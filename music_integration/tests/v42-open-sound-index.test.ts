@@ -17,7 +17,7 @@ const hint: SoundPaletteHint = {
 test('strict shared schema rejects unsafe metadata and dangling references', async () => {
   const { index, sha256 } = await loadOpenSoundIndex();
   assert.match(sha256, /^[a-f0-9]{64}$/u);
-  assert.equal(index.packs.length, 6);
+  assert.equal(index.packs.length, 10);
   assert.equal(index.packs[0].assets[0].sha256, index.packs[1].assets[0].sha256);
   for (const corrupt of [
     (copy: any) => { copy.packs[0].assets[0].sha256 = 'fake'; },
@@ -50,8 +50,17 @@ test('installable recommendations prioritize coverage, confidence and then genre
   const popRanked = rank(hint.roles, ['pop', 'rock']);
   assert.equal(popRanked[0], rock);
   assert.ok(popRanked.includes(piano));
-  assert.equal(rank(hint.roles, ['808', 'electronic', 'trap'])[0], electronic);
-  assert.equal(rank(hint.roles, ['guofeng', 'bamboo flute', 'erhu'])[0], folk);
+  const fullBandRoles = [
+    { role: 'lead' as const, confidence: 0.9, evidence: 'transcribed' as const, programs: [] },
+    { role: 'harmony' as const, confidence: 0.9, evidence: 'transcribed' as const, programs: [] },
+    { role: 'drums' as const, confidence: 0.8, evidence: 'transcribed' as const, programs: [] },
+  ];
+  assert.equal(rank(fullBandRoles, ['808', 'electronic', 'trap'])[0], electronic);
+  assert.equal(rank(fullBandRoles, ['guofeng', 'bamboo flute', 'guzheng'])[0], folk);
+  assert.equal(rank(fullBandRoles, ['disco', 'house', 'dance piano'])[0], 'oss_disco_synthwave_pack');
+  assert.equal(rank(fullBandRoles, ['classical guitar', 'flamenco', 'acoustic'])[0], 'oss_acoustic_classical_guitar_pack');
+  assert.equal(rank(fullBandRoles, ['ambient', 'dream pop', 'fantasy bells'])[0], 'oss_ambient_dreampop_pack');
+  assert.equal(rank(fullBandRoles, ['xiao', 'yangqin', 'qudi'])[0], 'oss_guofeng_acoustic_solo_pack');
   assert.ok(!rank(hint.roles, [], [rock]).includes(rock));
   assert.deepEqual(suggestInstallablePacks({ ...hint, preferred_formats: ['sfz'] }, index, new Set(), []), []);
 });
@@ -76,11 +85,12 @@ test('MCP preserves the ten tools and old recommendations while adding offline i
   const result = await invoke([pack]);
   assert.equal(V2_TOOL_NAMES.length, 10);
   assert.deepEqual(result.suggestions, suggestReferencePacks(hint, [pack]));
-  assert.equal(result.installable_suggestions.length, 6);
+  assert.equal(result.installable_suggestions.length, 10);
   assert.ok(result.installable_suggestions.some((p: any) => p.install_hint === '/pack install oss_rock_band_pack'));
   assert.ok(result.installable_suggestions.some((p: any) => p.install_hint === '/pack install oss_chinese_folk_pack'));
+  assert.ok(result.installable_suggestions.some((p: any) => p.install_hint === '/pack install oss_ambient_dreampop_pack'));
   const excluded = await invoke([{ ...pack, pack_id: 'oss_rock_band_pack' }]);
-  assert.equal(excluded.installable_suggestions.length, 5);
+  assert.equal(excluded.installable_suggestions.length, 9);
   assert.ok(!excluded.installable_suggestions.some((p: any) => p.pack_id === 'oss_rock_band_pack'));
   assert.deepEqual(await readdir(root), []);
 });

@@ -503,6 +503,634 @@
           ]
         }
       }
+    },
+    {
+      "pack_id": "oss_disco_synthwave_pack",
+      "version": "1.0.0",
+      "name": "Italo Disco & 80s Synthwave Band",
+      "genres": [
+        "disco",
+        "synthwave",
+        "house",
+        "dance",
+        "80s"
+      ],
+      "confidence": 0.9,
+      "assets": [
+        {
+          "asset_id": "italo_disco_drums",
+          "kind": "single_file",
+          "url": "https://raw.githubusercontent.com/NeoSoundFonts/cc0-italo-disco-preset-pack/8f51607f40e1c4421a91108fb3e1d9181c6ba1c9/SF2/Drums/Drum%20Kit.sf2",
+          "sha256": "0dcc605e7e84d9445c7a392e639bf5ab6cac62922d3d1e74cef87f8772196527",
+          "size_bytes": 6790898,
+          "filename": "Italo-Disco-Drum-Kit.sf2",
+          "license": {
+            "spdx": "CC0-1.0",
+            "name": "Creative Commons Zero v1.0 Universal",
+            "url": "https://github.com/NeoSoundFonts/cc0-italo-disco-preset-pack/blob/8f51607f40e1c4421a91108fb3e1d9181c6ba1c9/LICENSE",
+            "attribution": "NeoSoundFonts CC0 Italo Disco Preset Pack contributors",
+            "terms": "CC0-1.0 public domain dedication permitting unrestricted commercial and non-commercial use."
+          }
+        },
+        {
+          "asset_id": "italo_basses",
+          "kind": "single_file",
+          "url": "https://raw.githubusercontent.com/NeoSoundFonts/cc0-italo-disco-preset-pack/8f51607f40e1c4421a91108fb3e1d9181c6ba1c9/SF2/Bass/Italo%20Basses.sf2",
+          "sha256": "6f50e87ad8d01dbf82fb37184cef1b9ddcf79672145c5b6fabf2377f974e3e21",
+          "size_bytes": 1326654,
+          "filename": "Italo-Basses.sf2",
+          "license": {
+            "spdx": "CC0-1.0",
+            "name": "Creative Commons Zero v1.0 Universal",
+            "url": "https://github.com/NeoSoundFonts/cc0-italo-disco-preset-pack/blob/8f51607f40e1c4421a91108fb3e1d9181c6ba1c9/LICENSE",
+            "attribution": "NeoSoundFonts CC0 Italo Disco Preset Pack contributors",
+            "terms": "CC0-1.0 public domain dedication permitting unrestricted commercial and non-commercial use."
+          }
+        },
+        {
+          "asset_id": "vcsl_dance_piano",
+          "kind": "single_file",
+          "url": "https://raw.githubusercontent.com/NeoSoundFonts/cc0-italo-disco-preset-pack/8f51607f40e1c4421a91108fb3e1d9181c6ba1c9/SF2/Piano/VCSL%20Dance%20Piano%20V2.sf2",
+          "sha256": "e00bfb5799ea87d63c87f9796e085b3b6adc6a3520df316371d8d6666eb83413",
+          "size_bytes": 10056488,
+          "filename": "VCSL-Dance-Piano-V2.sf2",
+          "license": {
+            "spdx": "CC0-1.0",
+            "name": "Creative Commons Zero v1.0 Universal",
+            "url": "https://github.com/NeoSoundFonts/cc0-italo-disco-preset-pack/blob/8f51607f40e1c4421a91108fb3e1d9181c6ba1c9/LICENSE",
+            "attribution": "NeoSoundFonts & VCSL CC0 contributors",
+            "terms": "CC0-1.0 public domain dedication permitting unrestricted commercial and non-commercial use."
+          }
+        },
+        {
+          "asset_id": "neo_orch_cc0",
+          "kind": "single_file",
+          "url": "https://raw.githubusercontent.com/NeoSoundFonts/neo-orchestra-hq-realistic-sf2/7aad23dd932a09ad47db55dfc0030403db68ec4f/Neo%20Orch%20Realistic%20SF2.sf2",
+          "sha256": "4ab9c03ebdbdccde19b72531be27c02cb39df8c05b4bdc132ebaf54d16173586",
+          "size_bytes": 13886634,
+          "filename": "Neo-Orch-Realistic-SF2.sf2",
+          "license": {
+            "spdx": "CC0-1.0",
+            "name": "Creative Commons Zero v1.0 Universal",
+            "url": "https://github.com/NeoSoundFonts/neo-orchestra-hq-realistic-sf2/blob/7aad23dd932a09ad47db55dfc0030403db68ec4f/LICENSE",
+            "attribution": "NeoSoundFonts & CC0 contributors (VSCO2 CE, VCSL, FreePats, Karoryfer)",
+            "terms": "CC0-1.0 public domain dedication permitting unrestricted commercial and non-commercial use."
+          }
+        }
+      ],
+      "sounds": [
+        {
+          "sound_id": "oss.disco.drums.sf2",
+          "format": "sf2",
+          "asset_id": "italo_disco_drums",
+          "path": "Italo-Disco-Drum-Kit.sf2"
+        },
+        {
+          "sound_id": "oss.disco.bass.sf2",
+          "format": "sf2",
+          "asset_id": "italo_basses",
+          "path": "Italo-Basses.sf2"
+        },
+        {
+          "sound_id": "oss.disco.piano.sf2",
+          "format": "sf2",
+          "asset_id": "vcsl_dance_piano",
+          "path": "VCSL-Dance-Piano-V2.sf2"
+        },
+        {
+          "sound_id": "oss.disco.synth.sf2",
+          "format": "sf2",
+          "asset_id": "neo_orch_cc0",
+          "path": "Neo-Orch-Realistic-SF2.sf2"
+        }
+      ],
+      "roles": {
+        "drums": {
+          "sound_id": "oss.disco.drums.sf2",
+          "preset_id": "sf2.b128.p0",
+          "midi_channel": 9,
+          "timbre_tags": [
+            "disco drums",
+            "80s drums",
+            "dance drums"
+          ]
+        },
+        "bass": {
+          "sound_id": "oss.disco.bass.sf2",
+          "preset_id": "sf2.b0.p0",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "italo bass",
+            "synthwave bass",
+            "disco bass"
+          ]
+        },
+        "harmony": {
+          "sound_id": "oss.disco.piano.sf2",
+          "preset_id": "sf2.b0.p0",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "dance piano",
+            "house piano",
+            "bright piano"
+          ]
+        },
+        "lead": {
+          "sound_id": "oss.disco.synth.sf2",
+          "preset_id": "sf2.b0.p81",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "saw lead",
+            "synthwave lead",
+            "retro lead"
+          ]
+        },
+        "strings": {
+          "sound_id": "oss.disco.synth.sf2",
+          "preset_id": "sf2.b0.p89",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "warm pad",
+            "disco pad"
+          ]
+        }
+      }
+    },
+    {
+      "pack_id": "oss_acoustic_classical_guitar_pack",
+      "version": "1.0.0",
+      "name": "Spanish Classical Guitar & Acoustic Folk Ensemble",
+      "genres": [
+        "acoustic",
+        "classical guitar",
+        "folk",
+        "flamenco",
+        "unplugged"
+      ],
+      "confidence": 0.9,
+      "assets": [
+        {
+          "asset_id": "manolo_guitarra_clasica",
+          "kind": "single_file",
+          "url": "https://raw.githubusercontent.com/manolo/sound-fonts/58321bd8553feabdf8e2bf57a3ed32424a2f0452/Guitarra-Clasica.sf2",
+          "sha256": "1cca343d985b605e8d5cf743fce059d9f8c6d10c6ae25488b95e118bb3e75987",
+          "size_bytes": 19822750,
+          "filename": "Guitarra-Clasica.sf2",
+          "license": {
+            "spdx": "CC0-1.0",
+            "name": "Creative Commons Zero v1.0 Universal",
+            "url": "https://github.com/manolo/sound-fonts/blob/58321bd8553feabdf8e2bf57a3ed32424a2f0452/LICENSE",
+            "attribution": "Manolo Spanish Plectrum Orchestra SoundFonts",
+            "terms": "CC0-1.0 public domain dedication permitting unrestricted commercial and non-commercial use."
+          }
+        },
+        {
+          "asset_id": "manolo_bandurria",
+          "kind": "single_file",
+          "url": "https://raw.githubusercontent.com/manolo/sound-fonts/58321bd8553feabdf8e2bf57a3ed32424a2f0452/Bandurria.sf2",
+          "sha256": "361ce11eeae6da4222663d51e729b9dbac0a0eea7ea977d4d3eb89ea9526b1bf",
+          "size_bytes": 1722446,
+          "filename": "Bandurria.sf2",
+          "license": {
+            "spdx": "CC0-1.0",
+            "name": "Creative Commons Zero v1.0 Universal",
+            "url": "https://github.com/manolo/sound-fonts/blob/58321bd8553feabdf8e2bf57a3ed32424a2f0452/LICENSE",
+            "attribution": "Manolo Spanish Plectrum Orchestra SoundFonts",
+            "terms": "CC0-1.0 public domain dedication permitting unrestricted commercial and non-commercial use."
+          }
+        },
+        {
+          "asset_id": "manolo_laud",
+          "kind": "single_file",
+          "url": "https://raw.githubusercontent.com/manolo/sound-fonts/58321bd8553feabdf8e2bf57a3ed32424a2f0452/Laud.sf2",
+          "sha256": "91954bb839eb720e49f2616f967a3f679383d61645a2b040a227550a62b1566c",
+          "size_bytes": 3373258,
+          "filename": "Laud.sf2",
+          "license": {
+            "spdx": "CC0-1.0",
+            "name": "Creative Commons Zero v1.0 Universal",
+            "url": "https://github.com/manolo/sound-fonts/blob/58321bd8553feabdf8e2bf57a3ed32424a2f0452/LICENSE",
+            "attribution": "Manolo Spanish Plectrum Orchestra SoundFonts",
+            "terms": "CC0-1.0 public domain dedication permitting unrestricted commercial and non-commercial use."
+          }
+        },
+        {
+          "asset_id": "neo_orch_cc0",
+          "kind": "single_file",
+          "url": "https://raw.githubusercontent.com/NeoSoundFonts/neo-orchestra-hq-realistic-sf2/7aad23dd932a09ad47db55dfc0030403db68ec4f/Neo%20Orch%20Realistic%20SF2.sf2",
+          "sha256": "4ab9c03ebdbdccde19b72531be27c02cb39df8c05b4bdc132ebaf54d16173586",
+          "size_bytes": 13886634,
+          "filename": "Neo-Orch-Realistic-SF2.sf2",
+          "license": {
+            "spdx": "CC0-1.0",
+            "name": "Creative Commons Zero v1.0 Universal",
+            "url": "https://github.com/NeoSoundFonts/neo-orchestra-hq-realistic-sf2/blob/7aad23dd932a09ad47db55dfc0030403db68ec4f/LICENSE",
+            "attribution": "NeoSoundFonts & CC0 contributors (VSCO2 CE, VCSL, FreePats, Karoryfer)",
+            "terms": "CC0-1.0 public domain dedication permitting unrestricted commercial and non-commercial use."
+          }
+        }
+      ],
+      "sounds": [
+        {
+          "sound_id": "oss.acoustic.guitar.sf2",
+          "format": "sf2",
+          "asset_id": "manolo_guitarra_clasica",
+          "path": "Guitarra-Clasica.sf2"
+        },
+        {
+          "sound_id": "oss.acoustic.bandurria.sf2",
+          "format": "sf2",
+          "asset_id": "manolo_bandurria",
+          "path": "Bandurria.sf2"
+        },
+        {
+          "sound_id": "oss.acoustic.laud.sf2",
+          "format": "sf2",
+          "asset_id": "manolo_laud",
+          "path": "Laud.sf2"
+        },
+        {
+          "sound_id": "oss.acoustic.rhythm.sf2",
+          "format": "sf2",
+          "asset_id": "neo_orch_cc0",
+          "path": "Neo-Orch-Realistic-SF2.sf2"
+        }
+      ],
+      "roles": {
+        "harmony": {
+          "sound_id": "oss.acoustic.guitar.sf2",
+          "preset_id": "sf2.b0.p0",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "classical guitar",
+            "nylon guitar",
+            "acoustic guitar"
+          ]
+        },
+        "lead": {
+          "sound_id": "oss.acoustic.bandurria.sf2",
+          "preset_id": "sf2.b0.p0",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "bandurria",
+            "mandolin",
+            "plucked lead"
+          ]
+        },
+        "strings": {
+          "sound_id": "oss.acoustic.laud.sf2",
+          "preset_id": "sf2.b0.p0",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "laud",
+            "lute",
+            "acoustic strings"
+          ]
+        },
+        "bass": {
+          "sound_id": "oss.acoustic.rhythm.sf2",
+          "preset_id": "sf2.b0.p43",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "contrabass",
+            "acoustic bass"
+          ]
+        },
+        "drums": {
+          "sound_id": "oss.acoustic.rhythm.sf2",
+          "preset_id": "sf2.b128.p0",
+          "midi_channel": 9,
+          "timbre_tags": [
+            "acoustic drums",
+            "folk percussion"
+          ]
+        }
+      }
+    },
+    {
+      "pack_id": "oss_ambient_dreampop_pack",
+      "version": "1.0.0",
+      "name": "Galaxy Pad & Deep Sub Ambient Dream Pop",
+      "genres": [
+        "ambient",
+        "dream pop",
+        "chillout",
+        "new age",
+        "soundscape"
+      ],
+      "confidence": 0.9,
+      "assets": [
+        {
+          "asset_id": "y_galaxypad",
+          "kind": "single_file",
+          "url": "https://raw.githubusercontent.com/NeoSoundFonts/Escape-from-Y-Arrangers/85466ce6982fbe2a6df93b5e84bb694faf54b8bf/sf2/GalaxyPad.sf2",
+          "sha256": "577cef07d455e079526864bc715b9ee58cb7cf0dce38b5809d02a0668355717d",
+          "size_bytes": 6439996,
+          "filename": "GalaxyPad.sf2",
+          "license": {
+            "spdx": "CC0-1.0",
+            "name": "Creative Commons Zero v1.0 Universal",
+            "url": "https://github.com/NeoSoundFonts/Escape-from-Y-Arrangers/blob/85466ce6982fbe2a6df93b5e84bb694faf54b8bf/LICENSE",
+            "attribution": "NeoSoundFonts Escape-from-Y-Arrangers CC0 contributors",
+            "terms": "CC0-1.0 public domain dedication permitting unrestricted commercial and non-commercial use."
+          }
+        },
+        {
+          "asset_id": "y_midi_grand_pad",
+          "kind": "single_file",
+          "url": "https://raw.githubusercontent.com/NeoSoundFonts/Escape-from-Y-Arrangers/85466ce6982fbe2a6df93b5e84bb694faf54b8bf/sf2/MIDI%20Grand%20Pad.sf2",
+          "sha256": "1637e7082dac2bf6ef6f4b40c16b1ab6b98f366a0400e2e34ffc40c404c8b0a4",
+          "size_bytes": 10457428,
+          "filename": "MIDI-Grand-Pad.sf2",
+          "license": {
+            "spdx": "CC0-1.0",
+            "name": "Creative Commons Zero v1.0 Universal",
+            "url": "https://github.com/NeoSoundFonts/Escape-from-Y-Arrangers/blob/85466ce6982fbe2a6df93b5e84bb694faf54b8bf/LICENSE",
+            "attribution": "NeoSoundFonts Escape-from-Y-Arrangers CC0 contributors",
+            "terms": "CC0-1.0 public domain dedication permitting unrestricted commercial and non-commercial use."
+          }
+        },
+        {
+          "asset_id": "y_fantasy_bells",
+          "kind": "single_file",
+          "url": "https://raw.githubusercontent.com/NeoSoundFonts/Escape-from-Y-Arrangers/85466ce6982fbe2a6df93b5e84bb694faf54b8bf/sf2/FantasyBells-L.sf2",
+          "sha256": "17d301ddb89bb94d04277aa912423fe02a715305f95eb63bb963ed0fddff0a1c",
+          "size_bytes": 783810,
+          "filename": "FantasyBells-L.sf2",
+          "license": {
+            "spdx": "CC0-1.0",
+            "name": "Creative Commons Zero v1.0 Universal",
+            "url": "https://github.com/NeoSoundFonts/Escape-from-Y-Arrangers/blob/85466ce6982fbe2a6df93b5e84bb694faf54b8bf/LICENSE",
+            "attribution": "NeoSoundFonts Escape-from-Y-Arrangers CC0 contributors",
+            "terms": "CC0-1.0 public domain dedication permitting unrestricted commercial and non-commercial use."
+          }
+        },
+        {
+          "asset_id": "mortiflix_deep_bass",
+          "kind": "single_file",
+          "url": "https://raw.githubusercontent.com/GTKottman/mortiflix-soundfonts/21bcfb70d569def6b7586fcebfde3d47c10d00c3/natural-deep-bass/natural-deep-bass.sf2",
+          "sha256": "8d2a00d04e889ed8123c2e18ae6b98ccfba56138c0a75ac0ab738fcf6dd2d4b1",
+          "size_bytes": 4245620,
+          "filename": "natural-deep-bass.sf2",
+          "license": {
+            "spdx": "CC0-1.0",
+            "name": "Creative Commons Zero v1.0 Universal",
+            "url": "https://github.com/GTKottman/mortiflix-soundfonts/blob/21bcfb70d569def6b7586fcebfde3d47c10d00c3/LICENSE",
+            "attribution": "GTKottman Mortiflix VCV Rack SoundFonts",
+            "terms": "CC0-1.0 public domain dedication permitting unrestricted commercial and non-commercial use."
+          }
+        },
+        {
+          "asset_id": "hs_tr808_drums",
+          "kind": "single_file",
+          "url": "https://raw.githubusercontent.com/vigliensoni/soundfonts/9a8d080ecd311a55e5f1e57448d47e157a9e5d0b/hs_tr808/HS-TR-808-Drums.sf2",
+          "sha256": "4264b373b228bad1fa676850a94f07bcfd8b163349bba9cf6904d5b6c74af885",
+          "size_bytes": 407218,
+          "filename": "HS-TR-808-Drums.sf2",
+          "license": {
+            "spdx": "MIT",
+            "name": "MIT License",
+            "url": "https://github.com/vigliensoni/soundfonts/blob/9a8d080ecd311a55e5f1e57448d47e157a9e5d0b/LICENSE",
+            "attribution": "Gabriel Vigliensoni / HammerSound TR-808",
+            "terms": "MIT License permitting free private and commercial use, modification, and redistribution with copyright notice."
+          }
+        }
+      ],
+      "sounds": [
+        {
+          "sound_id": "oss.ambient.galaxypad.sf2",
+          "format": "sf2",
+          "asset_id": "y_galaxypad",
+          "path": "GalaxyPad.sf2"
+        },
+        {
+          "sound_id": "oss.ambient.grandpad.sf2",
+          "format": "sf2",
+          "asset_id": "y_midi_grand_pad",
+          "path": "MIDI-Grand-Pad.sf2"
+        },
+        {
+          "sound_id": "oss.ambient.bells.sf2",
+          "format": "sf2",
+          "asset_id": "y_fantasy_bells",
+          "path": "FantasyBells-L.sf2"
+        },
+        {
+          "sound_id": "oss.ambient.deepbass.sf2",
+          "format": "sf2",
+          "asset_id": "mortiflix_deep_bass",
+          "path": "natural-deep-bass.sf2"
+        },
+        {
+          "sound_id": "oss.ambient.drums.sf2",
+          "format": "sf2",
+          "asset_id": "hs_tr808_drums",
+          "path": "HS-TR-808-Drums.sf2"
+        }
+      ],
+      "roles": {
+        "strings": {
+          "sound_id": "oss.ambient.galaxypad.sf2",
+          "preset_id": "sf2.b0.p0",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "galaxy pad",
+            "ambient pad",
+            "dreamy pad"
+          ]
+        },
+        "harmony": {
+          "sound_id": "oss.ambient.grandpad.sf2",
+          "preset_id": "sf2.b0.p0",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "grand pad",
+            "ambient piano",
+            "layered keys"
+          ]
+        },
+        "lead": {
+          "sound_id": "oss.ambient.bells.sf2",
+          "preset_id": "sf2.b0.p0",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "fantasy bells",
+            "bell lead",
+            "crystalline lead"
+          ]
+        },
+        "bass": {
+          "sound_id": "oss.ambient.deepbass.sf2",
+          "preset_id": "sf2.b0.p0",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "deep bass",
+            "sub bass",
+            "modular bass"
+          ]
+        },
+        "drums": {
+          "sound_id": "oss.ambient.drums.sf2",
+          "preset_id": "sf2.b128.p0",
+          "midi_channel": 9,
+          "timbre_tags": [
+            "soft 808",
+            "electronic pulse",
+            "chill drums"
+          ]
+        }
+      }
+    },
+    {
+      "pack_id": "oss_guofeng_acoustic_solo_pack",
+      "version": "1.0.0",
+      "name": "Recorded Chinese Woodwinds & Yangqin Soloists",
+      "genres": [
+        "guofeng",
+        "chinese folk",
+        "xiao",
+        "yangqin",
+        "traditional acoustic"
+      ],
+      "confidence": 0.9,
+      "assets": [
+        {
+          "asset_id": "pts_qudi",
+          "kind": "single_file",
+          "url": "https://raw.githubusercontent.com/NeoSoundFonts/pattingthestar-instruments/24af31cfbcb2b5c91fb084ce1990efa6ebb9eb6d/Qudi%20(Raw).sf2",
+          "sha256": "949f063b395b6babd244b33141e74662c9e2e92b36d5010aadc9de47b2ea3596",
+          "size_bytes": 5702780,
+          "filename": "Qudi-Raw.sf2",
+          "license": {
+            "spdx": "CC0-1.0",
+            "name": "Creative Commons Zero v1.0 Universal",
+            "url": "https://github.com/NeoSoundFonts/pattingthestar-instruments/blob/24af31cfbcb2b5c91fb084ce1990efa6ebb9eb6d/LICENSE",
+            "attribution": "pattingthestar & Yingchun Soul (NeoSoundFonts)",
+            "terms": "CC0-1.0 public domain dedication permitting unrestricted commercial and non-commercial use."
+          }
+        },
+        {
+          "asset_id": "pts_khim",
+          "kind": "single_file",
+          "url": "https://raw.githubusercontent.com/NeoSoundFonts/pattingthestar-instruments/24af31cfbcb2b5c91fb084ce1990efa6ebb9eb6d/Khim.sf2",
+          "sha256": "70dbf5a471857948c690d96560d4def6035306ada6e6c3a9664d0de6446efcfe",
+          "size_bytes": 15012066,
+          "filename": "Khim.sf2",
+          "license": {
+            "spdx": "CC0-1.0",
+            "name": "Creative Commons Zero v1.0 Universal",
+            "url": "https://github.com/NeoSoundFonts/pattingthestar-instruments/blob/24af31cfbcb2b5c91fb084ce1990efa6ebb9eb6d/LICENSE",
+            "attribution": "pattingthestar & Yingchun Soul (NeoSoundFonts)",
+            "terms": "CC0-1.0 public domain dedication permitting unrestricted commercial and non-commercial use."
+          }
+        },
+        {
+          "asset_id": "pts_beixiao",
+          "kind": "single_file",
+          "url": "https://raw.githubusercontent.com/NeoSoundFonts/pattingthestar-instruments/24af31cfbcb2b5c91fb084ce1990efa6ebb9eb6d/Beixiao%20Looped.sf2",
+          "sha256": "7332560557be07b8fece41ec6075e895967c4993473064d84d80c7f9dd3a792c",
+          "size_bytes": 5735028,
+          "filename": "Beixiao-Looped.sf2",
+          "license": {
+            "spdx": "CC0-1.0",
+            "name": "Creative Commons Zero v1.0 Universal",
+            "url": "https://github.com/NeoSoundFonts/pattingthestar-instruments/blob/24af31cfbcb2b5c91fb084ce1990efa6ebb9eb6d/LICENSE",
+            "attribution": "pattingthestar & Yingchun Soul (NeoSoundFonts)",
+            "terms": "CC0-1.0 public domain dedication permitting unrestricted commercial and non-commercial use."
+          }
+        },
+        {
+          "asset_id": "neo_orch_cc0",
+          "kind": "single_file",
+          "url": "https://raw.githubusercontent.com/NeoSoundFonts/neo-orchestra-hq-realistic-sf2/7aad23dd932a09ad47db55dfc0030403db68ec4f/Neo%20Orch%20Realistic%20SF2.sf2",
+          "sha256": "4ab9c03ebdbdccde19b72531be27c02cb39df8c05b4bdc132ebaf54d16173586",
+          "size_bytes": 13886634,
+          "filename": "Neo-Orch-Realistic-SF2.sf2",
+          "license": {
+            "spdx": "CC0-1.0",
+            "name": "Creative Commons Zero v1.0 Universal",
+            "url": "https://github.com/NeoSoundFonts/neo-orchestra-hq-realistic-sf2/blob/7aad23dd932a09ad47db55dfc0030403db68ec4f/LICENSE",
+            "attribution": "NeoSoundFonts & CC0 contributors (VSCO2 CE, VCSL, FreePats, Karoryfer)",
+            "terms": "CC0-1.0 public domain dedication permitting unrestricted commercial and non-commercial use."
+          }
+        }
+      ],
+      "sounds": [
+        {
+          "sound_id": "oss.guofeng.qudi.sf2",
+          "format": "sf2",
+          "asset_id": "pts_qudi",
+          "path": "Qudi-Raw.sf2"
+        },
+        {
+          "sound_id": "oss.guofeng.khim.sf2",
+          "format": "sf2",
+          "asset_id": "pts_khim",
+          "path": "Khim.sf2"
+        },
+        {
+          "sound_id": "oss.guofeng.beixiao.sf2",
+          "format": "sf2",
+          "asset_id": "pts_beixiao",
+          "path": "Beixiao-Looped.sf2"
+        },
+        {
+          "sound_id": "oss.guofeng.rhythm.sf2",
+          "format": "sf2",
+          "asset_id": "neo_orch_cc0",
+          "path": "Neo-Orch-Realistic-SF2.sf2"
+        }
+      ],
+      "roles": {
+        "lead": {
+          "sound_id": "oss.guofeng.qudi.sf2",
+          "preset_id": "sf2.b0.p0",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "qudi",
+            "chinese flute",
+            "acoustic bamboo flute"
+          ]
+        },
+        "harmony": {
+          "sound_id": "oss.guofeng.khim.sf2",
+          "preset_id": "sf2.b0.p15",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "yangqin",
+            "khim",
+            "hammered dulcimer"
+          ]
+        },
+        "strings": {
+          "sound_id": "oss.guofeng.beixiao.sf2",
+          "preset_id": "sf2.b0.p0",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "beixiao",
+            "xiao",
+            "chinese vertical flute"
+          ]
+        },
+        "bass": {
+          "sound_id": "oss.guofeng.rhythm.sf2",
+          "preset_id": "sf2.b0.p43",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "contrabass",
+            "acoustic bass"
+          ]
+        },
+        "drums": {
+          "sound_id": "oss.guofeng.rhythm.sf2",
+          "preset_id": "sf2.b128.p0",
+          "midi_channel": 9,
+          "timbre_tags": [
+            "folk percussion",
+            "acoustic drums"
+          ]
+        }
+      }
     }
   ]
 }
