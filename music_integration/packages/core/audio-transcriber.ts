@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
 import { statSync as requireStatSync } from 'node:fs';
 import { setImmediate as yieldLoop } from 'node:timers/promises';
-import { AUDIO_SAMPLE_RATE, type IngestedAudio } from './audio-ingest.js';
-import { AUDIO_FFT_SIZE, AUDIO_HOP_SIZE, AudioSpectrum, findAudioChord, type AudioReadingReport } from './audio-reader.js';
+import { AMT_MAX_STEREO_SECONDS, AUDIO_SAMPLE_RATE, decodeAmtStereo, type IngestedAudio, type AudioDecodeProcessRegistry } from './audio-ingest.js';
+import { AUDIO_FFT_SIZE, AUDIO_HOP_SIZE, AudioSpectrum, findAudioChord, hasReliableBeatGrid, normalizedBeatMapper, type AudioReadingReport, type BeatGrid } from './audio-reader.js';
+import type { AuthorizedAudioSnapshot } from './sandbox.js';
 import { IntegrationError } from './contracts.js';
 import { encodeMidiBuffer } from './midi-io.js';
 import { createAmtProviders } from './amt-providers.js';
@@ -20,10 +21,12 @@ interface TranscribedNote {
   length: number;
   pitch: number;
   velocity: number;
+  confidence?: number;
 }
 
 export interface TranscribedTrackData {
   name: string;
+  stem_name?: string;
   role: TranscriptionRole;
   channel: number;
   program?: number;
@@ -38,6 +41,8 @@ export interface TranscriptionInput {
   readonly bpm: number;
   readonly meter: { numerator: number; denominator: number };
   readonly signal: AbortSignal;
+  readonly stereo?: { left: Float32Array; right: Float32Array; sampleRate: 44100 };
+  readonly beatGrid?: BeatGrid;
 }
 
 export interface AudioTranscriptionProvider {
@@ -100,7 +105,7 @@ export interface AudioTranscriptionReport {
   time_origin: 'analyzed_range_start';
   midi_sha256: string;
   midi_bytes: number;
-  tracks: Array<Omit<TranscribedTrackData, 'notes' | 'program'> & { note_count: number; pitch_range: [number, number] }>;
+  tracks: Array<Omit<TranscribedTrackData, 'notes'> & { note_count: number; pitch_range: [number, number] }>;
   warnings: string[];
   limitations: string[];
 }
@@ -156,24 +161,23 @@ function estimatePitch(spectrum: AudioSpectrum, mono: Float32Array, center: numb
 }
 
 async function traceMelody(input: TranscriptionInput, duration: number): Promise<TranscribedTrackData> {
-  const { mono, bpm, reading, signal } = input;
+  const { mono, bpm, reading, signal, beatGrid } = input;
   const track: TranscribedTrackData = { name: 'Melody', role: 'melody', channel: 2, program: 0, confidence: 0, notes: [] };
   const spectrum = new AudioSpectrum();
   const frames = Math.ceil(mono.length / AUDIO_HOP_SIZE);
-  const frameBeats = AUDIO_HOP_SIZE / AUDIO_SAMPLE_RATE * bpm / 60;
-  const grid = reading.musical.tempo.status === 'estimated' ? 0.25 : 0.5;
+  const mapBeat = normalizedBeatMapper(bpm, beatGrid);
   const threshold = Math.max(0.003, 0.08 * 10 ** (reading.facts.rms_dbfs / 20));
   let before: PitchCandidate | undefined;
   let center: PitchCandidate | undefined;
   let run: { pitch: number; start: number; frames: number; rms: number; confidence: number } | undefined;
   let totalConfidence = 0;
   let voicedFrames = 0;
-  const quantize = (beats: number) => Math.min(duration, Math.round(beats / grid) * grid);
+  const fromFrame = (frame: number) => Math.min(duration, mapBeat(frame * AUDIO_HOP_SIZE / AUDIO_SAMPLE_RATE));
 
   const finish = (frame: number) => {
     if (!run) return;
-    const start = quantize(run.start * frameBeats);
-    const end = quantize(frame * frameBeats);
+    const start = fromFrame(run.start);
+    const end = fromFrame(frame);
     if (run.frames >= 2 && end - start >= 0.01) {
       const velocity = Math.round(44 + 50 * Math.min(1, Math.sqrt(run.rms / run.frames)));
       const previous = track.notes.at(-1);
@@ -216,10 +220,55 @@ async function traceMelody(input: TranscriptionInput, duration: number): Promise
 
 function durationBeats(input: TranscriptionInput): number {
   const range = input.reading.analyzed_range_seconds;
-  return (range.end - range.start) * input.bpm / 60;
+  return normalizedBeatMapper(input.bpm, input.beatGrid)(range.end - range.start);
 }
 
-function normalizeDraftTracks(tracks: TranscribedTrackData[], duration: number): TranscribedTrackData[] {
+const PITCH_RANGES: Partial<Record<TranscriptionRole, readonly [number, number]>> = {
+  bass: [23, 72], melody: [36, 96], lead: [36, 100], strings: [28, 105],
+};
+
+export function postProcessTranscriptionTracks(
+  tracks: TranscribedTrackData[], input: TranscriptionInput,
+): TranscribedTrackData[] {
+  const { bpm, beatGrid, reading } = input;
+  const mapBeat = normalizedBeatMapper(bpm, beatGrid);
+  const duration = durationBeats(input);
+  const groove = reading.musical.groove;
+  const swing = groove?.status === 'estimated' && groove.confidence >= 0.5
+    ? Math.max(-0.12, Math.min(0.2, groove.swing_offset)) : 0;
+  const phase = hasReliableBeatGrid(beatGrid) ? mapBeat(beatGrid.beats[0].seconds - beatGrid.originSeconds) : 0;
+  const processed = tracks.map((track) => {
+    const notes = [...track.notes].sort((a, b) => a.start - b.start);
+    const range = PITCH_RANGES[track.role];
+    const result = notes.flatMap((note, index) => {
+      const confidence = note.confidence ?? track.confidence;
+      const end = note.start + note.length;
+      const isolated = (notes[index - 1]?.start ?? -Infinity) < note.start - 0.20 &&
+        (notes[index + 1]?.start ?? Infinity) > end + 0.20;
+      const outOfRange = range && (note.pitch < range[0] || note.pitch > range[1]);
+      if (isolated && note.velocity < 50 && ((confidence < 0.2 && note.length < 0.07) ||
+          (outOfRange && confidence < 0.35 && note.length < 0.12))) return [];
+
+      const startBeat = mapBeat(note.start * 60 / bpm);
+      const endBeat = mapBeat(end * 60 / bpm);
+      let start = startBeat;
+      // Move only near an established subdivision. Preserve the tail and short ornament timing.
+      if (track.role !== 'drums' && groove?.status === 'estimated' && groove.confidence >= 0.5 && endBeat - startBeat >= 0.10) {
+        const relative = startBeat - phase;
+        const beat = Math.floor(relative);
+        const targets = [beat, beat + 0.25, beat + 0.5 + swing, beat + 0.75 + swing / 2, beat + 1];
+        const target = targets.reduce((best, value) => Math.abs(value - relative) < Math.abs(best - relative) ? value : best);
+        if (Math.abs(target - relative) <= 0.045) start += 0.2 * (target - relative);
+      }
+      start = Math.max(0, start);
+      return [{ ...note, start, length: endBeat - start }];
+    });
+    return { ...track, notes: result };
+  });
+  return normalizeTracks(processed, duration);
+}
+
+function normalizeTracks(tracks: TranscribedTrackData[], duration: number): TranscribedTrackData[] {
   for (const track of tracks) {
     const candidates = track.notes
       .filter((note) => Number.isFinite(note.start) && Number.isFinite(note.length) && note.start >= 0 &&
@@ -228,11 +277,12 @@ function normalizeDraftTracks(tracks: TranscribedTrackData[], duration: number):
       .filter((note) => note.length >= 0.01)
       .sort((a, b) => a.start - b.start || a.pitch - b.pitch);
     const normalized: TranscribedNote[] = [];
+    const lastByPitch = new Map<number, number>();
     for (const note of candidates) {
-      let previousIndex = normalized.length - 1;
-      while (previousIndex >= 0 && normalized[previousIndex]!.pitch !== note.pitch) previousIndex--;
-      const previous = normalized[previousIndex];
+      const previousIndex = lastByPitch.get(note.pitch);
+      const previous = previousIndex === undefined ? undefined : normalized[previousIndex];
       if (!previous) {
+        lastByPitch.set(note.pitch, normalized.length);
         normalized.push(note);
         continue;
       }
@@ -240,18 +290,20 @@ function normalizeDraftTracks(tracks: TranscribedTrackData[], duration: number):
       const previousEndTick = Math.max(Math.round(previous.start * TPQ) + 1,
         Math.round((previous.start + Math.max(0.01, previous.length)) * TPQ));
       if (nextTick >= previousEndTick) {
+        lastByPitch.set(note.pitch, normalized.length);
         normalized.push(note);
         continue;
       }
       const trimmedLength = Math.min(previous.length, note.start - previous.start - 1e-9);
       if (trimmedLength >= 0.01 && Math.round((previous.start + trimmedLength) * TPQ) <= nextTick) {
         previous.length = trimmedLength;
+        lastByPitch.set(note.pitch, normalized.length);
         normalized.push(note);
       } else if (note.velocity > previous.velocity) {
-        normalized[previousIndex] = note;
+        normalized[previousIndex!] = note;
       }
     }
-    track.notes = normalized;
+    track.notes = normalized.sort((a, b) => a.start - b.start || a.pitch - b.pitch);
   }
   return tracks;
 }
@@ -278,7 +330,8 @@ export class DeterministicDraftTranscriber implements AudioTranscriptionProvider
     const drums: TranscribedTrackData = { name: 'Drums', role: 'drums', channel: 9, confidence: 0, notes: [] };
     let chordCount = 0;
     const origin = reading.analyzed_range_seconds.start;
-    const fromSeconds = (seconds: number) => Math.max(0, Math.min(duration, (seconds - origin) * bpm / 60));
+    const mapBeat = normalizedBeatMapper(bpm, input.beatGrid);
+    const fromSeconds = (seconds: number) => Math.max(0, Math.min(duration, mapBeat(seconds - origin)));
     const renderDrums = groove.status === 'estimated' && groove.percussive_strength >= 0.3;
     const drumStep = meter.denominator === 8 ? 0.5 : 1;
     const nominalBarBeats = meter.numerator * 4 / meter.denominator;
@@ -308,7 +361,7 @@ export class DeterministicDraftTranscriber implements AudioTranscriptionProvider
     if (chordCount) harmony.confidence /= chordCount;
     bass.confidence = harmony.confidence;
     if (renderDrums) drums.confidence = groove.confidence;
-    return normalizeDraftTracks([harmony, bass, melody, drums].filter((track) => track.notes.length), duration);
+    return normalizeTracks([harmony, bass, melody, drums].filter((track) => track.notes.length), duration);
   }
 }
 
@@ -318,17 +371,14 @@ function availability(provider: AudioTranscriptionProvider, available: boolean, 
     limitations: [...(provider.defaultLimitations ?? [])], ...(reason ? { reason } : {}), ...(install_hint ? { install_hint } : {}) };
 }
 
-function canonicalTrackName(role: TranscriptionRole): string {
-  return ({ melody: 'Melody', lead: 'Lead', harmony: 'Harmony', bass: 'Bass', drums: 'Drums', strings: 'Strings' })[role];
-}
-
-function validateTracks(tracks: TranscribedTrackData[], duration: number) {
+function validateTracks(tracks: TranscribedTrackData[], duration: number, allowOverlaps = false) {
   if (!Array.isArray(tracks) || tracks.length > 16 || !Number.isFinite(duration) || duration <= 0) throw invalidTracks();
   const channels = new Set<number>();
   let noteCount = 0;
   const integerIn = (value: number, min: number, max: number) => Number.isInteger(value) && value >= min && value <= max;
   for (const track of tracks) {
     if (!track || typeof track.name !== 'string' || !track.name.trim() || Buffer.byteLength(track.name) > 128 ||
+        (track.stem_name !== undefined && (typeof track.stem_name !== 'string' || !track.stem_name.trim() || Buffer.byteLength(track.stem_name) > 128)) ||
         !TRANSCRIPTION_ROLES.includes(track.role) || !integerIn(track.channel, 0, 15) || channels.has(track.channel) ||
         (track.channel === 9) !== (track.role === 'drums') ||
         (track.program !== undefined && !integerIn(track.program, 0, 127)) ||
@@ -340,10 +390,12 @@ function validateTracks(tracks: TranscribedTrackData[], duration: number) {
     for (const note of track.notes) {
       if (!note || !Number.isFinite(note.start) || note.start < 0 || !Number.isFinite(note.length) || note.length <= 0 ||
           note.start + Math.max(0.01, note.length) > duration + 1e-8 ||
+          (note.confidence !== undefined && (!Number.isFinite(note.confidence) || note.confidence < 0 || note.confidence > 1)) ||
           !integerIn(note.pitch, 0, 127) || !integerIn(note.velocity, 1, 127)) {
         throw invalidTracks();
       }
     }
+    if (allowOverlaps) continue;
     const pitchEnd = new Map<number, number>();
     for (const note of [...track.notes].sort((a, b) => a.start - b.start)) {
       const tick = Math.round(note.start * TPQ);
@@ -353,7 +405,7 @@ function validateTracks(tracks: TranscribedTrackData[], duration: number) {
   }
 }
 
-async function runProvider<T>(task: (signal: AbortSignal) => T | Promise<T>, signal: AbortSignal, timeoutMs: number): Promise<T> {
+async function runProvider<T>(task: (signal: AbortSignal) => T | Promise<T>, signal: AbortSignal, timeoutMs: number, waitForCleanup = false): Promise<T> {
   checkAbort(signal);
   const deadline = AbortSignal.timeout(timeoutMs);
   const combined = AbortSignal.any([signal, deadline]);
@@ -369,7 +421,9 @@ async function runProvider<T>(task: (signal: AbortSignal) => T | Promise<T>, sig
     if (combined.aborted) {
       // A provider must settle after cancellation; AMT providers settle only after their
       // registered process group exits and their exclusive temporary directory is removed.
-      await Promise.race([work.catch(() => undefined), new Promise((resolve) => setTimeout(resolve, 2_000))]);
+      const settled = work.catch(() => undefined);
+      if (waitForCleanup) await settled;
+      else await Promise.race([settled, new Promise((resolve) => setTimeout(resolve, 2_000))]);
     }
     throw error;
   } finally {
@@ -454,12 +508,17 @@ export class TranscriptionRegistry {
 
   async transcribe(
     audio: IngestedAudio, reading: AudioReadingReport,
-    options: { provider?: string; bpm_hint?: number; signal: AbortSignal },
+    options: { provider?: string; bpm_hint?: number; signal: AbortSignal; beatGrid?: BeatGrid; snapshot?: AuthorizedAudioSnapshot; decoder?: AudioDecodeProcessRegistry },
   ): Promise<{ report: AudioTranscriptionReport; midi: Buffer }> {
     const { signal } = options;
     checkAbort(signal);
     const requested = options.provider ?? 'auto';
     const providerDetails = await this.listProviders(signal);
+    const demucsFailure = providerDetails.find((detail) => detail.id === 'demucs_basic_pitch' && !detail.available)?.reason;
+    if ((requested === 'auto' || requested === 'demucs_basic_pitch') &&
+        (demucsFailure === 'amt_model_weight_identity_mismatch' || demucsFailure === 'amt_model_weight_hash_mismatch')) {
+      throw new IntegrationError('precondition', demucsFailure);
+    }
     const providers = providerDetails.filter((detail) => detail.available).map((detail) => detail.id);
     const selected = requested === 'auto'
       ? providerDetails.find((detail) => detail.available)
@@ -475,8 +534,19 @@ export class TranscriptionRegistry {
     const meter = detectedMeter.status === 'estimated'
       ? { numerator: detectedMeter.numerator, denominator: detectedMeter.denominator }
       : { numerator: 4, denominator: 4 };
-    const input: TranscriptionInput = { mono: audio.mono, sampleRate: AUDIO_SAMPLE_RATE, reading, bpm, meter, signal };
-    const run = () => runProvider((scoped) => provider.transcribe({ ...input, signal: scoped }), signal, provider.timeoutMs ?? 30_000);
+    const { snapshot, decoder, beatGrid } = options;
+    const { start, end } = reading.analyzed_range_seconds;
+    const stereoRequested = id === 'demucs_basic_pitch' && snapshot && decoder;
+    if (id === 'demucs_basic_pitch' && end - start > AMT_MAX_STEREO_SECONDS + 1e-8) {
+      throw new IntegrationError('precondition', 'amt_audio_resource_limit_exceeded', false, 'select_a_range_of_60_seconds_or_less');
+    }
+    const input: TranscriptionInput = { mono: audio.mono, sampleRate: AUDIO_SAMPLE_RATE, reading, bpm, meter, signal, beatGrid };
+    const run = () => runProvider(async (scoped) => {
+      const stereo = stereoRequested
+        ? await decodeAmtStereo(snapshot, decoder, { startSeconds: start, endSeconds: end, signal: scoped })
+        : undefined;
+      return provider.transcribe({ ...input, signal: scoped, stereo });
+    }, signal, provider.timeoutMs ?? 30_000, provider.isolationLevel === 'venv_offline_env');
     let tracks: TranscribedTrackData[];
     if (provider.maxConcurrency && provider.maxConcurrency > 0) {
       const previous = this.providerTails.get(provider.id) ?? Promise.resolve();
@@ -496,12 +566,14 @@ export class TranscriptionRegistry {
       }
     } else tracks = await run();
     checkAbort(signal);
+    if (provider.id !== 'deterministic_draft') {
+      validateTracks(tracks, (end - start) * bpm / 60, true);
+      tracks = postProcessTranscriptionTracks(tracks, input);
+    }
     validateTracks(tracks, durationBeats(input));
     const nonEmptyTracks = tracks.filter((track) => track.notes.length > 0);
     const midi = encodeMidiBuffer({ bpm, ...meter, ticks_per_quarter: TPQ, tracks: nonEmptyTracks.map((track) => ({
       ...track,
-      name: canonicalTrackName(track.role),
-      channel: track.role === 'drums' ? 9 : track.channel,
       notes: track.notes.map(({ pitch, start, length, velocity }) => ({ pitch, start, length, velocity })),
     })) });
     if (midi.length > MAX_TRANSCRIPTION_MIDI_BYTES) throw new IntegrationError('execution_failed', 'transcription_midi_size_limit_exceeded');
@@ -518,14 +590,17 @@ export class TranscriptionRegistry {
         analyzed_range_seconds: reading.analyzed_range_seconds, truncated: reading.truncated,
         bpm, meter, time_unit: 'quarter_note_beats', time_origin: 'analyzed_range_start',
         midi_sha256: createHash('sha256').update(midi).digest('hex'), midi_bytes: midi.length,
-        tracks: nonEmptyTracks.map(({ role, channel, notes, confidence }) => {
+        tracks: nonEmptyTracks.map(({ name, stem_name, role, channel, program, notes, confidence }) => {
           const pitches = notes.map((note) => note.pitch);
-          return { name: canonicalTrackName(role), role, channel: role === 'drums' ? 9 : channel, confidence: Number(confidence.toFixed(4)), note_count: notes.length,
+          return { name, ...(stem_name ? { stem_name } : {}), role, channel,
+            ...(program !== undefined ? { program } : {}), confidence: Number(confidence.toFixed(4)), note_count: notes.length,
             pitch_range: [Math.min(...pitches), Math.max(...pitches)] };
         }),
         warnings, limitations: [
-          'Melody follows a single dominant pitch (110–1400 Hz); polyphony, quiet passages and octave ambiguities may be missed.',
-          'Harmony, bass and drums are synthesized from inferred harmony and rhythmic evidence.',
+          ...(provider.id === 'deterministic_draft' ? [
+            'Melody follows a single dominant pitch (110–1400 Hz); polyphony, quiet passages and octave ambiguities may be missed.',
+            'Harmony, bass and drums are synthesized from inferred harmony and rhythmic evidence.',
+          ] : selected?.limitations ?? []),
           'The MIDI uses one tempo, one meter and an approximate beat grid relative to the analyzed segment.',
           ...(reading.musical.bars_omitted_count ? ['The reading capped accompaniment evidence at 256 bars.'] : []),
         ],

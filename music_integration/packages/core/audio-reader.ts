@@ -257,7 +257,69 @@ function inferTempo(flux: Float32Array, duration: number, nonSilent: boolean, hi
     beat_times_summary: { first_seconds: round(beats[0]), last_seconds: round(beats.at(-1)!),
       median_interval_seconds: round([...intervals].sort((a, b) => a - b)[intervals.length >> 1] / FPS),
       anchors_seconds: beats.filter((_, i) => i % Math.max(1, Math.ceil(beats.length / 16)) === 0).map(round) },
-  }, peaks, beats };
+  }, peaks, beats, beatConfidence: beatFrames.map((frame) => clamp(pulse[frame] / normalization)) };
+}
+
+export interface BeatGrid {
+  readonly originSeconds: number;
+  readonly beats: readonly { seconds: number; quarter: number; confidence: number; observed: boolean }[];
+  readonly anacrusisBeats: number;
+  readonly confidence: number;
+  readonly secondsPerBeatBefore: number;
+  readonly secondsPerBeatAfter: number;
+}
+
+function buildBeatGrid(
+  originSeconds: number, times: number[], evidence: number[], bpm: number, confidence: number, downbeat: number,
+): BeatGrid {
+  const period = 60 / bpm;
+  const beats = times.map((time, i) => ({
+    seconds: originSeconds + time, quarter: i - downbeat, confidence: evidence[i], observed: evidence[i] > 0,
+  }));
+  const intervals = times.slice(1).map((time, i) => time - times[i]);
+  const boundaryPeriod = (values: number[]) => {
+    values.sort((a, b) => a - b);
+    return Math.min(period * 1.5, Math.max(period * 0.67, values[values.length >> 1] ?? period));
+  };
+  const secondsPerBeatBefore = boundaryPeriod(intervals.slice(0, 4));
+  const secondsPerBeatAfter = boundaryPeriod(intervals.slice(-4));
+  return {
+    originSeconds, beats, confidence: confidence * (0.5 + 0.5 * mean(evidence)),
+    anacrusisBeats: downbeat + times[0] / secondsPerBeatBefore,
+    secondsPerBeatBefore, secondsPerBeatAfter,
+  };
+}
+
+export function hasReliableBeatGrid(grid?: BeatGrid): grid is BeatGrid {
+  return !!grid && grid.confidence >= 0.38 && Number.isFinite(grid.originSeconds) &&
+    Number.isFinite(grid.secondsPerBeatBefore) && grid.secondsPerBeatBefore > 0 &&
+    Number.isFinite(grid.secondsPerBeatAfter) && grid.secondsPerBeatAfter > 0 &&
+    grid.beats.filter((beat) => beat.observed).length >= 3 &&
+    grid.beats.every((beat, i) => Number.isFinite(beat.seconds) && Number.isFinite(beat.quarter) &&
+      (!i || beat.seconds > grid.beats[i - 1].seconds && beat.quarter > grid.beats[i - 1].quarter));
+}
+
+/** Maps elapsed source seconds to quarter-note beats relative to the analyzed range start. */
+export function normalizedBeatMapper(bpm: number, grid?: BeatGrid): (elapsedSeconds: number) => number {
+  if (!hasReliableBeatGrid(grid)) {
+    return (seconds) => seconds * bpm / 60;
+  }
+  const first = grid.beats[0];
+  const last = grid.beats[grid.beats.length - 1];
+  const originQuarter = first.quarter + (grid.originSeconds - first.seconds) / grid.secondsPerBeatBefore;
+  return (seconds) => {
+    const time = seconds + grid.originSeconds;
+    if (time <= first.seconds) return (time - grid.originSeconds) / grid.secondsPerBeatBefore;
+    if (time >= last.seconds) return last.quarter + (time - last.seconds) / grid.secondsPerBeatAfter - originQuarter;
+    let low = 0, high = grid.beats.length - 1;
+    while (high - low > 1) {
+      const mid = (high + low) >> 1;
+      if (grid.beats[mid].seconds <= time) low = mid;
+      else high = mid;
+    }
+    const a = grid.beats[low], b = grid.beats[high];
+    return a.quarter + (time - a.seconds) / (b.seconds - a.seconds) * (b.quarter - a.quarter) - originQuarter;
+  };
 }
 
 function inferMeter(beats: number[], features: Features, hint?: AudioMeter) {
@@ -541,7 +603,7 @@ function audioReport(audio: IngestedAudio, options: AudioReadingOptions, feature
   const start = audio.range.start;
   const totalFlux = mean(features.flux);
   const percussive = mean(features.perc) / Math.max(1e-8, totalFlux);
-  const { tempo, beats, peaks } = inferTempo(features.flux, duration, audio.facts.non_silent, options.bpm_hint);
+  const { tempo, beats, peaks, beatConfidence } = inferTempo(features.flux, duration, audio.facts.non_silent, options.bpm_hint);
   const { meter, phase } = inferMeter(beats, features, options.meter_hint);
   const groove = inferGroove(beats, peaks, percussive);
   const beatsPerBar = meter.status === 'estimated' ? meter.numerator * 4 / meter.denominator : 4;
@@ -584,7 +646,7 @@ function audioReport(audio: IngestedAudio, options: AudioReadingOptions, feature
       anchors_seconds: tempo.beat_times_summary.anchors_seconds.map((second) => round(start + second)),
     },
   } : tempo;
-  return {
+  const report = {
     report_kind: 'audio_reading' as const, schema_version: 1 as const, analyzer_version: VERSION, human_audition_required: true as const,
     sha256, audio_id: sha256.slice(0, 16),
     reading_key: [sha256, range.start, range.end, options.bpm_hint ?? '',
@@ -621,13 +683,20 @@ function audioReport(audio: IngestedAudio, options: AudioReadingOptions, feature
     },
     transcription: { status: 'not_requested' as const, available_providers: [] as string[] },
   };
+  const beatGrid = tempo.status === 'estimated' && beatConfidence
+    ? buildBeatGrid(start, beats, beatConfidence, tempo.bpm, tempo.confidence, phase) : undefined;
+  return { report, beatGrid };
 }
 
-export type AudioReadingReport = ReturnType<typeof audioReport>;
+export type AudioReadingReport = ReturnType<typeof audioReport>['report'];
 
-export async function readAudio(audio: IngestedAudio, options: AudioReadingOptions = {}): Promise<AudioReadingReport> {
+export async function readAudioWithBeatGrid(audio: IngestedAudio, options: AudioReadingOptions = {}) {
   checkAbort(options.signal);
   const features = await extractFeatures(audio.mono, options.signal);
   checkAbort(options.signal);
   return audioReport(audio, options, features);
+}
+
+export async function readAudio(audio: IngestedAudio, options: AudioReadingOptions = {}): Promise<AudioReadingReport> {
+  return (await readAudioWithBeatGrid(audio, options)).report;
 }

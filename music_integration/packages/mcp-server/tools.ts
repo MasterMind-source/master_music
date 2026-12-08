@@ -9,7 +9,7 @@ import { Sandbox, validateTranscriptionFileName, type AudioSnapshotSource } from
 import { ingestAudio, AudioDecodeProcessRegistry } from '../core/audio-ingest.js';
 import { SubprocessGroupRegistry } from '../core/subprocess-groups.js';
 import { createAmtProviders } from '../core/amt-providers.js';
-import { readAudio } from '../core/audio-reader.js';
+import { readAudioWithBeatGrid } from '../core/audio-reader.js';
 import {
   audioBpmSchema, audioMeterSchema, audioLearningOverridesSchema,
   extractStyleProfileFromAudioReading, extractFormProfileFromAudioReading,
@@ -2603,7 +2603,7 @@ export class MusicService {
         startSeconds: parsed.start_seconds, endSeconds: parsed.end_seconds, signal,
       });
       const bpmHint = parsed.overrides?.bpm ?? parsed.bpm_hint;
-      const reading = await readAudio(audio, {
+      const { report: reading, beatGrid } = await readAudioWithBeatGrid(audio, {
         bpm_hint: bpmHint, meter_hint: parsed.overrides?.meter ?? parsed.meter_hint,
         detail_level: operation === 'audio_read' ? parsed.detail_level : 'standard', signal,
       });
@@ -2611,7 +2611,7 @@ export class MusicService {
       if (operation === 'audio_read') return this.sandbox.sanitize(reading);
       if (operation === 'audio_transcribe') {
         const { midi, report } = await this.transcriptions.transcribe(audio, reading, {
-          provider: parsed.provider, bpm_hint: bpmHint, signal,
+          provider: parsed.provider, bpm_hint: bpmHint, signal, beatGrid, snapshot, decoder: this.audioDecodeProcesses,
         });
         const published = scope && await this.sandbox.publishTranscriptionMidi({
           scope, fileName: output, bytes: midi, overwrite: parsed.overwrite === true, signal,
@@ -2626,7 +2626,7 @@ export class MusicService {
       let transcription: Awaited<ReturnType<TranscriptionRegistry['transcribe']>> | undefined;
       if (learnStyle && parsed.transcription_assist && parsed.transcription_assist !== 'none') {
         transcription = await this.transcriptions.transcribe(audio, reading, {
-          provider: parsed.transcription_assist, bpm_hint: bpmHint, signal,
+          provider: parsed.transcription_assist, bpm_hint: bpmHint, signal, beatGrid, snapshot, decoder: this.audioDecodeProcesses,
         });
       }
       const options = { name: parsed.name, tags: parsed.tags, overrides: parsed.overrides };

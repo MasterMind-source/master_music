@@ -71,8 +71,8 @@ test('V3.7 registry coalesces probes, routes highest priority, and reports fallb
     reading, { signal: new AbortController().signal });
   assert.equal(result.report.provider, 'high_provider');
   assert.equal(result.report.transcription_tier, 'ai_polyphonic_solo');
-  assert.equal(result.report.tracks[0]?.name, 'Lead');
-  assert.equal(parseMidiBuffer(result.midi).tracks[0]?.name, 'Lead');
+  assert.equal(result.report.tracks[0]?.name, 'ignored');
+  assert.equal(parseMidiBuffer(result.midi).tracks[0]?.name, 'ignored');
   await assert.rejects(registry.transcribe({ mono: fixture.mono, sampleRate: fixture.sampleRate } as any, reading,
     { provider: 'off_provider', signal: new AbortController().signal }), { code: 'transcription_provider_unavailable' });
 });
@@ -194,14 +194,18 @@ test('V3.7 transcription namespace reads a single authorized FD with optional ha
   await assert.rejects(sandbox.readAuthorizedTranscriptionMidi('../safe.mid'));
 });
 
-test('V3.7 abort kills the AMT worker process group and awaits temporary-directory cleanup', async (t) => {
+test('V3.8 abort kills the stereo AMT worker process group and awaits temporary-directory cleanup', async (t) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'v37-worker-'));
   const modelDir = path.join(root, 'models'), modelSubdir = path.join(root, 'models', 'basic_pitch');
   await fs.mkdir(modelSubdir, { recursive: true, mode: 0o700 });
   await fs.writeFile(path.join(modelSubdir, 'nmp.onnx'), 'mock', { mode: 0o400 });
+  const hub = path.join(modelDir, 'hub'), checkpoints = path.join(hub, 'checkpoints');
+  await fs.mkdir(checkpoints, { recursive: true });
+  await fs.writeFile(path.join(checkpoints, '955717e8-8726e21a.th'), 'mock', { mode: 0o400 });
+  await fs.chmod(checkpoints, 0o500); await fs.chmod(hub, 0o500);
   await fs.chmod(modelSubdir, 0o500); await fs.chmod(modelDir, 0o500);
   const marker = path.join(root, 'worker.json'), pythonShim = path.join(root, 'python-shim');
-  await fs.writeFile(pythonShim, `#!/usr/bin/env python3\nimport json,os,subprocess,sys,time\nif '--probe' in sys.argv:\n print(json.dumps({'available': True, 'device': 'cpu'})); sys.exit(0)\np=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)'])\nopen(${JSON.stringify(marker)},'w').write(json.dumps({'pid':p.pid,'cwd':os.getcwd()}))\nwhile True: time.sleep(1)\n`, { mode: 0o700 });
+  await fs.writeFile(pythonShim, `#!/usr/bin/env python3\nimport json,os,subprocess,sys,time,wave\nif '--probe' in sys.argv:\n print(json.dumps({'available': True, 'device': 'cpu'})); sys.exit(0)\nwith wave.open(sys.argv[sys.argv.index('--input')+1], 'rb') as audio:\n assert audio.getframerate() == 44100 and audio.getnchannels() == 2\nos.mkdir('stems-fixture')\nopen('stems-fixture/drums.wav','wb').close()\np=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)'])\nopen(${JSON.stringify(marker)},'w').write(json.dumps({'pid':p.pid,'cwd':os.getcwd()}))\nwhile True: time.sleep(1)\n`, { mode: 0o700 });
   const pythonDir = path.join(root, 'venv', 'bin'), python = path.join(pythonDir, 'python');
   await fs.mkdir(pythonDir, { recursive: true }); await fs.symlink(pythonShim, python);
   const previousPython = process.env.HME_AMT_PYTHON, previousModel = process.env.HME_AMT_MODEL_DIR;
@@ -209,23 +213,25 @@ test('V3.7 abort kills the AMT worker process group and awaits temporary-directo
   const groups = new SubprocessGroupRegistry();
   t.after(async () => {
     await groups.closeAll(); await fs.chmod(modelDir, 0o700).catch(() => {}); await fs.chmod(modelSubdir, 0o700).catch(() => {});
+    await fs.chmod(hub, 0o700).catch(() => {}); await fs.chmod(checkpoints, 0o700).catch(() => {});
     await fs.rm(root, { recursive: true, force: true });
     if (previousPython === undefined) delete process.env.HME_AMT_PYTHON; else process.env.HME_AMT_PYTHON = previousPython;
     if (previousModel === undefined) delete process.env.HME_AMT_MODEL_DIR; else process.env.HME_AMT_MODEL_DIR = previousModel;
   });
-  const registry = new TranscriptionRegistry([new BasicPitchOnnxProvider(groups)], { includeBuiltinAmt: false });
+  const registry = new TranscriptionRegistry([new DemucsBasicPitchProvider(groups)], { includeBuiltinAmt: false });
   assert.equal((await fs.lstat(python)).isSymbolicLink(), true, 'standard venv Python symlinks are accepted');
   assert.equal((await fs.stat(python)).mode & 0o111 ? true : false, true);
   assert.equal((await fs.stat(modelDir)).mode & 0o222 ? true : false, false);
-  const providerStatus = (await registry.listProviders(new AbortController().signal)).find((entry) => entry.id === 'basic_pitch_onnx');
+  const providerStatus = (await registry.listProviders(new AbortController().signal)).find((entry) => entry.id === 'demucs_basic_pitch');
   assert.equal(providerStatus?.available, true, JSON.stringify(providerStatus));
   const audio = audioFixture();
   const reading: any = { sha256: 'c'.repeat(64), audio_id: 'audio:test', reading_key: 'reading:test', source_ref: 'test',
     analyzed_range_seconds: { start: 0, end: 1 }, truncated: false, facts: { rms_dbfs: -30, non_silent: true },
     musical: { tempo: { status: 'estimated', bpm: 120 }, meter: { status: 'estimated', numerator: 4, denominator: 4 }, low_confidence_warnings: [] } };
   const controller = new AbortController();
+  const snapshot = { bytes: audio.bytes, sha256: reading.sha256, extension: '.wav', source_ref: reading.source_ref };
   const pending = registry.transcribe({ mono: audio.mono, sampleRate: audio.sampleRate } as any, reading,
-    { provider: 'basic_pitch_onnx', signal: controller.signal });
+    { provider: 'demucs_basic_pitch', signal: controller.signal, snapshot, decoder: groups });
   for (let index = 0; index < 200; index++) {
     try { await fs.access(marker); break; } catch { await new Promise((resolve) => setTimeout(resolve, 10)); }
   }
@@ -359,7 +365,7 @@ test('V3.7.1 worker is valid Python and keeps Basic Pitch output as one JSON pro
   await fs.writeFile(path.join(basicPitchDir, 'nmp.onnx'), 'fixture', { mode: 0o400 });
   await fs.chmod(basicPitchDir, 0o500); await fs.chmod(modelDir, 0o500);
   const harness = path.join(root, 'harness.py');
-  await fs.writeFile(harness, `import json, os, runpy, sys, types\nworker, input_path, model_dir = sys.argv[1:]\nos.environ['HME_AMT_MODEL_DIR'] = model_dir\nnumpy = types.ModuleType('numpy')\nclass Samples:\n    ndim = 1\n    def __len__(self): return 90 * 22050\nnumpy_module = numpy\nsoundfile = types.ModuleType('soundfile')\nsoundfile.read = lambda *args, **kwargs: (Samples(), 22050)\ninference = types.ModuleType('basic_pitch.inference')\ndef predict(*args, **kwargs):\n    print('Predicting MIDI for input')\n    return None, None, [(86.93, 87.23, 43, 0.61, []), (-1, 1, 60, 0.5, []), (1, 1, 62, 0.5, [])]\ninference.predict = predict\nbasic_pitch = types.ModuleType('basic_pitch')\nbasic_pitch.__path__ = []\nsys.modules.update({'numpy': numpy_module, 'soundfile': soundfile, 'basic_pitch': basic_pitch, 'basic_pitch.inference': inference})\nsys.argv = [worker, '--mode', 'basic_pitch_onnx', '--input', input_path, '--bpm', '120']\nrunpy.run_path(worker, run_name='__main__')\n`, { mode: 0o600 });
+  await fs.writeFile(harness, `import json, os, runpy, sys, types\nworker, input_path, model_dir = sys.argv[1:]\nos.environ['HME_AMT_MODEL_DIR'] = model_dir\nnumpy = types.ModuleType('numpy')\nclass Samples:\n    ndim = 1\n    def __len__(self): return 90 * 22050\nnumpy_module = numpy\nsoundfile = types.ModuleType('soundfile')\nsoundfile.info = lambda path: types.SimpleNamespace(channels=1, samplerate=22050, frames=len(Samples()))\ninference = types.ModuleType('basic_pitch.inference')\ndef predict(*args, **kwargs):\n    print('Predicting MIDI for input')\n    return None, None, [(86.93, 87.23, 43, 0.61, []), (-1, 1, 60, 0.5, []), (1, 1, 62, 0.5, [])]\ninference.predict = predict\nbasic_pitch = types.ModuleType('basic_pitch')\nbasic_pitch.__path__ = []\nsys.modules.update({'numpy': numpy_module, 'soundfile': soundfile, 'basic_pitch': basic_pitch, 'basic_pitch.inference': inference})\nsys.argv = [worker, '--mode', 'basic_pitch_onnx', '--input', input_path, '--bpm', '120']\nrunpy.run_path(worker, run_name='__main__')\n`, { mode: 0o600 });
   const output = execFileSync('python3', ['-B', harness, worker, input, modelDir], { encoding: 'utf8', env: await weightStatEnv(modelDir) });
   const result = JSON.parse(output);
   assert.equal(result.protocol_version, 1);
@@ -474,7 +480,7 @@ test('V3.7.2 AMT worker normalization handles 171.7 BPM duplicate drum ticks and
   await fs.writeFile(path.join(basicPitchDir, 'nmp.onnx'), 'fixture', { mode: 0o400 });
   await fs.chmod(basicPitchDir, 0o500); await fs.chmod(modelDir, 0o500);
   const harness = path.join(root, 'worker-harness.py');
-  await fs.writeFile(harness, `import json, os, runpy, sys, types\nworker, input_path, model_dir = sys.argv[1:]\nos.environ['HME_AMT_MODEL_DIR'] = model_dir\nclass Samples:\n    ndim = 1\n    def __len__(self): return 45 * 22050\nnumpy = types.ModuleType('numpy')\nsoundfile = types.ModuleType('soundfile')\nsoundfile.read = lambda *args, **kwargs: (Samples(), 22050)\ninference = types.ModuleType('basic_pitch.inference')\ndef predict(*args, **kwargs):\n    return None, None, [(44.80, 44.90, 60, 0.5, []), (44.805, 44.92, 60, 0.9, []), (44.70, 45.1, 62, 0.7, [])]\ninference.predict = predict\nbasic_pitch = types.ModuleType('basic_pitch')\nbasic_pitch.__path__ = []\nsys.modules.update({'numpy': numpy, 'soundfile': soundfile, 'basic_pitch': basic_pitch, 'basic_pitch.inference': inference})\nsys.argv = [worker, '--mode', 'basic_pitch_onnx', '--input', input_path, '--bpm', '171.7']\nrunpy.run_path(worker, run_name='__main__')\n`, { mode: 0o600 });
+  await fs.writeFile(harness, `import json, os, runpy, sys, types\nworker, input_path, model_dir = sys.argv[1:]\nos.environ['HME_AMT_MODEL_DIR'] = model_dir\nclass Samples:\n    ndim = 1\n    def __len__(self): return 45 * 22050\nnumpy = types.ModuleType('numpy')\nsoundfile = types.ModuleType('soundfile')\nsoundfile.info = lambda path: types.SimpleNamespace(channels=1, samplerate=22050, frames=len(Samples()))\ninference = types.ModuleType('basic_pitch.inference')\ndef predict(*args, **kwargs):\n    return None, None, [(44.80, 44.90, 60, 0.5, []), (44.805, 44.92, 60, 0.9, []), (44.70, 45.1, 62, 0.7, [])]\ninference.predict = predict\nbasic_pitch = types.ModuleType('basic_pitch')\nbasic_pitch.__path__ = []\nsys.modules.update({'numpy': numpy, 'soundfile': soundfile, 'basic_pitch': basic_pitch, 'basic_pitch.inference': inference})\nsys.argv = [worker, '--mode', 'basic_pitch_onnx', '--input', input_path, '--bpm', '171.7']\nrunpy.run_path(worker, run_name='__main__')\n`, { mode: 0o600 });
   const workerOutput = JSON.parse(execFileSync('python3', ['-B', harness, worker, input, modelDir], { encoding: 'utf8', env: await weightStatEnv(modelDir) }));
   const helperHarness = path.join(root, 'normalizer-harness.py');
   await fs.writeFile(helperHarness, `import json, runpy, sys\nmodule = runpy.run_path(sys.argv[1], run_name='amt_worker_test')\nmax_beats = (45 * 22050 / 22050) * 171.7 / 60.0\nnotes = [{'start': 128.60, 'length': 0.08, 'pitch': 42, 'velocity': 50}, {'start': 128.6001, 'length': 0.08, 'pitch': 42, 'velocity': 90}, {'start': 128.70, 'length': 0.08, 'pitch': 42, 'velocity': 70}, {'start': 128.74, 'length': 0.08, 'pitch': 42, 'velocity': 60}, {'start': 128.77, 'length': 0.08, 'pitch': 42, 'velocity': 127}]\nprint(json.dumps(module['normalize_notes'](notes, max_beats)))\n`, { mode: 0o600 });

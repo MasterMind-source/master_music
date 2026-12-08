@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
 import { IntegrationError } from './contracts.js';
+import { AMT_MAX_STEREO_BYTES } from './audio-ingest.js';
 import { SubprocessGroupRegistry } from './subprocess-groups.js';
 import {
   type AudioTranscriptionProvider, type ProviderAvailability, type TranscribedTrackData,
@@ -20,10 +21,10 @@ const MAX_STDERR = 64 * 1024;
 const LIMITATIONS = ['Local community model; output requires human audition.', 'Offline environment variables are application-level controls, not an OS network sandbox.'];
 const workerResponseSchema = z.object({
   protocol_version: z.literal(1),
-  tracks: z.array(z.object({ name: z.string().min(1).max(128), role: z.enum(['melody', 'lead', 'harmony', 'bass', 'drums', 'strings']),
+  tracks: z.array(z.object({ name: z.string().min(1).max(128), stem_name: z.string().min(1).max(128).optional(), role: z.enum(['melody', 'lead', 'harmony', 'bass', 'drums', 'strings']),
     channel: z.number().int().min(0).max(15), program: z.number().int().min(0).max(127).optional(),
     confidence: z.number().finite().min(0).max(1), notes: z.array(z.object({ start: z.number().finite().nonnegative(),
-      length: z.number().finite().positive(), pitch: z.number().int().min(0).max(127), velocity: z.number().int().min(1).max(127) }).strict()).max(20_000) }).strict()).max(16),
+      length: z.number().finite().positive(), pitch: z.number().int().min(0).max(127), velocity: z.number().int().min(1).max(127), confidence: z.number().finite().min(0).max(1).optional() }).strict()).max(20_000) }).strict()).max(16),
   device: z.enum(['cpu', 'cuda']),
 }).strict();
 const probeResponseSchema = z.object({ available: z.boolean(), device: z.enum(['cpu', 'cuda']).optional(), reason: z.string().max(80).optional() }).strict();
@@ -73,14 +74,21 @@ function envConfig(provider: string) {
   }
   weightStats[basicPitch] = basicPitchIdentity;
   if (provider === 'demucs_basic_pitch') {
-    const checkpoint = 'hub/checkpoints/955717e8-8726e21a.th';
-    const legacy = 'htdemucs/demucs.th';
-    const checkpointIdentity = readonlyWeightIdentity(checkpoint);
-    const demucsIdentity = checkpointIdentity ?? readonlyWeightIdentity(legacy);
-    if (!demucsIdentity) {
+    const checkpoints = ['hub/checkpoints/5c90dfd2-34c22ccb.th', 'hub/checkpoints/955717e8-8726e21a.th', 'htdemucs/demucs.th'];
+    for (const relative of checkpoints) {
+      try { lstatSync(path.join(realRoot, relative)); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        throw new IntegrationError('precondition', 'amt_model_weight_identity_mismatch');
+      }
+      const identity = readonlyWeightIdentity(relative);
+      if (!identity) throw new IntegrationError('precondition', 'amt_model_weight_identity_mismatch');
+      weightStats[relative] = identity;
+      break;
+    }
+    if (Object.keys(weightStats).length === 1) {
       throw new IntegrationError('precondition', 'amt_model_weights_missing', false, 'mount_the_required_local_model_weights');
     }
-    weightStats[checkpointIdentity ? checkpoint : legacy] = demucsIdentity;
   }
   const timeoutRaw = process.env.HME_AMT_TIMEOUT_MS;
   const timeout = timeoutRaw === undefined ? 180_000 : Number(timeoutRaw);
@@ -90,14 +98,26 @@ function envConfig(provider: string) {
   return { python, modelDir: realRoot, weightStats, timeout: provider === 'demucs_basic_pitch' ? timeout : 45_000 };
 }
 
-function wavPcm16(input: TranscriptionInput): Buffer {
-  const dataBytes = input.mono.length * 2;
+export function wavPcm16(input: Pick<TranscriptionInput, 'mono' | 'sampleRate' | 'stereo'>): Buffer {
+  const stereo = input.stereo;
+  if (stereo && stereo.left.length !== stereo.right.length) {
+    throw new IntegrationError('invalid_input', 'invalid_amt_stereo_pcm');
+  }
+  const frames = stereo ? stereo.left.length : input.mono.length;
+  const channels = stereo ? 2 : 1;
+  const sampleRate = stereo ? stereo.sampleRate : input.sampleRate;
+  const dataBytes = frames * channels * 2;
+  if (stereo && dataBytes * 2 > AMT_MAX_STEREO_BYTES) throw new IntegrationError('execution_failed', 'amt_stereo_resource_limit_exceeded');
   const out = Buffer.alloc(44 + dataBytes);
   out.write('RIFF', 0); out.writeUInt32LE(36 + dataBytes, 4); out.write('WAVEfmt ', 8);
-  out.writeUInt32LE(16, 16); out.writeUInt16LE(1, 20); out.writeUInt16LE(1, 22);
-  out.writeUInt32LE(input.sampleRate, 24); out.writeUInt32LE(input.sampleRate * 2, 28);
-  out.writeUInt16LE(2, 32); out.writeUInt16LE(16, 34); out.write('data', 36); out.writeUInt32LE(dataBytes, 40);
-  for (let i = 0; i < input.mono.length; i++) out.writeInt16LE(Math.round(Math.max(-1, Math.min(1, input.mono[i]!)) * 32767), 44 + i * 2);
+  out.writeUInt32LE(16, 16); out.writeUInt16LE(1, 20); out.writeUInt16LE(channels, 22);
+  out.writeUInt32LE(sampleRate, 24); out.writeUInt32LE(sampleRate * channels * 2, 28);
+  out.writeUInt16LE(channels * 2, 32); out.writeUInt16LE(16, 34); out.write('data', 36); out.writeUInt32LE(dataBytes, 40);
+  for (let i = 0; i < frames; i++) {
+    const left = stereo ? stereo.left[i]! : input.mono[i]!;
+    out.writeInt16LE(Math.round(Math.max(-1, Math.min(1, left)) * 32767), 44 + i * channels * 2);
+    if (stereo) out.writeInt16LE(Math.round(Math.max(-1, Math.min(1, stereo.right[i]!)) * 32767), 46 + i * channels * 2);
+  }
   return out;
 }
 
@@ -108,13 +128,13 @@ async function workerCall(registry: SubprocessGroupRegistry, config: ReturnType<
     const wavPath = path.join(directory, 'input.wav');
     let safeToRemove = true;
     try {
-      if (input) await writeFile(wavPath, wavPcm16(input), { flag: 'wx', mode: 0o600 });
+      if (input) await writeFile(wavPath, wavPcm16(input), { flag: 'wx', mode: 0o600, signal: combined });
       if (combined.aborted) throw new IntegrationError('execution_failed', 'audio_transcription_cancelled');
       const cache = path.join(directory, 'cache');
       const env = { PATH: process.env.PATH || '/usr/bin:/bin', LANG: 'C', LC_ALL: 'C',
         HME_AMT_MODEL_DIR: config.modelDir, HME_AMT_WEIGHT_STAT: JSON.stringify(config.weightStats),
         HF_HUB_OFFLINE: '1', TRANSFORMERS_OFFLINE: '1',
-        TORCH_HOME: config.modelDir, XDG_CACHE_HOME: cache, PIP_DISABLE_PIP_VERSION_CHECK: '1' };
+        TORCH_HOME: config.modelDir, XDG_CACHE_HOME: cache, TMPDIR: directory, PIP_DISABLE_PIP_VERSION_CHECK: '1' };
       const child = spawn(config.python, ['-B', WORKER, ...args, ...(input ? ['--input', wavPath, '--bpm', String(input.bpm)] : [])], {
         cwd: directory, env, shell: false, detached: true, stdio: ['ignore', 'pipe', 'pipe'],
       });
@@ -145,10 +165,14 @@ async function workerCall(registry: SubprocessGroupRegistry, config: ReturnType<
       try {
         const code = await Promise.race([group.closed, terminationFailure]);
         if (failure) throw failure;
-        if (code !== 0) throw new IntegrationError('execution_failed', 'amt_worker_failed');
         let parsed: unknown;
         try { parsed = JSON.parse(output.toString('utf8')); }
-        catch { throw new IntegrationError('execution_failed', 'amt_worker_invalid_json'); }
+        catch { throw new IntegrationError('execution_failed', code === 0 ? 'amt_worker_invalid_json' : 'amt_worker_failed'); }
+        if (code !== 0) {
+          const error = z.object({ error: z.enum(['amt_model_weight_identity_mismatch', 'amt_model_weight_hash_mismatch',
+            'amt_audio_resource_limit_exceeded', 'transcription_note_limit_exceeded']) }).safeParse(parsed);
+          throw new IntegrationError('execution_failed', error.success ? error.data.error : 'amt_worker_failed');
+        }
         return parsed;
       } finally {
         clearTimeout(timer);
