@@ -100,6 +100,42 @@ function sortAndTrim(notes: Note[], channel: number): Note[] {
   }).reverse();
 }
 
+/** Move chord tones by octaves, retaining their pitches within each pitch class. */
+export function separateHarmonyRegister(
+  tracks: readonly AccompanimentTrack[], rendered: ArrangementRecipe['tracks'], leadNotes: readonly Note[], range: BeatRange,
+): void {
+  if (!tracks.some(({ role }) => role === 'harmony')) return;
+  const leadPitches = leadNotes.filter(({ start, length }) => start < range.end && start + length > range.start)
+    .map(({ pitch }) => pitch).sort((a, b) => a - b);
+  if (!leadPitches.length) return;
+  const middle = Math.floor(leadPitches.length / 2);
+  const leadMedian = leadPitches.length % 2 ? leadPitches[middle]!
+    : (leadPitches[middle - 1]! + leadPitches[middle]!) / 2;
+  const roles = new Map(tracks.map((track) => [track.track_id, track]));
+  let bassHigh = -1;
+  for (const { track_id, notes } of rendered) {
+    if (roles.get(track_id)?.role !== 'bass') continue;
+    for (const { pitch } of notes) bassHigh = Math.max(bassHigh, pitch);
+  }
+  const high = Math.max(11, Math.min(64, Math.ceil(leadMedian) - 1));
+  const low = Math.min(45, high - 11);
+  const preferredLow = Math.max(low, bassHigh + 1);
+  const preferredHigh = Math.min(high, Math.floor(leadMedian - 12));
+  for (const events of rendered) {
+    const track = roles.get(events.track_id);
+    if (track?.role !== 'harmony') continue;
+    const shifted = events.notes.map((note) => {
+      const pitchClass = pc(note.pitch);
+      // Relax the octave clearance before allowing a chord tone into the bass register.
+      const pitch = closestPitch(pitchClass, [preferredLow, preferredHigh], note.pitch)
+        ?? closestPitch(pitchClass, [preferredLow, high], note.pitch)
+        ?? closestPitch(pitchClass, [low, high], note.pitch)!;
+      return pitch === note.pitch ? note : { ...note, pitch };
+    });
+    if (shifted.some((note, index) => note !== events.notes[index])) events.notes = sortAndTrim(shifted, track.channel);
+  }
+}
+
 function renderHarmony(pattern: PatternTier['harmony'], bar: Bar, rhythm: Grid, range: PitchRange, energy: number, window: BeatRange) {
   const mode = pattern.mode;
   if (mode === 'tacet') return [];
@@ -210,11 +246,12 @@ function sectionExpression(section: StyleSectionBlueprint) {
   return values.map((value) => Math.max(0, Math.min(127, value + lift)));
 }
 
-function planAccompaniment(spec: ArrangerPatternSpec, blueprint: StyleBlueprint, tracks: readonly AccompanimentTrack[], range: BeatRange): ArrangementRecipe {
+function planAccompaniment(spec: ArrangerPatternSpec, blueprint: StyleBlueprint, tracks: readonly AccompanimentTrack[], range: BeatRange,
+  leadNotes: readonly Note[] = []): ArrangementRecipe {
   const rhythm = grid(blueprint.meter);
   const sections = sectionsInRange(blueprint, range, rhythm.beatsPerBar);
   const bars = barsFor(blueprint, rhythm.beatsPerBar);
-  return {
+  const recipe: ArrangementRecipe = {
     section_ids: sections.map((section) => section.id ?? section.name),
     tracks: tracks.flatMap(({ track_id, role, channel }) => {
       if (!ACCOMPANIMENT_ROLES.some((candidate) => candidate === role) ||
@@ -232,6 +269,8 @@ function planAccompaniment(spec: ArrangerPatternSpec, blueprint: StyleBlueprint,
       return [{ track_id, notes: sortAndTrim(notes.filter((note) => note.start >= range.start && note.start + note.length <= range.end), channel) }];
     }),
   };
+  separateHarmonyRegister(tracks, recipe.tracks, leadNotes, range);
+  return recipe;
 }
 
 function renderBed(spec: ArrangerPatternSpec, bars: Bar[], rhythm: Grid, range: BeatRange) {
@@ -373,9 +412,9 @@ export function compilePatternArranger(input: ArrangerPatternSpec): ArrangerDesc
         return { ...section, active_roles: [...activeRoles, ...extra] };
       }) };
     },
-    planAccompaniment(blueprint, tracks, range) {
+    planAccompaniment(blueprint, tracks, range, leadNotes) {
       checkMeter(blueprint);
-      return planAccompaniment(spec, blueprint, tracks, range);
+      return planAccompaniment(spec, blueprint, tracks, range, leadNotes);
     },
     planGlue(blueprint, tracks, lead, range) {
       checkMeter(blueprint);

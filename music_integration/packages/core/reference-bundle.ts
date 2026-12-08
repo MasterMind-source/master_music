@@ -76,6 +76,23 @@ export interface ReferenceBundle {
   warnings: string[];
 }
 
+function roleRelativeDb(stemRmsDb: Record<string, number>) {
+  const roles: Record<string, string> = { vocals: 'lead', drums: 'drums', bass: 'bass',
+    guitar: 'harmony', piano: 'harmony', other: 'harmony', strings: 'strings' };
+  const vocalIsReference = (stemRmsDb.vocals ?? -Infinity) >= -45;
+  const powers = new Map<string, number>();
+  let loudestStemPower = 0;
+  for (const [stem, db] of Object.entries(stemRmsDb)) {
+    const role = roles[stem];
+    if (!role || !Number.isFinite(db) || db <= -100 || (stem === 'vocals' && !vocalIsReference)) continue;
+    const power = 10 ** (db / 10);
+    powers.set(role, (powers.get(role) ?? 0) + power);
+    loudestStemPower = Math.max(loudestStemPower, power);
+  }
+  const referencePower = vocalIsReference ? powers.get('lead') : loudestStemPower;
+  return referencePower ? Object.fromEntries([...powers].map(([role, power]) => [role, 10 * Math.log10(power / referencePower)])) : {};
+}
+
 export function validateReferenceBundle(raw: unknown): ReferenceBundle {
   const value = z.object({ manifest: referenceManifestSchema, skeleton: referenceSkeletonSchema,
     style: z.unknown(), form: z.unknown(), arranger: z.unknown(), confidence, warnings: z.array(z.string()) }).strict().safeParse(raw);
@@ -89,6 +106,10 @@ export function validateReferenceBundle(raw: unknown): ReferenceBundle {
     skeleton.time_mapping.origin_seconds !== manifest.analyzed_range_seconds.start ||
     (manifest.validity === 'invalidated') !== !!manifest.invalidation) {
     throw new IntegrationError('invalid_input', 'reference_bundle_binding_mismatch');
+  }
+  const mixHint = manifest.mix_balance_hint;
+  if (mixHint && (mixHint.stem_rms_db.vocals ?? -Infinity) < -45) {
+    mixHint.role_relative_db = roleRelativeDb(mixHint.stem_rms_db);
   }
   return { ...value.data, style, form, arranger };
 }
@@ -132,15 +153,8 @@ export function extractReferenceBundle(reading: AudioReadingReport, evidence: {
     entry.confidence = Math.min(entry.confidence, track.confidence);
     roles.set(role, entry);
   }
-  const powers = new Map<string, number>();
-  const stemRoles: Record<string, string> = { vocals: 'lead', drums: 'drums', bass: 'bass', guitar: 'harmony', piano: 'harmony', other: 'harmony', strings: 'strings' };
-  for (const [stem, db] of Object.entries(report.stem_rms_db ?? {})) {
-    const role = stemRoles[stem];
-    if (role && Number.isFinite(db) && db > -100) powers.set(role, (powers.get(role) ?? 0) + 10 ** (db / 10));
-  }
-  const leadPower = powers.get('lead');
   const mixHint = report.stem_rms_db ? { stem_rms_db: report.stem_rms_db,
-    role_relative_db: leadPower ? Object.fromEntries([...powers].map(([role, power]) => [role, 10 * Math.log10(power / leadPower)])) : {} } : undefined;
+    role_relative_db: roleRelativeDb(report.stem_rms_db) } : undefined;
   return validateReferenceBundle({
     manifest: { schema_version: 1, ...ids, source_sha256: reading.sha256, reading_key: reading.reading_key,
       analyzed_range_seconds: reading.analyzed_range_seconds, calibration, analyzer_version: reading.analyzer_version,

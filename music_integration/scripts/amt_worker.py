@@ -251,11 +251,12 @@ def drum_onsets(samples, rate, bpm):
             strength = float(flux[frame, band] / thresholds[i, band])
             peaks.append((int(frame), int(band), attack, strength))
 
-    minimum_gaps = {36: 0.052, 38: 0.048, 42: 0.035, 46: 0.065,
-                    49: 0.20, 51: 0.11, 45: 0.065, 47: 0.065}
+    minimum_gaps = {36: 0.052, 38: 0.048, 42: 0.035, 46: 0.18,
+                    49: 0.20, 51: 0.11, 45: 0.14, 47: 0.14}
     last_hit = {}
     events = []
     open_hat = None
+    last_tom = -math.inf
     for frame, band, attack, strength in sorted(peaks):
         nearby = bands[max(0, frame - 1):frame + 6].max(axis=0)
         onset = max(0, frame * frame_seconds)
@@ -263,6 +264,8 @@ def drum_onsets(samples, rate, bpm):
         if band < 3:
             # Reject spectral leakage from a much stronger adjacent resonance.
             own = nearby[band]
+            if band in (1, 2) and (attack < 0.045 or strength < 1.35 or onset - last_tom < 0.09):
+                continue
             if (band and own < nearby[band - 1] * 0.55) or (band < 2 and own < nearby[band + 1] * 0.65):
                 continue
             pitch = (36, 45, 47)[band]
@@ -276,12 +279,12 @@ def drum_onsets(samples, rate, bpm):
                 return float(energy[i:i + 5, 4].mean()) / attack if i + 5 <= len(energy) else 0
 
             # Decay and spectral color separate short hats from ringing metal.
-            sustain = decay_at(0.075)
+            sustain = min(decay_at(0.045), decay_at(0.075))
             tail = decay_at(0.19)
-            if tail >= 0.24:
+            if sustain >= 0.32 and tail >= 0.24:
                 pitch = 49 if nearby[7] >= nearby[5] * 0.8 else 51
                 duration = 0.32
-            elif sustain >= 0.25:
+            elif sustain >= 0.32 and attack >= 0.04 and strength >= 1.45:
                 pitch, duration = 46, 0.22
             else:
                 pitch, duration = 42, 0.055
@@ -294,6 +297,8 @@ def drum_onsets(samples, rate, bpm):
         if previous_hit is not None and onset - previous_hit < minimum_gaps[pitch]:
             continue
         last_hit[pitch] = onset
+        if pitch in (45, 47):
+            last_tom = onset
         if band == 4:
             last_hit["metal"] = (onset, attack)
         if pitch in (42, 46) and open_hat is not None:
@@ -302,8 +307,9 @@ def drum_onsets(samples, rate, bpm):
         end = min(len(samples) / rate, onset + duration)
         if end <= onset:
             continue
+        weighted_attack = attack * 1.25 if pitch == 38 else attack
         note = {"start": onset * bpm / 60, "length": (end - onset) * bpm / 60, "pitch": pitch,
-                "velocity": round(25 + 102 * min(1, math.sqrt(attack / 0.2))),
+                "velocity": round(25 + 102 * min(1, math.sqrt(weighted_attack / 0.2))),
                 "confidence": round(min(0.98, 0.30 + 0.20 * math.log1p(strength)), 4)}
         events.append(note)
         if pitch == 46:

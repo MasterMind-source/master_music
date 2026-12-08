@@ -131,6 +131,43 @@ print(json.dumps(detect(samples, rate, 120)))
   assert.ok(new Set(notes.map((note) => note.velocity)).size > 3);
 });
 
+test('V4.1 drum worker retains kick, snare backbeats and closed hats over dense guitar bleed', (t) => {
+  if (spawnSync('python3', ['-B', '-c', 'import numpy']).status !== 0) return t.skip('optional NumPy unavailable');
+  const harness = `
+import json, numpy as np, runpy, sys
+detect = runpy.run_path(sys.argv[1])["drum_onsets"]
+rate = 44100
+samples = np.zeros((4 * rate, 2), dtype=np.float32)
+time = np.arange(len(samples)) / rate
+# Modulated harmonics of a low guitar note with saturated upper partials.
+guitar = np.tanh(2 * (np.sin(2 * np.pi * 155 * time) + .6 * np.sin(2 * np.pi * 276 * time)))
+samples[:, 0] = .07 * guitar * (.25 + .75 * np.maximum(0, np.sin(16 * np.pi * time)))
+def hit(at, duration, decay, frequencies, amplitude, channel):
+    time = np.arange(round(duration * rate)) / rate
+    envelope = np.exp(-time / decay) * np.minimum(1, time / .002)
+    signal = sum(np.sin(2 * np.pi * freq * time) for freq in frequencies) / len(frequencies)
+    start = round(at * rate)
+    samples[start:start + len(time), channel] += amplitude * envelope * signal
+for index in range(16):
+    at = .10 + index * .23
+    hit(at, .045, .011, [8800, 10450, 13700], .65, 1)
+    if index % 4 == 0:
+        hit(at, .10, .025, [68], .65, 1)
+    if index % 4 == 2:
+        hit(at, .07, .018, [550, 1100, 1600, 2990], .65, 1)
+    # Short repeated transients with a quieter, sustained high-frequency residue.
+    hit(at + .075, .13, .11, [9000, 10700], .10, 0)
+print(json.dumps(detect(samples, rate, 120)))
+`;
+  const notes = JSON.parse(execFileSync('python3', ['-B', '-c', harness, worker], { encoding: 'utf8' })) as TranscribedTrackData['notes'];
+  const byPitch = (pitch: number) => notes.filter((note) => note.pitch === pitch);
+  assert.equal(byPitch(36).length, 4);
+  assert.equal(byPitch(38).length, 4);
+  assert.equal(byPitch(42).length, 16);
+  assert.ok(byPitch(38).every((note, index) => Math.abs(note.start / 2 - (0.56 + index * 0.92)) < 0.02));
+  assert.deepEqual(notes.filter(({ pitch }) => ![36, 38, 42].includes(pitch)), []);
+});
+
 test('V3.8 transcription keeps same-role stem identities and programs in report and SMF1', async () => {
   const audio = await ingestAudio(snapshot(), new AudioDecodeProcessRegistry());
   const { report: reading } = await readAudioWithBeatGrid(audio);

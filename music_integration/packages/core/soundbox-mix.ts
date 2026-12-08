@@ -6,6 +6,22 @@ import type { StyleBlueprint } from './style-engine.js';
 
 export interface SoundboxReverbPlan { readonly blend: number; readonly room_size: number }
 export type SoundboxMixProfile = 'v31_basic' | 'v32_glued' | 'dry_lofi' | 'wide_cinematic' | 'live_jazz';
+
+export function cabinetEqForPreset(eq: Record<string, number> | undefined,
+  preset?: { preset_id?: string; label?: string; bank?: number; program?: number }) {
+  if (!preset || !(/^(?:sf2\.b0\.p|gm\.p?)(29|30)$/i.test(preset.preset_id ?? '') ||
+      /overdriv|distort/i.test(`${preset.preset_id ?? ''} ${preset.label ?? ''}`) ||
+      ((preset.bank ?? 0) === 0 && (preset.program === 29 || preset.program === 30)))) return eq;
+  // Lite EQ centers the body band at 300 Hz and brackets 3–5 kHz with the 2.5 and 6 kHz bands.
+  return {
+    ...eq,
+    enable: 1,
+    band1_gain: Math.max(eq?.band1_gain ?? 0, 1.5),
+    band3_gain: Math.min(eq?.band3_gain ?? 0, -4.5),
+    band4_gain: Math.min(eq?.band4_gain ?? 0, -4),
+    high_gain: Math.min(eq?.high_gain ?? 0, -5),
+  };
+}
 export interface SoundboxTrackMixPlan {
   readonly track_id: string;
   readonly role: string;

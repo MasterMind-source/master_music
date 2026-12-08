@@ -13,7 +13,7 @@ import { quarterBeatsPerBar } from './arranger-pattern-spec.js';
 import { leadRests, trimBedCollisions } from './arranger-phrasing.js';
 import { listArrangementPresets, registerBuiltinIdiomSeams, resolveArrangementPreset } from './idiom-realizers.js';
 import type { StyleRecipe } from './style-recipe.js';
-import { compilePatternArranger } from './arranger-patterns.js';
+import { compilePatternArranger, separateHarmonyRegister } from './arranger-patterns.js';
 import { validateArrangerPatternSpec, type ArrangerPatternSpec } from './arranger-pattern-spec.js';
 import { resolveRecipeSection, styleRecipeSchema, validateStyleRecipe } from './style-recipe.js';
 
@@ -386,7 +386,7 @@ export function renderGenericSeamSection(
           item === section ? { ...item, active_roles: [track.role] } : item) };
         const rendered = track.role === 'strings'
           ? arranger.planGlue(sectionBlueprint, [track], lead, { start, end })
-          : arranger.planAccompaniment(sectionBlueprint, [track], { start, end }, lead);
+          : arranger.planAccompaniment(sectionBlueprint, [track], { start, end });
         const events = rendered.tracks.find((item) => item.track_id === track.track_id);
         if (events) {
           recipes.get(track.track_id)!.notes.push(...events.notes);
@@ -414,7 +414,9 @@ export function renderGenericSeamSection(
       recipe.cc!.push(...events.cc.filter((event) => event.beat < end));
     }
   }
-  return { section_ids: sectionIds, tracks: [...recipes.values()] };
+  const rendered = [...recipes.values()];
+  if (spec.style_recipe && opts.leadNotes?.length) separateHarmonyRegister(tracks, rendered, opts.leadNotes, range);
+  return { section_ids: sectionIds, tracks: rendered };
 }
 
 export const GENERIC_SEAM_ARRANGER_ID = 'generic_seam';

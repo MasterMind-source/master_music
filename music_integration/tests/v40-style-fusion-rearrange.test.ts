@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { MusicService, parseToolInput, V2_TOOL_NAMES } from '../packages/mcp-server/tools.js';
-import { buildSoundboxMixPlan } from '../packages/core/soundbox-mix.js';
+import { buildSoundboxMixPlan, cabinetEqForPreset } from '../packages/core/soundbox-mix.js';
 import { rearrangeSectionHarmony, sustainedMelody } from '../packages/core/arranger-engine.js';
 import { compileArrangementSpec, renderGenericSeamSection } from '../packages/core/arrangement-spec.js';
 import { BUILTIN_STYLES, generateStyleBlueprint, JAZZ_SWING_OFFSET } from '../packages/core/style-engine.js';
@@ -219,6 +219,38 @@ test('dense multitrack evidence yields usable learned patterns in every energy t
   assert.ok(inferred.spec.glue.chord_degrees!.length >= 3);
 });
 
+test('V4.1 pattern arranger lowers learned high voicings by octaves above Bass', () => {
+  const { spec } = learn();
+  for (const tier of Object.values(spec.accompaniment)) tier.harmony.pitch_range = [71, 83];
+  const blueprint = generateStyleBlueprint(jazz);
+  blueprint.sections = [{ ...blueprint.sections[0]!, start_bar: 0, end_bar: 1,
+    active_roles: ['lead', 'bass', 'harmony'], harmony_progression: ['G'] }];
+  const leadNotes = [{ pitch: 76, start: 0, length: 4, velocity: 100, channel: 1 }];
+  const leadBytes = JSON.stringify(leadNotes);
+  const tracks = [{ track_id: 'harmony', role: 'harmony', channel: 2 }, { track_id: 'bass', role: 'bass', channel: 3 }];
+  const arranger = compilePatternArranger(spec);
+  const before = arranger.planAccompaniment(blueprint, tracks, { start: 0, end: 4 });
+  const after = arranger.planAccompaniment(blueprint, tracks, { start: 0, end: 4 }, leadNotes);
+  const baseline = before.tracks[0]!.notes;
+  const harmony = after.tracks[0]!.notes;
+  const bassHigh = Math.max(...after.tracks[1]!.notes.map(({ pitch }) => pitch));
+  assert.ok(baseline.length > 0 && baseline.every(({ pitch }) => pitch >= 71));
+  assert.equal(harmony.length, baseline.length);
+  assert.ok(harmony.every(({ pitch, start }) => pitch >= 45 && pitch <= 64 && pitch > bassHigh &&
+    baseline.some((note) => note.start === start && note.pitch % 12 === pitch % 12)));
+  assert.equal(JSON.stringify(leadNotes), leadBytes);
+});
+
+test('V4.1 cabinet EQ recognizes GM bank programs, SF2 IDs and preset labels', () => {
+  const eq = cabinetEqForPreset(undefined, { preset_id: 'sf2.b0.p30' })!;
+  assert.ok(eq.band1_gain > 0 && eq.band3_gain < -3 && eq.band4_gain < -3 && eq.high_gain <= -4);
+  for (const preset of [{ program: 29 }, { label: 'Distortion Guitar' }, { preset_id: 'gm.overdriven_guitar' }]) {
+    assert.deepEqual(cabinetEqForPreset(undefined, preset), eq);
+  }
+  assert.equal(cabinetEqForPreset(undefined, { preset_id: 'sf2.b0.p27' }), undefined);
+  assert.equal(cabinetEqForPreset(undefined, { preset_id: 'sf2.b128.p30', bank: 128, program: 30 }), undefined);
+});
+
 test('saved arranger layers and section overrides render independent learned roles and leave Lead byte-identical', async (t) => {
   const workspace = await mkdtemp(path.join(os.tmpdir(), 'music-v40-learned-'));
   const service = new MusicService({ binary: engine, workspace, engineKind: 'lite' });
@@ -256,8 +288,10 @@ test('saved arranger layers and section overrides render independent learned rol
     start_bar: section.start_bar, end_bar: section.end_bar, energy_target: 0.65, energy: 0.65, harmony_progression: section.chords }));
   for (const role of ['drums', 'bass', 'harmony', 'strings']) {
     const track = after.tracks.find((track: { name: string }) => track.name.toLowerCase() === role);
-    const expected = renderGenericSeamSection(spec, blueprint, [{ track_id: track.track_id, role, channel: role === 'drums' ? 9 : 0 }],
-      { start: 0, end: 8 }, { leadNotes: before.tracks[0].notes }).tracks[0]!;
+    const targets = after.tracks.slice(1).map((target: { track_id: string; name: string }) =>
+      ({ track_id: target.track_id, role: target.name.toLowerCase(), channel: target.name === 'Drums' ? 9 : 0 }));
+    const expected = renderGenericSeamSection(spec, blueprint, targets,
+      { start: 0, end: 8 }, { leadNotes: before.tracks[0].notes }).tracks.find(({ track_id }) => track_id === track.track_id)!;
     assert.ok(track.notes.length >= 4, role);
     assert.deepEqual(musicalNotes(track.notes), musicalNotes(expected.notes));
     assert.deepEqual(track.cc, expected.cc);
@@ -274,27 +308,83 @@ test('saved arranger layers and section overrides render independent learned rol
   assert.deepEqual((await service.adapter.call('project_dump')).project, before);
 });
 
-async function learnedBundle() {
+async function learnedBundle(instrumental = false) {
   const mono = Float32Array.from({ length: 22050 * 16 }, (_, i) => Math.sin(i * 2 * Math.PI * 220 / 22050) * 0.2);
   const bytes = wavPcm16({ mono, sampleRate: 22050 });
   const source = { bytes, sha256: createHash('sha256').update(bytes).digest('hex'), extension: '.wav', source_ref: 'test:reference' };
   const audio = await ingestAudio(source, new AudioDecodeProcessRegistry());
   const { report: reading } = await readAudioWithBeatGrid(audio, { bpm_hint: 120, meter_hint: { numerator: 4, denominator: 4 } });
-  const stem_rms_db = { vocals: -15, bass: -19, drums: -21, guitar: -26, piano: -26, other: -120 };
+  const stem_rms_db = instrumental
+    ? { vocals: -76, bass: -22, drums: -23, guitar: -20, piano: -26, other: -120 }
+    : { vocals: -45, bass: -49, drums: -51, guitar: -56, piano: -56, other: -120 };
   const registry = new TranscriptionRegistry([{ id: 'reference_test', version: '1', tier: 'ai_stem_multitrack',
     isAvailable: () => true, transcribe: async () => Object.assign(transcriptionFixture(), { stem_rms_db }) }], { includeBuiltinAmt: false });
   const evidence = await registry.transcribe(audio, reading, { provider: 'reference_test', signal: new AbortController().signal });
   assert.deepEqual(evidence.report.stem_rms_db, stem_rms_db);
   const bundle = extractReferenceBundle(reading, evidence);
   const hint = bundle.manifest.mix_balance_hint!;
-  assert.equal(hint.role_relative_db.lead, 0);
-  assert.ok(Math.abs(hint.role_relative_db.bass! + 4) < 1e-8);
-  assert.ok(Math.abs(hint.role_relative_db.harmony! - (-11 + 10 * Math.log10(2))) < 0.001);
+  if (instrumental) {
+    assert.equal(hint.role_relative_db.lead, undefined);
+    assert.ok(Math.abs(hint.role_relative_db.bass! + 2) < 1e-8);
+    assert.ok(Math.abs(hint.role_relative_db.harmony! - 10 * Math.log10(1 + 10 ** -0.6)) < 1e-8);
+    const saved = structuredClone(bundle);
+    saved.manifest.mix_balance_hint!.role_relative_db = { lead: 0, bass: 54, drums: 53, harmony: 57 };
+    assert.deepEqual(validateReferenceBundle(saved), bundle);
+  } else {
+    assert.equal(hint.role_relative_db.lead, 0);
+    assert.ok(Math.abs(hint.role_relative_db.bass! + 4) < 1e-8);
+    assert.ok(Math.abs(hint.role_relative_db.harmony! - (-11 + 10 * Math.log10(2))) < 0.001);
+  }
   assert.deepEqual(validateReferenceBundle(JSON.parse(JSON.stringify(bundle))), bundle);
   const legacy = extractReferenceBundle(reading, { ...evidence, report: { ...evidence.report, stem_rms_db: undefined } });
   assert.ok(!Object.hasOwn(legacy.manifest, 'mix_balance_hint'));
   return bundle;
 }
+
+test('V4.1 instrumental reference renders a balanced Lite band with cabinet EQ and protected Lead', async (t) => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), 'music-v41-band-'));
+  const service = new MusicService({ binary: engine, workspace, engineKind: 'lite' });
+  t.after(async () => { await service.close(); await rm(workspace, { recursive: true, force: true }); });
+  const bundle = await learnedBundle(true);
+  await service.referenceBundles.savePreview(service.referenceBundles.preview(bundle).preview_id, { allow_low_confidence_save: true });
+  await service.start();
+  await service.invoke('music_project', { action: 'create', name: 'V4.1 instrumental band' });
+  await service.invoke('music_arrange', { action: 'setup_from_blueprint', style_id: 'pop_ballad', total_bars: 8,
+    roles: ['lead', 'drums', 'bass', 'harmony', 'strings'], apply_soundbox_mix: true, soundbox_mix_profile: 'v32_glued' });
+  const before = (await service.adapter.call('project_dump')).project;
+  const lead = before.tracks.find(({ name }: { name: string }) => /lead/i.test(name));
+  await service.invoke('music_arrange', { action: 'edit_midi', track_id: lead.track_id,
+    notes: [{ pitch: 76, start: 0, length: 3.5, velocity: 106 }, { pitch: 84, start: 4, length: 3, velocity: 112 }],
+    cc: [{ controller: 11, beat: 0, value: 110 }] });
+  const leadBefore = JSON.stringify((await service.adapter.call('project_dump')).project.tracks.find(
+    ({ track_id }: { track_id: string }) => track_id === lead.track_id));
+  const pattern = bundle.manifest.arranger_id;
+  const result = await service.invoke('music_arrange', { ...request, style_recipe: { ...recipe,
+    form_layer: { form_id: bundle.manifest.form_id }, harmony_layer: { style_id: bundle.manifest.style_id },
+    arrangement_layers: { drums_groove: pattern, bass: pattern, harmony_comping: pattern, strings_pad: pattern, lead_phrasing: 'inherit' },
+    instrument_layer: { role_sound_overrides: { harmony: { sound_id: 'sf2.fluidr3_gm', preset_id: 'gm.overdriven_guitar' } } },
+    mix_layer: { preset: 'v32_glued' },
+  } });
+  const { project } = await service.adapter.call('project_dump');
+  assert.equal(JSON.stringify(project.tracks.find(({ track_id }: { track_id: string }) => track_id === lead.track_id)), leadBefore);
+  const harmony = project.tracks.find(({ name }: { name: string }) => /harmony/i.test(name));
+  const bass = project.tracks.find(({ name }: { name: string }) => /bass/i.test(name));
+  assert.ok(harmony.notes.length > 0 && harmony.notes.every(({ pitch }: { pitch: number }) =>
+    pitch >= 45 && pitch <= 64 && pitch > Math.max(...bass.notes.map((note: { pitch: number }) => note.pitch))));
+  const eq = harmony.effects.find(({ effect_id }: { effect_id: string }) => effect_id === 'eq').parameters;
+  assert.ok(eq.band1_gain > 0 && eq.band3_gain < -3 && eq.band4_gain < -3 && eq.high_gain <= -4);
+  const harmonyBalance = result.mix_balance.tracks.find(({ role }: { role: string }) => role === 'harmony');
+  assert.equal(harmonyBalance.target_relative_db, -3.5);
+  const measure = async (track_id?: string) => {
+    const file = path.join(workspace, `measure-${track_id ?? 'master'}.wav`);
+    await service.adapter.call(track_id ? 'export_stem' : 'export_wav', { path: file, track_id, start_beat: 0, end_beat: 8, tail_seconds: 0 });
+    return analyzeWavBuffer(await fs.readFile(file));
+  };
+  assert.ok((await measure(harmony.track_id)).rms_dbfs < (await measure(lead.track_id)).rms_dbfs);
+  const master = await measure();
+  assert.equal(master.clipped_samples, 0);
+  assert.ok(master.crest_factor_db >= 13, `master crest: ${master.crest_factor_db} dB`);
+});
 
 test('reference stem levels calibrate real Lite sound-pack stems within 12 dB of Lead, with bounded gain and rollback', async (t) => {
   const workspace = await mkdtemp(path.join(os.tmpdir(), 'music-v40-balanced-'));

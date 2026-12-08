@@ -38,7 +38,7 @@ import {
   ArrangementSpec, compileArrangementSpec, compileGenericSeamArranger, GENERIC_SEAM_ARRANGER_ID, renderGenericSeamSection, resolveSectionRealizer,
 } from '../core/arrangement-spec.js';
 import { registerBuiltinIdiomSeams } from '../core/idiom-realizers.js';
-import { buildSoundboxMixPlan } from '../core/soundbox-mix.js';
+import { buildSoundboxMixPlan, cabinetEqForPreset } from '../core/soundbox-mix.js';
 import { recipeSkeletonSchema, styleRecipeSchema, resolveRecipeSection, type StyleRecipe } from '../core/style-recipe.js';
 import { swingGridBeat } from '../core/arrangement-seam-core.js';
 import { ParsedMidi, parseMidiBuffer } from '../core/midi-io.js';
@@ -278,6 +278,9 @@ function inferRoleFromTrack(t: any): string {
 }
 
 const REARRANGE_ROLES = new Set<string>([...ACCOMPANIMENT_ROLES, 'strings']);
+const REARRANGE_ROLE_BANDS: Record<string, [number, number]> = {
+  drums: [-2, 0], bass: [-4, -1.5], harmony: [-6, -3.5], strings: [-12, -9],
+};
 
 type ProjectEffect = { effect_id: string; parameters: Record<string, number> };
 interface RearrangementTrack extends Omit<TrackSummary, 'notes' | 'cc' | 'mix' | 'sound_binding'> {
@@ -1676,7 +1679,8 @@ export class MusicService {
         }
         const track = project.tracks.find((item) => item.track_id === track_id)!;
         // Keep the measured reference relationship within an audible band-level budget.
-        const target = Math.max(-10, Math.min(0, relativeDb[role] ?? (role === 'strings' ? -10 : -6)));
+        const [minimum, maximum] = REARRANGE_ROLE_BANDS[role]!;
+        const target = Math.max(minimum, Math.min(maximum, relativeDb[role] ?? minimum));
         const requested = leadRms + target - signal.rms_dbfs;
         const delta = Math.max(-12, Math.min(12, requested, -3 - signal.peak_dbfs));
         const gainPoints = track.automation.filter((item) => item.parameter === 'gain_db')
@@ -1761,8 +1765,10 @@ export class MusicService {
     const { pack_id: packId, role_sound_overrides: overrides } = recipe.instrument_layer;
     const pack = packId ? (await this.adapter.call('sound_pack_get', { pack_id: packId })).pack : undefined;
     const hasOverrides = Object.keys(overrides ?? {}).some((item) => REARRANGE_ROLES.has(item));
-    const catalog = pack || hasOverrides ? (await this.adapter.call('sound_catalog')).resources as Array<{
-      sound_id: string; availability: string; presets?: Array<{ preset_id: string; midi_channel?: number }>;
+    const hasBoundHarmony = targets.some((track) => role(track) === 'harmony' && track.sound_binding);
+    const catalog = pack || hasOverrides || hasBoundHarmony ? (await this.adapter.call('sound_catalog')).resources as Array<{
+      sound_id: string; availability: string;
+      presets?: Array<{ preset_id: string; midi_channel?: number; label?: string; bank?: number; program?: number }>;
     }> : [];
     const plans = targets.map((track) => {
       const trackRole = role(track) as keyof NonNullable<StyleRecipe['instrument_layer']['role_sound_overrides']>;
@@ -1795,17 +1801,23 @@ export class MusicService {
       bundles.find(({ manifest }) => Object.hasOwn(pattern_arrangers, manifest.arranger_id) || sectionStyles.has(manifest.style_id));
     if (bundle?.manifest.validity === 'invalidated') throw new IntegrationError('precondition', 'reference_bundle_invalidated');
     const calibrate = !!balanceId || !!bundle || recipe.mix_layer.calibrate_band === true;
-    const tracks = plans.map(({ track, track_id, channel, binding }) => {
+    const tracks = plans.map(({ track, track_id, channel, binding, role }) => {
       const events = generated.tracks.find((item) => item.track_id === track_id);
       const trackMix = mix.tracks.find((item) => item.track_id === track_id)!;
       const sectionPan = trackMix.section_pan;
+      const effectiveBinding = binding ?? track.sound_binding;
+      const preset = role !== 'drums' && effectiveBinding
+        ? catalog.find(({ sound_id }) => sound_id === effectiveBinding.sound_id)?.presets?.find(
+          ({ preset_id }) => preset_id === effectiveBinding.preset_id) ?? effectiveBinding
+        : undefined;
       const automation = track.automation.filter((item) => item.parameter !== 'pan' && item.parameter !== 'gain_db')
         .map((item) => item.parameter === 'cc' && binding ? { ...item, channel } : item);
       return {
         track_id, notes: events?.notes ?? [], cc: events?.cc ?? [],
         ...(binding ? { sound_binding: binding } : {}),
         mix: { pan: trackMix.pan },
-        effects: replaceMixEffects(track.effects, { eq: trackMix.eq, reverb: trackMix.reverb ? { ...trackMix.reverb } : undefined }),
+        effects: replaceMixEffects(track.effects, { eq: cabinetEqForPreset(trackMix.eq, preset),
+          reverb: trackMix.reverb ? { ...trackMix.reverb } : undefined }),
         automation: [...automation, { parameter: 'gain_db', points: trackMix.gain_automation.map((section) => ({
           beat: section.start_bar * beats, value: Math.max(-120, Math.min(6, track.mix.gain_db + section.gain_db)), curve: 'step',
         })) }, ...(sectionPan ? [{ parameter: 'pan', points: sectionPan.map((section) => ({
@@ -1815,8 +1827,9 @@ export class MusicService {
     });
     const adapted = leadPlans.filter(({ track, notes }) => notes.some((note, index) => note !== track.notes[index]));
     const master = { effects: replaceMixEffects(project.master.effects, {
-      compressor: mix.master_compressor, limiter: mix.master_limiter ?? (calibrate
-        ? { enable: 1, drive_db: 0, ceiling_db: -1, release_ms: 60 } : undefined),
+      compressor: mix.master_compressor, limiter: calibrate
+        ? { enable: 1, ceiling_db: -1, release_ms: 60, ...mix.master_limiter, drive_db: 0 }
+        : mix.master_limiter,
     }) };
     const priorArrangement = previous ?? { blueprint: original, arrangement_spec: compileArrangementSpec(original) };
     const snapshot: RearrangementCheckpoint = {
