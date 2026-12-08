@@ -8,7 +8,8 @@ const layers = z.object({
   drums_groove: id, bass: id, harmony_comping: id, strings_pad: id, lead_phrasing: id,
 }).strict();
 const mix = z.object({
-  preset: z.enum(recipeMixPresets), reverb_scale: z.number().finite().min(0).max(4).optional(),
+  preset: z.enum(recipeMixPresets), balance_from_bundle_id: id.optional(),
+  calibrate_band: z.boolean().optional(), reverb_scale: z.number().finite().min(0).max(4).optional(),
   width_scale: z.number().finite().min(0).max(2).optional(),
 }).strict();
 const binding = z.union([id, z.object({ sound_id: id, preset_id: id.optional() }).strict()]);

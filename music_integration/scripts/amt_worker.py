@@ -402,6 +402,7 @@ def transcribe(args, cleanup):
                     "confidence": 0.7 if notes else 0.0, "notes": notes}
 
         tracks = []
+        stem_rms_db = {}
         device = "cpu"
         if args.mode == "basic_pitch_onnx":
             tracks.append(notes_for(args.input, "lead", 0, "Lead", 0))
@@ -431,6 +432,14 @@ def transcribe(args, cleanup):
                     continue
                 role, channel, program, name = STEM_TRACKS[source]
                 stem_path = str(directory / (source + ".wav"))
+                # Measure the separated stereo audio, before transcription and without
+                # peak normalization. Streaming blocks avoid another full-stem allocation.
+                square_sum, sample_count = 0.0, 0
+                with sf.SoundFile(stem_path) as stem_audio:
+                    for block in stem_audio.blocks(blocksize=65536, dtype="float32", always_2d=True):
+                        square_sum += float(np.sum(block.astype(np.float64) ** 2))
+                        sample_count += block.size
+                stem_rms_db[source] = round(10 * math.log10(max(1e-12, square_sum / max(1, sample_count))), 4)
                 if source == "drums":
                     drum, sample_rate = sf.read(stem_path, dtype="float32", always_2d=True)
                     drum_notes = normalize_notes(drum_onsets(drum, sample_rate, bpm), max_beats)
@@ -444,7 +453,8 @@ def transcribe(args, cleanup):
         if sum(len(track["notes"]) for track in tracks) > 20000:
             emit({"error": "transcription_note_limit_exceeded"})
             return 3
-        emit({"protocol_version": 1, "tracks": tracks, "device": device})
+        emit({"protocol_version": 1, "tracks": tracks, "device": device,
+              **({"stem_rms_db": stem_rms_db} if stem_rms_db else {})})
         return 0
     except ModelWeightIdentityError as error:
         emit({"error": str(error)})

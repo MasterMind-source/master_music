@@ -29,9 +29,14 @@ function barsFor(blueprint: StyleBlueprint, beatsPerBar: number) {
     if (!section.harmony_progression.length) throw new IntegrationError('precondition', 'arranger_section_harmony_missing');
     return Array.from({ length: section.end_bar - section.start_bar }, (_, index) => {
       const bar = section.start_bar + index;
-      return { bar, index, section, start: bar * beatsPerBar, end: (bar + 1) * beatsPerBar,
-        chord: parseChordSymbol(section.harmony_progression[index % section.harmony_progression.length]!) };
-    });
+      const chords = section.harmony_progression[index % section.harmony_progression.length]!.split('|');
+      return chords.map((symbol, part) => ({ bar, index, section,
+        gridStart: bar * beatsPerBar,
+        start: (bar + part / chords.length) * beatsPerBar,
+        end: (bar + (part + 1) / chords.length) * beatsPerBar,
+        chord: parseChordSymbol(symbol),
+      }));
+    }).flat();
   });
 }
 
@@ -107,14 +112,15 @@ function renderHarmony(pattern: PatternTier['harmony'], bar: Bar, rhythm: Grid, 
   const arpeggiated = fingerpick || mode === 'ostinato_pulse';
   const steps = (pattern.onset_steps ?? (
     mode === 'sustained_pad' ? [0] : arpeggiated ? rhythm.subdivisions : mode === 'strum_groove' ? rhythm.beats : rhythm.accents
-  )).filter((step) => rhythm.steps.includes(step));
+  )).filter((step) => rhythm.steps.includes(step) &&
+    bar.gridStart + step / STEPS_PER_BEAT >= bar.start && bar.gridStart + step / STEPS_PER_BEAT < bar.end);
   const notes: Note[] = [];
   const pickOrder = rhythm.subdivisions.length === 6 ? [0, 1, 2, 1, 2, 1] : [0, 1, 2, 1, 3, 2, 1, 2];
   const pulse = rhythm.compound ? rhythm.accents : rhythm.beats;
   const gate = pattern.gate ?? (mode === 'sustained_pad' ? 0.96 : mode === 'orchestral_spread' ? 0.7 : 0.53);
   const velocity = pattern.velocity ?? energyVelocity(energy);
   steps.forEach((step, index) => {
-    const start = bar.start + step / STEPS_PER_BEAT;
+    const start = bar.gridStart + step / STEPS_PER_BEAT;
     const accent = rhythm.accents.includes(step);
     if (fingerpick) {
       const end = Math.min(bar.end, window.end);
@@ -124,7 +130,7 @@ function renderHarmony(pattern: PatternTier['harmony'], bar: Bar, rhythm: Grid, 
       writableNote(notes, pitches[string], pluck, end, velocity + (string >= 2 ? -7 : accent ? 3 : 0));
       return;
     }
-    const slot = (steps[index + 1] ?? rhythm.beatsPerBar * STEPS_PER_BEAT) / STEPS_PER_BEAT + bar.start - start;
+    const slot = (steps[index + 1] ?? rhythm.beatsPerBar * STEPS_PER_BEAT) / STEPS_PER_BEAT + bar.gridStart - start;
     const selected = arpeggiated ? [pitches[(bar.index + index) % pitches.length]!] : pitches;
     selected.forEach((pitch, voice) => {
       const offset = mode === 'strum_groove' ? 0.018 * (index % 2 ? selected.length - voice - 1 : voice)
@@ -143,10 +149,11 @@ function renderBass(pattern: PatternTier['bass'], bar: Bar, nextChord: Chord | u
   const root = closestPitch(bar.chord.bassPc ?? bar.chord.rootPc, pitches, pitches[0] + 5);
   const anchor = root ?? pitches[0];
   const steps = (pattern.onset_steps ?? (pattern.mode === 'root_pedal' ? [0] : pattern.mode === 'root_fifth' ||
-    pattern.mode === 'cello_legato' ? rhythm.accents : rhythm.beats)).filter((step) => rhythm.steps.includes(step));
+    pattern.mode === 'cello_legato' ? rhythm.accents : rhythm.beats)).filter((step) => rhythm.steps.includes(step) &&
+    bar.gridStart + step / STEPS_PER_BEAT >= bar.start && bar.gridStart + step / STEPS_PER_BEAT < bar.end);
   steps.forEach((step, index) => {
-    const start = bar.start + step / STEPS_PER_BEAT;
-    const end = bar.start + (steps[index + 1] ?? rhythm.beatsPerBar * STEPS_PER_BEAT) / STEPS_PER_BEAT;
+    const start = bar.gridStart + step / STEPS_PER_BEAT;
+    const end = Math.min(bar.end, bar.gridStart + (steps[index + 1] ?? rhythm.beatsPerBar * STEPS_PER_BEAT) / STEPS_PER_BEAT);
     const degrees = pattern.chord_degrees ?? (pattern.mode === 'root_pedal' ? [0] : [0, 2]);
     const degree = degrees[index % degrees.length]!;
     let pitch = degree === 0 ? root : chordPitch(bar.chord, degree, pitches, anchor + 5);
@@ -177,7 +184,8 @@ function renderDrums(pattern: PatternTier['drums'], bar: Bar, rhythm: Grid, ener
   const notes: Note[] = [];
   for (const hit of [...hits, ...fill]) {
     if (!rhythm.steps.includes(hit.step)) continue;
-    const start = bar.start + hit.step / STEPS_PER_BEAT;
+    const start = bar.gridStart + hit.step / STEPS_PER_BEAT;
+    if (start < bar.start || start >= bar.end) continue;
     writableNote(notes, hit.pitch, start, Math.min(bar.end, start + 0.1), Math.max(1, hit.velocity));
   }
   return notes;
@@ -234,11 +242,13 @@ function renderBed(spec: ArrangerPatternSpec, bars: Bar[], rhythm: Grid, range: 
   for (const bar of bars) {
     const degrees = chord_degrees ?? (mode === 'guide_tones' ? [1, bar.chord.intervals.length > 3 ? 3 : 2] : [0, 1, 2]);
     const pitches = voicing(bar.chord, degrees, spec.glue_pitch_range);
-    steps.forEach((step, index) => {
-      if (!rhythm.steps.includes(step)) return;
-      const onset = bar.start + step / STEPS_PER_BEAT;
+    const bedSteps = [...new Set([...(mode === 'arp_shimmer' ? [] : [(bar.start - bar.gridStart) * STEPS_PER_BEAT]), ...steps])].sort((a, b) => a - b);
+    bedSteps.forEach((step, index) => {
+      if (step / STEPS_PER_BEAT >= rhythm.beatsPerBar) return;
+      const onset = bar.gridStart + step / STEPS_PER_BEAT;
+      if (onset < bar.start || onset >= bar.end) return;
       const start = Math.max(range.start, onset);
-      const end = Math.min(range.end, bar.end, bar.start + (steps[index + 1] ?? rhythm.beatsPerBar * STEPS_PER_BEAT) / STEPS_PER_BEAT - 0.04);
+      const end = Math.min(range.end, bar.end, bar.gridStart + (bedSteps[index + 1] ?? rhythm.beatsPerBar * STEPS_PER_BEAT) / STEPS_PER_BEAT - 0.04);
       const selected = mode === 'arp_shimmer' ? pitches.slice(index % pitches.length, index % pitches.length + 1) : pitches;
       for (const pitch of selected) writableNote(notes, pitch, start, end, energyVelocity(bar.section.energy_target));
     });

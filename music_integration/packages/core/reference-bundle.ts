@@ -59,6 +59,10 @@ export const referenceManifestSchema = z.object({
     weight_versions: z.record(z.string()), transcription_tier: z.string() }).strict(),
   style_id: referenceIdSchema, form_id: referenceIdSchema, arranger_id: referenceIdSchema,
   sound_palette_hint: soundPaletteHintSchema,
+  mix_balance_hint: z.object({
+    stem_rms_db: z.record(z.number().finite().min(-120).max(12)),
+    role_relative_db: z.record(roleSchema, z.number().finite().min(-120).max(120)),
+  }).strict().optional(),
   validity: z.enum(['valid', 'invalidated']),
   invalidation: z.object({ reason: z.literal('calibration_changed'), calibration: referenceCalibrationSchema }).strict().optional(),
 }).strict();
@@ -100,8 +104,10 @@ export function extractReferenceBundle(reading: AudioReadingReport, evidence: {
     throw new IntegrationError('invalid_input', 'reference_evidence_identity_or_range_mismatch');
   }
   if (!options.originalBars && reading.musical.bars_omitted_count) throw new IntegrationError('precondition', 'reference_requires_complete_bars');
-  const suffix = createHash('sha256').update(JSON.stringify([reading.reading_key, calibration, report.provider, report.provider_version,
-    report.weight_versions ?? {}, evidence.tracks, options.track_confidence_threshold ?? 0.5])).digest('hex').slice(0, 20);
+  const identity = createHash('sha256').update(JSON.stringify([reading.reading_key, calibration, report.provider, report.provider_version,
+    report.weight_versions ?? {}, evidence.tracks, options.track_confidence_threshold ?? 0.5]));
+  if (report.stem_rms_db) identity.update(JSON.stringify(report.stem_rms_db));
+  const suffix = identity.digest('hex').slice(0, 20);
   const ids = { bundle_id: `audio.reference_${suffix}`, style_id: `audio.style_${suffix}`, form_id: `audio.form_${suffix}`, arranger_id: `audio.arranger_${suffix}` };
   const midi = parseMidiBuffer(encodeMidiBuffer({ bpm: report.bpm, ...report.meter, tracks: evidence.tracks.map((track) => ({ ...track, notes: track.notes.map((note) => ({ ...note })) })) }));
   const style = extractStyleProfileFromAudioReading(reading, { style_id: ids.style_id, name: options.name, overrides: calibration.overrides,
@@ -126,11 +132,21 @@ export function extractReferenceBundle(reading: AudioReadingReport, evidence: {
     entry.confidence = Math.min(entry.confidence, track.confidence);
     roles.set(role, entry);
   }
+  const powers = new Map<string, number>();
+  const stemRoles: Record<string, string> = { vocals: 'lead', drums: 'drums', bass: 'bass', guitar: 'harmony', piano: 'harmony', other: 'harmony', strings: 'strings' };
+  for (const [stem, db] of Object.entries(report.stem_rms_db ?? {})) {
+    const role = stemRoles[stem];
+    if (role && Number.isFinite(db) && db > -100) powers.set(role, (powers.get(role) ?? 0) + 10 ** (db / 10));
+  }
+  const leadPower = powers.get('lead');
+  const mixHint = report.stem_rms_db ? { stem_rms_db: report.stem_rms_db,
+    role_relative_db: leadPower ? Object.fromEntries([...powers].map(([role, power]) => [role, 10 * Math.log10(power / leadPower)])) : {} } : undefined;
   return validateReferenceBundle({
     manifest: { schema_version: 1, ...ids, source_sha256: reading.sha256, reading_key: reading.reading_key,
       analyzed_range_seconds: reading.analyzed_range_seconds, calibration, analyzer_version: reading.analyzer_version,
       amt: { provider: report.provider, provider_version: report.provider_version, weight_versions: report.weight_versions ?? {}, transcription_tier: report.transcription_tier },
-      sound_palette_hint: { roles: [...roles.values()], preferred_formats: ['sf2', 'sfz', 'wavkit'] }, validity: 'valid' },
+      sound_palette_hint: { roles: [...roles.values()], preferred_formats: ['sf2', 'sfz', 'wavkit'] },
+      ...(mixHint ? { mix_balance_hint: mixHint } : {}), validity: 'valid' },
     skeleton: { schema_version: 1, sections: structuredClone(reading.musical.sections), bars: structuredClone(bars), tracks: structuredClone(evidence.tracks),
       time_mapping: { mode: 'fixed_bpm_normalized', bpm: report.bpm, meter: report.meter,
         origin_seconds: reading.analyzed_range_seconds.start, ...(options.beatGrid ? { beat_grid: options.beatGrid } : {}),

@@ -45,6 +45,9 @@ export interface TranscriptionInput {
   readonly beatGrid?: BeatGrid;
 }
 
+/** Optional metadata lives on the result, preserving existing array-based providers. */
+export type TranscriptionTracks = TranscribedTrackData[] & { stem_rms_db?: Record<string, number> };
+
 export interface AudioTranscriptionProvider {
   readonly id: string;
   readonly version: string;
@@ -59,7 +62,7 @@ export interface AudioTranscriptionProvider {
   probe?(signal: AbortSignal): ProviderAvailability | Promise<ProviderAvailability>;
   /** @deprecated Compatibility for Wave 1 clients written against V3.6. */
   isAvailable?(signal: AbortSignal): boolean | Promise<boolean>;
-  transcribe(input: TranscriptionInput): Promise<TranscribedTrackData[]>;
+  transcribe(input: TranscriptionInput): Promise<TranscriptionTracks>;
 }
 
 export type TranscriptionTier = 'draft_chord_and_melody' | 'ai_polyphonic_solo' | 'ai_stem_multitrack' | 'ai_e2e_multitrack';
@@ -90,6 +93,7 @@ export interface AudioTranscriptionReport {
   provider: string;
   provider_version: string;
   weight_versions?: Record<string, string>;
+  stem_rms_db?: Record<string, number>;
   available_providers: string[];
   upgraded_from_draft: boolean;
   fallback_reason?: string;
@@ -549,7 +553,7 @@ export class TranscriptionRegistry {
         : undefined;
       return provider.transcribe({ ...input, signal: scoped, stereo });
     }, signal, provider.timeoutMs ?? 30_000, provider.isolationLevel === 'venv_offline_env');
-    let tracks: TranscribedTrackData[];
+    let tracks: TranscriptionTracks;
     if (provider.maxConcurrency && provider.maxConcurrency > 0) {
       const previous = this.providerTails.get(provider.id) ?? Promise.resolve();
       let release!: () => void;
@@ -567,6 +571,10 @@ export class TranscriptionRegistry {
         });
       }
     } else tracks = await run();
+    if (!Array.isArray(tracks)) throw invalidTracks();
+    const stemRms = tracks.stem_rms_db;
+    if (stemRms !== undefined && (typeof stemRms !== 'object' || stemRms === null || Array.isArray(stemRms) ||
+        Object.values(stemRms).some((value) => !Number.isFinite(value) || value < -120 || value > 12))) throw invalidTracks();
     checkAbort(signal);
     if (provider.id !== 'deterministic_draft') {
       validateTracks(tracks, (end - start) * bpm / 60, true);
@@ -586,6 +594,7 @@ export class TranscriptionRegistry {
       report: {
         report_kind: 'audio_transcription', schema_version: 1, transcription_tier: provider.tier ?? 'draft_chord_and_melody',
         provider: id, provider_version: provider.version, available_providers: providers,
+        ...(stemRms && Object.keys(stemRms).length ? { stem_rms_db: stemRms } : {}),
         ...(options.includeWeightVersions ? { weight_versions: await provider.weightVersions?.(signal) ?? {} } : {}),
         upgraded_from_draft: provider.tier !== undefined && provider.tier !== 'draft_chord_and_melody', ...(fallbackReason ? { fallback_reason: fallbackReason } : {}),
         provider_details: providerDetails, human_audition_required: true,

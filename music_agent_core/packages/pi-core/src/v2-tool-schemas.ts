@@ -54,6 +54,7 @@ const STYLE_RECIPE_SCHEMA = {
     instrument_layer: { type: "object", properties: { pack_id: { type: "string", minLength: 1 }, role_sound_overrides: { type: "object" } }, additionalProperties: false },
     mix_layer: { type: "object", required: ["preset"], properties: {
       preset: { type: "string", enum: ["v32_glued", "dry_lofi", "wide_cinematic", "live_jazz"] },
+      balance_from_bundle_id: { type: "string", minLength: 1 }, calibrate_band: { type: "boolean" },
       reverb_scale: { type: "number", minimum: 0, maximum: 4 }, width_scale: { type: "number", minimum: 0, maximum: 2 },
     }, additionalProperties: false },
     section_overrides: { type: "object" },
@@ -79,7 +80,7 @@ export const v2ToolDescriptions: Record<V2MusicToolName, string> = {
   music_style:
     "Unified reference workflow: learn_reference_bundle previews one reading/transcription; save_reference_bundle requires preview_id (optional allow_low_confidence_save); list_reference_bundles/get_reference_bundle(bundle_id); invalidate_reference_bundles(source_sha256, analyzed_range_seconds, overrides); suggest_reference_packs(bundle_id or preview_id, optional public pack_candidates). All run outside music_batch and leave project state unchanged. Dynamic style, form and arranger library. Learn directly from authorized audio with learn_audio / learn_form_audio (reference_path or artifact, expected_sha256, overrides, optional save_as). Run outside music_batch. Actions: list, get (style_id), learn_midi, save, update, delete, blend, blueprint (style_id + optional form_id/arranger_id/arranger_mode/total_bars/key/bpm/roles/section_overrides/taste_profile/policy_id/arrangement_preset/realizer_ids/section_realizer_overrides), seam_list (discover arrangement_presets, taste_profiles, groove_providers, instrument_realizers and balance_policies), form_list, form_get (form_id), form_save (form_profile), form_update (form_id + form_patch), form_delete (form_id), learn_form (reference_paths or from_current_session + optional save_as/min_confidence/allow_low_confidence_save), arranger_list, arranger_get (arranger_id), arranger_delete (arranger_id), learn_arranger (reference_paths, reference_path, artifact, or from_current_session + optional role_overrides/style_id/form_id/name/tags/save_as/save/overwrite/allow_low_confidence_save).",
   music_arrange:
-    "Build and rearrange tracks in place. Actions include rearrange_with_style (style_recipe, confirmed source_skeleton, skeleton_confirmed=true, optional allow_lead_swing). Always preserve locked Lead exactly unless that explicit flag is authorized. Other actions create tracks, edit MIDI, setup blueprints, copy sections, apply transitions and arranger stages.",
+    "Build and rearrange tracks in place. Actions include rearrange_with_style (style_recipe, confirmed source_skeleton, skeleton_confirmed=true, optional allow_lead_swing). Arrangement layers accept learned arranger IDs. Optional balance_from_bundle_id or mix_layer.calibrate_band enables actual Lite stem gain calibration; linked reference bundles enable it automatically. Always preserve locked Lead exactly unless that explicit flag is authorized. Other actions create tracks, edit MIDI, setup blueprints, copy sections, apply transitions and arranger stages.",
   music_revise:
     "Protected local MIDI revision with 7-scope diff verification. Actions: range_replace (notes/cc), humanize (timing_jitter_beats/velocity_jitter/seed), swing (swing_ratio), transpose (semitones), reharmonize (chords/pattern/beats_per_chord/min_pitch/max_pitch/velocity), demud (min_mud_pitch/lift_semitones), double_octave (octave_shift/velocity_scale), cc_envelope (controller/start_value/end_value/step_beats/shape). Always pass track_id and bar/beat range.",
   music_mix:
@@ -326,6 +327,7 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
       source_skeleton: SOURCE_SKELETON_SCHEMA,
       skeleton_confirmed: { type: "boolean", const: true },
       allow_lead_swing: { type: "boolean" },
+      balance_from_bundle_id: { type: "string", minLength: 1 },
       ...arrangementPreferenceFields,
       apply_soundbox_mix: { type: "boolean" },
       soundbox_mix_profile: { type: "string", enum: ["v31_basic", "v32_glued"] },

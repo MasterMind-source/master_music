@@ -12,6 +12,7 @@ type LearningOptions = {
   supported_styles?: string[];
   supported_forms?: string[];
   role_overrides?: RoleOverrides;
+  fill_missing_role_tiers?: boolean;
 };
 
 const mean = (values: number[]) => values.reduce((total, value) => total + value, 0) / Math.max(1, values.length);
@@ -130,11 +131,14 @@ function stepOf(note: Note, bar: MeasuredBar, stepCount: number) {
   return Math.max(0, Math.min(stepCount - 1, Math.round((note.start - bar.start) * stepCount / bar.beatsPerBar)));
 }
 
-function measurePattern(bars: MeasuredBar[], stepCount: number): PatternTier {
-  // A median-density bar preserves simultaneous attacks and kick/snare relationships.
+function measurePattern(bars: MeasuredBar[], stepCount: number, allBars = bars): PatternTier {
+  // A representative active bar preserves simultaneous attacks and kick/snare relationships.
   const representative = (role: ArrangerTrackRole) => {
-    const active = bars.filter((bar) => bar.notes[role].length).sort((a, b) => a.notes[role].length - b.notes[role].length);
-    return active[Math.floor((active.length - 1) / 2)];
+    // A quiet tier can precede an instrument's entrance. Reuse measured role evidence
+    // from the reference instead of accidentally learning a permanent tacet.
+    const source = bars.some((bar) => bar.notes[role].length) ? bars : allBars;
+    const active = source.filter((bar) => bar.notes[role].length).sort((a, b) => a.notes[role].length - b.notes[role].length);
+    return active[Math.floor((active.length - 1) * 0.65)];
   };
   const harmony = representative('harmony');
   const bass = representative('bass');
@@ -207,18 +211,28 @@ export function extractArrangerPatternFromParsedMidis(midis: readonly ParsedMidi
   const splitHigh = Math.floor(2 * bars.length / 3);
   const uniform = bars.length < 6 || bars[splitLow]!.energy >= bars[splitHigh]!.energy * 0.88;
   if (uniform) degradation_flags.push('uniform_energy_tiers');
-  const low = measurePattern(uniform ? bars : bars.slice(0, splitLow), stepCount);
-  const mid = uniform ? low : measurePattern(bars.slice(splitLow, splitHigh), stepCount);
-  const high = uniform ? low : measurePattern(bars.slice(splitHigh), stepCount);
-  const glueTracks = references.flatMap(({ tracks }) => tracks.filter(({ role }) => role === 'strings').map(({ track }) => track));
+  const low = measurePattern(uniform ? bars : bars.slice(0, splitLow), stepCount, options.fill_missing_role_tiers ? bars : undefined);
+  const mid = uniform ? low : measurePattern(bars.slice(splitLow, splitHigh), stepCount, options.fill_missing_role_tiers ? bars : undefined);
+  const high = uniform ? low : measurePattern(bars.slice(splitHigh), stepCount, options.fill_missing_role_tiers ? bars : undefined);
+  let glueTracks = references.flatMap(({ tracks }) => tracks.filter(({ role }) => role === 'strings').map(({ track }) => track));
+  // Demucs often puts strings inside 'other'/harmony rather than a separate track.
+  // Derive a usable pad/arp from that measured rhythm, while labeling the inference.
+  const inferredGlue = !glueTracks.length && options.fill_missing_role_tiers;
+  if (inferredGlue) {
+    glueTracks = references.flatMap(({ tracks }) => tracks.filter(({ role }) => role === 'harmony').map(({ track }) => track));
+    if (glueTracks.length) degradation_flags.push('glue_inferred_harmony');
+  }
   if (!glueTracks.length) degradation_flags.push('glue_inferred_default');
   const glueNotes = glueTracks.flatMap((track) => track.notes);
-  const glueBars = bars.filter((bar) => bar.notes.strings.length);
+  const glueBars = (inferredGlue ? bars.map((bar) => ({ ...bar, notes: { ...bar.notes, strings: bar.notes.harmony } })) : bars)
+    .filter((bar) => bar.notes.strings.length).sort((a, b) => a.notes.strings.length - b.notes.strings.length);
   const typicalGlue = glueBars[Math.floor(glueBars.length / 2)];
   const glueChord = typicalGlue && inferChord(typicalGlue);
   const degrees = glueChord && uniqueSorted(typicalGlue.notes.strings.flatMap((note) => {
-    const degree = glueChord.degrees.indexOf(pc(note.pitch - glueChord.root));
-    return degree >= 0 ? [degree] : [];
+    const tone = pc(note.pitch - glueChord.root);
+    const degree = glueChord.degrees.reduce((best, interval, i, tones) =>
+      Math.min(pc(tone - interval), pc(interval - tone)) < Math.min(pc(tone - tones[best]!), pc(tones[best]! - tone)) ? i : best, 0);
+    return [degree];
   }));
   let replies = 0;
   let leadReferences = 0;
@@ -287,7 +301,7 @@ export function extractArrangerPatternFromTranscription(
     tracks: accepted.map((track, index) => ({ index, name: track.name, channel: track.channel, program: track.program ?? null,
       is_drums: track.role === 'drums', role_hint: track.role === 'melody' ? 'lead' : track.role,
       notes: track.notes.map(({ confidence: _confidence, ...note }) => ({ ...note, channel: track.channel })), cc: [] })) };
-  const learned = extractArrangerPatternFromParsedMidis([midi], options);
+  const learned = extractArrangerPatternFromParsedMidis([midi], { ...options, fill_missing_role_tiers: true });
   if (accepted.length < tracks.length) learned.degradation_flags.push('low_confidence_tracks_excluded');
   if (!['ai_stem_multitrack', 'ai_e2e_multitrack'].includes(options.transcriptionTier)) {
     learned.degradation_flags.push('arranger_not_measured_multitrack');

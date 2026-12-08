@@ -21,6 +21,8 @@ test("V4.0 uses the paired ten-tool surface and rejects nested write batches bef
   const arrange = v2ToolSchemas.music_arrange.properties as Record<string, any>;
   assert.ok(arrange.action.enum.includes("rearrange_with_style"));
   assert.deepEqual(arrange.skeleton_confirmed, { type: "boolean", const: true });
+  assert.deepEqual(arrange.balance_from_bundle_id, { type: "string", minLength: 1 });
+  assert.deepEqual(arrange.style_recipe.properties.mix_layer.properties.calibrate_band, { type: "boolean" });
   const style = v2ToolSchemas.music_style.properties as Record<string, any>;
   assert.ok(!style.action.enum.includes("compile_style_recipe"));
   const batch = { steps: [{ op: "music_project", action: "create" }, {

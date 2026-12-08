@@ -12,7 +12,7 @@ import { AMT_MAX_STEREO_BYTES } from './audio-ingest.js';
 import { SubprocessGroupRegistry } from './subprocess-groups.js';
 import {
   type AudioTranscriptionProvider, type ProviderAvailability, type TranscribedTrackData,
-  type TranscriptionInput, type TranscriptionTier,
+  type TranscriptionInput, type TranscriptionTier, type TranscriptionTracks,
 } from './audio-transcriber.js';
 
 const moduleDir = path.dirname(fileURLToPath(import.meta.url));
@@ -28,6 +28,7 @@ const workerResponseSchema = z.object({
     confidence: z.number().finite().min(0).max(1), notes: z.array(z.object({ start: z.number().finite().nonnegative(),
       length: z.number().finite().positive(), pitch: z.number().int().min(0).max(127), velocity: z.number().int().min(1).max(127), confidence: z.number().finite().min(0).max(1).optional() }).strict()).max(20_000) }).strict()).max(16),
   device: z.enum(['cpu', 'cuda']),
+  stem_rms_db: z.record(z.number().finite().min(-120).max(12)).optional(),
 }).strict();
 const probeResponseSchema = z.object({ available: z.boolean(), device: z.enum(['cpu', 'cuda']).optional(), reason: z.string().max(80).optional() }).strict();
 
@@ -233,14 +234,16 @@ class AmtProvider implements AudioTranscriptionProvider {
     }
     return versions;
   }
-  async transcribe(input: TranscriptionInput): Promise<TranscribedTrackData[]> {
+  async transcribe(input: TranscriptionInput): Promise<TranscriptionTracks> {
     const config = envConfig(this.id);
     const mode = this.id;
     const result = await workerCall(this.registry, config,
       ['--mode', mode, '--meter', `${input.meter.numerator}/${input.meter.denominator}`], input.signal, input);
     const parsed = workerResponseSchema.safeParse(result);
     if (!parsed.success) throw new IntegrationError('execution_failed', 'invalid_transcription_provider_output');
-    return parsed.data.tracks as TranscribedTrackData[];
+    const tracks: TranscriptionTracks = parsed.data.tracks;
+    if (parsed.data.stem_rms_db) tracks.stem_rms_db = parsed.data.stem_rms_db;
+    return tracks;
   }
 }
 

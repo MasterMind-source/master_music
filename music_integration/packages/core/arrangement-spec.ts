@@ -13,6 +13,8 @@ import { quarterBeatsPerBar } from './arranger-pattern-spec.js';
 import { leadRests, trimBedCollisions } from './arranger-phrasing.js';
 import { listArrangementPresets, registerBuiltinIdiomSeams, resolveArrangementPreset } from './idiom-realizers.js';
 import type { StyleRecipe } from './style-recipe.js';
+import { compilePatternArranger } from './arranger-patterns.js';
+import { validateArrangerPatternSpec, type ArrangerPatternSpec } from './arranger-pattern-spec.js';
 import { resolveRecipeSection, styleRecipeSchema, validateStyleRecipe } from './style-recipe.js';
 
 registerBuiltinIdiomSeams();
@@ -79,8 +81,12 @@ export const arrangementSpecSchema = z.object({
   section_plans: z.array(sectionPlanSchema).min(1),
   motif_seed: z.record(jsonValue).optional(),
   style_recipe: styleRecipeSchema.optional(),
+  pattern_arrangers: z.record(z.unknown().transform((value) => validateArrangerPatternSpec(value))).optional(),
 }).strict().superRefine((spec, ctx) => {
   const issue = (path: Array<string | number>, message: string) => ctx.addIssue({ code: 'custom', path, message });
+  for (const [id, pattern] of Object.entries(spec.pattern_arrangers ?? {})) {
+    if (id !== pattern.arranger_id) issue(['pattern_arrangers', id], 'pattern_arranger_id_mismatch');
+  }
   if (spec.soundbox_budget.lead && spec.soundbox_budget.lead.target_relative_rms_db !== 0) {
     issue(['soundbox_budget', 'lead'], 'invalid_lead_reference');
   }
@@ -93,7 +99,7 @@ export const arrangementSpecSchema = z.object({
     for (const [role, realizerId] of Object.entries(overrides)) {
       if (!Object.hasOwn(spec.soundbox_budget, role)) issue(['section_realizer_overrides', sectionId, role], 'unbudgeted_override_role');
       try {
-        if (!instrumentRealizers.get(realizerId).supported_roles.includes(role)) {
+        if (!spec.pattern_arrangers?.[realizerId] && !instrumentRealizers.get(realizerId).supported_roles.includes(role)) {
           issue(['section_realizer_overrides', sectionId, role], 'override_realizer_role_unsupported');
         }
       } catch {
@@ -137,6 +143,7 @@ export function validateArrangementSpec(spec: unknown): ArrangementSpec {
 
 export interface CompileOptions {
   style_recipe?: StyleRecipe;
+  pattern_arrangers?: Readonly<Record<string, ArrangerPatternSpec>>;
   arrangement_preset?: string;
   taste_profile?: string | TasteProfile;
   policy_id?: string;
@@ -156,9 +163,11 @@ function supportsMeter(
     numerator === meter.numerator && denominator === meter.denominator);
 }
 
-export function resolveRecipeGrooveProvider(recipe: StyleRecipe, sectionId?: string, meter?: StyleBlueprint['meter']): GrooveAndHarmonyProvider {
+export function resolveRecipeGrooveProvider(recipe: StyleRecipe, sectionId?: string, meter?: StyleBlueprint['meter'],
+  patterns?: Readonly<Record<string, ArrangerPatternSpec>>): GrooveAndHarmonyProvider {
   const selected = sectionId ? resolveRecipeSection(recipe, sectionId).arrangement_layers.drums_groove
     : recipe.arrangement_layers.drums_groove;
+  if (patterns?.[selected]) return grooveProviders.get();
   const preset = listArrangementPresets().find(({ preset_id }) => preset_id === selected);
   const provider = grooveProviders.get(preset?.provider_id ?? selected);
   return !meter || supportsMeter(provider, meter) ? provider : grooveProviders.get();
@@ -173,7 +182,7 @@ export function compileArrangementSpec(blueprint: StyleBlueprint, opts: CompileO
   const policy = resolveSoundboxBalancePolicy(opts.balance_policy ?? opts.policy_id ?? preset?.default_policy_id);
   const presetProvider = grooveProviders.get(preset?.provider_id);
   const recipePreset = (id: string) => listArrangementPresets().find((preset) => preset.preset_id === id);
-  const provider = recipe ? resolveRecipeGrooveProvider(recipe, undefined, blueprint.meter)
+  const provider = recipe ? resolveRecipeGrooveProvider(recipe, undefined, blueprint.meter, opts.pattern_arrangers)
     : typeof opts.groove_provider === 'object' ? opts.groove_provider
       : opts.groove_provider !== undefined ? grooveProviders.get(opts.groove_provider)
         : supportsMeter(presetProvider, blueprint.meter) ? presetProvider : grooveProviders.get();
@@ -183,14 +192,14 @@ export function compileArrangementSpec(blueprint: StyleBlueprint, opts: CompileO
   })])].sort((a, b) => a - b);
   const grid = (energy: number, section?: StyleBlueprint['sections'][number]) => {
     const selected = section && recipe
-      ? resolveRecipeGrooveProvider(recipe, section.id ?? section.name, blueprint.meter) : provider;
+      ? resolveRecipeGrooveProvider(recipe, section.id ?? section.name, blueprint.meter, opts.pattern_arrangers) : provider;
     const groove = selected.buildGrooveGrid(blueprint.meter, blueprint.style_id, energy, section ? changesFor(section) : [0]);
     return recipe ? { ...groove, prioritize_extensions: true } : groove;
   };
   const recipeRealizers = (layers: StyleRecipe['arrangement_layers']) => {
-    const source = (id: string, role: string) => recipePreset(id)?.realizer_ids[role] ?? id;
+    const source = (id: string, role: string) => opts.pattern_arrangers?.[id] ? id : recipePreset(id)?.realizer_ids[role] ?? id;
     return budgetedRealizers({
-      drums: recipePreset(layers.drums_groove)?.realizer_ids.drums ??
+      drums: opts.pattern_arrangers?.[layers.drums_groove] ? layers.drums_groove : recipePreset(layers.drums_groove)?.realizer_ids.drums ??
         (layers.drums_groove === 'generic_default' ? 'generic_default' : 'multi_bar_drums_realizer'),
       bass: source(layers.bass, 'bass'), harmony: source(layers.harmony_comping, 'harmony'),
       strings: source(layers.strings_pad, 'strings'),
@@ -210,6 +219,11 @@ export function compileArrangementSpec(blueprint: StyleBlueprint, opts: CompileO
     ...(recipe ? recipeRealizers(recipe.arrangement_layers) : {}),
   };
   for (const [role, realizerId] of Object.entries(realizerIds)) {
+    const pattern = opts.pattern_arrangers?.[realizerId];
+    if (pattern) {
+      if (!supportsMeter(pattern, blueprint.meter)) throw new IntegrationError('precondition', 'arranger_meter_unsupported');
+      continue;
+    }
     if (!instrumentRealizers.get(realizerId).supported_roles.includes(role)) {
       throw new IntegrationError('invalid_input', 'arrangement_realizer_role_unsupported');
     }
@@ -274,6 +288,7 @@ export function compileArrangementSpec(blueprint: StyleBlueprint, opts: CompileO
     }),
     ...(opts.motif_seed === undefined ? {} : { motif_seed: opts.motif_seed }),
     ...(recipe ? { style_recipe: recipe } : {}),
+    ...(opts.pattern_arrangers && Object.keys(opts.pattern_arrangers).length ? { pattern_arrangers: opts.pattern_arrangers } : {}),
     ...(opts.section_realizer_overrides === undefined && !Object.keys(sectionOverrides).length
       ? {} : { section_realizer_overrides: sectionOverrides }),
   });
@@ -322,6 +337,7 @@ export function renderGenericSeamSection(
     throw new IntegrationError('invalid_input', 'arrangement_range_outside_blueprint');
   }
   const provider = grooveProviders.get(spec.style_recipe ? undefined : spec.groove_provider_id);
+  const patternArrangers = new Map(Object.entries(spec.pattern_arrangers ?? {}).map(([id, pattern]) => [id, compilePatternArranger(pattern)]));
   const sectionIds: string[] = [];
   const recipes = new Map<string, ArrangementRecipe['tracks'][number]>();
   const sourceSections = new Map(blueprint.sections.map((section) => [section.id ?? section.name, section]));
@@ -362,6 +378,22 @@ export function renderGenericSeamSection(
       lead_gaps: leadGaps, bpm: blueprint.bpm,
     };
     for (const track of active) {
+      const sourceId = spec.section_realizer_overrides?.[plan.section_id]?.[track.role] ?? spec.realizer_ids[track.role]!;
+      const arranger = patternArrangers.get(sourceId);
+      if (arranger) {
+        // Select each role independently, retaining the confirmed section's chords and timing.
+        const sectionBlueprint = { ...blueprint, sections: blueprint.sections.map((item) =>
+          item === section ? { ...item, active_roles: [track.role] } : item) };
+        const rendered = track.role === 'strings'
+          ? arranger.planGlue(sectionBlueprint, [track], lead, { start, end })
+          : arranger.planAccompaniment(sectionBlueprint, [track], { start, end }, lead);
+        const events = rendered.tracks.find((item) => item.track_id === track.track_id);
+        if (events) {
+          recipes.get(track.track_id)!.notes.push(...events.notes);
+          recipes.get(track.track_id)!.cc!.push(...(events.cc ?? []).filter((event) => event.beat < end));
+        }
+        continue;
+      }
       const realizer = resolveSectionRealizer(spec, plan.section_id, track.role, blueprint.meter);
       const events = realizer.realize({
         track, voicings, groove: plan.groove_grid, range: { start, end },
