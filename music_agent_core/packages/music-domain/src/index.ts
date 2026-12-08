@@ -164,12 +164,6 @@ export class MusicDesignLogWriter {
 }
 export function hashCapabilitySnapshot(snapshot: unknown): string { return createHash("sha256").update(JSON.stringify(snapshot)).digest("hex"); }
 
-export * from "./orchestrator.ts";
-
-export * from "./revision.ts";
-
-export * from "./composition.ts";
-export * from "./self-check.ts";
 export * from "./music-memory.ts";
 export * from "./section-planner.ts";
 

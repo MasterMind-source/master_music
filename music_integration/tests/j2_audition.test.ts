@@ -10,7 +10,7 @@ import { IntegrationError } from '../packages/core/contracts.js';
 
 const REAL_ENGINE =
   process.env.HME_BINARY ??
-  '/home/master/data/workspace/projects/msater_music/headless_music_engine/build/headless_engine';
+  '/home/master/data/workspace/develop/msater_music/headless_music_engine/build/headless_engine';
 
 test('J2 music_audition maps status, seek, loop ranges and Dummy unavailable cleanly', async (t) => {
   const ws = await fs.mkdtemp(path.join(os.tmpdir(), 'j2-audition-unit-'));

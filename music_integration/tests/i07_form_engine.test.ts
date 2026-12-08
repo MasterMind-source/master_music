@@ -16,7 +16,7 @@ import { BUILTIN_STYLES, generateStyleBlueprint } from '../packages/core/style-e
 import { encodeMidiBuffer, parseMidiBuffer } from '../packages/core/midi-io.js';
 import { MusicService } from '../packages/mcp-server/tools.js';
 
-const BINARY = process.env.HME_BINARY ?? '/home/master/data/workspace/projects/msater_music/headless_music_engine/build/headless_engine';
+const BINARY = process.env.HME_BINARY ?? '/home/master/data/workspace/develop/msater_music/headless_music_engine/build/headless_engine';
 
 function assertNoHostLeaks(payload: unknown, label: string): void {
   const text = JSON.stringify(payload);

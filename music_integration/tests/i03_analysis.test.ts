@@ -10,7 +10,7 @@ import { MusicService, TOOL_NAMES } from '../packages/mcp-server/tools.js';
 
 const REAL_ENGINE =
   process.env.HME_BINARY ??
-  '/home/master/data/workspace/projects/msater_music/headless_music_engine/build/headless_engine';
+  '/home/master/data/workspace/develop/msater_music/headless_music_engine/build/headless_engine';
 
 function makePcm16Wav(sampleRate: number, samplesMono: number[]): Buffer {
   const channels = 2;

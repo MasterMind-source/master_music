@@ -3,8 +3,9 @@ import { mkdtemp, mkdir, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { OfflineMockCapability, ScriptedMockProvider } from "../packages/integration-port/src/mock.ts";
-import { runCliBatch, runRpcHeadless, assertValidTaskEventEnvelope, assertSafeRelativePath, redactJsonLine, projectTaskViewModel, renderTask, VerticalSlice, assertToolAllowed, assertIsolatedEnvironment } from "../packages/runtime-core/src/index.ts";
+import { assertValidTaskEventEnvelope } from "../packages/runtime-core/src/envelope.ts";
+import { assertSafeRelativePath, redactJsonLine, assertIsolatedEnvironment } from "../packages/runtime-core/src/security.ts";
+import { buildMusicPlanApprovalRequest, createSkeletonPlan } from "../packages/music-domain/src/index.ts";
 
 test("environment assertion rejects host Pi paths and accepts isolated paths", async () => {
   const root = await mkdtemp(join(tmpdir(), "a01-env-"));
@@ -18,13 +19,11 @@ test("strict envelope rejects unknown fields and approval is immutable", () => {
   assert.throws(() => assertValidTaskEventEnvelope({ schema_version: 1, event_id: "e", task_id: "t", session_id: "s", branch_id: "b", sequence: 1, event_type: "task_progress", task_status: "ACTIVE", plan_version: 1, operation_id: "", expected_revision: 0, payload: {}, created_at: "now", unknown: true }));
 });
 
-test("coding fallback and unsafe paths are hard denied", async () => {
+test("unsafe paths are hard denied", async () => {
   const root = await mkdtemp(join(tmpdir(), "a01-sandbox-"));
   await mkdir(join(root, "safe"));
   await writeFile(join(root, "safe", "file.txt"), "x");
   await symlink(join(root, "safe", "file.txt"), join(root, "safe", "link.txt"));
-  assert.throws(() => assertToolAllowed("bash"));
-  assert.throws(() => assertToolAllowed("read"));
   await assert.rejects(() => assertSafeRelativePath(root, "../escape.txt"));
   await assert.rejects(() => assertSafeRelativePath(root, "/etc/passwd"));
   await assert.rejects(() => assertSafeRelativePath(root, "safe/link.txt"));
@@ -37,44 +36,14 @@ test("secret and host path redaction is deterministic", () => {
   assert.doesNotMatch(line, /sk-live-value|\/home\/master|\/usr\/bin/);
 });
 
-test("vertical slice reaches waiting approval then settled", async () => {
-  const root = await mkdtemp(join(tmpdir(), "a01-slice-"));
-  const capability = new OfflineMockCapability();
-  const slice = new VerticalSlice({ sandbox: root, capability, provider: new ScriptedMockProvider() });
-  const waiting = await slice.run();
-  assert.equal(waiting.at(-1)?.event_type, "task_waiting_user");
-  const approval = slice.pendingApproval;
-  assert.ok(approval);
-  assert.throws(() => { (approval as { approval_id: string }).approval_id = "mutate"; });
-  const settled = await slice.approve(approval.approval_id);
-  assert.equal(settled.at(-1)?.event_type, "task_settled");
-  assert.equal(settled.at(-1)?.delivery_verdict, "VERIFIED");
-  assert.equal(capability.calls.length, 1);
-});
-
-test("RPC and CLI batch expose the same waiting approval semantics", async () => {
-  const root = await mkdtemp(join(tmpdir(), "a01-adapters-"));
-  const rpc = await runRpcHeadless(new VerticalSlice({ sandbox: root, capability: new OfflineMockCapability(), provider: new ScriptedMockProvider() }));
-  const batch = await runCliBatch(new VerticalSlice({ sandbox: root, capability: new OfflineMockCapability(), provider: new ScriptedMockProvider() }));
-  assert.equal(batch.exitCode, 75);
-  assert.equal(rpc.waitingApprovalId, batch.waitingApprovalId);
-  assert.deepEqual(rpc.events.map((event) => [event.event_type, event.task_status]), batch.events.map((event) => [event.event_type, event.task_status]));
-});
-
-test("offline TUI snapshots cover running, waiting approval, abort, steer and settled", async () => {
-  const root = await mkdtemp(join(tmpdir(), "a01-tui-"));
-  const slice = new VerticalSlice({ sandbox: root, capability: new OfflineMockCapability(), provider: new ScriptedMockProvider() });
-  const running = slice.steer("clarify");
-  assert.equal(running.at(-1)?.event_type, "steer_queued");
-  const waiting = await slice.run();
-  const waitingView = projectTaskViewModel(waiting);
-  assert.equal(waitingView.status, "WAITING_USER");
-  assert.match(renderTask(waitingView), /APPROVAL/);
-  const aborted = new VerticalSlice({ sandbox: root, capability: new OfflineMockCapability(), provider: new ScriptedMockProvider() }).abort("stop");
-  assert.equal(projectTaskViewModel(aborted).status, "BLOCKED");
-  const settledSlice = new VerticalSlice({ sandbox: root, capability: new OfflineMockCapability(), provider: new ScriptedMockProvider() });
-  const first = await settledSlice.run();
-  const settled = await settledSlice.approve(String((first.at(-1)?.payload.approval_request as { approval_id: string }).approval_id));
-  assert.equal(projectTaskViewModel(settled).status, "DELIVERED");
-  assert.match(renderTask(projectTaskViewModel(settled)), /ARTIFACT artifact-a01/);
+test("music plan approvals are immutable and bind the approved revision", () => {
+  const plan = createSkeletonPlan({ schema_version: 1, plan_id: "a01-plan", parent_plan_id: null, plan_version: 1,
+    task_id: "a01-task", engine_session_id: "session", engine_revision: 4, capability_snapshot_hash: "hash",
+    payload: { key: "C", scale: "major", bpm: 120, time_signature: { numerator: 4, denominator: 4 }, total_bars: 4,
+      sections: [{ id: "a", name: "A", start_bar: 1, end_bar: 4 }], track_roles: [{ track_id: "lead", role: "lead", notes: [{ pitch: 60, start: 0, duration: 1, velocity: 90 }] }],
+      dynamics_arc: ["steady"], protection_scopes: ["notes", "expression", "sound", "mix", "timeline", "artifact", "project_meta"] } });
+  const approval = buildMusicPlanApprovalRequest(plan, 4, "write project");
+  assert.equal(approval.expected_revision, 4);
+  assert.throws(() => { (approval as { expected_revision: number }).expected_revision = 5; });
+  assert.throws(() => { (approval.protection_scope as string[]).push("other"); });
 });

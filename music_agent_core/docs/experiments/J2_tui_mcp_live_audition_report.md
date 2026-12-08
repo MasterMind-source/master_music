@@ -76,8 +76,8 @@ node --experimental-strip-types scripts/run_j2_tui_mcp_e2e.ts
 请在终端中运行以下命令启动隔离版音乐工作台（JACK 实时试听模式，若音频服务不可用会自动降级为 Dummy）：
 
 ```bash
-cd <workspace>/music_agent_core
-./scripts/music_tui.sh --mode mcp --backend jack --ww-env <path/to/ww.env> --task j2-manual
+cd /home/master/data/workspace/develop/msater_music/music_agent_core
+./scripts/music_tui.sh --mode mcp --backend jack --ww-env /home/master/data/api/ww.env --task j2-manual
 ```
 
 建议依次体验以下 6 步并反馈是否通过：

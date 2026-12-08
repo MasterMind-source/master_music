@@ -6,7 +6,7 @@
 
 ## 1. 隔离前置条件与证据
 
-所有探针进程均显式使用以下环境变量；`PATH` 仅用于找到 Node/pnpm，命令正文没有调用 `pi` 或 `~/.local/bin/pi`：
+所有探针进程均显式使用以下环境变量；`PATH` 仅用于找到 Node/pnpm，命令正文没有调用 `pi` 或 `/home/master/.local/bin/pi`：
 
 ```text
 HOME=<tmp>/home

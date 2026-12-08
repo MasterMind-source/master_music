@@ -11,7 +11,7 @@
 
 ## 回归结果
 
-`npm run typecheck && npm run build` 通过。轻量引擎以 `HME_BINARY=<workspace>/music_engine/target/release/music-engine` 执行全套 `npm test`。旧引擎取消 `HME_BINARY`，沿用默认 Ardour 路径，按 `--test-concurrency=1` 运行关键回归。两轮主测试使用隔离的空运行目录，Dummy、Mock 与缺少实时后端的分支均保留。
+`npm run typecheck && npm run build` 通过。轻量引擎以 `HME_BINARY=/home/master/data/workspace/develop/msater_music/music_engine/target/release/music-engine` 执行全套 `npm test`。旧引擎取消 `HME_BINARY`，沿用默认 Ardour 路径，按 `--test-concurrency=1` 运行关键回归。两轮主测试使用隔离的空运行目录，Dummy、Mock 与缺少实时后端的分支均保留。
 
 表中依次为通过 / 失败 / 运行时跳过 / 预先排除。启动真实引擎和 TypeScript 测试的分布以测试文件为单位。
 

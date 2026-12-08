@@ -10,8 +10,8 @@ test("R02/I03 stdio MCP client handshakes, discovers all 18 v1.0 tools (+ V2.1 c
   const client = new StdioMcpClient({
     command: process.execPath,
     args: ["./node_modules/tsx/dist/cli.mjs", "packages/mcp-server/index.ts"],
-    cwd: "/home/master/data/workspace/projects/msater_music/music_integration",
-    env: { PATH: "/usr/bin:/bin", HME_BINARY: "/home/master/data/workspace/projects/msater_music/headless_music_engine/build/headless_engine", WORKSPACE: workspace, HME_AUDIO_BACKEND: "dummy" },
+    cwd: "/home/master/data/workspace/develop/msater_music/music_integration",
+    env: { PATH: "/usr/bin:/bin", HME_BINARY: "/home/master/data/workspace/develop/msater_music/headless_music_engine/build/headless_engine", WORKSPACE: workspace, HME_AUDIO_BACKEND: "dummy" },
     defaultDeadlineMs: 30_000,
   });
   const port = new McpCapabilityPort(client);

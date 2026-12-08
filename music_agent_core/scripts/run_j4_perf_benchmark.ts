@@ -10,7 +10,8 @@ import { copyFile, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promi
 import { join, relative, resolve } from "node:path";
 import { configureIsolatedPiEnvironment } from "./isolated-pi-env.ts";
 import { McpCapabilityPort, StdioMcpClient } from "../packages/integration-port/src/mcp-client.ts";
-import { createRealPiSession, MUSIC_TOOL_NAMES, type RealPiProbe } from "../packages/pi-core/src/real-pi.ts";
+import { V2_MUSIC_TOOL_NAMES } from "../packages/pi-core/src/v2-tools-contract.ts";
+import { createRealPiSession, type RealPiProbe } from "../packages/pi-core/src/real-pi.ts";
 import { TaskEventLog } from "../packages/runtime-core/src/event-log.ts";
 import { RuntimeEngine, type ProofObligation } from "../packages/runtime-core/src/runtime.ts";
 import { redactSecretsAndHostPaths } from "../packages/runtime-core/src/security.ts";
@@ -23,7 +24,7 @@ const EVENT_DIR = join(ISOLATION, "events");
 const WW_ENV = process.env.J4_WW_ENV ?? "/home/master/data/api/ww.env";
 const STEP_TIMEOUT_MS = Number(process.env.J4_STEP_TIMEOUT_MS ?? 300_000);
 const ENGINE_ENV = musicEngineEnv();
-const INTEGRATION = "/home/master/data/workspace/projects/msater_music/music_integration";
+const INTEGRATION = "/home/master/data/workspace/develop/msater_music/music_integration";
 
 const BASELINES = {
   r02: { input_tokens: 171_000, wall_clock_ms: 154_000, tool_calls: 20 },
@@ -201,10 +202,11 @@ async function main(): Promise<void> {
     args: ["./node_modules/tsx/dist/cli.mjs", "packages/mcp-server/index.ts"],
     cwd: INTEGRATION,
     env: { PATH: "/usr/bin:/bin", ...ENGINE_ENV, WORKSPACE: INTEGRATION_WORKSPACE, HME_AUDIO_BACKEND: "dummy" },
+    toolProfile: "v2",
     defaultDeadlineMs: 120_000,
   });
   const tools = await client.connect();
-  assert.equal(tools.length, MUSIC_TOOL_NAMES.length);
+  assert.deepEqual([...tools].sort(), [...V2_MUSIC_TOOL_NAMES].sort());
   const port = new McpCapabilityPort(client);
   const log = await TaskEventLog.open({ directory: EVENT_DIR, taskId: "j4-benchmark", sessionId: "j4-session", branchId: "main" });
   const runtime = await RuntimeEngine.create("j4-benchmark", "j4-session", "main", log, {
@@ -240,13 +242,13 @@ async function main(): Promise<void> {
     const r1Start = Date.now();
     const prompt1 = `Round 1 (J4 Perf Benchmark - Same Workload as J1).
 Create an 8-bar, 108 BPM, 4/4 C-major (I-V-vi-IV repeated twice) 4-track arrangement using ONLY music_* tools in as FEW tool calls as possible by aggressively combining steps with music_batch (each step: {"op":"<tool_name>", ...args}):
-Step A: Call music_sound_catalog once if needed, then ONE music_batch containing: music_create_project(name="j4-band"), music_set_timeline(bpm=108,numerator=4,denominator=4), and 4 music_create_track calls ("Drums", "Electric Bass", "Electric Piano", "Flute Lead").
-Step B: Using the returned 4 track_ids, ONE music_batch combining all 4 music_bind_sound calls (sf2.fluidr3_gm with gm.drums_standard, gm.electric_bass_finger, gm.electric_piano, gm.flute), all 4 music_midi_edit calls (Drums Ch10 Kick=36/Snare=38/HH=42 across 8 bars; Bass 8 bars; Electric Piano chords + CC64 sustain events; Flute Lead melody + CC11 expression events), and all 4 music_mix_update calls (balanced volume_db/pan).
-Step C: ONE music_batch with music_save_verify and music_export_artifact(artifact="artifacts/j4_v1.wav", format="wav", start_bar=0, end_bar=8).
+Step A: Call music_sound(action="catalog") once if needed, then ONE music_batch containing: music_project(action="create", name="j4-band"), music_project(action="set_timeline", bpm=108,numerator=4,denominator=4), and 4 music_arrange(action="create_track", kind="midi") calls ("Drums", "Electric Bass", "Electric Piano", "Flute Lead").
+Step B: Using the returned 4 track_ids, ONE music_batch combining all 4 music_sound(action="bind") calls (sf2.fluidr3_gm with gm.drums_standard, gm.electric_bass_finger, gm.electric_piano, gm.flute), all 4 music_arrange(action="edit_midi") calls (Drums Ch10 Kick=36/Snare=38/HH=42 across 8 bars; Bass 8 bars; Electric Piano chords + CC64 sustain events; Flute Lead melody + CC11 expression events), and all 4 music_mix(action="update") calls (balanced volume_db/pan).
+Step C: ONE music_batch with music_project(action="save") and music_audition_render(action="export_wav", artifact="artifacts/j4_v1.wav", start_bar=0, end_bar=8).
 Stop right after export succeeds.`;
     await withDeadline(pi.exercise(prompt1), STEP_TIMEOUT_MS, "j4_round1_timeout");
     const r1Ms = Date.now() - r1Start;
-    const summary1 = (await port.invoke({ operation: "session_summary", operation_id: "j4:r1:summary", input: { include_notes: true } })).result;
+    const summary1 = (await port.invoke({ operation: "inspect_view", operation_id: "j4:r1:summary", input: { view: "summary", include_notes: true } })).result;
     const m1 = summaryMetrics(summary1);
     const wav1 = await copyArtifact("j4_v1.wav");
     proof = {
@@ -262,19 +264,19 @@ Stop right after export succeeds.`;
     // Round 2: Same protected local revision + real CC expression diff as J1
     const r2Start = Date.now();
     const prompt2 = `Round 2 (J4 Protected Local Revision). Continue in the SAME project.
-1. Call music_session_summary with include_notes=true, start_bar=4, end_bar=8 to inspect ONLY bars [4,8).
-2. In ONE music_batch: call music_midi_range_replace on ONLY "Flute Lead" for start_bar=4, end_bar=8 with a brighter higher-register climax melody AND updated CC11 expression events in [16,32), followed by music_save_verify and music_export_artifact(artifact="artifacts/j4_v2.wav", format="wav", start_bar=0, end_bar=8).
+1. Call music_inspect(view="track_detail") for the Flute Lead with include_notes=true, start_bar=4, end_bar=8 to inspect ONLY bars [4,8).
+2. In ONE music_batch: call music_revise(action="range_replace") on ONLY "Flute Lead" for start_bar=4, end_bar=8 with a brighter higher-register climax melody AND updated CC11 expression events in [16,32), followed by music_project(action="save") and music_audition_render(action="export_wav", artifact="artifacts/j4_v2.wav", start_bar=0, end_bar=8).
 Preserve Drums, Bass, Electric Piano (incl CC64), bars [0,4), bindings, mix, timeline, and j4_v1.wav.`;
     await withDeadline(pi.exercise(prompt2), STEP_TIMEOUT_MS, "j4_round2_timeout");
     const r2Ms = Date.now() - r2Start;
-    const summary2 = (await port.invoke({ operation: "session_summary", operation_id: "j4:r2:summary", input: { include_notes: true } })).result;
+    const summary2 = (await port.invoke({ operation: "inspect_view", operation_id: "j4:r2:summary", input: { view: "summary", include_notes: true } })).result;
     const m2 = summaryMetrics(summary2);
     const wav2 = await copyArtifact("j4_v2.wav");
 
-    // Extract protection_diff from either direct midi_range_replace or music_batch step
+    // Extract protection_diff from either direct music_revise or music_batch step
     let protectionDiff: any;
     for (const entry of [...port.callHistory].reverse()) {
-      if (entry.operation === "midi_range_replace" && Array.isArray((entry.result as any)?.protection_diff)) {
+      if (entry.operation === "revise" && Array.isArray((entry.result as any)?.protection_diff)) {
         protectionDiff = (entry.result as any).protection_diff;
         break;
       }

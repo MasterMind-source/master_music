@@ -10,6 +10,7 @@ import {
   normalizeBatchSteps,
 } from "../packages/pi-core/src/context-optimizer.ts";
 import { createRealPiSession } from "../packages/pi-core/src/real-pi.ts";
+import { V2_MUSIC_TOOL_NAMES } from "../packages/pi-core/src/v2-tools-contract.ts";
 import { ExecutionBudgetTracker } from "../packages/runtime-core/src/budget.ts";
 import { RuntimeEngine } from "../packages/runtime-core/src/runtime.ts";
 import type { CapabilityPort, CapabilityRequest, CapabilityResponse } from "../packages/integration-port/src/index.ts";
@@ -81,6 +82,27 @@ test("A10 buildCacheStableContext preserves static system prefix and folds 35 hi
   // Direct foldHistoricalToolMessages sanity
   const direct = foldHistoricalToolMessages(messages, { keepRecentToolTurns: 1 });
   assert.equal(direct.foldedCount, 34);
+});
+
+test("Wave 1 folds tool history by context usage and honors explicit retention", () => {
+  const messages = Array.from({ length: 6 }, (_, revision) => ({
+    role: "toolResult",
+    toolName: "music_inspect",
+    content: JSON.stringify({ revision, debug: "x".repeat(500) }),
+  }));
+  const chars = JSON.stringify(messages).length;
+  for (const [usage, kept] of [[0.34, 4], [0.35, 2], [0.5, 2], [0.65, 2], [0.66, 1]] as const) {
+    const result = foldHistoricalToolMessages(messages, { contextWindowChars: chars / usage });
+    assert.equal(result.foldedCount, messages.length - kept, `usage=${usage}`);
+    assert.deepEqual(result.messages.slice(-kept), messages.slice(-kept));
+  }
+  for (const contextWindowChars of [undefined, 0, -1]) {
+    assert.equal(foldHistoricalToolMessages(messages, { contextWindowChars }).foldedCount, 4);
+  }
+  for (const keepRecentToolTurns of [0, 1, 2]) {
+    assert.equal(foldHistoricalToolMessages(messages, { contextWindowChars: chars * 4, keepRecentToolTurns }).foldedCount,
+      messages.length - keepRecentToolTurns);
+  }
 });
 
 test("A10 normalizeBatchSteps flattens nested arguments/params variants into standard {op, ...}", () => {
@@ -163,6 +185,7 @@ test("A10 32-turn isolated Pi long-run preserves compaction invariants and skips
   try {
     const probe = await handle.exercise("Run orchestration and compact");
     assert.equal(probe.available, true);
+    assert.deepEqual([...probe.activeTools].sort(), [...V2_MUSIC_TOOL_NAMES].sort());
     assert.equal(probe.compactionHook, true);
     assert.equal(probe.cacheStableSystemPrefix, true);
     assert.ok((probe.readbackSkipped ?? 0) >= 4, `expected skipped redundant readbacks, got ${probe.readbackSkipped}`);

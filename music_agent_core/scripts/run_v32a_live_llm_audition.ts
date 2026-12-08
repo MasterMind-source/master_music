@@ -261,7 +261,7 @@ async function runSong(song: Song, runRoot: string, profile: Awaited<ReturnType<
     // Setup and numerical safety are deterministic. The model composes on the resulting instrument palette.
     runtime = await RuntimeEngine.create(song.id, "live", "main", eventLog);
     pi = await createRealPiSession(isolation, runtime, {
-      ...profile, capabilityPort: tracedPort, toolProfile: "v2", musicMemory: memory, autoSettle: false,
+      ...profile, capabilityPort: tracedPort, musicMemory: memory, autoSettle: false,
     });
     assert.ok(pi.probe.available && pi.probe.providerRegistered, "isolated Pi model session unavailable");
     assert.deepEqual([...pi.probe.activeTools].sort(), [...V2_MUSIC_TOOL_NAMES].sort());

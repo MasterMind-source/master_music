@@ -36,7 +36,7 @@ const ISOLATION = resolve(process.env.J8_ISOLATION_ROOT ?? join(ROOT, "build", "
 const WORKSPACE = join(ISOLATION, "integration-workspace");
 const OUTPUT = resolve(process.env.J8_OUTPUT_ROOT ?? join(ROOT, "build", "j8_e2e"));
 const ENGINE_ENV = musicEngineEnv();
-const INTEGRATION = "/home/master/data/workspace/projects/msater_music/music_integration";
+const INTEGRATION = "/home/master/data/workspace/develop/msater_music/music_integration";
 const WW_ENV = process.env.J8_WW_ENV ?? "/home/master/data/api/ww.env";
 const RUN_LIVE_LLM = process.argv.includes("--live-llm") || process.env.J8_LIVE_LLM === "1";
 
@@ -78,6 +78,7 @@ async function runJ8ADeterministic(): Promise<Record<string, unknown>> {
     cwd: INTEGRATION,
     command: process.execPath,
     args: ["./node_modules/tsx/dist/cli.mjs", "packages/mcp-server/index.ts"],
+    toolProfile: "v2",
     defaultDeadlineMs: 120_000,
     env: {
       PATH: "/usr/bin:/bin",
@@ -86,7 +87,6 @@ async function runJ8ADeterministic(): Promise<Record<string, unknown>> {
       HME_AUDIO_BACKEND: "dummy",
       MUSIC_MCP_TOOL_PROFILE: "v2",
     },
-    toolProfile: "v2",
   });
 
   try {
@@ -501,6 +501,7 @@ async function runJ8BLiveLlm(): Promise<Record<string, unknown>> {
     cwd: INTEGRATION,
     command: process.execPath,
     args: ["./node_modules/tsx/dist/cli.mjs", "packages/mcp-server/index.ts"],
+    toolProfile: "v2",
     defaultDeadlineMs: 120_000,
     env: {
       PATH: "/usr/bin:/bin",
@@ -509,7 +510,6 @@ async function runJ8BLiveLlm(): Promise<Record<string, unknown>> {
       HME_AUDIO_BACKEND: "dummy",
       MUSIC_MCP_TOOL_PROFILE: "v2",
     },
-    toolProfile: "v2",
   });
 
   const eventLog = await TaskEventLog.open({ directory: join(isoB, "events"), taskId: "j8b-live", sessionId: "s1", branchId: "b1" });
@@ -530,7 +530,6 @@ async function runJ8BLiveLlm(): Promise<Record<string, unknown>> {
         ? "openai-responses"
         : "openai-completions",
       capabilityPort: port,
-      toolProfile: "v2",
       musicMemory: memory,
       tracer,
       autoSettle: false,

@@ -32,7 +32,7 @@
 
 1. **真实检出**：`music_analyze_midi` 精准检出客观事实 `["low_end_crowding", "register_overlap_detected"]`；
 2. **三轨决策触发**：`evaluateTechnicalSelfCheck` 判定 `AUTO_REMEDIATE_ONCE` 并输出针对目标音轨的 `midi_range_replace` 修复建议；
-3. **局部自修与复检**：模型在 **`37.89 s`** 内仅用 `music_batch` 修复第 24–28 小节并导出全曲 [j3_v2.wav](file://<workspace>/music_agent_core/build/j3_e2e/j3_v2.wav)（`64.0 s`，Peak `-9.68 dBFS`，RMS `-28.13 dBFS`，`0` 削波，SHA-256 `d0f9de0da1a4` 与 v1 声学不同）；
+3. **局部自修与复检**：模型在 **`37.89 s`** 内仅用 `music_batch` 修复第 24–28 小节并导出全曲 [j3_v2.wav](file:///home/master/data/workspace/develop/msater_music/music_agent_core/build/j3_e2e/j3_v2.wav)（`64.0 s`，Peak `-9.68 dBFS`，RMS `-28.13 dBFS`，`0` 削波，SHA-256 `d0f9de0da1a4` 与 v1 声学不同）；
 4. **复检结论**：`low_end_crowding=[]`、`register_overlaps=[]`、`technical_flags=[]` → `PASS_TECHNICAL_AWAIT_HUMAN_AUDITION`（`human_audition_required=true`）。
 
 ---

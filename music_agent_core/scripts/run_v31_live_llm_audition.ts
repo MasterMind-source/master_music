@@ -184,7 +184,7 @@ async function runSong(song: Song, runRoot: string, profile: Awaited<ReturnType<
     const imported = await call("sound", { action: "pack_import", path: "sounds" });
     assert.deepEqual([...imported.created_sound_ids].sort(), soundPack.sounds.map(({ sound_id }) => sound_id).sort());
     pi = await createRealPiSession(isolation, runtime, {
-      ...profile, capabilityPort: tracedPort, toolProfile: "v2", musicMemory: memory, tracer, autoSettle: false,
+      ...profile, capabilityPort: tracedPort, musicMemory: memory, tracer, autoSettle: false,
     });
     assert.ok(pi.probe.available && pi.probe.providerRegistered, "isolated Pi model session unavailable");
     assert.deepEqual([...pi.probe.activeTools].sort(), [...V2_MUSIC_TOOL_NAMES].sort());

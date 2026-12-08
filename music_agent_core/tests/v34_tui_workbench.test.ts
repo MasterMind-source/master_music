@@ -14,7 +14,8 @@ import { McpCapabilityPort, StdioMcpClient } from "../packages/integration-port/
 import { MusicInvariantsMemory } from "../packages/music-domain/src/music-memory.ts";
 import { APP_BANNER_LINES, APP_SPACED_TITLE, APP_UPPER_NAME, renderLogoLines, renderMasterMusicHeader, stripAnsi, type MasterMusicHeaderInfo } from "../packages/pi-core/src/branding.ts";
 import { buildAllowedSoundDirs, buildTrackRoleMap, discoverHqPacks } from "../packages/pi-core/src/hq-packs.ts";
-import { createPiMusicInteractiveSession, v2ToolSchemas } from "../packages/pi-core/src/music-tui-runtime.ts";
+import { createPiMusicInteractiveSession, V2_MUSIC_TOOL_NAMES, v2ToolSchemas } from "../packages/pi-core/src/music-tui-runtime.ts";
+import { buildContextWithSystemHook } from "../packages/pi-core/src/pi-session-bridge.ts";
 import { syncMusicMemoryFromResult } from "../packages/pi-core/src/v2-tools-contract.ts";
 import { WorkbenchCommands } from "../packages/pi-core/src/workbench-commands.ts";
 import { LocalAudioPlayer, resolveSafeWorkspaceWav } from "../packages/runtime-core/src/local-player.ts";
@@ -117,6 +118,9 @@ test("V3.4 engine precedence, legacy helper, preferences, and sound directories"
   const prefs = new IsolatedPreferenceStore(root);
   await writeFile(prefs.filePath, JSON.stringify({ schema_version: 1, default_backend: "dummy" }));
   assert.equal((await prefs.load()).default_engine, undefined);
+  await writeFile(prefs.filePath, JSON.stringify({ schema_version: 1, default_backend: "dummy", tool_profile: "compat" }));
+  assert.equal((await prefs.load()).tool_profile, "v2");
+  assert.equal((await prefs.update({ tool_profile: "compat" })).tool_profile, "v2");
   await prefs.update({ default_engine: "ardour" });
   assert.deepEqual(resolveTuiEngineConfig({ ...options, preferences: await prefs.load() }), { kind: "ardour", binary: ardour, backend: "dummy" });
   assert.equal(resolveTuiEngineConfig({ ...options, preferences: await prefs.load(), env: { HME_ENGINE_KIND: "lite" } }).kind, "lite");
@@ -276,6 +280,18 @@ test("V3.4 state is atomic, private and redacted, with zero drift for four old i
     assert.equal(memory.snapshot().hash, hash);
     await state.update({ last_exported_artifact: "artifacts/demo.wav" });
     assert.equal(await readFile(memoryFile, "utf8"), snapshotJson);
+    const context = buildContextWithSystemHook({
+      memory, instruction: "Stable music instruction", sessionState: () => ({ active_pack: pack }),
+    });
+    let pack = "piano";
+    const messages = [{ role: "system", content: "Pi system" }, { role: "user", content: "Continue" }];
+    const first = await context({ messages });
+    pack = "strings";
+    const switched = await context({ messages: first.messages });
+    assert.equal(JSON.stringify(switched.messages[0]), JSON.stringify(first.messages[0]));
+    assert.ok(switched.messages[1].content[0].text.includes(JSON.stringify({ active_pack: "strings" })));
+    assert.ok(switched.messages[1].content[0].text.includes(JSON.stringify({ active_pack: "strings" })));
+    assert.equal(memory.snapshot().hash, hash);
     assert.match(memory.toCompactAnchor(), new RegExp("inv_hash=" + hash + "$", "u"));
   }
 });
@@ -538,12 +554,21 @@ test("V3.4 native workbench commands map packs, scope playback, show tracks and 
   const ctx = { ui: { notify: (message: string) => notifications.push(message),
     setStatus: (_id: string, text: string) => statuses.push(text) } };
   const command = (name: string, args = "") => runner.getCommand(name).handler(args, ctx);
+  assert.deepEqual([...handle.activeTools].sort(), [...V2_MUSIC_TOOL_NAMES].sort());
+  const readContext = () => runner.emitContext([{ role: "system", content: "Pi system" }, { role: "user", content: "Continue" }]);
+  const tail = (messages: any[]) => messages.find((message) => message.customType === "music-working-memory").content[0].text;
+  const beforePack = await readContext();
+
   assert.deepEqual(await runner.getCommand("pack").getArgumentCompletions("use p"), [{ value: "use pop", label: "use pop" }]);
   await command("pack", "list");
   assert.match(notifications.join("\n"), /pop · HQ Pop \[sfz\/wavkit\]/u);
   await command("pack", "use pop");
   assert.match(headerText(), /pack\s+pop/u);
   assert.equal((await store.load()).active_pack_id, "pop");
+  const afterPack = await readContext();
+  assert.equal(JSON.stringify(afterPack[0]), JSON.stringify(beforePack[0]));
+  assert.ok(tail(afterPack).includes(JSON.stringify({ active_pack: "pop", export_stale: true })));
+
   await command("pack", "use pop");
   assert.equal(inputs.filter(([, input]) => input.action === "pack_import").length, 1);
   assert.equal(await readFile(manifest, "utf8"), JSON.stringify(pack));
@@ -602,6 +627,17 @@ test("V3.4 native workbench commands map packs, scope playback, show tracks and 
   await command("export", "stems parts");
   assert.equal(inputs.at(-1)?.[1].directory, "artifacts/parts");
   assert.equal((await store.load()).last_exported_workspace_artifact, ref + "/artifacts/parts/drums.wav");
+  assert.match(tail(await readContext()), /"export_stale":false/u);
+  ++revision;
+  await command("summary");
+  assert.match(tail(await readContext()), /"export_stale":true/u);
+
+  await command("revise", "只修改主旋律");
+  await waitFor(() => JSON.stringify(handle.runtimeHost.session.messages).includes("只修改主旋律"));
+  const revisionPrompt = JSON.stringify(handle.runtimeHost.session.messages);
+  assert.match(revisionPrompt, /music_revise/u);
+  assert.match(revisionPrompt, /music_audition_render/u);
+
   assert.ok(statuses.some((line) => /^♪ master_music shortcuts \| lite \| playing \| t=4 r=\d+ \| - \| pop$/u.test(line)));
 });
 
@@ -655,7 +691,7 @@ test("V3.4 real Lite + MCP import an original HQ manifest and reopen a saved pro
   assert.ok(existsSync(binary), "build music-engine --release before this test");
   const port = new McpCapabilityPort(new StdioMcpClient({
     command: process.execPath, args: ["--import", "tsx", "packages/mcp-server/index.ts"],
-    cwd: resolve(projectRoot, "../music_integration"), toolProfile: "compat", hqPacksRoot: packRoot,
+    cwd: resolve(projectRoot, "../music_integration"), toolProfile: "v2", hqPacksRoot: packRoot,
     env: { HOME: root, TMPDIR: root, PATH: "/usr/bin:/bin", WORKSPACE: workspace, HME_ENGINE_KIND: "lite",
       HME_BINARY: binary, HME_AUDIO_BACKEND: "dummy", HME_ALLOWED_SOUND_DIRS: buildAllowedSoundDirs(packRoot, {}) },
   }));
@@ -667,9 +703,9 @@ test("V3.4 real Lite + MCP import an original HQ manifest and reopen a saved pro
     };
     const first = await call("project", { action: "create", name: "v34-real" });
     await call("sound", { action: "pack_import", path: manifest, allow_external_paths: true });
-    const lead = await call("create_track", { kind: "midi", name: "Lead" });
+    const lead = await call("arrange", { action: "create_track", kind: "midi", name: "Lead" });
     await call("sound", { action: "pack_apply", pack_id: "v34-pack", track_role_map: { [lead.track_id]: "lead" }, apply_default_mix: false });
-    await call("midi_edit", { track_id: lead.track_id, notes: [{ pitch: 60, start: 0, length: 0.5, velocity: 90, channel: 0 }] });
+    await call("arrange", { action: "edit_midi", track_id: lead.track_id, notes: [{ pitch: 60, start: 0, length: 0.5, velocity: 90, channel: 0 }] });
     await call("project", { action: "save" });
     const wav = await call("audition_render", { action: "export_wav", artifact: "artifacts/first.wav" });
     const midi = await call("audition_render", { action: "export_midi", artifact: "artifacts/first.mid" });

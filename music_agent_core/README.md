@@ -2,7 +2,7 @@
 
 V2 独立子项目。定位是模型无关的专业音乐 Agent，拥有用户意图、任务状态、音乐规划、创作与修订决策、评审反馈和独立 Markdown 音乐设计记录；采用**“独立稳定 Pi 上游基线 + 可控二次开发（Part 1 Pi 本体优化 + Part 2 专业音乐能力优化）”**双层架构。
 
-本目录已完成 **A07**：A00–A06 真实代码与夹具完成长程离线压测，真实 Pi TUI 全流程快照、设计记录脱敏、多模型真实评测入口和 R02 联调交接包已落盘；当前停在 **`HUMAN_REVIEW`**，等待根级联调协调。所有实验严格与本机主力 Pi（`~/.local/bin/pi`、`~/.pi`）物理隔离。
+本目录已完成 **A07**：A00–A06 真实代码与夹具完成长程离线压测，真实 Pi TUI 全流程快照、设计记录脱敏、多模型真实评测入口和 R02 联调交接包已落盘；当前停在 **`HUMAN_REVIEW`**，等待根级联调协调。所有实验严格与本机主力 Pi（`/home/master/.local/bin/pi`、`~/.pi`）物理隔离。
 
 V3.4 master_music 工作台可用 `./scripts/music_tui.sh --task my-song` 启动，默认连接 Lite 引擎。`./scripts/music_tui.sh --list-tasks` 列出可续作任务。参数和试听、导出、音源包命令见[日常使用手册](../docs/DAILY_USAGE_GUIDE.md)。
 

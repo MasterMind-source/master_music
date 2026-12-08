@@ -4,15 +4,25 @@ target/
 dist/
 build/
 .tmp/
+.tmp-*/
+tmp/
 __pycache__/
 *.pyc
 *.log
+*.tmp
+*.tmp.*
+*.swp
+.DS_Store
 
 # Local isolated runtimes, models, secrets & read-only references
 .amt_runtime/
 .env
+.env.*
 *.env
 ww.env
 archive/
 reference/
 docs/r00-evidence/
+music_engine/.local/
+music_engine/wave0/
+host_pi_snapshots/

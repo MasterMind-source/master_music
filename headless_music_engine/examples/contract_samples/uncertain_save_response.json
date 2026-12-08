@@ -1,8 +1,0 @@
-{
-  "status": "failed",
-  "op": "save",
-  "error_code": "save_verify_uncertain",
-  "error_category": "uncertain",
-  "retryable": true,
-  "recovery_hint": "reopen_and_inspect_disk_state_before_retrying"
-}

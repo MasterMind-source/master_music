@@ -53,7 +53,7 @@ interface CommandOptions {
   readonly packsRoot?: string;
   readonly workbenchesRoot?: string;
   readonly onArtifact?: (body: Record<string, unknown>) => void;
-  readonly transportTool?: "music_audition" | "music_audition_render";
+  readonly transportTool?: "music_audition_render";
 }
 
 export const AUDIO_READING_GUIDANCE =
@@ -105,6 +105,14 @@ export class WorkbenchCommands {
       revision: this.summary.revision ?? 0,
       project: this.projectRef ? this.state.active_project_name ?? this.projectRef : undefined,
       artifact: this.projectRef ? this.state.last_exported_artifact : undefined,
+    };
+  }
+
+  sessionState() {
+    const pack = this.state.active_pack_id;
+    return {
+      ...(pack ? { active_pack: String(redactSecretsAndHostPaths(pack)) } : {}),
+      ...(this.projectRef ? { export_stale: this.summary.revision !== this.state.last_exported_revision } : {}),
     };
   }
 
@@ -174,18 +182,17 @@ export class WorkbenchCommands {
     if (tool === "music_sound" && action === "pack_apply" && typeof args.pack_id === "string") {
       await this.update({ active_pack_id: args.pack_id });
     }
-    if ((tool === "music_audition" || tool === "music_audition_render") && typeof body.state === "string") {
+    if (tool === "music_audition_render" && typeof body.state === "string") {
       this.transport = body.state;
     }
-    if (tool !== "music_export_artifact" && !(tool === "music_audition_render" && typeof action === "string" && action.startsWith("export_"))) return;
+    if (!(tool === "music_audition_render" && typeof action === "string" && action.startsWith("export_"))) return;
     this.options.onArtifact?.(body);
     const artifact = Array.isArray(body.stems) ? body.stems[0] : body;
     if (!this.projectRef || !artifact || typeof artifact.workspace_artifact !== "string" ||
       !isWorkspaceRelativePath(artifact.workspace_artifact) || !artifact.workspace_artifact.startsWith(this.projectRef + "/")) return;
     // Range previews have their own filenames and do not replace the full preview.
     if (typeof args.artifact === "string" && /^artifacts\/_preview_b\d+_\d+\.wav$/u.test(args.artifact)) return;
-    const fullMix = (tool === "music_audition_render" && action === "export_wav" ||
-      tool === "music_export_artifact" && (args.format ?? "wav") === "wav") &&
+    const fullMix = tool === "music_audition_render" && action === "export_wav" &&
       !["start_bar", "end_bar", "start_beat", "end_beat", "start_seconds", "end_seconds", "start_samples", "end_samples"]
         .some((key) => args[key] !== undefined) &&
       typeof artifact.artifact === "string" && isWorkspaceRelativePath(artifact.artifact) &&
@@ -279,7 +286,7 @@ export class WorkbenchCommands {
       }
       const tool = this.options.transportTool ?? "music_audition_render";
       const [first, last] = rest;
-      const input = tool === "music_audition" ? { action } : { action: "audition", transport_action: action };
+      const input = { action: "audition", transport_action: action };
       const result = await this.call(tool, {
         ...input,
         ...(action === "seek" ? { start_beat: Number(first ?? 0) } : {}),

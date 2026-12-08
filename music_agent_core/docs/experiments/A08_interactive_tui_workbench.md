@@ -13,10 +13,10 @@
 ./scripts/music_tui.sh --task my-song --mode offline --width 100
 
 # 直连 music_integration MCP + 真实 Ardour 9.10（J2 联调用）
-./scripts/music_tui.sh --task my-song --mode mcp --backend dummy --ww-env <path/to/ww.env> --width 100
+./scripts/music_tui.sh --task my-song --mode mcp --backend dummy --ww-env /home/master/data/api/ww.env --width 100
 
 # 启用 PipeWire/JACK 实时试听（需启动前 JACK/PipeWire 可用）
-./scripts/music_tui.sh --task my-song --mode mcp --backend jack --ww-env <path/to/ww.env> --width 100
+./scripts/music_tui.sh --task my-song --mode mcp --backend jack --ww-env /home/master/data/api/ww.env --width 100
 ```
 
 ## 2. 交互命令速查

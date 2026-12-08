@@ -61,7 +61,7 @@ export async function initTuiIsolation(taskId: string, customRoot?: string) {
 }
 
 export async function connectTuiMcp(
-  root: string, config: ReturnType<typeof resolveTuiEngineConfig>, toolProfile: "compat" | "v2", signal?: AbortSignal, allowedAudioDirs: readonly string[] = [],
+  root: string, config: ReturnType<typeof resolveTuiEngineConfig>, toolProfile: "v2" = "v2", signal?: AbortSignal, allowedAudioDirs: readonly string[] = [],
   amtEnv = amtProcessEnvironment(),
 ) {
   const workspace = join(root, "mcp-workspace");
@@ -77,6 +77,7 @@ export async function connectTuiMcp(
       cwd: integrationDir,
       env: {
         ...amtProcessEnvironment(amtEnv),
+        MUSIC_MCP_TOOL_PROFILE: "v2",
         PATH: "/usr/bin:/bin", HOME: process.env.HOME, TMPDIR: process.env.TMPDIR,
         XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, XDG_DATA_HOME: process.env.XDG_DATA_HOME,
         XDG_STATE_HOME: process.env.XDG_STATE_HOME, XDG_CACHE_HOME: process.env.XDG_CACHE_HOME,

@@ -58,7 +58,7 @@ export class IsolatedPreferenceStore {
         ...DEFAULT_PREFERENCES,
         ...(parsed.default_backend === "dummy" || parsed.default_backend === "jack" ? { default_backend: parsed.default_backend } : {}),
         ...(parsed.default_engine === "lite" || parsed.default_engine === "ardour" ? { default_engine: parsed.default_engine } : {}),
-        ...(parsed.tool_profile === "v2" || parsed.tool_profile === "compat" ? { tool_profile: parsed.tool_profile } : {}),
+        ...(parsed.tool_profile === "v2" || parsed.tool_profile === "compat" ? { tool_profile: "v2" as const } : {}),
         ...(typeof parsed.planner_model === "string" && parsed.planner_model ? { planner_model: parsed.planner_model } : {}),
         ...(typeof parsed.reviser_model === "string" && parsed.reviser_model ? { reviser_model: parsed.reviser_model } : {}),
         ...(typeof parsed.default_style_id === "string" && parsed.default_style_id ? { default_style_id: parsed.default_style_id } : {}),
@@ -79,6 +79,7 @@ export class IsolatedPreferenceStore {
     const next: UserMusicPreferences = Object.freeze({
       ...current,
       ...patch,
+      tool_profile: patch.tool_profile === "compat" ? "v2" : patch.tool_profile ?? current.tool_profile,
       schema_version: 1,
       updated_at: new Date().toISOString(),
     });

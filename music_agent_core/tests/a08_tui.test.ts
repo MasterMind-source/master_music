@@ -8,7 +8,7 @@ import { RuntimeEngine } from "../packages/runtime-core/src/runtime.ts";
 import { TaskEventLog } from "../packages/runtime-core/src/event-log.ts";
 import { InteractiveMusicTui, renderTaskWithPiTui, renderWorkbenchPanel, scanWorkbenchRecovery } from "../packages/runtime-core/src/pi-tui.ts";
 import { createPiMusicInteractiveSession } from "../packages/pi-core/src/music-tui-runtime.ts";
-import { MUSIC_TOOL_NAMES } from "../packages/pi-core/src/real-pi.ts";
+import { V2_MUSIC_TOOL_NAMES } from "../packages/pi-core/src/v2-tools-contract.ts";
 
 function runTuiSubprocess(args: string[], input: string): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
@@ -171,7 +171,7 @@ test("A08 subprocess workbench supports natural language, slash commands, disk p
   assert.match(run2.stdout, /先只读核对 session_summary/u);
 });
 
-test("J2 native Pi InteractiveMode mounts cleanly in isolation with 16 music tools and slash commands", async () => {
+test("J2 native Pi InteractiveMode mounts cleanly in isolation with the V2 10 music tools and slash commands", async () => {
   const iso = await mkdtemp(join(tmpdir(), "j2-pi-interactive-"));
   const runtime = new RuntimeEngine("j2-native-pi", "pi-tui-session", "branch-main");
   const written: string[] = [];
@@ -202,12 +202,12 @@ test("J2 native Pi InteractiveMode mounts cleanly in isolation with 16 music too
     terminal: fakeTerminal,
   });
   try {
-    assert.equal(handle.activeTools.length, MUSIC_TOOL_NAMES.length);
-    for (const tool of MUSIC_TOOL_NAMES) assert.ok(handle.activeTools.includes(tool), `missing tool ${tool}`);
+    assert.equal(handle.activeTools.length, V2_MUSIC_TOOL_NAMES.length);
+    assert.deepEqual([...handle.activeTools].sort(), [...V2_MUSIC_TOOL_NAMES].sort());
     for (const forbidden of ["bash", "read", "edit", "write"]) {
       assert.ok(!handle.activeTools.includes(forbidden), `coding tool leaked: ${forbidden}`);
     }
-    for (const cmd of ["audition", "summary", "feedback", "revise", "recover", "music-help"]) {
+    for (const cmd of ["audition", "summary", "feedback", "revise", "recover", "style", "checkpoint", "ab", "arranger", "form", "lock", "model", "prefs", "trace", "music-help", "pack", "export"]) {
       assert.ok(handle.registeredCommands.includes(cmd), `missing slash command /${cmd}`);
     }
     await handle.interactiveMode.init();

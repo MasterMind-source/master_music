@@ -1,11 +1,11 @@
 # A07 源码与真实模型活体评审（Adversarial Review）
 
 - 评审角色：独立、苛刻的首席系统架构师与实测评审者
-- 工作区：`<workspace>/`
+- 工作区：`/home/master/data/workspace/develop/msater_music/`
 - 被审 HEAD：`24eab0481a433553acccea0b88a199c97fd0e73c`
 - 评审范围：`packages/`、`scripts/`、`examples/contract_samples/`、`tests/`、指定 contracts 与 A00–A07 交付/ADR 文档
 - 边界：未修改业务源码、脚本、夹具、测试、既有文档、`reference/pi/`、宿主 Pi；只新增本报告
-- 凭据：只读解析 `<path/to/ww.env>`；报告、日志、Session 和终端均未写入 API key 或 Authorization header
+- 凭据：只读解析 `/home/master/data/api/ww.env`；报告、日志、Session 和终端均未写入 API key 或 Authorization header
 
 ## 1. 总体结论与 R02 就绪判定
 
@@ -278,7 +278,7 @@ new Eip001FaultSimulator("s").invoke({operation:"simulate",input:"discover",oper
 - `HOST_PI_SNAPSHOT_DIFF=0`
 - `REFERENCE_PI_WRITABLE_FILES=0`
 - `music_agent_core` Git 状态：仅新增本报告
-- 临时活体脚本、模型响应、Session、隔离 HOME 与脱敏日志均在评审结束时清理；未把 `<path/to/api>` 原文或凭据写入任何仓库文件
+- 临时活体脚本、模型响应、Session、隔离 HOME 与脱敏日志均在评审结束时清理；未把 `/home/master/data/api` 原文或凭据写入任何仓库文件
 - 源码业务修改：无
 
 ## 9. 评审状态
@@ -313,7 +313,7 @@ NEXT_STAGE=HUMAN_REVIEW
 
 ## 10. A07.1 加固修复与真实 ww 闭环复测核验
 
-本节记录 A07.1 在 `music_agent_core` 独立仓库中的修复位置和隔离复测。真实 provider 配置只在进程内读取 `<path/to/ww.env>`；报告不保存 API key、Authorization header、原始响应或 Session。
+本节记录 A07.1 在 `music_agent_core` 独立仓库中的修复位置和隔离复测。真实 provider 配置只在进程内读取 `/home/master/data/api/ww.env`；报告不保存 API key、Authorization header、原始响应或 Session。
 
 | 项目 | 修复位置 / 新增测试 | 结论 |
 |---|---|---|
@@ -355,7 +355,7 @@ NEXT_STAGE=HUMAN_REVIEW
 
 A07.3 针对 commit `a071ed1` 的真实 ww 适配问题完成精准修复：Pi 音乐工具名统一为 `music_*`（`^[a-zA-Z0-9_-]+$`），AIP-001 operation 映射保持不变；`createAgentSession` 的 built-in `tools` 仅为 `["bash"]`，音乐工具只由 extensionFactory 注册，activeTools 与注册列表去重。`loadProfile()` 现在校验 HTTP(S) base URL、去除末尾斜杠，并把 `openai-chat`/completions 兼容协议归一为 `openai-completions`，responses 归一为 `openai-responses`。
 
-`RealPiProbe` 在 `message_end` 记录脱敏的 `lastStopReason` 与 `lastErrorMessage`；`run_real_model_eval.ts` 将其写入每个场景的 `reason`/脱敏汇总，不再把 provider error 静默表现为 `0/0 tokens`。A07.3 真实隔离运行（凭据仅来自 `<path/to/ww.env>`）结果如下：
+`RealPiProbe` 在 `message_end` 记录脱敏的 `lastStopReason` 与 `lastErrorMessage`；`run_real_model_eval.ts` 将其写入每个场景的 `reason`/脱敏汇总，不再把 provider error 静默表现为 `0/0 tokens`。A07.3 真实隔离运行（凭据仅来自 `/home/master/data/api/ww.env`）结果如下：
 
 | 场景 | verdict | model tool calls | input/output tokens | blocked coding | gate remediation | artifacts | protection diff | error |
 |---|---|---:|---:|---:|---:|---:|---|---|
@@ -381,7 +381,7 @@ NEXT_STAGE=HUMAN_REVIEW
 
 新增硬断言直接检查默认真实隔离 session 的 `getActiveToolNames()`/模型 state tool 声明：13 个 `music_*` 全部存在，`bash/read/edit/write/grep/find/ls` 为 0。Pi v1.7.0 还禁止在 extension loading 阶段调用 `setActiveTools`；修复移除了该阶段动作调用，依靠 `defaultActive + includeAllExtensionTools` 建立初始声明，避免 extensionFactory 被丢弃。
 
-2026-11-29 使用只读 `<path/to/ww.env>` 在隔离目录实跑三场景；`active_music_tools=13` 对每个场景均成立：
+2026-11-29 使用只读 `/home/master/data/api/ww.env` 在隔离目录实跑三场景；`active_music_tools=13` 对每个场景均成立：
 
 | 场景 | active music_* | model tool calls（按真实顺序） | 次数 | input/output tokens | blocked_coding_tools | gate_remediation | revision | artifacts | protection_diff | verdict | errors |
 |---|---:|---|---:|---:|---:|---:|---:|---:|---|---|---|

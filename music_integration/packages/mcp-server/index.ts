@@ -5,7 +5,7 @@ import { MusicService, toolSchemas, ALL_TOOL_NAMES, V2_TOOL_NAMES, redactErrorDa
 
 const binary =
   process.env.HME_BINARY ??
-  '/home/master/data/workspace/projects/msater_music/headless_music_engine/build/headless_engine';
+  '/home/master/data/workspace/develop/msater_music/headless_music_engine/build/headless_engine';
 const workspace =
   process.env.WORKSPACE ?? process.env.MUSIC_INTEGRATION_WORKSPACE ?? '/tmp/music-integration-workspace';
 const profile = (process.env.MUSIC_MCP_TOOL_PROFILE ?? 'compat').toLowerCase();

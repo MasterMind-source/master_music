@@ -30,16 +30,16 @@
 执行命令：
 
 ```text
-$ ~/.local/bin/pi --version
+$ /home/master/.local/bin/pi --version
 1.4.0
 
 $ node --version
 v24.18.0
 
-$ readlink -f ~/.local/bin/pi
-~/.local/bin/pi
+$ readlink -f /home/master/.local/bin/pi
+/home/master/.local/bin/pi
 
-$ sed -n '1,8p' ~/.local/bin/pi
+$ sed -n '1,8p' /home/master/.local/bin/pi
 #!/usr/bin/env bash
 # Keep Pi's native DeepSeek provider disabled. CCSwitch's explicit
 exec env -u DEEPSEEK_API_KEY node /home/master/data/apps/ai/agent/pi/packages/coding-agent/dist/cli.js "$@"
@@ -64,7 +64,7 @@ $ sed -n '1,8p' packages/coding-agent/package.json
 执行命令：
 
 ```text
-$ ~/.local/bin/pi --help
+$ /home/master/.local/bin/pi --help
 pi - AI coding assistant with read, bash, edit, write tools
 
 Options:
@@ -88,7 +88,7 @@ Options:
 ```text
 $ (printf '%s\n' '{"id":"s1","type":"get_state"}'; \
    printf '%s\n' '{"id":"m1","type":"get_available_models"}') | \
-  timeout 8s ~/.local/bin/pi --mode rpc --no-session --offline --no-extensions
+  timeout 8s /home/master/.local/bin/pi --mode rpc --no-session --offline --no-extensions
 {"id":"s1","type":"response","command":"get_state","success":true,
  "data":{"isStreaming":false,"isCompacting":false,"sessionId":"01a221da-6787-7596-80be-43bee6a7eb6e",
  "autoCompactionEnabled":true,"messageCount":0,"pendingMessageCount":0}}

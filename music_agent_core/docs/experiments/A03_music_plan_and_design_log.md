@@ -42,7 +42,7 @@ Elaboration v2 通过 `parent_plan_id=plan-a03-v1` 增加和声进行、声部�
 ## 实测命令与证据
 
 ```bash
-cd <workspace>/music_agent_core
+cd /home/master/data/workspace/develop/msater_music/music_agent_core
 ./scripts/check_env.sh
 ./scripts/build.sh
 npm run check

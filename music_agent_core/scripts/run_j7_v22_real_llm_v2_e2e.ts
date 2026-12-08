@@ -30,7 +30,7 @@ const EVENT_DIR = join(ISOLATION, "events");
 const WW_ENV = process.env.J7_WW_ENV ?? "/home/master/data/api/ww.env";
 const STEP_TIMEOUT_MS = Number(process.env.J7_STEP_TIMEOUT_MS ?? 240_000);
 const ENGINE_ENV = musicEngineEnv();
-const INTEGRATION = "/home/master/data/workspace/projects/msater_music/music_integration";
+const INTEGRATION = "/home/master/data/workspace/develop/msater_music/music_integration";
 
 const BASELINES = {
   j1_total: { input_tokens: 500_547, output_tokens: 6_996, wall_clock_ms: 282_415, tool_calls: 29 },
@@ -206,7 +206,6 @@ async function main(): Promise<void> {
       api: profile.api,
       capabilityPort: port,
       autoSettle: false,
-      toolProfile: "v2",
       musicMemory,
       tracer,
       onMemoryChanged: async () => {

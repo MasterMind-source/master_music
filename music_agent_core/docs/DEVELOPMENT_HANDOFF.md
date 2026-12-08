@@ -1,6 +1,6 @@
 # Music Agent Core｜开发交接
 
-面向没有此前对话上下文的新开发会话。工作区根目录为 `<workspace>/`，本项目目录为 `music_agent_core/`。
+面向没有此前对话上下文的新开发会话。工作区根目录为 `/home/master/data/workspace/develop/msater_music/`，本项目目录为 `music_agent_core/`。
 
 ## 当前状态快照
 

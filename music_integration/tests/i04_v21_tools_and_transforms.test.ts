@@ -24,7 +24,7 @@ import {
 } from '../packages/core/music-transforms.js';
 import { analyzeWavBuffer } from '../packages/core/analysis.js';
 
-const BINARY = process.env.HME_BINARY ?? '/home/master/data/workspace/projects/msater_music/headless_music_engine/build/headless_engine';
+const BINARY = process.env.HME_BINARY ?? '/home/master/data/workspace/develop/msater_music/headless_music_engine/build/headless_engine';
 const SYSTEM_SF2 = '/usr/share/soundfonts/FluidR3_GM.sf2';
 
 function assertNoHostLeaks(payload: unknown, label: string): void {

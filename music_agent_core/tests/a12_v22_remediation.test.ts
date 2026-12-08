@@ -213,8 +213,7 @@ test("A12-4: v2 slash commands (/audition, /summary, /feedback, /model), /lock h
     backend: "dummy",
     runtime,
     capabilityPort: port,
-    toolProfile: "v2",
-    musicMemory,
+        musicMemory,
     preferences,
     tracer,
     modelRouter,
@@ -369,8 +368,7 @@ test("A12-5: createRealPiSession supports toolProfile='v2' (10 tools) with music
   const session = await createRealPiSession(root, runtime, {
     capabilityPort: port,
     fauxScenario: "probe",
-    toolProfile: "v2",
-    musicMemory: mem,
+        musicMemory: mem,
     tracer,
   });
   try {

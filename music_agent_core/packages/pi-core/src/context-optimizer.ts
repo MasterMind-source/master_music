@@ -3,6 +3,7 @@ import { redactSecretsAndHostPaths } from "../../runtime-core/src/security.ts";
 
 export interface FoldOptions {
   readonly keepRecentToolTurns?: number;
+  readonly contextWindowChars?: number;
   readonly maxSummaryChars?: number;
 }
 
@@ -162,6 +163,10 @@ function compactBatchPayload(payload: Record<string, unknown>): Record<string, u
       "retryable",
       "rollback_status",
       "recovery_hint",
+      "next_action",
+      "steering_hint",
+      "loop_guard_triggered",
+      "current_revision",
       ...ANALYSIS_EVIDENCE_KEYS,
     ]) {
       if (resp[k] !== undefined) out[k] = resp[k];
@@ -362,143 +367,133 @@ function compactAudioResult(payload: Record<string, unknown>, learning: boolean)
   return { report_kind: String(payload.report_kind ?? "audio_learning").slice(0, 64), status: "failed", error_code: "audio_report_size_exceeded" };
 }
 
-/**
- * Slim tool responses at emit time while preserving all musical/contract invariants
- * (IDs, revisions, preset IDs, channel numbers, protection diff verdicts, artifact hashes).
- */
+const ANALYZE_KEYS = [
+    "status", "artifact", "evidence_layer", "human_audition_required", "sample_rate", "channels",
+    "duration_seconds", "peak_dbfs", "rms_dbfs", "approx_lufs", "headroom_db", "export_readiness",
+    "crest_factor_db", "dynamic_range_db", "clipped_samples", "has_clipping", "non_silent",
+    "silent_ratio", "silent_segments", "stereo_balance_db", "coarse_spectrum_energy",
+    "timeline", "analyzed_bars", "track_count", "total_notes", "total_cc", "tracks",
+    "register_overlaps", "low_end_crowding", "measured_facts", "profile", "technical_flags",
+    "session_id", "revision", "section_count", "wav_analyzed", "macro_metrics", "diagnostic_flags", "flag_codes", "thresholds_used", "lead_checks",
+    "error_code", "error_category", "recovery_condition", "recovery_hint", "stems",
+    ...ANALYSIS_EVIDENCE_KEYS,
+];
+const EXPORT_KEYS = [
+    "status",
+    "revision",
+    "artifact",
+    "sha256",
+    "sample_rate",
+    "channels",
+    "frames",
+    "duration_seconds",
+    "non_silent",
+    "peak",
+    "rms",
+    "error_code",
+    "error_category",
+];
+const AUDIO_ANALYSIS_KEYS = [
+    "status", "artifact", "evidence_layer", "human_audition_required", "sample_rate", "channels",
+    "duration_seconds", "peak_dbfs", "rms_dbfs", "crest_factor_db", "dynamic_range_db",
+    "clipped_samples", "has_clipping", "non_silent", "silent_ratio", "silent_segments",
+    "stereo_balance_db", "coarse_spectrum_energy", "technical_flags", "error_code",
+];
+const MIDI_ANALYSIS_KEYS = [
+    "status", "evidence_layer", "human_audition_required", "timeline", "analyzed_bars",
+    "track_count", "total_notes", "total_cc", "tracks", "register_overlaps",
+    "low_end_crowding", "technical_flags", "error_code",
+];
+const TOOL_PAYLOAD_KEYS: Readonly<Record<string, readonly string[]>> = {
+  music_export_artifact: EXPORT_KEYS,
+  export_artifact: EXPORT_KEYS,
+  music_analyze_audio: AUDIO_ANALYSIS_KEYS,
+  analyze_audio: AUDIO_ANALYSIS_KEYS,
+  music_analyze_midi: MIDI_ANALYSIS_KEYS,
+  analyze_midi: MIDI_ANALYSIS_KEYS,
+};
+
+const ERROR_KEYS = ["error_code", "error_category", "error", "retryable", "rollback_status", "recovery_hint", "recovery_condition", "locks", "next_action", "steering_hint", "loop_guard_triggered", "current_revision"];
+const DROP_HEAVY_PAYLOAD = new Set([
+  "music_sound", "music_sound_catalog", "sound_catalog", "music_arrange", "music_revise",
+  "music_midi_edit", "midi_edit", "music_midi_range_replace", "midi_range_replace",
+]);
+
+function pickDefined(payload: Record<string, unknown>, keys: readonly string[]): Record<string, unknown> {
+  return Object.fromEntries(keys.filter((key) => payload[key] !== undefined).map((key) => [key, payload[key]]));
+}
+
+function compactAnalysis(payload: Record<string, unknown>): Record<string, unknown> {
+  const result = pickDefined(payload, ANALYZE_KEYS);
+  if (Array.isArray(payload.per_section)) {
+    result.per_section = payload.per_section.map((s: any) => ({
+      id: s?.id,
+      name: s?.name,
+      role: s?.role,
+      start_bar: s?.start_bar,
+      end_bar: s?.end_bar,
+      energy_target: s?.energy_target,
+      measured_energy: s?.measured_energy,
+      active_tracks: s?.active_tracks,
+      note_count: s?.note_count,
+      notes_per_bar: s?.notes_per_bar,
+      mean_velocity: s?.mean_velocity,
+      ...(s?.wav_metrics ? { wav_metrics: s.wav_metrics } : {}),
+    }));
+  }
+  return result;
+}
+
+function compactDiscovery(payload: Record<string, unknown>): Record<string, unknown> {
+  return {
+    ...pickDefined(payload, ["engine_version", "backend"]),
+    ...(Array.isArray(payload.capabilities) ? { capabilities: payload.capabilities.map((capability) =>
+      `${capability?.capability_id}:${capability?.availability}`) } : {}),
+    ...pickDefined(payload, ["status", "revision"]),
+  };
+}
+
+function compactSound(payload: Record<string, unknown>): Record<string, unknown> {
+  if (Array.isArray(payload.resources)) return compactSoundCatalog({ ...payload, sound_catalog: payload.resources });
+  if (Array.isArray(payload.sound_catalog) || Array.isArray(payload.sounds)) return compactSoundCatalog(payload);
+  return compactGeneric("music_sound", payload);
+}
+
+function compactGeneric(toolName: string, payload: Record<string, unknown>): Record<string, unknown> {
+  const dropHeavy = DROP_HEAVY_PAYLOAD.has(toolName);
+  const trimEngine = toolName === "music_arrange" || toolName === "music_revise";
+  return Object.fromEntries(Object.entries(payload)
+    .filter(([key, value]) => value !== undefined && (!dropHeavy || !COMPACT_DROP_KEYS.has(key)))
+    .map(([key, value]) => [key, trimEngine && key === "engine" && value && typeof value === "object"
+      ? pickDefined(value as Record<string, unknown>, ["added", "removed", "updated"]) : value]));
+}
+
+const compactInspect = (payload: Record<string, unknown>) => boundedInspect(payload) as Record<string, unknown>;
+const TOOL_PAYLOAD_COMPACTORS: Readonly<Record<string, (payload: Record<string, unknown>) => Record<string, unknown>>> = {
+  music_sound: compactSound,
+  music_sound_catalog: compactSound,
+  sound_catalog: compactSound,
+  music_inspect: compactInspect,
+  music_session_summary: compactInspect,
+  music_analyze: compactAnalysis,
+  music_batch: compactBatchPayload,
+  batch: compactBatchPayload,
+  music_discover: compactDiscovery,
+  discover: compactDiscovery,
+};
+
+/** Slim tool responses while retaining musical evidence, IDs, and error details. */
 export function compactToolPayload(toolName: string, payload: Record<string, unknown>): Record<string, unknown> {
   if (!payload || typeof payload !== "object") return {};
   if (payload.report_kind === "audio_transcription_providers") return compactTranscriptionProviders(payload);
   if (payload.report_kind === "audio_transcription") return compactAudioResult(payload, false);
   if (["audio_style_learning", "audio_form_learning"].includes(String(payload.report_kind)) ||
     (toolName === "music_style" && ["learn_audio", "learn_form_audio"].includes(String(payload.action)))) return compactAudioResult(payload, true);
-  let result: Record<string, unknown>;
-  if (toolName === "music_sound_catalog" || toolName === "sound_catalog" || toolName === "music_sound") {
-    if (Array.isArray(payload.sound_catalog) || Array.isArray(payload.sounds) || Array.isArray(payload.resources)) {
-      const normalized = Array.isArray(payload.resources) ? { ...payload, sound_catalog: payload.resources } : payload;
-      result = compactSoundCatalog(normalized);
-    } else {
-      result = {};
-      for (const [k, v] of Object.entries(payload)) {
-        if (v === undefined || COMPACT_DROP_KEYS.has(k)) continue;
-        result[k] = v;
-      }
-    }
-  } else if (toolName === "music_revise" || toolName === "music_arrange") {
-    result = {};
-    for (const [k, v] of Object.entries(payload)) {
-      if (v === undefined || COMPACT_DROP_KEYS.has(k)) continue;
-      if (k === "engine" && v && typeof v === "object") {
-        const eng = v as Record<string, unknown>;
-        result.engine = {
-          ...(eng.added !== undefined ? { added: eng.added } : {}),
-          ...(eng.removed !== undefined ? { removed: eng.removed } : {}),
-          ...(eng.updated !== undefined ? { updated: eng.updated } : {}),
-        };
-        continue;
-      }
-      result[k] = v;
-    }
-  } else if (toolName === "music_inspect" || toolName === "music_session_summary") {
-    result = boundedInspect(payload) as Record<string, unknown>;
-  } else if (toolName === "music_analyze") {
-    if (payload.report_kind === "audio_reading") return compactAudioReadingReport(payload);
-    result = {};
-    for (const k of [
-      "status", "artifact", "evidence_layer", "human_audition_required", "sample_rate", "channels",
-      "duration_seconds", "peak_dbfs", "rms_dbfs", "approx_lufs", "headroom_db", "export_readiness",
-      "crest_factor_db", "dynamic_range_db", "clipped_samples", "has_clipping", "non_silent",
-      "silent_ratio", "silent_segments", "stereo_balance_db", "coarse_spectrum_energy",
-      "timeline", "analyzed_bars", "track_count", "total_notes", "total_cc", "tracks",
-      "register_overlaps", "low_end_crowding", "measured_facts", "profile", "technical_flags",
-      "session_id", "revision", "section_count", "wav_analyzed", "macro_metrics", "diagnostic_flags", "flag_codes", "thresholds_used", "lead_checks",
-      "error_code", "error_category", "recovery_condition", "recovery_hint", "stems",
-      ...ANALYSIS_EVIDENCE_KEYS,
-    ]) {
-      if (payload[k] !== undefined) result[k] = payload[k];
-    }
-    if (Array.isArray(payload.per_section)) {
-      result.per_section = payload.per_section.map((s: any) => ({
-        id: s?.id,
-        name: s?.name,
-        role: s?.role,
-        start_bar: s?.start_bar,
-        end_bar: s?.end_bar,
-        energy_target: s?.energy_target,
-        measured_energy: s?.measured_energy,
-        active_tracks: s?.active_tracks,
-        note_count: s?.note_count,
-        notes_per_bar: s?.notes_per_bar,
-        mean_velocity: s?.mean_velocity,
-        ...(s?.wav_metrics ? { wav_metrics: s.wav_metrics } : {}),
-      }));
-    }
-  } else if (toolName === "music_batch" || toolName === "batch") {
-    result = compactBatchPayload(payload);
-  } else if (toolName === "music_discover" || toolName === "discover") {
-    const caps = Array.isArray(payload.capabilities)
-      ? payload.capabilities.map((c: any) => `${c?.capability_id}:${c?.availability}`)
-      : undefined;
-    result = {
-      ...(payload.engine_version !== undefined ? { engine_version: payload.engine_version } : {}),
-      ...(payload.backend !== undefined ? { backend: payload.backend } : {}),
-      ...(caps ? { capabilities: caps } : {}),
-      ...(payload.status !== undefined ? { status: payload.status } : {}),
-      ...(payload.revision !== undefined ? { revision: payload.revision } : {}),
-    };
-  } else if (toolName === "music_midi_edit" || toolName === "midi_edit" || toolName === "music_midi_range_replace" || toolName === "midi_range_replace") {
-    result = {};
-    for (const [k, v] of Object.entries(payload)) {
-      if (v === undefined || COMPACT_DROP_KEYS.has(k)) continue;
-      result[k] = v;
-    }
-  } else if (toolName === "music_export_artifact" || toolName === "export_artifact") {
-    result = {};
-    for (const k of [
-      "status",
-      "revision",
-      "artifact",
-      "sha256",
-      "sample_rate",
-      "channels",
-      "frames",
-      "duration_seconds",
-      "non_silent",
-      "peak",
-      "rms",
-      "error_code",
-      "error_category",
-    ]) {
-      if (payload[k] !== undefined) result[k] = payload[k];
-    }
-  } else if (toolName === "music_analyze_audio" || toolName === "analyze_audio") {
-    result = {};
-    for (const k of [
-      "status", "artifact", "evidence_layer", "human_audition_required", "sample_rate", "channels",
-      "duration_seconds", "peak_dbfs", "rms_dbfs", "crest_factor_db", "dynamic_range_db",
-      "clipped_samples", "has_clipping", "non_silent", "silent_ratio", "silent_segments",
-      "stereo_balance_db", "coarse_spectrum_energy", "technical_flags", "error_code",
-    ]) {
-      if (payload[k] !== undefined) result[k] = payload[k];
-    }
-  } else if (toolName === "music_analyze_midi" || toolName === "analyze_midi") {
-    result = {};
-    for (const k of [
-      "status", "evidence_layer", "human_audition_required", "timeline", "analyzed_bars",
-      "track_count", "total_notes", "total_cc", "tracks", "register_overlaps",
-      "low_end_crowding", "technical_flags", "error_code",
-    ]) {
-      if (payload[k] !== undefined) result[k] = payload[k];
-    }
-  } else {
-    result = {};
-    for (const [k, v] of Object.entries(payload)) {
-      if (v !== undefined) result[k] = v;
-    }
-  }
-  for (const key of ["error_code", "error_category", "error", "retryable", "rollback_status", "recovery_hint", "recovery_condition", "locks"]) {
-    if (payload[key] !== undefined) result[key] = payload[key];
-  }
+  if (toolName === "music_analyze" && payload.report_kind === "audio_reading") return compactAudioReadingReport(payload);
+  const compact = Object.hasOwn(TOOL_PAYLOAD_COMPACTORS, toolName) ? TOOL_PAYLOAD_COMPACTORS[toolName] : undefined;
+  const keys = Object.hasOwn(TOOL_PAYLOAD_KEYS, toolName) ? TOOL_PAYLOAD_KEYS[toolName] : undefined;
+  const result = compact ? compact(payload) : keys ? pickDefined(payload, keys) : compactGeneric(toolName, payload);
+  Object.assign(result, pickDefined(payload, ERROR_KEYS));
   return redactSecretsAndHostPaths(result) as Record<string, unknown>;
 }
 
@@ -596,7 +591,11 @@ function summarizeToolText(toolName: string, rawText: string, maxChars: number):
  * invariant summaries so input token growth stays nearly flat across multi-round sessions.
  */
 export function foldHistoricalToolMessages(messages: readonly any[], options: FoldOptions = {}): FoldResult {
-  const keepRecent = Math.max(0, options.keepRecentToolTurns ?? 2);
+  let keepRecent = Math.max(0, options.keepRecentToolTurns ?? 2);
+  if (options.keepRecentToolTurns === undefined && (options.contextWindowChars ?? 0) > 0) {
+    const usage = JSON.stringify(messages).length / options.contextWindowChars!;
+    keepRecent = usage < 0.35 ? 4 : usage > 0.65 ? 1 : 2;
+  }
   const maxSummaryChars = Math.max(64, options.maxSummaryChars ?? 220);
   const toolIndices: number[] = [];
   for (let i = 0; i < messages.length; i += 1) {
@@ -661,7 +660,7 @@ export function buildCacheStableContext(
   messages: readonly any[],
   staticSystemInstruction: string,
   dynamicWorkingMemory?: string,
-  options: FoldOptions & { readonly musicInvariantsAnchor?: string; readonly audioReadingOverrides?: string } = {},
+  options: FoldOptions & { readonly musicInvariantsAnchor?: string; readonly audioReadingOverrides?: string; readonly sessionState?: Record<string, unknown> } = {},
 ): CacheStableContextResult {
   const folded = foldHistoricalToolMessages(messages, options);
   const next = [...folded.messages];
@@ -682,6 +681,10 @@ export function buildCacheStableContext(
   }
   if (options.musicInvariantsAnchor && options.musicInvariantsAnchor.trim().length > 0) {
     dynamicBlocks.push(`<music_invariants>${options.musicInvariantsAnchor}</music_invariants>`);
+  }
+
+  if (options.sessionState && Object.keys(options.sessionState).length > 0) {
+    dynamicBlocks.push(`<session_state>${JSON.stringify(options.sessionState).replaceAll("<", "\\u003c")}</session_state>`);
   }
 
   if (options.audioReadingOverrides) {

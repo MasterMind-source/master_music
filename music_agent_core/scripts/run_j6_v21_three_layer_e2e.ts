@@ -40,7 +40,7 @@ const ISOLATION = resolve(process.env.J6_ISOLATION_ROOT ?? join(ROOT, "build", "
 const WORKSPACE = join(ISOLATION, "integration-workspace");
 const OUTPUT = resolve(process.env.J6_OUTPUT_ROOT ?? join(ROOT, "build", "j6_e2e"));
 const ENGINE_ENV = musicEngineEnv();
-const INTEGRATION = "/home/master/data/workspace/projects/msater_music/music_integration";
+const INTEGRATION = "/home/master/data/workspace/develop/msater_music/music_integration";
 const SYSTEM_SF2 = "/usr/share/soundfonts/FluidR3_GM.sf2";
 
 async function snapshotHostPi(): Promise<string> {

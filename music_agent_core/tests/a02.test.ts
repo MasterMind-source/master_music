@@ -3,9 +3,8 @@ import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { Eip001FaultSimulator } from "../packages/integration-port/src/simulator.ts";
 import { createRealPiSession } from "../packages/pi-core/src/real-pi.ts";
-import { TaskEventLog, deriveWorkingMemory, checkConsistency, CompletionGate, RuntimeEngine, submitExternalWrite, OFFLINE_PROVIDER_CATALOG, ProviderRegistry, projectTaskViewModel, renderTaskWithPiTui } from "../packages/runtime-core/src/index.ts";
+import { TaskEventLog, deriveWorkingMemory, checkConsistency, CompletionGate, RuntimeEngine, submitExternalWrite, projectTaskViewModel, renderTaskWithPiTui } from "../packages/runtime-core/src/index.ts";
 import { makeEvent } from "../packages/runtime-core/src/envelope.ts";
 
 function event(task: string, sequence: number, branch = "branch-main") { return makeEvent({ event_id: `${task}:${sequence}`, task_id: task, session_id: "session-a02", branch_id: branch, sequence, event_type: sequence === 1 ? "task_progress" : "task_settled", task_status: sequence === 1 ? "ACTIVE" : "DELIVERED", plan_version: 1, operation_id: "", expected_revision: 0, payload: sequence === 1 ? { message: "accepted" } : { summary: "done" } }); }
@@ -40,17 +39,6 @@ test("external write uncertain/partial failure never replays automatically", asy
   assert.equal(calls, 1); assert.equal(result.recovery_required, true); assert.equal(result.readback_proof, undefined);
 });
 
-test("ProviderProfile catalog switches and EIP-001 simulator reproduces boundaries", async () => {
-  const registry = new ProviderRegistry(); OFFLINE_PROVIDER_CATALOG.forEach((profile) => registry.register(profile)); assert.equal(registry.list().length, 2);
-  const sim = new Eip001FaultSimulator();
-  assert.equal((await sim.execute({ request_id: "1", op: "discover" })).status, "succeeded");
-  sim.inject("engine_busy"); assert.equal((await sim.execute({ request_id: "2", op: "midi_edit", notes: [] })).error_code, "ENGINE_BUSY"); sim.clearFaults();
-  sim.inject("edit_while_playing"); assert.equal((await sim.execute({ request_id: "3", op: "midi_edit", notes: [] })).error_code, "edit_while_playing"); sim.clearFaults();
-  assert.equal((await sim.execute({ request_id: "4", op: "midi_edit", notes: [{ pitch: 128, start: 0, length: 1, velocity: 80 }] })).error_category, "invalid_input");
-  sim.inject("save_verify_uncertain"); assert.equal((await sim.execute({ request_id: "5", op: "save" })).error_code, "save_verify_uncertain");
-  sim.inject("restart"); assert.equal((await sim.execute({ request_id: "6", op: "session_summary" })).status, "succeeded");
-});
-
 test("real isolated Pi SessionManager + Extension hooks + offline provider are wired", async () => {
   const root = join(process.cwd(), "build/isolation");
   const runtime = new RuntimeEngine("pi-task", "pi-session", "branch-main"); runtime.emit("task_progress", "ACTIVE", { message: "pi runtime probe" });
@@ -59,7 +47,7 @@ test("real isolated Pi SessionManager + Extension hooks + offline provider are w
   assert.equal(handle.probe.sessionCreated, true);
   assert.equal(handle.probe.providerRegistered, true);
   const probe = await handle.exercise();
-  assert.equal(probe.activeTools.filter((name) => name.startsWith("music_")).length, 18);
+  assert.equal(probe.activeTools.filter((name) => name.startsWith("music_")).length, 10);
   assert.ok(probe.activeTools.includes("bash"));
   assert.ok(probe.blockedToolCalls.includes("bash"));
   assert.equal(probe.contextHook, true);

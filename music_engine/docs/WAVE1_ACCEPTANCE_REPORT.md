@@ -76,6 +76,6 @@ Symphony 项 peak 高于 0 dBFS，说明 OxiSynth 浮点渲染保留了超满幅
 
 - `music_integration/`、`headless_music_engine/`、`music_agent_core/` 的 `git status --short` 均为空。
 - 工作区 `docs/` 与 `music_engine/wave0/` 按 SHA-256 基线复核无变化。
-- 未访问或修改宿主 `~/.pi` 与 `~/.local/bin/pi`。
+- 未访问或修改宿主 `~/.pi` 与 `/home/master/.local/bin/pi`。
 - `target/`、`wave0/`、`.local/` 由仓库 `.gitignore` 排除。验收临时副本和测量文件在提交前清理。
 - 验收报告、源代码、测试、脚本、vendored 代码与 `Cargo.lock` 收录于 `music_engine/` 独立仓库提交。提交后应核对 `git status --short` 为空。

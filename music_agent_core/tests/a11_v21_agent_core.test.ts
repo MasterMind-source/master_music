@@ -28,7 +28,7 @@ import { buildCacheStableContext, compactToolPayload } from "../packages/pi-core
 import { createPiMusicInteractiveSession, V2_MUSIC_TOOL_NAMES } from "../packages/pi-core/src/music-tui-runtime.ts";
 import { musicEngineEnv } from "../scripts/music-engine-env.ts";
 
-const MCP_SERVER_ENTRY = "/home/master/data/workspace/projects/msater_music/music_integration/packages/mcp-server/index.ts";
+const MCP_SERVER_ENTRY = "/home/master/data/workspace/develop/msater_music/music_integration/packages/mcp-server/index.ts";
 
 test("A11 ModelRouter role routing, hot-switching, and withExponentialBackoff retry + failover", async () => {
   const router = new ModelRouter([
@@ -294,7 +294,7 @@ test("A11 live cross-layer MCP toolProfile=v2 exposes 10 tools and serves music_
   const client = new StdioMcpClient({
     command: process.execPath,
     args: ["--import", "tsx", MCP_SERVER_ENTRY],
-    cwd: "/home/master/data/workspace/projects/msater_music/music_integration",
+    cwd: "/home/master/data/workspace/develop/msater_music/music_integration",
     toolProfile: "v2",
     env: {
       ...process.env,

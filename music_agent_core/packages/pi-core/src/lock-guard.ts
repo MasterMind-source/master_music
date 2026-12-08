@@ -1,0 +1,272 @@
+import { activeGlueRoles, type LockedMusicScope, MusicInvariantsMemory } from "../../music-domain/src/music-memory.ts";
+import { normalizeBatchSteps } from "./context-optimizer.ts";
+
+export interface LockViolationResult {
+  readonly blocked: boolean;
+  readonly tool: string;
+  readonly target: string;
+  readonly start_bar: number;
+  readonly end_bar: number;
+  readonly locks: readonly LockedMusicScope[];
+}
+
+export function midiEventRanges(params: Record<string, unknown>, beatsPerBar: number): Array<[number, number, boolean?]> {
+  const ranges: Array<[number, number, boolean?]> = [];
+  for (const note of Array.isArray(params.notes) ? params.notes : []) {
+    if (Number.isFinite(note?.start) && Number.isFinite(note?.length) && note.length > 0) {
+      ranges.push([note.start / beatsPerBar, (note.start + note.length) / beatsPerBar]);
+    }
+  }
+  const cc = params.cc ?? params.control_changes;
+  for (const event of Array.isArray(cc) ? cc : []) {
+    if (Number.isFinite(event?.beat)) ranges.push([event.beat / beatsPerBar, event.beat / beatsPerBar, true]);
+  }
+  return ranges;
+}
+
+export function trackRole(track: Record<string, any>): string {
+  if (typeof track.role === "string") return track.role.toLowerCase();
+  const name = String(track.name ?? "").toLowerCase();
+  const preset = String(track.sound_binding?.preset_id ?? "").toLowerCase();
+  if (track.sound_binding?.midi_channel === 9 || /drum|perc|kit/.test(name) || /drum/.test(preset)) return "drums";
+  if (/lead|melody|flute|sax|trumpet|vocal|solo/.test(name)) return "lead";
+  if (/bass/.test(name)) return "bass";
+  if (/string|pad/.test(name)) return "strings";
+  if (/harmony|chord|comping|accomp/.test(name)) return "harmony";
+  if (/flute|sax|trumpet|lead|vocal/.test(preset)) return "lead";
+  if (/bass/.test(preset)) return "bass";
+  if (/string|pad/.test(preset)) return "strings";
+  return "unknown";
+}
+
+function transitionAllowsRole(kind: string, role: string): boolean {
+  if (kind === "drum_fill" || kind === "cymbal_crash") return role === "drums";
+  if (kind === "turnaround_bass") return role === "bass";
+  if (kind === "mute_drop") return ["drums", "bass", "harmony"].includes(role);
+  return role !== "drums";
+}
+
+export function resolveMutationBarRange(params: Record<string, unknown>, beatsPerBar: number, bpm: number) {
+  const barAt = (boundary: "start" | "end", fallback: number): number => {
+    const seconds = params[`${boundary}_seconds`];
+    const beats = params[`${boundary}_beat`];
+    const bars = params[`${boundary}_bar`];
+    if (typeof seconds === "number") return seconds * bpm / 60 / beatsPerBar;
+    if (typeof beats === "number") return beats / beatsPerBar;
+    if (typeof bars === "number") return bars;
+    return fallback;
+  };
+  return { startBar: barAt("start", 0), endBar: barAt("end", Infinity) };
+}
+
+export function chordWriteRange(params: Record<string, unknown>, beatsPerBar: number, bpm: number): [number, number] {
+  const { startBar, endBar } = resolveMutationBarRange(params, beatsPerBar, bpm);
+  const count = Array.isArray(params.chords) ? params.chords.length : 0;
+  const beatsPerChord = typeof params.beats_per_chord === "number" ? params.beats_per_chord :
+    Number.isFinite(endBar) && count ? Math.max(0.5, (endBar - startBar) * beatsPerBar) / count : 4;
+  return [startBar, Math.min(endBar, startBar + count * beatsPerChord / beatsPerBar)];
+}
+
+export function arrangerRange(snap: ReturnType<MusicInvariantsMemory["snapshot"]>, params: Record<string, unknown>): [number, number] | undefined {
+  if (["start_beat", "end_beat", "start_seconds", "end_seconds"].some((key) => params[key] !== undefined)) return undefined;
+  if (params.section_id !== undefined) {
+    if (typeof params.section_id !== "string" || !params.section_id || params.start_bar !== undefined || params.end_bar !== undefined) return undefined;
+    const matches = snap.sections.filter((section) => section.id === params.section_id);
+    if (matches.length !== 1) return undefined;
+    return validBarRange(matches[0]!.start_bar, matches[0]!.end_bar);
+  }
+  return validBarRange(params.start_bar, params.end_bar);
+}
+
+export function validBarRange(start: unknown, end: unknown): [number, number] | undefined {
+  return typeof start === "number" && typeof end === "number" &&
+    Number.isFinite(start) && Number.isFinite(end) && start >= 0 && end > start ? [start, end] : undefined;
+}
+
+export function copyDestinationRange(params: Record<string, unknown>): [number, number] | undefined {
+  const source = validBarRange(params.src_start_bar, params.src_end_bar);
+  const dst = params.dst_start_bar;
+  return source && typeof dst === "number" ? validBarRange(dst, dst + source[1] - source[0]) : undefined;
+}
+
+function requestedTracks(params: Record<string, unknown>): string[] {
+  return Array.isArray(params.track_ids) ? params.track_ids.filter((id): id is string => typeof id === "string" && !!id) : [];
+}
+
+export function copiedAccompaniment(body: Record<string, unknown>, params: Record<string, unknown>,
+  roleMap: Record<string, string>): boolean {
+  if (body.no_op_reason || body.copied_notes === 0) return false;
+  const tracks = Array.isArray(body.tracks_updated) ? body.tracks_updated :
+    Array.isArray(body.effective_track_ids) ? body.effective_track_ids.map((track_id) => ({ track_id })) :
+    requestedTracks(params).map((track_id) => ({ track_id }));
+  const roles = tracks.map((entry: any) => roleMap[String(entry?.track_id)] ?? entry?.role)
+    .filter((role): role is string => typeof role === "string");
+  return roles.length > 0 && roles.every((role) => ["bass", "harmony", "drums"].includes(role.toLowerCase()));
+}
+
+export function excludedRoles(params: Record<string, unknown>): string[] {
+  return Array.isArray(params.exclude_roles) ? params.exclude_roles.map((role) => String(role).toLowerCase()) : [];
+}
+
+export function glueTargetTracks(snap: ReturnType<MusicInvariantsMemory["snapshot"]>,
+  params: Record<string, unknown>): [string, string][] {
+  const roles = activeGlueRoles(snap.active_arranger);
+  const tracks = Object.entries(snap.role_map ?? {}).filter(([, role]) => roles.includes(role));
+  if (params.track_ids === undefined) return tracks;
+  if (!Array.isArray(params.track_ids) ||
+    !params.track_ids.every((id: unknown) => tracks.some(([track]) => track === id))) return [];
+  const requested = new Set(params.track_ids);
+  return tracks.filter(([track]) => requested.has(track));
+}
+
+function checkGlueLocks(snap: ReturnType<MusicInvariantsMemory["snapshot"]>, tool: string,
+  params: Record<string, unknown>): LockViolationResult | undefined {
+  const requestedRange = arrangerRange(snap, params);
+  const range = requestedRange && (params.section_id !== undefined
+    ? snap.sections.filter((section) => section.id === params.section_id).length === 1
+    : snap.sections.filter((section) => section.start_bar === requestedRange[0] &&
+      section.end_bar === requestedRange[1]).length === 1)
+    ? requestedRange : undefined;
+  const targets = glueTargetTracks(snap, params);
+  const [start, end] = range ?? [0, Math.max(snap.total_bars, ...snap.locked_scopes.map((lock) => lock.end_bar))];
+  const locks = snap.locked_scopes.filter((lock) => start < lock.end_bar && end > lock.start_bar &&
+    (!range || lock.target === "all" || targets.some(([track, role]) =>
+      lock.target === track || role === lock.target.toLowerCase())));
+  if (range && targets.length && !locks.length) return undefined;
+  return { blocked: true, tool, target: locks[0]?.target ?? activeGlueRoles(snap.active_arranger).join(","), start_bar: start, end_bar: end, locks };
+}
+
+function checkArrangementTracks(memory: MusicInvariantsMemory, tool: string, range: [number, number] | undefined,
+  params: Record<string, unknown>, delegated: boolean): LockViolationResult | undefined {
+  const snap = memory.snapshot();
+  const [start, end] = range ?? [0, Math.max(...snap.locked_scopes.map((lock) => lock.end_bar))];
+  const overlapping = memory.findOverlappingLocks("all", start, end);
+  const explicit = requestedTracks(params);
+  const excluded = new Set([...excludedRoles(params), ...(delegated ? ["lead"] : [])]);
+  const map = snap.role_map ?? {};
+  const mappedTracks = Object.keys(map);
+  const candidates = explicit.length ? explicit : (delegated || excluded.size > 0) && mappedTracks.length ? mappedTracks : undefined;
+  const locks = overlapping.filter((lock) => {
+    if (!range || lock.target === "all" || (!delegated && !excluded.size && !explicit.length)) return true;
+    if (!candidates) {
+      return true;
+    }
+    if (!explicit.length && !delegated && !Object.hasOwn(map, lock.target) &&
+      !Object.values(map).includes(lock.target.toLowerCase())) return true;
+    return candidates.some((track) => {
+      const role = Object.hasOwn(map, track) ? map[track] : undefined;
+      if (role && excluded.has(role)) return false;
+      if (lock.target === track) return true;
+      if (!delegated && !excluded.size) return snap.track_roles[track] === lock.target.toLowerCase();
+      // An unmapped candidate may belong to any locked role.
+      return role === lock.target.toLowerCase() || (!role && !Object.hasOwn(snap.track_roles, lock.target));
+    });
+  });
+  return locks.length ? { blocked: true, tool, target: locks[0]!.target, start_bar: start, end_bar: end, locks } : undefined;
+}
+
+function checkSingleMutationLock(
+  memory: MusicInvariantsMemory,
+  toolName: string,
+  params: Record<string, unknown>,
+): LockViolationResult | undefined {
+  const snap = memory.snapshot();
+  if (toolName === "music_arrange" && params.action === "apply_arranger_stage" && params.stage === "glue") {
+    return checkGlueLocks(snap, toolName, params);
+  }
+  if (snap.locked_scopes.length === 0) return undefined;
+  const beatsPerBar = (snap.meter.numerator || 4) * (4 / (snap.meter.denominator || 4));
+  const action = typeof params.action === "string" ? params.action : "";
+
+  if (toolName === "music_arrange" && action === "apply_arranger_stage") {
+    return checkArrangementTracks(memory, toolName, arrangerRange(snap, params), params, true);
+  }
+
+  if (toolName === "music_arrange" && action === "copy_section") {
+    return checkArrangementTracks(memory, toolName, copyDestinationRange(params), params, false);
+  }
+
+  if (toolName === "music_arrange" && action === "apply_transition") {
+    const boundary = typeof params.boundary_bar === "number" ? params.boundary_bar : 0;
+    const trBars = typeof params.transition_bars === "number" ? params.transition_bars : 1;
+    const kind = typeof params.kind === "string" ? params.kind : "";
+    const roundBeat = (beat: number) => Math.round(beat * 10_000) / 10_000;
+    const beat = boundary * beatsPerBar;
+    const startBar = roundBeat(kind === "cymbal_crash" ? beat : Math.max(0, beat - Math.max(0.5, trBars * beatsPerBar))) / beatsPerBar;
+    const endBar = roundBeat(kind === "cymbal_crash" ? beat + 1 : beat) / beatsPerBar;
+    if (endBar <= startBar) return undefined;
+    const targets = Array.isArray(params.track_ids) ? params.track_ids.map(String) : [];
+    if (targets.length) {
+      for (const target of targets) {
+        const locks = memory.findOverlappingLocks(target, startBar, endBar);
+        if (locks.length) return { blocked: true, tool: toolName, target, start_bar: startBar, end_bar: endBar, locks };
+      }
+      return undefined;
+    }
+    const locks = memory.findOverlappingLocks("all", startBar, endBar).filter((lock) => {
+      const role = snap.track_roles[lock.target] ?? lock.target.toLowerCase();
+      return !["drums", "bass", "harmony", "strings", "lead"].includes(role) || transitionAllowsRole(kind, role);
+    });
+    return locks.length ? { blocked: true, tool: toolName, target: locks[0]!.target, start_bar: startBar, end_bar: endBar, locks } : undefined;
+  }
+
+  let target: string | undefined;
+  if (toolName === "music_revise" || toolName === "music_midi_range_replace" || toolName === "music_midi_edit") {
+    target = typeof params.track_id === "string" ? params.track_id : "all";
+  } else if (toolName === "music_arrange" && (action === "edit_midi" || action === "expand_chords")) {
+    target = typeof params.track_id === "string" ? params.track_id : "all";
+  } else if (toolName === "music_project" && action === "cherry_pick") {
+    target = typeof params.track_id === "string" ? params.track_id : "all";
+  } else if (toolName === "music_project" && action === "checkpoint_restore") {
+    target = "all";
+  } else {
+    return undefined;
+  }
+
+  const { startBar, endBar } = resolveMutationBarRange(params, beatsPerBar, snap.bpm);
+  const ranges: Array<[number, number, boolean?]> =
+    toolName === "music_midi_edit" || action === "edit_midi" ? midiEventRanges(params, beatsPerBar) :
+    action === "checkpoint_restore" ? [[0, Infinity]] :
+    action === "expand_chords" ? [chordWriteRange(params, beatsPerBar, snap.bpm)] : [[startBar, endBar]];
+  for (const [start, end, point] of ranges) {
+    if (!point && end <= start) continue;
+    const locks = memory.findOverlappingLocks(target, start, end, point);
+    if (locks.length) return { blocked: true, tool: toolName, target, start_bar: start, end_bar: end === Infinity ? Math.max(...locks.map((lock) => lock.end_bar)) : end, locks };
+  }
+  return undefined;
+}
+
+/**
+ * Hard-enforces MusicInvariantsMemory locked scopes before any mutating MCP call is executed,
+ * including recursively expanding every step inside `music_batch`.
+ */
+export function checkLockedScopeViolation(
+  memory: MusicInvariantsMemory | undefined,
+  toolName: string,
+  params: Record<string, unknown>,
+): LockViolationResult | undefined {
+  if (!memory) return undefined;
+  if (toolName === "music_batch") {
+    const projected = MusicInvariantsMemory.fromSnapshot(memory.snapshot());
+    const walk = (steps: Record<string, unknown>[]): LockViolationResult | undefined => {
+      for (const step of steps) {
+        const stepTool = String(step.op ?? "");
+        const hit = stepTool === "music_batch" ? walk(normalizeBatchSteps(step.steps)) :
+          checkSingleMutationLock(memory, stepTool, step) ?? checkSingleMutationLock(projected, stepTool, step);
+        if (hit) return hit;
+        if (stepTool === "music_set_timeline" || (stepTool === "music_project" && step.action === "set_timeline")) {
+          projected.updateTimeline({
+            bpm: Number(step.bpm), numerator: Number(step.numerator), denominator: Number(step.denominator),
+          });
+        }
+        if (stepTool === "music_arrange" && step.action === "setup_from_blueprint") {
+          projected.setSections([]).setRoleMap({});
+        }
+      }
+      return undefined;
+    };
+    return walk(normalizeBatchSteps(params.steps));
+  }
+  return checkSingleMutationLock(memory, toolName, params);
+}
+

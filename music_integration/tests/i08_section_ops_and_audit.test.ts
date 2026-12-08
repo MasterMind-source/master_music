@@ -8,7 +8,7 @@ import { analyzeFormAudit } from '../packages/core/analysis.js';
 import { SessionSummary } from '../packages/core/contracts.js';
 import { MusicService } from '../packages/mcp-server/tools.js';
 
-const BINARY = process.env.HME_BINARY ?? '/home/master/data/workspace/projects/msater_music/headless_music_engine/build/headless_engine';
+const BINARY = process.env.HME_BINARY ?? '/home/master/data/workspace/develop/msater_music/headless_music_engine/build/headless_engine';
 
 function makeSineWav(segments: Array<{ durationSec: number; amp: number; freq?: number }>, sampleRate = 48000): Buffer {
   const totalFrames = segments.reduce((acc, s) => acc + Math.round(s.durationSec * sampleRate), 0);

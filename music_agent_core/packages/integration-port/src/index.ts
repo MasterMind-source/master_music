@@ -67,7 +67,5 @@ export interface SimulatorSnapshot extends EngineSnapshot { readonly notes: read
 export interface CapabilityPort { invoke(request: CapabilityRequest, signal?: AbortSignal): Promise<CapabilityResponse>; }
 export interface ProviderStep { readonly kind: "tool_call" | "text" | "stop" | "abort"; readonly name?: string; readonly text?: string; }
 export interface DeterministicProvider { next(): ProviderStep; reset(): void; }
-export * from "./mock.ts";
-export * from "./simulator.ts";
 export * from "./capability.ts";
 export * from "./mcp-client.ts";

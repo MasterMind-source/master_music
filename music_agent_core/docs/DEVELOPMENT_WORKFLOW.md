@@ -10,7 +10,7 @@
 
 ## 1. Stage 0：启动前准备（进入 A00 时一次性完成）
 
-1. **宿主主力 Pi 绝对隔离确认**：核验所有后续脚本显式隔离 `HOME` / Pi 配置目录，不调用 `~/.local/bin/pi`，不触碰 `/home/master/data/apps/ai/agent/pi` 与 `~/.pi`。
+1. **宿主主力 Pi 绝对隔离确认**：核验所有后续脚本显式隔离 `HOME` / Pi 配置目录，不调用 `/home/master/.local/bin/pi`，不触碰 `/home/master/data/apps/ai/agent/pi` 与 `~/.pi`。
 2. **独立 Git 初始化**：
    - 在 `music_agent_core/` 内初始化独立 Git 仓库（不在工作区根目录建仓）。
    - 配置 `.gitignore`，忽略：`reference/`（大型只读上游 Pi 源码）、`node_modules/`、`dist/`、`build/`、`.env*`（防凭据泄露）、临时测试任务目录与大体积临时音频产物。
@@ -71,7 +71,7 @@ flowchart LR
 
 ## 4. 六条工程红线（触发即阻断）
 
-1. **宿主主力 Pi 零触碰红线**：任何脚本或测试读写 `~/.local/bin/pi`、`/home/master/data/apps/ai/agent/pi` 或 `~/.pi` 一律视为失败。
+1. **宿主主力 Pi 零触碰红线**：任何脚本或测试读写 `/home/master/.local/bin/pi`、`/home/master/data/apps/ai/agent/pi` 或 `~/.pi` 一律视为失败。
 2. **三层唯一真相红线**：严禁把 `WorkingMemory` 变成可写状态，严禁把 Pi Session 当作外部工程或业务终态唯一真相。
 3. **分层解耦红线**：Part 1 `runtime-core` 严禁 import `music-domain`；`music-domain` 严禁出现 Ardour、`.ardour`、LV2 路径或 Engine 内部细节。
 4. **真实证据红线**：Completion Gate 只能依据可验证代码 Proof 产出 `VERIFIED`，严禁把模型文本或启发式评分当作完成证明；Mock/Scripted 结果严禁混入真实 LLM 或 `integration-verified` 统计。

@@ -55,7 +55,7 @@ async function main(): Promise<void> {
   const loaded = await preferences.load();
   const engine = resolveTuiEngineConfig({ cliEngine: get("--engine"), cliBackend: get("--backend"), mode, preferences: loaded });
   if (mode === "mcp") assertTuiEngineBinary(engine);
-  const profile = (get("--tool-profile") ?? process.env.MUSIC_MCP_TOOL_PROFILE ?? loaded.tool_profile) === "v2" ? "v2" : "compat";
+  const profile = "v2" as const;
   const store = new WorkbenchStateStore(root, taskId, engine.kind);
   const invariantsPath = join(root, "music_invariants.json");
   const memory = await MusicInvariantsMemory.loadFromFile(invariantsPath);
@@ -122,7 +122,7 @@ async function main(): Promise<void> {
       taskId, engineKind: engine.kind, invoke, memory, store, initialState: restored.state, resumedSummary: restored.summary,
       player, workspace: mcp?.workspace, allowedAudioDirs: mcp?.allowedAudioDirs,
       audioReadings: new AudioReadingStore(root, taskId), packsRoot: hqPacksRoot, workbenchesRoot,
-      transportTool: profile === "compat" ? "music_audition" : "music_audition_render",
+      transportTool: "music_audition_render",
       onArtifact: (body) => {
         const files: Array<Record<string, unknown>> = Array.isArray(body.stems) ? body.stems : [body];
         for (const file of files) {
@@ -138,8 +138,9 @@ async function main(): Promise<void> {
       const config = await parseWwEnvFile(wwEnvPath);
       if (config) {
         piHandle = await createRealPiSession(root, runtime, {
-          ...config, capabilityPort: mcpPort, autoSettle: false, toolProfile: profile, musicMemory: memory, onMemoryChanged: saveMemory,
+          ...config, capabilityPort: mcpPort, autoSettle: false, musicMemory: memory, onMemoryChanged: saveMemory,
           onToolResult: (tool, params, result) => workbench.observe(tool, params, result),
+          sessionState: () => workbench.sessionState(),
           audioReadingOverrides: () => workbench.readingOverridesContext(),
           normalizeAudioReference: mcp ? (path) => toAuthorizedAudioRef(path, mcp.allowedAudioDirs, mcp.workspace) : undefined,
         });

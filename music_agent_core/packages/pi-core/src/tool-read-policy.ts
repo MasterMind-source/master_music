@@ -1,0 +1,17 @@
+import { projectIndependentOperation } from "../../integration-port/src/audio-operation.ts";
+
+export function isReadOnlyMusicTool(tool: string, params: Record<string, unknown>): boolean {
+  if (projectIndependentOperation(tool, params) === "audio_transcription_providers") return true;
+  if (params.save_as !== undefined || params.save === true || params.output_artifact !== undefined) return false;
+  if (projectIndependentOperation(tool, params)) return true;
+  if (["music_inspect", "music_session_summary", "music_discover", "music_sound_catalog", "music_analyze_audio", "music_analyze_midi"].includes(tool)) return true;
+  if (tool === "music_analyze") return params.mode === "audio_read" || (params.mode !== "stem_audit" && (params.mode !== "style_profile" || !params.save_as));
+  const action = String(params.action ?? "");
+  if (tool === "music_project") return action === "checkpoint_list";
+  if (tool === "music_sound") return ["catalog", "search", "validate", "calibrate", "pack_list", "pack_get"].includes(action);
+  if (tool === "music_style") return ["list", "get", "blueprint", "seam_list", "form_list", "form_get", "arranger_list", "arranger_get"].includes(action) ||
+    (action === "learn_arranger" && !params.save && !params.save_as);
+  if (tool === "music_audition") return (params.action ?? params.transport) === "status";
+  if (tool === "music_audition_render") return action === "audition" && (params.transport_action ?? params.transport ?? "status") === "status";
+  return false;
+}

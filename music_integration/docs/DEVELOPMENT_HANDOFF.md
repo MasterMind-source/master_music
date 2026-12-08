@@ -1,6 +1,6 @@
 # Music Integration｜开发交接
 
-面向没有此前对话上下文的新开发会话。工作区根目录为 `<workspace>/`，本项目目录为 `music_integration/`。
+面向没有此前对话上下文的新开发会话。工作区根目录为 `/home/master/data/workspace/develop/msater_music/`，本项目目录为 `music_integration/`。
 
 ## 定位与已确定方向
 

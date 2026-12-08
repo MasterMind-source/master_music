@@ -14,8 +14,8 @@
 本文件更新时仍未拉取 Pi 源码、未初始化 `music_agent_core/` Git 仓库、未安装依赖或编写生产代码；文中所有能力和 Pi 上游构建细节均等待 A00 起通过实测建立证据，严禁提前标为已实现或已联调。
 
 ### 1.2 宿主主力 Pi 绝对隔离红线
-本机 `~/.local/bin/pi`（指向 `/home/master/data/apps/ai/agent/pi`）与用户全局 `~/.pi` 属于用户主力开发环境。**硬性禁止**：
-1. 禁止在构建、运行或测试中调用 `~/.local/bin/pi` 或读写 `/home/master/data/apps/ai/agent/pi`；
+本机 `/home/master/.local/bin/pi`（指向 `/home/master/data/apps/ai/agent/pi`）与用户全局 `~/.pi` 属于用户主力开发环境。**硬性禁止**：
+1. 禁止在构建、运行或测试中调用 `/home/master/.local/bin/pi` 或读写 `/home/master/data/apps/ai/agent/pi`；
 2. 禁止读写用户全局 `~/.pi` 的配置、扩展、会话或凭据；
 3. `music_agent_core` 必须独立克隆稳定官方 Pi 上游基线至只读 `reference/pi/`，在项目内部独立构建、安装依赖并使用项目隔离的配置与会话目录，做到与宿主主力 Pi 双向零干扰。
 
@@ -88,7 +88,7 @@ A00 阶段对锁定的独立 Pi 源码与隔离构建产物执行以下 6 项探
 | **3. 工具硬拦截与去 coding 化** | 禁用默认 coding 工具，自定义工具走 `tool_call` 前置硬校验 | 越界工具调用在执行前 100% 阻断 | 存在默认工具泄漏或 fallback 到 shell/文件写入的路径 |
 | **4. 离线确定性 Mock Provider** | 通过 SDK `ModelRuntime` 或 Extension `registerProvider()` 注入离线脚本化模型 | 无网络、无 API Key 下稳定重放对抗序列 | 无法控制 tool_call / stop_reason / usage / abort 精确事件 |
 | **5. 中断与中途纠偏** | 验证 `abort` 与 `steer` / `follow_up` 在流式生成及工具执行期间的行为 | 清晰区分硬中断与 turn 边界纠偏 | 取消信号无法穿透工具执行或客户端无法观测 `agent_settled` |
-| **6. 宿主隔离与 TUI/RPC/Batch 共存** | 清空/隔离 `HOME` 与配置路径运行构建出的独立 Pi；探测 TUI 扩展、任务状态面板、审批弹窗、流式 `abort`、边界 `steer` 与统一 envelope 投影 | 零读写 `~/.local/bin/pi` 与 `~/.pi`；事件可进入 `TaskViewModel`/`Renderer` 并可离线快照 | 存在硬编码全局 `~/.pi` 读写且无法通过配置覆盖，或 TUI 关键状态只能依赖真实键盘/终端而无法离线测量 |
+| **6. 宿主隔离与 TUI/RPC/Batch 共存** | 清空/隔离 `HOME` 与配置路径运行构建出的独立 Pi；探测 TUI 扩展、任务状态面板、审批弹窗、流式 `abort`、边界 `steer` 与统一 envelope 投影 | 零读写 `/home/master/.local/bin/pi` 与 `~/.pi`；事件可进入 `TaskViewModel`/`Renderer` 并可离线快照 | 存在硬编码全局 `~/.pi` 读写且无法通过配置覆盖，或 TUI 关键状态只能依赖真实键盘/终端而无法离线测量 |
 
 ---
 
@@ -298,4 +298,4 @@ A00 阶段对锁定的独立 Pi 源码与隔离构建产物执行以下 6 项探
 
 ## 10. A00 启动指令摘要（人工批准后执行）
 
-在人工批准本文件后，启动一个全新会话，工作区根目录为 `<workspace>/`，仅执行 [`prompt/agent/A00_Pi稳定基线与本体控制矩阵研究.md`](../../prompt/agent/A00_Pi稳定基线与本体控制矩阵研究.md)：先在项目内完成独立 Git 初始化，再对比并只读克隆选定官方稳定 Release Tag 至 `music_agent_core/reference/pi/`，使用隔离 `HOME`/配置目录完成六项控制探针，产出 `ADR-001`/`ADR-002` 和实验记录，汇报结构化 A00 状态后停在 `HUMAN_REVIEW`。严禁调用或读写 `~/.local/bin/pi`、`/home/master/data/apps/ai/agent/pi`、`~/.pi`，严禁启动 A01。
+在人工批准本文件后，启动一个全新会话，工作区根目录为 `/home/master/data/workspace/develop/msater_music/`，仅执行 [`prompt/agent/A00_Pi稳定基线与本体控制矩阵研究.md`](../../prompt/agent/A00_Pi稳定基线与本体控制矩阵研究.md)：先在项目内完成独立 Git 初始化，再对比并只读克隆选定官方稳定 Release Tag 至 `music_agent_core/reference/pi/`，使用隔离 `HOME`/配置目录完成六项控制探针，产出 `ADR-001`/`ADR-002` 和实验记录，汇报结构化 A00 状态后停在 `HUMAN_REVIEW`。严禁调用或读写 `/home/master/.local/bin/pi`、`/home/master/data/apps/ai/agent/pi`、`~/.pi`，严禁启动 A01。

@@ -24,7 +24,7 @@ MULTI_MODEL_REAL_EVAL=PARTIAL
 
 ## A07.3 真实 ww 隔离闭环（2026-11-29）
 
-真实凭据仅从 `<path/to/ww.env>` 读取到进程内存，报告只保留脱敏 profile、计数与状态。Pi 工具注册使用符合跨 provider 规范的 `music_*` 名称，AIP-001 operation 仍由 adapter 内部映射；完整编排与局部修订 prompt 明确了 `track_id`、`sound_id: "sf2.fluidr3_gm"`、`artifact: "artifacts/orchestration.wav"`、目标轨道 `target` 与半开区间 `[1,2)`。
+真实凭据仅从 `/home/master/data/api/ww.env` 读取到进程内存，报告只保留脱敏 profile、计数与状态。Pi 工具注册使用符合跨 provider 规范的 `music_*` 名称，AIP-001 operation 仍由 adapter 内部映射；完整编排与局部修订 prompt 明确了 `track_id`、`sound_id: "sf2.fluidr3_gm"`、`artifact: "artifacts/orchestration.wav"`、目标轨道 `target` 与半开区间 `[1,2)`。
 
 | 场景 | verdict | model tool calls | input/output tokens | blocked coding | gate remediation | revision/artifact | protection diff | reason |
 |---|---|---:|---:|---:|---:|---:|---|---|

@@ -6,14 +6,13 @@
 
 ---
 
-## 一、核心架构与四仓基线（V3.7）
+## 一、核心架构与三仓基线（V3.7）
 
 | 仓库 | 定位与核心能力 | 最新基线 |
 | :--- | :--- | :--- |
 | **`music_engine/`** | 纯 Rust 轻量单二进制音频引擎（~3.5 MB，零重型外部依赖）：共享 `SF2` + `WavKit` + 纯 Rust `SFZ` 三格式采样核心、同 FD 安全授权与驻留内存预算、暖阻尼 Freeverb + 2.5 ms 前瞻限幅器（0 削波、位级确定性）。 | `87/87 PASS` |
 | **`music_integration/`** | TypeScript 能力集成内核 + 标准 stdio MCP Server，严格维持 V2 **10 个顶层 MCP 工具**不变：<br>• **V3.1–V3.2**：通用×专用叠加编曲（5 套专用预设、5 个乐器法 Realizer、`SectionContext` 递进变奏）、唱片化混音（`v32_glued`）与三格式 Sound Pack。<br>• **V3.4**：`project_ref` 跨进程安全重开工程与受控 `workspace_artifact`。<br>• **V3.5–V3.5.1**：多格式音频阅读（WAV/MP3/FLAC/M4A/OGG，兼容内嵌封面图）、同 FD 只读快照与进程组回收、单遍流式纯 TS MIR 引擎（BPM/拍网/拍号/调性/律动/逐小节和弦/SSM 段落切分）。<br>• **V3.6**：音频直连反推风格与曲式（`learn_audio` / `learn_form_audio`）、确定性草稿多轨 MIDI 转谱（`audio_transcribe`）与原子 MIDI 发布。<br>• **V3.7**：可插拔社区扒谱引擎挂载（`basic_pitch_onnx` + `demucs_basic_pitch` + 预留 `e2e_multitrack` 类型契约）、单飞探针缓存、高置信度 MIDI 融合学习、`learn_arranger` 同 FD 读取转录 MIDI。 | `150+ PASS` |
 | **`music_agent_core/`** | 模型无关的专业音乐 Agent 与正式交互式 **`MASTER_MUSIC` TUI 工作台**（基于隔离 Pi runtime）：<br>• 维持 10 工具契约与四代旧快照 + 运行时 `inv_hash` 100% 零漂移；<br>• 内置 PipeWire 本地试听器（`/play`、`/stop`）、HQ Sound Pack 原地导入（`/pack`）、跨会话续开、`/read` 与人工校准持久化（`audio_readings.json`）、`/learn-audio`、`/transcribe`（含 `providers` / `provider=` / `assist=`）。 | `169/169 PASS`<br>`HOST_PI_SNAPSHOT_DIFF=0`<br>`RESIDUAL_PROCESSES=0` |
-| **`headless_music_engine/`** | 基于 Ardour 9.10 的兜底引擎基线（`v3.0-p2-stable`，按需 `--engine ardour` 切换）。 | 基线冻结 |
 
 ---
 
@@ -55,7 +54,7 @@ HME_AMT_MODEL_DIR=/path/to/readonly_models \
 
 ---
 
-## 三、权威架构文档与独立评审归档
+## 三、权威架构文档与共享契约
 
 - **架构定稿**：
   - [`docs/architecture/R01_V2总体架构与项目边界.md`](docs/architecture/R01_V2总体架构与项目边界.md)
@@ -67,5 +66,4 @@ HME_AMT_MODEL_DIR=/path/to/readonly_models \
   - [`docs/architecture/V3.5_AUDIO_READING_DESIGN.md`](docs/architecture/V3.5_AUDIO_READING_DESIGN.md)
   - [`docs/architecture/V3.6_AUDIO_LEARNING_AND_TRANSCRIPTION_DESIGN.md`](docs/architecture/V3.6_AUDIO_LEARNING_AND_TRANSCRIPTION_DESIGN.md)
   - [`docs/architecture/V3.7_PLUGGABLE_AMT_PROVIDERS_DESIGN.md`](docs/architecture/V3.7_PLUGGABLE_AMT_PROVIDERS_DESIGN.md)
-- **独立技术与安全评审**：见 [`docs/reviews/`](docs/reviews/)。
 - **共享契约**：见 [`contracts/`](contracts/README.md)。

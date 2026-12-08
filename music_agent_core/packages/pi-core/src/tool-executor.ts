@@ -1,0 +1,288 @@
+import { batchAudioOperation, projectIndependentOperation } from "../../integration-port/src/audio-operation.ts";
+import { isDelegatableArrangerStage, type ActiveArranger, MusicInvariantsMemory } from "../../music-domain/src/music-memory.ts";
+import { activeArrangerOf, GENERIC_ARRANGER, GENERIC_SEAM_ARRANGER_ID, resolveArrangementStrategy } from "../../music-domain/src/full-song-orchestrator.ts";
+import type { CapabilityRequest, CapabilityResponse } from "../../integration-port/src/index.ts";
+import { normalizeBatchSteps } from "./context-optimizer.ts";
+import { arrangerRange, checkLockedScopeViolation } from "./lock-guard.ts";
+import { needsRecovery, syncMusicMemoryFromResult } from "./memory-sync.ts";
+import { isReadOnlyMusicTool } from "./tool-read-policy.ts";
+export { isReadOnlyMusicTool } from "./tool-read-policy.ts";
+import { v2ToolSchemas } from "./v2-tool-schemas.ts";
+
+export function capabilityResultBody(result: CapabilityResponse): Record<string, unknown> {
+  const body = result.result && typeof result.result === "object" ? result.result : { result: result.result };
+  return { ...body, status: result.status, ...(result.revision !== undefined ? { revision: result.revision } : {}),
+    ...(result.error_code ? { error_code: result.error_code } : {}),
+    ...(result.error_category ? { error_category: result.error_category } : {}),
+    ...(result.retryable !== undefined ? { retryable: result.retryable } : {}),
+    ...(result.recovery_hint ? { recovery_hint: result.recovery_hint } : {}),
+    ...(result.rollback_status ? { rollback_status: result.rollback_status } : {}) };
+}
+
+/** Serialize preflight and execution across model and slash command entry points. */
+export function createMusicToolExecutor(
+  memory: MusicInvariantsMemory,
+  onMemoryChanged?: () => Promise<void> | void,
+  onRecoveryChanged?: (required: boolean, result: CapabilityResponse) => void,
+  options: { onCacheHit?: (key: string, tool: string) => void; onCacheMiss?: (tool: string) => void } = {},
+) {
+  let tail = Promise.resolve();
+  let pendingWrites = 0;
+  const seen = new Map<string, number | undefined>();
+  const readCache = new Map<string, CapabilityResponse>();
+  let cacheHits = 0;
+  const recentErrors: string[] = [];
+  let consecutiveFingerprint: string | undefined;
+  let consecutiveCount = 0;
+  const canonical = (value: unknown): unknown => Array.isArray(value) ? value.map(canonical) :
+    value && typeof value === "object" ? Object.fromEntries(Object.entries(value as Record<string, unknown>)
+      .filter(([key]) => !["operation_id", "operationId"].includes(key)).sort(([a], [b]) => a.localeCompare(b))
+      .map(([key, child]) => [key, canonical(child)])) : value;
+  const cacheKey = (tool: string, params: Record<string, unknown>): string | undefined => {
+    const query = tool === "music_inspect" && params.view === "discover" ||
+      tool === "music_sound" && params.action === "catalog" ||
+      tool === "music_style" && ["seam_list", "list"].includes(String(params.action));
+    return query ? JSON.stringify([tool, canonical(params)]) : undefined;
+  };
+  const hasWriteStep = (steps: unknown): boolean => Array.isArray(steps) && steps.some((step: any) => {
+    if (!step || typeof step !== "object") return false;
+    const name = String(step.op ?? step.tool ?? step.tool_name ?? step.name ?? "");
+    const input = { ...(step.arguments ?? step.args ?? step.params ?? step.input), ...step };
+    return name === "music_batch" ? hasWriteStep(input.steps) : !isReadOnlyMusicTool(name, input);
+  });
+  const execute = (
+    tool: string,
+    params: Record<string, unknown>,
+    request: CapabilityRequest,
+    invoke: (request: CapabilityRequest) => Promise<CapabilityResponse>,
+  ): Promise<CapabilityResponse> => {
+    const readOnly = isReadOnlyMusicTool(tool, params);
+    const audioRequest = !!projectIndependentOperation(tool, params);
+    const cacheCandidate = cacheKey(tool, params);
+    const batchHasWrite = tool === "music_batch" && hasWriteStep(params.steps);
+    if (!readOnly || batchHasWrite) readCache.clear();
+    if (!readOnly) pendingWrites++;
+    const dispatch = async (): Promise<CapabilityResponse> => {
+      const arrangerStage = tool === "music_arrange" && params.action === "apply_arranger_stage";
+      const isPackApply = (name: string, input: Record<string, unknown>) => name === "music_sound" && input.action === "pack_apply";
+      const packApply = isPackApply(tool, params);
+      const explicitOperation = arrangerStage || packApply;
+      const expectedRevision = request.expected_revision ?? (explicitOperation && typeof params.expected_revision === "number" ? params.expected_revision : undefined);
+      const operationId = explicitOperation && typeof params.operation_id === "string" ? params.operation_id : request.operation_id ?? request.operationId ?? "";
+      const reply = (status: CapabilityResponse["status"], code: string, category: string, fields: Record<string, unknown> = {}): CapabilityResponse =>
+        ({ operation_id: operationId, operationId, status, summary: code, error_code: code, error_category: category, result: fields });
+      const before = memory.snapshot();
+      if (cacheCandidate && !before.recovery_required) {
+        const cached = readCache.get(cacheCandidate);
+        if (cached) {
+          cacheHits++;
+          options.onCacheHit?.(cacheCandidate, tool);
+          const clone = structuredClone(cached);
+          const op = request.operation_id ?? request.operationId;
+          return op !== undefined ? { ...clone, operation_id: op, operationId: op } : clone;
+        }
+      }
+      options.onCacheMiss?.(tool);
+      const summary = tool === "music_session_summary" || (tool === "music_inspect" && [undefined, "summary"].includes(params.view as string | undefined));
+      const scopedSummary = ["track_id", "start_bar", "end_bar", "start_beat", "end_beat", "start_seconds", "end_seconds"].some((key) => params[key] !== undefined);
+      const rejectRecovery = () => reply("rejected", "recovery_required", "precondition", {
+        recovery_condition: "RECOVERY_REQUIRED", recovery_hint: "read_current_session_summary_before_any_write",
+        next_action: "call music_inspect(view='summary', include_notes=false) to clear recovery gate",
+      });
+      const styleActions = (v2ToolSchemas.music_style.properties as { action: { enum: readonly unknown[] } }).action.enum;
+      const invalidStyle = (name: string, input: Record<string, unknown>): boolean => name === "music_style" && !styleActions.includes(input.action);
+      const batchSteps = tool === "music_batch" ? normalizeBatchSteps(params.steps) : [];
+      const contains = (steps: Record<string, unknown>[], predicate: (name: string, input: Record<string, unknown>) => boolean): boolean =>
+        steps.some((step) => predicate(String(step.op), step) ||
+          (step.op === "music_batch" && contains(normalizeBatchSteps(step.steps), predicate)));
+      const batchAudio = tool === "music_batch" && batchAudioOperation(params.steps);
+      if (batchAudio) return reply("rejected", batchAudio + "_not_supported_in_batch", "invalid_input");
+      if (invalidStyle(tool, params) || contains(batchSteps, invalidStyle)) return reply("rejected", "unknown_style_action", "invalid_input");
+      if (before.recovery_required && !readOnly && !audioRequest) return rejectRecovery();
+      const lock = audioRequest ? undefined : checkLockedScopeViolation(memory, tool, params);
+      if (lock) return reply("rejected", "locked_scope_violation", "precondition", {
+        ...lock, recovery_hint: "respect_locked_scopes_or_ask_user_to_unlock",
+        next_action: "modify_outside_locked_bars_or_ask_user_to_unlock",
+      });
+      const explicitSession = typeof params.session_id === "string" ? params.session_id : undefined;
+      const switchSession = tool === "music_project" && ["create", "open"].includes(String(params.action)) ||
+        ["music_create_project", "music_open_project"].includes(tool);
+      if (!audioRequest && !readOnly && !switchSession && before.session_id && explicitSession && before.session_id !== explicitSession) {
+        return reply("rejected", "session_mismatch", "precondition");
+      }
+      // Integration checks a pack replay's operation ID before rejecting a stale revision.
+      if (!audioRequest && !readOnly && !switchSession && !packApply && !contains(batchSteps, isPackApply) && before.revision !== undefined &&
+        expectedRevision !== undefined && expectedRevision < before.revision) {
+        return reply("rejected", "stale_expected_revision", "conflict", { revision: before.revision, current_revision: before.revision, next_action: "retry_with_current_revision_or_inspect_summary" });
+      }
+      const disallowedDelegation = (name: string, input: Record<string, unknown>): boolean => {
+        const active = before.active_arranger;
+        return name === "music_arrange" && input.action === "apply_arranger_stage" && active !== undefined &&
+          (active.mode !== "delegate_stage" || active.arranger_id !== input.arranger_id ||
+            typeof input.stage !== "string" || !active.delegated_stages.includes(input.stage));
+      };
+      if (disallowedDelegation(tool, params) || contains(batchSteps, disallowedDelegation)) {
+        return reply("rejected", "arranger_delegation_disabled", "precondition", { active_arranger: before.active_arranger, next_action: "compose_with_edit_midi_or_switch_arranger" });
+      }
+      if (arrangerStage && (!arrangerRange(before, params) || !isDelegatableArrangerStage(params.stage) ||
+        typeof params.arranger_id !== "string" || !params.arranger_id || !operationId.trim() ||
+        !Number.isSafeInteger(expectedRevision) || expectedRevision! < 0)) {
+        return reply("rejected", "invalid_arranger_stage_request", "invalid_input");
+      }
+      const setup = tool === "music_arrange" && params.action === "setup_from_blueprint";
+      const blueprintCall = tool === "music_style" && params.action === "blueprint" || setup;
+      const discovery = { invoke };
+      const arrangerId = typeof params.arranger_id === "string" ? params.arranger_id :
+        before.arranger_explicit ? before.active_arranger?.arranger_id :
+          typeof params.arrangement_preset === "string" && params.arrangement_preset ? GENERIC_SEAM_ARRANGER_ID : undefined;
+      const arrangerMode = params.arranger_mode === "augment" || params.arranger_mode === "delegate_stage" ? params.arranger_mode :
+        before.arranger_explicit && before.active_arranger?.arranger_id === arrangerId && before.active_arranger?.mode !== "generic"
+          ? before.active_arranger?.mode : undefined;
+      const selection = {
+        arranger_id: arrangerId, mode: arrangerMode,
+        style_id: typeof params.style_id === "string" ? params.style_id : before.active_style_id,
+        form_id: typeof params.form_id === "string" ? params.form_id :
+          setup && before.active_style_id === params.style_id && !before.role_map ? before.active_form_id : undefined,
+      };
+      const explicit = typeof params.arranger_id === "string" || before.arranger_explicit === true;
+      let active: ActiveArranger | undefined;
+      let forwarded = explicitOperation ? { ...request, operation_id: operationId, operationId, expected_revision: expectedRevision } : request;
+      if (blueprintCall && !before.recovery_required) {
+        if (arrangerId || selection.form_id) active = activeArrangerOf(await resolveArrangementStrategy(discovery, selection));
+        if (typeof params.arranger_id === "string" && params.arranger_id !== "generic" && active?.mode === "generic") {
+          return reply("rejected", "arranger_selection_unavailable", "precondition");
+        }
+        const input = { ...request.input as Record<string, unknown> };
+        delete input.arranger_mode;
+        delete input.arranger_id;
+        if (active && active.mode !== "generic") {
+          input.arranger_id = active.arranger_id;
+          if (selection.form_id) input.form_id = selection.form_id;
+        }
+        forwarded = { ...request, input };
+      }
+      let result: CapabilityResponse;
+      try {
+        result = await invoke(forwarded);
+      } catch (error) {
+        if (tool === "music_style" && params.action === "learn_arranger") {
+          result = reply("uncertain", "learn_arranger_result_pending_check", "uncertain", {
+            retryable: false, recovery_hint: "check_arranger_library_before_retry",
+          });
+        } else {
+          if (audioRequest || readOnly) throw error;
+          const timeout = /timeout|timed out|deadline exceeded/iu.test(String(error));
+          result = reply("uncertain", timeout ? "timeout" : "write_outcome_uncertain", "uncertain", {
+            error: String(error), retryable: false, recovery_hint: "read_current_session_summary_before_any_write",
+          });
+        }
+      }
+      if (audioRequest) return result;
+      let body = capabilityResultBody(result);
+      if (setup && result.status === "succeeded" && !needsRecovery(body) && body.role_map &&
+          typeof body.session_id !== "string") {
+        const readback = await invoke({
+          operation: "inspect_view", operation_id: `${operationId}:setup-readback`,
+          input: { view: "summary", include_notes: false },
+        }).catch(() => undefined);
+        const confirmed = readback?.status === "succeeded" ? capabilityResultBody(readback) : undefined;
+        if (typeof confirmed?.session_id === "string" && confirmed.session_id &&
+            (!before.session_id || confirmed.session_id === before.session_id) &&
+            Number.isSafeInteger(confirmed.revision) && Number(confirmed.revision) >= (before.revision ?? 0) &&
+            Array.isArray(confirmed.tracks)) {
+          body = { ...body, session_id: confirmed.session_id, revision: confirmed.revision };
+          result = { ...result, revision: Number(confirmed.revision), result: body };
+        } else {
+          body = { ...body, revision: before.revision, recovery_condition: "RECOVERY_REQUIRED",
+            recovery_hint: "read_current_session_summary_before_any_write" };
+          result = { ...result, status: "uncertain", revision: before.revision, result: body };
+          syncMusicMemoryFromResult(memory, body, tool, params, before.revision);
+        }
+      }
+      const recovery = needsRecovery(body);
+      const revision = typeof body.revision === "number" ? body.revision : undefined;
+      const validRevision = Number.isSafeInteger(revision) && revision! >= (before.revision ?? 0);
+      const validSummary = summary && !scopedSummary && typeof body.session_id === "string" && !!body.session_id &&
+        (!before.session_id || body.session_id === before.session_id) && validRevision && Array.isArray(body.tracks);
+      if (recovery) {
+        memory.setRecoveryRequired(true);
+        if (tool === "music_batch") syncMusicMemoryFromResult(memory, body, tool, params, result.revision);
+        result = { ...result, status: result.status === "succeeded" ? "partial_failure" : result.status, result: {
+          ...body, recovery_condition: "RECOVERY_REQUIRED",
+          recovery_hint: body.recovery_hint ?? "read_current_session_summary_before_any_write",
+        } };
+        onRecoveryChanged?.(true, result);
+      } else if (result.status === "succeeded") {
+        if (before.recovery_required && validSummary) {
+          memory.setRecoveryRequired(false);
+          onRecoveryChanged?.(false, result);
+        } else if (summary && !before.recovery_required && before.session_id && typeof body.session_id === "string" &&
+          body.session_id !== before.session_id) {
+          memory.setRecoveryRequired(true);
+          result = rejectRecovery();
+          onRecoveryChanged?.(true, result);
+        }
+        if (result.status === "succeeded" && (!before.recovery_required || validSummary) &&
+          (readOnly || !operationId || !seen.has(operationId) || seen.get(operationId) !== revision)) {
+          syncMusicMemoryFromResult(memory, body, tool, params, result.revision);
+          if (blueprintCall && !before.recovery_required && body.blueprint &&
+              (setup || !before.role_map || typeof params.arranger_id === "string")) {
+            const after = memory.snapshot();
+            if (!active && !setup) active = activeArrangerOf(await resolveArrangementStrategy(discovery, {
+              ...selection, style_id: after.active_style_id, form_id: after.active_form_id,
+            }));
+            const current = memory.snapshot();
+            if (current.active_arranger === before.active_arranger) memory.setActiveArranger(active ?? GENERIC_ARRANGER, explicit);
+          }
+          if (!readOnly && operationId) {
+            seen.set(operationId, revision);
+            if (seen.size > 256) seen.delete(seen.keys().next().value!);
+          }
+        }
+      }
+      if (before.hash !== memory.snapshot().hash) await onMemoryChanged?.();
+      return result;
+    };
+    const result = tail.then(dispatch).then((response) => {
+      const code = response.error_code ?? (response.result && typeof response.result === "object" ? (response.result as Record<string, unknown>).error_code : undefined);
+      const responseResult = response.result && typeof response.result === "object" ? { ...(response.result as Record<string, unknown>) } : {};
+      const steering: Record<string, unknown> = {};
+      if (code === "stale_expected_revision") { steering.current_revision = memory.snapshot().revision; steering.next_action = "retry_with_current_revision_or_inspect_summary"; }
+      if (code === "locked_scope_violation") steering.next_action = "modify_outside_locked_bars_or_ask_user_to_unlock";
+      if (code === "edit_while_playing") steering.next_action = "call music_audition_render(action='audition', transport_action='stop') then retry";
+      if (code === "arranger_delegation_disabled") { steering.active_arranger = memory.snapshot().active_arranger; steering.next_action = "compose_with_edit_midi_or_switch_arranger"; }
+      if (code === "recovery_required") steering.next_action = "call music_inspect(view='summary', include_notes=false) to clear recovery gate";
+      const failed = response.status !== "succeeded" || code !== undefined;
+      if (failed) {
+        const target = params.track_id ?? params.section_id ?? params.arranger_id ?? params.pack_id ?? "";
+        const fingerprint = JSON.stringify([tool, params.action ?? params.view ?? "", code ?? "", target]);
+        recentErrors.push(fingerprint);
+        if (recentErrors.length > 6) recentErrors.shift();
+        if (fingerprint === consecutiveFingerprint) consecutiveCount++;
+        else { consecutiveFingerprint = fingerprint; consecutiveCount = 1; }
+        if (consecutiveCount >= 2) {
+          steering.loop_guard_triggered = true;
+          steering.steering_hint = "Same tool error repeated; do not retry with identical parameters. Inspect current state or change strategy.";
+        }
+      } else { consecutiveFingerprint = undefined; consecutiveCount = 0; }
+      if (Object.keys(steering).length) response = { ...response, result: { ...responseResult, ...steering } };
+      if (response.status === "uncertain" || response.status === "partial_failure" || code === "recovery_required" || needsRecovery(responseResult)) readCache.clear();
+      if (cacheCandidate && response.status === "succeeded" && !memory.snapshot().recovery_required) readCache.set(cacheCandidate, structuredClone(response));
+      return response;
+    }).finally(() => { if (!readOnly) pendingWrites--; });
+    tail = result.then(() => undefined, () => undefined);
+    return result;
+  };
+  return Object.assign(execute, {
+    clearReadCache: () => readCache.clear(),
+    getReadCacheStats: () => ({ size: readCache.size, hits: cacheHits }),
+    canSwitchArranger: () => pendingWrites === 0 && !memory.snapshot().recovery_required,
+    switchArranger: async (active: ActiveArranger): Promise<boolean> => {
+      if (pendingWrites || memory.snapshot().recovery_required) return false;
+      memory.setActiveArranger(active, true);
+      await onMemoryChanged?.();
+      return true;
+    },
+  });
+}
+

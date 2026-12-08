@@ -181,8 +181,9 @@ test("V2.3a historical Pi calls fold arguments and details while inspect and eve
 });
 
 test("V2.3a real path validation catches symlink escapes before Pi loading and trace writes", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "v23a-root-"));
-  const outside = await mkdtemp(join(tmpdir(), "v23a-outside-"));
+  const fixtureRoot = join(process.cwd(), "build");
+  const root = await mkdtemp(join(fixtureRoot, "v23a-root-"));
+  const outside = await mkdtemp(join(fixtureRoot, "v23a-outside-"));
   t.after(() => Promise.all([root, outside].map((dir) => rm(dir, { recursive: true, force: true }))));
   await symlink(outside, join(root, "traces"), "dir");
   assert.throws(() => assertIsolatedPath(root, join(root, "traces", "missing.json")), /symlink/u);

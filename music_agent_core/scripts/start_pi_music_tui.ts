@@ -37,10 +37,7 @@ async function main(): Promise<void> {
   // Load isolated persistent preferences, musical invariants memory, and execution tracer
   const preferences = new IsolatedPreferenceStore(root);
   const loadedPrefs = await preferences.load();
-  const explicitProfile = get("--tool-profile");
-  const toolProfile = ((explicitProfile ?? process.env.MUSIC_MCP_TOOL_PROFILE ?? loadedPrefs.tool_profile ?? "v2") === "compat"
-    ? "compat"
-    : "v2") as "v2" | "compat";
+  const toolProfile = "v2" as const;
   const engine = resolveTuiEngineConfig({ cliEngine: get("--engine"), cliBackend: get("--backend"), mode, preferences: loadedPrefs });
   if (mode === "mcp") assertTuiEngineBinary(engine);
   const workbenchStateStore = new WorkbenchStateStore(root, taskId, engine.kind);
