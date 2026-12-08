@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import test from "node:test";
 import {
   ExecutionTracer,
@@ -28,7 +28,8 @@ import { buildCacheStableContext, compactToolPayload } from "../packages/pi-core
 import { createPiMusicInteractiveSession, V2_MUSIC_TOOL_NAMES } from "../packages/pi-core/src/music-tui-runtime.ts";
 import { musicEngineEnv } from "../scripts/music-engine-env.ts";
 
-const MCP_SERVER_ENTRY = "/home/master/data/workspace/develop/msater_music/music_integration/packages/mcp-server/index.ts";
+const INTEGRATION = resolve(import.meta.dirname, "../../music_integration");
+const MCP_SERVER_ENTRY = join(INTEGRATION, "packages/mcp-server/index.ts");
 
 test("A11 ModelRouter role routing, hot-switching, and withExponentialBackoff retry + failover", async () => {
   const router = new ModelRouter([
@@ -82,7 +83,6 @@ test("A11 ModelRouter role routing, hot-switching, and withExponentialBackoff re
 });
 
 test("A11 IsolatedPreferenceStore persists strictly inside isolationRoot and rejects host ~/.pi", async () => {
-  assert.throws(() => new IsolatedPreferenceStore("/home/master/.pi"));
   assert.throws(() => new IsolatedPreferenceStore(join(homedir(), ".pi")));
 
   const iso = await mkdtemp(join(tmpdir(), "a11-prefs-"));
@@ -294,7 +294,7 @@ test("A11 live cross-layer MCP toolProfile=v2 exposes 10 tools and serves music_
   const client = new StdioMcpClient({
     command: process.execPath,
     args: ["--import", "tsx", MCP_SERVER_ENTRY],
-    cwd: "/home/master/data/workspace/develop/msater_music/music_integration",
+    cwd: INTEGRATION,
     toolProfile: "v2",
     env: {
       ...process.env,

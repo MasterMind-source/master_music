@@ -3,7 +3,7 @@ mod support;
 use midly::{MidiMessage, Smf, TrackEventKind};
 use serde_json::{json, Value};
 use std::{f32::consts::TAU, fs, os::unix::fs::symlink, path::Path};
-use support::{cc, note, Client};
+use support::{cc, flac, note, sf2_fixture, Client};
 
 fn pcm(path: &Path, frames: usize, sample: impl Fn(usize) -> f32) {
     let mut writer = hound::WavWriter::create(
@@ -544,17 +544,8 @@ fn envelope_percentages_and_directional_choke_use_the_shared_voice() {
 fn mixed_pack_renders_and_round_trips_with_optional_sfz_midi_mapping() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("wave0");
-    fs::copy(
-        fixtures.join("0C_sf2_spike/control.sf2"),
-        root.join("lead.sf2"),
-    )
-    .unwrap();
-    fs::copy(
-        fixtures.join("0B_golden/fixtures/input.flac"),
-        root.join("keys.flac"),
-    )
-    .unwrap();
+    fs::copy(sf2_fixture(), root.join("lead.sf2")).unwrap();
+    flac(&root.join("keys.flac"));
     pcm(&root.join("hit.wav"), 600, |_| 0.2);
     fs::write(
         root.join("kit.json"),

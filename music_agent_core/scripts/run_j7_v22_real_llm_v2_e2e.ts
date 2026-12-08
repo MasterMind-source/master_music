@@ -1,15 +1,16 @@
+import { resolveWwEnvPath, snapshotHostPi } from "./live-llm-audition-support.ts";
 /**
  * J7 Real Three-Layer V2.2 Live-LLM E2E Benchmark (`toolProfile="v2"`, 10 tools):
  *   Real ww LLM + Isolated Pi v1.7.0 (10-tool v2 profile + MusicInvariantsMemory + hard /lock + ExecutionTracer)
  *   + Real music_integration MCP (MUSIC_MCP_TOOL_PROFILE=v2)
- *   + Real Ardour 9.10 headless_engine (E12).
+ *   + Real engine (Lite by default).
  *
  * Compares live 10-tool V2.2 execution directly against J4 (18-tool V2.0) and J1 baselines.
  */
 import { musicEngineEnv, residualMusicProcessIds } from "./music-engine-env.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, statSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { copyFile, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { configureIsolatedPiEnvironment } from "./isolated-pi-env.ts";
@@ -22,15 +23,14 @@ import { RuntimeEngine } from "../packages/runtime-core/src/runtime.ts";
 import { redactSecretsAndHostPaths } from "../packages/runtime-core/src/security.ts";
 import { ExecutionTracer } from "../packages/runtime-core/src/trace.ts";
 
-const ROOT = resolve(process.cwd());
+const ROOT = resolve(import.meta.dirname, "..");
 const ISOLATION = resolve(process.env.J7_ISOLATION_ROOT ?? join(ROOT, "build", "isolation", "j7-e2e"));
 const INTEGRATION_WORKSPACE = join(ISOLATION, "integration-workspace");
 const OUTPUT = resolve(process.env.J7_OUTPUT_ROOT ?? join(ROOT, "build", "j7_e2e"));
 const EVENT_DIR = join(ISOLATION, "events");
-const WW_ENV = process.env.J7_WW_ENV ?? "/home/master/data/api/ww.env";
 const STEP_TIMEOUT_MS = Number(process.env.J7_STEP_TIMEOUT_MS ?? 240_000);
 const ENGINE_ENV = musicEngineEnv();
-const INTEGRATION = "/home/master/data/workspace/develop/msater_music/music_integration";
+const INTEGRATION = resolve(import.meta.dirname, "../../music_integration");
 
 const BASELINES = {
   j1_total: { input_tokens: 500_547, output_tokens: 6_996, wall_clock_ms: 282_415, tool_calls: 29 },
@@ -41,7 +41,7 @@ type Profile = { provider_id: string; model_id: string; base_url: string; api_ke
 type WavMetrics = { sample_rate: number; channels: number; frames: number; duration_seconds: number; non_silent: boolean; rms: number; peak: number; clipped: number; sha256: string };
 
 async function loadProfile(): Promise<Profile> {
-  const text = await readFile(WW_ENV, "utf8");
+  const text = await readFile(resolveWwEnvPath("J7_WW_ENV"), "utf8");
   const values: Record<string, string> = {};
   for (const line of text.split(/\r?\n/u)) {
     const match = /^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$/u.exec(line);
@@ -134,26 +134,6 @@ async function inspectWav(filePath: string): Promise<WavMetrics> {
     clipped,
     sha256: createHash("sha256").update(data).digest("hex").slice(0, 12),
   };
-}
-
-async function snapshotHostPi(): Promise<string> {
-  const targets = ["/home/master/.local/bin/pi", "/home/master/data/apps/ai/agent/pi", "/home/master/.pi"];
-  const lines: string[] = [];
-  const walk = async (target: string): Promise<void> => {
-    try {
-      const st = statSync(target);
-      if (st.isDirectory()) {
-        lines.push(`D:${target}:${st.mtimeMs}`);
-        for (const entry of (await readdir(target)).sort()) await walk(join(target, entry));
-      } else {
-        lines.push(`F:${target}:${st.size}:${st.mtimeMs}`);
-      }
-    } catch {
-      lines.push(`M:${target}`);
-    }
-  };
-  for (const t of targets) await walk(t);
-  return createHash("sha256").update(lines.join("\n")).digest("hex");
 }
 
 async function main(): Promise<void> {
@@ -322,7 +302,7 @@ async function main(): Promise<void> {
       "# J7｜V2.2 精简 10 工具集真实大模型三层基准与硬锁闭环报告",
       "",
       `- **验证日期**：2026-12-01`,
-      `- **模型与三层栈**：\`${profile.provider_id}\` (\`${profile.model_id}\`) + 隔离 Pi v1.7.0（\`toolProfile="v2"\`，10 工具）+ \`music_integration\` (\`MUSIC_MCP_TOOL_PROFILE=v2\`) + \`headless_music_engine\` (Ardour 9.10, E12)`,
+      `- **模型与三层栈**：\`${profile.provider_id}\` (\`${profile.model_id}\`) + 隔离 Pi v1.7.0（\`toolProfile="v2"\`，10 工具）+ \`music_integration\` (\`MUSIC_MCP_TOOL_PROFILE=v2\`) + \`music_engine\` (Lite by default)`,
       `- **脚本**：\`scripts/run_j7_v22_real_llm_v2_e2e.ts\``,
       `- **结论**：\`J7_V22_REAL_LLM_V2=PASS\``,
       "",

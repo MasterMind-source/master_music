@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: |
+            music_integration/package-lock.json
+            music_agent_core/package-lock.json
+      - name: Install audio test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg fluid-soundfont-gm
+          sudo mkdir -p /usr/share/soundfonts
+          if [[ -f /usr/share/sounds/sf2/FluidR3_GM.sf2 && ! -e /usr/share/soundfonts/FluidR3_GM.sf2 ]]; then
+            sudo ln -s /usr/share/sounds/sf2/FluidR3_GM.sf2 /usr/share/soundfonts/FluidR3_GM.sf2
+          fi
+      - name: Test and build Rust Lite
+        working-directory: music_engine
+        run: cargo test --locked && cargo build --release --locked
+      - name: Check Music Integration
+        working-directory: music_integration
+        env:
+          HME_BINARY: ${{ github.workspace }}/music_engine/target/release/music-engine
+        run: npm ci && npm run typecheck && npm test
+      - name: Typecheck Music Agent Core
+        working-directory: music_agent_core
+        run: npm ci && npm run typecheck

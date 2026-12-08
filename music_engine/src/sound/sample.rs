@@ -290,25 +290,24 @@ pub(super) fn scale_frames(frames: usize, from: u32, to: u32) -> usize {
 mod tests {
     use super::*;
     use crate::sound::auth::{open_authorized_sound_file, Scope};
-    use std::{fs, path::Path};
+    use crate::test_fixtures::flac;
+    use std::fs;
 
     #[test]
     fn header_and_decode_share_the_validated_descriptor_after_ancestor_replacement() {
         let dir = tempfile::tempdir().unwrap();
         let original = dir.path().join("original");
         fs::create_dir(&original).unwrap();
-        let wav = original.join("sample.flac");
-        let fixture =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("wave0/0B_golden/fixtures/input.flac");
-        fs::copy(fixture, &wav).unwrap();
+        let path = original.join("sample.flac");
+        flac(&path);
         let source = SampleSource::inspect(
-            open_authorized_sound_file(&wav, Scope::EXPLICIT, "wavkit_sample_missing").unwrap(),
+            open_authorized_sound_file(&path, Scope::EXPLICIT, "wavkit_sample_missing").unwrap(),
         )
         .unwrap();
 
         fs::rename(&original, dir.path().join("moved")).unwrap();
         fs::create_dir(&original).unwrap();
-        fs::write(&wav, b"replacement").unwrap();
+        fs::write(&path, b"replacement").unwrap();
 
         let asset = source.load(48000).unwrap();
         let Asset::Sample(decoded) = &asset.asset else {

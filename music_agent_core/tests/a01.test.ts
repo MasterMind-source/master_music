@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtemp, mkdir, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { assertValidTaskEventEnvelope } from "../packages/runtime-core/src/envelope.ts";
@@ -11,8 +11,8 @@ test("environment assertion rejects host Pi paths and accepts isolated paths", a
   const root = await mkdtemp(join(tmpdir(), "a01-env-"));
   const isolated = { HOME: join(root, "home"), XDG_CONFIG_HOME: join(root, "config"), XDG_DATA_HOME: join(root, "data"), XDG_STATE_HOME: join(root, "state"), XDG_CACHE_HOME: join(root, "cache"), PI_CODING_AGENT_DIR: join(root, "agent"), PI_CODING_AGENT_SESSION_DIR: join(root, "sessions"), PATH: "/usr/bin:/bin" };
   assert.doesNotThrow(() => assertIsolatedEnvironment(root, isolated));
-  assert.throws(() => assertIsolatedEnvironment(root, { ...isolated, HOME: "/home/master/.pi" }));
-  assert.throws(() => assertIsolatedEnvironment(root, { ...isolated, PI_CODING_AGENT_DIR: "/home/master/data/apps/ai/agent/pi" }));
+  assert.throws(() => assertIsolatedEnvironment(root, { ...isolated, HOME: join(homedir(), ".pi") }));
+  assert.throws(() => assertIsolatedEnvironment(root, { ...isolated, PI_CODING_AGENT_DIR: join(homedir(), "data/apps/ai/agent/pi") }));
 });
 
 test("strict envelope rejects unknown fields and approval is immutable", () => {

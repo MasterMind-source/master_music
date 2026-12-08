@@ -10,7 +10,7 @@ import { parseChordSymbol } from '../packages/core/music-transforms.js';
 import { ArrangerRegistry, rootlessVoicing } from '../packages/core/arranger-engine.js';
 import { ALL_TOOL_NAMES, MusicService, V2_TOOL_NAMES } from '../packages/mcp-server/tools.js';
 
-const binary = process.env.HME_BINARY ?? path.resolve('../headless_music_engine/build/headless_engine');
+const binary = process.env.HME_BINARY ?? path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine');
 const timeline = { bpm: 128, numerator: 4, denominator: 4, sample_rate: 48000 };
 const setup = { action: 'setup_from_blueprint', style_id: 'jazz_swing', arranger_id: 'jazz_combo' };
 const stage = { action: 'apply_arranger_stage', arranger_id: 'jazz_combo', stage: 'accompaniment', section_id: 'head_a1' };

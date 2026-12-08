@@ -9,7 +9,7 @@ import { parseChordSymbol, expandChords } from '../packages/core/music-transform
 import { extractStyleProfileFromParsedMidis, extractStyleProfileFromMidi, generateStyleBlueprint, BUILTIN_STYLES } from '../packages/core/style-engine.js';
 import { parseMidiBuffer } from '../packages/core/midi-io.js';
 
-const ENGINE = process.env.HME_BINARY ?? path.resolve('../headless_music_engine/build/headless_engine');
+const ENGINE = process.env.HME_BINARY ?? path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine');
 
 function assertNoHostLeaks(payload: unknown, label: string): void {
   const s = JSON.stringify(payload);

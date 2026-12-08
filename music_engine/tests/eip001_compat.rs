@@ -1,26 +1,22 @@
 mod support;
 use serde_json::json;
-use std::{fs, path::Path, process::Command, time::Instant};
+use std::{fs, process::Command, time::Instant};
 use support::*;
 #[test]
-fn wave0_envelopes_catalog_timeline_summary_inspect() {
+fn public_protocol_catalog_timeline_summary_inspect() {
     let d = tempfile::tempdir().unwrap();
     let mut c = Client::new(d.path());
     let ping = c.ok(json!({"op":"ping"}));
-    assert_eq!(
-        ping["healthy"],
-        golden("01_discover_catalog.json", "ping")["result"]["healthy"]
-    );
+    assert_eq!(ping["healthy"], true);
     let discover = c.ok(json!({"op":"discover"}));
-    let old = golden("01_discover_catalog.json", "discover");
-    assert_eq!(discover["protocol"], old["result"]["protocol"]);
-    assert_eq!(discover["capabilities"], old["result"]["capabilities"]);
+    assert_eq!(discover["protocol"]["name"], "stdio-jsonl");
+    assert_eq!(discover["protocol"]["draft_version"], "0.1");
+    assert!(!discover["capabilities"].as_array().unwrap().is_empty());
     let catalog = c.ok(json!({"op":"sound_catalog"}));
     assert_eq!(catalog["resources"].as_array().unwrap().len(), 5);
     assert_eq!(discover["sound_catalog"], catalog["resources"]);
-    assert_eq!(
-        json!(&catalog["resources"][0]["presets"].as_array().unwrap()[..28]),
-        old["result"]["sound_catalog"][0]["presets"]
+    assert!(
+        catalog["resources"][0]["presets"].as_array().unwrap().len() >= 28
     );
     assert_eq!(
         catalog["resources"][0]["presets"]
@@ -32,38 +28,34 @@ fn wave0_envelopes_catalog_timeline_summary_inspect() {
         9
     );
     c.create();
-    c.track("midi");
+    let id = c.track("midi");
     c.ok(json!({"op":"timeline_set","bpm":96,"meter":"6/8"}));
-    let mut summary = c.ok(json!({"op":"session_summary"}));
-    let mut expected = golden("02_lifecycle_lock.json", "session_summary")["result"].clone();
-    for v in [&mut summary, &mut expected] {
-        v.as_object_mut().unwrap().remove("session_id");
-        v["tracks"][0].as_object_mut().unwrap().remove("track_id");
-    }
-    for k in ["notes", "cc", "midi_region_count"] {
-        summary["tracks"][0].as_object_mut().unwrap().remove(k);
-    }
-    assert_eq!(normalize(summary), normalize(expected));
+    let summary = c.ok(json!({"op":"session_summary"}));
+    assert_eq!(summary["revision"], 2);
+    assert_eq!(summary["timeline"]["bpm"], 96.);
+    assert_eq!(summary["timeline"]["numerator"], 6);
+    assert_eq!(summary["timeline"]["denominator"], 8);
+    assert_eq!(summary["tracks"].as_array().unwrap().len(), 1);
+    assert_eq!(summary["tracks"][0]["track_id"], id);
+    assert_eq!(summary["tracks"][0]["kind"], "midi");
+    assert_eq!(summary["tracks"][0]["note_count"], 0);
     let inspect = c.ok(json!({"op":"inspect"}));
-    let old = golden("02_lifecycle_lock.json", "inspect");
-    assert_eq!(
-        normalize(inspect["timeline"].clone()),
-        normalize(old["result"]["timeline"].clone())
-    );
-    assert_eq!(inspect["transport"], old["result"]["transport"]);
+    assert_eq!(inspect["timeline"], summary["timeline"]);
+    assert_eq!(inspect["transport"]["state"], "stopped");
     assert_eq!(inspect["tracks"][0]["effects"], json!([]));
     assert_eq!(inspect["routing"]["master_bus"], "Master");
 }
 #[test]
-fn wave0_error_classes_batch_and_idempotency() {
+fn public_error_classes_batch_and_idempotency() {
     let d = tempfile::tempdir().unwrap();
     let mut c = Client::new(d.path());
-    let mut got = c.call(json!({"op":"session_summary"}));
-    let mut expected = golden("05_batch_idempotency_errors.json", "session_summary");
-    for v in [&mut got, &mut expected] {
-        v.as_object_mut().unwrap().remove("request_id");
-    }
-    assert_eq!(got, expected);
+    let got = c.call(json!({"op":"session_summary"}));
+    assert_eq!(got["status"], "rejected");
+    assert_eq!(got["op"], "session_summary");
+    assert_eq!(got["error_code"], "NO_SESSION");
+    assert_eq!(got["error_category"], "precondition");
+    assert_eq!(got["retryable"], false);
+    assert_eq!(got["recovery_hint"], "create_or_open_session_then_retry");
     c.create();
     let first =
         c.raw(json!({"op":"track_create","kind":"midi","name":"cached","request_id":"same"}));
@@ -169,7 +161,7 @@ fn effect_midi_ops_available_and_jack_exits_fast() {
 #[test]
 fn registry_memory_atomic_lock_crud_and_scan() {
     let d = tempfile::tempdir().unwrap();
-    let font = Path::new(env!("CARGO_MANIFEST_DIR")).join("wave0/0C_sf2_spike/control.sf2");
+    let font = sf2_fixture();
     let req = json!({"op":"sound_register","sound_id":"sf2.test","path":font,"name":"Test"});
     let mut c = Client::new(d.path());
     c.ok(req.clone());

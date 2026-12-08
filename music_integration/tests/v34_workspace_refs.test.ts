@@ -61,9 +61,7 @@ test('V3.4 Sandbox validates project refs and workspace-relative paths', async (
 
 test('V3.4 Lite MCP reopens a saved project across processes and locates exports', async () => {
   const workspace = await fs.mkdtemp(path.join(os.tmpdir(), 'mi-v34-mcp-'));
-  const binary = process.env.HME_ENGINE_KIND === 'lite' && process.env.HME_BINARY
-    ? process.env.HME_BINARY
-    : path.resolve('../music_engine/target/release/music-engine');
+  const binary = process.env.HME_BINARY ?? path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine');
 
   async function withMcp<T>(run: (client: Client) => Promise<T>): Promise<T> {
     const client = new Client({ name: 'v34-workspace-refs-test', version: '1.0.0' });

@@ -11,6 +11,14 @@ export XDG_CACHE_HOME="$ISOLATION_ROOT/xdg-cache"
 export PI_CODING_AGENT_DIR="$ISOLATION_ROOT/pi-agent"
 export PI_CODING_AGENT_SESSION_DIR="$ISOLATION_ROOT/pi-sessions"
 export PATH="/usr/bin:/bin"
-if [[ "$PATH" == *"/home/master/.local/bin"* ]]; then echo "host pi bin leaked into PATH" >&2; exit 1; fi
+IFS=: read -r -a path_entries <<< "$PATH"
+for path_entry in "${path_entries[@]}"; do
+  case "$path_entry" in
+    */.local/bin|*/.local/bin/*|*/.pi|*/.pi/*)
+      echo "host Pi path leaked into PATH" >&2
+      exit 1
+      ;;
+  esac
+done
 node --experimental-strip-types -e 'import("./packages/runtime-core/src/security.ts").then(({assertIsolatedEnvironment}) => assertIsolatedEnvironment(process.argv[1], process.env))' "$ISOLATION_ROOT"
 printf '%s\n' "ISOLATION_ROOT=$ISOLATION_ROOT" "HOST_PI_SNAPSHOT_DIFF=0"

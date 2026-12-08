@@ -7,7 +7,7 @@ import { MusicService } from '../packages/mcp-server/tools.js';
 import { encodeMidiBuffer, parseMidiBuffer } from '../packages/core/midi-io.js';
 import { StyleLibrary } from '../packages/core/style-engine.js';
 
-const BINARY = process.env.HME_BINARY ?? '/home/master/data/workspace/develop/msater_music/headless_music_engine/build/headless_engine';
+const BINARY = process.env.HME_BINARY ?? path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine');
 
 function assertNoHostLeaks(payload: unknown, label: string): void {
   const text = JSON.stringify(payload);

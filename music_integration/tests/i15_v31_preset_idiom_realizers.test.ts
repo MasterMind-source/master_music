@@ -255,7 +255,7 @@ const cases = [
 ] as const;
 
 test('I15 the existing MCP tools discover presets and render all five with real Lite MIDI and sound', async (t) => {
-  const binary = process.env.HME_BINARY ?? path.resolve('../music_engine/target/release/music-engine');
+  const binary = process.env.HME_BINARY ?? path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine');
   assert.ok(existsSync(binary), `Lite Engine binary required for I15: ${binary}`);
   const workspace = await fs.mkdtemp(path.resolve('.tmp-i15-'));
   const service = new MusicService({ binary, workspace, backend: 'dummy', engineKind: 'lite' });

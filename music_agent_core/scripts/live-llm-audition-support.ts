@@ -3,15 +3,29 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import { readFile, readdir } from "node:fs/promises";
-import { join } from "node:path";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
+import { parseArgs } from "node:util";
 import { redactSecretsAndHostPaths } from "../packages/runtime-core/src/security.ts";
 
-const WW_ENV = "/home/master/data/api/ww.env";
+export function resolveWwEnvPath(envName = "WW_ENV_FILE"): string {
+  const { values } = parseArgs({ options: { "ww-env": { type: "string" } }, strict: false, allowPositionals: true });
+  const file = values["ww-env"] ?? process.env[envName] ?? process.env.WW_ENV_FILE;
+  if (typeof file !== "string" || !file) throw new Error(`Pass --ww-env or set ${envName} to the ww.env path`);
+  return resolve(file);
+}
+
+const hostHome = homedir();
+const hostPiPaths = [
+  join(hostHome, ".local", "bin", "pi"),
+  join(hostHome, ".pi"),
+  ...(process.env.PI_PACKAGE_DIR ? [resolve(process.env.PI_PACKAGE_DIR)] : []),
+];
 
 // Match the J7/J8 in-memory parser. Never source the file or pass its values in the MCP environment.
 const secrets: string[] = [];
 export async function loadWwProfile() {
-  const text = await readFile(WW_ENV, "utf8");
+  const text = await readFile(resolveWwEnvPath(), "utf8");
   const values: Record<string, string> = {};
   for (const line of text.split(/\r?\n/u)) {
     const match = /^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$/u.exec(line);
@@ -37,7 +51,6 @@ export function redactText(text: string): string {
 }
 
 export async function snapshotHostPi(): Promise<string> {
-  const targets = ["/home/master/.local/bin/pi", "/home/master/data/apps/ai/agent/pi", "/home/master/.pi"];
   const lines: string[] = [];
   async function walk(path: string): Promise<void> {
     let info;
@@ -51,7 +64,7 @@ export async function snapshotHostPi(): Promise<string> {
     lines.push(`${info.isDirectory() ? "D" : "F"}:${path}:${info.size}:${info.mtimeMs}`);
     if (info.isDirectory()) for (const entry of (await readdir(path)).sort()) await walk(join(path, entry));
   }
-  for (const path of targets) await walk(path);
+  for (const path of hostPiPaths) await walk(path);
   return createHash("sha256").update(lines.join("\n")).digest("hex");
 }
 

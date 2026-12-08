@@ -1,17 +1,20 @@
 import assert from "node:assert/strict";
-import { mkdtemp } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import test from "node:test";
+import { musicEngineEnv } from "../scripts/music-engine-env.ts";
 import { McpCapabilityPort, MCP_MUSIC_TOOL_NAMES, MCP_V2_TOOL_NAMES, StdioMcpClient } from "../packages/integration-port/src/mcp-client.ts";
 
-test("R02/I03 stdio MCP client handshakes, discovers all 18 v1.0 tools (+ V2.1 compat), and closes cleanly", async () => {
+
+test("R02/I03 stdio MCP client handshakes, discovers all 18 v1.0 tools (+ V2.1 compat), and closes cleanly", async (t) => {
   const workspace = await mkdtemp(join(tmpdir(), "music-agent-r02-mcp-"));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
   const client = new StdioMcpClient({
     command: process.execPath,
     args: ["./node_modules/tsx/dist/cli.mjs", "packages/mcp-server/index.ts"],
-    cwd: "/home/master/data/workspace/develop/msater_music/music_integration",
-    env: { PATH: "/usr/bin:/bin", HME_BINARY: "/home/master/data/workspace/develop/msater_music/headless_music_engine/build/headless_engine", WORKSPACE: workspace, HME_AUDIO_BACKEND: "dummy" },
+    cwd: resolve(import.meta.dirname, "../../music_integration"),
+    env: { PATH: "/usr/bin:/bin", ...musicEngineEnv(), WORKSPACE: workspace, HME_AUDIO_BACKEND: "dummy" },
     defaultDeadlineMs: 30_000,
   });
   const port = new McpCapabilityPort(client);

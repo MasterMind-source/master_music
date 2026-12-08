@@ -1,11 +1,13 @@
+import { existsSync } from 'node:fs';
+import path from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
 import { MusicService, toolSchemas, ALL_TOOL_NAMES, V2_TOOL_NAMES, redactErrorData, redactErrorPaths } from './tools.js';
 
-const binary =
-  process.env.HME_BINARY ??
-  '/home/master/data/workspace/develop/msater_music/headless_music_engine/build/headless_engine';
+const packageRoot = path.resolve(import.meta.dirname, '../..');
+const integrationRoot = existsSync(path.join(packageRoot, 'package.json')) ? packageRoot : path.dirname(packageRoot);
+const binary = process.env.HME_BINARY ?? path.resolve(integrationRoot, '../music_engine/target/release/music-engine');
 const workspace =
   process.env.WORKSPACE ?? process.env.MUSIC_INTEGRATION_WORKSPACE ?? '/tmp/music-integration-workspace';
 const profile = (process.env.MUSIC_MCP_TOOL_PROFILE ?? 'compat').toLowerCase();

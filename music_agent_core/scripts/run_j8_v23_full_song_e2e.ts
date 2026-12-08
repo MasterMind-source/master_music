@@ -1,3 +1,4 @@
+import { resolveWwEnvPath, snapshotHostPi } from "./live-llm-audition-support.ts";
 /**
  * J8 Real Three-Layer V2.3 Full-Song Acceptance E2E:
  *   J8-A (Deterministic 48-bar Three-Layer Gate, <= 180s):
@@ -13,7 +14,7 @@
 import { musicEngineEnv, residualMusicProcessIds } from "./music-engine-env.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, statSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { copyFile, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { configureIsolatedPiEnvironment } from "./isolated-pi-env.ts";
@@ -31,34 +32,13 @@ import { RuntimeEngine } from "../packages/runtime-core/src/runtime.ts";
 import { ExecutionTracer } from "../packages/runtime-core/src/trace.ts";
 import { redactSecretsAndHostPaths } from "../packages/runtime-core/src/security.ts";
 
-const ROOT = resolve(process.cwd());
+const ROOT = resolve(import.meta.dirname, "..");
 const ISOLATION = resolve(process.env.J8_ISOLATION_ROOT ?? join(ROOT, "build", "isolation", "j8-e2e"));
 const WORKSPACE = join(ISOLATION, "integration-workspace");
 const OUTPUT = resolve(process.env.J8_OUTPUT_ROOT ?? join(ROOT, "build", "j8_e2e"));
 const ENGINE_ENV = musicEngineEnv();
-const INTEGRATION = "/home/master/data/workspace/develop/msater_music/music_integration";
-const WW_ENV = process.env.J8_WW_ENV ?? "/home/master/data/api/ww.env";
+const INTEGRATION = resolve(import.meta.dirname, "../../music_integration");
 const RUN_LIVE_LLM = process.argv.includes("--live-llm") || process.env.J8_LIVE_LLM === "1";
-
-async function snapshotHostPi(): Promise<string> {
-  const targets = ["/home/master/.local/bin/pi", "/home/master/data/apps/ai/agent/pi", "/home/master/.pi"];
-  const lines: string[] = [];
-  const walk = async (target: string): Promise<void> => {
-    try {
-      const st = statSync(target);
-      if (st.isDirectory()) {
-        lines.push(`D:${target}:${st.mtimeMs}`);
-        for (const entry of (await readdir(target)).sort()) await walk(join(target, entry));
-      } else {
-        lines.push(`F:${target}:${st.size}:${st.mtimeMs}`);
-      }
-    } catch {
-      lines.push(`M:${target}`);
-    }
-  };
-  for (const t of targets) await walk(t);
-  return createHash("sha256").update(lines.join("\n")).digest("hex");
-}
 
 function assertNoInternalLeaks(payload: unknown, label: string): void {
   const text = JSON.stringify(payload);
@@ -482,7 +462,7 @@ async function runJ8ADeterministic(): Promise<Record<string, unknown>> {
 }
 
 async function runJ8BLiveLlm(): Promise<Record<string, unknown>> {
-  const text = await readFile(WW_ENV, "utf8");
+  const text = await readFile(resolveWwEnvPath("J8_WW_ENV"), "utf8");
   const values: Record<string, string> = {};
   for (const line of text.split(/\r?\n/u)) {
     const m = /^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$/u.exec(line);

@@ -10,7 +10,7 @@ import { IntegrationError } from '../packages/core/contracts.js';
 
 const REAL_ENGINE =
   process.env.HME_BINARY ??
-  '/home/master/data/workspace/develop/msater_music/headless_music_engine/build/headless_engine';
+  path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine');
 
 test('J2 music_audition maps status, seek, loop ranges and Dummy unavailable cleanly', async (t) => {
   const ws = await fs.mkdtemp(path.join(os.tmpdir(), 'j2-audition-unit-'));
@@ -88,12 +88,13 @@ test('J2 EngineAdapter fails fast with realtime_backend_unavailable when JACK ha
 
 test('J2 real Ardour JACK audition supports play/edit-guard/pause/seek/loop/stop', async (t) => {
   const xdg = process.env.XDG_RUNTIME_DIR;
-  if (!existsSync(REAL_ENGINE) || !xdg || !existsSync(path.join(xdg, 'pipewire-0'))) {
+  const ardourBinary = process.env.ARDOUR_BINARY;
+  if (!ardourBinary || !existsSync(ardourBinary) || !xdg || !existsSync(path.join(xdg, 'pipewire-0'))) {
     t.skip('real engine binary or live PipeWire socket unavailable');
     return;
   }
   const ws = await fs.mkdtemp(path.join(os.tmpdir(), 'j2-jack-live-'));
-  const svc = new MusicService({ binary: REAL_ENGINE, workspace: ws, backend: 'jack' });
+  const svc = new MusicService({ binary: ardourBinary, workspace: ws, backend: 'jack', engineKind: 'ardour' });
   t.after(async () => {
     await svc.close();
     await fs.rm(ws, { recursive: true, force: true });

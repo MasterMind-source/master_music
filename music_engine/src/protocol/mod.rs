@@ -1107,6 +1107,8 @@ fn valid_id(value: &Value) -> bool {
 mod tests {
     use super::*;
 
+    use crate::test_fixtures::sf2_fixture;
+
     fn assert_uncertain(response: &Value, code: &str) {
         assert_eq!(response["status"], "failed", "{response}");
         assert_eq!(response["error_code"], code);
@@ -1194,7 +1196,7 @@ mod tests {
     fn pack_both_commit_phases_freeze_and_recover_with_target_identity() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path();
-        let font = Path::new(env!("CARGO_MANIFEST_DIR")).join("wave0/0C_sf2_spike/control.sf2");
+        let font = sf2_fixture();
         fs::copy(font, dir.join("lead.sf2")).unwrap();
         let manifest = dir.join("pack.json");
         fs::write(
@@ -1246,7 +1248,7 @@ mod tests {
         engine
             .catalog
             .test_registry(temp.path().join("sounds.json"));
-        let font = Path::new(env!("CARGO_MANIFEST_DIR")).join("wave0/0C_sf2_spike/control.sf2");
+        let font = sf2_fixture();
         state::SYNC_FAILURE.with(|counter| counter.set(1));
         let error = engine.handle(json!({"op":"sound_register","sound_id":"lead","path":font}));
         assert_uncertain(&error, "manifest_commit_uncertain");

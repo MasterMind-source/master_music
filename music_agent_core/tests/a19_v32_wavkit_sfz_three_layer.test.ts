@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -73,7 +74,9 @@ type Probe = {
 
 test("A19 Agent Core → stdio MCP → Lite renders an SF2, WavKit and SFZ Sound Pack", {
   timeout: 90_000,
-  skip: process.env.HME_ENGINE_KIND === "ardour" ? "requires the Lite engine" : false,
+  skip: !existsSync(resolve(import.meta.dirname, "../../music_engine/wave0/0C_sf2_spike/control.sf2"))
+    ? "local SF2 Sound Pack fixture unavailable"
+    : process.env.HME_ENGINE_KIND === "ardour" ? "requires the Lite engine" : false,
 }, async (t) => {
   const build = resolve(import.meta.dirname, "../build");
   await mkdir(build, { recursive: true });

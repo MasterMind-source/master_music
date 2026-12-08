@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -8,8 +9,8 @@ import { analyzeWavBuffer } from '../packages/core/analysis.js';
 import type { SessionSummary } from '../packages/core/contracts.js';
 import { parseMidiBuffer } from '../packages/core/midi-io.js';
 
-const binary = process.env.HME_BINARY ?? path.resolve('../music_engine/target/release/music-engine');
-const controlSf2 = path.resolve('../music_engine/wave0/0C_sf2_spike/control.sf2');
+const binary = process.env.HME_BINARY ?? path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine');
+const controlSf2 = path.resolve(import.meta.dirname, '../../music_engine/wave0/0C_sf2_spike/control.sf2');
 const sampleRate = 48000;
 
 function wavHeader(frames: number): Buffer {
@@ -97,7 +98,9 @@ const keys = { sound_id: 'pack.keys', preset_id: 'sfz.default', midi_channel: 0 
 const lead = { sound_id: 'pack.lead', preset_id: 'sf2.b0.p0', midi_channel: 0 };
 const diagnostics = { fil_type: 1, offset: 1 };
 
-test('I17 MCP renders and audits a mixed SF2, WavKit and SFZ Sound Pack with Lite', async (t) => {
+test('I17 MCP renders and audits a mixed SF2, WavKit and SFZ Sound Pack with Lite', {
+  skip: !existsSync(controlSf2) && 'local SF2 Sound Pack fixture unavailable',
+}, async (t) => {
   const { workspace, client, call, sound, enginePids } = await startMcp(t);
   const { tools } = await client.listTools();
   assert.deepEqual(tools.map(({ name }) => name).sort(), [

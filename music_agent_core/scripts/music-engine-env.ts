@@ -4,7 +4,6 @@ import { resolve } from "node:path";
 import type { UserMusicPreferences } from "../packages/runtime-core/src/preferences.ts";
 
 const liteBinary = resolve(import.meta.dirname, "../../music_engine/target/release/music-engine");
-const ardourBinary = resolve(import.meta.dirname, "../../headless_music_engine/build/headless_engine");
 
 function isEngineFile(path: string): boolean {
   return statSync(path, { throwIfNoEntry: false })?.isFile() ?? false;
@@ -24,24 +23,25 @@ export function resolveTuiEngineConfig({ cliEngine, cliBackend, mode, preference
   if (cliBackend !== undefined && cliBackend !== "dummy" && cliBackend !== "jack") {
     throw new Error("--backend 必须为 dummy 或 jack");
   }
-  const kind = requested === "auto" ? (isEngineFile(liteBinary) ? "lite" : "ardour") : requested;
-  const binary = resolve(kind === "lite" ? env.HME_BINARY ?? liteBinary : ardourBinary);
+  const kind = requested === "auto" ? "lite" : requested;
+  const binary = kind === "lite" ? env.HME_BINARY ?? liteBinary : env.ARDOUR_BINARY ?? env.HME_BINARY;
+  if (!binary) throw new Error("请通过 HME_BINARY 或 ARDOUR_BINARY 指定 Ardour 引擎二进制。");
   const backend = cliBackend ?? (kind === "lite" || mode === "offline" ? "dummy" : preferences?.default_backend ?? "jack");
-  return { kind, binary, backend };
+  return { kind, binary: resolve(binary), backend };
 }
 
 export function assertTuiEngineBinary(config: ReturnType<typeof resolveTuiEngineConfig>): void {
   if (isEngineFile(config.binary)) return;
   throw new Error(config.kind === "lite"
-    ? "Lite 引擎二进制缺失。请在 ../music_engine 运行 cargo build --release，或通过 HME_BINARY 指定构建产物，也可用 --engine ardour 切换。"
-    : "Ardour 引擎二进制缺失。请按 ../headless_music_engine/README.md 构建 build/headless_engine，或用 --engine lite 切换。");
+    ? "Lite 引擎二进制缺失。请运行 make build 或通过 HME_BINARY 指定构建产物。"
+    : "Ardour 引擎二进制缺失。请检查 HME_BINARY 或 ARDOUR_BINARY。");
 }
 
 export function musicEngineEnv(env = process.env) {
   const kind = env.HME_ENGINE_KIND ?? "auto";
-  const defaultBinary = resolve(import.meta.dirname, "../..", kind === "lite"
-    ? "music_engine/target/release/music-engine" : "headless_music_engine/build/headless_engine");
-  return { HME_ENGINE_KIND: kind, HME_BINARY: resolve(env.HME_BINARY ?? defaultBinary) };
+  const binary = env.HME_BINARY ?? (kind === "ardour" ? env.ARDOUR_BINARY : liteBinary);
+  if (!binary) throw new Error("请通过 HME_BINARY 或 ARDOUR_BINARY 指定 Ardour 引擎二进制。");
+  return { HME_ENGINE_KIND: kind, HME_BINARY: resolve(binary) };
 }
 
 export function residualMusicProcessIds(): number[] {

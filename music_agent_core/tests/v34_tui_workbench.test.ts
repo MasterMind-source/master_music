@@ -89,10 +89,10 @@ function success(result: unknown, revision?: number): CapabilityResponse {
 
 test("V3.4 engine precedence, legacy helper, preferences, and sound directories", async (t) => {
   const root = await isolatedRoot(t);
-  const options = { mode: "mcp" as const, env: {} };
+  const options = { mode: "mcp" as const, env: { ARDOUR_BINARY: "/ardour-engine" } };
   assert.deepEqual(resolveTuiEngineConfig(options), { kind: "lite", binary: liteBinary, backend: "dummy" });
-  const ardour = musicEngineEnv({}).HME_BINARY;
-  assert.deepEqual(resolveTuiEngineConfig({ ...options, cliEngine: "ardour", env: { HME_ENGINE_KIND: "lite", HME_BINARY: "/override" } }),
+  const ardour = options.env.ARDOUR_BINARY;
+  assert.deepEqual(resolveTuiEngineConfig({ ...options, cliEngine: "ardour", env: { HME_ENGINE_KIND: "lite", ARDOUR_BINARY: ardour } }),
     { kind: "ardour", binary: ardour, backend: "jack" });
   assert.equal(resolveTuiEngineConfig({ ...options, mode: "offline", cliEngine: "ardour" }).backend, "dummy");
   assert.equal(resolveTuiEngineConfig({ ...options, cliEngine: "lite", cliBackend: "jack" }).backend, "jack");
@@ -109,7 +109,7 @@ test("V3.4 engine precedence, legacy helper, preferences, and sound directories"
   try {
     assert.equal(resolveTuiEngineConfig({ ...options, cliEngine: "auto" }).kind, "lite");
     releaseExists = false;
-    assert.equal(resolveTuiEngineConfig({ ...options, cliEngine: "auto" }).kind, "ardour");
+    assert.equal(resolveTuiEngineConfig({ ...options, cliEngine: "auto" }).kind, "lite");
   } finally {
     mocked.mock.restore();
     syncBuiltinESMExports();

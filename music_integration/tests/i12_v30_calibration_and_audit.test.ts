@@ -12,7 +12,7 @@ import {
 import { V2_TOOL_NAMES } from '../packages/mcp-server/tools.js';
 import { MusicService } from '../packages/mcp-server/tools.js';
 
-const engineBinary = process.env.HME_BINARY ?? path.resolve('../headless_music_engine/build/headless_engine');
+const engineBinary = process.env.HME_BINARY ?? path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine');
 const livePipewire = Boolean(process.env.XDG_RUNTIME_DIR &&
   existsSync(path.join(process.env.XDG_RUNTIME_DIR, 'pipewire-0')));
 

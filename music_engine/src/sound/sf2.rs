@@ -182,11 +182,11 @@ pub fn synth(
 mod tests {
     use super::super::auth::{open_authorized_sound_file, Scope};
     use super::*;
-    use std::{io::Write, path::Path};
+    use crate::test_fixtures::{riff_chunk, sf2_fixture};
+    use std::io::Write;
 
     fn fixture() -> Vec<u8> {
-        std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("wave0/0C_sf2_spike/control.sf2"))
-            .unwrap()
+        std::fs::read(sf2_fixture()).unwrap()
     }
 
     fn load(bytes: &[u8]) -> Res<Arc<Resident>> {
@@ -195,32 +195,39 @@ mod tests {
         load_fd(&file, FileIdentity::read(&file, "sf2_missing")?)
     }
 
-    fn chunk(bytes: &[u8], id: &[u8; 4]) -> usize {
-        bytes.windows(4).position(|w| w == id).unwrap()
+    fn generator_offset(bytes: &[u8], table: std::ops::Range<usize>, opcode: u16) -> usize {
+        let index = bytes[table.clone()]
+            .chunks_exact(4)
+            .position(|entry| entry[..2] == opcode.to_le_bytes())
+            .unwrap();
+        table.start + index * 4
     }
 
     #[test]
     fn malformed_complete_load_rejects_riff_and_hydra_bounds() {
         let original = fixture();
         assert!(load(&original).is_ok());
-        let phdr = chunk(&original, b"phdr");
-        let pbag = chunk(&original, b"pbag");
-        let pgen = chunk(&original, b"pgen");
-        let igen = chunk(&original, b"igen");
-        let shdr = chunk(&original, b"shdr");
-        let smpl = chunk(&original, b"smpl");
-        let list = chunk(&original, b"sdta") - 8;
+        let pdta = riff_chunk(&original, 12..original.len(), b"pdta");
+        let sdta = riff_chunk(&original, 12..original.len(), b"sdta");
+        let phdr = riff_chunk(&original, pdta.clone(), b"phdr").start;
+        let pbag = riff_chunk(&original, pdta.clone(), b"pbag").start;
+        let pgen = riff_chunk(&original, pdta.clone(), b"pgen");
+        let igen = riff_chunk(&original, pdta.clone(), b"igen");
+        let shdr = riff_chunk(&original, pdta, b"shdr").start;
+        let smpl = riff_chunk(&original, sdta.clone(), b"smpl").start;
+        let instrument_ref = generator_offset(&original, pgen, 41);
+        let sample_ref = generator_offset(&original, igen, 53);
         for (at, bytes) in [
             (4, u32::MAX.to_le_bytes().to_vec()),
-            (smpl + 4, u32::MAX.to_le_bytes().to_vec()),
-            (list + 4, 12u32.to_le_bytes().to_vec()),
-            (phdr + 8 + 24, u16::MAX.to_le_bytes().to_vec()),
-            (pbag + 8 + 4, u16::MAX.to_le_bytes().to_vec()),
-            (pbag + 8 + 6, u16::MAX.to_le_bytes().to_vec()),
-            (pgen + 8 + 2, u16::MAX.to_le_bytes().to_vec()),
-            (igen + 8, [53, 0, 255, 255].to_vec()),
-            (shdr + 8 + 24, u32::MAX.to_le_bytes().to_vec()),
-            (shdr + 8 + 32, u32::MAX.to_le_bytes().to_vec()),
+            (smpl - 4, u32::MAX.to_le_bytes().to_vec()),
+            (sdta.start - 8, 12u32.to_le_bytes().to_vec()),
+            (phdr + 24, u16::MAX.to_le_bytes().to_vec()),
+            (pbag + 4, u16::MAX.to_le_bytes().to_vec()),
+            (pbag + 6, u16::MAX.to_le_bytes().to_vec()),
+            (instrument_ref + 2, u16::MAX.to_le_bytes().to_vec()),
+            (sample_ref + 2, u16::MAX.to_le_bytes().to_vec()),
+            (shdr + 24, u32::MAX.to_le_bytes().to_vec()),
+            (shdr + 32, u32::MAX.to_le_bytes().to_vec()),
         ] {
             let mut broken = original.clone();
             broken[at..at + bytes.len()].copy_from_slice(&bytes);

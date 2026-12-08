@@ -2,7 +2,7 @@ mod support;
 
 use serde_json::{json, Value};
 use std::{f32::consts::TAU, fs, path::Path};
-use support::{cc, note, Client};
+use support::{cc, note, sf2_fixture, Client};
 
 const RATE: u32 = 48_000;
 
@@ -147,11 +147,7 @@ fn five_track_32_bar_sampler_arrangement_fits_render_budget() {
          loop_mode=loop_continuous loop_start=2000 loop_end=10000 ampeg_release=0.12",
     )
     .unwrap();
-    fs::copy(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("wave0/0C_sf2_spike/control.sf2"),
-        root.join("lead.sf2"),
-    )
-    .unwrap();
+    fs::copy(sf2_fixture(), root.join("lead.sf2")).unwrap();
     let mut client = Client::new(root);
     for (id, format, path) in [
         ("kit", "wavkit", "kit.json"),

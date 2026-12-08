@@ -5,14 +5,10 @@ use std::{
     fs,
     io::{BufRead, BufReader, Write},
     os::unix::fs::symlink,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, Stdio},
 };
 use support::*;
-
-fn fixture() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("wave0/0C_sf2_spike/control.sf2")
-}
 
 #[test]
 fn every_artifact_entry_rejects_authority_and_sidecars() {
@@ -125,8 +121,8 @@ fn allowed_pack_roots_intersect_with_environment_and_survive_reopen() {
     for name in ["pack", "allowed", "allowed-neighbor", "other"] {
         fs::create_dir(dir.join(name)).unwrap();
     }
-    fs::copy(fixture(), dir.join("allowed/lead.sf2")).unwrap();
-    fs::copy(fixture(), dir.join("allowed-neighbor/escape.sf2")).unwrap();
+    fs::copy(sf2_fixture(), dir.join("allowed/lead.sf2")).unwrap();
+    fs::copy(sf2_fixture(), dir.join("allowed-neighbor/escape.sf2")).unwrap();
     symlink("../allowed/lead.sf2", dir.join("pack/link.sf2")).unwrap();
     let manifest = |path: &str| {
         fs::write(

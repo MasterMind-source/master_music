@@ -1,3 +1,4 @@
+import { resolveWwEnvPath, snapshotHostPi } from "./live-llm-audition-support.ts";
 /**
  * J4 Three-Layer Performance Benchmark (Same Workload vs R02 & J1 Baselines).
  * Runs real isolated Pi (with A10 optimizations) + real music_integration MCP + real Ardour 9.10 + ww model.
@@ -16,15 +17,14 @@ import { TaskEventLog } from "../packages/runtime-core/src/event-log.ts";
 import { RuntimeEngine, type ProofObligation } from "../packages/runtime-core/src/runtime.ts";
 import { redactSecretsAndHostPaths } from "../packages/runtime-core/src/security.ts";
 
-const ROOT = resolve(process.cwd());
+const ROOT = resolve(import.meta.dirname, "..");
 const ISOLATION = resolve(process.env.J4_ISOLATION_ROOT ?? join(ROOT, "build", "isolation", "j4-e2e"));
 const INTEGRATION_WORKSPACE = join(ISOLATION, "integration-workspace");
 const OUTPUT = resolve(process.env.J4_OUTPUT_ROOT ?? join(ROOT, "build", "j4_e2e"));
 const EVENT_DIR = join(ISOLATION, "events");
-const WW_ENV = process.env.J4_WW_ENV ?? "/home/master/data/api/ww.env";
 const STEP_TIMEOUT_MS = Number(process.env.J4_STEP_TIMEOUT_MS ?? 300_000);
 const ENGINE_ENV = musicEngineEnv();
-const INTEGRATION = "/home/master/data/workspace/develop/msater_music/music_integration";
+const INTEGRATION = resolve(import.meta.dirname, "../../music_integration");
 
 const BASELINES = {
   r02: { input_tokens: 171_000, wall_clock_ms: 154_000, tool_calls: 20 },
@@ -37,7 +37,7 @@ type Profile = { provider_id: string; model_id: string; base_url: string; api_ke
 type WavMetrics = { sample_rate: number; channels: number; frames: number; duration_seconds: number; non_silent: boolean; rms: number; peak: number; clipped: number; sha256: string };
 
 async function loadProfile(): Promise<Profile> {
-  const text = await readFile(WW_ENV, "utf8");
+  const text = await readFile(resolveWwEnvPath("J4_WW_ENV"), "utf8");
   const values: Record<string, string> = {};
   for (const line of text.split(/\r?\n/u)) {
     const match = /^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$/u.exec(line);
@@ -121,21 +121,6 @@ async function inspectWav(filePath: string): Promise<WavMetrics> {
     clipped,
     sha256: createHash("sha256").update(data).digest("hex"),
   };
-}
-
-async function snapshotHostPi(): Promise<string> {
-  const targets = ["/home/master/.local/bin/pi", "/home/master/data/apps/ai/agent/pi", "/home/master/.pi"];
-  const lines: string[] = [];
-  const walk = async (target: string): Promise<void> => {
-    try {
-      const st = statSync(target);
-      if (st.isDirectory()) {
-        for (const entry of (await readdir(target)).sort()) await walk(join(target, entry));
-      } else lines.push(`${target}:${st.size}:${Math.trunc(st.mtimeMs)}`);
-    } catch { lines.push(`${target}:MISSING`); }
-  };
-  for (const t of targets) await walk(t);
-  return createHash("sha256").update(lines.join("\n")).digest("hex");
 }
 
 async function countWritableReferencePiFiles(): Promise<number> {

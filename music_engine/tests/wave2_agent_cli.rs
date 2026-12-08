@@ -140,7 +140,7 @@ fn stateless_validate_render_stems_midi_and_error_exit_status() {
 #[test]
 fn cli_pack_import_list_with_explicit_registry() {
     let d = tempfile::tempdir().unwrap();
-    let font = Path::new(env!("CARGO_MANIFEST_DIR")).join("wave0/0C_sf2_spike/control.sf2");
+    let font = sf2_fixture();
     fs::create_dir(d.path().join("font")).unwrap();
     fs::copy(font, d.path().join("font/piano.sf2")).unwrap();
     let (ok, v) = cli(

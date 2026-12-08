@@ -6,10 +6,11 @@
  *                 + 32-bar arrangement + demud/humanize/swing/CC11 + 7-scope protection + A/B cherry-pick)
  *   -> Full 32-bar WAV render + export_all_stems + objective audio/MIDI audit + save final style.
  */
+import { snapshotHostPi } from "./live-llm-audition-support.ts";
 import { musicEngineEnv, residualMusicProcessIds } from "./music-engine-env.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, statSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { copyFile, mkdir, readdir, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { configureIsolatedPiEnvironment } from "./isolated-pi-env.ts";
@@ -35,35 +36,13 @@ import {
   redactSecretsAndHostPaths,
 } from "../packages/runtime-core/src/index.ts";
 
-const ROOT = resolve(process.cwd());
+const ROOT = resolve(import.meta.dirname, "..");
 const ISOLATION = resolve(process.env.J6_ISOLATION_ROOT ?? join(ROOT, "build", "isolation", "j6-e2e"));
 const WORKSPACE = join(ISOLATION, "integration-workspace");
 const OUTPUT = resolve(process.env.J6_OUTPUT_ROOT ?? join(ROOT, "build", "j6_e2e"));
 const ENGINE_ENV = musicEngineEnv();
-const INTEGRATION = "/home/master/data/workspace/develop/msater_music/music_integration";
+const INTEGRATION = resolve(import.meta.dirname, "../../music_integration");
 const SYSTEM_SF2 = "/usr/share/soundfonts/FluidR3_GM.sf2";
-
-async function snapshotHostPi(): Promise<string> {
-  const targets = ["/home/master/.local/bin/pi", "/home/master/data/apps/ai/agent/pi", "/home/master/.pi"];
-  const lines: string[] = [];
-  const walk = async (target: string): Promise<void> => {
-    try {
-      const st = statSync(target);
-      if (st.isDirectory()) {
-        lines.push(`D:${target}:${st.mtimeMs}`);
-        for (const entry of (await readdir(target)).sort()) {
-          await walk(join(target, entry));
-        }
-      } else {
-        lines.push(`F:${target}:${st.size}:${st.mtimeMs}`);
-      }
-    } catch {
-      lines.push(`M:${target}`);
-    }
-  };
-  for (const t of targets) await walk(t);
-  return createHash("sha256").update(lines.join("\n")).digest("hex");
-}
 
 function assertNoInternalLeaks(payload: unknown, label: string): void {
   const text = JSON.stringify(payload);

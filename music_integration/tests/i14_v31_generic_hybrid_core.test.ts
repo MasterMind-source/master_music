@@ -95,7 +95,7 @@ test('I14 deterministic humanize stays inside its half-open range and shapes acc
 });
 
 test('I14 Lite setup applies Soundbox pan and reverb and exports audible unclipped WAV', async (t) => {
-  const binary = process.env.HME_BINARY ?? path.resolve('../music_engine/target/release/music-engine');
+  const binary = process.env.HME_BINARY ?? path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine');
   assert.ok(existsSync(binary), `Lite Engine binary required for I14: ${binary}`);
   const workspace = await fs.mkdtemp(path.resolve('.tmp-i14-'));
   const service = new MusicService({ binary, workspace, backend: 'dummy', engineKind: 'lite' });

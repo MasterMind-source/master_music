@@ -52,7 +52,7 @@ test('audio-learned style/form persist across libraries and compile to a bluepri
   assert.ok(blueprint.sections.length >= 1);
   assert.ok(blueprint.sections.every((section) => section.harmony_progression.length > 0));
   const service = new MusicService({
-    binary: process.env.HME_BINARY ?? path.resolve('../music_engine/target/release/music-engine'),
+    binary: process.env.HME_BINARY ?? path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine'),
     workspace, engineKind: 'lite',
   });
   t.after(() => service.close());

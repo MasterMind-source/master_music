@@ -18,7 +18,7 @@ import { BUILTIN_STYLES, generateStyleBlueprint } from '../packages/core/style-e
 import type { StyleBlueprint } from '../packages/core/style-engine.js';
 import { MusicService, V2_TOOL_NAMES } from '../packages/mcp-server/tools.js';
 
-const engineBinary = process.env.HME_BINARY ?? path.resolve('../headless_music_engine/build/headless_engine');
+const engineBinary = process.env.HME_BINARY ?? path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine');
 const style = BUILTIN_STYLES.find(({ style_id }) => style_id === 'lofi_jazz')!;
 const meters = [
   { numerator: 4, denominator: 4, beats: 4, steps: 16, accents: [0, 8] },

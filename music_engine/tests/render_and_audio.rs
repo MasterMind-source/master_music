@@ -1,6 +1,6 @@
 mod support;
 use serde_json::json;
-use std::{fs, path::Path};
+use std::fs;
 use support::*;
 #[test]
 fn wav_all_formats_resampling_flac_and_caller_owned_integrity() {
@@ -20,8 +20,8 @@ fn wav_all_formats_resampling_flac_and_caller_owned_integrity() {
         assert_eq!(a["length_samples"], 12000);
         assert!(d.path().join(&name).exists());
     }
-    let flac = Path::new(env!("CARGO_MANIFEST_DIR")).join("wave0/0B_golden/fixtures/input.flac");
-    let r = c.ok(json!({"op":"audio_import","track_id":id,"path":flac}));
+    flac(&d.path().join("input.flac"));
+    let r = c.ok(json!({"op":"audio_import","track_id":id,"path":"input.flac"}));
     assert_eq!(r["length_samples"], 12000);
     assert!(!d.path().join("project/audiofiles").exists());
     let source = fs::read(d.path().join("44100-16-false.wav")).unwrap();

@@ -54,6 +54,19 @@ HME_AMT_MODEL_DIR=/path/to/readonly_models \
 
 ---
 
+## 根目录开发入口
+
+```bash
+make build      # 构建 Rust Lite 引擎和 Integration
+make test       # 运行 Rust、Integration、Agent Core 离线回归
+make doctor     # 检查本机编译、音频与构建环境
+```
+
+`make typecheck` 检查两个 TypeScript 项目，`make tui` 启动 Agent Core 工作台。
+`make test` 使用现有的 Lite release 二进制和隔离 Pi 构建。Rust 回归还依赖本地 `music_engine/wave0/` 测试夹具。
+
+---
+
 ## 三、权威架构文档与共享契约
 
 - **架构定稿**：

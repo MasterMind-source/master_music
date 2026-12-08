@@ -1,3 +1,4 @@
+import { resolveWwEnvPath, snapshotHostPi } from "./live-llm-audition-support.ts";
 import { musicEngineEnv, residualMusicProcessIds } from "./music-engine-env.ts";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -10,12 +11,11 @@ import { McpCapabilityPort, StdioMcpClient } from "../packages/integration-port/
 import { TaskEventLog } from "../packages/runtime-core/src/event-log.ts";
 import { redactSecretsAndHostPaths } from "../packages/runtime-core/src/security.ts";
 
-const ROOT = resolve(process.cwd());
+const ROOT = resolve(import.meta.dirname, "..");
 const ISOLATION = resolve(process.env.J2_ISOLATION_ROOT ?? join(ROOT, "build", "isolation", "j2-e2e"));
 const OUTPUT = resolve(process.env.J2_OUTPUT_ROOT ?? join(ROOT, "build", "j2_e2e"));
-const WW_ENV = process.env.J2_WW_ENV ?? "/home/master/data/api/ww.env";
 const ENGINE_ENV = musicEngineEnv();
-const INTEGRATION = "/home/master/data/workspace/develop/msater_music/music_integration";
+const INTEGRATION = resolve(import.meta.dirname, "../../music_integration");
 
 type WavMetrics = {
   sample_rate: number;
@@ -41,25 +41,6 @@ async function readSecretKeys(path: string): Promise<string[]> {
   } catch {
     return [];
   }
-}
-
-async function snapshotHostPi(): Promise<string> {
-  const targets = ["/home/master/.local/bin/pi", "/home/master/data/apps/ai/agent/pi", "/home/master/.pi"];
-  const lines: string[] = [];
-  const walk = async (target: string): Promise<void> => {
-    try {
-      const st = statSync(target);
-      if (st.isDirectory()) {
-        for (const entry of (await readdir(target)).sort()) await walk(join(target, entry));
-      } else {
-        lines.push(`${target}:${st.size}:${Math.trunc(st.mtimeMs)}`);
-      }
-    } catch {
-      lines.push(`${target}:MISSING`);
-    }
-  };
-  for (const t of targets) await walk(t);
-  return createHash("sha256").update(lines.join("\n")).digest("hex");
 }
 
 async function countWritableReferencePiFiles(): Promise<number> {
@@ -186,6 +167,7 @@ function runTuiCommand(
 }
 
 async function main(): Promise<void> {
+  const WW_ENV = resolveWwEnvPath("J2_WW_ENV");
   const hostBefore = await snapshotHostPi();
   const secrets = await readSecretKeys(WW_ENV);
   await rm(ISOLATION, { recursive: true, force: true });

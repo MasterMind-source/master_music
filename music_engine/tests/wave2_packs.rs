@@ -1,14 +1,7 @@
 mod support;
 use serde_json::{json, Value};
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    thread,
-};
+use std::{fs, thread};
 use support::*;
-fn font() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("wave0/0C_sf2_spike/control.sf2")
-}
 fn role() -> Value {
     json!({"sound_id":"sf2.fluidr3_gm","preset_id":"gm.piano","default_gain_db":-9.,"default_pan":0.2})
 }
@@ -72,7 +65,7 @@ fn pack_memory_crud_apply_export_and_atomic_validation() {
 fn manifest_canonical_paths_block_traversal_symlink_and_allow_explicit_external() {
     let d = tempfile::tempdir().unwrap();
     fs::create_dir(d.path().join("pack")).unwrap();
-    fs::copy(font(), d.path().join("outside.sf2")).unwrap();
+    fs::copy(sf2_fixture(), d.path().join("outside.sf2")).unwrap();
     std::os::unix::fs::symlink("../outside.sf2", d.path().join("pack/escape.sf2")).unwrap();
     let mut c = Client::new(d.path());
     for path in ["../outside.sf2", "escape.sf2"] {
@@ -91,7 +84,7 @@ fn manifest_canonical_paths_block_traversal_symlink_and_allow_explicit_external(
         json!({"op":"sound_pack_import","path":"pack/sound_pack.json","allow_external_paths":true}),
     );
     assert_eq!(r["created_sound_ids"], json!(["sf2.secure"]));
-    fs::copy(font(), d.path().join("pack/local.sf2")).unwrap();
+    fs::copy(sf2_fixture(), d.path().join("pack/local.sf2")).unwrap();
     let manifest = json!({"pack_id":"local","sounds":[{"sound_id":"sf2.local","path":"local.sf2"}],"roles":{"lead":{"sound_id":"sf2.local","preset_id":"sf2.b0.p0"}}});
     fs::write(d.path().join("pack/sound_pack.json"), manifest.to_string()).unwrap();
     c.ok(json!({"op":"sound_pack_import","path":"pack"}));
@@ -101,15 +94,15 @@ fn directory_build_requires_id_skips_links_hidden_and_does_not_bind_candidates()
     let d = tempfile::tempdir().unwrap();
     let scan = d.path().join("scan");
     fs::create_dir(&scan).unwrap();
-    fs::copy(font(), scan.join("a.sf2")).unwrap();
-    fs::copy(font(), scan.join(".hidden.sf2")).unwrap();
-    std::os::unix::fs::symlink(font(), scan.join("link.sf2")).unwrap();
+    fs::copy(sf2_fixture(), scan.join("a.sf2")).unwrap();
+    fs::copy(sf2_fixture(), scan.join(".hidden.sf2")).unwrap();
+    std::os::unix::fs::symlink(sf2_fixture(), scan.join("link.sf2")).unwrap();
     let mut deep = scan.clone();
     for _ in 0..7 {
         deep = deep.join("deep");
         fs::create_dir(&deep).unwrap();
     }
-    fs::copy(font(), deep.join("deep.sf2")).unwrap();
+    fs::copy(sf2_fixture(), deep.join("deep.sf2")).unwrap();
     let mut c = Client::new(d.path());
     assert_eq!(
         c.call(json!({"op":"sound_pack_import","path":"scan"}))["status"],
@@ -133,7 +126,7 @@ fn double_lock_concurrent_imports_alias_paths_and_resource_reference_protection(
     let mut jobs = vec![];
     for i in 0..8 {
         let cwd = d.path().to_owned();
-        let sf = font();
+        let sf = sf2_fixture();
         jobs.push(thread::spawn(move||{
         let registry=cwd.join(if i%2==0 {"real/sounds.json"}else{"alias/sounds.json"});
         let mut c=Client::with_env(&cwd,&[("HME_SOUND_REGISTRY",registry.to_str().unwrap())]);
@@ -201,17 +194,19 @@ fn aliases_cannot_collapse_the_two_locks_into_a_self_deadlock() {
 fn changed_sf2_preset_is_revalidated_and_unrelated_missing_pack_does_not_block_register() {
     let d = tempfile::tempdir().unwrap();
     let path = d.path().join("local.sf2");
-    fs::copy(font(), &path).unwrap();
+    fs::copy(sf2_fixture(), &path).unwrap();
     let mut c = Client::new(d.path());
     c.ok(json!({"op":"sound_register","sound_id":"sf2.changed","path":path}));
     c.ok(json!({"op":"sound_pack_create","pack_id":"changed","roles":{"lead":{"sound_id":"sf2.changed","preset_id":"sf2.b0.p0"}}}));
     let mut bytes = fs::read(&path).unwrap();
-    let index = bytes.windows(4).position(|v| v == b"phdr").unwrap();
-    let size = u32::from_le_bytes(bytes[index + 4..index + 8].try_into().unwrap()) as usize;
-    for offset in (index + 8..index + 8 + size - 38).step_by(38) {
-        bytes[offset + 22] = 1;
-        bytes[offset + 23] = 0;
-    }
+    let pdta = riff_chunk(&bytes, 12..bytes.len(), b"pdta");
+    let phdr = riff_chunk(&bytes, pdta, b"phdr");
+    let bank = &mut bytes[phdr];
+    let piano = bank
+        .chunks_exact_mut(38)
+        .find(|header| header[20..24] == [0; 4])
+        .unwrap();
+    piano[22..24].copy_from_slice(&16383u16.to_le_bytes());
     fs::write(&path, bytes).unwrap();
     c.create();
     let id = c.track("midi");
@@ -219,7 +214,7 @@ fn changed_sf2_preset_is_revalidated_and_unrelated_missing_pack_does_not_block_r
     assert_eq!(c.call(json!({"op":"sound_pack_apply","pack_id":"changed","track_role_map":{id.clone():"lead"}}))["error_code"],"preset_id_invalid");
     assert_eq!(c.ok(json!({"op":"inspect"})), before);
     fs::remove_file(&path).unwrap();
-    c.ok(json!({"op":"sound_register","sound_id":"sf2.unrelated","path":font()}));
+    c.ok(json!({"op":"sound_register","sound_id":"sf2.unrelated","path":sf2_fixture()}));
 }
 #[test]
 fn directory_scan_caps_all_entries_at_2000() {

@@ -4,6 +4,9 @@ mod model;
 mod protocol;
 mod sound;
 mod state;
+#[cfg(test)]
+#[path = "../tests/support/fixtures.rs"]
+mod test_fixtures;
 use std::io::{self, BufRead, Write};
 fn main() {
     if std::env::var("HME_AUDIO_BACKEND").is_ok_and(|v| v.eq_ignore_ascii_case("jack")) {

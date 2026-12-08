@@ -12,9 +12,9 @@ import { IntegrationError } from '../packages/core/contracts.js';
 import { EngineAdapter } from '../packages/core/engine-adapter.js';
 import { MusicService } from '../packages/mcp-server/tools.js';
 
-const liteBinary = path.resolve('../music_engine/target/release/music-engine');
-const ardourBinary = path.resolve('../headless_music_engine/build/headless_engine');
-const localSf2 = path.resolve('../music_engine/wave0/0C_sf2_spike/control.sf2');
+const liteBinary = path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine');
+const ardourBinary = process.env.ARDOUR_BINARY;
+const localSf2 = path.resolve(import.meta.dirname, '../../music_engine/wave0/0C_sf2_spike/control.sf2');
 const liteOnly = { skip: !existsSync(liteBinary) && 'Wave 2 release binary unavailable' };
 
 async function workspace(t: TestContext): Promise<string> {
@@ -54,9 +54,9 @@ test('I14 auto selects the engine and launches Lite with a clean child environme
   try {
     delete process.env.HME_ENGINE_KIND;
     assert.equal(engine(liteBinary).getEngineKind(), 'lite');
-    if (existsSync(ardourBinary)) assert.equal(engine(ardourBinary).getEngineKind(), 'ardour');
+    if (ardourBinary && existsSync(ardourBinary)) assert.equal(engine(ardourBinary).getEngineKind(), 'ardour');
     assert.equal(engine(liteBinary, 'ardour').getEngineKind(), 'ardour');
-    assert.equal(engine(ardourBinary, 'lite').getEngineKind(), 'lite');
+    assert.equal(engine(liteBinary, 'lite').getEngineKind(), 'lite');
     assert.equal(engine(liteBinary).getConfiguredEngineKind(), 'auto');
     for (const kind of ['auto', 'lite', 'ardour'] as const) {
       process.env.HME_ENGINE_KIND = kind;
@@ -103,7 +103,9 @@ test('I14 auto selects the engine and launches Lite with a clean child environme
   }
 });
 
-test('I14 Lite MCP v2 exposes ten tools and runs the Sound Pack lifecycle', liteOnly, async (t) => {
+test('I14 Lite MCP v2 exposes ten tools and runs the Sound Pack lifecycle', {
+  skip: liteOnly.skip || (!existsSync(localSf2) && 'local SF2 Sound Pack fixture unavailable'),
+}, async (t) => {
   const root = await workspace(t);
   const inputDir = path.join(root, 'input');
   const allowedDir = path.join(path.dirname(root), `mi-i14-allowed-${path.basename(root)}`);
@@ -378,10 +380,10 @@ test('I14 three simultaneous Lite processes create projects and render non-silen
 });
 
 test('I14 Ardour preserves existing sound actions and reports an unsupported Pack operation', {
-  skip: !existsSync(ardourBinary) ? 'Ardour baseline binary unavailable'
-    : Boolean(process.env.HME_BINARY && path.resolve(process.env.HME_BINARY) !== ardourBinary) && 'Ardour lane only',
+  skip: (!ardourBinary || !existsSync(ardourBinary)) && 'Ardour baseline binary unavailable (set ARDOUR_BINARY)',
 }, async (t) => {
-  const service = new MusicService({ binary: ardourBinary, workspace: await workspace(t), backend: 'dummy' });
+  if (!ardourBinary) throw new Error('ARDOUR_BINARY is required');
+  const service = new MusicService({ binary: ardourBinary, engineKind: 'ardour', workspace: await workspace(t), backend: 'dummy' });
   try {
     await service.start();
     assert.equal(service.adapter.getEngineKind(), 'ardour');

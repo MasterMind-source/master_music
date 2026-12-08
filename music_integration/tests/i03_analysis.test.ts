@@ -10,7 +10,7 @@ import { MusicService, TOOL_NAMES } from '../packages/mcp-server/tools.js';
 
 const REAL_ENGINE =
   process.env.HME_BINARY ??
-  '/home/master/data/workspace/develop/msater_music/headless_music_engine/build/headless_engine';
+  path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine');
 
 function makePcm16Wav(sampleRate: number, samplesMono: number[]): Buffer {
   const channels = 2;
@@ -147,7 +147,7 @@ test('I03 analyzeMidiSummary detects register overlap, low-end crowding, static 
   assert.ok(result.technical_flags.includes('zero_cc_expression'));
 });
 
-test('I03 real Ardour MCP exposes music_analyze_audio and music_analyze_midi with sandbox enforcement', async (t) => {
+test('I03 real engine exposes music_analyze_audio and music_analyze_midi with sandbox enforcement', async (t) => {
   assert.ok(TOOL_NAMES.includes('music_analyze_audio'));
   assert.ok(TOOL_NAMES.includes('music_analyze_midi'));
   assert.equal(TOOL_NAMES.length, 18);

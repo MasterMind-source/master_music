@@ -1,4 +1,9 @@
 #![allow(dead_code)]
+#[path = "support/fixtures.rs"]
+mod fixtures;
+#[allow(unused_imports)]
+pub use fixtures::{flac, riff_chunk, sf2_fixture, wav};
+
 use serde_json::{json, Value};
 use std::{
     io::{BufRead, BufReader, Write},
@@ -87,65 +92,4 @@ pub fn note(pitch: u8, start: f64, length: f64) -> Value {
 }
 pub fn cc(ctrl: u8, beat: f64, value: u8) -> Value {
     json!({"controller":ctrl,"beat":beat,"value":value})
-}
-pub fn baseline(file: &str) -> Value {
-    serde_json::from_str(
-        &std::fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("wave0/0B_golden")
-                .join(file),
-        )
-        .unwrap(),
-    )
-    .unwrap()
-}
-pub fn golden(file: &str, op: &str) -> Value {
-    baseline(file)["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|m| m["request"]["op"] == op)
-        .unwrap()["response"]
-        .clone()
-}
-pub fn wav(path: &Path, rate: u32, bits: u16, float: bool, channels: u16) {
-    let mut w = hound::WavWriter::create(
-        path,
-        hound::WavSpec {
-            channels,
-            sample_rate: rate,
-            bits_per_sample: bits,
-            sample_format: if float {
-                hound::SampleFormat::Float
-            } else {
-                hound::SampleFormat::Int
-            },
-        },
-    )
-    .unwrap();
-    for i in 0..rate / 4 {
-        let s = (i as f32 * 440. * 2. * std::f32::consts::PI / rate as f32).sin() * 0.2;
-        for _ in 0..channels {
-            if float {
-                w.write_sample(s).unwrap()
-            } else {
-                w.write_sample((s * ((1u64 << (bits - 1)) - 1) as f32) as i32)
-                    .unwrap()
-            }
-        }
-    }
-    w.finalize().unwrap();
-}
-
-pub fn normalize(v: serde_json::Value) -> serde_json::Value {
-    match v {
-        serde_json::Value::Number(n) => serde_json::json!(n.as_f64().unwrap()),
-        serde_json::Value::Array(a) => {
-            serde_json::Value::Array(a.into_iter().map(normalize).collect())
-        }
-        serde_json::Value::Object(o) => {
-            serde_json::Value::Object(o.into_iter().map(|(k, v)| (k, normalize(v))).collect())
-        }
-        v => v,
-    }
 }

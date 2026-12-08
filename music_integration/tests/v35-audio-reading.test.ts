@@ -476,7 +476,7 @@ test('MCP stdio audio_read uses active artifacts and shutdown reaps the decoder 
   await mkdir(referenceDir, { recursive: true });
   await writeFile(path.join(referenceDir, 'stall.mp3'), Buffer.from('ID3'));
   await writeFile(path.join(referenceDir, 'reference.wav'), wav(goldenSamples(4)));
-  const engine = path.resolve('../music_engine/target/release/music-engine');
+  const engine = process.env.HME_BINARY ?? path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine');
   const env = { ...process.env, PATH: directory + path.delimiter + process.env.PATH,
     WORKSPACE: workspace, HME_BINARY: engine, HME_ENGINE_KIND: 'lite',
     HME_SOUND_REGISTRY: path.join(workspace, 'registry.json'), MUSIC_MCP_TOOL_PROFILE: 'v2' };

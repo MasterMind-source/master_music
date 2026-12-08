@@ -7,7 +7,7 @@ test('I02 MCP exposes 28 GM presets, Channel 10 drums, CC expression diff, and s
   const {StdioClientTransport}=await import('@modelcontextprotocol/sdk/client/stdio.js');
   const fs=await import('node:fs/promises'); const os=await import('node:os');
   const ws=await fs.mkdtemp(path.join(os.tmpdir(),'mi-i02-'));
-  const binary=process.env.HME_BINARY??path.resolve('../headless_music_engine/build/headless_engine');
+  const binary=process.env.HME_BINARY??path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine');
   const transport=new StdioClientTransport({command:process.execPath,args:['--import','tsx','packages/mcp-server/index.ts'],env:{...process.env,HME_BINARY:binary,WORKSPACE:ws,HME_AUDIO_BACKEND:'dummy'}});
   const client=new Client({name:'i02-test',version:'0.1.0'});
   const call=async(name:string,args:Record<string,unknown>={})=>{const r=await client.callTool({name,arguments:args}); const text=(r.content as any[])?.find((c:any)=>c.type==='text')?.text??'{}'; assert.equal(Boolean(r.isError),false,`${name} failed: ${text}`); return JSON.parse(text);};

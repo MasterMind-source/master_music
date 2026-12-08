@@ -226,7 +226,7 @@ test('I16 repeated verse varies each idiom even when rendered as a single sectio
 });
 
 test('I16 real Lite renders the glued band with master limiting and five audible stems', async (t) => {
-  const binary = process.env.HME_BINARY ?? path.resolve('../music_engine/target/release/music-engine');
+  const binary = process.env.HME_BINARY ?? path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine');
   const workspace = await fs.mkdtemp(path.resolve('.tmp-i16-'));
   const service = new MusicService({ binary, workspace, backend: 'dummy', engineKind: 'lite' });
   t.after(async () => {

@@ -25,7 +25,7 @@ type MidiTrack = {
 
 const timeline = { bpm: 120, numerator: 4, denominator: 4, sample_rate: 48000 };
 const styleId = BUILTIN_STYLES[0]!.style_id;
-const binary = process.env.HME_BINARY ?? path.resolve('../headless_music_engine/build/headless_engine');
+const binary = process.env.HME_BINARY ?? path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine');
 const note = (pitch: number, start: number, channel = 0): Note => ({ pitch, start, length: 0.25, velocity: 80, channel });
 const cc = (controller: number, beat: number, value: number, channel = 0): ControlChange => ({
   controller, beat, value, channel,

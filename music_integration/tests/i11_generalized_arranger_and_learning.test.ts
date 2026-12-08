@@ -12,7 +12,7 @@ import { parseChordSymbol } from '../packages/core/music-transforms.js';
 import { BUILTIN_STYLES, generateStyleBlueprint, StyleBlueprint } from '../packages/core/style-engine.js';
 import { MusicService, V2_TOOL_NAMES } from '../packages/mcp-server/tools.js';
 
-const binary = process.env.HME_BINARY ?? path.resolve('../headless_music_engine/build/headless_engine');
+const binary = process.env.HME_BINARY ?? path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine');
 const meters = [{ numerator: 4, denominator: 4 }, { numerator: 3, denominator: 4 }, { numerator: 6, denominator: 8 }];
 const roles = ['drums', 'bass', 'harmony', 'strings', 'lead'];
 const hasCode = (code: string) => (error: unknown) => error instanceof IntegrationError && error.code === code;

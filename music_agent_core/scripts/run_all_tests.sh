@@ -16,7 +16,14 @@ if [[ "${HOME:?}" != "${ISOLATION_ROOT:?}"/* && "$HOME" != "$ISOLATION_ROOT" ]];
   echo "isolated HOME escaped" >&2
   exit 1
 fi
-run scripts/build.sh
+if [[ "${MUSIC_SKIP_PI_BUILD:-0}" == "1" ]]; then
+  [[ -f build/pi-v1.7.0/packages/coding-agent/dist/index.js ]] || {
+    echo "prebuilt isolated Pi runtime is missing" >&2
+    exit 1
+  }
+else
+  run scripts/build.sh
+fi
 run npm run typecheck
 run node --experimental-strip-types --test tests/*.test.ts
 run node --experimental-strip-types examples/contract_samples/verify_contract_samples.ts

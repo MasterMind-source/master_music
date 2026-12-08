@@ -1,8 +1,9 @@
 import { lstat, realpath } from "node:fs/promises";
 import { lstatSync, realpathSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { homedir } from "node:os";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
-const FORBIDDEN_ROOTS = ["/home/master/.pi", "/home/master/.local/bin", "/home/master/data/apps/ai/agent/pi"];
+const HOST_PI_CHECKOUT = join(homedir(), "data", "apps", "ai", "agent", "pi");
 const SENSITIVE_KEY = /^(?:authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password|credential|private[_-]?key)$/iu;
 const SECRET_PATTERNS: readonly [RegExp, string][] = [
   [/authorization\s*[:=]\s*bearer\s+[^\s,;"'\\]+/giu, "Authorization: Bearer [REDACTED]"],
@@ -21,9 +22,9 @@ export function assertIsolatedEnvironment(root: string, env: NodeJS.ProcessEnv =
     assertIsolatedPath(root, value, fieldName);
   }
   if (env.PI_PACKAGE_DIR) assertIsolatedPath(root, env.PI_PACKAGE_DIR, "PI_PACKAGE_DIR");
-  if (env.PATH?.split(sep === "/" ? ":" : ";").some((entry) => {
-    const hostBin = "/home/master/.local/bin";
-    return resolve(entry) === hostBin || resolvedWithMissingTail(resolve(entry)) === hostBin;
+  if (env.PATH?.split(delimiter).some((entry) => {
+    const path = resolve(entry);
+    return forbiddenPath(path) || forbiddenPath(resolvedWithMissingTail(path));
   })) throw new Error("isolation: host pi bin directory present in PATH");
 }
 
@@ -44,8 +45,10 @@ function resolvedWithMissingTail(path: string): string {
 }
 
 function forbiddenPath(path: string): boolean {
-  return path.split(sep).includes(".pi") ||
-    FORBIDDEN_ROOTS.some((root) => path === root || path.startsWith(`${root}${sep}`));
+  const segments = path.split(sep);
+  return segments.includes(".pi") ||
+    segments.some((segment, index) => segment === ".local" && segments[index + 1] === "bin") ||
+    path === HOST_PI_CHECKOUT || path.startsWith(`${HOST_PI_CHECKOUT}${sep}`);
 }
 
 export function assertIsolatedPath(root: string, candidate: string, label = "path"): void {
