@@ -1,3 +1,6 @@
+import { voiceChord, type GrooveGrid } from './arrangement-seam-core.js';
+import type { StyleRecipe } from './style-recipe.js';
+import type { StyleProfile } from './style-engine.js';
 import { IntegrationError, Note, ControlChange } from './contracts.js';
 import { FormSectionSpec, MelodyDirective } from './form-engine.js';
 import { JAZZ_SWING_OFFSET, StyleBlueprint, StyleSectionBlueprint, resolveMelodyDirective } from './style-engine.js';
@@ -418,4 +421,94 @@ export class ArrangerRegistry {
     if (!this.library) throw new IntegrationError('precondition', 'arranger_library_unavailable');
     return this.library.delete(arrangerId);
   }
+}
+
+const PITCH_CLASSES = ['C', 'Db', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab', 'A', 'Bb', 'B'];
+const pitchClass = (pitch: number) => pitch % 12;
+const chordTones = (chord: Chord) => chord.intervals.map((interval) => pitchClass(chord.rootPc + interval));
+
+/** Sustain is channel-local and can carry a released note into a later chord. */
+export function sustainedMelody(notes: readonly Note[], cc: readonly ControlChange[], endBeat: number): Note[] {
+  const pedals = new Map<number, ControlChange[]>();
+  for (const event of cc.filter(({ controller }) => controller === 64).sort((a, b) => a.beat - b.beat)) {
+    const channel = event.channel ?? 0;
+    if (!pedals.has(channel)) pedals.set(channel, []);
+    pedals.get(channel)!.push(event);
+  }
+  return notes.map((note) => {
+    const release = note.start + note.length;
+    const events = pedals.get(note.channel ?? 0) ?? [];
+    let pedalAtRelease = -1;
+    for (let index = 0; index < events.length; index += 1) if (events[index]!.beat <= release) pedalAtRelease = index;
+    if (pedalAtRelease < 0 || events[pedalAtRelease]!.value < 64) return note;
+    const pedalUp = events.slice(pedalAtRelease + 1).find(({ value }) => value < 64)?.beat ?? endBeat;
+    return { ...note, length: Math.max(note.length, pedalUp - note.start) };
+  });
+}
+
+export function rearrangeSectionHarmony(
+  section: StyleSectionBlueprint, grid: GrooveGrid, mode: StyleRecipe['harmony_layer']['reharmonize_mode'],
+  style: StyleProfile, melody: readonly Note[], targetProgression: readonly string[],
+): string[] {
+  if (!mode || mode === 'keep') return [...section.harmony_progression];
+  const jazz = style.tags.some((tag) => tag === 'jazz' || tag === 'swing');
+  const cinematic = style.tags.some((tag) => tag === 'cinematic' || tag === 'orchestral');
+  const beats = grid.beats_per_bar;
+  let previous: number[] = [];
+  let previousRoot: number | undefined;
+
+  return Array.from({ length: section.end_bar - section.start_bar }, (_, index) => {
+    const entry = section.harmony_progression[index % section.harmony_progression.length]!;
+    const symbols = entry.split('|');
+    const span = beats / symbols.length;
+    return symbols.map((symbol, part) => {
+      const original = parseChordSymbol(symbol);
+      const start = (section.start_bar + index) * beats + part * span;
+      const end = start + span;
+      const strongBeats = [start, ...grid.primary_accents.map((step) =>
+        (section.start_bar + index) * beats + step / grid.steps_per_beat).filter((beat) => start < beat && beat < end)];
+      const important = melody.filter((note) => {
+        const release = note.start + note.length;
+        const overlap = Math.min(end, release) - Math.max(start, note.start);
+        return overlap > 0 && (overlap >= Math.min(0.5, span / 2) ||
+          strongBeats.some((beat) => note.start <= beat && beat < release));
+      }).map(({ pitch }) => pitchClass(pitch));
+      const compatible = (candidate: Chord) => important.every((tone) => chordTones(candidate).includes(tone));
+      const root = PITCH_CLASSES[original.rootPc]!;
+      const inversion = original.bassPc === undefined ? '' : '/' + PITCH_CLASSES[original.bassPc];
+      const third = original.intervals[1];
+      const minor = third === 3;
+      const triad = original.intervals.length === 3 && original.intervals[2] === 7;
+      const suffixes = jazz ? minor ? ['m9', 'm7'] : ['maj9', 'maj7']
+        : cinematic ? minor ? ['madd9', 'm7'] : ['add9', 'sus2'] : minor ? ['m7', 'madd9'] : ['add9', 'sus4'];
+      const color = triad ? suffixes.map((suffix) => root + suffix + inversion)
+        .find((candidate) => !important.length || compatible(parseChordSymbol(candidate))) : undefined;
+      const baseline = color ?? symbol;
+      const baseChord = parseChordSymbol(baseline);
+      const motion = (chord: Chord) => {
+        const pitches = voiceChord(chord, 58, previous);
+        if (previousRoot === undefined || !previous.length) return 0;
+        const bassMotion = Math.abs(chord.rootPc - previousRoot);
+        return Math.min(bassMotion, 12 - bassMotion) +
+          pitches.reduce((sum, pitch) => sum + Math.min(...previous.map((prior) => Math.abs(prior - pitch))), 0);
+      };
+      let selected = baseline;
+      if (mode === 'reharmonize' && important.length) {
+        const substitutes = targetProgression.flatMap((entry) => entry.split('|'));
+        if (jazz && original.intervals.includes(4) && original.intervals.includes(10)) {
+          substitutes.push(PITCH_CLASSES[(original.rootPc + 6) % 12]! + '7');
+        }
+        const options = [...new Set(substitutes)].filter((candidate) => {
+          const chord = parseChordSymbol(candidate);
+          const shared = chordTones(original).filter((tone) => chordTones(chord).includes(tone)).length;
+          return chord.rootPc !== original.rootPc && shared >= 2 && compatible(chord) && motion(chord) <= motion(baseChord) + 4;
+        });
+        selected = options.sort((a, b) => motion(parseChordSymbol(a)) - motion(parseChordSymbol(b)))[0] ?? baseline;
+      }
+      const selectedChord = parseChordSymbol(selected);
+      previous = voiceChord(selectedChord, 58, previous);
+      previousRoot = selectedChord.bassPc ?? selectedChord.rootPc;
+      return selected;
+    }).join('|');
+  });
 }

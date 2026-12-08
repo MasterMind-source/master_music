@@ -1,16 +1,18 @@
 import type { AccompanimentTrack } from './arranger-engine.js';
 import { soundboxRoleBalance, type SoundboxBalancePolicy } from './arrangement-seam-core.js';
 import type { ArrangementSpec } from './arrangement-spec.js';
+import { resolveRecipeSection } from './style-recipe.js';
 import type { StyleBlueprint } from './style-engine.js';
 
 export interface SoundboxReverbPlan { readonly blend: number; readonly room_size: number }
-export type SoundboxMixProfile = 'v31_basic' | 'v32_glued';
+export type SoundboxMixProfile = 'v31_basic' | 'v32_glued' | 'dry_lofi' | 'wide_cinematic' | 'live_jazz';
 export interface SoundboxTrackMixPlan {
   readonly track_id: string;
   readonly role: string;
   readonly pan: number;
   readonly eq?: Record<string, number>;
   readonly reverb?: SoundboxReverbPlan;
+  readonly section_pan?: readonly { start_bar: number; pan: number }[];
   readonly gain_automation: readonly { section_id: string; start_bar: number; end_bar: number; gain_db: number }[];
 }
 
@@ -28,13 +30,20 @@ const gluedReverbByDepth = Object.freeze({
 
 export function buildSoundboxMixPlan(
   spec: ArrangementSpec, tracks: readonly AccompanimentTrack[], blueprint: StyleBlueprint,
-  opts: { engineKind?: 'lite' | 'ardour'; profile?: SoundboxMixProfile } = {},
+  opts: { engineKind?: 'lite' | 'ardour'; profile?: SoundboxMixProfile; reverbScale?: number; widthScale?: number } = {},
 ): {
   readonly tracks: readonly SoundboxTrackMixPlan[];
   readonly master_compressor?: Record<string, number>;
   readonly master_limiter?: Record<string, number>;
 } {
-  const glued = opts.profile === 'v32_glued';
+  const recipe = spec.style_recipe;
+  const profile = opts.profile ?? recipe?.mix_layer.preset;
+  const glued = profile === 'v32_glued';
+  const dry = profile === 'dry_lofi';
+  const wide = profile === 'wide_cinematic';
+  const live = profile === 'live_jazz';
+  const reverbScale = opts.reverbScale ?? recipe?.mix_layer.reverb_scale ?? 1;
+  const widthScale = opts.widthScale ?? recipe?.mix_layer.width_scale ?? 1;
   const energies = spec.section_plans.map((section) => blueprint.sections.find((item) => (item.id ?? item.name) === section.section_id)?.energy_target ?? 0.5);
   const maxEnergy = Math.max(0.01, ...energies);
   return {
@@ -47,15 +56,23 @@ export function buildSoundboxMixPlan(
         : track.role === 'harmony' || track.role === 'strings'
           ? { enable: 1, low_gain: -2, band3_gain: -1.5, band4_gain: -1.5 } : undefined;
       const roomDepth = track.role === 'lead' ? 'front' : track.role === 'harmony' ? 'mid' : track.role === 'strings' ? 'back' : depth;
-      const reverb = glued
+      const reverb = dry ? undefined : glued
         ? track.role === 'bass' || track.role === 'drums' ? undefined : gluedReverbByDepth[roomDepth]
+        : live ? (track.role === 'drums' || track.role === 'bass' ? undefined : { blend: 0.24, room_size: 0.72 })
+        : wide ? (track.role === 'drums' ? undefined : { blend: 0.3, room_size: 0.9 })
         : track.role === 'drums' || depth === 'front' ? undefined : reverbByDepth[depth];
+      const pan = (width: number) => Math.max(-1, Math.min(1, (budget?.pan ?? 0) * (wide ? 1.7 : live ? 1.2 : 1) * width)) || 0;
+      const sectionPan = recipe && Object.values(recipe.section_overrides ?? {}).some((override) => override.mix_layer?.width_scale !== undefined)
+        ? spec.section_plans.map((section) => ({
+          start_bar: section.start_bar, pan: pan(resolveRecipeSection(recipe, section.section_id).mix_layer.width_scale ?? widthScale),
+        })) : undefined;
       return {
         track_id: track.track_id,
         role: track.role,
-        pan: Math.max(-1, Math.min(1, budget?.pan ?? 0)),
+        pan: pan(widthScale),
+        ...(sectionPan ? { section_pan: sectionPan } : {}),
         ...(glued && eq ? { eq } : {}),
-        ...(reverb ? { reverb } : {}),
+        ...(reverb && reverbScale > 0 ? { reverb: { blend: Math.min(1, reverb.blend * reverbScale), room_size: reverb.room_size } } : {}),
         gain_automation: spec.section_plans.map((section, index) => ({
           section_id: section.section_id,
           start_bar: section.start_bar,
@@ -64,7 +81,7 @@ export function buildSoundboxMixPlan(
         })),
       };
     }),
-    ...(glued ? {
+    ...(glued || live ? {
       master_compressor: { enable: 1, threshold: -16, ratio: 2, attack: 15, release: 120, makeup: 0 },
       master_limiter: { enable: 1, drive_db: 5.5, ceiling_db: -1.0, release_ms: 60.0 },
     } : {}),

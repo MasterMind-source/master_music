@@ -295,12 +295,12 @@ export class EngineAdapter {
     return clean;
   }
 
-  async call(op: string, body: any = {}, expectedRevision?: number, onLateSettlement?: LateSettlement): Promise<any> {
+  async call(op: string, body: any = {}, expectedRevision?: number, onLateSettlement?: LateSettlement, timeoutMs?: number): Promise<any> {
     return this.enqueue(async () => {
       this.checkRevision(expectedRevision);
       const mutates = MUTATING_ENGINE_OPS.has(op);
       try {
-        const r = await this.request(op, body, undefined, onLateSettlement);
+        const r = await this.request(op, body, timeoutMs, onLateSettlement);
         if (r.status !== 'succeeded') {
           const e = r.error ?? {
             error_code: r.error_code ?? 'engine_failed',

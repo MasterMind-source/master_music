@@ -197,7 +197,7 @@ export function registerSlashCommands(
   });
 
   addCmd("checkpoint", {
-    description: "工程快照管理: /checkpoint save [label] | list | restore <id>",
+    description: "工程快照管理: /checkpoint save [label] | list | restore <id> [--rearrangement]",
     handler: async (args: string, ctx: any) => {
       setActiveUiCtx(ctx?.ui);
       const [sub, ...rest] = args.trim().split(/\s+/u).filter(Boolean);
@@ -214,7 +214,11 @@ export function registerSlashCommands(
           refreshStatusUi(ctx?.ui);
           ctx?.ui?.notify?.(`已保存快照 ${ckId ?? "-"}`, "info");
         } else if (action === "restore" && rest[0]) {
-          await invokeCommand("music_project", `tui:ckpt:restore:${Date.now()}`, { action: "checkpoint_restore", checkpoint_id: rest[0] });
+          if (rest.length > 2 || (rest[1] && rest[1] !== "--rearrangement")) throw new Error("用法 /checkpoint restore <id> [--rearrangement]");
+          const res = await invokeCommand("music_project", `tui:ckpt:restore:${Date.now()}`, {
+            action: "checkpoint_restore", checkpoint_id: rest[0], ...(rest[1] ? { rearrangement_only: true } : {}),
+          });
+          if (res.status !== "succeeded") throw new Error(res.error_code ?? res.summary);
           refreshStatusUi(ctx?.ui);
           ctx?.ui?.notify?.(`已恢复快照 ${rest[0]}`, "info");
         } else {
@@ -460,7 +464,7 @@ export function registerSlashCommands(
     description: `查看 ${APP_NAME} 工作台快捷命令说明`,
     handler: async (_args: string, ctx: any) => {
       setActiveUiCtx(ctx?.ui);
-      ctx?.ui?.notify?.(`${APP_NAME} | 直接输入自然语言创作 | /play | /stop | /audition | /tracks | /pack | /export | /tasks | /summary | /style | /checkpoint | /ab | /lock | /model | /feedback | /revise | /prefs | /trace | /recover | Esc 中断 | Ctrl+C 退出`, "info");
+      ctx?.ui?.notify?.(`${APP_NAME} | 直接输入自然语言创作 | /play | /stop | /audition | /tracks | /pack | /export | /tasks | /summary | /style | /restyle | /fuse | /checkpoint | /ab | /lock | /model | /feedback | /revise | /prefs | /trace | /recover | Esc 中断 | Ctrl+C 退出`, "info");
     },
   });
 }

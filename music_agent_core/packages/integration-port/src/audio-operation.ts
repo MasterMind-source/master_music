@@ -22,7 +22,10 @@ export function batchAudioOperation(steps: unknown): string | undefined {
     const op = raw.op ?? raw.tool ?? raw.tool_name ?? raw.name;
     const input = { ...(raw.arguments ?? raw.args ?? raw.params ?? raw.input),
       ...Object.fromEntries(Object.entries(raw).filter(([, value]) => value !== undefined)) };
-    const audio = audioOperation(op, input) ?? (op === "music_style" && REFERENCE_BUNDLE_ACTIONS.includes(input.action as never) ? String(input.action) : undefined) ?? (op === "music_batch" ? batchAudioOperation(input.steps) : undefined);
+    const audio = audioOperation(op, input) ??
+      (op === "music_style" && REFERENCE_BUNDLE_ACTIONS.includes(input.action as never) ||
+        op === "music_arrange" && input.action === "rearrange_with_style" ? String(input.action) : undefined) ??
+      (op === "music_batch" ? batchAudioOperation(input.steps) : undefined);
     if (audio) return audio;
   }
   return undefined;

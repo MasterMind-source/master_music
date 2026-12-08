@@ -184,6 +184,19 @@ function checkSingleMutationLock(
     return checkArrangementTracks(memory, toolName, arrangerRange(snap, params), params, true);
   }
 
+  const rearrange = toolName === "music_arrange" && action === "rearrange_with_style";
+  const restoreArrangement = toolName === "music_project" && action === "checkpoint_restore" && params.rearrangement_only === true;
+  if (rearrange || restoreArrangement) {
+    const protectLead = restoreArrangement || params.allow_lead_swing !== true;
+    const locks = snap.locked_scopes.filter(({ target }) => {
+      const role = (snap.role_map?.[target] ?? snap.track_roles[target] ?? target).toLowerCase();
+      return !(protectLead && role === "lead");
+    });
+    if (locks.length) return { blocked: true, tool: toolName, target: locks[0]!.target, start_bar: 0,
+      end_bar: Math.max(snap.total_bars, ...locks.map(({ end_bar }) => end_bar)), locks };
+    return undefined;
+  }
+
   if (toolName === "music_arrange" && action === "copy_section") {
     return checkArrangementTracks(memory, toolName, copyDestinationRange(params), params, false);
   }

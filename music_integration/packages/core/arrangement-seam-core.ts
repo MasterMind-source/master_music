@@ -4,7 +4,6 @@ import { IntegrationError } from './contracts.js';
 import type { AccompanimentTrack, ArrangerDescriptor } from './arranger-engine.js';
 import { quarterBeatsPerBar } from './arranger-pattern-spec.js';
 import type { StyleBlueprint, StyleSectionBlueprint } from './style-engine.js';
-import { JAZZ_SWING_OFFSET } from './style-engine.js';
 import { parseChordSymbol } from './music-transforms.js';
 
 export interface SoundboxRoleBalance {
@@ -40,12 +39,18 @@ export interface GrooveGrid {
   readonly accent_steps: readonly number[];
   readonly swing_ratio: number;
   readonly feel?: 'jazz_swing' | 'modern_groove';
+  readonly prioritize_extensions?: boolean;
   readonly steps_per_bar: number;
   readonly primary_accents: readonly number[];
   readonly secondary_accents: readonly number[];
   readonly harmonic_change_beats: readonly number[];
   /** Zero-based breath positions in a four-bar phrase. */
   readonly phrase_breath_bars: readonly number[];
+}
+
+export function swingGridBeat(beat: number, grid: GrooveGrid): number {
+  // The offbeat is selected on the straight quarter-note grid exactly once.
+  return Math.abs(beat % 1 - 0.5) < 1e-8 ? beat + grid.swing_ratio : beat;
 }
 
 export interface VoicingPlan {
@@ -293,7 +298,7 @@ export function voiceChord(chord: ReturnType<typeof parseChordSymbol>, low: numb
 export class GenericGrooveAndHarmonyProvider implements GrooveAndHarmonyProvider {
   readonly provider_id: string = 'generic_default';
 
-  buildGrooveGrid(meter: StyleBlueprint['meter'], styleId: string, energy: number, harmonicChangeBeats: readonly number[] = [0]): GrooveGrid {
+  buildGrooveGrid(meter: StyleBlueprint['meter'], _styleId: string, energy: number, harmonicChangeBeats: readonly number[] = [0]): GrooveGrid {
     const beats = quarterBeatsPerBar(meter);
     const stepsPerBeat = Number.isInteger(16 / meter.denominator) ? 4 : meter.denominator;
     const stepsPerPulse = stepsPerBeat * 4 / meter.denominator;
@@ -309,7 +314,8 @@ export class GenericGrooveAndHarmonyProvider implements GrooveAndHarmonyProvider
       accent_steps: [...primary, ...secondary].sort((a, b) => a - b),
       primary_accents: primary, secondary_accents: secondary,
       harmonic_change_beats: [...new Set([0, ...harmonicChangeBeats])].sort((a, b) => a - b), phrase_breath_bars: energy < 0.75 ? [3] : [],
-      swing_ratio: styleId === 'jazz_swing' && meter.numerator === 4 && meter.denominator === 4 ? JAZZ_SWING_OFFSET : 0,
+      // Style identity does not imply swing. Providers resolve the groove feel explicitly.
+      swing_ratio: 0,
     };
   }
 
@@ -334,7 +340,9 @@ export class GenericGrooveAndHarmonyProvider implements GrooveAndHarmonyProvider
       const local = progression[entryIndex]!.split('|').map((part) => part.trim()).map((symbol) => ({ symbol, chord: parseChordSymbol(symbol) }));
       const span = groove.beats_per_bar / local.length;
       return local.map(({ symbol, chord }, part) => {
-        pitches = this.voiceHarmonyChord(chord, low, pitches, previousChord);
+        const voicedChord = groove.prioritize_extensions && chord.intervals.length > 4 && chord.intervals.includes(7)
+          ? { ...chord, intervals: chord.intervals.filter((interval) => interval !== 7) } : chord;
+        pitches = this.voiceHarmonyChord(voicedChord, low, pitches, previousChord);
         previousChord = chord;
         bassPitch = nearestOctave(chord.bassPc ?? chord.rootPc, BASS_LOW, BASS_HIGH, bassPitch)!;
         return {

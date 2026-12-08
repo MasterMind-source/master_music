@@ -76,6 +76,8 @@ export const WORKBENCH_COMMANDS = {
   imitate: "/imitate <last|audio_id|path> [provider=auto] | save [allow-low-confidence] | matches | use <pack_id> | generate 参考曲一体化预览与制作",
   transcribe: "/transcribe providers | <last|audio_id|path> [provider=auto|deterministic_draft|basic_pitch_onnx|demucs_basic_pitch] [out=<file.mid>]",
   tasks: "列出工作台任务及续作命令",
+  restyle: "/restyle <style_id> <JSON> 原位重编曲，JSON 提供 source_skeleton 和 skeleton_confirmed=true",
+  fuse: "/fuse <JSON> 原位融合，JSON 提供 style_recipe、source_skeleton 和 skeleton_confirmed=true",
 } as const;
 
 export class WorkbenchCommands {
@@ -664,6 +666,39 @@ export class WorkbenchCommands {
       if (command === "learn-audio" || command === "transcribe") await this.learnOrTranscribe(command, args, notify);
       if (command === "imitate") await this.imitate(args, notify);
       if (command === "read") await this.read(args, notify);
+      if (command === "restyle" || command === "fuse") {
+        const match = command === "restyle" ? /^(\S+)\s+([\s\S]+)$/u.exec(args.trim()) : undefined;
+        if (command === "restyle" && !match) throw new Error(WORKBENCH_COMMANDS.restyle);
+        const input = JSON.parse(match?.[2] ?? args) as Record<string, unknown>;
+        if (!input || input.skeleton_confirmed !== true || !input.source_skeleton) {
+          throw new Error("请提供已确认的 source_skeleton 和 skeleton_confirmed=true");
+        }
+        let recipe = input.style_recipe;
+        if (match) {
+          const styleId = match[1];
+          const sources: Record<string, string> = { jazz_swing: "jazz_combo_modular", lofi_jazz: "jazz_combo_modular",
+            acoustic_folk: "acoustic_folk_idiom", cinematic: "cinematic_orchestral", light_orchestral: "cinematic_orchestral",
+            electronic: "modern_groove_rnb" };
+          const source = Object.hasOwn(sources, styleId) ? sources[styleId] : "pop_ballad_band";
+          recipe = {
+            form_layer: { form_id: input.form_id ?? "compact_6part" },
+            harmony_layer: { style_id: styleId, reharmonize_mode: input.reharmonize_mode ?? "keep" },
+            arrangement_layers: { drums_groove: source, bass: source, harmony_comping: source, strings_pad: source, lead_phrasing: "inherit" },
+            instrument_layer: input.pack_id === undefined ? {} : { pack_id: input.pack_id },
+            mix_layer: { preset: input.mix_preset ?? "v32_glued" },
+          };
+        }
+        if (!recipe) throw new Error(WORKBENCH_COMMANDS.fuse);
+        const result = await this.call("music_arrange", {
+          action: "rearrange_with_style", style_recipe: recipe, source_skeleton: input.source_skeleton,
+          skeleton_confirmed: true, ...(input.allow_lead_swing === true ? { allow_lead_swing: true } : {}),
+          expected_revision: this.options.memory.snapshot().revision,
+        });
+        if (result.status !== "succeeded") throw new Error(result.error_code ?? result.summary);
+        const body = result.result as { checkpoint_id?: string; lead_swing_adapted?: boolean };
+        notify("原位重编曲完成。" + (body.lead_swing_adapted ? "已调整主旋律 swing。" : "") +
+          " 回滚命令 /checkpoint restore " + body.checkpoint_id + (body.lead_swing_adapted ? "" : " --rearrangement"));
+      }
       if (command === "play") await this.play(args, notify);
       if (command === "stop") {
         await this.stopLocal();

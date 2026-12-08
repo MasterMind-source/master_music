@@ -161,10 +161,12 @@ export class StdioMcpClient {
       safeArgs.path = args.path;
     }
     // An AMT request must allow the provider deadline plus process cleanup; AbortSignal cancels early.
-    const audioDeadline = audioRpcDeadlineMs(name, args, this.options.defaultDeadlineMs ?? 30_000,
+    const deadline = audioRpcDeadlineMs(name, args, this.options.defaultDeadlineMs ?? 30_000,
       deadlineMs, (this.options.env ?? process.env).HME_AMT_TIMEOUT_MS);
+    const rearrangement = (name === "music_arrange" && args.action === "rearrange_with_style") ||
+      (name === "music_project" && args.action === "checkpoint_restore" && args.rearrangement_only === true);
     const result = await this.request("tools/call", { name, arguments: safeArgs }, signal,
-      audioDeadline,
+      rearrangement ? Math.max(deadline, 120_000) : deadline,
       !!projectIndependentOperation(name, args));
     let payload = result?.structuredContent;
     const text = result?.content?.find((item: any) => item?.type === "text")?.text;

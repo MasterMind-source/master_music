@@ -65,7 +65,7 @@ export function syncMusicMemoryFromResult(
   if (projectIndependentOperation(tool, params) || ["audio_reading", "audio_transcription_providers", "audio_transcription", "audio_style_learning", "audio_form_learning"].includes(String(body.report_kind))) return false;
   const before = musicMemory.snapshot();
   const action = String(params.action ?? "");
-  if (tool === "music_style" && action === "seam_list") return false;
+  if (tool === "music_style" && (action === "seam_list" || action === "blueprint" && params.style_recipe !== undefined)) return false;
   const arrangerStage = tool === "music_arrange" && action === "apply_arranger_stage" && isDelegatableArrangerStage(params.stage)
     ? params.stage : undefined;
   if (arrangerStage === "glue" && needsRecovery(body)) {
@@ -82,6 +82,12 @@ export function syncMusicMemoryFromResult(
   if (!musicMemory.bindSession(sessionId, tool === "music_batch" ? undefined : currentRevision, lifecycleSwitch && succeeded)) return false;
   if (succeeded && (lifecycleSwitch || (tool === "music_project" && action === "close") || tool === "music_close_project")) {
     musicMemory.clearArrangementSpec();
+  }
+  if (tool === "music_arrange" && action === "rearrange_with_style") {
+    if (succeeded) musicMemory.invalidateCalibrationEvidence();
+    if (succeeded) musicMemory.invalidateAnchorGate();
+    if (succeeded && typeof body.checkpoint_id === "string") musicMemory.recordCheckpoint(body.checkpoint_id);
+    return before.hash !== musicMemory.snapshot().hash;
   }
   if (tool === "music_batch") {
     const requested = normalizeBatchSteps(params.steps);

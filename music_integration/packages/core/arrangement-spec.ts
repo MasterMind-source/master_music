@@ -11,7 +11,9 @@ import type { Note } from './contracts.js';
 import type { StyleBlueprint } from './style-engine.js';
 import { quarterBeatsPerBar } from './arranger-pattern-spec.js';
 import { leadRests, trimBedCollisions } from './arranger-phrasing.js';
-import { registerBuiltinIdiomSeams, resolveArrangementPreset } from './idiom-realizers.js';
+import { listArrangementPresets, registerBuiltinIdiomSeams, resolveArrangementPreset } from './idiom-realizers.js';
+import type { StyleRecipe } from './style-recipe.js';
+import { resolveRecipeSection, styleRecipeSchema, validateStyleRecipe } from './style-recipe.js';
 
 registerBuiltinIdiomSeams();
 
@@ -26,6 +28,7 @@ export const grooveGridSchema = z.object({
   steps_per_bar: z.number().int().positive(),
   accent_steps: z.array(bar),
   swing_ratio: z.number().finite(),
+  prioritize_extensions: z.boolean().optional(),
   feel: z.enum(['jazz_swing', 'modern_groove']).optional(),
   primary_accents: z.array(bar).min(1),
   secondary_accents: z.array(bar),
@@ -75,6 +78,7 @@ export const arrangementSpecSchema = z.object({
   soundbox_budget: z.record(id, soundboxRoleBalanceSchema.extend({ pitch_corridor: pitchCorridor })),
   section_plans: z.array(sectionPlanSchema).min(1),
   motif_seed: z.record(jsonValue).optional(),
+  style_recipe: styleRecipeSchema.optional(),
 }).strict().superRefine((spec, ctx) => {
   const issue = (path: Array<string | number>, message: string) => ctx.addIssue({ code: 'custom', path, message });
   if (spec.soundbox_budget.lead && spec.soundbox_budget.lead.target_relative_rms_db !== 0) {
@@ -132,6 +136,7 @@ export function validateArrangementSpec(spec: unknown): ArrangementSpec {
 }
 
 export interface CompileOptions {
+  style_recipe?: StyleRecipe;
   arrangement_preset?: string;
   taste_profile?: string | TasteProfile;
   policy_id?: string;
@@ -151,20 +156,46 @@ function supportsMeter(
     numerator === meter.numerator && denominator === meter.denominator);
 }
 
+export function resolveRecipeGrooveProvider(recipe: StyleRecipe, sectionId?: string, meter?: StyleBlueprint['meter']): GrooveAndHarmonyProvider {
+  const selected = sectionId ? resolveRecipeSection(recipe, sectionId).arrangement_layers.drums_groove
+    : recipe.arrangement_layers.drums_groove;
+  const preset = listArrangementPresets().find(({ preset_id }) => preset_id === selected);
+  const provider = grooveProviders.get(preset?.provider_id ?? selected);
+  return !meter || supportsMeter(provider, meter) ? provider : grooveProviders.get();
+}
+
 export function compileArrangementSpec(blueprint: StyleBlueprint, opts: CompileOptions = {}): ArrangementSpec {
-  const preset = opts.arrangement_preset === undefined ? undefined : resolveArrangementPreset(opts.arrangement_preset);
+  const recipe = opts.style_recipe === undefined ? undefined : validateStyleRecipe(opts.style_recipe);
+  const selectedPreset = opts.arrangement_preset ?? listArrangementPresets().find((preset) =>
+    preset.preset_id === recipe?.arrangement_layers.drums_groove)?.preset_id;
+  const preset = selectedPreset === undefined ? undefined : resolveArrangementPreset(selectedPreset);
   const taste = resolveTasteProfile(opts.taste_profile ?? preset?.default_taste_profile_id);
   const policy = resolveSoundboxBalancePolicy(opts.balance_policy ?? opts.policy_id ?? preset?.default_policy_id);
   const presetProvider = grooveProviders.get(preset?.provider_id);
-  const provider = typeof opts.groove_provider === 'object' ? opts.groove_provider
-    : opts.groove_provider !== undefined ? grooveProviders.get(opts.groove_provider)
-      : supportsMeter(presetProvider, blueprint.meter) ? presetProvider : grooveProviders.get();
+  const recipePreset = (id: string) => listArrangementPresets().find((preset) => preset.preset_id === id);
+  const provider = recipe ? resolveRecipeGrooveProvider(recipe, undefined, blueprint.meter)
+    : typeof opts.groove_provider === 'object' ? opts.groove_provider
+      : opts.groove_provider !== undefined ? grooveProviders.get(opts.groove_provider)
+        : supportsMeter(presetProvider, blueprint.meter) ? presetProvider : grooveProviders.get();
   const changesFor = (section: StyleBlueprint['sections'][number]) => [...new Set([0, ...section.harmony_progression.flatMap((entry) => {
     const parts = entry.split('|').length;
     return Array.from({ length: parts }, (_, part) => part * quarterBeatsPerBar(blueprint.meter) / parts);
   })])].sort((a, b) => a - b);
-  const grid = (energy: number, section?: StyleBlueprint['sections'][number]) =>
-    provider.buildGrooveGrid(blueprint.meter, blueprint.style_id, energy, section ? changesFor(section) : [0]);
+  const grid = (energy: number, section?: StyleBlueprint['sections'][number]) => {
+    const selected = section && recipe
+      ? resolveRecipeGrooveProvider(recipe, section.id ?? section.name, blueprint.meter) : provider;
+    const groove = selected.buildGrooveGrid(blueprint.meter, blueprint.style_id, energy, section ? changesFor(section) : [0]);
+    return recipe ? { ...groove, prioritize_extensions: true } : groove;
+  };
+  const recipeRealizers = (layers: StyleRecipe['arrangement_layers']) => {
+    const source = (id: string, role: string) => recipePreset(id)?.realizer_ids[role] ?? id;
+    return budgetedRealizers({
+      drums: recipePreset(layers.drums_groove)?.realizer_ids.drums ??
+        (layers.drums_groove === 'generic_default' ? 'generic_default' : 'multi_bar_drums_realizer'),
+      bass: source(layers.bass, 'bass'), harmony: source(layers.harmony_comping, 'harmony'),
+      strings: source(layers.strings_pad, 'strings'),
+    });
+  };
   const soundbox = Object.fromEntries(Object.entries(blueprint.role_profiles).map(([role, profile]) => [
     role, { ...soundboxRoleBalance(policy, role), pitch_corridor: profile.pitch_range },
   ]));
@@ -176,6 +207,7 @@ export function compileArrangementSpec(blueprint: StyleBlueprint, opts: CompileO
       .map((role) => [role, defaultRealizer.realizer_id])),
     ...budgetedRealizers(preset?.realizer_ids),
     ...opts.realizer_ids,
+    ...(recipe ? recipeRealizers(recipe.arrangement_layers) : {}),
   };
   for (const [role, realizerId] of Object.entries(realizerIds)) {
     if (!instrumentRealizers.get(realizerId).supported_roles.includes(role)) {
@@ -193,6 +225,13 @@ export function compileArrangementSpec(blueprint: StyleBlueprint, opts: CompileO
     ...Object.fromEntries(Object.entries(opts.section_realizer_overrides ?? {}).map(([sectionId, overrides]) =>
       [sectionId, { ...presetOverrides[sectionId], ...overrides }])),
   };
+  for (const sectionId of Object.keys(recipe?.section_overrides ?? {})) {
+    if (!blueprint.sections.some((section) => (section.id ?? section.name) === sectionId)) {
+      throw new IntegrationError('invalid_input', 'unknown_style_recipe_section');
+    }
+    sectionOverrides[sectionId] = { ...sectionOverrides[sectionId],
+      ...recipeRealizers(resolveRecipeSection(recipe!, sectionId).arrangement_layers) };
+  }
   const songEnergy = blueprint.sections.reduce((sum, section) =>
     sum + section.energy_target * (section.end_bar - section.start_bar), 0) / blueprint.total_bars;
   return validateArrangementSpec({
@@ -234,6 +273,7 @@ export function compileArrangementSpec(blueprint: StyleBlueprint, opts: CompileO
       };
     }),
     ...(opts.motif_seed === undefined ? {} : { motif_seed: opts.motif_seed }),
+    ...(recipe ? { style_recipe: recipe } : {}),
     ...(opts.section_realizer_overrides === undefined && !Object.keys(sectionOverrides).length
       ? {} : { section_realizer_overrides: sectionOverrides }),
   });
@@ -281,7 +321,7 @@ export function renderGenericSeamSection(
       range.end <= range.start || range.end > blueprint.total_bars * beats) {
     throw new IntegrationError('invalid_input', 'arrangement_range_outside_blueprint');
   }
-  const provider = grooveProviders.get(spec.groove_provider_id);
+  const provider = grooveProviders.get(spec.style_recipe ? undefined : spec.groove_provider_id);
   const sectionIds: string[] = [];
   const recipes = new Map<string, ArrangementRecipe['tracks'][number]>();
   const sourceSections = new Map(blueprint.sections.map((section) => [section.id ?? section.name, section]));

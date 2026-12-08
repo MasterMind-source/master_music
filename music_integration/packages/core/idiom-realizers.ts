@@ -1,3 +1,4 @@
+import { swingGridBeat } from './arrangement-seam-core.js';
 import {
   GenericGrooveAndHarmonyProvider, grooveProviders, instrumentRealizers, nearestOctave, voiceChord,
 } from './arrangement-seam-core.js';
@@ -139,9 +140,6 @@ function patternOnsets(plan: IdiomPlan, groove: GrooveGrid, steps: readonly numb
     .filter((beat) => beat > plan.start_beat && beat < plan.end_beat)];
 }
 
-function swingBeat(beat: number, groove: GrooveGrid): number {
-  return beat % 1 === 0.5 ? beat + groove.swing_ratio : beat;
-}
 
 const GUITAR_TUNING = [40, 45, 50, 55, 59, 64] as const;
 type GuitarFret = { string: number; fret: number; pitch: number };
@@ -289,7 +287,7 @@ export const popPianoCompRealizer: InstrumentIdiomRealizer = {
         const fill = top - 12 >= Math.max(low, 64) ? [top - 12, top] : [top];
         for (const gap of windows) {
           const pick = groove.feel === 'modern_groove' ? hits[1] : groove.feel === 'jazz_swing' ? hits.at(-1) : undefined;
-          const swungPick = pick === undefined ? undefined : swingBeat(pick, groove);
+          const swungPick = pick === undefined ? undefined : swingGridBeat(pick, groove);
           const beat = swungPick !== undefined && swungPick >= Math.max(gap.start, start) && swungPick + 0.12 < Math.min(gap.end, end)
             ? swungPick : Math.max(gap.start + 0.1, start);
           const release = Math.min(end, gap.end, beat + 0.36);
@@ -299,8 +297,8 @@ export const popPianoCompRealizer: InstrumentIdiomRealizer = {
       } else {
         const [left, ...right] = pitches;
         for (const [index, beat] of hits.entries()) {
-          const onset = swingBeat(beat, groove);
-          const next = swingBeat(hits[index + 1] ?? end, groove);
+          const onset = swingGridBeat(beat, groove);
+          const next = swingGridBeat(hits[index + 1] ?? end, groove);
           if (!index || groove.feel !== 'modern_groove') add([left!], onset, onset + 0.75 * (next - onset), velocity - 6);
           add(right, onset + (right.length && next - onset >= 0.1 ? 0.016 : 0),
             onset + (groove.feel === 'modern_groove' ? 0.48 : 0.78) * (next - onset), velocity);
@@ -499,12 +497,12 @@ export const multiBarDrumsRealizer: InstrumentIdiomRealizer = {
       }
       for (let eighth = 0; eighth < beats * 2; eighth += 1) {
         if (repeated && turnaround && eighth === beats * 2 - 1 && low <= 46 && high >= 46) {
-          add(46, swingBeat(eighth / 2, groove), strength - 13);
+          add(46, swingGridBeat(eighth / 2, groove), strength - 13);
           continue;
         }
         if (eighth % 2 && eighth === 2 * position + 1) continue;
         const pitch = jazz ? 51 : position % 2 && eighth === beats * 2 - 1 ? 46 : 42;
-        add(pitch, swingBeat(eighth / 2, groove), strength - (eighth % 2 ? 21 : 14));
+        add(pitch, swingGridBeat(eighth / 2, groove), strength - (eighth % 2 ? 21 : 14));
       }
       add(38, backbeats[0]! - 0.375 + position * 0.0625, 28 + position * 3, layback);
       if (repeated && turnaround) add(38, beats - 0.375, 34, layback);

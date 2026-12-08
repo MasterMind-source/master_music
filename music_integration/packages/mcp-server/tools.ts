@@ -35,10 +35,12 @@ import {
   listAvailableSeams, resolveSoundboxBalancePolicy, soundboxBalancePolicySchema, soundboxRoleBalance, tasteProfileSchema,
 } from '../core/arrangement-seams.js';
 import {
-  ArrangementSpec, compileArrangementSpec, compileGenericSeamArranger, GENERIC_SEAM_ARRANGER_ID, resolveSectionRealizer,
+  ArrangementSpec, compileArrangementSpec, compileGenericSeamArranger, GENERIC_SEAM_ARRANGER_ID, renderGenericSeamSection, resolveSectionRealizer,
 } from '../core/arrangement-spec.js';
 import { registerBuiltinIdiomSeams } from '../core/idiom-realizers.js';
 import { buildSoundboxMixPlan } from '../core/soundbox-mix.js';
+import { recipeSkeletonSchema, styleRecipeSchema, resolveRecipeSection, type StyleRecipe } from '../core/style-recipe.js';
+import { swingGridBeat } from '../core/arrangement-seam-core.js';
 import { ParsedMidi, parseMidiBuffer } from '../core/midi-io.js';
 import {
   STYLE_SOURCES,
@@ -52,6 +54,7 @@ import {
 import {
   FormLibrary,
   FormProfile,
+  resolveHarmonySlot,
   learnFormFromMidiBuffers,
   learnFormFromParsedMidis,
 } from '../core/form-engine.js';
@@ -66,12 +69,13 @@ import {
   humanizeNotes,
   mergeTransitionNotes,
   OverhangPolicy,
+  parseChordSymbol,
   TransitionPrimitiveKind,
   transposeNotes,
 } from '../core/music-transforms.js';
-import { CheckpointStore } from '../core/checkpoints.js';
-import { ArrangementRecipe, ArrangerDescriptor, ArrangerRegistry } from '../core/arranger-engine.js';
-import { ACCOMPANIMENT_ROLES, ARRANGER_TRACK_ROLES, arrangerMeterSchema, matchesArrangerFilter, supportsMeter } from '../core/arranger-pattern-spec.js';
+import { CheckpointStore, type RearrangementCheckpoint } from '../core/checkpoints.js';
+import { ArrangementRecipe, ArrangerDescriptor, ArrangerRegistry, rearrangeSectionHarmony, sustainedMelody } from '../core/arranger-engine.js';
+import { ACCOMPANIMENT_ROLES, ARRANGER_TRACK_ROLES, arrangerMeterSchema, matchesArrangerFilter, quarterBeatsPerBar, supportsMeter } from '../core/arranger-pattern-spec.js';
 import { extractArrangerPatternFromMidi, extractArrangerPatternFromParsedMidis } from '../core/arranger-learner.js';
 
 const id = z.string().min(1);
@@ -133,7 +137,7 @@ function audioOperation(tool: string, input?: { action?: string; mode?: string }
   return undefined;
 }
 
-function rejectBatchAudio(steps: unknown[]): void {
+function rejectStandaloneBatchOperations(steps: unknown[]): void {
   const stack = [...steps];
   while (stack.length) {
     const step = stack.pop();
@@ -143,7 +147,9 @@ function rejectBatchAudio(steps: unknown[]): void {
     const args = { ...(raw.arguments ?? raw.args ?? raw.params ?? raw.input),
       ...Object.fromEntries(Object.entries(raw).filter(([, value]) => value !== undefined)) };
     const { steps: nested, action, mode } = args;
-    const blocked = audioOperation(selected, { action, mode }) ?? (selected === 'music_style' && referenceActions.includes(action) ? action : undefined);
+    const blocked = audioOperation(selected, { action, mode }) ??
+      (selected === 'music_style' && referenceActions.includes(action) ||
+        selected === 'music_arrange' && action === 'rearrange_with_style' ? action : undefined);
     if (blocked) throw new IntegrationError('invalid_input', blocked + '_not_supported_in_batch');
     if (selected === 'music_batch' && Array.isArray(nested)) {
       for (const child of nested) stack.push(child);
@@ -266,6 +272,28 @@ function inferRoleFromTrack(t: any): string {
   if (/bass/.test(preset)) return 'bass';
   if (/string|pad/.test(preset)) return 'strings';
   return 'unknown';
+}
+
+const REARRANGE_ROLES = new Set<string>([...ACCOMPANIMENT_ROLES, 'strings']);
+
+type ProjectEffect = { effect_id: string; parameters: Record<string, number> };
+interface RearrangementTrack extends Omit<TrackSummary, 'notes' | 'cc' | 'mix' | 'sound_binding'> {
+  notes: Note[];
+  cc: ControlChange[];
+  mix: { gain_db: number; pan: number; mute: boolean; solo: boolean };
+  sound_binding: SoundBinding | null;
+  effects: ProjectEffect[];
+  automation: Array<{ parameter: string; controller?: number; channel: number; points: unknown[] }>;
+}
+interface RearrangementProject {
+  tracks: RearrangementTrack[];
+  timeline: { bpm: number; numerator: number; denominator: number; meter_map?: unknown[] };
+  master: { effects: ProjectEffect[] } & Record<string, unknown>;
+}
+
+function replaceMixEffects(effects: ProjectEffect[], replacements: Record<string, Record<string, number> | undefined>) {
+  return [...effects.filter(({ effect_id }) => !Object.hasOwn(replacements, effect_id)),
+    ...Object.entries(replacements).flatMap(([effect_id, parameters]) => parameters ? [{ effect_id, parameters }] : [])];
 }
 
 function transitionAllowsRole(kind: TransitionPrimitiveKind, role: ReturnType<typeof inferRoleFromTrack>, explicit: boolean): boolean {
@@ -718,6 +746,36 @@ export class MusicService {
         const sid = this.sid(input);
         if (!input.checkpoint_id) throw new IntegrationError('invalid_input', 'checkpoint_id_required');
         const ckpt = await this.checkpoints.get(this.adapter.getSessionId() ?? sid, input.checkpoint_id);
+        if (ckpt.rearrangement) {
+          const snapshot = ckpt.rearrangement;
+          if (input.rearrangement_only && snapshot.lead_changed) {
+            throw new IntegrationError('precondition', 'checkpoint_contains_lead_edits');
+          }
+          const { project: current } = await this.adapter.call('project_dump') as { project: RearrangementProject };
+          if (requestSignature(current.timeline) !== requestSignature(snapshot.timeline) ||
+              snapshot.tracks.some(({ track_id }) => !current.tracks.some((track) => track.track_id === track_id && track.kind === 'midi'))) {
+            throw new IntegrationError('conflict', 'rearrange_checkpoint_project_changed');
+          }
+          await this.adapter.call('project_apply', { mode: 'merge', project: { tracks: snapshot.tracks, master: snapshot.master } });
+          const session = this.adapter.getSessionId() ?? sid;
+          try {
+            await this.checkpoints.setArrangement(session, snapshot.previous_arrangement);
+          } catch (error) {
+            throw new IntegrationError('uncertain', 'rearrange_checkpoint_metadata_restore_failed', false,
+              'inspect_project_and_checkpoint', this.errorResponse(error));
+          }
+          const previous = snapshot.previous_arrangement;
+          this.setupBlueprints.delete(sid);
+          this.lastBlueprint = undefined;
+          if (previous) {
+            this.setupBlueprints.set(sid, { blueprint: previous.blueprint, arrangementSpec: previous.arrangement_spec,
+              revision: this.adapter.getRevision(), useGenericSeams: Boolean(previous.arrangement_spec.style_recipe) });
+            this.adoptBlueprint(previous.blueprint);
+          }
+          return { restored: true, checkpoint_id: ckpt.checkpoint_id, revision: this.adapter.getRevision(),
+            restored_tracks: snapshot.tracks.map(({ track_id }) => track_id) };
+        }
+        if (input.rearrangement_only) throw new IntegrationError('precondition', 'rearrangement_checkpoint_required');
         const current = await this.summary({ include_notes: true });
         let timelineRestored = false;
         if (ckpt.summary?.timeline) {
@@ -1531,6 +1589,208 @@ export class MusicService {
     });
   }
 
+  private async recipeBlueprint(recipe: StyleRecipe, input: {
+    total_bars?: number; key?: string; bpm?: number; meter?: StyleBlueprint['meter'];
+  }, locked?: StyleBlueprint, melody: readonly Note[] = []) {
+    const form = await this.forms.get(recipe.form_layer.form_id);
+    const profile = await this.styles.get(recipe.harmony_layer.style_id);
+    const target = locked ?? generateStyleBlueprint(profile, { ...input, form });
+    const leadSources = new Map<string, FormProfile>();
+    for (const id of new Set([recipe.arrangement_layers.lead_phrasing, ...Object.values(recipe.section_overrides ?? {})
+      .flatMap((override) => override.arrangement_layers?.lead_phrasing ?? [])])) {
+      if (id !== 'inherit') leadSources.set(id, await this.forms.get(id));
+    }
+    const blueprint = { ...target, style_id: profile.style_id, style_name: profile.name,
+      role_profiles: { ...target.role_profiles, ...profile.role_profiles },
+      sections: target.sections.map((section) => ({ ...section })) };
+    const spec = compileArrangementSpec(blueprint, { style_recipe: recipe });
+    for (const [index, section] of blueprint.sections.entries()) {
+      const resolved = resolveRecipeSection(recipe, section.id ?? section.name);
+      const harmony = resolved.style_id === profile.style_id ? profile : await this.styles.get(resolved.style_id);
+      const slot = form.sections.find((item) => item.id === section.id)?.harmony_slot ?? section.name;
+      const progression = resolveHarmonySlot(harmony.harmony_progressions, slot, section.role)
+        .map((entry) => entry.split('|').map((symbol) => symbol.includes(':') ? symbol : blueprint.key + ':' + symbol).join('|'));
+      if (locked) {
+        section.harmony_progression = rearrangeSectionHarmony(section, spec.section_plans[index]!.groove_grid,
+          resolved.reharmonize_mode, harmony, melody, progression);
+      } else {
+        section.harmony_progression = progression;
+        const phrasing = leadSources.get(resolved.arrangement_layers.lead_phrasing);
+        const phrasingSection = phrasing?.sections.find((item) => item.id === section.id) ??
+          phrasing?.sections.find((item) => item.role === section.role);
+        if (phrasingSection?.melody_directive) section.melody_directive = structuredClone(phrasingSection.melody_directive);
+      }
+    }
+    blueprint.swing_ratio = spec.groove_grid.swing_ratio;
+    return { blueprint, arrangement_spec: compileArrangementSpec(blueprint, { style_recipe: recipe }) };
+  }
+
+  private async rearrangeWithStyle(input: {
+    style_recipe: StyleRecipe; expected_revision?: number; allow_lead_swing?: boolean;
+    source_skeleton: ReturnType<typeof recipeSkeletonSchema.parse>;
+    skeleton_confirmed: true;
+  }, signal?: AbortSignal) {
+    if (this.adapter.getEngineKind() !== 'lite') {
+      throw new IntegrationError('unavailable', 'rearrange_requires_atomic_project_apply');
+    }
+    const before = await this.summary({ include_notes: true });
+    const session = this.adapter.getSessionId() ?? before.session_id;
+    const { project } = await this.adapter.call('project_dump') as { project: RearrangementProject };
+    const { timeline } = project;
+    if ((timeline.meter_map?.length ?? 0) > 1) throw new IntegrationError('precondition', 'rearrange_requires_fixed_meter');
+    const meter = { numerator: timeline.numerator, denominator: timeline.denominator };
+    const beats = quarterBeatsPerBar(meter);
+    const role = (track: RearrangementTrack) => this.roleMaps.get(before.session_id)?.get(track.track_id) ?? inferRoleFromTrack(track);
+    const leads = project.tracks.filter((track) => track.kind === 'midi' && role(track) === 'lead');
+    const targets = project.tracks.filter((track) => track.kind === 'midi' && REARRANGE_ROLES.has(role(track)));
+    if (!leads.length) throw new IntegrationError('precondition', 'rearrange_lead_track_required');
+    if (!targets.length) throw new IntegrationError('precondition', 'rearrange_accompaniment_tracks_missing');
+
+    const previous = await this.checkpoints.arrangement(session);
+    const recipe = input.style_recipe;
+    const { key, sections } = input.source_skeleton;
+    const roles = [...new Set([...targets, ...leads].map(role))];
+    const profile = await this.styles.get(recipe.harmony_layer.style_id);
+    const total = sections.at(-1)!.end_bar;
+    const base = generateStyleBlueprint(profile, { key, bpm: timeline.bpm, meter });
+    const source: StyleBlueprint = { ...base, total_bars: total, anchor_section_id: sections[0]!.section_id,
+      sections: sections.map((section) => ({
+        ...base.sections[0]!, id: section.section_id, name: section.section_id, role: 'custom',
+        melody_directive: undefined, active_roles: roles, energy: 0.65, energy_target: 0.65,
+        start_bar: section.start_bar, end_bar: section.end_bar, harmony_progression: section.chords,
+      })),
+    };
+    const endBeat = source.total_bars * beats;
+    for (const track of targets) {
+      if (track.notes.some((note) => note.start >= endBeat) || track.cc.some((event) => event.beat > endBeat)) {
+        throw new IntegrationError('precondition', 'rearrange_skeleton_does_not_cover_accompaniment');
+      }
+    }
+    const original = source;
+    const leadSpec = compileArrangementSpec(original, { style_recipe: recipe });
+    const leadPlans = leads.map((track) => ({ track, notes: track.notes.map((note) => {
+      if (!input.allow_lead_swing) return note;
+      const section = leadSpec.section_plans.find((plan) => plan.start_bar * beats <= note.start && note.start < plan.end_bar * beats);
+      if (!section) return note;
+      const start = swingGridBeat(note.start, section.groove_grid);
+      return start === note.start || start + note.length > section.end_bar * beats ? note : { ...note, start };
+    }) }));
+    const melody = leadPlans.flatMap(({ track, notes }) => sustainedMelody(notes, track.cc, endBeat));
+    const compiled = await this.recipeBlueprint(recipe, {}, original, melody);
+    const { blueprint, arrangement_spec: spec } = compiled;
+    const { pack_id: packId, role_sound_overrides: overrides } = recipe.instrument_layer;
+    const pack = packId ? (await this.adapter.call('sound_pack_get', { pack_id: packId })).pack : undefined;
+    const hasOverrides = Object.keys(overrides ?? {}).some((item) => REARRANGE_ROLES.has(item));
+    const catalog = pack || hasOverrides ? (await this.adapter.call('sound_catalog')).resources as Array<{
+      sound_id: string; availability: string; presets?: Array<{ preset_id: string; midi_channel?: number }>;
+    }> : [];
+    const plans = targets.map((track) => {
+      const trackRole = role(track) as keyof NonNullable<StyleRecipe['instrument_layer']['role_sound_overrides']>;
+      const override = overrides?.[trackRole];
+      const entry = pack?.roles?.[trackRole];
+      if (pack && !entry && !override) throw new IntegrationError('invalid_input', 'pack_role_missing');
+      let binding: Pick<SoundBinding, 'sound_id' | 'preset_id' | 'midi_channel'> | undefined;
+      const channel = track.sound_binding?.midi_channel ?? (trackRole === 'drums' ? 9 : 0);
+      if (override) {
+        const { sound_id, preset_id } = typeof override === 'string' ? { sound_id: override, preset_id: undefined } : override;
+        const resource = catalog.find((item) => item.sound_id === sound_id && item.availability === 'available');
+        const preset = resource?.presets?.find((item) => (preset_id === undefined || item.preset_id === preset_id) &&
+          (item.midi_channel === undefined || (item.midi_channel === 9) === (trackRole === 'drums')));
+        if (!resource || !preset) throw new IntegrationError('invalid_input', 'rearrange_sound_override_unavailable');
+        binding = { sound_id, preset_id: preset.preset_id, midi_channel: preset.midi_channel ?? channel };
+      } else if (entry) {
+        binding = catalog.some((item) => item.sound_id === entry.sound_id && item.availability === 'available')
+          ? entry : entry.fallback ?? entry;
+      }
+      return { track, track_id: track.track_id, role: trackRole, channel: binding?.midi_channel ?? channel, binding };
+    });
+    const generated = renderGenericSeamSection(spec, blueprint, plans, { start: 0, end: endBeat }, { leadNotes: melody });
+    const mix = buildSoundboxMixPlan(spec, plans, blueprint);
+    const tracks = plans.map(({ track, track_id, channel, binding }) => {
+      const events = generated.tracks.find((item) => item.track_id === track_id);
+      const trackMix = mix.tracks.find((item) => item.track_id === track_id)!;
+      const sectionPan = trackMix.section_pan;
+      const automation = track.automation.filter((item) => item.parameter !== 'pan' && item.parameter !== 'gain_db')
+        .map((item) => item.parameter === 'cc' && binding ? { ...item, channel } : item);
+      return {
+        track_id, notes: events?.notes ?? [], cc: events?.cc ?? [],
+        ...(binding ? { sound_binding: binding } : {}),
+        mix: { pan: trackMix.pan },
+        effects: replaceMixEffects(track.effects, { eq: trackMix.eq, reverb: trackMix.reverb ? { ...trackMix.reverb } : undefined }),
+        automation: [...automation, { parameter: 'gain_db', points: trackMix.gain_automation.map((section) => ({
+          beat: section.start_bar * beats, value: Math.max(-120, Math.min(6, track.mix.gain_db + section.gain_db)), curve: 'step',
+        })) }, ...(sectionPan ? [{ parameter: 'pan', points: sectionPan.map((section) => ({
+          beat: section.start_bar * beats, value: section.pan, curve: 'step',
+        })) }] : [])],
+      };
+    });
+    const adapted = leadPlans.filter(({ track, notes }) => notes.some((note, index) => note !== track.notes[index]));
+    const master = { effects: replaceMixEffects(project.master.effects, {
+      compressor: mix.master_compressor, limiter: mix.master_limiter,
+    }) };
+    const priorArrangement = previous ?? { blueprint: original, arrangement_spec: compileArrangementSpec(original) };
+    const snapshot: RearrangementCheckpoint = {
+      tracks: [...targets, ...adapted.map(({ track }) => track)].map(({ audio_regions: _audio, ...track }: RearrangementTrack & { audio_regions?: unknown }) => ({ ...track })),
+      master: project.master, timeline, lead_changed: adapted.length > 0,
+      previous_arrangement: priorArrangement,
+    };
+    if (signal?.aborted) throw new IntegrationError('execution_failed', 'rearrange_cancelled');
+    const checkpoint = await this.checkpoints.save(session, { ...before, session_id: session }, {
+      label: 'rearrange_with_style:' + recipe.harmony_layer.style_id, rearrangement: snapshot,
+    });
+    if (signal?.aborted) throw new IntegrationError('execution_failed', 'rearrange_cancelled');
+    const updates = [...tracks, ...adapted.map(({ track, notes }) => ({ track_id: track.track_id, notes }))];
+    let applied = false;
+    try {
+      await this.adapter.call('project_apply', { mode: 'merge', project: { tracks: updates, master } }, input.expected_revision, undefined, 60_000);
+      applied = true;
+      const { project: after } = await this.adapter.call('project_dump') as { project: RearrangementProject };
+      const expected = project.tracks.filter((track) => !targets.includes(track)).map((track) => ({
+        ...track, ...(adapted.find((item) => item.track === track)?.notes ? { notes: adapted.find((item) => item.track === track)!.notes } : {}),
+      }));
+      const protectedIds = new Set(expected.map(({ track_id }) => track_id));
+      if (requestSignature(after.tracks.filter(({ track_id }) => protectedIds.has(track_id))) !== requestSignature(expected) ||
+          requestSignature(after.timeline) !== requestSignature(timeline) ||
+          requestSignature(after.tracks.map(({ track_id }) => track_id)) !== requestSignature(project.tracks.map(({ track_id }) => track_id))) {
+        throw new IntegrationError('uncertain', 'rearrange_protected_readback_mismatch');
+      }
+      for (const plan of plans) {
+        const update = tracks.find(({ track_id }) => track_id === plan.track_id)!;
+        if (!arrangerWriteMatches(after.tracks.find(({ track_id }) => track_id === plan.track_id), {
+          channel: plan.channel, expectedNotes: update.notes, expectedCc: update.cc,
+        })) throw new IntegrationError('uncertain', 'rearrange_accompaniment_readback_mismatch');
+      }
+      await this.checkpoints.setArrangement(session, compiled);
+    } catch (error) {
+      let restored = false;
+      try {
+        const { project: current } = await this.adapter.call('project_dump');
+        restored = requestSignature(current) === requestSignature(project);
+        if (!restored && applied && this.adapter.getSessionId() === session) {
+          await this.adapter.call('project_apply', { mode: 'merge', project: { tracks: snapshot.tracks, master: snapshot.master } });
+          restored = requestSignature((await this.adapter.call('project_dump')).project) === requestSignature(project);
+        }
+      } catch {
+        // No further writes are safe without a verified baseline.
+      }
+      const uncertain = error instanceof IntegrationError && error.category === 'uncertain' && !restored;
+      if (restored && !applied && !uncertain) throw error;
+      throw new IntegrationError(restored && !uncertain ? 'partial_failure' : 'uncertain', 'rearrange_write_failed', false,
+        'inspect_project_and_checkpoint', { checkpoint_id: checkpoint.checkpoint_id,
+          rollback_status: restored && !uncertain ? 'rolled_back' : 'uncertain', cause: this.errorResponse(error) });
+    }
+    this.setupBlueprints.set(before.session_id, { blueprint, arrangementSpec: spec, revision: this.adapter.getRevision(), useGenericSeams: true });
+    this.adoptBlueprint(blueprint);
+    return this.sandbox.sanitize({
+      checkpoint_id: checkpoint.checkpoint_id, tracks_updated: tracks.map(({ track_id }) => track_id),
+      harmony_mode: recipe.harmony_layer.reharmonize_mode ?? 'keep', mix_preset: recipe.mix_layer.preset,
+      lead_preserved: adapted.length === 0, lead_swing_adapted: adapted.length > 0,
+      arrangement_spec: spec, harmony_by_section: blueprint.sections.map(({ id, name, harmony_progression }) => ({
+        section_id: id ?? name, chords: harmony_progression,
+      })), revision: this.adapter.getRevision(),
+    });
+  }
+
   private async handleStyleTool(input: any, signal?: AbortSignal): Promise<any> {
     switch (input.action) {
       case 'list_reference_bundles':
@@ -1691,6 +1951,9 @@ export class MusicService {
         return this.sandbox.sanitize({ ...learned, saved });
       }
       case 'blueprint': {
+        if (input.style_recipe) return this.sandbox.sanitize(await this.recipeBlueprint(input.style_recipe, {
+          total_bars: input.total_bars, key: input.key, bpm: input.bpm, meter: input.meter,
+        }));
         const result = await this.compileBlueprint(input);
         this.adoptBlueprint(result.blueprint);
         return this.sandbox.sanitize(result);
@@ -1808,7 +2071,7 @@ export class MusicService {
     }
   }
 
-  private async handleArrangeTool(input: any): Promise<any> {
+  private async handleArrangeTool(input: any, signal?: AbortSignal): Promise<any> {
     switch (input.action) {
       case 'create_track':
         return await this.dispatch('music_create_track', input);
@@ -2143,6 +2406,8 @@ export class MusicService {
       }
       case 'apply_arranger_stage':
         return this.applyArrangerStage(input);
+      case 'rearrange_with_style':
+        return this.rearrangeWithStyle(input, signal);
       case 'apply_transition': {
         if (typeof input.boundary_bar !== 'number' || !Number.isFinite(input.boundary_bar) || input.boundary_bar < 0) {
           throw new IntegrationError('invalid_input', 'boundary_bar_required', false, 'provide_non_negative_boundary_bar');
@@ -2739,7 +3004,7 @@ export class MusicService {
   private async execute(name: string, input: any, signal?: AbortSignal): Promise<any> {
     try {
       const parsed = parseToolInput(name, input);
-      if (name === 'music_batch') rejectBatchAudio(parsed.steps);
+      if (name === 'music_batch') rejectStandaloneBatchOperations(parsed.steps);
       if (name === 'music_style' && referenceActions.includes(parsed.action)) return await this.handleStyleTool(parsed, signal);
       const currentSession = this.currentSessionId();
       const lifecycle = lifecycleAction(name, parsed.action);
@@ -2952,7 +3217,7 @@ export class MusicService {
       case 'music_style':
         return await this.handleStyleTool(input);
       case 'music_arrange':
-        return await this.handleArrangeTool(input);
+        return await this.handleArrangeTool(input, signal);
       case 'music_revise':
         return await this.handleSemanticRevise(input);
       case 'music_mix':
@@ -3452,6 +3717,7 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
     numerator: z.number().int().optional(),
     denominator: z.number().int().optional(),
     checkpoint_id: z.string().optional(),
+    rearrangement_only: z.boolean().optional(),
     label: z.string().optional(),
     track_id: id.optional(),
     source_track_id: id.optional(),
@@ -3528,6 +3794,7 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
       ...audioLearningActions,
       'save_reference_bundle', 'list_reference_bundles', 'get_reference_bundle', 'invalidate_reference_bundles', 'suggest_reference_packs',
     ]),
+    style_recipe: styleRecipeSchema.optional(),
     bundle_id: z.string().optional(),
     preview_id: z.string().regex(/^[a-f0-9]{64}$/).optional(),
     calibration: referenceCalibrationSchema.optional(),
@@ -3584,6 +3851,7 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
       'setup_from_blueprint',
       'copy_section',
       'apply_arranger_stage',
+      'rearrange_with_style',
       'apply_transition',
     ]),
     kind: z
@@ -3626,6 +3894,10 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
     roles: z.array(z.string()).optional(),
     apply_soundbox_mix: z.boolean().optional(),
     soundbox_mix_profile: z.enum(['v31_basic', 'v32_glued']).optional(),
+    style_recipe: styleRecipeSchema.optional(),
+    source_skeleton: recipeSkeletonSchema.optional(),
+    skeleton_confirmed: z.literal(true).optional(),
+    allow_lead_swing: z.boolean().optional(),
     src_start_bar: z.number().min(0).optional(),
     src_end_bar: z.number().positive().optional(),
     dst_start_bar: z.number().min(0).optional(),
@@ -3789,6 +4061,7 @@ const requiredActionFields: Record<string, Record<string, string[]>> = {
     copy_section: ['src_start_bar', 'src_end_bar', 'dst_start_bar'],
     apply_transition: ['kind', 'boundary_bar'],
     apply_arranger_stage: ['arranger_id', 'stage', 'expected_revision', 'operation_id'],
+    rearrange_with_style: ['style_recipe', 'source_skeleton', 'skeleton_confirmed'],
   },
   music_style: { arranger_get: ['arranger_id'], arranger_delete: ['arranger_id'], get_reference_bundle: ['bundle_id'],
     save_reference_bundle: ['preview_id'], invalidate_reference_bundles: ['source_sha256', 'analyzed_range_seconds', 'overrides'] },
@@ -3842,6 +4115,18 @@ export function parseToolInput(name: string, input: unknown): any {
     if (unsupported) throw new IntegrationError('invalid_input', 'invalid_audio_operation_field', false, undefined, { field: unsupported });
     if (args.save_as !== undefined && !args.save_as.trim()) {
       throw new IntegrationError('invalid_input', 'invalid_audio_learning_save_as');
+    }
+  }
+  if (name === 'music_arrange' && action === 'rearrange_with_style') {
+    const allowed = ['action', 'style_recipe', 'source_skeleton', 'skeleton_confirmed', 'allow_lead_swing', 'session_id', 'expected_revision', 'operation_id'];
+    if (!args.source_skeleton || args.skeleton_confirmed !== true) {
+      throw new IntegrationError('invalid_input', 'confirmed_source_skeleton_required');
+    }
+    if (Object.entries(args).some(([field, value]) => value !== undefined && !allowed.includes(field))) {
+      throw new IntegrationError('invalid_input', 'invalid_rearrange_action_field');
+    }
+    for (const section of args.source_skeleton?.sections ?? []) {
+      for (const entry of section.chords) for (const symbol of entry.split('|')) parseChordSymbol(symbol);
     }
   }
   if (name === 'music_arrange' && args.kind !== undefined) {

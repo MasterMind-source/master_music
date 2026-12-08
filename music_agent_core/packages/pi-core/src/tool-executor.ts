@@ -130,7 +130,7 @@ export function createMusicToolExecutor(
         return reply("rejected", "invalid_arranger_stage_request", "invalid_input");
       }
       const setup = tool === "music_arrange" && params.action === "setup_from_blueprint";
-      const blueprintCall = tool === "music_style" && params.action === "blueprint" || setup;
+      const blueprintCall = tool === "music_style" && params.action === "blueprint" && params.style_recipe === undefined || setup;
       const discovery = { invoke };
       const arrangerId = typeof params.arranger_id === "string" ? params.arranger_id :
         before.arranger_explicit ? before.active_arranger?.arranger_id :

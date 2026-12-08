@@ -2,6 +2,21 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { IntegrationError, SessionSummary } from './contracts.js';
+import type { ArrangementSpec } from './arrangement-spec.js';
+import type { StyleBlueprint } from './style-engine.js';
+
+export interface SavedArrangement {
+  blueprint: StyleBlueprint;
+  arrangement_spec: ArrangementSpec;
+}
+
+export interface RearrangementCheckpoint {
+  tracks: Array<{ track_id: string } & Record<string, unknown>>;
+  master: Record<string, unknown>;
+  timeline: Record<string, unknown>;
+  lead_changed: boolean;
+  previous_arrangement?: SavedArrangement;
+}
 
 export interface SessionCheckpoint {
   checkpoint_id: string;
@@ -10,6 +25,7 @@ export interface SessionCheckpoint {
   created_at: string;
   revision: number;
   summary: SessionSummary;
+  rearrangement?: RearrangementCheckpoint;
 }
 
 export interface CheckpointMeta {
@@ -48,7 +64,7 @@ export class CheckpointStore {
   async save(
     sessionId: string,
     summary: SessionSummary,
-    opts: { checkpoint_id?: string; label?: string } = {},
+    opts: { checkpoint_id?: string; label?: string; rearrangement?: RearrangementCheckpoint } = {},
   ): Promise<CheckpointMeta> {
     const dir = this.sessionDir(sessionId);
     await fs.mkdir(dir, { recursive: true });
@@ -60,6 +76,7 @@ export class CheckpointStore {
       created_at: new Date().toISOString(),
       revision: summary.revision,
       summary,
+      ...(opts.rearrangement ? { rearrangement: opts.rearrangement } : {}),
     };
     const fp = this.filePath(sessionId, checkpointId);
     const tmp = `${fp}.tmp.${process.pid}`;
@@ -75,6 +92,32 @@ export class CheckpointStore {
       track_count: summary.tracks?.length ?? 0,
       total_notes: totalNotes,
     };
+  }
+
+  async arrangement(sessionId: string): Promise<SavedArrangement | undefined> {
+    try {
+      return JSON.parse(await fs.readFile(path.join(this.sessionDir(sessionId), 'arrangement'), 'utf8'));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw error;
+    }
+  }
+
+  async setArrangement(sessionId: string, arrangement?: SavedArrangement): Promise<void> {
+    const dir = this.sessionDir(sessionId);
+    const file = path.join(dir, 'arrangement');
+    if (!arrangement) {
+      await fs.rm(file, { force: true });
+      return;
+    }
+    await fs.mkdir(dir, { recursive: true });
+    const tmp = file + '.tmp.' + crypto.randomUUID();
+    try {
+      await fs.writeFile(tmp, JSON.stringify(arrangement), { flag: 'wx' });
+      await fs.rename(tmp, file);
+    } finally {
+      await fs.rm(tmp, { force: true }).catch(() => {});
+    }
   }
 
   async list(sessionId: string): Promise<CheckpointMeta[]> {
