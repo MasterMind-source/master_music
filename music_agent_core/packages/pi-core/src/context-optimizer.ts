@@ -488,7 +488,7 @@ export function compactToolPayload(toolName: string, payload: Record<string, unk
   if (String(payload.report_kind).startsWith("reference_bundle") || payload.report_kind === "reference_pack_suggestions") {
     const bundle = payload.bundle as Record<string, any> | undefined;
     return redactSecretsAndHostPaths({ ...pickDefined(payload, ["report_kind", "schema_version", "preview_id", "saved", "status", "partial_failure",
-      "completed_stages", "failed_stage", "error_code", "bundles", "calibration", "invalidated", "suggestions", "human_audition_required"]),
+      "completed_stages", "failed_stage", "error_code", "bundles", "calibration", "invalidated", "suggestions", "installable_suggestions", "human_audition_required"]),
       ...(bundle ? { manifest: bundle.manifest, confidence: bundle.confidence, warnings: bundle.warnings,
         skeleton_summary: { sections: bundle.skeleton?.sections?.length, bars: bundle.skeleton?.bars?.length,
           tracks: bundle.skeleton?.tracks?.map((track: any) => ({ name: track.name, role: track.role, confidence: track.confidence, notes: track.notes?.length })) } } : {}),

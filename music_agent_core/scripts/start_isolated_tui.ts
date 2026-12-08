@@ -1,3 +1,6 @@
+import { randomUUID } from "node:crypto";
+import { SoundInstaller } from "../packages/pi-core/src/sound-installer.ts";
+import { trustedPackInstallArgs } from "../packages/pi-core/src/slash-commands.ts";
 /** Isolated interactive master_music TUI workbench entrypoint. */
 import { assertTuiEngineBinary, resolveTuiEngineConfig } from "./music-engine-env.ts";
 import { amtProcessEnvironment, connectTuiMcp, hqPacksRoot, initTuiIsolation, resolveAllowedAudioDirs, restoreTuiWorkbench, toAuthorizedAudioRef, tuiArgument, workbenchesRoot } from "./tui-workbench.ts";
@@ -79,11 +82,13 @@ async function main(): Promise<void> {
   const stopping = new AbortController();
   let connecting: ReturnType<typeof connectTuiMcp> | undefined;
   let cleanup: Promise<void> | undefined;
+  let packCommand: Promise<void> | undefined;
 
   function shutdown(): Promise<void> {
     return cleanup ??= (async () => {
       stopping.abort();
       process.stdin.destroy();
+      await packCommand?.catch(() => {});
       try { await player.close(); } catch {}
       try {
         const port = mcpPort ?? (await connecting)?.port;
@@ -118,10 +123,18 @@ async function main(): Promise<void> {
       if (result.status !== "succeeded") throw new Error(result.error_code ?? result.summary);
       return result;
     };
+    const packSessionId = randomUUID();
+    const packInstaller = new SoundInstaller({
+      root: hqPacksRoot, signal: stopping.signal,
+      registration: mode === "mcp" && engine.kind === "lite" && mcpPort ? {
+        mode: "mcp", engine: "lite",
+        call: (input) => mcpPort!.invoke({ operation: "sound", operation_id: "tui:pack:" + randomUUID(), input }, stopping.signal),
+      } : undefined,
+    });
     const workbench = new WorkbenchCommands({
       taskId, engineKind: engine.kind, invoke, memory, store, initialState: restored.state, resumedSummary: restored.summary,
       player, workspace: mcp?.workspace, allowedAudioDirs: mcp?.allowedAudioDirs,
-      audioReadings: new AudioReadingStore(root, taskId), packsRoot: hqPacksRoot, workbenchesRoot,
+      audioReadings: new AudioReadingStore(root, taskId), packsRoot: hqPacksRoot, packInstaller, workbenchesRoot,
       transportTool: "music_audition_render",
       onArtifact: (body) => {
         const files: Array<Record<string, unknown>> = Array.isArray(body.stems) ? body.stems : [body];
@@ -203,14 +216,18 @@ async function main(): Promise<void> {
     ].join("\n");
 
     const handle = async (line: string): Promise<void> => {
-      if (!line.trim() || quitting) return;
+      if (!line.trim() || quitting || stopping.signal.aborted) return;
       try {
         if (mcp && !line.trimStart().startsWith("/read")) line = normalizeAudioPathsInPrompt(line, mcp.allowedAudioDirs, mcp.workspace);
         const match = /^\/(\S+)(?:\s+(.*))?$/u.exec(line.trim());
         const command = match?.[1];
         const args = match?.[2] ?? "";
         if (command && Object.hasOwn(WORKBENCH_COMMANDS, command)) {
-          await workbench.run(command as keyof typeof WORKBENCH_COMMANDS, args, notify);
+          const install = trustedPackInstallArgs(line);
+          if (install !== undefined) {
+            packCommand = workbench.installFromTui(install, packSessionId, (message) => console.log(message));
+            try { await packCommand; } finally { packCommand = undefined; }
+          } else await workbench.run(command as keyof typeof WORKBENCH_COMMANDS, args, notify);
           await runtime.flush();
           controller.syncFromRuntime();
           return;

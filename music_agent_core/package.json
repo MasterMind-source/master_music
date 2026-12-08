@@ -12,6 +12,13 @@
   },
   "devDependencies": {
     "@types/node": "22.19.19",
+    "@types/yauzl": "2.10.3",
     "typescript": "7.0.2"
+  },
+  "dependencies": {
+    "@master-music/sound-registry": "file:../contracts/sound-registry",
+    "ipaddr.js": "2.5.0",
+    "yauzl": "3.4.0",
+    "zod": "4.6.7"
   }
 }

@@ -1,3 +1,4 @@
+import type { SoundInstaller } from "./sound-installer.ts";
 import { projectIndependentOperation } from "../../integration-port/src/audio-operation.ts";
 import { randomUUID } from "node:crypto";
 import { extname } from "node:path";
@@ -51,6 +52,7 @@ interface CommandOptions {
   readonly allowedAudioDirs?: readonly string[];
   readonly audioReadings?: AudioReadingStore;
   readonly packsRoot?: string;
+  readonly packInstaller?: SoundInstaller;
   readonly workbenchesRoot?: string;
   readonly onArtifact?: (body: Record<string, unknown>) => void;
   readonly transportTool?: "music_audition_render";
@@ -68,7 +70,7 @@ export const AUDIO_READING_GUIDANCE =
 export const WORKBENCH_COMMANDS = {
   play: "本地试听 /play [start_bar end_bar | project_rel_wav]",
   stop: "停止试听",
-  pack: "HQ Sound Pack /pack [list | use <pack_id>]",
+  pack: "HQ Sound Pack /pack [list | use <pack_id> | catalog [query] | install <pack_id> [--confirm <token>]]",
   tracks: "查看音轨、音色与混音摘要",
   export: "导出 /export [wav|midi|stems] [name]",
   read: "/read <path|current|list|fix> 阅读音频与校准",
@@ -328,7 +330,8 @@ export class WorkbenchCommands {
     if (command === "export") values = ["wav", "midi", "stems"];
     if (command === "pack") {
       const ids = new Set([...this.importedPackIds, ...(await this.localPacks()).map((pack) => pack.pack_id)]);
-      values = ["list", "use", ...[...ids].sort().map((id) => "use " + id)];
+      const catalog = this.options.packInstaller ? ["catalog", "install"] : [];
+      values = ["list", "use", ...catalog, ...[...ids].sort().map((id) => "use " + id)];
     }
     return values.filter((value) => value.startsWith(prefix)).map((value) => ({ value, label: value }));
   }
@@ -337,8 +340,54 @@ export class WorkbenchCommands {
     return this.options.packsRoot ? discoverHqPacks(this.options.packsRoot) : Promise.resolve([]);
   }
 
+  private installer() {
+    if (!this.options.packInstaller) throw new Error("精选音色包安装目录不可用");
+    return this.options.packInstaller;
+  }
+
+  async installFromTui(args: string, sessionId: string, notify: WorkbenchNotify) {
+    const [action, id, flag, token, ...rest] = args.trim().split(/\s+/u);
+    try {
+      if (action !== "install" || !id || rest.length || (flag && (flag !== "--confirm" || !token))) {
+        throw new Error("用法 /pack install <pack_id> [--confirm <token>]");
+      }
+      const installer = this.installer();
+      if (token) {
+        const result = await installer.confirm(sessionId, id, token);
+        notify([result.pack_id, result.status, result.reason,
+          result.status === "local_ready" ? "本地已就绪，可在 MCP + Lite 工作台注册" : undefined,
+          result.status === "recovery_needed" ? "请检查注册状态，再重新预览并确认安装" : undefined,
+        ].filter(Boolean).join(" · "), result.status === "recovery_needed" ? "warning" : "info");
+        return;
+      }
+      const preview = await installer.preview(sessionId, id);
+      notify([
+        preview.pack.name + " · " + id + " @" + preview.pack.version,
+        "下载总量 " + preview.totalSize + " bytes",
+        "允许的 HTTPS 主机 " + preview.hosts.join(", "),
+        "目标 " + preview.target,
+        ...preview.pack.assets.map(({ filename, url, size_bytes, license }) => [
+          filename + " · " + new URL(url).hostname + " · " + size_bytes + " bytes",
+          license.name + " · " + license.attribution + " · " + license.terms + " · " + license.url,
+        ].join("\n")),
+        "两分钟内直接提交 /pack install " + id + " --confirm " + preview.token,
+      ].join("\n"));
+    } catch (error) {
+      notify(String(redactSecretsAndHostPaths(error instanceof Error ? error.message : String(error))), "error");
+    }
+  }
+
   private async pack(args: string, notify: WorkbenchNotify): Promise<void> {
     const [action = "list", id, extra] = args.trim().split(/\s+/u).filter(Boolean);
+    if (action === "catalog") {
+      const catalog = await this.installer().catalog(args.trim().slice(action.length).trim());
+      notify(catalog.map(({ pack, status, totalSize }) => [
+        pack.pack_id + " · " + pack.name + " · " + status + " · " + totalSize + " bytes",
+        ...pack.assets.map(({ filename, license }) => filename + " · " + license.name + " · " + license.attribution),
+      ].join("\n")).join("\n\n") || "暂无匹配的精选音色包");
+      return;
+    }
+    if (action === "install") throw new Error("请在 TUI 编辑器中直接提交 /pack install 命令");
     const local = await this.localPacks();
     if (!(action === "list" && !id) && !(action === "use" && id && !extra)) {
       throw new Error("用法 /pack [list | use <pack_id>]");
@@ -525,6 +574,11 @@ export class WorkbenchCommands {
     notify("Sound Pack 角色配对（建议，套用时由引擎验证）\n" + (this.referenceSuggestions.map((item) =>
       item.pack_id + " · " + item.score + "\n" + item.matches.map((match) => match.role + ": " + match.reasons.join(", ")).join("\n")
     ).join("\n") || "暂无候选音源包"));
+    if (Array.isArray(body.installable_suggestions) && body.installable_suggestions.length) {
+      const installable: Array<{ name: string; total_size_bytes: number; matched_roles: string[]; install_hint: string }> = body.installable_suggestions;
+      notify("可安装的精选音色包\n" + installable.map((item) =>
+        item.name + " · " + item.total_size_bytes + " bytes · " + item.matched_roles.join(", ") + "\n" + item.install_hint).join("\n"));
+    }
   }
 
   private async imitate(args: string, notify: WorkbenchNotify): Promise<void> {

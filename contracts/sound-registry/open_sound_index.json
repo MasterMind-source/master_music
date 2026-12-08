@@ -1,0 +1,138 @@
+{
+  "schema_version": 1,
+  "allowed_hosts": [
+    "raw.githubusercontent.com"
+  ],
+  "packs": [
+    {
+      "pack_id": "oss_rock_band_pack",
+      "version": "1.0.0",
+      "name": "GeneralUser GS Rock Band",
+      "genres": [
+        "rock",
+        "pop",
+        "classic rock"
+      ],
+      "confidence": 0.9,
+      "assets": [
+        {
+          "asset_id": "generaluser_gs",
+          "kind": "single_file",
+          "url": "https://raw.githubusercontent.com/mrbumpy409/GeneralUser-GS/684543d5e5efaef08d02be50dcda8d552478fa60/GeneralUser-GS.sf2",
+          "sha256": "9575028c7a1f589f5770fccc8cff2734566af40cd26ed836944e9a5152688cfe",
+          "size_bytes": 32319396,
+          "filename": "GeneralUser-GS.sf2",
+          "license": {
+            "spdx": "LicenseRef-GeneralUser-GS",
+            "name": "GeneralUser GS License",
+            "url": "https://www.schristiancollins.com/generaluser.php",
+            "attribution": "S. Christian Collins",
+            "terms": "The embedded GeneralUser GS notice permits private and commercial music creation, and permits modification of the SoundFont or its packaging. See the upstream notice for sample provenance and redistribution guidance."
+          }
+        }
+      ],
+      "sounds": [
+        {
+          "sound_id": "oss.rock.sf2",
+          "format": "sf2",
+          "asset_id": "generaluser_gs",
+          "path": "GeneralUser-GS.sf2"
+        }
+      ],
+      "roles": {
+        "drums": {
+          "sound_id": "oss.rock.sf2",
+          "preset_id": "sf2.b128.p16",
+          "midi_channel": 9,
+          "timbre_tags": [
+            "acoustic drums",
+            "rock drums"
+          ]
+        },
+        "lead": {
+          "sound_id": "oss.rock.sf2",
+          "preset_id": "sf2.b0.p29",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "overdriven guitar",
+            "electric guitar"
+          ]
+        },
+        "harmony": {
+          "sound_id": "oss.rock.sf2",
+          "preset_id": "sf2.b0.p18",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "rock organ",
+            "organ"
+          ]
+        },
+        "bass": {
+          "sound_id": "oss.rock.sf2",
+          "preset_id": "sf2.b0.p34",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "picked bass",
+            "electric bass"
+          ]
+        }
+      }
+    },
+    {
+      "pack_id": "oss_pop_piano_pack",
+      "version": "1.0.0",
+      "name": "GeneralUser GS Pop Piano",
+      "genres": [
+        "pop",
+        "ballad",
+        "singer-songwriter"
+      ],
+      "confidence": 0.85,
+      "assets": [
+        {
+          "asset_id": "generaluser_gs",
+          "kind": "single_file",
+          "url": "https://raw.githubusercontent.com/mrbumpy409/GeneralUser-GS/684543d5e5efaef08d02be50dcda8d552478fa60/GeneralUser-GS.sf2",
+          "sha256": "9575028c7a1f589f5770fccc8cff2734566af40cd26ed836944e9a5152688cfe",
+          "size_bytes": 32319396,
+          "filename": "GeneralUser-GS.sf2",
+          "license": {
+            "spdx": "LicenseRef-GeneralUser-GS",
+            "name": "GeneralUser GS License",
+            "url": "https://www.schristiancollins.com/generaluser.php",
+            "attribution": "S. Christian Collins",
+            "terms": "The embedded GeneralUser GS notice permits private and commercial music creation, and permits modification of the SoundFont or its packaging. See the upstream notice for sample provenance and redistribution guidance."
+          }
+        }
+      ],
+      "sounds": [
+        {
+          "sound_id": "oss.pop.sf2",
+          "format": "sf2",
+          "asset_id": "generaluser_gs",
+          "path": "GeneralUser-GS.sf2"
+        }
+      ],
+      "roles": {
+        "harmony": {
+          "sound_id": "oss.pop.sf2",
+          "preset_id": "sf2.b0.p0",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "acoustic piano",
+            "pop piano"
+          ]
+        },
+        "lead": {
+          "sound_id": "oss.pop.sf2",
+          "preset_id": "sf2.b0.p0",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "piano",
+            "melodic piano"
+          ]
+        }
+      }
+    }
+  ]
+}

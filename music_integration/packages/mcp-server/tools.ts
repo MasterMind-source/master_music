@@ -1,5 +1,6 @@
 import { ReferenceBundleLibrary, extractReferenceBundle, referenceCalibrationSchema } from '../core/reference-bundle.js';
-import { referencePackMetadataSchema, suggestReferencePacks, type ReferencePackMetadata } from '../core/reference-palette.js';
+import { referencePackMetadataSchema, suggestInstallablePacks, suggestReferencePacks, type ReferencePackMetadata } from '../core/reference-palette.js';
+import { loadOpenSoundIndex } from '../core/open-sound-index.js';
 import { z } from 'zod';
 import { constants } from 'node:fs';
 import fs from 'node:fs/promises';
@@ -1928,8 +1929,12 @@ export class MusicService {
         }));
         const metadata = new Map((input.pack_candidates ?? []).map((pack: ReferencePackMetadata) => [pack.pack_id, pack]));
         for (const pack of registered) metadata.set(pack.pack_id, pack);
+        const registry = await loadOpenSoundIndex().catch(() => undefined);
+        const installable = registry && suggestInstallablePacks(bundle.manifest.sound_palette_hint, registry.index,
+          new Set([...metadata.keys()] as string[]), [bundle.style.name, ...bundle.style.tags]);
         return this.sandbox.sanitize({ report_kind: 'reference_pack_suggestions', bundle_id: bundle.manifest.bundle_id,
-          suggestions: suggestReferencePacks(bundle.manifest.sound_palette_hint, [...metadata.values()] as ReferencePackMetadata[]) });
+          suggestions: suggestReferencePacks(bundle.manifest.sound_palette_hint, [...metadata.values()] as ReferencePackMetadata[]),
+          ...(installable?.length ? { installable_suggestions: installable } : {}) });
       }
 
       case 'list': {

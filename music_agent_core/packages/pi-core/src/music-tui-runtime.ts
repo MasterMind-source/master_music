@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { SoundInstaller } from "./sound-installer.ts";
 import { registerWorkbenchTools } from "./tui-music-tools.ts";
 import { lstat, mkdir, readdir, readFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
@@ -324,12 +326,25 @@ export async function createPiMusicInteractiveSession(options: PiMusicInteractiv
   };
 
   const engineKind = options.engineKind ?? "ardour";
+  const installerShutdown = new AbortController();
+  const pendingPackCommands = new Set<Promise<void>>();
+  const stopInstaller = async () => {
+    installerShutdown.abort();
+    await Promise.allSettled(pendingPackCommands);
+  };
+  const packInstaller = options.hqPacksRoot ? new SoundInstaller({
+    root: options.hqPacksRoot, signal: installerShutdown.signal,
+    registration: options.mode === "mcp" && engineKind === "lite" && options.capabilityPort ? {
+      mode: "mcp", engine: "lite",
+      call: (input) => options.capabilityPort!.invoke({ operation: "sound", operation_id: "tui:pack:" + randomUUID(), input }, installerShutdown.signal),
+    } : undefined,
+  }) : undefined;
   const workbench = new WorkbenchCommands({
     taskId: options.taskId, engineKind, invoke: invokeCommand, memory: musicMemory,
     store: options.workbenchStateStore, initialState: await options.workbenchStateStore?.load(),
     resumedSummary: options.resumedSummary, player: options.localPlayer, workspace: options.mcpWorkspace,
     allowedAudioDirs: options.allowedAudioDirs, audioReadings: new AudioReadingStore(root, options.taskId),
-    packsRoot: options.hqPacksRoot, workbenchesRoot: options.workbenchesRoot, onArtifact: recordExportedArtifact,
+    packsRoot: options.hqPacksRoot, packInstaller, workbenchesRoot: options.workbenchesRoot, onArtifact: recordExportedArtifact,
     transportTool: "music_audition_render",
   });
   await refreshLocalPackSummary();
@@ -356,11 +371,18 @@ export async function createPiMusicInteractiveSession(options: PiMusicInteractiv
       });
       refreshStatusUi(ctx?.ui);
       if (options.fallbackNotice) ctx?.ui?.notify?.(options.fallbackNotice, "warning");
-      installBuiltinCommandOverrides(coding.CustomEditor, ctx, builtinCommandOverrides);
+      installBuiltinCommandOverrides(coding.CustomEditor, ctx, builtinCommandOverrides, (args) => {
+        const sessionId = runtimeHost.session.sessionId;
+        const command = workbench.installFromTui(args, sessionId, (message, level = "info") => ctx?.ui?.notify?.(message, level))
+          .then(refreshLocalPackSummary).then(() => refreshStatusUi()).catch((error) => uiNotify(ctx)(String(error), "error"));
+        pendingPackCommands.add(command);
+        void command.then(() => pendingPackCommands.delete(command), () => pendingPackCommands.delete(command));
+      });
     });
     pi.on("model_select", () => refreshStatusUi());
     pi.on("after_provider_response", (event: { status: number }) => fallbackController.observeProviderResponse(event.status));
     pi.on("session_shutdown", async () => {
+      await stopInstaller();
       try { await options.localPlayer?.close(); }
       finally { await options.onShutdown?.(); }
     });
@@ -497,6 +519,7 @@ export async function createPiMusicInteractiveSession(options: PiMusicInteractiv
     registeredCommands: Object.freeze([...new Set(registeredCommands)]),
     activeTools: Object.freeze([...new Set(activeTools)]),
     close: async () => {
+      await stopInstaller();
       disposePlayerListener?.();
       try { await options.localPlayer?.close(); } catch {}
       try { unsubscribeTrace?.(); } catch {}

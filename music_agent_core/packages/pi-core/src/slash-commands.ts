@@ -469,7 +469,13 @@ export function registerSlashCommands(
   });
 }
 
-export function installBuiltinCommandOverrides(CustomEditor: any, ctx: any, builtinCommandOverrides: Map<string, any>): void {
+export function trustedPackInstallArgs(text: string): string | undefined {
+  return /^\/pack[ \t]+(install(?:[ \t]+[^\r\n]*)?)$/u.exec(text.trim())?.[1];
+}
+
+export function installBuiltinCommandOverrides(
+  CustomEditor: any, ctx: any, builtinCommandOverrides: Map<string, any>, submitPackInstall?: (args: string) => void,
+): void {
   // Pi handles its built-in /model and /export before it reaches extension commands.
   ctx?.ui?.setEditorComponent?.((tui: any, theme: any, keybindings: any) => {
     class WorkbenchEditor extends CustomEditor {
@@ -477,6 +483,11 @@ export function installBuiltinCommandOverrides(CustomEditor: any, ctx: any, buil
       handleInput(data: string): void {
         const submit = this.onSubmit;
         this.onSubmit = (text: string) => {
+          const install = trustedPackInstallArgs(text);
+          if (install !== undefined && submitPackInstall) {
+            submitPackInstall(install);
+            return;
+          }
           const command = /^\/(model|export)(?:\s+(.*))?$/su.exec(text.trim());
           const override = command && builtinCommandOverrides.get(command[1]);
           if (!override) return submit?.(text);

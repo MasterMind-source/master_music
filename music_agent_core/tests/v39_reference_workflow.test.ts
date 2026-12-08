@@ -12,6 +12,7 @@ import { WorkbenchCommands, WORKBENCH_COMMANDS } from '../packages/pi-core/src/w
 import { discoverHqPacks, referencePackCandidates } from '../packages/pi-core/src/hq-packs.ts';
 import { AudioReadingStore } from '../packages/runtime-core/src/audio-reading-store.ts';
 import { WorkbenchStateStore } from '../packages/runtime-core/src/workbench-state.ts';
+import { SoundInstaller } from '../packages/pi-core/src/sound-installer.ts';
 import { checkLockedScopeViolation } from '../packages/pi-core/src/lock-guard.ts';
 
 const sha = 'a'.repeat(64);
@@ -87,7 +88,8 @@ test('optional workbench reference state is whitelisted and never injected into 
   assert.doesNotMatch(await readFile(f.store.filePath, 'utf8'), /ignored/u);
 });
 
-test('all reference outcomes preserve the four fixed legacy inv_hash generations', async () => {
+test('reference and open sound index outcomes preserve the four fixed legacy inv_hash generations', async (t) => {
+  const { packs } = await fixture(t);
   const older = { schema_version: 2, key: 'C', mode: 'major', bpm: 120, meter: { numerator: 4, denominator: 4 }, total_bars: 8,
     song_stage: 'anchor_drafted', checkpoints: [], sections: [{ name: 'A', start_bar: 0, end_bar: 8, status: 'drafted' }], motifs: [], track_roles: {}, locked_scopes: [], recent_feedback: [] };
   const sections = [{ id: 'anchor', name: 'Anchor', start_bar: 0, end_bar: 4 }, { id: 'later', name: 'Later', start_bar: 4, end_bar: 8 }];
@@ -104,8 +106,14 @@ test('all reference outcomes preserve the four fixed legacy inv_hash generations
       { section_id: 'later', max_active_layers: 1, foreground: [], effective_active_roles: ['harmony'] }] } };
   for (const [snapshot, hash] of [[older, '3505439e6a9f5b85'], [v25, 'ff5876b7fb803e6f'], [v30p1, '990e256c1b1dc005'], [v30p2, 'a020d70c9271d9d4']] as const) {
     const memory = MusicInvariantsMemory.fromSnapshot(snapshot); assert.equal(memory.snapshot().hash, hash); const before = memory.snapshot();
+    const workbench = new WorkbenchCommands({ taskId: 'hash', engineKind: 'lite', memory, packInstaller: new SoundInstaller({ root: packs }),
+      invoke: async () => assert.fail('offline catalog does not need tools') });
+    await workbench.run('pack', 'catalog rock', (message) => assert.match(message, /oss_rock_band_pack/u));
+    await workbench.installFromTui('install oss_rock_band_pack', 'test-session', (message) => assert.match(message, /--confirm/u));
+    assert.deepEqual(memory.snapshot(), before);
     for (const action of REFERENCE_BUNDLE_ACTIONS) for (const status of ['succeeded', 'partial_failure', 'failed', 'uncertain'] as const) {
-      const args = { action }; const result = { report_kind: 'reference_bundle_preview', bundle, session_id: 'foreign', revision: 999 };
+      const args = { action }; const result = { report_kind: 'reference_bundle_preview', bundle, session_id: 'foreign', revision: 999,
+        ...(action === 'suggest_reference_packs' ? { installable_suggestions: [{ pack_id: 'oss_rock_band_pack' }] } : {}) };
       await createMusicToolExecutor(memory)('music_style', args, { operation: 'style', input: args }, async () => response(result, status));
       assert.equal(syncMusicMemoryFromResult(memory, result, 'music_style', args, 999), false);
       assert.deepEqual(memory.snapshot(), before); assert.equal(memory.snapshot().hash, hash);
@@ -124,7 +132,8 @@ test('/imitate previews, confirms, explains matches and applies through authoriz
         case 'learn_reference_bundle': return response({ report_kind: 'reference_bundle_preview', preview_id, bundle });
         case 'save_reference_bundle': return response({ report_kind: 'reference_bundle_saved', saved: true, bundle });
         case 'get_reference_bundle': return response({ report_kind: 'reference_bundle', bundle });
-        case 'suggest_reference_packs': return response({ suggestions: [{ pack_id: 'test_pack', score: 7, matches: [{ role: 'lead', reasons: ['role_exact', 'gm_program_exact'] }] }] });
+        case 'suggest_reference_packs': return response({ suggestions: [{ pack_id: 'test_pack', score: 7, matches: [{ role: 'lead', reasons: ['role_exact', 'gm_program_exact'] }] }],
+          installable_suggestions: [{ name: 'Rock', total_size_bytes: 128, matched_roles: ['lead'], install_hint: '/pack install oss_rock_band_pack' }] });
         case 'pack_list': return response({ packs: [] });
         case 'pack_import': return response({ pack_id: 'test_pack' });
         case 'summary': return { ...response({ tracks: [{ track_id: 'lead', role: 'lead', kind: 'midi' }] }), revision: 7 };
@@ -138,6 +147,7 @@ test('/imitate previews, confirms, explains matches and applies through authoriz
   assert.deepEqual(memory.snapshot(), before); assert.equal((await f.store.load()).reference_preview_id, preview_id);
   assert.equal(calls[0].input.expected_sha256, sha);
   assert.match(notices.join('\n'), /role_exact/u); assert.match(notices.join('\n'), /gm_program_exact/u);
+  assert.match(notices.join('\n'), /\/pack install oss_rock_band_pack/u);
   await commands.run('imitate', 'save', notify);
   assert.equal((await f.store.load()).reference_bundle_id, manifest.bundle_id);
   await commands.observe('music_project', { action: 'create' }, response({ project_ref: 'projects/test', session_id: 's' }));

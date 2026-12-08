@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { SoundPaletteHint } from './reference-bundle.js';
+import type { OpenSoundIndex } from '@master-music/sound-registry';
 
 /** Public advisory metadata only. Resource paths and import permissions stay outside this contract. */
 export const referencePackMetadataSchema = z.object({
@@ -36,4 +37,28 @@ export function suggestReferencePacks(hint: SoundPaletteHint, packs: readonly Re
       score: matches.reduce((sum, match) => sum + match.score, 0), matches,
       missing_roles: matches.filter((match) => match.score === 0).map((match) => match.role), advisory_only: true as const };
   }).sort((a, b) => b.score - a.score || a.pack_id.localeCompare(b.pack_id));
+}
+
+export function suggestInstallablePacks(hint: SoundPaletteHint, index: OpenSoundIndex, installed: ReadonlySet<string>, tags: readonly string[]) {
+  const words = (values: readonly string[]) => values.flatMap((value) => value.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean));
+  const context = new Set(words(tags));
+  return index.packs.filter((pack) => !installed.has(pack.pack_id)).flatMap((pack) => {
+    const matches = hint.roles.flatMap((wanted) => {
+      const binding = pack.roles[wanted.role];
+      const sound = binding && pack.sounds.find(({ sound_id }) => sound_id === binding.sound_id);
+      if (!sound || !hint.preferred_formats.includes(sound.format)) return [];
+      const program = /\.p(\d+)$/u.exec(binding.preset_id);
+      const timbre = Number(!!program && wanted.programs.includes(Number(program[1]))) +
+        Number(words(binding.timbre_tags).some((tag) => context.has(tag)));
+      return [{ role: wanted.role, confidence: wanted.confidence, timbre }];
+    });
+    if (!matches.length) return [];
+    return [{ coverage: matches.length, confidence: pack.confidence * matches.reduce((sum, match) => sum + match.confidence, 0),
+      affinity: matches.reduce((sum, match) => sum + match.timbre, 0) + new Set(words(pack.genres).filter((tag) => context.has(tag))).size,
+      suggestion: { pack_id: pack.pack_id, name: pack.name, genres: pack.genres,
+        total_size_bytes: pack.assets.reduce((sum, asset) => sum + asset.size_bytes, 0),
+        licenses: pack.assets.map(({ asset_id, license }) => ({ asset_id, ...license })),
+        matched_roles: matches.map(({ role }) => role), install_hint: `/pack install ${pack.pack_id}` } }];
+  }).sort((a, b) => b.coverage - a.coverage || b.confidence - a.confidence || b.affinity - a.affinity ||
+    a.suggestion.pack_id.localeCompare(b.suggestion.pack_id)).map(({ suggestion }) => suggestion);
 }

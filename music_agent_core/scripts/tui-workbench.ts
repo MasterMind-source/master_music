@@ -1,6 +1,7 @@
 import { mkdir, realpath } from "node:fs/promises";
 import { delimiter, join, resolve } from "node:path";
 import { McpCapabilityPort, StdioMcpClient } from "../packages/integration-port/src/mcp-client.ts";
+import { prepareHqPacksRoot } from "../packages/pi-core/src/sound-installer.ts";
 import { buildAllowedSoundDirs } from "../packages/pi-core/src/hq-packs.ts";
 import { reopenWorkbenchProject } from "../packages/pi-core/src/workbench-commands.ts";
 import type { MusicInvariantsMemory } from "../packages/music-domain/src/music-memory.ts";
@@ -62,11 +63,12 @@ export async function initTuiIsolation(taskId: string, customRoot?: string) {
 
 export async function connectTuiMcp(
   root: string, config: ReturnType<typeof resolveTuiEngineConfig>, toolProfile: "v2" = "v2", signal?: AbortSignal, allowedAudioDirs: readonly string[] = [],
-  amtEnv = amtProcessEnvironment(),
+  amtEnv = amtProcessEnvironment(), packsRoot = hqPacksRoot,
 ) {
   const workspace = join(root, "mcp-workspace");
   assertIsolatedPath(root, workspace, "MCP workspace");
   await mkdir(workspace, { recursive: true });
+  packsRoot = await prepareHqPacksRoot(packsRoot);
   const audioDirs = filterAllowedAudioDirs(allowedAudioDirs, await realpath(workspace));
   const integrationDir = resolve(process.env.MUSIC_INTEGRATION_DIR ?? join(projectRoot, "..", "music_integration"));
   const connect = async (backend: "dummy" | "jack") => {
@@ -82,12 +84,12 @@ export async function connectTuiMcp(
         XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME, XDG_DATA_HOME: process.env.XDG_DATA_HOME,
         XDG_STATE_HOME: process.env.XDG_STATE_HOME, XDG_CACHE_HOME: process.env.XDG_CACHE_HOME,
         HME_ENGINE_KIND: config.kind, HME_BINARY: config.binary, HME_AUDIO_BACKEND: backend,
-        HME_ALLOWED_SOUND_DIRS: buildAllowedSoundDirs(hqPacksRoot),
+        HME_ALLOWED_SOUND_DIRS: buildAllowedSoundDirs(packsRoot),
         HME_ALLOWED_AUDIO_DIRS: audioDirs.join(delimiter),
         WORKSPACE: workspace,
         ...(backend === "jack" && process.env.XDG_RUNTIME_DIR ? { XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR } : {}),
       },
-      toolProfile, hqPacksRoot, defaultDeadlineMs: 120_000,
+      toolProfile, hqPacksRoot: packsRoot, defaultDeadlineMs: 120_000,
     });
     await client.connect(signal);
     return new McpCapabilityPort(client);

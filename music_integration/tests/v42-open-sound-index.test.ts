@@ -1,0 +1,82 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { loadOpenSoundIndex, openSoundIndexSchema } from '../packages/core/open-sound-index.js';
+import { suggestInstallablePacks, suggestReferencePacks } from '../packages/core/reference-palette.js';
+import type { SoundPaletteHint } from '../packages/core/reference-bundle.js';
+import { MusicService, V2_TOOL_NAMES } from '../packages/mcp-server/tools.js';
+
+const hint: SoundPaletteHint = {
+  roles: [{ role: 'harmony', confidence: 0.9, evidence: 'transcribed', programs: [0] },
+    { role: 'drums', confidence: 0.8, evidence: 'transcribed', programs: [] }],
+  preferred_formats: ['sf2', 'sfz', 'wavkit'],
+};
+
+test('strict shared schema rejects unsafe metadata and dangling references', async () => {
+  const { index, sha256 } = await loadOpenSoundIndex();
+  assert.match(sha256, /^[a-f0-9]{64}$/u);
+  assert.equal(index.packs.length, 2);
+  assert.equal(index.packs[0].assets[0].sha256, index.packs[1].assets[0].sha256);
+  for (const corrupt of [
+    (copy: any) => { copy.packs[0].assets[0].sha256 = 'fake'; },
+    (copy: any) => { copy.packs[0].assets[0].size_bytes = 1.25; },
+    (copy: any) => { copy.packs[0].assets[0].license.attribution = ''; },
+    (copy: any) => { copy.packs[0].assets[0].url = 'https://raw.githubusercontent.com/owner/repo/main/sound.sf2'; },
+    (copy: any) => { copy.packs[0].assets[0].url = copy.packs[0].assets[0].url.replace('https://', 'https://user@'); },
+    (copy: any) => { copy.packs[0].roles.bass.sound_id = 'missing'; },
+    (copy: any) => { copy.packs[0].sounds[0].asset_id = 'missing'; },
+    (copy: any) => { copy.packs[0].sounds[0].path = '../outside.sf2'; },
+    (copy: any) => { copy.packs[0].assets[0].kind = 'archive'; },
+    (copy: any) => { copy.packs[0].roles.bass.midi_channel = 16; },
+    (copy: any) => { copy.packs[0].roles.unexpected_role = copy.packs[0].roles.bass; },
+    (copy: any) => { copy.packs[0].assets[0].unexpected = true; },
+  ]) {
+    const copy = structuredClone(index);
+    corrupt(copy);
+    assert.equal(openSoundIndexSchema.safeParse(copy).success, false, corrupt.toString());
+  }
+});
+
+test('installable recommendations prioritize coverage, confidence and then genre/timbre affinity', async () => {
+  const { index } = await loadOpenSoundIndex();
+  const rock = 'oss_rock_band_pack';
+  const piano = 'oss_pop_piano_pack';
+  const rank = (roles = hint.roles, tags: string[] = [], installed: string[] = []) =>
+    suggestInstallablePacks({ ...hint, roles }, index, new Set(installed), tags).map(({ pack_id }) => pack_id);
+  assert.deepEqual(rank(hint.roles, ['pop', 'piano']), [rock, piano]);
+  assert.deepEqual(rank(hint.roles.slice(0, 1), ['pop', 'piano']), [rock, piano]);
+  index.packs[1].confidence = index.packs[0].confidence;
+  assert.deepEqual(rank(hint.roles.slice(0, 1), ['acoustic piano', 'ballad']), [piano, rock]);
+  assert.deepEqual(rank(hint.roles, [], [rock]), [piano]);
+  assert.deepEqual(suggestInstallablePacks({ ...hint, preferred_formats: ['sfz'] }, index, new Set(), []), []);
+});
+
+test('MCP preserves the ten tools and old recommendations while adding offline install hints', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'v42-index-'));
+  const service = new MusicService({ workspace: root, engineKind: 'lite', binary: 'unused' });
+  t.after(async () => { await service.close(); await rm(root, { recursive: true, force: true }); });
+  const pack = { pack_id: 'already-local', name: 'Local', formats: ['sf2'],
+    roles: { harmony: { sound_id: 'test.piano', preset_id: 'sf2.b0.p0', program: 0 } } };
+  t.mock.method(service.referenceBundles, 'getPreview', async () => ({
+    manifest: { validity: 'valid', bundle_id: 'test-preview', sound_palette_hint: hint }, style: { name: 'Pop', tags: ['piano'] },
+  }));
+  t.mock.method(service.adapter, 'call', async (name: string) => {
+    if (name === 'sound_pack_list') return { packs: [] };
+    if (name === 'sound_catalog') return { resources: [] };
+    throw new Error('unexpected adapter call ' + name);
+  });
+  const invoke = (pack_candidates: unknown[]) => service.invoke('music_style', {
+    action: 'suggest_reference_packs', preview_id: 'a'.repeat(64), pack_candidates,
+  });
+  const result = await invoke([pack]);
+  assert.equal(V2_TOOL_NAMES.length, 10);
+  assert.deepEqual(result.suggestions, suggestReferencePacks(hint, [pack]));
+  assert.deepEqual(result.installable_suggestions.map((p: any) => p.install_hint), [
+    '/pack install oss_rock_band_pack', '/pack install oss_pop_piano_pack',
+  ]);
+  const excluded = await invoke([{ ...pack, pack_id: 'oss_rock_band_pack' }]);
+  assert.deepEqual(excluded.installable_suggestions.map((p: any) => p.pack_id), ['oss_pop_piano_pack']);
+  assert.deepEqual(await readdir(root), []);
+});

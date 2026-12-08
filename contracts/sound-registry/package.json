@@ -1,0 +1,7 @@
+{
+  "name": "@master-music/sound-registry",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "exports": { "types": "./index.d.ts", "default": "./index.js" }
+}
