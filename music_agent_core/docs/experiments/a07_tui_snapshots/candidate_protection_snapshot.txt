@@ -1,0 +1,18 @@
+TASK a07-flow
+STATUS ACTIVE
+PROGRESS 模糊意图已澄清：风格、段落、试听目标与边界 > 能力快照已捕获，进入 6 轨分阶段编排 > Engine busy / playback conflict 已恢复，保存不确定进入只读核对 > 候选 B 已采纳，三轮局部修订均完成保护 Diff
+MEMORY 候选 B 已采纳，三轮局部修订均完成保护 Diff
+STEER_QUEUED 0
+APPROVAL a07-long-run:plan:1 plan=2 revision=0
+CANDIDATE A: open voicing | B: short motif
+PROTECTION 7 类 Protection Diff
+SIDE_EFFECT 仅在确认 MusicPlan 后分阶段写入 6 轨并保留 7 类保护范围
+RECOVERY BLOCKED: 核对状态恢复，解除阻塞或分支重入
+ARTIFACT a07-long-run:render:1
+EVIDENCE technical_rendered (待人工试听)
+CAPABILITY_SNAPSHOT 2026-11-29T12:00:00.000Z ttl=30000ms
+CANDIDATE_BRANCHES A/B | diff:保留独立 branch_id 与 plan_version | B:adopted
+SEVEN_SCOPE_DIFF PASS
+AUDITION unavailable
+ANALYSIS available
+FEEDBACK accepted

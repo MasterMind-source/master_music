@@ -1,0 +1,592 @@
+import { projectIndependentOperation } from "../../integration-port/src/audio-operation.ts";
+import { randomUUID } from "node:crypto";
+import { extname } from "node:path";
+import type { CapabilityPort, CapabilityResponse } from "../../integration-port/src/index.ts";
+import type { MusicInvariantsMemory } from "../../music-domain/src/music-memory.ts";
+import { isWorkspaceRelativePath, resolveSafeWorkspaceWav, type LocalAudioPlayer } from "../../runtime-core/src/local-player.ts";
+import { listWorkbenchTasks, type WorkbenchState, type WorkbenchStatePatch, type WorkbenchStateStore } from "../../runtime-core/src/workbench-state.ts";
+import { redactSecretsAndHostPaths } from "../../runtime-core/src/security.ts";
+import { buildTrackRoleMap, discoverHqPacks, type WorkbenchTrack } from "./hq-packs.ts";
+import type { AudioReadingStore, AudioSourceLocator, AudioReadingOverrides } from "../../runtime-core/src/audio-reading-store.ts";
+import { redactAudioReading, toAuthorizedAudioRef } from "../../runtime-core/src/audio-reference.ts";
+import { describeReadingOverrides, parseReadingOverrides, renderAudioReadingCard } from "./audio-reading-card.ts";
+import { compactToolPayload, normalizeBatchSteps } from "./context-optimizer.ts";
+
+export type WorkbenchNotify = (message: string, level?: "info" | "warning" | "error") => void;
+type ToolInvoker = (tool: string, operationId: string, input: Record<string, unknown>) => Promise<CapabilityResponse>;
+
+export async function reopenWorkbenchProject(port: CapabilityPort, projectRef: string) {
+  if (!isWorkspaceRelativePath(projectRef)) throw new Error("工作台工程引用无效");
+  const open = await port.invoke({ operation: "project", operation_id: "tui:resume:" + randomUUID(), input: { action: "open", project_ref: projectRef } });
+  if (open.status !== "succeeded") throw new Error(open.error_code ?? open.summary);
+  const summary = await port.invoke({ operation: "inspect_view", operation_id: "tui:resume:" + randomUUID(), input: { view: "summary", include_notes: false } });
+  const body = summary.result as Summary | undefined;
+  const project = open.result as { project_ref?: string; session_id?: string } | undefined;
+  const revision = summary.revision ?? body?.revision;
+  if (summary.status !== "succeeded" || project?.project_ref !== projectRef || !body?.session_id ||
+    body.session_id !== project.session_id || !Array.isArray(body.tracks) || typeof revision !== "number" ||
+    !Number.isSafeInteger(revision) || revision < 0) {
+    throw new Error(summary.error_code ?? "工程摘要校验失败");
+  }
+  return { ...body, session_id: body.session_id, revision };
+}
+
+export interface Summary {
+  readonly session_id?: string;
+  readonly tracks?: readonly WorkbenchTrack[];
+  readonly revision?: number;
+  readonly timeline?: { bpm?: number };
+}
+
+interface CommandOptions {
+  readonly taskId: string;
+  readonly engineKind: WorkbenchState["engine_kind"];
+  readonly invoke: ToolInvoker;
+  readonly memory: MusicInvariantsMemory;
+  readonly store?: WorkbenchStateStore;
+  readonly initialState?: WorkbenchState;
+  readonly resumedSummary?: Summary;
+  readonly player?: LocalAudioPlayer;
+  readonly workspace?: string;
+  readonly allowedAudioDirs?: readonly string[];
+  readonly audioReadings?: AudioReadingStore;
+  readonly packsRoot?: string;
+  readonly workbenchesRoot?: string;
+  readonly onArtifact?: (body: Record<string, unknown>) => void;
+  readonly transportTool?: "music_audition" | "music_audition_render";
+}
+
+export const AUDIO_READING_GUIDANCE =
+  'For audio references, use music_analyze(mode="audio_read") with an authorized ref:// reference_path or a project-relative artifact. ' +
+  'Prefer music_style(action="learn_audio") and music_style(action="learn_form_audio") to infer style and form directly from audio; use expected_sha256 and calibrated overrides when reusing a reading. ' +
+  'Use music_analyze(mode="audio_transcribe", list_providers_only=true) to check mounted transcription engines before choosing one. Select basic_pitch_onnx for solo audio or demucs_basic_pitch for a full mix only when available; external weights are not assumed installed. ' +
+  'Use music_analyze(mode="audio_transcribe") for draft MIDI, with output_artifact only when a disk output is requested. Always state transcription_tier, limitations and the need for human audition. ' +
+  'Call all four audio operations separately from music_batch. Distinguish measured facts from musical inferences, and ask the user to confirm low-confidence or unknown findings by listening. ' +
+  'Prefer user_overrides from <audio_reading_overrides> for the matching reading_key. Re-read with bpm_hint or meter_hint before relying on beat grids or chords after those corrections. ' +
+  'For dense section timelines, columns describe each row and chord_symbols, when present, maps the encoded chord characters to chord names. ';
+
+export const WORKBENCH_COMMANDS = {
+  play: "本地试听 /play [start_bar end_bar | project_rel_wav]",
+  stop: "停止试听",
+  pack: "HQ Sound Pack /pack [list | use <pack_id>]",
+  tracks: "查看音轨、音色与混音摘要",
+  export: "导出 /export [wav|midi|stems] [name]",
+  read: "/read <path|current|list|fix> 阅读音频与校准",
+  "learn-audio": "/learn-audio <last|audio_id|path> [style=<id>] [form=<id>] [assist=none|auto|basic_pitch_onnx|demucs_basic_pitch] 反推风格与曲式",
+  transcribe: "/transcribe providers | <last|audio_id|path> [provider=auto|deterministic_draft|basic_pitch_onnx|demucs_basic_pitch] [out=<file.mid>]",
+  tasks: "列出工作台任务及续作命令",
+} as const;
+
+export class WorkbenchCommands {
+  private readonly options: CommandOptions;
+  private state: WorkbenchState;
+  private summary: Summary;
+  private projectRef?: string;
+  private transport = "idle";
+  private playRequest = 0;
+  private importedPackIds: string[] = [];
+
+  constructor(options: CommandOptions) {
+    this.options = options;
+    this.state = options.initialState ?? {
+      schema_version: 1, task_id: options.taskId, engine_kind: options.engineKind, updated_at: "",
+    };
+    this.summary = options.resumedSummary ?? {};
+    if (options.resumedSummary) this.projectRef = this.state.active_project_ref;
+  }
+
+  get status() {
+    const local = this.options.player?.status.state;
+    return {
+      playState: this.options.engineKind === "lite" || local === "playing" ? local ?? "unavailable" : this.transport,
+      pack: this.state.active_pack_id,
+      tracks: this.summary.tracks?.length ?? 0,
+      bpm: this.summary.timeline?.bpm,
+      revision: this.summary.revision ?? 0,
+      project: this.projectRef ? this.state.active_project_name ?? this.projectRef : undefined,
+      artifact: this.projectRef ? this.state.last_exported_artifact : undefined,
+    };
+  }
+
+  private async update(patch: WorkbenchStatePatch): Promise<void> {
+    this.state = this.options.store ? await this.options.store.update(patch) : { ...this.state, ...patch };
+  }
+
+  private async call(tool: string, input: Record<string, unknown>): Promise<CapabilityResponse> {
+    const result = await this.options.invoke(tool, "tui:" + randomUUID(), input);
+    await this.observe(tool, input, result);
+    return result;
+  }
+
+  async observe(tool: string, args: Record<string, unknown>, result: Pick<CapabilityResponse, "result" | "revision" | "status">): Promise<void> {
+    const body = (result.result ?? {}) as Record<string, any>;
+    if (tool === "music_batch" && Array.isArray(body.steps)) {
+      const sent = normalizeBatchSteps(args.steps);
+      for (const step of body.steps) {
+        const params = sent[step.index];
+        const response = step.response;
+        if (!params || !response || response.error_code || ["failed", "rejected", "uncertain"].includes(response.status)) continue;
+        await this.observe(String(params.op), params, {
+          status: response.partial_failure ? "partial_failure" : "succeeded", result: response, revision: response.revision,
+        });
+      }
+    }
+    if (projectIndependentOperation(tool, args) || ["audio_reading", "audio_transcription_providers", "audio_transcription", "audio_style_learning", "audio_form_learning"].includes(body.report_kind)) {
+      if (result.status === "succeeded" && !body.error_code && body.report_kind === "audio_reading") {
+        await this.options.audioReadings?.saveReport(body, compactToolPayload("music_analyze", body), {
+          source_locator: this.sourceLocator(args),
+          hints: { ...(typeof args.bpm_hint === "number" ? { bpm_hint: args.bpm_hint } : {}),
+            ...(args.meter_hint ? { meter_hint: args.meter_hint as AudioReadingOverrides["meter"] } : {}) },
+        });
+      }
+      return;
+    }
+    if (result.status !== "succeeded") return;
+    const action = args.action;
+    const changedProject = tool === "music_project" && (action === "create" || action === "open") ||
+      tool === "music_create_project" || tool === "music_open_project";
+    const closed = tool === "music_project" && action === "close" || tool === "music_close_project";
+    if (changedProject || closed) {
+      const projectRef = changedProject && typeof body.project_ref === "string" && isWorkspaceRelativePath(body.project_ref)
+        ? body.project_ref : undefined;
+      const sameProject = projectRef !== undefined && projectRef === this.projectRef;
+      await this.stopLocal();
+      this.projectRef = projectRef;
+      this.transport = "idle";
+      this.summary = {};
+      await this.update({
+        engine_kind: this.options.engineKind,
+        active_project_ref: projectRef,
+        active_project_name: projectRef
+          ? (typeof args.name === "string" ? args.name : sameProject ? this.state.active_project_name : projectRef.split("/").at(-1))
+          : undefined,
+        ...(!sameProject ? {
+          last_exported_artifact: undefined, last_exported_workspace_artifact: undefined, last_exported_revision: undefined,
+          last_mix_wav_artifact: undefined, last_mix_wav_workspace_artifact: undefined,
+          last_mix_wav_revision: undefined, last_mix_wav_sha256: undefined,
+        } : {}),
+      });
+    }
+    const revision = result.revision ?? body.revision;
+    if (typeof revision === "number") this.summary = { ...this.summary, revision };
+    if (Array.isArray(body.tracks)) this.summary = { ...this.summary, tracks: body.tracks };
+    if (typeof body.timeline?.bpm === "number") this.summary = { ...this.summary, timeline: { bpm: body.timeline.bpm } };
+    if (tool === "music_sound" && action === "pack_apply" && typeof args.pack_id === "string") {
+      await this.update({ active_pack_id: args.pack_id });
+    }
+    if ((tool === "music_audition" || tool === "music_audition_render") && typeof body.state === "string") {
+      this.transport = body.state;
+    }
+    if (tool !== "music_export_artifact" && !(tool === "music_audition_render" && typeof action === "string" && action.startsWith("export_"))) return;
+    this.options.onArtifact?.(body);
+    const artifact = Array.isArray(body.stems) ? body.stems[0] : body;
+    if (!this.projectRef || !artifact || typeof artifact.workspace_artifact !== "string" ||
+      !isWorkspaceRelativePath(artifact.workspace_artifact) || !artifact.workspace_artifact.startsWith(this.projectRef + "/")) return;
+    // Range previews have their own filenames and do not replace the full preview.
+    if (typeof args.artifact === "string" && /^artifacts\/_preview_b\d+_\d+\.wav$/u.test(args.artifact)) return;
+    const fullMix = (tool === "music_audition_render" && action === "export_wav" ||
+      tool === "music_export_artifact" && (args.format ?? "wav") === "wav") &&
+      !["start_bar", "end_bar", "start_beat", "end_beat", "start_seconds", "end_seconds", "start_samples", "end_samples"]
+        .some((key) => args[key] !== undefined) &&
+      typeof artifact.artifact === "string" && isWorkspaceRelativePath(artifact.artifact) &&
+      extname(artifact.artifact).toLowerCase() === ".wav" &&
+      artifact.workspace_artifact === this.projectRef + "/" + artifact.artifact;
+    await this.update({
+      ...(fullMix ? {
+        last_mix_wav_artifact: artifact.artifact,
+        last_mix_wav_workspace_artifact: artifact.workspace_artifact,
+        last_mix_wav_revision: typeof revision === "number" ? revision : undefined,
+        last_mix_wav_sha256: typeof artifact.sha256 === "string" && /^[a-f0-9]{64}$/iu.test(artifact.sha256) ? artifact.sha256 : undefined,
+      } : {}),
+      last_exported_artifact: typeof artifact.artifact === "string" ? artifact.artifact : undefined,
+      last_exported_workspace_artifact: artifact.workspace_artifact,
+      last_exported_revision: typeof revision === "number" ? revision : undefined,
+    });
+  }
+
+  async readingOverridesContext(): Promise<string | undefined> {
+    const readings = await this.options.audioReadings?.list();
+    const overrides = readings?.flatMap(({ audio_id, reading_key, source_ref, user_overrides }) =>
+      user_overrides ? [{ audio_id, reading_key, source_ref, user_overrides }] : []);
+    return overrides?.length ? JSON.stringify(overrides).replaceAll("<", "\\u003c") : undefined;
+  }
+
+  async inspect(): Promise<Summary> {
+    const result = await this.call("music_inspect", { view: "summary", include_notes: false });
+    return { ...result.result as Summary, revision: result.revision ?? (result.result as Summary)?.revision };
+  }
+
+  private async play(args: string, notify: WorkbenchNotify): Promise<void> {
+    const { player, workspace } = this.options;
+    const ref = this.projectRef;
+    if (!ref || !workspace || !player) throw new Error("请打开工程后再试听");
+    const request = ++this.playRequest;
+    const input = args.trim();
+    const bars = input.match(/^(\d+)\s+(\d+)$/u);
+    if (input && !bars) {
+      if (!isWorkspaceRelativePath(input) || extname(input).toLowerCase() !== ".wav") {
+        throw new Error("用法 /play [start_bar end_bar | project_rel_wav]，小节从 0 开始");
+      }
+      await player.play(resolveSafeWorkspaceWav(workspace, ref + "/" + input, ref));
+      return;
+    }
+    const start = Number(bars?.[1]);
+    const end = Number(bars?.[2]);
+    if (bars && (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end <= start)) {
+      throw new Error("小节范围需要满足 0 ≤ start_bar < end_bar");
+    }
+    if (!bars) {
+      const { revision } = await this.inspect();
+      const cached = this.state.last_exported_workspace_artifact;
+      if (cached && revision !== undefined && revision === this.state.last_exported_revision) {
+        let file: string | undefined;
+        try { file = resolveSafeWorkspaceWav(workspace, cached, ref); } catch {}
+        if (file && request === this.playRequest) {
+          await player.play(file);
+          return;
+        }
+      }
+    }
+    if (request !== this.playRequest) return;
+    notify("正在渲染试听 WAV…");
+    const result = await this.call("music_audition_render", {
+      action: "export_wav", artifact: bars ? "artifacts/_preview_b" + start + "_" + end + ".wav" : "artifacts/_preview_latest.wav",
+      ...(bars ? { start_bar: start, end_bar: end } : {}),
+    });
+    const artifact = (result.result as { workspace_artifact?: string })?.workspace_artifact;
+    if (request !== this.playRequest) return;
+    if (this.projectRef !== ref || !artifact) throw new Error("当前工程的渲染结果缺少工作区 WAV 路径");
+    await player.play(resolveSafeWorkspaceWav(workspace, artifact, ref));
+  }
+
+  private async stopLocal(): Promise<void> {
+    this.playRequest += 1;
+    await this.options.player?.stop();
+  }
+
+  async audition(args: string, notify: WorkbenchNotify): Promise<void> {
+    const [action = "status", ...rest] = args.trim().split(/\s+/u).filter(Boolean);
+    try {
+      if (this.options.engineKind === "lite") {
+        if (action === "play") await this.play(rest.join(" "), notify);
+        else if (action === "stop" || action === "pause") await this.stopLocal();
+        else if (action === "seek" || action === "loop") notify("Lite 区间试听请用 /play <start_bar> <end_bar>（从 0 开始）");
+        else if (action === "status") {
+          const status = this.options.player?.status;
+          notify(["本地试听 " + (status?.state ?? "unavailable"), status?.state === "playing" ? status.elapsedSeconds + "s" : "", status?.error].filter(Boolean).join(" | "));
+        } else throw new Error("用法 /audition play|stop|pause|status|seek|loop");
+        return;
+      }
+      const tool = this.options.transportTool ?? "music_audition_render";
+      const [first, last] = rest;
+      const input = tool === "music_audition" ? { action } : { action: "audition", transport_action: action };
+      const result = await this.call(tool, {
+        ...input,
+        ...(action === "seek" ? { start_beat: Number(first ?? 0) } : {}),
+        ...(action === "loop" ? {
+          enabled: first !== "off" && first !== "false",
+          ...(last !== undefined ? { start_beat: Number(first), end_beat: Number(last) } : {}),
+        } : {}),
+      });
+      const body = result.result as { availability?: string; error_code?: string; state?: string; position_samples?: number; loop?: { enabled: boolean } };
+      if (body?.availability === "unavailable") {
+        this.transport = "unavailable";
+        notify("实时试听不可用 (" + (body.error_code ?? "unavailable") + ")，请用 /play", "warning");
+      } else {
+        this.transport = body?.state ?? action;
+        notify(["试听 " + action + " " + this.transport,
+          body?.position_samples !== undefined ? "pos=" + body.position_samples : "",
+          body?.loop ? "loop=" + (body.loop.enabled ? "on" : "off") : ""].filter(Boolean).join(" "));
+      }
+    } catch (error) {
+      notify(String(redactSecretsAndHostPaths(String(error))), "error");
+    }
+  }
+
+  async completions(command: keyof typeof WORKBENCH_COMMANDS, prefix: string) {
+    let values: string[] = [];
+    if (command === "play") {
+      const ref = this.projectRef;
+      const artifact = this.state.last_exported_workspace_artifact;
+      values = ["0 4", ...(ref && artifact?.startsWith(ref + "/") && extname(artifact).toLowerCase() === ".wav"
+        ? [artifact.slice(ref.length + 1)] : [])];
+    }
+    if (command === "read") values = ["current", "list", "fix last"];
+    if (command === "export") values = ["wav", "midi", "stems"];
+    if (command === "pack") {
+      const ids = new Set([...this.importedPackIds, ...(await this.localPacks()).map((pack) => pack.pack_id)]);
+      values = ["list", "use", ...[...ids].sort().map((id) => "use " + id)];
+    }
+    return values.filter((value) => value.startsWith(prefix)).map((value) => ({ value, label: value }));
+  }
+
+  private localPacks() {
+    return this.options.packsRoot ? discoverHqPacks(this.options.packsRoot) : Promise.resolve([]);
+  }
+
+  private async pack(args: string, notify: WorkbenchNotify): Promise<void> {
+    const [action = "list", id, extra] = args.trim().split(/\s+/u).filter(Boolean);
+    const local = await this.localPacks();
+    if (!(action === "list" && !id) && !(action === "use" && id && !extra)) {
+      throw new Error("用法 /pack [list | use <pack_id>]");
+    }
+    if (action === "list") {
+      notify("本地 HQ Sound Packs\n" + (local.map((pack) => pack.pack_id + " · " + pack.name + " [" + pack.formats.join("/") + "]").join("\n") || "无"));
+    }
+    if (this.options.engineKind !== "lite") {
+      notify("HQ Sound Pack 导入和套用使用 Lite 引擎，可用 --engine lite 启动", "warning");
+      return;
+    }
+    const listed = await this.call("music_sound", { action: "pack_list" });
+    const imported = (listed.result as { packs?: Array<{ pack_id: string; name?: string; roles?: Record<string, unknown> }> })?.packs ?? [];
+    this.importedPackIds = imported.map((pack) => pack.pack_id);
+    if (action === "list") {
+      notify("引擎已导入\n" + (imported.map((pack) => pack.pack_id + " · " + (pack.name ?? pack.pack_id)).join("\n") || "无"));
+      return;
+    }
+    const installed = imported.find((pack) => pack.pack_id === id);
+    const manifest = local.find((pack) => pack.pack_id === id);
+    if (!installed) {
+      if (!manifest) throw new Error("找不到 Sound Pack " + id);
+      await this.call("music_sound", { action: "pack_import", path: manifest.manifestPath, allow_external_paths: true });
+      this.importedPackIds.push(manifest.pack_id);
+    }
+    if (this.projectRef) {
+      const { tracks = [], revision } = await this.inspect();
+      if (tracks.length) {
+        let roles = installed ? installed.roles : manifest?.roles;
+        if (!roles) {
+          const result = await this.call("music_sound", { action: "pack_get", pack_id: id });
+          roles = (result.result as { pack?: { roles?: Record<string, unknown> } })?.pack?.roles;
+        }
+        const mapping = buildTrackRoleMap(tracks, roles ?? {});
+        const pairs = tracks.flatMap((track) => Object.hasOwn(mapping.trackRoleMap, track.track_id)
+          ? [mapping.trackRoleMap[track.track_id] + " → " + (track.name ?? track.track_id)] : []);
+        notify(["角色映射 " + (pairs.join("，") || "无"),
+          "缺少音轨的角色 " + (mapping.unmatchedRoles.join("，") || "无"),
+          "未匹配音轨 " + (mapping.unmatchedTracks.map((track) => track.name ?? track.track_id).join("，") || "无")].join("\n"));
+        if (!pairs.length) throw new Error("没有可安全套用的角色映射");
+        await this.call("music_sound", {
+          action: "pack_apply", pack_id: id, track_role_map: mapping.trackRoleMap, apply_default_mix: false,
+          ...(revision !== undefined ? { expected_revision: revision } : {}),
+        });
+      }
+    }
+    if (this.state.active_pack_id !== id) await this.update({ active_pack_id: id });
+    notify("已选择 Sound Pack " + id);
+  }
+
+  private sourceLocator(args: Record<string, unknown>): AudioSourceLocator | undefined {
+    if (typeof args.reference_path === "string" && this.options.workspace) {
+      return { kind: "reference", reference_path: toAuthorizedAudioRef(args.reference_path,
+        this.options.allowedAudioDirs ?? [], this.options.workspace) };
+    }
+    if (typeof args.artifact === "string" && isWorkspaceRelativePath(args.artifact) && this.projectRef) {
+      return { kind: "artifact", project_ref: this.projectRef, artifact: args.artifact };
+    }
+    return undefined;
+  }
+
+  private async audioSource(selector: string): Promise<{ input: Record<string, unknown>; overrides: AudioReadingOverrides }> {
+    if (selector !== "last" && !/^[a-f0-9]+(?::.*)?$/iu.test(selector)) {
+      if (!this.options.workspace) throw new Error("请以 --mode mcp 启动以使用音频工具");
+      return { input: { reference_path: toAuthorizedAudioRef(selector, this.options.allowedAudioDirs ?? [], this.options.workspace) }, overrides: {} };
+    }
+    const entry = await this.options.audioReadings?.requireSource(selector);
+    if (!entry) throw new Error("音频阅读存储不可用");
+    const locator = entry.source_locator;
+    let source: Record<string, unknown>;
+    if (locator.kind === "reference") {
+      if (!this.options.workspace) throw new Error("音频授权工作区不可用");
+      source = { reference_path: toAuthorizedAudioRef(locator.reference_path, this.options.allowedAudioDirs ?? [], this.options.workspace) };
+    } else {
+      if (!this.projectRef || this.projectRef !== locator.project_ref) throw new Error("来源工程与活动工程不一致，请重新 /read 或直接传路径");
+      source = { artifact: locator.artifact };
+    }
+    // Revalidate persisted calibration; private notes and timestamps never go on the wire.
+    const raw = entry.user_overrides;
+    const bpm = raw?.bpm;
+    const meter = raw?.meter;
+    const key = raw?.key_string;
+    const filtered = {
+      ...(typeof bpm === "number" && Number.isFinite(bpm) && bpm >= 40 && bpm <= 240 ? { bpm } : {}),
+      ...(typeof key === "string" && /^[A-G][#b]?(?: major| minor)?$/u.test(key) ? { key_string: key } : {}),
+      ...(meter && ["3/4", "4/4", "6/8"].includes(meter.numerator + "/" + meter.denominator)
+        ? { meter: { numerator: meter.numerator, denominator: meter.denominator } } : {}),
+    };
+    const range = entry.analyzed_range_seconds ?? entry.report.analyzed_range_seconds as { start: number; end: number } | undefined;
+    return { input: { ...source, expected_sha256: entry.sha256,
+      ...(range ? { start_seconds: range.start, end_seconds: range.end } : {}),
+      ...(entry.hints?.bpm_hint !== undefined ? { bpm_hint: entry.hints.bpm_hint } : {}),
+      ...(entry.hints?.meter_hint ? { meter_hint: entry.hints.meter_hint } : {}),
+      ...(filtered.bpm !== undefined ? { bpm_hint: filtered.bpm } : {}),
+      ...(filtered.meter ? { meter_hint: filtered.meter } : {}),
+    }, overrides: filtered };
+  }
+
+  private async learnOrTranscribe(command: "learn-audio" | "transcribe", args: string, notify: WorkbenchNotify): Promise<void> {
+    // A quoted source may contain spaces. Options are strictly key=value tokens.
+    const match = /^\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|(\S+))(?:\s+(.*))?$/u.exec(args);
+    if (!match) throw new Error(WORKBENCH_COMMANDS[command]);
+    const selector = match[1] ?? match[2] ?? match[3];
+    const options = new Map<string, string>();
+    for (const token of match[4]?.trim().split(/\s+/u).filter(Boolean) ?? []) {
+      const option = /^(style|form|out|provider|assist)=([^=]+)$/u.exec(token);
+      const allowed = command === "transcribe" ? ["out", "provider"] : ["style", "form", "assist"];
+      if (!option || options.has(option[1]) || !allowed.includes(option[1])) {
+        throw new Error(WORKBENCH_COMMANDS[command]);
+      }
+      options.set(option[1], option[2]);
+    }
+    const provider = options.get("provider");
+    if (provider && !["auto", "deterministic_draft", "basic_pitch_onnx", "demucs_basic_pitch"].includes(provider)) throw new Error(WORKBENCH_COMMANDS.transcribe);
+    const assist = options.get("assist");
+    if (assist && !["none", "auto", "basic_pitch_onnx", "demucs_basic_pitch"].includes(assist)) throw new Error(WORKBENCH_COMMANDS[command]);
+    if (command === "transcribe" && args.trim() === "providers") {
+      const result = await this.call("music_analyze", { mode: "audio_transcribe", list_providers_only: true });
+      if (result.status !== "succeeded") throw new Error(result.error_code ?? result.summary);
+      const body = result.result as Record<string, any>;
+      const providers = Array.isArray(body.providers) ? body.providers : [];
+      notify(providers.map((item: any) => [
+        `${item.id ?? "unknown"} · ${item.tier ?? "unknown"} · ${item.available ? "可用" : "不可用"}`,
+        item.device ? `设备 ${item.device === "cuda" ? "CUDA" : item.device.toUpperCase()}` : undefined,
+        item.reason ? String(redactAudioReading(item.reason)) : undefined,
+        item.install_hint ? `挂载指引：${String(redactAudioReading(item.install_hint))}` : undefined,
+      ].filter(Boolean).join("\n")).join("\n\n") || "未发现可用转谱引擎");
+      return;
+    }
+    const output = options.get("out");
+    if (output && (!/^[a-zA-Z0-9._-]{1,64}\.mid$/u.test(output) || output.includes(".."))) throw new Error("out 必须是受控的单个 .mid 文件名");
+    const { input, overrides } = await this.audioSource(selector);
+    if (command === "transcribe") {
+      const result = await this.call("music_analyze", { mode: "audio_transcribe", ...input,
+        ...(provider ? { provider } : {}), ...(output ? { output_artifact: output } : {}) });
+      if (result.status !== "succeeded") throw new Error(result.error_code ?? result.summary);
+      const body = result.result as Record<string, any>;
+      notify(["转谱层级 " + body.transcription_tier + " · Provider " + body.provider,
+        ...(Array.isArray(body.tracks) ? body.tracks.map((track: any) =>
+          track.name + " · 音符 " + track.note_count + " · 音域 " + (track.pitch_range?.join("–") ?? "未知")) : []),
+        ...(body.workspace_artifact || body.artifact ? ["MIDI 输出 " + (body.workspace_artifact ?? body.artifact)] : []),
+        ...(body.limitations ?? []).map((value: string) => "局限 " + value),
+        ...(body.warnings ?? []).map((value: string) => "提示 " + value), "需人工试听确认。",
+      ].join("\n"));
+      return;
+    }
+    for (const [kind, action] of [["style", "learn_audio"], ["form", "learn_form_audio"]] as const) {
+      const label = kind === "style" ? "风格" : "曲式";
+      try {
+        const id = options.get(kind);
+        const result = await this.call("music_style", { action, ...input, ...(Object.keys(overrides).length ? { overrides } : {}),
+          ...(kind === "style" && assist ? { transcription_assist: assist } : {}),
+          ...(id ? { save_as: id } : {}) });
+        if (result.status !== "succeeded") throw new Error(result.error_code ?? result.summary);
+        const body = result.result as Record<string, any>;
+        notify(label + (body.saved ? "已保存 " : "预览 ") + (body.profile?.[kind + "_id"] ?? body[kind + "_id"] ?? "") +
+          " · 置信度 " + body.confidence + (body.warnings?.length ? "\n提示 " + body.warnings.join(" · ") : "") + "\n需人工试听确认。");
+      } catch (error) {
+        notify(label + "失败：" + String(redactAudioReading(String(error))), "error");
+      }
+    }
+  }
+
+  private async read(args: string, notify: WorkbenchNotify): Promise<void> {
+    const store = this.options.audioReadings;
+    if (!store) throw new Error("音频阅读存储不可用");
+    const input = args.trim();
+    if (!input) throw new Error(WORKBENCH_COMMANDS.read);
+    if (input === "list") {
+      const entries = await store.list();
+      notify(entries.map((entry) => {
+        const musical = entry.report.musical as { tempo?: { bpm?: number }; key?: { key_string?: string } };
+        const range = entry.report.analyzed_range_seconds as { start: number; end: number };
+        const calibration = entry.user_overrides ? "已校准 " + describeReadingOverrides(entry.user_overrides) : "未校准";
+        return [entry.audio_id, entry.source_ref, range && range.start + "–" + range.end + "s",
+          musical?.tempo?.bpm && musical.tempo.bpm + " BPM", musical?.key?.key_string, calibration].filter(Boolean).join(" · ");
+      }).join("\n") || "暂无音频阅读记录");
+      return;
+    }
+    const fix = /^fix\s+(\S+)\s*(.*)$/u.exec(input);
+    if (input === "fix") throw new Error('用法 /read fix <audio_id|last> [bpm=120] [key="C major"] [meter=4/4]');
+    if (fix) {
+      const overrides = parseReadingOverrides(fix[2]);
+      const entry = await store.saveOverrides(fix[1], overrides);
+      notify("已校准 " + entry.audio_id + " · " + describeReadingOverrides(entry.user_overrides!));
+      if (overrides.bpm !== undefined || overrides.meter) notify("原拍网和和弦需要带新的 bpm_hint / meter_hint 重读。", "warning");
+      return;
+    }
+
+    let source: { artifact: string } | { reference_path: string };
+    if (input === "current") {
+      const artifact = this.state.last_mix_wav_artifact;
+      if (!this.projectRef || !artifact || !isWorkspaceRelativePath(artifact) || extname(artifact).toLowerCase() !== ".wav") {
+        throw new Error("当前工程尚无主混音 WAV，请先执行 /export wav");
+      }
+      const revision = Math.max(this.options.memory.snapshot().revision ?? -1, this.summary.revision ?? -1);
+      if (revision >= 0 && this.state.last_mix_wav_revision !== undefined && this.state.last_mix_wav_revision !== revision) {
+        notify("主混音 WAV 为 revision " + this.state.last_mix_wav_revision + "，当前工程为 revision " + revision, "warning");
+      }
+      source = { artifact };
+    } else {
+      if (!this.options.workspace) throw new Error("请以 --mode mcp 启动以阅读音频");
+      const path = /^(["'])(.*)\1$/u.exec(input)?.[2] ?? input;
+      source = { reference_path: toAuthorizedAudioRef(path, this.options.allowedAudioDirs ?? [], this.options.workspace) };
+    }
+    const result = await this.call("music_analyze", { mode: "audio_read", ...source });
+    if (result.status !== "succeeded") throw new Error(result.error_code ?? result.summary);
+    const report = redactAudioReading(result.result) as Record<string, unknown> | undefined;
+    if (report?.report_kind !== "audio_reading" || typeof report.reading_key !== "string") throw new Error("音频阅读结果无效");
+    const entry = await store.find(report.reading_key);
+    notify(renderAudioReadingCard(report, entry?.user_overrides));
+  }
+
+  async run(command: keyof typeof WORKBENCH_COMMANDS, args: string, notify: WorkbenchNotify): Promise<void> {
+    try {
+      if (command === "learn-audio" || command === "transcribe") await this.learnOrTranscribe(command, args, notify);
+      if (command === "read") await this.read(args, notify);
+      if (command === "play") await this.play(args, notify);
+      if (command === "stop") {
+        await this.stopLocal();
+        if (this.options.engineKind === "ardour" && (this.projectRef || this.options.workspace)) await this.audition("stop", notify);
+      }
+      if (command === "pack") await this.pack(args, notify);
+      if (command === "tracks") {
+        const { tracks = [] } = await this.inspect();
+        const locks = this.options.memory.snapshot().locked_scopes;
+        notify(tracks.map((track) => {
+          const locked = locks.some(({ target }) => target === "all" || target === track.track_id || target === track.name || target === track.role);
+          const binding = track.sound_binding;
+          const gain = track.mix?.volume_db ?? track.mix?.gain_db;
+          return [
+            (track.name ?? track.track_id) + " [" + track.track_id + "]", binding?.sound_id ? [binding.sound_id, binding.preset_id].filter(Boolean).join("/") : "",
+            track.note_count === undefined ? "" : "notes=" + track.note_count, gain === undefined ? "" : "gain=" + gain + "dB",
+            track.mix?.pan === undefined ? "" : "pan=" + track.mix.pan,
+            track.mix?.mute === undefined ? "" : "mute=" + track.mix.mute, track.mix?.solo === undefined ? "" : "solo=" + track.mix.solo,
+            locked ? "锁定" : "",
+          ].filter(Boolean).join(" | ");
+        }).join("\n") || "无音轨");
+      }
+      if (command === "export") {
+        const [format = "wav", name, extra] = args.trim().split(/\s+/u).filter(Boolean);
+        if (!["wav", "midi", "stems"].includes(format) || extra || (name && !/^[\p{L}\p{N}_-][\p{L}\p{N}_.-]*$/u.test(name))) {
+          throw new Error(WORKBENCH_COMMANDS.export);
+        }
+        const { revision = 0 } = await this.inspect();
+        const base = name ?? (format === "stems" ? "stems" : "mix_v" + revision);
+        const extension = format === "midi" ? ".mid" : ".wav";
+        const path = "artifacts/" + base;
+        const result = await this.call("music_audition_render", format === "stems"
+          ? { action: "export_all_stems", directory: path }
+          : { action: format === "midi" ? "export_midi" : "export_wav", artifact: path.toLowerCase().endsWith(extension) ? path : path + extension });
+        const body = result.result as { artifact?: string; stem_count?: number };
+        notify(format === "stems" ? "已导出 " + (body?.stem_count ?? 0) + " 个分轨至 " + path :
+          "已导出 " + (body?.artifact ?? path) + (format === "wav" ? "，可直接 /play" : ""));
+      }
+      if (command === "tasks") {
+        const tasks = this.options.workbenchesRoot ? await listWorkbenchTasks(this.options.workbenchesRoot) : [];
+        notify(tasks.join("\n") || "暂无工作台任务");
+      }
+    } catch (error) {
+      notify(String(["read", "learn-audio", "transcribe"].includes(command) ? redactAudioReading(String(error)) : redactSecretsAndHostPaths(String(error))), "error");
+    }
+  }
+}

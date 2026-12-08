@@ -1,0 +1,80 @@
+mod cli;
+mod dsp;
+mod model;
+mod protocol;
+mod sound;
+mod state;
+use std::io::{self, BufRead, Write};
+fn main() {
+    if std::env::var("HME_AUDIO_BACKEND").is_ok_and(|v| v.eq_ignore_ascii_case("jack")) {
+        eprintln!("realtime_backend_unavailable");
+        std::process::exit(2)
+    }
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if !args.is_empty() {
+        let q = serde_json::json!({"op":args[0]});
+        let (value, code) = match cli::run(&args) {
+            Ok(v) => (serde_json::json!({"status":"succeeded","result":v}), 0),
+            Err(e) => (protocol::failure(&q, &e), 1),
+        };
+        println!("{value}");
+        std::process::exit(code);
+    }
+    let mut engine = match protocol::Engine::new() {
+        Ok(e) => e,
+        Err(code) => {
+            eprintln!("{code}");
+            std::process::exit(1)
+        }
+    };
+    let stdin = io::stdin();
+    let mut stdout = io::BufWriter::new(io::stdout().lock());
+    let mut input = stdin.lock();
+    let mut line = Vec::new();
+    loop {
+        let response = match read_line(&mut input, &mut line) {
+            Ok(Some(true)) => protocol::failure(&serde_json::Value::Null, "request_too_large"),
+            Ok(Some(false)) => {
+                if line.iter().all(u8::is_ascii_whitespace) {
+                    continue;
+                }
+                match serde_json::from_slice(&line) {
+                    Ok(q) => engine.handle(q),
+                    Err(_) => protocol::failure(&serde_json::Value::Null, "invalid_request"),
+                }
+            }
+            Ok(None) | Err(_) => break,
+        };
+        if serde_json::to_writer(&mut stdout, &response).is_err()
+            || writeln!(stdout).is_err()
+            || stdout.flush().is_err()
+        {
+            break;
+        }
+        if engine.shutdown {
+            break;
+        }
+    }
+}
+
+// Drain oversized lines through the next delimiter without growing the allocation.
+fn read_line(input: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<Option<bool>> {
+    line.clear();
+    let mut oversized = false;
+    loop {
+        let buffer = input.fill_buf()?;
+        if buffer.is_empty() {
+            return Ok((oversized || !line.is_empty()).then_some(oversized));
+        }
+        let newline = buffer.iter().position(|&b| b == b'\n');
+        let end = newline.unwrap_or(buffer.len());
+        oversized |= line.len().saturating_add(end) > state::MAX_JSON_BYTES;
+        if !oversized {
+            line.extend_from_slice(&buffer[..end]);
+        }
+        input.consume(end + usize::from(newline.is_some()));
+        if newline.is_some() {
+            return Ok(Some(oversized));
+        }
+    }
+}

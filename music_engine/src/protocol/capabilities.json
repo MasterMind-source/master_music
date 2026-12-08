@@ -1,0 +1,108 @@
+{
+  "capabilities": [
+    {
+      "capability_id": "engine.session.lifecycle",
+      "availability": "available",
+      "limitations": [
+        "single writer",
+        "playback protects writes"
+      ]
+    },
+    {
+      "capability_id": "engine.session.recovery",
+      "availability": "available",
+      "limitations": [
+        "single writer",
+        "playback protects writes"
+      ]
+    },
+    {
+      "capability_id": "engine.timeline.tempo_meter",
+      "availability": "available",
+      "limitations": [
+        "single writer",
+        "playback protects writes"
+      ]
+    },
+    {
+      "capability_id": "engine.track.crud",
+      "availability": "available",
+      "limitations": [
+        "single writer",
+        "playback protects writes"
+      ]
+    },
+    {
+      "capability_id": "engine.midi.edit",
+      "availability": "available",
+      "limitations": [
+        "single writer",
+        "playback protects writes"
+      ]
+    },
+    {
+      "capability_id": "engine.audio.import",
+      "availability": "available",
+      "limitations": [
+        "single writer",
+        "playback protects writes"
+      ]
+    },
+    {
+      "capability_id": "engine.sound.catalog_bind",
+      "availability": "available",
+      "limitations": [
+        "single writer",
+        "playback protects writes"
+      ]
+    },
+    {
+      "capability_id": "engine.mix.control",
+      "availability": "available",
+      "limitations": [
+        "single writer",
+        "playback protects writes"
+      ]
+    },
+    {
+      "capability_id": "engine.transport.audition",
+      "availability": "unavailable",
+      "limitations": [
+        "single writer",
+        "playback protects writes"
+      ]
+    },
+    {
+      "capability_id": "engine.export.render",
+      "availability": "available",
+      "limitations": [
+        "single writer",
+        "playback protects writes"
+      ]
+    },
+    {
+      "capability_id": "engine.meta.discover_batch",
+      "availability": "available",
+      "limitations": [
+        "single writer",
+        "playback protects writes"
+      ]
+    }
+  ],
+  "sound_capabilities": {
+    "formats": [
+      "sf2",
+      "wavkit",
+      "sfz"
+    ],
+    "sampler_midi": [
+      "note_on",
+      "note_off",
+      "cc7",
+      "cc10",
+      "cc11",
+      "cc64",
+      "all_notes_off"
+    ]
+  }
+}

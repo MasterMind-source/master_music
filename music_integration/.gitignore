@@ -1,0 +1,12 @@
+node_modules/
+build/
+dist/
+*.wav
+*.mid
+*.lock
+*.tmp
+*.log
+.tmp/
+tmp/
+artifacts/
+projects/

@@ -1,0 +1,2 @@
+{"protocol_version":"aip-001/stdio-jsonl/0.1","request_id":"conflict-mix","operation_id":"op-conflict-mix","operation":"mix.set","payload":{"session_id":"sess-conflict","track_id":"trk-strings","volume_db":-6},"expected_revision":1,"cancel":{"requested":false},"deadline":{"timeout_ms":5000}}
+{"protocol_version":"aip-001/stdio-jsonl/0.1","request_id":"conflict-mix","operation_id":"op-conflict-mix","operation":"mix_set","status":"rejected","result":null,"error_class":"precondition","retry_hint":"stop_transport_then_read_summary_before_retry"}

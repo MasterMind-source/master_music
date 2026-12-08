@@ -1,0 +1,133 @@
+import type { AccompanimentTrack } from './arranger-engine.js';
+import { soundboxRoleBalance, type SoundboxBalancePolicy } from './arrangement-seam-core.js';
+import type { ArrangementSpec } from './arrangement-spec.js';
+import type { StyleBlueprint } from './style-engine.js';
+
+export interface SoundboxReverbPlan { readonly blend: number; readonly room_size: number }
+export type SoundboxMixProfile = 'v31_basic' | 'v32_glued';
+export interface SoundboxTrackMixPlan {
+  readonly track_id: string;
+  readonly role: string;
+  readonly pan: number;
+  readonly eq?: Record<string, number>;
+  readonly reverb?: SoundboxReverbPlan;
+  readonly gain_automation: readonly { section_id: string; start_bar: number; end_bar: number; gain_db: number }[];
+}
+
+const reverbByDepth: Readonly<Record<'front' | 'mid' | 'back', SoundboxReverbPlan>> = Object.freeze({
+  front: Object.freeze({ blend: 0.08, room_size: 0.55 }),
+  mid: Object.freeze({ blend: 0.18, room_size: 0.68 }),
+  back: Object.freeze({ blend: 0.32, room_size: 0.8 }),
+});
+
+const gluedReverbByDepth = Object.freeze({
+  front: Object.freeze({ blend: 0.03, room_size: 0.52 }),
+  mid: Object.freeze({ blend: 0.08, room_size: 0.58 }),
+  back: Object.freeze({ blend: 0.14, room_size: 0.64 }),
+});
+
+export function buildSoundboxMixPlan(
+  spec: ArrangementSpec, tracks: readonly AccompanimentTrack[], blueprint: StyleBlueprint,
+  opts: { engineKind?: 'lite' | 'ardour'; profile?: SoundboxMixProfile } = {},
+): {
+  readonly tracks: readonly SoundboxTrackMixPlan[];
+  readonly master_compressor?: Record<string, number>;
+  readonly master_limiter?: Record<string, number>;
+} {
+  const glued = opts.profile === 'v32_glued';
+  const energies = spec.section_plans.map((section) => blueprint.sections.find((item) => (item.id ?? item.name) === section.section_id)?.energy_target ?? 0.5);
+  const maxEnergy = Math.max(0.01, ...energies);
+  return {
+    tracks: tracks.map((track) => {
+      const budget = spec.soundbox_budget[track.role];
+      const depth = budget?.depth ?? 'mid';
+      const eq: Record<string, number> | undefined = track.role === 'lead' ? { enable: 1, low_gain: -2, band4_gain: -1 }
+        : track.role === 'bass' ? { enable: 1, low_gain: -1.5, band1_gain: -1.0 }
+        : track.role === 'strings' && glued ? { enable: 1, low_gain: -4.0, band1_gain: -3.5 }
+        : track.role === 'harmony' || track.role === 'strings'
+          ? { enable: 1, low_gain: -2, band3_gain: -1.5, band4_gain: -1.5 } : undefined;
+      const roomDepth = track.role === 'lead' ? 'front' : track.role === 'harmony' ? 'mid' : track.role === 'strings' ? 'back' : depth;
+      const reverb = glued
+        ? track.role === 'bass' || track.role === 'drums' ? undefined : gluedReverbByDepth[roomDepth]
+        : track.role === 'drums' || depth === 'front' ? undefined : reverbByDepth[depth];
+      return {
+        track_id: track.track_id,
+        role: track.role,
+        pan: Math.max(-1, Math.min(1, budget?.pan ?? 0)),
+        ...(glued && eq ? { eq } : {}),
+        ...(reverb ? { reverb } : {}),
+        gain_automation: spec.section_plans.map((section, index) => ({
+          section_id: section.section_id,
+          start_bar: section.start_bar,
+          end_bar: section.end_bar,
+          gain_db: Math.round(Math.max(-2, Math.min(0, (energies[index]! / maxEnergy - 1) * 2)) * 100) / 100,
+        })),
+      };
+    }),
+    ...(glued ? {
+      master_compressor: { enable: 1, threshold: -16, ratio: 2, attack: 15, release: 120, makeup: 0 },
+      master_limiter: { enable: 1, drive_db: 5.5, ceiling_db: -1.0, release_ms: 60.0 },
+    } : {}),
+  };
+}
+
+interface TrackAdvisory {
+  readonly track_id?: string;
+  readonly role: string;
+  readonly advisory_volume_db?: number | null;
+}
+
+export interface SoundboxCalibrationProbe extends TrackAdvisory {
+  readonly measured_peak_dbfs?: number | null;
+  readonly measured_rms_dbfs?: number | null;
+  readonly used_fallback?: boolean;
+  readonly warnings?: readonly string[];
+  readonly probe_flags?: readonly string[];
+  readonly error_code?: string;
+  readonly advisory_by_track?: readonly TrackAdvisory[];
+}
+
+export function computeSafeCalibratedGains(
+  probes: readonly SoundboxCalibrationProbe[], policy: SoundboxBalancePolicy,
+  opts: { target_rms_dbfs?: number } = {},
+): { gains_by_role: Record<string, number>; gains_by_track: Record<string, number>; skipped: SoundboxCalibrationProbe[] } {
+  const byRole = new Map<string, number>();
+  const byTrack = new Map<string, number>();
+  const skipped: SoundboxCalibrationProbe[] = [];
+  for (const probe of probes) {
+    const flags = [...(probe.warnings ?? []), ...(probe.probe_flags ?? [])];
+    if (probe.error_code || probe.used_fallback || flags.includes('probe_silent') || flags.includes('probe_fallback_used')) {
+      skipped.push(probe);
+      continue;
+    }
+    // Without a peak measurement, reserve headroom from full scale.
+    const measuredPeak = Number.isFinite(probe.measured_peak_dbfs) ? probe.measured_peak_dbfs! : 0;
+    const upper = Math.min(6, -3 - measuredPeak);
+    for (const entry of probe.advisory_by_track ?? [probe]) {
+      if (!Number.isFinite(entry.advisory_volume_db) || upper < -24) {
+        skipped.push(entry === probe ? probe : { ...probe, ...entry, advisory_by_track: undefined });
+        continue;
+      }
+      // The emitted advisory already includes the calibration policy's role offset.
+      const target = Number.isFinite(opts.target_rms_dbfs) && Number.isFinite(probe.measured_rms_dbfs)
+        ? opts.target_rms_dbfs! + soundboxRoleBalance(policy, entry.role).target_relative_rms_db - probe.measured_rms_dbfs!
+        : entry.advisory_volume_db!;
+      const gain = Math.max(-24, Math.min(upper, target));
+      byRole.set(entry.role, Math.min(byRole.get(entry.role) ?? gain, gain));
+      if (entry.track_id !== undefined) byTrack.set(entry.track_id, Math.min(byTrack.get(entry.track_id) ?? gain, gain));
+    }
+  }
+  return { gains_by_role: Object.fromEntries(byRole), gains_by_track: Object.fromEntries(byTrack), skipped };
+}
+
+export function computeSafeMasterTrimDb(
+  measuredPeakDbfs: number, currentMasterGainDb: number,
+  opts: { target_peak_dbfs?: number; max_master_gain_db?: number; min_master_gain_db?: number } = {},
+): number {
+  const current = Number.isFinite(currentMasterGainDb) ? currentMasterGainDb : 0;
+  if (!Number.isFinite(measuredPeakDbfs) || measuredPeakDbfs < -80) return current;
+  const target = Number.isFinite(opts.target_peak_dbfs) ? opts.target_peak_dbfs! : -1;
+  const max = Number.isFinite(opts.max_master_gain_db) ? opts.max_master_gain_db! : 6;
+  const min = Number.isFinite(opts.min_master_gain_db) ? Math.min(opts.min_master_gain_db!, max) : Math.min(-24, max);
+  return Math.max(min, Math.min(max, current + (target - measuredPeakDbfs)));
+}

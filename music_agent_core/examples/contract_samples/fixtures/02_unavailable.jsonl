@@ -1,0 +1,2 @@
+{"protocol_version":"aip-001/stdio-jsonl/0.1","request_id":"unavailable-play","operation_id":"op-unavailable-play","operation":"transport.play","payload":{"session_id":"sess-unavailable"},"expected_revision":0,"cancel":{"requested":false},"deadline":{"timeout_ms":5000}}
+{"protocol_version":"aip-001/stdio-jsonl/0.1","request_id":"unavailable-play","operation_id":"op-unavailable-play","operation":"play","status":"failed","result":null,"error_class":"unavailable","retry_hint":"use_offline_artifact_or_bind_a_realtime_backend"}

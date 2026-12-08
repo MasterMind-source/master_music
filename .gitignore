@@ -1,0 +1,18 @@
+# Dependencies & build outputs
+node_modules/
+target/
+dist/
+build/
+.tmp/
+__pycache__/
+*.pyc
+*.log
+
+# Local isolated runtimes, models, secrets & read-only references
+.amt_runtime/
+.env
+*.env
+ww.env
+archive/
+reference/
+docs/r00-evidence/

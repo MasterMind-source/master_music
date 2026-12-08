@@ -1,0 +1,1 @@
+{"compilerOptions":{"target":"ES2022","module":"NodeNext","moduleResolution":"NodeNext","strict":true,"esModuleInterop":true,"skipLibCheck":true,"forceConsistentCasingInFileNames":true,"outDir":"build","sourceMap":true,"types":["node"]},"include":["packages/**/*.ts","tests/**/*.ts","scripts/**/*.ts"]}

@@ -1,0 +1,431 @@
+import { ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import { existsSync } from 'node:fs';
+import path from 'node:path';
+import readline from 'node:readline';
+import { IntegrationError, failed, type ResourceBudgetDetails } from './contracts.js';
+import { Sandbox } from './sandbox.js';
+
+export interface AdapterOptions {
+  binary: string;
+  workspace: string;
+  backend?: 'dummy' | 'jack';
+  timeoutMs?: number;
+  soundRegistryPath?: string;
+  engineKind?: 'auto' | 'lite' | 'ardour';
+}
+
+export function engineKindFromEnv(value = process.env.HME_ENGINE_KIND): NonNullable<AdapterOptions['engineKind']> {
+  if (value === undefined || value === 'auto') return 'auto';
+  if (value === 'lite' || value === 'ardour') return value;
+  throw new IntegrationError('invalid_input', 'invalid_engine_kind', false, 'set_HME_ENGINE_KIND_to_auto_lite_or_ardour');
+}
+
+interface InflightEntry {
+  resolve: (value: any) => void;
+  reject: (err: unknown) => void;
+  timer: NodeJS.Timeout;
+}
+
+type LateSettlement = () => Promise<void>;
+
+const MUTATING_ENGINE_OPS = new Set([
+  'create',
+  'open',
+  'reopen',
+  'close',
+  'track_create',
+  'track_delete',
+  'midi_edit',
+  'midi_range_replace',
+  'sound_bind',
+  'sound_preset_set',
+  'sound_pack_apply',
+  'project_apply',
+  'mix_set',
+  'effect_attach',
+  'effect_set',
+  'effect_remove',
+  'save',
+  'timeline_set',
+  'set_timeline',
+]);
+
+export class EngineAdapter {
+  private proc?: ChildProcessWithoutNullStreams;
+  private processFinished?: Promise<void>;
+  private rl?: readline.Interface;
+  private inflight = new Map<string, InflightEntry>();
+  private readonly lateSettlements = new Map<string, LateSettlement>();
+  private queue: Promise<void> = Promise.resolve();
+  private counter = 0;
+  private allowUntaggedReplies = true;
+  private closed = false;
+  private revision = 0;
+  private sessionId?: string;
+  private readonly createdMidiTracks = new Set<string>();
+  private sandbox: Sandbox;
+  private projectPath?: string;
+  private stderrTail = '';
+  private backendUnavailable = false;
+  private readonly engineKind: 'lite' | 'ardour';
+  private readonly configuredEngineKind: NonNullable<AdapterOptions['engineKind']>;
+  private restartRequired = false;
+  private soundRegistryPath?: string;
+  private allowedPackRoots: string[] = [];
+
+  constructor(private opts: AdapterOptions) {
+    this.sandbox = new Sandbox(opts.workspace);
+    const lib = path.join(path.dirname(path.resolve(opts.binary)), 'ardour-9.10', 'lib', 'ardour9');
+    this.configuredEngineKind = opts.engineKind ?? engineKindFromEnv();
+    this.engineKind = this.configuredEngineKind !== 'auto'
+      ? this.configuredEngineKind
+      : existsSync(lib) ? 'ardour' : 'lite';
+  }
+
+  async start(): Promise<void> {
+    await this.sandbox.init();
+    if (!this.allowedPackRoots.length) this.allowedPackRoots = this.sandbox.allowedPackRoots();
+    const binaryPath = path.resolve(this.opts.binary);
+    const prefix = path.dirname(binaryPath) + '/ardour-9.10';
+    const lib = prefix + '/lib/ardour9';
+    const env: NodeJS.ProcessEnv = { ...process.env };
+    delete env.DISPLAY;
+    delete env.WAYLAND_DISPLAY;
+    const ardourEnv = {
+      ARDOUR_DATA_PATH: prefix + '/share/ardour9',
+      ARDOUR_CONFIG_PATH: prefix + '/etc',
+      ARDOUR_DLL_PATH: lib,
+      LV2_PATH: `${lib}/LV2:/usr/lib64/lv2`,
+      VAMP_PATH: lib + '/vamp',
+      E02_ARDOUR_LOCALE: prefix + '/share/ardour9/locale',
+      LD_LIBRARY_PATH: `${lib}:${env.LD_LIBRARY_PATH ?? ''}`,
+    };
+    if (this.engineKind === 'ardour') {
+      Object.assign(env, ardourEnv);
+    } else {
+      for (const key of Object.keys(env)) {
+        if (key.startsWith('ARDOUR_') || Object.hasOwn(ardourEnv, key)) delete env[key];
+      }
+    }
+    Object.assign(env, {
+      HME_AUDIO_BACKEND: this.opts.backend ?? 'dummy',
+      HME_SOUND_REGISTRY: this.soundRegistryPath ??= this.getSoundRegistryPath(),
+    });
+    if (this.engineKind === 'lite') {
+      env.HME_ALLOWED_SOUND_DIRS = this.allowedPackRoots.join(path.delimiter);
+    }
+
+    this.proc = spawn(binaryPath, [], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    this.processFinished = new Promise<void>((resolve) => this.proc!.once('close', resolve));
+    this.proc.on('error', (error) => { this.stderrTail = String(error); });
+    this.proc.stdin.on('error', () => {});
+    this.proc.stderr.on('data', (chunk: Buffer | string) => {
+      this.stderrTail = (this.stderrTail + String(chunk)).slice(-8192);
+      if (/(?:realtime|audio)_backend_unavailable/i.test(this.stderrTail)) {
+        this.backendUnavailable = true;
+      }
+    });
+
+    this.rl = readline.createInterface({ input: this.proc.stdout });
+    this.rl.on('line', (line) => {
+      let parsed: any;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        return;
+      }
+
+      const respId = typeof parsed?.request_id === 'string' ? parsed.request_id : undefined;
+      if (respId && this.inflight.has(respId)) {
+        const entry = this.inflight.get(respId)!;
+        this.inflight.delete(respId);
+        clearTimeout(entry.timer);
+        entry.resolve(parsed);
+        return;
+      }
+      if (respId && this.lateSettlements.has(respId)) {
+        const settle = this.lateSettlements.get(respId)!;
+        this.lateSettlements.delete(respId);
+        void settle().catch(() => {});
+        return;
+      }
+
+      // Compatibility fallback for legacy mocks that omit request_id:
+      // After a timeout an untagged reply could belong to an earlier write.
+      if (!respId && this.allowUntaggedReplies && this.inflight.size === 1) {
+        const [onlyKey, entry] = this.inflight.entries().next().value as [string, InflightEntry];
+        this.inflight.delete(onlyKey);
+        clearTimeout(entry.timer);
+        entry.resolve(parsed);
+      }
+    });
+
+    this.proc.on('close', () => {
+      this.restartRequired = true;
+      for (const settle of this.lateSettlements.values()) void settle().catch(() => {});
+      this.lateSettlements.clear();
+      const closeEnvelope = this.backendUnavailable
+        ? failed('unknown', 'unknown', {
+            error_code: 'realtime_backend_unavailable',
+            error_category: 'unavailable',
+            retryable: true,
+            recovery_hint: 'restart_with_dummy_or_a_working_jack_pipewire_backend',
+          })
+        : failed('unknown', 'unknown', {
+            error_code: 'engine_exit',
+            error_category: 'uncertain',
+            retryable: true,
+            recovery_hint: 'RECOVERY_REQUIRED_reopen_and_inspect_disk_state',
+          });
+
+      const entries = [...this.inflight.entries()];
+      this.inflight.clear();
+      for (const [, entry] of entries) {
+        clearTimeout(entry.timer);
+        entry.resolve(closeEnvelope);
+      }
+    });
+
+    try {
+      await this.call('ping');
+      const discovery = await this.call('discover');
+      if (this.configuredEngineKind !== 'auto') {
+        const version = discovery?.engine_version;
+        const prefix = this.engineKind === 'lite' ? 'music-engine-' : 'headless-music-engine-';
+        const capabilities = discovery?.capabilities;
+        if (typeof version !== 'string' || !version.startsWith(prefix) ||
+            discovery.protocol?.name !== 'stdio-jsonl' || !Array.isArray(capabilities) || !capabilities.length) {
+          throw new IntegrationError('precondition', 'engine_kind_mismatch', false, 'check_HME_BINARY_and_HME_ENGINE_KIND');
+        }
+      }
+    } catch (e) {
+      await this.stopProcess().catch(() => {});
+      if (this.backendUnavailable) {
+        throw new IntegrationError(
+          'unavailable',
+          'realtime_backend_unavailable',
+          true,
+          'restart_with_dummy_or_a_working_jack_pipewire_backend',
+        );
+      }
+      throw e;
+    }
+  }
+
+  private nextRequestId(): string {
+    return `integration-${++this.counter}-${crypto.randomUUID()}`;
+  }
+
+  private enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(task, task);
+    this.queue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  async raw(op: string, body: any = {}, { timeoutMs } = { timeoutMs: this.opts.timeoutMs ?? 30000 }): Promise<any> {
+    return this.enqueue(() => this.request(op, body, timeoutMs));
+  }
+
+  private async request(
+    op: string, body: any, timeoutMs = this.opts.timeoutMs ?? 30000, onLateSettlement?: LateSettlement,
+  ): Promise<any> {
+    if (!this.proc || this.closed) {
+      throw new IntegrationError('precondition', 'engine_not_running');
+    }
+    if (this.proc.exitCode !== null || this.proc.signalCode !== null) {
+      if (this.backendUnavailable) {
+        throw new IntegrationError(
+          'unavailable',
+          'realtime_backend_unavailable',
+          true,
+          'restart_with_dummy_or_a_working_jack_pipewire_backend',
+        );
+      }
+      throw new IntegrationError(
+        'uncertain',
+        'engine_exit',
+        true,
+        'RECOVERY_REQUIRED_reopen_and_inspect_disk_state',
+      );
+    }
+
+    const request_id = this.nextRequestId();
+    const req = { request_id, op, ...body };
+
+    const response = await new Promise<any>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.restartRequired = true;
+        this.allowUntaggedReplies = false;
+        this.inflight.delete(request_id);
+        if (onLateSettlement) this.lateSettlements.set(request_id, onLateSettlement);
+        reject(
+          new IntegrationError(
+            'uncertain',
+            'RECOVERY_REQUIRED',
+            true,
+            'RECOVERY_REQUIRED_reopen_and_inspect_disk_state_before_retrying',
+          ),
+        );
+      }, timeoutMs);
+      this.inflight.set(request_id, { resolve, reject, timer });
+      try {
+        this.proc!.stdin.write(JSON.stringify(req) + '\n');
+      } catch (err) {
+        this.inflight.delete(request_id);
+        clearTimeout(timer);
+        reject(err);
+      }
+    });
+
+    const clean = this.sandbox.sanitize(response);
+    if (clean.status === 'succeeded' && ['create', 'open', 'reopen'].includes(op)) {
+      this.projectPath = body.path ?? this.projectPath;
+      this.sessionId = clean.result?.session_id ?? this.sessionId;
+      if (this.sessionId && this.projectPath) {
+        this.sandbox.register(this.sessionId, this.projectPath);
+      }
+    }
+    if (clean.status === 'succeeded' && op === 'close') {
+      this.sessionId = undefined;
+    }
+    return clean;
+  }
+
+  async call(op: string, body: any = {}, expectedRevision?: number, onLateSettlement?: LateSettlement): Promise<any> {
+    return this.enqueue(async () => {
+      this.checkRevision(expectedRevision);
+      const mutates = MUTATING_ENGINE_OPS.has(op);
+      try {
+        const r = await this.request(op, body, undefined, onLateSettlement);
+        if (r.status !== 'succeeded') {
+          const e = r.error ?? {
+            error_code: r.error_code ?? 'engine_failed',
+            error_category: r.error_category ?? 'execution_failed',
+            retryable: r.retryable ?? false,
+            recovery_hint: r.recovery_hint ?? 'inspect_the_error_and_retry_only_after_the_precondition_is_resolved',
+          };
+          if (e.error_code === 'resource_budget_exceeded') {
+            // Lite sends budget counters at the top level. Only expose the documented fields.
+            const { scope, limit_bytes, requested_bytes } = e.details ?? r.details ?? r;
+            const details: Partial<ResourceBudgetDetails> = {};
+            if (scope === 'instrument' || scope === 'render' || scope === 'process') details.scope = scope;
+            if (Number.isInteger(limit_bytes) && limit_bytes >= 0) details.limit_bytes = limit_bytes;
+            if (Number.isInteger(requested_bytes) && requested_bytes >= 0) details.requested_bytes = requested_bytes;
+            throw new IntegrationError('invalid_input', e.error_code, details.scope === 'process',
+              'reduce_sound_residency_or_release_concurrent_renders', details);
+          }
+          throw new IntegrationError(e.error_category, e.error_code, e.retryable, e.recovery_hint, e);
+        }
+        if (['create', 'open', 'reopen', 'close'].includes(op)) this.createdMidiTracks.clear();
+        if (op === 'track_create' && (r.result?.kind ?? body.kind) === 'midi' && r.result?.track_id) {
+          this.createdMidiTracks.add(r.result.track_id);
+        }
+        if (op === 'track_delete') this.createdMidiTracks.delete(body.track_id);
+        if (mutates) this.revision += 1;
+        return r.result;
+      } catch (error) {
+        if (mutates && error instanceof IntegrationError && ['uncertain', 'partial_failure'].includes(error.category)) {
+          this.revision += 1;
+        }
+        throw error;
+      }
+    });
+  }
+
+  checkRevision(expectedRevision?: number): void {
+    if (expectedRevision !== undefined && expectedRevision !== this.getRevision()) {
+      throw new IntegrationError('conflict', 'stale_expected_revision', true, 'refresh_session_summary_and_retry');
+    }
+  }
+
+  getProjectPath(): string | undefined {
+    return this.projectPath;
+  }
+
+  getSandbox(): Sandbox {
+    return this.sandbox;
+  }
+
+  getEngineKind(): 'lite' | 'ardour' {
+    return this.engineKind;
+  }
+
+  getConfiguredEngineKind(): NonNullable<AdapterOptions['engineKind']> {
+    return this.configuredEngineKind;
+  }
+
+  getSoundRegistryPath(): string {
+    return this.soundRegistryPath ?? path.resolve(
+      process.env.HME_SOUND_REGISTRY ?? this.opts.soundRegistryPath ?? path.join(this.sandbox.root, 'sound_registry.json'),
+    );
+  }
+
+  getAllowedPackRoots(): string[] {
+    return [...this.allowedPackRoots];
+  }
+
+  async restartForRecovery(): Promise<boolean> {
+    if (!this.restartRequired) return false;
+    // Do not send a recovery request while an earlier timed-out request could still be running.
+    await this.stopProcess();
+    this.allowUntaggedReplies = true;
+    this.backendUnavailable = false;
+    this.stderrTail = '';
+    this.restartRequired = false;
+    try {
+      await this.start();
+    } catch (error) {
+      this.restartRequired = true;
+      throw error;
+    }
+    return true;
+  }
+
+  getRevision(): number {
+    return this.revision;
+  }
+
+  getSessionId(): string | undefined {
+    return this.sessionId;
+  }
+
+  isMidiTrackCreatedInCurrentOpenSession(trackId: string): boolean {
+    return this.createdMidiTracks.has(trackId);
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return;
+    try {
+      if (this.proc && this.proc.exitCode === null) {
+        await this.raw('shutdown', {}, { timeoutMs: 5000 });
+      }
+    } catch {
+      // ignore shutdown error when already exiting
+    }
+    this.closed = true;
+    for (const [, entry] of this.inflight.entries()) {
+      clearTimeout(entry.timer);
+      entry.resolve(
+        failed('unknown', 'unknown', {
+          error_code: 'adapter_closed',
+          error_category: 'precondition',
+          retryable: false,
+          recovery_hint: 'restart_engine_adapter',
+        }),
+      );
+    }
+    this.inflight.clear();
+    await this.stopProcess();
+  }
+
+  private async stopProcess(): Promise<void> {
+    this.rl?.close();
+    if (this.proc && this.proc.exitCode === null && this.proc.signalCode === null) this.proc.kill('SIGKILL');
+    await this.processFinished;
+    this.proc = undefined;
+  }
+}

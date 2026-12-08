@@ -1,0 +1,725 @@
+use crate::{
+    dsp::{audio_io, effects},
+    model::*,
+    sound::{
+        pool::Resident,
+        sampler::{Event, SamplerSynth},
+        sf2, Asset, Catalog, RenderBudget, ResolvedSound,
+    },
+    state,
+};
+use oxisynth::MidiEvent;
+use rayon::prelude::*;
+use std::{
+    path::Path,
+    sync::{Arc, OnceLock},
+};
+
+const CHUNK_FRAMES: usize = 8192;
+const MAX_TRACKS: usize = 64;
+pub const MAX_OUTPUTS: usize = MAX_TRACKS + 1;
+const MAX_RENDER_WORK: usize = 256 * 1024 * 1024;
+const SF2_FRAME_WORK: usize = 4;
+const MAX_RENDER_EVENTS: usize = 1024 * 1024;
+const MAX_OUTPUT_BYTES: u64 = u32::MAX as u64;
+const PARALLEL_TRACKS: usize = 8;
+static POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
+
+fn pool() -> Option<&'static rayon::ThreadPool> {
+    POOL.get_or_init(|| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(
+                std::thread::available_parallelism()
+                    .map_or(1, |n| n.get())
+                    .min(PARALLEL_TRACKS),
+            )
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
+pub fn apply_mix(samples: &mut [[f32; 2]], mix: &Mix) {
+    let g = 10f32.powf(mix.gain_db as f32 / 20.);
+    let left = (1. - mix.pan.max(0.)) as f32 * g;
+    let right = (1. + mix.pan.min(0.)) as f32 * g;
+    for s in samples {
+        s[0] *= left;
+        s[1] *= right;
+    }
+}
+enum TrackSynth {
+    Sf2(Box<oxisynth::Synth>),
+    Sampler(SamplerSynth),
+}
+
+impl TrackSynth {
+    fn send_event(&mut self, event: MidiEvent) -> Res<()> {
+        match self {
+            Self::Sf2(synth) => synth.send_event(event).map_err(|_| "export_failed".into()),
+            Self::Sampler(synth) => synth.send_event(event),
+        }
+    }
+
+    fn write(&mut self, out: &mut [[f32; 2]]) {
+        match self {
+            Self::Sf2(synth) => write_synth(synth, out),
+            Self::Sampler(synth) => synth.write(out),
+        }
+    }
+}
+
+struct Midi {
+    synth: TrackSynth,
+    events: std::iter::Peekable<std::vec::IntoIter<Event>>,
+}
+impl Midi {
+    fn render(&mut self, start: usize, out: &mut [[f32; 2]]) -> Res<()> {
+        let end = start + out.len();
+        let mut pos = 0;
+        while self.events.peek().is_some_and(|event| event.0 < end) {
+            let (at, _, event) = self.events.next().ok_or("export_failed")?;
+            let at = at - start;
+            self.synth.write(&mut out[pos..at]);
+            self.synth.send_event(event)?;
+            pos = at;
+        }
+        self.synth.write(&mut out[pos..]);
+        Ok(())
+    }
+}
+fn write_synth(synth: &mut oxisynth::Synth, out: &mut [[f32; 2]]) {
+    let mut left = [0.; 64];
+    let mut right = [0.; 64];
+    for block in out.chunks_mut(64) {
+        let n = block.len();
+        synth.write((&mut left[..n], &mut right[..n]));
+        for (i, sample) in block.iter_mut().enumerate() {
+            *sample = [left[i], right[i]];
+        }
+    }
+}
+
+fn midi_events(
+    p: &Project,
+    t: &Track,
+    content_end: usize,
+    frames: usize,
+    sampler: bool,
+) -> Vec<Event> {
+    let at = |beat: f64| p.timeline.beat_to_sample(beat, p.sample_rate);
+    let mut events = vec![];
+    let cc_end = p.timeline.sample_to_beat(content_end, p.sample_rate);
+    for n in &t.notes {
+        let onset = at(n.start);
+        if onset >= content_end {
+            continue;
+        }
+        events.push((
+            onset,
+            if sampler && n.velocity == 0 { 0 } else { 2 },
+            MidiEvent::NoteOn {
+                channel: n.channel,
+                key: n.pitch,
+                vel: n.velocity,
+            },
+        ));
+        if sampler && n.velocity == 0 {
+            continue;
+        }
+        let offset = at(n.start + n.length).min(content_end);
+        events.push((
+            if sampler {
+                offset.max(onset + 1)
+            } else {
+                offset
+            },
+            0,
+            MidiEvent::NoteOff {
+                channel: n.channel,
+                key: n.pitch,
+            },
+        ));
+    }
+    for v in &t.cc {
+        if at(v.beat) >= content_end {
+            continue;
+        }
+        events.push((
+            at(v.beat),
+            1,
+            MidiEvent::ControlChange {
+                channel: v.channel,
+                ctrl: v.controller,
+                value: v.value,
+            },
+        ));
+    }
+    for a in t.automation.iter().filter(|a| a.parameter == "cc") {
+        for (beat, value) in a.cc_events(cc_end) {
+            events.push((
+                at(beat),
+                1,
+                MidiEvent::ControlChange {
+                    channel: a.channel,
+                    ctrl: a.controller.unwrap(),
+                    value,
+                },
+            ));
+        }
+    }
+    if frames > content_end {
+        for channel in 0..16 {
+            events.push((
+                content_end,
+                1,
+                MidiEvent::ControlChange {
+                    channel,
+                    ctrl: 64,
+                    value: 0,
+                },
+            ));
+            events.push((content_end, 1, MidiEvent::AllNotesOff { channel }));
+        }
+    }
+    events.sort_by_key(|e| (e.0, e.1));
+
+    events
+}
+
+struct Audio {
+    position: usize,
+    samples: Vec<[f32; 2]>,
+    offset: usize,
+    end: usize,
+}
+impl Audio {
+    fn mix(&self, start: usize, out: &mut [[f32; 2]]) {
+        let first = start.max(self.position);
+        let end = (start + out.len()).min(self.end);
+        if first >= end {
+            return;
+        }
+        let offset = self.offset + first - self.position;
+        for (sample, src) in out[first - start..end - start]
+            .iter_mut()
+            .zip(&self.samples[offset..offset + end - first])
+        {
+            sample[0] += src[0];
+            sample[1] += src[1];
+        }
+    }
+}
+
+struct TrackRender<'a> {
+    track: &'a Track,
+    midi: Option<Midi>,
+    audio: Vec<Audio>,
+    mix_automation: Vec<&'a crate::model::automation::Automation>,
+    effects: effects::Chain,
+    stem: Option<usize>,
+    audible: bool,
+}
+impl TrackRender<'_> {
+    fn render(&mut self, p: &Project, start: usize, out: &mut [[f32; 2]]) -> Res<()> {
+        out.fill([0.; 2]);
+        for region in &self.audio {
+            region.mix(start, out);
+        }
+        if let Some(midi) = &mut self.midi {
+            midi.render(start, out)?;
+        }
+        audio_io::validate_samples(out)?;
+        self.effects.process(out)?;
+        let t = self.track;
+        if !self.mix_automation.is_empty() {
+            for (i, s) in out.iter_mut().enumerate() {
+                let beat = p.timeline.sample_to_beat(start + i, p.sample_rate);
+                let mut gain = t.mix.gain_db;
+                let mut pan = t.mix.pan;
+                for a in &self.mix_automation {
+                    if let Some(v) = a.value(beat) {
+                        match a.parameter.as_str() {
+                            "gain_db" => gain = v,
+                            "pan" => pan = v,
+                            _ => {}
+                        }
+                    }
+                }
+                let g = 10f64.powf(gain / 20.) as f32;
+                s[0] *= (1. - pan.max(0.)) as f32 * g;
+                s[1] *= (1. + pan.min(0.)) as f32 * g;
+            }
+        } else {
+            apply_mix(out, &t.mix);
+        }
+        self.effects.limit_output(out)?;
+
+        audio_io::validate_samples(out)
+    }
+}
+pub fn range(p: &Project, q: &serde_json::Value) -> Res<(usize, usize, usize)> {
+    let has_beats = q.get("start_beat").is_some() || q.get("end_beat").is_some();
+    if has_beats && (q.get("start_samples").is_some() || q.get("end_samples").is_some()) {
+        return err("invalid_range");
+    }
+    let (start, end) = if has_beats {
+        let start = optional_num(q, "start_beat", 0., "invalid_range")?;
+        let end = number(q, "end_beat", "invalid_range")?;
+        if start < 0. || end <= start {
+            return err("invalid_range");
+        }
+        (
+            p.timeline.beat_to_sample(start, p.sample_rate),
+            p.timeline.beat_to_sample(end, p.sample_rate),
+        )
+    } else {
+        let default_end =
+            if q.get("end_samples").is_none() {
+                p.tracks
+                    .iter()
+                    .flat_map(|t| {
+                        t.notes
+                            .iter()
+                            .map(|n| p.timeline.beat_to_sample(n.start + n.length, p.sample_rate))
+                            .chain(t.audio_regions.iter().map(|a| {
+                                a.position_samples.saturating_add(a.length_samples) as usize
+                            }))
+                    })
+                    .max()
+                    .unwrap_or(0)
+                    .max(p.sample_rate as usize * 2)
+            } else {
+                0
+            };
+        (
+            optional_int(q, "start_samples", 0, 1u64 << 53, "invalid_range")? as usize,
+            optional_int(
+                q,
+                "end_samples",
+                default_end as u64,
+                1u64 << 53,
+                "invalid_range",
+            )? as usize,
+        )
+    };
+    let seconds = optional_num(q, "tail_seconds", 0., "invalid_duration")?;
+    if !(0. ..=60.).contains(&seconds) {
+        return err("invalid_duration");
+    }
+    let tail = (seconds * p.sample_rate as f64).round() as usize;
+    if end <= start
+        || end
+            .checked_add(tail)
+            .is_none_or(|n| n > p.sample_rate as usize * 3600)
+    {
+        return err("invalid_range");
+    }
+    Ok((start, end, tail))
+}
+/// Keep each track and master DSP state live across blocks, including the preroll.
+/// WAVs stay staged until all tracks and metrics finish validation.
+pub fn render_wavs(
+    p: &Project,
+    c: &Catalog,
+    outputs: &[(&str, &state::Target)],
+    (start, end, tail): (usize, usize, usize),
+) -> Res<Vec<audio_io::Metrics>> {
+    let frames = end
+        .checked_add(tail)
+        .filter(|_| start < end)
+        .ok_or("invalid_range")?;
+    let output_frames = frames - start;
+    let bytes = audio_io::wav_bytes(output_frames)?;
+    if frames > p.sample_rate as usize * 3600 {
+        return err("invalid_range");
+    }
+    if outputs.len() > MAX_OUTPUTS
+        || (u64::from(bytes) + 44) * outputs.len() as u64 > MAX_OUTPUT_BYTES
+    {
+        return err("render_budget_exceeded");
+    }
+    let master = outputs
+        .iter()
+        .position(|(id, _)| matches!(*id, "master" | "master_bus"));
+    for &(id, _) in outputs {
+        if !matches!(id, "master" | "master_bus") {
+            p.track(id)?;
+        }
+    }
+    let solo = p.tracks.iter().any(|t| t.mix.solo);
+    let mut tracks = vec![];
+    let mut work = master.map_or(0, |_| frames.saturating_mul(1 + p.master.effects.len()));
+    let mut event_count = 0usize;
+    let mut audio_bytes = 0u64;
+    let mut decode_frames = 0usize;
+    for t in &p.tracks {
+        let audible = master.is_some() && !t.mix.mute && (!solo || t.mix.solo);
+        let stem = outputs.iter().position(|(id, _)| *id == t.track_id);
+        if !audible && stem.is_none() {
+            continue;
+        }
+        let automated = t.automation.iter().filter(|a| a.parameter != "cc").count();
+        let per_frame = 1
+            + t.effects.len()
+            + automated
+            + if automated == 0 {
+                0
+            } else {
+                p.timeline.tempo_map.len()
+            };
+        work = work.saturating_add(frames.saturating_mul(per_frame));
+        if t.sound_binding.is_some() {
+            event_count =
+                event_count.saturating_add(t.notes.len().saturating_mul(2) + t.cc.len() + 32);
+            for lane in t.automation.iter().filter(|a| a.parameter == "cc") {
+                event_count = event_count.saturating_add(lane.cc_event_bound());
+            }
+        }
+        for a in t
+            .audio_regions
+            .iter()
+            .filter(|a| a.position_samples < end as u64)
+        {
+            let source_frames =
+                usize::try_from(a.source_frames).map_err(|_| "audio_budget_exceeded")?;
+            let resampled = (source_frames as f64 * p.sample_rate as f64
+                / a.source_sample_rate as f64)
+                .round() as usize;
+            decode_frames = decode_frames.saturating_add(source_frames.max(resampled));
+            work = work
+                .saturating_add(frames.div_ceil(CHUNK_FRAMES))
+                .saturating_add(a.length_samples.min(end as u64 - a.position_samples) as usize);
+        }
+        tracks.push((t, audible, stem));
+        let event_work = event_count.saturating_mul(1 + p.timeline.tempo_map.len());
+        if tracks.len() > MAX_TRACKS
+            || work.saturating_add(event_work) > MAX_RENDER_WORK
+            || event_count > MAX_RENDER_EVENTS
+        {
+            return err("render_budget_exceeded");
+        }
+        if decode_frames > audio_io::MAX_AUDIO_FRAMES {
+            return err("audio_budget_exceeded");
+        }
+    }
+    if work > MAX_RENDER_WORK {
+        return err("render_budget_exceeded");
+    }
+
+    let mut budget = RenderBudget::default();
+    let mut fonts: Vec<Arc<Resident>> = Vec::new();
+    let event_work = event_count.saturating_mul(1 + p.timeline.tempo_map.len());
+    let work_limit = MAX_RENDER_WORK - event_work;
+    let mut states = Vec::with_capacity(tracks.len());
+    for (t, audible, stem) in tracks {
+        let midi = if let Some(b) = &t.sound_binding {
+            let resolved = c.resolve(&b.sound_id, &b.preset_id, false)?;
+            let events = midi_events(
+                p,
+                t,
+                end,
+                frames,
+                matches!(resolved, ResolvedSound::Sampler { .. }),
+            );
+            let synth = match resolved {
+                ResolvedSound::Sf2 {
+                    file,
+                    bank,
+                    program,
+                    ..
+                } => {
+                    work = work.saturating_add(frames.saturating_mul(SF2_FRAME_WORK));
+                    if work > work_limit {
+                        return err("render_budget_exceeded");
+                    }
+                    let font = sf2::load(file, &mut budget)?;
+                    let Asset::Sf2(data) = &font.asset else {
+                        unreachable!()
+                    };
+                    let synth = sf2::synth(data, p.sample_rate, bank, program, b.midi_channel)?;
+                    // OxiSynth internally clones the font's PCM. Keep its
+                    // residency reservation alive through the whole render.
+                    fonts.push(font);
+                    TrackSynth::Sf2(Box::new(synth))
+                }
+                ResolvedSound::Sampler { instrument, .. } => {
+                    // Samplers only mix active voices. Preparation accounts for
+                    // their lifetimes, zone matching, and sample decoding.
+                    TrackSynth::Sampler(SamplerSynth::prepare(
+                        instrument,
+                        p.sample_rate,
+                        &events,
+                        frames,
+                        &mut work,
+                        work_limit,
+                        &mut budget,
+                    )?)
+                }
+            };
+            Some(Midi {
+                synth,
+                events: events.into_iter().peekable(),
+            })
+        } else if !t.notes.is_empty() {
+            return err("instrument_missing");
+        } else {
+            None
+        };
+
+        let mut audio = vec![];
+        for a in t
+            .audio_regions
+            .iter()
+            .filter(|a| a.position_samples < end as u64)
+        {
+            let src = audio_io::decode(
+                Path::new(&a.source_path),
+                p.sample_rate,
+                audio_io::MAX_AUDIO_FRAMES,
+                Some(a),
+                &mut audio_bytes,
+            )?;
+            let position = a.position_samples as usize;
+            let stop = (position as u64 + a.length_samples).min(end as u64) as usize;
+            let offset = a.offset_samples as usize;
+            if offset
+                .checked_add(stop - position)
+                .is_none_or(|last| last > src.samples.len())
+            {
+                return err("audio_source_changed");
+            }
+            audio.push(Audio {
+                position,
+                end: stop,
+                offset,
+                samples: src.samples,
+            });
+        }
+        states.push(TrackRender {
+            track: t,
+            midi,
+            audio,
+            mix_automation: t
+                .automation
+                .iter()
+                .filter(|a| a.parameter != "cc")
+                .collect(),
+            effects: effects::Chain::new(&t.effects, p.sample_rate),
+            stem,
+            audible,
+        });
+    }
+
+    let mut writers: Vec<_> = outputs
+        .iter()
+        .map(|(_, target)| audio_io::Wav::new(target, p.sample_rate, output_frames))
+        .collect::<Res<_>>()?;
+    let mut mix = vec![[0.; 2]; CHUNK_FRAMES];
+    let mut scratch = vec![vec![[0.; 2]; CHUNK_FRAMES]; states.len().min(PARALLEL_TRACKS)];
+    let pool = if states.len() > 1 { pool() } else { None };
+    let mut master_effects = effects::Chain::new(&p.master.effects, p.sample_rate);
+    for pos in (0..frames).step_by(CHUNK_FRAMES) {
+        let len = (frames - pos).min(CHUNK_FRAMES);
+        let crop = start.saturating_sub(pos).min(len);
+        let mix = &mut mix[..len];
+        mix.fill([0.; 2]);
+        for group in states.chunks_mut(PARALLEL_TRACKS) {
+            let render = |(track, scratch): (&mut TrackRender<'_>, &mut Vec<[f32; 2]>)| {
+                track.render(p, pos, &mut scratch[..len])
+            };
+            if let Some(pool) = pool.filter(|_| group.len() > 1) {
+                pool.install(|| {
+                    group
+                        .par_iter_mut()
+                        .zip(scratch.par_iter_mut())
+                        .try_for_each(render)
+                })?;
+            } else {
+                group.iter_mut().zip(&mut scratch).try_for_each(render)?;
+            }
+            for (track, scratch) in group.iter().zip(&scratch) {
+                let block = &scratch[..len];
+                if track.audible {
+                    for (m, s) in mix.iter_mut().zip(block) {
+                        m[0] += s[0];
+                        m[1] += s[1];
+                    }
+                }
+                if let Some(stem) = track.stem {
+                    writers[stem].write(&block[crop..])?;
+                }
+            }
+        }
+        if let Some(master) = master {
+            audio_io::validate_samples(mix)?;
+            master_effects.process(mix)?;
+            if p.master.mute {
+                mix.fill([0.; 2]);
+            } else {
+                apply_mix(mix, &p.master);
+                master_effects.limit_output(mix)?;
+            }
+            audio_io::validate_samples(mix)?;
+            writers[master].write(&mix[crop..])?;
+        }
+    }
+
+    let staged = writers
+        .into_iter()
+        .map(audio_io::Wav::finish)
+        .collect::<Res<Vec<_>>>()?;
+    let mut metrics = Vec::with_capacity(staged.len());
+    for (stage, meter) in staged {
+        stage.publish().map_err(|_| "export_failed")?;
+        metrics.push(meter);
+    }
+    Ok(metrics)
+}
+pub fn preview(c: &Catalog, q: &serde_json::Value) -> Res<serde_json::Value> {
+    use serde_json::json;
+    let sid = string(q, "sound_id")?;
+    let preset = q["preset_id"].as_str().unwrap_or("");
+    let resolved = c.resolve(sid, preset, boolean(q, "allow_fallback", false)?)?;
+    let sampler_notes = match &resolved {
+        ResolvedSound::Sampler { instrument, .. } => {
+            let mut zones: Vec<_> = instrument
+                .zones
+                .iter()
+                .filter(|z| z.trigger == crate::sound::sampler::TriggerMode::Attack)
+                .collect();
+            if zones.is_empty() {
+                zones.extend(instrument.zones.iter());
+            }
+            let mut seen = std::collections::HashSet::new();
+            Some(
+                zones
+                    .into_iter()
+                    .filter_map(|z| {
+                        let key = z.pitch_keycenter.clamp(z.lokey, z.hikey);
+                        let velocity = 100u8.clamp(z.lovel, z.hivel);
+                        seen.insert((key, velocity)).then_some((key, velocity))
+                    })
+                    .take(8)
+                    .collect::<Vec<_>>(),
+            )
+        }
+        _ => None,
+    };
+    let (binding, fb) = resolved.into_binding();
+    let duration = optional_num(q, "duration_seconds", 2., "invalid_duration")?;
+    if !(0.25..=10.).contains(&duration) {
+        return err("invalid_duration");
+    }
+    let mut t = Track::new("preview".into(), "Preview".into(), "midi".into());
+    t.sound_binding = Some(binding.clone());
+    let notes: Vec<(u8, f64, f64, u8)> = if let Some(notes) = sampler_notes {
+        notes
+            .into_iter()
+            .enumerate()
+            .map(|(i, (key, velocity))| (key, i as f64 * 0.5, 0.4, velocity))
+            .collect()
+    } else if binding.midi_channel == 9 {
+        vec![
+            (36, 0., 0.4, 108),
+            (42, 0.5, 0.25, 80),
+            (38, 1., 0.4, 100),
+            (42, 1.5, 0.25, 78),
+            (36, 2., 0.4, 106),
+            (42, 2.5, 0.25, 80),
+            (38, 3., 0.4, 102),
+            (42, 3.5, 0.25, 82),
+        ]
+    } else {
+        vec![
+            (60, 0., 0.75, 98),
+            (64, 0.75, 0.75, 96),
+            (67, 1.5, 0.75, 98),
+            (72, 2.25, 1.25, 102),
+        ]
+    };
+    t.notes = notes
+        .into_iter()
+        .enumerate()
+        .map(|(i, (pitch, start, length, velocity))| Note {
+            note_id: i as u64,
+            pitch,
+            start,
+            length,
+            velocity,
+            channel: binding.midi_channel,
+        })
+        .collect();
+    let mut p = Project {
+        schema_version: "1.0".into(),
+        session_id: "preview".into(),
+        name: "Preview".into(),
+        sample_rate: 48000,
+        revision: 0,
+        dirty: false,
+        next_track_seq: 1,
+        next_note_id: t.notes.len() as u64,
+        next_region_seq: 1,
+        timeline: Timeline::default(),
+        master: Master::default(),
+        tracks: vec![t],
+    };
+    p.timeline.bpm = optional_num(q, "bpm", 120., "invalid_bpm")?;
+    if let Some(notes) = q.get("notes") {
+        let mut notes = notes.as_array().ok_or("invalid_notes")?.clone();
+        for n in &mut notes {
+            if n.get("channel").is_none() {
+                n["channel"] = json!(binding.midi_channel);
+            }
+        }
+        p.tracks[0].notes.clear();
+        p.next_note_id = 0;
+        crate::model::midi::edit(&mut p, &json!({"track_id":"preview","notes":notes}), false)?;
+    }
+    if let Some(cc) = q.get("cc") {
+        let mut cc = cc.as_array().ok_or("invalid_cc")?.clone();
+        for event in &mut cc {
+            if event.is_object() && event.get("channel").is_none() {
+                event["channel"] = json!(binding.midi_channel);
+            }
+        }
+        crate::model::midi::edit(&mut p, &json!({"track_id":"preview","cc":cc}), false)?;
+    }
+    p.validate()?;
+    let tail = optional_num(q, "tail_seconds", 0., "invalid_duration")?;
+    if !(0. ..=60.).contains(&tail) {
+        return err("invalid_duration");
+    }
+    let end = if q.get("notes").is_some() && q.get("duration_seconds").is_none() {
+        p.tracks[0]
+            .notes
+            .iter()
+            .map(|n| p.timeline.beat_to_sample(n.start + n.length, 48000))
+            .max()
+            .unwrap_or(24000)
+    } else {
+        (duration * 48000.).round() as usize
+    };
+    let path = Path::new(string(q, "path")?);
+    let target = c.artifact(path, true)?;
+    if path.extension().is_none_or(|e| e != "wav") {
+        return err("invalid_input");
+    }
+    let metrics = render_wavs(
+        &p,
+        c,
+        &[("master", &target)],
+        (0, end, (tail * 48000.).round() as usize),
+    )?;
+    let metrics = &metrics[0];
+    let mut out = metrics.basic();
+    out["metrics"] = metrics.acoustic();
+    out["artifact"] = json!(crate::state::artifact(path));
+    out["sound_id"] = json!(binding.sound_id);
+    out["binding"] = json!(binding);
+    out["fallback_used"] = json!(fb);
+    if fb {
+        out["requested_sound_id"] = json!(sid);
+    }
+    Ok(out)
+}

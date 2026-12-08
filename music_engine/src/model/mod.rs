@@ -1,0 +1,316 @@
+pub mod automation;
+pub mod midi;
+pub mod timeline;
+use crate::dsp::effects::Effect;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+pub use timeline::Timeline;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Mix {
+    pub gain_db: f64,
+    pub pan: f64,
+    pub mute: bool,
+    pub solo: bool,
+}
+impl Default for Mix {
+    fn default() -> Self {
+        Self {
+            gain_db: 0.,
+            pan: 0.,
+            mute: false,
+            solo: false,
+        }
+    }
+}
+impl Mix {
+    pub fn public(&self) -> Value {
+        json!({"gain_db":self.gain_db,"gain_linear":10f64.powf(self.gain_db/20.),"pan":self.pan,"mute":self.mute,"solo":self.solo})
+    }
+}
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Master {
+    #[serde(flatten)]
+    pub mix: Mix,
+    pub effects: Vec<Effect>,
+}
+impl std::ops::Deref for Master {
+    type Target = Mix;
+    fn deref(&self) -> &Mix {
+        &self.mix
+    }
+}
+impl std::ops::DerefMut for Master {
+    fn deref_mut(&mut self) -> &mut Mix {
+        &mut self.mix
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Note {
+    pub note_id: u64,
+    pub pitch: u8,
+    pub start: f64,
+    pub length: f64,
+    pub velocity: u8,
+    pub channel: u8,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cc {
+    pub controller: u8,
+    pub channel: u8,
+    pub beat: f64,
+    pub value: u8,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Binding {
+    pub sound_id: String,
+    pub preset_id: String,
+    pub midi_channel: u8,
+    pub availability: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AudioRegion {
+    pub region_id: String,
+    pub position_samples: u64,
+    pub length_samples: u64,
+    pub source: String,
+    pub source_path: String,
+    pub source_sample_rate: u32,
+    pub source_frames: u64,
+    pub sha256: String,
+    pub offset_samples: u64,
+}
+impl AudioRegion {
+    pub fn public(&self) -> Value {
+        json!({"region_id":self.region_id,"position_samples":self.position_samples,"length_samples":self.length_samples,"source":self.source})
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Track {
+    pub track_id: String,
+    pub name: String,
+    pub kind: String,
+    pub mix: Mix,
+    pub sound_binding: Option<Binding>,
+    pub notes: Vec<Note>,
+    pub cc: Vec<Cc>,
+    pub audio_regions: Vec<AudioRegion>,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub effects: Vec<Effect>,
+    #[serde(default)]
+    pub automation: Vec<automation::Automation>,
+}
+impl Track {
+    pub fn new(id: String, name: String, kind: String) -> Self {
+        Self {
+            track_id: id,
+            name,
+            kind,
+            mix: Mix::default(),
+            sound_binding: None,
+            notes: vec![],
+            cc: vec![],
+            audio_regions: vec![],
+            role: String::new(),
+            effects: vec![],
+            automation: vec![],
+        }
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Project {
+    pub schema_version: String,
+    pub session_id: String,
+    pub name: String,
+    pub sample_rate: u32,
+    pub revision: u64,
+    pub dirty: bool,
+    pub next_track_seq: u64,
+    pub next_note_id: u64,
+    pub next_region_seq: u64,
+    pub timeline: Timeline,
+    pub master: Master,
+    pub tracks: Vec<Track>,
+}
+pub type Res<T> = Result<T, String>;
+pub fn err<T>(s: &str) -> Res<T> {
+    Err(s.to_owned())
+}
+pub fn string<'a>(q: &'a Value, key: &str) -> Res<&'a str> {
+    q.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or("invalid_input".into())
+}
+pub fn number(q: &Value, key: &str, code: &str) -> Res<f64> {
+    q.get(key)
+        .and_then(Value::as_f64)
+        .filter(|n| n.is_finite())
+        .ok_or(code.into())
+}
+pub fn integer(q: &Value, key: &str, max: u64, code: &str) -> Res<u64> {
+    let v = number(q, key, code)?;
+    if v < 0. || v.fract() != 0. || v > max as f64 {
+        return err(code);
+    }
+    Ok(v as u64)
+}
+pub fn optional_num(q: &Value, key: &str, default: f64, code: &str) -> Res<f64> {
+    if q.get(key).is_some() {
+        number(q, key, code)
+    } else {
+        Ok(default)
+    }
+}
+pub fn optional_int(q: &Value, key: &str, default: u64, max: u64, code: &str) -> Res<u64> {
+    if q.get(key).is_some() {
+        integer(q, key, max, code)
+    } else {
+        Ok(default)
+    }
+}
+pub fn boolean(q: &Value, key: &str, default: bool) -> Res<bool> {
+    match q.get(key) {
+        None => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        _ => err("invalid_input"),
+    }
+}
+pub fn quantize(v: f64) -> f64 {
+    (v * 1920.).round() / 1920.
+}
+pub fn transport(summary: bool) -> Value {
+    if summary {
+        json!({"backend":"None (Dummy)","realtime_available":false,"state":"stopped","position_samples":0,"loop_enabled":false})
+    } else {
+        json!({"backend":"None (Dummy)","state":"stopped","position_samples":0,"loop_enabled":false,"loop_start_samples":0,"loop_end_samples":0})
+    }
+}
+impl Project {
+    pub fn track(&self, id: &str) -> Res<&Track> {
+        self.tracks
+            .iter()
+            .find(|t| t.track_id == id)
+            .ok_or("track_missing".into())
+    }
+    pub fn track_mut(&mut self, id: &str) -> Res<&mut Track> {
+        self.tracks
+            .iter_mut()
+            .find(|t| t.track_id == id)
+            .ok_or("track_missing".into())
+    }
+    pub fn validate(&self) -> Res<()> {
+        if self.schema_version != "1.0"
+            || self.session_id.is_empty()
+            || !(8000..=192000).contains(&self.sample_rate)
+        {
+            return err("invalid_project");
+        }
+        self.timeline.validate()?;
+        crate::dsp::effects::validate_chain(&self.master.effects)?;
+        let mut tids = std::collections::HashSet::new();
+        let mut nids = std::collections::HashSet::new();
+        for m in std::iter::once(&self.master.mix).chain(self.tracks.iter().map(|t| &t.mix)) {
+            if !m.gain_db.is_finite()
+                || !(-120. ..=6.).contains(&m.gain_db)
+                || !m.pan.is_finite()
+                || !(-1. ..=1.).contains(&m.pan)
+            {
+                return err("invalid_project");
+            }
+        }
+        for t in &self.tracks {
+            crate::dsp::effects::validate_chain(&t.effects)?;
+            let mut lanes = std::collections::HashSet::new();
+            for a in &t.automation {
+                a.validate()?;
+                let key = (
+                    &a.parameter,
+                    if a.parameter == "cc" {
+                        a.controller
+                    } else {
+                        None
+                    },
+                    if a.parameter == "cc" { a.channel } else { 0 },
+                );
+                if !lanes.insert(key) {
+                    return err("invalid_automation");
+                }
+            }
+            if t.track_id.is_empty()
+                || matches!(t.track_id.as_str(), "master" | "master_bus")
+                || t.name.trim().is_empty()
+                || !tids.insert(&t.track_id)
+                || !matches!(t.kind.as_str(), "midi" | "audio")
+            {
+                return err("invalid_project");
+            }
+            if (t.kind == "audio"
+                && (!t.notes.is_empty()
+                    || !t.cc.is_empty()
+                    || t.sound_binding.is_some()
+                    || t.automation.iter().any(|a| a.parameter == "cc")))
+                || (t.kind == "midi" && !t.audio_regions.is_empty())
+            {
+                return err("invalid_track_content");
+            }
+            for n in &t.notes {
+                if !nids.insert(n.note_id)
+                    || n.note_id >= self.next_note_id
+                    || n.pitch > 127
+                    || n.velocity > 127
+                    || n.channel > 15
+                    || !n.start.is_finite()
+                    || n.start < 0.
+                    || !n.length.is_finite()
+                    || n.length <= 0.
+                    || !(n.start + n.length).is_finite()
+                {
+                    return err("invalid_project");
+                }
+            }
+            for c in &t.cc {
+                if c.controller > 127
+                    || c.value > 127
+                    || c.channel > 15
+                    || !c.beat.is_finite()
+                    || c.beat < 0.
+                {
+                    return err("invalid_project");
+                }
+            }
+            if let Some(b) = &t.sound_binding {
+                if b.midi_channel > 15 {
+                    return err("invalid_project");
+                }
+            }
+            for a in &t.audio_regions {
+                if a.length_samples == 0
+                    || a.source_sample_rate == 0
+                    || a.source_frames == 0
+                    || a.position_samples.checked_add(a.length_samples).is_none()
+                    || a.offset_samples
+                        .checked_add(a.length_samples)
+                        .is_none_or(|end| {
+                            end > (a.source_frames as f64 * self.sample_rate as f64
+                                / a.source_sample_rate as f64)
+                                .round() as u64
+                        })
+                {
+                    return err("invalid_project");
+                }
+            }
+        }
+        Ok(())
+    }
+}

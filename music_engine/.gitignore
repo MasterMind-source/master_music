@@ -1,0 +1,11 @@
+/target/
+/wave0/
+/.local/
+*.tmp
+*.tmp.*
+*.log
+*.swp
+.DS_Store
+
+__pycache__/
+*.pyc

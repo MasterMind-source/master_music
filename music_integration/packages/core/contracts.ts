@@ -1,0 +1,19 @@
+export const ERROR_CLASSES = ['precondition','unavailable','invalid_input','conflict','execution_failed','uncertain','partial_failure'] as const;
+export type ErrorClass = typeof ERROR_CLASSES[number];
+export type Status = 'succeeded'|'failed'|'rejected';
+export interface ErrorInfo { error_code:string; error_category:ErrorClass; retryable:boolean; recovery_hint:string; details?:unknown }
+export interface ResourceBudgetDetails { scope:'instrument'|'render'|'process'; limit_bytes:number; requested_bytes:number }
+export interface SoundResourceDiagnostics { ignored_opcodes?:Record<string,number> }
+export interface Envelope<T=unknown> { request_id:string; op:string; status:Status; result?:T; error?:ErrorInfo; }
+export interface Timeline { bpm:number; numerator:number; denominator:number; sample_rate:number }
+export interface Note { pitch:number; start:number; length:number; velocity:number; channel?:number; [key:string]:unknown }
+export interface ControlChange { controller:number; beat:number; value:number; channel?:number }
+export interface TrackSummary { track_id:string; name?:string; kind:string; role?:string; is_drums?:boolean; channel?:number; note_count?:number; cc_count?:number; notes?:Note[]; cc?:ControlChange[]; beat_range?:{start:number;end:number}; sound_binding?:{sound_id:string;preset_id?:string;midi_channel?:number;availability?:string}; mix?:{volume_db:number;pan:number;mute:boolean;solo:boolean}; }
+export interface SessionSummary { session_id:string; revision:number; dirty:boolean; timeline:Timeline; tracks:TrackSummary[]; artifacts?:Array<{artifact:string;sha256?:string}>; }
+export interface OperationRecord { request_id:string; revision:number; response:Envelope; }
+export function assertFinite(value:unknown, name:string): asserts value is number { if(typeof value!=='number'||!Number.isFinite(value)) throw new IntegrationError('invalid_input',`${name}_not_finite`,false,'correct_the_request_fields_and_retry'); }
+export function assertFiniteRange(value:unknown,name:string,min:number,max:number): asserts value is number { assertFinite(value,name); if(value<min||value>max) throw new IntegrationError('invalid_input',`${name}_out_of_range`,false,'correct_the_request_fields_and_retry'); }
+export class IntegrationError extends Error { constructor(public category:ErrorClass, public code:string, public retryable=false, public hint='inspect_the_error_and_retry_only_after_the_precondition_is_resolved', public details?:unknown){super(code)} }
+export function failed<T=never>(request_id:string,op:string,e:IntegrationError|ErrorInfo):Envelope<T>{ const x=e instanceof IntegrationError?{error_code:e.code,error_category:e.category,retryable:e.retryable,recovery_hint:e.hint,details:e.details}:e; return {request_id,op,status:'failed',error:x}; }
+export function succeeded<T>(request_id:string,op:string,result:T):Envelope<T>{ return {request_id,op,status:'succeeded',result}; }
+export function sanitizeError(e:unknown):IntegrationError { if(e instanceof IntegrationError)return e; return new IntegrationError('execution_failed','integration_error',false,'inspect_the_error_and_retry_only_after_the_precondition_is_resolved',String(e)); }

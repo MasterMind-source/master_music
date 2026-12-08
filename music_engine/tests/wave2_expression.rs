@@ -1,0 +1,399 @@
+mod support;
+use midly::{Format, MetaMessage, MidiMessage, Smf, Timing, TrackEventKind};
+use serde_json::json;
+use std::{fs, path::Path};
+use support::*;
+fn samples(p: &Path) -> Vec<f32> {
+    hound::WavReader::open(p)
+        .unwrap()
+        .samples::<f32>()
+        .map(Result::unwrap)
+        .collect()
+}
+#[test]
+fn effects_match_golden_defaults_ranges_order_bypass_and_master_stem_ownership() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = Client::new(d.path());
+    c.create();
+    let id = c.track("audio");
+    wav(&d.path().join("tone.wav"), 48000, 32, true, 2);
+    c.ok(json!({"op":"audio_import","track_id":id,"path":"tone.wav"}));
+    for effect in ["reverb", "compressor", "eq"] {
+        let r = c.ok(json!({"op":"effect_attach","track_id":id,"effect_id":effect}));
+        let b = baseline("06_audio_import_and_dry_export.json");
+        let golden = &b["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["request"]["op"] == "effect_attach" && m["request"]["effect_id"] == effect)
+            .unwrap()["response"]["result"];
+        assert_eq!(normalize(r), normalize(golden.clone()));
+    }
+    let before = c.ok(json!({"op":"inspect"}));
+    assert_eq!(c.call(json!({"op":"effect_set","track_id":id,"effect_id":"reverb","parameter":"room_size","value":0.49}))["error_code"],"effect_parameter_range");
+    assert_eq!(c.ok(json!({"op":"inspect"})), before);
+    for (effect, key, min, max) in [
+        ("eq", "low_gain", -20., 20.),
+        ("eq", "master_gain", -20., 20.),
+        ("reverb", "room_size", 0.5, 1.),
+        ("reverb", "blend", 0., 1.),
+        ("comp", "attack", 0.1, 100.),
+        ("comp", "release", 1., 2000.),
+        ("comp", "threshold", -60., 0.),
+        ("comp", "ratio", 1., 20.),
+        ("comp", "makeup", 0., 30.),
+        ("eq", "enable", 0., 1.),
+    ] {
+        for value in [min, max] {
+            c.ok(json!({"op":"effect_set","track_id":id,"effect_id":effect,"parameter":key,"value":value}));
+        }
+        for value in [min - 0.001, max + 0.001] {
+            assert_eq!(c.call(json!({"op":"effect_set","track_id":id,"effect_id":effect,"parameter":key,"value":value}))["error_code"],"effect_parameter_range");
+        }
+    }
+    for effect in ["reverb", "comp", "eq"] {
+        c.ok(json!({"op":"effect_set","track_id":id,"effect_id":effect,"bypassed":true}));
+    }
+    c.ok(json!({"op":"effect_attach","track_id":"master_bus","effect_id":"eq","parameters":{"master_gain":-6.}}));
+    c.ok(json!({"op":"render_bundle","out_dir":"out","track_ids":"all","end_samples":24000}));
+    let dry = samples(&d.path().join("tone.wav"));
+    let stem = samples(&d.path().join(format!("out/{id}.wav")));
+    let master = samples(&d.path().join("out/master.wav"));
+    for (a, b) in dry.iter().zip(&stem) {
+        assert!((a - b).abs() < 1e-7);
+    }
+    for (a, b) in stem.iter().zip(&master) {
+        assert!((a * 10f32.powf(-6. / 20.) - b).abs() < 1e-6);
+    }
+    let effects = c.ok(json!({"op":"effect_query","track_id":id}));
+    assert_eq!(effects["effects"][0]["effect_id"], "reverb");
+    assert_eq!(effects["effects"][1]["effect_id"], "compressor");
+    assert_eq!(effects["effects"][2]["effect_id"], "eq");
+    c.ok(json!({"op":"save"}));
+    c.ok(json!({"op":"reopen"}));
+    assert_eq!(c.ok(json!({"op":"effect_query","track_id":id})), effects);
+    c.ok(json!({"op":"effect_remove","track_id":id,"effect_id":"comp"}));
+    assert_eq!(
+        c.ok(json!({"op":"effect_query","track_id":id}))["effects"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+#[test]
+fn timeline_maps_validate_integrate_and_render_exact_lengths() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = Client::new(d.path());
+    c.create();
+    c.ok(json!({"op":"timeline_set","tempo_map":[{"beat":0.,"bpm":120.,"curve":"linear"},{"beat":8.,"bpm":60.}],"meter_map":[{"beat":0.,"numerator":3,"denominator":4},{"beat":6.,"numerator":4,"denominator":4}]}));
+    let r = c.ok(json!({"op":"render_bundle","out_dir":"out","start_beat":0.,"end_beat":8.}));
+    assert_eq!(
+        r["content_samples"],
+        (8. * 2f64.ln() * 48000.).round() as u64
+    );
+    assert_eq!(r["master"]["metrics"]["silent"], true);
+    let before = c.ok(json!({"op":"timeline_get"}));
+    for points in [
+        json!([{"beat":1.,"bpm":120.}]),
+        json!([{"beat":0.,"bpm":120.},{"beat":0.,"bpm":80.}]),
+        json!([{"beat":0.,"bpm":0.}]),
+        json!([{"beat":0.,"bpm":120.,"curve":"cubic"}]),
+    ] {
+        assert_eq!(
+            c.call(json!({"op":"timeline_set","tempo_map":points}))["status"],
+            "failed"
+        );
+        assert_eq!(c.ok(json!({"op":"timeline_get"})), before);
+    }
+    c.ok(json!({"op":"timeline_set","bpm":96,"meter":"6/8"}));
+    assert!(c
+        .ok(json!({"op":"timeline_get"}))
+        .get("tempo_map")
+        .is_none());
+}
+#[test]
+fn gain_pan_automation_is_sample_precise_and_invalid_apply_is_atomic() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = Client::new(d.path());
+    c.create();
+    let mut w = hound::WavWriter::create(
+        d.path().join("constant.wav"),
+        hound::WavSpec {
+            channels: 2,
+            sample_rate: 48000,
+            bits_per_sample: 32,
+            sample_format: hound::SampleFormat::Float,
+        },
+    )
+    .unwrap();
+    for _ in 0..12000 {
+        w.write_sample(0.1f32).unwrap();
+        w.write_sample(0.1f32).unwrap();
+    }
+    w.finalize().unwrap();
+    let id = c.track("audio");
+    c.ok(json!({"op":"audio_import","track_id":id,"path":"constant.wav"}));
+    c.ok(json!({"op":"project_apply","mode":"merge","project":{"tracks":[{"track_id":id,"automation":[{"parameter":"gain_db","points":[{"beat":0.,"value":-20.},{"beat":0.5,"value":0.}]},{"parameter":"pan","points":[{"beat":0.,"value":-1.},{"beat":0.5,"value":1.}]}]}]}}));
+    c.ok(json!({"op":"export_stem","track_id":id,"path":"out.wav","end_samples":12000}));
+    let s = samples(&d.path().join("out.wav"));
+    for i in [0, 1, 31, 32, 63, 64, 6013, 11999] {
+        let beat = i as f64 / 24000.;
+        let gain = 10f64.powf((-20. + beat * 40.) / 20.);
+        let pan = -1. + beat * 4.;
+        assert!((s[i * 2] as f64 - 0.1 * gain * (1. - pan.max(0.))).abs() < 1e-7);
+        assert!((s[i * 2 + 1] as f64 - 0.1 * gain * (1. + pan.min(0.))).abs() < 1e-7);
+    }
+    let before = c.ok(json!({"op":"inspect"}));
+    assert_eq!(c.call(json!({"op":"project_apply","mode":"merge","project":{"tracks":[{"track_id":id,"automation":[{"parameter":"pan","points":[{"beat":1.,"value":0.},{"beat":0.,"value":0.}]}]}]}}))["status"],"failed");
+    assert_eq!(c.ok(json!({"op":"inspect"})), before);
+}
+#[test]
+fn smf1_roundtrip_tempo_meter_tracks_banks_notes_cc_and_deterministic_order() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = Client::new(d.path());
+    c.create();
+    let doc = json!({"timeline":{"tempo_map":[{"beat":0.,"bpm":120.,"curve":"linear"},{"beat":2.,"bpm":60.}],"meter_map":[{"beat":0.,"numerator":3,"denominator":4},{"beat":2.,"numerator":6,"denominator":8}]},"tracks":[{"track_id":"piano","name":"Piano","sound":{"sound_id":"sf2.fluidr3_gm","preset_id":"gm.piano"},"notes":[note(60,0.,1.),note(60,1.,1.)],"cc":[cc(64,1.,127)],"automation":[{"parameter":"cc","controller":11,"points":[{"beat":0.,"value":40.},{"beat":2.,"value":100.}]}]},{"track_id":"drums","sound":{"sound_id":"sf2.fluidr3_gm","preset_id":"gm.drums_standard"},"notes":[note(36,0.,0.25)]}]});
+    c.ok(json!({"op":"project_apply","project":doc}));
+    c.ok(json!({"op":"export_midi","path":"a.mid"}));
+    c.ok(json!({"op":"export_midi","path":"b.mid"}));
+    let bytes = fs::read(d.path().join("a.mid")).unwrap();
+    assert_eq!(bytes, fs::read(d.path().join("b.mid")).unwrap());
+    let smf = Smf::parse(&bytes).unwrap();
+    assert_eq!(smf.header.format, Format::Parallel);
+    assert_eq!(smf.header.timing, Timing::Metrical(480.into()));
+    assert_eq!(smf.tracks.len(), 3);
+    let conductor = &smf.tracks[0];
+    assert_eq!(
+        conductor
+            .iter()
+            .filter(|e| matches!(e.kind, TrackEventKind::Meta(MetaMessage::Tempo(_))))
+            .count(),
+        17
+    );
+    assert_eq!(
+        conductor
+            .iter()
+            .filter(|e| matches!(e.kind, TrackEventKind::Meta(MetaMessage::TimeSignature(..))))
+            .count(),
+        2
+    );
+    let tempos: Vec<_> = conductor
+        .iter()
+        .filter_map(|e| {
+            if let TrackEventKind::Meta(MetaMessage::Tempo(v)) = e.kind {
+                Some(v.as_int())
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(tempos[0], 500000);
+    assert_eq!(*tempos.last().unwrap(), 1000000);
+    let mut tick = 0;
+    let mut at480 = vec![];
+    for e in &smf.tracks[1] {
+        tick += e.delta.as_int();
+        if tick == 480 {
+            at480.push(e.kind);
+        }
+    }
+    assert!(matches!(
+        at480[0],
+        TrackEventKind::Midi {
+            message: MidiMessage::NoteOff { .. },
+            ..
+        }
+    ));
+    assert!(matches!(
+        at480.last().unwrap(),
+        TrackEventKind::Midi {
+            message: MidiMessage::NoteOn { .. },
+            ..
+        }
+    ));
+    assert!(
+        smf.tracks[1]
+            .iter()
+            .filter(|e| matches!(
+                e.kind,
+                TrackEventKind::Midi {
+                    message: MidiMessage::Controller { .. },
+                    ..
+                }
+            ))
+            .count()
+            > 50
+    );
+    assert!(smf.tracks[2].iter().any(|e|matches!(e.kind,TrackEventKind::Midi{channel,message:MidiMessage::NoteOn{..}} if channel.as_int()==9)));
+    let before = bytes;
+    c.ok(json!({"op":"project_apply","mode":"merge","project":{"tracks":[{"track_id":"piano","notes":[note(60,0.,0.00001)]}]}}));
+    assert_eq!(
+        c.call(json!({"op":"export_midi","path":"a.mid"}))["status"],
+        "failed"
+    );
+    assert_eq!(fs::read(d.path().join("a.mid")).unwrap(), before);
+    assert!(!fs::read_dir(d.path()).unwrap().any(|e| e
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .ends_with(".tmp")));
+}
+#[test]
+fn preview_custom_phrase_metrics_and_legacy_probe() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = Client::new(d.path());
+    let r=c.ok(json!({"op":"sound_preview","sound_id":"sf2.fluidr3_gm","preset_id":"gm.piano","path":"custom.wav","bpm":60,"tail_seconds":0.25,"notes":[note(69,0.,0.5)]}));
+    assert_eq!(r["frames"], 36000);
+    let m = &r["metrics"];
+    for k in [
+        "peak_dbfs",
+        "rms_dbfs",
+        "active_ratio",
+        "clipping",
+        "suggested_gain_db",
+    ] {
+        assert!(!m[k].is_null());
+    }
+    assert_eq!(m["silent"], false);
+    assert!(m["peak_dbfs"].as_f64().unwrap() > -60.);
+    assert_eq!(c.call(json!({"op":"sound_preview","sound_id":"sf2.fluidr3_gm","path":"bad.wav","bpm":0,"notes":[]}))["status"],"failed");
+    assert!(!d.path().join("bad.wav").exists());
+    c.ok(json!({"op":"sound_preview","sound_id":"sf2.fluidr3_gm","path":"legacy.wav","duration_seconds":0.5}));
+    assert_eq!(
+        hound::WavReader::open(d.path().join("legacy.wav"))
+            .unwrap()
+            .duration(),
+        24000
+    );
+}
+
+#[test]
+fn same_tick_tempo_last_value_and_bank_cc_precede_program() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = Client::new(d.path());
+    c.create();
+    c.ok(json!({"op":"project_apply","project":{"timeline":{"tempo_map":[{"beat":0.,"bpm":60.},{"beat":0.0001,"bpm":120.}]},"tracks":[{"track_id":"t","sound":{"sound_id":"sf2.fluidr3_gm","preset_id":"gm.piano"},"cc":[cc(0,0.,1)],"automation":[{"parameter":"cc","controller":32,"points":[{"beat":0.,"value":8.}]}]}]}}));
+    c.ok(json!({"op":"export_midi","path":"tick.mid"}));
+    let bytes = fs::read(d.path().join("tick.mid")).unwrap();
+    let smf = Smf::parse(&bytes).unwrap();
+    let tempos: Vec<_> = smf.tracks[0]
+        .iter()
+        .filter_map(|e| {
+            if let TrackEventKind::Meta(MetaMessage::Tempo(v)) = e.kind {
+                Some(v.as_int())
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(tempos, vec![1000000, 500000]);
+    let mut program = false;
+    let mut banks = 0;
+    for e in &smf.tracks[1] {
+        if let TrackEventKind::Midi { message, .. } = e.kind {
+            match message {
+                MidiMessage::ProgramChange { .. } => program = true,
+                MidiMessage::Controller { controller, .. }
+                    if matches!(controller.as_int(), 0 | 32) =>
+                {
+                    assert!(!program);
+                    banks += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(banks, 4);
+}
+
+#[test]
+fn master_reverb_keeps_preroll_in_cropped_exports() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = Client::new(d.path());
+    c.create();
+    let id = c.track("audio");
+    wav(&d.path().join("tone.wav"), 48000, 32, true, 2);
+    c.ok(json!({"op":"audio_import","track_id":id,"path":"tone.wav"}));
+    c.ok(json!({"op":"effect_attach","track_id":"master","effect_id":"reverb","parameters":{"blend":0.5,"room_size":0.8}}));
+    c.ok(json!({"op":"export_wav","path":"full.wav","end_samples":48000}));
+    c.ok(json!({"op":"export_wav","path":"crop.wav","start_samples":12000,"end_samples":48000}));
+    let full = samples(&d.path().join("full.wav"));
+    let crop = samples(&d.path().join("crop.wav"));
+    assert_eq!(full[24000..], crop);
+    assert!(crop[24000..].iter().any(|v| v.abs() > 1e-5));
+}
+#[test]
+fn all_public_effect_boundaries_come_from_wave0_ttl() {
+    let pre: serde_json::Value = serde_json::from_slice(
+        &fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("wave0/0A_preflight.json")).unwrap(),
+    )
+    .unwrap();
+    let ttl = &pre["ardour_lv2_ttl_summary"];
+    let d = tempfile::tempdir().unwrap();
+    let mut c = Client::new(d.path());
+    c.create();
+    let mappings: [(&str, &str, Vec<(&str, &str)>); 3] = [
+        (
+            "eq",
+            "a-eq",
+            vec![
+                ("low_gain", "gl"),
+                ("band1_gain", "g1"),
+                ("band2_gain", "g2"),
+                ("band3_gain", "g3"),
+                ("band4_gain", "g4"),
+                ("high_gain", "gh"),
+                ("master_gain", "master"),
+                ("enable", "enable"),
+            ],
+        ),
+        (
+            "reverb",
+            "a-reverb",
+            vec![
+                ("blend", "blend"),
+                ("room_size", "roomsz"),
+                ("enable", "enable"),
+            ],
+        ),
+        (
+            "compressor",
+            "a-comp",
+            vec![
+                ("attack", "att"),
+                ("release", "rel"),
+                ("ratio", "rat"),
+                ("threshold", "thr"),
+                ("makeup", "mak"),
+                ("enable", "enable"),
+            ],
+        ),
+    ];
+    for (effect, name, parameters) in mappings {
+        let r = c.ok(json!({"op":"effect_attach","track_id":"master","effect_id":effect}));
+        let descriptors = ttl[name]["plugins"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .as_array()
+            .unwrap();
+        for (public, symbol) in parameters {
+            let p = descriptors.iter().find(|d| d["symbol"] == symbol).unwrap();
+            assert_eq!(
+                r["effect"]["parameters"][public].as_f64(),
+                p["default"].as_f64()
+            );
+            let lo = p["min"].as_f64().unwrap();
+            let hi = p["max"].as_f64().unwrap();
+            for value in [lo, hi] {
+                c.ok(json!({"op":"effect_set","track_id":"master","effect_id":effect,"parameter":public,"value":value}));
+            }
+            for value in [lo - 1e-5, hi + 1e-5] {
+                assert_eq!(c.call(json!({"op":"effect_set","track_id":"master","effect_id":effect,"parameter":public,"value":value}))["error_code"],"effect_parameter_range");
+            }
+        }
+    }
+}

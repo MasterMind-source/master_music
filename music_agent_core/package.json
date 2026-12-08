@@ -1,0 +1,17 @@
+{
+  "name": "music-agent-core",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "contract-samples": "node --experimental-strip-types examples/contract_samples/verify_contract_samples.ts",
+    "check": "npm run typecheck && npm test && npm run contract-samples",
+    "a07:long-run": "node --experimental-strip-types tests/acceptance/a07_long_run_acceptance.ts",
+    "eval:real-model": "node --experimental-strip-types scripts/run_real_model_eval.ts"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.19",
+    "typescript": "7.0.2"
+  }
+}

@@ -1,0 +1,9 @@
+TASK a07-flow
+STATUS WAITING_USER
+PROGRESS 模糊意图已澄清：风格、段落、试听目标与边界
+MEMORY 模糊意图已澄清：风格、段落、试听目标与边界
+STEER_QUEUED 0
+APPROVAL a07-long-run:plan:1 plan=1 revision=0
+CANDIDATE skeleton approval
+PROTECTION notes, expression, sound, mix, timeline, artifact, project_meta
+SIDE_EFFECT 仅在确认 MusicPlan 后分阶段写入 6 轨并保留 7 类保护范围

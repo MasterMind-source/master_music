@@ -1,0 +1,5 @@
+TASK a07-flow
+STATUS ACTIVE
+PROGRESS 模糊意图已澄清：风格、段落、试听目标与边界
+MEMORY 模糊意图已澄清：风格、段落、试听目标与边界
+STEER_QUEUED 0

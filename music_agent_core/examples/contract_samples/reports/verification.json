@@ -1,0 +1,16 @@
+{
+  "sample_count": 7,
+  "fixtures": [
+    "01_success.jsonl",
+    "02_unavailable.jsonl",
+    "03_invalid_input.jsonl",
+    "04_playback_conflict.jsonl",
+    "05_partial_failure.jsonl",
+    "06_uncertain_recovery_required.jsonl",
+    "07_protected_local_revision.jsonl",
+    "tui_public_events.jsonl"
+  ],
+  "leakage_scan": "PASS",
+  "tui_public_event_mapping": "PASS",
+  "generated_at": "2026-11-29T08:00:00.000Z"
+}

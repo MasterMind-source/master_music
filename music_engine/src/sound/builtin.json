@@ -1,0 +1,323 @@
+[
+  {
+    "sound_id": "sf2.fluidr3_gm",
+    "name": "FluidR3 GM",
+    "format": "sf2",
+    "loader": "lv2",
+    "plugin_uri": "urn:ardour:a-fluidsynth",
+    "category": "gm-soundfont",
+    "license": "MIT",
+    "availability": "available",
+    "reason": "",
+    "tags": [
+      "gm",
+      "general",
+      "keys",
+      "drums",
+      "bass",
+      "strings"
+    ],
+    "fallback_sound_id": "",
+    "builtin": true,
+    "presets": [
+      {
+        "preset_id": "gm.piano",
+        "label": "Acoustic Grand Piano",
+        "bank": 0,
+        "program": 0,
+        "category": "keys",
+        "midi_channel": 0
+      },
+      {
+        "preset_id": "gm.bright_piano",
+        "label": "Bright Acoustic Piano",
+        "bank": 0,
+        "program": 1,
+        "category": "keys",
+        "midi_channel": 0
+      },
+      {
+        "preset_id": "gm.electric_piano",
+        "label": "Electric Piano",
+        "bank": 0,
+        "program": 4,
+        "category": "keys",
+        "midi_channel": 0
+      },
+      {
+        "preset_id": "gm.harpsichord",
+        "label": "Harpsichord",
+        "bank": 0,
+        "program": 6,
+        "category": "keys",
+        "midi_channel": 0
+      },
+      {
+        "preset_id": "gm.drawbar_organ",
+        "label": "Drawbar Organ",
+        "bank": 0,
+        "program": 16,
+        "category": "keys",
+        "midi_channel": 0
+      },
+      {
+        "preset_id": "gm.nylon_guitar",
+        "label": "Nylon Guitar",
+        "bank": 0,
+        "program": 24,
+        "category": "guitar",
+        "midi_channel": 0
+      },
+      {
+        "preset_id": "gm.steel_guitar",
+        "label": "Steel Guitar",
+        "bank": 0,
+        "program": 25,
+        "category": "guitar",
+        "midi_channel": 0
+      },
+      {
+        "preset_id": "gm.clean_electric_guitar",
+        "label": "Clean Electric Guitar",
+        "bank": 0,
+        "program": 27,
+        "category": "guitar",
+        "midi_channel": 0
+      },
+      {
+        "preset_id": "gm.overdriven_guitar",
+        "label": "Overdriven Guitar",
+        "bank": 0,
+        "program": 29,
+        "category": "guitar",
+        "midi_channel": 0
+      },
+      {
+        "preset_id": "gm.acoustic_bass",
+        "label": "Acoustic Bass",
+        "bank": 0,
+        "program": 32,
+        "category": "bass",
+        "midi_channel": 0
+      },
+      {
+        "preset_id": "gm.electric_bass_finger",
+        "label": "Electric Bass Finger",
+        "bank": 0,
+        "program": 33,
+        "category": "bass",
+        "midi_channel": 0
+      },
+      {
+        "preset_id": "gm.electric_bass_pick",
+        "label": "Electric Bass Pick",
+        "bank": 0,
+        "program": 34,
+        "category": "bass",
+        "midi_channel": 0
+      },
+      {
+        "preset_id": "gm.synth_bass",
+        "label": "Synth Bass",
+        "bank": 0,
+        "program": 38,
+        "category": "bass",
+        "midi_channel": 0
+      },
+      {
+        "preset_id": "gm.violin",
+        "label": "Violin",
+        "bank": 0,
+        "program": 40,
+        "category": "strings",
+        "midi_channel": 0
+      },
+      {
+        "preset_id": "gm.cello",
+        "label": "Cello",
+        "bank": 0,
+        "program": 42,
+        "category": "strings",
+        "midi_channel": 0
+      },
+      {
+        "preset_id": "gm.pizzicato_strings",
+        "label": "Pizzicato Strings",
+        "bank": 0,
+        "program": 45,
+        "category": "strings",
+        "midi_channel": 0
+      },
+      {
+        "preset_id": "gm.string_ensemble",
+        "label": "String Ensemble",
+        "bank": 0,
+        "program": 48,
+        "category": "strings",
+        "midi_channel": 0
+      },
+      {
+        "preset_id": "gm.slow_strings",
+        "label": "Slow Strings",
+        "bank": 0,
+        "program": 49,
+        "category": "strings",
+        "midi_channel": 0
+      },
+      {
+        "preset_id": "gm.trumpet",
+        "label": "Trumpet",
+        "bank": 0,
+        "program": 56,
+        "category": "brass",
+        "midi_channel": 0
+      },
+      {
+        "preset_id": "gm.brass_section",
+        "label": "Brass Section",
+        "bank": 0,
+        "program": 61,
+        "category": "brass",
+        "midi_channel": 0
+      },
+      {
+        "preset_id": "gm.alto_sax",
+        "label": "Alto Sax",
+        "bank": 0,
+        "program": 65,
+        "category": "woodwind",
+        "midi_channel": 0
+      },
+      {
+        "preset_id": "gm.flute",
+        "label": "Flute",
+        "bank": 0,
+        "program": 73,
+        "category": "woodwind",
+        "midi_channel": 0
+      },
+      {
+        "preset_id": "gm.synth_lead",
+        "label": "Synth Lead",
+        "bank": 0,
+        "program": 80,
+        "category": "synth",
+        "midi_channel": 0
+      },
+      {
+        "preset_id": "gm.warm_pad",
+        "label": "Warm Pad",
+        "bank": 0,
+        "program": 89,
+        "category": "synth",
+        "midi_channel": 0
+      },
+      {
+        "preset_id": "gm.synth_drum",
+        "label": "Synth Drum",
+        "bank": 0,
+        "program": 118,
+        "category": "synth",
+        "midi_channel": 0
+      },
+      {
+        "preset_id": "gm.drums_standard",
+        "label": "Standard Drums",
+        "bank": 128,
+        "program": 0,
+        "category": "drums",
+        "midi_channel": 9
+      },
+      {
+        "preset_id": "gm.drums_room",
+        "label": "Room Drums",
+        "bank": 128,
+        "program": 8,
+        "category": "drums",
+        "midi_channel": 9
+      },
+      {
+        "preset_id": "gm.drums_electronic",
+        "label": "Electronic Drums",
+        "bank": 128,
+        "program": 24,
+        "category": "drums",
+        "midi_channel": 9
+      }
+    ]
+  },
+  {
+    "sound_id": "lv2.reasonablesynth",
+    "name": "ACE Reasonable Synth",
+    "format": "lv2",
+    "loader": "lv2",
+    "plugin_uri": "https://community.ardour.org/node/7596",
+    "category": "synthesizer",
+    "license": "GPL-2.0-or-later",
+    "availability": "available",
+    "reason": "",
+    "tags": [
+      "synth",
+      "builtin"
+    ],
+    "fallback_sound_id": "",
+    "builtin": true,
+    "presets": [
+      {
+        "preset_id": "native.default",
+        "label": "Factory Default",
+        "bank": 0,
+        "program": 0,
+        "category": "synth",
+        "midi_channel": 0
+      }
+    ]
+  },
+  {
+    "sound_id": "audio.user_material",
+    "name": "User WAV/FLAC material",
+    "format": "audio",
+    "loader": "ardour.audio_import",
+    "plugin_uri": "",
+    "category": "audio-material",
+    "license": "caller-owned",
+    "availability": "available",
+    "reason": "",
+    "tags": [
+      "audio"
+    ],
+    "fallback_sound_id": "",
+    "builtin": true,
+    "presets": []
+  },
+  {
+    "sound_id": "sf3.unsupported",
+    "name": "SF3 soundfont",
+    "format": "sf3",
+    "loader": "none",
+    "plugin_uri": "",
+    "category": "soundfont",
+    "license": "unknown",
+    "availability": "unsupported",
+    "reason": "no SF3-capable host/plugin and no license-cleared SF3 resource discovered",
+    "tags": [],
+    "fallback_sound_id": "",
+    "builtin": true,
+    "presets": []
+  },
+  {
+    "sound_id": "sfz.unsupported",
+    "name": "SFZ instrument",
+    "format": "sfz",
+    "loader": "none",
+    "plugin_uri": "",
+    "category": "sampler",
+    "license": "unknown",
+    "availability": "unsupported",
+    "reason": "sfizz LV2 loader and a license-cleared SFZ resource were not discovered",
+    "tags": [],
+    "fallback_sound_id": "",
+    "builtin": true,
+    "presets": []
+  }
+]

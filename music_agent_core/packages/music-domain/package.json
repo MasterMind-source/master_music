@@ -1,0 +1,5 @@
+{
+  "name": "@music-agent-core/music-domain",
+  "private": true,
+  "type": "module"
+}

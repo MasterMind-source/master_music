@@ -1,0 +1,723 @@
+import { redactAudioReading } from "../../runtime-core/src/audio-reference.ts";
+import { redactSecretsAndHostPaths } from "../../runtime-core/src/security.ts";
+
+export interface FoldOptions {
+  readonly keepRecentToolTurns?: number;
+  readonly maxSummaryChars?: number;
+}
+
+export interface FoldResult {
+  readonly messages: any[];
+  readonly foldedCount: number;
+  readonly savedChars: number;
+}
+
+export interface CacheStableContextResult extends FoldResult {
+  readonly cacheStableSystemPrefix: boolean;
+}
+
+const COMPACT_DROP_KEYS = new Set(["notes", "cc", "control_changes", "raw", "debug"]);
+const ANALYSIS_EVIDENCE_KEYS = [
+  "policy_id", "range", "passed", "blocking_flags", "warnings", "lil_warnings",
+  "ctnctr", "pcs", "harmony_metrics_status", "master_audio", "suggested_mix_deltas",
+];
+
+function boundedInspect(value: unknown, depth = 0): unknown {
+  if (typeof value === "string") return value.slice(0, 160);
+  if (!value || typeof value !== "object") return value;
+  if (depth >= 4) return Array.isArray(value) ? { count: value.length } : undefined;
+  if (Array.isArray(value)) {
+    const limit = depth >= 2 ? 8 : 24;
+    return [...value.slice(0, limit).map((child) => boundedInspect(child, depth + 1)),
+      ...(value.length > limit ? [{ omitted_count: value.length - limit }] : [])];
+  }
+  const entries = Object.entries(value);
+  const priority = entries.filter(([key]) => ["session_id", "revision", "track_id", "name", "role", "timeline", "tracks", "note_count", "cc_count", "error_code", "recovery_hint"].includes(key));
+  const other = entries.filter((entry) => !priority.includes(entry));
+  return Object.fromEntries([...priority, ...other].slice(0, 24).flatMap(([key, child]) => {
+    if (COMPACT_DROP_KEYS.has(key) && Array.isArray(child)) {
+      return [[`${key}_count`, child.length], [key, child.slice(0, 16).map((event) => summarizeFields(event, EVENT_KEYS))]];
+    }
+    return COMPACT_DROP_KEYS.has(key) ? [] : [[key, boundedInspect(child, depth + 1)]];
+  }));
+}
+
+const EVENT_KEYS = ["pitch", "start", "length", "velocity", "channel", "controller", "beat", "value"];
+const SUMMARY_KEYS = ["op", "action", "mode", "view", "status", "operation_id", "session_id", "revision", "track_id",
+  "style_id", "form_id", "arranger_id", "arranger_mode", "stage", "section_id", "expected_revision", "seed", "checkpoint_id",
+  "transition_id", "artifact", "start_bar", "end_bar", "start_beat", "end_beat", "no_op_reason",
+  "src_start_bar", "src_end_bar", "dst_start_bar", "dst_end_bar", "boundary_bar", "note_count", "cc_count", "generated_notes",
+  "copied_notes", "added", "removed", "protection_passed", "partial_failure", "error_code", "recovery_condition"];
+
+function summarizeFields(payload: unknown, keys = SUMMARY_KEYS): Record<string, unknown> {
+  if (!payload || typeof payload !== "object") return {};
+  const record = payload as Record<string, unknown>;
+  const summary: Record<string, unknown> = {};
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === "string") summary[key] = value.slice(0, 80);
+    if (typeof value === "number" || typeof value === "boolean") summary[key] = value;
+  }
+  return summary;
+}
+
+function summarizeHistoricalPayload(payload: unknown, stepsLimit: number): Record<string, unknown> {
+  const summary = summarizeFields(payload);
+  if (!payload || typeof payload !== "object") return summary;
+  const body = payload as Record<string, unknown>;
+  for (const key of ["notes", "cc", "control_changes", "tracks", "steps", "chords", "sections"]) {
+    const value = body[key];
+    if (Array.isArray(value)) summary[`${key}_count`] = value.length;
+  }
+  for (const key of ["track_ids", "effective_track_ids", "exclude_roles", "section_ids"]) {
+    const value = body[key];
+    if (Array.isArray(value)) summary[key] = value.slice(0, 6).map((id) => String(id).slice(0, 60));
+  }
+  if (stepsLimit && Array.isArray(body.steps)) {
+    const resultSteps = body.steps.some((step) => step?.response && typeof step.response === "object");
+    const steps = resultSteps ? body.steps : normalizeBatchSteps(body.steps);
+    summary.steps = steps.slice(0, stepsLimit).map((step) => resultSteps ?
+      { index: step?.index, ...summarizeHistoricalPayload(step?.response, 0) } : summarizeHistoricalPayload(step, 0));
+  }
+  return summary;
+}
+
+function compactSoundCatalog(payload: Record<string, unknown>): Record<string, unknown> {
+  const rawCatalog = Array.isArray(payload.sound_catalog)
+    ? payload.sound_catalog
+    : Array.isArray(payload.sounds)
+      ? payload.sounds
+      : undefined;
+  if (!rawCatalog) return payload;
+  const compact = rawCatalog.map((sound: any) => {
+    const presets = Array.isArray(sound?.presets)
+      ? sound.presets.map((p: any) => {
+          const id = String(p?.preset_id ?? p?.id ?? "");
+          const ch = p?.midi_channel !== undefined ? `:ch${p.midi_channel}` : "";
+          const cat = p?.category ? `/${p.category}` : "";
+          return `${id}${ch}${cat}`;
+        })
+      : [];
+    return {
+      sound_id: sound?.sound_id ?? sound?.id,
+      availability: sound?.availability ?? "available",
+      preset_count: presets.length,
+      presets,
+    };
+  });
+  return {
+    ...(payload.status !== undefined ? { status: payload.status } : {}),
+    ...(payload.revision !== undefined ? { revision: payload.revision } : {}),
+    sound_catalog: compact,
+  };
+}
+
+function compactBatchPayload(payload: Record<string, unknown>): Record<string, unknown> {
+  const steps = Array.isArray(payload.steps) ? payload.steps : [];
+  const compactSteps = steps.map((step: any, idx: number) => {
+    const resp = (step?.response && typeof step.response === "object" ? step.response : step) as Record<string, unknown>;
+    const out: Record<string, unknown> = {
+      index: step?.index ?? idx,
+      status: resp.status ?? (resp.error_code ? "failed" : "succeeded"),
+    };
+    for (const k of [
+      "op",
+      "action",
+      "session_id",
+      "track_id",
+      "revision",
+      "added",
+      "removed",
+      "note_count",
+      "cc_count",
+      "artifact",
+      "sha256",
+      "protection_passed",
+      "style_id",
+      "form_id",
+      "anchor_section_id",
+      "arranger_id",
+      "stage",
+      "section_ids",
+      "start_bar",
+      "end_bar",
+      "effective_track_ids",
+      "no_op_reason",
+      "checkpoint_id",
+      "copied_notes",
+      "transition_id",
+      "transition_events",
+      "idempotent_hit",
+      "idempotent_replay",
+      "lifted_count",
+      "generated_notes",
+      "bpm",
+      "stem_count",
+      "restored",
+      "flag_codes",
+      "lead_checks",
+      "thresholds_used",
+      "error_code",
+      "error_category",
+      "retryable",
+      "rollback_status",
+      "recovery_hint",
+      ...ANALYSIS_EVIDENCE_KEYS,
+    ]) {
+      if (resp[k] !== undefined) out[k] = resp[k];
+    }
+    if (Array.isArray(resp.diagnostic_flags)) {
+      out.diagnostic_flags = resp.diagnostic_flags.map((f: any) => ({
+        code: f?.code,
+        severity: f?.severity,
+        message: typeof f?.message === "string" ? f.message.slice(0, 120) : undefined,
+      }));
+    }
+    if (Array.isArray(resp.per_section)) {
+      out.per_section = resp.per_section.map((s: any) => ({
+        name: s?.name,
+        start_bar: s?.start_bar,
+        end_bar: s?.end_bar,
+        measured_energy: s?.measured_energy,
+        active_tracks: Array.isArray(s?.active_tracks) ? s.active_tracks.length : undefined,
+        ...(s?.wav_metrics ? { rms_dbfs: s.wav_metrics.rms_dbfs } : {}),
+      }));
+    }
+    if (Array.isArray(resp.tracks)) {
+      out.tracks = resp.tracks.map((tr: any) => ({
+        ...(tr?.track_id !== undefined ? { track_id: tr.track_id } : {}),
+        ...(tr?.role !== undefined ? { role: tr.role } : {}),
+        ...(tr?.name !== undefined ? { name: tr.name } : {}),
+        ...(tr?.preset_id !== undefined ? { preset_id: tr.preset_id } : {}),
+      }));
+    }
+    if (Array.isArray(resp.stems)) {
+      out.stems = typeof resp.passed === "boolean" && Array.isArray(resp.blocking_flags) ? resp.stems : resp.stems.map((st: any) => ({
+        ...(st?.track_id !== undefined ? { track_id: st.track_id } : {}),
+        ...(st?.artifact !== undefined ? { artifact: st.artifact } : {}),
+        ...(st?.non_silent !== undefined ? { non_silent: st.non_silent } : {}),
+      }));
+    }
+    if (typeof out.sha256 === "string" && out.sha256.length > 16) {
+      out.sha256 = out.sha256.slice(0, 12);
+    }
+    return out;
+  });
+  return {
+    ...(payload.status !== undefined ? { status: payload.status } : {}),
+    ...(payload.revision !== undefined ? { revision: payload.revision } : {}),
+    ...(payload.partial_failure !== undefined ? { partial_failure: payload.partial_failure } : {}),
+    ...(payload.failed_step_index !== undefined ? { failed_step_index: payload.failed_step_index } : {}),
+    ...(payload.recovery_hint !== undefined ? { recovery_hint: payload.recovery_hint } : {}),
+    step_count: compactSteps.length,
+    steps: compactSteps,
+  };
+}
+
+const AUDIO_READING_BYTES = 10 * 1024;
+
+function compactAudioReadingReport(payload: Record<string, unknown>): Record<string, unknown> {
+  const musical = (payload.musical ?? {}) as Record<string, unknown>;
+  const select = (source: Record<string, unknown>, keys: string[]) =>
+    Object.fromEntries(keys.filter((key) => source[key] !== undefined).map((key) => [key, source[key]]));
+  const result = redactAudioReading({
+    ...select(payload, ["report_kind", "schema_version", "analyzer_version", "audio_id", "reading_key", "source_ref",
+      "source_format", "source_duration_seconds", "human_audition_required", "analyzed_range_seconds", "truncated",
+      "truncation_reason", "facts", "transcription", "user_overrides"]),
+    musical: select(musical, ["evidence_layer", "tempo", "meter", "key", "groove", "sections", "sections_status",
+      "sections_abstain_reason", "low_confidence_warnings", "bars", "bars_omitted_count"]),
+  }) as Record<string, unknown> & { musical: Record<string, unknown> };
+  const bytes = () => Buffer.byteLength(JSON.stringify(result));
+  if (bytes() <= AUDIO_READING_BYTES) return result;
+
+  const bars = result.musical.bars;
+  const priorOmissions = Number(result.musical.bars_omitted_count ?? 0);
+  if (Array.isArray(bars) && bars.length) {
+    delete result.musical.bars;
+    result.musical.bars_omitted_count = priorOmissions + bars.length;
+  }
+
+  // Long recordings may have enough sections to exceed the budget even without bars.
+  // Share field names across rows while retaining every section and its chords.
+  const sections = result.musical.sections;
+  if (bytes() > AUDIO_READING_BYTES && Array.isArray(sections)) {
+    const columns = ["start_bar", "end_bar", "start_seconds", "end_seconds", "energy", "similarity_group",
+      "role_hint", "boundary_confidence", "role_confidence", "representative_chords"];
+    result.musical.sections = { columns, rows: sections.map((section) => columns.map((key) => section?.[key] ?? null)) };
+    if (bytes() > AUDIO_READING_BYTES) {
+      const timeline = ["start_seconds", "end_seconds", "energy", "representative_chords"];
+      const rows = sections.map((section) => timeline.map((key) => section?.[key] ?? null));
+      result.musical.sections = { columns: timeline, rows };
+      if (bytes() > AUDIO_READING_BYTES) {
+        const chords = [...new Set<string>(sections.flatMap((section) => Array.isArray(section?.representative_chords)
+          ? section.representative_chords.filter((chord: unknown) => typeof chord === "string") : []))];
+        const symbols = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+        if (chords.length <= symbols.length) result.musical.sections = {
+          columns: timeline,
+          chord_symbols: Object.fromEntries(chords.map((chord, index) => [symbols[index], chord])),
+          rows: rows.map(([start, end, energy, representative]) => [
+            start, end, energy, Array.isArray(representative) ? representative.map((chord) => symbols[chords.indexOf(chord)]).join("") : "",
+          ]),
+        };
+      }
+    }
+  }
+
+  if (bytes() > AUDIO_READING_BYTES) {
+    return { report_kind: "audio_reading", status: "failed", error_code: "audio_read_report_size_exceeded" };
+  }
+  if (Array.isArray(bars) && bars.length) {
+    // Fit the largest contiguous prefix using the actual serialized UTF-8 size.
+    let keep = 0;
+    let upper = bars.length;
+    while (keep < upper) {
+      const count = Math.ceil((keep + upper) / 2);
+      result.musical.bars = bars.slice(0, count);
+      result.musical.bars_omitted_count = priorOmissions + bars.length - count;
+      if (bytes() <= AUDIO_READING_BYTES) keep = count;
+      else upper = count - 1;
+    }
+    if (keep) result.musical.bars = bars.slice(0, keep);
+    else delete result.musical.bars;
+    result.musical.bars_omitted_count = priorOmissions + bars.length - keep;
+  }
+  return result;
+}
+
+const AUDIO_RESULT_KEYS = [
+  "report_kind", "schema_version", "status", "error_code", "error_category", "recovery_hint", "retryable",
+  "transcription_tier", "provider", "provider_version", "available_providers", "audio_id", "reading_key", "sha256", "source_ref",
+  "provider_details", "upgraded_from_draft", "fallback_reason",
+  "bpm", "meter", "artifact", "workspace_artifact", "limitations", "warnings", "human_audition_required",
+  "confidence", "saved", "style_id", "form_id", "analyzed_range_seconds", "truncated", "time_unit", "time_origin",
+  "midi_sha256", "midi_bytes", "field_provenance",
+];
+const AUDIO_PROFILE_KEYS = [
+  "style_id", "form_id", "name", "source", "builtin", "tags", "bpm_range", "default_bpm", "meter", "key_hint", "mode_hint",
+  "swing_ratio", "drum_pattern", "bass_pattern", "role_profiles", "velocity_profile", "cc_profile", "harmony_progressions",
+  "evidence_layer", "default_total_bars", "anchor_section_id", "sections", "boundary_confidences", "degradation_flags",
+];
+const AUDIO_TRACK_KEYS = ["name", "role", "channel", "confidence", "note_count", "pitch_range"];
+const pickAudioFields = (value: Record<string, unknown>, keys: readonly string[]) =>
+  Object.fromEntries(keys.filter((key) => value[key] !== undefined).map((key) => [key, value[key]]));
+
+const PROVIDER_KEYS = ["id", "tier", "priority", "available", "device", "reason", "install_hint"];
+function selectProviders(value: unknown): Record<string, unknown>[] {
+  return Array.isArray(value) ? value.filter((item) => item && typeof item === "object")
+    .map((item) => pickAudioFields(item, PROVIDER_KEYS)) : [];
+}
+
+function boundProviderAdvice(providers: Record<string, unknown>[], limit: number) {
+  return providers.map((provider) => ({ ...provider, ...Object.fromEntries(["reason", "install_hint"]
+    .filter((key) => typeof provider[key] === "string")
+    .map((key) => [key, [...String(provider[key])].slice(0, limit).join("")])) }));
+}
+
+function compactTranscriptionProviders(payload: Record<string, unknown>): Record<string, unknown> {
+  const result = redactAudioReading({
+    ...pickAudioFields(payload, ["report_kind", "schema_version", "status", "error_code"]),
+    providers: selectProviders(payload.providers),
+  }) as Record<string, unknown>;
+  const providers = result.providers as Record<string, unknown>[];
+  if (Buffer.byteLength(JSON.stringify(result), "utf8") <= AUDIO_READING_BYTES) return result;
+  for (const limit of [512, 256, 128, 64, 32, 16, 8, 4, 1]) {
+    result.providers = boundProviderAdvice(providers, limit);
+    result.context_truncated = true;
+    if (Buffer.byteLength(JSON.stringify(result), "utf8") <= AUDIO_READING_BYTES) return result;
+  }
+  return { report_kind: "audio_transcription_providers", status: "failed", error_code: "audio_report_size_exceeded" };
+}
+
+/** Independent audio results never carry project session/revision or raw MIDI events into context. */
+function compactAudioResult(payload: Record<string, unknown>, learning: boolean): Record<string, unknown> {
+  const selected = pickAudioFields(payload, AUDIO_RESULT_KEYS);
+  if (payload.provider_details !== undefined) selected.provider_details = selectProviders(payload.provider_details);
+  if (learning && payload.profile && typeof payload.profile === "object") {
+    selected.profile = pickAudioFields(payload.profile as Record<string, unknown>, AUDIO_PROFILE_KEYS);
+  }
+  if (!learning && Array.isArray(payload.tracks)) selected.tracks = payload.tracks.map((track) => pickAudioFields(track, AUDIO_TRACK_KEYS));
+  const clean = redactAudioReading(selected) as Record<string, unknown>;
+  if (Buffer.byteLength(JSON.stringify(clean)) <= AUDIO_READING_BYTES) return clean;
+
+  // Keep metadata keys and count summaries; progressively bound large advisory/profile data.
+  // Measure serialized UTF-8, including JSON punctuation and escaped characters, on every pass.
+  for (const limit of [128, 64, 32, 16, 8, 4, 1]) {
+    const bound = (value: unknown, depth = 0): unknown => {
+      if (typeof value === "string") return [...value].slice(0, limit).join("");
+      if (!value || typeof value !== "object") return value;
+      if (Array.isArray(value)) return value.slice(0, Math.min(limit, 16)).map((item) => bound(item, depth + 1));
+      if (depth >= 5) return {};
+      return Object.fromEntries(Object.entries(value).slice(0, Math.min(limit, 24)).map(([key, item]) => [key.slice(0, 64), bound(item, depth + 1)]));
+    };
+    const result: Record<string, unknown> = { ...clean, context_truncated: true };
+    for (const key of ["profile", "tracks", "field_provenance", "warnings", "limitations", "available_providers"]) {
+      if (clean[key] !== undefined) result[key] = bound(clean[key]);
+    }
+    if (Array.isArray(clean.provider_details)) result.provider_details = boundProviderAdvice(clean.provider_details, limit);
+    if (typeof clean.fallback_reason === "string") result.fallback_reason = [...clean.fallback_reason].slice(0, limit).join("");
+    if (Array.isArray(clean.tracks) && Array.isArray(result.tracks)) result.tracks_omitted_count = clean.tracks.length - result.tracks.length;
+    if (Buffer.byteLength(JSON.stringify(result)) <= AUDIO_READING_BYTES) return result;
+  }
+  // Malformed, oversized scalar metadata cannot be faithfully represented as a successful report.
+  return { report_kind: String(payload.report_kind ?? "audio_learning").slice(0, 64), status: "failed", error_code: "audio_report_size_exceeded" };
+}
+
+/**
+ * Slim tool responses at emit time while preserving all musical/contract invariants
+ * (IDs, revisions, preset IDs, channel numbers, protection diff verdicts, artifact hashes).
+ */
+export function compactToolPayload(toolName: string, payload: Record<string, unknown>): Record<string, unknown> {
+  if (!payload || typeof payload !== "object") return {};
+  if (payload.report_kind === "audio_transcription_providers") return compactTranscriptionProviders(payload);
+  if (payload.report_kind === "audio_transcription") return compactAudioResult(payload, false);
+  if (["audio_style_learning", "audio_form_learning"].includes(String(payload.report_kind)) ||
+    (toolName === "music_style" && ["learn_audio", "learn_form_audio"].includes(String(payload.action)))) return compactAudioResult(payload, true);
+  let result: Record<string, unknown>;
+  if (toolName === "music_sound_catalog" || toolName === "sound_catalog" || toolName === "music_sound") {
+    if (Array.isArray(payload.sound_catalog) || Array.isArray(payload.sounds) || Array.isArray(payload.resources)) {
+      const normalized = Array.isArray(payload.resources) ? { ...payload, sound_catalog: payload.resources } : payload;
+      result = compactSoundCatalog(normalized);
+    } else {
+      result = {};
+      for (const [k, v] of Object.entries(payload)) {
+        if (v === undefined || COMPACT_DROP_KEYS.has(k)) continue;
+        result[k] = v;
+      }
+    }
+  } else if (toolName === "music_revise" || toolName === "music_arrange") {
+    result = {};
+    for (const [k, v] of Object.entries(payload)) {
+      if (v === undefined || COMPACT_DROP_KEYS.has(k)) continue;
+      if (k === "engine" && v && typeof v === "object") {
+        const eng = v as Record<string, unknown>;
+        result.engine = {
+          ...(eng.added !== undefined ? { added: eng.added } : {}),
+          ...(eng.removed !== undefined ? { removed: eng.removed } : {}),
+          ...(eng.updated !== undefined ? { updated: eng.updated } : {}),
+        };
+        continue;
+      }
+      result[k] = v;
+    }
+  } else if (toolName === "music_inspect" || toolName === "music_session_summary") {
+    result = boundedInspect(payload) as Record<string, unknown>;
+  } else if (toolName === "music_analyze") {
+    if (payload.report_kind === "audio_reading") return compactAudioReadingReport(payload);
+    result = {};
+    for (const k of [
+      "status", "artifact", "evidence_layer", "human_audition_required", "sample_rate", "channels",
+      "duration_seconds", "peak_dbfs", "rms_dbfs", "approx_lufs", "headroom_db", "export_readiness",
+      "crest_factor_db", "dynamic_range_db", "clipped_samples", "has_clipping", "non_silent",
+      "silent_ratio", "silent_segments", "stereo_balance_db", "coarse_spectrum_energy",
+      "timeline", "analyzed_bars", "track_count", "total_notes", "total_cc", "tracks",
+      "register_overlaps", "low_end_crowding", "measured_facts", "profile", "technical_flags",
+      "session_id", "revision", "section_count", "wav_analyzed", "macro_metrics", "diagnostic_flags", "flag_codes", "thresholds_used", "lead_checks",
+      "error_code", "error_category", "recovery_condition", "recovery_hint", "stems",
+      ...ANALYSIS_EVIDENCE_KEYS,
+    ]) {
+      if (payload[k] !== undefined) result[k] = payload[k];
+    }
+    if (Array.isArray(payload.per_section)) {
+      result.per_section = payload.per_section.map((s: any) => ({
+        id: s?.id,
+        name: s?.name,
+        role: s?.role,
+        start_bar: s?.start_bar,
+        end_bar: s?.end_bar,
+        energy_target: s?.energy_target,
+        measured_energy: s?.measured_energy,
+        active_tracks: s?.active_tracks,
+        note_count: s?.note_count,
+        notes_per_bar: s?.notes_per_bar,
+        mean_velocity: s?.mean_velocity,
+        ...(s?.wav_metrics ? { wav_metrics: s.wav_metrics } : {}),
+      }));
+    }
+  } else if (toolName === "music_batch" || toolName === "batch") {
+    result = compactBatchPayload(payload);
+  } else if (toolName === "music_discover" || toolName === "discover") {
+    const caps = Array.isArray(payload.capabilities)
+      ? payload.capabilities.map((c: any) => `${c?.capability_id}:${c?.availability}`)
+      : undefined;
+    result = {
+      ...(payload.engine_version !== undefined ? { engine_version: payload.engine_version } : {}),
+      ...(payload.backend !== undefined ? { backend: payload.backend } : {}),
+      ...(caps ? { capabilities: caps } : {}),
+      ...(payload.status !== undefined ? { status: payload.status } : {}),
+      ...(payload.revision !== undefined ? { revision: payload.revision } : {}),
+    };
+  } else if (toolName === "music_midi_edit" || toolName === "midi_edit" || toolName === "music_midi_range_replace" || toolName === "midi_range_replace") {
+    result = {};
+    for (const [k, v] of Object.entries(payload)) {
+      if (v === undefined || COMPACT_DROP_KEYS.has(k)) continue;
+      result[k] = v;
+    }
+  } else if (toolName === "music_export_artifact" || toolName === "export_artifact") {
+    result = {};
+    for (const k of [
+      "status",
+      "revision",
+      "artifact",
+      "sha256",
+      "sample_rate",
+      "channels",
+      "frames",
+      "duration_seconds",
+      "non_silent",
+      "peak",
+      "rms",
+      "error_code",
+      "error_category",
+    ]) {
+      if (payload[k] !== undefined) result[k] = payload[k];
+    }
+  } else if (toolName === "music_analyze_audio" || toolName === "analyze_audio") {
+    result = {};
+    for (const k of [
+      "status", "artifact", "evidence_layer", "human_audition_required", "sample_rate", "channels",
+      "duration_seconds", "peak_dbfs", "rms_dbfs", "crest_factor_db", "dynamic_range_db",
+      "clipped_samples", "has_clipping", "non_silent", "silent_ratio", "silent_segments",
+      "stereo_balance_db", "coarse_spectrum_energy", "technical_flags", "error_code",
+    ]) {
+      if (payload[k] !== undefined) result[k] = payload[k];
+    }
+  } else if (toolName === "music_analyze_midi" || toolName === "analyze_midi") {
+    result = {};
+    for (const k of [
+      "status", "evidence_layer", "human_audition_required", "timeline", "analyzed_bars",
+      "track_count", "total_notes", "total_cc", "tracks", "register_overlaps",
+      "low_end_crowding", "technical_flags", "error_code",
+    ]) {
+      if (payload[k] !== undefined) result[k] = payload[k];
+    }
+  } else {
+    result = {};
+    for (const [k, v] of Object.entries(payload)) {
+      if (v !== undefined) result[k] = v;
+    }
+  }
+  for (const key of ["error_code", "error_category", "error", "retryable", "rollback_status", "recovery_hint", "recovery_condition", "locks"]) {
+    if (payload[key] !== undefined) result[key] = payload[key];
+  }
+  return redactSecretsAndHostPaths(result) as Record<string, unknown>;
+}
+
+/**
+ * Normalize model-supplied music_batch steps into flat `{ op, ...params }` form so minor
+ * schema nesting variants (`{ tool, arguments }`, `{ op, args }`, `{ name, params }`)
+ * succeed on the first batch call instead of falling back to slow per-item calls.
+ */
+export function normalizeBatchSteps(rawSteps: unknown): Record<string, unknown>[] {
+  if (!Array.isArray(rawSteps)) return [];
+  const normalized: Record<string, unknown>[] = [];
+  for (const item of rawSteps) {
+    if (!item || typeof item !== "object") continue;
+    const raw = item as Record<string, unknown>;
+    const op =
+      typeof raw.op === "string"
+        ? raw.op
+        : typeof raw.tool === "string"
+          ? raw.tool
+          : typeof raw.tool_name === "string"
+            ? raw.tool_name
+            : typeof raw.name === "string" && raw.name.startsWith("music_")
+              ? raw.name
+              : undefined;
+    const nested =
+      raw.arguments && typeof raw.arguments === "object"
+        ? (raw.arguments as Record<string, unknown>)
+        : raw.args && typeof raw.args === "object"
+          ? (raw.args as Record<string, unknown>)
+          : raw.params && typeof raw.params === "object"
+            ? (raw.params as Record<string, unknown>)
+            : raw.input && typeof raw.input === "object"
+              ? (raw.input as Record<string, unknown>)
+              : undefined;
+    const step: Record<string, unknown> = {};
+    if (op) step.op = op;
+    for (const [k, v] of Object.entries(raw)) {
+      if (k === "op" || k === "tool" || k === "tool_name" || k === "arguments" || k === "args" || k === "params" || k === "input") continue;
+      if (k === "name" && v === op) continue;
+      if (v !== undefined) step[k] = v;
+    }
+    if (nested) {
+      for (const [k, v] of Object.entries(nested)) {
+        if (v !== undefined && step[k] === undefined) step[k] = v;
+      }
+    }
+    if (step.op === "music_batch" && Array.isArray(step.steps)) step.steps = normalizeBatchSteps(step.steps);
+    normalized.push(step);
+  }
+  return normalized;
+}
+
+function isToolResultMessage(msg: any): boolean {
+  return Boolean(msg && (msg.role === "toolResult" || msg.role === "tool"));
+}
+
+function extractMessageText(msg: any): string {
+  if (typeof msg?.content === "string") return msg.content;
+  if (Array.isArray(msg?.content)) {
+    return msg.content
+      .filter((part: any) => part && typeof part.text === "string")
+      .map((part: any) => part.text)
+      .join("\n");
+  }
+  return "";
+}
+
+function summarizeToolText(toolName: string, rawText: string, maxChars: number): string {
+  try {
+    const parsed = JSON.parse(rawText) as Record<string, unknown>;
+    const parts: string[] = [`[folded ${toolName || String(parsed.operation ?? "tool")}`];
+    if (parsed.status !== undefined) parts.push(`status=${parsed.status}`);
+    if (["accompaniment", "glue"].includes(String(parsed.stage)) && typeof parsed.arranger_id === "string") {
+      parts.push(`arranger=${parsed.arranger_id}`, `stage=${parsed.stage}`);
+      if (Array.isArray(parsed.section_ids)) parts.push(`sections=${parsed.section_ids.slice(0, 4).join(",")}`);
+      if (parsed.start_bar !== undefined && parsed.end_bar !== undefined) parts.push(`bars=${parsed.start_bar}-${parsed.end_bar}`);
+    }
+    if (parsed.revision !== undefined) parts.push(`rev=${parsed.revision}`);
+    if (parsed.session_id !== undefined) parts.push(`sid=${parsed.session_id}`);
+    if (parsed.track_id !== undefined) parts.push(`trk=${parsed.track_id}`);
+    if (parsed.artifact !== undefined) parts.push(`art=${parsed.artifact}`);
+    if (parsed.step_count !== undefined) parts.push(`steps=${parsed.step_count}`);
+    if (parsed.protection_passed !== undefined) parts.push(`prot=${parsed.protection_passed}`);
+    if (Array.isArray(parsed.tracks)) parts.push(`tracks=${parsed.tracks.length}`);
+    if (parsed.error_code !== undefined) parts.push(`err=${parsed.error_code}`);
+    return `${parts.join(" ")}]`.slice(0, maxChars);
+  } catch {
+    const compact = rawText.replace(/\s+/gu, " ").trim();
+    return `[folded ${toolName || "tool"}: ${compact.slice(0, Math.max(24, maxChars - 16))}]`;
+  }
+}
+
+/**
+ * Fold historical toolResult messages older than `keepRecentToolTurns` into compact single-line
+ * invariant summaries so input token growth stays nearly flat across multi-round sessions.
+ */
+export function foldHistoricalToolMessages(messages: readonly any[], options: FoldOptions = {}): FoldResult {
+  const keepRecent = Math.max(0, options.keepRecentToolTurns ?? 2);
+  const maxSummaryChars = Math.max(64, options.maxSummaryChars ?? 220);
+  const toolIndices: number[] = [];
+  for (let i = 0; i < messages.length; i += 1) {
+    if (isToolResultMessage(messages[i])) toolIndices.push(i);
+  }
+  const foldCountTarget = Math.max(0, toolIndices.length - keepRecent);
+  const indicesToFold = new Set(toolIndices.slice(0, foldCountTarget));
+  const completedCalls = new Set<string>();
+  const recentCalls = new Set<string>();
+  for (const index of toolIndices) {
+    const result = messages[index];
+    const id = result.toolCallId ?? result.tool_call_id;
+    if (typeof id === "string") (indicesToFold.has(index) ? completedCalls : recentCalls).add(id);
+  }
+
+  let foldedCount = 0;
+  let savedChars = 0;
+  const out = messages.map((msg, idx) => {
+    if (msg?.role === "assistant" && Array.isArray(msg.content)) {
+      let changed = false;
+      const content = msg.content.map((part: any) => {
+        if (part?.type !== "toolCall" || !completedCalls.has(part.id) || recentCalls.has(part.id) ||
+          typeof part.arguments !== "object" || !part.arguments) return part;
+        const args = redactSecretsAndHostPaths(summarizeHistoricalPayload(part.arguments, 6));
+        const saved = JSON.stringify(part.arguments).length - JSON.stringify(args).length;
+        if (saved <= 0) return part;
+        savedChars += saved;
+        changed = true;
+        return { ...part, arguments: args };
+      });
+      return changed ? { ...msg, content } : msg;
+    }
+    if (!indicesToFold.has(idx)) return msg;
+    const rawText = extractMessageText(msg);
+    const toolName = String(msg.toolName ?? msg.name ?? "music_tool");
+    const summary = rawText.length > maxSummaryChars ? summarizeToolText(toolName, rawText, maxSummaryChars) : rawText;
+    const originalDetails = JSON.stringify(msg.details) ?? "";
+    const originalStructured = JSON.stringify(msg.structuredContent) ?? "";
+    const details = redactSecretsAndHostPaths(summarizeHistoricalPayload(msg.details ?? msg.structuredContent, 4));
+    const compactSize = JSON.stringify(details).length;
+    const foldDetails = originalDetails.length > compactSize;
+    const foldStructured = originalStructured.length > compactSize;
+    if (summary.length >= rawText.length && !foldDetails && !foldStructured) return msg;
+    foldedCount += 1;
+    savedChars += Math.max(0, rawText.length - summary.length) +
+      (foldDetails ? originalDetails.length - compactSize : 0) + (foldStructured ? originalStructured.length - compactSize : 0);
+    const content = summary.length >= rawText.length ? msg.content :
+      typeof msg.content === "string" ? summary : [{ type: "text", text: summary }];
+    return { ...msg, content, ...(foldDetails ? { details } : {}), ...(foldStructured ? { structuredContent: details } : {}) };
+  });
+
+  return { messages: out, foldedCount, savedChars };
+}
+
+/**
+ * Construct a Prompt-Cache-friendly message list:
+ * - Keep `messages[0]` (system) strictly static so prefix KV/prompt caching stays hot.
+ * - Fold historical toolResult payloads outside the recent window.
+ * - Attach compact dynamic `<working_memory>` near the tail instead of mutating `messages[0]`.
+ */
+export function buildCacheStableContext(
+  messages: readonly any[],
+  staticSystemInstruction: string,
+  dynamicWorkingMemory?: string,
+  options: FoldOptions & { readonly musicInvariantsAnchor?: string; readonly audioReadingOverrides?: string } = {},
+): CacheStableContextResult {
+  const folded = foldHistoricalToolMessages(messages, options);
+  const next = [...folded.messages];
+  const first = next[0];
+  if (first?.role === "system") {
+    const existing = String(first.content ?? "");
+    const stableContent = existing.includes(staticSystemInstruction)
+      ? existing
+      : `${existing}\n\n${staticSystemInstruction}`;
+    next[0] = { ...first, content: stableContent };
+  } else {
+    next.unshift({ role: "system", content: staticSystemInstruction });
+  }
+
+  const dynamicBlocks: string[] = [];
+  if (dynamicWorkingMemory && dynamicWorkingMemory.trim().length > 0) {
+    dynamicBlocks.push(`<working_memory>${dynamicWorkingMemory}</working_memory>`);
+  }
+  if (options.musicInvariantsAnchor && options.musicInvariantsAnchor.trim().length > 0) {
+    dynamicBlocks.push(`<music_invariants>${options.musicInvariantsAnchor}</music_invariants>`);
+  }
+
+  if (options.audioReadingOverrides) {
+    dynamicBlocks.push("<audio_reading_overrides>" + options.audioReadingOverrides + "</audio_reading_overrides>");
+  }
+
+  if (dynamicBlocks.length > 0) {
+    const marker = dynamicBlocks.join("\n");
+    // Remove any stale working_memory synthetic user/developer message to avoid duplication
+    const cleaned = next.filter((m, idx) => idx === 0 || m?.customType !== "music-working-memory");
+    // Insert right before the final user message if present, otherwise append at tail
+    let insertAt = cleaned.length;
+    for (let i = cleaned.length - 1; i >= 1; i -= 1) {
+      if (cleaned[i]?.role === "user") {
+        insertAt = i;
+        break;
+      }
+    }
+    cleaned.splice(insertAt, 0, {
+      role: "user",
+      customType: "music-working-memory",
+      content: [{ type: "text", text: marker }],
+      timestamp: 0,
+    });
+    return {
+      messages: cleaned,
+      foldedCount: folded.foldedCount,
+      savedChars: folded.savedChars,
+      cacheStableSystemPrefix: true,
+    };
+  }
+
+  return {
+    messages: next,
+    foldedCount: folded.foldedCount,
+    savedChars: folded.savedChars,
+    cacheStableSystemPrefix: true,
+  };
+}
