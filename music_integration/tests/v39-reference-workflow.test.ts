@@ -174,7 +174,7 @@ test('composite extraction reports partial failure without publishing assets', a
   assert.deepEqual(await service.referenceBundles.list(), []); assert.equal(failed.preview_id, undefined);
 });
 
-test('composite preview/save binds assets and matches real public catalog metadata', async (t) => {
+test('composite preview/save binds assets and matches public catalog metadata', async (t) => {
   const root = await workspace(t); const audioDir = path.join(root, 'audio'); await fs.mkdir(audioDir);
   await fs.writeFile(path.join(audioDir, 'ref.wav'), wav());
   const previous = process.env.HME_ALLOWED_AUDIO_DIRS; process.env.HME_ALLOWED_AUDIO_DIRS = audioDir;
@@ -189,11 +189,65 @@ test('composite preview/save binds assets and matches real public catalog metada
   const role = preview.bundle.manifest.sound_palette_hint.roles[0]; assert.ok(role);
   t.mock.method(service.adapter, 'call', async (command: string) => command === 'sound_pack_list'
     ? { packs: [{ pack_id: 'registered', roles: { [role.role]: { sound_id: 'sound', preset_id: 'p0' } } }] }
-    : { sounds: [{ sound_id: 'sound', format: 'sf2', availability: 'available', presets: [{ preset_id: 'p0', program: role.programs[0] ?? 0 }] }] });
+    : { resources: [{ sound_id: 'sound', format: 'sf2', availability: 'available', presets: [{ preset_id: 'p0', program: role.programs[0] ?? 0 }] }] });
   const matches = await service.invoke('music_style', { action: 'suggest_reference_packs', bundle_id: saved.bundle.manifest.bundle_id });
   assert.ok(matches.suggestions[0].score > 0);
   assert.ok(matches.suggestions[0].matches[0].reasons.includes('catalog_available'));
   if (role.programs.length) assert.ok(matches.suggestions[0].matches[0].reasons.includes('gm_program_exact'));
+});
+
+test('imported Lite sound packs match available catalog resources and supported formats', async (t) => {
+  const root = await workspace(t);
+  const binary = process.env.HME_BINARY ?? path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine');
+  const service = new MusicService({ workspace: root, engineKind: 'lite', binary });
+  t.after(() => service.close());
+  await service.start();
+
+  const packId = 'hq_pop_ballad_pack';
+  const sounds = [
+    { role: 'harmony', sound_id: 'test.ballad_keys', path: 'keys.sfz', format: 'sfz', preset_id: 'sfz.default', pitch: 60 },
+    { role: 'drums', sound_id: 'test.ballad_kit', path: 'kit.json', format: 'wavkit', preset_id: 'wavkit.default', pitch: 36 },
+  ];
+  await fs.writeFile(path.join(root, 'sample.wav'), wav());
+  await fs.writeFile(path.join(root, 'keys.sfz'), '<region> sample=sample.wav key=60\n');
+  await fs.writeFile(path.join(root, 'kit.json'), JSON.stringify({
+    name: 'Ballad Kit', version: 1, zones: [{ note: 36, sample: 'sample.wav' }],
+  }));
+  await fs.writeFile(path.join(root, 'sound_pack.json'), JSON.stringify({
+    pack_id: packId, name: 'HQ Pop Ballad',
+    sounds: sounds.map(({ sound_id, path, format }) => ({ sound_id, path, format })),
+    roles: Object.fromEntries(sounds.map(({ role, sound_id }) => [role, { sound_id, default_gain_db: -12 }])),
+  }));
+  const imported = await service.invoke('music_sound', { action: 'pack_import', path: 'sound_pack.json' });
+  assert.deepEqual(imported.created_sound_ids, sounds.map(({ sound_id }) => sound_id));
+  await service.invoke('music_project', { action: 'create', name: 'V39 Sound Pack' });
+  const trackRoles: Record<string, string> = {};
+  for (const { role, pitch } of sounds) {
+    const { track_id } = await service.invoke('music_arrange', { action: 'create_track', kind: 'midi', name: role });
+    trackRoles[track_id] = role;
+    await service.invoke('music_arrange', { action: 'edit_midi', track_id, notes: [{ pitch, start: 0, length: 1, velocity: 88 }] });
+  }
+  await service.invoke('music_sound', { action: 'pack_apply', pack_id: packId, track_role_map: trackRoles });
+  const audio = await service.invoke('music_audition_render', {
+    action: 'export_wav', artifact: 'artifacts/ballad.wav', start_beat: 0, end_beat: 2,
+  });
+  assert.equal(audio.non_silent, true);
+
+  const reference = bundle();
+  reference.manifest.sound_palette_hint.roles.push({ role: 'drums', programs: [], confidence: 0.9, evidence: 'heuristic' });
+  const { preview_id } = service.referenceBundles.preview(reference);
+  const result = await service.invoke('music_style', { action: 'suggest_reference_packs', preview_id });
+  const suggestion = result.suggestions.find((item: { pack_id: string }) => item.pack_id === packId);
+  assert.ok(suggestion?.score > 0, JSON.stringify(suggestion));
+  for (const { role, sound_id, preset_id } of sounds) {
+    const match = suggestion.matches.find((item: { role: string }) => item.role === role);
+    assert.ok(match?.score > 0, JSON.stringify(match));
+    assert.equal(match.sound_id, sound_id);
+    assert.equal(match.preset_id, preset_id);
+    assert.ok(match.reasons.includes('role_exact'));
+    assert.ok(match.reasons.includes('supported_format'));
+    assert.ok(match.reasons.includes('catalog_available'));
+  }
 });
 
 test('calibration changes during MIR or transcription cannot publish a stale preview', async (t) => {

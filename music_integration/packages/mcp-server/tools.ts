@@ -1806,7 +1806,7 @@ export class MusicService {
         if (bundle.manifest.validity !== 'valid') throw new IntegrationError('conflict', 'reference_bundle_invalidated');
         const listed = await this.adapter.call('sound_pack_list');
         const catalog = await this.adapter.call('sound_catalog');
-        const sounds: any[] = catalog.sounds ?? [];
+        const sounds: any[] = catalog.resources ?? [];
         const registered: ReferencePackMetadata[] = (listed.packs ?? []).map((pack: any) => ({
           pack_id: pack.pack_id, name: pack.name, formats: [],
           roles: Object.fromEntries(Object.entries(pack.roles ?? {}).map(([role, raw]) => {

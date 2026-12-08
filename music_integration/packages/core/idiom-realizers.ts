@@ -258,7 +258,8 @@ export const popPianoCompRealizer: InstrumentIdiomRealizer = {
     const { voicings, range, channel } = planInput(input);
     const [low, high] = input.pitch_corridor ?? [UPPER_FLOOR, 84];
     const gaps = input.section_context?.lead_gaps ?? [];
-    const sparse = Boolean(input.section_context?.harmony_dense || gaps.length);
+    const dense = input.section_context?.harmony_dense;
+    const sparse = dense || gaps.length > 0;
     const repeated = (input.section_context?.occurrence_index ?? 0) >= 1;
     const notes: Note[] = [];
     const cc: ControlChange[] = [];
@@ -281,18 +282,29 @@ export const popPianoCompRealizer: InstrumentIdiomRealizer = {
       };
       const before = notes.length;
       if (sparse) {
-        // Long lead rests reserve time for a high answer. A dense bed without a rest gets only a light pickup.
-        const windows = gaps.length ? gaps : [{ start: plan.start_beat + (plan.end_beat - plan.start_beat) * 0.65, end }];
+        // Use rests for high answers. Dense sections still need a light chord pickup under a sounding lead.
+        const pickup = plan.start_beat + (plan.end_beat - plan.start_beat) * 0.65;
+        const windows = gaps.length ? gaps : [{ start: pickup, end }];
         const top = pitches.at(-1)!;
         const fill = top - 12 >= Math.max(low, 64) ? [top - 12, top] : [top];
         for (const gap of windows) {
+          const windowStart = Math.max(gap.start, start);
+          const windowEnd = Math.min(gap.end, end);
+          if (windowStart >= windowEnd) continue;
           const pick = groove.feel === 'modern_groove' ? hits[1] : groove.feel === 'jazz_swing' ? hits.at(-1) : undefined;
           const swungPick = pick === undefined ? undefined : swingGridBeat(pick, groove);
-          const beat = swungPick !== undefined && swungPick >= Math.max(gap.start, start) && swungPick + 0.12 < Math.min(gap.end, end)
+          const beat = swungPick !== undefined && swungPick >= windowStart && swungPick + 0.12 < windowEnd
             ? swungPick : Math.max(gap.start + 0.1, start);
-          const release = Math.min(end, gap.end, beat + 0.36);
+          const release = Math.min(windowEnd, beat + 0.36);
           if (input.leadNotes?.some((note) => note.start < release && note.start + note.length > beat)) continue;
           add(fill, beat, release, velocity - 7);
+        }
+        if (dense && notes.length === before) {
+          const beat = Math.max(start, pickup);
+          const release = Math.min(end, beat + 0.36);
+          const pitch = pitches.find((pitch) => !input.leadNotes?.some((note) =>
+            note.pitch === pitch && note.start < release && note.start + note.length > beat));
+          if (pitch !== undefined) add([pitch], beat, release, velocity - 7);
         }
       } else {
         const [left, ...right] = pitches;

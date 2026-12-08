@@ -125,3 +125,38 @@ test('Lite transactional restyle preserves Lead events and checkpoint restores a
   await service.invoke('music_project', { action: 'checkpoint_restore', checkpoint_id: adapted.checkpoint_id });
   assert.deepEqual((await service.adapter.call('project_dump')).project, before);
 });
+
+test('Lite restyle comps through both confirmed sections under a sustained lead', async (t) => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), 'music-v40-comp-'));
+  const service = new MusicService({ binary: engine, workspace, engineKind: 'lite' });
+  t.after(async () => { await service.close(); await rm(workspace, { recursive: true, force: true }); });
+  await service.start();
+  await service.invoke('music_project', { action: 'create', name: 'V40 comping' });
+  const { track_id: lead } = await service.invoke('music_arrange', { action: 'create_track', kind: 'midi', name: 'Lead' });
+  for (const name of ['Harmony', 'Bass', 'Drums', 'Strings']) {
+    await service.invoke('music_arrange', { action: 'create_track', kind: 'midi', name });
+  }
+  const sections = [
+    { section_id: 'A_verse', start_bar: 0, end_bar: 5, chords: ['C#', 'C#', 'Ab', 'C#', 'C#'] },
+    { section_id: 'B_chorus', start_bar: 5, end_bar: 10, chords: ['C#', 'C#', 'Fm7', 'Bbm7', 'Bbm7'] },
+  ];
+  await service.invoke('music_arrange', { action: 'edit_midi', track_id: lead,
+    notes: sections.map((section) => ({ pitch: 72, start: section.start_bar * 4,
+      length: (section.end_bar - section.start_bar) * 4, velocity: 90 })) });
+
+  const result = await service.invoke('music_arrange', { ...request, source_skeleton: { key: 'C#', sections } });
+  assert.deepEqual(result.harmony_by_section, sections.map(({ section_id, chords }) => ({ section_id, chords })));
+  const { project } = await service.adapter.call('project_dump');
+  for (const name of ['Bass', 'Drums', 'Strings']) {
+    assert.ok(project.tracks.find((track: { name: string }) => track.name === name).notes.length > 0, name);
+  }
+  const harmony = project.tracks.find((track: { name: string }) => track.name === 'Harmony');
+  for (const section of sections) {
+    for (let bar = section.start_bar; bar < section.end_bar; bar++) {
+      const notes = harmony.notes.filter(({ start }: { start: number }) => start >= bar * 4 && start < (bar + 1) * 4);
+      assert.ok(notes.length > 0, `${section.section_id} bar ${bar} has no Harmony notes`);
+      assert.ok(notes.every(({ pitch, start, length }: { pitch: number; start: number; length: number }) =>
+        pitch !== 72 && length > 0 && start + length <= (bar + 1) * 4));
+    }
+  }
+});
