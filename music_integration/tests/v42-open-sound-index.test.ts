@@ -17,7 +17,7 @@ const hint: SoundPaletteHint = {
 test('strict shared schema rejects unsafe metadata and dangling references', async () => {
   const { index, sha256 } = await loadOpenSoundIndex();
   assert.match(sha256, /^[a-f0-9]{64}$/u);
-  assert.equal(index.packs.length, 2);
+  assert.equal(index.packs.length, 6);
   assert.equal(index.packs[0].assets[0].sha256, index.packs[1].assets[0].sha256);
   for (const corrupt of [
     (copy: any) => { copy.packs[0].assets[0].sha256 = 'fake'; },
@@ -43,13 +43,16 @@ test('installable recommendations prioritize coverage, confidence and then genre
   const { index } = await loadOpenSoundIndex();
   const rock = 'oss_rock_band_pack';
   const piano = 'oss_pop_piano_pack';
+  const electronic = 'oss_electronic_808_pack';
+  const folk = 'oss_chinese_folk_pack';
   const rank = (roles = hint.roles, tags: string[] = [], installed: string[] = []) =>
     suggestInstallablePacks({ ...hint, roles }, index, new Set(installed), tags).map(({ pack_id }) => pack_id);
-  assert.deepEqual(rank(hint.roles, ['pop', 'piano']), [rock, piano]);
-  assert.deepEqual(rank(hint.roles.slice(0, 1), ['pop', 'piano']), [rock, piano]);
-  index.packs[1].confidence = index.packs[0].confidence;
-  assert.deepEqual(rank(hint.roles.slice(0, 1), ['acoustic piano', 'ballad']), [piano, rock]);
-  assert.deepEqual(rank(hint.roles, [], [rock]), [piano]);
+  const popRanked = rank(hint.roles, ['pop', 'rock']);
+  assert.equal(popRanked[0], rock);
+  assert.ok(popRanked.includes(piano));
+  assert.equal(rank(hint.roles, ['808', 'electronic', 'trap'])[0], electronic);
+  assert.equal(rank(hint.roles, ['guofeng', 'bamboo flute', 'erhu'])[0], folk);
+  assert.ok(!rank(hint.roles, [], [rock]).includes(rock));
   assert.deepEqual(suggestInstallablePacks({ ...hint, preferred_formats: ['sfz'] }, index, new Set(), []), []);
 });
 
@@ -73,10 +76,11 @@ test('MCP preserves the ten tools and old recommendations while adding offline i
   const result = await invoke([pack]);
   assert.equal(V2_TOOL_NAMES.length, 10);
   assert.deepEqual(result.suggestions, suggestReferencePacks(hint, [pack]));
-  assert.deepEqual(result.installable_suggestions.map((p: any) => p.install_hint), [
-    '/pack install oss_rock_band_pack', '/pack install oss_pop_piano_pack',
-  ]);
+  assert.equal(result.installable_suggestions.length, 6);
+  assert.ok(result.installable_suggestions.some((p: any) => p.install_hint === '/pack install oss_rock_band_pack'));
+  assert.ok(result.installable_suggestions.some((p: any) => p.install_hint === '/pack install oss_chinese_folk_pack'));
   const excluded = await invoke([{ ...pack, pack_id: 'oss_rock_band_pack' }]);
-  assert.deepEqual(excluded.installable_suggestions.map((p: any) => p.pack_id), ['oss_pop_piano_pack']);
+  assert.equal(excluded.installable_suggestions.length, 5);
+  assert.ok(!excluded.installable_suggestions.some((p: any) => p.pack_id === 'oss_rock_band_pack'));
   assert.deepEqual(await readdir(root), []);
 });

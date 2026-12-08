@@ -359,9 +359,11 @@ function sampleWav() {
 test("cold-start Lite authorizes a fresh pack root and renders installed SF2, WavKit and SFZ", { timeout: 90_000 }, async (t) => {
   const { index: curated } = await loadOpenSoundIndex();
   const generalUserPath = resolve(import.meta.dirname, "../build/hq_sound_packs/assets/sf2/GeneralUser-GS.sf2");
-  const haveCurated = existsSync(generalUserPath) && hash(await readFile(generalUserPath)) === curated.packs[0].assets[0].sha256;
+  const generalUserSha = existsSync(generalUserPath) ? hash(await readFile(generalUserPath)) : "";
+  const curatedGeneralUserPacks = curated.packs.filter((entry) => entry.assets.every((item) => item.sha256 === generalUserSha));
+  const haveCurated = curatedGeneralUserPacks.length >= 2;
   const sf2Path = haveCurated ? generalUserPath : "/usr/share/soundfonts/FluidR3_GM.sf2";
-  const sf2Packs = haveCurated ? curated.packs : [pack(asset(await readFile(sf2Path)))];
+  const sf2Packs = haveCurated ? curatedGeneralUserPacks : [pack(asset(await readFile(sf2Path)))];
   const payload = tar([
     { path: "drums/kit.json", body: Buffer.from(JSON.stringify({ name: "Test kit", version: 1, zones: [{ note: 36, sample: "kick.wav" }] })) },
     { path: "drums/kick.wav", body: sampleWav() },

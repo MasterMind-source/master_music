@@ -46,7 +46,8 @@
           "midi_channel": 9,
           "timbre_tags": [
             "acoustic drums",
-            "rock drums"
+            "rock drums",
+            "power kit"
           ]
         },
         "lead": {
@@ -130,6 +131,375 @@
           "timbre_tags": [
             "piano",
             "melodic piano"
+          ]
+        }
+      }
+    },
+    {
+      "pack_id": "oss_jazz_lofi_pack",
+      "version": "1.0.0",
+      "name": "GeneralUser GS Jazz & Lo-Fi Combo",
+      "genres": [
+        "jazz",
+        "lofi",
+        "neo-soul",
+        "rnb"
+      ],
+      "confidence": 0.9,
+      "assets": [
+        {
+          "asset_id": "generaluser_gs",
+          "kind": "single_file",
+          "url": "https://raw.githubusercontent.com/mrbumpy409/GeneralUser-GS/684543d5e5efaef08d02be50dcda8d552478fa60/GeneralUser-GS.sf2",
+          "sha256": "9575028c7a1f589f5770fccc8cff2734566af40cd26ed836944e9a5152688cfe",
+          "size_bytes": 32319396,
+          "filename": "GeneralUser-GS.sf2",
+          "license": {
+            "spdx": "LicenseRef-GeneralUser-GS",
+            "name": "GeneralUser GS License",
+            "url": "https://www.schristiancollins.com/generaluser.php",
+            "attribution": "S. Christian Collins",
+            "terms": "The embedded GeneralUser GS notice permits private and commercial music creation, and permits modification of the SoundFont or its packaging. See the upstream notice for sample provenance and redistribution guidance."
+          }
+        }
+      ],
+      "sounds": [
+        {
+          "sound_id": "oss.jazz.sf2",
+          "format": "sf2",
+          "asset_id": "generaluser_gs",
+          "path": "GeneralUser-GS.sf2"
+        }
+      ],
+      "roles": {
+        "drums": {
+          "sound_id": "oss.jazz.sf2",
+          "preset_id": "sf2.b128.p40",
+          "midi_channel": 9,
+          "timbre_tags": [
+            "brush drums",
+            "jazz drums",
+            "lofi drums"
+          ]
+        },
+        "bass": {
+          "sound_id": "oss.jazz.sf2",
+          "preset_id": "sf2.b0.p32",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "upright bass",
+            "acoustic bass",
+            "walking bass"
+          ]
+        },
+        "harmony": {
+          "sound_id": "oss.jazz.sf2",
+          "preset_id": "sf2.b0.p4",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "rhodes",
+            "electric piano",
+            "warm keys"
+          ]
+        },
+        "lead": {
+          "sound_id": "oss.jazz.sf2",
+          "preset_id": "sf2.b0.p65",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "alto sax",
+            "saxophone",
+            "jazz lead"
+          ]
+        },
+        "strings": {
+          "sound_id": "oss.jazz.sf2",
+          "preset_id": "sf2.b0.p89",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "warm pad",
+            "soft pad"
+          ]
+        }
+      }
+    },
+    {
+      "pack_id": "oss_electronic_808_pack",
+      "version": "1.0.0",
+      "name": "TR-808 & Libre Synth Electronic Kit",
+      "genres": [
+        "electronic",
+        "hip-hop",
+        "trap",
+        "synthwave"
+      ],
+      "confidence": 0.9,
+      "assets": [
+        {
+          "asset_id": "hs_tr808_drums",
+          "kind": "single_file",
+          "url": "https://raw.githubusercontent.com/vigliensoni/soundfonts/9a8d080ecd311a55e5f1e57448d47e157a9e5d0b/hs_tr808/HS-TR-808-Drums.sf2",
+          "sha256": "4264b373b228bad1fa676850a94f07bcfd8b163349bba9cf6904d5b6c74af885",
+          "size_bytes": 407218,
+          "filename": "HS-TR-808-Drums.sf2",
+          "license": {
+            "spdx": "MIT",
+            "name": "MIT License",
+            "url": "https://github.com/vigliensoni/soundfonts/blob/9a8d080ecd311a55e5f1e57448d47e157a9e5d0b/LICENSE",
+            "attribution": "Gabriel Vigliensoni / HammerSound TR-808",
+            "terms": "MIT License permitting free private and commercial use, modification, and redistribution with copyright notice."
+          }
+        },
+        {
+          "asset_id": "neo_orch_cc0",
+          "kind": "single_file",
+          "url": "https://raw.githubusercontent.com/NeoSoundFonts/neo-orchestra-hq-realistic-sf2/7aad23dd932a09ad47db55dfc0030403db68ec4f/Neo%20Orch%20Realistic%20SF2.sf2",
+          "sha256": "4ab9c03ebdbdccde19b72531be27c02cb39df8c05b4bdc132ebaf54d16173586",
+          "size_bytes": 13886634,
+          "filename": "Neo-Orch-Realistic-SF2.sf2",
+          "license": {
+            "spdx": "CC0-1.0",
+            "name": "Creative Commons Zero v1.0 Universal",
+            "url": "https://github.com/NeoSoundFonts/neo-orchestra-hq-realistic-sf2/blob/7aad23dd932a09ad47db55dfc0030403db68ec4f/LICENSE",
+            "attribution": "NeoSoundFonts & CC0 contributors (VSCO2 CE, VCSL, FreePats, Karoryfer)",
+            "terms": "CC0-1.0 public domain dedication permitting unrestricted commercial and non-commercial use."
+          }
+        }
+      ],
+      "sounds": [
+        {
+          "sound_id": "oss.electronic.tr808.sf2",
+          "format": "sf2",
+          "asset_id": "hs_tr808_drums",
+          "path": "HS-TR-808-Drums.sf2"
+        },
+        {
+          "sound_id": "oss.electronic.synth.sf2",
+          "format": "sf2",
+          "asset_id": "neo_orch_cc0",
+          "path": "Neo-Orch-Realistic-SF2.sf2"
+        }
+      ],
+      "roles": {
+        "drums": {
+          "sound_id": "oss.electronic.tr808.sf2",
+          "preset_id": "sf2.b128.p0",
+          "midi_channel": 9,
+          "timbre_tags": [
+            "808",
+            "tr-808",
+            "electronic drums",
+            "drum machine"
+          ]
+        },
+        "bass": {
+          "sound_id": "oss.electronic.synth.sf2",
+          "preset_id": "sf2.b0.p38",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "synth bass",
+            "analog bass",
+            "electronic bass"
+          ]
+        },
+        "lead": {
+          "sound_id": "oss.electronic.synth.sf2",
+          "preset_id": "sf2.b0.p81",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "saw lead",
+            "synth lead",
+            "analog lead"
+          ]
+        },
+        "harmony": {
+          "sound_id": "oss.electronic.synth.sf2",
+          "preset_id": "sf2.b0.p87",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "polysynth",
+            "synth chords"
+          ]
+        },
+        "strings": {
+          "sound_id": "oss.electronic.synth.sf2",
+          "preset_id": "sf2.b0.p89",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "warm pad",
+            "synth pad"
+          ]
+        }
+      }
+    },
+    {
+      "pack_id": "oss_orchestral_cinematic_pack",
+      "version": "1.0.0",
+      "name": "VSCO2 CE & Libre Cinematic Orchestra",
+      "genres": [
+        "orchestral",
+        "cinematic",
+        "classical",
+        "soundtrack"
+      ],
+      "confidence": 0.9,
+      "assets": [
+        {
+          "asset_id": "neo_orch_cc0",
+          "kind": "single_file",
+          "url": "https://raw.githubusercontent.com/NeoSoundFonts/neo-orchestra-hq-realistic-sf2/7aad23dd932a09ad47db55dfc0030403db68ec4f/Neo%20Orch%20Realistic%20SF2.sf2",
+          "sha256": "4ab9c03ebdbdccde19b72531be27c02cb39df8c05b4bdc132ebaf54d16173586",
+          "size_bytes": 13886634,
+          "filename": "Neo-Orch-Realistic-SF2.sf2",
+          "license": {
+            "spdx": "CC0-1.0",
+            "name": "Creative Commons Zero v1.0 Universal",
+            "url": "https://github.com/NeoSoundFonts/neo-orchestra-hq-realistic-sf2/blob/7aad23dd932a09ad47db55dfc0030403db68ec4f/LICENSE",
+            "attribution": "NeoSoundFonts & CC0 contributors (VSCO2 CE, VCSL, FreePats, Karoryfer)",
+            "terms": "CC0-1.0 public domain dedication permitting unrestricted commercial and non-commercial use."
+          }
+        }
+      ],
+      "sounds": [
+        {
+          "sound_id": "oss.orchestral.sf2",
+          "format": "sf2",
+          "asset_id": "neo_orch_cc0",
+          "path": "Neo-Orch-Realistic-SF2.sf2"
+        }
+      ],
+      "roles": {
+        "lead": {
+          "sound_id": "oss.orchestral.sf2",
+          "preset_id": "sf2.b0.p40",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "solo violin",
+            "orchestral lead",
+            "violin"
+          ]
+        },
+        "harmony": {
+          "sound_id": "oss.orchestral.sf2",
+          "preset_id": "sf2.b0.p46",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "concert harp",
+            "harp",
+            "orchestral harmony"
+          ]
+        },
+        "bass": {
+          "sound_id": "oss.orchestral.sf2",
+          "preset_id": "sf2.b0.p43",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "contrabass",
+            "orchestral bass"
+          ]
+        },
+        "strings": {
+          "sound_id": "oss.orchestral.sf2",
+          "preset_id": "sf2.b0.p48",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "orchestral strings",
+            "cinematic strings"
+          ]
+        },
+        "drums": {
+          "sound_id": "oss.orchestral.sf2",
+          "preset_id": "sf2.b128.p0",
+          "midi_channel": 9,
+          "timbre_tags": [
+            "orchestral percussion",
+            "acoustic drums"
+          ]
+        }
+      }
+    },
+    {
+      "pack_id": "oss_chinese_folk_pack",
+      "version": "1.0.0",
+      "name": "Libre Chinese Folk & Guofeng Ensemble",
+      "genres": [
+        "chinese folk",
+        "guofeng",
+        "traditional",
+        "world"
+      ],
+      "confidence": 0.9,
+      "assets": [
+        {
+          "asset_id": "neo_orch_cc0",
+          "kind": "single_file",
+          "url": "https://raw.githubusercontent.com/NeoSoundFonts/neo-orchestra-hq-realistic-sf2/7aad23dd932a09ad47db55dfc0030403db68ec4f/Neo%20Orch%20Realistic%20SF2.sf2",
+          "sha256": "4ab9c03ebdbdccde19b72531be27c02cb39df8c05b4bdc132ebaf54d16173586",
+          "size_bytes": 13886634,
+          "filename": "Neo-Orch-Realistic-SF2.sf2",
+          "license": {
+            "spdx": "CC0-1.0",
+            "name": "Creative Commons Zero v1.0 Universal",
+            "url": "https://github.com/NeoSoundFonts/neo-orchestra-hq-realistic-sf2/blob/7aad23dd932a09ad47db55dfc0030403db68ec4f/LICENSE",
+            "attribution": "NeoSoundFonts & CC0 contributors (Simone Piervergili Bamboo Flute, AliExpress ErHu, spt3125 Gayageum, Surge XT Pipa)",
+            "terms": "CC0-1.0 public domain dedication permitting unrestricted commercial and non-commercial use."
+          }
+        }
+      ],
+      "sounds": [
+        {
+          "sound_id": "oss.guofeng.sf2",
+          "format": "sf2",
+          "asset_id": "neo_orch_cc0",
+          "path": "Neo-Orch-Realistic-SF2.sf2"
+        }
+      ],
+      "roles": {
+        "lead": {
+          "sound_id": "oss.guofeng.sf2",
+          "preset_id": "sf2.b0.p77",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "bamboo flute",
+            "dizi",
+            "chinese flute"
+          ]
+        },
+        "harmony": {
+          "sound_id": "oss.guofeng.sf2",
+          "preset_id": "sf2.b0.p107",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "guzheng",
+            "gayageum",
+            "plucked zither"
+          ]
+        },
+        "strings": {
+          "sound_id": "oss.guofeng.sf2",
+          "preset_id": "sf2.b8.p110",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "erhu",
+            "chinese bowed strings"
+          ]
+        },
+        "bass": {
+          "sound_id": "oss.guofeng.sf2",
+          "preset_id": "sf2.b0.p43",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "contrabass",
+            "acoustic bass"
+          ]
+        },
+        "drums": {
+          "sound_id": "oss.guofeng.sf2",
+          "preset_id": "sf2.b128.p0",
+          "midi_channel": 9,
+          "timbre_tags": [
+            "percussion",
+            "folk drums"
           ]
         }
       }
