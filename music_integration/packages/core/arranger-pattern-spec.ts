@@ -9,7 +9,8 @@ const midiNumber = z.number().int().min(0).max(127);
 const pitchRange = z.tuple([midiNumber, midiNumber]).refine(([min, max]) => min <= max);
 const meterId = (meter: Meter) => `${meter.numerator}/${meter.denominator}`;
 const identifier = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/);
-const supports = z.array(z.union([identifier, z.literal('*')])).min(1);
+const assetIdentifier = z.string().regex(/^[a-z0-9][a-z0-9_.-]{0,63}$/);
+const supports = z.array(z.union([assetIdentifier, z.literal('*')])).min(1);
 export const arrangerMeterSchema = z.object({
   numerator: z.number().int().min(1).max(32),
   denominator: z.union([z.literal(1), z.literal(2), z.literal(4), z.literal(8), z.literal(16), z.literal(32)]),
@@ -62,7 +63,7 @@ export type EnergyTier = 'low' | 'mid' | 'high';
 const unique = <T>(values: T[]) => new Set(values).size === values.length;
 const patternSpec = z.object({
   schema_version: z.literal(1),
-  arranger_id: identifier.refine((id) => id !== 'generic'),
+  arranger_id: assetIdentifier.refine((id) => id !== 'generic'),
   name: z.string().trim().min(1),
   description: z.string().trim().min(1),
   tags: z.array(z.string().trim().min(1)),

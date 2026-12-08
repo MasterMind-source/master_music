@@ -6,6 +6,8 @@ export interface PackRoleBinding {
   readonly sound_id: string;
   readonly preset_id?: string;
   readonly midi_channel?: number;
+  readonly program?: number;
+  readonly format?: string;
 }
 
 export interface HqSoundPack {
@@ -44,6 +46,9 @@ export async function discoverHqPacks(root: string): Promise<HqSoundPack[]> {
           sound_id: binding.sound_id,
           ...(typeof binding.preset_id === "string" ? { preset_id: binding.preset_id } : {}),
           ...(Number.isInteger(binding.midi_channel) ? { midi_channel: binding.midi_channel } : {}),
+          ...(Number.isInteger(binding.program) && binding.program! >= 0 && binding.program! <= 127 ? { program: binding.program } : {}),
+          ...(Array.isArray(raw.sounds) && raw.sounds.find((sound: any) => sound.sound_id === binding.sound_id)?.format
+            ? { format: raw.sounds.find((sound: any) => sound.sound_id === binding.sound_id).format } : {}),
         }]] : [];
       }));
       const formats = new Set<string>();
@@ -94,4 +99,13 @@ export function buildTrackRoleMap(tracks: readonly WorkbenchTrack[], packRoles: 
   }
   const matchedRoles = new Set(assignments.map(([, role]) => role));
   return { trackRoleMap: Object.fromEntries(assignments), unmatchedRoles: roles.filter((role) => !matchedRoles.has(role)), unmatchedTracks };
+}
+
+/** Public pack candidate metadata; manifest paths never cross the suggestion boundary. */
+export function referencePackCandidates(packs: readonly HqSoundPack[]) {
+  return packs.map((pack) => ({ pack_id: pack.pack_id, name: pack.name, formats: [...pack.formats],
+    roles: Object.fromEntries(Object.entries(pack.roles).map(([role, binding]) => [role, {
+      sound_id: binding.sound_id, ...(binding.preset_id ? { preset_id: binding.preset_id } : {}),
+      ...(binding.program !== undefined ? { program: binding.program } : {}), ...(binding.format ? { format: binding.format } : {}),
+    }])) }));
 }

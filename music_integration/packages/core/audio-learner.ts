@@ -274,7 +274,7 @@ export function extractStyleProfileFromAudioReading(
 }
 
 export function extractFormProfileFromAudioReading(
-  report: AudioReadingReport, options: AudioLearningOptions & { form_id?: string } = {},
+  report: AudioReadingReport, options: AudioLearningOptions & { form_id?: string; transcriptionTracks?: readonly TranscribedTrackData[]; bpm?: number } = {},
 ) {
   const settings = effectiveSettings(report, options);
   const { sections, roles, repeats, originalCount } = summarizeSections(report);
@@ -317,5 +317,17 @@ export function extractFormProfileFromAudioReading(
     boundary_confidences: sections.map((section) => section.boundary_confidence),
     degradation_flags: warnings,
   });
+  // Section activity refines the summary only; the ReferenceSkeleton retains every original boundary.
+  if (options.transcriptionTracks && options.bpm) {
+    for (let i = 0; i < sections.length; i++) {
+      const section = sections[i];
+      const start = (section.start_seconds - report.analyzed_range_seconds.start) * options.bpm / 60;
+      const end = (section.end_seconds - report.analyzed_range_seconds.start) * options.bpm / 60;
+      const active = options.transcriptionTracks.filter((track) => track.confidence >= MIN_FUSION_TRACK_CONFIDENCE &&
+        track.notes.some((note) => note.start < end && note.start + note.length > start))
+        .map((track) => track.role === 'melody' ? 'lead' : track.role);
+      if (active.length) profile.sections[i].active_roles = [...new Set(active)];
+    }
+  }
   return { profile, confidence, warnings };
 }

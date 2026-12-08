@@ -248,6 +248,9 @@ export async function createPiMusicInteractiveSession(options: PiMusicInteractiv
     }, (request) => options.capabilityPort!.invoke(request));
     if (result.status !== "succeeded") {
       const body = capabilityResultBody(result);
+      if (body.partial_failure && body.report_kind === "reference_bundle_preview") {
+        throw new Error(`参考提取在 ${body.failed_stage ?? "unknown"} 阶段失败：${body.error_code ?? result.status}；未保存任何资产`);
+      }
       throw new Error([body.error_code ?? result.status, body.recovery_condition, body.recovery_hint].filter(Boolean).join(" "));
     }
     return result;

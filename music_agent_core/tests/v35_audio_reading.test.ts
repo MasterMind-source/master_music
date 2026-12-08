@@ -183,6 +183,11 @@ test("V3.5 current uses the full mix after MIDI, stems or range exports and cali
     taskId: "mix", engineKind: "lite", memory, store: stateStore, initialState: state, audioReadings: store,
     resumedSummary: { revision: 8 }, workspace, allowedAudioDirs: [audio],
     invoke: async (tool, _id, input) => {
+      if (tool === "music_style") {
+        assert.equal(input.action, "invalidate_reference_bundles");
+        assert.equal(input.source_sha256, sha256);
+        return response({ report_kind: "reference_bundle_invalidation", invalidated: [] }, 999);
+      }
       assert.equal(tool, "music_analyze");
       calls.push(input);
       return response(report(), 999);

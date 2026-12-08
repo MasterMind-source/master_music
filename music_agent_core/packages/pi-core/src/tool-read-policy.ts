@@ -2,6 +2,7 @@ import { projectIndependentOperation } from "../../integration-port/src/audio-op
 
 export function isReadOnlyMusicTool(tool: string, params: Record<string, unknown>): boolean {
   if (projectIndependentOperation(tool, params) === "audio_transcription_providers") return true;
+  if (tool === "music_style" && ["save_reference_bundle", "invalidate_reference_bundles"].includes(String(params.action))) return false;
   if (params.save_as !== undefined || params.save === true || params.output_artifact !== undefined) return false;
   if (projectIndependentOperation(tool, params)) return true;
   if (["music_inspect", "music_session_summary", "music_discover", "music_sound_catalog", "music_analyze_audio", "music_analyze_midi"].includes(tool)) return true;

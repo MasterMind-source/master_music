@@ -1,3 +1,4 @@
+import { assertReferenceAssetWritable, referenceAssets } from './reference-bundle.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -1027,8 +1028,10 @@ const styleLibraryQueues = new Map<string, Promise<void>>();
 
 export class StyleLibrary {
   private readonly filePath: string;
+  private readonly workspaceRoot: string;
 
   constructor(workspaceRoot: string) {
+    this.workspaceRoot = workspaceRoot;
     this.filePath = path.join(path.resolve(workspaceRoot), 'styles', 'library.json');
   }
 
@@ -1064,10 +1067,10 @@ export class StyleLibrary {
     }
   }
 
-  private async transaction<T>(apply: (styles: Map<string, StyleProfile>) => T, signal?: AbortSignal): Promise<T> {
+  private async transaction<T>(apply: (styles: Map<string, StyleProfile>) => T | Promise<T>, signal?: AbortSignal): Promise<T> {
     const run = (styleLibraryQueues.get(this.filePath) ?? Promise.resolve()).then(async () => {
       const latest = await this.readLatest();
-      const result = apply(latest);
+      const result = await apply(latest);
       await this.persist(latest, signal);
       return result;
     });
@@ -1086,6 +1089,7 @@ export class StyleLibrary {
 
   async list(filter?: { tag?: string; source?: string }): Promise<StyleProfile[]> {
     const styles = await this.readLatest();
+    for (const bundle of await referenceAssets(this.workspaceRoot)) styles.set(bundle.style.style_id, bundle.style);
     const tag = filter?.tag?.toLowerCase();
     return [...BUILTIN_STYLES, ...styles.values()]
       .filter((style) => (!tag || style.tags.some((value) => value.toLowerCase().includes(tag))) &&
@@ -1095,6 +1099,7 @@ export class StyleLibrary {
 
   async get(styleId: string): Promise<StyleProfile> {
     const styles = await this.readLatest();
+    for (const bundle of await referenceAssets(this.workspaceRoot)) styles.set(bundle.style.style_id, bundle.style);
     const hit = styles.get(styleId) ?? this.findBuiltin(styleId);
     if (!hit) throw new IntegrationError('invalid_input', 'style_not_found', false, 'list_styles_and_choose_a_valid_style_id');
     return structuredClone(hit);
@@ -1102,7 +1107,8 @@ export class StyleLibrary {
 
   async save(profile: StyleProfile, overwrite = false, signal?: AbortSignal): Promise<StyleProfile> {
     const stored = validateStyleProfile({ ...profile, builtin: false });
-    return this.transaction((styles) => {
+    return this.transaction(async (styles) => {
+      await assertReferenceAssetWritable(this.workspaceRoot, 'style', stored.style_id);
       if (this.findBuiltin(stored.style_id)) {
         throw new IntegrationError('invalid_input', 'builtin_style_protected', false, 'choose_a_new_custom_style_id');
       }
@@ -1115,7 +1121,8 @@ export class StyleLibrary {
   }
 
   async update(styleId: string, patch: Partial<StyleProfile>): Promise<StyleProfile> {
-    return this.transaction((styles) => {
+    return this.transaction(async (styles) => {
+      await assertReferenceAssetWritable(this.workspaceRoot, 'style', styleId);
       if (this.findBuiltin(styleId)) {
         throw new IntegrationError('invalid_input', 'builtin_style_protected', false, 'save_as_new_custom_style_instead');
       }
@@ -1128,7 +1135,8 @@ export class StyleLibrary {
   }
 
   async delete(styleId: string): Promise<{ removed: true; style_id: string }> {
-    return this.transaction((styles) => {
+    return this.transaction(async (styles) => {
+      await assertReferenceAssetWritable(this.workspaceRoot, 'style', styleId);
       if (this.findBuiltin(styleId)) {
         throw new IntegrationError('invalid_input', 'builtin_style_protected', false, 'builtin_styles_cannot_be_deleted');
       }

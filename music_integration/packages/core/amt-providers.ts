@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { createReadStream } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -220,6 +222,16 @@ class AmtProvider implements AudioTranscriptionProvider {
         isolation_level: this.isolationLevel, supported_roles: [...this.supportedRoles], limitations: [...this.defaultLimitations],
         reason: safeReason(error), install_hint: 'configure_local_python_and_model_weights' };
     }
+  }
+  async weightVersions(signal?: AbortSignal): Promise<Record<string, string>> {
+    const config = envConfig(this.id);
+    const versions: Record<string, string> = {};
+    for (const relative of Object.keys(config.weightStats)) {
+      const hash = createHash('sha256');
+      for await (const chunk of createReadStream(path.join(config.modelDir, relative), { signal })) hash.update(chunk);
+      versions[relative] = hash.digest('hex');
+    }
+    return versions;
   }
   async transcribe(input: TranscriptionInput): Promise<TranscribedTrackData[]> {
     const config = envConfig(this.id);

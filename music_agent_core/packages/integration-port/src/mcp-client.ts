@@ -37,8 +37,8 @@ export function audioRpcDeadlineMs(
   if (name === "music_analyze" && args.mode === "audio_transcribe") {
     minimum = args.list_providers_only === true ? 0 : args.provider === "basic_pitch_onnx" ? 70_000 :
       args.provider === "deterministic_draft" ? 30_000 : 215_000;
-  } else if (name === "music_style" && args.action === "learn_audio" &&
-    args.transcription_assist !== undefined && args.transcription_assist !== "none") {
+  } else if (name === "music_style" && (args.action === "learn_reference_bundle" || (args.action === "learn_audio" &&
+    args.transcription_assist !== undefined && args.transcription_assist !== "none"))) {
     minimum = 215_000;
   }
   const configured = Number(configuredAmtTimeoutMs);
@@ -387,7 +387,8 @@ export class McpCapabilityPort implements CapabilityPort {
       (tool === "music_project" && args.action === "open"));
     const operation = projectIndependentOperation(tool, args);
     const providerQuery = operation === "audio_transcription_providers";
-    const independentLibrary = operation === "learn_arranger";
+    const independentLibrary = operation === "learn_arranger" || (tool === "music_style" && !!operation &&
+      !["learn_audio", "learn_form_audio", "learn_reference_bundle"].includes(operation));
     if (providerQuery) delete args.expected_revision;
     const externalAudioRequest = !!operation && args.reference_path !== undefined;
     if (this.sessionId && !args.session_id && !refOpen && !externalAudioRequest && !providerQuery && !independentLibrary) args.session_id = this.sessionId;

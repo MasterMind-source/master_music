@@ -48,7 +48,7 @@ export const v2ToolDescriptions: Record<V2MusicToolName, string> = {
   music_sound:
     "Manage sound catalog, binding, and preview. Actions: catalog, search (query/tag/format), register (sound_id/name/format/path/tags/fallback_sound_id), update, remove, scan (dir/scan_lv2/auto_register), validate, bind (track_id + sound_id + preset_id), preview (sound_id + preset_id + artifact), calibrate (optional track_ids/policy_id/balance_policy/target_rms_dbfs/duration_seconds, advisory only). Lite Sound Packs: pack_import (workspace path to manifest or directory, optional pack_id/name/allow_external_paths), pack_list (optional query/tag), pack_get (pack_id), pack_apply (pack_id, optional track_role_map mapping track IDs to roles, apply_default_mix, expected_revision and operation_id), pack_export (pack_id, optional name/path), pack_delete (pack_id). pack_apply changes bindings and optionally mix.",
   music_style:
-    "Dynamic style, form and arranger library. Learn directly from authorized audio with learn_audio / learn_form_audio (reference_path or artifact, expected_sha256, overrides, optional save_as). Run outside music_batch. Actions: list, get (style_id), learn_midi, save, update, delete, blend, blueprint (style_id + optional form_id/arranger_id/arranger_mode/total_bars/key/bpm/roles/section_overrides/taste_profile/policy_id/arrangement_preset/realizer_ids/section_realizer_overrides), seam_list (discover arrangement_presets, taste_profiles, groove_providers, instrument_realizers and balance_policies), form_list, form_get (form_id), form_save (form_profile), form_update (form_id + form_patch), form_delete (form_id), learn_form (reference_paths or from_current_session + optional save_as/min_confidence/allow_low_confidence_save), arranger_list, arranger_get (arranger_id), arranger_delete (arranger_id), learn_arranger (reference_paths, reference_path, artifact, or from_current_session + optional role_overrides/style_id/form_id/name/tags/save_as/save/overwrite/allow_low_confidence_save).",
+    "Unified reference workflow: learn_reference_bundle previews one reading/transcription; save_reference_bundle requires preview_id (optional allow_low_confidence_save); list_reference_bundles/get_reference_bundle(bundle_id); invalidate_reference_bundles(source_sha256, analyzed_range_seconds, overrides); suggest_reference_packs(bundle_id or preview_id, optional public pack_candidates). All run outside music_batch and leave project state unchanged. Dynamic style, form and arranger library. Learn directly from authorized audio with learn_audio / learn_form_audio (reference_path or artifact, expected_sha256, overrides, optional save_as). Run outside music_batch. Actions: list, get (style_id), learn_midi, save, update, delete, blend, blueprint (style_id + optional form_id/arranger_id/arranger_mode/total_bars/key/bpm/roles/section_overrides/taste_profile/policy_id/arrangement_preset/realizer_ids/section_realizer_overrides), seam_list (discover arrangement_presets, taste_profiles, groove_providers, instrument_realizers and balance_policies), form_list, form_get (form_id), form_save (form_profile), form_update (form_id + form_patch), form_delete (form_id), learn_form (reference_paths or from_current_session + optional save_as/min_confidence/allow_low_confidence_save), arranger_list, arranger_get (arranger_id), arranger_delete (arranger_id), learn_arranger (reference_paths, reference_path, artifact, or from_current_session + optional role_overrides/style_id/form_id/name/tags/save_as/save/overwrite/allow_low_confidence_save).",
   music_arrange:
     "Build tracks, MIDI content, section copies, and boundary transitions. Actions: create_track (kind/name), edit_midi (track_id + notes/cc), expand_chords, setup_from_blueprint (style_id + optional form_id/arranger_id/arranger_mode/total_bars/taste_profile/policy_id/arrangement_preset/realizer_ids/section_realizer_overrides/apply_soundbox_mix/soundbox_mix_profile=v31_basic|v32_glued), copy_section (src_start_bar/src_end_bar/dst_start_bar + optional track_ids/exclude_roles/transpose_semitones/velocity_scale/density_scale/double_octave_roles/overhang_policy/close_sustain_cc64), apply_transition (boundary_bar + kind: drum_fill|mute_drop|cc11_swell|cc11_fade|turnaround_bass|cymbal_crash + optional transition_bars/track_ids/target_root_pitch/seed/transition_id), apply_arranger_stage (arranger_id, stage=accompaniment|glue, expected_revision, operation_id, section_id or start_bar/end_bar, optional track_ids/exclude_roles/seed). Write Lead separately with edit_midi before delegating the arranger's glue roles.",
   music_revise:
@@ -200,6 +200,8 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
           "learn_midi",
           "learn_audio",
           "learn_form_audio",
+          "learn_reference_bundle", "save_reference_bundle", "list_reference_bundles", "get_reference_bundle",
+          "invalidate_reference_bundles", "suggest_reference_packs",
           "save",
           "update",
           "delete",
@@ -234,6 +236,21 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
       reference_paths: { type: "array", items: { type: "string" } },
       reference_path: { type: "string" },
       transcription_assist: { type: "string", enum: ["none", "auto", "basic_pitch_onnx", "demucs_basic_pitch"] },
+      bundle_id: { type: "string" },
+      preview_id: { type: "string", pattern: "^[a-f0-9]{64}$" },
+      source_sha256: { type: "string", pattern: "^[a-f0-9]{64}$" },
+      analyzed_range_seconds: { type: "object", required: ["start", "end"], additionalProperties: false,
+        properties: { start: { type: "number", minimum: 0 }, end: { type: "number", exclusiveMinimum: 0 } } },
+      calibration: { type: "object", required: ["revision", "overrides"], additionalProperties: false,
+        properties: { revision: { type: "integer", minimum: 0 }, overrides: { type: "object", additionalProperties: false,
+          properties: { bpm: { type: "number", minimum: 40, maximum: 240 }, key_string: { type: "string" }, meter: audioMeterSchema } } } },
+      provider: { type: "string", enum: ["auto", "deterministic_draft", "basic_pitch_onnx", "demucs_basic_pitch"] },
+      track_confidence_threshold: { type: "number", minimum: 0, maximum: 1 },
+      pack_candidates: { type: "array", maxItems: 128, items: { type: "object", required: ["pack_id", "formats", "roles"], additionalProperties: false,
+        properties: { pack_id: { type: "string", minLength: 1, maxLength: 128 }, name: { type: "string" }, formats: { type: "array", items: { type: "string" } }, available: { type: "boolean" },
+          roles: { type: "object", additionalProperties: { type: "object", required: ["sound_id"], additionalProperties: false,
+            properties: { sound_id: { type: "string" }, preset_id: { type: "string" }, program: { type: "integer", minimum: 0, maximum: 127 },
+              format: { type: "string" }, available: { type: "boolean" } } } } } } },
       expected_midi_sha256: { type: "string", pattern: "^[a-fA-F0-9]{64}$" },
       artifact: { type: "string" },
       from_current_session: { type: "boolean" },
@@ -258,6 +275,12 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
       roles: { type: "array", items: { type: "string" } },
       operation_id: { type: "string" },
     },
+    allOf: [
+      { if: { properties: { action: { const: "get_reference_bundle" } } }, then: { required: ["bundle_id"] } },
+      { if: { properties: { action: { const: "save_reference_bundle" } } }, then: { required: ["preview_id"] } },
+      { if: { properties: { action: { const: "invalidate_reference_bundles" } } }, then: { required: ["source_sha256", "analyzed_range_seconds", "overrides"] } },
+      { if: { properties: { action: { const: "suggest_reference_packs" } } }, then: { oneOf: [{ required: ["bundle_id"] }, { required: ["preview_id"] }] } },
+    ],
     additionalProperties: true,
   },
   music_arrange: {

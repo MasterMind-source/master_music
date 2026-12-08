@@ -1,0 +1,259 @@
+import { createHash, randomUUID } from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { z } from 'zod';
+import { IntegrationError } from './contracts.js';
+import { audioLearningOverridesSchema, extractFormProfileFromAudioReading, extractStyleProfileFromAudioReading } from './audio-learner.js';
+import { normalizedBeatMapper, type AudioReadingReport, type BeatGrid } from './audio-reader.js';
+import type { AudioTranscriptionReport, TranscribedTrackData } from './audio-transcriber.js';
+import { extractArrangerPatternFromTranscription } from './arranger-learner.js';
+import { validateArrangerPatternSpec, type ArrangerPatternSpec } from './arranger-pattern-spec.js';
+import { validateStyleProfile, type StyleProfile } from './style-engine.js';
+import { validateFormProfile, type FormProfile } from './form-engine.js';
+import { encodeMidiBuffer, parseMidiBuffer } from './midi-io.js';
+
+// Asset IDs share the existing Style/Form namespace grammar. Legacy underscore IDs remain valid.
+export const referenceIdSchema = z.string().regex(/^[a-z0-9][a-z0-9_.-]{0,63}$/);
+const rangeSchema = z.object({ start: z.number().finite().nonnegative(), end: z.number().finite().positive() }).strict()
+  .refine(({ start, end }) => end > start);
+export const referenceCalibrationSchema = z.object({
+  revision: z.number().int().nonnegative(), overrides: audioLearningOverridesSchema,
+}).strict();
+export type ReferenceCalibration = z.infer<typeof referenceCalibrationSchema>;
+const roleSchema = z.enum(['lead', 'harmony', 'bass', 'drums', 'strings']);
+export const soundPaletteHintSchema = z.object({
+  roles: z.array(z.object({ role: roleSchema, programs: z.array(z.number().int().min(0).max(127)),
+    confidence: z.number().min(0).max(1), evidence: z.enum(['transcribed', 'heuristic']) }).strict()),
+  preferred_formats: z.array(z.enum(['sf2', 'sfz', 'wavkit'])),
+}).strict();
+export type SoundPaletteHint = z.infer<typeof soundPaletteHintSchema>;
+const finite = z.number().finite();
+const confidence = finite.min(0).max(1);
+const sectionSchema = z.object({ start_bar: finite.nonnegative(), end_bar: finite.positive(), start_seconds: finite.nonnegative(),
+  end_seconds: finite.positive(), energy: finite, similarity_group: finite, role_confidence: confidence,
+  boundary_confidence: confidence, role_hint: z.enum(['lower_energy', 'higher_energy', 'undetermined']),
+  representative_chords: z.array(z.string()) }).passthrough();
+const barSchema = z.object({ index: z.number().int().nonnegative(), start_seconds: finite.nonnegative(), end_seconds: finite.positive(),
+  chord: z.string(), confidence, energy: finite, roman_numeral: z.string().optional() }).passthrough();
+const trackSchema = z.object({ name: z.string(), stem_name: z.string().optional(), role: z.enum(['melody', 'lead', 'harmony', 'bass', 'drums', 'strings']),
+  channel: z.number().int().min(0).max(15), program: z.number().int().min(0).max(127).optional(), confidence,
+  notes: z.array(z.object({ start: finite.nonnegative(), length: finite.positive(), pitch: z.number().int().min(0).max(127),
+    velocity: z.number().int().min(1).max(127), confidence: confidence.optional() }).strict()) }).strict();
+const gridSchema = z.object({ originSeconds: finite, anacrusisBeats: finite, confidence,
+  secondsPerBeatBefore: finite.positive(), secondsPerBeatAfter: finite.positive(),
+  beats: z.array(z.object({ seconds: finite, quarter: finite, confidence, observed: z.boolean() }).strict()),
+}).strict();
+export const referenceSkeletonSchema = z.object({
+  schema_version: z.literal(1), sections: z.array(sectionSchema), bars: z.array(barSchema), tracks: z.array(trackSchema),
+  time_mapping: z.object({ mode: z.literal('fixed_bpm_normalized'), bpm: finite.positive(),
+    meter: z.object({ numerator: z.number().int().positive(), denominator: z.number().int().positive() }).strict(),
+    origin_seconds: finite.nonnegative(), beat_grid: gridSchema.optional(),
+    bar_beats: z.array(z.object({ index: z.number().int().nonnegative(), start: finite, end: finite }).strict()),
+  }).strict(),
+}).strict();
+export type ReferenceSkeleton = z.infer<typeof referenceSkeletonSchema>;
+export const referenceManifestSchema = z.object({
+  schema_version: z.literal(1), bundle_id: referenceIdSchema, source_sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  reading_key: z.string(), analyzed_range_seconds: rangeSchema, calibration: referenceCalibrationSchema,
+  analyzer_version: z.string(), amt: z.object({ provider: z.string(), provider_version: z.string(),
+    weight_versions: z.record(z.string()), transcription_tier: z.string() }).strict(),
+  style_id: referenceIdSchema, form_id: referenceIdSchema, arranger_id: referenceIdSchema,
+  sound_palette_hint: soundPaletteHintSchema,
+  validity: z.enum(['valid', 'invalidated']),
+  invalidation: z.object({ reason: z.literal('calibration_changed'), calibration: referenceCalibrationSchema }).strict().optional(),
+}).strict();
+export interface ReferenceBundle {
+  manifest: z.infer<typeof referenceManifestSchema>;
+  skeleton: ReferenceSkeleton;
+  style: StyleProfile;
+  form: FormProfile;
+  arranger: ArrangerPatternSpec;
+  confidence: number;
+  warnings: string[];
+}
+
+export function validateReferenceBundle(raw: unknown): ReferenceBundle {
+  const value = z.object({ manifest: referenceManifestSchema, skeleton: referenceSkeletonSchema,
+    style: z.unknown(), form: z.unknown(), arranger: z.unknown(), confidence, warnings: z.array(z.string()) }).strict().safeParse(raw);
+  if (!value.success) throw new IntegrationError('invalid_input', 'invalid_reference_bundle');
+  const { manifest, skeleton } = value.data;
+  const style = validateStyleProfile(value.data.style);
+  const form = validateFormProfile(value.data.form as FormProfile);
+  const arranger = validateArrangerPatternSpec(value.data.arranger);
+  if (manifest.style_id !== style.style_id || manifest.form_id !== form.form_id || manifest.arranger_id !== arranger.arranger_id ||
+    !arranger.supported_styles.includes(style.style_id) || !arranger.supported_forms.includes(form.form_id) ||
+    skeleton.time_mapping.origin_seconds !== manifest.analyzed_range_seconds.start ||
+    (manifest.validity === 'invalidated') !== !!manifest.invalidation) {
+    throw new IntegrationError('invalid_input', 'reference_bundle_binding_mismatch');
+  }
+  return { ...value.data, style, form, arranger };
+}
+
+export function extractReferenceBundle(reading: AudioReadingReport, evidence: {
+  tracks: TranscribedTrackData[]; report: AudioTranscriptionReport;
+}, options: { originalBars?: NonNullable<AudioReadingReport['musical']['bars']>; beatGrid?: BeatGrid;
+  calibration?: ReferenceCalibration; name?: string; track_confidence_threshold?: number } = {}): ReferenceBundle {
+  const calibration = referenceCalibrationSchema.parse(options.calibration ?? { revision: 0, overrides: {} });
+  const report = evidence.report;
+  if (report.sha256 !== reading.sha256 || report.reading_key !== reading.reading_key || report.truncated ||
+      report.analyzed_range_seconds.start !== reading.analyzed_range_seconds.start || report.analyzed_range_seconds.end !== reading.analyzed_range_seconds.end) {
+    throw new IntegrationError('invalid_input', 'reference_evidence_identity_or_range_mismatch');
+  }
+  if (!options.originalBars && reading.musical.bars_omitted_count) throw new IntegrationError('precondition', 'reference_requires_complete_bars');
+  const suffix = createHash('sha256').update(JSON.stringify([reading.reading_key, calibration, report.provider, report.provider_version,
+    report.weight_versions ?? {}, evidence.tracks, options.track_confidence_threshold ?? 0.5])).digest('hex').slice(0, 20);
+  const ids = { bundle_id: `audio.reference_${suffix}`, style_id: `audio.style_${suffix}`, form_id: `audio.form_${suffix}`, arranger_id: `audio.arranger_${suffix}` };
+  const midi = parseMidiBuffer(encodeMidiBuffer({ bpm: report.bpm, ...report.meter, tracks: evidence.tracks.map((track) => ({ ...track, notes: track.notes.map((note) => ({ ...note })) })) }));
+  const style = extractStyleProfileFromAudioReading(reading, { style_id: ids.style_id, name: options.name, overrides: calibration.overrides,
+    transcribedMidi: midi, transcriptionTracks: report.tracks, transcriptionTier: report.transcription_tier });
+  const form = extractFormProfileFromAudioReading(reading, { form_id: ids.form_id, name: options.name, overrides: calibration.overrides,
+    transcriptionTracks: evidence.tracks, bpm: report.bpm });
+  const arranger = extractArrangerPatternFromTranscription(evidence.tracks, { arranger_id: ids.arranger_id,
+    supported_styles: [ids.style_id], supported_forms: [ids.form_id], bpm: report.bpm, meter: report.meter,
+    transcriptionTier: report.transcription_tier, track_confidence_threshold: options.track_confidence_threshold });
+  const bars = options.originalBars ?? reading.musical.bars ?? [];
+  if (bars.length !== (reading.musical.bars?.length ?? 0) + (reading.musical.bars_omitted_count ?? 0)) {
+    throw new IntegrationError('precondition', 'reference_requires_complete_bars');
+  }
+  const map = normalizedBeatMapper(report.bpm, options.beatGrid);
+  const threshold = options.track_confidence_threshold ?? 0.5;
+  const roles = new Map<string, SoundPaletteHint['roles'][number]>();
+  for (const track of evidence.tracks) {
+    if (track.confidence < threshold || !track.notes.length) continue;
+    const role = track.role === 'melody' ? 'lead' : track.role;
+    const entry = roles.get(role) ?? { role, programs: [], confidence: track.confidence, evidence: report.transcription_tier === 'draft_chord_and_melody' ? 'heuristic' as const : 'transcribed' as const };
+    if (track.program !== undefined && !entry.programs.includes(track.program)) entry.programs.push(track.program);
+    entry.confidence = Math.min(entry.confidence, track.confidence);
+    roles.set(role, entry);
+  }
+  return validateReferenceBundle({
+    manifest: { schema_version: 1, ...ids, source_sha256: reading.sha256, reading_key: reading.reading_key,
+      analyzed_range_seconds: reading.analyzed_range_seconds, calibration, analyzer_version: reading.analyzer_version,
+      amt: { provider: report.provider, provider_version: report.provider_version, weight_versions: report.weight_versions ?? {}, transcription_tier: report.transcription_tier },
+      sound_palette_hint: { roles: [...roles.values()], preferred_formats: ['sf2', 'sfz', 'wavkit'] }, validity: 'valid' },
+    skeleton: { schema_version: 1, sections: structuredClone(reading.musical.sections), bars: structuredClone(bars), tracks: structuredClone(evidence.tracks),
+      time_mapping: { mode: 'fixed_bpm_normalized', bpm: report.bpm, meter: report.meter,
+        origin_seconds: reading.analyzed_range_seconds.start, ...(options.beatGrid ? { beat_grid: options.beatGrid } : {}),
+        bar_beats: bars.map((bar) => ({ index: bar.index, start: map(bar.start_seconds - reading.analyzed_range_seconds.start), end: map(bar.end_seconds - reading.analyzed_range_seconds.start) })) } },
+    style: style.profile, form: form.profile, arranger: arranger.spec,
+    confidence: Math.min(style.confidence, form.confidence, arranger.overall_confidence),
+    warnings: [...new Set([...style.warnings, ...form.warnings, ...arranger.degradation_flags, ...report.limitations])],
+  });
+}
+
+interface Store { schema_version: 1; bundles: ReferenceBundle[]; calibrations: Record<string, ReferenceCalibration> }
+const queues = new Map<string, Promise<void>>();
+const scopeKey = (sha: string, range: { start: number; end: number }) => `${sha}:${range.start}:${range.end}`;
+const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+/** One rename publishes all four bound assets. No partially visible Style/Form/Arranger files. */
+export class ReferenceBundleLibrary {
+  private readonly file: string;
+  private readonly previews = new Map<string, ReferenceBundle>();
+  constructor(root: string) { this.file = path.join(path.resolve(root), 'references', 'library.json'); }
+  private async read(): Promise<Store> {
+    let raw: string;
+    try { raw = await fs.readFile(this.file, 'utf8'); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { schema_version: 1, bundles: [], calibrations: {} }; throw error; }
+    const data = JSON.parse(raw);
+    if (data.schema_version !== 1 || !Array.isArray(data.bundles)) throw new IntegrationError('execution_failed', 'invalid_reference_library');
+    return { schema_version: 1, bundles: data.bundles.map(validateReferenceBundle),
+      calibrations: z.record(referenceCalibrationSchema).parse(data.calibrations) };
+  }
+  private async transaction<T>(apply: (store: Store) => T, signal?: AbortSignal): Promise<T> {
+    const run = (queues.get(this.file) ?? Promise.resolve()).then(async () => {
+      const store = await this.read();
+      const result = apply(store);
+      if (signal?.aborted) throw new IntegrationError('execution_failed', 'reference_save_cancelled');
+      await fs.mkdir(path.dirname(this.file), { recursive: true });
+      const tmp = `${this.file}.${randomUUID()}.tmp`;
+      try {
+        const file = await fs.open(tmp, 'wx', 0o600);
+        try { await file.writeFile(JSON.stringify(store) + '\n'); await file.sync(); } finally { await file.close(); }
+        if (signal?.aborted) throw new IntegrationError('execution_failed', 'reference_save_cancelled');
+        await fs.rename(tmp, this.file);
+      } finally { await fs.rm(tmp, { force: true }); }
+      return result;
+    });
+    const settled = run.then(() => {}, () => {});
+    queues.set(this.file, settled);
+    try { return await run; } finally { if (queues.get(this.file) === settled) queues.delete(this.file); }
+  }
+  async calibration(sha: string, range: { start: number; end: number }) {
+    return (await this.read()).calibrations[scopeKey(sha, range)] ?? { revision: 0, overrides: {} };
+  }
+  preview(input: ReferenceBundle) {
+    const bundle = validateReferenceBundle(input);
+    const preview_id = digest(bundle);
+    // Bounded, process-local previews; restart requires a fresh extraction.
+    if (this.previews.size >= 16) this.previews.delete(this.previews.keys().next().value!);
+    this.previews.set(preview_id, structuredClone(bundle));
+    return { report_kind: 'reference_bundle_preview', schema_version: 1, saved: false, preview_id, bundle, human_audition_required: true };
+  }
+  async getPreview(id: string) {
+    const bundle = this.previews.get(id);
+    if (!bundle) throw new IntegrationError('precondition', 'reference_preview_required');
+    const current = await this.calibration(bundle.manifest.source_sha256, bundle.manifest.analyzed_range_seconds);
+    if (digest(current) !== digest(bundle.manifest.calibration)) throw new IntegrationError('conflict', 'reference_calibration_changed');
+    return structuredClone(bundle);
+  }
+  async savePreview(previewId: string, options: { overwrite?: boolean; allow_low_confidence_save?: boolean; min_confidence?: number; signal?: AbortSignal } = {}) {
+    const bundle = this.previews.get(previewId);
+    if (!bundle) throw new IntegrationError('precondition', 'reference_preview_required');
+    if (bundle.confidence < (options.min_confidence ?? 0.5) && !options.allow_low_confidence_save) {
+      throw new IntegrationError('precondition', 'low_confidence_reference_requires_review');
+    }
+    const saved = await this.transaction((store) => {
+      const { source_sha256: sha, analyzed_range_seconds: range, calibration } = bundle.manifest;
+      const key = scopeKey(sha, range);
+      const current = store.calibrations[key];
+      if (current && digest(current) !== digest(calibration)) throw new IntegrationError('conflict', 'reference_calibration_changed');
+      const index = store.bundles.findIndex((item) => item.manifest.bundle_id === bundle.manifest.bundle_id);
+      if (index >= 0 && !options.overwrite) throw new IntegrationError('conflict', 'reference_bundle_exists');
+      if (index >= 0) store.bundles[index] = structuredClone(bundle); else store.bundles.push(structuredClone(bundle));
+      store.calibrations[key] = calibration;
+      return structuredClone(bundle);
+    }, options.signal);
+    return { report_kind: 'reference_bundle_saved', schema_version: 1, saved: true, bundle: saved };
+  }
+  async list() { return (await this.read()).bundles; }
+  async get(id: string) {
+    const bundle = (await this.list()).find((item) => item.manifest.bundle_id === id);
+    if (!bundle) throw new IntegrationError('invalid_input', 'reference_bundle_not_found');
+    return bundle;
+  }
+  async invalidate(sha: string, range: { start: number; end: number }, overrides: ReferenceCalibration['overrides']) {
+    const parsed = audioLearningOverridesSchema.parse(overrides);
+    rangeSchema.parse(range);
+    if (!/^[a-f0-9]{64}$/.test(sha)) throw new IntegrationError('invalid_input', 'invalid_reference_source_hash');
+    return this.transaction((store) => {
+      const key = scopeKey(sha, range);
+      const previous = store.calibrations[key] ?? { revision: 0, overrides: {} };
+      const calibration = { revision: previous.revision + 1, overrides: parsed };
+      store.calibrations[key] = calibration;
+      for (const [id, preview] of this.previews) {
+        if (scopeKey(preview.manifest.source_sha256, preview.manifest.analyzed_range_seconds) === key) this.previews.delete(id);
+      }
+      const invalidated: string[] = [];
+      for (const bundle of store.bundles) {
+        if (scopeKey(bundle.manifest.source_sha256, bundle.manifest.analyzed_range_seconds) !== key) continue;
+        bundle.manifest.validity = 'invalidated';
+        bundle.manifest.invalidation = { reason: 'calibration_changed', calibration };
+        invalidated.push(bundle.manifest.bundle_id);
+      }
+      return { report_kind: 'reference_bundle_invalidation', calibration, invalidated };
+    });
+  }
+}
+
+export async function referenceAssets(root: string) {
+  return (await new ReferenceBundleLibrary(root).list()).filter((bundle) => bundle.manifest.validity === 'valid');
+}
+
+/** Bound assets, including invalidated ones, must only change through the bundle transaction. */
+export async function assertReferenceAssetWritable(root: string, kind: 'style' | 'form' | 'arranger', id: string) {
+  const key = `${kind}_id` as 'style_id' | 'form_id' | 'arranger_id';
+  if ((await new ReferenceBundleLibrary(root).list()).some((bundle) => bundle.manifest[key] === id)) {
+    throw new IntegrationError('conflict', 'reference_bundle_asset_protected');
+  }
+}

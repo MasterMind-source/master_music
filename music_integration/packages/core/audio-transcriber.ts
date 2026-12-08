@@ -48,6 +48,7 @@ export interface TranscriptionInput {
 export interface AudioTranscriptionProvider {
   readonly id: string;
   readonly version: string;
+  readonly weightVersions?: (signal?: AbortSignal) => Promise<Record<string, string>>;
   readonly priority?: number;
   readonly tier?: TranscriptionTier;
   readonly timeoutMs?: number;
@@ -88,6 +89,7 @@ export interface AudioTranscriptionReport {
   transcription_tier: TranscriptionTier;
   provider: string;
   provider_version: string;
+  weight_versions?: Record<string, string>;
   available_providers: string[];
   upgraded_from_draft: boolean;
   fallback_reason?: string;
@@ -508,8 +510,8 @@ export class TranscriptionRegistry {
 
   async transcribe(
     audio: IngestedAudio, reading: AudioReadingReport,
-    options: { provider?: string; bpm_hint?: number; signal: AbortSignal; beatGrid?: BeatGrid; snapshot?: AuthorizedAudioSnapshot; decoder?: AudioDecodeProcessRegistry },
-  ): Promise<{ report: AudioTranscriptionReport; midi: Buffer }> {
+    options: { provider?: string; bpm_hint?: number; signal: AbortSignal; beatGrid?: BeatGrid; snapshot?: AuthorizedAudioSnapshot; decoder?: AudioDecodeProcessRegistry; includeWeightVersions?: boolean },
+  ): Promise<{ report: AudioTranscriptionReport; midi: Buffer; tracks: TranscribedTrackData[] }> {
     const { signal } = options;
     checkAbort(signal);
     const requested = options.provider ?? 'auto';
@@ -580,10 +582,11 @@ export class TranscriptionRegistry {
     const warnings = [...reading.musical.low_confidence_warnings];
     if (!nonEmptyTracks.length) warnings.push('no_transcribable_notes');
     return {
-      midi,
+      midi, tracks: nonEmptyTracks,
       report: {
         report_kind: 'audio_transcription', schema_version: 1, transcription_tier: provider.tier ?? 'draft_chord_and_melody',
         provider: id, provider_version: provider.version, available_providers: providers,
+        ...(options.includeWeightVersions ? { weight_versions: await provider.weightVersions?.(signal) ?? {} } : {}),
         upgraded_from_draft: provider.tier !== undefined && provider.tier !== 'draft_chord_and_melody', ...(fallbackReason ? { fallback_reason: fallbackReason } : {}),
         provider_details: providerDetails, human_audition_required: true,
         sha256: reading.sha256, audio_id: reading.audio_id, reading_key: reading.reading_key, source_ref: reading.source_ref,

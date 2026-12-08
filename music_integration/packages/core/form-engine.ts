@@ -1,3 +1,4 @@
+import { assertReferenceAssetWritable, referenceAssets } from './reference-bundle.js';
 import fs from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
@@ -1006,8 +1007,10 @@ const formLibraryQueues = new Map<string, Promise<void>>();
 
 export class FormLibrary {
   private readonly filePath: string;
+  private readonly workspaceRoot: string;
   private custom = new Map<string, FormProfile>();
   constructor(workspaceRoot: string) {
+    this.workspaceRoot = workspaceRoot;
     this.filePath = path.join(path.resolve(workspaceRoot), 'forms', 'library.json');
   }
 
@@ -1045,10 +1048,10 @@ export class FormLibrary {
     }
   }
 
-  private async transaction<T>(apply: (forms: Map<string, FormProfile>) => T, write = false, signal?: AbortSignal): Promise<T> {
+  private async transaction<T>(apply: (forms: Map<string, FormProfile>) => T | Promise<T>, write = false, signal?: AbortSignal): Promise<T> {
     const run = (formLibraryQueues.get(this.filePath) ?? Promise.resolve()).then(async () => {
       const latest = await this.readLatest();
-      const result = apply(latest);
+      const result = await apply(latest);
       if (write) await this.persist(latest, signal);
       this.custom = latest;
       return result;
@@ -1067,7 +1070,8 @@ export class FormLibrary {
   }
 
   async list(filter?: { tag?: string; source?: string }): Promise<FormProfile[]> {
-    return this.transaction((forms) => {
+    return this.transaction(async (forms) => {
+      for (const bundle of await referenceAssets(this.workspaceRoot)) forms.set(bundle.form.form_id, bundle.form);
       const tag = filter?.tag?.toLowerCase();
       return [...BUILTIN_FORMS, ...forms.values()]
         .filter((form) => (!tag || form.tags.some((t) => t.toLowerCase().includes(tag))) &&
@@ -1079,7 +1083,8 @@ export class FormLibrary {
   async get(formId: string): Promise<FormProfile> {
     const id = typeof formId === 'string' ? formId.trim() : '';
     if (!id) throw new IntegrationError('invalid_input', 'form_id_required', false, 'provide_a_valid_form_id');
-    return this.transaction((forms) => {
+    return this.transaction(async (forms) => {
+      for (const bundle of await referenceAssets(this.workspaceRoot)) forms.set(bundle.form.form_id, bundle.form);
       const form = forms.get(id) ?? this.findBuiltin(id);
       if (!form) throw new IntegrationError('invalid_input', 'form_not_found', false, 'list_forms_and_choose_a_valid_form_id');
       return structuredClone(form);
@@ -1087,7 +1092,8 @@ export class FormLibrary {
   }
 
   async save(profile: FormProfile, overwrite = false, signal?: AbortSignal): Promise<FormProfile> {
-    return this.transaction((forms) => {
+    return this.transaction(async (forms) => {
+      await assertReferenceAssetWritable(this.workspaceRoot, 'form', profile.form_id);
       const validated = validateFormProfile({ ...profile, builtin: false });
       if (this.findBuiltin(validated.form_id)) {
         throw new IntegrationError('invalid_input', 'builtin_form_protected', false, 'choose_a_new_custom_form_id');
@@ -1106,7 +1112,8 @@ export class FormLibrary {
   }
 
   async update(formId: string, patch: Partial<FormProfile>): Promise<FormProfile> {
-    return this.transaction((forms) => {
+    return this.transaction(async (forms) => {
+      await assertReferenceAssetWritable(this.workspaceRoot, 'form', formId);
       if (this.findBuiltin(formId)) {
         throw new IntegrationError('invalid_input', 'builtin_form_protected', false, 'save_as_new_custom_form_instead');
       }
@@ -1119,7 +1126,8 @@ export class FormLibrary {
   }
 
   async delete(formId: string): Promise<{ removed: true; form_id: string }> {
-    return this.transaction((forms) => {
+    return this.transaction(async (forms) => {
+      await assertReferenceAssetWritable(this.workspaceRoot, 'form', formId);
       if (this.findBuiltin(formId)) {
         throw new IntegrationError('invalid_input', 'builtin_form_protected', false, 'builtin_forms_cannot_be_deleted');
       }

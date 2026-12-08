@@ -1,3 +1,4 @@
+import { projectIndependentOperation } from "../../integration-port/src/audio-operation.ts";
 import { activeGlueRoles, type LockedMusicScope, MusicInvariantsMemory } from "../../music-domain/src/music-memory.ts";
 import { normalizeBatchSteps } from "./context-optimizer.ts";
 
@@ -170,6 +171,7 @@ function checkSingleMutationLock(
   toolName: string,
   params: Record<string, unknown>,
 ): LockViolationResult | undefined {
+  if (projectIndependentOperation(toolName, params)) return undefined;
   const snap = memory.snapshot();
   if (toolName === "music_arrange" && params.action === "apply_arranger_stage" && params.stage === "glue") {
     return checkGlueLocks(snap, toolName, params);

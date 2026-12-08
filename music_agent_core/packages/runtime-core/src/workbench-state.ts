@@ -10,6 +10,9 @@ export interface WorkbenchState {
   readonly active_project_ref?: string;
   readonly active_project_name?: string;
   readonly active_pack_id?: string;
+  readonly reference_bundle_id?: string;
+  readonly reference_preview_id?: string;
+  readonly reference_pack_id?: string;
   readonly last_exported_artifact?: string;
   readonly last_exported_workspace_artifact?: string;
   readonly last_exported_revision?: number;
@@ -29,8 +32,11 @@ function sanitizeState(value: unknown): WorkbenchState | undefined {
     (raw.engine_kind !== "lite" && raw.engine_kind !== "ardour") || typeof raw.updated_at !== "string") return undefined;
   const state = { schema_version: 1, task_id: raw.task_id, engine_kind: raw.engine_kind, updated_at: raw.updated_at };
   const fields = ["active_project_ref", "active_project_name", "active_pack_id", "last_exported_artifact", "last_exported_workspace_artifact",
-    "last_mix_wav_artifact", "last_mix_wav_workspace_artifact"] as const;
+    "last_mix_wav_artifact", "last_mix_wav_workspace_artifact", "reference_bundle_id", "reference_preview_id", "reference_pack_id"] as const;
   for (const field of fields) {
+    if (field === "reference_preview_id" && !/^[a-f0-9]{64}$/u.test(String(raw[field]))) continue;
+    if (field === "reference_bundle_id" && !/^[a-z0-9][a-z0-9_.-]{0,63}$/u.test(String(raw[field]))) continue;
+    if (field === "reference_pack_id" && !/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/u.test(String(raw[field]))) continue;
     if (typeof raw[field] === "string" && raw[field]) Object.assign(state, { [field]: raw[field] });
   }
   for (const field of ["last_exported_revision", "last_mix_wav_revision"] as const) {

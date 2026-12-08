@@ -69,7 +69,7 @@ export function registerSlashCommands(
       handler: async (args: string, ctx: any) => {
         setActiveUiCtx(ctx?.ui);
         await workbench.run(command, args, uiNotify(ctx));
-        if (command === "pack") await refreshLocalPackSummary();
+        if (command === "pack" || command === "imitate") await refreshLocalPackSummary();
         refreshStatusUi();
       },
     });

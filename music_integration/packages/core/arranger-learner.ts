@@ -271,3 +271,28 @@ export function extractArrangerPatternFromMidi(input: Buffer | readonly Buffer[]
   const buffers = Buffer.isBuffer(input) ? [input] : input;
   return extractArrangerPatternFromParsedMidis(buffers.map(parseMidiBuffer), options);
 }
+
+/** Track identities, programs and roles come from the same transcription, never channel guesses. */
+export function extractArrangerPatternFromTranscription(
+  tracks: readonly import('./audio-transcriber.js').TranscribedTrackData[],
+  options: LearningOptions & { bpm: number; meter: Meter; transcriptionTier: import('./audio-transcriber.js').TranscriptionTier;
+    track_confidence_threshold?: number },
+) {
+  const threshold = options.track_confidence_threshold ?? 0.5;
+  if (!Number.isFinite(threshold) || threshold < 0 || threshold > 1) throw new IntegrationError('invalid_input', 'invalid_track_confidence_threshold');
+  const accepted = tracks.filter((track) => track.confidence >= threshold && track.notes.length);
+  if (!accepted.length) throw new IntegrationError('precondition', 'reference_no_confident_tracks');
+  const midi: ParsedMidi = { format: 1, bpm: options.bpm, ...options.meter, ticks_per_quarter: 480,
+    total_beats: Math.max(...accepted.flatMap((track) => track.notes.map((note) => note.start + note.length))),
+    tracks: accepted.map((track, index) => ({ index, name: track.name, channel: track.channel, program: track.program ?? null,
+      is_drums: track.role === 'drums', role_hint: track.role === 'melody' ? 'lead' : track.role,
+      notes: track.notes.map(({ confidence: _confidence, ...note }) => ({ ...note, channel: track.channel })), cc: [] })) };
+  const learned = extractArrangerPatternFromParsedMidis([midi], options);
+  if (accepted.length < tracks.length) learned.degradation_flags.push('low_confidence_tracks_excluded');
+  if (!['ai_stem_multitrack', 'ai_e2e_multitrack'].includes(options.transcriptionTier)) {
+    learned.degradation_flags.push('arranger_not_measured_multitrack');
+    learned.overall_confidence = Math.min(learned.overall_confidence, 0.35);
+    learned.confidence_level = 'heuristic_low_confidence';
+  }
+  return { ...learned, accepted_tracks: accepted.length, excluded_tracks: tracks.length - accepted.length };
+}

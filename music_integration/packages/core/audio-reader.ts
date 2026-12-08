@@ -615,7 +615,7 @@ function audioReport(audio: IngestedAudio, options: AudioReadingOptions, feature
   const confidences = barFeatures.map((bar, i) => chordConfidence(bar, chordPath[i]));
   const key = inferKey(features, audio.facts.non_silent, duration, barFeatures, chordPath, confidences);
   const sections = segmentBars(barFeatures, start, chordPath);
-  const bars = barFeatures.slice(0, 256).map((bar, i) => {
+  const originalBars = barFeatures.map((bar, i) => {
     const chord = CHORDS[chordPath[i]];
     const confidence = confidences[i];
     return {
@@ -625,6 +625,7 @@ function audioReport(audio: IngestedAudio, options: AudioReadingOptions, feature
         ? { roman_numeral: audioChordRomanNumeral(chord, key.tonic) } : {}),
     };
   });
+  const bars = originalBars.slice(0, 256);
   const warnings: string[] = [];
   if (tempo.status === 'unknown') warnings.push(tempo.abstain_reason);
   if (meter.status === 'unknown') warnings.push('meter_unknown_default_four_beat_bar_grid');
@@ -685,7 +686,7 @@ function audioReport(audio: IngestedAudio, options: AudioReadingOptions, feature
   };
   const beatGrid = tempo.status === 'estimated' && beatConfidence
     ? buildBeatGrid(start, beats, beatConfidence, tempo.bpm, tempo.confidence, phase) : undefined;
-  return { report, beatGrid };
+  return { report, beatGrid, originalBars };
 }
 
 export type AudioReadingReport = ReturnType<typeof audioReport>['report'];

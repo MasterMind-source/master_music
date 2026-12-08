@@ -6,7 +6,7 @@ import type { MusicInvariantsMemory } from "../../music-domain/src/music-memory.
 import { isWorkspaceRelativePath, resolveSafeWorkspaceWav, type LocalAudioPlayer } from "../../runtime-core/src/local-player.ts";
 import { listWorkbenchTasks, type WorkbenchState, type WorkbenchStatePatch, type WorkbenchStateStore } from "../../runtime-core/src/workbench-state.ts";
 import { redactSecretsAndHostPaths } from "../../runtime-core/src/security.ts";
-import { buildTrackRoleMap, discoverHqPacks, type WorkbenchTrack } from "./hq-packs.ts";
+import { buildTrackRoleMap, discoverHqPacks, referencePackCandidates, type WorkbenchTrack } from "./hq-packs.ts";
 import type { AudioReadingStore, AudioSourceLocator, AudioReadingOverrides } from "../../runtime-core/src/audio-reading-store.ts";
 import { redactAudioReading, toAuthorizedAudioRef } from "../../runtime-core/src/audio-reference.ts";
 import { describeReadingOverrides, parseReadingOverrides, renderAudioReadingCard } from "./audio-reading-card.ts";
@@ -73,6 +73,7 @@ export const WORKBENCH_COMMANDS = {
   export: "导出 /export [wav|midi|stems] [name]",
   read: "/read <path|current|list|fix> 阅读音频与校准",
   "learn-audio": "/learn-audio <last|audio_id|path> [style=<id>] [form=<id>] [assist=none|auto|basic_pitch_onnx|demucs_basic_pitch] 反推风格与曲式",
+  imitate: "/imitate <last|audio_id|path> [provider=auto] | save [allow-low-confidence] | matches | use <pack_id> | generate 参考曲一体化预览与制作",
   transcribe: "/transcribe providers | <last|audio_id|path> [provider=auto|deterministic_draft|basic_pitch_onnx|demucs_basic_pitch] [out=<file.mid>]",
   tasks: "列出工作台任务及续作命令",
 } as const;
@@ -85,6 +86,7 @@ export class WorkbenchCommands {
   private transport = "idle";
   private playRequest = 0;
   private importedPackIds: string[] = [];
+  private referenceSuggestions: Array<{ pack_id: string; score: number; matches: Array<{ role: string; reasons: string[] }> }> = [];
 
   constructor(options: CommandOptions) {
     this.options = options;
@@ -220,6 +222,7 @@ export class WorkbenchCommands {
 
   async inspect(): Promise<Summary> {
     const result = await this.call("music_inspect", { view: "summary", include_notes: false });
+    if (result.status !== "succeeded") throw new Error(result.error_code ?? result.summary);
     return { ...result.result as Summary, revision: result.revision ?? (result.result as Summary)?.revision };
   }
 
@@ -318,6 +321,7 @@ export class WorkbenchCommands {
       values = ["0 4", ...(ref && artifact?.startsWith(ref + "/") && extname(artifact).toLowerCase() === ".wav"
         ? [artifact.slice(ref.length + 1)] : [])];
     }
+    if (command === "imitate") values = ["last", "save", "save allow-low-confidence", "matches", "generate", ...this.referenceSuggestions.filter((item) => item.score > 0).map((item) => "use " + item.pack_id)];
     if (command === "read") values = ["current", "list", "fix last"];
     if (command === "export") values = ["wav", "midi", "stems"];
     if (command === "pack") {
@@ -345,6 +349,7 @@ export class WorkbenchCommands {
       return;
     }
     const listed = await this.call("music_sound", { action: "pack_list" });
+    if (listed.status !== "succeeded") throw new Error(listed.error_code ?? listed.summary);
     const imported = (listed.result as { packs?: Array<{ pack_id: string; name?: string; roles?: Record<string, unknown> }> })?.packs ?? [];
     this.importedPackIds = imported.map((pack) => pack.pack_id);
     if (action === "list") {
@@ -355,7 +360,8 @@ export class WorkbenchCommands {
     const manifest = local.find((pack) => pack.pack_id === id);
     if (!installed) {
       if (!manifest) throw new Error("找不到 Sound Pack " + id);
-      await this.call("music_sound", { action: "pack_import", path: manifest.manifestPath, allow_external_paths: true });
+      const importedResult = await this.call("music_sound", { action: "pack_import", path: manifest.manifestPath, allow_external_paths: true });
+      if (importedResult.status !== "succeeded") throw new Error(importedResult.error_code ?? importedResult.summary);
       this.importedPackIds.push(manifest.pack_id);
     }
     if (this.projectRef) {
@@ -373,10 +379,11 @@ export class WorkbenchCommands {
           "缺少音轨的角色 " + (mapping.unmatchedRoles.join("，") || "无"),
           "未匹配音轨 " + (mapping.unmatchedTracks.map((track) => track.name ?? track.track_id).join("，") || "无")].join("\n"));
         if (!pairs.length) throw new Error("没有可安全套用的角色映射");
-        await this.call("music_sound", {
+        const applied = await this.call("music_sound", {
           action: "pack_apply", pack_id: id, track_role_map: mapping.trackRoleMap, apply_default_mix: false,
           ...(revision !== undefined ? { expected_revision: revision } : {}),
         });
+        if (applied.status !== "succeeded") throw new Error(applied.error_code ?? applied.summary);
       }
     }
     if (this.state.active_pack_id !== id) await this.update({ active_pack_id: id });
@@ -496,6 +503,102 @@ export class WorkbenchCommands {
     }
   }
 
+  private async referenceCall(input: Record<string, unknown>): Promise<Record<string, any>> {
+    const result = await this.call("music_style", input);
+    const body = (result.result ?? {}) as Record<string, any>;
+    if (result.status !== "succeeded" || body.partial_failure || body.error_code) {
+      throw new Error([body.failed_stage, body.error_code ?? result.error_code ?? result.summary,
+        body.partial_failure ? "提取部分失败，未保存任何资产" : undefined].filter(Boolean).join(" · "));
+    }
+    return body;
+  }
+
+  private async referenceMatches(notify: WorkbenchNotify): Promise<void> {
+    const preview_id = this.state.reference_preview_id;
+    const bundle_id = this.state.reference_bundle_id;
+    if (!preview_id && !bundle_id) throw new Error("请先 /imitate last 预览参考曲");
+    const body = await this.referenceCall({ action: "suggest_reference_packs", ...(preview_id ? { preview_id } : { bundle_id }),
+      pack_candidates: referencePackCandidates(await this.localPacks()) });
+    this.referenceSuggestions = Array.isArray(body.suggestions) ? body.suggestions : [];
+    notify("Sound Pack 角色配对（建议，套用时由引擎验证）\n" + (this.referenceSuggestions.map((item) =>
+      item.pack_id + " · " + item.score + "\n" + item.matches.map((match) => match.role + ": " + match.reasons.join(", ")).join("\n")
+    ).join("\n") || "暂无候选音源包"));
+  }
+
+  private async imitate(args: string, notify: WorkbenchNotify): Promise<void> {
+    const input = args.trim();
+    if (input === "matches") { await this.referenceMatches(notify); return; }
+    if (/^save(?: allow-low-confidence)?$/u.test(input)) {
+      if (!this.state.reference_preview_id) throw new Error("请先 /imitate last 预览并确认 DNA");
+      const body = await this.referenceCall({ action: "save_reference_bundle", preview_id: this.state.reference_preview_id,
+        ...(input.endsWith(" allow-low-confidence") ? { allow_low_confidence_save: true } : {}) });
+      await this.update({ reference_bundle_id: body.bundle.manifest.bundle_id, reference_preview_id: undefined });
+      notify("参考资产已原子保存 " + body.bundle.manifest.bundle_id + "，可 /imitate matches 查看配对");
+      return;
+    }
+    const use = /^use ([a-zA-Z0-9][a-zA-Z0-9_.-]{0,127})$/u.exec(input);
+    if (use || input === "generate") {
+      if (!this.state.reference_bundle_id || this.state.reference_preview_id) throw new Error("请先 /imitate save 确认当前参考资产");
+      const body = await this.referenceCall({ action: "get_reference_bundle", bundle_id: this.state.reference_bundle_id });
+      if (body.bundle.manifest.validity !== "valid") throw new Error("校准已变更，请重新 /imitate last");
+      if (use) {
+        if (this.options.engineKind !== "lite") throw new Error("参考音源配对的导入和套用需要 Lite 引擎");
+        await this.referenceMatches(notify);
+        if (!this.referenceSuggestions.some((item) => item.pack_id === use[1] && item.score > 0)) throw new Error("该音源包没有可用的角色匹配");
+        await this.pack("use " + use[1], notify);
+        await this.update({ reference_pack_id: use[1] });
+        notify(this.projectRef ? "音源配对已套用，可 /play 试听" : "音源包已准备，可 /imitate generate 创建编曲");
+        return;
+      }
+      if (!body.bundle.skeleton?.tracks?.some((track: any) => track.notes?.length) || !body.bundle.skeleton?.time_mapping) throw new Error("参考骨架缺少音符或时间映射");
+      // Explicit generation copies the normalized lossless skeleton through the existing public write tools.
+      if (this.projectRef && (await this.inspect()).tracks?.length) throw new Error("请在空工程中生成参考编曲");
+      if (!this.projectRef) {
+        const created = await this.call("music_project", { action: "create", name: "Reference production" });
+        if (created.status !== "succeeded") throw new Error(created.error_code ?? created.summary);
+      }
+      const skeleton = body.bundle.skeleton;
+      const write = async (tool: string, input: Record<string, unknown>) => {
+        const result = await this.call(tool, input);
+        if (result.status !== "succeeded") throw new Error(result.error_code ?? result.summary);
+        return result.result as Record<string, any>;
+      };
+      const { bpm, meter } = skeleton.time_mapping;
+      await write("music_project", { action: "set_timeline", bpm, ...meter });
+      let notesWritten = 0;
+      for (const track of skeleton.tracks) {
+        if (!track.notes.length) continue;
+        const role = track.role === "melody" ? "lead" : track.role;
+        const created = await write("music_arrange", { action: "create_track", kind: "midi", name: role + " · " + track.name });
+        if (typeof created.track_id !== "string") throw new Error("参考音轨创建结果无效");
+        const profile = body.bundle.style.role_profiles[role] ?? body.bundle.style.role_profiles.harmony;
+        await write("music_sound", { action: "bind", track_id: created.track_id, sound_id: profile.sound_id,
+          preset_id: profile.preset_id, allow_fallback: false });
+        await write("music_arrange", { action: "edit_midi", track_id: created.track_id,
+          notes: track.notes.map((note: any) => ({ pitch: note.pitch, start: note.start, length: note.length, velocity: note.velocity, channel: track.channel })) });
+        notesWritten += track.notes.length;
+      }
+      if (!notesWritten) throw new Error("参考骨架没有可生成的音符");
+      if (this.state.reference_pack_id) await this.pack("use " + this.state.reference_pack_id, notify);
+      notify("已从精确参考骨架生成 " + notesWritten + " 个音符（固定 BPM），可 /play 试听。");
+      return;
+    }
+    const match = /^(?:"([^"\r\n]+)"|'([^'\r\n]+)'|(\S+))(?:\s+provider=(auto|deterministic_draft|basic_pitch_onnx|demucs_basic_pitch))?$/u.exec(input);
+    if (!match || ["save", "use", "generate"].includes(match[3])) throw new Error(WORKBENCH_COMMANDS.imitate);
+    const { input: source, overrides } = await this.audioSource(match[1] ?? match[2] ?? match[3]);
+    this.referenceSuggestions = [];
+    await this.update({ reference_preview_id: undefined, reference_bundle_id: undefined, reference_pack_id: undefined });
+    const body = await this.referenceCall({ action: "learn_reference_bundle", ...source, ...(Object.keys(overrides).length ? { overrides } : {}), provider: match[4] ?? "auto" });
+    if (typeof body.preview_id !== "string" || !body.bundle?.manifest) throw new Error("参考预览结果无效");
+    await this.update({ reference_preview_id: body.preview_id });
+    const skeleton = body.bundle.skeleton;
+    notify("参考 DNA 预览 " + body.bundle.manifest.bundle_id + " · 置信度 " + body.bundle.confidence +
+      "\n完整骨架：" + skeleton.sections.length + " 段 / " + skeleton.bars.length + " 小节 / " + skeleton.tracks.length + " 轨" +
+      "\nProvider " + body.bundle.manifest.amt.provider + " · " + body.bundle.manifest.amt.transcription_tier +
+      "\n" + (body.bundle.warnings ?? []).join(" · ") + "\n请确认 DNA 后 /imitate save；低置信度需显式 /imitate save allow-low-confidence。");
+    await this.referenceMatches(notify);
+  }
+
   private async read(args: string, notify: WorkbenchNotify): Promise<void> {
     const store = this.options.audioReadings;
     if (!store) throw new Error("音频阅读存储不可用");
@@ -517,6 +620,16 @@ export class WorkbenchCommands {
     if (fix) {
       const overrides = parseReadingOverrides(fix[2]);
       const entry = await store.saveOverrides(fix[1], overrides);
+      this.referenceSuggestions = [];
+      await this.update({ reference_preview_id: undefined, reference_bundle_id: undefined, reference_pack_id: undefined });
+      const range = entry.analyzed_range_seconds ?? entry.report.analyzed_range_seconds;
+      const raw = entry.user_overrides!;
+      const invalidated = await this.call("music_style", { action: "invalidate_reference_bundles", source_sha256: entry.sha256,
+        analyzed_range_seconds: range, overrides: {
+          ...(raw.bpm !== undefined ? { bpm: raw.bpm } : {}), ...(raw.key_string ? { key_string: raw.key_string } : {}),
+          ...(raw.meter ? { meter: raw.meter } : {}),
+        } });
+      if (invalidated.status !== "succeeded") throw new Error("校准已保存，但参考资产失效同步失败，请重试 /read fix：" + (invalidated.error_code ?? invalidated.summary));
       notify("已校准 " + entry.audio_id + " · " + describeReadingOverrides(entry.user_overrides!));
       if (overrides.bpm !== undefined || overrides.meter) notify("原拍网和和弦需要带新的 bpm_hint / meter_hint 重读。", "warning");
       return;
@@ -549,6 +662,7 @@ export class WorkbenchCommands {
   async run(command: keyof typeof WORKBENCH_COMMANDS, args: string, notify: WorkbenchNotify): Promise<void> {
     try {
       if (command === "learn-audio" || command === "transcribe") await this.learnOrTranscribe(command, args, notify);
+      if (command === "imitate") await this.imitate(args, notify);
       if (command === "read") await this.read(args, notify);
       if (command === "play") await this.play(args, notify);
       if (command === "stop") {

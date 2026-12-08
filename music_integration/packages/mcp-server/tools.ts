@@ -1,3 +1,5 @@
+import { ReferenceBundleLibrary, extractReferenceBundle, referenceCalibrationSchema } from '../core/reference-bundle.js';
+import { referencePackMetadataSchema, suggestReferencePacks, type ReferencePackMetadata } from '../core/reference-palette.js';
 import { z } from 'zod';
 import { constants } from 'node:fs';
 import fs from 'node:fs/promises';
@@ -116,13 +118,14 @@ const audioAnalysisFields = {
   bpm_hint: audioBpmSchema.optional(),
   meter_hint: audioMeterSchema.optional(),
 };
-const audioLearningActions = ['learn_audio', 'learn_form_audio'] as const;
+const audioLearningActions = ['learn_audio', 'learn_form_audio', 'learn_reference_bundle'] as const;
+const referenceActions = ['learn_reference_bundle', 'save_reference_bundle', 'list_reference_bundles', 'get_reference_bundle', 'invalidate_reference_bundles', 'suggest_reference_packs'];
 const audioModes = ['audio_read', 'audio_transcribe'] as const;
 type AudioOperation = typeof audioLearningActions[number] | typeof audioModes[number];
 
 function audioOperation(tool: string, input?: { action?: string; mode?: string }): AudioOperation | undefined {
-  if (tool === 'music_style' && (input?.action === 'learn_audio' || input?.action === 'learn_form_audio')) {
-    return input.action;
+  if (tool === 'music_style' && audioLearningActions.includes(input?.action as any)) {
+    return input!.action as AudioOperation;
   }
   if (tool === 'music_analyze' && (input?.mode === 'audio_read' || input?.mode === 'audio_transcribe')) {
     return input.mode;
@@ -135,9 +138,12 @@ function rejectBatchAudio(steps: unknown[]): void {
   while (stack.length) {
     const step = stack.pop();
     if (!step || typeof step !== 'object') continue;
-    const { op, tool, name, steps: nested, action, mode } = step as Record<string, any>;
-    const selected = op ?? tool ?? name;
-    const blocked = audioOperation(selected, { action, mode });
+    const raw = step as Record<string, any>;
+    const selected = raw.op ?? raw.tool ?? raw.tool_name ?? raw.name;
+    const args = { ...(raw.arguments ?? raw.args ?? raw.params ?? raw.input),
+      ...Object.fromEntries(Object.entries(raw).filter(([, value]) => value !== undefined)) };
+    const { steps: nested, action, mode } = args;
+    const blocked = audioOperation(selected, { action, mode }) ?? (selected === 'music_style' && referenceActions.includes(action) ? action : undefined);
     if (blocked) throw new IntegrationError('invalid_input', blocked + '_not_supported_in_batch');
     if (selected === 'music_batch' && Array.isArray(nested)) {
       for (const child of nested) stack.push(child);
@@ -231,7 +237,7 @@ function isWriteTool(name: string, input: any): boolean {
         'pack_import', 'pack_apply', 'pack_export', 'pack_delete'].includes(input.action) ||
         (input.action === 'scan' && Boolean(input.auto_register));
     case 'music_style':
-      return ['save', 'update', 'delete', 'form_save', 'form_update', 'form_delete', 'arranger_delete'].includes(input.action) ||
+      return ['save_reference_bundle', 'invalidate_reference_bundles', 'save', 'update', 'delete', 'form_save', 'form_update', 'form_delete', 'arranger_delete'].includes(input.action) ||
         (input.action === 'blend' && input.save !== false) ||
         (['learn_midi', 'learn_form', 'learn_arranger'].includes(input.action) && Boolean(input.save || input.save_as));
     case 'music_analyze': return input.mode === 'stem_audit' || (input.mode === 'style_profile' && Boolean(input.save_as));
@@ -347,6 +353,7 @@ export class MusicService {
   readonly sandbox: Sandbox;
   readonly styles: StyleLibrary;
   readonly forms: FormLibrary;
+  readonly referenceBundles: ReferenceBundleLibrary;
   readonly checkpoints: CheckpointStore;
   readonly arrangers: ArrangerRegistry;
   private readonly opts: ServiceOptions;
@@ -373,6 +380,7 @@ export class MusicService {
     this.adapter = new EngineAdapter(opts);
     this.opts = { ...opts, engineKind: this.adapter.getConfiguredEngineKind() };
     this.sandbox = this.adapter.getSandbox();
+    this.referenceBundles = new ReferenceBundleLibrary(this.sandbox.root);
     this.styles = new StyleLibrary(this.sandbox.root);
     this.forms = new FormLibrary(this.sandbox.root);
     this.arrangers = new ArrangerRegistry(this.sandbox.root);
@@ -1523,8 +1531,40 @@ export class MusicService {
     });
   }
 
-  private async handleStyleTool(input: any): Promise<any> {
+  private async handleStyleTool(input: any, signal?: AbortSignal): Promise<any> {
     switch (input.action) {
+      case 'list_reference_bundles':
+        return { report_kind: 'reference_bundle_list', bundles: (await this.referenceBundles.list()).map((bundle) => bundle.manifest) };
+      case 'get_reference_bundle':
+        return this.sandbox.sanitize({ report_kind: 'reference_bundle', bundle: await this.referenceBundles.get(input.bundle_id) });
+      case 'save_reference_bundle':
+        return this.sandbox.sanitize(await this.referenceBundles.savePreview(input.preview_id, { ...input, signal }));
+      case 'invalidate_reference_bundles':
+        return this.sandbox.sanitize(await this.referenceBundles.invalidate(input.source_sha256, input.analyzed_range_seconds, input.overrides));
+      case 'suggest_reference_packs': {
+        const bundle = input.preview_id ? await this.referenceBundles.getPreview(input.preview_id) : await this.referenceBundles.get(input.bundle_id);
+        if (bundle.manifest.validity !== 'valid') throw new IntegrationError('conflict', 'reference_bundle_invalidated');
+        const listed = await this.adapter.call('sound_pack_list');
+        const catalog = await this.adapter.call('sound_catalog');
+        const sounds: any[] = catalog.sounds ?? [];
+        const registered: ReferencePackMetadata[] = (listed.packs ?? []).map((pack: any) => ({
+          pack_id: pack.pack_id, name: pack.name, formats: [],
+          roles: Object.fromEntries(Object.entries(pack.roles ?? {}).map(([role, raw]) => {
+            const binding = raw as any;
+            const sound = sounds.find((sound) => sound.sound_id === binding.sound_id);
+            const preset = sound?.presets?.find((preset: any) => preset.preset_id === binding.preset_id);
+            return [role, { sound_id: binding.sound_id, preset_id: binding.preset_id,
+              ...(Number.isInteger(preset?.program) ? { program: preset.program } : {}),
+              ...(sound?.format ? { format: sound.format } : {}),
+              available: sound?.availability === 'available' && (!binding.preset_id || !!preset) }];
+          })),
+        }));
+        const metadata = new Map((input.pack_candidates ?? []).map((pack: ReferencePackMetadata) => [pack.pack_id, pack]));
+        for (const pack of registered) metadata.set(pack.pack_id, pack);
+        return this.sandbox.sanitize({ report_kind: 'reference_pack_suggestions', bundle_id: bundle.manifest.bundle_id,
+          suggestions: suggestReferencePacks(bundle.manifest.sound_palette_hint, [...metadata.values()] as ReferencePackMetadata[]) });
+      }
+
       case 'list': {
         const styles = await this.styles.list({ tag: input.tag, source: input.source });
         return this.sandbox.sanitize({
@@ -2602,9 +2642,12 @@ export class MusicService {
       const audio = await ingestAudio(snapshot, this.audioDecodeProcesses, {
         startSeconds: parsed.start_seconds, endSeconds: parsed.end_seconds, signal,
       });
-      const bpmHint = parsed.overrides?.bpm ?? parsed.bpm_hint;
-      const { report: reading, beatGrid } = await readAudioWithBeatGrid(audio, {
-        bpm_hint: bpmHint, meter_hint: parsed.overrides?.meter ?? parsed.meter_hint,
+      const bundleCalibration = operation === 'learn_reference_bundle'
+        ? parsed.calibration ?? await this.referenceBundles.calibration(snapshot.sha256, audio.range) : undefined;
+      const effectiveOverrides = bundleCalibration?.overrides ?? parsed.overrides;
+      const bpmHint = effectiveOverrides?.bpm ?? parsed.bpm_hint;
+      const { report: reading, beatGrid, originalBars } = await readAudioWithBeatGrid(audio, {
+        bpm_hint: bpmHint, meter_hint: effectiveOverrides?.meter ?? parsed.meter_hint,
         detail_level: operation === 'audio_read' ? parsed.detail_level : 'standard', signal,
       });
       checkAbort();
@@ -2621,6 +2664,36 @@ export class MusicService {
           ...report,
           ...(published ? { artifact: published.artifact, workspace_artifact: published.workspace_artifact } : {}),
         });
+      }
+      if (operation === 'learn_reference_bundle') {
+        const completed = ['reading'];
+        let stage = 'transcription';
+        try {
+          const current = await this.referenceBundles.calibration(reading.sha256, reading.analyzed_range_seconds);
+          const calibration = bundleCalibration!;
+          if (parsed.overrides && requestSignature(parsed.overrides) !== requestSignature(calibration.overrides)) {
+            throw new IntegrationError('conflict', 'reference_calibration_overrides_mismatch');
+          }
+          if (requestSignature(calibration) !== requestSignature(current)) {
+            throw new IntegrationError('conflict', 'reference_calibration_changed');
+          }
+          const transcription = await this.transcriptions.transcribe(audio, reading, {
+            provider: parsed.provider, bpm_hint: bpmHint, signal, beatGrid, snapshot, decoder: this.audioDecodeProcesses, includeWeightVersions: true,
+          });
+          completed.push('transcription'); stage = 'bundle_validation';
+          const bundle = extractReferenceBundle(reading, transcription, { originalBars, beatGrid, calibration,
+            name: parsed.name, track_confidence_threshold: parsed.track_confidence_threshold });
+          checkAbort();
+          const latest = await this.referenceBundles.calibration(reading.sha256, reading.analyzed_range_seconds);
+          if (requestSignature(calibration) !== requestSignature(latest)) throw new IntegrationError('conflict', 'reference_calibration_changed');
+          return this.sandbox.sanitize(this.referenceBundles.preview(bundle));
+        } catch (error) {
+          checkAbort();
+          const failure = error instanceof IntegrationError ? error.code : 'reference_extraction_failed';
+          return this.sandbox.sanitize({ report_kind: 'reference_bundle_preview', schema_version: 1,
+            status: 'partial_failure', partial_failure: true, saved: false, completed_stages: completed,
+            failed_stage: stage, error_code: failure, human_audition_required: true });
+        }
       }
       const learnStyle = operation === 'learn_audio';
       let transcription: Awaited<ReturnType<TranscriptionRegistry['transcribe']>> | undefined;
@@ -2667,6 +2740,7 @@ export class MusicService {
     try {
       const parsed = parseToolInput(name, input);
       if (name === 'music_batch') rejectBatchAudio(parsed.steps);
+      if (name === 'music_style' && referenceActions.includes(parsed.action)) return await this.handleStyleTool(parsed, signal);
       const currentSession = this.currentSessionId();
       const lifecycle = lifecycleAction(name, parsed.action);
       if (!['create', 'open', 'reopen'].includes(lifecycle ?? '') && parsed.session_id !== undefined &&
@@ -3452,7 +3526,16 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
       'form_delete',
       'learn_form',
       ...audioLearningActions,
+      'save_reference_bundle', 'list_reference_bundles', 'get_reference_bundle', 'invalidate_reference_bundles', 'suggest_reference_packs',
     ]),
+    bundle_id: z.string().optional(),
+    preview_id: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+    calibration: referenceCalibrationSchema.optional(),
+    source_sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+    analyzed_range_seconds: z.object({ start: z.number().nonnegative(), end: z.number().positive() }).strict().optional(),
+    track_confidence_threshold: z.number().min(0).max(1).optional(),
+    provider: z.enum(['auto', 'deterministic_draft', 'basic_pitch_onnx', 'demucs_basic_pitch']).optional(),
+    pack_candidates: z.array(referencePackMetadataSchema).max(128).optional(),
     style_id: z.string().optional(),
     form_id: z.string().optional(),
     name: z.string().optional(),
@@ -3707,7 +3790,8 @@ const requiredActionFields: Record<string, Record<string, string[]>> = {
     apply_transition: ['kind', 'boundary_bar'],
     apply_arranger_stage: ['arranger_id', 'stage', 'expected_revision', 'operation_id'],
   },
-  music_style: { arranger_get: ['arranger_id'], arranger_delete: ['arranger_id'] },
+  music_style: { arranger_get: ['arranger_id'], arranger_delete: ['arranger_id'], get_reference_bundle: ['bundle_id'],
+    save_reference_bundle: ['preview_id'], invalidate_reference_bundles: ['source_sha256', 'analyzed_range_seconds', 'overrides'] },
   music_mix: { update: ['track_id'], apply_style_mix: ['style_id'] },
   music_revise: { transpose: ['semitones'], reharmonize: ['chords'] },
   music_sound: {
@@ -3725,7 +3809,7 @@ const requiredActionFields: Record<string, Record<string, string[]>> = {
   music_analyze: { audio: ['artifact'] },
 };
 
-function parseToolInput(name: string, input: unknown): any {
+export function parseToolInput(name: string, input: unknown): any {
   if (!Object.hasOwn(toolSchemas, name)) throw new IntegrationError('invalid_input', 'unknown_tool');
   const parsed = toolSchemas[name]!.safeParse(input);
   if (!parsed.success) {
@@ -3742,12 +3826,15 @@ function parseToolInput(name: string, input: unknown): any {
       throw new IntegrationError('invalid_input', code, false, 'correct_the_request_fields_and_retry');
     }
   }
+  if (name === 'music_style' && args.action === 'suggest_reference_packs' &&
+    (Boolean(args.bundle_id) === Boolean(args.preview_id))) throw new IntegrationError('invalid_input', 'reference_bundle_or_preview_required');
   const audio = audioOperation(name, args);
   if (audio) {
     const common = ['session_id', 'expected_revision', 'operation_id', 'artifact', 'reference_path', 'expected_sha256',
       'bpm_hint', 'meter_hint', 'start_seconds', 'end_seconds'];
     const specific = audio === 'audio_read' ? ['mode', 'detail_level']
       : audio === 'audio_transcribe' ? ['mode', 'provider', 'output_artifact', 'overwrite', 'list_providers_only']
+        : audio === 'learn_reference_bundle' ? ['action', 'provider', 'name', 'calibration', 'overrides', 'track_confidence_threshold']
         : ['action', audio === 'learn_audio' ? 'style_id' : 'form_id', 'name', 'tags', 'overrides', 'save',
           'save_as', 'overwrite', 'min_confidence', 'allow_low_confidence_save', ...(audio === 'learn_audio' ? ['transcription_assist'] : [])];
     const unsupported = Object.keys(args).find((field) => args[field] !== undefined &&

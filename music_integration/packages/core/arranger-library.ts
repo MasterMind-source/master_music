@@ -1,3 +1,4 @@
+import { assertReferenceAssetWritable, referenceAssets } from './reference-bundle.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -11,8 +12,10 @@ const queues = new Map<string, Promise<void>>();
 
 export class ArrangerLibrary {
   private readonly filePath: string;
+  private readonly workspaceRoot: string;
 
   constructor(workspaceRoot: string) {
+    this.workspaceRoot = workspaceRoot;
     this.filePath = path.join(path.resolve(workspaceRoot), 'arrangers', 'library.json');
   }
 
@@ -47,10 +50,10 @@ export class ArrangerLibrary {
     }
   }
 
-  private async transaction<T>(apply: (arrangers: Map<string, ArrangerPatternSpec>) => T, write = false): Promise<T> {
+  private async transaction<T>(apply: (arrangers: Map<string, ArrangerPatternSpec>) => T | Promise<T>, write = false): Promise<T> {
     const run = (queues.get(this.filePath) ?? Promise.resolve()).then(async () => {
       const arrangers = await this.readLatest();
-      const result = apply(arrangers);
+      const result = await apply(arrangers);
       if (write) {
         await fs.mkdir(path.dirname(this.filePath), { recursive: true });
         const tmp = `${this.filePath}.tmp.${randomUUID()}`;
@@ -73,12 +76,16 @@ export class ArrangerLibrary {
     }
   }
 
-  list() {
-    return this.transaction((arrangers) => [...arrangers.values()]);
+  async list() {
+    const bundles = await referenceAssets(this.workspaceRoot);
+    return this.transaction((arrangers) => {
+      for (const bundle of bundles) arrangers.set(bundle.arranger.arranger_id, bundle.arranger);
+      return [...arrangers.values()];
+    });
   }
 
-  get(id: string) {
-    return this.transaction((arrangers) => arrangers.get(id));
+  async get(id: string) {
+    return (await this.list()).find((spec) => spec.arranger_id === id);
   }
 
   async save(input: ArrangerPatternSpec, overwrite = false) {
@@ -86,7 +93,8 @@ export class ArrangerLibrary {
     if (spec.builtin || this.isBuiltin(spec.arranger_id)) {
       throw new IntegrationError('invalid_input', 'builtin_arranger_protected');
     }
-    return this.transaction((arrangers) => {
+    return this.transaction(async (arrangers) => {
+      await assertReferenceAssetWritable(this.workspaceRoot, 'arranger', spec.arranger_id);
       if (arrangers.has(spec.arranger_id) && !overwrite) throw new IntegrationError('conflict', 'arranger_exists');
       arrangers.set(spec.arranger_id, spec);
       return spec;
@@ -95,7 +103,8 @@ export class ArrangerLibrary {
 
   async delete(id: string) {
     if (this.isBuiltin(id)) throw new IntegrationError('invalid_input', 'builtin_arranger_protected');
-    return this.transaction((arrangers) => {
+    return this.transaction(async (arrangers) => {
+      await assertReferenceAssetWritable(this.workspaceRoot, 'arranger', id);
       if (!arrangers.delete(id)) throw new IntegrationError('invalid_input', 'arranger_not_found');
       return { removed: true, arranger_id: id };
     }, true);
