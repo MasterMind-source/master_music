@@ -42,6 +42,7 @@ export function suggestReferencePacks(hint: SoundPaletteHint, packs: readonly Re
 export function suggestInstallablePacks(hint: SoundPaletteHint, index: OpenSoundIndex, installed: ReadonlySet<string>, tags: readonly string[]) {
   const words = (values: readonly string[]) => values.flatMap((value) => value.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean));
   const context = new Set(words(tags));
+  const phrases = tags.map((tag) => " " + words([tag]).join(" ") + " ");
   return index.packs.filter((pack) => !installed.has(pack.pack_id)).flatMap((pack) => {
     const matches = hint.roles.flatMap((wanted) => {
       const binding = pack.roles[wanted.role];
@@ -54,11 +55,15 @@ export function suggestInstallablePacks(hint: SoundPaletteHint, index: OpenSound
     });
     if (!matches.length) return [];
     return [{ coverage: matches.length, confidence: pack.confidence * matches.reduce((sum, match) => sum + match.confidence, 0),
+      genreAffinity: pack.genres.reduce((score, genre) => {
+        const phrase = " " + words([genre]).join(" ") + " ";
+        return score + (phrases.includes(phrase) ? 2 : Number(phrases.some((tag) => tag.includes(phrase))));
+      }, 0),
       affinity: matches.reduce((sum, match) => sum + match.timbre, 0) + new Set(words(pack.genres).filter((tag) => context.has(tag))).size,
       suggestion: { pack_id: pack.pack_id, name: pack.name, genres: pack.genres,
         total_size_bytes: pack.assets.reduce((sum, asset) => sum + asset.size_bytes, 0),
         licenses: pack.assets.map(({ asset_id, license }) => ({ asset_id, ...license })),
         matched_roles: matches.map(({ role }) => role), install_hint: `/pack install ${pack.pack_id}` } }];
-  }).sort((a, b) => b.coverage - a.coverage || b.confidence - a.confidence || b.affinity - a.affinity ||
+  }).sort((a, b) => b.genreAffinity - a.genreAffinity || b.coverage - a.coverage || b.confidence - a.confidence || b.affinity - a.affinity ||
     a.suggestion.pack_id.localeCompare(b.suggestion.pack_id)).map(({ suggestion }) => suggestion);
 }

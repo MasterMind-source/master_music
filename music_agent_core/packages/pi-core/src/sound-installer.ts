@@ -1,5 +1,7 @@
+import { spawn } from "node:child_process";
+import { constants } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
-import { lstat, mkdtemp, realpath, rm } from "node:fs/promises";
+import { lstat, mkdtemp, open, realpath, rename, rm } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { createOpenSoundIndexSchema, readOpenSoundIndex, type OpenSoundAsset, type OpenSoundPack } from "@master-music/sound-registry";
 import { z } from "zod/v3";
@@ -70,7 +72,7 @@ function manifestFor(root: string, pack: OpenSoundPack) {
     const identity = createHash("sha256").update(JSON.stringify([source, asset.sha256, pack.version])).digest("hex");
     return { ...sound, path: source, license: asset.license.name, tags: ["open-sound-index", identity] };
   });
-  return { pack_id: pack.pack_id, version: pack.version, name: pack.name, tags, roles, sounds };
+  return { pack_id: pack.pack_id, version: pack.version, name: pack.name, tags, roles, sounds, open_sound_index: true };
 }
 
 async function verifyPayload(directory: string, asset: OpenSoundAsset, signal: AbortSignal, output?: string) {
@@ -128,7 +130,15 @@ export class SoundInstaller {
       totalSize: pack.assets.reduce((sum, asset) => sum + asset.size_bytes, 0) };
   }
 
-  async catalog(query: string) {
+  async stylePacks(styleId: string) {
+    const normalize = (value: string) => " " + value.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim() + " ";
+    const style = normalize(styleId);
+    const affinity = (pack: OpenSoundPack) => pack.genres.filter((genre) => style.includes(normalize(genre))).length;
+    return this.catalog("", (packs) => packs.filter((pack) => affinity(pack) > 0)
+      .sort((a, b) => affinity(b) - affinity(a) || b.confidence - a.confidence).slice(0, 2));
+  }
+
+  async catalog(query: string, select: (packs: OpenSoundPack[]) => OpenSoundPack[] = (packs) => packs) {
     const { index } = await loadOpenSoundIndex(this.options.test?.indexPath);
     const words = query.toLowerCase().split(/\s+/u).filter(Boolean);
     const packs = index.packs.filter((pack) => {
@@ -136,7 +146,7 @@ export class SoundInstaller {
       return words.every((word) => searchable.includes(word));
     });
     const out = [];
-    for (const pack of packs) {
+    for (const pack of select(packs)) {
       const manifest = manifestFor(this.root, pack);
       const path = join(this.root, pack.pack_id, manifestFilename);
       let status: InstallState | "uninstalled" = "uninstalled";
@@ -177,27 +187,63 @@ export class SoundInstaller {
     const signal = AbortSignal.any([this.options.signal ?? emptySignal, cancel ?? emptySignal]);
     signal.throwIfAborted();
     await prepareHqPacksRoot(this.root);
+    // The inherited descriptor keeps the advisory lock held after flock exits.
+    const lock = await open(this.root, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const child = spawn("flock", ["-x", "3"], { stdio: ["ignore", "ignore", "ignore", lock.fd], signal });
+        child.once("error", reject);
+        child.once("exit", (code) => code === 0 ? resolve() : reject(new Error("pack_install_lock_failed")));
+      });
+      signal.throwIfAborted();
+      return await this.install(pack, hosts, signal);
+    } finally { await lock.close(); }
+  }
+
+  private async install(pack: OpenSoundPack, hosts: string[], signal: AbortSignal): Promise<InstallResult> {
+    const id = pack.pack_id;
     const destination = join(this.root, id);
     const manifestPath = join(destination, manifestFilename);
     const manifest = manifestFor(this.root, pack);
     const staging = await mkdtemp(join(this.root, ".install-"));
+    let keepBackup = false;
     try {
-      if (await exists(destination)) {
-        try {
-          await checkedDirectory(destination);
-          await this.verifyManifest(manifestPath, manifest, signal);
-        } catch {
-          signal.throwIfAborted();
-          return { status: "recovery_needed", pack_id: id, reason: "local_pack_manifest_conflict" };
+      const backup = join(staging, "previous-manifest");
+      const existingDirectory = await exists(destination);
+      let replacesManifest = false;
+      let writeManifest = true;
+      if (existingDirectory) {
+        await checkedDirectory(destination);
+        if (await exists(manifestPath)) {
+          try {
+            await this.verifyManifest(manifestPath, manifest, signal);
+            writeManifest = false;
+          } catch (error) {
+            if (!["local_pack_manifest_conflict", "asset_size_mismatch"].includes((error as Error).message)) throw error;
+            const previous = await checkedFile(manifestPath);
+            try {
+              if ((await previous.stat()).size > 16 * 1024 * 1024) throw new Error("local_pack_manifest_conflict");
+              await writeCheckedBytes(backup, await previous.readFile(), signal);
+              replacesManifest = true;
+            } finally { await previous.close(); }
+          }
         }
       }
       const blobsRoot = join(this.root, "registry_blobs");
+      if (await exists(blobsRoot)) await checkedDirectory(blobsRoot);
       const pending = [];
       for (const asset of pack.assets) {
         const blob = join(blobsRoot, asset.sha256);
         if (await exists(blob)) {
-          await verifyPayload(blob, asset, signal);
-          continue;
+          try {
+            await verifyPayload(blob, asset, signal);
+            continue;
+          } catch (error) {
+            signal.throwIfAborted();
+            if (!missing(error) &&
+                !["asset_sha256_mismatch", "asset_size_mismatch", "archive_cache_mismatch"].includes((error as Error).message)) throw error;
+            await rename(blob, join(staging, "corrupt-" + asset.sha256));
+          }
         }
         const stage = join(staging, "asset-" + asset.asset_id);
         await makeDirectory(stage);
@@ -226,12 +272,26 @@ export class SoundInstaller {
         await entry.close();
       }
       signal.throwIfAborted();
-      await publishDirectory(packStage, destination);
-      try { await this.verifyManifest(manifestPath, manifest, emptySignal); }
-      catch { return { status: "recovery_needed", pack_id: id, reason: "local_pack_manifest_conflict" }; }
+      if (writeManifest) {
+        if (existingDirectory) await rename(join(packStage, manifestFilename), manifestPath);
+        else await publishDirectory(packStage, destination);
+      }
+      const result = await this.register(manifestPath, manifest, signal);
+      if (result.status === "recovery_needed" && replacesManifest) {
+        try { await rename(backup, manifestPath); }
+        catch {
+          keepBackup = true;
+          return { ...result, reason: "manifest_rollback_failed; previous manifest retained" };
+        }
+      }
+      return result;
     } finally {
-      await rm(staging, { recursive: true, force: true });
+      if (!keepBackup) await rm(staging, { recursive: true, force: true });
     }
+  }
+
+  private async register(manifestPath: string, manifest: ReturnType<typeof manifestFor>, signal: AbortSignal): Promise<InstallResult> {
+    const id = manifest.pack_id;
     if (!this.options.registration || signal.aborted) return { status: "local_ready", pack_id: id };
     try {
       const result = await this.options.registration.call({ action: "pack_import", path: manifestPath, allow_external_paths: true });

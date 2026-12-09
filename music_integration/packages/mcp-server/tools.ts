@@ -1786,6 +1786,12 @@ export class MusicService {
     const { blueprint, arrangement_spec: spec } = compiled;
     const { pack_id: packId, role_sound_overrides: overrides } = recipe.instrument_layer;
     const pack = packId ? (await this.adapter.call('sound_pack_get', { pack_id: packId })).pack : undefined;
+    if (pack) {
+      const missing_roles = [...new Set(targets.map(role))].filter((name) =>
+        !pack.roles?.[name] && !overrides?.[name as keyof typeof overrides]);
+      if (missing_roles.length) throw new IntegrationError('invalid_input', 'pack_role_missing', false,
+        'supply_role_sound_overrides_or_choose_another_pack', { missing_roles });
+    }
     const hasOverrides = Object.keys(overrides ?? {}).some((item) => REARRANGE_ROLES.has(item));
     const hasBoundHarmony = targets.some((track) => role(track) === 'harmony' && track.sound_binding);
     const catalog = pack || hasOverrides || hasBoundHarmony ? (await this.adapter.call('sound_catalog')).resources as Array<{
@@ -1796,7 +1802,6 @@ export class MusicService {
       const trackRole = role(track) as keyof NonNullable<StyleRecipe['instrument_layer']['role_sound_overrides']>;
       const override = overrides?.[trackRole];
       const entry = pack?.roles?.[trackRole];
-      if (pack && !entry && !override) throw new IntegrationError('invalid_input', 'pack_role_missing');
       let binding: Pick<SoundBinding, 'sound_id' | 'preset_id' | 'midi_channel'> | undefined;
       const channel = track.sound_binding?.midi_channel ?? (trackRole === 'drums' ? 9 : 0);
       if (override) {
@@ -1953,7 +1958,9 @@ export class MusicService {
         for (const pack of registered) metadata.set(pack.pack_id, pack);
         const registry = await loadOpenSoundIndex().catch(() => undefined);
         const installable = registry && suggestInstallablePacks(bundle.manifest.sound_palette_hint, registry.index,
-          new Set([...metadata.keys()] as string[]), [bundle.style.name, ...bundle.style.tags]);
+          new Set(registered.filter((pack) => Object.keys(pack.roles).length > 0 &&
+            Object.values(pack.roles).every((binding) => binding.available)).map((pack) => pack.pack_id)),
+          [bundle.style.name, ...bundle.style.tags]);
         return this.sandbox.sanitize({ report_kind: 'reference_pack_suggestions', bundle_id: bundle.manifest.bundle_id,
           suggestions: suggestReferencePacks(bundle.manifest.sound_palette_hint, [...metadata.values()] as ReferencePackMetadata[]),
           ...(installable?.length ? { installable_suggestions: installable } : {}) });

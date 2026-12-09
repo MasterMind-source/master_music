@@ -39,7 +39,7 @@ test('strict shared schema rejects unsafe metadata and dangling references', asy
   }
 });
 
-test('installable recommendations prioritize coverage, confidence and then genre/timbre affinity', async () => {
+test('installable recommendations prioritize matching genres, then coverage and confidence', async () => {
   const { index } = await loadOpenSoundIndex();
   const rock = 'oss_rock_band_pack';
   const piano = 'oss_pop_piano_pack';
@@ -61,6 +61,11 @@ test('installable recommendations prioritize coverage, confidence and then genre
   assert.equal(rank(fullBandRoles, ['classical guitar', 'flamenco', 'acoustic'])[0], 'oss_acoustic_classical_guitar_pack');
   assert.equal(rank(fullBandRoles, ['ambient', 'dream pop', 'fantasy bells'])[0], 'oss_ambient_dreampop_pack');
   assert.equal(rank(fullBandRoles, ['xiao', 'yangqin', 'qudi'])[0], 'oss_guofeng_acoustic_solo_pack');
+  const scored = suggestInstallablePacks(hint, index, new Set(), ['pop ballad']);
+  assert.equal(scored[0].pack_id, piano);
+  assert.equal(rank(fullBandRoles, ['classical guitar'])[0], 'oss_acoustic_classical_guitar_pack');
+  assert.ok(scored.find((pack) => pack.pack_id === rock)!.matched_roles.length > scored[0].matched_roles.length);
+  assert.equal(index.packs.find((pack) => pack.pack_id === rock)?.roles.strings?.preset_id, 'sf2.b0.p18');
   assert.ok(!rank(hint.roles, [], [rock]).includes(rock));
   assert.deepEqual(suggestInstallablePacks({ ...hint, preferred_formats: ['sfz'] }, index, new Set(), []), []);
 });
@@ -74,9 +79,14 @@ test('MCP preserves the ten tools and old recommendations while adding offline i
   t.mock.method(service.referenceBundles, 'getPreview', async () => ({
     manifest: { validity: 'valid', bundle_id: 'test-preview', sound_palette_hint: hint }, style: { name: 'Pop', tags: ['piano'] },
   }));
+  const curated = { ...pack, pack_id: 'oss_rock_band_pack' };
+  let registered = false;
+  let available = false;
   t.mock.method(service.adapter, 'call', async (name: string) => {
-    if (name === 'sound_pack_list') return { packs: [] };
-    if (name === 'sound_catalog') return { resources: [] };
+    if (name === 'sound_pack_list') return { packs: registered ? [curated] : [] };
+    if (name === 'sound_catalog') return { resources: available ? [{
+      sound_id: 'test.piano', format: 'sf2', availability: 'available', presets: [{ preset_id: 'sf2.b0.p0' }],
+    }] : [] };
     throw new Error('unexpected adapter call ' + name);
   });
   const invoke = (pack_candidates: unknown[]) => service.invoke('music_style', {
@@ -89,7 +99,11 @@ test('MCP preserves the ten tools and old recommendations while adding offline i
   assert.ok(result.installable_suggestions.some((p: any) => p.install_hint === '/pack install oss_rock_band_pack'));
   assert.ok(result.installable_suggestions.some((p: any) => p.install_hint === '/pack install oss_chinese_folk_pack'));
   assert.ok(result.installable_suggestions.some((p: any) => p.install_hint === '/pack install oss_ambient_dreampop_pack'));
-  const excluded = await invoke([{ ...pack, pack_id: 'oss_rock_band_pack' }]);
+  assert.equal((await invoke([curated])).installable_suggestions.length, 10);
+  registered = true;
+  assert.equal((await invoke([curated])).installable_suggestions.length, 10);
+  available = true;
+  const excluded = await invoke([curated]);
   assert.equal(excluded.installable_suggestions.length, 9);
   assert.ok(!excluded.installable_suggestions.some((p: any) => p.pack_id === 'oss_rock_band_pack'));
   assert.deepEqual(await readdir(root), []);

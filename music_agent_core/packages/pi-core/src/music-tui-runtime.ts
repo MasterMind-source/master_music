@@ -250,6 +250,7 @@ export async function createPiMusicInteractiveSession(options: PiMusicInteractiv
     }, (request) => options.capabilityPort!.invoke(request));
     if (result.status !== "succeeded") {
       const body = capabilityResultBody(result);
+      if (name === "music_arrange" && input.action === "rearrange_with_style" && result.error_code === "pack_role_missing") return result;
       if (body.partial_failure && body.report_kind === "reference_bundle_preview") {
         throw new Error(`参考提取在 ${body.failed_stage ?? "unknown"} 阶段失败：${body.error_code ?? result.status}；未保存任何资产`);
       }

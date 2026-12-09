@@ -6,7 +6,7 @@
   "packs": [
     {
       "pack_id": "oss_rock_band_pack",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "name": "GeneralUser GS Rock Band",
       "genres": [
         "rock",
@@ -75,6 +75,15 @@
           "timbre_tags": [
             "picked bass",
             "electric bass"
+          ]
+        },
+        "strings": {
+          "sound_id": "oss.rock.sf2",
+          "preset_id": "sf2.b0.p18",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "rock organ",
+            "sustained pad"
           ]
         }
       }

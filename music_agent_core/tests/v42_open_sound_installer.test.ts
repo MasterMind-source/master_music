@@ -187,8 +187,10 @@ test("shared cache survives concurrent publication and is verified on every reus
   await install(noNetwork);
   assert.equal((await lstat(blob)).ino, first.ino);
   await writeFile(blob, Buffer.alloc(bytes.length));
-  await assert.rejects(install(noNetwork), /asset_sha256_mismatch/);
   assert.equal((await noNetwork.catalog("test"))[0].status, "recovery_needed");
+  await assert.rejects(install(noNetwork), /cache hit downloaded again/);
+  assert.equal((await install(a)).status, "local_ready");
+  assert.deepEqual(await readFile(blob), bytes);
   assert.deepEqual((await readdir(f.root)).sort(), ["registry_blobs", "second", "test_pack"]);
 });
 
@@ -301,8 +303,9 @@ test("ZIP extraction rejects unsafe entries and checks the extracted cache again
     assert.equal((await install(installer, entry.pack_id)).status, "local_ready");
     const cached = join(f.root, "registry_blobs", hash(payload), "files", keys.path);
     await writeFile(cached, Buffer.alloc(keys.body.length));
-    await assert.rejects(install(installer, entry.pack_id), /archive_cache_mismatch/);
-    assert.equal(requests, 1);
+    assert.equal((await install(installer, entry.pack_id)).status, "local_ready");
+    assert.deepEqual(await readFile(cached), keys.body);
+    assert.equal(requests, 2);
   });
 });
 
@@ -335,6 +338,85 @@ test("uncertain registration and timeout reconcile bindings, presets and verifie
   mismatch = true;
   assert.equal((await install(installer)).status, "recovery_needed");
   assert.equal(existsSync(join(f.root, "registry_blobs", hash(bytes), "payload.sf2")), true);
+});
+
+test("manifest upgrade rolls back failed registration and retries with verified cached assets", async (t) => {
+  const original = pack();
+  const f = await fixture(t, index(original));
+  let requests = 0;
+  let fail = false;
+  let registeredVersion = "";
+  const installer = new SoundInstaller({ root: f.root, test: { indexPath: f.indexPath,
+    transport: transport(async () => { requests++; return { status: 200, body: stream(bytes) }; }) },
+    registration: { mode: "mcp", engine: "lite", call: async ({ action, path }) => {
+      assert.equal(action, "pack_import");
+      const manifest = JSON.parse(await readFile(String(path), "utf8"));
+      if (fail) return { status: "failed", error_code: "invalid_pack_preset" };
+      registeredVersion = manifest.version;
+      return { status: "succeeded" };
+    } },
+  });
+  assert.equal((await install(installer)).status, "registered");
+  const manifestPath = join(f.root, original.pack_id, "sound_pack.json");
+  const previous = await readFile(manifestPath);
+  await writeFile(f.indexPath, JSON.stringify(index({ ...original, version: "1.0.1" })));
+  fail = true;
+  assert.equal((await install(installer)).status, "recovery_needed");
+  assert.deepEqual(await readFile(manifestPath), previous);
+  assert.equal(registeredVersion, "1.0.0");
+  fail = false;
+  assert.equal((await install(installer)).status, "registered");
+  assert.equal(JSON.parse(await readFile(manifestPath, "utf8")).version, "1.0.1");
+  assert.equal(registeredVersion, "1.0.1");
+  assert.equal(requests, 1);
+});
+
+test("restyle forwards overrides, guides partial-pack repair and recommends genre packs", async (t) => {
+  const entry = { ...pack(), genres: ["rock"] };
+  const f = await fixture(t, index(entry));
+  const installer = new SoundInstaller({ root: f.root, test: { indexPath: f.indexPath } });
+  const calls: any[] = [];
+  let missing = false;
+  const commands = new WorkbenchCommands({ taskId: "v42-restyle", engineKind: "lite",
+    memory: new MusicInvariantsMemory(), packInstaller: installer, invoke: async (_, operation_id, input) => {
+      calls.push(input);
+      return missing
+        ? { operation_id, operationId: operation_id, status: "failed", summary: "pack_role_missing", error_code: "pack_role_missing",
+          result: { details: { missing_roles: ["strings"] } } }
+        : { operation_id, operationId: operation_id, status: "succeeded", summary: "success", result: { checkpoint_id: "test-checkpoint" } };
+    } });
+  const input = { skeleton_confirmed: true, source_skeleton: { fixture: true } };
+  const notices: string[] = [];
+  const restyle = (extra: Record<string, unknown> = {}) => commands.run("restyle",
+    "band_rock " + JSON.stringify({ ...input, ...extra }), (message) => notices.push(message));
+  const role_sound_overrides = { strings: { sound_id: "test.strings", preset_id: "sf2.b0.p18" } };
+  await restyle({ pack_id: entry.pack_id, role_sound_overrides });
+  assert.deepEqual(calls[0].style_recipe.instrument_layer, { pack_id: entry.pack_id, role_sound_overrides });
+  missing = true;
+  await restyle({ pack_id: entry.pack_id });
+  assert.match(notices.at(-1)!, /pack_role_missing.*test_pack.*strings.*role_sound_overrides/u);
+  missing = false;
+  await restyle();
+  assert.match(notices.at(-1)!, /band_rock.*\/pack install test_pack/u);
+});
+
+test("imitate reports repair for a broken local pack and keeps the install hint", async (t) => {
+  const f = await fixture(t);
+  const installer = new SoundInstaller({ root: f.root, test: { indexPath: f.indexPath, transport: transport() } });
+  await install(installer);
+  await writeFile(join(f.root, "test_pack", "sound_pack.json"), "broken");
+  const commands = new WorkbenchCommands({ taskId: "v42-imitate", engineKind: "lite", packsRoot: f.root,
+    memory: new MusicInvariantsMemory(), invoke: async (_, operation_id, input) => {
+      assert.equal(input.action, "suggest_reference_packs");
+      assert.deepEqual(input.pack_candidates, []);
+      return { operation_id, operationId: operation_id, status: "succeeded", summary: "success", result: { installable_suggestions: [{
+        pack_id: "test_pack", name: "Fixture", total_size_bytes: bytes.length, matched_roles: ["lead"], install_hint: "/pack install test_pack",
+      }] } };
+    }, initialState: { schema_version: 1, task_id: "v42-imitate", engine_kind: "lite", updated_at: new Date().toISOString(), reference_preview_id: "preview" } });
+  const notices: string[] = [];
+  await commands.run("imitate", "matches", (message) => notices.push(message));
+  assert.match(notices.at(-1)!, /未注册或不可用[^\n]*\n\/pack install test_pack/u);
+  assert.equal((await install(installer)).status, "local_ready");
 });
 
 function sampleWav() {
@@ -392,15 +474,35 @@ test("cold-start Lite authorizes a fresh pack root and renders installed SF2, Wa
   const before = memory.snapshot();
   const installer = new SoundInstaller({ root: f.root, test: { indexPath: f.indexPath,
     transport: transport(async (url) => { downloaded++; return { status: 200,
-      body: url.pathname.endsWith(".sf2") ? createReadStream(sf2Path) : stream(payload) }; }) },
+      body: url.pathname.endsWith("/upgrade.sf2") ? createReadStream("/usr/share/soundfonts/FluidR3_GM.sf2") :
+        url.pathname.endsWith(".sf2") ? createReadStream(sf2Path) : stream(payload) }; }) },
     registration: { mode: "mcp", engine: "lite", call: (input) => invoke("sound", input) },
   });
+  const rock = sf2Packs.find((entry) => entry.pack_id === "oss_rock_band_pack");
+  if (rock) {
+    const oldRock = structuredClone(rock);
+    oldRock.version = "1.0.0";
+    delete oldRock.roles.strings;
+    const otherPacks = [...sf2Packs.filter((entry) => entry !== rock), archive];
+    const allowed_hosts = [...curated.allowed_hosts, host];
+    await writeFile(f.indexPath, JSON.stringify({ ...index(oldRock, ...otherPacks), allowed_hosts }));
+    assert.equal((await install(installer, rock.pack_id)).status, "registered");
+    const manifestPath = join(f.root, rock.pack_id, "sound_pack.json");
+    const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+    delete manifest.open_sound_index;
+    await writeFile(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+    await writeFile(f.indexPath, JSON.stringify({ ...index(rock, ...otherPacks), allowed_hosts }));
+  }
   for (const entry of [...sf2Packs, archive]) {
     assert.equal((await install(installer, entry.pack_id)).status, "registered", entry.pack_id);
     assert.equal((await install(installer, entry.pack_id)).status, "registered", "idempotent " + entry.pack_id);
   }
   assert.equal(downloaded, 2);
   assert.ok((await installer.catalog("")).every(({ status }) => status === "registered"));
+  if (rock) {
+    const updated = await call("sound", { action: "pack_get", pack_id: rock.pack_id });
+    assert.equal(updated.pack.roles.strings.preset_id, "sf2.b0.p18");
+  }
   assert.deepEqual(memory.snapshot(), before);
   assert.equal(existsSync(join(f.root, "assets")), false);
   if (haveCurated) {
@@ -428,4 +530,53 @@ test("cold-start Lite authorizes a fresh pack root and renders installed SF2, Wa
       assert.equal(rendered.clipped_samples, 0, artifact);
     }
   }
+  if (rock) {
+    await call("project", { action: "close" });
+    await call("project", { action: "create", name: "Open Sound Index restyle" });
+    await call("arrange", { action: "setup_from_blueprint", style_id: "pop_ballad", total_bars: 8,
+      roles: ["lead", "drums", "bass", "harmony", "strings"] });
+    const commands = new WorkbenchCommands({ taskId: "v42-live-restyle", engineKind: "lite",
+      memory: new MusicInvariantsMemory(), packInstaller: installer,
+      invoke: (_tool, _operationId, input) => invoke("arrange", input) });
+    const skeleton_confirmed = true;
+    const source_skeleton = { key: "C", sections: [{ section_id: "verse", start_bar: 0, end_bar: 8, chords: ["C", "F", "G", "C", "C", "F", "G", "C"] }] };
+    const notices: string[] = [];
+    const restyle = (extra: Record<string, unknown>) => commands.run("restyle",
+      "band_rock " + JSON.stringify({ skeleton_confirmed, source_skeleton, ...extra }), (message) => notices.push(message));
+    await restyle({ pack_id: "oss_pop_piano_pack" });
+    assert.match(notices.at(-1)!, /pack_role_missing.*strings.*role_sound_overrides/u);
+    const role_sound_overrides = Object.fromEntries(["drums", "bass", "strings"].map((role) => {
+      const { sound_id, preset_id } = rock.roles[role as "drums" | "bass" | "strings"]!;
+      return [role, { sound_id, preset_id }];
+    }));
+    await restyle({ pack_id: "oss_pop_piano_pack", role_sound_overrides });
+    assert.match(notices.at(-1)!, /原位重编曲完成/u);
+    await restyle({ pack_id: rock.pack_id });
+    assert.match(notices.at(-1)!, /原位重编曲完成/u);
+    await restyle({});
+    assert.match(notices.at(-1)!, /pack_id=oss_rock_band_pack/u);
+  }
+  // Exercise re-registration in the real engine with both changed roles and asset bytes.
+  const upgrade = structuredClone(sf2Packs[0]);
+  upgrade.version = "99.0.0";
+  const upgradedBytes = await readFile("/usr/share/soundfonts/FluidR3_GM.sf2");
+  upgrade.assets = [{ ...asset(upgradedBytes, "upgrade.sf2"), asset_id: upgrade.assets[0].asset_id }];
+  const sound = upgrade.sounds[0];
+  upgrade.sounds = [{ ...sound, path: "upgrade.sf2" }];
+  upgrade.roles = { lead: { sound_id: sound.sound_id, preset_id: "sf2.b0.p0", midi_channel: 0, timbre_tags: ["piano"] } };
+  const writeUpgrade = (entry: OpenSoundPack) => writeFile(f.indexPath, JSON.stringify({
+    ...index(entry, ...sf2Packs.slice(1), archive), allowed_hosts: [...curated.allowed_hosts, host],
+  }));
+  const previous = await call("sound", { action: "pack_get", pack_id: upgrade.pack_id });
+  const invalid = structuredClone(upgrade);
+  invalid.roles.lead!.preset_id = "sf2.b126.p127";
+  await writeUpgrade(invalid);
+  assert.equal((await install(installer, upgrade.pack_id)).status, "recovery_needed");
+  assert.deepEqual((await call("sound", { action: "pack_get", pack_id: upgrade.pack_id })).pack, previous.pack);
+  await writeUpgrade(upgrade);
+  assert.equal((await install(installer, upgrade.pack_id)).status, "registered");
+  assert.equal((await installer.catalog(upgrade.pack_id))[0].status, "registered");
+  const updated = await call("sound", { action: "pack_get", pack_id: upgrade.pack_id });
+  assert.equal(updated.pack.version, upgrade.version);
+  assert.deepEqual(Object.keys(updated.pack.roles), ["lead"]);
 });

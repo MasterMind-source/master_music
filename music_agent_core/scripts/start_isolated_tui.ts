@@ -120,7 +120,9 @@ async function main(): Promise<void> {
       if (!mcpPort) throw new Error("请以 --mode mcp 启动以使用工程工具");
       const result = await executeMusicTool(tool, input, { operation: operationFor(tool), operation_id, input },
         (request) => mcpPort!.invoke(request, stopping.signal));
-      if (result.status !== "succeeded") throw new Error(result.error_code ?? result.summary);
+      const missingRestyleRole = tool === "music_arrange" && input.action === "rearrange_with_style" &&
+        result.error_code === "pack_role_missing";
+      if (result.status !== "succeeded" && !missingRestyleRole) throw new Error(result.error_code ?? result.summary);
       return result;
     };
     const packSessionId = randomUUID();

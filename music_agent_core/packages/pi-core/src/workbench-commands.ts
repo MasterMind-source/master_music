@@ -1,7 +1,8 @@
 import type { SoundInstaller } from "./sound-installer.ts";
 import { projectIndependentOperation } from "../../integration-port/src/audio-operation.ts";
 import { randomUUID } from "node:crypto";
-import { extname } from "node:path";
+import { lstat } from "node:fs/promises";
+import { extname, join } from "node:path";
 import type { CapabilityPort, CapabilityResponse } from "../../integration-port/src/index.ts";
 import type { MusicInvariantsMemory } from "../../music-domain/src/music-memory.ts";
 import { isWorkspaceRelativePath, resolveSafeWorkspaceWav, type LocalAudioPlayer } from "../../runtime-core/src/local-player.ts";
@@ -568,16 +569,23 @@ export class WorkbenchCommands {
     const preview_id = this.state.reference_preview_id;
     const bundle_id = this.state.reference_bundle_id;
     if (!preview_id && !bundle_id) throw new Error("请先 /imitate last 预览参考曲");
+    const local = await this.localPacks();
     const body = await this.referenceCall({ action: "suggest_reference_packs", ...(preview_id ? { preview_id } : { bundle_id }),
-      pack_candidates: referencePackCandidates(await this.localPacks()) });
+      pack_candidates: referencePackCandidates(local) });
     this.referenceSuggestions = Array.isArray(body.suggestions) ? body.suggestions : [];
     notify("Sound Pack 角色配对（建议，套用时由引擎验证）\n" + (this.referenceSuggestions.map((item) =>
       item.pack_id + " · " + item.score + "\n" + item.matches.map((match) => match.role + ": " + match.reasons.join(", ")).join("\n")
     ).join("\n") || "暂无候选音源包"));
     if (Array.isArray(body.installable_suggestions) && body.installable_suggestions.length) {
-      const installable: Array<{ name: string; total_size_bytes: number; matched_roles: string[]; install_hint: string }> = body.installable_suggestions;
-      notify("可安装的精选音色包\n" + installable.map((item) =>
-        item.name + " · " + item.total_size_bytes + " bytes · " + item.matched_roles.join(", ") + "\n" + item.install_hint).join("\n"));
+      const installable: Array<{ pack_id?: string; name: string; total_size_bytes: number; matched_roles: string[]; install_hint: string }> = body.installable_suggestions;
+      const root = this.options.packsRoot ?? this.options.packInstaller?.root;
+      const hints = await Promise.all(installable.map(async (item) => {
+        const localDirectory = root && typeof item.pack_id === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/u.test(item.pack_id) &&
+          await lstat(join(root, item.pack_id)).then(() => true, () => false);
+        const repair = localDirectory ? "本地包未注册或不可用，可重新安装以修复并注册。\n" : "";
+        return item.name + " · " + item.total_size_bytes + " bytes · " + item.matched_roles.join(", ") + "\n" + repair + item.install_hint;
+      }));
+      notify("可安装的精选音色包\n" + hints.join("\n"));
     }
   }
 
@@ -746,7 +754,10 @@ export class WorkbenchCommands {
             form_layer: { form_id: input.form_id ?? "compact_6part" },
             harmony_layer: { style_id: styleId, reharmonize_mode: input.reharmonize_mode ?? "keep" },
             arrangement_layers: { drums_groove: source, bass: source, harmony_comping: source, strings_pad: source, lead_phrasing: "inherit" },
-            instrument_layer: input.pack_id === undefined ? {} : { pack_id: input.pack_id },
+            instrument_layer: {
+              ...(input.pack_id === undefined ? {} : { pack_id: input.pack_id }),
+              ...(input.role_sound_overrides === undefined ? {} : { role_sound_overrides: input.role_sound_overrides }),
+            },
             mix_layer: { preset: input.mix_preset ?? mix },
           };
         }
@@ -756,10 +767,22 @@ export class WorkbenchCommands {
           skeleton_confirmed: true, ...(input.allow_lead_swing === true ? { allow_lead_swing: true } : {}),
           expected_revision: this.options.memory.snapshot().revision,
         });
-        if (result.status !== "succeeded") throw new Error(result.error_code ?? result.summary);
+        if (result.status !== "succeeded") {
+          if (match && result.error_code === "pack_role_missing") {
+            const missing = (result.result as { details?: { missing_roles?: string[] } } | undefined)?.details?.missing_roles;
+            throw new Error("pack_role_missing · 音色包 " + input.pack_id + " 缺少目标角色" +
+              (missing?.length ? " " + missing.join(", ") : "") + "。请通过 role_sound_overrides 补齐，或选择其他 pack_id。");
+          }
+          throw new Error(result.error_code ?? result.summary);
+        }
         const body = result.result as { checkpoint_id?: string; lead_swing_adapted?: boolean };
+        const packs = match && input.pack_id === undefined && this.options.packInstaller
+          ? await this.options.packInstaller.stylePacks(match[1]).catch(() => []) : [];
+        const suggestions = packs.map(({ pack, status }) => status === "registered"
+          ? "pack_id=" + pack.pack_id : "/pack install " + pack.pack_id);
         notify("原位重编曲完成。" + (body.lead_swing_adapted ? "已调整主旋律 swing。" : "") +
-          " 回滚命令 /checkpoint restore " + body.checkpoint_id + (body.lead_swing_adapted ? "" : " --rearrangement"));
+          " 回滚命令 /checkpoint restore " + body.checkpoint_id + (body.lead_swing_adapted ? "" : " --rearrangement") +
+          (suggestions.length ? "\n" + match![1] + " 音色包建议 · " + suggestions.join(" · ") : ""));
       }
       if (command === "play") await this.play(args, notify);
       if (command === "stop") {

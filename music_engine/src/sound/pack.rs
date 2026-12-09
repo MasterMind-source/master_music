@@ -412,33 +412,91 @@ impl Catalog {
         if let Some(id) = q.get("pack_id") {
             pack["pack_id"] = id.clone();
         }
+        // Installer manifests opt in to replacing their own registry entries. Both the old
+        // and new resources must be managed blobs under the same installer root.
+        let managed_root =
+            if pack["open_sound_index"] == true && allow && q.get("pack_id").is_none() {
+                pack_manifest.as_ref().and_then(|_| {
+                    let folder = path.parent()?;
+                    (path.file_name()?.to_str()? == "sound_pack.json"
+                        && folder.file_name()?.to_str()? == pack["pack_id"].as_str()?)
+                    .then(|| folder.parent().unwrap_or(folder).join("registry_blobs"))
+                })
+            } else {
+                None
+            };
+        let managed = |resource: &Value| {
+            managed_root.as_ref().is_some_and(|root| {
+                resource["builtin"] != true
+                    && resource["tags"]
+                        .as_array()
+                        .is_some_and(|tags| tags.iter().any(|tag| tag == "open-sound-index"))
+                    && resource["internal_path"]
+                        .as_str()
+                        .is_some_and(|path| Path::new(path).starts_with(root))
+            })
+        };
+        let id = string(&pack, "pack_id")?;
         for _ in 0..16 {
             let snapshot = self.snapshot()?;
             let mut next = snapshot.clone();
             next.inspect_resources();
+            let previous = next.packs.iter().position(|old| old["pack_id"] == id);
+            let replacing = if let Some(i) = previous {
+                managed_root.is_some()
+                    && !resources.is_empty()
+                    && resources.iter().all(managed)
+                    && !references(&next.packs[i]).is_empty()
+                    && references(&next.packs[i])
+                        .into_iter()
+                        .all(|id| next.find(id).is_ok_and(managed))
+            } else {
+                false
+            };
             let mut created = vec![];
+            let mut updated = false;
             for mut r in resources.iter().cloned() {
                 r.as_object_mut()
                     .unwrap()
                     .remove("internal_pending_dependencies");
-                let id = r["sound_id"].as_str().unwrap().to_owned();
-                if let Some(old) = next.resources.iter().find(|old| old["sound_id"] == id) {
-                    if old["format"] != r["format"]
-                        || old["internal_path"] != r["internal_path"]
-                        || (SamplerFormat::of(&r).is_some()
-                            && old["internal_dependencies"] != r["internal_dependencies"])
+                let sound_id = r["sound_id"].as_str().unwrap().to_owned();
+                if let Some(i) = next
+                    .resources
+                    .iter()
+                    .position(|old| old["sound_id"] == sound_id)
+                {
+                    let old = &next.resources[i];
+                    let same_source = old["format"] == r["format"]
+                        && old["internal_path"] == r["internal_path"]
+                        && (SamplerFormat::of(&r).is_none()
+                            || old["internal_dependencies"] == r["internal_dependencies"]);
+                    if replacing
+                        && managed(old)
+                        && managed(&r)
+                        && old != &r
+                        && !next.packs.iter().enumerate().any(|(index, other)| {
+                            Some(index) != previous
+                                && references(other).contains(&sound_id.as_str())
+                        })
                     {
+                        next.resources[i] = r;
+                        updated = true;
+                    } else if !same_source || (replacing && old["tags"] != r["tags"]) {
                         return err("sound_exists");
                     }
                 } else {
                     next.resources.push(r);
-                    created.push(id);
+                    created.push(sound_id);
                 }
             }
             let p = next.validate_pack(&pack)?;
-            let id = p["pack_id"].as_str().unwrap();
-            if next.packs.iter().any(|old| old["pack_id"] == id) {
+            if previous.is_some() && !replacing {
                 return err("pack_exists");
+            }
+            if let Some(i) = previous {
+                if next.packs[i] == p && !updated && created.is_empty() {
+                    return err("pack_exists");
+                }
             }
             let result = json!({"pack":p,"created_sound_ids":created,"candidates":candidates,"unmapped":diagnostics,"scanned":scanned,"truncated":scanned>=2000,"max_depth":6,"max_entries":2000,"requires_role_confirmation":scan_mode});
             let (unchanged, _guards) = snapshot.unchanged()?;
@@ -452,7 +510,7 @@ impl Catalog {
                 Self::recheck_resource(r, &r["internal_pending_dependencies"])?;
             }
             next.recheck_pack_dependencies(&p)?;
-            if !created.is_empty() {
+            if updated || !created.is_empty() {
                 if let Err(cause) = next.write_registry() {
                     return if state::uncertain(&cause) {
                         Err(import_uncertain(&p, &created, &cause, "registry", None))
@@ -461,8 +519,28 @@ impl Catalog {
                     };
                 }
             }
-            next.packs.push(p.clone());
-            self.finish_import(next, &p, &created)?;
+            if let Some(i) = previous {
+                next.packs[i] = p.clone();
+                if let Err(cause) = next.write_packs() {
+                    if state::uncertain(&cause) {
+                        return Err(import_uncertain(&p, &created, &cause, "packs", None));
+                    }
+                    if (updated || !created.is_empty()) && snapshot.write_registry().is_err() {
+                        return Err(import_uncertain(
+                            &p,
+                            &created,
+                            &cause,
+                            "registry_rollback",
+                            None,
+                        ));
+                    }
+                    return Err(cause);
+                }
+                *self = next;
+            } else {
+                next.packs.push(p.clone());
+                self.finish_import(next, &p, &created)?;
+            }
             return Ok(result);
         }
         err("ENGINE_BUSY")
