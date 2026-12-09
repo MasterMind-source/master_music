@@ -284,6 +284,7 @@ const REARRANGE_ROLE_BANDS = {
   acoustic: { drums: [-14, -9], bass: [-8, -5], harmony: [-5.5, -2.5], strings: [-10, -7] },
   orchestral: { drums: [-10, -6], bass: [-7, -4], harmony: [-7, -4], strings: [-6.5, -3.5] },
   electronic: { drums: [-1.5, 0.5], bass: [-3, -1], harmony: [-6.5, -4], strings: [-11, -8] },
+  mandopop: { drums: [-7.5, -4.5], bass: [-6, -3.5], harmony: [-4.5, -2], strings: [-7.5, -4.5] },
   jazz: { drums: [-8, -4.5], bass: [-5.5, -3], harmony: [-7, -4.5], strings: [-12, -9] },
 } as const;
 
@@ -292,6 +293,7 @@ export function resolveRearrangeRoleBands(style: Pick<StyleProfile, 'style_id' |
   // The jazz mixes explicitly select a jazz balance. Wide reverb also serves acoustic
   // styles, so a known style keeps its own balance with wide_cinematic or v32_glued.
   if (mix === 'live_jazz' || mix === 'dry_lofi') return REARRANGE_ROLE_BANDS.jazz;
+  if (id === 'mandopop_ballad' || tags.includes('mandopop')) return REARRANGE_ROLE_BANDS.mandopop;
   if (id === 'guofeng' || id === 'acoustic_folk') return REARRANGE_ROLE_BANDS.acoustic;
   if (id === 'cinematic' || id === 'light_orchestral') return REARRANGE_ROLE_BANDS.orchestral;
   if (id === 'electronic') return REARRANGE_ROLE_BANDS.electronic;
@@ -1670,41 +1672,69 @@ export class MusicService {
   ) {
     const check = () => { if (signal?.aborted) throw new IntegrationError('execution_failed', 'rearrange_cancelled'); };
     const { project } = await this.adapter.call('project_dump') as { project: RearrangementProject };
-    const start = Math.min(endBeat - 0.01, Math.max(0, Math.min(...leads.flatMap((track) => track.notes.map((note) => note.start)))));
-    const end = Math.min(endBeat, start + bpm / 60 * 16);
+    const leadTracks = project.tracks.filter((track) => leads.some(({ track_id }) => track_id === track.track_id));
+    const leadNotes = leadTracks.flatMap(({ notes }) => notes).sort((a, b) => a.start - b.start);
+    const duration = bpm / 60 * 16;
+    const windowAt = (start_beat: number) => ({ start_beat, end_beat: Math.min(endBeat, start_beat + duration) });
+    const initial = windowAt(Math.min(endBeat - 0.01, Math.max(0, leadNotes[0]?.start ?? endBeat)));
+    const sounding = (notes: readonly Note[], window: ReturnType<typeof windowAt>) =>
+      notes.some((note) => note.start < window.end_beat && note.start + note.length > window.start_beat);
+    const overlapStart = (notes: readonly Note[]) => {
+      const targetNotes = [...notes].sort((a, b) => a.start - b.start);
+      let i = 0;
+      let j = 0;
+      while (i < leadNotes.length && j < targetNotes.length) {
+        const lead = leadNotes[i]!;
+        const target = targetNotes[j]!;
+        const start = Math.max(lead.start, target.start, initial.end_beat);
+        const leadEnd = lead.start + lead.length;
+        const targetEnd = target.start + target.length;
+        if (start < Math.min(leadEnd, targetEnd, endBeat)) return start;
+        if (leadEnd <= targetEnd) i += 1;
+        else j += 1;
+      }
+    };
     const parent = this.sandbox.safeWorkspaceFile('.tmp_rearrange_balance');
     await fs.mkdir(parent, { recursive: true });
     const directory = await fs.mkdtemp(path.join(parent, 'balance-'));
-    const measured = new Map<string, ReturnType<typeof analyzeWavBuffer>>();
+    const file = path.join(directory, 'stem.wav');
+    const leadLevels = new Map<number, number>();
     const updates: Array<{ track_id: string; mix: { gain_db: number }; automation: RearrangementTrack['automation']; effects: ProjectEffect[] }> = [];
     const results: Array<Record<string, unknown>> = [];
+    const measure = async (track_id: string, window: ReturnType<typeof windowAt>) => {
+      check();
+      await this.adapter.call('export_stem', { track_id, path: file, ...window, tail_seconds: 0 },
+        undefined, async () => { await fs.rm(directory, { recursive: true, force: true }); });
+      return analyzeWavBuffer(await fs.readFile(file));
+    };
+    const measureLead = async (window: ReturnType<typeof windowAt>) => {
+      const cached = leadLevels.get(window.start_beat);
+      if (cached !== undefined) return cached;
+      let rms = -Infinity;
+      for (const track of leadTracks) {
+        if (sounding(track.notes, window)) rms = Math.max(rms, (await measure(track.track_id, window)).rms_dbfs);
+      }
+      leadLevels.set(window.start_beat, rms);
+      return rms;
+    };
     try {
-      for (const { track_id } of [...leads, ...plans]) {
+      if (await measureLead(initial) <= -100) return { status: 'skipped_silent_lead', ...initial, tracks: results };
+      for (const { track_id, role } of plans) {
         check();
         const track = project.tracks.find((item) => item.track_id === track_id)!;
-        if (!track.notes.some((note) => note.start < end && note.start + note.length > start)) continue;
-        const file = path.join(directory, `${measured.size}.wav`);
-        await this.adapter.call('export_stem', { track_id, path: file, start_beat: start, end_beat: end, tail_seconds: 0 },
-          undefined, async () => { await fs.rm(directory, { recursive: true, force: true }); });
-        measured.set(track_id, analyzeWavBuffer(await fs.readFile(file)));
-      }
-      const leadRms = Math.max(...leads.flatMap(({ track_id }) => {
-        const signal = measured.get(track_id);
-        return signal && signal.rms_dbfs > -100 ? [signal.rms_dbfs] : [];
-      }));
-      if (!Number.isFinite(leadRms)) return { status: 'skipped_silent_lead', start_beat: start, end_beat: end, tracks: results };
-      for (const { track_id, role } of plans) {
-        const signal = measured.get(track_id);
-        if (!signal || signal.rms_dbfs <= -100) {
+        const lateStart = sounding(track.notes, initial) ? undefined : overlapStart(track.notes);
+        const window = lateStart === undefined ? initial : windowAt(lateStart);
+        const leadRms = await measureLead(window);
+        const stem = sounding(track.notes, window) && leadRms > -100 ? await measure(track_id, window) : undefined;
+        if (!stem || stem.rms_dbfs <= -100) {
           results.push({ track_id, role, status: 'skipped_silent_or_tacet' });
           continue;
         }
-        const track = project.tracks.find((item) => item.track_id === track_id)!;
         // Keep the measured reference relationship within an audible band-level budget.
         const [minimum, maximum] = bands[role as keyof typeof bands];
         const target = Math.max(minimum, Math.min(maximum, relativeDb[role] ?? minimum));
-        const requested = leadRms + target - signal.rms_dbfs;
-        const delta = Math.max(-12, Math.min(12, requested, -3 - signal.peak_dbfs));
+        const requested = leadRms + target - stem.rms_dbfs;
+        const delta = Math.max(-12, Math.min(12, requested, -3 - stem.peak_dbfs));
         const gainPoints = track.automation.filter((item) => item.parameter === 'gain_db')
           .flatMap((item) => item.points as Array<{ value: number }>).map(({ value }) => value);
         const peakGain = Math.max(track.mix.gain_db, ...gainPoints);
@@ -1718,13 +1748,13 @@ export class MusicService {
           automation: track.automation.map((item) => item.parameter === 'gain_db' ? { ...item,
             points: (item.points as Array<{ value: number }>).map((point) => ({ ...point, value: point.value + faderDelta })) } : item),
           effects: trimDelta ? replaceMixEffects(track.effects, { eq: { ...eq?.parameters, enable: 1, master_gain: oldTrim + trimDelta } }) : track.effects });
-        results.push({ track_id, role, measured_rms_dbfs: signal.rms_dbfs, target_relative_db: target,
-          gain_adjustment_db: actual, predicted_relative_db: signal.rms_dbfs + actual - leadRms,
+        results.push({ track_id, role, ...window, measured_rms_dbfs: stem.rms_dbfs, target_relative_db: target,
+          gain_adjustment_db: actual, predicted_relative_db: stem.rms_dbfs + actual - leadRms,
           status: Math.abs(requested - actual) > 0.1 ? 'bounded' : 'calibrated' });
       }
       check();
       if (updates.length) await this.adapter.call('project_apply', { mode: 'merge', project: { tracks: updates } });
-      return { status: 'calibrated', start_beat: start, end_beat: end, tracks: results };
+      return { status: 'calibrated', ...initial, tracks: results };
     } finally {
       await fs.rm(directory, { recursive: true, force: true });
     }
@@ -1757,13 +1787,21 @@ export class MusicService {
     const roles = [...new Set([...targets, ...leads].map(role))];
     const profile = await this.styles.get(recipe.harmony_layer.style_id);
     const total = sections.at(-1)!.end_bar;
-    const base = generateStyleBlueprint(profile, { key, bpm: timeline.bpm, meter });
+    const mandopop = profile.style_id === 'mandopop_ballad';
+    const form = mandopop ? await this.forms.get(recipe.form_layer.form_id) : undefined;
+    const base = generateStyleBlueprint(profile, { key, bpm: timeline.bpm, meter, form });
     const source: StyleBlueprint = { ...base, role_profiles: { ...cloneStyleRoles(), ...base.role_profiles }, total_bars: total, anchor_section_id: sections[0]!.section_id,
-      sections: sections.map((section) => ({
-        ...base.sections[0]!, id: section.section_id, name: section.section_id, role: 'custom',
-        melody_directive: undefined, active_roles: roles, energy: 0.65, energy_target: 0.65,
-        start_bar: section.start_bar, end_bar: section.end_bar, harmony_progression: section.chords,
-      })),
+      sections: sections.map((section) => {
+        const sectionId = section.section_id.toLowerCase().replace(/[\s-]+/g, '_');
+        const slot = form?.sections.find(({ id }) => id === sectionId) ??
+          form?.sections.find(({ role }) => role === sectionId.replace(/_\d+$/, ''));
+        const energy = slot?.energy_target ?? 0.65;
+        return {
+          ...base.sections[0]!, id: section.section_id, name: section.section_id, role: slot?.role ?? 'custom',
+          melody_directive: undefined, active_roles: roles, energy, energy_target: energy,
+          start_bar: section.start_bar, end_bar: section.end_bar, harmony_progression: section.chords,
+        };
+      }),
     };
     const endBeat = source.total_bars * beats;
     for (const track of targets) {

@@ -271,8 +271,8 @@ test('I15 the existing MCP tools discover presets and render all five with real 
   assert.equal(V2_TOOL_NAMES.length, 10);
   assert.deepEqual(seams, listAvailableSeams());
   assert.deepEqual(seams.arrangement_presets.slice(0, cases.length).map(({ preset_id }: { preset_id: string }) => preset_id), cases.map(([id]) => id));
-  assert.equal(seams.groove_providers.length, 7);
-  assert.equal(seams.instrument_realizers.length, 10);
+  assert.equal(seams.groove_providers.length, 8);
+  assert.equal(seams.instrument_realizers.length, 11);
   await assert.rejects(service.invoke('music_style', {
     action: 'blueprint', style_id: style.style_id, arrangement_preset: 'missing',
   }), /unknown_arrangement_preset/);

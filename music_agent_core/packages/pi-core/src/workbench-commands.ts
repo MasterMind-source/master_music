@@ -745,6 +745,7 @@ export class WorkbenchCommands {
             band_rock: ["band_rock_anthem", "v32_glued"],
             electronic: ["electronic_synthwave", "v32_glued"],
             guofeng: ["guofeng_ensemble", "wide_cinematic"],
+            mandopop_ballad: ["mandopop_ballad_ensemble", "v32_glued"],
             cinematic: ["orchestral_symphonic", "wide_cinematic"],
             light_orchestral: ["orchestral_symphonic", "wide_cinematic"],
           };

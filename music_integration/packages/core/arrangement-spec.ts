@@ -13,7 +13,7 @@ import { parseChordSymbol } from './music-transforms.js';
 import type { StyleBlueprint } from './style-engine.js';
 import { quarterBeatsPerBar } from './arranger-pattern-spec.js';
 import { leadRests, trimBedCollisions } from './arranger-phrasing.js';
-import { listArrangementPresets, multiStyleGrooveProvider, registerBuiltinIdiomSeams, resolveArrangementPreset } from './idiom-realizers.js';
+import { listArrangementPresets, mandopopPianoBalladRealizer, multiStyleGrooveProvider, registerBuiltinIdiomSeams, resolveArrangementPreset } from './idiom-realizers.js';
 import type { StyleRecipe } from './style-recipe.js';
 import { compilePatternArranger, separateHarmonyRegister } from './arranger-patterns.js';
 import { validateArrangerPatternSpec, type ArrangerPatternSpec } from './arranger-pattern-spec.js';
@@ -353,7 +353,12 @@ export function renderGenericSeamSection(
     occurrenceIndexBySectionId.set(plan.section_id, index);
     occurrencesByRole.set(baseRole, index + 1);
   }
-  const legacyOnly = spec.section_plans.every((plan) => !multiStyleGrooveProvider(plan.groove_grid.feel));
+  const preservesPianoRegister = (plan: ArrangementSpec['section_plans'][number]) =>
+    plan.groove_grid.feel === 'mandopop_ballad' ||
+    (spec.section_realizer_overrides?.[plan.section_id]?.harmony ?? spec.realizer_ids.harmony) ===
+      mandopopPianoBalladRealizer.realizer_id;
+  const legacyOnly = spec.section_plans.every((plan) =>
+    !multiStyleGrooveProvider(plan.groove_grid.feel) && !preservesPianoRegister(plan));
   for (const plan of spec.section_plans) {
     const start = Math.max(range.start, plan.start_bar * beats);
     const end = Math.min(range.end, plan.end_bar * beats);
@@ -412,7 +417,7 @@ export function renderGenericSeamSection(
       });
       const recipe = recipes.get(track.track_id)!;
       let safeNotes = events.notes.map((note) => {
-        if (track.role === 'drums') return note;
+        if (track.role === 'drums' || realizer === mandopopPianoBalladRealizer) return note;
         const [low, high] = spec.soundbox_budget[track.role]!.pitch_corridor;
         return { ...note, pitch: Math.max(low, Math.min(high, note.pitch)) };
       });
@@ -423,12 +428,12 @@ export function renderGenericSeamSection(
       // The instrument can reset at the exact end. MIDI range replacement is half-open.
       recipe.cc!.push(...events.cc.filter((event) => event.beat < end));
     }
-    if (dedicated && lead.length) {
+    if (!preservesPianoRegister(plan) && dedicated && lead.length) {
       separateHarmonyRegister(tracks, sectionTracks, lead, { start, end }, {
         preserveVoicing: true, bright: plan.groove_grid.feel === 'guofeng_pentatonic',
         pitchCorridor: spec.soundbox_budget.harmony?.pitch_corridor,
       });
-    } else if (!legacyOnly && spec.style_recipe && lead.length) {
+    } else if (!preservesPianoRegister(plan) && !legacyOnly && spec.style_recipe && lead.length) {
       separateHarmonyRegister(tracks, sectionTracks, lead, { start, end });
     }
     for (const events of sectionTracks) recipes.get(events.track_id)!.notes.push(...events.notes);

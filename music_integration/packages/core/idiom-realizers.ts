@@ -136,6 +136,12 @@ class MultiStyleGrooveProvider extends GenericGrooveAndHarmonyProvider {
         return root !== undefined && root + 24 <= 127
           ? [root, root + (chord.intervals[2] ?? 7), root + 12 + third, root + 24]
           : voiceChord(chord, low, previous);
+      case 'mandopop_ballad': {
+        const triad = chord.intervals.length === 3 && chord.intervals[2] === 7;
+        const intervals = triad ? [...chord.intervals, ...(third === 3 ? [10] : []), 14] : chord.intervals;
+        const prioritized = [...intervals.filter((interval) => interval !== 7), ...intervals.filter((interval) => interval === 7)];
+        return voiceChord({ ...chord, intervals: prioritized }, low, previous);
+      }
       case 'electronic_four_on_floor': {
         const intervals = [...new Set([...chord.intervals, ninthInterval(chord), 7, 12 + 9].map(pc))];
         return voiceChord({ ...chord, intervals }, low, previous);
@@ -387,6 +393,72 @@ export const popPianoCompRealizer: InstrumentIdiomRealizer = {
   },
 };
 
+function mandopopDynamics(input: RealizerInput, intensity: number): 'tacet' | 'build' | 'full' {
+  const role = input.section_context?.section_role;
+  if (role === 'intro' || role === 'outro' ||
+      (role === 'verse' && input.section_context?.occurrence_index === 0 && intensity < 0.55)) return 'tacet';
+  if (role === 'pre_chorus') return 'build';
+  if (role === 'chorus' || role === 'bridge' || intensity >= 0.68) return 'full';
+  return intensity >= 0.42 ? 'build' : 'tacet';
+}
+
+export const mandopopPianoBalladRealizer: InstrumentIdiomRealizer = {
+  realizer_id: 'mandopop_piano_ballad_realizer', supported_roles: ['harmony'], supported_meters: idiomMeters,
+  cc_controllers: [64],
+  realize(input) {
+    const { voicings, range, channel } = planInput(input);
+    const { groove } = input;
+    const [low, high] = input.pitch_corridor ?? [55, 86];
+    const rightLow = Math.max(62, low);
+    const rightHigh = Math.min(86, high);
+    const eighthSteps = groove.steps_per_beat / 2;
+    const steps = Array.from({ length: groove.steps_per_bar / eighthSteps }, (_, index) => index * eighthSteps);
+    const notes: Note[] = [];
+    const cc: ControlChange[] = [];
+    for (const plan of voicings) {
+      const start = Math.max(plan.start_beat, range.start);
+      const end = Math.min(plan.end_beat, range.end);
+      if (start >= end) continue;
+      const before = notes.length;
+      const velocity = Math.round(56 + 19 * plan.intensity);
+      const add = (pitch: number, onset: number, release: number, strength: number) => {
+        const note = noteInRange(pitch, onset, release, strength, channel, range);
+        if (note) notes.push(note);
+      };
+      const chord = plan.symbol ? parseChordSymbol(plan.symbol) : undefined;
+      const root = chord?.rootPc ?? plan.pitches[0] ?? plan.bass_pitch;
+      const fifth = root + (chord?.intervals[2] ?? 7);
+      const support = nearestOctave(root, low, Math.min(66, high), 55);
+      const upperSupport = support === undefined ? undefined
+        : nearestOctave(fifth, support + 1, Math.min(66, high), support + 7);
+      if (support !== undefined) add(support, start, end, velocity - 12);
+      if (upperSupport !== undefined) add(upperSupport, start, end, velocity - 15);
+
+      const right = [...new Set(plan.pitches.map((pitch, index) =>
+        nearestOctave(pitch, rightLow, rightHigh, 70 + index * 3))
+        .filter((pitch): pitch is number => pitch !== undefined && pitch !== support && pitch !== upperSupport))]
+        .sort((a, b) => a - b);
+      const octaveTop = mandopopDynamics(input, plan.intensity) === 'full' ? [...right].reverse().find((pitch) =>
+        pitch - 12 >= rightLow && pitch - 12 !== support && pitch - 12 !== upperSupport) : undefined;
+      if (right.length) {
+        for (const [index, onset] of patternOnsets(plan, groove, steps).entries()) {
+          if (onset < start || onset >= end) continue;
+          const step = (onset - plan.bar * groove.beats_per_bar) * groove.steps_per_beat;
+          const accent = groove.primary_accents.includes(step);
+          const arp = right[index % right.length]!;
+          const pitches = accent && octaveTop !== undefined ? [...new Set([arp, octaveTop - 12, octaveTop])] : [arp];
+          for (const pitch of pitches) add(pitch, onset, Math.min(end, onset + 0.44), velocity - (accent ? 0 : 7));
+        }
+      }
+      if (notes.length > before && end - start > MIDI_TICK) {
+        cc.push({ controller: 64, beat: start, value: 88, channel });
+        cc.push({ controller: 64, beat: end - MIDI_TICK, value: 0, channel });
+      }
+    }
+    return { notes: sortedNotes(notes), cc };
+  },
+};
+
 const MODERN_KICKS = [
   [0, 6, 10], [0, 7, 11], [0, 3, 10, 14], [0, 6, 9],
 ] as const;
@@ -406,6 +478,24 @@ export const walkingAndGrooveBassRealizer: InstrumentIdiomRealizer = {
     for (const [index, plan] of voicings.entries()) {
       const root = nearestOctave(plan.bass_pitch, low, high, previous);
       if (root === undefined) continue;
+      if (groove.feel === 'mandopop_ballad') {
+        const dynamics = mandopopDynamics(input, plan.intensity);
+        if (dynamics === 'tacet') continue;
+        const accents = dynamics === 'full'
+          ? [...groove.primary_accents, groove.steps_per_bar - groove.steps_per_beat / 2] : [0];
+        const hits = patternOnsets(plan, groove, accents);
+        const chord = plan.symbol ? parseChordSymbol(plan.symbol) : undefined;
+        const fifth = (chord?.rootPc ?? root) + (chord?.intervals[2] ?? 7);
+        for (const [hit, start] of hits.entries()) {
+          const pitch = hit % 2 ? nearestOctave(fifth, low, high, root + 5) ?? root : root;
+          const end = hits[hit + 1] ?? plan.end_beat;
+          const note = noteInRange(pitch, start, start + (end - start) * 0.93,
+            Math.round(58 + 22 * plan.intensity - hit * 4), channel, range);
+          if (note) notes.push(note);
+          previous = pitch;
+        }
+        continue;
+      }
       const modern = groove.feel === 'modern_groove';
       const walk = !modern && !compound && (groove.feel === 'jazz_swing' || groove.swing_ratio > 0);
       const electronic = groove.feel === 'electronic_four_on_floor';
@@ -570,6 +660,26 @@ export const multiBarDrumsRealizer: InstrumentIdiomRealizer = {
         const note = noteInRange(pitch, onset, Math.min(end, onset + 0.1), velocity, channel, range);
         if (note) notes.push(note);
       };
+      if (groove.feel === 'mandopop_ballad') {
+        const dynamics = mandopopDynamics(input, plan.intensity);
+        if (dynamics === 'tacet') continue;
+        const full = dynamics === 'full';
+        const primary = groove.primary_accents.map((step) => step / groove.steps_per_beat);
+        const backbeats = compound ? primary.slice(1)
+          : groove.secondary_accents.map((step) => step / groove.steps_per_beat).filter((beat) => beat % 2 === 1);
+        const fillStart = turnaround ? beats - (full ? 1 : 0.5) : beats;
+        for (const beat of full && !compound ? primary : [0]) add(36, beat, strength - (full ? 0 : 14));
+        for (const beat of backbeats.filter((beat) => beat < fillStart)) add(full ? 38 : 37, beat, strength - (full ? 5 : 19));
+        if (full) {
+          if (index === 0) add(49, 0, strength);
+          for (let beat = 0; beat < fillStart; beat += 0.5) add(42, beat, strength - (primary.includes(beat) ? 18 : 25));
+        }
+        if (turnaround) {
+          if (full) add(45, beats - 1, strength - 12);
+          add(41, beats - 0.5, strength - (full ? 7 : 17));
+        }
+        continue;
+      }
       if (groove.feel === 'guofeng_pentatonic' || groove.feel === 'orchestral_cinematic') {
         const guofeng = groove.feel === 'guofeng_pentatonic';
         if (plan.intensity >= 0.48) {
@@ -763,6 +873,7 @@ export const ARRANGEMENT_PRESETS = Object.freeze({
   band_rock_anthem: multiStylePreset('band_rock_anthem', 'rock_driving', rockPowerChord, 'rock_driving'),
   guofeng_ensemble: multiStylePreset('guofeng_ensemble', 'guofeng_pentatonic', guofengPluckArp, 'guofeng_airy'),
   orchestral_symphonic: multiStylePreset('orchestral_symphonic', 'orchestral_cinematic', orchestralHarmony, 'orchestral_wide', 'cinematic_dramatic'),
+  mandopop_ballad_ensemble: multiStylePreset('mandopop_ballad_ensemble', 'mandopop_ballad', mandopopPianoBalladRealizer, 'mandopop_ballad'),
 } satisfies Record<string, ArrangementPreset>);
 
 export function resolveArrangementPreset(id: string): ArrangementPreset {
@@ -782,7 +893,7 @@ export function registerBuiltinIdiomSeams(): void {
   grooveProviders.register(modernGrooveProvider);
   for (const provider of multiStyleProviders.values()) grooveProviders.register(provider);
   for (const realizer of [guitarFingerstyleRealizer, popPianoCompRealizer, walkingAndGrooveBassRealizer,
-    orchestralStringsRealizer, multiBarDrumsRealizer, rockPowerChord, synthArpPulse, guofengPluckArp, orchestralHarmony]) instrumentRealizers.register(realizer);
+    orchestralStringsRealizer, multiBarDrumsRealizer, mandopopPianoBalladRealizer, rockPowerChord, synthArpPulse, guofengPluckArp, orchestralHarmony]) instrumentRealizers.register(realizer);
   registered = true;
 }
 

@@ -34,7 +34,7 @@ export type TasteProfile = TastePreferences & (
 );
 
 export const V43_GROOVE_FEELS = [
-  'electronic_four_on_floor', 'rock_driving', 'guofeng_pentatonic', 'orchestral_cinematic',
+  'electronic_four_on_floor', 'rock_driving', 'guofeng_pentatonic', 'orchestral_cinematic', 'mandopop_ballad',
 ] as const;
 export type MultiStyleGrooveFeel = typeof V43_GROOVE_FEELS[number];
 
@@ -230,6 +230,11 @@ export const SOUNDBOX_BALANCE_POLICIES: Readonly<Record<string, SoundboxBalanceP
       drums: role(0.3, 'back', -9, 'transient'),
       strings: role(0.55, 'back', -7),
     },
+  }),
+  mandopop_ballad: validatePolicy({
+    schema_version: 1, policy_id: 'mandopop_ballad',
+    roles: { ...defaultBalanced.roles, harmony: role(-0.28, 'mid', -3.5),
+      strings: role(0.32, 'back', -6.5), bass: role(0, 'mid', -5), drums: role(0, 'mid', -6.5, 'transient') },
   }),
   guofeng_airy: validatePolicy({
     schema_version: 1, policy_id: 'guofeng_airy',

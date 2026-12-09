@@ -1,3 +1,7 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { analyzeWavBuffer } from '../packages/core/analysis.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { compileArrangementSpec, renderGenericSeamSection, resolveSectionRealizer } from '../packages/core/arrangement-spec.js';
@@ -6,12 +10,14 @@ import { rearrangeSectionHarmony } from '../packages/core/arranger-engine.js';
 import { extractArrangerPatternFromParsedMidis } from '../packages/core/arranger-learner.js';
 import { separateHarmonyRegister } from '../packages/core/arranger-patterns.js';
 import { listArrangementPresets } from '../packages/core/idiom-realizers.js';
-import { buildSoundboxMixPlan } from '../packages/core/soundbox-mix.js';
+import { buildSoundboxMixPlan, cabinetEqForPreset } from '../packages/core/soundbox-mix.js';
 import { BUILTIN_STYLES, extractStyleProfileFromParsedMidis, generateStyleBlueprint } from '../packages/core/style-engine.js';
 import type { StyleRecipe } from '../packages/core/style-recipe.js';
 import type { Note } from '../packages/core/contracts.js';
 import type { ParsedMidi } from '../packages/core/midi-io.js';
-import { resolveRearrangeRoleBands } from '../packages/mcp-server/tools.js';
+import { parseChordSymbol } from '../packages/core/music-transforms.js';
+import { BUILTIN_FORMS } from '../packages/core/form-engine.js';
+import { MusicService, resolveRearrangeRoleBands } from '../packages/mcp-server/tools.js';
 
 const meter = { numerator: 4, denominator: 4 };
 const meters = [meter, { numerator: 3, denominator: 4 }, { numerator: 6, denominator: 8 }];
@@ -40,7 +46,7 @@ function blueprint(id: string, time = meter, energy = 0.9) {
 test('V4.3 presets retain legacy IDs and render idiomatic notes across supported meters', () => {
   assert.deepEqual(listArrangementPresets().map(({ preset_id }) => preset_id), [
     'pop_ballad_band', 'acoustic_folk_idiom', 'jazz_combo_modular', 'cinematic_orchestral', 'modern_groove_rnb',
-    ...cases.map(([, preset]) => preset),
+    ...cases.map(([, preset]) => preset), 'mandopop_ballad_ensemble',
   ]);
   assert.deepEqual(style('guofeng').bpm_range, [68, 98]);
   assert.equal(style('guofeng').default_bpm, 82);
@@ -223,4 +229,153 @@ test('mix profiles keep legacy behavior and select style-sensitive calibration b
   assert.deepEqual(resolveRearrangeRoleBands(style('band_rock'), 'v32_glued').drums, [-2, 0]);
   assert.deepEqual(resolveRearrangeRoleBands(style('pop_ballad'), 'dry_lofi').drums, [-8, -4.5]);
   assert.deepEqual(resolveRearrangeRoleBands({ style_id: 'learned', tags: ['pentatonic'] }, 'v32_glued').harmony, [-5.5, -2.5]);
+});
+
+const mandopop = style('mandopop_ballad');
+const mandopopPreset = 'mandopop_ballad_ensemble';
+const mandopopRecipe = makeRecipe(mandopop.style_id, mandopopPreset);
+
+test('Mandopop preserves bright piano and shapes foundation dynamics across forms and meters', () => {
+  for (const form of BUILTIN_FORMS.filter(({ form_id }) => ['compact_6part', 'pop_standard'].includes(form_id))) {
+    for (const time of meters) {
+      const bp = generateStyleBlueprint(mandopop, { form, meter: time });
+      const spec = compileArrangementSpec(bp, { arrangement_preset: mandopopPreset });
+      const beats = spec.groove_grid.beats_per_bar;
+      const end = bp.total_bars * beats;
+      const lead = Array.from({ length: end }, (_, index) => note(81, index, 1));
+      const result = renderGenericSeamSection(spec, bp, tracks, { start: 0, end }, { leadNotes: lead });
+      const events = (role: string) => result.tracks.find(({ track_id }) => track_id === role)!;
+      const within = (role: string, section: typeof bp.sections[number]) => events(role).notes.filter(({ start }) =>
+        start >= section.start_bar * beats && start < section.end_bar * beats);
+      const verse = bp.sections.find(({ role }) => role === 'verse')!;
+      const chorus = bp.sections.find(({ role }) => role === 'chorus')!;
+      const build = bp.sections.find(({ role }) => role === 'pre_chorus')!;
+      for (const quiet of [bp.sections[0]!, verse, bp.sections.at(-1)!]) {
+        assert.deepEqual(within('bass', quiet), []);
+        assert.deepEqual(within('drums', quiet), []);
+      }
+      const verseTwo = bp.sections.filter(({ role }) => role === 'verse')[1];
+      if (verseTwo) assert.ok(within('drums', verseTwo).some(({ pitch }) => pitch === 37));
+      assert.ok(within('bass', build).some(({ length }) => length > beats * 0.8));
+      assert.ok(within('drums', build).some(({ pitch }) => pitch === 37));
+      assert.ok(within('drums', build).every(({ pitch }) => pitch !== 49 && pitch !== 38));
+      assert.ok(within('bass', chorus).length > chorus.end_bar - chorus.start_bar);
+      const firstBar = within('drums', chorus).filter(({ start }) => start < (chorus.start_bar + 1) * beats);
+      assert.ok(firstBar.some(({ pitch }) => pitch === 49));
+      assert.ok(firstBar.some(({ pitch, start }) => pitch === 38 &&
+        start === chorus.start_bar * beats + (time.denominator === 8 ? 1.5 : 1)));
+      assert.ok(firstBar.some(({ pitch, start }) => pitch === 42 && start % 1 === 0.5));
+      const piano = events('harmony');
+      assert.ok(piano.notes.every(({ pitch }) => pitch >= 55 && pitch <= 86));
+      assert.ok(within('harmony', verse).some(({ pitch, start }) => pitch >= 74 && start % 1 === 0.5));
+      const opening = within('harmony', chorus).filter(({ start }) => start === chorus.start_bar * beats);
+      assert.ok(opening.some(({ pitch }) => pitch >= 62 && opening.some((upper) => upper.pitch === pitch + 12)));
+      assert.equal(piano.cc?.at(-1)?.controller, 64);
+      assert.equal(piano.cc?.at(-1)?.value, 0);
+      assert.ok(piano.cc!.at(-1)!.beat < end);
+    }
+  }
+});
+
+test('Mandopop piano honors tight corridors and half-open ranges when selected as a section override', () => {
+  const bp = blueprint('mandopop_ballad');
+  const first = bp.sections[0]!;
+  const recipe = makeRecipe('pop_ballad', 'pop_ballad_band');
+  recipe.section_overrides = { [first.id!]: { arrangement_layers: { harmony_comping: mandopopPreset } } };
+  const spec = compileArrangementSpec(bp, { style_recipe: recipe });
+  const range = { start: 0.25, end: 1.75 };
+  const render = () => renderGenericSeamSection(spec, bp, [tracks[0]!], range,
+    { leadNotes: [note(84, 0, 4)] }).tracks[0]!;
+  assert.ok(render().notes.some(({ pitch }) => pitch > 64));
+  spec.soundbox_budget.harmony!.pitch_corridor = [72, 74];
+  const fitted = render();
+  assert.ok(fitted.notes.length >= 2);
+  assert.ok(fitted.notes.every(({ pitch }) => pitch === 72));
+  assert.deepEqual(fitted.cc?.map(({ value }) => value), [88, 0]);
+  assert.ok(fitted.cc!.at(-1)!.beat < range.end);
+  spec.soundbox_budget.harmony!.pitch_corridor = [73, 74];
+  assert.deepEqual(render().notes, []);
+  assert.deepEqual(render().cc, []);
+});
+
+test('Mandopop harmony and EQ take precedence over Guofeng while explicit jazz mixes keep their calibration bands', () => {
+  const bp = blueprint('mandopop_ballad');
+  const spec = compileArrangementSpec(bp, { style_recipe: mandopopRecipe });
+  const section = { ...bp.sections[0]!, start_bar: 0, end_bar: 1, harmony_progression: ['C/E|Am'] };
+  assert.deepEqual(rearrangeSectionHarmony(section, spec.groove_grid, 'colorize', mandopop, [], []), ['Cadd9/E|Am9']);
+  assert.deepEqual(rearrangeSectionHarmony(section, spec.groove_grid, 'keep', mandopop, [], []), ['C/E|Am']);
+  const provider = grooveProviders.get('mandopop_ballad_provider');
+  const voicings = provider.voiceSectionHarmony(section, spec.groove_grid, 55);
+  assert.ok(voicings[0]!.pitches.some((pitch) => pitch % 12 === 2));
+  const minor = parseChordSymbol('Am9');
+  assert.ok(voicings[1]!.pitches.some((pitch) => pitch % 12 === (minor.rootPc + 14) % 12));
+  for (const profile of ['v32_glued', 'wide_cinematic'] as const) {
+    const { eq } = buildSoundboxMixPlan(spec, tracks, bp, { profile }).tracks[0]!;
+    assert.deepEqual(eq, { enable: 1, low_gain: -3.5, band3_gain: 2, band4_gain: 2.5, high_gain: 2 });
+    assert.ok(cabinetEqForPreset(eq, { program: 30 })!.high_gain < 0);
+    assert.deepEqual(resolveRearrangeRoleBands(mandopop, profile).drums, [-7.5, -4.5]);
+  }
+  for (const profile of ['dry_lofi', 'live_jazz'] as const) {
+    assert.deepEqual(resolveRearrangeRoleBands(mandopop, profile).drums, [-8, -4.5]);
+  }
+  const basic = buildSoundboxMixPlan(spec, tracks, bp, { profile: 'v31_basic' });
+  assert.ok(basic.tracks.every(({ eq }) => eq === undefined));
+  assert.equal(basic.master_limiter, undefined);
+});
+
+test('Mandopop rearranges and calibrates late-entry Lite stems, then renders with zero clipped samples', async (t) => {
+  const workspace = await fs.mkdtemp(path.join(os.tmpdir(), 'music-mandopop-'));
+  const binary = process.env.HME_BINARY ?? path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine');
+  const service = new MusicService({ binary, workspace, engineKind: 'lite' });
+  t.after(async () => { await service.close(); await fs.rm(workspace, { recursive: true, force: true }); });
+  await service.start();
+  await service.invoke('music_project', { action: 'create', name: 'V4.4 Mandopop' });
+  const options = { style_id: mandopop.style_id, total_bars: 16, arrangement_preset: mandopopPreset,
+    roles: ['lead', 'harmony', 'bass', 'drums', 'strings'] };
+  const preview = await service.invoke('music_style', { action: 'blueprint', ...options });
+  assert.equal(preview.arrangement_spec.policy_id, 'mandopop_ballad');
+  await service.invoke('music_arrange', { action: 'setup_from_blueprint', ...options });
+  const { project: before } = await service.adapter.call('project_dump');
+  const lead = before.tracks.find(({ name }: { name: string }) => name === 'Lead');
+  await service.invoke('music_arrange', { action: 'edit_midi', track_id: lead.track_id,
+    notes: Array.from({ length: 16 }, (_, index) => note(78 + index % 2, index * 4, 3.75, 92)) });
+  const result = await service.invoke('music_arrange', { action: 'rearrange_with_style', skeleton_confirmed: true,
+    source_skeleton: { key: 'B', sections: [
+      { section_id: 'intro', start_bar: 0, end_bar: 2, chords: ['Bm', 'G'] },
+      { section_id: 'verse', start_bar: 2, end_bar: 8, chords: ['Bm', 'G', 'Em', 'F#m', 'G', 'A'] },
+      { section_id: 'pre_chorus', start_bar: 8, end_bar: 10, chords: ['Em', 'F#'] },
+      { section_id: 'chorus', start_bar: 10, end_bar: 14, chords: ['G', 'A', 'F#m', 'Bm'] },
+      { section_id: 'outro', start_bar: 14, end_bar: 16, chords: ['G', 'Bm'] },
+    ] },
+    style_recipe: { ...mandopopRecipe, mix_layer: { preset: 'v32_glued', calibrate_band: true } },
+  });
+  const { project } = await service.adapter.call('project_dump');
+  for (const role of ['bass', 'drums']) {
+    const track = project.tracks.find(({ name }: { name: string }) => name.toLowerCase() === role);
+    assert.ok(track.notes.length > 4);
+    assert.ok(track.notes.every(({ start }: Note) => start >= 32 && start < 56));
+    if (role === 'drums') assert.ok(track.notes.some(({ start, pitch }: Note) => start === 40 && pitch === 49));
+    const balance = result.mix_balance.tracks.find((item: { role: string }) => item.role === role);
+    assert.ok(['calibrated', 'bounded'].includes(balance.status));
+    assert.equal(balance.start_beat, 32);
+    assert.ok(balance.start_beat > result.mix_balance.end_beat && balance.measured_rms_dbfs > -100);
+    assert.ok((balance.end_beat - balance.start_beat) * 60 / project.timeline.bpm <= 16 + 1e-9);
+  }
+  const harmony = project.tracks.find(({ name }: { name: string }) => name === 'Harmony');
+  assert.equal(harmony.sound_binding.preset_id, 'gm.piano');
+  assert.ok(harmony.notes.some(({ pitch, start }: Note) => pitch >= 74 && start >= 8 && start < 32 && start % 1 === 0.5));
+  assert.equal(harmony.cc.at(-1).value, 0);
+  const file = path.join(workspace, 'mandopop.wav');
+  await service.adapter.call('export_wav', { path: file, start_beat: 0, end_beat: 64, tail_seconds: 0 });
+  const audio = analyzeWavBuffer(await fs.readFile(file));
+  assert.ok(audio.rms_dbfs > -60);
+  assert.equal(audio.clipped_samples, 0);
+
+  const tacet = await service.invoke('music_arrange', { action: 'rearrange_with_style', skeleton_confirmed: true,
+    source_skeleton: { key: 'B', sections: [{ section_id: 'outro', start_bar: 0, end_bar: 16, chords: Array(16).fill('Bm') }] },
+    style_recipe: { ...mandopopRecipe, mix_layer: { preset: 'v32_glued', calibrate_band: true } },
+  });
+  for (const role of ['bass', 'drums']) {
+    assert.equal(tacet.mix_balance.tracks.find((item: { role: string }) => item.role === role).status, 'skipped_silent_or_tacet');
+  }
 });

@@ -233,7 +233,7 @@ test("A18 real Agent Core → Integration MCP → Lite Engine renders two 32-bar
   const seams = await call("music_style", "style", { action: "seam_list" });
   assert.deepEqual(seams.arrangement_presets.map(({ preset_id }: { preset_id: string }) => preset_id).sort(), [
     "acoustic_folk_idiom", "band_rock_anthem", "cinematic_orchestral", "electronic_synthwave", "guofeng_ensemble",
-    "jazz_combo_modular", "modern_groove_rnb", "orchestral_symphonic", "pop_ballad_band",
+    "jazz_combo_modular", "mandopop_ballad_ensemble", "modern_groove_rnb", "orchestral_symphonic", "pop_ballad_band",
   ]);
 
   for (const [arrangement_preset, style_id, sectionId, realizer] of [

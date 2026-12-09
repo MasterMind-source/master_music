@@ -453,7 +453,8 @@ export function rearrangeSectionHarmony(
 ): string[] {
   if (!mode || mode === 'keep') return [...section.harmony_progression];
   const isStyle = (...ids: string[]) => ids.includes(style.style_id) || style.tags.some((tag) => ids.includes(tag));
-  const pentatonic = isStyle('guofeng', 'pentatonic');
+  const mandopop = isStyle('mandopop_ballad', 'mandopop');
+  const pentatonic = !mandopop && isStyle('guofeng', 'pentatonic');
   const rock = isStyle('band_rock', 'rock');
   const electronic = isStyle('electronic');
   const jazz = !pentatonic && !rock && !electronic && isStyle('jazz', 'swing', 'jazz_swing', 'lofi_jazz');
@@ -502,7 +503,8 @@ export function rearrangeSectionHarmony(
       const third = original.intervals[1];
       const minor = third === 3;
       const triad = original.intervals.length === 3 && original.intervals[2] === 7;
-      const suffixes = pentatonic ? minor ? ['m7', 'madd9', 'sus2'] : ['sus2', 'add9', '6']
+      const suffixes = mandopop ? minor ? ['m9', 'm7', 'madd9'] : ['add9', 'maj7', 'sus2']
+        : pentatonic ? minor ? ['m7', 'madd9', 'sus2'] : ['sus2', 'add9', '6']
         : rock ? minor ? ['sus4', '5', 'm'] : ['sus4', '5', '']
         : electronic ? minor ? ['m7', 'madd9'] : ['add9', 'sus2', 'maj7']
         : jazz ? minor ? ['m9', 'm7'] : ['maj9', 'maj7']

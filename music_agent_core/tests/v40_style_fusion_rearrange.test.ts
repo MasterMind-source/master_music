@@ -97,7 +97,7 @@ test("/restyle and /fuse forward confirmed skeletons and announce real checkpoin
   assert.match(notices[2]!, /skeleton_confirmed/);
 });
 
-test("/restyle selects V4.3 genre presets and honors explicit mix overrides", async () => {
+test("/restyle selects genre presets through V4.4 and honors explicit mix overrides", async () => {
   const calls: Array<Record<string, unknown>> = [];
   const commands = new WorkbenchCommands({ taskId: "v43", engineKind: "lite", memory: new MusicInvariantsMemory(),
     invoke: async (_tool, operation_id, params) => {
@@ -109,6 +109,7 @@ test("/restyle selects V4.3 genre presets and honors explicit mix overrides", as
     ["band_rock", "band_rock_anthem", "v32_glued"],
     ["electronic", "electronic_synthwave", "v32_glued"],
     ["guofeng", "guofeng_ensemble", "wide_cinematic"],
+    ["mandopop_ballad", "mandopop_ballad_ensemble", "v32_glued"],
     ["cinematic", "orchestral_symphonic", "wide_cinematic"],
     ["light_orchestral", "orchestral_symphonic", "wide_cinematic"],
     ["jazz_swing", "jazz_combo_modular", "live_jazz"],

@@ -58,6 +58,7 @@ export function buildSoundboxMixPlan(
   const dry = profile === 'dry_lofi';
   const wide = profile === 'wide_cinematic';
   const live = profile === 'live_jazz';
+  const mandopop = blueprint.style_id === 'mandopop_ballad' || recipe?.harmony_layer.style_id === 'mandopop_ballad';
   const reverbScale = opts.reverbScale ?? recipe?.mix_layer.reverb_scale ?? 1;
   const widthScale = opts.widthScale ?? recipe?.mix_layer.width_scale ?? 1;
   const energies = spec.section_plans.map((section) => blueprint.sections.find((item) => (item.id ?? item.name) === section.section_id)?.energy_target ?? 0.5);
@@ -90,7 +91,9 @@ export function buildSoundboxMixPlan(
         role: track.role,
         pan: pan(widthScale),
         ...(sectionPan ? { section_pan: sectionPan } : {}),
-        ...(glued && eq ? { eq } : dry || wide || live ? { eq: gentleEq } : {}),
+        ...(track.role === 'harmony' && mandopop && (glued || wide)
+          ? { eq: { enable: 1, low_gain: -3.5, band3_gain: 2, band4_gain: 2.5, high_gain: 2 } }
+          : glued && eq ? { eq } : dry || wide || live ? { eq: gentleEq } : {}),
         ...(reverb && reverbScale > 0 ? { reverb: { blend: Math.min(1, reverb.blend * reverbScale), room_size: reverb.room_size } } : {}),
         gain_automation: spec.section_plans.map((section, index) => ({
           section_id: section.section_id,
