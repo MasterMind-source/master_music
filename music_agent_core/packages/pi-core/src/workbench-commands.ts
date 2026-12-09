@@ -730,16 +730,24 @@ export class WorkbenchCommands {
         let recipe = input.style_recipe;
         if (match) {
           const styleId = match[1];
-          const sources: Record<string, string> = { jazz_swing: "jazz_combo_modular", lofi_jazz: "jazz_combo_modular",
-            acoustic_folk: "acoustic_folk_idiom", cinematic: "cinematic_orchestral", light_orchestral: "cinematic_orchestral",
-            electronic: "modern_groove_rnb" };
-          const source = Object.hasOwn(sources, styleId) ? sources[styleId] : "pop_ballad_band";
+          const routes: Readonly<Record<string, readonly [string, string]>> = {
+            jazz_swing: ["jazz_combo_modular", "live_jazz"],
+            lofi_jazz: ["jazz_combo_modular", "dry_lofi"],
+            acoustic_folk: ["acoustic_folk_idiom", "v32_glued"],
+            band_rock: ["band_rock_anthem", "v32_glued"],
+            electronic: ["electronic_synthwave", "v32_glued"],
+            guofeng: ["guofeng_ensemble", "wide_cinematic"],
+            cinematic: ["orchestral_symphonic", "wide_cinematic"],
+            light_orchestral: ["orchestral_symphonic", "wide_cinematic"],
+          };
+          const [source, mix] = Object.hasOwn(routes, styleId)
+            ? routes[styleId]! : ["pop_ballad_band", "v32_glued"];
           recipe = {
             form_layer: { form_id: input.form_id ?? "compact_6part" },
             harmony_layer: { style_id: styleId, reharmonize_mode: input.reharmonize_mode ?? "keep" },
             arrangement_layers: { drums_groove: source, bass: source, harmony_comping: source, strings_pad: source, lead_phrasing: "inherit" },
             instrument_layer: input.pack_id === undefined ? {} : { pack_id: input.pack_id },
-            mix_layer: { preset: input.mix_preset ?? "v32_glued" },
+            mix_layer: { preset: input.mix_preset ?? mix },
           };
         }
         if (!recipe) throw new Error(WORKBENCH_COMMANDS.fuse);

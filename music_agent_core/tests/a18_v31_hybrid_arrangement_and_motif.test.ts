@@ -232,7 +232,8 @@ test("A18 real Agent Core → Integration MCP → Lite Engine renders two 32-bar
   assert.ok(live.includes(port.client.process?.pid ?? -1) && live.length >= 2, "MCP server and Lite Engine must both be live");
   const seams = await call("music_style", "style", { action: "seam_list" });
   assert.deepEqual(seams.arrangement_presets.map(({ preset_id }: { preset_id: string }) => preset_id).sort(), [
-    "acoustic_folk_idiom", "cinematic_orchestral", "jazz_combo_modular", "modern_groove_rnb", "pop_ballad_band",
+    "acoustic_folk_idiom", "band_rock_anthem", "cinematic_orchestral", "electronic_synthwave", "guofeng_ensemble",
+    "jazz_combo_modular", "modern_groove_rnb", "orchestral_symphonic", "pop_ballad_band",
   ]);
 
   for (const [arrangement_preset, style_id, sectionId, realizer] of [

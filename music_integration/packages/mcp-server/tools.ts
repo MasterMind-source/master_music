@@ -279,9 +279,30 @@ function inferRoleFromTrack(t: any): string {
 }
 
 const REARRANGE_ROLES = new Set<string>([...ACCOMPANIMENT_ROLES, 'strings']);
-const REARRANGE_ROLE_BANDS: Record<string, [number, number]> = {
-  drums: [-2, 0], bass: [-4, -1.5], harmony: [-6, -3.5], strings: [-12, -9],
-};
+const REARRANGE_ROLE_BANDS = {
+  band: { drums: [-2, 0], bass: [-4, -1.5], harmony: [-6, -3.5], strings: [-12, -9] },
+  acoustic: { drums: [-14, -9], bass: [-8, -5], harmony: [-5.5, -2.5], strings: [-10, -7] },
+  orchestral: { drums: [-10, -6], bass: [-7, -4], harmony: [-7, -4], strings: [-6.5, -3.5] },
+  electronic: { drums: [-1.5, 0.5], bass: [-3, -1], harmony: [-6.5, -4], strings: [-11, -8] },
+  jazz: { drums: [-8, -4.5], bass: [-5.5, -3], harmony: [-7, -4.5], strings: [-12, -9] },
+} as const;
+
+export function resolveRearrangeRoleBands(style: Pick<StyleProfile, 'style_id' | 'tags'>, mix: StyleRecipe['mix_layer']['preset']) {
+  const { style_id: id, tags } = style;
+  // The jazz mixes explicitly select a jazz balance. Wide reverb also serves acoustic
+  // styles, so a known style keeps its own balance with wide_cinematic or v32_glued.
+  if (mix === 'live_jazz' || mix === 'dry_lofi') return REARRANGE_ROLE_BANDS.jazz;
+  if (id === 'guofeng' || id === 'acoustic_folk') return REARRANGE_ROLE_BANDS.acoustic;
+  if (id === 'cinematic' || id === 'light_orchestral') return REARRANGE_ROLE_BANDS.orchestral;
+  if (id === 'electronic') return REARRANGE_ROLE_BANDS.electronic;
+  if (id === 'jazz_swing' || id === 'lofi_jazz') return REARRANGE_ROLE_BANDS.jazz;
+  if (id === 'band_rock' || id === 'pop_ballad') return REARRANGE_ROLE_BANDS.band;
+  if (tags.some((tag) => ['guofeng', 'pentatonic', 'folk'].includes(tag))) return REARRANGE_ROLE_BANDS.acoustic;
+  if (tags.some((tag) => ['cinematic', 'orchestral'].includes(tag))) return REARRANGE_ROLE_BANDS.orchestral;
+  if (tags.includes('electronic')) return REARRANGE_ROLE_BANDS.electronic;
+  if (tags.some((tag) => ['jazz', 'swing'].includes(tag))) return REARRANGE_ROLE_BANDS.jazz;
+  return mix === 'wide_cinematic' ? REARRANGE_ROLE_BANDS.orchestral : REARRANGE_ROLE_BANDS.band;
+}
 
 type ProjectEffect = { effect_id: string; parameters: Record<string, number> };
 interface RearrangementTrack extends Omit<TrackSummary, 'notes' | 'cc' | 'mix' | 'sound_binding'> {
@@ -1630,7 +1651,7 @@ export class MusicService {
         .map((entry) => entry.split('|').map((symbol) => symbol.includes(':') ? symbol : blueprint.key + ':' + symbol).join('|'));
       if (locked) {
         section.harmony_progression = rearrangeSectionHarmony(section, spec.section_plans[index]!.groove_grid,
-          resolved.reharmonize_mode, harmony, melody, progression);
+          resolved.reharmonize_mode, harmony, melody, progression, { key: blueprint.key, mode: harmony.mode_hint });
       } else {
         section.harmony_progression = progression;
         const phrasing = leadSources.get(resolved.arrangement_layers.lead_phrasing);
@@ -1645,7 +1666,7 @@ export class MusicService {
 
   private async calibrateRearrangement(
     leads: RearrangementTrack[], plans: Array<{ track_id: string; role: string }>, endBeat: number, bpm: number,
-    relativeDb: Partial<Record<string, number>>, signal?: AbortSignal,
+    relativeDb: Partial<Record<string, number>>, bands: ReturnType<typeof resolveRearrangeRoleBands>, signal?: AbortSignal,
   ) {
     const check = () => { if (signal?.aborted) throw new IntegrationError('execution_failed', 'rearrange_cancelled'); };
     const { project } = await this.adapter.call('project_dump') as { project: RearrangementProject };
@@ -1680,7 +1701,7 @@ export class MusicService {
         }
         const track = project.tracks.find((item) => item.track_id === track_id)!;
         // Keep the measured reference relationship within an audible band-level budget.
-        const [minimum, maximum] = REARRANGE_ROLE_BANDS[role]!;
+        const [minimum, maximum] = bands[role as keyof typeof bands];
         const target = Math.max(minimum, Math.min(maximum, relativeDb[role] ?? minimum));
         const requested = leadRms + target - signal.rms_dbfs;
         const delta = Math.max(-12, Math.min(12, requested, -3 - signal.peak_dbfs));
@@ -1850,7 +1871,8 @@ export class MusicService {
       await this.adapter.call('project_apply', { mode: 'merge', project: { tracks: updates, master } }, input.expected_revision, undefined, 60_000);
       applied = true;
       if (calibrate) mixBalance = await this.calibrateRearrangement(leads, plans, endBeat, timeline.bpm,
-        bundle?.manifest.mix_balance_hint?.role_relative_db ?? {}, signal);
+        bundle?.manifest.mix_balance_hint?.role_relative_db ?? {},
+        resolveRearrangeRoleBands(profile, recipe.mix_layer.preset), signal);
       const { project: after } = await this.adapter.call('project_dump') as { project: RearrangementProject };
       const expected = project.tracks.filter((track) => !targets.includes(track)).map((track) => ({
         ...track, ...(adapted.find((item) => item.track === track)?.notes ? { notes: adapted.find((item) => item.track === track)!.notes } : {}),

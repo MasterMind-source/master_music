@@ -196,6 +196,29 @@ export function cloneStyleRoles(overrides: Partial<Record<string, Partial<RolePr
 /** Built-in curated styles migrated from music_agent_core/packages/music-domain/src/composition.ts */
 export const BUILTIN_STYLES: StyleProfile[] = [
   {
+    style_id: 'guofeng', name: '国风 / Chinese Traditional', source: 'builtin', builtin: true,
+    tags: ['guofeng', 'chinese', 'pentatonic', 'traditional', 'world'],
+    bpm_range: [68, 98], default_bpm: 82, meter: { numerator: 4, denominator: 4 },
+    key_hint: 'C', mode_hint: 'major', swing_ratio: 0,
+    drum_pattern: { kick_steps: [0, 8], snare_steps: [], hihat_steps: [], density: 0.2 },
+    bass_pattern: { syncopation: 0.05, kick_lock_ratio: 0.9, pitch_range: [36, 51] },
+    role_profiles: cloneStyleRoles({
+      harmony: { preset_id: 'sf2.b0.p107', pitch_range: [58, 91], volume_db: -8, pan: -0.25 },
+      lead: { preset_id: 'gm.flute', pitch_range: [65, 88] },
+      drums: { volume_db: -13 },
+      bass: { pitch_range: [36, 51] },
+      strings: { volume_db: -12 },
+    }),
+    velocity_profile: { mean: 68, std: 12, min: 38, max: 100 },
+    cc_profile: { uses_sustain: false, uses_expression: true, cc_per_bar: 3 },
+    harmony_progressions: {
+      Intro: ['I', 'vi', 'IV', 'I'], Verse: ['I', 'vi', 'iii', 'IV', 'I', 'ii', 'V', 'I'],
+      'Pre-Chorus': ['ii', 'IV', 'vi', 'V'], Chorus: ['I', 'V', 'vi', 'IV'],
+      Bridge: ['iii', 'vi', 'ii', 'V'], Outro: ['IV', 'I'],
+    },
+    evidence_layer: 'curated',
+  },
+  {
     style_id: 'pop_ballad',
     name: 'Pop Ballad',
     source: 'builtin',
@@ -557,13 +580,15 @@ function gmProgramToPreset(program: number | null): string | undefined {
 const MAJOR_ROMAN_BY_INTERVAL = ['I', 'bII', 'II', 'bIII', 'III', 'IV', '#IV', 'V', 'bVI', 'VI', 'bVII', 'VII'] as const;
 const MINOR_ROMAN_BY_INTERVAL = ['i', 'bii', 'ii', 'biii', 'iii', 'iv', '#iv', 'v', 'bvi', 'vi', 'bvii', 'vii'] as const;
 
-const CHORD_TEMPLATES: Array<{ quality: 'maj' | 'min' | 'dom7' | 'maj7' | 'min7' | 'dim'; suffix: string; minor: boolean; intervals: number[] }> = [
+const CHORD_TEMPLATES: Array<{ quality: 'maj' | 'min' | 'dom7' | 'maj7' | 'min7' | 'dim' | 'sus2' | 'sus4'; suffix: string; minor: boolean; intervals: number[] }> = [
   { quality: 'maj', suffix: '', minor: false, intervals: [0, 4, 7] },
   { quality: 'min', suffix: '', minor: true, intervals: [0, 3, 7] },
   { quality: 'dom7', suffix: '7', minor: false, intervals: [0, 4, 7, 10] },
   { quality: 'maj7', suffix: 'maj7', minor: false, intervals: [0, 4, 7, 11] },
   { quality: 'min7', suffix: '7', minor: true, intervals: [0, 3, 7, 10] },
   { quality: 'dim', suffix: 'dim', minor: true, intervals: [0, 3, 6] },
+  { quality: 'sus2', suffix: 'sus2', minor: false, intervals: [0, 2, 7] },
+  { quality: 'sus4', suffix: 'sus4', minor: false, intervals: [0, 5, 7] },
 ];
 
 /**
@@ -606,6 +631,10 @@ function extractBarChordProgression(
     for (let root = 0; root < 12; root += 1) {
       for (const tpl of CHORD_TEMPLATES) {
         const chordSet = new Set(tpl.intervals.map((iv) => (root + iv) % 12));
+        if (tpl.quality === 'sus2' || tpl.quality === 'sus4') {
+          if ([...chordSet].some((tone) => hist[tone]! <= totalWeight * 0.08) ||
+              [3, 4].some((third) => hist[(root + third) % 12]! > totalWeight * 0.08)) continue;
+        }
         let inWeight = 0;
         let outWeight = 0;
         let hitCount = 0;
@@ -823,12 +852,25 @@ export function extractStyleProfileFromParsedMidis(
   const slug = (opts.style_id ?? `learned.${keyEst.key.toLowerCase().replace('#', 's')}_${keyEst.mode}_${avgBpm}bpm`)
     .replace(/[^a-zA-Z0-9._-]+/g, '_');
 
+  const tags = opts.tags?.length ? [...opts.tags] : ['learned', keyEst.mode, swing >= 0.08 ? 'swing' : 'straight'];
+  const pentatonic = new Set((keyEst.mode === 'minor' ? [0, 3, 5, 7, 10] : [0, 2, 4, 7, 9])
+    .map((interval) => (keyPc + interval) % 12));
+  const pitchWeights = new Map<number, number>();
+  for (const note of melodicNotes) {
+    const pitch = note.pitch % 12;
+    pitchWeights.set(pitch, (pitchWeights.get(pitch) ?? 0) + note.length * note.velocity);
+  }
+  const totalWeight = [...pitchWeights.values()].reduce((sum, weight) => sum + weight, 0);
+  const covered = [...pitchWeights].filter(([pitch, weight]) => weight > 0 && pentatonic.has(pitch));
+  if (covered.length >= 4 && covered.reduce((sum, [, weight]) => sum + weight, 0) >= 0.85 * totalWeight &&
+      !tags.includes('pentatonic')) tags.push('pentatonic');
+
   const profile: StyleProfile = {
     style_id: slug,
     name: opts.name?.trim() || `Learned ${keyEst.key} ${keyEst.mode} (${avgBpm} BPM)`,
     source: 'learned_midi',
     builtin: false,
-    tags: opts.tags?.length ? [...opts.tags] : ['learned', keyEst.mode, swing >= 0.08 ? 'swing' : 'straight'],
+    tags,
     bpm_range: [Math.min(minBpm, avgBpm), Math.max(maxBpm, avgBpm)],
     default_bpm: avgBpm,
     meter,

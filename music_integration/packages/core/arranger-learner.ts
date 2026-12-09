@@ -56,6 +56,7 @@ type MeasuredBar = {
   number: number;
   start: number;
   beatsPerBar: number;
+  meter: Meter;
   notes: Record<ArrangerTrackRole, Note[]>;
   energy: number;
 };
@@ -82,7 +83,7 @@ function measureBars(tracks: Array<{ role: ArrangerTrackRole; track: ParsedMidiT
       if (length <= 0) continue;
       let bar = bars.get(number);
       if (!bar) {
-        bar = { number, start: barStart, beatsPerBar, notes: { drums: [], bass: [], harmony: [], strings: [], lead: [] }, energy: 0 };
+        bar = { number, start: barStart, beatsPerBar, meter, notes: { drums: [], bass: [], harmony: [], strings: [], lead: [] }, energy: 0 };
         bars.set(number, bar);
       }
       bar.notes[role].push({ ...note, start, length });
@@ -93,7 +94,7 @@ function measureBars(tracks: Array<{ role: ArrangerTrackRole; track: ParsedMidiT
   return { bars: [...bars.values()].sort((a, b) => a.number - b.number), truncated };
 }
 
-const chordTemplates = [[0, 4, 7], [0, 3, 7], [0, 3, 6], [0, 4, 7, 10], [0, 4, 7, 11], [0, 3, 7, 10]];
+const chordTemplates = [[0, 4, 7], [0, 3, 7], [0, 3, 6], [0, 4, 7, 10], [0, 4, 7, 11], [0, 3, 7, 10], [0, 2, 7], [0, 5, 7], [0, 7]];
 
 function inferChord(bar: MeasuredBar) {
   const evidence = bar.notes.harmony.length ? bar.notes.harmony : bar.notes.strings;
@@ -105,6 +106,10 @@ function inferChord(bar: MeasuredBar) {
   for (let root = 0; root < 12; root += 1) {
     for (const degrees of chordTemplates) {
       const chord = degrees.map((tone) => pc(root + tone));
+      const thirdless = degrees.length === 2 || degrees[1] === 2 || degrees[1] === 5;
+      if (thirdless && (chord.some((tone) => weights[tone]! === 0) ||
+          [3, 4].some((third) => weights[pc(root + third)]! > 0))) continue;
+      if (degrees.length === 2 && weights.filter((weight) => weight > 0).length !== 2) continue;
       const score = chord.reduce((sum, pitch) => sum + weights[pitch]!, 0) +
         (weights[root] ?? 0) * 0.17 + (earliestBass && pc(earliestBass.pitch) === root ? 0.5 : 0) - degrees.length * 0.08;
       if (score > bestScore) {
@@ -114,6 +119,11 @@ function inferChord(bar: MeasuredBar) {
     }
   }
   return best;
+}
+
+function patternDegree(intervals: number[], index: number) {
+  // Pattern degree 2 is the fifth, including when the reference omits a third.
+  return intervals.length === 2 && index === 1 ? 2 : Math.max(0, index);
 }
 
 function pitchesIn(notes: Note[], low: number, high: number, floor: number): [number, number] {
@@ -136,9 +146,41 @@ function measurePattern(bars: MeasuredBar[], stepCount: number, allBars = bars):
   const representative = (role: ArrangerTrackRole) => {
     // A quiet tier can precede an instrument's entrance. Reuse measured role evidence
     // from the reference instead of accidentally learning a permanent tacet.
-    const source = bars.some((bar) => bar.notes[role].length) ? bars : allBars;
-    const active = source.filter((bar) => bar.notes[role].length).sort((a, b) => a.notes[role].length - b.notes[role].length);
-    return active[Math.floor((active.length - 1) * 0.65)];
+    const local = bars.filter((bar) => bar.notes[role].length);
+    const active = (local.length ? local : allBars.filter((bar) => bar.notes[role].length))
+      .sort((a, b) => a.notes[role].length - b.notes[role].length);
+    const fallback = active[Math.floor((active.length - 1) * 0.65)];
+    if (local.length < 3 || !fallback) return fallback;
+    const sameMeter = local.filter(({ meter }) =>
+      meter.numerator === fallback.meter.numerator && meter.denominator === fallback.meter.denominator);
+    if (sameMeter.length < 3) return fallback;
+    const candidates = sameMeter.map((bar) => {
+      const pitchesByStep = new Map<number, Set<number>>();
+      for (const note of bar.notes[role]) {
+        const step = stepOf(note, bar, stepCount);
+        const pitches = pitchesByStep.get(step) ?? new Set<number>();
+        pitches.add(note.pitch);
+        pitchesByStep.set(step, pitches);
+      }
+      const features = new Set([...pitchesByStep].flatMap(([step, pitches]) => {
+        if (role === 'drums') return [...pitches].map((pitch) => `${step}:${pitch}`);
+        const voices = role === 'harmony' ? pitches.size : 1;
+        return Array.from({ length: voices }, (_, index) => `${step}:${index}`);
+      }));
+      return { bar, features };
+    });
+    const counts = new Map<string, number>();
+    for (const { features } of candidates) {
+      for (const feature of features) counts.set(feature, (counts.get(feature) ?? 0) + 1);
+    }
+    const consensus = new Set([...counts].filter(([, count]) => count > candidates.length / 2).map(([feature]) => feature));
+    if (!consensus.size) return fallback;
+    const ranked = candidates.map(({ bar, features }) => {
+      const shared = [...features].filter((feature) => consensus.has(feature)).length;
+      return { bar, score: shared / (consensus.size + features.size - shared) };
+    }).sort((a, b) => b.score - a.score ||
+      Math.abs(a.bar.notes[role].length - fallback.notes[role].length) - Math.abs(b.bar.notes[role].length - fallback.notes[role].length));
+    return ranked[0]!.score >= 0.5 ? ranked[0]!.bar : fallback;
   };
   const harmony = representative('harmony');
   const bass = representative('bass');
@@ -147,7 +189,7 @@ function measurePattern(bars: MeasuredBar[], stepCount: number, allBars = bars):
     const notes = [...bar.notes[role]].sort((a, b) => a.start - b.start || a.pitch - b.pitch);
     const chord = inferChord(bar);
     const onset_steps = uniqueSorted(notes.map((note) => stepOf(note, bar, stepCount)));
-    const chord_degrees = notes.map((note) => Math.max(0, chord.degrees.indexOf(pc(note.pitch - chord.root))));
+    const chord_degrees = notes.map((note) => patternDegree(chord.degrees, chord.degrees.indexOf(pc(note.pitch - chord.root))));
     const lengths = notes.map((note) => note.length);
     const velocity = Math.max(1, Math.min(127, Math.round(mean(notes.map((note) => note.velocity)))));
     const gate = Math.max(0.1, Math.min(0.98, rounded(mean(lengths) * onset_steps.length / bar.beatsPerBar)));
@@ -232,7 +274,7 @@ export function extractArrangerPatternFromParsedMidis(midis: readonly ParsedMidi
     const tone = pc(note.pitch - glueChord.root);
     const degree = glueChord.degrees.reduce((best, interval, i, tones) =>
       Math.min(pc(tone - interval), pc(interval - tone)) < Math.min(pc(tone - tones[best]!), pc(tones[best]! - tone)) ? i : best, 0);
-    return [degree];
+    return [patternDegree(glueChord.degrees, degree)];
   }));
   let replies = 0;
   let leadReferences = 0;

@@ -33,12 +33,17 @@ export type TasteProfile = TastePreferences & (
   | { readonly subtraction_bias?: number; readonly subtractive_space: number }
 );
 
+export const V43_GROOVE_FEELS = [
+  'electronic_four_on_floor', 'rock_driving', 'guofeng_pentatonic', 'orchestral_cinematic',
+] as const;
+export type MultiStyleGrooveFeel = typeof V43_GROOVE_FEELS[number];
+
 export interface GrooveGrid {
   readonly beats_per_bar: number;
   readonly steps_per_beat: number;
   readonly accent_steps: readonly number[];
   readonly swing_ratio: number;
-  readonly feel?: 'jazz_swing' | 'modern_groove';
+  readonly feel?: 'jazz_swing' | 'modern_groove' | MultiStyleGrooveFeel;
   readonly prioritize_extensions?: boolean;
   readonly steps_per_bar: number;
   readonly primary_accents: readonly number[];
@@ -89,6 +94,7 @@ export interface SectionContext {
   readonly harmony_dense: boolean;
   readonly lead_gaps: readonly { start: number; end: number; lastPitch?: number }[];
   readonly bpm: number;
+  readonly pentatonic_pitch_classes?: readonly number[];
 }
 
 export type RealizerInput = {
@@ -224,6 +230,21 @@ export const SOUNDBOX_BALANCE_POLICIES: Readonly<Record<string, SoundboxBalanceP
       drums: role(0.3, 'back', -9, 'transient'),
       strings: role(0.55, 'back', -7),
     },
+  }),
+  guofeng_airy: validatePolicy({
+    schema_version: 1, policy_id: 'guofeng_airy',
+    roles: { ...defaultBalanced.roles, drums: role(0.1, 'back', -12, 'transient'),
+      bass: role(0, 'mid', -7), harmony: role(-0.3, 'front', -4), strings: role(0.35, 'back', -8) },
+  }),
+  electronic_punch: validatePolicy({
+    schema_version: 1, policy_id: 'electronic_punch',
+    roles: { ...defaultBalanced.roles, drums: role(0, 'mid', -0.5, 'transient'),
+      bass: role(0, 'mid', -2), harmony: role(-0.35, 'mid', -5), strings: role(0.4, 'back', -9) },
+  }),
+  rock_driving: validatePolicy({
+    schema_version: 1, policy_id: 'rock_driving',
+    roles: { ...defaultBalanced.roles, drums: role(0, 'mid', -1, 'transient'),
+      bass: role(0, 'mid', -3), harmony: role(-0.35, 'mid', -5), strings: role(0.25, 'back', -11) },
   }),
   band_glued: validatePolicy({
     schema_version: 1, policy_id: 'band_glued',

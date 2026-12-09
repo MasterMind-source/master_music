@@ -96,3 +96,35 @@ test("/restyle and /fuse forward confirmed skeletons and announce real checkpoin
   assert.ok(notices.slice(0, 2).every((message) => message.includes("/checkpoint restore ckpt-v40 --rearrangement")));
   assert.match(notices[2]!, /skeleton_confirmed/);
 });
+
+test("/restyle selects V4.3 genre presets and honors explicit mix overrides", async () => {
+  const calls: Array<Record<string, unknown>> = [];
+  const commands = new WorkbenchCommands({ taskId: "v43", engineKind: "lite", memory: new MusicInvariantsMemory(),
+    invoke: async (_tool, operation_id, params) => {
+      calls.push(params);
+      return { operation_id, operationId: operation_id, status: "succeeded", summary: "succeeded", result: { checkpoint_id: "ckpt-v43" } };
+    },
+  });
+  const cases = [
+    ["band_rock", "band_rock_anthem", "v32_glued"],
+    ["electronic", "electronic_synthwave", "v32_glued"],
+    ["guofeng", "guofeng_ensemble", "wide_cinematic"],
+    ["cinematic", "orchestral_symphonic", "wide_cinematic"],
+    ["light_orchestral", "orchestral_symphonic", "wide_cinematic"],
+    ["jazz_swing", "jazz_combo_modular", "live_jazz"],
+    ["lofi_jazz", "jazz_combo_modular", "dry_lofi"],
+    ["acoustic_folk", "acoustic_folk_idiom", "v32_glued"],
+    ["pop_ballad", "pop_ballad_band", "v32_glued"],
+    ["guofeng", "guofeng_ensemble", "dry_lofi", "dry_lofi"],
+  ] as const;
+  for (const [styleId, source, expectedMix, override] of cases) {
+    await commands.run("restyle", styleId + " " + JSON.stringify({ source_skeleton, skeleton_confirmed: true, mix_preset: override }),
+      (message) => assert.match(message, /ckpt-v43/));
+    const recipe = calls.at(-1)?.style_recipe as typeof style_recipe;
+    assert.equal(recipe.harmony_layer.style_id, styleId);
+    assert.deepEqual(recipe.arrangement_layers,
+      { drums_groove: source, bass: source, harmony_comping: source, strings_pad: source, lead_phrasing: "inherit" });
+    assert.equal(recipe.mix_layer.preset, expectedMix);
+  }
+  assert.equal(calls.length, cases.length);
+});

@@ -53,7 +53,8 @@ function closestPitch(pitchClass: number, range: PitchRange, anchor: number): nu
 }
 
 function chordPitch(chord: Chord, degree: number, range: PitchRange, anchor: number) {
-  return closestPitch(chord.rootPc + chord.intervals[degree % chord.intervals.length]!, range, anchor);
+  const index = chord.intervals.length === 2 && degree === 2 ? 1 : degree % chord.intervals.length;
+  return closestPitch(chord.rootPc + chord.intervals[index]!, range, anchor);
 }
 
 function voicing(chord: Chord, degrees: number[], range: PitchRange) {
@@ -103,6 +104,7 @@ function sortAndTrim(notes: Note[], channel: number): Note[] {
 /** Move chord tones by octaves, retaining their pitches within each pitch class. */
 export function separateHarmonyRegister(
   tracks: readonly AccompanimentTrack[], rendered: ArrangementRecipe['tracks'], leadNotes: readonly Note[], range: BeatRange,
+  options: { preserveVoicing?: boolean; bright?: boolean; pitchCorridor?: PitchRange } = {},
 ): void {
   if (!tracks.some(({ role }) => role === 'harmony')) return;
   const leadPitches = leadNotes.filter(({ start, length }) => start < range.end && start + length > range.start)
@@ -124,6 +126,30 @@ export function separateHarmonyRegister(
   for (const events of rendered) {
     const track = roles.get(events.track_id);
     if (track?.role !== 'harmony') continue;
+    if (options.preserveVoicing || leadMedian < 62 || options.bright) {
+      const [floor, ceiling] = options.pitchCorridor ?? [0, 127];
+      const above = leadMedian < 62 || options.bright;
+      const groups = new Map<number, Note[]>();
+      for (const note of events.notes) {
+        // A strum's voices may be staggered by a few MIDI ticks.
+        const onset = Math.round(note.start * 16) / 16;
+        const group = groups.get(onset) ?? [];
+        group.push(note);
+        groups.set(onset, group);
+      }
+      events.notes = [...groups.values()].flatMap((group) => {
+        const bottom = Math.min(...group.map(({ pitch }) => pitch));
+        const top = Math.max(...group.map(({ pitch }) => pitch));
+        const first = Math.ceil((Math.max(floor, bassHigh + 1) - bottom) / 12);
+        const last = Math.floor((ceiling - top) / 12);
+        const candidates = Array.from({ length: Math.max(0, last - first + 1) }, (_, i) => (i + first) * 12);
+        const preferred = candidates.filter((shift) => above ? bottom + shift >= leadMedian + 5 : top + shift <= high);
+        const clear = candidates.filter((shift) => above ? bottom + shift > leadMedian : top + shift < leadMedian);
+        const shift = (preferred.length ? preferred : clear).sort((a, b) => Math.abs(a) - Math.abs(b))[0] ?? 0;
+        return group.map((note) => shift ? { ...note, pitch: note.pitch + shift } : note);
+      }).sort((a, b) => a.start - b.start || a.pitch - b.pitch);
+      continue;
+    }
     const shifted = events.notes.map((note) => {
       const pitchClass = pc(note.pitch);
       // Relax the octave clearance before allowing a chord tone into the bass register.

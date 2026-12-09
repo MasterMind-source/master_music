@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { V43_GROOVE_FEELS } from './arrangement-seam-core.js';
 import type { AccompanimentTrack, ArrangementRecipe, ArrangerDescriptor } from './arranger-engine.js';
 import {
   grooveProviders, instrumentRealizers, resolveSoundboxBalancePolicy, resolveTasteProfile,
@@ -8,10 +9,11 @@ import type { GrooveAndHarmonyProvider, SoundboxBalancePolicy, TasteProfile } fr
 import type { GrooveGrid, SectionContext } from './arrangement-seams.js';
 import { IntegrationError } from './contracts.js';
 import type { Note } from './contracts.js';
+import { parseChordSymbol } from './music-transforms.js';
 import type { StyleBlueprint } from './style-engine.js';
 import { quarterBeatsPerBar } from './arranger-pattern-spec.js';
 import { leadRests, trimBedCollisions } from './arranger-phrasing.js';
-import { listArrangementPresets, registerBuiltinIdiomSeams, resolveArrangementPreset } from './idiom-realizers.js';
+import { listArrangementPresets, multiStyleGrooveProvider, registerBuiltinIdiomSeams, resolveArrangementPreset } from './idiom-realizers.js';
 import type { StyleRecipe } from './style-recipe.js';
 import { compilePatternArranger, separateHarmonyRegister } from './arranger-patterns.js';
 import { validateArrangerPatternSpec, type ArrangerPatternSpec } from './arranger-pattern-spec.js';
@@ -31,7 +33,7 @@ export const grooveGridSchema = z.object({
   accent_steps: z.array(bar),
   swing_ratio: z.number().finite(),
   prioritize_extensions: z.boolean().optional(),
-  feel: z.enum(['jazz_swing', 'modern_groove']).optional(),
+  feel: z.enum(['jazz_swing', 'modern_groove', ...V43_GROOVE_FEELS]).optional(),
   primary_accents: z.array(bar).min(1),
   secondary_accents: z.array(bar),
   harmonic_change_beats: z.array(z.number().finite().nonnegative()).min(1),
@@ -351,6 +353,7 @@ export function renderGenericSeamSection(
     occurrenceIndexBySectionId.set(plan.section_id, index);
     occurrencesByRole.set(baseRole, index + 1);
   }
+  const legacyOnly = spec.section_plans.every((plan) => !multiStyleGrooveProvider(plan.groove_grid.feel));
   for (const plan of spec.section_plans) {
     const start = Math.max(range.start, plan.start_bar * beats);
     const end = Math.min(range.end, plan.end_bar * beats);
@@ -367,16 +370,23 @@ export function renderGenericSeamSection(
       if (!recipes.has(track.track_id)) recipes.set(track.track_id, { track_id: track.track_id, notes: [], cc: [] });
     }
     if (!active.length) continue;
-    const voicings = provider.voiceSectionHarmony(section, plan.groove_grid, 55);
+    const dedicated = multiStyleGrooveProvider(plan.groove_grid.feel);
+    const sectionProvider = spec.style_recipe && dedicated ? dedicated : provider;
+    const voicings = sectionProvider.voiceSectionHarmony(section, plan.groove_grid, 55);
     const lead = opts.leadNotes ?? [];
     const leadGaps = lead.length ? leadRests(lead, { start, end }).gaps : [];
+    const guofeng = plan.groove_grid.feel === 'guofeng_pentatonic';
+    const tonic = guofeng ? parseChordSymbol(blueprint.key + ':I').rootPc : 0;
     const sectionContext: SectionContext = {
+      ...(guofeng ? { pentatonic_pitch_classes: (blueprint.mode === 'minor' ? [0, 3, 5, 7, 10] : [0, 2, 4, 7, 9])
+        .map((interval) => (tonic + interval) % 12) } : {}),
       section_id: plan.section_id, section_role: plan.role, active_roles: plan.effective_active_roles,
       occurrence_index: occurrenceIndexBySectionId.get(plan.section_id),
       bass_present: plan.effective_active_roles.includes('bass'),
       harmony_dense: plan.effective_active_roles.includes('harmony') && plan.effective_active_roles.length >= 3,
       lead_gaps: leadGaps, bpm: blueprint.bpm,
     };
+    const sectionTracks: ArrangementRecipe['tracks'] = [];
     for (const track of active) {
       const sourceId = spec.section_realizer_overrides?.[plan.section_id]?.[track.role] ?? spec.realizer_ids[track.role]!;
       const arranger = patternArrangers.get(sourceId);
@@ -389,7 +399,7 @@ export function renderGenericSeamSection(
           : arranger.planAccompaniment(sectionBlueprint, [track], { start, end });
         const events = rendered.tracks.find((item) => item.track_id === track.track_id);
         if (events) {
-          recipes.get(track.track_id)!.notes.push(...events.notes);
+          sectionTracks.push({ track_id: track.track_id, notes: events.notes });
           recipes.get(track.track_id)!.cc!.push(...(events.cc ?? []).filter((event) => event.beat < end));
         }
         continue;
@@ -409,13 +419,22 @@ export function renderGenericSeamSection(
       if (track.role === 'strings' && lead.length) safeNotes = trimBedCollisions(safeNotes, lead);
       if (opts.humanize) safeNotes = applyDeterministicHumanize(safeNotes, plan.groove_grid, blueprint.bpm, { start, end },
         typeof opts.humanize === 'object' ? opts.humanize : {});
-      recipe.notes.push(...safeNotes);
+      sectionTracks.push({ track_id: track.track_id, notes: safeNotes });
       // The instrument can reset at the exact end. MIDI range replacement is half-open.
       recipe.cc!.push(...events.cc.filter((event) => event.beat < end));
     }
+    if (dedicated && lead.length) {
+      separateHarmonyRegister(tracks, sectionTracks, lead, { start, end }, {
+        preserveVoicing: true, bright: plan.groove_grid.feel === 'guofeng_pentatonic',
+        pitchCorridor: spec.soundbox_budget.harmony?.pitch_corridor,
+      });
+    } else if (!legacyOnly && spec.style_recipe && lead.length) {
+      separateHarmonyRegister(tracks, sectionTracks, lead, { start, end });
+    }
+    for (const events of sectionTracks) recipes.get(events.track_id)!.notes.push(...events.notes);
   }
   const rendered = [...recipes.values()];
-  if (spec.style_recipe && opts.leadNotes?.length) separateHarmonyRegister(tracks, rendered, opts.leadNotes, range);
+  if (legacyOnly && spec.style_recipe && opts.leadNotes?.length) separateHarmonyRegister(tracks, rendered, opts.leadNotes, range);
   return { section_ids: sectionIds, tracks: rendered };
 }
 

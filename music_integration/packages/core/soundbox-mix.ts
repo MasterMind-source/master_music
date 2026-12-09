@@ -71,6 +71,9 @@ export function buildSoundboxMixPlan(
         : track.role === 'strings' && glued ? { enable: 1, low_gain: -4.0, band1_gain: -3.5 }
         : track.role === 'harmony' || track.role === 'strings'
           ? { enable: 1, low_gain: -2, band3_gain: -1.5, band4_gain: -1.5 } : undefined;
+      const gentleEq: Record<string, number> = dry ? { enable: 1, low_gain: -1, high_gain: -2 }
+        : wide ? { enable: 1, low_gain: -1.5, band1_gain: -1 }
+        : { enable: 1, low_gain: -1, band3_gain: -0.75 };
       const roomDepth = track.role === 'lead' ? 'front' : track.role === 'harmony' ? 'mid' : track.role === 'strings' ? 'back' : depth;
       const reverb = dry ? undefined : glued
         ? track.role === 'bass' || track.role === 'drums' ? undefined : gluedReverbByDepth[roomDepth]
@@ -87,7 +90,7 @@ export function buildSoundboxMixPlan(
         role: track.role,
         pan: pan(widthScale),
         ...(sectionPan ? { section_pan: sectionPan } : {}),
-        ...(glued && eq ? { eq } : {}),
+        ...(glued && eq ? { eq } : dry || wide || live ? { eq: gentleEq } : {}),
         ...(reverb && reverbScale > 0 ? { reverb: { blend: Math.min(1, reverb.blend * reverbScale), room_size: reverb.room_size } } : {}),
         gain_automation: spec.section_plans.map((section, index) => ({
           section_id: section.section_id,
@@ -100,7 +103,7 @@ export function buildSoundboxMixPlan(
     ...(glued || live ? {
       master_compressor: { enable: 1, threshold: -16, ratio: 2, attack: 15, release: 120, makeup: 0 },
       master_limiter: { enable: 1, drive_db: 5.5, ceiling_db: -1.0, release_ms: 60.0 },
-    } : {}),
+    } : dry || wide ? { master_limiter: { enable: 1, drive_db: 0, ceiling_db: -1, release_ms: 60 } } : {}),
   };
 }
 

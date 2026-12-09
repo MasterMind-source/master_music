@@ -1,6 +1,7 @@
 import { swingGridBeat } from './arrangement-seam-core.js';
 import {
-  GenericGrooveAndHarmonyProvider, grooveProviders, instrumentRealizers, nearestOctave, voiceChord,
+  GenericGrooveAndHarmonyProvider, grooveProviders, instrumentRealizers, nearestOctave, voiceChord, V43_GROOVE_FEELS,
+  type MultiStyleGrooveFeel,
 } from './arrangement-seam-core.js';
 import type {
   GrooveGrid, InstrumentIdiomRealizer, RealizerInput, VoicingPlan,
@@ -101,6 +102,52 @@ class ModernGrooveProvider extends GenericGrooveAndHarmonyProvider {
     const [third, seventh] = guideIntervals(chord);
     return voiceChord({ ...chord, intervals: [0, third, seventh, ninthInterval(chord)] }, low, previous);
   }
+}
+
+class MultiStyleGrooveProvider extends GenericGrooveAndHarmonyProvider {
+  readonly provider_id: string;
+  readonly supported_meters;
+
+  constructor(readonly feel: MultiStyleGrooveFeel) {
+    super();
+    this.provider_id = `${feel}_provider`;
+    this.supported_meters = feel === 'electronic_four_on_floor' ? [simpleMeters[0]] : idiomMeters;
+  }
+
+  buildGrooveGrid(meter: StyleBlueprint['meter'], styleId: string, energy: number, changes?: readonly number[]): GrooveGrid {
+    const grid = super.buildGrooveGrid(meter, styleId, energy, changes);
+    const driving = this.feel === 'electronic_four_on_floor' || this.feel === 'rock_driving';
+    return {
+      ...grid, feel: this.feel,
+      ...(driving ? { primary_accents: grid.accent_steps, secondary_accents: [], phrase_breath_bars: [] } : {}),
+      ...(this.feel === 'orchestral_cinematic' && energy < 0.85 ? { phrase_breath_bars: [3] } : {}),
+    };
+  }
+
+  protected voiceHarmonyChord(chord: Chord, low: number, previous: readonly number[]): number[] {
+    const root = nearestOctave(chord.rootPc, low, 127, low);
+    const third = chord.intervals[1] ?? 7;
+    switch (this.feel) {
+      case 'rock_driving':
+        return root !== undefined && root + 12 <= 127 ? [root, root + 7, root + 12] : voiceChord(chord, low, previous);
+      case 'guofeng_pentatonic':
+        return root !== undefined && root + 14 <= 127 ? [root, root + 7, root + 14] : voiceChord(chord, low, previous);
+      case 'orchestral_cinematic':
+        return root !== undefined && root + 24 <= 127
+          ? [root, root + (chord.intervals[2] ?? 7), root + 12 + third, root + 24]
+          : voiceChord(chord, low, previous);
+      case 'electronic_four_on_floor': {
+        const intervals = [...new Set([...chord.intervals, ninthInterval(chord), 7, 12 + 9].map(pc))];
+        return voiceChord({ ...chord, intervals }, low, previous);
+      }
+    }
+  }
+}
+
+const multiStyleProviders = new Map(V43_GROOVE_FEELS.map((feel) => [feel, new MultiStyleGrooveProvider(feel)]));
+
+export function multiStyleGrooveProvider(feel: GrooveGrid['feel']) {
+  return feel && feel !== 'jazz_swing' && feel !== 'modern_groove' ? multiStyleProviders.get(feel) : undefined;
 }
 
 type BeatRange = { start: number; end: number };
@@ -360,11 +407,23 @@ export const walkingAndGrooveBassRealizer: InstrumentIdiomRealizer = {
       const root = nearestOctave(plan.bass_pitch, low, high, previous);
       if (root === undefined) continue;
       const modern = groove.feel === 'modern_groove';
-      const walk = !modern && !compound && (groove.feel === 'jazz_swing' || groove.swing_ratio > 0 || plan.intensity >= 0.72);
+      const walk = !modern && !compound && (groove.feel === 'jazz_swing' || groove.swing_ratio > 0);
+      const electronic = groove.feel === 'electronic_four_on_floor';
+      const rock = groove.feel === 'rock_driving';
+      const guofeng = groove.feel === 'guofeng_pentatonic';
+      const orchestral = groove.feel === 'orchestral_cinematic';
+      const energetic = plan.intensity >= 0.72;
+      const pulses = (divisions: number) => Array.from({ length: groove.beats_per_bar * divisions },
+        (_, i) => i * groove.steps_per_beat / divisions);
       const kick = MODERN_KICKS[(plan.bar - phraseStart) % PHRASE_BARS]!;
       const steps = modern ? [0, ...[3, 7, 10, 14].filter((step) => !kick.some((k) => k === step))]
-        : walk ? Array.from({ length: groove.beats_per_bar }, (_, beat) => beat * groove.steps_per_beat)
-          : compound ? [0, 6] : groove.beats_per_bar === 3 ? [0, 4, 8] : [0, 8];
+        : walk ? pulses(1)
+        : electronic ? pulses(energetic ? 4 : 2)
+        : rock || (orchestral && energetic) ? pulses(2)
+        : orchestral ? [0]
+        : guofeng || compound ? (groove.primary_accents.length > 1 ? groove.primary_accents : [0, 2 * groove.steps_per_beat])
+        : energetic ? (groove.beats_per_bar === 3 ? [0, 4, 8, 10] : [0, 6, 8, 14])
+        : groove.beats_per_bar === 3 ? [0, 4, 8] : [0, 8];
       const hits = patternOnsets(plan, groove, steps);
       const next = voicings[index + 1];
       const target = next ? nearestOctave(next.bass_pitch, low, high, root) ?? root : root;
@@ -387,13 +446,26 @@ export const walkingAndGrooveBassRealizer: InstrumentIdiomRealizer = {
               const options = reachable.length ? reachable : stepwise;
               pitch = options.find((p) => tones.includes(pc(p))) ?? options[0] ?? pitch;
             }
+          } else if (rock && next && hit === hits.length - 1) {
+            pitch = approach;
           } else {
-            pitch = hit % 2 ? nearestOctave(modern ? root : fifth, low, high, root + 4) ?? root : root;
+            const popPulse = energetic && !compound && !modern && !rock && !guofeng && !orchestral;
+            const useOctave = electronic ? hit % 2 === 1 : popPulse && hit % 4 === 2;
+            const useFifth = rock || orchestral ? hit % 4 === 3 : !electronic && !modern && hit % 2 === 1;
+            if (useOctave) {
+              const octave = root < (low + high) / 2 ? root + 12 : root - 12;
+              pitch = nearestOctave(root, low, high, octave) ?? root;
+            } else {
+              pitch = useFifth ? nearestOctave(fifth, low, high, root + 4) ?? root : root;
+            }
           }
         }
         const end = hits[hit + 1] ?? plan.end_beat;
         const velocity = Math.round(65 + 20 * plan.intensity - (hit ? 6 : 0));
-        const note = noteInRange(pitch, start, start + (end - start) * (modern ? 0.64 : walk ? 0.95 : 0.84), velocity, channel, range);
+        const gate = electronic ? 0.58 : rock ? 0.77 : modern ? 0.64
+          : walk || guofeng || orchestral ? 0.95 : 0.84;
+        const onset = walk ? swingGridBeat(start, groove) : start;
+        const note = noteInRange(pitch, onset, Math.min(plan.end_beat, onset + (end - start) * gate), velocity, channel, range);
         if (note) notes.push(note);
       }
       previous = pitch;
@@ -498,6 +570,42 @@ export const multiBarDrumsRealizer: InstrumentIdiomRealizer = {
         const note = noteInRange(pitch, onset, Math.min(end, onset + 0.1), velocity, channel, range);
         if (note) notes.push(note);
       };
+      if (groove.feel === 'guofeng_pentatonic' || groove.feel === 'orchestral_cinematic') {
+        const guofeng = groove.feel === 'guofeng_pentatonic';
+        if (plan.intensity >= 0.48) {
+          for (const [hit, step] of groove.primary_accents.entries()) {
+            add(hit ? 41 : 36, step / groove.steps_per_beat, strength - (guofeng ? 14 : 5));
+          }
+        }
+        if (guofeng && (plan.intensity >= 0.32 || position === 0)) {
+          add(76, compound ? 0.5 : 1, strength - 21);
+          if (plan.intensity >= 0.6 && !groove.phrase_breath_bars.includes(position)) add(77, beats - 0.5, strength - 19);
+        }
+        if (!guofeng && plan.intensity >= 0.75 && (position === 0 || turnaround)) add(49, 0, strength);
+        continue;
+      }
+      if (groove.feel === 'electronic_four_on_floor' || groove.feel === 'rock_driving') {
+        const electronic = groove.feel === 'electronic_four_on_floor';
+        const backbeats = compound ? [1.5] : beats === 3 ? [1, 2] : [1, 3];
+        const kicks = electronic ? [0, 1, 2, 3] : [0, compound ? 1.5 : 2, beats - 0.5];
+        for (const beat of kicks) add(36, beat, strength + 7);
+        for (const beat of backbeats) {
+          add(38, beat, strength + 4);
+          if (electronic) add(39, beat, strength - 2);
+        }
+        const division = electronic ? 4 : 2;
+        for (let hit = 0; hit < beats * division; hit += 1) {
+          const open = electronic ? hit % 4 === 2 : hit === beats * division - 1 && position % 2 === 1;
+          add(open ? 46 : 42, hit / division, strength - (open ? 10 : 21));
+        }
+        if (index === 0 && !electronic) add(49, 0, strength + 4);
+        if (position === PHRASE_BARS - 1) {
+          add(electronic ? 39 : 47, beats - 0.75, strength - 7);
+          add(electronic ? 38 : 45, beats - 0.5, strength - 3);
+          add(electronic ? 39 : 41, beats - 0.25, strength);
+        }
+        continue;
+      }
       const kicks = modern ? MODERN_KICKS[position]!.map((step) => step / 4)
         : [0, beats / 2, ...(position % 2 ? [beats - 0.5] : [])];
       for (const [hit, beat] of kicks.entries()) add(36, beat, strength + 6 - 6 * (hit > 0 ? 1 : 0));
@@ -528,6 +636,82 @@ export const multiBarDrumsRealizer: InstrumentIdiomRealizer = {
   },
 };
 
+type HarmonyIdiom = 'rock' | 'synth' | 'guofeng' | 'orchestral';
+
+function multiStyleHarmonyRealizer(realizer_id: string, idiom: HarmonyIdiom): InstrumentIdiomRealizer {
+  return {
+    realizer_id, supported_roles: ['harmony'], supported_meters: idiom === 'synth' ? [simpleMeters[0]] : idiomMeters,
+    ...(idiom === 'orchestral' ? { cc_controllers: [11] } : {}),
+    realize(input) {
+      const { voicings, range, channel, bpm } = planInput(input);
+      const [low, high] = input.pitch_corridor ?? [55, 88];
+      const notes: Note[] = [];
+      const cc: ControlChange[] = [];
+      for (const plan of voicings) {
+        if (plan.end_beat <= range.start || plan.start_beat >= range.end) continue;
+        const energetic = plan.intensity >= 0.72;
+        let pitches = fitVoicing(plan.pitches, low, high);
+        if (idiom === 'rock') {
+          const rootPc = plan.symbol ? parseChordSymbol(plan.symbol).rootPc : plan.pitches[0] ?? plan.bass_pitch;
+          const root = nearestOctave(rootPc, low, high - 12, low + 3);
+          pitches = root !== undefined ? [root, root + 7, root + 12] : fitVoicing([rootPc, rootPc + 7], low, high);
+        }
+        if (idiom === 'guofeng' && input.section_context?.pentatonic_pitch_classes) {
+          const scale = input.section_context.pentatonic_pitch_classes;
+          pitches = pitches.filter((pitch) => scale.includes(pc(pitch)));
+          const root = plan.pitches[0] ?? low;
+          for (const tone of scale) {
+            if (pitches.length >= 4) break;
+            if (pitches.some((pitch) => pc(pitch) === tone)) continue;
+            const pitch = nearestOctave(tone, low, high, root + 12);
+            if (pitch !== undefined) pitches.push(pitch);
+          }
+          pitches.sort((a, b) => a - b);
+        }
+        if (!pitches.length) continue;
+        const subdivision = idiom === 'synth' && energetic ? 4 : 2;
+        const pulsing = idiom === 'guofeng' || (idiom === 'rock' ? !energetic : energetic);
+        const steps = pulsing ? Array.from({ length: input.groove.beats_per_bar * subdivision },
+          (_, i) => i * input.groove.steps_per_beat / subdivision) : [];
+        const hits = patternOnsets(plan, input.groove, steps);
+        const phrasePosition = (plan.bar - voicings[0]!.bar) % PHRASE_BARS;
+        const breath = input.groove.phrase_breath_bars.includes(phrasePosition);
+        for (const [index, beat] of hits.entries()) {
+          const next = hits[index + 1] ?? plan.end_beat;
+          const gap = input.section_context?.lead_gaps.some(({ start, end }) => start <= beat && beat < end);
+          if (idiom === 'guofeng' && index % 2 && !gap &&
+              (input.leadNotes?.length || !energetic || breath)) continue;
+          const cycle = Math.max(1, 2 * (pitches.length - 1));
+          const phase = index % cycle;
+          const arp = idiom === 'guofeng' || (idiom === 'synth' && pulsing);
+          const tones = arp ? [pitches[Math.min(phase, cycle - phase)] ?? pitches[0]!] : pitches;
+          const gate = idiom === 'rock' && pulsing ? 0.48 : idiom === 'synth' && pulsing ? 0.66
+            : idiom === 'orchestral' && breath && index === hits.length - 1 ? 0.72 : 0.94;
+          for (const [voice, pitch] of tones.entries()) {
+            const delay = idiom === 'guofeng' && index ? 6 * bpm / 60000 : idiom === 'rock' && energetic ? voice * 0.015 : 0;
+            const note = noteInRange(pitch, beat + delay, beat + (next - beat) * gate,
+              Math.round(58 + 30 * plan.intensity + (gap ? 4 : 0) - voice * 3), channel, range);
+            if (note) notes.push(note);
+          }
+        }
+        if (idiom === 'orchestral') {
+          const start = Math.max(range.start, plan.start_beat);
+          const end = Math.min(range.end, plan.end_beat);
+          cc.push({ controller: 11, beat: start, value: Math.round(63 + 21 * plan.intensity), channel },
+            { controller: 11, beat: (start + end) / 2, value: Math.round(81 + 29 * plan.intensity), channel },
+            { controller: 11, beat: start + (end - start) * 0.9, value: Math.round(67 + 20 * plan.intensity), channel });
+        }
+      }
+      return { notes: sortedNotes(notes), cc };
+    },
+  };
+}
+
+const rockPowerChord = multiStyleHarmonyRealizer('rock_power_chord_realizer', 'rock');
+const synthArpPulse = multiStyleHarmonyRealizer('synth_arp_pulse_realizer', 'synth');
+const guofengPluckArp = multiStyleHarmonyRealizer('guofeng_pluck_arp_realizer', 'guofeng');
+const orchestralHarmony = multiStyleHarmonyRealizer('orchestral_harmony_realizer', 'orchestral');
+
 export interface ArrangementPreset {
   readonly preset_id: string;
   readonly provider_id: string;
@@ -545,6 +729,16 @@ const guitarBand = Object.freeze({ ...pianoBand, harmony: guitarFingerstyleReali
 const balanced = { default_policy_id: 'default_balanced', default_taste_profile_id: 'balanced_default' };
 const jazzSwingProvider = new JazzSwingProvider();
 const modernGrooveProvider = new ModernGrooveProvider();
+
+function multiStylePreset(
+  preset_id: string, feel: MultiStyleGrooveFeel, harmony: InstrumentIdiomRealizer,
+  default_policy_id: string, default_taste_profile_id = balanced.default_taste_profile_id,
+): ArrangementPreset {
+  return Object.freeze({
+    preset_id, provider_id: multiStyleProviders.get(feel)!.provider_id, default_policy_id, default_taste_profile_id,
+    realizer_ids: Object.freeze({ ...pianoBand, harmony: harmony.realizer_id }),
+  });
+}
 
 export const ARRANGEMENT_PRESETS = Object.freeze({
   pop_ballad_band: Object.freeze({
@@ -565,6 +759,10 @@ export const ARRANGEMENT_PRESETS = Object.freeze({
   modern_groove_rnb: Object.freeze({
     preset_id: 'modern_groove_rnb', provider_id: modernGrooveProvider.provider_id, realizer_ids: pianoBand, ...balanced,
   }),
+  electronic_synthwave: multiStylePreset('electronic_synthwave', 'electronic_four_on_floor', synthArpPulse, 'electronic_punch'),
+  band_rock_anthem: multiStylePreset('band_rock_anthem', 'rock_driving', rockPowerChord, 'rock_driving'),
+  guofeng_ensemble: multiStylePreset('guofeng_ensemble', 'guofeng_pentatonic', guofengPluckArp, 'guofeng_airy'),
+  orchestral_symphonic: multiStylePreset('orchestral_symphonic', 'orchestral_cinematic', orchestralHarmony, 'orchestral_wide', 'cinematic_dramatic'),
 } satisfies Record<string, ArrangementPreset>);
 
 export function resolveArrangementPreset(id: string): ArrangementPreset {
@@ -582,8 +780,9 @@ export function registerBuiltinIdiomSeams(): void {
   if (registered) return;
   grooveProviders.register(jazzSwingProvider);
   grooveProviders.register(modernGrooveProvider);
+  for (const provider of multiStyleProviders.values()) grooveProviders.register(provider);
   for (const realizer of [guitarFingerstyleRealizer, popPianoCompRealizer, walkingAndGrooveBassRealizer,
-    orchestralStringsRealizer, multiBarDrumsRealizer]) instrumentRealizers.register(realizer);
+    orchestralStringsRealizer, multiBarDrumsRealizer, rockPowerChord, synthArpPulse, guofengPluckArp, orchestralHarmony]) instrumentRealizers.register(realizer);
   registered = true;
 }
 

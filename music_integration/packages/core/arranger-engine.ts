@@ -449,9 +449,19 @@ export function sustainedMelody(notes: readonly Note[], cc: readonly ControlChan
 export function rearrangeSectionHarmony(
   section: StyleSectionBlueprint, grid: GrooveGrid, mode: StyleRecipe['harmony_layer']['reharmonize_mode'],
   style: StyleProfile, melody: readonly Note[], targetProgression: readonly string[],
+  tonality: { key: string; mode: StyleProfile['mode_hint'] } = { key: style.key_hint, mode: style.mode_hint },
 ): string[] {
   if (!mode || mode === 'keep') return [...section.harmony_progression];
-  const jazz = style.tags.some((tag) => tag === 'jazz' || tag === 'swing');
+  const isStyle = (...ids: string[]) => ids.includes(style.style_id) || style.tags.some((tag) => ids.includes(tag));
+  const pentatonic = isStyle('guofeng', 'pentatonic');
+  const rock = isStyle('band_rock', 'rock');
+  const electronic = isStyle('electronic');
+  const jazz = !pentatonic && !rock && !electronic && isStyle('jazz', 'swing', 'jazz_swing', 'lofi_jazz');
+  const checkMode = pentatonic || rock || electronic;
+  const tonic = checkMode ? parseChordSymbol(tonality.key + ':I').rootPc : 0;
+  const scaleIntervals = pentatonic ? (tonality.mode === 'minor' ? [0, 3, 5, 7, 10] : [0, 2, 4, 7, 9])
+    : tonality.mode === 'minor' ? [0, 2, 3, 5, 7, 8, 10] : [0, 2, 4, 5, 7, 9, 11];
+  const scale = scaleIntervals.map((interval) => pitchClass(tonic + interval));
   const cinematic = style.tags.some((tag) => tag === 'cinematic' || tag === 'orchestral');
   const beats = grid.beats_per_bar;
   let previous: number[] = [];
@@ -473,16 +483,32 @@ export function rearrangeSectionHarmony(
         return overlap > 0 && (overlap >= Math.min(0.5, span / 2) ||
           strongBeats.some((beat) => note.start <= beat && beat < release));
       }).map(({ pitch }) => pitchClass(pitch));
-      const compatible = (candidate: Chord) => important.every((tone) => chordTones(candidate).includes(tone));
+      const compatible = (candidate: Chord) => {
+        const tones = chordTones(candidate);
+        if (!important.every((tone) => tones.includes(tone))) return false;
+        if (original.bassPc !== undefined && candidate.bassPc !== original.bassPc) return false;
+        if (pentatonic && pitchClass(candidate.rootPc + 6) === original.rootPc) return false;
+        if (checkMode) {
+          // Recoloring may keep existing chord tones while introducing only scale tones.
+          const inherited = candidate.rootPc === original.rootPc ? chordTones(original) : [];
+          if (tones.some((tone) => !inherited.includes(tone) && !scale.includes(tone))) return false;
+          if (candidate.bassPc !== undefined && candidate.bassPc !== original.bassPc && !scale.includes(candidate.bassPc)) return false;
+        }
+        if (rock) return candidate.intervals.length <= 3 && candidate.intervals.includes(7);
+        return true;
+      };
       const root = PITCH_CLASSES[original.rootPc]!;
       const inversion = original.bassPc === undefined ? '' : '/' + PITCH_CLASSES[original.bassPc];
       const third = original.intervals[1];
       const minor = third === 3;
       const triad = original.intervals.length === 3 && original.intervals[2] === 7;
-      const suffixes = jazz ? minor ? ['m9', 'm7'] : ['maj9', 'maj7']
+      const suffixes = pentatonic ? minor ? ['m7', 'madd9', 'sus2'] : ['sus2', 'add9', '6']
+        : rock ? minor ? ['sus4', '5', 'm'] : ['sus4', '5', '']
+        : electronic ? minor ? ['m7', 'madd9'] : ['add9', 'sus2', 'maj7']
+        : jazz ? minor ? ['m9', 'm7'] : ['maj9', 'maj7']
         : cinematic ? minor ? ['madd9', 'm7'] : ['add9', 'sus2'] : minor ? ['m7', 'madd9'] : ['add9', 'sus4'];
       const color = triad ? suffixes.map((suffix) => root + suffix + inversion)
-        .find((candidate) => !important.length || compatible(parseChordSymbol(candidate))) : undefined;
+        .find((candidate) => compatible(parseChordSymbol(candidate))) : undefined;
       const baseline = color ?? symbol;
       const baseChord = parseChordSymbol(baseline);
       const motion = (chord: Chord) => {
