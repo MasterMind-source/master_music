@@ -86,11 +86,14 @@ test("/restyle and /fuse forward confirmed skeletons and announce real checkpoin
     },
   });
   const notify = (message: string) => notices.push(message);
-  await commands.run("restyle", "jazz_swing " + JSON.stringify({ source_skeleton, skeleton_confirmed: true }), notify);
-  await commands.run("fuse", JSON.stringify({ source_skeleton, style_recipe, skeleton_confirmed: true }), notify);
+  await commands.run("restyle", "jazz_swing " + JSON.stringify({ source_skeleton, skeleton_confirmed: true, balance_from_bundle_id: "reference.a", calibrate_band: true }), notify);
+  await commands.run("fuse", JSON.stringify({ source_skeleton, style_recipe, skeleton_confirmed: true, balance_from_bundle_id: "reference.b" }), notify);
   await commands.run("fuse", JSON.stringify({ style_recipe }), notify);
   assert.equal(calls.length, 2);
   assert.deepEqual(calls[0]?.source_skeleton, source_skeleton);
+  assert.equal(calls[0]?.balance_from_bundle_id, "reference.a");
+  assert.equal((calls[0]?.style_recipe as { mix_layer: { calibrate_band?: boolean } }).mix_layer.calibrate_band, true);
+  assert.equal(calls[1]?.balance_from_bundle_id, "reference.b");
   assert.equal((calls[0]?.style_recipe as typeof style_recipe).arrangement_layers.drums_groove, "jazz_combo_modular");
   assert.deepEqual(calls[1]?.style_recipe, style_recipe);
   assert.ok(notices.slice(0, 2).every((message) => message.includes("/checkpoint restore ckpt-v40 --rearrangement")));

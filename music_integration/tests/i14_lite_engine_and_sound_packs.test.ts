@@ -1,3 +1,4 @@
+import { gmSoundfont } from './fixtures/gm-soundfont.js';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
@@ -14,7 +15,6 @@ import { MusicService } from '../packages/mcp-server/tools.js';
 
 const liteBinary = path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine');
 const ardourBinary = process.env.ARDOUR_BINARY;
-const localSf2 = path.resolve(import.meta.dirname, '../../music_engine/wave0/0C_sf2_spike/control.sf2');
 const liteOnly = { skip: !existsSync(liteBinary) && 'Wave 2 release binary unavailable' };
 
 async function workspace(t: TestContext): Promise<string> {
@@ -103,9 +103,8 @@ test('I14 auto selects the engine and launches Lite with a clean child environme
   }
 });
 
-test('I14 Lite MCP v2 exposes ten tools and runs the Sound Pack lifecycle', {
-  skip: liteOnly.skip || (!existsSync(localSf2) && 'local SF2 Sound Pack fixture unavailable'),
-}, async (t) => {
+test('I14 Lite MCP v2 exposes ten tools and runs the Sound Pack lifecycle', liteOnly, async (t) => {
+  const localSf2 = gmSoundfont();
   const root = await workspace(t);
   const inputDir = path.join(root, 'input');
   const allowedDir = path.join(path.dirname(root), `mi-i14-allowed-${path.basename(root)}`);

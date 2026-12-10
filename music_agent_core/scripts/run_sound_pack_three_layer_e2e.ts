@@ -8,13 +8,13 @@ import { MCP_V2_TOOL_NAMES, McpCapabilityPort, StdioMcpClient } from "../package
 import { MusicInvariantsMemory } from "../packages/music-domain/src/music-memory.ts";
 import { capabilityResultBody, createMusicToolExecutor, V2_MUSIC_TOOL_NAMES } from "../packages/pi-core/src/v2-tools-contract.ts";
 import { redactSecretsAndHostPaths } from "../packages/runtime-core/src/security.ts";
-import { musicEngineEnv, residualMusicProcessIds } from "./music-engine-env.ts";
+import { gmTestSoundfont, musicEngineEnv, residualMusicProcessIds } from "./music-engine-env.ts";
 
 async function main() {
   const startedAt = Date.now();
   const engine = musicEngineEnv({ ...process.env, HME_ENGINE_KIND: process.env.HME_ENGINE_KIND ?? "lite" });
   const integration = resolve(process.env.MUSIC_INTEGRATION_DIR ?? "../music_integration");
-  const fixture = resolve("../music_engine/wave0/0C_sf2_spike/control.sf2");
+  const fixture = gmTestSoundfont();
   const workspace = await mkdtemp(join(tmpdir(), "music-pack-e2e-"));
   const port = new McpCapabilityPort(new StdioMcpClient({
     command: process.execPath,

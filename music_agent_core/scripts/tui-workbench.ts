@@ -7,7 +7,7 @@ import { reopenWorkbenchProject } from "../packages/pi-core/src/workbench-comman
 import type { MusicInvariantsMemory } from "../packages/music-domain/src/music-memory.ts";
 import { filterAllowedAudioDirs } from "../packages/runtime-core/src/audio-reference.ts";
 import { assertIsolatedEnvironment, assertIsolatedPath, redactSecretsAndHostPaths } from "../packages/runtime-core/src/security.ts";
-import { WorkbenchStateStore } from "../packages/runtime-core/src/workbench-state.ts";
+import { defaultWorkbenchRoot, WorkbenchStateStore } from "../packages/runtime-core/src/workbench-state.ts";
 import type { resolveTuiEngineConfig } from "./music-engine-env.ts";
 
 export { resolveAllowedAudioDirs, toAuthorizedAudioRef } from "../packages/runtime-core/src/audio-reference.ts";
@@ -34,9 +34,8 @@ export async function initTuiIsolation(taskId: string, customRoot?: string) {
   if (!taskId.trim() || taskId === "." || taskId === ".." || /[/\\\u0000-\u001f\u007f]/u.test(taskId)) {
     throw new Error("--task 需要不含路径分隔符的任务名");
   }
-  const slug = taskId.replace(/[^a-zA-Z0-9._-]+/gu, "_").replace(/^_+|_+$/gu, "");
-  const directory = !slug || slug === "." || slug === ".." ? "music-tui" : slug;
-  const root = resolve(customRoot ?? process.env.A07_ISOLATION_ROOT ?? process.env.ISOLATION_ROOT ?? join(workbenchesRoot, directory));
+  const root = resolve(customRoot ?? process.env.A07_ISOLATION_ROOT ?? process.env.ISOLATION_ROOT ??
+    await defaultWorkbenchRoot(workbenchesRoot, taskId));
   const env = {
     HOME: join(root, "home"),
     XDG_CONFIG_HOME: join(root, "xdg-config"),

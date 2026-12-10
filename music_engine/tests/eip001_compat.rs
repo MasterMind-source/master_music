@@ -15,9 +15,7 @@ fn public_protocol_catalog_timeline_summary_inspect() {
     let catalog = c.ok(json!({"op":"sound_catalog"}));
     assert_eq!(catalog["resources"].as_array().unwrap().len(), 5);
     assert_eq!(discover["sound_catalog"], catalog["resources"]);
-    assert!(
-        catalog["resources"][0]["presets"].as_array().unwrap().len() >= 28
-    );
+    assert!(catalog["resources"][0]["presets"].as_array().unwrap().len() >= 28);
     assert_eq!(
         catalog["resources"][0]["presets"]
             .as_array()

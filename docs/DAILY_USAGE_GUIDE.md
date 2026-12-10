@@ -1,4 +1,4 @@
-# MASTER_MUSIC V3.7 日常使用与运维手册
+# MASTER_MUSIC V4.4 日常使用与运维手册
 
 ## 1. 启动 `MASTER_MUSIC` 交互式音乐工作台
 
@@ -21,7 +21,7 @@ cd music_agent_core
 
 - **引擎路由**：`--engine lite|ardour|auto` > `HME_ENGINE_KIND` > 任务偏好 `default_engine` > 默认 `lite`（`HME_BINARY` 可覆盖 Lite 二进制路径）。
 - **运行模式**：`--mode offline` 仅启动隔离界面；`--plain --mode mcp` 适用于管道输入与纯文本交互；`--tui-mode alt-screen` 切换全屏。
-- **持久化隔离**：同一任务复用 `build/workbench/<taskId>`（`pi-sessions/` 存对话，`workbench_state.json` 存工程/音源包/主混音 WAV 槽位，`audio_readings.json` 独立存参考曲阅读与人工校准，`music_invariants.json` 严格只存工程不变量快照）。
+- **持久化隔离**：任务默认保存在 `build/workbench/` 下。中文名、空格等需要编码的任务使用独立目录。已有状态文件可确认归属的旧任务沿用原目录。用原任务名即可续开（`pi-sessions/` 存对话，`workbench_state.json` 存工程/音源包/主混音 WAV 槽位，`audio_readings.json` 独立存参考曲阅读与人工校准，`music_invariants.json` 严格只存工程不变量快照）。
 
 ---
 
@@ -55,11 +55,18 @@ cd music_agent_core
 
 ---
 
-## 3. 可选挂载社区扒谱引擎（V3.7）
+### 2.3 参考曲、风格与音色包
+
+- `/imitate last` 预览刚读入的参考曲，`/imitate save` 保存。低置信度预览需要显式追加 `allow-low-confidence`。用 `/imitate matches` 查看音色建议，`/imitate generate` 在空工程中生成。对参考曲执行 `/read fix` 会使关联的旧素材失效。
+- 已有工程可执行 `/restyle mandopop_ballad <JSON>`。JSON 必须提供 `source_skeleton` 和 `skeleton_confirmed: true`。需要校准时可加 `"calibrate_band": true`，或用 `"balance_from_bundle_id": "<bundle_id>"` 指定参考素材。工作台会返回恢复检查点的命令。
+- `/fuse <JSON>` 使用同样的源曲骨架，并接受完整的 `style_recipe`。配方可分别指定曲式、和声、伴奏型、音色和混音。
+- `/pack catalog` 浏览可安装音色包。`/pack install <pack_id>` 先展示来源、大小和许可，用户在编辑器中提交带确认令牌的命令后才开始安装。
+
+## 3. 可选挂载社区扒谱引擎
 
 系统在未配置外部模型时默认零依赖运行 `deterministic_draft`。若需启用 **Basic Pitch ONNX**（轻量复音）或 **HTDemucs + Basic Pitch**（全混音分轨多轨，支持 NVIDIA CUDA GPU）：
 
-1. 在独立隔离目录（切勿污染四仓或宿主系统 Python）创建 Python 3.11/3.12 虚拟环境并安装依赖：
+1. 在独立隔离目录（与宿主系统 Python 隔离）创建 Python 3.11/3.12 虚拟环境并安装依赖：
    ```bash
    uv venv --python 3.11 /path/to/amt_runtime/venv
    uv pip install --python /path/to/amt_runtime/venv/bin/python \
@@ -69,7 +76,7 @@ cd music_agent_core
    ```
 2. 预先将离线模型权重放置于只读目录 `/path/to/amt_runtime/models/`：
    - `basic_pitch/nmp.onnx`（来自 `basic_pitch/saved_models/icassp_2022/nmp.onnx`）
-   - `hub/checkpoints/955717e8-8726e21a.th`（或 `htdemucs/demucs.th`）
+   - `hub/checkpoints/955717e8-8726e21a.th`（四分轨，也支持 `htdemucs/demucs.th`）或 `hub/checkpoints/5c90dfd2-34c22ccb.th`（六分轨）
    - 设为只读权限：`chmod -R a-w /path/to/amt_runtime/models`
 3. 启动工作台时通过环境变量注入：
    ```bash
@@ -95,8 +102,6 @@ cd music_agent_core
    ```bash
    npm run check
    HME_ENGINE_KIND=lite bash scripts/run_all_tests.sh
-   # 提交前清理 run_all_tests.sh 刷新的带时间戳样例文件
-   git checkout -- docs/experiments examples/contract_samples
    ```
 
 ---

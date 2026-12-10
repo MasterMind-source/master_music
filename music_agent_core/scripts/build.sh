@@ -3,13 +3,21 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$ROOT/scripts/check_env.sh"
 BUILD="$ROOT/build/pi-v1.7.0"
+# A distributed prebuild can exist without the optional, read-only source checkout.
+packages=(telemetry schema chord tui codemode mcp ai durable env agent coding-agent)
+for input in package.json package-lock.json tsconfig.json tsconfig.base.json scripts "${packages[@]/#/packages/}"; do
+  if [[ ! -e "$ROOT/reference/pi/$input" ]]; then
+    echo "Missing Pi v1.7.0 source: reference/pi/$input. Existing runtime left untouched." >&2
+    exit 1
+  fi
+done
 if [[ -e "$BUILD" ]]; then chmod -R u+w "$BUILD" || true; fi
 rm -rf "$BUILD"
 mkdir -p "$BUILD/packages"
 # Copy only the coding-agent dependency closure needed for the controlled build.
 cp --no-preserve=mode,ownership "$ROOT/reference/pi/package.json" "$ROOT/reference/pi/package-lock.json" "$ROOT/reference/pi/tsconfig.json" "$ROOT/reference/pi/tsconfig.base.json" "$BUILD/"
 cp -R --no-preserve=mode,ownership "$ROOT/reference/pi/scripts" "$BUILD/scripts"
-for package in telemetry schema chord tui codemode mcp ai durable env agent coding-agent; do
+for package in "${packages[@]}"; do
   cp -R --no-preserve=mode,ownership "$ROOT/reference/pi/packages/$package" "$BUILD/packages/$package"
 done
 # Build output and dependencies stay under git-ignored build/; reference/pi remains untouched.

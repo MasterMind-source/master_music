@@ -4,6 +4,7 @@ import { EventEmitter, once } from "node:events";
 import fs, { existsSync } from "node:fs";
 import { link, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
+import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setImmediate, setTimeout } from "node:timers/promises";
@@ -22,7 +23,7 @@ import { LocalAudioPlayer, resolveSafeWorkspaceWav } from "../packages/runtime-c
 import { IsolatedPreferenceStore } from "../packages/runtime-core/src/preferences.ts";
 import { ModelRouter } from "../packages/runtime-core/src/resilience.ts";
 import { RuntimeEngine } from "../packages/runtime-core/src/runtime.ts";
-import { listWorkbenchTasks, WorkbenchStateStore } from "../packages/runtime-core/src/workbench-state.ts";
+import { defaultWorkbenchRoot, listWorkbenchTasks, WorkbenchStateStore } from "../packages/runtime-core/src/workbench-state.ts";
 import { musicEngineEnv, residualMusicProcessIds, resolveTuiEngineConfig } from "../scripts/music-engine-env.ts";
 
 const projectRoot = resolve(import.meta.dirname, "..");
@@ -773,4 +774,20 @@ test("V3.4 real Lite + MCP import an original HQ manifest and reopen a saved pro
     }));
     assert.deepEqual(surviving.filter(Boolean), []);
   }
+});
+
+
+test("distinct task names keep separate default workspaces and resume identified legacy tasks", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "task-names-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const directory = (name: string) => defaultWorkbenchRoot(root, name);
+  const names = ["春雨", "秋雨", "music-tui", "a b", "a_b", "_a_b_"];
+  assert.equal(new Set(await Promise.all(names.map(directory))).size, names.length);
+  assert.equal(await directory("a_b"), join(root, "a_b"));
+  // Before V4.4 alignment, all Chinese-only names used music-tui.
+  const legacy = join(root, "music-tui");
+  await new WorkbenchStateStore(legacy, "春雨", "lite").update({ active_project_ref: "projects/spring" });
+  assert.equal(await directory("春雨"), legacy);
+  assert.notEqual(await directory("秋雨"), legacy);
+  assert.notEqual(await directory("music-tui"), legacy);
 });

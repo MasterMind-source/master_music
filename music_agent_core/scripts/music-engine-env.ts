@@ -1,12 +1,20 @@
 import { execFileSync } from "node:child_process";
-import { statSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import type { UserMusicPreferences } from "../packages/runtime-core/src/preferences.ts";
 
 const liteBinary = resolve(import.meta.dirname, "../../music_engine/target/release/music-engine");
 
-function isEngineFile(path: string): boolean {
+function isRegularFile(path: string): boolean {
   return statSync(path, { throwIfNoEntry: false })?.isFile() ?? false;
+}
+
+export function gmTestSoundfont(): string {
+  const file = [process.env.HME_TEST_SF2, "/usr/share/soundfonts/FluidR3_GM.sf2",
+    "/usr/share/sounds/sf2/FluidR3_GM.sf2", "/usr/share/soundfonts/default.sf2"]
+    .find((candidate) => candidate && isRegularFile(candidate));
+  if (!file) throw new Error("Set HME_TEST_SF2 to a GM SoundFont or install FluidR3_GM.sf2");
+  return realpathSync(file);
 }
 
 export function resolveTuiEngineConfig({ cliEngine, cliBackend, mode, preferences, env = process.env }: {
@@ -31,7 +39,7 @@ export function resolveTuiEngineConfig({ cliEngine, cliBackend, mode, preference
 }
 
 export function assertTuiEngineBinary(config: ReturnType<typeof resolveTuiEngineConfig>): void {
-  if (isEngineFile(config.binary)) return;
+  if (isRegularFile(config.binary)) return;
   throw new Error(config.kind === "lite"
     ? "Lite 引擎二进制缺失。请运行 make build 或通过 HME_BINARY 指定构建产物。"
     : "Ardour 引擎二进制缺失。请检查 HME_BINARY 或 ARDOUR_BINARY。");

@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
 import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -10,7 +9,7 @@ import { MusicInvariantsMemory } from "../packages/music-domain/src/music-memory
 import {
   capabilityResultBody, createMusicToolExecutor, V2_MUSIC_TOOL_NAMES, v2ToolSchemas, type V2MusicToolName,
 } from "../packages/pi-core/src/v2-tools-contract.ts";
-import { musicEngineEnv, residualMusicProcessIds } from "../scripts/music-engine-env.ts";
+import { gmTestSoundfont, musicEngineEnv, residualMusicProcessIds } from "../scripts/music-engine-env.ts";
 
 const formats = ["sf2", "wavkit", "sfz"] as const;
 
@@ -74,9 +73,7 @@ type Probe = {
 
 test("A19 Agent Core → stdio MCP → Lite renders an SF2, WavKit and SFZ Sound Pack", {
   timeout: 90_000,
-  skip: !existsSync(resolve(import.meta.dirname, "../../music_engine/wave0/0C_sf2_spike/control.sf2"))
-    ? "local SF2 Sound Pack fixture unavailable"
-    : process.env.HME_ENGINE_KIND === "ardour" ? "requires the Lite engine" : false,
+  skip: process.env.HME_ENGINE_KIND === "ardour" ? "requires the Lite engine" : false,
 }, async (t) => {
   const build = resolve(import.meta.dirname, "../build");
   await mkdir(build, { recursive: true });
@@ -131,7 +128,7 @@ test("A19 Agent Core → stdio MCP → Lite renders an SF2, WavKit and SFZ Sound
   const defaultGainDb = -12;
   await mkdir(join(packDir, "drums"), { recursive: true });
   await Promise.all([
-    copyFile(resolve(import.meta.dirname, "../../music_engine/wave0/0C_sf2_spike/control.sf2"), join(packDir, "lead.sf2")),
+    copyFile(gmTestSoundfont(), join(packDir, "lead.sf2")),
     writeFile(join(packDir, "drums/kick.wav"), sampleWav(104, 0.26)),
     writeFile(join(packDir, "drums/kit.json"), JSON.stringify({
       name: "A19 Kit", version: 1, zones: [{ note: 36, sample: "kick.wav" }],

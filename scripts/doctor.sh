@@ -37,7 +37,11 @@ check 'ffmpeg' has_command ffmpeg
 check 'Audio player (pw-play/paplay/ffplay/aplay)' has_audio_player
 check 'music_engine/target/release/music-engine' test -x "$root/music_engine/target/release/music-engine"
 check 'music_agent_core/build/pi-v1.7.0' test -f "$root/music_agent_core/build/pi-v1.7.0/packages/coding-agent/dist/index.js"
-check 'music_agent_core/build/hq_sound_packs' test -d "$root/music_agent_core/build/hq_sound_packs"
+if [[ -d "$root/music_agent_core/build/hq_sound_packs" ]]; then
+  printf 'OK       HQ Sound Pack directory\n'
+else
+  printf 'ABSENT   HQ Sound Pack directory (created at workbench startup)\n'
+fi
 if [[ -d "$root/.amt_runtime" ]]; then
   printf 'OK       .amt_runtime (optional)\n'
 else

@@ -1,10 +1,13 @@
 # 共享契约目录
 
-`contracts/` 是三个 V2 子项目共同使用的根级规范入口，也是公开边界语义的权威来源。它不是第四个业务模块，不放生产实现，不要求成为独立 Git 仓库。
+三个子项目在此记录公开接口的语义与审批状态，并共同维护音色包元数据。两个 TypeScript 子项目通过 `sound-registry` 包读取同一份索引。各项目的内部类型、测试工具和实现由各自维护。
 
-本目录只记录经过研究、提案和评审的跨项目约定。各子项目可以保留自己的内部类型、测试工具和实现；私有副本不能成为第二个公开权威来源。
+## 当前实现与契约状态
 
-## 当前状态
+- 已批准的 EIP-001 和 AIP-001 版本见[接口登记索引](interface-index.md)。产品功能版本与契约版本分别维护。
+- 后续增量见[参考曲素材](integration-agent/V39_reference_workflow.md)和[分层编曲与响度校准](integration-agent/V40_learned_arrangement_balance.md)。[开放音色索引](sound-registry/open_sound_index.json)提供共用的音色包元数据。
+
+## R01 初始提案记录
 
 - R01 只形成待人工批准的 L0 架构原则，相关文档保持 `PROPOSED` 或 `DRAFT`。
 - R01 不冻结具体协议、数据结构、Schema、错误码、语言、框架、容器或目录结构。

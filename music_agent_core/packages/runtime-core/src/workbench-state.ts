@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { assertIsolatedPath, redactSecretsAndHostPaths } from "./security.ts";
@@ -57,6 +57,26 @@ async function readState(file: string): Promise<WorkbenchState | undefined> {
   } catch {
     return undefined;
   }
+}
+
+/** Preserve identifiable legacy tasks while keeping new names that share a slug apart. */
+export async function defaultWorkbenchRoot(parent: string, taskId: string): Promise<string> {
+  const slug = taskId.replace(/[^a-zA-Z0-9._-]+/gu, "_").replace(/^_+|_+$/gu, "");
+  const legacyName = !slug || slug === "." || slug === ".." ? "music-tui" : slug;
+  const legacy = join(parent, legacyName);
+  // @ never occurs in a legacy slug, so a literal task name cannot alias this directory.
+  const unique = join(parent, "@task-" + createHash("sha256").update(taskId).digest("hex"));
+  assertIsolatedPath(parent, unique);
+  try {
+    if ((await lstat(unique)).isDirectory()) return unique;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  const stateFile = join(legacy, "workbench_state.json");
+  assertIsolatedPath(parent, stateFile);
+  const state = await readState(stateFile);
+  if (state) return state.task_id === taskId ? legacy : unique;
+  return taskId === legacyName ? legacy : unique;
 }
 
 export class WorkbenchStateStore {

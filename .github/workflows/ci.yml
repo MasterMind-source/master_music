@@ -12,6 +12,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
@@ -29,12 +31,17 @@ jobs:
           fi
       - name: Test and build Rust Lite
         working-directory: music_engine
-        run: cargo test --locked && cargo build --release --locked
+        run: cargo fmt --all --check && cargo test --locked && cargo build --release --locked
       - name: Check Music Integration
         working-directory: music_integration
         env:
           HME_BINARY: ${{ github.workspace }}/music_engine/target/release/music-engine
         run: npm ci && npm run typecheck && npm test
-      - name: Typecheck Music Agent Core
+      - name: Check Music Agent Core and workbench contracts
         working-directory: music_agent_core
-        run: npm ci && npm run typecheck
+        run: |
+          npm ci
+          npm run typecheck
+          npm run contract-samples
+          node --experimental-strip-types --test --test-name-pattern="distinct task names" tests/v34_tui_workbench.test.ts
+          node --experimental-strip-types --test tests/v39_reference_workflow.test.ts tests/v40_style_fusion_rearrange.test.ts

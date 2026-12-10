@@ -1,6 +1,6 @@
+import { gmSoundfont } from './fixtures/gm-soundfont.js';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
-import { existsSync } from 'node:fs';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -10,7 +10,6 @@ import type { SessionSummary } from '../packages/core/contracts.js';
 import { parseMidiBuffer } from '../packages/core/midi-io.js';
 
 const binary = process.env.HME_BINARY ?? path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine');
-const controlSf2 = path.resolve(import.meta.dirname, '../../music_engine/wave0/0C_sf2_spike/control.sf2');
 const sampleRate = 48000;
 
 function wavHeader(frames: number): Buffer {
@@ -98,9 +97,8 @@ const keys = { sound_id: 'pack.keys', preset_id: 'sfz.default', midi_channel: 0 
 const lead = { sound_id: 'pack.lead', preset_id: 'sf2.b0.p0', midi_channel: 0 };
 const diagnostics = { fil_type: 1, offset: 1 };
 
-test('I17 MCP renders and audits a mixed SF2, WavKit and SFZ Sound Pack with Lite', {
-  skip: !existsSync(controlSf2) && 'local SF2 Sound Pack fixture unavailable',
-}, async (t) => {
+test('I17 MCP renders and audits a mixed SF2, WavKit and SFZ Sound Pack with Lite', async (t) => {
+  const controlSf2 = gmSoundfont();
   const { workspace, client, call, sound, enginePids } = await startMcp(t);
   const { tools } = await client.listTools();
   assert.deepEqual(tools.map(({ name }) => name).sort(), [
@@ -149,7 +147,7 @@ test('I17 MCP renders and audits a mixed SF2, WavKit and SFZ Sound Pack with Lit
       { sound_id: keys.sound_id, path: 'keys.sfz', format: 'sfz' },
     ],
     roles: {
-      lead: { sound_id: lead.sound_id, default_gain_db: -12 },
+      lead: { ...lead, default_gain_db: -12 },
       drums: { sound_id: kit.sound_id, default_gain_db: -12 },
       harmony: { sound_id: keys.sound_id, default_gain_db: -12 },
     },
