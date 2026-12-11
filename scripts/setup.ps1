@@ -1,0 +1,231 @@
+[CmdletBinding()]
+param(
+    [switch]$SkipInstallDeps,
+    [switch]$SkipDesktop,
+    [switch]$Force,
+    [switch]$Package,
+    [switch]$Start,
+    [switch]$InstallApp,
+    [switch]$Help
+)
+
+$ErrorActionPreference = 'Stop'
+if ($Help) {
+    @'
+Usage: powershell -ExecutionPolicy Bypass -File scripts\setup.ps1 [options]
+  -SkipInstallDeps  Use the installed toolchain and decoder files.
+  -SkipDesktop      Prepare the engine and integration layer only.
+  -Force            Reinstall npm dependencies.
+  -Package          Build the Windows installer.
+  -InstallApp       Build and silently install the Windows installer.
+  -Start            Launch the installed app with -InstallApp, or start from source.
+  -Help             Show this help.
+'@
+    return
+}
+if ($SkipDesktop -and ($Package -or $InstallApp -or $Start)) {
+    throw '-SkipDesktop cannot be used with -Package, -InstallApp or -Start.'
+}
+
+function Update-SessionPath {
+    $paths = @(
+        (Join-Path $env:ProgramFiles 'nodejs')
+        (Join-Path $env:USERPROFILE '.cargo\bin')
+        ([Environment]::GetEnvironmentVariable('Path', 'Machine'))
+        ([Environment]::GetEnvironmentVariable('Path', 'User'))
+    )
+    $env:Path = ($paths + ($env:Path -split ';') | Where-Object { $_ } | Select-Object -Unique) -join ';'
+}
+
+function Test-Node {
+    if (!(Get-Command node.exe -ErrorAction SilentlyContinue)) { return $false }
+    $version = & node.exe --version
+    return ($LASTEXITCODE -eq 0 -and $version -match '^v(\d+)\.' -and [int]$Matches[1] -ge 24)
+}
+
+function Test-GnuTools($Directory) {
+    return (Test-Path -LiteralPath (Join-Path $Directory 'dlltool.exe') -PathType Leaf) -and
+        (Test-Path -LiteralPath (Join-Path $Directory 'as.exe') -PathType Leaf)
+}
+
+function Add-RustToolsToPath($Temp, $GnuTools) {
+    if (!(Get-Command rustc.exe -ErrorAction SilentlyContinue)) { return }
+    $targetLib = & rustc.exe --print target-libdir
+    if ($LASTEXITCODE -ne 0 -or !$targetLib) { return }
+    $tools = Join-Path (Split-Path $targetLib) 'bin\self-contained'
+    if (!(Test-Path -LiteralPath (Join-Path $tools 'dlltool.exe'))) { return }
+    if (Test-GnuTools $tools) {
+        $env:Path = "$tools;$env:Path"
+        return
+    }
+    $existing = Get-Command dlltool.exe -ErrorAction SilentlyContinue
+    if ($existing -and (Test-GnuTools (Split-Path $existing.Source))) { return }
+
+    if (!(Test-GnuTools $GnuTools) -and !$SkipInstallDeps) {
+        # GNU dlltool resolves its assembler alongside its own executable.
+        $archive = Join-Path $Temp 'w64devkit.7z.exe'
+        Get-Download 'https://github.com/skeeto/w64devkit/releases/download/v2.12.0/w64devkit-x64-2.12.0.7z.exe' $archive
+        $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+        if ($hash -ne '1d4842404cc394b15e49978707e8995c8ba29da366bcd2c34561381ddd556d5e') {
+            throw 'The GNU binutils archive failed SHA-256 verification.'
+        }
+        Invoke-CheckedProcess $archive "-y -o`"$Temp`""
+        New-Item -ItemType Directory -Path $GnuTools -Force | Out-Null
+        Copy-Item -LiteralPath (Join-Path $Temp 'w64devkit\bin\as.exe'), (Join-Path $Temp 'w64devkit\bin\dlltool.exe') -Destination $GnuTools -Force
+    }
+    if (Test-GnuTools $GnuTools) { $env:Path = "$GnuTools;$env:Path" }
+}
+
+function Invoke-CheckedProcess($File, $Arguments) {
+    $process = Start-Process -FilePath $File -ArgumentList $Arguments -Wait -PassThru
+    if ($process.ExitCode -ne 0) { throw "$File exited with $($process.ExitCode)" }
+}
+
+function Get-Download($Url, $Destination) {
+    Write-Host "Downloading $Url"
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        & curl.exe --fail --location --silent --show-error --connect-timeout 30 --max-time 600 --output $Destination $Url
+        if ($LASTEXITCODE -eq 0) { return }
+        if ($attempt -lt 3) { Start-Sleep -Seconds $attempt }
+    }
+    throw "Download failed: $Url"
+}
+
+function Install-Node($Temp) {
+    if (Get-Command winget.exe -ErrorAction SilentlyContinue) {
+        # Winget's source may be unavailable, especially in a fresh SSH session.
+        try {
+            $winget = Start-Process winget.exe -ArgumentList @(
+                'install', '--id', 'OpenJS.NodeJS.LTS', '--exact', '--source', 'winget',
+                '--scope', 'machine', '--silent', '--disable-interactivity',
+                '--accept-package-agreements', '--accept-source-agreements'
+            ) -PassThru
+            if (!$winget.WaitForExit(120000)) {
+                Write-Host "Winget timed out. Trying the official Node.js MSI."
+                & taskkill.exe /PID $winget.Id /T /F | Out-Null
+            } elseif ($winget.ExitCode -ne 0) {
+                Write-Host "Winget exited with $($winget.ExitCode). Trying the official Node.js MSI."
+            }
+        } catch {
+            Write-Host "Winget unavailable: $($_.Exception.Message)"
+        }
+        Update-SessionPath
+        if (Test-Node) { return }
+    }
+
+    $index = Join-Path $Temp 'node-index.json'
+    Get-Download 'https://nodejs.org/dist/index.json' $index
+    $release = (Get-Content -Raw $index | ConvertFrom-Json) |
+        Where-Object { $_.version -like 'v24.*' -and $_.lts -and $_.files -contains 'win-x64-msi' } |
+        Select-Object -First 1
+    if (!$release) { throw 'Node.js 24 LTS x64 MSI was not found.' }
+    $msi = Join-Path $Temp 'node.msi'
+    Get-Download "https://nodejs.org/dist/$($release.version)/node-$($release.version)-x64.msi" $msi
+    $log = Join-Path $Temp 'node-msi.log'
+    $installer = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /norestart /L*v `"$log`"" -Wait -PassThru
+    if ($installer.ExitCode -notin @(0, 3010)) {
+        Get-Content $log -Tail 30
+        throw "Node.js MSI exited with $($installer.ExitCode)"
+    }
+    Update-SessionPath
+}
+
+function Install-Rust($Temp) {
+    $msvc = [bool](Get-Command cl.exe -ErrorAction SilentlyContinue)
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    if (!$msvc -and (Test-Path $vswhere)) {
+        $msvc = [bool](& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)
+    }
+    $hostTriple = if ($msvc) { 'x86_64-pc-windows-msvc' } else { 'x86_64-pc-windows-gnu' }
+    $installer = Join-Path $Temp 'rustup-init.exe'
+    Get-Download 'https://win.rustup.rs/x86_64' $installer
+    Write-Host "Installing Rust stable ($hostTriple)"
+    & $installer -y --default-host $hostTriple --default-toolchain "stable-$hostTriple"
+    if ($LASTEXITCODE -ne 0) { throw "rustup-init exited with $LASTEXITCODE" }
+    Update-SessionPath
+}
+
+function Test-DecoderDirectory($Directory) {
+    if (!$Directory) { return $false }
+    foreach ($file in @('ffmpeg.exe', 'ffprobe.exe', 'LICENSE.txt')) {
+        if (!(Test-Path -LiteralPath (Join-Path $Directory $file) -PathType Leaf)) { return $false }
+    }
+    return $true
+}
+
+function Install-Decoders($Temp, $Directory) {
+    $zip = Join-Path $Temp 'ffmpeg.zip'
+    try {
+        Get-Download 'https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip' $zip
+    } catch {
+        Get-Download 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' $zip
+    }
+    $expanded = Join-Path $Temp 'ffmpeg'
+    Expand-Archive -LiteralPath $zip -DestinationPath $expanded
+    $release = Get-ChildItem -LiteralPath $expanded -Directory | Select-Object -First 1
+    $stage = Join-Path $Temp 'decoders'
+    New-Item -ItemType Directory -Path $stage | Out-Null
+    Copy-Item -LiteralPath (Join-Path $release.FullName 'bin\ffmpeg.exe'), (Join-Path $release.FullName 'bin\ffprobe.exe') -Destination $stage
+    $license = Get-ChildItem -LiteralPath $release.FullName -File |
+        Where-Object { $_.Name -in @('LICENSE', 'LICENSE.txt') } | Select-Object -First 1
+    if (!$license) { throw 'The FFmpeg archive does not contain its license.' }
+    Copy-Item -LiteralPath $license.FullName -Destination (Join-Path $stage 'LICENSE.txt')
+    New-Item -ItemType Directory -Path $Directory -Force | Out-Null
+    Copy-Item -Path (Join-Path $stage '*') -Destination $Directory -Force
+}
+
+function Invoke-NodeScript([string[]]$Arguments) {
+    & node.exe @Arguments
+    if ($LASTEXITCODE -ne 0) { throw "node $($Arguments[0]) exited with $LASTEXITCODE" }
+}
+
+Update-SessionPath
+$cache = Join-Path $env:LOCALAPPDATA 'MasterMusic\decoders'
+$gnuTools = Join-Path $env:LOCALAPPDATA 'MasterMusic\toolchains\gnu'
+Push-Location (Join-Path $PSScriptRoot '..')
+$temp = Join-Path ([IO.Path]::GetTempPath()) ('MasterMusic-' + [guid]::NewGuid())
+try {
+    if (!$SkipInstallDeps) {
+        New-Item -ItemType Directory -Path $temp | Out-Null
+        if (!(Test-Node)) { Install-Node $temp }
+        if (!(Get-Command rustc.exe -ErrorAction SilentlyContinue) -or !(Get-Command cargo.exe -ErrorAction SilentlyContinue)) {
+            Install-Rust $temp
+        }
+        if (!$SkipDesktop -and !(Test-DecoderDirectory $env:MUSIC_DECODER_DIR) -and !(Test-DecoderDirectory $cache)) {
+            Install-Decoders $temp $cache
+        }
+    }
+    Add-RustToolsToPath $temp $gnuTools
+    if (Test-DecoderDirectory $env:MUSIC_DECODER_DIR) {
+        $env:Path = (Resolve-Path -LiteralPath $env:MUSIC_DECODER_DIR).Path + ';' + $env:Path
+    } elseif (Test-DecoderDirectory $cache) {
+        $env:MUSIC_DECODER_DIR = $cache
+        $env:Path = "$cache;$env:Path"
+    }
+
+    if ($Package -or $InstallApp) {
+        $arguments = @('scripts/package.mjs')
+    } else {
+        $arguments = @('scripts/setup.mjs')
+        if ($SkipDesktop) { $arguments += '--skip-desktop' }
+    }
+    if ($Force) { $arguments += '--force' }
+    Invoke-NodeScript $arguments
+    if ($InstallApp) {
+        $setup = Get-ChildItem music_desktop/out/make -Filter '*Setup.exe' -File -Recurse |
+            Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        if (!$setup) { throw 'Windows Setup.exe was not found.' }
+        Invoke-CheckedProcess $setup.FullName '--silent'
+        $manifest = Get-Content music_desktop/package.json -Raw | ConvertFrom-Json
+        $exe = Join-Path $env:LOCALAPPDATA "master_music\app-$($manifest.version)\master-music-desktop.exe"
+        if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Installed executable missing: $exe" }
+        Write-Host "Installed: $exe"
+    }
+    if ($Start) {
+        if ($InstallApp) { Start-Process -FilePath $exe }
+        else { Invoke-NodeScript @('scripts/desktop.mjs') }
+    }
+} finally {
+    Pop-Location
+    if (Test-Path -LiteralPath $temp) { Remove-Item -LiteralPath $temp -Recurse -Force }
+}

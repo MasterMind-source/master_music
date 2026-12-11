@@ -4,6 +4,21 @@ mod fixtures;
 #[allow(unused_imports)]
 pub use fixtures::{flac, riff_chunk, sf2_fixture, wav};
 
+#[cfg(unix)]
+#[allow(unused_imports)]
+pub use std::os::unix::fs::{symlink as symlink_dir, symlink as symlink_file};
+#[cfg(windows)]
+pub fn symlink_dir(target: impl AsRef<Path>, link: impl AsRef<Path>) -> std::io::Result<()> {
+    let target: std::path::PathBuf = target.as_ref().components().collect();
+    std::os::windows::fs::symlink_dir(target, link)
+}
+
+#[cfg(windows)]
+pub fn symlink_file(target: impl AsRef<Path>, link: impl AsRef<Path>) -> std::io::Result<()> {
+    let target: std::path::PathBuf = target.as_ref().components().collect();
+    std::os::windows::fs::symlink_file(target, link)
+}
+
 use serde_json::{json, Value};
 use std::{
     io::{BufRead, BufReader, Write},

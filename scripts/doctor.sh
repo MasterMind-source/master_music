@@ -69,8 +69,9 @@ done
 for module in music_integration music_agent_core music_desktop; do
   check 1 "$module/node_modules" '运行 make setup。' test -d "$module/node_modules"
 done
-check 1 'music_engine/target/release/music-engine' '运行 make setup。' \
-  test -x music_engine/target/release/music-engine
+engine=music_engine/target/release/music-engine
+if [[ ! -x "$engine" && -x "$engine.exe" ]]; then engine+=.exe; fi
+check 1 "$engine" '运行 make setup。' test -x "$engine"
 
 printf '\n终端工作台扩展\n'
 check "$strict_tui" '隔离 Pi' '已有 Pi 源码快照时，在 music_agent_core 运行 bash scripts/build.sh。' \

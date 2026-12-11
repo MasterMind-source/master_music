@@ -11,8 +11,11 @@ use std::{
     },
 };
 use windows_sys::Win32::{
-    Foundation::{GENERIC_READ, GENERIC_WRITE},
+    Foundation::{ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, GENERIC_READ, GENERIC_WRITE},
     Storage::FileSystem::*,
+    System::WindowsProgramming::{
+        FILE_RENAME_FLAG_POSIX_SEMANTICS, FILE_RENAME_FLAG_REPLACE_IF_EXISTS,
+    },
 };
 
 pub(crate) fn windows_file_identity(f: &File) -> io::Result<(u64, u64, i64, i64)> {
@@ -88,6 +91,76 @@ pub fn lock(path: &Path, blocking: bool) -> Res<File> {
     }
     Ok(f)
 }
+fn pin_directories(path: &Path, access_mode: u32, share_mode: u32) -> Res<Vec<File>> {
+    let mut directories = Vec::new();
+    for dir in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        let f = OpenOptions::new()
+            .access_mode(access_mode)
+            .share_mode(share_mode)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(dir)
+            .map_err(|_| "atomic_open_failed")?;
+        let m = f.metadata().map_err(|_| "atomic_open_failed")?;
+        if !m.is_dir() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return err("invalid_output_path");
+        }
+        directories.push(f);
+    }
+    Ok(directories)
+}
+
+pub(crate) fn audio_snapshot(path: &Path, limit: u64, output: &mut impl Write) -> Res<()> {
+    const UNSAFE: &str = "audio_read_source_unsafe";
+    const SIZE: &str = "audio_read_size_limit_exceeded";
+    let leaf = path_name(path).map_err(|_| UNSAFE)?;
+    let leaf = leaf.to_str().ok_or(UNSAFE)?;
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+        || leaf.contains(':')
+        || leaf.ends_with(['.', ' '])
+    {
+        return err(UNSAFE);
+    }
+    let parent = path.parent().ok_or(UNSAFE)?;
+    // Hold each requested ancestor open without following reparse points or
+    // sharing write/delete access, then read the bounded snapshot from one handle.
+    let _dirs = pin_directories(
+        parent,
+        FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ,
+    )
+    .map_err(|_| UNSAFE)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                "audio_read_source_not_found"
+            } else {
+                UNSAFE
+            }
+        })
+        .and_then(|f| check(f).map_err(|_| UNSAFE))?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
+        || info.nNumberOfLinks != 1
+    {
+        return err(UNSAFE);
+    }
+    let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+    if size == 0 || size > limit {
+        return err(SIZE);
+    }
+    if io::copy(&mut file.take(size), output).map_err(|_| UNSAFE)? != size {
+        return err("audio_read_source_changed");
+    }
+    Ok(())
+}
+
 pub struct Target {
     path: PathBuf,
     _directories: Vec<File>,
@@ -105,20 +178,11 @@ impl Target {
             fs::create_dir_all(parent).map_err(|_| "atomic_open_failed")?;
         }
         let real = parent.canonicalize().map_err(|_| "atomic_open_failed")?;
-        let mut directories = vec![];
-        for dir in real.ancestors().collect::<Vec<_>>().into_iter().rev() {
-            let f = OpenOptions::new()
-                .access_mode(FILE_READ_ATTRIBUTES)
-                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(dir)
-                .map_err(|_| "atomic_open_failed")?;
-            let m = f.metadata().map_err(|_| "atomic_open_failed")?;
-            if !m.is_dir() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                return err("invalid_output_path");
-            }
-            directories.push(f);
-        }
+        let directories = pin_directories(
+            &real,
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+        )?;
         let path = real.join(name);
         Ok((
             Self {
@@ -205,29 +269,42 @@ pub struct Stage<'a> {
 impl Stage<'_> {
     pub fn publish(mut self) -> Res<()> {
         let wide: Vec<_> = self.target.path.as_os_str().encode_wide().collect();
-        let len = (offset_of!(FILE_RENAME_INFO, FileName) + wide.len() * 2)
+        // FileName is NUL-terminated; FileNameLength counts only the path bytes.
+        let path_bytes = wide.len() * size_of::<u16>();
+        let len = (offset_of!(FILE_RENAME_INFO, FileName) + path_bytes + size_of::<u16>())
             .max(size_of::<FILE_RENAME_INFO>());
         let mut bytes = vec![0usize; len.div_ceil(size_of::<usize>())];
         unsafe {
             let info = bytes.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-            (*info).Anonymous.ReplaceIfExists = true;
-            (*info).FileNameLength = (wide.len() * 2) as u32;
+            (*info).Anonymous.Flags =
+                FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+            (*info).FileNameLength = path_bytes as u32;
             std::ptr::copy_nonoverlapping(
                 wide.as_ptr(),
                 std::ptr::addr_of_mut!((*info).FileName).cast::<u16>(),
                 wide.len(),
             );
-            if SetFileInformationByHandle(
-                self.f.as_raw_handle(),
-                FileRenameInfo,
-                info.cast(),
-                len as u32,
-            ) == 0
-            {
-                return err("atomic_rename_failed");
+            // Replace the directory entry while existing readers retain the old file.
+            let buffer = info.cast();
+            let rename = |kind| {
+                SetFileInformationByHandle(self.f.as_raw_handle(), kind, buffer, len as u32) != 0
+            };
+            if !rename(FileRenameInfoEx) {
+                let error = io::Error::last_os_error()
+                    .raw_os_error()
+                    .map(|code| code as u32);
+                if !matches!(error, Some(ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED)) {
+                    return err("atomic_rename_failed");
+                }
+                (*info).Anonymous.Flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS;
+                if !rename(FileRenameInfo) {
+                    return err("atomic_rename_failed");
+                }
             }
         }
         self.published = true;
+        #[cfg(test)]
+        check_publish_sync_failure()?;
         self.f.sync_all().map_err(|_| DIR_SYNC_FAILED.into())
     }
 }
@@ -244,5 +321,54 @@ impl Drop for Stage<'_> {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_publish_preserves_open_readers() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("registry.json");
+        fs::write(&path, b"old").unwrap();
+        let mut reader = regular_file(&path).unwrap();
+
+        crate::state::atomic_bytes(&path, b"new").unwrap();
+
+        assert_eq!(fs::read(path).unwrap(), b"new");
+        let mut retained = String::new();
+        reader.read_to_string(&mut retained).unwrap();
+        assert_eq!(retained, "old");
+    }
+
+    #[test]
+    fn audio_snapshot_rejects_reparse_points_and_hard_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let audio = root.join("参考.wav");
+        fs::write(&audio, b"snapshot").unwrap();
+        let mut bytes = Vec::new();
+        audio_snapshot(&audio, 8, &mut bytes).unwrap();
+        assert_eq!(bytes, b"snapshot");
+        assert_eq!(
+            audio_snapshot(&audio, 7, &mut bytes).unwrap_err(),
+            "audio_read_size_limit_exceeded"
+        );
+
+        let alias = root.join("alias.wav");
+        std::os::windows::fs::symlink_file(&audio, &alias).unwrap();
+        assert_eq!(
+            audio_snapshot(&alias, 8, &mut bytes).unwrap_err(),
+            "audio_read_source_unsafe"
+        );
+
+        let link = root.join("hard-linked.wav");
+        fs::hard_link(&audio, link).unwrap();
+        assert_eq!(
+            audio_snapshot(&audio, 8, &mut bytes).unwrap_err(),
+            "audio_read_source_unsafe"
+        );
     }
 }

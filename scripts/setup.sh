@@ -3,20 +3,23 @@ set -euo pipefail
 
 usage() {
   cat <<'HELP'
-用法：scripts/setup.sh [--skip-desktop] [--force] [--help]
+用法：scripts/setup.sh [--skip-desktop] [--force] [--no-download] [--help]
 
   --skip-desktop  仅准备引擎、集成层和终端工作台
   --force         重新执行各所选模块的 npm ci
+  --no-download   不自动下载 SoundFont
   --help          显示帮助
 HELP
 }
 
 desktop=1
 force=0
+download=1
 for arg in "$@"; do
   case "$arg" in
     --skip-desktop) desktop=0 ;;
     --force) force=1 ;;
+    --no-download) download=0 ;;
     --help) usage; exit 0 ;;
     *) printf '未知参数：%s\n' "$arg" >&2; usage >&2; exit 2 ;;
   esac
@@ -43,7 +46,9 @@ if ! node_supported "$node_version"; then
   exit 1
 fi
 
-if (( desktop )); then
+if (( desktop && download )); then
+  font="$(node scripts/soundfont.mjs --download)"
+elif (( desktop )); then
   font="$(node scripts/soundfont.mjs)" || true
 else
   font="$(node scripts/soundfont.mjs --quiet)" || true

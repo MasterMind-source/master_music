@@ -66,7 +66,7 @@ fn manifest_canonical_paths_block_traversal_symlink_and_allow_explicit_external(
     let d = tempfile::tempdir().unwrap();
     fs::create_dir(d.path().join("pack")).unwrap();
     fs::copy(sf2_fixture(), d.path().join("outside.sf2")).unwrap();
-    std::os::unix::fs::symlink("../outside.sf2", d.path().join("pack/escape.sf2")).unwrap();
+    symlink_file("../outside.sf2", d.path().join("pack/escape.sf2")).unwrap();
     let mut c = Client::new(d.path());
     for path in ["../outside.sf2", "escape.sf2"] {
         let manifest = json!({"pack_id":"secure","sounds":[{"sound_id":"sf2.secure","path":path}],"roles":{"lead":{"sound_id":"sf2.secure","preset_id":"sf2.b0.p0"}}});
@@ -96,7 +96,7 @@ fn directory_build_requires_id_skips_links_hidden_and_does_not_bind_candidates()
     fs::create_dir(&scan).unwrap();
     fs::copy(sf2_fixture(), scan.join("a.sf2")).unwrap();
     fs::copy(sf2_fixture(), scan.join(".hidden.sf2")).unwrap();
-    std::os::unix::fs::symlink(sf2_fixture(), scan.join("link.sf2")).unwrap();
+    symlink_file(sf2_fixture(), scan.join("link.sf2")).unwrap();
     let mut deep = scan.clone();
     for _ in 0..7 {
         deep = deep.join("deep");
@@ -122,7 +122,7 @@ fn double_lock_concurrent_imports_alias_paths_and_resource_reference_protection(
     let d = tempfile::tempdir().unwrap();
     let real = d.path().join("real");
     fs::create_dir(&real).unwrap();
-    std::os::unix::fs::symlink(&real, d.path().join("alias")).unwrap();
+    symlink_dir(&real, d.path().join("alias")).unwrap();
     let mut jobs = vec![];
     for i in 0..8 {
         let cwd = d.path().to_owned();
@@ -165,7 +165,7 @@ fn aliases_cannot_collapse_the_two_locks_into_a_self_deadlock() {
     let d = tempfile::tempdir().unwrap();
     let registry = d.path().join("sounds.json");
     fs::write(&registry, json!({"sounds":[]}).to_string()).unwrap();
-    std::os::unix::fs::symlink(&registry, d.path().join("sound_packs.json")).unwrap();
+    symlink_file(&registry, d.path().join("sound_packs.json")).unwrap();
     let mut c = Client::with_env(
         d.path(),
         &[("HME_SOUND_REGISTRY", registry.to_str().unwrap())],

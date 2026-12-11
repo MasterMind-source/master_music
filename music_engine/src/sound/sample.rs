@@ -294,7 +294,7 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn header_and_decode_share_the_validated_descriptor_after_ancestor_replacement() {
+    fn header_and_decode_share_the_validated_descriptor_after_path_replacement() {
         let dir = tempfile::tempdir().unwrap();
         let original = dir.path().join("original");
         fs::create_dir(&original).unwrap();
@@ -305,15 +305,27 @@ mod tests {
         )
         .unwrap();
 
-        fs::rename(&original, dir.path().join("moved")).unwrap();
-        fs::create_dir(&original).unwrap();
+        #[cfg(unix)]
+        {
+            fs::rename(&original, dir.path().join("moved")).unwrap();
+            fs::create_dir(&original).unwrap();
+        }
+        // Windows prevents moving a directory containing an open file.
+        #[cfg(windows)]
+        fs::rename(&path, dir.path().join("moved.flac")).unwrap();
         fs::write(&path, b"replacement").unwrap();
 
-        let asset = source.load(48000).unwrap();
-        let Asset::Sample(decoded) = &asset.asset else {
-            panic!("expected decoded sample")
-        };
-        assert_eq!(decoded.samples.len(), source.frames);
-        assert!(decoded.samples.iter().any(|frame| frame[0].abs() > 0.01));
+        #[cfg(unix)]
+        {
+            let asset = source.load(48000).unwrap();
+            let Asset::Sample(decoded) = &asset.asset else {
+                panic!("expected decoded sample")
+            };
+            assert_eq!(decoded.samples.len(), source.frames);
+            assert!(decoded.samples.iter().any(|frame| frame[0].abs() > 0.01));
+        }
+        // NTFS updates ChangeTime when the open file itself is renamed.
+        #[cfg(windows)]
+        assert!(matches!(source.load(48000), Err(code) if code == "sound_source_changed"));
     }
 }

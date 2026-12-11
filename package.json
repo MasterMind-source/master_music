@@ -1,0 +1,13 @@
+{
+  "name": "master-music",
+  "private": true,
+  "scripts": {
+    "setup": "node scripts/setup.mjs",
+    "desktop": "node scripts/desktop.mjs",
+    "start": "node scripts/desktop.mjs",
+    "package": "node scripts/package.mjs",
+    "doctor": "node scripts/doctor.mjs",
+    "build": "node scripts/setup.mjs --build-only",
+    "typecheck": "node scripts/typecheck.mjs"
+  }
+}

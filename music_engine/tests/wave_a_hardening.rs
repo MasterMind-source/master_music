@@ -4,7 +4,6 @@ use serde_json::{json, Value};
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
-    os::unix::fs::symlink,
     path::Path,
     process::{Command, Stdio},
 };
@@ -21,7 +20,7 @@ fn every_artifact_entry_rejects_authority_and_sidecars() {
     client.create();
     let track = client.track("midi");
     client.ok(json!({"op":"sound_pack_create","pack_id":"empty","roles":{}}));
-    symlink("project", dir.join("alias")).unwrap();
+    symlink_dir("project", dir.join("alias")).unwrap();
     let paths = [
         "alias/project.mproj.json",
         "out/master.wav",
@@ -32,7 +31,16 @@ fn every_artifact_entry_rejects_authority_and_sidecars() {
     ];
     let before: Vec<_> = paths
         .iter()
-        .map(|p| fs::read(dir.join(p)).unwrap())
+        .map(|p| {
+            let path = dir.join(p);
+            if *p == ".project.headless_engine.lock" {
+                // Windows holds a mandatory lock until the project is closed.
+                assert_eq!(fs::metadata(path).unwrap().len(), 0);
+                Vec::new()
+            } else {
+                fs::read(path).unwrap()
+            }
+        })
         .collect();
     for path in paths {
         for request in [
@@ -105,11 +113,11 @@ fn cli_checks_bundle_and_midi_targets_before_publication() {
         );
     };
     fs::create_dir(dir.join("out")).unwrap();
-    symlink("../sound_registry.json", dir.join("out/project.mid")).unwrap();
+    symlink_file("../sound_registry.json", dir.join("out/project.mid")).unwrap();
     render();
     assert!(!dir.join("out/master.wav").exists());
     fs::remove_file(dir.join("out/project.mid")).unwrap();
-    symlink("../sound_registry.json", dir.join("out/master.wav")).unwrap();
+    symlink_file("../sound_registry.json", dir.join("out/master.wav")).unwrap();
     render();
     assert!(!dir.join("out/project.mid").exists());
 }
@@ -123,7 +131,7 @@ fn allowed_pack_roots_intersect_with_environment_and_survive_reopen() {
     }
     fs::copy(sf2_fixture(), dir.join("allowed/lead.sf2")).unwrap();
     fs::copy(sf2_fixture(), dir.join("allowed-neighbor/escape.sf2")).unwrap();
-    symlink("../allowed/lead.sf2", dir.join("pack/link.sf2")).unwrap();
+    symlink_file("../allowed/lead.sf2", dir.join("pack/link.sf2")).unwrap();
     let manifest = |path: &str| {
         fs::write(
             dir.join("pack/sound_pack.json"),
@@ -159,7 +167,7 @@ fn allowed_pack_roots_intersect_with_environment_and_survive_reopen() {
     client.ok(call(json!(["allowed"])));
     drop(client);
     fs::remove_file(dir.join("allowed/lead.sf2")).unwrap();
-    symlink(
+    symlink_file(
         "../allowed-neighbor/escape.sf2",
         dir.join("allowed/lead.sf2"),
     )
@@ -173,6 +181,7 @@ fn allowed_pack_roots_intersect_with_environment_and_survive_reopen() {
     assert!(!dir.join("forbidden.wav").exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn pack_fifo_inputs_are_rejected_without_blocking() {
     let temp = tempfile::tempdir().unwrap();

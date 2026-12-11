@@ -12,9 +12,15 @@ const runtime = () => import("../build/runtime/session.mjs");
 const memoryModule = () =>
   import("../../music_agent_core/packages/music-domain/src/music-memory.ts");
 
-async function temp(t) {
+async function temp(t, close) {
   const root = await mkdtemp(path.join(tmpdir(), "music-context-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  t.after(async () => {
+    try {
+      await close?.();
+    } finally {
+      await rm(root, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
   return root;
 }
 const load = async (root, file = "desktop-chat.json") =>
@@ -317,10 +323,10 @@ test("folding and summaries retain complete recent tool turns plus locks, intent
 });
 
 test("single-request retries roll back partial text and never rerun a completed write", async (t) => {
-  const root = await temp(t);
+  let session;
+  const root = await temp(t, () => session?.close());
   const { openTask } = await runtime();
-  const session = await openTask(root, resources, process.execPath);
-  t.after(() => session.close());
+  session = await openTask(root, resources, process.execPath);
   const model = await modelServer(t, (res, request, number) => {
     if (number === 1)
       invokeTool(res, "created-once", "music_arrange", {
@@ -404,11 +410,11 @@ test("single-request retries roll back partial text and never rerun a completed 
 });
 
 test("context overflow compacts earlier turns and resends the same current tool pair", async (t) => {
-  const root = await temp(t);
+  let session;
+  const root = await temp(t, () => session?.close());
   await save(root, "desktop-chat.json", historyTurns(6));
   const { openTask } = await runtime();
-  const session = await openTask(root, resources, process.execPath);
-  t.after(() => session.close());
+  session = await openTask(root, resources, process.execPath);
   const events = [];
   const model = await modelServer(t, (res, request, number) => {
     if (number === 1)
@@ -451,11 +457,11 @@ test("context overflow compacts earlier turns and resends the same current tool 
 });
 
 test("measured usage triggers automatic compaction and summary errors fall back locally", async (t) => {
-  const root = await temp(t);
+  let session;
+  const root = await temp(t, () => session?.close());
   await save(root, "desktop-chat.json", historyTurns(6));
   const { openTask } = await runtime();
-  const session = await openTask(root, resources, process.execPath);
-  t.after(() => session.close());
+  session = await openTask(root, resources, process.execPath);
   const model = await modelServer(t, (res, request, number) => {
     if (number === 1)
       invokeTool(
@@ -495,11 +501,11 @@ test("measured usage triggers automatic compaction and summary errors fall back 
 });
 
 test("offline compact keeps manual edits, while committed watermark reconciliation survives restart", async (t) => {
-  const root = await temp(t);
+  let session;
+  const root = await temp(t, () => session?.close());
   await save(root, "desktop-chat.json", historyTurns(5));
   const { openTask } = await runtime();
-  let session = await openTask(root, resources, process.execPath);
-  t.after(() => session.close());
+  session = await openTask(root, resources, process.execPath);
   const added = await session.add("待同步", "gm.piano");
   await session.appendNote(added.addedTrack, 60, 0, 1, 90, added.revision);
   const pending = await load(root, "pending-manual-edits.json");
@@ -548,7 +554,8 @@ test("offline compact keeps manual edits, while committed watermark reconciliati
 });
 
 test("cancelling an active turn fences new tools and commits an in-flight write result once", async (t) => {
-  const root = await temp(t);
+  let chats;
+  const root = await temp(t, () => chats?.close());
   const { createDesktopChat } = await import("../src/chat-service.ts");
   let start, release;
   const started = new Promise((resolve) => {
@@ -558,7 +565,7 @@ test("cancelling an active turn fences new tools and commits an in-flight write 
     release = resolve;
   });
   let dispatches = 0;
-  const chats = await createDesktopChat(
+  chats = await createDesktopChat(
     root,
     resources,
     process.execPath,
@@ -642,11 +649,12 @@ test("cancelling an active turn fences new tools and commits an in-flight write 
 });
 
 test("an uncertain write blocks context-overflow retry and is committed with a resume action", async (t) => {
-  const root = await temp(t);
+  let chats;
+  const root = await temp(t, () => chats?.close());
   await save(root, "desktop-chat.json", historyTurns(5));
   const { createDesktopChat } = await import("../src/chat-service.ts");
   let writes = 0;
-  const chats = await createDesktopChat(
+  chats = await createDesktopChat(
     root,
     resources,
     process.execPath,
@@ -689,13 +697,13 @@ test("an uncertain write blocks context-overflow retry and is committed with a r
 });
 
 test("cold startup reattaches recovery memory before writes and sends full locked-scope diagnostics", async (t) => {
-  const root = await temp(t);
+  let session;
+  const root = await temp(t, () => session?.close());
   const { openTask } = await runtime();
   const { MusicInvariantsMemory } = await memoryModule();
   const file = path.join(root, "music_invariants.json");
   const tools = [];
-  let session = await openTask(root, resources, process.execPath);
-  t.after(() => session.close());
+  session = await openTask(root, resources, process.execPath);
   const state = await session.add("保持锁定", "gm.piano");
   const track = state.addedTrack;
   await session.close();
@@ -763,13 +771,13 @@ test("cold startup reattaches recovery memory before writes and sends full locke
 });
 
 test("DAW locks persist and guard model edits while live blueprint invariants reach the DAW", async (t) => {
-  const root = await temp(t);
+  let session;
+  const root = await temp(t, () => session?.close());
   const { openTask } = await runtime();
   const pushed = [];
   const open = () => openTask(root, resources, process.execPath,
     undefined, undefined, undefined, (state) => pushed.push(state));
-  let session = await open();
-  t.after(() => session.close());
+  session = await open();
   const { addedTrack: track } = await session.add("Bass", "gm.acoustic_bass");
   const edit = {
     action: "edit_midi", track_id: track,

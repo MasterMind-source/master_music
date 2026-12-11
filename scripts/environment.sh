@@ -7,6 +7,9 @@ node_supported() {
 find_decoder() {
   local name="$1" dir
   local -a dirs=(/usr/bin /usr/local/bin /opt/homebrew/bin /bin)
+  if [[ -n "${LOCALAPPDATA:-}" ]]; then
+    dirs=("$LOCALAPPDATA/MasterMusic/decoders" "${dirs[@]}")
+  fi
   if [[ -n "${MUSIC_DECODER_DIR:-}" ]]; then
     dirs=("$MUSIC_DECODER_DIR" "${dirs[@]}")
   fi

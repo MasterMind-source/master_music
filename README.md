@@ -16,28 +16,28 @@
 
 ## 快速开始
 
-### 1. 准备依赖
+### Windows 10 / 11（x64）
 
-需要 **Make**、**Rust stable**（含 Cargo）、**Node.js 24+**（含 npm），以及用于桌面试听的 **FluidR3 GM 音色**（参考曲分析另需 **FFmpeg / ffprobe**）。
+在仓库根目录打开 PowerShell，运行以下命令自动安装 Node.js、Rust 和 FFmpeg，下载并校验音色，构建后启动桌面。
 
-| 系统 | 安装编译工具、音色与 FFmpeg |
-| :--- | :--- |
-| **Debian / Ubuntu** | `sudo apt install build-essential fluid-soundfont-gm ffmpeg` |
-| **Fedora** | `sudo dnf install gcc make fluid-soundfont-gm ffmpeg` |
-
-### 2. 一键安装并启动
-
-在仓库根目录执行：
-
-```sh
-make setup
-make desktop
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/setup.ps1 -Start
 ```
 
-> **提示**
-> - 启动后在「编曲台」添加音轨、拖出片段并双击进入钢琴卷帘即可写音。
-> - 脚本会自动探测常见路径的 `FluidR3_GM.sf2`，也可通过环境变量 `HME_FLUIDR3_GM_SF2=/绝对路径/FluidR3_GM.sf2` 手动指定。
-> - 如需本地打包安装包运行 `make package`；使用终端工作台运行 `make tui`；排查环境问题运行 `make doctor`。
+首次安装 Node.js 的 MSI 可能需要以管理员身份打开 PowerShell。没有 Visual Studio 时，脚本使用 Rust GNU 工具链和便携 GNU binutils。
+
+生成安装包用 `-Package`，生成并静默安装用 `-Package -InstallApp`。安装包位于 `music_desktop/out/make/`，也可直接双击 `Setup.exe`。
+
+### macOS / Linux
+
+先安装 Rust stable、Node.js 24+ 和 FFmpeg。Debian / Ubuntu 需有 `build-essential`，Fedora 需有 `gcc`，macOS 需有 Xcode Command Line Tools。然后在仓库根目录运行：
+
+```sh
+npm run setup
+npm start
+```
+
+首次准备会在本地缺少音色时自动下载并校验。已有音色可通过 `HME_FLUIDR3_GM_SF2` 指定。启动后在「编曲台」添加音轨、拖出片段，再双击进入钢琴卷帘写音。
 
 ## 核心功能
 
@@ -52,12 +52,12 @@ make desktop
 
 | 命令 | 用途 |
 | :--- | :--- |
-| `make setup` | 检查环境、安装依赖并构建引擎与桌面运行资源 |
-| `make desktop` | 一键启动桌面工作台（别名 `make start`，缺依赖时自动准备） |
-| `make package` | 构建当前平台桌面安装包，产物位于 `music_desktop/out/make/` |
-| `make tui` | 启动终端工作台（仅用终端可先运行 `bash scripts/setup.sh --skip-desktop`） |
-| `make doctor` | 检查本地环境与构建状态（终端严格检查运行 `bash scripts/doctor.sh --tui`） |
-| `make help` | 查看全部可用命令 |
+| `npm run setup` | 安装项目依赖并构建引擎与桌面资源 |
+| `npm run desktop` 或 `npm start` | 启动桌面工作台，缺少运行资源时先准备 |
+| `npm run package` | 构建当前平台桌面安装包 |
+| `npm run doctor` | 检查工具链、音色、解码器和构建状态 |
+| `npm run build` / `npm run typecheck` | 构建引擎与集成层 / 检查 TypeScript 类型 |
+| `make tui` | 启动终端工作台，可先运行 `npm run setup -- --skip-desktop` |
 
 ## 项目结构
 

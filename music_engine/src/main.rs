@@ -14,6 +14,28 @@ fn main() {
         std::process::exit(2)
     }
     let args: Vec<_> = std::env::args().skip(1).collect();
+    #[cfg(windows)]
+    if let [op, path, limit] = args.as_slice() {
+        if op == "audio-snapshot" {
+            let result = limit
+                .parse::<u64>()
+                .ok()
+                .filter(|limit| (1..=100 * 1024 * 1024).contains(limit))
+                .ok_or_else(|| "audio_read_size_limit_exceeded".to_owned())
+                .and_then(|limit| {
+                    state::audio_snapshot(
+                        std::path::Path::new(path),
+                        limit,
+                        &mut io::stdout().lock(),
+                    )
+                });
+            if let Err(code) = result {
+                eprintln!("{code}");
+                std::process::exit(1);
+            }
+            return;
+        }
+    }
     if let [op, path] = args.as_slice() {
         if op == "task-lease" {
             let result = (|| -> model::Res<()> {

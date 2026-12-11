@@ -12,6 +12,7 @@ import {
 } from "node:fs/promises";
 import path from "node:path";
 import { build } from "esbuild";
+import { decoderDirectory } from "../../scripts/environment.mjs";
 import { findSoundFont, soundFontHint } from "../../scripts/soundfont.mjs";
 
 const root = path.resolve(import.meta.dirname, ".."),
@@ -22,7 +23,7 @@ const enginePath = path.resolve(root, "../music_engine/target/release", engine);
 try {
   await access(enginePath, constants.R_OK);
 } catch {
-  throw new Error(`找不到可读取的 ${engine}。请在仓库根目录运行 make setup 构建引擎。`);
+  throw new Error(`找不到可读取的 ${engine}。请在仓库根目录运行 npm run setup 构建引擎。`);
 }
 const soundFont = findSoundFont();
 if (!soundFont) throw new Error(soundFontHint);
@@ -136,8 +137,8 @@ for (const result of results) {
 const decoderFiles = [];
 const decoderDir = path.join(out, "decoders");
 await rm(decoderDir, { force: true, recursive: true });
-if (process.env.MUSIC_DECODER_DIR) {
-  const source = process.env.MUSIC_DECODER_DIR;
+const source = decoderDirectory();
+if (source) {
   const exe = process.platform === "win32" ? ".exe" : "";
   await mkdir(decoderDir);
   // The build input must contain the upstream redistribution notices alongside standalone tools.

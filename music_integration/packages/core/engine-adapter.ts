@@ -78,7 +78,7 @@ export class EngineAdapter {
   private allowedPackRoots: string[] = [];
 
   constructor(private opts: AdapterOptions) {
-    this.sandbox = new Sandbox(opts.workspace);
+    this.sandbox = new Sandbox(opts.workspace, opts.binary);
     const lib = path.join(path.dirname(path.resolve(opts.binary)), 'ardour-9.10', 'lib', 'ardour9');
     this.configuredEngineKind = opts.engineKind ?? engineKindFromEnv();
     this.engineKind = this.configuredEngineKind !== 'auto'

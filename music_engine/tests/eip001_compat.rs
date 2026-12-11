@@ -205,7 +205,7 @@ fn registry_memory_atomic_lock_crud_and_scan() {
     );
     fs::create_dir(d.path().join("scan")).unwrap();
     fs::copy(&font, d.path().join("scan/ok.sf2")).unwrap();
-    std::os::unix::fs::symlink(&font, d.path().join("scan/link.sf2")).unwrap();
+    symlink_file(&font, d.path().join("scan/link.sf2")).unwrap();
     fs::copy(&font, d.path().join("scan/.hidden.sf2")).unwrap();
     let r = a.ok(json!({"op":"sound_scan","path":"scan"}));
     assert_eq!(r["registered"], 0);

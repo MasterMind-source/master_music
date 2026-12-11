@@ -18,7 +18,8 @@ setup:
 	bash scripts/setup.sh
 
 desktop-ready:
-	@if [ ! -x music_engine/target/release/music-engine ] || \
+	@if { [ ! -x music_engine/target/release/music-engine ] && [ ! -x music_engine/target/release/music-engine.exe ]; } || \
+		[ ! -f music_desktop/build/runtime/runtime-manifest.json ] || \
 		[ ! -d music_integration/node_modules ] || \
 		[ ! -d music_agent_core/node_modules ] || \
 		[ ! -d music_desktop/node_modules ]; then \

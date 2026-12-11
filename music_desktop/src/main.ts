@@ -1,5 +1,6 @@
 import { installProjects } from "./project-ipc";
 import { app, BrowserWindow, protocol, session } from "electron";
+import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
 
@@ -42,22 +43,51 @@ const openWorkbench = async () => {
   win.webContents.on("will-attach-webview", (event) => event.preventDefault());
   await win.loadFile(uiFile);
 };
-app
-  .whenReady()
-  .then(async () => {
-    shutdown = installProjects(() => current, uiFile);
-    session.defaultSession.setPermissionRequestHandler(
-      (_wc, _permission, callback) => callback(false),
-    );
-    await openWorkbench();
-    app.on("activate", () => {
-      if (!BrowserWindow.getAllWindows().length) void openWorkbench();
-    });
-  })
-  .catch((error) => {
-    console.error(error);
-    app.exit(1);
+function handleSquirrelEvent(): boolean {
+  if (process.platform !== "win32" || !app.isPackaged) return false;
+  app.setAppUserModelId("com.squirrel.master_music.master-music-desktop");
+  const event = process.argv[1];
+  if (event === "--squirrel-obsolete") {
+    app.quit();
+    return true;
+  }
+  const shortcut =
+    event === "--squirrel-install" || event === "--squirrel-updated"
+      ? "--createShortcut"
+      : event === "--squirrel-uninstall"
+        ? "--removeShortcut"
+        : undefined;
+  if (!shortcut) return false;
+  const update = path.resolve(path.dirname(process.execPath), "..", "Update.exe");
+  const child = spawn(update, [shortcut, path.basename(process.execPath)], {
+    detached: true,
+    stdio: "ignore",
+    windowsHide: true,
   });
+  child.on("error", (error) => console.error(error));
+  child.unref();
+  app.quit();
+  return true;
+}
+
+if (!handleSquirrelEvent()) {
+  app
+    .whenReady()
+    .then(async () => {
+      shutdown = installProjects(() => current, uiFile);
+      session.defaultSession.setPermissionRequestHandler(
+        (_wc, _permission, callback) => callback(false),
+      );
+      await openWorkbench();
+      app.on("activate", () => {
+        if (!BrowserWindow.getAllWindows().length) void openWorkbench();
+      });
+    })
+    .catch((error) => {
+      console.error(error);
+      app.exit(1);
+    });
+}
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin") app.quit();
 });

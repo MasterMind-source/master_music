@@ -19,6 +19,8 @@ use std::{
     path::{Path, PathBuf},
 };
 #[cfg(windows)]
+pub(crate) use windows::audio_snapshot;
+#[cfg(windows)]
 pub use windows::{lock, opened_path, regular_file, Stage, Target};
 pub struct Session {
     pub project: Project,
@@ -322,13 +324,7 @@ impl Stage<'_> {
         }
         self.renamed = true;
         #[cfg(test)]
-        if SYNC_FAILURE.with(|count| {
-            let n = count.get();
-            count.set(n.saturating_sub(1));
-            n == 1
-        }) {
-            return err(DIR_SYNC_FAILED);
-        }
+        check_publish_sync_failure()?;
         self.target
             .parent
             .sync_all()
@@ -348,6 +344,20 @@ impl Drop for Stage<'_> {
 #[cfg(test)]
 thread_local! {
     pub static SYNC_FAILURE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn check_publish_sync_failure() -> Res<()> {
+    let fail = SYNC_FAILURE.with(|count| {
+        let n = count.get();
+        count.set(n.saturating_sub(1));
+        n == 1
+    });
+    if fail {
+        err(DIR_SYNC_FAILED)
+    } else {
+        Ok(())
+    }
 }
 
 impl Session {

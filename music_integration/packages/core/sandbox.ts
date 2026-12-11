@@ -1,3 +1,5 @@
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   closeSync, constants, existsSync, fstatSync, linkSync, lstatSync, mkdirSync, openSync,
@@ -89,7 +91,7 @@ export class Sandbox {
   private readonly rootRegex: RegExp;
   private readonly audioDirectories: string[];
 
-  constructor(root: string) {
+  constructor(root: string, private readonly audioSnapshotBinary?: string) {
     this.root = path.resolve(root);
     this.audioDirectories = (process.env.HME_ALLOWED_AUDIO_DIRS ?? '').split(path.delimiter).flatMap((entry) => {
       const directory = entry.trim();
@@ -399,6 +401,28 @@ export class Sandbox {
       }
     }
 
+    const basename = path.basename(target);
+    const extension = path.extname(basename).toLowerCase();
+    const display = basename.replace(/[\p{Cc}\p{Cf}]/gu, '');
+    const source_ref = `${label}:${display}`.slice(0, 80);
+    if (process.platform === 'win32') {
+      if (signal?.aborted) throw new IntegrationError('execution_failed', 'audio_read_cancelled');
+      if (!this.audioSnapshotBinary) throw unsafe();
+      try {
+        const { stdout: bytes } = await promisify(execFile)(this.audioSnapshotBinary,
+          ['audio-snapshot', target, String(maxBytes)], {
+            encoding: 'buffer', maxBuffer: maxBytes, signal, windowsHide: true,
+          });
+        return { bytes, sha256: createHash('sha256').update(bytes).digest('hex'), extension, source_ref };
+      } catch (error) {
+        if (signal?.aborted) throw new IntegrationError('execution_failed', 'audio_read_cancelled');
+        const detail = (error as { stderr?: Buffer }).stderr?.toString().trim();
+        if (detail === 'audio_read_source_not_found' || detail === 'audio_read_source_changed' ||
+            detail === 'audio_read_size_limit_exceeded') throw new IntegrationError('invalid_input', detail);
+        throw unsafe();
+      }
+    }
+
     const segments = target.split('/').slice(1);
     let dirFd: number | undefined;
     let file: Awaited<ReturnType<typeof fs.open>> | undefined;
@@ -437,10 +461,7 @@ export class Sandbox {
         throw new IntegrationError('invalid_input', 'audio_read_source_changed');
       }
 
-      const basename = path.basename(target);
-      const extension = path.extname(basename).toLowerCase();
-      const display = basename.replace(/[\p{Cc}\p{Cf}]/gu, '');
-      return { bytes, sha256: hash.digest('hex'), extension, source_ref: `${label}:${display}`.slice(0, 80) };
+      return { bytes, sha256: hash.digest('hex'), extension, source_ref };
     } catch (error) {
       if (error instanceof IntegrationError) throw error;
       const code = (error as NodeJS.ErrnoException).code;

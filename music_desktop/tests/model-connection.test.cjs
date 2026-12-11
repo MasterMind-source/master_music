@@ -75,7 +75,8 @@ test("concurrent provider updates, active selection, origin-bound keys and delet
     models.saveProvider({ ...draft, preset: { apiKey: key } }),
   );
   const file = path.join(root, "model-providers.json");
-  assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
+  if (process.platform !== "win32")
+    assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
   const state = await load().listState();
   assert.equal(state.activeProviderId, "first");
   assert.equal(state.providers.length, 2);

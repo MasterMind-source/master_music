@@ -7,7 +7,8 @@ import { MusicService, toolSchemas, ALL_TOOL_NAMES, V2_TOOL_NAMES, redactErrorDa
 
 const packageRoot = path.resolve(import.meta.dirname, '../..');
 const integrationRoot = existsSync(path.join(packageRoot, 'package.json')) ? packageRoot : path.dirname(packageRoot);
-const binary = process.env.HME_BINARY ?? path.resolve(integrationRoot, '../music_engine/target/release/music-engine');
+const binary = process.env.HME_BINARY ?? path.resolve(integrationRoot, '../music_engine/target/release',
+  process.platform === 'win32' ? 'music-engine.exe' : 'music-engine');
 const workspace =
   process.env.WORKSPACE ?? process.env.MUSIC_INTEGRATION_WORKSPACE ?? '/tmp/music-integration-workspace';
 const profile = (process.env.MUSIC_MCP_TOOL_PROFILE ?? 'compat').toLowerCase();

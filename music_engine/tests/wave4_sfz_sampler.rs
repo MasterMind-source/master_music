@@ -2,8 +2,8 @@ mod support;
 
 use midly::{MidiMessage, Smf, TrackEventKind};
 use serde_json::{json, Value};
-use std::{f32::consts::TAU, fs, os::unix::fs::symlink, path::Path};
-use support::{cc, flac, note, sf2_fixture, Client};
+use std::{f32::consts::TAU, fs, path::Path};
+use support::{cc, flac, note, sf2_fixture, symlink_dir, symlink_file, Client};
 
 fn pcm(path: &Path, frames: usize, sample: impl Fn(usize) -> f32) {
     let mut writer = hound::WavWriter::create(
@@ -216,8 +216,8 @@ fn sound_roots_header_checks_and_loop_validation_precede_publication() {
     pcm(&root.join("outside/tone.wav"), 64, |_| 0.1);
     fs::write(root.join("outside/escape.sfz"), "<region> sample=tone.wav").unwrap();
     fs::write(root.join("kit/bad.wav"), b"RIFF fake WAVE header").unwrap();
-    symlink("../outside", root.join("kit/link")).unwrap();
-    symlink("tone.wav", root.join("kit/alias.wav")).unwrap();
+    symlink_dir("../outside", root.join("kit/link")).unwrap();
+    symlink_file("tone.wav", root.join("kit/alias.wav")).unwrap();
     let manifest = root.join("kit/instrument.sfz");
     fs::write(
         root.join("pack.json"),

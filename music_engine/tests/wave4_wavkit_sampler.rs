@@ -2,8 +2,8 @@ mod support;
 
 use midly::{MidiMessage, Smf, TrackEventKind};
 use serde_json::{json, Value};
-use std::{fs, io::Write, os::unix::fs::symlink, path::Path};
-use support::{cc, flac, note, sf2_fixture, Client};
+use std::{fs, io::Write, path::Path};
+use support::{cc, flac, note, sf2_fixture, symlink_file, Client};
 
 fn pcm(path: &Path, rate: u32, frames: u32, sample: impl Fn(u32) -> f32) {
     let mut writer = hound::WavWriter::create(
@@ -155,10 +155,13 @@ fn authorization_checks_all_dependencies_before_registry_or_pack_commit() {
     }
     pcm(&root.join("outside/outside.wav"), 48000, 100, |_| 0.2);
     pcm(&root.join("kit/nested/valid.wav"), 48000, 100, |_| 0.1);
-    symlink("../outside/outside.wav", root.join("kit/escape.wav")).unwrap();
-    let fifo =
-        std::ffi::CString::new(root.join("kit/pipe.wav").as_os_str().as_encoded_bytes()).unwrap();
-    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    symlink_file("../outside/outside.wav", root.join("kit/escape.wav")).unwrap();
+    #[cfg(unix)]
+    {
+        let fifo = std::ffi::CString::new(root.join("kit/pipe.wav").as_os_str().as_encoded_bytes())
+            .unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    }
     fs::write(root.join("kit/corrupt.wav"), b"RIFF fake WAVE header").unwrap();
     fs::write(
         root.join("pack.json"),
@@ -177,6 +180,7 @@ fn authorization_checks_all_dependencies_before_registry_or_pack_commit() {
     );
     for (sample, error) in [
         ("escape.wav", "invalid_pack_path_escape"),
+        #[cfg(unix)]
         ("pipe.wav", "wavkit_sample_missing"),
         ("corrupt.wav", "invalid_sample_header"),
         ("../outside/outside.wav", "invalid_pack_path_escape"),

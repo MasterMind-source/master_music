@@ -4,16 +4,23 @@
 
 ## 从源码启动
 
-准备 Make、Rust stable（含 Cargo）、Node.js 24 或更新版本（含 npm），以及 FluidR3 GM SoundFont。然后在仓库根目录运行：
+Windows 10 / 11 x64 可以从仓库根目录直接运行：
 
-```sh
-make setup
-make desktop
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/setup.ps1 -Start
+powershell -ExecutionPolicy Bypass -File scripts/setup.ps1 -Package -InstallApp
 ```
 
-需要安装包时运行 `make package`，产物位于 `music_desktop/out/make/`。Fedora 打包需要 `rpm-build`，Debian / Ubuntu 需要 `fakeroot` 和 `dpkg-dev`。
+首条命令安装工具链和解码器并启动源码版。第二条生成并静默安装 `Setup.exe`，加上 `-Start` 可立即启动安装后的应用。已有完整工具链和解码器时可加 `-SkipInstallDeps`。
 
-脚本会自动探测常见路径的 SoundFont，也可用 `HME_FLUIDR3_GM_SF2` 指定绝对路径。Linux 上分析参考曲还需要 `/usr/bin/ffmpeg` 和 `/usr/bin/ffprobe`。各平台的原生构建见 [项目 CI](../.github/workflows/ci.yml)。
+macOS / Linux 安装 Rust stable、Node.js 24+（含 npm）和 FFmpeg 后，在仓库根目录运行：
+
+```sh
+npm run setup
+npm run desktop
+```
+
+缺少 FluidR3 GM 音色时自动下载并校验。已有文件可用 `HME_FLUIDR3_GM_SF2` 指定，离线准备可用 `npm run setup -- --no-download`。用 `npm run doctor` 检查环境。
 
 ## 写一段音乐
 
@@ -42,14 +49,14 @@ make desktop
 
 ## 测试与打包
 
-安装依赖并运行 `make build` 后，在 Linux 上执行以下命令。窗口测试使用临时用户目录，模型交互使用本地测试服务。
+安装依赖并运行 `npm run build` 后，在 Linux 上执行以下命令。窗口测试使用临时用户目录，模型交互使用本地测试服务。
 
 ```sh
 xvfb-run -a -s "-screen 0 1600x1000x24" make test-desktop
-npm --prefix music_desktop run make
+npm run package
 ```
 
-安装包写入 `music_desktop/out/make/`。Fedora 使用 rpmbuild，其他 Linux 构建使用 Debian 打包工具。可用 `ELECTRON_ZIP_DIR` 指定已缓存的官方 Electron ZIP。非 Linux 构建可通过 `MUSIC_DECODER_DIR` 提供同架构的 ffmpeg、ffprobe 及其 `LICENSE.txt`。未提供这组解码器时，仍可使用内置 WAV 阅读和 WAV／FLAC 轨道导入。
+安装包写入 `music_desktop/out/make/`。Fedora 使用 rpmbuild，其他 Linux 构建使用 Debian 打包工具。可用 `ELECTRON_ZIP_DIR` 指定已缓存的官方 Electron ZIP。Windows 构建会探测一键脚本准备的解码器缓存，也可通过 `MUSIC_DECODER_DIR` 提供同架构的 ffmpeg、ffprobe 及其 `LICENSE.txt`。macOS 通过此变量提供随包分发的解码器。
 
 - **验证安装产物**。运行 `xvfb-run -a npm --prefix music_desktop run smoke:installed -- "/绝对路径/master-music-desktop"`。它启动应用两次，检查建轨、写音、重开、MIDI 导出及 WAV 解码。Fedora 还可运行 `bash music_desktop/scripts/smoke-fedora.sh <RPM路径>`，在临时根目录验证安装、同版本重装与卸载后工程仍可读取。
 - **测量渲染时间**。运行 `node music_desktop/scripts/benchmark.mjs`，脚本会在临时任务中测量 32 轨全曲导出和单轨独奏四小节的耗时。
