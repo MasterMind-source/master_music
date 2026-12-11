@@ -70,6 +70,7 @@ npm start
 
 ## 延伸文档
 
+- [示例作品：《敲门》](examples/knock-fate-showcase/README.md) — 从模仿《命运》到 7 轨中西民乐混搭的 8 轮对话过程、工程、MIDI 与音频成品
 - [桌面使用指南](music_desktop/README.md) — 模型配置、工程备份、打包与验证说明
 - [日常使用手册](docs/DAILY_USAGE_GUIDE.md) — 终端工作台高频命令、参考曲与扒谱引擎配置
 - [设计文档](docs/README.md) · [跨层接口与契约](contracts/README.md)
