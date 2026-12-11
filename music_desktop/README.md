@@ -4,17 +4,16 @@
 
 ## 从源码启动
 
-在仓库根目录执行以下命令。准备 Rust stable、Node.js 24、npm 和 FluidR3 GM 音色。以下命令适用于 Linux。Windows 和 macOS 的原生构建步骤见[项目 CI](../.github/workflows/ci.yml)。
+准备 Make、Rust stable（含 Cargo）、Node.js 24 或更新版本（含 npm），以及 FluidR3 GM SoundFont。然后在仓库根目录运行：
 
 ```sh
-npm --prefix music_integration ci
-npm --prefix music_agent_core ci
-make build
-npm --prefix music_desktop ci
-npm --prefix music_desktop start
+make setup
+make desktop
 ```
 
-启动脚本会从 Lite release、三个 npm 项目及本机 SoundFont 准备运行资源。默认音色路径是 `/usr/share/soundfonts/FluidR3_GM.sf2`。使用其他位置时，先设置 `HME_FLUIDR3_GM_SF2`。Linux 上分析参考曲还需要 `/usr/bin/ffmpeg` 和 `/usr/bin/ffprobe`。
+需要安装包时运行 `make package`，产物位于 `music_desktop/out/make/`。Fedora 打包需要 `rpm-build`，Debian / Ubuntu 需要 `fakeroot` 和 `dpkg-dev`。
+
+脚本会自动探测常见路径的 SoundFont，也可用 `HME_FLUIDR3_GM_SF2` 指定绝对路径。Linux 上分析参考曲还需要 `/usr/bin/ffmpeg` 和 `/usr/bin/ffprobe`。各平台的原生构建见 [项目 CI](../.github/workflows/ci.yml)。
 
 ## 写一段音乐
 

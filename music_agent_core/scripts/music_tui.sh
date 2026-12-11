@@ -22,7 +22,15 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ "$ui_mode" == "pi" ]] || [[ "$ui_mode" == "auto" && -t 0 && -t 1 ]]; then
+if [[ "$ui_mode" == "auto" && -t 0 && -t 1 ]]; then
+  if [[ -f build/pi-v1.7.0/packages/coding-agent/dist/index.js ]]; then
+    ui_mode="pi"
+  else
+    printf '%s\n' '隔离 Pi 尚未构建，已切换到纯文本工作台。' >&2
+  fi
+fi
+
+if [[ "$ui_mode" == "pi" ]]; then
   exec node --experimental-strip-types scripts/start_pi_music_tui.ts "${filtered[@]}"
 else
   exec node --experimental-strip-types scripts/start_isolated_tui.ts "${filtered[@]}"

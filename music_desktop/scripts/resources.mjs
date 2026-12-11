@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
+import { constants } from "node:fs";
 import {
+  access,
   mkdir,
   rm,
   copyFile,
@@ -10,11 +12,22 @@ import {
 } from "node:fs/promises";
 import path from "node:path";
 import { build } from "esbuild";
+import { findSoundFont, soundFontHint } from "../../scripts/soundfont.mjs";
+
 const root = path.resolve(import.meta.dirname, ".."),
   out = path.join(root, "build/runtime");
-await mkdir(out, { recursive: true });
 const engine =
   process.platform === "win32" ? "music-engine.exe" : "music-engine";
+const enginePath = path.resolve(root, "../music_engine/target/release", engine);
+try {
+  await access(enginePath, constants.R_OK);
+} catch {
+  throw new Error(`找不到可读取的 ${engine}。请在仓库根目录运行 make setup 构建引擎。`);
+}
+const soundFont = findSoundFont();
+if (!soundFont) throw new Error(soundFontHint);
+
+await mkdir(out, { recursive: true });
 const logo = "master_music_logo.png";
 let hasLogo = true;
 try {
@@ -29,15 +42,12 @@ try {
 }
 const results = await Promise.all([
   copyFile(
-    path.resolve(root, "../music_engine/target/release", engine),
+    enginePath,
     path.join(out, engine + "." + process.pid),
   ).then(() =>
     rename(path.join(out, engine + "." + process.pid), path.join(out, engine)),
   ),
-  copyFile(
-    process.env.HME_FLUIDR3_GM_SF2 || "/usr/share/soundfonts/FluidR3_GM.sf2",
-    path.join(out, "FluidR3_GM.sf2"),
-  ),
+  copyFile(soundFont, path.join(out, "FluidR3_GM.sf2")),
   copyFile(
     path.join(root, "licenses/FluidR3.txt"),
     path.join(out, "FluidR3.txt"),
