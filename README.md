@@ -1,43 +1,64 @@
 <div align="center">
-  <img src="music_agent_core/assets/master_music_logo.png" alt="Master Music Logo" width="112" />
+  <img src="music_agent_core/assets/master_music_logo.png" alt="Master Music Logo" width="108" />
   <h1>Master Music</h1>
   <p><strong>本地音乐创作工作台 · 多轨编曲、离线渲染与 AI 协同创作</strong></p>
   <p>手动编曲、试听与导出完全离线可用；也可在桌面一键接入 AI 模型，在同一工程中对话辅助创作。</p>
   <p>
+    <a href="#作品与界面预览">作品与界面预览</a> ·
     <a href="#快速开始">快速开始</a> ·
     <a href="#核心功能">核心功能</a> ·
     <a href="#常用命令">常用命令</a> ·
-    <a href="#项目结构">项目结构</a> ·
-    <a href="#延伸文档">延伸文档</a>
+    <a href="#项目结构">项目结构</a>
   </p>
 </div>
 
----
+<p align="center">
+  <img src="docs/assets/workbench-showcase.png" alt="Master Music 桌面工作台：AI 对话协同与 7 轨编曲时间线" width="100%" />
+</p>
+
+## 作品与界面预览
+
+上图为真实创作示例 **《敲门》**：从「模仿贝多芬《命运》写一段钢琴曲」出发，通过 **8 轮自然语言对话**，演进为 **7 轨 D 小调中西民乐混搭作品**（大钢琴、拨弦、竹笛、胡琴、笙、扬琴、鼓板）。
+
+| 演进节点 | 关键变化 | 成果试听 / 下载 |
+| :--- | :--- | :--- |
+| **第 2 轮 · 大钢琴加强** | 低音八度强化「三短一长」敲门动机与宏大终止 | [试听 MP3（25s）](examples/knock-fate-showcase/audio/02_knock-grand-preview.mp3) |
+| **第 3 轮 · D 小调原创** | 脱离原曲动机，重写更具张力的 D 小调激进主题 | [试听 MP3（25.5s）](examples/knock-fate-showcase/audio/03_knock-d-minor.mp3) |
+| **第 5 轮 · 7 轨民乐混搭** | 补全胡琴、笙、扬琴与鼓板声部，构成中西室内乐 | [试听 MP3（26s）](examples/knock-fate-showcase/audio/05_knock-chamber-fusion.mp3) |
+| **第 8 轮 · 胡琴精修终版** | 细修胡琴长弓、倚音与渐强收弓曲线，保留钢琴原轨 | [MP3](examples/knock-fate-showcase/audio/08_knock-huqin-expression-extended.mp3) · [无损 WAV](examples/knock-fate-showcase/audio/knock-huqin-expression-extended.wav) · [MIDI](examples/knock-fate-showcase/knock-huqin-expression-extended.mid) · [工程文件](examples/knock-fate-showcase/project/project.mproj.json) |
+
+> 完整 8 轮对话记录与全部阶段音频见 **[《敲门》完整创作实录](examples/knock-fate-showcase/README.md)**。
+
+<details>
+<summary><strong>展开查看：钢琴卷帘（Piano Roll）逐音编辑视图</strong></summary>
+<br />
+<p align="center">
+  <img src="docs/assets/piano-roll-showcase.png" alt="Master Music 钢琴卷帘编辑视图" width="100%" />
+</p>
+</details>
 
 ## 快速开始
 
 ### Windows 10 / 11（x64）
 
-在仓库根目录打开 PowerShell，运行以下命令自动安装 Node.js、Rust 和 FFmpeg，下载并校验音色，构建后启动桌面。
+在仓库根目录打开 PowerShell，运行以下命令自动安装 Node.js、Rust 和 FFmpeg，下载并校验音色，构建后启动桌面：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/setup.ps1 -Start
 ```
 
-首次安装 Node.js 的 MSI 可能需要以管理员身份打开 PowerShell。没有 Visual Studio 时，脚本使用 Rust GNU 工具链和便携 GNU binutils。
-
-生成安装包用 `-Package`，生成并静默安装用 `-Package -InstallApp`。安装包位于 `music_desktop/out/make/`，也可直接双击 `Setup.exe`。
+> 首次安装 Node.js 的 MSI 可能需要管理员权限。无 Visual Studio 时自动使用 Rust GNU 工具链。生成安装包用 `-Package`，生成并静默安装用 `-Package -InstallApp`（产物位于 `music_desktop/out/make/`）。
 
 ### macOS / Linux
 
-先安装 Rust stable、Node.js 24+ 和 FFmpeg。Debian / Ubuntu 需有 `build-essential`，Fedora 需有 `gcc`，macOS 需有 Xcode Command Line Tools。然后在仓库根目录运行：
+准备 Rust stable、Node.js 24+、FFmpeg（Debian / Ubuntu 另需 `build-essential`，Fedora 需 `gcc`，macOS 需 Xcode Command Line Tools），然后在仓库根目录运行：
 
 ```sh
 npm run setup
 npm start
 ```
 
-首次准备会在本地缺少音色时自动下载并校验。已有音色可通过 `HME_FLUIDR3_GM_SF2` 指定。启动后在「编曲台」添加音轨、拖出片段，再双击进入钢琴卷帘写音。
+> 缺少音色时会自动下载并校验 `FluidR3_GM.sf2`，也可用 `HME_FLUIDR3_GM_SF2` 指定本地路径。启动后在「编曲台」添加音轨、拖出片段，双击即可进入钢琴卷帘写音。
 
 ## 核心功能
 
@@ -53,11 +74,11 @@ npm start
 | 命令 | 用途 |
 | :--- | :--- |
 | `npm run setup` | 安装项目依赖并构建引擎与桌面资源 |
-| `npm run desktop` 或 `npm start` | 启动桌面工作台，缺少运行资源时先准备 |
+| `npm run desktop` / `npm start` | 启动桌面工作台，缺少运行资源时自动准备 |
 | `npm run package` | 构建当前平台桌面安装包 |
 | `npm run doctor` | 检查工具链、音色、解码器和构建状态 |
 | `npm run build` / `npm run typecheck` | 构建引擎与集成层 / 检查 TypeScript 类型 |
-| `make tui` | 启动终端工作台，可先运行 `npm run setup -- --skip-desktop` |
+| `make tui` | 启动终端工作台（可先运行 `npm run setup -- --skip-desktop`） |
 
 ## 项目结构
 
@@ -70,7 +91,7 @@ npm start
 
 ## 延伸文档
 
-- [示例作品：《敲门》](examples/knock-fate-showcase/README.md) — 从模仿《命运》到 7 轨中西民乐混搭的 8 轮对话过程、工程、MIDI 与音频成品
+- [示例作品：《敲门》](examples/knock-fate-showcase/README.md) — 8 轮对话过程、7 轨工程、MIDI 与全阶段音频
 - [桌面使用指南](music_desktop/README.md) — 模型配置、工程备份、打包与验证说明
 - [日常使用手册](docs/DAILY_USAGE_GUIDE.md) — 终端工作台高频命令、参考曲与扒谱引擎配置
 - [设计文档](docs/README.md) · [跨层接口与契约](contracts/README.md)
