@@ -340,7 +340,7 @@ impl Engine {
         s.project = p;
         Ok(v)
     }
-    fn summary(&self, inspect: bool) -> Res<Value> {
+    fn summary(&self, inspect: bool, include_notes: bool) -> Res<Value> {
         let p = self.project()?;
         let playback = clips::playback(p);
         let tracks: Vec<_> = playback.tracks.iter().zip(&p.tracks).map(|(t,source)| {
@@ -354,8 +354,10 @@ impl Engine {
             }
             if t.kind == "midi" {
                 if !source.clips.is_empty(){track["clip_count"]=json!(source.clips.len());}
-                track["notes"] = json!(t.notes);
-                track["cc"] = json!(t.cc);
+                if include_notes {
+                    track["notes"] = json!(t.notes);
+                    track["cc"] = json!(t.cc);
+                }
                 if !inspect || t.sound_binding.is_some() {
                     track["sound_binding"] = json!(t.sound_binding);
                 }
@@ -643,8 +645,8 @@ impl Engine {
                 self.create_project(next, false)?;
                 Ok(json!({"snapshot_id":sid}))
             }
-            "session_summary" => self.summary(false),
-            "inspect" => self.summary(true),
+            "session_summary" => self.summary(false, boolean(q, "include_notes", true)?),
+            "inspect" => self.summary(true, true),
             "timeline_get" => Ok(self.project()?.timeline.public()),
             "timeline_set" | "set_tempo" | "set_tempo_meter" | "tempo_set" => self.mutate(|p| {
                 let bpm = optional_num(q, "bpm", p.timeline.bpm, "invalid_bpm")?;

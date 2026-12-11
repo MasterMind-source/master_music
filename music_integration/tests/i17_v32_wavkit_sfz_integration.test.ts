@@ -247,10 +247,12 @@ test('I17 MCP renders and audits a mixed SF2, WavKit and SFZ Sound Pack with Lit
   assert.equal(midiBytes.length, midi.bytes);
   const tracks = parseMidiBuffer(midiBytes).tracks.filter(({ notes }) => notes.length);
   assert.equal(tracks.length, 3);
-  for (const { role, binding } of roles) {
+  assert.equal(new Set(tracks.map(track => track.channel)).size, 3);
+  for (const { role } of roles) {
     const track = tracks.find(({ name }) => name.toLowerCase() === role);
     assert.ok(track, role);
-    assert.ok(track.notes.every(({ channel }) => channel === binding.midi_channel), role);
+    assert.equal(track.channel === 9, role === 'drums');
+    assert.ok([...track.notes, ...track.cc].every(({ channel }) => channel === track.channel), role);
     if (role === 'drums') assert.ok(track.notes.filter(({ pitch }) => pitch === 36).length > 1);
   }
 

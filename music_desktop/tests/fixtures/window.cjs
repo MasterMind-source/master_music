@@ -1,6 +1,6 @@
 const { app } = require("electron");
 const assert = require("node:assert/strict");
-const { mkdirSync, readFileSync, writeFileSync } = require("node:fs");
+const { mkdirSync, readFileSync, writeFileSync, renameSync, rmdirSync } = require("node:fs");
 const path = require("node:path");
 app.disableHardwareAcceleration();
 
@@ -14,7 +14,7 @@ app.once("browser-window-created", (_event, win) => {
   win.setContentSize(1360, 820);
   win.webContents.once("did-finish-load", async () => {
     try {
-      const js = (code) => win.webContents.executeJavaScript(code);
+      const js = (code) => win.webContents.executeJavaScript(code).catch(error => { throw Error(code + '\n' + error.message); });
       assert.equal(
         await js("typeof require + '/' + typeof process"),
         "undefined/undefined",
@@ -74,6 +74,7 @@ app.once("browser-window-created", (_event, win) => {
       const dir = path.join(__dirname, "../../build");
       mkdirSync(dir, { recursive: true });
       const screenshot = async (name) => {
+        await js("new Promise(resolve => requestAnimationFrame(()=>requestAnimationFrame(resolve)))");
         const img = await win.webContents.capturePage();
         assert.ok(!img.isEmpty());
         writeFileSync(path.join(dir, name), img.toPNG());
@@ -81,6 +82,8 @@ app.once("browser-window-created", (_event, win) => {
       await wait(
         "document.querySelectorAll('.pixel-logo').length===3 && [...document.querySelectorAll('.pixel-logo')].every(i=>i.complete&&i.naturalWidth>0)",
       );
+      assert.equal(await js("!!document.querySelector('.studio')"),false);
+      await js("document.querySelector('[title=编曲时间线]').click()");
       await wait("!!document.querySelector('.arranger')");
       assert.ok(
         await js(
@@ -93,8 +96,52 @@ app.once("browser-window-created", (_event, win) => {
         ),
         false,
       );
+      assert.ok(await js("document.querySelector('.thread-search-toggle svg') && !document.querySelector('.empty button')"));
+      await js("document.querySelector('[title=编曲时间线]').click()");await wait("!document.querySelector('.studio')");
+      const docked = "(()=>{const f=document.querySelector('.work>form').getBoundingClientRect(),w=document.querySelector('.work').getBoundingClientRect();return Math.abs(w.bottom-f.bottom-17)<2 && Math.abs((f.left+f.right-w.left-w.right)/2)<2})()";
+      await wait(docked);
+      assert.ok(await js("(()=>{const r=e=>document.querySelector(e).getBoundingClientRect(),a=r('.work article'),h=r('.empty'),s=r('.composer-project'),f=r('.work>form');return Math.abs((a.top+a.bottom-h.top-h.bottom)/2)<2 && s.top<f.top && Math.abs(s.bottom-f.top-10)<2 && s.width<f.width})()"));
+      const switchPermission = async (mode, capture = false) => {
+        await gesture(".assistant-mode",7,10,0,0);
+        await wait("document.querySelector('.assistant-mode select').matches(':open')");
+        await wait("(()=>{const r=document.querySelector('.assistant-mode option:last-child').getBoundingClientRect(),b=document.querySelector('.assistant-mode').getBoundingClientRect();return r.height>0 && r.bottom<=b.top && r.top>=0})()");
+        if(capture) await screenshot("desktop-permission-picker.png");
+        await gesture(".assistant-mode option[value="+mode+"]",30,10,0,0);
+        await wait("document.querySelector('.assistant-mode').dataset.mode==="+JSON.stringify(mode)+" && !document.querySelector('.assistant-mode select:open')");
+      };
+      await gesture(".assistant-mode span",2,7,52,0);
+      assert.equal(await js("window.getSelection().toString()"),"");
+      if (await js("!!document.querySelector('.assistant-mode select:open')")) {
+        win.webContents.sendInputEvent({type:"keyDown",keyCode:"Escape"});win.webContents.sendInputEvent({type:"keyUp",keyCode:"Escape"});
+        await wait("!document.querySelector('.assistant-mode select:open')");
+      }
+      await switchPermission("ask", true);await switchPermission("edit");
+      await screenshot("desktop-new-chat.png");
+      await js("document.querySelector('.thread-row .thread-menu summary').click()");
+      await click("置顶");
+      await wait("document.querySelectorAll('.pinned-list .task-link').length===1 && !document.querySelector('.project-folder .task-link')");
+      await js("document.querySelector('.pinned-list .thread-menu summary').click()");
+      await click("取消置顶");
+      await wait("!!document.querySelector('.project-folder .task-link')");
+      const toggleSidebar = () => js("window.dispatchEvent(new KeyboardEvent('keydown',{key:'b',ctrlKey:true,cancelable:true}))");
+      await toggleSidebar();await wait("!document.querySelector('nav')");
+      await toggleSidebar();await wait("!!document.querySelector('nav')");
+      await js("document.querySelector('[aria-label=添加到对话]').click()");
+      await wait("!!document.querySelector('#composer-tools:popover-open')");
+      win.webContents.sendInputEvent({type:"keyDown",keyCode:"Escape"});
+      win.webContents.sendInputEvent({type:"keyUp",keyCode:"Escape"});
+      await wait("!document.querySelector('#composer-tools:popover-open')");
+      await js("document.querySelector('[title=编曲时间线]').click()");
+      await js("document.querySelector('[aria-label=设置]').click()");
+      const ptcSwitch = "document.querySelector('.ptc-setting input[role=switch]')";
+      await wait(ptcSwitch+"?.checked === true");
+      await screenshot("desktop-settings-ptc.png");
+      await js(ptcSwitch+".click()");await wait("localStorage.getItem('music-ptc')==='false'");
+      const ptcReload = new Promise(resolve=>win.webContents.once("did-finish-load",resolve));win.webContents.reload();await ptcReload;
+      await js("document.querySelector('[aria-label=设置]').click()");
+      await wait(ptcSwitch+"?.checked === false");
       const styleSelector =
-        "document.querySelector('.work footer select.style-trigger[aria-label=回复风格]')";
+        "document.querySelector('.settings-pane select.style-trigger[aria-label=回复风格]')";
       assert.equal(await js(styleSelector + ".value"), "producer");
       assert.deepEqual(
         await js(
@@ -110,6 +157,20 @@ app.once("browser-window-created", (_event, win) => {
       await wait("localStorage.getItem('music-reply-style')==='detailed'");
       assert.equal(await js(styleSelector + ".value"), "detailed");
       assert.match(await js(styleSelector + ".title"), /分段解析乐理/);
+      await click("音源库");
+      await wait("document.querySelector('.settings-pane .resource-row')?.innerText.includes('SF2')");
+      await click("技能");
+      await click("新建技能");
+      await js(`(()=>{const d=document.querySelector('.skill-editor'),set=(s,cls,value)=>{const e=d.querySelector(s);Object.getOwnPropertyDescriptor(cls.prototype,'value').set.call(e,value);e.dispatchEvent(new Event('input',{bubbles:true}))};set('input',HTMLInputElement,'审听清单');set('textarea',HTMLTextAreaElement,'注意贝斯与底鼓的平衡');d.querySelector('input[type=checkbox]').click()})()`);
+      await click("保存技能");
+      await wait("JSON.parse(localStorage.getItem('music-skills'))[0].enabled");
+      await screenshot("desktop-settings-skills.png");
+      await js("document.querySelector('[aria-label=关闭模型设置]').click()");
+      const createProject = async (name) => {
+        await js("document.querySelector('[aria-label=新建项目]').click()");
+        await js(`(()=>{const e=document.querySelector('.new-project-dialog input');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(e,${JSON.stringify(name)});e.dispatchEvent(new Event('input',{bubbles:true}))})()`);
+        await click("创建项目");
+      };
       const draft = async (value) =>
         js(
           "(()=>{const t=document.querySelector('textarea');Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(t," +
@@ -117,6 +178,10 @@ app.once("browser-window-created", (_event, win) => {
             ");t.dispatchEvent(new Event('input',{bubbles:true}));})()",
         );
       await draft("保留草稿");
+      await js("document.querySelector('.work textarea').focus()");
+      win.webContents.sendInputEvent({type:"keyDown",keyCode:"A",modifiers:["control"]});
+      win.webContents.sendInputEvent({type:"keyUp",keyCode:"A",modifiers:["control"]});
+      await wait("(()=>{const t=document.querySelector('.work textarea');return t.value.slice(t.selectionStart,t.selectionEnd)==='保留草稿'})()");
       await js("document.querySelector('[aria-label=发送]').click()");
       await wait(
         "document.querySelector('form [role=status]')?.textContent.includes('配置模型')",
@@ -128,15 +193,26 @@ app.once("browser-window-created", (_event, win) => {
       await click("打开模型设置");
       await wait("!!document.querySelector('dialog[open]')");
       await click("添加提供商");
-      await click("Anthropic");
+      await wait("document.activeElement===document.querySelector('[aria-label=搜索供应商预设]')");
+      assert.ok(await js("document.querySelector('.picker-search').clientWidth >= document.querySelector('.preset-layout').clientWidth-2"));
+      await screenshot("desktop-provider-presets.png");
+      await js("(()=>{const i=document.activeElement;Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(i,'claude');i.dispatchEvent(new Event('input',{bubbles:true}))})()");
+      await wait("document.querySelectorAll('.preset-choices > button').length===1");
+      await js("document.querySelector('[aria-label=Anthropic]').click()");
       assert.equal(
         await js("document.querySelector('dialog[open] select').value"),
         "anthropic-messages",
       );
       let streamTurns = 0;
       const systemPrompts = [];
-      let finishReply, replyHeld;
-      const requests = [];
+      let advicePrompt, desktopProgramResult;
+      let finishReply, replyHeld, finishAfterReload, finishSteered;
+      const requests = [], modelCalls=[], ptcCatalogs=[];
+      const snapshotFor = (messages) => {
+        const text = messages.map(m => typeof m.content === "string" ? m.content : (m.content ?? []).map(p => p.text).join(""))
+          .find(text => text.startsWith("当前工程状态（来自编辑器）"));
+        return JSON.parse(text.split("\n")[1]);
+      };
       const held = new Promise((resolve) => {
         replyHeld = resolve;
       });
@@ -145,8 +221,23 @@ app.once("browser-window-created", (_event, win) => {
           let raw = "";
           for await (const chunk of req) raw += chunk;
           const body = raw ? JSON.parse(raw) : undefined;
+          if (body?.stream && (body.messages.at(-1)?.tool_call_id==="desktop-ptc" || JSON.stringify(body.messages.at(-1)).includes("PTC桌面运行测试"))) {
+            const last=body.messages.at(-1), isResult=last.tool_call_id==="desktop-ptc";
+            if(isResult) desktopProgramResult=JSON.parse(last.content);
+            const delta=isResult?{role:"assistant",content:"桌面测试完成"}:{role:"assistant",tool_calls:[{index:0,id:"desktop-ptc",type:"function",
+              function:{name:"music_program",arguments:JSON.stringify({code:"return call('music_inspect',{view:'summary'}).tracks.length"})}}]};
+            res.writeHead(200,{"content-type":"text/event-stream"});
+            res.end("data: "+JSON.stringify({choices:[{index:0,delta,finish_reason:isResult?"stop":"tool_calls"}]})+"\n\ndata: [DONE]\n\n");return;
+          }
+          if (body?.stream && JSON.stringify(body.messages.at(-1)).includes("单独发送的新消息")) {
+            advicePrompt = body.messages.find(message=>message.role==="system")?.content;
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            res.end("data: " + JSON.stringify({ choices: [{ index: 0, delta: { role: "assistant", content: "新消息单独完成" }, finish_reason: "stop" }] }) + "\n\ndata: [DONE]\n\n");
+            return;
+          }
           if (body?.stream) {
-            requests.push(body.messages);
+            ptcCatalogs.push(body.tools?.some(t=>t.function.name==="music_program"));
+            requests.push(body.messages); modelCalls.push([body.model,body.reasoning_effort]);
             systemPrompts.push(
               body.messages.find((message) => message.role === "system")
                 ?.content,
@@ -198,11 +289,20 @@ app.once("browser-window-created", (_event, win) => {
                 replyHeld();
               });
               chunk({ role: "assistant", content: "工程检查完成。" }, "stop");
-            } else if (streamTurns === 5 || streamTurns === 7) {
+            } else if (streamTurns === 15) {
+              chunk({ role: "assistant", tool_calls: [{ index: 0, id: "create-once-ui", type: "function",
+                function: { name: "music_arrange", arguments: JSON.stringify({ action: "create_track", kind: "midi", name: "补存测试轨" }) } }] }, "tool_calls");
+            } else if (streamTurns === 17) {
+              chunk({ role: "assistant", content: "刷新期间" });
+              await new Promise(resolve => { finishAfterReload = resolve; });
+              chunk({ content: "已完成" }, "stop");
+            } else if ([5, 7, 13].includes(streamTurns)) {
               chunk({ role: "assistant", reasoning_content: "准备继续。" });
               chunk({ content: "暂停前的部分文字。" });
-              // The worker disconnects when the turn is interrupted.
-              return;
+              if (streamTurns === 7) {
+                await new Promise(r => { finishSteered = r; });
+                chunk({ content: "原计划结束" }, "stop");
+              } else return;
             } else {
               chunk(
                 { role: "assistant", content: "并行回复 " + streamTurns },
@@ -216,7 +316,7 @@ app.once("browser-window-created", (_event, win) => {
           res.end(
             JSON.stringify(
               req.url.endsWith("/models")
-                ? { data: [{ id: "studio-local" }] }
+                ? { data: [{ id: "studio-local" }, {id:"gpt-6.2-sol"}] }
                 : { choices: [] },
             ),
           );
@@ -226,7 +326,11 @@ app.once("browser-window-created", (_event, win) => {
         providerServer.listen(0, "127.0.0.1", resolve),
       );
       try {
-        await click("Ollama");
+        await js("(()=>{const i=document.querySelector('[placeholder*=工作账号]');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(i,'工作连接');i.dispatchEvent(new Event('input',{bubbles:true}))})()");
+        await click("更换预设");await click("继续编辑");
+        assert.equal(await js("document.querySelector('[placeholder*=工作账号]').value"),"工作连接");
+        await click("更换预设");await click("放弃修改并离开");
+        await js("document.querySelector('[aria-label=Ollama]').click()");
         await js(
           "(()=>{const t=[...document.querySelectorAll('dialog label')].find(l=>l.textContent==='Base URL').querySelector('input');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(t," +
             JSON.stringify(
@@ -240,17 +344,65 @@ app.once("browser-window-created", (_event, win) => {
         await wait(
           "document.querySelector('dialog output').textContent.includes('200 · 连接成功')",
         );
-        await click("保存");
+        await js("document.querySelector('.provider-advanced summary').click()");await click("编辑连接 JSON");
+        const setRaw = value => js(`(()=>{const e=document.querySelector('[aria-label="连接配置 JSON"]');Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(e,${JSON.stringify(value)});e.dispatchEvent(new Event('input',{bubbles:true}))})()`);
+        const config=JSON.parse(await js("document.querySelector('.config-json textarea').value"));
+        assert.equal(config.apiKey,undefined);
+        await setRaw("{");await click("应用配置");await wait("!!document.querySelector('.config-json [role=alert]')");
+        await setRaw(JSON.stringify({...config,notes:"本地编曲模型"}));await click("应用配置");await wait("document.querySelector('[placeholder*=工作账号]').value==='本地编曲模型'");
+        await js("document.querySelector('.provider-advanced summary').click()");
+        win.setContentSize(700,520);
+        await wait("innerWidth===700");
+        assert.ok(await js("(()=>{const r=document.querySelector('.provider-footer .cc-primary').getBoundingClientRect();return r.right<=innerWidth&&r.bottom<=innerHeight&&document.documentElement.scrollWidth<=innerWidth})()"));
+        win.setContentSize(1360,820);
+        await wait("innerWidth===1360");
+        await screenshot("desktop-provider-form.png");
+        await click("添加供应商");
         await wait(
-          "document.querySelector('.model-trigger').textContent.includes('Ollama · studio-local')",
+          "document.querySelector('.model-trigger').textContent.includes('studio-local · 自动')",
         );
         await js("document.querySelector('[aria-label=关闭模型设置]').click()");
+        const keyPress = (keyCode) => {
+          win.webContents.sendInputEvent({type:"keyDown",keyCode}); win.webContents.sendInputEvent({type:"keyUp",keyCode});
+        };
+        const openEffort = async () => {await js("document.querySelector('.model-trigger').click()");await wait("!!document.querySelector('.model-panel:popover-open .effort-card')")};
+        const openModels = async () => {await openEffort();await js("document.querySelector('.choose-model').click()");await wait("document.activeElement===document.querySelector('.model-filter input')")};
+        await openEffort();
+        await wait("!!document.querySelector('.fixed-effort') && !document.querySelector('.effort-scale input')");
+        await js("document.querySelector('.choose-model').click()");
+        await wait("document.activeElement===document.querySelector('.model-filter input')");
+        await js("(()=>{const e=document.activeElement;Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(e,'6.2-sol');e.dispatchEvent(new Event('input',{bubbles:true}))})()");
+        await wait("document.querySelectorAll('.model-choice').length===1");
+        keyPress("Enter");await wait("!document.querySelector('.model-panel:popover-open') && document.querySelector('.model-trigger').textContent.includes('gpt-6.2-sol')");
+        await js("document.querySelector('[title=编曲时间线]').click()");
+        await wait("!document.querySelector('.studio')");
+        await openEffort();
+        const anchored = "(()=>{const a=document.querySelector('.model-trigger').getBoundingClientRect(),b=document.querySelector('.model-panel').getBoundingClientRect();const expectedLeft=Math.max(10,Math.min((a.left+a.right-b.width)/2,innerWidth-b.width-10));return Math.abs(a.top-b.bottom-4)<1.5 && Math.abs(b.left-expectedLeft)<1.5 && b.top>=0})()";
+        await wait(anchored);
+        await wait("document.activeElement?.type==='range'");
+        keyPress("Right");await wait("document.querySelector('.effort-scale input').getAttribute('aria-valuetext')==='低'");
+        await js("document.querySelector('.reset-effort').click()");await wait("document.querySelector('.effort-scale input').value==='0'");
+        await js("document.querySelector('.effort-scale input').focus()");
+        for(const label of ["低","中","高"]){keyPress("Right");await wait("document.querySelector('.effort-scale input').getAttribute('aria-valuetext')==="+JSON.stringify(label))}
+        const thumb = await js("(()=>{const e=document.querySelector('.effort-scale input');return 12 + (e.clientWidth-24)*Number(e.value)/Number(e.max)})()");
+        await gesture(".effort-scale input",thumb,12,0,0);
+        await screenshot("desktop-reasoning.png");
+        win.setContentSize(700,520);await wait("innerWidth===700");await wait(docked);await wait(anchored);
+        await js("document.querySelector('.choose-model').click()");
+        await wait("document.activeElement===document.querySelector('.model-filter input')");
+        assert.ok(await js("(()=>{const e=document.querySelector('.model-manage').getBoundingClientRect();return e.bottom<=innerHeight && e.left>=0 && e.top>=0})()"));
+        keyPress("Escape");await wait("!!document.querySelector('.model-panel:popover-open .effort-scale')");
+        keyPress("Escape");await wait("!document.querySelector('.model-panel:popover-open') && document.activeElement===document.querySelector('.model-trigger')");
+        win.setContentSize(1360,820);await wait("innerWidth===1360");
+        await js("document.querySelector('[title=编曲时间线]').click()");await wait("!!document.querySelector('.studio')");
         await draft("检查当前工程");
         await js("document.querySelector('[aria-label=发送]').click()");
         await wait(
           "document.querySelector('.working-card .thinking-preview')?.textContent.includes('先检查当前工程。')",
         );
         assert.match(systemPrompts[0], /展开完整的乐理与编曲解析/);
+        assert.match(systemPrompts[0], /注意贝斯与底鼓的平衡/);
+        assert.deepEqual(modelCalls[0],["gpt-6.2-sol","high"]);
         await wait(
           "document.querySelector('.working-card .activity-tools')?.textContent.includes('✓ 检查工程')",
         );
@@ -264,9 +416,17 @@ app.once("browser-window-created", (_event, win) => {
           await js(
             "document.querySelector('.working-card [role=status]').textContent",
           ),
-          /思考与工作中 · \d+\.\ds/,
+          /工具已返回，等待模型响应 · \d+\.\ds/,
         );
         await held;
+        await gesture(".assistant-mode",7,10,0,0);
+        await wait("!!document.querySelector('.assistant-mode select:open')");
+        keyPress("Escape");
+        await wait("!document.querySelector('.assistant-mode select:open') && !!document.querySelector('.working-card')");
+        await wait(docked);
+        assert.equal(await js("!!document.querySelector('.composer-project')"),false);
+        await gesture(".user-turn p",25,12,0,0,false,2);
+        await wait("window.getSelection().toString().trim().length>0");
         assert.equal(
           await js("document.querySelector('.user-turn p').textContent"),
           "检查当前工程",
@@ -288,8 +448,13 @@ app.once("browser-window-created", (_event, win) => {
         );
         await wait("document.querySelectorAll('.message-queue li').length===1");
 
-        await click("＋ 新建项目");
-        await click("保存名称");
+        await js("document.querySelector('[aria-label=设置]').click()");
+        await js(ptcSwitch+".click()");await wait("localStorage.getItem('music-ptc')==='true'");
+        await js("document.querySelector('[aria-label=关闭模型设置]').click()");
+        await js(`(async()=>{const d=window.desktop,id=crypto.randomUUID();try {await d.summary(id);await d.chat(id,'PTC桌面运行测试',undefined,crypto.randomUUID(),undefined,false,{ptc:true})} finally {await d.deleteThread(id)}})()`);
+        assert.equal(desktopProgramResult?.status,"succeeded");assert.equal(desktopProgramResult?.output,0);
+        await openModels();await click("studio-local");
+        await createProject("第二项目");
         await wait(
           "!!document.querySelector('.task-link [aria-label=生成中]')",
         );
@@ -305,12 +470,19 @@ app.once("browser-window-created", (_event, win) => {
         );
         assert.equal(midi.tracks.length, 1);
         assert.equal(streamTurns, 2);
+        await wait("document.querySelector('.track-name')?.textContent === '并行音轨'");
+        await js("document.querySelector('.track-name').click()");
+        await js("document.querySelector('[aria-label=设置]').click()");await click("技能");
+        await js("document.querySelector('.resource-row input[type=checkbox]').click()");
+        await wait("JSON.parse(localStorage.getItem('music-skills'))[0].enabled===false");
+        await js("document.querySelector('[aria-label=关闭模型设置]').click()");
         await draft("独立线程");
         await js("document.querySelector('[aria-label=发送]').click()");
         await wait(
           "document.querySelector('.assistant')?.textContent.includes('并行回复 3')",
         );
         assert.equal(streamTurns, 3);
+        assert.deepEqual(snapshotFor(requests[2]).selection, { track_id: midi.addedTrack });
         assert.equal(
           await js(
             "!!document.querySelector('.task-link [aria-label=生成中]')",
@@ -443,13 +615,17 @@ app.once("browser-window-created", (_event, win) => {
           "(()=>{const t=document.querySelector('[aria-label=搜索标题或消息]');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(t,'队列关键词');t.dispatchEvent(new Event('input',{bubbles:true}));})()",
         );
         await wait(
-          "document.querySelectorAll('.project-list .task-link').length===1",
+          "document.querySelectorAll('#search-results [role=option]').length===1",
         );
-        await click("检查当前工程");
-        await js("document.querySelector('[aria-label=搜索对话]').click()");
+        await js("document.querySelector('[aria-label=搜索标题或消息]').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}))");
+        await wait("!document.querySelector('.conversation-search')");
         await wait(
           "!document.querySelector('.working-card') && !!document.querySelector('.activity-summary')",
         );
+        assert.equal(snapshotFor(requests[3]).selection, undefined);
+        assert.equal(ptcCatalogs[0],false);assert.equal(ptcCatalogs[2],true);assert.equal(ptcCatalogs[3],false);
+        assert.doesNotMatch(systemPrompts[2],/注意贝斯与底鼓的平衡/);assert.match(systemPrompts[3],/注意贝斯与底鼓的平衡/);
+        assert.deepEqual(modelCalls[3],["gpt-6.2-sol","high"]); // Queued before switching back to studio-local.
         await js("document.querySelector('.activity-summary summary').click()");
         await wait(
           "document.querySelector('.activity-summary details[open] .activity-tools')?.textContent.includes('检查工程')",
@@ -500,14 +676,16 @@ app.once("browser-window-created", (_event, win) => {
         await js(
           "document.querySelector('.message-queue li:last-child button').click()",
         );
+        await wait("document.querySelector('.working-card')?.textContent.includes('本轮纠正')");
+        finishSteered();
         await wait(
           "document.querySelector('article').textContent.includes('并行回复 9')",
         );
-        assert.equal(requests[7].at(-1).content[0].text, "优先执行");
+        assert.match(requests[7].at(-1).content[0].text, /优先执行/);
         assert.equal(requests[8].at(-1).content[0].text, "先等一等");
         assert.equal(
           await js("document.querySelectorAll('.paused-tag').length"),
-          2,
+          1,
         );
 
         await js("document.querySelector('.chat-menu summary').click()");
@@ -526,7 +704,7 @@ app.once("browser-window-created", (_event, win) => {
         await wait("document.querySelector('.shortcuts-dialog').open");
         await js("document.querySelector('.shortcuts-dialog').close()");
         await js(
-          "document.querySelectorAll('.paused-tag')[1].scrollIntoView({block:'center'})",
+          "document.querySelector('.paused-tag').scrollIntoView({block:'center'})",
         );
         await js(
           "new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))",
@@ -554,11 +732,22 @@ app.once("browser-window-created", (_event, win) => {
           branch.tracks,
           (await projectB("return d.summary(id)")).tracks,
         );
-        assert.ok(
-          await copied(
-            `return (await d.renderUrl(id,0,4,${JSON.stringify(audioTrack)})).url.startsWith('master-media:')`,
-          ),
-        );
+        const previewSeconds = await copied(`
+          const { url } = await d.renderUrl(id, 0, 44, ${JSON.stringify(audioTrack)});
+          const player = new Audio();
+          player.preload = 'metadata';
+          try {
+            return await new Promise((resolve, reject) => {
+              player.onloadedmetadata = () => resolve(player.duration);
+              player.onerror = () => reject(new Error(player.error?.message || 'preview failed'));
+              player.src = url;
+            });
+          } finally {
+            player.removeAttribute('src');
+            player.load();
+          }
+        `);
+        assert.ok(Math.abs(previewSeconds - 88) < 0.01, `preview duration ${previewSeconds}`);
         await copied(
           "const s=await d.summary(id); return d.pan(id,s.tracks[0].track_id,0.6,s.revision)",
         );
@@ -586,17 +775,108 @@ app.once("browser-window-created", (_event, win) => {
         assert.deepEqual(cancelled.reply, { paused: true });
         assert.equal(cancelled.state.lastCommittedTurnId, cancelled.turnId);
         assert.equal(streamTurns, beforeQueuedCancel);
+        await click("独立线程");
+        await wait("document.querySelectorAll('.track-header').length===2");
+        await js("document.querySelectorAll('.track-name')[0].click()");
         await draft("验证失败入口");
         await js("document.querySelector('[aria-label=发送]').click()");
         await wait("document.querySelector('.chat-failure')?.textContent.includes('http_401')");
         await js("[...document.querySelectorAll('.chat-failure button')].find(button => button.textContent === '模型设置').click()");
         await wait("!!document.querySelector('dialog.model-settings[open]')");
         await js("document.querySelector('[aria-label=关闭模型设置]').click()");
+        await js("document.querySelectorAll('.track-name')[1].click()");
+        await wait("document.querySelectorAll('.track-header')[1].dataset.selected==='true'");
         await js("[...document.querySelectorAll('.chat-failure button')].find(button => button.textContent === '重试').click()");
         await wait("document.querySelector('article').textContent.includes('并行回复 12')");
-        await js("document.querySelector('.model-trigger').click()");
+        assert.deepEqual(snapshotFor(requests[10]).selection, { track_id: midi.addedTrack });
+        assert.deepEqual(snapshotFor(requests[11]).selection, snapshotFor(requests[10]).selection);
+        await draft("等待队列恢复");
+        await js("document.querySelector('[aria-label=发送]').click()");
+        await wait("document.querySelector('.assistant[aria-live]')?.textContent.includes('暂停前的部分文字。')");
+        await draft("导出工程，重启后再确认");
+        await js("document.querySelector('[aria-label=发送]').click()");
+        await wait("document.querySelector('.message-queue li')?.textContent.includes('导出工程，重启后再确认')");
+        await js("document.querySelector('[aria-label=停止当前回复]').click()");
+        await wait("!!document.querySelector('.paused-tag') && !document.querySelector('.working-card')");
+
+        await switchPermission("ask");
+        await draft("单独发送的新消息");
+        await js("document.querySelector('[aria-label=发送]').click()");
+        await wait("document.querySelector('article').textContent.includes('新消息单独完成') && !document.querySelector('.working-card')");
+        assert.match(advicePrompt, /本轮仅提供建议/);
+        await switchPermission("edit");
+        assert.equal(streamTurns, 13); // No request (and therefore no export/tool invocation) for the held item.
+        assert.equal(await js("document.querySelector('.message-queue li span').textContent"), "导出工程，重启后再确认");
+        const loaded = new Promise(resolve => win.webContents.once("did-finish-load", resolve));
+        win.webContents.reload();
+        await loaded;
+        await wait("document.querySelector('.message-queue li button')?.textContent==='确认发送'");
+        assert.equal(streamTurns, 13);
+        await click("确认发送");
+        await wait("!document.querySelector('.working-card') && Object.values(JSON.parse(localStorage.getItem('music-workspace')).tasks.find(t=>t.id===" + JSON.stringify(other) + ").replies ?? {}).includes('并行回复 14')");
+        assert.deepEqual(snapshotFor(requests[13]).selection, { track_id: audioTrack });
+        assert.equal(await js("document.querySelectorAll('.message-queue li').length"), 0);
+        const chatFile = path.join(process.env.DESKTOP_TEST_PROFILE, "tasks", other, "desktop-chat.json");
+        renameSync(chatFile, chatFile + ".fixture-backup");
+        mkdirSync(chatFile);
+        try {
+          await draft("创建补存测试轨");
+          await js("document.querySelector('[aria-label=发送]').click()");
+          await wait("[...document.querySelectorAll('button')].some(b=>b.textContent==='补存记录')");
+          assert.equal(streamTurns, 16);
+        } finally {
+          rmdirSync(chatFile);
+          renameSync(chatFile + ".fixture-backup", chatFile);
+        }
+        await click("补存记录");
+        await wait("![...document.querySelectorAll('button')].some(b=>b.textContent==='补存记录') && document.querySelector('article').textContent.includes('并行回复 16')");
+        assert.equal(streamTurns, 16);
+        assert.equal((await projectB("return d.summary(id)")).tracks.filter(t => t.name === "补存测试轨").length, 1);
+        await draft("生成期间刷新窗口");
+        await js("document.querySelector('[aria-label=发送]').click()");
+        await wait("document.querySelector('.assistant[aria-live]')?.textContent.includes('刷新期间')");
+        const reloadDuringChat = new Promise(resolve => win.webContents.once("did-finish-load", resolve));
+        win.webContents.reload();
+        await reloadDuringChat;
+        await wait("document.body.textContent.includes('正在接收模型输出')");
+        assert.equal(await js("document.querySelector('article').textContent.includes('对话已中断')"), false);
+        await draft("刷新后的追问");
+        await js("document.querySelector('[aria-label=发送]').click()");
+        await wait("document.querySelector('.message-queue')?.textContent.includes('刷新后的追问')");
+        assert.equal(streamTurns, 17);
+        finishAfterReload();
+        await wait("document.querySelector('article')?.textContent.includes('刷新期间已完成')");
+        assert.equal(await js("document.querySelector('article').textContent.includes('对话已中断')"), false);
+        await wait("document.querySelector('article')?.textContent.includes('并行回复 18')");
+        assert.equal(streamTurns, 18);
+        const optionA = await projectB("return d.add(id,'候选电贝斯','gm.piano')");
+        const optionB = await projectB("return d.add(id,'候选合成贝斯','gm.piano')");
+        await wait("[...document.querySelectorAll('.track-name')].some(e=>e.textContent==='候选合成贝斯')");
+        await draft("把候选降一点。");
+        await js("document.querySelector('[aria-label=发送]').click()");
+        await wait("document.body.textContent.includes('要调整哪条音轨？')");
+        assert.equal(streamTurns, 18); // The picker itself does not call the provider.
+        assert.ok(await js("document.body.textContent.includes('候选电贝斯 · " + optionA.addedTrack + "')"));
+        await click("候选合成贝斯 · " + optionB.addedTrack);
+        await wait("!document.querySelector('.working-card') && document.querySelector('article').textContent.includes('没有收到与目标音轨和音量相符的成功回执')");
+        assert.equal(snapshotFor(requests[18]).selection.track_id, optionB.addedTrack);
+        assert.equal(requests[18].at(-1).content[0].text, "把候选合成贝斯降一点。");
+        await click("检查当前工程");
+        await wait("!document.querySelector('.track-header')");
+        const studioOpen = await js("!!document.querySelector('.studio')");
+        if(studioOpen) {await js("document.querySelector('[title=编曲时间线]').click()");await wait("!document.querySelector('.studio')")}
+        await openModels();await click("gpt-6.2-sol");await openEffort();
+        await wait("document.activeElement===document.querySelector('.effort-scale input')");await wait(anchored);
+        await js("Promise.all(document.querySelector('.model-panel').getAnimations().map(a=>a.finished))");
+        const highX = await js("(()=>{const e=document.querySelector('.effort-scale input');return 12 + (e.clientWidth-24)*3/Number(e.max)})()");
+        await wait("(()=>{const e=document.querySelector('.effort-scale input'),r=e.getBoundingClientRect();return document.elementFromPoint(r.left+"+highX+",r.top+12)===e})()");
+        await gesture(".effort-scale input",12,12,highX-12,0);
+        await wait("document.querySelector('.effort-scale input').getAttribute('aria-valuetext')==='高'");
+        await screenshot("desktop-conversation-reasoning.png");keyPress("Escape");await wait("!document.querySelector('.model-panel:popover-open')");
+        if(studioOpen) {await js("document.querySelector('[title=编曲时间线]').click()");await wait("!!document.querySelector('.studio')")}
+        await openModels();await click("管理模型连接…");
         await wait("!!document.querySelector('dialog[open]')");
-        await click("删除");
+        await click("删除");await click("确认删除");
         await wait(
           "document.querySelector('.model-trigger').textContent==='配置模型'",
         );
@@ -902,9 +1182,7 @@ app.once("browser-window-created", (_event, win) => {
           p95_ms: timings[Math.ceil(timings.length * 0.95) - 1],
         }),
       );
-      await click("＋ 新建项目");
-      await wait("!!document.querySelector('.sidebar-rename input')");
-      await click("保存名称");
+      await createProject("第三项目");
       await wait("document.querySelectorAll('.project-folder').length===3");
       await wait(
         "JSON.parse(localStorage.getItem('music-workspace')).projects.length===3",
@@ -927,15 +1205,15 @@ app.once("browser-window-created", (_event, win) => {
         "(()=>{const t=document.querySelector('[aria-label=搜索标题或消息]');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(t,'新创作');t.dispatchEvent(new Event('input',{bubbles:true}));})()",
       );
       await wait(
-        "document.querySelectorAll('.project-list .task-link').length===1",
+        "document.querySelectorAll('#search-results [role=option]').length===1",
       );
       assert.equal(
         await js(
-          "document.querySelector('.project-list .task-link').textContent.trim()",
+          "document.querySelector('#search-results [role=option] > span').textContent.trim()",
         ),
         "新创作",
       );
-      await js("document.querySelector('[aria-label=搜索对话]').click()");
+      await js("document.querySelector('[aria-label=关闭搜索]').click()");
       await js(
         "document.querySelector('.project-list > details > summary').click()",
       );
@@ -1046,6 +1324,7 @@ app.once("browser-window-created", (_event, win) => {
         const state = await window.desktop.syncState(task.id);
         const index = Object.keys(task.turnIds).find(key => task.turnIds[key] === state.lastCommittedTurnId);
         if (index === undefined) throw Error('No committed turn to restore');
+        (task.interrupted ??= {})[index] = true;
         delete task.replies[index];
         delete task.paused?.[index];
         task.turnIds[task.messages.length] = crypto.randomUUID();
@@ -1062,6 +1341,32 @@ app.once("browser-window-created", (_event, win) => {
       assert.equal(await js(`[...document.querySelectorAll('.paused-tag')].filter(tag =>
         tag.textContent === '对话已中断').length`), 1);
 
+      // A native-picked folder is bound before the renderer opens the first engine session.
+      const folder = path.join(process.env.DESKTOP_TEST_PROFILE,"音乐文件夹");
+      mkdirSync(folder);
+      const {dialog} = require("electron");
+      const oldPicker = dialog.showOpenDialog;
+      try {
+        dialog.showOpenDialog = async () => ({canceled:false,filePaths:[folder]});
+        await js("document.querySelector('[aria-label=新建项目]').click()");await click("选择项目文件夹…");
+        await wait("JSON.parse(localStorage.getItem('music-workspace')).projects.some(p=>p.title==='音乐文件夹')");
+        const first = await js("JSON.parse(localStorage.getItem('music-workspace')).active");
+        await js(`window.desktop.summary(${JSON.stringify(first)})`);
+        assert.ok(readFileSync(path.join(folder,".master-music","chats",first,"desktop-project-ref"),"utf8"));
+        await draft("留在第一条对话的草稿");
+        await js("window.dispatchEvent(new KeyboardEvent('keydown',{key:'n',ctrlKey:true,cancelable:true}))");
+        await wait("document.activeElement===document.querySelector('.work textarea') && !document.activeElement.value");
+        const second=await js("JSON.parse(localStorage.getItem('music-workspace')).active");assert.notEqual(first,second);
+        await js(`window.desktop.summary(${JSON.stringify(second)})`);
+        assert.ok(readFileSync(path.join(folder,".master-music","chats",second,"desktop-project-ref"),"utf8"));
+        await js("document.querySelector('[aria-label=后退]').click()");
+        await wait("document.querySelector('.work textarea').value==='留在第一条对话的草稿'");
+        await js("document.querySelector('[aria-label=前进]').click()");
+        await wait("JSON.parse(localStorage.getItem('music-workspace')).active==="+JSON.stringify(second));
+        await click("新建对话");assert.equal(await js("JSON.parse(localStorage.getItem('music-workspace')).active"),second);
+        await js("document.querySelector('[aria-label=新建项目]').click()");await js("document.querySelector('.new-project-dialog footer button[type=button]').click()");
+        assert.equal(await js("JSON.parse(localStorage.getItem('music-workspace')).active"),second);
+      } finally { dialog.showOpenDialog=oldPicker; }
       win.setSize(820, 600);
       assert.equal(win.getSize()[0], 820);
       win.close();

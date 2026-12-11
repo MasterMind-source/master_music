@@ -1,0 +1,112 @@
+import { Worker } from "node:worker_threads";
+import { createHash } from "node:crypto";
+import path from "node:path";
+
+export const PROGRAM = "music_program";
+export const programTool = {
+  name: PROGRAM,
+  description:
+    "Run a synchronous JavaScript function body in an isolated music workspace. Use for dependent tool calls, loops, filtering and conditional editing. call(name, args) returns the JSON result of a registered music tool; no await, files or network. Example: const s=call('music_inspect',{view:'summary'}); return s.tracks.map(t=>t.track_id); Return a small JSON summary. Use direct tools for simple edits. Each write takes effect immediately; on partial failure inspect receipts and resume only unfinished work. Max 64 calls.",
+  parameters: {
+    type: "object",
+    properties: {
+      code: {
+        type: "string",
+        description: "JavaScript function body using call and return.",
+      },
+    },
+    required: ["code"],
+    additionalProperties: false,
+  },
+};
+
+export async function runProgram(
+  resources: string,
+  code: string,
+  signal: AbortSignal,
+  invoke: (
+    name: string,
+    args: Record<string, unknown>,
+  ) => Promise<Record<string, unknown>>,
+) {
+  if (
+    typeof code !== "string" ||
+    !code.trim() ||
+    Buffer.byteLength(code) > 32768
+  )
+    throw Error("ptc_invalid_source");
+  signal.throwIfAborted();
+  const worker = new Worker(path.join(resources, "ptc-worker.mjs"), {
+    workerData: { code },
+    env: {},
+    execArgv: [],
+    resourceLimits: { maxOldGenerationSizeMb: 64 },
+  });
+  let pending: Promise<void> | undefined;
+  let closed = false,
+    steps = 0;
+  let stop!: (error: Error) => void;
+  const abort = () => stop(Error("ptc_cancelled"));
+  const timeout = setTimeout(() => stop(Error("ptc_deadline")), 120000);
+  try {
+    return await new Promise<unknown>((resolve, reject) => {
+      stop = (e) => {
+        closed = true;
+        reject(e);
+      };
+      signal.addEventListener("abort", abort, { once: true });
+      worker.on("error", stop);
+      worker.once("exit", () => stop(Error("ptc_worker_exited")));
+      worker.on("message", (m) => {
+        if (closed) return;
+        if (m.type === "done" && !pending) {
+          closed = true;
+          if (typeof m.error === "string")
+            reject(Error(m.error || "ptc_program_failed"));
+          else resolve(m.value);
+          return;
+        }
+        if (m.type !== "call" || pending || ++steps > 64) {
+          stop(Error("ptc_call_limit"));
+          return;
+        }
+        pending = (async () => {
+          const args = JSON.parse(m.json);
+          if (!args || typeof args !== "object" || Array.isArray(args))
+            throw Error("ptc_invalid_arguments");
+          const result = await invoke(m.tool, args);
+          const json = JSON.stringify(result);
+          if (Buffer.byteLength(json) > 1024 * 1024)
+            throw Error("ptc_result_too_large: narrow the query");
+          if (!closed) worker.postMessage({ json });
+        })()
+          .catch((e) => stop(e))
+          .finally(() => {
+            pending = undefined;
+          });
+      });
+    });
+  } finally {
+    closed = true;
+    clearTimeout(timeout);
+    signal.removeEventListener("abort", abort);
+    await worker.terminate();
+    // Cancellation stops new calls. A dispatched write must finish and leave its receipt.
+    await pending;
+  }
+}
+
+// Replanning after a partial write may reorder JSON keys or use a newer expected revision.
+export function writeFingerprint(name: string, args: Record<string, unknown>) {
+  const { expected_revision: _, ...operation } = args;
+  const encoded = JSON.stringify([name, operation], (_key, v) =>
+    v && typeof v === "object" && !Array.isArray(v)
+      ? Object.fromEntries(
+          Object.keys(v)
+            .sort()
+            .map((k) => [k, v[k]]),
+        )
+      : v,
+  );
+  return createHash("sha256").update(encoded).digest("hex");
+}

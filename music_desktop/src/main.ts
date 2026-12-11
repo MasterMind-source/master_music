@@ -24,6 +24,7 @@ const openWorkbench = async () => {
     ...(existsSync(icon) ? { icon } : {}),
     width: 1360,
     height: 850,
+    autoHideMenuBar: true,
     minWidth: 680,
     minHeight: 480,
     backgroundColor: "#fafafa",

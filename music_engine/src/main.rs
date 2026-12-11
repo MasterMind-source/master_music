@@ -14,7 +14,6 @@ fn main() {
         std::process::exit(2)
     }
     let args: Vec<_> = std::env::args().skip(1).collect();
-    #[cfg(windows)]
     if let [op, path, limit] = args.as_slice() {
         if op == "audio-snapshot" {
             let result = limit

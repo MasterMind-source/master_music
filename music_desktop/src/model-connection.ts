@@ -1,3 +1,4 @@
+import { availableEfforts, type ModelPick } from "./composer-options";
 import { randomUUID, createHash } from "node:crypto";
 import { mkdir, readFile, writeFile, rename, rm } from "node:fs/promises";
 import path from "node:path";
@@ -14,6 +15,7 @@ export type ProviderInput = {
   id?: string;
   name?: string;
   preset?: string;
+  notes?: string;
   protocol?: Protocol | "openai-chat";
   baseUrl?: string;
   modelId?: string;
@@ -26,6 +28,7 @@ type Provider = {
   id: string;
   name: string;
   preset?: string;
+  notes?: string;
   protocol: Protocol;
   baseUrl: string;
   modelId: string;
@@ -217,6 +220,7 @@ export function modelConnection(
           id: p.id,
           name: p.name,
           preset: p.preset,
+          ...(p.notes ? {notes:p.notes}:{}),
           protocol: p.protocol,
           baseUrl: p.baseUrl,
           modelId: p.modelId,
@@ -262,6 +266,8 @@ export function modelConnection(
       input.name ?? old?.name ?? template?.name ?? new URL(baseUrl).hostname;
     if (typeof name !== "string" || !name.trim())
       throw Error("请输入提供方名称");
+    const notes=input.notes ?? old?.notes;
+    if(notes!==undefined && (typeof notes!=="string" || notes.length>240))throw Error("备注最多 240 个字符");
     const selected = input.modelId ?? old?.modelId ?? template?.modelId;
     const modelId = forModels && !selected ? "" : model(selected);
     const sameOrigin =
@@ -278,6 +284,7 @@ export function modelConnection(
     return {
       id: input.id ?? randomUUID(),
       name: name.trim(),
+      ...(notes?.trim()?{notes:notes.trim()}:{}),
       preset,
       baseUrl,
       modelId,
@@ -323,15 +330,18 @@ export function modelConnection(
   }
   return {
     listState: async () => publicState(await store()),
-    current: async () => {
+    current: async (pick?: ModelPick) => {
       const s = await store();
-      const p = byId(s, s.activeProviderId);
+      const p = byId(s, pick === undefined ? s.activeProviderId : pick.providerId);
+      const modelId = pick ? model(pick.modelId) : p.modelId;
+      if (pick && !availableEfforts(p.protocol, modelId).includes(pick.effort)) throw Error("此模型不支持选定的推理档位");
       return {
-        info: info(p),
+        info: { ...info(p), modelId },
         config: {
           protocol: p.protocol,
           baseUrl: p.baseUrl,
-          modelId: p.modelId,
+          modelId,
+          ...(pick && pick.effort !== "auto" ? { effort: pick.effort } : {}),
           ...(p.contextWindow === undefined ? {} : { contextWindow: p.contextWindow }),
           ...(p.maxTokens === undefined ? {} : { maxTokens: p.maxTokens }),
           apiKey: await key(p),

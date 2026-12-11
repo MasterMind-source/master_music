@@ -18,7 +18,7 @@ import {
   extractStyleProfileFromAudioReading, extractFormProfileFromAudioReading,
 } from '../core/audio-learner.js';
 import { TranscriptionRegistry } from '../core/audio-transcriber.js';
-import { validateTimeline, rangeToSamples, barsToBeats, barsToSamples, beatsToSamples, secondsToSamples } from '../core/time.js';
+import { defaultExportRange, validateTimeline, rangeToSamples, barsToBeats, barsToSamples, beatsToSamples, secondsToSamples } from '../core/time.js';
 import { protectionDiff } from '../core/protection.js';
 import {
   analyzeWavBuffer,
@@ -141,7 +141,15 @@ function audioOperation(tool: string, input?: { action?: string; mode?: string }
   return undefined;
 }
 
-function rejectStandaloneBatchOperations(steps: unknown[]): void {
+function checkCopyScope(tool: string, args: Record<string, any>): void {
+  if (tool === 'music_arrange' && args.action === 'copy_section' &&
+      !(Array.isArray(args.track_ids) && args.track_ids.length && args.track_ids.every((id: unknown) => typeof id === 'string' && id.trim()))) {
+    throw new IntegrationError('invalid_input', 'copy_section_track_ids_required', false,
+      'use_explicit_track_ids_from_current_project_for_copy_section');
+  }
+}
+
+function checkBatchSteps(steps: unknown[], explicitCopyTargets = false): void {
   const stack = [...steps];
   while (stack.length) {
     const step = stack.pop();
@@ -150,6 +158,7 @@ function rejectStandaloneBatchOperations(steps: unknown[]): void {
     const selected = raw.op ?? raw.tool ?? raw.tool_name ?? raw.name;
     const args = { ...(raw.arguments ?? raw.args ?? raw.params ?? raw.input),
       ...Object.fromEntries(Object.entries(raw).filter(([, value]) => value !== undefined)) };
+    if (explicitCopyTargets) checkCopyScope(selected, args);
     const { steps: nested, action, mode } = args;
     const blocked = audioOperation(selected, { action, mode }) ??
       (selected === 'music_style' && referenceActions.includes(action) ||
@@ -401,7 +410,7 @@ function arrangerWriteMatches(track: any, plan: {
   });
 }
 
-export type ServiceOptions = AdapterOptions;
+export type ServiceOptions = AdapterOptions & { explicitCopyTargets?: boolean };
 
 type OperationEntry = { signature: string } & ({ result: any } | { error: IntegrationError });
 const MAX_ARRANGER_OPERATIONS = 256;
@@ -522,6 +531,7 @@ export class MusicService {
       if (roles.size) this.roleMaps.set(out.session_id, roles);
     }
     if (opts.track_id) tracks = tracks.filter((t: any) => t.track_id === opts.track_id);
+    if (!include_notes) tracks = tracks.map(({ notes, cc, ...track }) => track);
     if (include_notes && slice) {
       tracks = tracks.map((t: any) => ({
         ...t,
@@ -766,7 +776,7 @@ export class MusicService {
         const sum = await this.summary({ include_notes: true });
         const engineSession = this.adapter.getSessionId() ?? sid;
         let native_snapshot: string | undefined;
-        if (input.full_project) {
+        if (input.full_project ?? this.adapter.supportsDesktopEdits()) {
           this.requireDesktopEdits();
           native_snapshot = crypto.randomUUID().replaceAll('-', '');
           await this.adapter.call('project_checkpoint_save', { snapshot_id: native_snapshot });
@@ -820,12 +830,40 @@ export class MusicService {
         if (input.rearrangement_only) throw new IntegrationError('precondition', 'rearrangement_checkpoint_required');
         if (ckpt.native_snapshot) {
           this.requireDesktopEdits();
+          const before = await this.summary({ include_notes: false });
+          const saved = ckpt.summary.tracks ?? [];
+          const savedIds = new Set(saved.map(track => track.track_id));
+          const currentIds = new Set((before.tracks as TrackSummary[]).map(track => track.track_id));
           await this.adapter.call('project_checkpoint_restore', { snapshot_id: ckpt.native_snapshot }, input.expected_revision);
           this.setupBlueprints.delete(sid);
           this.lastBlueprint = undefined;
-          return { restored: true, checkpoint_id: ckpt.checkpoint_id, revision: this.adapter.getRevision() };
+          return this.sandbox.sanitize({
+            restored: true, checkpoint_id: ckpt.checkpoint_id, revision: this.adapter.getRevision(),
+            timeline_restored: true, restored_tracks: saved.map(t => t.track_id),
+            sound_bindings_restored: saved.filter(t => t.sound_binding).map(t => t.track_id),
+            missing_in_current: saved.filter(t => !currentIds.has(t.track_id)).map(t => t.name ?? t.track_id),
+            extra_in_current: (before.tracks as TrackSummary[]).filter(t => !savedIds.has(t.track_id)).map(t => t.name ?? t.track_id),
+          });
         }
         const current = await this.summary({ include_notes: true });
+        // Reserve exact identities before considering name-only legacy matches.
+        const destinations: TrackSummary[] = current.tracks ?? [];
+        const sources = ckpt.summary.tracks ?? [];
+        const byId = new Map(destinations.map(track => [track.track_id, track]));
+        const reserved = new Set(sources.filter(src => byId.has(src.track_id)).map(src => src.track_id));
+        const matches = sources.map(src => {
+          let dst = byId.get(src.track_id);
+          if (!dst && src.name) {
+            const candidates = destinations.filter(t => t.name === src.name);
+            if (candidates.length > 1 || (candidates.length === 1 && reserved.has(candidates[0].track_id)))
+              throw new IntegrationError('conflict', 'ambiguous_checkpoint_track');
+            dst = candidates[0];
+            if (dst) reserved.add(dst.track_id);
+          }
+          if (dst && (dst.kind !== src.kind || src.clip_count || dst.clip_count))
+            throw new IntegrationError('conflict', 'checkpoint_track_incompatible');
+          return { src, dst };
+        });
         let timelineRestored = false;
         if (ckpt.summary?.timeline) {
           const tl = validateTimeline(ckpt.summary.timeline);
@@ -840,10 +878,7 @@ export class MusicService {
         const soundBindingsRestored: string[] = [];
         const missingInCurrent: string[] = [];
         const matchedDstIds = new Set<string>();
-        for (const src of ckpt.summary.tracks ?? []) {
-          const dst = (current.tracks ?? []).find(
-            (t: any) => t.track_id === src.track_id || (src.name && t.name === src.name),
-          );
+        for (const { src, dst } of matches) {
           if (!dst) {
             missingInCurrent.push(String(src.name ?? src.track_id));
             continue;
@@ -881,7 +916,7 @@ export class MusicService {
                 velocity: n.velocity,
                 ...(n.channel !== undefined ? { channel: n.channel } : {}),
               })),
-              ...(srcCc.length ? { cc: srcCc } : {}),
+              ...(Array.isArray(src.cc) ? { cc: srcCc } : {}),
             });
           }
           if (src.mix) {
@@ -2498,7 +2533,7 @@ export class MusicService {
         });
 
         const doubleOctaveRoles = new Set<string>(input.double_octave_roles?.map((r: string) => r.toLowerCase()));
-        const replaceTarget = input.replace_target !== false;
+        const replaceTarget = input.replace_target ?? !this.opts.explicitCopyTargets;
         const includeCc = input.include_cc !== false;
         const warnings: string[] = [];
         const plans = targetTracks.map((track: any) => {
@@ -2509,6 +2544,13 @@ export class MusicService {
           const baseline = this.midiBaseline(track, channel, 'copy_section');
           const notes: Note[] = track.notes;
           const cc: ControlChange[] = track.cc;
+          if (this.opts.explicitCopyTargets && input.replace_target === undefined &&
+              (notes.some(n => n.start < dstEndBeat && n.start + n.length > dstStartBeat) ||
+               (includeCc && cc.some(c => c.beat >= dstStartBeat && c.beat < dstEndBeat)))) {
+            throw new IntegrationError('precondition', 'copy_section_destination_occupied', false,
+              'ask_user_to_merge_or_replace_then_set_replace_target_false_or_true',
+              { track_id: trackId, dst_start_bar: input.dst_start_bar, dst_end_bar: dstEndBar });
+          }
           const targetOverhang = notes.filter((n) => n.start + n.length > dstStartBeat + 1e-6 &&
             n.start < dstEndBeat - 1e-6 && (n.start < dstStartBeat - 1e-6 || n.start + n.length > dstEndBeat + 1e-6));
           if (targetOverhang.length) {
@@ -2530,6 +2572,12 @@ export class MusicService {
             double_octave: doubleOctaveRoles.has(role),
             default_channel: channel,
           });
+          if (this.opts.explicitCopyTargets && input.replace_target === false && transformed.cc.length) {
+            // midi_edit overwrites CCs sharing a beat, controller and channel. Merge keeps the destination value.
+            const key = (c: ControlChange) => `${c.beat}:${c.controller}:${c.channel ?? channel}`;
+            const existing = new Set(cc.map(key));
+            transformed.cc = transformed.cc.filter(c => !existing.has(key(c)));
+          }
           return {
             trackId, role, channel, baseline, transformed,
             mayCreateUnobservedRegion: midiRegionCount(track) === undefined && !notes.length && !cc.length &&
@@ -2844,8 +2892,7 @@ export class MusicService {
           input.end_beat !== undefined ||
           input.start_seconds !== undefined ||
           input.end_seconds !== undefined;
-        const maxBeat = Math.max(4, ...(sum.tracks ?? []).map((tr: any) => Number(tr.beat_range?.end ?? 0)));
-        const range = hasRange ? rangeToSamples(tl, input) : rangeToSamples(tl, { start_beat: 0, end_beat: maxBeat + 2 });
+        const range = hasRange ? rangeToSamples(tl, input) : defaultExportRange(tl, sum.tracks ?? []);
         const prefix = (input.directory ?? 'artifacts/stems').replace(/\/+$/, '');
         const stems: any[] = [];
         for (let i = 0; i < (sum.tracks ?? []).length; i += 1) {
@@ -3222,7 +3269,8 @@ export class MusicService {
   private async execute(name: string, input: any, signal?: AbortSignal): Promise<any> {
     try {
       const parsed = parseToolInput(name, input);
-      if (name === 'music_batch') rejectStandaloneBatchOperations(parsed.steps);
+      if (this.opts.explicitCopyTargets) checkCopyScope(name, parsed);
+      if (name === 'music_batch') checkBatchSteps(parsed.steps, this.opts.explicitCopyTargets);
       if (name === 'music_style' && referenceActions.includes(parsed.action)) return await this.handleStyleTool(parsed, signal);
       const currentSession = this.currentSessionId();
       const lifecycle = lifecycleAction(name, parsed.action);
@@ -3664,8 +3712,7 @@ export class MusicService {
             input.end_beat !== undefined ||
             input.start_seconds !== undefined ||
             input.end_seconds !== undefined;
-          const maxBeat = Math.max(4, ...(sum.tracks ?? []).map((tr: any) => Number(tr.beat_range?.end ?? 0)));
-          const range = hasRange ? rangeToSamples(t, input) : rangeToSamples(t, { start_beat: 0, end_beat: maxBeat + 2 });
+          const range = hasRange ? rangeToSamples(t, input) : defaultExportRange(t, sum.tracks ?? []);
           body.start_samples = range.start_samples;
           body.end_samples = range.end_samples;
         }

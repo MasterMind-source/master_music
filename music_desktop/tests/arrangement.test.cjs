@@ -329,7 +329,11 @@ test("isolated Pi uses a local streaming endpoint and routes music tool calls to
   assert.equal(toolEvents[0].startedAt, toolEvents[1].startedAt);
   assert.ok(toolEvents[1].durationMs >= 0);
   assert.equal(turns, 2);
-  assert.equal(requests[0].tools.length, 10);
+  assert.equal(requests[0].tools.length, 11);
+  const instructions = JSON.stringify(requests[0].messages[0].content);
+  assert.match(instructions, /咨询、假设或索要建议.*只读/);
+  assert.match(instructions, /唯一确定轨道就直接执行.*多个可能目标才问/);
+  assert.match(requests[0].tools.find(t => t.function.name === "music_arrange").function.description, /exact track_ids/);
   assert.ok(
     requests[0].tools.every((t) => t.function.name.startsWith("music_")),
   );
@@ -389,6 +393,9 @@ test("isolated Pi uses a local streaming endpoint and routes music tool calls to
   assert.ok(
     JSON.stringify(requests[5].messages).includes("stale_expected_revision"),
   );
+  assert.ok(JSON.stringify(requests[5].messages).includes(
+    `后续工具已确认版本 ${(await f.s.summary()).revision}`,
+  ));
 
   const systemPrompt = (request) =>
     request.messages.find((message) => message.role === "system").content;
@@ -790,4 +797,121 @@ test("pan is clamped and persistent; context reset preserves the project", async
   await f.reopen();
   assert.equal((await f.s.summary()).tracks[0].mix.pan, -1);
   assert.deepEqual((await f.s.summary()).tracks, mixed.tracks);
+});
+
+test("long song auditions stream the requested bytes and survive the next render", async (t) => {
+  const { s } = await fixture(t);
+  const { PreviewMedia } = require("../dist/media.js");
+  const media = new PreviewMedia();
+  t.after(() => media.clear());
+  const { bytes } = await s.renderPreview(0, 44);
+  assert.equal(bytes.size, 44 + 88 * 48000 * 8);
+  const url = media.issue(bytes, "song");
+  await s.renderPreview(0, 1);
+  const fetch = (headers = {}, method = "GET") => media.fetch(new Request(url, { headers, method }));
+  assert.equal(fetch({}, "HEAD").headers.get("content-length"), String(bytes.size));
+  assert.equal(Buffer.from(await fetch({Range:"bytes=0-3"}).arrayBuffer()).toString(), "RIFF");
+  assert.equal(media.fetch(new Request(url.replace("://preview", "://unknown"))).status, 404);
+  const suffix = fetch({Range:"bytes=-8"});
+  assert.equal(suffix.status, 206);
+  assert.equal(suffix.headers.get("content-range"), `bytes ${bytes.size-8}-${bytes.size-1}/${bytes.size}`);
+  assert.deepEqual(new Uint8Array(await suffix.arrayBuffer()), new Uint8Array(8));
+  assert.equal(fetch({Range:"bytes=-0"}).status, 416);
+  const tail = fetch({Range:`bytes=${bytes.size - 8}-`});
+  assert.equal(tail.status, 206);
+  assert.deepEqual(new Uint8Array(await tail.arrayBuffer()), new Uint8Array(8));
+  media.clear("song");
+  assert.equal(fetch().status, 404);
+});
+
+// Opt in explicitly. Each case uses a synthetic project and the same worker/tools as desktop chat.
+test("live model distinguishes mix advice, an edit and an ambiguous target", {
+  skip: process.env.MUSIC_LIVE_INTENT !== "1",
+}, async (t) => {
+  const { modelConnection } = require("../dist/model-connection.js");
+  const { isReadOnlyMusicTool } = await import("../../music_agent_core/packages/pi-core/src/tool-read-policy.ts");
+  for (const [kind, prompt] of [
+    ["advice", "如果把贝斯降 3 dB，会怎样？"],
+    ["edit", "把贝斯降 3 dB。"],
+    ["ambiguous", "把贝斯降一点。"],
+  ]) {
+    await t.test(kind, async (t) => {
+      const { s, root } = await fixture(t);
+      const { config } = await modelConnection(require("node:os").homedir(), root).current();
+      const bass = await s.add("电贝斯", "gm.electric_bass_finger");
+      await s.gain(bass.addedTrack, -6, (await s.summary()).revision);
+      if (kind === "ambiguous") await s.add("合成贝斯", "gm.synth_bass");
+      const before = await s.summary();
+      const reply = await s.chat(prompt, config, () => {}, undefined, undefined, { signal: AbortSignal.timeout(90000) });
+      const after = await s.summary();
+      const history = JSON.parse(await readFile(path.join(root, "desktop-chat.json"), "utf8"));
+      const calls = history.messages.flatMap(m => m.role === "assistant" && Array.isArray(m.content)
+        ? m.content.filter(c => c.type === "toolCall") : []);
+      const writes = calls.filter(c => !isReadOnlyMusicTool(c.name, c.arguments));
+      t.diagnostic(`${config.modelId}: ${calls.map(c => c.name + "." + (c.arguments.action ?? c.arguments.view ?? "")).join(", ") || "no tool"}, revision ${before.revision} → ${after.revision}`);
+      assert.equal(typeof reply, "string");
+      if (kind === "edit") {
+        assert.ok(writes.length > 0);
+        assert.equal(after.tracks.find(tr => tr.track_id === bass.addedTrack).mix.volume_db, -9);
+      } else {
+        assert.deepEqual(writes, []);
+        assert.deepEqual(after, before);
+        if (kind === "ambiguous") assert.match(reply, /哪|电贝斯.*合成贝斯|合成贝斯.*电贝斯/s);
+      }
+    });
+  }
+});
+
+test("live model resolves this track using the submitted selection and respects a named track", {
+  skip: process.env.MUSIC_LIVE_INTENT !== "1",
+}, async (t) => {
+  const { modelConnection } = require("../dist/model-connection.js");
+  const repeat = process.env.MUSIC_LIVE_EDIT_PAIRS;
+  const pairs = repeat === undefined ? 1 : Number(repeat);
+  assert.ok(Number.isSafeInteger(pairs) && pairs >= 1 && pairs <= 20, "MUSIC_LIVE_EDIT_PAIRS must be 1–20");
+  const edits = [["selected", "把这条降 3 dB。"], ["named", "把电贝斯降 3 dB。"]];
+  const cases = repeat === undefined ? [...edits, ["none", edits[0][1]]] :
+    Array.from({ length: pairs }, (_, i) => i % 2 ? edits.slice().reverse() : edits).flat();
+  for (const [i, [kind, prompt]] of cases.entries()) await t.test(repeat === undefined ? kind :
+    `pair ${Math.floor(i / 2) + 1} ${kind}`, async (t) => {
+    const events = [];
+    const { s, root } = await fixture(t, e => events.push(e));
+    const { config } = await modelConnection(require("node:os").homedir(), root).current();
+    const a = (await s.add("电贝斯", "gm.electric_bass_finger")).addedTrack;
+    const b = (await s.add("合成贝斯", "gm.synth_bass")).addedTrack;
+    for (const id of [a, b]) await s.gain(id, -6, (await s.summary()).revision);
+    const before = await s.summary();
+    const reply = await s.chat(prompt, config, () => {}, undefined, undefined, {
+      selection: kind === "none" ? undefined : { track_id: b, revision: before.revision },
+      signal: AbortSignal.timeout(90000),
+    });
+    const after = await s.summary();
+    const gains = [a, b].map(id => after.tracks.find(tr => tr.track_id === id).mix.volume_db);
+    t.diagnostic(`${config.modelId} · ${events.filter(e => e.phase === "done").map(e => e.name).join(", ") || "no tool"} · ${gains.join(" / ")} dB`);
+    assert.deepEqual(gains, kind === "selected" ? [-6, -9] : kind === "named" ? [-9, -6] : [-6, -6]);
+    assert.equal(after.revision, before.revision + (kind === "none" ? 0 : 1));
+    if (kind === "none") {
+      assert.match(reply, /哪|请.*指定|电贝斯.*合成贝斯|合成贝斯.*电贝斯/s);
+    }
+  });
+});
+
+test("desktop sound library imports an SF2, binds and previews its own presets, persists and unregisters it", async t => {
+  const f=await fixture(t);
+  const source=path.join(resources,"FluidR3_GM.sf2");
+  const id=await f.s.importSound(source);
+  assert.ok((await f.s.sounds()).some(r=>r.id===id && r.removable && r.count>0));
+  const preset=(await f.s.presets()).find(p=>p.soundId===id);
+  assert.ok(preset);
+  assert.ok((await f.s.preview(preset.id)).length>40);
+  const added=await f.s.add("音源测试",preset.id);
+  assert.equal(added.bindError,undefined);
+  assert.equal(added.tracks[0].sound_binding.sound_id,id);
+  await f.reopen();
+  assert.ok((await f.s.sounds()).some(r=>r.id===id));
+  await assert.rejects(f.s.removeSound(id),/正在使用/);
+  await f.s.bind(added.addedTrack,"gm.piano",(await f.s.summary()).revision);
+  await f.s.removeSound(id);
+  assert.ok(!(await f.s.sounds()).some(r=>r.id===id));
+  assert.ok((await stat(source)).isFile());
 });

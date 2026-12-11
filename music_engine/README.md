@@ -17,6 +17,11 @@ sound paths to a colon-separated list of directories. `HME_FLUIDR3_GM_SF2` selec
 `HME_AUDIO_BACKEND=jack` exits immediately with an unavailable diagnostic.
 All relative paths resolve against inherited cwd. Public artifacts use safe names.
 
+SMF export keeps each track’s notes, controllers and program changes on independent
+channels. Channel 10 (zero-based 9) stays reserved for drums. When a single port
+cannot accommodate all tracks, the file uses MIDI Port meta events. Playback of
+those additional tracks requires a player with multi-port support.
+
 The vendored SoundFont reader bounds RIFF chunks, Hydra tables and sample offsets
 before loading PCM. OxiSynth shares immutable preset, instrument and sample data
 across tracks. SF2, WavKit and SFZ share a 1 GiB process residency budget with

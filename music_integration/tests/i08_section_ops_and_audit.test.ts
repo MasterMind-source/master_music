@@ -440,3 +440,51 @@ test('I08-Group4 unit: form_audit accurately detects all 6 negative diagnostic c
     `missing abrupt_section_boundary in ${disjointAudit.flag_codes}`,
   );
 });
+
+test('desktop copies only named tracks and requires a choice only for occupied destinations', async (t) => {
+  const ws = await fs.mkdtemp(path.join(os.tmpdir(), 'mi-desktop-copy-'));
+  const svc = new MusicService({ binary: BINARY, workspace: ws, backend: 'dummy', explicitCopyTargets: true });
+  t.after(async () => { try { await svc.close(); } finally { await fs.rm(ws, { recursive: true, force: true }); } });
+  await svc.start();
+  await svc.invoke('music_project', { action: 'create', name: 'scoped copy' });
+  const add = async (name: string) => (await svc.invoke('music_arrange', { action: 'create_track', kind: 'midi', name })).track_id;
+  const drums = await add('Drums'), piano = await add('Piano');
+  const write = (track_id: string, notes: object[], cc: object[] = []) =>
+    svc.invoke('music_arrange', { action: 'edit_midi', track_id, notes, cc });
+  const note = (pitch: number, start: number, length = 0.5) => ({ pitch, start, length, velocity: 90 });
+  const control = (beat: number, value: number) => ({ beat, controller: 11, value, channel: 0 });
+  await write(drums, [note(36, 0), note(38, 12)], [control(0, 80), control(8, 40)]);
+  await write(piano, [note(60, 0), note(62, 4), note(65, 15.75, 0.5)]);
+  const read = () => svc.invoke('music_inspect', { view: 'summary', include_notes: true });
+  const track = (s: any, id: string) => s.tracks.find((tr: any) => tr.track_id === id);
+  const params = { action: 'copy_section', src_start_bar: 0, src_end_bar: 1, dst_start_bar: 1 };
+  const copy = (args: object) => svc.invoke('music_arrange', { ...params, ...args });
+  const before = await read();
+  for (const args of [{}, { track_ids: [] }, { track_id: drums }]) {
+    await assert.rejects(copy(args), { code: 'copy_section_track_ids_required' });
+  }
+  await assert.rejects(svc.invoke('music_batch', { steps: [
+    { op: 'music_arrange', action: 'create_track', name: 'unwanted', kind: 'midi' },
+    { op: 'music_arrange', ...params },
+  ] }), { code: 'copy_section_track_ids_required' });
+  // Drums are empty at bar 1. Including the occupied piano must reject the whole copy before any write.
+  await assert.rejects(copy({ track_ids: [drums, piano] }), { code: 'copy_section_destination_occupied' });
+  assert.deepEqual(await read(), before);
+  await copy({ track_ids: [drums] });
+  const copied = await read();
+  assert.ok(track(copied, drums).notes.some((n: any) => n.start === 4 && n.pitch === 36));
+  assert.deepEqual(track(copied, piano), track(before, piano));
+  // CC-only, notes at the start boundary, and a note crossing into the target all count.
+  for (const [id, bar] of [[drums, 2], [drums, 3], [piano, 4]] as const) {
+    await assert.rejects(copy({ track_ids: [id], dst_start_bar: bar }), { code: 'copy_section_destination_occupied' });
+  }
+  assert.deepEqual(await read(), copied);
+  await copy({ track_ids: [drums], dst_start_bar: 2, replace_target: false });
+  assert.equal(track(await read(), drums).cc.find((c: any) => c.beat === 8).value, 40);
+  await copy({ track_ids: [drums], dst_start_bar: 3, replace_target: false });
+  const pitches = async () => track(await read(), drums).notes.filter((n: any) => n.start === 12).map((n: any) => n.pitch).sort();
+  assert.deepEqual(await pitches(), [36, 38]);
+  await copy({ track_ids: [drums], dst_start_bar: 3, replace_target: true });
+  assert.deepEqual(await pitches(), [36]);
+  assert.deepEqual(track(await read(), piano), track(before, piano));
+});

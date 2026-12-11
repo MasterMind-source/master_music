@@ -14,7 +14,7 @@ export function SoundBrowser({
     Awaited<ReturnType<Desktop["presets"]>>
   >([]);
   const [preset, select] = useState(
-    track?.sound_binding?.preset_id ?? "gm.piano",
+    track?.sound_binding?.sound_id?.startsWith("desktop.") ? track.sound_binding.sound_id + "::" + track.sound_binding.preset_id : track?.sound_binding?.preset_id ?? "gm.piano",
   );
   const [category, filter] = useState("全部"),
     [query, search] = useState(""),
@@ -91,7 +91,7 @@ export function SoundBrowser({
   const rows = presets.filter(
     (p) =>
       (category === "全部" || category === p.category) &&
-      (p.id + " " + p.label).toLowerCase().includes(query.toLowerCase()),
+      (p.id + " " + p.label + " " + (p.source ?? "")).toLowerCase().includes(query.toLowerCase()),
   );
   async function confirm() {
     lock(true);
@@ -190,7 +190,7 @@ export function SoundBrowser({
                     onClick={() => select(p.id)}
                   >
                     {p.label}
-                    <small>{p.id}</small>
+                    <small>{p.soundId?.startsWith("desktop.") ? p.source : p.id}</small>
                   </button>
                   <button
                     aria-label={

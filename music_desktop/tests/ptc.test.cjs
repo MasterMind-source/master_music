@@ -1,0 +1,36 @@
+const test = require("node:test"),
+  assert = require("node:assert/strict"),
+  path = require("node:path");
+const resources = path.resolve(__dirname, "../build/runtime");
+const run = async (
+  code,
+  invoke = async () => ({}),
+  signal = new AbortController().signal,
+) =>
+  (await import("../src/ptc.ts")).runProgram(resources, code, signal, invoke);
+test("isolated PTC supports chained calls and has no host environment or filesystem API", async () => {
+  const names = [];
+  const output = await run(
+    "const s=call('list',{});const rows=[];for(const id of s.ids) if(id%2)rows.push(call('get',{id}).v);return [rows,typeof require,typeof process,typeof fetch]",
+    async (name, args) => {
+      names.push(name);
+      return name === "list" ? { ids: [1, 2, 3] } : { v: args.id * 2 };
+    },
+  );
+  assert.deepEqual(output, [[2, 6], "undefined", "undefined", "undefined"]);
+  assert.deepEqual(names, ["list", "get", "get"]);
+});
+test("PTC bounds computation, tool count, input and output", async () => {
+  await assert.rejects(run("for(;;){}"), /interrupt/);
+  let calls = 0;
+  await assert.rejects(
+    run("for(let i=0;i<65;i++)call('read',{})", async () => {
+      calls++;
+      return {};
+    }),
+    /call_limit/,
+  );
+  assert.equal(calls, 64);
+  await assert.rejects(run("return 'a'.repeat(30000)"), /output_too_large/);
+  await assert.rejects(run(" ".repeat(34000)), /invalid_source/);
+});

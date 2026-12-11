@@ -405,7 +405,7 @@ export class Sandbox {
     const extension = path.extname(basename).toLowerCase();
     const display = basename.replace(/[\p{Cc}\p{Cf}]/gu, '');
     const source_ref = `${label}:${display}`.slice(0, 80);
-    if (process.platform === 'win32') {
+    if (process.platform === 'win32' || process.platform === 'darwin') {
       if (signal?.aborted) throw new IntegrationError('execution_failed', 'audio_read_cancelled');
       if (!this.audioSnapshotBinary) throw unsafe();
       try {
@@ -719,89 +719,66 @@ export class Sandbox {
 
   async metadata(sessionId: string, artifact: string): Promise<WavMeta> {
     const full = this.safeArtifact(sessionId, artifact);
-    const buf = await fs.readFile(full);
-    if (buf.length < 44 || buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WAVE') {
-      throw new IntegrationError('execution_failed', 'invalid_wav_artifact');
+    const file = await fs.open(full, 'r');
+    const invalid = () => new IntegrationError('execution_failed', 'invalid_wav_artifact');
+    try {
+      const size = (await file.stat()).size;
+      const read = async (buf: Buffer, length: number, pos: number) => {
+        let done = 0;
+        while (done < length) {
+          const { bytesRead } = await file.read(buf, done, length - done, pos + done);
+          if (!bytesRead) throw invalid();
+          done += bytesRead;
+        }
+      };
+      const header = Buffer.alloc(16);
+      await read(header, 12, 0);
+      if (header.toString('ascii', 0, 4) !== 'RIFF' || header.toString('ascii', 8, 12) !== 'WAVE') throw invalid();
+      let format = 0, channels = 0, sample_rate = 0, bits = 0, dataOffset = 0, dataSize = 0;
+      for (let pos = 12; pos + 8 <= size;) {
+        await read(header, 8, pos);
+        const chunk = header.toString('ascii', 0, 4), length = header.readUInt32LE(4);
+        pos += 8;
+        if (pos + length > size) throw invalid();
+        if (chunk === 'fmt ' && length >= 16) {
+          await read(header, 16, pos);
+          format = header.readUInt16LE(0); channels = header.readUInt16LE(2);
+          sample_rate = header.readUInt32LE(4); bits = header.readUInt16LE(14);
+        } else if (chunk === 'data') {
+          dataOffset = pos; dataSize = length; break;
+        }
+        pos += length + length % 2;
+      }
+      if (!dataOffset || !channels || !sample_rate || !bits) throw invalid();
+      const width = Math.ceil(bits / 8);
+      const frames = Math.floor(dataSize / (channels * width));
+      const hash = createHash('sha256');
+      const block = Buffer.alloc(192 * 1024);
+      let peak = 0, sum = 0, count = 0, pos = 0;
+      // Split at chunk boundaries so that PCM samples never straddle analysis blocks.
+      for (const end of [dataOffset, dataOffset + dataSize, size]) {
+        while (pos < end) {
+          const length = Math.min(end - pos, block.length);
+          await read(block, length, pos);
+          hash.update(block.subarray(0, length));
+          if (pos >= dataOffset && pos < dataOffset + dataSize) {
+            for (let i = 0; i + width <= length; i += width) {
+              let v: number;
+              if (format === 1 && [16, 24, 32].includes(bits)) v = block.readIntLE(i, width) / 2 ** (bits - 1);
+              else if (format === 3 && bits === 32) v = block.readFloatLE(i);
+              else break;
+              peak = Math.max(peak, Math.abs(v)); sum += v * v; count++;
+            }
+          }
+          pos += length;
+        }
+      }
+      const rms = count ? Math.sqrt(sum / count) : 0;
+      return { sample_rate, channels, frames, duration_seconds: frames / sample_rate, sha256: hash.digest('hex'),
+        non_silent: peak > 0.001 && rms > 0.0001, peak, rms };
+    } finally {
+      await file.close();
     }
-
-    let audioFormat = 1;
-    let channels = buf.readUInt16LE(22);
-    let sample_rate = buf.readUInt32LE(24);
-    let bits = buf.readUInt16LE(34);
-    let dataOffset = 12;
-    let dataSize = 0;
-
-    let pos = 12;
-    while (pos + 8 <= buf.length) {
-      const id = buf.toString('ascii', pos, pos + 4);
-      const sz = buf.readUInt32LE(pos + 4);
-      const bodyStart = pos + 8;
-      if (id === 'fmt ' && bodyStart + 16 <= buf.length) {
-        audioFormat = buf.readUInt16LE(bodyStart);
-        channels = buf.readUInt16LE(bodyStart + 2);
-        sample_rate = buf.readUInt32LE(bodyStart + 4);
-        bits = buf.readUInt16LE(bodyStart + 14);
-      } else if (id === 'data') {
-        dataOffset = bodyStart;
-        dataSize = Math.min(sz, buf.length - dataOffset);
-        break;
-      }
-      pos = bodyStart + sz + (sz % 2);
-    }
-
-    const bytesPerSample = Math.max(1, bits / 8);
-    const frames = Math.floor(dataSize / (Math.max(1, channels) * bytesPerSample));
-    let peak = 0;
-    let sum = 0;
-    let count = 0;
-
-    if (bits === 16 && audioFormat === 1) {
-      for (let i = dataOffset; i + 1 < dataOffset + dataSize; i += 2) {
-        const v = buf.readInt16LE(i) / 32768;
-        const a = Math.abs(v);
-        if (a > peak) peak = a;
-        sum += v * v;
-        count += 1;
-      }
-    } else if (bits === 24 && audioFormat === 1) {
-      for (let i = dataOffset; i + 2 < dataOffset + dataSize; i += 3) {
-        const raw = buf[i]! | (buf[i + 1]! << 8) | (buf[i + 2]! << 16);
-        const signed = raw & 0x800000 ? raw | ~0xffffff : raw;
-        const v = signed / 8388608;
-        const a = Math.abs(v);
-        if (a > peak) peak = a;
-        sum += v * v;
-        count += 1;
-      }
-    } else if (bits === 32 && audioFormat === 3) {
-      for (let i = dataOffset; i + 3 < dataOffset + dataSize; i += 4) {
-        const v = buf.readFloatLE(i);
-        const a = Math.abs(v);
-        if (a > peak) peak = a;
-        sum += v * v;
-        count += 1;
-      }
-    } else if (bits === 32 && audioFormat === 1) {
-      for (let i = dataOffset; i + 3 < dataOffset + dataSize; i += 4) {
-        const v = buf.readInt32LE(i) / 2147483648;
-        const a = Math.abs(v);
-        if (a > peak) peak = a;
-        sum += v * v;
-        count += 1;
-      }
-    }
-
-    const rms = count ? Math.sqrt(sum / count) : 0;
-    return {
-      sample_rate,
-      channels,
-      frames,
-      duration_seconds: sample_rate > 0 ? frames / sample_rate : 0,
-      sha256: createHash('sha256').update(buf).digest('hex'),
-      non_silent: peak > 0.001 && rms > 0.0001,
-      peak,
-      rms,
-    };
   }
 
   sanitize<T>(value: T): T {

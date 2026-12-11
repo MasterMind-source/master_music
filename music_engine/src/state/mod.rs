@@ -1,3 +1,7 @@
+#[cfg(unix)]
+mod unix_audio;
+#[cfg(unix)]
+pub(crate) use unix_audio::audio_snapshot;
 #[cfg(windows)]
 pub(crate) use windows::windows_file_identity;
 #[cfg(windows)]

@@ -1,3 +1,4 @@
+import { PreviewFile, type PreviewAudio } from "./preview-file.ts";
 import { beatSeconds } from "./transport.ts";
 import type { Summary } from "./desktop-types.ts";
 import {
@@ -8,7 +9,9 @@ import { AudioReadingStore } from "../../music_agent_core/packages/runtime-core/
 import { WorkbenchStateStore } from "../../music_agent_core/packages/runtime-core/src/workbench-state.ts";
 import { createDesktopChat } from "./chat-service.ts";
 import { emptyPendingEdits, readJson, writeJsonAtomic, type ChatConfig, type PendingEdits } from "./context-manager.ts";
-import type { ChatToolEvent, LockScopeInput, ManualEdit, SyncState } from "./sync-types.ts";
+import type { EditorSelection, ChatToolEvent, LockScopeInput, ManualEdit, SyncState } from "./sync-types.ts";
+import { isReadOnlyMusicTool } from "../../music_agent_core/packages/pi-core/src/tool-read-policy.ts";
+import { normalizeBatchSteps } from "../../music_agent_core/packages/pi-core/src/context-optimizer.ts";
 import { createProjectSession } from "../../music_agent_core/packages/pi-core/src/project-session.ts";
 import { MusicInvariantsMemory } from "../../music_agent_core/packages/music-domain/src/music-memory.ts";
 import { capabilityResultBody, createMusicToolExecutor } from "../../music_agent_core/packages/pi-core/src/tool-executor.ts";
@@ -22,6 +25,7 @@ import {
 import { constants, writeFileSync, rmSync, existsSync } from "node:fs";
 import {
   copyFile,
+  open,
   mkdir,
   mkdtemp,
   readFile,
@@ -67,6 +71,11 @@ const instrumentPresets: ReadonlyArray<readonly [string, RegExp]> = [
   ["warm_pad", /暖音垫|暖垫|音垫|铺底|\bpads?\b/u],
 ];
 
+function presetBinding(key: string) {
+  const [first, second] = key.split("::");
+  return second ? { sound_id:first, preset_id:second } : { sound_id:"sf2.fluidr3_gm", preset_id:first };
+}
+
 function defaultPreset(name: string): string {
   const words = name.normalize("NFKC").toLowerCase().replace(/[-_\s]+/gu, " ");
   return "gm." + (instrumentPresets.find(([, pattern]) => pattern.test(words))?.[0] ?? "piano");
@@ -76,23 +85,24 @@ export async function openTask(
   root: string,
   resources: string,
   runtime: string,
-  onAudio?: (bytes: Uint8Array | null) => void,
+  onAudio?: (bytes: PreviewAudio | null) => void,
   onModelEdit?: () => void,
   onToolEvent?: (event: ChatToolEvent) => void,
   onSyncChange?: (state: SyncState) => void,
 ) {
   await mkdir(root, { recursive: true, mode: 0o700 });
+  root = await realpath(root);
   const cancelFile = join(root, ".desktop-preview.cancel");
   const refFile = join(root, "desktop-project-ref");
   const pendingFile = join(root, "pending-manual-edits.json");
   let pending = await loadPendingEdits(pendingFile);
-  const restoredEditSeq = pending.lastIssuedSeq;
+  let previousSessionEditSeq = pending.lastIssuedSeq;
   let editWrites = Promise.resolve();
   let unsavedEdits = false;
   let chat: Awaited<ReturnType<typeof createDesktopChat>>;
-  const client = new StdioMcpClient({
+  const makeClient = () => new StdioMcpClient({
     command: runtime,
-    args: [join(resources, "mcp.mjs")],
+    args: [join(resources, "mcp.mjs"), "--explicit-copy-targets"],
     cwd: root,
     toolProfile: "v2",
     defaultDeadlineMs: 75_000,
@@ -101,7 +111,10 @@ export async function openTask(
         ? join(resources, "decoders")
         : process.platform === "linux"
           ? "/usr/bin"
-          : join(resources, "decoders"),
+          : process.platform === "darwin"
+            ? ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"].find(dir =>
+                ["ffmpeg", "ffprobe"].every(tool => existsSync(join(dir, tool)))) ?? join(resources, "decoders")
+            : join(resources, "decoders"),
       HME_DESKTOP_PREVIEW_CANCEL: cancelFile,
       ELECTRON_RUN_AS_NODE: "1",
       WORKSPACE: root,
@@ -116,6 +129,7 @@ export async function openTask(
       ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
     },
   });
+  let client = makeClient();
   const memoryFile = join(root, "music_invariants.json"),
     memory = await MusicInvariantsMemory.loadFromFile(memoryFile);
   // DAW locks share the queue with tool preflight and execution so a lock
@@ -126,8 +140,8 @@ export async function openTask(
     projectQueue = result.then(() => {}, () => {});
     return result;
   }
-  const port = new McpCapabilityPort(client);
-  const session = createProjectSession(
+  let port = new McpCapabilityPort(client);
+  const makeSession = () => createProjectSession(
     {
       invoke(request, signal) {
         return port.invoke({ ...request, deadline: Date.now() + desktopToolDeadline(request) }, signal);
@@ -138,13 +152,23 @@ export async function openTask(
       syncChanged();
     }),
   );
+  let session = makeSession();
   let workbench: WorkbenchCommands | undefined;
   const invoke = async (
     name: string,
     params: Record<string, unknown>,
     revision?: number,
   ) => {
-    const result = await runProject(() => session.invoke(name, randomUUID(), params, revision));
+    const result = await runProject(async () => {
+      const operation = async () => {
+        const response = await session.invoke(name, randomUUID(), params, revision);
+        if (lostSession(response.error_code)) throw Error(response.error_code);
+        return response;
+      };
+      if (isReadOnlyMusicTool(name, params)) return recoverRead(operation);
+      if (reconnectNeeded) throw Error("工程会话已断开，请先重新读取工程状态。");
+      return operation();
+    });
     await workbench?.observe(name, params, result);
     return result;
   };
@@ -159,6 +183,51 @@ export async function openTask(
     input: Record<string, unknown>,
     revision?: number,
   ) => unwrap(invoke(tool, input, revision));
+  async function attach(ref: string) {
+    if (!isWorkspaceRelativePath(ref)) throw Error("invalid_project_ref");
+    // The persisted ref identifies the project. A new MCP process supplies a
+    // new session and revision, so verify both before rebinding the memory.
+    const opened = await unwrap(port.invoke({
+      operation: "project", operation_id: randomUUID(), input: { action: "open", project_ref: ref },
+    }));
+    if (opened.project_ref !== ref || !validSession(opened)) throw Error("project_identity_mismatch");
+    const attached = await unwrap(port.invoke({
+      operation: "inspect_view", operation_id: randomUUID(),
+      input: { view: "summary", include_notes: false, session_id: opened.session_id },
+    }));
+    if (!validSession(attached) || attached.session_id !== opened.session_id ||
+        attached.revision < opened.revision || !Array.isArray(attached.tracks))
+      throw Error("project_identity_mismatch");
+    // Revisions restart in the new engine session. Previously recorded edits
+    // are ordered by their durable edit sequence, even if their revision is higher.
+    await editWrites;
+    previousSessionEditSeq = pending.lastIssuedSeq;
+    memory.resumeSession(attached.session_id, attached.revision);
+  }
+  // Reattach using the task's saved identity. Only a read is replayed, and only once.
+  let reconnectNeeded = false;
+  async function recoverRead<T>(read: () => Promise<T>): Promise<T> {
+    if (!reconnectNeeded) {
+      try { return await read(); } catch (error) {
+        if (!lostSession(error)) throw error;
+      }
+    }
+    reconnectNeeded = true;
+    session.dispose();
+    await client.close();
+    client = makeClient();
+    port = new McpCapabilityPort(client);
+    session = makeSession();
+    await client.connect();
+    await attach(await readFile(refFile, "utf8"));
+    await memory.saveToFile(memoryFile);
+    clearPreviews();
+    reconnectNeeded = false;
+    return read();
+  }
+  function lostSession(error: unknown): boolean {
+    return /NO_SESSION|MCP process (?:exited|stdin is closed|error)|MCP client closed/i.test(String(error));
+  }
   try {
     await client.connect();
     const ref = await readFile(refFile, "utf8").catch((e) => {
@@ -167,21 +236,7 @@ export async function openTask(
     });
     let projectRef = ref;
     if (ref) {
-      if (!isWorkspaceRelativePath(ref)) throw Error("invalid_project_ref");
-      // The persisted ref identifies the project. A new MCP process supplies a
-      // new session and revision, so verify both before rebinding the memory.
-      const opened = await unwrap(port.invoke({
-        operation: "project", operation_id: randomUUID(), input: { action: "open", project_ref: ref },
-      }));
-      if (opened.project_ref !== ref || !validSession(opened)) throw Error("project_identity_mismatch");
-      const attached = await unwrap(port.invoke({
-        operation: "inspect_view", operation_id: randomUUID(),
-        input: { view: "summary", include_notes: false, session_id: opened.session_id },
-      }));
-      if (!validSession(attached) || attached.session_id !== opened.session_id ||
-          attached.revision < opened.revision || !Array.isArray(attached.tracks))
-        throw Error("project_identity_mismatch");
-      memory.resumeSession(attached.session_id, attached.revision);
+      await attach(ref);
     } else {
       const created = await unwrap(session.create("我的创作"));
       await call("music_project", { action: "save" });
@@ -206,8 +261,8 @@ export async function openTask(
             };
           },
           async play(file: string) {
-            const bytes = await artifact(relative(root, file), ".wav");
-            onAudio(bytes);
+            const audio = await previewAudio(relative(root, file));
+            try { onAudio(audio); } finally { releaseAudio(audio); }
             playing = true;
           },
           async stop() {
@@ -243,19 +298,43 @@ export async function openTask(
     await client.close();
     throw e;
   }
-  async function artifact(relativePath: string, suffix: string) {
+  async function artifactPath(relativePath: string, suffix: string) {
     const file = await realpath(join(root, relativePath));
     if (
       !file.startsWith((await realpath(root)) + sep) ||
-      !file.endsWith(suffix) ||
-      (await stat(file)).size > 32 * 1024 * 1024
+      !file.endsWith(suffix)
     )
       throw new Error("invalid_artifact");
+    return file;
+  }
+  async function artifact(relativePath: string, suffix: string) {
+    const file = await artifactPath(relativePath, suffix);
+    if ((await stat(file)).size > 32 * 1024 * 1024) throw Error("invalid_artifact");
     return new Uint8Array(await readFile(file));
   }
+  async function previewAudio(relativePath: string): Promise<PreviewAudio> {
+    const handle = await open(await artifactPath(relativePath, ".wav"), "r");
+    let retained = false;
+    try {
+      const info = await handle.stat();
+      if (!info.isFile() || !info.size) throw Error("invalid_artifact");
+      if (info.size <= 32 * 1024 * 1024) return new Uint8Array(await handle.readFile());
+      retained = true;
+      return new PreviewFile(handle, info.size);
+    } finally {
+      if (!retained) await handle.close();
+    }
+  }
+  function releaseAudio(audio: PreviewAudio) {
+    if (!(audio instanceof Uint8Array)) audio.release();
+  }
   const readSummary = () => unwrap(session.tracks());
-  const summary = () => runProject(readSummary);
+  const summary = () => runProject(() => recoverRead(readSummary));
   async function invokeAgentTool(name: string, params: Record<string, unknown>, revision?: number) {
+    if (changesTaskProject(name, params)) {
+      return { status: "rejected", error_code: "desktop_task_owns_project", retryable: false,
+        recovery_hint: "桌面任务绑定一个工程。请在工作台新建、打开或关闭任务。" };
+    }
     if (revision !== undefined && params.expected_revision !== undefined && params.expected_revision !== revision) {
       return {
         status: "rejected", error_code: "stale_expected_revision", error_category: "conflict",
@@ -346,7 +425,7 @@ export async function openTask(
   }
   function pendingAt(revision: number): ManualEdit[] {
     const edits = unackedEdits();
-    const end = edits.findIndex((edit) => edit.seq > restoredEditSeq && edit.revision > revision);
+    const end = edits.findIndex((edit) => edit.seq > previousSessionEditSeq && edit.revision > revision);
     return edits.slice(0, end < 0 ? undefined : end);
   }
   async function contextAnchors() {
@@ -359,11 +438,15 @@ export async function openTask(
       audioOverrides: await workbench?.readingOverridesContext().catch(() => undefined),
     };
   }
-  async function chatSnapshot() {
+  async function chatSnapshot(pick?: EditorSelection) {
     const s = await summary();
     const tracks = [];
     let clipQueries = 0;
-    for (const t of s.tracks.slice(0, 128)) {
+    const selectedTrack = pick && s.tracks.find((t: { track_id: string }) => t.track_id === pick.track_id);
+    const visible = s.tracks.slice(0, 128);
+    if (selectedTrack && !visible.includes(selectedTrack)) visible[127] = selectedTrack;
+    let selection: Omit<EditorSelection, "revision"> | undefined;
+    for (const t of visible) {
       const clipCount =
         t.clip_count ?? t.midi_region_count ?? t.audio_region_count ?? 0;
       let clipRanges;
@@ -393,6 +476,22 @@ export async function openTask(
           if ((await summary()).revision === s.revision) throw error;
         }
       }
+      if (pick && t === selectedTrack) {
+        // A queued message can outlive its original clip. Never silently broaden it to the whole track.
+        let valid = !pick.clip_id && !pick.region_id;
+        if ((pick.clip_id && t.kind === "midi") || (pick.region_id && t.kind === "audio")) {
+          if (pick.clip_id && clipRanges) valid = clipRanges.some((c: { clip_id: string }) => c.clip_id === pick.clip_id);
+          else if (!pick.verify && pick.revision === s.revision) valid = true;
+          else {
+            const view = await call("music_inspect", { view: pick.clip_id ? "clips" : "audio_regions", track_id: t.track_id })
+              .catch(() => undefined);
+            valid = !!view && view.revision === s.revision && (pick.clip_id
+              ? view.clips.some((c: { clip_id: string }) => c.clip_id === pick.clip_id)
+              : view.regions.some((r: { region_id: string }) => r.region_id === pick.region_id));
+          }
+        }
+        if (valid) selection = { track_id: t.track_id, clip_id: pick.clip_id, region_id: pick.region_id };
+      }
       tracks.push({
         track_id: t.track_id,
         name: String(t.name ?? "").slice(0, 120),
@@ -414,6 +513,7 @@ export async function openTask(
       revision: s.revision as number,
       bpm,
       timeline: { bpm, numerator, denominator },
+      ...(selection ? { selection } : pick ? { selection_unavailable: true } : {}),
       track_count: s.tracks.length,
       tracks,
     };
@@ -424,15 +524,18 @@ export async function openTask(
       {
         action: "bind",
         track_id,
-        sound_id: "sf2.fluidr3_gm",
-        preset_id: preset,
+        ...presetBinding(preset),
       },
       revision,
     );
     await recordEdit(result.revision, `bind: ${preset}`, track_id);
     return summary();
   }
-  const cache = new Map<string, Uint8Array>();
+  const cache = new Map<string, PreviewAudio>();
+  function clearPreviews() {
+    for (const audio of cache.values()) releaseAudio(audio);
+    cache.clear();
+  }
   let cachedRevision: number | undefined;
   let rendering = false,
     cancelled = false;
@@ -457,7 +560,7 @@ export async function openTask(
       )
         throw Error("track_missing");
       if (revision !== cachedRevision) {
-        cache.clear();
+        clearPreviews();
         cachedRevision = revision;
       }
       const key = JSON.stringify([start_bar, end_bar, track_id ?? "master"]);
@@ -482,11 +585,21 @@ export async function openTask(
         },
         revision,
       );
-      const bytes = await artifact(workspace_artifact, ".wav");
       if (cancelled) throw Error("render_cancelled");
-      if ((await summary()).revision !== revision)
-        throw Error("工程已修改，请重新渲染");
-      if (cache.size >= 4) cache.delete(cache.keys().next().value!);
+      const bytes = await previewAudio(workspace_artifact);
+      try {
+        if ((await summary()).revision !== revision)
+          throw Error("工程已修改，请重新渲染");
+        if (cancelled) throw Error("render_cancelled");
+      } catch (error) {
+        releaseAudio(bytes);
+        throw error;
+      }
+      if (cache.size >= 4) {
+        const oldest = cache.keys().next().value!;
+        releaseAudio(cache.get(oldest)!);
+        cache.delete(oldest);
+      }
       cache.set(key, bytes);
       return { revision, bytes };
     } finally {
@@ -587,16 +700,35 @@ export async function openTask(
         return true;
       });
     },
+    async sounds() {
+      const { resources = [] } = await call("music_sound", { action:"catalog" });
+      return resources.map((r: any) => ({ id:r.sound_id, name:r.name, format:r.format, availability:r.availability,
+        count:r.presets?.length ?? 0, removable:/^desktop\.[0-9a-f-]{36}$/.test(r.sound_id) }));
+    },
+    async importSound(file: string) {
+      if (extname(file).toLowerCase() !== ".sf2" || !(await stat(file)).isFile()) throw Error("请选择 SF2 文件");
+      const id = "desktop." + randomUUID(), asset = id + ".sf2";
+      await copyFile(file, join(root, asset), constants.COPYFILE_EXCL);
+      try {
+        await call("music_sound", { action:"register", sound_id:id, format:"sf2", name:basename(file, extname(file)), path:asset });
+      } catch (error) {
+        // A lost engine connection may have committed a registration. Keep its asset in that case.
+        if (!reconnectNeeded) rmSync(join(root, asset), { force:true });
+        throw error;
+      }
+      return id;
+    },
+    async removeSound(id: string) {
+      if (!/^desktop\.[0-9a-f-]{36}$/.test(id)) throw Error("仅能移除手动导入的音源");
+      if ((await summary()).tracks.some((t:any) => t.sound_binding?.sound_id === id)) throw Error("音轨正在使用这个音源，请先更换音色");
+      await call("music_sound", { action:"remove", sound_id:id });
+      await import("node:fs/promises").then(fs => fs.rm(join(root, id + ".sf2"), {force:true}));
+    },
     async presets() {
-      const data = await call("music_inspect", { view: "discover" });
-      return (
-        data.sound_catalog?.find((v: any) => v.sound_id === "sf2.fluidr3_gm")
-          ?.presets ?? []
-      ).map((v: any) => ({
-        id: v.preset_id,
-        label: v.label,
-        category: v.category,
-      }));
+      const { resources = [] } = await call("music_sound", { action:"catalog" });
+      return resources.filter((r:any) => r.availability === "available" && (r.sound_id === "sf2.fluidr3_gm" || /^desktop\.[0-9a-f-]{36}$/.test(r.sound_id)))
+        .flatMap((r:any) => (r.presets ?? []).map((v:any) => ({ id:r.sound_id === "sf2.fluidr3_gm" ? v.preset_id : r.sound_id + "::" + v.preset_id,
+          label:v.label, category:v.category ?? r.name, source:r.name, soundId:r.sound_id })));
     },
     async command(text: string, config?: ChatConfig) {
       const [word, ...rest] = text.trim().slice(1).split(/\s+/u);
@@ -618,14 +750,15 @@ export async function openTask(
     },
     chat: chat.prompt,
     cancelChat: chat.cancel,
+    steerChat: chat.steer,
     resetChat: chat.reset,
+    retryChatSave: chat.retrySave,
     compactChat: chat.compact,
     saveProject: () => call("music_project", { action: "save" }),
     async preview(preset: string) {
       const out = await call("music_sound", {
         action: "preview",
-        sound_id: "sf2.fluidr3_gm",
-        preset_id: preset,
+        ...presetBinding(preset),
         duration_seconds: 1.5,
         artifact: "previews/desktop-instrument.wav",
       });
@@ -795,8 +928,7 @@ export async function openTask(
           committed = await call("music_sound", {
             action: "bind",
             track_id,
-            sound_id: "sf2.fluidr3_gm",
-            preset_id: preset,
+            ...presetBinding(preset),
           });
         } catch (error) {
           bindError = String(error);
@@ -896,7 +1028,9 @@ export async function openTask(
     renderPreview,
     cancelPreview,
     async render(start = 0, end = 4) {
-      return (await renderPreview(start, end)).bytes;
+      const audio = (await renderPreview(start, end)).bytes;
+      if (!(audio instanceof Uint8Array)) throw Error("长音频请使用流式试听");
+      return audio;
     },
     async close() {
       await chat.close();
@@ -904,11 +1038,17 @@ export async function openTask(
         await projectQueue;
         await ackEdits(chat.ackedEditSeq());
       } finally {
+        clearPreviews();
         session.dispose();
         await client.close();
       }
     },
   };
+}
+
+function changesTaskProject(tool: string, args: Record<string, unknown>): boolean {
+  if (tool === "music_project") return ["create", "open", "close"].includes(String(args.action));
+  return tool === "music_batch" && normalizeBatchSteps(args.steps).some(step => changesTaskProject(String(step.op), step));
 }
 
 function validSession(result: Record<string, unknown>) {

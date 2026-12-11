@@ -1,8 +1,14 @@
 import { contextBridge, ipcRenderer, webUtils } from "electron";
-import type { ChatProgress, LockScopeInput } from "./sync-types";
+import type { EditorSelection, ChatProgress, LockScopeInput } from "./sync-types";
+import type { TurnPreferences } from "./composer-options";
 import type { ReplyStyleId } from "./reply-styles";
 
 contextBridge.exposeInMainWorld("desktop", {
+  pickProjectFolder: (id:string) => ipcRenderer.invoke("desktop-project",id,"pickProjectFolder"),
+  newFolderChat: (id:string, folder:string) => ipcRenderer.invoke("desktop-project",id,"newFolderChat",folder),
+  sounds: (id:string) => ipcRenderer.invoke("desktop-project", id, "sounds"),
+  importSound: (id:string) => ipcRenderer.invoke("desktop-project", id, "importSound"),
+  removeSound: (id:string, sound:string) => ipcRenderer.invoke("desktop-project", id, "removeSound", sound),
   providers: {
     list: (id: string) =>
       ipcRenderer.invoke("desktop-project", id, "providerList"),
@@ -135,16 +141,18 @@ contextBridge.exposeInMainWorld("desktop", {
   },
   command: (id: string, text: string) =>
     ipcRenderer.invoke("desktop-project", id, "command", text),
-  chat: (id: string, text: string, style?: ReplyStyleId, turnId?: string) =>
-    ipcRenderer.invoke("desktop-project", id, "chat", text, style, turnId),
-  compactChat: (id: string) =>
-    ipcRenderer.invoke("desktop-project", id, "compactChat"),
+  chat: (id: string, text: string, style?: ReplyStyleId, turnId?: string, selection?: EditorSelection, readOnly?: boolean, preferences?: TurnPreferences) =>
+    ipcRenderer.invoke("desktop-project", id, "chat", text, style, turnId, selection, readOnly, preferences),
+  compactChat: (id: string, pick?: TurnPreferences["model"]) =>
+    ipcRenderer.invoke("desktop-project", id, "compactChat",pick),
+  retryChatSave: (id: string, turnId: string) => ipcRenderer.invoke("desktop-project", id, "retryChatSave", turnId),
   resetChat: (id: string) =>
     ipcRenderer.invoke("desktop-project", id, "resetChat"),
   forkThread: (id: string) =>
     ipcRenderer.invoke("desktop-project", id, "forkThread"),
   deleteThread: (id: string) =>
     ipcRenderer.invoke("desktop-project", id, "deleteThread"),
+  steerChat: (id: string, turnId: string, text: string) => ipcRenderer.invoke("desktop-project", id, "steerChat", turnId, text),
   cancelChat: (id: string, turnId?: string) =>
     ipcRenderer.invoke("desktop-project", id, "cancelChat", turnId),
   onChatProgress: (listener: (id: string, turnId: string, event: ChatProgress) => void) => {

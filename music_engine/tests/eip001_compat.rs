@@ -257,3 +257,25 @@ fn corrupt_and_nonfinite_project_rejected_without_overwrite() {
     fs::write(&path, &original).unwrap();
     c.ok(json!({"op":"open","path":"project"}));
 }
+
+#[test]
+fn snapshot_cli_reads_the_selected_file_and_checks_size() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().canonicalize().unwrap().join("参考.wav");
+    fs::write(&path, b"RIFFtest").unwrap();
+    let read = |limit: &str| {
+        Command::new(env!("CARGO_BIN_EXE_music-engine"))
+            .arg("audio-snapshot")
+            .arg(&path)
+            .arg(limit)
+            .output()
+            .unwrap()
+    };
+    assert_eq!(read("8").stdout, b"RIFFtest");
+    let rejected = read("7");
+    assert!(!rejected.status.success());
+    assert_eq!(
+        String::from_utf8(rejected.stderr).unwrap().trim(),
+        "audio_read_size_limit_exceeded"
+    );
+}

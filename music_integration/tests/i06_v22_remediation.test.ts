@@ -263,3 +263,73 @@ test('I06-4: Real engine E2E — concurrent EngineAdapter calls, no-duplicate ra
     await fs.rm(ws, { recursive: true, force: true });
   }
 });
+
+test('default Lite checkpoints restore clips; old snapshots resolve identical track names by ID before mutating', async () => {
+  const ws = await fs.mkdtemp(path.join(os.tmpdir(), 'checkpoint-identity-'));
+  const svc = new MusicService({ binary: ENGINE, workspace: ws, backend: 'dummy' });
+  try {
+    await svc.start();
+    const project = (action: string, args = {}) => svc.invoke('music_project', { action, ...args });
+    const arrange = (action: string, args: object) => svc.invoke('music_arrange', { action, ...args });
+    const summary = () => svc.invoke('music_inspect', { view: 'summary', include_notes: true });
+    const { session_id } = await project('create', { name: 'checkpoints' });
+    const ids: string[] = [];
+    for (const pitch of [60, 72]) {
+      const { track_id } = await arrange('create_track', { kind: 'midi', name: 'Piano' });
+      ids.push(track_id);
+      await arrange('edit_midi', { track_id, notes: [{ pitch, start: 0, length: 1, velocity: 80 }] });
+    }
+    const light = await svc.invoke('music_inspect', { view: 'summary', include_notes: false });
+    assert.ok(light.tracks.every((t: any) => t.note_count === 1 && !('notes' in t) && !('cc' in t)));
+    const legacy = await project('checkpoint_save', { full_project: false });
+    await project('checkpoint_restore', { checkpoint_id: legacy.checkpoint_id });
+    assert.deepEqual((await summary()).tracks.map((t: any) => t.notes[0].pitch), [60,72]);
+    const edit = async (op: object, operation_id: string) => arrange('desktop_edit', { session_id, track_id: ids[1],
+      operation_id, expected_revision: (await summary()).revision, edit_action: 'apply', edit_steps: [op] });
+    const created = await edit({ op:'clip_create', start:4, length:4 }, 'make-clip');
+    await project('set_timeline', { bpm:108, numerator:3, denominator:4 });
+    const before = await summary();
+    await assert.rejects(project('checkpoint_restore', { checkpoint_id: legacy.checkpoint_id }), /checkpoint_track_incompatible/);
+    assert.deepEqual(await summary(), before);
+    const snapshot = await project('checkpoint_save');
+    const clips = () => svc.invoke('music_inspect', { view:'clips', track_id:ids[1] });
+    const original = (await clips()).clips;
+    await edit({op:'clip_delete', clip_id:created.steps[0].clip_id}, 'delete-clip');
+    await project('checkpoint_restore', {checkpoint_id:snapshot.checkpoint_id});
+    assert.deepEqual((await clips()).clips, original);
+    await edit({op:'track_delete'}, 'delete-track');
+    await arrange('create_track', { kind:'midi', name:'Piano' });
+    const ambiguous = await summary();
+    await assert.rejects(project('checkpoint_restore', { checkpoint_id:legacy.checkpoint_id }), /ambiguous_checkpoint_track/);
+    assert.deepEqual(await summary(), ambiguous);
+  } finally { await svc.close(); await fs.rm(ws, {recursive:true, force:true}); }
+});
+
+test('default mix and stems include the last audio frame with or without MIDI', async () => {
+  const ws = await fs.mkdtemp(path.join(os.tmpdir(), 'audio-end-'));
+  const svc = new MusicService({ binary: ENGINE, workspace: ws, backend: 'dummy' });
+  try {
+    await svc.start();
+    const {session_id, revision} = await svc.invoke('music_project', {action:'create', name:'end'});
+    const media_ref = 'media/00000000-0000-4000-8000-000000000001.wav';
+    await fs.mkdir(path.join(ws, 'media'));
+    const pcm = Buffer.alloc(44 + 96000);
+    pcm.write('RIFF'); pcm.writeUInt32LE(pcm.length - 8, 4); pcm.write('WAVEfmt ', 8);
+    pcm.writeUInt32LE(16,16); pcm.writeUInt16LE(1,20); pcm.writeUInt16LE(1,22); pcm.writeUInt32LE(48000,24);
+    pcm.writeUInt32LE(96000,28); pcm.writeUInt16LE(2,32); pcm.writeUInt16LE(16,34); pcm.write('data',36);
+    pcm.writeUInt32LE(96000,40); pcm.writeInt16LE(8000,pcm.length - 2);
+    await fs.writeFile(path.join(ws,media_ref), pcm);
+    await svc.invoke('music_arrange', {action:'import_audio', media_ref, session_id, expected_revision:revision,
+      operation_id:'late-audio', name:'late', position_samples:9 * 48000});
+    const wav = (args = {}) => svc.invoke('music_audition_render', {action:'export_wav', artifact:'artifacts/mix.wav', ...args});
+    assert.equal((await wav()).frames, 10 * 48000);
+    assert.equal((await wav({ start_bar:0, end_bar:1 })).frames, 2 * 48000);
+    const {track_id} = await svc.invoke('music_arrange', {action:'create_track', kind:'midi', name:'short'});
+    await svc.invoke('music_sound',{action:'bind',track_id,sound_id:'sf2.fluidr3_gm',preset_id:'gm.piano'});
+    await svc.invoke('music_arrange',{action:'edit_midi',track_id,notes:[{pitch:60,start:0,length:1,velocity:80}]});
+    assert.equal((await wav()).frames, 10 * 48000);
+    const stems = await svc.invoke('music_audition_render', {action:'export_all_stems'});
+    assert.equal(stems.range.end_samples, 10 * 48000);
+    assert.deepEqual(stems.stems.map((s:any) => s.duration_seconds), [10,10]);
+  } finally { await svc.close(); await fs.rm(ws, {recursive:true, force:true}); }
+});

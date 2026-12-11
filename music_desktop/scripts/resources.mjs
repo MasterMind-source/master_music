@@ -72,6 +72,12 @@ const results = await Promise.all([
     outfile: path.join(out, "mcp.mjs"),
   }),
   build({
+    entryPoints: [path.join(root, "src/ptc-worker.mjs")], metafile: true, bundle: true,
+    platform: "node", format: "esm", target: "node22",
+    banner: { js: "import {createRequire} from 'node:module';const require=createRequire(import.meta.url);" },
+    outfile: path.join(out, "ptc-worker.mjs"),
+  }),
+  build({
     entryPoints: [path.join(root, "src/pi-worker.mjs")],
     metafile: true,
     bundle: true,
@@ -162,6 +168,7 @@ for (const name of [
   "mcp.mjs",
   "session.mjs",
   "pi-worker.mjs",
+  "ptc-worker.mjs",
   "open_sound_index.json",
 ]) {
   const bytes = await readFile(path.join(out, name));

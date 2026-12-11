@@ -77,3 +77,15 @@ export function rangeToSamples(t: Timeline, range: Range) {
   if (end_samples <= start_samples) throw new Error('invalid_half_open_range');
   return { start_samples, end_samples, start_beat, end_beat };
 }
+
+/** Keep the existing MIDI release allowance and include the last audio frame. */
+export function defaultExportRange(t: Timeline, tracks: ReadonlyArray<{
+  beat_range?: { end: number } | null; sample_range?: { end: number } | null;
+}>) {
+  let beatEnd = 4, sampleEnd = 0;
+  for (const track of tracks) {
+    beatEnd = Math.max(beatEnd, track.beat_range?.end ?? 0);
+    sampleEnd = Math.max(sampleEnd, track.sample_range?.end ?? 0);
+  }
+  return { start_samples: 0, end_samples: Math.max(sampleEnd, beatsToSamples(t, beatEnd + 2)) };
+}

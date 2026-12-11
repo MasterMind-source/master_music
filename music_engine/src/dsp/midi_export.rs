@@ -50,6 +50,37 @@ fn track(mut events: Vec<Event>) -> Res<Vec<u8>> {
     out.extend(data);
     Ok(out)
 }
+// Format 1 tracks share channel state on a MIDI port. Keep each source
+// channel independent, retaining its number where possible and 9 for drums.
+fn route_channels(ports: &mut Vec<u16>, channels: &BTreeSet<u8>) -> Res<(u8, [u8; 16])> {
+    let mask = channels.iter().fold(0u16, |bits, &ch| bits | (1 << ch));
+    let drums = 1u16 << 9;
+    let port = ports
+        .iter()
+        .position(|used| {
+            used & mask & drums == 0
+                && (!used & !drums).count_ones() >= (mask & !drums).count_ones()
+        })
+        .unwrap_or(ports.len());
+    if port > 127 {
+        return err("midi_port_limit_exceeded");
+    }
+    if port == ports.len() {
+        ports.push(0);
+    }
+    let used = &mut ports[port];
+    let conflicts = *used & mask;
+    *used |= mask;
+    let mut mapping = std::array::from_fn(|i| i as u8);
+    for &ch in channels {
+        if conflicts & (1 << ch) != 0 {
+            let dst = (!*used & !drums).trailing_zeros() as u8;
+            mapping[ch as usize] = dst;
+            *used |= 1 << dst;
+        }
+    }
+    Ok((port as u8, mapping))
+}
 pub fn encode(p: &Project, c: &Catalog) -> Res<Vec<u8>> {
     p.validate()?;
     let expanded = crate::model::clips::playback(p);
@@ -58,7 +89,7 @@ pub fn encode(p: &Project, c: &Catalog) -> Res<Vec<u8>> {
     let count = u16::try_from(midi.len() + 1).map_err(|_| "midi_export_failed")?;
     let mut event_budget = MAX_EVENTS;
     for t in &midi {
-        let mut count = t.notes.len().saturating_mul(2) + t.cc.len() + 49;
+        let mut count = t.notes.len().saturating_mul(2) + t.cc.len() + 50;
         for lane in t.automation.iter().filter(|a| a.parameter == "cc") {
             count = count.saturating_add(lane.cc_event_bound());
         }
@@ -135,26 +166,35 @@ pub fn encode(p: &Project, c: &Catalog) -> Res<Vec<u8>> {
         }
     }
     out.extend(track(conductor)?);
+    let mut ports = vec![];
     for t in midi {
         let mut events = vec![(0, 0, meta(3, t.name.as_bytes()))];
+        let mut channels: BTreeSet<_> = t
+            .notes
+            .iter()
+            .map(|n| n.channel)
+            .chain(t.cc.iter().map(|c| c.channel))
+            .chain(
+                t.automation
+                    .iter()
+                    .filter(|a| a.parameter == "cc")
+                    .map(|a| a.channel),
+            )
+            .collect();
+        if channels.is_empty() {
+            if let Some(b) = &t.sound_binding {
+                channels.insert(b.midi_channel);
+            }
+        }
+        let (port, mapping) = route_channels(&mut ports, &channels)?;
+        if port != 0 {
+            events.push((0, 0, meta(0x21, &[port])));
+        }
         if let Some(b) = &t.sound_binding {
             if let Some((bank, program)) =
                 c.resolve(&b.sound_id, &b.preset_id, false)?.midi_program()
             {
-                let channels: BTreeSet<_> = t
-                    .notes
-                    .iter()
-                    .map(|n| n.channel)
-                    .chain(t.cc.iter().map(|n| n.channel))
-                    .chain(
-                        t.automation
-                            .iter()
-                            .filter(|a| a.parameter == "cc")
-                            .map(|a| a.channel),
-                    )
-                    .chain(std::iter::once(b.midi_channel))
-                    .collect();
-                for ch in channels {
+                for ch in channels.iter().map(|ch| mapping[*ch as usize]) {
                     events.push((0, 1, vec![0xb0 | ch, 0, (bank >> 7) as u8]));
                     events.push((0, 1, vec![0xb0 | ch, 32, (bank & 127) as u8]));
                     events.push((0, 2, vec![0xc0 | ch, program]));
@@ -169,8 +209,12 @@ pub fn encode(p: &Project, c: &Catalog) -> Res<Vec<u8>> {
             if off <= on {
                 return err("invalid_midi_note_length");
             }
-            events.push((on, 5, vec![0x90 | n.channel, n.pitch, n.velocity]));
-            events.push((off, 3, vec![0x80 | n.channel, n.pitch, 0]));
+            events.push((
+                on,
+                5,
+                vec![0x90 | mapping[n.channel as usize], n.pitch, n.velocity],
+            ));
+            events.push((off, 3, vec![0x80 | mapping[n.channel as usize], n.pitch, 0]));
         }
         for cc in &t.cc {
             events.push((
@@ -180,7 +224,7 @@ pub fn encode(p: &Project, c: &Catalog) -> Res<Vec<u8>> {
                 } else {
                     4
                 },
-                vec![0xb0 | cc.channel, cc.controller, cc.value],
+                vec![0xb0 | mapping[cc.channel as usize], cc.controller, cc.value],
             ));
         }
         for a in t.automation.iter().filter(|a| a.parameter == "cc") {
@@ -192,7 +236,7 @@ pub fn encode(p: &Project, c: &Catalog) -> Res<Vec<u8>> {
                     } else {
                         4
                     },
-                    vec![0xb0 | a.channel, a.controller.unwrap(), v],
+                    vec![0xb0 | mapping[a.channel as usize], a.controller.unwrap(), v],
                 ));
             }
         }

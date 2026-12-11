@@ -1,5 +1,6 @@
 import type { ProviderInput, ProviderState } from "./model-connection";
-import type { ChatProgress, ChatToolEvent, LockScopeInput, MusicInvariantsView, SyncState } from "./sync-types";
+import type { ChatFailure, EditorSelection, ChatProgress, ChatToolEvent, LockScopeInput, MusicInvariantsView, SyncState } from "./sync-types";
+import type { TurnPreferences } from "./composer-options";
 import type { ReplyStyleId } from "./reply-styles";
 export type { ChatToolEvent, SyncState } from "./sync-types";
 
@@ -9,7 +10,7 @@ export type Track = {
   name: string;
   note_count: number;
   mix: { volume_db: number; pan?: number; mute: boolean; solo: boolean };
-  sound_binding?: { preset_id: string; midi_channel?: number };
+  sound_binding?: { sound_id?:string; preset_id: string; midi_channel?: number };
 };
 export type Summary = {
   edit_history?: { undo: string | null; redo: string | null };
@@ -73,15 +74,22 @@ export interface Desktop {
   reference: (id: string) => Promise<string | null>;
   onTracksChanged: (listener: (id: string) => void) => () => void;
   onAudio: (f: (id: string, url: string | null) => void) => () => void;
+  pickProjectFolder(id:string):Promise<{id:string;title:string}|null>;
+  newFolderChat(id:string,folder:string):Promise<string>;
+  sounds(id: string): Promise<{id:string;name:string;format:string;availability:string;count:number;removable:boolean}[]>;
+  importSound(id:string): Promise<string | null>;
+  removeSound(id:string, sound:string): Promise<void>;
   presets: (
     id: string,
-  ) => Promise<{ id: string; label: string; category: string }[]>;
+  ) => Promise<{ id: string; label: string; category: string; source?:string; soundId?:string }[]>;
   command: (id: string, text: string) => Promise<string>;
-  chat: (id: string, text: string, style?: ReplyStyleId, turnId?: string) => Promise<ChatReply>;
-  compactChat(id: string): Promise<string>;
+  chat: (id: string, text: string, style?: ReplyStyleId, turnId?: string, selection?: EditorSelection, readOnly?: boolean, preferences?: TurnPreferences) => Promise<ChatReply | { failure: ChatFailure; text?: string }>;
+  compactChat(id: string,pick?:TurnPreferences["model"]): Promise<string>;
+  retryChatSave(id: string, turnId: string): Promise<import("./sync-types").TurnOutcome>;
   resetChat(id: string): Promise<void>;
   forkThread(sourceTaskId: string): Promise<{ id: string }>;
   deleteThread: (id: string) => Promise<void>;
+  steerChat: (id: string, turnId: string, text: string) => Promise<void>;
   cancelChat: (id: string, turnId?: string) => Promise<void>;
   onChatProgress: (f: (id: string, turnId: string, event: ChatProgress) => void) => () => void;
   onChatThinking: (f: (id: string, text: string, turnId: string) => void) => () => void;

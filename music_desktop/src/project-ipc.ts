@@ -1,5 +1,8 @@
+import { checkedSkills, type TurnPreferences } from "./composer-options";
+import type { PreviewAudio } from "./preview-file";
 import type { ChatReply, Desktop } from "./desktop-types";
-import type { ChatProgress, LockScopeInput } from "./sync-types";
+import type { EditorSelection, ChatProgress, LockScopeInput } from "./sync-types";
+import { projectFolders } from "./project-folders";
 import { modelConnection } from "./model-connection";
 import { randomUUID } from "node:crypto";
 import {
@@ -20,6 +23,16 @@ import { pathToFileURL } from "node:url";
 import { resolveReplyStyle, type ReplyStyleId } from "./reply-styles";
 
 type ChatConfig = Awaited<ReturnType<ReturnType<typeof modelConnection>["current"]>>["config"];
+function editorSelection(raw: unknown): EditorSelection | undefined {
+  if (raw == null) return undefined;
+  const s = raw as Partial<EditorSelection>;
+  const id = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v.length <= 256 && !/[\x00-\x1f]/.test(v);
+  if (!id(s.track_id) || !Number.isSafeInteger(s.revision) || s.revision! < 0 ||
+      (s.clip_id !== undefined && !id(s.clip_id)) || (s.region_id !== undefined && !id(s.region_id)) ||
+      (s.clip_id && s.region_id)) throw Error("无效编曲选区");
+  return { track_id: s.track_id, revision: s.revision!, clip_id: s.clip_id, region_id: s.region_id, ...(s.verify === true ? { verify: true } : {}) };
+}
+
 type EnqueuedTurn = { id: string; abort: AbortController };
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const runtimeSession = () => import(pathToFileURL(path.join(resources(), "session.mjs")).href);
@@ -34,8 +47,11 @@ type Task = {
     a: number,
     b: number,
     trackId?: string,
-  ): Promise<{ bytes: Uint8Array; revision: number }>;
+  ): Promise<{ bytes: PreviewAudio; revision: number }>;
   presets(): Promise<unknown>;
+  sounds(): ReturnType<Desktop["sounds"]>;
+  importSound(path: string): Promise<string>;
+  removeSound(id: string): Promise<void>;
   command(text: string, config?: ChatConfig): Promise<string>;
   chat(
     text: string,
@@ -43,13 +59,15 @@ type Task = {
     delta: (s: string) => void,
     thinking: (s: string) => void,
     replyStyle?: ReplyStyleId,
-    options?: { turnId: string; signal: AbortSignal; onProgress: (event: ChatProgress) => void },
+    options?: { readOnly?: boolean; selection?: EditorSelection; turnId: string; signal: AbortSignal; onProgress: (event: ChatProgress) => void },
   ): Promise<ChatReply>;
+  retryChatSave: (turnId: string) => ReturnType<Desktop["retryChatSave"]>;
   resetChat(): Promise<void>;
   compactChat(config?: ChatConfig): Promise<string>;
   saveProject(): Promise<unknown>;
   pan(track: string, value: number, rev: number): Promise<unknown>;
   cancelChat(): void;
+  steerChat(turnId: string, text: string): Promise<void>;
   preview(preset: string): Promise<Uint8Array>;
   bindDefaults(): Promise<unknown>;
   bind(track: string, preset: string, rev: number): Promise<unknown>;
@@ -143,6 +161,7 @@ export function installProjects(
   uiFile: string,
 ) {
   const models = modelConnection(app.getPath("home"), app.getPath("userData"));
+  const folders = projectFolders(app.getPath("userData"));
   const media = new PreviewMedia();
   protocol.handle("master-media", (request) => media.fetch(request));
   const deleted = new Set<string>();
@@ -221,10 +240,10 @@ export function installProjects(
       }
       const { openTask } = await runtimeSession();
       const task: Task = await openTask(
-        path.join(app.getPath("userData"), "tasks", id),
+        await folders.directory(id),
         resources(),
         process.execPath,
-        (bytes: Uint8Array | null) => {
+        (bytes: PreviewAudio | null) => {
           if (sessions.has(id))
             emit("command-audio", id, bytes ? media.issue(bytes, id) : null);
         },
@@ -273,9 +292,10 @@ export function installProjects(
     }
   }
   async function forkThread(id: string, entry: Session) {
+    if (entry.task.getSyncState().pendingSaveTurnId) throw Error("请先补存上一轮聊天记录，再复制任务。");
     if (entry.busyChat) throw Error("请先暂停当前对话");
-    const tasks = path.join(app.getPath("userData"), "tasks");
-    const source = path.join(tasks, id);
+    const source = await folders.directory(id);
+    const tasks = path.dirname(source);
     await entry.task.saveProject();
     const ref = await readFile(
       path.join(source, "desktop-project-ref"),
@@ -285,7 +305,9 @@ export function installProjects(
     if (!project.startsWith(source + path.sep)) throw Error("无效工程引用");
     await closeSession(id); // copy-project requires the source engine lease to be released.
     const taskId = randomUUID();
-    const destination = path.join(tasks, taskId);
+    const projectFolder = await folders.folderOf(id);
+    if(projectFolder) await folders.attach(projectFolder,taskId);
+    const destination = await folders.directory(taskId);
     const staging = await mkdtemp(path.join(tasks, ".fork-"));
     const targetRef = "projects/forked";
     try {
@@ -331,9 +353,10 @@ export function installProjects(
         properties: ["openDirectory"],
       });
       if (select.canceled) return null;
+      const taskId = randomUUID(), projectFolder = await folders.folderOf(id);
+      if(projectFolder) await folders.attach(projectFolder, taskId);
       const source = select.filePaths[0],
-        taskId = randomUUID(),
-        root = path.join(app.getPath("userData"), "tasks", taskId),
+        root = await folders.directory(taskId),
         ref = "projects/imported";
       await mkdir(path.join(root, "projects"), {
         recursive: true,
@@ -372,9 +395,11 @@ export function installProjects(
     const entry = await acquire(id);
     const task = entry.task;
     if (op === "forkThread") return forkThread(id, entry);
+    if (op === "retryChatSave" && typeof args[0] === "string" && uuid.test(args[0])) return task.retryChatSave(args[0]);
     if (op === "resetChat") return task.resetChat();
     if (op === "compactChat" || op === "command" && args[0] === "/compact") {
-      const model = await models.current().catch(() => undefined);
+      const pick = op === "compactChat" ? args[0] as TurnPreferences["model"] : undefined;
+      const model = pick ? await models.current(pick) : await models.current().catch(() => undefined);
       return task.compactChat(model?.config);
     }
     if (
@@ -394,7 +419,10 @@ export function installProjects(
         if (turn.abort.signal.aborted) return { completion: Promise.resolve({ paused: true } as const) };
         throw Error("此对话正在运行");
       }
-      const config = await models.current().then((model) => model.config).catch((error) => {
+      const preferences = (args[5] ?? {}) as TurnPreferences;
+      const skills = checkedSkills(preferences.skills);
+      if (preferences.ptc !== undefined && typeof preferences.ptc !== "boolean") throw Error("PTC 设置无效");
+      const config = await models.current(preferences.model).then((model) => ({ ...model.config, skills, ptc: preferences.ptc !== false })).catch((error) => {
         if (!turn.abort.signal.aborted) throw error;
         return { modelId: "", baseUrl: "", protocol: "openai-completions" as const, apiKey: undefined };
       });
@@ -409,7 +437,7 @@ export function installProjects(
             (text) => emit("chat-delta", id, { text, turnId: turn.id }),
             (text) => emit("chat-thinking", id, { text, turnId: turn.id }),
             resolveReplyStyle(args[1]),
-            { turnId: turn.id, signal: turn.abort.signal,
+            { readOnly: args[4] === true, selection: editorSelection(args[3]), turnId: turn.id, signal: turn.abort.signal,
               onProgress: (event) => emit("chat-progress", id, { turnId: turn.id, event }) },
           ),
         )
@@ -486,6 +514,12 @@ export function installProjects(
     )
       return task.edit(args[0], String(args[1]), args[2], Number(args[3]));
     if (op === "bindDefaults") return task.bindDefaults();
+    if (op === "sounds") return task.sounds();
+    if (op === "importSound") {
+      const result = await dialog.showOpenDialog(window()!, {title:"导入 SoundFont 音源", properties:["openFile"], filters:[{ name:"SoundFont", extensions:["sf2"] }]});
+      return result.canceled ? null : task.importSound(result.filePaths[0]);
+    }
+    if (op === "removeSound" && typeof args[0] === "string") return task.removeSound(args[0]);
     if (op === "presets") return task.presets();
     if (op === "syncState") return task.getSyncState();
     if (op === "lockScope") {
@@ -532,7 +566,7 @@ export function installProjects(
       return task.render(args[0] as number, args[1] as number);
     const validPreset = (p: unknown) =>
       typeof p === "string" &&
-      /^(?:gm\.[a-z0-9_]{1,64}|sf2\.b[0-9]{1,5}\.p[0-9]{1,3})$/u.test(p);
+      /^(?:desktop\.[0-9a-f-]{36}::)?(?:gm\.[a-z0-9_]{1,64}|sf2\.b[0-9]{1,5}\.p[0-9]{1,3})$/u.test(p);
     if (op === "preview" && validPreset(args[0]))
       return task.preview(String(args[0]));
     if (
@@ -671,7 +705,7 @@ export function installProjects(
       return task.gain(args[0], args[1], Number(args[2]));
     throw new Error("无效工程操作");
   }
-  ipcMain.handle("desktop-project", (event, id, op, ...args) => {
+  ipcMain.handle("desktop-project", async (event, id, op, ...args) => {
     if (
       !window() ||
       event.sender !== window()!.webContents ||
@@ -682,8 +716,21 @@ export function installProjects(
     )
       throw new Error("无效任务");
     if (closing) throw Error("窗口已关闭");
+    if (op === "pickProjectFolder") {
+      const picked = await dialog.showOpenDialog(window()!, {title:"选择项目文件夹",properties:["openDirectory","createDirectory"]});
+      return picked.canceled ? null : folders.register(picked.filePaths[0]);
+    }
+    if (op === "newFolderChat" && typeof args[0] === "string") {
+      const taskId = randomUUID(); await folders.attach(args[0],taskId); return taskId;
+    }
     if (providerOps.has(op)) return providerOperation(op, args);
     if (op === "cancelPreview") return sessions.get(id)?.task.cancelPreview();
+    if (op === "steerChat") {
+      const entry = sessions.get(id);
+      if (!entry || entry.activeChat?.id !== args[0] || typeof args[0] !== "string" || typeof args[1] !== "string")
+        throw Error("当前回合不匹配");
+      return entry.task.steerChat(args[0], args[1]);
+    }
     if (op === "cancelChat") {
       const turns = chatTurns.get(id);
       const target = typeof args[0] === "string" ? turns?.get(args[0]) :
@@ -710,7 +757,7 @@ export function installProjects(
       }
       if (op === "deleteThread") {
         await closeSession(id);
-        await rm(path.join(app.getPath("userData"), "tasks", id), {
+        await rm(await folders.directory(id), {
           recursive: true,
           force: true,
         });
@@ -751,6 +798,13 @@ export function installProjects(
     if (!turn) return work;
     const turnId = turn.id;
     return work.then((value) => (value as { completion: Promise<ChatReply> }).completion)
+      .catch(error => {
+        // Electron drops custom Error fields on invoke rejection. Return terminal
+        // failures as data so the renderer does not depend on progress-event timing.
+        if (typeof error?.retryable !== "boolean" || typeof error.code !== "string") throw error;
+        return { failure: { code: error.code, message: error.message, retryable: error.retryable,
+          resume: error.resume === true }, text: error.text };
+      })
       .finally(() => {
         const turns = chatTurns.get(id);
         turns?.delete(turnId);

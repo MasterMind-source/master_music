@@ -1,34 +1,43 @@
+import type { PreviewAudio } from "./preview-file";
 import { randomUUID } from "node:crypto";
 
 /** Media stays in this application session. URLs are scoped to their issuing task. */
 export class PreviewMedia {
   private registry = new Map<
     string,
-    { data: Uint8Array; expires: number; taskId?: string }
+    { data: PreviewAudio; expires: number; taskId?: string }
   >();
-  issue(data: Uint8Array, taskId?: string) {
+  private remove(key: string) {
+    const data = this.registry.get(key)?.data;
+    if (data && !(data instanceof Uint8Array)) data.release();
+    this.registry.delete(key);
+  }
+  issue(data: PreviewAudio, taskId?: string) {
     const key = randomUUID();
     const keys = [...this.registry].filter(
       ([, entry]) => entry.taskId === taskId,
     );
-    if (keys.length >= 3) this.registry.delete(keys[0][0]);
+    if (keys.length >= 3) this.remove(keys[0][0]);
+    if (!(data instanceof Uint8Array)) data.retain();
     this.registry.set(key, { data, expires: Date.now() + 3600000, taskId });
     return "master-media://preview/" + key;
   }
   clear(taskId?: string) {
     for (const [key, entry] of this.registry)
       if (taskId === undefined || entry.taskId === taskId)
-        this.registry.delete(key);
+        this.remove(key);
   }
   fetch(request: Request) {
     const url = new URL(request.url),
       id = url.pathname.slice(1),
       entry = this.registry.get(id);
-    if (url.host !== "preview" || !entry || entry.expires < Date.now()) {
-      this.registry.delete(id);
+    if (url.host !== "preview" || !entry) return new Response(null, { status: 404 });
+    if (entry.expires < Date.now()) {
+      this.remove(id);
       return new Response(null, { status: 404 });
     }
-    const size = entry.data.length,
+    const data = entry.data;
+    const size = data instanceof Uint8Array ? data.length : data.size,
       range = request.headers.get("Range");
     let from = 0,
       to = size - 1;
@@ -38,12 +47,14 @@ export class PreviewMedia {
       "cache-control": "no-store",
     };
     if (range) {
-      const m = /^bytes=(\d+)-(\d*)$/.exec(range);
-      if (
-        !m ||
-        (from = Number(m[1])) >= size ||
-        (to = m[2] ? Math.min(Number(m[2]), size - 1) : size - 1) < from
-      )
+      const m = /^bytes=(\d*)-(\d*)$/i.exec(range);
+      if (m?.[1]) {
+        from = Number(m[1]);
+        if (m[2]) to = Math.min(Number(m[2]), size - 1);
+      } else if (m?.[2]) {
+        from = Math.max(0, size - Number(m[2]));
+      }
+      if (!m || (!m[1] && !m[2]) || from >= size || to < from)
         return new Response(null, {
           status: 416,
           headers: { "content-range": "bytes */" + size },
@@ -52,7 +63,7 @@ export class PreviewMedia {
     }
     headers["content-length"] = String(to - from + 1);
     return new Response(
-      request.method === "HEAD" ? null : entry.data.slice(from, to + 1).buffer,
+      request.method === "HEAD" ? null : data instanceof Uint8Array ? data.slice(from, to + 1).buffer : data.stream(from, to),
       { status: range ? 206 : 200, headers },
     );
   }

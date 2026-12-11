@@ -1,3 +1,5 @@
+export type EditorSelection = { track_id: string; clip_id?: string; region_id?: string; verify?: boolean; revision: number };
+
 export type ManualEdit = {
   seq: number;
   revision: number;
@@ -17,7 +19,12 @@ export type ChatToolEvent = {
   errorCode?: string;
   turnId?: string;
 };
+export type TurnActivity = { startedAt: number; durationMs?: number; stage: string; tools: ChatToolEvent[]; corrections: string[] };
 export type SyncState = {
+  activeActivity?: TurnActivity;
+  activeTurnId?: string;
+  historyNotice?: string;
+  pendingSaveTurnId?: string;
   revision: number;
   pendingManualEdits: ManualEdit[];
   invariants?: MusicInvariantsView;
@@ -42,6 +49,7 @@ export type ChatFailure = {
   resume?: boolean;
 };
 export type TurnOutcome = {
+  activity?: TurnActivity;
   status: "completed" | "aborted" | "failed";
   text: string;
   failure?: ChatFailure;

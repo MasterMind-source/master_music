@@ -4,10 +4,13 @@ import {
   compactToolPayload,
   foldHistoricalToolMessages,
 } from "../../music_agent_core/packages/pi-core/src/context-optimizer.ts";
-import type { ContextUsage, ManualEdit, TurnOutcome } from "./sync-types.ts";
+import type { ContextUsage, EditorSelection, ManualEdit, TurnOutcome } from "./sync-types.ts";
 
 export type ModelLimits = { contextWindow: number; maxTokens: number };
 export type ChatConfig = Partial<ModelLimits> & {
+  ptc?: boolean;
+  effort?: string;
+  skills?: { name: string; body: string }[];
   modelId: string;
   baseUrl: string;
   apiKey?: string;
@@ -25,6 +28,7 @@ type Block = {
 export type HistoryMessage = {
   role: "user" | "assistant" | "toolResult";
   content: string | Block[];
+  selection?: Pick<EditorSelection, "track_id" | "clip_id" | "region_id">;
   toolCallId?: string;
   model?: string;
   api?: string;
@@ -48,6 +52,8 @@ export type Compaction = {
   lastCompactedAt: number;
 };
 export type ChatHistory = {
+  ptcRecovery?: { request: string; selection?: HistoryMessage["selection"]; writes: string[]; programs?: string[] };
+  interruptedWrite?: { turnId: string; request: string };
   schemaVersion: 2;
   compaction: Compaction | null;
   lastModelId: string | null;
@@ -56,6 +62,7 @@ export type ChatHistory = {
   lastAckedEditSeq: number;
   lastUsage: ContextUsage | null;
   lastTurnOutcome?: TurnOutcome;
+  turnOutcomes?: Record<string, TurnOutcome | null>; // null after an explicit context reset
   messages: HistoryMessage[];
 };
 
@@ -230,8 +237,15 @@ export async function loadChatHistory(file: string): Promise<ChatHistory> {
     ...(Array.isArray(raw) ? {} : stored),
     messages,
   };
+  // Older recovered histories kept the warning only in the UI outcome.
+  const migrateInterrupted = !history.interruptedWrite && history.lastCommittedTurnId &&
+    history.lastTurnOutcome?.failure?.code === "write_interrupted";
+  if (migrateInterrupted) {
+    const request = messages.slice().reverse().find(m => m.role === "user");
+    history.interruptedWrite = { turnId: history.lastCommittedTurnId!, request: request ? messageText(request) : "" };
+  }
   if (
-    Array.isArray(raw) ||
+    migrateInterrupted || Array.isArray(raw) ||
     messages.length !== input.length ||
     messages.some((message, index) => message !== input[index])
   )
@@ -260,6 +274,29 @@ export function sanitizeMessagesForRequest(
   const source = structuredClone([...messages]);
   let incompatible = switched;
   const sanitized = source.flatMap((message) => {
+    if (message.role === "user" && message.selection) {
+      const { selection, ...user } = message;
+      const note = "本条历史消息发送时的选区 " + JSON.stringify(selection);
+      return [{ ...user, content: [...parts(user), { type: "text", text: "\n" + note }] }];
+    }
+    // Older desktop sessions saved unbounded inspect results and a duplicate UI payload.
+    // Apply today's read-result limit to the request copy, leaving the saved transcript intact.
+    if (message.role === "toolResult" && message.toolName === "music_inspect" && !message.isError) {
+      const blocks = parts(message);
+      if (blocks.length === 1 && blocks[0].type === "text") {
+        const raw = blocks[0].text ?? "";
+        if (Buffer.byteLength(raw) > TOOL_PAYLOAD_BYTES) {
+          try {
+            const body = JSON.parse(raw);
+            if (body && typeof body === "object" && !Array.isArray(body) && !body.error && !body.error_code) {
+              const text = JSON.stringify(slimToolResponse("music_inspect", body));
+              message.content = [{ ...blocks[0], text }];
+              delete message.details;
+            }
+          } catch { /* Keep legacy non-JSON output as recorded. */ }
+        }
+      }
+    }
     if (message.role !== "assistant" || !Array.isArray(message.content))
       return [message];
     const fromModel = message.model ?? previous.lastModelId;
@@ -324,7 +361,11 @@ export function slimToolResponse(
 ): Record<string, unknown> {
   const mandatory = diagnostics(result);
   const slim = { ...compactToolPayload(tool, result), ...mandatory };
-  if (size(slim) <= TOOL_PAYLOAD_BYTES) return slim;
+  return limitToolPayload(slim, mandatory, TOOL_PAYLOAD_BYTES);
+}
+
+function limitToolPayload(slim: Record<string, unknown>, mandatory: Record<string, unknown>, budget: number) {
+  if (size(slim) <= budget) return slim;
   // Add whole fields up to the budget so JSON, UTF-8 and structured diagnostics stay intact.
   const bounded: Record<string, unknown> = {
     ...mandatory,
@@ -333,28 +374,48 @@ export function slimToolResponse(
   for (const [key, value] of Object.entries(slim)) {
     if (Object.hasOwn(bounded, key)) continue;
     const candidate = { ...bounded, [key]: value };
-    if (size(candidate) <= TOOL_PAYLOAD_BYTES) bounded[key] = value;
+    if (size(candidate) <= budget) bounded[key] = value;
     else if (Array.isArray(value)) {
       const prefix: unknown[] = [];
       let bytes = size({ ...bounded, [key]: [] });
       for (const item of value) {
         bytes += size(item) + (prefix.length ? 1 : 0);
-        if (bytes > TOOL_PAYLOAD_BYTES) break;
+        if (bytes > budget) break;
         prefix.push(item);
       }
       if (prefix.length) bounded[key] = prefix;
     }
   }
-  if (size(bounded) <= TOOL_PAYLOAD_BYTES) return bounded;
+  if (size(bounded) <= budget) return bounded;
   // A diagnostic can itself exceed the wire budget. Keep its shape and explicitly flag truncation.
   return {
-    ...(boundDiagnostic(mandatory, TOOL_PAYLOAD_BYTES - 128) as Record<
+    ...(boundDiagnostic(mandatory, budget - 128) as Record<
       string,
       unknown
     >),
     payload_truncated: true,
     diagnostics_truncated: true,
   };
+}
+
+/** Shrink only the request copy. Keep the call, its result, and error evidence together. */
+export function shortenToolResult(message: HistoryMessage, budget: number): HistoryMessage {
+  if (message.role !== "toolResult" || message.isError) return message;
+  const blocks = parts(message);
+  if (blocks.length !== 1 || blocks[0].type !== "text") return message;
+  const text = blocks[0].text ?? "";
+  if (Buffer.byteLength(text) <= budget) return message;
+  try {
+    const body = JSON.parse(text);
+    if (!body || typeof body !== "object" || Array.isArray(body) || body.error_code || body.error) return message;
+    const identifiers = Object.fromEntries(Object.entries(body).filter(([key, value]) =>
+      (key.endsWith("_id") || key === "artifact") && typeof value === "string"));
+    const required = { ...diagnostics(body), ...identifiers };
+    if (size(required) + 64 > budget) return message;
+    const shorter = JSON.stringify(limitToolPayload(body, required, budget));
+    const { details: _details, ...rest } = message;
+    return { ...rest, content: [{ ...blocks[0], text: shorter }] };
+  } catch { return message; }
 }
 
 function boundDiagnostic(value: unknown, budget: number): unknown {
@@ -511,11 +572,13 @@ export async function compactHistory(
   const cut = compactionBoundary(turns, keep);
   if (!cut) return { messages, compaction: previous };
   const older = turns.slice(0, cut);
-  const intents = older.map((turn) => messageText(turn[0]).slice(0, 480));
+  const intent = ([user]: HistoryMessage[]) => messageText(user).slice(0, 480) +
+    (user.selection ? "（当时选区 " + JSON.stringify(user.selection) + "）" : "");
+  const intents = older.map(intent);
   const recentIntents = [
     ...(previous?.recentIntents ?? []),
     ...intents,
-    ...turns.slice(cut).map((turn) => messageText(turn[0]).slice(0, 480)),
+    ...turns.slice(cut).map(intent),
   ].slice(-8);
   const errors = messages
     .filter((message) => message.role === "toolResult" && message.isError)
@@ -531,7 +594,18 @@ export async function compactHistory(
       }
     });
   const recentErrors = [...(previous?.recentErrors ?? []), ...errors].slice(-8);
-  const excerpts = older.slice(-10).map((turn) => {
+  // Keep the opening brief and newest corrections when a block exceeds its share.
+  const bounded = (text: string, limit: number) => {
+    if (text.length <= limit) return text;
+    const side = Math.floor((limit - 3) / 2);
+    const head = text.slice(0, side).replace(/\n[^\n]*$/, "");
+    const tail = text.slice(-side).replace(/^[^\n]*\n/, "");
+    return head + "\n…\n" + tail;
+  };
+  const prior = bounded(previous?.summary ?? "", 1500);
+  const userNotes = intents.map((text, i) => `用户[${i + 1}] ${text}`);
+  const outcomes = older.map((turn, index) => {
+    const n = index + 1;
     const outcome = turn
       .filter((m) => m.role === "assistant")
       .map(messageText)
@@ -559,20 +633,24 @@ export async function compactHistory(
         }
       });
     return [
-      messageText(turn[0]).slice(0, 420),
-      outcome?.slice(0, 320),
-      ...toolOutcomes,
+      outcome && `助手[${n}] ${outcome.slice(0, 320)}`,
+      ...toolOutcomes.map((text) => `工具[${n}] ${text}`),
     ]
       .filter(Boolean)
-      .join(" → ");
+      .join("\n");
   });
-  const source = [previous?.summary.slice(-1700), ...excerpts]
-    .filter(Boolean)
-    .join("\n")
-    .slice(-6500);
-  const summary =
-    (await summarize?.(source).catch(() => undefined))?.trim().slice(0, 4500) ||
-    source.slice(-4500);
+  const source = [
+    prior && `上次摘要\n${prior}`,
+    bounded(userNotes.join("\n"), 2200),
+    bounded(outcomes.filter(Boolean).join("\n"), 2700),
+  ].filter(Boolean).join("\n\n");
+  let summary = (await summarize?.(source).catch(() => undefined))?.trim().slice(0, 4500);
+  if (!summary) {
+    const excerpts = userNotes.map((note, i) =>
+      [note, outcomes[i].slice(0, 320)].filter(Boolean).join("\n"),
+    );
+    summary = [prior, bounded(excerpts.join("\n"), 2900)].filter(Boolean).join("\n\n");
+  }
   return {
     messages: turns.slice(cut).flat(),
     compaction: {
@@ -603,7 +681,7 @@ export function manualEditPrefix(
   edits: ManualEdit[],
   limits: ModelLimits,
 ): ManualEdit[] {
-  // Both the editor snapshot and the dedicated manual-edits block carry the prefix.
+  // Keep the pending edits within their share of the input budget.
   const budget = Math.max(
     640,
     Math.min(

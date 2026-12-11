@@ -17,6 +17,7 @@ const activeToolNames = profile === 'v2' ? V2_TOOL_NAMES : ALL_TOOL_NAMES;
 const service = new MusicService({
   binary,
   workspace,
+  explicitCopyTargets: process.argv.includes('--explicit-copy-targets'),
   backend: (process.env.HME_AUDIO_BACKEND as any) ?? 'dummy',
 });
 const server = new McpServer({ name: 'music-integration', version: '0.2.0' });

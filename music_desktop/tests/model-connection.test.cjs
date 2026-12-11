@@ -277,3 +277,26 @@ test("provider context window and output overrides persist, validate and clear i
   await models.saveProvider({ id: "limits", contextWindow: null });
   assert.equal((await models.current()).config.contextWindow, undefined);
 });
+
+test("composer effort options agree with the installed adapter catalog and preserve an unknown gateway's default", async () => {
+  const {availableEfforts} = require("../dist/composer-options.js");
+  const {getSupportedThinkingLevels}=await import("@earendil-works/pi-ai/models");
+  for(const [provider,protocol] of [["openai","openai-responses"],["anthropic","anthropic-messages"],["google","google-generative-ai"]]){
+    const api=await import("@earendil-works/pi-ai/providers/"+provider);
+    for(const m of api[provider+"Provider"]().getModels()){
+      assert.deepEqual(availableEfforts(protocol,m.id),["auto",...(m.reasoning ? getSupportedThinkingLevels(m).filter(e=>e!=="off"):[])],m.id);
+    }
+  }
+  assert.deepEqual(availableEfforts("openai-completions","studio-local"),["auto"]);
+});
+
+test("provider notes survive editing and never enter the outbound model configuration", async t=>{
+  const {models,load}=await fixture(t);
+  await models.saveProvider({id:"work",name:"Work",baseUrl:"https://example.invalid/v1",modelId:"demo",notes:"  工作账号  ",apiKey:"fixture-key"});
+  const reopened=load();assert.equal((await reopened.listState()).providers[0].notes,"工作账号");
+  assert.equal((await reopened.current()).config.notes,undefined);
+  await reopened.saveProvider({id:"work",notes:""});
+  assert.equal((await reopened.listState()).providers[0].notes,undefined);
+  assert.equal((await reopened.current()).config.apiKey,"fixture-key");
+  await assert.rejects(reopened.saveProvider({id:"work",notes:"a".repeat(241)}),/备注/);
+});

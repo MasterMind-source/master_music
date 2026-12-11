@@ -12,7 +12,7 @@ export interface Timeline {
 }
 export interface Note { pitch:number; start:number; length:number; velocity:number; channel?:number; [key:string]:unknown }
 export interface ControlChange { controller:number; beat:number; value:number; channel?:number }
-export interface TrackSummary { track_id:string; name?:string; kind:string; role?:string; is_drums?:boolean; channel?:number; note_count?:number; cc_count?:number; notes?:Note[]; cc?:ControlChange[]; beat_range?:{start:number;end:number}; sound_binding?:{sound_id:string;preset_id?:string;midi_channel?:number;availability?:string}; mix?:{volume_db:number;pan:number;mute:boolean;solo:boolean}; }
+export interface TrackSummary { track_id:string; name?:string; kind:string; role?:string; is_drums?:boolean; channel?:number; note_count?:number; cc_count?:number; clip_count?:number; sample_range?:{start:number;end:number}|null; notes?:Note[]; cc?:ControlChange[]; beat_range?:{start:number;end:number}; sound_binding?:{sound_id:string;preset_id?:string;midi_channel?:number;availability?:string}; mix?:{volume_db:number;pan:number;mute:boolean;solo:boolean}; }
 export interface SessionSummary { session_id:string; revision:number; dirty:boolean; timeline:Timeline; tracks:TrackSummary[]; artifacts?:Array<{artifact:string;sha256?:string}>; }
 export interface OperationRecord { request_id:string; revision:number; response:Envelope; }
 export function assertFinite(value:unknown, name:string): asserts value is number { if(typeof value!=='number'||!Number.isFinite(value)) throw new IntegrationError('invalid_input',`${name}_not_finite`,false,'correct_the_request_fields_and_retry'); }

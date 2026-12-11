@@ -373,3 +373,46 @@ fn all_public_effect_boundaries_match_the_protocol() {
         }
     }
 }
+
+#[test]
+fn exported_tracks_have_independent_channels_for_notes_controllers_and_programs() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = Client::new(d.path());
+    c.create();
+    let mut tracks = vec![];
+    for i in 0..17 {
+        let kit = i == 16;
+        let preset = if kit {
+            "gm.drums_standard"
+        } else if i == 1 {
+            "gm.flute"
+        } else {
+            "gm.piano"
+        };
+        tracks.push(json!({"track_id":format!("t{i}"), "sound":{"sound_id":"sf2.fluidr3_gm","preset_id":preset},
+            "notes":[note(60,0.,1.)],"cc":[cc(11,0.,90)],
+            "automation":[{"parameter":"cc","channel":if kit {9} else {0},"controller":1,"points":[{"beat":0.,"value":8.}]}]}));
+    }
+    c.ok(json!({"op":"project_apply","project":{"tracks":tracks}}));
+    c.ok(json!({"op":"export_midi","path":"tracks.mid"}));
+    let bytes = fs::read(d.path().join("tracks.mid")).unwrap();
+    let smf = Smf::parse(&bytes).unwrap();
+    let mut assigned = std::collections::HashSet::new();
+    for (i, track) in smf.tracks.iter().skip(1).enumerate() {
+        let mut port = 0;
+        let mut channels = std::collections::BTreeSet::new();
+        for e in track {
+            match e.kind {
+                TrackEventKind::Meta(MetaMessage::MidiPort(p)) => port = p.as_int(),
+                TrackEventKind::Midi { channel, .. } => {
+                    channels.insert(channel.as_int());
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(channels.len(), 1);
+        let channel = *channels.first().unwrap();
+        assert_eq!(channel == 9, i == 16);
+        assert!(assigned.insert((port, channel)));
+    }
+}

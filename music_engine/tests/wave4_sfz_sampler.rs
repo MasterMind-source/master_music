@@ -632,7 +632,11 @@ fn mixed_pack_renders_and_round_trips_with_optional_sfz_midi_mapping() {
     assert!(events(1)
         .iter()
         .any(|(_, m)| matches!(m, MidiMessage::ProgramChange { .. })));
-    for (track, expected_channel) in [(2, 9), (3, 0)] {
+    // The keys and lead share a source channel but need independent MIDI state.
+    let keys_channel = events(3)[0].0;
+    assert_ne!(keys_channel, events(1)[0].0);
+    assert_ne!(keys_channel, 9);
+    for (track, expected_channel) in [(2, 9), (3, keys_channel)] {
         let events = events(track);
         assert!(events.iter().all(|(channel, m)| *channel == expected_channel
             && !matches!(m, MidiMessage::ProgramChange { .. })
@@ -666,7 +670,7 @@ fn mixed_pack_renders_and_round_trips_with_optional_sfz_midi_mapping() {
         .iter()
         .any(|e| matches!(e.kind, TrackEventKind::Midi {
         channel, message: MidiMessage::ProgramChange { program }
-    } if channel.as_int() == 0 && program.as_int() == 5)));
+    } if channel.as_int() == keys_channel && program.as_int() == 5)));
     for (controller, value) in [(0, 1), (32, 2)] {
         assert!(midi.tracks[3]
             .iter()

@@ -275,6 +275,28 @@ test("tool compaction preserves diagnostics and the UTF-8 ceiling, with Chinese-
   assert.equal(contextUsage(6800, limits, null, 6400).percent, 80);
 });
 
+test("oversized legacy inspect results shrink on the wire without changing saved history or errors", async () => {
+  const { sanitizeMessagesForRequest, TOOL_PAYLOAD_BYTES } = await contextManager();
+  const body = { revision: 71, tracks: [{ track_id: "lead", name: "副歌", notes: Array.from(
+    { length: 1500 }, (_, start) => ({ start, pitch: 64, velocity: 90 }),
+  ) }] };
+  const old = { ...tool("legacy", body), details: body };
+  const err = { ...old, isError: true };
+  const small = tool("recent", { revision: 72 });
+  const messages = [user("检查副歌"), assistant(call("legacy")), old, err, small];
+  const [,, projected, diagnostic, recent] = sanitizeMessagesForRequest(messages, "test", "openai-chat", {});
+  assert.ok(Buffer.byteLength(wireText(old)) > TOOL_PAYLOAD_BYTES);
+  assert.ok(Buffer.byteLength(wireText(projected)) <= TOOL_PAYLOAD_BYTES);
+  const result = JSON.parse(wireText(projected));
+  assert.equal(result.revision, 71);
+  assert.equal(result.tracks[0].track_id, "lead");
+  assert.equal(projected.toolCallId, "legacy");
+  assert.equal(projected.details, undefined);
+  assert.equal(old.details, body);
+  assert.deepEqual(diagnostic, err);
+  assert.deepEqual(recent, small);
+});
+
 test("folding and summaries retain complete recent tool turns plus locks, intents and errors", async () => {
   const { compactHistory, foldOlderTurns, repairHistory, splitTurns } =
     await contextManager();
@@ -320,6 +342,86 @@ test("folding and summaries retain complete recent tool turns plus locks, intent
     async () => "模型摘要",
   );
   assert.equal(assisted.compaction.summary, "模型摘要");
+});
+
+test("repeated compaction reserves space for the opening brief, prior decisions and newer corrections", async () => {
+  const { compactHistory } = await contextManager();
+  const brief = "副歌要开阔，但不要给主唱叠八度。";
+  const correction = "我改主意了，最后一句可以叠八度，其余保持单声部。";
+  const suggestion = "建议试一下双轨。";
+  const dialogue = (notes) => notes.flatMap((note) => [user(note), assistant(block(suggestion))]);
+  const filler = Array.from({ length: 16 }, (_, i) => "检查混音 " + i + long);
+  const recent = ["试听", "检查节奏", "继续"];
+  const first = await compactHistory(dialogue([brief, ...filler, ...recent]), null, anchors);
+  assert.ok(first.compaction.summary.includes(brief));
+  assert.ok(first.compaction.summary.length <= 4500);
+  const next = [...first.messages, ...dialogue([...filler, correction, ...recent])];
+  let source;
+  const local = await compactHistory(next, first.compaction, anchors, 3, async (text) => {
+    source = text;
+    throw Error("offline");
+  });
+  for (const evidence of [source, local.compaction.summary]) {
+    assert.ok(evidence.indexOf(brief) >= 0 && evidence.indexOf(correction) > evidence.indexOf(brief));
+    assert.match(evidence, /助手\[\d+\] 建议试一下双轨/);
+  }
+  assert.ok(source.length <= 6500);
+  assert.ok(local.compaction.summary.length <= 4500);
+  const third = await compactHistory([...local.messages, ...dialogue(recent)], local.compaction, anchors);
+  assert.ok(third.compaction.summary.includes(brief));
+  assert.ok(third.compaction.summary.includes(correction));
+  const updated = "已确认的创作决定：" + correction;
+  const assisted = await compactHistory(next, first.compaction, anchors, 3, async () => updated);
+  assert.equal(assisted.compaction.summary, updated);
+  assert.deepEqual(assisted.messages, dialogue(recent));
+});
+
+test("unlocking after compaction sends only live constraints, including after restart", async (t) => {
+  let session;
+  const root = await temp(t, () => session?.close());
+  await save(root, "desktop-chat.json", historyTurns(5));
+  const { openTask } = await runtime();
+  session = await openTask(root, resources, process.execPath);
+  const { addedTrack: track } = await session.add("副歌主唱", "gm.piano");
+  const lock = await session.lockScope({ target: track, start_bar: 0, end_bar: 4, reason: "已确认" });
+  await session.command("/compact");
+  const saved = (await load(root)).compaction;
+  assert.deepEqual(saved.lockedScopes, [lock]);
+  assert.equal(await session.unlockScope(lock.scope_id), true);
+  await session.close();
+  session = await openTask(root, resources, process.execPath);
+  const model = await modelServer(t, (res) => answer(res, "收到"));
+  await session.chat("修改已解锁的副歌", model.config, () => {});
+  const context = model.requests[0].request.messages.map(wireText).find(s => s.startsWith("当前工程状态"));
+  const live = JSON.parse(context.match(/<music_invariants>\n(.*)\n<\/music_invariants>/)[1]);
+  assert.deepEqual(live.lockedScopes, []);
+  assert.doesNotMatch(live.anchor, /LOCKED_DO_NOT_MODIFY/);
+  const historical = JSON.parse(context.match(/<compaction_summary>\n(.*)\n<\/compaction_summary>/)[1]);
+  assert.deepEqual(historical, {
+    summary: saved.summary, recentIntents: saved.recentIntents, recentErrors: saved.recentErrors,
+  });
+});
+
+test("old tool results that fold below budget skip model summarization and retain the dialogue", async (t) => {
+  let session;
+  const root = await temp(t, () => session?.close());
+  const messages = historyTurns(13);
+  for (let i = 0; i < 10; i++)
+    messages[i * 4 + 2] = tool("older-" + i, { status: "succeeded", details: long.repeat(7) });
+  const limits = { contextWindow: 34000, maxTokens: 2000 };
+  const { estimateTokens } = await contextManager();
+  assert.ok(estimateTokens(messages) > 0.82 * (limits.contextWindow - limits.maxTokens));
+  await save(root, "desktop-chat.json", messages);
+  session = await (await runtime()).openTask(root, resources, process.execPath);
+  const model = await modelServer(t, (res) => answer(res, "继续"));
+  await session.chat("继续", { ...model.config, ...limits }, () => {});
+  assert.equal(model.requests.length, 1);
+  assert.ok(model.requests[0].request.tools.length);
+  const history = await load(root);
+  assert.equal(history.compaction, null);
+  assert.ok(history.lastUsage.percent < 82);
+  assert.equal(history.messages.filter(m => m.role === "user").length, 14);
+  assert.ok(wireText(history.messages[2]).length < wireText(messages[2]).length);
 });
 
 test("single-request retries roll back partial text and never rerun a completed write", async (t) => {
@@ -381,6 +483,7 @@ test("single-request retries roll back partial text and never rerun a completed 
     (await session.summary()).tracks.map((track) => track.name),
     ["单次写入"],
   );
+  const finalRevision = (await session.summary()).revision;
   for (const entry of model.requests.slice(1)) {
     assert.equal(
       entry.request.messages.filter(
@@ -388,7 +491,12 @@ test("single-request retries roll back partial text and never rerun a completed 
       ).length,
       1,
     );
-    assert.match(JSON.stringify(entry.request.messages), /<music_invariants>/);
+    const context = entry.request.messages.map(wireText).find(text => text.startsWith("当前工程状态"));
+    const snapshot = JSON.parse(context.split("\n")[1]);
+    assert.ok(snapshot.revision < finalRevision);
+    assert.ok(context.includes(`本轮开始时的工程快照，版本 ${snapshot.revision}`));
+    assert.ok(context.includes(`后续工具已确认版本 ${finalRevision}`));
+    assert.match(context, /<music_invariants>/);
   }
   const history = await load(root);
   assert.equal(history.lastCommittedTurnId, turnId);
@@ -407,6 +515,103 @@ test("single-request retries roll back partial text and never rerun a completed 
   assert.equal(history.lastUsage.measuredTokens, 180);
   assert.ok(!JSON.stringify(history.messages).includes("陈旧输出"));
   assert.ok(!JSON.stringify(history.messages).includes("<music_invariants>"));
+});
+
+test("turn snapshots carry only the submitted selection and do not widen a deleted clip to its track", async (t) => {
+  let session;
+  const root = await temp(t, () => session?.close());
+  session = await (await runtime()).openTask(root, resources, process.execPath);
+  const first = await session.add("电贝斯", "gm.electric_bass_finger");
+  const second = await session.add("合成贝斯", "gm.synth_bass");
+  const track_id = second.addedTrack;
+  const edit = await session.edit(track_id, "apply", [{ op: "clip_create", start: 0, length: 4 }], second.revision);
+  const clip_id = edit.steps[0].clip_id;
+  const model = await modelServer(t, res => answer(res, "收到"));
+  const submit = async (selection) => {
+    await session.chat("检查当前选区", model.config, () => {}, undefined, undefined, { selection });
+    const contexts = model.requests.at(-1).request.messages.map(wireText).filter(s => s.startsWith("当前工程状态"));
+    assert.equal(contexts.length, 1);
+    return JSON.parse(contexts[0].split("\n")[1]);
+  };
+  const pick = { track_id, clip_id, revision: edit.revision };
+  assert.deepEqual((await submit(pick)).selection, { track_id, clip_id });
+  await session.gain(first.addedTrack, -5, (await session.summary()).revision);
+  assert.deepEqual((await submit(pick)).selection, { track_id, clip_id });
+  assert.equal((await submit(undefined)).selection, undefined);
+  await session.edit(track_id, "apply", [{ op: "clip_delete", clip_id }], (await session.summary()).revision);
+  const stale = await submit(pick);
+  assert.equal(stale.selection, undefined);
+  assert.equal(stale.selection_unavailable, true);
+  const requests = model.requests.length;
+  await assert.rejects(submit({ ...pick, verify: true }), /原选区已不存在/);
+  assert.equal(model.requests.length, requests);
+});
+
+test("follow-up after reopening distinguishes the historical clip selection from the current selection", async t => {
+  let session;
+  const root = await temp(t, () => session?.close());
+  const { openTask } = await runtime();
+  session = await openTask(root, resources, process.execPath);
+  const { addedTrack: track_id, revision } = await session.add("旋律", "gm.piano");
+  const edit = await session.edit(track_id, "apply", [{ op: "clip_create", start: 0, length: 2 }], revision);
+  const clip_id = edit.steps[0].clip_id;
+  const model = await modelServer(t, res => answer(res, "可以"));
+  await session.chat("这段适合加混响吗", model.config, () => {}, undefined, undefined,
+    { selection: { track_id, clip_id, revision: edit.revision } });
+  await session.close();
+  session = await openTask(root, resources, process.execPath);
+  for (const selection of [undefined, { track_id, revision: (await session.summary()).revision }]) {
+    await session.chat("调整刚才那段", model.config, () => {}, undefined, undefined, { selection });
+    const messages = model.requests.at(-1).request.messages.map(wireText);
+    const historical = messages.find(text => text.startsWith("这段适合加混响吗"));
+    assert.ok(historical.includes(JSON.stringify({ track_id, clip_id })));
+    const context = messages.find(text => text.startsWith("当前工程状态"));
+    assert.deepEqual(JSON.parse(context.split("\n")[1]).selection, selection && { track_id });
+  }
+});
+
+test("overflow from a current tool result shrinks the request without repeating the tool or changing saved evidence", async t => {
+  let chat;
+  const root = await temp(t, () => chat?.close());
+  const { createDesktopChat } = await import("../src/chat-service.ts");
+  let calls = 0;
+  chat = await createDesktopChat(root, resources, process.execPath, async () => {
+    calls++;
+    return { status: "succeeded", revision: 6, tracks: Array.from({ length: 22 }, (_, i) =>
+      ({ track_id: "track-" + i, name: "长轨道名".repeat(25) })) };
+  }, async () => ({ revision: 6 }), async () => anchors);
+  let limit;
+  const model = await modelServer(t, (res, body, n) => {
+    const bytes = Buffer.byteLength(JSON.stringify(body));
+    if (n === 1) {
+      limit = bytes + 1500;
+      invokeTool(res, "big-inspect", "music_inspect", { view: "summary" });
+    } else if (bytes > limit) fault(res, 400, { message: "context_length_exceeded" });
+    else answer(res, "已读取");
+  });
+  assert.equal(await chat.prompt("检查工程", model.config, () => {}), "已读取");
+  assert.equal(calls, 1);
+  assert.equal(model.requests.length, 3);
+  const result = i => {
+    const messages = model.requests[i].request.messages;
+    assert.equal(messages.filter(m => m.tool_calls?.some(c => c.id === "big-inspect")).length, 1);
+    return JSON.parse(wireText(messages.find(m => m.tool_call_id === "big-inspect")));
+  };
+  const full = result(1), short = result(2);
+  assert.equal(short.payload_truncated, true);
+  assert.equal(short.revision, full.revision);
+  assert.equal(short.status, "succeeded");
+  assert.deepEqual(JSON.parse(wireText((await load(root)).messages.find(m => m.toolCallId === "big-inspect"))), full);
+});
+
+test("irreducible context overflow fails once with recovery guidance", async t => {
+  let task;
+  const root = await temp(t, () => task?.close());
+  task = await (await runtime()).openTask(root, resources, process.execPath);
+  const model = await modelServer(t, res => fault(res, 400, { message: "context_length_exceeded" }));
+  await assert.rejects(task.chat("只用这轮对话", model.config, () => {}),
+    { code: "context_length_exceeded", message: /缩小查询.*上下文更长的模型/ });
+  assert.equal(model.requests.length, 1);
 });
 
 test("context overflow compacts earlier turns and resends the same current tool pair", async (t) => {
@@ -448,12 +653,141 @@ test("context overflow compacts earlier turns and resends the same current tool 
     1,
   );
   assert.match(JSON.stringify(retry), /<compaction_summary>/);
-  assert.match(JSON.stringify(retry), /<project_snapshot>/);
+  assert.equal(retry.map(wireText).filter(text => text.startsWith("当前工程状态")).length, 1);
   const history = await load(root);
   assert.equal(history.messages.filter((msg) => msg.role === "user").length, 3);
   assert.equal(history.compaction.count, 1);
   assert.match(history.compaction.anchor, /key=/);
   assert.equal(session.getSyncState().contextUsage.compactedCount, 1);
+});
+
+test("manual retry reuses the matching failed turn's evidence without marking later requests as retries", async (t) => {
+  let session;
+  const root = await temp(t, () => session?.close());
+  session = await (await runtime()).openTask(root, resources, process.execPath);
+  const model = await modelServer(t, (res, request, n) => {
+    if (n === 1) invokeTool(res, "checked", "music_inspect", { view: "summary" });
+    else if (n === 2) fault(res, 400, { message: "fixture failure" });
+    else answer(res, "已核对");
+  });
+  const ask = text => session.chat(text, model.config, () => {});
+  await assert.rejects(ask("检查速度"));
+  // A different request after the failure must not inherit the retry instruction.
+  const saved = await load(root);
+  await ask("检查节拍");
+  assert.doesNotMatch(model.requests.at(-1).request.messages.map(wireText).join("\n"), /上次相同请求未完成/);
+  await session.close();
+  await save(root, "desktop-chat.json", saved);
+  session = await (await runtime()).openTask(root, resources, process.execPath);
+  await ask("检查速度");
+  const retried = model.requests.at(-1).request.messages;
+  assert.match(retried.map(wireText).join("\n"), /上次相同请求未完成/);
+  assert.equal(retried.filter(m => m.tool_call_id === "checked").length, 1);
+  assert.equal(wireText(retried.at(-1)), "检查速度");
+  await ask("检查速度");
+  assert.doesNotMatch(model.requests.at(-1).request.messages.map(wireText).join("\n"), /上次相同请求未完成/);
+});
+
+test("a mixer request uses smaller declarations and can discover the complete tools in the same turn", async t => {
+  let task;
+  const root = await temp(t, () => task?.close());
+  task = await (await runtime()).openTask(root, resources, process.execPath);
+  const model = await modelServer(t, (res, _body, n) => {
+    if (n === 1) return invokeTool(res, "discover-more", "music_inspect", { view: "discover" });
+    answer(res, "已检查");
+  });
+  await task.chat("查看各轨的声像", model.config, () => {});
+  const [first, expanded] = model.requests.map(entry => entry.request);
+  assert.deepEqual(first.tools.map(t => t.function.name).sort(), ["music_inspect", "music_mix", "music_program", "music_project"]);
+  assert.equal(expanded.tools.length, 11);
+  assert.ok(Buffer.byteLength(JSON.stringify(first.tools)) < Buffer.byteLength(JSON.stringify(expanded.tools)) / 4);
+  assert.ok(expanded.messages.some(m => m.tool_call_id === "discover-more"));
+  await task.chat("调整音量并导出分轨", model.config, () => {});
+  assert.equal(model.requests.at(-1).request.tools.length, 11);
+});
+
+test("simple SOL operations request lower effort and retry without the hint if a gateway rejects it", async t => {
+  let task;
+  const root = await temp(t, () => task?.close());
+  task = await (await runtime()).openTask(root, resources, process.execPath);
+  const model = await modelServer(t, (res, _request, n) => {
+    if (n === 1) return fault(res, 400, { message: "Unsupported parameter: reasoning_effort" });
+    if (n === 2) return invokeTool(res, "after-fallback", "music_inspect", { view: "summary" });
+    answer(res, "已检查");
+  });
+  const config = { ...model.config, modelId: "gpt-6.2-sol" };
+  await task.chat("查看各轨的声像", config, () => {});
+  assert.deepEqual(model.requests.map(r => r.request.reasoning_effort), ["low", undefined, undefined]);
+  assert.deepEqual(model.requests[0].request.messages, model.requests[1].request.messages);
+  for (const [text, style] of [["调整音量并导出分轨"], ["恢复检查点"], ["解释音量", "detailed"]]) {
+    await task.chat(text, config, () => {}, undefined, style);
+    assert.equal(model.requests.at(-1).request.reasoning_effort, undefined);
+  }
+});
+
+test("retry after a first-response timeout folds older tool data on the wire while preserving recent evidence", async t => {
+  let task;
+  const root = await temp(t, () => task?.close());
+  const messages = historyTurns(5, true);
+  const prompt = "报告工程速度";
+  messages.push(user(prompt), assistant(call("verified-tempo")), tool("verified-tempo", { revision: 1, bpm: 97 }));
+  await save(root, "desktop-chat.json", { ...(await contextManager()).emptyHistory(), messages,
+    lastTurnOutcome: { status: "failed", text: "", failure: { code: "model_ttfb_timeout", retryable: true, message: "timeout" } } });
+  task = await (await runtime()).openTask(root, resources, process.execPath);
+  const model = await modelServer(t, (res, _body, n) => n === 1
+    ? invokeTool(res, "remaining-query", "music_project", { action: "checkpoint_list" })
+    : answer(res, "收到"));
+  await task.chat(prompt, { ...model.config, modelId: "gpt-6.2-sol" }, () => {});
+  assert.deepEqual(model.requests.map(r => r.request.reasoning_effort), [undefined, "low"]);
+  const wire = model.requests[0].request.messages;
+  assert.ok(wireText(wire.find(m => m.tool_call_id === "older-0")).length < 230);
+  assert.deepEqual(JSON.parse(wireText(wire.find(m => m.tool_call_id === "verified-tempo"))), { revision: 1, bpm: 97 });
+  assert.equal(wireText(wire.find(m => m.tool_call_id === "older-4")), wireText(messages.find(m => m.toolCallId === "older-4")));
+  assert.deepEqual((await load(root)).messages.slice(0, messages.length), messages);
+});
+
+test("live model finishes a retried read request with oversized synthetic history", {
+  skip: process.env.MUSIC_LIVE_RETRY !== "1",
+}, async (t) => {
+  let session;
+  const root = await temp(t, () => session?.close());
+  const { openTask } = await runtime();
+  session = await openTask(root, resources, process.execPath);
+  const before = await session.summary();
+  await session.close();
+  const { emptyHistory } = await contextManager();
+  const { modelConnection } = require("../dist/model-connection.js");
+  const { config } = await modelConnection(require("node:os").homedir(), process.env.MUSIC_TEST_MODEL_PROFILE || root).current();
+  const prompt = "请报告工程速度，并用 music_project 的 checkpoint_list 查询检查点数量。只读，不修改工程。";
+  const history = historyTurns(4);
+  history[2] = tool("older-0", { revision: 1, tracks: [{ track_id: "fixture", notes: Array.from(
+    { length: 2100 }, (_, start) => ({ start, pitch: 61, velocity: 70 }),
+  ) }] });
+  history.push(user(prompt), assistant(call("known-tempo")), tool("known-tempo", {
+    status: "succeeded", revision: before.revision, timeline: { bpm: before.timeline.bpm },
+  }));
+  await save(root, "desktop-chat.json", {
+    ...emptyHistory(), messages: history, lastTurnOutcome: { status: "failed", text: "",
+      failure: { code: "model_ttfb_timeout", message: "fixture timeout", retryable: true } },
+  });
+  session = await openTask(root, resources, process.execPath);
+  const resumedState = await session.summary(); // Reopening creates a new engine session.
+  const start = Date.now();
+  const reply = await session.chat(prompt, config, () => {}, undefined, undefined, { signal: AbortSignal.timeout(240000) });
+  const saved = await load(root);
+  const current = saved.messages.slice(saved.messages.findLastIndex(m => m.role === "user") + 1);
+  const calls = current.flatMap(m => m.role === "assistant" ? m.content.filter(c => c.type === "toolCall") : []);
+  const list = calls.find(c => c.name === "music_project" && c.arguments.action === "checkpoint_list");
+  assert.ok(list);
+  const result = current.find(m => m.role === "toolResult" && m.toolCallId === list.id && !m.isError);
+  assert.ok(result);
+  const { isReadOnlyMusicTool } = await import("../../music_agent_core/packages/pi-core/src/tool-read-policy.ts");
+  assert.ok(calls.every(c => isReadOnlyMusicTool(c.name, c.arguments)));
+  assert.equal(saved.lastTurnOutcome.status, "completed");
+  assert.equal(typeof reply, "string");
+  assert.ok(reply.includes(String(resumedState.timeline.bpm)));
+  assert.equal((await session.summary()).revision, resumedState.revision);
+  t.diagnostic(`${config.modelId}, ${((Date.now() - start) / 1000).toFixed(1)}s, ${calls.map(c => c.name + "." + (c.arguments.action ?? c.arguments.view)).join(", ")}`);
 });
 
 test("measured usage triggers automatic compaction and summary errors fall back locally", async (t) => {
@@ -486,6 +820,11 @@ test("measured usage triggers automatic compaction and summary errors fall back 
   );
   assert.equal(model.requests.length, 3);
   assert.ok(!model.requests[1].request.tools?.length);
+  const summaryPrompt = model.requests[1].request.messages.map(wireText).join("\n");
+  for (const section of ["用户偏好与禁忌", "已确认的创作决定及原因", "待试听或待确认事项"])
+    assert.ok(summaryPrompt.includes(section));
+  assert.match(summaryPrompt, /用户改口时替换旧决定/);
+  assert.match(summaryPrompt, /区分用户确认与助手建议/);
   assert.equal(
     model.requests[2].request.messages.filter(
       (message) => message.tool_call_id === "for-budget",
@@ -530,6 +869,9 @@ test("offline compact keeps manual edits, while committed watermark reconciliati
   const snapshot = model.requests[0].request.messages.find((msg) =>
     wireText(msg).startsWith("当前工程状态"),
   );
+  assert.doesNotMatch(wireText(snapshot), /<project_snapshot>|<manual_edits>/);
+  assert.equal(wireText(snapshot).split(JSON.stringify(pending.edits)).length - 1, 1);
+  assert.equal(wireText(snapshot).split('"tracks":').length - 1, 1);
   assert.deepEqual(
     JSON.parse(wireText(snapshot).split("\n")[1]).manualEdits,
     pending.edits,
@@ -1029,12 +1371,533 @@ test("the bundled stream preserves iteration and result across sync throws and s
       wrapped.terminal().failure.code,
       partial ? "model_idle_timeout" : "model_ttfb_timeout",
     );
-    assert.equal(signals.length, 3);
+    assert.equal(signals.length, partial ? 3 : 2);
+    assert.match(wrapped.terminal().failure.message, partial ? /模型输出中断/ : /尝试了 2 次/);
     assert.ok(signals.every((signal) => signal.aborted));
+  };
+  const verifySlowFirstOutput = async () => {
+    const requests = [];
+    const history = historyTurns(5, true);
+    const chain = [assistant(call("current")), tool("current", { revision: 7 })];
+    const wrapped = createRequestStream((_, request) => {
+      requests.push(request.messages);
+      return {
+        async *[Symbol.asyncIterator]() {
+          yield { type: "start", partial: finished };
+          // Both attempts take longer than the initial deadline.
+          await new Promise(resolve => setTimeout(resolve, 150));
+          yield { type: "done", message: finished, reason: "stop" };
+        },
+        async result() { return finished; },
+      };
+    }, { ...message, history: { ...message.history, messages: history } }, limits, { firstByteMs: 100, idleMs: 30 });
+    const stream = wrapped.streamFn(model, { messages: [...context.messages, ...chain] }, {});
+    const events = [];
+    for await (const event of stream) events.push(event.type);
+    assert.deepEqual(events, ["start", "done"]);
+    assert.equal(requests.length, 2);
+    assert.ok(JSON.stringify(requests[1]).length < JSON.stringify(requests[0]).length);
+    assert.deepEqual(requests[1].slice(-2), chain);
+    assert.deepEqual(wrapped.terminal().history, history);
+    assert.equal(wrapped.terminal().failure, undefined);
   };
   await Promise.all([
     verifySuccess(),
     verifyDeadline(false),
     verifyDeadline(true),
+    verifySlowFirstOutput(),
   ]);
+});
+
+test("a failed history commit after a track write survives restart and retries only the save", async t => {
+  let task;
+  const root = await temp(t, () => task?.close());
+  const { openTask } = await runtime();
+  task = await openTask(root, resources, process.execPath);
+  const file = path.join(root, "desktop-chat.json");
+  await mkdir(file);
+  const model = await modelServer(t, (res, _, n) => n === 1
+    ? invokeTool(res, "one", "music_arrange", { action: "create_track", kind: "midi", name: "仅一次" })
+    : answer(res, "创建完成"));
+  const turnId = randomUUID();
+  const submit = () => task.chat("创建一轨", model.config, () => {}, undefined, undefined, { turnId });
+  await assert.rejects(submit(), { code: "history_save_pending" });
+  assert.equal(task.getSyncState().pendingSaveTurnId, turnId);
+  assert.deepEqual((await task.summary()).tracks.map(t => t.name), ["仅一次"]);
+  await assert.rejects(submit());
+  await task.close();
+  task = await openTask(root, resources, process.execPath);
+  assert.equal(task.getSyncState().pendingSaveTurnId, turnId);
+  await rm(file, { recursive: true });
+  const recovered = await task.retryChatSave(turnId);
+  assert.equal(recovered.status, "completed");
+  assert.equal(recovered.text, "创建完成");
+  assert.deepEqual(recovered.activity.tools.map(e => [e.name, e.phase]), [["music_arrange", "done"]]);
+  assert.equal(await submit(), "创建完成");
+  assert.equal(model.requests.length, 2);
+  assert.deepEqual((await task.summary()).tracks.map(t => t.name), ["仅一次"]);
+  assert.equal((await load(root)).lastCommittedTurnId, turnId);
+  await assert.rejects(load(root, "desktop-chat-pending.json"), { code: "ENOENT" });
+});
+
+test("an interrupted write marker requires checking the project before continuing", async t => {
+  let task;
+  const root = await temp(t, () => task?.close());
+  const turnId = randomUUID();
+  await save(root, "desktop-chat-pending.json", { turnId, text: "未确认的编辑" });
+  task = await (await runtime()).openTask(root, resources, process.execPath);
+  assert.equal(task.getSyncState().lastTurnOutcome.failure.resume, true);
+  await assert.rejects(task.chat("未确认的编辑", {}, () => {}, undefined, undefined, { turnId }), { code: "write_interrupted" });
+  assert.equal((await task.summary()).tracks.length, 0);
+  const model = await modelServer(t, (res, _, n) => {
+    if (n === 1) return answer(res, "稍后核对");
+    if (n === 2 || n === 4) return invokeTool(res, "write-" + n, "music_arrange",
+      { action: "create_track", name: "恢复轨", kind: "midi" });
+    if (n === 3) return invokeTool(res, "verify", "music_inspect", { view: "summary", include_notes: false });
+    answer(res, "已核对后创建");
+  });
+  await task.chat("继续", model.config, () => {});
+  assert.match(model.requests[0].request.messages.map(wireText).join(" "), /<interrupted_write>/);
+  assert.match(model.requests[0].request.messages.map(wireText).join(" "), /上次工程写入的结果未确认/);
+  await task.close();
+  task = await (await runtime()).openTask(root, resources, process.execPath);
+  await task.chat("继续", model.config, () => {});
+  const resultFor = (i, id) => JSON.parse(wireText(model.requests[i].request.messages.find(m => m.tool_call_id === id)));
+  assert.equal(resultFor(2, "write-2").error_code, "write_interrupted");
+  assert.equal(resultFor(4, "write-4").status, "succeeded");
+  assert.doesNotMatch(model.requests[3].request.messages.map(wireText).join(" "), /<interrupted_write>/);
+  assert.equal((await load(root)).interruptedWrite, undefined);
+  assert.deepEqual((await task.summary()).tracks.map(track => track.name), ["恢复轨"]);
+});
+
+test("damaged chat history is retained and neither it nor an unreadable receipt disables manual editing", async t => {
+  let task;
+  const root = await temp(t, () => task?.close());
+  const { openTask } = await runtime();
+  task = await openTask(root, resources, process.execPath);
+  await task.addAudio("已保存的轨道");
+  await task.close();
+  await writeFile(path.join(root, "desktop-chat.json"), '{"broken');
+  task = await openTask(root, resources, process.execPath);
+  const backup = task.getSyncState().historyNotice.match(/desktop-chat\.damaged-[\w-]+\.json/)[0];
+  assert.equal(await readFile(path.join(root, backup), "utf8"), '{"broken');
+  assert.equal((await task.summary()).tracks[0].name, "已保存的轨道");
+  const model = await modelServer(t, res => answer(res, "新对话可用"));
+  assert.equal(await task.chat("还能对话吗", model.config, () => {}), "新对话可用");
+  await task.close();
+  await writeFile(path.join(root, "desktop-chat-pending.json"), "{");
+  task = await openTask(root, resources, process.execPath);
+  await assert.rejects(task.chat("再建一轨", model.config, () => {}), /已暂停对话/);
+  assert.equal((await task.addAudio("手动添加")).tracks.length, 2);
+  assert.equal(model.requests.length, 1);
+});
+
+test("a provider length limit retains partial output and never dispatches even parseable tool arguments", async t => {
+  let task;
+  const root = await temp(t, () => task?.close());
+  task = await (await runtime()).openTask(root, resources, process.execPath);
+  const model = await modelServer(t, (res, _, n) => {
+    const out = stream(res);
+    out.chunk(n === 1 ? { role: "assistant", content: "前半段" } : {
+      role: "assistant", tool_calls: [{ index: 0, id: "cut", type: "function", function: {
+        name: "music_arrange", arguments: JSON.stringify({ action: "create_track", kind: "midi", name: "不应创建" }),
+      } }],
+    });
+    out.chunk({}, "length");
+    out.finish();
+  });
+  for (const part of ["前半段", ""]) {
+    await assert.rejects(task.chat("继续编曲", model.config, () => {}), { code: "model_output_limit", resume: true });
+    const h = await load(root);
+    assert.equal(h.lastTurnOutcome.status, "failed");
+    assert.equal(h.lastTurnOutcome.text, part);
+    assert.ok(h.messages.some(m => m.role === "assistant" && wireText(m).includes("前半段")));
+  }
+  assert.equal(model.requests.length, 2);
+  assert.equal((await task.summary()).tracks.length, 0);
+});
+
+test("desktop model cannot close its bound project directly or in a batch", async t => {
+  let task;
+  const root = await temp(t, () => task?.close());
+  task = await (await runtime()).openTask(root, resources, process.execPath);
+  const model = await modelServer(t, (res, _, n) => {
+    if (n === 1) invokeTool(res, "close1", "music_project", { action: "close" });
+    else if (n === 2) invokeTool(res, "close2", "music_batch", { steps: [{ op: "music_project", action: "close" }] });
+    else answer(res, "保持打开");
+  });
+  await task.chat("检查工程", model.config, () => {});
+  for (const n of [1, 2]) assert.match(JSON.stringify(model.requests[n].request.messages.at(-1)), /desktop_task_owns_project/);
+  assert.equal((await task.addAudio("仍可编辑")).tracks.length, 1);
+});
+
+test("a summary reopens the same saved project after its own MCP process exits", { skip: process.platform !== "linux" }, async t => {
+  let task;
+  const root = await temp(t, () => task?.close());
+  task = await (await runtime()).openTask(root, resources, process.execPath);
+  const before = await task.addAudio("保留轨道");
+  for (let i = 0; i < 3; i++)
+    await task.gain(before.tracks[0].track_id, -3-i, (await task.summary()).revision);
+  const beforeExit = await task.summary();
+  const oldEdits = task.getSyncState().pendingManualEdits;
+  const children = (await readFile(`/proc/${process.pid}/task/${process.pid}/children`, "utf8")).trim().split(/\s+/).filter(Boolean);
+  const { readlink } = require("node:fs/promises");
+  const matches = [];
+  for (const pid of children) {
+    const [cwd, args] = await Promise.all([readlink(`/proc/${pid}/cwd`), readFile(`/proc/${pid}/cmdline`, "utf8")]).catch(() => []);
+    if (cwd === root && args?.includes("/mcp.mjs")) matches.push(Number(pid));
+  }
+  assert.equal(matches.length, 1);
+  process.kill(matches[0], "SIGTERM");
+  for (let attempt = 0; attempt < 100 && await readlink(`/proc/${matches[0]}/cwd`).catch(() => ""); attempt++)
+    await new Promise(resolve => setTimeout(resolve, 20));
+  const reopened = await task.summary();
+  assert.deepEqual(reopened.tracks, beforeExit.tracks);
+  assert.ok(reopened.revision < oldEdits.at(-1).revision);
+  assert.equal((await task.addAudio("恢复后")).tracks.length, 2);
+  const expected = task.getSyncState().pendingManualEdits;
+  assert.deepEqual(expected.slice(0, -1), oldEdits);
+  const model = await modelServer(t, res => answer(res, "已同步"));
+  await task.chat("刚才我改了什么", model.config, () => {});
+  const context = model.requests[0].request.messages.map(wireText).find(text => text.startsWith("当前工程状态"));
+  assert.deepEqual(JSON.parse(context.split("\n")[1]).manualEdits, expected);
+  assert.deepEqual(task.getSyncState().pendingManualEdits, []);
+});
+
+test("committed turn IDs survive intervening turns, compaction, reopen and context reset", async t => {
+  let task;
+  const root = await temp(t, () => task?.close());
+  const open = async () => (await runtime()).openTask(root, resources, process.execPath);
+  task = await open();
+  const track = (await task.add("电贝斯", "gm.electric_bass_finger")).addedTrack;
+  await task.gain(track, -6, (await task.summary()).revision);
+  const before = await task.summary();
+  const model = await modelServer(t, (res, body, n) => {
+    if (JSON.stringify(body.messages.at(-1)).includes("降 3")) return invokeTool(res, "mix-" + n, "music_mix",
+      { action: "update", track_id: track, volume_db: n === 1 ? -9 : -12 });
+    answer(res, "完成");
+  });
+  const turnId = randomUUID();
+  const replay = () => task.chat("把贝斯降 3 dB", model.config, () => {}, undefined, undefined, { turnId });
+  assert.equal(await replay(), "完成");
+  const edited = await task.summary();
+  assert.equal(edited.tracks[0].mix.volume_db, -9);
+  assert.equal(edited.revision, before.revision + 1);
+  await task.chat("有哪些轨道", model.config, () => {});
+  await task.compactChat();
+  const count = model.requests.length;
+  assert.equal(await replay(), "完成");
+  await task.close();
+  task = await open();
+  const reopened = await task.summary();
+  assert.equal(await replay(), "完成");
+  assert.deepEqual(await task.summary(), reopened);
+  assert.equal(reopened.tracks[0].mix.volume_db, -9);
+  await task.resetChat();
+  await assert.rejects(replay(), /不会重复执行/);
+  assert.equal(model.requests.length, count);
+  assert.deepEqual(await task.summary(), reopened);
+});
+
+test("steering fences a pending write, preserves earlier receipts and stays in the same turn", async t => {
+  let task, release, started;
+  const gate = new Promise(r => { release = r; });
+  const seen = new Promise(r => { started = r; });
+  const root = await temp(t, () => task?.close());
+  task = await (await runtime()).openTask(root, resources, process.execPath);
+  const track = (await task.add("保留的轨道", "gm.piano")).addedTrack;
+  const model = await modelServer(t, async (res, _, n) => {
+    if (n === 1) return invokeTool(res, "earlier", "music_mix", { action: "update", track_id: track, volume_db: -7 });
+    if (n === 2) { started(); await gate; return invokeTool(res, "obsolete", "music_mix",
+      { action: "update", track_id: track, volume_db: -20 }); }
+    answer(res, "保留音量");
+  });
+  const before = await task.summary(), turnId = randomUUID();
+  const running = task.chat("先将音量设为 -7 dB，然后继续混音", model.config, () => {}, undefined, undefined, { turnId });
+  await seen;
+  try {
+    const active = task.getSyncState();
+    assert.equal(active.activeTurnId, turnId);
+    assert.equal(active.activeActivity.stage, "已完成「保留的轨道」的修改，等待模型响应");
+    assert.deepEqual(active.activeActivity.tools.map(t => [t.callId, t.phase]), [["earlier", "done"]]);
+    await assert.rejects(task.steerChat(randomUUID(), "错误回合"));
+    await task.steerChat(turnId, "保留这条轨的音量");
+  } finally { release(); }
+  await running;
+  assert.match(JSON.stringify(model.requests[2].request.messages), /plan_superseded/);
+  assert.match(wireText(model.requests[2].request.messages.at(-1)), /保留这条轨的音量/);
+  const after = await task.summary();
+  assert.equal(after.revision, before.revision + 1);
+  assert.equal(after.tracks[0].mix.volume_db, -7);
+  const saved = await load(root);
+  assert.equal(saved.lastCommittedTurnId, turnId);
+  assert.deepEqual(saved.lastTurnOutcome.activity.corrections, ["保留这条轨的音量"]);
+  assert.equal(saved.lastTurnOutcome.status, "completed");
+});
+
+test("explicit checkpoint and gain operations need matching successful receipts", async t => {
+  let task;
+  const root = await temp(t, () => task?.close());
+  task = await (await runtime()).openTask(root, resources, process.execPath);
+  const target = (await task.add("电贝斯", "gm.piano")).addedTrack;
+  const wrong = (await task.add("合成贝斯", "gm.piano")).addedTrack;
+  await task.gain(target, -6, (await task.summary()).revision);
+  const initial = await task.summary();
+  const model = await modelServer(t, (res, body, n) => {
+    if (wireText(body.messages.at(-1)).includes("降 3")) return invokeTool(res, "wrong-"+n, "music_mix",
+      { action: "update", track_id: wrong, volume_db: -9 });
+    answer(res, "已完成指定的操作");
+  });
+  await assert.rejects(task.chat("请用 music_project 的 checkpoint_list 查询检查点数量", model.config, () => {}), { code: "missing_tool_receipt" });
+  assert.equal(model.requests.length, 1);
+  await assert.rejects(task.chat("把电贝斯降 3 dB", model.config, () => {}), { code: "missing_tool_receipt", resume: true });
+  assert.equal((await load(root)).lastTurnOutcome.text, "");
+  assert.equal((await task.summary()).tracks.find(t => t.track_id === target).mix.volume_db, -6);
+  assert.equal(model.requests.length, 3); // No automatic write replay.
+  assert.deepEqual(await task.summary(), initial); // Even the proposed write to the wrong track was fenced.
+  const before = await task.summary();
+  await task.chat("重新说明降 3 dB 的操作", model.config, () => {}, undefined, undefined, { readOnly: true });
+  assert.deepEqual(await task.summary(), before);
+});
+
+test("ambiguous gain targets offer actual tracks, preserving unique names and questions", async () => {
+  const { ambiguousTracks } = await import("../src/chat-verification.ts");
+  const tracks = [{ track_id: "a", name: "电贝斯" }, { track_id: "b", name: "合成贝斯" }];
+  assert.deepEqual(ambiguousTracks("把贝斯降一点。", tracks), tracks);
+  assert.deepEqual(ambiguousTracks("把电贝斯降 3 dB", tracks), []);
+  assert.deepEqual(ambiguousTracks("如果把贝斯降 3 dB 会怎样？", tracks), []);
+});
+
+test("a verified single gain edit closes with a durable local acknowledgement after one model request", async t => {
+  let task;
+  const root = await temp(t, () => task?.close());
+  task = await (await runtime()).openTask(root, resources, process.execPath);
+  const bass = (await task.add("电贝斯", "gm.electric_bass_finger")).addedTrack;
+  const synth = (await task.add("合成贝斯", "gm.synth_bass")).addedTrack;
+  await task.gain(bass, -6, (await task.summary()).revision);
+  await task.gain(synth, -6, (await task.summary()).revision);
+  const before = await task.summary();
+  const model = await modelServer(t, (res, body, n) => {
+    if (n === 1) return invokeTool(res, "edit", "music_mix", { action: "update", track_id: bass, volume_db: -9 });
+    answer(res, "电贝斯");
+  });
+  const delta = [], turnId = randomUUID(), options = { turnId, selection: { track_id: synth, revision: before.revision } };
+  const run = () => task.chat("把电贝斯降 3 dB。", model.config, s => delta.push(s), undefined, undefined, options);
+  const reply = await run();
+  assert.equal(delta.join(""), reply);
+  assert.match(reply, /电贝斯.*-6 dB.*-9 dB/);
+  assert.equal(model.requests.length, 1);
+  const contextOf = req => req.request.messages.map(wireText).find(text => text.startsWith("当前工程状态"));
+  const context = contextOf(model.requests[0]);
+  assert.equal(JSON.parse(context.split("\n")[1]).selection.track_id, synth);
+  assert.deepEqual(JSON.parse(context.match(/<requested_gain_edit>\n(.*?)\n<\/requested_gain_edit>/s)[1]), {
+    target_source: "explicit_name", track_id: bass, from_db: -6, requested_db: -9, expected_revision: before.revision,
+  });
+  const after = await task.summary();
+  assert.equal(after.revision, before.revision + 1);
+  assert.deepEqual(after.tracks.map(t => t.mix.volume_db), [-9, -6]);
+  const saved = await load(root);
+  assert.equal(saved.messages.at(-1).source, "engine-receipt");
+  assert.equal(saved.messages.at(-2).toolCallId, "edit");
+  await task.chat("刚才改了哪条？", model.config, () => {});
+  assert.ok(model.requests[1].request.messages.some(m => m.role === "assistant" && wireText(m).includes("-9 dB")));
+  assert.doesNotMatch(contextOf(model.requests[1]), /<requested_gain_edit>/);
+  assert.equal(await run(), reply);
+  assert.equal(model.requests.length, 2);
+  assert.equal((await task.summary()).revision, after.revision);
+});
+
+test("local confirmation needs a matching engine gain and revision, a unique target and a gain-only write", async () => {
+  const { confirmedGainReply, exactGainEdit } = await import("../src/chat-verification.ts");
+  const state = { revision: 3, track_count: 1, tracks: [{ track_id:"b", name:"电贝斯", volume_db:-6 }], selection:{ track_id:"b" } };
+  const args = { action:"update", track_id:"b", volume_db:-9 };
+  const body = { status:"succeeded", revision:4, mix:{ gain_db:-9 } };
+  const reply = (text, s=state, a=args, r=body) => confirmedGainReply(text, s, { name:"music_mix", arguments:a }, r, "concise");
+  assert.equal(exactGainEdit("把这条降 3 dB。", state).source, "selection");
+  assert.equal(exactGainEdit("把贝斯降 3 dB。", state), undefined);
+  const duplicate = { ...state, track_count:2, tracks:[...state.tracks, { ...state.tracks[0], track_id:"other" }] };
+  assert.equal(exactGainEdit("把电贝斯降 3 dB。", duplicate), undefined);
+  assert.match(reply("把这条降 3 dB。"), /电贝斯/);
+  for (const overrides of [
+    ["把这条降一点"], ["把电贝斯降 3 dB，然后导出"], ["把这条降 3 dB", { ...state, selection:undefined }],
+    ["把电贝斯降 3 dB", { ...state, track_count:2 }],
+    ["把电贝斯降 3 dB", state, { ...args, pan:0.4 }],
+    ["把电贝斯降 3 dB", state, args, { ...body, revision:3 }],
+    ["把电贝斯降 3 dB", state, args, { ...body, status:"uncertain" }],
+    ["把电贝斯降 3 dB", state, args, { ...body, mix:{ gain_db:-8 } }],
+    ["把电贝斯降 3 dB", state, args, { ...body, mix:undefined }],
+  ]) assert.equal(reply(...overrides), undefined);
+});
+
+test("a detailed response still reaches the model after a verified gain edit", async t => {
+  let task;
+  const root = await temp(t, () => task?.close());
+  task = await (await runtime()).openTask(root, resources, process.execPath);
+  const bass = (await task.add("贝斯", "gm.piano")).addedTrack;
+  await task.gain(bass,-6,(await task.summary()).revision);
+  const model = await modelServer(t, (res,_body,n) => n === 1 ?
+    invokeTool(res, "gain", "music_mix", { action:"update", track_id:bass, volume_db:-9 }) : answer(res,"详细说明"));
+  assert.equal(await task.chat("把贝斯降 3 dB", model.config, () => {}, undefined, "detailed"), "详细说明");
+  assert.equal(model.requests.length, 2);
+});
+
+test("a correction queued at the gain receipt runs before any local completion", async t => {
+  let task, steered;
+  const root = await temp(t, () => task?.close());
+  const turnId = randomUUID();
+  task = await (await runtime()).openTask(root, resources, process.execPath, undefined, undefined, event => {
+    if (event.phase === "done" && event.name === "music_mix") {
+      steered = task.steerChat(turnId, "还要解释一下这次修改");
+    }
+  });
+  const bass = (await task.add("电贝斯", "gm.electric_bass_finger")).addedTrack;
+  await task.gain(bass,-6,(await task.summary()).revision);
+  const before = await task.summary();
+  const model = await modelServer(t, (res,_body,n) => n === 1 ?
+    invokeTool(res, "gain", "music_mix", { action:"update", track_id:bass, volume_db:-9 }) : answer(res,"按补充要求解释"));
+  const reply = await task.chat("把电贝斯降 3 dB", model.config, () => {}, undefined, undefined, { turnId });
+  await steered;
+  assert.equal(reply, "按补充要求解释");
+  assert.equal(model.requests.length, 2);
+  assert.equal(wireText(model.requests[1].request.messages.at(-1)), "还要解释一下这次修改");
+  assert.equal((await task.summary()).revision, before.revision + 1);
+});
+
+test("PTC uses intermediate results for conditional edits, with bounded receipts and no intermediate model messages", async t=>{
+  let task;
+  const root=await temp(t,()=>task?.close());
+  task=await (await runtime()).openTask(root,resources,process.execPath);
+  const bass=(await task.add("PTC Bass","gm.piano")).addedTrack;
+  await task.add("Leave alone","gm.piano");
+  const before=await task.summary(), turnId=randomUUID();
+  const code="const tracks=call('music_inspect',{view:'summary'}).tracks; let n=0; for(const t of tracks){if(t.name==='PTC Bass'){call('music_mix',{action:'update',track_id:t.track_id,volume_db:-11});n++}} return {changed:n};";
+  const model=await modelServer(t,(res,_,n)=>n===1?invokeTool(res,"program-1","music_program",{code}):answer(res,"完成"));
+  const ask=()=>task.chat("检查各轨并按条件编辑",model.config,()=>{},undefined,undefined,{turnId});
+  assert.equal(await ask(),"完成");
+  const after=await task.summary();
+  assert.equal(after.revision,before.revision+1);
+  assert.equal(after.tracks.find(t=>t.track_id===bass).mix.volume_db,-11);
+  assert.deepEqual(after.tracks[1],before.tracks[1]);
+  const result=JSON.parse(wireText(model.requests[1].request.messages.at(-1)));
+  assert.deepEqual(result.output,{changed:1});assert.equal(result.steps.length,2);
+  assert.equal(result.steps[1].revision,after.revision);
+  assert.deepEqual(model.requests[1].request.messages.filter(m=>m.role==="tool").map(m=>m.tool_call_id),["program-1"]);
+  const saved=await load(root);
+  assert.deepEqual(saved.messages.filter(m=>m.role==="toolResult").map(m=>m.toolName),["music_program"]);
+  assert.deepEqual(saved.lastTurnOutcome.activity.tools.map(e=>[e.name,e.phase]),[["music_program","done"],["music_inspect","done"],["music_mix","done"]]);
+  await task.close();task=await (await runtime()).openTask(root,resources,process.execPath);
+  assert.equal(await ask(),"完成");assert.equal(model.requests.length,2);
+  assert.equal((await task.summary()).tracks.find(t=>t.track_id===bass).mix.volume_db,-11);
+});
+
+test("PTC disabled and advice-only enforce their limits on actual requests",async t=>{
+  let task;const root=await temp(t,()=>task?.close());task=await (await runtime()).openTask(root,resources,process.execPath);
+  const code="call('music_arrange',{action:'create_track',kind:'midi',name:'blocked'});return 1";
+  const model=await modelServer(t,(res,_body,n)=>n%2?invokeTool(res,"ptc-"+n,"music_program",{code}):answer(res,"结束"));
+  await task.chat("检查工程", {...model.config,ptc:false},()=>{});
+  assert.ok(!model.requests[0].request.tools.some(t=>t.function.name==="music_program"));
+  await task.chat("提供建议",model.config,()=>{},undefined,undefined,{readOnly:true});
+  assert.ok(model.requests[2].request.tools.some(t=>t.function.name==="music_program"));
+  assert.match(wireText(model.requests[3].request.messages.at(-1)),/read_only_explanation/);
+  assert.equal((await task.summary()).tracks.length,0);
+});
+
+test("PTC retains partial write receipts on failure, fences replays after reopen and stops later steps on pause",async t=>{
+  let task;const root=await temp(t,()=>task?.close());const open=()=>runtime().then(r=>r.openTask(root,resources,process.execPath));
+  task=await open();const code="call('music_arrange',{action:'create_track',kind:'midi',name:'once'}); throw Error('fixture stop');";
+  const model=await modelServer(t,(res,_body,n)=>{
+    if(n===1||n===3)return invokeTool(res,"run-"+n,"music_program",{code});
+    if(n===2)return fault(res,401,{message:"forced failure"});
+    if(n===4)return invokeTool(res,"direct-replay","music_arrange",{name:"once",kind:"midi",action:"create_track"});
+    if(n===5)return invokeTool(res,"batch-replay","music_batch",{steps:[{op:"music_create_track",kind:"midi",name:"once"}]});
+    answer(res,"已核对");
+  });
+  const ask=()=>task.chat("按计划处理",model.config,()=>{});
+  await assert.rejects(ask());
+  assert.equal((await task.summary()).tracks.length,1);
+  await task.close();task=await open();await ask();
+  for(const n of [3,4,5]) assert.match(wireText(model.requests[n].request.messages.at(-1)),/ptc_write_already_dispatched/);
+  assert.equal((await task.summary()).tracks.length,1);
+
+  const abort=new AbortController(); const events=[];
+  await task.close();task=await (await runtime()).openTask(root,resources,process.execPath,undefined,undefined,e=>{
+    events.push(e);if(e.name==="music_arrange" && e.phase==="done")abort.abort();
+  });
+  const stopModel=await modelServer(t,res=>invokeTool(res,"cancel-program","music_program",{code:"for(const name of ['first','never']) call('music_arrange',{action:'create_track',kind:'midi',name});return true"}));
+  assert.deepEqual(await task.chat("分步编辑",stopModel.config,()=>{},undefined,undefined,{signal:abort.signal}),{paused:true});
+  assert.deepEqual((await task.summary()).tracks.map(t=>t.name),["once","first"]);
+  assert.equal(events.filter(e=>e.name==="music_arrange"&&e.phase==="start").length,1);
+});
+
+test("live PTC branches on queried tracks and applies a verified edit", {skip:process.env.MUSIC_LIVE_PTC!=="1"},async t=>{
+  let task;const root=await temp(t,()=>task?.close());task=await (await runtime()).openTask(root,resources,process.execPath);
+  const {config}=await require("../dist/model-connection.js").modelConnection(require("node:os").homedir(),process.env.MUSIC_TEST_MODEL_PROFILE||root).current();
+  const id=(await task.add("PTC Bass","gm.electric_bass_finger")).addedTrack;
+  await task.add("保持原样","gm.piano");const before=await task.summary();
+  await task.chat("请实际用一次 music_program 完成。程序先用 call 调用 music_inspect 的 summary，遍历返回的 tracks，仅当 name 为 PTC Bass 时，用查出的 track_id 调用 music_mix 的 update，把 volume_db 设为 -11。返回修改轨数，简单汇报。",config,()=>{},undefined,undefined,{signal:AbortSignal.timeout(90000)}).catch(async error=>{
+    const saved=await load(root);
+    t.diagnostic(JSON.stringify(saved.messages.filter(m=>m.role==="toolResult" || m.role==="assistant").map(m=>m.content)).slice(-4000));
+    throw error;
+  });
+  const after=await task.summary();assert.equal(after.revision,before.revision+1);
+  assert.equal(after.tracks.find(t=>t.track_id===id).mix.volume_db,-11);assert.deepEqual(after.tracks[1],before.tracks[1]);
+  const receipt=(await load(root)).messages.find(m=>m.role==="toolResult"&&m.toolName==="music_program");
+  assert.ok(receipt && !receipt.isError);
+  const steps=JSON.parse(wireText(receipt)).steps;
+  assert.ok(steps.find(s=>s.tool==="music_inspect"));assert.ok(steps.find(s=>s.tool==="music_mix"));
+  t.diagnostic(config.modelId+" · "+steps.map(s=>s.tool).join(" → ")+" · revision "+before.revision+" → "+after.revision);
+});
+
+test("PTC honors DAW locks and steering interrupts the remaining program without releasing another write",async t=>{
+  let task,steer,track;
+  const root=await temp(t,()=>task?.close());
+  const turnId=randomUUID();
+  task=await (await runtime()).openTask(root,resources,process.execPath,undefined,undefined,event=>{
+    if(event.name==="music_mix" && event.phase==="done" && !steer) {
+      steer=task.steerChat(turnId,"保留刚才的设置，不要创建音轨");
+    }
+  });
+  track=(await task.add("锁定贝斯","gm.piano")).addedTrack;
+  await task.lockScope({target:track,start_bar:0,end_bar:1,reason:"保留音符"});
+  const model=await modelServer(t,(res,body,n)=>{
+    if(n===1) return invokeTool(res,"lock-program","music_program",{code:`call("music_arrange",${JSON.stringify({action:"edit_midi",track_id:track,notes:[{pitch:60,start:0,length:1,velocity:90}]})}); return 1`});
+    if(n===3) return invokeTool(res,"steer-program","music_program",{code:`call("music_mix",{action:"update",track_id:${JSON.stringify(track)},volume_db:-8});call("music_arrange",{action:"create_track",kind:"midi",name:"obsolete"});return 2`});
+    answer(res,"已核对");
+  });
+  const before=await task.summary();
+  await task.chat("测试锁定范围",model.config,()=>{});
+  assert.match(wireText(model.requests[1].request.messages.at(-1)),/locked_scope_violation/);
+  assert.equal((await task.summary()).revision,before.revision);
+  await task.chat("逐步调整工程",model.config,()=>{},undefined,undefined,{turnId});
+  await steer;
+  assert.ok(steer);const after=await task.summary();
+  assert.equal(after.revision,before.revision+1);assert.equal(after.tracks.length,1);
+  assert.equal(after.tracks[0].mix.volume_db,-8);
+  assert.match(JSON.stringify(model.requests.at(-1).request.messages),/保留刚才的设置/);
+});
+
+test("a second failed recovery retains writes completed via direct tools after a partial PTC program", async t => {
+  let task;
+  const root = await temp(t, () => task?.close());
+  const reopen = async () => {
+    await task?.close();
+    task = await (await runtime()).openTask(root, resources, process.execPath);
+  };
+  const step = name => ({ action: "create_track", kind: "midi", name });
+  const model = await modelServer(t, (res, _body, n) => {
+    if (n === 1) return invokeTool(res, "program-one", "music_program", {
+      code: `call("music_arrange", ${JSON.stringify(step("one"))}); throw Error("partial");`
+    });
+    if (n === 2 || n === 4) return fault(res, 401, {message:"model failed after write"});
+    if (n === 3 || n === 5) return invokeTool(res, "direct-" + n, "music_arrange", step("two"));
+    return answer(res, "已核对");
+  });
+  const retry = () => task.chat("分步创建两轨", model.config, () => {});
+  await reopen(); await assert.rejects(retry());
+  await reopen(); await assert.rejects(retry());
+  await reopen(); const before = await task.summary(); await retry();
+  const after = await task.summary();
+  assert.match(wireText(model.requests[5].request.messages.at(-1)), /ptc_write_already_dispatched/);
+  assert.deepEqual(after.tracks.map(t => t.name), ["one","two"]);
+  assert.equal(after.revision, before.revision);
 });

@@ -16,6 +16,10 @@ if [[ "${HOME:?}" != "${ISOLATION_ROOT:?}"/* && "$HOME" != "$ISOLATION_ROOT" ]];
   echo "isolated HOME escaped" >&2
   exit 1
 fi
+if [[ -z "${MUSIC_PREEXISTING_PIDS:-}" ]]; then
+  MUSIC_PREEXISTING_PIDS="$(node --experimental-strip-types --input-type=module -e 'import { residualMusicProcessIds } from "./scripts/music-engine-env.ts"; console.log(JSON.stringify(residualMusicProcessIds()))')"
+  export MUSIC_PREEXISTING_PIDS
+fi
 if [[ "${MUSIC_SKIP_PI_BUILD:-0}" == "1" ]]; then
   [[ -f build/pi-v1.7.0/packages/coding-agent/dist/index.js ]] || {
     echo "prebuilt isolated Pi runtime is missing" >&2
@@ -42,7 +46,7 @@ if [[ -n "$(jobs -pr)" ]]; then
   echo "residual child jobs" >&2
   exit 1
 fi
-residual_count="$(node --experimental-strip-types --input-type=module -e 'import { residualMusicProcessIds } from "./scripts/music-engine-env.ts"; console.log(residualMusicProcessIds().length)')"
+residual_count="$(node --experimental-strip-types --input-type=module -e 'import { residualMusicProcessIds } from "./scripts/music-engine-env.ts"; const before = new Set(JSON.parse(process.env.MUSIC_PREEXISTING_PIDS)); console.log(residualMusicProcessIds().filter(pid => !before.has(pid)).length)')"
 [[ "$residual_count" == "0" ]] || { echo "RESIDUAL_PROCESSES=$residual_count" >&2; exit 1; }
 # check_env.sh has already proved the isolated boundary; do not inspect host Pi state.
 [[ "$HOME" == "$ISOLATION_ROOT" || "$HOME" == "$ISOLATION_ROOT"/* ]]

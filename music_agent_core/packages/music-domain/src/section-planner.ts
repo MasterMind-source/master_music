@@ -1,7 +1,7 @@
 import type { CapabilityPort } from "../../integration-port/src/index.ts";
 import type { FullSongStage, MelodyDirective, MusicInvariantsMemory, SectionAnchor, SectionRelationAnchor } from "./music-memory.ts";
 
-export const SECTION_REUSE_GUIDANCE = 'For accompaniment reuse via copy_section, pass exclude_roles: ["lead"] or explicitly list accompaniment track_ids. Develop the Lead melody independently in each section, using motif variation where appropriate.';
+export const SECTION_REUSE_GUIDANCE = 'For accompaniment reuse via copy_section, explicitly list the accompaniment track_ids and exclude the Lead. Develop the Lead melody independently in each section, using motif variation where appropriate.';
 
 export function sectionProgressStage(sections: readonly SectionAnchor[], anchor: string | undefined, transitions: number): FullSongStage {
   const drafted = sections.filter((section) => ["drafted", "verified"].includes(section.progress ?? section.status ?? ""));

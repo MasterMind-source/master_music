@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { barAt, barBeat, beatSeconds, secondsBeat } from "./transport";
 import type {
   Summary,
@@ -9,7 +9,7 @@ import type {
   ImportedSample,
 } from "./desktop-types";
 import { PianoRoll } from "./piano-roll";
-import type { MusicInvariantsView } from "./sync-types";
+import type { EditorSelection, MusicInvariantsView } from "./sync-types";
 export const colors = [
   "#e4e4e7",
   "#eeeeef",
@@ -19,7 +19,7 @@ export const colors = [
   "#d4d4d8",
 ];
 type Lane = { track: Track; clips: Clip[]; regions: Region[] };
-type Pick = { track: string; clip?: string; region?: string };
+type Pick = { explicit?: true; track: string; clip?: string; region?: string };
 type Step = Record<string, unknown>;
 type Snap = "bar" | "beat" | "quarter" | "off";
 type DragPreview = {
@@ -96,6 +96,7 @@ export function Arranger({
   generation,
   invariants,
   selection,
+  chatSelection,
   onAdd,
   onRebind,
 }: {
@@ -103,6 +104,7 @@ export function Arranger({
   generation: number;
   invariants?: MusicInvariantsView;
   selection?: { track: string; click: number };
+  chatSelection: React.RefObject<EditorSelection | undefined>;
   onAdd: () => void;
   onRebind: (t: Track) => void;
 }) {
@@ -121,7 +123,7 @@ export function Arranger({
     [zoom, setZoom] = useState<number>(saved.zoom ?? 18);
   useEffect(() => {
     if (selection) {
-      setPick({ track: selection.track });
+      setPick({ explicit: true, track: selection.track });
       setEditing(false);
     }
   }, [selection]);
@@ -326,6 +328,14 @@ export function Arranger({
   const [headerTarget, setHeaderTarget] = useState<string>();
   const lane = lanes.find((l) => l.track.track_id === pick?.track),
     clip = lane?.clips.find((c) => c.clip_id === pick?.clip);
+  useLayoutEffect(() => {
+    // The implicit first row is for keyboard navigation, not a user-selected chat target.
+    chatSelection.current = pick?.explicit && lane &&
+      (!pick.clip || clip) && (!pick.region || lane.regions.some(r => r.region_id === pick.region))
+      ? { track_id: pick.track, clip_id: pick.clip, region_id: pick.region, revision: rev }
+      : undefined;
+    return () => { chatSelection.current = undefined; };
+  }, [chatSelection, pick, lane, clip, rev]);
   const requests = useRef(0),
     latestRefresh = useRef<Promise<void>>(null),
     waves = useRef(new Map<string, Region[]>());
@@ -395,7 +405,7 @@ export function Arranger({
     };
   }, [refresh, generation]);
   const choose = (track: string, c?: Clip) => {
-    setPick({ track, clip: c?.clip_id });
+    setPick({ explicit: true, track, clip: c?.clip_id });
   };
   const commit = async (
     track: string,
@@ -419,6 +429,7 @@ export function Arranger({
       const last = result.steps?.at(-1);
       if (alive.current && (last?.clip_id || last?.region_id))
         setPick({
+          explicit: true,
           track:
             typeof steps.at(-1)?.destination_track_id === "string"
               ? String(steps.at(-1)?.destination_track_id)
@@ -913,7 +924,7 @@ export function Arranger({
         ? await window.desktop.dropAudioSample(id, file, track, beat, rev)
         : await window.desktop.importSample(id, track, beat, rev);
       if (result && alive.current)
-        setPick({ track: result.track_id, region: result.region_id });
+        setPick({ explicit: true, track: result.track_id, region: result.region_id });
     });
   }
   async function listCheckpoints() {
@@ -1758,8 +1769,8 @@ export function Arranger({
                     source.revision,
                   );
               }}
-              onClick={() => {
-                if (pick?.track !== t.track_id) choose(t.track_id);
+              onClick={(e) => {
+                if (pick?.track !== t.track_id || !pick?.explicit || (e.target as Element).closest(".track-name")) choose(t.track_id);
               }}
             >
               <div>
@@ -1907,6 +1918,7 @@ export function Arranger({
               if (!l || (!c && !r)) return;
               event.preventDefault();
               setPick({
+                explicit: true,
                 track: l.track.track_id,
                 clip: c?.clip_id,
                 region: r?.region_id,
@@ -1943,6 +1955,7 @@ export function Arranger({
               }
               if (!l || beat < 0) return;
               setPick({
+                explicit: true,
                 track: l.track.track_id,
                 clip: c?.clip_id,
                 region: r?.region_id,

@@ -1,13 +1,19 @@
+import { Icon } from "./ui-icon";
+import { ConversationSearch } from "./conversation-search";
+import type { ModelPick, Skill, TurnPreferences } from "./composer-options";
+import type { SettingsTab } from "./resource-settings";
+import { ambiguousTracks, gainTarget } from "./chat-verification";
 import { ModelSettings } from "./model-settings";
 import { Arranger, colors } from "./arranger";
 import { SoundBrowser } from "./sound-browser";
 import type { Track, Summary, SyncState, ChatToolEvent } from "./desktop-types";
-import type { ChatFailure } from "./sync-types";
-import { REPLY_STYLES, resolveReplyStyle } from "./reply-styles";
+import type { ChatFailure, EditorSelection } from "./sync-types";
+import { resolveReplyStyle } from "./reply-styles";
 import { Markdown } from "./markdown";
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "./workbench.css";
+import "./shell.css";
 
 const logo = new URL(
   "../../music_agent_core/assets/master_music_logo.png",
@@ -23,22 +29,35 @@ type Task = {
   draft: string;
   sentAt?: Record<number, number>;
   projectId: string;
+  modelPick?: ModelPick;
+  placeholder?: boolean;
+  chatMode?: "edit"|"ask";
   archived?: boolean;
   pinned?: boolean;
   paused?: Record<number, true>;
   interrupted?: Record<number, true>;
   turnIds?: Record<number, string>;
+  readOnlyTurns?: Record<number, true>;
+  selections?: Record<number, EditorSelection>;
+  queue?: QueuedMessage[];
   failures?: Record<number, ChatFailure>;
   resets?: number[];
   activity?: Record<number, Activity>;
 };
 type Activity = {
+  stage?: string;
+  corrections?: string[];
   durationMs: number;
   thinking: string;
   tools: ChatToolEvent[];
   progress?: string[];
 };
 type QueuedMessage = {
+  preferences?: TurnPreferences;
+  confirmSend?: boolean;
+  steering?: boolean;
+  readOnly?: boolean;
+  selection?: EditorSelection;
   key: string;
   text: string;
   style: ReturnType<typeof resolveReplyStyle>;
@@ -47,9 +66,13 @@ type Project = { id: string; title: string; collapsed?: boolean };
 const defaultProject = { id: "default", title: "我的音乐" };
 const replyStyleKey = "music-reply-style";
 const workspaceKey = "music-workspace";
+function lastModel():ModelPick|undefined {
+  try {return JSON.parse(localStorage.getItem("music-last-model")??"null")??undefined}catch{return undefined}
+}
 const emptyTask = (projectId = defaultProject.id): Task => ({
   id: crypto.randomUUID(),
   projectId,
+  modelPick:lastModel(),
   title: "新创作",
   messages: [],
   draft: "",
@@ -60,13 +83,18 @@ type Workspace = { projects: Project[]; tasks: Task[]; active: string };
 function loadWorkspace(): Workspace {
   const fallback: Workspace = {
     projects: [defaultProject],
-    tasks: [emptyTask()],
+    tasks: [{...emptyTask(),placeholder:true}],
     active: "",
   };
   try {
     const saved = JSON.parse(localStorage.getItem(workspaceKey) ?? "null");
     if (saved?.projects?.length && saved.tasks?.length)
-      return saved as Workspace;
+      return { ...saved, tasks: (saved as Workspace).tasks.map(t => ({
+        ...t, queue: t.queue?.map(item => ({
+          ...item, confirmSend: true, steering: false,
+          selection: item.selection ? { ...item.selection, verify: true } : undefined,
+        })),
+      })) };
     const legacy = JSON.parse(localStorage.getItem("music-tasks") ?? "null");
     if (
       Array.isArray(legacy) &&
@@ -93,14 +121,37 @@ function reconcileTurn(task: Task, state: SyncState): Task {
   let next = task;
   for (const [key, turnId] of Object.entries(task.turnIds ?? {})) {
     const index = Number(key);
-    if (task.replies?.[index] !== undefined || task.paused?.[index] ||
-        task.interrupted?.[index] || task.failures?.[index]) continue;
     const outcome = turnId === state.lastCommittedTurnId ? state.lastTurnOutcome : undefined;
-    if (outcome) {
-      next = { ...next, replies: { ...next.replies, [index]: outcome.text } };
-      if (outcome.status === "aborted") next.paused = { ...next.paused, [index]: true };
-      if (outcome.failure) next.failures = { ...next.failures, [index]: outcome.failure };
-    } else if (turnId === state.lastCommittedTurnId) {
+    if (outcome && turnId !== state.pendingSaveTurnId) {
+      const { interrupted, failures, paused, replies } = next;
+      if (!interrupted?.[index] && replies?.[index] === outcome.text &&
+          !!paused?.[index] === (outcome.status === "aborted") &&
+          JSON.stringify(failures?.[index]) === JSON.stringify(outcome.failure)) continue;
+      next = { ...next, interrupted: { ...interrupted }, failures: { ...failures },
+        paused: { ...paused }, replies: { ...replies, [index]: outcome.text } };
+      if (outcome.activity) next.activity = { ...next.activity, [index]: {
+        ...next.activity?.[index], durationMs: next.activity?.[index]?.durationMs ?? (outcome.activity.durationMs ?? 0),
+        thinking: next.activity?.[index]?.thinking ?? "", tools: outcome.activity.tools, corrections: outcome.activity.corrections,
+      } };
+      delete next.interrupted![index];
+      if (outcome.failure) next.failures![index] = outcome.failure;
+      else delete next.failures![index];
+      if (outcome.status === "aborted") next.paused![index] = true;
+      else delete next.paused![index];
+      continue;
+    }
+    if (turnId === state.pendingSaveTurnId) {
+      if (next.failures?.[index]?.code !== "history_save_pending") {
+        next = { ...next, interrupted: { ...next.interrupted }, failures: { ...next.failures, [index]: {
+          code: "history_save_pending", retryable: false, message: "上轮工程操作可能已生效，请补存聊天记录。",
+        } } };
+        delete next.interrupted![index];
+      }
+      continue;
+    }
+    if (turnId === state.activeTurnId || task.replies?.[index] !== undefined || task.paused?.[index] ||
+        task.interrupted?.[index] || task.failures?.[index]) continue;
+    if (turnId === state.lastCommittedTurnId) {
       next = { ...next, replies: { ...next.replies, [index]: "" } };
     } else {
       next = { ...next, interrupted: { ...next.interrupted, [index]: true } };
@@ -121,7 +172,7 @@ function ActivityDetails({
       {live && (
         <div role="status">
           <i className="working-pulse" />
-          思考与工作中 · {(activity.durationMs / 1000).toFixed(1)}s
+          {activity.stage ?? "正在读取工程"} · {(activity.durationMs / 1000).toFixed(1)}s
         </div>
       )}
       <details open={live || undefined}>
@@ -136,6 +187,7 @@ function ActivityDetails({
             <div>{activity.thinking}</div>
           </details>
         )}
+        {activity.corrections?.map((s, i) => <p key={i}>本轮纠正 · {s}</p>)}
         {!!activity.progress?.length && (
           <ul className="activity-tools">
             {activity.progress.map((message, index) => <li key={index}>{message}</li>)}
@@ -174,7 +226,21 @@ function App() {
   const { tasks, projects, active } = workspace;
   const workspaceRef = useRef(workspace);
   workspaceRef.current = workspace;
-  const modelSettings = useRef<{ open: () => void }>(null);
+  const modelSettings = useRef<{ open: (tab?:SettingsTab) => void }>(null);
+  const effectiveModel = useRef<ModelPick | undefined>(undefined);
+  const projectDialog = useRef<HTMLDialogElement>(null);
+  const creating = useRef(false);
+  const [projectName,nameProject] = useState("");
+  const [ptc, setPtcState] = useState(() => localStorage.getItem("music-ptc") !== "false");
+  function setPtc(enabled: boolean) {
+    localStorage.setItem("music-ptc",String(enabled));
+    setPtcState(enabled);
+  }
+  const [skills,setSkills] = useState<Skill[]>(()=>{
+    try {const saved=JSON.parse(localStorage.getItem("music-skills")??"[]");return Array.isArray(saved)?saved:[]}catch{return []}
+  });
+  function saveSkills(next:Skill[]) {localStorage.setItem("music-skills",JSON.stringify(next));setSkills(next)}
+
   const [renaming, setRenaming] = useState("");
   const [copyFeedback, setCopyFeedback] = useState("");
   const copyTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
@@ -185,9 +251,35 @@ function App() {
   function setActive(id: string) {
     setWorkspace((w) => ({ ...w, active: id }));
   }
-  const [nav, setNav] = useState(() => innerWidth >= 950);
+  const [nav, updateNav] = useState(() => {
+    const preference = localStorage.getItem("music-sidebar-open");
+    return preference === null ? innerWidth > 950 : preference === "true";
+  });
+  function setNav(value: boolean | ((previous: boolean) => boolean)) {
+    updateNav(previous => {
+      const next = typeof value === "function" ? value(previous) : value;
+      localStorage.setItem("music-sidebar-open", String(next));
+      return next;
+    });
+  }
+  useEffect(() => {
+    const wide = matchMedia("(min-width: 951px)");
+    const adapt = () => { if (localStorage.getItem("music-sidebar-open") === null) updateNav(wide.matches) };
+    wide.addEventListener("change", adapt);
+    return () => wide.removeEventListener("change", adapt);
+  }, []);
+  useEffect(() => {
+    const dismissMenus = (event: PointerEvent) => {
+      for (const menu of document.querySelectorAll<HTMLDetailsElement>(".thread-menu[open]")) {
+        if (event.target instanceof Node && !menu.contains(event.target)) menu.open = false;
+      }
+    };
+    document.addEventListener("pointerdown", dismissMenus);
+    return () => document.removeEventListener("pointerdown", dismissMenus);
+  }, []);
   const [tracks, setTracks] = useState(false);
-  const [arranging, setArranging] = useState(() => innerWidth >= 1080);
+  const [arranging, setArranging] = useState(() => localStorage.getItem("music-arranger-open")==="true" && innerWidth>=950);
+  useEffect(()=>{try{localStorage.setItem("music-arranger-open",String(arranging))}catch{}},[arranging]);
   const [rebind, setRebind] = useState<Track>(),
     [paneWidth, resize] = useState(Math.round(innerWidth * 0.47)),
     [guidance, guide] = useState(""),
@@ -195,7 +287,7 @@ function App() {
   useEffect(() => {
     try {
       localStorage.setItem(workspaceKey, JSON.stringify(workspace));
-    } catch {}
+    } catch { guide("本机未能保存工作区，退出前请保留尚未发送的消息。"); }
   }, [workspace]);
   const [replyStyle, setReplyStyle] = useState(() => {
     try {
@@ -220,9 +312,9 @@ function App() {
   const [unreadDoneByTask, setUnreadDoneByTask] = useState<
     Record<string, boolean>
   >({});
-  const [queueByTask, setQueueByTask] = useState<
-    Record<string, QueuedMessage[]>
-  >({});
+  function updateQueue(id: string, update: (items: QueuedMessage[]) => QueuedMessage[]) {
+    setTasks(all => all.map(t => t.id === id ? { ...t, queue: update(t.queue ?? []) } : t));
+  }
   const turns = useRef(
     new Map<
       string,
@@ -235,7 +327,11 @@ function App() {
       }
     >(),
   );
-  const heldQueues = useRef(new Set<string>());
+  const detachedTurns = useRef(new Map<string, string>());
+  function holdQueue(id: string) {
+    updateQueue(id, items => items.map(item => ({ ...item, confirmSend: true })));
+  }
+  const editorSelection = useRef<EditorSelection | undefined>(undefined);
   const composer = useRef<HTMLTextAreaElement>(null);
   const shortcuts = useRef<HTMLDialogElement>(null);
   const [managing, setManaging] = useState(false);
@@ -249,18 +345,24 @@ function App() {
   const activeId = useRef(task.id);
   activeId.current = task.id;
   const pending = pendingByTask[task.id];
+  const detachedTurn = detachedTurns.current.get(task.id);
   const delta = deltaByTask[task.id];
   const activity = activityByTask[task.id];
   const [searchOpen, setSearchOpen] = useState(false);
-  const [search, setSearch] = useState("");
-  const query = searchOpen ? search.trim().toLocaleLowerCase() : "";
-  const matches = query
-    ? tasks.filter((t) =>
-        [t.title, ...t.messages, ...Object.values(t.replies ?? {})].some(
-          (value) => value.toLocaleLowerCase().includes(query),
-        ),
-      )
-    : [];
+  const navigation=useRef({ids:[task.id],index:0});
+  const [,redrawHistory]=useState(0);
+  useEffect(()=>{
+    const h=navigation.current;
+    if(h.ids[h.index]!==task.id){h.ids.splice(h.index+1,Infinity,task.id);h.index=h.ids.length-1;redrawHistory(i=>i+1)}
+  },[task.id]);
+  function destination(direction:number){
+    const h=navigation.current;let index=h.index+direction;
+    while(index>=0&&index<h.ids.length){if(h.ids[index]!==task.id && tasks.some(t=>t.id===h.ids[index]))return index;index+=direction}
+    return -1;
+  }
+  function navigate(direction:number){
+    const h=navigation.current, i=destination(direction);if(i<0)return;h.index=i;setActive(h.ids[i])
+  }
   useEffect(() => {
     const shortcut = (event: KeyboardEvent) => {
       if (
@@ -269,8 +371,7 @@ function App() {
         event.key.toLowerCase() === "k"
       ) {
         event.preventDefault();
-        setNav(true);
-        setSearchOpen((open) => !open);
+        if (!document.querySelector("dialog[open]")) setSearchOpen(true);
       }
     };
     window.addEventListener("keydown", shortcut);
@@ -332,12 +433,15 @@ function App() {
     };
   }, []);
   useEffect(() => {
-    if (!pending) return;
-    const update = () => setElapsed(Date.now() - pending);
+    const started = pending ?? sync?.activeActivity?.startedAt;
+    if (!started) return;
+    const update = () => setElapsed(Date.now() - started);
     update();
     const timer = setInterval(update, 100);
     return () => clearInterval(timer);
-  }, [pending]);
+  }, [pending, sync?.activeActivity?.startedAt]);
+  const summaryOwner = useRef("");
+  const [targetRequest, chooseTarget] = useState<{ id: string; text: string }>();
   const [summary, setSummary] = useState<Summary>();
   const [summaryError, setSummaryError] = useState("");
   const [selected, selectTrack] = useState<{
@@ -353,23 +457,33 @@ function App() {
     setModel(false);
     setTracks(false);
     setRebind(undefined);
-    const recover = (state: SyncState) => {
-      if (turns.current.has(task.id)) return;
-      setTasks((all) => all.map((thread) => thread.id === task.id ? reconcileTurn(thread, state) : thread));
+    const recover = (id: string, state: SyncState) => {
+      if (turns.current.has(id)) return;
+      const previous = detachedTurns.current.get(id);
+      if (state.activeTurnId) detachedTurns.current.set(id, state.activeTurnId);
+      else {
+        detachedTurns.current.delete(id);
+        if (previous && (state.lastCommittedTurnId !== previous || state.lastTurnOutcome?.failure))
+          holdQueue(id);
+      }
+      setTasks(all => all.map(thread => thread.id === id ? reconcileTurn(thread, state) : thread));
     };
     const off = window.desktop.onSyncState((id, s) => {
       if (id === task.id) {
         received = true;
         setSync(s);
-        recover(s);
       }
+      const running = turns.current.get(id);
+      if (running && running.turnId === s.activeTurnId && s.activeActivity)
+        running.corrections = s.activeActivity.corrections;
+      recover(id, s);
     });
     window.desktop
       .syncState(task.id)
       .then((s) => {
         if (live && !received) {
           setSync(s);
-          recover(s);
+          recover(task.id, s);
         }
       })
       .catch((e) => {
@@ -384,6 +498,7 @@ function App() {
     let timer: ReturnType<typeof setTimeout>;
     const unsubscribe = window.desktop.onTracksChanged((id) => {
       if (id !== task.id) return;
+      if (workspaceRef.current.tasks.find(t=>t.id===id)?.placeholder) setTasks(all=>all.map(t=>t.id===id?{...t,placeholder:false}:t));
       clearTimeout(timer);
       timer = setTimeout(() => bump((n) => n + 1), 60);
     });
@@ -398,6 +513,7 @@ function App() {
       .summary(task.id)
       .then((s) => {
         if (live) {
+          summaryOwner.current = task.id;
           setSummary(s);
           setSummaryError("");
         }
@@ -446,9 +562,15 @@ function App() {
       all.map((t) => (t.id === task.id ? { ...t, ...update } : t)),
     );
   }
-  function send(prompt = task.draft, priority = false) {
+  function send(prompt = task.draft, priority = false, selection: EditorSelection | null = editorSelection.current ?? null, readOnly = task.chatMode==="ask") {
     const message = prompt.trim();
     if (!message || locked || task.archived) return;
+    if (!pending && !detachedTurn && summaryOwner.current === task.id && !selection?.verify && !readOnly &&
+        ambiguousTracks(message, summary?.tracks ?? []).length) {
+      patch({ draft: message });
+      chooseTarget({ id: task.id, text: message }); return;
+    }
+    chooseTarget(undefined);
     if (!message.startsWith("/") && !model) {
       guide("请先配置模型，再发送这条消息。");
       return;
@@ -457,15 +579,10 @@ function App() {
     setPopup(false);
     historyIndex.current = -1;
     scrollToBottom();
-    const item = { key: crypto.randomUUID(), text: message, style: replyStyle };
-    heldQueues.current.delete(task.id);
-    if (turns.current.has(task.id) || queueByTask[task.id]?.length) {
-      setQueueByTask((all) => ({
-        ...all,
-        [task.id]: priority
-          ? [item, ...(all[task.id] ?? [])]
-          : [...(all[task.id] ?? []), item],
-      }));
+    const item = { key: crypto.randomUUID(), text: message, style: replyStyle, preferences:{ptc, model:effectiveModel.current, skills:skills.filter(s=>s.enabled).map(({name,body})=>({name,body}))}, readOnly, selection: selection ?? undefined };
+
+    if (turns.current.has(task.id) || detachedTurn || task.queue?.length) {
+      updateQueue(task.id, items => priority ? [item, ...items] : [...items, item]);
       patch({ draft: "" });
     } else {
       void runTurn(task, item, true);
@@ -473,34 +590,49 @@ function App() {
   }
   useEffect(() => {
     for (const thread of tasks) {
-      const next = queueByTask[thread.id]?.[0];
+      const next = thread.queue?.find(item => !item.confirmSend && !item.steering);
       if (
-        !next ||
-        turns.current.has(thread.id) ||
-        heldQueues.current.has(thread.id)
+        !next || thread.archived ||
+        turns.current.has(thread.id) || detachedTurns.current.has(thread.id)
       )
         continue;
-      removeQueued(thread.id, next.key);
       void runTurn(thread, next, false);
     }
-  }, [tasks, pendingByTask, queueByTask]);
+  }, [tasks, pendingByTask]);
 
   function pause(id: string, steer?: QueuedMessage) {
     const turn = turns.current.get(id);
-    if (!turn?.cancellable) return;
+    const turnId = turn?.cancellable ? turn.turnId : detachedTurns.current.get(id);
+    if (!turnId) return;
     if (steer) {
-      heldQueues.current.delete(id);
-      setQueueByTask((all) => ({
-        ...all,
-        [id]: [
-          steer,
-          ...(all[id] ?? []).filter((item) => item.key !== steer.key),
-        ],
-      }));
-    } else {
-      heldQueues.current.add(id);
+      updateQueue(id, items => items.map(item => item.key === steer.key ? { ...item, confirmSend: true, steering: true } : item));
+      const selection = steer.selection ? "\n发送本次纠正时的选区：" + JSON.stringify(steer.selection) : "";
+      void window.desktop.steerChat(id, turnId, steer.text + selection)
+        .then(() => removeQueued(id, steer.key)).catch(error => {
+          updateQueue(id, items => items.map(item => item.key === steer.key ? { ...item, steering: false, confirmSend: true } : item));
+          guide(String(error));
+        });
+      return;
     }
-    void window.desktop.cancelChat(id, turn.turnId).catch((error) => guide(String(error)));
+    holdQueue(id);
+    void window.desktop.cancelChat(id, turnId).catch((error) => guide(String(error)));
+  }
+  function originalSelection(index: number) {
+    const saved = task.selections?.[index];
+    return saved ? { ...saved, verify: true } : null;
+  }
+  async function retrySave(index: number) {
+    try {
+      const outcome = await window.desktop.retryChatSave(task.id, task.turnIds![index]);
+      setTasks(all => all.map(t => {
+        if (t.id !== task.id) return t;
+        const failures = { ...t.failures };
+        if (outcome.failure) failures[index] = outcome.failure;
+        else delete failures[index];
+        return { ...t, failures, replies: { ...t.replies, [index]: outcome.text },
+          paused: outcome.status === "aborted" ? { ...t.paused, [index]: true } : t.paused };
+      }));
+    } catch (error) { guide(String(error)); }
   }
   function continueTurn(index: number) {
     const request = task.messages[index];
@@ -510,14 +642,11 @@ function App() {
       "请基于当前工程状态继续上一项工作。先核对已完成的改动，再处理剩余部分。" +
         (request ? "\n原请求：" + request.slice(0, 600) : "") +
         (excerpt ? "\n此前回复节选：" + excerpt : ""),
-      true,
+      true, originalSelection(index), task.readOnlyTurns?.[index],
     );
   }
   function removeQueued(id: string, key: string) {
-    setQueueByTask(({ [id]: queue, ...all }) => {
-      const remaining = queue?.filter((item) => item.key !== key);
-      return remaining?.length ? { ...all, [id]: remaining } : all;
-    });
+    updateQueue(id, items => items.filter(item => item.key !== key));
   }
   async function runTurn(
     thread: Task,
@@ -532,6 +661,7 @@ function App() {
       startedAt,
       turnId: item.key,
       failure: undefined as ChatFailure | undefined,
+      corrections: [] as string[],
       progress: message === "/compact" ? ["正在压缩上下文"] : [] as string[],
       text: "",
       cancellable: !message.startsWith("/"),
@@ -544,9 +674,14 @@ function App() {
     setActivityByTask((all) => ({ ...all, [id]: running }));
     const append = (all: Task[]) => all.map((t) => t.id === id ? {
       ...t,
+      placeholder: false,
+      modelPick:t.modelPick ?? item.preferences?.model,
       title: index || t.title !== "新创作" ? t.title : message.slice(0, 22),
       messages: [...t.messages, message],
+      queue: t.queue?.filter(q => q.key !== item.key),
+      selections: item.selection ? { ...t.selections, [index]: item.selection } : t.selections,
       sentAt: { ...t.sentAt, [index]: startedAt },
+      readOnlyTurns: item.readOnly ? { ...t.readOnlyTurns, [index]: true as const } : t.readOnlyTurns,
       turnIds: running.cancellable ? { ...t.turnIds, [index]: running.turnId } : t.turnIds,
       draft: clearDraft ? "" : t.draft,
     } : t);
@@ -559,17 +694,22 @@ function App() {
     setTasks(append);
     try {
       if (message.startsWith("/")) {
-        save(await window.desktop.command(id, message));
+        save(message === "/compact" ? await window.desktop.compactChat(id,item.preferences?.model) : await window.desktop.command(id, message));
       } else {
         const beforeState = window.desktop.syncState(id).catch(() => undefined);
-        const reply = await window.desktop.chat(id, message, style, running.turnId);
+        const reply = await window.desktop.chat(id, message, style, running.turnId, item.selection, item.readOnly, item.preferences);
         if (typeof reply !== "string") {
+          if ("failure" in reply) {
+            holdQueue(id);
+            save(reply.text ?? running.text, 0, false, reply.failure);
+            return;
+          }
           save(running.text, 0, true);
           if (reply.historyError && activeId.current === id)
             guide(reply.historyError);
           return;
         }
-        heldQueues.current.delete(id);
+
         const before = await beforeState;
         const after = await window.desktop.syncState(id).catch(() => undefined);
         const synced =
@@ -581,7 +721,7 @@ function App() {
         save(reply, synced);
       }
     } catch (e) {
-      heldQueues.current.delete(id);
+      holdQueue(id);
       if (running.cancellable) {
         save(running.text, 0, false, running.failure ?? {
           code: "chat_failed", message: e instanceof Error ? e.message : String(e), retryable: true,
@@ -598,6 +738,7 @@ function App() {
     function save(reply: string, synced = 0, paused = false, failure?: ChatFailure) {
       const { thinking, tools } = running;
       const activity = {
+        corrections: running.corrections,
         thinking,
         progress: running.progress,
         tools: paused
@@ -650,6 +791,13 @@ function App() {
     const keyboard = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229 || event.defaultPrevented)
         return;
+      if(event.altKey && !document.querySelector("dialog[open]") && ["ArrowLeft","ArrowRight"].includes(event.key)){event.preventDefault();navigate(event.key==="ArrowLeft"?-1:1);return}
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && !document.querySelector("dialog[open]")) {
+        if(event.key.toLowerCase()==="b" && !event.shiftKey){event.preventDefault();setNav(open=>!open);return}
+        if(event.ctrlKey && event.shiftKey && event.key.toLowerCase()==="m"){event.preventDefault();document.querySelector<HTMLElement>(".model-trigger")?.click();return}
+        if((event.key.toLowerCase()==="n" && !event.shiftKey) || event.shiftKey && event.key.toLowerCase()==="o"){event.preventDefault();void newChat(task.projectId);return}
+        if(event.key===","){event.preventDefault();modelSettings.current?.open("general");return}
+      }
       if ((event.ctrlKey || event.metaKey) && event.key === "/") {
         if (document.querySelector("dialog[open], .sound-browser")) return;
         event.preventDefault();
@@ -657,7 +805,7 @@ function App() {
       }
       if (
         event.key !== "Escape" ||
-        document.querySelector("dialog[open], .sound-browser, [data-daw-menu]")
+        document.querySelector("dialog[open], .sound-browser, [data-daw-menu], select:open, :popover-open")
       )
         return;
       const openMenus =
@@ -673,7 +821,7 @@ function App() {
         event.target instanceof Element ? event.target : document.activeElement;
       if (target !== document.body && !target?.closest(".work")) return;
       const running = turns.current.get(task.id);
-      if (!running?.cancellable) return;
+      if (!running?.cancellable && !detachedTurns.current.get(task.id)) return;
       // DAW and composer listeners can consume Escape on the same dispatch.
       setTimeout(() => {
         if (
@@ -722,15 +870,37 @@ function App() {
       active: created.id,
     }));
   }
-  function createProject() {
-    const project = { id: crypto.randomUUID(), title: "新项目" };
-    const created = emptyTask(project.id);
-    setWorkspace((w) => ({
-      projects: [...w.projects, project],
-      tasks: [...w.tasks, created],
-      active: created.id,
-    }));
-    setRenaming(project.id);
+  function focusComposer() {requestAnimationFrame(()=>composer.current?.focus())}
+  async function newChat(projectId:string) {
+    if (creating.current) return;
+    creating.current=true;
+    try {
+      const existing=workspaceRef.current.tasks.find(t=>t.projectId===projectId && t.placeholder && !t.messages.length && !t.draft && !t.archived);
+      if(existing) {
+        setWorkspace(w=>({...w,active:existing.id,projects:w.projects.map(p=>p.id===projectId?{...p,collapsed:false}:p)}));
+      } else {
+        const draft=emptyTask(projectId);draft.placeholder=true;
+        if(projectId.startsWith("folder-")) draft.id=await window.desktop.newFolderChat(task.id,projectId);
+        addThread(projectId,draft);
+      }
+      setSearchOpen(false);focusComposer();
+    }catch(e){guide(String(e))}finally{creating.current=false}
+  }
+  async function createProject(fromFolder=false) {
+    if(creating.current)return;
+    creating.current=true;
+    try {
+      const project=fromFolder ? await window.desktop.pickProjectFolder(task.id) : {id:crypto.randomUUID(),title:projectName.trim()};
+      if(!project?.title)return;
+      const prior=workspaceRef.current.tasks.find(t=>t.projectId===project.id && !t.archived);
+      const created=emptyTask(project.id);created.placeholder=true;
+      if(!prior && fromFolder)created.id=await window.desktop.newFolderChat(task.id,project.id);
+      setWorkspace(w=>({
+        projects:w.projects.some(p=>p.id===project.id)?w.projects.map(p=>p.id===project.id?{...p,collapsed:false}:p):[...w.projects,project],
+        tasks:prior?w.tasks:[...w.tasks,created],active:prior?.id??created.id
+      }));
+      projectDialog.current?.close();setSearchOpen(false);focusComposer();
+    } catch(e){window.alert(String(e))}finally{creating.current=false}
   }
   function renameField(
     id: string,
@@ -774,7 +944,7 @@ function App() {
         action === "delete"
           ? w.tasks.filter((t) => t.id !== thread.id)
           : w.tasks.map((t) =>
-              t.id === thread.id ? { ...t, archived: action === "archive" } : t,
+              t.id === thread.id ? { ...t, placeholder:false, archived: action === "archive" } : t,
             );
       if (action === "restore")
         return {
@@ -797,7 +967,7 @@ function App() {
             p.id === next.projectId ? { ...p, collapsed: false } : p,
           ),
         };
-      const created = emptyTask(thread.projectId);
+      const created = emptyTask(thread.projectId.startsWith("folder-") ? defaultProject.id : thread.projectId);
       return {
         ...w,
         tasks: [...tasks, created],
@@ -814,7 +984,7 @@ function App() {
         {renaming === thread.id ? (
           renameField(thread.id, thread.title, (title) =>
             setTasks((all) =>
-              all.map((t) => (t.id === thread.id ? { ...t, title } : t)),
+              all.map((t) => (t.id === thread.id ? { ...t, title, placeholder:false } : t)),
             ),
           )
         ) : (
@@ -826,7 +996,7 @@ function App() {
           >
             {thread.pinned && (
               <span className="pin-mark" aria-label="已置顶">
-                📌{" "}
+                <Icon name="pin" size={12}/>
               </span>
             )}
             {thread.title}
@@ -841,7 +1011,7 @@ function App() {
           </button>
         )}
         <details className="thread-menu">
-          <summary aria-label={thread.title + " 对话操作"}>⋯</summary>
+          <summary aria-label={thread.title + " 对话操作"}><Icon name="more" size={16}/></summary>
           <div
             onClick={(e) => {
               e.currentTarget.closest("details")!.open = false;
@@ -861,7 +1031,7 @@ function App() {
                   onClick={() =>
                     setTasks((all) =>
                       all.map((t) =>
-                        t.id === thread.id ? { ...t, pinned: !t.pinned } : t,
+                        t.id === thread.id ? { ...t, placeholder:false, pinned: !t.pinned } : t,
                       ),
                     )
                   }
@@ -872,7 +1042,7 @@ function App() {
                   disabled={
                     locked ||
                     !!pendingByTask[thread.id] ||
-                    !!queueByTask[thread.id]?.length
+                    !!thread.queue?.length
                   }
                   onClick={async () => {
                     setManaging(true);
@@ -912,7 +1082,7 @@ function App() {
               disabled={
                 locked ||
                 !!pendingByTask[thread.id] ||
-                !!queueByTask[thread.id]?.length
+                !!thread.queue?.length
               }
               onClick={async () => {
                 if (
@@ -937,8 +1107,29 @@ function App() {
       </div>
     );
   }
+  const modelControls = <ModelSettings key={task.id} settingsRef={modelSettings} id={task.id} archived={!!task.archived}
+    pick={task.modelPick} choose={modelPick=>{patch({modelPick});try{localStorage.setItem("music-last-model",JSON.stringify(modelPick))}catch{}}} effective={p=>{effectiveModel.current=p}}
+    onChanged={ready=>{setModel(ready);if(ready)guide("")}}
+    prefs={{ptc,setPtc,skills,saveSkills,style:replyStyle,setStyle:setReplyStyle,browse:add}}/>;
   return (
-    <main>
+    <main className="desktop-shell">
+      {searchOpen && <ConversationSearch tasks={tasks} projects={projects} select={setActive} close={()=>setSearchOpen(false)}/>}
+      <header className="window-bar"><button aria-label="后退" title="后退" disabled={destination(-1)<0} onClick={()=>navigate(-1)}><Icon name="back"/></button>
+        <button aria-label="前进" title="前进" disabled={destination(1)<0} onClick={()=>navigate(1)}><Icon name="forward"/></button>
+        <button title="项目导航" aria-label="展开或收起侧栏" aria-expanded={nav} onClick={()=>setNav(!nav)}><Icon name="panels"/></button>
+        <span className="window-location">{projects.find(p=>p.id===task.projectId)?.title}</span>
+        <button title="编曲时间线" aria-label="展开或收起编曲台" aria-expanded={arranging} onClick={()=>setArranging(!arranging)}><Icon name="arrange"/></button>
+      </header>
+      {task.archived && modelControls}
+      <dialog className="new-project-dialog" aria-label="新建项目" ref={projectDialog}>
+        <form onSubmit={e=>{e.preventDefault();void createProject()}}>
+          <h2>新建项目</h2><p>把相关的创作对话放在同一个项目中。</p>
+          <label>项目名称<input autoFocus maxLength={100} placeholder="例如：冬日组曲" value={projectName} onChange={e=>nameProject(e.target.value)}/></label>
+          <button type="button" onClick={()=>void createProject(true)}>选择项目文件夹…</button>
+          <footer><button type="button" onClick={()=>projectDialog.current?.close()}>取消</button>
+          <button className="primary" disabled={!projectName.trim()}>创建项目</button></footer>
+        </form>
+      </dialog>
       <dialog
         ref={shortcuts}
         className="shortcuts-dialog"
@@ -959,6 +1150,10 @@ function App() {
             <kbd>Ctrl/⌘+K</kbd>
           </dt>
           <dd>搜索对话</dd>
+          <dt><kbd>Ctrl/⌘+N</kbd></dt><dd>新建对话</dd>
+          <dt><kbd>Ctrl/⌘+B</kbd></dt><dd>展开或收起侧栏</dd>
+          <dt><kbd>Alt+← / →</kbd></dt><dd>返回上一个或前往下一个对话</dd>
+          <dt><kbd>Ctrl/⌘+,</kbd></dt><dd>设置</dd>
           <dt>
             <kbd>Ctrl/⌘+/</kbd>
           </dt>
@@ -992,20 +1187,8 @@ function App() {
         </form>
       </dialog>
       <aside className="rail">
-        <button
-          title="项目导航"
-          aria-expanded={nav}
-          onClick={() => setNav(!nav)}
-        >
-          ☰
-        </button>
-        <button
-          title="编曲时间线"
-          aria-expanded={arranging}
-          onClick={() => setArranging(!arranging)}
-        >
-          ▤
-        </button>
+        <button title="对话" aria-label="对话主页" aria-pressed={!tracks} onClick={()=>{setNav(true);setTracks(false);composer.current?.focus()}}><Icon name="home" size={19}/></button>
+        <button title="技能" aria-label="管理创作技能" onClick={()=>modelSettings.current?.open("skills")}><Icon name="layers" size={19}/></button>
         <button
           title="声音浏览器"
           aria-expanded={tracks}
@@ -1014,22 +1197,20 @@ function App() {
             else add();
           }}
         >
-          ♫
+          <Icon name="sound" size={18}/>
         </button>
         <button
-          title="模型与提供商"
-          onClick={() =>
-            document.querySelector<HTMLButtonElement>(".model-trigger")?.click()
-          }
+          title="设置" aria-label="设置"
+          onClick={()=>modelSettings.current?.open("general")}
         >
-          ⚙
+          <Icon name="settings" size={19}/>
         </button>
         <button
           title="键盘快捷键"
           aria-label="键盘快捷键"
           onClick={() => shortcuts.current?.showModal()}
         >
-          ?
+          <Icon name="help" size={18}/>
         </button>
         <img className="pixel-logo rail-logo" src={logo} alt="Master Music" />
       </aside>
@@ -1043,32 +1224,19 @@ function App() {
               aria-label="搜索对话"
               title="搜索对话 (Ctrl/⌘+K)"
               aria-expanded={searchOpen}
-              onClick={() => setSearchOpen(!searchOpen)}
+              onClick={() => setSearchOpen(true)}
             >
-              🔍
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.6 4.6"/></svg>
             </button>
           </strong>
-          {searchOpen && (
-            <input
-              className="thread-search"
-              aria-label="搜索标题或消息"
-              placeholder="搜索标题或消息"
-              autoFocus
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Escape" && !e.nativeEvent.isComposing)
-                  setSearchOpen(false);
-              }}
-            />
-          )}
-          <button disabled={locked} onClick={createProject}>
-            ＋ 新建项目
-          </button>
+          <button className="new-chat-action" disabled={locked} title="新建对话 (Ctrl/⌘+N)" onClick={()=>void newChat(task.projectId)}><Icon name="compose"/>新建对话</button>
+          <div className="projects-label"><span>项目</span><button title="新建项目" aria-label="新建项目" disabled={locked} onClick={()=>{nameProject("");projectDialog.current?.showModal()}}><Icon name="plus" size={15}/></button>
+          <details className="thread-menu"><summary aria-label="更多项目操作"><Icon name="more" size={15}/></summary><div>
           <button
             disabled={locked}
             onClick={async () => {
               try {
+                document.querySelector<HTMLDetailsElement>(".projects-label details")!.open=false;
                 setManaging(true);
                 const imported = await window.desktop.importProject(task.id);
                 if (imported)
@@ -1085,15 +1253,9 @@ function App() {
           >
             导入工程副本
           </button>
+          </div></details></div>
+          {tasks.some(t=>t.pinned&&!t.archived) && <section className="pinned-list"><small>已置顶</small>{tasks.filter(t=>t.pinned&&!t.archived).map(threadRow)}</section>}
           <div className="project-list">
-            {query ? (
-              matches.length ? (
-                matches.map(threadRow)
-              ) : (
-                <small>没有匹配的对话</small>
-              )
-            ) : (
-              <>
                 {projects.map((project) => (
                   <section key={project.id} className="project-folder">
                     <div className="project-heading">
@@ -1120,30 +1282,27 @@ function App() {
                             }))
                           }
                         >
-                          {project.collapsed ? "▸" : "▾"} {project.title}
+                          <Icon name="folder" size={16}/> {project.title}
                         </button>
                       )}
                       <button
                         title="新建对话"
                         disabled={locked}
-                        onClick={() => addThread(project.id)}
+                        onClick={() => void newChat(project.id)}
                       >
-                        ＋
+                        <Icon name="compose" size={14}/>
                       </button>
-                      <button
-                        title="重命名项目"
-                        disabled={locked}
-                        onClick={() => setRenaming(project.id)}
-                      >
-                        ✎
-                      </button>
+                      <details className="thread-menu folder-menu"><summary aria-label={project.title+" 项目操作"}><Icon name="more" size={14}/></summary>
+                        <div onClick={e=>{e.currentTarget.closest("details")!.open=false}}>
+                          <button disabled={locked} onClick={()=>void newChat(project.id)}>在此项目新建对话</button>
+                          <button disabled={locked} onClick={()=>setRenaming(project.id)}>重命名项目</button>
+                        </div></details>
                     </div>
                     {!project.collapsed &&
                       tasks
                         .filter(
-                          (t) => t.projectId === project.id && !t.archived,
+                          (t) => t.projectId === project.id && !t.archived && !t.pinned && (!t.placeholder || t.id===task.id || !!t.draft),
                         )
-                        .sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned))
                         .map(threadRow)}
                   </section>
                 ))}
@@ -1153,16 +1312,14 @@ function App() {
                   </summary>
                   {tasks.filter((t) => t.archived).map(threadRow)}
                 </details>
-              </>
-            )}
           </div>
-          <div className="track-heading">
+          <div className="track-heading" hidden={!arranging}>
             <small>当前音轨 · {summary?.tracks.length ?? "…"}</small>
             <button title="手动添加音轨" onClick={add}>
               ＋
             </button>
           </div>
-          <div className="sidebar-tracks">
+          <div className="sidebar-tracks" hidden={!arranging}>
             {summaryError ? (
               <small role="status">无法读取音轨</small>
             ) : summary?.tracks.length === 0 ? (
@@ -1200,10 +1357,10 @@ function App() {
           </div>
         </nav>
       )}
-      <section className="work">
+      <section className={"work" + (!task.messages.length && !task.archived ? " new-conversation" : "")}>
         <header>
-          <span>
-            {task.title}
+          <span className="thread-title"><Icon name="folder" size={15}/>
+            {task.messages.length===0&&task.title==="新创作"?"新对话":task.title}
             {task.archived && " · 已归档"}
           </span>
           <small>
@@ -1238,17 +1395,12 @@ function App() {
               上下文 {Math.round(sync.contextUsage.percent)}%
             </small>
           )}
-          <button
-            aria-expanded={arranging}
-            onClick={() => setArranging(!arranging)}
-          >
-            编曲台
-          </button>
-          <details className="thread-menu chat-menu">
-            <summary aria-label="聊天操作">⋯</summary>
+
+          <details className="thread-menu chat-menu" hidden={!task.messages.length}>
+            <summary aria-label="聊天操作"><Icon name="more" size={16}/></summary>
             <div>
               <button
-                disabled={locked || !!pending || !!queueByTask[task.id]?.length || task.archived}
+                disabled={locked || !!pending || !!task.queue?.length || task.archived}
                 onClick={(event) => {
                   event.currentTarget.closest("details")!.open = false;
                   send("/compact");
@@ -1260,7 +1412,7 @@ function App() {
                 disabled={
                   locked ||
                   !!pending ||
-                  !!queueByTask[task.id]?.length ||
+                  !!task.queue?.length ||
                   task.archived
                 }
                 onClick={(event) => {
@@ -1300,17 +1452,8 @@ function App() {
                   alt="Master Music"
                 />
               </div>
-              <h1>今天想创作什么？</h1>
-              <p className="empty-sub">
-                在左侧与 AI 对话，或直接在右侧编曲台手动调整——所有改动实时同步。
-              </p>
-              <div className="chips">
-                {["写一段爵士和弦", "编排一段鼓点", "/tracks"].map((v) => (
-                  <button key={v} onClick={() => patch({ draft: v })}>
-                    {v}
-                  </button>
-                ))}
-              </div>
+              <h1>我们来创作点什么？</h1>
+
             </div>
           ) : (
             task.messages.map((m, i) => (
@@ -1364,15 +1507,16 @@ function App() {
                       {task.interrupted?.[i] && <small className="paused-tag">对话已中断</small>}
                       {task.failures?.[i] && (
                         <fieldset className="chat-failure">
-                          <legend>模型请求失败</legend>
+                          <legend>{task.failures[i].code === "history_save_pending" ? "聊天记录待保存" : "本轮未完成"}</legend>
                           <p>{task.failures[i].message}</p>
                           <small>{task.failures[i].code}</small>
                           <div className="reply-actions">
                             <button disabled={locked || task.archived || !!pending} onClick={() => {
-                              if (task.failures?.[i]?.resume) continueTurn(i);
-                              else send(m, true);
+                              if (task.failures?.[i]?.code === "history_save_pending") void retrySave(i);
+                              else if (task.failures?.[i]?.resume) continueTurn(i);
+                              else send(m, true, originalSelection(i), task.readOnlyTurns?.[i]);
                             }}>
-                              {task.failures[i].resume ? "继续对话" : "重试"}
+                              {task.failures[i].code === "history_save_pending" ? "补存记录" : task.failures[i].resume ? "继续对话" : "重试"}
                             </button>
                             <button onClick={() => modelSettings.current?.open()}>模型设置</button>
                           </div>
@@ -1391,7 +1535,7 @@ function App() {
                         </button>
                       )}
                       <div className="reply-actions">
-                        <button
+                        <button title={copyFeedback === task.id + ":" + i ? "已复制" : "复制回复"} aria-label="复制回复"
                           onClick={async () => {
                             try {
                               await navigator.clipboard.writeText(
@@ -1408,14 +1552,15 @@ function App() {
                             }
                           }}
                         >
-                          {copyFeedback === task.id + ":" + i
-                            ? "已复制"
-                            : "复制"}
+                          <Icon name={copyFeedback === task.id + ":" + i ? "check" : "copy"} size={15}/>
                         </button>
                         {!task.failures?.[i] && !task.interrupted?.[i] && !task.paused?.[i] && (
-                          <button disabled={locked || task.archived} onClick={() => send(m)}>
-                            重试
-                          </button>
+                          <>
+                            {!m.startsWith("/") && <button title="重新生成说明" aria-label="重新生成说明" disabled={locked || task.archived} onClick={() => send(
+                              "根据已完成的操作记录重新说明，不要修改工程。原请求：" + m.slice(0, 4000) + "\n当时的回复：" + (task.replies?.[i] ?? "").slice(0, 4000), false, originalSelection(i), true,
+                            )}><Icon name="reset" size={15}/></button>}
+                            <details className="thread-menu replay-menu"><summary aria-label="更多回复操作" title="更多回复操作"><Icon name="more" size={16}/></summary><div><button disabled={locked || task.archived} onClick={e => {e.currentTarget.closest("details")!.open=false;send(m, false, originalSelection(i), task.readOnlyTurns?.[i])}}>再次执行原请求</button></div></details>
+                          </>
                         )}
                       </div>
                     </div>
@@ -1435,7 +1580,7 @@ function App() {
                 {activity && (
                   <ActivityDetails
                     live
-                    activity={{ ...activity, durationMs: elapsed }}
+                    activity={{ ...activity, stage: sync?.activeActivity?.stage, corrections: sync?.activeActivity?.corrections, durationMs: elapsed }}
                   />
                 )}
                 <Markdown text={delta || "正在处理…"} />
@@ -1452,6 +1597,17 @@ function App() {
             ↓
           </button>
         )}
+        {!task.archived && !task.messages.length && (
+          <div className="composer-project">
+            <label className="project-context">
+              <Icon name="folder" size={14}/>
+              <select aria-label="新对话所在项目" value={task.projectId} onChange={e => void newChat(e.target.value)}>
+                {projects.map(p => <option key={p.id} value={p.id}>{p.title}</option>)}
+              </select>
+              <Icon name="down" size={12}/>
+            </label>
+          </div>
+        )}
         {!task.archived && (
           <form
             onSubmit={(e) => {
@@ -1459,30 +1615,23 @@ function App() {
               send();
             }}
           >
-            {!!queueByTask[task.id]?.length && (
+            {!!task.queue?.length && (
               <ul className="message-queue" aria-label="待发送消息">
-                {queueByTask[task.id].map((item) => (
+                {task.queue.map((item) => (
                   <li key={item.key}>
                     <span title={item.text}>{item.text}</span>
                     <button
                       type="button"
+                      disabled={item.steering}
                       onClick={() => {
-                        if (turns.current.has(task.id)) pause(task.id, item);
+                        if (!item.confirmSend && !item.readOnly && !item.text.startsWith("/") && (turns.current.has(task.id) || detachedTurn)) pause(task.id, item);
                         else {
-                          heldQueues.current.delete(task.id);
-                          setQueueByTask((all) => ({
-                            ...all,
-                            [task.id]: [
-                              item,
-                              ...(all[task.id] ?? []).filter(
-                                (m) => m.key !== item.key,
-                              ),
-                            ],
-                          }));
+
+                          updateQueue(task.id, items => [{ ...item, confirmSend: false }, ...items.filter(q => q.key !== item.key)]);
                         }
                       }}
                     >
-                      立即插话
+                      {item.steering ? "正在送达" : item.confirmSend ? "确认发送" : item.readOnly || item.text.startsWith("/") ? "优先排队" : pending || detachedTurn ? "纠正本轮" : "发送"}
                     </button>
                     <button
                       type="button"
@@ -1495,6 +1644,10 @@ function App() {
                 ))}
               </ul>
             )}
+            {task.queue?.some(item => item.confirmSend && !item.steering) && <button type="button"
+              onClick={() => updateQueue(task.id, items => items.map(item => item.steering ? item : { ...item, confirmSend: false }))}>
+              恢复待发送队列
+            </button>}
             {menu && (
               <div className="slash-menu" role="listbox">
                 {commands.map(([c, hint]) => (
@@ -1511,16 +1664,20 @@ function App() {
                 ))}
               </div>
             )}
+            {detachedTurn && sync?.activeActivity && <ActivityDetails live activity={{
+              ...sync.activeActivity, thinking: "", durationMs: elapsed,
+            }} />}
+            {targetRequest?.id === task.id && targetRequest.text === task.draft.trim() &&
+              <fieldset><legend>要调整哪条音轨？</legend>{ambiguousTracks(targetRequest.text, summary?.tracks ?? []).map(t =>
+                <button key={t.track_id} type="button" onClick={() => send(targetRequest.text.replace(gainTarget(targetRequest.text)![1], () => t.name),
+                  false, { track_id: t.track_id, revision: summary!.revision, verify: true })}>{t.name} · {t.track_id}</button>)}</fieldset>}
+            {sync?.historyNotice && <p role="status">{sync.historyNotice}</p>}
             {guidance && (
               <p role="status">
                 {guidance}{" "}
                 <button
                   type="button"
-                  onClick={() =>
-                    document
-                      .querySelector<HTMLButtonElement>(".model-trigger")
-                      ?.click()
-                  }
+                  onClick={()=>modelSettings.current?.open()}
                 >
                   打开模型设置
                 </button>
@@ -1529,7 +1686,7 @@ function App() {
             <textarea
               ref={composer}
               aria-label="创作想法"
-              placeholder="描述你的音乐，或输入 / 选择命令…"
+              placeholder="描述你想创作的音乐，输入 / 查看命令…"
               value={task.draft}
               onChange={(e) => {
                 patch({ draft: e.target.value });
@@ -1598,6 +1755,9 @@ function App() {
               }}
             />
             <footer>
+              <button type="button" popoverTarget="composer-tools" className="composer-plus" aria-label="添加到对话" title="添加到对话"><Icon name="plus"/></button>
+              <div id="composer-tools" popover="auto" className="composer-tools"
+                onClick={e=>{if((e.target as HTMLElement).closest("button"))e.currentTarget.hidePopover()}}>
               <button
                 type="button"
                 aria-label="选择参考音频"
@@ -1630,46 +1790,32 @@ function App() {
                   }
                 }}
               >
-                ＋
-              </button>
-              <ModelSettings
-                key={task.id}
-                settingsRef={modelSettings}
-                id={task.id}
-                onChanged={(ready) => {
-                  setModel(ready);
-                  if (ready) guide("");
-                }}
-              />
-              <select
-                className="style-trigger"
-                aria-label="回复风格"
-                title={REPLY_STYLES[replyStyle].description}
-                value={replyStyle}
-                onChange={(e) =>
-                  setReplyStyle(resolveReplyStyle(e.target.value))
-                }
-              >
-                {Object.values(REPLY_STYLES).map(
-                  ({ id, label, description }) => (
-                    <option key={id} value={id} title={description}>
-                      {label}
-                    </option>
-                  ),
-                )}
-              </select>
-              {pending && turns.current.get(task.id)?.cancellable && (
-                <button type="button" onClick={() => pause(task.id)}>
-                  暂停
+                <Icon name="sound"/>选择参考音频
+              </button><button type="button" onClick={()=>modelSettings.current?.open("skills")}><Icon name="layers"/>管理创作技能</button>
+              <button type="button" onClick={()=>modelSettings.current?.open("sounds")}><Icon name="sound"/>音源库</button></div>
+              <label className="assistant-mode" data-mode={task.chatMode ?? "edit"}>
+                <Icon name="shield" size={14}/>
+                <span aria-hidden="true">{task.chatMode === "ask" ? "仅提供建议" : "可编辑工程"}</span>
+                <Icon name="down" size={11}/>
+                <select aria-label="助手编辑权限" value={task.chatMode ?? "edit"}
+                  onChange={e => patch({chatMode: e.target.value as "edit" | "ask"})}>
+                  <option value="edit">可编辑工程</option>
+                  <option value="ask">仅提供建议</option>
+                </select>
+              </label>
+              {modelControls}
+              {(detachedTurn || (pending && turns.current.get(task.id)?.cancellable)) && (
+                <button className="stop-turn" type="button" title="停止当前回复 (Esc)" aria-label="停止当前回复" onClick={() => pause(task.id)}>
+                  <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><rect x="1" y="1" width="10" height="10" rx="2" fill="currentColor"/></svg>
                 </button>
               )}
-              <button
+              {(!(detachedTurn || (pending && turns.current.get(task.id)?.cancellable)) || !!task.draft.trim()) && <button className="submit-turn"
                 disabled={!task.draft.trim()}
                 aria-label="发送"
-                title={pending ? "加入待发送队列" : "发送"}
+                title={pending || detachedTurn ? "加入待发送队列" : "发送"}
               >
-                ↑
-              </button>
+                <Icon name="arrow" size={16}/>
+              </button>}
             </footer>
           </form>
         )}
@@ -1708,6 +1854,7 @@ function App() {
               id={task.id}
               generation={generation}
               invariants={sync?.invariants}
+              chatSelection={editorSelection}
               selection={selected?.id === task.id ? selected : undefined}
               onAdd={add}
               onRebind={(t) => {
