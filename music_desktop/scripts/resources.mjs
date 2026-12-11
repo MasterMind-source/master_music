@@ -1,0 +1,178 @@
+import { createHash } from "node:crypto";
+import {
+  mkdir,
+  rm,
+  copyFile,
+  rename,
+  readFile,
+  readdir,
+  writeFile,
+} from "node:fs/promises";
+import path from "node:path";
+import { build } from "esbuild";
+const root = path.resolve(import.meta.dirname, ".."),
+  out = path.join(root, "build/runtime");
+await mkdir(out, { recursive: true });
+const engine =
+  process.platform === "win32" ? "music-engine.exe" : "music-engine";
+const logo = "master_music_logo.png";
+let hasLogo = true;
+try {
+  await copyFile(
+    path.resolve(root, "../music_agent_core/assets", logo),
+    path.join(out, logo),
+  );
+} catch (error) {
+  if (error.code !== "ENOENT") throw error;
+  hasLogo = false;
+  await rm(path.join(out, logo), { force: true });
+}
+const results = await Promise.all([
+  copyFile(
+    path.resolve(root, "../music_engine/target/release", engine),
+    path.join(out, engine + "." + process.pid),
+  ).then(() =>
+    rename(path.join(out, engine + "." + process.pid), path.join(out, engine)),
+  ),
+  copyFile(
+    process.env.HME_FLUIDR3_GM_SF2 || "/usr/share/soundfonts/FluidR3_GM.sf2",
+    path.join(out, "FluidR3_GM.sf2"),
+  ),
+  copyFile(
+    path.join(root, "licenses/FluidR3.txt"),
+    path.join(out, "FluidR3.txt"),
+  ),
+  copyFile(
+    path.resolve(root, "../contracts/sound-registry/open_sound_index.json"),
+    path.join(out, "open_sound_index.json"),
+  ),
+  build({
+    entryPoints: [
+      path.resolve(root, "../music_integration/packages/mcp-server/index.ts"),
+    ],
+    metafile: true,
+    bundle: true,
+    platform: "node",
+    format: "esm",
+    target: "node22",
+    banner: {
+      js: "import {createRequire as nativeRequire} from 'node:module';const require=nativeRequire(import.meta.url);",
+    },
+    outfile: path.join(out, "mcp.mjs"),
+  }),
+  build({
+    entryPoints: [path.join(root, "src/pi-worker.mjs")],
+    metafile: true,
+    bundle: true,
+    platform: "node",
+    format: "esm",
+    target: "node22",
+    banner: {
+      js: "import {createRequire as workerRequire} from 'node:module';const require=workerRequire(import.meta.url);",
+    },
+    outfile: path.join(out, "pi-worker.mjs"),
+  }),
+  build({
+    entryPoints: [path.resolve(root, "src/backend-entry.ts")],
+    metafile: true,
+    bundle: true,
+    platform: "node",
+    format: "esm",
+    target: "node22",
+    outfile: path.join(out, "session.mjs"),
+  }),
+]);
+
+const notices = path.join(out, "notices");
+await mkdir(notices, { recursive: true });
+const packages = new Map();
+for (const result of results) {
+  for (const input of Object.keys(result?.metafile?.inputs ?? {})) {
+    let dir = path.dirname(path.resolve(input));
+    while (dir.includes("node_modules")) {
+      let meta;
+      try {
+        meta = JSON.parse(
+          await readFile(path.join(dir, "package.json"), "utf8"),
+        );
+      } catch {}
+      if (meta?.name && meta.version) {
+        const key = meta.name + "@" + meta.version;
+        if (!packages.has(key)) {
+          const files = (await readdir(dir, { withFileTypes: true })).filter(
+            (e) =>
+              e.isFile() &&
+              /^(license|licence|copying|notice)(\.|$)/i.test(e.name),
+          );
+          const copied = [];
+          for (const f of files) {
+            const local = key.replace(/[^a-z0-9_.-]/gi, "_") + "-" + f.name;
+            await copyFile(path.join(dir, f.name), path.join(notices, local));
+            copied.push("notices/" + local);
+          }
+          packages.set(key, {
+            name: meta.name,
+            version: meta.version,
+            license: meta.license ?? "NOASSERTION",
+            notices: copied,
+          });
+        }
+        break;
+      }
+      dir = path.dirname(dir);
+    }
+  }
+}
+const decoderFiles = [];
+const decoderDir = path.join(out, "decoders");
+await rm(decoderDir, { force: true, recursive: true });
+if (process.env.MUSIC_DECODER_DIR) {
+  const source = process.env.MUSIC_DECODER_DIR;
+  const exe = process.platform === "win32" ? ".exe" : "";
+  await mkdir(decoderDir);
+  // The build input must contain the upstream redistribution notices alongside standalone tools.
+  for (const file of ["ffprobe" + exe, "ffmpeg" + exe, "LICENSE.txt"]) {
+    await copyFile(path.join(source, file), path.join(decoderDir, file));
+    decoderFiles.push("decoders/" + file);
+  }
+}
+const decoderProvider = decoderFiles.length
+  ? "bundled"
+  : process.platform === "linux"
+    ? "distribution:/usr/bin"
+    : "unavailable";
+const assets = [];
+for (const name of [
+  engine,
+  ...(hasLogo ? [logo] : []),
+  ...decoderFiles,
+  "FluidR3_GM.sf2",
+  "FluidR3.txt",
+  "mcp.mjs",
+  "session.mjs",
+  "pi-worker.mjs",
+  "open_sound_index.json",
+]) {
+  const bytes = await readFile(path.join(out, name));
+  assets.push({
+    name,
+    bytes: bytes.length,
+    sha256: createHash("sha256").update(bytes).digest("hex"),
+  });
+}
+await writeFile(
+  path.join(out, "runtime-manifest.json"),
+  JSON.stringify(
+    {
+      assets,
+      decoder_provider: decoderProvider,
+      engine_license: "LGPL-2.1-or-later",
+      soundfont_notice: "FluidR3.txt",
+      bundled_js_packages: [...packages.values()].sort((a, b) =>
+        a.name.localeCompare(b.name),
+      ),
+    },
+    null,
+    2,
+  ),
+);

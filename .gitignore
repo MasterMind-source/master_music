@@ -26,3 +26,5 @@ docs/r00-evidence/
 music_engine/.local/
 music_engine/wave0/
 host_pi_snapshots/
+
+/music_desktop/out/

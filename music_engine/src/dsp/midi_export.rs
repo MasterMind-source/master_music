@@ -52,6 +52,8 @@ fn track(mut events: Vec<Event>) -> Res<Vec<u8>> {
 }
 pub fn encode(p: &Project, c: &Catalog) -> Res<Vec<u8>> {
     p.validate()?;
+    let expanded = crate::model::clips::playback(p);
+    let p = &*expanded;
     let midi: Vec<_> = p.tracks.iter().filter(|t| t.kind == "midi").collect();
     let count = u16::try_from(midi.len() + 1).map_err(|_| "midi_export_failed")?;
     let mut event_budget = MAX_EVENTS;

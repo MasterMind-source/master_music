@@ -146,11 +146,22 @@ pub fn apply(
     let mut reserved: HashSet<u64> = p
         .tracks
         .iter()
-        .flat_map(|t| t.notes.iter().map(|n| n.note_id))
+        .flat_map(|t| {
+            t.notes
+                .iter()
+                .chain(t.clips.iter().flat_map(|c| c.notes.iter()))
+                .map(|n| n.note_id)
+        })
         .collect();
     if let Some(tracks) = input["tracks"].as_array() {
         for t in tracks {
-            if let Some(notes) = t["notes"].as_array() {
+            for notes in t["notes"].as_array().into_iter().chain(
+                t["clips"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|c| c["notes"].as_array()),
+            ) {
                 for n in notes {
                     if n.get("note_id").is_some() {
                         reserved.insert(integer(n, "note_id", (1u64 << 53) - 1, "invalid_notes")?);
@@ -182,6 +193,7 @@ pub fn apply(
                     "cc",
                     "automation",
                     "effects",
+                    "clips",
                     "audio_regions",
                 ],
             )?;
@@ -298,6 +310,14 @@ pub fn apply(
                     });
                 }
             }
+            if let Some(clips) = v.get("clips") {
+                t.clips = serde_json::from_value(clips.clone()).map_err(|_| "invalid_clip")?;
+                for note in t.clips.iter().flat_map(|c| &c.notes) {
+                    p.next_note_id = p
+                        .next_note_id
+                        .max(note.note_id.checked_add(1).ok_or("invalid_notes")?);
+                }
+            }
             if let Some(regions) = v.get("audio_regions") {
                 let mut parsed = vec![];
                 for r in regions.as_array().ok_or("invalid_audio_regions")? {
@@ -372,9 +392,11 @@ pub fn apply(
                 && (t
                     .notes
                     .iter()
+                    .chain(t.clips.iter().flat_map(|c| &c.notes))
                     .any(|n| (n.channel == 9) != (b.midi_channel == 9))
                     || t.cc
                         .iter()
+                        .chain(t.clips.iter().flat_map(|c| &c.cc))
                         .any(|n| (n.channel == 9) != (b.midi_channel == 9))
                     || t.automation
                         .iter()

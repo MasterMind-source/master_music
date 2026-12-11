@@ -1,3 +1,4 @@
+mod copy_project;
 use crate::{
     dsp::midi_export,
     model::*,
@@ -39,6 +40,11 @@ fn options(
 }
 pub fn run(args: &[String]) -> Res<Value> {
     match args.first().map(String::as_str) {
+        Some("copy-project") if args.len() == 3 || args.len() == 4 => copy_project::copy(
+            Path::new(&args[1]),
+            Path::new(&args[2]),
+            args.get(3).map(Path::new),
+        ),
         Some("validate") => {
             if args.len() != 2 {
                 return err("invalid_cli_arguments");

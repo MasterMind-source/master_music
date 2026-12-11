@@ -15,6 +15,9 @@ pub fn edit(p: &mut Project, q: &Value, range: bool) -> Res<Value> {
     if t.kind != "midi" {
         return err("track_missing");
     }
+    if !t.clips.is_empty() {
+        return err("clip_target_required");
+    }
     let ch = t.sound_binding.as_ref().map_or(0, |b| b.midi_channel);
     let range = range || boolean(q, "range_replace", false)?;
     let (start, end) = if range {

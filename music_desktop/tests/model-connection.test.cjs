@@ -1,0 +1,278 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs/promises");
+const os = require("node:os");
+const path = require("node:path");
+const { modelConnection } = require("../dist/model-connection");
+test("ww selects the exact model, persists overrides and rereads credentials without copying them", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "music-model-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  await fs.mkdir(path.join(root, "data/api"), { recursive: true });
+  const ww = path.join(root, "data/api/ww.env");
+  const write = (key) =>
+    fs.writeFile(
+      ww,
+      "API_BASE_URL=https://example.invalid/v1\nAPI_MODEL=old\nAPI_PROTOCOL=openai-chat\nAPI_KEY=" +
+        key,
+    );
+  await write("fake-one");
+  const load = () => modelConnection(root, root, {});
+  assert.deepEqual((await load().current()).info, {
+    source: "ww",
+    modelId: "gpt-6.2-sol",
+  });
+  await load().setModel("different");
+  await write("fake-two");
+  assert.equal((await load().current()).config.apiKey, "fake-two");
+  assert.equal((await load().current()).info.modelId, "different");
+  assert.deepEqual(
+    JSON.parse(await fs.readFile(path.join(root, "model-selection.json"))),
+    { modelId: "different" },
+  );
+  const other = path.join(root, "another.env");
+  await fs.writeFile(
+    other,
+    "API_BASE_URL=http://example.invalid\nAPI_MODEL=test",
+  );
+  await assert.rejects(load().selectFile(other), /HTTPS/);
+  assert.equal((await load().current()).info.modelId, "different");
+  await fs.writeFile(
+    other,
+    "API_BASE_URL=http://localhost:8090/v1\nAPI_MODEL=test",
+  );
+  assert.deepEqual(await load().selectFile(other), {
+    source: "another",
+    modelId: "test",
+  });
+  await load().selectWW();
+  assert.equal((await load().current()).info.modelId, "gpt-6.2-sol");
+});
+
+async function fixture(t, env = {}) {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "music-providers-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const load = () => modelConnection(root, root, env);
+  return { root, load, models: load() };
+}
+
+test("concurrent provider updates, active selection, origin-bound keys and delete survive reopening", async (t) => {
+  const { root, load, models } = await fixture(t);
+  const key = "fixture-old-key";
+  const draft = {
+    id: "first",
+    name: "First",
+    protocol: "openai-chat",
+    baseUrl: "https://example.invalid/v1",
+    modelId: "a",
+    apiKey: key,
+  };
+  await Promise.all([
+    models.saveProvider(draft),
+    load().saveProvider({ id: "second", preset: "ollama" }),
+  ]);
+  await assert.rejects(models.saveProvider({ ...draft, id: { apiKey: key } }));
+  await assert.rejects(
+    models.saveProvider({ ...draft, preset: { apiKey: key } }),
+  );
+  const file = path.join(root, "model-providers.json");
+  assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
+  const state = await load().listState();
+  assert.equal(state.activeProviderId, "first");
+  assert.equal(state.providers.length, 2);
+  assert.equal(state.providers[0].protocol, "openai-completions");
+  assert.equal(state.providers[0].hasApiKey, true);
+  assert.doesNotMatch(JSON.stringify(state), /fixture-old-key|"apiKey"/);
+  await models.saveProvider({
+    id: "first",
+    baseUrl: "https://example.invalid/other",
+    modelId: "b",
+  });
+  assert.deepEqual((await models.listState()).providers[0].models, ["a", "b"]);
+  assert.equal((await models.current()).config.apiKey, key);
+  await models.saveProvider({
+    id: "first",
+    baseUrl: "https://elsewhere.invalid",
+  });
+  assert.equal((await models.current()).config.apiKey, undefined);
+  await models.activateProvider("second");
+  assert.equal((await load().current()).config.modelId, "llama3.2");
+  assert.equal(
+    (await load().deleteProvider("second")).activeProviderId,
+    "first",
+  );
+  await models.deleteProvider("first");
+  assert.deepEqual(await load().listState(), {
+    activeProviderId: null,
+    providers: [],
+  });
+  await assert.rejects(models.activateProvider("missing"));
+});
+
+test("legacy environment and imported files reread keys without persisting them", async (t) => {
+  const env = {
+    MASTER_MUSIC_BASE_URL: "https://example.invalid/v1",
+    MASTER_MUSIC_MODEL: "legacy",
+    MASTER_MUSIC_API_KEY: "fixture-env-key",
+  };
+  const { models, root, load } = await fixture(t, env);
+  assert.deepEqual((await models.current()).info, {
+    source: "环境变量",
+    modelId: "legacy",
+  });
+  await models.setModel("override");
+  env.MASTER_MUSIC_API_KEY = "fixture-new-key";
+  assert.equal(
+    (await load().current()).config.apiKey,
+    env.MASTER_MUSIC_API_KEY,
+  );
+  const file = path.join(root, "other.env");
+  const write = (key) =>
+    fs.writeFile(
+      file,
+      "API_BASE_URL=https://other.invalid\nAPI_MODEL=claude\nAPI_PROTOCOL=anthropic-messages\nAPI_KEY=" +
+        key,
+    );
+  await write("fixture-imported-key");
+  await models.selectFile(file);
+  await write("fixture-rotated-key");
+  assert.equal((await load().current()).config.apiKey, "fixture-rotated-key");
+  const state = await models.listState();
+  assert.equal(
+    state.providers.find((p) => p.id === state.activeProviderId).envFile,
+    file,
+  );
+  assert.doesNotMatch(JSON.stringify(state), /fixture-|"apiKey"/);
+  for (const f of ["model-selection.json", "model-providers.json"])
+    assert.doesNotMatch(
+      await fs.readFile(path.join(root, f), "utf8"),
+      /fixture-|"apiKey"/,
+    );
+  await fs.writeFile(file, "API_MODEL=foo\nAPI_PROTOCOL=unsupported");
+  await assert.rejects(models.selectFile(file));
+  assert.equal(
+    (await models.listState()).activeProviderId,
+    state.activeProviderId,
+  );
+});
+
+test("probe and model discovery route all protocols, bound response size and refuse redirects", async (t) => {
+  const http = require("node:http");
+  const { models } = await fixture(t);
+  const calls = [];
+  let mode = "ok";
+  const server = http.createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    calls.push({
+      url: req.url,
+      method: req.method,
+      headers: req.headers,
+      body: body && JSON.parse(body),
+    });
+    if (mode === "large") return res.end("x".repeat(600000));
+    if (mode === "redirect") {
+      res.writeHead(307, { location: "/unexpected" });
+      return res.end();
+    }
+    if (mode === "denied") {
+      res.writeHead(401);
+      return res.end("fixture-secret");
+    }
+    res.setHeader("content-type", "application/json");
+    res.end(
+      JSON.stringify(
+        req.method === "POST"
+          ? { id: "result" }
+          : req.headers["x-goog-api-key"]
+            ? {
+                models: [
+                  { name: "models/model-1" },
+                  { name: "models/fixture-secret" },
+                ],
+              }
+            : { data: [{ id: "model-1" }, { id: "echo-fixture-secret" }] },
+      ),
+    );
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise((resolve) => server.close(resolve));
+  });
+  const base = "http://127.0.0.1:" + server.address().port;
+  assert.deepEqual(
+    await models.fetchModels({ baseUrl: base, apiKey: "fixture-secret" }),
+    { models: ["model-1"] },
+  );
+  for (const [wire, pathPrefix, route, authHeader] of [
+    ["openai-chat", "/v1", "/chat/completions", "authorization"],
+    ["openai-responses", "/v1", "/responses", "authorization"],
+    ["anthropic-messages", "/v1", "/messages", "x-api-key"],
+    [
+      "google-generative-ai",
+      "/v1beta",
+      "/models/model-1:generateContent",
+      "x-goog-api-key",
+    ],
+  ]) {
+    const draft = {
+      id: "mock",
+      name: "Mock",
+      baseUrl: base + pathPrefix,
+      modelId: "model-1",
+      protocol: wire,
+      apiKey: "fixture-secret",
+    };
+    await models.saveProvider(draft);
+    assert.deepEqual(await models.fetchModels("mock"), { models: ["model-1"] });
+    assert.equal(calls.at(-1).method, "GET");
+    assert.equal(calls.at(-1).url, pathPrefix + "/models");
+    const probe = await models.testProvider({ id: "mock" });
+    assert.equal(probe.ok, true);
+    assert.equal(probe.status, 200);
+    assert.ok(probe.latencyMs >= 0);
+    assert.equal(calls.at(-1).url, pathPrefix + route);
+    assert.equal(calls.at(-1).method, "POST");
+    for (const call of calls.slice(-2)) {
+      assert.equal(
+        call.headers[authHeader],
+        authHeader === "authorization"
+          ? "Bearer fixture-secret"
+          : "fixture-secret",
+      );
+      if (wire === "anthropic-messages")
+        assert.equal(call.headers["anthropic-version"], "2023-06-01");
+    }
+  }
+  const n = calls.length;
+  mode = "redirect";
+  assert.equal((await models.testProvider("mock")).ok, false);
+  assert.equal(calls.length, n + 1);
+  mode = "denied";
+  const denied = await models.testProvider("mock");
+  assert.equal(denied.status, 401);
+  assert.doesNotMatch(denied.message, /fixture-secret/);
+  mode = "large";
+  assert.match((await models.fetchModels("mock")).message, /大小/);
+});
+
+test("provider context window and output overrides persist, validate and clear independently", async (t) => {
+  const { models, load } = await fixture(t);
+  await models.saveProvider({
+    id: "limits", name: "Limits", modelId: "model", baseUrl: "https://example.invalid/v1",
+    contextWindow: 64000, maxTokens: 8000,
+  });
+  const saved = await load().current();
+  assert.equal(saved.config.contextWindow, 64000);
+  assert.equal(saved.config.maxTokens, 8000);
+  const { providers } = await load().listState();
+  assert.equal(providers[0].contextWindow, 64000);
+  assert.equal(providers[0].maxTokens, 8000);
+  await assert.rejects(models.saveProvider({ id: "limits", maxTokens: 64000 }), /最大输出/);
+  await assert.rejects(models.saveProvider({ id: "limits", contextWindow: 1023 }), /上下文窗口/);
+  await models.saveProvider({ id: "limits", maxTokens: null });
+  assert.equal((await models.current()).config.contextWindow, 64000);
+  assert.equal((await models.current()).config.maxTokens, undefined);
+  await models.saveProvider({ id: "limits", contextWindow: null });
+  assert.equal((await models.current()).config.contextWindow, undefined);
+});

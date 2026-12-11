@@ -103,6 +103,12 @@ pub struct Synth {
 }
 
 impl Synth {
+    /// Advance whole silent blocks without allocating an output buffer.
+    /// Returns false without changing state when effects, voices or pending samples need rendering.
+    pub fn advance_silence(&mut self, frames: usize) -> bool {
+        self.core.advance_silence(frames)
+    }
+
     /// Creates a new synthesizer object.
     ///
     /// As soon as the synthesizer is created, it will start playing.

@@ -1,0 +1,80 @@
+export type ManualEdit = {
+  seq: number;
+  revision: number;
+  summary: string;
+  trackId?: string;
+  timestamp: number;
+};
+export type ChatToolEvent = {
+  type: "tool-event";
+  callId: string;
+  name: string;
+  phase: "start" | "done" | "error";
+  label: string;
+  summary: string;
+  startedAt: number;
+  durationMs?: number;
+  errorCode?: string;
+  turnId?: string;
+};
+export type SyncState = {
+  revision: number;
+  pendingManualEdits: ManualEdit[];
+  invariants?: MusicInvariantsView;
+  contextUsage?: ContextUsage;
+  lastCommittedTurnId?: string;
+  lastTurnOutcome?: TurnOutcome;
+};
+
+export type ContextUsage = {
+  estimatedTokens: number;
+  measuredTokens?: number;
+  calibration?: number;
+  contextWindow: number;
+  percent: number;
+  compactedCount: number;
+  lastCompactedAt?: number;
+};
+export type ChatFailure = {
+  code: string;
+  message: string;
+  retryable: boolean;
+  resume?: boolean;
+};
+export type TurnOutcome = {
+  status: "completed" | "aborted" | "failed";
+  text: string;
+  failure?: ChatFailure;
+};
+export type ChatProgress =
+  | { type: "delta-reset"; textLength: number; thinkingLength: number }
+  | { type: "status"; phase: "retrying" | "compacting"; message: string }
+  | { type: "failure"; failure: ChatFailure };
+export type MusicInvariantsView = {
+  key: string;
+  mode: "major" | "minor";
+  activeStyleId?: string;
+  activeFormId?: string;
+  songStage: string;
+  sections: readonly {
+    id?: string;
+    name: string;
+    start_bar: number;
+    end_bar: number;
+  }[];
+  lockedScopes: readonly {
+    scope_id: string;
+    target: string;
+    start_bar: number;
+    end_bar: number;
+    reason: string;
+  }[];
+  trackRoles: Readonly<Record<string, string>>;
+};
+
+export type LockScopeInput = {
+  target: string;
+  start_bar: number;
+  end_bar: number;
+  reason?: string;
+};

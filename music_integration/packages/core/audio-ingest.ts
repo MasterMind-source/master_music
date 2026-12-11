@@ -90,9 +90,12 @@ async function collectDecoder(
 ): Promise<Buffer> {
   if (signal.aborted) throw decodeError('audio_decode_cancelled');
   if (deadline <= performance.now()) throw decodeError('audio_decode_timeout');
-  const child = spawn(executable, args, {
+  const dir=process.env.HME_DECODER_DIR;
+  if(dir && !path.isAbsolute(dir))throw unavailable();
+  const binary=dir?path.join(dir,executable+(process.platform==='win32'?'.exe':'')):executable;
+  const child = spawn(binary, args, {
     shell: false, detached: true, cwd,
-    env: { PATH: process.env.PATH || '/usr/bin:/bin', LANG: 'C', LC_ALL: 'C' },
+    env: { ...(process.env.SystemRoot?{SystemRoot:process.env.SystemRoot}:{}), PATH: process.env.PATH || '/usr/bin:/bin', LANG: 'C', LC_ALL: 'C' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   const group = registry.register(child);

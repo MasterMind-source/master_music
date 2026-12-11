@@ -44,12 +44,6 @@ export function createMusicToolExecutor(
       tool === "music_style" && ["seam_list", "list"].includes(String(params.action));
     return query ? JSON.stringify([tool, canonical(params)]) : undefined;
   };
-  const hasWriteStep = (steps: unknown): boolean => Array.isArray(steps) && steps.some((step: any) => {
-    if (!step || typeof step !== "object") return false;
-    const name = String(step.op ?? step.tool ?? step.tool_name ?? step.name ?? "");
-    const input = { ...(step.arguments ?? step.args ?? step.params ?? step.input), ...step };
-    return name === "music_batch" ? hasWriteStep(input.steps) : !isReadOnlyMusicTool(name, input);
-  });
   const execute = (
     tool: string,
     params: Record<string, unknown>,
@@ -59,8 +53,7 @@ export function createMusicToolExecutor(
     const readOnly = isReadOnlyMusicTool(tool, params);
     const audioRequest = !!projectIndependentOperation(tool, params);
     const cacheCandidate = cacheKey(tool, params);
-    const batchHasWrite = tool === "music_batch" && hasWriteStep(params.steps);
-    if (!readOnly || batchHasWrite) readCache.clear();
+    if (!readOnly) readCache.clear();
     if (!readOnly) pendingWrites++;
     const dispatch = async (): Promise<CapabilityResponse> => {
       const arrangerStage = tool === "music_arrange" && params.action === "apply_arranger_stage";

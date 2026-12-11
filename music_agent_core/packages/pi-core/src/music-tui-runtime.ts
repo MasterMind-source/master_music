@@ -1,10 +1,11 @@
+import { createProjectSession } from "./project-session.ts";
 import { randomUUID } from "node:crypto";
 import { SoundInstaller } from "./sound-installer.ts";
 import { registerWorkbenchTools } from "./tui-music-tools.ts";
 import { lstat, mkdir, readdir, readFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
-import type { CapabilityPort, CapabilityOperation, CapabilityResponse } from "../../integration-port/src/index.ts";
+import type { CapabilityPort, CapabilityResponse } from "../../integration-port/src/index.ts";
 import { RuntimeEngine } from "../../runtime-core/src/runtime.ts";
 import { assertIsolatedPath, redactSecretsAndHostPaths } from "../../runtime-core/src/security.ts";
 import type { IsolatedPreferenceStore } from "../../runtime-core/src/preferences.ts";
@@ -18,7 +19,7 @@ import { normalizeAudioPathsInPrompt } from "../../runtime-core/src/audio-refere
 import type { LocalAudioPlayer } from "../../runtime-core/src/local-player.ts";
 import type { WorkbenchStateStore } from "../../runtime-core/src/workbench-state.ts";
 import { AUDIO_READING_GUIDANCE, WorkbenchCommands, type Summary, type WorkbenchNotify } from "./workbench-commands.ts";
-import { buildContextWithSystemHook, buildSessionBeforeCompactHook, createAutoFallbackController, getFallbackTarget, CODING_TOOLS, registerMusicSessionSecurity, V2_OP_MAP } from "./pi-session-bridge.ts";
+import { buildContextWithSystemHook, buildSessionBeforeCompactHook, createAutoFallbackController, getFallbackTarget, CODING_TOOLS, registerMusicSessionSecurity } from "./pi-session-bridge.ts";
 import { installBuiltinCommandOverrides, registerSlashCommands } from "./slash-commands.ts";
 import { loadIsolatedPi } from "./real-pi.ts";
 import { APP_NAME, renderMasterMusicHeader, type MasterMusicHeaderInfo } from "./branding.ts";
@@ -111,7 +112,7 @@ export interface PiMusicInteractiveHandle {
   readonly close: () => Promise<void>;
 }
 
-const opMap: Record<string, string> = V2_OP_MAP;
+
 
 /**
  * Mount the real isolated Pi v1.7.0 InteractiveMode with master_music tools,
@@ -243,11 +244,10 @@ export async function createPiMusicInteractiveSession(options: PiMusicInteractiv
     onCacheHit: (_key, name) => budget.recordToolCall(name, { cacheHit: true }),
     onCacheMiss: (name) => budget.recordToolCall(name),
   });
+  const projectSession = options.capabilityPort && createProjectSession(options.capabilityPort, executeMusicTool);
   const invokeCommand = async (name: string, operationId: string, input: Record<string, unknown>): Promise<CapabilityResponse> => {
-    if (!options.capabilityPort) throw new Error("请以 --mode mcp 启动以使用工程工具");
-    const result = await executeMusicTool(name, input, {
-      operation: opMap[name] as CapabilityOperation, operation_id: operationId, input,
-    }, (request) => options.capabilityPort!.invoke(request));
+    if (!projectSession) throw new Error("请以 --mode mcp 启动以使用工程工具");
+    const result = await projectSession.invoke(name, operationId, input);
     if (result.status !== "succeeded") {
       const body = capabilityResultBody(result);
       if (name === "music_arrange" && input.action === "rearrange_with_style" && result.error_code === "pack_role_missing") return result;

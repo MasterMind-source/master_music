@@ -47,6 +47,20 @@ impl OutputBuffer {
 }
 
 impl Core {
+    // Preserve the scheduler clock. Partial internal blocks and effect tails must be consumed normally.
+    pub(crate) fn advance_silence(&mut self, frames: usize) -> bool {
+        if frames % BUFSIZE != 0
+            || self.output.cur != BUFSIZE
+            || self.settings.reverb_active
+            || self.settings.chorus_active
+            || self.voices.iter_mut().any(|v| v.is_playing())
+        {
+            return false;
+        }
+        self.ticks += frames;
+        true
+    }
+
     /// clean the audio buffers
     fn clear_buffers(&mut self) {
         self.output

@@ -1,10 +1,15 @@
 import { projectIndependentOperation } from "../../integration-port/src/audio-operation.ts";
+import { normalizeBatchSteps } from "./context-optimizer.ts";
 
 export function isReadOnlyMusicTool(tool: string, params: Record<string, unknown>): boolean {
   if (projectIndependentOperation(tool, params) === "audio_transcription_providers") return true;
   if (tool === "music_style" && ["save_reference_bundle", "invalidate_reference_bundles"].includes(String(params.action))) return false;
   if (params.save_as !== undefined || params.save === true || params.output_artifact !== undefined) return false;
   if (projectIndependentOperation(tool, params)) return true;
+  if (tool === "music_batch") {
+    const steps = normalizeBatchSteps(params.steps);
+    return steps.length > 0 && steps.every((step) => isReadOnlyMusicTool(String(step.op), step));
+  }
   if (["music_inspect", "music_session_summary", "music_discover", "music_sound_catalog", "music_analyze_audio", "music_analyze_midi"].includes(tool)) return true;
   if (tool === "music_analyze") return params.mode === "audio_read" || (params.mode !== "stem_audit" && (params.mode !== "style_profile" || !params.save_as));
   const action = String(params.action ?? "");

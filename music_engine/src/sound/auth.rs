@@ -2,7 +2,6 @@ use crate::{model::*, state};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -21,13 +20,28 @@ impl FileIdentity {
         if !m.is_file() {
             return err(code);
         }
-        Ok(Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        #[cfg(unix)]
+        return Ok(Self {
             dev: m.dev(),
             ino: m.ino(),
             len: m.len(),
             mtime: (m.mtime(), m.mtime_nsec()),
             ctime: (m.ctime(), m.ctime_nsec()),
-        })
+        });
+        #[cfg(windows)]
+        {
+            let (dev, ino, modified, changed) =
+                state::windows_file_identity(file).map_err(|_| code)?;
+            Ok(Self {
+                dev,
+                ino,
+                len: m.len(),
+                mtime: (modified, 0),
+                ctime: (changed, 0),
+            })
+        }
     }
 }
 

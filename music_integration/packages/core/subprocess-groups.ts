@@ -1,4 +1,6 @@
-import type { ChildProcess } from 'node:child_process';
+import {execFile,type ChildProcess} from 'node:child_process';
+import path from 'node:path';
+import {promisify} from 'node:util';
 import { IntegrationError } from './contracts.js';
 
 export interface SubprocessGroup {
@@ -40,6 +42,14 @@ export class SubprocessGroupRegistry {
 
   private async stopGroup({ child, closed }: SubprocessGroup): Promise<void> {
     const pid = child.pid;
+    if(process.platform==='win32'){
+      if(pid&&child.exitCode===null&&child.signalCode===null){
+        const system=process.env.SystemRoot;if(!system)throw new IntegrationError('execution_failed','windows_system_root_missing');
+        await promisify(execFile)(path.join(system,'System32','taskkill.exe'),['/PID',String(pid),'/T','/F'],{windowsHide:true,timeout:5000})
+          .catch(error=>{if(child.exitCode===null&&child.signalCode===null)throw error;});
+      }
+      await closed;return;
+    }
     if (!pid || !signalGroup(pid, 'SIGTERM')) { await closed; return; }
     const grace = AbortSignal.timeout(500);
     // A detached group's leader may exit ahead of its children.
@@ -57,7 +67,7 @@ export class SubprocessGroupRegistry {
   }
 
   async release(group: SubprocessGroup): Promise<void> {
-    if (group.stopping || (group.child.pid && signalGroup(group.child.pid, 0))) await this.terminate(group);
+    if (group.stopping || (process.platform==='win32'?group.child.exitCode===null&&group.child.signalCode===null:group.child.pid && signalGroup(group.child.pid, 0))) await this.terminate(group);
     this.groups.delete(group);
   }
 

@@ -184,6 +184,15 @@ function checkSingleMutationLock(
     return checkArrangementTracks(memory, toolName, arrangerRange(snap, params), params, true);
   }
 
+  if(toolName==="music_arrange" && (action==="desktop_edit"||action==="import_audio")){
+    // Undo/redo may include another track. A clip's source coordinates cannot prove that a locked bar is unaffected.
+    const steps=Array.isArray(params.edit_steps)?params.edit_steps:[];
+    const targets=action==="desktop_edit"&&params.edit_action!=="apply"||steps.some(s=>s?.op==="track_reorder")?["all"]:
+      [String(params.track_id??"all"),...steps.flatMap(s=>typeof s?.destination_track_id==="string"?[s.destination_track_id]:[])];
+    for(const target of targets){const locks=memory.findOverlappingLocks(target,0,Infinity);
+      if(locks.length)return {blocked:true,tool:toolName,target,start_bar:0,end_bar:Math.max(...locks.map(l=>l.end_bar)),locks};}
+    return undefined;
+  }
   const rearrange = toolName === "music_arrange" && action === "rearrange_with_style";
   const restoreArrangement = toolName === "music_project" && action === "checkpoint_restore" && params.rearrangement_only === true;
   if (rearrange || restoreArrangement) {
@@ -228,7 +237,7 @@ function checkSingleMutationLock(
   let target: string | undefined;
   if (toolName === "music_revise" || toolName === "music_midi_range_replace" || toolName === "music_midi_edit") {
     target = typeof params.track_id === "string" ? params.track_id : "all";
-  } else if (toolName === "music_arrange" && (action === "edit_midi" || action === "expand_chords")) {
+  } else if (toolName === "music_arrange" && (action === "edit_midi" || action === "expand_chords" || action === "desktop_edit")) {
     target = typeof params.track_id === "string" ? params.track_id : "all";
   } else if (toolName === "music_project" && action === "cherry_pick") {
     target = typeof params.track_id === "string" ? params.track_id : "all";
@@ -241,7 +250,7 @@ function checkSingleMutationLock(
   const { startBar, endBar } = resolveMutationBarRange(params, beatsPerBar, snap.bpm);
   const ranges: Array<[number, number, boolean?]> =
     toolName === "music_midi_edit" || action === "edit_midi" ? midiEventRanges(params, beatsPerBar) :
-    action === "checkpoint_restore" ? [[0, Infinity]] :
+    (action === "checkpoint_restore" || action === "desktop_edit") ? [[0, Infinity]] :
     action === "expand_chords" ? [chordWriteRange(params, beatsPerBar, snap.bpm)] : [[startBar, endBar]];
   for (const [start, end, point] of ranges) {
     if (!point && end <= start) continue;

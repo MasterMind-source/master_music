@@ -1,0 +1,2261 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { barAt, barBeat, beatSeconds, secondsBeat } from "./transport";
+import type {
+  Summary,
+  Track,
+  Clip,
+  Region,
+  Checkpoint,
+  ImportedSample,
+} from "./desktop-types";
+import { PianoRoll } from "./piano-roll";
+import type { MusicInvariantsView } from "./sync-types";
+export const colors = [
+  "#e4e4e7",
+  "#eeeeef",
+  "#dcdcdf",
+  "#f4f4f5",
+  "#e8e8ea",
+  "#d4d4d8",
+];
+type Lane = { track: Track; clips: Clip[]; regions: Region[] };
+type Pick = { track: string; clip?: string; region?: string };
+type Step = Record<string, unknown>;
+type Snap = "bar" | "beat" | "quarter" | "off";
+type DragPreview = {
+  start: number;
+  length: number;
+  lane: number;
+  kind: "move" | "resize" | "create" | "sample";
+  invalid?: boolean;
+  copy?: boolean;
+};
+const minimumClipLength = 1 / 960;
+
+function MixerFader({
+  label,
+  trackName,
+  min,
+  max,
+  value,
+  display,
+  disabled,
+  commit,
+}: {
+  label: string;
+  trackName: string;
+  min: number;
+  max: number;
+  value: number;
+  display: (value: number) => string;
+  disabled: boolean;
+  commit: (value: number) => void;
+}) {
+  const [draft, setDraft] = useState(value);
+  useEffect(() => setDraft(value), [value, disabled]);
+  const finish = (input: HTMLInputElement) => {
+    if (!disabled && Number(input.value) !== value) commit(Number(input.value));
+  };
+  return (
+    <label
+      className="mixer-fader"
+      title={`双击重置${label}`}
+      onDoubleClick={() => {
+        if (!disabled) {
+          setDraft(0);
+          if (value !== 0) commit(0);
+        }
+      }}
+    >
+      <span>{label}</span>
+      <input
+        type="range"
+        aria-label={trackName + " " + label}
+        min={min}
+        max={max}
+        step={0.1}
+        value={draft}
+        disabled={disabled}
+        onChange={(event) => setDraft(Number(event.currentTarget.value))}
+        onPointerUp={(event) => finish(event.currentTarget)}
+        onPointerCancel={() => setDraft(value)}
+        onKeyUp={(event) => finish(event.currentTarget)}
+        onBlur={(event) => finish(event.currentTarget)}
+      />
+      <output>{display(draft)}</output>
+    </label>
+  );
+}
+
+function barSpan(start: number, end: number) {
+  return `${Number((start + 1).toFixed(2))}–${Number(end.toFixed(2))} 小节`;
+}
+
+export function Arranger({
+  id,
+  generation,
+  invariants,
+  selection,
+  onAdd,
+  onRebind,
+}: {
+  id: string;
+  generation: number;
+  invariants?: MusicInvariantsView;
+  selection?: { track: string; click: number };
+  onAdd: () => void;
+  onRebind: (t: Track) => void;
+}) {
+  const [lanes, setLanes] = useState<Lane[]>([]),
+    [rev, setRev] = useState(0),
+    [timeline, setTimeline] = useState<Summary["timeline"]>();
+  const [saved] = useState(() => {
+    try {
+      return JSON.parse(localStorage.getItem("arranger-" + id) || "{}") ?? {};
+    } catch {
+      return {};
+    }
+  });
+  const [pick, setPick] = useState<Pick | undefined>(saved.pick),
+    [editing, setEditing] = useState(false),
+    [zoom, setZoom] = useState<number>(saved.zoom ?? 18);
+  useEffect(() => {
+    if (selection) {
+      setPick({ track: selection.track });
+      setEditing(false);
+    }
+  }, [selection]);
+  const [origin, setOrigin] = useState<number>(saved.origin ?? 0),
+    [head, setHead] = useState<number>(saved.head ?? 0);
+  const [snapMode, setSnapMode] = useState<Snap>("quarter");
+  const [popover, setPopover] = useState<"timeline" | "checkpoints">();
+  const [checkpoints, setCheckpoints] = useState<Checkpoint[]>([]);
+  const [restoreId, setRestoreId] = useState<string>();
+  function snap(value: number) {
+    const beat = Math.max(0, value);
+    if (snapMode === "bar" && timeline) {
+      const bar = barAt(timeline, beat);
+      const start = barBeat(timeline, bar),
+        end = barBeat(timeline, bar + 1);
+      return beat - start < end - beat ? start : end;
+    }
+    if (snapMode === "off") return beat;
+    const unit = snapMode === "beat" ? 1 : 0.25;
+    return Math.round(beat / unit) * unit;
+  }
+  function nextSnapAfter(beat: number) {
+    if (snapMode === "bar" && timeline)
+      return barBeat(timeline, barAt(timeline, beat) + 1);
+    if (snapMode === "off") return beat + minimumClipLength;
+    const unit = snapMode === "beat" ? 1 : 0.25;
+    return (Math.floor(beat / unit) + 1) * unit;
+  }
+  function coordinate(beat: number) {
+    if (!timeline) return `第 ${beat + 1} 拍`;
+    const bar = barAt(timeline, beat);
+    const denominator =
+      timeline.meter_map?.filter((m) => m.beat <= beat).at(-1)?.denominator ??
+      timeline.denominator;
+    const within = 1 + ((beat - barBeat(timeline, bar)) * denominator) / 4;
+    const rounded = Number(within.toFixed(2));
+    const whole = Math.floor(rounded),
+      fraction = Number((rounded - whole).toFixed(2));
+    return `第 ${bar + 1}.${whole} 拍` + (fraction ? ` + ${fraction}` : "");
+  }
+  const [selectedOnly, setSelectedOnly] = useState(false);
+  const [mixer, setMixer] = useState(false);
+  const [clipMenu, setClipMenu] = useState<{ x: number; y: number }>();
+  const minimap = useRef<HTMLCanvasElement>(null);
+  const overviewDrag = useRef<{
+    pointer: number;
+    offset: number;
+    x: number;
+    moved: boolean;
+  } | null>(null);
+  const scopeTrack = selectedOnly ? pick?.track : undefined;
+  const [rangePreview, setRangePreview] = useState<[number, number]>();
+  const audio = useRef<HTMLAudioElement>(null);
+  const [playing, setPlaying] = useState(false);
+  const [transport, setTransport] = useState<{ range: [number, number]; loop: boolean }>(() => {
+    try {
+      return (
+        JSON.parse(localStorage.getItem("transport-" + id) || "null") ?? {
+          range: [1, 4],
+          loop: false,
+        }
+      );
+    } catch {
+      return { range: [1, 4], loop: false };
+    }
+  });
+  function setAuditionRange(range: [number, number], loop = transport.loop) {
+    if (range[0] !== transport.range[0] || range[1] !== transport.range[1])
+      audio.current?.pause();
+    setTransport({ range, loop });
+  }
+  function itemRange(start: number, end: number): [number, number] {
+    return [
+      barAt(timeline!, start) + 1,
+      barAt(timeline!, Math.max(start, end - 1e-7)) + 1,
+    ];
+  }
+  const lockedScopes = invariants?.lockedScopes;
+  const [playback, setPlayback] = useState<{
+    url: string;
+    revision: number;
+    timeline: Summary["timeline"];
+    seconds: number;
+    range: string;
+    trackId?: string;
+    trackName?: string;
+  }>();
+  const [rendering, setRendering] = useState(false);
+  useEffect(() => {
+    if (selectedOnly && playback?.trackId !== scopeTrack)
+      audio.current?.pause();
+  }, [selectedOnly, scopeTrack]);
+  useEffect(() => {
+    try {
+      localStorage.setItem("transport-" + id, JSON.stringify(transport));
+    } catch {}
+  }, [id, transport]);
+  const renderLock = useRef(false);
+  const failedAudition = useRef<
+    { trackId?: string; range: [number, number] } | undefined
+  >(undefined);
+  const [missing, setMissing] = useState<Track[]>([]);
+  const [volume, setVolume] = useState(0.8);
+  const [position, setPosition] = useState({ time: 0, duration: 0 });
+  const audioFailure = (error: unknown) =>
+    setError("试听播放失败 · " + String(error));
+  async function preflight(trackId?: string) {
+    const { tracks } = await window.desktop.summary(id);
+    const solo = tracks.some((track) => track.mix.solo);
+    const relevant = trackId
+      ? tracks.filter((t) => t.track_id === trackId)
+      : tracks.filter((t) => !t.mix.mute && (!solo || t.mix.solo));
+    if (trackId && !relevant.length) throw Error("音轨已不存在");
+    const unbound = relevant.filter(
+      (t) => t.kind === "midi" && !t.sound_binding,
+    );
+    const blocked = unbound.some((t) => t.note_count > 0);
+    setMissing(blocked ? unbound : []);
+    return !blocked;
+  }
+  async function renderRange(
+    recover = false,
+    trackId?: string,
+    range: [number, number] = transport.range,
+  ) {
+    if (!timeline || renderLock.current) return;
+    failedAudition.current = { trackId, range };
+    renderLock.current = true;
+    setRendering(true);
+    setError("");
+    try {
+      if (recover) {
+        if (trackId) {
+          const state = await window.desktop.summary(id);
+          const target = state.tracks.find(
+            (t) => t.track_id === trackId && !t.sound_binding,
+          );
+          if (target?.kind === "midi")
+            await window.desktop.bind(id, trackId, "gm.piano", state.revision);
+        } else {
+          await window.desktop.bindDefaults(id);
+        }
+        await refresh();
+        if (!alive.current) return;
+      }
+      if (!(await preflight(trackId)) || !alive.current) return;
+      const [a, b] = range;
+      const result = await window.desktop.renderUrl(id, a - 1, b, trackId);
+      if (alive.current) {
+        setPosition({ time: 0, duration: 0 });
+        setPlayback({
+          ...result,
+          timeline,
+          range: range.join("-"),
+          trackId,
+          trackName: lanes.find((l) => l.track.track_id === trackId)?.track
+            .name,
+          seconds: beatSeconds(timeline, barBeat(timeline, a - 1)),
+        });
+        setError("");
+      }
+    } catch (e) {
+      if (alive.current) {
+        setError(String(e));
+        if (recover) await refresh().catch(() => {});
+        if (recover || String(e).includes("instrument_missing"))
+          await preflight(trackId).catch(() => {});
+      }
+    } finally {
+      renderLock.current = false;
+      if (alive.current) setRendering(false);
+    }
+  }
+  const viewport = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (playing) return;
+    try {
+      localStorage.setItem(
+        "arranger-" + id,
+        JSON.stringify({ pick, zoom, origin, head }),
+      );
+    } catch {}
+  }, [pick, zoom, origin, head, id, playing]);
+  const [error, setError] = useState(""),
+    [busy, setBusy] = useState(false);
+  const [history, setHistory] = useState<Summary["edit_history"]>();
+  const canvas = useRef<HTMLCanvasElement>(null),
+    alive = useRef(true),
+    locked = useRef(false);
+  const drag = useRef<{
+    start: number;
+    lane: number;
+    track: string;
+    revision: number;
+    clip?: Clip;
+    region?: Region;
+    edge: boolean;
+  } | null>(null);
+  const [preview, setPreview] = useState<DragPreview>();
+  const [hover, setHover] = useState<string>();
+  const headerDrag = useRef<{ track: string; revision: number }>(null);
+  const [headerTarget, setHeaderTarget] = useState<string>();
+  const lane = lanes.find((l) => l.track.track_id === pick?.track),
+    clip = lane?.clips.find((c) => c.clip_id === pick?.clip);
+  const requests = useRef(0),
+    latestRefresh = useRef<Promise<void>>(null),
+    waves = useRef(new Map<string, Region[]>());
+  const loadArrangement = useCallback(async (token: number) => {
+    const s = await window.desktop.summary(id);
+    if (!alive.current || token !== requests.current) return;
+    const rows = await Promise.all(
+      s.tracks.map(async (track) =>
+        track.kind === "audio"
+          ? {
+              track,
+              clips: [],
+              regions: await loadRegions(track.track_id),
+            }
+          : {
+              track,
+              clips: (await window.desktop.clips(id, track.track_id)).clips,
+              regions: [],
+            },
+      ),
+    );
+    if (!alive.current || token !== requests.current) return;
+    async function loadRegions(t: string) {
+      const meta = (await window.desktop.regions(id, t)).regions,
+        old = waves.current.get(t) ?? [];
+      const key = (r: Region) =>
+        [r.region_id, r.source, r.offset_samples, r.length_samples].join("/");
+      const cached = new Map(old.map((r) => [key(r), r.peaks]));
+      if (!alive.current || token !== requests.current) return [];
+      if (meta.every((r) => cached.has(key(r))))
+        return meta.map((r) => ({ ...r, peaks: cached.get(key(r)) }));
+      return (await window.desktop.regions(id, t, true)).regions;
+    }
+    for (const r of rows)
+      if (r.track.kind === "audio")
+        waves.current.set(r.track.track_id, r.regions);
+    setHistory(s.edit_history);
+    setRev(s.revision);
+    setLanes(rows);
+    setTimeline(s.timeline);
+    setPick((p) =>
+      rows.some((r) => r.track.track_id === p?.track)
+        ? p
+        : rows[0]
+          ? { track: rows[0].track.track_id }
+          : undefined,
+    );
+  }, [id]);
+  const refresh = useCallback(() => {
+    const token = ++requests.current;
+    const request = loadArrangement(token).finally(() => {
+      // A tracks-changed notification can replace the read started by an
+      // edit. Keep the edit busy until the replacement has refreshed the UI.
+      if (alive.current && token !== requests.current)
+        return latestRefresh.current;
+    });
+    latestRefresh.current = request;
+    return request;
+  }, [loadArrangement]);
+  useEffect(() => {
+    alive.current = true;
+    refresh().catch((e) => {
+      if (alive.current) setError(String(e));
+    });
+    return () => {
+      alive.current = false;
+    };
+  }, [refresh, generation]);
+  const choose = (track: string, c?: Clip) => {
+    setPick({ track, clip: c?.clip_id });
+  };
+  const commit = async (
+    track: string,
+    steps: Step[],
+    action = "apply",
+    revision = rev,
+  ) => {
+    if (locked.current) return;
+    locked.current = true;
+    setBusy(true);
+    setError("");
+    try {
+      const result = await window.desktop.edit(
+        id,
+        track,
+        action,
+        steps,
+        revision,
+      );
+      await refresh();
+      const last = result.steps?.at(-1);
+      if (alive.current && (last?.clip_id || last?.region_id))
+        setPick({
+          track:
+            typeof steps.at(-1)?.destination_track_id === "string"
+              ? String(steps.at(-1)?.destination_track_id)
+              : track,
+          clip: last.clip_id,
+          region: last.region_id,
+        });
+    } catch (e) {
+      if (alive.current) {
+        setError(String(e));
+        await refresh().catch(() => {});
+      }
+    } finally {
+      locked.current = false;
+      if (alive.current) setBusy(false);
+    }
+  };
+  const left = 0,
+    row = 60,
+    top = 30;
+  const songEnd = Math.max(
+    0,
+    ...lanes.flatMap((l) => [
+      ...l.clips.map((c) => c.start + c.length),
+      ...l.regions.map((r) => r.end_beat),
+    ]),
+  );
+  const total = Math.max(64, songEnd + 8);
+  const [viewWidth, setViewWidth] = useState(600);
+  useEffect(() => {
+    const el = viewport.current;
+    if (!el) return;
+    const measure = () => setViewWidth(Math.max(1, el.clientWidth - 180));
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+  useEffect(() => {
+    if (viewport.current) viewport.current.scrollLeft = origin * zoom;
+  }, [zoom]);
+  const width = Math.max(viewWidth, Math.ceil(total * zoom));
+  const overviewEnd = Math.max(4, songEnd);
+  const overviewWindow = Math.min(overviewEnd, viewWidth / zoom);
+  const overviewOrigin = Math.min(
+    Math.max(0, overviewEnd - overviewWindow),
+    origin,
+  );
+  function panOverview(beat: number) {
+    if (viewport.current) {
+      const limited = Math.max(0, Math.min(overviewEnd - overviewWindow, beat));
+      viewport.current.scrollLeft = limited * zoom;
+    }
+  }
+  function fitSong() {
+    if (viewport.current) viewport.current.scrollLeft = 0;
+    setOrigin(0);
+    setZoom(Math.min(80, viewWidth / overviewEnd));
+  }
+  useEffect(() => {
+    const canvas = minimap.current;
+    const graph = canvas?.getContext("2d");
+    if (!canvas || !graph) return;
+    const scale = canvas.width / overviewEnd;
+    const stripe = 22 / Math.max(1, lanes.length);
+    graph.clearRect(0, 0, canvas.width, canvas.height);
+    lanes.forEach(({ clips, regions }, i) => {
+      graph.fillStyle = colors[i % colors.length];
+      const segments = [
+        ...clips.map((c) => [c.start, c.start + c.length]),
+        ...regions.map((r) => [r.start_beat, r.end_beat]),
+      ];
+      for (const [start, end] of segments)
+        graph.fillRect(
+          start * scale,
+          3 + stripe * i,
+          Math.max(2, (end - start) * scale),
+          Math.max(1, stripe - 1),
+        );
+    });
+    const x = overviewOrigin * scale;
+    const w = overviewWindow * scale;
+    graph.fillStyle = "#18181b22";
+    graph.fillRect(x, 0, w, 28);
+    graph.strokeStyle = "#71717a";
+    graph.strokeRect(x + 0.5, 0.5, Math.max(0, w - 1), 27);
+  }, [lanes, viewWidth, overviewEnd, overviewWindow, overviewOrigin]);
+  const w = viewWidth,
+    h = top + row * Math.max(lanes.length, 1);
+  useEffect(() => {
+    const g = canvas.current?.getContext("2d");
+    if (!g) return;
+    g.clearRect(0, 0, w, h);
+    g.fillStyle = "#f9f9fa";
+    g.fillRect(0, 0, w, top);
+    g.fillStyle = "#e4e4e7";
+    g.fillRect(0, top - 1, w, 1);
+    g.font = "600 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    const meters = timeline?.meter_map?.length
+      ? timeline.meter_map
+      : [
+          {
+            beat: 0,
+            numerator: timeline?.numerator ?? 4,
+            denominator: timeline?.denominator ?? 4,
+          },
+        ];
+    let bar = 1;
+    for (let i = 0; i < meters.length; i++) {
+      const m = meters[i],
+        end = Math.min(
+          origin + (w - left) / zoom,
+          meters[i + 1]?.beat ?? Infinity,
+        );
+      const step = (m.numerator * 4) / m.denominator,
+        skipped = Math.max(
+          0,
+          Math.ceil((Math.min(origin, end) - m.beat) / step),
+        );
+      bar += skipped;
+      for (let beat = m.beat + skipped * step; beat < end; beat += step) {
+        const x = left + (beat - origin) * zoom;
+        g.fillStyle = "#e4e4e7";
+        g.fillRect(x, 0, 1, h);
+        g.fillStyle = "#71717a";
+        g.fillText(String(bar++), x + 5, 17);
+      }
+    }
+    if (timeline) {
+      const a =
+          (barBeat(timeline, (rangePreview ?? transport.range)[0] - 1) -
+            origin) *
+          zoom,
+        b =
+          (barBeat(timeline, (rangePreview ?? transport.range)[1]) - origin) *
+          zoom;
+      g.fillStyle = transport.loop ? "#18181b" : "#a1a1aa";
+      g.beginPath();
+      g.roundRect(a, top - 6, Math.max(4, b - a), 4, 2);
+      g.fill();
+    }
+    for (let beat = Math.ceil(origin); beat < origin + w / zoom; beat++) {
+      g.fillStyle = "#f4f4f5";
+      g.fillRect((beat - origin) * zoom, top, 1, h - top);
+    }
+    function grip(right: number, y: number, width: number) {
+      if (!g || width < 15) return;
+      g.fillStyle = "#71717a";
+      g.fillRect(right - 6, y + 22, 1, 16);
+      g.fillRect(right - 3, y + 22, 1, 16);
+    }
+    lanes.forEach(({ track, clips, regions }, i) => {
+      const y = top + i * row;
+      g.fillStyle = i % 2 === 0 ? "#ffffff" : "#fafafa";
+      g.fillRect(0, y, w, row - 1);
+      g.fillStyle = "#ececef";
+      g.fillRect(0, y + row - 1, w, 1);
+      g.save();
+      g.beginPath();
+      g.rect(left, y, w - left, row);
+      g.clip();
+      for (const r of regions) {
+        const x = left + (r.start_beat - origin) * zoom,
+          rw = Math.max(4, (r.end_beat - r.start_beat) * zoom);
+        g.fillStyle = pick?.region === r.region_id ? "#d4d4d8" : "#e4e4e7";
+        g.beginPath();
+        g.roundRect(x, y + 5, rw, row - 10, 6);
+        g.fill();
+        g.fillStyle = "#3f3f46";
+        const peaks = r.peaks ?? [];
+        peaks.forEach((v, j) => {
+          const height = Math.max(2, Math.min(1, v) * (row - 16));
+          g.fillRect(
+            x + (rw * j) / peaks.length,
+            y + (row - height) / 2,
+            Math.max(1, rw / peaks.length),
+            height,
+          );
+        });
+        if (pick?.region === r.region_id || hover === r.region_id)
+          grip(x + rw, y, rw);
+      }
+      for (const c of clips) {
+        const x = left + (c.start - origin) * zoom,
+          cw = Math.max(6, c.length * zoom - 2),
+          selectedClip = c.clip_id === pick?.clip;
+        g.fillStyle = colors[i % colors.length];
+        g.beginPath();
+        g.roundRect(x, y + 5, cw, row - 10, 6);
+        g.fill();
+        g.fillStyle = "rgba(9, 9, 11, 0.06)";
+        g.beginPath();
+        g.roundRect(x, y + 5, cw, 17, [6, 6, 0, 0]);
+        g.fill();
+        g.font = "600 11px system-ui, sans-serif";
+        g.fillStyle = "#18181b";
+        g.fillText(track.name, x + 6, y + 17, Math.max(1, cw - 12));
+        g.fillStyle = "rgba(24, 24, 27, 0.65)";
+        for (const n of c.notes) {
+          const a = Math.max(0, n.start - c.source_offset),
+            b = Math.min(c.length, n.start + n.length - c.source_offset);
+          if (b > a)
+            g.fillRect(
+              x + a * zoom + 1,
+              y + row - 10 - (n.pitch % 36) * 0.65,
+              Math.max(2, (b - a) * zoom - 1),
+              2.5,
+            );
+        }
+        if (selectedClip) {
+          g.lineWidth = 1.5;
+          g.strokeStyle = "#18181b";
+          g.beginPath();
+          g.roundRect(x + 0.75, y + 5.75, cw - 1.5, row - 11.5, 6);
+          g.stroke();
+          g.lineWidth = 1;
+        }
+        if (selectedClip || hover === c.clip_id) grip(x + cw, y, cw);
+      }
+      g.restore();
+    });
+    if (timeline && lockedScopes?.length) {
+      function hatch(x: number, right: number, y: number, height: number) {
+        if (!g || right <= x) return;
+        g.save();
+        g.beginPath();
+        g.rect(x, y, right - x, height);
+        g.clip();
+        g.fillStyle = "#18181b0d";
+        g.fillRect(x, y, right - x, height);
+        g.strokeStyle = "#18181b29";
+        g.beginPath();
+        for (let stripe = x - height; stripe < right; stripe += 8) {
+          g.moveTo(stripe, y + height);
+          g.lineTo(stripe + height, y);
+        }
+        g.stroke();
+        g.restore();
+      }
+      for (const lock of lockedScopes) {
+        const x = Math.max(left, left + (barBeat(timeline, lock.start_bar) - origin) * zoom);
+        const right = Math.min(w, left + (barBeat(timeline, lock.end_bar) - origin) * zoom);
+        if (lock.target === "all") hatch(x, right, 0, h);
+        else lanes.forEach(({ track }, i) => {
+          if (track.track_id === lock.target ||
+              invariants?.trackRoles[track.track_id]?.toLowerCase() === lock.target.toLowerCase())
+            hatch(x, right, top + i * row, row);
+        });
+      }
+    }
+    if (head >= origin) {
+      const pxHead = left + (head - origin) * zoom;
+      g.fillStyle = "#dc2626";
+      g.fillRect(pxHead, 0, 1.5, h);
+      g.beginPath();
+      g.moveTo(pxHead - 4, 0);
+      g.lineTo(pxHead + 5, 0);
+      g.lineTo(pxHead + 0.75, 7);
+      g.closePath();
+      g.fill();
+    }
+    if (preview) {
+      const y = top + preview.lane * row;
+      const x = left + (preview.start - origin) * zoom;
+      const accent = preview.invalid ? "#52525b" : "#27272a";
+      const boxWidth = Math.max(4, preview.length * zoom - 2);
+      g.fillStyle = "#18181b12";
+      g.fillRect(0, y, w, row);
+      g.fillStyle = preview.invalid ? "#18181b12" : "#18181b33";
+      g.strokeStyle = accent;
+      g.lineWidth = 1.5;
+      g.beginPath();
+      g.roundRect(x, y + 5, boxWidth, row - 10, 5);
+      g.fill();
+      if (preview.invalid || preview.kind === "create" || preview.kind === "sample")
+        g.setLineDash([5, 3]);
+      g.stroke();
+      g.setLineDash([]);
+      g.lineWidth = 1;
+      const label = preview.invalid
+        ? "无法放置到此音轨"
+        : preview.kind === "resize" || preview.kind === "create"
+          ? `${preview.length.toFixed(1)} 拍`
+          : (preview.copy ? "复制 → " : "") + coordinate(preview.start);
+      g.font = "600 11px system-ui, sans-serif";
+      const labelWidth = g.measureText(label).width + 12;
+      const badgeX = Math.max(0, Math.min(w - labelWidth, x + 5));
+      g.fillStyle = accent;
+      g.beginPath();
+      g.roundRect(badgeX, y + 9, labelWidth, 19, 4);
+      g.fill();
+      g.fillStyle = "#fff";
+      g.fillText(label, badgeX + 6, y + 22);
+    }
+  }, [
+    lanes,
+    pick?.clip,
+    pick?.region,
+    preview,
+    hover,
+    w,
+    h,
+    zoom,
+    timeline,
+    origin,
+    head,
+    transport.range,
+    transport.loop,
+    invariants?.trackRoles,
+    lockedScopes,
+    rangePreview,
+  ]);
+  function hit(e: {
+    currentTarget: HTMLCanvasElement;
+    clientX: number;
+    clientY: number;
+  }) {
+    const bounds = e.currentTarget.getBoundingClientRect();
+    const i = Math.floor((e.clientY - bounds.top - top) / row);
+    const beat = origin + (e.clientX - bounds.left - left) / zoom;
+    const l = lanes[i];
+    const c = l?.clips
+      .slice()
+      .reverse()
+      .find((c) => beat >= c.start && beat <= c.start + c.length);
+    const r = l?.regions
+      .slice()
+      .reverse()
+      .find((r) => beat >= r.start_beat && beat <= r.end_beat);
+    const start = c?.start ?? r?.start_beat;
+    const end = c ? c.start + c.length : r?.end_beat;
+    const edge =
+      start !== undefined &&
+      end !== undefined &&
+      (end - beat) * zoom <= Math.min(10, ((end - start) * zoom) / 2);
+    return { i, l, beat, c, r, edge };
+  }
+  function dragPreview(
+    target: ReturnType<typeof hit>,
+    alt: boolean,
+  ): DragPreview | undefined {
+    const d = drag.current;
+    if (!d) return;
+    const { i, l, beat } = target;
+    if (i === d.lane && Math.abs(beat - d.start) * zoom < 4) return;
+    const lane = Math.min(lanes.length - 1, Math.max(0, i));
+    const offset = beat - d.start;
+    const start = d.clip?.start ?? d.region?.start_beat;
+    if (start === undefined) {
+      const a = snap(beat),
+        b = snap(d.start);
+      return {
+        kind: "create",
+        lane: d.lane,
+        start: Math.min(a, b),
+        length: a === b ? nextSnapAfter(a) - a : Math.abs(b - a),
+        invalid: i !== d.lane,
+      };
+    }
+    const end = d.clip ? start + d.clip.length : d.region!.end_beat;
+    if (d.edge) {
+      const snappedEnd = snap(end + offset);
+      let length =
+        (snappedEnd > start ? snappedEnd : nextSnapAfter(start)) - start;
+      if (d.region && timeline && d.region.max_length_samples !== undefined) {
+        const endSeconds =
+          (d.region.position_samples + d.region.max_length_samples) /
+          timeline.sample_rate;
+        length = Math.min(length, secondsBeat(timeline, endSeconds) - start);
+      }
+      return { kind: "resize", lane: d.lane, start, length };
+    }
+    const position = snap(start + offset);
+    const length =
+      d.region && timeline
+        ? secondsBeat(
+            timeline,
+            beatSeconds(timeline, position) +
+              d.region.length_samples / timeline.sample_rate,
+          ) - position
+        : end - start;
+    return {
+      kind: "move",
+      lane,
+      start: position,
+      length,
+      copy: !!d.clip && alt,
+      invalid: !l || l.track.kind !== (d.region ? "audio" : "midi"),
+    };
+  }
+  const [tool, setTool] = useState("铅笔"),
+    [menu, setMenu] = useState(""),
+    [rename, setRename] = useState("");
+  const pointer = useRef<number>(null);
+  const ruler = useRef<number | null>(null),
+    region = lane?.regions.find((r) => r.region_id === pick?.region);
+  const current =
+    playback?.revision === rev &&
+    playback.range === transport.range.join("-") &&
+    playback.trackId === scopeTrack;
+  useEffect(() => {
+    const el = audio.current;
+    if (!playback || !el) return;
+    let live = true;
+    el.play().catch((e) => {
+      if (live && e.name !== "AbortError") audioFailure(e);
+    });
+    return () => {
+      live = false;
+    };
+  }, [playback?.url]);
+  useEffect(() => {
+    if (audio.current) audio.current.volume = volume;
+  }, [volume, playback?.url]);
+  function updatePosition(el: HTMLAudioElement) {
+    if (!playback) return;
+    setPosition({
+      time: el.currentTime,
+      duration: Number.isFinite(el.duration) ? el.duration : 0,
+    });
+    setHead(secondsBeat(playback.timeline, playback.seconds + el.currentTime));
+  }
+  useEffect(() => {
+    if (!playing || !playback) return;
+    let frame = 0;
+    const tick = () => {
+      if (!audio.current) return;
+      updatePosition(audio.current);
+      frame = requestAnimationFrame(tick);
+    };
+    frame = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(frame);
+  }, [playing, playback]);
+  async function togglePlay() {
+    if (playing) {
+      audio.current?.pause();
+      return;
+    }
+    if (current && audio.current) {
+      await audio.current.play().catch(audioFailure);
+      return;
+    }
+    if (!rendering) {
+      if (selectedOnly && !scopeTrack) return;
+      await renderRange(false, scopeTrack);
+    }
+  }
+  function auditionTrack(trackId: string, range?: [number, number]) {
+    if (renderLock.current) return;
+    audio.current?.pause();
+    if (pick?.track !== trackId) {
+      choose(trackId);
+      setEditing(false);
+    }
+    void renderRange(false, trackId, range);
+  }
+  function cancelGesture() {
+    const captured = pointer.current;
+    pointer.current = null;
+    drag.current = null;
+    ruler.current = null;
+    setPreview(undefined);
+    setRangePreview(undefined);
+    const el = canvas.current;
+    if (el) {
+      el.style.cursor = "";
+      if (captured !== null && el.hasPointerCapture(captured))
+        el.releasePointerCapture(captured);
+    }
+  }
+  async function act(fn: () => Promise<unknown>) {
+    if (locked.current) return;
+    locked.current = true;
+    setBusy(true);
+    setError("");
+    try {
+      await fn();
+      await refresh();
+    } catch (e) {
+      if (alive.current) {
+        setError(String(e));
+        await refresh().catch(() => {});
+      }
+    } finally {
+      locked.current = false;
+      if (alive.current) setBusy(false);
+    }
+  }
+  function importSample(track: string | null, beat: number, file?: File) {
+    void act(async () => {
+      const result: ImportedSample | null = file
+        ? await window.desktop.dropAudioSample(id, file, track, beat, rev)
+        : await window.desktop.importSample(id, track, beat, rev);
+      if (result && alive.current)
+        setPick({ track: result.track_id, region: result.region_id });
+    });
+  }
+  async function listCheckpoints() {
+    try {
+      const { checkpoints } = await window.desktop.checkpoints(id, "list");
+      if (alive.current) setCheckpoints(checkpoints);
+    } catch (e) {
+      if (alive.current) setError(String(e));
+    }
+  }
+  useEffect(() => {
+    const keys = (e: KeyboardEvent) => {
+      const target =
+        e.target instanceof Element ? e.target : document.activeElement;
+      if (
+        e.key === "Escape" &&
+        !e.isComposing &&
+        !e.defaultPrevented &&
+        !document.querySelector("dialog[open],.sound-browser")
+      ) {
+        const navigating =
+          overviewDrag.current ||
+          drag.current ||
+          ruler.current !== null ||
+          headerDrag.current;
+        if (navigating || clipMenu || popover || menu || restoreId) {
+          cancelGesture();
+          overviewDrag.current = null;
+          setClipMenu(undefined);
+          setMenu("");
+          setPopover(undefined);
+          setRestoreId(undefined);
+          headerDrag.current = null;
+          setHeaderTarget(undefined);
+          e.preventDefault();
+          return;
+        }
+      }
+      if (
+        e.isComposing ||
+        e.defaultPrevented ||
+        e.keyCode === 229 ||
+        document.querySelector("dialog[open],.sound-browser") ||
+        target?.closest("input,textarea,select,[contenteditable=true]")
+      )
+        return;
+      if (
+        clipMenu ||
+        menu ||
+        popover ||
+        document.querySelector("details.thread-menu[open]")
+      )
+        return;
+      if (e.code === "Space" && !target?.closest("button,summary")) {
+        e.preventDefault();
+        if (!e.repeat) void togglePlay();
+      }
+      if (editing) return;
+      if (
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        ["v", "b"].includes(e.key.toLowerCase())
+      ) {
+        e.preventDefault();
+        setTool(e.key.toLowerCase() === "v" ? "选择" : "铅笔");
+      }
+      if (
+        (e.key === "Delete" || e.key === "Backspace") &&
+        lane &&
+        (clip || region)
+      ) {
+        e.preventDefault();
+        if (!e.repeat)
+          void commit(lane.track.track_id, [
+            clip
+              ? { op: "clip_delete", clip_id: clip.clip_id }
+              : { op: "audio_delete", region_id: region!.region_id },
+          ]);
+      }
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        e.key.toLowerCase() === "d" &&
+        lane &&
+        clip
+      ) {
+        e.preventDefault();
+        if (!e.repeat)
+          void commit(lane.track.track_id, [
+            {
+              op: "clip_copy",
+              clip_id: clip.clip_id,
+              start: clip.start + clip.length,
+            },
+          ]);
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        const action = e.shiftKey ? "redo" : "undo",
+          t = history?.[action];
+        if (t) void commit(t, [], action);
+      }
+    };
+    window.addEventListener("keydown", keys);
+    return () => window.removeEventListener("keydown", keys);
+  });
+  useEffect(() => {
+    const el = viewport.current;
+    if (!el) return;
+    const wheel = (e: WheelEvent) => {
+      if (e.ctrlKey || e.altKey) {
+        e.preventDefault();
+        setZoom((z) =>
+          Math.min(80, Math.max(0.25, z * (e.deltaY > 0 ? 0.85 : 1.18))),
+        );
+      }
+    };
+    el.addEventListener("wheel", wheel, { passive: false });
+    return () => el.removeEventListener("wheel", wheel);
+  }, []);
+  const headBar = timeline ? barAt(timeline, head) : 0;
+  const unbound = missing.filter((t) =>
+    lanes.some(
+      (l) => l.track.track_id === t.track_id && !l.track.sound_binding,
+    ),
+  );
+  const needsBinding = unbound.some((t) => t.note_count > 0);
+  const regionSplit =
+    timeline && Math.round(beatSeconds(timeline, head) * timeline.sample_rate);
+  const canSplit = clip
+    ? head > clip.start && head < clip.start + clip.length
+    : !!region &&
+      regionSplit !== undefined &&
+      regionSplit > region.position_samples &&
+      regionSplit < region.position_samples + region.length_samples;
+  function clipAction(action: "split" | "copy" | "delete", useMidpoint = false) {
+    if (!lane || (!clip && !region)) return;
+    setClipMenu(undefined);
+    const split = action === "split";
+    if (split && !canSplit && (!useMidpoint || (region && region.length_samples < 2)))
+      return;
+    if (clip) {
+      const step: Step = { op: "clip_" + action, clip_id: clip.clip_id };
+      if (split) step.start = canSplit ? head : clip.start + clip.length / 2;
+      if (action === "copy") step.start = clip.start + clip.length;
+      void commit(lane.track.track_id, [step]);
+    } else if (region) {
+      const step: Step = { op: "audio_" + action, region_id: region.region_id };
+      if (split) step.position_samples = canSplit
+        ? regionSplit
+        : region.position_samples + Math.floor(region.length_samples / 2);
+      if (action === "copy") step.position_samples = region.position_samples + region.length_samples;
+      void commit(lane.track.track_id, [step]);
+    }
+  }
+  function loopItem() {
+    if (!timeline || (!clip && !region)) return;
+    setClipMenu(undefined);
+    setAuditionRange(
+      clip ? itemRange(clip.start, clip.start + clip.length) : itemRange(region!.start_beat, region!.end_beat),
+      true,
+    );
+  }
+  const auditionLock = {
+    target: scopeTrack ?? "all",
+    start_bar: transport.range[0] - 1,
+    end_bar: transport.range[1],
+  };
+  const auditionLocked = lockedScopes?.some((lock) =>
+    lock.target === auditionLock.target &&
+    lock.start_bar === auditionLock.start_bar &&
+    lock.end_bar === auditionLock.end_bar,
+  );
+  useEffect(() => {
+    if (!clipMenu) return;
+    const dismiss = (event: PointerEvent) => {
+      if (!(event.target as HTMLElement).closest(".clip-context-menu"))
+        setClipMenu(undefined);
+    };
+    document.addEventListener("pointerdown", dismiss);
+    return () => document.removeEventListener("pointerdown", dismiss);
+  }, [clipMenu]);
+  return (
+    <section
+      className="arranger"
+      aria-busy={busy}
+      data-daw-menu={clipMenu || popover || menu ? "" : undefined}
+    >
+      <div className="bar">
+        <button
+          disabled={
+            !timeline || rendering || (selectedOnly && !scopeTrack && !playing)
+          }
+          onClick={togglePlay}
+        >
+          {playing ? "停止" : "▶ 播放"}
+        </button>
+        <div className="playback-scope" role="group" aria-label="试听范围">
+          {["全曲", "仅选中轨"].map((label, i) => (
+            <button
+              key={label}
+              disabled={rendering}
+              aria-pressed={selectedOnly === !!i}
+              onClick={() => {
+                if (selectedOnly !== !!i) {
+                  audio.current?.pause();
+                  setMissing([]);
+                  setSelectedOnly(!!i);
+                }
+              }}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+        <button aria-expanded={mixer} onClick={() => setMixer(!mixer)}>
+          调音台
+        </button>
+        <small>
+          {rendering
+            ? "渲染中"
+            : (playback
+                ? (playback.trackId
+                    ? `单轨「${playback.trackName ?? playback.trackId}」`
+                    : "主混音") +
+                  " r" +
+                  playback.revision +
+                  " · "
+                : "") +
+              "工程 r" +
+              rev +
+              (current ? "" : " · 需重新渲染")}
+        </small>
+        {rendering && (
+          <button onClick={() => window.desktop.cancelPreview(id)}>
+            取消渲染
+          </button>
+        )}
+        <button
+          aria-pressed={transport.loop}
+          onClick={() => setTransport({ ...transport, loop: !transport.loop })}
+        >
+          循环
+        </button>
+        <code>
+          {headBar + 1}.
+          {timeline
+            ? Math.floor(
+                ((head - barBeat(timeline, headBar)) *
+                  (timeline.meter_map?.filter((m) => m.beat <= head).at(-1)
+                    ?.denominator ?? timeline.denominator)) /
+                  4,
+              ) + 1
+            : 1}
+        </code>
+        <span className="transport-range">
+          第{" "}
+          <input
+            type="number"
+            aria-label="试听起始小节"
+            min={1}
+            max={transport.range[1]}
+            value={transport.range[0]}
+            onChange={(e) => {
+              const a = e.target.valueAsNumber;
+              if (Number.isSafeInteger(a))
+                setTransport({
+                  ...transport,
+                  range: [
+                    Math.max(1, Math.min(a, transport.range[1])),
+                    transport.range[1],
+                  ],
+                });
+            }}
+          />
+          –{" "}
+          <input
+            type="number"
+            aria-label="试听结束小节"
+            min={transport.range[0]}
+            value={transport.range[1]}
+            onChange={(e) => {
+              const b = e.target.valueAsNumber;
+              if (Number.isSafeInteger(b))
+                setTransport({
+                  ...transport,
+                  range: [transport.range[0], Math.max(transport.range[0], b)],
+                });
+            }}
+          />{" "}
+          小节
+          <button
+            disabled={!timeline}
+            onClick={() => {
+              if (timeline)
+                setTransport({
+                  ...transport,
+                  range: [
+                    1,
+                    barAt(timeline, Math.max(0, songEnd - 0.00001)) + 1,
+                  ],
+                });
+            }}
+          >
+            全曲范围
+          </button>
+        </span>
+        <div className="transport-popover-anchor">
+          <button
+            className="bpm-pill"
+            disabled={!timeline}
+            aria-expanded={popover === "timeline"}
+            onClick={() =>
+              setPopover(popover === "timeline" ? undefined : "timeline")
+            }
+          >
+            {timeline
+              ? `${timeline.bpm} BPM · ${timeline.numerator}/${timeline.denominator}`
+              : "120 BPM · 4/4"}
+          </button>
+          {popover === "timeline" && timeline && (
+            <form
+              className="transport-popover"
+              onSubmit={(e) => {
+                e.preventDefault();
+                const data = new FormData(e.currentTarget);
+                void act(async () => {
+                  await window.desktop.setTimeline(
+                    id,
+                    Number(data.get("bpm")),
+                    Number(data.get("numerator")),
+                    Number(data.get("denominator")),
+                    rev,
+                  );
+                  if (alive.current) setPopover(undefined);
+                });
+              }}
+            >
+              <label>
+                BPM{" "}
+                <input
+                  name="bpm"
+                  type="number"
+                  min="20"
+                  max="300"
+                  step="any"
+                  defaultValue={timeline.bpm}
+                  required
+                />
+              </label>
+              <label>
+                拍号{" "}
+                <input
+                  name="numerator"
+                  aria-label="拍号分子"
+                  type="number"
+                  min="1"
+                  max="32"
+                  defaultValue={timeline.numerator}
+                  required
+                />
+              </label>
+              <select
+                name="denominator"
+                aria-label="拍号分母"
+                defaultValue={timeline.denominator}
+              >
+                {[1, 2, 4, 8, 16, 32].map((n) => (
+                  <option key={n}>{n}</option>
+                ))}
+              </select>
+              <button disabled={busy}>应用</button>
+            </form>
+          )}
+        </div>
+        <select
+          aria-label="时间线吸附"
+          value={snapMode}
+          onChange={(e) => setSnapMode(e.target.value as Snap)}
+        >
+          <option value="bar">1 小节</option>
+          <option value="beat">1 拍</option>
+          <option value="quarter">1/4 拍</option>
+          <option value="off">关闭</option>
+        </select>
+        <button
+          disabled={busy || !timeline}
+          onClick={() =>
+            importSample(
+              lane?.track.kind === "audio" ? lane.track.track_id : null,
+              head,
+            )
+          }
+        >
+          导入采样
+        </button>
+        <div className="transport-popover-anchor">
+          <button
+            aria-expanded={popover === "checkpoints"}
+            onClick={() => {
+              setRestoreId(undefined);
+              if (popover === "checkpoints") setPopover(undefined);
+              else {
+                setPopover("checkpoints");
+                void listCheckpoints();
+              }
+            }}
+          >
+            快照
+          </button>
+          {popover === "checkpoints" && (
+            <div className="transport-popover checkpoint-popover">
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const form = e.currentTarget;
+                  const label = String(new FormData(form).get("label")).trim();
+                  if (!label) return;
+                  void act(async () => {
+                    await window.desktop.checkpoints(id, "save", label);
+                    form.reset();
+                    await listCheckpoints();
+                  });
+                }}
+              >
+                <input
+                  name="label"
+                  aria-label="快照名称"
+                  placeholder="快照名称"
+                  maxLength={100}
+                  required
+                />
+                <button disabled={busy}>保存</button>
+              </form>
+              {checkpoints.map((checkpoint) => (
+                <div key={checkpoint.checkpoint_id} className="checkpoint-row">
+                  <span title={checkpoint.created_at}>{checkpoint.label}</span>
+                  <button
+                    disabled={busy}
+                    onClick={() => setRestoreId(checkpoint.checkpoint_id)}
+                  >
+                    恢复
+                  </button>
+                  {restoreId === checkpoint.checkpoint_id && (
+                    <button
+                      disabled={busy}
+                      onClick={() =>
+                        void act(async () => {
+                          await window.desktop.checkpoints(
+                            id,
+                            "restore",
+                            checkpoint.checkpoint_id,
+                          );
+                          if (alive.current) setRestoreId(undefined);
+                        })
+                      }
+                    >
+                      确认恢复
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+        {["选择", "铅笔"].map((t) => (
+          <button key={t} aria-pressed={tool === t} onClick={() => setTool(t)}>
+            {t}
+          </button>
+        ))}
+        <button
+          disabled={busy || !history?.undo}
+          onClick={() => commit(history!.undo!, [], "undo")}
+        >
+          撤销
+        </button>
+        <button
+          disabled={busy || !history?.redo}
+          onClick={() => commit(history!.redo!, [], "redo")}
+        >
+          重做
+        </button>
+        <input
+          type="range"
+          aria-label="缩放"
+          min=".25"
+          step=".25"
+          max="80"
+          value={zoom}
+          onChange={(e) => setZoom(+e.target.value)}
+        />
+        <button onClick={fitSong}>缩放全曲</button>
+        <button onClick={onAdd}>＋ 音轨</button>
+        <button onClick={() => setMenu(menu === "export" ? "" : "export")}>
+          导出
+        </button>
+      </div>
+      {(error || needsBinding) && (
+        <div className="transport-status" role="status">
+          {error && <div>{error}</div>}
+          {needsBinding && (
+            <div>
+              未绑定音色 · {unbound.map((t) => t.name).join("、")}{" "}
+              <button
+                disabled={rendering || busy}
+                onClick={() =>
+                  void renderRange(
+                    true,
+                    failedAudition.current?.trackId,
+                    failedAudition.current?.range,
+                  )
+                }
+              >
+                自动绑定默认音色并试听
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+      {menu === "export" && (
+        <div className="actions">
+          {["wav", "midi", "stems"].map((f, i) => (
+            <button
+              key={f}
+              onClick={async () => {
+                setMenu("");
+                try {
+                  if (!(await preflight())) return;
+                  const r = await window.desktop.exportFiles(
+                    id,
+                    f,
+                    transport.range[0] - 1,
+                    transport.range[1],
+                  );
+                  if (r)
+                    setError("已导出 " + r.count + " 个文件到 " + r.folder);
+                } catch (e) {
+                  setError(String(e));
+                  if (String(e).includes("instrument_missing"))
+                    await preflight().catch(() => {});
+                }
+              }}
+            >
+              {["导出 WAV", "导出 MIDI", "导出分轨"][i]}
+            </button>
+          ))}
+        </div>
+      )}
+      {!!(invariants?.sections.length || lockedScopes?.length || lanes.length) && (
+        <div
+          className="section-lock-bar"
+          role="group"
+          aria-label="曲式段落与锁定区间"
+        >
+          {invariants?.sections.map((section) => {
+            const { start_bar, end_bar } = section;
+            const lock = lockedScopes?.find((scope) =>
+              scope.target === "all" && scope.start_bar === start_bar && scope.end_bar === end_bar,
+            );
+            return (
+              <span key={section.id ?? `${section.name}:${start_bar}`}>
+                <button onClick={() => setAuditionRange([start_bar + 1, end_bar])}>
+                  {section.name} · {barSpan(start_bar, end_bar)}
+                </button>
+                <button
+                  disabled={busy || (!lock && (start_bar < 0 || end_bar > 512 || start_bar >= end_bar))}
+                  aria-label={`${lock ? "解锁" : "锁定"} ${section.name}`}
+                  onClick={() => void act(() =>
+                    lock ? window.desktop.unlockScope(id, lock.scope_id)
+                      : window.desktop.lockScope(id, { target: "all", start_bar, end_bar }),
+                  )}
+                >
+                  {lock ? "🔒\uFE0E" : "🔓\uFE0E"}
+                </button>
+              </span>
+            );
+          })}
+          <button
+            disabled={busy || !timeline || (selectedOnly && !scopeTrack) || auditionLock.end_bar > 512 || auditionLocked}
+            onClick={() => void act(() => window.desktop.lockScope(id, auditionLock))}
+          >
+            锁定当前试听区间
+          </button>
+          {lockedScopes?.map((lock) => {
+            const target = lock.target === "all" ? "全部音轨" :
+              lanes.find(({ track }) => track.track_id === lock.target)?.track.name ?? lock.target;
+            const label = `${target} · ${barSpan(lock.start_bar, lock.end_bar)}`;
+            return (
+              <button
+                key={lock.scope_id}
+                className="preset-pill"
+                disabled={busy}
+                aria-label={`移除锁定 ${label}`}
+                title={lock.reason}
+                onClick={() => void act(() => window.desktop.unlockScope(id, lock.scope_id))}
+              >
+                {label} ×
+              </button>
+            );
+          })}
+        </div>
+      )}
+      {playback && (
+        <div className="playback-strip">
+          <audio
+            key={playback.url}
+            ref={audio}
+            aria-label="编曲试听"
+            src={playback.url}
+            loop={transport.loop}
+            onPlay={() => setPlaying(true)}
+            onPause={() => setPlaying(false)}
+            onEnded={() => setPlaying(false)}
+            onLoadedMetadata={(e) => updatePosition(e.currentTarget)}
+            onSeeked={(e) => updatePosition(e.currentTarget)}
+            onError={(e) => {
+              setPlaying(false);
+              setPlayback(undefined);
+              audioFailure(
+                e.currentTarget.error?.message || "音频无法读取或解码",
+              );
+            }}
+          />
+          <input
+            type="range"
+            aria-label="播放进度"
+            min={0}
+            max={position.duration || 1}
+            step={0.01}
+            value={position.time}
+            disabled={!position.duration}
+            onChange={(e) => {
+              if (audio.current) audio.current.currentTime = +e.target.value;
+            }}
+          />
+          <small>
+            {position.time.toFixed(1)} / {position.duration.toFixed(1)}s
+          </small>
+          <input
+            type="range"
+            aria-label="试听音量"
+            min={0}
+            max={1}
+            step={0.01}
+            value={volume}
+            onChange={(e) => setVolume(+e.target.value)}
+          />
+        </div>
+      )}
+      {mixer && (
+        <section className="mixer-panel" aria-label="调音台">
+          {lanes.map(({ track: t }, i) => (
+            <div
+              className="mixer-channel"
+              key={t.track_id}
+              style={{ borderTopColor: colors[i % colors.length] }}
+            >
+              <strong title={t.name}>{t.name}</strong>
+              <span className="preset-pill">
+                {t.sound_binding?.preset_id ??
+                  (t.kind === "audio" ? "音频" : "未绑定音色")}
+              </span>
+              {invariants?.trackRoles[t.track_id] &&
+                invariants.trackRoles[t.track_id] !== "unknown" && (
+                  <span className="preset-pill" title="音轨角色">
+                    {invariants.trackRoles[t.track_id]}
+                  </span>
+                )}
+              <MixerFader
+                label="增益"
+                trackName={t.name}
+                min={-48}
+                max={6}
+                value={Math.max(-48, t.mix.volume_db)}
+                disabled={busy}
+                display={(value) => value.toFixed(1) + " dB"}
+                commit={(db) =>
+                  void act(() => window.desktop.gain(id, t.track_id, db, rev))
+                }
+              />
+              <MixerFader
+                label="声像"
+                trackName={t.name}
+                min={-50}
+                max={50}
+                value={(t.mix.pan ?? 0) * 50}
+                disabled={busy}
+                display={(value) =>
+                  Math.abs(value) < 0.05
+                    ? "C"
+                    : (value < 0 ? "L" : "R") +
+                      Number(Math.abs(value).toFixed(1))
+                }
+                commit={(value) =>
+                  void act(() =>
+                    window.desktop.pan(id, t.track_id, value / 50, rev),
+                  )
+                }
+              />
+              <div className="mixer-buttons">
+                {t.kind === "midi" && (
+                  <button aria-label={`更换音色 ${t.name}`} disabled={busy} onClick={() => onRebind(t)}>
+                    更换音色
+                  </button>
+                )}
+                {(["mute", "solo"] as const).map((param, j) => (
+                  <button
+                    key={param}
+                    aria-label={t.name + (j ? " 独奏" : " 静音")}
+                    aria-pressed={t.mix[param]}
+                    disabled={busy}
+                    onClick={() =>
+                      void act(() =>
+                        window.desktop.mix(
+                          id,
+                          t.track_id,
+                          param,
+                          !t.mix[param],
+                          rev,
+                        ),
+                      )
+                    }
+                  >
+                    {j ? "S" : "M"}
+                  </button>
+                ))}
+                <button
+                  aria-label={"试听 " + t.name}
+                  disabled={rendering}
+                  onClick={() => auditionTrack(t.track_id)}
+                >
+                  ▶
+                </button>
+              </div>
+            </div>
+          ))}
+        </section>
+      )}
+      {!lanes.length && (
+        <div className="arranger-empty">
+          <h2>从第一条音轨开始</h2>
+          <button onClick={onAdd}>添加第一条音轨</button>
+        </div>
+      )}
+      <div className="song-overview">
+        <span>全曲概览</span>
+        <canvas
+          ref={minimap}
+          width={viewWidth}
+          height={28}
+          aria-label="全曲概览"
+          tabIndex={0}
+          onKeyDown={(event) => {
+            if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+              event.preventDefault();
+              panOverview(
+                origin +
+                  overviewWindow * (event.key === "ArrowLeft" ? -0.5 : 0.5),
+              );
+            }
+          }}
+          onPointerDown={(event) => {
+            if (event.button !== 0) return;
+            const bounds = event.currentTarget.getBoundingClientRect();
+            const beat =
+              ((event.clientX - bounds.left) * overviewEnd) / bounds.width;
+            const offset =
+              beat >= overviewOrigin && beat <= overviewOrigin + overviewWindow
+                ? beat - overviewOrigin
+                : overviewWindow / 2;
+            overviewDrag.current = {
+              pointer: event.pointerId,
+              offset,
+              x: event.clientX,
+              moved: false,
+            };
+            event.currentTarget.setPointerCapture(event.pointerId);
+            panOverview(beat - offset);
+          }}
+          onPointerMove={(event) => {
+            const gesture = overviewDrag.current;
+            if (gesture?.pointer !== event.pointerId) return;
+            if (!gesture.moved && Math.abs(event.clientX - gesture.x) < 3)
+              return;
+            gesture.moved = true;
+            const bounds = event.currentTarget.getBoundingClientRect();
+            panOverview(
+              ((event.clientX - bounds.left) * overviewEnd) / bounds.width -
+                gesture.offset,
+            );
+          }}
+          onPointerUp={(event) => {
+            if (
+              overviewDrag.current?.pointer !== event.pointerId ||
+              overviewDrag.current.moved
+            )
+              return;
+            const bounds = event.currentTarget.getBoundingClientRect();
+            panOverview(
+              ((event.clientX - bounds.left) * overviewEnd) / bounds.width -
+                overviewWindow / 2,
+            );
+          }}
+          onLostPointerCapture={() => {
+            overviewDrag.current = null;
+          }}
+          onDoubleClick={fitSong}
+        />
+      </div>
+      <div
+        ref={viewport}
+        onScroll={(e) => setOrigin(e.currentTarget.scrollLeft / zoom)}
+        className="timeline"
+        aria-label="多轨时间线"
+      >
+        <div className="track-headers">
+          <div className="ruler-label">音轨</div>
+          {lanes.map(({ track: t }, i) => (
+            <div
+              className="track-header"
+              key={t.track_id}
+              data-selected={t.track_id === pick?.track}
+              style={{ borderLeftColor: colors[i % colors.length] }}
+              data-reorder-target={headerTarget === t.track_id}
+              onDragOver={(e) => {
+                if (!headerDrag.current) return;
+                e.preventDefault();
+                e.dataTransfer.dropEffect = "move";
+                setHeaderTarget(t.track_id);
+              }}
+              onDrop={(e) => {
+                const source = headerDrag.current;
+                if (!source) return;
+                e.preventDefault();
+                headerDrag.current = null;
+                setHeaderTarget(undefined);
+                if (source.track !== t.track_id)
+                  void commit(
+                    source.track,
+                    [{ op: "track_reorder", index: i }],
+                    "apply",
+                    source.revision,
+                  );
+              }}
+              onClick={() => {
+                if (pick?.track !== t.track_id) choose(t.track_id);
+              }}
+            >
+              <div>
+                <span
+                  className="track-drag-handle"
+                  draggable={!busy}
+                  title="拖动排序"
+                  onDragStart={(e) => {
+                    headerDrag.current = { track: t.track_id, revision: rev };
+                    e.dataTransfer.effectAllowed = "move";
+                    e.dataTransfer.setData("text/plain", t.track_id);
+                  }}
+                  onDragEnd={() => {
+                    headerDrag.current = null;
+                    setHeaderTarget(undefined);
+                  }}
+                >
+                  {t.kind === "audio" ? "∿" : "♫"}
+                </span>{" "}
+                {rename === t.track_id ? (
+                  <input
+                    aria-label="新轨名"
+                    autoFocus
+                    defaultValue={t.name}
+                    onBlur={(e) => {
+                      const n = e.target.value.trim();
+                      setRename("");
+                      if (n && n !== t.name)
+                        void commit(t.track_id, [
+                          { op: "track_rename", name: n },
+                        ]);
+                    }}
+                    onKeyDown={(e) => {
+                      if (!e.nativeEvent.isComposing && e.key === "Enter")
+                        e.currentTarget.blur();
+                    }}
+                  />
+                ) : (
+                  <button
+                    className="track-name"
+                    onDoubleClick={() => setRename(t.track_id)}
+                  >
+                    {t.name}
+                  </button>
+                )}
+                <button
+                  aria-label={"试听 " + t.name}
+                  disabled={rendering}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    auditionTrack(t.track_id);
+                  }}
+                >
+                  ▶
+                </button>
+                <button
+                  aria-label="轨道菜单"
+                  onClick={() => setMenu(menu === t.track_id ? "" : t.track_id)}
+                >
+                  ⋯
+                </button>
+              </div>
+              <div>
+                {t.kind === "audio" ? (
+                  <button
+                    onClick={() =>
+                      act(() =>
+                        window.desktop.importAudio(id, t.track_id, 0, rev),
+                      )
+                    }
+                  >
+                    导入音频
+                  </button>
+                ) : (
+                  <button className="preset-pill" onClick={() => onRebind(t)}>
+                    {t.sound_binding?.preset_id ?? "未绑定音色"}
+                  </button>
+                )}
+                {(["mute", "solo"] as const).map((k, j) => (
+                  <button
+                    key={k}
+                    aria-pressed={t.mix[k]}
+                    onClick={() =>
+                      act(() =>
+                        window.desktop.mix(id, t.track_id, k, !t.mix[k], rev),
+                      )
+                    }
+                  >
+                    {j ? "S" : "M"}
+                  </button>
+                ))}
+                <input
+                  aria-label={t.name + " 增益 dB"}
+                  type="number"
+                  key={t.mix.volume_db}
+                  defaultValue={t.mix.volume_db}
+                  onBlur={(e) => {
+                    const db = +e.target.value;
+                    if (db !== t.mix.volume_db)
+                      act(() => window.desktop.gain(id, t.track_id, db, rev));
+                  }}
+                />
+              </div>
+            </div>
+          ))}
+        </div>
+        <div className="timeline-content" style={{ width }}>
+          <canvas
+            aria-label="编曲网格"
+            tabIndex={0}
+            ref={canvas}
+            width={w}
+            height={h}
+            onDragOver={(e) => {
+              if (!e.dataTransfer.types.includes("Files") || busy) return;
+              e.preventDefault();
+              e.dataTransfer.dropEffect = "copy";
+              const { i, beat } = hit(e);
+              setPreview({
+                kind: "sample",
+                lane: Math.max(0, i),
+                start: snap(beat),
+                length: 1,
+              });
+            }}
+            onDragLeave={() => setPreview(undefined)}
+            onDrop={(e) => {
+              if (!e.dataTransfer.types.includes("Files")) return;
+              e.preventDefault();
+              setPreview(undefined);
+              const file = e.dataTransfer.files[0];
+              if (!file || !/\.(wav|flac)$/i.test(file.name)) {
+                setError("请选择 WAV 或 FLAC 采样");
+                return;
+              }
+              const { l, beat } = hit(e);
+              importSample(
+                l?.track.kind === "audio" ? l.track.track_id : null,
+                snap(beat),
+                file,
+              );
+            }}
+            onContextMenu={(event) => {
+              const { l, c, r } = hit(event);
+              if (!l || (!c && !r)) return;
+              event.preventDefault();
+              setPick({
+                track: l.track.track_id,
+                clip: c?.clip_id,
+                region: r?.region_id,
+              });
+              setEditing(false);
+              setClipMenu({
+                x: Math.max(
+                  0,
+                  Math.min(event.clientX, window.innerWidth - 155),
+                ),
+                y: Math.max(
+                  0,
+                  Math.min(event.clientY, window.innerHeight - 145),
+                ),
+              });
+            }}
+            onPointerDown={(e) => {
+              if (busy || e.button !== 0) return;
+              e.currentTarget.focus({ preventScroll: true });
+              const { i, l, beat, c, r, edge } = hit(e);
+              if (i === -1 && beat >= 0) {
+                ruler.current = beat;
+                e.currentTarget.setPointerCapture(e.pointerId);
+                pointer.current = e.pointerId;
+                const position = snap(beat);
+                setHead(position);
+                if (playback && audio.current) {
+                  const t =
+                    beatSeconds(playback.timeline, position) - playback.seconds;
+                  if (t >= 0 && t <= audio.current.duration)
+                    audio.current.currentTime = t;
+                }
+                return;
+              }
+              if (!l || beat < 0) return;
+              setPick({
+                track: l.track.track_id,
+                clip: c?.clip_id,
+                region: r?.region_id,
+              });
+              if (!c && !r && (tool === "选择" || l.track.kind !== "midi"))
+                return;
+              e.currentTarget.setPointerCapture(e.pointerId);
+              pointer.current = e.pointerId;
+              drag.current = {
+                start: beat,
+                lane: i,
+                track: l.track.track_id,
+                revision: rev,
+                clip: c,
+                region: r,
+                edge,
+              };
+            }}
+            onPointerMove={(e) => {
+              const target = hit(e);
+              const { c, r, beat, l, edge } = target;
+              setHover(c?.clip_id ?? r?.region_id);
+              e.currentTarget.style.cursor = (
+                drag.current ? drag.current.edge : edge
+              )
+                ? "ew-resize"
+                : drag.current
+                  ? "grabbing"
+                  : c || r
+                    ? "grab"
+                    : tool === "铅笔" && l?.track.kind === "midi"
+                      ? "crosshair"
+                      : "";
+              if (ruler.current !== null && timeline) {
+                const a = ruler.current,
+                  b = Math.max(0, beat);
+                setRangePreview(
+                  Math.abs(a - b) * zoom > 4
+                    ? [
+                        barAt(timeline, Math.min(a, b)) + 1,
+                        barAt(timeline, Math.max(a, b)) + 1,
+                      ]
+                    : undefined,
+                );
+              }
+              if (drag.current) setPreview(dragPreview(target, e.altKey));
+            }}
+            onPointerLeave={() => setHover(undefined)}
+            onPointerCancel={cancelGesture}
+            onLostPointerCapture={cancelGesture}
+            onPointerUp={(e) => {
+              const target = hit(e);
+              const a = ruler.current;
+              const d = drag.current;
+              const placement = dragPreview(target, e.altKey);
+              cancelGesture();
+              if (a !== null && timeline) {
+                const b = Math.max(0, target.beat);
+                if (Math.abs(a - b) * zoom > 4)
+                  setTransport({
+                    ...transport,
+                    range: [
+                      barAt(timeline, Math.min(a, b)) + 1,
+                      barAt(timeline, Math.max(a, b)) + 1,
+                    ],
+                  });
+                return;
+              }
+              if (!d || !placement || placement.invalid) return;
+              const { start, length, kind, copy } = placement;
+              const destination = lanes[placement.lane]?.track.track_id;
+              const transfer =
+                kind === "move" && destination && destination !== d.track;
+              let steps: Step[];
+              if (d.region && timeline) {
+                const samples = (beat: number) =>
+                  Math.round(
+                    beatSeconds(timeline, beat) * timeline.sample_rate,
+                  );
+                steps = [
+                  {
+                    op: "audio_place",
+                    region_id: d.region.region_id,
+                    ...(d.edge
+                      ? {
+                          length_samples: Math.max(
+                            1,
+                            Math.min(
+                              d.region.max_length_samples ?? Infinity,
+                              samples(start + length) -
+                                d.region.position_samples,
+                            ),
+                          ),
+                        }
+                      : {
+                          position_samples: samples(start),
+                          ...(transfer
+                            ? { destination_track_id: destination }
+                            : {}),
+                        }),
+                  },
+                ];
+              } else if (d.clip) {
+                const clip_id = d.clip.clip_id;
+                if (transfer) {
+                  steps = [
+                    ...(copy
+                      ? [{ op: "clip_copy", clip_id, start: d.clip.start }]
+                      : []),
+                    {
+                      op: "clip_transfer",
+                      clip_id: copy ? "@created" : clip_id,
+                      destination_track_id: destination,
+                      start,
+                    },
+                  ];
+                } else {
+                  steps = [
+                    {
+                      op: copy ? "clip_copy" : "clip_place",
+                      clip_id,
+                      ...(d.edge ? { length } : { start }),
+                    },
+                  ];
+                }
+              } else {
+                steps = [{ op: "clip_create", start, length }];
+              }
+              void commit(d.track, steps, "apply", d.revision);
+            }}
+            onDoubleClick={(e) => {
+              const { l, c } = hit(e);
+              if (l && c) {
+                choose(l.track.track_id, c);
+                setEditing(true);
+              }
+            }}
+          />
+        </div>
+      </div>
+      {clipMenu && (clip || region) && (
+        <div
+          className="clip-context-menu"
+          role="group"
+          aria-label="片段操作"
+          style={{ left: clipMenu.x, top: clipMenu.y }}
+        >
+          <button
+            autoFocus
+            disabled={!clip || busy}
+            onClick={() => {
+              setClipMenu(undefined);
+              setEditing(true);
+            }}
+          >
+            编辑音符
+          </button>
+          <button
+            disabled={!canSplit || busy}
+            onClick={() => clipAction("split")}
+          >
+            在播放头分割
+          </button>
+          <button disabled={busy} onClick={() => clipAction("copy")}>
+            复制片段
+          </button>
+          <button disabled={busy || !timeline} onClick={loopItem}>循环此片段</button>
+          <button disabled={busy} onClick={() => clipAction("delete")}>
+            删除
+          </button>
+        </div>
+      )}
+      {lanes.some((l) => l.track.track_id === menu) && (
+        <div className="actions">
+          {["复制轨道", "上移", "下移", "删除轨道"].map((label, j) => {
+            const i = lanes.findIndex((l) => l.track.track_id === menu);
+            return (
+              <button
+                key={label}
+                disabled={
+                  busy ||
+                  (j === 1 && i === 0) ||
+                  (j === 2 && i === lanes.length - 1)
+                }
+                onClick={() => {
+                  setMenu("");
+                  void commit(menu, [
+                    j === 0
+                      ? { op: "track_copy" }
+                      : j === 3
+                        ? { op: "track_delete" }
+                        : {
+                            op: "track_reorder",
+                            index: i + (j === 1 ? -1 : 1),
+                          },
+                  ]);
+                }}
+              >
+                {label}
+              </button>
+            );
+          })}
+        </div>
+      )}
+      {clip && lane && (
+        <div className="actions">
+          <strong>{lane.track.name}</strong>
+          <button disabled={busy} onClick={() => clipAction("split", true)}>
+            分割
+          </button>
+          <button disabled={busy} onClick={() => clipAction("copy")}>
+            复制
+          </button>
+          <button onClick={() => setEditing(true)}>编辑音符</button>
+          <button disabled={busy || !timeline} onClick={loopItem}>循环此片段</button>
+          <button disabled={busy} onClick={() => clipAction("delete")}>
+            删除
+          </button>
+        </div>
+      )}
+      {region && lane && timeline && (
+        <div className="actions" key={region.region_id + ":" + rev}>
+          {(["起点（拍）", "长度（拍）"] as const).map((label, i) => (
+            <label key={label}>
+              {label}
+              <input
+                type="number"
+                step=".25"
+                min={i ? 0.001 : 0}
+                defaultValue={
+                  i ? region.end_beat - region.start_beat : region.start_beat
+                }
+                onBlur={(e) => {
+                  const b = Number(e.target.value);
+                  if (
+                    !Number.isFinite(b) ||
+                    b < 0 ||
+                    b ===
+                      (i
+                        ? region.end_beat - region.start_beat
+                        : region.start_beat)
+                  )
+                    return;
+                  const sec = (v: number) => beatSeconds(timeline, v),
+                    rate = timeline.sample_rate;
+                  void commit(lane.track.track_id, [
+                    {
+                      op: "audio_place",
+                      region_id: region.region_id,
+                      ...(i
+                        ? {
+                            length_samples: Math.round(
+                              (sec(region.start_beat + b) -
+                                sec(region.start_beat)) *
+                                rate,
+                            ),
+                          }
+                        : { position_samples: Math.round(sec(b) * rate) }),
+                    },
+                  ]);
+                }}
+              />
+            </label>
+          ))}
+          <button disabled={busy || region.length_samples < 2} onClick={() => clipAction("split", true)}>
+            分割
+          </button>
+          <button disabled={busy} onClick={() => clipAction("copy")}>
+            复制
+          </button>
+          <button disabled={busy} onClick={loopItem}>循环此片段</button>
+          <button disabled={busy} onClick={() => clipAction("delete")}>
+            删除
+          </button>
+        </div>
+      )}
+      {editing && clip && lane && (
+        <PianoRoll
+          title={
+            lane.track.name +
+            " · 第 " +
+            (barAt(timeline!, clip.start) + 1) +
+            "–" +
+            (barAt(timeline!, clip.start + clip.length - 0.00001) + 1) +
+            " 小节"
+          }
+          beatsPerBar={(timeline!.numerator * 4) / timeline!.denominator}
+          key={lane.track.track_id + ":" + clip.clip_id}
+          clip={clip}
+          invariants={invariants}
+          playheadBeat={playing ? head : undefined}
+          clipStartBeat={clip.start}
+          drums={lane.track.sound_binding?.midi_channel === 9}
+          busy={busy}
+          rendering={rendering}
+          auditionClip={() =>
+            auditionTrack(lane.track.track_id, itemRange(clip.start, clip.start + clip.length))
+          }
+          close={() => setEditing(false)}
+          submit={(notes, clipLength) => {
+            const steps: Step[] = [
+              { op: "clip_notes", clip_id: clip.clip_id, notes },
+            ];
+            if (clipLength !== undefined)
+              steps.push({
+                op: "clip_place",
+                clip_id: clip.clip_id === "@legacy" ? "@created" : clip.clip_id,
+                length: clipLength,
+              });
+            return commit(lane.track.track_id, steps);
+          }}
+        />
+      )}
+    </section>
+  );
+}

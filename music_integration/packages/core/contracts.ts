@@ -5,7 +5,11 @@ export interface ErrorInfo { error_code:string; error_category:ErrorClass; retry
 export interface ResourceBudgetDetails { scope:'instrument'|'render'|'process'; limit_bytes:number; requested_bytes:number }
 export interface SoundResourceDiagnostics { ignored_opcodes?:Record<string,number> }
 export interface Envelope<T=unknown> { request_id:string; op:string; status:Status; result?:T; error?:ErrorInfo; }
-export interface Timeline { bpm:number; numerator:number; denominator:number; sample_rate:number }
+export interface Timeline {
+  bpm: number; numerator: number; denominator: number; sample_rate: number;
+  tempo_map?: Array<{ beat: number; bpm: number; curve?: string }>;
+  meter_map?: Array<{ beat: number; numerator: number; denominator: number }>;
+}
 export interface Note { pitch:number; start:number; length:number; velocity:number; channel?:number; [key:string]:unknown }
 export interface ControlChange { controller:number; beat:number; value:number; channel?:number }
 export interface TrackSummary { track_id:string; name?:string; kind:string; role?:string; is_drums?:boolean; channel?:number; note_count?:number; cc_count?:number; notes?:Note[]; cc?:ControlChange[]; beat_range?:{start:number;end:number}; sound_binding?:{sound_id:string;preset_id?:string;midi_channel?:number;availability?:string}; mix?:{volume_db:number;pan:number;mute:boolean;solo:boolean}; }

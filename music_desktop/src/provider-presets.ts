@@ -1,0 +1,58 @@
+export const PROVIDER_PRESETS = [
+  {
+    id: "openai",
+    name: "OpenAI",
+    protocol: "openai-responses",
+    baseUrl: "https://api.openai.com/v1",
+    modelId: "gpt-4.1",
+  },
+  {
+    id: "anthropic",
+    name: "Anthropic",
+    protocol: "anthropic-messages",
+    baseUrl: "https://api.anthropic.com",
+    modelId: "claude-sonnet-4-6",
+  },
+  {
+    id: "deepseek",
+    name: "DeepSeek",
+    protocol: "openai-completions",
+    baseUrl: "https://api.deepseek.com/v1",
+    modelId: "deepseek-chat",
+  },
+  {
+    id: "google",
+    name: "Google Gemini",
+    protocol: "google-generative-ai",
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+    modelId: "gemini-2.5-flash",
+  },
+  {
+    id: "openrouter",
+    name: "OpenRouter",
+    protocol: "openai-completions",
+    baseUrl: "https://openrouter.ai/api/v1",
+    modelId: "openai/gpt-4.1",
+  },
+  {
+    id: "ollama",
+    name: "Ollama",
+    protocol: "openai-completions",
+    baseUrl: "http://localhost:11434/v1",
+    modelId: "llama3.2",
+  },
+  {
+    id: "ww",
+    name: "ww",
+    protocol: "openai-completions",
+    baseUrl: "",
+    modelId: "gpt-6.2-sol",
+  },
+  {
+    id: "custom",
+    name: "Custom",
+    protocol: "openai-completions",
+    baseUrl: "",
+    modelId: "",
+  },
+] as const;

@@ -14,6 +14,28 @@ fn main() {
         std::process::exit(2)
     }
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if let [op, path] = args.as_slice() {
+        if op == "task-lease" {
+            let result = (|| -> model::Res<()> {
+                if !path.ends_with(".events.json.lock") {
+                    return model::err("invalid_lease_path");
+                }
+                let _owner = state::lock(std::path::Path::new(path), false)?;
+                println!("READY");
+                std::io::stdout()
+                    .flush()
+                    .map_err(|_| "lease_output_closed")?;
+                std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink())
+                    .map_err(|_| "lease_input_closed")?;
+                Ok(())
+            })();
+            if let Err(code) = result {
+                eprintln!("{code}");
+                std::process::exit(1);
+            }
+            return;
+        }
+    }
     if !args.is_empty() {
         let q = serde_json::json!({"op":args[0]});
         let (value, code) = match cli::run(&args) {

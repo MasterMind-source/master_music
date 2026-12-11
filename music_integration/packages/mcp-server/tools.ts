@@ -457,6 +457,11 @@ export class MusicService {
     this.setupBlueprints.clear();
   }
 
+  private requireDesktopEdits() {
+    if (!this.adapter.supportsDesktopEdits())
+      throw new IntegrationError('unavailable', 'desktop_edit_unavailable');
+  }
+
   private currentSessionId(): string | undefined {
     return this.referencedSessionId ?? this.adapter.getSessionId();
   }
@@ -483,7 +488,7 @@ export class MusicService {
   ) {
     const include_notes = Boolean(opts.include_notes);
     const r = await this.adapter.call('session_summary', { include_notes });
-    let out: any = { ...r, revision: this.adapter.getRevision(), timeline: { ...(r.timeline ?? {}), sample_rate: 48000 } };
+    let out: any = { ...r, revision: this.adapter.getRevision(), timeline: { ...(r.timeline ?? {}), sample_rate: r.sample_rate ?? r.timeline?.sample_rate ?? 48000 } };
     if (this.referencedSessionId) out.session_id = this.referencedSessionId;
     if (include_notes && r.tracks?.some((t: any) => t.kind === 'midi' && (!Array.isArray(t.notes) || !Array.isArray(t.cc)))) {
       try {
@@ -760,9 +765,16 @@ export class MusicService {
         const sid = this.sid(input);
         const sum = await this.summary({ include_notes: true });
         const engineSession = this.adapter.getSessionId() ?? sid;
+        let native_snapshot: string | undefined;
+        if (input.full_project) {
+          this.requireDesktopEdits();
+          native_snapshot = crypto.randomUUID().replaceAll('-', '');
+          await this.adapter.call('project_checkpoint_save', { snapshot_id: native_snapshot });
+        }
         const meta = await this.checkpoints.save(engineSession, { ...sum, session_id: engineSession }, {
           checkpoint_id: input.checkpoint_id,
           label: input.label,
+          native_snapshot,
         });
         return this.sandbox.sanitize({ ...meta, session_id: sid });
       }
@@ -806,6 +818,13 @@ export class MusicService {
             restored_tracks: snapshot.tracks.map(({ track_id }) => track_id) };
         }
         if (input.rearrangement_only) throw new IntegrationError('precondition', 'rearrangement_checkpoint_required');
+        if (ckpt.native_snapshot) {
+          this.requireDesktopEdits();
+          await this.adapter.call('project_checkpoint_restore', { snapshot_id: ckpt.native_snapshot }, input.expected_revision);
+          this.setupBlueprints.delete(sid);
+          this.lastBlueprint = undefined;
+          return { restored: true, checkpoint_id: ckpt.checkpoint_id, revision: this.adapter.getRevision() };
+        }
         const current = await this.summary({ include_notes: true });
         let timelineRestored = false;
         if (ckpt.summary?.timeline) {
@@ -2254,6 +2273,26 @@ export class MusicService {
     switch (input.action) {
       case 'create_track':
         return await this.dispatch('music_create_track', input);
+      case 'import_audio': {
+        this.requireDesktopEdits();
+        // Only immutable, application-created media inside this task may be imported.
+        if(typeof input.media_ref!=='string'||!/^media\/[a-f0-9-]{36}\.(wav|flac)$/u.test(input.media_ref))throw new IntegrationError('invalid_input','invalid_media_ref');
+        const file=this.sandbox.safeWorkspaceFile(input.media_ref);
+        if (!input.track_id && !input.name?.trim())
+          throw new IntegrationError('invalid_input', 'track_id_or_name_required');
+        const target = input.track_id ? { track_id: input.track_id } : { track_name: input.name.trim() };
+        const r=await this.adapter.call('audio_import',{...target,path:file,position_samples:input.position_samples??0},input.expected_revision);
+        return {...r,session_id:this.currentSessionId(),revision:this.adapter.getRevision()};
+      }
+      case 'desktop_edit': {
+        this.requireDesktopEdits();
+        // Integration and Lite use independent revision counters after a reopen.
+        // The Integration fence is checked in execute(), and Lite checks the observed on-disk revision.
+        const {revision}=await this.adapter.call('session_summary',{});
+        const edited=await this.adapter.call('desktop_edit',{action:input.edit_action,track_id:input.track_id,
+          expected_revision:revision,steps:input.edit_steps},input.expected_revision);
+        return {...edited,session_id:this.currentSessionId(),revision:this.adapter.getRevision()};
+      }
       case 'edit_midi':
         return await this.dispatch('music_midi_edit', input);
       case 'expand_chords': {
@@ -3205,7 +3244,8 @@ export class MusicService {
       const scope = lifecycle === 'close' && !currentSession ? this.closedSession : currentSession;
       const key = tracksWrites && operation_id ? JSON.stringify([scope, operation_id]) : undefined;
       const arrangerStage = name === 'music_arrange' && parsed.action === 'apply_arranger_stage';
-      const signature = key ? requestSignature(arrangerStage
+      const revisionBound = arrangerStage || (name === 'music_arrange' && parsed.action === 'desktop_edit');
+      const signature = key ? requestSignature(revisionBound
         ? [name, scope, expected_revision, payload]
         : [name, ['open', 'reopen'].includes(lifecycle ?? '') ? session_id : undefined, payload]) : '';
       const cached = key && !recovering ? this.arrangerOperations.get(key) ?? this.operationCache.get(key) : undefined;
@@ -3241,9 +3281,13 @@ export class MusicService {
       const initialRevision = this.adapter.getRevision();
       try {
         if (tracksWrites && !recovering) this.adapter.checkRevision(expected_revision);
-        const result = recovering
+        const dispatched = recovering
           ? await this.recoverProject(lifecycle!, session_id, parsed.project_ref)
           : await this.dispatch(name, parsed, signal);
+        // Desktop edits compare against the adapter revision (also used by summary).
+        // Raw engine counters can differ after reopening a persisted project.
+        const result = this.adapter.supportsDesktopEdits() && tracksWrites && (['music_arrange','music_revise','music_mix'].includes(name) || (name === 'music_sound' && parsed.action === 'bind') || (name === 'music_project' && parsed.action === 'save')) && dispatched && typeof dispatched === 'object'
+          ? { ...dispatched, revision: this.adapter.getRevision() } : dispatched;
         const updatedSession = this.currentSessionId();
         if (lifecycle) {
           this.lastBlueprint = undefined;
@@ -3368,6 +3412,16 @@ export class MusicService {
       case 'music_inspect': {
         const view = input.view ?? 'summary';
         if (view === 'discover') return this.sandbox.sanitize(await this.adapter.call('discover'));
+        if(view==='audio_regions'){
+          this.requireDesktopEdits();
+          if(!input.track_id)throw new IntegrationError('invalid_input','track_id_required');
+          return {...await this.adapter.call('audio_query',{track_id:input.track_id,waveform:input.waveform===true}),revision:this.adapter.getRevision()};
+        }
+        if (view==='clips') {
+          if(!input.track_id)throw new IntegrationError('invalid_input','track_id_required');
+          this.requireDesktopEdits();
+          return {...await this.adapter.call('clip_query',{track_id:input.track_id}),revision:this.adapter.getRevision()};
+        }
         if (view === 'track_detail') {
           return this.sandbox.sanitize(
             await this.summary({
@@ -3654,11 +3708,11 @@ export class MusicService {
           if (op === 'seek') {
             let position_samples = input.position_samples;
             if (position_samples === undefined) {
-              if (input.start_seconds !== undefined) position_samples = secondsToSamples(input.start_seconds);
-              else if (input.start_beat !== undefined || input.start_bar !== undefined) {
+              if (input.start_seconds !== undefined || input.start_beat !== undefined || input.start_bar !== undefined) {
                 const sum = await this.summary({ include_notes: false });
                 const t = validateTimeline(sum.timeline ?? {});
                 position_samples =
+                  input.start_seconds !== undefined ? secondsToSamples(input.start_seconds, t.sample_rate) :
                   input.start_beat !== undefined ? beatsToSamples(t, input.start_beat) : barsToSamples(t, input.start_bar);
               } else position_samples = input.position ?? 0;
             }
@@ -3897,6 +3951,7 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
     denominator: z.number().int().optional(),
     checkpoint_id: z.string().optional(),
     rearrangement_only: z.boolean().optional(),
+    full_project: z.boolean().optional(),
     label: z.string().optional(),
     track_id: id.optional(),
     source_track_id: id.optional(),
@@ -3904,7 +3959,8 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
     ...rangeFields,
   }),
   music_inspect: z.object({
-    view: z.enum(['discover', 'summary', 'track_detail']).default('summary'),
+    waveform:z.boolean().optional(),
+    view: z.enum(['discover', 'summary', 'track_detail','clips','audio_regions']).default('summary'),
     include_notes: z.boolean().optional(),
     track_id: id.optional(),
     start_bar: z.number().min(0).optional(),
@@ -4025,7 +4081,7 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
     ...base,
     action: z.enum([
       'create_track',
-      'edit_midi',
+      'edit_midi', 'desktop_edit','import_audio',
       'expand_chords',
       'setup_from_blueprint',
       'copy_section',
@@ -4033,6 +4089,17 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
       'rearrange_with_style',
       'apply_transition',
     ]),
+    media_ref:z.string().optional(),position_samples:z.number().int().nonnegative().optional(),
+    edit_action:z.enum(['apply','undo','redo']).optional(),
+    edit_steps:z.array(z.object({
+      op:z.enum(['clip_create','clip_place','clip_copy','clip_split','clip_delete','clip_notes','clip_transfer','track_copy','track_delete','track_reorder','track_rename','audio_place','audio_delete','audio_copy','audio_split']),
+      destination_track_id:id.optional(),index:z.number().int().nonnegative().optional(),clip_id:id.optional(), name:z.string().max(512).optional(), region_id:id.optional(),
+      start:z.number().finite().nonnegative().optional(),length:z.number().finite().positive().optional(),
+      source_offset:z.number().finite().nonnegative().optional(),
+      position_samples:z.number().int().nonnegative().optional(),offset_samples:z.number().int().nonnegative().optional(),
+      length_samples:z.number().int().positive().optional(),
+      notes:z.array(z.record(z.unknown())).max(8192).optional(),cc:z.array(ccEvent).max(8192).optional(),
+    }).strict()).max(128).optional(),
     kind: z
       .enum([
         'midi',
@@ -4235,6 +4302,8 @@ const requiredActionFields: Record<string, Record<string, string[]>> = {
     cherry_pick: ['checkpoint_id', 'track_id'],
   },
   music_arrange: {
+    import_audio:['media_ref','expected_revision','operation_id'],
+    desktop_edit: ['track_id', 'edit_action', 'session_id', 'expected_revision', 'operation_id'],
     edit_midi: ['track_id'],
     expand_chords: ['track_id', 'chords'],
     setup_from_blueprint: ['style_id'],

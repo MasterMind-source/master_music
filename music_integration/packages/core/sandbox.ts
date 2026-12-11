@@ -33,7 +33,7 @@ function getAllowedSoundDirs(): string[] {
   const raw = process.env.HME_ALLOWED_SOUND_DIRS;
   if (raw !== undefined) {
     return raw
-      .split(':')
+      .split(path.delimiter)
       .map((s) => s.trim())
       .filter(Boolean)
       .map((s) => path.resolve(s));
@@ -591,7 +591,7 @@ export class Sandbox {
     const base = realpathSync(this.root);
     const canonical = path.resolve(base, path.relative(this.root, output));
     const registryPaths = [path.resolve(registry), resolveRealRoot(registry)];
-    const reserved = (segment: string) => ['project.mproj.json', 'sound_registry.json', 'sound_packs.json']
+    const reserved = (segment: string) => ['project.mproj.json', 'project.before-clips.json', 'sound_registry.json', 'sound_packs.json']
       .includes(segment) || segment.endsWith('.lock');
     if (output === this.root || isWithinDir(output, path.join(this.root, 'projects')) ||
         [...this.sessions.values()].some((project) => isWithinDir(output, project)) ||

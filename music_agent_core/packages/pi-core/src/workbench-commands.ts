@@ -48,7 +48,7 @@ interface CommandOptions {
   readonly store?: WorkbenchStateStore;
   readonly initialState?: WorkbenchState;
   readonly resumedSummary?: Summary;
-  readonly player?: LocalAudioPlayer;
+  readonly player?: Pick<LocalAudioPlayer,"status"|"play"|"stop">;
   readonly workspace?: string;
   readonly allowedAudioDirs?: readonly string[];
   readonly audioReadings?: AudioReadingStore;

@@ -1,0 +1,213 @@
+import { contextBridge, ipcRenderer, webUtils } from "electron";
+import type { ChatProgress, LockScopeInput } from "./sync-types";
+import type { ReplyStyleId } from "./reply-styles";
+
+contextBridge.exposeInMainWorld("desktop", {
+  providers: {
+    list: (id: string) =>
+      ipcRenderer.invoke("desktop-project", id, "providerList"),
+    save: (id: string, input: unknown) =>
+      ipcRenderer.invoke("desktop-project", id, "providerSave", input),
+    delete: (id: string, provider: string) =>
+      ipcRenderer.invoke("desktop-project", id, "providerDelete", provider),
+    activate: (id: string, provider: string) =>
+      ipcRenderer.invoke("desktop-project", id, "providerActivate", provider),
+    test: (id: string, provider: unknown) =>
+      ipcRenderer.invoke("desktop-project", id, "providerTest", provider),
+    fetchModels: (id: string, provider: unknown) =>
+      ipcRenderer.invoke(
+        "desktop-project",
+        id,
+        "providerFetchModels",
+        provider,
+      ),
+  },
+  syncState: (id: string) =>
+    ipcRenderer.invoke("desktop-project", id, "syncState"),
+  lockScope: (id: string, input: LockScopeInput) =>
+    ipcRenderer.invoke("desktop-project", id, "lockScope", input),
+  unlockScope: (id: string, scopeId: string) =>
+    ipcRenderer.invoke("desktop-project", id, "unlockScope", scopeId),
+  onChatTool: (listener: (id: string, event: unknown) => void) => {
+    const f = (_: unknown, id: string, event: unknown) => listener(id, event);
+    ipcRenderer.on("chat-tool", f);
+    return () => {
+      ipcRenderer.removeListener("chat-tool", f);
+    };
+  },
+  onSyncState: (listener: (id: string, state: unknown) => void) => {
+    const f = (_: unknown, id: string, state: unknown) => listener(id, state);
+    ipcRenderer.on("sync-state", f);
+    return () => {
+      ipcRenderer.removeListener("sync-state", f);
+    };
+  },
+  modelSettings: (
+    id: string,
+    action: "modelInfo" | "modelWW" | "modelId" | "modelFile",
+    value?: string,
+  ) =>
+    ["modelInfo", "modelWW", "modelId", "modelFile"].includes(action)
+      ? ipcRenderer.invoke("desktop-project", id, action, value)
+      : Promise.reject(Error("无效模型操作")),
+  importProject: (id: string) =>
+    ipcRenderer.invoke("desktop-project", id, "importProject"),
+  reference: (id: string) =>
+    ipcRenderer.invoke("desktop-project", id, "reference"),
+  presets: (id: string) => ipcRenderer.invoke("desktop-project", id, "presets"),
+  clips: (id: string, track: string) =>
+    ipcRenderer.invoke("desktop-project", id, "clips", track),
+  edit: (
+    id: string,
+    track: string,
+    action: string,
+    steps: unknown[],
+    revision: number,
+  ) =>
+    ipcRenderer.invoke(
+      "desktop-project",
+      id,
+      "edit",
+      track,
+      action,
+      steps,
+      revision,
+    ),
+  preview: (id: string, preset: string) =>
+    ipcRenderer.invoke("desktop-project", id, "preview", preset),
+  bindDefaults: (id: string) =>
+    ipcRenderer.invoke("desktop-project", id, "bindDefaults"),
+  bind: (id: string, t: string, p: string, r: number) =>
+    ipcRenderer.invoke("desktop-project", id, "bind", t, p, r),
+  mix: (id: string, t: string, p: string, v: boolean, r: number) =>
+    ipcRenderer.invoke("desktop-project", id, "mix", t, p, v, r),
+  exportFiles: (id: string, f: string, a: number, b: number) =>
+    ipcRenderer.invoke("desktop-project", id, "exportFiles", f, a, b),
+  addAudio: (id: string, name: string) =>
+    ipcRenderer.invoke("desktop-project", id, "addAudio", name),
+  regions: (id: string, t: string, w = false) =>
+    ipcRenderer.invoke("desktop-project", id, "regions", t, w),
+  importAudio: (id: string, t: string, at: number, r: number) =>
+    ipcRenderer.invoke("desktop-project", id, "importAudio", t, at, r),
+  setTimeline: (
+    id: string,
+    bpm: number,
+    numerator: number,
+    denominator: number,
+    rev: number,
+  ) =>
+    ipcRenderer.invoke(
+      "desktop-project",
+      id,
+      "setTimeline",
+      bpm,
+      numerator,
+      denominator,
+      rev,
+    ),
+  checkpoints: (
+    id: string,
+    action: "list" | "save" | "restore",
+    labelOrId?: string,
+  ) =>
+    ipcRenderer.invoke("desktop-project", id, "checkpoints", action, labelOrId),
+  importSample: (id: string, track: string | null, beat: number, rev: number) =>
+    ipcRenderer.invoke("desktop-project", id, "importSample", track, beat, rev),
+  dropAudioSample: (
+    id: string,
+    file: File,
+    track: string | null,
+    beat: number,
+    rev: number,
+  ) => {
+    const filename = webUtils.getPathForFile(file);
+    return filename
+      ? ipcRenderer.invoke(
+          "desktop-project",
+          id,
+          "dropAudioSample",
+          track,
+          beat,
+          rev,
+          filename,
+        )
+      : Promise.reject(Error("请选择本地音频文件"));
+  },
+  command: (id: string, text: string) =>
+    ipcRenderer.invoke("desktop-project", id, "command", text),
+  chat: (id: string, text: string, style?: ReplyStyleId, turnId?: string) =>
+    ipcRenderer.invoke("desktop-project", id, "chat", text, style, turnId),
+  compactChat: (id: string) =>
+    ipcRenderer.invoke("desktop-project", id, "compactChat"),
+  resetChat: (id: string) =>
+    ipcRenderer.invoke("desktop-project", id, "resetChat"),
+  forkThread: (id: string) =>
+    ipcRenderer.invoke("desktop-project", id, "forkThread"),
+  deleteThread: (id: string) =>
+    ipcRenderer.invoke("desktop-project", id, "deleteThread"),
+  cancelChat: (id: string, turnId?: string) =>
+    ipcRenderer.invoke("desktop-project", id, "cancelChat", turnId),
+  onChatProgress: (listener: (id: string, turnId: string, event: ChatProgress) => void) => {
+    const f = (_: unknown, id: string, payload: { turnId: string; event: ChatProgress }) =>
+      listener(id, payload.turnId, payload.event);
+    ipcRenderer.on("chat-progress", f);
+    return () => ipcRenderer.removeListener("chat-progress", f);
+  },
+  onTracksChanged: (listener: (id: string) => void) => {
+    const notify = (_: unknown, id: string) => listener(id);
+    ipcRenderer.on("tracks-changed", notify);
+    return () => ipcRenderer.removeListener("tracks-changed", notify);
+  },
+  onAudio: (listener: (id: string, url: string | null) => void) => {
+    const f = (_: unknown, id: string, url: string | null) => listener(id, url);
+    ipcRenderer.on("command-audio", f);
+    return () => ipcRenderer.removeListener("command-audio", f);
+  },
+  onChatThinking: (listener: (id: string, text: string, turnId: string) => void) => {
+    const f = (_: unknown, id: string, payload: { text: string; turnId: string }) =>
+      listener(id, payload.text, payload.turnId);
+    ipcRenderer.on("chat-thinking", f);
+    return () => ipcRenderer.removeListener("chat-thinking", f);
+  },
+  onChatDelta: (listener: (id: string, text: string, turnId: string) => void) => {
+    const f = (_: unknown, id: string, payload: { text: string; turnId: string }) =>
+      listener(id, payload.text, payload.turnId);
+    ipcRenderer.on("chat-delta", f);
+    return () => ipcRenderer.removeListener("chat-delta", f);
+  },
+  platform: process.platform,
+  summary: (id: string) => ipcRenderer.invoke("desktop-project", id, "summary"),
+  add: (id: string, name: string, preset: string) =>
+    ipcRenderer.invoke("desktop-project", id, "add", name, preset),
+  pan: (id: string, track: string, value: number, revision: number) =>
+    ipcRenderer.invoke("desktop-project", id, "pan", track, value, revision),
+  gain: (id: string, track: string, db: number, revision: number) =>
+    ipcRenderer.invoke("desktop-project", id, "gain", track, db, revision),
+  note: (
+    id: string,
+    track: string,
+    pitch: number,
+    start: number,
+    length: number,
+    velocity: number,
+    revision: number,
+  ) =>
+    ipcRenderer.invoke(
+      "desktop-project",
+      id,
+      "note",
+      track,
+      pitch,
+      start,
+      length,
+      velocity,
+      revision,
+    ),
+  midi: (id: string) => ipcRenderer.invoke("desktop-project", id, "midi"),
+  cancelPreview: (id: string) =>
+    ipcRenderer.invoke("desktop-project", id, "cancelPreview"),
+  renderUrl: (id: string, a: number, b: number, trackId?: string) =>
+    ipcRenderer.invoke("desktop-project", id, "renderUrl", a, b, trackId),
+  render: (id: string, ...range: number[]) =>
+    ipcRenderer.invoke("desktop-project", id, "render", ...range),
+});

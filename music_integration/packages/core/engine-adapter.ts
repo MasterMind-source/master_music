@@ -34,6 +34,7 @@ const MUTATING_ENGINE_OPS = new Set([
   'open',
   'reopen',
   'close',
+  'desktop_edit','audio_import',
   'track_create',
   'track_delete',
   'midi_edit',
@@ -42,6 +43,7 @@ const MUTATING_ENGINE_OPS = new Set([
   'sound_preset_set',
   'sound_pack_apply',
   'project_apply',
+  'project_checkpoint_restore',
   'mix_set',
   'effect_attach',
   'effect_set',
@@ -71,6 +73,7 @@ export class EngineAdapter {
   private readonly engineKind: 'lite' | 'ardour';
   private readonly configuredEngineKind: NonNullable<AdapterOptions['engineKind']>;
   private restartRequired = false;
+  private desktopEdits = false;
   private soundRegistryPath?: string;
   private allowedPackRoots: string[] = [];
 
@@ -190,6 +193,7 @@ export class EngineAdapter {
     try {
       await this.call('ping');
       const discovery = await this.call('discover');
+      this.desktopEdits = this.engineKind === 'lite' && discovery?.desktop_edit?.version === 1;
       if (this.configuredEngineKind !== 'auto') {
         const version = discovery?.engine_version;
         const prefix = this.engineKind === 'lite' ? 'music-engine-' : 'headless-music-engine-';
@@ -353,6 +357,8 @@ export class EngineAdapter {
   getEngineKind(): 'lite' | 'ardour' {
     return this.engineKind;
   }
+
+  supportsDesktopEdits(): boolean {return this.desktopEdits;}
 
   getConfiguredEngineKind(): NonNullable<AdapterOptions['engineKind']> {
     return this.configuredEngineKind;

@@ -3,3 +3,11 @@
 - [`DAILY_USAGE_GUIDE.md`](DAILY_USAGE_GUIDE.md)：**日常使用与运维手册**（`MASTER_MUSIC` TUI 工作台、音频阅读、反推与社区扒谱引擎挂载）。
 - [`architecture/`](architecture/)：三层架构边界、V3.1–V3.7 及 V4 Lite 引擎设计定稿。
 - [参考曲资产与校准](../contracts/integration-agent/V39_reference_workflow.md)和[重编曲与参考响度](../contracts/integration-agent/V40_learned_arrangement_balance.md)记录后续跨层实现。V4.4 曲风与工作台命令见[项目首页](../README.md)。
+
+## 桌面工作台
+
+- [桌面使用指南](../music_desktop/README.md)介绍如何启动应用、添加第一条音轨、接入模型，以及备份和恢复工程。
+
+- [跨平台技术栈](architecture/DESKTOP_GUI_TECH_STACK.md)覆盖桌面进程、现有三层能力复用、音频播放、平台移植与安装验收。
+- [布局与视觉设计](architecture/DESKTOP_GUI_LAYOUT.md)包含专业编曲软件官方手册的参考依据和四张状态图，覆盖 Codex 式聊天、侧栏建轨选乐器、多轨时间线、钢琴卷帘与力度编辑。
+- [桌面 GUI 开发执行步骤](DESKTOP_GUI_DEVELOPMENT_PLAN.md)从 S01 开始，逐项记录代码入口、实现动作、测试命令、完成条件和续接位置。

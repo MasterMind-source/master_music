@@ -49,6 +49,49 @@ pub fn decode(
     expected: Option<&AudioRegion>,
     bytes_read: &mut u64,
 ) -> Res<Decoded> {
+    let mut samples = Vec::new();
+    let (hash, source_rate, frames) =
+        walk_audio(path, limit, expected, bytes_read, |_, _, channels, data| {
+            samples
+                .try_reserve(data.len() / channels)
+                .map_err(|_| "audio_budget_exceeded")?;
+            for frame in data.chunks_exact(channels) {
+                let l = finite_source(frame[0]);
+                let r = if channels == 1 {
+                    l
+                } else {
+                    finite_source(frame[1])
+                };
+                samples.push([l, r]);
+            }
+            Ok(())
+        })?;
+    let limit = limit.min(MAX_AUDIO_FRAMES);
+    if source_rate != rate {
+        samples = resample(&samples, source_rate, rate, limit)?;
+    }
+    Ok(Decoded {
+        hash,
+        rate: source_rate,
+        frames,
+        samples,
+    })
+}
+
+fn finite_source(sample: f32) -> f32 {
+    if sample.is_finite() {
+        sample
+    } else {
+        0.
+    }
+}
+fn walk_audio(
+    path: &Path,
+    limit: usize,
+    expected: Option<&AudioRegion>,
+    bytes_read: &mut u64,
+    mut visit: impl FnMut(usize, u32, usize, &[f32]) -> Res<()>,
+) -> Res<(String, u32, usize)> {
     let missing = if expected.is_some() {
         "audio_source_missing"
     } else {
@@ -60,6 +103,7 @@ pub fn decode(
         .checked_add(initial.len())
         .filter(|&n| n <= MAX_SOURCE_BYTES)
         .ok_or("audio_budget_exceeded")?;
+    let identity = crate::sound::auth::FileIdentity::read(&source, missing)?;
     let file = source.try_clone().map_err(|_| missing)?;
     let hash = digest(&mut source, missing)?;
     if expected.is_some_and(|a| a.sha256 != hash) {
@@ -88,7 +132,7 @@ pub fn decode(
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|_| "audio_import_failed")?;
-    let mut samples = vec![];
+    let mut frames = 0usize;
     let mut source_rate = 0;
     loop {
         let packet = match fmt.next_packet() {
@@ -111,59 +155,66 @@ pub fn decode(
         source_rate = spec.rate;
         if !(8000..=192000).contains(&source_rate)
             || data.capacity() > 1024 * 1024
-            || samples.len().saturating_add(data.frames()) > limit
+            || frames.saturating_add(data.frames()) > limit
         {
             return err("audio_budget_exceeded");
         }
-        samples
-            .try_reserve(data.frames())
-            .map_err(|_| "audio_budget_exceeded")?;
         let mut buf = SampleBuffer::<f32>::new(data.capacity() as u64, spec);
         buf.copy_interleaved_ref(data);
-        for frame in buf.samples().chunks_exact(channels) {
-            // Preserve Wave 1 import behavior for non-finite float source media.
-            let finite = |sample: f32| if sample.is_finite() { sample } else { 0. };
-            let l = finite(frame[0]);
-            let r = if channels == 1 { l } else { finite(frame[1]) };
-            samples.push([l, r]);
-        }
+        visit(frames, source_rate, channels, buf.samples())?;
+        frames += buf.samples().len() / channels;
     }
-    if source_rate == 0 || samples.is_empty() {
+    if source_rate == 0 || frames == 0 {
         return err("audio_import_failed");
     }
-    use std::os::unix::fs::MetadataExt;
-    let after = file.metadata().map_err(|_| missing)?;
-    if (
-        initial.len(),
-        initial.mtime(),
-        initial.mtime_nsec(),
-        initial.ctime(),
-        initial.ctime_nsec(),
-    ) != (
-        after.len(),
-        after.mtime(),
-        after.mtime_nsec(),
-        after.ctime(),
-        after.ctime_nsec(),
-    ) {
+    if crate::sound::auth::FileIdentity::read(&file, missing)? != identity {
         return err("audio_source_changed");
     }
-    validate_samples(&samples)?;
-    let frames = samples.len();
     if expected
         .is_some_and(|a| a.source_sample_rate != source_rate || a.source_frames != frames as u64)
     {
         return err("audio_source_changed");
     }
-    if source_rate != rate {
-        samples = resample(&samples, source_rate, rate, limit)?;
-    }
-    Ok(Decoded {
-        hash,
-        rate: source_rate,
-        frames,
-        samples,
-    })
+    Ok((hash, source_rate, frames))
+}
+
+/// Source-amplitude envelope in the region's project-frame window, independent of the mix.
+pub fn waveform(a: &AudioRegion, rate: u32, bytes_read: &mut u64) -> Res<Vec<f32>> {
+    let stride = a.length_samples.div_ceil(256).max(1);
+    let mut peaks = vec![0f32; a.length_samples.div_ceil(stride) as usize];
+    let end = a
+        .offset_samples
+        .checked_add(a.length_samples)
+        .ok_or("invalid_audio_crop")?;
+    walk_audio(
+        Path::new(&a.source_path),
+        MAX_AUDIO_FRAMES,
+        Some(a),
+        bytes_read,
+        |first, source_rate, channels, data| {
+            for (i, frame) in data.chunks_exact(channels).enumerate() {
+                let n = (first + i) as u64;
+                let from = (n * rate as u64 / source_rate as u64).max(a.offset_samples);
+                let to = ((n + 1) * rate as u64)
+                    .div_ceil(source_rate as u64)
+                    .min(end);
+                if from >= to {
+                    continue;
+                }
+                let peak = frame
+                    .iter()
+                    .map(|v| finite_source(*v).abs())
+                    .fold(0f32, f32::max);
+                let left = ((from - a.offset_samples) / stride) as usize;
+                let right = ((to - 1 - a.offset_samples) / stride) as usize;
+                for slot in &mut peaks[left..=right] {
+                    *slot = slot.max(peak);
+                }
+            }
+            Ok(())
+        },
+    )?;
+    Ok(peaks)
 }
 pub(crate) fn resample(input: &[[f32; 2]], from: u32, to: u32, limit: usize) -> Res<Vec<[f32; 2]>> {
     let target = (input.len() as f64 * to as f64 / from as f64).round() as usize;

@@ -26,6 +26,7 @@ export interface SessionCheckpoint {
   revision: number;
   summary: SessionSummary;
   rearrangement?: RearrangementCheckpoint;
+  native_snapshot?: string;
 }
 
 export interface CheckpointMeta {
@@ -64,7 +65,7 @@ export class CheckpointStore {
   async save(
     sessionId: string,
     summary: SessionSummary,
-    opts: { checkpoint_id?: string; label?: string; rearrangement?: RearrangementCheckpoint } = {},
+    opts: { checkpoint_id?: string; label?: string; rearrangement?: RearrangementCheckpoint; native_snapshot?: string } = {},
   ): Promise<CheckpointMeta> {
     const dir = this.sessionDir(sessionId);
     await fs.mkdir(dir, { recursive: true });
@@ -76,6 +77,7 @@ export class CheckpointStore {
       created_at: new Date().toISOString(),
       revision: summary.revision,
       summary,
+      ...(opts.native_snapshot ? { native_snapshot: opts.native_snapshot } : {}),
       ...(opts.rearrangement ? { rearrangement: opts.rearrangement } : {}),
     };
     const fp = this.filePath(sessionId, checkpointId);

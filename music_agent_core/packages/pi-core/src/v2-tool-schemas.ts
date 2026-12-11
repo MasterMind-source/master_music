@@ -160,7 +160,7 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
   music_inspect: {
     type: "object",
     properties: {
-      view: { type: "string", enum: ["discover", "summary", "track_detail"] },
+      view: { type: "string", enum: ["discover", "summary", "track_detail", "clips","audio_regions"] },
       session_id: { type: "string" },
       include_notes: { type: "boolean" },
       track_id: { type: "string" },
@@ -321,8 +321,11 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
     properties: {
       action: {
         type: "string",
-        enum: ["create_track", "edit_midi", "expand_chords", "setup_from_blueprint", "copy_section", "apply_transition", "apply_arranger_stage", "rearrange_with_style"],
+        enum: ["create_track", "edit_midi", "desktop_edit","import_audio", "expand_chords", "setup_from_blueprint", "copy_section", "apply_transition", "apply_arranger_stage", "rearrange_with_style"],
       },
+      media_ref:{type:"string"},position_samples:{type:"integer",minimum:0},
+      edit_action: {type:"string",enum:["apply","undo","redo"]},
+      edit_steps: {type:"array", maxItems:128, items:{type:"object",required:["op"],properties:{op:{type:"string",enum:["clip_create","clip_place","clip_copy","clip_split","clip_delete","clip_notes","clip_transfer","track_copy","track_delete","track_reorder","track_rename","audio_place","audio_delete","audio_copy","audio_split"]}}}},
       style_recipe: STYLE_RECIPE_SCHEMA,
       source_skeleton: SOURCE_SKELETON_SCHEMA,
       skeleton_confirmed: { type: "boolean", const: true },

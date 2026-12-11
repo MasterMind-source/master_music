@@ -1,0 +1,6 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {"noEmit":true,"allowImportingTsExtensions":true,"types":["node"]},
+  "include":["src/backend-entry.ts","src/chat-service.ts","src/context-manager.ts"],
+  "exclude":[]
+}

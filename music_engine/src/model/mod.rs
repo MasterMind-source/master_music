@@ -1,4 +1,5 @@
 pub mod automation;
+pub mod clips;
 pub mod midi;
 pub mod timeline;
 use crate::dsp::effects::Effect;
@@ -88,7 +89,7 @@ pub struct AudioRegion {
 }
 impl AudioRegion {
     pub fn public(&self) -> Value {
-        json!({"region_id":self.region_id,"position_samples":self.position_samples,"length_samples":self.length_samples,"source":self.source})
+        json!({"region_id":self.region_id,"position_samples":self.position_samples,"length_samples":self.length_samples,"offset_samples":self.offset_samples,"source":self.source})
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -101,6 +102,8 @@ pub struct Track {
     pub sound_binding: Option<Binding>,
     pub notes: Vec<Note>,
     pub cc: Vec<Cc>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clips: Vec<clips::Clip>,
     pub audio_regions: Vec<AudioRegion>,
     #[serde(default)]
     pub role: String,
@@ -119,6 +122,7 @@ impl Track {
             sound_binding: None,
             notes: vec![],
             cc: vec![],
+            clips: vec![],
             audio_regions: vec![],
             role: String::new(),
             effects: vec![],
@@ -229,7 +233,18 @@ impl Project {
                 return err("invalid_project");
             }
         }
+        let mut clip_ids = std::collections::HashSet::new();
         for t in &self.tracks {
+            if !t.clips.is_empty()
+                && (t.kind != "midi"
+                    || !t.notes.is_empty()
+                    || !t.cc.is_empty()
+                    || t.clips
+                        .iter()
+                        .any(|c| !c.valid() || !clip_ids.insert(&c.clip_id)))
+            {
+                return err("invalid_clip");
+            }
             crate::dsp::effects::validate_chain(&t.effects)?;
             let mut lanes = std::collections::HashSet::new();
             for a in &t.automation {
@@ -264,7 +279,7 @@ impl Project {
             {
                 return err("invalid_track_content");
             }
-            for n in &t.notes {
+            for n in t.notes.iter().chain(t.clips.iter().flat_map(|c| &c.notes)) {
                 if !nids.insert(n.note_id)
                     || n.note_id >= self.next_note_id
                     || n.pitch > 127
@@ -279,7 +294,7 @@ impl Project {
                     return err("invalid_project");
                 }
             }
-            for c in &t.cc {
+            for c in t.cc.iter().chain(t.clips.iter().flat_map(|c| &c.cc)) {
                 if c.controller > 127
                     || c.value > 127
                     || c.channel > 15

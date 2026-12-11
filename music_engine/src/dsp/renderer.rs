@@ -212,6 +212,8 @@ impl Audio {
 }
 
 struct TrackRender<'a> {
+    meter_active_blocks: bool,
+    silent_block: bool,
     track: &'a Track,
     midi: Option<Midi>,
     audio: Vec<Audio>,
@@ -282,6 +284,9 @@ pub fn range(p: &Project, q: &serde_json::Value) -> Res<(usize, usize, usize)> {
                         t.notes
                             .iter()
                             .map(|n| p.timeline.beat_to_sample(n.start + n.length, p.sample_rate))
+                            .chain(t.clips.iter().map(|c| {
+                                p.timeline.beat_to_sample(c.start + c.length, p.sample_rate)
+                            }))
                             .chain(t.audio_regions.iter().map(|a| {
                                 a.position_samples.saturating_add(a.length_samples) as usize
                             }))
@@ -325,6 +330,24 @@ pub fn render_wavs(
     outputs: &[(&str, &state::Target)],
     (start, end, tail): (usize, usize, usize),
 ) -> Res<Vec<audio_io::Metrics>> {
+    render_wavs_interruptible(p, c, outputs, (start, end, tail), None)
+}
+pub fn render_wavs_interruptible(
+    p: &Project,
+    c: &Catalog,
+    outputs: &[(&str, &state::Target)],
+    (start, end, tail): (usize, usize, usize),
+    cancel_file: Option<&Path>,
+) -> Res<Vec<audio_io::Metrics>> {
+    let check_cancel = || -> Res<()> {
+        if cancel_file.is_some_and(Path::exists) {
+            return err("render_cancelled");
+        }
+        Ok(())
+    };
+    check_cancel()?;
+    let expanded = crate::model::clips::playback(p);
+    let p = &*expanded;
     let frames = end
         .checked_add(tail)
         .filter(|_| start < end)
@@ -368,7 +391,20 @@ pub fn render_wavs(
             } else {
                 p.timeline.tempo_map.len()
             };
-        work = work.saturating_add(frames.saturating_mul(per_frame));
+        // For a dry GM track in the master mix, idle chunks can be proven silent.
+        // Charge the voice scan up front and charge every actually rendered frame below.
+        let meter_active_blocks = stem.is_none()
+            && t.effects.is_empty()
+            && t.automation.is_empty()
+            && t.audio_regions.is_empty()
+            && t.sound_binding
+                .as_ref()
+                .is_some_and(|b| b.sound_id == "sf2.fluidr3_gm");
+        work = work.saturating_add(if meter_active_blocks {
+            frames.div_ceil(CHUNK_FRAMES).saturating_mul(257)
+        } else {
+            frames.saturating_mul(per_frame)
+        });
         if t.sound_binding.is_some() {
             event_count =
                 event_count.saturating_add(t.notes.len().saturating_mul(2) + t.cc.len() + 32);
@@ -391,7 +427,7 @@ pub fn render_wavs(
                 .saturating_add(frames.div_ceil(CHUNK_FRAMES))
                 .saturating_add(a.length_samples.min(end as u64 - a.position_samples) as usize);
         }
-        tracks.push((t, audible, stem));
+        tracks.push((t, audible, stem, meter_active_blocks));
         let event_work = event_count.saturating_mul(1 + p.timeline.tempo_map.len());
         if tracks.len() > MAX_TRACKS
             || work.saturating_add(event_work) > MAX_RENDER_WORK
@@ -412,7 +448,8 @@ pub fn render_wavs(
     let event_work = event_count.saturating_mul(1 + p.timeline.tempo_map.len());
     let work_limit = MAX_RENDER_WORK - event_work;
     let mut states = Vec::with_capacity(tracks.len());
-    for (t, audible, stem) in tracks {
+    for (t, audible, stem, meter_active_blocks) in tracks {
+        check_cancel()?;
         let midi = if let Some(b) = &t.sound_binding {
             let resolved = c.resolve(&b.sound_id, &b.preset_id, false)?;
             let events = midi_events(
@@ -429,7 +466,9 @@ pub fn render_wavs(
                     program,
                     ..
                 } => {
-                    work = work.saturating_add(frames.saturating_mul(SF2_FRAME_WORK));
+                    if !meter_active_blocks {
+                        work = work.saturating_add(frames.saturating_mul(SF2_FRAME_WORK));
+                    }
                     if work > work_limit {
                         return err("render_budget_exceeded");
                     }
@@ -438,8 +477,7 @@ pub fn render_wavs(
                         unreachable!()
                     };
                     let synth = sf2::synth(data, p.sample_rate, bank, program, b.midi_channel)?;
-                    // OxiSynth internally clones the font's PCM. Keep its
-                    // residency reservation alive through the whole render.
+                    // The vendored synth shares preset/sample storage. Pin its residency for the render.
                     fonts.push(font);
                     TrackSynth::Sf2(Box::new(synth))
                 }
@@ -498,6 +536,8 @@ pub fn render_wavs(
         }
         states.push(TrackRender {
             track: t,
+            meter_active_blocks,
+            silent_block: false,
             midi,
             audio,
             mix_automation: t
@@ -520,13 +560,35 @@ pub fn render_wavs(
     let pool = if states.len() > 1 { pool() } else { None };
     let mut master_effects = effects::Chain::new(&p.master.effects, p.sample_rate);
     for pos in (0..frames).step_by(CHUNK_FRAMES) {
+        check_cancel()?;
         let len = (frames - pos).min(CHUNK_FRAMES);
         let crop = start.saturating_sub(pos).min(len);
         let mix = &mut mix[..len];
         mix.fill([0.; 2]);
         for group in states.chunks_mut(PARALLEL_TRACKS) {
+            for track in group.iter_mut().filter(|t| t.meter_active_blocks) {
+                let midi = track.midi.as_mut().ok_or("instrument_missing")?;
+                track.silent_block = midi.events.peek().is_none_or(|event| event.0 >= pos + len)
+                    && match &mut midi.synth {
+                        TrackSynth::Sf2(s) => s.advance_silence(len),
+                        _ => false,
+                    };
+                if !track.silent_block {
+                    work = work.saturating_add(len.saturating_mul(1 + SF2_FRAME_WORK));
+                    if work > work_limit {
+                        return err("render_budget_exceeded");
+                    }
+                }
+            }
+            if group.iter().all(|t| t.silent_block) {
+                continue;
+            }
             let render = |(track, scratch): (&mut TrackRender<'_>, &mut Vec<[f32; 2]>)| {
-                track.render(p, pos, &mut scratch[..len])
+                if track.silent_block {
+                    Ok(())
+                } else {
+                    track.render(p, pos, &mut scratch[..len])
+                }
             };
             if let Some(pool) = pool.filter(|_| group.len() > 1) {
                 pool.install(|| {
@@ -539,6 +601,9 @@ pub fn render_wavs(
                 group.iter_mut().zip(&mut scratch).try_for_each(render)?;
             }
             for (track, scratch) in group.iter().zip(&scratch) {
+                if track.silent_block {
+                    continue;
+                }
                 let block = &scratch[..len];
                 if track.audible {
                     for (m, s) in mix.iter_mut().zip(block) {
@@ -565,6 +630,7 @@ pub fn render_wavs(
         }
     }
 
+    check_cancel()?;
     let staged = writers
         .into_iter()
         .map(audio_io::Wav::finish)

@@ -356,7 +356,7 @@ export function syncMusicMemoryFromResult(
   if (Array.isArray(body.tracks)) {
     for (const tr of body.tracks as Array<Record<string, any>>) {
       if (typeof tr?.track_id === "string") {
-        musicMemory.registerTrackRole(tr.track_id, snap.role_map?.[tr.track_id] ?? trackRole(tr));
+        musicMemory.registerTrackRole(tr.track_id, snap.role_map?.[tr.track_id] ?? (typeof tr.role === "string" ? trackRole(tr) : snap.track_roles[tr.track_id] ?? trackRole(tr)));
         changed = true;
       }
     }

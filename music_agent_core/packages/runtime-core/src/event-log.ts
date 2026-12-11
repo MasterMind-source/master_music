@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { assertValidTaskEventEnvelope, type TaskEventEnvelope } from "./envelope.ts";
 import { redactSecretsAndHostPaths } from "./security.ts";
 
-export interface EventLogOptions { readonly directory: string; readonly taskId: string; readonly sessionId?: string; readonly branchId?: string; }
+export interface EventLogOptions { readonly leaseBinary?:string; readonly directory: string; readonly taskId: string; readonly sessionId?: string; readonly branchId?: string; }
 export interface WorkingMemory {
   readonly schema_version: 1;
   readonly task_id: string;
@@ -51,7 +51,9 @@ export class TaskEventLog {
     // kernel flock; the parent only keeps a diagnostic handle on the same
     // inode.  A released .lock file is therefore expected and safe to reuse.
     this.lockHandle = await open(this.lockPath, "a+", 0o600);
-    const child = spawn("flock", ["-n", this.lockPath, "-c", "printf 'READY\\n'; exec cat >/dev/null"], { stdio: ["pipe", "pipe", "pipe"] });
+    const helper=this.options.leaseBinary??(process.platform!=="linux"?process.env.HME_BINARY:undefined);
+    if(process.platform!=="linux"&&!helper){await this.lockHandle.close();this.lockHandle=undefined;throw new Error("Lite lease helper missing");}
+    const child = spawn(helper??"flock",helper?["task-lease",this.lockPath]: ["-n", this.lockPath, "-c", "printf 'READY\\n'; exec cat >/dev/null"], { stdio: ["pipe", "pipe", "pipe"] });
     this.lockProcess = child;
     await new Promise<void>((resolveReady, reject) => {
       let stdout = "";
@@ -65,6 +67,7 @@ export class TaskEventLog {
         if (!stdout.includes("READY\n")) reject(new Error(code === 0 ? "task owner lease unavailable" : "task owner lease unavailable"));
       });
     }).catch(async (error) => { try { await this.lockHandle?.close(); } catch {} this.lockHandle = undefined; this.lockProcess = undefined; throw new Error(`task owner lease unavailable: ${this.options.taskId}`, { cause: error }); });
+    if(process.platform==="win32")return; // Windows byte-range locks also exclude diagnostic writes.
     await this.lockHandle.truncate(0);
     await this.lockHandle.writeFile(JSON.stringify({ pid: process.pid, started_at: new Date().toISOString(), task_id: this.options.taskId }));
     await this.lockHandle.sync();
@@ -101,6 +104,7 @@ export class TaskEventLog {
     await handle.sync();
     await handle.close();
     await rename(tmp, this.path);
+    if(process.platform==="win32")return; // The data was flushed before replacement.
     const dir = await open(dirname(this.path), "r");
     await dir.sync();
     await dir.close();

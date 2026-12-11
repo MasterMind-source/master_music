@@ -1,4 +1,5 @@
 pub mod bundle;
+mod edits;
 pub mod project;
 use crate::{
     dsp::{audio_io, renderer},
@@ -45,6 +46,7 @@ pub struct Engine {
     cache_bytes: usize,
     order: VecDeque<RequestKey>,
     active: HashSet<RequestKey>,
+    history: edits::History,
     pub shutdown: bool,
     last_path: Option<PathBuf>,
     uncertain: bool,
@@ -90,6 +92,7 @@ fn read_op(op: &str, q: &Value) -> bool {
             | "session_summary"
             | "inspect"
             | "timeline_get"
+            | "clip_query"
             | "midi_query"
             | "sound_binding_get"
             | "binding_get"
@@ -121,7 +124,12 @@ pub fn failure(q: &Value, code: &str) -> Value {
         "precondition"
     } else if matches!(
         code,
-        "ENGINE_BUSY" | "destination_exists" | "sound_exists" | "request_id_payload_mismatch"
+        "ENGINE_BUSY"
+            | "edit_conflict"
+            | "stale_expected_revision"
+            | "destination_exists"
+            | "sound_exists"
+            | "request_id_payload_mismatch"
     ) {
         "conflict"
     } else if matches!(
@@ -209,6 +217,7 @@ impl Engine {
             cache_bytes: 0,
             order: VecDeque::new(),
             active: HashSet::new(),
+            history: edits::History::default(),
             shutdown: false,
             last_path: None,
             uncertain: false,
@@ -333,7 +342,8 @@ impl Engine {
     }
     fn summary(&self, inspect: bool) -> Res<Value> {
         let p = self.project()?;
-        let tracks: Vec<_> = p.tracks.iter().map(|t| {
+        let playback = clips::playback(p);
+        let tracks: Vec<_> = playback.tracks.iter().zip(&p.tracks).map(|(t,source)| {
             let mut track = json!({"track_id":t.track_id,"name":t.name,"kind":t.kind,"mix":t.mix.public()});
             if !t.role.is_empty() {
                 track["role"] = json!(t.role);
@@ -343,6 +353,7 @@ impl Engine {
                 track["automation"] = json!(t.automation);
             }
             if t.kind == "midi" {
+                if !source.clips.is_empty(){track["clip_count"]=json!(source.clips.len());}
                 track["notes"] = json!(t.notes);
                 track["cc"] = json!(t.cc);
                 if !inspect || t.sound_binding.is_some() {
@@ -351,7 +362,7 @@ impl Engine {
                 if !inspect {
                     track["note_count"] = json!(t.notes.len());
                     track["cc_count"] = json!(t.cc.len());
-                    track["midi_region_count"] = json!(usize::from(!t.notes.is_empty() || !t.cc.is_empty()));
+                    track["midi_region_count"] = json!(source.clips.len().max(usize::from(!t.notes.is_empty() || !t.cc.is_empty())));
                     let start = t.notes.iter().map(|n| n.start).reduce(f64::min);
                     let end = t.notes.iter().map(|n| n.start + n.length).reduce(f64::max);
                     track["beat_range"] = match start.zip(end) {
@@ -372,7 +383,8 @@ impl Engine {
             }
             track
         }).collect();
-        let mut v = json!({"session_id":p.session_id,"revision":p.revision,"dirty":p.dirty,"timeline":p.timeline.public(),"transport":transport(!inspect),"tracks":tracks});
+        let mut v = json!({"session_id":p.session_id,"revision":p.revision,"dirty":p.dirty,"sample_rate":p.sample_rate,"timeline":p.timeline.public(),"transport":transport(!inspect),"tracks":tracks});
+        v["edit_history"] = self.history.cursor();
         if inspect {
             v["master"] = json!({"mix":p.master.public(),"effects":p.master.effects});
             v["host"] = sound::host();
@@ -387,7 +399,7 @@ impl Engine {
         self.catalog.refresh()?;
         let capabilities: Value = serde_json::from_str(include_str!("capabilities.json")).unwrap();
         Ok(
-            json!({"engine_version":"music-engine-0.1.0","protocol":{"name":"stdio-jsonl","draft_version":"0.1"},"backend":{"mode":"Dummy","realtime_audition":{"availability":"unavailable","reason":"Dummy backend selected; realtime audition is disabled"},"offline_export":{"availability":"available","reason":"native SF2, WavKit and SFZ, DSP, WAV/FLAC and SMF1 offline rendering"}},"capabilities":capabilities["capabilities"],"sound_capabilities":capabilities["sound_capabilities"],"sound_catalog":self.catalog.public(),"error_model":{"categories":["precondition","unavailable","invalid_input","conflict","execution_failed","uncertain"],"fields":["error_code","error_category","retryable","recovery_hint"]},"limitations":["single writer per directory project","SF2, WavKit and SFZ offline synthesis","native DSP; parameters aligned to Wave 0 TTL","Dummy transport; realtime audition unavailable","OxiSynth internal 64-sample scheduling granularity"]}),
+            json!({"engine_version":"music-engine-0.1.0","desktop_edit":{"version":1,"query":"clip_query","transaction":"desktop_edit"},"protocol":{"name":"stdio-jsonl","draft_version":"0.1"},"backend":{"mode":"Dummy","realtime_audition":{"availability":"unavailable","reason":"Dummy backend selected; realtime audition is disabled"},"offline_export":{"availability":"available","reason":"native SF2, WavKit and SFZ, DSP, WAV/FLAC and SMF1 offline rendering"}},"capabilities":capabilities["capabilities"],"sound_capabilities":capabilities["sound_capabilities"],"sound_catalog":self.catalog.public(),"error_model":{"categories":["precondition","unavailable","invalid_input","conflict","execution_failed","uncertain"],"fields":["error_code","error_category","retryable","recovery_hint"]},"limitations":["single writer per directory project","SF2, WavKit and SFZ offline synthesis","native DSP; parameters aligned to Wave 0 TTL","Dummy transport; realtime audition unavailable","OxiSynth internal 64-sample scheduling granularity"]}),
         )
     }
     fn create(&mut self, q: &Value) -> Res<Value> {
@@ -562,6 +574,7 @@ impl Engine {
                 self.open(q, op == "reopen", recovery)
             };
             if result.is_ok() {
+                self.history = edits::History::default();
                 self.uncertain = false;
             }
             return result;
@@ -731,8 +744,15 @@ impl Engine {
                 p.tracks.retain(|t| t.track_id != id);
                 Ok(json!({"deleted":true}))
             }),
-            "midi_query" => {
+            "desktop_edit" => self.desktop_edit(q),
+            "clip_create" | "clip_place" => self.mutate(|p| clips::edit(p, q)),
+            "clip_query" => {
                 let t = self.project()?.track(string(q, "track_id")?)?;
+                Ok(clips::query(t))
+            }
+            "midi_query" => {
+                let timeline = clips::playback(self.project()?);
+                let t = timeline.track(string(q, "track_id")?)?;
                 if t.kind != "midi" {
                     return err("track_missing");
                 }
@@ -808,9 +828,20 @@ impl Engine {
             }),
             "audio_import" => {
                 let p = self.project()?;
-                if p.track(string(q, "track_id")?)?.kind != "audio" {
-                    return err("track_missing");
-                }
+                let target = if q.get("track_id").is_some() {
+                    let id = string(q, "track_id")?;
+                    if p.track(id)?.kind != "audio" {
+                        return err("track_missing");
+                    }
+                    Some(id)
+                } else {
+                    None
+                };
+                let name = if target.is_none() {
+                    Some(string(q, "track_name")?)
+                } else {
+                    None
+                };
                 let path = state::absolute(Path::new(string(q, "path")?))?;
                 let d = audio_io::decode(
                     &path,
@@ -843,8 +874,22 @@ impl Engine {
                         offset_samples: 0,
                     };
                     p.next_region_seq += 1;
-                    let v = a.public();
-                    p.track_mut(string(q, "track_id")?)?.audio_regions.push(a);
+                    let track_id = match target {
+                        Some(id) => id.to_owned(),
+                        None => {
+                            let id = format!("trk-{}", p.next_track_seq);
+                            p.next_track_seq += 1;
+                            p.tracks.push(Track::new(
+                                id.clone(),
+                                name.unwrap_or("Audio").into(),
+                                "audio".into(),
+                            ));
+                            id
+                        }
+                    };
+                    let mut v = a.public();
+                    v["track_id"] = json!(&track_id);
+                    p.track_mut(&track_id)?.audio_regions.push(a);
                     Ok(v)
                 })
             }
@@ -853,9 +898,29 @@ impl Engine {
                 if t.kind != "audio" {
                     return err("track_missing");
                 }
-                Ok(
-                    json!({"regions":t.audio_regions.iter().map(AudioRegion::public).collect::<Vec<_>>()}),
-                )
+                let p = self.project()?;
+                let mut out = Vec::new();
+                let mut bytes = 0;
+                for a in &t.audio_regions {
+                    let mut r = a.public();
+                    r["max_length_samples"] =
+                        json!(((a.source_frames as f64 * p.sample_rate as f64
+                            / a.source_sample_rate as f64)
+                            .round() as u64)
+                            .saturating_sub(a.offset_samples));
+                    r["start_beat"] = json!(p
+                        .timeline
+                        .sample_to_beat(a.position_samples as usize, p.sample_rate));
+                    r["end_beat"] = json!(p.timeline.sample_to_beat(
+                        (a.position_samples + a.length_samples) as usize,
+                        p.sample_rate
+                    ));
+                    if q["waveform"] == true {
+                        r["peaks"] = json!(audio_io::waveform(a, p.sample_rate, &mut bytes)?);
+                    }
+                    out.push(r);
+                }
+                Ok(json!({"regions":out}))
             }
             "audio_move" | "audio_crop" | "audio_delete" => self.mutate(|p| {
                 let t = p.track_mut(string(q, "track_id")?)?;
@@ -900,11 +965,19 @@ impl Engine {
                 };
                 let path = Path::new(string(q, "path")?);
                 let artifact = self.catalog.artifact(path, true)?;
-                renderer::render_wavs(
+                let cancel = matches!(
+                    path.file_name().and_then(|s| s.to_str()),
+                    Some("desktop-preview.wav" | "desktop-stem-preview.wav")
+                )
+                .then(|| std::env::var_os("HME_DESKTOP_PREVIEW_CANCEL"))
+                .flatten()
+                .map(std::path::PathBuf::from);
+                renderer::render_wavs_interruptible(
                     p,
                     &self.catalog,
                     &[(target.unwrap_or("master"), &artifact)],
                     (start, end, tail),
+                    cancel.as_deref(),
                 )?;
                 Ok(
                     json!({"artifact":state::artifact(path),"content_samples":end-start,"tail_samples":tail}),
@@ -990,6 +1063,29 @@ impl Engine {
             "sound_pack_export" => {
                 self.catalog.refresh()?;
                 self.catalog.export_pack(self.project()?, q)
+            }
+            "project_checkpoint_save" => {
+                let session = self.session.as_ref().ok_or("NO_SESSION")?;
+                session.save_checkpoint(string(q, "snapshot_id")?)?;
+                Ok(json!({"saved":true}))
+            }
+            "project_checkpoint_restore" => {
+                let session = self.session.as_ref().ok_or("NO_SESSION")?;
+                let mut snapshot = session.read_checkpoint(string(q, "snapshot_id")?)?;
+                let current = &session.project;
+                if snapshot.session_id != current.session_id {
+                    return err("invalid_checkpoint_session");
+                }
+                snapshot.revision = current.revision;
+                snapshot.next_track_seq = snapshot.next_track_seq.max(current.next_track_seq);
+                snapshot.next_region_seq = snapshot.next_region_seq.max(current.next_region_seq);
+                snapshot.next_note_id = snapshot.next_note_id.max(current.next_note_id);
+                let restored = self.mutate(|p| {
+                    *p = snapshot;
+                    Ok(json!({"restored":true}))
+                })?;
+                self.history = edits::History::default();
+                Ok(restored)
             }
             "project_apply" => {
                 let old = self.project()?.clone();

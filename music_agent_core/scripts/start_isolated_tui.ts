@@ -1,3 +1,4 @@
+import { createProjectSession } from "../packages/pi-core/src/project-session.ts";
 import { randomUUID } from "node:crypto";
 import { SoundInstaller } from "../packages/pi-core/src/sound-installer.ts";
 import { trustedPackInstallArgs } from "../packages/pi-core/src/slash-commands.ts";
@@ -20,7 +21,7 @@ import type { McpCapabilityPort } from "../packages/integration-port/src/mcp-cli
 import { WORKBENCH_COMMANDS, WorkbenchCommands, type WorkbenchNotify } from "../packages/pi-core/src/workbench-commands.ts";
 import { createMusicToolExecutor } from "../packages/pi-core/src/v2-tools-contract.ts";
 import { parseWwEnvFile } from "../packages/pi-core/src/music-tui-runtime.ts";
-import { createRealPiSession, operationFor, type RealPiSessionHandle } from "../packages/pi-core/src/real-pi.ts";
+import { createRealPiSession, type RealPiSessionHandle } from "../packages/pi-core/src/real-pi.ts";
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
@@ -116,10 +117,10 @@ async function main(): Promise<void> {
     const restored = await restoreTuiWorkbench(store, engine.kind, memory, mcpPort);
     const notify: WorkbenchNotify = (message) => console.log(redactSecretsAndHostPaths(message));
     if (restored.warning) notify(restored.warning);
+    const projectSession = mcpPort && createProjectSession(mcpPort, executeMusicTool, stopping.signal);
     const invoke = async (tool: string, operation_id: string, input: Record<string, unknown>) => {
-      if (!mcpPort) throw new Error("请以 --mode mcp 启动以使用工程工具");
-      const result = await executeMusicTool(tool, input, { operation: operationFor(tool), operation_id, input },
-        (request) => mcpPort!.invoke(request, stopping.signal));
+      if (!projectSession) throw new Error("请以 --mode mcp 启动以使用工程工具");
+      const result = await projectSession.invoke(tool, operation_id, input);
       const missingRestyleRole = tool === "music_arrange" && input.action === "rearrange_with_style" &&
         result.error_code === "pack_role_missing";
       if (result.status !== "succeeded" && !missingRestyleRole) throw new Error(result.error_code ?? result.summary);

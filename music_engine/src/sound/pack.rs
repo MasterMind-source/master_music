@@ -1,6 +1,6 @@
 //! Pack metadata and resource transactions share a fixed registry -> packs lock order.
 use super::*;
-use std::{collections::HashSet, fs::File, os::unix::fs::MetadataExt};
+use std::{collections::HashSet, fs::File};
 
 impl Catalog {
     pub(super) fn packs_path(&self) -> Option<PathBuf> {
@@ -26,8 +26,10 @@ impl Catalog {
             return err("invalid_registry_path");
         }
         let lock_path = PathBuf::from(format!("{}.lock", packs.display()));
-        if let (Ok(a), Ok(b)) = (registry.metadata(), fs::metadata(&lock_path)) {
-            if a.dev() == b.dev() && a.ino() == b.ino() {
+        if let Ok(other) = state::regular_file(&lock_path) {
+            let a = auth::FileIdentity::read(&registry, "invalid_registry_lock_alias")?;
+            let b = auth::FileIdentity::read(&other, "invalid_registry_lock_alias")?;
+            if (a.dev, a.ino) == (b.dev, b.ino) {
                 return err("invalid_registry_lock_alias");
             }
         }

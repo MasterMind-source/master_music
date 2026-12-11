@@ -1,15 +1,25 @@
+#[cfg(windows)]
+pub(crate) use windows::windows_file_identity;
+#[cfg(windows)]
+mod windows;
 use crate::model::*;
 use sha2::{Digest, Sha256};
+#[cfg(unix)]
 use std::{
-    ffi::{CString, OsStr},
-    fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    ffi::CString,
     os::{
         fd::{AsRawFd, FromRawFd},
         unix::{ffi::OsStrExt, fs::OpenOptionsExt},
     },
+};
+use std::{
+    ffi::OsStr,
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
+#[cfg(windows)]
+pub use windows::{lock, opened_path, regular_file, Stage, Target};
 pub struct Session {
     pub project: Project,
     pub dir: PathBuf,
@@ -47,6 +57,7 @@ pub fn unique() -> String {
             .as_nanos()
     )
 }
+#[cfg(unix)]
 pub fn lock(path: &Path, blocking: bool) -> Res<File> {
     let f = OpenOptions::new()
         .read(true)
@@ -71,6 +82,7 @@ pub fn lock(path: &Path, blocking: bool) -> Res<File> {
 pub const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
 pub const DIR_SYNC_FAILED: &str = "atomic_dir_sync_failed";
 
+#[cfg(unix)]
 pub fn regular_file(path: &Path) -> std::io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
@@ -82,8 +94,21 @@ pub fn regular_file(path: &Path) -> std::io::Result<File> {
     Ok(file)
 }
 
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn opened_path(file: &File) -> std::io::Result<PathBuf> {
     fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
+#[cfg(target_os = "macos")]
+pub fn opened_path(file: &File) -> std::io::Result<PathBuf> {
+    let mut bytes = [0u8; libc::PATH_MAX as usize];
+    // F_GETPATH writes a NUL-terminated path for the open descriptor.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, bytes.as_mut_ptr()) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let path = std::ffi::CStr::from_bytes_until_nul(&bytes)
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidData))?;
+    Ok(PathBuf::from(OsStr::from_bytes(path.to_bytes())))
 }
 
 pub fn read_json<T: serde::de::DeserializeOwned>(file: &File, error: &str) -> Res<T> {
@@ -163,15 +188,18 @@ fn path_name(path: &Path) -> Res<&OsStr> {
     path.file_name().ok_or("invalid_output_path".into())
 }
 
+#[cfg(unix)]
 fn c_name(name: &OsStr) -> Res<CString> {
     CString::new(name.as_bytes()).map_err(|_| "invalid_output_path".into())
 }
 
+#[cfg(unix)]
 pub struct Target {
     parent: File,
     name: CString,
 }
 
+#[cfg(unix)]
 impl Target {
     fn open(path: &Path, create_parent: bool) -> Res<(Self, PathBuf)> {
         let path = absolute(path)?;
@@ -201,7 +229,12 @@ impl Target {
         let reserved = |name: &OsStr| {
             matches!(
                 name.to_str(),
-                Some("project.mproj.json" | "sound_registry.json" | "sound_packs.json")
+                Some(
+                    "project.before-clips.json"
+                        | "project.mproj.json"
+                        | "sound_registry.json"
+                        | "sound_packs.json"
+                )
             ) || name.as_bytes().ends_with(b".lock")
         };
         if reserved(path_name(path)?) {
@@ -209,10 +242,22 @@ impl Target {
         }
         let (target, identity) = Self::open(path, create_parent)?;
         // Publication uses the opened directory. A final symlink cannot be an output.
-        let fd_path = PathBuf::from(format!("/proc/self/fd/{}", target.parent.as_raw_fd()))
-            .join(path_name(path)?);
-        if fs::symlink_metadata(fd_path).is_ok_and(|meta| meta.is_symlink()) {
-            return err("invalid_protected_output");
+        let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
+        let result = unsafe {
+            libc::fstatat(
+                target.parent.as_raw_fd(),
+                target.name.as_ptr(),
+                metadata.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if result == 0 {
+            // fstatat initialized the buffer on success.
+            if unsafe { metadata.assume_init() }.st_mode & libc::S_IFMT == libc::S_IFLNK {
+                return err("invalid_protected_output");
+            }
+        } else if std::io::Error::last_os_error().kind() != std::io::ErrorKind::NotFound {
+            return err("invalid_output_path");
         }
         for protected in protected {
             let absolute = absolute(protected)?;
@@ -261,12 +306,14 @@ impl Target {
     }
 }
 
+#[cfg(unix)]
 pub struct Stage<'a> {
     target: &'a Target,
     name: CString,
     renamed: bool,
 }
 
+#[cfg(unix)]
 impl Stage<'_> {
     pub fn publish(mut self) -> Res<()> {
         let fd = self.target.parent.as_raw_fd();
@@ -289,6 +336,7 @@ impl Stage<'_> {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Stage<'_> {
     fn drop(&mut self) {
         if !self.renamed {
@@ -340,6 +388,22 @@ impl Session {
     }
     pub fn write(&self, project: &Project) -> Res<()> {
         project.validate()?;
+        if self.project.tracks.iter().all(|t| t.clips.is_empty())
+            && project.tracks.iter().any(|t| !t.clips.is_empty())
+        {
+            let backup = self.dir.join("project.before-clips.json");
+            match fs::hard_link(self.dir.join("project.mproj.json"), &backup) {
+                Ok(()) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    regular_file(&backup).map_err(|_| "clip_backup_failed")?;
+                }
+                Err(_) => return err("clip_backup_failed"),
+            }
+            #[cfg(unix)]
+            File::open(&self.dir)
+                .and_then(|f| f.sync_all())
+                .map_err(|_| "clip_backup_failed")?;
+        }
         atomic_json(&self.dir.join("project.mproj.json"), project).map_err(|e| {
             if e == DIR_SYNC_FAILED {
                 "save_verify_uncertain".into()
@@ -348,8 +412,23 @@ impl Session {
             }
         })
     }
+    fn checkpoint_path(&self, id: &str) -> Res<PathBuf> {
+        if id.len() != 32 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return err("invalid_checkpoint_id");
+        }
+        Ok(self.dir.join(format!(".checkpoint-{id}.json")))
+    }
+    pub fn save_checkpoint(&self, id: &str) -> Res<()> {
+        atomic_json(&self.checkpoint_path(id)?, &self.project)
+    }
+    pub fn read_checkpoint(&self, id: &str) -> Res<Project> {
+        Self::read_document(&self.checkpoint_path(id)?, "checkpoint_not_found")
+    }
     pub fn read(dir: &Path) -> Res<Project> {
-        let file = regular_file(&dir.join("project.mproj.json")).map_err(|_| "session_missing")?;
+        Self::read_document(&dir.join("project.mproj.json"), "session_missing")
+    }
+    fn read_document(path: &Path, missing: &str) -> Res<Project> {
+        let file = regular_file(path).map_err(|_| missing)?;
         let p: Project = read_json(&file, "invalid_project")?;
         p.validate()?;
         for t in &p.tracks {
