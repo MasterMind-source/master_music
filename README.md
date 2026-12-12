@@ -2,15 +2,30 @@
   <img src="music_agent_core/assets/master_music_logo.png" alt="Master Music Logo" width="108" />
   <h1>Master Music</h1>
   <p><strong>本地音乐创作工作台 · 多轨编曲、离线渲染与 AI 协同创作</strong></p>
-  <p>手动编曲、试听与导出完全离线可用；也可在桌面一键接入 AI 模型，在同一工程中对话辅助创作。</p>
+  <p>手动编曲、试听与导出可离线使用。在设置中接入 AI 模型后，也可以在同一工程里用对话辅助创作。</p>
   <p>
+    <a href="#下载与安装">下载与安装</a> ·
     <a href="#作品与界面预览">作品与界面预览</a> ·
-    <a href="#快速开始">快速开始</a> ·
-    <a href="#核心功能">核心功能</a> ·
-    <a href="#常用命令">常用命令</a> ·
-    <a href="#项目结构">项目结构</a>
+    <a href="#从源码启动">从源码启动</a>
   </p>
 </div>
+
+## 下载与安装
+
+| 平台 | 安装包 | 安装方式 |
+| :--- | :--- | :--- |
+| Windows x64 | **[下载 Windows 安装程序][windows-setup]** · 400 MiB | 双击安装程序，完成后从开始菜单打开 Master Music。 |
+| Fedora 43 x86_64 | **[下载 Fedora RPM][fedora-rpm]** · 244 MiB | 在下载目录运行 `sudo dnf install ./master-music-desktop-0.1.0-1.fc43.x86_64.rpm`。 |
+
+当前为 **0.1.0 预览版**。Windows 安装包经 Windows 10 x64 实机验收，使用未签名的开发构建。安装包内含桌面应用和音频引擎，直接安装即可创作。macOS、Debian 和 Ubuntu 可使用[源码启动](#从源码启动)。
+
+[版本说明][preview-release] · [SHA-256 校验文件][release-checksums] · [安装包来源与第三方组件](docs/PACKAGE_SOURCES.md)
+
+### 开始创作
+
+1. 打开「编曲台」，添加乐器轨。拖出片段并双击，可在钢琴卷帘里写音。
+2. 选中小节后可试听或导出。需要更换音色时，打开「设置 → 音源库」，可直接试听和安装精选音源。
+3. 需要 AI 辅助时，在「设置 → 模型连接」添加提供商，再从对话底部选择模型。
 
 <p align="center">
   <img src="docs/assets/workbench-showcase.png" alt="Master Music 桌面工作台：AI 对话协同与 7 轨编曲时间线" width="100%" />
@@ -37,24 +52,20 @@
 </p>
 </details>
 
-## 快速开始
+## 核心功能
 
-### 用安装包打开桌面
-
-已有安装包时，按系统安装后从应用菜单启动 Master Music。日常使用无需 Node.js 或 Rust。
-
-| 系统 | 安装方式 |
+| 能力 | 说明 |
 | :--- | :--- |
-| Windows 10 / 11 x64 | 运行 `Setup.exe`，然后从开始菜单打开。 |
-| macOS | 解压 ZIP，将 `Master Music.app` 拖到「应用程序」。 |
-| Debian / Ubuntu | 在安装包目录运行 `sudo apt install ./包名.deb`。 |
-| Fedora | 在安装包目录运行 `sudo dnf install ./包名.rpm`。 |
+| **多轨编曲** | 在桌面时间线编辑 MIDI 与音频片段，支持钢琴卷帘、采样导入（WAV / FLAC）及会话内撤销重做。 |
+| **试听与导出** | 支持全曲或指定小节试听，离线导出 WAV、MIDI 与分轨音频。 |
+| **参考曲分析** | 提取参考曲的节拍、和弦与段落结构，支持校准、扒谱草稿及多风格重编。 |
+| **AI 协同创作** | 在桌面直接配置 OpenAI / Anthropic / Gemini 或本地兼容服务，通过对话实时修改当前工程。 |
 
-在当前系统构建安装包用 `npm run package`，产物位于 `music_desktop/out/make/`。各平台的打包依赖见[桌面使用指南](music_desktop/README.md#测试与打包)。
+## 从源码启动
 
 ### Windows 10 / 11（x64）
 
-从源码启动时，在仓库根目录打开 PowerShell，运行以下命令。脚本会补齐 Node.js、Rust 和 FFmpeg，并校验默认音色。
+在仓库根目录打开 PowerShell，运行以下命令。脚本会补齐 Node.js、Rust 和 FFmpeg，并校验默认音色。
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/setup.ps1 -Start
@@ -72,22 +83,13 @@ npm start
 
 首次启动会安装项目依赖、构建引擎，并在缺少音色时下载并校验 `FluidR3_GM.sf2`。后续启动会复用符合锁文件的依赖和 Cargo 构建缓存。已有音色可通过 `HME_FLUIDR3_GM_SF2` 指定。使用 `npm start -- --no-download` 可跳过默认音色下载。
 
-## 核心功能
-
-| 能力 | 说明 |
-| :--- | :--- |
-| **多轨编曲** | 在桌面时间线编辑 MIDI 与音频片段，支持钢琴卷帘、采样导入（WAV / FLAC）及会话内撤销重做。 |
-| **试听与导出** | 支持全曲或指定小节试听，离线导出 WAV、MIDI 与分轨音频。 |
-| **参考曲分析** | 提取参考曲的节拍、和弦与段落结构，支持校准、扒谱草稿及多风格重编。 |
-| **AI 协同创作** | 在桌面直接配置 OpenAI / Anthropic / Gemini 或本地兼容服务，通过对话实时修改当前工程。 |
-
 ## 常用命令
 
 | 命令 | 用途 |
 | :--- | :--- |
 | `npm run setup` | 提前准备整个工作区。加 `-- --desktop-only` 仅准备桌面 |
 | `npm run desktop` / `npm start` | 自动准备并启动桌面工作台 |
-| `npm run package` | 构建当前平台桌面安装包 |
+| `npm run package` | 构建当前平台桌面安装包。产物位于 `music_desktop/out/make/` |
 | `npm run doctor` | 检查工具链、音色、解码器和构建状态 |
 | `npm run build` / `npm run typecheck` | 构建引擎与集成层 / 检查各模块的 TypeScript 类型 |
 | `make tui` | 启动终端工作台（可先运行 `npm run setup -- --skip-desktop`） |
@@ -107,3 +109,8 @@ npm start
 - [桌面使用指南](music_desktop/README.md) — 模型配置、工程备份、打包与验证说明
 - [日常使用手册](docs/DAILY_USAGE_GUIDE.md) — 终端工作台高频命令、参考曲与扒谱引擎配置
 - [设计文档](docs/README.md) · [跨层接口与契约](contracts/README.md)
+
+[windows-setup]: https://github.com/MasterMind-source/master_music/releases/download/v0.1.0-preview/Master-Music-0.1.0-win-x64-Setup.exe
+[fedora-rpm]: https://github.com/MasterMind-source/master_music/releases/download/v0.1.0-preview/master-music-desktop-0.1.0-1.fc43.x86_64.rpm
+[preview-release]: https://github.com/MasterMind-source/master_music/releases/tag/v0.1.0-preview
+[release-checksums]: https://github.com/MasterMind-source/master_music/releases/download/v0.1.0-preview/SHA256SUMS.txt
