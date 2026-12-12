@@ -3,6 +3,7 @@ param(
     [switch]$SkipInstallDeps,
     [switch]$SkipDesktop,
     [switch]$Force,
+    [switch]$NoDownload,
     [switch]$Package,
     [switch]$Start,
     [switch]$InstallApp,
@@ -16,6 +17,7 @@ Usage: powershell -ExecutionPolicy Bypass -File scripts\setup.ps1 [options]
   -SkipInstallDeps  Use the installed toolchain and decoder files.
   -SkipDesktop      Prepare the engine and integration layer only.
   -Force            Reinstall npm dependencies.
+  -NoDownload       Use an existing FluidR3 GM soundfont.
   -Package          Build the Windows installer.
   -InstallApp       Build and silently install the Windows installer.
   -Start            Launch the installed app with -InstallApp, or start from source.
@@ -205,11 +207,14 @@ try {
 
     if ($Package -or $InstallApp) {
         $arguments = @('scripts/package.mjs')
+    } elseif ($Start) {
+        $arguments = @('scripts/desktop.mjs')
     } else {
         $arguments = @('scripts/setup.mjs')
         if ($SkipDesktop) { $arguments += '--skip-desktop' }
     }
     if ($Force) { $arguments += '--force' }
+    if ($NoDownload) { $arguments += '--no-download' }
     Invoke-NodeScript $arguments
     if ($InstallApp) {
         $setup = Get-ChildItem music_desktop/out/make -Filter '*Setup.exe' -File -Recurse |
@@ -223,7 +228,11 @@ try {
     }
     if ($Start) {
         if ($InstallApp) { Start-Process -FilePath $exe }
-        else { Invoke-NodeScript @('scripts/desktop.mjs') }
+        elseif ($Package) {
+            $launch = @('scripts/desktop.mjs')
+            if ($NoDownload) { $launch += '--no-download' }
+            Invoke-NodeScript $launch
+        }
     }
 } finally {
     Pop-Location

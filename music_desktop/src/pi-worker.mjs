@@ -492,6 +492,7 @@ export function createRequestStream(
             () =>
               adapter(explicitEffort || lowEffort ? { ...model, reasoning: true, ...(explicitEffort ? { thinkingLevelMap: modelThinking(normalizeProtocol(message.config.protocol), model.id)?.map } : {}) } : model, nextContext, {
                 ...options,
+                ...(message.config.temperature === undefined ? {} : { temperature: message.config.temperature }),
                 ...(explicitEffort || lowEffort ? { reasoning: explicitEffort || "low" } : {}),
                 maxRetries: 0,
                 signal,

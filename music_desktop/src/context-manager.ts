@@ -10,6 +10,7 @@ export type ModelLimits = { contextWindow: number; maxTokens: number };
 export type ChatConfig = Partial<ModelLimits> & {
   ptc?: boolean;
   effort?: string;
+  temperature?: number;
   skills?: { name: string; body: string }[];
   modelId: string;
   baseUrl: string;

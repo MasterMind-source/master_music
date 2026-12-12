@@ -14,7 +14,9 @@ export function SoundBrowser({
     Awaited<ReturnType<Desktop["presets"]>>
   >([]);
   const [preset, select] = useState(
-    track?.sound_binding?.sound_id?.startsWith("desktop.") ? track.sound_binding.sound_id + "::" + track.sound_binding.preset_id : track?.sound_binding?.preset_id ?? "gm.piano",
+    track?.sound_binding?.sound_id && track.sound_binding.sound_id !== "sf2.fluidr3_gm"
+      ? track.sound_binding.sound_id + "::" + track.sound_binding.preset_id
+      : track?.sound_binding?.preset_id ?? "gm.piano",
   );
   const [category, filter] = useState("全部"),
     [query, search] = useState(""),
@@ -41,16 +43,20 @@ export function SoundBrowser({
   }
   useEffect(() => {
     let live = true;
-    window.desktop
-      .presets(id)
+    const load = () => window.desktop.presets(id)
       .then((p) => {
-        if (live) setPresets(p);
+        if (!live) return;
+        setPresets(p);
+        select(previous => p.some(item => item.id === previous) ? previous : "gm.piano");
       })
       .catch((e) => {
         if (live) report(String(e));
       });
+    void load();
+    const unsubscribe = window.desktop.onSoundsChanged(task => { if (task === id) void load(); });
     return () => {
       live = false;
+      unsubscribe();
       stop();
     };
   }, [id]);
@@ -190,7 +196,7 @@ export function SoundBrowser({
                     onClick={() => select(p.id)}
                   >
                     {p.label}
-                    <small>{p.soundId?.startsWith("desktop.") ? p.source : p.id}</small>
+                    <small>{p.soundId === "sf2.fluidr3_gm" ? p.id : p.source}</small>
                   </button>
                   <button
                     aria-label={

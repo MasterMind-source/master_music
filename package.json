@@ -1,6 +1,7 @@
 {
   "name": "master-music",
   "private": true,
+  "engines": { "node": ">=24" },
   "scripts": {
     "setup": "node scripts/setup.mjs",
     "desktop": "node scripts/desktop.mjs",

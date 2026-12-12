@@ -38,6 +38,32 @@ export type Checkpoint = {
   created_at: string;
 };
 export type ImportedSample = { track_id: string; region_id: string };
+export type LocalSound = {
+  id: string;
+  name: string;
+  format: string;
+  availability: string;
+  count: number;
+  origin: "builtin" | "imported" | "catalog" | "registered";
+  categories: string[];
+  usedBy: string[];
+  removable: boolean;
+  purpose?: string;
+  capabilityOnly?: boolean;
+  auditionUnavailable?: string;
+};
+export type SoundPreviewPreset = { id: string; label: string };
+export type CatalogSound = {
+  id: string;
+  name: string;
+  purpose: string;
+  author: string;
+  license: string;
+  source: string;
+  size: number;
+  category: string;
+};
+export type SoundImportResult = { added: string[]; failed: { name: string; message: string }[] };
 export type ChatReply = string | { paused: true; historyError?: string };
 export interface Desktop {
   platform: string;
@@ -76,8 +102,15 @@ export interface Desktop {
   onAudio: (f: (id: string, url: string | null) => void) => () => void;
   pickProjectFolder(id:string):Promise<{id:string;title:string}|null>;
   newFolderChat(id:string,folder:string):Promise<string>;
-  sounds(id: string): Promise<{id:string;name:string;format:string;availability:string;count:number;removable:boolean}[]>;
+  sounds(id: string): Promise<LocalSound[]>;
+  soundPreviewPresets(id: string, soundId: string): Promise<SoundPreviewPreset[]>;
+  soundPreview(id: string, soundId: string, presetId: string): Promise<Uint8Array<ArrayBuffer>>;
+  soundLibraryCatalog(id: string): Promise<CatalogSound[]>;
+  openSoundSource(id: string, sound: string): Promise<void>;
+  onSoundsChanged(listener: (id: string) => void): () => void;
+  installSound(id: string, sound: string): Promise<string>;
   importSound(id:string): Promise<string | null>;
+  importSounds(id: string): Promise<SoundImportResult | null>;
   removeSound(id:string, sound:string): Promise<void>;
   presets: (
     id: string,

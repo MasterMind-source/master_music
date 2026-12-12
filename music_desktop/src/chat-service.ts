@@ -855,6 +855,10 @@ export async function createDesktopChat(
           ...event,
           phase: isError ? "error" : "done",
           durationMs: Date.now() - event.startedAt,
+          ...(uncertainWrite ? { needsReview: true } : {}),
+          ...(write && acceptedRevision !== undefined && acceptedRevision > expected
+            ? { appliedRevision: acceptedRevision }
+            : {}),
           ...(isError
             ? { errorCode: String(body.error_code ?? body.status).slice(0, 80) }
             : {}),

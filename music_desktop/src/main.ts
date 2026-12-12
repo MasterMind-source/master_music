@@ -71,23 +71,34 @@ function handleSquirrelEvent(): boolean {
   return true;
 }
 
+function reportStartupError(error: unknown) {
+  console.error(error);
+  app.exit(1);
+}
+
+function showWorkbench() {
+  if (!shutdown) return;
+  if (!current) {
+    void openWorkbench().catch(reportStartupError);
+    return;
+  }
+  if (current.isMinimized()) current.restore();
+  current.focus();
+}
+
 if (!handleSquirrelEvent()) {
-  app
-    .whenReady()
-    .then(async () => {
+  if (!app.requestSingleInstanceLock()) app.quit();
+  else {
+    app.on("second-instance", showWorkbench);
+    app.on("activate", showWorkbench);
+    app.whenReady().then(() => {
       shutdown = installProjects(() => current, uiFile);
       session.defaultSession.setPermissionRequestHandler(
         (_wc, _permission, callback) => callback(false),
       );
-      await openWorkbench();
-      app.on("activate", () => {
-        if (!BrowserWindow.getAllWindows().length) void openWorkbench();
-      });
-    })
-    .catch((error) => {
-      console.error(error);
-      app.exit(1);
-    });
+      return openWorkbench();
+    }).catch(reportStartupError);
+  }
 }
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin") app.quit();

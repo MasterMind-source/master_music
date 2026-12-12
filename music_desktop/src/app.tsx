@@ -10,7 +10,8 @@ import type { Track, Summary, SyncState, ChatToolEvent } from "./desktop-types";
 import type { ChatFailure, EditorSelection } from "./sync-types";
 import { resolveReplyStyle } from "./reply-styles";
 import { Markdown } from "./markdown";
-import { useEffect, useRef, useState } from "react";
+import { ActivityDetails, restoreActivity, type Activity } from "./turn-activity";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "./workbench.css";
 import "./shell.css";
@@ -40,17 +41,10 @@ type Task = {
   readOnlyTurns?: Record<number, true>;
   selections?: Record<number, EditorSelection>;
   queue?: QueuedMessage[];
+  queueEdit?: { key: string; text: string };
   failures?: Record<number, ChatFailure>;
   resets?: number[];
   activity?: Record<number, Activity>;
-};
-type Activity = {
-  stage?: string;
-  corrections?: string[];
-  durationMs: number;
-  thinking: string;
-  tools: ChatToolEvent[];
-  progress?: string[];
 };
 type QueuedMessage = {
   preferences?: TurnPreferences;
@@ -66,13 +60,9 @@ type Project = { id: string; title: string; collapsed?: boolean };
 const defaultProject = { id: "default", title: "我的音乐" };
 const replyStyleKey = "music-reply-style";
 const workspaceKey = "music-workspace";
-function lastModel():ModelPick|undefined {
-  try {return JSON.parse(localStorage.getItem("music-last-model")??"null")??undefined}catch{return undefined}
-}
 const emptyTask = (projectId = defaultProject.id): Task => ({
   id: crypto.randomUUID(),
   projectId,
-  modelPick:lastModel(),
   title: "新创作",
   messages: [],
   draft: "",
@@ -124,15 +114,16 @@ function reconcileTurn(task: Task, state: SyncState): Task {
     const outcome = turnId === state.lastCommittedTurnId ? state.lastTurnOutcome : undefined;
     if (outcome && turnId !== state.pendingSaveTurnId) {
       const { interrupted, failures, paused, replies } = next;
-      if (!interrupted?.[index] && replies?.[index] === outcome.text &&
+      if ((!outcome.activity || next.activity?.[index]) &&
+          !interrupted?.[index] && replies?.[index] === outcome.text &&
           !!paused?.[index] === (outcome.status === "aborted") &&
           JSON.stringify(failures?.[index]) === JSON.stringify(outcome.failure)) continue;
       next = { ...next, interrupted: { ...interrupted }, failures: { ...failures },
         paused: { ...paused }, replies: { ...replies, [index]: outcome.text } };
-      if (outcome.activity) next.activity = { ...next.activity, [index]: {
-        ...next.activity?.[index], durationMs: next.activity?.[index]?.durationMs ?? (outcome.activity.durationMs ?? 0),
-        thinking: next.activity?.[index]?.thinking ?? "", tools: outcome.activity.tools, corrections: outcome.activity.corrections,
-      } };
+      if (outcome.activity) next.activity = {
+        ...next.activity,
+        [index]: restoreActivity(outcome.activity, next.activity?.[index]),
+      };
       delete next.interrupted![index];
       if (outcome.failure) next.failures![index] = outcome.failure;
       else delete next.failures![index];
@@ -158,67 +149,6 @@ function reconcileTurn(task: Task, state: SyncState): Task {
     }
   }
   return next;
-}
-
-function ActivityDetails({
-  activity,
-  live,
-}: {
-  activity: Activity;
-  live?: boolean;
-}) {
-  return (
-    <div className={live ? "working-card" : "activity-summary"}>
-      {live && (
-        <div role="status">
-          <i className="working-pulse" />
-          {activity.stage ?? "正在读取工程"} · {(activity.durationMs / 1000).toFixed(1)}s
-        </div>
-      )}
-      <details open={live || undefined}>
-        <summary>
-          {live
-            ? "工作详情"
-            : `用时 ${(activity.durationMs / 1000).toFixed(1)}秒`}
-        </summary>
-        {activity.thinking && (
-          <details className="thinking-preview">
-            <summary>思考过程</summary>
-            <div>{activity.thinking}</div>
-          </details>
-        )}
-        {activity.corrections?.map((s, i) => <p key={i}>本轮纠正 · {s}</p>)}
-        {!!activity.progress?.length && (
-          <ul className="activity-tools">
-            {activity.progress.map((message, index) => <li key={index}>{message}</li>)}
-          </ul>
-        )}
-        {activity.tools.length > 0 && (
-          <ol className="activity-tools">
-            {activity.tools.map((t) => (
-              <li key={t.callId}>
-                <span
-                  className={
-                    t.phase === "start" ? "working-spinner" : undefined
-                  }
-                  aria-label={
-                    { start: "进行中", done: "完成", error: "失败" }[t.phase]
-                  }
-                >
-                  {t.phase === "start" ? "◌" : t.phase === "done" ? "✓" : "✗"}
-                </span>{" "}
-                {t.label} {t.summary && <small>{t.summary}</small>}
-                {t.errorCode && <small> · {t.errorCode}</small>}
-                {t.durationMs !== undefined && (
-                  <small> · {t.durationMs} ms</small>
-                )}
-              </li>
-            ))}
-          </ol>
-        )}
-      </details>
-    </div>
-  );
 }
 
 function App() {
@@ -319,6 +249,7 @@ function App() {
     new Map<
       string,
       Activity & {
+        index: number;
         startedAt: number;
         text: string;
         cancellable: boolean;
@@ -333,10 +264,10 @@ function App() {
   }
   const editorSelection = useRef<EditorSelection | undefined>(undefined);
   const composer = useRef<HTMLTextAreaElement>(null);
+  const queuedInput = useRef<HTMLTextAreaElement>(null);
   const shortcuts = useRef<HTMLDialogElement>(null);
   const [managing, setManaging] = useState(false);
   const locked = managing;
-  const [elapsed, setElapsed] = useState(0);
   const [generation, bump] = useState(0);
   const task =
     tasks.find((t) => t.id === active) ??
@@ -344,10 +275,30 @@ function App() {
     tasks[0];
   const activeId = useRef(task.id);
   activeId.current = task.id;
+  const [historyPreview, setHistoryPreview] = useState<{
+    taskId: string;
+    messages: string[];
+    index: number;
+    originalCaret: number;
+  }>();
+  const recalled = historyPreview?.taskId === task.id ? historyPreview : undefined;
+  const draft = recalled?.messages[recalled.index] ?? task.draft;
   const pending = pendingByTask[task.id];
   const detachedTurn = detachedTurns.current.get(task.id);
   const delta = deltaByTask[task.id];
   const activity = activityByTask[task.id];
+  const localTurn = turns.current.get(task.id);
+  const activeTurnId = localTurn?.turnId ?? detachedTurn;
+  const activeSnapshot = activeTurnId && sync?.activeTurnId === activeTurnId ? sync.activeActivity : undefined;
+  const activeActivity = activeSnapshot ? {
+    ...(activity ?? restoreActivity(activeSnapshot)),
+    stage: activeSnapshot.stage,
+    corrections: activeSnapshot.corrections,
+  } : activity;
+  const activeIndex = localTurn?.index ?? (detachedTurn
+    ? task.messages.findIndex((_, index) => task.turnIds?.[index] === detachedTurn)
+    : -1);
+  const activeStartedAt = pending ?? activeSnapshot?.startedAt;
   const [searchOpen, setSearchOpen] = useState(false);
   const navigation=useRef({ids:[task.id],index:0});
   const [,redrawHistory]=useState(0);
@@ -432,14 +383,6 @@ function App() {
       offTool();
     };
   }, []);
-  useEffect(() => {
-    const started = pending ?? sync?.activeActivity?.startedAt;
-    if (!started) return;
-    const update = () => setElapsed(Date.now() - started);
-    update();
-    const timer = setInterval(update, 100);
-    return () => clearInterval(timer);
-  }, [pending, sync?.activeActivity?.startedAt]);
   const summaryOwner = useRef("");
   const [targetRequest, chooseTarget] = useState<{ id: string; text: string }>();
   const [summary, setSummary] = useState<Summary>();
@@ -463,7 +406,8 @@ function App() {
       if (state.activeTurnId) detachedTurns.current.set(id, state.activeTurnId);
       else {
         detachedTurns.current.delete(id);
-        if (previous && (state.lastCommittedTurnId !== previous || state.lastTurnOutcome?.failure))
+        if (previous && (state.lastCommittedTurnId !== previous ||
+            state.lastTurnOutcome?.status === "aborted" || state.lastTurnOutcome?.failure))
           holdQueue(id);
       }
       setTasks(all => all.map(thread => thread.id === id ? reconcileTurn(thread, state) : thread));
@@ -544,29 +488,51 @@ function App() {
     setSummaryError("");
   }, [task.id]);
   const transcript = useRef<HTMLElement>(null);
-  const follow = useRef(true);
+  const transcriptContent = useRef<HTMLDivElement>(null);
+  const readingPositions = useRef(new Map<string, number>());
+  const appliedScrollTop = useRef<number>(undefined);
   const [awayFromBottom, setAwayFromBottom] = useState(false);
-  function scrollToBottom() {
-    follow.current = true;
-    setAwayFromBottom(false);
-    if (transcript.current)
-      transcript.current.scrollTop = transcript.current.scrollHeight;
+  function setTranscriptTop(el: HTMLElement, top: number) {
+    el.scrollTop = top;
+    appliedScrollTop.current = el.scrollTop;
   }
-  useEffect(scrollToBottom, [task.id]);
-  useEffect(() => {
-    if (follow.current && transcript.current)
-      transcript.current.scrollTop = transcript.current.scrollHeight;
-  }, [task.id, task.messages.length, task.replies, delta, activity]);
+  function scrollToBottom() {
+    readingPositions.current.delete(task.id);
+    setAwayFromBottom(false);
+    const el = transcript.current;
+    if (el) setTranscriptTop(el, el.scrollHeight);
+  }
+  useLayoutEffect(() => {
+    const el = transcript.current;
+    const content = transcriptContent.current;
+    if (!el || !content) return;
+    const top = readingPositions.current.get(task.id);
+    setTranscriptTop(el, top ?? el.scrollHeight);
+    const away = el.scrollHeight - el.clientHeight - el.scrollTop >= 32;
+    if (!away) readingPositions.current.delete(task.id);
+    setAwayFromBottom(away);
+    const observer = new ResizeObserver(() => {
+      if (!readingPositions.current.has(task.id)) setTranscriptTop(el, el.scrollHeight);
+      else if (el.scrollHeight - el.clientHeight - el.scrollTop < 32) {
+        readingPositions.current.delete(task.id);
+        setAwayFromBottom(false);
+      }
+    });
+    observer.observe(el);
+    observer.observe(content);
+    return () => observer.disconnect();
+  }, [task.id]);
   function patch(update: Partial<Task>) {
     setTasks((all) =>
       all.map((t) => (t.id === task.id ? { ...t, ...update } : t)),
     );
   }
-  function send(prompt = task.draft, priority = false, selection: EditorSelection | null = editorSelection.current ?? null, readOnly = task.chatMode==="ask") {
+  function send(prompt = draft, priority = false, selection: EditorSelection | null = editorSelection.current ?? null, readOnly = task.chatMode==="ask") {
     const message = prompt.trim();
     if (!message || locked || task.archived) return;
     if (!pending && !detachedTurn && summaryOwner.current === task.id && !selection?.verify && !readOnly &&
         ambiguousTracks(message, summary?.tracks ?? []).length) {
+      setHistoryPreview(undefined);
       patch({ draft: message });
       chooseTarget({ id: task.id, text: message }); return;
     }
@@ -577,14 +543,14 @@ function App() {
     }
     guide("");
     setPopup(false);
-    historyIndex.current = -1;
-    scrollToBottom();
+    setHistoryPreview(undefined);
     const item = { key: crypto.randomUUID(), text: message, style: replyStyle, preferences:{ptc, model:effectiveModel.current, skills:skills.filter(s=>s.enabled).map(({name,body})=>({name,body}))}, readOnly, selection: selection ?? undefined };
 
     if (turns.current.has(task.id) || detachedTurn || task.queue?.length) {
       updateQueue(task.id, items => priority ? [item, ...items] : [...items, item]);
       patch({ draft: "" });
     } else {
+      scrollToBottom();
       void runTurn(task, item, true);
     }
   }
@@ -592,7 +558,7 @@ function App() {
     for (const thread of tasks) {
       const next = thread.queue?.find(item => !item.confirmSend && !item.steering);
       if (
-        !next || thread.archived ||
+        !next || next.key === thread.queueEdit?.key || thread.archived ||
         turns.current.has(thread.id) || detachedTurns.current.has(thread.id)
       )
         continue;
@@ -600,22 +566,34 @@ function App() {
     }
   }, [tasks, pendingByTask]);
 
-  function pause(id: string, steer?: QueuedMessage) {
+  function controllableTurnId(id: string) {
     const turn = turns.current.get(id);
-    const turnId = turn?.cancellable ? turn.turnId : detachedTurns.current.get(id);
+    return turn ? (turn.cancellable ? turn.turnId : undefined) : detachedTurns.current.get(id);
+  }
+  function pause(id: string) {
+    const turnId = controllableTurnId(id);
     if (!turnId) return;
-    if (steer) {
-      updateQueue(id, items => items.map(item => item.key === steer.key ? { ...item, confirmSend: true, steering: true } : item));
-      const selection = steer.selection ? "\n发送本次纠正时的选区：" + JSON.stringify(steer.selection) : "";
-      void window.desktop.steerChat(id, turnId, steer.text + selection)
-        .then(() => removeQueued(id, steer.key)).catch(error => {
-          updateQueue(id, items => items.map(item => item.key === steer.key ? { ...item, steering: false, confirmSend: true } : item));
-          guide(String(error));
-        });
-      return;
-    }
     holdQueue(id);
     void window.desktop.cancelChat(id, turnId).catch((error) => guide(String(error)));
+  }
+  function steerable(item: QueuedMessage) {
+    return !item.confirmSend && !item.readOnly && !item.text.startsWith("/") && controllableTurnId(task.id);
+  }
+  function activateQueued(item: QueuedMessage) {
+    const id = task.id;
+    const turnId = steerable(item);
+    if (!turnId) {
+      updateQueue(id, items => [{ ...item, confirmSend: false }, ...items.filter(q => q.key !== item.key)]);
+      return;
+    }
+    updateQueue(id, items => items.map(q => q.key === item.key ? { ...q, confirmSend: true, steering: true } : q));
+    const selection = item.selection ? "\n发送本次纠正时的选区：" + JSON.stringify(item.selection) : "";
+    void window.desktop.steerChat(id, turnId, item.text + selection)
+      .then(() => removeQueued(id, item.key))
+      .catch(error => {
+        updateQueue(id, items => items.map(q => q.key === item.key ? { ...q, steering: false, confirmSend: true } : q));
+        if (activeId.current === id) guide(String(error));
+      });
   }
   function originalSelection(index: number) {
     const saved = task.selections?.[index];
@@ -630,6 +608,7 @@ function App() {
         if (outcome.failure) failures[index] = outcome.failure;
         else delete failures[index];
         return { ...t, failures, replies: { ...t.replies, [index]: outcome.text },
+          activity: outcome.activity ? { ...t.activity, [index]: restoreActivity(outcome.activity, t.activity?.[index]) } : t.activity,
           paused: outcome.status === "aborted" ? { ...t.paused, [index]: true } : t.paused };
       }));
     } catch (error) { guide(String(error)); }
@@ -648,6 +627,32 @@ function App() {
   function removeQueued(id: string, key: string) {
     updateQueue(id, items => items.filter(item => item.key !== key));
   }
+  function editQueued(item: QueuedMessage) {
+    if (task.queueEdit || item.steering || locked) return;
+    setPopup(false);
+    patch({ queueEdit: { key: item.key, text: item.text } });
+    requestAnimationFrame(() => {
+      if (activeId.current !== task.id) return;
+      const input = queuedInput.current;
+      input?.focus();
+      input?.setSelectionRange(input.value.length, input.value.length);
+    });
+  }
+  function finishQueueEdit(save: boolean) {
+    const edit = task.queueEdit;
+    if (!edit || (save && (locked || !edit.text.trim()))) return;
+    setTasks(all => all.map(thread => {
+      if (thread.id !== task.id || thread.queueEdit?.key !== edit.key) return thread;
+      return {
+        ...thread,
+        queueEdit: undefined,
+        queue: save ? thread.queue?.map(item => item.key === edit.key
+          ? { ...item, text: edit.text.trim() }
+          : item) : thread.queue,
+      };
+    }));
+    focusComposer();
+  }
   async function runTurn(
     thread: Task,
     item: QueuedMessage,
@@ -658,10 +663,12 @@ function App() {
     const index = thread.messages.length;
     const startedAt = Date.now();
     const running = {
+      index,
       startedAt,
       turnId: item.key,
       failure: undefined as ChatFailure | undefined,
       corrections: [] as string[],
+      stage: message.startsWith("/") ? (message === "/compact" ? "正在压缩上下文" : "正在执行音乐命令") : undefined,
       progress: message === "/compact" ? ["正在压缩上下文"] : [] as string[],
       text: "",
       cancellable: !message.startsWith("/"),
@@ -741,9 +748,7 @@ function App() {
         corrections: running.corrections,
         thinking,
         progress: running.progress,
-        tools: paused
-          ? tools.filter((event) => event.phase !== "start")
-          : tools,
+        tools,
         durationMs: Date.now() - startedAt,
       };
       setTasks((all) =>
@@ -764,9 +769,20 @@ function App() {
   }
   const [popup, setPopup] = useState(false),
     [commandIndex, setIndex] = useState(0),
-    activeOption = useRef<HTMLButtonElement>(null),
-    historyIndex = useRef(-1),
-    original = useRef("");
+    activeOption = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    setHistoryPreview(undefined);
+    setPopup(false);
+  }, [task.id]);
+  function previewHistory(next: typeof recalled, text: string, caret: number) {
+    setHistoryPreview(next);
+    setPopup(false);
+    requestAnimationFrame(() => {
+      const input = composer.current;
+      if (activeId.current === task.id && input?.value === text)
+        input.setSelectionRange(caret, caret);
+    });
+  }
   const commands = [
     ["/read", "分析参考音频"],
     ["/learn-audio", "提取风格与曲式"],
@@ -781,9 +797,9 @@ function App() {
     ["/export", "导出 WAV、MIDI 或分轨"],
     ["/compact", "压缩对话上下文"],
     ["/help", "列出可用命令"],
-  ].filter(([command]) => command.startsWith(task.draft));
+  ].filter(([command]) => command.startsWith(draft));
   const activeCommand = commands[commandIndex]?.[0] ?? commands[0]?.[0];
-  const menu = popup && task.draft.startsWith("/") && commands.length > 0;
+  const menu = popup && draft.startsWith("/") && commands.length > 0;
   useEffect(() => {
     if (menu) activeOption.current?.scrollIntoView({ block: "nearest" });
   }, [menu, activeCommand]);
@@ -852,9 +868,10 @@ function App() {
       .catch((error) => guide(String(error)));
   }
   function chooseCommand(c: string) {
+    setHistoryPreview(undefined);
     patch({ draft: c + " " });
     setPopup(false);
-    document.querySelector("textarea")?.focus();
+    composer.current?.focus();
   }
   function add() {
     setRebind(undefined);
@@ -1108,9 +1125,9 @@ function App() {
     );
   }
   const modelControls = <ModelSettings key={task.id} settingsRef={modelSettings} id={task.id} archived={!!task.archived}
-    pick={task.modelPick} choose={modelPick=>{patch({modelPick});try{localStorage.setItem("music-last-model",JSON.stringify(modelPick))}catch{}}} effective={p=>{effectiveModel.current=p}}
+    pick={task.modelPick} choose={modelPick=>patch({modelPick})} effective={p=>{effectiveModel.current=p}}
     onChanged={ready=>{setModel(ready);if(ready)guide("")}}
-    prefs={{ptc,setPtc,skills,saveSkills,style:replyStyle,setStyle:setReplyStyle,browse:add}}/>;
+    prefs={{ptc,setPtc,skills,saveSkills,style:replyStyle,setStyle:setReplyStyle}}/>;
   return (
     <main className="desktop-shell">
       {searchOpen && <ConversationSearch tasks={tasks} projects={projects} select={setActive} close={()=>setSearchOpen(false)}/>}
@@ -1142,10 +1159,14 @@ function App() {
             <kbd>Enter</kbd> / <kbd>Shift+Enter</kbd>
           </dt>
           <dd>发送 / 换行</dd>
+          <dt><kbd>Alt+↑</kbd></dt>
+          <dd>从输入框编辑最后一条待发送消息</dd>
+          <dt><kbd>↑ / ↓</kbd></dt>
+          <dd>浏览历史输入，Esc 恢复草稿</dd>
           <dt>
             <kbd>Esc</kbd>
           </dt>
-          <dd>暂停生成</dd>
+          <dd>关闭菜单、取消编辑或暂停生成</dd>
           <dt>
             <kbd>Ctrl/⌘+K</kbd>
           </dt>
@@ -1434,15 +1455,20 @@ function App() {
           <audio aria-label="命令试听" controls autoPlay src={commandAudio} />
         )}
         <article
+          key={task.id}
           ref={transcript}
           onScroll={(e) => {
             const el = e.currentTarget;
-            follow.current =
-              el.scrollHeight - el.clientHeight - el.scrollTop < 32;
-            setAwayFromBottom(!follow.current);
+            if (el.scrollTop === appliedScrollTop.current) return;
+            appliedScrollTop.current = undefined;
+            const away = el.scrollHeight - el.clientHeight - el.scrollTop >= 32;
+            if (away) readingPositions.current.set(task.id, el.scrollTop);
+            else readingPositions.current.delete(task.id);
+            setAwayFromBottom(away);
           }}
           aria-label="创作记录"
         >
+          <div className="transcript-content" ref={transcriptContent}>
           {task.messages.length === 0 ? (
             <div className="empty">
               <div className="hero-badge">
@@ -1456,8 +1482,11 @@ function App() {
 
             </div>
           ) : (
-            task.messages.map((m, i) => (
-              <div key={i}>
+            task.messages.map((m, i) => {
+              const live = i === activeIndex && activeStartedAt !== undefined;
+              const turnActivity = live ? activeActivity : task.activity?.[i];
+              const settledReply = task.replies?.[i] !== undefined || task.paused?.[i] || task.interrupted?.[i] || task.failures?.[i];
+              return <div key={i}>
                 {task.resets?.includes(i) && (
                   <div className="context-divider" role="separator">
                     新开上下文
@@ -1483,6 +1512,7 @@ function App() {
                     <button
                       disabled={task.archived || locked}
                       onClick={() => {
+                        setHistoryPreview(undefined);
                         patch({ draft: m });
                         setPopup(false);
                         composer.current?.focus();
@@ -1492,14 +1522,13 @@ function App() {
                     </button>
                   </div>
                 </div>
-                {(task.replies?.[i] !== undefined || task.paused?.[i] || task.interrupted?.[i] || task.failures?.[i]) && (
+                {turnActivity && <ActivityDetails activity={turnActivity} startedAt={live ? activeStartedAt : undefined} />}
+                {(live || settledReply) && (
                   <div className="assistant">
                     <div>
+                      {live && delta && <div className="streaming-reply"><Markdown text={delta} /></div>}
                       {!!task.synced?.[i] && (
                         <small>已同步 {task.synced[i]} 项手动修改</small>
-                      )}
-                      {task.activity?.[i] && (
-                        <ActivityDetails activity={task.activity[i]} />
                       )}
                       {task.paused?.[i] && (
                         <small className="paused-tag">已暂停</small>
@@ -1522,9 +1551,9 @@ function App() {
                           </div>
                         </fieldset>
                       )}
-                      {!!task.replies?.[i] && (
-                        <Markdown text={task.replies[i]} />
-                      )}
+                      <div aria-live="polite">
+                        {!live && !!task.replies?.[i] && <Markdown text={task.replies[i]} />}
+                      </div>
                       {!task.failures?.[i] && (task.paused?.[i] || task.interrupted?.[i] || i === latestReply) && (
                         <button
                           className="continue-chat"
@@ -1534,7 +1563,7 @@ function App() {
                           继续对话
                         </button>
                       )}
-                      <div className="reply-actions">
+                      {settledReply && <div className="reply-actions">
                         <button title={copyFeedback === task.id + ":" + i ? "已复制" : "复制回复"} aria-label="复制回复"
                           onClick={async () => {
                             try {
@@ -1562,31 +1591,19 @@ function App() {
                             <details className="thread-menu replay-menu"><summary aria-label="更多回复操作" title="更多回复操作"><Icon name="more" size={16}/></summary><div><button disabled={locked || task.archived} onClick={e => {e.currentTarget.closest("details")!.open=false;send(m, false, originalSelection(i), task.readOnlyTurns?.[i])}}>再次执行原请求</button></div></details>
                           </>
                         )}
-                      </div>
+                      </div>}
                     </div>
                   </div>
                 )}
-              </div>
-            ))
+              </div>;
+            })
           )}
           {task.resets?.includes(task.messages.length) && (
             <div className="context-divider" role="separator">
               新开上下文
             </div>
           )}
-          {!!pending && (
-            <div className="assistant" aria-live="polite">
-              <div>
-                {activity && (
-                  <ActivityDetails
-                    live
-                    activity={{ ...activity, stage: sync?.activeActivity?.stage, corrections: sync?.activeActivity?.corrections, durationMs: elapsed }}
-                  />
-                )}
-                <Markdown text={delta || "正在处理…"} />
-              </div>
-            </div>
-          )}
+          </div>
         </article>
         {awayFromBottom && (
           <button
@@ -1594,7 +1611,7 @@ function App() {
             aria-label="滚动到底部"
             onClick={scrollToBottom}
           >
-            ↓
+            <Icon name="down" size={16} /> 返回最新
           </button>
         )}
         {!task.archived && !task.messages.length && (
@@ -1616,38 +1633,61 @@ function App() {
             }}
           >
             {!!task.queue?.length && (
-              <ul className="message-queue" aria-label="待发送消息">
-                {task.queue.map((item) => (
-                  <li key={item.key}>
-                    <span title={item.text}>{item.text}</span>
-                    <button
-                      type="button"
-                      disabled={item.steering}
-                      onClick={() => {
-                        if (!item.confirmSend && !item.readOnly && !item.text.startsWith("/") && (turns.current.has(task.id) || detachedTurn)) pause(task.id, item);
-                        else {
-
-                          updateQueue(task.id, items => [{ ...item, confirmSend: false }, ...items.filter(q => q.key !== item.key)]);
-                        }
-                      }}
-                    >
-                      {item.steering ? "正在送达" : item.confirmSend ? "确认发送" : item.readOnly || item.text.startsWith("/") ? "优先排队" : pending || detachedTurn ? "纠正本轮" : "发送"}
+              <section className="queue-panel" aria-labelledby="queue-title">
+                <header>
+                  <span id="queue-title">待发送 · {task.queue.length}</span>
+                  {task.queue.some(item => item.confirmSend && !item.steering) && (
+                    <button type="button" disabled={locked}
+                      onClick={() => updateQueue(task.id, items => items.map(item => item.steering ? item : { ...item, confirmSend: false }))}>
+                      恢复待发送队列
                     </button>
-                    <button
-                      type="button"
-                      aria-label={"移除待发送消息 " + item.text}
-                      onClick={() => removeQueued(task.id, item.key)}
-                    >
-                      ×
-                    </button>
-                  </li>
-                ))}
-              </ul>
+                  )}
+                </header>
+                <ul className="message-queue" aria-label="待发送消息">
+                  {task.queue.map((item) => {
+                    const edit = task.queueEdit?.key === item.key ? task.queueEdit : undefined;
+                    return edit ? (
+                      <li className="queue-editor" key={item.key}>
+                        <textarea ref={queuedInput} aria-label="编辑待发送消息" value={edit.text}
+                          onChange={e => patch({ queueEdit: { ...edit, text: e.target.value } })}
+                          onKeyDown={e => {
+                            if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                            if (e.key === "Escape" || (e.key === "Enter" && !e.shiftKey)) {
+                              e.preventDefault();
+                              finishQueueEdit(e.key === "Enter");
+                            }
+                          }}
+                        />
+                        <div>
+                          <button type="button" onClick={() => finishQueueEdit(false)}>取消</button>
+                          <button type="button" disabled={!edit.text.trim() || locked} onClick={() => finishQueueEdit(true)}>保存修改</button>
+                        </div>
+                      </li>
+                    ) : (
+                      <li key={item.key}>
+                        <span title={item.text}>{item.text}</span>
+                        {item.steering ? <small role="status">正在送达</small> : (
+                          <>
+                            {item.confirmSend && <small>待确认</small>}
+                            <button type="button" disabled={locked} onClick={() => activateQueued(item)}>
+                              {item.confirmSend ? "确认发送" : steerable(item) ? "纠正本轮" : pending || detachedTurn ? "优先排队" : "发送"}
+                            </button>
+                            <button type="button" disabled={locked || !!task.queueEdit} onClick={() => editQueued(item)}
+                              title="编辑待发送消息" aria-label={"编辑待发送消息 " + item.text}>
+                              <Icon name="compose" size={14} />
+                            </button>
+                            <button type="button" disabled={locked} onClick={() => removeQueued(task.id, item.key)}
+                              title="移除待发送消息" aria-label={"移除待发送消息 " + item.text}>
+                              ×
+                            </button>
+                          </>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              </section>
             )}
-            {task.queue?.some(item => item.confirmSend && !item.steering) && <button type="button"
-              onClick={() => updateQueue(task.id, items => items.map(item => item.steering ? item : { ...item, confirmSend: false }))}>
-              恢复待发送队列
-            </button>}
             {menu && (
               <div className="slash-menu" role="listbox">
                 {commands.map(([c, hint]) => (
@@ -1664,10 +1704,7 @@ function App() {
                 ))}
               </div>
             )}
-            {detachedTurn && sync?.activeActivity && <ActivityDetails live activity={{
-              ...sync.activeActivity, thinking: "", durationMs: elapsed,
-            }} />}
-            {targetRequest?.id === task.id && targetRequest.text === task.draft.trim() &&
+            {targetRequest?.id === task.id && targetRequest.text === draft.trim() &&
               <fieldset><legend>要调整哪条音轨？</legend>{ambiguousTracks(targetRequest.text, summary?.tracks ?? []).map(t =>
                 <button key={t.track_id} type="button" onClick={() => send(targetRequest.text.replace(gainTarget(targetRequest.text)![1], () => t.name),
                   false, { track_id: t.track_id, revision: summary!.revision, verify: true })}>{t.name} · {t.track_id}</button>)}</fieldset>}
@@ -1687,10 +1724,10 @@ function App() {
               ref={composer}
               aria-label="创作想法"
               placeholder="描述你想创作的音乐，输入 / 查看命令…"
-              value={task.draft}
+              value={draft}
               onChange={(e) => {
                 patch({ draft: e.target.value });
-                historyIndex.current = -1;
+                setHistoryPreview(undefined);
                 setPopup(true);
                 setIndex(0);
               }}
@@ -1702,7 +1739,7 @@ function App() {
                     e.preventDefault();
                     return;
                   }
-                  if (["ArrowDown", "ArrowUp"].includes(e.key)) {
+                  if (!e.altKey && !e.shiftKey && !e.ctrlKey && !e.metaKey && ["ArrowDown", "ArrowUp"].includes(e.key)) {
                     e.preventDefault();
                     setIndex(
                       (commandIndex +
@@ -1714,38 +1751,45 @@ function App() {
                   }
                   if (
                     activeCommand &&
-                    (e.key === "Tab" ||
-                      (e.key === "Enter" && task.draft !== activeCommand))
+                    ((e.key === "Tab" && !e.shiftKey) ||
+                      (e.key === "Enter" && !e.shiftKey && draft !== activeCommand))
                   ) {
                     e.preventDefault();
                     chooseCommand(activeCommand);
                     return;
                   }
                 }
-                if (
-                  ["ArrowDown", "ArrowUp"].includes(e.key) &&
-                  !task.draft.includes("\n") &&
-                  task.messages.length
-                ) {
-                  const i = historyIndex.current;
-                  if (i < 0 && e.key === "ArrowDown") return;
+                if (e.key === "ArrowUp" && e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+                  const last = task.queue?.filter(item => !item.steering).at(-1);
+                  if (last && !task.queueEdit && !locked) {
+                    e.preventDefault();
+                    editQueued(last);
+                  }
+                  return;
+                }
+                if (recalled && e.key === "Escape") {
                   e.preventDefault();
-                  if (i < 0) original.current = task.draft;
-                  const next = Math.max(
-                    -1,
-                    Math.min(
-                      task.messages.length - 1,
-                      i + (e.key === "ArrowUp" ? 1 : -1),
-                    ),
-                  );
-                  historyIndex.current = next;
-                  patch({
-                    draft:
-                      next < 0
-                        ? original.current
-                        : task.messages[task.messages.length - 1 - next],
-                  });
-                  setPopup(false);
+                  previewHistory(undefined, task.draft, recalled.originalCaret);
+                  return;
+                }
+                const { selectionStart: caret, selectionEnd } = e.currentTarget;
+                const atBoundary = caret === selectionEnd && (
+                  !draft.includes("\n") || caret === (recalled ? draft.length : 0)
+                );
+                if (atBoundary && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey &&
+                    task.messages.length && (e.key === "ArrowUp" || (e.key === "ArrowDown" && recalled))) {
+                  e.preventDefault();
+                  const messages = recalled?.messages ?? task.messages;
+                  const index = recalled?.index ?? messages.length;
+                  const next = Math.max(0, index + (e.key === "ArrowUp" ? -1 : 1));
+                  if (next === index) return;
+                  if (next === messages.length && recalled) {
+                    previewHistory(undefined, task.draft, recalled.originalCaret);
+                  } else {
+                    const text = messages[next];
+                    previewHistory({ taskId: task.id, messages, index: next, originalCaret: recalled?.originalCaret ?? caret },
+                      text, text.length);
+                  }
                   return;
                 }
                 if (e.key === "Enter" && !e.shiftKey) {
@@ -1766,12 +1810,14 @@ function App() {
                   const id = task.id;
                   try {
                     const ref = await window.desktop.reference(id);
-                    if (ref)
+                    if (ref) {
+                      if (activeId.current === id) setHistoryPreview(undefined);
                       setTasks((all) =>
                         all.map((t) =>
                           t.id === id ? { ...t, draft: "/read " + ref } : t,
                         ),
                       );
+                    }
                   } catch (e) {
                     setTasks((all) =>
                       all.map((t) =>
@@ -1809,8 +1855,8 @@ function App() {
                   <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><rect x="1" y="1" width="10" height="10" rx="2" fill="currentColor"/></svg>
                 </button>
               )}
-              {(!(detachedTurn || (pending && turns.current.get(task.id)?.cancellable)) || !!task.draft.trim()) && <button className="submit-turn"
-                disabled={!task.draft.trim()}
+              {(!(detachedTurn || (pending && turns.current.get(task.id)?.cancellable)) || !!draft.trim()) && <button className="submit-turn"
+                disabled={!draft.trim()}
                 aria-label="发送"
                 title={pending || detachedTurn ? "加入待发送队列" : "发送"}
               >

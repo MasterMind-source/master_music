@@ -19,6 +19,7 @@ type Props = {
   provider?: PublicProvider;
   modelId?: string;
   effort: Effort;
+  useModelDefault: boolean;
   choose: (pick: ModelPick) => void;
   manage: () => void;
   discover: (
@@ -31,6 +32,7 @@ export function ModelPopover({
   provider,
   modelId,
   effort,
+  useModelDefault,
   choose,
   manage,
   discover,
@@ -48,7 +50,10 @@ export function ModelPopover({
     provider && modelId
       ? availableEfforts(provider.protocol, modelId)
       : ["auto" as const];
-  const index = Math.max(0, levels.indexOf(effort));
+  const options = provider?.modelOptions?.find(option => option.id === modelId);
+  const displayModel = options?.label ?? modelId;
+  const effectiveEffort = useModelDefault ? options?.defaultEffort ?? "auto" : effort;
+  const index = Math.max(0, levels.indexOf(effectiveEffort));
   const adjustable = levels.length > 1;
   const label = effortLabels[levels[index]];
   const ready = !!(provider && modelId);
@@ -61,11 +66,8 @@ export function ModelPopover({
         ...(catalog[p.id] ?? []),
         ...(p.id === provider?.id && modelId ? [modelId] : []),
       ]),
-    ].filter(
-      (m) =>
-        m.toLowerCase().includes(query.trim().toLowerCase()) ||
-        p.name.toLowerCase().includes(query.trim().toLowerCase()),
-    ),
+    ].filter(m => [m, p.name, p.modelOptions?.find(option => option.id === m)?.label]
+      .some(value => value?.toLowerCase().includes(query.trim().toLowerCase()))),
   }));
 
   useLayoutEffect(() => {
@@ -84,17 +86,17 @@ export function ModelPopover({
     panel.current?.hidePopover();
     if (focus) trigger.current?.focus({ preventScroll: true });
   }
-  function setEffort(value: Effort) {
+  function setEffort(value: Effort, restoreDefault = false) {
     if (provider && modelId)
-      choose({ providerId: provider.id, modelId, effort: value });
+      choose({ providerId: provider.id, modelId, effort: value, useModelDefault: restoreDefault });
   }
   function select(p: PublicProvider, m: string) {
+    const same = p.id === provider?.id && m === modelId;
     choose({
       providerId: p.id,
       modelId: m,
-      effort: availableEfforts(p.protocol, m).includes(effort)
-        ? effort
-        : "auto",
+      effort: same && availableEfforts(p.protocol, m).includes(effort) ? effort : "auto",
+      useModelDefault: !same || useModelDefault,
     });
     close();
   }
@@ -143,7 +145,7 @@ export function ModelPopover({
           {ready
             ? opened
               ? "选择推理强度"
-              : modelId + " · " + label
+              : displayModel + " · " + label
             : providers.length
               ? "选择模型"
               : "配置模型"}
@@ -207,10 +209,10 @@ export function ModelPopover({
               <button
                 type="button"
                 className="reset-effort"
-                disabled={index === 0}
-                aria-label="恢复自动推理"
-                title="恢复自动推理"
-                onClick={() => setEffort("auto")}
+                disabled={useModelDefault || (effort === "auto" && !options?.defaultEffort)}
+                aria-label={options?.defaultEffort ? "恢复模型默认推理档位" : "恢复自动推理"}
+                title={options?.defaultEffort ? "恢复模型默认推理档位" : "恢复自动推理"}
+                onClick={() => setEffort("auto", true)}
               >
                 <Icon name="reset" size={15} />
               </button>
@@ -222,7 +224,7 @@ export function ModelPopover({
               title={modelId}
               onClick={() => setView("models")}
             >
-              <span>{modelId}</span>
+              <span>{displayModel}</span>
               <Icon name="next" size={11} />
             </button>
             {adjustable ? (
@@ -303,7 +305,7 @@ export function ModelPopover({
                         aria-pressed={p.id === provider?.id && m === modelId}
                         onClick={() => select(p, m)}
                       >
-                        <span>{m}</span>
+                        <span title={m}>{p.modelOptions?.find(option => option.id === m)?.label ?? m}</span>
                         {p.id === provider?.id && m === modelId && (
                           <Icon name="check" size={14} />
                         )}

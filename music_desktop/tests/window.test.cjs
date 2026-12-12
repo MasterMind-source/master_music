@@ -25,7 +25,7 @@ test("workbench opens isolated, switches panels and tasks, resizes and closes", 
           ? ["--ozone-platform=x11", fixture]
           : [fixture],
       {
-        timeout: 40000,
+        timeout: process.env.MUSIC_DESKTOP_TEST_DOWNLOAD === "1" ? 125000 : 40000,
         env: { ...process.env, DESKTOP_TEST_PROFILE: profile },
       },
     );

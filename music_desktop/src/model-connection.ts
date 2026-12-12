@@ -3,6 +3,7 @@ import { randomUUID, createHash } from "node:crypto";
 import { mkdir, readFile, writeFile, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import { parseEnv } from "node:util";
+import { checkedProviderModels, modelIdPattern, tokenOverride, type ProviderModel } from "./provider-models";
 
 export type ModelInfo = { source: string; modelId: string };
 export type Protocol =
@@ -20,6 +21,7 @@ export type ProviderInput = {
   baseUrl?: string;
   modelId?: string;
   models?: string[];
+  modelOptions?: ProviderModel[];
   contextWindow?: number | null;
   maxTokens?: number | null;
   apiKey?: string;
@@ -33,6 +35,7 @@ type Provider = {
   baseUrl: string;
   modelId: string;
   models: string[];
+  modelOptions?: ProviderModel[];
   contextWindow?: number;
   maxTokens?: number;
   apiKey?: string;
@@ -52,9 +55,8 @@ type Store = { activeProviderId: string | null; providers: Provider[] };
 
 import { PROVIDER_PRESETS } from "./provider-presets";
 export { PROVIDER_PRESETS };
-const MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$/;
 function model(value: unknown): string {
-  if (typeof value !== "string" || !MODEL_ID.test(value))
+  if (typeof value !== "string" || !modelIdPattern.test(value))
     throw Error("请输入有效的模型 ID");
   return value;
 }
@@ -71,11 +73,6 @@ function protocol(value: unknown): Protocol {
     default:
       throw Error("未知的模型协议");
   }
-}
-function tokenOverride(value: number | null | undefined, min: number, label: string): number | undefined {
-  if (value == null) return undefined;
-  if (!Number.isSafeInteger(value) || value < min) throw Error(label + "必须是至少 " + min + " 的整数");
-  return value;
 }
 function endpoint(value: unknown) {
   let url: URL;
@@ -227,6 +224,7 @@ export function modelConnection(
           ...(p.contextWindow === undefined ? {} : { contextWindow: p.contextWindow }),
           ...(p.maxTokens === undefined ? {} : { maxTokens: p.maxTokens }),
           models: p.models,
+          ...(p.modelOptions?.length ? { modelOptions: p.modelOptions } : {}),
           source: source(p),
           ...(p.envFile ? { envFile: p.envFile } : {}),
           hasApiKey: Boolean(await key(p).catch(() => undefined)),
@@ -281,6 +279,8 @@ export function modelConnection(
     const maxTokens = tokenOverride(input.maxTokens === undefined ? old?.maxTokens : input.maxTokens, 1, "最大输出");
     if (contextWindow !== undefined && maxTokens !== undefined && maxTokens >= contextWindow)
       throw Error("最大输出必须小于上下文窗口");
+    const api = protocol(input.protocol ?? old?.protocol ?? template?.protocol);
+    const modelOptions = checkedProviderModels(input.modelOptions ?? old?.modelOptions ?? [], api, { contextWindow, maxTokens });
     return {
       id: input.id ?? randomUUID(),
       name: name.trim(),
@@ -290,8 +290,9 @@ export function modelConnection(
       modelId,
       contextWindow,
       maxTokens,
-      models: [...new Set([...models.map(model), modelId])],
-      protocol: protocol(input.protocol ?? old?.protocol ?? template?.protocol),
+      models: [...new Set([...models.map(model), ...modelOptions.map(option => option.id), modelId])].filter(Boolean),
+      modelOptions,
+      protocol: api,
       apiKey: inherit ? old.apiKey : input.apiKey || undefined,
       envFile: inherit ? old.envFile : undefined,
       environment: inherit ? old.environment : undefined,
@@ -335,15 +336,20 @@ export function modelConnection(
       const p = byId(s, pick === undefined ? s.activeProviderId : pick.providerId);
       const modelId = pick ? model(pick.modelId) : p.modelId;
       if (pick && !availableEfforts(p.protocol, modelId).includes(pick.effort)) throw Error("此模型不支持选定的推理档位");
+      const options = p.modelOptions?.find(option => option.id === modelId);
+      const effort = !pick || pick.useModelDefault === true ? options?.defaultEffort : pick.effort;
+      const contextWindow = options?.contextWindow ?? p.contextWindow;
+      const maxTokens = options?.maxTokens ?? p.maxTokens;
       return {
         info: { ...info(p), modelId },
         config: {
           protocol: p.protocol,
           baseUrl: p.baseUrl,
           modelId,
-          ...(pick && pick.effort !== "auto" ? { effort: pick.effort } : {}),
-          ...(p.contextWindow === undefined ? {} : { contextWindow: p.contextWindow }),
-          ...(p.maxTokens === undefined ? {} : { maxTokens: p.maxTokens }),
+          ...(effort && effort !== "auto" ? { effort } : {}),
+          ...(contextWindow === undefined ? {} : { contextWindow }),
+          ...(maxTokens === undefined ? {} : { maxTokens }),
+          ...(options?.temperature === undefined ? {} : { temperature: options.temperature }),
           apiKey: await key(p),
         },
       };
@@ -436,7 +442,7 @@ export function modelConnection(
               ids.filter(
                 (id) =>
                   typeof id === "string" &&
-                  MODEL_ID.test(id) &&
+                  modelIdPattern.test(id) &&
                   !(p.apiKey && id.includes(p.apiKey)),
               ),
             ),

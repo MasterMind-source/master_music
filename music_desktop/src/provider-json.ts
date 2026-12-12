@@ -1,5 +1,6 @@
 import type { ProviderInput } from "./model-connection";
-const fields=["name","notes","baseUrl","protocol","modelId","models","contextWindow","maxTokens"] as const;
+import { checkedProviderModels } from "./provider-models";
+const fields=["name","notes","baseUrl","protocol","modelId","models","contextWindow","maxTokens","modelOptions"] as const;
 export function connectionJSON(draft: ProviderInput) {
   return JSON.stringify(Object.fromEntries(fields.filter(k=>draft[k]!==undefined).map(k=>[k,draft[k]])),null,2);
 }
@@ -12,5 +13,6 @@ export function parseConnectionJSON(text:string):ProviderInput {
   if(value.notes!==undefined && (typeof value.notes!=="string" || value.notes.length>240))throw Error("备注最多 240 个字符");
   if(value.models!==undefined && (!Array.isArray(value.models)||value.models.some((m:unknown)=>typeof m!=="string")))throw Error("模型列表应为字符串数组");
   for(const [k,min] of [["contextWindow",1024],["maxTokens",1]] as const)if(value[k]!=null && (!Number.isSafeInteger(value[k]) || value[k]<min))throw Error("无效的 "+k);
-  return {...value,notes:value.notes??"",models:value.models??[],contextWindow:value.contextWindow??null,maxTokens:value.maxTokens??null};
+  return {...value,notes:value.notes??"",models:value.models??[],contextWindow:value.contextWindow??null,maxTokens:value.maxTokens??null,
+    modelOptions:checkedProviderModels(value.modelOptions??[],value.protocol,{contextWindow:value.contextWindow??undefined,maxTokens:value.maxTokens??undefined})};
 }

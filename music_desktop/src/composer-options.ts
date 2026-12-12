@@ -1,7 +1,7 @@
 import { modelEfforts } from "./model-efforts.generated";
 export type Effort =
   "auto" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
-export type ModelPick = { providerId: string; modelId: string; effort: Effort };
+export type ModelPick = { providerId: string; modelId: string; effort: Effort; useModelDefault?: boolean };
 export type Skill = {
   id: string;
   name: string;

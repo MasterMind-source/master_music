@@ -1,8 +1,7 @@
-import { accessSync, constants, statSync } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-import { createReadStream, createWriteStream } from "node:fs";
+import { closeSync, createWriteStream, openSync, readSync, statSync } from "node:fs";
 import { mkdir, rename, rm } from "node:fs/promises";
-import { Readable } from "node:stream";
+import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { userData, windows } from "./environment.mjs";
 import path from "node:path";
@@ -10,8 +9,27 @@ import { fileURLToPath } from "node:url";
 
 const cache = path.join(userData, "soundfonts", "FluidR3_GM.sf2");
 const hash = "74594e8f4250680adf590507a306655a299935343583256f3b722c48a1bc1cb0";
+const releaseBytes = 148398306;
 const release =
   "https://github.com/pianobooster/fluid-soundfont/releases/download/v3.1/FluidR3_GM.sf2";
+
+function isSoundFont(file) {
+  let fd;
+  try {
+    const stat = statSync(file);
+    if (!stat.isFile() || stat.size < 12) return false;
+    fd = openSync(file, "r");
+    const header = Buffer.alloc(12);
+    return readSync(fd, header, 0, header.length, 0) === header.length &&
+      header.toString("ascii", 0, 4) === "RIFF" &&
+      header.toString("ascii", 8, 12) === "sfbk" &&
+      header.readUInt32LE(4) + 8 === stat.size;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
 
 export function findSoundFont() {
   return [
@@ -32,14 +50,7 @@ export function findSoundFont() {
   ]
     .filter(Boolean)
     .map((file) => path.resolve(file))
-    .find((file) => {
-      try {
-        accessSync(file, constants.R_OK);
-        return statSync(file).isFile();
-      } catch {
-        return false;
-      }
-    });
+    .find(isSoundFont);
 }
 
 export const soundFontHint = `未找到可读的 FluidR3 GM SoundFont。可按系统安装音色：
@@ -55,22 +66,35 @@ export async function ensureSoundFont() {
   await mkdir(path.dirname(cache), { recursive: true });
   const temp = cache + "." + randomUUID() + ".tmp";
   try {
+    const signal = AbortSignal.timeout(600_000);
     const response = await fetch(
       process.env.MASTER_MUSIC_SOUNDFONT_URL || release,
       {
-        signal: AbortSignal.timeout(600_000),
+        signal,
       },
     );
-    if (!response.ok || !response.body)
+    if (response.status !== 200 || !response.body) {
+      await response.body?.cancel();
       throw new Error(`SoundFont HTTP ${response.status}`);
+    }
+    const digest = createHash("sha256");
+    let bytes = 0;
+    const verify = new Transform({
+      transform(chunk, _encoding, callback) {
+        bytes += chunk.length;
+        if (bytes > releaseBytes) return callback(new Error("SoundFont 下载大小超出预期"));
+        digest.update(chunk);
+        callback(null, chunk);
+      },
+    });
     await pipeline(
       Readable.fromWeb(response.body),
-      createWriteStream(temp, { flags: "wx" }),
+      verify,
+      createWriteStream(temp, { flags: "wx", mode: 0o600 }),
+      { signal },
     );
-    const digest = createHash("sha256");
-    for await (const chunk of createReadStream(temp)) digest.update(chunk);
-    if (digest.digest("hex") !== hash)
-      throw new Error("SoundFont SHA-256 校验失败");
+    if (bytes !== releaseBytes || digest.digest("hex") !== hash)
+      throw new Error("SoundFont 下载大小或 SHA-256 校验失败");
     await rename(temp, cache);
     return cache;
   } finally {

@@ -96,6 +96,9 @@ const results = await Promise.all([
     platform: "node",
     format: "esm",
     target: "node22",
+    banner: {
+      js: "import {createRequire as sessionRequire} from 'node:module';const require=sessionRequire(import.meta.url);",
+    },
     outfile: path.join(out, "session.mjs"),
   }),
 ]);
@@ -125,6 +128,11 @@ for (const result of results) {
           for (const f of files) {
             const local = key.replace(/[^a-z0-9_.-]/gi, "_") + "-" + f.name;
             await copyFile(path.join(dir, f.name), path.join(notices, local));
+            copied.push("notices/" + local);
+          }
+          if (key === "xz-decompress@0.2.3") {
+            const local = "xz-decompress_0.2.3-NOTICE.txt";
+            await copyFile(path.join(root, "licenses", local), path.join(notices, local));
             copied.push("notices/" + local);
           }
           packages.set(key, {

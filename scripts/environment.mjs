@@ -15,7 +15,12 @@ export const userData = windows
       process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"),
       "MasterMusic",
     )
-  : path.join(os.homedir(), ".local", "share", "master-music");
+  : path.join(
+      path.isAbsolute(process.env.XDG_DATA_HOME || "")
+        ? process.env.XDG_DATA_HOME
+        : path.join(os.homedir(), ".local", "share"),
+      "master-music",
+    );
 export const engine = path.join(
   root,
   "music_engine",

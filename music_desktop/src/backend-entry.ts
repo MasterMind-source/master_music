@@ -1,6 +1,8 @@
 import { PreviewFile, type PreviewAudio } from "./preview-file.ts";
 import { beatSeconds } from "./transport.ts";
-import type { Summary } from "./desktop-types.ts";
+import type { LocalSound, Summary } from "./desktop-types.ts";
+import { catalogSound, downloadCatalogSound } from "./sound-library.ts";
+export { soundLibraryCatalog } from "./sound-library.ts";
 import {
   WorkbenchCommands,
   WORKBENCH_COMMANDS,
@@ -31,6 +33,7 @@ import {
   readFile,
   writeFile,
   rename,
+  rm,
   realpath,
   lstat,
   stat,
@@ -74,6 +77,37 @@ const instrumentPresets: ReadonlyArray<readonly [string, RegExp]> = [
 function presetBinding(key: string) {
   const [first, second] = key.split("::");
   return second ? { sound_id:first, preset_id:second } : { sound_id:"sf2.fluidr3_gm", preset_id:first };
+}
+const builtinGM = "sf2.fluidr3_gm";
+const importedSound = /^desktop\.[0-9a-f-]{36}$/;
+type SoundResource = {
+  sound_id: string;
+  name: string;
+  format: string;
+  availability: string;
+  builtin?: boolean;
+  tags?: string[];
+  presets?: { preset_id: string; label: string; category?: string }[];
+};
+
+function installedCatalogSound(resource: SoundResource) {
+  const source = catalogSound(resource.sound_id);
+  return source && resource.tags?.includes(source.sha256) ? source : undefined;
+}
+
+const soundCapabilityNotes: Readonly<Record<string, string>> = {
+  "lv2.reasonablesynth": "当前引擎无法运行 LV2 乐器插件。",
+  "audio.user_material": "WAV 和 FLAC 素材可在导入后的音轨上播放。",
+  "sf3.unsupported": "当前引擎无法解码 SF3 音色库。",
+  "sfz.unsupported": "已注册且校验通过的 SFZ 采样乐器可在设置中试听。",
+};
+
+function auditionUnavailable(resource: SoundResource): string | undefined {
+  if (!["sf2", "sfz", "wavkit"].includes(resource.format))
+    return "当前引擎无法试听此格式。";
+  if (resource.availability !== "available")
+    return "资源文件缺失、已变更或无法读取。";
+  if (!resource.presets?.length) return "此音源中没有可试听的预设。";
 }
 
 function defaultPreset(name: string): string {
@@ -160,6 +194,11 @@ export async function openTask(
     revision?: number,
   ) => {
     const result = await runProject(async () => {
+      if (name === "music_sound" && params.action === "remove") {
+        const current = await recoverRead(() => unwrap(session.tracks()));
+        if ((current.tracks as Summary["tracks"]).some(track => track.sound_binding?.sound_id === params.sound_id))
+          throw Error("音轨正在使用这个音源，请先更换音色");
+      }
       const operation = async () => {
         const response = await session.invoke(name, randomUUID(), params, revision);
         if (lostSession(response.error_code)) throw Error(response.error_code);
@@ -330,6 +369,26 @@ export async function openTask(
   }
   const readSummary = () => unwrap(session.tracks());
   const summary = () => runProject(() => recoverRead(readSummary));
+  async function soundResources(): Promise<SoundResource[]> {
+    const { resources = [] } = await call("music_sound", { action: "catalog" });
+    return resources as SoundResource[];
+  }
+  async function auditionPresets(soundId: string) {
+    const resource = (await soundResources()).find(sound => sound.sound_id === soundId);
+    if (!resource) throw Error("此创作中找不到该音源。");
+    const unavailable = auditionUnavailable(resource);
+    if (unavailable) throw Error(unavailable);
+    return (resource.presets ?? []).map(preset => ({ id: preset.preset_id, label: preset.label }));
+  }
+  async function renderInstrumentPreview(binding: { sound_id: string; preset_id: string }, duration: number) {
+    const out = await call("music_sound", {
+      action: "preview",
+      ...binding,
+      duration_seconds: duration,
+      artifact: "previews/desktop-instrument.wav",
+    });
+    return artifact(out.artifact, ".wav");
+  }
   async function invokeAgentTool(name: string, params: Record<string, unknown>, revision?: number) {
     if (changesTaskProject(name, params)) {
       return { status: "rejected", error_code: "desktop_task_owns_project", retryable: false,
@@ -700,10 +759,57 @@ export async function openTask(
         return true;
       });
     },
-    async sounds() {
-      const { resources = [] } = await call("music_sound", { action:"catalog" });
-      return resources.map((r: any) => ({ id:r.sound_id, name:r.name, format:r.format, availability:r.availability,
-        count:r.presets?.length ?? 0, removable:/^desktop\.[0-9a-f-]{36}$/.test(r.sound_id) }));
+    async sounds(): Promise<LocalSound[]> {
+      const [resources, current] = await Promise.all([soundResources(), summary()]);
+      const tracks = current.tracks as Summary["tracks"];
+      return resources.map(resource => {
+        const id = resource.sound_id;
+        const source = installedCatalogSound(resource);
+        const capabilityNote = resource.builtin ? soundCapabilityNotes[id] : undefined;
+        return {
+          id,
+          name: resource.name,
+          format: resource.format,
+          availability: resource.availability,
+          count: resource.presets?.length ?? 0,
+          origin: source ? "catalog" : importedSound.test(id) ? "imported" :
+            resource.builtin || id === builtinGM ? "builtin" : "registered",
+          purpose: source?.purpose ?? capabilityNote ??
+            (id === builtinGM ? "内置通用 MIDI 音源，覆盖钢琴、弦乐、吉他、鼓组等基础配器。" : undefined),
+          categories: [...new Set((resource.presets ?? []).flatMap(preset => preset.category ? [preset.category] : []))],
+          usedBy: tracks.filter(track => track.sound_binding?.sound_id === id).map(track => track.name || track.track_id),
+          removable: importedSound.test(id) || !!source,
+          capabilityOnly: !!capabilityNote,
+          auditionUnavailable: auditionUnavailable(resource),
+        };
+      });
+    },
+    soundPreviewPresets: auditionPresets,
+    async soundPreview(soundId: string, presetId: string) {
+      const presets = await auditionPresets(soundId);
+      if (!presets.some(preset => preset.id === presetId)) throw Error("此音源中找不到该预设。");
+      return renderInstrumentPreview({ sound_id: soundId, preset_id: presetId }, 2.25);
+    },
+    async installSound(id: string) {
+      const source = catalogSound(id);
+      if (!source) throw Error("音源不在精选索引中");
+      const existing = (await soundResources()).find(resource => resource.sound_id === id);
+      if (existing && !installedCatalogSound(existing)) throw Error("此创作中已有其他音源占用该编号");
+      if (existing?.availability === "available") return id;
+      const asset = await downloadCatalogSound(root, source);
+      try {
+        await call("music_sound", {
+          action: "register", sound_id: id, format: "sf2", name: source.name,
+          path: asset, license: source.license, tags: [source.sha256], overwrite: !!existing,
+          ...(source.drumPreset ? { presets: [{
+            preset_id: "sf2.b0.p0", label: source.name, bank: 0, program: 0, midi_channel: 9, category: "drums",
+          }] } : {}),
+        });
+      } catch (error) {
+        if (!existing && !reconnectNeeded) await rm(join(root, asset), { force: true });
+        throw error;
+      }
+      return id;
     },
     async importSound(file: string) {
       if (extname(file).toLowerCase() !== ".sf2" || !(await stat(file)).isFile()) throw Error("请选择 SF2 文件");
@@ -719,15 +825,18 @@ export async function openTask(
       return id;
     },
     async removeSound(id: string) {
-      if (!/^desktop\.[0-9a-f-]{36}$/.test(id)) throw Error("仅能移除手动导入的音源");
-      if ((await summary()).tracks.some((t:any) => t.sound_binding?.sound_id === id)) throw Error("音轨正在使用这个音源，请先更换音色");
+      if (!importedSound.test(id)) {
+        const resource = (await soundResources()).find(sound => sound.sound_id === id);
+        if (!resource || !installedCatalogSound(resource)) throw Error("仅能删除此创作导入或下载的音源");
+      }
       await call("music_sound", { action:"remove", sound_id:id });
-      await import("node:fs/promises").then(fs => fs.rm(join(root, id + ".sf2"), {force:true}));
+      await rm(join(root, id + ".sf2"), { force: true });
     },
     async presets() {
-      const { resources = [] } = await call("music_sound", { action:"catalog" });
-      return resources.filter((r:any) => r.availability === "available" && (r.sound_id === "sf2.fluidr3_gm" || /^desktop\.[0-9a-f-]{36}$/.test(r.sound_id)))
-        .flatMap((r:any) => (r.presets ?? []).map((v:any) => ({ id:r.sound_id === "sf2.fluidr3_gm" ? v.preset_id : r.sound_id + "::" + v.preset_id,
+      const resources = await soundResources();
+      return resources.filter(r => r.availability === "available" &&
+          (r.sound_id === builtinGM || importedSound.test(r.sound_id) || installedCatalogSound(r)))
+        .flatMap(r => (r.presets ?? []).map(v => ({ id:r.sound_id === builtinGM ? v.preset_id : r.sound_id + "::" + v.preset_id,
           label:v.label, category:v.category ?? r.name, source:r.name, soundId:r.sound_id })));
     },
     async command(text: string, config?: ChatConfig) {
@@ -755,15 +864,7 @@ export async function openTask(
     retryChatSave: chat.retrySave,
     compactChat: chat.compact,
     saveProject: () => call("music_project", { action: "save" }),
-    async preview(preset: string) {
-      const out = await call("music_sound", {
-        action: "preview",
-        ...presetBinding(preset),
-        duration_seconds: 1.5,
-        artifact: "previews/desktop-instrument.wav",
-      });
-      return artifact(out.artifact, ".wav");
-    },
+    preview: (preset: string) => renderInstrumentPreview(presetBinding(preset), 1.5),
     bind,
     async bindDefaults() {
       let state = await summary();

@@ -2,6 +2,7 @@ import {connectionJSON,parseConnectionJSON} from "./provider-json";
 import { PresetPicker, PresetMark, presetName, type Preset } from "./preset-picker";
 import { Icon } from "./ui-icon";
 import { ModelPopover } from "./model-popover";
+import { ProviderModelEditor } from "./provider-model-editor";
 import type { ModelPick } from "./composer-options";
 import {
   ResourceSettings,
@@ -55,6 +56,8 @@ export function ModelSettings({
   const [baseline,setBaseline] = useState("");
   const [discard,setDiscard] = useState<null|{go:()=>void}>(null);
   const [confirmDelete,setConfirmDelete] = useState<PublicProvider>();
+  const [providerQuery, setProviderQuery] = useState("");
+  const [providerTests, setProviderTests] = useState<Record<string, { ok: boolean; text: string }>>({});
   function leave(go:()=>void) {
     if(busy)return;
     if(draft && (JSON.stringify(draft)!==baseline || jsonText!==undefined && jsonText!==connectionJSON(draft))){setDiscard({go});return}
@@ -65,10 +68,13 @@ export function ModelSettings({
     form(next);setStep("form");
   }
   const [tab, setTab] = useState<SettingsTab>("models");
+  const [settingsOpen, setSettingsOpen] = useState(false);
   function showSettings(section: SettingsTab = "models") {
     document.querySelector<HTMLElement>(".model-panel:popover-open")?.hidePopover();
     form();setStep("list");setDiscard(null);setConfirmDelete(undefined);
+    setProviderQuery("");
     setTab(section);
+    setSettingsOpen(true);
     dialog.current?.showModal();
   }
   const dialog = useRef<HTMLDialogElement>(null),
@@ -87,14 +93,22 @@ export function ModelSettings({
     : active;
   const modelId = pick?.modelId ?? provider?.modelId;
   const effort = pick?.effort ?? "auto";
+  const useModelDefault = pick?.useModelDefault ?? !pick;
+  const providerWords = providerQuery.trim().toLowerCase().split(/\s+/u).filter(Boolean);
+  const listedProviders = state?.providers.filter(p => {
+    const fields = [p.name, p.baseUrl, p.modelId, p.notes, labels[p.protocol], ...(p.models ?? []),
+      ...(p.modelOptions?.map(option => option.label) ?? [])].join(" ").toLowerCase();
+    return providerWords.every(word => fields.includes(word));
+  }).sort((a, b) => Number(b.id === provider?.id) - Number(a.id === provider?.id) ||
+    Number(b.id === active?.id) - Number(a.id === active?.id));
   useEffect(() => {
     const selected =
       provider && modelId
-        ? { providerId: provider.id, modelId, effort }
+        ? { providerId: provider.id, modelId, effort, useModelDefault }
         : undefined;
     effective(selected);
     onChanged(!!selected);
-  }, [provider, modelId, effort, id]);
+  }, [provider, modelId, effort, useModelDefault, id]);
   function receive(s: ProviderState) {
     setState(s);
   }
@@ -120,7 +134,7 @@ export function ModelSettings({
     report("");
   }
   function patch(p: ProviderInput) {
-    edit({ ...draft, ...p });
+    edit(previous => ({ ...previous, ...p }));
   }
   async function run(fn: () => Promise<void>) {
     lock(true);
@@ -136,11 +150,9 @@ export function ModelSettings({
   function test(p: string | ProviderInput) {
     return run(async () => {
       const r = await api.test(id, p);
-      report(
-        [r.status, r.message, r.latencyMs + " ms"]
-          .filter((x) => x !== undefined)
-          .join(" · "),
-      );
+      const text = [r.status, r.message, r.latencyMs + " ms"].filter(x => x !== undefined).join(" · ");
+      if (typeof p === "string") setProviderTests(tests => ({ ...tests, [p]: { ok: r.ok, text } }));
+      else report(text);
     });
   }
   function importEnv(action: "modelFile" | "modelWW") {
@@ -164,77 +176,113 @@ export function ModelSettings({
       maxTokens: p.maxTokens,
       preset: p.preset,
       models: p.models,
+      modelOptions: p.modelOptions,
+    });
+  }
+  function setDefault(target: PublicProvider) {
+    return run(async () => {
+      const next = await api.activate(id, target.id);
+      if (!pick && provider && modelId && !archived)
+        choose({ providerId: provider.id, modelId, effort, useModelDefault });
+      receive(next);
+      report(`新对话默认使用 ${target.name} · ${target.modelId}`);
     });
   }
   return (
     <>
-      {!archived && <ModelPopover providers={state?.providers ?? []} provider={provider} modelId={modelId} effort={effort}
+      {!archived && <ModelPopover providers={state?.providers ?? []} provider={provider} modelId={modelId} effort={effort} useModelDefault={useModelDefault}
         choose={choose} manage={() => showSettings()} discover={providerId => api.fetchModels(id, providerId)}/>}
       {createPortal(
-        <dialog ref={dialog} className={"model-settings"+(tab==="models"&&step!=="list"?" provider-page":"")} aria-label="设置"
-          onCancel={e=>{e.preventDefault();if(discard){setDiscard(null);return}if(confirmDelete){setConfirmDelete(undefined);return}leave(()=>dialog.current?.close())}}>
+        <dialog ref={dialog} className={"model-settings"+(tab==="models"&&step!=="list"?" provider-page":"")} aria-label="设置" onClose={() => setSettingsOpen(false)}
+          onPointerDown={e => {
+            for (const menu of e.currentTarget.querySelectorAll<HTMLDetailsElement>(".provider-actions[open]")) {
+              if (e.target instanceof Node && !menu.contains(e.target)) menu.open = false;
+            }
+          }}
+          onCancel={e=>{
+            e.preventDefault();
+            if(discard){setDiscard(null);return}
+            if(confirmDelete){setConfirmDelete(undefined);return}
+            const menu = e.currentTarget.querySelector<HTMLDetailsElement>(".provider-actions[open]");
+            if (menu) { menu.open = false; menu.querySelector("summary")?.focus(); return; }
+            leave(()=>dialog.current?.close());
+          }}>
           <header>
             {tab==="models" && step!=="list" && <button type="button" aria-label={step==="form"&&!draft?.id?"返回选择预设":"返回供应商列表"} onClick={()=>leave(()=>{const next=step==="form"&&!draft?.id?"pick":"list";form();setStep(next)})}><Icon name="back"/></button>}
             <h2>{tab==="models"&&step!=="list"?(draft?.id?"编辑供应商":"添加新供应商"):"设置"}</h2>
             <button className="settings-close" aria-label="关闭模型设置" onClick={()=>leave(()=>dialog.current?.close())}>×</button>
           </header>
-          {!(tab==="models" && step!=="list") && <div className="settings-sections" aria-label="设置分类">
-            {(Object.keys(tabLabels) as SettingsTab[]).map(key=> <button key={key} aria-pressed={tab===key} onClick={()=>{form();setStep("list");setTab(key)}}>{tabLabels[key]}</button>)}
-          </div>}
+          <nav className="settings-sections" aria-label="设置分类">
+            {(Object.keys(tabLabels) as SettingsTab[]).map(key=> <button key={key} aria-pressed={tab===key} onClick={()=>leave(()=>{form();setStep("list");setTab(key)})}>{tabLabels[key]}</button>)}
+          </nav>
           {tab !== "models" ? (
-            <ResourceSettings
+            settingsOpen && <ResourceSettings
               key={tab + id}
               tab={tab}
               id={id}
               {...prefs}
-              browse={() => {
-                dialog.current?.close();
-                prefs.browse();
-              }}
             />
           ) : (
-            <fieldset disabled={busy} className="provider-body">
+            <fieldset disabled={busy} className="provider-pane">
+              <div className="provider-body" key={step}>
               {step==="pick" ? <><div className="wizard-heading"><small>步骤 1 / 2</small><h3>选择供应商预设</h3></div><PresetPicker choose={selectTemplate}/></> : !draft ? (
                 <>
-                  <div className="provider-list-heading"><div><h3>模型供应商</h3><small>管理连接和默认模型</small></div><button className="cc-primary" onClick={()=>{form();setStep("pick")}}>添加提供商</button></div>
-                  {!state?.providers.length && <p className="empty-providers">还没有连接。添加供应商，或从本地配置导入。</p>}
-                  {state?.providers.map((p) => (
-                    <section className="provider-card" key={p.id}><PresetMark id={p.preset}/>
-                      <strong>
-                        {p.name}
-                      </strong>{" "}
-                      <small>{labels[p.protocol]}{p.id===active?.id ? " · 默认连接" : ""}</small>
-                      <p>
-                        {new URL(p.baseUrl).host} · {p.modelId}
-                      </p>
-                      <small>
-                        {p.envFile
-                          ? ".env 凭据"
-                          : p.hasApiKey
-                            ? "已保存密钥"
-                            : "未配置密钥"}
-                      </small>
-                      {p.notes && <p className="provider-note">{p.notes}</p>}<div>
-                        <button
-                          disabled={p.id === active?.id}
-                          onClick={() =>
-                            run(async () =>
-                              receive(await api.activate(id, p.id)),
-                            )
-                          }
-                        >
-                          启用
-                        </button>
-                        <button onClick={() => test(p.id)}>测试</button>
-                        <button onClick={() => open(p)}>编辑</button>
-                        <button
-                          onClick={()=>setConfirmDelete(p)}
-                        >
-                          删除
-                        </button>
-                      </div>
-                    </section>
-                  ))}
+                  <div className="settings-page-title">
+                    <div><h3>模型供应商</h3><p>{provider && modelId ? `此对话使用 ${provider.name} · ${modelId}` : "为当前对话选择模型，或设置新对话的默认连接。"}</p></div>
+                    <button className="settings-primary" onClick={()=>{form();setStep("pick")}}>添加提供商</button>
+                  </div>
+                  <div className="provider-tools">
+                    <label className="settings-search">
+                      <Icon name="search" size={15} />
+                      <input aria-label="搜索模型供应商" placeholder="按名称、模型或地址搜索" value={providerQuery} onChange={event => setProviderQuery(event.target.value)} />
+                    </label>
+                    <button onClick={() => importEnv("modelFile")}>导入 .env</button>
+                    <button onClick={() => importEnv("modelWW")}>导入 ww</button>
+                  </div>
+                  {state?.providers.length === 0 && <p className="empty-providers">添加供应商，或从本地配置导入。</p>}
+                  {!!state?.providers.length && !listedProviders?.length && <p className="empty-providers">没有匹配的供应商。</p>}
+                  {listedProviders?.map(p => {
+                    const current = p.id === provider?.id;
+                    const isDefault = p.id === active?.id;
+                    const selectedDefaultModel = current && modelId === p.modelId;
+                    return (
+                      <section className="provider-card" data-current={current} key={p.id}>
+                        <PresetMark id={p.preset}/>
+                        <div className="provider-card-info">
+                          <div className="settings-card-title">
+                            <strong>{p.name}</strong>
+                            {current && <span>此对话</span>}
+                            {isDefault && <span>新对话默认</span>}
+                          </div>
+                          <small>{labels[p.protocol]} · {p.envFile ? ".env 凭据" : p.hasApiKey ? "已保存密钥" : "未配置密钥"}</small>
+                          <p>{new URL(p.baseUrl).host} · {p.modelId}</p>
+                          {p.notes && <p className="provider-note">{p.notes}</p>}
+                          {providerTests[p.id] && (
+                            <small role="status" className={providerTests[p.id].ok ? "provider-test-ok" : "settings-error"}>
+                              {providerTests[p.id].ok ? "连接可用" : "测试失败"} · {providerTests[p.id].text}
+                            </small>
+                          )}
+                        </div>
+                        <div className="provider-card-actions">
+                          {!archived && (
+                            <button className={selectedDefaultModel ? undefined : "settings-primary"} disabled={selectedDefaultModel}
+                              onClick={() => { choose({ providerId: p.id, modelId: p.modelId, effort: "auto", useModelDefault: true }); report(`此对话已切换到 ${p.name} · ${p.modelId}`); }}>
+                              {selectedDefaultModel ? "使用中" : current ? "使用此供应商默认模型" : "用于此对话"}
+                            </button>
+                          )}
+                          <details className="provider-actions">
+                            <summary aria-label={p.name + " 更多操作"} title="更多操作"><Icon name="more" size={16}/></summary>
+                            <div onClick={event => { event.currentTarget.closest("details")!.open = false; }}>
+                              <button disabled={isDefault} onClick={() => void setDefault(p)}>设为新对话默认</button>
+                              <button onClick={() => void test(p.id)}>测试连接</button>
+                              <button onClick={() => open(p)}>编辑供应商</button>
+                              <button className="settings-danger" onClick={() => setConfirmDelete(p)}>删除供应商</button>
+                            </div>
+                          </details>
+                        </div>
+                      </section>
+                    );
+                  })}
                 </>
               ) : (
                 <>
@@ -250,6 +298,7 @@ export function ModelSettings({
                     />
                   </label>
                   <label>备注<input maxLength={240} placeholder="例如：工作账号" value={draft.notes??""} onChange={e=>patch({notes:e.target.value})}/></label></div>
+                  <div className="provider-fields connection-address">
                   <label>
                     协议
                     <select
@@ -272,6 +321,7 @@ export function ModelSettings({
                       onChange={(e) => patch({ baseUrl: e.target.value })}
                     />
                   </label>
+                  </div>
                   <div className="inline-control"><label>
                     API Key
                     <input
@@ -323,7 +373,7 @@ export function ModelSettings({
                             <button
                               key={m}
                               onClick={() => {
-                                patch({ modelId: m, models });
+                                patch({ modelId: m, models: [...new Set([...(draft.models ?? []), ...models])] });
                                 setModels([]);
                               }}
                             >
@@ -331,9 +381,15 @@ export function ModelSettings({
                             </button>
                           ))}
                       </div>
+                      <button type="button" onClick={() => {
+                        patch({ models: [...new Set([...(draft.models ?? []), ...models])] });
+                        setModels([]);
+                      }}>添加全部发现的模型</button>
                     </>
                   )}
-                  </fieldset><details className="provider-advanced"><summary>高级设置</summary><fieldset disabled={jsonText!==undefined} className="provider-fields">                  <label>
+                  </fieldset>
+                  {jsonText === undefined && <ProviderModelEditor draft={draft} change={patch} test={modelId => void test({ ...draft, modelId })} />}
+                  <details className="provider-advanced"><summary>高级设置</summary><fieldset disabled={jsonText!==undefined} className="provider-fields">                  <label>
                     上下文窗口（tokens）
                     <input
                       type="number"
@@ -380,27 +436,29 @@ export function ModelSettings({
                       <button onClick={()=>{editJSON(undefined);setJSONError("")}}>取消编辑 JSON</button></div>
                     </>}
                   </div></details>
-                  <div className="provider-footer"><button className="test-provider" disabled={jsonText!==undefined} onClick={()=>test(draft)}>测试连接</button>
-                    <button onClick={()=>{form();setStep("list")}}>取消</button>
-                    <button className="cc-primary" disabled={jsonText!==undefined || !draft.name?.trim() || !draft.modelId?.trim() || !draft.baseUrl?.trim()}
+                </>
+              )}
+              </div>
+              {step === "form" && draft && (
+                  <footer className="provider-footer"><button className="test-provider" disabled={jsonText!==undefined} onClick={()=>test(draft)}>测试连接</button>
+                    <button onClick={()=>leave(()=>{form();setStep("list")})}>取消</button>
+                    <button className="settings-primary" disabled={jsonText!==undefined || !draft.name?.trim() || !draft.modelId?.trim() || !draft.baseUrl?.trim()}
                       onClick={() =>
                         run(async () => {
                           receive(await api.save(id, draft));setStep("list");
+                          const savedId = draft.id;
+                          if (savedId) setProviderTests(tests => {
+                            const { [savedId]: _, ...rest } = tests;
+                            return rest;
+                          });
                           form();
                         })
                       }
                     >
                       {draft.id?"保存修改":"添加供应商"}
                     </button>
-                  </div>
-                </>
+                  </footer>
               )}
-              {step==="list" && <div className="provider-import">
-                <button onClick={() => importEnv("modelFile")}>
-                  导入 .env
-                </button>
-                <button onClick={() => importEnv("modelWW")}>导入 ww</button>
-              </div>}
             </fieldset>
           )}
           <output role="status">{message}</output>

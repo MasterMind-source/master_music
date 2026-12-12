@@ -1,6 +1,6 @@
 import { checkedSkills, type TurnPreferences } from "./composer-options";
 import type { PreviewAudio } from "./preview-file";
-import type { ChatReply, Desktop } from "./desktop-types";
+import type { ChatReply, Desktop, SoundImportResult } from "./desktop-types";
 import type { EditorSelection, ChatProgress, LockScopeInput } from "./sync-types";
 import { projectFolders } from "./project-folders";
 import { modelConnection } from "./model-connection";
@@ -17,7 +17,7 @@ import {
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { PreviewMedia } from "./media";
-import { app, dialog, ipcMain, protocol, type BrowserWindow } from "electron";
+import { app, dialog, ipcMain, protocol, shell, type BrowserWindow } from "electron";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { resolveReplyStyle, type ReplyStyleId } from "./reply-styles";
@@ -50,7 +50,10 @@ type Task = {
   ): Promise<{ bytes: PreviewAudio; revision: number }>;
   presets(): Promise<unknown>;
   sounds(): ReturnType<Desktop["sounds"]>;
+  soundPreviewPresets(soundId: string): ReturnType<Desktop["soundPreviewPresets"]>;
+  soundPreview(soundId: string, presetId: string): Promise<Uint8Array>;
   importSound(path: string): Promise<string>;
+  installSound(id: string): Promise<string>;
   removeSound(id: string): Promise<void>;
   command(text: string, config?: ChatConfig): Promise<string>;
   chat(
@@ -515,9 +518,30 @@ export function installProjects(
       return task.edit(args[0], String(args[1]), args[2], Number(args[3]));
     if (op === "bindDefaults") return task.bindDefaults();
     if (op === "sounds") return task.sounds();
+    if (op === "soundPreviewPresets" && typeof args[0] === "string")
+      return task.soundPreviewPresets(args[0]);
+    if (op === "soundPreview" && typeof args[0] === "string" && typeof args[1] === "string")
+      return task.soundPreview(args[0], args[1]);
+    if (op === "installSound" && typeof args[0] === "string") return task.installSound(args[0]);
     if (op === "importSound") {
       const result = await dialog.showOpenDialog(window()!, {title:"导入 SoundFont 音源", properties:["openFile"], filters:[{ name:"SoundFont", extensions:["sf2"] }]});
       return result.canceled ? null : task.importSound(result.filePaths[0]);
+    }
+    if (op === "importSounds") {
+      const pick = await dialog.showOpenDialog(window()!, {
+        title: "添加 SoundFont 音源",
+        properties: ["openFile", "multiSelections"],
+        filters: [{ name: "SoundFont", extensions: ["sf2"] }],
+      });
+      if (pick.canceled) return null;
+      const result: SoundImportResult = { added: [], failed: [] };
+      for (const file of pick.filePaths) {
+        try { result.added.push(await task.importSound(file)); }
+        catch (error) {
+          result.failed.push({ name: path.basename(file), message: error instanceof Error ? error.message : String(error) });
+        }
+      }
+      return result;
     }
     if (op === "removeSound" && typeof args[0] === "string") return task.removeSound(args[0]);
     if (op === "presets") return task.presets();
@@ -566,7 +590,7 @@ export function installProjects(
       return task.render(args[0] as number, args[1] as number);
     const validPreset = (p: unknown) =>
       typeof p === "string" &&
-      /^(?:desktop\.[0-9a-f-]{36}::)?(?:gm\.[a-z0-9_]{1,64}|sf2\.b[0-9]{1,5}\.p[0-9]{1,3})$/u.test(p);
+      /^(?:(?:desktop\.[0-9a-f-]{36}|library\.[a-z0-9-]{1,64})::)?(?:gm\.[a-z0-9_]{1,64}|sf2\.b[0-9]{1,5}\.p[0-9]{1,3})$/u.test(p);
     if (op === "preview" && validPreset(args[0]))
       return task.preview(String(args[0]));
     if (
@@ -724,6 +748,14 @@ export function installProjects(
       const taskId = randomUUID(); await folders.attach(args[0],taskId); return taskId;
     }
     if (providerOps.has(op)) return providerOperation(op, args);
+    if (op === "soundLibraryCatalog" || op === "openSoundSource") {
+      const { soundLibraryCatalog } = await runtimeSession();
+      const catalog = soundLibraryCatalog() as Awaited<ReturnType<Desktop["soundLibraryCatalog"]>>;
+      if (op === "soundLibraryCatalog") return catalog;
+      const sound = catalog.find(sound => sound.id === args[0]);
+      if (!sound) throw Error("音源不在精选索引中");
+      return shell.openExternal(sound.source);
+    }
     if (op === "cancelPreview") return sessions.get(id)?.task.cancelPreview();
     if (op === "steerChat") {
       const entry = sessions.get(id);
@@ -765,6 +797,9 @@ export function installProjects(
         return;
       }
       const value = await run(id, op, args, turn);
+      if (op === "installSound" || op === "removeSound" ||
+          (op === "importSound" && value) || (op === "importSounds" && (value as SoundImportResult | null)?.added.length))
+        emit("sounds-changed", id, undefined);
       if (
         [
           "command",

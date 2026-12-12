@@ -39,26 +39,38 @@
 
 ## 快速开始
 
+### 用安装包打开桌面
+
+已有安装包时，按系统安装后从应用菜单启动 Master Music。日常使用无需 Node.js 或 Rust。
+
+| 系统 | 安装方式 |
+| :--- | :--- |
+| Windows 10 / 11 x64 | 运行 `Setup.exe`，然后从开始菜单打开。 |
+| macOS | 解压 ZIP，将 `Master Music.app` 拖到「应用程序」。 |
+| Debian / Ubuntu | 在安装包目录运行 `sudo apt install ./包名.deb`。 |
+| Fedora | 在安装包目录运行 `sudo dnf install ./包名.rpm`。 |
+
+在当前系统构建安装包用 `npm run package`，产物位于 `music_desktop/out/make/`。各平台的打包依赖见[桌面使用指南](music_desktop/README.md#测试与打包)。
+
 ### Windows 10 / 11（x64）
 
-在仓库根目录打开 PowerShell，运行以下命令自动安装 Node.js、Rust 和 FFmpeg，下载并校验音色，构建后启动桌面：
+从源码启动时，在仓库根目录打开 PowerShell，运行以下命令。脚本会补齐 Node.js、Rust 和 FFmpeg，并校验默认音色。
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/setup.ps1 -Start
 ```
 
-> 首次安装 Node.js 的 MSI 可能需要管理员权限。无 Visual Studio 时自动使用 Rust GNU 工具链。生成安装包用 `-Package`，生成并静默安装用 `-Package -InstallApp`（产物位于 `music_desktop/out/make/`）。
+首次安装 Node.js 的 MSI 可能需要管理员权限。已有工具链后可用 `npm start` 日常启动。要构建、安装并打开 Windows 安装版，可用 `-Package -InstallApp -Start`。
 
 ### macOS / Linux
 
-准备 Rust stable、Node.js 24+、FFmpeg（Debian / Ubuntu 另需 `build-essential`，Fedora 需 `gcc`，macOS 需 Xcode Command Line Tools），然后在仓库根目录运行：
+准备 Rust stable 和 Node.js 24+。Debian / Ubuntu 安装 `build-essential`，Fedora 安装 `gcc`，macOS 安装 Xcode Command Line Tools。参考音频分析需要 FFmpeg。在仓库根目录执行一条命令即可准备并启动桌面。
 
 ```sh
-npm run setup
 npm start
 ```
 
-> 缺少音色时会自动下载并校验 `FluidR3_GM.sf2`，也可用 `HME_FLUIDR3_GM_SF2` 指定本地路径。启动后在「编曲台」添加音轨、拖出片段，双击即可进入钢琴卷帘写音。
+首次启动会安装项目依赖、构建引擎，并在缺少音色时下载并校验 `FluidR3_GM.sf2`。后续启动会复用符合锁文件的依赖和 Cargo 构建缓存。已有音色可通过 `HME_FLUIDR3_GM_SF2` 指定。使用 `npm start -- --no-download` 可跳过默认音色下载。
 
 ## 核心功能
 
@@ -73,11 +85,11 @@ npm start
 
 | 命令 | 用途 |
 | :--- | :--- |
-| `npm run setup` | 安装项目依赖并构建引擎与桌面资源 |
-| `npm run desktop` / `npm start` | 启动桌面工作台，缺少运行资源时自动准备 |
+| `npm run setup` | 提前准备整个工作区。加 `-- --desktop-only` 仅准备桌面 |
+| `npm run desktop` / `npm start` | 自动准备并启动桌面工作台 |
 | `npm run package` | 构建当前平台桌面安装包 |
 | `npm run doctor` | 检查工具链、音色、解码器和构建状态 |
-| `npm run build` / `npm run typecheck` | 构建引擎与集成层 / 检查 TypeScript 类型 |
+| `npm run build` / `npm run typecheck` | 构建引擎与集成层 / 检查各模块的 TypeScript 类型 |
 | `make tui` | 启动终端工作台（可先运行 `npm run setup -- --skip-desktop`） |
 
 ## 项目结构

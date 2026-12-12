@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from "react";
-import type { Desktop } from "./desktop-types";
+import { useRef, useState } from "react";
+import { SoundLibrarySettings } from "./sound-library-settings";
 import { checkedSkills, type Skill } from "./composer-options";
 import {
   REPLY_STYLES,
@@ -21,7 +21,6 @@ export type PreferencesProps = {
   saveSkills: (skills: Skill[]) => void;
   style: ReplyStyleId;
   setStyle: (style: ReplyStyleId) => void;
-  browse: () => void;
 };
 
 export function ResourceSettings({
@@ -32,42 +31,11 @@ export function ResourceSettings({
   ptc, setPtc,
   style,
   setStyle,
-  browse,
 }: PreferencesProps & { tab: SettingsTab; id: string }) {
-  const [sounds, setSounds] =
-    useState<Awaited<ReturnType<Desktop["sounds"]>>>();
-  const [query, search] = useState(""),
-    [busy, lock] = useState(false),
-    [error, report] = useState("");
-  const [draft, edit] = useState<Skill>(),
-    file = useRef<HTMLInputElement>(null);
-  useEffect(() => {
-    let live = true;
-    if (tab === "sounds")
-      window.desktop
-        .sounds(id)
-        .then((s) => {
-          if (live) setSounds(s);
-        })
-        .catch((e) => {
-          if (live) report(String(e));
-        });
-    return () => {
-      live = false;
-    };
-  }, [tab, id]);
-  async function soundAction(fn: () => Promise<unknown>) {
-    lock(true);
-    report("");
-    try {
-      await fn();
-      setSounds(await window.desktop.sounds(id));
-    } catch (e) {
-      report(String(e));
-    } finally {
-      lock(false);
-    }
-  }
+  const [error, report] = useState("");
+  const [draft, edit] = useState<Skill>();
+  const file = useRef<HTMLInputElement>(null);
+  if (tab === "sounds") return <SoundLibrarySettings id={id} />;
   function save(next: Skill[]) {
     try {
       checkedSkills(next.filter((s) => s.enabled));
@@ -102,61 +70,6 @@ export function ResourceSettings({
           <h3>工具调用</h3>
           <label className="ptc-setting"><input type="checkbox" role="switch" checked={ptc} onChange={e=>setPtc(e.target.checked)}/> 程序化工具调用（PTC）</label>
           <p>允许助手用程序连续查询、筛选或编辑当前工程。沿用本轮编辑权限。设置对之后提交的消息生效，已提交或排队的消息保留原设置。</p>
-        </>
-      )}
-      {tab === "sounds" && (
-        <>
-          <h3>此创作的音源</h3>
-          <p>查看引擎可用的音源，或导入自己的 SoundFont。原文件会保留。</p>
-          <div className="settings-actions">
-            <button
-              disabled={busy}
-              onClick={() => soundAction(() => window.desktop.importSound(id))}
-            >
-              导入 SF2…
-            </button>
-            <button onClick={browse}>浏览与试听音色</button>
-          </div>
-          <input
-            aria-label="筛选音源"
-            placeholder="搜索名称或格式"
-            value={query}
-            onChange={(e) => search(e.target.value)}
-          />
-          {!sounds ? (
-            <p>正在读取音源…</p>
-          ) : (
-            sounds
-              .filter((r) =>
-                (r.name + " " + r.format)
-                  .toLowerCase()
-                  .includes(query.toLowerCase()),
-              )
-              .map((r) => (
-                <div key={r.id} className="resource-row">
-                  <span>
-                    <strong>{r.name}</strong>
-                    <small>
-                      {r.format.toUpperCase()} · {r.count} 个预设 ·{" "}
-                      {r.availability === "available" ? "可用" : r.availability}
-                    </small>
-                  </span>
-                  {r.removable && (
-                    <button
-                      disabled={busy}
-                      onClick={() => {
-                        if (window.confirm("从此创作移除「" + r.name + "」？"))
-                          void soundAction(() =>
-                            window.desktop.removeSound(id, r.id),
-                          );
-                      }}
-                    >
-                      移除
-                    </button>
-                  )}
-                </div>
-              ))
-          )}
         </>
       )}
       {tab === "skills" && (

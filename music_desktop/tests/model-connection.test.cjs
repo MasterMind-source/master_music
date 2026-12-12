@@ -278,6 +278,30 @@ test("provider context window and output overrides persist, validate and clear i
   assert.equal((await models.current()).config.contextWindow, undefined);
 });
 
+test("model catalog parameters override provider defaults only for the selected model", async (t) => {
+  const { models, load } = await fixture(t);
+  await models.saveProvider({
+    id: "catalog", name: "Catalog", modelId: "studio-local", baseUrl: "https://example.invalid/v1",
+    contextWindow: 64000, maxTokens: 8000,
+    modelOptions: [{ id: "gpt-6.2-sol", label: "细节编曲", contextWindow: 32000,
+      maxTokens: 3000, defaultEffort: "high", temperature: 0.3 }],
+  });
+  const reopened = load();
+  assert.equal((await reopened.current()).config.contextWindow, 64000);
+  assert.equal((await reopened.current()).config.temperature, undefined);
+  const pick = { providerId: "catalog", modelId: "gpt-6.2-sol", effort: "auto", useModelDefault: true };
+  const selected = (await reopened.current(pick)).config;
+  assert.deepEqual([selected.contextWindow, selected.maxTokens, selected.effort, selected.temperature],
+    [32000, 3000, "high", 0.3]);
+  assert.equal((await reopened.current({ ...pick, useModelDefault: false, effort: "low" })).config.effort, "low");
+  assert.equal((await reopened.current({ ...pick, useModelDefault: false })).config.effort, undefined);
+  assert.ok((await reopened.listState()).providers[0].models.includes(pick.modelId));
+  await assert.rejects(models.saveProvider({ id: "catalog", modelOptions: [{ id: "studio-local", temperature: 2.1 }] }), /温度/);
+  await assert.rejects(models.saveProvider({ id: "catalog", modelOptions: [{ id: "studio-local", contextWindow: 4000 }] }), /最大输出/);
+  await models.saveProvider({ id: "catalog", modelOptions: [] });
+  assert.equal((await reopened.current(pick)).config.temperature, undefined);
+});
+
 test("composer effort options agree with the installed adapter catalog and preserve an unknown gateway's default", async () => {
   const {availableEfforts} = require("../dist/composer-options.js");
   const {getSupportedThinkingLevels}=await import("@earendil-works/pi-ai/models");

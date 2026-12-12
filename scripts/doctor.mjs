@@ -7,6 +7,7 @@ import {
   modules,
   npmVersion,
   root,
+  runtime,
   version,
 } from "./environment.mjs";
 import { findSoundFont } from "./soundfont.mjs";
@@ -20,9 +21,9 @@ if (option === "--help") {
   console.log("用法：node scripts/doctor.mjs [--tui]");
   process.exit(0);
 }
-function check(label, found, required = true) {
+function check(label, found, required = true, hint = "") {
   console.log(
-    `${found ? "OK" : required ? "MISSING" : "OPTIONAL"}       ${label}`,
+    `${found ? "OK" : required ? "MISSING" : "OPTIONAL"}       ${label}${!found && hint ? " · " + hint : ""}`,
   );
   if (required && !found) process.exitCode = 1;
 }
@@ -34,20 +35,25 @@ check(
   Number(process.versions.node.split(".")[0]) >= 24,
 );
 check("npm", npmVersion());
+const tui = option === "--tui";
 const font = findSoundFont();
-check(font || "FluidR3 GM SoundFont", font);
+check(font || "FluidR3 GM SoundFont", font, !tui, "运行 npm start，或设置 HME_FLUIDR3_GM_SF2。");
 for (const name of ["ffmpeg", "ffprobe"]) {
   const decoder = findTool(name);
-  check(decoder || name, decoder);
+  check(decoder || name, decoder, false, "安装 FFmpeg 以启用参考音频分析。");
 }
 for (const module of modules)
   check(
     `${module}/node_modules`,
     existsSync(path.join(root, module, "node_modules")),
+    !tui || module !== "music_desktop",
+    "运行 npm run setup。",
   );
-check(engine, isExecutable(engine));
+check(engine, isExecutable(engine), true, "运行 npm run setup。");
+check(
+  "桌面运行资源", existsSync(path.join(runtime, "runtime-manifest.json")), !tui, "运行 npm start。",
+);
 
-const tui = option === "--tui";
 check(
   "隔离 Pi",
   existsSync(

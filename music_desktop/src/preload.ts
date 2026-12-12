@@ -7,7 +7,20 @@ contextBridge.exposeInMainWorld("desktop", {
   pickProjectFolder: (id:string) => ipcRenderer.invoke("desktop-project",id,"pickProjectFolder"),
   newFolderChat: (id:string, folder:string) => ipcRenderer.invoke("desktop-project",id,"newFolderChat",folder),
   sounds: (id:string) => ipcRenderer.invoke("desktop-project", id, "sounds"),
+  soundPreviewPresets: (id: string, soundId: string) =>
+    ipcRenderer.invoke("desktop-project", id, "soundPreviewPresets", soundId),
+  soundPreview: (id: string, soundId: string, presetId: string) =>
+    ipcRenderer.invoke("desktop-project", id, "soundPreview", soundId, presetId),
+  soundLibraryCatalog: (id: string) => ipcRenderer.invoke("desktop-project", id, "soundLibraryCatalog"),
+  installSound: (id: string, sound: string) => ipcRenderer.invoke("desktop-project", id, "installSound", sound),
+  openSoundSource: (id: string, sound: string) => ipcRenderer.invoke("desktop-project", id, "openSoundSource", sound),
+  onSoundsChanged: (listener: (id: string) => void) => {
+    const relay = (_event: Electron.IpcRendererEvent, id: string) => listener(id);
+    ipcRenderer.on("sounds-changed", relay);
+    return () => ipcRenderer.removeListener("sounds-changed", relay);
+  },
   importSound: (id:string) => ipcRenderer.invoke("desktop-project", id, "importSound"),
+  importSounds: (id: string) => ipcRenderer.invoke("desktop-project", id, "importSounds"),
   removeSound: (id:string, sound:string) => ipcRenderer.invoke("desktop-project", id, "removeSound", sound),
   providers: {
     list: (id: string) =>

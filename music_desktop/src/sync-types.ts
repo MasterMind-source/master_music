@@ -17,6 +17,8 @@ export type ChatToolEvent = {
   startedAt: number;
   durationMs?: number;
   errorCode?: string;
+  appliedRevision?: number;
+  needsReview?: boolean;
   turnId?: string;
 };
 export type TurnActivity = { startedAt: number; durationMs?: number; stage: string; tools: ChatToolEvent[]; corrections: string[] };

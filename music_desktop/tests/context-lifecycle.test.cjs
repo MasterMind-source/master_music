@@ -1035,7 +1035,10 @@ test("an uncertain write blocks context-overflow retry and is committed with a r
   assert.equal(writes, 1);
   assert.equal(model.requests.length, 2);
   assert.equal(events.at(-1).failure.resume, true);
-  assert.equal((await load(root)).lastTurnOutcome.status, "failed");
+  const { lastTurnOutcome } = await load(root);
+  assert.equal(lastTurnOutcome.status, "failed");
+  assert.equal(lastTurnOutcome.activity.tools[0].needsReview, true);
+  assert.equal(lastTurnOutcome.activity.tools[0].appliedRevision, undefined);
 });
 
 test("cold startup reattaches recovery memory before writes and sends full locked-scope diagnostics", async (t) => {
