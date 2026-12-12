@@ -9,7 +9,7 @@ import { isWorkspaceRelativePath, resolveSafeWorkspaceWav, type LocalAudioPlayer
 import { listWorkbenchTasks, type WorkbenchState, type WorkbenchStatePatch, type WorkbenchStateStore } from "../../runtime-core/src/workbench-state.ts";
 import { redactSecretsAndHostPaths } from "../../runtime-core/src/security.ts";
 import { buildTrackRoleMap, discoverHqPacks, referencePackCandidates, type WorkbenchTrack } from "./hq-packs.ts";
-import type { AudioReadingStore, AudioSourceLocator, AudioReadingOverrides } from "../../runtime-core/src/audio-reading-store.ts";
+import type { AudioReadingEntry, AudioReadingStore, AudioSourceLocator, AudioReadingOverrides } from "../../runtime-core/src/audio-reading-store.ts";
 import { redactAudioReading, toAuthorizedAudioRef } from "../../runtime-core/src/audio-reference.ts";
 import { describeReadingOverrides, parseReadingOverrides, renderAudioReadingCard } from "./audio-reading-card.ts";
 import { compactToolPayload, normalizeBatchSteps } from "./context-optimizer.ts";
@@ -150,6 +150,10 @@ export class WorkbenchCommands {
       if (result.status === "succeeded" && !body.error_code && body.report_kind === "audio_reading") {
         await this.options.audioReadings?.saveReport(body, compactToolPayload("music_analyze", body), {
           source_locator: this.sourceLocator(args),
+          requested_range_seconds: {
+            start: typeof args.start_seconds === "number" ? args.start_seconds : undefined,
+            end: typeof args.end_seconds === "number" ? args.end_seconds : undefined,
+          },
           hints: { ...(typeof args.bpm_hint === "number" ? { bpm_hint: args.bpm_hint } : {}),
             ...(args.meter_hint ? { meter_hint: args.meter_hint as AudioReadingOverrides["meter"] } : {}) },
         });
@@ -453,7 +457,9 @@ export class WorkbenchCommands {
     return undefined;
   }
 
-  private async audioSource(selector: string): Promise<{ input: Record<string, unknown>; overrides: AudioReadingOverrides }> {
+  private async audioSource(selector: string): Promise<{
+    input: Record<string, unknown>; overrides: AudioReadingOverrides; analyzedRange?: AudioReadingEntry["analyzed_range_seconds"];
+  }> {
     if (selector !== "last" && !/^[a-f0-9]+(?::.*)?$/iu.test(selector)) {
       if (!this.options.workspace) throw new Error("请以 --mode mcp 启动以使用音频工具");
       return { input: { reference_path: toAuthorizedAudioRef(selector, this.options.allowedAudioDirs ?? [], this.options.workspace) }, overrides: {} };
@@ -479,15 +485,20 @@ export class WorkbenchCommands {
       ...(typeof key === "string" && /^[A-G][#b]?(?: major| minor)?$/u.test(key) ? { key_string: key } : {}),
       ...(meter && ["3/4", "4/4", "6/8"].includes(meter.numerator + "/" + meter.denominator)
         ? { meter: { numerator: meter.numerator, denominator: meter.denominator } } : {}),
+      ...(typeof raw?.downbeat_seconds === "number" && Number.isFinite(raw.downbeat_seconds) && raw.downbeat_seconds >= 0
+        ? { downbeat_seconds: raw.downbeat_seconds } : {}),
     };
-    const range = entry.analyzed_range_seconds ?? entry.report.analyzed_range_seconds as { start: number; end: number } | undefined;
+    const analyzedRange = entry.analyzed_range_seconds ?? entry.report.analyzed_range_seconds as AudioReadingEntry["analyzed_range_seconds"];
+    // A compressed decode can end before the requested timestamp. Replay the original seek and duration.
+    const range = entry.requested_range_seconds ?? analyzedRange;
     return { input: { ...source, expected_sha256: entry.sha256,
-      ...(range ? { start_seconds: range.start, end_seconds: range.end } : {}),
+      ...(range?.start !== undefined ? { start_seconds: range.start } : {}),
+      ...(range?.end !== undefined ? { end_seconds: range.end } : {}),
       ...(entry.hints?.bpm_hint !== undefined ? { bpm_hint: entry.hints.bpm_hint } : {}),
       ...(entry.hints?.meter_hint ? { meter_hint: entry.hints.meter_hint } : {}),
       ...(filtered.bpm !== undefined ? { bpm_hint: filtered.bpm } : {}),
       ...(filtered.meter ? { meter_hint: filtered.meter } : {}),
-    }, overrides: filtered };
+    }, overrides: filtered, analyzedRange };
   }
 
   private async learnOrTranscribe(command: "learn-audio" | "transcribe", args: string, notify: WorkbenchNotify): Promise<void> {
@@ -565,6 +576,29 @@ export class WorkbenchCommands {
     return body;
   }
 
+  async previewReference(selector: string, provider = "auto", name?: string) {
+    const { input: source, overrides, analyzedRange } = await this.audioSource(selector);
+    this.referenceSuggestions = [];
+    await this.update({ reference_preview_id: undefined, reference_bundle_id: undefined, reference_pack_id: undefined });
+    const body = await this.referenceCall({ action: "learn_reference_bundle", ...source,
+      ...(Object.keys(overrides).length ? { overrides } : {}), provider, ...(name ? { name } : {}) });
+    if (typeof body.preview_id !== "string" || !body.bundle?.manifest) throw new Error("参考预览结果无效");
+    const decodedRange = body.bundle.manifest.analyzed_range_seconds;
+    if (analyzedRange && (decodedRange?.start !== analyzedRange.start || decodedRange?.end !== analyzedRange.end))
+      throw new Error("参考曲分析范围已变化，请重新读取音频片段后再提取。");
+    await this.update({ reference_preview_id: body.preview_id });
+    return body;
+  }
+
+  async saveReferencePreview(preview_id: string, allowLowConfidence: boolean) {
+    if (this.state.reference_preview_id !== preview_id) throw new Error("参考预览已变更，请重新提取并核对");
+    const body = await this.referenceCall({ action: "save_reference_bundle", preview_id,
+      ...(allowLowConfidence ? { allow_low_confidence_save: true } : {}) });
+    const bundleId = body.bundle.manifest.bundle_id as string;
+    await this.update({ reference_bundle_id: bundleId, reference_preview_id: undefined });
+    return bundleId;
+  }
+
   private async referenceMatches(notify: WorkbenchNotify): Promise<void> {
     const preview_id = this.state.reference_preview_id;
     const bundle_id = this.state.reference_bundle_id;
@@ -594,10 +628,8 @@ export class WorkbenchCommands {
     if (input === "matches") { await this.referenceMatches(notify); return; }
     if (/^save(?: allow-low-confidence)?$/u.test(input)) {
       if (!this.state.reference_preview_id) throw new Error("请先 /imitate last 预览并确认 DNA");
-      const body = await this.referenceCall({ action: "save_reference_bundle", preview_id: this.state.reference_preview_id,
-        ...(input.endsWith(" allow-low-confidence") ? { allow_low_confidence_save: true } : {}) });
-      await this.update({ reference_bundle_id: body.bundle.manifest.bundle_id, reference_preview_id: undefined });
-      notify("参考资产已原子保存 " + body.bundle.manifest.bundle_id + "，可 /imitate matches 查看配对");
+      const bundleId = await this.saveReferencePreview(this.state.reference_preview_id, input.endsWith(" allow-low-confidence"));
+      notify("参考资产已原子保存 " + bundleId + "，可 /imitate matches 查看配对");
       return;
     }
     const use = /^use ([a-zA-Z0-9][a-zA-Z0-9_.-]{0,127})$/u.exec(input);
@@ -649,18 +681,47 @@ export class WorkbenchCommands {
     }
     const match = /^(?:"([^"\r\n]+)"|'([^'\r\n]+)'|(\S+))(?:\s+provider=(auto|deterministic_draft|basic_pitch_onnx|demucs_basic_pitch))?$/u.exec(input);
     if (!match || ["save", "use", "generate"].includes(match[3])) throw new Error(WORKBENCH_COMMANDS.imitate);
-    const { input: source, overrides } = await this.audioSource(match[1] ?? match[2] ?? match[3]);
-    this.referenceSuggestions = [];
-    await this.update({ reference_preview_id: undefined, reference_bundle_id: undefined, reference_pack_id: undefined });
-    const body = await this.referenceCall({ action: "learn_reference_bundle", ...source, ...(Object.keys(overrides).length ? { overrides } : {}), provider: match[4] ?? "auto" });
-    if (typeof body.preview_id !== "string" || !body.bundle?.manifest) throw new Error("参考预览结果无效");
-    await this.update({ reference_preview_id: body.preview_id });
+    const body = await this.previewReference(match[1] ?? match[2] ?? match[3], match[4]);
     const skeleton = body.bundle.skeleton;
     notify("参考 DNA 预览 " + body.bundle.manifest.bundle_id + " · 置信度 " + body.bundle.confidence +
       "\n完整骨架：" + skeleton.sections.length + " 段 / " + skeleton.bars.length + " 小节 / " + skeleton.tracks.length + " 轨" +
       "\nProvider " + body.bundle.manifest.amt.provider + " · " + body.bundle.manifest.amt.transcription_tier +
       "\n" + (body.bundle.warnings ?? []).join(" · ") + "\n请确认 DNA 后 /imitate save；低置信度需显式 /imitate save allow-low-confidence。");
     await this.referenceMatches(notify);
+  }
+
+  async calibrateReading(selector: string, overrides: AudioReadingOverrides) {
+    const store = this.options.audioReadings;
+    if (!store) throw new Error("音频阅读存储不可用");
+    const entry = await store.saveOverrides(selector, overrides);
+    this.referenceSuggestions = [];
+    await this.update({ reference_preview_id: undefined, reference_bundle_id: undefined, reference_pack_id: undefined });
+    const range = entry.analyzed_range_seconds ?? entry.report.analyzed_range_seconds;
+    const raw = entry.user_overrides!;
+    const invalidated = await this.call("music_style", { action: "invalidate_reference_bundles", source_sha256: entry.sha256,
+      analyzed_range_seconds: range, overrides: {
+        ...(raw.bpm !== undefined ? { bpm: raw.bpm } : {}), ...(raw.key_string ? { key_string: raw.key_string } : {}),
+        ...(raw.meter ? { meter: raw.meter } : {}),
+        ...(raw.downbeat_seconds != null ? { downbeat_seconds: raw.downbeat_seconds } : {}),
+      } });
+    if (invalidated.status !== "succeeded") throw new Error("校准已保存，但参考资产失效同步失败，请重试：" + (invalidated.error_code ?? invalidated.summary));
+    return entry;
+  }
+
+  async readReference(ref: string, range?: { start: number; end: number }) {
+    if (!this.options.workspace) throw new Error("请以 --mode mcp 启动以阅读音频");
+    return this.readSource({ reference_path: toAuthorizedAudioRef(ref, this.options.allowedAudioDirs ?? [], this.options.workspace) }, range);
+  }
+
+  private async readSource(source: { artifact: string } | { reference_path: string }, range?: { start: number; end: number }) {
+    const result = await this.call("music_analyze", { mode: "audio_read", ...source,
+      ...(range ? { start_seconds: range.start, end_seconds: range.end } : {}),
+    });
+    if (result.status !== "succeeded") throw new Error(result.error_code ?? result.summary);
+    const report = redactAudioReading(result.result) as Record<string, unknown> | undefined;
+    if (report?.report_kind !== "audio_reading" || typeof report.reading_key !== "string") throw new Error("音频阅读结果无效");
+    const entry = await this.options.audioReadings?.find(report.reading_key);
+    return { report, entry };
   }
 
   private async read(args: string, notify: WorkbenchNotify): Promise<void> {
@@ -671,35 +732,25 @@ export class WorkbenchCommands {
     if (input === "list") {
       const entries = await store.list();
       notify(entries.map((entry) => {
+        const id = entries.some((other) => other !== entry && other.audio_id === entry.audio_id) ? entry.reading_key : entry.audio_id;
         const musical = entry.report.musical as { tempo?: { bpm?: number }; key?: { key_string?: string } };
         const range = entry.report.analyzed_range_seconds as { start: number; end: number };
         const calibration = entry.user_overrides ? "已校准 " + describeReadingOverrides(entry.user_overrides) : "未校准";
-        return [entry.audio_id, entry.source_ref, range && range.start + "–" + range.end + "s",
+        return [id, entry.source_ref, range && range.start + "–" + range.end + "s",
           musical?.tempo?.bpm && musical.tempo.bpm + " BPM", musical?.key?.key_string, calibration].filter(Boolean).join(" · ");
       }).join("\n") || "暂无音频阅读记录");
       return;
     }
     const fix = /^fix\s+(\S+)\s*(.*)$/u.exec(input);
-    if (input === "fix") throw new Error('用法 /read fix <audio_id|last> [bpm=120] [key="C major"] [meter=4/4]');
+    if (input === "fix") throw new Error('用法 /read fix <audio_id|reading_key|last> [bpm=120] [key="C major"] [meter=4/4]');
     if (fix) {
       const overrides = parseReadingOverrides(fix[2]);
-      const entry = await store.saveOverrides(fix[1], overrides);
-      this.referenceSuggestions = [];
-      await this.update({ reference_preview_id: undefined, reference_bundle_id: undefined, reference_pack_id: undefined });
-      const range = entry.analyzed_range_seconds ?? entry.report.analyzed_range_seconds;
-      const raw = entry.user_overrides!;
-      const invalidated = await this.call("music_style", { action: "invalidate_reference_bundles", source_sha256: entry.sha256,
-        analyzed_range_seconds: range, overrides: {
-          ...(raw.bpm !== undefined ? { bpm: raw.bpm } : {}), ...(raw.key_string ? { key_string: raw.key_string } : {}),
-          ...(raw.meter ? { meter: raw.meter } : {}),
-        } });
-      if (invalidated.status !== "succeeded") throw new Error("校准已保存，但参考资产失效同步失败，请重试 /read fix：" + (invalidated.error_code ?? invalidated.summary));
+      const entry = await this.calibrateReading(fix[1], overrides);
       notify("已校准 " + entry.audio_id + " · " + describeReadingOverrides(entry.user_overrides!));
       if (overrides.bpm !== undefined || overrides.meter) notify("原拍网和和弦需要带新的 bpm_hint / meter_hint 重读。", "warning");
       return;
     }
 
-    let source: { artifact: string } | { reference_path: string };
     if (input === "current") {
       const artifact = this.state.last_mix_wav_artifact;
       if (!this.projectRef || !artifact || !isWorkspaceRelativePath(artifact) || extname(artifact).toLowerCase() !== ".wav") {
@@ -709,17 +760,12 @@ export class WorkbenchCommands {
       if (revision >= 0 && this.state.last_mix_wav_revision !== undefined && this.state.last_mix_wav_revision !== revision) {
         notify("主混音 WAV 为 revision " + this.state.last_mix_wav_revision + "，当前工程为 revision " + revision, "warning");
       }
-      source = { artifact };
-    } else {
-      if (!this.options.workspace) throw new Error("请以 --mode mcp 启动以阅读音频");
-      const path = /^(["'])(.*)\1$/u.exec(input)?.[2] ?? input;
-      source = { reference_path: toAuthorizedAudioRef(path, this.options.allowedAudioDirs ?? [], this.options.workspace) };
+      const { report, entry } = await this.readSource({ artifact });
+      notify(renderAudioReadingCard(report, entry?.user_overrides));
+      return;
     }
-    const result = await this.call("music_analyze", { mode: "audio_read", ...source });
-    if (result.status !== "succeeded") throw new Error(result.error_code ?? result.summary);
-    const report = redactAudioReading(result.result) as Record<string, unknown> | undefined;
-    if (report?.report_kind !== "audio_reading" || typeof report.reading_key !== "string") throw new Error("音频阅读结果无效");
-    const entry = await store.find(report.reading_key);
+    const path = /^(["'])(.*)\1$/u.exec(input)?.[2] ?? input;
+    const { report, entry } = await this.readReference(path);
     notify(renderAudioReadingCard(report, entry?.user_overrides));
   }
 

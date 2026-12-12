@@ -1,7 +1,10 @@
 //! Minimal deterministic SMF Format 1 writer. No runtime MIDI dependencies.
 use crate::{model::*, sound::Catalog, state};
 use serde_json::{json, Value};
-use std::{collections::BTreeSet, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
 const PPQ: f64 = 480.;
 const MAX_EVENTS: usize = 1024 * 1024;
 type Event = (u32, u8, Vec<u8>);
@@ -31,7 +34,7 @@ fn meta(kind: u8, data: &[u8]) -> Vec<u8> {
     v.extend_from_slice(data);
     v
 }
-fn track(mut events: Vec<Event>) -> Res<Vec<u8>> {
+fn track(mut events: Vec<Event>, end: Option<u32>) -> Res<Vec<u8>> {
     events.sort_by_key(|e| (e.0, e.1));
     let mut data = vec![];
     let mut last = 0;
@@ -40,7 +43,8 @@ fn track(mut events: Vec<Event>) -> Res<Vec<u8>> {
         data.extend(bytes);
         last = at;
     }
-    data.extend([0, 0xff, 0x2f, 0]);
+    vlq(end.unwrap_or(last).saturating_sub(last), &mut data);
+    data.extend([0xff, 0x2f, 0]);
     let mut out = b"MTrk".to_vec();
     out.extend(
         u32::try_from(data.len())
@@ -83,8 +87,10 @@ fn route_channels(ports: &mut Vec<u16>, channels: &BTreeSet<u8>) -> Res<(u8, [u8
 }
 pub fn encode(p: &Project, c: &Catalog) -> Res<Vec<u8>> {
     p.validate()?;
-    let expanded = crate::model::clips::playback(p);
-    let p = &*expanded;
+    encode_project(&crate::model::clips::playback(p), c, None)
+}
+
+fn encode_project(p: &Project, c: &Catalog, end: Option<u32>) -> Res<Vec<u8>> {
     let midi: Vec<_> = p.tracks.iter().filter(|t| t.kind == "midi").collect();
     let count = u16::try_from(midi.len() + 1).map_err(|_| "midi_export_failed")?;
     let mut event_budget = MAX_EVENTS;
@@ -165,7 +171,7 @@ pub fn encode(p: &Project, c: &Catalog) -> Res<Vec<u8>> {
             ));
         }
     }
-    out.extend(track(conductor)?);
+    out.extend(track(conductor, end)?);
     let mut ports = vec![];
     for t in midi {
         let mut events = vec![(0, 0, meta(3, t.name.as_bytes()))];
@@ -240,13 +246,159 @@ pub fn encode(p: &Project, c: &Catalog) -> Res<Vec<u8>> {
                 ));
             }
         }
-        out.extend(track(events)?);
+        out.extend(track(events, end)?);
     }
     Ok(out)
 }
-pub fn export(p: &Project, c: &Catalog, path: &Path) -> Res<Value> {
+fn crop_timeline(timeline: &mut Timeline, start: f64, end: f64) {
+    let bpm_start = timeline.bpm_at(start);
+    let bpm_end = timeline.bpm_at(end);
+    let active_tempo = timeline
+        .tempo_map
+        .iter()
+        .rfind(|p| p.beat <= start)
+        .cloned();
+    timeline.bpm = bpm_start;
+    timeline.tempo_map.retain_mut(|point| {
+        let include = point.beat > start && point.beat < end;
+        point.beat -= start;
+        include
+    });
+    if let Some(mut active) = active_tempo {
+        active.beat = 0.;
+        active.bpm = bpm_start;
+        timeline.tempo_map.insert(0, active);
+        if let Some(last) = timeline
+            .tempo_map
+            .last()
+            .filter(|p| p.curve == "linear" && p.bpm != bpm_end)
+        {
+            let mut boundary = last.clone();
+            boundary.beat = end - start;
+            boundary.bpm = bpm_end;
+            boundary.curve = "step".into();
+            timeline.tempo_map.push(boundary);
+        }
+    }
+    let active_meter = timeline
+        .meter_map
+        .iter()
+        .rfind(|p| p.beat <= start)
+        .cloned();
+    timeline.meter_map.retain_mut(|point| {
+        let include = point.beat > start && point.beat < end;
+        point.beat -= start;
+        include
+    });
+    if let Some(mut active) = active_meter {
+        timeline.numerator = active.numerator;
+        timeline.denominator = active.denominator;
+        active.beat = 0.;
+        timeline.meter_map.insert(0, active);
+    }
+}
+
+fn crop_cc(track: &mut Track, start: f64, end: f64) {
+    for lane in track
+        .automation
+        .drain(..)
+        .filter(|lane| lane.parameter == "cc")
+    {
+        track
+            .cc
+            .extend(lane.cc_events(end).into_iter().map(|(beat, value)| Cc {
+                beat,
+                value,
+                channel: lane.channel,
+                controller: lane.controller.unwrap(),
+            }));
+    }
+    track.cc.sort_by(|a, b| a.beat.total_cmp(&b.beat));
+    let mut initial = BTreeMap::new();
+    let mut held_pedals = BTreeSet::new();
+    for cc in track.cc.iter().take_while(|cc| cc.beat < end) {
+        let key = (cc.channel, cc.controller);
+        if cc.beat < start && cc.controller < 120 {
+            initial.insert(
+                key,
+                Cc {
+                    beat: 0.,
+                    ..cc.clone()
+                },
+            );
+        } else if cc.beat == start {
+            initial.remove(&key);
+        }
+        if matches!(cc.controller, 64 | 66 | 69) {
+            if cc.value >= 64 {
+                held_pedals.insert(key);
+            } else {
+                held_pedals.remove(&key);
+            }
+        }
+    }
+    let range = start..end;
+    track.cc.retain_mut(|cc| {
+        let include = range.contains(&cc.beat);
+        cc.beat -= start;
+        include
+    });
+    track.cc.splice(..0, initial.into_values());
+    track
+        .cc
+        .extend(held_pedals.into_iter().map(|(channel, controller)| Cc {
+            beat: end - start,
+            channel,
+            controller,
+            value: 0,
+        }));
+}
+
+fn encode_range(p: &Project, c: &Catalog, start: f64, end: f64) -> Res<Vec<u8>> {
+    if !start.is_finite() || start < 0. || !end.is_finite() || end <= start {
+        return err("invalid_midi_range");
+    }
+    let end_tick = tick(end - start)?;
+    if end_tick == 0 {
+        return err("invalid_midi_range");
+    }
+    p.validate()?;
+    let mut selection = crate::model::clips::playback(p).into_owned();
+    let budget = selection
+        .tracks
+        .iter()
+        .filter(|t| t.kind == "midi")
+        .fold(0usize, |count, t| {
+            t.automation
+                .iter()
+                .filter(|lane| lane.parameter == "cc")
+                .fold(count.saturating_add(t.cc.len()), |n, lane| {
+                    n.saturating_add(lane.cc_event_bound())
+                })
+        });
+    if budget > MAX_EVENTS {
+        return err("midi_budget_exceeded");
+    }
+    crop_timeline(&mut selection.timeline, start, end);
+    for t in selection.tracks.iter_mut().filter(|t| t.kind == "midi") {
+        t.notes.retain_mut(|note| {
+            let on = note.start.max(start) - start;
+            let off = (note.start + note.length).min(end) - start;
+            note.start = on;
+            note.length = off - on;
+            off > on && (off * PPQ).round() > (on * PPQ).round()
+        });
+        crop_cc(t, start, end);
+    }
+    encode_project(&selection, c, Some(end_tick))
+}
+
+pub fn export(p: &Project, c: &Catalog, path: &Path, range: Option<(f64, f64)>) -> Res<Value> {
     let target = c.artifact(path, false)?;
-    let bytes = encode(p, c)?;
+    let bytes = match range {
+        Some((start, end)) => encode_range(p, c, start, end)?,
+        None => encode(p, c)?,
+    };
     target.write_bytes(&bytes)?;
     Ok(
         json!({"artifact":state::artifact(path),"format":1,"ppq":480,"tracks":p.tracks.iter().filter(|t|t.kind=="midi").count()+1,"bytes":bytes.len()}),

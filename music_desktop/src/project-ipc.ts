@@ -1,6 +1,6 @@
 import { checkedSkills, type TurnPreferences } from "./composer-options";
-import type { PreviewAudio } from "./preview-file";
-import type { ChatReply, Desktop, SoundImportResult } from "./desktop-types";
+import type { PreviewAudio, PreviewFile, ReferenceAudioType } from "./preview-file";
+import type { BassPreviewReport, ChatReply, Desktop, ExportFormat, ReferenceCalibrationInput, ReferenceHarmonyChoice, ReferenceRange, SoundImportResult } from "./desktop-types";
 import type { EditorSelection, ChatProgress, LockScopeInput } from "./sync-types";
 import { projectFolders } from "./project-folders";
 import { modelConnection } from "./model-connection";
@@ -30,9 +30,18 @@ function editorSelection(raw: unknown): EditorSelection | undefined {
   if (!id(s.track_id) || !Number.isSafeInteger(s.revision) || s.revision! < 0 ||
       (s.clip_id !== undefined && !id(s.clip_id)) || (s.region_id !== undefined && !id(s.region_id)) ||
       (s.clip_id && s.region_id)) throw Error("无效编曲选区");
-  return { track_id: s.track_id, revision: s.revision!, clip_id: s.clip_id, region_id: s.region_id, ...(s.verify === true ? { verify: true } : {}) };
+  const range = s.bar_range;
+  if (range !== undefined && !validBarRange(range?.start_bar, range?.end_bar)) throw Error("无效小节范围");
+  return {
+    track_id: s.track_id, revision: s.revision!, clip_id: s.clip_id, region_id: s.region_id,
+    ...(range ? { bar_range: { start_bar: range.start_bar, end_bar: range.end_bar } } : {}),
+    ...(s.verify === true ? { verify: true } : {}),
+  };
 }
 
+function validBarRange(start: unknown, end: unknown) {
+  return Number.isSafeInteger(start) && Number.isSafeInteger(end) && Number(start) >= 0 && Number(end) > Number(start);
+}
 type EnqueuedTurn = { id: string; abort: AbortController };
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const runtimeSession = () => import(pathToFileURL(path.join(resources(), "session.mjs")).href);
@@ -43,6 +52,12 @@ type Task = {
   unlockScope(scopeId: string): Promise<boolean>;
   cancelPreview(): void;
   reference(file: string): Promise<string>;
+  readReference(file: string): ReturnType<Desktop["readReference"]>;
+  currentReference(): Awaited<ReturnType<Desktop["currentReference"]>>;
+  readReferenceRange(reference: string, range: ReferenceRange | null): ReturnType<Desktop["readReferenceRange"]>;
+  referenceAudio(reference: string): Promise<{ audio: PreviewFile; contentType: ReferenceAudioType }>;
+  extractReference(reading: string, calibration: ReferenceCalibrationInput): ReturnType<Desktop["extractReference"]>;
+  saveReference(preview: string, allowLowConfidence: boolean): ReturnType<Desktop["saveReference"]>;
   renderPreview(
     a: number,
     b: number,
@@ -69,6 +84,15 @@ type Task = {
   compactChat(config?: ChatConfig): Promise<string>;
   saveProject(): Promise<unknown>;
   pan(track: string, value: number, rev: number): Promise<unknown>;
+  adjustVelocity(track: string, start: number, end: number, delta: number, revision: number): ReturnType<Desktop["adjustVelocity"]>;
+  referenceHarmonySources(): ReturnType<Desktop["referenceHarmonySources"]>;
+  previewBass(track: string, start: number, end: number, chords: string[], revision: number, reference?: ReferenceHarmonyChoice): Promise<{
+    report: BassPreviewReport;
+    original: PreviewAudio;
+    candidate: PreviewAudio;
+  }>;
+  applyBassPreview(candidate: string): ReturnType<Desktop["applyBassPreview"]>;
+  discardBassPreview(candidate: string): Promise<void>;
   cancelChat(): void;
   steerChat(turnId: string, text: string): Promise<void>;
   preview(preset: string): Promise<Uint8Array>;
@@ -81,7 +105,7 @@ type Task = {
     rev: number,
   ): Promise<unknown>;
   exportFiles(
-    format: string,
+    format: ExportFormat,
     destination: string,
     start: number,
     end: number,
@@ -138,6 +162,8 @@ type Session = {
   busyChat: boolean;
   completion?: Promise<ChatReply>;
   activeChat?: EnqueuedTurn;
+  bassMedia?: { id: string; urls: string[] };
+  referenceMedia?: string;
 };
 const resources = () =>
   app.isPackaged
@@ -224,6 +250,10 @@ export function installProjects(
     entry.task.cancelChat();
     await entry.completion?.catch(() => {});
     await entry.task.close();
+  }
+  function clearBassMedia(id: string, entry: Session) {
+    for (const url of entry.bassMedia?.urls ?? []) media.revoke(url, id);
+    entry.bassMedia = undefined;
   }
   function acquire(id: string) {
     const existing = sessions.get(id);
@@ -507,6 +537,92 @@ export function installProjects(
     }
     if (op === "clips" && typeof args[0] === "string")
       return task.clips(args[0]);
+    if (op === "adjustVelocity") {
+      const [track, start, end, delta, revision] = args;
+      if (typeof track !== "string" || !track || track.length > 256 || !validBarRange(start, end) ||
+          !Number.isSafeInteger(delta) || Number(delta) === 0 || Math.abs(Number(delta)) > 126 ||
+          !Number.isSafeInteger(revision) || Number(revision) < 0) throw Error("无效选区力度请求");
+      return task.adjustVelocity(track, Number(start), Number(end), Number(delta), Number(revision));
+    }
+    if (op === "referenceHarmonySources") return task.referenceHarmonySources();
+    if (op === "currentReference") return task.currentReference();
+    if (op === "readReferenceRange") {
+      const [reference, range] = args;
+      if (typeof reference !== "string" || !uuid.test(reference) ||
+          (range !== null && (!range || typeof range !== "object" || Array.isArray(range))))
+        throw Error("无效参考曲片段请求");
+      return task.readReferenceRange(reference, range as ReferenceRange | null);
+    }
+    if (op === "referenceAudio") {
+      const [reference] = args;
+      if (typeof reference !== "string" || !uuid.test(reference)) throw Error("无效参考音频");
+      const { audio, contentType } = await task.referenceAudio(reference);
+      try {
+        const url = media.issue(audio, id, contentType);
+        entry.referenceMedia = url;
+        return url;
+      } finally {
+        audio.release();
+      }
+    }
+    if (op === "extractReference") {
+      const [reading, calibration] = args;
+      if (typeof reading !== "string" || reading.length > 256 || !/^[a-f0-9]{64}:/u.test(reading) ||
+          !calibration || typeof calibration !== "object" || Array.isArray(calibration))
+        throw Error("无效参考曲校准请求");
+      const { bpm, meter, downbeat_seconds } = calibration as ReferenceCalibrationInput;
+      if (bpm !== undefined && (!Number.isFinite(bpm) || bpm < 40 || bpm > 240) ||
+          meter !== undefined && !["3/4", "4/4", "6/8"].includes(meter))
+        throw Error("请核对校准 BPM 和拍号");
+      if (downbeat_seconds != null && (!Number.isFinite(downbeat_seconds) || downbeat_seconds < 0))
+        throw Error("无效参考首拍");
+      return task.extractReference(reading, { bpm, meter, downbeat_seconds });
+    }
+    if (op === "saveReference") {
+      const [preview, allowLowConfidence] = args;
+      if (typeof preview !== "string" || !/^[a-f0-9]{64}$/u.test(preview) || typeof allowLowConfidence !== "boolean")
+        throw Error("无效参考曲保存请求");
+      return task.saveReference(preview, allowLowConfidence);
+    }
+    if (op === "previewBass") {
+      const [track, start, end, chords, revision, rawReference] = args;
+      if (!isScopeIdentifier(track, 256) || !validBarRange(start, end) || Number(end) - Number(start) > 8 ||
+          !Array.isArray(chords) || chords.length > Number(end) - Number(start) ||
+          !chords.every(chord => isScopeIdentifier(chord, 32)) ||
+          !Number.isSafeInteger(revision) || Number(revision) < 0) throw Error("无效的重编选区或和弦");
+      let reference: ReferenceHarmonyChoice | undefined;
+      if (rawReference !== undefined) {
+        const { bundle_id, start_bar, calibration_revision } = (rawReference ?? {}) as Partial<ReferenceHarmonyChoice>;
+        if (chords.length || typeof bundle_id !== "string" || !/^[a-z0-9][a-z0-9_.-]{0,63}$/.test(bundle_id) ||
+            typeof start_bar !== "number" || !Number.isSafeInteger(start_bar) || start_bar < 0 ||
+            typeof calibration_revision !== "number" || !Number.isSafeInteger(calibration_revision) || calibration_revision < 0) {
+          throw Error("无效的参考和声");
+        }
+        reference = { bundle_id, start_bar, calibration_revision };
+      }
+      clearBassMedia(id, entry);
+      const { report, original, candidate } = await task.previewBass(track, Number(start), Number(end), chords, Number(revision), reference);
+      try {
+        const originalUrl = media.issue(original, id);
+        const candidateUrl = media.issue(candidate, id);
+        entry.bassMedia = { id: report.candidate_id, urls: [originalUrl, candidateUrl] };
+        return { ...report, originalUrl, candidateUrl };
+      } finally {
+        if (!(original instanceof Uint8Array)) original.release();
+        if (!(candidate instanceof Uint8Array)) candidate.release();
+      }
+    }
+    if (op === "applyBassPreview" || op === "discardBassPreview") {
+      const [candidate] = args;
+      if (typeof candidate !== "string" || !uuid.test(candidate)) throw Error("无效的重编候选");
+      if (op === "discardBassPreview") {
+        if (entry.bassMedia?.id === candidate) clearBassMedia(id, entry);
+        return task.discardBassPreview(candidate);
+      }
+      const applied = await task.applyBassPreview(candidate);
+      if (entry.bassMedia?.id === candidate) clearBassMedia(id, entry);
+      return applied;
+    }
     if (
       op === "edit" &&
       typeof args[0] === "string" &&
@@ -619,7 +735,7 @@ export function installProjects(
       return task.regions(args[0], args[1] === true);
     if (
       op === "exportFiles" &&
-      ["wav", "stems", "midi"].includes(String(args[0])) &&
+      typeof args[0] === "string" && ["wav", "stems", "midi", "daw"].includes(args[0]) &&
       Number.isSafeInteger(args[1]) &&
       Number.isSafeInteger(args[2]) &&
       Number(args[1]) >= 0 &&
@@ -630,13 +746,13 @@ export function installProjects(
       });
       if (choice.canceled) return null;
       return task.exportFiles(
-        String(args[0]),
+        args[0] as ExportFormat,
         choice.filePaths[0],
         Number(args[1]),
         Number(args[2]),
       );
     }
-    if (op === "reference") {
+    if (op === "reference" || op === "readReference") {
       const selected = await dialog.showOpenDialog(window()!, {
         properties: ["openFile"],
         filters: [
@@ -646,7 +762,12 @@ export function installProjects(
           },
         ],
       });
-      return selected.canceled ? null : task.reference(selected.filePaths[0]);
+      if (selected.canceled) return null;
+      if (op === "reference") return task.reference(selected.filePaths[0]);
+      const reading = await task.readReference(selected.filePaths[0]);
+      if (entry.referenceMedia) media.revoke(entry.referenceMedia, id);
+      entry.referenceMedia = undefined;
+      return reading;
     }
     if (
       op === "importAudio" &&
@@ -757,6 +878,14 @@ export function installProjects(
       return shell.openExternal(sound.source);
     }
     if (op === "cancelPreview") return sessions.get(id)?.task.cancelPreview();
+    if (op === "releaseReferenceAudio") {
+      const entry = sessions.get(id);
+      if (entry?.referenceMedia && entry.referenceMedia === args[0]) {
+        media.revoke(entry.referenceMedia, id);
+        entry.referenceMedia = undefined;
+      }
+      return;
+    }
     if (op === "steerChat") {
       const entry = sessions.get(id);
       if (!entry || entry.activeChat?.id !== args[0] || typeof args[0] !== "string" || typeof args[1] !== "string")
@@ -804,6 +933,8 @@ export function installProjects(
         [
           "command",
           "edit",
+          "adjustVelocity",
+          "applyBassPreview",
           "bind",
           "bindDefaults",
           "mix",

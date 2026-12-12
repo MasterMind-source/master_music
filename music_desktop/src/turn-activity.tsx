@@ -1,5 +1,5 @@
 import { memo, useEffect, useState } from "react";
-import type { ChatToolEvent, TurnActivity } from "./sync-types";
+import type { ChatToolEvent, TimelineLocation, TurnActivity } from "./sync-types";
 
 export type Activity = {
   stage?: string;
@@ -53,7 +53,11 @@ const toolErrorMessages: Readonly<Partial<Record<string, string>>> = {
   plan_superseded: "原计划已停止。",
 };
 
-export const ActivityDetails = memo(function ActivityDetails({ activity, startedAt }: { activity: Activity; startedAt?: number }) {
+export const ActivityDetails = memo(function ActivityDetails({ activity, startedAt, onLocate }: {
+  activity: Activity;
+  startedAt?: number;
+  onLocate: (location: TimelineLocation) => void;
+}) {
   const live = startedAt !== undefined;
   const { corrections, durationMs, progress, thinking, tools } = activity;
   const writes = tools.filter(tool => tool.appliedRevision !== undefined).length;
@@ -61,8 +65,10 @@ export const ActivityDetails = memo(function ActivityDetails({ activity, started
   const failed = tools.filter(tool => tool.phase === "error" && !receiptNeedsReview(tool, live) && tool.errorCode !== "plan_superseded").length;
   const hasDetails = !!(tools.length || thinking || corrections?.length || progress?.length);
   const summary = live ? "工作详情" : `用时 ${(durationMs / 1000).toFixed(1)} 秒`;
+  const located = live ? [] : tools.filter(tool => tool.phase === "done" && tool.location && !receiptNeedsReview(tool, false));
+  const singleLocation = located.length === 1 ? located[0] : undefined;
   return (
-    <div className={live ? "turn-activity working-card" : "turn-activity activity-summary"}>
+    <div className={live ? "turn-activity working-card" : `turn-activity activity-summary${singleLocation ? " activity-with-location" : ""}`}>
       {live && (
         <div className="working-status">
           <i className="working-pulse" aria-hidden="true" />
@@ -100,6 +106,7 @@ export const ActivityDetails = memo(function ActivityDetails({ activity, started
                         </>
                       )}
                       {tool.durationMs !== undefined && <span>{tool.durationMs} ms</span>}
+                      {tool.location && <button onClick={() => onLocate(tool.location!)}>定位到编曲台</button>}
                     </div>
                   )}
                 </li>
@@ -120,6 +127,8 @@ export const ActivityDetails = memo(function ActivityDetails({ activity, started
           )}
         </details>
       ) : !live && <span className="activity-duration">{summary}</span>}
+      {singleLocation?.location && <button type="button" className="activity-locate" title={singleLocation.summary}
+        onClick={() => onLocate(singleLocation.location!)}>{singleLocation.appliedRevision === undefined ? "定位结果" : "定位改动"}</button>}
     </div>
   );
 });

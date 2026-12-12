@@ -1,4 +1,18 @@
-export type EditorSelection = { track_id: string; clip_id?: string; region_id?: string; verify?: boolean; revision: number };
+export type EditorSelection = {
+  track_id: string;
+  clip_id?: string;
+  region_id?: string;
+  bar_range?: { start_bar: number; end_bar: number };
+  verify?: boolean;
+  revision: number;
+};
+
+export type VelocityEditResult = {
+  revision: number;
+  notes_changed: number;
+  boundary_notes_skipped: number;
+  notes_clamped: number;
+};
 
 export type ManualEdit = {
   seq: number;
@@ -6,6 +20,11 @@ export type ManualEdit = {
   summary: string;
   trackId?: string;
   timestamp: number;
+};
+export type TimelineLocation = {
+  track_id: string;
+  clip_id?: string;
+  beat_range?: { start: number; end: number };
 };
 export type ChatToolEvent = {
   type: "tool-event";
@@ -19,6 +38,7 @@ export type ChatToolEvent = {
   errorCode?: string;
   appliedRevision?: number;
   needsReview?: boolean;
+  location?: TimelineLocation;
   turnId?: string;
 };
 export type TurnActivity = { startedAt: number; durationMs?: number; stage: string; tools: ChatToolEvent[]; corrections: string[] };

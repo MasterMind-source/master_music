@@ -74,6 +74,10 @@ export class EngineAdapter {
   private readonly configuredEngineKind: NonNullable<AdapterOptions['engineKind']>;
   private restartRequired = false;
   private desktopEdits = false;
+  private velocityPatch = false;
+  private rangePreview = false;
+  private scopedInspection = false;
+  private midiRange = false;
   private soundRegistryPath?: string;
   private allowedPackRoots: string[] = [];
 
@@ -194,6 +198,10 @@ export class EngineAdapter {
       await this.call('ping');
       const discovery = await this.call('discover');
       this.desktopEdits = this.engineKind === 'lite' && discovery?.desktop_edit?.version === 1;
+      this.velocityPatch = this.desktopEdits && discovery?.desktop_edit?.velocity_patch === true;
+      this.rangePreview = this.desktopEdits && discovery?.desktop_edit?.range_preview === true;
+      this.scopedInspection = this.desktopEdits && discovery?.desktop_edit?.scoped_inspection === true;
+      this.midiRange = discovery?.midi_export?.range === true;
       if (this.configuredEngineKind !== 'auto') {
         const version = discovery?.engine_version;
         const prefix = this.engineKind === 'lite' ? 'music-engine-' : 'headless-music-engine-';
@@ -359,6 +367,14 @@ export class EngineAdapter {
   }
 
   supportsDesktopEdits(): boolean {return this.desktopEdits;}
+
+  supportsVelocityPatch(): boolean { return this.velocityPatch; }
+
+  supportsRangePreview(): boolean { return this.rangePreview; }
+
+  supportsScopedInspection(): boolean { return this.scopedInspection; }
+
+  supportsMidiRange(): boolean { return this.midiRange; }
 
   getConfiguredEngineKind(): NonNullable<AdapterOptions['engineKind']> {
     return this.configuredEngineKind;

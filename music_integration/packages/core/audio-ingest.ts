@@ -84,9 +84,9 @@ function inputArgs(format: CompressedFormat): string[] {
     '-probesize', '5000000', '-analyzeduration', '5000000'];
 }
 
-async function collectDecoder(
+export async function collectDecoder(
   executable: 'ffmpeg' | 'ffprobe', args: string[], registry: AudioDecodeProcessRegistry,
-  signal: AbortSignal, deadline: number, outputLimit: number, cwd: string,
+  signal: AbortSignal, deadline: number, outputLimit: number, cwd: string, capture: 'stdout' | 'stderr' = 'stdout',
 ): Promise<Buffer> {
   if (signal.aborted) throw decodeError('audio_decode_cancelled');
   if (deadline <= performance.now()) throw decodeError('audio_decode_timeout');
@@ -111,15 +111,20 @@ async function collectDecoder(
   const output: Buffer[] = [];
   let bytes = 0;
   let stderr = 0;
-  child.stdout.on('data', (chunk: Buffer) => {
+  const collect = (chunk: Buffer) => {
     if (failure) return;
     bytes += chunk.length;
-    if (bytes > outputLimit) fail(decodeError(executable === 'ffmpeg' ? 'audio_duration_limit_exceeded' : 'audio_decode_failed'));
+    if (bytes > outputLimit) fail(decodeError(capture === 'stderr' ? 'audio_decode_stderr_limit_exceeded' :
+      executable === 'ffmpeg' ? 'audio_duration_limit_exceeded' : 'audio_decode_failed'));
     else output.push(chunk);
+  };
+  child.stdout.on('data', (chunk: Buffer) => {
+    if (capture === 'stdout') collect(chunk);
   });
   child.stderr.on('data', (chunk: Buffer) => {
     stderr += chunk.length;
     if (stderr > STDERR_LIMIT) fail(decodeError('audio_decode_stderr_limit_exceeded'));
+    if (capture === 'stderr') collect(chunk);
   });
   child.on('error', (error: NodeJS.ErrnoException) => {
     fail(error.code === 'ENOENT' ? unavailable() : decodeError('audio_decode_failed'));
@@ -457,8 +462,11 @@ export async function ingestAudio(
     stats.add(l, r, Math.max(Math.abs(l), Math.abs(r)), (l * l + r * r) / 2);
   }
   const end = range.start + length / AUDIO_SAMPLE_RATE;
-  const reason = end - range.start >= MAX_SECONDS && Math.min(duration ?? Infinity, options.endSeconds ?? Infinity) > end
-    ? 'analysis_duration_limit' : options.endSeconds !== undefined && end < options.endSeconds - 1 / AUDIO_SAMPLE_RATE
+  const limit = range.start + MAX_SECONDS;
+  // Compressed seeks can produce slightly fewer samples than requested within the recording.
+  const reason = range.end === limit && (duration !== null || length === MAX_SECONDS * AUDIO_SAMPLE_RATE) &&
+      Math.min(duration ?? Infinity, options.endSeconds ?? Infinity) > limit
+    ? 'analysis_duration_limit' : options.endSeconds !== undefined && (duration ?? end) < options.endSeconds - 1 / AUDIO_SAMPLE_RATE
       ? 'source_ended' : undefined;
   return {
     ...identity, left, right, mono, facts: stats.finish(), sample_rate: rate, channels,

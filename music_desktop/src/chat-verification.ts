@@ -1,9 +1,78 @@
 // Only derive obligations that can be checked against the editor's own receipts.
-type Track = { track_id: string; name: string; volume_db?: number };
-export type TurnSnapshot = { revision: number; tracks?: Track[]; track_count?: number; selection?: { track_id?: string } };
+type Track = { track_id: string; name: string; kind?: string; volume_db?: number };
+type BarRange = { start_bar: number; end_bar: number };
+export type TurnSnapshot = {
+  revision: number;
+  tracks?: Track[];
+  track_count?: number;
+  sections?: (BarRange & { name: string; role?: string })[];
+  selection?: { track_id?: string; bar_range?: BarRange };
+};
 export type Operation = { name: string; arguments: Record<string, unknown> };
+
+export function requestedVelocity(text: string, snapshot: TurnSnapshot) {
+  const match = text.trim().match(/^(?:请)?(?:把|将)(.+?)(?:的)?力度\s*(降低|调低|降|提高|调高|升)\s*(\d+)\s*(?:点)?[。！!]?$/u);
+  if (!match) return;
+  const [, subject, direction, amount] = match;
+  const scope = subject.match(/^(第\s*(?:\d+|[一二两三四五六七八九十])\s*(?:遍|次|个)副歌|第\s*\d+(?:\s*[–—\-到至]\s*\d+)?\s*小节|(?:当前|所选|选定)选区)的?\s*(.+)$/u);
+  if (!scope) return;
+  const [, location, target] = scope;
+  const name = target.replace(/(?:的)?音符$/u, "").trim().replace(/^[「“"]|[」”"]$/gu, "");
+  const tracks = snapshot.tracks ?? [];
+  const exact = tracks.filter(track => track.name === name);
+  const refersToSelection = /^(?:这条轨道|这条轨|这条|该轨道|该轨)$/u.test(name);
+  const candidates = refersToSelection
+    ? tracks.filter(track => track.track_id === snapshot.selection?.track_id)
+    : exact.length ? exact : tracks.filter(track => name && track.name.includes(name));
+  if (candidates.length !== 1 || (!refersToSelection && snapshot.track_count !== tracks.length)) {
+    const choices = candidates.slice(0, 6).map(track => `「${track.name}」`).join("、");
+    return { clarification: choices
+      ? `请在编曲台选中要调整的乐器轨，再用“这条轨”发一次。候选有 ${choices}。`
+      : "请在编曲台选中要调整的乐器轨，或指定工程里的完整轨道名称。" };
+  }
+  const track = candidates[0];
+  if (track.kind !== "midi") return { clarification: `「${track.name}」是音频轨。请选择一条带音符的乐器轨。` };
+
+  let range: BarRange | undefined;
+  const bars = location.match(/^第\s*(\d+)(?:\s*[–—\-到至]\s*(\d+))?\s*小节$/u);
+  const chorus = location.match(/^第\s*(\d+|[一二两三四五六七八九十])\s*(?:遍|次|个)副歌$/u);
+  if (bars) range = { start_bar: Number(bars[1]) - 1, end_bar: Number(bars[2] ?? bars[1]) };
+  else if (chorus) {
+    const ordinal = Number(chorus[1]) || "一二三四五六七八九十".indexOf(chorus[1].replace("两", "二")) + 1;
+    if (ordinal > 0) {
+      const choruses = (snapshot.sections ?? []).filter(({ role, name }) =>
+        role === "chorus" || (!role || role === "custom") &&
+          /^(?:副歌(?:$|[\s_\d一二三四五六七八九十（(])|chorus(?:\b|[_\d]))/iu.test(name))
+        .sort((a, b) => a.start_bar - b.start_bar);
+      const targetSection = choruses[ordinal - 1];
+      const previous = choruses[ordinal - 2];
+      const next = choruses[ordinal];
+      if (targetSection && (!previous || previous.end_bar <= targetSection.start_bar) &&
+          (!next || targetSection.end_bar <= next.start_bar)) range = targetSection;
+    }
+  } else if (snapshot.selection?.track_id === track.track_id) range = snapshot.selection.bar_range;
+  if (!range || !Number.isSafeInteger(range.start_bar) || !Number.isSafeInteger(range.end_bar) ||
+      range.start_bar < 0 || range.end_bar <= range.start_bar) {
+    return { clarification: "请明确要修改的小节，例如“第 13–16 小节”，也可以在编曲台选定区间后说“当前选区”。" };
+  }
+  const delta = Number(amount);
+  if (!Number.isInteger(delta) || delta < 1 || delta > 126) return { clarification: "请用 1 到 126 的整数指定力度增减量。" };
+  return {
+    trackName: track.name,
+    plan: { action: "adjust_velocity", track_id: track.track_id, start_bar: range.start_bar, end_bar: range.end_bar,
+      velocity_delta: /降|低/u.test(direction) ? -delta : delta },
+  };
+}
+
+export function matchesVelocityPlan(operation: Operation, plan: NonNullable<ReturnType<typeof requestedVelocity>>["plan"]) {
+  return !!plan && operation.name === "music_arrange" &&
+    Object.entries(plan).every(([key, value]) => operation.arguments[key] === value);
+}
 export function gainTarget(text: string) {
   return text.trim().match(/^(?:请)?把(.+?)(?:的音量)?(降低|降|调低|提高|升|调高)\s*(一点|\d+(?:\.\d+)?\s*(?:dB|分贝))[。！!]?$/i);
+}
+export function isSelectedGainTarget(target?: string) {
+  return !!target && /^(这|这条|这轨|这条轨|这条轨道|这条音轨|该轨|该轨道)$/.test(target);
 }
 export function ambiguousTracks<T extends { track_id: string; name: string }>(text: string, tracks: T[]) {
   const target = gainTarget(text)?.[1];
@@ -16,7 +85,7 @@ export function requestedGain(text: string, snapshot: TurnSnapshot) {
   const tracks = snapshot.tracks ?? [];
   const exact = tracks.filter(t => t.name === match?.[1]);
   const candidates = exact.length ? exact : tracks.filter(t => t.name.includes(match?.[1] ?? "\0"));
-  const track = match && (/^(?:这|这条|这轨|这条轨道)$/.test(match[1])
+  const track = match && (isSelectedGainTarget(match[1])
     ? tracks.find(t => t.track_id === snapshot.selection?.track_id)
     : candidates.length === 1 && (exact.length || snapshot.track_count === tracks.length) ? candidates[0] : undefined);
   return { track, match };
@@ -54,7 +123,7 @@ export function exactGainEdit(text: string, snapshot: TurnSnapshot) {
   const { match, track } = requestedGain(text, snapshot);
   if (!track || !match || typeof track.volume_db !== "number" || !Number.isFinite(track.volume_db) ||
       !Number.isSafeInteger(snapshot.revision)) return;
-  const selected = /^(这|这条|这轨|这条轨道)$/.test(match[1]);
+  const selected = isSelectedGainTarget(match[1]);
   if (!selected && (match[1] !== track.name || snapshot.track_count !== snapshot.tracks?.length)) return;
   const change = parseFloat(match[3]);
   if (!Number.isFinite(change) || change <= 0) return;

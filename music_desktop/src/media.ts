@@ -1,31 +1,35 @@
-import type { PreviewAudio } from "./preview-file";
+import type { PreviewAudio, ReferenceAudioType } from "./preview-file";
 import { randomUUID } from "node:crypto";
 
 /** Media stays in this application session. URLs are scoped to their issuing task. */
 export class PreviewMedia {
   private registry = new Map<
     string,
-    { data: PreviewAudio; expires: number; taskId?: string }
+    { data: PreviewAudio; expires: number; taskId?: string; referenceType?: ReferenceAudioType }
   >();
   private remove(key: string) {
     const data = this.registry.get(key)?.data;
     if (data && !(data instanceof Uint8Array)) data.release();
     this.registry.delete(key);
   }
-  issue(data: PreviewAudio, taskId?: string) {
+  issue(data: PreviewAudio, taskId?: string, referenceType?: ReferenceAudioType) {
     const key = randomUUID();
     const keys = [...this.registry].filter(
-      ([, entry]) => entry.taskId === taskId,
+      ([, entry]) => entry.taskId === taskId && !!entry.referenceType === !!referenceType,
     );
-    if (keys.length >= 3) this.remove(keys[0][0]);
+    if (keys.length >= (referenceType ? 1 : 3)) this.remove(keys[0][0]);
     if (!(data instanceof Uint8Array)) data.retain();
-    this.registry.set(key, { data, expires: Date.now() + 3600000, taskId });
+    this.registry.set(key, { data, expires: Date.now() + 3600000, taskId, referenceType });
     return "master-media://preview/" + key;
   }
   clear(taskId?: string) {
     for (const [key, entry] of this.registry)
       if (taskId === undefined || entry.taskId === taskId)
         this.remove(key);
+  }
+  revoke(url: string, taskId: string) {
+    const key = new URL(url).pathname.slice(1);
+    if (this.registry.get(key)?.taskId === taskId) this.remove(key);
   }
   fetch(request: Request) {
     const url = new URL(request.url),
@@ -42,7 +46,7 @@ export class PreviewMedia {
     let from = 0,
       to = size - 1;
     const headers: Record<string, string> = {
-      "content-type": "audio/wav",
+      "content-type": entry.referenceType ?? "audio/wav",
       "accept-ranges": "bytes",
       "cache-control": "no-store",
     };

@@ -77,7 +77,7 @@ export function createMusicToolExecutor(
       }
       options.onCacheMiss?.(tool);
       const summary = tool === "music_session_summary" || (tool === "music_inspect" && [undefined, "summary"].includes(params.view as string | undefined));
-      const scopedSummary = ["track_id", "start_bar", "end_bar", "start_beat", "end_beat", "start_seconds", "end_seconds"].some((key) => params[key] !== undefined);
+      const scopedSummary = ["track_id", "track_name", "start_bar", "end_bar", "start_beat", "end_beat", "start_seconds", "end_seconds"].some((key) => params[key] !== undefined);
       const rejectRecovery = () => reply("rejected", "recovery_required", "precondition", {
         recovery_condition: "RECOVERY_REQUIRED", recovery_hint: "read_current_session_summary_before_any_write",
         next_action: "call music_inspect(view='summary', include_notes=false) to clear recovery gate",
@@ -92,7 +92,24 @@ export function createMusicToolExecutor(
       if (batchAudio) return reply("rejected", batchAudio + "_not_supported_in_batch", "invalid_input");
       if (invalidStyle(tool, params) || contains(batchSteps, invalidStyle)) return reply("rejected", "unknown_style_action", "invalid_input");
       if (before.recovery_required && !readOnly && !audioRequest) return rejectRecovery();
-      const lock = audioRequest ? undefined : checkLockedScopeViolation(memory, tool, params);
+      let lock = audioRequest ? undefined : checkLockedScopeViolation(memory, tool, params);
+      const historyAction = params.edit_action === "undo" || params.edit_action === "redo" ? params.edit_action : undefined;
+      if (lock && tool === "music_arrange" && params.action === "desktop_edit" &&
+          historyAction && typeof params.track_id === "string" && expectedRevision !== undefined &&
+          before.session_id && !memory.findOverlappingLocks(params.track_id, 0, Infinity).length) {
+        const readback = await invoke({
+          operation: "inspect_view", operation_id: `${operationId}:history-scope`,
+          input: { view: "summary", include_notes: false },
+        }).catch(() => undefined);
+        if (readback?.status === "succeeded") {
+          const summary = capabilityResultBody(readback);
+          const history = summary.edit_history as Record<string, unknown> | undefined;
+          if (summary.session_id === before.session_id && summary.revision === expectedRevision &&
+              history?.[historyAction] === params.track_id && history[`${historyAction}_track_only`] === true) {
+            lock = undefined;
+          }
+        }
+      }
       if (lock) return reply("rejected", "locked_scope_violation", "precondition", {
         ...lock, recovery_hint: "respect_locked_scopes_or_ask_user_to_unlock",
         next_action: "modify_outside_locked_bars_or_ask_user_to_unlock",

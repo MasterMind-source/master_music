@@ -1,4 +1,4 @@
-// Explicit real-provider benchmark. Each sample owns its project and loopback fault injector.
+// Real-provider benchmark or deterministic loopback replay with --offline.
 // Run after npm run resources && npm run build. Pass an unused output filename.
 const fs = require("node:fs/promises"),
   os = require("node:os"),
@@ -8,6 +8,7 @@ const { createServer } = require("node:http"),
   { pipeline } = require("node:stream/promises");
 const { createHash, randomUUID } = require("node:crypto");
 const assert = require("node:assert/strict");
+const { wireText, answer, invokeTool } = require("../tests/fixtures/model-response.cjs");
 const resources = path.resolve(__dirname, "../build/runtime");
 const cases = {
   selected: "把这条降 3 dB。",
@@ -19,6 +20,54 @@ const cases = {
   writeRetry:
     "以查询到的实时音量为起点，把合成贝斯降低 3 dB，电贝斯保持原样。先用 music_inspect 查当前音量，能用程序化工具就用它，否则直接调用音乐工具。完成后报告修改前后的音量。",
 };
+
+function offlineModel(kind, ptc, ids, before) {
+  return (res, body) => {
+    const request = body.messages.at(-1);
+    const call = (id, tool, args) => invokeTool(res, id, tool, args);
+    const inspect = () => call("inspect", "music_inspect", { view: "summary" });
+    const write = (id, track, db) => call(id, "music_mix", { action: "update", track_id: track, volume_db: db });
+    const matches = 't.name.startsWith("PTC Bass")';
+    const synth = 't.name === "合成贝斯"';
+    if (request.role === "user") {
+      assert.ok(JSON.stringify(request.content).includes(cases[kind]));
+      if (kind === "selected" || kind === "named") {
+        const track = ids[kind === "selected" ? 1 : 0];
+        const context = body.messages.map(wireText).findLast(text => text.includes("<requested_gain_edit>"));
+        assert.ok(context, "expected the resolved gain target in the model context");
+        const target = JSON.parse(context.match(/<requested_gain_edit>\s*([^\n]+)\s*<\/requested_gain_edit>/)[1]);
+        assert.equal(target.track_id, track);
+        return write("single", target.track_id, target.requested_db);
+      }
+      if (kind === "readRetry") return call("checkpoints", "music_project", { action: "checkpoint_list" });
+      if (!ptc) return inspect();
+      const code = `
+        const tracks = call("music_inspect", {view:"summary"}).tracks;
+        const targets = tracks.filter(t => ${kind === "multi" ? matches : synth});
+        for (const t of targets) call("music_mix", {action:"update", track_id:t.track_id,
+          volume_db:${kind === "multi" ? "-11" : "t.mix.volume_db - 3"}});
+        return {changed:targets.length};
+      `;
+      return call("program", "music_program", { code });
+    }
+    assert.equal(request.role, "tool");
+    const receipt = JSON.parse(wireText(request));
+    assert.equal(receipt.status, "succeeded");
+    if (request.tool_call_id === "inspect") {
+      const targets = receipt.tracks.filter(t => kind === "multi"
+        ? t.name.startsWith("PTC Bass") : t.name === "合成贝斯");
+      assert.equal(targets.length, kind === "multi" ? 2 : 1);
+      return write("first", targets[0].track_id, kind === "multi" ? -11 : targets[0].mix.volume_db - 3);
+    }
+    if (kind === "multi" && request.tool_call_id === "first") {
+      const query = body.messages.findLast(m => m.tool_call_id === "inspect");
+      const targets = JSON.parse(wireText(query)).tracks.filter(t => t.name.startsWith("PTC Bass"));
+      return write("second", targets[1].track_id, -11);
+    }
+    if (request.tool_call_id === "program") assert.equal(receipt.output.changed, kind === "multi" ? 2 : 1);
+    return answer(res, kind === "readRetry" ? `工程速度为 ${before.timeline.bpm} BPM。` : "已核对目标轨。");
+  };
+}
 function history(prompt, before, failed) {
   const msg = (role, content, more = {}) => ({
     role,
@@ -85,7 +134,7 @@ function history(prompt, before, failed) {
     );
   return records;
 }
-async function sample({ round, kind, ptc }, config, openTask, emptyHistory) {
+async function sample({ round, kind, ptc }, config, openTask, emptyHistory, estimateTokens) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "mm-ptc-ab-"));
   let session,
     server,
@@ -93,6 +142,7 @@ async function sample({ round, kind, ptc }, config, openTask, emptyHistory) {
     afterWrite = false,
     rejectedHash,
     firstRetry,
+    respond,
     start;
   const timing = [],
     events = [],
@@ -104,6 +154,7 @@ async function sample({ round, kind, ptc }, config, openTask, emptyHistory) {
     ptc,
     model: config.modelId,
     effort: config.effort || "auto",
+    ...(estimateTokens ? { offline: true } : {}),
     ok: false,
   };
   const info = console.info;
@@ -120,7 +171,7 @@ async function sample({ round, kind, ptc }, config, openTask, emptyHistory) {
         afterWrite = true;
     });
   try {
-    const url = config.baseUrl.replace(/\/+$/, "") + "/chat/completions";
+    const url = config.baseUrl?.replace(/\/+$/, "") + "/chat/completions";
     server = createServer(async (req, res) => {
       try {
         assert.equal(req.url, "/v1/chat/completions");
@@ -155,6 +206,12 @@ async function sample({ round, kind, ptc }, config, openTask, emptyHistory) {
         }
         if (rejectedHash && firstRetry === undefined)
           firstRetry = hash === rejectedHash;
+        if (respond) {
+          entry.status = 200;
+          entry.requestBytes = raw.length;
+          entry.estimatedInput = estimateTokens({ messages: body.messages, tools: body.tools });
+          return respond(res, body);
+        }
         const ac = new AbortController();
         res.once("close", () => ac.abort());
         const up = await fetch(url, {
@@ -175,7 +232,8 @@ async function sample({ round, kind, ptc }, config, openTask, emptyHistory) {
           "content-type": up.headers.get("content-type") || "application/json",
         });
         await pipeline(Readable.fromWeb(up.body), res);
-      } catch {
+      } catch (error) {
+        if (estimateTokens) row.fixtureError = String(error);
         if (!res.headersSent) res.writeHead(502).end();
         else res.destroy();
       }
@@ -229,6 +287,7 @@ async function sample({ round, kind, ptc }, config, openTask, emptyHistory) {
       session = await open();
     }
     const before = await session.summary();
+    if (estimateTokens) respond = offlineModel(kind, ptc, ids, before);
     capture = true;
     start = Date.now();
     const turnId = randomUUID();
@@ -263,6 +322,9 @@ async function sample({ round, kind, ptc }, config, openTask, emptyHistory) {
     capture = false;
     const after = await session.summary(),
       done = timing.filter((t) => t.stage === "model-done");
+    const attemptKey = t => JSON.stringify([t.requestNumber, t.attempt]);
+    const okHeaders = new Set(timing.filter(t => t.stage === "http-headers" && t.status === 200).map(attemptKey));
+    const interruptedStreams = new Set(timing.filter(t => t.stage === "model-error" && okHeaders.has(attemptKey(t))).map(attemptKey));
     const sum = (k) =>
       done.length && done.every((t) => Number.isFinite(t[k]))
         ? done.reduce((v, t) => v + t[k], 0)
@@ -270,6 +332,9 @@ async function sample({ round, kind, ptc }, config, openTask, emptyHistory) {
     Object.assign(row, {
       attempts: network.length,
       upstream: network.filter((x) => !x.injected).length,
+      headers200: network.filter(x => x.status === 200).length,
+      completedStreams: done.length,
+      interruptedStreams: interruptedStreams.size,
       logical: new Set(
         timing
           .filter((t) => t.stage === "model-start")
@@ -278,6 +343,12 @@ async function sample({ round, kind, ptc }, config, openTask, emptyHistory) {
       input: sum("inputTokens"),
       output: sum("outputTokens"),
       cached: sum("cacheRead"),
+      ...(estimateTokens ? {
+        input: null, output: null, cached: null,
+        estimatedInput: network.reduce((total, request) => total + (request.estimatedInput ?? 0), 0),
+        requestBytes: network.reduce((total, request) => total + (request.requestBytes ?? 0), 0),
+        writes: events.filter(e => e.tool === "music_mix" && e.phase === "done").length,
+      } : {}),
       revisionDelta: after.revision - before.revision,
       names: after.tracks.map((t) => t.name),
       gains: after.tracks.map((t) => t.mix.volume_db),
@@ -320,17 +391,20 @@ async function sample({ round, kind, ptc }, config, openTask, emptyHistory) {
     assert.equal(typeof reply, "string");
     assert.ok(network.length);
     assert.ok(network.every((x) => x.ptcOffered === ptc));
-    assert.ok(row.input > 0 && row.output > 0);
-    assert.equal(done.length, network.filter((x) => x.status === 200).length);
+    if (estimateTokens) assert.ok(row.estimatedInput > 0 && row.requestBytes > 0);
+    else assert.ok(row.input > 0 && row.output > 0);
     if (kind === "selected" || kind === "named") {
       assert.deepEqual(row.gains, kind === "selected" ? [-6, -9] : [-9, -6]);
       assert.equal(row.revisionDelta, 1);
+      assert.ok(row.tools.includes("music_mix") && !row.tools.includes("music_program"));
+      if (estimateTokens) assert.deepEqual(row.tools, ["music_mix"]);
     }
     if (kind === "multi") {
       assert.deepEqual(row.gains, [-11, -6, -11]);
       assert.deepEqual(after.tracks[1], before.tracks[1]);
       assert.ok(row.tools.includes("music_inspect"));
       assert.equal(row.revisionDelta, 2);
+      assert.equal(row.tools.includes("music_program"), ptc);
     }
     if (kind === "readRetry") {
       assert.match(reply, new RegExp(String(before.timeline.bpm)));
@@ -357,6 +431,23 @@ async function sample({ round, kind, ptc }, config, openTask, emptyHistory) {
         1,
       );
     }
+    assert.deepEqual(after.tracks, before.tracks.map((track, i) => {
+      const db = row.gains[i];
+      if (db === track.mix.volume_db) return track;
+      const linear = after.tracks[i].mix.gain_linear;
+      assert.ok(Math.abs(linear - 10 ** (db / 20)) < 1e-9);
+      return { ...track, mix: { ...track.mix, volume_db: db, gain_db: db, gain_linear: linear } };
+    }));
+    assert.deepEqual(after.timeline, before.timeline);
+    if (estimateTokens) {
+      assert.equal(row.writes, row.revisionDelta);
+      assert.equal(row.tools.includes("music_program"), ptc && (kind === "multi" || kind === "writeRetry"));
+    }
+    row.unexpectedEdits = 0;
+    row.duplicateWrites = 0;
+    // A provider can send HTTP 200 headers before the content stream times out.
+    assert.ok(done.every(t => okHeaders.has(attemptKey(t))));
+    assert.equal(row.completedStreams + row.interruptedStreams, okHeaders.size);
     row.ok = true;
   } catch (e) {
     row.error =
@@ -376,25 +467,28 @@ async function sample({ round, kind, ptc }, config, openTask, emptyHistory) {
   const file = process.argv[2],
     rounds = Number(process.argv[3] || 3);
   assert.ok(file && Number.isInteger(rounds) && rounds >= 1);
-  const scratch = await fs.mkdtemp(path.join(os.tmpdir(), "mm-ptc-profile-"));
+  const mode = process.argv[4];
+  assert.ok(!mode || ["--offline", "--resume"].includes(mode));
+  const offline = mode === "--offline";
   let config;
-  try {
-    ({ config } = await require("../dist/model-connection.js")
-      .modelConnection(
-        os.homedir(),
-        process.env.MUSIC_TEST_MODEL_PROFILE || scratch,
-      )
-      .current());
-  } finally {
-    await fs.rm(scratch, { recursive: true, force: true });
+  if (offline) config = { modelId: "ptc-offline-fixture", protocol: "openai-completions" };
+  else {
+    const scratch = await fs.mkdtemp(path.join(os.tmpdir(), "mm-ptc-profile-"));
+    try {
+      ({ config } = await require("../dist/model-connection.js")
+        .modelConnection(os.homedir(), process.env.MUSIC_TEST_MODEL_PROFILE || scratch)
+        .current());
+    } finally {
+      await fs.rm(scratch, { recursive: true, force: true });
+    }
   }
   assert.equal(config.protocol, "openai-completions");
   const { openTask } = await import("../build/runtime/session.mjs"),
-    { emptyHistory } = await import("../src/context-manager.ts");
+    { emptyHistory, estimateTokens } = await import("../src/context-manager.ts");
   const key = (r) => JSON.stringify([r.round, r.kind, r.ptc]);
   const existing = new Set();
   let failed = 0;
-  if (process.argv[4] === "--resume") {
+  if (mode === "--resume") {
     for (const line of (await fs.readFile(file, "utf8"))
       .trim()
       .split("\n")
@@ -420,6 +514,7 @@ async function sample({ round, kind, ptc }, config, openTask, emptyHistory) {
           config,
           openTask,
           emptyHistory,
+          offline ? estimateTokens : undefined,
         );
         await fs.appendFile(file, JSON.stringify(row) + "\n");
         console.log(
@@ -430,9 +525,10 @@ async function sample({ round, kind, ptc }, config, openTask, emptyHistory) {
             ok: row.ok,
             ms: row.ms,
             in: row.input,
+            estimatedIn: row.estimatedInput,
             out: row.output,
             attempts: row.attempts,
-            error: row.error,
+            error: row.fixtureError ?? row.error,
           }),
         );
         if (!row.ok) failed++;

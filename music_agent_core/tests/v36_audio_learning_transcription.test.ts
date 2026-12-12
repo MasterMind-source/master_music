@@ -263,8 +263,9 @@ test("V3.6 shared commands reuse authorized identity/calibration and report part
     assert.equal(input.bpm_hint, 117);
     assert.deepEqual(input.meter_hint, { numerator: 3, denominator: 4 });
     assert.deepEqual(input.overrides, { bpm: 117, key_string: "D minor", meter: { numerator: 3, denominator: 4 } });
-    assert.equal(input.start_seconds, 0);
-    assert.equal(input.end_seconds, 16);
+    // The original /read used the whole source, so replay the same unbounded decode.
+    assert.equal(input.start_seconds, undefined);
+    assert.equal(input.end_seconds, undefined);
   }
   assert.equal(calls.at(-2)?.input.save_as, "saved-style");
   assert.equal(calls.at(-1)?.input.save_as, "saved-form");

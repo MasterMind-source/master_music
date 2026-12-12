@@ -8,7 +8,14 @@ pub struct History {
 }
 impl History {
     pub(super) fn cursor(&self) -> Value {
-        json!({"undo": self.undo.last().map(|e| &e.track), "redo": self.redo.last().map(|e| &e.track)})
+        let undo = self.undo.last();
+        let redo = self.redo.last();
+        json!({
+            "undo": undo.map(|entry| &entry.track),
+            "redo": redo.map(|entry| &entry.track),
+            "undo_track_only": undo.is_some_and(Entry::track_only),
+            "redo_track_only": redo.is_some_and(Entry::track_only),
+        })
     }
 }
 struct Entry {
@@ -16,6 +23,11 @@ struct Entry {
     before: Snapshot,
     after: Snapshot,
     size: usize,
+}
+impl Entry {
+    fn track_only(&self) -> bool {
+        self.before.order.is_none() && self.before.tracks.len() == 1
+    }
 }
 #[derive(Clone, serde::Serialize)]
 struct Snapshot {
@@ -62,7 +74,96 @@ impl Snapshot {
         }
     }
 }
+fn apply_steps(p: &mut Project, id: &str, steps: &[Value]) -> Res<(Vec<Value>, Entry)> {
+    p.track(id)?;
+    let original = p.tracks.clone();
+    let mut touched = vec![id.to_owned()];
+    let mut results: Vec<Value> = Vec::with_capacity(steps.len());
+    for step in steps {
+        let mut step = step.clone();
+        if step["clip_id"] == "@created" {
+            let prev = results
+                .last()
+                .and_then(|v| v["clip_id"].as_str())
+                .ok_or("clip_missing")?;
+            step["clip_id"] = json!(prev);
+        }
+        let result = gesture(p, id, &step)?;
+        for other in [
+            result["new_track_id"].as_str(),
+            step["destination_track_id"].as_str(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !touched.iter().any(|track| track == other) {
+                touched.push(other.to_owned());
+            }
+        }
+        results.push(result);
+    }
+    let reordered = order(&original) != order(&p.tracks);
+    let before = capture(&original, &touched, reordered);
+    let after = capture(&p.tracks, &touched, reordered);
+    let size = state::bounded_json(&before, false, 8 << 20)?.len()
+        + state::bounded_json(&after, false, 8 << 20)?.len();
+    Ok((
+        results,
+        Entry {
+            track: id.to_owned(),
+            before,
+            after,
+            size,
+        },
+    ))
+}
+
 impl Engine {
+    pub(super) fn preview_range_edit(&self, q: &Value) -> Res<Value> {
+        let current = self.project()?;
+        let expected = integer(q, "expected_revision", (1 << 53) - 1, "invalid_revision")?;
+        if current.revision != expected {
+            return err("stale_expected_revision");
+        }
+        let mut candidate = current.clone();
+        let step = q
+            .get("step")
+            .filter(|step| step["op"] == "replace_range_notes")
+            .ok_or("invalid_edit_step")?;
+        let (results, _) = apply_steps(
+            &mut candidate,
+            string(q, "track_id")?,
+            std::slice::from_ref(step),
+        )?;
+        candidate.validate()?;
+        let (start, end, tail) = renderer::range(current, q)?;
+        if end - start > current.sample_rate as usize * 24 || tail != 0 {
+            return err("invalid_preview_range");
+        }
+        let original = self
+            .catalog
+            .artifact(Path::new(string(q, "original_path")?), true)?;
+        let modified = self
+            .catalog
+            .artifact(Path::new(string(q, "candidate_path")?), true)?;
+        let cancel = std::env::var_os("HME_DESKTOP_PREVIEW_CANCEL").map(std::path::PathBuf::from);
+        renderer::render_wavs_interruptible(
+            current,
+            &self.catalog,
+            &[("master", &original)],
+            (start, end, tail),
+            cancel.as_deref(),
+        )?;
+        renderer::render_wavs_interruptible(
+            &candidate,
+            &self.catalog,
+            &[("master", &modified)],
+            (start, end, tail),
+            cancel.as_deref(),
+        )?;
+        Ok(json!({"notes":results[0],"revision":expected,"content_samples":end-start}))
+    }
+
     pub(super) fn desktop_edit(&mut self, q: &Value) -> Res<Value> {
         let expected = integer(q, "expected_revision", (1 << 53) - 1, "invalid_revision")?;
         if self.project()?.revision != expected {
@@ -75,46 +176,10 @@ impl Engine {
                     .as_array()
                     .filter(|s| !s.is_empty() && s.len() <= 128)
                     .ok_or("invalid_steps")?;
-                self.project()?.track(&id)?;
                 let mut entry = None;
                 let result = self.mutate(|p| {
-                    let original = p.tracks.clone();
-                    let mut touched = vec![id.clone()];
-                    let mut results: Vec<Value> = Vec::with_capacity(steps.len());
-                    for step in steps {
-                        let mut step = step.clone();
-                        if step["clip_id"] == "@created" {
-                            let prev = results
-                                .last()
-                                .and_then(|v| v["clip_id"].as_str())
-                                .ok_or("clip_missing")?;
-                            step["clip_id"] = json!(prev);
-                        }
-                        let r = gesture(p, &id, &step)?;
-                        for other in [
-                            r["new_track_id"].as_str(),
-                            step["destination_track_id"].as_str(),
-                        ]
-                        .into_iter()
-                        .flatten()
-                        {
-                            if !touched.iter().any(|t| t == other) {
-                                touched.push(other.to_owned());
-                            }
-                        }
-                        results.push(r);
-                    }
-                    let reordered = order(&original) != order(&p.tracks);
-                    let before = capture(&original, &touched, reordered);
-                    let after = capture(&p.tracks, &touched, reordered);
-                    let size = state::bounded_json(&before, false, 8 << 20)?.len()
-                        + state::bounded_json(&after, false, 8 << 20)?.len();
-                    entry = Some(Entry {
-                        track: id.clone(),
-                        before,
-                        after,
-                        size,
-                    });
+                    let (results, captured) = apply_steps(p, &id, steps)?;
+                    entry = Some(captured);
                     Ok(json!({"revision":expected+1,"steps":results}))
                 })?;
                 self.history.redo.clear();

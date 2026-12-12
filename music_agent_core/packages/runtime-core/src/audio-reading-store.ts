@@ -10,6 +10,7 @@ export interface AudioReadingOverrides {
   readonly bpm?: number;
   readonly key_string?: string;
   readonly meter?: { readonly numerator: number; readonly denominator: number };
+  readonly downbeat_seconds?: number | null;
   readonly notes?: string;
 }
 
@@ -20,6 +21,7 @@ export type AudioSourceLocator =
 export interface AudioReadingEntry {
   readonly source_locator?: AudioSourceLocator;
   readonly analyzed_range_seconds?: { readonly start: number; readonly end: number };
+  readonly requested_range_seconds?: { readonly start?: number; readonly end?: number };
   readonly hints?: { readonly bpm_hint?: number; readonly meter_hint?: AudioReadingOverrides["meter"] };
   readonly reading_key: string;
   readonly sha256: string;
@@ -46,7 +48,11 @@ function select(entries: AudioReadingEntry[], selector: string): AudioReadingEnt
   if (exact) return exact;
   const matches = /^[a-f0-9]+$/iu.test(selector)
     ? entries.filter((entry) => entry.sha256.startsWith(selector.toLowerCase())) : [];
-  if (new Set(matches.map((entry) => entry.sha256)).size > 1) throw new Error("音频 ID 存在歧义，请使用完整 reading_key 或重新 /read 路径");
+  const scopes = new Set(matches.map((entry) => {
+    const range = entry.analyzed_range_seconds ?? entry.report.analyzed_range_seconds as AudioReadingEntry["analyzed_range_seconds"];
+    return `${entry.sha256}:${range?.start}:${range?.end}`;
+  }));
+  if (scopes.size > 1) throw new Error("音频 ID 存在歧义，请从 /read list 选择完整 reading_key");
   return matches[0];
 }
 
@@ -104,7 +110,7 @@ export class AudioReadingStore {
   }
 
   saveReport(report: Record<string, unknown>, compactReport: Record<string, unknown>,
-    metadata: Pick<AudioReadingEntry, "source_locator" | "hints"> = {}): Promise<AudioReadingEntry> {
+    metadata: Pick<AudioReadingEntry, "source_locator" | "hints" | "requested_range_seconds"> = {}): Promise<AudioReadingEntry> {
     if (metadata.source_locator !== undefined && !validLocator(metadata.source_locator)) throw new Error("音频来源定位无效");
     const { reading_key, sha256, audio_id, source_ref } = report as Partial<AudioReadingEntry>;
     if (report.report_kind !== "audio_reading" || compactReport.report_kind !== "audio_reading" ||
@@ -117,6 +123,7 @@ export class AudioReadingStore {
         reading_key: reading_key!, sha256: sha256!, audio_id: audio_id!, source_ref: source_ref!,
         source_locator: metadata.source_locator ?? existing?.source_locator,
         analyzed_range_seconds: (report.analyzed_range_seconds ?? report.range) as AudioReadingEntry["analyzed_range_seconds"],
+        requested_range_seconds: metadata.requested_range_seconds ?? existing?.requested_range_seconds,
         hints: metadata.hints ?? existing?.hints,
         report: compactReport, user_overrides: existing?.user_overrides, updated_at: new Date().toISOString(),
       };

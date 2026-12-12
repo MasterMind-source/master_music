@@ -2,7 +2,7 @@
   "name": "master-music-desktop",
   "productName": "Master Music",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Local music composition workbench",
   "author": "Master Music contributors",
   "main": "dist/main.js",

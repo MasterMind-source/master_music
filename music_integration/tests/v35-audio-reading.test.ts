@@ -464,6 +464,28 @@ test('missing decoder, timeout, cancellation and registry shutdown clean up deco
   }
 });
 
+test('compressed seek shortfall inside a known recording is not source truncation', async (t) => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), 'mi-v35-short-seek-'));
+  const oldPath = process.env.PATH;
+  const registry = new AudioDecodeProcessRegistry();
+  process.env.PATH = directory;
+  t.after(async () => {
+    if (oldPath === undefined) delete process.env.PATH;
+    else process.env.PATH = oldPath;
+    await registry.closeAll();
+    await rm(directory, { recursive: true, force: true });
+  });
+  await writeFile(path.join(directory, 'ffprobe'), fakeProbe, { mode: 0o700 });
+  const frames = rate - 128;
+  await writeFile(path.join(directory, 'ffmpeg'), `#!${process.execPath}\nprocess.stdout.write(Buffer.alloc(${frames * 8}));\n`, { mode: 0o700 });
+  const source = snapshot(Buffer.from('ID3'), 'audio_0:slice.mp3');
+  const inside = await ingestAudio(source, registry, { startSeconds: 2, endSeconds: 3 });
+  assert.equal(inside.range.end, 2 + frames / rate);
+  assert.equal(inside.truncated, false);
+  const pastEnd = await ingestAudio(source, registry, { startSeconds: 3, endSeconds: 4.5 });
+  assert.equal(pastEnd.truncation_reason, 'source_ended');
+});
+
 test('MCP stdio audio_read uses active artifacts and shutdown reaps the decoder on EOF or signal', async (t) => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'mi-v35-stdio-'));
   t.after(() => rm(directory, { recursive: true, force: true }));

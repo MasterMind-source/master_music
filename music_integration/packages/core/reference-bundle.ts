@@ -255,6 +255,11 @@ export class ReferenceBundleLibrary {
   async invalidate(sha: string, range: { start: number; end: number }, overrides: ReferenceCalibration['overrides']) {
     const parsed = audioLearningOverridesSchema.parse(overrides);
     rangeSchema.parse(range);
+    const downbeat = parsed.downbeat_seconds;
+    if (downbeat !== undefined && (downbeat < range.start || downbeat >= range.end ||
+      parsed.bpm === undefined || parsed.meter === undefined)) {
+      throw new IntegrationError('invalid_input', 'reference_downbeat_requires_range_bpm_and_meter');
+    }
     if (!/^[a-f0-9]{64}$/.test(sha)) throw new IntegrationError('invalid_input', 'invalid_reference_source_hash');
     return this.transaction((store) => {
       const key = scopeKey(sha, range);

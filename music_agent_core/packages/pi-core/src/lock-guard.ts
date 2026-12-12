@@ -237,7 +237,7 @@ function checkSingleMutationLock(
   let target: string | undefined;
   if (toolName === "music_revise" || toolName === "music_midi_range_replace" || toolName === "music_midi_edit") {
     target = typeof params.track_id === "string" ? params.track_id : "all";
-  } else if (toolName === "music_arrange" && (action === "edit_midi" || action === "expand_chords" || action === "desktop_edit")) {
+  } else if (toolName === "music_arrange" && ["edit_midi", "expand_chords", "adjust_velocity", "apply_bass_preview"].includes(action)) {
     target = typeof params.track_id === "string" ? params.track_id : "all";
   } else if (toolName === "music_project" && action === "cherry_pick") {
     target = typeof params.track_id === "string" ? params.track_id : "all";

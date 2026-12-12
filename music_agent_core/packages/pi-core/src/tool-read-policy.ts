@@ -14,6 +14,7 @@ export function isReadOnlyMusicTool(tool: string, params: Record<string, unknown
   if (tool === "music_analyze") return params.mode === "audio_read" || (params.mode !== "stem_audit" && (params.mode !== "style_profile" || !params.save_as));
   const action = String(params.action ?? "");
   if (tool === "music_project") return action === "checkpoint_list";
+  if (tool === "music_arrange") return ["preview_bass_range", "discard_bass_preview"].includes(action);
   if (tool === "music_sound") return ["catalog", "search", "validate", "calibrate", "pack_list", "pack_get"].includes(action);
   if (tool === "music_style") return ["list", "get", "blueprint", "seam_list", "form_list", "form_get", "arranger_list", "arranger_get"].includes(action) ||
     (action === "learn_arranger" && !params.save && !params.save_as);

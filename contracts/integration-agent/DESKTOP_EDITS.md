@@ -12,3 +12,40 @@
 - 涉及受保护轨道的手动与模型请求均经同一锁检查。无法确定全部影响范围的撤销、重做和排序作保守处理。单写者文件锁仍由 Lite 持有。
 
 旧轨的散装 MIDI 事件在 clips 查询中显示为只读视图 @legacy，首次事务编辑时分配持久片段 ID 并保留首次迁移备份。单个 apply 批次中，clip_id=@created 可引用紧邻上一步返回的 clip_id，用于同一修订中创建片段并写音。
+
+## 选区相对力度（PROPOSED）
+
+- `music_arrange(action=adjust_velocity)` 使用 `track_id`、`start_bar`、`end_bar`、`velocity_delta`、`expected_revision` 和 `operation_id`。小节按工程时间线解释为零基、右开区间，增量为 -126 至 126 的非零整数。支持该动作的引擎在 `desktop_edit` 能力下声明 `velocity_patch: true`，通过原有事务提交只含 ID 和力度的补丁。老式轨道的散装音符可直接更新，保留原有存储形态。
+- 对所指乐器轨内完整落在区间里的可见音符修改力度，限幅至 1–127。保留从裁剪窗外延入的音和跨选区边界的音。多个片段一次提交，结果包含 `notes_changed`、`boundary_notes_skipped`、`notes_clamped` 和修订。没有实际变化时返回原修订。相同操作 ID 可重试原请求。
+- 引擎可在 `edit_history` 摘要中声明 `undo_track_only`、`redo_track_only`。仅表示对应历史项只恢复其注明的音轨、且不改轨序。客户端以同工程、同修订的摘要核对该声明，再按整轨检查保护锁。缺少声明或无法核对时沿用保守保护。
+
+## 贝斯选区重编与试听（PROPOSED）
+
+- `music_arrange(action=preview_bass_range)` 以 `track_id`、`start_bar`、`end_bar` 和 `expected_revision` 为输入。可用 `chords` 指定每小节一个循环和弦，或沿用当前编曲蓝图覆盖选区的和声。首版支持固定拍号、最多 8 小节及 24 秒的已绑定贝斯轨片段。生成器本地运行。
+- Lite 声明 `desktop_edit.range_preview` 后可在项目副本的内存状态上试跑同一个音符事务，并按相同采样范围渲染原版和候选主混音。试跑保留原工程的修订和撤销栈。选区内完整的可见音符可替换，跨界音符、隐藏事件、CC、混音及其他轨道受保护。
+- `apply_bass_preview` 使用候选 ID、原始轨道和小节、预期修订及操作 ID。只提交该会话最近一次成功生成、且基线仍匹配的候选。应用使用同一音符事务和写入锁，可在编曲台撤回。桌面的应用入口由用户触发。
+- `discard_bass_preview` 使用候选 ID，释放该会话对应的候选和临时试听产物。过期 ID 可重复舍弃。
+
+## 参考资产和声与试听批注（PROPOSED）
+
+- `list_reference_bundles(include_harmony_sources=true)` 追加可选和声来源摘要，原有清单字段继续有效。贝斯预览可传 `reference_harmony`，包含已确认资产的 `bundle_id`、`calibration_revision` 和零基 `start_bar`。目标选区长度决定读取的连续参考小节。手填和弦和参考和声二选一。
+- 候选回执包含参考资产 ID、源哈希、校准版本、参考小节范围及所用的和弦。每个参考小节提供一个和弦，映射至对应的目标小节。未识别的和弦或不连续的小节返回可重选的提示。应用前再次核对资产有效性及和声依据。
+- 桌面试听批注记录听到的 A/B 版本、工程修订、轨道和工程拍位，保存在当前创作的本机工作台数据中。用户可以定位播放位置或将批注带入对话草稿。批注操作与 MIDI 写入使用不同入口。
+
+## A/B 响度与音量匹配（PROPOSED）
+
+- `preview_bass_range` 的 `loudness` 以同一工程采样范围报告原版与候选的集成响度和真峰值。范围由 `start_sample`、`end_sample`、`sample_rate` 标识，采样区间右开。指标分别以 `integrated_lufs` 和 `true_peak_dbtp` 表示，不可用的值为 `null`。
+- `status` 区分可用、静音、低于测量门限、不足一个 400 ms 响度块和测量不可用。两版数值都可用时，`match` 提供同一目标响度、−1 dBTP 参考上限和两版各自的衰减建议。预览文件仍保留各自的原始音量。桌面仅在用户开启匹配后将衰减作用于播放器。
+
+## 长工程选区与 MIDI 分页（PROPOSED）
+
+- `music_inspect(view=summary, track_name=...)` 从整个工程按完整名称查找，只返回匹配的轨道摘要、各轨在工程中的位置和匹配数。`view=clips` 可用 `include_notes=false` 读取几何信息，或用 `clip_id` 精确查找。
+- Lite 声明 `desktop_edit.scoped_inspection` 后，`view=midi_events` 可读一条 MIDI 轨在指定半开小节或拍位范围内的音符或 CC。可用 `clip_id` 将范围收窄到片段内。回执包含轨道 ID、版本、实际拍位和小节、最多 16 项事件及 `page.next_offset`。续页沿用原范围、`session_id`、回执 `revision` 作为 `expected_revision` 以及下一偏移。
+- 使用工程拍位返回与范围相交的音符，保留音符本身的起止；CC 按拍位纳入半开区间。片段的音符与 CC 先应用片段裁剪与放置规则。空交集以 `range_disjoint` 表示。
+- 桌面对话快照附带选中对象与实际交集范围的简报，成功的 MIDI 分页回执可定位到编曲台。定位时核对当前轨道和片段是否存在。
+
+## DAW 选区交接（PROPOSED）
+
+- Lite 声明 `midi_export.range` 后，`music_audition_render(action=export_midi)` 可按半开范围导出 SMF 1。交接包用工程小节作为范围，MIDI 以选区起点为零拍，分轨以同一起点为零帧。暂无选区能力的引擎返回 `midi_range_export_unavailable`，无范围的整曲导出继续可用。
+- MIDI 在零拍写入起点生效的速度、拍号和已有 CC 状态，保留区间内的事件。跨界音符裁至边界。已按下的踏板在区间末尾释放。速度线性变化仍按 SMF 的离散速度事件近似。
+- 交接包在同一工程修订上读取分轨和 MIDI，另存 `交接清单.json`。清单包含源工程范围和轨名映射，文件名使用序号避免同名覆盖。导出过程保持工程修订和历史不变。

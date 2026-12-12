@@ -7,6 +7,55 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { analyzeWavBuffer } from '../packages/core/analysis.js';
 import { parseMidiBuffer } from '../packages/core/midi-io.js';
+import { MusicService } from '../packages/mcp-server/tools.js';
+
+test('selected MIDI exports rebase notes and CC at the same origin as selected WAV stems', async t => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), 'midi handoff '));
+  const binary = process.env.HME_BINARY ?? path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine');
+  const service = new MusicService({ workspace, engineKind: 'lite', binary });
+  t.after(async () => {
+    await service.close();
+    await rm(workspace, { recursive: true, force: true });
+  });
+  await service.start();
+  await service.invoke('music_project', { action: 'create', name: '交接拍点' });
+  await service.adapter.call('timeline_set', { bpm: 120, numerator: 4, denominator: 4,
+    tempo_map: [{ beat: 0, bpm: 120 }, { beat: 4, bpm: 90, curve: 'linear' }, { beat: 7, bpm: 60 }],
+    meter_map: [{ beat: 0, numerator: 4, denominator: 4 }, { beat: 4, numerator: 3, denominator: 4 },
+      { beat: 7, numerator: 5, denominator: 4 }],
+  });
+  const { track_id } = await service.invoke('music_arrange', { action: 'create_track', kind: 'midi', name: '胡琴表情' });
+  await service.invoke('music_sound', { action: 'bind', track_id, sound_id: 'sf2.fluidr3_gm', preset_id: 'gm.violin' });
+  const { session_id, revision } = await service.invoke('music_inspect', { view: 'summary' });
+  await service.invoke('music_arrange', { action: 'desktop_edit', edit_action: 'apply', track_id, session_id,
+    expected_revision: revision, operation_id: 'build-handoff-fixture', edit_steps: [
+      { op: 'clip_create', start: 0, length: 16 },
+      { op: 'clip_notes', clip_id: '@created', notes: [
+        { pitch: 60, start: 0, length: 1 }, { pitch: 61, start: 3.5, length: 1 },
+        { pitch: 62, start: 6, length: 1 }, { pitch: 63, start: 11.75, length: 1 },
+        { pitch: 64, start: 12, length: 1 },
+      ].map(note => ({ ...note, velocity: 75, channel: 0 })), cc: [
+        { beat: 1, controller: 11, value: 32 }, { beat: 4.5, controller: 11, value: 68 },
+        { beat: 10.5, controller: 64, value: 100 }, { beat: 12, controller: 11, value: 90 },
+      ].map(cc => ({ ...cc, channel: 0 })) },
+    ] });
+  const before = await service.invoke('music_inspect', { view: 'summary' });
+  const range = { start_bar: 1, end_bar: 3 };
+  const exported = await service.invoke('music_audition_render', { action: 'export_midi', artifact: 'artifacts/selected.mid', ...range });
+  const selected = parseMidiBuffer(await readFile(path.join(workspace, exported.workspace_artifact)));
+  assert.ok(Math.abs(selected.bpm - 90) < 0.001);
+  assert.deepEqual([selected.numerator, selected.denominator, selected.total_beats], [3, 4, 8]);
+  const track = selected.tracks.find(track => track.name === '胡琴表情')!;
+  assert.deepEqual(track.notes.map(({ pitch, start, length, velocity }) => [pitch, start, length, velocity]),
+    [[61, 0, 0.5, 75], [62, 2, 1, 75], [63, 7.75, 0.25, 75]]);
+  assert.deepEqual(track.cc.filter(cc => cc.controller === 11 || cc.controller === 64).map(({ beat, controller, value }) => [beat, controller, value]),
+    [[0, 11, 32], [0.5, 11, 68], [6.5, 64, 100], [8, 64, 0]]);
+  const audio = await service.invoke('music_audition_render', { action: 'export_all_stems', directory: 'artifacts/selected', ...range });
+  const stem = analyzeWavBuffer(await readFile(path.join(workspace, audio.stems[0].workspace_artifact)));
+  assert.equal(stem.frames, audio.range.end_samples - audio.range.start_samples);
+  assert.equal(audio.range.start_samples, 96000);
+  assert.deepEqual(await service.invoke('music_inspect', { view: 'summary' }), before);
+});
 
 test('desktop baseline round-trips a four-bar piano project through V2 stdio', async () => {
   const workspace = await mkdtemp(path.join(os.tmpdir(), 'desktop 基线 '));
@@ -108,6 +157,25 @@ test('desktop baseline round-trips a four-bar piano project through V2 stdio', a
     assert.equal(wav.non_silent, true);
     assert.equal(wav.frames, 8 * wav.sample_rate); // Explicit range, default release tail is zero.
     assert.equal((await client.listTools()).tools.length, 10);
+    const legacy = await call('music_inspect', { view: 'clips', track_id });
+    const velocityEdit = {
+      action: 'adjust_velocity', track_id, start_bar: 0, end_bar: 1, velocity_delta: -5,
+      expected_revision: legacy.revision, operation_id: 'legacy-velocity-fixture',
+    };
+    const adjustedLegacy = await call('music_arrange', velocityEdit);
+    assert.equal(adjustedLegacy.notes_changed, 1);
+    assert.deepEqual(await call('music_arrange', velocityEdit), adjustedLegacy);
+    const changedLegacy = await call('music_inspect', { view: 'clips', track_id });
+    assert.equal(changedLegacy.revision, legacy.revision + 1);
+    const expectedLegacy = structuredClone(legacy.clips);
+    expectedLegacy[0].notes[0].velocity -= 5;
+    assert.deepEqual(changedLegacy.clips, expectedLegacy);
+    await call('music_arrange', {
+      action: 'desktop_edit', session_id: project.session_id, track_id,
+      edit_action: 'undo', edit_steps: [], expected_revision: changedLegacy.revision,
+      operation_id: 'undo-legacy-velocity-fixture',
+    });
+    assert.deepEqual((await call('music_inspect', { view: 'clips', track_id })).clips, legacy.clips);
     const revision = (await call('music_inspect', { view: 'summary' }))
       .revision;
     const tx = {
@@ -166,6 +234,12 @@ test('desktop baseline round-trips a four-bar piano project through V2 stdio', a
       { beat: 0, numerator: 4, denominator: 4 },
       { beat: 2, numerator: 3, denominator: 4 },
     ];
+    const imported = saved.tracks[0].clips.find((clip: { start: number }) => clip.start === 0);
+    imported.notes[0].start = 2.125123;
+    imported.cc = [
+      { beat: 4, channel: 0, controller: 64, value: 0 },
+      { beat: 3, channel: 0, controller: 64, value: 127 },
+    ];
     await writeFile(manifest, JSON.stringify(saved));
     await call('music_project', {
       action: 'open',
@@ -182,6 +256,41 @@ test('desktop baseline round-trips a four-bar piano project through V2 stdio', a
     );
     assert.equal(audio.sample_rate, 44100);
     assert.equal(audio.frames, 3 * 44100);
+    const laterControls = await call('music_inspect', {
+      view: 'midi_events', track_id, event_kind: 'cc', start_bar: 1, end_bar: 2,
+    });
+    assert.deepEqual(laterControls.beat_range, { start: 2, end: 5 });
+    assert.deepEqual(laterControls.bar_range, { start_bar: 1, end_bar: 2 });
+    assert.deepEqual(laterControls.events.map(({ beat, value }: { beat: number; value: number }) => [beat, value]),
+      [[3, 127], [4, 0]]);
+    const beforeVelocity = await call('music_inspect', { view: 'clips', track_id });
+    const scoped = await call('music_arrange', {
+      ...velocityEdit, start_bar: 1, end_bar: 2, expected_revision: beforeVelocity.revision,
+      operation_id: 'meter-velocity-fixture',
+    });
+    assert.equal(scoped.notes_changed, 1);
+    const expected = structuredClone(beforeVelocity.clips);
+    expected.find((clip: { start: number }) => clip.start === 0).notes[0].velocity -= 5;
+    assert.deepEqual((await call('music_inspect', { view: 'clips', track_id })).clips, expected);
+
+    await call('music_project', { action: 'close' });
+    await call('music_project', { action: 'create', name: '已编曲' });
+    await call('music_arrange', { action: 'setup_from_blueprint', style_id: 'pop_ballad', roles: ['bass'], total_bars: 16 });
+    const arranged = await call('music_inspect', { view: 'summary' });
+    const bass = arranged.tracks[0].track_id;
+    const scope = { track_id: bass, start_bar: 4, end_bar: 8, expected_revision: arranged.revision };
+    const preview = await call('music_arrange', { action: 'preview_bass_range', ...scope });
+    assert.equal(preview.harmony_source, 'project');
+    assert.ok(preview.notes_added > 0);
+    assert.deepEqual(await call('music_inspect', { view: 'summary' }), arranged);
+    const apply = {
+      action: 'apply_bass_preview', ...scope, candidate_id: preview.candidate_id, operation_id: 'bass-blueprint-preview',
+    };
+    const wrongScope = await client.callTool({ name: 'music_arrange', arguments: { ...apply, start_bar: 3 } });
+    assert.match(JSON.stringify(wrongScope.content), /bass_preview_expired/);
+    const accepted = await call('music_arrange', apply);
+    assert.equal(accepted.revision, arranged.revision + 1);
+    assert.deepEqual(await call('music_arrange', apply), accepted);
   } finally {
     try {
       await client.close();

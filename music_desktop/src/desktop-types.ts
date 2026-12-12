@@ -1,5 +1,5 @@
 import type { ProviderInput, ProviderState } from "./model-connection";
-import type { ChatFailure, EditorSelection, ChatProgress, ChatToolEvent, LockScopeInput, MusicInvariantsView, SyncState } from "./sync-types";
+import type { ChatFailure, EditorSelection, ChatProgress, ChatToolEvent, LockScopeInput, MusicInvariantsView, SyncState, VelocityEditResult } from "./sync-types";
 import type { TurnPreferences } from "./composer-options";
 import type { ReplyStyleId } from "./reply-styles";
 export type { ChatToolEvent, SyncState } from "./sync-types";
@@ -38,6 +38,85 @@ export type Checkpoint = {
   created_at: string;
 };
 export type ImportedSample = { track_id: string; region_id: string };
+export type ReferenceHarmonyChoice = {
+  bundle_id: string;
+  start_bar: number;
+  calibration_revision: number;
+};
+export type ReferenceHarmonySource = Omit<ReferenceHarmonyChoice, "start_bar"> & {
+  name: string;
+  source_sha256: string;
+  analyzed_range_seconds: ReferenceRange;
+  last_bar: number;
+  usable_bar_ranges: Array<{ start_bar: number; end_bar: number }>;
+};
+export type ReferenceRange = { start: number; end: number };
+export type ExportFormat = "wav" | "stems" | "midi" | "daw";
+export type ReferenceCalibrationInput = { bpm?: number; meter?: "3/4" | "4/4" | "6/8"; downbeat_seconds?: number | null };
+export type ReferenceReading = {
+  name: string;
+  reference_id: string;
+  reading_key: string;
+  tempo?: { bpm: number; confidence: number };
+  meter?: { numerator: number; denominator: number; confidence: number };
+  key?: { key_string: string; confidence: number };
+  range: ReferenceRange;
+  duration_seconds?: number;
+  segment: boolean;
+  calibration: ReferenceCalibrationInput;
+  truncated: boolean;
+  saved?: boolean;
+};
+export type ReferenceDraft = {
+  preview_id: string;
+  calibration_revision: number;
+  calibration_bpm?: number;
+  calibration: ReferenceCalibrationInput;
+  bpm: number;
+  meter: { numerator: number; denominator: number };
+  grid?: { confidence: number; pickup: number };
+  fixed_grid: boolean;
+  confidence: number;
+  bars: number;
+  usable_bars: number;
+  first_bars: { index: number; start_seconds: number; end_seconds: number; chord: string; confidence: number }[];
+};
+export type AuditionLoudnessReading =
+  | { status: "ok"; integrated_lufs: number; true_peak_dbtp: number }
+  | { status: "silence" | "too_short" | "below_gate"; integrated_lufs: null; true_peak_dbtp: number | null }
+  | { status: "unavailable"; integrated_lufs: null; true_peak_dbtp: null; reason: "decoder_unavailable" | "measurement_failed" };
+export type AuditionLoudness = {
+  method: "ffmpeg_loudnorm";
+  range: { start_sample: number; end_sample: number; sample_rate: number };
+  original: AuditionLoudnessReading;
+  candidate: AuditionLoudnessReading;
+  match: {
+    target_lufs: number;
+    true_peak_ceiling_dbtp: number;
+    original_gain_db: number;
+    candidate_gain_db: number;
+  } | null;
+};
+export type BassPreviewReport = {
+  candidate_id: string;
+  track_id: string;
+  start_bar: number;
+  end_bar: number;
+  revision: number;
+  notes_added: number;
+  notes_removed: number;
+  harmony_source: "manual" | "project" | "reference";
+  loudness?: AuditionLoudness;
+  reference_harmony?: ReferenceHarmonyChoice & {
+    name: string;
+    source_sha256: string;
+    end_bar: number;
+    chords: string[];
+    source_range_seconds: ReferenceRange;
+    min_confidence: number;
+  };
+};
+export type BassComparison = BassPreviewReport & { originalUrl: string; candidateUrl: string };
 export type LocalSound = {
   id: string;
   name: string;
@@ -98,6 +177,13 @@ export interface Desktop {
   ) => Promise<import("./model-connection").ModelInfo | null>;
   importProject: (id: string) => Promise<{ id: string; title: string } | null>;
   reference: (id: string) => Promise<string | null>;
+  readReference(id: string): Promise<ReferenceReading | null>;
+  currentReference(id: string): Promise<ReferenceReading | null>;
+  readReferenceRange(id: string, reference: string, range: ReferenceRange | null): Promise<ReferenceReading>;
+  referenceAudio(id: string, reference: string): Promise<string>;
+  releaseReferenceAudio(id: string, url: string): Promise<void>;
+  extractReference(id: string, reading: string, calibration: ReferenceCalibrationInput): Promise<ReferenceDraft>;
+  saveReference(id: string, preview: string, allowLowConfidence: boolean): Promise<string>;
   onTracksChanged: (listener: (id: string) => void) => () => void;
   onAudio: (f: (id: string, url: string | null) => void) => () => void;
   pickProjectFolder(id:string):Promise<{id:string;title:string}|null>;
@@ -176,7 +262,7 @@ export interface Desktop {
   ) => Promise<unknown>;
   exportFiles: (
     id: string,
-    f: string,
+    f: ExportFormat,
     a: number,
     b: number,
   ) => Promise<{ count: number; folder: string } | null>;
@@ -189,6 +275,11 @@ export interface Desktop {
     id: string,
     track: string,
   ) => Promise<{ clips: Clip[]; revision: number }>;
+  adjustVelocity(id: string, track: string, start: number, end: number, delta: number, revision: number): Promise<VelocityEditResult>;
+  referenceHarmonySources(id: string): Promise<ReferenceHarmonySource[]>;
+  previewBass(id: string, track: string, start: number, end: number, chords: string[], revision: number, reference?: ReferenceHarmonyChoice): Promise<BassComparison>;
+  applyBassPreview(id: string, candidate: string): Promise<{ revision: number }>;
+  discardBassPreview(id: string, candidate: string): Promise<void>;
   edit: (
     id: string,
     track: string,

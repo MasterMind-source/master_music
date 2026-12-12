@@ -2,16 +2,17 @@ import { Icon } from "./ui-icon";
 import { ConversationSearch } from "./conversation-search";
 import type { ModelPick, Skill, TurnPreferences } from "./composer-options";
 import type { SettingsTab } from "./resource-settings";
-import { ambiguousTracks, gainTarget } from "./chat-verification";
+import { ambiguousTracks, gainTarget, isSelectedGainTarget } from "./chat-verification";
 import { ModelSettings } from "./model-settings";
-import { Arranger, colors } from "./arranger";
+import { Arranger, trackShades } from "./arranger";
+import { removeAuditionNotes } from "./audition-notes";
 import { SoundBrowser } from "./sound-browser";
 import type { Track, Summary, SyncState, ChatToolEvent } from "./desktop-types";
-import type { ChatFailure, EditorSelection } from "./sync-types";
+import type { ChatFailure, EditorSelection, TimelineLocation } from "./sync-types";
 import { resolveReplyStyle } from "./reply-styles";
 import { Markdown } from "./markdown";
 import { ActivityDetails, restoreActivity, type Activity } from "./turn-activity";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "./workbench.css";
 import "./shell.css";
@@ -210,10 +211,46 @@ function App() {
   const [tracks, setTracks] = useState(false);
   const [arranging, setArranging] = useState(() => localStorage.getItem("music-arranger-open")==="true" && innerWidth>=950);
   useEffect(()=>{try{localStorage.setItem("music-arranger-open",String(arranging))}catch{}},[arranging]);
+  const [windowWidth, setWindowWidth] = useState(innerWidth);
+  const [compactPane, setCompactPane] = useState<"chat" | "studio">("studio");
+  const [studioFocused, setStudioFocused] = useState(false);
+  useEffect(() => {
+    const measure = () => setWindowWidth(innerWidth);
+    window.addEventListener("resize", measure);
+    return () => window.removeEventListener("resize", measure);
+  }, []);
   const [rebind, setRebind] = useState<Track>(),
     [paneWidth, resize] = useState(Math.round(innerWidth * 0.47)),
     [guidance, guide] = useState(""),
     [sync, setSync] = useState<SyncState>();
+  const compact = windowWidth < 900;
+  const workspaceView = !arranging ? "chat" : compact ? compactPane : studioFocused ? "studio" : "split";
+  const sidebarWidth = nav && windowWidth > 950 ? Math.max(228, Math.min(288, windowWidth * 0.16)) : 0;
+  const minStudioWidth = 280;
+  const maxStudioWidth = Math.max(minStudioWidth, Math.floor(windowWidth - sidebarWidth - 350));
+  const effectiveStudioWidth = Math.max(minStudioWidth, Math.min(paneWidth, maxStudioWidth));
+  function openStudio() {
+    setCompactPane("studio");
+    setArranging(true);
+  }
+  function closeStudio() {
+    const focusWasInStudio = document.activeElement?.closest("#studio-pane");
+    setStudioFocused(false);
+    setArranging(false);
+    if (focusWasInStudio) requestAnimationFrame(() => {
+      if (document.activeElement === document.body) composer.current?.focus();
+    });
+  }
+  function showChat() {
+    setCompactPane("chat");
+    setStudioFocused(false);
+    focusComposer();
+  }
+  function toggleStudio() {
+    if (!arranging || workspaceView === "chat") openStudio();
+    else if (compact) showChat();
+    else closeStudio();
+  }
   useEffect(() => {
     try {
       localStorage.setItem(workspaceKey, JSON.stringify(workspace));
@@ -262,7 +299,10 @@ function App() {
   function holdQueue(id: string) {
     updateQueue(id, items => items.map(item => ({ ...item, confirmSend: true })));
   }
-  const editorSelection = useRef<EditorSelection | undefined>(undefined);
+  const [editorScope, setEditorScope] = useState<{ id: string; selection: EditorSelection; name: string }>();
+  const updateEditorScope = useCallback((id: string, selection?: EditorSelection, name = "") => {
+    setEditorScope(current => selection ? { id, selection, name } : current?.id === id ? undefined : current);
+  }, []);
   const composer = useRef<HTMLTextAreaElement>(null);
   const queuedInput = useRef<HTMLTextAreaElement>(null);
   const shortcuts = useRef<HTMLDialogElement>(null);
@@ -391,7 +431,12 @@ function App() {
     id: string;
     track: string;
     click: number;
+    location?: TimelineLocation;
   }>();
+  const locateTimeline = useCallback((location: TimelineLocation) => {
+    selectTrack({ id: task.id, track: location.track_id, click: Date.now(), location });
+    openStudio();
+  }, [task.id]);
   useEffect(() => {
     let live = true,
       received = false;
@@ -527,9 +572,16 @@ function App() {
       all.map((t) => (t.id === task.id ? { ...t, ...update } : t)),
     );
   }
-  function send(prompt = draft, priority = false, selection: EditorSelection | null = editorSelection.current ?? null, readOnly = task.chatMode==="ask") {
+  const activeEditorScope = arranging && editorScope?.id === task.id ? editorScope : undefined;
+  const editorRange = activeEditorScope?.selection.bar_range;
+  const needsEditorTrack = task.chatMode !== "ask" && !activeEditorScope && isSelectedGainTarget(gainTarget(draft)?.[1]);
+  function send(prompt = draft, priority = false, selection: EditorSelection | null = activeEditorScope?.selection ?? null, readOnly = task.chatMode==="ask") {
     const message = prompt.trim();
     if (!message || locked || task.archived) return;
+    if (!readOnly && !selection && isSelectedGainTarget(gainTarget(message)?.[1])) {
+      openStudio();
+      return;
+    }
     if (!pending && !detachedTurn && summaryOwner.current === task.id && !selection?.verify && !readOnly &&
         ambiguousTracks(message, summary?.tracks ?? []).length) {
       setHistoryPreview(undefined);
@@ -810,6 +862,11 @@ function App() {
       if(event.altKey && !document.querySelector("dialog[open]") && ["ArrowLeft","ArrowRight"].includes(event.key)){event.preventDefault();navigate(event.key==="ArrowLeft"?-1:1);return}
       if ((event.ctrlKey || event.metaKey) && !event.altKey && !document.querySelector("dialog[open]")) {
         if(event.key.toLowerCase()==="b" && !event.shiftKey){event.preventDefault();setNav(open=>!open);return}
+        if (event.shiftKey && event.key.toLowerCase() === "e" && !document.querySelector(":popover-open, .sound-browser")) {
+          event.preventDefault();
+          if (!event.repeat) toggleStudio();
+          return;
+        }
         if(event.ctrlKey && event.shiftKey && event.key.toLowerCase()==="m"){event.preventDefault();document.querySelector<HTMLElement>(".model-trigger")?.click();return}
         if((event.key.toLowerCase()==="n" && !event.shiftKey) || event.shiftKey && event.key.toLowerCase()==="o"){event.preventDefault();void newChat(task.projectId);return}
         if(event.key===","){event.preventDefault();modelSettings.current?.open("general");return}
@@ -850,7 +907,7 @@ function App() {
     };
     window.addEventListener("keydown", keyboard);
     return () => window.removeEventListener("keydown", keyboard);
-  }, [task.id]);
+  }, [task.id, arranging, workspaceView]);
   const contextStart = task.resets?.at(-1) ?? 0;
   const latestReply = task.messages.reduce(
     (latest, _, i) =>
@@ -876,7 +933,7 @@ function App() {
   function add() {
     setRebind(undefined);
     setTracks(true);
-    setArranging(true);
+    openStudio();
   }
   function addThread(projectId: string, created = emptyTask(projectId)) {
     setWorkspace((w) => ({
@@ -1109,6 +1166,7 @@ function App() {
                 setManaging(true);
                 try {
                   await window.desktop.deleteThread(thread.id);
+                  removeAuditionNotes(thread.id);
                   changeThread(thread, "delete");
                 } catch (e) {
                   window.alert(String(e));
@@ -1128,14 +1186,21 @@ function App() {
     pick={task.modelPick} choose={modelPick=>patch({modelPick})} effective={p=>{effectiveModel.current=p}}
     onChanged={ready=>{setModel(ready);if(ready)guide("")}}
     prefs={{ptc,setPtc,skills,saveSkills,style:replyStyle,setStyle:setReplyStyle}}/>;
+  const canStop = !!(detachedTurn || (pending && turns.current.get(task.id)?.cancellable));
+  const willQueue = !!(pending || detachedTurn || task.queue?.length);
   return (
-    <main className="desktop-shell">
+    <main className="desktop-shell" data-workspace-view={workspaceView}>
       {searchOpen && <ConversationSearch tasks={tasks} projects={projects} select={setActive} close={()=>setSearchOpen(false)}/>}
       <header className="window-bar"><button aria-label="后退" title="后退" disabled={destination(-1)<0} onClick={()=>navigate(-1)}><Icon name="back"/></button>
         <button aria-label="前进" title="前进" disabled={destination(1)<0} onClick={()=>navigate(1)}><Icon name="forward"/></button>
         <button title="项目导航" aria-label="展开或收起侧栏" aria-expanded={nav} onClick={()=>setNav(!nav)}><Icon name="panels"/></button>
         <span className="window-location">{projects.find(p=>p.id===task.projectId)?.title}</span>
-        <button title="编曲时间线" aria-label="展开或收起编曲台" aria-expanded={arranging} onClick={()=>setArranging(!arranging)}><Icon name="arrange"/></button>
+        {compact && arranging && <button className="window-pane-button" type="button" aria-pressed={workspaceView === "chat"}
+          onClick={showChat}>对话</button>}
+        <button className="window-pane-button" title="编曲时间线" aria-label={compact ? "编曲台" : "展开或收起编曲台"}
+          aria-pressed={compact ? workspaceView === "studio" : undefined} aria-expanded={compact ? undefined : arranging}
+          aria-keyshortcuts="Control+Shift+E Meta+Shift+E"
+          onClick={compact && arranging ? openStudio : toggleStudio}><Icon name="arrange"/><span>编曲台</span></button>
       </header>
       {task.archived && modelControls}
       <dialog className="new-project-dialog" aria-label="新建项目" ref={projectDialog}>
@@ -1173,6 +1238,7 @@ function App() {
           <dd>搜索对话</dd>
           <dt><kbd>Ctrl/⌘+N</kbd></dt><dd>新建对话</dd>
           <dt><kbd>Ctrl/⌘+B</kbd></dt><dd>展开或收起侧栏</dd>
+          <dt><kbd>Ctrl/⌘+Shift+E</kbd></dt><dd>展开或收起编曲台</dd>
           <dt><kbd>Alt+← / →</kbd></dt><dd>返回上一个或前往下一个对话</dd>
           <dt><kbd>Ctrl/⌘+,</kbd></dt><dd>设置</dd>
           <dt>
@@ -1361,12 +1427,12 @@ function App() {
                       track: t.track_id,
                       click: Date.now(),
                     });
-                    setArranging(true);
+                    openStudio();
                   }}
                 >
                   <i
                     className="track-dot"
-                    style={{ background: colors[i % colors.length] }}
+                    style={{ background: trackShades[i % trackShades.length] }}
                   />
                   {t.name}
                   <small>
@@ -1479,7 +1545,10 @@ function App() {
                 />
               </div>
               <h1>我们来创作点什么？</h1>
-
+              {!task.archived && !arranging && <div className="welcome-actions" aria-label="创作入口">
+                <button type="button" onClick={openStudio}><Icon name="arrange" />打开编曲台</button>
+                <button type="button" onClick={add}><Icon name="sound" />添加音轨</button>
+              </div>}
             </div>
           ) : (
             task.messages.map((m, i) => {
@@ -1522,7 +1591,8 @@ function App() {
                     </button>
                   </div>
                 </div>
-                {turnActivity && <ActivityDetails activity={turnActivity} startedAt={live ? activeStartedAt : undefined} />}
+                {turnActivity && <ActivityDetails activity={turnActivity} startedAt={live ? activeStartedAt : undefined}
+                  onLocate={locateTimeline} />}
                 {(live || settledReply) && (
                   <div className="assistant">
                     <div>
@@ -1720,6 +1790,15 @@ function App() {
                 </button>
               </p>
             )}
+            {(activeEditorScope || needsEditorTrack) && <div className="composer-editor-scope" aria-label="对话选区">
+              <Icon name="arrange" size={15} />
+              {activeEditorScope ? <span title={activeEditorScope.name}>
+                {task.chatMode === "ask" ? "参考选区" : "随消息发送"} · <strong>{activeEditorScope.name}</strong>
+                {activeEditorScope.selection.clip_id || activeEditorScope.selection.region_id ? " · 片段" : ""}
+                {editorRange && ` · 第 ${editorRange.start_bar + 1}${editorRange.end_bar > editorRange.start_bar + 1 ? `–${editorRange.end_bar}` : ""} 小节`}
+              </span> : <span role="status">先在编曲台选中要调整的音轨。</span>}
+              {needsEditorTrack && workspaceView === "chat" && <button type="button" onClick={openStudio}>选音轨</button>}
+            </div>}
             <textarea
               ref={composer}
               aria-label="创作想法"
@@ -1850,47 +1929,67 @@ function App() {
                 </select>
               </label>
               {modelControls}
-              {(detachedTurn || (pending && turns.current.get(task.id)?.cancellable)) && (
+              {canStop && (
                 <button className="stop-turn" type="button" title="停止当前回复 (Esc)" aria-label="停止当前回复" onClick={() => pause(task.id)}>
                   <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><rect x="1" y="1" width="10" height="10" rx="2" fill="currentColor"/></svg>
                 </button>
               )}
-              {(!(detachedTurn || (pending && turns.current.get(task.id)?.cancellable)) || !!draft.trim()) && <button className="submit-turn"
+              {(!canStop || !!draft.trim()) && <button className="submit-turn"
                 disabled={!draft.trim()}
                 aria-label="发送"
-                title={pending || detachedTurn ? "加入待发送队列" : "发送"}
+                title={willQueue ? "加入待发送队列" : "发送"}
               >
                 <Icon name="arrow" size={16}/>
               </button>}
             </footer>
+            <div className="composer-hint" aria-label="输入快捷键">
+              {menu ? <><kbd>↑ ↓</kbd> 选择 <kbd>Esc</kbd> 关闭命令</>
+                : historyPreview?.taskId === task.id ? <><kbd>Esc</kbd> 恢复草稿</>
+                  : draft.trim() ? <><kbd>Enter</kbd> {needsEditorTrack ? "选音轨" : willQueue ? "排队" : "发送"}<span><kbd>Shift+Enter</kbd> 换行</span></>
+                    : canStop ? <><kbd>Esc</kbd> 停止当前回复</> : <><kbd>/</kbd> 查找命令</>}
+            </div>
           </form>
         )}
       </section>
       {arranging && (
         <>
-          <div
+          {workspaceView === "split" && <div
             role="separator"
             aria-label="调整编曲台宽度"
+            aria-controls="studio-pane"
+            aria-orientation="vertical"
+            aria-valuemin={minStudioWidth}
+            aria-valuemax={maxStudioWidth}
+            aria-valuenow={effectiveStudioWidth}
+            aria-valuetext={`${effectiveStudioWidth} 像素`}
+            tabIndex={0}
             className="resize"
+            onDoubleClick={() => resize(Math.round(windowWidth * 0.47))}
+            onKeyDown={event => {
+              const widths: Record<string, number> = { ArrowLeft: effectiveStudioWidth + 32,
+                ArrowRight: effectiveStudioWidth - 32, Home: minStudioWidth, End: maxStudioWidth };
+              if (!Object.hasOwn(widths, event.key)) return;
+              event.preventDefault();
+              resize(Math.max(minStudioWidth, Math.min(maxStudioWidth, widths[event.key])));
+            }}
             onPointerDown={(e) =>
               e.currentTarget.setPointerCapture(e.pointerId)
             }
             onPointerMove={(e) => {
               if (e.currentTarget.hasPointerCapture(e.pointerId))
                 resize(
-                  Math.min(
-                    innerWidth - (nav && innerWidth >= 950 ? 236 : 0) - 295,
-                    Math.max(280, innerWidth - e.clientX),
-                  ),
+                  Math.min(maxStudioWidth, Math.max(minStudioWidth, windowWidth - e.clientX)),
                 );
             }}
-          />
-          <section className="studio" style={{ width: paneWidth }}>
+          />}
+          <section className="studio" id="studio-pane" style={workspaceView === "split" ? { width: effectiveStudioWidth } : undefined}>
             <header>
               <strong>编曲台</strong>
+              {!compact && <button className="studio-focus" type="button" aria-pressed={studioFocused}
+                onClick={() => setStudioFocused(focused => !focused)}>{studioFocused ? "返回并排" : "专注编曲"}</button>}
               <button
                 aria-label="收起编曲台"
-                onClick={() => setArranging(false)}
+                onClick={closeStudio}
               >
                 ×
               </button>
@@ -1900,12 +1999,20 @@ function App() {
               id={task.id}
               generation={generation}
               invariants={sync?.invariants}
-              chatSelection={editorSelection}
+              onChatSelection={updateEditorScope}
               selection={selected?.id === task.id ? selected : undefined}
               onAdd={add}
               onRebind={(t) => {
                 setRebind(t);
                 setTracks(true);
+              }}
+              onUseAuditionNote={(text) => {
+                showChat();
+                setHistoryPreview(undefined);
+                setPopup(false);
+                setTasks(all => all.map(t => t.id === task.id
+                  ? { ...t, draft: [t.draft.trimEnd(), text].filter(Boolean).join("\n\n") }
+                  : t));
               }}
             />
           </section>

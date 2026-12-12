@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const { mkdtemp, readFile, rm, stat, writeFile } = require("node:fs/promises");
 const path = require("node:path");
 const { tmpdir } = require("node:os");
+const { referenceChords } = require("./fixtures/reference-audio.cjs");
 const resources = path.resolve(__dirname, "../build/runtime");
 async function fixture(t, onToolEvent, onSyncChange) {
   const { openTask } = await import("../build/runtime/session.mjs");
@@ -107,6 +108,66 @@ test("real project edits survive task restart and replay the selected notes only
   await f.reopen();
   assert.deepEqual((await f.s.clips(id)).clips[0], modified);
 });
+test("bass candidate previews the same range without writing and applies one scoped, undoable patch", async (t) => {
+  const { s } = await fixture(t);
+  const { addedTrack: bass } = await s.add("指拨贝斯", "gm.electric_bass_finger");
+  const { addedTrack: lead } = await s.add("主旋律", "gm.piano");
+  const note = (pitch, start, length = 1) => ({ pitch, start, length, velocity: 80, channel: 0 });
+  const clip = (start, length, notes, cc = []) => [
+    { op: "clip_create", start, length },
+    { op: "clip_notes", clip_id: "@created", notes, cc },
+  ];
+  await s.edit(bass, "apply", [
+    ...clip(16, 16, [note(43, 0)]),
+    ...clip(46, 22, [note(39, 1.5), note(42, 4), note(43, 17.5), note(45, 18)], [
+      { beat: 1, controller: 64, channel: 0, value: 127 },
+      { beat: 18, controller: 64, channel: 0, value: 0 },
+    ]),
+  ], (await s.summary()).revision);
+  await s.edit(lead, "apply", clip(48, 16, [note(67, 2)]), (await s.summary()).revision);
+  await s.lockScope({ target: lead, start_bar: 0, end_bar: 16 });
+  const before = await s.summary();
+  const [bassBefore, leadBefore] = await Promise.all([s.clips(bass), s.clips(lead)]);
+  const createCandidate = async (rev = before.revision) => s.previewBass(bass, 12, 16, ["Am", "F", "C", "G"], rev);
+  await assert.rejects(s.previewBass(bass, 12, 16, [], before.revision), /bass_preview_requires_chords/);
+  const first = await createCandidate();
+  assert.equal(first.report.notes_removed, 1);
+  assert.ok(first.report.notes_added > 1);
+  assert.equal(first.report.harmony_source, "manual");
+  assert.equal(first.original.length, first.candidate.length);
+  assert.notDeepEqual(first.original, first.candidate);
+  await assert.rejects(s.previewBass(lead, 12, 16, ["Am"], before.revision), /bass_preview_requires_bound_bass/);
+  assert.deepEqual(await s.summary(), before);
+  assert.deepEqual(await s.clips(bass), bassBefore);
+  await s.discardBassPreview(first.report.candidate_id);
+  assert.equal(s.getSyncState().revision, before.revision);
+  await assert.rejects(s.applyBassPreview(first.report.candidate_id), /bass_preview_expired/);
+  const preview = await createCandidate();
+  const lock = await s.lockScope({ target: bass, start_bar: 12, end_bar: 16 });
+  await assert.rejects(s.applyBassPreview(preview.report.candidate_id), /locked_scope_violation/);
+  await s.unlockScope(lock.scope_id);
+  const applied = await s.applyBassPreview(preview.report.candidate_id);
+  assert.equal(applied.revision, before.revision + 1);
+  const after = await s.clips(bass);
+  assert.deepEqual(after.clips[0], bassBefore.clips[0]);
+  assert.deepEqual(after.clips[1].cc, bassBefore.clips[1].cc);
+  const originalIds = new Set(bassBefore.clips[1].notes.map(n => n.note_id));
+  const preserved = after.clips[1].notes.filter(n => originalIds.has(n.note_id));
+  assert.deepEqual(preserved, bassBefore.clips[1].notes.filter(n => n.pitch !== 42));
+  const generated = after.clips[1].notes.filter(n => !originalIds.has(n.note_id));
+  assert.equal(generated.length, preview.report.notes_added);
+  assert.ok(generated.every(n => n.start >= 2 && n.start + n.length <= 18));
+  assert.deepEqual((await s.clips(lead)).clips, leadBefore.clips);
+  const heard = await s.render(12, 16);
+  assert.deepEqual(heard, preview.candidate);
+  const undone = await s.edit(bass, "undo", [], applied.revision);
+  assert.deepEqual((await s.clips(bass)).clips, bassBefore.clips);
+  const stale = await createCandidate(undone.revision);
+  const edit = await s.adjustVelocity(bass, 4, 8, -5, undone.revision);
+  await assert.rejects(s.applyBassPreview(stale.report.candidate_id), /stale_expected_revision/);
+  assert.equal((await s.summary()).revision, edit.revision);
+});
+
 test("source audio stays unchanged after import, trim, undo and repeated range playback", async (t) => {
   const f = await fixture(t),
     s = f.s;
@@ -203,6 +264,38 @@ test("source audio stays unchanged after import, trim, undo and repeated range p
   assert.equal(a, await s.render(0, 2));
   await s.mix(id, "mute", true, (await s.summary()).revision);
   assert.notDeepEqual(Buffer.from(await s.render(0, 2)), Buffer.from(a));
+});
+
+test("DAW handoff exports the named stems and selected MIDI with one shared origin", async (t) => {
+  const { root, s } = await fixture(t);
+  const { addedTrack: lead } = await s.add("胡琴/主奏", "gm.violin");
+  await s.appendNote(lead, 60, 4, 1, 72, (await s.summary()).revision);
+  const { addedTrack: bass } = await s.add("胡琴/主奏", "gm.acoustic_bass");
+  await s.appendNote(bass, 36, 6, 1, 80, (await s.summary()).revision);
+  const before = await s.summary();
+  const result = await s.exportFiles("daw", root, 1, 2);
+  assert.equal(result.count, 4);
+  const directory = path.join(root, result.folder);
+  const manifest = JSON.parse(await readFile(path.join(directory, "交接清单.json"), "utf8"));
+  assert.deepEqual(manifest, {
+    schema_version: 1, midi: "工程.mid", sample_rate: 48000, origin_samples: 0,
+    source_range: { start_bar: 1, end_bar: 2, start_samples: 96000, end_samples: 192000, revision: before.revision },
+    stems: [
+      { filename: "01 胡琴-主奏.wav", track_id: lead, track_name: "胡琴/主奏" },
+      { filename: "02 胡琴-主奏.wav", track_id: bass, track_name: "胡琴/主奏" },
+    ],
+  });
+  const midi = await readFile(path.join(directory, manifest.midi));
+  assert.equal(midi.toString("ascii", 0, 4), "MThd");
+  const full = await s.exportFiles("midi", root, 1, 2);
+  assert.equal(full.count, 1);
+  assert.notDeepEqual(await readFile(path.join(root, full.folder, manifest.midi)), midi);
+  for (const file of manifest.stems) {
+    const wav = await readFile(path.join(directory, file.filename));
+    assert.equal(wav.toString("ascii", 0, 4), "RIFF");
+    assert.equal(wav.readUInt32LE(24), manifest.sample_rate);
+  }
+  assert.deepEqual(await s.summary(), before);
 });
 
 test("isolated Pi uses a local streaming endpoint and routes music tool calls to the task", async (t) => {
@@ -637,6 +730,191 @@ test("a selected WAV becomes a task-scoped reference that can be read and calibr
   assert.match(await f.s.command("/read list"), /已校准/);
 });
 
+test("a fixed reference drives a scoped, cancellable A/B comparison with protected lead and one undo", async t => {
+  const f = await fixture(t), s = f.s;
+  const { addedTrack: bass } = await s.add("指拨贝斯", "gm.electric_bass_finger");
+  const { addedTrack: lead } = await s.add("主旋律", "gm.piano");
+  const clip = (track, pitches, cc, revision) => s.edit(track, "apply", [
+    { op: "clip_create", start: 0, length: 16 },
+    { op: "clip_notes", clip_id: "@created", notes: pitches.map((pitch, i) => ({
+      pitch, start: i * 4, length: 1, velocity: 80, channel: 0,
+    })), cc },
+  ], revision);
+  const bassEdit = await clip(bass, [40, 43, 45, 47], [{ beat: 5, controller: 11, channel: 0, value: 92 }], (await s.summary()).revision);
+  await clip(lead, [64, 67, 72, 76], [{ beat: 3, controller: 11, channel: 0, value: 95 }], bassEdit.revision);
+  const lock = await s.lockScope({ target: lead, start_bar: 0, end_bar: 4, reason: "保留主旋律与表情" });
+  const before = await s.summary();
+  const [bassBefore, leadBefore] = await Promise.all([s.clips(bass), s.clips(lead)]);
+  const file = path.join(f.root, "固定参考.wav");
+  await writeFile(file, referenceChords());
+  const reading = await s.readReference(file);
+  assert.equal(reading.name, "固定参考");
+  assert.deepEqual(reading.range, { start: 0, end: 10 });
+  const draft = await s.extractReference(reading.reading_key, { bpm: 120, meter: "4/4" });
+  assert.equal(draft.calibration_bpm, 120);
+  assert.ok(Math.abs(draft.bpm - 120) < 1, String(draft.bpm));
+  assert.deepEqual(draft.meter, { numerator: 4, denominator: 4 });
+  assert.equal(draft.calibration_revision, 1);
+  assert.deepEqual(draft.first_bars.slice(0, 2).map(bar => bar.chord), ["C", "C"]);
+  assert.deepEqual(await s.referenceHarmonySources(), []);
+  await assert.rejects(s.saveReference("0".repeat(64), true), /参考预览已变更/);
+  if (draft.confidence < 0.5) await assert.rejects(s.saveReference(draft.preview_id, false), /low_confidence_reference_requires_review/);
+  const pickedAgain = await s.readReference(file);
+  await assert.rejects(s.saveReference(draft.preview_id, true), /参考预览已变更/);
+  const currentDraft = await s.extractReference(pickedAgain.reading_key, {});
+  assert.equal(currentDraft.calibration_revision, draft.calibration_revision);
+  const bundle = await s.saveReference(currentDraft.preview_id, true);
+  assert.equal((await s.referenceHarmonySources()).find(source => source.bundle_id === bundle).name, "固定参考");
+  assert.deepEqual(await s.summary(), before);
+  const input = { bundle_id: bundle, start_bar: 0, calibration_revision: draft.calibration_revision };
+  const preview = (revision) => s.previewBass(bass, 1, 3, [], revision, input);
+  const pending = preview(before.revision);
+  s.cancelPreview();
+  await assert.rejects(pending, /render_cancelled/);
+  assert.deepEqual(await s.summary(), before);
+  const rendered = await preview(before.revision);
+  assert.equal(rendered.report.harmony_source, "reference");
+  assert.deepEqual(rendered.report.reference_harmony.chords, ["C", "C"]);
+  assert.deepEqual(rendered.original, await s.render(1, 3));
+  assert.equal(rendered.original.length, rendered.candidate.length);
+  assert.notDeepEqual(rendered.candidate, rendered.original);
+  assert.deepEqual(await s.summary(), before);
+  const applied = await s.applyBassPreview(rendered.report.candidate_id);
+  assert.equal(applied.revision, before.revision + 1);
+  assert.deepEqual(await s.render(1, 3), rendered.candidate);
+  const [revised] = (await s.clips(bass)).clips;
+  assert.deepEqual(revised.notes.filter(n => n.start < 4 || n.start >= 12),
+    bassBefore.clips[0].notes.filter(n => n.start < 4 || n.start >= 12));
+  assert.deepEqual(revised.cc, bassBefore.clips[0].cc);
+  assert.deepEqual((await s.clips(lead)).clips, leadBefore.clips);
+  const undone = await s.edit(bass, "undo", [], applied.revision);
+  assert.deepEqual((await s.clips(bass)).clips, bassBefore.clips);
+  assert.deepEqual(await s.render(1, 3), rendered.original);
+  assert.equal((await s.summary()).edit_history.redo, bass);
+  const stale = await preview(undone.revision);
+  const manual = await s.adjustVelocity(bass, 0, 1, -5, undone.revision);
+  await assert.rejects(s.applyBassPreview(stale.report.candidate_id), /stale_expected_revision/);
+  assert.equal((await s.summary()).revision, manual.revision);
+  assert.deepEqual((await s.clips(lead)).clips, leadBefore.clips);
+  await f.reopen();
+  assert.equal((await f.s.referenceHarmonySources())[0].bundle_id, bundle);
+  assert.equal(f.s.getSyncState().invariants.lockedScopes[0].scope_id, lock.scope_id);
+});
+
+test("a reference with changing pulse retains source bar positions in its draft", async t => {
+  const { root, s } = await fixture(t);
+  const file = path.join(root, "变速参考.wav");
+  await writeFile(file, referenceChords({ slowerAfterFive: true }));
+  const source = await s.readReference(file);
+  const before = await s.summary();
+  const draft = await s.extractReference(source.reading_key, { meter: "4/4" });
+  assert.ok(draft.first_bars.length >= 3, JSON.stringify(draft));
+  const spans = draft.first_bars.slice(0, -1).map(bar => bar.end_seconds - bar.start_seconds);
+  assert.ok(Math.max(...spans) - Math.min(...spans) > 0.15, JSON.stringify(draft.first_bars));
+  assert.ok(draft.first_bars.every(bar => bar.start_seconds >= source.range.start && bar.end_seconds <= source.range.end));
+  assert.deepEqual(await s.summary(), before);
+});
+
+test("reference playback and manual downbeat are bound to the selected source", async t => {
+  const f = await fixture(t);
+  const { root, s } = f;
+  const file = path.join(root, "参考首拍.wav");
+  const bytes = referenceChords();
+  await writeFile(file, bytes);
+  const old = await s.readReference(file);
+  const reading = await s.readReference(file);
+  assert.equal(old.reading_key, reading.reading_key);
+  await assert.rejects(s.referenceAudio(old.reference_id), /参考曲已切换/);
+  const playback = await s.referenceAudio(reading.reference_id);
+  try {
+    assert.equal(playback.contentType, "audio/wav");
+    assert.equal(playback.audio.size, bytes.length);
+    const first = new Response(playback.audio.stream(0, 11));
+    assert.deepEqual(Buffer.from(await first.arrayBuffer()), bytes.subarray(0, 12));
+  } finally {
+    playback.audio.release();
+  }
+  const before = await s.summary();
+  const observed = await s.extractReference(reading.reading_key, { bpm: 120, meter: "4/4" });
+  assert.ok(observed.grid);
+  const original = await s.saveReference(observed.preview_id, true);
+  await assert.rejects(s.extractReference(reading.reading_key, { downbeat_seconds: 10 }), /首拍须在分析范围内/);
+  assert.ok((await s.referenceHarmonySources()).some(source => source.bundle_id === original));
+  const marked = await s.extractReference(reading.reading_key, { bpm: 90, downbeat_seconds: 0.075 });
+  assert.equal(marked.calibration_revision, observed.calibration_revision + 1);
+  assert.equal(marked.calibration.downbeat_seconds, 0.075);
+  assert.equal(marked.bpm, 90);
+  assert.equal(marked.grid, undefined);
+  assert.equal(marked.first_bars[0].start_seconds, 0.075);
+  assert.equal(marked.first_bars[0].end_seconds, 2.7417);
+  assert.deepEqual(await s.referenceHarmonySources(), []);
+  assert.equal(s.currentReference().calibration.downbeat_seconds, 0.075);
+  assert.equal((await s.extractReference(reading.reading_key, {})).calibration_revision, marked.calibration_revision);
+  assert.deepEqual(await s.summary(), before);
+  await f.reopen();
+  const reopened = f.s;
+  const reopenedBefore = await reopened.summary();
+  const recovered = await reopened.readReference(file);
+  assert.equal(recovered.calibration.downbeat_seconds, 0.075);
+  const cleared = await reopened.extractReference(recovered.reading_key, { downbeat_seconds: null });
+  assert.equal(cleared.calibration.downbeat_seconds, undefined);
+  assert.equal(cleared.calibration_revision, marked.calibration_revision + 1);
+  assert.deepEqual(await reopened.summary(), reopenedBefore);
+});
+
+test("reference segments share the original media and keep independent calibration and A/B provenance", async t => {
+  const f = await fixture(t);
+  const { root, s } = f;
+  const file = path.join(root, "分段参考.wav");
+  const bytes = referenceChords({ slowerAfterFive: true });
+  await writeFile(file, bytes);
+  const { addedTrack: bass } = await s.add("贝斯", "gm.acoustic_bass");
+  const before = await s.appendNote(bass, 38, 0, 4, 68, (await s.summary()).revision);
+  const original = await s.readReference(file);
+  assert.equal(original.duration_seconds, 10);
+  const openingRange = { start: 0, end: 4.5 };
+  const laterRange = { start: 4.5, end: 10 };
+  const opening = await s.readReferenceRange(original.reference_id, openingRange);
+  const first = await s.extractReference(opening.reading_key, { bpm: 120, meter: "4/4", downbeat_seconds: 0 });
+  const firstId = await s.saveReference(first.preview_id, true);
+  const later = await s.readReferenceRange(original.reference_id, laterRange);
+  assert.equal(later.reference_id, original.reference_id);
+  assert.notEqual(later.reading_key, opening.reading_key);
+  assert.deepEqual(later.range, laterRange);
+  assert.equal(later.calibration.downbeat_seconds, undefined);
+  const list = await s.command("/read list");
+  assert.ok(list.includes(opening.reading_key) && list.includes(later.reading_key), list);
+  assert.match(await s.command("/read fix " + later.reading_key.slice(0, 16) + " bpm=110"), /音频 ID 存在歧义/);
+  assert.equal(s.currentReference().calibration.bpm, undefined);
+  await assert.rejects(s.readReferenceRange(original.reference_id, { start: 8, end: 12 }), /录音内/);
+  await assert.rejects(s.extractReference(opening.reading_key, {}), /参考曲已切换/);
+  assert.equal(s.currentReference().reading_key, later.reading_key);
+  const playback = await s.referenceAudio(later.reference_id);
+  try { assert.equal(playback.audio.size, bytes.length); } finally { playback.audio.release(); }
+  const second = await s.extractReference(later.reading_key, { bpm: 96, meter: "4/4", downbeat_seconds: 5 });
+  const secondId = await s.saveReference(second.preview_id, true);
+  assert.notEqual(firstId, secondId);
+  const sources = await s.referenceHarmonySources();
+  assert.equal(sources[0].source_sha256, sources[1].source_sha256);
+  assert.deepEqual(sources.find(source => source.bundle_id === firstId).analyzed_range_seconds, openingRange);
+  assert.deepEqual(sources.find(source => source.bundle_id === secondId).analyzed_range_seconds, laterRange);
+  assert.deepEqual((await s.readReferenceRange(original.reference_id, null)).range, original.range);
+  const preview = await s.previewBass(bass, 0, 2, [], before.revision, {
+    bundle_id: secondId, start_bar: 0, calibration_revision: second.calibration_revision,
+  });
+  assert.deepEqual(preview.report.reference_harmony.source_range_seconds, { start: 5, end: 10 });
+  const active = await s.readReferenceRange(original.reference_id, laterRange);
+  assert.equal(active.calibration.downbeat_seconds, 5);
+  await s.extractReference(active.reading_key, { bpm: 100 });
+  await assert.rejects(s.applyBassPreview(preview.report.candidate_id), /bass_preview_reference_changed/);
+  assert.equal((await s.summary()).revision, before.revision);
+  await f.reopen();
+  const reopened = f.s;
+  assert.deepEqual((await reopened.referenceHarmonySources()).map(source => source.bundle_id), [firstId]);
+  const reselected = await reopened.readReference(file);
+  assert.equal((await reopened.readReferenceRange(reselected.reference_id, laterRange)).calibration.bpm, 100);
+});
+
 test("cancelled range rendering keeps the previously cached preview usable", async (t) => {
   const { s } = await fixture(t);
   const added = await s.add("钢琴", "gm.piano");
@@ -820,8 +1098,18 @@ test("long song auditions stream the requested bytes and survive the next render
   const tail = fetch({Range:`bytes=${bytes.size - 8}-`});
   assert.equal(tail.status, 206);
   assert.deepEqual(new Uint8Array(await tail.arrayBuffer()), new Uint8Array(8));
+  // A reference source has its own slot alongside the current mix and the two A/B versions.
+  const mini = Uint8Array.of(1, 2, 3);
+  const previousReference = media.issue(mini, "song", "audio/flac");
+  media.issue(mini, "song");
+  media.issue(mini, "song");
+  const reference = media.issue(mini, "song", "audio/flac");
+  assert.equal(fetch().status, 200);
+  assert.equal(media.fetch(new Request(previousReference)).status, 404);
+  assert.equal(media.fetch(new Request(reference, { method: "HEAD" })).headers.get("content-type"), "audio/flac");
   media.clear("song");
   assert.equal(fetch().status, 404);
+  assert.equal(media.fetch(new Request(reference)).status, 404);
 });
 
 // Opt in explicitly. Each case uses a synthetic project and the same worker/tools as desktop chat.
@@ -881,9 +1169,18 @@ test("live model resolves this track using the submitted selection and respects 
     const b = (await s.add("合成贝斯", "gm.synth_bass")).addedTrack;
     for (const id of [a, b]) await s.gain(id, -6, (await s.summary()).revision);
     const before = await s.summary();
-    const reply = await s.chat(prompt, config, () => {}, undefined, undefined, {
+    let streamed = "";
+    const reply = await s.chat(prompt, config, delta => { streamed = (streamed + delta).slice(0, 500); }, undefined, undefined, {
       selection: kind === "none" ? undefined : { track_id: b, revision: before.revision },
       signal: AbortSignal.timeout(90000),
+    }).catch(async error => {
+      const after = await s.summary();
+      t.diagnostic(JSON.stringify({ model: config.modelId, scenario: kind, failure: error.code ?? error.name,
+        revisions: [before.revision, after.revision], gains: after.tracks.map(track => track.mix.volume_db),
+        appliedWrites: events.filter(event => event.appliedRevision !== undefined).length,
+        reply: error.text?.slice(0, 500) || streamed,
+      }));
+      throw error;
     });
     const after = await s.summary();
     const gains = [a, b].map(id => after.tracks.find(tr => tr.track_id === id).mix.volume_db);

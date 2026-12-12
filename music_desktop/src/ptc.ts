@@ -96,9 +96,11 @@ export async function runProgram(
   }
 }
 
-// Replanning after a partial write may reorder JSON keys or use a newer expected revision.
-export function writeFingerprint(name: string, args: Record<string, unknown>) {
-  const { expected_revision: _, ...operation } = args;
+function mixUpdate(name: string, args: Record<string, unknown>) {
+  return name === "music_mix" && (args.action === undefined || args.action === "update");
+}
+
+function hashOperation(name: string, operation: Record<string, unknown>) {
   const encoded = JSON.stringify([name, operation], (_key, v) =>
     v && typeof v === "object" && !Array.isArray(v)
       ? Object.fromEntries(
@@ -109,4 +111,25 @@ export function writeFingerprint(name: string, args: Record<string, unknown>) {
       : v,
   );
   return createHash("sha256").update(encoded).digest("hex");
+}
+
+// A reopened task can have a new session, revision and request ID for the same mix change.
+export function writeFingerprint(name: string, args: Record<string, unknown>) {
+  const { expected_revision: _, ...operation } = args;
+  if (mixUpdate(name, args)) {
+    delete operation.session_id;
+    delete operation.operation_id;
+  }
+  return hashOperation(name, operation);
+}
+
+export function hasWriteFingerprint(writes: ReadonlySet<string>, key: string, name: string, args: Record<string, unknown>) {
+  if (writes.has(key)) return true;
+  if (!mixUpdate(name, args)) return false;
+  const { action, expected_revision: _, ...params } = args;
+  const explicit = { ...params, action: "update" };
+  return writes.has(writeFingerprint(name, action === undefined ? explicit : params)) ||
+    // Older recovery records included the transport fields in their hashes.
+    ((params.session_id !== undefined || params.operation_id !== undefined) &&
+      (writes.has(hashOperation(name, params)) || writes.has(hashOperation(name, explicit))));
 }

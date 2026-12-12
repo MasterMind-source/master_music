@@ -1,5 +1,5 @@
-import { missingReceipt, requestedGain, type TurnSnapshot } from "./chat-verification.ts";
-import { programTool, PROGRAM, runProgram, writeFingerprint } from "./ptc.ts";
+import { confirmedGainReply, exactGainEdit, matchesVelocityPlan, missingReceipt, requestedGain, requestedVelocity, type Operation, type TurnSnapshot } from "./chat-verification.ts";
+import { hasWriteFingerprint, programTool, PROGRAM, runProgram, writeFingerprint } from "./ptc.ts";
 import { fork, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, rename, rm } from "node:fs/promises";
@@ -27,6 +27,7 @@ import {
   writeJsonAtomic,
   type ChatConfig,
   type ChatHistory,
+  type ConfirmedWrite,
   type ContextAnchors,
   type HistoryMessage,
 } from "./context-manager.ts";
@@ -50,6 +51,7 @@ const actionLabels: Record<string, string> = {
   update: "更新参数",
   save: "保存工程",
   set_timeline: "设置时间线",
+  adjust_velocity: "调整选区力度",
 };
 const toolLabels: Record<string, string> = {
   music_project: "管理工程",
@@ -123,6 +125,7 @@ function unscopedSummary(
     (params.view === "summary" || params.view === undefined) &&
     ![
       "track_id",
+      "track_name",
       "start_bar",
       "end_bar",
       "start_beat",
@@ -139,6 +142,12 @@ function failureError(failure: ChatFailure, text?: string) {
     retryable: failure.retryable,
     resume: failure.resume,
   });
+}
+
+function confirmedVolume(name: string, args: Record<string, unknown>, body: Record<string, unknown>) {
+  if (name !== "music_mix" || typeof args.volume_db !== "number") return;
+  const gain = (body.mix as { gain_db?: number } | undefined)?.gain_db;
+  if (typeof gain === "number" && Number.isFinite(gain)) return gain;
 }
 
 const userMessage = (text: string): HistoryMessage => ({
@@ -334,6 +343,8 @@ export async function createDesktopChat(
       }));
     };
     let initialSnapshot: TurnSnapshot | undefined;
+    let velocityEdit: ReturnType<typeof requestedVelocity>;
+    let resumedGainReply: string | undefined;
     let terminal: Terminal = { type: "aborted" };
     let manualEdits: ManualEdit[] = [];
     let worker: ChildProcess | undefined;
@@ -344,9 +355,25 @@ export async function createDesktopChat(
     let interruptedWrite = history.interruptedWrite;
     let selection: HistoryMessage["selection"];
     const completedProgramWrites = new Set<string>();
+    const directlyWritten = new Set<string>();
     const writtenPrograms = new Set<string>();
-    let recoveringProgram = false;
+    const confirmedWrites: ConfirmedWrite[] = [];
+    const confirmedReads: Operation[] = [];
+    let recoveringWrites = false;
+    let resumedRecovery = false;
     let recoveryRequest = text;
+    function recoveryRecord(dispatched?: { key: string; program?: string }): ChatHistory["ptcRecovery"] {
+      const writes = [...new Set([...completedProgramWrites, ...directlyWritten, ...(dispatched ? [dispatched.key] : [])])];
+      if (writes.length) return {
+        request: recoveryRequest,
+        lastRequest: text === recoveryRequest ? undefined : text,
+        selection,
+        writes,
+        programs: [...new Set([...writtenPrograms, ...(dispatched?.program ? [dispatched.program] : [])])],
+        receipts: confirmedWrites.slice(-32),
+        reads: confirmedReads.slice(-32),
+      };
+    }
     if (!turn.cancelled) {
       try {
         if (!config.modelId || !config.baseUrl)
@@ -364,14 +391,39 @@ export async function createDesktopChat(
         await mkdir(home, { recursive: true, mode: 0o700 });
         const state = await snapshot(options.selection);
         initialSnapshot = state;
+        velocityEdit = options.readOnly ? undefined : requestedVelocity(text, state);
         selection = state.selection;
         const recovery = history.ptcRecovery;
-        if (recovery && (text === recovery.request || text.startsWith("请基于当前工程状态继续上一项工作。")) &&
+        const continuedRequest = text.match(/^请基于当前工程状态继续上一项工作。[^\n]*\n原请求：([\s\S]*)$/u)?.[1];
+        const resumes = (request: string) => {
+          const excerpt = request.slice(0, 600);
+          return text === request || continuedRequest === excerpt || continuedRequest?.startsWith(excerpt + "\n此前回复节选：");
+        };
+        if (!options.readOnly && recovery && (resumes(recovery.request) || (recovery.lastRequest && resumes(recovery.lastRequest))) &&
             JSON.stringify(selection) === JSON.stringify(recovery.selection)) {
           recoveryRequest = recovery.request;
-          recoveringProgram = true;
+          recoveringWrites = true;
+          resumedRecovery = true;
           for (const key of recovery.programs ?? []) writtenPrograms.add(key);
           for (const key of recovery.writes) completedProgramWrites.add(key);
+          for (const receipt of recovery.receipts ?? []) {
+            confirmedWrites.push(receipt);
+            // Recover a previously confirmed gain even when only its old session-bound hash was saved.
+            if (receipt.tool === "music_mix" && ["", "update"].includes(receipt.action) &&
+                receipt.track_id && Number.isFinite(receipt.volume_db)) {
+              completedProgramWrites.add(writeFingerprint("music_mix", {
+                track_id: receipt.track_id, volume_db: receipt.volume_db,
+              }));
+            }
+          }
+          confirmedReads.push(...(recovery.reads ?? []));
+          const edit = options.readOnly ? undefined : exactGainEdit(recoveryRequest, state);
+          const prior = edit && confirmedWrites.find(write => write.requested_gain && write.track_id === edit.track.track_id);
+          if (edit && prior?.volume_db !== undefined) {
+            resumedGainReply = `上次已将「${edit.track.name}」的音量调到 ${prior.volume_db} dB。`;
+            if (edit.track.volume_db !== prior.volume_db)
+              resumedGainReply += `当前音量为 ${edit.track.volume_db} dB，继续调整时请指定新的目标值。`;
+          }
         }
         if (options.selection?.verify && "selection_unavailable" in state && state.selection_unavailable)
           throw Error("原选区已不存在，请重新选择目标后发送。");
@@ -381,7 +433,17 @@ export async function createDesktopChat(
         );
         const anchors = await getAnchors();
         mark("snapshot-ready");
-        if (!turn.cancelled) {
+        if (!turn.cancelled && resumedGainReply) {
+          terminal = {
+            type: "done", text: resumedGainReply,
+            current: [userMessage(text), { role: "assistant", content: resumedGainReply, source: "engine-receipt" }],
+          };
+        } else if (!turn.cancelled && velocityEdit?.clarification) {
+          terminal = {
+            type: "done", text: velocityEdit.clarification,
+            current: [userMessage(text), { role: "assistant", content: velocityEdit.clarification }],
+          };
+        } else if (!turn.cancelled) {
           worker = fork(path.join(resources, "pi-worker.mjs"), [], {
             execPath: runtime,
             execArgv: [],
@@ -404,8 +466,9 @@ export async function createDesktopChat(
             type: "prompt", timing, readOnly: options.readOnly,
             text,
             replyStyle,
+            recoveredWrites: confirmedWrites.slice(),
             history: { ...history, lastTurnOutcome: history.lastTurnOutcome && { ...history.lastTurnOutcome, activity: undefined }, turnOutcomes: undefined },
-            state,
+            state: velocityEdit?.plan ? { ...state, requested_velocity_edit: velocityEdit.plan } : state,
             anchors,
             manualEdits,
             config,
@@ -428,10 +491,35 @@ export async function createDesktopChat(
       }
     }
     turn.committing = true;
-    if (!turn.cancelled && terminal.type === "done" && initialSnapshot && !options.readOnly) {
+    if (!turn.cancelled && terminal.type === "done" && initialSnapshot && !options.readOnly && !resumedGainReply) {
       const requirement = turn.activity.corrections.at(-1) ?? text;
-      const missing = missingReceipt(requirement, terminal.text ?? partial, initialSnapshot,
-        settlements.filter(s => s.result && !s.result.isError && !s.uncertainWrite).map(s => s.call));
+      const confirmed = settlements.filter(s => s.result && !s.result.isError && !s.uncertainWrite);
+      const scopedVelocity = !turn.activity.corrections.length && velocityEdit?.plan;
+      const success = scopedVelocity && confirmed.find(s => matchesVelocityPlan(s.call, scopedVelocity));
+      if (success) {
+        const receipt = JSON.parse((success.result!.content as { type: string; text: string }[])[0].text);
+        const changed = receipt.notes_changed ? `已调整 ${receipt.notes_changed} 个音符` : "力度无变化";
+        const skipped = receipt.boundary_notes_skipped ? `，保留了 ${receipt.boundary_notes_skipped} 个跨界音符` : "";
+        const answer = `「${velocityEdit!.trackName}」第 ${scopedVelocity.start_bar + 1}–${scopedVelocity.end_bar} 小节${changed}${skipped}。`;
+        terminal = { ...terminal, text: answer, current: [
+          ...(terminal.current ?? [userMessage(text)]).filter(m =>
+            m.role !== "assistant" || Array.isArray(m.content) && m.content.some(p => p.type === "toolCall")),
+          { role: "assistant", content: answer },
+        ] };
+      }
+      const rejectedVelocity = scopedVelocity && !success && settlements.find(s =>
+        s.result?.isError && matchesVelocityPlan(s.call, scopedVelocity));
+      const rejectionCode = rejectedVelocity
+        ? JSON.parse((rejectedVelocity.result!.content as { text: string }[])[0].text).error_code
+        : undefined;
+      const missing = scopedVelocity && !success
+        ? rejectionCode === "locked_scope_violation" ? "目标小节有锁定区间"
+          : rejectionCode === "stale_expected_revision" ? "等待修改时工程已经更新，请核对音轨和小节"
+          : "没有收到与目标轨道、小节和力度增量相符的成功回执"
+        : missingReceipt(requirement, terminal.text ?? partial, initialSnapshot, [
+            ...(!turn.activity.corrections.length ? confirmedReads : []),
+            ...confirmed.map(s => s.call),
+          ]);
       if (missing) {
         // Do not persist an unsupported success claim as evidence for future turns.
         terminal = { ...terminal, type: "failure", text: "",
@@ -475,9 +563,12 @@ export async function createDesktopChat(
       status === "aborted" || failure.code === "model_output_limit" ? answer : "",
     );
     if (selection && current[0]?.role === "user") current[0] = { ...current[0], selection };
+    const unfinishedWrites = status !== "completed" || settlements.some(s => s.uncertainWrite ||
+      s.call.name === PROGRAM && s.wrote && s.result?.isError);
     const next: ChatHistory = {
       ...history,
-      ptcRecovery: (status !== "completed" || settlements.some(s=>s.call.name===PROGRAM && s.wrote && s.result?.isError)) && completedProgramWrites.size ? {request:recoveryRequest, selection, writes:[...completedProgramWrites],programs:[...writtenPrograms]} : undefined,
+      ptcRecovery: unfinishedWrites ? recoveryRecord() ?? history.ptcRecovery
+        : resumedRecovery ? undefined : history.ptcRecovery,
       interruptedWrite,
       messages: repairHistory([
         ...(terminal.history ?? history.messages),
@@ -699,7 +790,6 @@ export async function createDesktopChat(
         const event = {type:"tool-event" as const,summary:"",turnId:turn.id,callId:m.id,name:PROGRAM,label:"运行音乐程序",startedAt:Date.now()};
         stage(event.label);toolEvent({...event,phase:"start"});
         const receipts: Record<string,unknown>[] = [];
-        const writes = new Set<string>();
         const sourceKey = typeof m.params?.code === "string" ? writeFingerprint(PROGRAM,{code:m.params.code}) : "";
         let next = expected;
         let output: unknown, error: string | undefined;
@@ -712,25 +802,33 @@ export async function createDesktopChat(
             if (++programSteps > 128) throw Error("ptc_turn_call_limit");
             if (!Object.hasOwn(v2ToolSchemas,name) || name==="music_batch") throw Error("ptc_use_individual_music_tools");
             const key = !isReadOnlyMusicTool(name,args) ? writeFingerprint(name,args) : undefined;
-            if (key && completedProgramWrites.has(key)) throw Error("ptc_write_already_dispatched: inspect state and resume remaining steps");
+            if (key && (hasWriteFingerprint(completedProgramWrites, key, name, args) ||
+                (recoveringWrites && hasWriteFingerprint(directlyWritten, key, name, args))))
+              throw Error("ptc_write_already_dispatched: inspect state and resume remaining steps");
             let body: Record<string,unknown> | undefined;
             const subId = randomUUID();
             next = await handleTool({name,id:subId,params:args,correction:m.correction},next,
               {id:m.id,sourceKey,accept:value=>{body=value}});
             const sub = settlements[settlements.length-1];
-            if (key && (sub.wrote || sub.uncertainWrite)) {writes.add(key);entry.wrote=true}
+            if (key && sub.wrote) {
+              completedProgramWrites.add(key);
+              writtenPrograms.add(sourceKey);
+              entry.wrote = true;
+            }
             if (sub.uncertainWrite) entry.uncertainWrite=true;
             receipts.push({step:receipts.length+1,tool:name,action:String(args.action??args.view??"").slice(0,64),
               ...(typeof args.track_id==="string"?{track_id:args.track_id.slice(0,128)}:{}),
               revision:next,status:body?.status,error_code:body?.error_code,
+              current_revision:body?.current_revision,
+              volume_db: body?.status === "succeeded" ? confirmedVolume(name, args, body) : undefined,
               ...Object.fromEntries(["track_id","clip_id","region_id","checkpoint_id","artifact","recovery_hint"].flatMap(k=>
                 typeof body?.[k]==="string"?[[k,body[k].slice(0,200)]]:[]))});
             if (!body || sub.result?.isError) throw Error(String(body?.error_code ?? body?.status ?? "tool_failed"));
             return body;
           });
         } catch(e) {error = String((e as Error).message).slice(0,400)}
-        finally {programAbort=undefined;if(writes.size) writtenPrograms.add(sourceKey);for(const key of writes) completedProgramWrites.add(key)}
-        if (error && writes.size) recoveringProgram = true;
+        finally {programAbort=undefined}
+        if (error && entry.wrote) recoveringWrites = true;
         const result = {status:error?"failed":"succeeded",...(error?{error_code:error,partial_write:!!entry.wrote}:{output}),steps:receipts};
         entry.result={role:"toolResult",toolCallId:m.id,toolName:PROGRAM,content:[{type:"text",text:JSON.stringify(result)}],isError:!!error,timestamp:Date.now()};
         toolEvent({...event,phase:error?"error":"done",durationMs:Date.now()-event.startedAt,...(error?{errorCode:error}:{})});
@@ -749,6 +847,7 @@ export async function createDesktopChat(
             ? { ...m.params, steps: normalizeBatchSteps(m.params.steps) }
             : m.params;
         const write = !isReadOnlyMusicTool(m.name, params);
+        const writeKey = write ? writeFingerprint(m.name, params) : undefined;
         const gainTrack = initialSnapshot && !turn.activity.corrections.length ? requestedGain(text, initialSnapshot).track : undefined;
         const gainSteps = m.name === "music_mix" ? [params] : m.name === "music_batch"
           ? params.steps.filter((s: Record<string, unknown>) => s.op === "music_mix_update" || s.op === "mix_update") : [];
@@ -789,21 +888,24 @@ export async function createDesktopChat(
             body = { status: "rejected", error_code: "plan_superseded", retryable: false };
           } else if (write && options.readOnly) {
             body = { status: "rejected", error_code: "read_only_explanation", retryable: false };
+          } else if (write && velocityEdit?.plan && !turn.activity.corrections.length &&
+              (!matchesVelocityPlan(entry.call, velocityEdit.plan) ||
+                settlements.some(s => s !== entry && (s.wrote || s.result && !s.result.isError) && matchesVelocityPlan(s.call, velocityEdit?.plan)))) {
+            body = { status: "rejected", error_code: "velocity_target_mismatch_or_already_applied", retryable: false,
+              recovery_hint: "use_the_editor_resolved_requested_velocity_edit_once" };
           } else if (gainTrack && gainSteps.some((s: Record<string, unknown>) => s.volume_db !== undefined && s.track_id !== gainTrack.track_id)) {
             body = { status: "rejected", error_code: "gain_target_mismatch", retryable: false };
-          } else if (!program && write && (completedProgramWrites.has(writeFingerprint(m.name, params)) ||
-            (recoveringProgram && m.name === "music_batch"))) {
+          } else if (!program && writeKey && (hasWriteFingerprint(completedProgramWrites, writeKey, m.name, params) ||
+            (recoveringWrites && (m.name === "music_batch" || hasWriteFingerprint(directlyWritten, writeKey, m.name, params))))) {
             body = { status: "rejected", error_code: "ptc_write_already_dispatched", retryable: false,
               recovery_hint: "inspect receipts and dispatch remaining individual steps" };
           } else if (write && interruptedWrite) {
             body = { status: "rejected", error_code: "write_interrupted", retryable: false,
               recovery_hint: "read_current_session_summary_before_any_write" };
           } else {
-            if (write && (!markedWrite || program || recoveringProgram)) {
-              const record = program || completedProgramWrites.size ? {request:recoveryRequest,selection,programs:[...new Set([...writtenPrograms,...(program ? [program.sourceKey] : [])])],
-                writes:[...new Set([...completedProgramWrites,...settlements.filter(e=>e.parentProgram && (e.wrote || e.uncertainWrite))
-                  .map(e=>writeFingerprint(e.call.name,e.call.arguments)),writeFingerprint(m.name,params)])]} : undefined;
-              await writeJsonAtomic(receiptFile, { turnId: turn.id, text, selection, ptcRecovery:record });
+            if (writeKey) {
+              const record = recoveryRecord({ key: writeKey, program: program?.sourceKey });
+              await writeJsonAtomic(receiptFile, { turnId: turn.id, text, selection, ptcRecovery: record });
               markedWrite = true;
             }
             if (turn.cancelled || (m.correction ?? 0) < correction) {
@@ -830,11 +932,8 @@ export async function createDesktopChat(
         const isError = body.status !== "succeeded" || !!body.error_code;
         const uncertainWrite = write && needsRecovery(body);
         entry.uncertainWrite = uncertainWrite;
-        entry.wrote = write && (!isError || uncertainWrite);
-        // A resumed program can finish its remaining edits via direct tools. Keep those
-        // receipts too if another model failure forces this same request to resume again.
-        if (!program && recoveringProgram && entry.wrote)
-          completedProgramWrites.add(writeFingerprint(m.name, params));
+        entry.wrote = write && ((!isError && !(params.action === "adjust_velocity" && body.notes_changed === 0)) || uncertainWrite);
+        if (!program && writeKey && entry.wrote) directlyWritten.add(writeKey);
         const result = slimToolResponse(m.name, body);
         entry.result = {
           role: "toolResult",
@@ -849,10 +948,54 @@ export async function createDesktopChat(
         if (acceptedRevision !== undefined && unscopedSummary(m.name, params) && Array.isArray(body.tracks))
           interruptedWrite = undefined;
         const next = acceptedRevision ?? expected;
+        const trackId = typeof params.track_id === "string" ? params.track_id : undefined;
+        const volume = !isError ? confirmedVolume(m.name, params, body) : undefined;
+        if (entry.wrote && acceptedRevision !== undefined) confirmedWrites.push({
+          tool: m.name,
+          action: String(params.action ?? "").slice(0, 64),
+          revision: acceptedRevision,
+          track_id: trackId?.slice(0, 128),
+          volume_db: volume,
+          requested_gain: volume !== undefined && initialSnapshot && !turn.activity.corrections.length &&
+            confirmedGainReply(recoveryRequest, initialSnapshot, entry.call, body, "concise") ? true : undefined,
+        });
+        if (!write && !isError) confirmedReads.push({
+          name: m.name,
+          arguments: Object.fromEntries(["action", "view"].flatMap(key =>
+            typeof params[key] === "string" ? [[key, params[key].slice(0, 64)]] : [])),
+        });
         mark("tool-finished", { tool: m.name, durationMs: Date.now() - event.startedAt });
         if (entry.wrote) onEdit?.(next);
+        const midiPage = !isError && m.name === "music_inspect" && body.report_kind === "midi_event_page"
+          ? body as {
+            track_id: string; track_number: number; name: string; clip_id?: string;
+            beat_range?: { start: number; end: number }; bar_range?: { start_bar: number; end_bar: number };
+            event_kind: "notes" | "cc"; events: unknown[]; page: {total: number}; range_disjoint: boolean;
+          } : undefined;
+        const bars = midiPage?.bar_range;
+        const beatRange = midiPage?.beat_range;
+        const location = midiPage && !midiPage.range_disjoint && typeof midiPage.track_id === "string" ? {
+          track_id: midiPage.track_id,
+          ...(typeof midiPage.clip_id === "string" ? { clip_id: midiPage.clip_id } : {}),
+          ...(beatRange && Number.isFinite(beatRange.start) && Number.isFinite(beatRange.end) &&
+            beatRange.start >= 0 && beatRange.end > beatRange.start ? { beat_range: { start: beatRange.start, end: beatRange.end } } : {}),
+        } : undefined;
+        const track = volume !== undefined && initialSnapshot?.tracks?.find(t => t.track_id === trackId);
         toolEvent({
           ...event,
+          ...(volume !== undefined && trackId ? {
+            label: "调整音量",
+            summary: `${track ? "「" + track.name + "」" : trackId} · ${volume} dB`,
+            location: { track_id: trackId },
+          } : {}),
+          ...(midiPage ? {
+            label: midiPage.event_kind === "cc" ? "读取 MIDI CC" : "读取 MIDI 音符",
+            summary: [`第 ${midiPage.track_number} 轨「${String(midiPage.name).slice(0, 72)}」`,
+              bars && `第 ${bars.start_bar + 1}–${bars.end_bar} 小节`,
+              midiPage.range_disjoint ? "范围与片段未相交" : `本页 ${midiPage.events.length} 项，共 ${midiPage.page.total} 项`]
+              .filter(Boolean).join(" · "),
+            location,
+          } : {}),
           phase: isError ? "error" : "done",
           durationMs: Date.now() - event.startedAt,
           ...(uncertainWrite ? { needsReview: true } : {}),

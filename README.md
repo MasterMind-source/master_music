@@ -14,10 +14,10 @@
 
 | 平台 | 安装包 | 安装方式 |
 | :--- | :--- | :--- |
-| Windows x64 | **[下载 Windows 安装程序][windows-setup]** · 400 MiB | 双击安装程序，完成后从开始菜单打开 Master Music。 |
-| Fedora 43 x86_64 | **[下载 Fedora RPM][fedora-rpm]** · 244 MiB | 在下载目录运行 `sudo dnf install ./master-music-desktop-0.1.0-1.fc43.x86_64.rpm`。 |
+| Windows x64 | **[下载 Windows 安装程序][windows-setup]** | 双击安装程序，完成后从开始菜单打开 Master Music。 |
+| Fedora 43 x86_64 | **[下载 Fedora RPM][fedora-rpm]** | 在下载目录运行 `sudo dnf install ./master-music-desktop-0.1.1-1.fc43.x86_64.rpm`。 |
 
-当前为 **0.1.0 预览版**。Windows 安装包经 Windows 10 x64 实机验收，使用未签名的开发构建。安装包内含桌面应用和音频引擎，直接安装即可创作。macOS、Debian 和 Ubuntu 可使用[源码启动](#从源码启动)。
+当前为 **0.1.1 预览版**。Windows 安装包为未签名的开发构建。安装包内含桌面应用和音频引擎。macOS、Debian 和 Ubuntu 可使用[源码启动](#从源码启动)。
 
 [版本说明][preview-release] · [SHA-256 校验文件][release-checksums] · [安装包来源与第三方组件](docs/PACKAGE_SOURCES.md)
 
@@ -112,7 +112,7 @@ npm start
 - [日常使用手册](docs/DAILY_USAGE_GUIDE.md) — 终端工作台高频命令、参考曲与扒谱引擎配置
 - [设计文档](docs/README.md) · [跨层接口与契约](contracts/README.md)
 
-[windows-setup]: https://github.com/MasterMind-source/master_music/releases/download/v0.1.0-preview/Master-Music-0.1.0-win-x64-Setup.exe
-[fedora-rpm]: https://github.com/MasterMind-source/master_music/releases/download/v0.1.0-preview/master-music-desktop-0.1.0-1.fc43.x86_64.rpm
-[preview-release]: https://github.com/MasterMind-source/master_music/releases/tag/v0.1.0-preview
-[release-checksums]: https://github.com/MasterMind-source/master_music/releases/download/v0.1.0-preview/SHA256SUMS.txt
+[windows-setup]: https://github.com/MasterMind-source/master_music/releases/download/v0.1.1-preview/Master-Music-0.1.1-win-x64-Setup.exe
+[fedora-rpm]: https://github.com/MasterMind-source/master_music/releases/download/v0.1.1-preview/master-music-desktop-0.1.1-1.fc43.x86_64.rpm
+[preview-release]: https://github.com/MasterMind-source/master_music/releases/tag/v0.1.1-preview
+[release-checksums]: https://github.com/MasterMind-source/master_music/releases/download/v0.1.1-preview/SHA256SUMS.txt

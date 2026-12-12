@@ -20,6 +20,7 @@ export const audioLearningOverridesSchema = z.object({
   bpm: audioBpmSchema.optional(),
   key_string: z.string().trim().regex(keyPattern).optional(),
   meter: audioMeterSchema.optional(),
+  downbeat_seconds: z.number().finite().nonnegative().optional(),
 }).strict();
 
 interface AudioLearningOptions {

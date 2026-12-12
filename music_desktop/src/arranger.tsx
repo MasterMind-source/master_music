@@ -1,22 +1,29 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { barAt, barBeat, beatSeconds, secondsBeat } from "./transport";
 import type {
+  AuditionLoudnessReading,
+  BassComparison,
   Summary,
   Track,
   Clip,
   Region,
   Checkpoint,
   ImportedSample,
+  ReferenceHarmonyChoice,
+  ReferenceHarmonySource,
+  ReferenceRange,
 } from "./desktop-types";
+import { AuditionNotes, auditionPoint, type AuditionNote } from "./audition-notes";
 import { PianoRoll } from "./piano-roll";
-import type { EditorSelection, MusicInvariantsView } from "./sync-types";
-export const colors = [
-  "#e4e4e7",
-  "#eeeeef",
-  "#dcdcdf",
-  "#f4f4f5",
-  "#e8e8ea",
-  "#d4d4d8",
+import { ReferenceSetup } from "./reference-setup";
+import type { EditorSelection, MusicInvariantsView, TimelineLocation } from "./sync-types";
+export const trackShades = [
+  "#d8d8d8",
+  "#ececec",
+  "#cecece",
+  "#e4e4e4",
+  "#d2d2d2",
+  "#eeeeee",
 ];
 type Lane = { track: Track; clips: Clip[]; regions: Region[] };
 type Pick = { explicit?: true; track: string; clip?: string; region?: string };
@@ -91,22 +98,39 @@ function barSpan(start: number, end: number) {
   return `${Number((start + 1).toFixed(2))}–${Number(end.toFixed(2))} 小节`;
 }
 
+function sourceTimeSpan({ start, end }: ReferenceRange) {
+  return `${start.toFixed(2)}–${end.toFixed(2)} 秒`;
+}
+
+function auditionLevel(reading: AuditionLoudnessReading) {
+  const peak = reading.true_peak_dbtp === null ? "" : ` · 真峰值 ${reading.true_peak_dbtp.toFixed(1)} dBTP`;
+  switch (reading.status) {
+    case "ok": return `${reading.integrated_lufs.toFixed(1)} LUFS${peak}`;
+    case "silence": return "静音";
+    case "too_short": return "试听少于 0.4 秒" + peak;
+    case "below_gate": return "响度低于测量门限" + peak;
+    case "unavailable": return reading.reason === "decoder_unavailable" ? "FFmpeg 不可用" : "测量未完成";
+  }
+}
+
 export function Arranger({
   id,
   generation,
   invariants,
   selection,
-  chatSelection,
+  onChatSelection,
   onAdd,
   onRebind,
+  onUseAuditionNote,
 }: {
   id: string;
   generation: number;
   invariants?: MusicInvariantsView;
-  selection?: { track: string; click: number };
-  chatSelection: React.RefObject<EditorSelection | undefined>;
+  selection?: { track: string; click: number; location?: TimelineLocation };
+  onChatSelection: (id: string, selection?: EditorSelection, name?: string) => void;
   onAdd: () => void;
   onRebind: (t: Track) => void;
+  onUseAuditionNote: (text: string) => void;
 }) {
   const [lanes, setLanes] = useState<Lane[]>([]),
     [rev, setRev] = useState(0),
@@ -122,7 +146,7 @@ export function Arranger({
     [editing, setEditing] = useState(false),
     [zoom, setZoom] = useState<number>(saved.zoom ?? 18);
   useEffect(() => {
-    if (selection) {
+    if (selection && !selection.location) {
       setPick({ explicit: true, track: selection.track });
       setEditing(false);
     }
@@ -130,7 +154,7 @@ export function Arranger({
   const [origin, setOrigin] = useState<number>(saved.origin ?? 0),
     [head, setHead] = useState<number>(saved.head ?? 0);
   const [snapMode, setSnapMode] = useState<Snap>("quarter");
-  const [popover, setPopover] = useState<"timeline" | "checkpoints">();
+  const [popover, setPopover] = useState<"timeline" | "checkpoints" | "velocity" | "bass" | "reference">();
   const [checkpoints, setCheckpoints] = useState<Checkpoint[]>([]);
   const [restoreId, setRestoreId] = useState<string>();
   function snap(value: number) {
@@ -177,6 +201,7 @@ export function Arranger({
   const scopeTrack = selectedOnly ? pick?.track : undefined;
   const [rangePreview, setRangePreview] = useState<[number, number]>();
   const audio = useRef<HTMLAudioElement>(null);
+  const referenceAudio = useRef<HTMLAudioElement>(null);
   const [playing, setPlaying] = useState(false);
   const [transport, setTransport] = useState<{ range: [number, number]; loop: boolean }>(() => {
     try {
@@ -190,10 +215,12 @@ export function Arranger({
       return { range: [1, 4], loop: false };
     }
   });
+  const [rangeChosen, setRangeChosen] = useState(false);
   function setAuditionRange(range: [number, number], loop = transport.loop) {
     if (range[0] !== transport.range[0] || range[1] !== transport.range[1])
       audio.current?.pause();
     setTransport({ range, loop });
+    setRangeChosen(true);
   }
   function itemRange(start: number, end: number): [number, number] {
     return [
@@ -210,6 +237,10 @@ export function Arranger({
     range: string;
     trackId?: string;
     trackName?: string;
+    comparisonId?: string;
+    variant?: "original" | "candidate";
+    seekTo?: number;
+    stayPaused?: boolean;
   }>();
   const [rendering, setRendering] = useState(false);
   useEffect(() => {
@@ -309,6 +340,39 @@ export function Arranger({
   }, [pick, zoom, origin, head, id, playing]);
   const [error, setError] = useState(""),
     [busy, setBusy] = useState(false);
+  const [velocityStatus, setVelocityStatus] = useState("");
+  const [bassComparison, setBassComparison] = useState<BassComparison & { trackName: string }>();
+  const [bassApplied, setBassApplied] = useState<{ trackId: string; revision: number }>();
+  const [matchLoudness, setMatchLoudness] = useState(false);
+  const [bassStatus, setBassStatus] = useState("");
+  const [bassChords, setBassChords] = useState("");
+  const [bassReferences, setBassReferences] = useState<ReferenceHarmonySource[]>();
+  const [bassReferencesFailed, setBassReferencesFailed] = useState(false);
+  const [bassReferenceId, setBassReferenceId] = useState("");
+  const [bassReferenceStart, setBassReferenceStart] = useState("1");
+  const bassReference = bassReferences?.find(reference => reference.bundle_id === bassReferenceId);
+  const selectedBarCount = transport.range[1] - transport.range[0] + 1;
+  const referenceLast = Number(bassReferenceStart) + transport.range[1] - transport.range[0];
+  const fittingReferenceRanges = bassReference?.usable_bar_ranges.filter(range => range.end_bar - range.start_bar >= selectedBarCount) ?? [];
+  const validReference = !!bassReference && Number.isSafeInteger(Number(bassReferenceStart)) &&
+    fittingReferenceRanges.some(range => Number(bassReferenceStart) - 1 >= range.start_bar && referenceLast <= range.end_bar);
+  useEffect(() => {
+    if (popover !== "bass") return;
+    let live = true;
+    setBassReferences(undefined);
+    setBassReferencesFailed(false);
+    void window.desktop.referenceHarmonySources(id).then(result => {
+      if (live) setBassReferences(result);
+    }, () => {
+      if (live) setBassReferencesFailed(true);
+    });
+    return () => { live = false; };
+  }, [id, popover]);
+  const bassCandidateId = useRef<string>(undefined);
+  const bassAutoplayId = useRef<string>(undefined);
+  useEffect(() => () => {
+    if (bassCandidateId.current) void window.desktop.discardBassPreview(id, bassCandidateId.current).catch(() => {});
+  }, [id]);
   const [history, setHistory] = useState<Summary["edit_history"]>();
   const canvas = useRef<HTMLCanvasElement>(null),
     alive = useRef(true),
@@ -330,12 +394,16 @@ export function Arranger({
     clip = lane?.clips.find((c) => c.clip_id === pick?.clip);
   useLayoutEffect(() => {
     // The implicit first row is for keyboard navigation, not a user-selected chat target.
-    chatSelection.current = pick?.explicit && lane &&
+    const selection = pick?.explicit && lane &&
       (!pick.clip || clip) && (!pick.region || lane.regions.some(r => r.region_id === pick.region))
-      ? { track_id: pick.track, clip_id: pick.clip, region_id: pick.region, revision: rev }
+      ? {
+          track_id: pick.track, clip_id: pick.clip, region_id: pick.region, revision: rev,
+          ...(rangeChosen ? { bar_range: { start_bar: transport.range[0] - 1, end_bar: transport.range[1] } } : {}),
+        }
       : undefined;
-    return () => { chatSelection.current = undefined; };
-  }, [chatSelection, pick, lane, clip, rev]);
+    onChatSelection(id, selection, lane?.track.name);
+  }, [id, onChatSelection, pick, lane, clip, rev, rangeChosen, transport.range]);
+  useLayoutEffect(() => () => onChatSelection(id), [id, onChatSelection]);
   const requests = useRef(0),
     latestRefresh = useRef<Promise<void>>(null),
     waves = useRef(new Map<string, Region[]>());
@@ -417,6 +485,7 @@ export function Arranger({
     locked.current = true;
     setBusy(true);
     setError("");
+    setVelocityStatus("");
     try {
       const result = await window.desktop.edit(
         id,
@@ -427,6 +496,10 @@ export function Arranger({
       );
       await refresh();
       const last = result.steps?.at(-1);
+      if (alive.current && action === "undo") {
+        setBassStatus("");
+        setBassApplied(undefined);
+      }
       if (alive.current && (last?.clip_id || last?.region_id))
         setPick({
           explicit: true,
@@ -459,6 +532,37 @@ export function Arranger({
   );
   const total = Math.max(64, songEnd + 8);
   const [viewWidth, setViewWidth] = useState(600);
+  function selectTimelineTrack(index: number, clipId?: string) {
+    setEditing(false);
+    setPick({ explicit: true, track: lanes[index].track.track_id, clip: clipId });
+    const view = viewport.current;
+    const header = view?.querySelectorAll(".track-header")[index];
+    if (view && header) view.scrollTop += header.getBoundingClientRect().top - view.getBoundingClientRect().top - top;
+  }
+  function locateTimelineBeat(beat: number) {
+    setHead(beat);
+    if (viewport.current) viewport.current.scrollLeft = Math.max(0, beat * zoom - viewWidth / 3);
+  }
+  const located = useRef<typeof selection>(undefined);
+  useEffect(() => {
+    const location = selection?.location;
+    const view = viewport.current;
+    if (!timeline || !location || located.current === selection || !view) return;
+    located.current = selection;
+    const index = lanes.findIndex(row => row.track.track_id === location.track_id);
+    if (index === -1 || (location.clip_id && !lanes[index].clips.some(clip => clip.clip_id === location.clip_id))) {
+      setError("这个回执中的音轨或片段已不存在。");
+      return;
+    }
+    setError("");
+    selectTimelineTrack(index, location.clip_id);
+    const range = location.beat_range;
+    if (range) {
+      audio.current?.pause();
+      setAuditionRange([barAt(timeline, range.start) + 1, barAt(timeline, Math.max(range.start, range.end - 1e-7)) + 1]);
+      locateTimelineBeat(range.start);
+    }
+  }, [timeline, lanes, selection, zoom, viewWidth]);
   useEffect(() => {
     const el = viewport.current;
     if (!el) return;
@@ -497,7 +601,7 @@ export function Arranger({
     const stripe = 22 / Math.max(1, lanes.length);
     graph.clearRect(0, 0, canvas.width, canvas.height);
     lanes.forEach(({ clips, regions }, i) => {
-      graph.fillStyle = colors[i % colors.length];
+      graph.fillStyle = trackShades[i % trackShades.length];
       const segments = [
         ...clips.map((c) => [c.start, c.start + c.length]),
         ...regions.map((r) => [r.start_beat, r.end_beat]),
@@ -512,9 +616,9 @@ export function Arranger({
     });
     const x = overviewOrigin * scale;
     const w = overviewWindow * scale;
-    graph.fillStyle = "#18181b22";
+    graph.fillStyle = "#2222221c";
     graph.fillRect(x, 0, w, 28);
-    graph.strokeStyle = "#71717a";
+    graph.strokeStyle = "#5d5d5d";
     graph.strokeRect(x + 0.5, 0.5, Math.max(0, w - 1), 27);
   }, [lanes, viewWidth, overviewEnd, overviewWindow, overviewOrigin]);
   const w = viewWidth,
@@ -523,9 +627,9 @@ export function Arranger({
     const g = canvas.current?.getContext("2d");
     if (!g) return;
     g.clearRect(0, 0, w, h);
-    g.fillStyle = "#f9f9fa";
+    g.fillStyle = "#f4f4f4";
     g.fillRect(0, 0, w, top);
-    g.fillStyle = "#e4e4e7";
+    g.fillStyle = "#e4e4e4";
     g.fillRect(0, top - 1, w, 1);
     g.font = "600 11px ui-monospace, SFMono-Regular, Menlo, monospace";
     const meters = timeline?.meter_map?.length
@@ -552,9 +656,9 @@ export function Arranger({
       bar += skipped;
       for (let beat = m.beat + skipped * step; beat < end; beat += step) {
         const x = left + (beat - origin) * zoom;
-        g.fillStyle = "#e4e4e7";
+        g.fillStyle = "#e4e4e4";
         g.fillRect(x, 0, 1, h);
-        g.fillStyle = "#71717a";
+        g.fillStyle = "#727272";
         g.fillText(String(bar++), x + 5, 17);
       }
     }
@@ -566,18 +670,18 @@ export function Arranger({
         b =
           (barBeat(timeline, (rangePreview ?? transport.range)[1]) - origin) *
           zoom;
-      g.fillStyle = transport.loop ? "#18181b" : "#a1a1aa";
+      g.fillStyle = transport.loop ? "#181818" : "#a2a2a2";
       g.beginPath();
       g.roundRect(a, top - 6, Math.max(4, b - a), 4, 2);
       g.fill();
     }
     for (let beat = Math.ceil(origin); beat < origin + w / zoom; beat++) {
-      g.fillStyle = "#f4f4f5";
+      g.fillStyle = "#f4f4f4";
       g.fillRect((beat - origin) * zoom, top, 1, h - top);
     }
     function grip(right: number, y: number, width: number) {
       if (!g || width < 15) return;
-      g.fillStyle = "#71717a";
+      g.fillStyle = "#727272";
       g.fillRect(right - 6, y + 22, 1, 16);
       g.fillRect(right - 3, y + 22, 1, 16);
     }
@@ -585,7 +689,7 @@ export function Arranger({
       const y = top + i * row;
       g.fillStyle = i % 2 === 0 ? "#ffffff" : "#fafafa";
       g.fillRect(0, y, w, row - 1);
-      g.fillStyle = "#ececef";
+      g.fillStyle = "#ececec";
       g.fillRect(0, y + row - 1, w, 1);
       g.save();
       g.beginPath();
@@ -594,11 +698,11 @@ export function Arranger({
       for (const r of regions) {
         const x = left + (r.start_beat - origin) * zoom,
           rw = Math.max(4, (r.end_beat - r.start_beat) * zoom);
-        g.fillStyle = pick?.region === r.region_id ? "#d4d4d8" : "#e4e4e7";
+        g.fillStyle = pick?.region === r.region_id ? "#d4d4d4" : "#e4e4e4";
         g.beginPath();
         g.roundRect(x, y + 5, rw, row - 10, 6);
         g.fill();
-        g.fillStyle = "#3f3f46";
+        g.fillStyle = "#404040";
         const peaks = r.peaks ?? [];
         peaks.forEach((v, j) => {
           const height = Math.max(2, Math.min(1, v) * (row - 16));
@@ -616,18 +720,18 @@ export function Arranger({
         const x = left + (c.start - origin) * zoom,
           cw = Math.max(6, c.length * zoom - 2),
           selectedClip = c.clip_id === pick?.clip;
-        g.fillStyle = colors[i % colors.length];
+        g.fillStyle = trackShades[i % trackShades.length];
         g.beginPath();
         g.roundRect(x, y + 5, cw, row - 10, 6);
         g.fill();
-        g.fillStyle = "rgba(9, 9, 11, 0.06)";
+        g.fillStyle = "rgba(9, 9, 9, 0.06)";
         g.beginPath();
         g.roundRect(x, y + 5, cw, 17, [6, 6, 0, 0]);
         g.fill();
         g.font = "600 11px system-ui, sans-serif";
-        g.fillStyle = "#18181b";
+        g.fillStyle = "#181818";
         g.fillText(track.name, x + 6, y + 17, Math.max(1, cw - 12));
-        g.fillStyle = "rgba(24, 24, 27, 0.65)";
+        g.fillStyle = "rgba(24, 24, 24, 0.65)";
         for (const n of c.notes) {
           const a = Math.max(0, n.start - c.source_offset),
             b = Math.min(c.length, n.start + n.length - c.source_offset);
@@ -641,7 +745,7 @@ export function Arranger({
         }
         if (selectedClip) {
           g.lineWidth = 1.5;
-          g.strokeStyle = "#18181b";
+          g.strokeStyle = "#181818";
           g.beginPath();
           g.roundRect(x + 0.75, y + 5.75, cw - 1.5, row - 11.5, 6);
           g.stroke();
@@ -658,9 +762,9 @@ export function Arranger({
         g.beginPath();
         g.rect(x, y, right - x, height);
         g.clip();
-        g.fillStyle = "#18181b0d";
+        g.fillStyle = "#1818180d";
         g.fillRect(x, y, right - x, height);
-        g.strokeStyle = "#18181b29";
+        g.strokeStyle = "#18181829";
         g.beginPath();
         for (let stripe = x - height; stripe < right; stripe += 8) {
           g.moveTo(stripe, y + height);
@@ -682,7 +786,7 @@ export function Arranger({
     }
     if (head >= origin) {
       const pxHead = left + (head - origin) * zoom;
-      g.fillStyle = "#dc2626";
+      g.fillStyle = "#161616";
       g.fillRect(pxHead, 0, 1.5, h);
       g.beginPath();
       g.moveTo(pxHead - 4, 0);
@@ -694,11 +798,11 @@ export function Arranger({
     if (preview) {
       const y = top + preview.lane * row;
       const x = left + (preview.start - origin) * zoom;
-      const accent = preview.invalid ? "#52525b" : "#27272a";
+      const accent = preview.invalid ? "#535353" : "#171717";
       const boxWidth = Math.max(4, preview.length * zoom - 2);
-      g.fillStyle = "#18181b12";
+      g.fillStyle = "#18181812";
       g.fillRect(0, y, w, row);
-      g.fillStyle = preview.invalid ? "#18181b12" : "#18181b33";
+      g.fillStyle = preview.invalid ? "#18181812" : "#18181833";
       g.strokeStyle = accent;
       g.lineWidth = 1.5;
       g.beginPath();
@@ -826,24 +930,47 @@ export function Arranger({
   const pointer = useRef<number>(null);
   const ruler = useRef<number | null>(null),
     region = lane?.regions.find((r) => r.region_id === pick?.region);
+  const velocityTrack = pick?.explicit && lane?.track.kind === "midi" ? lane.track : undefined;
+  const bassTrack = velocityTrack?.sound_binding &&
+    (invariants?.trackRoles[velocityTrack.track_id] === "bass" ||
+      /bass|贝[斯司]/iu.test(velocityTrack.name + " " + velocityTrack.sound_binding.preset_id)) ? velocityTrack : undefined;
+  const comparisonTrackIndex = lanes.findIndex(row => row.track.track_id === bassComparison?.track_id);
+  const comparisonRevisionCurrent = bassComparison?.revision === rev;
+  const bassComparisonCurrent = !!bassComparison && comparisonRevisionCurrent &&
+    bassComparison.track_id === bassTrack?.track_id &&
+    bassComparison.start_bar === transport.range[0] - 1 && bassComparison.end_bar === transport.range[1];
   const current =
     playback?.revision === rev &&
     playback.range === transport.range.join("-") &&
-    playback.trackId === scopeTrack;
+    playback.trackId === scopeTrack &&
+    (!playback.comparisonId || bassComparisonCurrent);
   useEffect(() => {
     const el = audio.current;
     if (!playback || !el) return;
     let live = true;
-    el.play().catch((e) => {
-      if (live && e.name !== "AbortError") audioFailure(e);
-    });
+    function start() {
+      if (!el || !playback) return;
+      if (playback.seekTo) {
+        el.currentTime = Math.min(playback.seekTo, Number.isFinite(el.duration) ? el.duration : playback.seekTo);
+      }
+      if (!playback.stayPaused) el.play().catch((e) => {
+        if (live && e.name !== "AbortError") audioFailure(e);
+      });
+    }
+    if (playback.seekTo && el.readyState < 1) el.addEventListener("loadedmetadata", start, { once: true });
+    else start();
     return () => {
       live = false;
+      el.removeEventListener("loadedmetadata", start);
     };
   }, [playback?.url]);
-  useEffect(() => {
-    if (audio.current) audio.current.volume = volume;
-  }, [volume, playback?.url]);
+  const auditionMatch = bassComparison?.loudness?.match;
+  const gainDb = matchLoudness && auditionMatch && playback?.comparisonId === bassComparison?.candidate_id && playback?.variant
+    ? (playback.variant === "original" ? auditionMatch.original_gain_db : auditionMatch.candidate_gain_db)
+    : 0;
+  useLayoutEffect(() => {
+    if (audio.current) audio.current.volume = volume * 10 ** (gainDb / 20);
+  }, [volume, gainDb, playback?.url]);
   function updatePosition(el: HTMLAudioElement) {
     if (!playback) return;
     setPosition({
@@ -917,6 +1044,169 @@ export function Arranger({
       locked.current = false;
       if (alive.current) setBusy(false);
     }
+  }
+  useEffect(() => {
+    if (playback?.comparisonId && !bassComparisonCurrent) audio.current?.pause();
+  }, [bassComparisonCurrent, playback?.comparisonId]);
+  useEffect(() => {
+    if (!bassComparison || bassAutoplayId.current !== bassComparison.candidate_id) return;
+    bassAutoplayId.current = undefined;
+    if (bassComparisonCurrent) playBassVersion(bassComparison, "candidate");
+  }, [bassComparison, bassComparisonCurrent]);
+  function playBassVersion(comparison: BassComparison, variant: "original" | "candidate", note?: AuditionNote) {
+    if (!timeline) return;
+    const url = variant === "original" ? comparison.originalUrl : comparison.candidateUrl;
+    if (playback?.url === url) {
+      if (note && audio.current) {
+        audio.current.pause();
+        audio.current.currentTime = note.offset;
+      }
+      return;
+    }
+    const keepPosition = playback?.comparisonId === comparison.candidate_id;
+    const seekTo = note?.offset ?? (keepPosition ? audio.current?.currentTime : undefined);
+    const stayPaused = !!note || (keepPosition && (audio.current?.paused ?? !playing));
+    audio.current?.pause();
+    setSelectedOnly(false);
+    setPosition({ time: 0, duration: 0 });
+    setPlayback({
+      url, timeline, revision: comparison.revision,
+      comparisonId: comparison.candidate_id, variant, seekTo, stayPaused,
+      range: [comparison.start_bar + 1, comparison.end_bar].join("-"),
+      seconds: beatSeconds(timeline, barBeat(timeline, comparison.start_bar)),
+    });
+  }
+  function captureBassPoint() {
+    const el = audio.current;
+    if (!bassComparisonCurrent || !bassComparison || playback?.comparisonId !== bassComparison.candidate_id ||
+        !playback.variant || !el || el.readyState < 1 || !Number.isFinite(el.currentTime)) return;
+    el.pause();
+    return auditionPoint(bassComparison, playback.variant, playback.timeline, el.currentTime);
+  }
+  function locateBassNote(note: AuditionNote) {
+    const index = lanes.findIndex(row => row.track.track_id === note.trackId);
+    if (index >= 0) {
+      setError("");
+      selectTimelineTrack(index);
+    } else if (note.trackId) setError("批注对应的音轨已不存在。已定位批注时间。");
+    if (bassComparisonCurrent && bassComparison?.candidate_id === note.candidateId) {
+      playBassVersion(bassComparison, note.variant, note);
+    } else {
+      audio.current?.pause();
+    }
+    locateTimelineBeat(note.beat);
+  }
+  function restoreComparisonScope() {
+    if (!timeline || !bassComparison || comparisonTrackIndex < 0) return;
+    const { start_bar, end_bar } = bassComparison;
+    setError("");
+    selectTimelineTrack(comparisonTrackIndex);
+    setAuditionRange([start_bar + 1, end_bar]);
+    locateTimelineBeat(barBeat(timeline, start_bar));
+    if (!comparisonRevisionCurrent) setPopover("bass");
+  }
+  function closeBassComparison(comparison: BassComparison) {
+    if (playback?.comparisonId === comparison.candidate_id) {
+      audio.current?.pause();
+      setPlayback(undefined);
+    }
+    setBassComparison(undefined);
+    if (bassCandidateId.current === comparison.candidate_id) bassCandidateId.current = undefined;
+    void window.desktop.discardBassPreview(id, comparison.candidate_id).catch(() => {});
+  }
+  async function generateBassPreview(chords: string[], reference?: ReferenceHarmonyChoice) {
+    if (!bassTrack || !timeline || renderLock.current || busy) return;
+    const [first, last] = transport.range;
+    if (bassComparison) closeBassComparison(bassComparison);
+    renderLock.current = true;
+    audio.current?.pause();
+    setRendering(true);
+    setError("");
+    setBassStatus("");
+    setPopover(undefined);
+    try {
+      const result = await window.desktop.previewBass(id, bassTrack.track_id, first - 1, last, chords, rev, reference);
+      if (!alive.current) {
+        void window.desktop.discardBassPreview(id, result.candidate_id).catch(() => {});
+        return;
+      }
+      bassCandidateId.current = result.candidate_id;
+      bassAutoplayId.current = result.candidate_id;
+      setBassComparison({ ...result, trackName: bassTrack.name });
+    } catch (cause) {
+      if (!alive.current) return;
+      const message = String(cause);
+      if (message.includes("bass_preview_requires_chords")) {
+        setError("工程的曲式和弦未覆盖选区。可在「重编贝斯」中填写和弦。");
+        setPopover("bass");
+      } else if (/bass_preview_reference_changed|reference_bundle_not_found/.test(message)) {
+        setError("参考资产已更新，请重新选择当前版本。");
+        setPopover("bass");
+      } else if (message.includes("bass_preview_reference_bars_unavailable")) {
+        setError("参考区间有小节缺少可用和弦。请选择其他起始小节，或手填和弦。");
+        setPopover("bass");
+      } else if (message.includes("render_cancelled")) {
+        setBassStatus("已取消生成候选");
+      } else if (message.includes("invalid_chord_symbol") || message.includes("invalid_bass_preview_range")) {
+        setError("请检查和弦写法或缩小选区。");
+        setPopover("bass");
+      } else if (message.includes("bass_preview_track_inaudible")) {
+        setError("请让贝斯轨在主混音中可听，再生成候选。");
+      } else if (message.includes("bass_preview_range_unsupported")) {
+        setError("请选择固定拍号、24 秒以内的贝斯选区。");
+      } else if (message.includes("empty_range_candidate")) {
+        setError("当前和弦和选区没有生成可用音符。可以调整和弦或缩小选区。");
+      } else setError(message);
+    } finally {
+      renderLock.current = false;
+      if (alive.current) setRendering(false);
+    }
+  }
+  function applyBassComparison() {
+    if (!bassComparison || !bassComparisonCurrent) return;
+    const comparison = bassComparison;
+    audio.current?.pause();
+    void act(async () => {
+      const result = await window.desktop.applyBassPreview(id, comparison.candidate_id).catch((cause: unknown) => {
+        const message = String(cause);
+        if (/bass_preview_reference_changed|reference_bundle_not_found|bass_preview_reference_bars_unavailable/.test(message)) {
+          if (alive.current) {
+            closeBassComparison(comparison);
+            setPopover("bass");
+          }
+          throw Error("参考资产已更新，请重新生成候选。");
+        }
+        if (message.includes("locked_scope_violation")) throw Error("目标贝斯区间有锁定，可继续比较。");
+        if (/bass_preview_expired|stale_expected_revision/.test(message)) throw Error("工程已更新，请重新生成候选。");
+        throw cause;
+      });
+      if (!alive.current) return;
+      closeBassComparison(comparison);
+      setBassApplied({ trackId: comparison.track_id, revision: result.revision });
+      setBassStatus(`已应用「${comparison.trackName}」· ${barSpan(comparison.start_bar, comparison.end_bar)}`);
+    });
+  }
+  const comparisonReference = bassComparison?.reference_harmony;
+  function adjustSelectedVelocity(delta: number) {
+    if (!velocityTrack || !Number.isInteger(delta) || delta === 0 || Math.abs(delta) > 126) return;
+    const [first, last] = transport.range;
+    setVelocityStatus("");
+    void act(async () => {
+      const result = await window.desktop.adjustVelocity(id, velocityTrack.track_id, first - 1, last, delta, rev)
+        .catch((cause: unknown) => {
+          const message = String(cause);
+          if (message.includes("locked_scope_violation")) throw Error("选中的乐器轨在这个范围内有锁定区间。");
+          if (message.includes("stale_expected_revision")) throw Error("工程已更新，核对区间后可以重新应用。");
+          if (message.includes("velocity_range_too_large")) throw Error("音符太多，请缩小小节范围。");
+          throw cause;
+        });
+      if (!alive.current) return;
+      const changed = result.notes_changed ? `已调整 ${result.notes_changed} 个音符` : "力度无变化";
+      const skipped = result.boundary_notes_skipped ? ` · 保留 ${result.boundary_notes_skipped} 个跨界音符` : "";
+      const clamped = result.notes_clamped ? ` · ${result.notes_clamped} 个音符触及力度上限或下限` : "";
+      setVelocityStatus(`「${velocityTrack.name}」· ${barSpan(first - 1, last)} · ${changed}${skipped}${clamped}`);
+      setPopover(undefined);
+    });
   }
   function importSample(track: string | null, beat: number, file?: File) {
     void act(async () => {
@@ -1115,6 +1405,8 @@ export function Arranger({
     >
       <div className="bar">
         <button
+          className="transport-play"
+          aria-pressed={playing}
           disabled={
             !timeline || rendering || (selectedOnly && !scopeTrack && !playing)
           }
@@ -1147,7 +1439,7 @@ export function Arranger({
           {rendering
             ? "渲染中"
             : (playback
-                ? (playback.trackId
+                ? (playback.variant === "original" ? "原版 A" : playback.variant === "candidate" ? "候选 B" : playback.trackId
                     ? `单轨「${playback.trackName ?? playback.trackId}」`
                     : "主混音") +
                   " r" +
@@ -1191,13 +1483,10 @@ export function Arranger({
             onChange={(e) => {
               const a = e.target.valueAsNumber;
               if (Number.isSafeInteger(a))
-                setTransport({
-                  ...transport,
-                  range: [
+                setAuditionRange([
                     Math.max(1, Math.min(a, transport.range[1])),
                     transport.range[1],
-                  ],
-                });
+                ]);
             }}
           />
           –{" "}
@@ -1209,10 +1498,7 @@ export function Arranger({
             onChange={(e) => {
               const b = e.target.valueAsNumber;
               if (Number.isSafeInteger(b))
-                setTransport({
-                  ...transport,
-                  range: [transport.range[0], Math.max(transport.range[0], b)],
-                });
+                setAuditionRange([transport.range[0], Math.max(transport.range[0], b)]);
             }}
           />{" "}
           小节
@@ -1220,18 +1506,125 @@ export function Arranger({
             disabled={!timeline}
             onClick={() => {
               if (timeline)
-                setTransport({
-                  ...transport,
-                  range: [
+                setAuditionRange([
                     1,
                     barAt(timeline, Math.max(0, songEnd - 0.00001)) + 1,
-                  ],
-                });
+                ]);
             }}
           >
             全曲范围
           </button>
         </span>
+        <div className="transport-popover-anchor">
+          <button
+            disabled={busy || !timeline || !velocityTrack}
+            title={velocityTrack ? "调整当前小节范围内的音符" : "先选择一条乐器轨"}
+            aria-expanded={popover === "velocity"}
+            onClick={() => setPopover(popover === "velocity" ? undefined : "velocity")}
+          >
+            选区力度
+          </button>
+          {popover === "velocity" && velocityTrack && (
+            <form className="transport-popover" aria-label="调整选区力度" onSubmit={(event) => {
+              event.preventDefault();
+              adjustSelectedVelocity(Number(new FormData(event.currentTarget).get("velocityDelta")));
+            }}>
+              <small>{velocityTrack.name} · {barSpan(transport.range[0] - 1, transport.range[1])}</small>
+              <label>
+                力度增减
+                <input name="velocityDelta" type="number" min="-126" max="126" step="1" defaultValue={-5} required />
+              </label>
+              <button disabled={busy}>应用</button>
+            </form>
+          )}
+        </div>
+        <div className="transport-popover-anchor">
+          <button disabled={busy || rendering} aria-expanded={popover === "reference"}
+            onClick={() => setPopover(current => current === "reference" ? undefined : "reference")}>
+            参考曲
+          </button>
+          <ReferenceSetup id={id} open={popover === "reference"} audio={referenceAudio} onPlay={() => audio.current?.pause()} onSaved={bundle => {
+            setBassReferenceId(bundle);
+            setBassReferenceStart("1");
+            setBassStatus("参考曲已保存，可从「重编贝斯」生成候选。");
+            setPopover(current => current === "reference"
+              ? (bassTrack && transport.range[1] - transport.range[0] < 8 ? "bass" : undefined)
+              : current);
+          }} />
+        </div>
+        <div className="transport-popover-anchor">
+          <button
+            disabled={busy || rendering || !bassTrack || transport.range[1] - transport.range[0] >= 8}
+            title={bassTrack ? "根据和弦生成选区候选（最多 8 小节）" : "先选中一条已绑定音色的贝斯轨"}
+            aria-expanded={popover === "bass"}
+            onClick={() => setPopover(popover === "bass" ? undefined : "bass")}
+          >
+            重编贝斯
+          </button>
+          {popover === "bass" && bassTrack && (
+            <form className="transport-popover bass-popover" aria-label="生成贝斯候选" onSubmit={(event) => {
+              event.preventDefault();
+              if (bassReferenceId) {
+                if (validReference && bassReference) void generateBassPreview([], {
+                  bundle_id: bassReference.bundle_id, start_bar: Number(bassReferenceStart) - 1,
+                  calibration_revision: bassReference.calibration_revision,
+                });
+                return;
+              }
+              const text = String(new FormData(event.currentTarget).get("chords") ?? "").trim();
+              void generateBassPreview(text ? text.split(/[\s,，]+/u) : []);
+            }}>
+              <small>{bassTrack.name} · {barSpan(transport.range[0] - 1, transport.range[1])}</small>
+              <label>
+                和声来源
+                <select value={bassReferenceId} onChange={event => {
+                  setBassReferenceId(event.currentTarget.value);
+                  setBassReferenceStart("1");
+                }}>
+                  <option value="">编曲蓝图或手填和弦</option>
+                  {bassReferenceId && !bassReference && <option value={bassReferenceId} disabled>已选参考暂不可用</option>}
+                  {bassReferences?.map(reference => (
+                    <option key={reference.bundle_id} value={reference.bundle_id}>
+                      {reference.name} · {sourceTimeSpan(reference.analyzed_range_seconds)} · {reference.source_sha256.slice(0, 8)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {bassReferencesFailed && <small>参考资产列表加载失败，重新打开可重试。</small>}
+              {!bassReferencesFailed && !bassReferences && <small>正在读取参考资产…</small>}
+              {bassReferences?.length === 0 && <small>可从「参考曲」分析音频、校准并保存和弦。</small>}
+              {bassReference && (
+                <>
+                  <label>
+                    参考起始小节
+                    <input type="number" min="1" max={Math.max(1, bassReference.last_bar - transport.range[1] + transport.range[0])}
+                      required value={bassReferenceStart} onChange={event => setBassReferenceStart(event.currentTarget.value)} />
+                  </label>
+                  <small>{validReference
+                    ? `参考第 ${bassReferenceStart}–${referenceLast} 小节，每小节映射一个和弦。`
+                    : `选区需要连续的参考和弦。可用范围 ${bassReference.usable_bar_ranges.slice(0, 6)
+                      .map(({ start_bar, end_bar }) => barSpan(start_bar, end_bar)).join("、")}${bassReference.usable_bar_ranges.length > 6 ? "等" : ""}。`}</small>
+                  {!validReference && fittingReferenceRanges.length > 0 && <div className="reference-range-choices">
+                    {fittingReferenceRanges.slice(0, 3).map(({ start_bar }) => <button type="button" key={start_bar}
+                      onClick={() => setBassReferenceStart(String(start_bar + 1))}>从第 {start_bar + 1} 小节开始</button>)}
+                  </div>}
+                  {!validReference && !fittingReferenceRanges.length && <small>可缩短工程选区，或更换和声来源。</small>}
+                </>
+              )}
+              {!bassReferenceId && (
+                <>
+                  <label>
+                    和弦
+                    <input name="chords" type="text" placeholder="Am F C G" maxLength={255}
+                      value={bassChords} onChange={event => setBassChords(event.currentTarget.value)} />
+                  </label>
+                  <small>每小节一个，循环使用。留空沿用编曲蓝图的和弦。</small>
+                </>
+              )}
+              <button disabled={busy || rendering || (!!bassReferenceId && !validReference)}>生成候选</button>
+            </form>
+          )}
+        </div>
         <div className="transport-popover-anchor">
           <button
             className="bpm-pill"
@@ -1422,9 +1815,62 @@ export function Arranger({
           导出
         </button>
       </div>
-      {(error || needsBinding) && (
+      {bassComparison && (
+        <div className="playback-strip bass-comparison" role="group" aria-label="贝斯候选对比">
+          <div className="bass-comparison-target">
+            <strong>{bassComparison.trackName}</strong>
+            <span>{barSpan(bassComparison.start_bar, bassComparison.end_bar)} · {bassComparison.harmony_source === "reference" ? "参考曲和弦" :
+                bassComparison.harmony_source === "manual" ? "指定和弦" : "编曲蓝图和弦"} · {bassComparison.notes_added} 个候选音符
+            </span>
+          </div>
+          <div className="bass-comparison-audition">
+            <div className="playback-scope" role="group" aria-label="试听版本">
+              <button disabled={!bassComparisonCurrent || busy} aria-pressed={bassComparisonCurrent && playback?.variant === "original"} onClick={() => playBassVersion(bassComparison, "original")}>原版 A</button>
+              <button disabled={!bassComparisonCurrent || busy} aria-pressed={bassComparisonCurrent && playback?.variant === "candidate"} onClick={() => playBassVersion(bassComparison, "candidate")}>候选 B</button>
+            </div>
+            <button disabled={!bassComparisonCurrent || !auditionMatch} aria-pressed={matchLoudness && !!auditionMatch}
+              onClick={() => setMatchLoudness(enabled => !enabled)}>音量匹配</button>
+          </div>
+          <div className="bass-comparison-actions">
+            {!bassComparisonCurrent && comparisonTrackIndex >= 0 && <button disabled={busy || rendering} onClick={restoreComparisonScope}>
+              {comparisonRevisionCurrent ? "返回候选选区" : "重新设置候选"}
+            </button>}
+            <button className="bass-apply" disabled={!bassComparisonCurrent || busy} onClick={applyBassComparison}>应用候选</button>
+            <button disabled={busy} onClick={() => closeBassComparison(bassComparison)}>舍弃候选</button>
+          </div>
+          {comparisonReference && <small className="bass-reference-source">
+            {comparisonReference.name} · 参考 {barSpan(comparisonReference.start_bar, comparisonReference.end_bar)} ·
+            {" "}原音 {sourceTimeSpan(comparisonReference.source_range_seconds)} ·
+            {" "}校准 r{comparisonReference.calibration_revision} · {comparisonReference.chords.join(" / ")} ·
+            {" "}最低和弦置信度 {Math.round(comparisonReference.min_confidence * 100)}%
+          </small>}
+          {!bassComparisonCurrent && <small className="bass-comparison-status" role="status">
+            {comparisonTrackIndex < 0 ? "候选音轨已不存在。" : comparisonRevisionCurrent
+              ? "已离开候选选区，返回后可继续试听。" : "工程已更新，请重新生成候选。"}
+          </small>}
+          <details className="audition-loudness">
+            <summary>响度测量{!auditionMatch ? " · 无法匹配" :
+              matchLoudness ? ` · 目标 ${auditionMatch.target_lufs.toFixed(1)} LUFS` : ""}</summary>
+            {bassComparison.loudness ? (
+              <>
+                <div>原版 A · {auditionLevel(bassComparison.loudness.original)}</div>
+                <div>候选 B · {auditionLevel(bassComparison.loudness.candidate)}</div>
+                {auditionMatch
+                  ? <small>开启匹配时，A {auditionMatch.original_gain_db.toFixed(1)} dB，B {auditionMatch.candidate_gain_db.toFixed(1)} dB。增益仅用于试听。</small>
+                  : <small>两版均有可用的集成响度时可匹配。</small>}
+              </>
+            ) : <small>当前试听未提供响度测量。</small>}
+          </details>
+        </div>
+      )}
+      {(error || needsBinding || velocityStatus || bassStatus) && (
         <div className="transport-status" role="status">
           {error && <div>{error}</div>}
+          {!error && velocityStatus && <div>{velocityStatus}</div>}
+          {!error && bassStatus && <div>{bassStatus}</div>}
+          {!error && bassApplied?.revision === rev && bassApplied.trackId === history?.undo && (
+            <button disabled={busy} onClick={() => void commit(bassApplied.trackId, [], "undo", bassApplied.revision)}>撤销本次应用</button>
+          )}
           {needsBinding && (
             <div>
               未绑定音色 · {unbound.map((t) => t.name).join("、")}{" "}
@@ -1445,8 +1891,9 @@ export function Arranger({
         </div>
       )}
       {menu === "export" && (
-        <div className="actions">
-          {["wav", "midi", "stems"].map((f, i) => (
+        <div className="actions export-actions" role="group" aria-label="工程导出">
+          <small>音频及 DAW 交接 · {barSpan(transport.range[0] - 1, transport.range[1])}</small>
+          {(["wav", "midi", "stems", "daw"] as const).map((f, i) => (
             <button
               key={f}
               onClick={async () => {
@@ -1468,7 +1915,7 @@ export function Arranger({
                 }
               }}
             >
-              {["导出 WAV", "导出 MIDI", "导出分轨"][i]}
+              {["导出 WAV", "导出整曲 MIDI", "导出分轨", "导出 DAW 交接包"][i]}
             </button>
           ))}
         </div>
@@ -1535,7 +1982,10 @@ export function Arranger({
             aria-label="编曲试听"
             src={playback.url}
             loop={transport.loop}
-            onPlay={() => setPlaying(true)}
+            onPlay={() => {
+              referenceAudio.current?.pause();
+              setPlaying(true);
+            }}
             onPause={() => setPlaying(false)}
             onEnded={() => setPlaying(false)}
             onLoadedMetadata={(e) => updatePosition(e.currentTarget)}
@@ -1574,13 +2024,20 @@ export function Arranger({
           />
         </div>
       )}
+      <AuditionNotes
+        taskId={id}
+        canMark={bassComparisonCurrent && playback?.comparisonId === bassComparison?.candidate_id && !!position.duration}
+        capture={captureBassPoint}
+        locate={locateBassNote}
+        onUseNote={onUseAuditionNote}
+      />
       {mixer && (
         <section className="mixer-panel" aria-label="调音台">
           {lanes.map(({ track: t }, i) => (
             <div
               className="mixer-channel"
               key={t.track_id}
-              style={{ borderTopColor: colors[i % colors.length] }}
+              style={{ borderTopColor: trackShades[i % trackShades.length] }}
             >
               <strong title={t.name}>{t.name}</strong>
               <span className="preset-pill">
@@ -1747,7 +2204,8 @@ export function Arranger({
               className="track-header"
               key={t.track_id}
               data-selected={t.track_id === pick?.track}
-              style={{ borderLeftColor: colors[i % colors.length] }}
+              style={{ borderLeftColor: pick?.explicit && t.track_id === pick.track
+                ? "var(--studio-accent)" : trackShades[i % trackShades.length] }}
               data-reorder-target={headerTarget === t.track_id}
               onDragOver={(e) => {
                 if (!headerDrag.current) return;
@@ -2015,13 +2473,10 @@ export function Arranger({
               if (a !== null && timeline) {
                 const b = Math.max(0, target.beat);
                 if (Math.abs(a - b) * zoom > 4)
-                  setTransport({
-                    ...transport,
-                    range: [
+                  setAuditionRange([
                       barAt(timeline, Math.min(a, b)) + 1,
                       barAt(timeline, Math.max(a, b)) + 1,
-                    ],
-                  });
+                  ]);
                 return;
               }
               if (!d || !placement || placement.invalid) return;

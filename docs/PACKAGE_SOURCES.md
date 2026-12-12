@@ -1,5 +1,5 @@
-# 0.1.0 预览版安装包来源
+# 0.1.1 预览版安装包来源
 
-- Windows x64 和 Fedora 43 x86_64 安装包对应 [Master Music 源码与验收脚本](https://github.com/MasterMind-source/master_music/tree/374697ec7dd73dffbd81a31b88697e808072267f)。Lite 引擎的许可为 LGPL-2.1-or-later，引擎源码及上游组件见 [music_engine](../music_engine/)。
+- Windows x64 和 Fedora 43 x86_64 安装包对应 [Master Music 源码与验收脚本](https://github.com/MasterMind-source/master_music/tree/v0.1.1-preview)。Lite 引擎的许可为 LGPL-2.1-or-later，引擎源码及上游组件见 [music_engine](../music_engine/)。
 - 桌面运行时使用 [Electron 44.12.2](https://github.com/electron/electron/releases/tag/v44.12.2)。音源包中的 FluidR3 GM 及其许可来自 [Fluid SoundFont 3.1](https://github.com/pianobooster/fluid-soundfont/releases/tag/v3.1)。安装后的 `resources/runtime/runtime-manifest.json` 列出了随安装包分发的运行资源及 JavaScript 组件。
 - Fedora RPM 通过 Fedora 软件包依赖提供 FFmpeg。Windows 安装包附带 FFmpeg 和 FFprobe 的 GPLv3 静态构建 `N-129786-g3166f4523b-20261210`，许可随解码器保存。可查阅 [FFmpeg 对应源码](https://github.com/FFmpeg/FFmpeg/tree/3166f4523bb7c31e18fdcc498d41fc5c284a21ab)、[固定版本的构建脚本与依赖来源](https://github.com/FFmpeg-Builds/FFmpeg-Builds/tree/572b5a81cf03f3b5cee8763e21d8bac1201edf0b)和[上游 Windows 原始构建](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-12-10-15-30)。构建脚本的 `download.sh` 与 `scripts.d/` 提供依赖源码下载方式，可在[对应构建记录](https://github.com/FFmpeg-Builds/FFmpeg-Builds/actions/runs/48561951709)中查看上游归档。

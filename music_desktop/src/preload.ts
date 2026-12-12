@@ -1,4 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from "electron";
+import type { ExportFormat, ReferenceCalibrationInput, ReferenceHarmonyChoice, ReferenceRange } from "./desktop-types";
 import type { EditorSelection, ChatProgress, LockScopeInput } from "./sync-types";
 import type { TurnPreferences } from "./composer-options";
 import type { ReplyStyleId } from "./reply-styles";
@@ -73,9 +74,29 @@ contextBridge.exposeInMainWorld("desktop", {
     ipcRenderer.invoke("desktop-project", id, "importProject"),
   reference: (id: string) =>
     ipcRenderer.invoke("desktop-project", id, "reference"),
+  readReference: (id: string) => ipcRenderer.invoke("desktop-project", id, "readReference"),
+  currentReference: (id: string) => ipcRenderer.invoke("desktop-project", id, "currentReference"),
+  readReferenceRange: (id: string, reference: string, range: ReferenceRange | null) =>
+    ipcRenderer.invoke("desktop-project", id, "readReferenceRange", reference, range),
+  referenceAudio: (id: string, reference: string) => ipcRenderer.invoke("desktop-project", id, "referenceAudio", reference),
+  releaseReferenceAudio: (id: string, url: string) => ipcRenderer.invoke("desktop-project", id, "releaseReferenceAudio", url),
+  extractReference: (id: string, reading: string, calibration: ReferenceCalibrationInput) =>
+    ipcRenderer.invoke("desktop-project", id, "extractReference", reading, calibration),
+  saveReference: (id: string, preview: string, allowLowConfidence: boolean) =>
+    ipcRenderer.invoke("desktop-project", id, "saveReference", preview, allowLowConfidence),
   presets: (id: string) => ipcRenderer.invoke("desktop-project", id, "presets"),
   clips: (id: string, track: string) =>
     ipcRenderer.invoke("desktop-project", id, "clips", track),
+  adjustVelocity: (id: string, track: string, start: number, end: number, delta: number, revision: number) =>
+    ipcRenderer.invoke("desktop-project", id, "adjustVelocity", track, start, end, delta, revision),
+  referenceHarmonySources: (id: string) =>
+    ipcRenderer.invoke("desktop-project", id, "referenceHarmonySources"),
+  previewBass: (id: string, track: string, start: number, end: number, chords: string[], revision: number, reference?: ReferenceHarmonyChoice) =>
+    ipcRenderer.invoke("desktop-project", id, "previewBass", track, start, end, chords, revision, reference),
+  applyBassPreview: (id: string, candidate: string) =>
+    ipcRenderer.invoke("desktop-project", id, "applyBassPreview", candidate),
+  discardBassPreview: (id: string, candidate: string) =>
+    ipcRenderer.invoke("desktop-project", id, "discardBassPreview", candidate),
   edit: (
     id: string,
     track: string,
@@ -100,7 +121,7 @@ contextBridge.exposeInMainWorld("desktop", {
     ipcRenderer.invoke("desktop-project", id, "bind", t, p, r),
   mix: (id: string, t: string, p: string, v: boolean, r: number) =>
     ipcRenderer.invoke("desktop-project", id, "mix", t, p, v, r),
-  exportFiles: (id: string, f: string, a: number, b: number) =>
+  exportFiles: (id: string, f: ExportFormat, a: number, b: number) =>
     ipcRenderer.invoke("desktop-project", id, "exportFiles", f, a, b),
   addAudio: (id: string, name: string) =>
     ipcRenderer.invoke("desktop-project", id, "addAudio", name),

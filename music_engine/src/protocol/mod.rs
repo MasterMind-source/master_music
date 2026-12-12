@@ -104,6 +104,7 @@ fn read_op(op: &str, q: &Value) -> bool {
             | "playback_status"
             | "effect_query"
             | "project_dump"
+            | "preview_range_edit"
     ) || (op == "sound_scan" && q["auto_register"] != true)
 }
 pub fn failure(q: &Value, code: &str) -> Value {
@@ -400,9 +401,10 @@ impl Engine {
     fn discover(&mut self) -> Res<Value> {
         self.catalog.refresh()?;
         let capabilities: Value = serde_json::from_str(include_str!("capabilities.json")).unwrap();
-        Ok(
-            json!({"engine_version":"music-engine-0.1.0","desktop_edit":{"version":1,"query":"clip_query","transaction":"desktop_edit"},"protocol":{"name":"stdio-jsonl","draft_version":"0.1"},"backend":{"mode":"Dummy","realtime_audition":{"availability":"unavailable","reason":"Dummy backend selected; realtime audition is disabled"},"offline_export":{"availability":"available","reason":"native SF2, WavKit and SFZ, DSP, WAV/FLAC and SMF1 offline rendering"}},"capabilities":capabilities["capabilities"],"sound_capabilities":capabilities["sound_capabilities"],"sound_catalog":self.catalog.public(),"error_model":{"categories":["precondition","unavailable","invalid_input","conflict","execution_failed","uncertain"],"fields":["error_code","error_category","retryable","recovery_hint"]},"limitations":["single writer per directory project","SF2, WavKit and SFZ offline synthesis","native DSP; parameters aligned to Wave 0 TTL","Dummy transport; realtime audition unavailable","OxiSynth internal 64-sample scheduling granularity"]}),
-        )
+        let mut result =
+            json!({"engine_version":"music-engine-0.1.0","desktop_edit":{"version":1,"query":"clip_query","transaction":"desktop_edit","velocity_patch":true,"range_preview":true,"scoped_inspection":true},"protocol":{"name":"stdio-jsonl","draft_version":"0.1"},"backend":{"mode":"Dummy","realtime_audition":{"availability":"unavailable","reason":"Dummy backend selected; realtime audition is disabled"},"offline_export":{"availability":"available","reason":"native SF2, WavKit and SFZ, DSP, WAV/FLAC and SMF1 offline rendering"}},"capabilities":capabilities["capabilities"],"sound_capabilities":capabilities["sound_capabilities"],"sound_catalog":self.catalog.public(),"error_model":{"categories":["precondition","unavailable","invalid_input","conflict","execution_failed","uncertain"],"fields":["error_code","error_category","retryable","recovery_hint"]},"limitations":["single writer per directory project","SF2, WavKit and SFZ offline synthesis","native DSP; parameters aligned to Wave 0 TTL","Dummy transport; realtime audition unavailable","OxiSynth internal 64-sample scheduling granularity"]});
+        result["midi_export"] = json!({"range":true});
+        Ok(result)
     }
     fn create(&mut self, q: &Value) -> Res<Value> {
         if self.session.is_some() {
@@ -645,7 +647,17 @@ impl Engine {
                 self.create_project(next, false)?;
                 Ok(json!({"snapshot_id":sid}))
             }
-            "session_summary" => self.summary(false, boolean(q, "include_notes", true)?),
+            "session_summary" => {
+                if q["track_identity_only"] == true {
+                    let p = self.project()?;
+                    let id = string(q, "track_id")?;
+                    let (index, t) = p.tracks.iter().enumerate().find(|(_, t)| t.track_id == id)
+                        .ok_or("track_missing")?;
+                    return Ok(json!({"track_id":t.track_id,"name":t.name,"kind":t.kind,"track_number":index+1,
+                        "timeline":p.timeline.public(),"sample_rate":p.sample_rate}));
+                }
+                self.summary(false, boolean(q, "include_notes", true)?)
+            }
             "inspect" => self.summary(true, true),
             "timeline_get" => Ok(self.project()?.timeline.public()),
             "timeline_set" | "set_tempo" | "set_tempo_meter" | "tempo_set" => self.mutate(|p| {
@@ -747,12 +759,20 @@ impl Engine {
                 Ok(json!({"deleted":true}))
             }),
             "desktop_edit" => self.desktop_edit(q),
+            "preview_range_edit" => self.preview_range_edit(q),
             "clip_create" | "clip_place" => self.mutate(|p| clips::edit(p, q)),
             "clip_query" => {
                 let t = self.project()?.track(string(q, "track_id")?)?;
+                if q["metadata_only"] == true {
+                    return Ok(clips::metadata(t, q["clip_id"].as_str()));
+                }
                 Ok(clips::query(t))
             }
             "midi_query" => {
+                if q.get("event_kind").is_some() {
+                    let t = self.project()?.track(string(q, "track_id")?)?;
+                    return clips::midi_page(t, q);
+                }
                 let timeline = clips::playback(self.project()?);
                 let t = timeline.track(string(q, "track_id")?)?;
                 if t.kind != "midi" {
@@ -904,6 +924,9 @@ impl Engine {
                 let mut out = Vec::new();
                 let mut bytes = 0;
                 for a in &t.audio_regions {
+                    if q["region_id"].as_str().is_some_and(|id| a.region_id != id) {
+                        continue;
+                    }
                     let mut r = a.public();
                     r["max_length_samples"] =
                         json!(((a.source_frames as f64 * p.sample_rate as f64
@@ -1045,11 +1068,14 @@ impl Engine {
                 }
                 Ok(json!({"effect":chain.iter().find(|e|e.effect_id==id).unwrap()}))
             }),
-            "export_midi" => crate::dsp::midi_export::export(
-                self.project()?,
-                &self.catalog,
-                Path::new(string(q, "path")?),
-            ),
+            "export_midi" => {
+                let range = if q.get("start_beat").is_some() || q.get("end_beat").is_some() {
+                    Some((number(q, "start_beat", "invalid_midi_range")?, number(q, "end_beat", "invalid_midi_range")?))
+                } else {
+                    None
+                };
+                crate::dsp::midi_export::export(self.project()?, &self.catalog, Path::new(string(q, "path")?), range)
+            }
             "sound_pack_import" | "sound_pack_create" | "sound_pack_update"
             | "sound_pack_delete" | "sound_pack_list" | "sound_pack_get" => {
                 self.catalog.pack_handle(op, q)

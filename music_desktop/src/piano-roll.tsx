@@ -363,21 +363,21 @@ export function PianoRoll({
     k.fillStyle = "#ffffff";
     k.fillRect(0, 0, 64, H);
     const blackGrad = k.createLinearGradient(0, 0, 42, 0);
-    blackGrad.addColorStop(0, "#18181b");
-    blackGrad.addColorStop(0.85, "#27272a");
-    blackGrad.addColorStop(1, "#09090b");
+    blackGrad.addColorStop(0, "#181818");
+    blackGrad.addColorStop(0.85, "#272727");
+    blackGrad.addColorStop(1, "#090909");
     k.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace";
     for (let p = high; p >= low; p--) {
       const y = (high - p) * row,
         black = [1, 3, 6, 8, 10].includes(p % 12),
         isRoot = scale !== "off" && p % 12 === root;
       g.fillStyle = !inScale(p, root, scale)
-        ? "#ededee"
+        ? "#ededed"
         : black
           ? "#f8f8f8"
           : "#ffffff";
       g.fillRect(0, y, W, row);
-      g.fillStyle = p % 12 === 0 ? "#e4e4e7" : "#f1f1f3";
+      g.fillStyle = p % 12 === 0 ? "#e4e4e4" : "#f1f1f1";
       g.fillRect(0, y + row - 1, W, 1);
       if (black) {
         k.fillStyle = blackGrad;
@@ -385,15 +385,15 @@ export function PianoRoll({
         k.roundRect(0, y + 1, 41, row - 2, [0, 3, 3, 0]);
         k.fill();
       } else {
-        k.fillStyle = "#e4e4e7";
+        k.fillStyle = "#e4e4e4";
         k.fillRect(0, y + row - 1, 64, 1);
       }
       if (isRoot) {
-        k.fillStyle = black ? "#f4f4f5" : "#3f3f46";
+        k.fillStyle = black ? "#f4f4f4" : "#404040";
         k.fillRect(4, y + 6, 4, 4);
       }
       if (drums || p % 12 === 0 || isRoot) {
-        k.fillStyle = black && !isRoot ? "#f4f4f5" : "#71717a";
+        k.fillStyle = black && !isRoot ? "#f4f4f4" : "#727272";
         k.textAlign = drums ? "left" : "right";
         k.fillText(
           drums ? (drum[p - 35] ?? "") : name(p),
@@ -404,21 +404,21 @@ export function PianoRoll({
       }
     }
     k.textAlign = "left";
-    k.fillStyle = "#e4e4e7";
+    k.fillStyle = "#e4e4e4";
     k.fillRect(63, 0, 1, H);
     v.fillStyle = "#fafafa";
     v.fillRect(0, 0, W, 76);
-    v.fillStyle = "#ececef";
+    v.fillStyle = "#ececec";
     v.fillRect(0, 38, W, 1);
     for (let i = 0; i * grid * px < W; i++) {
       const beat = i * grid,
         x = beat * px;
       g.fillStyle = v.fillStyle =
         beat % beatsPerBar === 0
-          ? "#d4d4d8"
+          ? "#d4d4d4"
           : beat % 1 === 0
-            ? "#e4e4e7"
-            : "#f1f1f3";
+            ? "#e4e4e4"
+            : "#f1f1f1";
       g.fillRect(x, 0, 1, H);
       v.fillRect(x, 0, 1, 76);
     }
@@ -439,7 +439,7 @@ export function PianoRoll({
       g!.fill();
       if (active) {
         g!.lineWidth = 1.5;
-        g!.strokeStyle = "#18181b";
+        g!.strokeStyle = "#181818";
         g!.stroke();
         g!.lineWidth = 1;
       }
@@ -463,7 +463,7 @@ export function PianoRoll({
       const stemH = Math.max(3, (value * 64) / 127);
       const sy = 73 - stemH;
       v.fillStyle =
-        chosen || brushValues?.has(n.note_id) ? "#18181b" : "#71717a";
+        chosen || brushValues?.has(n.note_id) ? "#181818" : "#727272";
       v.beginPath();
       v.roundRect(sx + 1, sy + 2, 4, stemH, 2);
       v.fill();
@@ -474,7 +474,7 @@ export function PianoRoll({
     if (drag) {
       if (drag.mode === "create") rect(created(drag), true);
       if (drag.mode === "box") {
-        g.strokeStyle = "#52525b";
+        g.strokeStyle = "#535353";
         g.strokeRect(
           drag.a.x,
           drag.a.y,

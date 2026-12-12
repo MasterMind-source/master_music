@@ -514,7 +514,7 @@ export class TranscriptionRegistry {
 
   async transcribe(
     audio: IngestedAudio, reading: AudioReadingReport,
-    options: { provider?: string; bpm_hint?: number; signal: AbortSignal; beatGrid?: BeatGrid; snapshot?: AuthorizedAudioSnapshot; decoder?: AudioDecodeProcessRegistry; includeWeightVersions?: boolean },
+    options: { provider?: string; bpm_hint?: number; bpm_override?: number; signal: AbortSignal; beatGrid?: BeatGrid; snapshot?: AuthorizedAudioSnapshot; decoder?: AudioDecodeProcessRegistry; includeWeightVersions?: boolean },
   ): Promise<{ report: AudioTranscriptionReport; midi: Buffer; tracks: TranscribedTrackData[] }> {
     const { signal } = options;
     checkAbort(signal);
@@ -536,7 +536,7 @@ export class TranscriptionRegistry {
     const provider = id ? this.providers.get(id) : undefined;
     if (!provider) throw new IntegrationError('precondition', 'transcription_provider_unavailable', false, 'install_or_configure_the_requested_local_provider');
     const { tempo, meter: detectedMeter } = reading.musical;
-    const bpm = tempo.status === 'estimated' ? tempo.bpm : options.bpm_hint ?? 120;
+    const bpm = options.bpm_override ?? (tempo.status === 'estimated' ? tempo.bpm : options.bpm_hint ?? 120);
     const meter = detectedMeter.status === 'estimated'
       ? { numerator: detectedMeter.numerator, denominator: detectedMeter.denominator }
       : { numerator: 4, denominator: 4 };

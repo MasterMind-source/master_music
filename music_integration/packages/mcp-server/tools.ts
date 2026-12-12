@@ -1,4 +1,4 @@
-import { ReferenceBundleLibrary, extractReferenceBundle, referenceCalibrationSchema } from '../core/reference-bundle.js';
+import { ReferenceBundleLibrary, extractReferenceBundle, referenceCalibrationSchema, referenceIdSchema } from '../core/reference-bundle.js';
 import { referencePackMetadataSchema, suggestInstallablePacks, suggestReferencePacks, type ReferencePackMetadata } from '../core/reference-palette.js';
 import { loadOpenSoundIndex } from '../core/open-sound-index.js';
 import { z } from 'zod';
@@ -10,6 +10,7 @@ import { EngineAdapter, type AdapterOptions } from '../core/engine-adapter.js';
 import { ControlChange, IntegrationError, Note, TrackSummary, sanitizeError, type SoundResourceDiagnostics } from '../core/contracts.js';
 import { Sandbox, validateTranscriptionFileName, type AudioSnapshotSource } from '../core/sandbox.js';
 import { ingestAudio, AudioDecodeProcessRegistry } from '../core/audio-ingest.js';
+import { measureAuditionPair } from '../core/audition-loudness.js';
 import { SubprocessGroupRegistry } from '../core/subprocess-groups.js';
 import { createAmtProviders } from '../core/amt-providers.js';
 import { readAudioWithBeatGrid } from '../core/audio-reader.js';
@@ -19,6 +20,7 @@ import {
 } from '../core/audio-learner.js';
 import { TranscriptionRegistry } from '../core/audio-transcriber.js';
 import { defaultExportRange, validateTimeline, rangeToSamples, barsToBeats, barsToSamples, beatsToSamples, secondsToSamples } from '../core/time.js';
+import { barAt } from '../core/transport.js';
 import { protectionDiff } from '../core/protection.js';
 import {
   analyzeWavBuffer,
@@ -162,7 +164,7 @@ function checkBatchSteps(steps: unknown[], explicitCopyTargets = false): void {
     const { steps: nested, action, mode } = args;
     const blocked = audioOperation(selected, { action, mode }) ??
       (selected === 'music_style' && referenceActions.includes(action) ||
-        selected === 'music_arrange' && action === 'rearrange_with_style' ? action : undefined);
+        selected === 'music_arrange' && ['rearrange_with_style', 'preview_bass_range', 'apply_bass_preview', 'discard_bass_preview'].includes(action) ? action : undefined);
     if (blocked) throw new IntegrationError('invalid_input', blocked + '_not_supported_in_batch');
     if (selected === 'music_batch' && Array.isArray(nested)) {
       for (const child of nested) stack.push(child);
@@ -187,6 +189,35 @@ const arrangementPreferenceFields = {
 registerBuiltinIdiomSeams();
 
 type SoundBinding = NonNullable<TrackSummary['sound_binding']>;
+type BassPreviewScope = { track_id: string; start_bar: number; end_bar: number; expected_revision: number };
+const referenceHarmonySchema = z.object({
+  bundle_id: referenceIdSchema,
+  calibration_revision: z.number().int().nonnegative().safe(),
+  start_bar: z.number().int().nonnegative().safe(),
+}).strict();
+type ReferenceHarmonyScope = z.infer<typeof referenceHarmonySchema>;
+type ReferenceHarmony = ReferenceHarmonyScope & {
+  name: string; source_sha256: string; end_bar: number; chords: string[]; min_confidence: number;
+  source_range_seconds: { start: number; end: number };
+};
+function referenceHarmonyRanges(bars: readonly { index: number; chord: string }[]) {
+  const ranges: { start_bar: number; end_bar: number }[] = [];
+  for (const bar of [...bars].sort((a, b) => a.index - b.index)) {
+    if (!bar.chord.trim() || bar.chord === 'N') continue;
+    const last = ranges.at(-1);
+    if (last?.end_bar === bar.index) last.end_bar = bar.index + 1;
+    else ranges.push({ start_bar: bar.index, end_bar: bar.index + 1 });
+  }
+  return ranges;
+}
+type BassPreview = {
+  id: string;
+  session: string;
+  scope: BassPreviewScope;
+  step: { op: 'replace_range_notes'; start: number; end: number; notes: Note[] };
+  files: string[];
+  reference?: ReferenceHarmony;
+};
 interface CalibrationProbe extends SoundResourceDiagnostics {
   sound_id: string;
   preset_id: string | null;
@@ -250,6 +281,7 @@ function lifecycleAction(name: string, action?: string): string | undefined {
 
 function isWriteTool(name: string, input: any): boolean {
   switch (name) {
+    case 'music_arrange': return !['preview_bass_range', 'discard_bass_preview'].includes(input.action);
     case 'music_project': return input.action !== 'checkpoint_list';
     case 'music_sound':
       return ['register', 'update', 'remove', 'bind', 'preview',
@@ -266,7 +298,7 @@ function isWriteTool(name: string, input: any): boolean {
       return [
         'music_create_project', 'music_open_project', 'music_close_project', 'music_save_verify', 'music_set_timeline',
         'music_create_track', 'music_bind_sound', 'music_midi_edit', 'music_midi_range_replace', 'music_mix_update',
-        'music_export_artifact', 'music_arrange', 'music_revise', 'music_mix', 'music_batch',
+        'music_export_artifact', 'music_revise', 'music_mix', 'music_batch',
       ].includes(name);
   }
 }
@@ -433,6 +465,7 @@ export class MusicService {
   private arrangerOperationSession?: string;
   private readonly transitionCache = new Map<string, { signature: string; fingerprint?: string; result?: any }>();
   private readonly roleMaps = new Map<string, Map<string, string>>();
+  private bassPreview?: BassPreview;
   private readonly setupBlueprints = new Map<string, {
     blueprint: StyleBlueprint; arrangementSpec: ArrangementSpec; revision: number; useGenericSeams: boolean;
   }>();
@@ -463,12 +496,160 @@ export class MusicService {
     await Promise.allSettled([this.audioDecodeProcesses.closeAll(), ...this.audioJobs]);
     await this.adapter.close();
     await this.invocationQueue;
+    await this.clearBassPreview();
     this.setupBlueprints.clear();
   }
 
   private requireDesktopEdits() {
     if (!this.adapter.supportsDesktopEdits())
       throw new IntegrationError('unavailable', 'desktop_edit_unavailable');
+  }
+
+  private async clearBassPreview() {
+    const files = this.bassPreview?.files ?? [];
+    this.bassPreview = undefined;
+    await Promise.allSettled(files.map(file => fs.rm(file, { force: true })));
+  }
+
+  private async referenceHarmony(scope: ReferenceHarmonyScope, barCount: number): Promise<ReferenceHarmony> {
+    const bundle = await this.referenceBundles.get(scope.bundle_id);
+    const { manifest, skeleton, style } = bundle;
+    if (manifest.validity !== 'valid' || manifest.calibration.revision !== scope.calibration_revision) {
+      throw new IntegrationError('conflict', 'bass_preview_reference_changed', false, 'select_a_current_reference_bundle');
+    }
+    const end_bar = scope.start_bar + barCount;
+    const bars = skeleton.bars.filter(bar => bar.index >= scope.start_bar && bar.index < end_bar)
+      .sort((a, b) => a.index - b.index);
+    if (bars.length !== barCount || bars.some((bar, i) => bar.index !== scope.start_bar + i || !bar.chord.trim() || bar.chord === 'N')) {
+      throw new IntegrationError('precondition', 'bass_preview_reference_bars_unavailable', false, 'choose_contiguous_reference_bars_with_chords');
+    }
+    for (const bar of bars) parseChordSymbol(bar.chord);
+    return {
+      bundle_id: scope.bundle_id, calibration_revision: scope.calibration_revision, start_bar: scope.start_bar,
+      end_bar, name: style.name, source_sha256: manifest.source_sha256,
+      source_range_seconds: { start: bars[0]!.start_seconds, end: bars.at(-1)!.end_seconds },
+      chords: bars.map(bar => bar.chord), min_confidence: Math.min(...bars.map(bar => bar.confidence)),
+    };
+  }
+
+  private async checkBassReference(reference: ReferenceHarmony | undefined) {
+    if (!reference) return;
+    const current = await this.referenceHarmony(reference, reference.end_bar - reference.start_bar);
+    if (requestSignature(current) !== requestSignature(reference)) {
+      throw new IntegrationError('conflict', 'bass_preview_reference_changed', false, 'select_a_current_reference_bundle');
+    }
+  }
+
+  private async previewBassRange(input: BassPreviewScope & { chords?: string[]; reference_harmony?: ReferenceHarmonyScope }, signal?: AbortSignal) {
+    if (!this.adapter.supportsRangePreview()) throw new IntegrationError('unavailable', 'bass_preview_unavailable');
+    this.adapter.checkRevision(input.expected_revision);
+    const session = this.sid({});
+    const state = await this.adapter.call('session_summary', {});
+    const track = state.tracks.find((item: TrackSummary) => item.track_id === input.track_id) as TrackSummary | undefined;
+    if (!track || track.kind !== 'midi' || !track.sound_binding ||
+        (this.roleMaps.get(session)?.get(track.track_id) ?? inferRoleFromTrack(track)) !== 'bass') {
+      throw new IntegrationError('precondition', 'bass_preview_requires_bound_bass');
+    }
+    if (track.mix?.mute || !track.mix?.solo && state.tracks.some((item: TrackSummary) => item.mix?.solo)) {
+      throw new IntegrationError('precondition', 'bass_preview_track_inaudible');
+    }
+    const timeline = validateTimeline({ ...state.timeline, sample_rate: state.sample_rate });
+    const range = rangeToSamples(timeline, input);
+    if ((timeline.meter_map?.length ?? 0) > 1 || range.end_samples - range.start_samples > timeline.sample_rate * 24) {
+      throw new IntegrationError('precondition', 'bass_preview_range_unsupported');
+    }
+    const { numerator, denominator } = timeline.meter_map?.[0] ?? timeline;
+    const meter = { numerator, denominator };
+    const start = range.start_beat;
+    const end = range.end_beat;
+    const setup = this.setupBlueprints.get(session);
+    const saved = setup ? undefined : await this.checkpoints.arrangement(session);
+    let blueprint = setup?.blueprint ?? saved?.blueprint;
+    let spec = setup?.arrangementSpec ?? saved?.arrangement_spec;
+    const barCount = input.end_bar - input.start_bar;
+    const reference = input.reference_harmony && await this.referenceHarmony(input.reference_harmony, barCount);
+    const chords = reference?.chords ?? input.chords;
+    const useExplicitChords = !!chords?.length;
+    if (useExplicitChords) {
+      for (const chord of chords) parseChordSymbol(chord);
+      const base = generateStyleBlueprint(await this.styles.get('pop_ballad'), { bpm: timeline.bpm, meter });
+      const section = {
+        ...base.sections[0]!, id: 'selected_bars', name: 'Selected bars',
+        start_bar: 0, end_bar: barCount, active_roles: ['bass'],
+        harmony_progression: Array.from({ length: barCount }, (_, index) => chords[index % chords.length]!),
+      };
+      blueprint = { ...base, anchor_section_id: section.id, total_bars: barCount, sections: [section] };
+      spec = compileArrangementSpec(blueprint);
+    }
+    const blueprintStart = useExplicitChords ? 0 : input.start_bar;
+    if (!blueprint || !spec || !supportsMeter([blueprint.meter], meter) || blueprintStart + barCount > blueprint.total_bars ||
+        Array.from({ length: barCount }, (_, index) => blueprintStart + index)
+          .some(bar => !blueprint!.sections.some(section => section.start_bar <= bar && section.end_bar > bar &&
+            section.active_roles.includes('bass') && section.harmony_progression.length))) {
+      throw new IntegrationError('precondition', 'bass_preview_requires_chords', false,
+        'supply_chord_symbols_for_the_selected_bars');
+    }
+    const channel = track.sound_binding.midi_channel ?? 0;
+    const offset = useExplicitChords ? start : 0;
+    const recipe = renderGenericSeamSection(spec, blueprint, [{ track_id: track.track_id, role: 'bass', channel }],
+      { start: start - offset, end: end - offset });
+    const notes = (recipe.tracks[0]?.notes ?? []).flatMap(note => {
+      const from = Math.max(start, Math.round((note.start + offset) * 1920) / 1920);
+      const to = Math.min(end, Math.round((note.start + note.length + offset) * 1920) / 1920);
+      return to > from ? [{ pitch: note.pitch, start: from, length: to - from, velocity: note.velocity, channel }] : [];
+    });
+    if (!notes.length) throw new IntegrationError('precondition', 'empty_range_candidate');
+    await this.clearBassPreview();
+    const id = crypto.randomUUID();
+    const original = this.sandbox.safeArtifact(session, `artifacts/bass-preview-${id}-original.wav`);
+    const candidate = this.sandbox.safeArtifact(session, `artifacts/bass-preview-${id}-candidate.wav`);
+    const files = [original, candidate];
+    const step = { op: 'replace_range_notes' as const, start, end, notes };
+    try {
+      if (signal?.aborted) throw new IntegrationError('execution_failed', 'render_cancelled');
+      const rendered = await this.adapter.call('preview_range_edit', {
+        track_id: track.track_id, step, expected_revision: state.revision,
+        original_path: original, candidate_path: candidate,
+        start_samples: range.start_samples, end_samples: range.end_samples,
+      }, input.expected_revision, undefined, 60_000);
+      const loudness = await measureAuditionPair({ original, candidate }, {
+        start_sample: range.start_samples, end_sample: range.end_samples, sample_rate: timeline.sample_rate,
+      }, this.audioDecodeProcesses, signal);
+      await this.checkBassReference(reference);
+      if (signal?.aborted || this.audioShutdown.signal.aborted) throw new IntegrationError('execution_failed', 'render_cancelled');
+      const scope = {
+        track_id: track.track_id, start_bar: input.start_bar, end_bar: input.end_bar,
+        expected_revision: input.expected_revision,
+      };
+      this.bassPreview = { id, scope, step, session, files, reference };
+      return {
+        candidate_id: id, track_id: track.track_id, start_bar: input.start_bar, end_bar: input.end_bar,
+        session_id: session, revision: input.expected_revision, notes_added: rendered.notes.added, notes_removed: rendered.notes.removed,
+        original_artifact: this.sandbox.workspaceRelative(original), candidate_artifact: this.sandbox.workspaceRelative(candidate),
+        harmony_source: reference ? 'reference' : useExplicitChords ? 'manual' : 'project',
+        loudness,
+        ...(reference ? { reference_harmony: reference } : {}),
+      };
+    } catch (error) {
+      await Promise.allSettled(files.map(file => fs.rm(file, { force: true })));
+      throw error;
+    }
+  }
+
+  private async applyBassPreview(input: BassPreviewScope & { candidate_id: string }) {
+    const preview = this.bassPreview;
+    const { track_id, start_bar, end_bar, expected_revision } = input;
+    if (!preview || preview.id !== input.candidate_id || preview.session !== this.sid({}) ||
+        requestSignature(preview.scope) !== requestSignature({ track_id, start_bar, end_bar, expected_revision })) {
+      throw new IntegrationError('conflict', 'bass_preview_expired', false, 'generate_a_new_candidate');
+    }
+    const state = await this.adapter.call('session_summary', {});
+    await this.checkBassReference(preview.reference);
+    const edited = await this.adapter.call('desktop_edit', {
+      action: 'apply', track_id, expected_revision: state.revision, steps: [preview.step],
+    }, expected_revision);
+    await this.clearBassPreview();
+    return { ...edited.steps[0], track_id, start_bar, end_bar, revision: this.adapter.getRevision(), session_id: preview.session };
   }
 
   private currentSessionId(): string | undefined {
@@ -2020,8 +2201,23 @@ export class MusicService {
 
   private async handleStyleTool(input: any, signal?: AbortSignal): Promise<any> {
     switch (input.action) {
-      case 'list_reference_bundles':
-        return { report_kind: 'reference_bundle_list', bundles: (await this.referenceBundles.list()).map((bundle) => bundle.manifest) };
+      case 'list_reference_bundles': {
+        const bundles = await this.referenceBundles.list();
+        return {
+          report_kind: 'reference_bundle_list', bundles: bundles.map(bundle => bundle.manifest),
+          ...(input.include_harmony_sources ? {
+            harmony_sources: bundles.filter(({ manifest, skeleton }) => manifest.validity === 'valid' &&
+                skeleton.bars.some(bar => bar.chord.trim() && bar.chord !== 'N'))
+              .map(({ manifest, skeleton, style }) => ({
+                bundle_id: manifest.bundle_id, name: style.name, source_sha256: manifest.source_sha256,
+                calibration_revision: manifest.calibration.revision,
+                analyzed_range_seconds: manifest.analyzed_range_seconds,
+                last_bar: skeleton.bars.reduce((last, bar) => Math.max(last, bar.index + 1), 0),
+                usable_bar_ranges: referenceHarmonyRanges(skeleton.bars),
+              })),
+          } : {}),
+        };
+      }
       case 'get_reference_bundle':
         return this.sandbox.sanitize({ report_kind: 'reference_bundle', bundle: await this.referenceBundles.get(input.bundle_id) });
       case 'save_reference_bundle':
@@ -2327,6 +2523,66 @@ export class MusicService {
         const edited=await this.adapter.call('desktop_edit',{action:input.edit_action,track_id:input.track_id,
           expected_revision:revision,steps:input.edit_steps},input.expected_revision);
         return {...edited,session_id:this.currentSessionId(),revision:this.adapter.getRevision()};
+      }
+      case 'preview_bass_range':
+        return this.previewBassRange(input, signal);
+      case 'apply_bass_preview':
+        return this.applyBassPreview(input);
+      case 'discard_bass_preview': {
+        const discarded = this.bassPreview !== undefined && this.bassPreview.id === input.candidate_id &&
+          this.bassPreview.session === this.currentSessionId();
+        if (discarded) await this.clearBassPreview();
+        return { discarded, revision: this.adapter.getRevision(), session_id: this.currentSessionId() };
+      }
+      case 'adjust_velocity': {
+        if (!this.adapter.supportsVelocityPatch())
+          throw new IntegrationError('unavailable', 'velocity_edit_unavailable');
+        const state = await this.adapter.call('session_summary', {});
+        if (!state.tracks?.some((track: TrackSummary) => track.track_id === input.track_id && track.kind === 'midi'))
+          throw new IntegrationError('invalid_input', 'invalid_velocity_track');
+        const { start_beat, end_beat } = rangeToSamples(validateTimeline(state.timeline ?? {}), {
+          start_bar: input.start_bar, end_bar: input.end_bar,
+        });
+        const { clips } = await this.adapter.call('clip_query', { track_id: input.track_id }) as {
+          clips: { clip_id: string; start: number; length: number; source_offset: number;
+            notes: (Note & { note_id: number })[] }[];
+        };
+        let notes_changed = 0;
+        let boundary_notes_skipped = 0;
+        let notes_clamped = 0;
+        const steps = clips.flatMap(clip => {
+          const clipEnd = clip.start + clip.length;
+          if (clip.start >= end_beat || clipEnd <= start_beat) return [];
+          const notes = clip.notes.flatMap(note => {
+            const sourceStart = clip.start + (note.start - clip.source_offset);
+            const sourceEnd = clip.start + (note.start + note.length - clip.source_offset);
+            if (Math.max(clip.start, sourceStart, start_beat) >= Math.min(sourceEnd, clipEnd, end_beat)) return [];
+            if (sourceStart < Math.max(clip.start, start_beat) || sourceEnd > Math.min(clipEnd, end_beat)) {
+              boundary_notes_skipped++;
+              return [];
+            }
+            const requested = note.velocity + input.velocity_delta;
+            const velocity = Math.max(1, Math.min(127, requested));
+            if (velocity !== requested) notes_clamped++;
+            if (velocity === note.velocity) return [];
+            notes_changed++;
+            return [{ note_id: note.note_id, velocity }];
+          });
+          return notes.length ? [{ op: 'clip_velocity', clip_id: clip.clip_id, notes }] : [];
+        });
+        if (steps.length > 128 || notes_changed > 8192) {
+          throw new IntegrationError('invalid_input', 'velocity_range_too_large', false, 'narrow_the_bar_range');
+        }
+        if (steps.length) {
+          await this.adapter.call('desktop_edit', {
+            action: 'apply', track_id: input.track_id, expected_revision: state.revision, steps,
+          }, input.expected_revision);
+        }
+        return {
+          track_id: input.track_id, start_bar: input.start_bar, end_bar: input.end_bar,
+          velocity_delta: input.velocity_delta, notes_changed, boundary_notes_skipped, notes_clamped,
+          session_id: this.currentSessionId(), revision: this.adapter.getRevision(),
+        };
       }
       case 'edit_midi':
         return await this.dispatch('music_midi_edit', input);
@@ -3176,8 +3432,16 @@ export class MusicService {
         ? parsed.calibration ?? await this.referenceBundles.calibration(snapshot.sha256, audio.range) : undefined;
       const effectiveOverrides = bundleCalibration?.overrides ?? parsed.overrides;
       const bpmHint = effectiveOverrides?.bpm ?? parsed.bpm_hint;
+      const calibrated = bundleCalibration?.overrides;
+      const downbeat = calibrated?.downbeat_seconds;
+      if (downbeat !== undefined && (downbeat < audio.range.start || downbeat >= audio.range.end ||
+          calibrated?.bpm === undefined || !calibrated.meter)) {
+        throw new IntegrationError('invalid_input', 'reference_downbeat_requires_range_bpm_and_meter');
+      }
       const { report: reading, beatGrid, originalBars } = await readAudioWithBeatGrid(audio, {
         bpm_hint: bpmHint, meter_hint: effectiveOverrides?.meter ?? parsed.meter_hint,
+        calibrated_bar_grid: calibrated?.bpm !== undefined && calibrated.meter
+          ? { bpm: calibrated.bpm, meter: calibrated.meter, downbeat_seconds: downbeat } : undefined,
         detail_level: operation === 'audio_read' ? parsed.detail_level : 'standard', signal,
       });
       checkAbort();
@@ -3208,7 +3472,8 @@ export class MusicService {
             throw new IntegrationError('conflict', 'reference_calibration_changed');
           }
           const transcription = await this.transcriptions.transcribe(audio, reading, {
-            provider: parsed.provider, bpm_hint: bpmHint, signal, beatGrid, snapshot, decoder: this.audioDecodeProcesses, includeWeightVersions: true,
+            provider: parsed.provider, bpm_hint: bpmHint, bpm_override: downbeat !== undefined ? calibrated?.bpm : undefined,
+            signal, beatGrid, snapshot, decoder: this.audioDecodeProcesses, includeWeightVersions: true,
           });
           completed.push('transcription'); stage = 'bundle_validation';
           const bundle = extractReferenceBundle(reading, transcription, { originalBars, beatGrid, calibration,
@@ -3292,7 +3557,7 @@ export class MusicService {
       const scope = lifecycle === 'close' && !currentSession ? this.closedSession : currentSession;
       const key = tracksWrites && operation_id ? JSON.stringify([scope, operation_id]) : undefined;
       const arrangerStage = name === 'music_arrange' && parsed.action === 'apply_arranger_stage';
-      const revisionBound = arrangerStage || (name === 'music_arrange' && parsed.action === 'desktop_edit');
+      const revisionBound = arrangerStage || (name === 'music_arrange' && ['desktop_edit', 'adjust_velocity', 'apply_bass_preview'].includes(parsed.action));
       const signature = key ? requestSignature(revisionBound
         ? [name, scope, expected_revision, payload]
         : [name, ['open', 'reopen'].includes(lifecycle ?? '') ? session_id : undefined, payload]) : '';
@@ -3338,6 +3603,7 @@ export class MusicService {
           ? { ...dispatched, revision: this.adapter.getRevision() } : dispatched;
         const updatedSession = this.currentSessionId();
         if (lifecycle) {
+          await this.clearBassPreview();
           this.lastBlueprint = undefined;
           this.recoveryRequired = false;
           this.closedSession = lifecycle === 'close' ? currentSession : undefined;
@@ -3463,12 +3729,48 @@ export class MusicService {
         if(view==='audio_regions'){
           this.requireDesktopEdits();
           if(!input.track_id)throw new IntegrationError('invalid_input','track_id_required');
-          return {...await this.adapter.call('audio_query',{track_id:input.track_id,waveform:input.waveform===true}),revision:this.adapter.getRevision()};
+          const regions = await this.adapter.call('audio_query',{
+            track_id:input.track_id,waveform:input.waveform===true,region_id:input.region_id,
+          });
+          return {...regions, ...(input.region_id ? { regions: regions.regions.filter((r: any) => r.region_id === input.region_id) } : {}),
+            revision:this.adapter.getRevision()};
         }
         if (view==='clips') {
           if(!input.track_id)throw new IntegrationError('invalid_input','track_id_required');
           this.requireDesktopEdits();
-          return {...await this.adapter.call('clip_query',{track_id:input.track_id}),revision:this.adapter.getRevision()};
+          const meta = input.include_notes === false || input.clip_id !== undefined;
+          if (meta && !this.adapter.supportsScopedInspection()) throw new IntegrationError('unavailable', 'scoped_inspection_unavailable');
+          return {...await this.adapter.call('clip_query',{
+            track_id:input.track_id, metadata_only: meta, clip_id:input.clip_id,
+          }),revision:this.adapter.getRevision()};
+        }
+        if (view === 'midi_events') {
+          if (!this.adapter.supportsScopedInspection()) throw new IntegrationError('unavailable', 'scoped_inspection_unavailable');
+          this.adapter.checkRevision(input.expected_revision);
+          const track = await this.adapter.call('session_summary', { track_id: input.track_id, track_identity_only: true });
+          if (track.kind !== 'midi') throw new IntegrationError('invalid_input', 'midi_track_required');
+          const timeline = validateTimeline({ ...track.timeline, sample_rate: track.sample_rate });
+          const hasRange = input.start_bar !== undefined || input.start_beat !== undefined;
+          const range = hasRange ? rangeToSamples(timeline, input) : undefined;
+          const result = await this.adapter.call('midi_query', {
+            track_id: input.track_id, clip_id: input.clip_id, event_kind: input.event_kind ?? 'notes',
+            offset: input.offset, limit: input.limit,
+            start_beat: range?.start_beat, end_beat: range?.end_beat,
+          });
+          const selected = result.beat_range;
+          return this.sandbox.sanitize({
+            report_kind: 'midi_event_page', revision: this.adapter.getRevision(), session_id: this.sid(input),
+            track_id: track.track_id, name: track.name, track_number: track.track_number, ...result,
+            ...(selected ? { bar_range: {
+              start_bar: barAt(timeline, selected.start), end_bar: barAt(timeline, Math.max(selected.start, selected.end - 1e-7)) + 1,
+            } } : {}),
+          });
+        }
+        if (input.track_name !== undefined && view === 'summary') {
+          const state = await this.summary();
+          const tracks = state.tracks.flatMap((track: TrackSummary, index: number) => track.name === input.track_name
+            ? [{ ...track, track_number: index + 1 }] : []);
+          return this.sandbox.sanitize({ ...state, tracks, match_count: tracks.length });
         }
         if (view === 'track_detail') {
           return this.sandbox.sanitize(
@@ -3704,14 +4006,16 @@ export class MusicService {
         const sum = await this.summary({ include_notes: false });
         const t = validateTimeline(sum.timeline ?? {});
         const body: any = { path: full };
-        if (input.format === 'wav' || input.format === 'stem' || !input.format) {
-          const hasRange =
-            input.start_bar !== undefined ||
-            input.end_bar !== undefined ||
-            input.start_beat !== undefined ||
-            input.end_beat !== undefined ||
-            input.start_seconds !== undefined ||
-            input.end_seconds !== undefined;
+        const hasRange =
+          input.start_bar !== undefined || input.end_bar !== undefined ||
+          input.start_beat !== undefined || input.end_beat !== undefined ||
+          input.start_seconds !== undefined || input.end_seconds !== undefined;
+        if (input.format === 'midi' && hasRange) {
+          if (!this.adapter.supportsMidiRange()) throw new IntegrationError('unavailable', 'midi_range_export_unavailable');
+          const range = rangeToSamples(t, input);
+          body.start_beat = range.start_beat;
+          body.end_beat = range.end_beat;
+        } else if (input.format !== 'midi') {
           const range = hasRange ? rangeToSamples(t, input) : defaultExportRange(t, sum.tracks ?? []);
           body.start_samples = range.start_samples;
           body.end_samples = range.end_samples;
@@ -4006,10 +4310,17 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
     ...rangeFields,
   }),
   music_inspect: z.object({
+    ...base,
     waveform:z.boolean().optional(),
-    view: z.enum(['discover', 'summary', 'track_detail','clips','audio_regions']).default('summary'),
+    view: z.enum(['discover', 'summary', 'track_detail','clips','audio_regions','midi_events']).default('summary'),
     include_notes: z.boolean().optional(),
     track_id: id.optional(),
+    track_name: z.string().min(1).max(256).optional(),
+    clip_id: id.max(128).optional(),
+    region_id: id.max(128).optional(),
+    event_kind: z.enum(['notes', 'cc']).optional(),
+    offset: z.number().int().nonnegative().max(0xffffffff).optional(),
+    limit: z.number().int().min(1).max(16).optional(),
     start_bar: z.number().min(0).optional(),
     end_bar: z.number().positive().optional(),
     start_beat: z.number().min(0).optional(),
@@ -4078,6 +4389,7 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
     ]),
     style_recipe: styleRecipeSchema.optional(),
     bundle_id: z.string().optional(),
+    include_harmony_sources: z.boolean().optional(),
     preview_id: z.string().regex(/^[a-f0-9]{64}$/).optional(),
     calibration: referenceCalibrationSchema.optional(),
     source_sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
@@ -4128,7 +4440,7 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
     ...base,
     action: z.enum([
       'create_track',
-      'edit_midi', 'desktop_edit','import_audio',
+      'edit_midi', 'desktop_edit','adjust_velocity','import_audio','preview_bass_range','apply_bass_preview','discard_bass_preview',
       'expand_chords',
       'setup_from_blueprint',
       'copy_section',
@@ -4137,6 +4449,9 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
       'apply_transition',
     ]),
     media_ref:z.string().optional(),position_samples:z.number().int().nonnegative().optional(),
+    velocity_delta: z.number().int().min(-126).max(126).optional(),
+    candidate_id: z.string().uuid().optional(),
+    reference_harmony: referenceHarmonySchema.optional(),
     edit_action:z.enum(['apply','undo','redo']).optional(),
     edit_steps:z.array(z.object({
       op:z.enum(['clip_create','clip_place','clip_copy','clip_split','clip_delete','clip_notes','clip_transfer','track_copy','track_delete','track_reorder','track_rename','audio_place','audio_delete','audio_copy','audio_split']),
@@ -4351,6 +4666,10 @@ const requiredActionFields: Record<string, Record<string, string[]>> = {
   music_arrange: {
     import_audio:['media_ref','expected_revision','operation_id'],
     desktop_edit: ['track_id', 'edit_action', 'session_id', 'expected_revision', 'operation_id'],
+    adjust_velocity: ['track_id', 'start_bar', 'end_bar', 'velocity_delta', 'expected_revision', 'operation_id'],
+    preview_bass_range: ['track_id', 'start_bar', 'end_bar', 'expected_revision'],
+    apply_bass_preview: ['track_id', 'start_bar', 'end_bar', 'candidate_id', 'expected_revision', 'operation_id'],
+    discard_bass_preview: ['candidate_id'],
     edit_midi: ['track_id'],
     expand_chords: ['track_id', 'chords'],
     setup_from_blueprint: ['style_id'],
@@ -4385,6 +4704,21 @@ export function parseToolInput(name: string, input: unknown): any {
     throw new IntegrationError('invalid_input', 'invalid_tool_arguments', false, 'correct_the_request_fields_and_retry',
       parsed.error.issues.map(({ path, code }) => ({ path, code })));
   }
+  if (name === 'music_inspect' && parsed.data.view === 'midi_events') {
+    const query = parsed.data;
+    const bars = query.start_bar !== undefined || query.end_bar !== undefined;
+    const beats = query.start_beat !== undefined || query.end_beat !== undefined;
+    if (!query.track_id || query.track_name !== undefined || (bars && beats) ||
+        (bars && !(query.end_bar > query.start_bar)) || (beats && !(query.end_beat > query.start_beat)) ||
+        (query.offset > 0 && (query.expected_revision === undefined || !query.session_id))) {
+      throw new IntegrationError('invalid_input', 'invalid_midi_page', false, 'supply_track_id_complete_range_and_page_session_revision');
+    }
+  }
+  if (name === 'music_inspect' && parsed.data.track_name !== undefined &&
+      (parsed.data.track_id || parsed.data.view !== 'summary' || parsed.data.include_notes ||
+       ['start_bar','end_bar','start_beat','end_beat'].some(field => parsed.data[field] !== undefined))) {
+    throw new IntegrationError('invalid_input', 'invalid_track_name_lookup');
+  }
   const args = parsed.data;
   const action = args.action ?? args.mode;
   for (const field of requiredActionFields[name]?.[action] ?? []) {
@@ -4397,6 +4731,24 @@ export function parseToolInput(name: string, input: unknown): any {
   }
   if (name === 'music_style' && args.action === 'suggest_reference_packs' &&
     (Boolean(args.bundle_id) === Boolean(args.preview_id))) throw new IntegrationError('invalid_input', 'reference_bundle_or_preview_required');
+  if (name === 'music_arrange' && action === 'adjust_velocity') {
+    const allowed = ['action', 'track_id', 'start_bar', 'end_bar', 'velocity_delta', 'session_id', 'expected_revision', 'operation_id'];
+    if (Object.keys(args).some(field => !allowed.includes(field)) ||
+      !Number.isSafeInteger(args.start_bar) || !Number.isSafeInteger(args.end_bar) ||
+      args.end_bar <= args.start_bar || args.velocity_delta === 0) {
+      throw new IntegrationError('invalid_input', 'invalid_velocity_range');
+    }
+  }
+  if (name === 'music_arrange' && ['preview_bass_range', 'apply_bass_preview'].includes(action)) {
+    const allowed = ['action', 'track_id', 'start_bar', 'end_bar', 'session_id', 'expected_revision', 'operation_id',
+      ...(action === 'preview_bass_range' ? ['chords', 'reference_harmony'] : ['candidate_id'])];
+    if (Object.keys(args).some(field => !allowed.includes(field)) ||
+        !Number.isSafeInteger(args.start_bar) || !Number.isSafeInteger(args.end_bar) ||
+        args.end_bar <= args.start_bar || args.end_bar - args.start_bar > 8 ||
+        args.chords?.length > args.end_bar - args.start_bar || args.reference_harmony && args.chords?.length) {
+      throw new IntegrationError('invalid_input', 'invalid_bass_preview_range');
+    }
+  }
   const audio = audioOperation(name, args);
   if (audio) {
     const common = ['session_id', 'expected_revision', 'operation_id', 'artifact', 'reference_path', 'expected_sha256',

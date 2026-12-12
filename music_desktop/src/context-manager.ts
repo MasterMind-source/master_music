@@ -5,6 +5,7 @@ import {
   foldHistoricalToolMessages,
 } from "../../music_agent_core/packages/pi-core/src/context-optimizer.ts";
 import type { ContextUsage, EditorSelection, ManualEdit, TurnOutcome } from "./sync-types.ts";
+import type { Operation } from "./chat-verification.ts";
 
 export type ModelLimits = { contextWindow: number; maxTokens: number };
 export type ChatConfig = Partial<ModelLimits> & {
@@ -29,7 +30,7 @@ type Block = {
 export type HistoryMessage = {
   role: "user" | "assistant" | "toolResult";
   content: string | Block[];
-  selection?: Pick<EditorSelection, "track_id" | "clip_id" | "region_id">;
+  selection?: Pick<EditorSelection, "track_id" | "clip_id" | "region_id" | "bar_range">;
   toolCallId?: string;
   model?: string;
   api?: string;
@@ -52,8 +53,24 @@ export type Compaction = {
   count: number;
   lastCompactedAt: number;
 };
+export type ConfirmedWrite = {
+  tool: string;
+  action: string;
+  revision: number;
+  track_id?: string;
+  volume_db?: number;
+  requested_gain?: boolean;
+};
 export type ChatHistory = {
-  ptcRecovery?: { request: string; selection?: HistoryMessage["selection"]; writes: string[]; programs?: string[] };
+  ptcRecovery?: {
+    request: string;
+    lastRequest?: string;
+    selection?: HistoryMessage["selection"];
+    writes: string[];
+    programs?: string[];
+    receipts?: ConfirmedWrite[];
+    reads?: Operation[];
+  };
   interruptedWrite?: { turnId: string; request: string };
   schemaVersion: 2;
   compaction: Compaction | null;

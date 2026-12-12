@@ -18,7 +18,7 @@ import { checkLockedScopeViolation } from '../packages/pi-core/src/lock-guard.ts
 const sha = 'a'.repeat(64);
 const preview_id = 'b'.repeat(64);
 const manifest = { bundle_id: 'audio.reference_test', source_sha256: sha, style_id: 'audio.style_test', form_id: 'audio.form_test', arranger_id: 'audio.arranger_test',
-  validity: 'valid', amt: { provider: 'mock', transcription_tier: 'ai_stem_multitrack' } };
+  analyzed_range_seconds: { start: 0, end: 16 }, validity: 'valid', amt: { provider: 'mock', transcription_tier: 'ai_stem_multitrack' } };
 const bundle = { manifest, confidence: 0.8, warnings: [], skeleton: { sections: [{}], bars: [{}], tracks: [{ name: 'Vocal', notes: [{ pitch: 72 }] }] } };
 const response = (result: unknown, status: CapabilityResponse['status'] = 'succeeded'): CapabilityResponse => ({ operation_id: 'test', operationId: 'test', status, summary: 'test', result });
 const reading = { report_kind: 'audio_reading', sha256: sha, audio_id: sha.slice(0, 16), reading_key: sha + ':0:16:::test',
@@ -175,6 +175,38 @@ test('/read fix invalidates bundles, clears preview and subsequent extraction us
   await commands.run('imitate', 'last', (message) => messages.push(message));
   assert.equal(calls.at(-1)?.bpm_hint, 110); assert.equal(calls.at(-1)?.overrides.key_string, 'D minor');
   assert.match(messages.join('\n'), /未保存任何资产/u); assert.equal((await f.store.load()).reference_preview_id, undefined);
+});
+
+test('reference preview repeats requested decode bounds and rejects a shifted analysis scope', async (t) => {
+  const f = await fixture(t);
+  const requested = { start_seconds: 23.76, end_seconds: 26.855 };
+  const actual = { start: 23.76, end: 26.851 };
+  const segment = { ...reading, reading_key: sha + ':23.76:26.851:::test', analyzed_range_seconds: actual };
+  const source = { reference_path: 'ref://audio_0/ref.wav' };
+  let decodedRange = actual;
+  const calls: Record<string, unknown>[] = [];
+  const commands = new WorkbenchCommands({ taskId: 'v39', engineKind: 'lite', memory: new MusicInvariantsMemory(), workspace: f.workspace,
+    allowedAudioDirs: [f.audio], audioReadings: f.readings, store: f.store,
+    invoke: async (_tool, _op, input) => {
+      calls.push(input);
+      return response({ preview_id, bundle: { ...bundle, manifest: { ...manifest, analyzed_range_seconds: decodedRange } } });
+    } });
+  await commands.observe('music_analyze', { mode: 'audio_read', ...source, ...requested }, response(segment));
+  await commands.previewReference(segment.reading_key);
+  assert.equal(calls.at(-1)?.start_seconds, requested.start_seconds);
+  assert.equal(calls.at(-1)?.end_seconds, requested.end_seconds);
+  assert.equal((await f.store.load()).reference_preview_id, preview_id);
+  decodedRange = { ...actual, end: 26.839 };
+  await assert.rejects(commands.previewReference(segment.reading_key), /分析范围已变化/u);
+  assert.equal((await f.store.load()).reference_preview_id, undefined);
+
+  decodedRange = reading.analyzed_range_seconds;
+  await commands.previewReference(reading.reading_key);
+  assert.equal(calls.at(-1)?.end_seconds, 16); // Older records lack the original request.
+  await commands.observe('music_analyze', { mode: 'audio_read', ...source }, response(reading));
+  await commands.previewReference(reading.reading_key);
+  assert.equal(calls.at(-1)?.start_seconds, undefined);
+  assert.equal(calls.at(-1)?.end_seconds, undefined);
 });
 
 test('bundle actions preserve existing MIDI lock enforcement and legacy pack semantics', () => {

@@ -32,3 +32,4 @@ export class PreviewFile {
   }
 }
 export type PreviewAudio = Uint8Array | PreviewFile;
+export type ReferenceAudioType = "audio/wav" | "audio/flac" | "audio/mpeg" | "audio/ogg" | "audio/mp4";

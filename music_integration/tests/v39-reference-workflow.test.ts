@@ -128,6 +128,69 @@ test('calibration invalidates assets and previews across instances, scoped to so
   assert.deepEqual(await other.calibration(sha, { start: 0, end: 50 }), { revision: 0, overrides: {} });
 });
 
+test('bass candidates use the selected reference bars and expire after reference calibration', async (t) => {
+  const root = await workspace(t);
+  const binary = process.env.HME_BINARY ?? path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine');
+  const service = new MusicService({ workspace: root, engineKind: 'lite', binary });
+  t.after(() => service.close());
+  await service.start();
+  const withGap = bundle();
+  Object.assign(withGap.skeleton.bars[3]!, { chord: 'N', confidence: 0 });
+  const { preview_id } = service.referenceBundles.preview(withGap);
+  const { bundle: saved } = await service.referenceBundles.savePreview(preview_id, { allow_low_confidence_save: true });
+  const { bundle_id } = saved.manifest;
+  const listing = { action: 'list_reference_bundles', include_harmony_sources: true };
+  assert.deepEqual((await service.invoke('music_style', listing)).harmony_sources, [{
+    bundle_id, name: saved.style.name, source_sha256: sha, last_bar: 300, calibration_revision: 0,
+    analyzed_range_seconds: { start: 0, end: 600 },
+    usable_bar_ranges: [{ start_bar: 0, end_bar: 3 }, { start_bar: 4, end_bar: 300 }],
+  }]);
+  await service.invoke('music_project', { action: 'create', name: 'Reference bass' });
+  await service.invoke('music_arrange', { action: 'setup_from_blueprint', style_id: 'pop_ballad', roles: ['bass'], total_bars: 16 });
+  const before = await service.invoke('music_inspect', { view: 'summary' });
+  const track_id = before.tracks[0].track_id;
+  const scope = { track_id, start_bar: 4, end_bar: 6, expected_revision: before.revision };
+  const preview = { action: 'preview_bass_range', ...scope };
+  const reference = { bundle_id, calibration_revision: 0, start_bar: 1 };
+  assert.throws(() => parseToolInput('music_arrange', {
+    ...preview, reference_harmony: reference, chords: ['C'],
+  }), /invalid_bass_preview_range/);
+  await assert.rejects(service.invoke('music_arrange', {
+    ...preview, reference_harmony: { ...reference, start_bar: 299 },
+  }), /bass_preview_reference_bars_unavailable/);
+  await assert.rejects(service.invoke('music_arrange', {
+    ...preview, reference_harmony: { ...reference, start_bar: 2 },
+  }), /bass_preview_reference_bars_unavailable/);
+
+  const comparison = await service.invoke('music_arrange', { ...preview, reference_harmony: reference });
+  assert.equal(comparison.harmony_source, 'reference');
+  assert.equal(comparison.loudness.range.sample_rate, before.timeline.sample_rate);
+  assert.ok(comparison.loudness.range.start_sample > 0);
+  assert.ok(comparison.loudness.range.end_sample > comparison.loudness.range.start_sample);
+  assert.deepEqual(comparison.reference_harmony, {
+    ...reference, end_bar: 3, name: saved.style.name, source_sha256: sha, chords: ['F', 'C'], min_confidence: 0.9,
+    source_range_seconds: { start: 2, end: 6 },
+  });
+  assert.ok(comparison.notes_added > 0);
+  assert.deepEqual(await service.invoke('music_inspect', { view: 'summary' }), before);
+  const applied = await service.invoke('music_arrange', {
+    action: 'apply_bass_preview', ...scope, candidate_id: comparison.candidate_id, operation_id: 'use-reference-bass',
+  });
+  assert.equal(applied.revision, before.revision + 1);
+  const live = await service.invoke('music_inspect', { view: 'summary' });
+  const nextScope = { ...scope, expected_revision: live.revision };
+  const stale = await service.invoke('music_arrange', { ...preview, ...nextScope, reference_harmony: reference });
+  await service.invoke('music_style', {
+    action: 'invalidate_reference_bundles', source_sha256: sha,
+    analyzed_range_seconds: { start: 0, end: 600 }, overrides: { bpm: 110 },
+  });
+  assert.deepEqual((await service.invoke('music_style', listing)).harmony_sources, []);
+  await assert.rejects(service.invoke('music_arrange', {
+    action: 'apply_bass_preview', ...nextScope, candidate_id: stale.candidate_id, operation_id: 'use-stale-reference-bass',
+  }), /bass_preview_reference_changed/);
+  assert.deepEqual(await service.invoke('music_inspect', { view: 'summary' }), live);
+});
+
 test('public matching explains role, instrument, format and resource availability', () => {
   const hint = bundle().manifest.sound_palette_hint; assert.ok(!hint.roles.some((role) => role.programs.includes(24)));
   const candidates = suggestReferencePacks(hint, [
@@ -163,6 +226,53 @@ function wav() {
   for (let i = 0; i < samples; i++) bytes.writeInt16LE(Math.round(Math.sin(i * Math.PI * 880 / 22050) * 12000), 44 + i * 2);
   return bytes;
 }
+
+test('reference calibration supplies complete fixed bars without reporting an observed pulse', async t => {
+  const root = await workspace(t);
+  const audioDir = path.join(root, 'audio');
+  await fs.mkdir(audioDir);
+  await fs.writeFile(path.join(audioDir, 'ref.wav'), wav());
+  const previous = process.env.HME_ALLOWED_AUDIO_DIRS;
+  process.env.HME_ALLOWED_AUDIO_DIRS = audioDir;
+  t.after(() => { if (previous === undefined) delete process.env.HME_ALLOWED_AUDIO_DIRS; else process.env.HME_ALLOWED_AUDIO_DIRS = previous; });
+  const service = new MusicService({ workspace: root, engineKind: 'lite', binary: '/not-started' });
+  t.after(() => service.close());
+  const source = { reference_path: 'ref://audio_0/ref.wav' };
+  const learn = { action: 'learn_reference_bundle', provider: 'deterministic_draft', ...source };
+  const uncalibrated = await service.invoke('music_style', learn);
+  assert.deepEqual(uncalibrated.bundle.skeleton.bars, []);
+  const { source_sha256, analyzed_range_seconds } = uncalibrated.bundle.manifest;
+  const calibrate = (overrides: Record<string, unknown>) => service.invoke('music_style', {
+    action: 'invalidate_reference_bundles', source_sha256, analyzed_range_seconds, overrides,
+  });
+  const meter = { numerator: 3, denominator: 4 };
+  await calibrate({ meter });
+  assert.deepEqual((await service.invoke('music_style', learn)).bundle.skeleton.bars, []);
+  await calibrate({ bpm: 120, meter });
+  const { bundle } = await service.invoke('music_style', { ...learn, overrides: { bpm: 120, meter } });
+  assert.equal(bundle.manifest.calibration.revision, 2);
+  assert.equal(bundle.skeleton.time_mapping.beat_grid, undefined);
+  assert.deepEqual(bundle.skeleton.time_mapping.bar_beats, [
+    { index: 0, start: 0, end: 3 }, { index: 1, start: 3, end: 6 },
+  ]);
+  assert.deepEqual(bundle.skeleton.bars.map((bar: { start_seconds: number; end_seconds: number }) =>
+    [bar.start_seconds, bar.end_seconds]), [[0, 1.5], [1.5, 3]]);
+  assert.ok(bundle.warnings.includes('fixed_bar_grid_from_calibration'));
+  assert.equal((await service.invoke('music_analyze', { mode: 'audio_read', ...source,
+    bpm_hint: 120, meter_hint: meter })).musical.tempo.status, 'unknown');
+  await assert.rejects(calibrate({ bpm: 120, meter, downbeat_seconds: 4 }), /reference_downbeat_requires_range_bpm_and_meter/);
+  await assert.rejects(calibrate({ meter, downbeat_seconds: 0.075 }), /reference_downbeat_requires_range_bpm_and_meter/);
+  const withDownbeat = { bpm: 120, meter, downbeat_seconds: 0.075 };
+  await calibrate(withDownbeat);
+  const marked = (await service.invoke('music_style', { ...learn, overrides: withDownbeat })).bundle;
+  assert.equal(marked.manifest.calibration.revision, 3);
+  assert.equal(marked.manifest.calibration.overrides.downbeat_seconds, 0.075);
+  assert.notEqual(marked.manifest.reading_key, bundle.manifest.reading_key);
+  assert.equal(marked.skeleton.time_mapping.beat_grid, undefined);
+  assert.deepEqual(marked.skeleton.bars.map((bar: { start_seconds: number; end_seconds: number }) =>
+    [bar.start_seconds, bar.end_seconds]), [[0.075, 1.575], [1.575, 3.075]]);
+  assert.deepEqual(await service.referenceBundles.list(), []);
+});
 
 test('composite extraction reports partial failure without publishing assets', async (t) => {
   const root = await workspace(t); const audioDir = path.join(root, 'audio'); await fs.mkdir(audioDir); await fs.writeFile(path.join(audioDir, 'ref.wav'), wav());

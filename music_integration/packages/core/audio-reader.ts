@@ -6,6 +6,7 @@ export type AudioMeter = { numerator: 3 | 4; denominator: 4 } | { numerator: 6; 
 export interface AudioReadingOptions {
   bpm_hint?: number;
   meter_hint?: AudioMeter;
+  calibrated_bar_grid?: { bpm: number; meter: AudioMeter; downbeat_seconds?: number };
   detail_level?: 'compact' | 'standard';
   signal?: AbortSignal;
 }
@@ -607,10 +608,19 @@ function audioReport(audio: IngestedAudio, options: AudioReadingOptions, feature
   const { meter, phase } = inferMeter(beats, features, options.meter_hint);
   const groove = inferGroove(beats, peaks, percussive);
   const beatsPerBar = meter.status === 'estimated' ? meter.numerator * 4 / meter.denominator : 4;
-  const starts = beats.filter((_, i) => i % beatsPerBar === phase);
+  const downbeat = options.calibrated_bar_grid?.downbeat_seconds;
+  const fixed = audio.facts.non_silent && (tempo.status === 'unknown' || downbeat !== undefined)
+    ? options.calibrated_bar_grid : undefined;
+  const gridStart = fixed ? (fixed.downbeat_seconds ?? start) - start : 0;
+  const secondsPerBar = fixed ? 60 / fixed.bpm * fixed.meter.numerator * 4 / fixed.meter.denominator : undefined;
+  const starts = secondsPerBar
+    ? Array.from({ length: Math.max(0, Math.floor((duration - gridStart) / secondsPerBar + 1e-9)) },
+        (_, index) => gridStart + index * secondsPerBar)
+    : beats.filter((_, i) => i % beatsPerBar === phase);
+  const barEnd = secondsPerBar ? Math.min(duration, gridStart + starts.length * secondsPerBar) : duration;
   // A downbeat sensed a frame or two into the clip belongs to the first bar.
-  if (starts[0] < 0.12) starts[0] = 0;
-  const barFeatures = aggregateBars(features, starts, duration, features.tonality > 0.16);
+  if (!fixed && starts[0] < 0.12) starts[0] = 0;
+  const barFeatures = aggregateBars(features, starts, barEnd, features.tonality > 0.16);
   const chordPath = smoothChords(barFeatures);
   const confidences = barFeatures.map((bar, i) => chordConfidence(bar, chordPath[i]));
   const key = inferKey(features, audio.facts.non_silent, duration, barFeatures, chordPath, confidences);
@@ -628,6 +638,7 @@ function audioReport(audio: IngestedAudio, options: AudioReadingOptions, feature
   const bars = originalBars.slice(0, 256);
   const warnings: string[] = [];
   if (tempo.status === 'unknown') warnings.push(tempo.abstain_reason);
+  if (fixed && starts.length) warnings.push('fixed_bar_grid_from_calibration');
   if (meter.status === 'unknown') warnings.push('meter_unknown_default_four_beat_bar_grid');
   if (key.status === 'unknown') warnings.push(key.abstain_reason);
   else if (key.confidence < 0.55) warnings.push('ambiguous_key_candidates');
@@ -647,11 +658,13 @@ function audioReport(audio: IngestedAudio, options: AudioReadingOptions, feature
       anchors_seconds: tempo.beat_times_summary.anchors_seconds.map((second) => round(start + second)),
     },
   } : tempo;
+  const analyzerVersion = fixed && starts.length ? VERSION + '+calibrated-bars' : VERSION;
   const report = {
-    report_kind: 'audio_reading' as const, schema_version: 1 as const, analyzer_version: VERSION, human_audition_required: true as const,
+    report_kind: 'audio_reading' as const, schema_version: 1 as const, analyzer_version: analyzerVersion, human_audition_required: true as const,
     sha256, audio_id: sha256.slice(0, 16),
     reading_key: [sha256, range.start, range.end, options.bpm_hint ?? '',
-      options.meter_hint ? `${options.meter_hint.numerator}/${options.meter_hint.denominator}` : '', VERSION].join(':'),
+      options.meter_hint ? `${options.meter_hint.numerator}/${options.meter_hint.denominator}` : '', analyzerVersion,
+      ...(downbeat !== undefined ? [downbeat] : [])].join(':'),
     source_ref: audio.source_ref, source_format: audio.format,
     source_duration_seconds: audio.source_duration_seconds, analyzed_range_seconds: range,
     truncated: audio.truncated, ...(audio.truncation_reason ? { truncation_reason: audio.truncation_reason } : {}),
@@ -684,7 +697,7 @@ function audioReport(audio: IngestedAudio, options: AudioReadingOptions, feature
     },
     transcription: { status: 'not_requested' as const, available_providers: [] as string[] },
   };
-  const beatGrid = tempo.status === 'estimated' && beatConfidence
+  const beatGrid = !fixed && tempo.status === 'estimated' && beatConfidence
     ? buildBeatGrid(start, beats, beatConfidence, tempo.bpm, tempo.confidence, phase) : undefined;
   return { report, beatGrid, originalBars };
 }

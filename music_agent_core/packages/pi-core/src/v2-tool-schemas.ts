@@ -74,13 +74,13 @@ export const v2ToolDescriptions: Record<V2MusicToolName, string> = {
   music_project:
     "Manage project lifecycle, timeline, checkpoints, and A/B cherry-picking. Actions: create, open, save, close, set_timeline (bpm/numerator/denominator), checkpoint_save (label), checkpoint_list, checkpoint_restore (checkpoint_id), cherry_pick (checkpoint_id + track_id + optional start_bar/end_bar).",
   music_inspect:
-    "Read-only engine discovery and project inspection. Views: discover, summary (include_notes optional), track_detail (track_id + optional start_bar/end_bar or start_beat/end_beat slice).",
+    "Read-only inspection. Use summary (track_name for exact-name matches or track_id), clips (track_id, include_notes=false for geometry), audio_regions, or midi_events for a bounded page of notes or CC. For midi_events pass track_id, optional clip_id, and an optional half-open bar or beat range. Continue with the same scope, offset=page.next_offset, session_id, and expected_revision=revision. track_detail is the legacy detailed view.",
   music_sound:
     "Manage sound catalog, binding, and preview. Actions: catalog, search (query/tag/format), register (sound_id/name/format/path/tags/fallback_sound_id), update, remove, scan (dir/scan_lv2/auto_register), validate, bind (track_id + sound_id + preset_id), preview (sound_id + preset_id + artifact), calibrate (optional track_ids/policy_id/balance_policy/target_rms_dbfs/duration_seconds, advisory only). Lite Sound Packs: pack_import (workspace path to manifest or directory, optional pack_id/name/allow_external_paths), pack_list (optional query/tag), pack_get (pack_id), pack_apply (pack_id, optional track_role_map mapping track IDs to roles, apply_default_mix, expected_revision and operation_id), pack_export (pack_id, optional name/path), pack_delete (pack_id). pack_apply changes bindings and optionally mix.",
   music_style:
     "Unified reference workflow: learn_reference_bundle previews one reading/transcription; save_reference_bundle requires preview_id (optional allow_low_confidence_save); list_reference_bundles/get_reference_bundle(bundle_id); invalidate_reference_bundles(source_sha256, analyzed_range_seconds, overrides); suggest_reference_packs(bundle_id or preview_id, optional public pack_candidates). All run outside music_batch and leave project state unchanged. Dynamic style, form and arranger library. Learn directly from authorized audio with learn_audio / learn_form_audio (reference_path or artifact, expected_sha256, overrides, optional save_as). Run outside music_batch. Actions: list, get (style_id), learn_midi, save, update, delete, blend, blueprint (style_id + optional form_id/arranger_id/arranger_mode/total_bars/key/bpm/roles/section_overrides/taste_profile/policy_id/arrangement_preset/realizer_ids/section_realizer_overrides), seam_list (discover arrangement_presets, taste_profiles, groove_providers, instrument_realizers and balance_policies), form_list, form_get (form_id), form_save (form_profile), form_update (form_id + form_patch), form_delete (form_id), learn_form (reference_paths or from_current_session + optional save_as/min_confidence/allow_low_confidence_save), arranger_list, arranger_get (arranger_id), arranger_delete (arranger_id), learn_arranger (reference_paths, reference_path, artifact, or from_current_session + optional role_overrides/style_id/form_id/name/tags/save_as/save/overwrite/allow_low_confidence_save).",
   music_arrange:
-    "Build and rearrange tracks in place. Actions include rearrange_with_style (style_recipe, confirmed source_skeleton, skeleton_confirmed=true, optional allow_lead_swing). Arrangement layers accept learned arranger IDs. Optional balance_from_bundle_id or mix_layer.calibrate_band enables actual Lite stem gain calibration; linked reference bundles enable it automatically. Always preserve locked Lead exactly unless that explicit flag is authorized. Other actions create tracks, edit MIDI, setup blueprints, apply transitions and arranger stages. For copy_section, list the exact track_ids, even for a whole-section copy. Omit replace_target unless the user specified merge (false) or replace (true). If the destination is occupied and no choice was given, ask before editing.",
+    "Build and rearrange tracks in place. For relative note velocity on one MIDI track, use adjust_velocity with track_id, zero-based half-open start_bar/end_bar and signed integer velocity_delta. Confirm the track and section before editing. Actions include rearrange_with_style (style_recipe, confirmed source_skeleton, skeleton_confirmed=true, optional allow_lead_swing). Arrangement layers accept learned arranger IDs. Optional balance_from_bundle_id or mix_layer.calibrate_band enables actual Lite stem gain calibration; linked reference bundles enable it automatically. Always preserve locked Lead exactly unless that explicit flag is authorized. Other actions create tracks, edit MIDI, setup blueprints, apply transitions and arranger stages. For copy_section, list the exact track_ids, even for a whole-section copy. Omit replace_target unless the user specified merge (false) or replace (true). If the destination is occupied and no choice was given, ask before editing.",
   music_revise:
     "Protected local MIDI revision with 7-scope diff verification. Actions: range_replace (notes/cc), humanize (timing_jitter_beats/velocity_jitter/seed), swing (swing_ratio), transpose (semitones), reharmonize (chords/pattern/beats_per_chord/min_pitch/max_pitch/velocity), demud (min_mud_pitch/lift_semitones), double_octave (octave_shift/velocity_scale), cc_envelope (controller/start_value/end_value/step_beats/shape). Always pass track_id and bar/beat range.",
   music_mix:
@@ -160,10 +160,17 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
   music_inspect: {
     type: "object",
     properties: {
-      view: { type: "string", enum: ["discover", "summary", "track_detail", "clips","audio_regions"] },
+      view: { type: "string", enum: ["discover", "summary", "track_detail", "clips","audio_regions","midi_events"] },
       session_id: { type: "string" },
       include_notes: { type: "boolean" },
       track_id: { type: "string" },
+      track_name: { type: "string", description: "Exact track name for summary, including all matching track IDs." },
+      clip_id: { type: "string" },
+      region_id: { type: "string" },
+      event_kind: { type: "string", enum: ["notes", "cc"] },
+      offset: { type: "integer", minimum: 0 },
+      limit: { type: "integer", minimum: 1, maximum: 16 },
+      expected_revision: { type: "integer", minimum: 0 },
       start_bar: { type: "number", minimum: 0 },
       end_bar: { type: "number", exclusiveMinimum: 0 },
       start_beat: { type: "number", minimum: 0 },
@@ -321,7 +328,7 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
     properties: {
       action: {
         type: "string",
-        enum: ["create_track", "edit_midi", "desktop_edit","import_audio", "expand_chords", "setup_from_blueprint", "copy_section", "apply_transition", "apply_arranger_stage", "rearrange_with_style"],
+        enum: ["create_track", "edit_midi", "desktop_edit", "adjust_velocity", "import_audio", "expand_chords", "setup_from_blueprint", "copy_section", "apply_transition", "apply_arranger_stage", "rearrange_with_style"],
       },
       media_ref:{type:"string"},position_samples:{type:"integer",minimum:0},
       edit_action: {type:"string",enum:["apply","undo","redo"]},
@@ -360,6 +367,7 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
       min_pitch: { type: "integer", minimum: 0, maximum: 127 },
       max_pitch: { type: "integer", minimum: 0, maximum: 127 },
       velocity: { type: "integer", minimum: 1, maximum: 127 },
+      velocity_delta: { type: "integer", minimum: -126, maximum: 126 },
       channel: { type: "integer", minimum: 0, maximum: 15 },
       bpm: { type: "number", exclusiveMinimum: 0 },
       key: { type: "string" },
@@ -386,8 +394,12 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
       expected_revision: { type: "integer", minimum: 0 },
       operation_id: { type: "string" },
     },
-    allOf: [{ if: { properties: { action: { const: "rearrange_with_style" } } },
-      then: { required: ["style_recipe", "source_skeleton", "skeleton_confirmed"] } }],
+    allOf: [
+      { if: { properties: { action: { const: "rearrange_with_style" } } },
+        then: { required: ["style_recipe", "source_skeleton", "skeleton_confirmed"] } },
+      { if: { properties: { action: { const: "adjust_velocity" } } },
+        then: { required: ["track_id", "start_bar", "end_bar", "velocity_delta"] } },
+    ],
     additionalProperties: true,
   },
   music_revise: {
