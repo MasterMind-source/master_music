@@ -27,7 +27,9 @@ try {
     checkPackagingTools();
     const env = await prepare(flags, { scope: "desktop", buildResources: false });
     npm(["--prefix", "music_desktop", "run", "make"], { env });
-    const out = path.join(root, "music_desktop", "out", "make");
+    const out = windows
+      ? path.join(root, "music_desktop", "out", "make", "windows", process.arch)
+      : path.join(root, "music_desktop", "out", "make");
     for (const entry of readdirSync(out, { recursive: true, withFileTypes: true })) {
       if (!entry.isFile()) continue;
       const instruction = {

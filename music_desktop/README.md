@@ -78,7 +78,7 @@ Lite 默认快照会保存完整工程。恢复快照会还原片段、音轨和
 - Debian / Ubuntu 需要 FFmpeg、`dpkg-dev` 和 `fakeroot`，生成 DEB。
 - Fedora 需要 FFmpeg 和 `rpm-build`，生成 RPM。
 - macOS 通过 `MUSIC_DECODER_DIR` 提供可随应用分发的 `ffmpeg`、`ffprobe` 和 `LICENSE.txt`，生成应用 ZIP。
-- Windows 可通过 `scripts/setup.ps1 -Package` 自动准备打包所需解码器，生成 `Setup.exe`。
+- Windows 可通过 `scripts/setup.ps1 -Package` 准备打包所需解码器和 Inno Setup 7，生成 `music_desktop/out/make/windows/<架构>/Master-Music-<版本>-win-<架构>-Setup.exe`。已有编译器时可通过 `MUSIC_INNO_ISCC` 指定 `ISCC.exe`。
 
 在 Windows 测试机上，可从仓库根目录生成并验收安装包。
 
@@ -87,7 +87,9 @@ powershell -ExecutionPolicy Bypass -File scripts/setup.ps1 -Package
 powershell -ExecutionPolicy Bypass -File scripts/smoke-windows.ps1 -VerifyUninstall
 ```
 
-验收会核对本次的安装器、Squirrel 更新文件和安装后的资源清单，再检查随包解码器、建轨写音、工程重开、MIDI 导出和 WAV 试听。`-VerifyUninstall` 会重装并卸载当前 Windows 用户的 Master Music，逐次校验测试工程文件保持一致。可通过 `-EvidenceDirectory` 保留测试工程，目录需为新路径。
+安装向导默认使用 `%LOCALAPPDATA%\Programs\Master Music`，首次安装可换到其他目录。重装沿用原位置。需要换位置时，可先从 Windows「应用和功能」卸载应用，再运行安装包。工程和偏好设置保存在独立位置。还在使用早期 Squirrel 预览版时，可在运行新版安装包前卸载旧版。
+
+验收会比对安装后的资源清单，再检查随包解码器、建轨写音、工程重开、MIDI 导出和 WAV 试听。可给首次验收传入 `-InstallDirectory`，检查指定路径的安装。`-VerifyUninstall` 会重装并卸载当前 Windows 用户的 Master Music，逐次校验测试工程文件保持一致。可通过 `-EvidenceDirectory` 保留测试工程，目录需为新路径。
 
 安装依赖并运行 `npm run build` 后，在 Linux 上执行以下命令。窗口测试使用临时用户目录，模型交互使用本地测试服务。
 

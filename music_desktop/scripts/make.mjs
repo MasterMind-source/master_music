@@ -1,23 +1,36 @@
 import { existsSync } from "node:fs";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import path from "node:path";
 const forge = path.resolve(
   "node_modules/@electron-forge/cli/dist/electron-forge.js",
 );
 const rpm = process.platform === "linux" && existsSync("/etc/redhat-release");
-execFileSync(process.execPath, [forge, rpm ? "package" : "make"], {
+const windows = process.platform === "win32";
+execFileSync(process.execPath, [forge, rpm || windows ? "package" : "make"], {
   stdio: "inherit",
 });
+if (windows) {
+  const { version, productName } = JSON.parse(await readFile("package.json", "utf8"));
+  const architecture = process.arch;
+  execFileSync("powershell.exe", [
+    "-NoProfile",
+    "-NonInteractive",
+    "-ExecutionPolicy", "Bypass",
+    "-File", path.resolve("installer/windows/build.ps1"),
+    "-PackageDirectory", path.resolve("out", `${productName}-win32-${architecture}`),
+    "-Architecture", architecture,
+    "-Version", version,
+    "-OutputDirectory", path.resolve("out/make/windows", architecture),
+  ], { stdio: "inherit" });
+}
 if (rpm) {
   const source = path.resolve("out", `Master Music-linux-${process.arch}`);
   const root = path.resolve("build/rpmbuild"),
     dest = path.resolve("out/make/rpm");
   await mkdir(root, { recursive: true });
   await mkdir(dest, { recursive: true });
-  const version = JSON.parse(
-    (await import("node:fs")).readFileSync("package.json", "utf8"),
-  ).version;
+  const { version } = JSON.parse(await readFile("package.json", "utf8"));
   const spec = `Name: master-music-desktop
 Version: ${version}
 Release: 1%{?dist}

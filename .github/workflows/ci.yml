@@ -119,7 +119,7 @@ jobs:
           HME_FLUIDR3_GM_SF2: ${{ runner.temp }}/desktop-gm/FluidR3_GM.sf2
         run: |
           ./scripts/setup.ps1 -Package -NoDownload
-          ./scripts/smoke-windows.ps1 -VerifyUninstall
+          ./scripts/smoke-windows.ps1 -InstallDirectory "$env:RUNNER_TEMP\Master Music 安装验证" -VerifyUninstall
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -128,6 +128,4 @@ jobs:
             music_desktop/build/*.png
             music_desktop/out/make/**/*.zip
             music_desktop/out/make/**/*Setup.exe
-            music_desktop/out/make/**/*.nupkg
-            music_desktop/out/make/**/RELEASES
           retention-days: 3

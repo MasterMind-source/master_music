@@ -7,6 +7,7 @@ param(
     [switch]$Package,
     [switch]$Start,
     [switch]$InstallApp,
+    [string]$InstallDirectory,
     [switch]$Help
 )
 
@@ -22,6 +23,7 @@ Usage: powershell -ExecutionPolicy Bypass -File scripts\setup.ps1 [options]
   -NoDownload       Use an existing FluidR3 GM soundfont.
   -Package          Build the Windows installer.
   -InstallApp       Build and silently install the Windows installer.
+  -InstallDirectory Choose where -InstallApp installs the program on first install.
   -Start            Launch the installed app with -InstallApp, or start from source.
   -Help             Show this help.
 '@
@@ -29,6 +31,9 @@ Usage: powershell -ExecutionPolicy Bypass -File scripts\setup.ps1 [options]
 }
 if ($SkipDesktop -and ($Package -or $InstallApp -or $Start)) {
     throw '-SkipDesktop cannot be used with -Package, -InstallApp or -Start.'
+}
+if ($InstallDirectory -and !$InstallApp) {
+    throw '-InstallDirectory requires -InstallApp.'
 }
 
 function Update-SessionPath {
@@ -93,6 +98,17 @@ function Get-Download($Url, $Destination) {
         if ($attempt -lt 3) { Start-Sleep -Seconds $attempt }
     }
     throw "Download failed: $Url"
+}
+
+function Install-InstallerCompiler($Temp) {
+    $installer = Join-Path $Temp 'innosetup-7.1.1-x64.exe'
+    Get-Download 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe' $installer
+    if ((Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash -ne
+        '8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0') {
+        throw 'The Inno Setup installer failed SHA-256 verification.'
+    }
+    $directory = Join-Path $env:LOCALAPPDATA 'MasterMusic\toolchains\Inno Setup 7'
+    Invoke-CheckedProcess $installer "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /NOICONS /DIR=`"$directory`""
 }
 
 function Install-Node($Temp) {
@@ -198,6 +214,9 @@ try {
         if (!$SkipDesktop -and !(Test-DecoderDirectory $env:MUSIC_DECODER_DIR) -and !(Test-DecoderDirectory $cache)) {
             Install-Decoders $temp $cache
         }
+        if (($Package -or $InstallApp) -and !(Find-MasterMusicInstallerCompiler)) {
+            Install-InstallerCompiler $temp
+        }
     }
     Add-RustToolsToPath $temp $gnuTools
     if (Test-DecoderDirectory $env:MUSIC_DECODER_DIR) {
@@ -220,7 +239,7 @@ try {
     Invoke-NodeScript $arguments
     if ($InstallApp) {
         $installed = Get-MasterMusicWindowsPackage (Get-Location).Path
-        Install-MasterMusicWindowsPackage $installed
+        Install-MasterMusicWindowsPackage $installed $InstallDirectory
     }
     if ($Start) {
         if ($InstallApp) { Start-Process -FilePath $installed.Application }

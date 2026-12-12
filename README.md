@@ -73,6 +73,8 @@ powershell -ExecutionPolicy Bypass -File scripts/setup.ps1 -Start
 
 首次安装 Node.js 的 MSI 可能需要管理员权限。已有工具链后可用 `npm start` 日常启动。要构建、安装并打开 Windows 安装版，可用 `-Package -InstallApp -Start`。
 
+从当前源码用 `-Package` 构建的 Windows 安装包提供图形向导。默认安装到 `%LOCALAPPDATA%\Programs\Master Music`，首次安装可在向导中浏览并更换位置。可选创建桌面快捷方式，完成后可直接打开应用。
+
 ### macOS / Linux
 
 准备 Rust stable 和 Node.js 24+。Debian / Ubuntu 安装 `build-essential`，Fedora 安装 `gcc`，macOS 安装 Xcode Command Line Tools。参考音频分析需要 FFmpeg。在仓库根目录执行一条命令即可准备并启动桌面。

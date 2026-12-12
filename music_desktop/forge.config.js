@@ -1,4 +1,5 @@
 const fedora = require("node:fs").existsSync("/etc/redhat-release");
+const path = require("node:path");
 const e = process.env;
 const windowsSign =
   process.platform === "win32" && e.MUSIC_WINDOWS_PFX
@@ -18,6 +19,9 @@ const osxNotarize =
 module.exports = {
   packagerConfig: {
     windowsSign,
+    ...(process.platform === "win32"
+      ? { icon: path.join(__dirname, "installer/windows/master-music.ico") }
+      : {}),
     osxSign,
     osxNotarize,
     executableName: "master-music-desktop",
@@ -45,10 +49,5 @@ module.exports = {
           },
         },
     { name: "@electron-forge/maker-zip", platforms: ["darwin"] },
-    {
-      name: "@electron-forge/maker-squirrel",
-      platforms: ["win32"],
-      config: { name: "master_music", windowsSign },
-    },
   ],
 };

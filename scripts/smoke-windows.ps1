@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
     [string]$EvidenceDirectory,
+    [string]$InstallDirectory,
     [switch]$VerifyUninstall
 )
 
@@ -18,20 +19,22 @@ $fixtures = (New-Item -ItemType Directory -Path $EvidenceDirectory).FullName
 $previousFixtureParent = $env:MUSIC_SMOKE_FIXTURE_PARENT
 $env:MUSIC_SMOKE_FIXTURE_PARENT = $fixtures
 try {
-    Install-MasterMusicWindowsPackage $package
+    Install-MasterMusicWindowsPackage $package $InstallDirectory
     & node.exe (Join-Path $root 'music_desktop\scripts\smoke-installed.mjs') $package.Application
     if ($LASTEXITCODE -ne 0) { throw "Installed desktop smoke exited with $LASTEXITCODE" }
     if ($VerifyUninstall) {
         $projects = @(Get-ChildItem -LiteralPath $fixtures -Recurse -File -Filter 'project.mproj.json' |
             ForEach-Object { Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256 })
         if (!$projects.Count) { throw 'No test project to verify after reinstall and uninstall.' }
+        $originalApplication = $package.Application
         Install-MasterMusicWindowsPackage $package
+        if ($package.Application -ne $originalApplication) { throw 'Same-version reinstall changed the installation folder.' }
         foreach ($project in $projects) {
             if ((Get-FileHash -LiteralPath $project.Path -Algorithm SHA256).Hash -ne $project.Hash) {
                 throw "Test project changed after reinstall: $($project.Path)"
             }
         }
-        $process = Start-Process -FilePath $package.Update -ArgumentList '--uninstall', '--silent' -Wait -PassThru
+        $process = Start-Process -FilePath $package.Uninstaller -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
         if ($process.ExitCode -ne 0) { throw "Uninstall exited with $($process.ExitCode)" }
         if (Test-Path -LiteralPath $package.Application) { throw 'Installed executable remains after uninstall.' }
         foreach ($project in $projects) {
