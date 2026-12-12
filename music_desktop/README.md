@@ -80,6 +80,15 @@ Lite 默认快照会保存完整工程。恢复快照会还原片段、音轨和
 - macOS 通过 `MUSIC_DECODER_DIR` 提供可随应用分发的 `ffmpeg`、`ffprobe` 和 `LICENSE.txt`，生成应用 ZIP。
 - Windows 可通过 `scripts/setup.ps1 -Package` 自动准备打包所需解码器，生成 `Setup.exe`。
 
+在 Windows 测试机上，可从仓库根目录生成并验收安装包。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/setup.ps1 -Package
+powershell -ExecutionPolicy Bypass -File scripts/smoke-windows.ps1 -VerifyUninstall
+```
+
+验收会核对本次的安装器、Squirrel 更新文件和安装后的资源清单，再检查随包解码器、建轨写音、工程重开、MIDI 导出和 WAV 试听。`-VerifyUninstall` 会重装并卸载当前 Windows 用户的 Master Music，逐次校验测试工程文件保持一致。可通过 `-EvidenceDirectory` 保留测试工程，目录需为新路径。
+
 安装依赖并运行 `npm run build` 后，在 Linux 上执行以下命令。窗口测试使用临时用户目录，模型交互使用本地测试服务。
 
 ```sh
@@ -96,7 +105,7 @@ npm run package
 - **单轨音量确认**。明确点名一条音轨或指向当前选区、并指定调高或调低多少 dB 时，模型照常选轨和调用混音工具。若第一步只有这一次写入，工程返回的增益和新修订都吻合，制作人和精简风格直接显示回执。其他回复风格、恢复中的请求、用户中途纠正或包含其他编辑时，仍由模型继续处理。
 - **复测点名和选中轨编辑**。更新桌面后台后，在仓库根目录运行 `MUSIC_CHAT_TIMING=1 MUSIC_LIVE_INTENT=1 MUSIC_LIVE_EDIT_PAIRS=5 node --test --test-reporter=spec --test-name-pattern='^live model resolves' music_desktop/tests/arrangement.test.cjs`。每对都使用两个初始为 −6 dB 的贝斯轨和相同选区，交替变换用例先后顺序，断言只有目标轨变成 −9 dB 且工程版本只增加一次。每个子用例使用新的临时工程并产生真实模型用量。计时日志里的 `gain-confirmed-locally` 表示本轮从引擎回执生成了确认语。
 - **拆分对话耗时**。先运行 `npm --prefix music_desktop run resources` 更新桌面后台。在仓库根目录运行 `MUSIC_CHAT_TIMING=1 MUSIC_LIVE_INTENT=1 MUSIC_LIVE_RETRY=1 node --test --test-name-pattern='^live model ' music_desktop/tests/{arrangement,context-lifecycle}.test.cjs` 可复测三组真实模型用例（Bash）。每行 `music-chat-timing` 给出从本轮开始经过的毫秒数。按 `turn`、`requestNumber` 和 `attempt` 区分回合、模型请求和自动重试。`http-send` 到 `http-headers` 是客户端等待响应头的时间，`first-content` 是首个文本、思考片段或工具调用，`tool-finished.durationMs` 是本地工具耗时。计时默认关闭，不输出提示词、回复、工具参数或密钥。
-- **验证安装产物**。运行 `xvfb-run -a npm --prefix music_desktop run smoke:installed -- "/绝对路径/master-music-desktop"`。它启动应用两次，检查建轨、写音、重开、MIDI 导出及 WAV 解码。Fedora 还可运行 `bash music_desktop/scripts/smoke-fedora.sh <RPM路径>`，在临时根目录验证安装、同版本重装与卸载后工程仍可读取。
+- **验证 Linux 安装产物**。运行 `xvfb-run -a npm --prefix music_desktop run smoke:installed -- "/绝对路径/master-music-desktop"`。Fedora 还可运行 `bash music_desktop/scripts/smoke-fedora.sh <RPM路径>`，在临时根目录验证安装、同版本重装与卸载后工程仍可读取。
 - **测量渲染时间**。运行 `node music_desktop/scripts/benchmark.mjs`，脚本会在临时任务中测量 32 轨全曲导出和单轨独奏四小节的耗时。
 - **签名与验证范围**。本地默认产物未签名。Windows 可配置 `MUSIC_WINDOWS_PFX` 和 `MUSIC_WINDOWS_PFX_PASSWORD`，macOS 可配置 `MUSIC_MAC_IDENTITY` 和 `MUSIC_APPLE_KEYCHAIN_PROFILE`。原生平台安装、跨版本升级与人工试听的验证记录见[桌面开发计划](../docs/DESKTOP_GUI_DEVELOPMENT_PLAN.md)。
 

@@ -92,19 +92,19 @@ jobs:
         with:
           name: licensed-gm
           path: ${{ runner.temp }}/desktop-gm
-      - name: Build native Lite and desktop package
+      - name: Prepare and test the native desktop
         shell: bash
         env:
           HME_FLUIDR3_GM_SF2: ${{ runner.temp }}/desktop-gm/FluidR3_GM.sf2
         run: |
-          cargo build --release --locked --manifest-path music_engine/Cargo.toml
-          npm --prefix music_integration ci
-          npm --prefix music_agent_core ci
-          npm --prefix music_desktop ci
+          npm run setup -- --desktop-only --no-download
           npm --prefix music_desktop run typecheck
-          npm --prefix music_desktop run resources
           npm --prefix music_desktop test
-          npm --prefix music_desktop run make
+      - name: Build the macOS ZIP
+        if: runner.os == 'macOS'
+        env:
+          HME_FLUIDR3_GM_SF2: ${{ runner.temp }}/desktop-gm/FluidR3_GM.sf2
+        run: npm --prefix music_desktop run make
       - name: Open the packaged macOS application and exercise real audio
         if: runner.os == 'macOS'
         run: |
@@ -112,16 +112,14 @@ jobs:
           ditto -x -k "$(find music_desktop/out/make -name '*.zip' -print -quit)" "$RUNNER_TEMP/音乐 test"
           exe=$(find "$RUNNER_TEMP/音乐 test" -path '*/Contents/MacOS/*' -type f -print -quit)
           npm --prefix music_desktop run smoke:installed -- "$exe"
-      - name: Install Windows package for the current user and exercise real audio
+      - name: Build and verify the Windows installer
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          HME_FLUIDR3_GM_SF2: ${{ runner.temp }}/desktop-gm/FluidR3_GM.sf2
         run: |
-          $setup = Get-ChildItem music_desktop/out/make -Filter '*Setup.exe' -Recurse | Select-Object -First 1
-          $installer = Start-Process -FilePath $setup.FullName -ArgumentList '--silent' -Wait -PassThru
-          if ($installer.ExitCode -ne 0) { throw "Installer exited with $($installer.ExitCode)" }
-          $app = Get-ChildItem "$env:LOCALAPPDATA/master_music/app-*/master-music-desktop.exe" | Select-Object -First 1
-          if (!$app) { throw "Installed executable missing" }
-          npm --prefix music_desktop run smoke:installed -- "$($app.FullName)"
+          ./scripts/setup.ps1 -Package -NoDownload
+          ./scripts/smoke-windows.ps1 -VerifyUninstall
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -130,4 +128,6 @@ jobs:
             music_desktop/build/*.png
             music_desktop/out/make/**/*.zip
             music_desktop/out/make/**/*Setup.exe
+            music_desktop/out/make/**/*.nupkg
+            music_desktop/out/make/**/RELEASES
           retention-days: 3

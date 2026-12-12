@@ -157,3 +157,10 @@
 - Fedora 无界面测试在中文及空格路径下强制终止持有工程写锁的 Lite 引擎。第二个进程在终止前收到 ENGINE_BUSY，终止后能重新打开，忽略模拟的残缺暂存文件。已确认的工程文件逐字节不变，原片段与音符保持一致，续写片段后再次打开成功。
 - 独立测试强制终止运行桌面任务会话的 Node 宿主，未执行正常关闭。重建会话后核对片段及音符，再写入第二个音符并重开读回。复验命令为 `cargo test --offline --manifest-path music_engine/Cargo.toml --test desktop_clips interrupted_desktop_writer` 和准备好桌面运行资源后的 `node --test music_desktop/tests/interruption.test.cjs`。
 - 此项只覆盖已确认写入后的进程退出。整机断电、真实写入途中断电、跨版本升级和自定义音色迁移仍待验。
+
+### 2026-12-12 · Windows 10 原生安装包验收
+
+- Windows 10 专业版 x64（19045）从新目录安装依赖并编译 Rust Lite，使用已核对 SHA-256 的 Electron 44.12.2 ZIP 构建 Squirrel 开发包。产物 `Master Music-0.1.0 Setup.exe` 的 SHA-256 为 `b2c2d6402796d6877c0b7be45924003676fe6f9663a0d5a76397ee4978b4330e`。
+- 运行 `scripts/smoke-windows.ps1 -VerifyUninstall` 通过当前版本安装、资源逐文件校验、随包 MP3 编解码、含中文和空格路径的建轨写音与重开、MIDI 导出、8 秒非静音 WAV、同版本重装和卸载。测试工程的 SHA-256 在重装和卸载后保持一致。安装时核对了开始菜单和桌面快捷方式的目标。
+- Windows 桌面回归通过 78 项，跳过 4 项真实模型用例和 1 项 Linux 专属进程恢复用例。窗口回归包含设置内试听和精选音源真实下载。Fedora 安装应用通过更新后的运行资源校验和渲染验收。
+- 这次使用未签名的 Windows 10 开发包。Windows 11、macOS、跨版本升级和人工听感验证继续单独记录。

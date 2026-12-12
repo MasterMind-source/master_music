@@ -11,6 +11,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+. (Join-Path $PSScriptRoot 'windows-package.ps1')
 if ($Help) {
     @'
 Usage: powershell -ExecutionPolicy Bypass -File scripts\setup.ps1 [options]
@@ -217,17 +219,11 @@ try {
     if ($NoDownload) { $arguments += '--no-download' }
     Invoke-NodeScript $arguments
     if ($InstallApp) {
-        $setup = Get-ChildItem music_desktop/out/make -Filter '*Setup.exe' -File -Recurse |
-            Sort-Object LastWriteTime -Descending | Select-Object -First 1
-        if (!$setup) { throw 'Windows Setup.exe was not found.' }
-        Invoke-CheckedProcess $setup.FullName '--silent'
-        $manifest = Get-Content music_desktop/package.json -Raw | ConvertFrom-Json
-        $exe = Join-Path $env:LOCALAPPDATA "master_music\app-$($manifest.version)\master-music-desktop.exe"
-        if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Installed executable missing: $exe" }
-        Write-Host "Installed: $exe"
+        $installed = Get-MasterMusicWindowsPackage (Get-Location).Path
+        Install-MasterMusicWindowsPackage $installed
     }
     if ($Start) {
-        if ($InstallApp) { Start-Process -FilePath $exe }
+        if ($InstallApp) { Start-Process -FilePath $installed.Application }
         elseif ($Package) {
             $launch = @('scripts/desktop.mjs')
             if ($NoDownload) { $launch += '--no-download' }

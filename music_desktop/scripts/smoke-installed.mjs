@@ -1,11 +1,14 @@
 // Run via xvfb-run on headless Linux. The target executable may be outside the checkout.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, readFile, readdir, rm, mkdir } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { mkdtemp, readFile, readdir, rm, mkdir, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { promisify } from "node:util";
 const exe = process.argv[2] || process.env.DESKTOP_EXECUTABLE;
 if (!exe) throw Error("Pass the installed application executable");
 const profile = await mkdtemp(
@@ -33,10 +36,66 @@ await mkdir(home);
 Object.assign(env, {
   HOME: home,
   USERPROFILE: home,
+  APPDATA: path.join(home, "AppData", "Roaming"),
+  LOCALAPPDATA: path.join(home, "AppData", "Local"),
   PATH: path.join(profile, "empty-path"),
+  TEMP: profile,
+  TMP: profile,
   XDG_CONFIG_HOME: path.join(home, "config"),
   XDG_CACHE_HOME: path.join(home, "cache"),
 });
+
+async function verifyRuntime() {
+  const runtime = process.platform === "darwin"
+    ? path.resolve(path.dirname(exe), "../Resources/runtime")
+    : path.resolve(path.dirname(exe), "resources/runtime");
+  const manifest = JSON.parse(await readFile(path.join(runtime, "runtime-manifest.json"), "utf8"));
+  const suffix = process.platform === "win32" ? ".exe" : "";
+  const required = new Set(["music-engine" + suffix, "FluidR3_GM.sf2", "FluidR3.txt",
+    "mcp.mjs", "session.mjs", "pi-worker.mjs", "ptc-worker.mjs", "open_sound_index.json"]);
+  if (process.platform === "win32")
+    assert.equal(manifest.decoder_provider, "bundled", "Windows package must include its audio decoder");
+  if (manifest.decoder_provider === "bundled") {
+    required.add("decoders/ffmpeg" + suffix);
+    required.add("decoders/ffprobe" + suffix);
+    required.add("decoders/LICENSE.txt");
+  }
+  for (const entry of manifest.assets) {
+    assert.match(entry.name, /^(?:decoders\/)?[\w.-]+$/u);
+    assert.ok(entry.name !== "." && entry.name !== "..");
+    const asset = path.join(runtime, entry.name);
+    assert.equal((await stat(asset)).size, entry.bytes, entry.name);
+    const digest = createHash("sha256");
+    for await (const chunk of createReadStream(asset)) digest.update(chunk);
+    assert.equal(digest.digest("hex"), entry.sha256, entry.name);
+    required.delete(entry.name);
+  }
+  assert.deepEqual([...required], [], "missing assets in installed runtime");
+  for (const dependency of manifest.bundled_js_packages) {
+    for (const notice of dependency.notices) {
+      assert.match(notice, /^notices\/[\w.-]+$/u);
+      assert.ok((await stat(path.join(runtime, notice))).size > 0, notice);
+    }
+  }
+  console.log("PASS: installed runtime assets match the package manifest.");
+  if (manifest.decoder_provider !== "bundled") return;
+
+  const exec = promisify(execFile);
+  const ffmpeg = path.join(runtime, "decoders", "ffmpeg" + suffix);
+  const ffprobe = path.join(runtime, "decoders", "ffprobe" + suffix);
+  const sample = path.join(profile, "decoder.mp3");
+  const opts = { env, windowsHide: true, timeout: 20000 };
+  await exec(ffmpeg, ["-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.25",
+    "-c:a", "libmp3lame", sample], opts);
+  const { stdout } = await exec(ffprobe, ["-v", "error", "-show_entries", "stream=codec_name",
+    "-of", "json", sample], opts);
+  assert.ok(JSON.parse(stdout).streams.some((stream) => stream.codec_name === "mp3"));
+  const decoded = await exec(ffmpeg, ["-v", "error", "-i", sample, "-f", "s16le", "-"], {
+    ...opts, encoding: "buffer",
+  });
+  assert.ok(decoded.stdout.length > 16000 && decoded.stdout.some((sampleByte) => sampleByte !== 0));
+  console.log("PASS: bundled FFmpeg and FFprobe encode, inspect, and decode MP3.");
+}
 async function workers() {
   if (process.platform !== "linux") return [];
   const found = [];
@@ -145,6 +204,7 @@ async function run(expression) {
   }
 }
 try {
+  await verifyRuntime();
   const id = "a0fe71b9-1e5d-49ed-823b-cb9a3020509b";
   const written =
     await run(`(async()=>{const d=window.desktop,id='${id}';const a=await d.add(id,'钢琴','gm.piano');
