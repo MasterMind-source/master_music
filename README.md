@@ -2,9 +2,10 @@
   <img src="music_agent_core/assets/master_music_logo.png" alt="Master Music Logo" width="108" />
   <h1>Master Music</h1>
   <p><strong>本地音乐创作工作台 · 多轨编曲、离线渲染与 AI 协同创作</strong></p>
-  <p>手动编曲、试听与导出可离线使用。在设置中接入 AI 模型后，也可以在同一工程里用对话辅助创作。</p>
+  <p>手动编曲、试听与导出可离线使用。在设置中接入 AI 模型后，也可以在同一工程里通过直接创作、引导追问或蓝图填表协同编曲。</p>
   <p>
     <a href="#下载与安装">下载与安装</a> ·
+    <a href="#真实模型跨风格实测10-首-3-分钟作品">10 首跨风格实测</a> ·
     <a href="#作品与界面预览">作品与界面预览</a> ·
     <a href="#从源码启动">从源码启动</a>
   </p>
@@ -15,25 +16,41 @@
 | 平台 | 安装包 | 安装方式 |
 | :--- | :--- | :--- |
 | Windows x64 | **[下载 Windows 安装程序][windows-setup]** | 双击安装程序，完成后从开始菜单打开 Master Music。 |
-| Fedora 43 x86_64 | **[下载 Fedora RPM][fedora-rpm]** | 在下载目录运行 `sudo dnf install ./master-music-desktop-0.1.1-1.fc43.x86_64.rpm`。 |
+| macOS Apple Silicon (arm64) | **[下载 macOS ZIP][macos-zip]** | 解压后将 `Master Music.app` 拖入应用程序目录打开。 |
+| Ubuntu / Debian x64 | **[下载 Debian DEB][debian-deb]** | 在下载目录运行 `sudo apt install ./master-music-desktop_0.1.2_amd64.deb`。 |
+| Fedora 43 x86_64 | **[下载 Fedora RPM][fedora-rpm]** | 在下载目录运行 `sudo dnf install ./master-music-desktop-0.1.2-1.fc43.x86_64.rpm`。 |
 
-当前为 **0.1.1 预览版**。Windows 安装包为未签名的开发构建。安装包内含桌面应用和音频引擎。macOS、Debian 和 Ubuntu 可使用[源码启动](#从源码启动)。
+当前为 **0.1.2 预览版**。Windows 与 macOS 安装包为未签名的开发构建。安装包内含桌面应用和 Rust Lite 音频引擎。其他平台或架构也可使用[源码启动](#从源码启动)。
 
 [版本说明][preview-release] · [SHA-256 校验文件][release-checksums] · [安装包来源与第三方组件](docs/PACKAGE_SOURCES.md)
 
 ### 开始创作
 
 1. 打开「编曲台」，添加乐器轨。拖出片段并双击，可在钢琴卷帘里写音。
-2. 选中小节后可试听或导出。需要更换音色时，打开「设置 → 音源库」，可直接试听和安装精选音源。
-3. 需要 AI 辅助时，在「设置 → 模型连接」添加提供商，再从对话底部选择模型。
+2. 选中小节后可试听或导出。需要更换音色时，打开「设置 → 音源库」，可直接试听和安装精选音源（支持系统 `HTTPS_PROXY` 代理）。
+3. 需要 AI 辅助时，在「设置 → 模型连接」添加提供商，在对话底部选择模型和创作模式（**直接创作 / 引导追问 / 蓝图填表**）。
 
 <p align="center">
   <img src="docs/assets/workbench-showcase.png" alt="Master Music 桌面工作台：AI 对话协同与 7 轨编曲时间线" width="100%" />
 </p>
 
+## 真实模型跨风格实测（10 首 3 分钟作品）
+
+在 **引导创作模式（Guided Mode）** 下，分别使用 **DeepSeek Flash** 与 **GPT-6.2-Sol** 完成 **5 种截然不同风格 × 3 轮以上对话 = 10 首约 3 分钟完整作品**（全部由内置 Agent 自主编曲、配器、挂接效果器并离线渲染导出，0 削波）：
+
+| 曲风 | DeepSeek Flash（试听 / 对话） | GPT-6.2-Sol（试听 / 对话） | 编制与听感亮点 |
+| :--- | :--- | :--- | :--- |
+| **莫扎特风格钢琴曲** | [MP3](examples/guided-10songs-benchmark/audio/01_mozart_piano__deepseek.mp3) · [MIDI](examples/guided-10songs-benchmark/midi/01_mozart_piano__deepseek.mid) · [对话](examples/guided-10songs-benchmark/dialogues/01_mozart_piano__deepseek.md) | [MP3](examples/guided-10songs-benchmark/audio/01_mozart_piano__gpt.mp3) · [MIDI](examples/guided-10songs-benchmark/midi/01_mozart_piano__gpt.mid) · [对话](examples/guided-10songs-benchmark/dialogues/01_mozart_piano__gpt.md) | 94–96 小节奏鸣曲快板，阿尔贝蒂低音、古典转调与踏板表情自然 |
+| **中国古典乐曲混合演奏** | [MP3](examples/guided-10songs-benchmark/audio/02_chinese_classical__deepseek.mp3) · [MIDI](examples/guided-10songs-benchmark/midi/02_chinese_classical__deepseek.mid) · [对话](examples/guided-10songs-benchmark/dialogues/02_chinese_classical__deepseek.md) | [MP3](examples/guided-10songs-benchmark/audio/02_chinese_classical__gpt.mp3) · [MIDI](examples/guided-10songs-benchmark/midi/02_chinese_classical__gpt.mid) · [对话](examples/guided-10songs-benchmark/dialogues/02_chinese_classical__gpt.md) | 12–13 轨真实曲笛、北箫、扬琴与交响弦乐对答，LRA 18–21 LU |
+| **中国流行抒情乐曲伴奏** | [MP3](examples/guided-10songs-benchmark/audio/03_chinese_pop_ballad__deepseek.mp3) · [MIDI](examples/guided-10songs-benchmark/midi/03_chinese_pop_ballad__deepseek.mid) · [对话](examples/guided-10songs-benchmark/dialogues/03_chinese_pop_ballad__deepseek.md) | [MP3](examples/guided-10songs-benchmark/audio/03_chinese_pop_ballad__gpt.mp3) · [MIDI](examples/guided-10songs-benchmark/midi/03_chinese_pop_ballad__gpt.mid) · [对话](examples/guided-10songs-benchmark/dialogues/03_chinese_pop_ballad__gpt.md) | 72 BPM 6 轨华语抒情编配，钢琴、Rhodes、真鼓与弦乐层层推升 |
+| **中国吉他民谣乐曲伴奏** | [MP3](examples/guided-10songs-benchmark/audio/04_chinese_guitar_folk__deepseek.mp3) · [MIDI](examples/guided-10songs-benchmark/midi/04_chinese_guitar_folk__deepseek.mid) · [对话](examples/guided-10songs-benchmark/dialogues/04_chinese_guitar_folk__deepseek.md) | [MP3](examples/guided-10songs-benchmark/audio/04_chinese_guitar_folk__gpt.mp3) · [MIDI](examples/guided-10songs-benchmark/midi/04_chinese_guitar_folk__gpt.mid) · [对话](examples/guided-10songs-benchmark/dialogues/04_chinese_guitar_folk__gpt.md) | 纯正钢弦木吉他指弹/扫弦 + 箱鼓 + 大提琴，准确规避民乐音色 |
+| **K-Pop 风格乐曲伴奏** | [MP3](examples/guided-10songs-benchmark/audio/05_kpop_backing__deepseek.mp3) · [MIDI](examples/guided-10songs-benchmark/midi/05_kpop_backing__deepseek.mid) · [对话](examples/guided-10songs-benchmark/dialogues/05_kpop_backing__deepseek.md) | [MP3](examples/guided-10songs-benchmark/audio/05_kpop_backing__gpt.mp3) · [MIDI](examples/guided-10songs-benchmark/midi/05_kpop_backing__gpt.mid) · [对话](examples/guided-10songs-benchmark/dialogues/05_kpop_backing__gpt.md) | 8–11 轨全电子音色（TR-808、Sub Bass、Synth），Hook 与 Break 反差鲜明 |
+
+> 完整 10 首数据对比、补充音源清单、听感评析与全部多轮引导对话记录见 **[10 首跨风格真实实测完整报告](examples/guided-10songs-benchmark/README.md)**。
+
 ## 作品与界面预览
 
-上图为真实创作示例 **《敲门》**：从「模仿贝多芬《命运》写一段钢琴曲」出发，通过 **8 轮自然语言对话**，演进为 **7 轨 D 小调中西民乐混搭作品**（大钢琴、拨弦、竹笛、胡琴、笙、扬琴、鼓板）。
+上方工作台截图为另一首真实创作示例 **《敲门》**：从「模仿贝多芬《命运》写一段钢琴曲」出发，通过 **8 轮自然语言对话**，演进为 **7 轨 D 小调中西民乐混搭作品**（大钢琴、拨弦、竹笛、胡琴、笙、扬琴、鼓板）。
 
 | 演进节点 | 关键变化 | 成果试听 / 下载 |
 | :--- | :--- | :--- |
@@ -56,10 +73,10 @@
 
 | 能力 | 说明 |
 | :--- | :--- |
-| **多轨编曲** | 在桌面时间线编辑 MIDI 与音频片段，支持钢琴卷帘、采样导入（WAV / FLAC）及会话内撤销重做。 |
+| **多轨编曲** | 在桌面时间线编辑 MIDI 与音频片段，支持钢琴卷帘、采样导入（WAV / FLAC）、轨内效果器（EQ / 混响 / 压缩 / 限幅）及会话内撤销重做。 |
 | **试听与导出** | 支持全曲或指定小节试听，离线导出 WAV、MIDI 与分轨音频。 |
+| **三种 AI 创作模式** | 支持 **直接创作**、**引导追问（先澄清曲风与结构再动笔）** 与 **蓝图填表（精细指定调式、速度、曲式与配器）**，兼容 OpenAI / Anthropic / Gemini / DeepSeek 等接口。 |
 | **参考曲分析** | 提取参考曲的节拍、和弦与段落结构，支持校准、扒谱草稿及多风格重编。 |
-| **AI 协同创作** | 在桌面直接配置 OpenAI / Anthropic / Gemini 或本地兼容服务，通过对话实时修改当前工程。 |
 
 ## 从源码启动
 
@@ -100,19 +117,22 @@ npm start
 
 | 目录 | 职责 |
 | :--- | :--- |
-| [`music_desktop/`](music_desktop/README.md) | Electron 桌面应用（多轨时间线、钢琴卷帘、试听与模型配置） |
+| [`music_desktop/`](music_desktop/README.md) | Electron 桌面应用（多轨时间线、钢琴卷帘、试听、音源库与模型配置） |
 | [`music_agent_core/`](music_agent_core/README.md) | 终端工作台、任务记忆与前后端共用的创作会话 |
 | [`music_integration/`](music_integration/README.md) | 音频分析、曲式编排与混音校准等音乐工具层 |
 | [`music_engine/`](music_engine/README.md) | Rust Lite 引擎，负责工程状态与离线音频渲染 |
 
 ## 延伸文档
 
+- [10 首跨风格真实引导实测](examples/guided-10songs-benchmark/README.md) — 5 曲风 × DeepSeek / GPT 双模型音频、MIDI 与完整多轮对话
 - [示例作品：《敲门》](examples/knock-fate-showcase/README.md) — 8 轮对话过程、7 轨工程、MIDI 与全阶段音频
 - [桌面使用指南](music_desktop/README.md) — 模型配置、工程备份、打包与验证说明
 - [日常使用手册](docs/DAILY_USAGE_GUIDE.md) — 终端工作台高频命令、参考曲与扒谱引擎配置
 - [设计文档](docs/README.md) · [跨层接口与契约](contracts/README.md)
 
-[windows-setup]: https://github.com/MasterMind-source/master_music/releases/download/v0.1.1-preview/Master-Music-0.1.1-win-x64-Setup.exe
-[fedora-rpm]: https://github.com/MasterMind-source/master_music/releases/download/v0.1.1-preview/master-music-desktop-0.1.1-1.fc43.x86_64.rpm
-[preview-release]: https://github.com/MasterMind-source/master_music/releases/tag/v0.1.1-preview
-[release-checksums]: https://github.com/MasterMind-source/master_music/releases/download/v0.1.1-preview/SHA256SUMS.txt
+[windows-setup]: https://github.com/MasterMind-source/master_music/releases/download/v0.1.2-preview/Master-Music-0.1.2-win-x64-Setup.exe
+[macos-zip]: https://github.com/MasterMind-source/master_music/releases/download/v0.1.2-preview/Master-Music-0.1.2-macos-arm64.zip
+[debian-deb]: https://github.com/MasterMind-source/master_music/releases/download/v0.1.2-preview/master-music-desktop_0.1.2_amd64.deb
+[fedora-rpm]: https://github.com/MasterMind-source/master_music/releases/download/v0.1.2-preview/master-music-desktop-0.1.2-1.fc43.x86_64.rpm
+[preview-release]: https://github.com/MasterMind-source/master_music/releases/tag/v0.1.2-preview
+[release-checksums]: https://github.com/MasterMind-source/master_music/releases/download/v0.1.2-preview/SHA256SUMS.txt
