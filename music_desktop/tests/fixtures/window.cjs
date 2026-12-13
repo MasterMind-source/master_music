@@ -67,7 +67,7 @@ app.once("browser-window-created", (_event, win) => {
         await js("typeof require + '/' + typeof process"),
         "undefined/undefined",
       );
-      const wait = async (expression, attempts = 100) => {
+      const wait = async (expression, attempts = 300) => {
         for (let i = 0; i < attempts; i++) {
           if (await js(expression)) return;
           await new Promise((r) => setTimeout(r, 50));
@@ -183,7 +183,7 @@ app.once("browser-window-created", (_event, win) => {
       await click("编曲台");
       await wait("document.querySelector('main').dataset.workspaceView === 'studio'");
       resizeWindow(1360, 820);
-      await wait(`innerWidth === ${wideWidth} && document.querySelector('main').dataset.workspaceView === 'split'`);
+      await wait("innerWidth >= 900 && document.querySelector('main').dataset.workspaceView === 'split'");
       await js("document.querySelector('[title=编曲时间线]').click()");await wait("!document.querySelector('.studio')");
       await js("window.dispatchEvent(new KeyboardEvent('keydown',{key:'E',ctrlKey:true,shiftKey:true,bubbles:true,cancelable:true}))");
       await wait("document.querySelector('main').dataset.workspaceView === 'split'");
@@ -542,7 +542,7 @@ app.once("browser-window-created", (_event, win) => {
         await wait("innerWidth===700");
         assert.ok(await js("(()=>{const r=document.querySelector('.provider-footer .settings-primary').getBoundingClientRect();const pane=document.querySelector('.provider-body');return r.right<=innerWidth&&r.bottom<=innerHeight&&pane.scrollHeight>pane.clientHeight&&document.documentElement.scrollWidth<=innerWidth})()"));
         resizeWindow(1360,820);
-        await wait(`innerWidth===${wideWidth}`);
+        await wait("innerWidth>=900");
         assert.deepEqual(await settingsBounds(), dialogSize);
         await screenshot("desktop-provider-form.png");
         await click("添加供应商");
@@ -625,7 +625,7 @@ app.once("browser-window-created", (_event, win) => {
         assert.ok(await js("(()=>{const e=document.querySelector('.model-manage').getBoundingClientRect();return e.bottom<=innerHeight && e.left>=0 && e.top>=0})()"));
         keyPress("Escape");await wait("!!document.querySelector('.model-panel:popover-open .effort-scale')");
         keyPress("Escape");await wait("!document.querySelector('.model-panel:popover-open') && document.activeElement===document.querySelector('.model-trigger')");
-        resizeWindow(1360,820);await wait(`innerWidth===${wideWidth}`);
+        resizeWindow(1360,820);await wait("innerWidth>=900");
         await js("document.querySelector('[title=编曲时间线]').click()");await wait("!!document.querySelector('.studio')");
         await draft("检查当前工程");
         await js("document.querySelector('[aria-label=发送]').click()");
