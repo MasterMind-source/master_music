@@ -304,6 +304,56 @@ test("folding and summaries retain complete recent tool turns plus locks, intent
   assert.equal(assisted.compaction.summary, "模型摘要");
 });
 
+function longEarlyHistory(extraText = "") {
+  const messages = historyTurns(1);
+  messages[3] = assistant(block("第一回合回应" + extraText));
+  const signed = assistant(
+    { type: "thinking", thinking: "编曲思路", thinkingSignature: "signed-thinking" },
+    { ...block("第二回合回应"), textSignature: "signed-text" },
+  );
+  const calls = Array.from({ length: 60 }, (_, i) => [
+    assistant(call("early-" + i)),
+    tool("early-" + i, i === 0
+      ? { error_code: "stale_expected_revision", current_revision: 7, details: long }
+      : { status: "succeeded", details: long.repeat(2) }, i === 0),
+  ]).flat();
+  return [...messages, user("检查整个编曲"), ...calls, signed];
+}
+
+test("early folding preserves signed dialogue, error diagnostics and unfinished tool payloads", async () => {
+  const { canCompactHistory, foldCompletedTurns, repairHistory } = await contextManager();
+  const messages = longEarlyHistory();
+  const unfinished = [user("进行中"), assistant(call("pending")), tool("pending", { details: long })];
+  const folded = foldCompletedTurns([...messages, ...unfinished]);
+  assert.equal(canCompactHistory(messages, 3), false);
+  assert.equal(canCompactHistory(messages, 1), true);
+  assert.strictEqual(folded[4], messages[4]);
+  assert.strictEqual(folded[6], messages[6]);
+  assert.strictEqual(folded.at(-4), messages.at(-1));
+  assert.deepEqual(folded.slice(-3), unfinished);
+  assert.ok(wireText(folded[8]).length < wireText(messages[8]).length);
+  assert.deepEqual(repairHistory(folded), folded);
+});
+
+for (const needsCompaction of [false, true]) {
+  test(`third turn folds long prior tool history (compaction required: ${needsCompaction})`, async (t) => {
+    let session;
+    const root = await temp(t, () => session?.close());
+    const messages = longEarlyHistory(needsCompaction ? long.repeat(60) : "");
+    await save(root, "desktop-chat.json", messages);
+    session = await (await runtime()).openTask(root, resources, process.execPath);
+    const model = await modelServer(t, (res, request) =>
+      answer(res, request.tools?.length ? "继续编曲" : "第一回合摘要"));
+    await session.chat("继续编曲", { ...model.config, contextWindow: 32000, maxTokens: 1000 }, () => {});
+    const history = await load(root);
+    assert.equal(model.requests.length, needsCompaction ? 2 : 1);
+    assert.equal(history.compaction?.count ?? 0, needsCompaction ? 1 : 0);
+    assert.deepEqual(history.messages.filter(m => m.role === "user").map(wireText),
+      needsCompaction ? ["检查整个编曲", "继续编曲"] : ["历史意图 0", "检查整个编曲", "继续编曲"]);
+    assert.ok(wireText(history.messages.find(m => m.toolCallId === "early-1")).length < wireText(messages[8]).length);
+  });
+}
+
 test("repeated compaction reserves space for the opening brief, prior decisions and newer corrections", async () => {
   const { compactHistory } = await contextManager();
   const brief = "副歌要开阔，但不要给主唱叠八度。";

@@ -16,6 +16,7 @@ import {
   compactHistory,
   contextUsage,
   estimateTokens,
+  foldCompletedTurns,
   foldOlderTurns,
   measuredInput,
   normalizeProtocol,
@@ -495,12 +496,13 @@ export function createRequestStream(
 
     async function run() {
       let nextContext = requestContext();
-      if (publish(nextContext).percent >= 72 && canCompactHistory(history, 3)) {
-        history = foldOlderTurns(history, 3);
+      if (publish(nextContext).percent >= 72) {
+        const keep = canCompactHistory(history, 3) ? 3 : 1;
+        history = keep === 3 ? foldOlderTurns(history, 3) : foldCompletedTurns(history);
         nextContext = requestContext();
-        if (publish(nextContext).percent >= 82) {
+        if (publish(nextContext).percent >= 82 && canCompactHistory(history, keep)) {
           status("compacting", "正在压缩较早的对话");
-          await compact(3, (source) =>
+          await compact(keep, (source) =>
             modelSummary(adapter, model, source, options),
           );
           nextContext = requestContext();

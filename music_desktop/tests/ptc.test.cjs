@@ -31,6 +31,12 @@ test("PTC bounds computation, tool count, input and output", async () => {
     /call_limit/,
   );
   assert.equal(calls, 64);
-  await assert.rejects(run("return 'a'.repeat(30000)"), /output_too_large/);
   await assert.rejects(run(" ".repeat(34000)), /invalid_source/);
+});
+test("PTC accepts 24 KiB of serialized UTF-8 output and rejects one byte more", async () => {
+  const value = await run("return '音'.repeat(8188)");
+  assert.equal(Buffer.byteLength(JSON.stringify({ value })), 24576);
+  await assert.rejects(run("return '音'.repeat(8188) + 'a'"), {
+    message: "ptc_output_too_large: return a compact summary under 24KB",
+  });
 });

@@ -561,25 +561,35 @@ export function foldOlderTurns(
   const turns = splitTurns(messages);
   const cut = compactionBoundary(turns, keep);
   if (cut === 0) return messages;
-  const older = turns.slice(0, cut).flat();
-  const folded = foldHistoricalToolMessages(older, { keepRecentToolTurns: 0 });
-  return folded.messages
-    .map((message: HistoryMessage, index: number) => {
-      const source = older[index];
-      if (message === source) return message;
-      if (
-        source.role === "assistant" &&
-        Array.isArray(source.content) &&
-        source.content.some((part) =>
-          Object.keys(part).some((key) => /signature/i.test(key)),
-        )
+  return foldToolPayloads(turns.slice(0, cut).flat()).concat(turns.slice(cut).flat());
+}
+
+export function foldCompletedTurns(messages: HistoryMessage[]): HistoryMessage[] {
+  return splitTurns(messages).flatMap((turn) => {
+    const last = turn.at(-1);
+    return last?.role === "assistant" && (!last.stopReason || last.stopReason === "stop")
+      ? foldToolPayloads(turn)
+      : turn;
+  });
+}
+
+function foldToolPayloads(messages: HistoryMessage[]): HistoryMessage[] {
+  const folded = foldHistoricalToolMessages(messages, { keepRecentToolTurns: 0 });
+  return folded.messages.map((message: HistoryMessage, index: number) => {
+    const source = messages[index];
+    if (message === source) return message;
+    if (
+      source.role === "assistant" &&
+      Array.isArray(source.content) &&
+      source.content.some((part) =>
+        Object.keys(part).some((key) => /signature/i.test(key)),
       )
-        return source;
-      if (source.role !== "toolResult" || !source.isError) return message;
-      // An error is already bounded on ingress and retains its recovery instructions.
+    ) {
       return source;
-    })
-    .concat(turns.slice(cut).flat());
+    }
+    // An error is already bounded on ingress and retains its recovery instructions.
+    return source.role === "toolResult" && source.isError ? source : message;
+  });
 }
 
 export async function compactHistory(

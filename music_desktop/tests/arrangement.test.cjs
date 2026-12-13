@@ -1,6 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { mkdtemp, readFile, rm, stat, writeFile } = require("node:fs/promises");
+const { mkdtemp, readFile, readdir, rm, stat, writeFile } = require("node:fs/promises");
 const path = require("node:path");
 const { tmpdir } = require("node:os");
 const { referenceChords } = require("./fixtures/reference-audio.cjs");
@@ -1211,4 +1211,32 @@ test("desktop sound library imports an SF2, binds and previews its own presets, 
   await f.s.removeSound(id);
   assert.ok(!(await f.s.sounds()).some(r=>r.id===id));
   assert.ok((await stat(source)).isFile());
+});
+
+
+test("desktop catalog installation uses the HTTPS proxy and cleans up a failed transfer", async (t) => {
+  const { createServer } = require("node:http");
+  const { once } = require("node:events");
+  const server = createServer();
+  const targets = [];
+  server.on("connect", (request, socket) => {
+    targets.push(request.url);
+    socket.end("HTTP/1.1 407 Proxy Authentication Required\r\n\r\n");
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const { https_proxy, no_proxy } = process.env;
+  t.after(() => {
+    for (const [key, value] of Object.entries({ https_proxy, no_proxy })) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  process.env.https_proxy = "http://127.0.0.1:" + server.address().port;
+  process.env.no_proxy = "unused.invalid";
+  const f = await fixture(t);
+  await assert.rejects(f.s.installSound("library.timgm6mb"), /download_proxy_http_407/);
+  assert.deepEqual(targets, ["raw.githubusercontent.com:443"]);
+  assert.ok(!(await readdir(f.root)).some(name => name.startsWith(".sound-download-")));
 });

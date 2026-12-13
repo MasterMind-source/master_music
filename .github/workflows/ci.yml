@@ -49,12 +49,17 @@ jobs:
         run: |
           sudo apt-get install -y --no-install-recommends xvfb xauth fakeroot dpkg-dev
           npm --prefix music_desktop ci
+          sudo chown root:root music_desktop/node_modules/electron/dist/chrome-sandbox
+          sudo chmod 4755 music_desktop/node_modules/electron/dist/chrome-sandbox
           npm --prefix music_desktop run typecheck
           npm --prefix music_desktop run resources
           xvfb-run -a -s "-screen 0 1600x1000x24" npm --prefix music_desktop test
           npm --prefix music_desktop run make
           package=$(find music_desktop/out/make -type f -name '*.deb' -print -quit)
           dpkg-deb -x "$package" "$RUNNER_TEMP/desktop-package"
+          sandbox=$(find "$RUNNER_TEMP/desktop-package/usr/lib" -type f -name chrome-sandbox -print -quit)
+          sudo chown root:root "$sandbox"
+          sudo chmod 4755 "$sandbox"
           executable=$(find "$RUNNER_TEMP/desktop-package/usr/lib" -type f -name master-music-desktop -print -quit)
           xvfb-run -a npm --prefix music_desktop run smoke:installed -- "$executable"
       - uses: actions/upload-artifact@v4
@@ -62,6 +67,11 @@ jobs:
         with:
           name: linux-desktop-evidence
           path: music_desktop/build/workbench-linux.png
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-desktop-deb
+          path: music_desktop/out/make/**/*.deb
+          retention-days: 3
       - name: Stage licensed GM fixture for native desktop builds
         run: |
           mkdir -p "$RUNNER_TEMP/desktop-gm"

@@ -2,13 +2,16 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { createReadStream, existsSync } from "node:fs";
 import { lstat, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { once } from "node:events";
+import { createServer as createTlsServer } from "node:tls";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { crc32, deflateRawSync, gzipSync } from "node:zlib";
 import test from "node:test";
 import type { OpenSoundAsset, OpenSoundIndex, OpenSoundPack } from "@master-music/sound-registry";
-import type { SoundDownloadTransport } from "../packages/pi-core/src/sound-download.ts";
+import { downloadSound, soundDownloadProxy, type SoundDownloadTransport } from "../packages/pi-core/src/sound-download.ts";
 import { SoundInstaller, loadOpenSoundIndex, prepareHqPacksRoot } from "../packages/pi-core/src/sound-installer.ts";
 import { installBuiltinCommandOverrides } from "../packages/pi-core/src/slash-commands.ts";
 import { WorkbenchCommands } from "../packages/pi-core/src/workbench-commands.ts";
@@ -38,6 +41,57 @@ const index = (...packs: OpenSoundPack[]): OpenSoundIndex => ({ schema_version: 
 const stream = (payload: Buffer) => Readable.from([payload]);
 const transport = (request: SoundDownloadTransport["request"] = async () => ({ status: 200, body: stream(bytes) })): SoundDownloadTransport =>
   ({ resolve: async () => [pinned], request });
+
+test("HTTPS proxy selection honors lowercase precedence and NO_PROXY domain and port matching", () => {
+  const url = new URL(asset(bytes).url);
+  const env = { HTTPS_PROXY: "http://upper:3128", https_proxy: "lower:8080" };
+  assert.equal(soundDownloadProxy(url, env)?.href, "http://lower:8080/");
+  assert.equal(soundDownloadProxy(url, { HTTPS_PROXY: env.HTTPS_PROXY })?.href, "http://upper:3128/");
+  for (const noProxy of ["*", host.toUpperCase(), "other.example, .example.com", "*.example.com:443"]) {
+    assert.equal(soundDownloadProxy(url, { ...env, NO_PROXY: noProxy }), undefined);
+  }
+  assert.equal(soundDownloadProxy(url, { ...env, NO_PROXY: "*", no_proxy: host + ":444" })?.host, "lower:8080");
+  assert.equal(soundDownloadProxy(url, { ...env, NO_PROXY: "example.com" })?.host, "lower:8080");
+  assert.equal(soundDownloadProxy(url, {}), undefined);
+});
+
+test("allowlisted downloads send CONNECT and negotiate TLS with the target hostname", async (t) => {
+  const env = { ...process.env };
+  t.after(() => {
+    for (const key of ["https_proxy", "no_proxy"] as const) {
+      if (env[key] === undefined) delete process.env[key];
+      else process.env[key] = env[key];
+    }
+  });
+  let servername;
+  const tlsServer = createTlsServer({
+    SNICallback(name, callback) {
+      servername = name;
+      callback(new Error("fixture rejects handshake"));
+    },
+  });
+  const authorities: Array<string | undefined> = [];
+  const server = createServer();
+  server.on("connect", (req, socket) => {
+    authorities.push(req.url);
+    socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+    tlsServer.emit("connection", socket);
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const address = server.address();
+  assert(address && typeof address !== "string");
+  process.env.https_proxy = "http://127.0.0.1:" + address.port;
+  process.env.no_proxy = "unused.invalid";
+  const signal = AbortSignal.timeout(5000);
+
+  await assert.rejects(downloadSound("https://blocked.example.com/asset", [host], signal), /download_url_not_allowed/);
+  assert.deepEqual(authorities, []);
+  await assert.rejects(downloadSound(asset(bytes).url, [host], signal), /alert handshake failure|before secure TLS connection/);
+  assert.deepEqual(authorities, [host + ":443"]);
+  assert.equal(servername, host);
+});
 
 async function fixture(t: test.TestContext, registry = index(pack())) {
   const dir = await mkdtemp(join(tmpdir(), "music-v42-"));

@@ -56,8 +56,8 @@ async function execute(code) {
       if (vm.typeof(result.value) !== "string")
         throw Error("ptc_invalid_output");
       const output = vm.getString(result.value);
-      if (Buffer.byteLength(output) > 16384)
-        throw Error("ptc_output_too_large");
+      if (Buffer.byteLength(output) > 24576)
+        throw Error("ptc_output_too_large: return a compact summary under 24KB");
       return JSON.parse(output);
     } finally {
       result.value.dispose();

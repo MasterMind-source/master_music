@@ -1,6 +1,8 @@
 import { lookup } from "node:dns/promises";
-import { request } from "node:https";
-import type { Readable } from "node:stream";
+import { request as httpRequest } from "node:http";
+import { request, type RequestOptions } from "node:https";
+import type { Duplex, Readable } from "node:stream";
+import { connect as connectTls } from "node:tls";
 import ipaddr from "ipaddr.js";
 import { authorizedDownloadUrl } from "@master-music/sound-registry";
 
@@ -11,17 +13,13 @@ export interface SoundDownloadTransport {
   }>;
 }
 
-const directTransport: SoundDownloadTransport = {
-  resolve: (host) => lookup(host, { all: true }),
-  request: (url, pinned, signal) => new Promise((resolve, reject) => {
+function requestSound(url: URL, signal: AbortSignal, connection: RequestOptions): ReturnType<SoundDownloadTransport["request"]> {
+  return new Promise((resolve, reject) => {
     const req = request({
       protocol: "https:", hostname: url.hostname, port: 443, path: url.pathname + url.search,
-      servername: url.hostname, rejectUnauthorized: true, agent: false, signal,
-      lookup: (_host, opts, callback) => {
-        if (opts.all) callback(null, [pinned]);
-        else callback(null, pinned.address, pinned.family);
-      },
+      servername: url.hostname, rejectUnauthorized: true, signal,
       headers: { Accept: "application/octet-stream", "Accept-Encoding": "identity" },
+      ...connection,
     }, (body) => {
       // The response can fail while the installer opens its output. Async iteration still reads the stream error.
       body.on("error", () => {});
@@ -29,8 +27,83 @@ const directTransport: SoundDownloadTransport = {
     });
     req.on("error", reject);
     req.end();
+  });
+}
+
+const directTransport: SoundDownloadTransport = {
+  resolve: (host) => lookup(host, { all: true }),
+  request: (url, pinned, signal) => requestSound(url, signal, {
+    agent: false,
+    lookup: (_host, opts, callback) => {
+      if (opts.all) callback(null, [pinned]);
+      else callback(null, pinned.address, pinned.family);
+    },
   }),
 };
+
+export function soundDownloadProxy(url: URL, env: NodeJS.ProcessEnv = process.env): URL | undefined {
+  const proxy = env.https_proxy || env.HTTPS_PROXY;
+  if (!proxy) return;
+  const hostname = url.hostname.toLowerCase();
+  const port = url.port || "443";
+  const bypass = (env.no_proxy || env.NO_PROXY || "").toLowerCase().split(/[\s,]+/).some((entry) => {
+    const [host, matchPort] = entry.split(":");
+    if (!host || (matchPort && Number(matchPort) !== Number(port))) return false;
+    if (host === "*") return true;
+    if (host.startsWith("*")) return hostname.endsWith(host.slice(1));
+    if (host.startsWith(".")) return hostname.endsWith(host);
+    return hostname === host;
+  });
+  if (bypass) return;
+  try {
+    const endpoint = new URL(proxy.includes("://") ? proxy : "http://" + proxy);
+    if (!["http:", "https:"].includes(endpoint.protocol)) throw new Error();
+    return endpoint;
+  } catch {
+    throw new Error("download_invalid_proxy");
+  }
+}
+
+function connectTunnel(proxy: URL, authority: string, signal: AbortSignal): Promise<Duplex> {
+  return new Promise((resolve, reject) => {
+    const proxyRequest = proxy.protocol === "https:" ? request : httpRequest;
+    const req = proxyRequest(proxy, {
+      method: "CONNECT", path: authority, auth: undefined, agent: false, signal, rejectUnauthorized: true,
+      headers: {
+        Host: authority,
+        ...(proxy.username || proxy.password ? {
+          "Proxy-Authorization": "Basic " + Buffer.from(
+            decodeURIComponent(proxy.username) + ":" + decodeURIComponent(proxy.password),
+          ).toString("base64"),
+        } : {}),
+      },
+    });
+    req.once("connect", (response, socket, head) => {
+      if (response.statusCode !== 200 || signal.aborted) {
+        socket.destroy();
+        reject(signal.aborted ? signal.reason : new Error("download_proxy_http_" + response.statusCode));
+        return;
+      }
+      if (head.length) socket.unshift(head);
+      resolve(socket);
+    });
+    req.once("error", reject);
+    req.end();
+  });
+}
+
+async function requestThroughProxy(url: URL, proxy: URL, signal: AbortSignal) {
+  const socket = await connectTunnel(proxy, url.hostname + ":443", signal);
+  try {
+    signal.throwIfAborted();
+    return await requestSound(url, signal, {
+      createConnection: () => connectTls({ socket, servername: url.hostname, rejectUnauthorized: true }),
+    });
+  } catch (error) {
+    socket.destroy();
+    throw error;
+  }
+}
 
 function publicAddress(address: string, family: number): boolean {
   try {
@@ -53,20 +126,28 @@ function withAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
+async function requestDirect(url: URL, transport: SoundDownloadTransport, signal: AbortSignal) {
+  const addresses = await withAbort(transport.resolve(url.hostname), signal);
+  if (!addresses.length || addresses.some(({ address, family }) => !publicAddress(address, family))) {
+    throw new Error("download_non_public_address");
+  }
+  return transport.request(url, addresses[0], signal);
+}
+
 export async function downloadSound(
   source: string, hosts: readonly string[], signal: AbortSignal, testTransport?: SoundDownloadTransport,
+  { maxRedirects = 4 }: { maxRedirects?: number } = {},
 ): Promise<Readable> {
   if (testTransport && !process.env.NODE_TEST_CONTEXT) throw new Error("test_transport_outside_tests");
   const transport = testTransport ?? directTransport;
   let next = source;
-  for (let hop = 0; hop <= 4; hop++) {
+  for (let hop = 0; hop <= maxRedirects; hop++) {
     signal.throwIfAborted();
     const url = authorizedDownloadUrl(next, hosts);
-    const addresses = await withAbort(transport.resolve(url.hostname), signal);
-    if (!addresses.length || addresses.some(({ address, family }) => !publicAddress(address, family))) {
-      throw new Error("download_non_public_address");
-    }
-    const response = await transport.request(url, addresses[0], signal);
+    const proxy = testTransport ? undefined : soundDownloadProxy(url);
+    const response = proxy
+      ? await requestThroughProxy(url, proxy, signal)
+      : await requestDirect(url, transport, signal);
     if (response.status === 200) return response.body;
     response.body.destroy();
     if (![301, 302, 303, 307, 308].includes(response.status) || !response.location) {

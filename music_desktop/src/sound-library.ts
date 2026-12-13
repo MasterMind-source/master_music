@@ -7,6 +7,7 @@ import { pipeline } from "node:stream/promises";
 import type { ReadableStream } from "node:stream/web";
 import { extract } from "tar";
 import { XzReadableStream } from "xz-decompress";
+import { downloadSound } from "../../music_agent_core/packages/pi-core/src/sound-download.ts";
 import type { CatalogSound } from "./desktop-types";
 
 type SoundArchive = { member: string; bytes: number };
@@ -186,13 +187,8 @@ export async function downloadCatalogSound(root: string, sound: NonNullable<Retu
   const file = join(staging, "download");
   const signal = AbortSignal.timeout(sound.size > 128 * 1024 ** 2 ? 240_000 : 90_000);
   try {
-    // The renderer supplies an index ID. Only this pinned HTTPS URL is fetched.
-    const response = await fetch(sound.url, { redirect: "error", credentials: "omit", signal });
-    if (response.status !== 200 || !response.body) {
-      await response.body?.cancel();
-      throw Error(`音源下载失败（HTTP ${response.status}）`);
-    }
-    const source = Readable.fromWeb(response.body as ReadableStream<Uint8Array>);
+    // The renderer supplies an index ID. Only this catalog asset's HTTPS URL is fetched.
+    const source = await downloadSound(sound.url, [new URL(sound.url).hostname], signal, undefined, { maxRedirects: 0 });
     const hash = createHash("sha256");
     let size = 0;
     const verify = new Transform({
