@@ -356,3 +356,46 @@ test('I16 real Lite renders the glued band with master limiting and five audible
   assert.deepEqual(updatedMasterEffects.map(({ effect_id }: { effect_id: string }) => effect_id), ['compressor', 'limiter']);
   assert.deepEqual(updatedMasterEffects[1].parameters, masterLimiter);
 });
+
+test('Lite mix updates apply multi-parameter effects in one revision per attach or set', async t => {
+  const binary = process.env.HME_BINARY ?? path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine');
+  const workspace = await fs.mkdtemp(path.resolve('.tmp-i16-effects-'));
+  const service = new MusicService({ binary, workspace, backend: 'dummy', engineKind: 'lite' });
+  t.after(async () => {
+    try {
+      await service.close();
+    } finally {
+      await fs.rm(workspace, { recursive: true, force: true });
+    }
+  });
+  await service.start();
+  await service.invoke('music_project', { action: 'create', name: 'Effects' });
+  const track_id = 'master';
+  const effects = [
+    ['reverb', 'reverb', { blend: 0.2, room_size: 0.75 }, { blend: 0.4, room_size: 0.9 }],
+    ['eq', 'eq', { low_gain: -3, band2_gain: 2, high_gain: 4 }, { low_gain: -5, band2_gain: 0, high_gain: 1 }],
+    ['comp', 'compressor', { threshold: -12, ratio: 2 }, { threshold: -18, ratio: 3 }],
+    ['limiter', 'limiter', { drive_db: 1, ceiling_db: -2 }, { drive_db: 2, ceiling_db: -3 }],
+  ] as const;
+  for (const [id, canonical, initial, updated] of effects) {
+    const start = service.adapter.getRevision();
+    const attach = { track_id, ...(id === 'reverb' ? { volume_db: -4 } : {}), expected_revision: start, operation_id: 'attach-' + id,
+      effect: { action: 'attach', effect_id: id, params: initial } };
+    const receipt = await service.invoke('music_mix', attach);
+    assert.equal(receipt.revision, start + (id === 'reverb' ? 2 : 1));
+    const { mix } = await service.adapter.call('mix_get', { track_id });
+    assert.equal(mix.gain_db ?? mix.volume_db, -4);
+    const query = async () => (await service.adapter.call('effect_query', { track_id })).effects
+      .find((effect: { effect_id: string }) => effect.effect_id === canonical);
+    assert.partialDeepStrictEqual((await query()).parameters, initial);
+    assert.deepEqual(await service.invoke('music_mix', attach), receipt);
+    assert.equal(service.adapter.getRevision(), receipt.revision);
+    const set = await service.invoke('music_mix', { track_id, expected_revision: receipt.revision,
+      effect: { action: 'set', effect_id: id, params: updated } });
+    assert.equal(set.revision, receipt.revision + 1);
+    assert.partialDeepStrictEqual((await query()).parameters, updated);
+    await service.invoke('music_mix', { track_id, expected_revision: set.revision,
+      effect: { action: 'remove', effect_id: id } });
+    assert.equal(await query(), undefined);
+  }
+});

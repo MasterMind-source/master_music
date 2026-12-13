@@ -79,6 +79,23 @@ test('tail-only edits and light timing jitter still expose a repeated four-bar l
   assert.equal(transposed.lead_relation, 'different');
 });
 
+test('ensemble balance cues only flag large LU differences and respect measured headroom', async () => {
+  const { balanceOption } = await import('../packages/core/balance-option.js');
+  const stem = { status: 'audible', volume_db: -5 };
+  const audit = (difference: number, headroom: number) => ({
+    session_id: 'mix', revision: 1,
+    stems: [{ ...stem, track_id: 'lead', role: 'lead' }, { ...stem, track_id: 'keys', role: 'harmony' }],
+    ensemble_balance: { status: 'measured', lead_track_id: 'lead', backing_track_ids: ['keys'],
+      backing_minus_lead_lu: difference, max_safe_backing_boost_db: headroom },
+  });
+  for (const difference of [-4, 0, 3]) assert.equal(balanceOption(audit(difference, 3)), undefined);
+  const quiet = balanceOption(audit(-5, 0.75));
+  assert.equal(quiet?.advisory_only, true);
+  assert.equal(quiet?.candidates[0]?.audition_volume_db, -4.25);
+  assert.equal(balanceOption(audit(-6, 0))?.candidates[0]?.audition_volume_db, undefined);
+  assert.equal(balanceOption(audit(4, 0))?.candidates[0]?.audition_volume_db, -7);
+});
+
 test('Lite renders the new ballad balance with more backing and no gain stacking', async t => {
   const { MusicService } = await import('../packages/mcp-server/tools.js');
   const fs = await import('node:fs/promises');
@@ -108,6 +125,8 @@ test('Lite renders the new ballad balance with more backing and no gain stacking
   assert.equal(audit.ensemble_balance.status, 'measured');
   assert.equal(audit.ensemble_balance.backing_track_ids.length, 3);
   assert.ok(audit.ensemble_balance.backing_minus_lead_lu >= -1 && audit.ensemble_balance.backing_minus_lead_lu < 4);
+  assert.ok(audit.ensemble_balance.max_safe_backing_boost_db >= 0);
+  assert.ok(audit.ensemble_balance.max_safe_backing_boost_db <= harmony.max_safe_boost_db);
   const partial = await service.invoke('music_analyze', { mode: 'stem_audit', start_bar: 0, end_bar: 8,
     track_ids: [audit.ensemble_balance.lead_track_id, harmony.track_id] });
   assert.equal(partial.ensemble_balance, undefined);
@@ -115,6 +134,18 @@ test('Lite renders the new ballad balance with more backing and no gain stacking
     const mix = await service.invoke('music_mix', { action: 'apply_style_mix', style_id: 'pop_ballad' });
     assert.deepEqual(Object.fromEntries(mix.applied.map((s: any) => [s.role, s.volume_db])), expected);
   }
+  const unboundIds: string[] = [];
+  for (const name of ['Unbound lead', 'Unbound harmony']) {
+    const { track_id } = await service.invoke('music_arrange', { action: 'create_track', kind: 'midi', name });
+    await service.invoke('music_midi_edit', { track_id, notes: [lead[0]], cc: [] });
+    unboundIds.push(track_id);
+  }
+  await assert.rejects(service.invoke('music_export_artifact', { format: 'wav', artifact: 'unbound.wav' }), error => {
+    const failure = service.errorResponse(error);
+    assert.equal(failure.error_code, 'instrument_missing');
+    assert.deepEqual(failure.details, { unbound_track_ids: unboundIds });
+    return true;
+  });
 });
 
 test('the previous audition still repeats a three-attack cell despite changing the middle pitches', () => {
@@ -294,4 +325,93 @@ test('form dynamics omit carried notes from the new-onset velocity mean and span
   const sections = Array.from({ length: 3 }, (_, i) => ({ name: String(i), start_bar: i + 1, end_bar: i + 2 }));
   const flow = analyzeFormAudit(s, { sections }).section_flow;
   assert.deepEqual(flow.map(r => [r.mean_velocity, r.velocity_span]), [[100, 0], [null, null], [50, 20]]);
+});
+
+test('harmonic clashes use clipped cross-track pitched overlaps without requiring a lead', () => {
+  const note = (pitch: number, start: number, length: number, channel?: number) =>
+    ({ pitch, start, length, velocity: 90, channel });
+  const summary: SessionSummary = {
+    session_id: 'clashes', revision: 1, dirty: false,
+    timeline: { bpm: 90, numerator: 4, denominator: 4, sample_rate: 48000 },
+    tracks: [
+      { kind: 'midi', track_id: 'sustain', notes: [note(60, 0, 8), note(59, 1, 3)] },
+      { kind: 'midi', track_id: 'minor-second', notes: [note(61, 0.5, 1.5), note(61, 0.5, 1.5)] },
+      { kind: 'midi', track_id: 'major-seventh', notes: [note(71, 2, 0.25)] },
+      { kind: 'midi', track_id: 'mixed', channel: 9, is_drums: true,
+        notes: [note(73, 4, 4, 2), note(61, 2, 2, 9)] },
+      { kind: 'midi', track_id: 'pure-drums', is_drums: true, notes: [note(61, 2, 2, 0)] },
+      { kind: 'midi', track_id: 'passing', notes: [note(61, 3, 0.2499), note(61, 5, 1)] },
+    ],
+  };
+  const scope = { start_beat: 1, end_beat: 5 };
+  const result = analyzeMidiSummary(summary, scope).phrase_review;
+  assert.equal(result.status, 'missing_lead');
+  assert.deepEqual(result.harmonic_clashes, [
+    { beat: 1, overlap_beats: 1, interval_semitones: 1, tracks: ['sustain', 'minor-second'], pitches: [60, 61] },
+    { beat: 4, overlap_beats: 1, interval_semitones: 13, tracks: ['sustain', 'mixed'], pitches: [60, 73] },
+    { beat: 2, overlap_beats: 0.25, interval_semitones: 11, tracks: ['sustain', 'major-seventh'], pitches: [60, 71] },
+  ]);
+
+  summary.timeline.meter_map = [{ beat: 0, numerator: 4, denominator: 4 }, { beat: 4, numerator: 3, denominator: 4 }];
+  const variable = analyzeMidiSummary(summary, scope).phrase_review;
+  assert.equal(variable.status, 'variable_meter');
+  assert.deepEqual(variable.harmonic_clashes, result.harmonic_clashes);
+});
+
+test('harmonic clashes report the eight longest distinct overlaps', () => {
+  const note = (pitch: number, length: number) => ({ pitch, start: 0, length, velocity: 90 });
+  const summary: SessionSummary = {
+    session_id: 'clash-ranking', revision: 1, dirty: false,
+    timeline: { bpm: 90, numerator: 4, denominator: 4, sample_rate: 48000 },
+    tracks: [{ kind: 'midi', track_id: 'sustain', notes: [note(60, 16)] },
+      ...Array.from({ length: 12 }, (_, i) => ({
+        kind: 'midi' as const, track_id: String(i), notes: [note(61, i + 1)],
+      }))],
+  };
+  const { harmonic_clashes } = analyzeMidiSummary(summary).phrase_review;
+  assert.deepEqual(harmonic_clashes.map(item => item.overlap_beats), [12, 11, 10, 9, 8, 7, 6, 5]);
+});
+
+test('form contrast counts carried notes and bounds silent and always-active track IDs', async () => {
+  const { analyzeFormAudit } = await import('../packages/core/analysis.js');
+  const note = (start: number, length: number) => ({ pitch: 60, start, length, velocity: 90 });
+  const common = Array.from({ length: 17 }, (_, i) => ({
+    track_id: 'common-' + i, kind: 'midi' as const, notes: [note(0, 6)],
+  }));
+  const extras = Array.from({ length: 10 }, (_, i) => ({
+    track_id: 'extra-' + i, kind: 'midi' as const, notes: [note(4, 1)],
+  }));
+  const summary: SessionSummary = {
+    session_id: 'texture', revision: 1, dirty: false,
+    timeline: { bpm: 90, numerator: 4, denominator: 4, sample_rate: 48000 },
+    tracks: [...common, ...extras, { track_id: 'audio', kind: 'audio' }],
+  };
+  const sections = [{ name: 'sparse', start_bar: 0, end_bar: 1 }, { name: 'full', start_bar: 1, end_bar: 2 }];
+  const audit = analyzeFormAudit(summary, { sections });
+  assert.deepEqual(audit.section_flow.map(s => [s.active_track_ratio, s.silent_track_count, s.silent_track_ids]), [
+    [0.63, 10, extras.slice(0, 8).map(t => t.track_id)], [1, 0, []],
+  ]);
+  assert.deepEqual(audit.texture_contrast, {
+    min_active_tracks: 17, max_active_tracks: 27, full_cast_sections: 1, total_sections: 2,
+    always_active_track_ids: common.slice(0, 16).map(t => t.track_id),
+  });
+  const empty = analyzeFormAudit({ ...summary, tracks: [] }, { sections });
+  assert.equal(empty.section_flow[0]!.active_track_ratio, null);
+  assert.deepEqual(empty.texture_contrast, {
+    min_active_tracks: 0, max_active_tracks: 0, full_cast_sections: 0, total_sections: 2, always_active_track_ids: [],
+  });
+});
+
+test('section peak pitch includes carried notes and excludes percussion', async () => {
+  const { analyzeFormAudit } = await import('../packages/core/analysis.js');
+  const summary: SessionSummary = {
+    session_id: 'pitch', revision: 1, dirty: false,
+    timeline: { bpm: 90, numerator: 4, denominator: 4, sample_rate: 48000 },
+    tracks: [{ track_id: 'mixed', kind: 'midi', notes: [
+      { pitch: 76, start: 3, length: 2, velocity: 90, channel: 0 },
+      { pitch: 96, start: 4, length: 8, velocity: 90, channel: 9 },
+    ] }],
+  };
+  const sections = [0, 1, 2].map(start_bar => ({ name: String(start_bar), start_bar, end_bar: start_bar + 1 }));
+  assert.deepEqual(analyzeFormAudit(summary, { sections }).section_flow.map(s => s.peak_pitch), [76, 76, null]);
 });

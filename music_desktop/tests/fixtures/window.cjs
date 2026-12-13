@@ -587,10 +587,24 @@ app.once("browser-window-created", (_event, win) => {
         const anchored = "(()=>{const a=document.querySelector('.model-trigger').getBoundingClientRect(),b=document.querySelector('.model-panel').getBoundingClientRect();const expectedLeft=Math.max(10,Math.min((a.left+a.right-b.width)/2,innerWidth-b.width-10));return Math.abs(a.top-b.bottom-4)<1.5 && Math.abs(b.left-expectedLeft)<1.5 && b.top>=0})()";
         await wait(anchored);
         await wait("document.activeElement?.type==='range'");
-        keyPress("Right");await wait("document.querySelector('.effort-scale input').getAttribute('aria-valuetext')==='低'");
-        await js("document.querySelector('.reset-effort').click()");await wait("document.querySelector('.effort-scale input').value==='0'");
-        await js("document.querySelector('.effort-scale input').focus()");
-        for(const label of ["低","中","高"]){keyPress("Right");await wait("document.querySelector('.effort-scale input').getAttribute('aria-valuetext')==="+JSON.stringify(label))}
+        const effortLabel = label => wait("document.querySelector('.effort-scale input').getAttribute('aria-valuetext')===" + JSON.stringify(label));
+        const resetEffort = async () => {
+          await wait("!document.querySelector('.reset-effort').disabled && document.querySelector('.reset-effort').title.includes('高')");
+          await js("document.querySelector('.reset-effort').click()");
+          await effortLabel("高");
+          await wait("document.querySelector('.reset-effort').disabled");
+          await js("document.querySelector('.effort-scale input').focus()");
+        };
+        const switchCreation = value => js(`(()=>{const select=document.querySelector('.creation-mode');
+          select.value=${JSON.stringify(value)};select.dispatchEvent(new Event('change',{bubbles:true}));})()`);
+        await effortLabel("高");
+        keyPress("Home"); await effortLabel("自动");
+        await resetEffort();
+        keyPress("Home"); await effortLabel("自动");
+        keyPress("Right"); await effortLabel("低");
+        await resetEffort();
+        keyPress("Left"); await effortLabel("中");
+        keyPress("Right"); await effortLabel("高");
         const thumb = await js("(()=>{const e=document.querySelector('.effort-scale input');return 12 + (e.clientWidth-24)*Number(e.value)/Number(e.max)})()");
         await gesture(".effort-scale input",thumb,12,0,0);
         await screenshot("desktop-reasoning.png");
@@ -879,8 +893,12 @@ app.once("browser-window-created", (_event, win) => {
           js(`${target}.dispatchEvent(new KeyboardEvent('keydown', ${JSON.stringify({ key, bubbles: true, cancelable: true, ...modifiers })}))`);
         await js("document.querySelector('[aria-label=创作记录]').scrollTop=40");
         await wait("!!document.querySelector('.scroll-bottom')");
+        await switchCreation("guided");
         await draft("先等一等");
         await js("document.querySelector('[aria-label=发送]').click()");
+        await wait("document.querySelector('.message-queue li button')?.textContent==='优先排队'");
+        await js("document.querySelector('.message-queue li button').click()");
+        await switchCreation("direct");
         await draft("优先执行");
         await js("document.querySelector('[aria-label=发送]').click()");
         await wait("document.querySelectorAll('.message-queue li').length===2");
@@ -922,6 +940,8 @@ app.once("browser-window-created", (_event, win) => {
         );
         assert.match(requests[7].at(-1).content[0].text, /优先执行/);
         assert.equal(requests[8].at(-1).content[0].text, "改为后续提问");
+        assert.match(systemPrompts[8], /引导追问模式/);
+        assert.doesNotMatch(systemPrompts[7], /引导追问模式/);
         assert.equal(await js(`${composerInput}.value`), "另外一条草稿\n第二行\n第三行");
         await click("返回最新");
         await wait("!document.querySelector('.scroll-bottom')");
@@ -1020,6 +1040,7 @@ app.once("browser-window-created", (_event, win) => {
         await click("独立线程");
         await wait("document.querySelectorAll('.track-header').length===2");
         await js("document.querySelectorAll('.track-name')[0].click()");
+        await switchCreation("guided");
         await draft("验证失败入口");
         await js("document.querySelector('[aria-label=发送]').click()");
         await wait("document.querySelector('.chat-failure')?.textContent.includes('http_401')");
@@ -1028,10 +1049,13 @@ app.once("browser-window-created", (_event, win) => {
         await js("document.querySelector('[aria-label=关闭模型设置]').click()");
         await js("document.querySelectorAll('.track-name')[1].click()");
         await wait("document.querySelectorAll('.track-header')[1].dataset.selected==='true'");
+        await switchCreation("direct");
         await js("[...document.querySelectorAll('.chat-failure button')].find(button => button.textContent === '重试').click()");
         await wait("document.querySelector('article').textContent.includes('并行回复 12')");
         assert.deepEqual(snapshotFor(requests[10]).selection, { track_id: midi.addedTrack });
         assert.deepEqual(snapshotFor(requests[11]).selection, snapshotFor(requests[10]).selection);
+        assert.match(systemPrompts[10], /引导追问模式/);
+        assert.match(systemPrompts[11], /引导追问模式/);
         await draft("等待队列恢复");
         await js("document.querySelector('[aria-label=发送]').click()");
         await wait("document.querySelector('.streaming-reply')?.textContent.includes('暂停前的部分文字。')");
@@ -1042,6 +1066,8 @@ app.once("browser-window-created", (_event, win) => {
         await wait("!!document.querySelector('.paused-tag') && !document.querySelector('.working-card')");
 
         await switchPermission("ask");
+        assert.match(await projectB("return d.command(id, '/imitate generate', true).then(()=>'unexpected', e=>e.message)"), /不能执行修改工程的命令/);
+        assert.match(await projectB("return d.chat(id, '无效模式', undefined, undefined, undefined, true, {creationMode:'blueprint'}).then(()=> 'unexpected', e=>e.message)"), /创作模式无效/);
         await draft("单独发送的新消息");
         await js("document.querySelector('[aria-label=发送]').click()");
         await wait("document.querySelector('article').textContent.includes('新消息单独完成') && !document.querySelector('.working-card')");
@@ -1134,6 +1160,18 @@ app.once("browser-window-created", (_event, win) => {
         await wait("document.querySelector('.effort-scale input').getAttribute('aria-valuetext')==='高'");
         await screenshot("desktop-conversation-reasoning.png");keyPress("Escape");await wait("!document.querySelector('.model-panel:popover-open')");
         if(studioOpen) {await js("document.querySelector('[title=编曲时间线]').click()");await wait("!!document.querySelector('.studio')")}
+        await switchCreation("blueprint");
+        await wait("document.querySelector('.blueprint-panel button').getAttribute('aria-expanded')==='true'");
+        await js(`(()=>{const input=[...document.querySelectorAll('.blueprint-fields label')].find(e=>e.textContent.includes('主奏乐器')).querySelector('input');
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,'大提琴');
+          input.dispatchEvent(new Event('input',{bubbles:true}));})()`);
+        const blueprintMessage = "创作蓝图\n\n- 主奏乐器：大提琴";
+        await js("document.querySelector('[aria-label=发送]').click()");
+        await wait("!document.querySelector('.working-card') && [...document.querySelectorAll('.user-turn p')].some(p=>p.textContent===" + JSON.stringify(blueprintMessage) + ")");
+        await wait("document.querySelector('.blueprint-panel button').getAttribute('aria-expanded')==='false'");
+        assert.equal(requests.at(-1).at(-1).content[0].text, blueprintMessage);
+        assert.doesNotMatch(systemPrompts.at(-1), /引导追问模式/);
+        await switchCreation("direct");
         await openModels();await click("管理模型连接…");
         assert.ok(temperatures.some((temperature, i) => temperature === 0.35 && modelCalls[i][0] === "studio-local"));
         await wait("!!document.querySelector('dialog[open]')");

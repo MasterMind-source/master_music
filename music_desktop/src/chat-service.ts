@@ -1,3 +1,4 @@
+import type { CreationMode } from "./composer-options";
 import { lifecycle } from "./lifecycle.ts";
 import { confirmedGainReply, exactGainEdit, matchesVelocityPlan, missingReceipt, requestedGain, requestedVelocity, type Operation, type TurnSnapshot } from "./chat-verification.ts";
 import { hasWriteFingerprint, programTool, PROGRAM, runProgram, writeFingerprint } from "./ptc.ts";
@@ -73,6 +74,7 @@ type Invoke = (
   revision?: number,
 ) => Promise<Record<string, unknown>>;
 type ChatOptions = {
+  creationMode?: CreationMode;
   readOnly?: boolean;
   selection?: EditorSelection;
   turnId?: string;
@@ -80,6 +82,7 @@ type ChatOptions = {
   onProgress?: (event: ChatProgress) => void;
 };
 type Turn = {
+  creationMode: CreationMode;
   id: string;
   cancelled: boolean;
   committing: boolean;
@@ -284,6 +287,7 @@ export async function createDesktopChat(
       return Promise.resolve(outcome?.text ?? "");
     }
     const turn: Turn = {
+      creationMode: options.creationMode ?? "direct",
       id: options.turnId ?? randomUUID(),
       cancelled: !!options.signal?.aborted,
       committing: false,
@@ -503,7 +507,7 @@ export async function createDesktopChat(
           workerStarted = true;
           recordStage("worker-started", { child: worker.pid, revision: state.revision });
           terminal = await receiveWorker(worker, state.revision, {
-            type: "prompt", timing: timing || !!process.env.MUSIC_LIFECYCLE_LOG, readOnly: options.readOnly,
+            type: "prompt", creationMode: turn.creationMode, timing: timing || !!process.env.MUSIC_LIFECYCLE_LOG, readOnly: options.readOnly,
             text,
             replyStyle,
             recoveredWrites: confirmedWrites.slice(),
@@ -1165,9 +1169,10 @@ export async function createDesktopChat(
   return {
     prompt,
     cancel,
-    steer(id: string, text: string) {
+    steer(id: string, text: string, creationMode: CreationMode = "direct") {
       if (!activeTurn || activeTurn.id !== id || activeTurn.cancelled || activeTurn.committing || !activeTurn.steerWorker)
         return Promise.reject(Error("当前回合暂不能接受纠正"));
+      if (activeTurn.creationMode !== creationMode) return Promise.reject(Error("不同创作模式的消息须另起一轮"));
       if (!text.trim() || text.length > 16000) return Promise.reject(Error("无效纠正内容"));
       return activeTurn.steerWorker(text);
     },

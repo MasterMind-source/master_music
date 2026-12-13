@@ -1,7 +1,7 @@
 import { contextBridge, ipcRenderer, webUtils } from "electron";
 import type { ExportFormat, ReferenceCalibrationInput, ReferenceHarmonyChoice, ReferenceRange } from "./desktop-types";
 import type { EditorSelection, ChatProgress, LockScopeInput } from "./sync-types";
-import type { TurnPreferences } from "./composer-options";
+import type { CreationMode, TurnPreferences } from "./composer-options";
 import type { ReplyStyleId } from "./reply-styles";
 
 contextBridge.exposeInMainWorld("desktop", {
@@ -173,8 +173,8 @@ contextBridge.exposeInMainWorld("desktop", {
         )
       : Promise.reject(Error("请选择本地音频文件"));
   },
-  command: (id: string, text: string) =>
-    ipcRenderer.invoke("desktop-project", id, "command", text),
+  command: (id: string, text: string, readOnly?: boolean) =>
+    ipcRenderer.invoke("desktop-project", id, "command", text, readOnly),
   chat: (id: string, text: string, style?: ReplyStyleId, turnId?: string, selection?: EditorSelection, readOnly?: boolean, preferences?: TurnPreferences) =>
     ipcRenderer.invoke("desktop-project", id, "chat", text, style, turnId, selection, readOnly, preferences),
   compactChat: (id: string, pick?: TurnPreferences["model"]) =>
@@ -186,7 +186,7 @@ contextBridge.exposeInMainWorld("desktop", {
     ipcRenderer.invoke("desktop-project", id, "forkThread"),
   deleteThread: (id: string) =>
     ipcRenderer.invoke("desktop-project", id, "deleteThread"),
-  steerChat: (id: string, turnId: string, text: string) => ipcRenderer.invoke("desktop-project", id, "steerChat", turnId, text),
+  steerChat: (id: string, turnId: string, text: string, creationMode?: CreationMode) => ipcRenderer.invoke("desktop-project", id, "steerChat", turnId, text, creationMode),
   cancelChat: (id: string, turnId?: string) =>
     ipcRenderer.invoke("desktop-project", id, "cancelChat", turnId),
   onChatProgress: (listener: (id: string, turnId: string, event: ChatProgress) => void) => {

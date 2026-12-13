@@ -466,7 +466,19 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
       pan: { type: "number", minimum: -1, maximum: 1 },
       mute: { type: "boolean" },
       solo: { type: "boolean" },
-      effect: { type: "object" },
+      effect: {
+        type: "object",
+        required: ["action", "effect_id"],
+        properties: {
+          action: { type: "string", enum: ["attach", "set", "remove"] },
+          effect_id: { type: "string", enum: ["reverb", "eq", "compressor", "limiter"] },
+          params: {
+            type: "object",
+            description: "用于 attach 或 set。所有效果器支持 enable 0..1。reverb: blend 0..1, room_size 0.5..1。eq: low_gain, band1_gain 到 band4_gain, high_gain, master_gain 均为 -20..20 dB。compressor: attack 0.1..100 ms, release 1..2000 ms, ratio 1..20, threshold -60..0 dB, makeup 0..30 dB。limiter: drive_db 0..18, ceiling_db -12..0, release_ms 5..500。",
+            additionalProperties: { type: "number" },
+          },
+        },
+      },
       expected_revision: { type: "integer", minimum: 0 },
       operation_id: { type: "string" },
     },

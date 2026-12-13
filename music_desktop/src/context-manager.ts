@@ -11,6 +11,7 @@ export type ModelLimits = { contextWindow: number; maxTokens: number };
 export type ChatConfig = Partial<ModelLimits> & {
   ptc?: boolean;
   effort?: string;
+  effortDefault?: boolean;
   temperature?: number;
   skills?: { name: string; body: string }[];
   modelId: string;
@@ -96,6 +97,7 @@ export function resolveModelLimits(
   override: Partial<ModelLimits> = {},
 ): ModelLimits {
   const id = modelId.toLowerCase().split("/").at(-1) ?? "";
+  const isDeepSeek = /^deepseek/.test(id);
   let contextWindow = 32_768;
   let maxTokens = 4_096;
   if (/^gemini-1\.5-pro/.test(id))
@@ -114,7 +116,7 @@ export function resolveModelLimits(
     [contextWindow, maxTokens] = [128_000, 8_192];
   else if (/^(gpt-6|o[134](?:-|$))/.test(id))
     [contextWindow, maxTokens] = [200_000, 16_384];
-  else if (/^deepseek/.test(id)) [contextWindow, maxTokens] = [128_000, 8_192];
+  else if (isDeepSeek) [contextWindow, maxTokens] = [128_000, 32_768];
   else if (protocol === "google-generative-ai")
     [contextWindow, maxTokens] = [1_048_576, 16_384];
   else if (protocol === "anthropic-messages")
@@ -126,7 +128,8 @@ export function resolveModelLimits(
     contextWindow = override.contextWindow!;
   if (Number.isSafeInteger(override.maxTokens) && override.maxTokens! > 0)
     maxTokens = override.maxTokens!;
-  else maxTokens = Math.min(maxTokens, Math.floor(contextWindow / 4));
+  else if (!isDeepSeek || contextWindow !== 128_000)
+    maxTokens = Math.min(maxTokens, Math.floor(contextWindow / 4));
   return { contextWindow, maxTokens: Math.min(maxTokens, contextWindow - 1) };
 }
 

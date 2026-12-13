@@ -220,7 +220,7 @@ fn five_track_32_bar_sampler_arrangement_fits_render_budget() {
         "track_id":"held","sound":{"sound_id":"guitar"},"notes":notes,"cc":[cc(64,0.,127)]
     }]}}));
     fs::write(root.join("out/master.wav"), b"previous master").unwrap();
-    let rejected = client.call(json!({"op":"render_bundle","out_dir":"out","end_beat":128.}));
+    let rejected = client.call(json!({"op":"render_bundle","out_dir":"out","end_beat":512.}));
     assert_eq!(rejected["error_code"], "render_budget_exceeded");
     assert_eq!(
         fs::read(root.join("out/master.wav")).unwrap(),

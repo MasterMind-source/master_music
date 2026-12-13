@@ -1,4 +1,4 @@
-import { checkedSkills, type TurnPreferences } from "./composer-options";
+import { checkedCreationMode, checkedSkills, type CreationMode, type TurnPreferences } from "./composer-options";
 import type { PreviewAudio, PreviewFile, ReferenceAudioType } from "./preview-file";
 import type { BassPreviewReport, ChatReply, Desktop, ExportFormat, ReferenceCalibrationInput, ReferenceHarmonyChoice, ReferenceRange, SoundImportResult } from "./desktop-types";
 import type { EditorSelection, ChatProgress, LockScopeInput } from "./sync-types";
@@ -77,7 +77,7 @@ type Task = {
     delta: (s: string) => void,
     thinking: (s: string) => void,
     replyStyle?: ReplyStyleId,
-    options?: { readOnly?: boolean; selection?: EditorSelection; turnId: string; signal: AbortSignal; onProgress: (event: ChatProgress) => void },
+    options?: { creationMode?: CreationMode; readOnly?: boolean; selection?: EditorSelection; turnId: string; signal: AbortSignal; onProgress: (event: ChatProgress) => void },
   ): Promise<ChatReply>;
   retryChatSave: (turnId: string) => ReturnType<Desktop["retryChatSave"]>;
   resetChat(): Promise<void>;
@@ -94,7 +94,7 @@ type Task = {
   applyBassPreview(candidate: string): ReturnType<Desktop["applyBassPreview"]>;
   discardBassPreview(candidate: string): Promise<void>;
   cancelChat(): void;
-  steerChat(turnId: string, text: string): Promise<void>;
+  steerChat(turnId: string, text: string, creationMode?: CreationMode): Promise<void>;
   preview(preset: string): Promise<Uint8Array>;
   bindDefaults(): Promise<unknown>;
   bind(track: string, preset: string, rev: number): Promise<unknown>;
@@ -440,8 +440,13 @@ export function installProjects(
       typeof args[0] === "string" &&
       args[0].startsWith("/") &&
       args[0].length <= 16000
-    )
+    ) {
+      const [command, action] = args[0].trim().split(/\s+/u);
+      if (args[1] === true && (command === "/restyle" || command === "/fuse" ||
+          command === "/pack" && action === "use" || command === "/imitate" && (action === "use" || action === "generate")))
+        throw Error("本轮仅提供建议，不能执行修改工程的命令");
       return task.command(args[0]);
+    }
     if (
       op === "chat" && turn &&
       typeof args[0] === "string" &&
@@ -453,11 +458,12 @@ export function installProjects(
         throw Error("此对话正在运行");
       }
       const preferences = (args[5] ?? {}) as TurnPreferences;
+      const creationMode = checkedCreationMode(preferences.creationMode);
       const skills = checkedSkills(preferences.skills);
       if (preferences.ptc !== undefined && typeof preferences.ptc !== "boolean") throw Error("PTC 设置无效");
       const config = await models.current(preferences.model).then((model) => ({ ...model.config, skills, ptc: preferences.ptc !== false })).catch((error) => {
         if (!turn.abort.signal.aborted) throw error;
-        return { modelId: "", baseUrl: "", protocol: "openai-completions" as const, apiKey: undefined };
+        return { modelId: "", baseUrl: "", protocol: "openai-completions" as const, effortDefault: false, apiKey: undefined };
       });
       if (closing) throw Error("窗口已关闭");
       entry.busyChat = true;
@@ -470,7 +476,7 @@ export function installProjects(
             (text) => emit("chat-delta", id, { text, turnId: turn.id }),
             (text) => emit("chat-thinking", id, { text, turnId: turn.id }),
             resolveReplyStyle(args[1]),
-            { readOnly: args[4] === true, selection: editorSelection(args[3]), turnId: turn.id, signal: turn.abort.signal,
+            { creationMode, readOnly: args[4] === true, selection: editorSelection(args[3]), turnId: turn.id, signal: turn.abort.signal,
               onProgress: (event) => emit("chat-progress", id, { turnId: turn.id, event }) },
           ),
         )
@@ -890,7 +896,7 @@ export function installProjects(
       const entry = sessions.get(id);
       if (!entry || entry.activeChat?.id !== args[0] || typeof args[0] !== "string" || typeof args[1] !== "string")
         throw Error("当前回合不匹配");
-      return entry.task.steerChat(args[0], args[1]);
+      return entry.task.steerChat(args[0], args[1], checkedCreationMode(args[2]));
     }
     if (op === "cancelChat") {
       const turns = chatTurns.get(id);

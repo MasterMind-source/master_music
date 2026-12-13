@@ -296,6 +296,7 @@ test("A13-5: V2.3 schemas, syncMusicMemoryFromResult, compactToolPayload & condi
   const compactAudit = compactToolPayload("music_analyze", {
     evidence_layer: "fact",
     section_count: 2,
+    texture_contrast: { min_active_tracks: 1, max_active_tracks: 2 },
     wav_analyzed: true,
     flag_codes: ["flat_energy_curve"],
     diagnostic_flags: [{ code: "flat_energy_curve", severity: "warning", message: "flat" }],
@@ -314,6 +315,7 @@ test("A13-5: V2.3 schemas, syncMusicMemoryFromResult, compactToolPayload & condi
     ],
   }) as any;
   assert.deepEqual(compactAudit.flag_codes, ["flat_energy_curve"]);
+  assert.deepEqual(compactAudit.texture_contrast, { min_active_tracks: 1, max_active_tracks: 2 });
   assert.equal("pitch_class_histogram" in compactAudit.per_section[0], false);
 
   const compactBatch = compactToolPayload("music_batch", {

@@ -221,6 +221,12 @@ test("tool compaction preserves diagnostics and the UTF-8 ceiling, with Chinese-
     resolveModelLimits("claude-sonnet", "anthropic-messages").contextWindow >
       32000,
   );
+  assert.deepEqual(resolveModelLimits("deepseek-chat", "openai-chat"), {
+    contextWindow: 128_000, maxTokens: 32_768,
+  });
+  assert.deepEqual(resolveModelLimits("deepseek-reasoner", "openai-chat", { maxTokens: 4096 }), {
+    contextWindow: 128_000, maxTokens: 4096,
+  });
   const limits = resolveModelLimits("custom", "openai-chat", {
     contextWindow: 10000,
     maxTokens: 2000,
@@ -716,14 +722,54 @@ test("simple SOL operations request lower effort and retry without the hint if a
     if (n === 2) return invokeTool(res, "after-fallback", "music_inspect", { view: "summary" });
     answer(res, "已检查");
   });
-  const config = { ...model.config, modelId: "gpt-6.2-sol" };
+  const config = { ...model.config, modelId: "gpt-6.2-sol", effort: "high", effortDefault: true };
   await task.chat("查看各轨的声像", config, () => {});
   assert.deepEqual(model.requests.map(r => r.request.reasoning_effort), ["low", undefined, undefined]);
   assert.deepEqual(model.requests[0].request.messages, model.requests[1].request.messages);
   for (const [text, style] of [["调整音量并导出分轨"], ["恢复检查点"], ["解释音量", "detailed"]]) {
     await task.chat(text, config, () => {}, undefined, style);
-    assert.equal(model.requests.at(-1).request.reasoning_effort, undefined);
+    assert.equal(model.requests.at(-1).request.reasoning_effort, "high");
   }
+  for (const effort of [undefined, "high", "low"]) {
+    await task.chat("查看各轨的声像", { ...config, effort, effortDefault: false }, () => {});
+    assert.equal(model.requests.at(-1).request.reasoning_effort, effort);
+  }
+});
+
+for (const status of [400, 422]) {
+  test(`composition retries without implicit high on gateway ${status}`, async t => {
+    let task;
+    const root = await temp(t, () => task?.close());
+    task = await (await runtime()).openTask(root, resources, process.execPath);
+    const model = await modelServer(t, (res, _request, n) => n === 1 || n === 3
+      ? fault(res, status, { message: "Unsupported parameter: reasoning_effort" })
+      : answer(res, "已准备创作"));
+    const config = { ...model.config, modelId: "gpt-6.2-sol", effort: "high" };
+    await task.chat("创作一首室内乐", { ...config, effortDefault: true }, () => {});
+    await assert.rejects(task.chat("创作一首室内乐", { ...config, effortDefault: false }, () => {}));
+    assert.deepEqual(model.requests.map(({ request }) => request.reasoning_effort), ["high", undefined, "high"]);
+  });
+}
+
+test("guided instructions reach full and focused turns and ask still fences writes", async t => {
+  let task;
+  const root = await temp(t, () => task?.close());
+  task = await (await runtime()).openTask(root, resources, process.execPath);
+  const track = (await task.add("钢琴", "gm.piano")).addedTrack;
+  const before = await task.summary();
+  const model = await modelServer(t, (res, _request, n) => n === 2
+    ? invokeTool(res, "guided-ask-write", "music_mix", { action: "update", track_id: track, volume_db: -7 })
+    : answer(res, "想听见哪种律动？"));
+  await task.chat("创作一首有夜色的音乐", model.config, () => {}, undefined, undefined, { creationMode: "guided" });
+  await task.chat("查看各轨的声像", model.config, () => {}, undefined, undefined, { creationMode: "guided", readOnly: true });
+  await task.chat("创作一首有夜色的音乐", model.config, () => {});
+  const prompts = model.requests.map(({ request }) => wireText(request.messages.find(m => m.role === "system")));
+  assert.match(prompts[0], /引导追问模式.*2–4.*听感/);
+  assert.match(prompts[1], /本轮仅提供建议/);
+  assert.match(prompts[1], /引导追问模式/);
+  assert.match(wireText(model.requests[2].request.messages.find(m => m.tool_call_id === "guided-ask-write")), /read_only_explanation/);
+  assert.doesNotMatch(prompts.at(-1), /引导追问模式/);
+  assert.deepEqual(await task.summary(), before);
 });
 
 test("retry after a first-response timeout folds older tool data on the wire while preserving recent evidence", async t => {
@@ -1767,6 +1813,7 @@ test("steering fences a pending write, preserves earlier receipts and stays in t
     assert.equal(active.activeActivity.stage, "已完成「保留的轨道」的修改，等待模型响应");
     assert.deepEqual(active.activeActivity.tools.map(t => [t.callId, t.phase]), [["earlier", "done"]]);
     await assert.rejects(task.steerChat(randomUUID(), "错误回合"));
+    await assert.rejects(task.steerChat(turnId, "模式不同", "guided"), /另起一轮/);
     await task.steerChat(turnId, "保留这条轨的音量");
   } finally { release(); }
   await running;
@@ -1828,11 +1875,13 @@ test("a verified single gain edit closes with a durable local acknowledgement af
     answer(res, "电贝斯");
   });
   const delta = [], turnId = randomUUID(), options = { turnId, selection: { track_id: synth, revision: before.revision } };
-  const run = () => task.chat("把电贝斯降 3 dB。", model.config, s => delta.push(s), undefined, undefined, options);
+  const config = { ...model.config, modelId: "gpt-6.2-sol", effort: "high", effortDefault: true };
+  const run = () => task.chat("把电贝斯降 3 dB。", config, s => delta.push(s), undefined, undefined, options);
   const reply = await run();
   assert.equal(delta.join(""), reply);
   assert.match(reply, /电贝斯.*-6 dB.*-9 dB/);
   assert.equal(model.requests.length, 1);
+  assert.equal(model.requests[0].request.reasoning_effort, "low");
   const contextOf = req => req.request.messages.map(wireText).find(text => text.startsWith("当前工程状态"));
   const context = contextOf(model.requests[0]);
   assert.equal(JSON.parse(context.split("\n")[1]).selection.track_id, synth);

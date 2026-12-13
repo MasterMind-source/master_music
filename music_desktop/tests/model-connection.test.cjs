@@ -324,3 +324,39 @@ test("provider notes survive editing and never enter the outbound model configur
   assert.equal((await reopened.current()).config.apiKey,"fixture-key");
   await assert.rejects(reopened.saveProvider({id:"work",notes:"a".repeat(241)}),/备注/);
 });
+
+test("inherited effort defaults to high, while manual and configured auto remain omitted", async t => {
+  const { defaultEffortForModel } = require("../dist/composer-options");
+  const { models, load } = await fixture(t);
+  const protocol = "openai-completions";
+  const modelId = "gpt-6.2-sol";
+  assert.equal(defaultEffortForModel(protocol, modelId), "high");
+  assert.equal(defaultEffortForModel(protocol, modelId, "auto"), "auto");
+  assert.equal(defaultEffortForModel(protocol, modelId, "medium"), "medium");
+  assert.equal(defaultEffortForModel(protocol, "studio-local"), "auto");
+  await models.saveProvider({ id: "inherited", name: "Inherited", baseUrl: "https://example.invalid/v1", modelId });
+  const pick = { providerId: "inherited", modelId, effort: "auto" };
+  const check = async (selected, effort, effortDefault) => {
+    const { config } = await load().current(selected);
+    assert.equal(config.effort, effort);
+    assert.equal(config.effortDefault, effortDefault);
+    assert.equal(Object.hasOwn(config, "effort"), effort !== undefined);
+  };
+  await check(undefined, "high", true);
+  await check(pick, undefined, false);
+  await check({ ...pick, effort: "low" }, "low", false);
+  await check({ ...pick, useModelDefault: true }, "high", true);
+  await check({ ...pick, modelId: "studio-local", effort: "high", useModelDefault: true }, undefined, true);
+  await assert.rejects(models.current({ ...pick, modelId: "studio-local", effort: "high" }), /不支持/);
+  await models.saveProvider({ id: "inherited", modelOptions: [{ id: modelId, defaultEffort: "auto" }] });
+  await check({ ...pick, useModelDefault: true }, undefined, false);
+});
+
+test("blueprint compiles optional fields in display order and skips blank values", () => {
+  const { compileBlueprintPrompt } = require("../dist/composer-options");
+  assert.equal(compileBlueprintPrompt({ constraints: " 留白 ", mood: "   ", meter: " 7/8 " }, "  用原声乐器  "),
+    "创作蓝图\n\n- 拍号：7/8\n- 特别要求或禁忌：留白\n\n用原声乐器");
+  assert.equal(compileBlueprintPrompt({}, " 自由创作 "), "自由创作");
+  assert.equal(compileBlueprintPrompt({ bpm: "  " }, " "), "");
+  assert.equal(compileBlueprintPrompt({ bpm: "90" }, ""), "创作蓝图\n\n- 速度 BPM：90");
+});

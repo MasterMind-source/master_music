@@ -8,6 +8,7 @@ import {
 import {
   availableEfforts,
   effortLabels,
+  defaultEffortForModel,
   type ModelPick,
   type Effort,
 } from "./composer-options";
@@ -52,7 +53,10 @@ export function ModelPopover({
       : ["auto" as const];
   const options = provider?.modelOptions?.find(option => option.id === modelId);
   const displayModel = options?.label ?? modelId;
-  const effectiveEffort = useModelDefault ? options?.defaultEffort ?? "auto" : effort;
+  const defaultEffort = provider && modelId
+    ? defaultEffortForModel(provider.protocol, modelId, options?.defaultEffort) : "auto";
+  const effectiveEffort = useModelDefault ? defaultEffort : effort;
+  const resetLabel = `恢复模型默认推理档位（${effortLabels[defaultEffort]}）`;
   const index = Math.max(0, levels.indexOf(effectiveEffort));
   const adjustable = levels.length > 1;
   const label = effortLabels[levels[index]];
@@ -209,10 +213,10 @@ export function ModelPopover({
               <button
                 type="button"
                 className="reset-effort"
-                disabled={useModelDefault || (effort === "auto" && !options?.defaultEffort)}
-                aria-label={options?.defaultEffort ? "恢复模型默认推理档位" : "恢复自动推理"}
-                title={options?.defaultEffort ? "恢复模型默认推理档位" : "恢复自动推理"}
-                onClick={() => setEffort("auto", true)}
+                disabled={useModelDefault}
+                aria-label={resetLabel}
+                title={resetLabel}
+                onClick={() => setEffort(defaultEffort, true)}
               >
                 <Icon name="reset" size={15} />
               </button>

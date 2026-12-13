@@ -110,9 +110,19 @@ function isProjectQuery(text = "") {
   if (named.some(name => !PROJECT_TOOLS.has(name))) return false;
   return named.length > 0 || /音量|分贝|增益|声像|静音|独奏|检查点|工程速度|拍号|tempo|checkpoint|volume|gain|\bpan\b|\bmute\b|\bsolo\b|\bbpm\b|\d\s*d[bB]\b/i.test(text);
 }
-function systemPrompt(style, focused = false, skills = [], readOnly = false, ptc = true, composing = false) {
+function systemPrompt(style, focused = false, skills = [], readOnly = false, ptc = true, composing = false, creationMode = "direct") {
   const { instruction } = REPLY_STYLES[resolveReplyStyle(style)];
-  return [CORE_PROMPT, ...(composing ? [COMPOSITION_GUIDANCE] : []), focused ? PROJECT_PROMPT : ARRANGEMENT_PROMPT, ...(ptc ? ["程序化工具 music_program 可执行 JavaScript 函数体。简单操作直接调用工具。如果要根据查询结果循环筛选、判断或继续编辑，或用户指定 PTC，请实际调用 music_program，在 code 内用同步 call(工具名, 参数对象) 获取 JSON 对象，用 return 返回摘要。写入依据 call 返回的结果，禁止把快照硬编码成查询结果。"] : []), ...(readOnly ? ["本轮仅提供建议。可以查询工程状态，请用文字说明建议，不要调用会写入或修改工程的工具。"] : []), "回复风格\n" + instruction, ...skills.map(s => "用户启用的创作技能（受当前指令和工程锁定范围约束）\n" + s.name + "\n" + s.body)].join("\n\n");
+  const prompt = [
+    CORE_PROMPT,
+    ...(composing ? [COMPOSITION_GUIDANCE] : []),
+    focused ? PROJECT_PROMPT : ARRANGEMENT_PROMPT,
+    ...(ptc ? ["程序化工具 music_program 可执行 JavaScript 函数体。简单操作直接调用工具。如果要根据查询结果循环筛选、判断或继续编辑，或用户指定 PTC，请实际调用 music_program，在 code 内用同步 call(工具名, 参数对象) 获取 JSON 对象，用 return 返回摘要。写入依据 call 返回的结果，禁止把快照硬编码成查询结果。"] : []),
+    ...(creationMode === "guided" ? ["引导追问模式：如果关键音乐选择还未确定，先不要编辑工程。提出 2–4 个聚焦的音乐问题，用通俗的听感语言说明各选项会怎样改变音乐。用户确认方向或要求开始后，即按确认的方向完整创作，同时遵守当前回合的编辑权限。"] : []),
+    ...(readOnly ? ["本轮仅提供建议。可以查询工程状态，请用文字说明建议，不要调用会写入或修改工程的工具。"] : []),
+    "回复风格\n" + instruction,
+    ...skills.map(s => "用户启用的创作技能（受当前指令和工程锁定范围约束）\n" + s.name + "\n" + s.body),
+  ];
+  return prompt.join("\n\n");
 }
 
 const waiting = new Map();
@@ -375,6 +385,7 @@ export function createRequestStream(
     && normalizeProtocol(message.config.protocol) === "openai-completions"
     && message.replyStyle !== "detailed"
     && !/详细|分析|比较|撤[销回]|重做|还原|回滚|恢复|删除|覆盖|in detail|analy[sz]e|compare|restore|undo|redo|delete|rollback/i.test(message.text ?? "");
+  let omitDefaultEffort = false;
   // Give recovery planning the normal budget until a new tool result has
   // actually arrived. Short replies must not skip outstanding operations.
   let needsRecoveryPlanning = message.history.lastTurnOutcome?.status === "failed";
@@ -405,7 +416,7 @@ export function createRequestStream(
     const [system, ...current] = context.messages;
     function requestContext(requestHistory = history === initialHistory ? retryHistory : history) {
       const declarations = system.toolsAdded ? {
-        ...system, content: focused ? systemPrompt(message.replyStyle, true, message.config.skills, message.readOnly, message.config.ptc !== false) : system.content,
+        ...system, content: focused ? systemPrompt(message.replyStyle, true, message.config.skills, message.readOnly, message.config.ptc !== false, false, message.creationMode) : system.content,
         toolsAdded: system.toolsAdded.filter(tool => !focused || PROJECT_TOOLS.has(tool.name) || tool.name === "music_program").map(taskTool),
       } : system;
       const messages = sanitizeMessagesForRequest(
@@ -507,8 +518,10 @@ export function createRequestStream(
         const mark = (stage, metrics = {}) => {
           if (message.timing) send({ type: "timing", stage, metrics: { requestNumber, attempt, ...metrics } });
         };
-        const explicitEffort = message.config.effort;
-        const lowEffort = !explicitEffort && focused && lowEffortAllowed && !needsRecoveryPlanning && !uncertainWrite && !interruptedWrite && !options.reasoning;
+        const { effort, effortDefault } = message.config;
+        const lowEffort = (effortDefault ?? !effort) &&
+          focused && lowEffortAllowed && !needsRecoveryPlanning && !uncertainWrite && !interruptedWrite && !options.reasoning;
+        const reasoning = lowEffort ? "low" : omitDefaultEffort ? undefined : effort;
         let firstContent = true;
         send({ type: "stage", message: toolReturned ? "工具已返回，等待模型响应" : "等待模型响应" });
         mark("model-start", { lowEffort });
@@ -516,10 +529,10 @@ export function createRequestStream(
           const firstByteBy = Date.now() + firstResponseMs;
           const stream = await withDeadline(
             () =>
-              adapter(explicitEffort || lowEffort ? { ...model, reasoning: true, ...(explicitEffort ? { thinkingLevelMap: modelThinking(normalizeProtocol(message.config.protocol), model.id)?.map } : {}) } : model, nextContext, {
+              adapter(reasoning ? { ...model, reasoning: true, thinkingLevelMap: modelThinking(normalizeProtocol(message.config.protocol), model.id)?.map } : model, nextContext, {
                 ...options,
                 ...(message.config.temperature === undefined ? {} : { temperature: message.config.temperature }),
-                ...(explicitEffort || lowEffort ? { reasoning: explicitEffort || "low" } : {}),
+                ...(reasoning ? { reasoning } : {}),
                 maxRetries: 0,
                 signal,
                 fetch: async (input, init) => {
@@ -614,9 +627,10 @@ export function createRequestStream(
           lastError = info;
           controller.abort();
           if (options.signal?.aborted) throw error;
-          if (lowEffort && attempt < 3 && [400, 422].includes(info.status) &&
+          if ((lowEffort || (reasoning && effortDefault)) && attempt < 3 && [400, 422].includes(info.status) &&
               /reasoning[_ .-]?(?:effort|level)/i.test(error?.errorMessage ?? error?.message ?? String(error))) {
             lowEffortAllowed = false;
+            omitDefaultEffort = true;
             resetDeltas();
             continue;
           }
@@ -813,7 +827,8 @@ process.on("message", async (m) => {
         model,
         systemPrompt: systemPrompt(m.replyStyle, false, m.config.skills, m.readOnly, m.config.ptc !== false,
           !m.readOnly && m.state.track_count === 0 && !m.state.sections?.length &&
-          /创作|编曲|谱曲|写.*(?:曲|歌|音乐)|作曲|原创|compos|arrang|write.*(?:song|music|piece)/i.test(m.text)),
+          (m.creationMode === "guided" || /创作|编曲|谱曲|写.*(?:曲|歌|音乐)|作曲|原创|compos|arrang|write.*(?:song|music|piece)/i.test(m.text)),
+          m.creationMode),
         tools,
       },
     });

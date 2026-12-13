@@ -337,6 +337,13 @@ export class EngineAdapter {
             retryable: r.retryable ?? false,
             recovery_hint: r.recovery_hint ?? 'inspect_the_error_and_retry_only_after_the_precondition_is_resolved',
           };
+          if (e.error_code === 'instrument_missing') {
+            const ids = (e.details ?? r.details ?? r).unbound_track_ids;
+            if (Array.isArray(ids) && ids.every(id => typeof id === 'string')) {
+              throw new IntegrationError(e.error_category, e.error_code, e.retryable, e.recovery_hint,
+                { unbound_track_ids: ids });
+            }
+          }
           if (e.error_code === 'resource_budget_exceeded') {
             // Lite sends budget counters at the top level. Only expose the documented fields.
             const { scope, limit_bytes, requested_bytes } = e.details ?? r.details ?? r;

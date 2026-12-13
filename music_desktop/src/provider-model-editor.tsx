@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { availableEfforts, effortLabels, type Effort } from "./composer-options";
+import { availableEfforts, defaultEffortForModel, effortLabels, type Effort } from "./composer-options";
 import type { ProviderInput } from "./model-connection";
 import { maximumTemperature, modelIdPattern, type ProviderModel } from "./provider-models";
 
@@ -63,7 +63,8 @@ export function ProviderModelEditor({ draft, change, test }: {
                   onChange={e => edit(id, { maxTokens: e.target.value ? e.target.valueAsNumber : undefined })} /></label>
                 <label>采样温度<input type="number" min={0} max={maximumTemperature(protocol)} step="0.05" placeholder="服务默认"
                   value={option?.temperature ?? ""} onChange={e => edit(id, { temperature: e.target.value ? e.target.valueAsNumber : undefined })} /></label>
-                {levels.length > 1 && <label>默认推理档位<select value={option?.defaultEffort ?? "auto"} onChange={e => edit(id, { defaultEffort: e.target.value as Effort })}>
+                {levels.length > 1 && <label>默认推理档位<select value={option?.defaultEffort ?? ""} onChange={e => edit(id, { defaultEffort: (e.target.value || undefined) as Effort | undefined })}>
+                  <option value="">继承（{effortLabels[defaultEffortForModel(protocol, id)]}）</option>
                   {levels.map(level => <option key={level} value={level}>{effortLabels[level]}</option>)}
                 </select></label>}
               </div>

@@ -52,7 +52,7 @@ export function checkedProviderModels(value: unknown, protocol: string, defaults
       ...(context === undefined ? {} : { contextWindow: context }),
       ...(output === undefined ? {} : { maxTokens: output }),
       ...(typeof temperature === "number" ? { temperature } : {}),
-      ...(defaultEffort && defaultEffort !== "auto" ? { defaultEffort: defaultEffort as Effort } : {}),
+      ...(defaultEffort ? { defaultEffort: defaultEffort as Effort } : {}),
     };
   });
 }

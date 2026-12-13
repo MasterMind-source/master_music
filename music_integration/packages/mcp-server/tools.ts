@@ -38,6 +38,7 @@ import {
   FormAuditExportMeta,
   FormAuditSectionInput,
   FormAuditThresholds,
+  safeBackingBoostDb,
 } from '../core/analysis.js';
 import {
   listAvailableSeams, resolveSoundboxBalancePolicy, soundboxBalancePolicySchema, soundboxRoleBalance, tasteProfileSchema,
@@ -3463,6 +3464,9 @@ export class MusicService {
           note_evidence, peak_dbfs: rendered.analysis.peak_dbfs, rms_dbfs: rendered.analysis.rms_dbfs,
           target_relative_rms_db: item.balance.target_relative_rms_db,
           volume_db: item.track.mix?.volume_db, muted: item.track.mix?.mute,
+          max_safe_boost_db: Number.isFinite(item.track.mix?.volume_db) && Number.isFinite(rendered.analysis.peak_dbfs)
+            ? Math.max(0, Math.floor(Math.min(6 - item.track.mix.volume_db, -3 - rendered.analysis.peak_dbfs) * 100) / 100)
+            : null,
           solo_active: summary.tracks.some((track: TrackSummary) => track.mix?.solo),
           ...result,
         });
@@ -3471,13 +3475,18 @@ export class MusicService {
       const leads = audible.filter(s => s.role === 'lead');
       const backing = audible.filter(s => ['bass', 'harmony', 'strings', 'drums', 'response'].includes(s.role));
       if (leads.length === 1 && backing.length && !input.track_ids?.length &&
-          !audible.some(s => s.solo_active) && backing.some(s => s.comparison_status === 'compared')) {
+          !audible.some(s => s.solo_active)) {
         const file = (id: string) => path.join(directory, safeSlug(id) + '.wav');
         const meter = await measureEnsembleBalance(file(leads[0].track_id), backing.map(s => file(s.track_id)), {
           start_sample: range.start_samples, end_sample: range.end_samples, sample_rate: timeline.sample_rate,
         }, this.audioDecodeProcesses, signal);
         checkAuditCancellation(signal);
-        ensemble = { ...meter, lead_track_id: leads[0].track_id, backing_track_ids: backing.map(s => s.track_id) };
+        ensemble = { ...meter, lead_track_id: leads[0].track_id, backing_track_ids: backing.map(s => s.track_id),
+          ...(meter.status === 'measured' ? {
+            max_safe_backing_boost_db: safeBackingBoostDb(masterAudio.peak_dbfs, meter.backing_true_peak_dbtp,
+              backing.map(s => s.max_safe_boost_db ?? 0)),
+          } : {}),
+        };
       }
     } finally {
       await fs.rm(directory, { recursive: true, force: true }).catch(() => {});
@@ -4186,13 +4195,14 @@ export class MusicService {
         }
         if (input.effect) {
           const e = input.effect;
+          const lite = this.adapter.getEngineKind() === 'lite';
           const op = e.action === 'remove' ? 'effect_remove' : e.action === 'set' ? 'effect_set' : 'effect_attach';
           r = await this.adapter.call(
             op,
             {
               track_id: input.track_id,
-              effect_id: e.effect_id,
-              ...(e.effect_id === 'limiter' && this.adapter.getEngineKind() === 'lite'
+              effect_id: lite && e.effect_id === 'comp' ? 'compressor' : e.effect_id,
+              ...(e.action === 'remove' ? {} : lite
                 ? { parameters: e.params }
                 : {
                   parameter: e.params ? Object.keys(e.params)[0] : undefined,

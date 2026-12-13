@@ -18,7 +18,7 @@ use std::{
 const CHUNK_FRAMES: usize = 8192;
 const MAX_TRACKS: usize = 64;
 pub const MAX_OUTPUTS: usize = MAX_TRACKS + 1;
-const MAX_RENDER_WORK: usize = 256 * 1024 * 1024;
+const MAX_RENDER_WORK: usize = 1024 * 1024 * 1024;
 const SF2_FRAME_WORK: usize = 4;
 const MAX_RENDER_EVENTS: usize = 1024 * 1024;
 const MAX_OUTPUT_BYTES: u64 = u32::MAX as u64;
@@ -418,6 +418,22 @@ pub fn render_wavs_interruptible(
         }
     }
     let solo = p.tracks.iter().any(|t| t.mix.solo);
+    let unbound_track_ids: Vec<_> = p
+        .tracks
+        .iter()
+        .filter(|t| {
+            let audible = master.is_some() && !t.mix.mute && (!solo || t.mix.solo);
+            let requested = outputs.iter().any(|(id, _)| *id == t.track_id);
+            (audible || requested) && t.sound_binding.is_none() && !t.notes.is_empty()
+        })
+        .map(|t| &t.track_id)
+        .collect();
+    if !unbound_track_ids.is_empty() {
+        return Err(format!(
+            "instrument_missing|{}",
+            serde_json::json!({ "unbound_track_ids": unbound_track_ids })
+        ));
+    }
     let mut tracks = vec![];
     let mut work = master.map_or(0, |_| frames.saturating_mul(1 + p.master.effects.len()));
     let mut event_count = 0usize;
@@ -546,8 +562,6 @@ pub fn render_wavs_interruptible(
                 synth,
                 events: events.into_iter().peekable(),
             })
-        } else if !t.notes.is_empty() {
-            return err("instrument_missing");
         } else {
             None
         };

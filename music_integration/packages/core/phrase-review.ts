@@ -58,16 +58,68 @@ function controllerSummary(events: ControlChange[], from: number, to: number) {
 
 type Register = { start: number; end: number; low: number; high: number; median: number };
 
-function soundingRegisters(track: TrackSummary, group: Event[], from: number, to: number): Register[] {
-  const changes: { beat: number; pitch: number; delta: number }[] = [];
+export function pitchedNotes(track: TrackSummary) {
   const defaultChannel = track.channel ?? track.sound_binding?.midi_channel;
   const drumTrack = track.is_drums || track.role === 'drums' ||
     track.sound_binding?.preset_id?.toLowerCase().includes('drum');
   const hasDrumChannel = defaultChannel === 9 || track.notes?.some(note => note.channel === 9);
-  if (drumTrack && !hasDrumChannel) return [];
-  for (const { note, role } of group) {
+  return (note: Note) => {
     const channel = note.channel ?? defaultChannel;
-    if (channel === 9 || channel === undefined && (drumTrack || role === 'drums' || role === 'rhythm')) continue;
+    return channel !== 9 && (!drumTrack || (hasDrumChannel && channel !== undefined));
+  };
+}
+
+function harmonicClashes(summary: SessionSummary, events: Event[], scope: Scope) {
+  const from = scope.start_beat ?? 0, to = scope.end_beat ?? Infinity;
+  const pitched = new Map(summary.tracks.filter(track => track.kind === 'midi')
+    .map(track => [track.track_id, pitchedNotes(track)]));
+  const notes = events.flatMap(({ trackId, note }) => {
+    const start = Math.max(from, note.start), end = Math.min(to, note.start + note.length);
+    return end - start >= 0.25 && pitched.get(trackId)?.(note)
+      ? [{ start, end, trackId, pitch: note.pitch }] : [];
+  }).sort((a, b) => a.start - b.start);
+  type Sound = (typeof notes)[number];
+  type Clash = { beat: number; overlap_beats: number; interval_semitones: number;
+    tracks: [string, string]; pitches: [number, number] };
+  const buckets = new Map<number, Set<Sound>>();
+  const top: { key: string; clash: Clash }[] = [];
+  // Limit candidate visits even when many tracks sustain pitches in the same buckets.
+  let remaining = 100_000;
+  sweep: for (const note of notes) {
+    for (const delta of [-13, -11, -1, 1, 11, 13]) {
+      const bucket = buckets.get(note.pitch + delta);
+      if (!bucket) continue;
+      for (const other of bucket) {
+        if (remaining-- === 0) break sweep;
+        if (other.end - note.start < 0.25) {
+          bucket.delete(other);
+          continue;
+        }
+        if (other.trackId === note.trackId) continue;
+        const overlap = Math.min(note.end, other.end) - note.start;
+        if (top.length === 8 && overlap <= top[7]!.clash.overlap_beats) continue;
+        const [a, b] = delta < 0 ? [other, note] : [note, other];
+        const key = JSON.stringify([note.start, overlap, a.trackId, b.trackId, a.pitch, b.pitch]);
+        if (top.some(item => item.key === key)) continue;
+        top.push({ key, clash: { beat: note.start, overlap_beats: overlap,
+          interval_semitones: Math.abs(delta), tracks: [a.trackId, b.trackId], pitches: [a.pitch, b.pitch] } });
+        top.sort((x, y) => y.clash.overlap_beats - x.clash.overlap_beats);
+        if (top.length > 8) top.pop();
+      }
+    }
+    const bucket = buckets.get(note.pitch) ?? new Set<Sound>();
+    bucket.add(note);
+    buckets.set(note.pitch, bucket);
+  }
+  return top.map(({ clash }) => ({ ...clash, beat: round(clash.beat), overlap_beats: round(clash.overlap_beats) }));
+}
+
+function soundingRegisters(track: TrackSummary, group: Event[], from: number, to: number): Register[] {
+  const changes: { beat: number; pitch: number; delta: number }[] = [];
+  const isPitched = pitchedNotes(track);
+  for (const { note, role } of group) {
+    if (!isPitched(note) || note.channel === undefined && track.channel === undefined &&
+      track.sound_binding?.midi_channel === undefined && (role === 'drums' || role === 'rhythm')) continue;
     changes.push({ beat: Math.max(from, note.start), pitch: note.pitch, delta: 1 },
       { beat: Math.min(to, note.start + note.length), pitch: note.pitch, delta: -1 });
   }
@@ -246,7 +298,8 @@ function reviewVoices(summary: SessionSummary, events: Event[], scope: Scope) {
 
 // A bounded observation, not a quality score. Preserve absolute beats for locating the evidence.
 export function reviewPhrases(summary: SessionSummary, events: Event[], scope: Scope) {
-  const identity = { session_id: summary.session_id, revision: summary.revision, evidence_layer: 'heuristic' as const, ...reviewVoices(summary, events, scope) };
+  const identity = { session_id: summary.session_id, revision: summary.revision, evidence_layer: 'heuristic' as const, ...reviewVoices(summary, events, scope),
+    harmonic_clashes: harmonicClashes(summary, events, scope) };
   const timeline = validateTimeline(summary.timeline);
   const bpb = beatsPerBar(timeline);
   if ((timeline.meter_map?.length ?? 0) > 1) return { ...identity, status: 'variable_meter' };

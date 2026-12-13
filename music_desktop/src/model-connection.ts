@@ -1,4 +1,4 @@
-import { availableEfforts, type ModelPick } from "./composer-options";
+import { availableEfforts, defaultEffortForModel, type ModelPick } from "./composer-options";
 import { randomUUID, createHash } from "node:crypto";
 import { mkdir, readFile, writeFile, rename, rm } from "node:fs/promises";
 import path from "node:path";
@@ -335,9 +335,13 @@ export function modelConnection(
       const s = await store();
       const p = byId(s, pick === undefined ? s.activeProviderId : pick.providerId);
       const modelId = pick ? model(pick.modelId) : p.modelId;
-      if (pick && !availableEfforts(p.protocol, modelId).includes(pick.effort)) throw Error("此模型不支持选定的推理档位");
+      const levels = availableEfforts(p.protocol, modelId);
+      const inherited = !pick || pick.useModelDefault === true;
       const options = p.modelOptions?.find(option => option.id === modelId);
-      const effort = !pick || pick.useModelDefault === true ? options?.defaultEffort : pick.effort;
+      if (!inherited && !levels.includes(pick.effort)) throw Error("此模型不支持选定的推理档位");
+      const configured = options?.defaultEffort;
+      const validDefault = configured && levels.includes(configured) ? configured : undefined;
+      const effort = inherited ? defaultEffortForModel(p.protocol, modelId, validDefault) : pick.effort;
       const contextWindow = options?.contextWindow ?? p.contextWindow;
       const maxTokens = options?.maxTokens ?? p.maxTokens;
       return {
@@ -346,7 +350,8 @@ export function modelConnection(
           protocol: p.protocol,
           baseUrl: p.baseUrl,
           modelId,
-          ...(effort && effort !== "auto" ? { effort } : {}),
+          ...(effort !== "auto" ? { effort } : {}),
+          effortDefault: inherited && validDefault === undefined,
           ...(contextWindow === undefined ? {} : { contextWindow }),
           ...(maxTokens === undefined ? {} : { maxTokens }),
           ...(options?.temperature === undefined ? {} : { temperature: options.temperature }),

@@ -3,7 +3,7 @@ import { PresetPicker, PresetMark, presetName, type Preset } from "./preset-pick
 import { Icon } from "./ui-icon";
 import { ModelPopover } from "./model-popover";
 import { ProviderModelEditor } from "./provider-model-editor";
-import type { ModelPick } from "./composer-options";
+import { defaultEffortForModel, type ModelPick } from "./composer-options";
 import {
   ResourceSettings,
   tabLabels,
@@ -92,8 +92,10 @@ export function ModelSettings({
     ? state?.providers.find((p) => p.id === pick.providerId)
     : active;
   const modelId = pick?.modelId ?? provider?.modelId;
-  const effort = pick?.effort ?? "auto";
   const useModelDefault = pick?.useModelDefault ?? !pick;
+  const options = provider?.modelOptions?.find(option => option.id === modelId);
+  const effort = useModelDefault && provider && modelId
+    ? defaultEffortForModel(provider.protocol, modelId, options?.defaultEffort) : pick?.effort ?? "auto";
   const providerWords = providerQuery.trim().toLowerCase().split(/\s+/u).filter(Boolean);
   const listedProviders = state?.providers.filter(p => {
     const fields = [p.name, p.baseUrl, p.modelId, p.notes, labels[p.protocol], ...(p.models ?? []),

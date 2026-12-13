@@ -1,11 +1,19 @@
 import { createHash } from 'node:crypto';
-import { reviewPhrases } from './phrase-review.js';
+import { pitchedNotes, reviewPhrases } from './phrase-review.js';
 import { IntegrationError, Note, SessionSummary, TrackSummary } from './contracts.js';
 import { MelodyDirective, validateMelodyDirective } from './form-engine.js';
 import { parseChordSymbol } from './music-transforms.js';
 import type { SoundboxRoleBalance } from './arrangement-seams.js';
 import { barAt } from './transport.js';
 import { barsToBeats, beatsToSeconds, beatsPerBar, validateTimeline } from './time.js';
+
+// Conservative estimate from the rendered peaks and available fader range.
+export function safeBackingBoostDb(masterPeakDbfs: number, backingPeakDbtp: number, stemHeadroomDb: number[]) {
+  const amplitude = (db: number) => 10 ** (db / 20);
+  const masterRoom = Math.max(0, amplitude(-2) - amplitude(masterPeakDbfs));
+  const mixBoost = 20 * Math.log10(1 + masterRoom / amplitude(backingPeakDbtp));
+  return Math.max(0, Math.floor(Math.min(mixBoost, -2 - backingPeakDbtp, ...stemHeadroomDb) * 100) / 100);
+}
 
 export interface AudioAnalysisOptions {
   silenceThresholdDb?: number;
@@ -1033,7 +1041,8 @@ export interface FormAuditResult extends SymbolicAudit {
   wav_analyzed: boolean;
   thresholds_used: FormAuditThresholds;
   per_section: FormAuditSectionFact[];
-  section_flow: ReturnType<typeof sectionFlow>;
+  section_flow: ReturnType<typeof sectionFlow>["flow"];
+  texture_contrast: ReturnType<typeof sectionFlow>["contrast"];
   midi_after_sections: ReturnType<typeof midiAfterSections>;
   macro_metrics: {
     evidence_layer: 'fact';
@@ -1343,12 +1352,16 @@ function midiAfterSections(tracks: TrackSummary[], sections: FormAuditSectionFac
 
 function sectionFlow(tracks: TrackSummary[], sections: FormAuditSectionFact[]) {
   let previous: Map<string,number> | undefined;
-  return sections.map(s => {
+  const trackIds = tracks.map(t => t.track_id);
+  let alwaysActive = trackIds;
+  let minActive = tracks.length, maxActive = 0, fullCast = 0;
+  const flow = sections.map(s => {
     const {start_beat:start, end_beat:end} = s.texture;
     const duration = end-start;
     const coverage = new Map<string,number>();
     const changes = new Map<number,number>();
     const voices = [];
+    let peakPitch: number | null = null;
     let velocityCount = 0, velocitySum = 0, velocityMin = Infinity, velocityMax = -Infinity;
     for (const t of tracks) {
       const notes = t.notes ?? [];
@@ -1368,6 +1381,12 @@ function sectionFlow(tracks: TrackSummary[], sections: FormAuditSectionFact[]) {
         velocitySum += velocity;
         velocityMin = Math.min(velocityMin, velocity);
         velocityMax = Math.max(velocityMax, velocity);
+      }
+      const isPitched = pitchedNotes(t);
+      for (const note of notes) {
+        if (Math.min(end, note.start + note.length) > Math.max(start, note.start) && isPitched(note)) {
+          peakPitch = Math.max(peakPitch ?? note.pitch, note.pitch);
+        }
       }
       const attacks = new Set(onsets.map(n => n.start)).size;
       voices.push({track_id:t.track_id, occupancy:round(occupancy,3), attacks_per_beat:round(attacks/duration,3),
@@ -1390,12 +1409,30 @@ function sectionFlow(tracks: TrackSummary[], sections: FormAuditSectionFact[]) {
       shared+=Math.min(a,b);
       union+=Math.max(a,b);
     }
+    const active = coverage.size;
+    minActive = Math.min(minActive, active);
+    maxActive = Math.max(maxActive, active);
+    if (tracks.length && active === tracks.length) fullCast++;
+    alwaysActive = alwaysActive.filter(id => coverage.has(id));
+    const silentIds = [];
+    for (const id of trackIds) {
+      if (!coverage.has(id)) silentIds.push(id);
+      if (silentIds.length === 8) break;
+    }
     return { start_bar:s.start_bar,end_bar:s.end_bar, attacks_per_beat:s.texture.attacks_per_beat,
+      active_track_ratio: tracks.length ? round(active / tracks.length, 3) : null,
+      silent_track_count: tracks.length - active, silent_track_ids: silentIds,
       mean_velocity: velocityCount ? round(velocitySum / velocityCount, 3) : null,
       velocity_span: velocityCount ? velocityMax - velocityMin : null,
+      peak_pitch: peakPitch,
       mean_active_tracks:round(sum/duration,3), collective_rest:round(silent/duration,3),
       occupancy_change:union ? round(1-shared/union,3) : null, voices };
   });
+  return { flow, contrast: {
+    min_active_tracks: sections.length ? minActive : 0, max_active_tracks: maxActive,
+    full_cast_sections: fullCast, total_sections: sections.length,
+    always_active_track_ids: sections.length ? alwaysActive.slice(0, 16) : [],
+  } };
 }
 
 export function analyzeFormAudit(
@@ -1808,6 +1845,7 @@ export function analyzeFormAudit(
     });
   }
 
+  const { flow, contrast } = sectionFlow(midiTracks, perSection);
   return {
     evidence_layer: 'fact',
     human_audition_required: true,
@@ -1829,7 +1867,8 @@ export function analyzeFormAudit(
     wav_analyzed: perSection.some((section) => section.wav_metrics !== undefined),
     thresholds_used: thresholds,
     per_section: perSection,
-    section_flow: sectionFlow(midiTracks,perSection),
+    section_flow: flow,
+    texture_contrast: contrast,
     midi_after_sections: midiAfterSections(midiTracks, perSection),
     macro_metrics: {
       evidence_layer: 'fact',

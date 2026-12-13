@@ -178,6 +178,7 @@ pub fn failure(q: &Value, code: &str) -> Value {
             && details.as_ref().is_some_and(|d| d["scope"] == "process"));
     let hint = match code {
         "resource_budget_exceeded" => "reduce_sound_residency_or_release_concurrent_renders",
+        "instrument_missing" => "bind_a_sound_to_each_unbound_track_and_retry",
         "NO_SESSION" => "create_or_open_session_then_retry",
         "SESSION_ALREADY_OPEN" => "close_or_reuse_current_session",
         "ENGINE_BUSY" => "wait_for_the_other_engine_process_and_retry",

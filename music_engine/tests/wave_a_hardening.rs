@@ -246,7 +246,7 @@ fn render_wav_capacity_and_preroll_work_are_checked_before_publication() {
     fs::write(&output, b"prior artifact").unwrap();
     let r = client.call(json!({"op":"export_wav","path":"out.wav","end_samples":536_870_912}));
     assert_eq!(r["error_code"], "wav_capacity_exceeded");
-    let r = client.call(json!({"op":"export_wav","path":"out.wav","start_samples":199_999_000,"end_samples":200_000_000}));
+    let r = client.call(json!({"op":"export_wav","path":"out.wav","start_samples":599_999_000,"end_samples":600_000_000}));
     assert_eq!(r["error_code"], "render_budget_exceeded");
     assert_eq!(fs::read(output).unwrap(), b"prior artifact");
 }

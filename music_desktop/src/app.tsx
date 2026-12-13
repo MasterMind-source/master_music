@@ -1,6 +1,6 @@
 import { Icon } from "./ui-icon";
 import { ConversationSearch } from "./conversation-search";
-import type { ModelPick, Skill, TurnPreferences } from "./composer-options";
+import { blueprintFields, blueprintPlaceholders, compileBlueprintPrompt, type BlueprintDraft, type CreationMode, type ModelPick, type Skill, type TurnPreferences } from "./composer-options";
 import type { SettingsTab } from "./resource-settings";
 import { ambiguousTracks, gainTarget, isSelectedGainTarget } from "./chat-verification";
 import { ModelSettings } from "./model-settings";
@@ -34,6 +34,10 @@ type Task = {
   modelPick?: ModelPick;
   placeholder?: boolean;
   chatMode?: "edit"|"ask";
+  creationMode?: CreationMode | "blueprint";
+  creationModes?: Record<number, CreationMode>;
+  blueprint?: BlueprintDraft;
+  blueprintOpen?: boolean;
   archived?: boolean;
   pinned?: boolean;
   paused?: Record<number, true>;
@@ -290,6 +294,8 @@ function App() {
         startedAt: number;
         text: string;
         cancellable: boolean;
+        creationMode: CreationMode;
+        readOnly: boolean;
         turnId: string;
         failure?: ChatFailure;
       }
@@ -575,7 +581,17 @@ function App() {
   const activeEditorScope = arranging && editorScope?.id === task.id ? editorScope : undefined;
   const editorRange = activeEditorScope?.selection.bar_range;
   const needsEditorTrack = task.chatMode !== "ask" && !activeEditorScope && isSelectedGainTarget(gainTarget(draft)?.[1]);
-  function send(prompt = draft, priority = false, selection: EditorSelection | null = activeEditorScope?.selection ?? null, readOnly = task.chatMode==="ask") {
+  const creationMode = task.creationMode ?? "direct";
+  const turnMode = creationMode === "guided" ? "guided" : "direct";
+  const composerPrompt = creationMode === "blueprint"
+    ? compileBlueprintPrompt(task.blueprint ?? {}, draft) : draft;
+  function submitComposer() {
+    if (send(composerPrompt) && creationMode === "blueprint" && !composerPrompt.trimStart().startsWith("/"))
+      patch({ blueprintOpen: false, blueprint: {} });
+  }
+  function send(prompt: string, priority = false, selection: EditorSelection | null = activeEditorScope?.selection ?? null,
+    originalReadOnly = false, mode: CreationMode = turnMode) {
+    const readOnly = originalReadOnly || task.chatMode === "ask";
     const message = prompt.trim();
     if (!message || locked || task.archived) return;
     if (!readOnly && !selection && isSelectedGainTarget(gainTarget(message)?.[1])) {
@@ -596,7 +612,7 @@ function App() {
     guide("");
     setPopup(false);
     setHistoryPreview(undefined);
-    const item = { key: crypto.randomUUID(), text: message, style: replyStyle, preferences:{ptc, model:effectiveModel.current, skills:skills.filter(s=>s.enabled).map(({name,body})=>({name,body}))}, readOnly, selection: selection ?? undefined };
+    const item = { key: crypto.randomUUID(), text: message, style: replyStyle, preferences:{creationMode: mode, ptc, model:effectiveModel.current, skills:skills.filter(s=>s.enabled).map(({name,body})=>({name,body}))}, readOnly, selection: selection ?? undefined };
 
     if (turns.current.has(task.id) || detachedTurn || task.queue?.length) {
       updateQueue(task.id, items => priority ? [item, ...items] : [...items, item]);
@@ -605,6 +621,7 @@ function App() {
       scrollToBottom();
       void runTurn(task, item, true);
     }
+    return true;
   }
   useEffect(() => {
     for (const thread of tasks) {
@@ -629,7 +646,14 @@ function App() {
     void window.desktop.cancelChat(id, turnId).catch((error) => guide(String(error)));
   }
   function steerable(item: QueuedMessage) {
-    return !item.confirmSend && !item.readOnly && !item.text.startsWith("/") && controllableTurnId(task.id);
+    const running = turns.current.get(task.id);
+    const turnId = controllableTurnId(task.id);
+    if (!turnId || task.chatMode === "ask" || item.confirmSend || item.readOnly || item.text.startsWith("/")) return;
+    const savedIndex = running?.index ?? Object.keys(task.turnIds ?? {}).map(Number)
+      .find(index => task.turnIds?.[index] === turnId);
+    if (savedIndex === undefined || (running?.readOnly ?? task.readOnlyTurns?.[savedIndex])) return;
+    const mode = running?.creationMode ?? task.creationModes?.[savedIndex] ?? "direct";
+    if (mode === (item.preferences?.creationMode ?? "direct")) return turnId;
   }
   function activateQueued(item: QueuedMessage) {
     const id = task.id;
@@ -640,7 +664,7 @@ function App() {
     }
     updateQueue(id, items => items.map(q => q.key === item.key ? { ...q, confirmSend: true, steering: true } : q));
     const selection = item.selection ? "\n发送本次纠正时的选区：" + JSON.stringify(item.selection) : "";
-    void window.desktop.steerChat(id, turnId, item.text + selection)
+    void window.desktop.steerChat(id, turnId, item.text + selection, item.preferences?.creationMode)
       .then(() => removeQueued(id, item.key))
       .catch(error => {
         updateQueue(id, items => items.map(q => q.key === item.key ? { ...q, steering: false, confirmSend: true } : q));
@@ -673,7 +697,7 @@ function App() {
       "请基于当前工程状态继续上一项工作。先核对已完成的改动，再处理剩余部分。" +
         (request ? "\n原请求：" + request.slice(0, 600) : "") +
         (excerpt ? "\n此前回复节选：" + excerpt : ""),
-      true, originalSelection(index), task.readOnlyTurns?.[index],
+      true, originalSelection(index), task.readOnlyTurns?.[index], task.creationModes?.[index] ?? "direct",
     );
   }
   function removeQueued(id: string, key: string) {
@@ -716,6 +740,8 @@ function App() {
     const startedAt = Date.now();
     const running = {
       index,
+      creationMode: item.preferences?.creationMode ?? "direct",
+      readOnly: item.readOnly === true || thread.chatMode === "ask",
       startedAt,
       turnId: item.key,
       failure: undefined as ChatFailure | undefined,
@@ -740,7 +766,8 @@ function App() {
       queue: t.queue?.filter(q => q.key !== item.key),
       selections: item.selection ? { ...t.selections, [index]: item.selection } : t.selections,
       sentAt: { ...t.sentAt, [index]: startedAt },
-      readOnlyTurns: item.readOnly ? { ...t.readOnlyTurns, [index]: true as const } : t.readOnlyTurns,
+      creationModes: { ...t.creationModes, [index]: running.creationMode },
+      readOnlyTurns: running.readOnly ? { ...t.readOnlyTurns, [index]: true as const } : t.readOnlyTurns,
       turnIds: running.cancellable ? { ...t.turnIds, [index]: running.turnId } : t.turnIds,
       draft: clearDraft ? "" : t.draft,
     } : t);
@@ -753,10 +780,10 @@ function App() {
     setTasks(append);
     try {
       if (message.startsWith("/")) {
-        save(message === "/compact" ? await window.desktop.compactChat(id,item.preferences?.model) : await window.desktop.command(id, message));
+        save(message === "/compact" ? await window.desktop.compactChat(id,item.preferences?.model) : await window.desktop.command(id, message, running.readOnly));
       } else {
         const beforeState = window.desktop.syncState(id).catch(() => undefined);
-        const reply = await window.desktop.chat(id, message, style, running.turnId, item.selection, item.readOnly, item.preferences);
+        const reply = await window.desktop.chat(id, message, style, running.turnId, item.selection, running.readOnly, item.preferences);
         if (typeof reply !== "string") {
           if ("failure" in reply) {
             holdQueue(id);
@@ -851,7 +878,7 @@ function App() {
     ["/help", "列出可用命令"],
   ].filter(([command]) => command.startsWith(draft));
   const activeCommand = commands[commandIndex]?.[0] ?? commands[0]?.[0];
-  const menu = popup && draft.startsWith("/") && commands.length > 0;
+  const menu = popup && composerPrompt.startsWith("/") && commands.length > 0;
   useEffect(() => {
     if (menu) activeOption.current?.scrollIntoView({ block: "nearest" });
   }, [menu, activeCommand]);
@@ -1613,7 +1640,7 @@ function App() {
                             <button disabled={locked || task.archived || !!pending} onClick={() => {
                               if (task.failures?.[i]?.code === "history_save_pending") void retrySave(i);
                               else if (task.failures?.[i]?.resume) continueTurn(i);
-                              else send(m, true, originalSelection(i), task.readOnlyTurns?.[i]);
+                              else send(m, true, originalSelection(i), task.readOnlyTurns?.[i], task.creationModes?.[i] ?? "direct");
                             }}>
                               {task.failures[i].code === "history_save_pending" ? "补存记录" : task.failures[i].resume ? "继续对话" : "重试"}
                             </button>
@@ -1656,9 +1683,9 @@ function App() {
                         {!task.failures?.[i] && !task.interrupted?.[i] && !task.paused?.[i] && (
                           <>
                             {!m.startsWith("/") && <button title="重新生成说明" aria-label="重新生成说明" disabled={locked || task.archived} onClick={() => send(
-                              "根据已完成的操作记录重新说明，不要修改工程。原请求：" + m.slice(0, 4000) + "\n当时的回复：" + (task.replies?.[i] ?? "").slice(0, 4000), false, originalSelection(i), true,
+                              "根据已完成的操作记录重新说明，不要修改工程。原请求：" + m.slice(0, 4000) + "\n当时的回复：" + (task.replies?.[i] ?? "").slice(0, 4000), false, originalSelection(i), true, task.creationModes?.[i] ?? "direct",
                             )}><Icon name="reset" size={15}/></button>}
-                            <details className="thread-menu replay-menu"><summary aria-label="更多回复操作" title="更多回复操作"><Icon name="more" size={16}/></summary><div><button disabled={locked || task.archived} onClick={e => {e.currentTarget.closest("details")!.open=false;send(m, false, originalSelection(i), task.readOnlyTurns?.[i])}}>再次执行原请求</button></div></details>
+                            <details className="thread-menu replay-menu"><summary aria-label="更多回复操作" title="更多回复操作"><Icon name="more" size={16}/></summary><div><button disabled={locked || task.archived} onClick={e => {e.currentTarget.closest("details")!.open=false;send(m, false, originalSelection(i), task.readOnlyTurns?.[i], task.creationModes?.[i] ?? "direct")}}>再次执行原请求</button></div></details>
                           </>
                         )}
                       </div>}
@@ -1699,7 +1726,7 @@ function App() {
           <form
             onSubmit={(e) => {
               e.preventDefault();
-              send();
+              submitComposer();
             }}
           >
             {!!task.queue?.length && (
@@ -1799,10 +1826,50 @@ function App() {
               </span> : <span role="status">先在编曲台选中要调整的音轨。</span>}
               {needsEditorTrack && workspaceView === "chat" && <button type="button" onClick={openStudio}>选音轨</button>}
             </div>}
+            {creationMode === "blueprint" && (() => {
+              const filledCount = (Object.keys(blueprintFields) as (keyof BlueprintDraft)[])
+                .filter(field => !!task.blueprint?.[field]?.trim()).length;
+              return (
+                <section className="blueprint-panel" aria-label="专业蓝图">
+                  <div className="blueprint-header">
+                    <button type="button" className="blueprint-toggle" aria-expanded={task.blueprintOpen === true} onClick={() => patch({ blueprintOpen: !task.blueprintOpen })}>
+                      <Icon name="layers" size={14} />
+                      <span>{task.blueprintOpen ? "收起蓝图" : "展开蓝图"}</span>
+                      <small>{filledCount ? `已填 ${filledCount} 项` : "全部可选，留空由模型自主决定"}</small>
+                      <Icon name={task.blueprintOpen ? "up" : "down"} size={12} />
+                    </button>
+                    {filledCount > 0 && (
+                      <button type="button" className="blueprint-clear" onClick={() => patch({ blueprint: {} })}>清空</button>
+                    )}
+                  </div>
+                  {task.blueprintOpen && <fieldset className="blueprint-fields">
+                    <legend className="sr-only">创作蓝图（全部可选）</legend>
+                    {(Object.keys(blueprintFields) as (keyof BlueprintDraft)[]).map(field => (
+                      <label key={field} className={field === "structure" || field === "constraints" ? "blueprint-wide" : undefined}>
+                        <span>{blueprintFields[field]}</span>
+                        <input value={task.blueprint?.[field] ?? ""}
+                          placeholder={blueprintPlaceholders[field]}
+                          list={field === "meter" || field === "key" ? `blueprint-${field}` : undefined}
+                          onChange={e => patch({ blueprint: { ...task.blueprint, [field]: e.target.value } })}
+                          onKeyDown={e => { if (e.key === "Enter" && !e.nativeEvent.isComposing) e.preventDefault(); }} />
+                      </label>
+                    ))}
+                    <datalist id="blueprint-meter">{["4/4", "3/4", "6/8", "5/4", "7/8", "变拍"].map(value => <option key={value} value={value} />)}</datalist>
+                    <datalist id="blueprint-key">{["C 大调", "F 大调", "A 小调", "D 多利亚", "G 混合利底亚", "D 羽调式"].map(value => <option key={value} value={value} />)}</datalist>
+                  </fieldset>}
+                </section>
+              );
+            })()}
             <textarea
               ref={composer}
               aria-label="创作想法"
-              placeholder="描述你想创作的音乐，输入 / 查看命令…"
+              placeholder={
+                creationMode === "guided"
+                  ? "描述灵感或想表达的画面，助手会先追问关键音乐细节并解释不同选择的听感效果…"
+                  : creationMode === "blueprint"
+                    ? "可补充自由创作说明，或直接填写上方专业蓝图后按 Enter 发送…"
+                    : "描述你想创作的音乐，输入 / 查看命令…"
+              }
               value={draft}
               onChange={(e) => {
                 patch({ draft: e.target.value });
@@ -1873,7 +1940,7 @@ function App() {
                 }
                 if (e.key === "Enter" && !e.shiftKey) {
                   e.preventDefault();
-                  void send();
+                  submitComposer();
                 }
               }}
             />
@@ -1928,14 +1995,27 @@ function App() {
                   <option value="ask">仅提供建议</option>
                 </select>
               </label>
+              <label className="assistant-mode creation-mode-pill" data-creation-mode={creationMode}>
+                <Icon name={creationMode === "blueprint" ? "layers" : "compose"} size={14}/>
+                <span aria-hidden="true">{creationMode === "guided" ? "引导追问" : creationMode === "blueprint" ? "专业蓝图" : "自由直写"}</span>
+                <Icon name="down" size={11}/>
+                <select className="creation-mode" aria-label="创作模式" value={creationMode} onChange={e => {
+                  const value = e.target.value as Task["creationMode"];
+                  patch({ creationMode: value, blueprintOpen: value === "blueprint" });
+                }}>
+                  <option value="direct">自由直写</option>
+                  <option value="guided">引导追问</option>
+                  <option value="blueprint">专业蓝图</option>
+                </select>
+              </label>
               {modelControls}
               {canStop && (
                 <button className="stop-turn" type="button" title="停止当前回复 (Esc)" aria-label="停止当前回复" onClick={() => pause(task.id)}>
                   <svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><rect x="1" y="1" width="10" height="10" rx="2" fill="currentColor"/></svg>
                 </button>
               )}
-              {(!canStop || !!draft.trim()) && <button className="submit-turn"
-                disabled={!draft.trim()}
+              {(!canStop || !!composerPrompt.trim()) && <button className="submit-turn"
+                disabled={!composerPrompt.trim()}
                 aria-label="发送"
                 title={willQueue ? "加入待发送队列" : "发送"}
               >
@@ -1945,7 +2025,7 @@ function App() {
             <div className="composer-hint" aria-label="输入快捷键">
               {menu ? <><kbd>↑ ↓</kbd> 选择 <kbd>Esc</kbd> 关闭命令</>
                 : historyPreview?.taskId === task.id ? <><kbd>Esc</kbd> 恢复草稿</>
-                  : draft.trim() ? <><kbd>Enter</kbd> {needsEditorTrack ? "选音轨" : willQueue ? "排队" : "发送"}<span><kbd>Shift+Enter</kbd> 换行</span></>
+                  : composerPrompt.trim() ? <><kbd>Enter</kbd> {needsEditorTrack ? "选音轨" : willQueue ? "排队" : "发送"}<span><kbd>Shift+Enter</kbd> 换行</span></>
                     : canStop ? <><kbd>Esc</kbd> 停止当前回复</> : <><kbd>/</kbd> 查找命令</>}
             </div>
           </form>

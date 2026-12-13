@@ -1,6 +1,6 @@
 import type { ProviderInput, ProviderState } from "./model-connection";
 import type { ChatFailure, EditorSelection, ChatProgress, ChatToolEvent, LockScopeInput, MusicInvariantsView, SyncState, VelocityEditResult } from "./sync-types";
-import type { TurnPreferences } from "./composer-options";
+import type { CreationMode, TurnPreferences } from "./composer-options";
 import type { ReplyStyleId } from "./reply-styles";
 export type { ChatToolEvent, SyncState } from "./sync-types";
 
@@ -201,14 +201,14 @@ export interface Desktop {
   presets: (
     id: string,
   ) => Promise<{ id: string; label: string; category: string; source?:string; soundId?:string }[]>;
-  command: (id: string, text: string) => Promise<string>;
+  command: (id: string, text: string, readOnly?: boolean) => Promise<string>;
   chat: (id: string, text: string, style?: ReplyStyleId, turnId?: string, selection?: EditorSelection, readOnly?: boolean, preferences?: TurnPreferences) => Promise<ChatReply | { failure: ChatFailure; text?: string }>;
   compactChat(id: string,pick?:TurnPreferences["model"]): Promise<string>;
   retryChatSave(id: string, turnId: string): Promise<import("./sync-types").TurnOutcome>;
   resetChat(id: string): Promise<void>;
   forkThread(sourceTaskId: string): Promise<{ id: string }>;
   deleteThread: (id: string) => Promise<void>;
-  steerChat: (id: string, turnId: string, text: string) => Promise<void>;
+  steerChat: (id: string, turnId: string, text: string, creationMode?: CreationMode) => Promise<void>;
   cancelChat: (id: string, turnId?: string) => Promise<void>;
   onChatProgress: (f: (id: string, turnId: string, event: ChatProgress) => void) => () => void;
   onChatThinking: (f: (id: string, text: string, turnId: string) => void) => () => void;
