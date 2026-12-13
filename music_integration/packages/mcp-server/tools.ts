@@ -4237,7 +4237,7 @@ export class MusicService {
         }
         const op = input.format === 'midi' ? 'export_midi' : input.format === 'stem' ? 'export_stem' : 'export_wav';
         if (op === 'export_stem' && input.track_id) body.track_id = input.track_id;
-        const r = await this.adapter.call(op, body);
+        const r = await this.adapter.call(op, body, undefined, undefined, op === 'export_midi' ? undefined : 120_000);
         if (op === 'export_midi') {
           const raw = await fs.readFile(full);
           const result = this.sandbox.sanitize({

@@ -55,7 +55,11 @@ writeFileSync(
 );
 app.setPath("userData", process.env.DESKTOP_TEST_PROFILE);
 app.once("browser-window-created", (_event, win) => {
-  win.setContentSize(1360, 820);
+  const resizeWindow = (width, height) => {
+    win.setPosition(0, 0);
+    win.setContentSize(width, height);
+  };
+  resizeWindow(1360, 820);
   win.webContents.once("did-finish-load", async () => {
     try {
       const js = (code) => win.webContents.executeJavaScript(code).catch(error => { throw Error(code + '\n' + error.message); });
@@ -172,13 +176,13 @@ app.once("browser-window-created", (_event, win) => {
       await wait("getComputedStyle(document.querySelector('.work')).display === 'none' && !!document.querySelector('.studio .arranger')");
       await click("返回并排");
       await wait("document.querySelector('main').dataset.workspaceView === 'split'");
-      win.setContentSize(850, 690);
+      resizeWindow(850, 690);
       await wait("innerWidth === 850 && document.querySelector('main').dataset.workspaceView === 'studio'");
       await click("对话");
       await wait("getComputedStyle(document.querySelector('.studio')).display === 'none' && document.activeElement === document.querySelector('.work textarea')");
       await click("编曲台");
       await wait("document.querySelector('main').dataset.workspaceView === 'studio'");
-      win.setContentSize(1360, 820);
+      resizeWindow(1360, 820);
       await wait(`innerWidth === ${wideWidth} && document.querySelector('main').dataset.workspaceView === 'split'`);
       await js("document.querySelector('[title=编曲时间线]').click()");await wait("!document.querySelector('.studio')");
       await js("window.dispatchEvent(new KeyboardEvent('keydown',{key:'E',ctrlKey:true,shiftKey:true,bubbles:true,cancelable:true}))");
@@ -534,10 +538,10 @@ app.once("browser-window-created", (_event, win) => {
         await setRaw("{");await click("应用配置");await wait("!!document.querySelector('.config-json [role=alert]')");
         await setRaw(JSON.stringify({...config,notes:"本地编曲模型"}));await click("应用配置");await wait("document.querySelector('[placeholder*=工作账号]').value==='本地编曲模型'");
         await js("document.querySelector('.provider-advanced summary').click()");
-        win.setContentSize(700,520);
+        resizeWindow(700,520);
         await wait("innerWidth===700");
         assert.ok(await js("(()=>{const r=document.querySelector('.provider-footer .settings-primary').getBoundingClientRect();const pane=document.querySelector('.provider-body');return r.right<=innerWidth&&r.bottom<=innerHeight&&pane.scrollHeight>pane.clientHeight&&document.documentElement.scrollWidth<=innerWidth})()"));
-        win.setContentSize(1360,820);
+        resizeWindow(1360,820);
         await wait(`innerWidth===${wideWidth}`);
         assert.deepEqual(await settingsBounds(), dialogSize);
         await screenshot("desktop-provider-form.png");
@@ -615,13 +619,13 @@ app.once("browser-window-created", (_event, win) => {
         const thumb = await js("(()=>{const e=document.querySelector('.effort-scale input');return 12 + (e.clientWidth-24)*Number(e.value)/Number(e.max)})()");
         await gesture(".effort-scale input",thumb,12,0,0);
         await screenshot("desktop-reasoning.png");
-        win.setContentSize(700,520);await wait("innerWidth===700");await wait(docked);await wait(anchored);
+        resizeWindow(700,520);await wait("innerWidth===700");await wait(docked);await wait(anchored);
         await js("document.querySelector('.choose-model').click()");
         await wait("document.activeElement===document.querySelector('.model-filter input')");
         assert.ok(await js("(()=>{const e=document.querySelector('.model-manage').getBoundingClientRect();return e.bottom<=innerHeight && e.left>=0 && e.top>=0})()"));
         keyPress("Escape");await wait("!!document.querySelector('.model-panel:popover-open .effort-scale')");
         keyPress("Escape");await wait("!document.querySelector('.model-panel:popover-open') && document.activeElement===document.querySelector('.model-trigger')");
-        win.setContentSize(1360,820);await wait(`innerWidth===${wideWidth}`);
+        resizeWindow(1360,820);await wait(`innerWidth===${wideWidth}`);
         await js("document.querySelector('[title=编曲时间线]').click()");await wait("!!document.querySelector('.studio')");
         await draft("检查当前工程");
         await js("document.querySelector('[aria-label=发送]').click()");
