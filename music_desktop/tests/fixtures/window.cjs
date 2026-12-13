@@ -1338,6 +1338,7 @@ app.once("browser-window-created", (_event, win) => {
         zoom.dispatchEvent(new Event('input',{bubbles:true}));
       })()`);
       await wait("document.querySelector('[aria-label=卷帘水平缩放]').value==='80'");
+      await js("document.querySelector('.roll-scroll').scrollIntoView({block:'center',inline:'nearest'})");
       const offset = await js(
         "document.querySelector('.roll-scroll').scrollTop",
       );
@@ -1360,6 +1361,7 @@ app.once("browser-window-created", (_event, win) => {
       await check("[0].notes[0].velocity!==80");
       await click("撤销");
       await check("[0].notes[0].velocity===80");
+      await js("document.querySelector('.roll-scroll').scrollIntoView({block:'center',inline:'nearest'})");
       await gesture("[aria-label=音符网格]", 92, offset + 88, 60, 0);
       await check("[0].notes.length===2");
       await gesture("[aria-label=音符网格]", 168, offset + 120, 72, 0);

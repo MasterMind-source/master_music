@@ -169,7 +169,10 @@ export async function openTask(
           : process.platform === "darwin"
             ? ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"].find(dir =>
                 ["ffmpeg", "ffprobe"].every(tool => existsSync(join(dir, tool)))) ?? join(resources, "decoders")
-            : join(resources, "decoders"),
+            : process.platform === "win32"
+              ? (process.env.PATH ?? "").split(";").map(dir => dir.trim().replace(/^"|"$/g, "")).filter(Boolean).find(dir =>
+                  ["ffmpeg.exe", "ffprobe.exe"].every(tool => existsSync(join(dir, tool)))) ?? join(resources, "decoders")
+              : join(resources, "decoders"),
       HME_DESKTOP_PREVIEW_CANCEL: cancelFile,
       ELECTRON_RUN_AS_NODE: "1",
       WORKSPACE: root,
