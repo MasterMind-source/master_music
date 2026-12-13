@@ -1,8 +1,8 @@
 pub(crate) mod auth;
+mod mapping;
 pub mod pack;
 pub(crate) mod pool;
 mod sample;
-mod mapping;
 pub(crate) mod sampler;
 pub mod sf2;
 mod sfz;
@@ -234,8 +234,8 @@ impl Catalog {
             let valid = native.is_some();
             if r["builtin"] == true {
                 let mut presets: Vec<Value> =
-                    serde_json::from_str::<Vec<Value>>(include_str!("builtin.json")).unwrap()
-                        [0]["presets"]
+                    serde_json::from_str::<Vec<Value>>(include_str!("builtin.json")).unwrap()[0]
+                        ["presets"]
                         .as_array()
                         .unwrap()
                         .clone();
