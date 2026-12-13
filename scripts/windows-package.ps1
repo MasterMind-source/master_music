@@ -1,9 +1,12 @@
+function Test-MasterMusicInstallerCompiler([string]$Compiler) {
+    return (Test-Path -LiteralPath $Compiler -PathType Leaf) -and
+        (Test-Path -LiteralPath (Join-Path (Split-Path -Parent $Compiler) 'Languages\ChineseSimplified.isl') -PathType Leaf)
+}
+
 function Find-MasterMusicInstallerCompiler {
     if ($env:MUSIC_INNO_ISCC) {
         return (Get-Item -LiteralPath $env:MUSIC_INNO_ISCC).FullName
     }
-    $onPath = Get-Command ISCC.exe -ErrorAction SilentlyContinue
-    if ($onPath) { return $onPath.Source }
     foreach ($directory in @(
         (Join-Path $env:LOCALAPPDATA 'MasterMusic\toolchains\Inno Setup 7')
         (Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 7')
@@ -11,8 +14,10 @@ function Find-MasterMusicInstallerCompiler {
         (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 7')
     )) {
         $compiler = Join-Path $directory 'ISCC.exe'
-        if (Test-Path -LiteralPath $compiler -PathType Leaf) { return $compiler }
+        if (Test-MasterMusicInstallerCompiler $compiler) { return $compiler }
     }
+    $onPath = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+    if ($onPath -and (Test-MasterMusicInstallerCompiler $onPath.Source)) { return $onPath.Source }
 }
 
 function Get-MasterMusicWindowsPackage([string]$Root) {
