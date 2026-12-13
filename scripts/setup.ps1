@@ -43,7 +43,7 @@ function Update-SessionPath {
         ([Environment]::GetEnvironmentVariable('Path', 'Machine'))
         ([Environment]::GetEnvironmentVariable('Path', 'User'))
     )
-    $env:Path = ($paths + ($env:Path -split ';') | Where-Object { $_ } | Select-Object -Unique) -join ';'
+    $env:Path = (($env:Path -split ';') + $paths | Where-Object { $_ } | Select-Object -Unique) -join ';'
 }
 
 function Test-Node {
