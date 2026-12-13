@@ -155,10 +155,17 @@ app.once("browser-window-created", (_event, win) => {
         false,
       );
       assert.ok(await js("document.querySelector('.thread-search-toggle svg') && !document.querySelector('.empty button')"));
+      const wideWidth = await js("innerWidth");
       const splitter = "document.querySelector('[role=separator][aria-label=调整编曲台宽度]')";
       const initialWidth = await js(`Number(${splitter}.getAttribute('aria-valuenow'))`);
-      await js(`${splitter}.focus(); ${splitter}.dispatchEvent(new KeyboardEvent('keydown', { key:'ArrowLeft', bubbles:true, cancelable:true }))`);
-      await wait(`Number(${splitter}.getAttribute('aria-valuenow')) === ${initialWidth + 32}`);
+      const minWidth = await js(`Number(${splitter}.getAttribute('aria-valuemin'))`);
+      const maxWidth = await js(`Number(${splitter}.getAttribute('aria-valuemax'))`);
+      const stepKey = initialWidth < maxWidth ? "ArrowLeft" : "ArrowRight";
+      const steppedWidth = stepKey === "ArrowLeft"
+        ? Math.min(maxWidth, initialWidth + 32)
+        : Math.max(minWidth, initialWidth - 32);
+      await js(`${splitter}.focus(); ${splitter}.dispatchEvent(new KeyboardEvent('keydown', { key:${JSON.stringify(stepKey)}, bubbles:true, cancelable:true }))`);
+      await wait(`Number(${splitter}.getAttribute('aria-valuenow')) === ${steppedWidth}`);
       await js(`${splitter}.dispatchEvent(new MouseEvent('dblclick', { bubbles:true }))`);
       await wait(`Number(${splitter}.getAttribute('aria-valuenow')) === ${initialWidth}`);
       await click("专注编曲");
@@ -172,7 +179,7 @@ app.once("browser-window-created", (_event, win) => {
       await click("编曲台");
       await wait("document.querySelector('main').dataset.workspaceView === 'studio'");
       win.setContentSize(1360, 820);
-      await wait("innerWidth === 1360 && document.querySelector('main').dataset.workspaceView === 'split'");
+      await wait(`innerWidth === ${wideWidth} && document.querySelector('main').dataset.workspaceView === 'split'`);
       await js("document.querySelector('[title=编曲时间线]').click()");await wait("!document.querySelector('.studio')");
       await js("window.dispatchEvent(new KeyboardEvent('keydown',{key:'E',ctrlKey:true,shiftKey:true,bubbles:true,cancelable:true}))");
       await wait("document.querySelector('main').dataset.workspaceView === 'split'");
@@ -531,7 +538,7 @@ app.once("browser-window-created", (_event, win) => {
         await wait("innerWidth===700");
         assert.ok(await js("(()=>{const r=document.querySelector('.provider-footer .settings-primary').getBoundingClientRect();const pane=document.querySelector('.provider-body');return r.right<=innerWidth&&r.bottom<=innerHeight&&pane.scrollHeight>pane.clientHeight&&document.documentElement.scrollWidth<=innerWidth})()"));
         win.setContentSize(1360,820);
-        await wait("innerWidth===1360");
+        await wait(`innerWidth===${wideWidth}`);
         assert.deepEqual(await settingsBounds(), dialogSize);
         await screenshot("desktop-provider-form.png");
         await click("添加供应商");
@@ -614,7 +621,7 @@ app.once("browser-window-created", (_event, win) => {
         assert.ok(await js("(()=>{const e=document.querySelector('.model-manage').getBoundingClientRect();return e.bottom<=innerHeight && e.left>=0 && e.top>=0})()"));
         keyPress("Escape");await wait("!!document.querySelector('.model-panel:popover-open .effort-scale')");
         keyPress("Escape");await wait("!document.querySelector('.model-panel:popover-open') && document.activeElement===document.querySelector('.model-trigger')");
-        win.setContentSize(1360,820);await wait("innerWidth===1360");
+        win.setContentSize(1360,820);await wait(`innerWidth===${wideWidth}`);
         await js("document.querySelector('[title=编曲时间线]').click()");await wait("!!document.querySelector('.studio')");
         await draft("检查当前工程");
         await js("document.querySelector('[aria-label=发送]').click()");
