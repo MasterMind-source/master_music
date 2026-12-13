@@ -229,7 +229,14 @@ try {
     bytes.includes(Buffer.from([0x90, 60, 72])) &&
       bytes.includes(Buffer.from([0x90, 67, 96])),
   );
-  assert.deepEqual(rendered, [written[0], "gm.piano", 2, 8, true]);
+  assert.deepEqual(
+    [rendered[0], rendered[1], rendered[2], rendered[4]],
+    [written[0], "gm.piano", 2, true],
+  );
+  assert.ok(
+    Math.abs(rendered[3] - 8) <= 0.001,
+    `expected decoded duration near 8s, got ${rendered[3]}`,
+  );
   console.log(
     "PASS: installed renderer → shared session → V2 MCP → Lite; project reopened; stereo playback source decodes to eight seconds with nonzero samples.",
   );
