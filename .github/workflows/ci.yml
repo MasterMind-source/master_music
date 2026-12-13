@@ -98,20 +98,25 @@ jobs:
         with:
           name: licensed-gm
           path: ${{ runner.temp }}/desktop-gm
-      - name: Ensure FFmpeg is available for desktop tests
-        shell: bash
-        run: |
-          if [[ "${{ runner.os }}" == "macOS" ]]; then
-            command -v ffmpeg >/dev/null 2>&1 || brew install ffmpeg
-          elif [[ "${{ runner.os }}" == "Windows" ]]; then
-            command -v ffmpeg >/dev/null 2>&1 || choco install -y ffmpeg
-          fi
-      - name: Prepare and test the native desktop
+      - name: Prepare macOS desktop
+        if: runner.os == 'macOS'
         shell: bash
         env:
           HME_FLUIDR3_GM_SF2: ${{ runner.temp }}/desktop-gm/FluidR3_GM.sf2
         run: |
+          command -v ffmpeg >/dev/null 2>&1 || brew install ffmpeg
           npm run setup -- --desktop-only --no-download
+      - name: Prepare Windows desktop with bundled FFmpeg
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          HME_FLUIDR3_GM_SF2: ${{ runner.temp }}/desktop-gm/FluidR3_GM.sf2
+        run: ./scripts/setup.ps1 -NoDownload
+      - name: Test the native desktop
+        shell: bash
+        env:
+          HME_FLUIDR3_GM_SF2: ${{ runner.temp }}/desktop-gm/FluidR3_GM.sf2
+        run: |
           npm --prefix music_desktop run typecheck
           npm --prefix music_desktop test
       - name: Build the macOS ZIP
