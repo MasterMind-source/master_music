@@ -44,7 +44,7 @@ async function measureRenderedWav(
           `amix=inputs=${files.length}:normalize=0,loudnorm=print_format=json[out]`, '-map', '[out]']),
       '-f', 'null', '-',
     ], registry, signal ? AbortSignal.any([signal, shutdown]) : shutdown,
-    performance.now() + 3500, 8192, path.dirname(files[0]!), 'stderr'));
+    performance.now() + 15000, 32768, path.dirname(files[0]!), 'stderr'));
     return readLoudness(log, range);
   } catch (error) {
     return { status: 'unavailable', integrated_lufs: null, true_peak_dbtp: null,
