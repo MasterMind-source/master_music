@@ -340,9 +340,12 @@ app.once("browser-window-created", (_event, win) => {
       await draft("保留草稿");
       await wait("document.querySelector('.composer-hint')?.textContent.includes('Enter 发送')");
       await js("document.querySelector('.work textarea').focus()");
-      const selectAllMod = process.platform === "darwin" ? "meta" : "control";
-      win.webContents.sendInputEvent({type:"keyDown",keyCode:"A",modifiers:[selectAllMod]});
-      win.webContents.sendInputEvent({type:"keyUp",keyCode:"A",modifiers:[selectAllMod]});
+      if (process.platform === "darwin") {
+        win.webContents.selectAll();
+      } else {
+        win.webContents.sendInputEvent({type:"keyDown",keyCode:"A",modifiers:["control"]});
+        win.webContents.sendInputEvent({type:"keyUp",keyCode:"A",modifiers:["control"]});
+      }
       await wait("(()=>{const t=document.querySelector('.work textarea');return t.value.slice(t.selectionStart,t.selectionEnd)==='保留草稿'})()");
       await js("document.querySelector('[aria-label=发送]').click()");
       await wait(

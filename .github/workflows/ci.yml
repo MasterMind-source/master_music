@@ -98,6 +98,14 @@ jobs:
         with:
           name: licensed-gm
           path: ${{ runner.temp }}/desktop-gm
+      - name: Ensure FFmpeg is available for desktop tests
+        shell: bash
+        run: |
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
+            command -v ffmpeg >/dev/null 2>&1 || brew install ffmpeg
+          elif [[ "${{ runner.os }}" == "Windows" ]]; then
+            command -v ffmpeg >/dev/null 2>&1 || choco install -y ffmpeg
+          fi
       - name: Prepare and test the native desktop
         shell: bash
         env:
