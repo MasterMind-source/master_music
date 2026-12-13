@@ -849,10 +849,10 @@ export async function createDesktopChat(
         try {
           if ((m.correction ?? 0) !== correction || turn.cancelled) throw Error("plan_superseded");
           if (writtenPrograms.has(sourceKey)) throw Error("ptc_write_already_dispatched: this program made changes; inspect state and resume only missing steps");
-          if (++programCalls > 8) throw Error("ptc_program_limit");
+          if (++programCalls > 24) throw Error("ptc_program_limit");
           output = await runProgram(resources, m.params?.code, controller.signal, async (name,args)=>{
             if (turn.cancelled || (m.correction ?? 0) !== correction || controller.signal.aborted) throw Error("plan_superseded");
-            if (++programSteps > 128) throw Error("ptc_turn_call_limit");
+            if (++programSteps > 256) throw Error("ptc_turn_call_limit");
             if (!Object.hasOwn(v2ToolSchemas,name) || name==="music_batch") throw Error("ptc_use_individual_music_tools");
             const key = !isReadOnlyMusicTool(name,args) ? dispatchKey(name,args,next) : undefined;
             if (key && (hasWriteFingerprint(completedProgramWrites, key, name, args) ||

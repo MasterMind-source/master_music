@@ -4,7 +4,6 @@ import path from 'node:path';
 import test from 'node:test';
 import { MusicService } from '../packages/mcp-server/tools.js';
 import { phraseConnection } from '../packages/core/phrase-connection.js';
-import { compareSketches } from '../packages/core/motif-comparison.js';
 
 const timeline = {bpm:100, numerator:3, denominator:4, sample_rate:48000,
   tempo_map:[{beat:0,bpm:100},{beat:3,bpm:80}]};
@@ -26,15 +25,6 @@ test('preserve detached lines, silence, drums and ambiguous parts',()=>{
   for (const passage of [line.map(n=>({...n,length:.3})), line.map(n=>({...n,channel:9})),
     [...line,line[0]!], [...line,{...line[0]!,start:8,channel:1}], [line[0]!,line[5]!]])
     assert.equal(phraseConnection(passage,timeline).changes.length,0);
-});
-
-test('sketch counts simultaneous attacks, sustained notes, rests and entries after the opening separately',()=>{
-  const opening={pitches:[60,64],starts:[0,2],lengths:[1,1]};
-  const companion={pitches:[50,48,51,49],starts:[0,.5,1,3],lengths:[.5,.5,1,1]};
-  const {profiles}=compareSketches([{...opening,companion},opening]);
-  assert.deepEqual(profiles[0]?.interaction,{simultaneous:1,under_sustain:1,in_gaps:1,after_release:1});
-  assert.equal(profiles[1]?.interaction,undefined);
-  assert.throws(()=>compareSketches([{...opening,companion:{...companion,starts:[0]}}]),/aligned/);
 });
 
 test('live range revision checks scope, replay, history and explicit section labels',async t=>{

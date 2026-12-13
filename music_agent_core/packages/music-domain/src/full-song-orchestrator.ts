@@ -95,7 +95,7 @@ export class GenericArrangementStrategy implements ArrangementStrategy {
         return { ...step, guidance };
       }
       if (sectionNeedsLead(section) && !section.lead_done) {
-        let guidance = `Compose Lead independently on the Lead track against the actual bass and harmony. Follow the melody directive. Shape the entry, register and cadence around the actual handoff and harmonic rhythm. Check repeated_pattern even if the pitches changed. Honor deliberate repetition. Review phrase_decision with the backing before expanding. ${motifGuidance(section, snap.motifs)}`;
+        let guidance = `Compose Lead independently on the Lead track against the actual bass and harmony. Follow the melody directive. Shape the entry, register and cadence around the actual handoff and harmonic rhythm. Check repeated_pattern even if the pitches changed. Honor deliberate repetition. Listen to the lead against the backing and use objective MIDI evidence to refine the section. ${motifGuidance(section, snap.motifs)}`;
         guidance += " Choose breathing space from the actual phrase and meter. Let a supporting voice take the foreground where the section calls for a handoff. Honor explicit instrumentation.";
         const grid = snap.arrangement_spec?.groove_grid;
         if (grid) {

@@ -1,11 +1,7 @@
-import { compareMotion, motionOf, type Gesture } from '../core/formation.js';
 import { balanceOption } from '../core/balance-option.js';
-import { compositionReview } from '../core/composition-review.js';
 import { phraseConnection } from '../core/phrase-connection.js';
 import { presetIndex } from '../core/sound-capabilities.js';
-import { compareOrigins, independentCard, placeOrigin, verifyChoice, type Origin } from '../core/origins.js';
-import { reviewCoverage, reviewRealization } from '../core/realization.js';
-import { compareMotifs, compareSketches, type Sketch } from '../core/motif-comparison.js';
+import { compareMotifs } from '../core/motif-comparison.js';
 import { ReferenceBundleLibrary, extractReferenceBundle, referenceCalibrationSchema, referenceIdSchema } from '../core/reference-bundle.js';
 import { referencePackMetadataSchema, suggestInstallablePacks, suggestReferencePacks, type ReferencePackMetadata } from '../core/reference-palette.js';
 import { loadOpenSoundIndex } from '../core/open-sound-index.js';
@@ -469,9 +465,6 @@ export class MusicService {
   private referencedSessionId?: string;
   private closedSession?: string;
   private lastBlueprint?: { sessionId: string; revision: number; blueprint: StyleBlueprint };
-  private readonly gestures = new Map<string,{session:string; gesture:Gesture}>();
-  private readonly origins = new Map<string, {session:string; origin:Origin}>();
-  private readonly sketches = new Map<string, {session:string; sketch:Sketch}>();
   private readonly operationCache = new Map<string, OperationEntry>();
   private readonly arrangerOperations = new Map<string, OperationEntry>();
   private arrangerOperationSession?: string;
@@ -512,9 +505,6 @@ export class MusicService {
     await this.invocationQueue;
     await this.clearBassPreview();
     this.setupBlueprints.clear();
-    this.sketches.clear();
-    this.origins.clear();
-    this.gestures.clear();
   }
 
   private requireDesktopEdits() {
@@ -674,87 +664,6 @@ export class MusicService {
     }, expected_revision);
     await this.clearBassPreview();
     return { ...edited.steps[0], track_id, start_bar, end_bar, revision: this.adapter.getRevision(), session_id: preview.session };
-  }
-
-  private rememberSketch(session:string, sketch:Sketch, index?:number) {
-    const ref = 'idea_' + crypto.createHash('sha256').update(JSON.stringify([session,index,sketch])).digest('hex').slice(0,16);
-    this.sketches.delete(ref);
-    this.sketches.set(ref,{session,sketch:structuredClone(sketch)});
-    if (this.sketches.size > 32) this.sketches.delete(this.sketches.keys().next().value!);
-    return ref;
-  }
-
-  private compareGestures(inputs?:Gesture[]) {
-    const session=this.currentSessionId();
-    if (!session) throw new IntegrationError('precondition','session_required');
-    if (!inputs) throw new IntegrationError('invalid_input','gestures_required');
-    // Domain errors must reach the caller as structured invalid_input, not as
-    // a generic SDK failure that loses the phase and earlier anonymous drafts.
-    for (const g of inputs) for (const line of [g.theme,g.companion]) {
-      const notes=line.filter(([d])=>d!==null);
-      if (notes.length<2 || notes[0]![0]!==0 || notes.some(([d])=>Math.abs(d!)>1))
-        throw new IntegrationError('invalid_input','gesture_direction_required',false,
-          'first_sound_zero_then_up_1_down_minus1_same_0_rest_null_at_least_two_sounds_per_line');
-    }
-    const movements=inputs.map(g=>motionOf(g,true));
-    const gestures=inputs.map((gesture,i)=>{
-      const gesture_ref='gesture_'+crypto.createHash('sha256').update(JSON.stringify([session,gesture])).digest('hex').slice(0,16);
-      this.gestures.delete(gesture_ref);
-      this.gestures.set(gesture_ref,{session,gesture:structuredClone(gesture)});
-      if (this.gestures.size>32) this.gestures.delete(this.gestures.keys().next().value!);
-      return {...gesture,gesture_ref,motion:movements[i]!.motion};
-    });
-    const contrasts=gestures.flatMap((left,i)=>gestures.slice(i+1).map((right,j)=>({
-      left_ref:left.gesture_ref,right_ref:right.gesture_ref,movement:compareMotion(movements[i]!,movements[i+j+1]!),
-    })));
-    return {origin_review:{gestures,contrasts,advisory_only:true}};
-  }
-
-  private developIdeas(items:z.infer<typeof developmentsSchema>) {
-    if (!items || new Set(items.map(item=>item.origin_ref)).size!==items.length)
-      throw new IntegrationError('invalid_input','distinct_developments_required');
-    const candidates=items.map(({origin_ref,...development})=>{
-      const source=this.origins.get(origin_ref);
-      if (!source || source.session!==this.currentSessionId())
-        throw new IntegrationError('precondition','origin_ref_unavailable',false,'resubmit_original_origins');
-      return {...source.origin,...development,source_ref:origin_ref};
-    });
-    return this.compareIdeas(candidates);
-  }
-
-  private compareIdeas(inputs:(Omit<Origin,"name"> & {name?:string})[]) {
-    const session = this.currentSessionId();
-    if (!session) throw new IntegrationError('precondition','session_required');
-    // A neutral local label preserves legacy pair/realization consumers without
-    // requiring the author to commit to narrative or instrumentation up front.
-    if (!inputs) throw new IntegrationError('invalid_input','origins_required',false,'submit_relative_candidates');
-    const origins = inputs.map(o=>{
-      // An already developed origin owns its original copy even after cache eviction.
-      const source=o.gesture_ref && !o.gesture ? this.gestures.get(o.gesture_ref) : undefined;
-      if (o.gesture_ref && !o.gesture && source?.session!==session)
-        throw new IntegrationError('precondition','gesture_ref_unavailable',false,'resubmit_original_gestures');
-      return {...o,gesture:o.gesture ?? source?.gesture,name:o.name ??
-      'material_'+crypto.createHash('sha256').update(JSON.stringify([session,o])).digest('hex').slice(0,12)};
-    });
-    if (new Set(origins.map(o=>o.name)).size !== origins.length)
-      throw new IntegrationError('invalid_input','distinct_origin_names_required');
-    const review = compareOrigins(origins);
-    const independent:ReturnType<typeof independentCard>[] = [];
-    for (const [i,profile] of review.profiles.entries()) {
-      const origin = origins[i]!;
-      // The same proposal keeps its identity when a caller reverses the list.
-      const ref = 'origin_' + crypto.createHash('sha256').update(JSON.stringify([session,origin])).digest('hex').slice(0,16);
-      this.origins.delete(ref);
-      this.origins.set(ref,{session,origin:structuredClone(origin)});
-      if (this.origins.size > 32) this.origins.delete(this.origins.keys().next().value!);
-      Object.assign(profile,{origin_ref:ref});
-      independent.push(independentCard(origin,profile,ref));
-    }
-    const byName=new Map(origins.map((o,i)=>[o.name,independent[i]!.origin_ref]));
-    const contrasts=review.pairs.map(({left,right,same_path,palette_overlap,movement})=>({
-      left_ref:byName.get(left),right_ref:byName.get(right),same_path,palette_overlap,movement,
-    }));
-    return {origin_review:{...review,independent,contrasts}};
   }
 
   private currentSessionId(): string | undefined {
@@ -3828,15 +3737,16 @@ export class MusicService {
         const dispatched = recovering
           ? await this.recoverProject(lifecycle!, session_id, parsed.project_ref)
           : await this.dispatch(name, parsed, signal);
-        // Desktop edits compare against the adapter revision (also used by summary).
-        // Raw engine counters can differ after reopening a persisted project.
-        const result = this.adapter.supportsDesktopEdits() && tracksWrites && (['music_arrange','music_revise','music_mix'].includes(name) || (name === 'music_sound' && parsed.action === 'bind') || (name === 'music_project' && parsed.action === 'save')) && dispatched && typeof dispatched === 'object'
-          ? { ...dispatched, revision: this.adapter.getRevision() } : dispatched;
+        // Use the adapter revision exposed by summary, including after reopening persisted projects.
+        const currentRevision = this.adapter.getRevision();
+        const midiWrite = ['music_midi_edit', 'music_midi_range_replace', 'music_revise'].includes(name) ||
+          name === 'music_arrange' || name === 'music_batch' && currentRevision > initialRevision;
+        const desktopWrite = this.adapter.supportsDesktopEdits() && (name === 'music_mix' ||
+          name === 'music_sound' && parsed.action === 'bind' || name === 'music_project' && parsed.action === 'save');
+        const result = tracksWrites && (midiWrite || desktopWrite) && dispatched && typeof dispatched === 'object'
+          ? { ...dispatched, revision: currentRevision } : dispatched;
         const updatedSession = this.currentSessionId();
         if (lifecycle) {
-          this.sketches.clear();
-          this.origins.clear();
-          this.gestures.clear();
           await this.clearBassPreview();
           this.lastBlueprint = undefined;
           this.recoveryRequired = false;
@@ -4043,53 +3953,6 @@ export class MusicService {
         return await this.handleAuditionRenderTool(input);
       case 'music_analyze': {
         const mode = input.mode ?? 'midi';
-        if (input.sketch_ref && mode !== 'realization' && mode !== 'form_audit')
-          throw new IntegrationError('invalid_input','use_realization_mode');
-        if (input.gestures && mode !== 'gestures' || input.developments && mode !== 'develop' || input.origins && mode !== 'origins' || mode !== 'place' &&
-            [input.origin_ref,input.root_pitch,input.unit_beats,input.choice_reason,input.choice_intervals].some(v=>v!==undefined))
-          throw new IntegrationError('invalid_input','origin_mode_mismatch');
-        if (mode === 'gestures' || mode === 'origins' || mode === 'develop' || mode === 'place') {
-          if (input.sketches || input.motif_pair || input.sections || input.track_id)
-            throw new IntegrationError('invalid_input','uncommitted_ideas_only');
-          if (mode === 'gestures') return this.compareGestures(input.gestures);
-          if (mode === 'develop') return this.developIdeas(input.developments);
-          if (mode === 'origins') return this.compareIdeas(input.origins);
-          const {origin_ref,root_pitch,unit_beats,choice_reason}=input;
-          const item = this.origins.get(origin_ref);
-          if (!item || item.session !== this.currentSessionId())
-            throw new IntegrationError('precondition','origin_ref_unavailable',false,'resubmit_original_origins');
-          if (!choice_reason || root_pitch===undefined || unit_beats===undefined)
-            throw new IntegrationError('invalid_input','placement_requires_pitch_unit_and_reason');
-          const choice_check=verifyChoice(item.origin,input.choice_intervals);
-          const sketch={...placeOrigin(item.origin,root_pitch,unit_beats),origin_ref};
-          const sketch_ref=this.rememberSketch(item.session,sketch);
-          return {placement:{choice_check,origin_ref,root_pitch,unit_beats,choice_reason,sketch_ref,sketch,advisory_only:true}};
-        }
-        if (mode === 'sketch') {
-          if (!input.sketches || input.motif_pair) throw new IntegrationError('invalid_input','sketches_required');
-          const sketch_review = compareSketches(input.sketches);
-          const session = this.currentSessionId();
-          if (session) for (const [i,profile] of sketch_review.profiles.entries()) {
-            const sketch: Sketch = input.sketches[i];
-            const ref = this.rememberSketch(session,sketch,i);
-            Object.assign(profile,{sketch_ref:ref, name:sketch.name, turn:sketch.turn});
-          }
-          return { sketch_review, composition_review:compositionReview({sketch_review}) };
-        }
-        if (input.sketches) throw new IntegrationError('invalid_input','use_sketch_mode');
-        if (mode === 'realization') {
-          if (input.motif_pair || input.track_id || input.track_ids ||
-              [input.start_bar,input.end_bar,input.start_beat,input.end_beat].some(v=>v!==undefined))
-            throw new IntegrationError('invalid_input','realization_scope_in_sections');
-          const item = this.sketches.get(input.sketch_ref);
-          if (!item || item.session !== this.currentSessionId())
-            throw new IntegrationError('precondition','sketch_ref_unavailable',false,'resubmit_original_sketches');
-          const sum = await this.summary({include_notes:true});
-          if (sum.session_id !== item.session) throw new IntegrationError('conflict','session_mismatch');
-          const review = reviewRealization(sum,item.sketch,input.sections);
-          return {session_id:review.session_id,revision:review.revision,
-            realization_review:{...review,sketch_ref:input.sketch_ref}};
-        }
         if (input.motif_pair && (mode !== 'midi' || input.track_id ||
             [input.start_beat,input.end_beat,input.start_bar,input.end_bar].some(v => v !== undefined)))
           throw new IntegrationError('invalid_input','motif_pair_requires_full_midi');
@@ -4137,19 +4000,8 @@ export class MusicService {
             export_meta: input.export_meta as FormAuditExportMeta | undefined,
             thresholds: input.thresholds as Partial<FormAuditThresholds> | undefined,
           });
-          let realization_review;
-          if (input.sketch_ref) {
-            const item=this.sketches.get(input.sketch_ref);
-            if (!item || item.session!==sum.session_id || item.session!==this.currentSessionId())
-              throw new IntegrationError('precondition','sketch_ref_unavailable',false,'resubmit_original_sketches');
-            const review=input.sections?.every((section: {lead_track_id?:string})=>section.lead_track_id) && input.sections.length
-              ? reviewRealization(sum,item.sketch,input.sections,audited)
-              : reviewCoverage(sum,item.sketch,audited);
-            realization_review={session_id:sum.session_id,revision:sum.revision,advisory_only:true,
-              evidence_layer:'midi',sketch_ref:input.sketch_ref,...review};
-          }
           return this.sandbox.sanitize({
-            ...audited, ...(realization_review && {realization_review}), composition_review:compositionReview({...audited}),
+            ...audited,
             ...(useBlueprint ? { blueprint_revision: adopted.revision } : {}),
           });
         }
@@ -4258,11 +4110,32 @@ export class MusicService {
         if (input.notes !== undefined) payload.notes = input.notes;
         if (input.cc !== undefined) payload.cc = input.cc;
         if (input.control_changes !== undefined && payload.cc === undefined) payload.cc = input.control_changes;
-        if (input.notes?.length) {
-          const target = await this.summary({ track_id: input.track_id });
-          await this.validateSoundCandidates(target.tracks[0], input.notes);
+        const notes: Note[] = input.notes ?? [];
+        const patches = notes.some(note => note.action === 'update' || note.action === 'delete');
+        const target = notes.length ? await this.summary({ track_id: input.track_id, include_notes: patches }) : undefined;
+        if (target) await this.validateSoundCandidates(target.tracks[0], notes);
+        const previous = new Map<unknown, Note>(((target?.tracks[0]?.notes ?? []) as Note[]).map(note => [note.note_id, note]));
+        let start = Infinity, end = 0, lastCc = -Infinity;
+        for (const note of notes) {
+          const old = note.action === 'update' || note.action === 'delete' ? previous.get(note.note_id) : undefined;
+          for (const event of [old, note.action === 'delete' ? undefined : note]) {
+            if (!event) continue;
+            start = Math.min(start, event.start);
+            end = Math.max(end, event.start + event.length);
+          }
         }
-        return await this.adapter.call('midi_edit', payload);
+        for (const cc of (payload.cc ?? []) as ControlChange[]) {
+          start = Math.min(start, cc.beat);
+          lastCc = Math.max(lastCc, cc.beat);
+        }
+        if (!target || !Number.isFinite(start)) return await this.adapter.call('midi_edit', payload);
+        const timeline = validateTimeline(target.timeline);
+        const start_bar = barAt(timeline, start);
+        const lastBar = barAt(timeline, Math.max(start, end));
+        const end_bar = Math.max(start_bar + 1, barAt(timeline, lastCc >= 0 ? lastCc : start) + 1,
+          lastBar + Number(barsToBeats(timeline, lastBar) < end));
+        const edited = await this.adapter.call('midi_edit', payload);
+        return { ...edited, written_range: { start_bar, end_bar } };
       }
       case 'music_midi_range_replace': {
         const before = await this.summary({ include_notes: true });
@@ -4612,31 +4485,6 @@ const legacyToolSchemas: Record<string, z.ZodTypeAny> = {
   }),
 };
 
-const sketchTurn = z.object({
-        layers:z.enum(['increase','decrease']).optional(),
-        attacks:z.enum(['increase','decrease']).optional(),
-        rest:z.enum(['increase','decrease']).optional(),
-        handoff:z.boolean().optional(),
-      }).strict().refine(v=>Object.values(v).some(x=>x!==undefined),'empty_turn').optional();
-const relativeEvents = z.array(z.tuple([z.number().int().min(-127).max(127).nullable(),
-  z.number().finite().positive().max(1024)])).min(2).max(64);
-// Both notations are lossless. Do not repair incomplete pairs or mix forms.
-const gestureEvents=z.union([relativeEvents,z.array(z.number().finite().nullable()).min(4).max(128)
-  .refine(values=>values.length%2===0,'incomplete_gesture_event')
-  .transform(values=>Array.from({length:values.length/2},(_,i)=>values.slice(2*i,2*i+2)))
-  .pipe(relativeEvents)]);
-const voicePath = z.array(z.array(z.number().int().positive().max(65535)).min(1).max(65)
-        .refine(([, ...ids])=>new Set(ids).size===ids.length,'duplicate_voice_id')).min(1).max(32);
-const developmentsSchema = z.array(z.object({
-  origin_ref:id,arrival:relativeEvents,arc:voicePath,
-  palette:z.array(z.string().trim().min(1).max(128)).min(1).max(64).optional(),
-}).strict()).min(2).max(4).optional();
-const sketchLineFields = {
-      pitches:z.array(z.number().int().min(0).max(127)).min(2).max(64),
-      starts:z.array(z.number().finite().nonnegative().max(1024)).min(2).max(64),
-      lengths:z.array(z.number().finite().positive().max(1024)).min(2).max(64),
-};
-
 const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
   music_project: z.object({
     ...base,
@@ -4966,38 +4814,14 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
   }),
   music_analyze: z.object({
     ...base,
-    mode: z.enum(['audio', ...audioModes, 'midi', 'gestures', 'origins', 'develop', 'place', 'sketch', 'realization', 'style_profile', 'form_audit', 'stem_audit']).default('midi'),
+    mode: z.enum(['audio', ...audioModes, 'midi', 'style_profile', 'form_audit', 'stem_audit']).default('midi'),
     ...soundboxPolicyFields,
     track_ids: z.array(id).optional(),
     section_id: id.optional(),
     artifact: z.string().optional(),
-    gestures:z.array(z.object({theme:gestureEvents,companion:gestureEvents,arc:voicePath.optional()}).strict()).min(2).max(4).optional(),
-    origins: z.array(z.object({
-      gesture_ref:id.optional(),
-      name:z.string().trim().min(1).max(128).optional(),idea:z.string().trim().min(1).max(512).optional(),
-      color:z.string().trim().min(1).max(256).optional(),turn:sketchTurn,
-      arc:voicePath.optional(),
-      theme:relativeEvents,continuation:relativeEvents,companion:relativeEvents,
-    }).strict()).min(2).max(4).optional(),
-    developments:developmentsSchema,
-    choice_intervals:z.array(z.number().int().min(-127).max(127)).min(1).max(63).optional(),
-    origin_ref:id.optional(),
-    root_pitch:z.number().int().min(0).max(127).optional(),
-    unit_beats:z.number().finite().positive().max(1024).optional(),
-    choice_reason:z.string().trim().min(1).max(1024).optional(),
-    sketch_ref: id.optional(),
-    sketches: z.array(z.object({
-      turn: sketchTurn,
-      palette:z.array(z.string().trim().min(1).max(128)).min(1).max(32).optional(),
-      name:z.string().max(128).optional(),
-      ...sketchLineFields,
-      continuation:z.object(sketchLineFields).strict().optional(),
-      companion:z.object(sketchLineFields).strict().optional(),
-    }).strict()).min(2).max(4).optional(),
     motif_pair: z.array(z.object({ track_id:id, start_bar:z.number().int().nonnegative(),
       end_bar:z.number().int().positive() }).strict()).length(2).optional(),
     phrase_roles: z.record(id, z.enum(['lead', 'response', 'harmony', 'bass', 'rhythm', 'unassigned'])).optional(),
-    phrase_intent: z.enum(['preserve', 'verify']).optional(),
     track_id: id.optional(),
     silence_threshold_db: z.number().optional(),
     min_silence_seconds: z.number().positive().optional(),
@@ -5017,10 +4841,6 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
         z.object({
           id: z.string().optional(),
           section_id: z.string().min(1).optional(),
-          lead_track_id: id.optional(),
-          companion_track_id: id.optional(),
-          entry_beat: z.number().finite().nonnegative().optional(),
-          check_turn: z.boolean().optional(),
           name: z.string().min(1).optional(),
           role: z.string().optional(),
           start_bar: z.number().min(0),

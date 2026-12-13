@@ -1349,6 +1349,7 @@ function sectionFlow(tracks: TrackSummary[], sections: FormAuditSectionFact[]) {
     const coverage = new Map<string,number>();
     const changes = new Map<number,number>();
     const voices = [];
+    let velocityCount = 0, velocitySum = 0, velocityMin = Infinity, velocityMax = -Infinity;
     for (const t of tracks) {
       const notes = t.notes ?? [];
       const runs = mergeIntervals(clipSounds(notes,start,end));
@@ -1361,7 +1362,14 @@ function sectionFlow(tracks: TrackSummary[], sections: FormAuditSectionFact[]) {
       }
       const occupancy = held/duration;
       coverage.set(t.track_id,occupancy);
-      const attacks = new Set(notes.filter(n=>n.start>=start && n.start<end).map(n=>n.start)).size;
+      const onsets = notes.filter(n => n.start >= start && n.start < end);
+      for (const { velocity } of onsets) {
+        velocityCount++;
+        velocitySum += velocity;
+        velocityMin = Math.min(velocityMin, velocity);
+        velocityMax = Math.max(velocityMax, velocity);
+      }
+      const attacks = new Set(onsets.map(n => n.start)).size;
       voices.push({track_id:t.track_id, occupancy:round(occupancy,3), attacks_per_beat:round(attacks/duration,3),
         median_pitch:isDrumTrack(t) ? null : weightedPitchQuantiles(notes,start,end)[1] ?? null});
     }
@@ -1383,6 +1391,8 @@ function sectionFlow(tracks: TrackSummary[], sections: FormAuditSectionFact[]) {
       union+=Math.max(a,b);
     }
     return { start_bar:s.start_bar,end_bar:s.end_bar, attacks_per_beat:s.texture.attacks_per_beat,
+      mean_velocity: velocityCount ? round(velocitySum / velocityCount, 3) : null,
+      velocity_span: velocityCount ? velocityMax - velocityMin : null,
       mean_active_tracks:round(sum/duration,3), collective_rest:round(silent/duration,3),
       occupancy_change:union ? round(1-shared/union,3) : null, voices };
   });

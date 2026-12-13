@@ -1,48 +1,60 @@
 import type { MusicInvariantsMemory } from "../../music-domain/src/music-memory.ts";
 import { normalizeBatchSteps } from "./context-optimizer.ts";
-import { arrangerRange, copyDestinationRange, midiEventRanges, resolveMutationBarRange } from "./lock-guard.ts";
+import { arrangerRange, copyDestinationRange, midiEventRanges, validBarRange } from "./lock-guard.ts";
 
-// At most one cross-track MIDI read per top-level request. This is listening context, never a write scope.
-export function phraseWindow(snap: ReturnType<MusicInvariantsMemory["snapshot"]>, tool: string, input: Record<string, unknown>):
-  { start_bar: number; end_bar: number } | undefined {
-  if (!snap.session_id || !Number.isSafeInteger(snap.revision)) return;
+type Snapshot = ReturnType<MusicInvariantsMemory["snapshot"]>;
+type Window = { start_bar: number; end_bar: number } | { start_beat: number; end_beat: number };
+
+export function phraseWindow(snap: Snapshot, tool: string, input: Record<string, unknown>, receipt: Record<string, unknown>): Window | undefined {
+  if (receipt.no_op_reason || receipt.idempotent_hit || receipt.idempotent_replay || receipt.error_code) return;
   if (tool === "music_batch") {
-    for (const step of normalizeBatchSteps(input.steps).reverse()) {
-      const window = phraseWindow(snap, String(step.op), step);
+    const steps = normalizeBatchSteps(input.steps);
+    const completed = Array.isArray(receipt.steps) ? receipt.steps : [];
+    for (const [index, step] of [...completed.entries()].reverse()) {
+      const request = steps[step?.index ?? index];
+      if (!request || !step.response || ["failed", "rejected", "uncertain"].includes(step.response.status)) continue;
+      const window = phraseWindow(snap, String(request.op), request, step.response);
       if (window) return window;
     }
     return;
   }
-  if (snap.variable_meter) {
-    if (typeof input.start_bar === "number" && typeof input.end_bar === "number" && input.end_bar > input.start_bar)
-      return {start_bar:input.start_bar, end_bar:input.end_bar};
-    return;
+
+  const action = input.action;
+  const midiEdit = tool === "music_midi_edit" || tool === "music_arrange" && action === "edit_midi";
+  const copy = tool === "music_arrange" && action === "copy_section";
+  if (!midiEdit && !copy && !["music_revise", "music_midi_range_replace"].includes(tool) &&
+      !(tool === "music_arrange" && ["apply_arranger_stage", "adjust_velocity", "apply_bass_preview", "expand_chords"].includes(String(action)))) return;
+
+  const receiptRange = (receipt.written_range ?? receipt.range) as Record<string, unknown> | undefined;
+  const bars = validBarRange(receipt.start_bar, receipt.end_bar) ??
+    validBarRange(receiptRange?.start_bar, receiptRange?.end_bar) ??
+    (copy ? copyDestinationRange(input) : arrangerRange(snap, input));
+  const boundedBars = (start: number, end: number) => ({ start_bar: start, end_bar: Math.min(end, start + 16) });
+  if (bars) return boundedBars(...bars);
+
+  let beats = validBarRange(receiptRange?.start_beat, receiptRange?.end_beat) ??
+    validBarRange(input.start_beat, input.end_beat);
+  if (!beats && midiEdit) {
+    let start = Infinity, end = 0;
+    for (const [from, to, cc] of midiEventRanges(input, 1)) {
+      start = Math.min(start, from);
+      end = Math.max(end, to + (cc ? 1 / 960 : 0));
+    }
+    beats = validBarRange(start, end);
   }
-  const bpb = snap.meter.numerator * 4 / snap.meter.denominator;
-  let start: number | undefined;
-  if (tool === "music_analyze" && (input.mode === "stem_audit" || input.mode === "midi" || !input.mode)) {
-    start = arrangerRange(snap, input)?.[0] ?? resolveMutationBarRange(input, bpb, snap.bpm).startBar;
-  } else {
-    const roles = Object.values(snap.track_roles);
-    if (!roles.includes("lead") || !roles.some(role => ["bass", "harmony", "strings"].includes(role))) return;
-    if (tool === "music_arrange" && input.action === "edit_midi" && Array.isArray(input.notes) && input.notes.length) {
-      start = midiEventRanges({ notes: input.notes }, bpb).reduce((min, [bar]) => Math.min(min, bar), Infinity);
-    } else if (tool === "music_arrange" && input.action === "apply_arranger_stage") start = arrangerRange(snap, input)?.[0];
-    else if (tool === "music_arrange" && input.action === "copy_section") start = copyDestinationRange(input)?.[0];
-    else if (tool === "music_arrange" && input.action === "rearrange_with_style") start = 0;
-    else if (tool === "music_revise" && input.action !== "cc_envelope")
-      start = resolveMutationBarRange(input, bpb, snap.bpm).startBar;
-  }
-  if (start === undefined || !Number.isFinite(start) || start < 0) return;
-  const bar = start;
-  const section = snap.sections.find(s => s.start_bar <= bar && bar < s.end_bar);
-  if (section) return { start_bar: section.start_bar, end_bar: section.end_bar };
-  // No declared form: a bounded observation only. An explicit phrase range wins.
-  if (tool === "music_analyze" && input.mode === "stem_audit" &&
-      typeof input.start_bar === "number" && typeof input.end_bar === "number" && input.end_bar > start)
-    return { start_bar:start, end_bar:input.end_bar };
-  const from = 0;
-  const start_bar = from + Math.floor((bar - from) / 8) * 8;
-  const end_bar = start_bar + 8;
-  return end_bar - start_bar >= 4 ? { start_bar, end_bar } : undefined;
+  if (!beats) return;
+  const [start, end] = beats;
+  // The snapshot only records whether meter varies. Exact beat bounds remain valid across a meter change.
+  if (snap.variable_meter) return { start_beat: start, end_beat: Math.min(end, start + 64) };
+  const beatsPerBar = snap.meter.numerator * 4 / snap.meter.denominator;
+  return boundedBars(Math.floor(start / beatsPerBar), Math.ceil(end / beatsPerBar));
+}
+
+export function currentPhraseReview(memory: MusicInvariantsMemory, value: unknown) {
+  const snapshot = memory.snapshot();
+  if (!value || typeof value !== "object" || !snapshot.session_id || !Number.isSafeInteger(snapshot.revision)) return;
+  const review = value as Record<string, unknown>;
+  if (review.session_id !== snapshot.session_id || review.revision !== snapshot.revision) return;
+  return { ...review, locked_tracks: Object.keys(snapshot.track_roles)
+    .filter(id => memory.isRangeLocked(id, 0, Infinity)) };
 }

@@ -1,14 +1,10 @@
 # MASTER_MUSIC 文档入口
 
-本轮执行入口见[初始构思的形成与趋同](FORMATION_PLAN.md)。
+当前创作流程按乐段写入并用 MIDI、曲式及音频证据迭代。
+见[创作与曲式复核](../contracts/integration-agent/COMPOSITION_REVIEW.md)和[MIDI 乐句复核](../contracts/integration-agent/PHRASE_REVIEW.md)。
+显式风格应用与参考曲重编继续沿用现有入口。
 
-上一轮见[候选发展、选材核对与整曲覆盖](DEVELOPMENT_AND_COMPLETION_PLAN.md)。
-
-此前验证见[独立选材与曲式配器](INDEPENDENT_SELECTION_PLAN.md)。
-
-此前验证见[初始构思形成与选材对照](ORIGINS_AND_SELECTION_PLAN.md)。
-
-前一轮见[原始构思、实际落谱和曲式发展](INTENT_AND_FORM_PLAN.md)。
+历史方案见[初始构思的形成与趋同](FORMATION_PLAN.md)、[候选发展与整曲覆盖](DEVELOPMENT_AND_COMPLETION_PLAN.md)、[独立选材与曲式配器](INDEPENDENT_SELECTION_PLAN.md)、[初始构思形成与选材对照](ORIGINS_AND_SELECTION_PLAN.md)及[原始构思、实际落谱和曲式发展](INTENT_AND_FORM_PLAN.md)。
 
 前一轮见[乐句连续性与 Agent Core 精简](PHRASING_AND_CORE_PLAN.md)。
 

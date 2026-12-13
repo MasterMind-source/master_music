@@ -44,14 +44,12 @@ test('audit distinguishes exact return from development, counts actual answers a
   assert.ok('lead_relation' in a);
   assert.equal(a.lead_relation, 'repeat');
   assert.deepEqual([a.start_bar, a.split_bar, a.end_bar], [0, 4, 8]);
-  assert.equal(a.ending?.length, 2);
   assert.ok(a.answered_rests > 0 && a.answered_rests < a.rests);
   const changed = lead.map((n, i) => i === lead.length - 1 ? { ...n, length: 2.5 } : n);
   const b = audit(changed);
   assert.ok('lead_relation' in b);
   assert.equal(b.lead_relation, 'near_repeat');
   assert.equal(b.same_ending, false);
-  assert.equal(b.ending, undefined);
   assert.equal(audit([]).status, 'missing_lead');
   assert.equal(audit(lead.slice(0, 2)).status, 'insufficient_phrases');
   assert.ok(a.shared_attacks < a.backing_attacks / 2);
@@ -76,7 +74,6 @@ test('tail-only edits and light timing jitter still expose a repeated four-bar l
   assert.ok('lead_relation' in a);
   assert.equal(a.lead_relation, 'near_repeat');
   assert.equal(a.matched_attacks, 11);
-  assert.equal(a.answer_context?.length, 4);
   const transposed = audit(lead.map((n, i) => i < 12 ? n : { ...n, pitch: n.pitch + 2 }));
   assert.ok('lead_relation' in transposed);
   assert.equal(transposed.lead_relation, 'different');
@@ -130,7 +127,6 @@ test('the previous audition still repeats a three-attack cell despite changing t
   assert.ok('lead_relation' in previous);
   assert.equal(previous.matched_attacks, 7);
   assert.equal(previous.repeated_pattern?.bars, 8);
-  assert.equal(previous.answer_context?.length, 4);
   const varied = audit(response.filter((_, i) => ![12, 16, 20, 22].includes(i)));
   assert.ok('lead_relation' in varied);
   assert.equal(varied.repeated_pattern, undefined);
@@ -214,7 +210,8 @@ test('form activity tracks transfers inside unchanged names and levels without c
   assert.equal(flow[1]!.voices[0]!.occupancy,.5);
   sections[0]!.name='new name';
   for(const track of s.tracks) for(const note of track.notes!) note.velocity=90;
-  assert.deepEqual(read(),flow);
+  assert.deepEqual(flow.map(r => [r.mean_velocity, r.velocity_span]), [[65, 0], [65, 0]]);
+  assert.deepEqual(read().map(r => [r.mean_velocity, r.velocity_span]), [[90, 0], [90, 0]]);
 });
 
 test('generic section breathing follows the actual release and respects an explicit groove override', async()=>{
@@ -242,4 +239,59 @@ test('audit distinguishes held releases and unwritten-in-range attacks after the
   const audit = (end_bar:number) => analyzeFormAudit(summary,{sections:[{name:'x',start_bar:0,end_bar}]}).midi_after_sections;
   assert.deepEqual(audit(1), {end_beat:3.5,voices:[{track_id:'a',attacks:1,sustained:1,last_release:4.75}]});
   assert.deepEqual(audit(2), {end_beat:7,voices:[]});
+});
+
+test('phrase dynamics use window onsets and CC, with bounded simultaneous pitched overlap across meter changes', () => {
+  const note = (pitch: number, start: number, length: number, velocity: number, channel = 0) =>
+    ({ pitch, start, length, velocity, channel });
+  const s: SessionSummary = { session_id: 'expression', revision: 2, dirty: false,
+    timeline: { bpm: 110, numerator: 3, denominator: 4, sample_rate: 48000,
+      meter_map: [{ beat: 0, numerator: 3, denominator: 4 }, { beat: 6, numerator: 7, denominator: 8 }] },
+    tracks: [
+      { kind: 'midi', track_id: 'lead', role: 'lead',
+        notes: [note(60, 2, 3, 125), note(64, 3, 2, 60), note(60, 5, 3, 80), note(90, 3, 5, 70, 9)],
+        cc: [...Array.from({ length: 10 }, (_, controller) => ({ controller, beat: 3, value: 60 })),
+          { controller: 9, beat: 6, value: 80 }, { controller: 9, beat: 2, value: 0 }, { controller: 9, beat: 9.5, value: 127 }] },
+      ...Array.from({ length: 5 }, (_, i) => ({ kind: 'midi', track_id: 'answer-' + i, notes: [note(62, 3, 5, 90)] })),
+      { kind: 'midi', track_id: 'drums', channel: 9, notes: [note(62, 3, 5, 96, 9)] },
+      { kind: 'midi', track_id: 'other-drums', is_drums: true, notes: [note(62, 3, 5, 96)] },
+      { kind: 'midi', track_id: 'silent', notes: [] },
+      { kind: 'midi', track_id: 'tail', notes: [note(72, 2, 1.5, 70)] },
+      { kind: 'midi', track_id: 'late', notes: [note(62, 8, 1, 50)] },
+    ],
+  };
+  const review = analyzeMidiSummary(s, { start_beat: 3, end_beat: 9.5 }).phrase_review;
+  assert.equal(review.status, 'variable_meter');
+  const voice = (id: string) => review.voices.find(v => v.track_id === id)!;
+  assert.deepEqual(voice('lead').velocity, { min: 60, max: 80, mean: 70, stddev: 8.165, distinct_values: 3 });
+  assert.equal(voice('lead').cc_summary.length, 8);
+  assert.deepEqual(voice('lead').cc_summary[0], { controller: 9, count: 2, min: 60, max: 80 });
+  assert.deepEqual(voice('lead').cc_summary.map(c => c.controller), [9, 0, 1, 2, 3, 4, 5, 6]);
+  assert.deepEqual(voice('answer-0').velocity, { min: 90, max: 90, mean: 90, stddev: 0, distinct_values: 1 });
+  assert.equal(voice('silent').velocity, null);
+  assert.equal(voice('tail').velocity, null);
+  assert.deepEqual(voice('silent').cc_summary, []);
+  assert.deepEqual(voice('late').register_overlap, []);
+  assert.deepEqual(voice('drums').register_overlap, []);
+  assert.deepEqual(voice('other-drums').register_overlap, []);
+  assert.equal(review.voices.flatMap(v => v.register_overlap).length, 4);
+  assert.deepEqual(voice('answer-0').register_overlap, [
+    { track_id: 'lead', shared_beats: 5, overlapping_beats: 2, overlap_ratio: 0.08, median_pitch_delta: 2 },
+  ]);
+  assert.ok(Buffer.byteLength(JSON.stringify(review)) < 24 * 1024);
+});
+
+test('form dynamics omit carried notes from the new-onset velocity mean and span', async () => {
+  const { analyzeFormAudit } = await import('../packages/core/analysis.js');
+  const s: SessionSummary = { session_id: 'dynamics', revision: 1, dirty: false,
+    timeline: { bpm: 90, numerator: 3, denominator: 4, sample_rate: 48000,
+      meter_map: [{ beat: 0, numerator: 3, denominator: 4 }, { beat: 6, numerator: 7, denominator: 8 }] },
+    tracks: [{ kind: 'midi', track_id: 'lead', notes: [
+      { pitch: 60, start: 5, length: 4, velocity: 100 },
+      { pitch: 62, start: 9.5, length: 1, velocity: 40 },
+      { pitch: 64, start: 10, length: 1, velocity: 60 },
+    ] }] };
+  const sections = Array.from({ length: 3 }, (_, i) => ({ name: String(i), start_bar: i + 1, end_bar: i + 2 }));
+  const flow = analyzeFormAudit(s, { sections }).section_flow;
+  assert.deepEqual(flow.map(r => [r.mean_velocity, r.velocity_span]), [[100, 0], [null, null], [50, 20]]);
 });

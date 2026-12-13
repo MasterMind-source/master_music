@@ -1,6 +1,5 @@
 import { phraseConnection } from './phrase-connection.js';
-import { phraseOptions } from './phrase-options.js';
-import type { Note, SessionSummary } from './contracts.js';
+import type { ControlChange, Note, SessionSummary, TrackSummary } from './contracts.js';
 import { leadRests } from './arranger-phrasing.js';
 import { barsToBeats, beatsPerBar, validateTimeline } from './time.js';
 import { barAt } from './transport.js';
@@ -11,7 +10,7 @@ const tick = (beat: number) => Math.round(beat * 16);
 
 // Small timing edits can leave the same downbeat, attack density and empty half-bar.
 // Compare those properties independently of pitch, without labelling an ostinato a mistake.
-function reviewRhythm(lead: Note[], backing: Event[], start: number, bpb: number, bars: number) {
+function reviewRhythm(lead: Note[], start: number, bpb: number, bars: number) {
   if (bars !== 4) return undefined;
   const cells = Array.from({ length: 8 }, (_, i) => {
     const from = start + i * bpb;
@@ -28,22 +27,98 @@ function reviewRhythm(lead: Note[], backing: Event[], start: number, bpb: number
   if (!common) return undefined;
   const repeated_pattern = { bars: cells.filter(c => c.shape === common.shape).length,
     attacks_per_bar: common.group.length, starts_on_downbeat: common.group[0]!.start - common.from < 0.125 };
-  // A full replacement idea requires isolated monophonic bars and identifiable, stable triads.
-  const answer = cells.slice(4).flatMap(({ from, group }) => {
-    const to = from + bpb;
-    if (!group.length || group.length > 8 || group.some((n, i) =>
-      n.start + n.length > (group[i + 1]?.start ?? to)) ||
-      lead.some(n => n.start < from && n.start + n.length > from)) return [];
-    const parts = backing.filter(e => e.note.start < to && e.note.start + e.note.length > from);
-    const tones = new Set(parts.map(e => e.note.pitch % 12));
-    if (tones.size < 2) return [];
-    for (const n of group) tones.add(n.pitch % 12);
-    if (tones.size !== 3 || ![...tones].some(pc => tones.has((pc + 7) % 12) &&
-      (tones.has((pc + 3) % 12) || tones.has((pc + 4) % 12)))) return [];
-    return [{ start_beat: from, end_beat: to, pitch_classes: [...tones].sort((a, b) => a - b),
-      events: group.map(({ start, length, pitch, velocity, channel }) => ({ start, length, pitch, velocity, channel })) }];
-  });
-  return { repeated_pattern, ...(answer.length === 4 ? { answer_context: answer } : {}) };
+  return { repeated_pattern };
+}
+
+const round = (n: number) => Math.round(n * 1000) / 1000;
+
+function velocitySummary(notes: Note[]) {
+  if (!notes.length) return null;
+  const values = notes.map(n => n.velocity);
+  const counts = new Set(values);
+  const mean = values.reduce((sum, value) => sum + value, 0) / values.length;
+  const variance = values.reduce((sum, value) => sum + (value - mean) ** 2, 0) / values.length;
+  return { min: Math.min(...counts), max: Math.max(...counts), mean: round(mean),
+    stddev: round(Math.sqrt(variance)), distinct_values: counts.size };
+}
+
+function controllerSummary(events: ControlChange[], from: number, to: number) {
+  const controllers = new Map<number, { count: number; min: number; max: number }>();
+  for (const { controller, beat, value } of events) {
+    if (beat < from || beat >= to) continue;
+    const stats = controllers.get(controller) ?? { count: 0, min: value, max: value };
+    stats.count++;
+    stats.min = Math.min(stats.min, value);
+    stats.max = Math.max(stats.max, value);
+    controllers.set(controller, stats);
+  }
+  return [...controllers].sort(([a, x], [b, y]) => y.count - x.count || a - b).slice(0, 8)
+    .map(([controller, stats]) => ({ controller, ...stats }));
+}
+
+type Register = { start: number; end: number; low: number; high: number; median: number };
+
+function soundingRegisters(track: TrackSummary, group: Event[], from: number, to: number): Register[] {
+  const changes: { beat: number; pitch: number; delta: number }[] = [];
+  const defaultChannel = track.channel ?? track.sound_binding?.midi_channel;
+  const drumTrack = track.is_drums || track.role === 'drums' ||
+    track.sound_binding?.preset_id?.toLowerCase().includes('drum');
+  const hasDrumChannel = defaultChannel === 9 || track.notes?.some(note => note.channel === 9);
+  if (drumTrack && !hasDrumChannel) return [];
+  for (const { note, role } of group) {
+    const channel = note.channel ?? defaultChannel;
+    if (channel === 9 || channel === undefined && (drumTrack || role === 'drums' || role === 'rhythm')) continue;
+    changes.push({ beat: Math.max(from, note.start), pitch: note.pitch, delta: 1 },
+      { beat: Math.min(to, note.start + note.length), pitch: note.pitch, delta: -1 });
+  }
+  changes.sort((a, b) => a.beat - b.beat);
+  const active = new Array<number>(128).fill(0);
+  const registers: Register[] = [];
+  let count = 0;
+  for (const [i, { beat, pitch, delta }] of changes.entries()) {
+    active[pitch]! += delta;
+    count += delta;
+    const end = changes[i + 1]?.beat;
+    if (!count || end === undefined || end <= beat) continue;
+    let low = -1, high = 0, seen = 0, middleLow = -1, middleHigh = -1;
+    for (const [key, n] of active.entries()) {
+      if (!n) continue;
+      if (low < 0) low = key;
+      high = key;
+      seen += n;
+      if (middleLow < 0 && seen >= Math.ceil(count / 2)) middleLow = key;
+      if (middleHigh < 0 && seen > count / 2) middleHigh = key;
+    }
+    registers.push({ start: beat, end, low, high, median: (middleLow + middleHigh) / 2 });
+  }
+  return registers;
+}
+
+function compareRegisters(left: Register[], right: Register[]) {
+  let i = 0, j = 0, shared = 0, overlapping = 0, weightedOverlap = 0;
+  const deltas = new Map<number, number>();
+  while (i < left.length && j < right.length) {
+    const a = left[i]!, b = right[j]!;
+    const duration = Math.min(a.end, b.end) - Math.max(a.start, b.start);
+    if (duration > 0) {
+      shared += duration;
+      const intersection = Math.min(a.high, b.high) - Math.max(a.low, b.low) + 1;
+      if (intersection > 0) {
+        const union = Math.max(a.high, b.high) - Math.min(a.low, b.low) + 1;
+        overlapping += duration;
+        weightedOverlap += duration * intersection / union;
+      }
+      const delta = Math.abs(a.median - b.median);
+      deltas.set(delta, (deltas.get(delta) ?? 0) + duration);
+    }
+    if (a.end <= b.end) i++;
+    if (b.end <= a.end) j++;
+  }
+  if (!shared) return;
+  let cumulative = 0;
+  const median = [...deltas].sort(([a], [b]) => a - b).find(([, duration]) => (cumulative += duration) >= shared / 2);
+  return { shared_beats: round(shared), overlapping_beats: round(overlapping),
+    overlap_ratio: round(weightedOverlap / shared), median_pitch_delta: median?.[0] ?? 0 };
 }
 
 function reviewVoices(summary: SessionSummary, events: Event[], scope: Scope) {
@@ -57,10 +132,20 @@ function reviewVoices(summary: SessionSummary, events: Event[], scope: Scope) {
     group.push(event);
     groups.set(event.trackId, group);
   }
+  const tracks = new Map(summary.tracks.filter(t => t.kind === 'midi').map(t => [t.track_id, t]));
+  const trackIds = [...tracks.keys()].sort((a, b) =>
+    Number(groups.has(b)) - Number(groups.has(a)) || a.localeCompare(b));
   const lead = events.filter(e => e.role === 'lead' && e.note.start < to && e.note.start + e.note.length > from)
     .map(e => e.note).sort((a,b) => a.start - b.start);
   const leadStarts = new Set(lead.map(n => n.start));
-  const voices = [...groups].sort(([a], [b]) => a.localeCompare(b)).map(([track_id, group]) => {
+  const registers = new Map<string, Register[]>();
+  const voices = trackIds.slice(0, 16).map(track_id => {
+    const group = groups.get(track_id) ?? [];
+    const track = tracks.get(track_id)!;
+    const role = group[0]?.role ?? track.role ?? track.role_hint ?? 'unassigned';
+    const velocity = velocitySummary(group.map(e => e.note).filter(n => n.start >= from));
+    const cc_summary = controllerSummary(track.cc ?? [], from, to);
+    registers.set(track_id, soundingRegisters(track, group, from, to));
     const starts = new Map<number, Note[]>();
     const lengths = new Map<number, number>();
     let low = 127, high = 0, across = 0, barline_releases = 0;
@@ -97,7 +182,7 @@ function reviewVoices(summary: SessionSummary, events: Event[], scope: Scope) {
     const mostRepeated = [...patterns.values()].sort((a, b) => b.length - a.length)[0] ?? [];
     const commonDurations = [...lengths].sort((a, b) => b[1] - a[1]);
     let interaction;
-    if (lead.length && group[0]!.role !== 'lead') {
+    if (lead.length && group.length && role !== 'lead') {
       const gestures = [...starts.values()].sort((a,b) => a[0]!.start - b[0]!.start);
       let during = 0, simultaneous = 0, cursor = 0;
       const examples: number[] = [];
@@ -109,7 +194,7 @@ function reviewVoices(summary: SessionSummary, events: Event[], scope: Scope) {
         if (!lead[cursor] || lead[cursor]!.start > at) continue;
         during++;
         if (examples.length < 3) examples.push(at);
-        if (near.length >= 3 || ['drums','rhythm'].includes(group[0]!.role ?? '')) continue;
+        if (near.length >= 3 || ['drums','rhythm'].includes(role)) continue;
         const sounding = lead[cursor]!;
         const n = notes.find(n => Math.abs(n.pitch - sounding.pitch) <= 2);
         if (n) {
@@ -121,10 +206,10 @@ function reviewVoices(summary: SessionSummary, events: Event[], scope: Scope) {
       }
       interaction = { during_lead: during, simultaneous, outside_lead: starts.size-during, examples, near };
     }
-    const connection = !['drums','rhythm'].includes(group[0]!.role ?? '')
+    const connection = group.length && !['drums','rhythm'].includes(role)
       ? phraseConnection(group.map(e => e.note),timeline).evidence : undefined;
-    return { track_id, connection, ...(interaction ? { interaction } : {}), role: group[0]!.role ?? 'unassigned', attacks: starts.size,
-      pitch_range: [low, high], cross_bar_attacks: across, barline_releases,
+    return { track_id, connection, ...(interaction ? { interaction } : {}), role, attacks: starts.size,
+      velocity, cc_summary, pitch_range: group.length ? [low, high] : null, cross_bar_attacks: across, barline_releases,
       occupied_bars: bars.size, most_repeated_bars: mostRepeated.length,
       repeated_bar_examples: mostRepeated.slice(0, 6),
       duration_modes: commonDurations.slice(0, 2).map(([duration, count]) => ({ beats: duration / 16, attacks: count })),
@@ -142,7 +227,21 @@ function reviewVoices(summary: SessionSummary, events: Event[], scope: Scope) {
     if (!prior || prior.note.start + prior.note.length <= event.note.start ||
         prior.trackId === event.trackId && prior.note.start + prior.note.length < event.note.start + event.note.length) prior = event;
   }
-  return { voices: voices.slice(0, 16), omitted_voices: Math.max(0, voices.length - 16), lead_handoffs };
+  const hasLead = voices.some(v => v.role === 'lead' && registers.get(v.track_id)!.length > 0);
+  const pairs = voices.flatMap((a, index) => voices.slice(index + 1).flatMap(b => {
+    if (hasLead && a.role !== 'lead' && b.role !== 'lead') return [];
+    const metrics = compareRegisters(registers.get(a.track_id)!, registers.get(b.track_id)!);
+    if (!metrics) return [];
+    const [owner, other] = a.role === 'lead' ? [b, a] : [a, b];
+    return [{ owner: owner.track_id, track_id: other.track_id, ...metrics }];
+  })).sort((a, b) => b.overlapping_beats - a.overlapping_beats || b.shared_beats - a.shared_beats).slice(0, 4);
+  return {
+    voices: voices.map(voice => ({
+      ...voice,
+      register_overlap: pairs.filter(pair => pair.owner === voice.track_id).map(({ owner, ...pair }) => pair),
+    })),
+    omitted_voices: Math.max(0, trackIds.length - voices.length), lead_handoffs,
+  };
 }
 
 // A bounded observation, not a quality score. Preserve absolute beats for locating the evidence.
@@ -193,19 +292,7 @@ export function reviewPhrases(summary: SessionSummary, events: Event[], scope: S
     const near = !repeat && count >= 4 && matched / count >= 0.75;
     const motif = same(a[0]!, b[0]!) && same(a[1]!, b[1]!);
     const inRange = backing.filter(e => e.note.start >= start && e.note.start < end);
-    // Only expose complete monophonic interior bars over stable backing. No clip or CC replacement.
-    const development = bars === 4 && (repeat || near) ? [1, 2].flatMap(offset => {
-      const from = split + offset * bpb, to = from + bpb;
-      const group = lead.filter(n => n.start < to && n.start + n.length > from);
-      if (group.length < 3 || group.length > 8 || group.some((n, i) =>
-        n.start < from || n.start + n.length > (group[i + 1]?.start ?? to))) return [];
-      const tones = new Set(backing.filter(e => e.note.start < to && e.note.start + e.note.length > from)
-        .map(e => e.note.pitch % 12));
-      if (tones.size < 2 || tones.size > 4 || group.some(n => !tones.has(n.pitch % 12))) return [];
-      return [{ start_beat: from, end_beat: to, events: group.map(({ start, length, pitch, velocity, channel }) =>
-        ({ start, length, pitch, velocity, channel })) }];
-    }) : [];
-    const rhythm = reviewRhythm(lead, backing, start, bpb, bars);
+    const rhythm = reviewRhythm(lead, start, bpb, bars);
     const attacks = [...new Set(inRange.map(e => tick(e.note.start)))];
     const leadAttacks = new Set([...a, ...b].map(n => tick(n.start)));
     const gaps = leadRests(lead, { start, end }).gaps.filter(g => g.lastPitch !== undefined);
@@ -213,24 +300,18 @@ export function reviewPhrases(summary: SessionSummary, events: Event[], scope: S
     const nearLead = inRange.filter(e => e.role !== 'bass' && b.some(n =>
       Math.abs(n.pitch - e.note.pitch) <= 2 &&
       Math.min(n.start + n.length, e.note.start + e.note.length, end) - Math.max(n.start, e.note.start) >= 0.5));
-    const tail = b.slice(-2);
-    const isolated = !lead.some(n => !tail.includes(n) && n.start < end && n.start + n.length > tail[0]!.start);
     return {
       start_bar: bar, split_bar: bar + bars, end_bar: bar + 2 * bars, end_beat: end,
       lead_track_id: leads[0]!.trackId, backing_track_ids: [...new Set(inRange.map(e => e.trackId))].slice(0, 8),
       matched_attacks: matched, compared_attacks: count,
       ...(transposed ? { transposed_by: shift } : {}),
       ...rhythm,
-      ...(!rhythm?.answer_context && development.length ? { development_bars: development } : {}),
       lead_relation: repeat ? 'repeat' : near ? 'near_repeat' : motif ? 'varied_return' : 'different',
       same_ending: same(a.at(-1)!, b.at(-1)!),
       backing_attacks: attacks.length, shared_attacks: attacks.filter(t => leadAttacks.has(t)).length,
       rests: gaps.length, answered_rests: answers.length,
       near_lead_notes: nearLead.length, near_lead_track_ids: [...new Set(nearLead.map(e => e.trackId))].slice(0, 8),
       open_rest: gaps.find(g => g.start >= split && !answers.includes(g)),
-      ...(repeat && isolated && tail[0]!.start + tail[0]!.length <= tail[1]!.start &&
-        tail[1]!.start + tail[1]!.length <= end ? { ending: tail.map(({ start, length, pitch, velocity, channel }) =>
-          ({ start, length, pitch, velocity, channel })) } : {}),
     };
   };
   let focus: ReturnType<typeof compare>;
@@ -256,7 +337,7 @@ export function reviewPhrases(summary: SessionSummary, events: Event[], scope: S
   const comparison = { ...identity, status: 'compared' as const, ...focus };
   const response_overlap = identity.voices.find(v => v.role === 'response' && v.attacks >= 2 &&
     v.interaction && v.interaction.during_lead > v.attacks / 2 && comparison.backing_track_ids.includes(v.track_id));
-  return { ...comparison, options: phraseOptions(comparison), response_overlap,
+  return { ...comparison, response_overlap,
     close_register: focus.near_lead_notes >= 2,
     shared_attack_pressure: focus.backing_attacks > 0 && focus.shared_attacks >= focus.backing_attacks / 2 &&
       focus.rests > focus.answered_rests };

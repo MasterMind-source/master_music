@@ -315,6 +315,7 @@ export class McpCapabilityPort implements CapabilityPort {
     const summary = request.operation === "session_summary" || request.operation === "inspect_view" || request.operation === "inspect";
     const result = rawResult && typeof rawResult === "object" && !audioRequest && !summary && !render && rawResult.revision === undefined && this.revision > 0 ?
       { ...rawResult, revision: this.revision } : rawResult;
+    const inferredRevision = rawResult?.revision === undefined && typeof result?.revision === "number";
     this.history.push({ operation: request.operation, tool, result: redactSecretsAndHostPaths(result) });
     if (!audioRequest && status === "succeeded" && typeof result?.session_id === "string" &&
       (!summary || !this.sessionId || this.sessionId === result.session_id)) this.sessionId = result.session_id;
@@ -324,6 +325,7 @@ export class McpCapabilityPort implements CapabilityPort {
     return {
       operation_id: operationId, operationId, status, summary: result?.error_code ?? `${tool} completed`,
       revision: !audioRequest && typeof result?.revision === "number" ? result.revision : undefined,
+      ...(inferredRevision ? { revision_confirmed: false } : {}),
       relativeArtifact: typeof result?.artifact === "string" ? result.artifact : undefined,
       result, error_code: result?.error_code, error_category: result?.error_category,
       retryable: result?.retryable, recovery_hint: result?.recovery_hint, rollback_status: result?.rollback_status,

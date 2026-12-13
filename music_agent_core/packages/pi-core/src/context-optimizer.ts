@@ -151,7 +151,7 @@ function compactBatchPayload(payload: Record<string, unknown>): Record<string, u
       "lifted_count",
       "generated_notes",
       "bpm",
-      "origin_review", "placement", "sketch_review", "realization_review", "composition_review", "section_flow", "midi_after_sections", "motif_comparison", "phrase_review", "phrase_decision",
+      "section_flow", "midi_after_sections", "motif_comparison", "phrase_review",
       "stem_count",
       "restored",
       "flag_codes",
@@ -373,7 +373,7 @@ const ANALYZE_KEYS = [
     "silent_ratio", "silent_segments", "stereo_balance_db", "coarse_spectrum_energy",
     "timeline", "analyzed_bars", "track_count", "total_notes", "total_cc", "tracks",
     "register_overlaps", "low_end_crowding", "measured_facts", "profile", "technical_flags",
-    "origin_review", "placement", "sketch_review", "realization_review", "composition_review", "section_flow", "midi_after_sections", "motif_comparison", "session_id", "revision", "section_count", "wav_analyzed", "macro_metrics", "diagnostic_flags", "flag_codes", "thresholds_used", "lead_checks",
+    "section_flow", "midi_after_sections", "motif_comparison", "session_id", "revision", "section_count", "wav_analyzed", "macro_metrics", "diagnostic_flags", "flag_codes", "thresholds_used", "lead_checks",
     "error_code", "error_category", "recovery_condition", "recovery_hint", "stems",
     ...ANALYSIS_EVIDENCE_KEYS,
 ];
@@ -503,7 +503,7 @@ export function compactToolPayload(toolName: string, payload: Record<string, unk
   const compact = Object.hasOwn(TOOL_PAYLOAD_COMPACTORS, toolName) ? TOOL_PAYLOAD_COMPACTORS[toolName] : undefined;
   const keys = Object.hasOwn(TOOL_PAYLOAD_KEYS, toolName) ? TOOL_PAYLOAD_KEYS[toolName] : undefined;
   const result = compact ? compact(payload) : keys ? pickDefined(payload, keys) : compactGeneric(toolName, payload);
-  Object.assign(result, pickDefined(payload, [...ERROR_KEYS, "phrase_review", "phrase_decision"]));
+  Object.assign(result, pickDefined(payload, [...ERROR_KEYS, "phrase_review"]));
   return redactSecretsAndHostPaths(result) as Record<string, unknown>;
 }
 

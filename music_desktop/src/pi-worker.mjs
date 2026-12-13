@@ -337,57 +337,6 @@ function modelSummary(adapter, model, source, options) {
   ).finally(() => controller.abort());
 }
 
-// Only project standalone proposal and development requests on the same revision.
-// Invalid input may be corrected first. Retain the errors and never modify history.
-export function selectionView(current) {
-  const [user] = current;
-  if (user?.role !== "user" || user.correction || current.length < 3 || current.length % 2 !== 1) return;
-  const errors = [];
-  let gestures, sources, revision, pending;
-  for (let i = 1; i < current.length; i += 2) {
-    const author = current[i], receipt = current[i + 1];
-    if (author.role !== "assistant" || receipt.role !== "toolResult" ||
-        receipt.toolName !== "music_analyze" || !Array.isArray(author.content)) return;
-    const calls = author.content.filter(part => part.type === "toolCall");
-    if (calls.length !== 1 || calls[0].id !== receipt.toolCallId || calls[0].name !== "music_analyze") return;
-    const mode = calls[0].arguments?.mode;
-    if (!pending) pending = mode === "gestures" ? "gestures" : "origins";
-    if (mode !== pending) return;
-    let result;
-    try { result = JSON.parse(receipt.content[0].text); } catch { return; }
-    if (i > 1 && (!Number.isInteger(revision) || result?.revision !== revision)) return;
-    revision = result?.revision;
-    if (receipt.isError && i + 2 < current.length) {
-      if (result?.status !== "failed" || result.error_category !== "invalid_input" ||
-          !Number.isInteger(result.revision) || !result.error_code) return;
-      errors.push({ revision: result.revision, error_code: result.error_code });
-      continue;
-    }
-    const cards = mode === "gestures" ? result?.origin_review?.gestures : result?.origin_review?.independent;
-    if (receipt.isError || result?.status !== "succeeded" || !Array.isArray(cards) || cards.length < 2 || cards.some(card => !card || typeof card !== "object")) return;
-    const prior = sources ?? gestures;
-    const key = sources ? "source_ref" : "gesture_ref";
-    if (prior && (new Set(prior).size !== prior.length || prior.length !== cards.length ||
-        !prior.every(ref => ref && cards.some(card => card[key] === ref)))) return;
-    if (i + 2 < current.length) {
-      if (mode === "develop") return;
-      if (mode === "gestures") gestures = cards.map(card => card.gesture_ref);
-      else sources = cards.map(card => card.origin_ref);
-      pending = gestures && !sources ? "origins" : "develop";
-      continue;
-    }
-    const stage = mode === "gestures"
-      ? "仅有运动草图。先看两线的起奏顺序、轮廓、重叠和共同留白。单独调用 music_analyze(mode=origins)，各案用 gesture_ref 关联，以实际半音偏移和时值写出主题、伴奏和发展。可按音乐需要改变草图。"
-      : sources
-      ? "各案已推演。现在独立评选，用 place 同时提交所选卡片的 origin_ref 和完整 intervals 作为 choice_intervals，随后继续创作。"
-      : "候选已生成。独立评选前先单独调用 music_analyze(mode=develop)，用 developments 为每个 origin_ref 推演可能的收束音符 arrival、由材料发展出的全曲 arc 和所需音色 palette。暂不取舍。";
-    // Only the current references are actionable in the isolated decision.
-    const view = { cards: mode === "gestures" ? cards : cards.map(({source_ref, gesture_ref, ...card}) => card), errors,
-      contrasts: result.origin_review.contrasts };
-    return [user, userMessage(xml("independent_origins", view) + "\n" + stage)];
-  }
-}
-
 export function createRequestStream(
   adapter,
   message,
@@ -453,11 +402,7 @@ export function createRequestStream(
     let attempt = 0;
     let firstResponseMs = firstByteMs;
     const overflowBudgets = [1024, 256];
-    const [system, ...original] = context.messages;
-    const selection = requestNumber >= 2 && initialHistory.length === 0 && !compaction &&
-      !message.readOnly && !interruptedWrite && !uncertainWrite && !needsRecoveryPlanning &&
-      message.state.track_count === 0 && !message.state.sections?.length && selectionView(original);
-    const current = selection || original;
+    const [system, ...current] = context.messages;
     function requestContext(requestHistory = history === initialHistory ? retryHistory : history) {
       const declarations = system.toolsAdded ? {
         ...system, content: focused ? systemPrompt(message.replyStyle, true, message.config.skills, message.readOnly, message.config.ptc !== false) : system.content,
@@ -566,7 +511,7 @@ export function createRequestStream(
         const lowEffort = !explicitEffort && focused && lowEffortAllowed && !needsRecoveryPlanning && !uncertainWrite && !interruptedWrite && !options.reasoning;
         let firstContent = true;
         send({ type: "stage", message: toolReturned ? "工具已返回，等待模型响应" : "等待模型响应" });
-        mark("model-start", { lowEffort, independentSelection: !!selection });
+        mark("model-start", { lowEffort });
         try {
           const firstByteBy = Date.now() + firstResponseMs;
           const stream = await withDeadline(

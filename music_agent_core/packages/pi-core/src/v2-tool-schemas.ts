@@ -88,7 +88,7 @@ export const v2ToolDescriptions: Record<V2MusicToolName, string> = {
   music_audition_render:
     "Control realtime transport audition and export WAV/stems/MIDI. Actions: audition (transport_action: play/pause/stop/seek/loop/status), export_wav (artifact + optional range), export_stem (track_id + artifact), export_all_stems (directory), export_midi (artifact).",
   music_analyze:
-    "gestures → origins → develop(developments) → place(origin_ref,choice_intervals,root_pitch,unit_beats,choice_reason). origins & arrival: [relative semitones/null rest,span], ≥2 notes. realization: sketch_ref, sections(lead_track_id,companion_track_id,entry_beat?). audio: artifact. audio_transcribe: optional output_artifact MIDI draft. audio_read: artifact or authorized ref:// reference_path without session_id, outside batch. midi: range, phrase_roles, phrase_intent. form_audit: sections(name,start_bar,end_bar), optional WAV artifact, export_meta, thresholds. stem_audit: stopped transport, optional range, section_id, track_ids, balance_policy.",
+    "audio: artifact. audio_transcribe: optional output_artifact MIDI draft. audio_read: artifact or authorized ref:// reference_path without session_id, outside batch. midi: range, phrase_roles. form_audit: sections(name,start_bar,end_bar), optional WAV artifact, export_meta, thresholds. stem_audit: stopped transport, optional range, section_id, track_ids, balance_policy.",
   music_batch:
     "Execute multiple music_* tool calls in one round-trip. Pass steps as an array of flat objects {op: \"music_<tool>\", ...toolArgs}.",
 };
@@ -125,22 +125,6 @@ const audioAnalysisFields = {
   meter_hint: audioMeterSchema,
   start_seconds: { type: "number", minimum: 0 },
   end_seconds: { type: "number", exclusiveMinimum: 0 },
-};
-
-const sketchTurn = {type:"object",description:"Change vs previous section.",properties:{
-            layers:{type:"string",enum:["increase","decrease"]},attacks:{type:"string",enum:["increase","decrease"]},
-            rest:{type:"string",enum:["increase","decrease"]},handoff:{type:"boolean"},
-          }};
-const voicePath = {type:"array",description:"[relative bars,...active voice IDs] per section",items:{type:"array",items:{type:"integer",minimum:1}}};
-const gestureLine = {type:"array",items:{type:["number","null"]}};
-const relativeLine = {
-  type:"array", minItems:2, maxItems:64,
-  items:{type:"array", minItems:2, maxItems:2, items:{type:["number","null"]}},
-};
-const sketchLineFields = {
-          pitches:{type:"array",minItems:2,maxItems:64,items:{type:"integer",minimum:0,maximum:127}},
-          starts:{type:"array",minItems:2,maxItems:64,items:{type:"number",minimum:0,maximum:1024}},
-          lengths:{type:"array",minItems:2,maxItems:64,items:{type:"number",exclusiveMinimum:0,maximum:1024}},
 };
 
 export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
@@ -514,7 +498,7 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
   music_analyze: {
     type: "object",
     properties: {
-      mode: { type: "string", enum: ["audio", "audio_read", "audio_transcribe", "midi", "gestures", "origins", "develop", "place", "sketch", "realization", "style_profile", "form_audit", "stem_audit"] },
+      mode: { type: "string", enum: ["audio", "audio_read", "audio_transcribe", "midi", "style_profile", "form_audit", "stem_audit"] },
       session_id: { type: "string" },
       artifact: { type: "string" },
       reference_path: { type: "string" },
@@ -525,34 +509,8 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
       overwrite: { type: "boolean" },
       detail_level: { type: "string", enum: ["compact", "standard"] },
       phrase_roles: { type: "object", additionalProperties: { type: "string", enum: ["lead", "response", "harmony", "bass", "rhythm", "unassigned"] } },
-      gestures:{type:"array",minItems:2,maxItems:4,description:"Flat [direction,span,...]. First sound 0, then up 1, down -1, same 0, rest null. Positive spans, ≥2 notes.",items:{
-        type:"object",required:["theme","companion"],properties:{theme:gestureLine,companion:gestureLine,arc:voicePath}}},
-      origins:{type:"array",minItems:2,maxItems:4,items:{type:"object",
-        required:["theme","continuation","companion"],
-        properties:{
-          gesture_ref:{type:"string"},arc:voicePath,
-          theme:relativeLine,continuation:relativeLine,companion:relativeLine,turn:sketchTurn,
-          name:{type:"string"},idea:{type:"string"},color:{type:"string"},
-        }}},
-      developments:{type:"array",items:{type:"object",required:["origin_ref","arrival","arc"],properties:{
-        origin_ref:{type:"string"},arrival:relativeLine,arc:voicePath,palette:{type:"array",items:{type:"string"}},
-      }}},
-      choice_intervals:{type:"array",items:{type:"integer"}},
-      origin_ref:{type:"string"}, root_pitch:{type:"integer",minimum:0,maximum:127},
-      unit_beats:{type:"number",exclusiveMinimum:0}, choice_reason:{type:"string"},
-      sketch_ref: { type: "string" },
-      sketches: {type:"array",minItems:2,maxItems:4,items:{type:"object",required:["pitches","starts","lengths"],
-        properties:{
-          palette:{type:"array",minItems:1,maxItems:32,items:{type:"string"},description:"Timbre labels only."},
-          name:{type:"string",maxLength:128},
-          turn: sketchTurn,
-          ...sketchLineFields,
-          companion:{type:"object",required:["pitches","starts","lengths"],properties:sketchLineFields},
-          continuation:{type:"object",required:["pitches","starts","lengths"],properties:sketchLineFields},
-        }}},
       motif_pair: { type: "array", minItems: 2, maxItems: 2, items: { type: "object", required: ["track_id","start_bar","end_bar"],
         properties: { track_id: { type: "string" }, start_bar: { type: "integer", minimum: 0 }, end_bar: { type: "integer", minimum: 1 } } } },
-      phrase_intent: { type: "string", enum: ["preserve", "verify"] },
       track_id: { type: "string" },
       start_bar: { type: "number", minimum: 0 },
       end_bar: { type: "number", exclusiveMinimum: 0 },
@@ -565,8 +523,6 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
       clip_threshold: { type: "number", exclusiveMinimum: 0, maximum: 1 },
       sections: { type: "array", items: { type: "object", properties: {
         name: {type:"string"}, start_bar:{type:"number",minimum:0}, end_bar:{type:"number",exclusiveMinimum:0},
-        check_turn:{type:"boolean",description:"Compare turn."},
-        lead_track_id:{type:"string"}, companion_track_id:{type:"string"}, entry_beat:{type:"number",minimum:0},
       } } },
       export_meta: { type: "object" },
       thresholds: { type: "object" },

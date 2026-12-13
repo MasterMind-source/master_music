@@ -29,6 +29,8 @@ export interface CapabilityResponse {
   readonly relativeArtifact?: string;
   readonly summary: string;
   readonly revision?: number;
+  /** False when the port inferred the revision from the mutation rather than receiving it. */
+  readonly revision_confirmed?: boolean;
   readonly result?: unknown;
   readonly error_code?: string;
   readonly error_category?: string;

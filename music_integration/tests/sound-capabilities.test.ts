@@ -167,7 +167,10 @@ test('real stem windows distinguish silent samples from unknown attribution and 
   const {track_id}=await service.invoke('music_arrange',{action:'create_track',name:'A',kind:'midi'});
   await assert.rejects(service.invoke('music_project',set),{code:'meter_map_requires_empty_lite_project'});
   await service.invoke('music_sound',{action:'bind',track_id,sound_id:'sf2.fluidr3_gm',preset_id:'gm.piano'});
-  await service.invoke('music_arrange',{action:'edit_midi',track_id,notes:[note(65),note(70,80,1),note(64,80,6),note(69,80,7)]});
+  const written = await service.invoke('music_arrange', {
+    action: 'edit_midi', track_id, notes: [note(65), note(70,80,1), note(64,80,6), note(69,80,7)],
+  });
+  assert.deepEqual(written.written_range, { start_bar: 0, end_bar: 3 });
   const motif_pair=[{track_id,start_bar:0,end_bar:1},{track_id,start_bar:2,end_bar:3}];
   const r=await service.invoke('music_analyze',{mode:'midi',motif_pair});
   assert.equal(r.motif_comparison.intervals,1);
@@ -177,32 +180,4 @@ test('real stem windows distinguish silent samples from unknown attribution and 
   assert.equal(stems.stems[0].note_evidence.windows,2);
   assert.equal(stems.stems[0].note_evidence.below_threshold,0);
   assert.equal(stems.revision,r.revision);
-});
-
-test('uncommitted sketches compare relative material on a real blank project and never enter history', async t => {
-  const workspace=await fs.mkdtemp(path.resolve('.tmp-sketch-'));
-  const s=new MusicService({workspace,binary:process.env.HME_BINARY ?? path.resolve(import.meta.dirname,'../../music_engine/target/release/music-engine'),backend:'dummy',engineKind:'lite'});
-  t.after(async()=>{await s.close();await fs.rm(workspace,{recursive:true,force:true});});
-  await s.start();
-  await s.invoke('music_project',{action:'create',name:'Blank'});
-  const before=await s.invoke('music_inspect',{view:'summary'});
-  const a={palette:['voice','reed'],pitches:[64,62,63],starts:[0,1,1.75],lengths:[.5,.75,.25]};
-  const b={palette:['reed','mallet'],pitches:[71,69,70],starts:[.5,2.5,4],lengths:[1,1.5,.5]};
-  const read=(sketches:unknown[])=>s.invoke('music_analyze',{mode:'sketch',sketches});
-  const continuation={pitches:b.pitches,starts:b.starts,lengths:b.lengths};
-  const {sketch_review}=await read([{...a,name:'original',continuation},b]);
-  assert.equal(sketch_review.profiles[0].development.intervals,1);
-  assert.equal(sketch_review.profiles[0].development.rhythm,1);
-  assert.equal(sketch_review.profiles[1].development,undefined);
-  await assert.rejects(read([{...a,continuation:{...continuation,starts:[0,0,4]}},b]));
-  const p=sketch_review.pairs[0];
-  assert.equal(p.palette_overlap,.333);
-  assert.deepEqual([p.contour,p.intervals,p.rhythm,p.durations],[1,1,1,1]);
-  await assert.rejects(read([a,{...b,starts:[0,0,1]}]));
-  await assert.rejects(read([a,{...b,lengths:[.5]}]));
-  await assert.rejects(read([a,{...b,pitches:[-1,60,70]}]));
-  const after=await s.invoke('music_inspect',{view:'summary'});
-  assert.equal(after.revision,before.revision);
-  assert.deepEqual(after.edit_history,before.edit_history);
-  assert.deepEqual(after.tracks,[]);
 });
