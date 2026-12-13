@@ -16,6 +16,7 @@ export interface ProtectionInput {
   startBeat: number;
   endBeat: number;
   artifactBefore?: string[];
+  preserveTargetCc?: boolean;
 }
 
 const stable = (v: any): string =>
@@ -23,12 +24,12 @@ const stable = (v: any): string =>
 
 function notesOutside(t?: TrackSummary, start = 0, end = 0) {
   return (t?.notes ?? [])
-    .filter((n: Note) => n.start + n.length <= start || n.start >= end)
-    .map((n) => ({ pitch: n.pitch, start: n.start, length: n.length, velocity: n.velocity }));
+    .filter((n: Note) => n.start < start || n.start + n.length > end)
+    .map((n) => ({ pitch: n.pitch, start: n.start, length: n.length, velocity: n.velocity, channel: n.channel }));
 }
 
 function allNotes(t?: TrackSummary) {
-  return (t?.notes ?? []).map((n) => ({ pitch: n.pitch, start: n.start, length: n.length, velocity: n.velocity }));
+  return (t?.notes ?? []).map((n) => ({ pitch: n.pitch, start: n.start, length: n.length, velocity: n.velocity, channel: n.channel }));
 }
 
 function ccOutside(t?: TrackSummary, start = 0, end = 0) {
@@ -75,9 +76,10 @@ export function protectionDiff(i: ProtectionInput): ProtectionDiff[] {
   });
 
   const hasExpression = [...bt, ...at].some((t) => Array.isArray(t.cc));
+  const targetCc = (track?: TrackSummary) => i.preserveTargetCc ? allCc(track) : ccOutside(track, i.startBeat, i.endBeat);
   const exprPassed =
     !hasExpression ||
-    (stable(ccOutside(targetB, i.startBeat, i.endBeat)) === stable(ccOutside(targetA, i.startBeat, i.endBeat)) &&
+    (stable(targetCc(targetB)) === stable(targetCc(targetA)) &&
       nonTargets.every((t) => stable(allCc(t)) === stable(allCc(nonAfter.find((x) => x.track_id === t.track_id)))));
   diffs.push({
     kind: 'expression',
@@ -130,6 +132,8 @@ export function protectionDiff(i: ProtectionInput): ProtectionDiff[] {
   delete metaA.dirty;
   delete metaB.transport;
   delete metaA.transport;
+  delete metaB.edit_history;
+  delete metaA.edit_history;
   diffs.push({
     kind: 'project_meta',
     passed: stable(metaB) === stable(metaA),

@@ -87,6 +87,7 @@ fn read_op(op: &str, q: &Value) -> bool {
             | "discover_sounds"
             | "sound_search"
             | "sound_validate"
+            | "sound_mapping"
             | "sound_pack_list"
             | "sound_pack_get"
             | "session_summary"
@@ -402,7 +403,7 @@ impl Engine {
         self.catalog.refresh()?;
         let capabilities: Value = serde_json::from_str(include_str!("capabilities.json")).unwrap();
         let mut result =
-            json!({"engine_version":"music-engine-0.1.0","desktop_edit":{"version":1,"query":"clip_query","transaction":"desktop_edit","velocity_patch":true,"range_preview":true,"scoped_inspection":true},"protocol":{"name":"stdio-jsonl","draft_version":"0.1"},"backend":{"mode":"Dummy","realtime_audition":{"availability":"unavailable","reason":"Dummy backend selected; realtime audition is disabled"},"offline_export":{"availability":"available","reason":"native SF2, WavKit and SFZ, DSP, WAV/FLAC and SMF1 offline rendering"}},"capabilities":capabilities["capabilities"],"sound_capabilities":capabilities["sound_capabilities"],"sound_catalog":self.catalog.public(),"error_model":{"categories":["precondition","unavailable","invalid_input","conflict","execution_failed","uncertain"],"fields":["error_code","error_category","retryable","recovery_hint"]},"limitations":["single writer per directory project","SF2, WavKit and SFZ offline synthesis","native DSP; parameters aligned to Wave 0 TTL","Dummy transport; realtime audition unavailable","OxiSynth internal 64-sample scheduling granularity"]});
+            json!({"engine_version":"music-engine-0.1.0","sound_mapping":{"version":1},"desktop_edit":{"version":1,"query":"clip_query","transaction":"desktop_edit","velocity_patch":true,"range_preview":true,"scoped_inspection":true,"undoable_midi_range":true},"protocol":{"name":"stdio-jsonl","draft_version":"0.1"},"backend":{"mode":"Dummy","realtime_audition":{"availability":"unavailable","reason":"Dummy backend selected; realtime audition is disabled"},"offline_export":{"availability":"available","reason":"native SF2, WavKit and SFZ, DSP, WAV/FLAC and SMF1 offline rendering"}},"capabilities":capabilities["capabilities"],"sound_capabilities":capabilities["sound_capabilities"],"sound_catalog":self.catalog.public(),"error_model":{"categories":["precondition","unavailable","invalid_input","conflict","execution_failed","uncertain"],"fields":["error_code","error_category","retryable","recovery_hint"]},"limitations":["single writer per directory project","SF2, WavKit and SFZ offline synthesis","native DSP; parameters aligned to Wave 0 TTL","Dummy transport; realtime audition unavailable","OxiSynth internal 64-sample scheduling granularity"]});
         result["midi_export"] = json!({"range":true});
         Ok(result)
     }
@@ -594,6 +595,7 @@ impl Engine {
             "sound_catalog" | "catalog_list" | "discover_sounds" | "sound_search"
             | "sound_register" | "sound_update" | "sound_remove" | "sound_scan"
             | "sound_validate" => self.catalog.handle(op, q),
+            "sound_mapping" => self.catalog.mapping(q),
             "sound_preview" => {
                 if self.session.is_some() {
                     return err("SESSION_ALREADY_OPEN");

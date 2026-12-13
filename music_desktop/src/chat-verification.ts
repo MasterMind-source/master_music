@@ -95,9 +95,10 @@ export function missingReceipt(text: string, answer: string, snapshot: TurnSnaps
   // gain parser. Explanations, prohibitions and hypothetical examples are not.
   for (const clause of text.split(/[。！？!?；;，,\n]/)) {
     if (/(?:不要|无需|不必|不用|如何|怎么|如果|假设|do not|don't|how to|what if)/i.test(clause)) continue;
-    const explicit = clause.match(/(?:调用|使用|执行|用|call|invoke|run)\s*[`「]?\s*(music_(?:inspect|project|arrange|revise|mix|sound|batch|style|analyze|audition_render))\b(?:[`」]?\s*[(（.]\s*(?:(?:view|action)\s*[:=]\s*)?['"`]?([a-z][a-z0-9_]*))?/i);
+    const explicit = clause.match(/(?:调用|使用|执行|用|call|invoke|run)\s*[`「]?\s*(music_(?:inspect|project|arrange|revise|mix|sound|batch|style|analyze|audition_render))\b(?:[`」]?\s*[(（.]\s*(?:(?:view|action|mode)\s*[:=]\s*)?['"`]?([a-z][a-z0-9_]*))?/i);
     if (explicit && !receipts.some(c => c.name === explicit[1] && (!explicit[2] ||
-        c.arguments.action === explicit[2] || c.arguments.view === explicit[2])))
+        (c.name === "music_analyze" ? c.arguments.mode === explicit[2] :
+          c.arguments.action === explicit[2] || c.arguments.view === explicit[2]))))
       return "没有收到 " + explicit[1] + (explicit[2] ? "." + explicit[2] : "") + " 的成功回执";
   }
   const query = /(?:用|调用|执行|查询|列出|查看|报告|统计|数一下).*(?:checkpoint_list|检查点(?:数量|列表|个数))|(?:list|count) (?:the )?checkpoints/i;

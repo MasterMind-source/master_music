@@ -111,7 +111,7 @@ export function buildContextWithSystemHook(options: MusicContextOptions) {
     const contextWindow = ctx?.model?.contextWindow ?? 0;
     if (options.onContextOccupancy && contextWindow > 0) {
       const serializedChars = JSON.stringify(context.messages).length;
-      options.onContextOccupancy(Number((serializedChars / (contextWindow * 4) * 100).toFixed(2)));
+      options.onContextOccupancy(Number((serializedChars * 100 / (contextWindow * 4)).toFixed(2)));
     }
     return { messages: context.messages };
   };

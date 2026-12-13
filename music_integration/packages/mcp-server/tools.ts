@@ -1,6 +1,15 @@
+import { compareMotion, motionOf, type Gesture } from '../core/formation.js';
+import { balanceOption } from '../core/balance-option.js';
+import { compositionReview } from '../core/composition-review.js';
+import { phraseConnection } from '../core/phrase-connection.js';
+import { presetIndex } from '../core/sound-capabilities.js';
+import { compareOrigins, independentCard, placeOrigin, verifyChoice, type Origin } from '../core/origins.js';
+import { reviewCoverage, reviewRealization } from '../core/realization.js';
+import { compareMotifs, compareSketches, type Sketch } from '../core/motif-comparison.js';
 import { ReferenceBundleLibrary, extractReferenceBundle, referenceCalibrationSchema, referenceIdSchema } from '../core/reference-bundle.js';
 import { referencePackMetadataSchema, suggestInstallablePacks, suggestReferencePacks, type ReferencePackMetadata } from '../core/reference-palette.js';
 import { loadOpenSoundIndex } from '../core/open-sound-index.js';
+import { SoundCapabilityIndex } from '../core/sound-capabilities.js';
 import { z } from 'zod';
 import { constants } from 'node:fs';
 import fs from 'node:fs/promises';
@@ -10,7 +19,7 @@ import { EngineAdapter, type AdapterOptions } from '../core/engine-adapter.js';
 import { ControlChange, IntegrationError, Note, TrackSummary, sanitizeError, type SoundResourceDiagnostics } from '../core/contracts.js';
 import { Sandbox, validateTranscriptionFileName, type AudioSnapshotSource } from '../core/sandbox.js';
 import { ingestAudio, AudioDecodeProcessRegistry } from '../core/audio-ingest.js';
-import { measureAuditionPair } from '../core/audition-loudness.js';
+import { measureAuditionPair, measureEnsembleBalance } from '../core/audition-loudness.js';
 import { SubprocessGroupRegistry } from '../core/subprocess-groups.js';
 import { createAmtProviders } from '../core/amt-providers.js';
 import { readAudioWithBeatGrid } from '../core/audio-reader.js';
@@ -26,7 +35,7 @@ import {
   analyzeWavBuffer,
   analyzeMidiSummary,
   analyzeFormAudit,
-  analyzeStemAudibility,
+  analyzeStemAudibility, inspectNoteWindows,
   stemActivityWindows,
   linearToDbfs,
   StemActivity,
@@ -309,10 +318,10 @@ function inferRoleFromTrack(t: any): string {
   const preset = String(t.sound_binding?.preset_id ?? '').toLowerCase();
   const name = String(t.name ?? '').toLowerCase();
   if (ch === 9 || /drum|perc|kit/.test(name) || /drum/.test(preset)) return 'drums';
-  if (/lead|melody|flute|sax|trumpet|vocal|solo/.test(name)) return 'lead';
-  if (/bass/.test(name)) return 'bass';
-  if (/string|pad/.test(name)) return 'strings';
-  if (/harmony|chord|comping|accomp/.test(name)) return 'harmony';
+  if (/lead|melody|flute|sax|trumpet|vocal|solo|主旋律|主奏/.test(name)) return 'lead';
+  if (/bass|贝斯/.test(name)) return 'bass';
+  if (/string|pad|弦乐/.test(name)) return 'strings';
+  if (/harmony|chord|comping|accomp|和声|伴奏/.test(name)) return 'harmony';
   if (/flute|sax|trumpet|lead|vocal/.test(preset)) return 'lead';
   if (/bass/.test(preset)) return 'bass';
   if (/string|pad/.test(preset)) return 'strings';
@@ -460,10 +469,14 @@ export class MusicService {
   private referencedSessionId?: string;
   private closedSession?: string;
   private lastBlueprint?: { sessionId: string; revision: number; blueprint: StyleBlueprint };
+  private readonly gestures = new Map<string,{session:string; gesture:Gesture}>();
+  private readonly origins = new Map<string, {session:string; origin:Origin}>();
+  private readonly sketches = new Map<string, {session:string; sketch:Sketch}>();
   private readonly operationCache = new Map<string, OperationEntry>();
   private readonly arrangerOperations = new Map<string, OperationEntry>();
   private arrangerOperationSession?: string;
   private readonly transitionCache = new Map<string, { signature: string; fingerprint?: string; result?: any }>();
+  private readonly soundCapabilities: SoundCapabilityIndex;
   private readonly roleMaps = new Map<string, Map<string, string>>();
   private bassPreview?: BassPreview;
   private readonly setupBlueprints = new Map<string, {
@@ -478,6 +491,7 @@ export class MusicService {
 
   constructor(opts: ServiceOptions) {
     this.adapter = new EngineAdapter(opts);
+    this.soundCapabilities = new SoundCapabilityIndex(this.adapter);
     this.opts = { ...opts, engineKind: this.adapter.getConfiguredEngineKind() };
     this.sandbox = this.adapter.getSandbox();
     this.referenceBundles = new ReferenceBundleLibrary(this.sandbox.root);
@@ -498,6 +512,9 @@ export class MusicService {
     await this.invocationQueue;
     await this.clearBassPreview();
     this.setupBlueprints.clear();
+    this.sketches.clear();
+    this.origins.clear();
+    this.gestures.clear();
   }
 
   private requireDesktopEdits() {
@@ -591,14 +608,21 @@ export class MusicService {
     }
     const channel = track.sound_binding.midi_channel ?? 0;
     const offset = useExplicitChords ? start : 0;
+    const isLead = (t: TrackSummary) => (this.roleMaps.get(session)?.get(t.track_id) ?? inferRoleFromTrack(t)) === 'lead';
+    const leadNotes = state.tracks.some(isLead)
+      ? (await this.summary({ include_notes: true, start_bar: input.start_bar, end_bar: input.end_bar }))
+        .tracks.filter(isLead).flatMap((t: TrackSummary) => (t.notes ?? []).map(n => ({ ...n, start: n.start - offset })))
+      : [];
+    this.adapter.checkRevision(input.expected_revision);
     const recipe = renderGenericSeamSection(spec, blueprint, [{ track_id: track.track_id, role: 'bass', channel }],
-      { start: start - offset, end: end - offset });
+      { start: start - offset, end: end - offset }, { leadNotes });
     const notes = (recipe.tracks[0]?.notes ?? []).flatMap(note => {
       const from = Math.max(start, Math.round((note.start + offset) * 1920) / 1920);
       const to = Math.min(end, Math.round((note.start + note.length + offset) * 1920) / 1920);
       return to > from ? [{ pitch: note.pitch, start: from, length: to - from, velocity: note.velocity, channel }] : [];
     });
     if (!notes.length) throw new IntegrationError('precondition', 'empty_range_candidate');
+    await this.validateSoundCandidates(track, notes);
     await this.clearBassPreview();
     const id = crypto.randomUUID();
     const original = this.sandbox.safeArtifact(session, `artifacts/bass-preview-${id}-original.wav`);
@@ -652,6 +676,87 @@ export class MusicService {
     return { ...edited.steps[0], track_id, start_bar, end_bar, revision: this.adapter.getRevision(), session_id: preview.session };
   }
 
+  private rememberSketch(session:string, sketch:Sketch, index?:number) {
+    const ref = 'idea_' + crypto.createHash('sha256').update(JSON.stringify([session,index,sketch])).digest('hex').slice(0,16);
+    this.sketches.delete(ref);
+    this.sketches.set(ref,{session,sketch:structuredClone(sketch)});
+    if (this.sketches.size > 32) this.sketches.delete(this.sketches.keys().next().value!);
+    return ref;
+  }
+
+  private compareGestures(inputs?:Gesture[]) {
+    const session=this.currentSessionId();
+    if (!session) throw new IntegrationError('precondition','session_required');
+    if (!inputs) throw new IntegrationError('invalid_input','gestures_required');
+    // Domain errors must reach the caller as structured invalid_input, not as
+    // a generic SDK failure that loses the phase and earlier anonymous drafts.
+    for (const g of inputs) for (const line of [g.theme,g.companion]) {
+      const notes=line.filter(([d])=>d!==null);
+      if (notes.length<2 || notes[0]![0]!==0 || notes.some(([d])=>Math.abs(d!)>1))
+        throw new IntegrationError('invalid_input','gesture_direction_required',false,
+          'first_sound_zero_then_up_1_down_minus1_same_0_rest_null_at_least_two_sounds_per_line');
+    }
+    const movements=inputs.map(g=>motionOf(g,true));
+    const gestures=inputs.map((gesture,i)=>{
+      const gesture_ref='gesture_'+crypto.createHash('sha256').update(JSON.stringify([session,gesture])).digest('hex').slice(0,16);
+      this.gestures.delete(gesture_ref);
+      this.gestures.set(gesture_ref,{session,gesture:structuredClone(gesture)});
+      if (this.gestures.size>32) this.gestures.delete(this.gestures.keys().next().value!);
+      return {...gesture,gesture_ref,motion:movements[i]!.motion};
+    });
+    const contrasts=gestures.flatMap((left,i)=>gestures.slice(i+1).map((right,j)=>({
+      left_ref:left.gesture_ref,right_ref:right.gesture_ref,movement:compareMotion(movements[i]!,movements[i+j+1]!),
+    })));
+    return {origin_review:{gestures,contrasts,advisory_only:true}};
+  }
+
+  private developIdeas(items:z.infer<typeof developmentsSchema>) {
+    if (!items || new Set(items.map(item=>item.origin_ref)).size!==items.length)
+      throw new IntegrationError('invalid_input','distinct_developments_required');
+    const candidates=items.map(({origin_ref,...development})=>{
+      const source=this.origins.get(origin_ref);
+      if (!source || source.session!==this.currentSessionId())
+        throw new IntegrationError('precondition','origin_ref_unavailable',false,'resubmit_original_origins');
+      return {...source.origin,...development,source_ref:origin_ref};
+    });
+    return this.compareIdeas(candidates);
+  }
+
+  private compareIdeas(inputs:(Omit<Origin,"name"> & {name?:string})[]) {
+    const session = this.currentSessionId();
+    if (!session) throw new IntegrationError('precondition','session_required');
+    // A neutral local label preserves legacy pair/realization consumers without
+    // requiring the author to commit to narrative or instrumentation up front.
+    if (!inputs) throw new IntegrationError('invalid_input','origins_required',false,'submit_relative_candidates');
+    const origins = inputs.map(o=>{
+      // An already developed origin owns its original copy even after cache eviction.
+      const source=o.gesture_ref && !o.gesture ? this.gestures.get(o.gesture_ref) : undefined;
+      if (o.gesture_ref && !o.gesture && source?.session!==session)
+        throw new IntegrationError('precondition','gesture_ref_unavailable',false,'resubmit_original_gestures');
+      return {...o,gesture:o.gesture ?? source?.gesture,name:o.name ??
+      'material_'+crypto.createHash('sha256').update(JSON.stringify([session,o])).digest('hex').slice(0,12)};
+    });
+    if (new Set(origins.map(o=>o.name)).size !== origins.length)
+      throw new IntegrationError('invalid_input','distinct_origin_names_required');
+    const review = compareOrigins(origins);
+    const independent:ReturnType<typeof independentCard>[] = [];
+    for (const [i,profile] of review.profiles.entries()) {
+      const origin = origins[i]!;
+      // The same proposal keeps its identity when a caller reverses the list.
+      const ref = 'origin_' + crypto.createHash('sha256').update(JSON.stringify([session,origin])).digest('hex').slice(0,16);
+      this.origins.delete(ref);
+      this.origins.set(ref,{session,origin:structuredClone(origin)});
+      if (this.origins.size > 32) this.origins.delete(this.origins.keys().next().value!);
+      Object.assign(profile,{origin_ref:ref});
+      independent.push(independentCard(origin,profile,ref));
+    }
+    const byName=new Map(origins.map((o,i)=>[o.name,independent[i]!.origin_ref]));
+    const contrasts=review.pairs.map(({left,right,same_path,palette_overlap,movement})=>({
+      left_ref:byName.get(left),right_ref:byName.get(right),same_path,palette_overlap,movement,
+    }));
+    return {origin_review:{...review,independent,contrasts}};
+  }
+
   private currentSessionId(): string | undefined {
     return this.referencedSessionId ?? this.adapter.getSessionId();
   }
@@ -702,6 +807,7 @@ export class MusicService {
     const slice = hasSlice ? rangeToSamples(validateTimeline(out.timeline ?? {}), opts) : undefined;
     let tracks: TrackSummary[] = (out.tracks ?? []).map((t: TrackSummary) => ({
       ...t,
+      role_hint: this.roleMaps.get(out.session_id)?.get(t.track_id) ?? inferRoleFromTrack(t),
       mix: t.mix ? { ...t.mix, volume_db: t.mix.volume_db ?? (t.mix as { gain_db?: number }).gain_db } : t.mix,
     }));
     if (out.session_id) {
@@ -780,6 +886,34 @@ export class MusicService {
 
   private async handleSemanticRevise(input: any): Promise<any> {
     const action = input.action ?? 'range_replace';
+    if (action === 'connect_phrase') {
+      const {track_id,expected_revision,breath_after} = input;
+      const units = ['bar','beat'].filter(unit => input['start_'+unit] !== undefined || input['end_'+unit] !== undefined);
+      if (units.length !== 1 || input.start_seconds !== undefined || input.end_seconds !== undefined ||
+          !Number.isFinite(input['start_'+units[0]]) || !Number.isFinite(input['end_'+units[0]]) ||
+          !Number.isSafeInteger(expected_revision) || input.notes || input.cc || input.control_changes)
+        throw new IntegrationError('invalid_input','connection_requires_range_and_revision');
+      if (!this.adapter.supportsUndoableMidiRange())
+        throw new IntegrationError('unavailable','undoable_range_required');
+      const summary = await this.summary({include_notes:true});
+      const timeline = validateTimeline(summary.timeline);
+      const {start_beat,end_beat} = rangeToSamples(timeline,input);
+      const track = summary.tracks.find((t: TrackSummary) => t.track_id === track_id) as TrackSummary | undefined;
+      if (!track || track.kind !== 'midi' || track.is_drums || track.sound_binding?.midi_channel === 9 ||
+          track.channel === 9 || !Array.isArray(track.notes))
+        throw new IntegrationError('invalid_input','connection_requires_melodic_track');
+      const line = track.notes.filter(n=>n.start < end_beat && n.start+n.length > start_beat);
+      if (line.some(n=>n.start < start_beat || n.start+n.length > end_beat))
+        throw new IntegrationError('precondition','connection_crosses_selection');
+      const plan = phraseConnection(line,timeline,breath_after);
+      const receipt = {track_id, range:{start_beat,end_beat}, connection:plan.evidence,
+        changed_notes:plan.changes.length, changes:plan.changes.slice(0,32)};
+      if (!plan.changes.length) return {...receipt, no_op_reason:'no_eligible_connections'};
+      const applied = await this.dispatch('music_midi_range_replace', {
+        action:'range_replace',track_id,expected_revision,start_beat,end_beat,notes:plan.notes,
+      });
+      return {...applied,...receipt};
+    }
     if (action === 'range_replace') {
       return await this.dispatch('music_midi_range_replace', input);
     }
@@ -916,6 +1050,7 @@ export class MusicService {
       notes: clampedNotes,
     };
     if (clampedCc.length > 0) replacePayload.cc = clampedCc;
+    if (action !== 'cc_envelope') await this.validateSoundCandidates(targetTrack, clampedNotes);
     const engineRes = await this.adapter.call('midi_range_replace', replacePayload);
 
     const after = await this.summary({ include_notes: true });
@@ -1282,8 +1417,33 @@ export class MusicService {
     return path.resolve(manifest);
   }
 
+  private async validateSoundCandidates(track: TrackSummary | undefined, notes: Note[]) {
+    const binding = track?.sound_binding;
+    if (!binding?.preset_id || !notes.length) return;
+    const report = await this.soundCapabilities.inspect({ ...binding, preset_id: binding.preset_id }, notes);
+    if (report.anomaly_count) {
+      throw new IntegrationError('precondition', 'sound_candidates_unmapped', false,
+        'check_sound_capabilities_then_revoice_or_reassign_only_the_reported_candidates',
+        { track_id: track?.track_id, ...report });
+    }
+  }
+
   private async handleSoundTool(input: any): Promise<any> {
     switch (input.action) {
+      case 'capabilities': {
+        const range = input.start_bar === undefined ? {} : { start_bar: input.start_bar, end_bar: input.end_bar };
+        const sum = input.track_id ? await this.summary({
+          include_notes: input.start_bar !== undefined, track_id: input.track_id, ...range,
+        }) : undefined;
+        const track = sum?.tracks[0] as TrackSummary | undefined;
+        if (input.track_id && !track) throw new IntegrationError('invalid_input', 'track_missing');
+        const binding = track?.sound_binding ?? (input.sound_id ?
+          { sound_id: input.sound_id, preset_id: input.preset_id } : undefined);
+        const report = await this.soundCapabilities.inspect(binding?.preset_id ?
+          { ...binding, preset_id: binding.preset_id } : undefined, track?.notes, input.probes, true);
+        return { report_kind: 'sound_capabilities', ...report, ...range,
+          ...(sum ? { session_id: sum.session_id, revision: sum.revision, track_id: input.track_id } : {}) };
+      }
       case 'pack_import': {
         const allowed_roots = this.adapter.getAllowedPackRoots();
         const source = await this.packImportPath(input.path, input.allow_external_paths === true, allowed_roots);
@@ -1327,8 +1487,11 @@ export class MusicService {
       }
       case 'pack_delete':
         return this.adapter.call('sound_pack_delete', { pack_id: input.pack_id });
-      case 'catalog':
-        return this.sandbox.sanitize(await this.adapter.call('sound_catalog'));
+      case 'catalog': {
+        const catalog = await this.adapter.call('sound_catalog');
+        return this.sandbox.sanitize({...catalog, resources:catalog.resources.map((r:any) =>
+          ({...r,...presetIndex(r.presets ?? [])}))});
+      }
       case 'search': {
         const cat = await this.adapter.call('sound_catalog');
         const resources: any[] = Array.isArray(cat?.resources) ? cat.resources : [];
@@ -1671,6 +1834,11 @@ export class MusicService {
     const range = { start: barsToBeats(timeline, startBar), end: barsToBeats(timeline, endBar) };
     const midi = new Map<string, any>(sum.tracks.filter((track: any) => track.kind === 'midi')
       .map((track: any) => [track.track_id, track]));
+    const leadIds = new Set<string>(input.lead_context_track_ids ??
+      [...roleMap].flatMap(([trackId, role]) => role === 'lead' ? [trackId] : []));
+    if (input.lead_context_track_ids && [...leadIds].some(id => !midi.has(id))) {
+      throw new IntegrationError('invalid_input', 'arranger_lead_context_track_missing');
+    }
     const excluded = new Set<string>(input.exclude_roles);
     const glueRoles = new Set(arranger.glue_roles);
     const knownRoles = new Set([...Object.keys(blueprint.role_profiles), ...roleMap.values(), 'lead', ...glueRoles]);
@@ -1688,15 +1856,14 @@ export class MusicService {
     }
     const eligible = selectedIds.flatMap((trackId) => {
       const role = roleMap.get(trackId);
-      if (!role || excluded.has(role)) return [];
+      if (!role || excluded.has(role) || leadIds.has(trackId)) return [];
       if (glue ? !glueRoles.has(role) : !ACCOMPANIMENT_ROLES.some((candidate) => candidate === role)) return [];
       const channel = midi.get(trackId).sound_binding?.midi_channel ?? blueprint.role_profiles[role]?.midi_channel ?? 0;
       return [{ track_id: trackId, role, channel }];
     });
     const readLeadNotes = () => {
       const leadNotes: Note[] = [];
-      for (const [trackId, role] of roleMap) {
-        if (role !== 'lead') continue;
+      for (const trackId of leadIds) {
         const track = midi.get(trackId);
         if (!track || !Array.isArray(track.notes) ||
             (typeof track.note_count === 'number' && track.note_count !== track.notes.length) ||
@@ -1725,16 +1892,25 @@ export class MusicService {
         recipe = arranger.planGlue(blueprint, eligible, readLeadNotes(), range);
       }
     } else {
-      const spec = setup.arrangementSpec;
-      const specialist = spec.arrangement_preset || spec.section_realizer_overrides ||
-        Object.values(spec.realizer_ids).some((id) => id !== 'generic_default');
-      recipe = arranger.planAccompaniment(blueprint, eligible, range, generic && specialist ? readLeadNotes() : undefined);
+      recipe = arranger.planAccompaniment(blueprint, eligible, range, generic ? readLeadNotes() : undefined);
     }
     const eligibleById = new Map(eligible.map((track) => [track.track_id, track]));
     const recipeIds = recipe.tracks.map((track) => track.track_id);
     if (new Set(recipeIds).size !== recipeIds.length || recipeIds.some((trackId) =>
       !eligibleById.has(trackId))) {
       throw new IntegrationError('execution_failed', 'arranger_recipe_track_mismatch');
+    }
+    const omittedAccents: Array<{ track_id: string; count: number }> = [];
+    if (generic && !glue) {
+      for (const events of recipe.tracks) {
+        const track = midi.get(events.track_id);
+        const binding = track?.sound_binding;
+        if (eligibleById.get(events.track_id)?.role !== 'drums' || !binding?.preset_id) continue;
+        const notes = await this.soundCapabilities.mappedPercussion(binding, events.notes);
+        const count = events.notes.length - notes.length;
+        if (count) omittedAccents.push({ track_id: events.track_id, count });
+        events.notes = notes;
+      }
     }
     const plans = recipe.tracks.sort((a, b) => a.track_id < b.track_id ? -1 : a.track_id === b.track_id ? 0 : 1).map((events) => {
       const track = midi.get(events.track_id);
@@ -1783,6 +1959,8 @@ export class MusicService {
       };
     }).filter((plan) => plan.events.notes.length || plan.backupNotes.length ||
       (plan.events.cc !== undefined && (plan.generatedCcCount || plan.backupCc.length)));
+    const targets = new Map<string, TrackSummary>(sum.tracks.map((t: TrackSummary) => [t.track_id, t]));
+    for (const plan of plans) await this.validateSoundCandidates(targets.get(plan.trackId), plan.events.notes);
     const attempted: typeof plans = [];
     const verifiedWrites = new Set<string>();
     const acknowledged = new Set<string>();
@@ -1850,6 +2028,7 @@ export class MusicService {
       ...(glue ? { total_notes_written: plans.reduce((total, plan) => total + plan.events.notes.length, 0) } : {}),
       effective_track_ids: plans.map((plan) => plan.trackId),
       excluded_track_ids: selectedIds.filter((trackId) => excluded.has(roleMap.get(trackId) ?? '')),
+      ...(omittedAccents.length ? { omitted_unmapped_accents: omittedAccents } : {}),
       tracks_updated: plans.map((plan) => ({ track_id: plan.trackId, notes_written: plan.events.notes.length, cc_written: generic || (glue && arranger.arranger_id !== 'jazz_combo') ? plan.generatedCcCount : plan.events.cc?.length ?? 0 })),
       ...(plans.length ? {} : { no_op_reason: noOpReason }),
       revision: this.adapter.getRevision(),
@@ -2091,6 +2270,16 @@ export class MusicService {
       return { track, track_id: track.track_id, role: trackRole, channel: binding?.midi_channel ?? channel, binding };
     });
     const generated = renderGenericSeamSection(spec, blueprint, plans, { start: 0, end: endBeat }, { leadNotes: melody });
+    const planned = new Map(plans.map(plan => [plan.track_id, plan]));
+    for (const track of generated.tracks) {
+      const plan = planned.get(track.track_id);
+      if (!plan) continue;
+      const binding = plan.binding ?? plan.track.sound_binding ?? undefined;
+      if (plan.role === 'drums' && binding?.preset_id) {
+        track.notes = await this.soundCapabilities.mappedPercussion({ ...binding, preset_id: binding.preset_id }, track.notes);
+      }
+      await this.validateSoundCandidates({ track_id: track.track_id, kind: 'midi', sound_binding: binding }, track.notes);
+    }
     const mix = buildSoundboxMixPlan(spec, plans, blueprint);
     const balanceId = input.balance_from_bundle_id ?? recipe.mix_layer.balance_from_bundle_id;
     const bundles = balanceId ? [] : (await this.referenceBundles.list()).filter(({ manifest }) => manifest.validity === 'valid');
@@ -2116,7 +2305,8 @@ export class MusicService {
         track_id, notes: events?.notes ?? [], cc: events?.cc ?? [],
         ...(binding ? { sound_binding: binding } : {}),
         mix: { pan: trackMix.pan },
-        effects: replaceMixEffects(track.effects, { eq: cabinetEqForPreset(trackMix.eq, preset),
+        effects: replaceMixEffects(track.effects, { eq: cabinetEqForPreset(trackMix.eq, preset,
+          calibrate && binding && role === 'harmony' ? track.sound_binding?.preset_id : undefined),
           reverb: trackMix.reverb ? { ...trackMix.reverb } : undefined }),
         automation: [...automation, { parameter: 'gain_db', points: trackMix.gain_automation.map((section) => ({
           beat: section.start_bar * beats, value: Math.max(-120, Math.min(6, track.mix.gain_db + section.gain_db)), curve: 'step',
@@ -2519,7 +2709,19 @@ export class MusicService {
         this.requireDesktopEdits();
         // Integration and Lite use independent revision counters after a reopen.
         // The Integration fence is checked in execute(), and Lite checks the observed on-disk revision.
-        const {revision}=await this.adapter.call('session_summary',{});
+        const {revision,tracks}=await this.adapter.call('session_summary',{});
+        if (input.edit_action === 'apply') {
+          const patch: Note[] = [];
+          for (const step of input.edit_steps ?? []) if (step.op === 'clip_notes') {
+            for (const n of step.notes ?? []) {
+              if (n.note_id !== undefined && !n.action)
+                throw new IntegrationError('invalid_input','ambiguous_note_action',false,
+                  'send_only_changed_notes_with_action_update_note_id_pitch_start_length_velocity_or_action_delete');
+              if (n.action === 'update') patch.push(n);
+            }
+          }
+          if (patch.length) await this.validateSoundCandidates(tracks.find((t: TrackSummary) => t.track_id === input.track_id), patch);
+        }
         const edited=await this.adapter.call('desktop_edit',{action:input.edit_action,track_id:input.track_id,
           expected_revision:revision,steps:input.edit_steps},input.expected_revision);
         return {...edited,session_id:this.currentSessionId(),revision:this.adapter.getRevision()};
@@ -2614,6 +2816,7 @@ export class MusicService {
           velocity: input.velocity ?? 78,
           ...(trackChannel !== undefined ? { channel: trackChannel } : {}),
         });
+        await this.validateSoundCandidates(targetTrack, notes);
         const engineRes = await this.adapter.call(
           'midi_edit',
           { track_id: input.track_id, notes },
@@ -3222,7 +3425,7 @@ export class MusicService {
       : rangeToSamples(timeline, {
         start_bar: input.start_bar ?? 0,
         end_bar: input.end_bar ?? (input.start_bar !== undefined ? input.start_bar + 1 :
-          blueprintEntry?.blueprint.total_bars ?? maxBeat / (timeline.numerator * 4 / timeline.denominator)),
+          blueprintEntry?.blueprint.total_bars ?? barAt(timeline, maxBeat - 1e-7) + 1),
       });
     if (range.end_samples <= range.start_samples) throw new IntegrationError('invalid_input', 'stem_audit_invalid_range');
 
@@ -3241,9 +3444,12 @@ export class MusicService {
     if (input.track_ids?.length && !tracks.length) {
       throw new IntegrationError('invalid_input', 'no_matching_midi_tracks');
     }
+    if (Object.keys(input.phrase_roles ?? {}).some(id => !tracks.some((t: TrackSummary) => t.track_id === id)))
+      throw new IntegrationError('invalid_input','phrase_role_track_missing');
     const activeTracks = tracks.map((track: any) => {
-      const role = track.role ?? this.roleMaps.get(sessionId)?.get(track.track_id) ?? inferRoleFromTrack(track);
-      const expected = intersectingSections.length
+      const declared = input.phrase_roles?.[track.track_id];
+      const role = (declared === 'rhythm' ? 'drums' : declared) ?? track.role ?? this.roleMaps.get(sessionId)?.get(track.track_id) ?? inferRoleFromTrack(track);
+      const expected = !declared && intersectingSections.length
         ? intersectingSections.filter((section) => section.active_roles.includes(role))
           .map((section) => [Math.max(range.start_beat, sectionStartBeat(section)),
             Math.min(range.end_beat, sectionEndBeat(section))] as [number, number])
@@ -3251,7 +3457,7 @@ export class MusicService {
         : undefined;
       const balance = budget && Object.hasOwn(budget, role) ? budget[role]! : soundboxRoleBalance(policy, role);
       return { track, role, balance, activity: stemActivityWindows(track.notes ?? [], {
-        start_beat: range.start_beat, end_beat: range.end_beat, bpm: timeline.bpm,
+        start_beat: range.start_beat, end_beat: range.end_beat, bpm: timeline.bpm, timeline,
       }, balance.activity_kind, expected) };
     });
 
@@ -3268,6 +3474,7 @@ export class MusicService {
     const warnings = new Set<string>();
     const stems: any[] = [];
     let masterAudio: ReturnType<typeof analyzeWavBuffer>;
+    let ensemble: Record<string, unknown> | undefined;
     try {
       checkAuditCancellation(signal);
       // Ardour renders stems through temporary solo state. Capture the full mix before changing it.
@@ -3331,14 +3538,37 @@ export class MusicService {
         if (!rendered) continue;
         const matchingReferences = item.role === 'lead' ? undefined : references;
         const result = analyzeStemAudibility(item.activity, item.balance, rendered.buffer, matchingReferences);
+        const notes = (item.track.notes ?? []).filter((n: Note) =>
+          n.start >= range.start_beat && n.start < range.end_beat);
+        const binding = item.track.sound_binding;
+        const mapping = await this.soundCapabilities.inspect(binding?.preset_id ? binding : undefined, notes, [], true);
+        const note_evidence = { ...inspectNoteWindows(rendered.buffer,timeline,range,notes,mapping.examples),
+          note_counts:mapping.note_counts, anomaly_count:mapping.anomaly_count };
+        if (mapping.anomaly_count) warnings.add('note_mapping_anomaly');
+        if (note_evidence.below_threshold) warnings.add('quiet_onset_window');
         if (result.status === 'silent_signal') blockingFlags.add('stem_silent_signal');
         if (result.status === 'under_target' && ['lead', 'bass', 'harmony'].includes(item.role)) blockingFlags.add('stem_inaudible');
         if (rendered.analysis.peak_dbfs > -1) warnings.add('stem_hot_headroom');
         stems.push({
           track_id: item.track.track_id, role: item.role, sound_binding: item.track.sound_binding,
-          peak_dbfs: rendered.analysis.peak_dbfs, rms_dbfs: rendered.analysis.rms_dbfs,
+          note_evidence, peak_dbfs: rendered.analysis.peak_dbfs, rms_dbfs: rendered.analysis.rms_dbfs,
+          target_relative_rms_db: item.balance.target_relative_rms_db,
+          volume_db: item.track.mix?.volume_db, muted: item.track.mix?.mute,
+          solo_active: summary.tracks.some((track: TrackSummary) => track.mix?.solo),
           ...result,
         });
+      }
+      const audible = stems.filter(s => !s.muted && (s.status === 'audible' || s.status === 'under_target'));
+      const leads = audible.filter(s => s.role === 'lead');
+      const backing = audible.filter(s => ['bass', 'harmony', 'strings', 'drums', 'response'].includes(s.role));
+      if (leads.length === 1 && backing.length && !input.track_ids?.length &&
+          !audible.some(s => s.solo_active) && backing.some(s => s.comparison_status === 'compared')) {
+        const file = (id: string) => path.join(directory, safeSlug(id) + '.wav');
+        const meter = await measureEnsembleBalance(file(leads[0].track_id), backing.map(s => file(s.track_id)), {
+          start_sample: range.start_samples, end_sample: range.end_samples, sample_rate: timeline.sample_rate,
+        }, this.audioDecodeProcesses, signal);
+        checkAuditCancellation(signal);
+        ensemble = { ...meter, lead_track_id: leads[0].track_id, backing_track_ids: backing.map(s => s.track_id) };
       }
     } finally {
       await fs.rm(directory, { recursive: true, force: true }).catch(() => {});
@@ -3349,14 +3579,14 @@ export class MusicService {
       ? [{ track_id: stem.track_id, suggested_volume_delta_db: stem.suggested_volume_delta_db }] : []);
     return this.sandbox.sanitize({
       evidence_layer: 'fact', session_id: sessionId, revision: this.adapter.getRevision(),
-      policy_id: budget ? spec!.policy_id : policy.policy_id, range: { start_bar: range.start_beat / (timeline.numerator * 4 / timeline.denominator),
-        end_bar: range.end_beat / (timeline.numerator * 4 / timeline.denominator) },
+      policy_id: budget ? spec!.policy_id : policy.policy_id, range: { start_bar: barAt(timeline,range.start_beat),
+        end_bar: barAt(timeline,range.end_beat - 1e-7)+1 },
       passed: blockingFlags.size === 0, blocking_flags: [...blockingFlags], warnings: [...warnings],
       master_audio: masterAudio ? {
         peak_dbfs: masterAudio.peak_dbfs, rms_dbfs: masterAudio.rms_dbfs,
         duration_seconds: masterAudio.duration_seconds, sha256: masterAudio.sha256,
       } : null,
-      stems, suggested_mix_deltas: suggestedMixDeltas,
+      stems, suggested_mix_deltas: suggestedMixDeltas, ...(ensemble ? { ensemble_balance: ensemble } : {}),
     });
   }
 
@@ -3557,7 +3787,7 @@ export class MusicService {
       const scope = lifecycle === 'close' && !currentSession ? this.closedSession : currentSession;
       const key = tracksWrites && operation_id ? JSON.stringify([scope, operation_id]) : undefined;
       const arrangerStage = name === 'music_arrange' && parsed.action === 'apply_arranger_stage';
-      const revisionBound = arrangerStage || (name === 'music_arrange' && ['desktop_edit', 'adjust_velocity', 'apply_bass_preview'].includes(parsed.action));
+      const revisionBound = arrangerStage || name === 'music_revise' && ['range_replace','connect_phrase'].includes(parsed.action) || (name === 'music_arrange' && ['desktop_edit', 'adjust_velocity', 'apply_bass_preview'].includes(parsed.action));
       const signature = key ? requestSignature(revisionBound
         ? [name, scope, expected_revision, payload]
         : [name, ['open', 'reopen'].includes(lifecycle ?? '') ? session_id : undefined, payload]) : '';
@@ -3593,7 +3823,8 @@ export class MusicService {
       };
       const initialRevision = this.adapter.getRevision();
       try {
-        if (tracksWrites && !recovering) this.adapter.checkRevision(expected_revision);
+        if (!recovering && (tracksWrites || name === 'music_analyze' || name === 'music_sound' && parsed.action === 'capabilities'))
+          this.adapter.checkRevision(expected_revision);
         const dispatched = recovering
           ? await this.recoverProject(lifecycle!, session_id, parsed.project_ref)
           : await this.dispatch(name, parsed, signal);
@@ -3603,6 +3834,9 @@ export class MusicService {
           ? { ...dispatched, revision: this.adapter.getRevision() } : dispatched;
         const updatedSession = this.currentSessionId();
         if (lifecycle) {
+          this.sketches.clear();
+          this.origins.clear();
+          this.gestures.clear();
           await this.clearBassPreview();
           this.lastBlueprint = undefined;
           this.recoveryRequired = false;
@@ -3809,7 +4043,60 @@ export class MusicService {
         return await this.handleAuditionRenderTool(input);
       case 'music_analyze': {
         const mode = input.mode ?? 'midi';
-        if (mode === 'stem_audit') return await this.runStemAudit(input, signal);
+        if (input.sketch_ref && mode !== 'realization' && mode !== 'form_audit')
+          throw new IntegrationError('invalid_input','use_realization_mode');
+        if (input.gestures && mode !== 'gestures' || input.developments && mode !== 'develop' || input.origins && mode !== 'origins' || mode !== 'place' &&
+            [input.origin_ref,input.root_pitch,input.unit_beats,input.choice_reason,input.choice_intervals].some(v=>v!==undefined))
+          throw new IntegrationError('invalid_input','origin_mode_mismatch');
+        if (mode === 'gestures' || mode === 'origins' || mode === 'develop' || mode === 'place') {
+          if (input.sketches || input.motif_pair || input.sections || input.track_id)
+            throw new IntegrationError('invalid_input','uncommitted_ideas_only');
+          if (mode === 'gestures') return this.compareGestures(input.gestures);
+          if (mode === 'develop') return this.developIdeas(input.developments);
+          if (mode === 'origins') return this.compareIdeas(input.origins);
+          const {origin_ref,root_pitch,unit_beats,choice_reason}=input;
+          const item = this.origins.get(origin_ref);
+          if (!item || item.session !== this.currentSessionId())
+            throw new IntegrationError('precondition','origin_ref_unavailable',false,'resubmit_original_origins');
+          if (!choice_reason || root_pitch===undefined || unit_beats===undefined)
+            throw new IntegrationError('invalid_input','placement_requires_pitch_unit_and_reason');
+          const choice_check=verifyChoice(item.origin,input.choice_intervals);
+          const sketch={...placeOrigin(item.origin,root_pitch,unit_beats),origin_ref};
+          const sketch_ref=this.rememberSketch(item.session,sketch);
+          return {placement:{choice_check,origin_ref,root_pitch,unit_beats,choice_reason,sketch_ref,sketch,advisory_only:true}};
+        }
+        if (mode === 'sketch') {
+          if (!input.sketches || input.motif_pair) throw new IntegrationError('invalid_input','sketches_required');
+          const sketch_review = compareSketches(input.sketches);
+          const session = this.currentSessionId();
+          if (session) for (const [i,profile] of sketch_review.profiles.entries()) {
+            const sketch: Sketch = input.sketches[i];
+            const ref = this.rememberSketch(session,sketch,i);
+            Object.assign(profile,{sketch_ref:ref, name:sketch.name, turn:sketch.turn});
+          }
+          return { sketch_review, composition_review:compositionReview({sketch_review}) };
+        }
+        if (input.sketches) throw new IntegrationError('invalid_input','use_sketch_mode');
+        if (mode === 'realization') {
+          if (input.motif_pair || input.track_id || input.track_ids ||
+              [input.start_bar,input.end_bar,input.start_beat,input.end_beat].some(v=>v!==undefined))
+            throw new IntegrationError('invalid_input','realization_scope_in_sections');
+          const item = this.sketches.get(input.sketch_ref);
+          if (!item || item.session !== this.currentSessionId())
+            throw new IntegrationError('precondition','sketch_ref_unavailable',false,'resubmit_original_sketches');
+          const sum = await this.summary({include_notes:true});
+          if (sum.session_id !== item.session) throw new IntegrationError('conflict','session_mismatch');
+          const review = reviewRealization(sum,item.sketch,input.sections);
+          return {session_id:review.session_id,revision:review.revision,
+            realization_review:{...review,sketch_ref:input.sketch_ref}};
+        }
+        if (input.motif_pair && (mode !== 'midi' || input.track_id ||
+            [input.start_beat,input.end_beat,input.start_bar,input.end_bar].some(v => v !== undefined)))
+          throw new IntegrationError('invalid_input','motif_pair_requires_full_midi');
+        if (mode === 'stem_audit') {
+          const audit = await this.runStemAudit(input, signal);
+          return {...audit, balance_option:balanceOption(audit)};
+        }
         if (mode === 'audio') return await this.dispatch('music_analyze_audio', input);
         if (mode === 'style_profile') {
           return await this.handleStyleTool({
@@ -3850,8 +4137,19 @@ export class MusicService {
             export_meta: input.export_meta as FormAuditExportMeta | undefined,
             thresholds: input.thresholds as Partial<FormAuditThresholds> | undefined,
           });
+          let realization_review;
+          if (input.sketch_ref) {
+            const item=this.sketches.get(input.sketch_ref);
+            if (!item || item.session!==sum.session_id || item.session!==this.currentSessionId())
+              throw new IntegrationError('precondition','sketch_ref_unavailable',false,'resubmit_original_sketches');
+            const review=input.sections?.every((section: {lead_track_id?:string})=>section.lead_track_id) && input.sections.length
+              ? reviewRealization(sum,item.sketch,input.sections,audited)
+              : reviewCoverage(sum,item.sketch,audited);
+            realization_review={session_id:sum.session_id,revision:sum.revision,advisory_only:true,
+              evidence_layer:'midi',sketch_ref:input.sketch_ref,...review};
+          }
           return this.sandbox.sanitize({
-            ...audited,
+            ...audited, ...(realization_review && {realization_review}), composition_review:compositionReview({...audited}),
             ...(useBlueprint ? { blueprint_revision: adopted.revision } : {}),
           });
         }
@@ -3860,6 +4158,9 @@ export class MusicService {
           start_bar: input.start_bar, end_bar: input.end_bar,
           start_beat: input.start_beat, end_beat: input.end_beat,
         });
+        if (Object.keys(input.phrase_roles ?? {}).some(id => !sum.tracks.some((t: TrackSummary) => t.track_id === id))) {
+          throw new IntegrationError('invalid_input', 'phrase_role_track_missing');
+        }
         const t = validateTimeline(sum.timeline ?? {});
         const hasSlice = input.start_bar !== undefined || input.end_bar !== undefined ||
           input.start_beat !== undefined || input.end_beat !== undefined;
@@ -3871,7 +4172,9 @@ export class MusicService {
           ...(slice ? { start_beat: slice.start_beat, end_beat: slice.end_beat } : {}),
           ...(explicitSections ? { sections: explicitSections } : currentBlueprint ? { sections: currentBlueprint.sections } : {}),
           role_map: this.roleMaps.get(sum.session_id),
+          phrase_roles: input.phrase_roles,
         });
+        if (input.motif_pair) Object.assign(analyzed, {motif_comparison:compareMotifs(sum,input.motif_pair)});
         return this.sandbox.sanitize(analyzed);
       }
 
@@ -3923,13 +4226,23 @@ export class MusicService {
       }
       case 'music_set_timeline': {
         const t = validateTimeline(input);
+        if (t.meter_map) {
+          const first = t.meter_map[0]!;
+          if (first.beat !== 0 || first.numerator !== t.numerator || first.denominator !== t.denominator ||
+            t.meter_map.some((point, i, map) => i > 0 && point.beat <= map[i-1]!.beat))
+            throw new IntegrationError('invalid_input', 'invalid_meter_map');
+          if (this.adapter.getEngineKind() !== 'lite' || (await this.summary()).tracks.length)
+            throw new IntegrationError('precondition', 'meter_map_requires_empty_lite_project');
+        }
         return await this.adapter.call(
           'timeline_set',
-          { bpm: t.bpm, numerator: t.numerator, denominator: t.denominator },
+          { bpm: t.bpm, numerator: t.numerator, denominator: t.denominator, ...(t.meter_map ? {meter_map:t.meter_map} : {}) },
         );
       }
-      case 'music_create_track':
-        return await this.adapter.call('track_create', { kind: input.kind ?? 'midi', name: input.name });
+      case 'music_create_track': {
+        const created = await this.adapter.call('track_create', { kind: input.kind ?? 'midi', name: input.name });
+        return { ...created, role_hint: inferRoleFromTrack({ name: input.name, ...created }) };
+      }
       case 'music_bind_sound':
         return await this.adapter.call(
           'sound_bind',
@@ -3945,6 +4258,10 @@ export class MusicService {
         if (input.notes !== undefined) payload.notes = input.notes;
         if (input.cc !== undefined) payload.cc = input.cc;
         if (input.control_changes !== undefined && payload.cc === undefined) payload.cc = input.control_changes;
+        if (input.notes?.length) {
+          const target = await this.summary({ track_id: input.track_id });
+          await this.validateSoundCandidates(target.tracks[0], input.notes);
+        }
         return await this.adapter.call('midi_edit', payload);
       }
       case 'music_midi_range_replace': {
@@ -3954,7 +4271,21 @@ export class MusicService {
         const cc = input.cc ?? input.control_changes;
         const reqBody: any = { track_id: input.track_id, start: range.start_beat, end: range.end_beat, notes: input.notes ?? [] };
         if (cc !== undefined) reqBody.cc = cc;
-        const r = await this.adapter.call('midi_range_replace', reqBody);
+        const target = before.tracks.find((t: TrackSummary) => t.track_id === input.track_id) as TrackSummary | undefined;
+        await this.validateSoundCandidates(target, reqBody.notes);
+        const useUndo = input.action === 'range_replace' && this.adapter.supportsUndoableMidiRange();
+        const clipTrack = (target?.clip_count ?? 0) > 0;
+        let r;
+        if (useUndo && (!clipTrack || reqBody.notes.length && cc === undefined)) {
+          const state = await this.adapter.call('session_summary', {});
+          const step = clipTrack ? { op: 'replace_range_notes', ...reqBody,
+            notes: (reqBody.notes as Note[]).map(n => ({ ...n, channel: n.channel ?? target?.sound_binding?.midi_channel ?? 0 })),
+          } : { op: 'midi_range_edit', ...reqBody };
+          const edited = await this.adapter.call('desktop_edit', {
+            action: 'apply', track_id: input.track_id, expected_revision: state.revision, steps: [step],
+          }, input.expected_revision);
+          r = { ...edited.steps[0], track_id: input.track_id, undoable: true };
+        } else r = await this.adapter.call('midi_range_replace', reqBody);
         const after = await this.summary({ include_notes: true });
         const diffs = protectionDiff({
           before,
@@ -3963,6 +4294,7 @@ export class MusicService {
           startBeat: range.start_beat,
           endBeat: range.end_beat,
           artifactBefore: before.artifacts?.map((x: any) => x.artifact),
+          preserveTargetCc: cc === undefined,
         });
         return {
           ...r,
@@ -4280,6 +4612,31 @@ const legacyToolSchemas: Record<string, z.ZodTypeAny> = {
   }),
 };
 
+const sketchTurn = z.object({
+        layers:z.enum(['increase','decrease']).optional(),
+        attacks:z.enum(['increase','decrease']).optional(),
+        rest:z.enum(['increase','decrease']).optional(),
+        handoff:z.boolean().optional(),
+      }).strict().refine(v=>Object.values(v).some(x=>x!==undefined),'empty_turn').optional();
+const relativeEvents = z.array(z.tuple([z.number().int().min(-127).max(127).nullable(),
+  z.number().finite().positive().max(1024)])).min(2).max(64);
+// Both notations are lossless. Do not repair incomplete pairs or mix forms.
+const gestureEvents=z.union([relativeEvents,z.array(z.number().finite().nullable()).min(4).max(128)
+  .refine(values=>values.length%2===0,'incomplete_gesture_event')
+  .transform(values=>Array.from({length:values.length/2},(_,i)=>values.slice(2*i,2*i+2)))
+  .pipe(relativeEvents)]);
+const voicePath = z.array(z.array(z.number().int().positive().max(65535)).min(1).max(65)
+        .refine(([, ...ids])=>new Set(ids).size===ids.length,'duplicate_voice_id')).min(1).max(32);
+const developmentsSchema = z.array(z.object({
+  origin_ref:id,arrival:relativeEvents,arc:voicePath,
+  palette:z.array(z.string().trim().min(1).max(128)).min(1).max(64).optional(),
+}).strict()).min(2).max(4).optional();
+const sketchLineFields = {
+      pitches:z.array(z.number().int().min(0).max(127)).min(2).max(64),
+      starts:z.array(z.number().finite().nonnegative().max(1024)).min(2).max(64),
+      lengths:z.array(z.number().finite().positive().max(1024)).min(2).max(64),
+};
+
 const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
   music_project: z.object({
     ...base,
@@ -4300,6 +4657,8 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
     bpm: z.number().optional(),
     numerator: z.number().int().optional(),
     denominator: z.number().int().optional(),
+    meter_map: z.array(z.object({ beat: z.number().finite().nonnegative(), numerator: z.number().int().min(1).max(64),
+      denominator: z.number().int().min(1).max(64).refine(n => (n & (n - 1)) === 0) }).strict()).min(1).max(128).optional(),
     checkpoint_id: z.string().optional(),
     rearrangement_only: z.boolean().optional(),
     full_project: z.boolean().optional(),
@@ -4329,9 +4688,15 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
   music_sound: z.object({
     ...base,
     action: z.enum([
-      'catalog', 'search', 'register', 'update', 'remove', 'scan', 'validate', 'bind', 'preview', 'calibrate',
+      'catalog', 'search', 'register', 'update', 'remove', 'scan', 'validate', 'bind', 'preview', 'calibrate', 'capabilities',
       'pack_import', 'pack_list', 'pack_get', 'pack_apply', 'pack_export', 'pack_delete',
     ]),
+    start_bar: z.number().int().nonnegative().optional(),
+    end_bar: z.number().int().positive().optional(),
+    probes: z.array(z.object({
+      pitch: z.number().int().min(0).max(127),
+      velocity: z.number().int().min(1).max(127),
+    })).max(16).optional(),
     pack_id: id.optional(),
     track_role_map: z.record(id, id).optional(),
     apply_default_mix: z.boolean().optional(),
@@ -4476,6 +4841,7 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
       .optional(),
     name: z.string().optional(),
     track_id: id.optional(),
+    lead_context_track_ids: z.array(id).max(64).optional(),
     track_ids: z.array(id).optional(),
     exclude_roles: z.array(z.string().trim().min(1)).optional(),
     stage: z.enum(['accompaniment', 'glue']).optional(),
@@ -4529,6 +4895,7 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
     ...base,
     action: z.enum([
       'range_replace',
+      'connect_phrase',
       'humanize',
       'swing',
       'transpose',
@@ -4541,6 +4908,7 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
     notes: z.array(note).optional(),
     cc: z.array(ccEvent).optional(),
     control_changes: z.array(ccEvent).optional(),
+    breath_after: z.array(z.number().finite().nonnegative()).max(128).optional(),
     timing_jitter_beats: z.number().min(0).max(0.15).optional(),
     velocity_jitter: z.number().min(0).max(30).optional(),
     strum_beats: z.number().min(0).max(0.08).optional(),
@@ -4598,11 +4966,38 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
   }),
   music_analyze: z.object({
     ...base,
-    mode: z.enum(['audio', ...audioModes, 'midi', 'style_profile', 'form_audit', 'stem_audit']).default('midi'),
+    mode: z.enum(['audio', ...audioModes, 'midi', 'gestures', 'origins', 'develop', 'place', 'sketch', 'realization', 'style_profile', 'form_audit', 'stem_audit']).default('midi'),
     ...soundboxPolicyFields,
     track_ids: z.array(id).optional(),
     section_id: id.optional(),
     artifact: z.string().optional(),
+    gestures:z.array(z.object({theme:gestureEvents,companion:gestureEvents,arc:voicePath.optional()}).strict()).min(2).max(4).optional(),
+    origins: z.array(z.object({
+      gesture_ref:id.optional(),
+      name:z.string().trim().min(1).max(128).optional(),idea:z.string().trim().min(1).max(512).optional(),
+      color:z.string().trim().min(1).max(256).optional(),turn:sketchTurn,
+      arc:voicePath.optional(),
+      theme:relativeEvents,continuation:relativeEvents,companion:relativeEvents,
+    }).strict()).min(2).max(4).optional(),
+    developments:developmentsSchema,
+    choice_intervals:z.array(z.number().int().min(-127).max(127)).min(1).max(63).optional(),
+    origin_ref:id.optional(),
+    root_pitch:z.number().int().min(0).max(127).optional(),
+    unit_beats:z.number().finite().positive().max(1024).optional(),
+    choice_reason:z.string().trim().min(1).max(1024).optional(),
+    sketch_ref: id.optional(),
+    sketches: z.array(z.object({
+      turn: sketchTurn,
+      palette:z.array(z.string().trim().min(1).max(128)).min(1).max(32).optional(),
+      name:z.string().max(128).optional(),
+      ...sketchLineFields,
+      continuation:z.object(sketchLineFields).strict().optional(),
+      companion:z.object(sketchLineFields).strict().optional(),
+    }).strict()).min(2).max(4).optional(),
+    motif_pair: z.array(z.object({ track_id:id, start_bar:z.number().int().nonnegative(),
+      end_bar:z.number().int().positive() }).strict()).length(2).optional(),
+    phrase_roles: z.record(id, z.enum(['lead', 'response', 'harmony', 'bass', 'rhythm', 'unassigned'])).optional(),
+    phrase_intent: z.enum(['preserve', 'verify']).optional(),
     track_id: id.optional(),
     silence_threshold_db: z.number().optional(),
     min_silence_seconds: z.number().positive().optional(),
@@ -4621,7 +5016,12 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
       .array(
         z.object({
           id: z.string().optional(),
-          name: z.string().min(1),
+          section_id: z.string().min(1).optional(),
+          lead_track_id: id.optional(),
+          companion_track_id: id.optional(),
+          entry_beat: z.number().finite().nonnegative().optional(),
+          check_turn: z.boolean().optional(),
+          name: z.string().min(1).optional(),
           role: z.string().optional(),
           start_bar: z.number().min(0),
           end_bar: z.number().positive(),
@@ -4635,7 +5035,10 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
               variation_hint: z.string().optional(),
             })
             .optional(),
-        }),
+        }).refine(s => !!(s.name || s.id || s.section_id), 'section_name_or_id_required')
+          .transform(({section_id, ...s}) => ({
+            ...s, id: s.id ?? section_id, name: s.name ?? (s.id || section_id!),
+          })),
       )
       .optional(),
     export_meta: z
@@ -4703,6 +5106,14 @@ export function parseToolInput(name: string, input: unknown): any {
   if (!parsed.success) {
     throw new IntegrationError('invalid_input', 'invalid_tool_arguments', false, 'correct_the_request_fields_and_retry',
       parsed.error.issues.map(({ path, code }) => ({ path, code })));
+  }
+  if (name === 'music_sound' && parsed.data.action === 'capabilities') {
+    const { track_id, sound_id, preset_id, start_bar, end_bar } = parsed.data;
+    const hasRange = start_bar !== undefined || end_bar !== undefined;
+    if ((track_id ? sound_id !== undefined || preset_id !== undefined : !sound_id || !preset_id) ||
+        (hasRange && (!track_id || !(end_bar > start_bar)))) {
+      throw new IntegrationError('invalid_input', 'invalid_sound_capability_scope');
+    }
   }
   if (name === 'music_inspect' && parsed.data.view === 'midi_events') {
     const query = parsed.data;

@@ -31,17 +31,20 @@ function readLoudness(log: Buffer, range: MeasuredRange): LoudnessReading {
 }
 
 async function measureRenderedWav(
-  file: string, range: MeasuredRange, registry: AudioDecodeProcessRegistry, signal?: AbortSignal,
+  files: string[], range: MeasuredRange, registry: AudioDecodeProcessRegistry, signal?: AbortSignal,
 ): Promise<LoudnessReading> {
   try {
     const log = await registry.run(shutdown => collectDecoder('ffmpeg', [
       '-nostdin', '-hide_banner', '-nostats', '-loglevel', 'info', '-max_alloc', '67108864',
-      '-filter_threads', '1', '-protocol_whitelist', 'file', '-f', 'wav',
-      '-codec_whitelist', 'pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le',
-      '-threads', '1', '-i', file, '-map', '0:a:0', '-af', 'loudnorm=print_format=json',
+      '-filter_threads', '1', '-filter_complex_threads', '1',
+      ...files.flatMap(file => ['-protocol_whitelist', 'file', '-f', 'wav',
+        '-codec_whitelist', 'pcm_s16le,pcm_s24le,pcm_s32le,pcm_f32le', '-threads', '1', '-i', file]),
+      ...(files.length === 1 ? ['-map', '0:a:0', '-af', 'loudnorm=print_format=json'] :
+        ['-filter_complex', files.map((_, i) => `[${i}:a:0]`).join('') +
+          `amix=inputs=${files.length}:normalize=0,loudnorm=print_format=json[out]`, '-map', '[out]']),
       '-f', 'null', '-',
     ], registry, signal ? AbortSignal.any([signal, shutdown]) : shutdown,
-    performance.now() + 3500, 8192, path.dirname(file), 'stderr'));
+    performance.now() + 3500, 8192, path.dirname(files[0]!), 'stderr'));
     return readLoudness(log, range);
   } catch (error) {
     return { status: 'unavailable', integrated_lufs: null, true_peak_dbtp: null,
@@ -54,8 +57,8 @@ export async function measureAuditionPair(
   registry: AudioDecodeProcessRegistry, signal?: AbortSignal,
 ) {
   const [original, candidate] = await Promise.all([
-    measureRenderedWav(files.original, range, registry, signal),
-    measureRenderedWav(files.candidate, range, registry, signal),
+    measureRenderedWav([files.original], range, registry, signal),
+    measureRenderedWav([files.candidate], range, registry, signal),
   ]);
   let match = null;
   if (original.status === 'ok' && candidate.status === 'ok') {
@@ -69,4 +72,23 @@ export async function measureAuditionPair(
     };
   }
   return { method: 'ffmpeg_loudnorm' as const, range, original, candidate, match };
+}
+
+// Only task-local, aligned stem exports enter this path. Sum before metering so
+// gating, silence and phase interactions are preserved. Never average dB values.
+export async function measureEnsembleBalance(
+  lead: string, backing: string[], range: MeasuredRange, registry: AudioDecodeProcessRegistry, signal?: AbortSignal,
+) {
+  if (!backing.length || backing.length > 16) return { status: 'unsupported_track_count' as const };
+  const [melody, bed] = await Promise.all([
+    measureRenderedWav([lead], range, registry, signal),
+    measureRenderedWav(backing, range, registry, signal),
+  ]);
+  if (melody.status !== 'ok' || bed.status !== 'ok') {
+    return { status: 'unavailable' as const, lead_status: melody.status, backing_status: bed.status };
+  }
+  return { status: 'measured' as const, method: 'ffmpeg_loudnorm_stem_sum',
+    lead_lufs: melody.integrated_lufs, backing_lufs: bed.integrated_lufs,
+    backing_minus_lead_lu: Number((bed.integrated_lufs - melody.integrated_lufs).toFixed(2)),
+    backing_true_peak_dbtp: bed.true_peak_dbtp };
 }

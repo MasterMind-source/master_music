@@ -488,3 +488,17 @@ test('desktop copies only named tracks and requires a choice only for occupied d
   assert.deepEqual(await pitches(), [36]);
   assert.deepEqual(track(await read(), piano), track(before, piano));
 });
+
+test('form WAV follows the project meter and tempo changes through the last return', () => {
+  const summary: SessionSummary = {
+    session_id: 'return', revision: 2, dirty:false, tracks:[],
+    timeline: { bpm: 120, numerator: 4, denominator: 4, sample_rate: 48000,
+      meter_map: [{beat:0,numerator:4,denominator:4},{beat:4,numerator:6,denominator:8},{beat:7,numerator:4,denominator:4}],
+      tempo_map: [{beat:0,bpm:120},{beat:7,bpm:60}] },
+  };
+  const wavBuffer = makeSineWav([{durationSec:7.5,amp:0.25,freq:330}]);
+  const sections = [0,1,2].map(i => ({name:'section-'+i,start_bar:i,end_bar:i+1}));
+  const audit = analyzeFormAudit(summary, {sections,wavBuffer,
+    export_meta:{bpm:120,numerator:4,denominator:4,tail_exclude_seconds:0}});
+  assert.deepEqual(audit.per_section.map(s=>s.wav_metrics?.analyzed_seconds),[2,1.5,4]);
+});

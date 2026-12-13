@@ -116,6 +116,36 @@ impl SoundFont {
         self.memory_bytes
     }
 
+    /// Key/velocity intersections visited by the note-on renderer for this preset.
+    /// Each item is [key low, key high, velocity low, velocity high], inclusive.
+    pub fn preset_sample_ranges(
+        &self, bank: u32, program: u8, limit: usize,
+    ) -> Option<Vec<[u8; 4]>> {
+        let preset = self.preset(bank, program)?;
+        let mut ranges = std::collections::BTreeSet::new();
+        let mut visited = 0;
+        for zone in preset.zones() {
+            let Some(instrument) = zone.inst.as_ref() else { continue };
+            for sample_zone in instrument.zones() {
+                visited += 1;
+                if visited > limit {
+                    return None;
+                }
+                if !sample_zone.sample.as_ref().is_some_and(|s| !s.sample_type().is_rom()) {
+                    continue;
+                }
+                let key_low = zone.key_low.max(sample_zone.key_low);
+                let key_high = zone.key_high.min(sample_zone.key_high);
+                let vel_low = zone.vel_low.max(sample_zone.vel_low).max(1);
+                let vel_high = zone.vel_high.min(sample_zone.vel_high);
+                if key_low <= key_high && vel_low <= vel_high {
+                    ranges.insert([key_low, key_high, vel_low, vel_high]);
+                }
+            }
+        }
+        Some(ranges.into_iter().collect())
+    }
+
     pub(crate) fn preset(&self, bank: u32, prenum: u8) -> Option<Arc<Preset>> {
         self.presets
             .iter()

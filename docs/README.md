@@ -1,9 +1,23 @@
 # MASTER_MUSIC 文档入口
 
+本轮执行入口见[初始构思的形成与趋同](FORMATION_PLAN.md)。
+
+上一轮见[候选发展、选材核对与整曲覆盖](DEVELOPMENT_AND_COMPLETION_PLAN.md)。
+
+此前验证见[独立选材与曲式配器](INDEPENDENT_SELECTION_PLAN.md)。
+
+此前验证见[初始构思形成与选材对照](ORIGINS_AND_SELECTION_PLAN.md)。
+
+前一轮见[原始构思、实际落谱和曲式发展](INTENT_AND_FORM_PLAN.md)。
+
+前一轮见[乐句连续性与 Agent Core 精简](PHRASING_AND_CORE_PLAN.md)。
+
 - [`DAILY_USAGE_GUIDE.md`](DAILY_USAGE_GUIDE.md)：**日常使用与运维手册**（`MASTER_MUSIC` TUI 工作台、音频阅读、反推与社区扒谱引擎挂载）。
 - [`architecture/`](architecture/)：三层架构边界、V3.1–V3.7 及 V4 Lite 引擎设计定稿。
 - [参考曲资产与校准](../contracts/integration-agent/V39_reference_workflow.md)和[重编曲与参考响度](../contracts/integration-agent/V40_learned_arrangement_balance.md)记录后续跨层实现。V4.4 曲风与工作台命令见[项目首页](../README.md)。
 - [开源参考与创作工作台优化计划](OPEN_SOURCE_ADOPTION_PLAN.md)记录局部编辑、参考曲重编、试听反馈和 DAW 交接的实施顺序与验收条件。
+- [创作稳定性与通用编曲优化策略](ARRANGEMENT_AND_STABILITY_PLAN.md)从《蓝调时分》的实测问题出发，划分音源索引、声部协调与 Agent 复核的职责和验收范围。
+- [作曲、曲式与多声部协同优化计划](COMPOSITION_AND_ARRANGEMENT_PLAN.md)含首轮实现、真实创作和待听项目，按发声、构思、曲式、动机、合奏和复核拆分 Agent Core 与中间件的工作。
 
 ## 桌面工作台
 

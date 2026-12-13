@@ -175,6 +175,7 @@ export async function openTask(
       WORKSPACE: root,
       HME_AUDIO_BACKEND: "dummy",
       HME_ENGINE_KIND: "lite",
+      ...(process.env.MUSIC_LIFECYCLE_LOG ? { MUSIC_LIFECYCLE_LOG: process.env.MUSIC_LIFECYCLE_LOG } : {}),
       HME_BINARY: join(
         resources,
         process.platform === "win32" ? "music-engine.exe" : "music-engine",
@@ -418,7 +419,7 @@ export async function openTask(
     };
     if (changesTaskProject(name, params)) {
       return { status: "rejected", error_code: "desktop_task_owns_project", retryable: false,
-        recovery_hint: "桌面任务绑定一个工程。请在工作台新建、打开或关闭任务。" };
+        recovery_hint: "当前任务已有绑定工程，不能另建、打开或关闭。若用户要求在当前工程创作，先用 music_inspect 确认修订和已有内容，再继续创建音轨或编辑，最后 save。" };
     }
     if (revision !== undefined && params.expected_revision !== undefined && params.expected_revision !== revision) {
       return {
@@ -591,7 +592,7 @@ export async function openTask(
     return {
       revision: s.revision as number,
       bpm,
-      timeline: { bpm, numerator, denominator },
+      timeline: { bpm, numerator, denominator, ...(s.timeline.meter_map?.length ? { meter_map:s.timeline.meter_map } : {}) },
       ...(selection ? { selection, selection_detail: selectionDetail } : pick ? { selection_unavailable: true } : {}),
       track_count: s.tracks.length,
       tracks,

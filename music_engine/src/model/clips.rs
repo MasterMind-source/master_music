@@ -436,6 +436,9 @@ pub fn gesture(p: &mut Project, track_id: &str, step: &Value) -> Res<Value> {
         return set_velocities(p.track_mut(track_id)?, &q);
     }
     q["track_id"] = json!(track_id);
+    if q["op"] == "midi_range_edit" {
+        return super::midi::edit(p, &q, true);
+    }
     let migrated = if q["clip_id"] == "@legacy" {
         materialize_legacy(p.track_mut(track_id)?)
     } else {

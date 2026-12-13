@@ -170,6 +170,8 @@ export interface ArrangementSpecSummary {
 export interface MusicInvariantsSnapshot {
   readonly schema_version: 2;
   readonly key: string;
+  readonly key_unspecified?: boolean;
+  readonly variable_meter?: boolean;
   readonly mode: "major" | "minor";
   readonly bpm: number;
   readonly meter: { readonly numerator: number; readonly denominator: number };
@@ -310,6 +312,8 @@ const snapshotHash = (core: object): string => createHash("sha256").update(JSON.
  */
 export class MusicInvariantsMemory {
   private key = "C";
+  private keyUnspecified = true;
+  private variableMeter = false;
   private mode: "major" | "minor" = "major";
   private bpm = 120;
   private meter = { numerator: 4, denominator: 4 };
@@ -342,6 +346,7 @@ export class MusicInvariantsMemory {
   private arrangementSpec?: ArrangementSpecSummary;
 
   updateTimeline(input: {
+    variable_meter?: boolean;
     key?: string;
     mode?: "major" | "minor";
     bpm?: number;
@@ -349,7 +354,8 @@ export class MusicInvariantsMemory {
     denominator?: number;
     total_bars?: number;
   }): this {
-    if (typeof input.key === "string" && input.key.trim()) this.key = input.key.trim();
+    if (typeof input.variable_meter === "boolean") this.variableMeter = input.variable_meter;
+    if (typeof input.key === "string" && input.key.trim()) { this.key = input.key.trim(); this.keyUnspecified = false; }
     if (input.mode === "major" || input.mode === "minor") this.mode = input.mode;
     if (typeof input.bpm === "number" && Number.isFinite(input.bpm) && input.bpm > 0) this.bpm = input.bpm;
     if (typeof input.numerator === "number" && input.numerator >= 1 && typeof input.denominator === "number" && input.denominator >= 1) {
@@ -416,6 +422,8 @@ export class MusicInvariantsMemory {
     if (sessionId && this.sessionId && sessionId !== this.sessionId) {
       if (!switched) return false;
       this.clearLocks();
+      this.keyUnspecified = true;
+      this.variableMeter = false;
       this.trackRoles.clear();
       this.roleMap = {};
       this.transitions.clear();
@@ -655,6 +663,9 @@ export class MusicInvariantsMemory {
         lock.target === "all" ||
         target === "all" ||
         lock.target === target ||
+        // A legacy receipt may not distinguish roles. Keep possible role locks
+        // until a summary or an explicit role map resolves the track.
+        (role === "unknown" && !this.trackRoles.has(lock.target)) ||
         (role !== undefined && lock.target.toLowerCase() === role);
       const overlaps = startBar < lock.end_bar && (point ? startBar >= lock.start_bar : endBar > lock.start_bar);
       if (targetMatches && overlaps) hits.push(lock);
@@ -690,6 +701,8 @@ export class MusicInvariantsMemory {
     const core = {
       schema_version: 2 as const,
       key: this.key,
+      ...(this.keyUnspecified ? { key_unspecified: true } : {}),
+      ...(this.variableMeter ? { variable_meter: true } : {}),
       mode: this.mode,
       bpm: this.bpm,
       meter: Object.freeze({ ...this.meter }),
@@ -730,9 +743,9 @@ export class MusicInvariantsMemory {
   toCompactAnchor(includeFormDetails = true): string {
     const snap = this.snapshot();
     const parts = [
-      `key=${snap.key}_${snap.mode}`,
+      snap.key_unspecified ? "key=unspecified" : `key=${snap.key}_${snap.mode}`,
       `bpm=${snap.bpm}`,
-      `meter=${snap.meter.numerator}/${snap.meter.denominator}`,
+      snap.variable_meter ? "meter=variable (read current timeline)" : `meter=${snap.meter.numerator}/${snap.meter.denominator}`,
       ...(snap.total_bars > 0 ? [`bars=${snap.total_bars}`] : []),
       ...(snap.active_style_id ? [`style=${snap.active_style_id}`] : []),
       ...(snap.active_form_id ? [`form_id=${snap.active_form_id}`] : []),
@@ -777,14 +790,18 @@ export class MusicInvariantsMemory {
   static fromSnapshot(raw: Partial<Record<string, any>> | undefined): MusicInvariantsMemory {
     const mem = new MusicInvariantsMemory();
     if (!raw || typeof raw !== "object") return mem;
+    // Historical snapshots (including partial arrangement snapshots) predate key provenance.
+    mem.keyUnspecified = raw.key_unspecified === true;
     mem.updateTimeline({
-      key: typeof raw.key === "string" ? raw.key : undefined,
+      variable_meter: raw.variable_meter === true,
+      key: !raw.key_unspecified && typeof raw.key === "string" ? raw.key : undefined,
       mode: raw.mode === "major" || raw.mode === "minor" ? raw.mode : undefined,
       bpm: typeof raw.bpm === "number" ? raw.bpm : undefined,
       numerator: typeof raw.meter?.numerator === "number" ? raw.meter.numerator : undefined,
       denominator: typeof raw.meter?.denominator === "number" ? raw.meter.denominator : undefined,
       total_bars: typeof raw.total_bars === "number" ? raw.total_bars : undefined,
     });
+    if (raw.key_unspecified && typeof raw.key === "string") mem.key = raw.key;
     if (typeof raw.active_style_id === "string") mem.setActiveStyle(raw.active_style_id);
     if (typeof raw.active_form_id === "string" || typeof raw.anchor_section_id === "string") {
       mem.setActiveForm(

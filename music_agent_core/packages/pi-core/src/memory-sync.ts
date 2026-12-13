@@ -3,7 +3,7 @@ import { activeGlueRoles, defaultMelodyDirective, isDelegatableArrangerStage, se
 import { FullSongOrchestrator } from "../../music-domain/src/full-song-orchestrator.ts";
 import { canAuditSections, sectionProgressStage } from "../../music-domain/src/section-planner.ts";
 import { normalizeBatchSteps } from "./context-optimizer.ts";
-import { arrangerRange, chordWriteRange, copiedAccompaniment, copyDestinationRange, excludedRoles, glueTargetTracks, midiEventRanges, resolveMutationBarRange, trackRole, validBarRange } from "./lock-guard.ts";
+import { arrangerRange, chordWriteRange, copiedAccompaniment, copyDestinationRange, excludedRoles, glueTargetTracks, midiEventRanges, resolveMutationBarRange, validBarRange } from "./lock-guard.ts";
 import { isReadOnlyMusicTool } from "./tool-read-policy.ts";
 
 function syncArrangementSpec(memory: MusicInvariantsMemory, raw: unknown): void {
@@ -128,12 +128,17 @@ export function syncMusicMemoryFromResult(
   if (mutated && (tool === "music_mix" || tool === "music_mix_update")) musicMemory.invalidateAnchorAudioGate();
   let changed = false;
   if (typeof body.bpm === "number") {
-    musicMemory.updateTimeline({ bpm: body.bpm });
+    musicMemory.updateTimeline({ bpm: body.bpm,
+      ...(action === "set_timeline" ? { numerator:Number(body.numerator ?? params.numerator),
+        denominator:Number(body.denominator ?? params.denominator),
+        variable_meter:Array.isArray(params.meter_map) && params.meter_map.length > 1 } : {}) });
     changed = true;
   }
   if (body.timeline && typeof body.timeline === "object") {
     const tl = body.timeline as Record<string, any>;
-    musicMemory.updateTimeline({ bpm: tl.bpm, numerator: tl.numerator, denominator: tl.denominator });
+    musicMemory.updateTimeline({ bpm: tl.bpm, numerator: tl.numerator, denominator: tl.denominator,
+      ...(Array.isArray(tl.meter_map) || action === "set_timeline" || lifecycleSwitch || params.view === "summary"
+        ? { variable_meter: Array.isArray(tl.meter_map) && tl.meter_map.length > 1 } : {}) });
     changed = true;
   }
   const blueprint = tool === "music_style" && action === "blueprint";
@@ -356,13 +361,16 @@ export function syncMusicMemoryFromResult(
   if (Array.isArray(body.tracks)) {
     for (const tr of body.tracks as Array<Record<string, any>>) {
       if (typeof tr?.track_id === "string") {
-        musicMemory.registerTrackRole(tr.track_id, snap.role_map?.[tr.track_id] ?? (typeof tr.role === "string" ? trackRole(tr) : snap.track_roles[tr.track_id] ?? trackRole(tr)));
+        const known = snap.track_roles[tr.track_id];
+        const role = snap.role_map?.[tr.track_id] || tr.role || (known !== "unknown" && known) || tr.role_hint;
+        musicMemory.registerTrackRole(tr.track_id, typeof role === "string" ? role.toLowerCase() : "unknown");
         changed = true;
       }
     }
   }
   if (typeof body.track_id === "string" && (action === "create_track" || tool === "music_create_track")) {
-    musicMemory.registerTrackRole(body.track_id, trackRole({ name: params.name, ...body }));
+    const role = body.role || body.role_hint;
+    musicMemory.registerTrackRole(body.track_id, typeof role === "string" ? role.toLowerCase() : "unknown");
   }
   return changed || before.hash !== musicMemory.snapshot().hash;
 }

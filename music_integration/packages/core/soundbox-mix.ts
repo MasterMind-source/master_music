@@ -8,7 +8,8 @@ export interface SoundboxReverbPlan { readonly blend: number; readonly room_size
 export type SoundboxMixProfile = 'v31_basic' | 'v32_glued' | 'dry_lofi' | 'wide_cinematic' | 'live_jazz';
 
 export function cabinetEqForPreset(eq: Record<string, number> | undefined,
-  preset?: { preset_id?: string; label?: string; bank?: number; program?: number }) {
+  preset?: { preset_id?: string; label?: string; bank?: number; program?: number },
+  previousPresetId?: string) {
   if (!preset || !(/^(?:sf2\.b0\.p|gm\.p?)(29|30)$/i.test(preset.preset_id ?? '') ||
       /overdriv|distort/i.test(`${preset.preset_id ?? ''} ${preset.label ?? ''}`) ||
       ((preset.bank ?? 0) === 0 && (preset.program === 29 || preset.program === 30)))) return eq;
@@ -16,6 +17,9 @@ export function cabinetEqForPreset(eq: Record<string, number> | undefined,
   return {
     ...eq,
     enable: 1,
+    // A sustained driven patch replacing a piano attack needs a lower input
+    // level before stem calibration. Set an absolute trim, never accumulate it.
+    ...(/^(gm\.piano|sf2\.b0\.p0)$/i.test(previousPresetId ?? '') ? { master_gain: -9 } : {}),
     band1_gain: Math.max(eq?.band1_gain ?? 0, 1.5),
     band3_gain: Math.min(eq?.band3_gain ?? 0, -4.5),
     band4_gain: Math.min(eq?.band4_gain ?? 0, -4),

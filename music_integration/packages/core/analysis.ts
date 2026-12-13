@@ -1,9 +1,11 @@
 import { createHash } from 'node:crypto';
+import { reviewPhrases } from './phrase-review.js';
 import { IntegrationError, Note, SessionSummary, TrackSummary } from './contracts.js';
 import { MelodyDirective, validateMelodyDirective } from './form-engine.js';
 import { parseChordSymbol } from './music-transforms.js';
 import type { SoundboxRoleBalance } from './arrangement-seams.js';
-import { beatsPerBar, validateTimeline } from './time.js';
+import { barAt } from './transport.js';
+import { barsToBeats, beatsToSeconds, beatsPerBar, validateTimeline } from './time.js';
 
 export interface AudioAnalysisOptions {
   silenceThresholdDb?: number;
@@ -89,6 +91,8 @@ export interface LowEndCrowding {
 }
 
 export interface MidiAnalysisResult extends SymbolicAudit {
+  session_id: string;
+  revision: number;
   evidence_layer: 'fact';
   human_audition_required: true;
   timeline: { bpm: number; numerator: number; denominator: number };
@@ -421,12 +425,13 @@ export interface StemActivity {
 
 export function stemActivityWindows(
   notes: readonly Note[],
-  range: { start_beat: number; end_beat: number; bpm: number },
+  range: { start_beat: number; end_beat: number; bpm: number; timeline?: ReturnType<typeof validateTimeline> },
   kind: SoundboxRoleBalance['activity_kind'],
   expected?: Array<[number, number]>,
 ): StemActivity {
   const active = sharedWindows([[range.start_beat, range.end_beat]], mergeIntervals(expected ?? [[range.start_beat, range.end_beat]]));
-  const seconds = (beat: number) => (beat - range.start_beat) * 60 / range.bpm;
+  const seconds = (beat: number) => range.timeline ?
+    beatsToSeconds(range.timeline,beat) - beatsToSeconds(range.timeline,range.start_beat) : (beat - range.start_beat) * 60 / range.bpm;
   const duration = seconds(range.end_beat);
   const windows: Array<[number, number]> = [];
   let count = 0;
@@ -477,6 +482,8 @@ export interface StemAudibility {
   reference_track_id?: string;
   relative_rms_db?: number;
   suggested_volume_delta_db?: number;
+  shared_band_evidence?: { start_seconds: number; end_seconds: number; overlap: number;
+    track: ReturnType<typeof computeCoarseSpectrum>; lead: ReturnType<typeof computeCoarseSpectrum> };
 }
 
 export function analyzeStemAudibility(
@@ -495,12 +502,29 @@ export function analyzeStemAudibility(
   if (signal.silent) return { ...measured, status: 'silent_signal' };
   if (!references) return { ...measured, status: 'audible' };
 
+  let common: StemAudibility['shared_band_evidence'];
   let comparison: { track_id: string; referenceRms: number; relativeRms: number } | undefined;
   for (const reference of references) {
     const shared = sharedWindows(activity.windows_seconds, reference.activity.windows_seconds);
     if (!shared.length) continue;
     const referenceSignal = measureWindows(wavSamples(reference.wav), shared);
     if (referenceSignal.silent || (comparison && referenceSignal.rms_dbfs <= comparison.referenceRms)) continue;
+    // Longest shared gesture in the requested span. Compare the same time slice in both WAVs.
+    const [from,to] = shared.reduce((a,b) => b[1]-b[0] > a[1]-a[0] ? b : a);
+    const until = Math.min(to, from+1);
+    const bands = (source: ReturnType<typeof wavSamples>) => {
+      const first = Math.floor(from*source.sampleRate);
+      const frames = Math.max(0,Math.min(source.frames,Math.floor(until*source.sampleRate))-first);
+      const mono = new Float32Array(frames);
+      for (let i=0;i<frames;i++) for (let c=0;c<source.channels;c++)
+        mono[i] = mono[i]! + source.sample(i+first,c)/source.channels;
+      return computeCoarseSpectrum(mono,source.sampleRate);
+    };
+    const track = bands(wav), lead = bands(wavSamples(reference.wav));
+    const overlap = Math.min(track.low_ratio,lead.low_ratio) + Math.min(track.mid_ratio,lead.mid_ratio) +
+      Math.min(track.high_ratio,lead.high_ratio);
+    common = Object.values(track).some(Boolean) && Object.values(lead).some(Boolean) ?
+      {start_seconds:from,end_seconds:until,overlap:Math.min(1,round(overlap)),track,lead} : undefined;
     comparison = {
       track_id: reference.track_id,
       referenceRms: referenceSignal.rms_dbfs,
@@ -512,6 +536,7 @@ export function analyzeStemAudibility(
   const compared = {
     ...measured, comparison_status: 'compared' as const,
     reference_track_id: comparison.track_id, relative_rms_db: comparison.relativeRms,
+    ...(common ? { shared_band_evidence: common } : {}),
   };
   return delta > balance.min_audibility_delta_db
     ? { ...compared, status: 'under_target', suggested_volume_delta_db: round(delta, 2) }
@@ -542,7 +567,11 @@ export function analyzeMidiSummary(
     if (t.beat_range?.end && t.beat_range.end > maxBeat) maxBeat = t.beat_range.end;
   }
   const spanBeats = Math.max(bpb, (opts.end_beat ?? maxBeat) - (opts.start_beat ?? 0));
-  const analyzedBars = Math.max(1, round(spanBeats / bpb, 2));
+  const barPosition = (beat: number) => {
+    const b = barAt(timeline, beat), start = barsToBeats(timeline,b);
+    return b + (beat-start)/(barsToBeats(timeline,b+1)-start);
+  };
+  const analyzedBars = Math.max(1, round(barPosition(opts.end_beat ?? maxBeat) - barPosition(opts.start_beat ?? 0), 2));
 
   const trackAnalyses: MidiTrackAnalysis[] = [];
   const harmonicTrackMeta: Array<{
@@ -660,6 +689,7 @@ export function analyzeMidiSummary(
     evidence_layer: 'fact',
     human_audition_required: true,
     timeline: { bpm: timeline.bpm, numerator: timeline.numerator, denominator: timeline.denominator },
+    session_id:summary.session_id, revision:summary.revision,
     analyzed_bars: analyzedBars,
     track_count: trackAnalyses.length,
     total_notes: totalNotes,
@@ -668,7 +698,7 @@ export function analyzeMidiSummary(
     register_overlaps: registerOverlaps,
     low_end_crowding: lowEndCrowding,
     technical_flags: [...flags].sort(),
-    ...analyzeSymbolicAudit(tracks, bpb, opts),
+    ...analyzeSymbolicAudit(summary, tracks, bpb, opts),
   };
 }
 
@@ -692,6 +722,7 @@ interface SymbolicAuditOptions {
   end_beat?: number;
   sections?: readonly FormAuditSectionInput[];
   role_map?: ReadonlyMap<string, string>;
+  phrase_roles?: Record<string, string>;
 }
 
 export interface LilWarning {
@@ -720,6 +751,7 @@ interface HarmonyMetrics {
 }
 
 interface SymbolicAudit extends HarmonyMetrics {
+  phrase_review: ReturnType<typeof reviewPhrases>;
   lil_warnings: LilWarning[];
   warnings: LilWarning[];
   harmony_metrics_by_section: Array<HarmonyMetrics & { section_id: string; start_bar: number; end_bar: number }>;
@@ -742,12 +774,16 @@ interface SoundingNote {
   passingNeighbors?: [Note, Note];
 }
 
-function soundingNotes(tracks: TrackSummary[], start: number, end: number, roles?: ReadonlyMap<string, string>): SoundingNote[] {
+function soundingNotes(tracks: TrackSummary[], start: number, end: number, roles?: ReadonlyMap<string, string>, includeRhythm = false): SoundingNote[] {
   return tracks.flatMap((track) => {
     const role = roles?.get(track.track_id) ?? track.role ??
-      (/\bbass\b/i.test(track.name ?? '') ? 'bass' : /\b(lead|melody)\b/i.test(track.name ?? '') ? 'lead' : undefined);
-    if (track.is_drums || track.channel === 9 || track.role === 'drums' || role === 'drums' || isDrumTrack(track)) return [];
-    const notes = (track.notes ?? []).filter((note) => note.channel !== 9 && Number.isInteger(note.pitch) &&
+      (/\bbass\b|贝斯/i.test(track.name ?? '') ? 'bass' : /\b(lead|melody)\b|主旋律|主奏/i.test(track.name ?? '') ? 'lead' :
+        /\b(harmony|accomp|chords?)\b|和声|伴奏/i.test(track.name ?? '') ? 'harmony' :
+        /\b(strings|pad)\b|弦乐/i.test(track.name ?? '') ? 'strings' : undefined);
+    const rhythm = track.is_drums || track.channel === 9 || track.role === 'drums' || role === 'drums' ||
+      role === 'rhythm' || isDrumTrack(track);
+    if (rhythm && !includeRhythm) return [];
+    const notes = (track.notes ?? []).filter((note) => (includeRhythm || note.channel !== 9) && Number.isInteger(note.pitch) &&
       note.pitch >= 0 && note.pitch <= 127 && Number.isFinite(note.start) && Number.isFinite(note.length) &&
       note.length > 0 && note.velocity > 0).sort((a, b) => a.start - b.start);
     return notes.flatMap((note, index): SoundingNote[] => {
@@ -761,7 +797,7 @@ function soundingNotes(tracks: TrackSummary[], start: number, end: number, roles
         Math.abs(previous.start + previous.length - note.start) <= 1 / 16 &&
         Math.abs(note.start + note.length - next.start) <= 1 / 16 && previous.start < note.start && next.start > note.start;
       return [{
-        note, trackId: track.track_id, role, start: Math.max(start, note.start), end: Math.min(end, note.start + note.length),
+        note, trackId: track.track_id, role: rhythm ? 'rhythm' : role, start: Math.max(start, note.start), end: Math.min(end, note.start + note.length),
         ...(adjacent && note.length <= 0.5 && into * out > 0 && Math.abs(into) <= 2 && Math.abs(out) <= 2
           ? { passingNeighbors: [previous, next] as [Note, Note] } : {}),
       }];
@@ -808,9 +844,12 @@ function harmonyMetrics(counts: HarmonyCounts): HarmonyMetrics {
   };
 }
 
-function analyzeSymbolicAudit(tracks: TrackSummary[], bpb: number, opts: SymbolicAuditOptions): SymbolicAudit {
+function analyzeSymbolicAudit(summary: SessionSummary, tracks: TrackSummary[], bpb: number, opts: SymbolicAuditOptions): SymbolicAudit {
   const start = opts.start_beat ?? 0;
-  const notes = soundingNotes(tracks, start, opts.end_beat ?? Infinity, opts.role_map);
+  const timeline = validateTimeline(summary.timeline);
+  const roles = new Map(opts.role_map);
+  for (const [id, role] of Object.entries(opts.phrase_roles ?? {})) roles.set(id, role);
+  const notes = soundingNotes(tracks, start, opts.end_beat ?? Infinity, roles);
   const end = notes.reduce((latest, note) => Math.max(latest, note.end), start);
   const warnings: LilWarning[] = [];
   const sustained = notes.filter((note) => note.end - note.start >= MIN_LIL_OVERLAP);
@@ -837,12 +876,12 @@ function analyzeSymbolicAudit(tracks: TrackSummary[], bpb: number, opts: Symboli
       }
       lastHarmonyEnd = section.end_bar;
       const chords = progression.map(parseChordSymbol);
-      const lastBar = Math.min(section.end_bar, end / bpb);
+      const lastBar = Math.min(section.end_bar, barAt(timeline, Math.max(0,end-1e-7))+1);
       // Chords repeat once per bar, as in the existing blueprint arrangers.
-      for (let index = Math.max(0, Math.floor(start / bpb - section.start_bar)); section.start_bar + index < lastBar; index += 1) {
+      for (let index = Math.max(0, Math.floor(barAt(timeline,start) - section.start_bar)); section.start_bar + index < lastBar; index += 1) {
         const chord = chords[index % chords.length]!;
-        const chordStart = Math.max(start, (section.start_bar + index) * bpb);
-        const chordEnd = Math.min(lastBar, section.start_bar + index + 1) * bpb;
+        const chordStart = Math.max(start, barsToBeats(timeline,section.start_bar + index));
+        const chordEnd = Math.min(end,barsToBeats(timeline,Math.min(lastBar, section.start_bar + index + 1)));
         const pcs = [...new Set([...chord.intervals.map((interval) => pitchClass(chord.rootPc + interval)),
           ...(chord.bassPc === undefined ? [] : [chord.bassPc])])];
         for (const n of melody) {
@@ -887,7 +926,9 @@ function analyzeSymbolicAudit(tracks: TrackSummary[], bpb: number, opts: Symboli
     return { section_id: section.id ?? section.name, start_bar: section.start_bar, end_bar: section.end_bar, ...harmonyMetrics(counts) };
   });
   warnings.sort((a, b) => a.beat - b.beat || a.code.localeCompare(b.code));
-  return { ...harmonyMetrics(overall), harmony_metrics_by_section: perSection, lil_warnings: warnings, warnings };
+  for (const warning of warnings) warning.bar = barAt(timeline, warning.beat);
+  const phraseEvents = soundingNotes(tracks, start, opts.end_beat ?? Infinity, roles, true);
+  return { phrase_review: reviewPhrases(summary, phraseEvents, opts), ...harmonyMetrics(overall), harmony_metrics_by_section: perSection, lil_warnings: warnings, warnings };
 }
 
 export interface FormAuditThresholds {
@@ -917,6 +958,8 @@ export interface FormAuditExportMeta {
 }
 
 export interface FormAuditSectionFact {
+  texture: { start_beat: number; end_beat: number; attacks_per_beat: number; sustained_in: number;
+    entering: string[]; leaving: string[] };
   id: string;
   name: string;
   role: string;
@@ -990,6 +1033,8 @@ export interface FormAuditResult extends SymbolicAudit {
   wav_analyzed: boolean;
   thresholds_used: FormAuditThresholds;
   per_section: FormAuditSectionFact[];
+  section_flow: ReturnType<typeof sectionFlow>;
+  midi_after_sections: ReturnType<typeof midiAfterSections>;
   macro_metrics: {
     evidence_layer: 'fact';
     energy_curve_actual: number[];
@@ -1097,7 +1142,7 @@ function weightedPitchQuantiles(notes: readonly Note[], start: number, end: numb
   }) : [];
 }
 
-function leadAudit(tracks: TrackSummary[], sections: AuditSection[], bpb: number, roleMap?: ReadonlyMap<string, string>): LeadAuditCheck[] {
+function leadAudit(tracks: TrackSummary[], sections: AuditSection[], timeline: ReturnType<typeof validateTimeline>, roleMap?: ReadonlyMap<string, string>): LeadAuditCheck[] {
   const lead = tracks.filter((track) => {
     const knownRole = roleMap?.get(track.track_id);
     if (knownRole) return knownRole === 'lead';
@@ -1126,8 +1171,8 @@ function leadAudit(tracks: TrackSummary[], sections: AuditSection[], bpb: number
         for (const code of codes) record(code, track.track_id, [section.id], 'not_applicable', {}, 'tacet_rest');
         continue;
       }
-      const start = section.start_bar * bpb;
-      const end = section.end_bar * bpb;
+      const start = barsToBeats(timeline,section.start_bar);
+      const end = barsToBeats(timeline,section.end_bar);
       const sounding = mergeIntervals(clipSounds(notes, start, end));
       if (!sounding.length) {
         for (const code of codes) record(code, track.track_id, [section.id], 'not_applicable', {}, 'no_sounding_lead_notes');
@@ -1135,7 +1180,8 @@ function leadAudit(tracks: TrackSummary[], sections: AuditSection[], bpb: number
       }
       const patterns = new Map<string, number>();
       let patternCount = 0;
-      for (let bar = start; bar + bpb <= end + 1e-6; bar += bpb) {
+      for (let i = section.start_bar; i+1 <= section.end_bar; i++) {
+        const bar = barsToBeats(timeline,i), bpb = barsToBeats(timeline,i+1)-bar;
         const attacks = notes.filter((note) => note.start >= bar && note.start < bar + bpb);
         if (attacks.length < LEAD_THRESHOLDS.repetition.minimum_notes_per_pattern) continue;
         const quantize = (beat: number) => Math.round(beat * 24);
@@ -1160,7 +1206,8 @@ function leadAudit(tracks: TrackSummary[], sections: AuditSection[], bpb: number
       const rests = gaps.filter(([left, right]) => right - left >= LEAD_THRESHOLDS.breathing.minimum_rest_beats);
       let longestWithoutRest = 0;
       let run = 0;
-      for (let bar = start; bar + bpb <= end + 1e-6; bar += bpb) {
+      for (let i = section.start_bar; i+1 <= section.end_bar; i++) {
+        const bar = barsToBeats(timeline,i), bpb = barsToBeats(timeline,i+1)-bar;
         const hasRest = rests.some(([left, right]) => Math.min(bar + bpb, right) > Math.max(bar, left));
         run = hasRest ? 0 : run + 1;
         longestWithoutRest = Math.max(longestWithoutRest, run);
@@ -1206,7 +1253,8 @@ function leadAudit(tracks: TrackSummary[], sections: AuditSection[], bpb: number
   return checks;
 }
 
-function auditBoundaries(tracks: TrackSummary[], sections: AuditSection[], bpb: number, minJump: number) {
+function auditBoundaries(tracks: TrackSummary[], sections: AuditSection[], timeline: ReturnType<typeof validateTimeline>, minJump: number) {
+  const bpb = beatsPerBar(timeline);
   const limits = BOUNDARY_THRESHOLDS;
   const allNotes = tracks.flatMap((track) => track.notes ?? []);
   const drumNotes = tracks.filter(isDrumTrack).flatMap((track) => track.notes ?? []);
@@ -1214,14 +1262,14 @@ function auditBoundaries(tracks: TrackSummary[], sections: AuditSection[], bpb: 
   const windows = sections.slice(0, -1).flatMap((left, i) => {
     const right = sections[i + 1]!;
     if (Math.abs(right.start_bar - left.end_bar) > 1e-6) return [];
-    const boundary = left.end_bar * bpb;
-    const leftStart = left.start_bar * bpb;
-    const rightEnd = right.end_bar * bpb;
+    const boundary = barsToBeats(timeline,left.end_bar);
+    const leftStart = barsToBeats(timeline,left.start_bar);
+    const rightEnd = barsToBeats(timeline,right.end_bar);
     return [{ left, right, boundary,
-      before: Math.max(leftStart, boundary - limits.local_window_bars * bpb),
-      after: Math.min(rightEnd, boundary + limits.local_window_bars * bpb),
-      contextBefore: Math.max(leftStart, boundary - limits.context_window_bars * bpb),
-      contextAfter: Math.min(rightEnd, boundary + limits.context_window_bars * bpb) }];
+      before: Math.max(leftStart, barsToBeats(timeline,Math.max(0,left.end_bar - limits.local_window_bars))),
+      after: Math.min(rightEnd, barsToBeats(timeline,left.end_bar + limits.local_window_bars)),
+      contextBefore: Math.max(leftStart, barsToBeats(timeline,Math.max(0,left.end_bar - limits.context_window_bars))),
+      contextAfter: Math.min(rightEnd, barsToBeats(timeline,left.end_bar + limits.context_window_bars)) }];
   });
   const dens = (start: number, end: number) => strikes(allNotes, start, end).length * bpb / (end - start);
   const maxDensity = windows.reduce((max, { before, boundary, after }) =>
@@ -1239,8 +1287,8 @@ function auditBoundaries(tracks: TrackSummary[], sections: AuditSection[], bpb: 
     const afterSounds = mergeIntervals(clipSounds(allNotes, boundary, after));
     const boundaryRest = (boundary - (beforeSounds.at(-1)?.[1] ?? before) + (afterSounds[0]?.[0] ?? after) - boundary) / bpb;
     const sustainedBridge = allNotes.some((note) =>
-      note.start <= boundary - limits.sustained_bridge_bars * bpb &&
-      note.start + note.length >= boundary + limits.sustained_bridge_bars * bpb);
+      note.start <= barsToBeats(timeline,Math.max(0,left.end_bar - limits.sustained_bridge_bars)) &&
+      note.start + note.length >= barsToBeats(timeline,left.end_bar + limits.sustained_bridge_bars));
     const hasFill = (start: number, end: number, referenceStart: number, referenceEnd: number) => {
       if (referenceEnd <= referenceStart) return false;
       const hits = strikes(drumNotes, start, end).length;
@@ -1273,6 +1321,73 @@ function auditBoundaries(tracks: TrackSummary[], sections: AuditSection[], bpb: 
   });
 }
 
+// Compare actual sounding time, not just presence anywhere in a section.
+// Union overlapping notes within a track so a chord is one active voice.
+// A partial audit may intentionally have a later passage. Report scope, never trim.
+function midiAfterSections(tracks: TrackSummary[], sections: FormAuditSectionFact[]) {
+  const end = sections.reduce((last, s) => Math.max(last, s.texture.end_beat), 0);
+  const voices = [];
+  for (const t of tracks) {
+    let attacks = 0, sustained = 0, last = end;
+    for (const note of t.notes ?? []) {
+      const release = note.start + note.length;
+      if (release <= end + 1e-6) continue;
+      last = Math.max(last, release);
+      if (note.start >= end) attacks++;
+      else sustained++;
+    }
+    if (attacks || sustained) voices.push({track_id:t.track_id, attacks, sustained, last_release:round(last,6)});
+  }
+  return {end_beat:end, voices};
+}
+
+function sectionFlow(tracks: TrackSummary[], sections: FormAuditSectionFact[]) {
+  let previous: Map<string,number> | undefined;
+  return sections.map(s => {
+    const {start_beat:start, end_beat:end} = s.texture;
+    const duration = end-start;
+    const coverage = new Map<string,number>();
+    const changes = new Map<number,number>();
+    const voices = [];
+    for (const t of tracks) {
+      const notes = t.notes ?? [];
+      const runs = mergeIntervals(clipSounds(notes,start,end));
+      if (!runs.length) continue;
+      let held = 0;
+      for (const [a,b] of runs) {
+        held += b-a;
+        changes.set(a,(changes.get(a) ?? 0)+1);
+        changes.set(b,(changes.get(b) ?? 0)-1);
+      }
+      const occupancy = held/duration;
+      coverage.set(t.track_id,occupancy);
+      const attacks = new Set(notes.filter(n=>n.start>=start && n.start<end).map(n=>n.start)).size;
+      voices.push({track_id:t.track_id, occupancy:round(occupancy,3), attacks_per_beat:round(attacks/duration,3),
+        median_pitch:isDrumTrack(t) ? null : weightedPitchQuantiles(notes,start,end)[1] ?? null});
+    }
+    let cursor=start, count=0, silent=0, sum=0;
+    for (const [at,delta] of [...changes].sort(([a],[b])=>a-b)) {
+      sum += (at-cursor)*count;
+      if (!count) silent+=at-cursor;
+      count+=delta;
+      cursor=at;
+    }
+    silent+=end-cursor;
+    const prior=previous;
+    previous=coverage;
+    const ids = new Set([...coverage.keys(),...prior?.keys() ?? []]);
+    let shared=0, union=0;
+    if (prior) for (const id of ids) {
+      const a=prior.get(id) ?? 0,b=coverage.get(id) ?? 0;
+      shared+=Math.min(a,b);
+      union+=Math.max(a,b);
+    }
+    return { start_bar:s.start_bar,end_bar:s.end_bar, attacks_per_beat:s.texture.attacks_per_beat,
+      mean_active_tracks:round(sum/duration,3), collective_rest:round(silent/duration,3),
+      occupancy_change:union ? round(1-shared/union,3) : null, voices };
+  });
+}
+
 export function analyzeFormAudit(
   summary: SessionSummary,
   opts: {
@@ -1298,10 +1413,16 @@ export function analyzeFormAudit(
   const bpb = beatsPerBar(timeline);
   const midiTracks = (summary.tracks ?? []).filter((t) => t.kind === 'midi');
   const decodedWav = opts.wavBuffer ? decodeWavToMono(opts.wavBuffer) : null;
+  // Exporters also echo the initial values for variable timelines. Preserve
+  // each map unless the export explicitly supplies a different time base.
+  const exportBpm = opts.export_meta?.bpm ?? timeline.bpm;
+  const exportNumerator = opts.export_meta?.numerator ?? timeline.numerator;
+  const exportDenominator = opts.export_meta?.denominator ?? timeline.denominator;
   const wavTimeline = decodedWav ? validateTimeline({
-    bpm: opts.export_meta?.bpm ?? timeline.bpm,
-    numerator: opts.export_meta?.numerator ?? timeline.numerator,
-    denominator: opts.export_meta?.denominator ?? timeline.denominator,
+    bpm: exportBpm, numerator: exportNumerator, denominator: exportDenominator,
+    ...(exportBpm === timeline.bpm ? { tempo_map: timeline.tempo_map } : {}),
+    ...(exportNumerator === timeline.numerator && exportDenominator === timeline.denominator
+      ? { meter_map: timeline.meter_map } : {}),
   }) : undefined;
   const startSampleOffset = Math.max(0, Math.round(opts.export_meta?.start_sample_offset ?? 0));
   const tailExcludeCfg = Math.max(0, opts.export_meta?.tail_exclude_seconds ?? 0.35);
@@ -1322,6 +1443,7 @@ export function analyzeFormAudit(
 
   // First pass: collect raw section stats for relative energy normalization
   interface RawSecData {
+    texture: FormAuditSectionFact['texture'];
     sec: (typeof normalizedSections)[number];
     activeTracks: string[];
     noteCount: number;
@@ -1338,9 +1460,10 @@ export function analyzeFormAudit(
   const rawData: RawSecData[] = [];
 
   for (const sec of normalizedSections) {
-    const secStartBeat = sec.start_bar * bpb;
-    const secEndBeat = sec.end_bar * bpb;
-    const secSpanBeats = Math.max(bpb, secEndBeat - secStartBeat);
+    const secStartBeat = barsToBeats(timeline,sec.start_bar);
+    const secEndBeat = barsToBeats(timeline,sec.end_bar);
+    const attacks = new Set<string>();
+    let sustainedIn = 0;
 
     const activeTracks: string[] = [];
     const pc = new Array<number>(12).fill(0);
@@ -1364,7 +1487,9 @@ export function analyzeFormAudit(
         return Number.isFinite(b) && b >= secStartBeat - 1e-6 && b < secEndBeat - 1e-6;
       });
 
-      if (secNotes.length > 0) {
+      const held = (tr.notes ?? []).filter(n => n.start < secStartBeat && n.start+n.length > secStartBeat).length;
+      sustainedIn += held;
+      if (secNotes.length > 0 || held) {
         activeTracks.push(tr.track_id);
       }
 
@@ -1374,7 +1499,10 @@ export function analyzeFormAudit(
         const relStart = round(Number(n.start) - secStartBeat, 3);
         noteKeys.push(`${tr.track_id}:${n.pitch}@${relStart}:${round(Number(n.length), 2)}:${Math.round(Number(n.velocity))}`);
 
-        const posInBar = ((Number(n.start) - secStartBeat) % bpb + bpb) % bpb;
+        attacks.add(tr.track_id + ':' + n.start);
+        const bar = barAt(timeline,n.start);
+        const barStart = barsToBeats(timeline,bar), bpb = barsToBeats(timeline,bar+1)-barStart;
+        const posInBar = n.start - barStart;
         const bin = Math.min(7, Math.floor((posInBar / bpb) * 8));
         rhythmBins[bin] = (rhythmBins[bin] ?? 0) + 1;
 
@@ -1400,9 +1528,8 @@ export function analyzeFormAudit(
 
     let wavMetrics: FormAuditSectionFact['wav_metrics'];
     if (decodedWav && wavTimeline) {
-      const secondsPerBar = beatsPerBar(wavTimeline) * 60 / wavTimeline.bpm;
-      const startSec = sec.start_bar * secondsPerBar;
-      const endSec = sec.end_bar * secondsPerBar;
+      const startSec = beatsToSeconds(wavTimeline,barsToBeats(wavTimeline,sec.start_bar));
+      const endSec = beatsToSeconds(wavTimeline,barsToBeats(wavTimeline,sec.end_bar));
       const rawDur = endSec - startSec;
       const tailExcluded = round(Math.min(tailExcludeCfg, rawDur * 0.2), 3);
       const sSample = startSampleOffset + Math.round(startSec * decodedWav.sampleRate);
@@ -1439,7 +1566,11 @@ export function analyzeFormAudit(
     ccKeys.sort();
     const fingerprint = createHash('sha256').update(noteKeys.join('|') + '||' + ccKeys.join('|')).digest('hex').slice(0, 16);
 
+    const previous = rawData.at(-1)?.activeTracks ?? [];
     rawData.push({
+      texture: { start_beat: secStartBeat, end_beat: secEndBeat,
+        attacks_per_beat: round(attacks.size / (secEndBeat-secStartBeat),3), sustained_in: sustainedIn,
+        entering: activeTracks.filter(id => !previous.includes(id)), leaving: previous.filter(id => !activeTracks.includes(id)) },
       sec,
       activeTracks: activeTracks.sort(),
       noteCount,
@@ -1468,6 +1599,7 @@ export function analyzeFormAudit(
       measuredEnergy = measuredEnergy * 0.55 + wavNorm * 0.45;
     }
     return {
+      texture: r.texture,
       id: r.sec.id,
       name: r.sec.name,
       role: r.sec.role,
@@ -1548,7 +1680,7 @@ export function analyzeFormAudit(
       severity: 'warning',
       evidence_layer: 'heuristic',
       message: `Energy standard deviation across sections is ${energyStd} (< ${thresholds.flat_energy_std_min}), indicating a flat dynamic arc.`,
-      suggestion: 'Differentiate section velocity, note density, and active roles (e.g., thin Intro/Verse, elevate Chorus/Drop).',
+      suggestion: 'Compare the measured curve with the intended arc and inspect the per-voice activity.',
     });
   }
 
@@ -1563,7 +1695,7 @@ export function analyzeFormAudit(
         severity: 'warning',
         evidence_layer: 'heuristic',
         message: `Chorus/Hook sections do not rise clearly above Verse (energy ${round(avgChorusEnergy, 3)} vs ${round(avgVerseEnergy, 3)}${chorusVsVerseDeltaDb !== null ? `, WAV delta ${chorusVsVerseDeltaDb} dB` : ''}).`,
-        suggestion: 'Add harmonic layers, raise lead register/velocity, or open drums/strings in Chorus sections.',
+        suggestion: 'Verify whether a lift was intended at these sections.',
         affected_sections: chorusSecs.map((s) => s.name),
       });
     }
@@ -1575,7 +1707,7 @@ export function analyzeFormAudit(
       severity: 'warning',
       evidence_layer: 'heuristic',
       message: 'All sections use the exact same set of active tracks with zero arrangement entrances or exits.',
-      suggestion: 'Strip drums/lead in Intro/Bridge/Outro and layer strings/pads in Chorus to create macro contrast.',
+      suggestion: 'Check section_flow for changes in voice occupancy and register within the same ensemble.',
     });
   }
 
@@ -1598,7 +1730,7 @@ export function analyzeFormAudit(
       severity: 'warning',
       evidence_layer: 'heuristic',
       message: `Detected ${identicalCopies} consecutive identical section copies without rhythmic, velocity, or CC variation.`,
-      suggestion: 'Use copy_section with velocity_scale/double_octave_roles or music_revise variations between recurring sections.',
+      suggestion: 'Verify whether literal repetition at these positions is intended.',
       affected_sections: monotonousNames,
     });
   }
@@ -1633,13 +1765,13 @@ export function analyzeFormAudit(
         severity: 'warning',
         evidence_layer: 'heuristic',
         message: `Recurring sections show low pitch-class/rhythm coherence (< ${thresholds.motif_coherence_min}): ${lowPairs.join(', ')}.`,
-        suggestion: 'Anchor recurring Chorus/Theme sections from the primary motif via copy_section before applying controlled variation.',
+        suggestion: 'Compare actual theme lines using motif_pair before judging a return.',
         affected_sections: lowPairs,
       });
     }
   }
 
-  const leadChecks = leadAudit(midiTracks, normalizedSections, bpb, opts.role_map);
+  const leadChecks = leadAudit(midiTracks, normalizedSections, timeline, opts.role_map);
   const leadMessages = {
     monotonous_lead_melody: ['The Lead repeats its interval and rhythm pattern across bars.', 'Vary the rhythm or melodic contour.'],
     missing_lead_register_contrast: ['The Lead has little movement in the intended register direction.', 'Separate the registers of the marked sections.'],
@@ -1651,7 +1783,7 @@ export function analyzeFormAudit(
     diagnosticFlags.push({ ...evidence, severity: 'warning', message, suggestion });
   }
 
-  const abruptBoundaries = auditBoundaries(midiTracks, normalizedSections, bpb, thresholds.abrupt_energy_jump_min);
+  const abruptBoundaries = auditBoundaries(midiTracks, normalizedSections, timeline, thresholds.abrupt_energy_jump_min);
   if (abruptBoundaries.length > 0) {
     diagnosticFlags.push({
       code: 'abrupt_section_boundary',
@@ -1687,6 +1819,8 @@ export function analyzeFormAudit(
     wav_analyzed: perSection.some((section) => section.wav_metrics !== undefined),
     thresholds_used: thresholds,
     per_section: perSection,
+    section_flow: sectionFlow(midiTracks,perSection),
+    midi_after_sections: midiAfterSections(midiTracks, perSection),
     macro_metrics: {
       evidence_layer: 'fact',
       energy_curve_actual: energyCurve,
@@ -1700,11 +1834,43 @@ export function analyzeFormAudit(
     lead_checks: leadChecks,
     diagnostic_flags: diagnosticFlags,
     flag_codes: [...new Set(diagnosticFlags.map((f) => f.code))],
-    ...analyzeSymbolicAudit(midiTracks, bpb, {
+    ...analyzeSymbolicAudit(summary, midiTracks, bpb, {
       sections: normalizedSections,
       role_map: opts.role_map,
-      start_beat: Math.min(...normalizedSections.map((section) => section.start_bar)) * bpb,
-      end_beat: Math.max(...normalizedSections.map((section) => section.end_bar)) * bpb,
+      start_beat: barsToBeats(timeline, Math.min(...normalizedSections.map((section) => section.start_bar))),
+      end_beat: barsToBeats(timeline, Math.max(...normalizedSections.map((section) => section.end_bar))),
     }),
   };
+}
+
+// A window in the rendered stem cannot identify individual voices in a chord,
+// distinguish a slow attack from silence, or establish audibility in the mix.
+export function inspectNoteWindows(wav: Buffer, timeline: ReturnType<typeof validateTimeline>,
+  range: { start_beat: number; end_beat: number }, notes: Note[], suspects: { start_beat?: number; pitch: number }[]) {
+  const { peakAbs, sampleRate } = decodeWavToMono(wav);
+  const origin = beatsToSeconds(timeline, range.start_beat);
+  const frame = (beat: number) => Math.round((beatsToSeconds(timeline,beat)-origin)*sampleRate);
+  const windows = new Map<number, number>();
+  for (const n of notes) if (n.start >= range.start_beat && n.start < range.end_beat)
+    windows.set(n.start, Math.max(windows.get(n.start) ?? 0, n.start+n.length));
+  const examples = [];
+  let below = 0, unavailable = 0;
+  for (const [at, release] of windows) {
+    const start = frame(at);
+    const end = Math.min(peakAbs.length,frame(release),start+Math.round(sampleRate*0.25));
+    if (end <= start) { unavailable++; continue; }
+    let peak = 0, first: number | undefined;
+    for (let i=start; i<end; i++) {
+      peak = Math.max(peak,peakAbs[i]!);
+      if (first === undefined && peak > 0.001) first=i;
+    }
+    if (first === undefined) below++;
+    const anomaly = suspects.find(s => s.start_beat === at);
+    if ((anomaly || first === undefined) && examples.length < 12) {
+      examples.push({ start_beat:at, window_ms:round(1000*(end-start)/sampleRate,1),
+        peak_dbfs:peak ? linearToDbfs(peak) : null, signal_offset_ms:first === undefined ? null : round(1000*(first-start)/sampleRate,1),
+        ...(anomaly ? {mapping_suspect_pitch:anomaly.pitch} : {}) });
+    }
+  }
+  return { attribution:'stem_window_only', threshold_dbfs:-60, windows:windows.size, below_threshold:below, unavailable, examples };
 }

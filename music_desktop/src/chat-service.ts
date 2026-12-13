@@ -1,3 +1,4 @@
+import { lifecycle } from "./lifecycle.ts";
 import { confirmedGainReply, exactGainEdit, matchesVelocityPlan, missingReceipt, requestedGain, requestedVelocity, type Operation, type TurnSnapshot } from "./chat-verification.ts";
 import { hasWriteFingerprint, programTool, PROGRAM, runProgram, writeFingerprint } from "./ptc.ts";
 import { fork, type ChildProcess } from "node:child_process";
@@ -112,7 +113,7 @@ const tools = Object.entries(v2ToolSchemas).map(([name, parameters]) => ({
   name,
   parameters,
   description: name === "music_project"
-    ? "Manage this desktop task’s timeline and checkpoints. Available actions: save, set_timeline, checkpoint_save, checkpoint_list, checkpoint_restore, cherry_pick. The desktop owns the project lifecycle."
+    ? "Manage this desktop task’s timeline and checkpoints. Available actions: save, set_timeline (optional meter_map on an empty Lite project before adding tracks, first point at beat 0 matching numerator/denominator), checkpoint_save, checkpoint_list, checkpoint_restore, cherry_pick. The desktop owns the project lifecycle."
     : v2ToolDescriptions[name as keyof typeof v2ToolDescriptions],
 }));
 
@@ -342,6 +343,43 @@ export async function createDesktopChat(
         turn: turn.id, elapsedMs: Math.round(performance.now() - started), stage, ...fields,
       }));
     };
+    function recordStage(stage: string, fields: Record<string, string | number | boolean | undefined | null> = {}) {
+      lifecycle("chat", stage, { turn: turn.id, ...fields });
+    }
+    let savedCompositionRevision = false;
+    let formAudit: NonNullable<TurnActivity["delivery"]>["formAudit"] = "pending";
+    function observeDelivery(name: string, args: Record<string, unknown>, result: Record<string, unknown>) {
+      if (name === "music_batch" && Array.isArray(result.steps)) {
+        const calls = normalizeBatchSteps(args.steps);
+        for (const step of result.steps) {
+          const call = calls[step?.index];
+          if (call && step.response) observeDelivery(String(call.op), call, { status: "succeeded", ...step.response });
+        }
+        return;
+      }
+      const { action, mode } = args;
+      const success = result.status === "succeeded" && !result.error_code;
+      if (name === "music_analyze" && mode === "form_audit") formAudit = success ? "complete" : "failed";
+      if (success) {
+        if (name === "music_project" && action === "save") savedCompositionRevision = true;
+        else if (["music_arrange", "music_revise", "music_mix"].includes(name) ||
+          name === "music_sound" && ["bind", "pack_apply"].includes(String(action)) ||
+          name === "music_project" && action === "set_timeline") {
+          if (!isReadOnlyMusicTool(name, args) && !result.no_op_reason) {
+            savedCompositionRevision = false;
+            formAudit = "pending";
+          }
+        }
+        if (name === "music_revise" ||
+            name === "music_arrange" && ["edit_midi", "apply_arranger_stage", "copy_section", "rearrange_with_style"].includes(String(action))) {
+          if (!result.no_op_reason) {
+            formAudit = "pending";
+            turn.activity.delivery = { saved: savedCompositionRevision, formAudit };
+          }
+        }
+      }
+      if (turn.activity.delivery) turn.activity.delivery = { saved: savedCompositionRevision, formAudit };
+    }
     let initialSnapshot: TurnSnapshot | undefined;
     let velocityEdit: ReturnType<typeof requestedVelocity>;
     let resumedGainReply: string | undefined;
@@ -455,6 +493,7 @@ export async function createDesktopChat(
               USERPROFILE: home,
               PI_CODING_AGENT_DIR: home,
               PI_OFFLINE: "1",
+              ...(process.env.MUSIC_LIFECYCLE_LOG ? { MUSIC_LIFECYCLE_LOG: process.env.MUSIC_LIFECYCLE_LOG } : {}),
               PATH: "",
               ...(process.env.SystemRoot
                 ? { SystemRoot: process.env.SystemRoot }
@@ -462,8 +501,9 @@ export async function createDesktopChat(
             },
           });
           workerStarted = true;
+          recordStage("worker-started", { child: worker.pid, revision: state.revision });
           terminal = await receiveWorker(worker, state.revision, {
-            type: "prompt", timing, readOnly: options.readOnly,
+            type: "prompt", timing: timing || !!process.env.MUSIC_LIFECYCLE_LOG, readOnly: options.readOnly,
             text,
             replyStyle,
             recoveredWrites: confirmedWrites.slice(),
@@ -613,6 +653,7 @@ export async function createDesktopChat(
       // Recovery reconciles this persisted watermark if the edit file write fails.
       await ackManualEdits?.(lastEdit.seq).catch(() => {});
     }
+    recordStage("turn-finished", { status });
     mark("turn-finished", { status });
     if (status === "aborted") return { paused: true };
     if (status === "failed") reportFailure();
@@ -633,6 +674,14 @@ export async function createDesktopChat(
       let settled = false;
       let correction = 0;
       let programAbort: AbortController | undefined;
+      let savedAtRevision: number | undefined;
+      const isSave = (name: string, args: Record<string, unknown>) => name === "music_project" && args.action === "save";
+      // A stem render creates temporary artifacts, but the same range needs fresh
+      // evidence after a mix edit. Fence it by the actual head, just like save.
+      const revisionScoped = (name: string, args: Record<string, unknown>) =>
+        isSave(name, args) || (name === "music_analyze" && args.mode === "stem_audit");
+      const dispatchKey = (name: string, args: Record<string, unknown>, revision: number) =>
+        writeFingerprint(name, revisionScoped(name, args) ? { ...args, saving_revision: revision } : args);
       let programCalls = 0, programSteps = 0;
       const pendingCorrections = new Map<number, { text: string; resolve(): void; reject(error: Error): void }>();
       let cancelTimer: ReturnType<typeof setTimeout> | undefined;
@@ -670,11 +719,13 @@ export async function createDesktopChat(
             },
           });
         }
-        child.once("error", (error: NodeJS.ErrnoException) =>
-          exited(error.code),
-        );
+        child.once("error", (error: NodeJS.ErrnoException) => {
+          recordStage("worker-error", { child: child.pid, code: error.code });
+          exited(error.code);
+        });
         child.once("close", (code, signal) => {
           clearTimeout(killTimer);
+          recordStage("worker-closed", { child: child.pid, code, signal, revision, inFlight: !!inFlight });
           exited(signal ?? code);
         });
         turn.steerWorker = (text) => new Promise((resolve, reject) => {
@@ -690,6 +741,7 @@ export async function createDesktopChat(
           if (settled || cancelTimer) return;
           programAbort?.abort();
           if (child.connected) child.send({ type: "cancel" }, () => {});
+          recordStage("cancel-requested", { child: child.pid, revision, inFlight: !!inFlight });
           cancelTimer = setTimeout(() => {
             child.kill("SIGTERM");
             killTimer = setTimeout(() => child.kill("SIGKILL"), 500);
@@ -720,6 +772,7 @@ export async function createDesktopChat(
             }
             case "timing":
               mark(event.stage, event.metrics);
+              recordStage(event.stage, { child: child.pid, revision, ...event.metrics });
               break;
             case "tool":
               if (!turn.cancelled && !inFlight) {
@@ -801,7 +854,7 @@ export async function createDesktopChat(
             if (turn.cancelled || (m.correction ?? 0) !== correction || controller.signal.aborted) throw Error("plan_superseded");
             if (++programSteps > 128) throw Error("ptc_turn_call_limit");
             if (!Object.hasOwn(v2ToolSchemas,name) || name==="music_batch") throw Error("ptc_use_individual_music_tools");
-            const key = !isReadOnlyMusicTool(name,args) ? writeFingerprint(name,args) : undefined;
+            const key = !isReadOnlyMusicTool(name,args) ? dispatchKey(name,args,next) : undefined;
             if (key && (hasWriteFingerprint(completedProgramWrites, key, name, args) ||
                 (recoveringWrites && hasWriteFingerprint(directlyWritten, key, name, args))))
               throw Error("ptc_write_already_dispatched: inspect state and resume remaining steps");
@@ -812,7 +865,7 @@ export async function createDesktopChat(
             const sub = settlements[settlements.length-1];
             if (key && sub.wrote) {
               completedProgramWrites.add(key);
-              writtenPrograms.add(sourceKey);
+              if (!revisionScoped(name, args)) writtenPrograms.add(sourceKey);
               entry.wrote = true;
             }
             if (sub.uncertainWrite) entry.uncertainWrite=true;
@@ -847,7 +900,8 @@ export async function createDesktopChat(
             ? { ...m.params, steps: normalizeBatchSteps(m.params.steps) }
             : m.params;
         const write = !isReadOnlyMusicTool(m.name, params);
-        const writeKey = write ? writeFingerprint(m.name, params) : undefined;
+        const saving = isSave(m.name, params);
+        const writeKey = write ? dispatchKey(m.name, params, expected) : undefined;
         const gainTrack = initialSnapshot && !turn.activity.corrections.length ? requestedGain(text, initialSnapshot).track : undefined;
         const gainSteps = m.name === "music_mix" ? [params] : m.name === "music_batch"
           ? params.steps.filter((s: Record<string, unknown>) => s.op === "music_mix_update" || s.op === "mix_update") : [];
@@ -895,6 +949,10 @@ export async function createDesktopChat(
               recovery_hint: "use_the_editor_resolved_requested_velocity_edit_once" };
           } else if (gainTrack && gainSteps.some((s: Record<string, unknown>) => s.volume_db !== undefined && s.track_id !== gainTrack.track_id)) {
             body = { status: "rejected", error_code: "gain_target_mismatch", retryable: false };
+          } else if (saving && expected === savedAtRevision &&
+              (params.expected_revision === undefined || params.expected_revision === expected) &&
+              params.session_id === undefined && !interruptedWrite) {
+            body = { status: "succeeded", revision: expected, no_op_reason: "revision_already_saved" };
           } else if (!program && writeKey && (hasWriteFingerprint(completedProgramWrites, writeKey, m.name, params) ||
             (recoveringWrites && (m.name === "music_batch" || hasWriteFingerprint(directlyWritten, writeKey, m.name, params))))) {
             body = { status: "rejected", error_code: "ptc_write_already_dispatched", retryable: false,
@@ -904,7 +962,7 @@ export async function createDesktopChat(
               recovery_hint: "read_current_session_summary_before_any_write" };
           } else {
             if (writeKey) {
-              const record = recoveryRecord({ key: writeKey, program: program?.sourceKey });
+              const record = recoveryRecord({ key: writeKey, program: revisionScoped(m.name, params) ? undefined : program?.sourceKey });
               await writeJsonAtomic(receiptFile, { turnId: turn.id, text, selection, ptcRecovery: record });
               markedWrite = true;
             }
@@ -929,10 +987,11 @@ export async function createDesktopChat(
             error: (error as Error).message,
           };
         }
+        observeDelivery(m.name, params, body);
         const isError = body.status !== "succeeded" || !!body.error_code;
         const uncertainWrite = write && needsRecovery(body);
         entry.uncertainWrite = uncertainWrite;
-        entry.wrote = write && ((!isError && !(params.action === "adjust_velocity" && body.notes_changed === 0)) || uncertainWrite);
+        entry.wrote = write && ((!isError && !body.no_op_reason && !(params.action === "adjust_velocity" && body.notes_changed === 0)) || uncertainWrite);
         if (!program && writeKey && entry.wrote) directlyWritten.add(writeKey);
         const result = slimToolResponse(m.name, body);
         entry.result = {
@@ -948,6 +1007,7 @@ export async function createDesktopChat(
         if (acceptedRevision !== undefined && unscopedSummary(m.name, params) && Array.isArray(body.tracks))
           interruptedWrite = undefined;
         const next = acceptedRevision ?? expected;
+        if (!isError && saving && acceptedRevision !== undefined) savedAtRevision = acceptedRevision;
         const trackId = typeof params.track_id === "string" ? params.track_id : undefined;
         const volume = !isError ? confirmedVolume(m.name, params, body) : undefined;
         if (entry.wrote && acceptedRevision !== undefined) confirmedWrites.push({
@@ -961,11 +1021,19 @@ export async function createDesktopChat(
         });
         if (!write && !isError) confirmedReads.push({
           name: m.name,
-          arguments: Object.fromEntries(["action", "view"].flatMap(key =>
+          arguments: Object.fromEntries(["action", "view", "mode"].flatMap(key =>
             typeof params[key] === "string" ? [[key, params[key].slice(0, 64)]] : [])),
         });
-        mark("tool-finished", { tool: m.name, durationMs: Date.now() - event.startedAt });
         if (entry.wrote) onEdit?.(next);
+        // Close the recovery record after acknowledgement as well as before dispatch.
+        // An interrupt while this update is pending retains the conservative dispatch fence.
+        if (markedWrite && entry.wrote && !uncertainWrite) {
+          const record = recoveryRecord(program && writeKey ? { key: writeKey, program: revisionScoped(m.name, params) ? undefined : program.sourceKey } : undefined);
+          await writeJsonAtomic(receiptFile, { turnId: turn.id, text, selection, ptcRecovery: record }).catch(() => {});
+        }
+        recordStage("tool-settled", { child: child.pid, call: m.id, tool: m.name,
+          success: !isError, wrote: entry.wrote, uncertain: uncertainWrite, revision: next });
+        mark("tool-finished", { tool: m.name, durationMs: Date.now() - event.startedAt });
         const midiPage = !isError && m.name === "music_inspect" && body.report_kind === "midi_event_page"
           ? body as {
             track_id: string; track_number: number; name: string; clip_id?: string;

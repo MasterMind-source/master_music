@@ -247,6 +247,11 @@ test('V4.1 cabinet EQ recognizes GM bank programs, SF2 IDs and preset labels', (
   for (const preset of [{ program: 29 }, { label: 'Distortion Guitar' }, { preset_id: 'gm.overdriven_guitar' }]) {
     assert.deepEqual(cabinetEqForPreset(undefined, preset), eq);
   }
+  const driven = { preset_id: 'gm.overdriven_guitar' };
+  const swapped = cabinetEqForPreset(undefined, driven, 'gm.piano')!;
+  assert.equal(swapped.master_gain, -9);
+  assert.deepEqual(cabinetEqForPreset(swapped, driven, 'gm.piano'), swapped);
+  assert.equal(cabinetEqForPreset(undefined, driven, 'gm.clean_electric_guitar')!.master_gain, undefined);
   assert.equal(cabinetEqForPreset(undefined, { preset_id: 'sf2.b0.p27' }), undefined);
   assert.equal(cabinetEqForPreset(undefined, { preset_id: 'sf2.b128.p30', bank: 128, program: 30 }), undefined);
 });

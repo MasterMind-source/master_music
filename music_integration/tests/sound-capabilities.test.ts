@@ -1,0 +1,208 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import test from 'node:test';
+import { MusicService } from '../packages/mcp-server/tools.js';
+
+function note(pitch: number, velocity = 84, start = 0) {
+  return { pitch, start, length: 1, velocity };
+}
+
+function sample(silent = false) {
+  const frames = 4096;
+  const wav = Buffer.alloc(44 + 2 * frames);
+  wav.write('RIFF', 0);
+  wav.writeUInt32LE(wav.length - 8, 4);
+  wav.write('WAVEfmt ', 8);
+  wav.writeUInt32LE(16, 16);
+  wav.writeUInt16LE(1, 20);
+  wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(48000, 24);
+  wav.writeUInt32LE(96000, 28);
+  wav.writeUInt16LE(2, 32);
+  wav.writeUInt16LE(16, 34);
+  wav.write('data', 36);
+  wav.writeUInt32LE(2 * frames, 40);
+  if (!silent) {
+    for (let i = 0; i < frames; i++) wav.writeInt16LE(Math.round(6000 * Math.sin(i / 32)), 44 + i * 2);
+  }
+  return wav;
+}
+
+test('sound capabilities uses the bound asset, isolates notes, and invalidates measured evidence after replacement', async t => {
+  const workspace = await fs.mkdtemp(path.resolve('.tmp-sound-index-'));
+  const service = new MusicService({
+    binary: process.env.HME_BINARY ?? path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine'),
+    workspace, backend: 'dummy', engineKind: 'lite',
+  });
+  t.after(async () => {
+    try { await service.close(); } finally { await fs.rm(workspace, { recursive: true, force: true }); }
+  });
+  await service.start();
+  await service.invoke('music_project', { action: 'create', name: 'Bound notes' });
+  const { track_id } = await service.invoke('music_arrange', { action: 'create_track', kind: 'midi', name: 'Probe' });
+  const sf2 = { sound_id: 'sf2.fluidr3_gm', preset_id: 'gm.alto_sax' };
+  await service.invoke('music_sound', { action: 'bind', track_id, ...sf2 });
+  const revision = service.adapter.getRevision();
+  const get = (args: object = {}) => service.invoke('music_sound', {
+    action: 'capabilities', track_id, expected_revision: service.adapter.getRevision(), ...args,
+  });
+  const sax = await get({ probes: [{ pitch: 84, velocity: 84 }, { pitch: 85, velocity: 84 }] });
+  assert.deepEqual(sax.measurements.map((m: { status: string }) => m.status), ['measured_audible', 'measured_silent']);
+  assert.equal(sax.mapping_type, 'pitched');
+  assert.equal(sax.revision, revision);
+  await assert.rejects(get({ expected_revision: revision - 1 }), { code: 'stale_expected_revision' });
+  await assert.rejects(service.invoke('music_arrange', {
+    action: 'edit_midi', track_id, notes: [note(84), note(85)], expected_revision: revision,
+  }), { code: 'sound_candidates_unmapped' });
+  assert.equal(service.adapter.getRevision(), revision);
+  await service.invoke('music_arrange', { action: 'edit_midi', track_id, notes: [note(84)] });
+  await service.invoke('music_mix', { action: 'update', track_id, mute: true, volume_db: -120 });
+  assert.equal((await get({ start_bar: 0, end_bar: 1 })).anomaly_count, 0);
+  const wave = path.join(workspace, 'tone.wav');
+  await fs.writeFile(wave, sample());
+  await fs.writeFile(path.join(workspace, 'gaps.sfz'), [
+    '<region> sample=tone.wav key=60 lovel=1 hivel=64',
+    '<region> sample=tone.wav key=62 lovel=65 hivel=127',
+  ].join('\n'));
+  await service.invoke('music_sound', { action: 'register', sound_id: 'fixture.gaps', format: 'sfz', path: 'gaps.sfz' });
+  await service.invoke('music_sound', { action: 'bind', track_id, sound_id: 'fixture.gaps', preset_id: 'sfz.default' });
+  const probes = [{ pitch: 60, velocity: 50 }, { pitch: 60, velocity: 90 }, { pitch: 62, velocity: 90 }];
+  const gaps = await get({ start_bar: 0, end_bar: 1, probes });
+  assert.equal(gaps.anomaly_count, 1);
+  assert.equal(gaps.examples[0].pitch, 84);
+  assert.deepEqual(gaps.velocity_layers, [
+    { velocity: [1, 64], pitch_ranges: [[60, 60]] }, { velocity: [65, 127], pitch_ranges: [[62, 62]] },
+  ]);
+  assert.deepEqual(gaps.measurements.slice(0, 3).map((m: { status: string }) => m.status),
+    ['measured_audible', 'measured_silent', 'measured_audible']);
+  await fs.writeFile(wave, sample(true));
+  const changed = await get({ probes: probes.slice(0, 1) });
+  assert.deepEqual(changed.measurements, []);
+  assert.equal(changed.mapping_status, 'unknown');
+  await service.invoke('music_sound', { action: 'register', sound_id: 'fixture.gaps',
+    format: 'sfz', path: 'gaps.sfz', overwrite: true });
+  const replaced = await get({ probes: probes.slice(0, 1) });
+  assert.equal(replaced.measurements[0].status, 'measured_silent');
+  const drums = await service.invoke('music_sound', { action: 'capabilities',
+    sound_id: sf2.sound_id, preset_id: 'gm.drums_standard' });
+  assert.equal(drums.mapping_type, 'discrete');
+  assert.ok(drums.velocity_layers.some((layer: { keys: number[] }) => layer.keys.includes(36) && !layer.keys.includes(0)));
+  const unknown = await service.invoke('music_sound', {
+    action: 'capabilities', sound_id: 'unregistered', preset_id: 'unknown',
+  });
+  assert.equal(unknown.mapping_status, 'unknown');
+});
+
+test('scoped MIDI revision keeps boundary notes and supports one undo without replaying the write', async t => {
+  const workspace = await fs.mkdtemp(path.resolve('.tmp-sound-undo-'));
+  const service = new MusicService({
+    binary: process.env.HME_BINARY ?? path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine'),
+    workspace, backend: 'dummy', engineKind: 'lite',
+  });
+  t.after(async () => {
+    try { await service.close(); } finally { await fs.rm(workspace, { recursive: true, force: true }); }
+  });
+  await service.start();
+  await service.invoke('music_project', { action: 'create', name: 'Revision' });
+  const { track_id } = await service.invoke('music_arrange', { action: 'create_track', kind: 'midi', name: 'Notes' });
+  const original = [note(62, 82, 3.5), note(64, 90, 5), note(67, 80, 8)];
+  await service.invoke('music_arrange', { action: 'edit_midi', track_id, notes: original,
+    cc: [{ controller: 11, beat: 5, value: 70 }] });
+  const summary = () => service.invoke('music_inspect', { view: 'summary', include_notes: true });
+  const before = await summary();
+  const args = { action: 'range_replace', track_id, start_bar: 1, end_bar: 2,
+    notes: [note(66, 92, 5.5)], expected_revision: before.revision, operation_id: 'local-variation' };
+  const change = await service.invoke('music_revise', args);
+  assert.ok(change.undoable && change.protection_passed, JSON.stringify(change));
+  const after = await summary();
+  assert.deepEqual(after.tracks[0].notes.map((n: { pitch: number }) => n.pitch), [62, 66, 67]);
+  assert.deepEqual(after.tracks[0].cc, before.tracks[0].cc);
+  await service.invoke('music_revise', args);
+  assert.equal(service.adapter.getRevision(), after.revision);
+  await service.invoke('music_arrange', { action: 'desktop_edit', edit_action: 'undo', track_id,
+    session_id: after.session_id, expected_revision: after.revision, operation_id: 'undo-variation', edit_steps: [] });
+  const undone = await summary();
+  assert.deepEqual(undone.tracks[0].notes, before.tracks[0].notes);
+  assert.deepEqual(undone.tracks[0].cc, before.tracks[0].cc);
+  const patch={ action:'desktop_edit',edit_action:'apply',track_id,session_id:undone.session_id,expected_revision:undone.revision };
+  const n=undone.tracks[0].notes[1];
+  const edit=(action?:string)=>service.invoke('music_arrange',{...patch,operation_id:action??'ambiguous',
+    edit_steps:[{op:'clip_notes',clip_id:'@legacy',notes:[{...n,pitch:65,...(action ? {action} : {})}]}]});
+  await assert.rejects(edit(),{code:'ambiguous_note_action'});
+  assert.equal((await summary()).revision,undone.revision);
+  await edit('update');
+  const updated=await summary();
+  assert.deepEqual(updated.tracks[0].notes.map((note:any)=>note.pitch),[62,65,67]);
+  assert.deepEqual(updated.tracks[0].cc,undone.tracks[0].cc);
+  await service.invoke('music_arrange',{...patch,edit_action:'undo',expected_revision:updated.revision,
+    operation_id:'undo-id-patch',edit_steps:[]});
+  assert.deepEqual((await summary()).tracks[0].notes,before.tracks[0].notes);
+});
+
+test('real stem windows distinguish silent samples from unknown attribution and respect meter changes',async t=>{
+  const {inspectNoteWindows} = await import('../packages/core/analysis.js');
+  const tl={bpm:100,numerator:3,denominator:4,sample_rate:48000};
+  const win={start_beat:0,end_beat:1};
+  const suspect=[{start_beat:0,pitch:80}];
+  const silent=inspectNoteWindows(sample(true),tl,win,[note(80)],suspect);
+  assert.equal(silent.below_threshold,1);
+  assert.equal(silent.examples[0]!.mapping_suspect_pitch,80);
+  const masked=inspectNoteWindows(sample(),tl,win,[note(80),note(70)],suspect);
+  assert.equal(masked.windows,1);
+  assert.equal(masked.below_threshold,0);
+  assert.equal(masked.attribution,'stem_window_only');
+  const workspace = await fs.mkdtemp(path.resolve('.tmp-meter-'));
+  const service = new MusicService({ binary:process.env.HME_BINARY ?? path.resolve(import.meta.dirname,'../../music_engine/target/release/music-engine'),
+    workspace, backend:'dummy', engineKind:'lite' });
+  t.after(async()=>{try{await service.close();}finally{await fs.rm(workspace,{recursive:true,force:true});}});
+  await service.start();
+  await service.invoke('music_project',{action:'create',name:'Meter changes'});
+  const set={action:'set_timeline',bpm:100,numerator:3,denominator:4,meter_map:[
+    {beat:0,numerator:3,denominator:4},{beat:6,numerator:5,denominator:8}]};
+  await assert.rejects(service.invoke('music_project',{...set,meter_map:set.meter_map.slice(1)}),{code:'invalid_meter_map'});
+  await service.invoke('music_project',set);
+  const summary=await service.invoke('music_inspect',{view:'summary'});
+  assert.deepEqual(summary.timeline.meter_map,set.meter_map);
+  const {track_id}=await service.invoke('music_arrange',{action:'create_track',name:'A',kind:'midi'});
+  await assert.rejects(service.invoke('music_project',set),{code:'meter_map_requires_empty_lite_project'});
+  await service.invoke('music_sound',{action:'bind',track_id,sound_id:'sf2.fluidr3_gm',preset_id:'gm.piano'});
+  await service.invoke('music_arrange',{action:'edit_midi',track_id,notes:[note(65),note(70,80,1),note(64,80,6),note(69,80,7)]});
+  const motif_pair=[{track_id,start_bar:0,end_bar:1},{track_id,start_bar:2,end_bar:3}];
+  const r=await service.invoke('music_analyze',{mode:'midi',motif_pair});
+  assert.equal(r.motif_comparison.intervals,1);
+  await assert.rejects(service.invoke('music_analyze',{mode:'midi',motif_pair,track_id}),{code:'motif_pair_requires_full_midi'});
+  const stems=await service.invoke('music_analyze',{mode:'stem_audit',phrase_roles:{[track_id]:'lead'},start_bar:2,end_bar:3});
+  assert.equal(stems.stems[0].role,'lead');
+  assert.equal(stems.stems[0].note_evidence.windows,2);
+  assert.equal(stems.stems[0].note_evidence.below_threshold,0);
+  assert.equal(stems.revision,r.revision);
+});
+
+test('uncommitted sketches compare relative material on a real blank project and never enter history', async t => {
+  const workspace=await fs.mkdtemp(path.resolve('.tmp-sketch-'));
+  const s=new MusicService({workspace,binary:process.env.HME_BINARY ?? path.resolve(import.meta.dirname,'../../music_engine/target/release/music-engine'),backend:'dummy',engineKind:'lite'});
+  t.after(async()=>{await s.close();await fs.rm(workspace,{recursive:true,force:true});});
+  await s.start();
+  await s.invoke('music_project',{action:'create',name:'Blank'});
+  const before=await s.invoke('music_inspect',{view:'summary'});
+  const a={palette:['voice','reed'],pitches:[64,62,63],starts:[0,1,1.75],lengths:[.5,.75,.25]};
+  const b={palette:['reed','mallet'],pitches:[71,69,70],starts:[.5,2.5,4],lengths:[1,1.5,.5]};
+  const read=(sketches:unknown[])=>s.invoke('music_analyze',{mode:'sketch',sketches});
+  const continuation={pitches:b.pitches,starts:b.starts,lengths:b.lengths};
+  const {sketch_review}=await read([{...a,name:'original',continuation},b]);
+  assert.equal(sketch_review.profiles[0].development.intervals,1);
+  assert.equal(sketch_review.profiles[0].development.rhythm,1);
+  assert.equal(sketch_review.profiles[1].development,undefined);
+  await assert.rejects(read([{...a,continuation:{...continuation,starts:[0,0,4]}},b]));
+  const p=sketch_review.pairs[0];
+  assert.equal(p.palette_overlap,.333);
+  assert.deepEqual([p.contour,p.intervals,p.rhythm,p.durations],[1,1,1,1]);
+  await assert.rejects(read([a,{...b,starts:[0,0,1]}]));
+  await assert.rejects(read([a,{...b,lengths:[.5]}]));
+  await assert.rejects(read([a,{...b,pitches:[-1,60,70]}]));
+  const after=await s.invoke('music_inspect',{view:'summary'});
+  assert.equal(after.revision,before.revision);
+  assert.deepEqual(after.edit_history,before.edit_history);
+  assert.deepEqual(after.tracks,[]);
+});

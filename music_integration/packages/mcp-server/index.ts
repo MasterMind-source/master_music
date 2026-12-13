@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { engineLifecycle } from '../core/engine-adapter.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
 import { MusicService, toolSchemas, ALL_TOOL_NAMES, V2_TOOL_NAMES, redactErrorData, redactErrorPaths } from './tools.js';
@@ -48,21 +49,24 @@ class ErrorRedactingTransport extends StdioServerTransport {
 }
 
 let stopping = false;
+engineLifecycle('mcp-started');
+process.on('exit', code => engineLifecycle('mcp-exited', { code }));
 async function main() {
   await service.start();
   const transport = new ErrorRedactingTransport();
-  transport.onclose = stop;
+  transport.onclose = () => stop('transport_closed');
   await server.connect(transport);
   process.stderr.write(`music-integration MCP server ready (profile=${profile}, tools=${activeToolNames.length})\n`);
 }
-function stop() {
+function stop(reason: string) {
   if (stopping) return;
   stopping = true;
+  engineLifecycle('mcp-stopping', { reason });
   void service.close().then(() => process.exit(0), () => process.exit(1));
 }
-process.stdin.once('end', stop);
-process.once('SIGINT', stop);
-process.once('SIGTERM', stop);
+process.stdin.once('end', () => stop('stdin_end'));
+process.once('SIGINT', () => stop('SIGINT'));
+process.once('SIGTERM', () => stop('SIGTERM'));
 main().catch(async (e) => {
   process.stderr.write(redactErrorPaths(String(e)) + '\n');
   await service.close();

@@ -27,4 +27,4 @@
 
 根级契约目录解释公开边界；子项目内部文档解释内部实现。发生冲突时，先暂停受影响的跨项目变更，由提供方、消费方和根级协调者共同确认；未批准的提案不能被当作稳定接口使用。
 
-桌面编曲开发版扩展见[片段、事务与音频引用](integration-agent/DESKTOP_EDITS.md)。
+桌面编曲开发版扩展见[片段、事务与音频引用](integration-agent/DESKTOP_EDITS.md)。创作审查见[联合乐句复核](integration-agent/PHRASE_REVIEW.md)与[音源能力查询](integration-agent/SOUND_CAPABILITIES.md)。

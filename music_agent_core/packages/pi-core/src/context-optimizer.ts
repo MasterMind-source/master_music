@@ -20,7 +20,7 @@ export interface CacheStableContextResult extends FoldResult {
 const COMPACT_DROP_KEYS = new Set(["notes", "cc", "control_changes", "raw", "debug"]);
 const ANALYSIS_EVIDENCE_KEYS = [
   "policy_id", "range", "passed", "blocking_flags", "warnings", "lil_warnings",
-  "ctnctr", "pcs", "harmony_metrics_status", "master_audio", "suggested_mix_deltas",
+  "ctnctr", "pcs", "harmony_metrics_status", "master_audio", "suggested_mix_deltas", "backing_balance", "ensemble_balance",
 ];
 
 function boundedInspect(value: unknown, depth = 0): unknown {
@@ -91,19 +91,17 @@ function compactSoundCatalog(payload: Record<string, unknown>): Record<string, u
       : undefined;
   if (!rawCatalog) return payload;
   const compact = rawCatalog.map((sound: any) => {
-    const presets = Array.isArray(sound?.presets)
-      ? sound.presets.map((p: any) => {
-          const id = String(p?.preset_id ?? p?.id ?? "");
-          const ch = p?.midi_channel !== undefined ? `:ch${p.midi_channel}` : "";
-          const cat = p?.category ? `/${p.category}` : "";
-          return `${id}${ch}${cat}`;
-        })
-      : [];
+    const presets = Array.isArray(sound?.presets) ? sound.presets : [];
     return {
       sound_id: sound?.sound_id ?? sound?.id,
       availability: sound?.availability ?? "available",
       preset_count: presets.length,
-      presets,
+      ...pickDefined(sound, ["index_columns", "preset_index", "omitted", "more_presets"]),
+      presets: presets.slice(0, 32).map((preset: any) => ({
+        preset_id: preset?.preset_id ?? preset?.id,
+        midi_channel: preset?.midi_channel,
+        category: preset?.category,
+      })),
     };
   });
   return {
@@ -153,6 +151,7 @@ function compactBatchPayload(payload: Record<string, unknown>): Record<string, u
       "lifted_count",
       "generated_notes",
       "bpm",
+      "origin_review", "placement", "sketch_review", "realization_review", "composition_review", "section_flow", "midi_after_sections", "motif_comparison", "phrase_review", "phrase_decision",
       "stem_count",
       "restored",
       "flag_codes",
@@ -183,7 +182,7 @@ function compactBatchPayload(payload: Record<string, unknown>): Record<string, u
         name: s?.name,
         start_bar: s?.start_bar,
         end_bar: s?.end_bar,
-        measured_energy: s?.measured_energy,
+        measured_energy: s?.measured_energy, texture:s?.texture,
         active_tracks: Array.isArray(s?.active_tracks) ? s.active_tracks.length : undefined,
         ...(s?.wav_metrics ? { rms_dbfs: s.wav_metrics.rms_dbfs } : {}),
       }));
@@ -374,7 +373,7 @@ const ANALYZE_KEYS = [
     "silent_ratio", "silent_segments", "stereo_balance_db", "coarse_spectrum_energy",
     "timeline", "analyzed_bars", "track_count", "total_notes", "total_cc", "tracks",
     "register_overlaps", "low_end_crowding", "measured_facts", "profile", "technical_flags",
-    "session_id", "revision", "section_count", "wav_analyzed", "macro_metrics", "diagnostic_flags", "flag_codes", "thresholds_used", "lead_checks",
+    "origin_review", "placement", "sketch_review", "realization_review", "composition_review", "section_flow", "midi_after_sections", "motif_comparison", "session_id", "revision", "section_count", "wav_analyzed", "macro_metrics", "diagnostic_flags", "flag_codes", "thresholds_used", "lead_checks",
     "error_code", "error_category", "recovery_condition", "recovery_hint", "stems",
     ...ANALYSIS_EVIDENCE_KEYS,
 ];
@@ -434,6 +433,7 @@ function compactAnalysis(payload: Record<string, unknown>): Record<string, unkno
       end_bar: s?.end_bar,
       energy_target: s?.energy_target,
       measured_energy: s?.measured_energy,
+      texture: s?.texture,
       active_tracks: s?.active_tracks,
       note_count: s?.note_count,
       notes_per_bar: s?.notes_per_bar,
@@ -454,6 +454,7 @@ function compactDiscovery(payload: Record<string, unknown>): Record<string, unkn
 }
 
 function compactSound(payload: Record<string, unknown>): Record<string, unknown> {
+  if (payload.report_kind === "sound_capabilities") return payload;
   if (Array.isArray(payload.resources)) return compactSoundCatalog({ ...payload, sound_catalog: payload.resources });
   if (Array.isArray(payload.sound_catalog) || Array.isArray(payload.sounds)) return compactSoundCatalog(payload);
   return compactGeneric("music_sound", payload);
@@ -502,7 +503,7 @@ export function compactToolPayload(toolName: string, payload: Record<string, unk
   const compact = Object.hasOwn(TOOL_PAYLOAD_COMPACTORS, toolName) ? TOOL_PAYLOAD_COMPACTORS[toolName] : undefined;
   const keys = Object.hasOwn(TOOL_PAYLOAD_KEYS, toolName) ? TOOL_PAYLOAD_KEYS[toolName] : undefined;
   const result = compact ? compact(payload) : keys ? pickDefined(payload, keys) : compactGeneric(toolName, payload);
-  Object.assign(result, pickDefined(payload, ERROR_KEYS));
+  Object.assign(result, pickDefined(payload, [...ERROR_KEYS, "phrase_review", "phrase_decision"]));
   return redactSecretsAndHostPaths(result) as Record<string, unknown>;
 }
 

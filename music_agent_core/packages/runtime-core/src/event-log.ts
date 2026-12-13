@@ -53,7 +53,9 @@ export class TaskEventLog {
     this.lockHandle = await open(this.lockPath, "a+", 0o600);
     const helper=this.options.leaseBinary??(process.platform!=="linux"?process.env.HME_BINARY:undefined);
     if(process.platform!=="linux"&&!helper){await this.lockHandle.close();this.lockHandle=undefined;throw new Error("Lite lease helper missing");}
-    const child = spawn(helper??"flock",helper?["task-lease",this.lockPath]: ["-n", this.lockPath, "-c", "printf 'READY\\n'; exec cat >/dev/null"], { stdio: ["pipe", "pipe", "pipe"] });
+    // Replace flock with the reader. Otherwise the reader inherits the lease
+    // and may still hold it after close() observes the wrapper exit.
+    const child = spawn(helper??"flock",helper?["task-lease",this.lockPath]: ["-n", "-F", this.lockPath, "-c", "printf 'READY\\n'; exec cat >/dev/null"], { stdio: ["pipe", "pipe", "pipe"] });
     this.lockProcess = child;
     await new Promise<void>((resolveReady, reject) => {
       let stdout = "";

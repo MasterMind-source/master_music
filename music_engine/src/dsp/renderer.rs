@@ -69,6 +69,53 @@ impl TrackSynth {
     }
 }
 
+/// Probe the dry, isolated renderer at a fixed rate with a 500 ms hold and tail.
+pub fn isolated_note_peak(
+    resolved: ResolvedSound, pitch: u8, velocity: u8, channel: Option<u8>,
+) -> Res<f32> {
+    const RATE: u32 = 48_000;
+    const HOLD: usize = 24_000;
+    const FRAMES: usize = 48_000;
+    let mut budget = RenderBudget::default();
+    let (mut synth, events, _font) = match resolved {
+        ResolvedSound::Sf2 { binding, file, bank, program, .. } => {
+            let events = probe_events(channel.unwrap_or(binding.midi_channel), pitch, velocity, HOLD);
+            let font = sf2::load(file, &mut budget)?;
+            let Asset::Sf2(data) = &font.asset else { unreachable!() };
+            let synth = sf2::synth(data, RATE, bank, program, binding.midi_channel)?;
+            (TrackSynth::Sf2(Box::new(synth)), events, Some(font))
+        }
+        ResolvedSound::Sampler { binding, instrument, .. } => {
+            let events = probe_events(channel.unwrap_or(binding.midi_channel), pitch, velocity, HOLD);
+            let synth = SamplerSynth::prepare(instrument, RATE, &events, FRAMES,
+                &mut 0, MAX_RENDER_WORK, &mut budget)?;
+            (TrackSynth::Sampler(synth), events, None)
+        }
+    };
+    let mut peak: f32 = 0.;
+    let mut block = [[0.; 2]; CHUNK_FRAMES];
+    for (index, (_, _, event)) in events.into_iter().enumerate() {
+        synth.send_event(event)?;
+        let span = if index == 0 { HOLD } else { FRAMES - HOLD };
+        for pos in (0..span).step_by(CHUNK_FRAMES) {
+            let frames = &mut block[..CHUNK_FRAMES.min(span - pos)];
+            synth.write(frames);
+            audio_io::validate_samples(frames)?;
+            for sample in frames.iter().flatten() {
+                peak = peak.max(sample.abs());
+            }
+        }
+    }
+    Ok(peak)
+}
+
+fn probe_events(channel: u8, key: u8, vel: u8, hold: usize) -> [Event; 2] {
+    [
+        (0, 2, MidiEvent::NoteOn { channel, key, vel }),
+        (hold, 0, MidiEvent::NoteOff { channel, key }),
+    ]
+}
+
 struct Midi {
     synth: TrackSynth,
     events: std::iter::Peekable<std::vec::IntoIter<Event>>,

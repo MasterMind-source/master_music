@@ -1,10 +1,20 @@
 import { ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { appendFileSync, existsSync } from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { IntegrationError, failed, type ResourceBudgetDetails } from './contracts.js';
 import { Sandbox } from './sandbox.js';
+
+export function engineLifecycle(event: string, fields: Record<string, string | number | null | undefined> = {}) {
+  const filename = process.env.MUSIC_LIFECYCLE_LOG;
+  if (!filename) return;
+  try {
+    appendFileSync(filename, JSON.stringify({
+      at: new Date().toISOString(), component: 'integration', event, pid: process.pid, ppid: process.ppid, ...fields,
+    }) + '\n', { mode: 0o600 });
+  } catch { /* Diagnostics do not own the engine lifecycle. */ }
+}
 
 export interface AdapterOptions {
   binary: string;
@@ -77,6 +87,8 @@ export class EngineAdapter {
   private velocityPatch = false;
   private rangePreview = false;
   private scopedInspection = false;
+  private undoableMidiRange = false;
+  private soundMapping = false;
   private midiRange = false;
   private soundRegistryPath?: string;
   private allowedPackRoots: string[] = [];
@@ -124,6 +136,7 @@ export class EngineAdapter {
     }
 
     this.proc = spawn(binaryPath, [], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    engineLifecycle('engine-started', { child: this.proc.pid });
     this.processFinished = new Promise<void>((resolve) => this.proc!.once('close', resolve));
     this.proc.on('error', (error) => { this.stderrTail = String(error); });
     this.proc.stdin.on('error', () => {});
@@ -168,7 +181,9 @@ export class EngineAdapter {
       }
     });
 
-    this.proc.on('close', () => {
+    const child = this.proc.pid;
+    this.proc.on('close', (code, signal) => {
+      engineLifecycle('engine-closed', { child, code, signal, inflight: this.inflight.size, revision: this.revision });
       this.restartRequired = true;
       for (const settle of this.lateSettlements.values()) void settle().catch(() => {});
       this.lateSettlements.clear();
@@ -201,7 +216,9 @@ export class EngineAdapter {
       this.velocityPatch = this.desktopEdits && discovery?.desktop_edit?.velocity_patch === true;
       this.rangePreview = this.desktopEdits && discovery?.desktop_edit?.range_preview === true;
       this.scopedInspection = this.desktopEdits && discovery?.desktop_edit?.scoped_inspection === true;
+      this.undoableMidiRange = this.desktopEdits && discovery?.desktop_edit?.undoable_midi_range === true;
       this.midiRange = discovery?.midi_export?.range === true;
+      this.soundMapping = discovery?.sound_mapping?.version === 1;
       if (this.configuredEngineKind !== 'auto') {
         const version = discovery?.engine_version;
         const prefix = this.engineKind === 'lite' ? 'music-engine-' : 'headless-music-engine-';
@@ -371,6 +388,8 @@ export class EngineAdapter {
   supportsVelocityPatch(): boolean { return this.velocityPatch; }
 
   supportsRangePreview(): boolean { return this.rangePreview; }
+  supportsUndoableMidiRange(): boolean { return this.undoableMidiRange; }
+  supportsSoundMapping(): boolean { return this.soundMapping; }
 
   supportsScopedInspection(): boolean { return this.scopedInspection; }
 
@@ -423,7 +442,15 @@ export class EngineAdapter {
     if (this.closed) return;
     try {
       if (this.proc && this.proc.exitCode === null) {
-        await this.raw('shutdown', {}, { timeoutMs: 5000 });
+        const result = await this.raw('shutdown', {}, { timeoutMs: 5000 });
+        if (result.status === 'succeeded') {
+          let deadline: NodeJS.Timeout | undefined;
+          try {
+            await Promise.race([this.processFinished, new Promise<void>(resolve => {
+              deadline = setTimeout(resolve, 500);
+            })]);
+          } finally { clearTimeout(deadline); }
+        }
       }
     } catch {
       // ignore shutdown error when already exiting
@@ -446,7 +473,10 @@ export class EngineAdapter {
 
   private async stopProcess(): Promise<void> {
     this.rl?.close();
-    if (this.proc && this.proc.exitCode === null && this.proc.signalCode === null) this.proc.kill('SIGKILL');
+    if (this.proc && this.proc.exitCode === null && this.proc.signalCode === null) {
+      engineLifecycle('engine-stop', { child: this.proc.pid, signal: 'SIGKILL' });
+      this.proc.kill('SIGKILL');
+    }
     await this.processFinished;
     this.proc = undefined;
   }

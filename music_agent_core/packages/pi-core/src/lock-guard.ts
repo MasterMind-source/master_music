@@ -25,21 +25,6 @@ export function midiEventRanges(params: Record<string, unknown>, beatsPerBar: nu
   return ranges;
 }
 
-export function trackRole(track: Record<string, any>): string {
-  if (typeof track.role === "string") return track.role.toLowerCase();
-  const name = String(track.name ?? "").toLowerCase();
-  const preset = String(track.sound_binding?.preset_id ?? "").toLowerCase();
-  if (track.sound_binding?.midi_channel === 9 || /drum|perc|kit/.test(name) || /drum/.test(preset)) return "drums";
-  if (/lead|melody|flute|sax|trumpet|vocal|solo/.test(name)) return "lead";
-  if (/bass/.test(name)) return "bass";
-  if (/string|pad/.test(name)) return "strings";
-  if (/harmony|chord|comping|accomp/.test(name)) return "harmony";
-  if (/flute|sax|trumpet|lead|vocal/.test(preset)) return "lead";
-  if (/bass/.test(preset)) return "bass";
-  if (/string|pad/.test(preset)) return "strings";
-  return "unknown";
-}
-
 function transitionAllowsRole(kind: string, role: string): boolean {
   if (kind === "drum_fill" || kind === "cymbal_crash") return role === "drums";
   if (kind === "turnaround_bass") return role === "bass";
@@ -177,6 +162,13 @@ function checkSingleMutationLock(
     return checkGlueLocks(snap, toolName, params);
   }
   if (snap.locked_scopes.length === 0) return undefined;
+  // A scalar beats/bar cannot prove disjointness after a meter change.
+  if ((toolName === "music_project" && params.action === "set_timeline" &&
+      (params.meter_map !== undefined || snap.variable_meter)) ||
+      (snap.variable_meter && ["music_arrange", "music_revise", "music_midi_edit", "music_midi_range_replace"].includes(toolName)
+        && !["desktop_edit","create_track"].includes(String(params.action))))
+    return { blocked:true, tool:toolName, target:"all", start_bar:0, end_bar:Math.max(...snap.locked_scopes.map(l => l.end_bar)),
+      locks:[...snap.locked_scopes] };
   const beatsPerBar = (snap.meter.numerator || 4) * (4 / (snap.meter.denominator || 4));
   const action = typeof params.action === "string" ? params.action : "";
 

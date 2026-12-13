@@ -231,6 +231,8 @@ test('I17 MCP renders and audits a mixed SF2, WavKit and SFZ Sound Pack with Lit
   });
   assert.equal(stage.status, 'succeeded');
   assert.equal(stage.tracks_updated.length, 2);
+  assert.ok(stage.omitted_unmapped_accents.some(({ track_id, count }: { track_id: string; count: number }) =>
+    track_id === ids.get('drums') && count > 0));
 
   const artifact = 'artifacts/mixed.wav';
   const wav = await call('music_audition_render', { action: 'export_wav', artifact, ...range });

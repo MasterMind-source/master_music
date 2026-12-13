@@ -1,4 +1,5 @@
 // This process has a task-private HOME, no shell tools and no direct file or engine tools.
+import { lifecycle } from "./lifecycle.ts";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
   AssistantMessageEventStream,
@@ -23,6 +24,7 @@ import {
   shortenToolResult,
 } from "./context-manager.ts";
 import { AUDIO_READING_GUIDANCE } from "../../music_agent_core/packages/pi-core/src/workbench-commands.ts";
+import { COMPOSITION_GUIDANCE, ARRANGEMENT_GUIDANCE } from "../../music_agent_core/packages/music-domain/src/composition-guidance.ts";
 import { SECTION_REUSE_GUIDANCE } from "../../music_agent_core/packages/music-domain/src/section-planner.ts";
 import { modelThinking } from "./composer-options.ts";
 import { confirmedGainReply, exactGainEdit } from "./chat-verification.ts";
@@ -79,11 +81,23 @@ const CORE_PROMPT = [
   "点名时用 music_inspect(view=summary, track_name=完整名称) 核对精确匹配。多个同名轨时先用轨道顺序和音色询问用户，只有明确指‘这条’时才使用已选轨。读片段位置用 clips 和 include_notes=false。需要音符或 CC 时用 midi_events，传明确的 track_id、适用的 clip_id 以及实际拍位范围。selection_detail.beat_range 是选中对象与小节选区的交集。range_disjoint 表示两者未相交，先确认读哪个范围。小节与拍位参数均从 0 开始、右端不包含，对用户用从 1 开始的小节。需要继续读同一范围时，沿用范围、session_id 和 expected_revision，令 offset=page.next_offset。",
 ].join("\n\n");
 const ARRANGEMENT_PROMPT = [
-  "整曲编排先用 music_style(action=blueprint) 明确风格、曲式及角色，再用 music_arrange(action=setup_from_blueprint) 搭建时间线和轨道。优先写好锚点段落并试听、审计，再用 copy_section、music_revise、apply_transition 展开和衔接其他段落。完成后对全曲执行 form_audit，结合 MIDI/音频检查，用 apply_style_mix 和 calibrate 完善混音，核实后再交付。",
+  ARRANGEMENT_GUIDANCE,
+  "按绑定查询 music_sound(capabilities)，未映射候选不写入，未知能力待听。不能擅删既有音符。",
   AUDIO_READING_GUIDANCE,
   SECTION_REUSE_GUIDANCE,
-  "每次用 music_arrange 创建 MIDI 轨后，必须先用 music_sound（action: bind，sound_id: sf2.fluidr3_gm）为该轨绑定合适的预设，确认绑定成功后才能写入音符或结束本轮。所有参数都已确定的多个编辑可使用 music_batch，步骤用扁平 {op, ...参数}，批次失败时检查返回的步骤状态和修订。manualEdits 记录用户在编曲面板提交的手动编辑。",
+  "创建 MIDI 轨后先绑定音色，确认绑定成功后才能写入音符。用 music_sound(search 或 catalog) 查询选项，绑定时逐字使用返回的 sound_id 和 preset_id 字段。若预设无效，改用目录中实际存在的预设继续创作。所有参数都已确定的多个编辑可使用 music_batch，步骤用扁平 {op, ...参数}，批次失败时检查返回的步骤状态和修订。manualEdits 记录用户在编曲面板提交的手动编辑。",
 ].join("\n\n");
+
+// Restrict the model declaration only. Stale calls still reach the task guard for a precise recovery hint.
+function taskTool(tool) {
+  if (tool.name !== "music_project") return tool;
+  const { parameters } = tool;
+  const { properties } = parameters;
+  const { action } = properties;
+  return { ...tool, parameters: { ...parameters, properties: { ...properties,
+    action: { ...action, enum: action.enum.filter(a => !["create", "open", "close"].includes(a)) },
+  } } };
+}
 
 const PROJECT_TOOLS = new Set(["music_inspect", "music_mix", "music_project"]);
 const PROJECT_PROMPT = "当前提供工程、检查和混音工具。快照中的 volume_db 是绝对增益；相对调整直接用当前值计算。缺少字段、选区不明或修订冲突时再核对。需要其他工具时调用 music_inspect(view=discover)，下一步即可使用完整工具集。";
@@ -91,14 +105,14 @@ const PROJECT_PROMPT = "当前提供工程、检查和混音工具。快照中�
 // Short requests with project-control terms start with a smaller catalog.
 // Common arrangement and export requests always receive the full catalog.
 function isProjectQuery(text = "") {
-  if (text.length > 240 || /编曲|编排|作曲|旋律写作|新建.*轨|添加.*轨|音色|预设|采样|导出|渲染|转录|试听|复制|蓝图|arrang|compos|render|export|transcrib|preset|sample/i.test(text)) return false;
+  if (text.length > 240 || /创作|编曲|编排|作曲|旋律写作|新建.*轨|添加.*轨|音色|预设|采样|导出|渲染|转录|试听|复制|蓝图|arrang|compos|render|export|transcrib|preset|sample/i.test(text)) return false;
   const named = text.match(/music_[a-z_]+/gi) ?? [];
   if (named.some(name => !PROJECT_TOOLS.has(name))) return false;
   return named.length > 0 || /音量|分贝|增益|声像|静音|独奏|检查点|工程速度|拍号|tempo|checkpoint|volume|gain|\bpan\b|\bmute\b|\bsolo\b|\bbpm\b|\d\s*d[bB]\b/i.test(text);
 }
-function systemPrompt(style, focused = false, skills = [], readOnly = false, ptc = true) {
+function systemPrompt(style, focused = false, skills = [], readOnly = false, ptc = true, composing = false) {
   const { instruction } = REPLY_STYLES[resolveReplyStyle(style)];
-  return [CORE_PROMPT, focused ? PROJECT_PROMPT : ARRANGEMENT_PROMPT, ...(ptc ? ["程序化工具 music_program 可执行 JavaScript 函数体。简单操作直接调用工具。如果要根据查询结果循环筛选、判断或继续编辑，或用户指定 PTC，请实际调用 music_program，在 code 内用同步 call(工具名, 参数对象) 获取 JSON 对象，用 return 返回摘要。写入依据 call 返回的结果，禁止把快照硬编码成查询结果。"] : []), ...(readOnly ? ["本轮仅提供建议。可以查询工程状态，请用文字说明建议，不要调用会写入或修改工程的工具。"] : []), "回复风格\n" + instruction, ...skills.map(s => "用户启用的创作技能（受当前指令和工程锁定范围约束）\n" + s.name + "\n" + s.body)].join("\n\n");
+  return [CORE_PROMPT, ...(composing ? [COMPOSITION_GUIDANCE] : []), focused ? PROJECT_PROMPT : ARRANGEMENT_PROMPT, ...(ptc ? ["程序化工具 music_program 可执行 JavaScript 函数体。简单操作直接调用工具。如果要根据查询结果循环筛选、判断或继续编辑，或用户指定 PTC，请实际调用 music_program，在 code 内用同步 call(工具名, 参数对象) 获取 JSON 对象，用 return 返回摘要。写入依据 call 返回的结果，禁止把快照硬编码成查询结果。"] : []), ...(readOnly ? ["本轮仅提供建议。可以查询工程状态，请用文字说明建议，不要调用会写入或修改工程的工具。"] : []), "回复风格\n" + instruction, ...skills.map(s => "用户启用的创作技能（受当前指令和工程锁定范围约束）\n" + s.name + "\n" + s.body)].join("\n\n");
 }
 
 const waiting = new Map();
@@ -109,7 +123,10 @@ let cancelled = false;
 const send = (message) => {
   if (process.connected) process.send(message);
 };
+lifecycle("agent-worker", "start");
+process.on("exit", code => lifecycle("agent-worker", "exit", { code }));
 process.on("disconnect", () => {
+  lifecycle("agent-worker", "parent-disconnected");
   agent?.abort();
   process.exit(0);
 });
@@ -320,6 +337,57 @@ function modelSummary(adapter, model, source, options) {
   ).finally(() => controller.abort());
 }
 
+// Only project standalone proposal and development requests on the same revision.
+// Invalid input may be corrected first. Retain the errors and never modify history.
+export function selectionView(current) {
+  const [user] = current;
+  if (user?.role !== "user" || user.correction || current.length < 3 || current.length % 2 !== 1) return;
+  const errors = [];
+  let gestures, sources, revision, pending;
+  for (let i = 1; i < current.length; i += 2) {
+    const author = current[i], receipt = current[i + 1];
+    if (author.role !== "assistant" || receipt.role !== "toolResult" ||
+        receipt.toolName !== "music_analyze" || !Array.isArray(author.content)) return;
+    const calls = author.content.filter(part => part.type === "toolCall");
+    if (calls.length !== 1 || calls[0].id !== receipt.toolCallId || calls[0].name !== "music_analyze") return;
+    const mode = calls[0].arguments?.mode;
+    if (!pending) pending = mode === "gestures" ? "gestures" : "origins";
+    if (mode !== pending) return;
+    let result;
+    try { result = JSON.parse(receipt.content[0].text); } catch { return; }
+    if (i > 1 && (!Number.isInteger(revision) || result?.revision !== revision)) return;
+    revision = result?.revision;
+    if (receipt.isError && i + 2 < current.length) {
+      if (result?.status !== "failed" || result.error_category !== "invalid_input" ||
+          !Number.isInteger(result.revision) || !result.error_code) return;
+      errors.push({ revision: result.revision, error_code: result.error_code });
+      continue;
+    }
+    const cards = mode === "gestures" ? result?.origin_review?.gestures : result?.origin_review?.independent;
+    if (receipt.isError || result?.status !== "succeeded" || !Array.isArray(cards) || cards.length < 2 || cards.some(card => !card || typeof card !== "object")) return;
+    const prior = sources ?? gestures;
+    const key = sources ? "source_ref" : "gesture_ref";
+    if (prior && (new Set(prior).size !== prior.length || prior.length !== cards.length ||
+        !prior.every(ref => ref && cards.some(card => card[key] === ref)))) return;
+    if (i + 2 < current.length) {
+      if (mode === "develop") return;
+      if (mode === "gestures") gestures = cards.map(card => card.gesture_ref);
+      else sources = cards.map(card => card.origin_ref);
+      pending = gestures && !sources ? "origins" : "develop";
+      continue;
+    }
+    const stage = mode === "gestures"
+      ? "仅有运动草图。先看两线的起奏顺序、轮廓、重叠和共同留白。单独调用 music_analyze(mode=origins)，各案用 gesture_ref 关联，以实际半音偏移和时值写出主题、伴奏和发展。可按音乐需要改变草图。"
+      : sources
+      ? "各案已推演。现在独立评选，用 place 同时提交所选卡片的 origin_ref 和完整 intervals 作为 choice_intervals，随后继续创作。"
+      : "候选已生成。独立评选前先单独调用 music_analyze(mode=develop)，用 developments 为每个 origin_ref 推演可能的收束音符 arrival、由材料发展出的全曲 arc 和所需音色 palette。暂不取舍。";
+    // Only the current references are actionable in the isolated decision.
+    const view = { cards: mode === "gestures" ? cards : cards.map(({source_ref, gesture_ref, ...card}) => card), errors,
+      contrasts: result.origin_review.contrasts };
+    return [user, userMessage(xml("independent_origins", view) + "\n" + stage)];
+  }
+}
+
 export function createRequestStream(
   adapter,
   message,
@@ -385,11 +453,15 @@ export function createRequestStream(
     let attempt = 0;
     let firstResponseMs = firstByteMs;
     const overflowBudgets = [1024, 256];
-    const [system, ...current] = context.messages;
+    const [system, ...original] = context.messages;
+    const selection = requestNumber >= 2 && initialHistory.length === 0 && !compaction &&
+      !message.readOnly && !interruptedWrite && !uncertainWrite && !needsRecoveryPlanning &&
+      message.state.track_count === 0 && !message.state.sections?.length && selectionView(original);
+    const current = selection || original;
     function requestContext(requestHistory = history === initialHistory ? retryHistory : history) {
-      const declarations = focused && system.toolsAdded ? {
-        ...system, content: systemPrompt(message.replyStyle, true, message.config.skills, message.readOnly, message.config.ptc !== false),
-        toolsAdded: system.toolsAdded.filter(tool => PROJECT_TOOLS.has(tool.name) || tool.name === "music_program"),
+      const declarations = system.toolsAdded ? {
+        ...system, content: focused ? systemPrompt(message.replyStyle, true, message.config.skills, message.readOnly, message.config.ptc !== false) : system.content,
+        toolsAdded: system.toolsAdded.filter(tool => !focused || PROJECT_TOOLS.has(tool.name) || tool.name === "music_program").map(taskTool),
       } : system;
       const messages = sanitizeMessagesForRequest(
         requestHistory,
@@ -494,7 +566,7 @@ export function createRequestStream(
         const lowEffort = !explicitEffort && focused && lowEffortAllowed && !needsRecoveryPlanning && !uncertainWrite && !interruptedWrite && !options.reasoning;
         let firstContent = true;
         send({ type: "stage", message: toolReturned ? "工具已返回，等待模型响应" : "等待模型响应" });
-        mark("model-start", { lowEffort });
+        mark("model-start", { lowEffort, independentSelection: !!selection });
         try {
           const firstByteBy = Date.now() + firstResponseMs;
           const stream = await withDeadline(
@@ -794,7 +866,9 @@ process.on("message", async (m) => {
       },
       initialState: {
         model,
-        systemPrompt: systemPrompt(m.replyStyle, false, m.config.skills, m.readOnly, m.config.ptc !== false),
+        systemPrompt: systemPrompt(m.replyStyle, false, m.config.skills, m.readOnly, m.config.ptc !== false,
+          !m.readOnly && m.state.track_count === 0 && !m.state.sections?.length &&
+          /创作|编曲|谱曲|写.*(?:曲|歌|音乐)|作曲|原创|compos|arrang|write.*(?:song|music|piece)/i.test(m.text)),
         tools,
       },
     });

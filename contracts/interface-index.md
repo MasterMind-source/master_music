@@ -23,6 +23,8 @@
 | Engine ↔ Integration | [`engine-integration/EIP-001_headless_engine_core_capabilities.md`](engine-integration/EIP-001_headless_engine_core_capabilities.md) | Engine (`headless_music_engine`) | Integration (`music_integration`) | **`STABLE` (v1.1)** |
 | Integration ↔ Agent Core | [`integration-agent/AIP-001_agent_core_capability_needs.md`](integration-agent/AIP-001_agent_core_capability_needs.md) | Integration (`music_integration`) | Agent Core (`music_agent_core`) | **`STABLE` (v1.5)** |
 
+2026-12-13 · [AIP-PHRASE-01 联合乐句复核](integration-agent/PHRASE_REVIEW.md) 为 EXPERIMENTAL 修订 4，含乐句连接证据、受保护的范围执行与中间件候选。
+
 V3.0 Phase 1 + Phase 2 通用编曲前置流程与扩展插槽证据（2026-12-04，归档标签 `v3.0-p2-stable`）：
 - Engine（冻结 0 改动，保持 `7cc1000`）：15 步全量回归 PASS。
 - Integration（`I10`–`I13` @ `b96c015`）：通用声明式编排与胶水引擎（`acoustic_folk`/`light_orchestral`/`learn_arranger`）、建议式音色验活标定 `music_sound(action="calibrate")`、停播渲染型 `music_analyze(mode="stem_audit")`、LIL/CTnCTR/PCS 符号审计、`ArrangementSpec` 编曲规格书、4 大个性化扩展插槽默认实现与 `seam_list`/`generic_seam`（**83/83** 回归全绿，严格保持 `v2` 10 工具）。
@@ -113,3 +115,6 @@ related_proposals:
 首次真实联调应选择一个最小而有意义的音乐场景，例如创建工程、写入一小段 MIDI、回读、保存和渲染；这是建议门槛，不是冻结的工具清单。各项目形成第一批匹配能力即可申请联调，不必等待全部能力完成。
 
 真实音乐生成或修订的交付，除工程、试听音频和技术报告外，还应保留独立 Markdown 音乐设计与决策记录及路径，并区分工程技术质量、音乐结构质量和人工试听反馈。
+
+- AIP 音源能力增量（EXPERIMENTAL）见[音源能力查询](integration-agent/SOUND_CAPABILITIES.md)，同时记录 Lite 的只读映射事实。
+- [作曲与合奏证据增量](integration-agent/COMPOSITION_REVIEW.md)（EXPERIMENTAL）涵盖预设目录、角色提示、相对运动草图与双声部时序对照、相对构思、匿名选材、候选推演、完整音程交叉核对、收束与声部路径复核、候选与发展句及伴奏对照、会话构思引用和已写乐段转折复核、段内占时、末段覆盖、合奏证据和 Lite 空白工程拍号设置，未提升稳定级别。

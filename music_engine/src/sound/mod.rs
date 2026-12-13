@@ -2,6 +2,7 @@ pub(crate) mod auth;
 pub mod pack;
 pub(crate) mod pool;
 mod sample;
+mod mapping;
 pub(crate) mod sampler;
 pub mod sf2;
 mod sfz;
@@ -113,6 +114,7 @@ pub(crate) enum ResolvedSound {
     Sampler {
         binding: Binding,
         instrument: SamplerInstrument,
+        version: u64,
         gm: Option<(u32, u8)>,
         fallback: bool,
     },
@@ -219,46 +221,49 @@ impl Catalog {
     }
     fn inspect_resources(&mut self) {
         for r in &mut self.resources {
-            if r["format"] == "sf2" {
-                r["loader"] = json!("native.oxisynth");
-                r["plugin_uri"] = json!("");
-                let native = Self::open_resource(r)
-                    .and_then(|f| sf2::presets(&f.file))
-                    .ok();
-                let valid = native.is_some();
-                if r["builtin"] == true {
-                    let mut presets: Vec<Value> =
-                        serde_json::from_str::<Vec<Value>>(include_str!("builtin.json")).unwrap()
-                            [0]["presets"]
-                            .as_array()
-                            .unwrap()
-                            .clone();
-                    if let Some(native) = native {
-                        presets.extend(native);
-                    }
-                    r["presets"] = json!(presets);
+            Self::inspect_resource(r);
+        }
+    }
+    fn inspect_resource(r: &mut Value) {
+        if r["format"] == "sf2" {
+            r["loader"] = json!("native.oxisynth");
+            r["plugin_uri"] = json!("");
+            let native = Self::open_resource(r)
+                .and_then(|f| sf2::presets(&f.file))
+                .ok();
+            let valid = native.is_some();
+            if r["builtin"] == true {
+                let mut presets: Vec<Value> =
+                    serde_json::from_str::<Vec<Value>>(include_str!("builtin.json")).unwrap()
+                        [0]["presets"]
+                        .as_array()
+                        .unwrap()
+                        .clone();
+                if let Some(native) = native {
+                    presets.extend(native);
                 }
-                r["availability"] = json!(if valid { "available" } else { "missing" });
-                r["reason"] = json!(if valid {
-                    ""
-                } else {
-                    "SF2 missing or invalid RIFF/sfbk/phdr"
-                });
-            } else if let Some(format) = SamplerFormat::of(r) {
-                r["loader"] = json!("native.sampler");
-                let validated = Self::open_sampler(r, &format).map(|sampler| {
-                    sampler_diagnostics(r, &sampler.ignored_opcodes);
-                });
-                r["availability"] = json!(if validated.is_ok() {
-                    "available"
-                } else {
-                    "missing"
-                });
-                r["reason"] = json!(validated.err().unwrap_or_default());
-            } else if r["format"] == "lv2" {
-                r["availability"] = json!("unsupported");
-                r["reason"] = json!("LV2 unavailable");
+                r["presets"] = json!(presets);
             }
+            r["availability"] = json!(if valid { "available" } else { "missing" });
+            r["reason"] = json!(if valid {
+                ""
+            } else {
+                "SF2 missing or invalid RIFF/sfbk/phdr"
+            });
+        } else if let Some(format) = SamplerFormat::of(r) {
+            r["loader"] = json!("native.sampler");
+            let validated = Self::open_sampler(r, &format).map(|sampler| {
+                sampler_diagnostics(r, &sampler.ignored_opcodes);
+            });
+            r["availability"] = json!(if validated.is_ok() {
+                "available"
+            } else {
+                "missing"
+            });
+            r["reason"] = json!(validated.err().unwrap_or_default());
+        } else if r["format"] == "lv2" {
+            r["availability"] = json!("unsupported");
+            r["reason"] = json!("LV2 unavailable");
         }
     }
     pub fn public(&self) -> Vec<Value> {
@@ -314,9 +319,12 @@ impl Catalog {
             availability: "available".into(),
         };
         if let Some(format) = sampler_format {
+            let sampler = Self::open_sampler(r, &format)?;
+            let version = mapping::resource_version(&sampler.dependencies);
             return Ok(ResolvedSound::Sampler {
                 binding,
-                instrument: Self::open_sampler(r, &format)?.instrument,
+                instrument: sampler.instrument,
+                version,
                 gm,
                 fallback: fb,
             });

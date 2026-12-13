@@ -86,9 +86,9 @@ test("A18 Lead records the opening motif after a successful write and guides lat
   const first = director.planNextStep(memory);
   assert.equal(first?.stage, "lead_melody");
   assert.deepEqual(first.motifs, []);
-  assert.match(first.guidance, /2–4 bar core motif \(pitch contour and rhythm hook\).*recorded as the motif anchor/u);
-  assert.match(first.guidance, /1–2 beat breathing rest.*each 4-bar phrase/u);
-  assert.match(first.guidance, /piano or guitar briefly take the foreground at intro, bridge, and interlude openings.*Feature strings.*when the user explicitly requests/u);
+  assert.match(first.guidance, /phrase length and entry of the core motif \(pitch contour and rhythm hook\).*recorded as the motif anchor/u);
+  assert.match(first.guidance, /breathing space from the actual phrase and meter/u);
+  assert.match(first.guidance, /supporting voice take the foreground.*handoff/u);
   const edit = { action: "edit_midi", track_id: "t1", notes: [
     { pitch: 76, start: 4, length: 1, velocity: 78 },
     { pitch: 72, start: 0, length: 1.5, velocity: 80 },
@@ -100,17 +100,14 @@ test("A18 Lead records the opening motif after a successful write and guides lat
   assert.deepEqual(snapshot.motifs, [
     { motif_id: "lead_theme", section_id: "anchor", role: "lead", summary: "Pitch@beat/length: 72@0/1.5 76@4/1" },
   ]);
-  for (const [role, cue] of [
-    ["verse", /sparsely in a lower register/u], ["chorus", /higher register.*hook for payoff/u],
-    ["hook", /higher register.*hook for payoff/u], ["bridge", /contrasting contour.*extra breathing space/u],
-    ["outro", /Call back.*taper down/u],
-  ] as const) {
+  for (const role of ["verse","chorus","hook","bridge","outro","custom"]) {
     const variation = director.planNextStep(MusicInvariantsMemory.fromSnapshot({
       ...snapshot, sections: [snapshot.sections[0], { ...later, role }],
     }));
     assert.equal(variation?.stage, "lead_melody");
     assert.deepEqual(variation.motifs, snapshot.motifs);
-    assert.match(variation.guidance, cue);
+    assert.match(variation.guidance, /source gesture/);
+    assert.doesNotMatch(variation.guidance, /higher register|lower register|taper down/);
     assert.match(variation.guidance, /anchor \(keep the pickup\)/u);
     assert.match(variation.guidance, /primary accents at steps 0, 8.*every 4 bars/u);
   }
@@ -125,7 +122,7 @@ test("A18 accompaniment shows the preset and the active section's hybrid overrid
   assert.match(director.planNextStep(memory)!.guidance, /at most 2 active layers.*Hybrid arrangement: anchor overrides harmony=guitar_fingerstyle_realizer/u);
 });
 
-test("A18 accompaniment and glue keep slow strings and pads restrained by default", () => {
+test("A18 accompaniment and glue honor roles without prescribing timbres or a fixed dynamic curve", () => {
   const director = new FullSongOrchestrator();
   const section = { id: "anchor", name: "Anchor", role: "chorus", start_bar: 0, end_bar: 4,
     active_roles: ["harmony", "lead", "strings"] };
@@ -134,8 +131,8 @@ test("A18 accompaniment and glue keep slow strings and pads restrained by defaul
     const before = memory.toCompactAnchor();
     const step = director.planNextStep(memory);
     assert.equal(step?.stage, stage);
-    assert.match(step.guidance, /explicitly requests an orchestral, cinematic, or strings-forward texture/u);
-    assert.match(step.guidance, /slow strings and pads soft and sparse.*Chorus or other climax lift.*light or tacet in quiet Intro, Verse, and Outro/u);
+    assert.match(step.guidance, /entrances, releases and register/);
+    assert.doesNotMatch(step.guidance, /slow strings and pads|Chorus or other climax lift/);
     assert.equal(memory.toCompactAnchor(), before);
     return step.action;
   };
@@ -275,7 +272,7 @@ test("A18 real Agent Core → Integration MCP → Lite Engine renders two 32-bar
         assert.ok(skeleton.tracks_updated.every((track: { notes_written: number }) => track.notes_written > 0));
         const firstLead = director.planNextStep(memory);
         assert.equal(firstLead?.stage, "lead_melody");
-        assert.match(firstLead.guidance, /2–4 bar core motif/u);
+        assert.match(firstLead.guidance, /phrase length and entry of the core motif/u);
         const lead = setup.tracks.find(({ role }: { role: string }) => role === "lead");
         assert.ok(lead);
         const sections = setup.blueprint.sections as PlayedSection[];

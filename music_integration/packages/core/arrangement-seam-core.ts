@@ -202,10 +202,10 @@ const defaultBalanced = validatePolicy({
   schema_version: 1, policy_id: 'default_balanced',
   roles: {
     lead: role(0, 'front', 0),
-    bass: role(0, 'mid', -5),
-    harmony: role(-0.25, 'mid', -6),
-    drums: role(0, 'back', -7, 'transient'),
-    strings: role(0.25, 'back', -9),
+    bass: role(0, 'mid', -3),
+    harmony: role(-0.25, 'mid', -3.5),
+    drums: role(0, 'back', -5, 'transient'),
+    strings: role(0.25, 'back', -6),
     unknown: role(0, 'mid', -6),
   },
 });
@@ -216,6 +216,7 @@ export const SOUNDBOX_BALANCE_POLICIES: Readonly<Record<string, SoundboxBalanceP
     schema_version: 1, policy_id: 'folk_intimate',
     roles: {
       ...defaultBalanced.roles,
+      bass: role(0, 'mid', -5),
       harmony: role(-0.18, 'front', -4),
       drums: role(0.1, 'back', -11, 'transient'),
       strings: role(0.2, 'mid', -8),
@@ -339,7 +340,7 @@ export class GenericGrooveAndHarmonyProvider implements GrooveAndHarmonyProvider
       beats_per_bar: beats, steps_per_beat: stepsPerBeat, steps_per_bar: meter.numerator * stepsPerPulse,
       accent_steps: [...primary, ...secondary].sort((a, b) => a - b),
       primary_accents: primary, secondary_accents: secondary,
-      harmonic_change_beats: [...new Set([0, ...harmonicChangeBeats])].sort((a, b) => a - b), phrase_breath_bars: energy < 0.75 ? [3] : [],
+      harmonic_change_beats: [...new Set([0, ...harmonicChangeBeats])].sort((a, b) => a - b), phrase_breath_bars: [],
       // Style identity does not imply swing. Providers resolve the groove feel explicitly.
       swing_ratio: 0,
     };
@@ -419,9 +420,17 @@ export class GenericInstrumentIdiomRealizer implements InstrumentIdiomRealizer {
       notes.push({ pitch, start: clippedStart, length: clippedEnd - clippedStart, velocity, channel });
     };
 
-    for (const plan of voicings) {
+    let heldUntil = -Infinity;
+    let lastResponseEnd = -Infinity;
+    for (const [index, plan] of voicings.entries()) {
       const { start_beat: start, end_beat: end } = plan;
-      const breath = groove.phrase_breath_bars.includes((plan.bar - phraseStart) % 4);
+      // Preserve explicit style-grid instructions. Generic phrasing follows the
+      // lead release or section end, with no implicit four-bar recurrence.
+      const releaseGap = input.section_context?.lead_gaps.find(g =>
+        g.start > start && g.start < end && g.end >= end && g.lastPitch !== undefined);
+      const breath = groove.phrase_breath_bars.length
+        ? groove.phrase_breath_bars.includes((plan.bar - phraseStart) % 4)
+        : !!releaseGap || (index === voicings.length-1 && !leadNotes?.some(n => n.start < end && n.start+n.length > end));
       const velocity = Math.round((drums ? 47 : bass ? 60 : strings ? 64 : 55) + 18 * plan.intensity);
       const primary = groove.primary_accents;
       if (drums) {
@@ -436,7 +445,81 @@ export class GenericInstrumentIdiomRealizer implements InstrumentIdiomRealizer {
       }
       const source = bass ? (plan.bass_pitch === undefined ? [] : [plan.bass_pitch]) : plan.pitches;
       const pitches = [...new Set(source.flatMap((pitch) => nearestOctave(pitch, low, high, pitch) ?? []))];
-      const soundingLead = strings && leadNotes?.some((note) => note.start < end && note.start + note.length > start);
+      if (strings && leadNotes?.length && pitches.length) {
+        if (start < heldUntil) continue;
+        const next = voicings[index + 1];
+        const legato = !releaseGap && next?.start_beat === end && next.pitches.includes(pitches.at(-1)!) &&
+          leadNotes.some(note => note.start < end && note.start + note.length > end) &&
+          next.end_beat <= (range?.end ?? next.end_beat);
+        heldUntil = legato ? next.end_beat : end;
+        const release = releaseGap ? releaseGap.start : start + (heldUntil - start) * (breath ? .83 : .96);
+        add(pitches.at(-1)!, start, release, velocity);
+        continue;
+      }
+      const melody = strings ? undefined : leadNotes?.filter(n => n.velocity > 0 && n.start < end && n.start + n.length > start).sort((a,b)=>a.start-b.start);
+      if (melody && melody.length && pitches.length) {
+        // Keep the harmonic anchor. Let only one of bass and comping answer a release.
+        const span = end - start;
+        const next = voicings[index + 1];
+        const cadence = !next || melody.some(n => n.start + n.length >= end - span / 8) &&
+          !leadNotes?.some(n => n.start >= end && n.start < end + span / 4);
+        const lastLead = melody.at(-1)!;
+        const responsePitch = pitches.at(-1)!;
+        const answerBass = lastLead.length < span / 4 && lastLead.pitch - responsePitch < 18;
+        const gap = input.section_context?.lead_gaps.find(g =>
+          g.start > start && g.start < end && Math.min(end, g.end) - g.start >= 1.5);
+        const pulse = 1 / groove.steps_per_beat;
+        const answer = gap && !cadence && gap.start >= lastResponseEnd ?
+          start + Math.ceil((gap.start - start + pulse / 4) / pulse) * pulse : undefined;
+        const attacks = [...new Set(melody.filter(n => n.start >= start).map(n => n.start))];
+        const busy = attacks.some(attack => attack <= start + pulse / 2);
+        // Choose a subdivision suited to the actual lead accents and available space.
+        const space = Array.from({ length: Math.min(32, Math.ceil(span / pulse)) }, (_, step) => (step + 1) * pulse)
+          .find(offset => start + offset + pulse < (answer ?? end) &&
+            attacks.every(attack => Math.abs(attack - start - offset) >= pulse * .45));
+        const onset = bass || !busy ? start : start + (space ?? Math.min(pulse / 2, span / 4));
+        // Keep a chord member when the entire voicing crowds the current melody.
+        const clear = (p: number) => melody.every(n => Math.abs(n.pitch - p) > 2);
+        const bed = bass ? pitches : pitches.filter(clear).slice(0, 2);
+        if (!bed.length) {
+          const alternate = pitches.flatMap(p => [p-12,p+12]).find(p => p >= low && p <= high && clear(p));
+          if (alternate !== undefined) bed.push(alternate);
+        }
+        const articulate = (tones: number[], at: number, until: number, strength: number) => {
+          if (!tones.length || at >= (range?.end ?? end) || until <= (range?.start ?? start)) return;
+          for (const pitch of tones) add(pitch, at, until, strength);
+          const beat = Math.max(at, range?.start ?? at);
+          expression.set(beat, { controller: 11, beat, value: Math.round((bass ? 94 : 81) + 14 * plan.intensity), channel });
+        };
+        const nextAttack = attacks.find(attack => attack >= onset + span / 5);
+        const motion = nextAttack && attacks.length >= 3 ? nextAttack - pulse / 6 : end;
+        const release = Math.min(answer === undefined ? end : answer - pulse / 4,
+          bass ? end : motion, onset + (end - onset) * (cadence ? .72 : bass ? .91 : .68));
+        const heldLead = melody.find(n => n.start <= onset && n.start+n.length >= onset+span/2);
+        if (!bass && heldLead && bed.length > 1 && release-onset > 2*pulse) {
+          // Sustain one support tone while the other voice enters under the held line.
+          const entry = onset + Math.min((release-onset)/2, heldLead.length/3);
+          articulate(bed.slice(0,1),onset,release,velocity);
+          articulate(bed.slice(1),entry,release,velocity);
+        } else articulate(bed, onset, release, velocity - (busy ? bass ? 4 : 10 : 0));
+        if (gap && answer !== undefined && bass === answerBass) {
+          const stop = Math.min(end, gap.end) - 0.18;
+          if (bass) {
+            const tones = plan.pitches.flatMap(p => nearestOctave(p, low, high, pitches[0]!) ?? []);
+            const pickup = tones.find(p => Math.abs(p - pitches[0]!) === 5 || Math.abs(p - pitches[0]!) === 7);
+            articulate([pickup ?? pitches[0]!], answer, stop, velocity - 8);
+          } else {
+            const top = pitches.at(-1)!;
+            const inner = pitches.at(-2) ?? top;
+            const rising = melody.length > 1 && lastLead.pitch < melody[0]!.pitch;
+            const split = top !== inner && stop - answer >= 2 * pulse;
+            articulate([rising ? inner : top], answer, split ? answer + pulse * .85 : stop, velocity - 3);
+            if (split) articulate([rising ? top : inner], answer + pulse, stop, velocity - 7);
+          }
+          lastResponseEnd = stop;
+        }
+        continue;
+      }
       const stepOffsets = strings ? [0] : primary;
       for (const [index, step] of stepOffsets.entries()) {
         const onset = start + step / groove.steps_per_beat;
@@ -446,7 +529,7 @@ export class GenericInstrumentIdiomRealizer implements InstrumentIdiomRealizer {
         for (const pitch of activePitches) add(pitch, onset, release, velocity - (index ? 5 : 0));
         if (!activePitches.length || onset >= (range?.end ?? end) || release <= (range?.start ?? start)) continue;
         const beat = Math.max(onset, range?.start ?? onset);
-        const value = Math.round((soundingLead ? 79 : strings ? 93 : 96) + 14 * plan.intensity);
+        const value = Math.round((strings ? 93 : 96) + 14 * plan.intensity);
         expression.set(beat, { controller: 11, beat, value, channel });
       }
     }

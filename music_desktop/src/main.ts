@@ -1,3 +1,4 @@
+import { lifecycle } from "./lifecycle";
 import { installProjects } from "./project-ipc";
 import { app, BrowserWindow, protocol, session } from "electron";
 import { existsSync } from "node:fs";
@@ -10,6 +11,11 @@ protocol.registerSchemesAsPrivileged([
   },
 ]);
 let current: BrowserWindow | null = null;
+let quitting = false;
+let cleaned = false;
+let terminationCode: number | undefined;
+lifecycle("desktop", "start");
+process.on("exit", code => lifecycle("desktop", "exit", { code }));
 let shutdown: (() => Promise<void>) | undefined;
 const uiFile = path.join(__dirname, "ui", "index.html");
 const openWorkbench = async () => {
@@ -35,6 +41,10 @@ const openWorkbench = async () => {
     },
   });
   current = win;
+  win.on("close", () => lifecycle("window", "closing"));
+  win.webContents.on("did-finish-load", () => lifecycle("renderer", "ready", { child: win.webContents.getOSProcessId() }));
+  win.webContents.on("render-process-gone", (_event, details) =>
+    lifecycle("renderer", "gone", { reason: details.reason, code: details.exitCode }));
   win.on("closed", () => {
     current = null;
   });
@@ -49,7 +59,7 @@ function reportStartupError(error: unknown) {
 }
 
 function showWorkbench() {
-  if (!shutdown) return;
+  if (!shutdown || quitting) return;
   if (!current) {
     void openWorkbench().catch(reportStartupError);
     return;
@@ -73,13 +83,35 @@ else {
     return openWorkbench();
   }).catch(reportStartupError);
 }
+app.on("child-process-gone", (_, details) =>
+  lifecycle("electron-child", "gone", { kind: details.type, reason: details.reason, code: details.exitCode }));
+for (const [signal, code] of [["SIGINT", 130], ["SIGTERM", 143]] as const) {
+  process.once(signal, () => {
+    terminationCode ??= code;
+    lifecycle("desktop", "signal", { signal });
+    app.quit();
+  });
+}
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin") app.quit();
 });
 app.on("before-quit", (event) => {
-  if (!shutdown) return;
+  if (cleaned || !shutdown) {
+    if (terminationCode !== undefined) app.exit(terminationCode);
+    return;
+  }
   event.preventDefault();
+  if (quitting) return;
+  quitting = true;
+  lifecycle("desktop", "shutdown-start");
   const close = shutdown;
-  shutdown = undefined;
-  close().finally(() => app.quit());
+  void close().then(
+    () => lifecycle("desktop", "shutdown-finished"),
+    error => lifecycle("desktop", "shutdown-error", { code: (error as NodeJS.ErrnoException)?.code }),
+  ).finally(() => {
+    cleaned = true;
+    shutdown = undefined;
+    if (terminationCode === undefined) app.quit();
+    else app.exit(terminationCode);
+  });
 });

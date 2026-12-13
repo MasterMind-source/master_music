@@ -72,23 +72,23 @@ const SOURCE_SKELETON_SCHEMA = {
 
 export const v2ToolDescriptions: Record<V2MusicToolName, string> = {
   music_project:
-    "Manage project lifecycle, timeline, checkpoints, and A/B cherry-picking. Actions: create, open, save, close, set_timeline (bpm/numerator/denominator), checkpoint_save (label), checkpoint_list, checkpoint_restore (checkpoint_id), cherry_pick (checkpoint_id + track_id + optional start_bar/end_bar).",
+    "Manage project lifecycle, timeline, checkpoints, and A/B cherry-picking. Actions: create, open, save, close, set_timeline (bpm/numerator/denominator, optional meter_map on empty Lite timeline before creating tracks, first point at beat 0), checkpoint_save (label), checkpoint_list, checkpoint_restore (checkpoint_id), cherry_pick (checkpoint_id + track_id + optional start_bar/end_bar).",
   music_inspect:
     "Read-only inspection. Use summary (track_name for exact-name matches or track_id), clips (track_id, include_notes=false for geometry), audio_regions, or midi_events for a bounded page of notes or CC. For midi_events pass track_id, optional clip_id, and an optional half-open bar or beat range. Continue with the same scope, offset=page.next_offset, session_id, and expected_revision=revision. track_detail is the legacy detailed view.",
   music_sound:
-    "Manage sound catalog, binding, and preview. Actions: catalog, search (query/tag/format), register (sound_id/name/format/path/tags/fallback_sound_id), update, remove, scan (dir/scan_lv2/auto_register), validate, bind (track_id + sound_id + preset_id), preview (sound_id + preset_id + artifact), calibrate (optional track_ids/policy_id/balance_policy/target_rms_dbfs/duration_seconds, advisory only). Lite Sound Packs: pack_import (workspace path to manifest or directory, optional pack_id/name/allow_external_paths), pack_list (optional query/tag), pack_get (pack_id), pack_apply (pack_id, optional track_role_map mapping track IDs to roles, apply_default_mix, expected_revision and operation_id), pack_export (pack_id, optional name/path), pack_delete (pack_id). pack_apply changes bindings and optionally mix.",
+    "Manage sound catalog, binding, and preview. Actions: catalog, search (query/tag/format), register (sound_id/name/format/path/tags/fallback_sound_id), update, remove, scan (dir/scan_lv2/auto_register), validate, bind (track_id + sound_id + preset_id), preview (sound_id + preset_id + artifact), capabilities (read-only track_id plus optional start_bar/end_bar, or sound_id + preset_id; optional pitch/velocity probes), calibrate (optional track_ids/policy_id/balance_policy/target_rms_dbfs/duration_seconds, advisory only). Lite Sound Packs: pack_import (workspace path to manifest or directory, optional pack_id/name/allow_external_paths), pack_list (optional query/tag), pack_get (pack_id), pack_apply (pack_id, optional track_role_map mapping track IDs to roles, apply_default_mix, expected_revision and operation_id), pack_export (pack_id, optional name/path), pack_delete (pack_id). pack_apply changes bindings and optionally mix.",
   music_style:
     "Unified reference workflow: learn_reference_bundle previews one reading/transcription; save_reference_bundle requires preview_id (optional allow_low_confidence_save); list_reference_bundles/get_reference_bundle(bundle_id); invalidate_reference_bundles(source_sha256, analyzed_range_seconds, overrides); suggest_reference_packs(bundle_id or preview_id, optional public pack_candidates). All run outside music_batch and leave project state unchanged. Dynamic style, form and arranger library. Learn directly from authorized audio with learn_audio / learn_form_audio (reference_path or artifact, expected_sha256, overrides, optional save_as). Run outside music_batch. Actions: list, get (style_id), learn_midi, save, update, delete, blend, blueprint (style_id + optional form_id/arranger_id/arranger_mode/total_bars/key/bpm/roles/section_overrides/taste_profile/policy_id/arrangement_preset/realizer_ids/section_realizer_overrides), seam_list (discover arrangement_presets, taste_profiles, groove_providers, instrument_realizers and balance_policies), form_list, form_get (form_id), form_save (form_profile), form_update (form_id + form_patch), form_delete (form_id), learn_form (reference_paths or from_current_session + optional save_as/min_confidence/allow_low_confidence_save), arranger_list, arranger_get (arranger_id), arranger_delete (arranger_id), learn_arranger (reference_paths, reference_path, artifact, or from_current_session + optional role_overrides/style_id/form_id/name/tags/save_as/save/overwrite/allow_low_confidence_save).",
   music_arrange:
-    "Build and rearrange tracks in place. For relative note velocity on one MIDI track, use adjust_velocity with track_id, zero-based half-open start_bar/end_bar and signed integer velocity_delta. Confirm the track and section before editing. Actions include rearrange_with_style (style_recipe, confirmed source_skeleton, skeleton_confirmed=true, optional allow_lead_swing). Arrangement layers accept learned arranger IDs. Optional balance_from_bundle_id or mix_layer.calibrate_band enables actual Lite stem gain calibration; linked reference bundles enable it automatically. Always preserve locked Lead exactly unless that explicit flag is authorized. Other actions create tracks, edit MIDI, setup blueprints, apply transitions and arranger stages. For copy_section, list the exact track_ids, even for a whole-section copy. Omit replace_target unless the user specified merge (false) or replace (true). If the destination is occupied and no choice was given, ask before editing.",
+    "Build and rearrange tracks in place. For desktop_edit set track_id at the top, edit_action=apply, edit_steps=[{op:clip_notes,clip_id,notes}]. Only send changed notes. Updating requires action=update, note_id, pitch, start (clip source beats), length, velocity inside EACH note. Use action=delete with note_id to remove. For undo/redo send edit_steps=[] and current expected_revision. For relative note velocity on one MIDI track, use adjust_velocity with track_id, zero-based half-open start_bar/end_bar and signed integer velocity_delta. Confirm the track and section before editing. Actions include rearrange_with_style (style_recipe, confirmed source_skeleton, skeleton_confirmed=true, optional allow_lead_swing). Arrangement layers accept learned arranger IDs. Optional balance_from_bundle_id or mix_layer.calibrate_band enables actual Lite stem gain calibration; linked reference bundles enable it automatically. Always preserve locked Lead exactly unless that explicit flag is authorized. Other actions create tracks, edit MIDI, setup blueprints, apply transitions and arranger stages. For copy_section, list the exact track_ids, even for a whole-section copy. Omit replace_target unless the user specified merge (false) or replace (true). If the destination is occupied and no choice was given, ask before editing.",
   music_revise:
-    "Protected local MIDI revision with 7-scope diff verification. Actions: range_replace (notes/cc), humanize (timing_jitter_beats/velocity_jitter/seed), swing (swing_ratio), transpose (semitones), reharmonize (chords/pattern/beats_per_chord/min_pitch/max_pitch/velocity), demud (min_mud_pitch/lift_semitones), double_octave (octave_shift/velocity_scale), cc_envelope (controller/start_value/end_value/step_beats/shape). Always pass track_id and bar/beat range.",
+    "Protected local MIDI revision with 7-scope diff verification. Actions: connect_phrase (lengthen only suitable releases in an explicitly connected monophonic phrase, preserve breaths via breath_after onset beats, requires expected_revision), range_replace (notes/cc), humanize (timing_jitter_beats/velocity_jitter/seed), swing (swing_ratio), transpose (semitones), reharmonize (chords/pattern/beats_per_chord/min_pitch/max_pitch/velocity), demud (min_mud_pitch/lift_semitones), double_octave (octave_shift/velocity_scale), cc_envelope (controller/start_value/end_value/step_beats/shape). Always pass track_id and bar/beat range.",
   music_mix:
     "Change the mix only when the user requests an edit. For advice or hypothetical changes, use the supplied snapshot or inspect. volume_db is an absolute gain; for a relative change, apply the delta to the current gain. Actions: update (track_id + volume_db/pan/mute/solo/effect), apply_style_mix (style_id).",
   music_audition_render:
     "Control realtime transport audition and export WAV/stems/MIDI. Actions: audition (transport_action: play/pause/stop/seek/loop/status), export_wav (artifact + optional range), export_stem (track_id + artifact), export_all_stems (directory), export_midi (artifact).",
   music_analyze:
-    "Run objective technical self-checks on audio, MIDI, style profiles, or section-level full-song structure. Modes: audio (artifact), audio_transcribe (draft MIDI summary, optional output_artifact basename writes MIDI, honestly report tier and limitations), audio_read (one of artifact or authorized ref:// reference_path, no session_id with reference_path, outside music_batch), midi (track_id/range), style_profile, form_audit (sections + optional artifact WAV + export_meta/thresholds -> per_section energy/LUFS/active_tracks, macro_metrics, diagnostic_flags), stem_audit (renders audio with stopped transport and is recovery-gated, optional range/section_id/track_ids/policy_id/balance_policy).",
+    "gestures → origins → develop(developments) → place(origin_ref,choice_intervals,root_pitch,unit_beats,choice_reason). origins & arrival: [relative semitones/null rest,span], ≥2 notes. realization: sketch_ref, sections(lead_track_id,companion_track_id,entry_beat?). audio: artifact. audio_transcribe: optional output_artifact MIDI draft. audio_read: artifact or authorized ref:// reference_path without session_id, outside batch. midi: range, phrase_roles, phrase_intent. form_audit: sections(name,start_bar,end_bar), optional WAV artifact, export_meta, thresholds. stem_audit: stopped transport, optional range, section_id, track_ids, balance_policy.",
   music_batch:
     "Execute multiple music_* tool calls in one round-trip. Pass steps as an array of flat objects {op: \"music_<tool>\", ...toolArgs}.",
 };
@@ -127,6 +127,22 @@ const audioAnalysisFields = {
   end_seconds: { type: "number", exclusiveMinimum: 0 },
 };
 
+const sketchTurn = {type:"object",description:"Change vs previous section.",properties:{
+            layers:{type:"string",enum:["increase","decrease"]},attacks:{type:"string",enum:["increase","decrease"]},
+            rest:{type:"string",enum:["increase","decrease"]},handoff:{type:"boolean"},
+          }};
+const voicePath = {type:"array",description:"[relative bars,...active voice IDs] per section",items:{type:"array",items:{type:"integer",minimum:1}}};
+const gestureLine = {type:"array",items:{type:["number","null"]}};
+const relativeLine = {
+  type:"array", minItems:2, maxItems:64,
+  items:{type:"array", minItems:2, maxItems:2, items:{type:["number","null"]}},
+};
+const sketchLineFields = {
+          pitches:{type:"array",minItems:2,maxItems:64,items:{type:"integer",minimum:0,maximum:127}},
+          starts:{type:"array",minItems:2,maxItems:64,items:{type:"number",minimum:0,maximum:1024}},
+          lengths:{type:"array",minItems:2,maxItems:64,items:{type:"number",exclusiveMinimum:0,maximum:1024}},
+};
+
 export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
   music_project: {
     type: "object",
@@ -142,6 +158,9 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
       bpm: { type: "number", exclusiveMinimum: 0 },
       numerator: { type: "integer", minimum: 1 },
       denominator: { type: "integer", enum: [1, 2, 4, 8, 16, 32] },
+      meter_map: { type: "array", minItems: 1, maxItems: 128, items: { type: "object", required: ["beat","numerator","denominator"],
+        properties: { beat: { type: "number", minimum: 0 }, numerator: { type: "integer", minimum: 1, maximum: 64 },
+          denominator: { type: "integer", enum: [1,2,4,8,16,32,64] } } } },
       checkpoint_id: { type: "string" },
       rearrangement_only: { type: "boolean" },
       label: { type: "string" },
@@ -183,8 +202,13 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
     type: "object",
     required: ["action"],
     properties: {
-      action: { type: "string", enum: ["catalog", "search", "register", "update", "remove", "scan", "validate", "bind", "preview", "calibrate",
+      action: { type: "string", enum: ["catalog", "search", "register", "update", "remove", "scan", "validate", "bind", "preview", "calibrate", "capabilities",
         "pack_import", "pack_list", "pack_get", "pack_apply", "pack_export", "pack_delete"] },
+      start_bar: { type: "integer", minimum: 0 },
+      end_bar: { type: "integer", minimum: 1 },
+      probes: { type: "array", maxItems: 16, items: { type: "object", required: ["pitch", "velocity"], properties: {
+        pitch: { type: "integer", minimum: 0, maximum: 127 }, velocity: { type: "integer", minimum: 1, maximum: 127 },
+      } } },
       pack_id: { type: "string", minLength: 1 },
       track_role_map: { type: "object", propertyNames: { minLength: 1 }, additionalProperties: { type: "string", minLength: 1 } },
       apply_default_mix: { type: "boolean" },
@@ -343,6 +367,8 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
       soundbox_mix_profile: { type: "string", enum: ["v31_basic", "v32_glued"] },
       session_id: { type: "string" },
       track_id: { type: "string" },
+      lead_context_track_ids: { type: "array", maxItems: 64, items: { type: "string" },
+        description: "IDs supplying the current section lead for generic accompaniment. A context track is never a write target. Empty means intentional no lead." },
       track_ids: { type: "array", items: { type: "string" } },
       arranger_id: { type: "string" },
       arranger_mode: { type: "string", enum: ["augment", "delegate_stage"] },
@@ -408,9 +434,10 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
     properties: {
       action: {
         type: "string",
-        enum: ["range_replace", "humanize", "swing", "transpose", "reharmonize", "demud", "double_octave", "cc_envelope"],
+        enum: ["range_replace", "connect_phrase", "humanize", "swing", "transpose", "reharmonize", "demud", "double_octave", "cc_envelope"],
       },
       session_id: { type: "string" },
+      breath_after: { type:"array", maxItems:128, items:{type:"number",minimum:0} },
       track_id: { type: "string", minLength: 1 },
       start_bar: { type: "number", minimum: 0 },
       end_bar: { type: "number", exclusiveMinimum: 0 },
@@ -487,7 +514,7 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
   music_analyze: {
     type: "object",
     properties: {
-      mode: { type: "string", enum: ["audio", "audio_read", "audio_transcribe", "midi", "style_profile", "form_audit", "stem_audit"] },
+      mode: { type: "string", enum: ["audio", "audio_read", "audio_transcribe", "midi", "gestures", "origins", "develop", "place", "sketch", "realization", "style_profile", "form_audit", "stem_audit"] },
       session_id: { type: "string" },
       artifact: { type: "string" },
       reference_path: { type: "string" },
@@ -497,6 +524,35 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
       output_artifact: { type: "string", pattern: "^[a-zA-Z0-9._-]{1,64}\\.mid$" },
       overwrite: { type: "boolean" },
       detail_level: { type: "string", enum: ["compact", "standard"] },
+      phrase_roles: { type: "object", additionalProperties: { type: "string", enum: ["lead", "response", "harmony", "bass", "rhythm", "unassigned"] } },
+      gestures:{type:"array",minItems:2,maxItems:4,description:"Flat [direction,span,...]. First sound 0, then up 1, down -1, same 0, rest null. Positive spans, ≥2 notes.",items:{
+        type:"object",required:["theme","companion"],properties:{theme:gestureLine,companion:gestureLine,arc:voicePath}}},
+      origins:{type:"array",minItems:2,maxItems:4,items:{type:"object",
+        required:["theme","continuation","companion"],
+        properties:{
+          gesture_ref:{type:"string"},arc:voicePath,
+          theme:relativeLine,continuation:relativeLine,companion:relativeLine,turn:sketchTurn,
+          name:{type:"string"},idea:{type:"string"},color:{type:"string"},
+        }}},
+      developments:{type:"array",items:{type:"object",required:["origin_ref","arrival","arc"],properties:{
+        origin_ref:{type:"string"},arrival:relativeLine,arc:voicePath,palette:{type:"array",items:{type:"string"}},
+      }}},
+      choice_intervals:{type:"array",items:{type:"integer"}},
+      origin_ref:{type:"string"}, root_pitch:{type:"integer",minimum:0,maximum:127},
+      unit_beats:{type:"number",exclusiveMinimum:0}, choice_reason:{type:"string"},
+      sketch_ref: { type: "string" },
+      sketches: {type:"array",minItems:2,maxItems:4,items:{type:"object",required:["pitches","starts","lengths"],
+        properties:{
+          palette:{type:"array",minItems:1,maxItems:32,items:{type:"string"},description:"Timbre labels only."},
+          name:{type:"string",maxLength:128},
+          turn: sketchTurn,
+          ...sketchLineFields,
+          companion:{type:"object",required:["pitches","starts","lengths"],properties:sketchLineFields},
+          continuation:{type:"object",required:["pitches","starts","lengths"],properties:sketchLineFields},
+        }}},
+      motif_pair: { type: "array", minItems: 2, maxItems: 2, items: { type: "object", required: ["track_id","start_bar","end_bar"],
+        properties: { track_id: { type: "string" }, start_bar: { type: "integer", minimum: 0 }, end_bar: { type: "integer", minimum: 1 } } } },
+      phrase_intent: { type: "string", enum: ["preserve", "verify"] },
       track_id: { type: "string" },
       start_bar: { type: "number", minimum: 0 },
       end_bar: { type: "number", exclusiveMinimum: 0 },
@@ -507,7 +563,11 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
       silence_threshold_db: { type: "number" },
       min_silence_seconds: { type: "number", exclusiveMinimum: 0 },
       clip_threshold: { type: "number", exclusiveMinimum: 0, maximum: 1 },
-      sections: { type: "array", items: { type: "object" } },
+      sections: { type: "array", items: { type: "object", properties: {
+        name: {type:"string"}, start_bar:{type:"number",minimum:0}, end_bar:{type:"number",exclusiveMinimum:0},
+        check_turn:{type:"boolean",description:"Compare turn."},
+        lead_track_id:{type:"string"}, companion_track_id:{type:"string"}, entry_beat:{type:"number",minimum:0},
+      } } },
       export_meta: { type: "object" },
       thresholds: { type: "object" },
       section_id: { type: "string" },

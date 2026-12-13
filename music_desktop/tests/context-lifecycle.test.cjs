@@ -1667,6 +1667,12 @@ test("desktop model cannot close its bound project directly or in a batch", asyn
     else answer(res, "保持打开");
   });
   await task.chat("检查工程", model.config, () => {});
+  for (const {request} of model.requests) {
+    const project = request.tools.find(t => t.function.name === "music_project").function;
+    const actions = project.parameters.properties.action.enum;
+    assert.ok(actions.includes("save") && actions.includes("set_timeline"));
+    assert.ok(!actions.some(a => ["create", "open", "close"].includes(a)));
+  }
   for (const n of [1, 2]) assert.match(JSON.stringify(model.requests[n].request.messages.at(-1)), /desktop_task_owns_project/);
   assert.equal((await task.addAudio("仍可编辑")).tracks.length, 1);
 });
@@ -2336,4 +2342,326 @@ for (const sameRequest of [true, false]) test(sameRequest
   assert.match(reply, sameRequest ? /电贝斯.*-9 dB/ : /已检查当前工程/);
   assert.deepEqual(await task.summary(), reopened);
   assert.equal(model.requests.length, sameRequest ? 2 : 3);
+});
+
+test("joint phrase review reaches the next model request and respects an actual Lead lock", async t => {
+  let session;
+  const root = await temp(t, () => session?.close());
+  session = await (await runtime()).openTask(root, resources, process.execPath);
+  const lead = (await session.add("主旋律", "gm.piano")).addedTrack;
+  const backing = (await session.add("和声", "gm.piano")).addedTrack;
+  const setup = await modelServer(t, (res, request, n) => {
+    if (n <= 2) return invokeTool(res, "phrase-" + n, "music_arrange", {
+      action: "edit_midi", track_id: n === 1 ? lead : backing,
+      notes: Array.from({ length: 8 }, (_, i) => ({
+        start: i * 4, pitch: (n === 1 ? 72 : 60) + i % 4, length: 1, velocity: 75,
+      })),
+    });
+    answer(res, "两轨已写入。");
+  });
+  await session.chat("编曲，给主旋律和和声各写八小节。", setup.config, () => {});
+  const lock = await session.lockScope({ target: lead, start_bar: 4, end_bar: 8 });
+  const before = await session.summary();
+  const model = await modelServer(t, (res, request, n) => {
+    if (n === 1 || n === 3) return invokeTool(res, "review-" + n, "music_analyze",
+      { mode: "midi", start_bar: 0, end_bar: 8 });
+    answer(res, "已对照两句。");
+  });
+  const review = async () => {
+    await session.chat("检查八小节编曲中旋律与伴奏的关系。", model.config, () => {}, undefined, undefined, { readOnly: true });
+    return JSON.parse(wireText(model.requests.at(-1).request.messages.findLast(m => m.role === "tool")));
+  };
+  const locked = await review();
+  assert.equal(locked.phrase_review?.lead_relation, "repeat");
+  assert.equal(locked.phrase_decision?.action, "vary_backing");
+  assert.deepEqual(locked.phrase_decision.backing_candidates, [backing]);
+  assert.equal(locked.phrase_decision.ending_idea, undefined);
+  await session.unlockScope(lock.scope_id);
+  const free = await review();
+  assert.equal(free.phrase_decision.action, "develop_ending");
+  assert.equal(free.phrase_decision.ending_idea.length, 2);
+  assert.equal((await session.summary()).revision, before.revision);
+  const write = await modelServer(t, (res, request, n) => {
+    if (n === 1) return invokeTool(res, "answer-gap", "music_arrange", {
+      action: "edit_midi", track_id: backing, notes: [{ start: 18, pitch: 64, length: 0.5, velocity: 62 }],
+    });
+    answer(res, "已加入一个回应音。");
+  });
+  await session.chat("编曲调整，只在和声轨第 5 小节第 3 拍加一个半拍的 E4。", write.config, () => {});
+  const receipt = JSON.parse(wireText(write.requests.at(-1).request.messages.findLast(m => m.role === "tool")));
+  assert.equal(receipt.phrase_review?.answered_rests, 1, JSON.stringify(receipt));
+  assert.equal(receipt.phrase_decision?.action, "compare_and_audition");
+  assert.equal(receipt.phrase_decision.before.answered_rests, 0);
+  assert.equal((await session.summary()).revision, before.revision + 1);
+});
+
+test("an Agent worker exiting after a confirmed write leaves the task usable and preserves its receipt", {
+  skip: process.platform !== "linux",
+}, async t => {
+  let task;
+  const root = await temp(t, () => task?.close());
+  const { openTask } = await runtime();
+  task = await openTask(root, resources, process.execPath);
+  const target = (await task.add("更新目标", "gm.piano")).addedTrack;
+  const control = (await task.add("保留轨道", "gm.piano")).addedTrack;
+  const before = await task.summary();
+  const model = await modelServer(t, async (res, _, n) => {
+    if (n === 1) return invokeTool(res, "first-confirmed", "music_mix",
+      { action: "update", track_id: target, volume_db: -11 });
+    if (n === 2) {
+      const receipt = await load(root, "desktop-chat-pending.json");
+      assert.equal(receipt.ptcRecovery.receipts.at(-1).track_id, target);
+      const childPids = (await readFile(`/proc/${process.pid}/task/${process.pid}/children`, "utf8"))
+        .trim().split(/\s+/).filter(Boolean);
+      const children = await Promise.all(childPids.map(async pid => {
+        const { readlink } = require("node:fs/promises");
+        const [cwd, args] = await Promise.all([
+          readlink(`/proc/${pid}/cwd`), readFile(`/proc/${pid}/cmdline`, "utf8"),
+        ]).catch(() => []);
+        return cwd === path.join(root, "pi-home") && args?.includes("/pi-worker.mjs") ? Number(pid) : undefined;
+      }));
+      const workers = children.filter(Boolean);
+      assert.equal(workers.length, 1);
+      process.kill(workers[0], "SIGTERM");
+      return;
+    }
+    answer(res, "任务仍可使用。");
+  });
+  await assert.rejects(task.chat("设置目标轨的混音。", model.config, () => {}), { code: "chat_worker_exited" });
+  const after = await task.summary();
+  assert.equal(after.revision, before.revision + 1);
+  assert.equal(after.tracks.find(track => track.track_id === target).mix.volume_db, -11);
+  assert.deepEqual(after.tracks.find(track => track.track_id === control), before.tracks.find(track => track.track_id === control));
+  const committed = await load(root);
+  assert.ok(committed.ptcRecovery.receipts.some(receipt => receipt.track_id === target && receipt.revision === after.revision));
+  await task.close();
+  task = await openTask(root, resources, process.execPath);
+  assert.deepEqual((await task.summary()).tracks, after.tracks);
+  assert.equal(await task.chat("现在还能对话吗？", model.config, () => {}), "任务仍可使用。");
+});
+
+test("repeat save is a no-op until a new write changes the project revision", async t => {
+  let task;
+  const root = await temp(t, () => task?.close());
+  task = await (await runtime()).openTask(root, resources, process.execPath);
+  const track_id = (await task.add("保存后的修改", "gm.piano")).addedTrack;
+  const before = await task.summary();
+  const model = await modelServer(t, (res, _, n) => {
+    if (n === 1) return invokeTool(res, "program-save", "music_program", {
+      code: "return call('music_project', { action:'save' });",
+    });
+    if (n === 2) return invokeTool(res, "edit-after-save", "music_mix", { action: "update", track_id, volume_db: -11 });
+    if (n === 3 || n === 4) return invokeTool(res, "save-" + n, "music_project", { action: "save" });
+    answer(res, "已保存新修订。");
+  });
+  assert.equal(await task.chat("分步保存工程。", model.config, () => {}), "已保存新修订。");
+  const after = await task.summary();
+  assert.equal(after.revision, before.revision + 3);
+  const repeated = model.requests.at(-1).request.messages.find(m => m.tool_call_id === "save-4");
+  assert.match(wireText(repeated), /revision_already_saved/u);
+  const ref = (await readFile(path.join(root, "desktop-project-ref"), "utf8")).trim();
+  const manifest = await load(path.join(root, ref), "project.mproj.json");
+  assert.equal(manifest.dirty, false);
+  assert.equal(manifest.tracks[0].mix.gain_db, -11);
+});
+
+test("undo and redo are scoped to the explicitly observed history revision, not repeated writes", async () => {
+  const {writeFingerprint}=await import("../src/ptc.ts");
+  const key=(edit_action,expected_revision)=>writeFingerprint("music_arrange",{
+    action:"desktop_edit",track_id:"track",edit_steps:[],edit_action,expected_revision});
+  for(const a of ["undo","redo"]){
+    assert.equal(key(a,2),key(a,2));
+    assert.notEqual(key(a,2),key(a,4));
+  }
+  assert.equal(key("apply",2),key("apply",4));
+});
+
+test("a mix change allows the same PTC stem recheck once on the new revision", async t => {
+  let task;
+  const root = await temp(t, () => task?.close());
+  task = await (await runtime()).openTask(root, resources, process.execPath);
+  const track = (await task.add("声部", "gm.piano")).addedTrack;
+  const code = "const audit=call('music_analyze',{mode:'stem_audit',start_bar:0,end_bar:1}); return audit.revision";
+  const model = await modelServer(t, (res, _, n) => {
+    if (n === 1) return invokeTool(res, "setup", "music_arrange", {
+      action:"edit_midi", track_id:track, notes:[{start:0,length:1,velocity:80,pitch:67}],
+    });
+    if (n === 3) return invokeTool(res, "mix", "music_mix", {action:"update",track_id:track,volume_db:-9});
+    if ([2,4,5].includes(n)) return invokeTool(res, "render-"+n, "music_program", {code});
+    answer(res,"已复查");
+  });
+  await task.chat("写入测试片段，测量分轨并调整音量后复查。",model.config,()=>{});
+  const result = n => JSON.parse(wireText(model.requests[n].request.messages.at(-1)));
+  assert.equal(result(2).status, "succeeded");
+  assert.equal(result(4).status, "succeeded");
+  assert.equal(result(4).steps[0].revision, result(2).steps[0].revision + 1);
+  assert.match(result(5).error_code, /ptc_write_already_dispatched/);
+});
+
+test("explicit analysis matches the requested mode, including stem render receipts", async () => {
+  const { missingReceipt } = await import("../src/chat-verification.ts");
+  const check = mode => missingReceipt("请用 music_analyze(mode=stem_audit,start_bar=16,end_bar=24) 复核",
+    "已检查", {revision:1}, [{name:"music_analyze", arguments:{mode}}]);
+  assert.equal(check("stem_audit"), undefined);
+  assert.match(check("midi"), /music_analyze\.stem_audit/);
+});
+
+test("fresh origin selection shields proposal prose for one request and retains actual history", async t => {
+  let session;
+  const root = await temp(t, () => session?.close());
+  const { openTask } = await runtime();
+  session = await openTask(root, resources, process.execPath);
+  const idea = { name:"private-title", idea:"private-explanation", color:"private-color",
+    theme:[[0,1],[4,1]], continuation:[[1,2],[5,1]], companion:[[-7,1],[-3,2]],
+    arc:[[2,10,21],[1,21]] };
+  const model = await modelServer(t, (res, request, n) => {
+    if (n === 1) return invokeTool(res,"ideas","music_analyze",{mode:"origins",
+      origins:[idea,{...idea,name:"alternative",theme:[[3,1],[0,1]]}]});
+    if (n === 2) return invokeTool(res,"inspect","music_inspect",{view:"summary"});
+    answer(res,"完成");
+  });
+  await session.chat("创作一首器乐曲",model.config,()=>{});
+  const wire = model.requests.map(r=>JSON.stringify(r.request.messages));
+  assert.equal(wire.length,3);
+  assert.match(wire[1],/origin_[a-f0-9]{16}/);
+  assert.match(wire[1],/独立评选/);
+  assert.match(wire[1],/创作一首器乐曲/);
+  assert.doesNotMatch(wire[1],/private-|alternative/);
+  assert.match(wire[2],/private-title/);
+  assert.match(JSON.stringify((await load(root)).messages),/private-explanation/);
+});
+
+test("selection view keeps failures, mixed actions and steering in the normal request", async()=>{
+  const {selectionView}=await import("../build/runtime/pi-worker.mjs");
+  const request={type:"toolCall",id:"a",name:"music_analyze",arguments:{mode:"origins"}};
+  const author={role:"assistant",content:[request]};
+  const receipt={role:"toolResult",toolName:"music_analyze",toolCallId:"a",content:[{
+    type:"text",text:JSON.stringify({status:"succeeded",origin_review:{independent:[{},{}]}})
+  }]};
+  const user={role:"user",content:"compose"};
+  assert.equal(selectionView([user,author,receipt])?.length,2);
+  assert.equal(selectionView([user,author,{...receipt,isError:true}]),undefined);
+  assert.equal(selectionView([user,author,{...receipt,toolCallId:"b"}]),undefined);
+  assert.equal(selectionView([user,{...author,content:[request,{...request,name:"music_mix"}]},receipt]),undefined);
+  assert.equal(selectionView([user,author,receipt,{...user,correction:1}]),undefined);
+  assert.equal(selectionView([{...user,correction:1},author,receipt]),undefined);
+});
+
+test("a corrected origins request keeps validation evidence but not rejected proposals", async()=>{
+  const {selectionView}=await import("../build/runtime/pi-worker.mjs");
+  const user={role:"user",content:"compose"};
+  const turn=(id,body)=>[
+    {role:"assistant",content:[{type:"toolCall",id,name:"music_analyze",arguments:{mode:"origins",origins:["rejected prose"]}}]},
+    {role:"toolResult",toolName:"music_analyze",toolCallId:id,isError:body.status==="failed",
+      content:[{type:"text",text:JSON.stringify({revision:2,...body})}]}
+  ];
+  const error={status:"failed",error_code:"invalid_tool_arguments",error_category:"invalid_input"};
+  const success={status:"succeeded",origin_review:{independent:[{},{}]}};
+  const ok=turn("ok",success);
+  const retry=turn("retry",error);
+  const projected=selectionView([user,...retry,...ok]);
+  assert.equal(projected?.length,2);
+  assert.match(JSON.stringify(projected),/invalid_tool_arguments/);
+  assert.doesNotMatch(JSON.stringify(projected),/rejected prose/);
+  assert.equal(selectionView([user,...ok,...ok]),undefined);
+  assert.equal(selectionView([user,...turn("bad",{...error,revision:1}),...ok]),undefined);
+  assert.equal(selectionView([user,...turn("bad",{...error,error_category:"precondition"}),...ok]),undefined);
+  assert.equal(selectionView([user,...retry,user,...ok]),undefined);
+});
+
+test("develop all anonymous sources then select without exposing authors or draft palettes",async t=>{
+  let session;
+  const root=await temp(t,()=>session?.close());
+  const {openTask}=await runtime();
+  session=await openTask(root,resources,process.execPath);
+  const seed={name:"hidden-title",theme:[[0,2],[2,1]],continuation:[[4,1],[2,2]],companion:[[-3,2],[0,1]]};
+  const model=await modelServer(t,(res,request,n)=>{
+    if(n===1) return invokeTool(res,"seed","music_analyze",{mode:"origins",origins:[seed,{...seed,name:"another",theme:[[0,1],[4,2]]}]});
+    if(n===2) {
+      // A contrast also points to each card. Only develop each source once.
+      const refs=[...new Set(JSON.stringify(request.messages).match(/origin_[0-9a-f]{16}/g))];
+      return invokeTool(res,"grow","music_analyze",{mode:"develop",developments:refs.reverse().map(origin_ref=>({
+        origin_ref,arrival:[[2,1],[0,2]],arc:[[1,1],[2,1,2]],palette:["hidden-color"]}))});
+    }
+    if(n===3) return invokeTool(res,"next","music_inspect",{view:"summary"});
+    answer(res,"完成");
+  });
+  await session.chat("从空白开始创作",model.config,()=>{});
+  const wire=model.requests.map(r=>JSON.stringify(r.request.messages));
+  assert.equal(wire.length,4);
+  assert.match(wire[1],/mode=develop/);
+  assert.match(wire[2],/arrival_links/);
+  assert.match(wire[2],/choice_intervals/);
+  assert.match(wire[2],/palette_overlap/);
+  assert.doesNotMatch(wire[2],/hidden-color|hidden-title|source_ref/);
+  assert.match(wire[3],/hidden-color/);
+  assert.match(wire[3],/hidden-title/);
+});
+
+test("a partial development or changed revision keeps the unabridged history",async()=>{
+  const {selectionView}=await import("../build/runtime/pi-worker.mjs");
+  const turn=(mode,independent,revision=2)=>[
+    {role:"assistant",content:[{type:"toolCall",id:mode,name:"music_analyze",arguments:{mode}}]},
+    {role:"toolResult",toolName:"music_analyze",toolCallId:mode,content:[{type:"text",text:JSON.stringify({
+      revision,status:"succeeded",origin_review:{independent}})}]}
+  ];
+  const user={role:"user",content:"compose"};
+  const initial=[user,...turn("origins",["a","b","c"].map(origin_ref=>({origin_ref})))];
+  const cards=["b","c","a"].map(source_ref=>({source_ref,origin_ref:"new_"+source_ref}));
+  assert.ok(selectionView([...initial,...turn("develop",cards)]));
+  assert.equal(selectionView([...initial,...turn("develop",cards.slice(0,2))]),undefined);
+  assert.equal(selectionView([...initial,...turn("develop",cards,3)]),undefined);
+});
+
+test("formation keeps the numeric chain, hides earlier references and restores durable history",async t=>{
+  let session;
+  const root=await temp(t,()=>session?.close());
+  const {openTask}=await runtime();
+  session=await openTask(root,resources,process.execPath);
+  const line=[[0,1],[1,2]];
+  const alt=[[null,1],[0,1],[-1,1]];
+  const model=await modelServer(t,(res,request,n)=>{
+    const refs=pattern=>[...new Set(JSON.stringify(request.messages).match(pattern))];
+    if(n===1) return invokeTool(res,"draft","music_analyze",{mode:"gestures",gestures:[
+      {theme:line.flat(),companion:alt.flat()},{theme:alt.flat(),companion:line.flat()}]});
+    if(n===2) return invokeTool(res,"propose","music_analyze",{mode:"origins",
+      origins:refs(/gesture_[0-9a-f]{16}/g).map((gesture_ref,i)=>({gesture_ref,
+        name:"concealed-"+i,theme:i?alt:line,companion:i?line:alt,continuation:line}))});
+    if(n===3) return invokeTool(res,"grow","music_analyze",{mode:"develop",
+      developments:refs(/origin_[0-9a-f]{16}/g).map(origin_ref=>({origin_ref,arc:[[1,1],[2,2]],arrival:alt,palette:["concealed-palette"]}))});
+    if(n===4) return invokeTool(res,"inspect","music_inspect",{view:"summary"});
+    answer(res,"完成");
+  });
+  await session.chat("从空白开始创作",model.config,()=>{});
+  const wire=model.requests.map(r=>JSON.stringify(r.request.messages));
+  assert.equal(wire.length,5);
+  assert.match(wire[1],/gesture_[0-9a-f]{16}/);
+  for(const value of wire.slice(2,4)){
+    assert.match(value,/gesture_check/);
+    assert.match(value,/same_onset_order/);
+    assert.doesNotMatch(value,/gesture_[0-9a-f]{16}|concealed-/);
+  }
+  assert.match(wire[3],/arrival_links/);
+  assert.match(wire[4],/concealed-palette/);
+  assert.match(wire[4],/gesture_[0-9a-f]{16}/);
+});
+
+test("only a same-phase validation retry may precede anonymous movement comparison",async()=>{
+  const {selectionView}=await import("../build/runtime/pi-worker.mjs");
+  const user={role:"user",content:"compose"};
+  const step=(mode,id,origin_review,revision=2)=>[
+    {role:"assistant",content:[{type:"toolCall",name:"music_analyze",id,arguments:{mode}}]},
+    {role:"toolResult",toolName:"music_analyze",toolCallId:id,isError:!origin_review,
+      content:[{type:"text",text:JSON.stringify(origin_review?{revision,status:"succeeded",origin_review}:
+        {revision,status:"failed",error_category:"invalid_input",error_code:"gesture_direction_required"})}]}
+  ];
+  const retry=step("gestures","bad");
+  const draft=step("gestures","draft",{gestures:[{gesture_ref:"g1"},{gesture_ref:"g2"}]});
+  const pitched=step("origins","pitched",{independent:[{gesture_ref:"g2",origin_ref:"b"},{gesture_ref:"g1",origin_ref:"a"}]});
+  const isolated=selectionView([user,...retry,...draft,...pitched]);
+  assert.match(JSON.stringify(isolated),/gesture_direction_required/);
+  assert.equal(selectionView([user,...retry,...pitched]),undefined);
+  assert.equal(selectionView([user,...draft,...step("origins","miss",{independent:[{gesture_ref:"g2"},{gesture_ref:"g2"}]})]),undefined);
+  assert.equal(selectionView([user,...draft,...step("origins","stale",{independent:[{gesture_ref:"g2"},{gesture_ref:"g1"}]},3)]),undefined);
+  assert.equal(selectionView([user,...draft,{...user,correction:1},...pitched]),undefined);
 });

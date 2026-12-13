@@ -77,7 +77,7 @@ export function decideMusicBriefClarification(input: Partial<Omit<MusicBrief, "s
   const defaults: string[] = [];
   if (!input.style) defaults.push("style=未指定，采用中性流派占位并在骨架审批时确认");
   if (!input.mood) defaults.push("mood=未指定，采用平衡动态弧线");
-  if (!input.tempo) defaults.push("tempo=120 BPM, 4/4");
+  if (!input.tempo) defaults.push("tempo=技术占位，自主新作按构思另选速度和拍号");
   if (questions.length > 0) return { status: "WAITING_USER", questions: Object.freeze(questions), defaults: Object.freeze(defaults) };
   const protections = Object.fromEntries(PROTECTION_SCOPES.map((scope) => [scope, input.protection_preferences?.[scope] ?? "preserve"])) as Record<ProtectionScope, string>;
   const brief = parseMusicBrief({ schema_version: 1, brief_id: input.brief_id ?? `brief:${input.task_id ?? "unassigned"}`, task_id: input.task_id ?? "task:unassigned", intent_type: intent, target_duration_bars: input.target_duration_bars, target_duration_seconds: input.target_duration_seconds, style: input.style ?? "neutral", mood: input.mood ?? "balanced", tempo: input.tempo ?? { bpm: 120, numerator: 4, denominator: 4 }, instrumentation: input.instrumentation ?? ["harmony", "bass", "rhythm"], hard_constraints: input.hard_constraints ?? [], protection_preferences: protections, audited_defaults: defaults });

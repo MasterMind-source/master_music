@@ -49,3 +49,7 @@
 - Lite 声明 `midi_export.range` 后，`music_audition_render(action=export_midi)` 可按半开范围导出 SMF 1。交接包用工程小节作为范围，MIDI 以选区起点为零拍，分轨以同一起点为零帧。暂无选区能力的引擎返回 `midi_range_export_unavailable`，无范围的整曲导出继续可用。
 - MIDI 在零拍写入起点生效的速度、拍号和已有 CC 状态，保留区间内的事件。跨界音符裁至边界。已按下的踏板在区间末尾释放。速度线性变化仍按 SMF 的离散速度事件近似。
 - 交接包在同一工程修订上读取分轨和 MIDI，另存 `交接清单.json`。清单包含源工程范围和轨名映射，文件名使用序号避免同名覆盖。导出过程保持工程修订和历史不变。
+
+Lite 声明 `desktop_edit.undoable_midi_range` 后，`music_revise(action=range_replace)` 通过同一轨道撤回历史提交。散装 MIDI 保留原有音符、CC 编辑语义。片段轨支持仅替换非空音符候选，保留 CC、片段不可见内容与跨边界音符。撤回仍需按整个目标轨核对锁和历史冲突。
+
+2026-12-13 增量。clip_notes 传 note_id 时必须明确 action，更新需提供完整的 pitch、start、length、velocity。缺少动作返回 ambiguous_note_action，不得将 ID 更新误作追加。撤回和重做携带明确 expected_revision 时按历史头去重，同一修订重复请求仍受保护。

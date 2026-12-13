@@ -40,25 +40,15 @@ export interface ArrangementStrategy {
 export const GENERIC_ARRANGER: ActiveArranger = { arranger_id: "generic", mode: "generic", delegated_stages: [] };
 export const GENERIC_SEAM_ARRANGER_ID = "generic_seam";
 
-const SLOW_STRINGS_GUIDANCE = "Unless the user explicitly requests an orchestral, cinematic, or strings-forward texture, keep slow strings and pads soft and sparse, primarily for Chorus or other climax lift. Keep them light or tacet in quiet Intro, Verse, and Outro sections to avoid muddying the mix.";
-
-const motifVariations: ReadonlyMap<string, string> = new Map([
-  ["verse", "State the motif sparsely in a lower register."],
-  ["pre_chorus", "Build tension by shortening and lifting fragments of the motif."],
-  ["chorus", "Expand the motif in a higher register and repeat its rhythmic hook for payoff."],
-  ["hook", "Expand the motif in a higher register and repeat its rhythmic hook for payoff."],
-  ["bridge", "Use a contrasting contour and leave extra breathing space."],
-  ["outro", "Call back to the motif and taper down in register and density."],
-]);
+const ENSEMBLE_GUIDANCE = "Choose entrances, releases and register by the function of each voice and its articulation. Keep intentional backing lines present. Honor the requested instruments.";
 
 function motifGuidance(section: SectionAnchor, motifs: readonly MotifAnchor[]): string {
   if (!motifs.length) {
-    return "First establish a concise 2–4 bar core motif (pitch contour and rhythm hook) at the start of the Lead. The opening phrase will be recorded as the motif anchor when you write the Lead.";
+    return "Let the material determine the phrase length and entry of the core motif (pitch contour and rhythm hook). The opening phrase will be recorded as the motif anchor when you write the Lead.";
   }
   const relation = section.relation_to;
   const anchor = motifs.find((motif) => motif.section_id === relation?.source_section_id) ?? motifs[0]!;
-  const variation = motifVariations.get(section.role?.toLowerCase() ?? "") ??
-    "Vary the contour or rhythm to fit this section's energy.";
+  const variation = "Use the source gesture and the section's function to decide what stays recognizable and what changes.";
   return `Develop motif ${anchor.motif_id} from ${anchor.section_id}. ${variation}${
     relation ? ` Relate this phrase to ${relation.source_section_id}${relation.variation_hint ? ` (${relation.variation_hint})` : ""}.` : ""
   }`;
@@ -87,7 +77,7 @@ export class GenericArrangementStrategy implements ArrangementStrategy {
         const sectionId = section.id ?? section.name;
         const spec = snap.arrangement_spec;
         const budget = spec?.section_budgets.find((item) => item.section_id === sectionId);
-        let guidance = step.guidance + " " + SLOW_STRINGS_GUIDANCE;
+        let guidance = step.guidance + " " + ENSEMBLE_GUIDANCE;
         if (budget) {
           guidance += ` Use only the section's effective active roles (${budget.effective_active_roles.join(", ") || "none"}) and keep at most ${budget.max_active_layers} active layers, including Lead if present.`;
         }
@@ -105,8 +95,8 @@ export class GenericArrangementStrategy implements ArrangementStrategy {
         return { ...step, guidance };
       }
       if (sectionNeedsLead(section) && !section.lead_done) {
-        let guidance = `Compose Lead independently on the Lead track with MIDI notes guided by the melody directive. ${motifGuidance(section, snap.motifs)}`;
-        guidance += " Leave a clear 1–2 beat breathing rest or longer in each 4-bar phrase. Let piano or guitar briefly take the foreground at intro, bridge, and interlude openings before Lead enters. Feature strings in these openings when the user explicitly requests an orchestral, cinematic, or strings-forward texture.";
+        let guidance = `Compose Lead independently on the Lead track against the actual bass and harmony. Follow the melody directive. Shape the entry, register and cadence around the actual handoff and harmonic rhythm. Check repeated_pattern even if the pitches changed. Honor deliberate repetition. Review phrase_decision with the backing before expanding. ${motifGuidance(section, snap.motifs)}`;
+        guidance += " Choose breathing space from the actual phrase and meter. Let a supporting voice take the foreground where the section calls for a handoff. Honor explicit instrumentation.";
         const grid = snap.arrangement_spec?.groove_grid;
         if (grid) {
           guidance += ` Align Lead phrasing with primary accents at steps ${grid.primary_accents.join(", ")} (zero-based, ${grid.steps_per_bar} steps per bar).`;
@@ -195,7 +185,7 @@ class SpecializedArrangementStrategy extends GenericArrangementStrategy {
         ...(section.id ? { section_id: section.id } : { start_bar: section.start_bar, end_bar: section.end_bar }),
         expected_revision: snap.revision,
       },
-      guidance: "Delegate the glue layer against the completed accompaniment and Lead. Use a unique operation_id. " + SLOW_STRINGS_GUIDANCE,
+      guidance: "Delegate the glue layer against the completed accompaniment and Lead. Use a unique operation_id. " + ENSEMBLE_GUIDANCE,
     };
   }
 }
@@ -330,7 +320,7 @@ export class FullSongOrchestrator {
       guidance: [
         gate.blocking_flags.length ? `Resolve Anchor blocking flags: ${gate.blocking_flags.join(", ")}.` : "Verify the whole Anchor section.",
         ...(staleMidi ? ['Refresh the Anchor MIDI evidence with music_analyze(mode="midi").'] : []),
-        'Run music_analyze(mode="stem_audit") before advancing.',
+        'Run music_analyze(mode="stem_audit") before advancing. Check ensemble_balance for the summed backing against Lead, then compare individual parts in shared windows. Check headroom and audition any authorized change before further adjustments.',
       ].join(" "),
     };
   }

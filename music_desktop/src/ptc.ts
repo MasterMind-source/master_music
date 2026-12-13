@@ -115,6 +115,11 @@ function hashOperation(name: string, operation: Record<string, unknown>) {
 
 // A reopened task can have a new session, revision and request ID for the same mix change.
 export function writeFingerprint(name: string, args: Record<string, unknown>) {
+  // History commands with an explicit fence address a specific head, not the whole track.
+  // Unfenced retries remain deduplicated, including after an uncertain result.
+  if (name === "music_arrange" && args.action === "desktop_edit" &&
+      (args.edit_action === "undo" || args.edit_action === "redo") && Number.isSafeInteger(args.expected_revision))
+    return hashOperation(name, args);
   const { expected_revision: _, ...operation } = args;
   if (mixUpdate(name, args)) {
     delete operation.session_id;

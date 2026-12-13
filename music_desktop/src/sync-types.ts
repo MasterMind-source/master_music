@@ -41,7 +41,18 @@ export type ChatToolEvent = {
   location?: TimelineLocation;
   turnId?: string;
 };
-export type TurnActivity = { startedAt: number; durationMs?: number; stage: string; tools: ChatToolEvent[]; corrections: string[] };
+export type CompositionDelivery = {
+  saved: boolean;
+  formAudit: "complete" | "failed" | "pending";
+};
+export type TurnActivity = {
+  startedAt: number;
+  durationMs?: number;
+  stage: string;
+  tools: ChatToolEvent[];
+  corrections: string[];
+  delivery?: CompositionDelivery;
+};
 export type SyncState = {
   activeActivity?: TurnActivity;
   activeTurnId?: string;

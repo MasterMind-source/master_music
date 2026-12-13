@@ -32,7 +32,8 @@ test("A10 compactToolPayload slims 28-preset catalog and batch payloads while ke
   assert.ok(afterBytes < beforeBytes * 0.45, `expected >55% shrink, got ${afterBytes}/${beforeBytes}`);
   const serialized = JSON.stringify(compactedCatalog);
   assert.match(serialized, /sf2\.fluidr3_gm/u);
-  assert.match(serialized, /gm\.drums_standard:ch9/u);
+  assert.deepEqual((compactedCatalog.sound_catalog as any[])[0].presets.at(-1),
+    { preset_id: "gm.drums_standard", midi_channel: 9, category: "drums" });
 
   const rawBatch = {
     status: "succeeded",

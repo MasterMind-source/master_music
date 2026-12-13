@@ -1,0 +1,160 @@
+import type { EngineAdapter } from './engine-adapter.js';
+import { IntegrationError, type Note } from './contracts.js';
+
+type Binding = { sound_id: string; preset_id: string; midi_channel?: number };
+type Probe = Pick<Note, 'pitch' | 'velocity' | 'channel'>;
+type Candidate = Probe & Partial<Pick<Note, 'start' | 'length'>> & { note_id?: string | number };
+type Zone = [number, number, number, number];
+type Range = [number, number];
+type Measurement = Probe & { peak: number; status: 'measured_silent' | 'measured_audible' };
+type Mapping = {
+  resource_version: string;
+  mapping_type: 'pitched' | 'discrete';
+  evidence: string;
+  ranges?: Zone[] | null;
+  measurements?: Measurement[];
+};
+type Layer = { velocity: Range; pitches: Range[] };
+type Indexed = Omit<Mapping, 'measurements' | 'ranges'> & {
+  layers?: Layer[];
+  measurements: Map<string, Measurement>;
+};
+
+const MAX_PROBES = 16;
+const MAX_ENTRIES = 64;
+const MAX_MEASUREMENTS = 256;
+const probeKey = (note: Probe) => JSON.stringify([note.pitch, note.velocity, note.channel ?? null]);
+const playable = (note: Probe) => Number.isInteger(note.pitch) && note.pitch >= 0 && note.pitch < 128 &&
+  Number.isInteger(note.velocity) && note.velocity > 0 && note.velocity < 128;
+
+function layers(zones: Zone[]): Layer[] {
+  const edges = [...new Set([1, 128, ...zones.flatMap(([, , low, high]) => [low, high + 1])])]
+    .sort((a, b) => a - b);
+  const result: Layer[] = [];
+  for (let index = 0; index < edges.length - 1; index++) {
+    const low = edges[index]!, high = edges[index + 1]! - 1;
+    const keys = zones.filter(z => low >= z[2] && low <= z[3]).map(([from, to]): Range => [from, to])
+      .sort((a, b) => a[0] - b[0]);
+    const pitches: Range[] = [];
+    for (const region of keys) {
+      const tail = pitches.at(-1);
+      if (tail && region[0] <= tail[1] + 1) tail[1] = Math.max(tail[1], region[1]);
+      else pitches.push(region);
+    }
+    const prior = result.at(-1);
+    if (prior && JSON.stringify(prior.pitches) === JSON.stringify(pitches)) prior.velocity[1] = high;
+    else result.push({ velocity: [low, high], pitches });
+  }
+  return result;
+}
+
+function noteStatus(index: Indexed | undefined, note: Probe, binding: Binding | undefined) {
+  const measured = index?.measurements.get(probeKey(note));
+  if (measured) return measured.status;
+  if (!index?.layers || index.evidence === 'sf2_sample_zones' &&
+      binding?.midi_channel !== 9 && note.channel === 9) return 'unknown';
+  const layer = index.layers.find(({ velocity: [lo, hi] }) => lo <= note.velocity && note.velocity <= hi);
+  return layer?.pitches.some(([lo, hi]) => lo <= note.pitch && note.pitch <= hi) ? 'mapped' : 'unmapped';
+}
+
+export class SoundCapabilityIndex {
+  private readonly cache = new Map<string, Indexed>();
+  constructor(private readonly engine: EngineAdapter) {}
+
+  private async load(binding: Binding, probes: Probe[]) {
+    if (!this.engine.supportsSoundMapping()) return undefined;
+    const key = JSON.stringify([binding.sound_id, binding.preset_id, binding.midi_channel]);
+    const prior = this.cache.get(key);
+    // The renderer authoritatively resolves the current asset version even on a cache hit.
+    try {
+      const result: Mapping = await this.engine.call('sound_mapping', {
+        sound_id: binding.sound_id, preset_id: binding.preset_id,
+        known_version: prior?.resource_version,
+        ...(probes.length ? { probes } : {}),
+      });
+      if (!result.resource_version) return undefined;
+      const entry = prior && result.resource_version === prior.resource_version ? prior : {
+        resource_version: result.resource_version,
+        mapping_type: result.mapping_type,
+        evidence: result.evidence,
+        layers: Array.isArray(result.ranges) ? layers(result.ranges) : undefined,
+        measurements: new Map<string, Measurement>(),
+      };
+      for (const measured of result.measurements ?? []) {
+        entry.measurements.set(probeKey(measured), measured);
+        if (entry.measurements.size > MAX_MEASUREMENTS) entry.measurements.delete(entry.measurements.keys().next().value!);
+      }
+      this.cache.delete(key);
+      this.cache.set(key, entry);
+      if (this.cache.size > MAX_ENTRIES) this.cache.delete(this.cache.keys().next().value!);
+      return entry;
+    } catch (error) {
+      if (!(error instanceof IntegrationError) || !['unknown_operation', 'sound_missing', 'sf2_missing',
+        'sound_unsupported', 'sound_id_missing', 'preset_id_invalid', 'preset_load_failed',
+        'sound_source_changed', 'resource_budget_exceeded', 'sfz_dependency_missing',
+      ].includes(error.code)) throw error;
+      this.cache.delete(key);
+      return undefined;
+    }
+  }
+
+  async mappedPercussion(binding: Binding, notes: Note[]) {
+    const index = await this.load(binding, []);
+    if (index?.mapping_type !== 'discrete' || !index.layers) return notes;
+    const supported = notes.filter(note => {
+      const status = noteStatus(index, note, binding);
+      return status !== 'unmapped' && status !== 'measured_silent';
+    });
+    // Leave an entirely incompatible recipe to normal validation so it cannot clear a track.
+    return supported.length ? supported : notes;
+  }
+
+  async inspect(binding: Binding | undefined, candidates: Candidate[] = [], probes: Probe[] = [], verify = false) {
+    let index = binding ? await this.load(binding, []) : undefined;
+    const notes = candidates.filter(playable);
+    const requested = [...probes, ...(verify && index?.layers ?
+      notes.filter(note => noteStatus(index, note, binding) === 'unmapped') : [])].map(note => ({
+      pitch: note.pitch, velocity: note.velocity, channel: note.channel,
+    }));
+    const unique = new Map(requested.map(probe => [probeKey(probe), probe]));
+    const toMeasure = [...unique].filter(([key]) => !index?.measurements.has(key)).map(([, probe]) => probe);
+    if (index && binding && toMeasure.length) index = await this.load(binding, toMeasure.slice(0, MAX_PROBES));
+    const counts = { unmapped: 0, measured_silent: 0, measured_audible: 0, mapped: 0, unknown: 0 };
+    const examples = [];
+    for (const note of notes) {
+      const status = noteStatus(index, note, binding);
+      counts[status]++;
+      if ((status === 'unmapped' || status === 'measured_silent') && examples.length < 12) {
+        examples.push({ start_beat: note.start, length: note.length, note_id: note.note_id,
+          pitch: note.pitch, velocity: note.velocity, channel: note.channel, status });
+      }
+    }
+    const visibleLayers = index?.layers?.slice(0, 12).map(({ velocity, pitches }) => ({
+      velocity,
+      ...(index.mapping_type === 'discrete'
+        ? { keys: pitches.flatMap(([lo, hi]) => Array.from({ length: hi - lo + 1 }, (_, i) => lo + i)) }
+        : { pitch_ranges: pitches }),
+    }));
+    return {
+      sound_id: binding?.sound_id, preset_id: binding?.preset_id,
+      mapping_type: index?.mapping_type ?? 'unknown',
+      mapping_status: index?.layers ? 'indexed' : 'unknown',
+      evidence: index?.evidence,
+      velocity_layers: visibleLayers,
+      omitted_layers: index?.layers ? Math.max(0, index.layers.length - 12) : undefined,
+      measurements: [...unique.keys()].slice(0, MAX_PROBES).flatMap(key => index?.measurements.get(key) ?? []),
+      note_counts: counts,
+      anomaly_count: counts.unmapped + counts.measured_silent,
+      examples,
+    };
+  }
+}
+
+// Preserve the raw catalog for existing clients. The model only needs a bounded lookup table.
+export function presetIndex(presets: {label?: string; name?: string; preset_id?: string; id?: string; midi_channel?: number}[]) {
+  if (presets.length <= 32) return undefined;
+  const rows = presets.slice(0,256).map(p => [String(p.label ?? p.name ?? '').slice(0,80),p.preset_id ?? p.id,p.midi_channel]);
+  return {index_columns:['label','preset_id','midi_channel'],
+    preset_index: rows.sort(([a],[b]) => String(a).localeCompare(String(b),'en')),
+    ...(presets.length > rows.length ? {omitted:presets.length-rows.length, more_presets:'Use music_sound(search) for remaining presets.'} : {})};
+}

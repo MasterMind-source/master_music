@@ -178,7 +178,7 @@ pub(super) fn environment_roots() -> Res<Vec<PathBuf>> {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
 pub(super) struct Dependency {
     path: PathBuf,
     identity: FileIdentity,

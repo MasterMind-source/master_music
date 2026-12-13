@@ -2,6 +2,8 @@ import { batchAudioOperation, projectIndependentOperation } from "../../integrat
 import { isDelegatableArrangerStage, type ActiveArranger, MusicInvariantsMemory } from "../../music-domain/src/music-memory.ts";
 import { activeArrangerOf, GENERIC_ARRANGER, GENERIC_SEAM_ARRANGER_ID, resolveArrangementStrategy } from "../../music-domain/src/full-song-orchestrator.ts";
 import type { CapabilityRequest, CapabilityResponse } from "../../integration-port/src/index.ts";
+import { backingBalance, createPhraseLoop } from "../../music-domain/src/phrase-loop.ts";
+import { phraseWindow } from "./phrase-readback.ts";
 import { normalizeBatchSteps } from "./context-optimizer.ts";
 import { arrangerRange, checkLockedScopeViolation } from "./lock-guard.ts";
 import { needsRecovery, syncMusicMemoryFromResult } from "./memory-sync.ts";
@@ -26,6 +28,8 @@ export function createMusicToolExecutor(
   onRecoveryChanged?: (required: boolean, result: CapabilityResponse) => void,
   options: { onCacheHit?: (key: string, tool: string) => void; onCacheMiss?: (tool: string) => void } = {},
 ) {
+  const review = createPhraseLoop(memory);
+  const phraseReads = new Map<string, unknown>();
   let tail = Promise.resolve();
   let pendingWrites = 0;
   const seen = new Map<string, number | undefined>();
@@ -243,6 +247,38 @@ export function createMusicToolExecutor(
             }));
             const current = memory.snapshot();
             if (current.active_arranger === before.active_arranger) memory.setActiveArranger(active ?? GENERIC_ARRANGER, explicit);
+          }
+          const written = !readOnly && validRevision && revision! > (before.revision ?? -1) && !body.no_op_reason;
+          const scopedAnalysis = tool === "music_analyze" && (params.track_id !== undefined || params.mode === "stem_audit");
+          const window = written || scopedAnalysis || tool === "music_batch" && readOnly ? phraseWindow(memory.snapshot(), tool, params) : undefined;
+          const balance = tool === "music_analyze" && params.mode === "stem_audit" ? backingBalance(memory, body) : undefined;
+          if (window || body.phrase_review || body.balance_option) {
+            // Never turn a failed optional observation into a retry of an already committed write.
+            let evidence = body.phrase_review;
+            if (window) {
+              const snapshot = memory.snapshot();
+              const roles = params.phrase_roles && typeof params.phrase_roles === "object" ? { phrase_roles:params.phrase_roles } : {};
+              const key = JSON.stringify([snapshot.session_id, snapshot.revision, window, roles]);
+              evidence = phraseReads.get(key);
+              for (let attempt = 0; !evidence && attempt < 2; attempt++) {
+                const read = await Promise.resolve().then(() => invoke({
+                  operation: "analyze", operation_id: operationId + ":phrase-review",
+                  input: { mode: "midi", session_id: snapshot.session_id, expected_revision: snapshot.revision, ...window, ...roles },
+                })).catch(() => undefined);
+                if (read?.status === "succeeded") {
+                  evidence = capabilityResultBody(read).phrase_review;
+                  break;
+                }
+              }
+              if (evidence) {
+                phraseReads.set(key, evidence);
+                if (phraseReads.size > 16) phraseReads.delete(phraseReads.keys().next().value!);
+              }
+            }
+            const decision = review(evidence, written && tool !== "music_analyze", params.phrase_intent);
+            result = { ...result, result: { ...body,
+              balance_option: undefined, ...(balance ? { backing_balance: balance } : {}),
+              phrase_review: decision.action === "refresh_context" ? undefined : { ...(evidence as object), options: undefined }, phrase_decision: decision } };
           }
           if (!readOnly && operationId) {
             seen.set(operationId, revision);

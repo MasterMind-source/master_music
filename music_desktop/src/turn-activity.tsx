@@ -8,6 +8,7 @@ export type Activity = {
   thinking: string;
   tools: ChatToolEvent[];
   progress?: string[];
+  delivery?: TurnActivity["delivery"];
 };
 
 export function restoreActivity(saved: TurnActivity, local?: Activity): Activity {
@@ -17,6 +18,7 @@ export function restoreActivity(saved: TurnActivity, local?: Activity): Activity
     thinking: local?.thinking ?? "",
     tools: saved.tools,
     corrections: saved.corrections,
+    delivery: saved.delivery,
   };
 }
 
@@ -59,7 +61,7 @@ export const ActivityDetails = memo(function ActivityDetails({ activity, started
   onLocate: (location: TimelineLocation) => void;
 }) {
   const live = startedAt !== undefined;
-  const { corrections, durationMs, progress, thinking, tools } = activity;
+  const { corrections, durationMs, progress, thinking, tools, delivery } = activity;
   const writes = tools.filter(tool => tool.appliedRevision !== undefined).length;
   const review = tools.filter(tool => receiptNeedsReview(tool, live)).length;
   const failed = tools.filter(tool => tool.phase === "error" && !receiptNeedsReview(tool, live) && tool.errorCode !== "plan_superseded").length;
@@ -82,6 +84,12 @@ export const ActivityDetails = memo(function ActivityDetails({ activity, started
             <span>{summary}</span>
             {!!tools.length && <span>{tools.length} 次工具调用</span>}
             {!!writes && <span>{writes} 次工程更新</span>}
+            {!live && delivery && <>
+              <span>{delivery.saved ? "工程已保存" : "待确认保存"}</span>
+              <span>{delivery.formAudit === "complete" ? "结构审计完成" :
+                delivery.formAudit === "failed" ? "结构审计失败" : "结构审计待核验"}</span>
+              <span>审美待试听</span>
+            </>}
             {!!review && <span className="receipt-warning">{review} 项待核对</span>}
             {!!failed && <span className="receipt-error">{failed} 项失败</span>}
           </summary>
