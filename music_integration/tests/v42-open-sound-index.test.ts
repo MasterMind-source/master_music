@@ -17,7 +17,7 @@ const hint: SoundPaletteHint = {
 test('strict shared schema rejects unsafe metadata and dangling references', async () => {
   const { index, sha256 } = await loadOpenSoundIndex();
   assert.match(sha256, /^[a-f0-9]{64}$/u);
-  assert.equal(index.packs.length, 12);
+  assert.equal(index.packs.length, 14);
   assert.equal(openSoundIndexSchema.safeParse(index).success, true);
   assert.equal(index.packs[0].assets[0].sha256, index.packs[1].assets[0].sha256);
   for (const corrupt of [
@@ -103,16 +103,18 @@ test('MCP preserves the ten tools and old recommendations while adding offline i
   const result = await invoke([pack]);
   assert.equal(V2_TOOL_NAMES.length, 10);
   assert.deepEqual(result.suggestions, suggestReferencePacks(hint, [pack]));
-  assert.equal(result.installable_suggestions.length, 12);
+  assert.equal(result.installable_suggestions.length, 14);
   assert.ok(result.installable_suggestions.some((p: any) => p.install_hint === '/pack install oss_rock_band_pack'));
   assert.ok(result.installable_suggestions.some((p: any) => p.install_hint === '/pack install oss_chinese_folk_pack'));
   assert.ok(result.installable_suggestions.some((p: any) => p.install_hint === '/pack install oss_ambient_dreampop_pack'));
-  assert.equal((await invoke([curated])).installable_suggestions.length, 12);
+  assert.ok(result.installable_suggestions.some((p: any) => p.install_hint === '/pack install oss_kpop_modern_electronic_pack'));
+  assert.ok(result.installable_suggestions.some((p: any) => p.install_hint === '/pack install oss_guofeng_erhu_zither_pack'));
+  assert.equal((await invoke([curated])).installable_suggestions.length, 14);
   registered = true;
-  assert.equal((await invoke([curated])).installable_suggestions.length, 12);
+  assert.equal((await invoke([curated])).installable_suggestions.length, 14);
   available = true;
   const excluded = await invoke([curated]);
-  assert.equal(excluded.installable_suggestions.length, 11);
+  assert.equal(excluded.installable_suggestions.length, 13);
   assert.ok(!excluded.installable_suggestions.some((p: any) => p.pack_id === 'oss_rock_band_pack'));
   assert.deepEqual(await readdir(root), []);
 });

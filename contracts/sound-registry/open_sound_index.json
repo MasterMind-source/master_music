@@ -1440,6 +1440,244 @@
           ]
         }
       }
+    },
+    {
+      "pack_id": "oss_kpop_modern_electronic_pack",
+      "version": "1.0.0",
+      "name": "Future Prospect Modern K-Pop & Electronic Pack",
+      "genres": [
+        "k-pop",
+        "kpop",
+        "modern pop",
+        "electronic pop",
+        "electropop",
+        "future pop"
+      ],
+      "confidence": 0.91,
+      "assets": [
+        {
+          "asset_id": "future_prospect_2027",
+          "kind": "single_file",
+          "url": "https://raw.githubusercontent.com/NeoSoundFonts/Future-Prospect-Soundbank/4ea73a22dcd77f0e0267f71218de3ebee2f821a4/Future%20Prospect%20Soundbank%202027.sf2",
+          "sha256": "1e00ba532ccd7c8147202562439a4b577984f3351f44d9f9ba86d0d2d5e965d9",
+          "size_bytes": 25337992,
+          "filename": "Future-Prospect-Soundbank-2027.sf2",
+          "license": {
+            "spdx": "CC0-1.0",
+            "name": "Creative Commons Zero v1.0 Universal",
+            "url": "https://github.com/NeoSoundFonts/Future-Prospect-Soundbank/blob/4ea73a22dcd77f0e0267f71218de3ebee2f821a4/LICENSE",
+            "attribution": "NeoSoundFonts Future-Prospect-Soundbank CC0 contributors",
+            "terms": "CC0-1.0 public domain dedication permitting unrestricted commercial and non-commercial use."
+          }
+        }
+      ],
+      "sounds": [
+        {
+          "sound_id": "oss.kpop.future.sf2",
+          "format": "sf2",
+          "asset_id": "future_prospect_2027",
+          "path": "Future-Prospect-Soundbank-2027.sf2"
+        }
+      ],
+      "roles": {
+        "drums": {
+          "sound_id": "oss.kpop.future.sf2",
+          "preset_id": "sf2.b128.p0",
+          "midi_channel": 9,
+          "timbre_tags": [
+            "electronic drums",
+            "modern pop drums",
+            "punchy kick"
+          ]
+        },
+        "bass": {
+          "sound_id": "oss.kpop.future.sf2",
+          "preset_id": "sf2.b0.p38",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "synth bass",
+            "modern electronic bass"
+          ]
+        },
+        "harmony": {
+          "sound_id": "oss.kpop.future.sf2",
+          "preset_id": "sf2.b0.p45",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "synth pluck",
+            "modern pop pluck"
+          ]
+        },
+        "strings": {
+          "sound_id": "oss.kpop.future.sf2",
+          "preset_id": "sf2.b0.p89",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "warm pad",
+            "wide synth pad"
+          ]
+        },
+        "lead": {
+          "sound_id": "oss.kpop.future.sf2",
+          "preset_id": "sf2.b0.p64",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "soft saw lead",
+            "modern synth lead"
+          ]
+        }
+      }
+    },
+    {
+      "pack_id": "oss_guofeng_erhu_zither_pack",
+      "version": "1.0.0",
+      "name": "Guofeng Erhu, Zither & Orchestral Ensemble",
+      "genres": [
+        "guofeng",
+        "chinese traditional",
+        "chinese orchestral",
+        "chinese folk",
+        "eastern fusion"
+      ],
+      "confidence": 0.9,
+      "assets": [
+        {
+          "asset_id": "neo_orch_cc0",
+          "kind": "single_file",
+          "url": "https://raw.githubusercontent.com/NeoSoundFonts/neo-orchestra-hq-realistic-sf2/7aad23dd932a09ad47db55dfc0030403db68ec4f/Neo%20Orch%20Realistic%20SF2.sf2",
+          "sha256": "4ab9c03ebdbdccde19b72531be27c02cb39df8c05b4bdc132ebaf54d16173586",
+          "size_bytes": 13886634,
+          "filename": "Neo-Orch-Realistic-SF2.sf2",
+          "license": {
+            "spdx": "CC0-1.0",
+            "name": "Creative Commons Zero v1.0 Universal",
+            "url": "https://github.com/NeoSoundFonts/neo-orchestra-hq-realistic-sf2/blob/7aad23dd932a09ad47db55dfc0030403db68ec4f/LICENSE",
+            "attribution": "NeoSoundFonts & CC0 contributors (VSCO2 CE, VCSL, FreePats, Karoryfer)",
+            "terms": "CC0-1.0 public domain dedication permitting unrestricted commercial and non-commercial use."
+          }
+        },
+        {
+          "asset_id": "pts_taisho_koto",
+          "kind": "single_file",
+          "url": "https://raw.githubusercontent.com/NeoSoundFonts/pattingthestar-instruments/24af31cfbcb2b5c91fb084ce1990efa6ebb9eb6d/Taisho%20Koto.sf2",
+          "sha256": "01d756d2de69a4b84d0e9642a8af0cbcb651b29d0e6eec5e50306d0be4e7e660",
+          "size_bytes": 5782134,
+          "filename": "Taisho-Koto.sf2",
+          "license": {
+            "spdx": "CC0-1.0",
+            "name": "Creative Commons Zero v1.0 Universal",
+            "url": "https://github.com/NeoSoundFonts/pattingthestar-instruments/blob/24af31cfbcb2b5c91fb084ce1990efa6ebb9eb6d/LICENSE",
+            "attribution": "pattingthestar & Yingchun Soul (NeoSoundFonts)",
+            "terms": "CC0-1.0 public domain dedication permitting unrestricted commercial and non-commercial use."
+          }
+        },
+        {
+          "asset_id": "pts_qudi",
+          "kind": "single_file",
+          "url": "https://raw.githubusercontent.com/NeoSoundFonts/pattingthestar-instruments/24af31cfbcb2b5c91fb084ce1990efa6ebb9eb6d/Qudi%20(Raw).sf2",
+          "sha256": "949f063b395b6babd244b33141e74662c9e2e92b36d5010aadc9de47b2ea3596",
+          "size_bytes": 5702780,
+          "filename": "Qudi-Raw.sf2",
+          "license": {
+            "spdx": "CC0-1.0",
+            "name": "Creative Commons Zero v1.0 Universal",
+            "url": "https://github.com/NeoSoundFonts/pattingthestar-instruments/blob/24af31cfbcb2b5c91fb084ce1990efa6ebb9eb6d/LICENSE",
+            "attribution": "pattingthestar & Yingchun Soul (NeoSoundFonts)",
+            "terms": "CC0-1.0 public domain dedication permitting unrestricted commercial and non-commercial use."
+          }
+        },
+        {
+          "asset_id": "pts_khim",
+          "kind": "single_file",
+          "url": "https://raw.githubusercontent.com/NeoSoundFonts/pattingthestar-instruments/24af31cfbcb2b5c91fb084ce1990efa6ebb9eb6d/Khim.sf2",
+          "sha256": "70dbf5a471857948c690d96560d4def6035306ada6e6c3a9664d0de6446efcfe",
+          "size_bytes": 15012066,
+          "filename": "Khim.sf2",
+          "license": {
+            "spdx": "CC0-1.0",
+            "name": "Creative Commons Zero v1.0 Universal",
+            "url": "https://github.com/NeoSoundFonts/pattingthestar-instruments/blob/24af31cfbcb2b5c91fb084ce1990efa6ebb9eb6d/LICENSE",
+            "attribution": "pattingthestar & Yingchun Soul (NeoSoundFonts)",
+            "terms": "CC0-1.0 public domain dedication permitting unrestricted commercial and non-commercial use."
+          }
+        }
+      ],
+      "sounds": [
+        {
+          "sound_id": "oss.guofeng2.orch.sf2",
+          "format": "sf2",
+          "asset_id": "neo_orch_cc0",
+          "path": "Neo-Orch-Realistic-SF2.sf2"
+        },
+        {
+          "sound_id": "oss.guofeng2.koto.sf2",
+          "format": "sf2",
+          "asset_id": "pts_taisho_koto",
+          "path": "Taisho-Koto.sf2"
+        },
+        {
+          "sound_id": "oss.guofeng2.qudi.sf2",
+          "format": "sf2",
+          "asset_id": "pts_qudi",
+          "path": "Qudi-Raw.sf2"
+        },
+        {
+          "sound_id": "oss.guofeng2.khim.sf2",
+          "format": "sf2",
+          "asset_id": "pts_khim",
+          "path": "Khim.sf2"
+        }
+      ],
+      "roles": {
+        "lead": {
+          "sound_id": "oss.guofeng2.orch.sf2",
+          "preset_id": "sf2.b8.p110",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "erhu",
+            "chinese bowed string",
+            "solo erhu"
+          ]
+        },
+        "harmony": {
+          "sound_id": "oss.guofeng2.koto.sf2",
+          "preset_id": "sf2.b0.p0",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "taisho koto",
+            "zither",
+            "plucked asian string"
+          ]
+        },
+        "strings": {
+          "sound_id": "oss.guofeng2.orch.sf2",
+          "preset_id": "sf2.b0.p48",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "orchestral strings",
+            "warm strings"
+          ]
+        },
+        "bass": {
+          "sound_id": "oss.guofeng2.orch.sf2",
+          "preset_id": "sf2.b0.p42",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "cello",
+            "orchestral low strings"
+          ]
+        },
+        "drums": {
+          "sound_id": "oss.guofeng2.khim.sf2",
+          "preset_id": "sf2.b0.p0",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "yangqin",
+            "khim",
+            "hammered dulcimer"
+          ]
+        }
+      }
     }
   ]
 }

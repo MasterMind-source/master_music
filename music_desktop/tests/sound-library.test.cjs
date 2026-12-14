@@ -1,11 +1,11 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 
-test("curated sound catalog contains the 26 curated assets with valid download metadata", async () => {
+test("curated sound catalog contains the 28 curated assets with valid download metadata", async () => {
   const { catalogSound, soundLibraryCatalog } = await import("../src/sound-library.ts");
   const sounds = soundLibraryCatalog();
   const ids = new Set(sounds.map(({ id }) => id));
-  assert.equal(sounds.length, 26);
+  assert.equal(sounds.length, 28);
   assert.equal(ids.size, sounds.length);
 
   for (const { id, source, size } of sounds) {
@@ -25,6 +25,7 @@ test("curated sound catalog contains the 26 curated assets with valid download m
     "vcsl-dance-piano", "freepats-steel-guitar-full", "guitarra-clasica", "neo-orchestra-cc0",
     "pts-qudi", "pts-beixiao", "pts-khim", "hs-tr808-drums", "italo-disco-drums",
     "italo-basses", "mortiflix-deep-bass", "galaxy-pad", "midi-grand-pad", "fantasy-bells",
+    "future-prospect-2027", "pts-taisho-koto",
   ].map((id) => "library." + id));
 
   assert.equal(catalogSound("library.vcsl-dance-piano").category, "电子合成");

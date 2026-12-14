@@ -312,6 +312,30 @@ const catalog: readonly CatalogAsset[] = [
     size: 783810,
     sha256: "17d301ddb89bb94d04277aa912423fe02a715305f95eb63bb963ed0fddff0a1c",
   },
+  {
+    id: "library.future-prospect-2027",
+    name: "Future Prospect 现代电子与流行合成库",
+    category: "电子合成",
+    purpose: "包含干净现代的 Pluck、Warm Pad、Soft Saw、现代电钢、Synth Bass 与紧实电子鼓组，适合 K-Pop 与现代电子流行。",
+    license: "CC0-1.0",
+    author: "NeoSoundFonts Future-Prospect-Soundbank CC0 contributors",
+    source: "https://github.com/NeoSoundFonts/Future-Prospect-Soundbank",
+    url: "https://raw.githubusercontent.com/NeoSoundFonts/Future-Prospect-Soundbank/4ea73a22dcd77f0e0267f71218de3ebee2f821a4/Future%20Prospect%20Soundbank%202027.sf2",
+    size: 25337992,
+    sha256: "1e00ba532ccd7c8147202562439a4b577984f3351f44d9f9ba86d0d2d5e965d9",
+  },
+  {
+    id: "library.pts-taisho-koto",
+    name: "实录大正琴 Taisho Koto",
+    category: "手打与民族乐器",
+    purpose: "清澈无底噪的东亚原声弹拨音色，适合国风与东方融合编曲的点缀旋律与分解织体。",
+    license: "CC0-1.0",
+    author: "pattingthestar & Yingchun Soul (NeoSoundFonts)",
+    source: "https://github.com/NeoSoundFonts/pattingthestar-instruments",
+    url: "https://raw.githubusercontent.com/NeoSoundFonts/pattingthestar-instruments/24af31cfbcb2b5c91fb084ce1990efa6ebb9eb6d/Taisho%20Koto.sf2",
+    size: 5782134,
+    sha256: "01d756d2de69a4b84d0e9642a8af0cbcb651b29d0e6eec5e50306d0be4e7e660",
+  },
 ];
 
 export function catalogSound(id: string) {
