@@ -72,7 +72,7 @@ const SOURCE_SKELETON_SCHEMA = {
 
 export const v2ToolDescriptions: Record<V2MusicToolName, string> = {
   music_project:
-    "Manage project lifecycle, timeline, checkpoints, and A/B cherry-picking. Actions: create, open, save, close, set_timeline (bpm/numerator/denominator, optional meter_map on empty Lite timeline before creating tracks, first point at beat 0), checkpoint_save (label), checkpoint_list, checkpoint_restore (checkpoint_id), cherry_pick (checkpoint_id + track_id + optional start_bar/end_bar).",
+    "Manage project lifecycle, timeline, checkpoints, and A/B cherry-picking. Actions: create, open, save, close, set_timeline (bpm/numerator/denominator, optional tempo_map and meter_map on empty Lite before creating tracks, first point at beat 0 matching scalars. Omit a map to preserve it, use [] to clear it), checkpoint_save (label), checkpoint_list, checkpoint_restore (checkpoint_id), cherry_pick (checkpoint_id + track_id + optional start_bar/end_bar).",
   music_inspect:
     "Read-only inspection. Use summary (track_name for exact-name matches or track_id), clips (track_id, include_notes=false for geometry), audio_regions, or midi_events for a bounded page of notes or CC. For midi_events pass track_id, optional clip_id, and an optional half-open bar or beat range. Continue with the same scope, offset=page.next_offset, session_id, and expected_revision=revision. track_detail is the legacy detailed view.",
   music_sound:
@@ -82,9 +82,9 @@ export const v2ToolDescriptions: Record<V2MusicToolName, string> = {
   music_arrange:
     "Build and rearrange tracks in place. For desktop_edit set track_id at the top, edit_action=apply, edit_steps=[{op:clip_notes,clip_id,notes}]. Only send changed notes. Updating requires action=update, note_id, pitch, start (clip source beats), length, velocity inside EACH note. Use action=delete with note_id to remove. For undo/redo send edit_steps=[] and current expected_revision. For relative note velocity on one MIDI track, use adjust_velocity with track_id, zero-based half-open start_bar/end_bar and signed integer velocity_delta. Confirm the track and section before editing. Actions include rearrange_with_style (style_recipe, confirmed source_skeleton, skeleton_confirmed=true, optional allow_lead_swing). Arrangement layers accept learned arranger IDs. Optional balance_from_bundle_id or mix_layer.calibrate_band enables actual Lite stem gain calibration; linked reference bundles enable it automatically. Always preserve locked Lead exactly unless that explicit flag is authorized. Other actions create tracks, edit MIDI, setup blueprints, apply transitions and arranger stages. For copy_section, list the exact track_ids, even for a whole-section copy. Omit replace_target unless the user specified merge (false) or replace (true). If the destination is occupied and no choice was given, ask before editing.",
   music_revise:
-    "Protected local MIDI revision with 7-scope diff verification. Actions: connect_phrase (lengthen only suitable releases in an explicitly connected monophonic phrase, preserve breaths via breath_after onset beats, requires expected_revision), range_replace (notes/cc), humanize (timing_jitter_beats/velocity_jitter/seed), swing (swing_ratio), transpose (semitones), reharmonize (chords/pattern/beats_per_chord/min_pitch/max_pitch/velocity), demud (min_mud_pitch/lift_semitones), double_octave (octave_shift/velocity_scale), cc_envelope (controller/start_value/end_value/step_beats/shape). Always pass track_id and bar/beat range.",
+    "Protected local MIDI revision with 7-scope diff verification. Actions: connect_phrase (lengthen only suitable releases in an explicitly connected monophonic phrase, preserve breaths via breath_after onset beats, requires expected_revision), range_replace (notes/cc), humanize (timing_jitter_beats/velocity_jitter/seed), swing (swing_ratio), transpose (semitones), reharmonize (chords/pattern/beats_per_chord/min_pitch/max_pitch/velocity), demud (min_mud_pitch/lift_semitones), double_octave (octave_shift/velocity_scale), cc_envelope (controller/start_value/end_value/step_beats/shape). Lite undoable flat MIDI and Clip actions: strum (direction, spread_beats or spread_ms, optional velocity_taper), velocity_curve (shape, start_velocity/end_velocity; arch uses start as baseline and end as peak), groove_shift (shift_beats or shift_ms, optional pitches). Always pass track_id and a paired bar, beat, or seconds range.",
   music_mix:
-    "Change the mix only when the user requests an edit. For advice or hypothetical changes, use the supplied snapshot or inspect. volume_db is an absolute gain; for a relative change, apply the delta to the current gain. Actions: update (track_id + volume_db/pan/mute/solo/effect), apply_style_mix (style_id). track_id accepts a track ID or \"master\". Lite supports multi-parameter effects: eq (hp_freq, lp_freq, and six bands), reverb (blend, room_size, damping, pre_delay_ms), compressor, and limiter.",
+    "Change the mix only when the user requests an edit. For advice or hypothetical changes, use the supplied snapshot or inspect. volume_db is an absolute gain; for a relative change, apply the delta to the current gain. Lite update automation patches only the named gain_db, pan or cc lane (CC keyed by controller and channel). Empty points clears that lane. From the first gain or pan point onward, automation overrides the static setting. Actions: update (track_id + volume_db/pan/mute/solo/effect/automation), apply_style_mix (style_id). track_id accepts a track ID or \"master\". Lite supports multi-parameter effects: eq (hp_freq, lp_freq, and six bands), reverb (blend, room_size, damping, pre_delay_ms), compressor, and limiter.",
   music_audition_render:
     "Control realtime transport audition and export WAV/stems/MIDI. Actions: audition (transport_action: play/pause/stop/seek/loop/status), export_wav (artifact + optional range), export_stem (track_id + artifact), export_all_stems (directory), export_midi (artifact).",
   music_analyze:
@@ -142,7 +142,10 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
       bpm: { type: "number", exclusiveMinimum: 0 },
       numerator: { type: "integer", minimum: 1 },
       denominator: { type: "integer", enum: [1, 2, 4, 8, 16, 32] },
-      meter_map: { type: "array", minItems: 1, maxItems: 128, items: { type: "object", required: ["beat","numerator","denominator"],
+      tempo_map: { type: "array", maxItems: 128, items: { type: "object", required: ["beat", "bpm"],
+        properties: { beat: { type: "number", minimum: 0 }, bpm: { type: "number", minimum: 1, maximum: 1000 },
+          curve: { type: "string", enum: ["step", "linear"] } } } },
+      meter_map: { type: "array", maxItems: 128, items: { type: "object", required: ["beat","numerator","denominator"],
         properties: { beat: { type: "number", minimum: 0 }, numerator: { type: "integer", minimum: 1, maximum: 64 },
           denominator: { type: "integer", enum: [1,2,4,8,16,32,64] } } } },
       checkpoint_id: { type: "string" },
@@ -418,7 +421,7 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
     properties: {
       action: {
         type: "string",
-        enum: ["range_replace", "connect_phrase", "humanize", "swing", "transpose", "reharmonize", "demud", "double_octave", "cc_envelope"],
+        enum: ["range_replace", "connect_phrase", "humanize", "strum", "velocity_curve", "groove_shift", "swing", "transpose", "reharmonize", "demud", "double_octave", "cc_envelope"],
       },
       session_id: { type: "string" },
       breath_after: { type:"array", maxItems:128, items:{type:"number",minimum:0} },
@@ -429,6 +432,17 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
       end_beat: { type: "number", exclusiveMinimum: 0 },
       notes: { type: "array", items: NOTE_ITEM_SCHEMA },
       cc: { type: "array", items: CC_ITEM_SCHEMA },
+      direction: { type: "string", enum: ["down", "up", "alternate"] },
+      spread_beats: { type: "number", minimum: 0, maximum: 1 },
+      spread_ms: { type: "number", minimum: 0, maximum: 500 },
+      velocity_taper: { type: "number", minimum: 0, maximum: 1 },
+      start_velocity: { type: "integer", minimum: 1, maximum: 127 },
+      end_velocity: { type: "integer", minimum: 1, maximum: 127 },
+      shift_beats: { type: "number", minimum: -1, maximum: 1 },
+      shift_ms: { type: "number", minimum: -500, maximum: 500 },
+      pitches: { type: "array", maxItems: 128, items: { type: "integer", minimum: 0, maximum: 127 } },
+      start_seconds: { type: "number", minimum: 0 },
+      end_seconds: { type: "number", exclusiveMinimum: 0 },
       timing_jitter_beats: { type: "number", minimum: 0 },
       velocity_jitter: { type: "number", minimum: 0 },
       seed: { type: "integer" },
@@ -448,7 +462,7 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
       start_value: { type: "integer", minimum: 0, maximum: 127 },
       end_value: { type: "integer", minimum: 0, maximum: 127 },
       step_beats: { type: "number", exclusiveMinimum: 0 },
-      shape: { type: "string", enum: ["linear", "swell", "fade_out", "arch"] },
+      shape: { type: "string", enum: ["linear", "swell", "fade_out", "arch", "crescendo", "diminuendo"] },
       channel: { type: "integer", minimum: 0, maximum: 15 },
       expected_revision: { type: "integer", minimum: 0 },
       operation_id: { type: "string" },
@@ -462,6 +476,19 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
       session_id: { type: "string" },
       track_id: { type: "string" },
       style_id: { type: "string" },
+      automation: { type: "array", minItems: 1, maxItems: 128, items: {
+        type: "object", required: ["parameter", "points"], properties: {
+          parameter: { type: "string", enum: ["gain_db", "pan", "cc"] },
+          controller: { type: "integer", minimum: 0, maximum: 127 },
+          channel: { type: "integer", minimum: 0, maximum: 15 },
+          points: { type: "array", maxItems: 8192, items: {
+            type: "object", required: ["beat", "value"], properties: {
+              beat: { type: "number", minimum: 0 }, value: { type: "number" },
+              curve: { type: "string", enum: ["step", "linear"] },
+            },
+          } },
+        },
+      } },
       volume_db: { type: "number" },
       pan: { type: "number", minimum: -1, maximum: 1 },
       mute: { type: "boolean" },

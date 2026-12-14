@@ -100,7 +100,7 @@ fn timeline_maps_validate_integrate_and_render_exact_lengths() {
         );
         assert_eq!(c.ok(json!({"op":"timeline_get"})), before);
     }
-    c.ok(json!({"op":"timeline_set","bpm":96,"meter":"6/8"}));
+    c.ok(json!({"op":"timeline_set","bpm":96,"meter":"6/8","tempo_map":[],"meter_map":[]}));
     assert!(c
         .ok(json!({"op":"timeline_get"}))
         .get("tempo_map")
@@ -419,4 +419,62 @@ fn exported_tracks_have_independent_channels_for_notes_controllers_and_programs(
         assert_eq!(channel == 9, i == 16);
         assert!(assigned.insert((port, channel)));
     }
+}
+
+#[test]
+fn timeline_maps_preserve_and_validate_explicit_updates() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = Client::new(d.path());
+    c.create();
+    let tempo = json!([{"beat":0,"bpm":120,"curve":"linear"},{"beat":4,"bpm":90}]);
+    let meter =
+        json!([{"beat":0,"numerator":4,"denominator":4},{"beat":8,"numerator":3,"denominator":4}]);
+    let before = c.ok(json!({"op":"timeline_set","bpm":120,"tempo_map":tempo,"meter_map":meter}));
+    let preserved = c.ok(json!({"op":"timeline_set","bpm":120,"numerator":4,"denominator":4}));
+    assert_eq!(preserved, before);
+    let invalid = c.call(json!({"op":"timeline_set","bpm":90,"tempo_map":tempo}));
+    assert_eq!(invalid["status"], "failed");
+    assert_eq!(c.ok(json!({"op":"timeline_get"})), before);
+    let clear = c.ok(json!({"op":"timeline_set","tempo_map":[],"meter_map":[]}));
+    assert!(clear.get("tempo_map").is_none());
+    assert!(clear.get("meter_map").is_none());
+    c.ok(json!({"op":"track_create"}));
+    for patch in [
+        json!({"op":"timeline_set","tempo_map":[]}),
+        json!({"op":"timeline_set","meter_map":meter}),
+    ] {
+        assert_eq!(c.call(patch)["status"], "failed");
+    }
+}
+
+#[test]
+fn mix_automation_lane_patches_are_revision_bound_and_atomic() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = Client::new(d.path());
+    c.create();
+    let track = c.ok(json!({"op":"track_create"}))["track_id"].clone();
+    let revision = c.ok(json!({"op":"session_summary"}))["revision"]
+        .as_u64()
+        .unwrap();
+    let gain = json!({"parameter":"gain_db","points":[{"beat":2,"value":-12}]});
+    let pan = json!({"parameter":"pan","points":[{"beat":0,"value":0.5}]});
+    let cc = |channel| json!({"parameter":"cc","controller":11,"channel":channel,"points":[{"beat":0,"value":90}]});
+    c.ok(json!({"op":"mix_set","track_id":track,"expected_revision":revision,"automation":[gain,pan,cc(0),cc(1)]}));
+    let clear_gain = json!({"parameter":"gain_db","points":[]});
+    let clear_cc = json!({"parameter":"cc","controller":11,"channel":1,"points":[]});
+    assert_eq!(c.call(json!({"op":"mix_set","track_id":track,"expected_revision":revision,"automation":[clear_gain]}))["status"], "failed");
+    let invalid_pan = json!({"parameter":"pan","points":[{"beat":0,"value":2}]});
+    assert_eq!(c.call(json!({"op":"mix_set","track_id":track,"expected_revision":revision+1,"automation":[clear_gain,invalid_pan]}))["status"], "failed");
+    let before = c.ok(json!({"op":"inspect"}));
+    assert_eq!(
+        before["tracks"][0]["automation"].as_array().unwrap().len(),
+        4
+    );
+    c.ok(json!({"op":"mix_set","track_id":track,"expected_revision":revision+1,"automation":[clear_gain,clear_cc]}));
+    let after = c.ok(json!({"op":"inspect"}));
+    assert_eq!(
+        after["tracks"][0]["automation_summary"]["active_parameters"],
+        json!(["pan", "cc"])
+    );
+    assert_eq!(after["tracks"][0]["automation"][1]["channel"], 0);
 }

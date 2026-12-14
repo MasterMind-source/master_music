@@ -121,7 +121,11 @@ pub fn failure(q: &Value, code: &str) -> Value {
         "uncertain"
     } else if matches!(
         code,
-        "NO_SESSION" | "SESSION_ALREADY_OPEN" | "edit_while_playing"
+        "NO_SESSION"
+            | "SESSION_ALREADY_OPEN"
+            | "edit_while_playing"
+            | "tempo_map_requires_empty_lite_project"
+            | "meter_map_requires_empty_lite_project"
     ) {
         "precondition"
     } else if matches!(
@@ -343,7 +347,7 @@ impl Engine {
         s.project = p;
         Ok(v)
     }
-    fn summary(&self, inspect: bool, include_notes: bool) -> Res<Value> {
+    fn summary(&self, inspect: bool, include_notes: bool, include_automation: bool) -> Res<Value> {
         let p = self.project()?;
         let playback = clips::playback(p);
         let tracks: Vec<_> = playback.tracks.iter().zip(&p.tracks).map(|(t,source)| {
@@ -351,8 +355,11 @@ impl Engine {
             if !t.role.is_empty() {
                 track["role"] = json!(t.role);
             }
+            track["automation_summary"] = automation::summary(&t.automation);
             if inspect {
                 track["effects"] = json!(t.effects);
+            }
+            if inspect || include_automation {
                 track["automation"] = json!(t.automation);
             }
             if t.kind == "midi" {
@@ -389,6 +396,7 @@ impl Engine {
             track
         }).collect();
         let mut v = json!({"session_id":p.session_id,"revision":p.revision,"dirty":p.dirty,"sample_rate":p.sample_rate,"timeline":p.timeline.public(),"transport":transport(!inspect),"tracks":tracks});
+        v["tempo_map_count"] = json!(p.timeline.tempo_map.len());
         v["edit_history"] = self.history.cursor();
         if inspect {
             v["master"] = json!({"mix":p.master.public(),"effects":p.master.effects});
@@ -664,9 +672,13 @@ impl Engine {
                         "timeline":p.timeline.public(),"sample_rate":p.sample_rate}),
                     );
                 }
-                self.summary(false, boolean(q, "include_notes", true)?)
+                self.summary(
+                    false,
+                    boolean(q, "include_notes", true)?,
+                    boolean(q, "include_automation", false)?,
+                )
             }
-            "inspect" => self.summary(true, true),
+            "inspect" => self.summary(true, true, true),
             "timeline_get" => Ok(self.project()?.timeline.public()),
             "timeline_set" | "set_tempo" | "set_tempo_meter" | "tempo_set" => self.mutate(|p| {
                 let bpm = optional_num(q, "bpm", p.timeline.bpm, "invalid_bpm")?;
@@ -701,35 +713,48 @@ impl Engine {
                 if num == 0 || num > 64 || den > 64 || !den.is_power_of_two() {
                     return err("invalid_meter");
                 }
-                p.timeline = Timeline {
-                    bpm,
-                    numerator: num,
-                    denominator: den,
-                    tempo_map: if let Some(v) = q.get("tempo_map") {
-                        serde_json::from_value(v.clone()).map_err(|_| "invalid_tempo_map")?
-                    } else if q.get("bpm").is_some() {
-                        vec![]
-                    } else {
-                        p.timeline.tempo_map.clone()
-                    },
-                    meter_map: if let Some(v) = q.get("meter_map") {
-                        serde_json::from_value(v.clone()).map_err(|_| "invalid_meter_map")?
-                    } else if q.get("meter").is_some()
-                        || q.get("numerator").is_some()
-                        || q.get("denominator").is_some()
+                let mut timeline = p.timeline.clone();
+                timeline.bpm = bpm;
+                timeline.numerator = num;
+                timeline.denominator = den;
+                if let Some(map) = q.get("tempo_map") {
+                    if !p.tracks.is_empty() {
+                        return err("tempo_map_requires_empty_lite_project");
+                    }
+                    timeline.tempo_map =
+                        serde_json::from_value(map.clone()).map_err(|_| "invalid_tempo_map")?;
+                    if timeline.tempo_map.len() > 128 {
+                        return err("invalid_tempo_map");
+                    }
+                }
+                if let Some(map) = q.get("meter_map") {
+                    if !p.tracks.is_empty() {
+                        return err("meter_map_requires_empty_lite_project");
+                    }
+                    timeline.meter_map =
+                        serde_json::from_value(map.clone()).map_err(|_| "invalid_meter_map")?;
+                    if timeline.meter_map.len() > 128 {
+                        return err("invalid_meter_map");
+                    }
+                }
+                if let Some(first) = timeline.tempo_map.first() {
+                    if q.get("bpm").is_some() && bpm != first.bpm {
+                        return err("invalid_tempo_map");
+                    }
+                    timeline.bpm = first.bpm;
+                }
+                if let Some(first) = timeline.meter_map.first() {
+                    if (q.get("meter").is_some() || q.get("numerator").is_some())
+                        && num != first.numerator
+                        || (q.get("meter").is_some() || q.get("denominator").is_some())
+                            && den != first.denominator
                     {
-                        vec![]
-                    } else {
-                        p.timeline.meter_map.clone()
-                    },
-                };
-                if let Some(first) = p.timeline.tempo_map.first() {
-                    p.timeline.bpm = first.bpm;
+                        return err("invalid_meter_map");
+                    }
+                    timeline.numerator = first.numerator;
+                    timeline.denominator = first.denominator;
                 }
-                if let Some(first) = p.timeline.meter_map.first() {
-                    p.timeline.numerator = first.numerator;
-                    p.timeline.denominator = first.denominator;
-                }
+                p.timeline = timeline;
                 p.timeline.validate()?;
                 Ok(p.timeline.public())
             }),
@@ -837,7 +862,19 @@ impl Engine {
             }
             "mix_set" => self.mutate(|p| {
                 let id = string(q, "track_id")?;
-                let m = if matches!(id, "master" | "master_bus") {
+                let master = matches!(id, "master" | "master_bus");
+                if let Some(value) = q.get("automation") {
+                    if master {
+                        return err("invalid_automation_track");
+                    }
+                    let expected =
+                        integer(q, "expected_revision", (1 << 53) - 1, "invalid_revision")?;
+                    if expected != p.revision {
+                        return err("stale_expected_revision");
+                    }
+                    automation::merge(p.track_mut(id)?, value)?;
+                }
+                let m = if master {
                     &mut p.master.mix
                 } else {
                     &mut p.track_mut(id)?.mix
@@ -854,7 +891,13 @@ impl Engine {
                 m.pan = pan;
                 m.mute = boolean(q, "mute", m.mute)?;
                 m.solo = boolean(q, "solo", m.solo)?;
-                Ok(json!({"mix":m.public()}))
+                let mix = m.public();
+                let lanes = if master {
+                    &[][..]
+                } else {
+                    &p.track(id)?.automation[..]
+                };
+                Ok(json!({"mix":mix,"automation_summary":automation::summary(lanes)}))
             }),
             "audio_import" => {
                 let p = self.project()?;

@@ -163,8 +163,10 @@ function checkSingleMutationLock(
   }
   if (snap.locked_scopes.length === 0) return undefined;
   // A scalar beats/bar cannot prove disjointness after a meter change.
-  if ((toolName === "music_project" && params.action === "set_timeline" &&
-      (params.meter_map !== undefined || snap.variable_meter)) ||
+  const timelineWrite = toolName === "music_set_timeline" || toolName === "set_timeline" ||
+    toolName === "music_project" && params.action === "set_timeline";
+  if ((timelineWrite && (params.tempo_map !== undefined || params.meter_map !== undefined ||
+      snap.variable_meter || (params.bpm !== undefined && params.bpm !== snap.bpm))) ||
       (snap.variable_meter && ["music_arrange", "music_revise", "music_midi_edit", "music_midi_range_replace"].includes(toolName)
         && !["desktop_edit","create_track"].includes(String(params.action))))
     return { blocked:true, tool:toolName, target:"all", start_bar:0, end_bar:Math.max(...snap.locked_scopes.map(l => l.end_bar)),
@@ -226,6 +228,19 @@ function checkSingleMutationLock(
     return locks.length ? { blocked: true, tool: toolName, target: locks[0]!.target, start_bar: startBar, end_bar: endBar, locks } : undefined;
   }
 
+  const automationWrite = ["music_mix", "music_mix_update", "mix_update"].includes(toolName) &&
+    params.automation !== undefined;
+  if (automationWrite) {
+    // Replacing a lane can remove earlier points and change its indefinite tail.
+    const target = typeof params.track_id === "string" ? params.track_id : "all";
+    const locks = memory.findOverlappingLocks(target, 0, Infinity);
+    const possible = snap.track_roles[target] === undefined
+      ? snap.locked_scopes.filter(lock => !Object.hasOwn(snap.track_roles, lock.target)) : [];
+    const hits = [...new Set([...locks, ...possible])];
+    return hits.length ? { blocked: true, tool: toolName, target, start_bar: 0,
+      end_bar: Math.max(...hits.map(lock => lock.end_bar)), locks: hits } : undefined;
+  }
+
   let target: string | undefined;
   if (toolName === "music_revise" || toolName === "music_midi_range_replace" || toolName === "music_midi_edit") {
     target = typeof params.track_id === "string" ? params.track_id : "all";
@@ -239,14 +254,23 @@ function checkSingleMutationLock(
     return undefined;
   }
 
-  const { startBar, endBar } = resolveMutationBarRange(params, beatsPerBar, snap.bpm);
+  const { startBar, endBar } = snap.variable_tempo && (params.start_seconds !== undefined || params.end_seconds !== undefined)
+    ? { startBar: 0, endBar: Infinity } : resolveMutationBarRange(params, beatsPerBar, snap.bpm);
+  const performanceEdit = toolName === "music_revise" && ["strum", "velocity_curve", "groove_shift"].includes(action);
   const ranges: Array<[number, number, boolean?]> =
     toolName === "music_midi_edit" || action === "edit_midi" ? midiEventRanges(params, beatsPerBar) :
     (action === "checkpoint_restore" || action === "desktop_edit") ? [[0, Infinity]] :
     action === "expand_chords" ? [chordWriteRange(params, beatsPerBar, snap.bpm)] : [[startBar, endBar]];
   for (const [start, end, point] of ranges) {
     if (!point && end <= start) continue;
-    const locks = memory.findOverlappingLocks(target, start, end, point);
+    const locks = [...memory.findOverlappingLocks(target, start, end, point)];
+    if (performanceEdit && snap.track_roles[target] === undefined) {
+      // An unresolved track can still belong to a locked role.
+      for (const lock of snap.locked_scopes) {
+        if (!locks.includes(lock) && !Object.hasOwn(snap.track_roles, lock.target) &&
+            start < lock.end_bar && end > lock.start_bar) locks.push(lock);
+      }
+    }
     if (locks.length) return { blocked: true, tool: toolName, target, start_bar: start, end_bar: end === Infinity ? Math.max(...locks.map((lock) => lock.end_bar)) : end, locks };
   }
   return undefined;
@@ -273,6 +297,8 @@ export function checkLockedScopeViolation(
         if (stepTool === "music_set_timeline" || (stepTool === "music_project" && step.action === "set_timeline")) {
           projected.updateTimeline({
             bpm: Number(step.bpm), numerator: Number(step.numerator), denominator: Number(step.denominator),
+            variable_tempo: Array.isArray(step.tempo_map) ? step.tempo_map.length > 0 : undefined,
+            variable_meter: Array.isArray(step.meter_map) ? step.meter_map.length > 1 : undefined,
           });
         }
         if (stepTool === "music_arrange" && step.action === "setup_from_blueprint") {

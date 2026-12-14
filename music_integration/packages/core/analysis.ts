@@ -302,6 +302,22 @@ const SPECTRAL_EDGES = [20, 80, 250, 800, 2000, 6000, 20000];
 const SPECTRAL_KEYS = ['sub', 'low', 'low_mid', 'mid', 'presence', 'air'] as const;
 type SpectrumBands = Record<typeof SPECTRAL_KEYS[number], number>;
 
+/** Shared spectral energy fraction, ranked independently within each band. */
+export function stemBandOverlap(stems: ReadonlyArray<{ track_id: string; spectrum_bands: SpectrumBands; rms_dbfs: number }>) {
+  return (['low_mid', 'presence'] as const).map(band => {
+    const index = SPECTRAL_KEYS.indexOf(band);
+    const pairs = stems.flatMap((left, i) => stems.slice(i + 1).map(right => ({
+      track_ids: [left.track_id, right.track_id],
+      energy_fractions: [left.spectrum_bands[band], right.spectrum_bands[band]],
+      rms_dbfs: [left.rms_dbfs, right.rms_dbfs],
+      overlap_fraction: Math.min(left.spectrum_bands[band], right.spectrum_bands[band]),
+    })));
+    pairs.sort((a, b) => b.overlap_fraction - a.overlap_fraction);
+    return { evidence_layer: 'fact' as const, band, start_hz: SPECTRAL_EDGES[index],
+      end_hz: SPECTRAL_EDGES[index + 1], pairs: pairs.slice(0, 5) };
+  });
+}
+
 export function spectrumFftSize(sampleRate: number) {
   return sampleRate <= 48000 ? 4096 : sampleRate <= 96000 ? 8192 : 16384;
 }
@@ -1364,6 +1380,8 @@ export interface FormAuditResult extends SymbolicAudit {
   session_id: string;
   revision: number;
   wav_timeline?: { bpm: number; numerator: number; denominator: number; beats_per_bar: number };
+  section_profile?: Array<{ evidence_layer: 'fact'; name: string; start_bar: number; end_bar: number;
+    k_weighted_lufs: number | null; spectral_centroid_hz: number | null }>;
   section_count: number;
   wav_analyzed: boolean;
   thresholds_used: FormAuditThresholds;
@@ -1386,8 +1404,8 @@ export interface FormAuditResult extends SymbolicAudit {
   flag_codes: string[];
 }
 
-function decodeWavToMono(buf: Buffer): { sampleRate: number; channels: number; mono: Float32Array; peakAbs: Float32Array } {
-  const { sampleRate, channels, frames, sample } = wavSamples(buf);
+function decodeWavToMono(wav: WavSamples): { sampleRate: number; channels: number; mono: Float32Array; peakAbs: Float32Array } {
+  const { sampleRate, channels, frames, sample } = wav;
   const mono = new Float32Array(frames);
   const peakAbs = new Float32Array(frames);
 
@@ -1786,7 +1804,8 @@ export function analyzeFormAudit(
   const timeline = validateTimeline(summary.timeline ?? {});
   const bpb = beatsPerBar(timeline);
   const midiTracks = (summary.tracks ?? []).filter((t) => t.kind === 'midi');
-  const decodedWav = opts.wavBuffer ? decodeWavToMono(opts.wavBuffer) : null;
+  const wav = opts.wavBuffer ? wavSamples(opts.wavBuffer) : null;
+  const decodedWav = wav ? decodeWavToMono(wav) : null;
   // Exporters also echo the initial values for variable timelines. Preserve
   // each map unless the export explicitly supplies a different time base.
   const exportBpm = opts.export_meta?.bpm ?? timeline.bpm;
@@ -2172,6 +2191,16 @@ export function analyzeFormAudit(
     });
   }
 
+  const sectionProfile = wav && wavTimeline ? perSection.map(({ name, start_bar, end_bar }) => {
+    const start = startSampleOffset + Math.round(beatsToSeconds(wavTimeline, barsToBeats(wavTimeline, start_bar)) * wav.sampleRate);
+    const end = startSampleOffset + Math.round(beatsToSeconds(wavTimeline, barsToBeats(wavTimeline, end_bar)) * wav.sampleRate);
+    const frames = end - start;
+    const slice = frames > 0 && end <= wav.frames ? { ...wav, frames,
+      totalSamples: frames * wav.channels, sample: (frame: number, channel: number) => wav.sample(start + frame, channel) } : null;
+    return { evidence_layer: 'fact' as const, name, start_bar, end_bar,
+      k_weighted_lufs: slice ? signalMetrics(slice, [], true).integrated_lufs : null,
+      spectral_centroid_hz: slice ? spectrumMetrics(slice, [[0, frames]]).spectral_centroid_hz : null };
+  }) : undefined;
   const { flow, contrast } = sectionFlow(midiTracks, perSection);
   return {
     evidence_layer: 'fact',
@@ -2190,6 +2219,7 @@ export function analyzeFormAudit(
       denominator: wavTimeline.denominator,
       beats_per_bar: round(beatsPerBar(wavTimeline), 3),
     } } : {}),
+    ...(sectionProfile ? { section_profile: sectionProfile } : {}),
     section_count: perSection.length,
     wav_analyzed: perSection.some((section) => section.wav_metrics !== undefined),
     thresholds_used: thresholds,

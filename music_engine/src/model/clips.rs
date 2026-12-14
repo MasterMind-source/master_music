@@ -282,7 +282,7 @@ pub fn edit(p: &mut Project, q: &Value) -> Res<Value> {
     Ok(json!({"clip_id":clip.clip_id}))
 }
 
-fn set_velocities(track: &mut Track, step: &Value) -> Res<Value> {
+fn patch_notes(track: &mut Track, step: &Value, timing: bool) -> Res<Value> {
     if track.kind != "midi" {
         return err("invalid_clip_track");
     }
@@ -294,28 +294,46 @@ fn set_velocities(track: &mut Track, step: &Value) -> Res<Value> {
     for item in values {
         let id = integer(item, "note_id", u32::MAX as u64, "invalid_note_id")?;
         let velocity = integer(item, "velocity", 127, "invalid_velocity")?;
-        if velocity == 0 || updates.insert(id, velocity as u8).is_some() {
+        let start = if timing && item.get("start").is_some() {
+            Some(number(item, "start", "invalid_note_time")?)
+        } else {
+            None
+        };
+        if velocity == 0 || updates.insert(id, (velocity as u8, start)).is_some() {
             return err("invalid_velocity_patch");
         }
     }
     let id = string(step, "clip_id")?;
-    let notes = if id == "@legacy" && track.clips.is_empty() {
-        &mut track.notes
+    let (notes, lo, hi) = if id == "@legacy" && track.clips.is_empty() {
+        (&mut track.notes, 0., 1e12)
     } else {
-        &mut track
+        let clip = track
             .clips
             .iter_mut()
             .find(|clip| clip.clip_id == id)
-            .ok_or("clip_missing")?
-            .notes
+            .ok_or("clip_missing")?;
+        (
+            &mut clip.notes,
+            clip.source_offset,
+            clip.source_offset + clip.length,
+        )
     };
-    for note in notes {
-        if let Some(velocity) = updates.remove(&note.note_id) {
+    for note in notes.iter_mut() {
+        if let Some((velocity, start)) = updates.remove(&note.note_id) {
+            if let Some(start) = start {
+                if start < lo || start + note.length > hi + 1e-9 {
+                    return err("note_outside_range");
+                }
+                note.start = start;
+            }
             note.velocity = velocity;
         }
     }
     if !updates.is_empty() {
         return err("note_missing");
+    }
+    if timing {
+        notes.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.note_id.cmp(&b.note_id)));
     }
     Ok(json!({"updated":values.len()}))
 }
@@ -432,8 +450,8 @@ pub fn gesture(p: &mut Project, track_id: &str, step: &Value) -> Res<Value> {
     if q["op"] == "replace_range_notes" {
         return replace_range_notes(p, track_id, &q);
     }
-    if q["op"] == "clip_velocity" {
-        return set_velocities(p.track_mut(track_id)?, &q);
+    if matches!(q["op"].as_str(), Some("clip_velocity" | "clip_note_patch")) {
+        return patch_notes(p.track_mut(track_id)?, &q, q["op"] == "clip_note_patch");
     }
     q["track_id"] = json!(track_id);
     if q["op"] == "midi_range_edit" {

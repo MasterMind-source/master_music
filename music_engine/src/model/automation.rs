@@ -106,3 +106,56 @@ impl Automation {
         out
     }
 }
+
+pub fn summary(lanes: &[Automation]) -> Value {
+    let parameters = ["gain_db", "pan", "cc"]
+        .into_iter()
+        .filter(|parameter| {
+            lanes
+                .iter()
+                .any(|lane| lane.parameter == *parameter && !lane.points.is_empty())
+        })
+        .collect::<Vec<_>>();
+    json!({"has_automation": !parameters.is_empty(), "active_parameters": parameters,
+        "overrides_static_after_first_point": true})
+}
+
+pub fn merge(track: &mut Track, value: &Value) -> Res<()> {
+    let patches: Vec<Automation> =
+        serde_json::from_value(value.clone()).map_err(|_| "invalid_automation")?;
+    if patches.is_empty() || patches.len() > 128 {
+        return err("invalid_automation");
+    }
+    let key = |lane: &Automation| {
+        if lane.parameter == "cc" {
+            (lane.parameter.clone(), lane.controller, lane.channel)
+        } else {
+            (lane.parameter.clone(), None, 0)
+        }
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    for patch in patches {
+        let lane_key = key(&patch);
+        if !seen.insert(lane_key.clone())
+            || (patch.parameter == "cc"
+                && (track.kind != "midi"
+                    || !patch.controller.is_some_and(|c| c < 128)
+                    || patch.channel >= 16))
+            || (patch.parameter != "cc"
+                && (!matches!(patch.parameter.as_str(), "gain_db" | "pan")
+                    || patch.controller.is_some()
+                    || patch.channel != 0))
+            || patch.points.len() > 8192
+        {
+            return err("invalid_automation");
+        }
+        if !patch.points.is_empty() {
+            patch.validate()?;
+        }
+        track.automation.retain(|lane| key(lane) != lane_key);
+        if !patch.points.is_empty() {
+            track.automation.push(patch);
+        }
+    }
+    Ok(())
+}

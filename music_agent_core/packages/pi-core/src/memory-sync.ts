@@ -127,16 +127,20 @@ export function syncMusicMemoryFromResult(
   }
   if (mutated && (tool === "music_mix" || tool === "music_mix_update")) musicMemory.invalidateAnchorAudioGate();
   let changed = false;
+  const timelineWrite = tool === "music_set_timeline" || tool === "music_project" && action === "set_timeline";
   if (typeof body.bpm === "number") {
     musicMemory.updateTimeline({ bpm: body.bpm,
-      ...(action === "set_timeline" ? { numerator:Number(body.numerator ?? params.numerator),
-        denominator:Number(body.denominator ?? params.denominator),
-        variable_meter:Array.isArray(params.meter_map) && params.meter_map.length > 1 } : {}) });
+      ...(timelineWrite ? { numerator: Number(body.numerator ?? params.numerator),
+        denominator: Number(body.denominator ?? params.denominator),
+        variable_meter: Array.isArray(body.meter_map) ? body.meter_map.length > 1 : Array.isArray(params.meter_map) ? params.meter_map.length > 1 : undefined,
+        variable_tempo: Array.isArray(body.tempo_map) ? body.tempo_map.length > 0 : Array.isArray(params.tempo_map) ? params.tempo_map.length > 0 : undefined } : {}) });
     changed = true;
   }
   if (body.timeline && typeof body.timeline === "object") {
     const tl = body.timeline as Record<string, any>;
     musicMemory.updateTimeline({ bpm: tl.bpm, numerator: tl.numerator, denominator: tl.denominator,
+      ...(Array.isArray(tl.tempo_map) || lifecycleSwitch || tool === "music_session_summary" || tool === "music_inspect"
+        ? { variable_tempo: Array.isArray(tl.tempo_map) && tl.tempo_map.length > 0 } : {}),
       ...(Array.isArray(tl.meter_map) || action === "set_timeline" || lifecycleSwitch || params.view === "summary"
         ? { variable_meter: Array.isArray(tl.meter_map) && tl.meter_map.length > 1 } : {}) });
     changed = true;

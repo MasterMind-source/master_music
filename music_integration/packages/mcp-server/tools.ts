@@ -25,12 +25,13 @@ import {
 } from '../core/audio-learner.js';
 import { TranscriptionRegistry } from '../core/audio-transcriber.js';
 import { defaultExportRange, validateTimeline, rangeToSamples, barsToBeats, barsToSamples, beatsToSamples, secondsToSamples } from '../core/time.js';
-import { barAt } from '../core/transport.js';
+import { barAt, beatSeconds, secondsBeat } from '../core/transport.js';
 import { protectionDiff } from '../core/protection.js';
 import {
   analyzeWavBuffer,
   analyzeMidiSummary,
   analyzeFormAudit,
+  stemBandOverlap,
   analyzeStemAudibility, analyzeStemAudibilityWithFiles, analyzeStemSignal, inspectNoteWindows, sliceTrackEvents,
   stemActivityWindows,
   linearToDbfs,
@@ -77,6 +78,7 @@ import {
   generateCcEnvelope,
   generateTransitionEvents,
   humanizeNotes,
+  performanceNotes,
   mergeTransitionNotes,
   OverhangPolicy,
   parseChordSymbol,
@@ -90,6 +92,19 @@ import type { ArrangerPatternSpec } from '../core/arranger-pattern-spec.js';
 import { ACCOMPANIMENT_ROLES, ARRANGER_TRACK_ROLES, arrangerMeterSchema, matchesArrangerFilter, quarterBeatsPerBar, supportsMeter } from '../core/arranger-pattern-spec.js';
 import { extractArrangerPatternFromMidi, extractArrangerPatternFromParsedMidis } from '../core/arranger-learner.js';
 
+const performanceActions = ['strum', 'velocity_curve', 'groove_shift'] as const;
+const tempoMap = z.array(z.object({ beat: z.number().finite().nonnegative(), bpm: z.number().min(1).max(1000),
+  curve: z.enum(['step', 'linear']).optional() }).strict()).max(128).optional();
+const meterMap = z.array(z.object({ beat: z.number().finite().nonnegative(), numerator: z.number().int().min(1).max(64),
+  denominator: z.number().int().min(1).max(64).refine(n => (n & (n - 1)) === 0) }).strict()).max(128).optional();
+const automationLanes = z.array(z.object({
+  parameter: z.enum(['gain_db', 'pan', 'cc']),
+  controller: z.number().int().min(0).max(127).optional(),
+  channel: z.number().int().min(0).max(15).optional(),
+  points: z.array(z.object({ beat: z.number().finite().nonnegative(), value: z.number().finite(),
+    curve: z.enum(['step', 'linear']).optional() }).strict()).max(8192),
+}).strict()).min(1).max(128).optional().describe(
+  'Lite track lane patches. Empty points clear a lane. Gain and pan automation override the static fader and pan from their first point.');
 const id = z.string().min(1);
 const note = z
   .object({
@@ -684,6 +699,7 @@ export class MusicService {
   private async summary(
     opts: {
       include_notes?: boolean;
+      include_automation?: boolean;
       track_id?: string;
       start_bar?: number;
       end_bar?: number;
@@ -692,7 +708,7 @@ export class MusicService {
     } = {},
   ) {
     const include_notes = Boolean(opts.include_notes);
-    const r = await this.adapter.call('session_summary', { include_notes });
+    const r = await this.adapter.call('session_summary', { include_notes, ...(opts.include_automation && { include_automation: true }) });
     let out: any = { ...r, revision: this.adapter.getRevision(), timeline: { ...(r.timeline ?? {}), sample_rate: r.sample_rate ?? r.timeline?.sample_rate ?? 48000 } };
     if (this.referencedSessionId) out.session_id = this.referencedSessionId;
     if (include_notes && r.tracks?.some((t: any) => t.kind === 'midi' && (!Array.isArray(t.notes) || !Array.isArray(t.cc)))) {
@@ -820,7 +836,9 @@ export class MusicService {
       return await this.dispatch('music_midi_range_replace', input);
     }
 
-    const before = await this.summary({ include_notes: true });
+    if (performanceActions.some(kind => kind === action)) return this.handlePerformanceEdit(input);
+
+    const before = await this.summary({ include_notes: true, include_automation: true });
     const timeline = validateTimeline(before.timeline ?? {});
     const targetTrack = (before.tracks ?? []).find((t: any) => t.track_id === input.track_id);
     if (!targetTrack) throw new IntegrationError('invalid_input', 'track_missing');
@@ -955,7 +973,7 @@ export class MusicService {
     if (action !== 'cc_envelope') await this.validateSoundCandidates(targetTrack, clampedNotes);
     const engineRes = await this.adapter.call('midi_range_replace', replacePayload);
 
-    const after = await this.summary({ include_notes: true });
+    const after = await this.summary({ include_notes: true, include_automation: true });
     const diffs = protectionDiff({
       before,
       after,
@@ -1167,7 +1185,7 @@ export class MusicService {
         if (!input.checkpoint_id) throw new IntegrationError('invalid_input', 'checkpoint_id_required');
         if (!input.track_id) throw new IntegrationError('invalid_input', 'track_id_required');
         const ckpt = await this.checkpoints.get(this.adapter.getSessionId() ?? sid, input.checkpoint_id);
-        const before = await this.summary({ include_notes: true });
+        const before = await this.summary({ include_notes: true, include_automation: true });
         const timeline = validateTimeline(before.timeline ?? {});
 
         const dstTrack = (before.tracks ?? []).find((t: any) => t.track_id === input.track_id);
@@ -1229,7 +1247,7 @@ export class MusicService {
           },
         );
 
-        const after = await this.summary({ include_notes: true });
+        const after = await this.summary({ include_notes: true, include_automation: true });
         const diffs = protectionDiff({
           before,
           after,
@@ -3211,8 +3229,69 @@ export class MusicService {
     }
   }
 
+  private async handlePerformanceEdit(input: any) {
+    if (!this.adapter.supportsDesktopEdits()) {
+      throw new IntegrationError('unavailable', 'performance_edit_requires_lite');
+    }
+    if ((input.action === 'strum' && (input.spread_ms === undefined) === (input.spread_beats === undefined)) ||
+        (input.action === 'groove_shift' && (input.shift_ms === undefined) === (input.shift_beats === undefined))) {
+      throw new IntegrationError('invalid_input', 'provide_exactly_one_timing_unit');
+    }
+    const ranges = [['start_bar', 'end_bar'], ['start_beat', 'end_beat'], ['start_seconds', 'end_seconds']]
+      .filter(keys => keys.some(key => input[key] !== undefined));
+    if (ranges.length !== 1 || !(input[ranges[0]![1]!] > input[ranges[0]![0]!])) {
+      throw new IntegrationError('invalid_input', 'performance_edit_requires_paired_range');
+    }
+    if (input.action === 'velocity_curve' && ['swell', 'fade_out'].includes(input.shape)) {
+      throw new IntegrationError('invalid_input', 'invalid_velocity_curve');
+    }
+    const state = await this.adapter.call('session_summary', { include_notes: false });
+    if (!state.tracks.some((track: TrackSummary) => track.track_id === input.track_id && track.kind === 'midi')) {
+      throw new IntegrationError('invalid_input', 'midi_track_required');
+    }
+    type SourceNote = Note & { note_id: number };
+    type Clip = { clip_id: string; start: number; length: number; source_offset: number; notes: SourceNote[] };
+    const { clips } = await this.adapter.call('clip_query', { track_id: input.track_id }) as { clips: Clip[] };
+    const timeline = validateTimeline({ ...state.timeline, sample_rate: state.sample_rate });
+    const range = rangeToSamples(timeline, input);
+    const selected = clips.flatMap(clip => clip.notes.flatMap(note => {
+      const start = clip.start + (note.start - clip.source_offset);
+      const lo = Math.max(clip.start, range.start_beat);
+      const hi = clip.clip_id === '@legacy' ? range.end_beat : Math.min(clip.start + clip.length, range.end_beat);
+      return start >= lo && start < hi && start + note.length <= hi + 1e-9
+        ? [{ ...note, start, clip, sourceStart: note.start, lo, hi }] : [];
+    }));
+    if (selected.length > 8192) throw new IntegrationError('invalid_input', 'performance_range_too_large');
+    const transformed = performanceNotes(selected, input, range, (beat, ms) =>
+      secondsBeat(timeline, Math.max(0, beatSeconds(timeline, beat) + ms / 1000)));
+    const groups = new Map<string, Array<{ note_id: number; velocity: number; start?: number }>>();
+    let changed_notes = 0;
+    transformed.forEach((note, index) => {
+      const original = selected[index]!;
+      const bounded = Math.max(note.lo, Math.min(note.hi - note.length, note.start));
+      const start = original.sourceStart + (bounded - original.start);
+      const moved = Math.abs(start - original.sourceStart) > 1e-9;
+      if (!moved && note.velocity === original.velocity) return;
+      const patches = groups.get(note.clip.clip_id) ?? [];
+      patches.push({ note_id: note.note_id, velocity: note.velocity, ...(moved ? { start } : {}) });
+      groups.set(note.clip.clip_id, patches);
+      changed_notes++;
+    });
+    if (groups.size > 128) throw new IntegrationError('invalid_input', 'performance_range_too_large');
+    if (changed_notes) {
+      await this.adapter.call('desktop_edit', {
+        action: 'apply', track_id: input.track_id, expected_revision: state.revision,
+        steps: Array.from(groups, ([clip_id, notes]) => ({ op: 'clip_note_patch', clip_id, notes })),
+      }, input.expected_revision);
+    }
+    return { track_id: input.track_id, action: input.action, changed_notes,
+      range: { start_beat: range.start_beat, end_beat: range.end_beat },
+      ...(changed_notes ? {} : { no_op_reason: 'no_changed_notes' }) };
+  }
+
   private async handleMixTool(input: any): Promise<any> {
     if (input.action === 'apply_style_mix') {
+      if (input.automation !== undefined) throw new IntegrationError('invalid_input', 'automation_requires_mix_update');
       const profile = await this.styles.get(input.style_id);
       const sum = await this.summary({ include_notes: false });
       const applied: Array<{ track_id: string; role: string; volume_db: number; pan: number }> = [];
@@ -3509,7 +3588,8 @@ export class MusicService {
         k_weighted_lufs: masterAudio.k_weighted_lufs, spectrum_bands: masterAudio.spectrum_bands,
         spectral_centroid_hz: masterAudio.spectral_centroid_hz, stereo_width: masterAudio.stereo_width,
       } : null,
-      stems, suggested_mix_deltas: suggestedMixDeltas, ...(ensemble ? { ensemble_balance: ensemble } : {}),
+      stems, band_overlap: stemBandOverlap(stems.filter(stem => stem.spectrum_bands)),
+      suggested_mix_deltas: suggestedMixDeltas, ...(ensemble ? { ensemble_balance: ensemble } : {}),
     });
   }
 
@@ -3710,7 +3790,10 @@ export class MusicService {
       const scope = lifecycle === 'close' && !currentSession ? this.closedSession : currentSession;
       const key = tracksWrites && operation_id ? JSON.stringify([scope, operation_id]) : undefined;
       const arrangerStage = name === 'music_arrange' && parsed.action === 'apply_arranger_stage';
-      const revisionBound = arrangerStage || name === 'music_revise' && ['range_replace','connect_phrase'].includes(parsed.action) || (name === 'music_arrange' && ['desktop_edit', 'adjust_velocity', 'apply_bass_preview'].includes(parsed.action));
+      const revisionBound = arrangerStage ||
+        name === 'music_revise' && ['range_replace', 'connect_phrase', ...performanceActions].includes(parsed.action) ||
+        ['music_mix', 'music_mix_update'].includes(name) && parsed.automation !== undefined ||
+        name === 'music_arrange' && ['desktop_edit', 'adjust_velocity', 'apply_bass_preview'].includes(parsed.action);
       const signature = key ? requestSignature(revisionBound
         ? [name, scope, expected_revision, payload]
         : [name, ['open', 'reopen'].includes(lifecycle ?? '') ? session_id : undefined, payload]) : '';
@@ -3756,7 +3839,7 @@ export class MusicService {
         const midiWrite = ['music_midi_edit', 'music_midi_range_replace', 'music_revise'].includes(name) ||
           name === 'music_arrange' || name === 'music_batch' && currentRevision > initialRevision;
         const desktopWrite = this.adapter.supportsDesktopEdits() && (name === 'music_mix' ||
-          name === 'music_sound' && parsed.action === 'bind' || name === 'music_project' && parsed.action === 'save');
+          name === 'music_sound' && parsed.action === 'bind' || name === 'music_project' && ['save', 'set_timeline'].includes(parsed.action));
         const result = tracksWrites && (midiWrite || desktopWrite) && dispatched && typeof dispatched === 'object'
           ? { ...dispatched, revision: currentRevision } : dispatched;
         const updatedSession = this.currentSessionId();
@@ -4092,18 +4175,23 @@ export class MusicService {
       }
       case 'music_set_timeline': {
         const t = validateTimeline(input);
-        if (t.meter_map) {
-          const first = t.meter_map[0]!;
-          if (first.beat !== 0 || first.numerator !== t.numerator || first.denominator !== t.denominator ||
-            t.meter_map.some((point, i, map) => i > 0 && point.beat <= map[i-1]!.beat))
-            throw new IntegrationError('invalid_input', 'invalid_meter_map');
-          if (this.adapter.getEngineKind() !== 'lite' || (await this.summary()).tracks.length)
-            throw new IntegrationError('precondition', 'meter_map_requires_empty_lite_project');
+        for (const key of ['tempo_map', 'meter_map'] as const) {
+          const map = input[key] as NonNullable<typeof t[typeof key]> | undefined;
+          if (map === undefined) continue;
+          if (this.adapter.getEngineKind() !== 'lite' || (await this.summary()).tracks.length) {
+            throw new IntegrationError('precondition', `${key}_requires_empty_lite_project`);
+          }
+          const first = map[0];
+          if (first && (first.beat !== 0 ||
+              ('bpm' in first ? first.bpm !== t.bpm : first.numerator !== t.numerator || first.denominator !== t.denominator) ||
+              map.some((point, i) => i > 0 && point.beat <= map[i - 1]!.beat))) {
+            throw new IntegrationError('invalid_input', `invalid_${key}`);
+          }
         }
-        return await this.adapter.call(
-          'timeline_set',
-          { bpm: t.bpm, numerator: t.numerator, denominator: t.denominator, ...(t.meter_map ? {meter_map:t.meter_map} : {}) },
-        );
+        return await this.adapter.call('timeline_set', {
+          bpm: t.bpm, numerator: t.numerator, denominator: t.denominator,
+          tempo_map: input.tempo_map, meter_map: input.meter_map,
+        }, input.expected_revision);
       }
       case 'music_create_track': {
         const created = await this.adapter.call('track_create', { kind: input.kind ?? 'midi', name: input.name });
@@ -4152,7 +4240,7 @@ export class MusicService {
         return { ...edited, written_range: { start_bar, end_bar } };
       }
       case 'music_midi_range_replace': {
-        const before = await this.summary({ include_notes: true });
+        const before = await this.summary({ include_notes: true, include_automation: true });
         const timeline = before.timeline ?? validateTimeline({});
         const range = rangeToSamples(timeline, input);
         const cc = input.cc ?? input.control_changes;
@@ -4173,7 +4261,7 @@ export class MusicService {
           }, input.expected_revision);
           r = { ...edited.steps[0], track_id: input.track_id, undoable: true };
         } else r = await this.adapter.call('midi_range_replace', reqBody);
-        const after = await this.summary({ include_notes: true });
+        const after = await this.summary({ include_notes: true, include_automation: true });
         const diffs = protectionDiff({
           before,
           after,
@@ -4192,6 +4280,15 @@ export class MusicService {
       }
       case 'music_mix_update': {
         const lite = this.adapter.getEngineKind() === 'lite';
+        if (input.automation !== undefined) {
+          if (!lite) throw new IntegrationError('unsupported', 'automation_requires_lite');
+          if (input.effect) throw new IntegrationError('invalid_input', 'automation_and_effect_require_separate_updates');
+          const state = await this.adapter.call('session_summary', { include_notes: false });
+          return await this.adapter.call('mix_set', {
+            track_id: input.track_id, gain_db: input.volume_db, pan: input.pan, mute: input.mute, solo: input.solo,
+            automation: input.automation, expected_revision: state.revision,
+          }, input.expected_revision);
+        }
         const params = Object.keys(input.effect?.params ?? {});
         if (!lite && (params.length > 1 || params.some(key => ['hp_freq', 'lp_freq', 'damping', 'pre_delay_ms'].includes(key)))) {
           throw new IntegrationError('unsupported', 'effect_params_require_lite', false, 'Use Lite for multiple effect parameters or for hp_freq, lp_freq, damping, and pre_delay_ms.');
@@ -4201,6 +4298,7 @@ export class MusicService {
           r = await this.adapter.call(
             'mix_set',
             { track_id: input.track_id, gain_db: input.volume_db, pan: input.pan, mute: input.mute, solo: input.solo },
+            input.expected_revision,
           );
         }
         if (input.effect) {
@@ -4425,7 +4523,7 @@ const legacyToolSchemas: Record<string, z.ZodTypeAny> = {
   music_open_project: z.object({ ...base, project_ref: z.string().min(1).optional() }),
   music_save_verify: z.object({ ...base }),
   music_close_project: z.object({ ...base }),
-  music_set_timeline: z.object({ ...base, bpm: z.number(), numerator: z.number().int(), denominator: z.number().int() }),
+  music_set_timeline: z.object({ ...base, bpm: z.number(), numerator: z.number().int(), denominator: z.number().int(), tempo_map: tempoMap, meter_map: meterMap }),
   music_create_track: z.object({ ...base, kind: z.enum(['midi', 'audio']).default('midi'), name: z.string().optional() }),
   music_bind_sound: z.object({
     ...base,
@@ -4452,6 +4550,7 @@ const legacyToolSchemas: Record<string, z.ZodTypeAny> = {
   music_mix_update: z.object({
     ...base,
     track_id: id,
+    automation: automationLanes,
     volume_db: z.number().optional(),
     pan: z.number().optional(),
     mute: z.boolean().optional(),
@@ -4524,8 +4623,8 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
     bpm: z.number().optional(),
     numerator: z.number().int().optional(),
     denominator: z.number().int().optional(),
-    meter_map: z.array(z.object({ beat: z.number().finite().nonnegative(), numerator: z.number().int().min(1).max(64),
-      denominator: z.number().int().min(1).max(64).refine(n => (n & (n - 1)) === 0) }).strict()).min(1).max(128).optional(),
+    tempo_map: tempoMap.describe('Empty Lite only. Omit to preserve, use [] to clear, or pass a replacement map.'),
+    meter_map: meterMap.describe('Empty Lite only. Omit to preserve, use [] to clear, or pass a replacement map.'),
     checkpoint_id: z.string().optional(),
     rearrangement_only: z.boolean().optional(),
     full_project: z.boolean().optional(),
@@ -4764,6 +4863,7 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
       'range_replace',
       'connect_phrase',
       'humanize',
+      ...performanceActions,
       'swing',
       'transpose',
       'reharmonize',
@@ -4776,6 +4876,16 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
     cc: z.array(ccEvent).optional(),
     control_changes: z.array(ccEvent).optional(),
     breath_after: z.array(z.number().finite().nonnegative()).max(128).optional(),
+    direction: z.enum(['down', 'up', 'alternate']).optional(),
+    spread_beats: z.number().min(0).max(1).optional(),
+    spread_ms: z.number().min(0).max(500).optional(),
+    velocity_taper: z.number().min(0).max(1).optional(),
+    shape: z.enum(['linear', 'crescendo', 'diminuendo', 'arch', 'swell', 'fade_out']).optional(),
+    start_velocity: z.number().int().min(1).max(127).optional(),
+    end_velocity: z.number().int().min(1).max(127).optional(),
+    shift_beats: z.number().min(-1).max(1).optional(),
+    shift_ms: z.number().min(-500).max(500).optional(),
+    pitches: z.array(z.number().int().min(0).max(127)).max(128).optional(),
     timing_jitter_beats: z.number().min(0).max(0.15).optional(),
     velocity_jitter: z.number().min(0).max(30).optional(),
     strum_beats: z.number().min(0).max(0.08).optional(),
@@ -4804,6 +4914,7 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
     action: z.enum(['update', 'apply_style_mix']).default('update'),
     track_id: id.optional(),
     style_id: z.string().optional(),
+    automation: automationLanes,
     volume_db: z.number().optional(),
     pan: z.number().optional(),
     mute: z.boolean().optional(),

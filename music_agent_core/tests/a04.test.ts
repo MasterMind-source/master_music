@@ -35,3 +35,49 @@ test("V2 feedback remains artifact and revision anchored; design records are app
   assert.deepEqual(await readdir(join(directory, "a04-task")), ["v1.md"]);
   assert.match(await readFile(join(directory, "a04-task", "v1.md"), "utf8"), /notes only/u);
 });
+
+test("Phase 2 preflight rejects map, automation, and unsafe performance writes in nested batches", async () => {
+  const { createMusicToolExecutor } = await import("../packages/pi-core/src/tool-executor.ts");
+  const memory = new MusicInvariantsMemory().updateTimeline({ bpm: 120, variable_tempo: true });
+  memory.lockScope({ target: "strings", start_bar: 8, end_bar: 16, reason: "approved" });
+  const mutations = [
+    { op: "music_project", action: "set_timeline", tempo_map: [] },
+    { op: "music_mix", action: "update", track_id: "strings", automation: [{ parameter: "gain_db", points: [] }] },
+    { op: "music_revise", action: "strum", track_id: "strings", start_bar: 8, end_bar: 9 },
+    { op: "music_revise", action: "velocity_curve", track_id: "strings", start_bar: 8, end_bar: 9 },
+    { op: "music_revise", action: "groove_shift", track_id: "strings", start_seconds: 64, end_seconds: 65 },
+  ];
+  for (const mutation of mutations) {
+    assert.ok(checkLockedScopeViolation(memory, mutation.op, mutation)?.blocked);
+    const params = { steps: [{ op: "music_batch", steps: [{ tool: mutation.op, arguments: mutation }] }] };
+    const result = await createMusicToolExecutor(memory)("music_batch", params,
+      { operation: "batch", input: params }, async () => assert.fail("a rejected batch must not dispatch"));
+    assert.equal(result.error_code, "locked_scope_violation");
+  }
+  assert.equal(checkLockedScopeViolation(memory, "music_revise",
+    { action: "groove_shift", track_id: "strings", start_bar: 16, end_bar: 17 }), undefined);
+});
+
+test("Phase 2 diagnostic projections keep 16 tracks and fit the UTF-8 budget", async () => {
+  const { compactToolPayload } = await import("../packages/pi-core/src/context-optimizer.ts");
+  const tracks = Array.from({ length: 16 }, (_, i) => ({ track_id: `track-${i}`, name: "小提琴".repeat(80),
+    notes: Array.from({ length: 100 }, () => ({ start: 0, pitch: 60, length: 1, velocity: 80 })),
+    automation_summary: { has_automation: true, active_parameters: ["gain_db"] },
+  }));
+  const fact = { evidence_layer: "fact", k_weighted_lufs: -20, spectral_centroid_hz: 440 };
+  const section_profile = Array.from({ length: 20 }, (_, i) =>
+    ({ ...fact, name: "段落".repeat(50), start_bar: i, end_bar: i + 1 }));
+  const band_overlap = [{ evidence_layer: "fact", band: "low_mid", start_hz: 250, end_hz: 800, pairs: [] }];
+  const cases = [
+    ["music_inspect", { tracks, timeline: { tempo_map: Array.from({ length: 128 }, (_, beat) => ({ beat, bpm: 120 })) } }],
+    ["music_analyze", { stems: tracks.map(track => ({ ...track, ...fact })), band_overlap, blocking_flags: [], suggested_mix_deltas: [] }],
+    ["music_analyze", { per_section: section_profile, section_profile, macro_metrics: { raw: "乐".repeat(30_000) } }],
+  ] as const;
+  const projected = cases.map(([tool, payload]) => compactToolPayload(tool, payload));
+  for (const result of projected) assert.ok(Buffer.byteLength(JSON.stringify(result)) < 24 * 1024);
+  assert.equal((projected[0]!.tracks as unknown[]).length, 16);
+  assert.equal((projected[0]!.timeline as { tempo_map_count: number }).tempo_map_count, 128);
+  assert.equal((projected[1]!.stems as unknown[]).length, 16);
+  assert.deepEqual(projected[1]!.band_overlap, band_overlap);
+  assert.equal((projected[2]!.section_profile as unknown[]).length, 20);
+});

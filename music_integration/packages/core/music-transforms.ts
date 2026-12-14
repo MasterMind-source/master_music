@@ -19,6 +19,58 @@ function mulberry32(seed: number): () => number {
   };
 }
 
+function chordOnsets(notes: Note[]) {
+  const sorted = notes.map((n, idx) => ({ n, idx })).sort((a, b) => a.n.start - b.n.start || a.n.pitch - b.n.pitch);
+  const groups: (typeof sorted)[] = [];
+  for (const item of sorted) {
+    const last = groups.at(-1);
+    if (last && item.n.start - last[0]!.n.start <= 0.01) last.push(item);
+    else groups.push([item]);
+  }
+  return groups;
+}
+
+export type PerformanceEdit =
+  | { action: 'strum'; direction?: 'down' | 'up' | 'alternate'; spread_beats?: number; spread_ms?: number; velocity_taper?: number }
+  | { action: 'velocity_curve'; shape?: 'linear' | 'crescendo' | 'diminuendo' | 'arch'; start_velocity?: number; end_velocity?: number }
+  | { action: 'groove_shift'; shift_beats?: number; shift_ms?: number; pitches?: number[] };
+
+export function performanceNotes<T extends Note>(notes: T[], edit: PerformanceEdit,
+  range: { start_beat: number; end_beat: number }, shiftMs: (beat: number, ms: number) => number): T[] {
+  const velocity = (value: number) => clamp(Math.round(value), 1, 127);
+  if (edit.action === 'groove_shift') {
+    return notes.map(note => !edit.pitches || edit.pitches.includes(note.pitch)
+      ? { ...note, start: edit.shift_ms === undefined ? note.start + (edit.shift_beats ?? 0) : shiftMs(note.start, edit.shift_ms) }
+      : note);
+  }
+  if (edit.action === 'velocity_curve') {
+    const from = edit.start_velocity ?? (edit.shape === 'diminuendo' ? 100 : 64);
+    const to = edit.end_velocity ?? (edit.shape === 'diminuendo' ? 64 : 100);
+    return notes.map(note => {
+      const progress = clamp((note.start - range.start_beat) / (range.end_beat - range.start_beat), 0, 1);
+      const weight = edit.shape === 'arch' ? 4 * progress * (1 - progress) :
+        edit.shape === 'crescendo' || edit.shape === 'diminuendo' ? progress ** 2 : progress;
+      return { ...note, velocity: velocity(from + (to - from) * weight) };
+    });
+  }
+  const result = [...notes];
+  let chord = 0;
+  for (const group of chordOnsets(notes)) {
+    if (group.length < 2) continue;
+    const reverse = edit.direction === 'up' || (edit.direction === 'alternate' && chord % 2 === 1);
+    chord++;
+    group.sort((a, b) => (reverse ? -1 : 1) * (a.n.pitch - b.n.pitch));
+    group.forEach(({ idx }, i) => {
+      const note = notes[idx]!;
+      const fraction = i / (group.length - 1);
+      result[idx] = { ...note,
+        start: edit.spread_ms === undefined ? note.start + fraction * (edit.spread_beats ?? 0) : shiftMs(note.start, fraction * edit.spread_ms),
+        velocity: velocity(note.velocity * (1 - fraction * (edit.velocity_taper ?? 0))) };
+    });
+  }
+  return result;
+}
+
 export interface HumanizeOptions {
   timing_jitter_beats?: number;
   velocity_jitter?: number;
@@ -36,29 +88,12 @@ export function humanizeNotes(notes: Note[], opts: HumanizeOptions = {}): Note[]
   const loBeat = opts.start_beat ?? 0;
   const hiBeat = opts.end_beat ?? Number.POSITIVE_INFINITY;
 
-  // Group near-simultaneous notes by quantized onset to apply clean upward strum if requested
-  const sorted = notes.map((n, idx) => ({ n, idx })).sort((a, b) => a.n.start - b.n.start || a.n.pitch - b.n.pitch);
   const strumOffsets = new Map<number, number>();
   if (strum > 0) {
-    let group: Array<{ n: Note; idx: number }> = [];
-    const flush = () => {
-      if (group.length > 1) {
-        group.sort((a, b) => a.n.pitch - b.n.pitch);
-        for (let i = 0; i < group.length; i += 1) {
-          strumOffsets.set(group[i]!.idx, i * strum);
-        }
-      }
-      group = [];
-    };
-    for (const item of sorted) {
-      if (!group.length || Math.abs(item.n.start - group[0]!.n.start) <= 0.01) {
-        group.push(item);
-      } else {
-        flush();
-        group.push(item);
-      }
+    for (const group of chordOnsets(notes)) {
+      group.sort((a, b) => a.n.pitch - b.n.pitch);
+      group.forEach(({ idx }, i) => strumOffsets.set(idx, i * strum));
     }
-    flush();
   }
 
   return notes.map((n, idx) => {

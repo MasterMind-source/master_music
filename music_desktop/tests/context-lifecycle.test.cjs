@@ -2719,3 +2719,19 @@ test("desktop sends skills dynamically, loads locally and excludes skill calls f
   assert.equal(resultText(reloaded, "after-fold"), firstBody);
   assert.equal(sys(reloaded), sys(initial));
 });
+
+test("active gain automation prevents a static fader shortcut confirmation", async () => {
+  const { confirmedGainReply, exactGainEdit, missingReceipt } = await import("../src/chat-verification.ts");
+  const automation_summary = { has_automation: true, active_parameters: ["gain_db"], overrides_static_after_first_point: true };
+  const track = { track_id: "p", name: "钢琴", volume_db: -4 };
+  const state = { revision: 1, track_count: 1, tracks: [track] };
+  const automated = { ...state, tracks: [{ ...track, automation_summary }] };
+  const text = "把钢琴降 2 dB";
+  const call = { name: "music_mix", arguments: { action: "update", track_id: "p", volume_db: -6 } };
+  const receipt = { status: "succeeded", revision: 2, mix: { gain_db: -6 } };
+  assert.equal(exactGainEdit(text, automated), undefined);
+  assert.equal(confirmedGainReply(text, automated, call, receipt, "concise"), undefined);
+  assert.equal(confirmedGainReply(text, state, call, { ...receipt, automation_summary }, "concise"), undefined);
+  assert.match(missingReceipt(text, "已将音量调低 2 dB", automated, [call]), /首个控制点/);
+  assert.equal(missingReceipt(text, "已将静态推子调低 2 dB，首点之后由增益自动化覆盖。", automated, [call]), undefined);
+});

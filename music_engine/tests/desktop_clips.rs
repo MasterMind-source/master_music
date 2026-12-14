@@ -111,9 +111,9 @@ fn clip_audio_and_midi_follow_the_project_tempo_and_meter() {
     let dir = tempfile::tempdir().unwrap();
     let mut c = Client::new(dir.path());
     c.create();
+    c.ok(json!({"op":"timeline_set","tempo_map":[{"beat":0,"bpm":120},{"beat":3,"bpm":60}],"meter_map":[{"beat":0,"numerator":3,"denominator":4},{"beat":3,"numerator":4,"denominator":4}]}));
     let t = c.track("midi");
     c.bind(&t, "gm.piano");
-    c.ok(json!({"op":"timeline_set","tempo_map":[{"beat":0,"bpm":120},{"beat":3,"bpm":60}],"meter_map":[{"beat":0,"numerator":3,"denominator":4},{"beat":3,"numerator":4,"denominator":4}]}));
     let clip = c.ok(json!({"op":"clip_create","track_id":t,"start":3,"length":4}));
     let rev = c.ok(json!({"op":"session_summary"}))["revision"].clone();
     c.ok(

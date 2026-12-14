@@ -172,6 +172,7 @@ export interface MusicInvariantsSnapshot {
   readonly key: string;
   readonly key_unspecified?: boolean;
   readonly variable_meter?: boolean;
+  readonly variable_tempo?: boolean;
   readonly mode: "major" | "minor";
   readonly bpm: number;
   readonly meter: { readonly numerator: number; readonly denominator: number };
@@ -314,6 +315,7 @@ export class MusicInvariantsMemory {
   private key = "C";
   private keyUnspecified = true;
   private variableMeter = false;
+  private variableTempo = false;
   private mode: "major" | "minor" = "major";
   private bpm = 120;
   private meter = { numerator: 4, denominator: 4 };
@@ -347,6 +349,7 @@ export class MusicInvariantsMemory {
 
   updateTimeline(input: {
     variable_meter?: boolean;
+    variable_tempo?: boolean;
     key?: string;
     mode?: "major" | "minor";
     bpm?: number;
@@ -354,6 +357,7 @@ export class MusicInvariantsMemory {
     denominator?: number;
     total_bars?: number;
   }): this {
+    if (typeof input.variable_tempo === "boolean") this.variableTempo = input.variable_tempo;
     if (typeof input.variable_meter === "boolean") this.variableMeter = input.variable_meter;
     if (typeof input.key === "string" && input.key.trim()) { this.key = input.key.trim(); this.keyUnspecified = false; }
     if (input.mode === "major" || input.mode === "minor") this.mode = input.mode;
@@ -424,6 +428,7 @@ export class MusicInvariantsMemory {
       this.clearLocks();
       this.keyUnspecified = true;
       this.variableMeter = false;
+      this.variableTempo = false;
       this.trackRoles.clear();
       this.roleMap = {};
       this.transitions.clear();
@@ -702,6 +707,7 @@ export class MusicInvariantsMemory {
       schema_version: 2 as const,
       key: this.key,
       ...(this.keyUnspecified ? { key_unspecified: true } : {}),
+      ...(this.variableTempo ? { variable_tempo: true } : {}),
       ...(this.variableMeter ? { variable_meter: true } : {}),
       mode: this.mode,
       bpm: this.bpm,
@@ -794,6 +800,7 @@ export class MusicInvariantsMemory {
     mem.keyUnspecified = raw.key_unspecified === true;
     mem.updateTimeline({
       variable_meter: raw.variable_meter === true,
+      variable_tempo: raw.variable_tempo === true,
       key: !raw.key_unspecified && typeof raw.key === "string" ? raw.key : undefined,
       mode: raw.mode === "major" || raw.mode === "minor" ? raw.mode : undefined,
       bpm: typeof raw.bpm === "number" ? raw.bpm : undefined,

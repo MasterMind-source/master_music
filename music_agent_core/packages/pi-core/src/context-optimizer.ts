@@ -17,7 +17,7 @@ export interface CacheStableContextResult extends FoldResult {
   readonly cacheStableSystemPrefix: boolean;
 }
 
-const COMPACT_DROP_KEYS = new Set(["notes", "cc", "control_changes", "raw", "debug"]);
+const COMPACT_DROP_KEYS = new Set(["notes", "cc", "control_changes", "raw", "debug", "automation"]);
 const AUDIO_METRIC_KEYS = ["k_weighted_lufs", "spectrum_bands", "spectral_centroid_hz", "stereo_width"];
 const MIDI_METRIC_KEYS = ["concurrent_harmonic_tracks_avg", "concurrent_harmonic_tracks_max"];
 const ANALYSIS_EVIDENCE_KEYS = [
@@ -38,6 +38,15 @@ function boundedInspect(value: unknown, depth = 0): unknown {
   const priority = entries.filter(([key]) => ["session_id", "revision", "track_id", "name", "role", "timeline", "tracks", "note_count", "cc_count", "error_code", "recovery_hint"].includes(key));
   const other = entries.filter((entry) => !priority.includes(entry));
   return Object.fromEntries([...priority, ...other].slice(0, 24).flatMap(([key, child]) => {
+    if (key === "tempo_map" && Array.isArray(child)) {
+      return [["tempo_map_count", child.length], [key, child.slice(0, 4).map(point => summarizeFields(point, ["beat", "bpm", "curve"]))]];
+    }
+    if (key === "automation_summary" && child && typeof child === "object") {
+      const summary = child as Record<string, unknown>;
+      return [[key, { has_automation: summary.has_automation, overrides_static_after_first_point: true,
+        active_parameters: Array.isArray(summary.active_parameters) ? summary.active_parameters.slice(0, 3) : [] }]];
+    }
+    if (key === "automation") return [];
     if (COMPACT_DROP_KEYS.has(key) && Array.isArray(child)) {
       return [[`${key}_count`, child.length], [key, child.slice(0, 16).map((event) => summarizeFields(event, EVENT_KEYS))]];
     }
@@ -428,6 +437,20 @@ function pickDefined(payload: Record<string, unknown>, keys: readonly string[]):
 
 function compactAnalysis(payload: Record<string, unknown>): Record<string, unknown> {
   const result = pickDefined(payload, ANALYZE_KEYS);
+  if (Array.isArray(payload.section_profile)) {
+    result.section_profile = payload.section_profile.slice(0, 32).map(section =>
+      summarizeFields(section, ["evidence_layer", "name", "start_bar", "end_bar", "k_weighted_lufs", "spectral_centroid_hz"]));
+    result.section_profile_count = payload.section_profile.length;
+  }
+  if (Array.isArray(payload.band_overlap)) {
+    result.band_overlap = payload.band_overlap.slice(0, 2).map(band => ({
+      ...summarizeFields(band, ["evidence_layer", "band", "start_hz", "end_hz"]),
+      pairs: Array.isArray(band.pairs) ? band.pairs.slice(0, 5).map((pair: Record<string, unknown>) => ({
+        ...summarizeFields(pair, ["overlap_fraction"]),
+        ...pickDefined(pair, ["track_ids", "energy_fractions", "rms_dbfs"]),
+      })) : [],
+    }));
+  }
   if (Array.isArray(payload.stems)) {
     result.stems = payload.stems.map(stem => {
       const { activity_windows_seconds: windows, note_evidence: evidence, spectrum_bands: bands,
@@ -532,7 +555,29 @@ export function compactToolPayload(toolName: string, payload: Record<string, unk
   const keys = Object.hasOwn(TOOL_PAYLOAD_KEYS, toolName) ? TOOL_PAYLOAD_KEYS[toolName] : undefined;
   const result = compact ? compact(payload) : keys ? pickDefined(payload, keys) : compactGeneric(toolName, payload);
   Object.assign(result, pickDefined(payload, [...ERROR_KEYS, "phrase_review"]));
-  return redactSecretsAndHostPaths(result) as Record<string, unknown>;
+  const clean = redactSecretsAndHostPaths(result) as Record<string, unknown>;
+  const budget = 24 * 1024;
+  const size = () => Buffer.byteLength(JSON.stringify(clean), "utf8");
+  if (!(["music_inspect", "music_session_summary", "music_analyze"].includes(toolName)) || size() < budget) return clean;
+  clean.payload_truncated = true;
+  // Retain one compact row per track and keep the new facts ahead of legacy detail.
+  for (const key of ["stems", "tracks", "per_section"]) {
+    if (!Array.isArray(clean[key])) continue;
+    clean[key] = clean[key].slice(0, 24).map(row => ({
+      ...summarizeFields(row, ["track_id", "name", "kind", "role", "note_count", "cc_count", "status",
+        "peak_dbfs", "rms_dbfs", "k_weighted_lufs", "spectral_centroid_hz", "start_bar", "end_bar"]),
+      ...pickDefined(row, ["automation_summary", "mix"]),
+    }));
+  }
+  const priority = new Set(["status", "timeline", "session_id", "revision", "tracks", "stems", "section_profile",
+    "band_overlap", "blocking_flags", "suggested_mix_deltas", "evidence_layer", "payload_truncated"]);
+  while (size() >= budget) {
+    const keys = Object.keys(clean).filter(key => key !== "payload_truncated");
+    keys.sort((a, b) => Number(priority.has(a)) - Number(priority.has(b)) ||
+      Buffer.byteLength(JSON.stringify(clean[b])) - Buffer.byteLength(JSON.stringify(clean[a])));
+    delete clean[keys[0]!];
+  }
+  return clean;
 }
 
 /**

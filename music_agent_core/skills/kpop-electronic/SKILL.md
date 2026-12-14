@@ -22,7 +22,7 @@ allow_implicit_invocation: true
 
 ## 3. 现代清脆混音与高频把关
 - **低频单声道居中、中高频拉开宽度**：底鼓、Sub/电贝斯与主 Hook 稳居中置；副合成器、高频扫弦/Arp 和打击小件适度向左右声像展开，拉开立体声宽度。
-- **频段洁癖**：借助 `music_analyze(stem_audit)` 核对各轨 `k_weighted_lufs`、6 段频谱和 `spectral_centroid_hz`：
+- **频段洁癖与段落反差核验**：借助 `form_audit` 的 `section_profile` 检查主歌、预副歌与 Drop 副歌的 `k_weighted_lufs` 和 `spectral_centroid_hz` 反差，再用 `music_analyze(stem_audit)` 的 6 段频谱与 `band_overlap` 精准查杀掩蔽：
   - 所有非低音乐器果断用 `music_mix` 的 `eq(hp_freq)` 切干净多余低频，防止淹没底鼓和贝斯；
   - 警惕多轨亮合成器叠加导致 `presence`（2–6 kHz）发刺，必要时对伴奏合成器微降 `presence` 或用 `lp_freq` 稍微收敛边缘，把最清亮的空气感留给主 Hook 和踩镲；
-  - 现代电子偏好极短或干燥的空间感——底鼓与贝斯保持干声，合成器与拍手只用低 `blend`、短 `room_size` 或带清晰 `pre_delay_ms` 的克制 `reverb`；总线只做轻柔 `limiter` 防削波，避免过度压缩把瞬态拍扁。
+  - 副歌爆发或 Drop 铺底可用 `music_mix` 的 `gain_db` / `pan` 自动化做干脆的段落能量拉升或声像展开，拍手/军鼓可用极轻 `music_revise(groove_shift)` 搭配 `pitches` 调出利落咬合；现代电子偏好极短或干燥的空间感——底鼓与贝斯保持干声，合成器与拍手只用低 `blend`、短 `room_size` 或带清晰 `pre_delay_ms` 的克制 `reverb`；总线只做轻柔 `limiter` 防削波，避免过度压缩把瞬态拍扁。

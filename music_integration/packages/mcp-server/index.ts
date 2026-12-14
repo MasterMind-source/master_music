@@ -23,10 +23,17 @@ const service = new MusicService({
 });
 const server = new McpServer({ name: 'music-integration', version: '0.2.0' });
 
+const descriptions: Record<string, string> = {
+  music_project: 'Manage projects and timelines. On an empty Lite project, omit a tempo or meter map to preserve it, pass [] to clear it, or supply a replacement starting at beat 0.',
+  music_inspect: 'Inspect a project. The summary includes its tempo map and each track’s active automation parameters.',
+  music_mix: 'Update track mix and, on Lite, merge automation by parameter lane. Empty points clear a lane. Gain and pan automation override static settings from their first point onward.',
+  music_revise: 'Revise MIDI. Lite strum, velocity_curve, and groove_shift edit flat tracks and Clips through undoable note transactions.',
+};
+
 for (const name of activeToolNames) {
   server.registerTool(
     name,
-    { description: `Music integration tool ${name}`, inputSchema: toolSchemas[name]! },
+    { description: descriptions[name] ?? `Music integration tool ${name}`, inputSchema: toolSchemas[name]! },
     async (args: any, extra: { signal?: AbortSignal }) => {
       try {
         const result = await service.invoke(name, args, extra.signal);

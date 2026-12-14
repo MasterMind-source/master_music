@@ -117,6 +117,14 @@ test('Lite renders the new ballad balance with more backing and no gain stacking
   const revision = service.adapter.getRevision();
   const audit = await service.invoke('music_analyze', { mode: 'stem_audit', start_bar: 0, end_bar: 8 });
   assert.equal(service.adapter.getRevision(), revision);
+  assert.deepEqual(audit.band_overlap.map(({ evidence_layer, band, start_hz, end_hz }: any) =>
+    [evidence_layer, band, start_hz, end_hz]), [['fact', 'low_mid', 250, 800], ['fact', 'presence', 2000, 6000]]);
+  assert.deepEqual(audit.blocking_flags, []);
+  assert.deepEqual(audit.suggested_mix_deltas, []);
+  for (const band of audit.band_overlap) {
+    assert.ok(band.pairs.length > 0 && band.pairs.length <= 5);
+    assert.ok(band.pairs.every((pair: any) => pair.overlap_fraction === Math.min(...pair.energy_fractions)));
+  }
   assert.ok(audit.passed && audit.master_audio.peak_dbfs < -2);
   const expected = { lead: -13, bass: -1, harmony: 5, drums: -2 };
   assert.deepEqual(Object.fromEntries(audit.stems.map((s: any) => [s.role, s.volume_db])), expected);

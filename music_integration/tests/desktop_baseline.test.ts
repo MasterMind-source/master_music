@@ -299,3 +299,78 @@ test('desktop baseline round-trips a four-bar piano project through V2 stdio', a
     }
   }
 });
+
+test('Phase 2 timeline, lane merge and undoable performance edits through Lite tools', async t => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), 'music-phase2-'));
+  const binary = process.env.HME_BINARY ?? path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine');
+  const service = new MusicService({ workspace, engineKind: 'lite', binary });
+  t.after(async () => {
+    await service.close();
+    await rm(workspace, { recursive: true, force: true });
+  });
+  await service.start();
+  await service.invoke('music_project', { action: 'create' });
+  const timeline = { action: 'set_timeline', bpm: 120, numerator: 4, denominator: 4 };
+  const tempo_map = [{ beat: 0, bpm: 120, curve: 'step' }, { beat: 2, bpm: 60, curve: 'step' }];
+  const meter_map = [{ beat: 0, numerator: 4, denominator: 4 }, { beat: 8, numerator: 3, denominator: 4 }];
+  const inspect = () => service.invoke('music_inspect', { view: 'summary' });
+  await service.invoke('music_project', { ...timeline, tempo_map, meter_map });
+  await service.invoke('music_project', timeline);
+  assert.deepEqual((await inspect()).timeline.tempo_map, tempo_map);
+  assert.deepEqual((await inspect()).timeline.meter_map, meter_map);
+  await service.invoke('music_project', { ...timeline, tempo_map: [], meter_map: [] });
+  assert.equal((await inspect()).timeline.tempo_map, undefined);
+  assert.equal((await inspect()).timeline.meter_map, undefined);
+  await service.invoke('music_project', { ...timeline, tempo_map });
+  const flat = await service.invoke('music_arrange', { action: 'create_track', name: 'Flat' });
+  const clipped = await service.invoke('music_arrange', { action: 'create_track', name: 'Clipped' });
+  await assert.rejects(service.invoke('music_project', { ...timeline, tempo_map: [] }), /tempo_map_requires_empty_lite_project/);
+
+  const gain = { parameter: 'gain_db', points: [{ beat: 1, value: -12 }] };
+  const pan = { parameter: 'pan', points: [{ beat: 0, value: 0.5 }] };
+  const mix = (automation: unknown[], expected_revision: number) => service.invoke('music_mix',
+    { action: 'update', track_id: flat.track_id, automation, expected_revision });
+  const expected = (await inspect()).revision;
+  await mix([gain, pan], expected);
+  await assert.rejects(mix([{ ...gain, points: [] }], expected), /stale_expected_revision/);
+  await mix([{ ...gain, points: [] }], expected + 1);
+  assert.deepEqual((await inspect()).tracks[0].automation_summary.active_parameters, ['pan']);
+
+  const notes = [60, 64, 67].map(pitch => ({ pitch, start: 2, length: 0.5, velocity: 80 }));
+  const cc = [{ controller: 11, beat: 2, value: 90, channel: 0 }];
+  await service.invoke('music_midi_edit', { track_id: flat.track_id, notes, cc });
+  const edit = async (track_id: string, edit_action: string, edit_steps: unknown[] = []) => {
+    const { session_id, revision } = await inspect();
+    return service.invoke('music_arrange', { action: 'desktop_edit', edit_action, track_id, edit_steps,
+      session_id, expected_revision: revision, operation_id: `phase2-${revision}-${edit_action}` });
+  };
+  await edit(clipped.track_id, 'apply', [
+    { op: 'clip_create', start: 2, length: 2 },
+    { op: 'clip_place', clip_id: '@created', source_offset: 2 },
+    { op: 'clip_notes', clip_id: '@created', notes, cc },
+  ]);
+  for (const { track_id } of [flat, clipped]) {
+    const query = async () => (await service.invoke('music_inspect', { view: 'clips', track_id })).clips[0];
+    for (const params of [
+      { action: 'strum', direction: 'down', spread_ms: 100, velocity_taper: 0.2 },
+      { action: 'velocity_curve', shape: 'linear', start_velocity: 60, end_velocity: 100 },
+      { action: 'groove_shift', shift_beats: 0.125, pitches: [67] },
+    ]) {
+      const before = await query();
+      const result = await service.invoke('music_revise', { ...params, track_id, start_beat: 2, end_beat: 4,
+        expected_revision: (await inspect()).revision });
+      assert.ok(result.changed_notes > 0);
+      const after = await query();
+      assert.deepEqual(after.cc, before.cc);
+      assert.equal(after.source_offset, before.source_offset);
+      if (track_id === clipped.track_id) assert.deepEqual([after.start, after.length], [before.start, before.length]);
+      if (params.action === 'strum') assert.ok(Math.abs(after.notes.find((note: any) => note.pitch === 67).start - 2.1) < 1e-9);
+      if (params.action === 'groove_shift') assert.deepEqual(after.notes.find((note: any) => note.pitch === 60),
+        before.notes.find((note: any) => note.pitch === 60));
+      await edit(track_id, 'undo');
+      assert.deepEqual(await query(), before);
+      await edit(track_id, 'redo');
+      assert.deepEqual(await query(), after);
+    }
+  }
+});

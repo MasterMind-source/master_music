@@ -1,7 +1,7 @@
 import { createSkillStore, createTurnSkills, musicSkillTool } from "../../music_agent_core/packages/pi-core/src/skills.ts";
 import type { CreationMode } from "./composer-options";
 import { lifecycle } from "./lifecycle.ts";
-import { confirmedGainReply, exactGainEdit, matchesVelocityPlan, missingReceipt, requestedGain, requestedVelocity, type Operation, type TurnSnapshot } from "./chat-verification.ts";
+import { confirmedGainReply, exactGainEdit, hasGainAutomation, matchesVelocityPlan, missingReceipt, requestedGain, requestedVelocity, type Operation, type TurnSnapshot } from "./chat-verification.ts";
 import { hasWriteFingerprint, programTool, PROGRAM, runProgram, writeFingerprint } from "./ptc.ts";
 import { fork, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -151,7 +151,7 @@ function failureError(failure: ChatFailure, text?: string) {
 }
 
 function confirmedVolume(name: string, args: Record<string, unknown>, body: Record<string, unknown>) {
-  if (name !== "music_mix" || typeof args.volume_db !== "number") return;
+  if (name !== "music_mix" || hasGainAutomation(body) || typeof args.volume_db !== "number") return;
   const gain = (body.mix as { gain_db?: number } | undefined)?.gain_db;
   if (typeof gain === "number" && Number.isFinite(gain)) return gain;
 }

@@ -961,8 +961,11 @@ function App() {
     setMentionPopup(false);
     setMentionIndex(0);
     requestAnimationFrame(() => {
-      composer.current?.focus();
-      composer.current?.setSelectionRange(nextCaret, nextCaret);
+      const input = composer.current;
+      if (activeId.current === task.id && input?.value === nextDraft) {
+        input.focus();
+        input.setSelectionRange(nextCaret, nextCaret);
+      }
     });
   }
   useEffect(() => {

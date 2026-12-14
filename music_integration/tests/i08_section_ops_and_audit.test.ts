@@ -502,3 +502,28 @@ test('form WAV follows the project meter and tempo changes through the last retu
     export_meta:{bpm:120,numerator:4,denominator:4,tail_exclude_seconds:0}});
   assert.deepEqual(audit.per_section.map(s=>s.wav_metrics?.analyzed_seconds),[2,1.5,4]);
 });
+
+test('Phase 2 form profile measures channel-aware LUFS and section spectrum', () => {
+  const timeline = { bpm: 120, numerator: 4, denominator: 4, sample_rate: 48000 };
+  const sections = [{ name: 'Verse', start_bar: 0, end_bar: 1 }, { name: 'Chorus', start_bar: 1, end_bar: 2 }];
+  const summary = { timeline, tracks: [], session_id: 's', revision: 1, dirty: false };
+  const wavBuffer = makeSineWav([{ durationSec: 2, amp: 0.1, freq: 440 }, { durationSec: 2, amp: 0.5, freq: 3000 }]);
+  const { section_profile: profile } = analyzeFormAudit(summary, { sections, wavBuffer });
+  assert.deepEqual(profile?.map(({ name, start_bar, end_bar, evidence_layer }) => ({ name, start_bar, end_bar, evidence_layer })),
+    sections.map(section => ({ ...section, evidence_layer: 'fact' })));
+  assert.ok(Math.abs(profile![0]!.spectral_centroid_hz! - 440) < 5);
+  assert.ok(Math.abs(profile![1]!.spectral_centroid_hz! - 3000) < 5);
+  assert.ok(profile![0]!.k_weighted_lufs! < profile![1]!.k_weighted_lufs!);
+  assert.equal(analyzeFormAudit(summary, { sections }).section_profile, undefined);
+});
+
+test('Phase 2 protection detects unexpected automation changes on any track', async () => {
+  const { protectionDiff } = await import('../packages/core/protection.js');
+  const before = { tracks: [{ track_id: 'target' }, { track_id: 'other' }] };
+  for (const track_id of ['target', 'other']) {
+    const after = structuredClone(before);
+    Object.assign(after.tracks.find(track => track.track_id === track_id)!, { automation: [{ parameter: 'pan', points: [{ beat: 0, value: 0.5 }] }] });
+    const diff = protectionDiff({ before, after, targetTrackId: 'target', startBeat: 0, endBeat: 4 });
+    assert.equal(diff.find(item => item.kind === 'mix')?.passed, false);
+  }
+});

@@ -61,7 +61,9 @@ export function createMusicToolExecutor(
       const arrangerStage = tool === "music_arrange" && params.action === "apply_arranger_stage";
       const isPackApply = (name: string, input: Record<string, unknown>) => name === "music_sound" && input.action === "pack_apply";
       const packApply = isPackApply(tool, params);
-      const explicitOperation = arrangerStage || packApply;
+      const performanceEdit = tool === "music_revise" && ["strum", "velocity_curve", "groove_shift"].includes(String(params.action));
+      const automationEdit = tool === "music_mix" && params.automation !== undefined;
+      const explicitOperation = arrangerStage || packApply || performanceEdit || automationEdit;
       const expectedRevision = request.expected_revision ?? (explicitOperation && typeof params.expected_revision === "number" ? params.expected_revision : undefined);
       const operationId = explicitOperation && typeof params.operation_id === "string" ? params.operation_id : request.operation_id ?? request.operationId ?? "";
       const reply = (status: CapabilityResponse["status"], code: string, category: string, fields: Record<string, unknown> = {}): CapabilityResponse =>

@@ -105,9 +105,11 @@ export function protectionDiff(i: ProtectionInput): ProtectionDiff[] {
   diffs.push({
     kind: 'mix',
     passed:
+      stable(targetB?.automation) === stable(targetA?.automation) &&
+      nonTargets.every(t => stable(t.automation) === stable(nonAfter.find(x => x.track_id === t.track_id)?.automation)) &&
       stable(targetB?.mix) === stable(targetA?.mix) &&
       nonTargets.every((t) => stable(t.mix) === stable(nonAfter.find((x) => x.track_id === t.track_id)?.mix)),
-    details: 'mix state preserved',
+    details: 'mix and automation preserved',
   });
 
   diffs.push({

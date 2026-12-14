@@ -1,5 +1,11 @@
 // Only derive obligations that can be checked against the editor's own receipts.
-type Track = { track_id: string; name: string; kind?: string; volume_db?: number };
+type AutomationSummary = { active_parameters?: readonly string[] };
+type Track = { track_id: string; name: string; kind?: string; volume_db?: number; automation_summary?: AutomationSummary };
+
+export function hasGainAutomation(value: { automation_summary?: unknown } | null | undefined): boolean {
+  const summary = value?.automation_summary as AutomationSummary | undefined;
+  return Array.isArray(summary?.active_parameters) && summary.active_parameters.includes("gain_db");
+}
 type BarRange = { start_bar: number; end_bar: number };
 export type TurnSnapshot = {
   revision: number;
@@ -115,6 +121,9 @@ export function missingReceipt(text: string, answer: string, snapshot: TurnSnaps
   const gains = receipts.flatMap(c => c.name === "music_mix" ? [c.arguments] :
     c.name === "music_batch" && Array.isArray(c.arguments.steps) ? c.arguments.steps.filter(s => s?.op === "music_mix_update" || s?.op === "mix_update") : []);
   const lastGain = gains.reverse().find(g => typeof g.volume_db === "number" && (!track || g.track_id === track.track_id));
+  if (hasGainAutomation(track) && claimsGain && !/自动化|automation|静态|推子|fader/i.test(answer)) {
+    return "该轨的增益自动化从首个控制点起覆盖静态推子，请在确认中说明这一点";
+  }
   if (!lastGain || (expected !== undefined && Math.abs(expected - Number(lastGain.volume_db)) >= 1e-5)) return "没有收到与目标音轨和音量相符的成功回执";
 }
 
@@ -122,7 +131,7 @@ export function missingReceipt(text: string, answer: string, snapshot: TurnSnaps
 // place of another model response. Substring/alias resolution stays with the model.
 export function exactGainEdit(text: string, snapshot: TurnSnapshot) {
   const { match, track } = requestedGain(text, snapshot);
-  if (!track || !match || typeof track.volume_db !== "number" || !Number.isFinite(track.volume_db) ||
+  if (!track || hasGainAutomation(track) || !match || typeof track.volume_db !== "number" || !Number.isFinite(track.volume_db) ||
       !Number.isSafeInteger(snapshot.revision)) return;
   const selected = isSelectedGainTarget(match[1]);
   if (!selected && (match[1] !== track.name || snapshot.track_count !== snapshot.tracks?.length)) return;
@@ -139,7 +148,7 @@ export function confirmedGainReply(
   if (call.name !== "music_mix" || call.arguments.action !== "update" ||
       Object.keys(call.arguments).some(k => !["action", "track_id", "volume_db", "expected_revision"].includes(k)) ||
       (call.arguments.expected_revision !== undefined && call.arguments.expected_revision !== snapshot.revision) ||
-      receipt.status !== "succeeded" || receipt.error_code || receipt.recovery_condition || receipt.recovery_hint ||
+      hasGainAutomation(receipt) || receipt.status !== "succeeded" || receipt.error_code || receipt.recovery_condition || receipt.recovery_hint ||
       receipt.partial_failure || receipt.warnings || receipt.warning || receipt.payload_truncated ||
       receipt.revision !== snapshot.revision + 1) return;
   const edit = exactGainEdit(text, snapshot);

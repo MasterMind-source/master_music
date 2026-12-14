@@ -465,6 +465,10 @@ test('stem audit scans 14 stems individually, keeps factual metrics separate and
       assert.equal(stem.stereo_width, 0);
     }
   }
+  assert.deepEqual(first.band_overlap.map(({ evidence_layer, start_hz, end_hz }: any) =>
+    [evidence_layer, start_hz, end_hz]), [['fact', 250, 800], ['fact', 2000, 6000]]);
+  assert.ok(first.band_overlap.every(({ pairs }: any) => pairs.length === 5 &&
+    pairs.every(({ track_ids }: any) => !track_ids.includes('track-14'))));
   assert.equal(first.passed, false);
   assert.ok(first.blocking_flags.includes('stem_inaudible'));
   antiphase = true;

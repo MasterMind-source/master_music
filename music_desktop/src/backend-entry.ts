@@ -588,6 +588,7 @@ export async function openTask(
       sample_range: t.sample_range,
       preset_id: t.sound_binding?.preset_id,
       volume_db: t.mix?.volume_db,
+      automation_summary: t.automation_summary,
       mute: t.mix?.mute,
       solo: t.mix?.solo,
       pan: t.mix?.pan,
@@ -596,7 +597,9 @@ export async function openTask(
     return {
       revision: s.revision as number,
       bpm,
-      timeline: { bpm, numerator, denominator, ...(s.timeline.meter_map?.length ? { meter_map:s.timeline.meter_map } : {}) },
+      timeline: { bpm, numerator, denominator,
+        ...(s.timeline.tempo_map?.length ? { tempo_map: s.timeline.tempo_map } : {}),
+        ...(s.timeline.meter_map?.length ? { meter_map: s.timeline.meter_map } : {}) },
       ...(selection ? { selection, selection_detail: selectionDetail } : pick ? { selection_unavailable: true } : {}),
       track_count: s.tracks.length,
       tracks,
