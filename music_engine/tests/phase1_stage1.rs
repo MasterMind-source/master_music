@@ -220,36 +220,40 @@ fn words(out: &mut Vec<u8>, words: &[u16]) {
     out.extend(words.iter().flat_map(|word| word.to_le_bytes()));
 }
 
-fn label_font() -> oxisynth::SoundFont {
+fn label_font(include_drum_bank: bool, pitched_high_key: u8) -> Vec<u8> {
+    const SAMPLE_FRAMES: u32 = 4800;
     let mut info = b"INFO".to_vec();
     info.extend(chunk(b"ifil", &[2, 0, 1, 0]));
     let mut sdta = b"sdta".to_vec();
-    sdta.extend(chunk(b"smpl", &[0; 128]));
+    let mut pcm: Vec<u8> = (0..SAMPLE_FRAMES)
+        .flat_map(|i| {
+            let phase = std::f32::consts::TAU * 440. * i as f32 / RATE as f32;
+            ((phase.sin() * 12000.) as i16).to_le_bytes()
+        })
+        .collect();
+    pcm.extend([0; 92]);
+    sdta.extend(chunk(b"smpl", &pcm));
 
-    // Both banks share one instrument; preset range 0..=71 narrows 71..=79 to key 71.
+    // Both banks share one instrument, with separate preset key ranges.
     let mut phdr = Vec::new();
-    for (name, bank, bag) in [("Pitched", 0, 0), ("Drums", 128, 1), ("EOP", 0, 2)] {
+    let preset_count = if include_drum_bank { 2 } else { 1 };
+    let headers = [("Pitched", 0, 0), ("Drums", 128, 1)];
+    for (name, bank, bag) in
+        headers
+            .into_iter()
+            .take(preset_count)
+            .chain([("EOP", 0, preset_count as u16)])
+    {
         phdr.extend(name_field(name));
         words(&mut phdr, &[0, bank, bag, 0, 0, 0, 0, 0, 0]);
     }
     let mut pbag = Vec::new();
-    words(&mut pbag, &[0, 0, 2, 0, 4, 0]);
+    words(&mut pbag, &[0, 0, 2, 0, 4, 0][..(preset_count + 1) * 2]);
     let mut pgen = Vec::new();
-    words(
-        &mut pgen,
-        &[
-            43,
-            u16::from_le_bytes([0, 71]),
-            41,
-            0,
-            43,
-            u16::from_le_bytes([0, 71]),
-            41,
-            0,
-            60,
-            0,
-        ],
-    );
+    for high_key in [pitched_high_key, 71].into_iter().take(preset_count) {
+        words(&mut pgen, &[43, u16::from_le_bytes([0, high_key]), 41, 0]);
+    }
+    words(&mut pgen, &[60, 0]);
 
     let zones = [
         ("Zulu", 36, 36, 1),
@@ -277,7 +281,7 @@ fn label_font() -> oxisynth::SoundFont {
             &[43, u16::from_le_bytes([low, high]), 53, i as u16],
         );
         shdr.extend(name_field(name));
-        for value in [0u32, 48, 8, 40, RATE] {
+        for value in [0, SAMPLE_FRAMES, 8, SAMPLE_FRAMES - 8, RATE] {
             shdr.extend(value.to_le_bytes());
         }
         shdr.extend([60, 0]);
@@ -305,12 +309,12 @@ fn label_font() -> oxisynth::SoundFont {
     for list in [info, sdta, pdta] {
         body.extend(chunk(b"LIST", &list));
     }
-    oxisynth::SoundFont::load(&mut Cursor::new(chunk(b"RIFF", &body))).unwrap()
+    chunk(b"RIFF", &body)
 }
 
 #[test]
 fn sf2_labels_use_effective_zones_and_bound_sanitized_names() {
-    let font = label_font();
+    let font = oxisynth::SoundFont::load(&mut Cursor::new(label_font(true, 71))).unwrap();
     let pitched = font.preset_key_labels(0, 0, 4096).unwrap();
     assert_eq!(pitched.keys().copied().collect::<Vec<_>>(), [36, 71]);
     assert_eq!(pitched[&36], ["A", "Bravo", "Charlie"]);
@@ -330,4 +334,37 @@ fn sf2_labels_use_effective_zones_and_bound_sanitized_names() {
         oxisynth::sample_label(&format!("C:\\host\\..\t{}\n", "音".repeat(15))).unwrap(),
         "音".repeat(13)
     );
+}
+
+#[test]
+fn sf2_channel_nine_prefers_drum_bank_and_falls_back_to_bound_bank() {
+    // Key 41 is playable only in bank 128. Key 36 is playable in bank 0.
+    for (include_drum_bank, pitch) in [(false, 36), (true, 41)] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("kit.sf2"), label_font(include_drum_bank, 36)).unwrap();
+        let mut client = Client::new(root);
+        client.create();
+        let track = client.track("midi");
+        client.ok(json!({"op":"sound_register","sound_id":"sf2.kit","path":"kit.sf2"}));
+        client.ok(
+            json!({"op":"sound_bind","track_id":track,"sound_id":"sf2.kit",
+            "preset_id":"sf2.b0.p0","midi_channel":0}),
+        );
+        client.ok(json!({"op":"midi_edit","track_id":track,"notes":[
+            {"pitch":pitch,"start":0,"length":0.5,"velocity":96,"channel":9}
+        ]}));
+        for (op, path) in [("export_wav", "mix.wav"), ("export_stem", "stem.wav")] {
+            let mut request = json!({"op":op,"path":path,"end_samples":12000});
+            if op == "export_stem" {
+                request["track_id"] = json!(track);
+            }
+            client.ok(request);
+            let mut wav = hound::WavReader::open(root.join(path)).unwrap();
+            assert!(wav
+                .samples::<f32>()
+                .map(Result::unwrap)
+                .any(|v| v.abs() > 0.001));
+        }
+    }
 }

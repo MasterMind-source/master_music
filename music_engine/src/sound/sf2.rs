@@ -177,8 +177,10 @@ pub fn synth(
     .map_err(|_| "preset_load_failed")?;
     let id = s.add_font(font.clone(), false);
     for ch in 0..16 {
-        let b = if ch == 9 && channel != 9 { 128 } else { bank };
-        let _ = s.select_program(ch, id, b, program);
+        if ch == 9 && channel != 9 && s.select_program(ch, id, 128, program).is_ok() {
+            continue;
+        }
+        let _ = s.select_program(ch, id, bank, program);
     }
     s.select_program(channel, id, bank, program)
         .map_err(|_| "preset_load_failed")?;
