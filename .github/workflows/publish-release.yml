@@ -1,0 +1,44 @@
+name: Publish Release Assets
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "CI run ID containing desktop artifacts"
+        required: true
+        type: string
+      tag:
+        description: "Existing GitHub Release tag to attach assets to"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download CI artifacts and upload to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ inputs.run_id }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts upload
+          gh run download "$RUN_ID" --repo "${{ github.repository }}" --dir artifacts \
+            --name linux-desktop-deb \
+            --name native-desktop-macos-15 \
+            --name native-desktop-windows-2025
+          deb=$(find artifacts/linux-desktop-deb -type f -name '*.deb' -print -quit)
+          mac=$(find artifacts/native-desktop-macos-15 -type f -name '*.zip' -print -quit)
+          win=$(find artifacts/native-desktop-windows-2025 -type f -name '*Setup.exe' -print -quit)
+          ver="${TAG#v}"
+          ver="${ver%%-*}"
+          cp "$deb" "upload/$(basename "$deb")"
+          cp "$mac" "upload/Master-Music-${ver}-macos-arm64.zip"
+          cp "$win" "upload/$(basename "$win")"
+          ls -lh upload/
+          gh release upload "$TAG" --repo "${{ github.repository }}" --clobber upload/*
