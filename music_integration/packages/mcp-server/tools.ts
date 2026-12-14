@@ -121,6 +121,44 @@ const ccEvent = z.object({
   value: z.number().int().min(0).max(127),
   channel: z.number().int().min(0).max(15).optional(),
 });
+const pitchBendEvents = z.array(z.object({
+  beat: z.number().finite().min(0).max(1e12),
+  value: z.number().int().min(-8192).max(8191),
+  channel: z.number().int().min(0).max(15).optional(),
+}).strict()).max(8192).optional();
+const pitchBendPoints = z.array(z.object({
+  position: z.number().finite().min(0).max(1),
+  value: z.number().int().min(-8192).max(8191),
+}).strict()).min(2).max(128);
+const MAX_CURVE_EVENTS = 512;
+
+function samplePitchBendCurve(start: number, end: number, points: z.infer<typeof pitchBendPoints>, channel?: number) {
+  const ppq = 1920;
+  const first = Math.round(start * ppq);
+  const last = Math.round(end * ppq) - 1;
+  if (last <= first || !Number.isSafeInteger(last) || !Number.isSafeInteger(first) ||
+      first < 0 || points[0]!.position !== 0 || points.at(-1)!.position !== 1 ||
+      points.some((point, i) => i > 0 && point.position <= points[i - 1]!.position)) {
+    throw new IntegrationError('invalid_input', 'invalid_pitch_bend_curve');
+  }
+  const knots = new Map<number, number>();
+  for (const point of points) knots.set(first + Math.round(point.position * (last - first)), point.value);
+  const grid = new Set(knots.keys());
+  const steps = Math.min(MAX_CURVE_EVENTS - knots.size, Math.floor((last - first) / 60));
+  for (let n = 1; n < steps; n++) grid.add(first + Math.round(n * (last - first) / steps));
+  const values = [...knots.entries()];
+  const result: Array<{ beat: number; value: number; channel?: number }> = [];
+  let left = 0;
+  for (const tick of [...grid].sort((a, b) => a - b)) {
+    while (left + 1 < values.length - 1 && tick > values[left + 1]![0]) left++;
+    const [a, from] = values[left]!;
+    const [b, to] = values[left + 1]!;
+    const value = Math.round(from + (to - from) * (tick - a) / (b - a));
+    if (result.at(-1)?.value !== value) result.push({ beat: tick / ppq, value, ...(channel === undefined ? {} : { channel }) });
+  }
+  return result;
+}
+
 // Zero-based General MIDI programs for the Engine's built-in preset IDs.
 const GM_PRESET_PROGRAMS = new Map(Object.entries({
   'gm.piano': 0, 'gm.bright_piano': 1, 'gm.electric_piano': 4, 'gm.harpsichord': 6, 'gm.drawbar_organ': 16,
@@ -708,7 +746,11 @@ export class MusicService {
     } = {},
   ) {
     const include_notes = Boolean(opts.include_notes);
-    const r = await this.adapter.call('session_summary', { include_notes, ...(opts.include_automation && { include_automation: true }) });
+    const r = await this.adapter.call('session_summary', {
+      include_notes,
+      ...(opts.include_automation && { include_automation: true,
+        ...(this.adapter.supportsDelay() && { include_effects: true }) }),
+    });
     let out: any = { ...r, revision: this.adapter.getRevision(), timeline: { ...(r.timeline ?? {}), sample_rate: r.sample_rate ?? r.timeline?.sample_rate ?? 48000 } };
     if (this.referencedSessionId) out.session_id = this.referencedSessionId;
     if (include_notes && r.tracks?.some((t: any) => t.kind === 'midi' && (!Array.isArray(t.notes) || !Array.isArray(t.cc)))) {
@@ -744,7 +786,7 @@ export class MusicService {
       if (roles.size) this.roleMaps.set(out.session_id, roles);
     }
     if (opts.track_id) tracks = tracks.filter((t: any) => t.track_id === opts.track_id);
-    if (!include_notes) tracks = tracks.map(({ notes, cc, ...track }) => track);
+    if (!include_notes) tracks = tracks.map(({ notes, cc, pitch_bend, ...track }) => track);
     if (include_notes && slice) {
       tracks = tracks.map(track => sliceTrackEvents(track, slice.start_beat, slice.end_beat));
     }
@@ -762,6 +804,8 @@ export class MusicService {
         const ch = t.sound_binding?.midi_channel ?? 0;
         const notes: Note[] = Array.isArray(t.notes) ? t.notes : [];
         const cc: ControlChange[] = Array.isArray(t.cc) ? t.cc : [];
+        const bends = (t as TrackSummary).pitch_bend ?? [];
+        for (const bend of bends) maxBeat = Math.max(maxBeat, bend.beat);
         for (const n of notes) maxBeat = Math.max(maxBeat, n.start + n.length);
         return {
           index: idx,
@@ -772,6 +816,7 @@ export class MusicService {
           is_drums: ch === 9 || roles?.get(t.track_id) === 'drums' || /drum|perc|kit/i.test(String(t.name ?? '')),
           notes,
           cc,
+          ...(bends.length ? { pitch_bend: bends } : {}),
         };
       });
     return {
@@ -809,7 +854,7 @@ export class MusicService {
       const units = ['bar','beat'].filter(unit => input['start_'+unit] !== undefined || input['end_'+unit] !== undefined);
       if (units.length !== 1 || input.start_seconds !== undefined || input.end_seconds !== undefined ||
           !Number.isFinite(input['start_'+units[0]]) || !Number.isFinite(input['end_'+units[0]]) ||
-          !Number.isSafeInteger(expected_revision) || input.notes || input.cc || input.control_changes)
+          !Number.isSafeInteger(expected_revision) || input.notes || input.cc || input.control_changes || input.pitch_bend)
         throw new IntegrationError('invalid_input','connection_requires_range_and_revision');
       if (!this.adapter.supportsUndoableMidiRange())
         throw new IntegrationError('unavailable','undoable_range_required');
@@ -832,7 +877,7 @@ export class MusicService {
       });
       return {...applied,...receipt};
     }
-    if (action === 'range_replace') {
+    if (action === 'range_replace' || action === 'pitch_bend_curve') {
       return await this.dispatch('music_midi_range_replace', input);
     }
 
@@ -3767,6 +3812,12 @@ export class MusicService {
   private async execute(name: string, input: any, signal?: AbortSignal): Promise<any> {
     try {
       const parsed = parseToolInput(name, input);
+      if ((parsed.pitch_bend !== undefined || parsed.action === 'pitch_bend_curve' ||
+          name === 'music_inspect' && parsed.event_kind === 'pitch_bend' ||
+          parsed.edit_steps?.some((step: any) => step.pitch_bend !== undefined)) &&
+          !this.adapter.supportsPitchBend()) {
+        throw new IntegrationError('unavailable', 'pitch_bend_unavailable');
+      }
       if (this.opts.explicitCopyTargets) checkCopyScope(name, parsed);
       if (name === 'music_batch') checkBatchSteps(parsed.steps, this.opts.explicitCopyTargets);
       if (name === 'music_style' && referenceActions.includes(parsed.action)) return await this.handleStyleTool(parsed, signal);
@@ -3791,7 +3842,7 @@ export class MusicService {
       const key = tracksWrites && operation_id ? JSON.stringify([scope, operation_id]) : undefined;
       const arrangerStage = name === 'music_arrange' && parsed.action === 'apply_arranger_stage';
       const revisionBound = arrangerStage ||
-        name === 'music_revise' && ['range_replace', 'connect_phrase', ...performanceActions].includes(parsed.action) ||
+        name === 'music_revise' && ['range_replace', 'pitch_bend_curve', 'connect_phrase', ...performanceActions].includes(parsed.action) ||
         ['music_mix', 'music_mix_update'].includes(name) && parsed.automation !== undefined ||
         name === 'music_arrange' && ['desktop_edit', 'adjust_velocity', 'apply_bass_preview'].includes(parsed.action);
       const signature = key ? requestSignature(revisionBound
@@ -4211,10 +4262,12 @@ export class MusicService {
         const payload: any = { track_id: input.track_id };
         if (input.notes !== undefined) payload.notes = input.notes;
         if (input.cc !== undefined) payload.cc = input.cc;
+        if (input.pitch_bend !== undefined) payload.pitch_bend = input.pitch_bend;
+        if (input.clip_id !== undefined) payload.clip_id = input.clip_id;
         if (input.control_changes !== undefined && payload.cc === undefined) payload.cc = input.control_changes;
         const notes: Note[] = input.notes ?? [];
         const patches = notes.some(note => note.action === 'update' || note.action === 'delete');
-        const target = notes.length ? await this.summary({ track_id: input.track_id, include_notes: patches }) : undefined;
+        const target = notes.length || input.pitch_bend?.length ? await this.summary({ track_id: input.track_id, include_notes: patches }) : undefined;
         if (target) await this.validateSoundCandidates(target.tracks[0], notes);
         const previous = new Map<unknown, Note>(((target?.tracks[0]?.notes ?? []) as Note[]).map(note => [note.note_id, note]));
         let start = Infinity, end = 0, lastCc = -Infinity;
@@ -4226,9 +4279,9 @@ export class MusicService {
             end = Math.max(end, event.start + event.length);
           }
         }
-        for (const cc of (payload.cc ?? []) as ControlChange[]) {
-          start = Math.min(start, cc.beat);
-          lastCc = Math.max(lastCc, cc.beat);
+        for (const event of [...(payload.cc ?? []), ...(payload.pitch_bend ?? [])]) {
+          start = Math.min(start, event.beat);
+          lastCc = Math.max(lastCc, event.beat);
         }
         if (!target || !Number.isFinite(start)) return await this.adapter.call('midi_edit', payload);
         const timeline = validateTimeline(target.timeline);
@@ -4244,16 +4297,32 @@ export class MusicService {
         const timeline = before.timeline ?? validateTimeline({});
         const range = rangeToSamples(timeline, input);
         const cc = input.cc ?? input.control_changes;
-        const reqBody: any = { track_id: input.track_id, start: range.start_beat, end: range.end_beat, notes: input.notes ?? [] };
-        if (cc !== undefined) reqBody.cc = cc;
+        const curve = input.action === 'pitch_bend_curve';
+        if (curve && (input.notes !== undefined || cc !== undefined || input.pitch_bend !== undefined)) {
+          throw new IntegrationError('invalid_input', 'pitch_bend_curve_requires_points_only');
+        }
         const target = before.tracks.find((t: TrackSummary) => t.track_id === input.track_id) as TrackSummary | undefined;
-        await this.validateSoundCandidates(target, reqBody.notes);
-        const useUndo = input.action === 'range_replace' && this.adapter.supportsUndoableMidiRange();
+        const curveChannel = input.channel ?? target?.sound_binding?.midi_channel ?? 0;
+        const pitchBend = curve
+          ? samplePitchBendCurve(range.start_beat, range.end_beat, input.pitch_bend_points, curveChannel)
+          : input.pitch_bend;
+        const start = pitchBend === undefined ? range.start_beat : Math.round(range.start_beat * 1920) / 1920;
+        const end = pitchBend === undefined ? range.end_beat : Math.round(range.end_beat * 1920) / 1920;
+        const reqBody: any = { track_id: input.track_id, start, end };
+        if (input.notes !== undefined || pitchBend === undefined) reqBody.notes = input.notes ?? [];
+        if (cc !== undefined) reqBody.cc = cc;
+        if (pitchBend !== undefined) reqBody.pitch_bend = pitchBend;
+        if (curve) reqBody.pitch_bend_channel = curveChannel;
+        if (input.clip_id !== undefined) reqBody.clip_id = input.clip_id;
+        await this.validateSoundCandidates(target, reqBody.notes ?? []);
+        const canUndo = this.adapter.supportsUndoableMidiRange();
+        if (curve && !canUndo) throw new IntegrationError('unavailable', 'undoable_range_required');
+        const useUndo = (curve || input.action === 'range_replace') && canUndo;
         const clipTrack = (target?.clip_count ?? 0) > 0;
         let r;
-        if (useUndo && (!clipTrack || reqBody.notes.length && cc === undefined)) {
+        if (useUndo && (pitchBend !== undefined || !clipTrack || reqBody.notes.length && cc === undefined)) {
           const state = await this.adapter.call('session_summary', {});
-          const step = clipTrack ? { op: 'replace_range_notes', ...reqBody,
+          const step = clipTrack && pitchBend === undefined ? { op: 'replace_range_notes', ...reqBody,
             notes: (reqBody.notes as Note[]).map(n => ({ ...n, channel: n.channel ?? target?.sound_binding?.midi_channel ?? 0 })),
           } : { op: 'midi_range_edit', ...reqBody };
           const edited = await this.adapter.call('desktop_edit', {
@@ -4266,10 +4335,11 @@ export class MusicService {
           before,
           after,
           targetTrackId: input.track_id,
-          startBeat: range.start_beat,
-          endBeat: range.end_beat,
+          startBeat: start,
+          endBeat: end,
           artifactBefore: before.artifacts?.map((x: any) => x.artifact),
           preserveTargetCc: cc === undefined,
+          preserveTargetPitchBend: pitchBend === undefined,
         });
         return {
           ...r,
@@ -4280,6 +4350,12 @@ export class MusicService {
       }
       case 'music_mix_update': {
         const lite = this.adapter.getEngineKind() === 'lite';
+        if (input.effect?.effect_id === 'delay' && (!lite || !this.adapter.supportsDelay())) {
+          throw new IntegrationError('unsupported', 'delay_requires_lite', false, 'Use a Lite engine with delay support.');
+        }
+        if (input.effect?.effect_id === 'chorus' && (!lite || !this.adapter.supportsChorus())) {
+          throw new IntegrationError('unsupported', 'chorus_requires_lite', false, 'Use a Lite engine with chorus support.');
+        }
         if (input.automation !== undefined) {
           if (!lite) throw new IntegrationError('unsupported', 'automation_requires_lite');
           if (input.effect) throw new IntegrationError('invalid_input', 'automation_and_effect_require_separate_updates');
@@ -4538,6 +4614,8 @@ const legacyToolSchemas: Record<string, z.ZodTypeAny> = {
     notes: z.array(note).optional(),
     cc: z.array(ccEvent).optional(),
     control_changes: z.array(ccEvent).optional(),
+    pitch_bend: pitchBendEvents,
+    clip_id: id.optional(),
   }),
   music_midi_range_replace: z.object({
     ...base,
@@ -4545,6 +4623,8 @@ const legacyToolSchemas: Record<string, z.ZodTypeAny> = {
     notes: z.array(note).default([]),
     cc: z.array(ccEvent).optional(),
     control_changes: z.array(ccEvent).optional(),
+    pitch_bend: pitchBendEvents,
+    clip_id: id.optional(),
     ...rangeFields,
   }),
   music_mix_update: z.object({
@@ -4643,7 +4723,7 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
     track_name: z.string().min(1).max(256).optional(),
     clip_id: id.max(128).optional(),
     region_id: id.max(128).optional(),
-    event_kind: z.enum(['notes', 'cc']).optional(),
+    event_kind: z.enum(['notes', 'cc', 'pitch_bend']).optional(),
     offset: z.number().int().nonnegative().max(0xffffffff).optional(),
     limit: z.number().int().min(1).max(16).optional(),
     start_bar: z.number().min(0).optional(),
@@ -4791,7 +4871,7 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
       source_offset:z.number().finite().nonnegative().optional(),
       position_samples:z.number().int().nonnegative().optional(),offset_samples:z.number().int().nonnegative().optional(),
       length_samples:z.number().int().positive().optional(),
-      notes:z.array(z.record(z.unknown())).max(8192).optional(),cc:z.array(ccEvent).max(8192).optional(),
+      notes:z.array(z.record(z.unknown())).max(8192).optional(),cc:z.array(ccEvent).max(8192).optional(),pitch_bend:pitchBendEvents,
     }).strict()).max(128).optional(),
     kind: z
       .enum([
@@ -4815,6 +4895,8 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
     notes: z.array(note).optional(),
     cc: z.array(ccEvent).optional(),
     control_changes: z.array(ccEvent).optional(),
+    pitch_bend: pitchBendEvents,
+    clip_id: id.optional(),
     chords: z.array(z.string()).optional(),
     channel: z.number().int().min(0).max(15).optional(),
     beats_per_chord: z.number().positive().optional(),
@@ -4861,6 +4943,7 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
     ...base,
     action: z.enum([
       'range_replace',
+      'pitch_bend_curve',
       'connect_phrase',
       'humanize',
       ...performanceActions,
@@ -4875,6 +4958,10 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
     notes: z.array(note).optional(),
     cc: z.array(ccEvent).optional(),
     control_changes: z.array(ccEvent).optional(),
+    pitch_bend: pitchBendEvents,
+    clip_id: id.optional(),
+    pitch_bend_points: pitchBendPoints.optional(),
+    channel: z.number().int().min(0).max(15).optional(),
     breath_after: z.array(z.number().finite().nonnegative()).max(128).optional(),
     direction: z.enum(['down', 'up', 'alternate']).optional(),
     spread_beats: z.number().min(0).max(1).optional(),
@@ -4922,7 +5009,7 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
     effect: z
       .object({
         action: z.enum(['attach', 'set', 'remove']),
-        effect_id: id,
+        effect_id: id.describe('Effect ID. Lite supports delay with millisecond timing and stereo chorus.'),
         params: z.record(z.unknown()).optional(),
       })
       .optional(),
@@ -5034,7 +5121,7 @@ const requiredActionFields: Record<string, Record<string, string[]>> = {
   music_style: { arranger_get: ['arranger_id'], arranger_delete: ['arranger_id'], get_reference_bundle: ['bundle_id'],
     save_reference_bundle: ['preview_id'], invalidate_reference_bundles: ['source_sha256', 'analyzed_range_seconds', 'overrides'] },
   music_mix: { update: ['track_id'], apply_style_mix: ['style_id'] },
-  music_revise: { transpose: ['semitones'], reharmonize: ['chords'] },
+  music_revise: { transpose: ['semitones'], reharmonize: ['chords'], pitch_bend_curve: ['pitch_bend_points'] },
   music_sound: {
     register: ['sound_id', 'format'],
     update: ['sound_id'],

@@ -3,6 +3,7 @@ pub mod clips;
 pub mod midi;
 pub mod timeline;
 use crate::dsp::effects::Effect;
+pub use midi::PitchBendEvent;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 pub use timeline::Timeline;
@@ -103,6 +104,8 @@ pub struct Track {
     pub notes: Vec<Note>,
     pub cc: Vec<Cc>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pitch_bend: Vec<PitchBendEvent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clips: Vec<clips::Clip>,
     pub audio_regions: Vec<AudioRegion>,
     #[serde(default)]
@@ -122,6 +125,7 @@ impl Track {
             sound_binding: None,
             notes: vec![],
             cc: vec![],
+            pitch_bend: vec![],
             clips: vec![],
             audio_regions: vec![],
             role: String::new(),
@@ -220,6 +224,7 @@ impl Project {
         {
             return err("invalid_project");
         }
+        midi::validate_pitch_bends(self)?;
         self.timeline.validate()?;
         crate::dsp::effects::validate_chain(&self.master.effects)?;
         let mut tids = std::collections::HashSet::new();
@@ -239,6 +244,7 @@ impl Project {
                 && (t.kind != "midi"
                     || !t.notes.is_empty()
                     || !t.cc.is_empty()
+                    || !t.pitch_bend.is_empty()
                     || t.clips
                         .iter()
                         .any(|c| !c.valid() || !clip_ids.insert(&c.clip_id)))
@@ -273,6 +279,7 @@ impl Project {
             if (t.kind == "audio"
                 && (!t.notes.is_empty()
                     || !t.cc.is_empty()
+                    || !t.pitch_bend.is_empty()
                     || t.sound_binding.is_some()
                     || t.automation.iter().any(|a| a.parameter == "cc")))
                 || (t.kind == "midi" && !t.audio_regions.is_empty())

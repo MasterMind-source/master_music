@@ -40,6 +40,21 @@ const CC_ITEM_SCHEMA = {
   additionalProperties: false,
 };
 
+const PITCH_BEND_ARRAY_SCHEMA = {
+  type: "array",
+  maxItems: 8192,
+  items: {
+    type: "object",
+    required: ["beat", "value"],
+    properties: {
+      beat: { type: "number", minimum: 0, maximum: 1e12 },
+      value: { type: "integer", minimum: -8192, maximum: 8191 },
+      channel: { type: "integer", minimum: 0, maximum: 15 },
+    },
+    additionalProperties: false,
+  },
+};
+
 const STYLE_RECIPE_SCHEMA = {
   type: "object",
   required: ["form_layer", "harmony_layer", "arrangement_layers", "instrument_layer", "mix_layer"],
@@ -74,17 +89,17 @@ export const v2ToolDescriptions: Record<V2MusicToolName, string> = {
   music_project:
     "Manage project lifecycle, timeline, checkpoints, and A/B cherry-picking. Actions: create, open, save, close, set_timeline (bpm/numerator/denominator, optional tempo_map and meter_map on empty Lite before creating tracks, first point at beat 0 matching scalars. Omit a map to preserve it, use [] to clear it), checkpoint_save (label), checkpoint_list, checkpoint_restore (checkpoint_id), cherry_pick (checkpoint_id + track_id + optional start_bar/end_bar).",
   music_inspect:
-    "Read-only inspection. Use summary (track_name for exact-name matches or track_id), clips (track_id, include_notes=false for geometry), audio_regions, or midi_events for a bounded page of notes or CC. For midi_events pass track_id, optional clip_id, and an optional half-open bar or beat range. Continue with the same scope, offset=page.next_offset, session_id, and expected_revision=revision. track_detail is the legacy detailed view.",
+    "Read-only inspection. Use summary (track_name for exact-name matches or track_id), clips (track_id, include_notes=false for geometry), audio_regions, or midi_events for a bounded page of notes, CC, or pitch bend. For midi_events pass track_id, optional clip_id, and an optional half-open bar or beat range. Continue with the same scope, offset=page.next_offset, session_id, and expected_revision=revision. track_detail is the legacy detailed view.",
   music_sound:
     "Manage sound catalog, binding, and preview. Actions: catalog, search (query/tag/format), register (sound_id/name/format/path/tags/fallback_sound_id), update, remove, scan (dir/scan_lv2/auto_register), validate, bind (track_id + sound_id + preset_id), preview (sound_id + preset_id + artifact), capabilities (read-only track_id plus optional start_bar/end_bar, or sound_id + preset_id; optional pitch/velocity probes), calibrate (optional track_ids/policy_id/balance_policy/target_rms_dbfs/duration_seconds, advisory only). Lite Sound Packs: pack_import (workspace path to manifest or directory, optional pack_id/name/allow_external_paths), pack_list (optional query/tag), pack_get (pack_id), pack_apply (pack_id, optional track_role_map mapping track IDs to roles, apply_default_mix, expected_revision and operation_id), pack_export (pack_id, optional name/path), pack_delete (pack_id). pack_apply changes bindings and optionally mix.",
   music_style:
     "Unified reference workflow: learn_reference_bundle previews one reading/transcription; save_reference_bundle requires preview_id (optional allow_low_confidence_save); list_reference_bundles/get_reference_bundle(bundle_id); invalidate_reference_bundles(source_sha256, analyzed_range_seconds, overrides); suggest_reference_packs(bundle_id or preview_id, optional public pack_candidates). All run outside music_batch and leave project state unchanged. Dynamic style, form and arranger library. Learn directly from authorized audio with learn_audio / learn_form_audio (reference_path or artifact, expected_sha256, overrides, optional save_as). Run outside music_batch. Actions: list, get (style_id), learn_midi, save, update, delete, blend, blueprint (style_id + optional form_id/arranger_id/arranger_mode/total_bars/key/bpm/roles/section_overrides/taste_profile/policy_id/arrangement_preset/realizer_ids/section_realizer_overrides), seam_list (discover arrangement_presets, taste_profiles, groove_providers, instrument_realizers and balance_policies), form_list, form_get (form_id), form_save (form_profile), form_update (form_id + form_patch), form_delete (form_id), learn_form (reference_paths or from_current_session + optional save_as/min_confidence/allow_low_confidence_save), arranger_list, arranger_get (arranger_id), arranger_delete (arranger_id), learn_arranger (reference_paths, reference_path, artifact, or from_current_session + optional role_overrides/style_id/form_id/name/tags/save_as/save/overwrite/allow_low_confidence_save).",
   music_arrange:
-    "Build and rearrange tracks in place. For desktop_edit set track_id at the top, edit_action=apply, edit_steps=[{op:clip_notes,clip_id,notes}]. Only send changed notes. Updating requires action=update, note_id, pitch, start (clip source beats), length, velocity inside EACH note. Use action=delete with note_id to remove. For undo/redo send edit_steps=[] and current expected_revision. For relative note velocity on one MIDI track, use adjust_velocity with track_id, zero-based half-open start_bar/end_bar and signed integer velocity_delta. Confirm the track and section before editing. Actions include rearrange_with_style (style_recipe, confirmed source_skeleton, skeleton_confirmed=true, optional allow_lead_swing). Arrangement layers accept learned arranger IDs. Optional balance_from_bundle_id or mix_layer.calibrate_band enables actual Lite stem gain calibration; linked reference bundles enable it automatically. Always preserve locked Lead exactly unless that explicit flag is authorized. Other actions create tracks, edit MIDI, setup blueprints, apply transitions and arranger stages. For copy_section, list the exact track_ids, even for a whole-section copy. Omit replace_target unless the user specified merge (false) or replace (true). If the destination is occupied and no choice was given, ask before editing.",
+    "Build and rearrange tracks in place. For desktop_edit set track_id at the top, edit_action=apply, edit_steps=[{op:clip_notes,clip_id,notes}]. Only send changed notes. Updating requires action=update, note_id, pitch, start (clip source beats), length, velocity inside EACH note. Use action=delete with note_id to remove. For undo/redo send edit_steps=[] and current expected_revision. For relative note velocity on one MIDI track, use adjust_velocity with track_id, zero-based half-open start_bar/end_bar and signed integer velocity_delta. Confirm the track and section before editing. Actions include rearrange_with_style (style_recipe, confirmed source_skeleton, skeleton_confirmed=true, optional allow_lead_swing). Arrangement layers accept learned arranger IDs. Optional balance_from_bundle_id or mix_layer.calibrate_band enables actual Lite stem gain calibration; linked reference bundles enable it automatically. Always preserve locked Lead exactly unless that explicit flag is authorized. Other actions create tracks, edit MIDI (pitch_bend accepts beat, signed value, optional channel and clip_id, project beats within one clip on clipped tracks), setup blueprints, apply transitions and arranger stages. For copy_section, list the exact track_ids, even for a whole-section copy. Omit replace_target unless the user specified merge (false) or replace (true). If the destination is occupied and no choice was given, ask before editing.",
   music_revise:
-    "Protected local MIDI revision with 7-scope diff verification. Actions: connect_phrase (lengthen only suitable releases in an explicitly connected monophonic phrase, preserve breaths via breath_after onset beats, requires expected_revision), range_replace (notes/cc), humanize (timing_jitter_beats/velocity_jitter/seed), swing (swing_ratio), transpose (semitones), reharmonize (chords/pattern/beats_per_chord/min_pitch/max_pitch/velocity), demud (min_mud_pitch/lift_semitones), double_octave (octave_shift/velocity_scale), cc_envelope (controller/start_value/end_value/step_beats/shape). Lite undoable flat MIDI and Clip actions: strum (direction, spread_beats or spread_ms, optional velocity_taper), velocity_curve (shape, start_velocity/end_velocity; arch uses start as baseline and end as peak), groove_shift (shift_beats or shift_ms, optional pitches). Always pass track_id and a paired bar, beat, or seconds range.",
+    "Protected local MIDI revision with 7-scope diff verification. Actions: connect_phrase (lengthen only suitable releases in an explicitly connected monophonic phrase, preserve breaths via breath_after onset beats, requires expected_revision), range_replace (notes/cc/pitch_bend), pitch_bend_curve (undoable, pitch_bend_points with increasing positions from 0 to 1 and signed values -8192 to 8191, optional channel and clip_id, project beats within one clip on clipped tracks), humanize (timing_jitter_beats/velocity_jitter/seed), swing (swing_ratio), transpose (semitones), reharmonize (chords/pattern/beats_per_chord/min_pitch/max_pitch/velocity), demud (min_mud_pitch/lift_semitones), double_octave (octave_shift/velocity_scale), cc_envelope (controller/start_value/end_value/step_beats/shape). Lite undoable flat MIDI and Clip actions: strum (direction, spread_beats or spread_ms, optional velocity_taper), velocity_curve (shape, start_velocity/end_velocity; arch uses start as baseline and end as peak), groove_shift (shift_beats or shift_ms, optional pitches). Always pass track_id and a paired bar, beat, or seconds range.",
   music_mix:
-    "Change the mix only when the user requests an edit. For advice or hypothetical changes, use the supplied snapshot or inspect. volume_db is an absolute gain; for a relative change, apply the delta to the current gain. Lite update automation patches only the named gain_db, pan or cc lane (CC keyed by controller and channel). Empty points clears that lane. From the first gain or pan point onward, automation overrides the static setting. Actions: update (track_id + volume_db/pan/mute/solo/effect/automation), apply_style_mix (style_id). track_id accepts a track ID or \"master\". Lite supports multi-parameter effects: eq (hp_freq, lp_freq, and six bands), reverb (blend, room_size, damping, pre_delay_ms), compressor, and limiter.",
+    "Change the mix only when the user requests an edit. For advice or hypothetical changes, use the supplied snapshot or inspect. volume_db is an absolute gain; for a relative change, apply the delta to the current gain. Lite update automation patches only the named gain_db, pan or cc lane (CC keyed by controller and channel). Empty points clears that lane. From the first gain or pan point onward, automation overrides the static setting. Actions: update (track_id + volume_db/pan/mute/solo/effect/automation), apply_style_mix (style_id). track_id accepts a track ID or \"master\". Lite supports multi-parameter effects: eq (hp_freq, lp_freq, and six bands), reverb (blend, room_size, damping, pre_delay_ms), compressor, limiter, delay (time_ms, feedback, hp_freq, lp_freq, ping_pong, blend), and stereo chorus (rate_hz, depth_ms, feedback, width, blend).",
   music_audition_render:
     "Control realtime transport audition and export WAV/stems/MIDI. Actions: audition (transport_action: play/pause/stop/seek/loop/status), export_wav (artifact + optional range), export_stem (track_id + artifact), export_all_stems (directory), export_midi (artifact).",
   music_analyze:
@@ -173,7 +188,7 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
       track_name: { type: "string", description: "Exact track name for summary, including all matching track IDs." },
       clip_id: { type: "string" },
       region_id: { type: "string" },
-      event_kind: { type: "string", enum: ["notes", "cc"] },
+      event_kind: { type: "string", enum: ["notes", "cc", "pitch_bend"] },
       offset: { type: "integer", minimum: 0 },
       limit: { type: "integer", minimum: 1, maximum: 16 },
       expected_revision: { type: "integer", minimum: 0 },
@@ -404,6 +419,8 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
       transition_id: { type: "string" },
       notes: { type: "array", items: NOTE_ITEM_SCHEMA },
       cc: { type: "array", items: CC_ITEM_SCHEMA },
+      pitch_bend: PITCH_BEND_ARRAY_SCHEMA,
+      clip_id: { type: "string" },
       expected_revision: { type: "integer", minimum: 0 },
       operation_id: { type: "string" },
     },
@@ -421,9 +438,14 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
     properties: {
       action: {
         type: "string",
-        enum: ["range_replace", "connect_phrase", "humanize", "strum", "velocity_curve", "groove_shift", "swing", "transpose", "reharmonize", "demud", "double_octave", "cc_envelope"],
+        enum: ["range_replace", "pitch_bend_curve", "connect_phrase", "humanize", "strum", "velocity_curve", "groove_shift", "swing", "transpose", "reharmonize", "demud", "double_octave", "cc_envelope"],
       },
       session_id: { type: "string" },
+      pitch_bend_points: { type: "array", minItems: 2, maxItems: 128, items: {
+        type: "object", required: ["position", "value"], additionalProperties: false,
+        properties: { position: { type: "number", minimum: 0, maximum: 1 },
+          value: { type: "integer", minimum: -8192, maximum: 8191 } },
+      } },
       breath_after: { type:"array", maxItems:128, items:{type:"number",minimum:0} },
       track_id: { type: "string", minLength: 1 },
       start_bar: { type: "number", minimum: 0 },
@@ -432,6 +454,8 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
       end_beat: { type: "number", exclusiveMinimum: 0 },
       notes: { type: "array", items: NOTE_ITEM_SCHEMA },
       cc: { type: "array", items: CC_ITEM_SCHEMA },
+      pitch_bend: PITCH_BEND_ARRAY_SCHEMA,
+      clip_id: { type: "string" },
       direction: { type: "string", enum: ["down", "up", "alternate"] },
       spread_beats: { type: "number", minimum: 0, maximum: 1 },
       spread_ms: { type: "number", minimum: 0, maximum: 500 },
@@ -498,10 +522,10 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
         required: ["action", "effect_id"],
         properties: {
           action: { type: "string", enum: ["attach", "set", "remove"] },
-          effect_id: { type: "string", enum: ["reverb", "eq", "compressor", "limiter"] },
+          effect_id: { type: "string", enum: ["reverb", "eq", "compressor", "limiter", "delay", "chorus"] },
           params: {
             type: "object",
-            description: "用于 attach 或 set。所有效果器支持 enable 0..1。reverb: blend 0..1, room_size 0.5..1。eq: low_gain, band1_gain 到 band4_gain, high_gain, master_gain 均为 -20..20 dB。compressor: attack 0.1..100 ms, release 1..2000 ms, ratio 1..20, threshold -60..0 dB, makeup 0..30 dB。limiter: drive_db 0..18, ceiling_db -12..0, release_ms 5..500。",
+            description: "用于 attach 或 set。所有效果器支持 enable 0..1。reverb: blend 0..1, room_size 0.5..1。eq: low_gain, band1_gain 到 band4_gain, high_gain, master_gain 均为 -20..20 dB。compressor: attack 0.1..100 ms, release 1..2000 ms, ratio 1..20, threshold -60..0 dB, makeup 0..30 dB。limiter: drive_db 0..18, ceiling_db -12..0, release_ms 5..500。delay（仅 Lite）使用 time_ms 1..2000、feedback 0..0.92、hp_freq 0..2000 Hz、lp_freq 0..20000 Hz、ping_pong 0..1、blend 0..1。滤波频率为 0 时旁通。chorus（仅 Lite）使用 rate_hz 0.05..5 Hz、depth_ms 0.1..10 ms、feedback 0..0.6、width 0..1、blend 0..1。",
             additionalProperties: { type: "number" },
           },
         },

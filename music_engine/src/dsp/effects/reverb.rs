@@ -27,6 +27,39 @@ impl Delay {
         out
     }
 }
+const COMB: [[usize; 8]; 2] = [
+    [1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617],
+    [1139, 1211, 1300, 1379, 1445, 1514, 1580, 1640],
+];
+const ALLPASS: [[usize; 4]; 2] = [[556, 441, 341, 225], [579, 464, 364, 248]];
+
+fn line_frames(size: usize, rate: u32) -> usize {
+    ((size as f64 * (rate as f64 / 44100.)).round() as usize).max(1)
+}
+
+fn make_lines(sizes: &[usize], rate: u32) -> Vec<Delay> {
+    sizes
+        .iter()
+        .map(|&size| Delay::new(line_frames(size, rate)))
+        .collect()
+}
+
+fn pre_delay_frames(e: &Effect, rate: u32) -> usize {
+    (e.parameters.get("pre_delay_ms").copied().unwrap_or(0.) * f64::from(rate) / 1000.).round()
+        as usize
+}
+
+pub(super) fn heap_bytes(e: &Effect, rate: u32) -> usize {
+    let delay_frames: usize = COMB
+        .iter()
+        .flatten()
+        .chain(ALLPASS.iter().flatten())
+        .map(|&size| line_frames(size, rate))
+        .sum();
+    (delay_frames + pre_delay_frames(e, rate)) * size_of::<f32>()
+        + (COMB[0].len() + ALLPASS[0].len()) * 2 * size_of::<Delay>()
+}
+
 pub(super) struct Reverb {
     comb: [Vec<Delay>; 2],
     ap: [Vec<Delay>; 2],
@@ -40,21 +73,8 @@ pub(super) struct Reverb {
 }
 impl Reverb {
     pub(super) fn new(e: &Effect, rate: u32) -> Self {
-        let scale = rate as f64 / 44100.;
-        let comb_sizes = [1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617];
-        let ap_sizes = [556, 441, 341, 225];
-        let comb: [Vec<Delay>; 2] = std::array::from_fn(|ch| {
-            comb_sizes
-                .iter()
-                .map(|n| Delay::new(((*n + ch * 23) as f64 * scale).round() as usize))
-                .collect()
-        });
-        let ap: [Vec<Delay>; 2] = std::array::from_fn(|ch| {
-            ap_sizes
-                .iter()
-                .map(|n| Delay::new(((*n + ch * 23) as f64 * scale).round() as usize))
-                .collect()
-        });
+        let comb = COMB.map(|sizes| make_lines(&sizes, rate));
+        let ap = ALLPASS.map(|sizes| make_lines(&sizes, rate));
         let blend = e.parameters["blend"] as f32;
         let feedback = (0.7 + 0.28 * e.parameters["room_size"]) as f32;
         let damp = e
@@ -63,8 +83,7 @@ impl Reverb {
             .copied()
             .unwrap_or(0.45)
             .clamp(0., 0.95) as f32;
-        let pre_delay_ms = e.parameters.get("pre_delay_ms").copied().unwrap_or(0.);
-        let frames = (pre_delay_ms * f64::from(rate) / 1000.).round() as usize;
+        let frames = pre_delay_frames(e, rate);
         Self {
             damp,
             hp_alpha: (1.0 / (1.0 + std::f64::consts::TAU * 150.0 / rate as f64)) as f32,

@@ -839,6 +839,7 @@ export function sliceTrackEvents(track: TrackSummary, start: number, end: number
     ...track,
     notes: track.notes?.filter(note => note.start < end && note.start + note.length > start),
     cc: track.cc?.filter(event => event.beat >= start && event.beat < end),
+    ...(track.pitch_bend && { pitch_bend: track.pitch_bend.filter(event => event.beat >= start && event.beat < end) }),
     [textureContext]: { pedalCarry: lastPedalEvents(track, start), drum: explicitDrumTrack(track) },
   };
 }

@@ -90,6 +90,8 @@ export class EngineAdapter {
   private undoableMidiRange = false;
   private soundMapping = false;
   private midiRange = false;
+  private pitchBend = false;
+  private mixEffectIds: string[] = [];
   private soundRegistryPath?: string;
   private allowedPackRoots: string[] = [];
 
@@ -217,6 +219,12 @@ export class EngineAdapter {
       this.rangePreview = this.desktopEdits && discovery?.desktop_edit?.range_preview === true;
       this.scopedInspection = this.desktopEdits && discovery?.desktop_edit?.scoped_inspection === true;
       this.undoableMidiRange = this.desktopEdits && discovery?.desktop_edit?.undoable_midi_range === true;
+      const mixCapability = this.engineKind === 'lite' && Array.isArray(discovery?.capabilities)
+        ? discovery.capabilities.find((cap: any) => cap?.capability_id === 'engine.mix.control' &&
+          cap.availability === 'available' && Array.isArray(cap.effect_ids))
+        : undefined;
+      this.mixEffectIds = mixCapability?.effect_ids ?? [];
+      this.pitchBend = discovery?.midi_pitch_bend?.version === 1;
       this.midiRange = discovery?.midi_export?.range === true;
       this.soundMapping = discovery?.sound_mapping?.version === 1;
       if (this.configuredEngineKind !== 'auto') {
@@ -399,6 +407,11 @@ export class EngineAdapter {
   supportsSoundMapping(): boolean { return this.soundMapping; }
 
   supportsScopedInspection(): boolean { return this.scopedInspection; }
+
+  supportsDelay(): boolean { return this.mixEffectIds.includes('delay'); }
+  supportsChorus(): boolean { return this.mixEffectIds.includes('chorus'); }
+
+  supportsPitchBend(): boolean { return this.pitchBend; }
 
   supportsMidiRange(): boolean { return this.midiRange; }
 

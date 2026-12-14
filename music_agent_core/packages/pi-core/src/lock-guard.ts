@@ -22,6 +22,11 @@ export function midiEventRanges(params: Record<string, unknown>, beatsPerBar: nu
   for (const event of Array.isArray(cc) ? cc : []) {
     if (Number.isFinite(event?.beat)) ranges.push([event.beat / beatsPerBar, event.beat / beatsPerBar, true]);
   }
+  for (const event of Array.isArray(params.pitch_bend) ? params.pitch_bend : []) {
+    // Quantization can move a write across a boundary. A bend persists until
+    // the next event on its channel, which is unknown to the lock guard.
+    if (Number.isFinite(event?.beat)) ranges.push([Math.round(event.beat * 1920) / 1920 / beatsPerBar, Infinity]);
+  }
   return ranges;
 }
 
@@ -257,14 +262,17 @@ function checkSingleMutationLock(
   const { startBar, endBar } = snap.variable_tempo && (params.start_seconds !== undefined || params.end_seconds !== undefined)
     ? { startBar: 0, endBar: Infinity } : resolveMutationBarRange(params, beatsPerBar, snap.bpm);
   const performanceEdit = toolName === "music_revise" && ["strum", "velocity_curve", "groove_shift"].includes(action);
+  const pitchBendRange = action === "pitch_bend_curve" || params.pitch_bend !== undefined &&
+    (toolName === "music_revise" || toolName === "music_midi_range_replace");
   const ranges: Array<[number, number, boolean?]> =
+    pitchBendRange ? [[Math.round(startBar * beatsPerBar * 1920) / 1920 / beatsPerBar, Infinity]] :
     toolName === "music_midi_edit" || action === "edit_midi" ? midiEventRanges(params, beatsPerBar) :
     (action === "checkpoint_restore" || action === "desktop_edit") ? [[0, Infinity]] :
     action === "expand_chords" ? [chordWriteRange(params, beatsPerBar, snap.bpm)] : [[startBar, endBar]];
   for (const [start, end, point] of ranges) {
     if (!point && end <= start) continue;
     const locks = [...memory.findOverlappingLocks(target, start, end, point)];
-    if (performanceEdit && snap.track_roles[target] === undefined) {
+    if ((performanceEdit || pitchBendRange || params.pitch_bend !== undefined) && snap.track_roles[target] === undefined) {
       // An unresolved track can still belong to a locked role.
       for (const lock of snap.locked_scopes) {
         if (!locks.includes(lock) && !Object.hasOwn(snap.track_roles, lock.target) &&

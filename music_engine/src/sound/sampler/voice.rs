@@ -130,9 +130,11 @@ impl Voice {
         elapsed: usize,
         rate: u32,
         loop_points: Option<(usize, usize)>,
+        max_bend: f64,
     ) -> Self {
         let frames = |seconds: f32| (seconds * rate as f32).round() as usize;
         let ratio = ratio(zone, note.key);
+        let max_ratio = ratio * max_bend;
         let velocity = (f32::from(note.velocity) / 127.).max(1. / 127.);
         let velocity_gain = if zone.amp_veltrack >= 0. {
             1. + (velocity - 1.) * zone.amp_veltrack
@@ -155,7 +157,8 @@ impl Voice {
             instance: note.id,
             pos: 0.,
             ratio,
-            kernel: (ratio > ALIAS_RATIO).then(|| bandlimit(ratio)),
+            // Keep the same kernel for the voice, including during a bend.
+            kernel: (max_ratio > ALIAS_RATIO).then(|| bandlimit(max_ratio)),
             looping,
             exit_after_overlap: false,
             attack: frames(zone.ampeg.attack),
@@ -289,6 +292,7 @@ impl Voice {
         zone: &SampleZone,
         pcm: &[[f32; 2]],
         controls: Controls,
+        mut bend: super::BendRamp,
         out: &mut [[f32; 2]],
     ) {
         let cc_pan = (f32::from(controls.pan) - 64.) / if controls.pan < 64 { 64. } else { 63. };
@@ -333,7 +337,8 @@ impl Voice {
             for ch in 0..2 {
                 frame[ch] += sample[ch] * level * mix[ch];
             }
-            self.pos += self.ratio;
+            self.pos += self.ratio * bend.current;
+            bend.advance(1);
             if let Some(lp) = self.looping.filter(|lp| self.pos >= lp.end) {
                 let span = lp.end - lp.start - lp.overlap;
                 self.pos = lp.start + lp.overlap + (self.pos - lp.end) % span;

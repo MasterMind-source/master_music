@@ -95,7 +95,7 @@ fn encode_project(p: &Project, c: &Catalog, end: Option<u32>) -> Res<Vec<u8>> {
     let count = u16::try_from(midi.len() + 1).map_err(|_| "midi_export_failed")?;
     let mut event_budget = MAX_EVENTS;
     for t in &midi {
-        let mut count = t.notes.len().saturating_mul(2) + t.cc.len() + 50;
+        let mut count = t.notes.len().saturating_mul(2) + t.cc.len() + t.pitch_bend.len() + 50;
         for lane in t.automation.iter().filter(|a| a.parameter == "cc") {
             count = count.saturating_add(lane.cc_event_bound());
         }
@@ -180,6 +180,7 @@ fn encode_project(p: &Project, c: &Catalog, end: Option<u32>) -> Res<Vec<u8>> {
             .iter()
             .map(|n| n.channel)
             .chain(t.cc.iter().map(|c| c.channel))
+            .chain(t.pitch_bend.iter().map(|bend| bend.channel))
             .chain(
                 t.automation
                     .iter()
@@ -221,6 +222,20 @@ fn encode_project(p: &Project, c: &Catalog, end: Option<u32>) -> Res<Vec<u8>> {
                 vec![0x90 | mapping[n.channel as usize], n.pitch, n.velocity],
             ));
             events.push((off, 3, vec![0x80 | mapping[n.channel as usize], n.pitch, 0]));
+        }
+        let mut bends = t.pitch_bend.iter().collect::<Vec<_>>();
+        bends.sort_by(|a, b| a.beat.total_cmp(&b.beat));
+        for bend in bends {
+            let raw = bend.raw();
+            events.push((
+                tick(bend.beat)?,
+                4,
+                vec![
+                    0xe0 | mapping[bend.channel as usize],
+                    (raw & 0x7f) as u8,
+                    (raw >> 7) as u8,
+                ],
+            ));
         }
         for cc in &t.cc {
             events.push((
@@ -372,9 +387,10 @@ fn encode_range(p: &Project, c: &Catalog, start: f64, end: f64) -> Res<Vec<u8>> 
             t.automation
                 .iter()
                 .filter(|lane| lane.parameter == "cc")
-                .fold(count.saturating_add(t.cc.len()), |n, lane| {
-                    n.saturating_add(lane.cc_event_bound())
-                })
+                .fold(
+                    count.saturating_add(t.cc.len() + t.pitch_bend.len()),
+                    |n, lane| n.saturating_add(lane.cc_event_bound()),
+                )
         });
     if budget > MAX_EVENTS {
         return err("midi_budget_exceeded");
@@ -389,6 +405,38 @@ fn encode_range(p: &Project, c: &Catalog, start: f64, end: f64) -> Res<Vec<u8>> 
             off > on && (off * PPQ).round() > (on * PPQ).round()
         });
         crop_cc(t, start, end);
+        t.pitch_bend.sort_by(|a, b| a.beat.total_cmp(&b.beat));
+        let mut initial = [None; 16];
+        let mut final_values = [0; 16];
+        t.pitch_bend.retain_mut(|bend| {
+            let channel = bend.channel as usize;
+            if bend.beat >= end {
+                return false;
+            }
+            final_values[channel] = bend.value;
+            if bend.beat < start {
+                initial[channel] = Some(PitchBendEvent { beat: 0., ..*bend });
+                return false;
+            }
+            if bend.beat == start {
+                initial[channel] = None;
+            }
+            bend.beat -= start;
+            true
+        });
+        t.pitch_bend.splice(..0, initial.into_iter().flatten());
+        t.pitch_bend.extend(
+            final_values
+                .into_iter()
+                .enumerate()
+                .filter_map(|(channel, value)| {
+                    (value != 0).then_some(PitchBendEvent {
+                        beat: end - start,
+                        value: 0,
+                        channel: channel as u8,
+                    })
+                }),
+        );
     }
     encode_project(&selection, c, Some(end_tick))
 }

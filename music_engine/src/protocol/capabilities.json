@@ -59,6 +59,7 @@
     {
       "capability_id": "engine.mix.control",
       "availability": "available",
+      "effect_ids": ["eq", "compressor", "reverb", "limiter", "delay", "chorus"],
       "limitations": [
         "single writer",
         "playback protects writes"
@@ -102,6 +103,7 @@
       "cc10",
       "cc11",
       "cc64",
+      "pitch_bend",
       "all_notes_off"
     ]
   }

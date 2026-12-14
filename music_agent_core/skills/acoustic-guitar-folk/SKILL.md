@@ -17,7 +17,7 @@ allow_implicit_invocation: true
 
 ## 2. 节奏弹性与扫弦工艺
 - **自然扫弦与力度渐变**：写和弦扫弦时，不要让所有弦音在同一瞬间死板齐响；直接使用 `music_revise(strum)`（支持 `down / up / alternate` 交替扫、`spread_beats` 或 `spread_ms` 控制拨弦张开时间、`velocity_taper` 模拟自然力度渐弱），让反拍上扫轻于正拍下扫。
-- **乐句起伏与轻柔律动**：结合 `music_revise(velocity_curve)` 塑造段落推升与收尾渐弱；民谣律动贵在松弛与微摆动，可叠加极克制的 `humanize`、`groove_shift` 或轻度 `swing`。
+- **乐句起伏与轻柔律动**：结合 `music_revise(velocity_curve)` 塑造段落推升与收尾渐弱；单音旋律点缀处可用轻微 `pitch_bend_curve` 模拟推弦/滑音（默认 ±2 半音，结束后归中 `0`）；民谣律动贵在松弛与微摆动，可叠加极克制的 `humanize`、`groove_shift` 或轻度 `swing`。
 - **克制配器衬托**：民谣不需要庞大编制。主吉他之外，通常只需 1–2 个低密度伙伴（如木贝斯/大提琴托底、轻柔沙锤/箱鼓/刷鼓、或高音区口琴/钢琴偶发应答），给木吉他留足呼吸空间。
 
 ## 3. 选色核验与近场混音

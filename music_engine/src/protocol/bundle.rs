@@ -66,17 +66,19 @@ pub fn render(p: &Project, c: &Catalog, q: &Value) -> Res<Value> {
         .map(String::as_str)
         .zip(&targets)
         .collect::<Vec<_>>();
-    let metrics = renderer::render_wavs(p, c, &outputs, (start, end, tail))?;
+    let rendered = renderer::render_wavs(p, c, &outputs, (start, end, tail))?;
     let tracks: Vec<_> = ids
         .iter()
         .zip(names)
-        .zip(metrics)
+        .zip(rendered.metrics)
         .map(
             |((id, name), meter)| json!({"track_id":id,"artifact":name,"metrics":meter.acoustic()}),
         )
         .collect();
     let deltas:Vec<_>=tracks.iter().map(|r|json!({"track_id":r["track_id"],"gain_db_delta":r["metrics"]["suggested_gain_db"],"reason":"target peak -3 dBFS and RMS -18 dBFS, bounded suggestion only"})).collect();
-    Ok(
-        json!({"master":tracks[0],"tracks":tracks[1..],"content_samples":end-start,"tail_samples":tail,"start_samples":start,"end_samples":end,"suggested_mix_deltas":deltas}),
-    )
+    let mut result = json!({"master":tracks[0],"tracks":tracks[1..],"content_samples":end-start,"tail_samples":rendered.tail_samples,"start_samples":start,"end_samples":end,"suggested_mix_deltas":deltas});
+    if rendered.tail_truncated {
+        result["tail_truncated"] = json!(true);
+    }
+    Ok(result)
 }

@@ -17,7 +17,7 @@ export interface CacheStableContextResult extends FoldResult {
   readonly cacheStableSystemPrefix: boolean;
 }
 
-const COMPACT_DROP_KEYS = new Set(["notes", "cc", "control_changes", "raw", "debug", "automation"]);
+const COMPACT_DROP_KEYS = new Set(["notes", "cc", "pitch_bend", "pitch_bend_points", "control_changes", "raw", "debug", "automation"]);
 const AUDIO_METRIC_KEYS = ["k_weighted_lufs", "spectrum_bands", "spectral_centroid_hz", "stereo_width"];
 const MIDI_METRIC_KEYS = ["concurrent_harmonic_tracks_avg", "concurrent_harmonic_tracks_max"];
 const ANALYSIS_EVIDENCE_KEYS = [
@@ -35,7 +35,7 @@ function boundedInspect(value: unknown, depth = 0): unknown {
       ...(value.length > limit ? [{ omitted_count: value.length - limit }] : [])];
   }
   const entries = Object.entries(value);
-  const priority = entries.filter(([key]) => ["session_id", "revision", "track_id", "name", "role", "timeline", "tracks", "note_count", "cc_count", "error_code", "recovery_hint"].includes(key));
+  const priority = entries.filter(([key]) => ["session_id", "revision", "track_id", "name", "role", "timeline", "tracks", "effects", "note_count", "cc_count", "error_code", "recovery_hint"].includes(key));
   const other = entries.filter((entry) => !priority.includes(entry));
   return Object.fromEntries([...priority, ...other].slice(0, 24).flatMap(([key, child]) => {
     if (key === "tempo_map" && Array.isArray(child)) {
@@ -45,6 +45,12 @@ function boundedInspect(value: unknown, depth = 0): unknown {
       const summary = child as Record<string, unknown>;
       return [[key, { has_automation: summary.has_automation, overrides_static_after_first_point: true,
         active_parameters: Array.isArray(summary.active_parameters) ? summary.active_parameters.slice(0, 3) : [] }]];
+    }
+    if (key === "effects" && Array.isArray(child)) {
+      return [[key, child.slice(0, 8).map(effect => ({
+        ...summarizeFields(effect, ["effect_id", "bypassed"]),
+        parameters: summarizeFields(effect?.parameters, Object.keys(effect?.parameters ?? {}).slice(0, 16)),
+      }))]];
     }
     if (key === "automation") return [];
     if (COMPACT_DROP_KEYS.has(key) && Array.isArray(child)) {
@@ -57,8 +63,8 @@ function boundedInspect(value: unknown, depth = 0): unknown {
 const EVENT_KEYS = ["pitch", "start", "length", "velocity", "channel", "controller", "beat", "value"];
 const SUMMARY_KEYS = ["op", "action", "mode", "view", "status", "operation_id", "session_id", "revision", "track_id",
   "style_id", "form_id", "arranger_id", "arranger_mode", "stage", "section_id", "expected_revision", "seed", "checkpoint_id",
-  "transition_id", "artifact", "start_bar", "end_bar", "start_beat", "end_beat", "no_op_reason",
-  "src_start_bar", "src_end_bar", "dst_start_bar", "dst_end_bar", "boundary_bar", "note_count", "cc_count", "generated_notes",
+  "transition_id", "effect_id", "artifact", "start_bar", "end_bar", "start_beat", "end_beat", "no_op_reason",
+  "src_start_bar", "src_end_bar", "dst_start_bar", "dst_end_bar", "boundary_bar", "note_count", "cc_count", "pitch_bend_count", "generated_notes",
   "copied_notes", "added", "removed", "protection_passed", "partial_failure", "error_code", "recovery_condition"];
 
 function summarizeFields(payload: unknown, keys = SUMMARY_KEYS): Record<string, unknown> {
@@ -77,7 +83,7 @@ function summarizeHistoricalPayload(payload: unknown, stepsLimit: number): Recor
   const summary = summarizeFields(payload);
   if (!payload || typeof payload !== "object") return summary;
   const body = payload as Record<string, unknown>;
-  for (const key of ["notes", "cc", "control_changes", "tracks", "steps", "chords", "sections"]) {
+  for (const key of ["notes", "cc", "pitch_bend", "pitch_bend_points", "control_changes", "tracks", "steps", "chords", "sections"]) {
     const value = body[key];
     if (Array.isArray(value)) summary[`${key}_count`] = value.length;
   }

@@ -901,7 +901,7 @@ test("measured usage triggers automatic compaction and summary errors fall back 
         "music_inspect",
         { view: "summary" },
         {
-          prompt_tokens: 16000,
+          prompt_tokens: 21000,
           completion_tokens: 40,
           prompt_tokens_details: { cached_tokens: 9000 },
         },
@@ -912,7 +912,7 @@ test("measured usage triggers automatic compaction and summary errors fall back 
   });
   await session.chat(
     "检查用量",
-    { ...model.config, contextWindow: 18000, maxTokens: 1000 },
+    { ...model.config, contextWindow: 24000, maxTokens: 1000 },
     () => {},
   );
   assert.equal(model.requests.length, 3);
@@ -932,7 +932,7 @@ test("measured usage triggers automatic compaction and summary errors fall back 
   assert.equal(history.compaction.count, 1);
   assert.match(history.compaction.summary, /历史意图/);
   assert.equal(history.lastUsage.measuredTokens, undefined);
-  assert.equal(history.lastUsage.contextWindow, 18000);
+  assert.equal(history.lastUsage.contextWindow, 24000);
   assert.ok(history.lastUsage.estimatedTokens > 1000);
 });
 

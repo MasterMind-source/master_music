@@ -249,3 +249,19 @@ test("Stage 2 compaction preserves every stem, extended probes, and analysis met
   assert.ok(Buffer.byteLength(JSON.stringify(batch)) < 23 * 1024,
     `combined batch payload is ${Buffer.byteLength(JSON.stringify(batch))} bytes (${batch.steps.map((step: unknown) => Buffer.byteLength(JSON.stringify(step))).join(", ")})`);
 });
+
+test("inspect compaction retains delay parameters for track and master", () => {
+  const effect = { effect_id: "delay", bypassed: false,
+    parameters: { time_ms: 320, feedback: 0.92, ping_pong: 1, hp_freq: 150, lp_freq: 8000, blend: 0.3, enable: 1 } };
+  const response = { tracks: [{ track_id: "lead", effects: [effect] }], master: { effects: [effect] } };
+  assert.deepEqual(compactToolPayload("music_inspect", response), response);
+  assert.deepEqual(compactToolPayload("music_mix", { effect }), { effect });
+});
+
+test("inspect compaction retains chorus parameters for track and master", () => {
+  const effect = { effect_id: "chorus", bypassed: false,
+    parameters: { rate_hz: 0.8, depth_ms: 3, feedback: 0.15, width: 0.8, blend: 0.35, enable: 1 } };
+  const response = { tracks: [{ track_id: "lead", effects: [effect] }], master: { effects: [effect] } };
+  assert.deepEqual(compactToolPayload("music_inspect", response), response);
+  assert.deepEqual(compactToolPayload("music_mix", { effect }), { effect });
+});

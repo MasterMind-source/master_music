@@ -26,7 +26,7 @@ const server = new McpServer({ name: 'music-integration', version: '0.2.0' });
 const descriptions: Record<string, string> = {
   music_project: 'Manage projects and timelines. On an empty Lite project, omit a tempo or meter map to preserve it, pass [] to clear it, or supply a replacement starting at beat 0.',
   music_inspect: 'Inspect a project. The summary includes its tempo map and each track’s active automation parameters.',
-  music_mix: 'Update track mix and, on Lite, merge automation by parameter lane. Empty points clear a lane. Gain and pan automation override static settings from their first point onward.',
+  music_mix: 'Update track or master mix. Lite supports attaching, setting and removing delay and stereo chorus. Automation merges by parameter lane. Empty points clear a lane. Gain and pan automation override static settings from their first point onward.',
   music_revise: 'Revise MIDI. Lite strum, velocity_curve, and groove_shift edit flat tracks and Clips through undoable note transactions.',
 };
 

@@ -81,3 +81,30 @@ test("Phase 2 diagnostic projections keep 16 tracks and fit the UTF-8 budget", a
   assert.deepEqual(projected[1]!.band_overlap, band_overlap);
   assert.equal((projected[2]!.section_profile as unknown[]).length, 20);
 });
+
+test("pitch bend edits respect locks through nested batches and across held bend state", async () => {
+  const { createMusicToolExecutor } = await import("../packages/pi-core/src/tool-executor.ts");
+  const memory = new MusicInvariantsMemory();
+  memory.lockScope({ target: "lead", start_bar: 2, end_bar: 3, reason: "approved expression" });
+  const writes = [
+    { op: "music_arrange", action: "edit_midi", track_id: "lead", pitch_bend: [{ beat: 7.9999, value: 4096 }] },
+    { op: "music_revise", action: "range_replace", track_id: "lead", start_beat: 8, end_beat: 9, pitch_bend: [] },
+    { op: "music_revise", action: "pitch_bend_curve", track_id: "lead", start_beat: 6, end_beat: 7,
+      pitch_bend_points: [{ position: 0, value: 0 }, { position: 1, value: 8191 }] },
+    { op: "music_arrange", action: "desktop_edit", edit_action: "apply", track_id: "lead",
+      edit_steps: [{ op: "clip_notes", clip_id: "clip", pitch_bend: [{ beat: 0, value: 8191 }] }] },
+  ];
+  for (const write of writes) {
+    assert.equal(checkLockedScopeViolation(memory, write.op, write)?.blocked, true);
+    const input = { steps: [{ op: "music_batch", steps: [{ op: write.op, arguments: write }] }] };
+    const result = await createMusicToolExecutor(memory)("music_batch", input, { operation: "batch", input },
+      async () => assert.fail("locked pitch bend write must never dispatch"));
+    assert.equal(result.error_code, "locked_scope_violation");
+  }
+  assert.equal(checkLockedScopeViolation(memory, "music_arrange",
+    { action: "edit_midi", track_id: "lead", pitch_bend: [{ beat: 12, value: 0 }] }), undefined);
+  const { compactToolPayload } = await import("../packages/pi-core/src/context-optimizer.ts");
+  const bend = { beat: 9, value: 4096, channel: 3 };
+  assert.deepEqual(compactToolPayload("music_inspect", { report_kind: "midi_event_page", event_kind: "pitch_bend",
+    events: [bend], page: { offset: 0, limit: 16, total: 1, next_offset: null } }).events, [bend]);
+});

@@ -1,5 +1,5 @@
 use super::Effect;
-struct Biquad {
+pub(super) struct Biquad {
     b: [f64; 3],
     a: [f64; 2],
     z: [[f64; 2]; 2],
@@ -49,7 +49,7 @@ impl Biquad {
             z: [[0.; 2]; 2],
         }
     }
-    fn butterworth(cutoff: f64, rate: u32, high_pass: bool) -> Self {
+    pub(super) fn butterworth(cutoff: f64, rate: u32, high_pass: bool) -> Self {
         let rate = f64::from(rate.max(1));
         let cutoff = cutoff.clamp(rate * 1e-6, rate * 0.45);
         let (s, c) = (std::f64::consts::TAU * cutoff / rate).sin_cos();
@@ -69,13 +69,22 @@ impl Biquad {
     }
 
     fn process(&mut self, s: &mut [f32; 2]) {
-        for (ch, x) in s.iter_mut().enumerate() {
-            let x0 = *x as f64;
-            let y = self.b[0] * x0 + self.z[ch][0];
-            self.z[ch][0] = self.b[1] * x0 - self.a[0] * y + self.z[ch][1];
-            self.z[ch][1] = self.b[2] * x0 - self.a[1] * y;
-            *x = y as f32;
-        }
+        *s = self.process_f64(s.map(f64::from)).map(|x| x as f32);
+    }
+
+    pub(super) fn process_f64(&mut self, s: [f64; 2]) -> [f64; 2] {
+        std::array::from_fn(|ch| {
+            let x = s[ch];
+            let y = self.b[0] * x + self.z[ch][0];
+            self.z[ch][0] = self.b[1] * x - self.a[0] * y + self.z[ch][1];
+            self.z[ch][1] = self.b[2] * x - self.a[1] * y;
+            y
+        })
+    }
+
+    pub(super) fn decay_frames(&self, amplitude: f64) -> f64 {
+        // The Butterworth poles are conjugates with radius sqrt(a2).
+        amplitude.ln() / (0.5 * self.a[1].ln())
     }
 }
 pub(super) struct Eq {
@@ -83,17 +92,33 @@ pub(super) struct Eq {
     gain: f32,
 }
 impl Eq {
+    const BAND_KEYS: [&'static str; 6] = [
+        "low_gain",
+        "band1_gain",
+        "band2_gain",
+        "band3_gain",
+        "band4_gain",
+        "high_gain",
+    ];
+    fn pass_filters(e: &Effect, rate: u32) -> (bool, bool) {
+        let hp = e.parameters.get("hp_freq").copied().unwrap_or(0.);
+        let lp = e.parameters.get("lp_freq").copied().unwrap_or(0.);
+        (hp >= 20., lp > 0. && lp < f64::from(rate) * 0.45)
+    }
+
+    pub(super) fn filter_count(e: &Effect, rate: u32) -> usize {
+        let (hp, lp) = Self::pass_filters(e, rate);
+        Self::BAND_KEYS
+            .iter()
+            .filter(|&&key| e.parameters[key] != 0.)
+            .count()
+            + usize::from(hp)
+            + usize::from(lp)
+    }
+
     pub(super) fn new(e: &Effect, rate: u32) -> Self {
-        let keys = [
-            "low_gain",
-            "band1_gain",
-            "band2_gain",
-            "band3_gain",
-            "band4_gain",
-            "high_gain",
-        ];
         let freq = [160., 300., 1000., 2500., 6000., 9000.];
-        let bands = keys
+        let bands = Self::BAND_KEYS
             .iter()
             .enumerate()
             .filter(|(_, k)| e.parameters[**k] != 0.)
@@ -113,10 +138,11 @@ impl Eq {
             });
         let hp = e.parameters.get("hp_freq").copied().unwrap_or(0.);
         let lp = e.parameters.get("lp_freq").copied().unwrap_or(0.);
-        let high_pass = (hp >= 20.).then(|| Biquad::butterworth(hp, rate, true));
-        let low_pass =
-            (lp > 0. && lp < f64::from(rate) * 0.45).then(|| Biquad::butterworth(lp, rate, false));
-        let filters = high_pass.into_iter().chain(bands).chain(low_pass).collect();
+        let (use_hp, use_lp) = Self::pass_filters(e, rate);
+        let high_pass = use_hp.then(|| Biquad::butterworth(hp, rate, true));
+        let low_pass = use_lp.then(|| Biquad::butterworth(lp, rate, false));
+        let mut filters = Vec::with_capacity(Self::filter_count(e, rate));
+        filters.extend(high_pass.into_iter().chain(bands).chain(low_pass));
         let gain = 10f64.powf(e.parameters["master_gain"] / 20.) as f32;
         Self { filters, gain }
     }

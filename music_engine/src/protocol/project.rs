@@ -192,6 +192,7 @@ pub fn apply(
                     "sound_ref",
                     "notes",
                     "cc",
+                    "pitch_bend",
                     "automation",
                     "effects",
                     "clips",
@@ -310,6 +311,13 @@ pub fn apply(
                         value: integer(v, "value", 127, "invalid_cc")? as u8,
                     });
                 }
+            }
+            if let Some(bends) = v.get("pitch_bend") {
+                t.pitch_bend = midi::parse_pitch_bends(
+                    bends,
+                    t.sound_binding.as_ref().map_or(0, |b| b.midi_channel),
+                    midi::MAX_PITCH_BENDS,
+                )?;
             }
             if let Some(clips) = v.get("clips") {
                 t.clips = serde_json::from_value(clips.clone()).map_err(|_| "invalid_clip")?;

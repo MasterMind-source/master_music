@@ -167,6 +167,7 @@ pub fn failure(q: &Value, code: &str) -> Value {
                 | "unsupported_sample_rate"
                 | "wav_capacity_exceeded"
                 | "render_budget_exceeded"
+                | "effect_state_memory_budget_exceeded"
                 | "resource_budget_exceeded"
                 | "json_budget_exceeded"
                 | "request_too_large"
@@ -182,6 +183,9 @@ pub fn failure(q: &Value, code: &str) -> Value {
             && details.as_ref().is_some_and(|d| d["scope"] == "process"));
     let hint = match code {
         "resource_budget_exceeded" => "reduce_sound_residency_or_release_concurrent_renders",
+        "effect_state_memory_budget_exceeded" => {
+            "reduce_delay_times_disable_effects_or_lower_sample_rate"
+        }
         "instrument_missing" => "bind_a_sound_to_each_unbound_track_and_retry",
         "NO_SESSION" => "create_or_open_session_then_retry",
         "SESSION_ALREADY_OPEN" => "close_or_reuse_current_session",
@@ -347,7 +351,13 @@ impl Engine {
         s.project = p;
         Ok(v)
     }
-    fn summary(&self, inspect: bool, include_notes: bool, include_automation: bool) -> Res<Value> {
+    fn summary(
+        &self,
+        inspect: bool,
+        include_notes: bool,
+        include_automation: bool,
+        include_effects: bool,
+    ) -> Res<Value> {
         let p = self.project()?;
         let playback = clips::playback(p);
         let tracks: Vec<_> = playback.tracks.iter().zip(&p.tracks).map(|(t,source)| {
@@ -356,7 +366,7 @@ impl Engine {
                 track["role"] = json!(t.role);
             }
             track["automation_summary"] = automation::summary(&t.automation);
-            if inspect {
+            if inspect || include_effects {
                 track["effects"] = json!(t.effects);
             }
             if inspect || include_automation {
@@ -367,6 +377,7 @@ impl Engine {
                 if include_notes {
                     track["notes"] = json!(t.notes);
                     track["cc"] = json!(t.cc);
+                    if !t.pitch_bend.is_empty() { track["pitch_bend"] = json!(t.pitch_bend); }
                 }
                 if !inspect || t.sound_binding.is_some() {
                     track["sound_binding"] = json!(t.sound_binding);
@@ -374,9 +385,10 @@ impl Engine {
                 if !inspect {
                     track["note_count"] = json!(t.notes.len());
                     track["cc_count"] = json!(t.cc.len());
-                    track["midi_region_count"] = json!(source.clips.len().max(usize::from(!t.notes.is_empty() || !t.cc.is_empty())));
-                    let start = t.notes.iter().map(|n| n.start).reduce(f64::min);
-                    let end = t.notes.iter().map(|n| n.start + n.length).reduce(f64::max);
+                    if !t.pitch_bend.is_empty() { track["pitch_bend_count"] = json!(t.pitch_bend.len()); }
+                    track["midi_region_count"] = json!(source.clips.len().max(usize::from(!t.notes.is_empty() || !t.cc.is_empty() || !t.pitch_bend.is_empty())));
+                    let start = t.notes.iter().map(|n| n.start).chain(t.pitch_bend.iter().map(|b| b.beat)).reduce(f64::min);
+                    let end = t.notes.iter().map(|n| n.start + n.length).chain(t.pitch_bend.iter().map(|b| b.beat)).reduce(f64::max);
                     track["beat_range"] = match start.zip(end) {
                         Some((start, end)) => json!({"start":start,"end":end}),
                         None => Value::Null,
@@ -398,8 +410,10 @@ impl Engine {
         let mut v = json!({"session_id":p.session_id,"revision":p.revision,"dirty":p.dirty,"sample_rate":p.sample_rate,"timeline":p.timeline.public(),"transport":transport(!inspect),"tracks":tracks});
         v["tempo_map_count"] = json!(p.timeline.tempo_map.len());
         v["edit_history"] = self.history.cursor();
-        if inspect {
+        if inspect || include_effects {
             v["master"] = json!({"mix":p.master.public(),"effects":p.master.effects});
+        }
+        if inspect {
             v["host"] = sound::host();
             let diagnostics:Vec<_>=p.tracks.iter().filter(|t|t.kind=="midi"&&t.sound_binding.is_none()).map(|t|json!({"track_id":t.track_id,"code":"missing_instrument","availability":"missing","reason":"MIDI track has no bound SF2 instrument"})).collect();
             v["resource_diagnostics"] = json!(diagnostics);
@@ -412,6 +426,7 @@ impl Engine {
         self.catalog.refresh()?;
         let capabilities: Value = serde_json::from_str(include_str!("capabilities.json")).unwrap();
         let mut result = json!({"engine_version":"music-engine-0.1.0","sound_mapping":{"version":1},"desktop_edit":{"version":1,"query":"clip_query","transaction":"desktop_edit","velocity_patch":true,"range_preview":true,"scoped_inspection":true,"undoable_midi_range":true},"protocol":{"name":"stdio-jsonl","draft_version":"0.1"},"backend":{"mode":"Dummy","realtime_audition":{"availability":"unavailable","reason":"Dummy backend selected; realtime audition is disabled"},"offline_export":{"availability":"available","reason":"native SF2, WavKit and SFZ, DSP, WAV/FLAC and SMF1 offline rendering"}},"capabilities":capabilities["capabilities"],"sound_capabilities":capabilities["sound_capabilities"],"sound_catalog":self.catalog.public(),"error_model":{"categories":["precondition","unavailable","invalid_input","conflict","execution_failed","uncertain"],"fields":["error_code","error_category","retryable","recovery_hint"]},"limitations":["single writer per directory project","SF2, WavKit and SFZ offline synthesis","native DSP; parameters aligned to Wave 0 TTL","Dummy transport; realtime audition unavailable","OxiSynth internal 64-sample scheduling granularity"]});
+        result["midi_pitch_bend"] = json!({"version":1});
         result["midi_export"] = json!({"range":true});
         Ok(result)
     }
@@ -676,9 +691,10 @@ impl Engine {
                     false,
                     boolean(q, "include_notes", true)?,
                     boolean(q, "include_automation", false)?,
+                    boolean(q, "include_effects", false)?,
                 )
             }
-            "inspect" => self.summary(true, true, true),
+            "inspect" => self.summary(true, true, true, true),
             "timeline_get" => Ok(self.project()?.timeline.public()),
             "timeline_set" | "set_tempo" | "set_tempo_meter" | "tempo_set" => self.mutate(|p| {
                 let bpm = optional_num(q, "bpm", p.timeline.bpm, "invalid_bpm")?;
@@ -814,7 +830,7 @@ impl Engine {
                 Ok(crate::model::midi::query(t))
             }
             "midi_edit" | "midi_batch" | "midi_range_replace" => {
-                self.mutate(|p| crate::model::midi::edit(p, q, op == "midi_range_replace"))
+                self.mutate(|p| clips::edit_midi(p, q, op == "midi_range_replace"))
             }
             "sound_bind"
             | "bind_sound"
@@ -1048,16 +1064,18 @@ impl Engine {
                 .then(|| std::env::var_os("HME_DESKTOP_PREVIEW_CANCEL"))
                 .flatten()
                 .map(std::path::PathBuf::from);
-                renderer::render_wavs_interruptible(
+                let rendered = renderer::render_wavs_interruptible(
                     p,
                     &self.catalog,
                     &[(target.unwrap_or("master"), &artifact)],
                     (start, end, tail),
                     cancel.as_deref(),
                 )?;
-                Ok(
-                    json!({"artifact":state::artifact(path),"content_samples":end-start,"tail_samples":tail}),
-                )
+                let mut result = json!({"artifact":state::artifact(path),"content_samples":end-start,"tail_samples":rendered.tail_samples});
+                if rendered.tail_truncated {
+                    result["tail_truncated"] = json!(true);
+                }
+                Ok(result)
             }
             "transport_get" | "playback_status" => {
                 self.project()?;

@@ -17,6 +17,7 @@ export interface ProtectionInput {
   endBeat: number;
   artifactBefore?: string[];
   preserveTargetCc?: boolean;
+  preserveTargetPitchBend?: boolean;
 }
 
 const stable = (v: any): string =>
@@ -55,6 +56,13 @@ function allCc(t?: TrackSummary) {
     .sort((a, b) => a.beat - b.beat || a.controller - b.controller || a.channel - b.channel || a.value - b.value);
 }
 
+function pitchBends(track?: TrackSummary, start = 0, end = 0) {
+  return (track?.pitch_bend ?? [])
+    .filter((event) => event.beat < start || event.beat >= end)
+    .map(({ beat, value, channel }) => ({ beat, value, channel: channel ?? 0 }))
+    .sort((a, b) => a.beat - b.beat || a.channel - b.channel);
+}
+
 export function protectionDiff(i: ProtectionInput): ProtectionDiff[] {
   const b = i.before ?? {};
   const a = i.after ?? {};
@@ -75,20 +83,25 @@ export function protectionDiff(i: ProtectionInput): ProtectionDiff[] {
     target: i.targetTrackId,
   });
 
-  const hasExpression = [...bt, ...at].some((t) => Array.isArray(t.cc));
+  const hasBends = [...bt, ...at].some((t) => Array.isArray(t.pitch_bend));
+  const hasExpression = hasBends || [...bt, ...at].some((t) => Array.isArray(t.cc));
   const targetCc = (track?: TrackSummary) => i.preserveTargetCc ? allCc(track) : ccOutside(track, i.startBeat, i.endBeat);
-  const exprPassed =
-    !hasExpression ||
-    (stable(targetCc(targetB)) === stable(targetCc(targetA)) &&
-      nonTargets.every((t) => stable(allCc(t)) === stable(allCc(nonAfter.find((x) => x.track_id === t.track_id)))));
+  const targetBends = (track?: TrackSummary) => i.preserveTargetPitchBend === false
+    ? pitchBends(track, i.startBeat, i.endBeat) : pitchBends(track);
+  const bendsPreserved = stable(targetBends(targetB)) === stable(targetBends(targetA)) &&
+    nonTargets.every((track) => stable(pitchBends(track)) === stable(pitchBends(nonAfter.find((other) => other.track_id === track.track_id)))) &&
+    nonAfter.every((track) => !track.pitch_bend?.length || nonTargets.some((other) => other.track_id === track.track_id));
+  const ccPreserved = stable(targetCc(targetB)) === stable(targetCc(targetA)) &&
+    nonTargets.every((track) => stable(allCc(track)) === stable(allCc(nonAfter.find((other) => other.track_id === track.track_id))));
+  const exprPassed = bendsPreserved && ccPreserved;
   diffs.push({
     kind: 'expression',
     passed: exprPassed,
-    details: hasExpression
-      ? exprPassed
-        ? 'non-target tracks and out-of-range CC expression events preserved'
-        : 'out-of-scope CC expression mutation detected'
-      : 'expression data unsupported by provider',
+    details: !hasExpression ? 'expression data unsupported by provider'
+      : !bendsPreserved ? 'out-of-scope pitch bend mutation detected'
+      : !ccPreserved ? 'out-of-scope CC expression mutation detected'
+      : hasBends ? 'non-target tracks and out-of-range CC expression events preserved, including pitch bend'
+      : 'non-target tracks and out-of-range CC expression events preserved',
     target: i.targetTrackId,
   });
 
@@ -105,11 +118,14 @@ export function protectionDiff(i: ProtectionInput): ProtectionDiff[] {
   diffs.push({
     kind: 'mix',
     passed:
+      stable(b.master?.effects ?? []) === stable(a.master?.effects ?? []) &&
+      stable(targetB?.effects ?? []) === stable(targetA?.effects ?? []) &&
+      nonTargets.every(t => stable(t.effects ?? []) === stable(nonAfter.find(x => x.track_id === t.track_id)?.effects ?? [])) &&
       stable(targetB?.automation) === stable(targetA?.automation) &&
       nonTargets.every(t => stable(t.automation) === stable(nonAfter.find(x => x.track_id === t.track_id)?.automation)) &&
       stable(targetB?.mix) === stable(targetA?.mix) &&
       nonTargets.every((t) => stable(t.mix) === stable(nonAfter.find((x) => x.track_id === t.track_id)?.mix)),
-    details: 'mix and automation preserved',
+    details: 'mix, effects and automation preserved',
   });
 
   diffs.push({

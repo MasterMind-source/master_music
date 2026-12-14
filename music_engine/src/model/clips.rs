@@ -12,6 +12,8 @@ pub struct Clip {
     pub source_offset: f64,
     pub notes: Vec<Note>,
     pub cc: Vec<Cc>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pitch_bend: Vec<PitchBendEvent>,
 }
 impl Clip {
     fn empty(start: f64, length: f64) -> Self {
@@ -22,6 +24,7 @@ impl Clip {
             source_offset: 0.,
             notes: vec![],
             cc: vec![],
+            pitch_bend: vec![],
         }
     }
     pub fn valid(&self) -> bool {
@@ -96,6 +99,88 @@ impl Clip {
         }
     }
 }
+// Each channel owns the union of its visible clip intervals. Adjacent clips
+// share the boundary, so only the end of the union can release the bend.
+fn project_pitch_bends(clips: &[Clip]) -> Vec<PitchBendEvent> {
+    if !clips.iter().any(|clip| !clip.pitch_bend.is_empty()) {
+        return vec![];
+    }
+    let mut intervals: [Vec<(f64, f64)>; 16] = Default::default();
+    let mut bends: [Vec<PitchBendEvent>; 16] = Default::default();
+    for clip in clips {
+        let lo = clip.source_offset;
+        let hi = lo + clip.length;
+        let mut owned = [false; 16];
+        let mut prior: [Option<PitchBendEvent>; 16] = [None; 16];
+        for bend in clip.pitch_bend.iter().filter(|bend| bend.beat < hi) {
+            let channel = bend.channel as usize;
+            owned[channel] = true;
+            if bend.beat <= lo {
+                if prior[channel].is_none_or(|old| old.beat <= bend.beat) {
+                    prior[channel] = Some(*bend);
+                }
+            } else {
+                bends[channel].push(PitchBendEvent {
+                    beat: clip.start + (bend.beat - lo),
+                    ..*bend
+                });
+            }
+        }
+        for note in clip
+            .notes
+            .iter()
+            .filter(|n| n.start < hi && n.start + n.length > lo)
+        {
+            owned[note.channel as usize] = true;
+        }
+        for cc in clip.cc.iter().filter(|cc| cc.beat < hi) {
+            owned[cc.channel as usize] = true;
+        }
+        for (channel, owns) in owned.into_iter().enumerate() {
+            if owns {
+                intervals[channel].push((clip.start, clip.start + clip.length));
+            }
+            if let Some(bend) = prior[channel] {
+                bends[channel].push(PitchBendEvent {
+                    beat: clip.start,
+                    ..bend
+                });
+            }
+        }
+    }
+    let mut result = vec![];
+    for (channel, (intervals, bends)) in intervals.iter_mut().zip(&mut bends).enumerate() {
+        intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+        bends.sort_by(|a, b| a.beat.total_cmp(&b.beat));
+        let mut events = bends.iter().peekable();
+        let mut intervals = intervals.iter().peekable();
+        while let Some(&(_, mut end)) = intervals.next() {
+            while intervals.peek().is_some_and(|(next, _)| {
+                // A placed clip end is calculated as start + length.
+                // Treat a one-ULP difference as the same boundary.
+                *next <= end.next_up()
+            }) {
+                end = end.max(intervals.next().unwrap().1);
+            }
+            let mut value = 0;
+            while events.peek().is_some_and(|bend| bend.beat <= end) {
+                let event = *events.next().unwrap();
+                value = event.value;
+                result.push(event);
+            }
+            if value != 0 {
+                result.push(PitchBendEvent {
+                    beat: end,
+                    value: 0,
+                    channel: channel as u8,
+                });
+            }
+        }
+    }
+    result.sort_by(|a, b| a.beat.total_cmp(&b.beat));
+    result
+}
+
 pub fn playback(p: &Project) -> Cow<'_, Project> {
     if !p.tracks.iter().any(|t| !t.clips.is_empty()) {
         return Cow::Borrowed(p);
@@ -105,6 +190,7 @@ pub fn playback(p: &Project) -> Cow<'_, Project> {
         if t.clips.is_empty() {
             continue;
         }
+        t.pitch_bend = project_pitch_bends(&t.clips);
         for clip in t.clips.drain(..) {
             clip.project(&mut t.notes, &mut t.cc);
         }
@@ -115,7 +201,7 @@ pub fn playback(p: &Project) -> Cow<'_, Project> {
     Cow::Owned(copy)
 }
 fn legacy_length(t: &Track) -> Option<f64> {
-    if !t.clips.is_empty() || t.notes.is_empty() && t.cc.is_empty() {
+    if !t.clips.is_empty() || t.notes.is_empty() && t.cc.is_empty() && t.pitch_bend.is_empty() {
         return None;
     }
     Some(
@@ -123,6 +209,7 @@ fn legacy_length(t: &Track) -> Option<f64> {
             .iter()
             .map(|n| n.start + n.length)
             .chain(t.cc.iter().map(|c| c.beat + 1. / 1920.))
+            .chain(t.pitch_bend.iter().map(|bend| bend.beat + 1. / 1920.))
             .fold(0., f64::max),
     )
 }
@@ -134,6 +221,7 @@ fn legacy(t: &Track) -> Option<Clip> {
         source_offset: 0.,
         notes: t.notes.clone(),
         cc: t.cc.clone(),
+        pitch_bend: t.pitch_bend.clone(),
     })
 }
 pub fn query(t: &Track) -> Value {
@@ -160,7 +248,7 @@ pub fn midi_page(t: &Track, q: &Value) -> Res<Value> {
     let kind = string(q, "event_kind")?;
     let offset = optional_int(q, "offset", 0, u32::MAX as u64, "invalid_midi_page")? as usize;
     let limit = optional_int(q, "limit", 16, 16, "invalid_midi_page")? as usize;
-    if limit == 0 || !matches!(kind, "notes" | "cc") {
+    if limit == 0 || !matches!(kind, "notes" | "cc" | "pitch_bend") {
         return err("invalid_midi_page");
     }
     let window = if q.get("start_beat").is_some() || q.get("end_beat").is_some() {
@@ -205,7 +293,29 @@ pub fn midi_page(t: &Track, q: &Value) -> Res<Value> {
     let clips = t.clips.iter().filter(|c| {
         clip_id.is_none_or(|id| c.clip_id == id) && c.start < end && c.start + c.length >= start
     });
-    if kind == "notes" {
+    if kind == "pitch_bend" {
+        let projected = match clip_id {
+            None => project_pitch_bends(&t.clips),
+            Some("@legacy") => vec![],
+            Some(id) => project_pitch_bends(std::slice::from_ref(
+                t.clips
+                    .iter()
+                    .find(|clip| clip.clip_id == id)
+                    .ok_or("clip_missing")?,
+            )),
+        };
+        let mut events = t
+            .pitch_bend
+            .iter()
+            .chain(&projected)
+            .filter(|event| event.beat >= start && event.beat < end)
+            .collect::<Vec<_>>();
+        events.sort_by(|a, b| a.beat.total_cmp(&b.beat));
+        Ok(page(
+            events.len(),
+            json!(events.iter().skip(offset).take(limit).collect::<Vec<_>>()),
+        ))
+    } else if kind == "notes" {
         let mut projected = vec![];
         for clip in clips {
             clip.project_notes(&mut projected, (start, end));
@@ -246,6 +356,7 @@ fn materialize_legacy(t: &mut Track) -> Option<String> {
     original.clip_id = id.clone();
     t.notes.clear();
     t.cc.clear();
+    t.pitch_bend.clear();
     t.clips.push(original);
     Some(id)
 }
@@ -441,6 +552,135 @@ fn replace_range_notes(p: &mut Project, track_id: &str, step: &Value) -> Res<Val
     Ok(json!({"added":added,"removed":removed}))
 }
 
+// MCP uses project beats, while clip sources use local beats (including trim offset).
+fn clip_midi_edit(p: &mut Project, track_id: &str, q: &Value, range: bool) -> Res<Value> {
+    let t = p.track_mut(track_id)?;
+    let bounds = if range {
+        let start = quantize(number(q, "start", "invalid_range")?);
+        let end = quantize(number(q, "end", "invalid_range")?);
+        if !(0. <= start && start < end && end <= 1e12) {
+            return err("invalid_range");
+        }
+        Some((start, end))
+    } else {
+        None
+    };
+    let channel = t
+        .sound_binding
+        .as_ref()
+        .map_or(0, |binding| binding.midi_channel);
+    let incoming = midi::parse_pitch_bends(&q["pitch_bend"], channel, midi::MAX_PITCH_BEND_EDIT)?;
+    let clip_id = q["clip_id"].as_str();
+    let covers = |clip: &Clip| {
+        let end = clip.start + clip.length;
+        bounds.is_none_or(|(lo, hi)| lo >= clip.start && hi <= end)
+            && incoming
+                .iter()
+                .all(|bend| bend.beat >= clip.start && bend.beat < end)
+    };
+    let index = if let Some(id) = clip_id {
+        let index = t
+            .clips
+            .iter()
+            .position(|clip| clip.clip_id == id)
+            .ok_or("clip_missing")?;
+        if !covers(&t.clips[index]) {
+            return err("pitch_bend_outside_clip");
+        }
+        index
+    } else {
+        t.clips
+            .iter()
+            .rposition(covers)
+            .ok_or("clip_target_required")?
+    };
+    let clip = &mut t.clips[index];
+    let local = |beat| beat - clip.start + clip.source_offset;
+    let mut request = q.clone();
+    let range_bounds = bounds.map(|(lo, hi)| (local(lo), local(hi)));
+    if let Some((lo, hi)) = range_bounds {
+        request["start"] = json!(lo);
+        request["end"] = json!(hi);
+    }
+    for (key, time_field) in [
+        ("notes", "start"),
+        ("cc", "beat"),
+        ("control_changes", "beat"),
+    ] {
+        if let Some(events) = request.get_mut(key).and_then(Value::as_array_mut) {
+            for event in events {
+                if let Some(beat) = event[time_field].as_f64() {
+                    if beat < clip.start || beat >= clip.start + clip.length {
+                        return err("midi_event_outside_clip");
+                    }
+                    event[time_field] = json!(local(beat));
+                }
+            }
+        }
+    }
+    let incoming = incoming
+        .into_iter()
+        .map(|bend| PitchBendEvent {
+            beat: local(bend.beat),
+            ..bend
+        })
+        .collect();
+    midi::replace_pitch_bends(
+        &mut clip.pitch_bend,
+        incoming,
+        range_bounds,
+        midi::pitch_bend_channel(q)?,
+    )?;
+    request.as_object_mut().unwrap().remove("pitch_bend");
+    if ["notes", "cc", "control_changes"]
+        .iter()
+        .any(|key| request.get(key).is_some())
+    {
+        edit_clip_source(p, track_id, index, &request, range)
+    } else {
+        Ok(json!({"clip_id":clip.clip_id}))
+    }
+}
+
+fn edit_clip_source(
+    p: &mut Project,
+    track_id: &str,
+    index: usize,
+    q: &Value,
+    range: bool,
+) -> Res<Value> {
+    let t = p.track_mut(track_id)?;
+    let mut clips = std::mem::take(&mut t.clips);
+    let clip = &mut clips[index];
+    t.notes = std::mem::take(&mut clip.notes);
+    t.cc = std::mem::take(&mut clip.cc);
+    t.pitch_bend = std::mem::take(&mut clip.pitch_bend);
+    let result = midi::edit(p, q, range);
+    let t = p.track_mut(track_id)?;
+    clip.notes = std::mem::take(&mut t.notes);
+    clip.cc = std::mem::take(&mut t.cc);
+    clip.pitch_bend = std::mem::take(&mut t.pitch_bend);
+    let id = clip.clip_id.clone();
+    t.clips = clips;
+    let result = result?;
+    Ok(
+        json!({"clip_id":id,"added":result["added"],"updated":result["updated"],"removed":result["removed"]}),
+    )
+}
+
+pub fn edit_midi(p: &mut Project, q: &Value, range: bool) -> Res<Value> {
+    let track_id = string(q, "track_id")?;
+    if q.get("pitch_bend").is_some() {
+        if !p.track(track_id)?.clips.is_empty() {
+            return clip_midi_edit(p, track_id, q, range || boolean(q, "range_replace", false)?);
+        }
+        if q["clip_id"].as_str().is_some_and(|id| id != "@legacy") {
+            return err("clip_missing");
+        }
+    }
+    midi::edit(p, q, range)
+}
+
 /// Run inside a cloned project; failures discard the entire user gesture.
 pub fn gesture(p: &mut Project, track_id: &str, step: &Value) -> Res<Value> {
     let mut q = step.clone();
@@ -455,7 +695,7 @@ pub fn gesture(p: &mut Project, track_id: &str, step: &Value) -> Res<Value> {
     }
     q["track_id"] = json!(track_id);
     if q["op"] == "midi_range_edit" {
-        return super::midi::edit(p, &q, true);
+        return edit_midi(p, &q, true);
     }
     let migrated = if q["clip_id"] == "@legacy" {
         materialize_legacy(p.track_mut(track_id)?)
@@ -520,7 +760,7 @@ pub fn gesture(p: &mut Project, track_id: &str, step: &Value) -> Res<Value> {
                 return err("invalid_clip_destination");
             }
             // Convert existing loose events before adding a second source.
-            if !dst.notes.is_empty() || !dst.cc.is_empty() {
+            if !dst.notes.is_empty() || !dst.cc.is_empty() || !dst.pitch_bend.is_empty() {
                 edit(
                     p,
                     &json!({"op":"clip_create","track_id":destination,"start":0,"length":1}),
@@ -631,17 +871,9 @@ pub fn gesture(p: &mut Project, track_id: &str, step: &Value) -> Res<Value> {
                 .iter()
                 .position(|c| Some(c.clip_id.as_str()) == q["clip_id"].as_str())
                 .ok_or("clip_missing")?;
-            let mut clips = std::mem::take(&mut t.clips);
-            t.notes = std::mem::take(&mut clips[index].notes);
-            t.cc = std::mem::take(&mut clips[index].cc);
-            let result = midi::edit(p, &q, false)?;
-            let t = p.track_mut(track_id)?;
-            clips[index].notes = std::mem::take(&mut t.notes);
-            clips[index].cc = std::mem::take(&mut t.cc);
-            t.clips = clips;
-            Ok(
-                json!({"added":result["added"],"updated":result["updated"],"removed":result["removed"]}),
-            )
+            let mut result = edit_clip_source(p, track_id, index, &q, false)?;
+            result.as_object_mut().unwrap().remove("clip_id");
+            Ok(result)
         }
         "clip_copy" | "clip_split" | "clip_delete" => {
             let split = q["op"] == "clip_split";

@@ -1,4 +1,4 @@
-import { ControlChange, IntegrationError, Note } from './contracts.js';
+import { ControlChange, IntegrationError, Note, PitchBendEvent } from './contracts.js';
 
 export interface ParsedMidiTrack {
   index: number;
@@ -9,6 +9,7 @@ export interface ParsedMidiTrack {
   role_hint?: string;
   notes: Note[];
   cc: ControlChange[];
+  pitch_bend?: PitchBendEvent[];
 }
 
 export interface ParsedMidi {
@@ -20,6 +21,8 @@ export interface ParsedMidi {
   total_beats: number;
   tracks: ParsedMidiTrack[];
 }
+
+const MAX_PITCH_BENDS = 1_048_576;
 
 function readVlq(buf: Buffer, offset: number, end: number): { value: number; next: number } {
   let value = 0;
@@ -71,6 +74,7 @@ export function parseMidiBuffer(buf: Buffer): ParsedMidi {
   let denominator = 4;
   let timeSigFound = false;
   let maxBeat = 0;
+  let bendCount = 0;
 
   const tracks: ParsedMidiTrack[] = [];
   let cursor = 8 + headerLen;
@@ -93,6 +97,7 @@ export function parseMidiBuffer(buf: Buffer): ParsedMidi {
     const active = new Map<string, Array<{ tick: number; velocity: number }>>();
     const notes: Note[] = [];
     const cc: ControlChange[] = [];
+    const pitchBend: PitchBendEvent[] = [];
 
     while (pos < trackEnd) {
       const delta = readVlq(buf, pos, trackEnd);
@@ -160,7 +165,17 @@ export function parseMidiBuffer(buf: Buffer): ParsedMidi {
               maxBeat = Math.max(maxBeat, startBeat + lenBeat);
             }
           }
-        } else if (hi === 0xa0 || hi === 0xe0) {
+        } else if (hi === 0xe0) {
+          if (pos + 2 > trackEnd || buf[pos]! > 127 || buf[pos + 1]! > 127) {
+            throw new IntegrationError('invalid_input', 'invalid_pitch_bend');
+          }
+          if (++bendCount > MAX_PITCH_BENDS) throw new IntegrationError('invalid_input', 'pitch_bend_budget_exceeded');
+          const raw = buf[pos++]! | (buf[pos++]! << 7);
+          primaryChannel ??= ch;
+          const beat = tick / tpq;
+          pitchBend.push({ beat, value: raw - 8192, channel: ch });
+          maxBeat = Math.max(maxBeat, beat);
+        } else if (hi === 0xa0) {
           pos = Math.min(trackEnd, pos + 2);
         } else if (hi === 0xb0) {
           if (pos + 2 > trackEnd) break;
@@ -201,17 +216,19 @@ export function parseMidiBuffer(buf: Buffer): ParsedMidi {
     notes.sort((a, b) => a.start - b.start || a.pitch - b.pitch);
     cc.sort((a, b) => a.beat - b.beat || a.controller - b.controller);
 
-    if (notes.length > 0 || cc.length > 0) {
+    if (notes.length > 0 || cc.length > 0 || pitchBend.length > 0) {
       const distinctChannels = new Set<number>();
       for (const n of notes) distinctChannels.add(n.channel ?? 0);
       for (const c of cc) distinctChannels.add(c.channel ?? 0);
+      for (const bend of pitchBend) distinctChannels.add(bend.channel!);
 
       if (format === 0 && distinctChannels.size > 1) {
         const sortedChannels = [...distinctChannels].sort((a, b) => a - b);
         for (const ch of sortedChannels) {
           const chNotes = notes.filter((n) => (n.channel ?? 0) === ch);
           const chCc = cc.filter((c) => (c.channel ?? 0) === ch);
-          if (chNotes.length === 0 && chCc.length === 0) continue;
+          const chBends = pitchBend.filter((bend) => bend.channel === ch);
+          if (!chNotes.length && !chCc.length && !chBends.length) continue;
           const chName = ch === 9 ? 'Drums' : `${name} Ch${ch + 1}`;
           tracks.push({
             index: tracks.length,
@@ -221,6 +238,7 @@ export function parseMidiBuffer(buf: Buffer): ParsedMidi {
             is_drums: ch === 9,
             notes: chNotes,
             cc: chCc,
+            ...(chBends.length ? { pitch_bend: chBends } : {}),
           });
         }
       } else {
@@ -234,6 +252,7 @@ export function parseMidiBuffer(buf: Buffer): ParsedMidi {
           is_drums: isDrums,
           notes,
           cc,
+          ...(pitchBend.length ? { pitch_bend: pitchBend } : {}),
         });
       }
     }
@@ -256,6 +275,7 @@ export interface EncodeMidiTrackInput {
   program?: number;
   notes: Note[];
   cc?: ControlChange[];
+  pitch_bend?: PitchBendEvent[];
 }
 
 export function encodeMidiBuffer(input: {
@@ -284,6 +304,7 @@ export function encodeMidiBuffer(input: {
   metaHdr.writeUInt32BE(metaBytes.length, 4);
   trackChunks.push(Buffer.concat([metaHdr, Buffer.from(metaBytes)]));
 
+  let bendCount = 0;
   for (let idx = 0; idx < input.tracks.length; idx += 1) {
     const tr = input.tracks[idx]!;
     const ch = (tr.channel ?? tr.notes[0]?.channel ?? 0) & 0x0f;
@@ -304,13 +325,27 @@ export function encodeMidiBuffer(input: {
         bytes: [0xb0 | cCh, c.controller & 0x7f, Math.max(0, Math.min(127, Math.round(c.value)))],
       });
     }
+    bendCount += tr.pitch_bend?.length ?? 0;
+    if (bendCount > MAX_PITCH_BENDS) throw new IntegrationError('invalid_input', 'pitch_bend_budget_exceeded');
+    const bends = [...(tr.pitch_bend ?? [])].sort((a, b) => a.beat - b.beat);
+    for (const bend of bends) {
+      const channel = bend.channel ?? ch;
+      const tick = Math.round(bend.beat * tpq);
+      if (!Number.isFinite(tick) || bend.beat < 0 || tick > 0x0fff_ffff ||
+          !Number.isInteger(bend.value) || bend.value < -8192 || bend.value > 8191 ||
+          !Number.isInteger(channel) || channel < 0 || channel > 15) {
+        throw new IntegrationError('invalid_input', 'invalid_pitch_bend');
+      }
+      const raw = bend.value + 8192;
+      events.push({ tick, order: 4, bytes: [0xe0 | channel, raw & 0x7f, (raw >> 7) & 0x7f] });
+    }
     for (const n of tr.notes) {
       const nCh = (n.channel ?? ch) & 0x0f;
       const onTick = Math.max(0, Math.round(n.start * tpq));
       const offTick = Math.max(onTick + 1, Math.round((n.start + Math.max(0.01, n.length)) * tpq));
       const pitch = Math.max(0, Math.min(127, Math.round(n.pitch)));
       const vel = Math.max(1, Math.min(127, Math.round(n.velocity)));
-      events.push({ tick: onTick, order: 4, bytes: [0x90 | nCh, pitch, vel] });
+      events.push({ tick: onTick, order: 5, bytes: [0x90 | nCh, pitch, vel] });
       events.push({ tick: offTick, order: 3, bytes: [0x80 | nCh, pitch, 0] });
     }
 

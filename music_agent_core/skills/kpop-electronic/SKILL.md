@@ -25,4 +25,5 @@ allow_implicit_invocation: true
 - **频段洁癖与段落反差核验**：借助 `form_audit` 的 `section_profile` 检查主歌、预副歌与 Drop 副歌的 `k_weighted_lufs` 和 `spectral_centroid_hz` 反差，再用 `music_analyze(stem_audit)` 的 6 段频谱与 `band_overlap` 精准查杀掩蔽：
   - 所有非低音乐器果断用 `music_mix` 的 `eq(hp_freq)` 切干净多余低频，防止淹没底鼓和贝斯；
   - 警惕多轨亮合成器叠加导致 `presence`（2–6 kHz）发刺，必要时对伴奏合成器微降 `presence` 或用 `lp_freq` 稍微收敛边缘，把最清亮的空气感留给主 Hook 和踩镲；
-  - 副歌爆发或 Drop 铺底可用 `music_mix` 的 `gain_db` / `pan` 自动化做干脆的段落能量拉升或声像展开，拍手/军鼓可用极轻 `music_revise(groove_shift)` 搭配 `pitches` 调出利落咬合；现代电子偏好极短或干燥的空间感——底鼓与贝斯保持干声，合成器与拍手只用低 `blend`、短 `room_size` 或带清晰 `pre_delay_ms` 的克制 `reverb`；总线只做轻柔 `limiter` 防削波，避免过度压缩把瞬态拍扁。
+  - 副歌爆发或 Drop 铺底可用 `music_mix` 的 `gain_db` / `pan` 自动化做干脆的段落能量拉升或声像展开，拍手/军鼓可用极轻 `music_revise(groove_shift)` 搭配 `pitches` 调出利落咬合；
+  - 现代电子善用清晰的空间与宽度替代厚重混响：在 Pluck / 钟琴 Hook 上叠加带 `hp_freq` / `lp_freq` 修边的立体声或 `ping_pong` `delay`（注意按当前 BPM 折算合适的 `time_ms`），在铺底合成器或副旋律层叠加轻度立体声 `chorus`（自带湿声 120 Hz 高通不糊低频）；底鼓与贝斯保持干声居中，总线只做轻柔 `limiter` 防削波。

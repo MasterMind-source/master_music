@@ -149,6 +149,13 @@ fn load_in_pool(pool: &SamplePool, file: &File, identity: FileIdentity) -> Res<A
     })
 }
 
+pub(crate) fn pitch_bend(event: crate::model::PitchBendEvent) -> oxisynth::MidiEvent {
+    oxisynth::MidiEvent::PitchBend {
+        channel: event.channel,
+        value: event.raw(),
+    }
+}
+
 pub fn synth(
     font: &oxisynth::SoundFont,
     rate: u32,

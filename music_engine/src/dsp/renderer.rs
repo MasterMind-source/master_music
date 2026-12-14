@@ -18,6 +18,7 @@ use std::{
 const CHUNK_FRAMES: usize = 8192;
 const MAX_TRACKS: usize = 64;
 pub const MAX_OUTPUTS: usize = MAX_TRACKS + 1;
+const MAX_TAIL_SECONDS: usize = 60;
 const MAX_RENDER_WORK: usize = 1024 * 1024 * 1024;
 const SF2_FRAME_WORK: usize = 4;
 const MAX_RENDER_EVENTS: usize = 1024 * 1024;
@@ -372,6 +373,13 @@ fn midi_events(
             },
         ));
     }
+    let mut bends = t.pitch_bend.iter().collect::<Vec<_>>();
+    bends.sort_by(|a, b| a.beat.total_cmp(&b.beat));
+    for v in bends {
+        if at(v.beat) < frames && at(v.beat) <= content_end {
+            events.push((at(v.beat), 1, sf2::pitch_bend(*v)));
+        }
+    }
     for v in &t.cc {
         if at(v.beat) >= content_end {
             continue;
@@ -491,7 +499,7 @@ impl TrackRender<'_> {
         audio_io::validate_samples(out)
     }
 }
-pub fn range(p: &Project, q: &serde_json::Value) -> Res<(usize, usize, usize)> {
+pub fn range(p: &Project, q: &serde_json::Value) -> Res<(usize, usize, Option<usize>)> {
     let has_beats = q.get("start_beat").is_some() || q.get("end_beat").is_some();
     if has_beats && (q.get("start_samples").is_some() || q.get("end_samples").is_some()) {
         return err("invalid_range");
@@ -515,6 +523,11 @@ pub fn range(p: &Project, q: &serde_json::Value) -> Res<(usize, usize, usize)> {
                         t.notes
                             .iter()
                             .map(|n| p.timeline.beat_to_sample(n.start + n.length, p.sample_rate))
+                            .chain(t.pitch_bend.iter().map(|b| {
+                                p.timeline
+                                    .beat_to_sample(b.beat, p.sample_rate)
+                                    .saturating_add(1)
+                            }))
                             .chain(t.clips.iter().map(|c| {
                                 p.timeline.beat_to_sample(c.start + c.length, p.sample_rate)
                             }))
@@ -540,7 +553,7 @@ pub fn range(p: &Project, q: &serde_json::Value) -> Res<(usize, usize, usize)> {
         )
     };
     let seconds = optional_num(q, "tail_seconds", 0., "invalid_duration")?;
-    if !(0. ..=60.).contains(&seconds) {
+    if !(0. ..=MAX_TAIL_SECONDS as f64).contains(&seconds) {
         return err("invalid_duration");
     }
     let tail = (seconds * p.sample_rate as f64).round() as usize;
@@ -551,25 +564,31 @@ pub fn range(p: &Project, q: &serde_json::Value) -> Res<(usize, usize, usize)> {
     {
         return err("invalid_range");
     }
-    Ok((start, end, tail))
+    Ok((start, end, q.get("tail_seconds").map(|_| tail)))
 }
+pub struct RenderResult {
+    pub metrics: Vec<audio_io::Metrics>,
+    pub tail_samples: usize,
+    pub tail_truncated: bool,
+}
+
 /// Keep each track and master DSP state live across blocks, including the preroll.
 /// WAVs stay staged until all tracks and metrics finish validation.
 pub fn render_wavs(
     p: &Project,
     c: &Catalog,
     outputs: &[(&str, &state::Target)],
-    (start, end, tail): (usize, usize, usize),
-) -> Res<Vec<audio_io::Metrics>> {
-    render_wavs_interruptible(p, c, outputs, (start, end, tail), None)
+    (start, end, requested_tail): (usize, usize, Option<usize>),
+) -> Res<RenderResult> {
+    render_wavs_interruptible(p, c, outputs, (start, end, requested_tail), None)
 }
 pub fn render_wavs_interruptible(
     p: &Project,
     c: &Catalog,
     outputs: &[(&str, &state::Target)],
-    (start, end, tail): (usize, usize, usize),
+    (start, end, requested_tail): (usize, usize, Option<usize>),
     cancel_file: Option<&Path>,
-) -> Res<Vec<audio_io::Metrics>> {
+) -> Res<RenderResult> {
     let check_cancel = || -> Res<()> {
         if cancel_file.is_some_and(Path::exists) {
             return err("render_cancelled");
@@ -577,8 +596,43 @@ pub fn render_wavs_interruptible(
         Ok(())
     };
     check_cancel()?;
+    crate::model::midi::validate_pitch_bends(p)?;
     let expanded = crate::model::clips::playback(p);
     let p = &*expanded;
+    let master = outputs
+        .iter()
+        .position(|(id, _)| matches!(*id, "master" | "master_bus"));
+    for &(id, _) in outputs {
+        if !matches!(id, "master" | "master_bus") {
+            p.track(id)?;
+        }
+    }
+    let solo = p.tracks.iter().any(|t| t.mix.solo);
+    let feeds_master = |t: &Track| master.is_some() && !t.mix.mute && (!solo || t.mix.solo);
+    // Allow track insert tails to feed the master before its own inserts decay.
+    let track_tail = |t: &Track| effects::tail_frames(&t.effects, p.sample_rate);
+    let stem_tail = p
+        .tracks
+        .iter()
+        .filter(|t| outputs.iter().any(|(id, _)| *id == t.track_id))
+        .map(track_tail)
+        .max()
+        .unwrap_or(0);
+    let master_tail = if master.is_some() && !p.master.mute {
+        p.tracks
+            .iter()
+            .filter(|t| feeds_master(t))
+            .map(track_tail)
+            .max()
+            .unwrap_or(0)
+            + effects::tail_frames(&p.master.effects, p.sample_rate)
+    } else {
+        0
+    };
+    let natural_tail = stem_tail.max(master_tail);
+    let tail = requested_tail
+        .unwrap_or(natural_tail)
+        .min(p.sample_rate as usize * MAX_TAIL_SECONDS);
     let frames = end
         .checked_add(tail)
         .filter(|_| start < end)
@@ -593,20 +647,11 @@ pub fn render_wavs_interruptible(
     {
         return err("render_budget_exceeded");
     }
-    let master = outputs
-        .iter()
-        .position(|(id, _)| matches!(*id, "master" | "master_bus"));
-    for &(id, _) in outputs {
-        if !matches!(id, "master" | "master_bus") {
-            p.track(id)?;
-        }
-    }
-    let solo = p.tracks.iter().any(|t| t.mix.solo);
     let unbound_track_ids: Vec<_> = p
         .tracks
         .iter()
         .filter(|t| {
-            let audible = master.is_some() && !t.mix.mute && (!solo || t.mix.solo);
+            let audible = feeds_master(t);
             let requested = outputs.iter().any(|(id, _)| *id == t.track_id);
             (audible || requested) && t.sound_binding.is_none() && !t.notes.is_empty()
         })
@@ -619,19 +664,21 @@ pub fn render_wavs_interruptible(
         ));
     }
     let mut tracks = vec![];
-    let mut work = master.map_or(0, |_| frames.saturating_mul(1 + p.master.effects.len()));
+    let mut work = master.map_or(0, |_| {
+        frames.saturating_mul(1 + effects::work_weight(&p.master.effects, p.sample_rate))
+    });
     let mut event_count = 0usize;
     let mut audio_bytes = 0u64;
     let mut decode_frames = 0usize;
     for t in &p.tracks {
-        let audible = master.is_some() && !t.mix.mute && (!solo || t.mix.solo);
+        let audible = feeds_master(t);
         let stem = outputs.iter().position(|(id, _)| *id == t.track_id);
         if !audible && stem.is_none() {
             continue;
         }
         let automated = t.automation.iter().filter(|a| a.parameter != "cc").count();
         let per_frame = 1
-            + t.effects.len()
+            + effects::work_weight(&t.effects, p.sample_rate)
             + automated
             + if automated == 0 {
                 0
@@ -653,8 +700,9 @@ pub fn render_wavs_interruptible(
             frames.saturating_mul(per_frame)
         });
         if t.sound_binding.is_some() {
-            event_count =
-                event_count.saturating_add(t.notes.len().saturating_mul(2) + t.cc.len() + 32);
+            event_count = event_count.saturating_add(
+                t.notes.len().saturating_mul(2) + t.cc.len() + t.pitch_bend.len() + 32,
+            );
             for lane in t.automation.iter().filter(|a| a.parameter == "cc") {
                 event_count = event_count.saturating_add(lane.cc_event_bound());
             }
@@ -688,6 +736,21 @@ pub fn render_wavs_interruptible(
     }
     if work > MAX_RENDER_WORK {
         return err("render_budget_exceeded");
+    }
+
+    let state_bytes = tracks.iter().fold(
+        master.map_or(0, |_| {
+            effects::state_bytes(&p.master.effects, p.sample_rate)
+        }),
+        |bytes, (track, ..)| {
+            bytes.saturating_add(effects::state_bytes(&track.effects, p.sample_rate))
+        },
+    );
+    if state_bytes > effects::MAX_STATE_BYTES {
+        return Err(format!(
+            "effect_state_memory_budget_exceeded|{}",
+            serde_json::json!({"limit_bytes": effects::MAX_STATE_BYTES, "requested_bytes": state_bytes})
+        ));
     }
 
     let mut budget = RenderBudget::default();
@@ -803,7 +866,7 @@ pub fn render_wavs_interruptible(
     let mut mix = vec![[0.; 2]; CHUNK_FRAMES];
     let mut scratch = vec![vec![[0.; 2]; CHUNK_FRAMES]; states.len().min(PARALLEL_TRACKS)];
     let pool = if states.len() > 1 { pool() } else { None };
-    let mut master_effects = effects::Chain::new(&p.master.effects, p.sample_rate);
+    let mut master_effects = master.map(|_| effects::Chain::new(&p.master.effects, p.sample_rate));
     for pos in (0..frames).step_by(CHUNK_FRAMES) {
         check_cancel()?;
         let len = (frames - pos).min(CHUNK_FRAMES);
@@ -861,7 +924,7 @@ pub fn render_wavs_interruptible(
                 }
             }
         }
-        if let Some(master) = master {
+        if let (Some(master), Some(master_effects)) = (master, &mut master_effects) {
             audio_io::validate_samples(mix)?;
             master_effects.process(mix)?;
             if p.master.mute {
@@ -885,7 +948,11 @@ pub fn render_wavs_interruptible(
         stage.publish().map_err(|_| "export_failed")?;
         metrics.push(meter);
     }
-    Ok(metrics)
+    Ok(RenderResult {
+        metrics,
+        tail_samples: tail,
+        tail_truncated: natural_tail > tail || requested_tail.is_some_and(|n| n > tail),
+    })
 }
 pub fn preview(c: &Catalog, q: &serde_json::Value) -> Res<serde_json::Value> {
     use serde_json::json;
@@ -1020,9 +1087,9 @@ pub fn preview(c: &Catalog, q: &serde_json::Value) -> Res<serde_json::Value> {
         &p,
         c,
         &[("master", &target)],
-        (0, end, (tail * 48000.).round() as usize),
+        (0, end, Some((tail * 48000.).round() as usize)),
     )?;
-    let metrics = &metrics[0];
+    let metrics = &metrics.metrics[0];
     let mut out = metrics.basic();
     out["metrics"] = metrics.acoustic();
     out["artifact"] = json!(crate::state::artifact(path));

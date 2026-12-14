@@ -137,7 +137,7 @@ impl Engine {
         )?;
         candidate.validate()?;
         let (start, end, tail) = renderer::range(current, q)?;
-        if end - start > current.sample_rate as usize * 24 || tail != 0 {
+        if end - start > current.sample_rate as usize * 24 || tail.unwrap_or(0) != 0 {
             return err("invalid_preview_range");
         }
         let original = self
@@ -151,14 +151,14 @@ impl Engine {
             current,
             &self.catalog,
             &[("master", &original)],
-            (start, end, tail),
+            (start, end, Some(0)),
             cancel.as_deref(),
         )?;
         renderer::render_wavs_interruptible(
             &candidate,
             &self.catalog,
             &[("master", &modified)],
-            (start, end, tail),
+            (start, end, Some(0)),
             cancel.as_deref(),
         )?;
         Ok(json!({"notes":results[0],"revision":expected,"content_samples":end-start}))

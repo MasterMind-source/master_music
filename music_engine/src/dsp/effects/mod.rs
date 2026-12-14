@@ -2,6 +2,8 @@ use crate::model::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
+mod chorus;
+mod delay;
 mod filters;
 mod limiter;
 mod reverb;
@@ -50,6 +52,23 @@ pub fn specs(id: &str) -> Res<Vec<(&'static str, f64, f64, f64)>> {
             ("makeup", 0., 30., 0.),
             ("enable", 0., 1., 1.),
         ],
+        "delay" => vec![
+            ("time_ms", 1., 2000., 320.),
+            ("feedback", 0., 0.92, 0.35),
+            ("hp_freq", 0., 2000., 0.),
+            ("lp_freq", 0., 20000., 0.),
+            ("ping_pong", 0., 1., 0.),
+            ("blend", 0., 1., 0.3),
+            ("enable", 0., 1., 1.),
+        ],
+        "chorus" => vec![
+            ("rate_hz", 0.05, 5., 0.8),
+            ("depth_ms", 0.1, chorus::MAX_DEPTH_MS, 3.),
+            ("feedback", 0., 0.6, 0.15),
+            ("width", 0., 1., 0.8),
+            ("blend", 0., 1., 0.35),
+            ("enable", 0., 1., 1.),
+        ],
         "limiter" => vec![
             ("enable", 0., 1., 1.),
             ("drive_db", 0., 18., 0.),
@@ -70,7 +89,7 @@ impl Effect {
             effect_id: id.into(),
             uri: match id {
                 "compressor" => "urn:ardour:a-comp".into(),
-                "limiter" => "urn:music-engine:limiter".into(),
+                "chorus" | "delay" | "limiter" => format!("urn:music-engine:{id}"),
                 _ => format!("urn:ardour:a-{id}"),
             },
             bypassed: false,
@@ -84,6 +103,19 @@ impl Effect {
             .ok_or("effect_parameter_invalid")?;
         if !value.is_finite() || (self.effect_id != "limiter" && !(lo..=hi).contains(&value)) {
             return err("effect_parameter_range");
+        }
+        if self.effect_id == "chorus" {
+            let rate_hz = if key == "rate_hz" {
+                value
+            } else {
+                self.parameters["rate_hz"]
+            };
+            let depth_ms = if key == "depth_ms" {
+                value
+            } else {
+                self.parameters["depth_ms"]
+            };
+            chorus::validate_modulation(rate_hz, depth_ms)?;
         }
         self.parameters.insert(key.into(), value.clamp(lo, hi));
         Ok(())
@@ -130,9 +162,82 @@ pub fn validate_chain(chain: &[Effect]) -> Res<()> {
     }
     Ok(())
 }
+pub const MAX_STATE_BYTES: usize = 128 * 1024 * 1024;
+
+fn active(e: &Effect) -> bool {
+    !e.bypassed && e.parameters["enable"] >= 0.5
+}
+
+pub fn work_weight(chain: &[Effect], rate: u32) -> usize {
+    chain
+        .iter()
+        .filter(|e| active(e))
+        .map(|e| match canonical(&e.effect_id) {
+            "eq" => 1 + filters::Eq::filter_count(e, rate),
+            "reverb" => 8,
+            "compressor" => 3,
+            "delay" if e.parameters["blend"] > 0. => {
+                3 + 2 * ["hp_freq", "lp_freq"]
+                    .iter()
+                    .filter(|&&key| e.parameters[key] > 0.)
+                    .count()
+            }
+            "chorus" if e.parameters["blend"] > 0. => 8,
+            "limiter" => 2,
+            _ => 0,
+        })
+        .sum()
+}
+
+pub fn tail_frames(chain: &[Effect], rate: u32) -> usize {
+    chain
+        .iter()
+        .filter(|e| insert(e))
+        .map(|e| match e.effect_id.as_str() {
+            "delay" => delay::tail_frames(e, rate),
+            "chorus" => chorus::tail_frames(e, rate),
+            _ => 0,
+        })
+        .sum()
+}
+
+fn insert(e: &Effect) -> bool {
+    active(e)
+        && match e.effect_id.as_str() {
+            "limiter" => false,
+            "chorus" | "delay" => e.parameters["blend"] > 0.,
+            _ => true,
+        }
+}
+
+pub fn state_bytes(chain: &[Effect], rate: u32) -> usize {
+    size_of::<Chain>()
+        + chain
+            .iter()
+            .filter(|e| insert(e))
+            .map(|e| {
+                let heap = match canonical(&e.effect_id) {
+                    "eq" => filters::Eq::filter_count(e, rate) * size_of::<filters::Biquad>(),
+                    "reverb" => reverb::heap_bytes(e, rate),
+                    "chorus" => chorus::heap_bytes(rate),
+                    "delay" => delay::heap_bytes(e, rate),
+                    _ => 0,
+                };
+                heap + size_of::<Processor>()
+            })
+            .sum::<usize>()
+}
+
+fn finite_sample(x: f64) -> f32 {
+    // Prevent overflow at the f32 storage boundary even for extreme finite inputs.
+    x.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32
+}
+
 enum Processor {
+    Chorus(chorus::Chorus),
     Eq(filters::Eq),
     Reverb(reverb::Reverb),
+    Delay(delay::Delay),
     Compressor(Compressor),
 }
 pub struct Chain {
@@ -141,21 +246,21 @@ pub struct Chain {
 }
 impl Chain {
     pub fn new(chain: &[Effect], rate: u32) -> Self {
-        let mut output_limiter = None;
-        let effects = chain
+        let output_limiter = chain
             .iter()
-            .filter(|e| !e.bypassed && e.parameters["enable"] >= 0.5)
-            .filter_map(|e| match canonical(&e.effect_id) {
+            .find(|e| active(e) && e.effect_id == "limiter")
+            .map(|e| limiter::Limiter::new(e, rate));
+        let mut effects = Vec::with_capacity(chain.iter().filter(|e| insert(e)).count());
+        effects.extend(chain.iter().filter(|e| insert(e)).filter_map(|e| {
+            match canonical(&e.effect_id) {
                 "eq" => Some(Processor::Eq(filters::Eq::new(e, rate))),
                 "reverb" => Some(Processor::Reverb(reverb::Reverb::new(e, rate))),
+                "chorus" => Some(Processor::Chorus(chorus::Chorus::new(e, rate))),
+                "delay" => Some(Processor::Delay(delay::Delay::new(e, rate))),
                 "compressor" => Some(Processor::Compressor(Compressor::new(e, rate))),
-                "limiter" => {
-                    output_limiter = Some(limiter::Limiter::new(e, rate));
-                    None
-                }
                 _ => None,
-            })
-            .collect();
+            }
+        }));
         Self {
             effects,
             output_limiter,
@@ -167,6 +272,14 @@ impl Chain {
             match fx {
                 Processor::Eq(eq) => eq.process(samples),
                 Processor::Reverb(reverb) => reverb.process(samples),
+                Processor::Chorus(chorus) => {
+                    super::audio_io::validate_samples(samples)?;
+                    chorus.process(samples);
+                }
+                Processor::Delay(delay) => {
+                    super::audio_io::validate_samples(samples)?;
+                    delay.process(samples);
+                }
                 Processor::Compressor(compressor) => compressor.process(samples),
             }
             super::audio_io::validate_samples(samples)?;
