@@ -173,17 +173,17 @@ pub fn work_weight(chain: &[Effect], rate: u32) -> usize {
         .iter()
         .filter(|e| active(e))
         .map(|e| match canonical(&e.effect_id) {
-            "eq" => 1 + filters::Eq::filter_count(e, rate),
-            "reverb" => 8,
-            "compressor" => 3,
+            "eq" => 1 + usize::from(filters::Eq::filter_count(e, rate) > 3),
+            "reverb" => 3,
+            "compressor" | "limiter" => 1,
             "delay" if e.parameters["blend"] > 0. => {
-                3 + 2 * ["hp_freq", "lp_freq"]
-                    .iter()
-                    .filter(|&&key| e.parameters[key] > 0.)
-                    .count()
+                2 + usize::from(
+                    ["hp_freq", "lp_freq"]
+                        .iter()
+                        .any(|&key| e.parameters[key] > 0.),
+                )
             }
-            "chorus" if e.parameters["blend"] > 0. => 8,
-            "limiter" => 2,
+            "chorus" if e.parameters["blend"] > 0. => 3,
             _ => 0,
         })
         .sum()

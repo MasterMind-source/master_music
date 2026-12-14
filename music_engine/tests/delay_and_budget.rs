@@ -73,6 +73,38 @@ fn delay_renders_audio_at_both_rate_limits_and_reports_tail_truncation() {
 }
 
 #[test]
+fn three_minute_mix_with_eq_reverb_and_master_limiter_fits_work_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut client = Client::new(dir.path());
+    let rate = 48_000;
+    let frames = 180 * rate;
+    client.ok(json!({"op":"create","path":"project","sample_rate":rate}));
+    let mut track_ids = vec![impulse(&mut client, dir.path(), rate)];
+    track_ids.extend((1..16).map(|i| format!("audio-{i}")));
+    let tracks: Vec<_> = track_ids
+        .iter()
+        .map(|id| {
+            json!({"track_id":id,"kind":"audio","effects":[
+                {"effect_id":"eq","parameters":{
+                    "hp_freq":80.,"low_gain":-2.,"band2_gain":2.,"high_gain":1.
+                }},
+                {"effect_id":"reverb","parameters":{"blend":0.3}}
+            ]})
+        })
+        .collect();
+    client.ok(json!({"op":"project_apply","mode":"merge","project":{
+        "tracks":tracks,"master":{"effects":[{"effect_id":"limiter"}]}
+    }}));
+    for id in &track_ids[1..] {
+        client.ok(json!({"op":"audio_import","track_id":id,"path":"impulse.wav"}));
+    }
+    client.ok(json!({"op":"export_wav","path":"mix.wav","end_samples":frames}));
+    let wav = hound::WavReader::open(dir.path().join("mix.wav")).unwrap();
+    assert_eq!(wav.spec().sample_rate, rate);
+    assert_eq!(wav.duration(), frames);
+}
+
+#[test]
 fn weighted_work_counts_both_preroll_and_effect_tail() {
     let dir = tempfile::tempdir().unwrap();
     let mut client = Client::new(dir.path());
@@ -86,11 +118,11 @@ fn weighted_work_counts_both_preroll_and_effect_tail() {
     client.ok(json!({"op":"project_apply","mode":"merge","project":{
         "tracks":tracks,"master":{"effects":[delay(2000.,0.92)]}
     }}));
-    // 4M preroll + 60s tail at 192 kHz, across 18 chains weighing 4 each.
-    // Either part alone, or both parts at the old flat cost, fits the ceiling.
+    // 9M preroll + 60s tail at 192 kHz, across 18 chains weighing 3 each.
+    // Either part alone fits the ceiling.
     fs::write(dir.path().join("previous.wav"), b"previous").unwrap();
     let failure = client.call(json!({"op":"export_wav","path":"previous.wav",
-        "start_samples":4_000_000,"end_samples":4_000_001}));
+        "start_samples":9_000_000,"end_samples":9_000_001}));
     assert_eq!(failure["error_code"], "render_budget_exceeded", "{failure}");
     assert_eq!(
         fs::read(dir.path().join("previous.wav")).unwrap(),

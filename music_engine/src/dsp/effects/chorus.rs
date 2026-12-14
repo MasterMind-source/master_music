@@ -201,7 +201,7 @@ mod tests {
             let effect = effect(&[("rate_hz", 5.), ("depth_ms", 10.), ("feedback", 0.6)]);
             let active = std::slice::from_ref(&effect);
             let tail = super::super::tail_frames(active, rate);
-            assert_eq!(work_weight(active, rate), 8);
+            assert_eq!(work_weight(active, rate), 3);
             let expected_heap = 8 * (rate as usize).div_ceil(40);
             assert_eq!(heap_bytes(rate), expected_heap);
             assert_eq!(
