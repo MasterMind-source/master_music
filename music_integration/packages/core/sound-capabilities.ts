@@ -6,17 +6,28 @@ type Probe = Pick<Note, 'pitch' | 'velocity' | 'channel'>;
 type Candidate = Probe & Partial<Pick<Note, 'start' | 'length'>> & { note_id?: string | number };
 type Zone = [number, number, number, number];
 type Range = [number, number];
-type Measurement = Probe & { peak: number; status: 'measured_silent' | 'measured_audible' };
+const BAND_KEYS = ['sub', 'low', 'low_mid', 'mid', 'presence', 'air'] as const;
+type Measurement = Probe & {
+  peak: number;
+  status: 'measured_silent' | 'measured_audible';
+  rms_dbfs?: number | null;
+  k_weighted_lufs?: number | null;
+  spectral_centroid_hz?: number | null;
+  spectrum_bands?: Record<typeof BAND_KEYS[number], number> | null;
+};
 type Mapping = {
   resource_version: string;
   mapping_type: 'pitched' | 'discrete';
   evidence: string;
   ranges?: Zone[] | null;
-  measurements?: Measurement[];
+  measurements?: unknown[];
+  key_labels?: Record<string, unknown>;
+  probe_schema_version?: number;
 };
 type Layer = { velocity: Range; pitches: Range[] };
-type Indexed = Omit<Mapping, 'measurements' | 'ranges'> & {
+type Indexed = Omit<Mapping, 'measurements' | 'ranges' | 'key_labels'> & {
   layers?: Layer[];
+  key_labels?: Array<[string, string[]]>;
   measurements: Map<string, Measurement>;
 };
 
@@ -26,6 +37,41 @@ const MAX_MEASUREMENTS = 256;
 const probeKey = (note: Probe) => JSON.stringify([note.pitch, note.velocity, note.channel ?? null]);
 const playable = (note: Probe) => Number.isInteger(note.pitch) && note.pitch >= 0 && note.pitch < 128 &&
   Number.isInteger(note.velocity) && note.velocity > 0 && note.velocity < 128;
+
+function projectMeasurement(value: unknown): Measurement | undefined {
+  if (!value || typeof value !== 'object') return;
+  const raw = value as Measurement;
+  const { pitch, velocity, peak, status } = raw;
+  const channel = raw.channel ?? undefined;
+  if (!playable(raw) || !Number.isFinite(peak) || peak < 0 ||
+      (channel !== undefined && (!Number.isInteger(channel) || channel < 0 || channel > 15)) ||
+      (status !== 'measured_audible' && status !== 'measured_silent')) return;
+  const result: Measurement = { pitch, velocity, channel, peak, status };
+  for (const key of ['rms_dbfs', 'k_weighted_lufs', 'spectral_centroid_hz'] as const) {
+    const metric = raw[key];
+    if (metric === null || (typeof metric === 'number' && Number.isFinite(metric) &&
+        (key !== 'spectral_centroid_hz' || metric >= 0))) result[key] = metric;
+  }
+  const bands = raw.spectrum_bands;
+  if (bands === null) result.spectrum_bands = null;
+  else if (bands && typeof bands === 'object' &&
+      BAND_KEYS.every(key => Number.isFinite(bands[key]) && bands[key] >= 0 && bands[key] <= 1)) {
+    result.spectrum_bands = Object.fromEntries(BAND_KEYS.map(key => [key, bands[key]])) as NonNullable<Measurement['spectrum_bands']>;
+  }
+  return result;
+}
+
+function projectLabels(value: Mapping['key_labels']): Indexed['key_labels'] {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return;
+  const labels: NonNullable<Indexed['key_labels']> = [];
+  for (const [key, names] of Object.entries(value)) {
+    if (!/^(0|[1-9][0-9]{0,2})$/.test(key) || Number(key) > 127 || !Array.isArray(names)) continue;
+    const valid = names.filter((name): name is string => typeof name === 'string' && name.length > 0)
+      .slice(0, 3).map(name => name.slice(0, 80));
+    if (valid.length) labels.push([key, valid]);
+  }
+  return labels.sort(([a], [b]) => Number(a) - Number(b));
+}
 
 function layers(zones: Zone[]): Layer[] {
   const edges = [...new Set([1, 128, ...zones.flatMap(([, , low, high]) => [low, high + 1])])]
@@ -80,7 +126,12 @@ export class SoundCapabilityIndex {
         layers: Array.isArray(result.ranges) ? layers(result.ranges) : undefined,
         measurements: new Map<string, Measurement>(),
       };
-      for (const measured of result.measurements ?? []) {
+      const schema = result.probe_schema_version;
+      if (typeof schema === 'number' && Number.isSafeInteger(schema) && schema > 0) entry.probe_schema_version ??= schema;
+      entry.key_labels ??= projectLabels(result.key_labels);
+      for (const raw of Array.isArray(result.measurements) ? result.measurements : []) {
+        const measured = projectMeasurement(raw);
+        if (!measured) continue;
         entry.measurements.set(probeKey(measured), measured);
         if (entry.measurements.size > MAX_MEASUREMENTS) entry.measurements.delete(entry.measurements.keys().next().value!);
       }
@@ -140,6 +191,9 @@ export class SoundCapabilityIndex {
       mapping_type: index?.mapping_type ?? 'unknown',
       mapping_status: index?.layers ? 'indexed' : 'unknown',
       evidence: index?.evidence,
+      probe_schema_version: index?.probe_schema_version,
+      key_labels: index?.key_labels ? Object.fromEntries(index.key_labels.slice(0, 64)) : undefined,
+      ...(index?.key_labels && index.key_labels.length > 64 ? { omitted_key_labels: index.key_labels.length - 64 } : {}),
       velocity_layers: visibleLayers,
       omitted_layers: index?.layers ? Math.max(0, index.layers.length - 12) : undefined,
       measurements: [...unique.keys()].slice(0, MAX_PROBES).flatMap(key => index?.measurements.get(key) ?? []),

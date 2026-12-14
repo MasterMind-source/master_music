@@ -17,7 +17,8 @@ const hint: SoundPaletteHint = {
 test('strict shared schema rejects unsafe metadata and dangling references', async () => {
   const { index, sha256 } = await loadOpenSoundIndex();
   assert.match(sha256, /^[a-f0-9]{64}$/u);
-  assert.equal(index.packs.length, 10);
+  assert.equal(index.packs.length, 12);
+  assert.equal(openSoundIndexSchema.safeParse(index).success, true);
   assert.equal(index.packs[0].assets[0].sha256, index.packs[1].assets[0].sha256);
   for (const corrupt of [
     (copy: any) => { copy.packs[0].assets[0].sha256 = 'fake'; },
@@ -61,10 +62,17 @@ test('installable recommendations prioritize matching genres, then coverage and 
   assert.equal(rank(fullBandRoles, ['classical guitar', 'flamenco', 'acoustic'])[0], 'oss_acoustic_classical_guitar_pack');
   assert.equal(rank(fullBandRoles, ['ambient', 'dream pop', 'fantasy bells'])[0], 'oss_ambient_dreampop_pack');
   assert.equal(rank(fullBandRoles, ['xiao', 'yangqin', 'qudi'])[0], 'oss_guofeng_acoustic_solo_pack');
+  for (const [tag, packId] of [
+    ['mandopop', 'oss_acoustic_band_pack'],
+    ['indie folk', 'oss_indie_folk_cajon_pack'],
+  ]) {
+    assert.equal(rank(fullBandRoles, [tag])[0], packId, tag);
+  }
   const scored = suggestInstallablePacks(hint, index, new Set(), ['pop ballad']);
-  assert.equal(scored[0].pack_id, piano);
+  assert.equal(scored[0].pack_id, 'oss_acoustic_band_pack');
+  assert.ok(scored.findIndex((pack) => pack.pack_id === piano) < scored.findIndex((pack) => pack.pack_id === rock));
   assert.equal(rank(fullBandRoles, ['classical guitar'])[0], 'oss_acoustic_classical_guitar_pack');
-  assert.ok(scored.find((pack) => pack.pack_id === rock)!.matched_roles.length > scored[0].matched_roles.length);
+  assert.ok(scored.find((pack) => pack.pack_id === rock)!.matched_roles.length > scored.find((pack) => pack.pack_id === piano)!.matched_roles.length);
   assert.equal(index.packs.find((pack) => pack.pack_id === rock)?.roles.strings?.preset_id, 'sf2.b0.p18');
   assert.ok(!rank(hint.roles, [], [rock]).includes(rock));
   assert.deepEqual(suggestInstallablePacks({ ...hint, preferred_formats: ['sfz'] }, index, new Set(), []), []);
@@ -95,16 +103,16 @@ test('MCP preserves the ten tools and old recommendations while adding offline i
   const result = await invoke([pack]);
   assert.equal(V2_TOOL_NAMES.length, 10);
   assert.deepEqual(result.suggestions, suggestReferencePacks(hint, [pack]));
-  assert.equal(result.installable_suggestions.length, 10);
+  assert.equal(result.installable_suggestions.length, 12);
   assert.ok(result.installable_suggestions.some((p: any) => p.install_hint === '/pack install oss_rock_band_pack'));
   assert.ok(result.installable_suggestions.some((p: any) => p.install_hint === '/pack install oss_chinese_folk_pack'));
   assert.ok(result.installable_suggestions.some((p: any) => p.install_hint === '/pack install oss_ambient_dreampop_pack'));
-  assert.equal((await invoke([curated])).installable_suggestions.length, 10);
+  assert.equal((await invoke([curated])).installable_suggestions.length, 12);
   registered = true;
-  assert.equal((await invoke([curated])).installable_suggestions.length, 10);
+  assert.equal((await invoke([curated])).installable_suggestions.length, 12);
   available = true;
   const excluded = await invoke([curated]);
-  assert.equal(excluded.installable_suggestions.length, 9);
+  assert.equal(excluded.installable_suggestions.length, 11);
   assert.ok(!excluded.installable_suggestions.some((p: any) => p.pack_id === 'oss_rock_band_pack'));
   assert.deepEqual(await readdir(root), []);
 });

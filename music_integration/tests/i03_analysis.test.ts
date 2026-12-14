@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { analyzeMidiSummary, analyzeWavBuffer } from '../packages/core/analysis.js';
+import { analyzeMidiSummary, analyzeStemSignal, analyzeWavBuffer, spectrumFftSize } from '../packages/core/analysis.js';
 import { IntegrationError, SessionSummary } from '../packages/core/contracts.js';
 import { MusicService, TOOL_NAMES } from '../packages/mcp-server/tools.js';
 
@@ -12,8 +12,7 @@ const REAL_ENGINE =
   process.env.HME_BINARY ??
   path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine');
 
-function makePcm16Wav(sampleRate: number, samplesMono: number[]): Buffer {
-  const channels = 2;
+function makePcm16Wav(sampleRate: number, samplesMono: number[], channels = 2, gain = (_channel: number) => 1): Buffer {
   const frames = samplesMono.length;
   const dataSize = frames * channels * 2;
   const buf = Buffer.alloc(44 + dataSize);
@@ -33,9 +32,7 @@ function makePcm16Wav(sampleRate: number, samplesMono: number[]): Buffer {
   for (let i = 0; i < frames; i += 1) {
     const v = Math.max(-1, Math.min(1, samplesMono[i]!));
     const int16 = v >= 1 ? 32767 : v <= -1 ? -32768 : Math.round(v * 32767);
-    const off = 44 + i * 4;
-    buf.writeInt16LE(int16, off);
-    buf.writeInt16LE(int16, off + 2);
+    for (let ch = 0; ch < channels; ch++) buf.writeInt16LE(Math.round(int16 * gain(ch)), 44 + (i * channels + ch) * 2);
   }
   return buf;
 }
@@ -218,4 +215,100 @@ test('I03 real engine exposes music_analyze_audio and music_analyze_midi with sa
   } finally {
     await svc.adapter.close();
   }
+});
+
+test('BS.1770 reference gains and complete 400 ms blocks on a 100 ms grid', () => {
+  for (const rate of [44100, 48000, 96000, 192000]) {
+    const measure = (hz: number) => analyzeWavBuffer(makePcm16Wav(rate, makeSine(rate, 0.5, hz, 0.1), 1)).k_weighted_lufs!;
+    const levels = [measure(100), measure(1000), measure(3000)];
+    assert.ok(levels[2]! > levels[1]! && levels[1]! > levels[0]!);
+    for (const [index, expected] of [-24.86, -23.01, -19.89].entries()) {
+      assert.ok(Math.abs(levels[index]! - expected) < 0.15, JSON.stringify({ rate, levels }));
+    }
+  }
+  const sr = 48000;
+  const measure = (samples: number[]) => analyzeWavBuffer(makePcm16Wav(sr, samples, 1)).k_weighted_lufs;
+  const loud = makeSine(sr, 0.4, 1000, 0.1);
+  const quiet = makeSine(sr, 0.5, 1000, 0.001);
+  assert.equal(measure(loud), measure([...loud, ...quiet.slice(0, 4799)]));
+  const reference = measure(loud)!;
+  assert.ok(Math.abs(measure([...loud, ...quiet.slice(0, 4800)])! - reference - 10 * Math.log10(0.875)) < 0.03);
+  // Full blocks contain 400, 300, 200, 100, and 0 ms of the loud signal.
+  // The quiet-only block passes the absolute gate and is excluded by the relative gate.
+  assert.ok(Math.abs(measure([...loud, ...quiet])! - reference - 10 * Math.log10(0.625)) < 0.03);
+  assert.equal(measure(makeSine(sr, 0.4, 1000, 0.0001)), null);
+  assert.ok(measure(makeSine(sr, 0.399, 1000, 0.0001))! < -70);
+});
+
+test('per-channel spectrum and K-weighting preserve antiphase; widths are bounded', () => {
+  const sr = 48000, tone = makeSine(sr, 0.5, 1000, 0.25);
+  const measure = (channels: number, gains: number[]) =>
+    analyzeWavBuffer(makePcm16Wav(sr, tone, channels, ch => gains[ch]!));
+  const mono = measure(1, [1]), normal = measure(2, [1, 1]), side = measure(2, [1, -1]);
+  assert.equal(mono.stereo_width, 0);
+  assert.equal(normal.stereo_width, 0);
+  assert.equal(side.stereo_width, 1);
+  assert.equal(measure(2, [1, 0]).stereo_width, 0.7071);
+  assert.equal(side.k_weighted_lufs, normal.k_weighted_lufs);
+  assert.ok(Math.abs(side.k_weighted_lufs! - mono.k_weighted_lufs! - 3.01) < 0.02);
+  assert.deepEqual(side.spectrum_bands, normal.spectrum_bands);
+  assert.ok(side.spectrum_bands.mid > 0.99);
+  assert.ok(Math.abs(side.spectral_centroid_hz! - 1000) < 1);
+  assert.equal(measure(6, [0, 0, 0, 1, 0, 0]).k_weighted_lufs, null);
+  assert.ok(Math.abs(measure(6, [0, 0, 0, 0, 1, 0]).k_weighted_lufs! - mono.k_weighted_lufs! - 1.49) < 0.02);
+  const silent = measure(2, [0, 0]);
+  assert.equal(silent.stereo_width, 0);
+  assert.equal(silent.spectral_centroid_hz, null);
+  assert.equal(silent.k_weighted_lufs, null);
+  assert.ok(Object.values(silent.spectrum_bands).every(value => value === 0));
+  assert.deepEqual([48000, 48001, 96000, 96001].map(spectrumFftSize), [4096, 8192, 8192, 16384]);
+});
+
+test('MIDI tool clips texture beats and carries CC64 independently of legacy counts', async t => {
+  const workspace = await fs.mkdtemp(path.join(os.tmpdir(), 'stage2-midi-'));
+  const svc = new MusicService({ binary: REAL_ENGINE, workspace, engineKind: 'lite' });
+  t.after(async () => { await svc.close(); await fs.rm(workspace, { recursive: true, force: true }); });
+  const note = (start: number, length: number, channel: number) => ({ pitch: 60, velocity: 80, start, length, channel });
+  const summary = {
+    session_id: 'texture', timeline: { bpm: 120, numerator: 4, denominator: 4, sample_rate: 48000 },
+    tracks: [
+      { track_id: 'drum-name-only', name: 'Drum Pad', kind: 'midi', cc: [
+        { controller: 64, beat: 0.5, value: 127, channel: 2 },
+        { controller: 64, beat: 0.25, value: 0, channel: 2 },
+        { controller: 64, beat: 0.75, value: 127, channel: 3 },
+        { controller: 64, beat: 2, value: 0, channel: 2 },
+      ], notes: [note(0, 4, 2), note(1, 0.5, 2), note(3, 1, 2)] },
+      { track_id: 'keys', kind: 'midi', cc: [], notes: [note(2, 1, 0)] },
+      { track_id: 'unnamed-kit', kind: 'midi', cc: [], notes: [note(1, 3, 9)] },
+      { track_id: 'bound-kit', kind: 'midi', sound_binding: { midi_channel: 9 }, cc: [], notes: [note(1, 3, 0)] },
+    ],
+  };
+  svc.adapter.call = async (op: string) => {
+    assert.equal(op, 'session_summary');
+    return summary;
+  };
+  for (const mode of ['music_analyze', 'music_analyze_midi']) {
+    const result = await svc.invoke(mode, { mode: 'midi', start_beat: 1, end_beat: 4 });
+    assert.equal(result.tracks[0].avg_polyphony, 1.5);
+    assert.equal(result.tracks[0].sustain_pedal_coverage, 0.3333);
+    assert.equal(result.tracks[0].cc_count, 1);
+    assert.equal(result.concurrent_harmonic_tracks_avg, 1.3333);
+    assert.equal(result.concurrent_harmonic_tracks_max, 2);
+  }
+});
+
+test('stem signal measures active windows separately from the integrated audit span', () => {
+  const sr = 48000;
+  const tone = makeSine(sr, 0.2, 1000, 0.2);
+  const other = makeSine(sr, 0.2, 8500, 0.4);
+  const wav = makePcm16Wav(sr, [...tone, ...other.slice(0, 0.1 * sr)], 1);
+  const active = analyzeStemSignal(wav, { note_count: 1, planned_tacet: false, windows_seconds: [[0, 0.2]] });
+  assert.equal(active.integrated_lufs, null);
+  assert.ok(Math.abs(active.active_lufs! - analyzeWavBuffer(makePcm16Wav(sr, tone, 1)).k_weighted_lufs!) < 0.02);
+  assert.ok(active.spectrum_bands.mid > 0.99);
+  assert.equal(active.spectrum_bands.air, 0);
+  const empty = analyzeStemSignal(wav, { note_count: 0, planned_tacet: false, windows_seconds: [] });
+  assert.equal(empty.active_lufs, null);
+  assert.equal(empty.spectral_centroid_hz, null);
+  assert.equal(empty.stereo_width, 0);
 });

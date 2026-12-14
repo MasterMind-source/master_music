@@ -30,6 +30,10 @@ pub(crate) struct Sample {
 }
 
 impl Sample {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     pub fn import(
         sample: &soundfont::raw::SampleHeader,
         data: SampleData,
@@ -104,10 +108,7 @@ impl Sample {
         if sample.sample_type.is_rom() {
             log::warn!("Ignoring sample: can't use ROM samples");
         } else if sample.end - sample.start < 8 {
-            log::warn!(
-                "Ignoring sample {:?}: too few sample data points",
-                sample.name
-            );
+            log::warn!("Ignoring sample: too few sample data points");
         } else {
             // Optimize only valid samples
             sample.optimize_sample();

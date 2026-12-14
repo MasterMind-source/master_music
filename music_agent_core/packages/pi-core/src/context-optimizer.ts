@@ -18,6 +18,8 @@ export interface CacheStableContextResult extends FoldResult {
 }
 
 const COMPACT_DROP_KEYS = new Set(["notes", "cc", "control_changes", "raw", "debug"]);
+const AUDIO_METRIC_KEYS = ["k_weighted_lufs", "spectrum_bands", "spectral_centroid_hz", "stereo_width"];
+const MIDI_METRIC_KEYS = ["concurrent_harmonic_tracks_avg", "concurrent_harmonic_tracks_max"];
 const ANALYSIS_EVIDENCE_KEYS = [
   "policy_id", "range", "passed", "blocking_flags", "warnings", "lil_warnings",
   "ctnctr", "pcs", "harmony_metrics_status", "master_audio", "suggested_mix_deltas", "backing_balance", "ensemble_balance",
@@ -166,10 +168,11 @@ function compactBatchPayload(payload: Record<string, unknown>): Record<string, u
       "steering_hint",
       "loop_guard_triggered",
       "current_revision",
-      ...ANALYSIS_EVIDENCE_KEYS,
+      ...AUDIO_METRIC_KEYS, ...MIDI_METRIC_KEYS, ...ANALYSIS_EVIDENCE_KEYS,
     ]) {
       if (resp[k] !== undefined) out[k] = resp[k];
     }
+    if (resp.report_kind === "sound_capabilities") Object.assign(out, compactSound(resp));
     if (Array.isArray(resp.diagnostic_flags)) {
       out.diagnostic_flags = resp.diagnostic_flags.map((f: any) => ({
         code: f?.code,
@@ -193,10 +196,11 @@ function compactBatchPayload(payload: Record<string, unknown>): Record<string, u
         ...(tr?.role !== undefined ? { role: tr.role } : {}),
         ...(tr?.name !== undefined ? { name: tr.name } : {}),
         ...(tr?.preset_id !== undefined ? { preset_id: tr.preset_id } : {}),
+        ...(tr && pickDefined(tr, ["avg_polyphony", "sustain_pedal_coverage"])),
       }));
     }
     if (Array.isArray(resp.stems)) {
-      out.stems = typeof resp.passed === "boolean" && Array.isArray(resp.blocking_flags) ? resp.stems : resp.stems.map((st: any) => ({
+      out.stems = typeof resp.passed === "boolean" && Array.isArray(resp.blocking_flags) ? compactAnalysis(resp).stems : resp.stems.map((st: any) => ({
         ...(st?.track_id !== undefined ? { track_id: st.track_id } : {}),
         ...(st?.artifact !== undefined ? { artifact: st.artifact } : {}),
         ...(st?.non_silent !== undefined ? { non_silent: st.non_silent } : {}),
@@ -375,7 +379,7 @@ const ANALYZE_KEYS = [
     "register_overlaps", "low_end_crowding", "measured_facts", "profile", "technical_flags",
     "section_flow", "texture_contrast", "midi_after_sections", "motif_comparison", "session_id", "revision", "section_count", "wav_analyzed", "macro_metrics", "diagnostic_flags", "flag_codes", "thresholds_used", "lead_checks",
     "error_code", "error_category", "recovery_condition", "recovery_hint", "stems",
-    ...ANALYSIS_EVIDENCE_KEYS,
+    ...AUDIO_METRIC_KEYS, ...MIDI_METRIC_KEYS, ...ANALYSIS_EVIDENCE_KEYS,
 ];
 const EXPORT_KEYS = [
     "status",
@@ -396,12 +400,12 @@ const AUDIO_ANALYSIS_KEYS = [
     "status", "artifact", "evidence_layer", "human_audition_required", "sample_rate", "channels",
     "duration_seconds", "peak_dbfs", "rms_dbfs", "crest_factor_db", "dynamic_range_db",
     "clipped_samples", "has_clipping", "non_silent", "silent_ratio", "silent_segments",
-    "stereo_balance_db", "coarse_spectrum_energy", "technical_flags", "error_code",
+    "stereo_balance_db", "coarse_spectrum_energy", "technical_flags", "error_code", ...AUDIO_METRIC_KEYS,
 ];
 const MIDI_ANALYSIS_KEYS = [
     "status", "evidence_layer", "human_audition_required", "timeline", "analyzed_bars",
     "track_count", "total_notes", "total_cc", "tracks", "register_overlaps",
-    "low_end_crowding", "technical_flags", "error_code",
+    "low_end_crowding", "technical_flags", "error_code", ...MIDI_METRIC_KEYS,
 ];
 const TOOL_PAYLOAD_KEYS: Readonly<Record<string, readonly string[]>> = {
   music_export_artifact: EXPORT_KEYS,
@@ -424,6 +428,30 @@ function pickDefined(payload: Record<string, unknown>, keys: readonly string[]):
 
 function compactAnalysis(payload: Record<string, unknown>): Record<string, unknown> {
   const result = pickDefined(payload, ANALYZE_KEYS);
+  if (Array.isArray(payload.stems)) {
+    result.stems = payload.stems.map(stem => {
+      const { activity_windows_seconds: windows, note_evidence: evidence, spectrum_bands: bands,
+        shared_band_evidence: sharedBands, ...fields } = stem;
+      return {
+        ...fields,
+        ...(sharedBands && { shared_band_evidence: pickDefined(sharedBands, ["start_seconds", "end_seconds", "overlap"]) }),
+        ...(bands && { spectrum_bands: Object.fromEntries(Object.entries(bands).map(([band, value]) =>
+          [band, typeof value === "number" ? Math.round(value * 1000) / 1000 : value])) }),
+        ...(Array.isArray(windows) && { activity_windows: {
+          count: windows.length,
+          total_seconds: Math.round(windows.reduce((sum, [start, end]) => sum + end - start, 0) * 1000) / 1000,
+        } }),
+        ...(evidence && { note_evidence: { ...evidence,
+          ...(evidence.note_counts && { note_counts: Object.fromEntries(
+            Object.entries(evidence.note_counts).filter(([, count]) => count !== 0),
+          ) }),
+          ...(Array.isArray(evidence.examples) && { examples: evidence.examples.slice(0, 1)
+            .map((example: Record<string, unknown>) => pickDefined(example,
+              ["start_beat", "peak_dbfs", "signal_offset_ms", "mapping_suspect_pitch"])) }),
+        } }),
+      };
+    });
+  }
   if (Array.isArray(payload.per_section)) {
     result.per_section = payload.per_section.map((s: any) => ({
       id: s?.id,

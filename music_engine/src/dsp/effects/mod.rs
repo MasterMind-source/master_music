@@ -24,6 +24,8 @@ pub fn canonical(id: &str) -> &str {
 pub fn specs(id: &str) -> Res<Vec<(&'static str, f64, f64, f64)>> {
     Ok(match canonical(id) {
         "eq" => vec![
+            ("hp_freq", 0., 2000., 0.),
+            ("lp_freq", 0., 20000., 0.),
             ("low_gain", -20., 20., 0.),
             ("band1_gain", -20., 20., 0.),
             ("band2_gain", -20., 20., 0.),
@@ -34,6 +36,8 @@ pub fn specs(id: &str) -> Res<Vec<(&'static str, f64, f64, f64)>> {
             ("enable", 0., 1., 1.),
         ],
         "reverb" => vec![
+            ("damping", 0., 1., 0.45),
+            ("pre_delay_ms", 0., 100., 0.),
             ("blend", 0., 1., 0.3),
             ("room_size", 0.5, 1., 0.5),
             ("enable", 0., 1., 1.),
@@ -96,7 +100,15 @@ impl Effect {
     }
     pub fn validate(&self) -> Res<()> {
         let mut e = Self::new(&self.effect_id)?;
-        if self.uri != e.uri || self.parameters.len() != e.parameters.len() {
+        if self.uri != e.uri
+            || e.parameters.keys().any(|key| {
+                !self.parameters.contains_key(key)
+                    && !matches!(
+                        (e.effect_id.as_str(), key.as_str()),
+                        ("eq", "hp_freq" | "lp_freq") | ("reverb", "damping" | "pre_delay_ms")
+                    )
+            })
+        {
             return err("effect_parameter_invalid");
         }
         for (k, v) in &self.parameters {
@@ -241,6 +253,95 @@ mod tests {
             / (s.len() * 2) as f64)
             .sqrt()
     }
+    #[test]
+    fn eq_pass_filters_and_low_rate_boundaries() {
+        for rate in [8_000, 48_000] {
+            let tone = |hz: f64| -> Vec<_> {
+                (0..rate)
+                    .map(|i| {
+                        let x = (std::f64::consts::TAU * hz * f64::from(i) / f64::from(rate)).sin()
+                            as f32;
+                        [x, -x]
+                    })
+                    .collect()
+            };
+            let mut eq = Effect::new("eq").unwrap();
+            let dry = tone(400.);
+            let mut bypass = dry.clone();
+            process(&[eq.clone()], &mut bypass, rate);
+            assert_eq!(bypass, dry);
+            eq.set("hp_freq", 19.99).unwrap();
+            if rate == 8000 {
+                eq.set("lp_freq", 3600.).unwrap();
+                process(&[eq.clone()], &mut bypass, rate);
+                assert_eq!(bypass, dry);
+            }
+            for (key, cutoff, stop, pass) in [
+                ("hp_freq", 1000., 100., 3000.),
+                ("lp_freq", 1000., 3000., 100.),
+            ] {
+                let mut eq = Effect::new("eq").unwrap();
+                eq.set(key, cutoff).unwrap();
+                let gain = |hz| {
+                    let mut samples = tone(hz);
+                    process(&[eq.clone()], &mut samples, rate);
+                    rms(&samples[rate as usize / 2..]) / rms(&tone(hz))
+                };
+                assert!(gain(stop) < 0.12);
+                assert!(gain(pass) > 0.98);
+                assert!((gain(cutoff) - 1. / 2f64.sqrt()).abs() < 0.001);
+            }
+        }
+        for lp in [f64::MIN_POSITIVE, 3599.999, 20000.] {
+            let mut eq = Effect::new("eq").unwrap();
+            eq.set("hp_freq", 2000.).unwrap();
+            eq.set("lp_freq", lp).unwrap();
+            let mut impulse = vec![[0.; 2]; 16_000];
+            impulse[0] = [1., 0.];
+            process(&[eq], &mut impulse, 8000);
+            assert!(impulse.iter().all(|s| s[0].abs() <= 1. && s[1] == 0.));
+            assert!(rms(&impulse[8000..]) < 1e-5);
+        }
+    }
+
+    #[test]
+    fn reverb_predelay_shifts_only_wet_path_and_damping_reduces_high_tail() {
+        let mut reverb = Effect::new("reverb").unwrap();
+        reverb.set("blend", 1.).unwrap();
+        let impulse = |effect| {
+            let mut samples = vec![[0.; 2]; 24_000];
+            samples[0] = [1., 0.];
+            process(&[effect], &mut samples, 48_000);
+            samples
+        };
+        let dry_delay = impulse(reverb.clone());
+        let mut legacy = reverb.clone();
+        legacy.parameters.remove("pre_delay_ms");
+        legacy.parameters.remove("damping");
+        assert_eq!(impulse(legacy), dry_delay);
+        reverb.set("pre_delay_ms", 37.5).unwrap();
+        let delayed = impulse(reverb.clone());
+        assert!(dry_delay.iter().any(|sample| *sample != [0.; 2]));
+        assert!(delayed[..1800].iter().all(|sample| *sample == [0.; 2]));
+        assert_eq!(delayed[1800..], dry_delay[..delayed.len() - 1800]);
+        reverb.set("blend", 0.5).unwrap();
+        assert_eq!(impulse(reverb)[0], [0.5, 0.]);
+
+        let tail = |hz: f64, damping| {
+            let mut fx = Effect::new("reverb").unwrap();
+            fx.set("blend", 1.).unwrap();
+            fx.set("damping", damping).unwrap();
+            let mut samples = vec![[0.; 2]; 48_000];
+            for (i, sample) in samples[..9600].iter_mut().enumerate() {
+                let x = (std::f64::consts::TAU * hz * i as f64 / 48000.).sin() as f32;
+                *sample = [x, x];
+            }
+            process(&[fx], &mut samples, 48_000);
+            rms(&samples[16000..24000])
+        };
+        assert!(tail(9000., 0.9) / tail(9000., 0.) < tail(100., 0.9) / tail(100., 0.) * 0.5);
+    }
+
     #[test]
     fn eq_gain_and_band_selectivity() {
         let tone = |f: f64| {

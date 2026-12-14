@@ -1140,6 +1140,306 @@
           ]
         }
       }
+    },
+    {
+      "pack_id": "oss_acoustic_band_pack",
+      "version": "1.0.0",
+      "name": "Studio Acoustic Pop & Ballad Band",
+      "genres": [
+        "mandopop",
+        "pop ballad",
+        "c-pop",
+        "acoustic pop",
+        "singer-songwriter"
+      ],
+      "confidence": 0.92,
+      "assets": [
+        {
+          "asset_id": "generaluser_gs",
+          "kind": "single_file",
+          "url": "https://raw.githubusercontent.com/mrbumpy409/GeneralUser-GS/684543d5e5efaef08d02be50dcda8d552478fa60/GeneralUser-GS.sf2",
+          "sha256": "9575028c7a1f589f5770fccc8cff2734566af40cd26ed836944e9a5152688cfe",
+          "size_bytes": 32319396,
+          "filename": "GeneralUser-GS.sf2",
+          "license": {
+            "spdx": "LicenseRef-GeneralUser-GS",
+            "name": "GeneralUser GS License",
+            "url": "https://www.schristiancollins.com/generaluser.php",
+            "attribution": "S. Christian Collins",
+            "terms": "The embedded GeneralUser GS notice permits private and commercial music creation, and permits modification of the SoundFont or its packaging. See the upstream notice for sample provenance and redistribution guidance."
+          }
+        },
+        {
+          "asset_id": "avl_black_pearl",
+          "kind": "single_file",
+          "url": "https://raw.githubusercontent.com/x42/avldrums.lv2/9389f16f139410d9a55f9006976bd54cbd8b7806/sf2/Black_Pearl_4_LV2.sf2",
+          "sha256": "e0542ec19f2816ef4e0d00aeb087e7aa311e888d6f4805f971688bb267c6d405",
+          "size_bytes": 19448258,
+          "filename": "Black_Pearl_4_LV2.sf2",
+          "license": {
+            "spdx": "CC-BY-SA-3.0",
+            "name": "Creative Commons Attribution-ShareAlike 3.0 Unported",
+            "url": "https://x42-plugins.com/x42/x42-avldrums",
+            "attribution": "Glen MacArthur / x42-avldrums",
+            "terms": "CC-BY-SA-3.0 permits sharing and adaptation with attribution and ShareAlike."
+          }
+        },
+        {
+          "asset_id": "manolo_guitarra_clasica",
+          "kind": "single_file",
+          "url": "https://raw.githubusercontent.com/manolo/sound-fonts/58321bd8553feabdf8e2bf57a3ed32424a2f0452/Guitarra-Clasica.sf2",
+          "sha256": "1cca343d985b605e8d5cf743fce059d9f8c6d10c6ae25488b95e118bb3e75987",
+          "size_bytes": 19822750,
+          "filename": "Guitarra-Clasica.sf2",
+          "license": {
+            "spdx": "CC0-1.0",
+            "name": "Creative Commons Zero v1.0 Universal",
+            "url": "https://github.com/manolo/sound-fonts/blob/58321bd8553feabdf8e2bf57a3ed32424a2f0452/LICENSE",
+            "attribution": "Manolo Spanish Plectrum Orchestra SoundFonts",
+            "terms": "CC0-1.0 public domain dedication permitting unrestricted commercial and non-commercial use."
+          }
+        },
+        {
+          "asset_id": "neo_orch_cc0",
+          "kind": "single_file",
+          "url": "https://raw.githubusercontent.com/NeoSoundFonts/neo-orchestra-hq-realistic-sf2/7aad23dd932a09ad47db55dfc0030403db68ec4f/Neo%20Orch%20Realistic%20SF2.sf2",
+          "sha256": "4ab9c03ebdbdccde19b72531be27c02cb39df8c05b4bdc132ebaf54d16173586",
+          "size_bytes": 13886634,
+          "filename": "Neo-Orch-Realistic-SF2.sf2",
+          "license": {
+            "spdx": "CC0-1.0",
+            "name": "Creative Commons Zero v1.0 Universal",
+            "url": "https://github.com/NeoSoundFonts/neo-orchestra-hq-realistic-sf2/blob/7aad23dd932a09ad47db55dfc0030403db68ec4f/LICENSE",
+            "attribution": "NeoSoundFonts & CC0 contributors (VSCO2 CE, VCSL, FreePats, Karoryfer)",
+            "terms": "CC0-1.0 public domain dedication permitting unrestricted commercial and non-commercial use."
+          }
+        }
+      ],
+      "sounds": [
+        {
+          "sound_id": "oss.acband.gm.sf2",
+          "format": "sf2",
+          "asset_id": "generaluser_gs",
+          "path": "GeneralUser-GS.sf2"
+        },
+        {
+          "sound_id": "oss.acband.drums.sf2",
+          "format": "sf2",
+          "asset_id": "avl_black_pearl",
+          "path": "Black_Pearl_4_LV2.sf2"
+        },
+        {
+          "sound_id": "oss.acband.guitar.sf2",
+          "format": "sf2",
+          "asset_id": "manolo_guitarra_clasica",
+          "path": "Guitarra-Clasica.sf2"
+        },
+        {
+          "sound_id": "oss.acband.orch.sf2",
+          "format": "sf2",
+          "asset_id": "neo_orch_cc0",
+          "path": "Neo-Orch-Realistic-SF2.sf2"
+        }
+      ],
+      "roles": {
+        "drums": {
+          "sound_id": "oss.acband.drums.sf2",
+          "preset_id": "sf2.b0.p0",
+          "midi_channel": 9,
+          "timbre_tags": [
+            "acoustic drums",
+            "pop drums",
+            "studio kit"
+          ]
+        },
+        "harmony": {
+          "sound_id": "oss.acband.gm.sf2",
+          "preset_id": "sf2.b0.p0",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "acoustic piano",
+            "ballad piano"
+          ]
+        },
+        "bass": {
+          "sound_id": "oss.acband.gm.sf2",
+          "preset_id": "sf2.b0.p33",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "finger bass",
+            "electric bass"
+          ]
+        },
+        "lead": {
+          "sound_id": "oss.acband.guitar.sf2",
+          "preset_id": "sf2.b0.p0",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "nylon guitar",
+            "acoustic guitar",
+            "fingerstyle guitar"
+          ]
+        },
+        "strings": {
+          "sound_id": "oss.acband.orch.sf2",
+          "preset_id": "sf2.b0.p49",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "slow strings",
+            "warm strings"
+          ]
+        }
+      }
+    },
+    {
+      "pack_id": "oss_indie_folk_cajon_pack",
+      "version": "1.0.0",
+      "name": "Acoustic Guitar & Cajon Indie Folk",
+      "genres": [
+        "indie folk",
+        "acoustic folk",
+        "guitar folk",
+        "folk",
+        "unplugged"
+      ],
+      "confidence": 0.92,
+      "assets": [
+        {
+          "asset_id": "manolo_guitarra_clasica",
+          "kind": "single_file",
+          "url": "https://raw.githubusercontent.com/manolo/sound-fonts/58321bd8553feabdf8e2bf57a3ed32424a2f0452/Guitarra-Clasica.sf2",
+          "sha256": "1cca343d985b605e8d5cf743fce059d9f8c6d10c6ae25488b95e118bb3e75987",
+          "size_bytes": 19822750,
+          "filename": "Guitarra-Clasica.sf2",
+          "license": {
+            "spdx": "CC0-1.0",
+            "name": "Creative Commons Zero v1.0 Universal",
+            "url": "https://github.com/manolo/sound-fonts/blob/58321bd8553feabdf8e2bf57a3ed32424a2f0452/LICENSE",
+            "attribution": "Manolo Spanish Plectrum Orchestra SoundFonts",
+            "terms": "CC0-1.0 public domain dedication permitting unrestricted commercial and non-commercial use."
+          }
+        },
+        {
+          "asset_id": "avl_buskmans_holiday",
+          "kind": "single_file",
+          "url": "https://raw.githubusercontent.com/x42/avldrums.lv2/9389f16f139410d9a55f9006976bd54cbd8b7806/sf2/Buskmans_Holiday_LV2.sf2",
+          "sha256": "868a67ff7ce85308d9a5cbbb20fad94a7d8da643a19c7f8e44e0117af6d7cf74",
+          "size_bytes": 44513548,
+          "filename": "Buskmans_Holiday_LV2.sf2",
+          "license": {
+            "spdx": "CC-BY-SA-3.0",
+            "name": "Creative Commons Attribution-ShareAlike 3.0 Unported",
+            "url": "https://x42-plugins.com/x42/x42-avldrums",
+            "attribution": "Glen MacArthur / x42-avldrums",
+            "terms": "CC-BY-SA-3.0 permits sharing and adaptation with attribution and ShareAlike."
+          }
+        },
+        {
+          "asset_id": "generaluser_gs",
+          "kind": "single_file",
+          "url": "https://raw.githubusercontent.com/mrbumpy409/GeneralUser-GS/684543d5e5efaef08d02be50dcda8d552478fa60/GeneralUser-GS.sf2",
+          "sha256": "9575028c7a1f589f5770fccc8cff2734566af40cd26ed836944e9a5152688cfe",
+          "size_bytes": 32319396,
+          "filename": "GeneralUser-GS.sf2",
+          "license": {
+            "spdx": "LicenseRef-GeneralUser-GS",
+            "name": "GeneralUser GS License",
+            "url": "https://www.schristiancollins.com/generaluser.php",
+            "attribution": "S. Christian Collins",
+            "terms": "The embedded GeneralUser GS notice permits private and commercial music creation, and permits modification of the SoundFont or its packaging. See the upstream notice for sample provenance and redistribution guidance."
+          }
+        },
+        {
+          "asset_id": "neo_orch_cc0",
+          "kind": "single_file",
+          "url": "https://raw.githubusercontent.com/NeoSoundFonts/neo-orchestra-hq-realistic-sf2/7aad23dd932a09ad47db55dfc0030403db68ec4f/Neo%20Orch%20Realistic%20SF2.sf2",
+          "sha256": "4ab9c03ebdbdccde19b72531be27c02cb39df8c05b4bdc132ebaf54d16173586",
+          "size_bytes": 13886634,
+          "filename": "Neo-Orch-Realistic-SF2.sf2",
+          "license": {
+            "spdx": "CC0-1.0",
+            "name": "Creative Commons Zero v1.0 Universal",
+            "url": "https://github.com/NeoSoundFonts/neo-orchestra-hq-realistic-sf2/blob/7aad23dd932a09ad47db55dfc0030403db68ec4f/LICENSE",
+            "attribution": "NeoSoundFonts & CC0 contributors (VSCO2 CE, VCSL, FreePats, Karoryfer)",
+            "terms": "CC0-1.0 public domain dedication permitting unrestricted commercial and non-commercial use."
+          }
+        }
+      ],
+      "sounds": [
+        {
+          "sound_id": "oss.folkcajon.guitar.sf2",
+          "format": "sf2",
+          "asset_id": "manolo_guitarra_clasica",
+          "path": "Guitarra-Clasica.sf2"
+        },
+        {
+          "sound_id": "oss.folkcajon.perc.sf2",
+          "format": "sf2",
+          "asset_id": "avl_buskmans_holiday",
+          "path": "Buskmans_Holiday_LV2.sf2"
+        },
+        {
+          "sound_id": "oss.folkcajon.gm.sf2",
+          "format": "sf2",
+          "asset_id": "generaluser_gs",
+          "path": "GeneralUser-GS.sf2"
+        },
+        {
+          "sound_id": "oss.folkcajon.orch.sf2",
+          "format": "sf2",
+          "asset_id": "neo_orch_cc0",
+          "path": "Neo-Orch-Realistic-SF2.sf2"
+        }
+      ],
+      "roles": {
+        "harmony": {
+          "sound_id": "oss.folkcajon.guitar.sf2",
+          "preset_id": "sf2.b0.p0",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "nylon guitar",
+            "acoustic guitar",
+            "folk guitar"
+          ]
+        },
+        "drums": {
+          "sound_id": "oss.folkcajon.perc.sf2",
+          "preset_id": "sf2.b0.p0",
+          "midi_channel": 9,
+          "timbre_tags": [
+            "cajon",
+            "shaker",
+            "acoustic percussion"
+          ]
+        },
+        "bass": {
+          "sound_id": "oss.folkcajon.gm.sf2",
+          "preset_id": "sf2.b0.p32",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "upright bass",
+            "acoustic bass"
+          ]
+        },
+        "strings": {
+          "sound_id": "oss.folkcajon.orch.sf2",
+          "preset_id": "sf2.b0.p42",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "cello",
+            "warm strings"
+          ]
+        },
+        "lead": {
+          "sound_id": "oss.folkcajon.guitar.sf2",
+          "preset_id": "sf2.b0.p0",
+          "midi_channel": 0,
+          "timbre_tags": [
+            "fingerstyle guitar",
+            "warm guitar"
+          ]
+        }
+      }
     }
   ]
 }

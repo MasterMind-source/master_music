@@ -1,7 +1,10 @@
 use super::{sf2, Asset, Catalog, RenderBudget, ResolvedSound};
 use crate::{dsp::renderer, model::*};
 use serde_json::{json, Value};
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    hash::{DefaultHasher, Hash, Hasher},
+};
 
 const MAX_ZONES: usize = 4096;
 fn resolved_version(sound: &ResolvedSound, id: &str, preset: &str) -> u64 {
@@ -40,30 +43,34 @@ impl Catalog {
         let version = resolved_version(&resolved, id, preset);
         let token = format!("{version:016x}");
         let mut budget = RenderBudget::default();
-        let (ranges, evidence, discrete) = match resolved {
+        let cached = request["known_version"] == token;
+        let (ranges, key_labels, evidence, discrete) = match resolved {
             ResolvedSound::Sf2 {
                 bank,
                 program,
                 file,
                 ..
             } => {
-                let ranges = if request["known_version"] == token {
-                    None
+                let (ranges, labels) = if cached {
+                    (None, None)
                 } else {
                     // Use the same decoded, bounded sample asset as the renderer.
                     let asset = sf2::load(file, &mut budget)?;
                     let Asset::Sf2(font) = &asset.asset else {
                         unreachable!()
                     };
-                    Some(font.preset_sample_ranges(bank, program, MAX_ZONES))
+                    (
+                        Some(font.preset_sample_ranges(bank, program, MAX_ZONES)),
+                        font.preset_key_labels(bank, program, MAX_ZONES),
+                    )
                 };
-                (ranges, "sf2_sample_zones", bank == 128)
+                (ranges, labels, "sf2_sample_zones", bank == 128)
             }
             ResolvedSound::Sampler { instrument, .. } => {
                 let zones = &instrument.zones;
                 let discrete = catalog.find(id)?["format"] == "wavkit";
                 // Release triggers and sequence conditions are conservatively mapped.
-                let ranges = (request["known_version"] != token).then(|| {
+                let ranges = (!cached).then(|| {
                     (zones.len() <= MAX_ZONES).then(|| {
                         zones
                             .iter()
@@ -72,15 +79,47 @@ impl Catalog {
                             .collect()
                     })
                 });
-                (ranges, "sampler_zones", discrete)
+                let labels = (!cached && zones.len() <= MAX_ZONES).then(|| {
+                    let mut labels = BTreeMap::<_, BTreeSet<_>>::new();
+                    for zone in zones.iter().filter(|z| z.lokey == z.hikey && z.hivel > 0) {
+                        let name = instrument.sources[zone.sample]
+                            .file
+                            .canonical_path
+                            .file_name();
+                        if let Some(label) =
+                            name.and_then(|n| oxisynth::sample_label(&n.to_string_lossy()))
+                        {
+                            let names = labels.entry(zone.lokey).or_default();
+                            names.insert(label);
+                            if names.len() > 3 {
+                                names.pop_last();
+                            }
+                        }
+                    }
+                    labels
+                });
+                (
+                    ranges,
+                    labels.map(|labels| {
+                        labels
+                            .into_iter()
+                            .map(|(key, names)| (key, names.into_iter().collect()))
+                            .collect()
+                    }),
+                    "sampler_zones",
+                    discrete,
+                )
             }
         };
         let mut result = json!({
-            "resource_version":token, "evidence":evidence,
+            "resource_version":token, "evidence":evidence, "probe_schema_version":1,
             "mapping_type":if discrete { "discrete" } else { "pitched" }
         });
         if let Some(ranges) = ranges {
             result["ranges"] = json!(ranges);
+        }
+        if let Some(labels) = key_labels.filter(|labels| !labels.is_empty()) {
+            result["key_labels"] = json!(labels);
         }
         if let Some(probes) = request.get("probes") {
             let probes = probes
@@ -99,16 +138,23 @@ impl Catalog {
                 if resolved_version(&sound, id, preset) != version {
                     return err("sound_source_changed");
                 }
-                let peak = renderer::isolated_note_peak(
+                let probe = renderer::isolated_note_probe(
                     sound,
                     pitch,
                     velocity,
                     (channel < 16).then_some(channel),
                 )?;
-                measurements.push(json!({"pitch":pitch, "velocity":velocity,
-                    "channel":(channel < 16).then_some(channel), "peak":peak,
-                    "status":if peak > 0. { "measured_audible" } else { "measured_silent" }
-                }));
+                let mut measurement = json!({"pitch":pitch, "velocity":velocity,
+                    "channel":(channel < 16).then_some(channel), "peak":probe.peak,
+                    "status":if probe.peak > 0. { "measured_audible" } else { "measured_silent" }
+                });
+                if let Some(metrics) = probe.metrics {
+                    let Value::Object(metrics) = json!(metrics) else {
+                        unreachable!()
+                    };
+                    measurement.as_object_mut().unwrap().extend(metrics);
+                }
+                measurements.push(measurement);
             }
             result["measurements"] = json!(measurements);
         }

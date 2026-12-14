@@ -326,6 +326,8 @@ fn all_public_effect_boundaries_match_the_protocol() {
         (
             "eq",
             &[
+                ("hp_freq", 0., 2000., 0.),
+                ("lp_freq", 0., 20000., 0.),
                 ("low_gain", -20., 20., 0.),
                 ("band1_gain", -20., 20., 0.),
                 ("band2_gain", -20., 20., 0.),
@@ -339,6 +341,8 @@ fn all_public_effect_boundaries_match_the_protocol() {
         (
             "reverb",
             &[
+                ("damping", 0., 1., 0.45),
+                ("pre_delay_ms", 0., 100., 0.),
                 ("blend", 0., 1., 0.3),
                 ("room_size", 0.5, 1., 0.5),
                 ("enable", 0., 1., 1.),

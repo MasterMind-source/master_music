@@ -6,6 +6,7 @@ mod sample;
 mod sample_data;
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     io::{Read, Seek},
     sync::Arc,
 };
@@ -119,31 +120,82 @@ impl SoundFont {
     /// Key/velocity intersections visited by the note-on renderer for this preset.
     /// Each item is [key low, key high, velocity low, velocity high], inclusive.
     pub fn preset_sample_ranges(
-        &self, bank: u32, program: u8, limit: usize,
+        &self,
+        bank: u32,
+        program: u8,
+        limit: usize,
     ) -> Option<Vec<[u8; 4]>> {
+        let mut ranges = BTreeSet::new();
+        self.visit_sample_zones(bank, program, limit, |range, _| {
+            ranges.insert(range);
+        })?;
+        Some(ranges.into_iter().collect())
+    }
+
+    /// Sanitized sample names for single-key zones and narrow percussion zones.
+    pub fn preset_key_labels(
+        &self,
+        bank: u32,
+        program: u8,
+        limit: usize,
+    ) -> Option<BTreeMap<u8, Vec<String>>> {
+        let mut labels = BTreeMap::<_, BTreeSet<_>>::new();
+        self.visit_sample_zones(bank, program, limit, |[low, high, _, _], sample| {
+            if low == high || (bank == 128 && high - low <= 2) {
+                if let Some(label) = sample_label(sample.name()) {
+                    for key in low..=high.min(127) {
+                        let names = labels.entry(key).or_default();
+                        names.insert(label.clone());
+                        if names.len() > 3 {
+                            names.pop_last();
+                        }
+                    }
+                }
+            }
+        })?;
+        Some(
+            labels
+                .into_iter()
+                .map(|(key, names)| (key, names.into_iter().collect()))
+                .collect(),
+        )
+    }
+
+    fn visit_sample_zones(
+        &self,
+        bank: u32,
+        program: u8,
+        limit: usize,
+        mut visit: impl FnMut([u8; 4], &Sample),
+    ) -> Option<()> {
         let preset = self.preset(bank, program)?;
-        let mut ranges = std::collections::BTreeSet::new();
         let mut visited = 0;
         for zone in preset.zones() {
-            let Some(instrument) = zone.inst.as_ref() else { continue };
+            let Some(instrument) = zone.inst.as_ref() else {
+                continue;
+            };
             for sample_zone in instrument.zones() {
                 visited += 1;
                 if visited > limit {
                     return None;
                 }
-                if !sample_zone.sample.as_ref().is_some_and(|s| !s.sample_type().is_rom()) {
+                let Some(sample) = sample_zone
+                    .sample
+                    .as_ref()
+                    .filter(|s| !s.sample_type().is_rom())
+                else {
                     continue;
-                }
+                };
                 let key_low = zone.key_low.max(sample_zone.key_low);
                 let key_high = zone.key_high.min(sample_zone.key_high);
                 let vel_low = zone.vel_low.max(sample_zone.vel_low).max(1);
                 let vel_high = zone.vel_high.min(sample_zone.vel_high);
                 if key_low <= key_high && vel_low <= vel_high {
-                    ranges.insert([key_low, key_high, vel_low, vel_high]);
+                    visit([key_low, key_high, vel_low, vel_high], sample);
                 }
             }
         }
-        Some(ranges.into_iter().collect())
+        Some(())
     }
 
     pub(crate) fn preset(&self, bank: u32, prenum: u8) -> Option<Arc<Preset>> {
@@ -152,4 +204,23 @@ impl SoundFont {
             .find(|p| p.banknum() == bank && p.num() == prenum as u32)
             .cloned()
     }
+}
+
+/// Reduce untrusted sample metadata to a bounded display label.
+pub fn sample_label(name: &str) -> Option<String> {
+    let name = name.rsplit(['/', '\\']).next()?;
+    // Drop drive prefixes as well as directory components.
+    let name = match name.as_bytes() {
+        [letter, b':', ..] if letter.is_ascii_alphabetic() => &name[2..],
+        _ => name,
+    };
+    let clean: String = name.chars().filter(|c| !c.is_control()).collect();
+    let clean = clean.replace("..", "");
+    let clean = clean.trim();
+    let mut end = clean.len().min(40);
+    while !clean.is_char_boundary(end) {
+        end -= 1;
+    }
+    let clean = clean[..end].trim_end();
+    (!clean.is_empty()).then(|| clean.to_owned())
 }

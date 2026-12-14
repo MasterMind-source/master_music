@@ -49,6 +49,25 @@ impl Biquad {
             z: [[0.; 2]; 2],
         }
     }
+    fn butterworth(cutoff: f64, rate: u32, high_pass: bool) -> Self {
+        let rate = f64::from(rate.max(1));
+        let cutoff = cutoff.clamp(rate * 1e-6, rate * 0.45);
+        let (s, c) = (std::f64::consts::TAU * cutoff / rate).sin_cos();
+        let alpha = s / std::f64::consts::SQRT_2;
+        let a0 = 1. + alpha;
+        let b0 = if high_pass {
+            (1. + c) * 0.5
+        } else {
+            (1. - c) * 0.5
+        };
+        let b1 = if high_pass { -2. * b0 } else { 2. * b0 };
+        Self {
+            b: [b0 / a0, b1 / a0, b0 / a0],
+            a: [-2. * c / a0, (1. - alpha) / a0],
+            z: [[0.; 2]; 2],
+        }
+    }
+
     fn process(&mut self, s: &mut [f32; 2]) {
         for (ch, x) in s.iter_mut().enumerate() {
             let x0 = *x as f64;
@@ -74,7 +93,7 @@ impl Eq {
             "high_gain",
         ];
         let freq = [160., 300., 1000., 2500., 6000., 9000.];
-        let filters: Vec<_> = keys
+        let bands = keys
             .iter()
             .enumerate()
             .filter(|(_, k)| e.parameters[**k] != 0.)
@@ -91,8 +110,13 @@ impl Eq {
                     e.parameters[*k],
                     rate,
                 )
-            })
-            .collect();
+            });
+        let hp = e.parameters.get("hp_freq").copied().unwrap_or(0.);
+        let lp = e.parameters.get("lp_freq").copied().unwrap_or(0.);
+        let high_pass = (hp >= 20.).then(|| Biquad::butterworth(hp, rate, true));
+        let low_pass =
+            (lp > 0. && lp < f64::from(rate) * 0.45).then(|| Biquad::butterworth(lp, rate, false));
+        let filters = high_pass.into_iter().chain(bands).chain(low_pass).collect();
         let gain = 10f64.powf(e.parameters["master_gain"] / 20.) as f32;
         Self { filters, gain }
     }

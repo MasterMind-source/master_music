@@ -290,16 +290,19 @@ app.once("browser-window-created", (_event, win) => {
         fixtureDialog.showOpenDialog = originalSoundPicker;
       }
       await click("精选索引");
-      await wait("document.querySelectorAll('.sound-resource-card').length===12");
+      await wait("document.querySelectorAll('.sound-resource-card').length===26");
       assert.deepEqual(await settingsBounds(), dialogSize);
       assert.match(await js("document.querySelector('.sound-library-settings').innerText"), /TimGM6mb[\s\S]*GeneralUser GS/);
       const chooseCategory = value => js(`(()=>{const e=document.querySelector('[aria-label=筛选音源类别]');e.value=${JSON.stringify(value)};e.dispatchEvent(new Event('change',{bubbles:true}));})()`);
       await chooseCategory("原声鼓组");
       await wait("document.querySelectorAll('.sound-resource-card').length===3");
       await chooseCategory("管弦乐");
-      await wait("document.querySelectorAll('.sound-resource-card').length===2");
+      await wait("document.querySelectorAll('.sound-resource-card').length===3");
+      await chooseCategory("电子合成");
+      await wait("document.querySelectorAll('.sound-resource-card').length===9");
+      assert.match(await js("document.querySelector('.sound-library-settings').innerText"), /VCSL 现代舞曲钢琴[\s\S]*下载并配置/);
       await chooseCategory("");
-      await wait("document.querySelectorAll('.sound-resource-card').length===12");
+      await wait("document.querySelectorAll('.sound-resource-card').length===26");
       if (process.env.MUSIC_DESKTOP_TEST_DOWNLOAD === "1") {
         const name = "FreePats · 卡林巴";
         const card = `[...document.querySelectorAll('.sound-resource-card')].find(card=>card.querySelector('strong').textContent===${JSON.stringify(name)})`;

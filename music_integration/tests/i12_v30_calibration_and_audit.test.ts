@@ -379,3 +379,106 @@ test('I12 Live stem audit refuses a playing transport', {
     await jack.invoke('music_audition', { action: 'stop' }).catch(() => {});
   }
 });
+
+test('stem audit scans 14 stems individually, keeps factual metrics separate and cleans up on cancellation', async t => {
+  const workspace = await fs.mkdtemp(path.join(os.tmpdir(), 'mi-stage2-many-stems-'));
+  const service = new MusicService({ binary: engineBinary, workspace, engineKind: 'lite' });
+  t.after(async () => { await service.close(); await fs.rm(workspace, { recursive: true, force: true }); });
+  const tracks: TrackSummary[] = Array.from({ length: 15 }, (_, i) => ({
+    track_id: 'track-' + i, kind: 'midi', name: 'Track ' + i,
+    role: i === 0 || i === 13 ? 'lead' : i === 14 ? 'strings' : 'harmony',
+    notes: [note(60, 0, 4)], cc: [],
+  }));
+  (service as any).setupBlueprints.set('audit-test', { blueprint: {
+    total_bars: 1, sections: [{ id: 'a', start_bar: 0, end_bar: 1, active_roles: ['lead', 'harmony'] }],
+  } });
+  service.adapter.getSessionId = () => 'audit-test';
+
+  const stereo = (gain: number, right: number, step: number) => {
+    const mono = wav(gain);
+    const result = Buffer.alloc(44 + 2 * (mono.length - 44));
+    mono.copy(result, 0, 0, 44);
+    result.writeUInt32LE(result.length - 8, 4);
+    result.writeUInt16LE(2, 22);
+    result.writeUInt32LE(48000 * 4, 28);
+    result.writeUInt16LE(4, 32);
+    result.writeUInt32LE(result.length - 44, 40);
+    for (let frame = 0; frame < 96000; frame++) {
+      const sample = Math.round(gain * Math.sin(frame * step) * 32767);
+      result.writeInt16LE(sample, 44 + frame * 4);
+      result.writeInt16LE(right * sample, 46 + frame * 4);
+    }
+    return result;
+  };
+  let antiphase = false, cancel: AbortController | undefined;
+  let exported = 0, scanned = 0;
+  const scannedBuffers: WeakRef<Buffer>[] = [];
+  const readFile = fs.readFile.bind(fs);
+  const originalReadFile = fs.readFile;
+  t.after(() => { fs.readFile = originalReadFile; });
+  fs.readFile = (async (...args: Parameters<typeof fs.readFile>) => {
+    const bytes = await readFile(...args);
+    if (String(args[0]).includes('.tmp_stem_audit') && path.basename(String(args[0])).startsWith('track-')) {
+      assert.ok(Buffer.isBuffer(bytes));
+      scanned++;
+      scannedBuffers.push(new WeakRef(bytes));
+    }
+    return bytes;
+  }) as typeof fs.readFile;
+  (service.adapter as any).call = async (op: string, body: any = {}) => {
+    if (op === 'session_summary') return summary(tracks);
+    if (op === 'transport_get') return { state: 'stopped' };
+    if (op === 'export_wav' || op === 'export_stem') {
+      if (op === 'export_stem') {
+        assert.equal(scanned, exported, 'each stem must be scanned before the next render');
+        if (global.gc && scannedBuffers.length) {
+          await new Promise<void>(resolve => setImmediate(resolve));
+          global.gc();
+          const resident = scannedBuffers.filter(ref => ref.deref()).length;
+          assert.ok(resident <= 1, 'previous stem buffers must be reclaimable, found ' + resident);
+        }
+        exported++;
+      }
+      await fs.writeFile(body.path, stereo(body.track_id === 'track-1' ? 0.01 : 0.2,
+        antiphase ? -1 : 1, antiphase ? 0.5 : 0.1));
+      if (exported === 12) cancel?.abort();
+      return {};
+    }
+    throw new Error('unexpected operation ' + op);
+  };
+  const audit = () => service.invoke('music_analyze', { mode: 'stem_audit', section_id: 'a' }, cancel?.signal);
+  const first = await audit();
+  assert.equal(scanned, 14);
+  assert.equal(first.stems.length, 15);
+  assert.equal(first.master_audio.stereo_width, 0);
+  for (const key of ['k_weighted_lufs', 'spectral_centroid_hz']) assert.equal(typeof first.master_audio[key], 'number');
+  assert.equal(Object.keys(first.master_audio.spectrum_bands).length, 6);
+  for (const stem of first.stems) {
+    if (stem.track_id === 'track-14') {
+      assert.equal(stem.status, 'planned_tacet');
+      for (const key of ['active_lufs', 'integrated_lufs', 'spectral_centroid_hz', 'spectrum_bands', 'stereo_width']) {
+        assert.ok(!Object.hasOwn(stem, key));
+      }
+    } else {
+      for (const key of ['active_lufs', 'integrated_lufs', 'spectral_centroid_hz']) assert.equal(typeof stem[key], 'number');
+      assert.equal(Object.keys(stem.spectrum_bands).length, 6);
+      assert.equal(stem.stereo_width, 0);
+    }
+  }
+  assert.equal(first.passed, false);
+  assert.ok(first.blocking_flags.includes('stem_inaudible'));
+  antiphase = true;
+  exported = scanned = 0;
+  const second = await audit();
+  assert.equal(second.master_audio.stereo_width, 1);
+  assert.ok(second.master_audio.spectral_centroid_hz > first.master_audio.spectral_centroid_hz);
+  for (const key of ['passed', 'blocking_flags', 'warnings', 'suggested_mix_deltas']) {
+    assert.deepEqual(second[key], first[key]);
+  }
+  exported = scanned = 0;
+  cancel = new AbortController();
+  await assert.rejects(audit(), { code: 'audit_cancelled' });
+  assert.equal(exported, 12);
+  assert.equal(scanned, 11);
+  assert.deepEqual(await fs.readdir(path.join(workspace, '.tmp_stem_audit')), []);
+});

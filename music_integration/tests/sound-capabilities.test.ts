@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import test from 'node:test';
+import { SoundCapabilityIndex } from '../packages/core/sound-capabilities.js';
+import type { EngineAdapter } from '../packages/core/engine-adapter.js';
 import { MusicService } from '../packages/mcp-server/tools.js';
 
 function note(pitch: number, velocity = 84, start = 0) {
@@ -76,6 +78,13 @@ test('sound capabilities uses the bound asset, isolates notes, and invalidates m
   ]);
   assert.deepEqual(gaps.measurements.slice(0, 3).map((m: { status: string }) => m.status),
     ['measured_audible', 'measured_silent', 'measured_audible']);
+  assert.deepEqual(Object.keys(gaps.key_labels), ['60', '62']);
+  assert.equal(gaps.probe_schema_version, 1);
+  assert.ok(Number.isFinite(gaps.measurements[0].k_weighted_lufs));
+  assert.ok(Number.isFinite(gaps.measurements[0].spectral_centroid_hz));
+  assert.ok(Number.isFinite(gaps.measurements[0].rms_dbfs));
+  assert.equal(Object.keys(gaps.measurements[0].spectrum_bands).length, 6);
+  assert.deepEqual((await get()).key_labels, gaps.key_labels);
   await fs.writeFile(wave, sample(true));
   const changed = await get({ probes: probes.slice(0, 1) });
   assert.deepEqual(changed.measurements, []);
@@ -180,4 +189,50 @@ test('real stem windows distinguish silent samples from unknown attribution and 
   assert.equal(stems.stems[0].note_evidence.windows,2);
   assert.equal(stems.stems[0].note_evidence.below_threshold,0);
   assert.equal(stems.revision,r.revision);
+});
+
+test('sound mapping caches bounded labels by resource version and projects only validated probe fields', async () => {
+  let version = 'v1';
+  const known: unknown[] = [];
+  const bands = { sub: 0, low: 0.5, low_mid: 0.5, mid: 0, presence: 0, air: 0 };
+  const engine = {
+    supportsSoundMapping: () => true,
+    async call(_op: string, { known_version, probes }: { known_version?: string; probes?: unknown[] }) {
+      known.push(known_version);
+      return {
+        resource_version: version, mapping_type: 'discrete', evidence: 'sampler_zones',
+        ...(known_version !== version && { probe_schema_version: version === 'v1' ? 1 : 2,
+          key_labels: version === 'v1'
+            ? Object.fromEntries(Array.from({ length: 70 }, (_, i) => [69 - i, ['Key ' + (69 - i)]]))
+            : { 72: ['Replacement'] },
+        }),
+        ...(probes && { measurements: [
+          { pitch: 60, velocity: 80, channel: null, peak: 0.25, status: 'measured_audible',
+            rms_dbfs: -18, k_weighted_lufs: -17, spectral_centroid_hz: 230,
+            spectrum_bands: { ...bands, debug: 1 }, internal_path: 'hidden' },
+          { pitch: 61, velocity: 80, peak: 0, status: 'measured_silent',
+            rms_dbfs: null, k_weighted_lufs: Infinity, spectral_centroid_hz: -8, spectrum_bands: { ...bands, air: 2 } },
+        ] }),
+      };
+    },
+  } as unknown as EngineAdapter;
+  const index = new SoundCapabilityIndex(engine);
+  const binding = { sound_id: 'fixture', preset_id: 'default' };
+  const probes = [60, 61].map(pitch => ({ pitch, velocity: 80 }));
+  const first = await index.inspect(binding, [], probes);
+  assert.deepEqual(Object.keys(first.key_labels!), Array.from({ length: 64 }, (_, i) => String(i)));
+  assert.equal(first.omitted_key_labels, 6);
+  assert.equal(first.probe_schema_version, 1);
+  assert.deepEqual(first.measurements, [
+    { ...probes[0], channel: undefined, peak: 0.25, status: 'measured_audible',
+      rms_dbfs: -18, k_weighted_lufs: -17, spectral_centroid_hz: 230, spectrum_bands: bands },
+    { ...probes[1], channel: undefined, peak: 0, status: 'measured_silent', rms_dbfs: null },
+  ]);
+  assert.deepEqual(await index.inspect(binding, [], probes), first);
+  version = 'v2';
+  const next = await index.inspect(binding);
+  assert.deepEqual(next.key_labels, { 72: ['Replacement'] });
+  assert.equal(next.omitted_key_labels, undefined);
+  assert.equal(next.probe_schema_version, 2);
+  assert.deepEqual(known, [undefined, 'v1', 'v1', 'v1']);
 });

@@ -232,6 +232,7 @@ dependencies = [
  "oxisynth",
  "rayon",
  "rubato",
+ "rustfft",
  "serde",
  "serde_json",
  "sha2",

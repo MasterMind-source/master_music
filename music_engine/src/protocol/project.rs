@@ -27,6 +27,7 @@ fn mix(value: &Value, old: &Mix) -> Res<Mix> {
     merge_object(&mut v, value)?;
     serde_json::from_value(v).map_err(|_| "invalid_mix".into())
 }
+// Declarative inserts accept partial overrides and expand them to full defaults.
 fn chain(v: &Value) -> Res<Vec<Effect>> {
     v.as_array()
         .ok_or("invalid_effects")?

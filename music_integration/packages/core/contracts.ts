@@ -1,4 +1,4 @@
-export const ERROR_CLASSES = ['precondition','unavailable','invalid_input','conflict','execution_failed','uncertain','partial_failure'] as const;
+export const ERROR_CLASSES = ['precondition','unsupported','unavailable','invalid_input','conflict','execution_failed','uncertain','partial_failure'] as const;
 export type ErrorClass = typeof ERROR_CLASSES[number];
 export type Status = 'succeeded'|'failed'|'rejected';
 export interface ErrorInfo { error_code:string; error_category:ErrorClass; retryable:boolean; recovery_hint:string; details?:unknown }

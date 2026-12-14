@@ -399,3 +399,68 @@ test('Lite mix updates apply multi-parameter effects in one revision per attach 
     assert.equal(await query(), undefined);
   }
 });
+
+test('Lite saves and renders track and master Stage 1 EQ and reverb parameters via music_mix', async t => {
+  const binary = process.env.HME_BINARY ?? path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine');
+  const workspace = await fs.mkdtemp(path.resolve('.tmp-stage2-effects-'));
+  const service = new MusicService({ binary, workspace, backend: 'dummy', engineKind: 'lite' });
+  t.after(async () => { await service.close(); await fs.rm(workspace, { recursive: true, force: true }); });
+  await service.start();
+  const { session_id } = await service.invoke('music_project', { action: 'create', name: 'Stage 2 mix' });
+  const { track_id } = await service.invoke('music_arrange', { action: 'create_track', name: 'Lead', kind: 'midi' });
+  await service.invoke('music_sound', { action: 'bind', track_id, sound_id: 'sf2.fluidr3_gm', preset_id: 'gm.piano' });
+  await service.invoke('music_arrange', { action: 'edit_midi', track_id, notes: [{ pitch: 60, start: 0, length: 2, velocity: 90 }] });
+  const render = (label: string) => service.invoke('music_audition_render', {
+    action: 'export_wav', artifact: 'artifacts/' + label + '.wav', start_bar: 0, end_bar: 1,
+  });
+  const dry = await render('dry');
+  const cases = [
+    { effect_id: 'eq', initial: { hp_freq: 70, lp_freq: 8000 }, final: { hp_freq: 400, lp_freq: 3000 } },
+    { effect_id: 'reverb', initial: { blend: 0.2, room_size: 0.6, damping: 0.2, pre_delay_ms: 18 },
+      final: { blend: 0.4, room_size: 0.8, damping: 0.7, pre_delay_ms: 36 } },
+  ];
+  const verify = async (id: string, effect: typeof cases[number], params: object) => {
+    const { effects } = await service.adapter.call('effect_query', { track_id: id });
+    assert.partialDeepStrictEqual(effects.find((item: any) => item.effect_id === effect.effect_id).parameters, params);
+  };
+  for (const id of [track_id, 'master']) {
+    for (const effect of cases) {
+      for (const [action, params] of [['attach', effect.initial], ['set', effect.final]] as const) {
+        await service.invoke('music_mix', { action: 'update', track_id: id, effect: { action, effect_id: effect.effect_id, params } });
+        await verify(id, effect, params);
+      }
+    }
+  }
+  await service.invoke('music_project', { action: 'save' });
+  await service.invoke('music_project', { action: 'reopen', session_id });
+  for (const id of [track_id, 'master']) for (const effect of cases) await verify(id, effect, effect.final);
+  const wet = await render('wet');
+  assert.equal(wet.non_silent, true);
+  assert.equal(wet.frames, dry.frames);
+  assert.notEqual(wet.sha256, dry.sha256);
+});
+
+test('Ardour rejects Lite-only and multiple effect parameters before writing a fader', async t => {
+  const workspace = await fs.mkdtemp(path.resolve('.tmp-stage2-ardour-mix-'));
+  const service = new MusicService({ binary: 'unused', workspace, engineKind: 'ardour' });
+  t.after(async () => { await service.close(); await fs.rm(workspace, { recursive: true, force: true }); });
+  let fader = -5;
+  service.adapter.getSessionId = () => 'test-ardour';
+  (service.adapter as any).call = async (op: string, body: any) => {
+    if (op === 'mix_set') fader = body.gain_db;
+    else if (op === 'mix_get') return { mix: { gain_db: fader } };
+    else throw new Error('unexpected operation ' + op);
+  };
+  const invalid = [
+    { effect_id: 'eq', params: { low_gain: 1, high_gain: 2 } },
+    ...['hp_freq', 'lp_freq', 'damping', 'pre_delay_ms'].map(key => ({
+      effect_id: key.endsWith('freq') ? 'eq' : 'reverb', params: { [key]: 1 },
+    })),
+  ];
+  for (const effect of invalid) {
+    await assert.rejects(service.invoke('music_mix', {
+      action: 'update', track_id: 'track', volume_db: -8, effect: { action: 'set', ...effect },
+    }), { category: 'unsupported', code: 'effect_params_require_lite' });
+    assert.equal((await service.adapter.call('mix_get', { track_id: 'track' })).mix.gain_db, -5);
+  }
+});

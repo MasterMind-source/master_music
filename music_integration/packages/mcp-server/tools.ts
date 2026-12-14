@@ -31,7 +31,7 @@ import {
   analyzeWavBuffer,
   analyzeMidiSummary,
   analyzeFormAudit,
-  analyzeStemAudibility, inspectNoteWindows,
+  analyzeStemAudibility, analyzeStemAudibilityWithFiles, analyzeStemSignal, inspectNoteWindows, sliceTrackEvents,
   stemActivityWindows,
   linearToDbfs,
   StemActivity,
@@ -730,15 +730,7 @@ export class MusicService {
     if (opts.track_id) tracks = tracks.filter((t: any) => t.track_id === opts.track_id);
     if (!include_notes) tracks = tracks.map(({ notes, cc, ...track }) => track);
     if (include_notes && slice) {
-      tracks = tracks.map((t: any) => ({
-        ...t,
-        notes: Array.isArray(t.notes)
-          ? t.notes.filter((n: any) => n.start < slice.end_beat && n.start + n.length > slice.start_beat)
-          : t.notes,
-        cc: Array.isArray(t.cc)
-          ? t.cc.filter((c: any) => c.beat >= slice.start_beat && c.beat < slice.end_beat)
-          : t.cc,
-      }));
+      tracks = tracks.map(track => sliceTrackEvents(track, slice.start_beat, slice.end_beat));
     }
     out = { ...out, tracks };
     return out;
@@ -3316,6 +3308,19 @@ export class MusicService {
     }
   }
 
+  private async scanAuditStem(file: string, activity: StemActivity, timeline: ReturnType<typeof validateTimeline>,
+    range: { start_beat: number; end_beat: number }, notes: Note[],
+    mapping: Awaited<ReturnType<SoundCapabilityIndex['inspect']>>, signal?: AbortSignal) {
+    const buffer = await fs.readFile(file);
+    checkAuditCancellation(signal);
+    return {
+      file,
+      analysis: analyzeStemSignal(buffer, activity),
+      note_evidence: { ...inspectNoteWindows(buffer, timeline, range, notes, mapping.examples),
+        note_counts: mapping.note_counts, anomaly_count: mapping.anomaly_count },
+    };
+  }
+
   private async runStemAudit(input: any, signal?: AbortSignal): Promise<any> {
     const sessionId = this.sid(input);
     const transport = await this.adapter.call('transport_get', {});
@@ -3356,7 +3361,7 @@ export class MusicService {
     }
     if (Object.keys(input.phrase_roles ?? {}).some(id => !tracks.some((t: TrackSummary) => t.track_id === id)))
       throw new IntegrationError('invalid_input','phrase_role_track_missing');
-    const activeTracks = tracks.map((track: any) => {
+    const activeTracks = (tracks as TrackSummary[]).map(track => {
       const declared = input.phrase_roles?.[track.track_id];
       const role = (declared === 'rhythm' ? 'drums' : declared) ?? track.role ?? this.roleMaps.get(sessionId)?.get(track.track_id) ?? inferRoleFromTrack(track);
       const expected = !declared && intersectingSections.length
@@ -3374,7 +3379,7 @@ export class MusicService {
     const parent = this.sandbox.safeWorkspaceFile('.tmp_stem_audit');
     await fs.mkdir(parent, { recursive: true });
     const directory = await fs.mkdtemp(path.join(parent, 'audit-'));
-    const audio = new Map<string, { buffer: Buffer; analysis: ReturnType<typeof analyzeWavBuffer>; artifact: string }>();
+    const audio = new Map<string, Awaited<ReturnType<MusicService['scanAuditStem']>>>();
     let lateRender = false;
     const onLateSettlement = async () => {
       lateRender = true;
@@ -3434,38 +3439,36 @@ export class MusicService {
           }
         }
         checkAuditCancellation(signal);
-        const buffer = await fs.readFile(file);
-        const analysis = analyzeWavBuffer(buffer);
-        audio.set(item.track.track_id, { buffer, analysis, artifact: `.tmp_stem_audit/${path.basename(directory)}/${path.basename(file)}` });
+        const notes = (item.track.notes ?? []).filter(note => note.start >= range.start_beat && note.start < range.end_beat);
+        const binding = item.track.sound_binding;
+        const mapping = await this.soundCapabilities.inspect(binding?.preset_id ?
+          { ...binding, preset_id: binding.preset_id } : undefined, notes, [], true);
+        checkAuditCancellation(signal);
+        audio.set(item.track.track_id, await this.scanAuditStem(file, item.activity, timeline, range, notes, mapping, signal));
       }
-      const references: Array<{ track_id: string; activity: StemActivity; wav: Buffer }> =
-        activeTracks.filter((item: any) => item.role === 'lead').flatMap((item: any) => {
+      const references = activeTracks.filter(item => item.role === 'lead').flatMap(item => {
         const rendered = audio.get(item.track.track_id);
-        return rendered ? [{ track_id: item.track.track_id, activity: item.activity, wav: rendered.buffer }] : [];
+        return rendered ? [{ track_id: item.track.track_id, activity: item.activity, file: rendered.file }] : [];
       });
       for (const item of activeTracks) {
+        checkAuditCancellation(signal);
         const rendered = audio.get(item.track.track_id);
         if (!rendered) continue;
-        const matchingReferences = item.role === 'lead' ? undefined : references;
-        const result = analyzeStemAudibility(item.activity, item.balance, rendered.buffer, matchingReferences);
-        const notes = (item.track.notes ?? []).filter((n: Note) =>
-          n.start >= range.start_beat && n.start < range.end_beat);
-        const binding = item.track.sound_binding;
-        const mapping = await this.soundCapabilities.inspect(binding?.preset_id ? binding : undefined, notes, [], true);
-        const note_evidence = { ...inspectNoteWindows(rendered.buffer,timeline,range,notes,mapping.examples),
-          note_counts:mapping.note_counts, anomaly_count:mapping.anomaly_count };
-        if (mapping.anomaly_count) warnings.add('note_mapping_anomaly');
+        const { file, analysis, note_evidence } = rendered;
+        const result = analyzeStemAudibilityWithFiles(item.activity, item.balance, file,
+          item.role === 'lead' ? undefined : references);
+        if (note_evidence.anomaly_count) warnings.add('note_mapping_anomaly');
         if (note_evidence.below_threshold) warnings.add('quiet_onset_window');
         if (result.status === 'silent_signal') blockingFlags.add('stem_silent_signal');
         if (result.status === 'under_target' && ['lead', 'bass', 'harmony'].includes(item.role)) blockingFlags.add('stem_inaudible');
-        if (rendered.analysis.peak_dbfs > -1) warnings.add('stem_hot_headroom');
+        if (analysis.peak_dbfs > -1) warnings.add('stem_hot_headroom');
         stems.push({
           track_id: item.track.track_id, role: item.role, sound_binding: item.track.sound_binding,
-          note_evidence, peak_dbfs: rendered.analysis.peak_dbfs, rms_dbfs: rendered.analysis.rms_dbfs,
+          note_evidence, ...analysis,
           target_relative_rms_db: item.balance.target_relative_rms_db,
           volume_db: item.track.mix?.volume_db, muted: item.track.mix?.mute,
-          max_safe_boost_db: Number.isFinite(item.track.mix?.volume_db) && Number.isFinite(rendered.analysis.peak_dbfs)
-            ? Math.max(0, Math.floor(Math.min(6 - item.track.mix.volume_db, -3 - rendered.analysis.peak_dbfs) * 100) / 100)
+          max_safe_boost_db: Number.isFinite(item.track.mix?.volume_db) && Number.isFinite(analysis.peak_dbfs)
+            ? Math.max(0, Math.floor(Math.min(6 - item.track.mix!.volume_db, -3 - analysis.peak_dbfs) * 100) / 100)
             : null,
           solo_active: summary.tracks.some((track: TrackSummary) => track.mix?.solo),
           ...result,
@@ -3476,7 +3479,7 @@ export class MusicService {
       const backing = audible.filter(s => ['bass', 'harmony', 'strings', 'drums', 'response'].includes(s.role));
       if (leads.length === 1 && backing.length && !input.track_ids?.length &&
           !audible.some(s => s.solo_active)) {
-        const file = (id: string) => path.join(directory, safeSlug(id) + '.wav');
+        const file = (id: string) => audio.get(id)!.file;
         const meter = await measureEnsembleBalance(file(leads[0].track_id), backing.map(s => file(s.track_id)), {
           start_sample: range.start_samples, end_sample: range.end_samples, sample_rate: timeline.sample_rate,
         }, this.audioDecodeProcesses, signal);
@@ -3503,6 +3506,8 @@ export class MusicService {
       master_audio: masterAudio ? {
         peak_dbfs: masterAudio.peak_dbfs, rms_dbfs: masterAudio.rms_dbfs,
         duration_seconds: masterAudio.duration_seconds, sha256: masterAudio.sha256,
+        k_weighted_lufs: masterAudio.k_weighted_lufs, spectrum_bands: masterAudio.spectrum_bands,
+        spectral_centroid_hz: masterAudio.spectral_centroid_hz, stereo_width: masterAudio.stereo_width,
       } : null,
       stems, suggested_mix_deltas: suggestedMixDeltas, ...(ensemble ? { ensemble_balance: ensemble } : {}),
     });
@@ -4186,6 +4191,11 @@ export class MusicService {
         };
       }
       case 'music_mix_update': {
+        const lite = this.adapter.getEngineKind() === 'lite';
+        const params = Object.keys(input.effect?.params ?? {});
+        if (!lite && (params.length > 1 || params.some(key => ['hp_freq', 'lp_freq', 'damping', 'pre_delay_ms'].includes(key)))) {
+          throw new IntegrationError('unsupported', 'effect_params_require_lite', false, 'Use Lite for multiple effect parameters or for hp_freq, lp_freq, damping, and pre_delay_ms.');
+        }
         let r: any;
         if (input.volume_db !== undefined || input.pan !== undefined || input.mute !== undefined || input.solo !== undefined) {
           r = await this.adapter.call(
@@ -4195,7 +4205,6 @@ export class MusicService {
         }
         if (input.effect) {
           const e = input.effect;
-          const lite = this.adapter.getEngineKind() === 'lite';
           const op = e.action === 'remove' ? 'effect_remove' : e.action === 'set' ? 'effect_set' : 'effect_attach';
           r = await this.adapter.call(
             op,

@@ -40,8 +40,7 @@ const MUSIC_SYSTEM_INSTRUCTION =
   `You are a professional Music Agent inside the isolated ${APP_NAME} workbench. ` +
   "Use ONLY the registered music_* tools to discover capabilities/styles/sounds dynamically (never hardcode genre rules when music_style is available), compose, arrange, mix, save/verify, export WAV/MIDI/stem artifacts, and control audition. " +
   "Respect <music_invariants> (key, BPM, active style, checkpoints, and LOCKED_DO_NOT_MODIFY ranges). " +
-  "Discover V3.1 arrangement_presets with music_style(action=seam_list) and prefer an appropriate dedicated preset for full arrangements. " +
-  "Prefer the V3.2 soundbox_mix_profile v32_glued for the default mix. On Lite, check the mounted HQ Sound Pack and prefer its role bindings when appropriate. " +
+  "Use music_style(action=seam_list) to discover optional arrangement presets and mix capabilities. " +
   "Prefer music_batch to reduce round-trips. Never attempt coding or shell tools. Report factual tool results and artifact paths clearly. " +
   "Check music_analyze(mode=audio_transcribe, list_providers_only=true) for mounted AMT engines. Use available basic_pitch_onnx for solos and demucs_basic_pitch for full mixes; never assume external models are installed. " +
   AUDIO_READING_GUIDANCE + SECTION_REUSE_GUIDANCE;

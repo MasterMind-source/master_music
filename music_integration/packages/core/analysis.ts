@@ -1,6 +1,7 @@
+import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { pitchedNotes, reviewPhrases } from './phrase-review.js';
-import { IntegrationError, Note, SessionSummary, TrackSummary } from './contracts.js';
+import { ControlChange, IntegrationError, Note, SessionSummary, TrackSummary } from './contracts.js';
 import { MelodyDirective, validateMelodyDirective } from './form-engine.js';
 import { parseChordSymbol } from './music-transforms.js';
 import type { SoundboxRoleBalance } from './arrangement-seams.js';
@@ -55,6 +56,10 @@ export interface AudioAnalysisResult {
     high_ratio: number;
   };
   approx_lufs: number;
+  k_weighted_lufs: number | null;
+  spectrum_bands: SpectrumBands;
+  spectral_centroid_hz: number | null;
+  stereo_width: number;
   headroom_db: number;
   export_readiness: {
     safe: boolean;
@@ -82,6 +87,8 @@ export interface MidiTrackAnalysis {
   notes_per_bar: number;
   active_beat_coverage: number;
   rest_ratio: number;
+  avg_polyphony: number;
+  sustain_pedal_coverage: number;
 }
 
 export interface RegisterOverlap {
@@ -109,6 +116,8 @@ export interface MidiAnalysisResult extends SymbolicAudit {
   total_notes: number;
   total_cc: number;
   tracks: MidiTrackAnalysis[];
+  concurrent_harmonic_tracks_avg: number;
+  concurrent_harmonic_tracks_max: number;
   register_overlaps: RegisterOverlap[];
   low_end_crowding: LowEndCrowding[];
   technical_flags: string[];
@@ -204,28 +213,41 @@ function computeCoarseSpectrum(mono: Float32Array, sampleRate: number): { low_ra
 }
 
 function wavSamples(buf: Buffer) {
-  if (buf.length < 44 || buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WAVE') {
+  return decodeWav(buf.length, (offset, length) => buf.subarray(offset, offset + length), offset => [buf, offset]);
+}
+
+function decodeWav(length: number, read: (offset: number, length: number) => Buffer,
+  locate: (offset: number, bytesPerSample: number) => [Buffer, number]) {
+  const buf = read(0, 12);
+  if (buf.length < 12 || buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WAVE') {
     throw new IntegrationError('execution_failed', 'invalid_wav_artifact');
   }
   let audioFormat = 0;
   let channels = 0;
   let sampleRate = 0;
   let bitsPerSample = 0;
+  let speakerMask = 0;
   let dataOffset = -1;
   let dataSize = 0;
   let cursor = 12;
-  while (cursor + 8 <= buf.length) {
-    const id = buf.toString('ascii', cursor, cursor + 4);
-    const size = buf.readUInt32LE(cursor + 4);
+  while (cursor + 8 <= length) {
+    const header = read(cursor, 8);
+    const id = header.toString('ascii', 0, 4);
+    const size = header.readUInt32LE(4);
     const body = cursor + 8;
-    if (id === 'fmt ' && size >= 16 && body + 16 <= buf.length) {
-      audioFormat = buf.readUInt16LE(body);
-      channels = buf.readUInt16LE(body + 2);
-      sampleRate = buf.readUInt32LE(body + 4);
-      bitsPerSample = buf.readUInt16LE(body + 14);
+    if (id === 'fmt ' && size >= 16 && body + 16 <= length) {
+      const format = read(body, Math.min(size, length - body, 40));
+      audioFormat = format.readUInt16LE(0);
+      channels = format.readUInt16LE(2);
+      sampleRate = format.readUInt32LE(4);
+      bitsPerSample = format.readUInt16LE(14);
+      if (audioFormat === 0xfffe && format.length >= 40) {
+        speakerMask = format.readUInt32LE(20);
+        audioFormat = format.readUInt16LE(24);
+      }
     } else if (id === 'data') {
       dataOffset = body;
-      dataSize = Math.min(size, buf.length - body);
+      dataSize = Math.min(size, length - body);
     }
     cursor = body + size + (size % 2);
   }
@@ -237,17 +259,205 @@ function wavSamples(buf: Buffer) {
   const totalSamples = Math.floor(dataSize / bytesPerSample);
   const frames = Math.floor(totalSamples / channels);
   function sample(frame: number, channel: number): number {
-    const pos = dataOffset + (frame * channels + channel) * bytesPerSample;
+    const [buf, pos] = locate(dataOffset + (frame * channels + channel) * bytesPerSample, bytesPerSample);
     if (audioFormat === 3 && bitsPerSample === 32) return buf.readFloatLE(pos);
     if (bitsPerSample === 16) return buf.readInt16LE(pos) / 32768;
     if (bitsPerSample === 24) return buf.readIntLE(pos, 3) / 8388608;
     return buf.readInt32LE(pos) / 2147483648;
   }
-  return { sampleRate, channels, bitsPerSample, totalSamples, frames, sample };
+  return { sampleRate, channels, speakerMask, bitsPerSample, totalSamples, frames, sample };
+}
+
+type WavSamples = ReturnType<typeof wavSamples>;
+
+// A seekable source for shared-window comparisons. Only one fixed-size page per file is resident.
+function openWavSamples(path: string) {
+  const fd = openSync(path, 'r');
+  const close = () => closeSync(fd);
+  try {
+    const length = fstatSync(fd).size;
+    const page = Buffer.allocUnsafe(64 * 1024);
+    let pageStart = -1;
+    let pageEnd = -1;
+    const read = (offset: number, count: number) => {
+      const target = Buffer.alloc(count);
+      return target.subarray(0, readSync(fd, target, 0, count, offset));
+    };
+    const wav = decodeWav(length, read, (offset, bytes) => {
+      if (offset < pageStart || offset + bytes > pageEnd) {
+        pageStart = offset;
+        pageEnd = offset + readSync(fd, page, 0, Math.min(page.length, length - offset), offset);
+      }
+      if (offset + bytes > pageEnd) throw new IntegrationError('execution_failed', 'invalid_wav_artifact');
+      return [page, offset - pageStart];
+    });
+    return { wav, close };
+  } catch (error) {
+    close();
+    throw error;
+  }
+}
+
+const SPECTRAL_EDGES = [20, 80, 250, 800, 2000, 6000, 20000];
+const SPECTRAL_KEYS = ['sub', 'low', 'low_mid', 'mid', 'presence', 'air'] as const;
+type SpectrumBands = Record<typeof SPECTRAL_KEYS[number], number>;
+
+export function spectrumFftSize(sampleRate: number) {
+  return sampleRate <= 48000 ? 4096 : sampleRate <= 96000 ? 8192 : 16384;
+}
+
+function spectrumMetrics(wav: WavSamples, windows: BeatWindow[]) {
+  const size = spectrumFftSize(wav.sampleRate);
+  const totalFrames = windows.reduce((sum, [start, end]) => sum + end - start, 0);
+  const frameCount = Math.min(48, Math.ceil(totalFrames / size));
+  const bands = SPECTRAL_KEYS.map(() => 0);
+  let power = 0;
+  let frequencyPower = 0;
+  const re = new Float64Array(size);
+  const im = new Float64Array(size);
+  let windowIndex = 0;
+  let windowOffset = 0;
+  for (let i = 0; i < frameCount; i++) {
+    const center = Math.floor((i + 0.5) * totalFrames / frameCount);
+    while (center >= windowOffset + windows[windowIndex]![1] - windows[windowIndex]![0]) {
+      const [start, end] = windows[windowIndex++]!;
+      windowOffset += end - start;
+    }
+    const [start, end] = windows[windowIndex]!;
+    const count = Math.min(size, end - start);
+    const first = Math.max(start, Math.min(end - count, start + center - windowOffset - Math.floor(count / 2)));
+    for (let ch = 0; ch < wav.channels; ch++) {
+      re.fill(0);
+      im.fill(0);
+      for (let j = 0; j < count; j++) {
+        const taper = count < 3 ? 1 : 0.5 - 0.5 * Math.cos(2 * Math.PI * (j + 0.5) / count);
+        re[j] = wav.sample(first + j, ch) * taper;
+      }
+      fftRadix2(re, im);
+      let band = 0;
+      for (let k = 0; k <= size / 2; k++) {
+        const hz = k * wav.sampleRate / size;
+        const weight = (k === 0 || k === size / 2 ? 1 : 2) * (re[k]! ** 2 + im[k]! ** 2);
+        power += weight;
+        frequencyPower += weight * hz;
+        while (band < bands.length && hz >= SPECTRAL_EDGES[band + 1]!) band++;
+        if (band < bands.length && hz >= SPECTRAL_EDGES[band]!) bands[band]! += weight;
+      }
+    }
+  }
+  const total = bands.reduce((sum, band) => sum + band, 0);
+  const exact = bands.map(band => total ? band / total * 10000 : 0);
+  const units = exact.map(Math.floor);
+  const residual = total ? 10000 - units.reduce((sum, value) => sum + value, 0) : 0;
+  const order = exact.map((_, index) => index).sort((a, b) => (exact[b]! - units[b]!) - (exact[a]! - units[a]!));
+  for (const index of order.slice(0, residual)) units[index]!++;
+  return {
+    spectrum_bands: Object.fromEntries(SPECTRAL_KEYS.map((key, i) => [key, units[i]! / 10000])) as SpectrumBands,
+    spectral_centroid_hz: power > 0 ? round(frequencyPower / power, 2) : null,
+  };
+}
+
+function kWeighting(sampleRate: number) {
+  const shelf = Math.tan(Math.PI * 1681.974450955533 / sampleRate);
+  const shelfQ = 0.7071752369554196;
+  const high = 10 ** (3.999843853973347 / 20);
+  const mid = high ** 0.4996667741545416;
+  const shelfDen = 1 + shelf / shelfQ + shelf ** 2;
+  const rlb = Math.tan(Math.PI * 38.13547087602444 / sampleRate);
+  const rlbQ = 0.5003270373238773;
+  const rlbDen = 1 + rlb / rlbQ + rlb ** 2;
+  const biquad = (b0: number, b1: number, b2: number, a1: number, a2: number) => {
+    let z1 = 0, z2 = 0;
+    return (sample: number) => {
+      const output = b0 * sample + z1;
+      z1 = b1 * sample - a1 * output + z2;
+      z2 = b2 * sample - a2 * output;
+      return output;
+    };
+  };
+  const stage1 = biquad((high + mid * shelf / shelfQ + shelf ** 2) / shelfDen,
+    2 * (shelf ** 2 - high) / shelfDen, (high - mid * shelf / shelfQ + shelf ** 2) / shelfDen,
+    2 * (shelf ** 2 - 1) / shelfDen, (1 - shelf / shelfQ + shelf ** 2) / shelfDen);
+  // The RLB numerator uses the BS.1770 reference normalization.
+  const stage2 = biquad(1, -2, 1, 2 * (rlb ** 2 - 1) / rlbDen, (1 - rlb / rlbQ + rlb ** 2) / rlbDen);
+  return (sample: number) => stage2(stage1(sample));
+}
+
+function channelWeights(wav: WavSamples): number[] {
+  if (wav.channels <= 2) return Array(wav.channels).fill(1);
+  // Default WAV layouts follow channel order in WAVEFORMATEXTENSIBLE.
+  const masks: Record<number, number> = { 3: 0x7, 4: 0x33, 5: 0x37, 6: 0x3f, 7: 0x70f, 8: 0x63f };
+  const mask = wav.speakerMask || masks[wav.channels] || 0;
+  const speakers = Array.from({ length: 32 }, (_, i) => 2 ** i).filter(bit => mask & bit);
+  return Array.from({ length: wav.channels }, (_, i) => {
+    const speaker = speakers[i] ?? 0;
+    return speaker === 0x8 ? 0 : speaker & 0x730 ? 1.41 : 1;
+  });
+}
+
+function signalMetrics(wav: WavSamples, active: BeatWindow[], allowShort: boolean) {
+  const weights = channelWeights(wav);
+  const filters = weights.map(() => kWeighting(wav.sampleRate));
+  const hop = Math.max(1, Math.round(wav.sampleRate / 10));
+  const block = Math.max(1, Math.round(wav.sampleRate * 0.4));
+  const ring = new Float64Array(block);
+  const gated: number[] = [];
+  const gate = 10 ** ((-70 + 0.691) / 10);
+  let window = 0, activeCount = 0, activePower = 0, blockPower = 0, runningPower = 0;
+  let leftRightPower = 0, sidePower = 0, peak = 0, rawPower = 0, activeRawPower = 0;
+  for (let i = 0; i < wav.frames; i++) {
+    let energy = 0, frameRawPower = 0;
+    let l = 0, r = 0;
+    for (let ch = 0; ch < wav.channels; ch++) {
+      const sample = wav.sample(i, ch);
+      energy += weights[ch]! * filters[ch]!(sample) ** 2;
+      rawPower += sample ** 2;
+      frameRawPower += sample ** 2;
+      peak = Math.max(peak, Math.abs(sample));
+      if (ch === 0) l = sample;
+      if (ch === 1) r = sample;
+    }
+    const slot = i % block;
+    blockPower += energy - ring[slot]!;
+    ring[slot] = energy;
+    runningPower += energy;
+    if (i + 1 >= block && (i + 1 - block) % hop === 0 && blockPower / block >= gate) gated.push(blockPower / block);
+    while (window < active.length && i >= active[window]![1]) window++;
+    if (window < active.length && i >= active[window]![0]) {
+      activeCount++;
+      activePower += energy;
+      activeRawPower += frameRawPower;
+    }
+    if (wav.channels >= 2) {
+      leftRightPower += (l ** 2 + r ** 2) / 2;
+      sidePower += ((l - r) / 2) ** 2;
+    }
+  }
+  const mean = (values: number[]) => values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : 0;
+  const relativeGate = mean(gated) / 10;
+  const integrated = allowShort && wav.frames < block ? runningPower / Math.max(1, wav.frames)
+    : mean(gated.filter(value => value >= relativeGate));
+  const lufs = (energy: number) => energy > 0 ? round(-0.691 + 10 * Math.log10(energy), 2) : null;
+  return {
+    peak_dbfs: linearToDbfs(peak),
+    rms_dbfs: linearToDbfs(wav.totalSamples ? Math.sqrt(rawPower / wav.totalSamples) : 0),
+    integrated_lufs: lufs(integrated),
+    active_lufs: lufs(activeRawPower > 0 ? activePower / activeCount : 0),
+    stereo_width: leftRightPower > 0 ? round(Math.min(1, Math.sqrt(sidePower / leftRightPower))) : 0,
+  };
+}
+
+export function analyzeStemSignal(buffer: Buffer, activity: StemActivity) {
+  const wav = wavSamples(buffer);
+  const windows: BeatWindow[] = activity.windows_seconds.map(([start, end]) =>
+    [Math.max(0, Math.floor(start * wav.sampleRate)), Math.min(wav.frames, Math.ceil(end * wav.sampleRate))]);
+  const active = mergeIntervals(windows.filter(([start, end]) => end > start));
+  return { ...signalMetrics(wav, active, false), ...spectrumMetrics(wav, active) };
 }
 
 export function analyzeWavBuffer(buf: Buffer, opts: AudioAnalysisOptions = {}): AudioAnalysisResult {
-  const { sampleRate, channels, bitsPerSample, totalSamples, frames, sample } = wavSamples(buf);
+  const wav = wavSamples(buf);
+  const { sampleRate, channels, bitsPerSample, totalSamples, frames, sample } = wav;
   const durationSeconds = frames / sampleRate;
   const clipThreshold = opts.clipThreshold ?? 0.999;
   const silenceThresholdDb = opts.silenceThresholdDb ?? -55;
@@ -361,7 +571,11 @@ export function analyzeWavBuffer(buf: Buffer, opts: AudioAnalysisOptions = {}): 
   if (nonSilent && headroomDb < 1.0) readinessWarnings.push('headroom_below_1db_risk_of_intersample_clipping');
   if (nonSilent && approxLufs < -34) readinessWarnings.push('loudness_very_low');
 
+  const { integrated_lufs, stereo_width } = signalMetrics(wav, [], true);
   return {
+    ...spectrumMetrics(wav, frames ? [[0, frames]] : []),
+    k_weighted_lufs: integrated_lufs,
+    stereo_width,
     evidence_layer: 'fact',
     human_audition_required: true,
     sample_rate: sampleRate,
@@ -500,11 +714,34 @@ export function analyzeStemAudibility(
   wavBuffer?: Buffer,
   references?: ReadonlyArray<{ track_id: string; activity: StemActivity; wav: Buffer }>,
 ): StemAudibility {
+  const sources = references?.map(({ wav, ...ref }) => ({ ...ref, load: () => ({ wav: wavSamples(wav), close() {} }) }));
+  return measureStemAudibility(activity, balance, () => wavBuffer ? wavSamples(wavBuffer) : undefined, sources);
+}
+
+type StemReference = { track_id: string; activity: StemActivity };
+export function analyzeStemAudibilityWithFiles(
+  activity: StemActivity, balance: SoundboxRoleBalance, file: string,
+  references?: ReadonlyArray<StemReference & { file: string }>,
+) {
+  if (activity.planned_tacet || !activity.note_count) return analyzeStemAudibility(activity, balance);
+  const source = openWavSamples(file);
+  try {
+    return measureStemAudibility(activity, balance, () => source.wav,
+      references?.map(ref => ({ ...ref, load: () => openWavSamples(ref.file) })));
+  } finally {
+    source.close();
+  }
+}
+
+function measureStemAudibility(
+  activity: StemActivity, balance: SoundboxRoleBalance, load: () => WavSamples | undefined,
+  references?: ReadonlyArray<StemReference & { load: () => { wav: WavSamples; close(): void } }>,
+): StemAudibility {
   const base = { note_count: activity.note_count, activity_windows_seconds: activity.windows_seconds };
   if (activity.planned_tacet) return { ...base, status: 'planned_tacet' };
   if (!activity.note_count) return { ...base, status: 'missing_events' };
-  if (!wavBuffer) throw new IntegrationError('execution_failed', 'missing_stem_wav');
-  const wav = wavSamples(wavBuffer);
+  const wav = load();
+  if (!wav) throw new IntegrationError('execution_failed', 'missing_stem_wav');
   const signal = measureWindows(wav, activity.windows_seconds);
   const measured = { ...base, active_rms_dbfs: signal.rms_dbfs, active_peak_dbfs: signal.peak_dbfs };
   if (signal.silent) return { ...measured, status: 'silent_signal' };
@@ -515,29 +752,34 @@ export function analyzeStemAudibility(
   for (const reference of references) {
     const shared = sharedWindows(activity.windows_seconds, reference.activity.windows_seconds);
     if (!shared.length) continue;
-    const referenceSignal = measureWindows(wavSamples(reference.wav), shared);
-    if (referenceSignal.silent || (comparison && referenceSignal.rms_dbfs <= comparison.referenceRms)) continue;
-    // Longest shared gesture in the requested span. Compare the same time slice in both WAVs.
-    const [from,to] = shared.reduce((a,b) => b[1]-b[0] > a[1]-a[0] ? b : a);
-    const until = Math.min(to, from+1);
-    const bands = (source: ReturnType<typeof wavSamples>) => {
-      const first = Math.floor(from*source.sampleRate);
-      const frames = Math.max(0,Math.min(source.frames,Math.floor(until*source.sampleRate))-first);
-      const mono = new Float32Array(frames);
-      for (let i=0;i<frames;i++) for (let c=0;c<source.channels;c++)
-        mono[i] = mono[i]! + source.sample(i+first,c)/source.channels;
-      return computeCoarseSpectrum(mono,source.sampleRate);
-    };
-    const track = bands(wav), lead = bands(wavSamples(reference.wav));
-    const overlap = Math.min(track.low_ratio,lead.low_ratio) + Math.min(track.mid_ratio,lead.mid_ratio) +
-      Math.min(track.high_ratio,lead.high_ratio);
-    common = Object.values(track).some(Boolean) && Object.values(lead).some(Boolean) ?
-      {start_seconds:from,end_seconds:until,overlap:Math.min(1,round(overlap)),track,lead} : undefined;
-    comparison = {
-      track_id: reference.track_id,
-      referenceRms: referenceSignal.rms_dbfs,
-      relativeRms: round(measureWindows(wav, shared).rms_dbfs - referenceSignal.rms_dbfs, 2),
-    };
+    const source = reference.load();
+    try {
+      const referenceSignal = measureWindows(source.wav, shared);
+      if (referenceSignal.silent || (comparison && referenceSignal.rms_dbfs <= comparison.referenceRms)) continue;
+      // Longest shared gesture in the requested span. Compare the same time slice in both WAVs.
+      const [from,to] = shared.reduce((a,b) => b[1]-b[0] > a[1]-a[0] ? b : a);
+      const until = Math.min(to, from+1);
+      const bands = (source: ReturnType<typeof wavSamples>) => {
+        const first = Math.floor(from*source.sampleRate);
+        const frames = Math.max(0,Math.min(source.frames,Math.floor(until*source.sampleRate))-first);
+        const mono = new Float32Array(frames);
+        for (let i=0;i<frames;i++) for (let c=0;c<source.channels;c++)
+          mono[i] = mono[i]! + source.sample(i+first,c)/source.channels;
+        return computeCoarseSpectrum(mono,source.sampleRate);
+      };
+      const track = bands(wav), lead = bands(source.wav);
+      const overlap = Math.min(track.low_ratio,lead.low_ratio) + Math.min(track.mid_ratio,lead.mid_ratio) +
+        Math.min(track.high_ratio,lead.high_ratio);
+      common = Object.values(track).some(Boolean) && Object.values(lead).some(Boolean) ?
+        {start_seconds:from,end_seconds:until,overlap:Math.min(1,round(overlap)),track,lead} : undefined;
+      comparison = {
+        track_id: reference.track_id,
+        referenceRms: referenceSignal.rms_dbfs,
+        relativeRms: round(measureWindows(wav, shared).rms_dbfs - referenceSignal.rms_dbfs, 2),
+      };
+    } finally {
+      source.close();
+    }
   }
   if (!comparison) return { ...measured, status: 'audible', comparison_status: 'comparison_unavailable' };
   const delta = balance.target_relative_rms_db - comparison.relativeRms;
@@ -556,6 +798,78 @@ function isDrumTrack(track: TrackSummary): boolean {
   const preset = String(track.sound_binding?.preset_id ?? '').toLowerCase();
   const name = String(track.name ?? '').toLowerCase();
   return preset.includes('drum') || (name.includes('drum') && (track.notes ?? []).some((n) => n.channel === 9));
+}
+
+// Internal slice context keeps carry events out of the legacy CC counts and flag inputs.
+const textureContext = Symbol('textureContext');
+type TextureTrack = TrackSummary & { [textureContext]?: { pedalCarry: ControlChange[]; drum: boolean } };
+
+function explicitDrumTrack(track: TrackSummary) {
+  return track.sound_binding?.midi_channel === 9 || (track.notes ?? []).some(note => note.channel === 9);
+}
+
+function lastPedalEvents(track: TrackSummary, start: number) {
+  const latest = new Map<number, ControlChange>();
+  for (const event of track.cc ?? []) {
+    if (event.controller !== 64 || event.beat >= start) continue;
+    const channel = event.channel ?? track.sound_binding?.midi_channel ?? 0;
+    if (!latest.has(channel) || event.beat >= latest.get(channel)!.beat) latest.set(channel, event);
+  }
+  return [...latest.values()];
+}
+
+export function sliceTrackEvents(track: TrackSummary, start: number, end: number): TextureTrack {
+  return {
+    ...track,
+    notes: track.notes?.filter(note => note.start < end && note.start + note.length > start),
+    cc: track.cc?.filter(event => event.beat >= start && event.beat < end),
+    [textureContext]: { pedalCarry: lastPedalEvents(track, start), drum: explicitDrumTrack(track) },
+  };
+}
+
+function concurrency(intervals: BeatWindow[]) {
+  const edges = new Map<number, number>();
+  for (const [start, end] of intervals) {
+    edges.set(start, (edges.get(start) ?? 0) + 1);
+    edges.set(end, (edges.get(end) ?? 0) - 1);
+  }
+  let count = 0, max = 0, active = 0, weighted = 0, previous = 0;
+  for (const [beat, delta] of [...edges].sort(([a], [b]) => a - b)) {
+    if (count > 0) {
+      active += beat - previous;
+      weighted += count * (beat - previous);
+      max = Math.max(max, count);
+    }
+    count += delta;
+    previous = beat;
+  }
+  return { average: active ? round(weighted / active) : 0, max, active };
+}
+
+function pedalCoverage(track: TextureTrack, notes: Note[], start: number, end: number, active: number) {
+  if (!active) return 0;
+  const defaultChannel = track.sound_binding?.midi_channel ?? 0;
+  const carry = track[textureContext]?.pedalCarry ?? lastPedalEvents(track, start);
+  const changes = (track.cc ?? []).filter(event => event.controller === 64 && event.beat >= start && event.beat < end)
+    .sort((a, b) => a.beat - b.beat);
+  const covered: BeatWindow[] = [];
+  for (const channel of new Set(notes.map(note => note.channel ?? defaultChannel))) {
+    const channelOf = (event: ControlChange) => event.channel ?? defaultChannel;
+    let down = (carry.find(event => channelOf(event) === channel)?.value ?? 0) >= 64;
+    let from = start;
+    const pedal: BeatWindow[] = [];
+    for (const event of changes) {
+      if (channelOf(event) !== channel || down === (event.value >= 64)) continue;
+      if (down && event.beat > from) pedal.push([from, event.beat]);
+      from = event.beat;
+      down = event.value >= 64;
+    }
+    if (down && end > from) pedal.push([from, end]);
+    const sounding = mergeIntervals(clipSounds(notes.filter(note => (note.channel ?? defaultChannel) === channel), start, end));
+    covered.push(...sharedWindows(sounding, pedal));
+  }
+  const beats = mergeIntervals(covered).reduce((sum, [from, to]) => sum + to - from, 0);
+  return round(Math.min(1, beats / active));
 }
 
 export function analyzeMidiSummary(
@@ -595,7 +909,9 @@ export function analyzeMidiSummary(
   let totalCc = 0;
   const flags = new Set<string>();
 
-  for (const track of tracks) {
+  const winStart = opts.start_beat ?? 0, winEnd = opts.end_beat ?? maxBeat;
+  const harmonicWindows: BeatWindow[] = [];
+  for (const track of tracks as TextureTrack[]) {
     const notes = Array.isArray(track.notes) ? track.notes : [];
     const ccs = Array.isArray(track.cc) ? track.cc : [];
     const drum = isDrumTrack(track);
@@ -639,7 +955,15 @@ export function analyzeMidiSummary(
       });
     }
 
+    const soundingNotes = notes.filter(note => note.velocity > 0);
+    const sounding = clipSounds(soundingNotes, winStart, winEnd);
+    const polyphony = concurrency(sounding);
+    if (track.kind === 'midi' && !(track[textureContext]?.drum ?? explicitDrumTrack(track))) {
+      harmonicWindows.push(...mergeIntervals(sounding));
+    }
     trackAnalyses.push({
+      avg_polyphony: polyphony.average,
+      sustain_pedal_coverage: pedalCoverage(track, soundingNotes, winStart, winEnd, polyphony.active),
       track_id: track.track_id,
       name: track.name ?? track.track_id,
       kind: track.kind,
@@ -693,7 +1017,10 @@ export function analyzeMidiSummary(
     }
   }
 
+  const harmonicConcurrency = concurrency(harmonicWindows);
   return {
+    concurrent_harmonic_tracks_avg: harmonicConcurrency.average,
+    concurrent_harmonic_tracks_max: harmonicConcurrency.max,
     evidence_layer: 'fact',
     human_audition_required: true,
     timeline: { bpm: timeline.bpm, numerator: timeline.numerator, denominator: timeline.denominator },
@@ -1896,7 +2223,7 @@ export function analyzeFormAudit(
 // distinguish a slow attack from silence, or establish audibility in the mix.
 export function inspectNoteWindows(wav: Buffer, timeline: ReturnType<typeof validateTimeline>,
   range: { start_beat: number; end_beat: number }, notes: Note[], suspects: { start_beat?: number; pitch: number }[]) {
-  const { peakAbs, sampleRate } = decodeWavToMono(wav);
+  const { frames, channels, sample, sampleRate } = wavSamples(wav);
   const origin = beatsToSeconds(timeline, range.start_beat);
   const frame = (beat: number) => Math.round((beatsToSeconds(timeline,beat)-origin)*sampleRate);
   const windows = new Map<number, number>();
@@ -1906,11 +2233,13 @@ export function inspectNoteWindows(wav: Buffer, timeline: ReturnType<typeof vali
   let below = 0, unavailable = 0;
   for (const [at, release] of windows) {
     const start = frame(at);
-    const end = Math.min(peakAbs.length,frame(release),start+Math.round(sampleRate*0.25));
+    const end = Math.min(frames,frame(release),start+Math.round(sampleRate*0.25));
     if (end <= start) { unavailable++; continue; }
     let peak = 0, first: number | undefined;
     for (let i=start; i<end; i++) {
-      peak = Math.max(peak,peakAbs[i]!);
+      let framePeak = 0;
+      for (let ch = 0; ch < channels; ch++) framePeak = Math.max(framePeak, Math.abs(sample(i, ch)));
+      peak = Math.max(peak, Math.fround(framePeak));
       if (first === undefined && peak > 0.001) first=i;
     }
     if (first === undefined) below++;

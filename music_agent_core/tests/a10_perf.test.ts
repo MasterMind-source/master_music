@@ -197,3 +197,55 @@ test("A10 32-turn isolated Pi long-run preserves compaction invariants and skips
     await handle.close();
   }
 });
+
+test("Stage 2 compaction preserves every stem, extended probes, and analysis metrics through aliases and batches", () => {
+  const bands = { sub: 0.01234, low: 0.12345, low_mid: 0.23234, mid: 0.43187, presence: 0.1, air: 0.1 };
+  const audio = { k_weighted_lufs: -19.4, spectrum_bands: bands, spectral_centroid_hz: 1210, stereo_width: 0.61 };
+  const note_evidence = {
+    attribution: "stem_window_only", windows: 200, below_threshold: 12, unavailable: 2, anomaly_count: 2,
+    note_counts: { mapped: 200, measured_audible: 0, measured_silent: 0, unmapped: 2, unknown: 0 },
+    examples: Array.from({ length: 12 }, (_, i) => ({
+      start_beat: i, peak_dbfs: -45, signal_offset_ms: 2, mapping_suspect_pitch: 71, window_ms: 250,
+    })),
+  };
+  const stems = Array.from({ length: 16 }, (_, i) => ({ track_id: "track-" + i, role: "harmony", status: "under_target",
+    sound_binding: { sound_id: "sf2.fixture", preset_id: "gm.piano", midi_channel: 0 },
+    note_count: 200, peak_dbfs: -12, rms_dbfs: -30, note_evidence,
+    activity_windows_seconds: Array.from({ length: 200 }, (_, j) => [j, j + 0.5]),
+    active_lufs: -22, integrated_lufs: -29, spectrum_bands: bands, spectral_centroid_hz: 813, stereo_width: 0.4,
+    volume_db: -12, muted: false, solo_active: false, max_safe_boost_db: 6,
+    active_rms_dbfs: -24, active_peak_dbfs: -12, comparison_status: "compared", reference_track_id: "track-0",
+    relative_rms_db: -18, target_relative_rms_db: -8, suggested_volume_delta_db: 10,
+    shared_band_evidence: { start_seconds: 0, end_seconds: 1, overlap: 0.8,
+      track: { low_ratio: 0.1, mid_ratio: 0.8, high_ratio: 0.1 }, lead: { low_ratio: 0.2, mid_ratio: 0.6, high_ratio: 0.2 } },
+  }));
+  const audit = { stems, passed: false, blocking_flags: ["stem_inaudible"], master_audio: audio };
+  const sound = { report_kind: "sound_capabilities", probe_schema_version: 1, omitted_key_labels: 3,
+    key_labels: Object.fromEntries(Array.from({ length: 64 }, (_, i) => [i, ["Layer A", "Layer B", "Layer C"]])),
+    measurements: Array.from({ length: 16 }, (_, pitch) => ({ pitch, velocity: 84, peak: 0.2,
+      status: "measured_audible", k_weighted_lufs: -19.4, spectrum_bands: bands, spectral_centroid_hz: 1210, rms_dbfs: -20 })),
+  };
+  const midi = { concurrent_harmonic_tracks_avg: 2.5, concurrent_harmonic_tracks_max: 4,
+    tracks: [{ track_id: "track-0", avg_polyphony: 1.5, sustain_pedal_coverage: 0.25 }] };
+  const compact = compactToolPayload("music_analyze", audit) as any;
+  assert.deepEqual(compact.stems.map((stem: any) => stem.track_id), stems.map(stem => stem.track_id));
+  assert.deepEqual(compact.stems[0].activity_windows, { count: 200, total_seconds: 100 });
+  assert.equal(compact.stems[0].note_evidence.examples.length, 1);
+  assert.equal(compact.stems[0].spectrum_bands.sub, 0.012);
+  assert.equal(compact.stems[0].active_lufs, -22);
+  assert.equal(compact.stems[0].integrated_lufs, -29);
+  assert.deepEqual(compact.master_audio, audio);
+  for (const name of ["music_analyze", "music_analyze_audio", "analyze_audio"]) assert.deepEqual(compactToolPayload(name, audio), audio);
+  for (const name of ["music_analyze", "music_analyze_midi", "analyze_midi"]) assert.deepEqual(compactToolPayload(name, midi), midi);
+  assert.deepEqual(compactToolPayload("music_sound", sound), sound);
+  const batch = compactToolPayload("music_batch", { steps: [audit, sound, audio, midi].map(response => ({ response })) }) as any;
+  assert.deepEqual(batch.steps[0].stems, compact.stems);
+  assert.deepEqual(batch.steps[1].measurements, sound.measurements);
+  assert.deepEqual(batch.steps[1].key_labels, sound.key_labels);
+  for (const [key, value] of Object.entries(audio)) assert.deepEqual(batch.steps[2][key], value);
+  for (const [key, value] of Object.entries(midi)) assert.deepEqual(batch.steps[3][key], value);
+  assert.ok(Buffer.byteLength(JSON.stringify(compact)) < 18 * 1024);
+  assert.ok(Buffer.byteLength(JSON.stringify(sound)) < 10 * 1024);
+  assert.ok(Buffer.byteLength(JSON.stringify(batch)) < 23 * 1024,
+    `combined batch payload is ${Buffer.byteLength(JSON.stringify(batch))} bytes (${batch.steps.map((step: unknown) => Buffer.byteLength(JSON.stringify(step))).join(", ")})`);
+});
