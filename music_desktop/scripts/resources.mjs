@@ -5,6 +5,7 @@ import {
   mkdir,
   rm,
   copyFile,
+  cp,
   rename,
   readFile,
   readdir,
@@ -41,6 +42,12 @@ try {
   hasLogo = false;
   await rm(path.join(out, logo), { force: true });
 }
+const skillSource = path.resolve(root, "../music_agent_core/skills");
+const skillDestination = path.join(out, "skills");
+await rm(skillDestination, { recursive: true, force: true });
+await cp(skillSource, skillDestination, { recursive: true }).catch(error => {
+  if (error.code !== "ENOENT") throw error;
+});
 const results = await Promise.all([
   copyFile(
     enginePath,

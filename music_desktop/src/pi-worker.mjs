@@ -111,7 +111,7 @@ function isProjectQuery(text = "") {
   if (named.some(name => !PROJECT_TOOLS.has(name))) return false;
   return named.length > 0 || /音量|分贝|增益|声像|静音|独奏|检查点|工程速度|拍号|tempo|checkpoint|volume|gain|\bpan\b|\bmute\b|\bsolo\b|\bbpm\b|\d\s*d[bB]\b/i.test(text);
 }
-function systemPrompt(style, focused = false, skills = [], readOnly = false, ptc = true, composing = false, creationMode = "direct") {
+function systemPrompt(style, focused = false, readOnly = false, ptc = true, composing = false, creationMode = "direct") {
   const { instruction } = REPLY_STYLES[resolveReplyStyle(style)];
   const prompt = [
     CORE_PROMPT,
@@ -121,7 +121,6 @@ function systemPrompt(style, focused = false, skills = [], readOnly = false, ptc
     ...(creationMode === "guided" ? ["引导追问模式：如果关键音乐选择还未确定，先不要编辑工程。提出 2–4 个聚焦的音乐问题，用通俗的听感语言说明各选项会怎样改变音乐。用户确认方向或要求开始后，即按确认的方向完整创作，同时遵守当前回合的编辑权限。"] : []),
     ...(readOnly ? ["本轮仅提供建议。可以查询工程状态，请用文字说明建议，不要调用会写入或修改工程的工具。"] : []),
     "回复风格\n" + instruction,
-    ...skills.map(s => "用户启用的创作技能（受当前指令和工程锁定范围约束）\n" + s.name + "\n" + s.body),
   ];
   return prompt.join("\n\n");
 }
@@ -258,7 +257,7 @@ const xml = (tag, value) => {
   );
 };
 
-function makeContextMessage(state, manualEdits, anchors, compaction, latestRevision, uncertainWrite, retryWithResults, interruptedWrite, gainEdit, recoveredWrites) {
+function makeContextMessage(state, manualEdits, anchors, compaction, latestRevision, uncertainWrite, retryWithResults, interruptedWrite, gainEdit, recoveredWrites, skillContext) {
   // Keep the project snapshot readable by the existing desktop providers.
   const snapshot = manualEdits.length ? { ...state, manualEdits } : state;
   return userMessage(
@@ -292,6 +291,7 @@ function makeContextMessage(state, manualEdits, anchors, compaction, latestRevis
         "这些是上次已确认的单步写入。版本对应写入时的工程会话。用当前快照核对写入，仅执行原请求中缺失的步骤。",
       ] : []),
       ...(retryWithResults ? ["上次相同请求未完成，已有工具结果保留在历史中。目标、范围和工程版本仍一致时复用已确认的结果；不要重复已成功的写入。若目标或版本变化，先核实相关状态。逐项对照原请求和成功的工具调用，用户明确要求但尚未执行的操作仍须完成；快照中有相似信息不能代替用户要求的查询。"] : []),
+      ...(skillContext ? [skillContext] : []),
       ...(compaction ? [
         "以下是历史对话记录。当前锁定范围和校准以本轮 music_invariants 及后续工具确认为准，创作偏好以用户最新表述为准。",
         xml("compaction_summary", {
@@ -417,8 +417,8 @@ export function createRequestStream(
     const [system, ...current] = context.messages;
     function requestContext(requestHistory = history === initialHistory ? retryHistory : history) {
       const declarations = system.toolsAdded ? {
-        ...system, content: focused ? systemPrompt(message.replyStyle, true, message.config.skills, message.readOnly, message.config.ptc !== false, false, message.creationMode) : system.content,
-        toolsAdded: system.toolsAdded.filter(tool => !focused || PROJECT_TOOLS.has(tool.name) || tool.name === "music_program").map(taskTool),
+        ...system, content: focused ? systemPrompt(message.replyStyle, true, message.readOnly, message.config.ptc !== false, false, message.creationMode) : system.content,
+        toolsAdded: system.toolsAdded.filter(tool => !focused || PROJECT_TOOLS.has(tool.name) || tool.name === "music_program" || tool.name === "music_skill").map(taskTool),
       } : system;
       const messages = sanitizeMessagesForRequest(
         requestHistory,
@@ -447,6 +447,7 @@ export function createRequestStream(
             requestNumber === 1 && !message.readOnly && !needsRecoveryPlanning && !interruptedWrite && !plannedCorrection
               ? exactGainEdit(message.text ?? "", message.state) : undefined,
             message.recoveredWrites,
+            message.skillContext,
           ),
           ...current,
         ].map(entry => entry.role === "toolResult" && resultBudgets.has(entry.toolCallId)
@@ -651,6 +652,10 @@ export function createRequestStream(
               }
               const candidate = requestContext();
               if (estimated(candidate) < estimated(nextContext)) {
+                const currentIds = new Set(current.filter(entry => entry.role === "toolResult" && entry.toolName === "music_skill").map(entry => entry.toolCallId));
+                send({ type: "skill-load-visibility", loads: candidate.messages
+                  .filter(entry => entry.role === "toolResult" && currentIds.has(entry.toolCallId))
+                  .map(entry => [entry.toolCallId, Buffer.byteLength(entry.content.map(part => part.text ?? "").join(""))]) });
                 smaller = candidate;
                 break;
               }
@@ -803,7 +808,7 @@ process.on("message", async (m) => {
         lastResult = result;
         request.observeTool(result, d.name, params);
         return {
-          content: [{ type: "text", text: JSON.stringify(result.result) }],
+          content: [{ type: "text", text: typeof result.result === "string" ? result.result : JSON.stringify(result.result) }],
           isError: result.isError,
         };
       },
@@ -815,7 +820,7 @@ process.on("message", async (m) => {
       finishTurn: ({ message, toolResults }, signal) => {
         const style = resolveReplyStyle(m.replyStyle);
         if (++steps !== 1 || (style !== "producer" && style !== "concise") ||
-            m.readOnly || m.config.skills?.length || m.history.interruptedWrite ||
+            m.readOnly || m.hasActiveSkills || m.history.interruptedWrite ||
             (m.history.lastTurnOutcome && m.history.lastTurnOutcome.status !== "completed") ||
             plannedCorrection || agent.hasQueuedMessages() || cancelled || signal?.aborted ||
             toolResults.length !== 1 || toolResults[0].isError || !lastResult || lastResult.isError ||
@@ -827,7 +832,7 @@ process.on("message", async (m) => {
       },
       initialState: {
         model,
-        systemPrompt: systemPrompt(m.replyStyle, false, m.config.skills, m.readOnly, m.config.ptc !== false,
+        systemPrompt: systemPrompt(m.replyStyle, false, m.readOnly, m.config.ptc !== false,
           !m.readOnly && m.state.track_count === 0 && !m.state.sections?.length &&
           (m.creationMode === "guided" || /创作|编曲|谱曲|写.*(?:曲|歌|音乐)|作曲|原创|compos|arrang|write.*(?:song|music|piece)/i.test(m.text)),
           m.creationMode),

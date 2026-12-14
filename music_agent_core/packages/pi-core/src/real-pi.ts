@@ -1,3 +1,4 @@
+import { musicSkillTool } from "./skills.ts";
 import { audioOperation, projectIndependentOperation } from "../../integration-port/src/audio-operation.ts";
 import { mkdir } from "node:fs/promises";
 import { existsSync } from "node:fs";
@@ -13,7 +14,7 @@ import { SECTION_REUSE_GUIDANCE } from "../../music-domain/src/section-planner.t
 import type { CapabilityPort, CapabilityOperation, CapabilityResponse } from "../../integration-port/src/index.ts";
 import { AUDIO_READING_GUIDANCE } from "./workbench-commands.ts";
 import { compactToolPayload, normalizeBatchSteps } from "./context-optimizer.ts";
-import { buildContextWithSystemHook, buildSessionBeforeCompactHook, CODING_TOOLS, registerMusicSessionSecurity, V2_OP_MAP } from "./pi-session-bridge.ts";
+import { buildContextWithSystemHook, buildSessionBeforeCompactHook, CODING_TOOLS, registerMusicSkills, registerMusicSessionSecurity, V2_OP_MAP } from "./pi-session-bridge.ts";
 import {
   V2_MUSIC_TOOL_NAMES,
   v2ToolDescriptions,
@@ -150,11 +151,13 @@ export async function createRealPiSession(isolationRoot: string, runtime?: Runti
         return { content: [{ type: "text", text: JSON.stringify(details) }], details, structuredContent: details, isError: result.status !== "succeeded" || !readback };
       } }; pi.registerTool?.(definition); if (!registeredMusicTools.includes(name)) registeredMusicTools.push(name);
     }
-    const musicTools = uniqueNames(selectedToolNames); activeTools = musicTools;
+    const skills = registerMusicSkills(pi, root);
+    const musicTools = uniqueNames([...selectedToolNames, musicSkillTool.name]); activeTools = musicTools;
     pi.on("session_start", () => { pi.setActiveTools?.(musicTools); activeTools = uniqueNames(pi.getActiveTools?.() ?? musicTools); });
     registerMusicSessionSecurity(pi, (name) => blockedToolCalls.push(name));
     pi.on("agent_before_settle", async (event: any) => { settleHook = true; if (!runtime || options.autoSettle === false) return { continue: false }; const result = await runtime.settle(); if (result.decision.continue) { settleContinuationCount += 1; event.entries.push({ type: "custom", customType: "music-agent-proof-gap", data: { missing: result.missing, proof_hash: result.decision.proof_hash } }); } return { continue: result.decision.continue }; });
     pi.on("context_with_system", buildContextWithSystemHook({
+      skills,
       instruction: systemInstruction,
       memory: musicMemory,
       runtime,
@@ -177,7 +180,7 @@ export async function createRealPiSession(isolationRoot: string, runtime?: Runti
   };
   const loader = new coding.DefaultResourceLoader({ cwd: root, agentDir: join(root, "pi-agent"), extensionFactories: [extensionFactory], noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true }); await loader.reload(); const manager = coding.SessionManager.inMemory(root);
   const sessionOptions: Record<string, unknown> = { cwd: root, agentDir: join(root, "pi-agent"), modelRuntime, model, noTools: true, excludeTools: [...CODING_TOOLS], resourceLoader: loader, sessionManager: manager };
-  if (options.exposeBaitBashForSecurityTest) { sessionOptions.tools = ["bash", ...selectedToolNames]; sessionOptions.noTools = undefined; sessionOptions.excludeTools = []; }
+  if (options.exposeBaitBashForSecurityTest) { sessionOptions.tools = ["bash", ...selectedToolNames, musicSkillTool.name]; sessionOptions.noTools = undefined; sessionOptions.excludeTools = []; }
   const created = await coding.createAgentSession(sessionOptions); const session = created.session;
   const readDeclaredToolNames = (): string[] => uniqueNames((session.getActiveToolNames?.() ?? session.getActiveTools?.() ?? (session as any).agent?.state?.tools?.map((tool: any) => tool.name) ?? activeTools) as string[]);
   activeTools = readDeclaredToolNames();

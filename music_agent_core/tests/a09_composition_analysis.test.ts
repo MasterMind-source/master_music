@@ -23,8 +23,8 @@ test("A09 isolated Pi exposes the V2 10-tool surface including audio and MIDI an
   };
   const handle = await createRealPiSession(iso, runtime, { fauxScenario: "probe", capabilityPort: fakePort, autoSettle: false,  });
   try {
-    assert.equal(handle.probe.activeTools.length, V2_MUSIC_TOOL_NAMES.length);
-    assert.deepEqual([...handle.probe.activeTools].sort(), [...V2_MUSIC_TOOL_NAMES].sort());
+    assert.equal(handle.probe.activeTools.length, V2_MUSIC_TOOL_NAMES.length + 1);
+    assert.deepEqual([...handle.probe.activeTools].sort(), [...V2_MUSIC_TOOL_NAMES, "music_skill"].sort());
     await handle.exercise("probe tools");
     assert.ok(!invoked.includes("inspect"));
     const analyze = handle.session.extensionRunner.getToolDefinition("music_analyze");

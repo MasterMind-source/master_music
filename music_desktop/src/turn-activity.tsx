@@ -1,9 +1,10 @@
 import { memo, useEffect, useState } from "react";
-import type { ChatToolEvent, TimelineLocation, TurnActivity } from "./sync-types";
+import type { ChatToolEvent, TimelineLocation, TurnActivity, TurnSkillRef } from "./sync-types";
 
 export type Activity = {
   stage?: string;
   corrections?: string[];
+  skills?: TurnSkillRef[];
   durationMs: number;
   thinking: string;
   tools: ChatToolEvent[];
@@ -18,9 +19,16 @@ export function restoreActivity(saved: TurnActivity, local?: Activity): Activity
     thinking: local?.thinking ?? "",
     tools: saved.tools,
     corrections: saved.corrections,
+    skills: saved.skills ?? local?.skills,
     delivery: saved.delivery,
   };
 }
+
+const skillViaLabels: Record<TurnSkillRef["via"], string> = {
+  pinned: "常驻",
+  mention: "$指定",
+  loaded: "按需读取",
+};
 
 function ElapsedTime({ startedAt }: { startedAt: number }) {
   const [now, setNow] = useState(Date.now);
@@ -61,7 +69,7 @@ export const ActivityDetails = memo(function ActivityDetails({ activity, started
   onLocate: (location: TimelineLocation) => void;
 }) {
   const live = startedAt !== undefined;
-  const { corrections, durationMs, progress, thinking, tools, delivery } = activity;
+  const { corrections, durationMs, progress, skills, thinking, tools, delivery } = activity;
   const writes = tools.filter(tool => tool.appliedRevision !== undefined).length;
   const review = tools.filter(tool => receiptNeedsReview(tool, live)).length;
   const failed = tools.filter(tool => tool.phase === "error" && !receiptNeedsReview(tool, live) && tool.errorCode !== "plan_superseded").length;
@@ -76,6 +84,22 @@ export const ActivityDetails = memo(function ActivityDetails({ activity, started
           <i className="working-pulse" aria-hidden="true" />
           <span role="status">{activity.stage ?? "正在读取工程"}</span>
           <ElapsedTime startedAt={startedAt} />
+        </div>
+      )}
+      {!!skills?.length && (
+        <div className="activity-skills" aria-label="本轮参考技能">
+          <span className="activity-skills-label">参考技能</span>
+          {skills.map(ref => (
+            <span
+              key={ref.id}
+              className="activity-skill-badge"
+              data-via={ref.via}
+              title={`$${ref.id} · ${skillViaLabels[ref.via]}`}
+            >
+              <span>{ref.name}</span>
+              <small>{skillViaLabels[ref.via]}</small>
+            </span>
+          ))}
         </div>
       )}
       {hasDetails ? (

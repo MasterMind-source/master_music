@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const { createServer } = require("node:http");
 const { createHash, randomUUID } = require("node:crypto");
 const { readFileSync } = require("node:fs");
-const { mkdtemp, mkdir, readFile, rm, writeFile } = require("node:fs/promises");
+const { copyFile, mkdtemp, mkdir, readFile, rm, writeFile } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const path = require("node:path");
 const { wireText, stream, answer, invokeTool, fault } = require("./fixtures/model-response.cjs");
@@ -755,12 +755,12 @@ test("a mixer request uses smaller declarations and can discover the complete to
   });
   await task.chat("查看各轨的声像", model.config, () => {});
   const [first, expanded] = model.requests.map(entry => entry.request);
-  assert.deepEqual(first.tools.map(t => t.function.name).sort(), ["music_inspect", "music_mix", "music_program", "music_project"]);
-  assert.equal(expanded.tools.length, 11);
+  assert.deepEqual(first.tools.map(t => t.function.name).sort(), ["music_inspect", "music_mix", "music_program", "music_project", "music_skill"]);
+  assert.equal(expanded.tools.length, 12);
   assert.ok(Buffer.byteLength(JSON.stringify(first.tools)) < Buffer.byteLength(JSON.stringify(expanded.tools)) / 4);
   assert.ok(expanded.messages.some(m => m.tool_call_id === "discover-more"));
   await task.chat("调整音量并导出分轨", model.config, () => {});
-  assert.equal(model.requests.at(-1).request.tools.length, 11);
+  assert.equal(model.requests.at(-1).request.tools.length, 12);
 });
 
 test("simple SOL operations request lower effort and retry without the hint if a gateway rejects it", async t => {
@@ -2662,4 +2662,60 @@ test("PTC settles 256 subcalls per turn and blocks the next step", async t => {
   for (let n = 1; n <= 4; n++) assert.equal(receipt(n).steps.length, 64);
   assert.equal(receipt(5).error_code, "ptc_turn_call_limit");
   assert.deepEqual(receipt(5).steps, []);
+});
+
+
+test("desktop sends skills dynamically, loads locally and excludes skill calls from PTC", async t => {
+  let chat;
+  const root = await temp(t, () => chat?.close());
+  const fixtureResources = path.join(root, "runtime");
+  const directory = path.join(fixtureResources, "skills", "test-phrasing-fixture");
+  await mkdir(directory, { recursive: true });
+  for (const worker of ["pi-worker.mjs", "ptc-worker.mjs"])
+    await copyFile(path.join(resources, worker), path.join(fixtureResources, worker));
+  const skillFile = path.join(directory, "SKILL.md");
+  await writeFile(skillFile,
+    "---\nname: 特殊分句\ndescription: 乐句编排触发\n---\n临时分句规则");
+  const { createDesktopChat } = await import("../src/chat-service.ts");
+  chat = await createDesktopChat(root, fixtureResources, process.execPath, async () => {
+    assert.fail("a host skill must not reach MCP");
+  }, async () => ({ revision: 6 }), async () => anchors);
+  const args = { action: "load", skill_id: "test-phrasing-fixture" };
+  const model = await modelServer(t, (res, request, n) => {
+    if (n === 1) return answer(res, "开始");
+    if (n === 2) return invokeTool(res, "load-skill", "music_skill", args);
+    if (n === 3) return invokeTool(res, "ptc-skill", "music_program", {
+      code: `return call("music_skill", ${JSON.stringify(args)})`,
+    });
+    if (n === 5) return invokeTool(res, "before-fold", "music_skill", args);
+    if (n === 6) return fault(res, 400, { message: "context_length_exceeded" });
+    if (n === 7) return invokeTool(res, "after-fold", "music_skill", args);
+    answer(res, "已完成");
+  });
+  const ask = (text, config = model.config) => chat.prompt(text, config, () => {});
+  await ask("请给出编排建议", { ...model.config, skills: [{ name: "旧版说明", body: "旧版动态正文" }] });
+  await ask("请给出编排建议");
+  const [initial, next, loaded, isolated] = model.requests.map(entry => entry.request);
+  const sys = request => request.messages.find(message => message.role === "system").content;
+  assert.equal(sys(initial), sys(next));
+  assert.doesNotMatch(sys(initial), /旧版动态正文|乐句编排触发|临时分句规则/);
+  const dynamic = request => wireText(request.messages.findLast(message => message.role === "user" && wireText(message).startsWith("当前工程状态")));
+  assert.match(dynamic(initial), /旧版动态正文/);
+  assert.match(dynamic(next), /\$test-phrasing-fixture.*乐句编排触发/);
+  assert.doesNotMatch(dynamic(next), /旧版动态正文|临时分句规则/);
+  assert.equal(wireText(loaded.messages.find(message => message.tool_call_id === "load-skill")), "临时分句规则");
+  assert.match(wireText(isolated.messages.find(message => message.tool_call_id === "ptc-skill")), /ptc_use_individual_music_tools/);
+  assert.deepEqual((await load(root)).lastTurnOutcome.activity.skills, [
+    { id: "test-phrasing-fixture", name: "特殊分句", via: "loaded" },
+  ]);
+
+  await writeFile(skillFile, "---\nname: 特殊分句\ndescription: 大段测试触发\n---\n" + "音🎵".repeat(2000));
+  await ask("请给出编排建议", { ...model.config, skills: [{ name: "预算夹具", body: "字".repeat(5000) }] });
+  const [, beforeFold, folded, reloaded] = model.requests.slice(4).map(entry => entry.request);
+  const resultText = (request, id) => wireText(request.messages.find(message => message.tool_call_id === id));
+  const firstBody = resultText(beforeFold, "before-fold");
+  assert.ok(Buffer.byteLength(firstBody) > 8000);
+  assert.ok(Buffer.byteLength(resultText(folded, "before-fold")) <= 1024);
+  assert.equal(resultText(reloaded, "after-fold"), firstBody);
+  assert.equal(sys(reloaded), sys(initial));
 });

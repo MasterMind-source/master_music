@@ -1,3 +1,4 @@
+import { truncateSkillText } from "../../music_agent_core/packages/pi-core/src/skills.ts";
 import { randomUUID } from "node:crypto";
 import { readFile, rename, rm, writeFile } from "node:fs/promises";
 import {
@@ -426,6 +427,8 @@ export function shortenToolResult(message: HistoryMessage, budget: number): Hist
   if (blocks.length !== 1 || blocks[0].type !== "text") return message;
   const text = blocks[0].text ?? "";
   if (Buffer.byteLength(text) <= budget) return message;
+  if (message.toolName === "music_skill")
+    return { ...message, content: [{ ...blocks[0], text: truncateSkillText(text, budget) }] };
   try {
     const body = JSON.parse(text);
     if (!body || typeof body !== "object" || Array.isArray(body) || body.error_code || body.error) return message;

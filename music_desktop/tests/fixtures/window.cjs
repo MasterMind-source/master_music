@@ -5,6 +5,7 @@ const { once: onceEvent } = require("node:events");
 const { promisify } = require("node:util");
 const { mkdirSync, readFileSync, readdirSync, writeFileSync, renameSync, rmdirSync } = require("node:fs");
 const path = require("node:path");
+const { wireText } = require("./model-response.cjs");
 const { referenceChords } = require("./reference-audio.cjs");
 app.disableHardwareAcceleration();
 
@@ -67,6 +68,28 @@ app.once("browser-window-created", (_event, win) => {
         await js("typeof require + '/' + typeof process"),
         "undefined/undefined",
       );
+      const skills = await js(`(async () => {
+        const api = window.desktop.skills;
+        const id = crypto.randomUUID(), other = crypto.randomUUID();
+        const skillId = "ipc-fixture-" + id;
+        const input = { id: skillId, name: "IPC fixture", description: "Validate native skills IPC", body: "测试正文" };
+        await api.saveUser(id, input);
+        const detail = await api.get(id, skillId);
+        const pinned = (await api.setProjectPinned(id, skillId, true)).find(skill => skill.id === skillId);
+        const elsewhere = (await api.list(other)).find(skill => skill.id === skillId);
+        const off = (await api.setMode(id, skillId, "off")).find(skill => skill.id === skillId);
+        await api.deleteUser(id, skillId);
+        const deleted = !(await api.list(id)).some(skill => skill.id === skillId);
+        const legacy = [{ id: skillId, name: input.name, body: input.body, enabled: true }];
+        const first = await api.migrateLegacy(id, legacy);
+        const second = await api.migrateLegacy(id, legacy);
+        await api.deleteUser(id, skillId);
+        await window.desktop.deleteThread(id);
+        return { body: detail.body, pinned: pinned.projectPinned, elsewhere: elsewhere.projectPinned,
+          mode: off.mode, deleted, migrated: [first.migrated, second.migrated],
+          migratedMode: second.skills.find(skill => skill.id === skillId).mode };
+      })()`);
+      assert.deepEqual(skills, { body: "测试正文", pinned: true, elsewhere: false, mode: "off", deleted: true, migrated: [1, 0], migratedMode: "pinned" });
       const wait = async (expression, attempts = 300) => {
         for (let i = 0; i < attempts; i++) {
           if (await js(expression)) return;
@@ -321,14 +344,20 @@ app.once("browser-window-created", (_event, win) => {
         await click("确认删除");
         await wait(`!${card}`);
       }
-      await click("技能");
+      await js("[...document.querySelectorAll('.model-settings .settings-sections button')].find(b=>b.textContent==='技能').click()");
+      await wait("document.querySelectorAll(\"[aria-label='官方精选库'] .skill-card\").length === 8");
       await click("新建技能");
-      await js(`(()=>{const d=document.querySelector('.skill-editor'),set=(s,cls,value)=>{const e=d.querySelector(s);Object.getOwnPropertyDescriptor(cls.prototype,'value').set.call(e,value);e.dispatchEvent(new Event('input',{bubbles:true}))};set('input',HTMLInputElement,'审听清单');set('textarea',HTMLTextAreaElement,'注意贝斯与底鼓的平衡');d.querySelector('input[type=checkbox]').click()})()`);
+      await js(`(()=>{const d=document.querySelector('.skill-editor'),set=(el,cls,value)=>{Object.getOwnPropertyDescriptor(cls.prototype,'value').set.call(el,value);el.dispatchEvent(new Event('input',{bubbles:true}))};const inputs=d.querySelectorAll('input[type=text],input:not([type])');set(inputs[0],HTMLInputElement,'审听清单');set(inputs[1],HTMLInputElement,'audit-checklist');set(inputs[2],HTMLInputElement,'核对低频平衡');set(d.querySelector('textarea'),HTMLTextAreaElement,'注意贝斯与底鼓的平衡')})()`);
       await click("保存技能");
-      await wait("JSON.parse(localStorage.getItem('music-skills'))[0].enabled");
+      await wait("document.querySelector(\"[aria-label='我的技能'] .skill-card\")?.textContent.includes('审听清单')");
       assert.deepEqual(await settingsBounds(), dialogSize);
       await screenshot("desktop-settings-skills.png");
       await js("document.querySelector('[aria-label=关闭模型设置]').click()");
+      await js("document.querySelector('.skill-trigger').click()");
+      await wait("!!document.querySelector('.skill-panel:popover-open')");
+      await js("[...document.querySelectorAll('.skill-panel-item')].find(item=>item.textContent.includes('审听清单')).querySelector('input[type=checkbox]').click()");
+      await wait("document.querySelector('.skill-pin-count')?.textContent === '1'");
+      await js("document.querySelector('.skill-panel').hidePopover()");
       const createProject = async (name) => {
         await js("document.querySelector('[aria-label=新建项目]').click()");
         await js(`(()=>{const e=document.querySelector('.new-project-dialog input');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(e,${JSON.stringify(name)});e.dispatchEvent(new Event('input',{bubbles:true}))})()`);
@@ -338,8 +367,12 @@ app.once("browser-window-created", (_event, win) => {
         js(
           "(()=>{const t=document.querySelector('textarea');Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(t," +
             JSON.stringify(value) +
-            ");t.dispatchEvent(new Event('input',{bubbles:true}));})()",
+            ");t.setSelectionRange(t.value.length,t.value.length);t.dispatchEvent(new Event('input',{bubbles:true}));})()",
         );
+      await draft("$classic");
+      await wait("document.querySelector('.skill-mention-menu [role=option]')?.textContent.includes('$classical-piano')");
+      await js("document.querySelector('.work textarea').dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}))");
+      await wait("document.querySelector('.work textarea').value === '$classical-piano '");
       await draft("保留草稿");
       await wait("document.querySelector('.composer-hint')?.textContent.includes('Enter 发送')");
       await js("document.querySelector('.work textarea').focus()");
@@ -640,7 +673,8 @@ app.once("browser-window-created", (_event, win) => {
           "document.querySelector('.working-card .thinking-preview')?.textContent.includes('先检查当前工程。')",
         );
         assert.match(systemPrompts[0], /展开完整的乐理与编曲解析/);
-        assert.match(systemPrompts[0], /注意贝斯与底鼓的平衡/);
+        assert.doesNotMatch(systemPrompts[0], /注意贝斯与底鼓的平衡/);
+        assert.match(requests[0].map(wireText).join("\n"), /注意贝斯与底鼓的平衡/);
         assert.deepEqual(modelCalls[0],["gpt-6.2-sol","high"]);
         await wait(
           "document.querySelector('.working-card .receipt-header')?.textContent==='检查工程完成'",
@@ -709,9 +743,12 @@ app.once("browser-window-created", (_event, win) => {
         assert.equal(streamTurns, 2);
         await wait("document.querySelector('.track-name')?.textContent === '并行音轨'");
         await js("document.querySelector('.track-name').click()");
-        await js("document.querySelector('[aria-label=设置]').click()");await click("技能");
-        await js("document.querySelector('.resource-row input[type=checkbox]').click()");
-        await wait("JSON.parse(localStorage.getItem('music-skills'))[0].enabled===false");
+        await js("document.querySelector('[aria-label=设置]').click()");
+        await js("[...document.querySelectorAll('.model-settings .settings-sections button')].find(b=>b.textContent==='技能').click()");
+        await js("[...document.querySelectorAll('.skill-card')].find(card=>card.textContent.includes('classical-piano')).querySelectorAll('.skill-mode-switch button')[2].click()");
+        await wait("[...document.querySelectorAll('.skill-card')].find(card=>card.textContent.includes('classical-piano'))?.dataset.mode==='off'");
+        await js("[...document.querySelectorAll('.skill-card')].find(card=>card.textContent.includes('classical-piano')).querySelectorAll('.skill-mode-switch button')[0].click()");
+        await wait("[...document.querySelectorAll('.skill-card')].find(card=>card.textContent.includes('classical-piano'))?.dataset.mode==='auto'");
         await js("document.querySelector('[aria-label=关闭模型设置]').click()");
         await draft("独立线程");
         await js("document.querySelector('[aria-label=发送]').click()");
@@ -859,9 +896,11 @@ app.once("browser-window-created", (_event, win) => {
         await wait(
           "!document.querySelector('.working-card') && !!document.querySelector('.activity-summary')",
         );
+        await wait("document.querySelector('.activity-skill-badge')?.textContent.includes('审听清单')");
         assert.equal(snapshotFor(requests[3]).selection, undefined);
         assert.equal(ptcCatalogs[0],false);assert.equal(ptcCatalogs[2],true);assert.equal(ptcCatalogs[3],false);
-        assert.doesNotMatch(systemPrompts[2],/注意贝斯与底鼓的平衡/);assert.match(systemPrompts[3],/注意贝斯与底鼓的平衡/);
+        assert.doesNotMatch(requests[2].map(wireText).join("\n"), /注意贝斯与底鼓的平衡/);
+        assert.match(requests[3].map(wireText).join("\n"), /注意贝斯与底鼓的平衡/);
         assert.deepEqual(modelCalls[3],["gpt-6.2-sol","high"]); // Queued before switching back to studio-local.
         await js("document.querySelector('.activity-summary summary').click()");
         await wait(

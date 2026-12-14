@@ -1,10 +1,21 @@
 import { contextBridge, ipcRenderer, webUtils } from "electron";
-import type { ExportFormat, ReferenceCalibrationInput, ReferenceHarmonyChoice, ReferenceRange } from "./desktop-types";
+import type { Desktop, ExportFormat, ReferenceCalibrationInput, ReferenceHarmonyChoice, ReferenceRange } from "./desktop-types";
 import type { EditorSelection, ChatProgress, LockScopeInput } from "./sync-types";
 import type { CreationMode, TurnPreferences } from "./composer-options";
 import type { ReplyStyleId } from "./reply-styles";
 
+const skills: Desktop["skills"] = {
+  list: (id) => ipcRenderer.invoke("desktop-project", id, "skills:list"),
+  get: (id, skillId) => ipcRenderer.invoke("desktop-project", id, "skills:get", skillId),
+  saveUser: (id, input) => ipcRenderer.invoke("desktop-project", id, "skills:saveUser", input),
+  deleteUser: (id, skillId) => ipcRenderer.invoke("desktop-project", id, "skills:deleteUser", skillId),
+  setMode: (id, skillId, mode) => ipcRenderer.invoke("desktop-project", id, "skills:setMode", skillId, mode),
+  setProjectPinned: (id, skillId, pinned) => ipcRenderer.invoke("desktop-project", id, "skills:setProjectPinned", skillId, pinned),
+  migrateLegacy: (id, items) => ipcRenderer.invoke("desktop-project", id, "skills:migrateLegacy", items),
+};
+
 contextBridge.exposeInMainWorld("desktop", {
+  skills,
   pickProjectFolder: (id:string) => ipcRenderer.invoke("desktop-project",id,"pickProjectFolder"),
   newFolderChat: (id:string, folder:string) => ipcRenderer.invoke("desktop-project",id,"newFolderChat",folder),
   sounds: (id:string) => ipcRenderer.invoke("desktop-project", id, "sounds"),

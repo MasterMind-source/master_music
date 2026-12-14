@@ -186,7 +186,7 @@ test("A10 32-turn isolated Pi long-run preserves compaction invariants and skips
   try {
     const probe = await handle.exercise("Run orchestration and compact");
     assert.equal(probe.available, true);
-    assert.deepEqual([...probe.activeTools].sort(), [...V2_MUSIC_TOOL_NAMES].sort());
+    assert.deepEqual([...probe.activeTools].sort(), [...V2_MUSIC_TOOL_NAMES, "music_skill"].sort());
     assert.equal(probe.compactionHook, true);
     assert.equal(probe.cacheStableSystemPrefix, true);
     assert.ok((probe.readbackSkipped ?? 0) >= 4, `expected skipped redundant readbacks, got ${probe.readbackSkipped}`);

@@ -1,3 +1,5 @@
+import { join, resolve } from "node:path";
+import { createSkillStore, createTurnSkills, musicSkillTool } from "./skills.ts";
 import type { MusicInvariantsMemory } from "../../music-domain/src/music-memory.ts";
 import type { RuntimeEngine } from "../../runtime-core/src/runtime.ts";
 import { buildCacheStableContext, type CacheStableContextResult, type FoldOptions } from "./context-optimizer.ts";
@@ -74,12 +76,41 @@ export function registerMusicSessionSecurity(pi: any, onBlocked?: (toolName: str
   }));
 }
 
+export function registerMusicSkills(pi: any, projectRoot: string, store =
+  createSkillStore(resolve(import.meta.dirname, "../../..", "skills"), join(projectRoot, ".master-music"))) {
+  let turn = createTurnSkills([], "");
+  pi.on("message_start", ({ message }: { message: { role: string; content: unknown } }) => {
+    if (message.role !== "user") return;
+    const text = typeof message.content === "string" ? message.content : Array.isArray(message.content)
+      ? message.content.filter(part => part?.type === "text").map(part => part.text).join("\n") : "";
+    turn = createTurnSkills(store.details(), text);
+  });
+  pi.registerTool?.({
+    ...musicSkillTool, label: "读取创作技能",
+    execute: async (id: string, input: unknown) => ({
+      content: [{ type: "text", text: turn.load(input, id) }],
+    }),
+  });
+  return {
+    context: () => turn.context,
+    updateVisibility: (messages: readonly any[]) => {
+      const loads = new Map<string, number>();
+      for (const message of messages) {
+        if (message.role !== "toolResult" || message.toolName !== musicSkillTool.name || !Array.isArray(message.content)) continue;
+        loads.set(message.toolCallId, Buffer.byteLength(message.content.map((part: { text?: string }) => part.text ?? "").join("")));
+      }
+      turn.retainLoads(loads);
+    },
+  };
+}
+
 interface MusicContextOptions extends FoldOptions {
   readonly instruction: string;
   readonly memory: MusicInvariantsMemory;
   readonly runtime?: RuntimeEngine;
   readonly sessionState?: () => Record<string, unknown>;
   readonly audioReadingOverrides?: () => Promise<string | undefined>;
+  readonly skills?: ReturnType<typeof registerMusicSkills>;
   readonly onOptimized?: (context: CacheStableContextResult) => void;
   readonly onContextOccupancy?: (percentage: number) => void;
 }
@@ -105,8 +136,10 @@ export function buildContextWithSystemHook(options: MusicContextOptions) {
       contextWindowChars: options.contextWindowChars ?? (ctx?.model?.contextWindow ?? 0) * 4,
       musicInvariantsAnchor: guidance ? `${anchor} | ${guidance}` : anchor,
       sessionState: options.sessionState?.(),
+      skillContext: options.skills?.context(),
       audioReadingOverrides: await options.audioReadingOverrides?.().catch(() => undefined),
     });
+    options.skills?.updateVisibility(context.messages);
     options.onOptimized?.(context);
     const contextWindow = ctx?.model?.contextWindow ?? 0;
     if (options.onContextOccupancy && contextWindow > 0) {

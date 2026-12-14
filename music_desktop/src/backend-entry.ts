@@ -1,3 +1,4 @@
+export { createSkillStore } from "../../music_agent_core/packages/pi-core/src/skills.ts";
 import { PreviewFile, type PreviewAudio, type ReferenceAudioType } from "./preview-file.ts";
 import { barAt, barBeat, beatSeconds } from "./transport.ts";
 import type { BassPreviewReport, ExportFormat, LocalSound, ReferenceCalibrationInput, ReferenceDraft, ReferenceHarmonyChoice, ReferenceHarmonySource, ReferenceRange, ReferenceReading, Summary } from "./desktop-types.ts";

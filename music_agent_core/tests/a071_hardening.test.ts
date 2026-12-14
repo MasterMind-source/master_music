@@ -42,8 +42,8 @@ test("A07.4 default isolated Pi declares all music tools and records gate/compac
   const codingTools = ["bash", "read", "edit", "write", "grep", "find", "ls"];
   const active = ((handle.session.getActiveTools?.() ?? handle.session.getActiveToolNames?.() ?? handle.probe.activeTools) as Array<string | { name: string }>).map((tool) => typeof tool === "string" ? tool : tool.name);
   const declared = ((handle.session as any).agent?.state?.tools ?? []).map((tool: { name: string }) => tool.name);
-  assert.deepEqual([...active].sort(), [...V2_MUSIC_TOOL_NAMES].sort());
-  assert.deepEqual([...declared].sort(), [...V2_MUSIC_TOOL_NAMES].sort());
+  assert.deepEqual([...active].sort(), [...V2_MUSIC_TOOL_NAMES, "music_skill"].sort());
+  assert.deepEqual([...declared].sort(), [...V2_MUSIC_TOOL_NAMES, "music_skill"].sort());
   assert.equal(active.filter((name) => codingTools.includes(name)).length, 0);
   assert.equal(declared.filter((name: string) => codingTools.includes(name)).length, 0);
   const probe = await handle.exercise("Use the music discover tool once and then stop."); assert.equal(probe.modelToolCalls.length, 1); assert.equal(probe.modelToolCalls[0], "music_inspect"); assert.equal(probe.settleContinuationCount >= 1, true); assert.equal(probe.compactionHook || probe.contextHook, true); await handle.close();

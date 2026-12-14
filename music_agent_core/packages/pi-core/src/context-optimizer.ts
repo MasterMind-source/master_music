@@ -698,7 +698,7 @@ export function buildCacheStableContext(
   messages: readonly any[],
   staticSystemInstruction: string,
   dynamicWorkingMemory?: string,
-  options: FoldOptions & { readonly musicInvariantsAnchor?: string; readonly audioReadingOverrides?: string; readonly sessionState?: Record<string, unknown> } = {},
+  options: FoldOptions & { readonly musicInvariantsAnchor?: string; readonly audioReadingOverrides?: string; readonly skillContext?: string; readonly sessionState?: Record<string, unknown> } = {},
 ): CacheStableContextResult {
   const folded = foldHistoricalToolMessages(messages, options);
   const next = [...folded.messages];
@@ -728,6 +728,8 @@ export function buildCacheStableContext(
   if (options.audioReadingOverrides) {
     dynamicBlocks.push("<audio_reading_overrides>" + options.audioReadingOverrides + "</audio_reading_overrides>");
   }
+
+  if (options.skillContext) dynamicBlocks.push(options.skillContext);
 
   if (dynamicBlocks.length > 0) {
     const marker = dynamicBlocks.join("\n");

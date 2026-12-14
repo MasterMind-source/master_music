@@ -26,7 +26,7 @@ test("workbench opens isolated, switches panels and tasks, resizes and closes", 
           : [fixture],
       {
         timeout: 300000,
-        env: { ...process.env, DESKTOP_TEST_PROFILE: profile },
+        env: { ...process.env, DESKTOP_TEST_PROFILE: profile, MASTER_MUSIC_SKILLS_DIR: path.join(profile, "skills") },
       },
     );
   } finally {

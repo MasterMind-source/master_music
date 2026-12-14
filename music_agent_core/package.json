@@ -18,6 +18,7 @@
   "dependencies": {
     "@master-music/sound-registry": "file:../contracts/sound-registry",
     "ipaddr.js": "2.5.0",
+    "yaml": "2.9.1",
     "yauzl": "3.4.0",
     "zod": "4.6.7"
   }

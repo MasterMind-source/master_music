@@ -555,7 +555,7 @@ test("V3.4 native workbench commands map packs, scope playback, show tracks and 
   const ctx = { ui: { notify: (message: string) => notifications.push(message),
     setStatus: (_id: string, text: string) => statuses.push(text) } };
   const command = (name: string, args = "") => runner.getCommand(name).handler(args, ctx);
-  assert.deepEqual([...handle.activeTools].sort(), [...V2_MUSIC_TOOL_NAMES].sort());
+  assert.deepEqual([...handle.activeTools].sort(), [...V2_MUSIC_TOOL_NAMES, "music_skill"].sort());
   const readContext = () => runner.emitContext([{ role: "system", content: "Pi system" }, { role: "user", content: "Continue" }]);
   const tail = (messages: any[]) => messages.find((message) => message.customType === "music-working-memory").content[0].text;
   const beforePack = await readContext();

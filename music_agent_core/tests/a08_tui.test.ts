@@ -202,8 +202,8 @@ test("J2 native Pi InteractiveMode mounts cleanly in isolation with the V2 10 mu
     terminal: fakeTerminal,
   });
   try {
-    assert.equal(handle.activeTools.length, V2_MUSIC_TOOL_NAMES.length);
-    assert.deepEqual([...handle.activeTools].sort(), [...V2_MUSIC_TOOL_NAMES].sort());
+    assert.equal(handle.activeTools.length, V2_MUSIC_TOOL_NAMES.length + 1);
+    assert.deepEqual([...handle.activeTools].sort(), [...V2_MUSIC_TOOL_NAMES, "music_skill"].sort());
     for (const forbidden of ["bash", "read", "edit", "write"]) {
       assert.ok(!handle.activeTools.includes(forbidden), `coding tool leaked: ${forbidden}`);
     }

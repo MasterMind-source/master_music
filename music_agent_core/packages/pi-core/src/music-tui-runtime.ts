@@ -1,3 +1,4 @@
+import { musicSkillTool } from "./skills.ts";
 import { createProjectSession } from "./project-session.ts";
 import { randomUUID } from "node:crypto";
 import { SoundInstaller } from "./sound-installer.ts";
@@ -19,7 +20,7 @@ import { normalizeAudioPathsInPrompt } from "../../runtime-core/src/audio-refere
 import type { LocalAudioPlayer } from "../../runtime-core/src/local-player.ts";
 import type { WorkbenchStateStore } from "../../runtime-core/src/workbench-state.ts";
 import { AUDIO_READING_GUIDANCE, WorkbenchCommands, type Summary, type WorkbenchNotify } from "./workbench-commands.ts";
-import { buildContextWithSystemHook, buildSessionBeforeCompactHook, createAutoFallbackController, getFallbackTarget, CODING_TOOLS, registerMusicSessionSecurity } from "./pi-session-bridge.ts";
+import { buildContextWithSystemHook, buildSessionBeforeCompactHook, createAutoFallbackController, getFallbackTarget, CODING_TOOLS, registerMusicSkills, registerMusicSessionSecurity } from "./pi-session-bridge.ts";
 import { installBuiltinCommandOverrides, registerSlashCommands } from "./slash-commands.ts";
 import { loadIsolatedPi } from "./real-pi.ts";
 import { APP_NAME, renderMasterMusicHeader, type MasterMusicHeaderInfo } from "./branding.ts";
@@ -354,13 +355,14 @@ export async function createPiMusicInteractiveSession(options: PiMusicInteractiv
   const builtinCommandOverrides = new Map<string, any>();
 
   const musicExtensionFactory = (pi: any) => {
+    const skills = registerMusicSkills(pi, root);
     registerWorkbenchTools(pi, { ...options, tracer }, workbench, executeMusicTool, (ui) => { activeUiCtx = ui; }, refreshStatusUi,
       (name) => budget.recordToolCall(name));
 
     // 2. Hard pure-music policy guards (block coding tools + !bash escape)
     pi.on("session_start", (_event: any, ctx: any) => {
       activeUiCtx = ctx?.ui;
-      pi.setActiveTools?.([...selectedToolNames]);
+      pi.setActiveTools?.([...selectedToolNames, musicSkillTool.name]);
       ctx?.ui?.setHeader?.((tui: any, _theme: any) => {
         headerTui = tui;
         return {
@@ -393,6 +395,7 @@ export async function createPiMusicInteractiveSession(options: PiMusicInteractiv
       if (text !== event.text) return { action: "transform", text };
     });
     pi.on("context_with_system", buildContextWithSystemHook({
+      skills,
       instruction: MUSIC_SYSTEM_INSTRUCTION,
       memory: musicMemory,
       runtime: options.runtime,
@@ -511,7 +514,7 @@ export async function createPiMusicInteractiveSession(options: PiMusicInteractiv
       lastTurnStartMs = now;
     }
   });
-  const activeTools: string[] = runtimeHost.session.getActiveToolNames?.() ?? [...selectedToolNames];
+  const activeTools: string[] = runtimeHost.session.getActiveToolNames?.() ?? [...selectedToolNames, musicSkillTool.name];
 
   return {
     runtimeHost,

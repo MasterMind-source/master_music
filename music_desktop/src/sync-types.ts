@@ -1,3 +1,6 @@
+import type { TurnSkillRef } from "../../music_agent_core/packages/pi-core/src/skill-types.js" with { "resolution-mode": "import" };
+export type { TurnSkillRef };
+
 export type EditorSelection = {
   track_id: string;
   clip_id?: string;
@@ -46,6 +49,7 @@ export type CompositionDelivery = {
   formAudit: "complete" | "failed" | "pending";
 };
 export type TurnActivity = {
+  skills?: TurnSkillRef[];
   startedAt: number;
   durationMs?: number;
   stage: string;

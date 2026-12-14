@@ -1,3 +1,4 @@
+import type { SkillStore } from "../../music_agent_core/packages/pi-core/src/skill-types.js" with { "resolution-mode": "import" };
 import { checkedCreationMode, checkedSkills, type CreationMode, type TurnPreferences } from "./composer-options";
 import type { PreviewAudio, PreviewFile, ReferenceAudioType } from "./preview-file";
 import type { BassPreviewReport, ChatReply, Desktop, ExportFormat, ReferenceCalibrationInput, ReferenceHarmonyChoice, ReferenceRange, SoundImportResult } from "./desktop-types";
@@ -367,6 +368,9 @@ export function installProjects(
       ).catch((error) => {
         if (error.code !== "ENOENT") throw error;
       });
+      await copyFile(path.join(source, "skills.json"), path.join(staging, "skills.json")).catch(error => {
+        if (error.code !== "ENOENT") throw error;
+      });
       const { migrateForkContext } = await runtimeSession();
       await migrateForkContext(source, staging, ref, targetRef, taskId);
       await writeFile(path.join(staging, "desktop-project-ref"), targetRef, {
@@ -423,6 +427,20 @@ export function installProjects(
       } catch (e) {
         await rm(root, { recursive: true, force: true });
         throw e;
+      }
+    }
+    if (typeof op === "string" && op.startsWith("skills:")) {
+      const { createSkillStore } = await runtimeSession() as { createSkillStore(builtin: string, projectRoot: string): SkillStore };
+      const store = createSkillStore(path.join(resources(), "skills"), await folders.directory(id));
+      switch (op) {
+        case "skills:list": return store.list();
+        case "skills:get": return store.get(args[0]);
+        case "skills:saveUser": return store.saveUser(args[0]);
+        case "skills:deleteUser": return store.deleteUser(args[0]);
+        case "skills:setMode": return store.setMode(args[0], args[1]);
+        case "skills:setProjectPinned": return store.setProjectPinned(args[0], args[1]);
+        case "skills:migrateLegacy": return store.migrateLegacy(args[0]);
+        default: throw Error("无效技能操作");
       }
     }
     const entry = await acquire(id);

@@ -267,8 +267,8 @@ test("A11 isolated Pi InteractiveMode with toolProfile=v2 mounts 10 lean composi
     terminal: fakeTerminal,
   });
   try {
-    assert.deepEqual([...handle.activeTools].sort(), [...V2_MUSIC_TOOL_NAMES].sort());
-    assert.equal(handle.activeTools.length, 10);
+    assert.deepEqual([...handle.activeTools].sort(), [...V2_MUSIC_TOOL_NAMES, "music_skill"].sort());
+    assert.equal(handle.activeTools.length, 11);
     for (const forbidden of ["bash", "read", "edit", "write", "grep", "find", "ls"]) {
       assert.ok(!handle.activeTools.includes(forbidden), `coding tool ${forbidden} must be excluded`);
     }

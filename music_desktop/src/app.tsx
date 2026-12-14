@@ -1,14 +1,15 @@
 import { Icon } from "./ui-icon";
 import { ConversationSearch } from "./conversation-search";
-import { blueprintFields, blueprintPlaceholders, compileBlueprintPrompt, type BlueprintDraft, type CreationMode, type ModelPick, type Skill, type TurnPreferences } from "./composer-options";
+import { blueprintFields, blueprintPlaceholders, compileBlueprintPrompt, type BlueprintDraft, type CreationMode, type ModelPick, type TurnPreferences } from "./composer-options";
 import type { SettingsTab } from "./resource-settings";
+import { SkillPopover } from "./skill-popover";
 import { ambiguousTracks, gainTarget, isSelectedGainTarget } from "./chat-verification";
 import { ModelSettings } from "./model-settings";
 import { Arranger, trackShades } from "./arranger";
 import { removeAuditionNotes } from "./audition-notes";
 import { SoundBrowser } from "./sound-browser";
-import type { Track, Summary, SyncState, ChatToolEvent } from "./desktop-types";
-import type { ChatFailure, EditorSelection, TimelineLocation } from "./sync-types";
+import type { Track, Summary, SyncState, ChatToolEvent, LegacySkill, SkillSummary } from "./desktop-types";
+import type { ChatFailure, EditorSelection, TimelineLocation, TurnActivity, TurnSkillRef } from "./sync-types";
 import { resolveReplyStyle } from "./reply-styles";
 import { Markdown } from "./markdown";
 import { ActivityDetails, restoreActivity, type Activity } from "./turn-activity";
@@ -171,10 +172,8 @@ function App() {
     localStorage.setItem("music-ptc",String(enabled));
     setPtcState(enabled);
   }
-  const [skills,setSkills] = useState<Skill[]>(()=>{
-    try {const saved=JSON.parse(localStorage.getItem("music-skills")??"[]");return Array.isArray(saved)?saved:[]}catch{return []}
-  });
-  function saveSkills(next:Skill[]) {localStorage.setItem("music-skills",JSON.stringify(next));setSkills(next)}
+  const [skills, setSkills] = useState<SkillSummary[]>([]);
+  const legacySkillsChecked = useRef(false);
 
   const [renaming, setRenaming] = useState("");
   const [copyFeedback, setCopyFeedback] = useState("");
@@ -340,7 +339,36 @@ function App() {
     ...(activity ?? restoreActivity(activeSnapshot)),
     stage: activeSnapshot.stage,
     corrections: activeSnapshot.corrections,
+    skills: activeSnapshot.skills ?? activity?.skills,
   } : activity;
+  useEffect(() => {
+    let live = true;
+    const taskId = task.id;
+    void (async () => {
+      try {
+        if (!legacySkillsChecked.current) {
+          legacySkillsChecked.current = true;
+          let legacy: LegacySkill[] = [];
+          try {
+            const raw = localStorage.getItem("music-skills");
+            if (raw) {
+              const parsed = JSON.parse(raw);
+              if (Array.isArray(parsed)) legacy = parsed;
+            }
+          } catch {}
+          if (legacy.length) {
+            const result = await window.desktop.skills.migrateLegacy(taskId, legacy);
+            try { localStorage.removeItem("music-skills"); } catch {}
+            if (live) setSkills(result.skills);
+            return;
+          }
+        }
+        const next = await window.desktop.skills.list(taskId);
+        if (live) setSkills(next);
+      } catch {}
+    })();
+    return () => { live = false; };
+  }, [task.id]);
   const activeIndex = localTurn?.index ?? (detachedTurn
     ? task.messages.findIndex((_, index) => task.turnIds?.[index] === detachedTurn)
     : -1);
@@ -469,8 +497,12 @@ function App() {
         setSync(s);
       }
       const running = turns.current.get(id);
-      if (running && running.turnId === s.activeTurnId && s.activeActivity)
+      if (running && running.turnId === s.activeTurnId && s.activeActivity) {
         running.corrections = s.activeActivity.corrections;
+        if (s.activeActivity.skills?.length) running.skills = s.activeActivity.skills;
+      } else if (running && running.turnId === s.lastCommittedTurnId && s.lastTurnOutcome?.activity?.skills?.length) {
+        running.skills = s.lastTurnOutcome.activity.skills;
+      }
       recover(id, s);
     });
     window.desktop
@@ -611,8 +643,9 @@ function App() {
     }
     guide("");
     setPopup(false);
+    setMentionPopup(false);
     setHistoryPreview(undefined);
-    const item = { key: crypto.randomUUID(), text: message, style: replyStyle, preferences:{creationMode: mode, ptc, model:effectiveModel.current, skills:skills.filter(s=>s.enabled).map(({name,body})=>({name,body}))}, readOnly, selection: selection ?? undefined };
+    const item = { key: crypto.randomUUID(), text: message, style: replyStyle, preferences:{creationMode: mode, ptc, model:effectiveModel.current}, readOnly, selection: selection ?? undefined };
 
     if (turns.current.has(task.id) || detachedTurn || task.queue?.length) {
       updateQueue(task.id, items => priority ? [item, ...items] : [...items, item]);
@@ -746,6 +779,7 @@ function App() {
       turnId: item.key,
       failure: undefined as ChatFailure | undefined,
       corrections: [] as string[],
+      skills: undefined as TurnSkillRef[] | undefined,
       stage: message.startsWith("/") ? (message === "/compact" ? "正在压缩上下文" : "正在执行音乐命令") : undefined,
       progress: message === "/compact" ? ["正在压缩上下文"] : [] as string[],
       text: "",
@@ -804,7 +838,11 @@ function App() {
                 (x) => !after.pendingManualEdits.some((y) => y.seq === x.seq),
               ).length
             : 0;
-        save(reply, synced);
+        const settledActivity =
+          after?.lastCommittedTurnId === running.turnId
+            ? after.lastTurnOutcome?.activity
+            : undefined;
+        save(reply, synced, false, undefined, settledActivity);
       }
     } catch (e) {
       holdQueue(id);
@@ -821,14 +859,17 @@ function App() {
       if (activeId.current === id) bump((n) => n + 1);
       else setUnreadDoneByTask((all) => ({ ...all, [id]: true }));
     }
-    function save(reply: string, synced = 0, paused = false, failure?: ChatFailure) {
+    function save(reply: string, synced = 0, paused = false, failure?: ChatFailure, settled?: TurnActivity) {
       const { thinking, tools } = running;
-      const activity = {
-        corrections: running.corrections,
+      const resolvedSkills = settled?.skills ?? running.skills;
+      const activity: Activity = {
+        corrections: settled?.corrections ?? running.corrections,
+        ...(resolvedSkills?.length ? { skills: resolvedSkills } : {}),
+        ...(settled?.delivery ? { delivery: settled.delivery } : {}),
         thinking,
         progress: running.progress,
         tools,
-        durationMs: Date.now() - startedAt,
+        durationMs: settled?.durationMs ?? Date.now() - startedAt,
       };
       setTasks((all) =>
         all.map((t) =>
@@ -882,6 +923,48 @@ function App() {
   useEffect(() => {
     if (menu) activeOption.current?.scrollIntoView({ block: "nearest" });
   }, [menu, activeCommand]);
+
+  const [composerCaret, setComposerCaret] = useState(0);
+  const [mentionPopup, setMentionPopup] = useState(true);
+  const [mentionIndex, setMentionIndex] = useState(0);
+  const activeMentionOption = useRef<HTMLButtonElement>(null);
+  const mentionMatch = (() => {
+    if (menu || !mentionPopup || recalled) return null;
+    const caret = Math.max(0, Math.min(composerCaret, draft.length));
+    const before = draft.slice(0, caret);
+    const match = /(?:^|[\s,，。；;、([{（【])\$([a-z0-9-]*)$/iu.exec(before);
+    if (!match) return null;
+    return { start: caret - match[1].length - 1, end: caret, query: match[1].toLowerCase() };
+  })();
+  const mentionSkills = mentionMatch
+    ? skills.filter(
+        (s) =>
+          s.mode !== "off" &&
+          (!mentionMatch.query ||
+            s.id.includes(mentionMatch.query) ||
+            s.name.toLowerCase().includes(mentionMatch.query) ||
+            s.description.toLowerCase().includes(mentionMatch.query)),
+      )
+    : [];
+  const activeMention = mentionSkills[mentionIndex] ?? mentionSkills[0];
+  const mentionMenu = !!mentionMatch && mentionSkills.length > 0;
+  useEffect(() => {
+    if (mentionMenu) activeMentionOption.current?.scrollIntoView({ block: "nearest" });
+  }, [mentionMenu, activeMention?.id]);
+  function chooseMentionSkill(skill: SkillSummary) {
+    if (!mentionMatch) return;
+    const inserted = `$${skill.id} `;
+    const nextDraft = draft.slice(0, mentionMatch.start) + inserted + draft.slice(mentionMatch.end);
+    const nextCaret = mentionMatch.start + inserted.length;
+    patch({ draft: nextDraft });
+    setComposerCaret(nextCaret);
+    setMentionPopup(false);
+    setMentionIndex(0);
+    requestAnimationFrame(() => {
+      composer.current?.focus();
+      composer.current?.setSelectionRange(nextCaret, nextCaret);
+    });
+  }
   useEffect(() => {
     const keyboard = (event: KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229 || event.defaultPrevented)
@@ -1212,7 +1295,7 @@ function App() {
   const modelControls = <ModelSettings key={task.id} settingsRef={modelSettings} id={task.id} archived={!!task.archived}
     pick={task.modelPick} choose={modelPick=>patch({modelPick})} effective={p=>{effectiveModel.current=p}}
     onChanged={ready=>{setModel(ready);if(ready)guide("")}}
-    prefs={{ptc,setPtc,skills,saveSkills,style:replyStyle,setStyle:setReplyStyle}}/>;
+    prefs={{ptc,setPtc,skills,onSkillsChange:setSkills,style:replyStyle,setStyle:setReplyStyle}}/>;
   const canStop = !!(detachedTurn || (pending && turns.current.get(task.id)?.cancellable));
   const willQueue = !!(pending || detachedTurn || task.queue?.length);
   return (
@@ -1801,6 +1884,30 @@ function App() {
                 ))}
               </div>
             )}
+            {mentionMenu && (
+              <div className="slash-menu skill-mention-menu" role="listbox" aria-label="选择创作技能">
+                {mentionSkills.map((skill) => (
+                  <button
+                    type="button"
+                    role="option"
+                    aria-selected={activeMention?.id === skill.id}
+                    ref={activeMention?.id === skill.id ? activeMentionOption : undefined}
+                    key={skill.id}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => chooseMentionSkill(skill)}
+                  >
+                    <span className="skill-mention-main">
+                      <strong>${skill.id}</strong>
+                      <span>{skill.name}</span>
+                      {(skill.mode === "pinned" || skill.projectPinned) && (
+                        <small className="skill-chip">常驻</small>
+                      )}
+                    </span>
+                    <small className="skill-mention-desc">{skill.description}</small>
+                  </button>
+                ))}
+              </div>
+            )}
             {targetRequest?.id === task.id && targetRequest.text === draft.trim() &&
               <fieldset><legend>要调整哪条音轨？</legend>{ambiguousTracks(targetRequest.text, summary?.tracks ?? []).map(t =>
                 <button key={t.track_id} type="button" onClick={() => send(targetRequest.text.replace(gainTarget(targetRequest.text)![1], () => t.name),
@@ -1873,9 +1980,15 @@ function App() {
               value={draft}
               onChange={(e) => {
                 patch({ draft: e.target.value });
+                setComposerCaret(e.target.selectionStart ?? e.target.value.length);
                 setHistoryPreview(undefined);
                 setPopup(true);
+                setMentionPopup(true);
                 setIndex(0);
+                setMentionIndex(0);
+              }}
+              onSelect={(e) => {
+                setComposerCaret(e.currentTarget.selectionStart ?? e.currentTarget.value.length);
               }}
               onKeyDown={(e) => {
                 if (e.nativeEvent.isComposing || e.keyCode === 229) return;
@@ -1902,6 +2015,31 @@ function App() {
                   ) {
                     e.preventDefault();
                     chooseCommand(activeCommand);
+                    return;
+                  }
+                }
+                if (mentionMenu) {
+                  if (e.key === "Escape") {
+                    setMentionPopup(false);
+                    e.preventDefault();
+                    return;
+                  }
+                  if (!e.altKey && !e.shiftKey && !e.ctrlKey && !e.metaKey && ["ArrowDown", "ArrowUp"].includes(e.key)) {
+                    e.preventDefault();
+                    setMentionIndex(
+                      (mentionIndex +
+                        (e.key === "ArrowDown" ? 1 : -1) +
+                        mentionSkills.length) %
+                        mentionSkills.length,
+                    );
+                    return;
+                  }
+                  if (
+                    activeMention &&
+                    ((e.key === "Tab" && !e.shiftKey) || (e.key === "Enter" && !e.shiftKey))
+                  ) {
+                    e.preventDefault();
+                    chooseMentionSkill(activeMention);
                     return;
                   }
                 }
@@ -2008,6 +2146,18 @@ function App() {
                   <option value="blueprint">专业蓝图</option>
                 </select>
               </label>
+              <SkillPopover
+                skills={skills}
+                onToggleProjectPin={async (skillId, pinned) => {
+                  const next = await window.desktop.skills.setProjectPinned(
+                    task.id,
+                    skillId,
+                    pinned,
+                  );
+                  setSkills(next);
+                }}
+                onManage={() => modelSettings.current?.open("skills")}
+              />
               {modelControls}
               {canStop && (
                 <button className="stop-turn" type="button" title="停止当前回复 (Esc)" aria-label="停止当前回复" onClick={() => pause(task.id)}>
@@ -2024,9 +2174,10 @@ function App() {
             </footer>
             <div className="composer-hint" aria-label="输入快捷键">
               {menu ? <><kbd>↑ ↓</kbd> 选择 <kbd>Esc</kbd> 关闭命令</>
-                : historyPreview?.taskId === task.id ? <><kbd>Esc</kbd> 恢复草稿</>
-                  : composerPrompt.trim() ? <><kbd>Enter</kbd> {needsEditorTrack ? "选音轨" : willQueue ? "排队" : "发送"}<span><kbd>Shift+Enter</kbd> 换行</span></>
-                    : canStop ? <><kbd>Esc</kbd> 停止当前回复</> : <><kbd>/</kbd> 查找命令</>}
+                : mentionMenu ? <><kbd>↑ ↓</kbd> 选择技能 <kbd>Enter</kbd> 插入 <kbd>Esc</kbd> 关闭</>
+                  : historyPreview?.taskId === task.id ? <><kbd>Esc</kbd> 恢复草稿</>
+                    : composerPrompt.trim() ? <><kbd>Enter</kbd> {needsEditorTrack ? "选音轨" : willQueue ? "排队" : "发送"}<span><kbd>Shift+Enter</kbd> 换行</span></>
+                      : canStop ? <><kbd>Esc</kbd> 停止当前回复</> : <><kbd>/</kbd> 查找命令 <span><kbd>$</kbd> 指定技能</span></>}
             </div>
           </form>
         )}

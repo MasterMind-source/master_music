@@ -42,8 +42,8 @@ const capabilityPort: CapabilityPort = { async invoke(request) {
     summary: "offline V2 capability response", revision: 0, result: { capabilities: [...V2_MUSIC_TOOL_NAMES] } };
 } };
 const handle = await createRealPiSession(root, runtime, { musicMemory: memory, capabilityPort, fauxScenario: "probe", autoSettle: false });
-assert.deepEqual([...handle.probe.activeTools].sort(), [...V2_MUSIC_TOOL_NAMES].sort());
-assert.equal(handle.probe.activeTools.length, 10);
+assert.deepEqual([...handle.probe.activeTools].sort(), [...V2_MUSIC_TOOL_NAMES, "music_skill"].sort());
+assert.equal(handle.probe.activeTools.length, 11);
 const probe = await handle.exercise("Inspect available music capabilities and preserve the approved anchor.");
 assert.equal(probe.modelToolCalls.includes("music_inspect"), true);
 assert.equal(probe.compactionHook, true);

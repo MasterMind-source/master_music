@@ -1,3 +1,4 @@
+import { createSkillStore, createTurnSkills, musicSkillTool } from "../../music_agent_core/packages/pi-core/src/skills.ts";
 import type { CreationMode } from "./composer-options";
 import { lifecycle } from "./lifecycle.ts";
 import { confirmedGainReply, exactGainEdit, matchesVelocityPlan, missingReceipt, requestedGain, requestedVelocity, type Operation, type TurnSnapshot } from "./chat-verification.ts";
@@ -56,6 +57,7 @@ const actionLabels: Record<string, string> = {
   adjust_velocity: "调整选区力度",
 };
 const toolLabels: Record<string, string> = {
+  music_skill: "读取创作技能",
   music_project: "管理工程",
   music_inspect: "检查工程",
   music_sound: "处理音色",
@@ -402,6 +404,7 @@ export async function createDesktopChat(
     const confirmedWrites: ConfirmedWrite[] = [];
     const confirmedReads: Operation[] = [];
     let recoveringWrites = false;
+    let turnSkills: ReturnType<typeof createTurnSkills> | undefined;
     let resumedRecovery = false;
     let recoveryRequest = text;
     function recoveryRecord(dispatched?: { key: string; program?: string }): ChatHistory["ptcRecovery"] {
@@ -418,6 +421,10 @@ export async function createDesktopChat(
     }
     if (!turn.cancelled) {
       try {
+        const store = createSkillStore(path.join(resources, "skills"), root);
+        turnSkills = createTurnSkills(store.details(), text, config.skills);
+        turn.activity.skills = turnSkills.refs();
+        onSyncChange?.();
         if (!config.modelId || !config.baseUrl)
           throw Error("请先配置模型连接。");
         const url = new URL(config.baseUrl);
@@ -515,8 +522,10 @@ export async function createDesktopChat(
             state: velocityEdit?.plan ? { ...state, requested_velocity_edit: velocityEdit.plan } : state,
             anchors,
             manualEdits,
-            config,
-            tools: config.ptc === false ? tools : [...tools, programTool],
+            config: { ...config, skills: undefined },
+            skillContext: turnSkills.context,
+            hasActiveSkills: turn.activity.skills.length > 0 || !!config.skills?.length,
+            tools: [...tools, musicSkillTool, ...(config.ptc === false ? [] : [programTool])],
           });
         }
       } catch (error) {
@@ -778,6 +787,9 @@ export async function createDesktopChat(
               mark(event.stage, event.metrics);
               recordStage(event.stage, { child: child.pid, revision, ...event.metrics });
               break;
+            case "skill-load-visibility":
+              if (Array.isArray(event.loads)) turnSkills?.retainLoads(new Map(event.loads));
+              break;
             case "tool":
               if (!turn.cancelled && !inFlight) {
                 inFlight = handleTool(event, revision)
@@ -899,11 +911,12 @@ export async function createDesktopChat(
       async function handleTool(m: { [key: string]: any }, expected: number,
         program?: {id:string;sourceKey:string;accept:(body:Record<string,unknown>)=>void}): Promise<number> {
         if (!program && m.name===PROGRAM && config.ptc!==false) return handleProgram(m,expected);
+        const localSkill = !program && m.name === musicSkillTool.name;
         const params =
           m.name === "music_batch"
             ? { ...m.params, steps: normalizeBatchSteps(m.params.steps) }
-            : m.params;
-        const write = !isReadOnlyMusicTool(m.name, params);
+            : localSkill ? m.params ?? {} : m.params;
+        const write = !localSkill && !isReadOnlyMusicTool(m.name, params);
         const saving = isSave(m.name, params);
         const writeKey = write ? dispatchKey(m.name, params, expected) : undefined;
         const gainTrack = initialSnapshot && !turn.activity.corrections.length ? requestedGain(text, initialSnapshot).track : undefined;
@@ -939,10 +952,16 @@ export async function createDesktopChat(
         stage(event.label);
         toolEvent({ ...event, phase: "start" });
         let body;
+        let skillContent: string | undefined;
         try {
-          if (!Object.hasOwn(v2ToolSchemas, m.name))
+          if (localSkill) {
+            if ((m.correction ?? 0) < correction) throw Error("plan_superseded");
+            skillContent = turnSkills!.load(m.params, m.id);
+            turn.activity.skills = turnSkills!.refs();
+            body = { status: "succeeded" };
+          } else if (!Object.hasOwn(v2ToolSchemas, m.name)) {
             throw Error("unknown_music_tool");
-          if ((m.correction ?? 0) < correction) {
+          } else if ((m.correction ?? 0) < correction) {
             body = { status: "rejected", error_code: "plan_superseded", retryable: false };
           } else if (write && options.readOnly) {
             body = { status: "rejected", error_code: "read_only_explanation", retryable: false };
@@ -979,7 +998,7 @@ export async function createDesktopChat(
             status: write && markedWrite ? "uncertain" : "failed",
             error_code: write && markedWrite
               ? "write_outcome_uncertain"
-              : write ? "write_not_started" : "tool_request_failed",
+              : localSkill ? (error as Error).message : write ? "write_not_started" : "tool_request_failed",
             error_category: write && markedWrite ? "uncertain" : "tool",
             retryable: false,
             ...(write && markedWrite
@@ -997,12 +1016,12 @@ export async function createDesktopChat(
         entry.uncertainWrite = uncertainWrite;
         entry.wrote = write && ((!isError && !body.no_op_reason && !(params.action === "adjust_velocity" && body.notes_changed === 0)) || uncertainWrite);
         if (!program && writeKey && entry.wrote) directlyWritten.add(writeKey);
-        const result = slimToolResponse(m.name, body);
+        const result = skillContent ?? slimToolResponse(m.name, body);
         entry.result = {
           role: "toolResult",
           toolCallId: m.id,
           toolName: m.name,
-          content: [{ type: "text", text: JSON.stringify(result) }],
+          content: [{ type: "text", text: skillContent ?? JSON.stringify(result) }],
           isError,
           timestamp: Date.now(),
         };

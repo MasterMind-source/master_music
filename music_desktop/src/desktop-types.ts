@@ -1,3 +1,5 @@
+import type { LegacySkill, SaveUserSkillInput, SkillDetail, SkillMode, SkillSummary } from "../../music_agent_core/packages/pi-core/src/skill-types.js" with { "resolution-mode": "import" };
+export type { LegacySkill, SaveUserSkillInput, SkillDetail, SkillMode, SkillSummary };
 import type { ProviderInput, ProviderState } from "./model-connection";
 import type { ChatFailure, EditorSelection, ChatProgress, ChatToolEvent, LockScopeInput, MusicInvariantsView, SyncState, VelocityEditResult } from "./sync-types";
 import type { CreationMode, TurnPreferences } from "./composer-options";
@@ -145,6 +147,15 @@ export type CatalogSound = {
 export type SoundImportResult = { added: string[]; failed: { name: string; message: string }[] };
 export type ChatReply = string | { paused: true; historyError?: string };
 export interface Desktop {
+  skills: {
+    list(id: string): Promise<SkillSummary[]>;
+    get(id: string, skillId: string): Promise<SkillDetail>;
+    saveUser(id: string, input: SaveUserSkillInput): Promise<SkillDetail>;
+    deleteUser(id: string, skillId: string): Promise<void>;
+    setMode(id: string, skillId: string, mode: SkillMode): Promise<SkillSummary[]>;
+    setProjectPinned(id: string, skillId: string, pinned: boolean): Promise<SkillSummary[]>;
+    migrateLegacy(id: string, legacyItems: LegacySkill[]): Promise<{ migrated: number; skills: SkillSummary[] }>;
+  };
   platform: string;
   providers: {
     list(id: string): Promise<ProviderState>;

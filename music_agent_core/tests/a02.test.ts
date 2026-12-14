@@ -47,7 +47,7 @@ test("real isolated Pi SessionManager + Extension hooks + offline provider are w
   assert.equal(handle.probe.sessionCreated, true);
   assert.equal(handle.probe.providerRegistered, true);
   const probe = await handle.exercise();
-  assert.equal(probe.activeTools.filter((name) => name.startsWith("music_")).length, 10);
+  assert.equal(probe.activeTools.filter((name) => name.startsWith("music_")).length, 11);
   assert.ok(probe.activeTools.includes("bash"));
   assert.ok(probe.blockedToolCalls.includes("bash"));
   assert.equal(probe.contextHook, true);

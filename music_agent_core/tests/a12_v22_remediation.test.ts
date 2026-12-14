@@ -228,7 +228,7 @@ test("A12-4: v2 slash commands (/audition, /summary, /feedback, /model), /lock h
 
   try {
     assert.ok(handle.registeredCommands.includes("model"));
-    assert.equal(handle.activeTools.length, 10);
+    assert.equal(handle.activeTools.length, 11);
 
     // Inspect registered extension commands and tools from Pi runtimeHost
     const extRunner = (handle.runtimeHost.session as any)._extensionRunner;
@@ -372,8 +372,8 @@ test("A12-5: createRealPiSession supports toolProfile='v2' (10 tools) with music
     tracer,
   });
   try {
-    assert.equal(session.probe.activeTools.length, 10);
-    assert.deepEqual([...session.probe.activeTools].sort(), [...V2_MUSIC_TOOL_NAMES].sort());
+    assert.equal(session.probe.activeTools.length, 11);
+    assert.deepEqual([...session.probe.activeTools].sort(), [...V2_MUSIC_TOOL_NAMES, "music_skill"].sort());
   } finally {
     await session.close();
     await eventLog.close();

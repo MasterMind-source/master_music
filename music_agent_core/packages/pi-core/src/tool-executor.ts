@@ -90,6 +90,8 @@ export function createMusicToolExecutor(
       const contains = (steps: Record<string, unknown>[], predicate: (name: string, input: Record<string, unknown>) => boolean): boolean =>
         steps.some((step) => predicate(String(step.op), step) ||
           (step.op === "music_batch" && contains(normalizeBatchSteps(step.steps), predicate)));
+      if (contains(batchSteps, name => name === "music_skill"))
+        return reply("rejected", "skill_not_supported_in_batch", "invalid_input");
       const batchAudio = tool === "music_batch" && batchAudioOperation(params.steps);
       if (batchAudio) return reply("rejected", batchAudio + "_not_supported_in_batch", "invalid_input");
       if (invalidStyle(tool, params) || contains(batchSteps, invalidStyle)) return reply("rejected", "unknown_style_action", "invalid_input");

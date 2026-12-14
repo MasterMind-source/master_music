@@ -422,7 +422,7 @@ test("isolated Pi uses a local streaming endpoint and routes music tool calls to
   assert.equal(toolEvents[0].startedAt, toolEvents[1].startedAt);
   assert.ok(toolEvents[1].durationMs >= 0);
   assert.equal(turns, 2);
-  assert.equal(requests[0].tools.length, 11);
+  assert.equal(requests[0].tools.length, 12);
   const instructions = JSON.stringify(requests[0].messages[0].content);
   assert.match(instructions, /咨询、假设或索要建议.*只读/);
   assert.match(instructions, /唯一确定轨道就直接执行.*多个可能目标才问/);

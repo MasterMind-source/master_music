@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
 import { SoundLibrarySettings } from "./sound-library-settings";
-import { checkedSkills, type Skill } from "./composer-options";
+import type { SkillDetail, SkillMode, SkillSummary } from "./desktop-types";
+import { Icon } from "./ui-icon";
 import {
   REPLY_STYLES,
   resolveReplyStyle,
@@ -14,39 +15,416 @@ export const tabLabels = {
   skills: "技能",
   general: "对话偏好",
 };
+
 export type PreferencesProps = {
-  ptc:boolean;
-  setPtc:(enabled:boolean)=>void;
-  skills: Skill[];
-  saveSkills: (skills: Skill[]) => void;
+  ptc: boolean;
+  setPtc: (enabled: boolean) => void;
+  skills: SkillSummary[];
+  onSkillsChange: (skills: SkillSummary[]) => void;
   style: ReplyStyleId;
   setStyle: (style: ReplyStyleId) => void;
 };
+
+type SkillCategory = SkillSummary["category"];
+type SkillDraft = {
+  editingExistingId?: string;
+  id: string;
+  idTouched: boolean;
+  name: string;
+  description: string;
+  category: SkillCategory;
+  allow_implicit_invocation: boolean;
+  mode: SkillMode;
+  body: string;
+};
+
+const SKILL_ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const MAX_SKILL_BYTES = 64 * 1024;
+const utf8Bytes = (text: string) => new TextEncoder().encode(text).length;
+
+const modeOptions: { value: SkillMode; label: string; hint: string }[] = [
+  { value: "auto", label: "自动按需", hint: "仅提供一句话索引，助手需要时自动加载" },
+  { value: "pinned", label: "常驻", hint: "每轮对话直接注入完整正文" },
+  { value: "off", label: "关闭", hint: "不参与自动发现，$ 指定与项目固定也不生效" },
+];
+
+const categoryLabels: Record<SkillCategory, string> = {
+  genre: "曲风",
+  craft: "工艺",
+  custom: "自定义",
+};
+
+function slugifySkillId(source: string, existingIds: Set<string>): string {
+  const ascii = source
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+  const base = ascii && /^[a-z0-9]/.test(ascii)
+    ? ascii
+    : "custom-" + Date.now().toString(36).slice(-6);
+  if (!existingIds.has(base)) return base;
+  for (let i = 2; i < 100; i++) {
+    const candidate = `${base.slice(0, 58)}-${i}`;
+    if (!existingIds.has(candidate)) return candidate;
+  }
+  return `custom-${Date.now().toString(36)}`;
+}
+
+function unquoteYaml(raw: string): string {
+  const trimmed = raw.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    try {
+      if (trimmed.startsWith('"')) return JSON.parse(trimmed);
+    } catch {
+      // fall through to simple unquote
+    }
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+function parseImportedMarkdown(raw: string, filename: string, existingIds: Set<string>): SkillDraft {
+  const cleaned = raw.replace(/^\uFEFF/, "");
+  const header = /^---[ \t]*\r?\n([\s\S]*?)^---[ \t]*(?:\r?\n|$)/m.exec(cleaned);
+  const metaText = header?.[1] ?? "";
+  const field = (key: string) => {
+    const match = metaText.match(new RegExp(`^${key}:\\s*(.+?)\\s*$`, "m"));
+    return match ? unquoteYaml(match[1]) : undefined;
+  };
+  const body = (header ? cleaned.slice(header[0].length) : cleaned).trim();
+  const baseFilename = filename.replace(/\.skill\.md$/i, "").replace(/\.md$/i, "");
+  const name = field("name") || baseFilename || "未命名技能";
+  const rawId = field("id");
+  const id = rawId && SKILL_ID_RE.test(rawId)
+    ? rawId
+    : slugifySkillId(baseFilename || name, existingIds);
+  const description =
+    field("description") ||
+    Array.from(body.replace(/\s+/g, " ").trim()).slice(0, 120).join("") ||
+    name;
+  const rawCategory = field("category");
+  const category: SkillCategory =
+    rawCategory === "genre" || rawCategory === "craft" || rawCategory === "custom"
+      ? rawCategory
+      : "custom";
+  const implicitRaw = field("allow_implicit_invocation");
+  const allow_implicit_invocation = implicitRaw === "false" ? false : true;
+  return {
+    id,
+    idTouched: !!rawId,
+    name: Array.from(name).slice(0, 80).join(""),
+    description: Array.from(description).slice(0, 240).join(""),
+    category,
+    allow_implicit_invocation,
+    mode: "auto",
+    body,
+  };
+}
+
+function formatSkillMarkdown(skill: SkillDetail): string {
+  const lines = [
+    "---",
+    `id: ${JSON.stringify(skill.id)}`,
+    `name: ${JSON.stringify(skill.name)}`,
+    `description: ${JSON.stringify(skill.description)}`,
+    `category: ${JSON.stringify(skill.category)}`,
+    `allow_implicit_invocation: ${skill.allow_implicit_invocation ? "true" : "false"}`,
+    "---",
+    "",
+    skill.body.trim(),
+    "",
+  ];
+  return lines.join("\n");
+}
+
+function downloadSkillFile(skill: SkillDetail) {
+  const blob = new Blob([formatSkillMarkdown(skill)], {
+    type: "text/markdown;charset=utf-8",
+  });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `${skill.id}.SKILL.md`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
 
 export function ResourceSettings({
   tab,
   id,
   skills,
-  saveSkills,
-  ptc, setPtc,
+  onSkillsChange,
+  ptc,
+  setPtc,
   style,
   setStyle,
 }: PreferencesProps & { tab: SettingsTab; id: string }) {
   const [error, report] = useState("");
-  const [draft, edit] = useState<Skill>();
+  const [query, setQuery] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [draft, edit] = useState<SkillDraft>();
+  const [preview, setPreview] = useState<SkillDetail>();
   const file = useRef<HTMLInputElement>(null);
+
   if (tab === "sounds") return <SoundLibrarySettings id={id} />;
-  function save(next: Skill[]) {
+
+  const existingIds = new Set(skills.map((s) => s.id));
+  const words = query.trim().toLowerCase().split(/\s+/u).filter(Boolean);
+  const visible = skills.filter((s) => {
+    if (!words.length) return true;
+    const haystack = `${s.name} ${s.id} $${s.id} ${s.description} ${categoryLabels[s.category]}`.toLowerCase();
+    return words.every((w) => haystack.includes(w));
+  });
+  const officialSkills = visible.filter((s) => s.source === "builtin");
+  const userSkills = visible.filter((s) => s.source === "user");
+
+  async function refresh() {
+    const next = await window.desktop.skills.list(id);
+    onSkillsChange(next);
+    return next;
+  }
+
+  async function changeMode(skillId: string, mode: SkillMode) {
+    setBusy(true);
+    report("");
     try {
-      checkedSkills(next.filter((s) => s.enabled));
-      saveSkills(next);
-      report("");
-      return true;
+      const next = await window.desktop.skills.setMode(id, skillId, mode);
+      onSkillsChange(next);
+      if (preview?.id === skillId) {
+        setPreview({ ...preview, mode });
+      }
     } catch (e) {
       report(String(e));
-      return false;
+    } finally {
+      setBusy(false);
     }
   }
+
+  async function openPreview(skillId: string) {
+    setBusy(true);
+    report("");
+    try {
+      const detail = await window.desktop.skills.get(id, skillId);
+      setPreview(detail);
+      edit(undefined);
+    } catch (e) {
+      report(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function startEdit(skillId: string) {
+    setBusy(true);
+    report("");
+    try {
+      const detail = await window.desktop.skills.get(id, skillId);
+      setPreview(undefined);
+      edit({
+        editingExistingId: detail.id,
+        id: detail.id,
+        idTouched: true,
+        name: detail.name,
+        description: detail.description,
+        category: detail.category,
+        allow_implicit_invocation: detail.allow_implicit_invocation,
+        mode: detail.mode,
+        body: detail.body,
+      });
+    } catch (e) {
+      report(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function duplicateAsCustom(sourceId: string) {
+    setBusy(true);
+    report("");
+    try {
+      const detail = await window.desktop.skills.get(id, sourceId);
+      const nextId = slugifySkillId(`${detail.id}-custom`, existingIds);
+      setPreview(undefined);
+      edit({
+        id: nextId,
+        idTouched: true,
+        name: Array.from(`${detail.name}（自定义）`).slice(0, 80).join(""),
+        description: detail.description,
+        category: detail.category,
+        allow_implicit_invocation: detail.allow_implicit_invocation,
+        mode: "auto",
+        body: detail.body,
+      });
+    } catch (e) {
+      report(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function exportSkill(skillId: string) {
+    report("");
+    try {
+      const detail =
+        preview?.id === skillId
+          ? preview
+          : await window.desktop.skills.get(id, skillId);
+      downloadSkillFile(detail);
+    } catch (e) {
+      report(String(e));
+    }
+  }
+
+  async function deleteUserSkill(skill: SkillSummary) {
+    const prompt = skill.overriddenBuiltin
+      ? `删除自定义版本「${skill.name}」并恢复官方默认？`
+      : `删除自定义技能「${skill.name}」？`;
+    if (!window.confirm(prompt)) return;
+    setBusy(true);
+    report("");
+    try {
+      await window.desktop.skills.deleteUser(id, skill.id);
+      await refresh();
+      if (preview?.id === skill.id) setPreview(undefined);
+    } catch (e) {
+      report(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function submitDraft() {
+    if (!draft) return;
+    const cleanName = draft.name.replace(/[\r\n]+/g, " ").trim();
+    const cleanBody = draft.body.trim();
+    if (!cleanName) {
+      report("请填写技能名称");
+      return;
+    }
+    if (!cleanBody) {
+      report("请填写技能正文说明");
+      return;
+    }
+    const resolvedId = (draft.id.trim() || slugifySkillId(cleanName, existingIds)).toLowerCase();
+    if (!SKILL_ID_RE.test(resolvedId)) {
+      report("技能 ID 仅支持小写字母、数字和连字符（且需以字母或数字开头）");
+      return;
+    }
+    const cleanDesc = (
+      draft.description.replace(/[\r\n]+/g, " ").trim() ||
+      Array.from(cleanBody.replace(/\s+/g, " ")).slice(0, 120).join("") ||
+      cleanName
+    );
+    if (utf8Bytes(cleanBody) > MAX_SKILL_BYTES - 1024) {
+      report("技能正文超过 64 KiB 上限");
+      return;
+    }
+    setBusy(true);
+    report("");
+    try {
+      const saved = await window.desktop.skills.saveUser(id, {
+        id: resolvedId,
+        name: cleanName,
+        description: cleanDesc,
+        category: draft.category,
+        allow_implicit_invocation: draft.allow_implicit_invocation,
+        body: cleanBody,
+      });
+      if (saved.mode !== draft.mode) {
+        const next = await window.desktop.skills.setMode(id, saved.id, draft.mode);
+        onSkillsChange(next);
+      } else {
+        await refresh();
+      }
+      edit(undefined);
+    } catch (e) {
+      report(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function renderSkillCard(skill: SkillSummary) {
+    return (
+      <article className="skill-card" key={skill.id} data-mode={skill.mode}>
+        <div className="skill-card-main">
+          <div className="skill-card-head">
+            <strong>{skill.name}</strong>
+            <code className="skill-id-tag">${skill.id}</code>
+            <span className="skill-chip">{categoryLabels[skill.category]}</span>
+            {skill.overriddenBuiltin && (
+              <span className="skill-chip skill-chip-strong">已覆盖官方</span>
+            )}
+            {skill.projectPinned && skill.mode !== "off" && (
+              <span className="skill-chip skill-chip-strong">当前项目固定</span>
+            )}
+            {!skill.allow_implicit_invocation && (
+              <span className="skill-chip skill-chip-muted">仅显式调用</span>
+            )}
+          </div>
+          <p className="skill-card-desc">{skill.description}</p>
+        </div>
+        <div className="skill-card-controls">
+          <div
+            className="skill-mode-switch"
+            role="group"
+            aria-label={`${skill.name} 启用模式`}
+          >
+            {modeOptions.map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                aria-pressed={skill.mode === opt.value}
+                title={opt.hint}
+                disabled={busy}
+                onClick={() => {
+                  if (skill.mode !== opt.value) void changeMode(skill.id, opt.value);
+                }}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          <div className="skill-card-actions">
+            <button type="button" disabled={busy} onClick={() => void openPreview(skill.id)}>
+              预览
+            </button>
+            {skill.source === "builtin" ? (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void duplicateAsCustom(skill.id)}
+              >
+                复制为自定义
+              </button>
+            ) : (
+              <button type="button" disabled={busy} onClick={() => void startEdit(skill.id)}>
+                编辑
+              </button>
+            )}
+            <button type="button" disabled={busy} onClick={() => void exportSkill(skill.id)}>
+              导出
+            </button>
+            {skill.source === "user" && (
+              <button
+                type="button"
+                className="settings-danger"
+                disabled={busy}
+                onClick={() => void deleteUserSkill(skill)}
+              >
+                {skill.overriddenBuiltin ? "恢复默认" : "删除"}
+              </button>
+            )}
+          </div>
+        </div>
+      </article>
+    );
+  }
+
   return (
     <section className="settings-pane">
       {tab === "general" && (
@@ -68,35 +446,71 @@ export function ResourceSettings({
           </select>
           <p>{REPLY_STYLES[style].description}</p>
           <h3>工具调用</h3>
-          <label className="ptc-setting"><input type="checkbox" role="switch" checked={ptc} onChange={e=>setPtc(e.target.checked)}/> 程序化工具调用（PTC）</label>
-          <p>允许助手用程序连续查询、筛选或编辑当前工程。沿用本轮编辑权限。设置对之后提交的消息生效，已提交或排队的消息保留原设置。</p>
+          <label className="ptc-setting">
+            <input
+              type="checkbox"
+              role="switch"
+              checked={ptc}
+              onChange={(e) => setPtc(e.target.checked)}
+            />{" "}
+            程序化工具调用（PTC）
+          </label>
+          <p>
+            允许助手用程序连续查询、筛选或编辑当前工程。沿用本轮编辑权限。设置对之后提交的消息生效，已提交或排队的消息保留原设置。
+          </p>
         </>
       )}
       {tab === "skills" && (
-        <>
-          <h3>创作技能</h3>
-          <p>
-            启用的技能说明会随新消息发送给所选模型。导入前可以审阅，技能文件中的脚本不会执行。
-          </p>
-          {!draft ? (
+        <div className="skills-settings">
+          <div className="settings-page-title">
+            <div>
+              <h3>创作技能</h3>
+              <p>
+                默认仅向助手提供一句话目录，按需读取正文；也可设为「常驻」、在输入框键入{" "}
+                <code>$skill-id</code> 临时指定，或在项目工具栏固定。技能仅提供文本指导，不执行任何脚本。
+              </p>
+            </div>
+          </div>
+
+          {!draft && !preview && (
             <>
-              <div className="settings-actions">
+              <div className="sound-library-toolbar">
+                <label className="settings-search" aria-label="搜索创作技能">
+                  <Icon name="search" size={15} />
+                  <input
+                    type="search"
+                    placeholder="搜索技能名称、$id 或说明…"
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                  />
+                </label>
                 <button
-                  onClick={() =>
+                  type="button"
+                  className="settings-primary"
+                  onClick={() => {
+                    report("");
                     edit({
-                      id: crypto.randomUUID(),
+                      id: "",
+                      idTouched: false,
                       name: "",
+                      description: "",
+                      category: "custom",
+                      allow_implicit_invocation: true,
+                      mode: "auto",
                       body: "",
-                      enabled: false,
-                    })
-                  }
+                    });
+                  }}
                 >
                   新建技能
                 </button>
-                <button onClick={() => file.current?.click()}>
+                <button
+                  type="button"
+                  onClick={() => file.current?.click()}
+                >
                   导入 SKILL.md…
                 </button>
               </div>
+
               <input
                 hidden
                 type="file"
@@ -107,122 +521,266 @@ export function ResourceSettings({
                   e.target.value = "";
                   if (!f) return;
                   try {
-                    if (f.size > 64000) throw Error("说明过长");
-                    const raw = (await f.text()).replace(/^\uFEFF/, "");
-                    const header = raw.match(
-                      /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/,
-                    );
-                    const name =
-                      header?.[1]
-                        .match(/^name:\s*(.+?)\s*$/m)?.[1]
-                        ?.replace(/^['"]|['"]$/g, "") ||
-                      f.name.replace(/\.md$/i, "");
-                    const body = raw.slice(header?.[0].length ?? 0).trim();
-                    checkedSkills([{ name, body }]);
-                    edit({
-                      id: crypto.randomUUID(),
-                      name,
-                      body,
-                      enabled: false,
-                    });
+                    if (f.size > MAX_SKILL_BYTES) throw Error("技能文件超过 64 KiB 上限");
+                    const raw = await f.text();
+                    const parsed = parseImportedMarkdown(raw, f.name, existingIds);
+                    if (!parsed.body) throw Error("技能正文为空");
                     report("");
+                    edit(parsed);
                   } catch (err) {
                     report(String(err));
                   }
                 }}
               />
-              {!skills.length && (
-                <p>还没有技能。可添加常用的配器、和声或混音说明。</p>
+
+              {error && (
+                <p className="settings-error" role="alert">
+                  {error}
+                </p>
               )}
-              {skills.map((s) => (
-                <div className="resource-row" key={s.id}>
-                  <label>
-                    <input
-                      type="checkbox"
-                      checked={s.enabled}
-                      onChange={(e) =>
-                        save(
-                          skills.map((v) =>
-                            v.id === s.id
-                              ? { ...v, enabled: e.target.checked }
-                              : v,
-                          ),
-                        )
-                      }
-                    />
-                    {s.name}
-                  </label>
-                  <span>
-                    <button onClick={() => edit({ ...s })}>编辑</button>
-                    <button
-                      onClick={() => {
-                        if (window.confirm("删除技能「" + s.name + "」？"))
-                          save(skills.filter((v) => v.id !== s.id));
-                      }}
-                    >
-                      删除
-                    </button>
-                  </span>
+
+              <section className="skill-group" aria-label="官方精选库">
+                <div className="skill-group-head">
+                  <h4>官方精选库</h4>
+                  <small>{officialSkills.length} 项</small>
                 </div>
-              ))}
+                {officialSkills.length ? (
+                  <div className="skill-list">
+                    {officialSkills.map(renderSkillCard)}
+                  </div>
+                ) : (
+                  <p className="skill-empty">
+                    {query.trim() ? "没有匹配的官方技能。" : "暂无官方内置技能。"}
+                  </p>
+                )}
+              </section>
+
+              <section className="skill-group" aria-label="我的技能">
+                <div className="skill-group-head">
+                  <h4>我的技能</h4>
+                  <small>{userSkills.length} 项</small>
+                </div>
+                {userSkills.length ? (
+                  <div className="skill-list">
+                    {userSkills.map(renderSkillCard)}
+                  </div>
+                ) : (
+                  <p className="skill-empty">
+                    {query.trim()
+                      ? "没有匹配的自定义技能。"
+                      : "还没有自定义技能。可点击「新建技能」、「导入 SKILL.md」或从官方精选库「复制为自定义」。"}
+                  </p>
+                )}
+              </section>
             </>
-          ) : (
+          )}
+
+          {preview && !draft && (
+            <div className="skill-preview">
+              <div className="skill-preview-bar">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPreview(undefined);
+                    report("");
+                  }}
+                >
+                  <Icon name="back" size={14} /> 返回列表
+                </button>
+                <div className="skill-card-actions">
+                  {preview.source === "builtin" ? (
+                    <button
+                      type="button"
+                      className="settings-primary"
+                      onClick={() => void duplicateAsCustom(preview.id)}
+                    >
+                      复制为自定义
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="settings-primary"
+                      onClick={() => void startEdit(preview.id)}
+                    >
+                      编辑
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => downloadSkillFile(preview)}
+                  >
+                    导出 SKILL.md
+                  </button>
+                </div>
+              </div>
+              <div className="skill-preview-meta">
+                <div className="skill-card-head">
+                  <h4>{preview.name}</h4>
+                  <code className="skill-id-tag">${preview.id}</code>
+                  <span className="skill-chip">
+                    {preview.source === "builtin" ? "官方精选" : "我的技能"}
+                  </span>
+                  <span className="skill-chip">{categoryLabels[preview.category]}</span>
+                </div>
+                <p>{preview.description}</p>
+                <div className="skill-mode-switch" role="group" aria-label="技能启用模式">
+                  {modeOptions.map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      aria-pressed={preview.mode === opt.value}
+                      disabled={busy}
+                      onClick={() => void changeMode(preview.id, opt.value)}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              {error && (
+                <p className="settings-error" role="alert">
+                  {error}
+                </p>
+              )}
+              <pre className="skill-preview-body">{preview.body.trim()}</pre>
+            </div>
+          )}
+
+          {draft && (
             <div className="skill-editor">
+              <div className="skill-editor-grid">
+                <label>
+                  技能名称
+                  <input
+                    maxLength={80}
+                    placeholder="例如：个人混音审听清单"
+                    value={draft.name}
+                    onChange={(e) => {
+                      const name = e.target.value;
+                      edit({
+                        ...draft,
+                        name,
+                        id: draft.idTouched
+                          ? draft.id
+                          : name.trim()
+                            ? slugifySkillId(name, existingIds)
+                            : "",
+                      });
+                    }}
+                  />
+                </label>
+                <label>
+                  技能 ID（用于 $skill-id 指定）
+                  <input
+                    maxLength={64}
+                    placeholder="如 my-mix-checklist（留空自动生成）"
+                    disabled={!!draft.editingExistingId}
+                    value={draft.id}
+                    onChange={(e) =>
+                      edit({
+                        ...draft,
+                        id: e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, ""),
+                        idTouched: true,
+                      })
+                    }
+                  />
+                </label>
+              </div>
               <label>
-                技能名称
+                一句话触发说明
                 <input
-                  maxLength={80}
-                  value={draft.name}
-                  onChange={(e) => edit({ ...draft, name: e.target.value })}
+                  maxLength={240}
+                  placeholder="说明适用场景或编曲/混音重点，助手在目录中据此决定何时加载"
+                  value={draft.description}
+                  onChange={(e) => edit({ ...draft, description: e.target.value })}
                 />
               </label>
+              <div className="skill-editor-grid">
+                <label>
+                  分类
+                  <select
+                    value={draft.category}
+                    onChange={(e) =>
+                      edit({ ...draft, category: e.target.value as SkillCategory })
+                    }
+                  >
+                    <option value="custom">自定义</option>
+                    <option value="genre">曲风</option>
+                    <option value="craft">工艺</option>
+                  </select>
+                </label>
+                <label>
+                  启用模式
+                  <select
+                    value={draft.mode}
+                    onChange={(e) =>
+                      edit({ ...draft, mode: e.target.value as SkillMode })
+                    }
+                  >
+                    {modeOptions.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              <label className="skill-editor-check">
+                <input
+                  type="checkbox"
+                  checked={draft.allow_implicit_invocation}
+                  onChange={(e) =>
+                    edit({
+                      ...draft,
+                      allow_implicit_invocation: e.target.checked,
+                    })
+                  }
+                />
+                允许助手在「自动按需」模式下主动读取此技能
+              </label>
               <label>
-                技能说明
+                <span className="skill-editor-label-row">
+                  <span>技能正文（Markdown）</span>
+                  <small>
+                    {(utf8Bytes(draft.body) / 1024).toFixed(1)} / 64 KiB
+                  </small>
+                </span>
                 <textarea
-                  maxLength={8000}
-                  rows={8}
+                  rows={10}
+                  placeholder="写下你的配器、演奏、混音或审听习惯…"
                   value={draft.body}
                   onChange={(e) => edit({ ...draft, body: e.target.value })}
                 />
               </label>
-              <label>
-                <input
-                  type="checkbox"
-                  checked={draft.enabled}
-                  onChange={(e) =>
-                    edit({ ...draft, enabled: e.target.checked })
-                  }
-                />
-                启用技能
-              </label>
-              <div>
+              {error && (
+                <p className="settings-error" role="alert">
+                  {error}
+                </p>
+              )}
+              <div className="settings-actions">
                 <button
-                  disabled={!draft.name.trim() || !draft.body.trim()}
-                  onClick={() => {
-                    const item = {
-                      ...draft,
-                      name: draft.name.trim(),
-                      body: draft.body.trim(),
-                    };
-                    if (
-                      save(
-                        skills.some((s) => s.id === item.id)
-                          ? skills.map((s) => (s.id === item.id ? item : s))
-                          : [...skills, item],
-                      )
-                    )
-                      edit(undefined);
-                  }}
+                  type="button"
+                  className="settings-primary"
+                  disabled={busy}
+                  onClick={() => void submitDraft()}
                 >
                   保存技能
-                </button>{" "}
-                <button onClick={() => edit(undefined)}>取消</button>
+                </button>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    edit(undefined);
+                    report("");
+                  }}
+                >
+                  取消
+                </button>
               </div>
             </div>
           )}
-        </>
+        </div>
       )}
-      {error && <p role="alert">{error}</p>}
     </section>
   );
 }
