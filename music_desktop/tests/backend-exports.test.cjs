@@ -1,14 +1,29 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { execFileSync } = require("node:child_process");
+const childProcess = require("node:child_process");
+const { execFileSync } = childProcess;
 const { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } = require("node:fs/promises");
+const { syncBuiltinESMExports } = require("node:module");
 const path = require("node:path");
 
 const resources = path.resolve(__dirname, "../build/runtime");
-async function setup(t, ffmpegScript) {
+async function temp(t, prefix, close) {
   const scratch = path.resolve(__dirname, "../../.tmp");
   await mkdir(scratch, { recursive: true });
-  const root = await mkdtemp(path.join(scratch, "backend-exports-"));
+  const root = await mkdtemp(path.join(scratch, prefix));
+  t.after(async () => {
+    try {
+      await close();
+    } finally {
+      await rm(root, { recursive: true, force: true, maxRetries: 15, retryDelay: 100 });
+    }
+  });
+  return root;
+}
+
+async function setup(t, ffmpegScript) {
+  let task;
+  const root = await temp(t, "backend-exports-", () => task?.close());
   const { openTask } = await import("../build/runtime/session.mjs");
   let runtime = resources;
   if (ffmpegScript) {
@@ -19,11 +34,7 @@ async function setup(t, ffmpegScript) {
     }
     await writeFile(path.join(runtime, "decoders", "ffmpeg"), "#!/bin/sh\n" + ffmpegScript, { mode: 0o700 });
   }
-  const task = await openTask(root, runtime, process.execPath);
-  t.after(async () => {
-    await task.close();
-    await rm(root, { recursive: true, force: true });
-  });
+  task = await openTask(root, runtime, process.execPath);
   return { root, task };
 }
 async function content(root, result, name) {
@@ -174,14 +185,27 @@ test("project result counts all tracks and ends on the exact half-open meter bou
 
 test("chat snapshots require a confirmed matching revision after a timeout and omit later unknown writes", async t => {
   const { createDesktopChat } = await import("../src/chat-service.ts");
-  const scratch = path.resolve(__dirname, "../../.tmp");
-  await mkdir(scratch, { recursive: true });
-  const root = await mkdtemp(path.join(scratch, "chat-result-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const workerExits = [];
+  const root = await temp(t, "chat-result-", () => Promise.all(workerExits));
   const worker = path.join(root, "pi-worker.mjs");
+  const { fork } = childProcess;
+  // The chat turn can settle before the worker releases its pi-home working directory.
+  const trackedFork = t.mock.method(childProcess, "fork", (modulePath, ...args) => {
+    const child = fork(modulePath, ...args);
+    if (modulePath === worker && child.pid !== undefined) {
+      workerExits.push(new Promise(resolve => child.once("exit", resolve)));
+    }
+    return child;
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    trackedFork.mock.restore();
+    syncBuiltinESMExports();
+  });
   await writeFile(worker, `
     const args = name => ({ action: "create_track", kind: "audio", name });
     let scenario;
+    process.once("disconnect", () => process.exit(0));
     process.on("message", message => {
       if (message.type === "prompt") {
         scenario = message.text;
@@ -221,4 +245,5 @@ test("chat snapshots require a confirmed matching revision after a timeout and o
       await chat.close();
     }
   }
+  assert.equal(workerExits.length, 3);
 });
