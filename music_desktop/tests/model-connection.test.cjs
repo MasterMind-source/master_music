@@ -4,6 +4,18 @@ const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
 const { modelConnection } = require("../dist/model-connection");
+
+test("composition model labels leave Astra on its automatic effort", () => {
+  const { modelRoleHint, availableEfforts } = require("../dist/composer-options.js");
+  const astra = modelRoleHint("gpt-6.3-astra");
+  assert.equal(astra.badge, "高阶作曲推荐");
+  assert.equal(astra.recommended, true);
+  assert.equal(modelRoleHint("gpt-6.2-sol").badge, "日常快修");
+  for (const protocol of ["openai-completions", "openai-responses"]) {
+    assert.deepEqual(availableEfforts(protocol, "gpt-6.3-astra"), ["auto"]);
+  }
+});
+
 test("ww selects the exact model, persists overrides and rereads credentials without copying them", async (t) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "music-model-"));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
@@ -359,6 +371,31 @@ test("blueprint compiles optional fields in display order and skips blank values
   assert.equal(compileBlueprintPrompt({}, " 自由创作 "), "自由创作");
   assert.equal(compileBlueprintPrompt({ bpm: "  " }, " "), "");
   assert.equal(compileBlueprintPrompt({ bpm: "90" }, ""), "创作蓝图\n\n- 速度 BPM：90");
+});
+
+test("blueprint key parsing preserves legacy spellings and custom text", () => {
+  const { formatBlueprintKey, parseBlueprintKey } = require("../dist/composer-options");
+  for (const [input, root, mode] of [
+    [undefined, "", ""],
+    [" Bb ", "B♭", ""],
+    ["C#/Db和声小调", "C♯/D♭", "和声小调"],
+    ["羽调式", "", "羽调式"],
+    ["D 多利亚", "D", "多利亚"],
+  ]) {
+    assert.deepEqual(parseBlueprintKey(input), { root, mode, custom: "", isCustom: false });
+    assert.deepEqual(parseBlueprintKey(formatBlueprintKey(root, mode)), parseBlueprintKey(input));
+  }
+  assert.equal(formatBlueprintKey(" D ", " 多利亚 "), "D 多利亚");
+  const custom = " E 弗拉门戈调式 ";
+  assert.deepEqual(parseBlueprintKey(custom), { root: "", mode: "", custom, isCustom: true });
+});
+
+test("blueprint meter parsing distinguishes presets and custom signatures", () => {
+  const { parseBlueprintMeter } = require("../dist/composer-options");
+  assert.deepEqual(parseBlueprintMeter("  "), { preset: "", custom: "", isCustom: false });
+  assert.deepEqual(parseBlueprintMeter(" 7/8 "), { preset: "7/8", custom: "", isCustom: false });
+  assert.deepEqual(parseBlueprintMeter("变拍"), { preset: "变拍", custom: "", isCustom: false });
+  assert.deepEqual(parseBlueprintMeter(" 11/8 "), { preset: "", custom: " 11/8 ", isCustom: true });
 });
 
 test("audio opt-ins persist only for the configured endpoint and model", async t => {

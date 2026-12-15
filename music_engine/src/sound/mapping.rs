@@ -10,11 +10,12 @@ const MAX_ZONES: usize = 4096;
 fn resolved_version(sound: &ResolvedSound, id: &str, preset: &str) -> u64 {
     match sound {
         ResolvedSound::Sf2 {
+            binding,
             bank,
             program,
             file,
             ..
-        } => resource_version((file.identity, bank, program)),
+        } => resource_version((file.identity, bank, program, binding.midi_channel)),
         ResolvedSound::Sampler {
             binding, version, ..
         } => resource_version((version, id, preset, binding.midi_channel)),

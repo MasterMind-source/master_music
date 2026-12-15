@@ -41,6 +41,12 @@ test('sound capabilities uses the bound asset, isolates notes, and invalidates m
     try { await service.close(); } finally { await fs.rm(workspace, { recursive: true, force: true }); }
   });
   await service.start();
+  const engineCalls: { known_version?: string; probes?: unknown[] }[] = [];
+  const call = service.adapter.call.bind(service.adapter);
+  t.mock.method(service.adapter, 'call', (...args: Parameters<EngineAdapter['call']>) => {
+    if (args[0] === 'sound_mapping') engineCalls.push(args[1]);
+    return call(...args);
+  });
   await service.invoke('music_project', { action: 'create', name: 'Bound notes' });
   const { track_id } = await service.invoke('music_arrange', { action: 'create_track', kind: 'midi', name: 'Probe' });
   const sf2 = { sound_id: 'sf2.fluidr3_gm', preset_id: 'gm.alto_sax' };
@@ -84,6 +90,16 @@ test('sound capabilities uses the bound asset, isolates notes, and invalidates m
   assert.ok(Number.isFinite(gaps.measurements[0].spectral_centroid_hz));
   assert.ok(Number.isFinite(gaps.measurements[0].rms_dbfs));
   assert.equal(Object.keys(gaps.measurements[0].spectrum_bands).length, 6);
+  assert.equal(gaps.measurements[3].pitch, 84);
+  const cachedFrom = engineCalls.length;
+  assert.deepEqual(await get({ start_bar: 0, end_bar: 1, probes }), gaps);
+  assert.equal(engineCalls.length, cachedFrom + 1);
+  assert.ok(engineCalls[cachedFrom].known_version);
+  assert.equal(engineCalls[cachedFrom].probes, undefined);
+  const differentProbes = [{ pitch: 60, velocity: 51 }, { pitch: 61, velocity: 50 }];
+  await get({ probes: differentProbes });
+  assert.deepEqual(engineCalls.at(-1)?.probes, differentProbes.map(probe => ({ ...probe, channel: undefined })));
+  assert.equal(service.adapter.getRevision(), gaps.revision);
   assert.deepEqual((await get()).key_labels, gaps.key_labels);
   await fs.writeFile(wave, sample(true));
   const changed = await get({ probes: probes.slice(0, 1) });
@@ -93,6 +109,7 @@ test('sound capabilities uses the bound asset, isolates notes, and invalidates m
     format: 'sfz', path: 'gaps.sfz', overwrite: true });
   const replaced = await get({ probes: probes.slice(0, 1) });
   assert.equal(replaced.measurements[0].status, 'measured_silent');
+  assert.equal(replaced.revision, gaps.revision);
   const drums = await service.invoke('music_sound', { action: 'capabilities',
     sound_id: sf2.sound_id, preset_id: 'gm.drums_standard' });
   assert.equal(drums.mapping_type, 'discrete');
@@ -101,6 +118,50 @@ test('sound capabilities uses the bound asset, isolates notes, and invalidates m
     action: 'capabilities', sound_id: 'unregistered', preset_id: 'unknown',
   });
   assert.equal(unknown.mapping_status, 'unknown');
+});
+
+test('probe cache separates bindings and channels and renders only the probes reported', async () => {
+  const rendered: object[][] = [];
+  let version = 'v1';
+  let replaceOnNextProbe = false;
+  const engine = {
+    supportsSoundMapping: () => true,
+    async call(_op: string, { known_version, probes }: {
+      known_version?: string; probes?: { pitch: number; velocity: number; channel?: number }[];
+    }) {
+      if (probes) {
+        rendered.push(probes);
+        if (replaceOnNextProbe) {
+          replaceOnNextProbe = false;
+          version = 'v2';
+        }
+      }
+      return {
+        resource_version: version, mapping_type: 'pitched', evidence: 'sampler_zones',
+        ...(known_version !== version && { ranges: [[60, 60, 1, 127]] }),
+        ...(probes && { measurements: probes.map(probe => ({ ...probe, peak: 0, status: 'measured_silent' })) }),
+      };
+    },
+  } as unknown as EngineAdapter;
+  const index = new SoundCapabilityIndex(engine);
+  const binding = { sound_id: 'fixture', preset_id: 'default', midi_channel: 0 };
+  const notes = Array.from({ length: 17 }, (_, i) => note(61 + i));
+  const probes = [{ pitch: 60, velocity: 84, channel: 0 }];
+  const first = await index.inspect(binding, notes, probes, true);
+  assert.equal(first.measurements.length, 16);
+  assert.equal(first.note_counts.unmapped, 2);
+  assert.deepEqual(await index.inspect(binding, notes, probes, true), first);
+  assert.deepEqual(rendered.map(group => group.length), [16]);
+  await index.inspect(binding, [], [{ ...probes[0], channel: 9 }]);
+  for (const changed of [{ midi_channel: 9 }, { preset_id: 'second' }, { sound_id: 'replacement' }]) {
+    await index.inspect({ ...binding, ...changed }, [], probes);
+  }
+  assert.deepEqual(rendered.slice(1), [[{ ...probes[0], channel: 9 }], probes, probes, probes]);
+  replaceOnNextProbe = true;
+  const newProbe = { pitch: 61, velocity: 84, channel: 0 };
+  const refreshed = await index.inspect(binding, [], [...probes, newProbe]);
+  assert.deepEqual(rendered.slice(-2), [[newProbe], probes]);
+  assert.equal(refreshed.measurements.length, 2);
 });
 
 test('scoped MIDI revision keeps boundary notes and supports one undo without replaying the write', async t => {

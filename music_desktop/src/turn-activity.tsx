@@ -10,6 +10,7 @@ export type Activity = {
   tools: ChatToolEvent[];
   progress?: string[];
   delivery?: TurnActivity["delivery"];
+  projectResult?: TurnActivity["projectResult"];
 };
 
 export function restoreActivity(saved: TurnActivity, local?: Activity): Activity {
@@ -21,6 +22,7 @@ export function restoreActivity(saved: TurnActivity, local?: Activity): Activity
     corrections: saved.corrections,
     skills: saved.skills ?? local?.skills,
     delivery: saved.delivery,
+    projectResult: saved.projectResult ?? local?.projectResult,
   };
 }
 

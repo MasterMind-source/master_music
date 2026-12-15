@@ -23,6 +23,7 @@ const nativeAudio: Pick<Desktop, "audioCapabilityStatus" | "verifyAudioEndpoint"
 
 const desktop: Desktop = {
   ...nativeAudio,
+  copyText: (text) => ipcRenderer.invoke("desktop:copy-text", text),
   skills,
   pickProjectFolder: (id:string) => ipcRenderer.invoke("desktop-project",id,"pickProjectFolder"),
   newFolderChat: (id:string, folder:string) => ipcRenderer.invoke("desktop-project",id,"newFolderChat",folder),
@@ -148,8 +149,9 @@ const desktop: Desktop = {
     ipcRenderer.invoke("desktop-project", id, "bind", t, p, r),
   mix: (id: string, t: string, p: string, v: boolean, r: number) =>
     ipcRenderer.invoke("desktop-project", id, "mix", t, p, v, r),
-  exportFiles: (id: string, f: ExportFormat, a: number, b: number) =>
-    ipcRenderer.invoke("desktop-project", id, "exportFiles", f, a, b),
+  exportFiles: (id: string, f: ExportFormat, a: number, b: number, trackIds?: string[]) =>
+    ipcRenderer.invoke("desktop-project", id, "exportFiles", f, a, b, ...(trackIds === undefined ? [] : [trackIds])),
+  notifyTaskDone: (payload) => ipcRenderer.invoke("desktop:notify-task-done", payload),
   addAudio: (id: string, name: string) =>
     ipcRenderer.invoke("desktop-project", id, "addAudio", name),
   regions: (id: string, t: string, w = false) =>

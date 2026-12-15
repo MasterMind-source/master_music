@@ -74,6 +74,48 @@ fn recovery_op(op: &str) -> bool {
     matches!(op, "open" | "reopen" | "close")
 }
 
+fn export_track_ids<'a>(p: &Project, q: &'a Value) -> Res<Option<HashSet<&'a str>>> {
+    let Some(value) = q.get("track_ids") else {
+        return Ok(None);
+    };
+    let ids = value
+        .as_array()
+        .filter(|ids| !ids.is_empty())
+        .ok_or("invalid_track_ids")?;
+    let mut selected = HashSet::with_capacity(ids.len());
+    for id in ids {
+        let id = id
+            .as_str()
+            .filter(|id| !id.trim().is_empty() && !id.chars().any(char::is_control))
+            .ok_or("invalid_track_ids")?;
+        if !selected.insert(id) {
+            return err("invalid_track_ids");
+        }
+        p.track(id)?;
+    }
+    Ok(Some(selected))
+}
+
+fn export_cancel_file(q: &Value) -> Res<Option<PathBuf>> {
+    let Some(job) = q.get("export_job_id") else {
+        return Ok(None);
+    };
+    let job = job
+        .as_str()
+        .filter(|id| {
+            id.len() == 36
+                && id.bytes().enumerate().all(|(i, b)| {
+                    if matches!(i, 8 | 13 | 18 | 23) {
+                        b == b'-'
+                    } else {
+                        b.is_ascii_hexdigit()
+                    }
+                })
+        })
+        .ok_or("invalid_export_job_id")?;
+    Ok(std::env::var_os("HME_EXPORT_CANCEL_DIR").map(|dir| PathBuf::from(dir).join(job)))
+}
+
 fn read_op(op: &str, q: &Value) -> bool {
     matches!(
         op,
@@ -393,6 +435,10 @@ impl Engine {
                         Some((start, end)) => json!({"start":start,"end":end}),
                         None => Value::Null,
                     };
+                    if let Some(end) = source.clips.iter().map(|clip| clip.start + clip.length).reduce(f64::max)
+                        .or_else(|| clips::legacy_length(source)) {
+                        track["clip_end_beat"] = json!(end);
+                    }
                 }
             } else if inspect {
                 track["audio_regions"] = json!(t.audio_regions.iter().map(AudioRegion::public).collect::<Vec<_>>());
@@ -428,6 +474,7 @@ impl Engine {
         let mut result = json!({"engine_version":"music-engine-0.1.0","sound_mapping":{"version":1},"desktop_edit":{"version":1,"query":"clip_query","transaction":"desktop_edit","velocity_patch":true,"range_preview":true,"scoped_inspection":true,"undoable_midi_range":true},"protocol":{"name":"stdio-jsonl","draft_version":"0.1"},"backend":{"mode":"Dummy","realtime_audition":{"availability":"unavailable","reason":"Dummy backend selected; realtime audition is disabled"},"offline_export":{"availability":"available","reason":"native SF2, WavKit and SFZ, DSP, WAV/FLAC and SMF1 offline rendering"}},"capabilities":capabilities["capabilities"],"sound_capabilities":capabilities["sound_capabilities"],"sound_catalog":self.catalog.public(),"error_model":{"categories":["precondition","unavailable","invalid_input","conflict","execution_failed","uncertain"],"fields":["error_code","error_category","retryable","recovery_hint"]},"limitations":["single writer per directory project","SF2, WavKit and SFZ offline synthesis","native DSP; parameters aligned to Wave 0 TTL","Dummy transport; realtime audition unavailable","OxiSynth internal 64-sample scheduling granularity"]});
         result["midi_pitch_bend"] = json!({"version":1});
         result["midi_export"] = json!({"range":true});
+        result["artifact_export"] = json!({"track_ids":true,"cancel_job":true});
         Ok(result)
     }
     fn create(&mut self, q: &Value) -> Res<Value> {
@@ -1049,6 +1096,10 @@ impl Engine {
             }),
             "export_wav" | "render_wav" | "export_stem" => {
                 let p = self.project()?;
+                let ids = export_track_ids(p, q)?;
+                if ids.is_some() && (op == "export_stem" || q.get("track_id").is_some()) {
+                    return err("invalid_track_ids");
+                }
                 let (start, end, tail) = renderer::range(p, q)?;
                 let target = if op == "export_stem" {
                     Some(string(q, "track_id")?)
@@ -1057,21 +1108,27 @@ impl Engine {
                 };
                 let path = Path::new(string(q, "path")?);
                 let artifact = self.catalog.artifact(path, true)?;
-                let cancel = matches!(
-                    path.file_name().and_then(|s| s.to_str()),
-                    Some("desktop-preview.wav" | "desktop-stem-preview.wav")
-                )
-                .then(|| std::env::var_os("HME_DESKTOP_PREVIEW_CANCEL"))
-                .flatten()
-                .map(std::path::PathBuf::from);
-                let rendered = renderer::render_wavs_interruptible(
+                let cancel = export_cancel_file(q)?.or_else(|| {
+                    matches!(
+                        path.file_name().and_then(|s| s.to_str()),
+                        Some("desktop-preview.wav" | "desktop-stem-preview.wav")
+                    )
+                    .then(|| std::env::var_os("HME_DESKTOP_PREVIEW_CANCEL"))
+                    .flatten()
+                    .map(PathBuf::from)
+                });
+                let rendered = renderer::render_selected_wavs(
                     p,
                     &self.catalog,
                     &[(target.unwrap_or("master"), &artifact)],
                     (start, end, tail),
                     cancel.as_deref(),
+                    ids.as_ref(),
                 )?;
                 let mut result = json!({"artifact":state::artifact(path),"content_samples":end-start,"tail_samples":rendered.tail_samples});
+                if target.is_none() {
+                    result["effective_track_count"] = json!(rendered.effective_track_count);
+                }
                 if rendered.tail_truncated {
                     result["tail_truncated"] = json!(true);
                 }
@@ -1138,6 +1195,23 @@ impl Engine {
                 Ok(json!({"effect":chain.iter().find(|e|e.effect_id==id).unwrap()}))
             }),
             "export_midi" => {
+                let p = self.project()?;
+                let ids = export_track_ids(p, q)?;
+                if ids.is_some() && q.get("track_id").is_some() {
+                    return err("invalid_track_ids");
+                }
+                let selection = ids.as_ref().map(|ids| {
+                    let mut view = p.clone();
+                    view.tracks
+                        .retain(|t| t.kind == "midi" && ids.contains(t.track_id.as_str()));
+                    view
+                });
+                if selection
+                    .as_ref()
+                    .is_some_and(|view| view.tracks.is_empty())
+                {
+                    return err("export_no_midi_tracks");
+                }
                 let range = if q.get("start_beat").is_some() || q.get("end_beat").is_some() {
                     Some((
                         number(q, "start_beat", "invalid_midi_range")?,
@@ -1146,11 +1220,13 @@ impl Engine {
                 } else {
                     None
                 };
+                let cancel = export_cancel_file(q)?;
                 crate::dsp::midi_export::export(
-                    self.project()?,
+                    selection.as_ref().unwrap_or(p),
                     &self.catalog,
                     Path::new(string(q, "path")?),
                     range,
+                    cancel.as_deref(),
                 )
             }
             "sound_pack_import" | "sound_pack_create" | "sound_pack_update"

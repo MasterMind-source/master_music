@@ -94,13 +94,15 @@ function layers(zones: Zone[]): Layer[] {
   return result;
 }
 
-function noteStatus(index: Indexed | undefined, note: Probe, binding: Binding | undefined) {
-  const measured = index?.measurements.get(probeKey(note));
-  if (measured) return measured.status;
+function mappedStatus(index: Indexed | undefined, note: Probe, binding: Binding | undefined) {
   if (!index?.layers || index.evidence === 'sf2_sample_zones' &&
       binding?.midi_channel !== 9 && note.channel === 9) return 'unknown';
   const layer = index.layers.find(({ velocity: [lo, hi] }) => lo <= note.velocity && note.velocity <= hi);
   return layer?.pitches.some(([lo, hi]) => lo <= note.pitch && note.pitch <= hi) ? 'mapped' : 'unmapped';
+}
+
+function noteStatus(index: Indexed | undefined, note: Probe, binding: Binding | undefined) {
+  return index?.measurements.get(probeKey(note))?.status ?? mappedStatus(index, note, binding);
 }
 
 export class SoundCapabilityIndex {
@@ -111,7 +113,7 @@ export class SoundCapabilityIndex {
     if (!this.engine.supportsSoundMapping()) return undefined;
     const key = JSON.stringify([binding.sound_id, binding.preset_id, binding.midi_channel]);
     const prior = this.cache.get(key);
-    // The renderer authoritatively resolves the current asset version even on a cache hit.
+    // known_version revalidates the source without decoding mapping data or rendering cached probes.
     try {
       const result: Mapping = await this.engine.call('sound_mapping', {
         sound_id: binding.sound_id, preset_id: binding.preset_id,
@@ -163,13 +165,27 @@ export class SoundCapabilityIndex {
   async inspect(binding: Binding | undefined, candidates: Candidate[] = [], probes: Probe[] = [], verify = false) {
     let index = binding ? await this.load(binding, []) : undefined;
     const notes = candidates.filter(playable);
-    const requested = [...probes, ...(verify && index?.layers ?
-      notes.filter(note => noteStatus(index, note, binding) === 'unmapped') : [])].map(note => ({
-      pitch: note.pitch, velocity: note.velocity, channel: note.channel,
-    }));
-    const unique = new Map(requested.map(probe => [probeKey(probe), probe]));
-    const toMeasure = [...unique].filter(([key]) => !index?.measurements.has(key)).map(([, probe]) => probe);
-    if (index && binding && toMeasure.length) index = await this.load(binding, toMeasure.slice(0, MAX_PROBES));
+    const selectProbes = (current: Indexed | undefined) => {
+      const requested = new Map<string, Probe>();
+      const verifyNotes = verify && current?.layers
+        ? notes.filter(note => mappedStatus(current, note, binding) === 'unmapped') : [];
+      for (const { pitch, velocity, channel } of [...probes, ...verifyNotes]) {
+        const probe = { pitch, velocity, channel };
+        requested.set(probeKey(probe), probe);
+        if (requested.size === MAX_PROBES) break;
+      }
+      return requested;
+    };
+    let requested = selectProbes(index);
+    // If the version changes between validation and probing, select against the new mapping.
+    for (let attempt = 0; attempt < 2 && index && binding; attempt++) {
+      const missing = [...requested].filter(([key]) => !index!.measurements.has(key)).map(([, probe]) => probe);
+      if (!missing.length) break;
+      const version = index.resource_version;
+      index = await this.load(binding, missing);
+      if (index?.resource_version === version) break;
+      requested = selectProbes(index);
+    }
     const counts = { unmapped: 0, measured_silent: 0, measured_audible: 0, mapped: 0, unknown: 0 };
     const examples = [];
     for (const note of notes) {
@@ -196,7 +212,7 @@ export class SoundCapabilityIndex {
       ...(index?.key_labels && index.key_labels.length > 64 ? { omitted_key_labels: index.key_labels.length - 64 } : {}),
       velocity_layers: visibleLayers,
       omitted_layers: index?.layers ? Math.max(0, index.layers.length - 12) : undefined,
-      measurements: [...unique.keys()].slice(0, MAX_PROBES).flatMap(key => index?.measurements.get(key) ?? []),
+      measurements: [...requested.keys()].flatMap(key => index?.measurements.get(key) ?? []),
       note_counts: counts,
       anomaly_count: counts.unmapped + counts.measured_silent,
       examples,

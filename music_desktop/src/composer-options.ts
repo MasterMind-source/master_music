@@ -37,6 +37,128 @@ export const blueprintPlaceholders: Record<keyof typeof blueprintFields, string>
 };
 export type BlueprintDraft = Partial<Record<keyof typeof blueprintFields, string>>;
 
+export const BLUEPRINT_KEY_ROOTS = [
+  "C",
+  "C♯/D♭",
+  "D",
+  "E♭",
+  "E",
+  "F",
+  "F♯/G♭",
+  "G",
+  "A♭",
+  "A",
+  "B♭",
+  "B",
+] as const;
+
+export const BLUEPRINT_KEY_MODES = [
+  "大调",
+  "小调",
+  "和声小调",
+  "多利亚",
+  "混合利底亚",
+  "利底亚",
+  "弗里吉亚",
+  "宫调式",
+  "商调式",
+  "角调式",
+  "徵调式",
+  "羽调式",
+] as const;
+
+export const BLUEPRINT_METERS = [
+  "4/4",
+  "3/4",
+  "6/8",
+  "2/4",
+  "5/4",
+  "7/8",
+  "12/8",
+  "变拍",
+] as const;
+
+const ROOT_ALIASES: Record<string, (typeof BLUEPRINT_KEY_ROOTS)[number]> = {
+  "C": "C",
+  "C#": "C♯/D♭",
+  "C♯": "C♯/D♭",
+  "Db": "C♯/D♭",
+  "D♭": "C♯/D♭",
+  "C#/Db": "C♯/D♭",
+  "C♯/D♭": "C♯/D♭",
+  "D": "D",
+  "D#": "E♭",
+  "D♯": "E♭",
+  "Eb": "E♭",
+  "E♭": "E♭",
+  "E": "E",
+  "F": "F",
+  "F#": "F♯/G♭",
+  "F♯": "F♯/G♭",
+  "Gb": "F♯/G♭",
+  "G♭": "F♯/G♭",
+  "F#/Gb": "F♯/G♭",
+  "F♯/G♭": "F♯/G♭",
+  "G": "G",
+  "G#": "A♭",
+  "G♯": "A♭",
+  "Ab": "A♭",
+  "A♭": "A♭",
+  "A": "A",
+  "A#": "B♭",
+  "A♯": "B♭",
+  "Bb": "B♭",
+  "B♭": "B♭",
+  "B": "B",
+};
+
+const MODE_SET = new Set<string>(BLUEPRINT_KEY_MODES);
+const METER_SET = new Set<string>(BLUEPRINT_METERS);
+const ROOT_KEYS_BY_LENGTH = Object.keys(ROOT_ALIASES).sort((a, b) => b.length - a.length);
+
+export function formatBlueprintKey(root: string, mode: string): string {
+  const cleanRoot = root.trim();
+  const cleanMode = mode.trim();
+  if (cleanRoot && cleanMode) return `${cleanRoot} ${cleanMode}`;
+  return cleanRoot || cleanMode;
+}
+
+export function parseBlueprintKey(value?: string): {
+  root: string;
+  mode: string;
+  custom: string;
+  isCustom: boolean;
+} {
+  const trimmed = (value ?? "").trim();
+  if (!trimmed) return { root: "", mode: "", custom: "", isCustom: false };
+  if (MODE_SET.has(trimmed)) {
+    return { root: "", mode: trimmed, custom: "", isCustom: false };
+  }
+  for (const key of ROOT_KEYS_BY_LENGTH) {
+    if (trimmed === key) {
+      return { root: ROOT_ALIASES[key], mode: "", custom: "", isCustom: false };
+    }
+    if (trimmed.startsWith(key)) {
+      const rest = trimmed.slice(key.length).trim();
+      if (rest && MODE_SET.has(rest)) {
+        return { root: ROOT_ALIASES[key], mode: rest, custom: "", isCustom: false };
+      }
+    }
+  }
+  return { root: "", mode: "", custom: value ?? "", isCustom: true };
+}
+
+export function parseBlueprintMeter(value?: string): {
+  preset: string;
+  custom: string;
+  isCustom: boolean;
+} {
+  const trimmed = (value ?? "").trim();
+  if (!trimmed) return { preset: "", custom: "", isCustom: false };
+  if (METER_SET.has(trimmed)) return { preset: trimmed, custom: "", isCustom: false };
+  return { preset: "", custom: value ?? "", isCustom: true };
+}
+
 export function compileBlueprintPrompt(draft: BlueprintDraft, freeText: string): string {
   const lines = (Object.keys(blueprintFields) as (keyof BlueprintDraft)[]).flatMap(field => {
     const value = draft[field]?.trim();
@@ -82,6 +204,31 @@ export function availableEfforts(protocol: string, model: string): Effort[] {
 }
 export function defaultEffortForModel(protocol: string, modelId: string, configuredDefault?: Effort): Effort {
   return configuredDefault ?? (availableEfforts(protocol, modelId).includes("high") ? "high" : "auto");
+}
+
+export type ModelRoleHint = {
+  badge: string;
+  detail: string;
+  recommended?: boolean;
+};
+
+export function modelRoleHint(modelId?: string): ModelRoleHint | null {
+  if (!modelId) return null;
+  const id = modelId.trim().toLowerCase();
+  if (/gpt-6\.3-astra|\bastra\b/.test(id)) {
+    return {
+      badge: "高阶作曲推荐",
+      detail: "完整编曲、复杂多轨织体与长乐句连贯性表现更佳",
+      recommended: true,
+    };
+  }
+  if (/gpt-6(?:\.\d+)?-sol|\bsol\b/.test(id)) {
+    return {
+      badge: "日常快修",
+      detail: "响应轻快，适合局部改轨、混音微调与日常快速迭代",
+    };
+  }
+  return null;
 }
 
 export function checkedCreationMode(value: unknown): CreationMode {

@@ -156,3 +156,27 @@ test('J2 real Ardour JACK audition supports play/edit-guard/pause/seek/loop/stop
     await svc.adapter.close();
   }
 });
+
+test('selected artifact exports validate arguments and refuse an engine without track selection', async (t) => {
+  const directory = path.resolve(import.meta.dirname, '../../.tmp');
+  await fs.mkdir(directory, { recursive: true });
+  const ws = await fs.mkdtemp(path.join(directory, 'export-old-engine-'));
+  t.after(() => fs.rm(ws, { recursive: true, force: true }));
+  const svc = new MusicService({ binary: REAL_ENGINE, workspace: ws, backend: 'dummy' });
+  svc.adapter.getSandbox().register('offline', path.join(ws, 'project'));
+  svc.adapter.getSessionId = () => 'offline';
+  const calls: string[] = [];
+  svc.adapter.call = async (op) => {
+    calls.push(op);
+    return { session_id: 'offline', timeline: { bpm: 120, numerator: 4, denominator: 4 },
+      tracks: [{ track_id: 'lead', kind: 'audio' }] };
+  };
+  for (const action of ['export_wav', 'export_midi', 'export_all_stems']) {
+    await assert.rejects(svc.invoke('music_audition_render', { action, session_id: 'offline', track_ids: ['lead'] }),
+      { code: 'export_track_selection_unavailable' });
+  }
+  await assert.rejects(svc.invoke('music_audition_render', {
+    action: 'export_wav', session_id: 'offline', track_id: 'lead', track_ids: ['lead'],
+  }), { code: 'invalid_track_ids' });
+  assert.ok(calls.every(op => op === 'session_summary'));
+});

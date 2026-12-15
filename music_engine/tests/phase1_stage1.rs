@@ -181,7 +181,7 @@ fn sampler_mapping_labels_and_audible_silent_probes() {
         "status":"measured_silent","channel":null})
     );
     query["known_version"] = result["resource_version"].clone();
-    let cached = client.ok(query);
+    let cached = client.ok(query.clone());
     assert_eq!(cached.get("key_labels"), None);
     assert_eq!(cached.get("ranges"), None);
     assert_eq!(cached["measurements"], result["measurements"]);
@@ -197,6 +197,16 @@ fn sampler_mapping_labels_and_audible_silent_probes() {
     let sfz = client.ok(json!({"op":"sound_mapping","sound_id":"sfz","preset_id":"sfz.default"}));
     assert_eq!(sfz["key_labels"], result["key_labels"]);
     assert_eq!(sfz["ranges"], result["ranges"]);
+
+    tone(&root.join("nested").join(&basename), 24_000, 500.);
+    client.ok(json!({"op":"sound_register","sound_id":"kit","path":".","format":"wavkit","overwrite":true}));
+    let replaced = client.ok(query);
+    assert_ne!(replaced["resource_version"], result["resource_version"]);
+    assert_eq!(replaced["ranges"], result["ranges"]);
+    let centroid = replaced["measurements"][0]["spectral_centroid_hz"]
+        .as_f64()
+        .unwrap();
+    assert!((centroid - 500.).abs() < 4.);
 }
 
 fn chunk(id: &[u8; 4], data: &[u8]) -> Vec<u8> {
@@ -334,6 +344,40 @@ fn sf2_labels_use_effective_zones_and_bound_sanitized_names() {
         oxisynth::sample_label(&format!("C:\\host\\..\t{}\n", "音".repeat(15))).unwrap(),
         "音".repeat(13)
     );
+}
+
+#[test]
+fn sf2_mapping_version_tracks_preset_channel_and_file_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("font.sf2"), label_font(true, 36)).unwrap();
+    let mut client = Client::new(root);
+    client.ok(json!({"op":"sound_register","sound_id":"sf2.fixture","path":"font.sf2"}));
+    let mut query = json!({"op":"sound_mapping","sound_id":"sf2.fixture","preset_id":"sf2.b0.p0"});
+    let initial = client.ok(query.clone());
+    query["known_version"] = initial["resource_version"].clone();
+    assert!(client.ok(query.clone()).get("ranges").is_none());
+    client.ok(
+        json!({"op":"sound_update","sound_id":"sf2.fixture","presets":[
+            {"preset_id":"sf2.b0.p0","name":"Fixture","bank":0,"program":0,"midi_channel":9}
+        ]}),
+    );
+    let channel_changed = client.ok(query.clone());
+    assert_ne!(
+        channel_changed["resource_version"],
+        initial["resource_version"]
+    );
+    assert_eq!(channel_changed["ranges"], initial["ranges"]);
+
+    fs::write(root.join("replacement.sf2"), label_font(true, 71)).unwrap();
+    fs::rename(root.join("replacement.sf2"), root.join("font.sf2")).unwrap();
+    query["known_version"] = channel_changed["resource_version"].clone();
+    let replaced = client.ok(query);
+    assert_ne!(
+        replaced["resource_version"],
+        channel_changed["resource_version"]
+    );
+    assert_ne!(replaced["ranges"], channel_changed["ranges"]);
 }
 
 #[test]

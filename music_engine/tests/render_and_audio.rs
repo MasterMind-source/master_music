@@ -154,3 +154,91 @@ fn preview_is_real_repeatable_and_absolute_paths_are_redacted() {
         assert_eq!(fs::read(&path).unwrap(), bytes);
     }
 }
+
+#[test]
+fn selected_exports_preserve_global_solo_and_ignore_track_mix_for_stems() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = Client::with_env(d.path(), &[("HME_EXPORT_CANCEL_DIR", ".tmp")]);
+    c.create();
+    let lead = c.track("midi");
+    let other = c.track("midi");
+    let audio = c.track("audio");
+    c.bind(&lead, "gm.piano");
+    c.ok(json!({"op":"midi_edit","track_id":lead,"notes":[note(60,0.,1.)]}));
+    c.ok(json!({"op":"midi_edit","track_id":other,"notes":[note(64,0.,1.)]}));
+    c.ok(json!({"op":"mix_set","track_id":audio,"solo":true}));
+    let original = c.ok(json!({"op":"inspect"}));
+    let wav = |c: &mut Client, start, end| {
+        c.ok(json!({
+        "op":"export_wav","path":"out.wav","track_ids":[lead],"start_samples":start,"end_samples":end
+    }))
+    };
+    let silent = || {
+        hound::WavReader::open(d.path().join("out.wav"))
+            .unwrap()
+            .samples::<f32>()
+            .all(|v| v.unwrap() == 0.)
+    };
+    assert_eq!(wav(&mut c, 0, 4800)["effective_track_count"], 0);
+    assert!(silent());
+    c.ok(json!({"op":"export_stem","path":"out.wav","track_id":lead,"end_samples":4800}));
+    assert!(!silent());
+    assert_eq!(c.ok(json!({"op":"inspect"})), original);
+
+    c.ok(json!({"op":"mix_set","track_id":audio,"solo":false}));
+    c.ok(json!({"op":"mix_set","track_id":lead,"mute":true}));
+    c.ok(json!({"op":"mix_set","track_id":other,"mute":true}));
+    c.ok(json!({"op":"mix_set","track_id":audio,"mute":true}));
+    assert_eq!(wav(&mut c, 0, 4800)["effective_track_count"], 0);
+    assert!(silent());
+    c.ok(json!({"op":"mix_set","track_id":lead,"mute":false}));
+    assert_eq!(wav(&mut c, 240000, 244800)["effective_track_count"], 1);
+    assert!(silent());
+    c.ok(json!({"op":"mix_set","track_id":"master","mute":true}));
+    assert_eq!(wav(&mut c, 0, 4800)["effective_track_count"], 0);
+    assert!(silent());
+    c.ok(json!({"op":"mix_set","track_id":other,"mute":false}));
+    assert_eq!(
+        c.ok(json!({"op":"export_wav","path":"out.wav","track_ids":[other],"end_samples":4800}))
+            ["effective_track_count"],
+        0
+    );
+    assert!(silent());
+
+    let midi =
+        |c: &mut Client, ids| c.call(json!({"op":"export_midi","path":"out.mid","track_ids":ids}));
+    assert_eq!(
+        midi(&mut c, json!([&audio]))["error_code"],
+        "export_no_midi_tracks"
+    );
+    assert_eq!(
+        midi(&mut c, json!([&other]))["error_code"],
+        "instrument_missing"
+    );
+    assert_eq!(midi(&mut c, json!([&lead, &audio]))["result"]["tracks"], 2);
+    for ids in [
+        json!([]),
+        json!([&lead, &lead]),
+        json!([""]),
+        json!([null]),
+        json!(null),
+    ] {
+        assert_eq!(midi(&mut c, ids)["error_code"], "invalid_track_ids");
+    }
+    assert_eq!(
+        midi(&mut c, json!(["unknown"]))["error_code"],
+        "track_missing"
+    );
+
+    let job = "0e64242a-7b6e-47cf-8c23-c2712dd2bf42";
+    fs::create_dir(d.path().join(".tmp")).unwrap();
+    fs::write(d.path().join(".tmp").join(job), "").unwrap();
+    assert_eq!(
+        c.call(
+            json!({"op":"export_wav","path":"official.wav","export_job_id":job,
+        "track_ids":[lead],"end_samples":4800})
+        )["error_code"],
+        "render_cancelled"
+    );
+    assert!(!d.path().join("official.wav").exists());
+}

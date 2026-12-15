@@ -273,10 +273,21 @@ pub struct Wav<'a> {
     metrics: Metrics,
 }
 
+fn wav_io_error(error: std::io::Error, fallback: &str) -> String {
+    use std::io::ErrorKind;
+    match error.kind() {
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => "export_disk_full",
+        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => "export_permission_denied",
+        _ => fallback,
+    }
+    .into()
+}
+
 impl<'a> Wav<'a> {
     pub fn new(target: &'a state::Target, rate: u32, frames: usize) -> Res<Self> {
         let bytes = wav_bytes(frames)?;
-        let (stage, file) = target.stage()?;
+        let (stage, file) =
+            target.stage_with_open_error(|error| wav_io_error(error, "atomic_open_failed"))?;
         let mut writer = BufWriter::new(file);
         let byte_rate = rate.checked_mul(8).ok_or("export_failed")?;
         let fields: &[&[u8]] = &[
@@ -294,7 +305,9 @@ impl<'a> Wav<'a> {
             &bytes.to_le_bytes(),
         ];
         for field in fields {
-            writer.write_all(field).map_err(|_| "export_failed")?;
+            writer
+                .write_all(field)
+                .map_err(|error| wav_io_error(error, "export_failed"))?;
         }
         Ok(Self {
             stage,
@@ -315,7 +328,7 @@ impl<'a> Wav<'a> {
             for sample in frame {
                 self.writer
                     .write_all(&sample.to_le_bytes())
-                    .map_err(|_| "export_failed")?;
+                    .map_err(|error| wav_io_error(error, "export_failed"))?;
             }
         }
         Ok(())
@@ -325,11 +338,13 @@ impl<'a> Wav<'a> {
         if self.remaining != 0 {
             return err("export_failed");
         }
-        self.writer.flush().map_err(|_| "export_failed")?;
+        self.writer
+            .flush()
+            .map_err(|error| wav_io_error(error, "export_failed"))?;
         self.writer
             .get_ref()
             .sync_all()
-            .map_err(|_| "export_failed")?;
+            .map_err(|error| wav_io_error(error, "export_failed"))?;
         Ok((self.stage, self.metrics))
     }
 }

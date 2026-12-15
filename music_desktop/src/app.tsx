@@ -1,6 +1,20 @@
 import { Icon } from "./ui-icon";
 import { ConversationSearch } from "./conversation-search";
-import { blueprintFields, blueprintPlaceholders, compileBlueprintPrompt, type BlueprintDraft, type CreationMode, type ModelPick, type TurnPreferences } from "./composer-options";
+import {
+  BLUEPRINT_KEY_MODES,
+  BLUEPRINT_KEY_ROOTS,
+  BLUEPRINT_METERS,
+  blueprintFields,
+  blueprintPlaceholders,
+  compileBlueprintPrompt,
+  formatBlueprintKey,
+  parseBlueprintKey,
+  parseBlueprintMeter,
+  type BlueprintDraft,
+  type CreationMode,
+  type ModelPick,
+  type TurnPreferences,
+} from "./composer-options";
 import type { SettingsTab } from "./resource-settings";
 import { SkillPopover } from "./skill-popover";
 import { ambiguousTracks, gainTarget, isSelectedGainTarget } from "./chat-verification";
@@ -120,7 +134,8 @@ function reconcileTurn(task: Task, state: SyncState): Task {
     const outcome = turnId === state.lastCommittedTurnId ? state.lastTurnOutcome : undefined;
     if (outcome && turnId !== state.pendingSaveTurnId) {
       const { interrupted, failures, paused, replies } = next;
-      if ((!outcome.activity || next.activity?.[index]) &&
+      const missingProjectResult = !!outcome.activity?.projectResult && !next.activity?.[index]?.projectResult;
+      if ((!outcome.activity || (next.activity?.[index] && !missingProjectResult)) &&
           !interrupted?.[index] && replies?.[index] === outcome.text &&
           !!paused?.[index] === (outcome.status === "aborted") &&
           JSON.stringify(failures?.[index]) === JSON.stringify(outcome.failure)) continue;
@@ -157,6 +172,68 @@ function reconcileTurn(task: Task, state: SyncState): Task {
   return next;
 }
 
+const failurePhaseLabels: Record<NonNullable<ChatFailure["phase"]>, string> = {
+  request_sent: "请求发送阶段",
+  headers: "等待响应头",
+  first_event: "等待模型首段输出",
+  streaming: "流式接收阶段",
+  settled: "回合结算阶段",
+};
+
+function failureWriteLabel(failure: ChatFailure): string | undefined {
+  if (failure.code === "history_save_pending") return "聊天记录待补存";
+  if (failure.writeState === "confirmed") {
+    return failure.confirmedRevision !== undefined
+      ? `工程已写入 r${failure.confirmedRevision}`
+      : "工程已写入";
+  }
+  if (failure.writeState === "uncertain") {
+    return failure.confirmedRevision !== undefined
+      ? `已确认至 r${failure.confirmedRevision}，后续写入待核对`
+      : "写入结果待核对";
+  }
+  if (failure.writeState === "none") return "未修改工程";
+  return undefined;
+}
+
+function failureHeading(failure: ChatFailure): string {
+  if (failure.code === "history_save_pending") return "聊天记录待保存";
+  if (failure.code === "model_ttfb_timeout") return "模型首段响应超时";
+  return "本轮未完成";
+}
+
+function failureFallbackSuggestion(failure: ChatFailure): string | undefined {
+  if (failure.suggestion) return failure.suggestion;
+  if (failure.code === "model_ttfb_timeout") {
+    return "高推理深度或长上下文可能导致首段等待较久，可重试、调低推理强度或检查网络/代理连接。";
+  }
+  return undefined;
+}
+
+function playCompletionChime() {
+  try {
+    const AudioCtx = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    const notes = [523.25, 783.99];
+    notes.forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "triangle";
+      osc.frequency.setValueAtTime(freq, now + idx * 0.085);
+      gain.gain.setValueAtTime(0.0001, now + idx * 0.085);
+      gain.gain.exponentialRampToValueAtTime(0.065, now + idx * 0.085 + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.085 + 0.22);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + idx * 0.085);
+      osc.stop(now + idx * 0.085 + 0.24);
+    });
+    setTimeout(() => { void ctx.close().catch(() => {}); }, 500);
+  } catch {}
+}
+
 function App() {
   const [workspace, setWorkspace] = useState(loadWorkspace);
   const { tasks, projects, active } = workspace;
@@ -172,6 +249,19 @@ function App() {
     localStorage.setItem("music-ptc",String(enabled));
     setPtcState(enabled);
   }
+  const [notifySound, setNotifySoundState] = useState(() => localStorage.getItem("music-notify-sound") !== "false");
+  const [notifyDesktop, setNotifyDesktopState] = useState(() => localStorage.getItem("music-notify-desktop") !== "false");
+  const notifyPrefsRef = useRef({ sound: notifySound, desktop: notifyDesktop });
+  notifyPrefsRef.current = { sound: notifySound, desktop: notifyDesktop };
+  const notifiedTurns = useRef(new Set<string>());
+  function setNotifySound(enabled: boolean) {
+    try { localStorage.setItem("music-notify-sound", String(enabled)); } catch {}
+    setNotifySoundState(enabled);
+  }
+  function setNotifyDesktop(enabled: boolean) {
+    try { localStorage.setItem("music-notify-desktop", String(enabled)); } catch {}
+    setNotifyDesktopState(enabled);
+  }
   const [skills, setSkills] = useState<SkillSummary[]>([]);
   const legacySkillsChecked = useRef(false);
 
@@ -179,6 +269,22 @@ function App() {
   const [copyFeedback, setCopyFeedback] = useState("");
   const copyTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   useEffect(() => () => clearTimeout(copyTimer.current), []);
+  async function copyTextToClipboard(text: string, feedbackKey: string) {
+    try {
+      if (typeof window.desktop?.copyText === "function") {
+        await window.desktop.copyText(text);
+      } else {
+        await navigator.clipboard.writeText(text);
+      }
+      clearTimeout(copyTimer.current);
+      setCopyFeedback(feedbackKey);
+      copyTimer.current = setTimeout(() => setCopyFeedback(""), 1500);
+    } catch (e) {
+      guide("复制失败：" + String(e));
+    }
+  }
+  const [customBlueprintKey, setCustomBlueprintKey] = useState(false);
+  const [customBlueprintMeter, setCustomBlueprintMeter] = useState(false);
   function setTasks(update: (tasks: Task[]) => Task[]) {
     setWorkspace((w) => ({ ...w, tasks: update(w.tasks) }));
   }
@@ -238,6 +344,8 @@ function App() {
   }
   function closeStudio() {
     const focusWasInStudio = document.activeElement?.closest("#studio-pane");
+    setTracks(false);
+    setRebind(undefined);
     setStudioFocused(false);
     setArranging(false);
     if (focusWasInStudio) requestAnimationFrame(() => {
@@ -819,12 +927,17 @@ function App() {
         const beforeState = window.desktop.syncState(id).catch(() => undefined);
         const reply = await window.desktop.chat(id, message, style, running.turnId, item.selection, running.readOnly, item.preferences);
         if (typeof reply !== "string") {
+          const settledAfter = await window.desktop.syncState(id).catch(() => undefined);
+          const settledActivity =
+            settledAfter?.lastCommittedTurnId === running.turnId
+              ? settledAfter.lastTurnOutcome?.activity
+              : undefined;
           if ("failure" in reply) {
             holdQueue(id);
-            save(reply.text ?? running.text, 0, false, reply.failure);
+            save(reply.text ?? running.text, 0, false, reply.failure, settledActivity);
             return;
           }
-          save(running.text, 0, true);
+          save(running.text, 0, true, undefined, settledActivity);
           if (reply.historyError && activeId.current === id)
             guide(reply.historyError);
           return;
@@ -838,11 +951,31 @@ function App() {
                 (x) => !after.pendingManualEdits.some((y) => y.seq === x.seq),
               ).length
             : 0;
-        const settledActivity =
+        const settledOutcome =
           after?.lastCommittedTurnId === running.turnId
-            ? after.lastTurnOutcome?.activity
+            ? after.lastTurnOutcome
             : undefined;
+        const settledActivity = settledOutcome?.activity;
         save(reply, synced, false, undefined, settledActivity);
+        const turnKey = `${id}:${running.turnId}`;
+        const elapsedMs = settledActivity?.durationMs ?? Date.now() - startedAt;
+        const isLongTask = elapsedMs >= 3000 || running.tools.length > 0 || !!settledActivity?.tools.length;
+        const persistedCleanly = after?.pendingSaveTurnId !== running.turnId && !settledOutcome?.failure && settledOutcome?.status !== "aborted";
+        if (isLongTask && persistedCleanly && !notifiedTurns.current.has(turnKey)) {
+          notifiedTurns.current.add(turnKey);
+          if (notifyPrefsRef.current.sound) playCompletionChime();
+          if (notifyPrefsRef.current.desktop && (document.hidden || !document.hasFocus())) {
+            const pr = settledActivity?.projectResult;
+            const summaryBody = pr
+              ? `${pr.title || thread.title} · r${pr.revision} · ${pr.trackCount} 轨 · ${pr.barCount} 小节`
+              : `${thread.title} 已完成回复`;
+            void window.desktop.notifyTaskDone?.({
+              taskId: id,
+              title: "Master Music 创作完成",
+              body: summaryBody,
+            }).catch(() => {});
+          }
+        }
       }
     } catch (e) {
       holdQueue(id);
@@ -866,6 +999,7 @@ function App() {
         corrections: settled?.corrections ?? running.corrections,
         ...(resolvedSkills?.length ? { skills: resolvedSkills } : {}),
         ...(settled?.delivery ? { delivery: settled.delivery } : {}),
+        ...(settled?.projectResult ? { projectResult: settled.projectResult } : {}),
         thinking,
         progress: running.progress,
         tools,
@@ -893,6 +1027,8 @@ function App() {
   useLayoutEffect(() => {
     setHistoryPreview(undefined);
     setPopup(false);
+    setCustomBlueprintKey(false);
+    setCustomBlueprintMeter(false);
   }, [task.id]);
   function previewHistory(next: typeof recalled, text: string, caret: number) {
     setHistoryPreview(next);
@@ -1022,11 +1158,6 @@ function App() {
     return () => window.removeEventListener("keydown", keyboard);
   }, [task.id, arranging, workspaceView]);
   const contextStart = task.resets?.at(-1) ?? 0;
-  const latestReply = task.messages.reduce(
-    (latest, _, i) =>
-      task.paused?.[i] || task.replies?.[i] !== undefined ? i : latest,
-    -1,
-  );
   function resetContext() {
     void window.desktop
       .resetChat(task.id)
@@ -1298,7 +1429,7 @@ function App() {
   const modelControls = <ModelSettings key={task.id} settingsRef={modelSettings} id={task.id} archived={!!task.archived}
     pick={task.modelPick} choose={modelPick=>patch({modelPick})} effective={p=>{effectiveModel.current=p}}
     onChanged={ready=>{setModel(ready);if(ready)guide("")}}
-    prefs={{ptc,setPtc,skills,onSkillsChange:setSkills,style:replyStyle,setStyle:setReplyStyle}}/>;
+    prefs={{ptc,setPtc,notifySound,setNotifySound,notifyDesktop,setNotifyDesktop,skills,onSkillsChange:setSkills,style:replyStyle,setStyle:setReplyStyle}}/>;
   const canStop = !!(detachedTurn || (pending && turns.current.get(task.id)?.cancellable));
   const willQueue = !!(pending || detachedTurn || task.queue?.length);
   return (
@@ -1374,9 +1505,13 @@ function App() {
           </dt>
           <dd>复制片段 / 音符</dd>
           <dt>
-            <kbd>Ctrl/⌘+Z</kbd> / <kbd>+Shift</kbd>
+            <kbd>Ctrl/⌘+Z</kbd>
           </dt>
-          <dd>撤销 / 重做</dd>
+          <dd>撤回上一步</dd>
+          <dt>
+            <kbd>Ctrl/⌘+Shift+Z</kbd> / <kbd>Ctrl/⌘+Y</kbd>
+          </dt>
+          <dd>前进到下一步</dd>
           <dt>
             <kbd>Delete</kbd>
           </dt>
@@ -1684,12 +1819,10 @@ function App() {
                   <div className="reply-actions">
                     <button
                       onClick={() =>
-                        void navigator.clipboard
-                          .writeText(m)
-                          .catch((error) => guide(String(error)))
+                        void copyTextToClipboard(m, `${task.id}:${i}:user`)
                       }
                     >
-                      复制
+                      {copyFeedback === `${task.id}:${i}:user` ? "已复制" : "复制"}
                     </button>
                     <button
                       disabled={task.archived || locked}
@@ -1717,27 +1850,71 @@ function App() {
                         <small className="paused-tag">已暂停</small>
                       )}
                       {task.interrupted?.[i] && <small className="paused-tag">对话已中断</small>}
-                      {task.failures?.[i] && (
-                        <fieldset className="chat-failure">
-                          <legend>{task.failures[i].code === "history_save_pending" ? "聊天记录待保存" : "本轮未完成"}</legend>
-                          <p>{task.failures[i].message}</p>
-                          <small>{task.failures[i].code}</small>
-                          <div className="reply-actions">
-                            <button disabled={locked || task.archived || !!pending} onClick={() => {
-                              if (task.failures?.[i]?.code === "history_save_pending") void retrySave(i);
-                              else if (task.failures?.[i]?.resume) continueTurn(i);
-                              else send(m, true, originalSelection(i), task.readOnlyTurns?.[i], task.creationModes?.[i] ?? "direct");
-                            }}>
-                              {task.failures[i].code === "history_save_pending" ? "补存记录" : task.failures[i].resume ? "继续对话" : "重试"}
-                            </button>
-                            <button onClick={() => modelSettings.current?.open()}>模型设置</button>
-                          </div>
-                        </fieldset>
-                      )}
+                      {task.failures?.[i] && (() => {
+                        const failure = task.failures[i];
+                        const writeLabel = failureWriteLabel(failure);
+                        const suggestion = failureFallbackSuggestion(failure);
+                        const phaseLabel = failure.phase ? failurePhaseLabels[failure.phase] : undefined;
+                        return (
+                          <fieldset className="chat-failure">
+                            <legend>{failureHeading(failure)}</legend>
+                            <p>{failure.message}</p>
+                            {suggestion && <p className="chat-failure-suggestion">{suggestion}</p>}
+                            <div className="chat-failure-meta">
+                              {writeLabel && (
+                                <span
+                                  className="chat-failure-badge"
+                                  data-write-state={failure.writeState ?? (failure.code === "history_save_pending" ? "confirmed" : undefined)}
+                                >
+                                  {writeLabel}
+                                </span>
+                              )}
+                              {phaseLabel && <small>{phaseLabel}</small>}
+                              {failure.attempts !== undefined && <small>已尝试 {failure.attempts} 次</small>}
+                              {failure.elapsedMs !== undefined && <small>{(failure.elapsedMs / 1000).toFixed(1)} 秒</small>}
+                              <small className="chat-failure-code">{failure.code}</small>
+                            </div>
+                            <div className="reply-actions">
+                              <button disabled={locked || task.archived || !!pending} onClick={() => {
+                                if (failure.code === "history_save_pending") void retrySave(i);
+                                else if (failure.resume) continueTurn(i);
+                                else send(m, true, originalSelection(i), task.readOnlyTurns?.[i], task.creationModes?.[i] ?? "direct");
+                              }}>
+                                {failure.code === "history_save_pending" ? "补存记录" : failure.resume ? "继续对话" : "重试"}
+                              </button>
+                              <button onClick={() => modelSettings.current?.open()}>模型设置</button>
+                            </div>
+                          </fieldset>
+                        );
+                      })()}
                       <div aria-live="polite">
                         {!live && !!task.replies?.[i] && <Markdown text={task.replies[i]} />}
                       </div>
-                      {!task.failures?.[i] && (task.paused?.[i] || task.interrupted?.[i] || i === latestReply) && (
+                      {!live && turnActivity?.projectResult && (() => {
+                        const pr = turnActivity.projectResult;
+                        return (
+                          <button
+                            type="button"
+                            className="project-result-card"
+                            onClick={openStudio}
+                            aria-label={`展开编曲台查看 ${pr.title || task.title || "当前工程"}`}
+                          >
+                            <span className="project-result-icon" aria-hidden="true">
+                              <Icon name="arrange" size={16} />
+                            </span>
+                            <span className="project-result-body">
+                              <strong>{pr.title || task.title || "当前工程"}</strong>
+                              <small>
+                                r{pr.revision} · {pr.trackCount} 轨 · {pr.barCount} 小节 · {pr.bpm} BPM · {pr.numerator}/{pr.denominator}
+                              </small>
+                            </span>
+                            <span className="project-result-action">
+                              {arranging && workspaceView !== "chat" ? "查看编曲台" : "展开编曲台"}
+                            </span>
+                          </button>
+                        );
+                      })()}
+                      {!task.failures?.[i] && (task.paused?.[i] || task.interrupted?.[i]) && (
                         <button
                           className="continue-chat"
                           disabled={locked || task.archived || !!pending}
@@ -1747,25 +1924,21 @@ function App() {
                         </button>
                       )}
                       {settledReply && <div className="reply-actions">
-                        <button title={copyFeedback === task.id + ":" + i ? "已复制" : "复制回复"} aria-label="复制回复"
-                          onClick={async () => {
-                            try {
-                              await navigator.clipboard.writeText(
-                                task.replies?.[i] ?? "",
-                              );
-                              clearTimeout(copyTimer.current);
-                              setCopyFeedback(task.id + ":" + i);
-                              copyTimer.current = setTimeout(
-                                () => setCopyFeedback(""),
-                                1500,
-                              );
-                            } catch (e) {
-                              guide(String(e));
-                            }
-                          }}
+                        <button
+                          title={copyFeedback === `${task.id}:${i}:assistant` ? "已复制" : "复制回复"}
+                          aria-label="复制回复"
+                          onClick={() =>
+                            void copyTextToClipboard(
+                              task.replies?.[i] ?? "",
+                              `${task.id}:${i}:assistant`,
+                            )
+                          }
                         >
-                          <Icon name={copyFeedback === task.id + ":" + i ? "check" : "copy"} size={15}/>
+                          <Icon name={copyFeedback === `${task.id}:${i}:assistant` ? "check" : "copy"} size={15}/>
                         </button>
+                        {copyFeedback === `${task.id}:${i}:assistant` && (
+                          <span className="reply-copy-feedback" role="status">已复制</span>
+                        )}
                         {!task.failures?.[i] && !task.interrupted?.[i] && !task.paused?.[i] && (
                           <>
                             {!m.startsWith("/") && <button title="重新生成说明" aria-label="重新生成说明" disabled={locked || task.archived} onClick={() => send(
@@ -1796,17 +1969,6 @@ function App() {
           >
             <Icon name="down" size={16} /> 返回最新
           </button>
-        )}
-        {!task.archived && !task.messages.length && (
-          <div className="composer-project">
-            <label className="project-context">
-              <Icon name="folder" size={14}/>
-              <select aria-label="新对话所在项目" value={task.projectId} onChange={e => void newChat(e.target.value)}>
-                {projects.map(p => <option key={p.id} value={p.id}>{p.title}</option>)}
-              </select>
-              <Icon name="down" size={12}/>
-            </label>
-          </div>
         )}
         {!task.archived && (
           <form
@@ -1949,23 +2111,150 @@ function App() {
                       <Icon name={task.blueprintOpen ? "up" : "down"} size={12} />
                     </button>
                     {filledCount > 0 && (
-                      <button type="button" className="blueprint-clear" onClick={() => patch({ blueprint: {} })}>清空</button>
+                      <button
+                        type="button"
+                        className="blueprint-clear"
+                        onClick={() => {
+                          setCustomBlueprintKey(false);
+                          setCustomBlueprintMeter(false);
+                          patch({ blueprint: {} });
+                        }}
+                      >
+                        清空
+                      </button>
                     )}
                   </div>
                   {task.blueprintOpen && <fieldset className="blueprint-fields">
                     <legend className="sr-only">创作蓝图（全部可选）</legend>
-                    {(Object.keys(blueprintFields) as (keyof BlueprintDraft)[]).map(field => (
-                      <label key={field} className={field === "structure" || field === "constraints" ? "blueprint-wide" : undefined}>
-                        <span>{blueprintFields[field]}</span>
-                        <input value={task.blueprint?.[field] ?? ""}
-                          placeholder={blueprintPlaceholders[field]}
-                          list={field === "meter" || field === "key" ? `blueprint-${field}` : undefined}
-                          onChange={e => patch({ blueprint: { ...task.blueprint, [field]: e.target.value } })}
-                          onKeyDown={e => { if (e.key === "Enter" && !e.nativeEvent.isComposing) e.preventDefault(); }} />
-                      </label>
-                    ))}
-                    <datalist id="blueprint-meter">{["4/4", "3/4", "6/8", "5/4", "7/8", "变拍"].map(value => <option key={value} value={value} />)}</datalist>
-                    <datalist id="blueprint-key">{["C 大调", "F 大调", "A 小调", "D 多利亚", "G 混合利底亚", "D 羽调式"].map(value => <option key={value} value={value} />)}</datalist>
+                    {(Object.keys(blueprintFields) as (keyof BlueprintDraft)[]).map(field => {
+                      if (field === "key") {
+                        const parsed = parseBlueprintKey(task.blueprint?.key);
+                        const showCustom = parsed.isCustom || customBlueprintKey;
+                        return (
+                          <div key={field} className="blueprint-field-group">
+                            <span>{blueprintFields.key}</span>
+                            <div className="blueprint-split">
+                              <select
+                                aria-label="主音"
+                                value={showCustom ? "" : parsed.root}
+                                onChange={(e) => {
+                                  setCustomBlueprintKey(false);
+                                  const nextRoot = e.target.value;
+                                  const nextMode = showCustom ? "" : parsed.mode;
+                                  patch({
+                                    blueprint: {
+                                      ...task.blueprint,
+                                      key: formatBlueprintKey(nextRoot, nextMode),
+                                    },
+                                  });
+                                }}
+                              >
+                                <option value="">自动主音</option>
+                                {BLUEPRINT_KEY_ROOTS.map((root) => (
+                                  <option key={root} value={root}>{root}</option>
+                                ))}
+                              </select>
+                              <select
+                                aria-label="调式"
+                                value={showCustom ? "__custom__" : parsed.mode}
+                                onChange={(e) => {
+                                  const value = e.target.value;
+                                  if (value === "__custom__") {
+                                    setCustomBlueprintKey(true);
+                                    return;
+                                  }
+                                  setCustomBlueprintKey(false);
+                                  const nextRoot = showCustom ? "" : parsed.root;
+                                  patch({
+                                    blueprint: {
+                                      ...task.blueprint,
+                                      key: formatBlueprintKey(nextRoot, value),
+                                    },
+                                  });
+                                }}
+                              >
+                                <option value="">自动调式</option>
+                                {BLUEPRINT_KEY_MODES.map((mode) => (
+                                  <option key={mode} value={mode}>{mode}</option>
+                                ))}
+                                <option value="__custom__">自定义…</option>
+                              </select>
+                            </div>
+                            {showCustom && (
+                              <input
+                                className="blueprint-custom-input"
+                                aria-label="自定义调式与主音"
+                                value={task.blueprint?.key ?? ""}
+                                placeholder={blueprintPlaceholders.key}
+                                onChange={(e) =>
+                                  patch({
+                                    blueprint: { ...task.blueprint, key: e.target.value },
+                                  })
+                                }
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter" && !e.nativeEvent.isComposing) e.preventDefault();
+                                }}
+                              />
+                            )}
+                          </div>
+                        );
+                      }
+                      if (field === "meter") {
+                        const parsed = parseBlueprintMeter(task.blueprint?.meter);
+                        const showCustom = parsed.isCustom || customBlueprintMeter;
+                        return (
+                          <div key={field} className="blueprint-field-group">
+                            <span>{blueprintFields.meter}</span>
+                            <select
+                              aria-label="拍号"
+                              value={showCustom ? "__custom__" : parsed.preset}
+                              onChange={(e) => {
+                                const value = e.target.value;
+                                if (value === "__custom__") {
+                                  setCustomBlueprintMeter(true);
+                                  return;
+                                }
+                                setCustomBlueprintMeter(false);
+                                patch({
+                                  blueprint: { ...task.blueprint, meter: value },
+                                });
+                              }}
+                            >
+                              <option value="">自动拍号</option>
+                              {BLUEPRINT_METERS.map((meter) => (
+                                <option key={meter} value={meter}>{meter}</option>
+                              ))}
+                              <option value="__custom__">自定义…</option>
+                            </select>
+                            {showCustom && (
+                              <input
+                                className="blueprint-custom-input"
+                                aria-label="自定义拍号"
+                                value={task.blueprint?.meter ?? ""}
+                                placeholder={blueprintPlaceholders.meter}
+                                onChange={(e) =>
+                                  patch({
+                                    blueprint: { ...task.blueprint, meter: e.target.value },
+                                  })
+                                }
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter" && !e.nativeEvent.isComposing) e.preventDefault();
+                                }}
+                              />
+                            )}
+                          </div>
+                        );
+                      }
+                      return (
+                        <label key={field} className={field === "structure" || field === "constraints" ? "blueprint-wide" : undefined}>
+                          <span>{blueprintFields[field]}</span>
+                          <input value={task.blueprint?.[field] ?? ""}
+                            placeholder={blueprintPlaceholders[field]}
+                            onChange={e => patch({ blueprint: { ...task.blueprint, [field]: e.target.value } })}
+                            onKeyDown={e => { if (e.key === "Enter" && !e.nativeEvent.isComposing) e.preventDefault(); }} />
+                        </label>
+                      );
+                    })}
                   </fieldset>}
                 </section>
               );
@@ -2254,16 +2543,17 @@ function App() {
               onSkillsChanged={setSkills}
               onOpenSkillSettings={() => modelSettings.current?.open("skills")}
             />
+            {tracks && (
+              <SoundBrowser
+                key={task.id + ":" + (rebind?.track_id ?? "create")}
+                id={task.id}
+                track={rebind}
+                hidden={workspaceView === "chat"}
+                close={() => setTracks(false)}
+              />
+            )}
           </section>
         </>
-      )}
-      {tracks && (
-        <SoundBrowser
-          key={task.id + ":" + (rebind?.track_id ?? "create")}
-          id={task.id}
-          track={rebind}
-          close={() => setTracks(false)}
-        />
       )}
     </main>
   );

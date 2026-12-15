@@ -9,6 +9,7 @@ import {
   availableEfforts,
   effortLabels,
   defaultEffortForModel,
+  modelRoleHint,
   type ModelPick,
   type Effort,
 } from "./composer-options";
@@ -301,20 +302,26 @@ export function ModelPopover({
                 .map(({ provider: p, models }) => (
                   <section key={p.id}>
                     <small>{p.name}</small>
-                    {models.map((m) => (
-                      <button
-                        key={m}
-                        className="model-choice"
-                        type="button"
-                        aria-pressed={p.id === provider?.id && m === modelId}
-                        onClick={() => select(p, m)}
-                      >
-                        <span title={m}>{p.modelOptions?.find(option => option.id === m)?.label ?? m}</span>
-                        {p.id === provider?.id && m === modelId && (
-                          <Icon name="check" size={14} />
-                        )}
-                      </button>
-                    ))}
+                    {models.map((m) => {
+                      const hint = modelRoleHint(m);
+                      return (
+                        <button
+                          key={m}
+                          className="model-choice"
+                          type="button"
+                          aria-pressed={p.id === provider?.id && m === modelId}
+                          data-role-badge={hint?.badge}
+                          data-role-recommended={hint?.recommended ? "true" : undefined}
+                          title={hint ? `${m} · ${hint.badge}：${hint.detail}` : m}
+                          onClick={() => select(p, m)}
+                        >
+                          <span>{p.modelOptions?.find(option => option.id === m)?.label ?? m}</span>
+                          {p.id === provider?.id && m === modelId && (
+                            <Icon name="check" size={14} />
+                          )}
+                        </button>
+                      );
+                    })}
                     <button
                       type="button"
                       className="model-fetch"
@@ -328,6 +335,9 @@ export function ModelPopover({
                 ))}
               {notice && <small role="status">{notice}</small>}
             </div>
+            <small className="model-tier-tip">
+              深度完整编曲推荐 <code>gpt-6.3-astra</code>；日常局部修改可选 <code>sol</code>
+            </small>
             <button
               type="button"
               className="model-manage"

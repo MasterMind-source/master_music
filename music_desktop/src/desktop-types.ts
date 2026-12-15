@@ -55,7 +55,13 @@ export type ReferenceHarmonySource = Omit<ReferenceHarmonyChoice, "start_bar"> &
   usable_bar_ranges: Array<{ start_bar: number; end_bar: number }>;
 };
 export type ReferenceRange = { start: number; end: number };
-export type ExportFormat = "wav" | "stems" | "midi" | "daw";
+export type ExportFormat = "wav" | "mp3" | "stems" | "midi" | "daw";
+export type ExportResult = {
+  count: number;
+  folder: string;
+  mix?: { effectiveTrackCount: number; nonSilent: boolean };
+};
+export type TaskDoneNotification = { taskId: string; title: string; body: string };
 export type ReferenceCalibrationInput = { bpm?: number; meter?: "3/4" | "4/4" | "6/8"; downbeat_seconds?: number | null };
 export type ReferenceReading = {
   name: string;
@@ -255,6 +261,7 @@ export interface Desktop {
     id: string,
   ) => Promise<{ id: string; label: string; category: string; source?:string; soundId?:string }[]>;
   command: (id: string, text: string, readOnly?: boolean) => Promise<string>;
+  copyText(text: string): Promise<void>;
   chat: (id: string, text: string, style?: ReplyStyleId, turnId?: string, selection?: EditorSelection, readOnly?: boolean, preferences?: TurnPreferences) => Promise<ChatReply | { failure: ChatFailure; text?: string }>;
   compactChat(id: string,pick?:TurnPreferences["model"]): Promise<string>;
   retryChatSave(id: string, turnId: string): Promise<import("./sync-types").TurnOutcome>;
@@ -315,10 +322,12 @@ export interface Desktop {
   ) => Promise<unknown>;
   exportFiles: (
     id: string,
-    f: ExportFormat,
-    a: number,
-    b: number,
-  ) => Promise<{ count: number; folder: string } | null>;
+    format: ExportFormat,
+    startBar: number,
+    endBar: number,
+    trackIds?: string[],
+  ) => Promise<ExportResult | null>;
+  notifyTaskDone: (payload: TaskDoneNotification) => Promise<void>;
   regions: (
     id: string,
     t: string,

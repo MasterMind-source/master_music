@@ -10,6 +10,8 @@ const paths: Record<string,ReactNode> = {
   compose:<><path d="M11 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5M14 6l4 4M9 15l1-4 8-8 3 3-8 8-4 1Z"/></>,
   folder:<path d="M3 8V6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8h17"/>,
   back:<path d="m11 5-7 7 7 7M5 12h15"/>, forward:<path d="m13 5 7 7-7 7M19 12H4"/>,
+  undo:<path d="m9 4-5 5 5 5M4 9h10a6 6 0 0 1 0 12"/>,
+  redo:<path d="m15 4 5 5-5 5m5-5H10a6 6 0 0 0 0 12"/>,
   search:<><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.6 4.6"/></>,
   down:<path d="m7 10 5 5 5-5"/>, plus:<path d="M12 5v14M5 12h14"/>,
   more:<><circle cx="5" cy="12" r=".8"/><circle cx="12" cy="12" r=".8"/><circle cx="19" cy="12" r=".8"/></>,

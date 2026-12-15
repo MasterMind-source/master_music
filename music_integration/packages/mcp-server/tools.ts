@@ -805,6 +805,13 @@ export class MusicService {
     return out;
   }
 
+  private async inspectClips(trackId: string, metadataOnly: boolean, clipId?: string) {
+    this.requireDesktopEdits();
+    if (metadataOnly && !this.adapter.supportsScopedInspection())
+      throw new IntegrationError('unavailable', 'scoped_inspection_unavailable');
+    return this.adapter.call('clip_query', { track_id: trackId, metadata_only: metadataOnly, clip_id: clipId });
+  }
+
   private summaryToParsedMidi(sum: any): ParsedMidi {
     const tl = validateTimeline(sum.timeline ?? {});
     let maxBeat = 0;
@@ -3488,6 +3495,8 @@ export class MusicService {
       case 'export_all_stems': {
         const sid = this.sid(input);
         const sum = await this.summary({ include_notes: false });
+        const tracks = this.exportTracks(input, sum.tracks ?? []);
+        const job = this.exportJob(input);
         const tl = validateTimeline(sum.timeline ?? {});
         const hasRange =
           input.start_bar !== undefined ||
@@ -3499,27 +3508,24 @@ export class MusicService {
         const range = hasRange ? rangeToSamples(tl, input) : defaultExportRange(tl, sum.tracks ?? []);
         const prefix = (input.directory ?? 'artifacts/stems').replace(/\/+$/, '');
         const stems: any[] = [];
-        for (let i = 0; i < (sum.tracks ?? []).length; i += 1) {
-          const tr = sum.tracks[i];
+        for (let i = 0; i < tracks.length; i += 1) {
+          const tr = tracks[i]!;
           const slug = `${String(i + 1).padStart(2, '0')}_${safeSlug(tr.name ?? tr.track_id)}`;
           const relArt = `${prefix}/${slug}.wav`;
           const full = this.sandbox.safeArtifact(sid, relArt);
           await fs.mkdir(path.dirname(full), { recursive: true });
-          await this.adapter.call('export_stem', {
+          const render = () => this.adapter.call('export_stem', {
             path: full,
             track_id: tr.track_id,
             start_samples: range.start_samples,
             end_samples: range.end_samples,
-          });
+            ...job,
+          }, input.expected_revision ?? sum.revision, undefined, input.export_job_id ? 960_000 : undefined);
+          await render();
           let buf = await fs.readFile(full);
           let analyzed = analyzeWavBuffer(buf);
           if (!analyzed.non_silent && Number(tr.note_count ?? 0) > 0) {
-            await this.adapter.call('export_stem', {
-              path: full,
-              track_id: tr.track_id,
-              start_samples: range.start_samples,
-              end_samples: range.end_samples,
-            });
+            await render();
             buf = await fs.readFile(full);
             analyzed = analyzeWavBuffer(buf);
           }
@@ -3541,6 +3547,7 @@ export class MusicService {
           stems.push({ ...stem, workspace_artifact: this.sandbox.workspaceRelative(full) });
         }
         return {
+          revision: sum.revision,
           stem_count: stems.length,
           range: { start_samples: range.start_samples, end_samples: range.end_samples },
           stems,
@@ -3549,6 +3556,23 @@ export class MusicService {
       default:
         throw new IntegrationError('invalid_input', `unknown_audition_render_action:${input.action}`);
     }
+  }
+
+  private exportTracks(input: any, tracks: TrackSummary[]): TrackSummary[] {
+    if (input.track_ids === undefined) return tracks;
+    if (!this.adapter.supportsExportTrackSelection())
+      throw new IntegrationError('unavailable', 'export_track_selection_unavailable');
+    const ids = new Set<string>(input.track_ids);
+    const selected = tracks.filter(track => ids.has(track.track_id));
+    if (selected.length !== ids.size) throw new IntegrationError('invalid_input', 'track_missing');
+    return selected;
+  }
+
+  private exportJob(input: any) {
+    if (input.export_job_id === undefined) return {};
+    if (!this.adapter.supportsExportCancellation())
+      throw new IntegrationError('unavailable', 'export_cancellation_unavailable');
+    return { export_job_id: input.export_job_id };
   }
 
   private async scanAuditStem(file: string, activity: StemActivity, timeline: ReturnType<typeof validateTimeline>,
@@ -4235,14 +4259,11 @@ export class MusicService {
           return {...regions, ...(input.region_id ? { regions: regions.regions.filter((r: any) => r.region_id === input.region_id) } : {}),
             revision:this.adapter.getRevision()};
         }
-        if (view==='clips') {
-          if(!input.track_id)throw new IntegrationError('invalid_input','track_id_required');
-          this.requireDesktopEdits();
-          const meta = input.include_notes === false || input.clip_id !== undefined;
-          if (meta && !this.adapter.supportsScopedInspection()) throw new IntegrationError('unavailable', 'scoped_inspection_unavailable');
-          return {...await this.adapter.call('clip_query',{
-            track_id:input.track_id, metadata_only: meta, clip_id:input.clip_id,
-          }),revision:this.adapter.getRevision()};
+        if (view === 'clips' && input.track_ids === undefined) {
+          if (!input.track_id) throw new IntegrationError('invalid_input', 'track_id_required');
+          const clips = await this.inspectClips(input.track_id,
+            input.include_notes === false || input.clip_id !== undefined, input.clip_id);
+          return { ...clips, revision: this.adapter.getRevision() };
         }
         if (view === 'midi_events') {
           if (!this.adapter.supportsScopedInspection()) throw new IntegrationError('unavailable', 'scoped_inspection_unavailable');
@@ -4266,34 +4287,37 @@ export class MusicService {
             } } : {}),
           });
         }
-        if (input.track_name !== undefined && view === 'summary') {
-          const state = await this.summary();
-          const tracks = state.tracks.flatMap((track: TrackSummary, index: number) => track.name === input.track_name
-            ? [{ ...track, track_number: index + 1 }] : []);
-          return this.sandbox.sanitize({ ...state, tracks, match_count: tracks.length });
+        if (input.track_ids !== undefined || input.include_clips) this.adapter.checkRevision(input.expected_revision);
+        const state = await this.summary({
+          include_notes: view === 'track_detail' || (view === 'summary' && Boolean(input.include_notes)),
+          track_id: input.track_id,
+          start_bar: input.start_bar,
+          end_bar: input.end_bar,
+          start_beat: input.start_beat,
+          end_beat: input.end_beat,
+        });
+        const ids = input.track_ids === undefined ? undefined : new Set<string>(input.track_ids);
+        const filtered = ids !== undefined || input.track_name !== undefined;
+        const selected: TrackSummary[] = filtered
+          ? state.tracks.flatMap((track: TrackSummary, index: number) =>
+            (ids ? ids.has(track.track_id) : track.name === input.track_name)
+              ? [{ ...track, track_number: index + 1 }] : [])
+          : state.tracks;
+        if (view === 'clips' || input.include_clips) {
+          const tracks = [];
+          const metadataOnly = view === 'summary' || input.include_notes !== true || input.clip_id !== undefined;
+          for (const track of selected) {
+            const { clips } = await this.inspectClips(track.track_id, metadataOnly, view === 'clips' ? input.clip_id : undefined);
+            tracks.push(view === 'clips'
+              ? { track_id: track.track_id, track_name: track.name ?? track.track_id, clips }
+              : { ...track, clips });
+          }
+          if (view === 'clips') return this.sandbox.sanitize({ session_id: state.session_id, revision: state.revision, tracks });
+          state.tracks = tracks;
+        } else {
+          state.tracks = selected;
         }
-        if (view === 'track_detail') {
-          return this.sandbox.sanitize(
-            await this.summary({
-              include_notes: true,
-              track_id: input.track_id,
-              start_bar: input.start_bar,
-              end_bar: input.end_bar,
-              start_beat: input.start_beat,
-              end_beat: input.end_beat,
-            }),
-          );
-        }
-        return this.sandbox.sanitize(
-          await this.summary({
-            include_notes: Boolean(input.include_notes),
-            track_id: input.track_id,
-            start_bar: input.start_bar,
-            end_bar: input.end_bar,
-            start_beat: input.start_beat,
-            end_beat: input.end_beat,
-          }),
-        );
+        return this.sandbox.sanitize(filtered ? { ...state, match_count: selected.length } : state);
       }
       case 'music_sound':
         return await this.handleSoundTool(input);
@@ -4610,8 +4634,12 @@ export class MusicService {
         const full = this.sandbox.safeArtifact(sid, art);
         await fs.mkdir(path.dirname(full), { recursive: true });
         const sum = await this.summary({ include_notes: false });
+        const selected = this.exportTracks(input, sum.tracks ?? []);
+        if (input.track_ids !== undefined && input.format === 'midi' && !selected.some(track => track.kind === 'midi'))
+          throw new IntegrationError('invalid_input', 'export_no_midi_tracks');
         const t = validateTimeline(sum.timeline ?? {});
-        const body: any = { path: full };
+        const body: any = { path: full, ...this.exportJob(input),
+          ...(input.track_ids !== undefined ? { track_ids: input.track_ids } : {}) };
         const hasRange =
           input.start_bar !== undefined || input.end_bar !== undefined ||
           input.start_beat !== undefined || input.end_beat !== undefined ||
@@ -4628,7 +4656,8 @@ export class MusicService {
         }
         const op = input.format === 'midi' ? 'export_midi' : input.format === 'stem' ? 'export_stem' : 'export_wav';
         if (op === 'export_stem' && input.track_id) body.track_id = input.track_id;
-        const r = await this.adapter.call(op, body, undefined, undefined, op === 'export_midi' ? undefined : 120_000);
+        const r = await this.adapter.call(op, body, input.expected_revision ?? sum.revision, undefined,
+          input.export_job_id ? 960_000 : op === 'export_midi' ? undefined : 120_000);
         if (op === 'export_midi') {
           const raw = await fs.readFile(full);
           const result = this.sandbox.sanitize({
@@ -4637,7 +4666,7 @@ export class MusicService {
             sha256: crypto.createHash('sha256').update(raw).digest('hex'),
             engine: r,
           });
-          return { ...result, workspace_artifact: this.sandbox.workspaceRelative(full) };
+          return { ...result, revision: sum.revision, workspace_artifact: this.sandbox.workspaceRelative(full) };
         }
         const meta = await this.sandbox.metadata(sid, art);
         return {
@@ -4649,6 +4678,8 @@ export class MusicService {
           frames: meta.frames,
           duration_seconds: meta.duration_seconds,
           non_silent: meta.non_silent,
+          ...(r?.effective_track_count !== undefined ? { effective_track_count: r.effective_track_count } : {}),
+          revision: sum.revision,
           peak: meta.peak,
           rms: meta.rms,
           engine: r,
@@ -4927,7 +4958,9 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
     waveform:z.boolean().optional(),
     view: z.enum(['discover', 'summary', 'track_detail','clips','audio_regions','midi_events']).default('summary'),
     include_notes: z.boolean().optional(),
+    include_clips: z.boolean().describe('Summary only. Include clip IDs and geometry in each track row. Defaults to false.').optional(),
     track_id: id.optional(),
+    track_ids: z.array(id).min(1).describe('Summary or clips only. Select tracks in project order. Mutually exclusive with track_id and track_name.').optional(),
     track_name: z.string().min(1).max(256).optional(),
     clip_id: id.max(128).optional(),
     region_id: id.max(128).optional(),
@@ -5237,6 +5270,9 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
     artifact: z.string().optional(),
     directory: z.string().optional(),
     track_id: id.optional(),
+    track_ids: z.array(id.refine(value => value.trim().length > 0 && !/[\u0000-\u001f\u007f-\u009f]/u.test(value)))
+      .nonempty().refine(values => new Set(values).size === values.length).optional(),
+    export_job_id: z.string().uuid().optional(),
     ...rangeFields,
   }),
   music_analyze: z.object({
@@ -5384,8 +5420,22 @@ export function parseToolInput(name: string, input: unknown): any {
        ['start_bar','end_bar','start_beat','end_beat'].some(field => parsed.data[field] !== undefined))) {
     throw new IntegrationError('invalid_input', 'invalid_track_name_lookup');
   }
+  if (name === 'music_inspect') {
+    const { view, track_ids, track_id, track_name, include_clips } = parsed.data;
+    if (track_ids !== undefined &&
+        (track_id !== undefined || track_name !== undefined || !['summary', 'clips'].includes(view))) {
+      throw new IntegrationError('invalid_input', 'invalid_track_ids');
+    }
+    if (include_clips !== undefined && view !== 'summary') {
+      throw new IntegrationError('invalid_input', 'include_clips_requires_summary');
+    }
+  }
   const args = parsed.data;
   const action = args.action ?? args.mode;
+  if (name === 'music_audition_render' && args.track_ids !== undefined &&
+      (args.track_id !== undefined || !['export_wav', 'export_all_stems', 'export_midi'].includes(action))) {
+    throw new IntegrationError('invalid_input', 'invalid_track_ids');
+  }
   for (const field of requiredActionFields[name]?.[action] ?? []) {
     const value = args[field];
     if (value === undefined || value === '' || (Array.isArray(value) && !value.length)) {

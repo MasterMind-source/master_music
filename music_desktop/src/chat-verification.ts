@@ -96,6 +96,11 @@ export function requestedGain(text: string, snapshot: TurnSnapshot) {
     : candidates.length === 1 && (exact.length || snapshot.track_count === tracks.length) ? candidates[0] : undefined);
   return { track, match };
 }
+export function isBatchMixUpdate(step: Record<string, unknown>) {
+  return step.op === "music_mix_update" || step.op === "mix_update" ||
+    step.op === "music_mix" && (step.action === "update" || step.action === undefined);
+}
+
 export function missingReceipt(text: string, answer: string, snapshot: TurnSnapshot, receipts: Operation[]) {
   // An explicit tool invocation is checkable even for operations outside the
   // gain parser. Explanations, prohibitions and hypothetical examples are not.
@@ -119,7 +124,7 @@ export function missingReceipt(text: string, answer: string, snapshot: TurnSnaps
   if (!match && (!claimsGain || !/^(?:请)?(?:把|将|调整|降低|提高|调低|调高|lower|raise|change)/i.test(text))) return;
   if (!track && !claimsGain) return; // A request for clarification can finish without writing.
   const gains = receipts.flatMap(c => c.name === "music_mix" ? [c.arguments] :
-    c.name === "music_batch" && Array.isArray(c.arguments.steps) ? c.arguments.steps.filter(s => s?.op === "music_mix_update" || s?.op === "mix_update") : []);
+    c.name === "music_batch" && Array.isArray(c.arguments.steps) ? c.arguments.steps.filter(s => s && isBatchMixUpdate(s)) : []);
   const lastGain = gains.reverse().find(g => typeof g.volume_db === "number" && (!track || g.track_id === track.track_id));
   if (hasGainAutomation(track) && claimsGain && !/自动化|automation|静态|推子|fader/i.test(answer)) {
     return "该轨的增益自动化从首个控制点起覆盖静态推子，请在确认中说明这一点";

@@ -441,12 +441,24 @@ fn encode_range(p: &Project, c: &Catalog, start: f64, end: f64) -> Res<Vec<u8>> 
     encode_project(&selection, c, Some(end_tick))
 }
 
-pub fn export(p: &Project, c: &Catalog, path: &Path, range: Option<(f64, f64)>) -> Res<Value> {
+pub fn export(
+    p: &Project,
+    c: &Catalog,
+    path: &Path,
+    range: Option<(f64, f64)>,
+    cancel: Option<&Path>,
+) -> Res<Value> {
+    if cancel.is_some_and(Path::exists) {
+        return err("render_cancelled");
+    }
     let target = c.artifact(path, false)?;
     let bytes = match range {
         Some((start, end)) => encode_range(p, c, start, end)?,
         None => encode(p, c)?,
     };
+    if cancel.is_some_and(Path::exists) {
+        return err("render_cancelled");
+    }
     target.write_bytes(&bytes)?;
     Ok(
         json!({"artifact":state::artifact(path),"format":1,"ppq":480,"tracks":p.tracks.iter().filter(|t|t.kind=="midi").count()+1,"bytes":bytes.len()}),

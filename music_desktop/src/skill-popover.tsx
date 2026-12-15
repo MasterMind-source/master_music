@@ -1,12 +1,14 @@
 import { useId, useRef, useState } from "react";
 import type { SkillSummary } from "./desktop-types";
+import {
+  filterSkills,
+  skillCategoryFilters,
+  skillCategoryLabels,
+  skillScopeFilters,
+  type SkillCategoryFilter,
+  type SkillScopeFilter,
+} from "./skill-filter";
 import { Icon } from "./ui-icon";
-
-const categoryLabels = {
-  genre: "曲风",
-  craft: "工艺",
-  custom: "自定义",
-} as const;
 
 type Props = {
   skills: SkillSummary[];
@@ -20,6 +22,10 @@ export function SkillPopover({ skills, onToggleProjectPin, onManage }: Props) {
   const [opened, setOpened] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState("");
+  const [query, setQuery] = useState("");
+  const [category, setCategory] = useState<SkillCategoryFilter>("all");
+  const [scope, setScope] = useState<SkillScopeFilter>("all");
+
   const projectPinnedCount = skills.filter(
     (s) => s.projectPinned && s.mode !== "off",
   ).length;
@@ -27,6 +33,8 @@ export function SkillPopover({ skills, onToggleProjectPin, onManage }: Props) {
     (s) => s.mode === "pinned" && !s.projectPinned,
   ).length;
   const activeCount = projectPinnedCount + globalPinnedCount;
+  const filtered = filterSkills(skills, query, category, scope);
+  const hasFilter = !!query.trim() || category !== "all" || scope !== "all";
 
   async function toggle(skill: SkillSummary) {
     if (busyId) return;
@@ -95,6 +103,43 @@ export function SkillPopover({ skills, onToggleProjectPin, onManage }: Props) {
             管理全部
           </button>
         </header>
+        <div className="skill-panel-filters">
+          <label className="skill-panel-search" aria-label="搜索技能">
+            <Icon name="search" size={13} />
+            <input
+              type="search"
+              placeholder="搜索技能名称、$id 或说明…"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+          </label>
+          <div className="skill-filter-row" role="group" aria-label="按分类筛选技能">
+            {skillCategoryFilters.map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                className="skill-filter-chip"
+                aria-pressed={category === opt.value}
+                onClick={() => setCategory(opt.value)}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+          <div className="skill-filter-row" role="group" aria-label="按来源和状态筛选技能">
+            {skillScopeFilters.map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                className="skill-filter-chip"
+                aria-pressed={scope === opt.value}
+                onClick={() => setScope(opt.value)}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+        </div>
         {error && (
           <p className="skill-panel-error" role="alert">
             {error}
@@ -103,8 +148,25 @@ export function SkillPopover({ skills, onToggleProjectPin, onManage }: Props) {
         <div className="skill-panel-list" role="list">
           {!skills.length ? (
             <p className="skill-panel-empty">暂无可用技能</p>
+          ) : !filtered.length ? (
+            <div className="skill-panel-empty">
+              <p>没有匹配的技能</p>
+              {hasFilter && (
+                <button
+                  type="button"
+                  className="skill-filter-reset"
+                  onClick={() => {
+                    setQuery("");
+                    setCategory("all");
+                    setScope("all");
+                  }}
+                >
+                  清空筛选
+                </button>
+              )}
+            </div>
           ) : (
-            skills.map((skill) => {
+            filtered.map((skill) => {
               const isOff = skill.mode === "off";
               return (
                 <label
@@ -129,7 +191,7 @@ export function SkillPopover({ skills, onToggleProjectPin, onManage }: Props) {
                     {skill.source === "project" && (
                       <span className="skill-chip skill-chip-strong">项目</span>
                     )}
-                    <span className="skill-chip">{categoryLabels[skill.category]}</span>
+                    <span className="skill-chip">{skillCategoryLabels[skill.category]}</span>
                     {skill.mode === "pinned" && (
                       <span className="skill-chip skill-chip-strong">全局常驻</span>
                     )}

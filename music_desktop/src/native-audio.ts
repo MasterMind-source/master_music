@@ -112,6 +112,95 @@ export function nativeAudioFFmpeg(resources: string) {
       : process.platform === "linux" ? ["/usr/bin/ffmpeg"] : []
   )].find(file => existsSync(file)) ?? name;
 }
+
+const exportErrors = {
+  export_cancelled: "导出已取消。",
+  export_ffmpeg_unavailable: "FFmpeg 不可用，可以改导 WAV。",
+  export_libmp3lame_unavailable: "FFmpeg 缺少 libmp3lame 编码器，可以改导 WAV。",
+  export_disk_full: "磁盘空间不足，无法完成导出。",
+  export_permission_denied: "没有读取或写入导出文件的权限。",
+  export_timeout: "导出超时。",
+  export_encode_failed: "MP3 转码失败。",
+} as const;
+
+export class ExportAudioError extends Error {
+  constructor(readonly code: keyof typeof exportErrors) { super(exportErrors[code]); }
+}
+
+export function classifyExportError(error: unknown, signal?: AbortSignal) {
+  if (signal?.aborted) {
+    if (signal.reason instanceof ExportAudioError) return signal.reason;
+    return new ExportAudioError("export_cancelled");
+  }
+  const { code, message } = error as { code?: string; message?: string } ?? {};
+  if (code === "ENOSPC" || code === "EDQUOT" || message === "export_disk_full")
+    return new ExportAudioError("export_disk_full");
+  if (code === "EACCES" || code === "EPERM" || code === "EROFS" || message === "export_permission_denied")
+    return new ExportAudioError("export_permission_denied");
+  if (message === "render_cancelled") return new ExportAudioError("export_cancelled");
+  return error;
+}
+
+function killFFmpeg(child: ReturnType<typeof spawn>, grouped: boolean) {
+  if (!child.pid) return;
+  try {
+    if (grouped) process.kill(-child.pid, "SIGKILL");
+    else child.kill("SIGKILL");
+  } catch { /* The process has already exited. */ }
+}
+
+function runExportFFmpeg(ffmpeg: string, args: string[], signal: AbortSignal, timeoutMs: number, probe: boolean) {
+  signal.throwIfAborted();
+  const grouped = process.platform !== "win32";
+  const child = spawn(ffmpeg, ["-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe", ...args], {
+    detached: grouped, windowsHide: true, stdio: ["ignore", probe ? "pipe" : "ignore", "pipe"],
+  });
+  return new Promise<string>((resolve, reject) => {
+    let stdout = "", stderr = "";
+    let spawnError: NodeJS.ErrnoException | undefined;
+    let timedOut = false;
+    const stop = () => killFFmpeg(child, grouped);
+    const timer = setTimeout(() => { timedOut = true; stop(); }, timeoutMs);
+    timer.unref();
+    signal.addEventListener("abort", stop, { once: true });
+    if (signal.aborted) stop();
+    child.stdout?.on("data", (chunk: Buffer) => {
+      if (stdout.length < 256 * 1024) stdout += chunk.toString();
+    });
+    child.stderr?.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString()).slice(-8192); });
+    child.once("error", (error: NodeJS.ErrnoException) => { spawnError = error; });
+    child.once("close", code => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", stop);
+      if (signal.aborted) reject(classifyExportError(undefined, signal));
+      else if (timedOut) reject(new ExportAudioError(probe ? "export_ffmpeg_unavailable" : "export_timeout"));
+      else if (spawnError) {
+        const classified = classifyExportError(spawnError);
+        reject(classified === spawnError ? new ExportAudioError("export_ffmpeg_unavailable") : classified);
+      } else if (code === 0) resolve(stdout);
+      else if (/no space left|disk quota exceeded|not enough space|disk full/i.test(stderr))
+        reject(new ExportAudioError("export_disk_full"));
+      else if (/permission denied|operation not permitted|access is denied|read-only file system/i.test(stderr))
+        reject(new ExportAudioError("export_permission_denied"));
+      else if (/unknown encoder.*libmp3lame|encoder.*libmp3lame.*not found/i.test(stderr))
+        reject(new ExportAudioError("export_libmp3lame_unavailable"));
+      else reject(new ExportAudioError(probe ? "export_ffmpeg_unavailable" : "export_encode_failed"));
+    });
+  });
+}
+
+export async function probeMp3Encoder(ffmpeg: string, signal: AbortSignal) {
+  const encoders = await runExportFFmpeg(ffmpeg, ["-encoders"], signal, 5_000, true);
+  if (!/^\s*A[.A-Z]{5}\s+libmp3lame(?:\s|$)/m.test(encoders))
+    throw new ExportAudioError("export_libmp3lame_unavailable");
+}
+
+export async function encodeExportMp3(ffmpeg: string, wav: string, output: string, signal: AbortSignal) {
+  await runExportFFmpeg(ffmpeg, [
+    "-n", "-f", "wav", "-i", wav, "-map", "0:a:0", "-map_metadata", "-1", "-map_chapters", "-1",
+    "-c:a", "libmp3lame", "-ar", "48000", "-ac", "2", "-b:a", "320k", "-f", "mp3", output,
+  ], signal, 10 * 60_000, false);
+}
 function checkedRange(range: AudioClipRange) {
   if (!range || !Number.isFinite(range.start) || !Number.isFinite(range.end) ||
       range.start < 0 || range.end <= range.start) throw new AudioError("invalid_grant");
@@ -164,12 +253,7 @@ export async function encodeNativeAudio(
     function stop(code: AudioCode) {
       if (failure) return;
       failure = new AudioError(code);
-      if (child.pid) {
-        try {
-          if (grouped) process.kill(-child.pid, "SIGKILL");
-          else child.kill("SIGKILL");
-        } catch { /* Process has already exited. */ }
-      }
+      killFFmpeg(child, grouped);
     }
     const abort = () => stop("aborted");
     signal.addEventListener("abort", abort, { once: true });

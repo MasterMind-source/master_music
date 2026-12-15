@@ -216,7 +216,7 @@ pub fn playback(p: &Project) -> Cow<'_, Project> {
     }
     Cow::Owned(copy)
 }
-fn legacy_length(t: &Track) -> Option<f64> {
+pub(crate) fn legacy_length(t: &Track) -> Option<f64> {
     if !t.clips.is_empty() || t.notes.is_empty() && t.cc.is_empty() && t.pitch_bend.is_empty() {
         return None;
     }

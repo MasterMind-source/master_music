@@ -35,9 +35,12 @@ function boundedInspect(value: unknown, depth = 0): unknown {
       ...(value.length > limit ? [{ omitted_count: value.length - limit }] : [])];
   }
   const entries = Object.entries(value);
-  const priority = entries.filter(([key]) => ["session_id", "revision", "track_id", "name", "role", "timeline", "tracks", "effects", "note_count", "cc_count", "error_code", "recovery_hint"].includes(key));
+  const priority = entries.filter(([key]) => ["session_id", "revision", "track_id", "track_name", "name", "role", "timeline", "tracks", "clips", "effects", "note_count", "cc_count", "error_code", "recovery_hint"].includes(key));
   const other = entries.filter((entry) => !priority.includes(entry));
   return Object.fromEntries([...priority, ...other].slice(0, 24).flatMap(([key, child]) => {
+    if (depth === 2 && key === "clips" && Array.isArray(child)) {
+      return [[key, child.map(clip => summarizeFields(clip, ["clip_id", "start", "length", "source_offset"]))]];
+    }
     if (key === "tempo_map" && Array.isArray(child)) {
       return [["tempo_map_count", child.length], [key, child.slice(0, 4).map(point => summarizeFields(point, ["beat", "bpm", "curve"]))]];
     }
@@ -574,9 +577,11 @@ export function compactToolPayload(toolName: string, payload: Record<string, unk
   for (const key of ["stems", "tracks", "per_section"]) {
     if (!Array.isArray(clean[key])) continue;
     clean[key] = clean[key].slice(0, 24).map(row => ({
-      ...summarizeFields(row, ["track_id", "name", "kind", "role", "note_count", "cc_count", "status",
+      ...summarizeFields(row, ["track_id", "track_name", "name", "kind", "role", "note_count", "cc_count", "status",
         "peak_dbfs", "rms_dbfs", "k_weighted_lufs", "spectral_centroid_hz", "start_bar", "end_bar"]),
       ...pickDefined(row, ["automation_summary", "mix"]),
+      ...(Array.isArray(row?.clips) ? { clips: row.clips.slice(0, 4),
+        ...(row.clips.length > 4 ? { omitted_clips: row.clips.length - 4 } : {}) } : {}),
     }));
   }
   const priority = new Set(["status", "timeline", "session_id", "revision", "tracks", "stems", "section_profile",

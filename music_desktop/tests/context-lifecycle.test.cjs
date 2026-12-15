@@ -822,6 +822,22 @@ test("guided instructions reach full and focused turns and ask still fences writ
   assert.deepEqual(await task.summary(), before);
 });
 
+test("guided and direct composition prompts distinguish vocals and preserve phrase continuity", async t => {
+  let task;
+  const root = await temp(t, () => task?.close());
+  task = await (await runtime()).openTask(root, resources, process.execPath);
+  const model = await modelServer(t, res => answer(res, "收到"));
+  for (const creationMode of ["guided", "direct"]) {
+    await task.chat("创作一首有夜色的音乐", model.config, () => {}, undefined, undefined, { creationMode });
+  }
+  const [guided, direct] = model.requests.map(({ request }) => wireText(request.messages.find(m => m.role === "system")));
+  assert.match(guided, /引导追问模式.*纯器乐编曲 vs 带人声主旋律\/歌词歌曲.*MIDI 声乐旋律参考线/);
+  assert.match(direct, /自由直写模式.*除非用户明确要求歌词或人声旋律.*默认按完整纯器乐编曲/);
+  for (const prompt of [guided, direct]) {
+    assert.match(prompt, /乐句连贯性与跨小节织体延续.*4–8 小节呼吸弧线/);
+  }
+});
+
 test("retry after a first-response timeout folds older tool data on the wire while preserving recent evidence", async t => {
   let task;
   const root = await temp(t, () => task?.close());
@@ -1093,6 +1109,7 @@ test("an uncertain write blocks context-overflow retry and is committed with a r
   await save(root, "desktop-chat.json", historyTurns(5));
   const { createDesktopChat } = await import("../src/chat-service.ts");
   let writes = 0;
+  const edits = [];
   chats = await createDesktopChat(
     root,
     resources,
@@ -1108,6 +1125,7 @@ test("an uncertain write blocks context-overflow retry and is committed with a r
     },
     async () => ({ revision: 1 }),
     async () => anchors,
+    revision => edits.push(revision),
   );
   const model = await modelServer(t, (res, request, number) => {
     if (number === 1)
@@ -1130,10 +1148,16 @@ test("an uncertain write blocks context-overflow retry and is committed with a r
     { code: "context_length_exceeded", resume: true },
   );
   assert.equal(writes, 1);
+  assert.deepEqual(edits, []);
   assert.equal(model.requests.length, 2);
   assert.equal(events.at(-1).failure.resume, true);
   const { lastTurnOutcome } = await load(root);
   assert.equal(lastTurnOutcome.status, "failed");
+  assert.equal(lastTurnOutcome.writeState, "uncertain");
+  assert.equal(lastTurnOutcome.confirmedRevision, undefined);
+  assert.equal(lastTurnOutcome.failure.phase, "headers");
+  assert.equal(lastTurnOutcome.failure.attempts, 1);
+  assert.match(lastTurnOutcome.failure.message, /写入结果待核对/);
   assert.equal(lastTurnOutcome.activity.tools[0].needsReview, true);
   assert.equal(lastTurnOutcome.activity.tools[0].appliedRevision, undefined);
 });
@@ -1509,7 +1533,7 @@ test("the bundled stream preserves iteration and result across sync throws and s
       },
       message,
       limits,
-      { firstByteMs: 30, idleMs: 30 },
+      { firstByteMs: 30, idleMs: 30, backoffMs: 0 },
     );
     const stream = wrapped.streamFn(model, context, { apiKey: "stream-auth" });
     const events = [];
@@ -1527,6 +1551,8 @@ test("the bundled stream preserves iteration and result across sync throws and s
         return {
           async *[Symbol.asyncIterator]() {
             yield { type: "start", partial: finished };
+            yield { type: "text_start", partial: finished };
+            yield { type: "text_delta", delta: "", partial: finished };
             if (partial)
               yield { type: "text_delta", delta: "partial", partial: finished };
             await new Promise(() => {});
@@ -1538,7 +1564,7 @@ test("the bundled stream preserves iteration and result across sync throws and s
       },
       message,
       limits,
-      { firstByteMs: 20, idleMs: 20 },
+      { firstByteMs: 45, idleMs: 20, backoffMs: 0 },
     );
     const stream = wrapped.streamFn(model, context, { apiKey: "stream-auth" });
     const events = [];
@@ -1551,6 +1577,8 @@ test("the bundled stream preserves iteration and result across sync throws and s
       partial ? "model_idle_timeout" : "model_ttfb_timeout",
     );
     assert.equal(signals.length, partial ? 3 : 2);
+    assert.equal(wrapped.terminal().failure.phase, partial ? "streaming" : "first_event");
+    assert.equal(wrapped.terminal().failure.attempts, signals.length);
     assert.match(wrapped.terminal().failure.message, partial ? /模型输出中断/ : /尝试了 2 次/);
     assert.ok(signals.every((signal) => signal.aborted));
   };
@@ -1563,13 +1591,13 @@ test("the bundled stream preserves iteration and result across sync throws and s
       return {
         async *[Symbol.asyncIterator]() {
           yield { type: "start", partial: finished };
-          // Both attempts take longer than the initial deadline.
-          await new Promise(resolve => setTimeout(resolve, 150));
+          // A tool follow-up gets twice the base window, with the retry capped by the remaining budget.
+          await new Promise(resolve => setTimeout(resolve, requests.length === 1 ? 250 : 15));
           yield { type: "done", message: finished, reason: "stop" };
         },
         async result() { return finished; },
       };
-    }, { ...message, history: { ...message.history, messages: history } }, limits, { firstByteMs: 100, idleMs: 30 });
+    }, { ...message, history: { ...message.history, messages: history } }, limits, { firstByteMs: 100, idleMs: 30, backoffMs: 0 });
     const stream = wrapped.streamFn(model, { messages: [...context.messages, ...chain] }, {});
     const events = [];
     for await (const event of stream) events.push(event.type);
@@ -1588,6 +1616,20 @@ test("the bundled stream preserves iteration and result across sync throws and s
   ]);
 });
 
+test("settled project result uses the full engine summary beyond the 128-track model view", async t => {
+  let task;
+  const root = await temp(t, () => task?.close());
+  task = await (await runtime()).openTask(root, resources, process.execPath);
+  for (let index = 0; index < 129; index++) await task.addAudio("Track " + index);
+  const model = await modelServer(t, (res, _, n) => n === 1
+    ? invokeTool(res, "final-track", "music_arrange", { action: "create_track", kind: "midi", name: "第 130 轨" })
+    : answer(res, "创建完成"));
+  await task.chat("创建一轨", model.config, () => {});
+  const outcome = (await load(root)).lastTurnOutcome;
+  assert.equal(outcome.activity.projectResult.trackCount, 130);
+  assert.equal(outcome.activity.projectResult.revision, (await task.summary()).revision);
+});
+
 test("a failed history commit after a track write survives restart and retries only the save", async t => {
   let task;
   const root = await temp(t, () => task?.close());
@@ -1600,9 +1642,17 @@ test("a failed history commit after a track write survives restart and retries o
     : answer(res, "创建完成"));
   const turnId = randomUUID();
   const submit = () => task.chat("创建一轨", model.config, () => {}, undefined, undefined, { turnId });
-  await assert.rejects(submit(), { code: "history_save_pending" });
+  await assert.rejects(submit(), error => {
+    assert.equal(error.code, "history_save_pending");
+    assert.equal(error.failure.writeState, "confirmed");
+    assert.match(error.message, /已写入 r\d+.*待补存/);
+    return true;
+  });
   assert.equal(task.getSyncState().pendingSaveTurnId, turnId);
   assert.deepEqual((await task.summary()).tracks.map(t => t.name), ["仅一次"]);
+  const settlementSnapshot = (await load(root, "desktop-chat-pending.json")).next.lastTurnOutcome.activity.projectResult;
+  assert.deepEqual(settlementSnapshot, { revision: (await task.summary()).revision, trackCount: 1,
+    barCount: 0, bpm: 120, numerator: 4, denominator: 4 });
   await assert.rejects(submit());
   await task.close();
   task = await openTask(root, resources, process.execPath);
@@ -1611,6 +1661,7 @@ test("a failed history commit after a track write survives restart and retries o
   const recovered = await task.retryChatSave(turnId);
   assert.equal(recovered.status, "completed");
   assert.equal(recovered.text, "创建完成");
+  assert.deepEqual(recovered.activity.projectResult, settlementSnapshot);
   assert.deepEqual(recovered.activity.tools.map(e => [e.name, e.phase]), [["music_arrange", "done"]]);
   assert.equal(await submit(), "创建完成");
   assert.equal(model.requests.length, 2);
@@ -1623,16 +1674,25 @@ test("an interrupted write marker requires checking the project before continuin
   let task;
   const root = await temp(t, () => task?.close());
   const turnId = randomUUID();
+  task = await (await runtime()).openTask(root, resources, process.execPath);
+  const { addedTrack: track_id, revision } = await task.add("保留轨", "gm.piano");
+  const edited = await task.edit(track_id, "apply", [{ op: "clip_create", start: 4, length: 8 }], revision);
+  const { clip_id } = edited.steps[0];
+  await task.saveProject();
+  await task.close();
   await save(root, "desktop-chat-pending.json", { turnId, text: "未确认的编辑" });
   task = await (await runtime()).openTask(root, resources, process.execPath);
   assert.equal(task.getSyncState().lastTurnOutcome.failure.resume, true);
   await assert.rejects(task.chat("未确认的编辑", {}, () => {}, undefined, undefined, { turnId }), { code: "write_interrupted" });
-  assert.equal((await task.summary()).tracks.length, 0);
+  assert.equal((await task.summary()).tracks.length, 1);
   const model = await modelServer(t, (res, _, n) => {
     if (n === 1) return answer(res, "稍后核对");
-    if (n === 2 || n === 4) return invokeTool(res, "write-" + n, "music_arrange",
+    if ([2, 4, 6, 8].includes(n)) return invokeTool(res, "write-" + n, "music_arrange",
       { action: "create_track", name: "恢复轨", kind: "midi" });
-    if (n === 3) return invokeTool(res, "verify", "music_inspect", { view: "summary", include_notes: false });
+    if (n === 3) return invokeTool(res, "by-ids", "music_inspect",
+      { view: "summary", track_ids: [track_id], include_clips: true });
+    if (n === 5) return invokeTool(res, "by-name", "music_inspect", { view: "summary", track_name: "保留轨" });
+    if (n === 7) return invokeTool(res, "verify", "music_inspect", { view: "summary", include_clips: true });
     answer(res, "已核对后创建");
   });
   await task.chat("继续", model.config, () => {});
@@ -1642,11 +1702,14 @@ test("an interrupted write marker requires checking the project before continuin
   task = await (await runtime()).openTask(root, resources, process.execPath);
   await task.chat("继续", model.config, () => {});
   const resultFor = (i, id) => JSON.parse(wireText(model.requests[i].request.messages.find(m => m.tool_call_id === id)));
-  assert.equal(resultFor(2, "write-2").error_code, "write_interrupted");
-  assert.equal(resultFor(4, "write-4").status, "succeeded");
-  assert.doesNotMatch(model.requests[3].request.messages.map(wireText).join(" "), /<interrupted_write>/);
+  for (const n of [2, 4, 6]) assert.equal(resultFor(n, "write-" + n).error_code, "write_interrupted");
+  assert.equal(resultFor(3, "by-ids").tracks[0].track_id, track_id);
+  assert.deepEqual(resultFor(3, "by-ids").tracks[0].clips, [{ clip_id, start: 4, length: 8, source_offset: 0 }]);
+  assert.equal(resultFor(5, "by-name").tracks[0].track_id, track_id);
+  assert.equal(resultFor(8, "write-8").status, "succeeded");
+  assert.doesNotMatch(model.requests[7].request.messages.map(wireText).join(" "), /<interrupted_write>/);
   assert.equal((await load(root)).interruptedWrite, undefined);
-  assert.deepEqual((await task.summary()).tracks.map(track => track.name), ["恢复轨"]);
+  assert.deepEqual((await task.summary()).tracks.map(track => track.name), ["保留轨", "恢复轨"]);
 });
 
 test("a committed PTC write with only its dispatch marker survives reopen without replay", async t => {
@@ -2071,6 +2134,7 @@ test("PTC retains partial write receipts on failure, fences replays after reopen
   const stopModel=await modelServer(t,res=>invokeTool(res,"cancel-program","music_program",{code:"for(const name of ['first','never']) call('music_arrange',{action:'create_track',kind:'midi',name});return true"}));
   assert.deepEqual(await task.chat("分步编辑",stopModel.config,()=>{},undefined,undefined,{signal:abort.signal}),{paused:true});
   assert.deepEqual((await task.summary()).tracks.map(t=>t.name),["once","first"]);
+  assert.equal(task.getSyncState().lastTurnOutcome.activity.projectResult.trackCount, 2);
   assert.equal(events.filter(e=>e.name==="music_arrange"&&e.phase==="start").length,1);
 });
 
@@ -2734,4 +2798,236 @@ test("active gain automation prevents a static fader shortcut confirmation", asy
   assert.equal(confirmedGainReply(text, state, call, { ...receipt, automation_summary }, "concise"), undefined);
   assert.match(missingReceipt(text, "已将音量调低 2 dB", automated, [call]), /首个控制点/);
   assert.equal(missingReceipt(text, "已将静态推子调低 2 dB，首点之后由增益自动化覆盖。", automated, [call]), undefined);
+});
+
+test("first-output wait tiers and Retry-After share a request budget", async t => {
+  const { createRequestStream, requestWaitPolicy } = await import("../build/runtime/pi-worker.mjs");
+  for (const [effort, followup, firstLimit, waitBudget, retryFirstTimeout] of [
+    ["medium", false, 45000, 90000, true],
+    ["high", false, 90000, 120000, true],
+    ["medium", true, 90000, 120000, true],
+    ["xhigh", true, 180000, 180000, false],
+    ["max", true, 180000, 180000, false],
+  ]) {
+    assert.deepEqual(requestWaitPolicy(effort, followup), {
+      high: effort !== "medium", firstLimit, waitBudget, retryFirstTimeout,
+    });
+  }
+  const { emptyHistory } = await contextManager();
+  const limits = { contextWindow: 32768, maxTokens: 4096 };
+  const model = { id: "test", provider: "desktop", api: "openai-completions", ...limits };
+  const context = { messages: [{ role: "system", content: "desktop", timestamp: 0 }, user("prompt")] };
+  const message = { config: { modelId: "test" }, history: emptyHistory(), state: { revision: 1 }, manualEdits: [], anchors };
+  const first = createRequestStream((_model, _context, options) => ({
+    async *[Symbol.asyncIterator]() {
+      assert.equal(options.maxRetries, 0);
+      await options.onResponse({ status: 429, headers: { "retry-after": "10" } });
+      yield { type: "error", error: { errorMessage: "rate limited" } };
+    },
+  }), message, limits, { firstByteMs: 20, backoffMs: 0 });
+  assert.equal((await first.streamFn(model, context, {}).result()).stopReason, "error");
+  assert.deepEqual(
+    [first.terminal().failure.code, first.terminal().failure.phase, first.terminal().failure.attempts],
+    ["http_429", "headers", 1],
+  );
+
+  const high = createRequestStream(() => ({
+    async *[Symbol.asyncIterator]() {
+      yield { type: "start" };
+      yield { type: "thinking_start" };
+      await new Promise(() => {});
+    },
+  }), { ...message, config: { ...message.config, effort: "high" } }, limits, { firstByteMs: 20, backoffMs: 0 });
+  high.observeTool({ isError: false }, "music_inspect", {});
+  assert.equal((await high.streamFn(model, context, {}).result()).stopReason, "error");
+  const failure = high.terminal().failure;
+  assert.equal(failure.code, "model_ttfb_timeout");
+  assert.equal(failure.phase, "first_event");
+  assert.equal(failure.attempts, 1);
+  assert.ok(failure.elapsedMs >= 70);
+  assert.match(failure.suggestion, /调低推理强度/);
+
+  const { createDesktopChat } = await import("../src/chat-service.ts");
+  let chats;
+  const root = await temp(t, () => chats?.close());
+  chats = await createDesktopChat(root, resources, process.execPath, async () => assert.fail("unexpected write"),
+    async () => ({ revision: 1 }), async () => anchors);
+  const server = await modelServer(t, res => fault(res, 429, { message: "rate limited" }, { "retry-after": "600" }));
+  const turnId = randomUUID();
+  const ask = () => chats.prompt("检查工程", server.config, () => {}, undefined, undefined, { turnId });
+  await assert.rejects(ask(), { code: "http_429", phase: "headers", writeState: "none", attempts: 1 });
+  await assert.rejects(ask(), { code: "http_429", phase: "headers", writeState: "none", attempts: 1 });
+  const saved = await load(root);
+  assert.equal(saved.turnOutcomes[turnId].writeState, "none");
+  assert.deepEqual(saved.messages, []);
+  assert.equal(server.requests.length, 1);
+});
+
+test("batch gain verification accepts music_mix update and protects the resolved target", async t => {
+  const { missingReceipt } = await import("../src/chat-verification.ts");
+  const { createDesktopChat } = await import("../src/chat-service.ts");
+  const state = { revision: 3, track_count: 2, tracks: [
+    { track_id: "bass", name: "贝斯", volume_db: 0 }, { track_id: "other", name: "钢琴", volume_db: 0 },
+  ] };
+  const gain = { op: "music_mix", action: "update", track_id: "bass", volume_db: -3 };
+  const prompt = "把贝斯降 3 dB";
+  const result = name => missingReceipt(prompt, "已降低贝斯音量", state, [{
+    name: "music_batch", arguments: { steps: [{ ...gain, op: name }] },
+  }]);
+  assert.equal(result("music_mix"), undefined);
+  assert.equal(result("music_mix_update"), undefined);
+  let chats;
+  const root = await temp(t, () => chats?.close());
+  const calls = [];
+  chats = await createDesktopChat(root, resources, process.execPath,
+    async (name, args) => {
+      calls.push([name, args]);
+      return { status: "succeeded", revision: 4, steps: [{ index: 0, response: { mix: { gain_db: -3 }, revision: 4 } }] };
+    }, async () => state, async () => anchors);
+  const model = await modelServer(t, (res, _, n) => {
+    if (n === 1) return invokeTool(res, "wrong", "music_batch", { steps: [{ ...gain, track_id: "other" }] });
+    if (n === 2) return invokeTool(res, "right", "music_batch", { steps: [gain] });
+    answer(res, "已降低贝斯音量");
+  });
+  await chats.prompt(prompt, model.config, () => {});
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][1].steps[0].track_id, "bass");
+  assert.match(wireText(model.requests[1].request.messages.at(-1)), /gain_target_mismatch/);
+  const { lastTurnOutcome } = await load(root);
+  assert.equal(lastTurnOutcome.writeState, "confirmed");
+  assert.equal(lastTurnOutcome.confirmedRevision, 4);
+  assert.equal(lastTurnOutcome.phase, "settled");
+});
+
+test("partial batch fences only succeeded and unknown writes across direct, PTC and restart", async t => {
+  const { createDesktopChat } = await import("../src/chat-service.ts");
+  let chats;
+  const root = await temp(t, () => chats?.close());
+  const edits = [];
+  const invoked = [];
+  const request = "处理四个片段";
+  const mix = (track_id) => ({ action: "update", track_id, volume_db: -3 });
+  const steps = [
+    { op: "music_mix_update", ...mix("success") },
+    { op: "music_mix", ...mix("failed") },
+    { op: "music_batch", steps: [{ op: "music_mix", ...mix("unknown") }] },
+    { op: "music_mix", ...mix("skipped") },
+  ];
+  const open = revision => createDesktopChat(root, resources, process.execPath, async (name, args, expected) => {
+    invoked.push([name, args.track_id, expected]);
+    if (name === "music_batch") return {
+      status: "failed", revision: 9, partial_failure: true, stop_on_error: false,
+      steps: [
+        { index: 2, response: { status: "uncertain", error_code: "deadline_exceeded" } },
+        { index: 0, response: { revision: 5, clip_id: "clip-one", mix: { gain_db: -3 } } },
+        { index: 3, response: { status: "skipped" } },
+        { index: 1, response: { status: "failed", error_code: "locked_scope_violation" } },
+      ],
+    };
+    if (name === "music_inspect") return { status: "succeeded", revision: 9, tracks: [] };
+    return { status: "succeeded", revision: expected + 1, mix: { gain_db: -3 } };
+  }, async () => ({ revision }), async () => anchors, revision => edits.push(revision));
+  chats = await open(4);
+  const model = await modelServer(t, (res, _, n) => {
+    if (n === 1 || n === 3) return invokeTool(res, "batch-" + n, "music_batch", { steps, stop_on_error: false });
+    if (n === 2) return fault(res, 401, { message: "fixture stops the turn" });
+    if (n === 4) return invokeTool(res, "summary", "music_inspect", { view: "summary" });
+    if (n === 5) return invokeTool(res, "ptc-success", "music_program", { code: `call("music_mix", ${JSON.stringify(mix("success"))});` });
+    if (n === 6) return invokeTool(res, "repeat-unknown", "music_mix", mix("unknown"));
+    if (n === 7) return invokeTool(res, "finish-failed", "music_mix", mix("failed"));
+    if (n === 8) return invokeTool(res, "finish-skipped", "music_mix", mix("skipped"));
+    answer(res, "已核对并补做缺失操作");
+  });
+  const ask = () => chats.prompt(request, model.config, () => {});
+  await assert.rejects(ask(), error => {
+    assert.equal(error.failure.writeState, "uncertain");
+    assert.equal(error.failure.confirmedRevision, 5);
+    assert.match(error.message, /已写入 r5，后续待核对/);
+    return true;
+  });
+  assert.deepEqual(edits, [5]);
+  const receipt = JSON.parse(wireText(model.requests[1].request.messages.at(-1)));
+  assert.deepEqual(receipt.steps.map(s => [s.index, s.status]), [
+    [0, "succeeded"], [1, "failed"], [2, "unknown"], [3, "skipped"],
+  ]);
+  assert.equal(receipt.steps[0].clip_id, "clip-one");
+  assert.deepEqual(receipt.steps[2].batch.unknown_step_indexes, [0]);
+  await chats.close();
+  chats = await open(9);
+  await ask();
+  for (const index of [3, 5, 6]) assert.match(wireText(model.requests[index].request.messages.at(-1)), /ptc_write_already_dispatched/);
+  assert.deepEqual(invoked, [
+    ["music_batch", undefined, 4], ["music_inspect", undefined, undefined],
+    ["music_mix", "failed", 9], ["music_mix", "skipped", 10],
+  ]);
+});
+
+test("batch compaction keeps step indexes and fragment IDs under payload pressure", async () => {
+  const { batchSteps, compactBatchReceipt, foldOlderTurns, shortenToolResult } = await import("../src/context-optimizer.ts");
+  const calls = Array.from({ length: 4 }, () => ({ op: "music_arrange" }));
+  const body = {
+    status: "failed", partial_failure: true, stop_on_error: true, failed_step_indexes: [2],
+    steps: [{ index: 2, response: { error_code: "invalid_input" } },
+      { index: 0, response: { clip_id: "clip-1", region_id: "region-2", section_flow: long.repeat(100) } }],
+  };
+  const resolved = batchSteps(calls, body, true);
+  assert.deepEqual(resolved.map(step => step.status), ["succeeded", "unknown", "failed", "skipped"]);
+  const normalized = { ...body, steps: resolved.map(({ index, status, response }) => ({ index, response: { ...response, status } })) };
+  const verify = receipt => {
+    assert.deepEqual(receipt.completed_step_indexes, [0]);
+    assert.deepEqual(receipt.failed_step_indexes, [2]);
+    assert.deepEqual(receipt.skipped_step_indexes, [3]);
+    assert.deepEqual(receipt.unknown_step_indexes, [1]);
+    assert.equal(receipt.steps[0].clip_id, "clip-1");
+    assert.equal(receipt.steps[0].region_id, "region-2");
+  };
+  verify(compactBatchReceipt(normalized, 256));
+  const result = { ...tool("batch", normalized), toolName: "music_batch" };
+  verify(JSON.parse(wireText(shortenToolResult(result, 256))));
+  const turns = [user("older"), assistant(call("batch", "music_batch", { steps: calls })), result, assistant(block("ok")),
+    user("latest"), assistant(block("ok"))];
+  verify(JSON.parse(wireText(foldOlderTurns(turns, 1)[2])));
+});
+
+test("the local engine reports a partial batch and permits only the skipped write on continuation", async t => {
+  let task;
+  const root = await temp(t, () => task?.close());
+  const { openTask } = await runtime();
+  const open = () => openTask(root, resources, process.execPath);
+  task = await open();
+  const track = (await task.add("批次贝斯", "gm.piano")).addedTrack;
+  const before = await task.summary();
+  const create = { action: "create_track", kind: "midi", name: "未执行轨" };
+  const gain = { action: "update", track_id: track, volume_db: -8 };
+  const model = await modelServer(t, (res, _, n) => {
+    if (n === 1) return invokeTool(res, "batch-partial", "music_batch", { steps: [
+      { op: "music_mix", ...gain },
+      { op: "music_mix", action: "update", track_id: "no-such-track", volume_db: -5 },
+      { op: "music_create_track", ...create },
+    ] });
+    if (n === 2) return fault(res, 401, { message: "stop after partial batch" });
+    if (n === 3) return invokeTool(res, "read-summary", "music_inspect", { view: "summary" });
+    if (n === 4) return invokeTool(res, "duplicate-gain", "music_mix", gain);
+    if (n === 5) return invokeTool(res, "skipped-create", "music_arrange", create);
+    return answer(res, "已核对");
+  });
+  const ask = () => task.chat("分批编辑工程", model.config, () => {});
+  await assert.rejects(ask(), error => {
+    assert.equal(error.failure.writeState, "confirmed");
+    assert.equal(error.failure.confirmedRevision, before.revision + 1);
+    return true;
+  });
+  const body = JSON.parse(wireText(model.requests[1].request.messages.at(-1)));
+  assert.deepEqual(body.completed_step_indexes, [0]);
+  assert.deepEqual(body.failed_step_indexes, [1]);
+  assert.deepEqual(body.skipped_step_indexes, [2]);
+  assert.deepEqual(body.unknown_step_indexes, []);
+  assert.deepEqual((await task.summary()).tracks.map(t => t.name), ["批次贝斯"]);
+  await task.close();
+  task = await open();
+  await ask();
+  assert.match(wireText(model.requests[4].request.messages.at(-1)), /ptc_write_already_dispatched/);
+  const after = await task.summary();
+  assert.deepEqual(after.tracks.map(t => t.name), ["批次贝斯", "未执行轨"]);
+  assert.equal(after.tracks[0].mix.volume_db, -8);
 });

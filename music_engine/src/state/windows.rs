@@ -236,6 +236,13 @@ impl Target {
         Ok(target)
     }
     pub fn stage(&self) -> Res<(Stage<'_>, File)> {
+        self.stage_with_open_error(|_| "atomic_open_failed".into())
+    }
+
+    pub fn stage_with_open_error(
+        &self,
+        open_error: impl Fn(io::Error) -> String,
+    ) -> Res<(Stage<'_>, File)> {
         let temp = self.path.with_file_name(format!(".hme-{}.tmp", unique()));
         let f = OpenOptions::new()
             .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
@@ -243,8 +250,8 @@ impl Target {
             .share_mode(FILE_SHARE_READ)
             .custom_flags(FILE_FLAG_WRITE_THROUGH)
             .open(temp)
-            .map_err(|_| "atomic_open_failed")?;
-        let writer = f.try_clone().map_err(|_| "atomic_open_failed")?;
+            .map_err(&open_error)?;
+        let writer = f.try_clone().map_err(open_error)?;
         Ok((
             Stage {
                 target: self,

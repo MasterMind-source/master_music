@@ -3,7 +3,7 @@ import { PresetPicker, PresetMark, presetName, type Preset } from "./preset-pick
 import { Icon } from "./ui-icon";
 import { ModelPopover } from "./model-popover";
 import { ProviderModelEditor } from "./provider-model-editor";
-import { defaultEffortForModel, type ModelPick } from "./composer-options";
+import { defaultEffortForModel, modelRoleHint, type ModelPick } from "./composer-options";
 import {
   ResourceSettings,
   tabLabels,
@@ -273,6 +273,9 @@ export function ModelSettings({
                     <div><h3>模型供应商</h3><p>{provider && modelId ? `此对话使用 ${provider.name} · ${modelId}` : "为当前对话选择模型，或设置新对话的默认连接。"}</p></div>
                     <button className="settings-primary" onClick={()=>{form();setStep("pick")}}>添加提供商</button>
                   </div>
+                  <p className="model-guidance-banner">
+                    <strong>模型选型建议：</strong>深度完整编曲与复杂多轨创作优先推荐 <code>gpt-6.3-astra</code>（乐句连贯与织体设计更强）；日常局部改轨、混音微调可选 <code>sol</code> 系列以获得更快响应。
+                  </p>
                   {provider && modelId && (
                     <section className="audio-capability-card" aria-label="原生音频能力状态">
                       <div className="audio-capability-head">
@@ -321,7 +324,20 @@ export function ModelSettings({
                             {isDefault && <span>新对话默认</span>}
                           </div>
                           <small>{labels[p.protocol]} · {p.envFile ? ".env 凭据" : p.hasApiKey ? "已保存密钥" : "未配置密钥"}</small>
-                          <p>{new URL(p.baseUrl).host} · {p.modelId}</p>
+                          <p>
+                            {new URL(p.baseUrl).host} · {p.modelId}
+                            {(() => {
+                              const hint = modelRoleHint(p.modelId);
+                              return hint ? (
+                                <em
+                                  className={hint.recommended ? "model-role-badge model-role-recommended" : "model-role-badge"}
+                                  title={hint.detail}
+                                >
+                                  {hint.badge}
+                                </em>
+                              ) : null;
+                            })()}
+                          </p>
                           {p.notes && <p className="provider-note">{p.notes}</p>}
                           {providerTests[p.id] && (
                             <small role="status" className={providerTests[p.id].ok ? "provider-test-ok" : "settings-error"}>

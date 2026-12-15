@@ -108,6 +108,9 @@ test("V2.3a partial failure and timeout require a current unscoped summary befor
   for (const [params, body] of [
     [{ view: "track_detail" }, { session_id: "project", revision: 4, tracks: [] }],
     [{ track_id: "t1" }, { session_id: "project", revision: 4, tracks: [] }],
+    [{ view: "summary", track_ids: ["t1"], include_clips: true },
+      { session_id: "project", revision: 4, tracks: [{ track_id: "t1", clips: [] }] }],
+    [{ view: "summary", track_name: "Piano" }, { session_id: "project", revision: 4, tracks: [] }],
     [{}, { session_id: "another", revision: 4, tracks: [] }],
     [{}, { session_id: "project", revision: 2, tracks: [] }],
     [{}, { session_id: "project", tracks: [] }],
@@ -115,7 +118,10 @@ test("V2.3a partial failure and timeout require a current unscoped summary befor
     await call("music_inspect", "inspect_view", params, body);
     assert.equal(memory.snapshot().recovery_required, true);
   }
-  await call("music_inspect", "inspect_view", {}, { session_id: "project", revision: 4, tracks: [] });
+  assert.equal((await write()).error_code, "recovery_required");
+  assert.equal(writes, 0);
+  await call("music_inspect", "inspect_view", { view: "summary", include_clips: true },
+    { session_id: "project", revision: 4, tracks: [] });
   assert.equal(memory.snapshot().recovery_required, undefined);
   assert.equal((await write()).error_code, "timeout");
   assert.equal((await write()).error_code, "recovery_required");

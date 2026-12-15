@@ -282,6 +282,13 @@ impl Target {
     }
 
     pub fn stage(&self) -> Res<(Stage<'_>, File)> {
+        self.stage_with_open_error(|_| "atomic_open_failed".into())
+    }
+
+    pub fn stage_with_open_error(
+        &self,
+        open_error: impl Fn(std::io::Error) -> String,
+    ) -> Res<(Stage<'_>, File)> {
         let name = c_name(OsStr::new(&format!(".hme-{}.tmp", unique())))?;
         let fd = unsafe {
             libc::openat(
@@ -292,7 +299,7 @@ impl Target {
             )
         };
         if fd < 0 {
-            return err("atomic_open_failed");
+            return Err(open_error(std::io::Error::last_os_error()));
         }
         Ok((
             Stage {

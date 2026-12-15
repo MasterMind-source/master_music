@@ -48,6 +48,15 @@ export type CompositionDelivery = {
   saved: boolean;
   formAudit: "complete" | "failed" | "pending";
 };
+export type ProjectResultSnapshot = {
+  title?: string;
+  revision: number;
+  trackCount: number;
+  barCount: number;
+  bpm: number;
+  numerator: number;
+  denominator: number;
+};
 export type TurnActivity = {
   skills?: TurnSkillRef[];
   startedAt: number;
@@ -56,6 +65,7 @@ export type TurnActivity = {
   tools: ChatToolEvent[];
   corrections: string[];
   delivery?: CompositionDelivery;
+  projectResult?: ProjectResultSnapshot;
 };
 export type SyncState = {
   activeActivity?: TurnActivity;
@@ -79,13 +89,21 @@ export type ContextUsage = {
   compactedCount: number;
   lastCompactedAt?: number;
 };
-export type ChatFailure = {
+export type ChatSettlement = {
+  phase?: "request_sent" | "headers" | "first_event" | "streaming" | "settled";
+  writeState?: "none" | "confirmed" | "uncertain";
+  confirmedRevision?: number;
+  attempts?: number;
+  elapsedMs?: number;
+  suggestion?: string;
+};
+export type ChatFailure = ChatSettlement & {
   code: string;
   message: string;
   retryable: boolean;
   resume?: boolean;
 };
-export type TurnOutcome = {
+export type TurnOutcome = ChatSettlement & {
   activity?: TurnActivity;
   status: "completed" | "aborted" | "failed";
   text: string;

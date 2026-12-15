@@ -1,7 +1,7 @@
 import { createSkillStore, createTurnSkills, musicSkillTool } from "../../music_agent_core/packages/pi-core/src/skills.ts";
 import type { CreationMode } from "./composer-options";
 import { lifecycle } from "./lifecycle.ts";
-import { confirmedGainReply, exactGainEdit, hasGainAutomation, matchesVelocityPlan, missingReceipt, requestedGain, requestedVelocity, type Operation, type TurnSnapshot } from "./chat-verification.ts";
+import { confirmedGainReply, exactGainEdit, hasGainAutomation, isBatchMixUpdate, matchesVelocityPlan, missingReceipt, requestedGain, requestedVelocity, type Operation, type TurnSnapshot } from "./chat-verification.ts";
 import { hasWriteFingerprint, programTool, PROGRAM, runProgram, writeFingerprint } from "./ptc.ts";
 import { fork, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -15,11 +15,9 @@ import { normalizeBatchSteps } from "../../music_agent_core/packages/pi-core/src
 import { isReadOnlyMusicTool } from "../../music_agent_core/packages/pi-core/src/tool-read-policy.ts";
 import { needsRecovery } from "../../music_agent_core/packages/pi-core/src/memory-sync.ts";
 import {
-  compactHistory,
   contextUsage,
   emptyHistory,
   estimateTokens,
-  foldOlderTurns,
   loadChatHistory,
   manualEditPrefix,
   normalizeProtocol,
@@ -34,15 +32,18 @@ import {
   type ContextAnchors,
   type HistoryMessage,
 } from "./context-manager.ts";
+import { batchSteps, compactBatchReceipt, compactHistory, foldOlderTurns } from "./context-optimizer.ts";
 import type { ChatReply } from "./desktop-types.ts";
 import type { ReplyStyleId } from "./reply-styles.ts";
 import type {
   EditorSelection,
   ChatFailure,
+  ChatSettlement,
   ChatProgress,
   ChatToolEvent,
   ContextUsage,
   ManualEdit,
+  ProjectResultSnapshot,
   TurnOutcome,
   TurnActivity,
 } from "./sync-types.ts";
@@ -93,7 +94,7 @@ type Turn = {
   cancelWorker?: () => void;
   completion?: Promise<ChatReply>;
 };
-type Terminal = {
+type Terminal = ChatSettlement & {
   type: "done" | "aborted" | "failure";
   text?: string;
   history?: HistoryMessage[];
@@ -112,13 +113,14 @@ type ToolSettlement = {
   };
   result?: HistoryMessage;
   uncertainWrite?: boolean;
+  partialBatch?: boolean;
   wrote?: boolean;
 };
 const tools = Object.entries(v2ToolSchemas).map(([name, parameters]) => ({
   name,
   parameters,
   description: name === "music_project"
-    ? "Manage this desktop task’s timeline and checkpoints. Available actions: save, set_timeline (optional meter_map on an empty Lite project before adding tracks, first point at beat 0 matching numerator/denominator), checkpoint_save, checkpoint_list, checkpoint_restore, cherry_pick. The desktop owns the project lifecycle."
+    ? "Manage this desktop task’s timeline and checkpoints. Available actions: save, set_timeline (bpm, numerator, denominator, optional meter_map on an empty Lite project before adding tracks, first point at beat 0 matching numerator/denominator), checkpoint_save, checkpoint_list, checkpoint_restore, cherry_pick. The desktop owns the project lifecycle."
     : v2ToolDescriptions[name as keyof typeof v2ToolDescriptions],
 }));
 
@@ -131,6 +133,7 @@ function unscopedSummary(
     (params.view === "summary" || params.view === undefined) &&
     ![
       "track_id",
+      "track_ids",
       "track_name",
       "start_bar",
       "end_bar",
@@ -143,11 +146,33 @@ function unscopedSummary(
 }
 function failureError(failure: ChatFailure, text?: string) {
   return Object.assign(Error(failure.message), {
+    ...failure,
+    failure,
     text,
-    code: failure.code,
-    retryable: failure.retryable,
-    resume: failure.resume,
   });
+}
+
+function writeSummary({ writeState, confirmedRevision }: ChatSettlement) {
+  const confirmed = confirmedRevision === undefined ? "" : `已写入 r${confirmedRevision}`;
+  if (writeState === "uncertain") return confirmed ? confirmed + "，后续待核对。" : "写入结果待核对。";
+  if (writeState === "confirmed") return (confirmed || "已确认写入") + "。";
+  return "本轮未写入工程。";
+}
+
+function batchOperation(step: Record<string, unknown>): Operation {
+  const { op, ...args } = step;
+  if (isBatchMixUpdate(step)) return { name: "music_mix", arguments: { ...args, action: "update" } };
+  const legacy: Record<string, [string, string]> = {
+    music_create_track: ["music_arrange", "create_track"],
+    music_bind_sound: ["music_sound", "bind"],
+    music_midi_edit: ["music_arrange", "edit_midi"],
+    music_midi_range_replace: ["music_revise", "range_replace"],
+    music_save_verify: ["music_project", "save"],
+    music_set_timeline: ["music_project", "set_timeline"],
+  };
+  const name = String(op);
+  const alias = Object.hasOwn(legacy, name) ? legacy[name] : undefined;
+  return alias ? { name: alias[0], arguments: { ...args, action: alias[1] } } : { name, arguments: args };
 }
 
 function confirmedVolume(name: string, args: Record<string, unknown>, body: Record<string, unknown>) {
@@ -167,17 +192,19 @@ export async function createDesktopChat(
   resources: string,
   runtime: string,
   invoke: Invoke,
-  snapshot: (selection?: EditorSelection) => Promise<{ revision: number; selection?: HistoryMessage["selection"] }>,
+  snapshot: (selection?: EditorSelection) => Promise<{ revision: number; session_id?: string; selection?: HistoryMessage["selection"] }>,
   getAnchors: () => Promise<ContextAnchors>,
   onEdit?: (revision?: number) => void,
   onToolEvent?: (event: ChatToolEvent) => void,
   getManualEdits?: (revision: number) => ManualEdit[],
   ackManualEdits?: (throughSeq: number) => Promise<void>,
   onSyncChange?: () => void,
+  projectResult?: (revision: number, sessionId?: string) => Promise<ProjectResultSnapshot | undefined>,
 ) {
   const file = path.join(root, "desktop-chat.json");
   const receiptFile = path.join(root, "desktop-chat-pending.json");
-  type Receipt = { turnId: string; text: string; selection?: HistoryMessage["selection"]; next?: ChatHistory; ptcRecovery?: ChatHistory["ptcRecovery"] };
+  type Receipt = { turnId: string; text: string; selection?: HistoryMessage["selection"]; next?: ChatHistory;
+    ptcRecovery?: ChatHistory["ptcRecovery"]; settlement?: ChatSettlement };
   let historyNotice: string | undefined;
   let chatBlocked: string | undefined;
   let receipt: Receipt | undefined;
@@ -208,13 +235,17 @@ export async function createDesktopChat(
   if (!chatBlocked && receipt && receipt.turnId !== history.lastCommittedTurnId) {
     pendingSave = receipt.next ?? {
       ...history, lastCommittedTurnId: receipt.turnId,
-      interruptedWrite: { turnId: receipt.turnId, request: receipt.text },
+      interruptedWrite: receipt.settlement?.writeState === "confirmed" || receipt.settlement?.writeState === "none"
+        ? history.interruptedWrite : { turnId: receipt.turnId, request: receipt.text },
       ptcRecovery: receipt.ptcRecovery,
       messages: [...history.messages, { ...userMessage(receipt.text), selection: receipt.selection }],
-      lastTurnOutcome: { status: "failed", text: "", failure: {
-        code: "write_interrupted", retryable: false, resume: true,
-        message: "上次工程写入的结果未确认，请核对当前工程后继续。",
-      } },
+      lastTurnOutcome: { ...receipt.settlement, writeState: receipt.settlement?.writeState ?? "uncertain",
+        status: "failed", text: "", failure: {
+          ...receipt.settlement, writeState: receipt.settlement?.writeState ?? "uncertain",
+          code: "write_interrupted", retryable: false, resume: true,
+          message: receipt.settlement ? "上轮中断。" + writeSummary(receipt.settlement) : "上次工程写入的结果未确认，请核对当前工程后继续。",
+          suggestion: "请核对工程状态后继续。",
+        } },
     };
   }
   // A receipt survives a restart. Completing it never calls the model or a music tool.
@@ -355,14 +386,6 @@ export async function createDesktopChat(
     let savedCompositionRevision = false;
     let formAudit: NonNullable<TurnActivity["delivery"]>["formAudit"] = "pending";
     function observeDelivery(name: string, args: Record<string, unknown>, result: Record<string, unknown>) {
-      if (name === "music_batch" && Array.isArray(result.steps)) {
-        const calls = normalizeBatchSteps(args.steps);
-        for (const step of result.steps) {
-          const call = calls[step?.index];
-          if (call && step.response) observeDelivery(String(call.op), call, { status: "succeeded", ...step.response });
-        }
-        return;
-      }
       const { action, mode } = args;
       const success = result.status === "succeeded" && !result.error_code;
       if (name === "music_analyze" && mode === "form_audit") formAudit = success ? "complete" : "failed";
@@ -386,7 +409,7 @@ export async function createDesktopChat(
       }
       if (turn.activity.delivery) turn.activity.delivery = { saved: savedCompositionRevision, formAudit };
     }
-    let initialSnapshot: TurnSnapshot | undefined;
+    let initialSnapshot: (TurnSnapshot & { session_id?: string }) | undefined;
     let velocityEdit: ReturnType<typeof requestedVelocity>;
     let resumedGainReply: string | undefined;
     let terminal: Terminal = { type: "aborted" };
@@ -396,6 +419,10 @@ export async function createDesktopChat(
     const settlements: ToolSettlement[] = [];
     let workerStarted = false;
     let markedWrite = false;
+    let confirmedRevision: number | undefined;
+    let snapshotRevision: number | undefined;
+    let recoveredRevision: number | undefined;
+    let requestSettlement: ChatSettlement = {};
     let interruptedWrite = history.interruptedWrite;
     let selection: HistoryMessage["selection"];
     const completedProgramWrites = new Set<string>();
@@ -403,12 +430,13 @@ export async function createDesktopChat(
     const writtenPrograms = new Set<string>();
     const confirmedWrites: ConfirmedWrite[] = [];
     const confirmedReads: Operation[] = [];
+    const confirmedBatchSteps: Operation[] = [];
     let recoveringWrites = false;
     let turnSkills: ReturnType<typeof createTurnSkills> | undefined;
     let resumedRecovery = false;
     let recoveryRequest = text;
-    function recoveryRecord(dispatched?: { key: string; program?: string }): ChatHistory["ptcRecovery"] {
-      const writes = [...new Set([...completedProgramWrites, ...directlyWritten, ...(dispatched ? [dispatched.key] : [])])];
+    function recoveryRecord(dispatched?: { keys: string[]; program?: string }): ChatHistory["ptcRecovery"] {
+      const writes = [...new Set([...completedProgramWrites, ...directlyWritten, ...(dispatched?.keys ?? [])])];
       if (writes.length) return {
         request: recoveryRequest,
         lastRequest: text === recoveryRequest ? undefined : text,
@@ -465,6 +493,7 @@ export async function createDesktopChat(
               }));
             }
           }
+          recoveredRevision = recovery.receipts?.at(-1)?.revision;
           confirmedReads.push(...(recovery.reads ?? []));
           const edit = options.readOnly ? undefined : exactGainEdit(recoveryRequest, state);
           const prior = edit && confirmedWrites.find(write => write.requested_gain && write.track_id === edit.track.track_id);
@@ -572,6 +601,7 @@ export async function createDesktopChat(
         : missingReceipt(requirement, terminal.text ?? partial, initialSnapshot, [
             ...(!turn.activity.corrections.length ? confirmedReads : []),
             ...confirmed.map(s => s.call),
+            ...confirmedBatchSteps,
           ]);
       if (missing) {
         // Do not persist an unsupported success claim as evidence for future turns.
@@ -591,32 +621,48 @@ export async function createDesktopChat(
       message: "对话进程已退出",
       retryable: true,
     };
-    if (settlements.some((settled) => settled.wrote || settled.uncertainWrite))
-      failure.resume = true;
+    const latestConfirmed = confirmedRevision ?? recoveredRevision;
+    const uncertainWrite = settlements.some(item => item.uncertainWrite) || !!interruptedWrite;
+    const wrote = settlements.some(item => item.wrote) || latestConfirmed !== undefined;
+    const resultSettlement: ChatSettlement = {
+      phase: terminal.phase ?? terminal.failure?.phase ?? requestSettlement.phase,
+      attempts: terminal.attempts ?? terminal.failure?.attempts ?? requestSettlement.attempts,
+      elapsedMs: terminal.elapsedMs ?? terminal.failure?.elapsedMs ?? requestSettlement.elapsedMs,
+      writeState: uncertainWrite ? "uncertain" : wrote ? "confirmed" : "none",
+      confirmedRevision: latestConfirmed,
+      suggestion: uncertainWrite ? "请先核对当前工程，再继续未完成的步骤。" :
+        terminal.failure?.suggestion ?? (wrote && status === "failed" ? "请按回执继续剩余步骤。" : undefined),
+    };
+    Object.assign(failure, resultSettlement);
+    if (wrote || uncertainWrite) failure.resume = true;
+    if (status === "failed") failure.message += " " + writeSummary(resultSettlement);
     const answer = terminal.text ?? partial;
-    if (
-      status === "failed" &&
-      !settlements.length &&
-      !answer && failure.code !== "missing_tool_receipt" && failure.code !== "model_output_limit" &&
-      (terminal.compaction?.count ?? 0) <= (history.compaction?.count ?? 0)
-    )
-      reportFailure();
+    const emptyFailure = status === "failed" && !settlements.length && !answer &&
+      failure.code !== "missing_tool_receipt" && failure.code !== "model_output_limit" &&
+      (terminal.compaction?.count ?? 0) <= (history.compaction?.count ?? 0);
     turn.activity.durationMs = Date.now() - turn.activity.startedAt;
+    if (projectResult && snapshotRevision !== undefined && resultSettlement.writeState === "confirmed" &&
+        (status === "completed" || status === "aborted" ||
+          ["model_ttfb_timeout", "model_idle_timeout"].includes(failure.code))) {
+      const result = await projectResult(snapshotRevision, initialSnapshot?.session_id).catch(() => undefined);
+      if (result?.revision === snapshotRevision) turn.activity.projectResult = result;
+    }
     const outcome: TurnOutcome = {
+      ...resultSettlement,
       status,
       text: answer,
       activity: turn.activity,
       ...(status === "failed" ? { failure } : {}),
     };
     const lastEdit = status === "completed" ? manualEdits.at(-1) : undefined;
-    const current = settleHistory(
+    const current = emptyFailure ? [] : settleHistory(
       terminal.current ?? [userMessage(text)],
       settlements,
       terminal.type !== "done" && status !== "completed",
       status === "aborted" || failure.code === "model_output_limit" ? answer : "",
     );
     if (selection && current[0]?.role === "user") current[0] = { ...current[0], selection };
-    const unfinishedWrites = status !== "completed" || settlements.some(s => s.uncertainWrite ||
+    const unfinishedWrites = status !== "completed" || settlements.some(s => s.uncertainWrite || s.partialBatch ||
       s.call.name === PROGRAM && s.wrote && s.result?.isError);
     const next: ChatHistory = {
       ...history,
@@ -649,11 +695,13 @@ export async function createDesktopChat(
         pendingSave = next;
         // If even this fails, the pre-dispatch receipt still fences replay after restart.
         await writeJsonAtomic(receiptFile, { turnId: turn.id, text, next }).catch(() => {});
-        const problem = { code: "history_save_pending", retryable: false,
-          message: "工程操作可能已生效，聊天记录未保存。请补存记录，无需重新执行。" };
+        const problem = { ...resultSettlement, code: "history_save_pending", retryable: false,
+          message: writeSummary(resultSettlement) + " 聊天记录待补存。",
+          suggestion: "请补存聊天记录，无需重新执行工程操作。" };
         options.onProgress?.({ type: "failure", failure: problem });
         throw failureError(problem, answer);
       }
+      if (emptyFailure) reportFailure();
       if (status === "aborted")
         return {
           paused: true,
@@ -693,8 +741,22 @@ export async function createDesktopChat(
       // evidence after a mix edit. Fence it by the actual head, just like save.
       const revisionScoped = (name: string, args: Record<string, unknown>) =>
         isSave(name, args) || (name === "music_analyze" && args.mode === "stem_audit");
-      const dispatchKey = (name: string, args: Record<string, unknown>, revision: number) =>
-        writeFingerprint(name, revisionScoped(name, args) ? { ...args, saving_revision: revision } : args);
+      const dispatchKey = (name: string, args: Record<string, unknown>, revision: number) => {
+        const { session_id: _session, operation_id: _operation, ...params } = args;
+        if (name === "music_arrange" && params.action === "create_track") params.kind ??= "midi";
+        return writeFingerprint(name, revisionScoped(name, params) ? { ...params, saving_revision: revision } : params);
+      };
+      function dispatchedBefore(keys: ReadonlySet<string>, name: string, args: Record<string, unknown>, revision: number) {
+        const key = dispatchKey(name, args, revision);
+        return hasWriteFingerprint(keys, key, name, args) ||
+          keys.has(writeFingerprint(name, revisionScoped(name, args) ? { ...args, saving_revision: revision } : args));
+      }
+      function batchOperations(steps: Record<string, unknown>[]): Operation[] {
+        return steps.flatMap(step => {
+          const op = batchOperation(step);
+          return op.name === "music_batch" ? batchOperations(normalizeBatchSteps(op.arguments.steps)) : [op];
+        });
+      }
       let programCalls = 0, programSteps = 0;
       const pendingCorrections = new Map<number, { text: string; resolve(): void; reject(error: Error): void }>();
       let cancelTimer: ReturnType<typeof setTimeout> | undefined;
@@ -781,6 +843,12 @@ export async function createDesktopChat(
                 const track = initialSnapshot?.tracks?.find(t => t.track_id === confirmed.call.arguments.track_id);
                 stage("已完成" + (track ? "「" + track.name + "」的修改" : "工程修改") + "，等待模型响应");
               } else stage(event.message);
+              break;
+            }
+            case "request-phase": {
+              const { phase, lastPhase, attempts, elapsedMs } = event;
+              requestSettlement = { phase: lastPhase ?? phase, attempts, elapsedMs };
+              recordStage("model-phase", { phase, lastPhase, attempts, elapsedMs });
               break;
             }
             case "timing":
@@ -871,20 +939,16 @@ export async function createDesktopChat(
             if (++programSteps > 256) throw Error("ptc_turn_call_limit");
             if (!Object.hasOwn(v2ToolSchemas,name) || name==="music_batch") throw Error("ptc_use_individual_music_tools");
             const key = !isReadOnlyMusicTool(name,args) ? dispatchKey(name,args,next) : undefined;
-            if (key && (hasWriteFingerprint(completedProgramWrites, key, name, args) ||
-                (recoveringWrites && hasWriteFingerprint(directlyWritten, key, name, args))))
+            if (key && (dispatchedBefore(completedProgramWrites, name, args, next) ||
+                dispatchedBefore(directlyWritten, name, args, next)))
               throw Error("ptc_write_already_dispatched: inspect state and resume remaining steps");
             let body: Record<string,unknown> | undefined;
             const subId = randomUUID();
             next = await handleTool({name,id:subId,params:args,correction:m.correction},next,
               {id:m.id,sourceKey,accept:value=>{body=value}});
             const sub = settlements[settlements.length-1];
-            if (key && sub.wrote) {
-              completedProgramWrites.add(key);
-              if (!revisionScoped(name, args)) writtenPrograms.add(sourceKey);
-              entry.wrote = true;
-            }
-            if (sub.uncertainWrite) entry.uncertainWrite=true;
+            entry.wrote ||= sub.wrote;
+            entry.uncertainWrite ||= sub.uncertainWrite;
             receipts.push({step:receipts.length+1,tool:name,action:String(args.action??args.view??"").slice(0,64),
               ...(typeof args.track_id==="string"?{track_id:args.track_id.slice(0,128)}:{}),
               revision:next,status:body?.status,error_code:body?.error_code,
@@ -897,7 +961,7 @@ export async function createDesktopChat(
           });
         } catch(e) {error = String((e as Error).message).slice(0,400)}
         finally {programAbort=undefined}
-        if (error && entry.wrote) recoveringWrites = true;
+        if (error && (entry.wrote || entry.uncertainWrite)) recoveringWrites = true;
         const result = {status:error?"failed":"succeeded",...(error?{error_code:error,partial_write:!!entry.wrote}:{output}),steps:receipts};
         entry.result={role:"toolResult",toolCallId:m.id,toolName:PROGRAM,content:[{type:"text",text:JSON.stringify(result)}],isError:!!error,timestamp:Date.now()};
         toolEvent({...event,phase:error?"error":"done",durationMs:Date.now()-event.startedAt,...(error?{errorCode:error}:{})});
@@ -920,8 +984,13 @@ export async function createDesktopChat(
         const saving = isSave(m.name, params);
         const writeKey = write ? dispatchKey(m.name, params, expected) : undefined;
         const gainTrack = initialSnapshot && !turn.activity.corrections.length ? requestedGain(text, initialSnapshot).track : undefined;
-        const gainSteps = m.name === "music_mix" ? [params] : m.name === "music_batch"
-          ? params.steps.filter((s: Record<string, unknown>) => s.op === "music_mix_update" || s.op === "mix_update") : [];
+        const batch = m.name === "music_batch";
+        const steps = batch ? params.steps as Record<string, unknown>[] : [];
+        const operations = batchOperations(steps);
+        const batchWrites = operations.filter(op => !isReadOnlyMusicTool(op.name, op.arguments));
+        const gainSteps = (batch ? operations : [{ name: m.name, arguments: params }])
+          .filter(op => op.name === "music_mix" && (op.arguments.action ?? "update") === "update")
+          .map(op => op.arguments);
         const entry: ToolSettlement = {
           parentProgram:program?.id,
           call: {
@@ -951,7 +1020,8 @@ export async function createDesktopChat(
         };
         stage(event.label);
         toolEvent({ ...event, phase: "start" });
-        let body;
+        let body: Record<string, any>;
+        let dispatched = false;
         let skillContent: string | undefined;
         try {
           if (localSkill) {
@@ -976,8 +1046,14 @@ export async function createDesktopChat(
               (params.expected_revision === undefined || params.expected_revision === expected) &&
               params.session_id === undefined && !interruptedWrite) {
             body = { status: "succeeded", revision: expected, no_op_reason: "revision_already_saved" };
-          } else if (!program && writeKey && (hasWriteFingerprint(completedProgramWrites, writeKey, m.name, params) ||
-            (recoveringWrites && (m.name === "music_batch" || hasWriteFingerprint(directlyWritten, writeKey, m.name, params))))) {
+          } else if (!program && writeKey && (dispatchedBefore(completedProgramWrites, m.name, params, expected) ||
+            (recoveringWrites && (batch || dispatchedBefore(directlyWritten, m.name, params, expected))) ||
+            batchWrites.some(({ name, arguments: args }, index) => {
+              // An earlier batch write can move the head before a save or stem audit.
+              const head = index > 0 && revisionScoped(name, args) ? args.expected_revision : expected;
+              return typeof head === "number" && (dispatchedBefore(completedProgramWrites, name, args, head) ||
+                dispatchedBefore(directlyWritten, name, args, head));
+            }))) {
             body = { status: "rejected", error_code: "ptc_write_already_dispatched", retryable: false,
               recovery_hint: "inspect receipts and dispatch remaining individual steps" };
           } else if (write && interruptedWrite) {
@@ -985,23 +1061,28 @@ export async function createDesktopChat(
               recovery_hint: "read_current_session_summary_before_any_write" };
           } else {
             if (writeKey) {
-              const record = recoveryRecord({ key: writeKey, program: revisionScoped(m.name, params) ? undefined : program?.sourceKey });
-              await writeJsonAtomic(receiptFile, { turnId: turn.id, text, selection, ptcRecovery: record });
+              const keys = [writeKey, ...batchWrites.map(op => dispatchKey(op.name, op.arguments, expected))];
+              const record = recoveryRecord({ keys, program: revisionScoped(m.name, params) ? undefined : program?.sourceKey });
+              await writeJsonAtomic(receiptFile, { turnId: turn.id, text, selection, ptcRecovery: record,
+                settlement: { writeState: "uncertain", confirmedRevision } });
               markedWrite = true;
             }
             if (turn.cancelled || (m.correction ?? 0) < correction) {
               body = {status:"rejected",error_code:"plan_superseded"};
-            } else body = await invoke(m.name, params, write ? expected : params.expected_revision);
+            } else {
+              dispatched = true;
+              body = await invoke(m.name, params, write ? expected : params.expected_revision);
+            }
           }
         } catch (error) {
           body = {
-            status: write && markedWrite ? "uncertain" : "failed",
-            error_code: write && markedWrite
+            status: write && dispatched ? "uncertain" : "failed",
+            error_code: write && dispatched
               ? "write_outcome_uncertain"
               : localSkill ? (error as Error).message : write ? "write_not_started" : "tool_request_failed",
-            error_category: write && markedWrite ? "uncertain" : "tool",
+            error_category: write && dispatched ? "uncertain" : "tool",
             retryable: false,
-            ...(write && markedWrite
+            ...(write && dispatched
               ? {
                   recovery_hint:
                     "read_current_session_summary_before_any_write",
@@ -1010,13 +1091,85 @@ export async function createDesktopChat(
             error: (error as Error).message,
           };
         }
-        observeDelivery(m.name, params, body);
-        const isError = body.status !== "succeeded" || !!body.error_code;
-        const uncertainWrite = write && needsRecovery(body);
+        let isError = body.status !== "succeeded" || !!body.error_code || body.partial_failure === true;
+        let batchRevision: number | undefined;
+        let batchWrote = false;
+        let batchUncertain = false;
+        function settleBatch(calls: Record<string, unknown>[], receipt: Record<string, any>, initial: number) {
+          let head = initial;
+          const indexed = batchSteps(calls, receipt, dispatched);
+          const normalized = indexed.map(({ index, status, response }) => {
+            const { name, arguments: args } = batchOperation(calls[index]);
+            const stepWrites = !isReadOnlyMusicTool(name, args);
+            const responseRevision = response.revision_confirmed !== false &&
+              Number.isSafeInteger(response.revision) && Number(response.revision) >= head
+              ? Number(response.revision) : undefined;
+            const key = dispatchKey(name, args, revisionScoped(name, args) && status === "succeeded"
+              ? responseRevision ?? head : head);
+            const changed = !response.no_op_reason && !(args.action === "adjust_velocity" && response.notes_changed === 0);
+            let detail = response;
+            if (name === "music_batch" && (Array.isArray(response.steps) || status === "unknown" || status === "succeeded")) {
+              const nested = settleBatch(normalizeBatchSteps(args.steps), response, head);
+              detail = nested;
+              head = Math.max(head, batchRevision ?? head);
+              if (nested.unknown_step_indexes.length) status = "unknown";
+              else if (status === "unknown" && Array.isArray(response.steps)) status = "failed";
+            } else if (stepWrites && status === "unknown") {
+              batchUncertain = true;
+            } else if (status === "succeeded") {
+              observeDelivery(name, args, { ...response, status });
+              confirmedBatchSteps.push({ name, arguments: args });
+              if (stepWrites && changed) {
+                batchWrote = true;
+                if (responseRevision !== undefined) {
+                  head = responseRevision;
+                  batchRevision = head;
+                  const volume = confirmedVolume(name, args, response);
+                  confirmedWrites.push({ tool: name, action: String(args.action ?? "").slice(0, 64), revision: head,
+                    track_id: typeof args.track_id === "string" ? args.track_id.slice(0, 128) : undefined,
+                    volume_db: volume });
+                }
+              }
+            }
+            if (stepWrites && (status === "unknown" || status === "succeeded" && changed))
+              completedProgramWrites.add(key);
+            return { index, response: { ...detail, status, op: calls[index].op,
+              clip_id: detail.clip_id ?? args.clip_id, region_id: detail.region_id ?? args.region_id } };
+          });
+          const positions = (status: string) => normalized.flatMap(step => step.response.status === status ? [step.index] : []);
+          return { ...receipt, steps: normalized,
+            completed_step_indexes: positions("succeeded"),
+            failed_step_indexes: positions("failed"),
+            skipped_step_indexes: positions("skipped"),
+            unknown_step_indexes: positions("unknown") };
+        }
+        if (batch) {
+          body = settleBatch(steps, { stop_on_error: params.stop_on_error ?? true, ...body }, expected);
+          if (!isError && body.completed_step_indexes.length !== steps.length) {
+            body.status = "failed";
+            body.partial_failure = true;
+            body.recovery_hint = "inspect receipts and dispatch remaining individual steps";
+            isError = true;
+          }
+          if (writeKey && dispatched && (batchWrote || batchUncertain || body.partial_failure)) {
+            completedProgramWrites.add(writeKey);
+            entry.partialBatch = isError || batchUncertain;
+            recoveringWrites ||= entry.partialBatch;
+          }
+        } else observeDelivery(m.name, params, body);
+        const uncertainWrite = write && (batch ? batchUncertain : body.status !== "rejected" && needsRecovery(body));
         entry.uncertainWrite = uncertainWrite;
-        entry.wrote = write && ((!isError && !body.no_op_reason && !(params.action === "adjust_velocity" && body.notes_changed === 0)) || uncertainWrite);
-        if (!program && writeKey && entry.wrote) directlyWritten.add(writeKey);
-        const result = skillContent ?? slimToolResponse(m.name, body);
+        entry.wrote = write && (batch ? batchWrote :
+          !uncertainWrite && !isError && !body.no_op_reason && !(params.action === "adjust_velocity" && body.notes_changed === 0));
+        if (writeKey && (entry.wrote || uncertainWrite)) {
+          (program ? completedProgramWrites : directlyWritten).add(writeKey);
+          if (program && !revisionScoped(m.name, params)) writtenPrograms.add(program.sourceKey);
+        }
+        if (uncertainWrite) {
+          recoveringWrites = true;
+          interruptedWrite = { turnId: turn.id, request: text };
+        }
+        const result = skillContent ?? (batch ? compactBatchReceipt(body) : slimToolResponse(m.name, body));
         entry.result = {
           role: "toolResult",
           toolCallId: m.id,
@@ -1025,15 +1178,23 @@ export async function createDesktopChat(
           isError,
           timestamp: Date.now(),
         };
-        const acceptedRevision = !isError && typeof body.revision === "number" &&
+        const acceptedRevision = batch ? (
+          batchWrote && !batchUncertain && Number.isSafeInteger(body.revision) && body.revision >= expected
+            ? body.revision : batchRevision
+        ) : !isError && !uncertainWrite && typeof body.revision === "number" &&
           (write || unscopedSummary(m.name, params)) ? body.revision : undefined;
+        if (entry.wrote && acceptedRevision !== undefined) confirmedRevision = acceptedRevision;
+        if (entry.wrote) snapshotRevision = body.revision_confirmed === false
+          ? batchRevision : acceptedRevision;
+        if (batch && entry.wrote && acceptedRevision !== undefined && acceptedRevision !== batchRevision)
+          confirmedWrites.push({ tool: m.name, action: "", revision: acceptedRevision });
         if (acceptedRevision !== undefined && unscopedSummary(m.name, params) && Array.isArray(body.tracks))
           interruptedWrite = undefined;
         const next = acceptedRevision ?? expected;
         if (!isError && saving && acceptedRevision !== undefined) savedAtRevision = acceptedRevision;
         const trackId = typeof params.track_id === "string" ? params.track_id : undefined;
         const volume = !isError ? confirmedVolume(m.name, params, body) : undefined;
-        if (entry.wrote && acceptedRevision !== undefined) confirmedWrites.push({
+        if (!batch && entry.wrote && acceptedRevision !== undefined) confirmedWrites.push({
           tool: m.name,
           action: String(params.action ?? "").slice(0, 64),
           revision: acceptedRevision,
@@ -1050,9 +1211,13 @@ export async function createDesktopChat(
         if (entry.wrote) onEdit?.(next);
         // Close the recovery record after acknowledgement as well as before dispatch.
         // An interrupt while this update is pending retains the conservative dispatch fence.
-        if (markedWrite && entry.wrote && !uncertainWrite) {
-          const record = recoveryRecord(program && writeKey ? { key: writeKey, program: revisionScoped(m.name, params) ? undefined : program.sourceKey } : undefined);
-          await writeJsonAtomic(receiptFile, { turnId: turn.id, text, selection, ptcRecovery: record }).catch(() => {});
+        if (markedWrite && writeKey) {
+          const record = recoveryRecord();
+          const settlement: ChatSettlement = {
+            writeState: interruptedWrite ? "uncertain" : settlements.some(item => item.wrote) ? "confirmed" : "none",
+            confirmedRevision,
+          };
+          await writeJsonAtomic(receiptFile, { turnId: turn.id, text, selection, ptcRecovery: record, settlement }).catch(() => {});
         }
         recordStage("tool-settled", { child: child.pid, call: m.id, tool: m.name,
           success: !isError, wrote: entry.wrote, uncertain: uncertainWrite, revision: next });

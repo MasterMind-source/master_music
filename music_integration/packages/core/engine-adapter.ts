@@ -90,6 +90,8 @@ export class EngineAdapter {
   private undoableMidiRange = false;
   private soundMapping = false;
   private midiRange = false;
+  private exportTrackSelection = false;
+  private exportCancellation = false;
   private pitchBend = false;
   private mixEffectIds: string[] = [];
   private soundRegistryPath?: string;
@@ -226,6 +228,8 @@ export class EngineAdapter {
       this.mixEffectIds = mixCapability?.effect_ids ?? [];
       this.pitchBend = discovery?.midi_pitch_bend?.version === 1;
       this.midiRange = discovery?.midi_export?.range === true;
+      this.exportTrackSelection = discovery?.artifact_export?.track_ids === true;
+      this.exportCancellation = discovery?.artifact_export?.cancel_job === true;
       this.soundMapping = discovery?.sound_mapping?.version === 1;
       if (this.configuredEngineKind !== 'auto') {
         const version = discovery?.engine_version;
@@ -414,6 +418,8 @@ export class EngineAdapter {
   supportsPitchBend(): boolean { return this.pitchBend; }
 
   supportsMidiRange(): boolean { return this.midiRange; }
+  supportsExportTrackSelection(): boolean { return this.exportTrackSelection; }
+  supportsExportCancellation(): boolean { return this.exportCancellation; }
 
   getConfiguredEngineKind(): NonNullable<AdapterOptions['engineKind']> {
     return this.configuredEngineKind;

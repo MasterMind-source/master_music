@@ -1,6 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { mkdtemp, readFile, readdir, rm, stat, writeFile } = require("node:fs/promises");
+const { mkdir, mkdtemp, readFile, readdir, rename, rm, rmdir, stat, writeFile } = require("node:fs/promises");
 const path = require("node:path");
 const { tmpdir } = require("node:os");
 const { referenceChords } = require("./fixtures/reference-audio.cjs");
@@ -573,15 +573,17 @@ test("provider and history write failures preserve pending edits for the next tu
   }
   failRequest = false;
   const history = path.join(root, "desktop-chat.json");
-  // Create the obstruction after the service reads its history and before rename.
-  await assert.rejects(
-    s.chat("写入失败", cfg, () =>
-      require("node:fs").mkdirSync(history, { recursive: true }),
-    ),
-    /EISDIR|EPERM|ENOTEMPTY/,
-  );
+  const backup = history + ".fixture-backup";
+  // Provider failures now persist an outcome. Preserve that file while blocking the next commit.
+  await rename(history, backup);
+  await mkdir(history);
+  try {
+    await assert.rejects(s.chat("写入失败", cfg, () => {}), /EISDIR|EPERM|ENOTEMPTY/);
+  } finally {
+    await rmdir(history);
+    await rename(backup, history);
+  }
   assert.deepEqual((await s.getSyncState()).pendingManualEdits, pending);
-  await rm(history, { recursive: true });
   await s.chat("重试", cfg, () => {});
   assert.deepEqual((await s.getSyncState()).pendingManualEdits, []);
 });

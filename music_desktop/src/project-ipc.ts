@@ -19,7 +19,7 @@ import {
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { PreviewMedia } from "./media";
-import { app, dialog, ipcMain, protocol, shell, type BrowserWindow } from "electron";
+import { app, clipboard, dialog, ipcMain, Notification, protocol, shell, type BrowserWindow, type IpcMainInvokeEvent } from "electron";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { resolveReplyStyle, type ReplyStyleId } from "./reply-styles";
@@ -119,7 +119,9 @@ type Task = {
     destination: string,
     start: number,
     end: number,
+    trackIds?: string[],
   ): Promise<unknown>;
+  cancelExports?(): void;
   regions(track: string, waveform?: boolean): Promise<unknown>;
   addAudio(name: string): Promise<unknown>;
   importAudio(
@@ -429,6 +431,7 @@ export function installProjects(
         }
       }
       await writeFile(manifest, JSON.stringify(data));
+      // Keep all settled outcomes, including the project snapshot from each turn.
       await copyFile(
         path.join(source, "desktop-chat.json"),
         path.join(staging, "desktop-chat.json"),
@@ -871,12 +874,16 @@ export function installProjects(
       return task.regions(args[0], args[1] === true);
     if (
       op === "exportFiles" &&
-      typeof args[0] === "string" && ["wav", "stems", "midi", "daw"].includes(args[0]) &&
+      typeof args[0] === "string" && ["wav", "mp3", "stems", "midi", "daw"].includes(args[0]) &&
       Number.isSafeInteger(args[1]) &&
       Number.isSafeInteger(args[2]) &&
       Number(args[1]) >= 0 &&
       Number(args[2]) > Number(args[1])
     ) {
+      const trackIds = args[3];
+      if (trackIds !== undefined && (!Array.isArray(trackIds) || !trackIds.length ||
+        trackIds.some(id => typeof id !== "string" || !id.trim() || /[\u0000-\u001f\u007f-\u009f]/u.test(id)) ||
+        new Set(trackIds).size !== trackIds.length)) throw Error("无效导出音轨");
       const choice = await dialog.showOpenDialog(window()!, {
         properties: ["openDirectory", "createDirectory"],
       });
@@ -886,6 +893,7 @@ export function installProjects(
         choice.filePaths[0],
         Number(args[1]),
         Number(args[2]),
+        trackIds as string[] | undefined,
       );
     }
     if (op === "reference" || op === "readReference") {
@@ -987,15 +995,41 @@ export function installProjects(
       return task.gain(args[0], args[1], Number(args[2]));
     throw new Error("无效工程操作");
   }
+  function trustedSender(event: IpcMainInvokeEvent) {
+    const sender = window()?.webContents;
+    return sender && event.sender === sender &&
+      event.senderFrame === sender.mainFrame && event.senderFrame?.url === uiUrl;
+  }
+  ipcMain.handle("desktop:copy-text", (event, text: unknown) => {
+    if (!trustedSender(event) || closing) throw Error("无效剪贴板请求");
+    if (typeof text !== "string" || text.length > 256 * 1024) throw Error("无效剪贴板文本");
+    clipboard.writeText(text);
+  });
+  ipcMain.handle("desktop:notify-task-done", (event, payload: unknown) => {
+    if (!trustedSender(event) || closing) throw Error("无效任务通知请求");
+    const data = payload as Partial<import("./desktop-types").TaskDoneNotification> | undefined;
+    if (!data || typeof data.taskId !== "string" || !uuid.test(data.taskId) ||
+        typeof data.title !== "string" || !data.title.trim() || data.title.length > 120 ||
+        typeof data.body !== "string" || data.body.length > 512 ||
+        /\0/u.test(data.title + data.body)) throw Error("无效任务通知内容");
+    const target = window();
+    if (!target || target.isDestroyed() || target.isFocused()) return;
+    try {
+      if (!Notification?.isSupported()) return;
+      const notification = new Notification({ title: data.title, body: data.body });
+      notification.once("click", () => {
+        if (closing || target.isDestroyed() || target !== window()) return;
+        if (target.isMinimized()) target.restore();
+        target.show();
+        target.focus();
+      });
+      notification.show();
+    } catch {
+      // Headless systems may report support without a usable notification service.
+    }
+  });
   ipcMain.handle("desktop-project", async (event, id, op, ...args) => {
-    if (
-      !window() ||
-      event.sender !== window()!.webContents ||
-      event.senderFrame !== event.sender.mainFrame ||
-      event.senderFrame.url !== uiUrl ||
-      typeof id !== "string" ||
-      !uuid.test(id)
-    )
+    if (!trustedSender(event) || typeof id !== "string" || !uuid.test(id))
       throw new Error("无效任务");
     if (closing) throw Error("窗口已关闭");
     if (op === "pickProjectFolder") {
@@ -1159,9 +1193,8 @@ export function installProjects(
       .catch(error => {
         // Electron drops custom Error fields on invoke rejection. Return terminal
         // failures as data so the renderer does not depend on progress-event timing.
-        if (typeof error?.retryable !== "boolean" || typeof error.code !== "string") throw error;
-        return { failure: { code: error.code, message: error.message, retryable: error.retryable,
-          resume: error.resume === true }, text: error.text };
+        if (!error?.failure) throw error;
+        return { failure: error.failure, text: error.text };
       })
       .finally(() => {
         const turns = chatTurns.get(id);
@@ -1178,6 +1211,7 @@ export function installProjects(
       task.cancelPreview();
       task.cancelReferencePreview();
       task.cancelAmtSetup();
+      task.cancelExports?.();
       task.cancelChat();
     }
     await Promise.allSettled([...audioJobs.values()].map(job => job.work));

@@ -47,6 +47,26 @@ test('scoped inspection reads late clip notes and CC by page and retains same-na
   assert.equal(namedLead.tracks[0].track_id, lead.track_id);
   const metadata = await call('music_inspect', { view: 'clips', clip_id, track_id: second.track_id, include_notes: false });
   assert.deepEqual(metadata.clips, [{ clip_id, start: 448, length: 24, source_offset: 0 }]);
+  const selection = [second.track_id, first.track_id, second.track_id];
+  const aggregated = await call('music_inspect', { view: 'clips', track_ids: selection });
+  assert.equal(aggregated.revision, metadata.revision);
+  assert.equal(aggregated.session_id, initial.session_id);
+  assert.deepEqual(aggregated.tracks, [
+    { track_id: first.track_id, track_name: '指拨贝斯', clips: [{ clip_id: '@legacy', start: 0,
+      length: 451 + 1 / 1920, source_offset: 0 }] },
+    { track_id: second.track_id, track_name: '指拨贝斯', clips: metadata.clips },
+  ]);
+  const full = await call('music_inspect', { view: 'summary', include_clips: true });
+  assert.deepEqual(full.tracks.map(({ track_id, clips }: { track_id: string; clips: unknown[] }) => [track_id, clips]),
+    [...aggregated.tracks.map(({ track_id, clips }: { track_id: string; clips: unknown[] }) => [track_id, clips]), [lead.track_id, []]]);
+  assert.ok(full.tracks.every((track: object) => !('notes' in track)));
+  assert.ok((await call('music_inspect', { view: 'summary' })).tracks.every((track: object) => !('clips' in track)));
+  const scoped = await call('music_inspect', { view: 'summary', track_ids: selection, include_clips: true });
+  assert.equal(scoped.match_count, 2);
+  assert.deepEqual(scoped.tracks, full.tracks.slice(0, 2).map((track: object, index: number) => ({ ...track, track_number: index + 1 })));
+  await assert.rejects(call('music_inspect', { view: 'clips', track_id: first.track_id, track_ids: selection }), { code: 'invalid_track_ids' });
+  await assert.rejects(call('music_inspect', { view: 'summary', track_name: '指拨贝斯', track_ids: selection }), { code: 'invalid_track_ids' });
+  await assert.rejects(call('music_inspect', { view: 'clips' }), { code: 'track_id_required' });
   const legacy = await call('music_inspect', { view: 'midi_events', track_id: first.track_id, clip_id: '@legacy' });
   assert.deepEqual(legacy.events.map((event: { pitch: number }) => event.pitch), [53, 55]);
 

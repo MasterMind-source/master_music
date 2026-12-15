@@ -3,6 +3,7 @@ import { barAt, barBeat, beatSeconds, secondsBeat } from "./transport";
 import type {
   AuditionLoudnessReading,
   BassComparison,
+  ExportFormat,
   Summary,
   Track,
   Clip,
@@ -17,6 +18,7 @@ import type {
 import { AuditionNotes, auditionPoint, type AuditionNote } from "./audition-notes";
 import { PianoRoll } from "./piano-roll";
 import { ReferenceSetup } from "./reference-setup";
+import { Icon } from "./ui-icon";
 import type { EditorSelection, MusicInvariantsView, TimelineLocation } from "./sync-types";
 export const trackShades = [
   "#d8d8d8",
@@ -39,6 +41,37 @@ type DragPreview = {
   copy?: boolean;
 };
 const minimumClipLength = 1 / 960;
+const MAX_ZOOM = 80;
+const BASE_MIN_ZOOM = 0.25;
+const ABS_MIN_ZOOM = 0.05;
+const ZOOM_STEP_RATIO = 1.25;
+
+function clampZoom(value: number, minZoom: number): number {
+  if (!Number.isFinite(value)) return 18;
+  return Math.min(MAX_ZOOM, Math.max(minZoom, value));
+}
+
+function zoomToSlider(zoom: number, minZoom: number): number {
+  const safeMin = Math.max(ABS_MIN_ZOOM, Math.min(minZoom, MAX_ZOOM - 0.01));
+  const clamped = clampZoom(zoom, safeMin);
+  const ratio = Math.log(clamped / safeMin) / Math.log(MAX_ZOOM / safeMin);
+  return Math.round(Math.max(0, Math.min(100, ratio * 100)));
+}
+
+function sliderToZoom(position: number, minZoom: number): number {
+  const safeMin = Math.max(ABS_MIN_ZOOM, Math.min(minZoom, MAX_ZOOM - 0.01));
+  const fraction = Math.max(0, Math.min(1, position / 100));
+  return clampZoom(safeMin * Math.pow(MAX_ZOOM / safeMin, fraction), safeMin);
+}
+
+function barLabelStride(barPixels: number): number {
+  if (barPixels >= 28) return 1;
+  const raw = Math.ceil(36 / Math.max(0.1, barPixels));
+  for (const step of [2, 4, 8, 16, 32, 64, 128]) {
+    if (raw <= step) return step;
+  }
+  return Math.ceil(raw / 64) * 64;
+}
 
 function MixerFader({
   label,
@@ -261,7 +294,15 @@ export function Arranger({
   const failedAudition = useRef<
     { trackId?: string; range: [number, number] } | undefined
   >(undefined);
+  const failedExport = useRef<
+    { format: ExportFormat; range: [number, number]; trackIds?: string[] } | undefined
+  >(undefined);
   const [missing, setMissing] = useState<Track[]>([]);
+  const [missingSource, setMissingSource] = useState<"audition" | "export">("audition");
+  const [exporting, setExporting] = useState(false);
+  const [multiTracks, setMultiTracks] = useState<string[]>([]);
+  const [multiAnchor, setMultiAnchor] = useState<string>();
+  const [exportTracks, setExportTracks] = useState<string[] | null>(null);
   const [volume, setVolume] = useState(0.8);
   const [position, setPosition] = useState({ time: 0, duration: 0 });
   const audioFailure = (error: unknown) =>
@@ -278,7 +319,96 @@ export function Arranger({
     );
     const blocked = unbound.some((t) => t.note_count > 0);
     setMissing(blocked ? unbound : []);
+    if (blocked) setMissingSource("audition");
     return !blocked;
+  }
+  async function preflightExport(format: ExportFormat, trackIds?: string[]) {
+    const { tracks } = await window.desktop.summary(id);
+    const idSet = trackIds ? new Set(trackIds) : undefined;
+    const selected = idSet ? tracks.filter((t) => idSet.has(t.track_id)) : tracks;
+    if (!selected.length) {
+      setError("请至少选择 1 条音轨后再导出。");
+      return false;
+    }
+    if ((format === "midi" || format === "daw") && !selected.some((t) => t.kind === "midi")) {
+      setError("所选音轨中没有 MIDI 轨，无法导出 MIDI。");
+      return false;
+    }
+    let relevant: Track[];
+    if (format === "wav" || format === "mp3") {
+      const projectSolo = tracks.some((track) => track.mix.solo);
+      const audible = tracks.filter((t) => !t.mix.mute && (!projectSolo || t.mix.solo));
+      relevant = idSet ? audible.filter((t) => idSet.has(t.track_id)) : audible;
+    } else {
+      relevant = selected;
+    }
+    const unbound = relevant.filter(
+      (t) => t.kind === "midi" && !t.sound_binding && t.note_count > 0,
+    );
+    setMissing(unbound);
+    if (unbound.length) {
+      setMissingSource("export");
+      return false;
+    }
+    return true;
+  }
+  async function runExport(
+    format: ExportFormat,
+    range: [number, number] = transport.range,
+    trackIds?: string[],
+    recover = false,
+  ) {
+    if (exporting) return;
+    failedExport.current = { format, range, trackIds };
+    setExporting(true);
+    setError("");
+    try {
+      if (recover) {
+        const targets = missing.filter((t) =>
+          !trackIds || trackIds.includes(t.track_id),
+        );
+        for (const target of targets) {
+          const latest = await window.desktop.summary(id);
+          const liveTrack = latest.tracks.find(
+            (t) => t.track_id === target.track_id && t.kind === "midi" && !t.sound_binding,
+          );
+          if (liveTrack) {
+            await window.desktop.bind(id, liveTrack.track_id, "gm.piano", latest.revision);
+          }
+        }
+        await refresh();
+        if (!alive.current) return;
+      }
+      if (!(await preflightExport(format, trackIds)) || !alive.current) return;
+      const r = await window.desktop.exportFiles(
+        id,
+        format,
+        range[0] - 1,
+        range[1],
+        trackIds,
+      );
+      if (alive.current && r) {
+        const mixNote = r.mix
+          ? r.mix.effectiveTrackCount === 0
+            ? "（所选轨当前无有效发声轨，已导出静音）"
+            : !r.mix.nonSilent
+              ? "（渲染结果为静音）"
+              : ""
+          : "";
+        setError(`已导出 ${r.count} 个文件到 ${r.folder}${mixNote}`);
+        setMissing([]);
+      }
+    } catch (e) {
+      if (alive.current) {
+        setError(String(e));
+        if (recover) await refresh().catch(() => {});
+        if (recover || String(e).includes("instrument_missing")) {
+          await preflightExport(format, trackIds).catch(() => {});
+        }
+      }
+    } finally {
+      if (alive.current) setExporting(false);
+    }
   }
   async function renderRange(
     recover = false,
@@ -334,6 +464,8 @@ export function Arranger({
     }
   }
   const viewport = useRef<HTMLDivElement>(null);
+  const trackHeadersRef = useRef<HTMLDivElement>(null);
+  const pendingScrollBeat = useRef<number | null>(null);
   useEffect(() => {
     if (playing) return;
     try {
@@ -449,6 +581,17 @@ export function Arranger({
     setRev(s.revision);
     setLanes(rows);
     setTimeline(s.timeline);
+    const surviving = new Set(rows.map((r) => r.track.track_id));
+    setMultiTracks((prev) => {
+      const next = prev.filter((trackId) => surviving.has(trackId));
+      return next.length === prev.length ? prev : next;
+    });
+    setExportTracks((prev) => {
+      if (prev === null) return null;
+      const next = prev.filter((trackId) => surviving.has(trackId));
+      return next.length === prev.length ? prev : next;
+    });
+    setMultiAnchor((prev) => (prev && surviving.has(prev) ? prev : undefined));
     setPick((p) =>
       rows.some((r) => r.track.track_id === p?.track)
         ? p
@@ -536,7 +679,28 @@ export function Arranger({
     ]),
   );
   const total = Math.max(64, songEnd + 8);
+  const [headerWidth, setHeaderWidth] = useState(180);
   const [viewWidth, setViewWidth] = useState(600);
+  const fitBeats = Math.max(4, songEnd > 0 ? songEnd + Math.max(2, songEnd * 0.03) : 16);
+  const fitZoomTarget = Math.min(MAX_ZOOM, Math.max(ABS_MIN_ZOOM, viewWidth / fitBeats));
+  const minZoom = Math.min(BASE_MIN_ZOOM, fitZoomTarget);
+  const minZoomRef = useRef(minZoom);
+  minZoomRef.current = minZoom;
+  const setZoomSmooth = useCallback((next: number | ((current: number) => number), anchorBeat?: number) => {
+    setZoom((prev) => {
+      const raw = typeof next === "function" ? next(prev) : next;
+      const clamped = clampZoom(raw, minZoomRef.current);
+      if (anchorBeat !== undefined) {
+        pendingScrollBeat.current = anchorBeat;
+        setOrigin(anchorBeat);
+        if (Math.abs(clamped - prev) < 1e-6 && viewport.current) {
+          viewport.current.scrollLeft = anchorBeat * clamped;
+          pendingScrollBeat.current = null;
+        }
+      }
+      return clamped;
+    });
+  }, []);
   function selectTimelineTrack(index: number, clipId?: string) {
     setEditing(false);
     setPick({ explicit: true, track: lanes[index].track.track_id, clip: clipId });
@@ -571,14 +735,23 @@ export function Arranger({
   useEffect(() => {
     const el = viewport.current;
     if (!el) return;
-    const measure = () => setViewWidth(Math.max(1, el.clientWidth - 180));
+    const measure = () => {
+      const measuredHeader = trackHeadersRef.current?.offsetWidth || 180;
+      setHeaderWidth(measuredHeader);
+      setViewWidth(Math.max(1, el.clientWidth - measuredHeader));
+    };
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(el);
+    if (trackHeadersRef.current) observer.observe(trackHeadersRef.current);
     return () => observer.disconnect();
   }, []);
-  useEffect(() => {
-    if (viewport.current) viewport.current.scrollLeft = origin * zoom;
+  useLayoutEffect(() => {
+    const el = viewport.current;
+    if (!el) return;
+    const targetBeat = pendingScrollBeat.current ?? origin;
+    pendingScrollBeat.current = null;
+    el.scrollLeft = Math.max(0, targetBeat * zoom);
   }, [zoom]);
   const width = Math.max(viewWidth, Math.ceil(total * zoom));
   const overviewEnd = Math.max(4, songEnd);
@@ -594,9 +767,7 @@ export function Arranger({
     }
   }
   function fitSong() {
-    if (viewport.current) viewport.current.scrollLeft = 0;
-    setOrigin(0);
-    setZoom(Math.min(80, viewWidth / overviewEnd));
+    setZoomSmooth(fitZoomTarget, 0);
   }
   useEffect(() => {
     const canvas = minimap.current;
@@ -658,13 +829,21 @@ export function Arranger({
           0,
           Math.ceil((Math.min(origin, end) - m.beat) / step),
         );
+      const barPixels = step * zoom;
+      const labelStride = barLabelStride(barPixels);
+      const lineStride = barPixels < 5 ? labelStride : 1;
       bar += skipped;
       for (let beat = m.beat + skipped * step; beat < end; beat += step) {
+        const currentBar = bar++;
         const x = left + (beat - origin) * zoom;
-        g.fillStyle = "#e4e4e4";
-        g.fillRect(x, 0, 1, h);
-        g.fillStyle = "#727272";
-        g.fillText(String(bar++), x + 5, 17);
+        if ((currentBar - 1) % lineStride === 0) {
+          g.fillStyle = "#e4e4e4";
+          g.fillRect(x, 0, 1, h);
+        }
+        if ((currentBar - 1) % labelStride === 0) {
+          g.fillStyle = "#727272";
+          g.fillText(String(currentBar), x + 5, 17);
+        }
       }
     }
     if (timeline) {
@@ -680,9 +859,11 @@ export function Arranger({
       g.roundRect(a, top - 6, Math.max(4, b - a), 4, 2);
       g.fill();
     }
-    for (let beat = Math.ceil(origin); beat < origin + w / zoom; beat++) {
-      g.fillStyle = "#f4f4f4";
-      g.fillRect((beat - origin) * zoom, top, 1, h - top);
+    if (zoom >= 8) {
+      for (let beat = Math.ceil(origin); beat < origin + w / zoom; beat++) {
+        g.fillStyle = "#f4f4f4";
+        g.fillRect((beat - origin) * zoom, top, 1, h - top);
+      }
     }
     function grip(right: number, y: number, width: number) {
       if (!g || width < 15) return;
@@ -1230,6 +1411,10 @@ export function Arranger({
       if (alive.current) setError(String(e));
     }
   }
+  function stepHistory(action: "undo" | "redo") {
+    const track = history?.[action];
+    if (!busy && track) void commit(track, [], action);
+  }
   useEffect(() => {
     const keys = (e: KeyboardEvent) => {
       const target =
@@ -1262,8 +1447,10 @@ export function Arranger({
         e.isComposing ||
         e.defaultPrevented ||
         e.keyCode === 229 ||
-        document.querySelector("dialog[open],.sound-browser") ||
-        target?.closest("input,textarea,select,[contenteditable=true]")
+        document.querySelector("dialog[open]") ||
+        target?.closest(".sound-browser") ||
+        target?.closest("input,textarea,select") ||
+        target?.closest<HTMLElement>("[contenteditable]")?.isContentEditable
       )
         return;
       if (
@@ -1273,6 +1460,17 @@ export function Arranger({
         document.querySelector("details.thread-menu[open]")
       )
         return;
+      const key = e.key.toLowerCase();
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.altKey &&
+        (key === "z" || (key === "y" && !e.shiftKey)) &&
+        !document.querySelector(":popover-open")
+      ) {
+        e.preventDefault();
+        if (!e.repeat) stepHistory(key === "y" || e.shiftKey ? "redo" : "undo");
+        return;
+      }
       if (e.code === "Space" && !target?.closest("button,summary")) {
         e.preventDefault();
         if (!e.repeat) void togglePlay();
@@ -1316,12 +1514,6 @@ export function Arranger({
             },
           ]);
       }
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
-        e.preventDefault();
-        const action = e.shiftKey ? "redo" : "undo",
-          t = history?.[action];
-        if (t) void commit(t, [], action);
-      }
     };
     window.addEventListener("keydown", keys);
     return () => window.removeEventListener("keydown", keys);
@@ -1332,9 +1524,7 @@ export function Arranger({
     const wheel = (e: WheelEvent) => {
       if (e.ctrlKey || e.altKey) {
         e.preventDefault();
-        setZoom((z) =>
-          Math.min(80, Math.max(0.25, z * (e.deltaY > 0 ? 0.85 : 1.18))),
-        );
+        setZoomSmooth((z) => z * (e.deltaY > 0 ? 1 / ZOOM_STEP_RATIO : ZOOM_STEP_RATIO));
       }
     };
     el.addEventListener("wheel", wheel, { passive: false });
@@ -1409,6 +1599,28 @@ export function Arranger({
       data-daw-menu={clipMenu || popover || menu ? "" : undefined}
     >
       <div className="bar">
+        <div className="history-controls" role="group" aria-label="编辑历史">
+          <button
+            type="button"
+            aria-label="撤销"
+            title="撤回上一步 (Ctrl/⌘+Z)"
+            disabled={busy || !history?.undo}
+            onClick={() => stepHistory("undo")}
+          >
+            <Icon name="undo" size={15} />
+            <span className="sr-only">撤销</span>
+          </button>
+          <button
+            type="button"
+            aria-label="重做"
+            title="前进到下一步 (Ctrl/⌘+Shift+Z / Ctrl+Y)"
+            disabled={busy || !history?.redo}
+            onClick={() => stepHistory("redo")}
+          >
+            <Icon name="redo" size={15} />
+            <span className="sr-only">重做</span>
+          </button>
+        </div>
         <button
           className="transport-play"
           aria-pressed={playing}
@@ -1806,30 +2018,48 @@ export function Arranger({
             {t}
           </button>
         ))}
-        <button
-          disabled={busy || !history?.undo}
-          onClick={() => commit(history!.undo!, [], "undo")}
-        >
-          撤销
-        </button>
-        <button
-          disabled={busy || !history?.redo}
-          onClick={() => commit(history!.redo!, [], "redo")}
-        >
-          重做
-        </button>
-        <input
-          type="range"
-          aria-label="缩放"
-          min=".25"
-          step=".25"
-          max="80"
-          value={zoom}
-          onChange={(e) => setZoom(+e.target.value)}
-        />
+        <div className="zoom-controls" role="group" aria-label="时间线缩放">
+          <button
+            type="button"
+            aria-label="缩小时间线"
+            title="缩小时间线"
+            disabled={zoom <= minZoom + 1e-4}
+            onClick={() => setZoomSmooth((z) => z / ZOOM_STEP_RATIO)}
+          >
+            −
+          </button>
+          <input
+            type="range"
+            aria-label="缩放"
+            min="0"
+            step="1"
+            max="100"
+            value={zoomToSlider(zoom, minZoom)}
+            onChange={(e) => setZoomSmooth(sliderToZoom(+e.target.value, minZoom))}
+          />
+          <button
+            type="button"
+            aria-label="放大时间线"
+            title="放大时间线"
+            disabled={zoom >= MAX_ZOOM - 1e-4}
+            onClick={() => setZoomSmooth((z) => z * ZOOM_STEP_RATIO)}
+          >
+            +
+          </button>
+        </div>
         <button onClick={fitSong}>缩放全曲</button>
         <button onClick={onAdd}>＋ 音轨</button>
-        <button onClick={() => setMenu(menu === "export" ? "" : "export")}>
+        <button
+          aria-expanded={menu === "export"}
+          onClick={() => {
+            if (menu === "export") {
+              setMenu("");
+            } else {
+              setExportTracks(multiTracks.length > 0 ? multiTracks : null);
+              setMenu("export");
+            }
+          }}
+        >
           导出
         </button>
       </div>
@@ -1893,51 +2123,153 @@ export function Arranger({
             <div>
               未绑定音色 · {unbound.map((t) => t.name).join("、")}{" "}
               <button
-                disabled={rendering || busy}
-                onClick={() =>
-                  void renderRange(
-                    true,
-                    failedAudition.current?.trackId,
-                    failedAudition.current?.range,
-                  )
-                }
+                disabled={rendering || exporting || busy}
+                onClick={() => {
+                  if (missingSource === "export" && failedExport.current) {
+                    const req = failedExport.current;
+                    void runExport(req.format, req.range, req.trackIds, true);
+                  } else {
+                    void renderRange(
+                      true,
+                      failedAudition.current?.trackId,
+                      failedAudition.current?.range,
+                    );
+                  }
+                }}
               >
-                自动绑定默认音色并试听
+                {missingSource === "export" ? "自动绑定缺失音轨并导出" : "自动绑定默认音色并试听"}
               </button>
             </div>
           )}
         </div>
       )}
-      {menu === "export" && (
-        <div className="actions export-actions" role="group" aria-label="工程导出">
-          <small>音频及 DAW 交接 · {barSpan(transport.range[0] - 1, transport.range[1])}</small>
-          {(["wav", "midi", "stems", "daw"] as const).map((f, i) => (
-            <button
-              key={f}
-              onClick={async () => {
-                setMenu("");
-                try {
-                  if (!(await preflight())) return;
-                  const r = await window.desktop.exportFiles(
-                    id,
-                    f,
-                    transport.range[0] - 1,
-                    transport.range[1],
+      {menu === "export" && (() => {
+        const allIds = lanes.map((l) => l.track.track_id);
+        const activeExportIds = exportTracks === null
+          ? allIds
+          : allIds.filter((trackId) => exportTracks.includes(trackId));
+        const activeExportSet = new Set(activeExportIds);
+        const allSelected = allIds.length > 0 && activeExportIds.length === allIds.length;
+        const submitTrackIds = allSelected ? undefined : activeExportIds;
+        const toggleExportTrack = (trackId: string, shiftKey: boolean) => {
+          if (shiftKey && multiAnchor) {
+            const a = allIds.indexOf(multiAnchor);
+            const b = allIds.indexOf(trackId);
+            if (a >= 0 && b >= 0) {
+              const rangeIds = allIds.slice(Math.min(a, b), Math.max(a, b) + 1);
+              setExportTracks(rangeIds);
+              setMultiTracks(rangeIds);
+              return;
+            }
+          }
+          const next = activeExportSet.has(trackId)
+            ? activeExportIds.filter((tid) => tid !== trackId)
+            : allIds.filter((tid) => activeExportSet.has(tid) || tid === trackId);
+          setExportTracks(next.length === allIds.length ? null : next);
+          setMultiTracks(next);
+          setMultiAnchor(trackId);
+        };
+        return (
+          <div className="actions export-actions" role="group" aria-label="工程导出">
+            <div className="export-header-row">
+              <small>
+                音频及 DAW 交接 · {barSpan(transport.range[0] - 1, transport.range[1])} ·{" "}
+                {allSelected
+                  ? `全部 ${allIds.length} 轨`
+                  : `已选 ${activeExportIds.length} / ${allIds.length} 轨`}
+              </small>
+              <div className="export-scope-buttons">
+                <button
+                  type="button"
+                  disabled={exporting || allSelected}
+                  onClick={() => {
+                    setExportTracks(null);
+                    setMultiTracks([]);
+                  }}
+                >
+                  全选
+                </button>
+                <button
+                  type="button"
+                  disabled={exporting || !pick?.track}
+                  onClick={() => {
+                    if (!pick?.track) return;
+                    setExportTracks([pick.track]);
+                    setMultiTracks([pick.track]);
+                    setMultiAnchor(pick.track);
+                  }}
+                >
+                  仅当前轨
+                </button>
+                <button
+                  type="button"
+                  disabled={exporting || activeExportIds.length === 0}
+                  onClick={() => {
+                    setExportTracks([]);
+                    setMultiTracks([]);
+                  }}
+                >
+                  清空
+                </button>
+              </div>
+            </div>
+            {lanes.length > 0 && (
+              <div className="export-track-list" role="group" aria-label="选择导出音轨">
+                {lanes.map(({ track: t }) => {
+                  const checked = activeExportSet.has(t.track_id);
+                  return (
+                    <label
+                      key={t.track_id}
+                      className="export-track-chip"
+                      data-checked={checked}
+                      onClick={(e) => {
+                        if (e.shiftKey || e.ctrlKey || e.metaKey) {
+                          e.preventDefault();
+                          toggleExportTrack(t.track_id, e.shiftKey);
+                        }
+                      }}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        disabled={exporting}
+                        onChange={() => toggleExportTrack(t.track_id, false)}
+                      />
+                      <span>{t.name}</span>
+                      {t.kind === "audio" && <small>音频</small>}
+                    </label>
                   );
-                  if (r)
-                    setError("已导出 " + r.count + " 个文件到 " + r.folder);
-                } catch (e) {
-                  setError(String(e));
-                  if (String(e).includes("instrument_missing"))
-                    await preflight().catch(() => {});
-                }
-              }}
-            >
-              {["导出 WAV", "导出整曲 MIDI", "导出分轨", "导出 DAW 交接包"][i]}
-            </button>
-          ))}
-        </div>
-      )}
+                })}
+              </div>
+            )}
+            <div className="export-format-buttons">
+              {(
+                [
+                  ["wav", "导出 WAV"],
+                  ["mp3", "导出 MP3"],
+                  ["midi", "导出整曲 MIDI"],
+                  ["stems", "导出分轨"],
+                  ["daw", "导出 DAW 交接包"],
+                ] as const
+              ).map(([format, label]) => (
+                <button
+                  key={format}
+                  disabled={busy || exporting || activeExportIds.length === 0}
+                  onClick={() => {
+                    setMenu("");
+                    void runExport(format, transport.range, submitTrackIds, false);
+                  }}
+                >
+                  {label}
+                </button>
+              ))}
+              {activeExportIds.length === 0 && (
+                <small role="status">请至少选择 1 条音轨</small>
+              )}
+            </div>
+          </div>
+        );
+      })()}
       {!!(invariants?.sections.length || lockedScopes?.length || lanes.length) && (
         <div
           className="section-lock-bar"
@@ -2213,16 +2545,18 @@ export function Arranger({
         ref={viewport}
         onScroll={(e) => setOrigin(e.currentTarget.scrollLeft / zoom)}
         className="timeline"
+        style={{ ["--track-header-width" as string]: `${headerWidth}px` }}
         aria-label="多轨时间线"
       >
-        <div className="track-headers">
+        <div ref={trackHeadersRef} className="track-headers">
           <div className="ruler-label">音轨</div>
           {lanes.map(({ track: t }, i) => (
             <div
               className="track-header"
               key={t.track_id}
               data-selected={t.track_id === pick?.track}
-              style={{ borderLeftColor: pick?.explicit && t.track_id === pick.track
+              data-multi-selected={multiTracks.includes(t.track_id) ? "true" : undefined}
+              style={{ borderLeftColor: (pick?.explicit && t.track_id === pick.track) || multiTracks.includes(t.track_id)
                 ? "var(--studio-accent)" : trackShades[i % trackShades.length] }}
               data-reorder-target={headerTarget === t.track_id}
               onDragOver={(e) => {
@@ -2246,6 +2580,41 @@ export function Arranger({
                   );
               }}
               onClick={(e) => {
+                if ((e.target as Element).closest("button:not(.track-name), input")) return;
+                const allIds = lanes.map((l) => l.track.track_id);
+                if (e.ctrlKey || e.metaKey) {
+                  e.preventDefault();
+                  const base = multiTracks.length
+                    ? multiTracks
+                    : pick?.explicit && pick.track !== t.track_id
+                      ? [pick.track]
+                      : [];
+                  const nextSet = new Set(base);
+                  if (nextSet.has(t.track_id)) nextSet.delete(t.track_id);
+                  else nextSet.add(t.track_id);
+                  const next = allIds.filter((tid) => nextSet.has(tid));
+                  setMultiTracks(next);
+                  setMultiAnchor(t.track_id);
+                  if (nextSet.has(t.track_id)) choose(t.track_id);
+                  if (menu === "export") setExportTracks(next.length === allIds.length ? null : next);
+                  return;
+                }
+                if (e.shiftKey) {
+                  e.preventDefault();
+                  const anchorId = multiAnchor ?? pick?.track ?? t.track_id;
+                  const a = allIds.indexOf(anchorId);
+                  const b = allIds.indexOf(t.track_id);
+                  if (a >= 0 && b >= 0) {
+                    const rangeIds = allIds.slice(Math.min(a, b), Math.max(a, b) + 1);
+                    setMultiTracks(rangeIds);
+                    if (!multiAnchor) setMultiAnchor(anchorId);
+                    choose(t.track_id);
+                    if (menu === "export") setExportTracks(rangeIds.length === allIds.length ? null : rangeIds);
+                    return;
+                  }
+                }
+                if (multiTracks.length) setMultiTracks([]);
+                setMultiAnchor(t.track_id);
                 if (pick?.track !== t.track_id || !pick?.explicit || (e.target as Element).closest(".track-name")) choose(t.track_id);
               }}
             >

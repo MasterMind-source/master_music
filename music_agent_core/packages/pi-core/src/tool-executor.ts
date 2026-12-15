@@ -81,7 +81,7 @@ export function createMusicToolExecutor(
       }
       options.onCacheMiss?.(tool);
       const summary = tool === "music_session_summary" || (tool === "music_inspect" && [undefined, "summary"].includes(params.view as string | undefined));
-      const scopedSummary = ["track_id", "track_name", "start_bar", "end_bar", "start_beat", "end_beat", "start_seconds", "end_seconds"].some((key) => params[key] !== undefined);
+      const scopedSummary = ["track_id", "track_ids", "track_name", "start_bar", "end_bar", "start_beat", "end_beat", "start_seconds", "end_seconds"].some((key) => params[key] !== undefined);
       const rejectRecovery = () => reply("rejected", "recovery_required", "precondition", {
         recovery_condition: "RECOVERY_REQUIRED", recovery_hint: "read_current_session_summary_before_any_write",
         next_action: "call music_inspect(view='summary', include_notes=false) to clear recovery gate",

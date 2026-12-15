@@ -1,6 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import { SoundLibrarySettings } from "./sound-library-settings";
 import type { AmtStatus, SkillDetail, SkillMode, SkillSummary } from "./desktop-types";
+import {
+  filterSkills,
+  skillCategoryFilters,
+  skillCategoryLabels,
+  skillScopeFilters,
+  type SkillCategoryFilter,
+  type SkillScopeFilter,
+} from "./skill-filter";
 import { Icon } from "./ui-icon";
 import {
   REPLY_STYLES,
@@ -19,6 +27,10 @@ export const tabLabels = {
 export type PreferencesProps = {
   ptc: boolean;
   setPtc: (enabled: boolean) => void;
+  notifySound: boolean;
+  setNotifySound: (enabled: boolean) => void;
+  notifyDesktop: boolean;
+  setNotifyDesktop: (enabled: boolean) => void;
   skills: SkillSummary[];
   onSkillsChange: (skills: SkillSummary[]) => void;
   style: ReplyStyleId;
@@ -56,11 +68,7 @@ const modeOptions: { value: SkillMode; label: string; hint: string }[] = [
   { value: "off", label: "关闭", hint: "不参与自动发现，$ 指定与项目固定也不生效" },
 ];
 
-const categoryLabels: Record<SkillCategory, string> = {
-  genre: "曲风",
-  craft: "工艺",
-  custom: "自定义",
-};
+const categoryLabels = skillCategoryLabels;
 
 function slugifySkillId(source: string, existingIds: Set<string>): string {
   const ascii = source
@@ -169,11 +177,17 @@ export function ResourceSettings({
   onSkillsChange,
   ptc,
   setPtc,
+  notifySound,
+  setNotifySound,
+  notifyDesktop,
+  setNotifyDesktop,
   style,
   setStyle,
 }: PreferencesProps & { tab: SettingsTab; id: string }) {
   const [error, report] = useState("");
   const [query, setQuery] = useState("");
+  const [categoryFilter, setCategoryFilter] = useState<SkillCategoryFilter>("all");
+  const [scopeFilter, setScopeFilter] = useState<SkillScopeFilter>("all");
   const [busy, setBusy] = useState(false);
   const [draft, edit] = useState<SkillDraft>();
   const [preview, setPreview] = useState<SkillDetail>();
@@ -231,15 +245,14 @@ export function ResourceSettings({
   if (tab === "sounds") return <SoundLibrarySettings id={id} />;
 
   const existingIds = new Set(skills.map((s) => s.id));
-  const words = query.trim().toLowerCase().split(/\s+/u).filter(Boolean);
-  const visible = skills.filter((s) => {
-    if (!words.length) return true;
-    const haystack = `${s.name} ${s.id} $${s.id} ${s.description} ${categoryLabels[s.category]}`.toLowerCase();
-    return words.every((w) => haystack.includes(w));
-  });
+  const visible = filterSkills(skills, query, categoryFilter, scopeFilter);
+  const hasSkillFilter = !!query.trim() || categoryFilter !== "all" || scopeFilter !== "all";
   const projectSkills = visible.filter((s) => s.source === "project");
   const officialSkills = visible.filter((s) => s.source === "builtin");
   const userSkills = visible.filter((s) => s.source === "user");
+  const showProjectGroup = (scopeFilter === "all" || scopeFilter === "enabled" || scopeFilter === "project") && (projectSkills.length > 0 || scopeFilter === "project");
+  const showOfficialGroup = scopeFilter === "all" || scopeFilter === "enabled" || scopeFilter === "builtin";
+  const showUserGroup = scopeFilter === "all" || scopeFilter === "enabled" || scopeFilter === "user";
 
   async function refresh() {
     const next = await window.desktop.skills.list(id);
@@ -541,6 +554,30 @@ export function ResourceSettings({
           <p>
             允许助手用程序连续查询、筛选或编辑当前工程。沿用本轮编辑权限。设置对之后提交的消息生效，已提交或排队的消息保留原设置。
           </p>
+          <h3>任务完成提醒</h3>
+          <div className="notification-settings">
+            <label className="ptc-setting">
+              <input
+                type="checkbox"
+                role="switch"
+                checked={notifySound}
+                onChange={(e) => setNotifySound(e.target.checked)}
+              />{" "}
+              任务完成提示音
+            </label>
+            <label className="ptc-setting">
+              <input
+                type="checkbox"
+                role="switch"
+                checked={notifyDesktop}
+                onChange={(e) => setNotifyDesktop(e.target.checked)}
+              />{" "}
+              窗口失焦时系统通知
+            </label>
+          </div>
+          <p>
+            长程编曲或扒谱任务成功完成时触发轻提示音，并在窗口未聚焦时发送系统通知；暂停、失败或恢复历史时不会重复打扰。
+          </p>
           <h3>本地音频扒谱（AMT）引擎</h3>
           <section className="amt-status-card" aria-label="本地音频扒谱状态">
             <div className="amt-status-head">
@@ -644,6 +681,48 @@ export function ResourceSettings({
                 </button>
               </div>
 
+              <div className="skill-settings-filters" aria-label="技能筛选">
+                <div className="skill-filter-row" role="group" aria-label="按分类筛选">
+                  {skillCategoryFilters.map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      className="skill-filter-chip"
+                      aria-pressed={categoryFilter === opt.value}
+                      onClick={() => setCategoryFilter(opt.value)}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+                <div className="skill-filter-row" role="group" aria-label="按来源和状态筛选">
+                  {skillScopeFilters.map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      className="skill-filter-chip"
+                      aria-pressed={scopeFilter === opt.value}
+                      onClick={() => setScopeFilter(opt.value)}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                  {hasSkillFilter && (
+                    <button
+                      type="button"
+                      className="skill-filter-reset"
+                      onClick={() => {
+                        setQuery("");
+                        setCategoryFilter("all");
+                        setScopeFilter("all");
+                      }}
+                    >
+                      清空筛选
+                    </button>
+                  )}
+                </div>
+              </div>
+
               <input
                 hidden
                 type="file"
@@ -672,51 +751,61 @@ export function ResourceSettings({
                 </p>
               )}
 
-              {!!projectSkills.length && (
+              {showProjectGroup && (
                 <section className="skill-group" aria-label="当前项目技能">
                   <div className="skill-group-head">
                     <h4>当前项目技能</h4>
                     <small>{projectSkills.length} 项 · 仅当前工程生效</small>
                   </div>
-                  <div className="skill-list">
-                    {projectSkills.map(renderSkillCard)}
-                  </div>
+                  {projectSkills.length ? (
+                    <div className="skill-list">
+                      {projectSkills.map(renderSkillCard)}
+                    </div>
+                  ) : (
+                    <p className="skill-empty">
+                      {hasSkillFilter ? "没有匹配的当前项目技能。" : "当前项目暂无专属技能。"}
+                    </p>
+                  )}
                 </section>
               )}
 
-              <section className="skill-group" aria-label="官方精选库">
-                <div className="skill-group-head">
-                  <h4>官方精选库</h4>
-                  <small>{officialSkills.length} 项</small>
-                </div>
-                {officialSkills.length ? (
-                  <div className="skill-list">
-                    {officialSkills.map(renderSkillCard)}
+              {showOfficialGroup && (
+                <section className="skill-group" aria-label="官方精选库">
+                  <div className="skill-group-head">
+                    <h4>官方精选库</h4>
+                    <small>{officialSkills.length} 项</small>
                   </div>
-                ) : (
-                  <p className="skill-empty">
-                    {query.trim() ? "没有匹配的官方技能。" : "暂无官方内置技能。"}
-                  </p>
-                )}
-              </section>
+                  {officialSkills.length ? (
+                    <div className="skill-list">
+                      {officialSkills.map(renderSkillCard)}
+                    </div>
+                  ) : (
+                    <p className="skill-empty">
+                      {hasSkillFilter ? "没有匹配的官方技能。" : "暂无官方内置技能。"}
+                    </p>
+                  )}
+                </section>
+              )}
 
-              <section className="skill-group" aria-label="我的技能">
-                <div className="skill-group-head">
-                  <h4>我的技能</h4>
-                  <small>{userSkills.length} 项</small>
-                </div>
-                {userSkills.length ? (
-                  <div className="skill-list">
-                    {userSkills.map(renderSkillCard)}
+              {showUserGroup && (
+                <section className="skill-group" aria-label="我的技能">
+                  <div className="skill-group-head">
+                    <h4>我的技能</h4>
+                    <small>{userSkills.length} 项</small>
                   </div>
-                ) : (
-                  <p className="skill-empty">
-                    {query.trim()
-                      ? "没有匹配的自定义技能。"
-                      : "还没有自定义技能。可点击「新建技能」、「导入 SKILL.md」或从官方精选库「复制为自定义」。"}
-                  </p>
-                )}
-              </section>
+                  {userSkills.length ? (
+                    <div className="skill-list">
+                      {userSkills.map(renderSkillCard)}
+                    </div>
+                  ) : (
+                    <p className="skill-empty">
+                      {hasSkillFilter
+                        ? "没有匹配的自定义技能。"
+                        : "还没有自定义技能。可点击「新建技能」、「导入 SKILL.md」或从官方精选库「复制为自定义」。"}
+                    </p>
+                  )}
+                </section>
+              )}
             </>
           )}
 

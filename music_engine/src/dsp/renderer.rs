@@ -570,6 +570,7 @@ pub struct RenderResult {
     pub metrics: Vec<audio_io::Metrics>,
     pub tail_samples: usize,
     pub tail_truncated: bool,
+    pub effective_track_count: usize,
 }
 
 /// Keep each track and master DSP state live across blocks, including the preroll.
@@ -588,6 +589,24 @@ pub fn render_wavs_interruptible(
     outputs: &[(&str, &state::Target)],
     (start, end, requested_tail): (usize, usize, Option<usize>),
     cancel_file: Option<&Path>,
+) -> Res<RenderResult> {
+    render_selected_wavs(
+        p,
+        c,
+        outputs,
+        (start, end, requested_tail),
+        cancel_file,
+        None,
+    )
+}
+
+pub fn render_selected_wavs(
+    p: &Project,
+    c: &Catalog,
+    outputs: &[(&str, &state::Target)],
+    (start, end, requested_tail): (usize, usize, Option<usize>),
+    cancel_file: Option<&Path>,
+    track_ids: Option<&std::collections::HashSet<&str>>,
 ) -> Res<RenderResult> {
     let check_cancel = || -> Res<()> {
         if cancel_file.is_some_and(Path::exists) {
@@ -608,7 +627,19 @@ pub fn render_wavs_interruptible(
         }
     }
     let solo = p.tracks.iter().any(|t| t.mix.solo);
-    let feeds_master = |t: &Track| master.is_some() && !t.mix.mute && (!solo || t.mix.solo);
+    // Solo is evaluated on the whole project before applying the export selection.
+    let feeds_master = |t: &Track| {
+        master.is_some()
+            && (track_ids.is_none() || !p.master.mute)
+            && !t.mix.mute
+            && (!solo || t.mix.solo)
+            && track_ids.is_none_or(|ids| ids.contains(t.track_id.as_str()))
+    };
+    let effective_track_count = if p.master.mute {
+        0
+    } else {
+        p.tracks.iter().filter(|t| feeds_master(t)).count()
+    };
     // Allow track insert tails to feed the master before its own inserts decay.
     let track_tail = |t: &Track| effects::tail_frames(&t.effects, p.sample_rate);
     let stem_tail = p
@@ -943,6 +974,7 @@ pub fn render_wavs_interruptible(
         .into_iter()
         .map(audio_io::Wav::finish)
         .collect::<Res<Vec<_>>>()?;
+    check_cancel()?;
     let mut metrics = Vec::with_capacity(staged.len());
     for (stage, meter) in staged {
         stage.publish().map_err(|_| "export_failed")?;
@@ -952,6 +984,7 @@ pub fn render_wavs_interruptible(
         metrics,
         tail_samples: tail,
         tail_truncated: natural_tail > tail || requested_tail.is_some_and(|n| n > tail),
+        effective_track_count,
     })
 }
 pub fn preview(c: &Catalog, q: &serde_json::Value) -> Res<serde_json::Value> {
