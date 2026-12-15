@@ -97,7 +97,7 @@ function envConfig(provider: string) {
       throw new IntegrationError('precondition', 'amt_model_weights_missing', false, 'mount_the_required_local_model_weights');
     }
   }
-  for (const relative of ['adtof_pytorch/drums.pt', 'bytedance_piano/key_release.pt']) {
+  for (const relative of ['beat_this/final0.ckpt', 'adtof_pytorch/drums.pt', 'bytedance_piano/key_release.pt']) {
     const identity = readonlyWeightIdentity(relative);
     if (identity) weightStats[relative] = identity;
   }

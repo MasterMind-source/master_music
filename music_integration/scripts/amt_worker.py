@@ -364,19 +364,23 @@ def chunked_drums(path, sf):
     return result
 
 
-def beat_evidence(path, duration, model_dir, loaded, sf, np):
+def beat_evidence(path, duration, model_dir, identities, loaded, sf, np):
     relative = Path("beat_this/final0.ckpt")
-    if MANIFEST[relative.as_posix()]["sha256"] and os.path.lexists(model_dir / relative):
+    name = relative.as_posix()
+    identity = identities.get(name)
+    if MANIFEST[name]["sha256"] and identity is not None:
         try:
+            checkpoint, digest = read_verified(model_dir, relative, identity)
             import torch
             from beat_this.inference import Audio2Beats
-            checkpoint, digest = read_verified(model_dir, relative)
             device = "cuda" if torch.cuda.is_available() and os.getenv("HME_AMT_DEVICE") != "cpu" else "cpu"
             beats, downbeats = [], []
             with (contextlib.nullcontext() if device == "cpu" else gpu_lock(),
                   sf.SoundFile(path) as audio):
-                detector = Audio2Beats(checkpoint_path=io.BytesIO(checkpoint), device=device, dbn=False)
-                loaded[relative.as_posix()] = digest
+                # Beat This! 1.1.0 forwards file objects to torch.load.
+                with io.BytesIO(checkpoint) as local_weights:
+                    detector = Audio2Beats(checkpoint_path=local_weights, device=device, dbn=False)
+                del checkpoint
                 rate = audio.samplerate
                 for start in range(0, len(audio), 30 * rate):
                     end = min(len(audio), start + 30 * rate)
@@ -390,6 +394,7 @@ def beat_evidence(path, duration, model_dir, loaded, sf, np):
                 del detector
                 if device == "cuda":
                     torch.cuda.empty_cache()
+            loaded[name] = digest
             return beat_result(beats, downbeats, "beat_this", duration)
         except Exception:
             pass
@@ -773,7 +778,7 @@ def transcribe(args, cleanup):
         if sum(len(track["notes"]) for track in tracks) > 20000:
             emit({"error": "transcription_note_limit_exceeded"})
             return 3
-        evidence = beat_evidence(args.input, duration, model_dir, loaded, sf, np)
+        evidence = beat_evidence(args.input, duration, model_dir, identities, loaded, sf, np)
         if args.protocol == 1:
             for track in tracks:
                 track.pop("pitch_bend", None)

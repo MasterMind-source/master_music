@@ -400,6 +400,67 @@ test('V3.7.3 worker rejects a mismatch in each weight identity field', async (t)
   }
 });
 
+test('Beat This uses verified checkpoint bytes and falls back on absent or rejected weights', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'amt-beat-this-'));
+  const relative = 'beat_this/final0.ckpt';
+  const directory = path.join(root, 'beat_this');
+  t.after(async () => {
+    await fs.chmod(root, 0o700);
+    await fs.chmod(directory, 0o700);
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  await fs.mkdir(directory);
+  await fs.writeFile(path.join(root, relative), 'fixture', { mode: 0o444 });
+  await fs.chmod(directory, 0o555);
+  await fs.chmod(root, 0o555);
+  const harness = `
+import hashlib, json, os, pathlib, runpy, sys, types
+worker, root, name = sys.argv[1:]
+root = pathlib.Path(root)
+module = runpy.run_path(worker, run_name='amt_worker_test')
+spec = module['MANIFEST'][name]
+assert len(spec['sha256']) == 64
+spec['sha256'] = hashlib.sha256(b'fixture').hexdigest()
+snapshot = json.loads(os.environ['HME_AMT_WEIGHT_STAT'])
+torch = types.ModuleType('torch')
+torch.cuda = types.SimpleNamespace(is_available=lambda: False)
+inference = types.ModuleType('beat_this.inference')
+calls = []
+def detector(*, checkpoint_path, device, dbn):
+    calls.append((checkpoint_path.read(), device, dbn))
+    return lambda waveform, rate: ([0.25, 0.75], [0.25])
+inference.Audio2Beats = detector
+sys.modules.update({'torch': torch, 'beat_this.inference': inference, 'librosa': None})
+class Audio:
+    samplerate = 4
+    def __enter__(self): return self
+    def __exit__(self, *args): pass
+    def __len__(self): return 4
+    def seek(self, offset): pass
+    def read(self, *args, **kwargs): return self
+    def mean(self, axis): return self
+sf = types.SimpleNamespace(SoundFile=lambda path: Audio())
+def run(model_dir, identities, expected):
+    loaded = {}
+    result = module['beat_evidence']('fixture.wav', 1, model_dir, identities, loaded, sf, None)
+    assert result['beat_source'] == expected, result
+    return result, loaded
+result, loaded = run(root, snapshot, 'beat_this')
+assert result['downbeats_sec'] == [{'time_sec': 0.25}]
+assert loaded == {name: spec['sha256']}
+assert run(root / 'absent', snapshot, 'unavailable')[1] == {}
+assert run(root, {}, 'unavailable')[1] == {}
+wrong = snapshot[name].copy()
+wrong[1] = str(int(wrong[1]) + 1)
+assert run(root, {name: wrong}, 'unavailable')[1] == {}
+spec['sha256'] = '0' * 64
+assert run(root, snapshot, 'unavailable')[1] == {}
+assert calls == [(b'fixture', 'cpu', False)], calls
+`;
+  execFileSync('python3', ['-B', '-c', harness, path.resolve('scripts/amt_worker.py'), root, relative],
+    { env: await weightStatEnv(root, [relative]) });
+});
+
 test('V3.7.3 host snapshots reject same-size weight replacements before worker loading', async (t) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'v373-replace-'));
   const previousPython = process.env.HME_AMT_PYTHON, previousModel = process.env.HME_AMT_MODEL_DIR;
@@ -417,7 +478,7 @@ test('V3.7.3 host snapshots reject same-size weight replacements before worker l
   ];
   for (const [index, { relative, provider: Provider }] of cases.entries()) {
     const modelDir = path.join(root, String(index));
-    const weights = [...new Set(['basic_pitch/nmp.onnx', relative])];
+    const weights = [...new Set(['basic_pitch/nmp.onnx', 'beat_this/final0.ckpt', relative])];
     for (const weight of weights) {
       const directory = path.dirname(path.join(modelDir, weight));
       await fs.mkdir(directory, { recursive: true });
