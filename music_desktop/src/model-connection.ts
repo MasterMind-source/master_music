@@ -22,6 +22,7 @@ export type ProviderInput = {
   modelId?: string;
   models?: string[];
   modelOptions?: ProviderModel[];
+  audioInput?: boolean;
   contextWindow?: number | null;
   maxTokens?: number | null;
   apiKey?: string;
@@ -36,6 +37,7 @@ type Provider = {
   modelId: string;
   models: string[];
   modelOptions?: ProviderModel[];
+  audioInput?: boolean;
   contextWindow?: number;
   maxTokens?: number;
   apiKey?: string;
@@ -224,6 +226,7 @@ export function modelConnection(
           ...(p.contextWindow === undefined ? {} : { contextWindow: p.contextWindow }),
           ...(p.maxTokens === undefined ? {} : { maxTokens: p.maxTokens }),
           models: p.models,
+          ...(p.audioInput === undefined ? {} : { audioInput: p.audioInput }),
           ...(p.modelOptions?.length ? { modelOptions: p.modelOptions } : {}),
           source: source(p),
           ...(p.envFile ? { envFile: p.envFile } : {}),
@@ -280,7 +283,18 @@ export function modelConnection(
     if (contextWindow !== undefined && maxTokens !== undefined && maxTokens >= contextWindow)
       throw Error("最大输出必须小于上下文窗口");
     const api = protocol(input.protocol ?? old?.protocol ?? template?.protocol);
-    const modelOptions = checkedProviderModels(input.modelOptions ?? old?.modelOptions ?? [], api, { contextWindow, maxTokens });
+    const sameEndpoint = old?.baseUrl === baseUrl && old.protocol === api;
+    if (input.audioInput !== undefined && typeof input.audioInput !== "boolean")
+      throw Error("音频输入设置须为布尔值");
+    const audioInput = input.audioInput ?? (sameEndpoint && old.modelId === modelId ? old.audioInput : undefined);
+    const modelOptions = checkedProviderModels(input.modelOptions ?? old?.modelOptions ?? [], api, { contextWindow, maxTokens })
+      .map(option => {
+        if (sameEndpoint || option.audioInput !== true ||
+            !old?.modelOptions?.some(previous => previous.id === option.id && previous.audioInput === true)) return option;
+        // Editors can resubmit previously loaded opt-ins when changing endpoints.
+        const { audioInput: _audioInput, ...rest } = option;
+        return rest;
+      });
     return {
       id: input.id ?? randomUUID(),
       name: name.trim(),
@@ -292,6 +306,7 @@ export function modelConnection(
       maxTokens,
       models: [...new Set([...models.map(model), ...modelOptions.map(option => option.id), modelId])].filter(Boolean),
       modelOptions,
+      audioInput,
       protocol: api,
       apiKey: inherit ? old.apiKey : input.apiKey || undefined,
       envFile: inherit ? old.envFile : undefined,
@@ -338,6 +353,9 @@ export function modelConnection(
       const levels = availableEfforts(p.protocol, modelId);
       const inherited = !pick || pick.useModelDefault === true;
       const options = p.modelOptions?.find(option => option.id === modelId);
+      const providerAudio = modelId === p.modelId ? p.audioInput : undefined;
+      const audioInput = providerAudio === false || options?.audioInput === false
+        ? false : options?.audioInput ?? providerAudio;
       if (!inherited && !levels.includes(pick.effort)) throw Error("此模型不支持选定的推理档位");
       const configured = options?.defaultEffort;
       const validDefault = configured && levels.includes(configured) ? configured : undefined;
@@ -350,6 +368,7 @@ export function modelConnection(
           protocol: p.protocol,
           baseUrl: p.baseUrl,
           modelId,
+          ...(audioInput === undefined ? {} : { audioInput }),
           ...(effort !== "auto" ? { effort } : {}),
           effortDefault: inherited && validDefault === undefined,
           ...(contextWindow === undefined ? {} : { contextWindow }),
@@ -391,7 +410,9 @@ export function modelConnection(
       serialize(storeFile, async () => {
         const s = await store();
         const p = byId(s, s.activeProviderId);
-        p.modelId = model(id);
+        const modelId = model(id);
+        if (modelId !== p.modelId) delete p.audioInput;
+        p.modelId = modelId;
         if (!p.models.includes(p.modelId)) p.models.push(p.modelId);
         p.updatedAt = new Date().toISOString();
         await atomic(storeFile, s);

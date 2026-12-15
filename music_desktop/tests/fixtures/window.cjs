@@ -9,6 +9,102 @@ const { wireText } = require("./model-response.cjs");
 const { referenceChords } = require("./reference-audio.cjs");
 app.disableHardwareAcceleration();
 
+async function checkNativeAudioIPC(js, task) {
+  const { createServer } = require("node:http");
+  const profile = app.getPath("userData");
+  const providerId = "native-audio-fixture";
+  const pick = { providerId, modelId: "audio-fixture", effort: "auto" };
+  const captured = [];
+  const expectedNote = "音色与乐器：柔和。\n空间与混响：偏干。\n乐句与情绪：平稳。\n编曲对比与听审：无明显爆音。";
+  function probeAnswer(data) {
+    const ffmpeg = require("../../dist/native-audio").nativeAudioFFmpeg(path.resolve(__dirname, "../../build/runtime"));
+    const pcm = execFileSync(ffmpeg, ["-v", "error", "-f", "mp3", "-i", "pipe:0", "-f", "s16le", "-ac", "1", "-ar", "24000", "pipe:1"],
+      { input: Buffer.from(data, "base64") });
+    const beeps = [];
+    let current;
+    for (let offset = 0; offset + 480 <= pcm.length; offset += 480) {
+      let peak = 0;
+      let crossings = 0;
+      for (let pos = offset; pos < offset + 480; pos += 2) {
+        const sample = pcm.readInt16LE(pos);
+        peak = Math.max(peak, Math.abs(sample));
+        if (pos > offset && (sample >= 0) !== (pcm.readInt16LE(pos - 2) >= 0)) crossings++;
+      }
+      if (peak > 2000) {
+        if (!current) {
+          current = { frames: 0, high: 0 };
+          beeps.push(current);
+        }
+        current.frames++;
+        if (crossings > 12) current.high++;
+      } else current = undefined;
+    }
+    return beeps.map(beep => beep.high > beep.frames / 2 ? "H" : "L").join("") +
+      " " + (1 + beeps.findIndex(beep => beep.frames > 50));
+  }
+  const server = createServer(async (req, res) => {
+    try {
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const body = JSON.parse(Buffer.concat(chunks));
+      const [prompt, audio] = body.input[0].content;
+      assert.equal(body.tools, undefined);
+      const data = audio.input_audio.data;
+      captured.push(data);
+      const text = prompt.text.startsWith("Listen to the five") ? probeAnswer(data) : expectedNote;
+      res.end(JSON.stringify({ output: [{ type: "message", content: [{ type: "output_text", text }] }],
+        usage: { input_tokens: 99999 } }));
+    } catch {
+      res.writeHead(500).end();
+    }
+  });
+  server.listen(0, "127.0.0.1");
+  await onceEvent(server, "listening");
+  const call = code => js(`(async()=>{const d=window.desktop,id=${JSON.stringify(task)},pick=${JSON.stringify(pick)};${code}})()`);
+  const persisted = () => {
+    const dir = path.join(profile, "tasks", task);
+    return Object.fromEntries(readdirSync(dir).filter(name => /chat|context|calibrat/i.test(name) && name.endsWith(".json"))
+      .map(name => [name, readFileSync(path.join(dir, name), "utf8")]));
+  };
+  try {
+    const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
+    await call(`await d.providers.save(id,{id:pick.providerId,name:"Audio fixture",protocol:"openai-responses",
+      baseUrl:${JSON.stringify(baseUrl)},modelId:pick.modelId,audioInput:true});`);
+    const history = await call("return localStorage.getItem('music-workspace')");
+    const stored = persisted();
+    const context = await call("return (await d.syncState(id)).contextUsage");
+    assert.equal((await call("return d.audioCapabilityStatus(id,pick)")).verified, false);
+    assert.equal((await call("return d.verifyAudioEndpoint(id,pick)")).status.verified, true);
+    const replies = await call(`
+      const ref=await d.currentReference(id), summary=await d.summary(id);
+      const {endpointKey:targetEndpoint}=await d.audioCapabilityStatus(id,pick);
+      const sources=[
+        {kind:"reference",referenceId:ref.reference_id,readingKey:ref.reading_key},
+        {kind:"stem",trackId:summary.tracks[0].track_id,revision:summary.revision,startBar:0,endBar:1},
+        {kind:"render",revision:summary.revision,startBar:0,endBar:1}
+      ];
+      const results=[];
+      for(const source of sources){
+        const start=source.kind==="reference" ? ref.range.start : 0;
+        results.push(await d.analyzeListeningNote(id,{turnId:crypto.randomUUID(),source,
+          clipRange:{start,end:start+1},targetEndpoint,consent:true},pick));
+      }
+      return results;`);
+    for (const reply of replies) {
+      assert.equal(reply.note, expectedNote, JSON.stringify(reply));
+      assert.equal(reply.usage.inputTokens, 99999);
+    }
+    assert.equal(captured.length, 4);
+    assert.equal(await call("return localStorage.getItem('music-workspace')"), history);
+    assert.deepEqual(persisted(), stored);
+    assert.deepEqual(await call("return (await d.syncState(id)).contextUsage"), context);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    await call("await d.providers.delete(id,pick.providerId)");
+  }
+}
+
 function registerPreviewFixtures(workspace, runtime) {
   const frames = 9600;
   const wav = Buffer.alloc(44 + frames * 2);
@@ -1814,6 +1910,7 @@ app.once("browser-window-created", (_event, win) => {
         await click("提取参考和弦");
         await wait("document.querySelector('[aria-label=参考曲校准]')?.textContent.includes('没有可用和弦')");
         assert.equal(await js("!!" + button("保存参考曲")), false);
+        await checkNativeAudioIPC(js, JSON.parse(bassThread));
         const audioSelector = "document.querySelector('[aria-label=参考原音]')";
         await wait(audioSelector + "?.readyState >= 2");
         await js(`(async()=> {

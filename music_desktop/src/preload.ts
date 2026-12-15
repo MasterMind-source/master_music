@@ -14,7 +14,15 @@ const skills: Desktop["skills"] = {
   migrateLegacy: (id, items) => ipcRenderer.invoke("desktop-project", id, "skills:migrateLegacy", items),
 };
 
+const nativeAudio: Pick<Desktop, "audioCapabilityStatus" | "verifyAudioEndpoint" | "analyzeListeningNote" | "cancelListeningNote"> = {
+  audioCapabilityStatus: (id, pick) => ipcRenderer.invoke("desktop-project", id, "audioCapabilityStatus", pick),
+  verifyAudioEndpoint: (id, pick) => ipcRenderer.invoke("desktop-project", id, "verifyAudioEndpoint", pick),
+  analyzeListeningNote: (id, request, pick) => ipcRenderer.invoke("desktop-project", id, "analyzeListeningNote", request, pick),
+  cancelListeningNote: (id, turnId) => ipcRenderer.invoke("desktop-project", id, "cancelListeningNote", turnId),
+};
+
 contextBridge.exposeInMainWorld("desktop", {
+  ...nativeAudio,
   skills,
   pickProjectFolder: (id:string) => ipcRenderer.invoke("desktop-project",id,"pickProjectFolder"),
   newFolderChat: (id:string, folder:string) => ipcRenderer.invoke("desktop-project",id,"newFolderChat",folder),

@@ -1,3 +1,5 @@
+import type { AudioFailure, AudioStatus, ListeningNote, ListeningRequest, AudioVerification } from "./native-audio";
+import type { ModelPick } from "./composer-options";
 import type { LegacySkill, SaveUserSkillInput, SkillDetail, SkillMode, SkillSummary } from "../../music_agent_core/packages/pi-core/src/skill-types.js" with { "resolution-mode": "import" };
 export type { LegacySkill, SaveUserSkillInput, SkillDetail, SkillMode, SkillSummary };
 import type { ProviderInput, ProviderState } from "./model-connection";
@@ -148,6 +150,10 @@ export type CatalogSound = {
 export type SoundImportResult = { added: string[]; failed: { name: string; message: string }[] };
 export type ChatReply = string | { paused: true; historyError?: string };
 export interface Desktop {
+  audioCapabilityStatus(id: string, pick?: ModelPick): Promise<AudioStatus | AudioFailure>;
+  verifyAudioEndpoint(id: string, pick?: ModelPick): Promise<AudioVerification | AudioFailure>;
+  analyzeListeningNote(id: string, request: ListeningRequest, pick?: ModelPick): Promise<ListeningNote | AudioFailure>;
+  cancelListeningNote(id: string, turnId?: string): Promise<void>;
   skills: {
     list(id: string): Promise<SkillSummary[]>;
     get(id: string, skillId: string): Promise<SkillDetail>;

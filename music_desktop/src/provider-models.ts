@@ -7,6 +7,7 @@ export type ProviderModel = {
   maxTokens?: number;
   temperature?: number;
   defaultEffort?: Effort;
+  audioInput?: boolean;
 };
 
 export const modelIdPattern = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}$/;
@@ -27,9 +28,9 @@ export function checkedProviderModels(value: unknown, protocol: string, defaults
   const ids = new Set<string>();
   return value.map((raw: unknown) => {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw Error("模型参数格式无效");
-    if (Object.keys(raw).some(key => !["id", "label", "contextWindow", "maxTokens", "temperature", "defaultEffort"].includes(key)))
+    if (Object.keys(raw).some(key => !["id", "label", "contextWindow", "maxTokens", "temperature", "defaultEffort", "audioInput"].includes(key)))
       throw Error("包含不支持的模型参数");
-    const { id, label, contextWindow, maxTokens, temperature, defaultEffort } = raw as Record<string, unknown>;
+    const { id, label, contextWindow, maxTokens, temperature, defaultEffort, audioInput } = raw as Record<string, unknown>;
     if (typeof id !== "string" || !modelIdPattern.test(id)) throw Error("请输入有效的模型 ID");
     if (ids.has(id)) throw Error(`模型 ${id} 的参数重复`);
     ids.add(id);
@@ -46,8 +47,10 @@ export function checkedProviderModels(value: unknown, protocol: string, defaults
       throw Error(`模型 ${id} 的温度须为 0 到 ${maximumTemperature(protocol)}`);
     if (defaultEffort != null && !availableEfforts(protocol, id).includes(defaultEffort as Effort))
       throw Error(`模型 ${id} 不支持选定的推理档位`);
+    if (audioInput !== undefined && typeof audioInput !== "boolean") throw Error("音频输入设置须为布尔值");
     return {
       id,
+      ...(typeof audioInput === "boolean" ? { audioInput } : {}),
       ...(typeof label === "string" && label.trim() ? { label: label.trim() } : {}),
       ...(context === undefined ? {} : { contextWindow: context }),
       ...(output === undefined ? {} : { maxTokens: output }),

@@ -360,3 +360,29 @@ test("blueprint compiles optional fields in display order and skips blank values
   assert.equal(compileBlueprintPrompt({ bpm: "  " }, " "), "");
   assert.equal(compileBlueprintPrompt({ bpm: "90" }, ""), "创作蓝图\n\n- 速度 BPM：90");
 });
+
+test("audio opt-ins persist only for the configured endpoint and model", async t => {
+  const { load, models } = await fixture(t);
+  const provider = {
+    id: "audio", name: "Audio", baseUrl: "https://example.invalid/v1",
+    protocol: "openai-responses", modelId: "audio-a", audioInput: true,
+    modelOptions: [{ id: "audio-b", audioInput: true }, { id: "audio-c", audioInput: false }],
+  };
+  await models.saveProvider(provider);
+  const current = async modelId => (await load().current({
+    providerId: provider.id, modelId, effort: "auto", useModelDefault: true,
+  })).config.audioInput;
+  assert.equal(await current("audio-a"), true);
+  assert.equal(await current("audio-b"), true);
+  assert.equal(await current("audio-c"), false);
+  assert.equal(await current("audio-d"), undefined);
+  await models.saveProvider({ id: provider.id, audioInput: false,
+    modelOptions: [...provider.modelOptions, { id: "audio-a", audioInput: true }] });
+  assert.equal(await current("audio-a"), false);
+  await models.saveProvider({ id: provider.id, baseUrl: "https://example.invalid/v2", modelOptions: provider.modelOptions });
+  assert.equal(await current("audio-a"), undefined);
+  assert.equal(await current("audio-b"), undefined);
+  assert.equal(await current("audio-c"), false);
+  await assert.rejects(models.saveProvider({ id: provider.id, audioInput: "true" }), /布尔值/);
+  await assert.rejects(models.saveProvider({ id: provider.id, modelOptions: [{ id: "audio-a", audioInput: 1 }] }), /布尔值/);
+});

@@ -1,5 +1,6 @@
+import { AudioError, NativeAudio, audioFailure, nativeAudioFFmpeg, type AudioClipRange, type ListeningAudioSource, type ListeningRequest, type ListeningSource } from "./native-audio";
 import type { SkillStore } from "../../music_agent_core/packages/pi-core/src/skill-types.js" with { "resolution-mode": "import" };
-import { checkedCreationMode, checkedSkills, type CreationMode, type TurnPreferences } from "./composer-options";
+import { checkedCreationMode, checkedSkills, type CreationMode, type ModelPick, type TurnPreferences } from "./composer-options";
 import type { PreviewAudio, PreviewFile, ReferenceAudioType } from "./preview-file";
 import type { BassPreviewReport, ChatReply, Desktop, ExportFormat, ReferenceCalibrationInput, ReferenceHarmonyChoice, ReferenceRange, SoundImportResult } from "./desktop-types";
 import type { EditorSelection, ChatProgress, LockScopeInput } from "./sync-types";
@@ -48,6 +49,7 @@ const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const runtimeSession = () => import(pathToFileURL(path.join(resources(), "session.mjs")).href);
 
 type Task = {
+  listeningAudioSource(source: ListeningSource, range: AudioClipRange, signal: AbortSignal): Promise<ListeningAudioSource | null>;
   getSyncState(): import("./sync-types").SyncState;
   lockScope(input: LockScopeInput): ReturnType<Desktop["lockScope"]>;
   unlockScope(scopeId: string): Promise<boolean>;
@@ -186,6 +188,24 @@ function isLockScopeInput(value: unknown): value is LockScopeInput {
     (reason === undefined || (typeof reason === "string" && reason.length <= 256 && !/[\x00-\x1f\x7f]/u.test(reason)));
 }
 
+function checkedListeningRequest(value: unknown): ListeningRequest {
+  const request = value as Partial<ListeningRequest> | null;
+  const source = request?.source;
+  if (!request || request.consent !== true || typeof request.turnId !== "string" ||
+      !uuid.test(request.turnId) || !request.clipRange || !source ||
+      !isScopeIdentifier(request.targetEndpoint, 4096))
+    throw new AudioError("invalid_grant");
+  if (source.kind === "reference") {
+    if (!isScopeIdentifier(source.referenceId, 128) || !isScopeIdentifier(source.readingKey, 256))
+      throw new AudioError("invalid_grant");
+  } else if ((source.kind !== "stem" && source.kind !== "render") ||
+      !Number.isSafeInteger(source.revision) || source.revision < 0 ||
+      !validBarRange(source.startBar, source.endBar) || source.endBar - source.startBar > 32 ||
+      (source.kind === "stem" && (!isScopeIdentifier(source.trackId, 128) || ["master", "master_bus"].includes(source.trackId))))
+    throw new AudioError("invalid_grant");
+  return { turnId: request.turnId, consent: true, source, clipRange: request.clipRange, targetEndpoint: request.targetEndpoint };
+}
+
 export function installProjects(
   window: () => BrowserWindow | null,
   uiFile: string,
@@ -193,6 +213,8 @@ export function installProjects(
   const models = modelConnection(app.getPath("home"), app.getPath("userData"));
   const folders = projectFolders(app.getPath("userData"));
   const media = new PreviewMedia();
+  const audio = new NativeAudio(nativeAudioFFmpeg(resources()));
+  const audioJobs = new Map<string, { turnId?: string; abort: AbortController; work: Promise<unknown> }>();
   protocol.handle("master-media", (request) => media.fetch(request));
   const deleted = new Set<string>();
   const sessions = new Map<string, Session>();
@@ -209,6 +231,15 @@ export function installProjects(
     emit("tracks-changed", id, undefined);
   }
   let closing = false;
+  function enqueue<T>(id: string, operation: () => Promise<T>) {
+    const work = (queues.get(id) ?? Promise.resolve()).then(operation);
+    const settled = work.then(() => {}, () => {});
+    queues.set(id, settled);
+    void settled.then(() => {
+      if (queues.get(id) === settled) queues.delete(id);
+    });
+    return work;
+  }
   const uiUrl = pathToFileURL(uiFile).href;
   const providerOps = new Set([
     "providerList",
@@ -901,6 +932,49 @@ export function installProjects(
       if (!sound) throw Error("音源不在精选索引中");
       return shell.openExternal(sound.source);
     }
+    if (op === "audioCapabilityStatus") {
+      try {
+        return audio.status((await models.current(args[0] as ModelPick | undefined)).config);
+      } catch (error) {
+        return audioFailure(error);
+      }
+    }
+    if (op === "cancelListeningNote") {
+      const job = audioJobs.get(id);
+      if (job && (args[0] === undefined || args[0] === job.turnId)) job.abort.abort();
+      return;
+    }
+    if (op === "verifyAudioEndpoint" || op === "analyzeListeningNote") {
+      if (audioJobs.has(id) || deleted.has(id)) return audioFailure(new AudioError("invalid_grant"));
+      const abort = new AbortController();
+      let request: ListeningRequest | undefined;
+      try {
+        if (op === "analyzeListeningNote") request = checkedListeningRequest(args[0]);
+      } catch (error) {
+        return audioFailure(error);
+      }
+      const selection = args[request ? 1 : 0] as ModelPick | undefined;
+      const work = (async () => {
+        const { config } = await models.current(selection);
+        if (!request) return audio.verifyAudioEndpoint(config, abort.signal);
+        const input = request;
+        return audio.analyze(config, id, input, abort.signal, signal => enqueue(id, async () => {
+          signal.throwIfAborted();
+          if (deleted.has(id)) throw new AudioError("invalid_grant");
+          const entry = await acquire(id);
+          const source = await entry.task.listeningAudioSource(input.source, input.clipRange, signal);
+          if (!source) throw new AudioError("invalid_grant");
+          return source;
+        }));
+      })().catch(error => audioFailure(error, abort.signal));
+      audioJobs.set(id, { turnId: request?.turnId, abort, work });
+      try {
+        return await work;
+      } finally {
+        audioJobs.delete(id);
+      }
+    }
+    if (op === "deleteThread") audioJobs.get(id)?.abort.abort();
     if (op === "cancelPreview") return sessions.get(id)?.task.cancelPreview();
     if (op === "releaseReferenceAudio") {
       const entry = sessions.get(id);
@@ -935,7 +1009,7 @@ export function installProjects(
       turns.set(turnId, turn);
       chatTurns.set(id, turns);
     }
-    const work = (queues.get(id) ?? Promise.resolve()).then(async () => {
+    const work = enqueue(id, async () => {
       if (deleted.has(id)) {
         if (op === "deleteThread") return;
         throw Error("对话已删除");
@@ -977,14 +1051,6 @@ export function installProjects(
         changed(id);
       return value;
     });
-    const settled = work.then(
-      () => {},
-      () => {},
-    );
-    queues.set(id, settled);
-    void settled.then(() => {
-      if (queues.get(id) === settled) queues.delete(id);
-    });
     if (!turn) return work;
     const turnId = turn.id;
     return work.then((value) => (value as { completion: Promise<ChatReply> }).completion)
@@ -1003,11 +1069,13 @@ export function installProjects(
   });
   return async () => {
     closing = true;
+    for (const job of audioJobs.values()) job.abort.abort();
     for (const turns of chatTurns.values()) for (const turn of turns.values()) turn.abort.abort();
     for (const { task } of sessions.values()) {
       task.cancelPreview();
       task.cancelChat();
     }
+    await Promise.allSettled([...audioJobs.values()].map(job => job.work));
     await Promise.all(queues.values());
     await Promise.allSettled([...sessions.keys()].map(closeSession));
   };

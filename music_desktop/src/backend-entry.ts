@@ -1,3 +1,4 @@
+import type { AudioClipRange, ListeningAudioSource, ListeningSource } from "./native-audio.ts";
 export { createSkillStore } from "../../music_agent_core/packages/pi-core/src/skills.ts";
 import { PreviewFile, type PreviewAudio, type ReferenceAudioType } from "./preview-file.ts";
 import { barAt, barBeat, beatSeconds } from "./transport.ts";
@@ -155,7 +156,7 @@ export async function openTask(
   let unsavedEdits = false;
   let chat: Awaited<ReturnType<typeof createDesktopChat>>;
   let bassPreview: BassPreviewReport | undefined;
-  let referenceReading: { summary: ReferenceReading; fileName: string; preview?: { id: string; savable: boolean } } | undefined;
+  let referenceReading: { summary: ReferenceReading; fileName: string; sha256: string; preview?: { id: string; savable: boolean } } | undefined;
   const amtEnv: Record<string, string> = {};
   for (const key of ["HME_AMT_PYTHON", "HME_AMT_MODEL_DIR", "HME_AMT_TIMEOUT_MS", "HME_AMT_CACHE_DIR", "HME_AMT_DEVICE"]) {
     const value = process.env[key];
@@ -654,11 +655,13 @@ export async function openTask(
       writeFileSync(cancelFile, "", { mode: 0o600 });
     }
   }
-  async function renderPreview(start_bar = 0, end_bar = 4, track_id?: string) {
+  async function renderPreview(start_bar = 0, end_bar = 4, track_id?: string, signal?: AbortSignal) {
+    signal?.throwIfAborted();
     if (rendering) throw Error("preview_busy");
     rmSync(cancelFile, { force: true });
     rendering = true;
     cancelled = false;
+    signal?.addEventListener("abort", cancelPreview, { once: true });
     try {
       const { revision, tracks } = await summary();
       if (
@@ -712,6 +715,7 @@ export async function openTask(
       cache.set(key, bytes);
       return { revision, bytes };
     } finally {
+      signal?.removeEventListener("abort", cancelPreview);
       rendering = false;
       rmSync(cancelFile, { force: true });
     }
@@ -824,7 +828,23 @@ export async function openTask(
       meter: Number.isInteger(musical?.meter?.numerator) ? musical?.meter : undefined,
       key: typeof musical?.key?.key_string === "string" ? musical.key : undefined,
     };
-    return { summary, fileName: basename(ref) };
+    return { summary, fileName: basename(ref), sha256: entry.sha256 };
+  }
+  async function openReferenceAudio(reference: string) {
+    const source = referenceReading;
+    if (!source || source.summary.reference_id !== reference) throw Error("参考曲已切换");
+    const file = join(root, "references", source.fileName);
+    const contentType = referenceAudioTypes[extname(file)];
+    if (!contentType || (await realpath(file)) !== file) throw Error("无效参考音频");
+    const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const info = await handle.stat();
+      if (!info.isFile() || !info.size || info.size > 256 * 1024 * 1024) throw Error("无效参考音频");
+      return { audio: new PreviewFile(handle, info.size), contentType };
+    } catch (error) {
+      await handle.close();
+      throw error;
+    }
   }
   return {
     summary,
@@ -1089,21 +1109,23 @@ export async function openTask(
       } else referenceReading = next;
       return referenceReading.summary;
     },
-    async referenceAudio(reference: string) {
-      const source = referenceReading;
-      if (!source || source.summary.reference_id !== reference) throw Error("参考曲已切换");
-      const file = join(root, "references", source.fileName);
-      const contentType = referenceAudioTypes[extname(file)];
-      if (!contentType || (await realpath(file)) !== file) throw Error("无效参考音频");
-      const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
-      try {
-        const info = await handle.stat();
-        if (!info.isFile() || !info.size || info.size > 256 * 1024 * 1024) throw Error("无效参考音频");
-        return { audio: new PreviewFile(handle, info.size), contentType };
-      } catch (error) {
-        await handle.close();
-        throw error;
+    referenceAudio: openReferenceAudio,
+    async listeningAudioSource(source: ListeningSource, range: AudioClipRange, signal: AbortSignal): Promise<ListeningAudioSource | null> {
+      signal.throwIfAborted();
+      if (source.kind === "reference") {
+        const reading = referenceReading;
+        if (!reading || reading.summary.reading_key !== source.readingKey ||
+            range.start < reading.summary.range.start || range.end > reading.summary.range.end) return null;
+        return { ...await openReferenceAudio(source.referenceId), expectedSha256: reading.sha256 };
       }
+      if ((await summary()).revision !== source.revision) return null;
+      signal.throwIfAborted();
+      const trackId = source.kind === "stem" ? source.trackId : undefined;
+      const { bytes, revision } = await renderPreview(source.startBar, source.endBar, trackId, signal);
+      if (revision !== source.revision) return null;
+      signal.throwIfAborted();
+      if (bytes instanceof PreviewFile) bytes.retain();
+      return { audio: bytes, contentType: "audio/wav" };
     },
     async extractReference(reading: string, { bpm, meter, downbeat_seconds }: ReferenceCalibrationInput): Promise<ReferenceDraft> {
       const source = referenceReading;
