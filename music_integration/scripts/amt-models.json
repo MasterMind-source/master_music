@@ -36,9 +36,9 @@
     "bytedance_piano/key_release.pt": {
       "format": "torchscript_amt_v1",
       "max_bytes": 268435456,
-      "source": "https://github.com/bytedance/piano_transcription",
+      "source": "https://zenodo.org/records/4034264",
       "optional": true,
-      "sha256": null
+      "sha256": "d0ee5c12bf0293874445ba79e81baabe0c3e035b4958671d27867c1feac56306"
     }
   }
 }

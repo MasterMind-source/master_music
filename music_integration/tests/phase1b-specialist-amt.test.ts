@@ -33,17 +33,16 @@ else:
 with patch.object(worker, 'chunked_drums', return_value=notes):
     assert worker.drums_for('ignored', pathlib.Path('/missing'), {}, {}, None, duration) == (notes, "dsp_drum_onsets", "cpu")
 
-with patch.object(worker, 'specialist', return_value=None):
-    loaded = {}
-    track, device = worker.piano_for('ignored', 'lead', 0, 'Lead', pathlib.Path('/missing'), {},
-        loaded, None, duration, lambda *args: {"notes": notes})
-    assert track["notes"] == notes and track["transcription_source"] == "basic_pitch"
-    assert device == "cpu" and not loaded
-    assert track["cc"] == [{"time_sec": duration, "controller": 64, "value": 0}]
+loaded = {}
+track, device = worker.piano_for('ignored', 'lead', 0, 'Lead', pathlib.Path('/missing'), {},
+    loaded, None, duration, lambda *args: {"notes": notes})
+assert track["notes"] == notes and track["transcription_source"] == "basic_pitch"
+assert device == "cpu" and not loaded
+assert track["cc"] == [{"time_sec": duration, "controller": 64, "value": 0}]
 
 for path in (worker.ADTOF_WEIGHT, worker.PIANO_WEIGHT):
     spec = worker.MANIFEST[path.as_posix()]
-    assert spec['optional'] and spec['sha256'] is None
+    assert spec['optional'] and spec['format'] == 'torchscript_amt_v1'
     with tempfile.TemporaryDirectory() as root:
         root = pathlib.Path(root)
         model = root / path
@@ -68,6 +67,8 @@ envelope = {"offset_semantics": "key_release", "notes": [(.1, .4, 60, 96), (.6, 
 notes, cc = worker.piano_events(envelope, duration)
 assert [round(note["start_sec"] + note["duration_sec"], 6) for note in notes] == [.4, .8]
 assert [(c["time_sec"], c["value"]) for c in cc] == [(.2, 127), (1, 0), (3, 127), (4, 0)]
+acoustic, cc = worker.piano_events({**envelope, "offset_semantics": "acoustic_sustain"}, duration)
+assert acoustic == notes and cc == [{"time_sec": duration, "controller": 64, "value": 0}]
 retriggers, _ = worker.piano_events({**envelope, "notes": [(.1, .7, 60, 80), (.6, .8, 60, 90)]}, duration)
 assert retriggers[0]["start_sec"] + retriggers[0]["duration_sec"] == .6
 assert worker.piano_events({**envelope, "pedals": []}, duration)[1] == [{"time_sec": 4, "controller": 64, "value": 0}]
@@ -78,7 +79,7 @@ try:
 except ValueError:
     pass
 else:
-    assert False, "sustain must not be applied twice"
+    assert False, "unrecognized offset semantics must be rejected"
 `], { encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
 });

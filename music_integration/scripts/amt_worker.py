@@ -460,9 +460,8 @@ def drum_class_notes(events, duration):
 
 
 def piano_events(result, duration):
-    # Offsets must be physical key releases from the export. A checkpoint whose
-    # note labels already include pedal extensions cannot supply this contract.
-    if result["offset_semantics"] != "key_release":
+    semantics = result["offset_semantics"]
+    if semantics not in ("key_release", "acoustic_sustain"):
         raise ValueError("invalid_piano_offset_semantics")
     notes = []
     for onset, release, pitch, velocity in result["notes"]:
@@ -476,7 +475,10 @@ def piano_events(result, duration):
         if not math.isfinite(start) or not math.isfinite(end) or end <= start:
             raise ValueError("invalid_piano_pedal")
         start, end = max(0, start), min(duration, end)
-        if start < end:
+        # Acoustic note offsets already represent the sustain tail. The pedal
+        # detections are available in the archive for analysis, while playback
+        # receives only the clip-end reset for this mode.
+        if start < end and semantics == "key_release":
             intervals.append((start, end))
     merged = []
     for start, end in sorted(intervals):
@@ -489,8 +491,7 @@ def piano_events(result, duration):
           for start, end in merged[:(MAX_CC - 1) // 2] for time, value in ((start, 127), (end, 0))]
     if not cc or cc[-1]["time_sec"] != duration:
         cc.append({"time_sec": duration, "controller": 64, "value": 0})
-    # A retrigger on the same key terminates the previous key press. Leave the
-    # acoustic tail to CC64 so the MIDI never overlaps two key presses.
+    # A retrigger terminates the previous note on the same key.
     notes.sort(key=lambda note: (note["start_sec"], note["pitch"], note["velocity"]))
     next_onsets = {}
     distinct = []
