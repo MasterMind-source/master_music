@@ -693,3 +693,47 @@
 .activity-skill-badge small {font-size:10.5px;color:var(--ink-faint)}
 .activity-skill-badge[data-via=mention] {background:#efefef;border-color:#d4d4d4}
 .activity-skill-badge[data-via=pinned] {background:#f4f4f4}
+
+.audio-capability-card,
+.amt-status-card {
+  display:grid;
+  gap:8px;
+  padding:12px 14px;
+  border:1px solid var(--line);
+  border-radius:11px;
+  background:var(--bg-subtle);
+}
+.audio-capability-card {margin:10px 0}
+.audio-capability-head,
+.amt-status-head {
+  display:flex;
+  align-items:flex-start;
+  justify-content:space-between;
+  gap:12px;
+  flex-wrap:wrap;
+}
+.audio-capability-head strong,
+.amt-status-head strong {
+  display:block;
+  font-size:13px;
+  font-weight:600;
+  color:var(--ink);
+}
+.audio-capability-head small,
+.amt-status-head small {
+  display:block;
+  margin-top:2px;
+  font-size:11.5px;
+  color:var(--ink-muted);
+}
+.amt-status-actions {
+  display:inline-flex;
+  align-items:center;
+  flex-wrap:wrap;
+  gap:6px;
+}
+.amt-provider-chips {
+  display:flex;
+  flex-wrap:wrap;
+  gap:6px;
+}

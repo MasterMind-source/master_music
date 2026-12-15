@@ -58,6 +58,8 @@ export function ModelSettings({
   const [confirmDelete,setConfirmDelete] = useState<PublicProvider>();
   const [providerQuery, setProviderQuery] = useState("");
   const [providerTests, setProviderTests] = useState<Record<string, { ok: boolean; text: string }>>({});
+  const [audioStatus, setAudioStatus] = useState<{ enabled: boolean; verified: boolean; mode: "native-audio" | "fact-only"; message?: string }>();
+  const [verifyingAudio, setVerifyingAudio] = useState(false);
   function leave(go:()=>void) {
     if(busy)return;
     if(draft && (JSON.stringify(draft)!==baseline || jsonText!==undefined && jsonText!==connectionJSON(draft))){setDiscard({go});return}
@@ -111,6 +113,44 @@ export function ModelSettings({
     effective(selected);
     onChanged(!!selected);
   }, [provider, modelId, effort, useModelDefault, id]);
+  useEffect(() => {
+    if (!settingsOpen || tab !== "models" || !provider || !modelId) return;
+    let live = true;
+    const currentPick: ModelPick = { providerId: provider.id, modelId, effort, useModelDefault };
+    void window.desktop.audioCapabilityStatus(id, currentPick).then(result => {
+      if (!live) return;
+      if ("ok" in result) {
+        setAudioStatus({ enabled: false, verified: false, mode: "fact-only", message: result.message });
+      } else {
+        setAudioStatus({ enabled: result.enabled, verified: result.verified, mode: result.mode });
+      }
+    }).catch(() => {
+      if (live) setAudioStatus({ enabled: false, verified: false, mode: "fact-only" });
+    });
+    return () => { live = false; };
+  }, [settingsOpen, tab, provider?.id, modelId, effort, useModelDefault, id, state]);
+  async function verifyNativeAudio() {
+    if (!provider || !modelId || verifyingAudio) return;
+    setVerifyingAudio(true);
+    try {
+      const currentPick: ModelPick = { providerId: provider.id, modelId, effort, useModelDefault };
+      const result = await window.desktop.verifyAudioEndpoint(id, currentPick);
+      if ("status" in result) {
+        setAudioStatus({
+          enabled: result.status.enabled,
+          verified: result.status.verified,
+          mode: result.status.mode,
+          message: result.ok ? "真实音频听辨验证通过，可按需开启独立听感笔记。" : result.message,
+        });
+      } else {
+        setAudioStatus({ enabled: false, verified: false, mode: "fact-only", message: result.message });
+      }
+    } catch {
+      setAudioStatus({ enabled: false, verified: false, mode: "fact-only", message: "音频听辨验证失败，已保持纯事实模式。" });
+    } finally {
+      setVerifyingAudio(false);
+    }
+  }
   function receive(s: ProviderState) {
     setState(s);
   }
@@ -233,6 +273,30 @@ export function ModelSettings({
                     <div><h3>模型供应商</h3><p>{provider && modelId ? `此对话使用 ${provider.name} · ${modelId}` : "为当前对话选择模型，或设置新对话的默认连接。"}</p></div>
                     <button className="settings-primary" onClick={()=>{form();setStep("pick")}}>添加提供商</button>
                   </div>
+                  {provider && modelId && (
+                    <section className="audio-capability-card" aria-label="原生音频能力状态">
+                      <div className="audio-capability-head">
+                        <div>
+                          <strong>原生音频直听（独立无工具）</strong>
+                          <small>
+                            {audioStatus?.mode === "native-audio"
+                              ? "已通过真实听辨验证 · 可用于参考曲短片段与成品听审（单次授权、≤2 MiB MP3）"
+                              : audioStatus?.enabled
+                                ? "已开启端点能力，但尚未通过真实听辨验证 · 当前使用纯事实模式"
+                                : "当前端点未开启原生音频 · 自动使用本地 AMT 纯事实模式"}
+                          </small>
+                        </div>
+                        <button type="button" disabled={busy || verifyingAudio} onClick={() => void verifyNativeAudio()}>
+                          {verifyingAudio ? "正在听辨验证…" : "测试音频听辨"}
+                        </button>
+                      </div>
+                      {audioStatus?.message && (
+                        <small role="status" className={audioStatus.mode === "native-audio" ? "provider-test-ok" : "settings-error"}>
+                          {audioStatus.message}
+                        </small>
+                      )}
+                    </section>
+                  )}
                   <div className="provider-tools">
                     <label className="settings-search">
                       <Icon name="search" size={15} />

@@ -2152,10 +2152,13 @@ function App() {
               <SkillPopover
                 skills={skills}
                 onToggleProjectPin={async (skillId, pinned) => {
+                  const target = skills.find(s => s.id === skillId);
+                  const expected = target ? { source: target.source, bodySha256: target.bodySha256 } : undefined;
                   const next = await window.desktop.skills.setProjectPinned(
                     task.id,
                     skillId,
                     pinned,
+                    expected,
                   );
                   setSkills(next);
                 }}
@@ -2248,6 +2251,8 @@ function App() {
                   ? { ...t, draft: [t.draft.trimEnd(), text].filter(Boolean).join("\n\n") }
                   : t));
               }}
+              onSkillsChanged={setSkills}
+              onOpenSkillSettings={() => modelSettings.current?.open("skills")}
             />
           </section>
         </>

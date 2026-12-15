@@ -126,6 +126,9 @@ export function SkillPopover({ skills, onToggleProjectPin, onManage }: Props) {
                     <small>{skill.description}</small>
                   </span>
                   <span className="skill-panel-badges">
+                    {skill.source === "project" && (
+                      <span className="skill-chip skill-chip-strong">项目</span>
+                    )}
                     <span className="skill-chip">{categoryLabels[skill.category]}</span>
                     {skill.mode === "pinned" && (
                       <span className="skill-chip skill-chip-strong">全局常驻</span>

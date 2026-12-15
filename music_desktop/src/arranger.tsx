@@ -12,6 +12,7 @@ import type {
   ReferenceHarmonyChoice,
   ReferenceHarmonySource,
   ReferenceRange,
+  SkillSummary,
 } from "./desktop-types";
 import { AuditionNotes, auditionPoint, type AuditionNote } from "./audition-notes";
 import { PianoRoll } from "./piano-roll";
@@ -122,6 +123,8 @@ export function Arranger({
   onAdd,
   onRebind,
   onUseAuditionNote,
+  onSkillsChanged,
+  onOpenSkillSettings,
 }: {
   id: string;
   generation: number;
@@ -131,6 +134,8 @@ export function Arranger({
   onAdd: () => void;
   onRebind: (t: Track) => void;
   onUseAuditionNote: (text: string) => void;
+  onSkillsChanged?: (skills: SkillSummary[]) => void;
+  onOpenSkillSettings?: () => void;
 }) {
   const [lanes, setLanes] = useState<Lane[]>([]),
     [rev, setRev] = useState(0),
@@ -1543,14 +1548,27 @@ export function Arranger({
             onClick={() => setPopover(current => current === "reference" ? undefined : "reference")}>
             参考曲
           </button>
-          <ReferenceSetup id={id} open={popover === "reference"} audio={referenceAudio} onPlay={() => audio.current?.pause()} onSaved={bundle => {
-            setBassReferenceId(bundle);
-            setBassReferenceStart("1");
-            setBassStatus("参考曲已保存，可从「重编贝斯」生成候选。");
-            setPopover(current => current === "reference"
-              ? (bassTrack && transport.range[1] - transport.range[0] < 8 ? "bass" : undefined)
-              : current);
-          }} />
+          <ReferenceSetup
+            id={id}
+            open={popover === "reference"}
+            audio={referenceAudio}
+            revision={rev}
+            isEmptyProject={lanes.length === 0}
+            renderRange={transport.range}
+            onPlay={() => audio.current?.pause()}
+            onImported={() => void loadArrangement(++requests.current)}
+            onUseAuditionNote={onUseAuditionNote}
+            onSkillsChanged={onSkillsChanged}
+            onOpenSkillSettings={onOpenSkillSettings}
+            onSaved={bundle => {
+              setBassReferenceId(bundle);
+              setBassReferenceStart("1");
+              setBassStatus("参考曲已保存，可从「重编贝斯」生成候选。");
+              setPopover(current => current === "reference"
+                ? (bassTrack && transport.range[1] - transport.range[0] < 8 ? "bass" : undefined)
+                : current);
+            }}
+          />
         </div>
         <div className="transport-popover-anchor">
           <button

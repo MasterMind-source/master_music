@@ -1,6 +1,6 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { SoundLibrarySettings } from "./sound-library-settings";
-import type { SkillDetail, SkillMode, SkillSummary } from "./desktop-types";
+import type { AmtStatus, SkillDetail, SkillMode, SkillSummary } from "./desktop-types";
 import { Icon } from "./ui-icon";
 import {
   REPLY_STYLES,
@@ -28,6 +28,7 @@ export type PreferencesProps = {
 type SkillCategory = SkillSummary["category"];
 type SkillDraft = {
   editingExistingId?: string;
+  scope: "user" | "project";
   id: string;
   idTouched: boolean;
   name: string;
@@ -36,6 +37,13 @@ type SkillDraft = {
   allow_implicit_invocation: boolean;
   mode: SkillMode;
   body: string;
+};
+
+const providerLabels: Record<string, string> = {
+  demucs_basic_pitch: "HTDemucs + Basic Pitch",
+  basic_pitch_onnx: "Basic Pitch ONNX",
+  bytedance_piano: "ByteDance Piano",
+  deterministic_draft: "离线确定性草稿",
 };
 
 const SKILL_ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
@@ -114,6 +122,7 @@ function parseImportedMarkdown(raw: string, filename: string, existingIds: Set<s
   const implicitRaw = field("allow_implicit_invocation");
   const allow_implicit_invocation = implicitRaw === "false" ? false : true;
   return {
+    scope: "user",
     id,
     idTouched: !!rawId,
     name: Array.from(name).slice(0, 80).join(""),
@@ -168,7 +177,56 @@ export function ResourceSettings({
   const [busy, setBusy] = useState(false);
   const [draft, edit] = useState<SkillDraft>();
   const [preview, setPreview] = useState<SkillDetail>();
+  const [amtStatus, setAmtStatus] = useState<AmtStatus>();
+  const [amtBusy, setAmtBusy] = useState(false);
+  const [amtMessage, setAmtMessage] = useState("");
+  const [amtError, setAmtError] = useState("");
   const file = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (tab !== "general") return;
+    let live = true;
+    setAmtError("");
+    void window.desktop.getAmtStatus(id).then((status) => {
+      if (live) setAmtStatus(status);
+    }).catch((cause) => {
+      if (live) setAmtError(String(cause).replace(/^Error: /, ""));
+    });
+    return () => { live = false; };
+  }, [tab, id]);
+
+  async function refreshAmt() {
+    setAmtBusy(true);
+    setAmtError("");
+    setAmtMessage("");
+    try {
+      setAmtStatus(await window.desktop.getAmtStatus(id));
+    } catch (cause) {
+      setAmtError(String(cause).replace(/^Error: /, ""));
+    } finally {
+      setAmtBusy(false);
+    }
+  }
+
+  async function runAmtSetup() {
+    setAmtBusy(true);
+    setAmtError("");
+    setAmtMessage("正在初始化与校验本地 AMT 模型目录…");
+    try {
+      const next = await window.desktop.setupAmtRuntime(id);
+      if (next) {
+        setAmtStatus(next);
+        setAmtMessage("本地 AMT 模型目录已完成校验并就绪。");
+      } else {
+        setAmtMessage("已取消本地 AMT 初始化。");
+      }
+    } catch (cause) {
+      setAmtMessage("");
+      setAmtError(String(cause).replace(/^Error: /, ""));
+    } finally {
+      setAmtBusy(false);
+    }
+  }
 
   if (tab === "sounds") return <SoundLibrarySettings id={id} />;
 
@@ -179,6 +237,7 @@ export function ResourceSettings({
     const haystack = `${s.name} ${s.id} $${s.id} ${s.description} ${categoryLabels[s.category]}`.toLowerCase();
     return words.every((w) => haystack.includes(w));
   });
+  const projectSkills = visible.filter((s) => s.source === "project");
   const officialSkills = visible.filter((s) => s.source === "builtin");
   const userSkills = visible.filter((s) => s.source === "user");
 
@@ -188,14 +247,18 @@ export function ResourceSettings({
     return next;
   }
 
-  async function changeMode(skillId: string, mode: SkillMode) {
+  async function changeMode(skill: Pick<SkillSummary, "id" | "source" | "bodySha256">, mode: SkillMode) {
     setBusy(true);
     report("");
     try {
-      const next = await window.desktop.skills.setMode(id, skillId, mode);
+      const next = await window.desktop.skills.setMode(id, skill.id, mode, {
+        source: skill.source,
+        bodySha256: skill.bodySha256,
+      });
       onSkillsChange(next);
-      if (preview?.id === skillId) {
-        setPreview({ ...preview, mode });
+      if (preview?.id === skill.id) {
+        const updated = next.find((item) => item.id === skill.id);
+        setPreview({ ...preview, mode: updated?.mode ?? mode, projectPinned: updated?.projectPinned ?? preview.projectPinned });
       }
     } catch (e) {
       report(String(e));
@@ -226,6 +289,7 @@ export function ResourceSettings({
       setPreview(undefined);
       edit({
         editingExistingId: detail.id,
+        scope: detail.source === "project" ? "project" : "user",
         id: detail.id,
         idTouched: true,
         name: detail.name,
@@ -250,6 +314,7 @@ export function ResourceSettings({
       const nextId = slugifySkillId(`${detail.id}-custom`, existingIds);
       setPreview(undefined);
       edit({
+        scope: "user",
         id: nextId,
         idTouched: true,
         name: Array.from(`${detail.name}（自定义）`).slice(0, 80).join(""),
@@ -279,15 +344,21 @@ export function ResourceSettings({
     }
   }
 
-  async function deleteUserSkill(skill: SkillSummary) {
-    const prompt = skill.overriddenBuiltin
-      ? `删除自定义版本「${skill.name}」并恢复官方默认？`
-      : `删除自定义技能「${skill.name}」？`;
+  async function deleteSkill(skill: SkillSummary) {
+    const prompt = skill.source === "project"
+      ? `删除当前项目技能「${skill.name}」？（若存在同名全局或官方技能将自动恢复）`
+      : skill.overriddenBuiltin
+        ? `删除自定义版本「${skill.name}」并恢复官方默认？`
+        : `删除自定义技能「${skill.name}」？`;
     if (!window.confirm(prompt)) return;
     setBusy(true);
     report("");
     try {
-      await window.desktop.skills.deleteUser(id, skill.id);
+      if (skill.source === "project") {
+        await window.desktop.deleteProjectSkill(id, skill.id);
+      } else {
+        await window.desktop.skills.deleteUser(id, skill.id);
+      }
       await refresh();
       if (preview?.id === skill.id) setPreview(undefined);
     } catch (e) {
@@ -326,16 +397,22 @@ export function ResourceSettings({
     setBusy(true);
     report("");
     try {
-      const saved = await window.desktop.skills.saveUser(id, {
+      const payload = {
         id: resolvedId,
         name: cleanName,
         description: cleanDesc,
         category: draft.category,
         allow_implicit_invocation: draft.allow_implicit_invocation,
         body: cleanBody,
-      });
+      };
+      const saved = draft.scope === "project"
+        ? await window.desktop.saveProjectSkill(id, payload)
+        : await window.desktop.skills.saveUser(id, payload);
       if (saved.mode !== draft.mode) {
-        const next = await window.desktop.skills.setMode(id, saved.id, draft.mode);
+        const next = await window.desktop.skills.setMode(id, saved.id, draft.mode, {
+          source: saved.source,
+          bodySha256: saved.bodySha256,
+        });
         onSkillsChange(next);
       } else {
         await refresh();
@@ -355,7 +432,13 @@ export function ResourceSettings({
           <div className="skill-card-head">
             <strong>{skill.name}</strong>
             <code className="skill-id-tag">${skill.id}</code>
+            {skill.source === "project" && (
+              <span className="skill-chip skill-chip-strong">当前项目</span>
+            )}
             <span className="skill-chip">{categoryLabels[skill.category]}</span>
+            {skill.source === "project" && skill.mode === "off" && (
+              <span className="skill-chip skill-chip-muted">待审阅（默认关闭）</span>
+            )}
             {skill.overriddenBuiltin && (
               <span className="skill-chip skill-chip-strong">已覆盖官方</span>
             )}
@@ -382,7 +465,7 @@ export function ResourceSettings({
                 title={opt.hint}
                 disabled={busy}
                 onClick={() => {
-                  if (skill.mode !== opt.value) void changeMode(skill.id, opt.value);
+                  if (skill.mode !== opt.value) void changeMode(skill, opt.value);
                 }}
               >
                 {opt.label}
@@ -409,12 +492,12 @@ export function ResourceSettings({
             <button type="button" disabled={busy} onClick={() => void exportSkill(skill.id)}>
               导出
             </button>
-            {skill.source === "user" && (
+            {(skill.source === "user" || skill.source === "project") && (
               <button
                 type="button"
                 className="settings-danger"
                 disabled={busy}
-                onClick={() => void deleteUserSkill(skill)}
+                onClick={() => void deleteSkill(skill)}
               >
                 {skill.overriddenBuiltin ? "恢复默认" : "删除"}
               </button>
@@ -458,6 +541,55 @@ export function ResourceSettings({
           <p>
             允许助手用程序连续查询、筛选或编辑当前工程。沿用本轮编辑权限。设置对之后提交的消息生效，已提交或排队的消息保留原设置。
           </p>
+          <h3>本地音频扒谱（AMT）引擎</h3>
+          <section className="amt-status-card" aria-label="本地音频扒谱状态">
+            <div className="amt-status-head">
+              <div>
+                <strong>
+                  {amtStatus?.device === "cuda"
+                    ? "NVIDIA CUDA 加速就绪"
+                    : amtStatus?.device === "cpu"
+                      ? "CPU 本地模式"
+                      : "未配置本地神经模型（回退离线草稿）"}
+                </strong>
+                <small>
+                  {amtStatus
+                    ? `Python：${amtStatus.python ? "已检测" : "未配置"} · 模型目录：${amtStatus.modelDir ? "已挂载" : "未挂载"} · 已校验 ${Object.keys(amtStatus.loadedTrustedWeights).length} 个可信权重`
+                    : "正在检查本机 AMT 运行环境…"}
+                </small>
+              </div>
+              <div className="amt-status-actions">
+                <button type="button" disabled={amtBusy} onClick={() => void refreshAmt()}>
+                  刷新状态
+                </button>
+                {amtBusy ? (
+                  <button type="button" onClick={() => void window.desktop.cancelAmtSetup(id)}>
+                    取消初始化
+                  </button>
+                ) : (
+                  <button type="button" className="settings-primary" onClick={() => void runAmtSetup()}>
+                    一键初始化本地 AMT
+                  </button>
+                )}
+              </div>
+            </div>
+            {!!amtStatus?.providers.length && (
+              <div className="amt-provider-chips" aria-label="可用扒谱引擎">
+                {amtStatus.providers.map((item) => (
+                  <span
+                    key={item.id}
+                    className={`skill-chip ${item.available ? "skill-chip-strong" : "skill-chip-muted"}`}
+                    title={item.reason ?? ""}
+                  >
+                    {providerLabels[item.id] ?? item.id}
+                    {item.available && item.device && item.device !== "unknown" ? ` · ${item.device.toUpperCase()}` : item.available ? " · 可用" : " · 未就绪"}
+                  </span>
+                ))}
+              </div>
+            )}
+            {amtMessage && <small role="status">{amtMessage}</small>}
+            {amtError && <p className="settings-error" role="alert">{amtError}</p>}
+          </section>
         </>
       )}
       {tab === "skills" && (
@@ -490,6 +622,7 @@ export function ResourceSettings({
                   onClick={() => {
                     report("");
                     edit({
+                      scope: "user",
                       id: "",
                       idTouched: false,
                       name: "",
@@ -537,6 +670,18 @@ export function ResourceSettings({
                 <p className="settings-error" role="alert">
                   {error}
                 </p>
+              )}
+
+              {!!projectSkills.length && (
+                <section className="skill-group" aria-label="当前项目技能">
+                  <div className="skill-group-head">
+                    <h4>当前项目技能</h4>
+                    <small>{projectSkills.length} 项 · 仅当前工程生效</small>
+                  </div>
+                  <div className="skill-list">
+                    {projectSkills.map(renderSkillCard)}
+                  </div>
+                </section>
               )}
 
               <section className="skill-group" aria-label="官方精选库">
@@ -618,7 +763,7 @@ export function ResourceSettings({
                   <h4>{preview.name}</h4>
                   <code className="skill-id-tag">${preview.id}</code>
                   <span className="skill-chip">
-                    {preview.source === "builtin" ? "官方精选" : "我的技能"}
+                    {preview.source === "project" ? "当前项目" : preview.source === "builtin" ? "官方精选" : "我的技能"}
                   </span>
                   <span className="skill-chip">{categoryLabels[preview.category]}</span>
                 </div>
@@ -630,7 +775,7 @@ export function ResourceSettings({
                       type="button"
                       aria-pressed={preview.mode === opt.value}
                       disabled={busy}
-                      onClick={() => void changeMode(preview.id, opt.value)}
+                      onClick={() => void changeMode(preview, opt.value)}
                     >
                       {opt.label}
                     </button>

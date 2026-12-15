@@ -67,6 +67,12 @@ export function ProviderModelEditor({ draft, change, test }: {
                   <option value="">继承（{effortLabels[defaultEffortForModel(protocol, id)]}）</option>
                   {levels.map(level => <option key={level} value={level}>{effortLabels[level]}</option>)}
                 </select></label>}
+                <label>原生音频直听<select aria-label={`${id} 原生音频直听`} value={option?.audioInput === undefined ? "" : String(option.audioInput)}
+                  onChange={e => edit(id, { audioInput: e.target.value === "" ? undefined : e.target.value === "true" })}>
+                  <option value="">默认（未知端点关闭）</option>
+                  <option value="true">允许（需通过听辨验证）</option>
+                  <option value="false">禁用（纯事实模式）</option>
+                </select></label>
               </div>
             )}
           </div>
