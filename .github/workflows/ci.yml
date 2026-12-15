@@ -112,6 +112,14 @@ jobs:
         env:
           HME_FLUIDR3_GM_SF2: ${{ runner.temp }}/desktop-gm/FluidR3_GM.sf2
         run: ./scripts/setup.ps1 -NoDownload
+      - uses: actions/setup-python@v5
+        if: runner.os == 'Windows'
+        with:
+          python-version: '3.12'
+      - name: Verify Windows AMT cache quota
+        if: runner.os == 'Windows'
+        working-directory: music_integration
+        run: node --import tsx --test --test-name-pattern="Phase 1A stem quota" tests/v38-amt-precision.test.ts
       - name: Test the native desktop
         shell: bash
         env:

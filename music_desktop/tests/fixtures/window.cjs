@@ -2012,7 +2012,11 @@ app.once("browser-window-created", (_event, win) => {
       };
       writeFileSync(libraryPath, JSON.stringify(library));
       try {
-        const stems = await js(`window.desktop.getReferenceStems(${bassThread}, { bundleId: ${JSON.stringify(fixtureBundle.manifest.bundle_id)} })`);
+        const lookup = `window.desktop.getReferenceStems(${bassThread}, { bundleId: ${JSON.stringify(fixtureBundle.manifest.bundle_id)} })`;
+        const firstStems = await js(lookup);
+        assert.equal(firstStems.length, 2);
+        // The old URLs still own their lease when the replacement request starts.
+        const stems = await js(lookup);
         const heard = [];
         for (const stem of stems) {
           const response = await win.webContents.session.fetch(stem.url, { headers: { Range: "bytes=0-3" } });

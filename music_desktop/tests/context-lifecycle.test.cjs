@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const { createServer } = require("node:http");
 const { createHash, randomUUID } = require("node:crypto");
 const { readFileSync } = require("node:fs");
-const { copyFile, mkdtemp, mkdir, readFile, rm, writeFile } = require("node:fs/promises");
+const { copyFile, mkdtemp, mkdir, readFile, realpath, rm, writeFile } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const path = require("node:path");
 const { wireText, stream, answer, invokeTool, fault } = require("./fixtures/model-response.cjs");
@@ -15,7 +15,7 @@ const memoryModule = () =>
   import("../../music_agent_core/packages/music-domain/src/music-memory.ts");
 
 async function temp(t, close) {
-  const root = await mkdtemp(path.join(tmpdir(), "music-context-"));
+  const root = await mkdtemp(path.join(await realpath(tmpdir()), "music-context-"));
   t.after(async () => {
     try {
       await close?.();

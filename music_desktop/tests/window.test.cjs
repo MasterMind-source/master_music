@@ -1,11 +1,11 @@
 const test = require("node:test");
 const { execFile } = require("node:child_process");
 const { promisify } = require("node:util");
-const { mkdtemp, rm } = require("node:fs/promises");
+const { mkdtemp, realpath, rm } = require("node:fs/promises");
 const path = require("node:path");
 const os = require("node:os");
 test("workbench opens isolated, switches panels and tasks, resizes and closes", async () => {
-  const profile = await mkdtemp(path.join(os.tmpdir(), "music-window-"));
+  const profile = await mkdtemp(path.join(await realpath(os.tmpdir()), "music-window-"));
   const virtual = process.platform === "linux" && !process.env.DISPLAY;
   const electron = require("electron");
   const fixture = path.join(__dirname, "fixtures/window.cjs");

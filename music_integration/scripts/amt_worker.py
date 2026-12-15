@@ -15,7 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from amt_setup import MANIFEST, ModelWeightIdentityError, read_verified
-from amt_cache import CacheFull, audition_lease, gpu_lock, private_root, shared_root, stems
+from amt_cache import CacheFull, audition_lease, gpu_lock, stem_cache_root, stems
 
 PROTOCOL_STDOUT = sys.stdout
 BASIC_PITCH_WEIGHT = Path("basic_pitch", "nmp.onnx")
@@ -667,11 +667,8 @@ def main():
     parser.add_argument("--source-mode", choices=("full_mix", "solo_piano", "solo_monophonic"))
     args = parser.parse_args()
     if args.stem_lease:
-        root = Path(os.environ.get("HME_AMT_CACHE_DIR") or shared_root() / "stems")
         try:
-            if not root.is_absolute():
-                return 3
-            with audition_lease(private_root(root), args.stem_lease):
+            with audition_lease(stem_cache_root(), args.stem_lease):
                 emit({"leased": True})
                 PROTOCOL_STDOUT.write("\n")
                 PROTOCOL_STDOUT.flush()

@@ -2,6 +2,7 @@ import { execFile, spawn } from "node:child_process";
 import type { AudioClipRange, ListeningAudioSource, ListeningSource } from "./native-audio.ts";
 export { copyProjectSkills, createSkillStore } from "../../music_agent_core/packages/pi-core/src/skills.ts";
 import { PreviewFile, type PreviewAudio, type ReferenceAudioType } from "./preview-file.ts";
+import { amtCacheDirectory, openCachedStem } from "../../music_integration/packages/core/amt-cache.ts";
 import { barAt, barBeat, beatSeconds } from "./transport.ts";
 import type { AmtStatus, ReferenceAsset, ReferenceFactProfile, ReferenceImportInput, ReferenceImportReceipt, ReferenceSkillDraft, ReferenceSourceMode, ReferenceStem, BassPreviewReport, ExportFormat, LocalSound, ReferenceCalibrationInput, ReferenceDraft, ReferenceHarmonyChoice, ReferenceHarmonySource, ReferenceRange, ReferenceReading, Summary } from "./desktop-types.ts";
 import { catalogSound, downloadCatalogSound } from "./sound-library.ts";
@@ -41,10 +42,33 @@ import {
   lstat,
   stat,
 } from "node:fs/promises";
-import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { promisify } from "node:util";
 import { randomUUID } from "node:crypto";
 
 const referenceSelector = (asset: ReferenceAsset) => asset.previewId ? { preview_id: asset.previewId } : { bundle_id: asset.bundleId };
+
+async function findWindowsPython(): Promise<string | undefined> {
+  const dirs = (process.env.PATH ?? "").split(delimiter).map(dir => dir.trim().replace(/^"|"$/g, "")).filter(isAbsolute);
+  for (const [name, args] of [["python.exe", []], ["py.exe", ["-3"]]] as const) {
+    for (const dir of dirs) {
+      if (basename(dir).toLowerCase() === "windowsapps") continue;
+      const executable = join(dir, name);
+      if (!existsSync(executable)) continue;
+      try {
+        const { stdout } = await promisify(execFile)(executable,
+          [...args, "-I", "-S", "-X", "utf8", "-c", "import sys; print(sys.executable)"],
+          { cwd: dir, timeout: 3000, maxBuffer: 4096, windowsHide: true });
+        const python = stdout.trim();
+        if (isAbsolute(python) && (await stat(python)).isFile()) return python;
+      } catch {
+        // An activation stub or an unconfigured launcher may be on PATH.
+      }
+    }
+  }
+}
+
+let windowsPython: Promise<string | undefined> | undefined;
 
 const referenceAudioTypes: Readonly<Record<string, ReferenceAudioType>> = {
   ".wav": "audio/wav", ".flac": "audio/flac", ".mp3": "audio/mpeg", ".ogg": "audio/ogg", ".m4a": "audio/mp4",
@@ -184,13 +208,19 @@ export async function openTask(
       break;
     }
   }
-  amtEnv.HME_AMT_PYTHON ??= existsSync("/usr/bin/python3") ? "/usr/bin/python3" : "";
+  if (!amtEnv.HME_AMT_PYTHON) {
+    const python = process.platform === "win32" ? await (windowsPython ??= findWindowsPython())
+      : existsSync("/usr/bin/python3") ? "/usr/bin/python3" : undefined;
+    if (python) amtEnv.HME_AMT_PYTHON = python;
+  }
   amtEnv.HME_AMT_MODEL_DIR ??= managedModelDir;
   const amtWorker = join(resources, "amt_worker.py");
   const amtInstaller = join(resources, "amt_setup.py");
+  const windowsEnv = process.platform === "win32" ? {
+    SystemRoot: process.env.SystemRoot, LOCALAPPDATA: process.env.LOCALAPPDATA, USERPROFILE: process.env.USERPROFILE,
+  } : {};
   const amtProcessEnv = () => ({
-    ...amtEnv, PATH: process.env.PATH, LANG: "C", LC_ALL: "C", HF_HUB_OFFLINE: "1", TRANSFORMERS_OFFLINE: "1",
-    ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+    ...windowsEnv, ...amtEnv, PATH: process.env.PATH, LANG: "C", LC_ALL: "C", HF_HUB_OFFLINE: "1", TRANSFORMERS_OFFLINE: "1",
   });
 
   const makeClient = () => new StdioMcpClient({
@@ -200,6 +230,7 @@ export async function openTask(
     toolProfile: "v2",
     defaultDeadlineMs: 75_000,
     env: {
+      ...windowsEnv,
       ...amtEnv,
       HME_DECODER_DIR: existsSync(join(resources, "decoders"))
         ? join(resources, "decoders")
@@ -224,7 +255,6 @@ export async function openTask(
       ),
       HME_FLUIDR3_GM_SF2: join(resources, "FluidR3_GM.sf2"),
       HME_ALLOWED_SOUND_DIRS: resources,
-      ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
     },
   });
   let client = makeClient();
@@ -432,7 +462,9 @@ export async function openTask(
     const { start, end } = bundle.manifest.analyzed_range_seconds as ReferenceRange;
     const stems = Object.entries(profile.stems);
     if (!stems.length) return [];
-    const child = spawn(amtEnv.HME_AMT_PYTHON, ["-B", amtWorker, "--stem-lease", key], {
+    const python = amtEnv.HME_AMT_PYTHON;
+    if (!python) throw Error("分轨试听需要本地 Python");
+    const child = spawn(python, ["-B", amtWorker, "--stem-lease", key], {
       cwd: root, env: amtProcessEnv(), stdio: ["pipe", "pipe", "ignore"], windowsHide: true, shell: false,
     });
     child.stdin.on("error", () => {});
@@ -457,13 +489,11 @@ export async function openTask(
           }
         });
       });
-      const cache = amtEnv.HME_AMT_CACHE_DIR || `/tmp/hme-amt-${process.getuid!()}/stems`;
-      const directory = join(cache, key);
-      if (!isAbsolute(cache) || await realpath(directory) !== directory) throw Error("分轨路径无效");
+      const directory = amtCacheDirectory(key, amtEnv.HME_AMT_CACHE_DIR);
       const loudest = Math.max(-Infinity, ...stems.flatMap(([, metrics]) => metrics!.integrated_lufs ?? []));
       for (const [name, metrics] of stems) {
         if (!metrics || !["vocals", "drums", "bass", "guitar", "piano", "other"].includes(name)) continue;
-        const file = await open(join(directory, name + ".wav"), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        const file = await openCachedStem(join(directory, name + ".wav"));
         try {
           const info = await file.stat();
           if (!info.isFile() || info.nlink !== 1 || info.size < 44 || info.size > 300 * 44100 * 4 + 4096)

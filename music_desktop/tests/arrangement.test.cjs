@@ -21,7 +21,7 @@ async function fixture(t, onToolEvent, onSyncChange) {
     try {
       await s.close();
     } finally {
-      await rm(root, { force: true, recursive: true });
+      await rm(root, { force: true, recursive: true, maxRetries: 5 });
     }
   });
   return {

@@ -278,7 +278,8 @@ print(relative.name)
 test('Phase 1A stem quota counts leased entries and evicts them only after release', async (t) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'phase1a-cache-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
-  execFileSync('python3', ['-B', '-c', `
+  const python = process.platform === 'win32' ? 'python.exe' : 'python3';
+  execFileSync(python, ['-B', '-c', `
 import os, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])

@@ -1,7 +1,7 @@
 import { analyzeStemSignal } from './analysis.js';
 import { stemNameSchema, stemSignalSchema } from './reference-facts.js';
 import { spawn } from 'node:child_process';
-import { constants, existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import { mkdtemp, open, rm } from 'node:fs/promises';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -11,6 +11,7 @@ import { AMT_BASIC_TIMEOUT_MS, AMT_MAX_TIMEOUT_MS, AMT_TIMEOUT_MS, readWorkerSec
 import { IntegrationError } from './contracts.js';
 import { audioStaging } from './audio-staging.js';
 import { AMT_MAX_STEREO_BYTES } from './audio-ingest.js';
+import { amtCacheDirectory, openCachedStem } from './amt-cache.js';
 import { SubprocessGroupRegistry } from './subprocess-groups.js';
 import {
   type AudioTranscriptionProvider, type ProviderAvailability, type TranscribedTrackData,
@@ -153,13 +154,12 @@ function measureSignal(buffer: Buffer, duration: number) {
 
 async function measureCachedStems(key: string, duration: number, signal: AbortSignal) {
   // The worker still owns the cache lease until we close its input pipe.
-  const directory = path.join(process.env.HME_AMT_CACHE_DIR || `/tmp/hme-amt-${process.getuid!()}/stems`, key);
-  if (realpathSync(directory) !== directory) throw new IntegrationError('precondition', 'amt_cache_invalid');
+  const directory = amtCacheDirectory(key);
   const signals: NonNullable<TranscriptionTracks['stem_signals']> = {};
   for (const name of stemNameSchema.options) {
     signal.throwIfAborted();
     const file = path.join(directory, name + '.wav');
-    const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(error => {
+    const handle = await openCachedStem(file).catch(error => {
       if (error.code !== 'ENOENT') throw error;
     });
     if (!handle) continue;
@@ -193,6 +193,9 @@ async function workerCall(registry: SubprocessGroupRegistry, config: ReturnType<
       const cache = path.join(directory, 'cache');
       const env = { PATH: process.env.PATH || '/usr/bin:/bin', LANG: 'C', LC_ALL: 'C',
         HME_AMT_MODEL_DIR: config.modelDir, HME_AMT_WEIGHT_STAT: JSON.stringify(config.weightStats),
+        ...(process.platform === 'win32' ? {
+          SystemRoot: process.env.SystemRoot, LOCALAPPDATA: process.env.LOCALAPPDATA, USERPROFILE: process.env.USERPROFILE,
+        } : {}),
         ...(process.env.HME_AMT_CACHE_DIR ? { HME_AMT_CACHE_DIR: process.env.HME_AMT_CACHE_DIR } : {}),
         ...(process.env.HME_AMT_DEVICE ? { HME_AMT_DEVICE: process.env.HME_AMT_DEVICE } : {}),
         HF_HUB_OFFLINE: '1', TRANSFORMERS_OFFLINE: '1',
