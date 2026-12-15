@@ -2127,7 +2127,7 @@ app.once("browser-window-created", (_event, win) => {
         input.dispatchEvent(new Event('input', { bubbles: true }));
       })()`);
       await click("生成候选");
-      await wait("document.querySelector('[aria-label=贝斯候选对比]')?.textContent.includes('指定和弦')");
+      await wait("document.querySelector('[aria-label=贝斯候选对比]')?.textContent.includes('指定和弦')", 900);
       await wait("document.querySelector('.playback-strip audio')?.readyState >= 2");
       const auditionUrl = await js("document.querySelector('.playback-strip audio').src");
       const changeAuditionEnd = value => js(`(() => {
@@ -2202,7 +2202,7 @@ app.once("browser-window-created", (_event, win) => {
       await click("重编贝斯");
       assert.equal(await js("document.querySelector('[aria-label=生成贝斯候选] input').value"), "Am F C G");
       await click("生成候选");
-      await wait("document.querySelector('[aria-label=贝斯候选对比]')?.textContent.includes('指定和弦')");
+      await wait("document.querySelector('[aria-label=贝斯候选对比]')?.textContent.includes('指定和弦')", 900);
       await click("应用候选");
       await wait("document.querySelector('.transport-status')?.textContent.includes('已应用「恢复测试贝斯」')");
       assert.equal(await js(`(async()=> (await window.desktop.summary(${bassThread})).revision)()`), stemRev + 1);

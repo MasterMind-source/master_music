@@ -2078,10 +2078,14 @@ header span,
   box-shadow: var(--shadow-lg);
 }
 
+.studio:has(> .sound-browser) .arranger-empty {
+  display: none;
+}
+
 .sound-browser {
   flex: 0 0 auto;
-  max-height: 44%;
-  min-height: 204px;
+  max-height: min(38%, 260px);
+  min-height: min(172px, 34%);
   border-top: 1px solid var(--line-strong);
   display: flex;
   flex-direction: column;
@@ -2173,8 +2177,8 @@ header span,
 
 .sound-browser-catalog .preset-list {
   flex: 1 1 auto;
-  min-height: 112px;
-  max-height: 220px;
+  min-height: 84px;
+  max-height: 176px;
 }
 
 @media (max-width: 680px) {
