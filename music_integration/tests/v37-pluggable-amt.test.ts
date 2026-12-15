@@ -365,11 +365,16 @@ test('V3.7.1 worker is valid Python and keeps Basic Pitch output as one JSON pro
   await fs.writeFile(path.join(basicPitchDir, 'nmp.onnx'), 'fixture', { mode: 0o400 });
   await fs.chmod(basicPitchDir, 0o500); await fs.chmod(modelDir, 0o500);
   const harness = path.join(root, 'harness.py');
-  await fs.writeFile(harness, `import json, os, runpy, sys, types\nworker, input_path, model_dir = sys.argv[1:]\nos.environ['HME_AMT_MODEL_DIR'] = model_dir\nnumpy = types.ModuleType('numpy')\nclass Samples:\n    ndim = 1\n    def __len__(self): return 90 * 22050\nnumpy_module = numpy\nsoundfile = types.ModuleType('soundfile')\nsoundfile.info = lambda path: types.SimpleNamespace(channels=1, samplerate=22050, frames=len(Samples()))\ninference = types.ModuleType('basic_pitch.inference')\ndef predict(*args, **kwargs):\n    print('Predicting MIDI for input')\n    return None, None, [(86.93, 87.23, 43, 0.61, []), (-1, 1, 60, 0.5, []), (1, 1, 62, 0.5, [])]\ninference.predict = predict\nbasic_pitch = types.ModuleType('basic_pitch')\nbasic_pitch.__path__ = []\nsys.modules.update({'numpy': numpy_module, 'soundfile': soundfile, 'basic_pitch': basic_pitch, 'basic_pitch.inference': inference})\nsys.argv = [worker, '--mode', 'basic_pitch_onnx', '--input', input_path, '--bpm', '120']\nrunpy.run_path(worker, run_name='__main__')\n`, { mode: 0o600 });
+  await fs.writeFile(harness, `import json, os, runpy, sys, types\nworker, input_path, model_dir = sys.argv[1:]\nos.environ['HME_AMT_MODEL_DIR'] = model_dir\nnumpy = types.ModuleType('numpy')\nclass Samples:\n    ndim = 1\n    def __len__(self): return 90 * 22050\nnumpy_module = numpy\nsoundfile = types.ModuleType('soundfile')\nsoundfile.info = lambda path: types.SimpleNamespace(channels=1, samplerate=22050, frames=len(Samples()))\ninference = types.ModuleType('basic_pitch.inference')\ndef predict(*args, **kwargs):\n    print('Predicting MIDI for input')\n    return None, None, [(86.93, 87.23, 43, 0.61, [0, 6, 9, -9]), (-1, 1, 60, 0.5, []), (1, 1, 62, 0.5, [])]\ninference.predict = predict\nbasic_pitch = types.ModuleType('basic_pitch')\nbasic_pitch.__path__ = []\nsys.modules.update({'numpy': numpy_module, 'soundfile': soundfile, 'basic_pitch': basic_pitch, 'basic_pitch.inference': inference})\nimport hashlib\nsys.path.insert(0, os.path.dirname(worker))\nimport amt_setup\namt_setup.MANIFEST['basic_pitch/nmp.onnx']['sha256'] = hashlib.sha256(b'fixture').hexdigest()\nonnx = types.ModuleType('onnxruntime')\nonnx.SessionOptions = types.SimpleNamespace\ndef open_session(data, **kwargs):\n    assert data == b'fixture'\n    return object()\nonnx.InferenceSession = open_session\nsys.modules['onnxruntime'] = onnx\nclass Model:\n    MODEL_TYPES = types.SimpleNamespace(ONNX='onnx')\ninference.Model = Model\nclass SoundFile:\n    samplerate = 22050\n    def __enter__(self): return self\n    def __exit__(self, *args): pass\n    def __len__(self): return 22050\nsoundfile.SoundFile = lambda *args: SoundFile()\nsys.argv = [worker, '--mode', 'basic_pitch_onnx', '--input', input_path, '--bpm', '120', '--source-mode', 'solo_monophonic']\nrunpy.run_path(worker, run_name='__main__')\n`, { mode: 0o600 });
   const output = execFileSync('python3', ['-B', harness, worker, input, modelDir], { encoding: 'utf8', env: await weightStatEnv(modelDir) });
   const result = JSON.parse(output);
-  assert.equal(result.protocol_version, 1);
-  assert.deepEqual(result.tracks[0].notes, [{ start: 173.86, length: 0.6, pitch: 43, velocity: 95 }]);
+  assert.equal(result.protocol_version, 2);
+  assert.equal(result.loaded_weights['basic_pitch/nmp.onnx'], createHash('sha256').update('fixture').digest('hex'));
+  assert.equal(result.tracks[0].notes[0].start_sec, 86.93);
+  assert.ok(Math.abs(result.tracks[0].notes[0].duration_sec - 0.3) < 1e-9);
+  assert.equal(result.tracks[0].notes[0].pitch, 43);
+  assert.deepEqual(result.tracks[0].pitch_bend.map((event: { value: number }) => event.value), [8191, -8192, 0]);
+  assert.equal(result.tracks[0].pitch_bend.at(-1).time_sec, 87.23);
 });
 
 test('V3.7.3 worker rejects a mismatch in each weight identity field', async (t) => {
@@ -480,7 +485,7 @@ test('V3.7.2 AMT worker normalization handles 171.7 BPM duplicate drum ticks and
   await fs.writeFile(path.join(basicPitchDir, 'nmp.onnx'), 'fixture', { mode: 0o400 });
   await fs.chmod(basicPitchDir, 0o500); await fs.chmod(modelDir, 0o500);
   const harness = path.join(root, 'worker-harness.py');
-  await fs.writeFile(harness, `import json, os, runpy, sys, types\nworker, input_path, model_dir = sys.argv[1:]\nos.environ['HME_AMT_MODEL_DIR'] = model_dir\nclass Samples:\n    ndim = 1\n    def __len__(self): return 45 * 22050\nnumpy = types.ModuleType('numpy')\nsoundfile = types.ModuleType('soundfile')\nsoundfile.info = lambda path: types.SimpleNamespace(channels=1, samplerate=22050, frames=len(Samples()))\ninference = types.ModuleType('basic_pitch.inference')\ndef predict(*args, **kwargs):\n    return None, None, [(44.80, 44.90, 60, 0.5, []), (44.805, 44.92, 60, 0.9, []), (44.70, 45.1, 62, 0.7, [])]\ninference.predict = predict\nbasic_pitch = types.ModuleType('basic_pitch')\nbasic_pitch.__path__ = []\nsys.modules.update({'numpy': numpy, 'soundfile': soundfile, 'basic_pitch': basic_pitch, 'basic_pitch.inference': inference})\nsys.argv = [worker, '--mode', 'basic_pitch_onnx', '--input', input_path, '--bpm', '171.7']\nrunpy.run_path(worker, run_name='__main__')\n`, { mode: 0o600 });
+  await fs.writeFile(harness, `import json, os, runpy, sys, types\nworker, input_path, model_dir = sys.argv[1:]\nos.environ['HME_AMT_MODEL_DIR'] = model_dir\nclass Samples:\n    ndim = 1\n    def __len__(self): return 45 * 22050\nnumpy = types.ModuleType('numpy')\nsoundfile = types.ModuleType('soundfile')\nsoundfile.info = lambda path: types.SimpleNamespace(channels=1, samplerate=22050, frames=len(Samples()))\ninference = types.ModuleType('basic_pitch.inference')\ndef predict(*args, **kwargs):\n    return None, None, [(44.80, 44.90, 60, 0.5, []), (44.805, 44.92, 60, 0.9, []), (44.70, 45.1, 62, 0.7, [])]\ninference.predict = predict\nbasic_pitch = types.ModuleType('basic_pitch')\nbasic_pitch.__path__ = []\nsys.modules.update({'numpy': numpy, 'soundfile': soundfile, 'basic_pitch': basic_pitch, 'basic_pitch.inference': inference})\nimport hashlib\nsys.path.insert(0, os.path.dirname(worker))\nimport amt_setup\namt_setup.MANIFEST['basic_pitch/nmp.onnx']['sha256'] = hashlib.sha256(b'fixture').hexdigest()\nonnx = types.ModuleType('onnxruntime')\nonnx.SessionOptions = types.SimpleNamespace\ndef open_session(data, **kwargs):\n    assert data == b'fixture'\n    return object()\nonnx.InferenceSession = open_session\nsys.modules['onnxruntime'] = onnx\nclass Model:\n    MODEL_TYPES = types.SimpleNamespace(ONNX='onnx')\ninference.Model = Model\nclass SoundFile:\n    samplerate = 22050\n    def __enter__(self): return self\n    def __exit__(self, *args): pass\n    def __len__(self): return 22050\nsoundfile.SoundFile = lambda *args: SoundFile()\nsys.argv = [worker, '--mode', 'basic_pitch_onnx', '--input', input_path, '--bpm', '171.7', '--protocol', '1']\nrunpy.run_path(worker, run_name='__main__')\n`, { mode: 0o600 });
   const workerOutput = JSON.parse(execFileSync('python3', ['-B', harness, worker, input, modelDir], { encoding: 'utf8', env: await weightStatEnv(modelDir) }));
   const helperHarness = path.join(root, 'normalizer-harness.py');
   await fs.writeFile(helperHarness, `import json, runpy, sys\nmodule = runpy.run_path(sys.argv[1], run_name='amt_worker_test')\nmax_beats = (45 * 22050 / 22050) * 171.7 / 60.0\nnotes = [{'start': 128.60, 'length': 0.08, 'pitch': 42, 'velocity': 50}, {'start': 128.6001, 'length': 0.08, 'pitch': 42, 'velocity': 90}, {'start': 128.70, 'length': 0.08, 'pitch': 42, 'velocity': 70}, {'start': 128.74, 'length': 0.08, 'pitch': 42, 'velocity': 60}, {'start': 128.77, 'length': 0.08, 'pitch': 42, 'velocity': 127}]\nprint(json.dumps(module['normalize_notes'](notes, max_beats)))\n`, { mode: 0o600 });
@@ -504,3 +509,47 @@ test('V3.7.2 AMT worker normalization handles 171.7 BPM duplicate drum ticks and
   assert.ok(result.report.tracks.some((track) => track.name === 'Lead'));
 });
 
+
+test('Phase 1A filters auto by source mode and cancels a coalesced subscriber independently', async () => {
+  const fixture = audioFixture();
+  const decoder = new AudioDecodeProcessRegistry();
+  const audio = await ingestAudio({ bytes: fixture.bytes, sha256: 'a'.repeat(64), extension: '.wav', source_ref: 'test' }, decoder);
+  const reading = await readAudio(audio);
+  const solo: AudioTranscriptionProvider = { ...noteProvider('solo_test', 250),
+    sourceModes: ['solo_monophonic'], isolationLevel: 'venv_offline_env', timeoutMs: 2000 };
+  let started!: () => void;
+  const running = new Promise<void>(resolve => { started = resolve; });
+  let finish!: () => void;
+  const hold = new Promise<void>(resolve => { finish = resolve; });
+  let calls = 0;
+  let workerSignal: AbortSignal | undefined;
+  const transcribe = solo.transcribe.bind(solo);
+  solo.transcribe = async input => {
+    calls++;
+    workerSignal = input.signal;
+    started();
+    await hold;
+    return transcribe(input);
+  };
+  const mix = { ...noteProvider('mix_test', 500), sourceModes: ['full_mix'] as const };
+  const registry = new TranscriptionRegistry([mix, solo], { includeBuiltinAmt: false });
+  const first = new AbortController();
+  const second = new AbortController();
+  const a = registry.transcribe(audio, reading, { source_mode: 'solo_monophonic', signal: first.signal });
+  await running;
+  const b = registry.transcribe(audio, reading, { source_mode: 'solo_monophonic', signal: second.signal });
+  await setImmediate();
+  first.abort();
+  try {
+    await assert.rejects(a, { code: 'audio_transcription_cancelled' });
+    assert.equal(workerSignal?.aborted, false);
+  } finally {
+    finish();
+  }
+  const result = await b;
+  assert.equal(calls, 1);
+  assert.equal(result.report.provider, 'solo_test');
+  assert.equal(result.report.source_mode, 'solo_monophonic');
+  assert.equal(result.report.raw_seconds?.tracks[0]?.notes[0]?.start_sec, 0);
+  assert.equal(result.report.raw_seconds?.mapping_version, 1);
+});

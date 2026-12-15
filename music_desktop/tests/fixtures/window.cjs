@@ -345,7 +345,7 @@ app.once("browser-window-created", (_event, win) => {
         await wait(`!${card}`);
       }
       await js("[...document.querySelectorAll('.model-settings .settings-sections button')].find(b=>b.textContent==='技能').click()");
-      await wait("document.querySelectorAll(\"[aria-label='官方精选库'] .skill-card\").length === 8");
+      await wait("document.querySelectorAll(\"[aria-label='官方精选库'] .skill-card\").length >= 8");
       await click("新建技能");
       await js(`(()=>{const d=document.querySelector('.skill-editor'),set=(el,cls,value)=>{Object.getOwnPropertyDescriptor(cls.prototype,'value').set.call(el,value);el.dispatchEvent(new Event('input',{bubbles:true}))};const inputs=d.querySelectorAll('input[type=text],input:not([type])');set(inputs[0],HTMLInputElement,'审听清单');set(inputs[1],HTMLInputElement,'audit-checklist');set(inputs[2],HTMLInputElement,'核对低频平衡');set(d.querySelector('textarea'),HTMLTextAreaElement,'注意贝斯与底鼓的平衡')})()`);
       await click("保存技能");

@@ -323,6 +323,26 @@ export function normalizedBeatMapper(bpm: number, grid?: BeatGrid): (elapsedSeco
   };
 }
 
+/** Invert the normalized beat grid for draft events generated on that grid. */
+export function normalizedSecondsMapper(bpm: number, grid?: BeatGrid): (beat: number) => number {
+  if (!hasReliableBeatGrid(grid)) return (beat) => beat * 60 / bpm;
+  const first = grid.beats[0], last = grid.beats[grid.beats.length - 1];
+  const originQuarter = first.quarter + (grid.originSeconds - first.seconds) / grid.secondsPerBeatBefore;
+  return (beat) => {
+    const quarter = beat + originQuarter;
+    if (quarter <= first.quarter) return beat * grid.secondsPerBeatBefore;
+    if (quarter >= last.quarter) return last.seconds - grid.originSeconds + (quarter - last.quarter) * grid.secondsPerBeatAfter;
+    let low = 0, high = grid.beats.length - 1;
+    while (high - low > 1) {
+      const mid = (high + low) >> 1;
+      if (grid.beats[mid].quarter <= quarter) low = mid;
+      else high = mid;
+    }
+    const a = grid.beats[low], b = grid.beats[high];
+    return a.seconds - grid.originSeconds + (quarter - a.quarter) / (b.quarter - a.quarter) * (b.seconds - a.seconds);
+  };
+}
+
 function inferMeter(beats: number[], features: Features, hint?: AudioMeter) {
   const accents = beats.map((time) => {
     const i = Math.round(time * FPS);

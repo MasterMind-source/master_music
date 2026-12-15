@@ -81,6 +81,7 @@ export type ReferenceDraft = {
   confidence: number;
   bars: number;
   usable_bars: number;
+  has_transcribed_notes?: boolean;
   first_bars: { index: number; start_seconds: number; end_seconds: number; chord: string; confidence: number }[];
 };
 export type AuditionLoudnessReading =

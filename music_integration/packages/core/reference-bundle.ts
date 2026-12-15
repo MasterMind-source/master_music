@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
+import { beatBendSchema, beatCcSchema, rawSecondsSchema, sourceModeSchema, timeMappingVersion } from './amt-protocol.js';
 import { IntegrationError } from './contracts.js';
 import { audioLearningOverridesSchema, extractFormProfileFromAudioReading, extractStyleProfileFromAudioReading } from './audio-learner.js';
 import { normalizedBeatMapper, type AudioReadingReport, type BeatGrid } from './audio-reader.js';
@@ -37,6 +38,7 @@ const barSchema = z.object({ index: z.number().int().nonnegative(), start_second
   chord: z.string(), confidence, energy: finite, roman_numeral: z.string().optional() }).passthrough();
 const trackSchema = z.object({ name: z.string(), stem_name: z.string().optional(), role: z.enum(['melody', 'lead', 'harmony', 'bass', 'drums', 'strings']),
   channel: z.number().int().min(0).max(15), program: z.number().int().min(0).max(127).optional(), confidence,
+  pitch_bend: z.array(beatBendSchema).max(8192).optional(), cc: z.array(beatCcSchema).max(8192).optional(),
   notes: z.array(z.object({ start: finite.nonnegative(), length: finite.positive(), pitch: z.number().int().min(0).max(127),
     velocity: z.number().int().min(1).max(127), confidence: confidence.optional() }).strict()) }).strict();
 const gridSchema = z.object({ originSeconds: finite, anacrusisBeats: finite, confidence,
@@ -45,7 +47,8 @@ const gridSchema = z.object({ originSeconds: finite, anacrusisBeats: finite, con
 }).strict();
 export const referenceSkeletonSchema = z.object({
   schema_version: z.literal(1), sections: z.array(sectionSchema), bars: z.array(barSchema), tracks: z.array(trackSchema),
-  time_mapping: z.object({ mode: z.literal('fixed_bpm_normalized'), bpm: finite.positive(),
+  raw_seconds: rawSecondsSchema.optional(),
+  time_mapping: z.object({ mapping_version: z.literal(timeMappingVersion).optional(), mode: z.literal('fixed_bpm_normalized'), bpm: finite.positive(),
     meter: z.object({ numerator: z.number().int().positive(), denominator: z.number().int().positive() }).strict(),
     origin_seconds: finite.nonnegative(), beat_grid: gridSchema.optional(),
     bar_beats: z.array(z.object({ index: z.number().int().nonnegative(), start: finite, end: finite }).strict()),
@@ -56,7 +59,7 @@ export const referenceManifestSchema = z.object({
   schema_version: z.literal(1), bundle_id: referenceIdSchema, source_sha256: z.string().regex(/^[a-f0-9]{64}$/),
   reading_key: z.string(), analyzed_range_seconds: rangeSchema, calibration: referenceCalibrationSchema,
   analyzer_version: z.string(), amt: z.object({ provider: z.string(), provider_version: z.string(),
-    weight_versions: z.record(z.string()), transcription_tier: z.string() }).strict(),
+    weight_versions: z.record(z.string()), source_mode: sourceModeSchema.optional(), transcription_tier: z.string() }).strict(),
   style_id: referenceIdSchema, form_id: referenceIdSchema, arranger_id: referenceIdSchema,
   sound_palette_hint: soundPaletteHintSchema,
   mix_balance_hint: z.object({
@@ -103,6 +106,7 @@ export function validateReferenceBundle(raw: unknown): ReferenceBundle {
   const arranger = validateArrangerPatternSpec(value.data.arranger);
   if (manifest.style_id !== style.style_id || manifest.form_id !== form.form_id || manifest.arranger_id !== arranger.arranger_id ||
     !arranger.supported_styles.includes(style.style_id) || !arranger.supported_forms.includes(form.form_id) ||
+    skeleton.raw_seconds?.mapping_version !== skeleton.time_mapping.mapping_version ||
     skeleton.time_mapping.origin_seconds !== manifest.analyzed_range_seconds.start ||
     (manifest.validity === 'invalidated') !== !!manifest.invalidation) {
     throw new IntegrationError('invalid_input', 'reference_bundle_binding_mismatch');
@@ -128,6 +132,9 @@ export function extractReferenceBundle(reading: AudioReadingReport, evidence: {
   const identity = createHash('sha256').update(JSON.stringify([reading.reading_key, calibration, report.provider, report.provider_version,
     report.weight_versions ?? {}, evidence.tracks, options.track_confidence_threshold ?? 0.5]));
   if (report.stem_rms_db) identity.update(JSON.stringify(report.stem_rms_db));
+  if (report.source_mode || report.raw_seconds) {
+    identity.update(JSON.stringify([report.source_mode, report.raw_seconds?.mapping_version, report.raw_seconds]));
+  }
   const suffix = identity.digest('hex').slice(0, 20);
   const ids = { bundle_id: `audio.reference_${suffix}`, style_id: `audio.style_${suffix}`, form_id: `audio.form_${suffix}`, arranger_id: `audio.arranger_${suffix}` };
   const midi = parseMidiBuffer(encodeMidiBuffer({ bpm: report.bpm, ...report.meter, tracks: evidence.tracks.map((track) => ({ ...track, notes: track.notes.map((note) => ({ ...note })) })) }));
@@ -158,11 +165,12 @@ export function extractReferenceBundle(reading: AudioReadingReport, evidence: {
   return validateReferenceBundle({
     manifest: { schema_version: 1, ...ids, source_sha256: reading.sha256, reading_key: reading.reading_key,
       analyzed_range_seconds: reading.analyzed_range_seconds, calibration, analyzer_version: reading.analyzer_version,
-      amt: { provider: report.provider, provider_version: report.provider_version, weight_versions: report.weight_versions ?? {}, transcription_tier: report.transcription_tier },
+      amt: { provider: report.provider, provider_version: report.provider_version, weight_versions: report.loaded_weights ?? report.weight_versions ?? {}, ...(report.source_mode ? { source_mode: report.source_mode } : {}), transcription_tier: report.transcription_tier },
       sound_palette_hint: { roles: [...roles.values()], preferred_formats: ['sf2', 'sfz', 'wavkit'] },
       ...(mixHint ? { mix_balance_hint: mixHint } : {}), validity: 'valid' },
     skeleton: { schema_version: 1, sections: structuredClone(reading.musical.sections), bars: structuredClone(bars), tracks: structuredClone(evidence.tracks),
-      time_mapping: { mode: 'fixed_bpm_normalized', bpm: report.bpm, meter: report.meter,
+      ...(report.raw_seconds ? { raw_seconds: report.raw_seconds } : {}),
+      time_mapping: { ...(report.raw_seconds ? { mapping_version: report.raw_seconds.mapping_version } : {}), mode: 'fixed_bpm_normalized', bpm: report.bpm, meter: report.meter,
         origin_seconds: reading.analyzed_range_seconds.start, ...(options.beatGrid ? { beat_grid: options.beatGrid } : {}),
         bar_beats: bars.map((bar) => ({ index: bar.index, start: map(bar.start_seconds - reading.analyzed_range_seconds.start), end: map(bar.end_seconds - reading.analyzed_range_seconds.start) })) } },
     style: style.profile, form: form.profile, arranger: arranger.spec,

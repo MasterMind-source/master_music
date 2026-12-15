@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "models": {
+    "basic_pitch/nmp.onnx": {
+      "format": "onnx",
+      "max_bytes": 1048576,
+      "source": "https://github.com/spotify/basic-pitch/tree/main/basic_pitch/saved_models/icassp_2022",
+      "sha256": "2c3c1d144bfa61ad236e92e169c13535c880469a12a047d4e73451f2c059a0ec"
+    },
+    "hub/checkpoints/955717e8-8726e21a.th": {
+      "format": "demucs_torch_checkpoint",
+      "max_bytes": 100663296,
+      "source": "https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/955717e8-8726e21a.th",
+      "sha256": "8726e21a993978c7ba086d3872e7608d7d5bfca646ca4aca459ffda844faa8b4"
+    },
+    "hub/checkpoints/5c90dfd2-34c22ccb.th": {
+      "format": "demucs_torch_checkpoint",
+      "max_bytes": 100663296,
+      "source": "https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/5c90dfd2-34c22ccb.th",
+      "sha256": "34c22ccb381c6f9fdbf324f04e1e2fe21aaaf293f5ded163a162697ff9a02ddd"
+    },
+    "beat_this/final0.ckpt": {
+      "format": "beat_this_torch_checkpoint",
+      "max_bytes": 100663296,
+      "source": "https://github.com/CPJKU/beat_this",
+      "optional": true,
+      "sha256": null
+    }
+  }
+}

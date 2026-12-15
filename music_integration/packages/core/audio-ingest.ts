@@ -1,20 +1,19 @@
 import { spawn } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import os from 'node:os';
+import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { setImmediate as yieldLoop } from 'node:timers/promises';
 import { IntegrationError } from './contracts.js';
+import { audioStaging } from './audio-staging.js';
 import type { AuthorizedAudioSnapshot } from './sandbox.js';
 import { SubprocessGroupRegistry as AudioDecodeProcessRegistry } from './subprocess-groups.js';
 export { SubprocessGroupRegistry, SubprocessGroupRegistry as AudioDecodeProcessRegistry } from './subprocess-groups.js';
 
 export const AUDIO_SAMPLE_RATE = 22050;
-const MAX_SECONDS = 600;
+const MAX_SECONDS = 300;
 export const AMT_SAMPLE_RATE = 44100;
-// Demucs stages one stereo source plus up to six PCM16 stems (at most 71 MiB).
-export const AMT_MAX_STEREO_SECONDS = 60;
+export const AMT_MAX_STEREO_SECONDS = MAX_SECONDS;
 export const AMT_MAX_STEREO_BYTES = AMT_MAX_STEREO_SECONDS * AMT_SAMPLE_RATE * 2 * 4;
-const OUTPUT_LIMIT = Math.ceil(605 * AUDIO_SAMPLE_RATE * 2 * 4);
+const OUTPUT_LIMIT = Math.ceil((MAX_SECONDS + 1) * AUDIO_SAMPLE_RATE * 2 * 4);
 const STDERR_LIMIT = 64 * 1024;
 const DEMUXERS = {
   mp3: { name: 'mp3', codecs: 'mp3,mp3float' },
@@ -86,7 +85,7 @@ function inputArgs(format: CompressedFormat): string[] {
 
 export async function collectDecoder(
   executable: 'ffmpeg' | 'ffprobe', args: string[], registry: AudioDecodeProcessRegistry,
-  signal: AbortSignal, deadline: number, outputLimit: number, cwd: string, capture: 'stdout' | 'stderr' = 'stdout',
+  signal: AbortSignal, deadline: number, outputLimit: number, cwd: string, capture: 'stdout' | 'stderr' = 'stdout', onChunk?: (chunk: Buffer) => void, leaseFd?: number,
 ): Promise<Buffer> {
   if (signal.aborted) throw decodeError('audio_decode_cancelled');
   if (deadline <= performance.now()) throw decodeError('audio_decode_timeout');
@@ -96,7 +95,7 @@ export async function collectDecoder(
   const child = spawn(binary, args, {
     shell: false, detached: true, cwd,
     env: { ...(process.env.SystemRoot?{SystemRoot:process.env.SystemRoot}:{}), PATH: process.env.PATH || '/usr/bin:/bin', LANG: 'C', LC_ALL: 'C' },
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: ['ignore', 'pipe', 'pipe', ...(leaseFd === undefined ? [] : [leaseFd])],
   });
   const group = registry.register(child);
   let failure: IntegrationError | undefined;
@@ -116,12 +115,15 @@ export async function collectDecoder(
     bytes += chunk.length;
     if (bytes > outputLimit) fail(decodeError(capture === 'stderr' ? 'audio_decode_stderr_limit_exceeded' :
       executable === 'ffmpeg' ? 'audio_duration_limit_exceeded' : 'audio_decode_failed'));
-    else output.push(chunk);
+    else if (onChunk) {
+      try { onChunk(chunk); }
+      catch (error) { fail(error instanceof IntegrationError ? error : decodeError('audio_decode_failed')); }
+    } else output.push(chunk);
   };
-  child.stdout.on('data', (chunk: Buffer) => {
+  child.stdout!.on('data', (chunk: Buffer) => {
     if (capture === 'stdout') collect(chunk);
   });
-  child.stderr.on('data', (chunk: Buffer) => {
+  child.stderr!.on('data', (chunk: Buffer) => {
     stderr += chunk.length;
     if (stderr > STDERR_LIMIT) fail(decodeError('audio_decode_stderr_limit_exceeded'));
     if (capture === 'stderr') collect(chunk);
@@ -133,7 +135,7 @@ export async function collectDecoder(
     const code = await group.closed;
     if (failure) throw failure;
     if (code !== 0) throw invalid('audio_decode_failed');
-    return Buffer.concat(output, bytes);
+    return onChunk ? Buffer.alloc(0) : Buffer.concat(output, bytes);
   } finally {
     clearTimeout(timer);
     signal.removeEventListener('abort', abort);
@@ -154,7 +156,7 @@ function requestedRange(options: AudioRangeOptions, duration: number | null): Au
 
 export function decodeCompressedAudio(
   bytes: Buffer, format: CompressedFormat, registry: AudioDecodeProcessRegistry,
-  options: AudioRangeOptions & { timeoutMs?: number; outputSampleRate?: number } = {},
+  options: AudioRangeOptions & { timeoutMs?: number; outputSampleRate?: number; onPcm?: (chunk: Buffer) => void } = {},
 ): Promise<{ pcm: Buffer; duration: number | null; rate: number; channels: number }> {
   const range = requestedRange(options, null);
   const outputRate = options.outputSampleRate ?? AUDIO_SAMPLE_RATE;
@@ -163,7 +165,9 @@ export function decodeCompressedAudio(
     const signal = options.signal ? AbortSignal.any([shutdown, options.signal]) : shutdown;
     if (signal.aborted) throw decodeError('audio_decode_cancelled');
     const deadline = performance.now() + (options.timeoutMs ?? 30_000);
-    const directory = await mkdtemp(path.join(os.tmpdir(), 'hme-audio-'));
+    if (bytes.length > 100 * 1024 * 1024) throw invalid('audio_read_size_limit_exceeded');
+    const staging = await audioStaging('decode', signal);
+    const { directory, leaseFd } = staging;
     const input = path.join(directory, `snapshot.${format}`);
     let safeToRemove = true;
     try {
@@ -175,7 +179,7 @@ export function decodeCompressedAudio(
         '-hide_banner', '-loglevel', 'error', '-max_alloc', '67108864', ...inputOptions,
         '-threads', '1', '-select_streams', 'a:0', '-show_entries', 'stream=codec_name,sample_rate,channels,duration:format=duration',
         '-of', 'json', input,
-      ], registry, signal, deadline, STDERR_LIMIT, directory);
+      ], registry, signal, deadline, STDERR_LIMIT, directory, 'stdout', undefined, leaseFd);
       let rate: number;
       let channels: number;
       let duration: number;
@@ -195,6 +199,8 @@ export function decodeCompressedAudio(
             !Number.isInteger(channels) || channels < 1 || channels > 8) throw invalid('audio_decode_failed');
         duration = Number(stream.duration ?? metadata.format?.duration);
       } catch { throw invalid('audio_decode_failed'); }
+      let pcmBytes = 0;
+      const consume = options.onPcm;
       const pcm = await collectDecoder('ffmpeg', [
         '-nostdin', '-hide_banner', '-loglevel', 'error', '-max_alloc', '67108864', '-filter_threads', '1', ...inputOptions,
         // Keep video decoders outside the allowlist, including during input probing.
@@ -202,14 +208,18 @@ export function decodeCompressedAudio(
         '-threads', '1', ...(range.start > 0 ? ['-ss', String(range.start)] : []), '-i', input,
         '-map', '0:a:0', '-vn', '-sn', '-dn', '-threads', '1', '-t', String(range.end - range.start),
         '-ar', String(outputRate), '-ac', '2', '-f', 'f32le', 'pipe:1',
-      ], registry, signal, deadline, outputRate === AMT_SAMPLE_RATE ? AMT_MAX_STEREO_BYTES : OUTPUT_LIMIT, directory);
-      if (!pcm.length || pcm.length % 8 !== 0) throw invalid('audio_decode_failed');
+      ], registry, signal, deadline, outputRate === AMT_SAMPLE_RATE ? AMT_MAX_STEREO_BYTES : OUTPUT_LIMIT, directory, 'stdout', consume ? chunk => {
+        pcmBytes += chunk.length;
+        consume(chunk);
+      } : undefined, leaseFd);
+      const size = consume ? pcmBytes : pcm.length;
+      if (!size || size % 8 !== 0) throw invalid('audio_decode_failed');
       return { pcm, duration: Number.isFinite(duration) && duration > 0 ? duration : null, rate, channels };
     } catch (error) {
       if (error instanceof IntegrationError && error.code === 'subprocess_group_exit_unconfirmed') safeToRemove = false;
       throw error;
     } finally {
-      if (safeToRemove) await rm(directory, { recursive: true, force: true });
+      await staging.release(safeToRemove);
     }
   });
 }
@@ -218,8 +228,10 @@ export async function decodeAmtStereo(snapshot: AuthorizedAudioSnapshot, registr
   checkAbort(options.signal);
   const format = detectFormat(snapshot);
   const framesLimit = AMT_MAX_STEREO_BYTES / 8;
-  const range = requestedRange({ ...options, endSeconds: options.endSeconds ?? (options.startSeconds ?? 0) + AMT_MAX_STEREO_SECONDS }, null);
-  if (range.end - range.start > AMT_MAX_STEREO_SECONDS + 1e-8) throw invalid('amt_stereo_resource_limit_exceeded');
+  const start = options.startSeconds ?? 0;
+  const end = options.endSeconds ?? start + AMT_MAX_STEREO_SECONDS;
+  if (end - start > AMT_MAX_STEREO_SECONDS + 1e-8) throw invalid('amt_stereo_resource_limit_exceeded');
+  const range = requestedRange({ ...options, endSeconds: end }, null);
   if (format === 'wav') {
     const wav = parseStrictWav(snapshot.bytes);
     const actual = requestedRange(options, wav.frames / wav.rate);
@@ -246,18 +258,34 @@ export async function decodeAmtStereo(snapshot: AuthorizedAudioSnapshot, registr
     }
     return { left, right, sampleRate: AMT_SAMPLE_RATE };
   }
-  const { pcm } = await decodeCompressedAudio(snapshot.bytes, format, registry, {
-    ...options, startSeconds: range.start, endSeconds: range.end, outputSampleRate: AMT_SAMPLE_RATE,
+  const maxFrames = Math.max(1, Math.floor((range.end - range.start) * AMT_SAMPLE_RATE + 1e-7));
+  const pcm = stereoCollector(maxFrames);
+  await decodeCompressedAudio(snapshot.bytes, format, registry, {
+    ...options, startSeconds: range.start, endSeconds: range.end, outputSampleRate: AMT_SAMPLE_RATE, onPcm: pcm.consume,
   });
-  const frames = Math.min(pcm.length / 8, Math.max(1, Math.floor((range.end - range.start) * AMT_SAMPLE_RATE + 1e-7)));
-  const left = new Float32Array(frames), right = new Float32Array(frames);
-  for (let i = 0; i < frames; i++) {
-    if ((i & 0xffff) === 0) { await yieldLoop(); checkAbort(options.signal); }
-    const l = pcm.readFloatLE(i * 8), r = pcm.readFloatLE(i * 8 + 4);
-    if (!Number.isFinite(l) || !Number.isFinite(r)) throw invalid('audio_decode_failed');
-    left[i] = l; right[i] = r;
-  }
-  return { left, right, sampleRate: AMT_SAMPLE_RATE };
+  return { ...pcm.finish(), sampleRate: AMT_SAMPLE_RATE };
+}
+
+function stereoCollector(maxFrames: number, onFrame?: (index: number, left: number, right: number) => void) {
+  const left = new Float32Array(maxFrames), right = new Float32Array(maxFrames);
+  let frames = 0;
+  let tail = Buffer.alloc(0);
+  return {
+    consume(chunk: Buffer) {
+      const data = tail.length ? Buffer.concat([tail, chunk]) : chunk;
+      const complete = data.length - data.length % 8;
+      for (let offset = 0; offset < complete && frames < maxFrames; offset += 8) {
+        const l = data.readFloatLE(offset), r = data.readFloatLE(offset + 4);
+        if (!Number.isFinite(l) || !Number.isFinite(r)) throw invalid('audio_decode_failed');
+        left[frames] = l;
+        right[frames] = r;
+        onFrame?.(frames, l, r);
+        frames++;
+      }
+      tail = Buffer.from(data.subarray(complete));
+    },
+    finish: () => ({ left: left.subarray(0, frames), right: right.subarray(0, frames) }),
+  };
 }
 
 interface WavSource {
@@ -444,23 +472,18 @@ export async function ingestAudio(
       truncated: Boolean(reason), truncation_reason: reason };
   }
 
-  const { pcm, duration, rate, channels } = await decodeCompressedAudio(snapshot.bytes, format, registry, options);
-  const range = requestedRange(options, duration);
-  const length = Math.min(pcm.length / 8, MAX_SECONDS * AUDIO_SAMPLE_RATE);
-  const left = new Float32Array(length);
-  const right = new Float32Array(length);
-  const mono = new Float32Array(length);
+  const requested = requestedRange(options, null);
+  const capacity = Math.min(MAX_SECONDS * AUDIO_SAMPLE_RATE, Math.ceil((requested.end - requested.start) * AUDIO_SAMPLE_RATE));
+  const mono = new Float32Array(capacity);
   const stats = new SampleStats(AUDIO_SAMPLE_RATE / 10);
-  for (let i = 0; i < length; i++) {
-    if ((i & 0x3ffff) === 0) { await yieldLoop(); checkAbort(options.signal); }
-    const l = pcm.readFloatLE(i * 8);
-    const r = pcm.readFloatLE(i * 8 + 4);
-    if (!Number.isFinite(l) || !Number.isFinite(r)) throw invalid('audio_decode_failed');
-    left[i] = l;
-    right[i] = r;
-    mono[i] = l / 2 + r / 2;
+  const pcm = stereoCollector(capacity, (index, l, r) => {
+    mono[index] = l / 2 + r / 2;
     stats.add(l, r, Math.max(Math.abs(l), Math.abs(r)), (l * l + r * r) / 2);
-  }
+  });
+  const { duration, rate, channels } = await decodeCompressedAudio(snapshot.bytes, format, registry, { ...options, onPcm: pcm.consume });
+  const range = requestedRange(options, duration);
+  const { left, right } = pcm.finish();
+  const length = left.length;
   const end = range.start + length / AUDIO_SAMPLE_RATE;
   const limit = range.start + MAX_SECONDS;
   // Compressed seeks can produce slightly fewer samples than requested within the recording.
@@ -469,7 +492,7 @@ export async function ingestAudio(
     ? 'analysis_duration_limit' : options.endSeconds !== undefined && (duration ?? end) < options.endSeconds - 1 / AUDIO_SAMPLE_RATE
       ? 'source_ended' : undefined;
   return {
-    ...identity, left, right, mono, facts: stats.finish(), sample_rate: rate, channels,
+    ...identity, left, right, mono: mono.subarray(0, length), facts: stats.finish(), sample_rate: rate, channels,
     source_duration_seconds: duration, range: { start: range.start, end }, truncated: Boolean(reason), truncation_reason: reason,
   };
 }

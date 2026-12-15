@@ -34,16 +34,19 @@ export function audioRpcDeadlineMs(
   configuredAmtTimeoutMs?: string,
 ): number {
   let minimum = 0;
-  if (name === "music_analyze" && args.mode === "audio_transcribe") {
-    minimum = args.list_providers_only === true ? 0 : args.provider === "basic_pitch_onnx" ? 70_000 :
-      args.provider === "deterministic_draft" ? 30_000 : 215_000;
-  } else if (name === "music_style" && (args.action === "learn_reference_bundle" || (args.action === "learn_audio" &&
-    args.transcription_assist !== undefined && args.transcription_assist !== "none"))) {
-    minimum = 215_000;
-  }
   const configured = Number(configuredAmtTimeoutMs);
-  if (minimum && Number.isFinite(configured) && configured >= 10_000 && configured <= 300_000) {
-    minimum = Math.max(minimum, configured + 35_000);
+  const demucsBudget = Number.isInteger(configured) && configured >= 10_000 && configured <= 1_800_000
+    ? configured : 900_000;
+  const providerBudget = (provider: unknown, sourceMode: unknown) => provider === "deterministic_draft" ? 30_000 :
+    provider === "basic_pitch_onnx" || (provider === "auto" && sourceMode && sourceMode !== "full_mix")
+      ? 335_000 : demucsBudget + 35_000;
+  if (name === "music_analyze" && args.mode === "audio_transcribe" && args.list_providers_only !== true) {
+    minimum = providerBudget(args.provider ?? "auto", args.source_mode);
+  } else if (name === "music_style" && args.action === "learn_reference_bundle") {
+    minimum = providerBudget(args.provider ?? "auto", args.source_mode);
+  } else if (name === "music_style" && args.action === "learn_audio" &&
+    args.transcription_assist !== undefined && args.transcription_assist !== "none") {
+    minimum = providerBudget(args.transcription_assist, args.source_mode);
   }
   return Math.max(requestedDeadlineMs ?? defaultDeadlineMs, minimum);
 }

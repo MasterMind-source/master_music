@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 import { promisify } from "node:util";
 import type { CapabilityResponse } from "../packages/integration-port/src/index.ts";
-import { McpCapabilityPort, MCP_V2_TOOL_NAMES, StdioMcpClient } from "../packages/integration-port/src/mcp-client.ts";
+import { audioRpcDeadlineMs, McpCapabilityPort, MCP_V2_TOOL_NAMES, StdioMcpClient } from "../packages/integration-port/src/mcp-client.ts";
 import { MusicInvariantsMemory } from "../packages/music-domain/src/music-memory.ts";
 import { compactToolPayload } from "../packages/pi-core/src/context-optimizer.ts";
 import { createPiMusicInteractiveSession } from "../packages/pi-core/src/music-tui-runtime.ts";
@@ -431,7 +431,7 @@ test("V3.6 stdio cancels all four in-flight audio operations on abort and deadli
       t.mock.timers.enable({ apis: ["setTimeout"] });
       const deadlineCall = client.invokeMcpTool(tool, input, undefined, 10);
       const rejected = assert.rejects(deadlineCall, /deadline exceeded/u);
-      t.mock.timers.tick(335_000);
+      t.mock.timers.tick(audioRpcDeadlineMs(tool, input, 30_000, 10, process.env.HME_AMT_TIMEOUT_MS));
       await rejected;
       t.mock.timers.reset();
       assert.equal((await client.invokeMcpTool("music_inspect")).cancelled, ++count);

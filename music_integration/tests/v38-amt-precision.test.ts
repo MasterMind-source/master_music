@@ -95,7 +95,7 @@ test('V3.8 stereo PCM WAV interleaves channels and AMT preserves high frequencie
       near(decoded.right[i], right[i], 0.00006);
     }
   }
-  await assert.rejects(decodeAmtStereo(source, decoder, { endSeconds: 61 }), { code: 'amt_stereo_resource_limit_exceeded' });
+  await assert.rejects(decodeAmtStereo(source, decoder, { endSeconds: 301 }), { code: 'amt_stereo_resource_limit_exceeded' });
   await assert.rejects(decodeAmtStereo(source, decoder, { endSeconds: 0.1, signal: AbortSignal.abort() }), { code: 'audio_read_cancelled' });
 });
 
@@ -243,7 +243,7 @@ test('V3.8 selects a trusted 4-stem checkpoint when six stems are absent and rej
   const harness = `
 import hashlib, runpy, sys
 worker = runpy.run_path(sys.argv[1])
-worker["verified_demucs_bytes"].__globals__["DEMUCS_4S_SHA256"] = hashlib.sha256(b"four stem fixture").hexdigest()
+worker["MANIFEST"]["hub/checkpoints/955717e8-8726e21a.th"]["sha256"] = hashlib.sha256(b"four stem fixture").hexdigest()
 root, relative, identities = worker["model_weights"]("demucs_basic_pitch")
 worker["verified_demucs_bytes"](root, relative, identities)
 print(relative.name)
@@ -273,4 +273,39 @@ print(relative.name)
       if (old[i] === undefined) delete process.env[key]; else process.env[key] = old[i];
     }
   }
+});
+
+test('Phase 1A stem quota counts leased entries and evicts them only after release', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'phase1a-cache-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  execFileSync('python3', ['-B', '-c', `
+import os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import amt_cache
+
+base = Path(sys.argv[2])
+cache = base / 'cache'
+os.environ['HME_AMT_CACHE_DIR'] = str(cache)
+amt_cache.QUOTA = 30
+first, second = base / 'one.wav', base / 'two.wav'
+first.write_bytes(b'1')
+second.write_bytes(b'2')
+def build(stage):
+    (stage / 'stem.wav').write_bytes(b's' * 12)
+def open_stems(source, builder=build):
+    return amt_cache.stems(source, 'digest', 'cpu', {'stem.wav'}, 24, builder)
+with open_stems(first) as entry:
+    key = entry.name
+with open_stems(first, lambda _: sys.exit(2)) as hit:
+    assert hit == entry
+with amt_cache.audition_lease(cache, key):
+    try:
+        with open_stems(second):
+            sys.exit(3)
+    except amt_cache.CacheFull:
+        assert entry.exists()
+with open_stems(second) as replacement:
+    assert replacement.is_dir() and not entry.exists()
+`, path.dirname(worker), root], { stdio: 'pipe' });
 });

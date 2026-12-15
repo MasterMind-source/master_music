@@ -1,3 +1,4 @@
+import { sourceModeSchema } from '../core/amt-protocol.js';
 import { balanceOption } from '../core/balance-option.js';
 import { phraseConnection } from '../core/phrase-connection.js';
 import { presetIndex } from '../core/sound-capabilities.js';
@@ -3726,7 +3727,7 @@ export class MusicService {
       if (operation === 'audio_read') return this.sandbox.sanitize(reading);
       if (operation === 'audio_transcribe') {
         const { midi, report } = await this.transcriptions.transcribe(audio, reading, {
-          provider: parsed.provider, bpm_hint: bpmHint, signal, beatGrid, snapshot, decoder: this.audioDecodeProcesses,
+          provider: parsed.provider, source_mode: parsed.source_mode, bpm_hint: bpmHint, signal, beatGrid, snapshot, decoder: this.audioDecodeProcesses,
         });
         const published = scope && await this.sandbox.publishTranscriptionMidi({
           scope, fileName: output, bytes: midi, overwrite: parsed.overwrite === true, signal,
@@ -3750,7 +3751,7 @@ export class MusicService {
             throw new IntegrationError('conflict', 'reference_calibration_changed');
           }
           const transcription = await this.transcriptions.transcribe(audio, reading, {
-            provider: parsed.provider, bpm_hint: bpmHint, bpm_override: downbeat !== undefined ? calibrated?.bpm : undefined,
+            provider: parsed.provider, source_mode: parsed.source_mode, bpm_hint: bpmHint, bpm_override: downbeat !== undefined ? calibrated?.bpm : undefined,
             signal, beatGrid, snapshot, decoder: this.audioDecodeProcesses, includeWeightVersions: true,
           });
           completed.push('transcription'); stage = 'bundle_validation';
@@ -3772,7 +3773,7 @@ export class MusicService {
       let transcription: Awaited<ReturnType<TranscriptionRegistry['transcribe']>> | undefined;
       if (learnStyle && parsed.transcription_assist && parsed.transcription_assist !== 'none') {
         transcription = await this.transcriptions.transcribe(audio, reading, {
-          provider: parsed.transcription_assist, bpm_hint: bpmHint, signal, beatGrid, snapshot, decoder: this.audioDecodeProcesses,
+          provider: parsed.transcription_assist, source_mode: parsed.source_mode, bpm_hint: bpmHint, signal, beatGrid, snapshot, decoder: this.audioDecodeProcesses,
         });
       }
       const options = { name: parsed.name, tags: parsed.tags, overrides: parsed.overrides };
@@ -4806,6 +4807,7 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
     source_sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
     analyzed_range_seconds: z.object({ start: z.number().nonnegative(), end: z.number().positive() }).strict().optional(),
     track_confidence_threshold: z.number().min(0).max(1).optional(),
+    source_mode: sourceModeSchema.optional(),
     provider: z.enum(['auto', 'deterministic_draft', 'basic_pitch_onnx', 'demucs_basic_pitch']).optional(),
     pack_candidates: z.array(referencePackMetadataSchema).max(128).optional(),
     style_id: z.string().optional(),
@@ -5046,6 +5048,7 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
     reference_path: z.string().optional(),
     reference_paths: z.array(z.string()).optional(),
     ...audioAnalysisFields,
+    source_mode: sourceModeSchema.optional(),
     provider: z.enum(['auto', 'deterministic_draft', 'basic_pitch_onnx', 'demucs_basic_pitch']).optional(),
     list_providers_only: z.boolean().optional(),
     output_artifact: id.optional(),
@@ -5202,10 +5205,10 @@ export function parseToolInput(name: string, input: unknown): any {
     const common = ['session_id', 'expected_revision', 'operation_id', 'artifact', 'reference_path', 'expected_sha256',
       'bpm_hint', 'meter_hint', 'start_seconds', 'end_seconds'];
     const specific = audio === 'audio_read' ? ['mode', 'detail_level']
-      : audio === 'audio_transcribe' ? ['mode', 'provider', 'output_artifact', 'overwrite', 'list_providers_only']
-        : audio === 'learn_reference_bundle' ? ['action', 'provider', 'name', 'calibration', 'overrides', 'track_confidence_threshold']
+      : audio === 'audio_transcribe' ? ['mode', 'provider', 'source_mode', 'output_artifact', 'overwrite', 'list_providers_only']
+        : audio === 'learn_reference_bundle' ? ['action', 'provider', 'source_mode', 'name', 'calibration', 'overrides', 'track_confidence_threshold']
         : ['action', audio === 'learn_audio' ? 'style_id' : 'form_id', 'name', 'tags', 'overrides', 'save',
-          'save_as', 'overwrite', 'min_confidence', 'allow_low_confidence_save', ...(audio === 'learn_audio' ? ['transcription_assist'] : [])];
+          'save_as', 'overwrite', 'min_confidence', 'allow_low_confidence_save', ...(audio === 'learn_audio' ? ['transcription_assist', 'source_mode'] : [])];
     const unsupported = Object.keys(args).find((field) => args[field] !== undefined &&
       !common.includes(field) && !specific.includes(field));
     if (unsupported) throw new IntegrationError('invalid_input', 'invalid_audio_operation_field', false, undefined, { field: unsupported });

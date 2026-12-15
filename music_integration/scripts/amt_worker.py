@@ -2,7 +2,6 @@
 """Controlled offline AMT worker protocol. Optional model packages live in the configured venv."""
 import argparse
 import contextlib
-import hashlib
 import io
 import json
 import math
@@ -13,15 +12,17 @@ import tempfile
 from pathlib import Path
 
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from amt_setup import MANIFEST, ModelWeightIdentityError, read_verified
+from amt_cache import CacheFull, gpu_lock, stems
+
 PROTOCOL_STDOUT = sys.stdout
 BASIC_PITCH_WEIGHT = Path("basic_pitch", "nmp.onnx")
 DEMUCS_CHECKPOINT = Path("hub", "checkpoints", "955717e8-8726e21a.th")
 DEMUCS_6S_CHECKPOINT = Path("hub", "checkpoints", "5c90dfd2-34c22ccb.th")
-DEMUCS_6S_SHA256 = "34c22ccb381c6f9fdbf324f04e1e2fe21aaaf293f5ded163a162697ff9a02ddd"
 DEMUCS_LEGACY_WEIGHT = Path("htdemucs", "demucs.th")
-DEMUCS_4S_SHA256 = "8726e21a993978c7ba086d3872e7608d7d5bfca646ca4aca459ffda844faa8b4"
 AMT_SAMPLE_RATE = 44100
-MAX_STEM_SECONDS = 60
+MAX_STEM_SECONDS = 300
 STEM_TRACKS = {
     "drums": ("drums", 9, None, "Drums"),
     "bass": ("bass", 1, 33, "Bass"),
@@ -95,10 +96,6 @@ def normalize_notes(notes, max_beats, tpq=480):
     return normalized
 
 
-class ModelWeightIdentityError(ValueError):
-    pass
-
-
 def verify_weight(model_dir, relative, identities):
     error = ModelWeightIdentityError("amt_model_weight_identity_mismatch")
     try:
@@ -143,23 +140,7 @@ def model_weights(provider):
 
 
 def verified_demucs_bytes(model_dir, relative, identities):
-    expected = verify_weight(model_dir, relative, identities)
-    digest = DEMUCS_6S_SHA256 if relative == DEMUCS_6S_CHECKPOINT else DEMUCS_4S_SHA256
-    error = ModelWeightIdentityError("amt_model_weight_identity_mismatch")
-    if expected.st_size > 96 * 1024 * 1024:
-        raise error
-    try:
-        with os.fdopen(os.open(model_dir / relative, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as weight:
-            opened = os.fstat(weight.fileno())
-            if ((opened.st_dev, opened.st_ino, opened.st_mode, opened.st_nlink, opened.st_size) !=
-                    (expected.st_dev, expected.st_ino, expected.st_mode, expected.st_nlink, expected.st_size)):
-                raise error
-            data = weight.read(expected.st_size + 1)
-    except OSError:
-        raise error from None
-    if hashlib.sha256(data).hexdigest() != digest:
-        raise ModelWeightIdentityError("amt_model_weight_hash_mismatch")
-    return data
+    return read_verified(model_dir, relative, identities.get(relative.as_posix()))[0]
 
 
 def separate_stems(input_path, directory, model, device, sf, np, torch, torchaudio, apply_model):
@@ -317,11 +298,146 @@ def drum_onsets(samples, rate, bpm):
     return events
 
 
+def pitch_events(path, model, predict, sf, contours):
+    """Use 24-second ownership windows with context to keep inference allocations bounded."""
+    with sf.SoundFile(path) as audio:
+        rate = audio.samplerate
+        if len(audio) <= 26 * rate:
+            return predict(path, model_or_model_path=model, multiple_pitch_bends=contours)[2]
+        result = []
+        with tempfile.TemporaryDirectory(prefix="pitch-") as scratch:
+            chunk_path = str(Path(scratch) / "chunk.wav")
+            for start in range(0, len(audio), 24 * rate):
+                end = min(len(audio), start + 24 * rate)
+                first, last = max(0, start - rate), min(len(audio), end + rate)
+                audio.seek(first)
+                sf.write(chunk_path, audio.read(last - first, dtype="float32"), rate, subtype="PCM_16")
+                _, _, events = predict(chunk_path, model_or_model_path=model, multiple_pitch_bends=contours)
+                result.extend((onset + first / rate, offset + first / rate, pitch, amplitude, contour)
+                              for onset, offset, pitch, amplitude, contour in events
+                              if start <= onset * rate + first < end)
+                if len(result) > 20000:
+                    raise CacheFull("transcription_note_limit_exceeded")
+        return result
+
+
+def monophonic_bends(notes):
+    bends = []
+    prior_end = -math.inf
+    for index, (note, contour) in enumerate(notes):
+        start = note["start_sec"]
+        end = start + note["duration_sec"]
+        next_start = notes[index + 1][0]["start_sec"] if index + 1 < len(notes) else math.inf
+        isolated = prior_end <= start and end <= next_start
+        prior_end = max(prior_end, end)
+        if not isolated or contour is None or not len(contour):
+            continue
+        phrase = []
+        previous = 0
+        for frame, offset in enumerate(contour):
+            # Basic Pitch has three contour bins per semitone.
+            value = max(-8192, min(8191, round(int(offset) * 4096 / 3)))
+            if value != previous:
+                phrase.append({"time_sec": start + frame / len(contour) * (end - start), "value": value})
+                previous = value
+        if phrase and len(bends) + len(phrase) + 1 <= 8192:
+            bends.extend(phrase)
+            bends.append({"time_sec": end, "value": 0})
+    return bends
+
+
+def chunked_drums(path, sf):
+    result = []
+    with sf.SoundFile(path) as audio:
+        rate = audio.samplerate
+        for start in range(0, len(audio), 20 * rate):
+            end = min(len(audio), start + 20 * rate)
+            first = max(0, start - rate)
+            audio.seek(first)
+            block = audio.read(min(len(audio), end + rate) - first, dtype="float32", always_2d=True)
+            for note in drum_onsets(block, rate, 60):
+                onset = note.pop("start") + first / rate
+                if start <= onset * rate < end:
+                    length = note.pop("length")
+                    result.append({**note, "start_sec": onset, "duration_sec": length})
+    return result
+
+
+def beat_evidence(path, duration, model_dir, loaded, sf, np):
+    relative = Path("beat_this/final0.ckpt")
+    if MANIFEST[relative.as_posix()]["sha256"] and os.path.lexists(model_dir / relative):
+        try:
+            import torch
+            from beat_this.inference import Audio2Beats
+            checkpoint, digest = read_verified(model_dir, relative)
+            device = "cuda" if torch.cuda.is_available() and os.getenv("HME_AMT_DEVICE") != "cpu" else "cpu"
+            beats, downbeats = [], []
+            with (contextlib.nullcontext() if device == "cpu" else gpu_lock(),
+                  sf.SoundFile(path) as audio):
+                detector = Audio2Beats(checkpoint_path=io.BytesIO(checkpoint), device=device, dbn=False)
+                loaded[relative.as_posix()] = digest
+                rate = audio.samplerate
+                for start in range(0, len(audio), 30 * rate):
+                    end = min(len(audio), start + 30 * rate)
+                    first, last = max(0, start - 4 * rate), min(len(audio), end + 4 * rate)
+                    audio.seek(first)
+                    waveform = audio.read(last - first, dtype="float32", always_2d=True).mean(axis=1)
+                    chunk_beats, chunk_downbeats = detector(waveform, rate)
+                    for target, events in ((beats, chunk_beats), (downbeats, chunk_downbeats)):
+                        target.extend(first / rate + float(time) for time in events
+                                      if start <= first + float(time) * rate < end)
+                del detector
+                if device == "cuda":
+                    torch.cuda.empty_cache()
+            return beat_result(beats, downbeats, "beat_this", duration)
+        except Exception:
+            pass
+    try:
+        import librosa
+        envelope = []
+        with sf.SoundFile(path) as audio:
+            rate = audio.samplerate
+            hop = 512
+            for block in audio.blocks(blocksize=hop * 256, dtype="float32", always_2d=True):
+                envelope.extend(librosa.onset.onset_strength(y=block.mean(axis=1), sr=rate, hop_length=hop)[:len(block) // hop])
+        _, beats = librosa.beat.beat_track(onset_envelope=np.asarray(envelope), sr=rate, hop_length=hop)
+        return beat_result(beats * hop / rate, [], "librosa", duration)
+    except Exception:
+        try:
+            with sf.SoundFile(path) as audio:
+                rate = audio.samplerate
+                hop = max(1, rate // 100)
+                envelope = []
+                for block in audio.blocks(blocksize=hop * 256, dtype="float32", always_2d=True):
+                    complete = len(block) // hop
+                    if complete:
+                        envelope.extend(np.sqrt(np.mean(block[:complete * hop].reshape(complete, -1) ** 2, axis=1)))
+            flux = np.maximum(0, np.diff(np.log1p(100 * np.asarray(envelope)), prepend=0))
+            scale = hop / rate
+            centered = flux - flux.mean()
+            lags = range(round(0.28 / scale), min(len(flux) // 3, round(1.15 / scale)) + 1)
+            scores = [(float(np.dot(centered[lag:], centered[:-lag])), lag) for lag in lags]
+            score, period = max(scores, default=(0.0, 1))
+            if score <= 0.12 * float(np.dot(centered, centered)):
+                return beat_result([], [], "dsp", duration)
+            phase = max(range(period), key=lambda index: float(flux[index::period].sum()))
+            return beat_result((index * scale for index in range(phase, len(flux), period)), [], "dsp", duration)
+        except Exception:
+            return beat_result([], [], "unavailable", duration)
+
+
+def beat_result(beats, downbeats, source, duration):
+    def times(values):
+        return [{"time_sec": time} for time in sorted({float(value) for value in values if 0 <= value <= duration})[:4096]]
+    return {"beats_sec": times(beats), "downbeats_sec": times(downbeats), "beat_source": source}
+
+
 def probe(provider):
     try:
         model_dir, demucs_weight, identities = model_weights(provider)
         if demucs_weight:
             verified_demucs_bytes(model_dir, demucs_weight, identities)
+        read_verified(model_dir, BASIC_PITCH_WEIGHT, identities.get(BASIC_PITCH_WEIGHT.as_posix()))
         import numpy  # noqa: F401
         import onnxruntime  # noqa: F401
         from basic_pitch.inference import predict  # noqa: F401
@@ -333,7 +449,7 @@ def probe(provider):
             import torchaudio  # noqa: F401
         try:
             import torch
-            device = "cuda" if torch.cuda.is_available() else "cpu"
+            device = "cuda" if provider == "demucs_basic_pitch" and torch.cuda.is_available() and os.getenv("HME_AMT_DEVICE") != "cpu" else "cpu"
         except ImportError:
             device = "cpu"
         emit({"available": True, "device": device})
@@ -351,6 +467,8 @@ def main():
     parser.add_argument("--input")
     parser.add_argument("--bpm", type=float, default=120.0)
     parser.add_argument("--meter", default="4/4")
+    parser.add_argument("--protocol", type=int, choices=(1, 2), default=2)
+    parser.add_argument("--source-mode", choices=("full_mix", "solo_piano", "solo_monophonic"))
     args = parser.parse_args()
     if args.probe:
         return probe(args.probe)
@@ -360,7 +478,8 @@ def main():
     # The host validates every returned field. Keeping inference imports lazy means the
     # worker remains dependency-free when unconfigured and CI never downloads weights.
     with contextlib.ExitStack() as cleanup:
-        return transcribe(args, cleanup)
+        with open(os.devnull, "w") as quiet, contextlib.redirect_stdout(quiet):
+            return transcribe(args, cleanup)
 
 
 def transcribe(args, cleanup):
@@ -369,43 +488,47 @@ def transcribe(args, cleanup):
         import numpy as np
         import soundfile as sf
         info = sf.info(args.input)
-        limit = MAX_STEM_SECONDS if args.mode == "demucs_basic_pitch" else 600
+        limit = MAX_STEM_SECONDS
         if (info.channels not in (1, 2) or info.samplerate not in (22050, AMT_SAMPLE_RATE)
                 or not 0 < info.frames <= limit * info.samplerate):
             emit({"error": "amt_audio_resource_limit_exceeded"})
             return 3
-        from basic_pitch.inference import predict
+        import onnxruntime as ort
+        from basic_pitch.inference import Model, predict
         bpm = args.bpm
         if not math.isfinite(bpm) or bpm <= 0:
             raise ValueError("invalid_bpm")
-        max_beats = (info.frames / info.samplerate) * bpm / 60.0
-        model_path = str(model_dir / BASIC_PITCH_WEIGHT)
+        duration = info.frames / info.samplerate
+        loaded = {}
+        weights, digest = read_verified(model_dir, BASIC_PITCH_WEIGHT, identities.get(BASIC_PITCH_WEIGHT.as_posix()))
+        model_onnx = Model.__new__(Model)
+        model_onnx.model_type = Model.MODEL_TYPES.ONNX
+        session_options = ort.SessionOptions()
+        session_options.intra_op_num_threads = 2
+        model_onnx.model = ort.InferenceSession(weights, sess_options=session_options, providers=["CPUExecutionProvider"])
+        loaded[BASIC_PITCH_WEIGHT.as_posix()] = digest
+        del weights
 
         def notes_for(path, role, channel, name, program=None):
-            with open(os.devnull, "w") as quiet_stdout, contextlib.redirect_stdout(quiet_stdout):
-                verify_weight(model_dir, BASIC_PITCH_WEIGHT, identities)
-                _, _, events = predict(path, model_or_model_path=model_path)
-                verify_weight(model_dir, BASIC_PITCH_WEIGHT, identities)
+            events = pitch_events(path, model_onnx, predict, sf, args.source_mode == "solo_monophonic" or role == "melody")
             notes = []
-            for event in events:
-                if len(event) < 4:
-                    continue
-                onset, offset, pitch, amplitude = event[:4]
+            for onset, offset, pitch, amplitude, contour in events:
                 onset, offset, pitch, amplitude = map(float, (onset, offset, pitch, amplitude))
                 if not all(math.isfinite(value) for value in (onset, offset, pitch, amplitude)):
                     continue
-                if pitch < 0 or pitch > 127 or not pitch.is_integer() or onset < 0 or offset <= onset:
+                offset = min(duration, offset)
+                if not 0 <= pitch <= 127 or not pitch.is_integer() or onset < 0 or offset - onset < 0.01:
                     continue
-                start = round(onset * bpm / 60.0, 6)
-                end = round(offset * bpm / 60.0, 6)
-                length = max(0.02, round(end - start, 6))
-                notes.append({"start": start, "length": length, "pitch": int(pitch),
-                              "velocity": max(1, min(127, round(45 + 82 * amplitude)))})
+                note = {"start_sec": onset, "duration_sec": offset - onset, "pitch": int(pitch),
+                        "velocity": max(1, min(127, round(45 + 82 * amplitude)))}
                 if args.mode == "demucs_basic_pitch":
-                    notes[-1]["confidence"] = min(1, max(0, amplitude))
-            notes = normalize_notes(notes, max_beats)
+                    note["confidence"] = min(1, max(0, amplitude))
+                notes.append((note, contour))
+            notes.sort(key=lambda pair: (pair[0]["start_sec"], pair[0]["pitch"]))
+            bends = monophonic_bends(notes) if args.source_mode == "solo_monophonic" or role == "melody" else []
             return {"name": name, "role": role, "channel": channel, "program": program,
-                    "confidence": 0.7 if notes else 0.0, "notes": notes}
+                    "confidence": 0.7 if notes else 0.0, "notes": [note for note, _ in notes],
+                    **({"pitch_bend": bends} if bends else {})}
 
         tracks = []
         stem_rms_db = {}
@@ -418,20 +541,32 @@ def transcribe(args, cleanup):
             from demucs.apply import apply_model
             from demucs.states import load_model
             torch.set_num_threads(min(4, torch.get_num_threads()))
-            with open(os.devnull, "w") as quiet_stdout, contextlib.redirect_stdout(quiet_stdout):
-                checkpoint = verified_demucs_bytes(model_dir, demucs_weight, identities)
-                with io.BytesIO(checkpoint) as local_weights:
-                    model = load_model(torch.load(local_weights, map_location="cpu", weights_only=False))
-                del checkpoint
-                expected_sources = set(STEM_TRACKS) if demucs_weight == DEMUCS_6S_CHECKPOINT else {
-                    "drums", "bass", "other", "vocals"}
-                if set(model.sources) != expected_sources or model.samplerate != AMT_SAMPLE_RATE:
-                    raise ValueError("invalid_demucs_model")
-                device = "cuda" if torch.cuda.is_available() else "cpu"
-                model.to(device).eval()
-                directory = Path(cleanup.enter_context(tempfile.TemporaryDirectory(
-                    prefix="stems-", dir=Path(args.input).parent)))
-                separate_stems(args.input, directory, model, device, sf, np, torch, torchaudio, apply_model)
+            expected_sources = set(STEM_TRACKS) if demucs_weight == DEMUCS_6S_CHECKPOINT else {
+                "drums", "bass", "other", "vocals"}
+            device = "cuda" if torch.cuda.is_available() and os.getenv("HME_AMT_DEVICE") != "cpu" else "cpu"
+            checkpoint, digest = read_verified(model_dir, demucs_weight, identities.get(demucs_weight.as_posix()))
+
+            with io.BytesIO(checkpoint) as local_weights:
+                model = load_model(torch.load(local_weights, map_location="cpu", weights_only=False))
+            del checkpoint
+            if set(model.sources) != expected_sources or model.samplerate != AMT_SAMPLE_RATE:
+                raise ValueError("invalid_demucs_model")
+            loaded[demucs_weight.as_posix()] = digest
+
+            def build(directory):
+                with contextlib.nullcontext() if device == "cpu" else gpu_lock():
+                    try:
+                        model.to(device).eval()
+                        separate_stems(args.input, directory, model, device, sf, np, torch, torchaudio, apply_model)
+                    finally:
+                        if device == "cuda":
+                            model.to("cpu")
+                            torch.cuda.empty_cache()
+
+            source_bytes = Path(args.input).stat().st_size
+            reserve = source_bytes + len(expected_sources) * (4096 + math.ceil(duration * AMT_SAMPLE_RATE) * 4)
+            directory = cleanup.enter_context(stems(args.input, digest, device, {name + ".wav" for name in expected_sources},
+                                                    reserve, build))
             del model
             for source in STEM_TRACKS:
                 if source not in expected_sources:
@@ -447,8 +582,7 @@ def transcribe(args, cleanup):
                         sample_count += block.size
                 stem_rms_db[source] = round(10 * math.log10(max(1e-12, square_sum / max(1, sample_count))), 4)
                 if source == "drums":
-                    drum, sample_rate = sf.read(stem_path, dtype="float32", always_2d=True)
-                    drum_notes = normalize_notes(drum_onsets(drum, sample_rate, bpm), max_beats)
+                    drum_notes = chunked_drums(stem_path, sf)
                     confidence = sum(note["confidence"] for note in drum_notes) / max(1, len(drum_notes))
                     track = {"name": name, "role": role, "channel": channel,
                              "confidence": confidence, "notes": drum_notes}
@@ -459,10 +593,20 @@ def transcribe(args, cleanup):
         if sum(len(track["notes"]) for track in tracks) > 20000:
             emit({"error": "transcription_note_limit_exceeded"})
             return 3
-        emit({"protocol_version": 1, "tracks": tracks, "device": device,
+        evidence = beat_evidence(args.input, duration, model_dir, loaded, sf, np)
+        if args.protocol == 1:
+            for track in tracks:
+                track.pop("pitch_bend", None)
+                track["notes"] = normalize_notes([
+                    {**{k: v for k, v in note.items() if k not in ("start_sec", "duration_sec")},
+                     "start": round(note["start_sec"] * bpm / 60, 6),
+                     "length": round(note["duration_sec"] * bpm / 60, 6)}
+                    for note in track["notes"]], duration * bpm / 60)
+        emit({"protocol_version": args.protocol, "tracks": tracks, "device": device,
+              **({"loaded_weights": loaded, **evidence} if args.protocol == 2 else {}),
               **({"stem_rms_db": stem_rms_db} if stem_rms_db else {})})
         return 0
-    except ModelWeightIdentityError as error:
+    except (ModelWeightIdentityError, CacheFull) as error:
         emit({"error": str(error)})
         return 3
     except Exception:

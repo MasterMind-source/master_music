@@ -2,10 +2,11 @@ import { createHash } from 'node:crypto';
 import { statSync as requireStatSync } from 'node:fs';
 import { setImmediate as yieldLoop } from 'node:timers/promises';
 import { AMT_MAX_STEREO_SECONDS, AUDIO_SAMPLE_RATE, decodeAmtStereo, type IngestedAudio, type AudioDecodeProcessRegistry } from './audio-ingest.js';
-import { AUDIO_FFT_SIZE, AUDIO_HOP_SIZE, AudioSpectrum, findAudioChord, hasReliableBeatGrid, normalizedBeatMapper, type AudioReadingReport, type BeatGrid } from './audio-reader.js';
+import { AUDIO_FFT_SIZE, AUDIO_HOP_SIZE, AudioSpectrum, findAudioChord, hasReliableBeatGrid, normalizedBeatMapper, normalizedSecondsMapper, type AudioReadingReport, type BeatGrid } from './audio-reader.js';
 import type { AuthorizedAudioSnapshot } from './sandbox.js';
-import { IntegrationError } from './contracts.js';
+import { IntegrationError, type ControlChange, type PitchBendEvent } from './contracts.js';
 import { encodeMidiBuffer } from './midi-io.js';
+import { timeMappingVersion, type RawSeconds, type SourceMode } from './amt-protocol.js';
 import { createAmtProviders } from './amt-providers.js';
 import { SubprocessGroupRegistry } from './subprocess-groups.js';
 
@@ -32,9 +33,12 @@ export interface TranscribedTrackData {
   program?: number;
   confidence: number;
   notes: TranscribedNote[];
+  pitch_bend?: PitchBendEvent[];
+  cc?: ControlChange[];
 }
 
 export interface TranscriptionInput {
+  readonly source_mode?: SourceMode;
   readonly mono: Float32Array;
   readonly sampleRate: typeof AUDIO_SAMPLE_RATE;
   readonly reading: AudioReadingReport;
@@ -46,12 +50,13 @@ export interface TranscriptionInput {
 }
 
 /** Optional metadata lives on the result, preserving existing array-based providers. */
-export type TranscriptionTracks = TranscribedTrackData[] & { stem_rms_db?: Record<string, number> };
+export type TranscriptionTracks = TranscribedTrackData[] & { stem_rms_db?: Record<string, number>; raw_seconds?: RawSeconds; loaded_weights?: Record<string, string> };
 
 export interface AudioTranscriptionProvider {
   readonly id: string;
   readonly version: string;
   readonly weightVersions?: (signal?: AbortSignal) => Promise<Record<string, string>>;
+  readonly sourceModes?: readonly SourceMode[];
   readonly priority?: number;
   readonly tier?: TranscriptionTier;
   readonly timeoutMs?: number;
@@ -93,6 +98,9 @@ export interface AudioTranscriptionReport {
   provider: string;
   provider_version: string;
   weight_versions?: Record<string, string>;
+  loaded_weights?: Record<string, string>;
+  source_mode?: SourceMode;
+  raw_seconds?: RawSeconds;
   stem_rms_db?: Record<string, number>;
   available_providers: string[];
   upgraded_from_draft: boolean;
@@ -234,7 +242,7 @@ const PITCH_RANGES: Partial<Record<TranscriptionRole, readonly [number, number]>
 };
 
 export function postProcessTranscriptionTracks(
-  tracks: TranscribedTrackData[], input: TranscriptionInput,
+  tracks: TranscribedTrackData[], input: TranscriptionInput, raw?: RawSeconds,
 ): TranscribedTrackData[] {
   const { bpm, beatGrid, reading } = input;
   const mapBeat = normalizedBeatMapper(bpm, beatGrid);
@@ -243,7 +251,9 @@ export function postProcessTranscriptionTracks(
   const swing = groove?.status === 'estimated' && groove.confidence >= 0.5
     ? Math.max(-0.12, Math.min(0.2, groove.swing_offset)) : 0;
   const phase = hasReliableBeatGrid(beatGrid) ? mapBeat(beatGrid.beats[0].seconds - beatGrid.originSeconds) : 0;
-  const processed = tracks.map((track) => {
+  const processed = tracks.map((track, trackIndex) => {
+    const seconds = raw?.tracks[trackIndex];
+    const times = new Map(track.notes.map((note, index) => [note, seconds?.notes[index]]));
     const notes = [...track.notes].sort((a, b) => a.start - b.start);
     const range = PITCH_RANGES[track.role];
     const result = notes.flatMap((note, index) => {
@@ -255,11 +265,12 @@ export function postProcessTranscriptionTracks(
       if (isolated && note.velocity < 50 && ((confidence < 0.2 && note.length < 0.07) ||
           (outOfRange && confidence < 0.35 && note.length < 0.12))) return [];
 
-      const startBeat = mapBeat(note.start * 60 / bpm);
-      const endBeat = mapBeat(end * 60 / bpm);
+      const time = times.get(note);
+      const startBeat = mapBeat(time?.start_sec ?? note.start * 60 / bpm);
+      const endBeat = mapBeat(time ? time.start_sec + time.duration_sec : end * 60 / bpm);
       let start = startBeat;
       // Move only near an established subdivision. Preserve the tail and short ornament timing.
-      if (track.role !== 'drums' && groove?.status === 'estimated' && groove.confidence >= 0.5 && endBeat - startBeat >= 0.10) {
+      if (track.role !== 'drums' && !seconds?.pitch_bend?.length && input.source_mode !== 'solo_monophonic' && groove?.status === 'estimated' && groove.confidence >= 0.5 && endBeat - startBeat >= 0.10) {
         const relative = startBeat - phase;
         const beat = Math.floor(relative);
         const targets = [beat, beat + 0.25, beat + 0.5 + swing, beat + 0.75 + swing / 2, beat + 1];
@@ -269,7 +280,11 @@ export function postProcessTranscriptionTracks(
       start = Math.max(0, start);
       return [{ ...note, start, length: endBeat - start }];
     });
-    return { ...track, notes: result };
+    const eventBeat = (time: number) => Math.max(0, Math.min(duration, mapBeat(time)));
+    return { ...track, notes: result,
+      ...(seconds?.pitch_bend ? { pitch_bend: seconds.pitch_bend.map(({ time_sec, ...event }) => ({ ...event, beat: eventBeat(time_sec) })) } : {}),
+      ...(seconds?.cc ? { cc: seconds.cc.map(({ time_sec, ...event }) => ({ ...event, beat: eventBeat(time_sec) })) } : {}),
+    };
   });
   return normalizeTracks(processed, duration);
 }
@@ -441,6 +456,7 @@ export class TranscriptionRegistry {
   private readonly providers = new Map<string, AudioTranscriptionProvider>();
   private availabilityCache?: { key: string; expires: number; values: ProviderAvailability[] };
   private probeFlight?: { key: string; promise: Promise<ProviderAvailability[]> };
+  private readonly inferenceFlights = new Map<string, { controller: AbortController; subscribers: number; work: Promise<TranscriptionTracks> }>();
   private readonly providerTails = new Map<string, Promise<void>>();
 
   constructor(extraProviders: AudioTranscriptionProvider[] = [], options: { includeBuiltinAmt?: boolean } = {}) {
@@ -463,10 +479,12 @@ export class TranscriptionRegistry {
     const modelDir = process.env.HME_AMT_MODEL_DIR;
     let manifest = '';
     if (modelDir) {
-      try { const st = (globalThis as any).process ? requireStatSync(`${modelDir}/amt_manifest.json`) : undefined;
-        if (st) manifest = `${st.mtimeMs}:${st.size}`; } catch { /* Missing manifest is part of the identity. */ }
+      try {
+        const st = requireStatSync(modelDir);
+        manifest = `${st.dev}:${st.ino}:${st.mtimeMs}`;
+      } catch { /* Missing model directory is part of the identity. */ }
     }
-    return JSON.stringify([process.env.HME_AMT_PYTHON ?? '', modelDir ?? '', manifest]);
+    return JSON.stringify([process.env.HME_AMT_PYTHON ?? '', modelDir ?? '', manifest, process.env.HME_AMT_DEVICE, process.env.HME_AMT_CACHE_DIR, process.env.HME_AMT_TIMEOUT_MS]);
   }
 
   async listProviders(signal: AbortSignal, options: { forceRefresh?: boolean } = {}): Promise<ProviderAvailability[]> {
@@ -514,24 +532,26 @@ export class TranscriptionRegistry {
 
   async transcribe(
     audio: IngestedAudio, reading: AudioReadingReport,
-    options: { provider?: string; bpm_hint?: number; bpm_override?: number; signal: AbortSignal; beatGrid?: BeatGrid; snapshot?: AuthorizedAudioSnapshot; decoder?: AudioDecodeProcessRegistry; includeWeightVersions?: boolean },
+    options: { provider?: string; source_mode?: SourceMode; bpm_hint?: number; bpm_override?: number; signal: AbortSignal; beatGrid?: BeatGrid; snapshot?: AuthorizedAudioSnapshot; decoder?: AudioDecodeProcessRegistry; includeWeightVersions?: boolean },
   ): Promise<{ report: AudioTranscriptionReport; midi: Buffer; tracks: TranscribedTrackData[] }> {
     const { signal } = options;
     checkAbort(signal);
     const requested = options.provider ?? 'auto';
+    const sourceMode = options.source_mode ?? 'full_mix';
+    const supportsMode = (id: string) => this.providers.get(id)?.sourceModes?.includes(sourceMode) ?? true;
     const providerDetails = await this.listProviders(signal);
     const demucsFailure = providerDetails.find((detail) => detail.id === 'demucs_basic_pitch' && !detail.available)?.reason;
-    if ((requested === 'auto' || requested === 'demucs_basic_pitch') &&
+    if (((requested === 'auto' && supportsMode('demucs_basic_pitch')) || requested === 'demucs_basic_pitch') &&
         (demucsFailure === 'amt_model_weight_identity_mismatch' || demucsFailure === 'amt_model_weight_hash_mismatch')) {
       throw new IntegrationError('precondition', demucsFailure);
     }
     const providers = providerDetails.filter((detail) => detail.available).map((detail) => detail.id);
     const selected = requested === 'auto'
-      ? providerDetails.find((detail) => detail.available)
+      ? providerDetails.find((detail) => detail.available && supportsMode(detail.id))
       : providerDetails.find((detail) => detail.id === requested && detail.available);
     const id = selected?.id ?? '';
     const fallbackReason = requested === 'auto' && id === 'deterministic_draft'
-      ? providerDetails.filter((detail) => detail.id !== 'deterministic_draft').map((detail) => `${detail.id}:${detail.reason ?? 'unavailable'}`).join(', ') || undefined
+      ? providerDetails.filter((detail) => detail.id !== 'deterministic_draft' && supportsMode(detail.id)).map((detail) => `${detail.id}:${detail.reason ?? 'unavailable'}`).join(', ') || undefined
       : undefined;
     const provider = id ? this.providers.get(id) : undefined;
     if (!provider) throw new IntegrationError('precondition', 'transcription_provider_unavailable', false, 'install_or_configure_the_requested_local_provider');
@@ -543,42 +563,80 @@ export class TranscriptionRegistry {
     const { snapshot, decoder, beatGrid } = options;
     const { start, end } = reading.analyzed_range_seconds;
     const stereoRequested = id === 'demucs_basic_pitch' && snapshot && decoder;
-    if (id === 'demucs_basic_pitch' && end - start > AMT_MAX_STEREO_SECONDS + 1e-8) {
-      throw new IntegrationError('precondition', 'amt_audio_resource_limit_exceeded', false, 'select_a_range_of_60_seconds_or_less');
+    if (provider.isolationLevel === 'venv_offline_env' && end - start > AMT_MAX_STEREO_SECONDS + 1e-8) {
+      throw new IntegrationError('precondition', 'amt_audio_resource_limit_exceeded', false, 'select_a_range_of_300_seconds_or_less');
     }
-    const input: TranscriptionInput = { mono: audio.mono, sampleRate: AUDIO_SAMPLE_RATE, reading, bpm, meter, signal, beatGrid };
-    const run = () => runProvider(async (scoped) => {
-      const stereo = stereoRequested
-        ? await decodeAmtStereo(snapshot, decoder, { startSeconds: start, endSeconds: end, signal: scoped })
-        : undefined;
-      return provider.transcribe({ ...input, signal: scoped, stereo });
-    }, signal, provider.timeoutMs ?? 30_000, provider.isolationLevel === 'venv_offline_env');
-    let tracks: TranscriptionTracks;
-    if (provider.maxConcurrency && provider.maxConcurrency > 0) {
-      const previous = this.providerTails.get(provider.id) ?? Promise.resolve();
-      let release!: () => void;
-      const tail = new Promise<void>((resolve) => { release = resolve; });
-      const queued = previous.then(() => tail);
-      this.providerTails.set(provider.id, queued);
-      try {
-        await waitFor(previous, signal);
-        tracks = await run();
-      } finally {
-        release();
-        // A cancelled request may release its turn while the previous task still owns the slot.
-        void queued.then(() => {
-          if (this.providerTails.get(provider.id) === queued) this.providerTails.delete(provider.id);
-        });
+    const input: TranscriptionInput = { mono: audio.mono, sampleRate: AUDIO_SAMPLE_RATE, reading, bpm, meter, signal, beatGrid,
+      source_mode: options.source_mode ?? (id === 'basic_pitch_onnx' ? 'solo_piano' : sourceMode) };
+    const run = (owner: AbortSignal) => runProvider(async (scoped) => {
+      const previous = provider.maxConcurrency ? this.providerTails.get(id) ?? Promise.resolve() : undefined;
+      let release: (() => void) | undefined;
+      if (previous) {
+        let finish!: () => void;
+        const slot = new Promise<void>((resolve) => { finish = resolve; });
+        release = finish;
+        const queued = previous.then(() => slot);
+        this.providerTails.set(id, queued);
+        void queued.then(() => { if (this.providerTails.get(id) === queued) this.providerTails.delete(id); });
       }
-    } else tracks = await run();
+      try {
+        if (previous) await waitFor(previous, scoped);
+        checkAbort(scoped);
+        const stereo = stereoRequested
+          ? await decodeAmtStereo(snapshot, decoder, { startSeconds: start, endSeconds: end, signal: scoped })
+          : undefined;
+        return await provider.transcribe({ ...input, signal: scoped, stereo });
+      } finally {
+        release?.();
+      }
+    }, owner, provider.timeoutMs ?? 30_000, provider.isolationLevel === 'venv_offline_env');
+    let tracks: TranscriptionTracks;
+    if (provider.isolationLevel === 'venv_offline_env') {
+      const key = JSON.stringify([id, provider.version, this.configKey(), reading.sha256, start, end, bpm, meter,
+        input.source_mode, Boolean(stereoRequested)]);
+      let flight = this.inferenceFlights.get(key);
+      if (!flight) {
+        const controller = new AbortController();
+        const work = run(controller.signal);
+        flight = { controller, subscribers: 0, work };
+        const active = flight;
+        this.inferenceFlights.set(key, active);
+        const clear = () => { if (this.inferenceFlights.get(key) === active) this.inferenceFlights.delete(key); };
+        void work.then(clear, clear);
+      }
+      flight.subscribers++;
+      try {
+        tracks = structuredClone(await waitFor(flight.work, signal));
+      } finally {
+        if (--flight.subscribers === 0 && signal.aborted) {
+          if (this.inferenceFlights.get(key) === flight) this.inferenceFlights.delete(key);
+          flight.controller.abort();
+          await flight.work.catch(() => undefined);
+        }
+      }
+    } else tracks = await run(signal);
     if (!Array.isArray(tracks)) throw invalidTracks();
     const stemRms = tracks.stem_rms_db;
+    const loadedWeights = tracks.loaded_weights;
+    if (!tracks.raw_seconds) {
+      validateTracks(tracks, provider.id === 'deterministic_draft' ? durationBeats(input) : (end - start) * bpm / 60, true);
+    }
+    const elapsedSeconds = normalizedSecondsMapper(bpm, provider.id === 'deterministic_draft' ? beatGrid : undefined);
+    const toSeconds = (beat: number) => Math.max(0, elapsedSeconds(beat));
+    const rawSeconds = tracks.raw_seconds ?? {
+      mapping_version: timeMappingVersion, beats_sec: [], downbeats_sec: [], beat_source: 'unavailable' as const,
+      tracks: tracks.map(({ notes, pitch_bend, cc, ...track }) => ({
+        ...track,
+        notes: notes.map(({ start, length, ...note }) => ({ ...note, start_sec: toSeconds(start), duration_sec: toSeconds(start + length) - toSeconds(start) })),
+        ...(pitch_bend ? { pitch_bend: pitch_bend.map(({ beat, ...event }) => ({ ...event, time_sec: toSeconds(beat) })) } : {}),
+        ...(cc ? { cc: cc.map(({ beat, ...event }) => ({ ...event, time_sec: toSeconds(beat) })) } : {}),
+      })),
+    };
     if (stemRms !== undefined && (typeof stemRms !== 'object' || stemRms === null || Array.isArray(stemRms) ||
         Object.values(stemRms).some((value) => !Number.isFinite(value) || value < -120 || value > 12))) throw invalidTracks();
     checkAbort(signal);
     if (provider.id !== 'deterministic_draft') {
-      validateTracks(tracks, (end - start) * bpm / 60, true);
-      tracks = postProcessTranscriptionTracks(tracks, input);
+      tracks = postProcessTranscriptionTracks(tracks, input, rawSeconds);
     }
     validateTracks(tracks, durationBeats(input));
     const nonEmptyTracks = tracks.filter((track) => track.notes.length > 0);
@@ -595,7 +653,9 @@ export class TranscriptionRegistry {
         report_kind: 'audio_transcription', schema_version: 1, transcription_tier: provider.tier ?? 'draft_chord_and_melody',
         provider: id, provider_version: provider.version, available_providers: providers,
         ...(stemRms && Object.keys(stemRms).length ? { stem_rms_db: stemRms } : {}),
-        ...(options.includeWeightVersions ? { weight_versions: await provider.weightVersions?.(signal) ?? {} } : {}),
+        source_mode: input.source_mode, raw_seconds: rawSeconds,
+        ...(loadedWeights ? { loaded_weights: loadedWeights } : {}),
+        ...(options.includeWeightVersions ? { weight_versions: loadedWeights ?? await provider.weightVersions?.(signal) ?? {} } : {}),
         upgraded_from_draft: provider.tier !== undefined && provider.tier !== 'draft_chord_and_melody', ...(fallbackReason ? { fallback_reason: fallbackReason } : {}),
         provider_details: providerDetails, human_audition_required: true,
         sha256: reading.sha256, audio_id: reading.audio_id, reading_key: reading.reading_key, source_ref: reading.source_ref,

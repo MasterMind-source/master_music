@@ -96,7 +96,7 @@ test("V3.7 AMT RPC budgets cover providers, assist, caller deadlines and service
   assert.equal(audioRpcDeadlineMs("music_analyze", { mode: "audio_transcribe", list_providers_only: true }), 30_000);
   assert.ok(audioRpcDeadlineMs("music_style", { action: "learn_audio", transcription_assist: "demucs_basic_pitch" }) >= 215_000);
   assert.equal(audioRpcDeadlineMs("music_analyze", { mode: "audio_transcribe", provider: "demucs_basic_pitch" }, 30_000, 5_000, "300000"), 335_000);
-  assert.equal(audioRpcDeadlineMs("music_analyze", { mode: "audio_transcribe", provider: "basic_pitch_onnx" }, 30_000, 90_000), 90_000);
+  assert.equal(audioRpcDeadlineMs("music_analyze", { mode: "audio_transcribe", provider: "basic_pitch_onnx" }, 30_000, 90_000), 335_000);
   assert.equal(audioRpcDeadlineMs("music_style", { action: "learn_audio", transcription_assist: "none" }), 30_000);
 });
 

@@ -39,7 +39,7 @@ import {
   lstat,
   stat,
 } from "node:fs/promises";
-import { basename, dirname, extname, join, relative, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { randomUUID } from "node:crypto";
 
 const referenceAudioTypes: Readonly<Record<string, ReferenceAudioType>> = {
@@ -155,7 +155,26 @@ export async function openTask(
   let unsavedEdits = false;
   let chat: Awaited<ReturnType<typeof createDesktopChat>>;
   let bassPreview: BassPreviewReport | undefined;
-  let referenceReading: { summary: ReferenceReading; fileName: string; preview?: { id: string; usableBars: number } } | undefined;
+  let referenceReading: { summary: ReferenceReading; fileName: string; preview?: { id: string; savable: boolean } } | undefined;
+  const amtEnv: Record<string, string> = {};
+  for (const key of ["HME_AMT_PYTHON", "HME_AMT_MODEL_DIR", "HME_AMT_TIMEOUT_MS", "HME_AMT_CACHE_DIR", "HME_AMT_DEVICE"]) {
+    const value = process.env[key];
+    if (value) amtEnv[key] = value;
+  }
+  const pythonPath = process.platform === "win32" ? ["Scripts", "python.exe"] : ["bin", "python"];
+  const sourceRoot = resolve(resources, "../../..");
+  const localAmt = resolve(resources) === join(sourceRoot, "music_desktop", "build", "runtime") &&
+    existsSync(join(sourceRoot, "music_integration", "scripts", "amt_worker.py"));
+  for (const directory of [join(resources, ".amt_runtime"), ...(localAmt ? [join(sourceRoot, ".amt_runtime")] : [])]) {
+    const python = join(directory, "venv", ...pythonPath);
+    const current = join(directory, "models", "current");
+    const models = existsSync(current) ? current : join(directory, "models");
+    if (isAbsolute(directory) && existsSync(python) && existsSync(models)) {
+      amtEnv.HME_AMT_PYTHON ??= python;
+      amtEnv.HME_AMT_MODEL_DIR ??= models;
+      break;
+    }
+  }
   const makeClient = () => new StdioMcpClient({
     command: runtime,
     args: [join(resources, "mcp.mjs"), "--explicit-copy-targets"],
@@ -163,6 +182,7 @@ export async function openTask(
     toolProfile: "v2",
     defaultDeadlineMs: 75_000,
     env: {
+      ...amtEnv,
       HME_DECODER_DIR: existsSync(join(resources, "decoders"))
         ? join(resources, "decoders")
         : process.platform === "linux"
@@ -1111,7 +1131,11 @@ export async function openTask(
       const calibration = referenceCalibration(bundle.manifest.calibration.overrides);
       source.summary.calibration = calibration;
       const usableBars = bars.filter(({ chord }: { chord: string }) => chord.trim() && chord !== "N").length;
-      source.preview = { id: preview_id, usableBars };
+      const mode = bundle.manifest.amt.source_mode;
+      const hasTranscribedNotes = (mode === "solo_piano" || mode === "solo_monophonic") &&
+        bundle.skeleton.tracks.some((track: { role: string; notes: unknown[] }) =>
+          (track.role === "lead" || track.role === "melody") && track.notes.length > 0);
+      source.preview = { id: preview_id, savable: usableBars > 0 || hasTranscribedNotes };
       return {
         preview_id,
         calibration_revision: bundle.manifest.calibration.revision,
@@ -1124,6 +1148,7 @@ export async function openTask(
         confidence: bundle.confidence,
         bars: bars.length,
         usable_bars: usableBars,
+        has_transcribed_notes: hasTranscribedNotes,
         first_bars: bars.slice(0, 16).map(({ index, start_seconds, end_seconds, chord, confidence }: ReferenceDraft["first_bars"][number]) =>
           ({ index, start_seconds, end_seconds, chord, confidence })),
       };
@@ -1131,7 +1156,7 @@ export async function openTask(
     async saveReference(preview: string, allowLowConfidence: boolean) {
       const source = referenceReading;
       if (source?.preview?.id !== preview) throw Error("参考预览已变更，请重新提取并核对");
-      if (!source.preview.usableBars) throw Error("参考曲没有可用和弦，请校准速度和拍号后重新提取");
+      if (!source.preview.savable) throw Error("参考曲缺少可用的旋律或和弦，请校准后重新提取");
       const bundle = await workbench!.saveReferencePreview(preview, allowLowConfidence);
       source.preview = undefined;
       source.summary.saved = true;

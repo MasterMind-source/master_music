@@ -280,7 +280,9 @@ export function ReferenceSetup({ id, open, audio, onSaved, onPlay }: {
               <small>和弦按参考小节映射，工程沿用自身速度。</small>
             </>
           ) : (
-            <small role="status">没有可用和弦。可校准 BPM 和拍号，或换用从首拍开始的片段。</small>
+            <small role="status">{draft.has_transcribed_notes
+              ? "已提取旋律。"
+              : "没有可用和弦。可校准 BPM 和拍号，或换用从首拍开始的片段。"}</small>
           )}
           {!!draft.first_bars.length && <details>
             <summary>前 {draft.first_bars.length} 小节和弦</summary>
@@ -290,13 +292,13 @@ export function ReferenceSetup({ id, open, audio, onSaved, onPlay }: {
               </li>
             ))}</ol>
           </details>}
-          {draft.usable_bars > 0 && draft.confidence < 0.5 && (
+          {(draft.usable_bars > 0 || draft.has_transcribed_notes) && draft.confidence < 0.5 && (
             <label className="reference-confidence">
               <input type="checkbox" checked={acknowledged} disabled={!!status}
                 onChange={event => setAcknowledged(event.currentTarget.checked)} />接受低置信度草稿
             </label>
           )}
-          <button disabled={!!status || !draft.usable_bars || draft.confidence < 0.5 && !acknowledged}
+          <button disabled={!!status || (!draft.usable_bars && !draft.has_transcribed_notes) || draft.confidence < 0.5 && !acknowledged}
             onClick={() => void run("正在保存参考曲…", async () => {
               const bundle = await window.desktop.saveReference(id, draft.preview_id, acknowledged);
               if (alive.current) {

@@ -173,11 +173,16 @@ const decoderProvider = decoderFiles.length
   : process.platform === "linux"
     ? "distribution:/usr/bin"
     : "unavailable";
+const amtFiles = ["amt_worker.py", "amt_setup.py", "amt-models.json", "amt_cache.py"];
+for (const file of amtFiles) {
+  await copyFile(path.resolve(root, "../music_integration/scripts", file), path.join(out, file));
+}
 const assets = [];
 for (const name of [
   engine,
   ...(hasLogo ? [logo] : []),
   ...decoderFiles,
+  ...amtFiles,
   "FluidR3_GM.sf2",
   "FluidR3.txt",
   "mcp.mjs",
