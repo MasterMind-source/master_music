@@ -1,4 +1,4 @@
-import { projectIndependentOperation, batchAudioOperation } from "./audio-operation.ts";
+import { audioOperation, projectIndependentOperation, batchAudioOperation } from "./audio-operation.ts";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { lstatSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
@@ -170,7 +170,7 @@ export class StdioMcpClient {
       (name === "music_project" && args.action === "checkpoint_restore" && args.rearrangement_only === true);
     const result = await this.request("tools/call", { name, arguments: safeArgs }, signal,
       rearrangement ? Math.max(deadline, 120_000) : deadline,
-      !!projectIndependentOperation(name, args));
+      !!(audioOperation(name, args) ?? projectIndependentOperation(name, args)));
     let payload = result?.structuredContent;
     const text = result?.content?.find((item: any) => item?.type === "text")?.text;
     if (payload === undefined && typeof text === "string") {
@@ -182,7 +182,7 @@ export class StdioMcpClient {
         error_code: error.error_code ?? "mcp_tool_error",
         rollback_status: error.rollback_status ?? error.details?.rollback_status };
     }
-    return projectIndependentOperation(name, args) ? redactAudioReading(payload ?? result) : redactSecretsAndHostPaths(payload ?? result);
+    return (audioOperation(name, args) ?? projectIndependentOperation(name, args)) ? redactAudioReading(payload ?? result) : redactSecretsAndHostPaths(payload ?? result);
   }
 
   async close(): Promise<void> {
@@ -397,7 +397,7 @@ export class McpCapabilityPort implements CapabilityPort {
     const independentLibrary = operation === "learn_arranger" || (tool === "music_style" && !!operation &&
       !["learn_audio", "learn_form_audio", "learn_reference_bundle"].includes(operation));
     if (providerQuery) delete args.expected_revision;
-    const externalAudioRequest = !!operation && args.reference_path !== undefined;
+    const externalAudioRequest = !!audioOperation(tool, args) && args.reference_path !== undefined;
     if (this.sessionId && !args.session_id && !refOpen && !externalAudioRequest && !providerQuery && !independentLibrary) args.session_id = this.sessionId;
     if (request.expected_revision !== undefined && !providerQuery && !independentLibrary) args.expected_revision = request.expected_revision;
     args.operation_id = operationId;

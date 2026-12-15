@@ -556,3 +556,27 @@ test("V3.6 plain CLI shares learning/transcription commands and can reuse persis
   assert.match(result, /风格已保存[\s\S]*曲式预览[\s\S]*draft_chord_and_melody[\s\S]*transcriptions\/cli.mid/u);
   assertMidi(await readFile(join(dir, "mcp-workspace", "transcriptions", "cli.mid")));
 });
+
+test("Phase 1B imports are classified as writes and advance the capability revision", async () => {
+  const input = { mode: "audio_transcribe", reference_path: "ref://audio_0/solo.wav",
+    project_import: { import_id: "take1", expected_revision: 4, use_tempo_map: true } };
+  assert.equal(isReadOnlyMusicTool("music_analyze", input), false);
+  class Client extends StdioMcpClient {
+    override async invokeMcpTool(name: string, args: Record<string, unknown>) {
+      if (name === "music_create_project") return { session_id: "active", revision: 4 };
+      assert.equal(name, "music_analyze");
+      assert.equal(args.session_id, undefined);
+      assert.deepEqual(args.project_import, input.project_import);
+      return { report_kind: "audio_transcription", session_id: "active", revision: 5, project_import: {
+        import_id: "take1", track_ids: ["amt-first"], revision: 5, tempo_map_applied: true,
+      } };
+    }
+  }
+  const port = new McpCapabilityPort(new Client({ command: "must-not-launch" }));
+  await port.invoke({ operation: "create_project", input: { name: "Active" } });
+  const result = await port.invoke({ operation: "analyze", input });
+  assert.equal(result.revision, 5);
+  assert.equal(result.revision_confirmed, undefined);
+  assert.deepEqual(compactToolPayload("music_analyze", result.result as Record<string, unknown>).project_import,
+    { import_id: "take1", track_ids: ["amt-first"], revision: 5, tempo_map_applied: true });
+});

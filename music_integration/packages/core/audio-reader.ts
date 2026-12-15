@@ -300,6 +300,24 @@ export function hasReliableBeatGrid(grid?: BeatGrid): grid is BeatGrid {
       (!i || beat.seconds > grid.beats[i - 1].seconds && beat.quarter > grid.beats[i - 1].quarter));
 }
 
+export function gridFromTrackedBeats(raw: import('./amt-protocol.js').RawSeconds, origin: number,
+  bpm: number, meter: { numerator: number; denominator: number }): BeatGrid | undefined {
+  if (raw.beat_source !== 'beat_this' || raw.beats_sec.length < 3 || raw.downbeats_sec.length < 2) return;
+  const times = raw.beats_sec.map(({ time_sec }) => time_sec);
+  const downbeats = raw.downbeats_sec.map(({ time_sec }) =>
+    times.findIndex((time) => Math.abs(time - time_sec) < 0.025));
+  if (downbeats.includes(-1)) return;
+  const pulses = downbeats[1] - downbeats[0];
+  if (pulses < 1 || downbeats.slice(1).some((beat, i) => beat - downbeats[i] !== pulses)) return;
+  const quarterPerPulse = meter.numerator * 4 / meter.denominator / pulses;
+  const grid = buildBeatGrid(origin, times, times.map(() => 1), bpm / quarterPerPulse, 1, downbeats[0]);
+  const scaled = { ...grid, beats: grid.beats.map((beat) => ({ ...beat, quarter: beat.quarter * quarterPerPulse })),
+    anacrusisBeats: grid.anacrusisBeats * quarterPerPulse,
+    secondsPerBeatBefore: grid.secondsPerBeatBefore / quarterPerPulse,
+    secondsPerBeatAfter: grid.secondsPerBeatAfter / quarterPerPulse };
+  if (hasReliableBeatGrid(scaled)) return scaled;
+}
+
 /** Maps elapsed source seconds to quarter-note beats relative to the analyzed range start. */
 export function normalizedBeatMapper(bpm: number, grid?: BeatGrid): (elapsedSeconds: number) => number {
   if (!hasReliableBeatGrid(grid)) {
@@ -489,7 +507,7 @@ const CHORDS = AUDIO_PITCH_CLASSES.flatMap((note, root) =>
   })));
 const ABSOLUTE_CHORDS = new Map(CHORDS.map((chord) => [chord.label, chord]));
 export function findAudioChord(label: string) {
-  return ABSOLUTE_CHORDS.get(label);
+  return ABSOLUTE_CHORDS.get(label) ?? EXTENDED_CHORDS.get(label);
 }
 
 const NO_CHORD = CHORDS.length;
@@ -558,7 +576,7 @@ function chordConfidence(bar: BarFeatures, chord: number): number {
   return round(clamp((score - 0.5) * 0.9 + Math.max(0, score - competitor)));
 }
 
-export function audioChordRomanNumeral(chord: typeof CHORDS[number], tonic: string): string {
+export function audioChordRomanNumeral(chord: NonNullable<ReturnType<typeof findAudioChord>>, tonic: string): string {
   const degree = ['I', 'bII', 'II', 'bIII', 'III', 'IV', 'bV', 'V', 'bVI', 'VI', 'bVII', 'VII'];
   const roman = degree[(chord.root - AUDIO_PITCH_CLASSES.indexOf(tonic) + 12) % 12];
   if (chord.suffix === 'maj7') return roman + 'maj7';
@@ -733,4 +751,86 @@ export async function readAudioWithBeatGrid(audio: IngestedAudio, options: Audio
 
 export async function readAudio(audio: IngestedAudio, options: AudioReadingOptions = {}): Promise<AudioReadingReport> {
   return (await readAudioWithBeatGrid(audio, options)).report;
+}
+
+const HARMONIC_QUALITIES = [
+  ['maj', '', [0, 4, 7]], ['min', 'm', [0, 3, 7]], ['dim', 'dim', [0, 3, 6]],
+  ['aug', 'aug', [0, 4, 8]], ['sus2', 'sus2', [0, 2, 7]], ['sus4', 'sus4', [0, 5, 7]],
+  ['7', '7', [0, 4, 7, 10]], ['maj7', 'maj7', [0, 4, 7, 11]], ['min7', 'm7', [0, 3, 7, 10]],
+  ['m7b5', 'm7b5', [0, 3, 6, 10]], ['add9', 'add9', [0, 4, 7, 2]],
+  ['add9', '9', [0, 4, 7, 10, 2]],
+] as const;
+const HARMONIC_TEMPLATES = AUDIO_PITCH_CLASSES.flatMap((tonic, root) =>
+  HARMONIC_QUALITIES.map(([quality, suffix, intervals]) => ({
+    root, quality, suffix, intervals, label: tonic + suffix, tones: intervals.map((interval) => (root + interval) % 12),
+  })));
+const EXTENDED_CHORDS = new Map(HARMONIC_TEMPLATES.map((chord) => [chord.label, chord]));
+
+const MODE_SCALES = {
+  ionian: [0, 2, 4, 5, 7, 9, 11], aeolian: [0, 2, 3, 5, 7, 8, 10],
+  dorian: [0, 2, 3, 5, 7, 9, 10], mixolydian: [0, 2, 4, 5, 7, 9, 10],
+  lydian: [0, 2, 4, 6, 7, 9, 11], phrygian: [0, 1, 3, 5, 7, 8, 10],
+  major_pentatonic: [0, 2, 4, 7, 9], minor_pentatonic: [0, 3, 5, 7, 10],
+} as const;
+
+export function rankAudioModes(profile: readonly number[]) {
+  if (profile.filter((energy) => energy > 0).length < 3) return [];
+  const center = mean(profile);
+  return AUDIO_PITCH_CLASSES.flatMap((tonic, root) => Object.entries(MODE_SCALES).map(([mode, scale]) => {
+    const template = AUDIO_PITCH_CLASSES.map((_, pitch) => {
+      const interval = (pitch - root + 12) % 12;
+      return interval === 0 ? 1.4 : (scale as readonly number[]).includes(interval) ? 1 : 0;
+    });
+    const average = mean(template);
+    let dot = 0, energy = 0, norm = 0;
+    for (let i = 0; i < 12; i++) {
+      const a = profile[i] - center, b = template[i] - average;
+      dot += a * b;
+      energy += a * a;
+      norm += b * b;
+    }
+    return { tonic, mode, score: round(dot / Math.sqrt(Math.max(1e-20, energy * norm))), evidence_layer: 'fact' as const };
+  })).sort((a, b) => b.score - a.score);
+}
+
+/** Use simultaneous pitch evidence from separated stems; a bass line alone cannot imply a chord. */
+export function analyzeHarmonicStems(tracks: import('./amt-protocol.js').RawSeconds['tracks'],
+  beatSeconds: readonly number[], duration: number) {
+  const stems = tracks.filter(({ stem_name }) => ['piano', 'guitar', 'other', 'bass'].includes(stem_name ?? ''));
+  if (!stems.length) return undefined;
+  const boundaries = [...new Set([0, ...beatSeconds.filter((time) => time > 0 && time < duration), duration])].sort((a, b) => a - b);
+  const notes = stems.flatMap(({ notes }) => notes).sort((a, b) => a.start_sec - b.start_sec);
+  const total = Array<number>(12).fill(0);
+  if (beatSeconds.length < 2) {
+    for (const note of notes) total[note.pitch % 12] += note.duration_sec;
+    return { schema_version: 1 as const, evidence_layer: 'fact' as const, chords: [], mode_candidates: rankAudioModes(total) };
+  }
+  let active: typeof notes = [];
+  let cursor = 0;
+  const chords = boundaries.slice(0, -1).map((start_sec, index) => {
+    const end_sec = boundaries[index + 1];
+    const profile = Array<number>(12).fill(0);
+    const bass = Array<number>(12).fill(0);
+    for (let frame = 0; frame < 8; frame++) {
+      const time = start_sec + (end_sec - start_sec) * (frame + 0.5) / 8;
+      while (cursor < notes.length && notes[cursor].start_sec <= time) active.push(notes[cursor++]);
+      active = active.filter((note) => note.start_sec + note.duration_sec > time);
+      const pitches = new Set(active.map(({ pitch }) => pitch % 12));
+      for (const pitch of pitches) total[pitch] += (end_sec - start_sec) / 8;
+      if (pitches.size < 3) continue;
+      for (const pitch of pitches) profile[pitch]++;
+      bass[active.reduce((lowest, note) => Math.min(lowest, note.pitch), 128) % 12]++;
+    }
+    const sum = profile.reduce((a, b) => a + b, 0);
+    const ranked = HARMONIC_TEMPLATES.flatMap((template) => {
+      if (template.tones.some((pitch) => profile[pitch] < 2)) return [];
+      const capture = template.tones.reduce((acc, pitch) => acc + profile[pitch], 0) / sum;
+      if (capture < 0.8) return [];
+      return [{ template, score: capture + bass[template.root] / 40 }];
+    }).sort((a, b) => b.score - a.score);
+    const best = ranked[0];
+    return { start_sec, end_sec, chord: best?.template.label ?? 'N', quality: best?.template.quality ?? 'none',
+      confidence: best ? round(Math.min(1, best.score) * (ranked[1] && best.score - ranked[1].score < 0.02 ? 0.7 : 1)) : 0 };
+  });
+  return { schema_version: 1 as const, evidence_layer: 'fact' as const, chords, mode_candidates: rankAudioModes(total) };
 }

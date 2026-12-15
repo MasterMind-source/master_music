@@ -2,6 +2,7 @@ import { projectIndependentOperation } from "../../integration-port/src/audio-op
 import { normalizeBatchSteps } from "./context-optimizer.ts";
 
 export function isReadOnlyMusicTool(tool: string, params: Record<string, unknown>): boolean {
+  if (tool === "music_analyze" && params.project_import !== undefined) return false;
   if (projectIndependentOperation(tool, params) === "audio_transcription_providers") return true;
   if (tool === "music_style" && ["save_reference_bundle", "invalidate_reference_bundles"].includes(String(params.action))) return false;
   if (params.save_as !== undefined || params.save === true || params.output_artifact !== undefined) return false;

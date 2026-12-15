@@ -95,6 +95,10 @@ function envConfig(provider: string) {
       throw new IntegrationError('precondition', 'amt_model_weights_missing', false, 'mount_the_required_local_model_weights');
     }
   }
+  for (const relative of ['adtof_pytorch/drums.pt', 'bytedance_piano/key_release.pt']) {
+    const identity = readonlyWeightIdentity(relative);
+    if (identity) weightStats[relative] = identity;
+  }
   const timeoutRaw = process.env.HME_AMT_TIMEOUT_MS;
   const timeout = timeoutRaw === undefined ? AMT_TIMEOUT_MS : Number(timeoutRaw);
   if (provider === 'demucs_basic_pitch' && (!Number.isInteger(timeout) || timeout < 10_000 || timeout > AMT_MAX_TIMEOUT_MS)) {

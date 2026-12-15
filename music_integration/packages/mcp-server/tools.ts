@@ -24,6 +24,7 @@ import {
   audioBpmSchema, audioMeterSchema, audioLearningOverridesSchema,
   extractStyleProfileFromAudioReading, extractFormProfileFromAudioReading,
 } from '../core/audio-learner.js';
+import { planTranscriptionImport } from '../core/transcription-timeline.js';
 import { TranscriptionRegistry } from '../core/audio-transcriber.js';
 import { defaultExportRange, validateTimeline, rangeToSamples, barsToBeats, barsToSamples, beatsToSamples, secondsToSamples } from '../core/time.js';
 import { barAt, beatSeconds, secondsBeat } from '../core/transport.js';
@@ -2029,7 +2030,8 @@ export class MusicService {
       const resolved = resolveRecipeSection(recipe, section.id ?? section.name);
       const harmony = resolved.style_id === profile.style_id ? profile : await this.styles.get(resolved.style_id);
       const slot = form.sections.find((item) => item.id === section.id)?.harmony_slot ?? section.name;
-      const progression = resolveHarmonySlot(harmony.harmony_progressions, slot, section.role)
+      const progression = (Object.keys(harmony.harmony_progressions).length
+        ? resolveHarmonySlot(harmony.harmony_progressions, slot, section.role) : [])
         .map((entry) => entry.split('|').map((symbol) => symbol.includes(':') ? symbol : blueprint.key + ':' + symbol).join('|'));
       if (locked) {
         section.harmony_progression = rearrangeSectionHarmony(section, spec.section_plans[index]!.groove_grid,
@@ -3641,7 +3643,7 @@ export class MusicService {
 
   invoke(name: string, input: any = {}, signal?: AbortSignal): Promise<any> {
     if (name === 'music_analyze' && input?.mode === 'audio_transcribe' && input?.list_providers_only === true) {
-      for (const key of ['artifact', 'reference_path', 'session_id', 'output_artifact']) {
+      for (const key of ['artifact', 'reference_path', 'session_id', 'output_artifact', 'project_import']) {
         if (Object.hasOwn(input, key)) return Promise.reject(new IntegrationError('invalid_input', 'provider_list_forbids_audio_source_fields'));
       }
       try {
@@ -3697,6 +3699,13 @@ export class MusicService {
             parsed.end_seconds <= (parsed.start_seconds ?? 0)))) {
         throw new IntegrationError('invalid_input', 'audio_analysis_range_invalid');
       }
+      const importOptions = parsed.project_import;
+      const importSession = importOptions ? this.currentSessionId() : undefined;
+      const importProject = importOptions ? this.adapter.getProjectPath() : undefined;
+      if (importOptions && (this.adapter.getEngineKind() !== 'lite' || !importProject || !importSession)) {
+        throw new IntegrationError('precondition', 'transcription_import_requires_open_lite_project');
+      }
+      if (importOptions) this.adapter.checkRevision(importOptions.expected_revision);
       const output = parsed.output_artifact;
       if (output !== undefined) validateTranscriptionFileName(output);
       const scope = output !== undefined ? this.sandbox.captureTranscriptionScope(source) : undefined;
@@ -3726,15 +3735,95 @@ export class MusicService {
       checkAbort();
       if (operation === 'audio_read') return this.sandbox.sanitize(reading);
       if (operation === 'audio_transcribe') {
-        const { midi, report } = await this.transcriptions.transcribe(audio, reading, {
+        const { midi, report, sourceBeatGrid } = await this.transcriptions.transcribe(audio, reading, {
           provider: parsed.provider, source_mode: parsed.source_mode, bpm_hint: bpmHint, signal, beatGrid, snapshot, decoder: this.audioDecodeProcesses,
         });
         const published = scope && await this.sandbox.publishTranscriptionMidi({
           scope, fileName: output, bytes: midi, overwrite: parsed.overwrite === true, signal,
           soundRegistry: this.adapter.getSoundRegistryPath(),
         });
+        let projectImport;
+        if (importOptions && report.raw_seconds) {
+          const raw = report.raw_seconds;
+          const commit = this.invocationQueue.then(async () => {
+            checkAbort();
+            if (this.recoveryRequired) {
+              throw new IntegrationError('precondition', 'RECOVERY_REQUIRED', false, 'reopen_and_inspect_session_before_writing');
+            }
+            if (this.adapter.getProjectPath() !== importProject || this.currentSessionId() !== importSession) {
+              throw new IntegrationError('conflict', 'transcription_import_project_changed');
+            }
+            const summary = await this.summary();
+            this.adapter.checkRevision(importOptions.expected_revision);
+            const { tracks, timeline, ...metadata } = planTranscriptionImport(raw, summary.timeline, {
+              emptyLite: summary.tracks.length === 0, useTempoMap: importOptions.use_tempo_map,
+              insertBeat: importOptions.insert_beat, bpm: report.bpm, meter: report.meter, grid: sourceBeatGrid,
+              originSeconds: report.analyzed_range_seconds.start, sections: reading.musical.sections,
+            });
+            if (!tracks.length) throw new IntegrationError('precondition', 'no_transcribable_notes');
+            const importId = importOptions.import_id;
+            const idHash = crypto.createHash('sha256').update(importId).digest('hex').slice(0, 24);
+            const assignments = tracks.map(({ channel, notes, cc, pitch_bend, ...track }, index) => ({
+              ...track, kind: 'midi', track_id: `amt-${idHash}-${index}`,
+              notes: notes.map((note) => ({ ...note, channel })),
+              cc: cc.map((event) => ({ ...event, channel: event.channel ?? channel })),
+              pitch_bend: pitch_bend.map((event) => ({ ...event, channel: event.channel ?? channel })),
+            }));
+            const trackIds = assignments.map(({ track_id }) => track_id);
+            if (summary.tracks.some(({ track_id }: TrackSummary) => track_id.startsWith(`amt-${idHash}-`))) {
+              throw new IntegrationError('conflict', 'transcription_import_id_already_used');
+            }
+            checkAbort();
+            try {
+              await this.adapter.call('project_apply', { mode: 'merge', project: {
+                tracks: assignments, ...(timeline ? { timeline: {
+                  bpm: timeline.bpm, numerator: timeline.numerator, denominator: timeline.denominator,
+                  tempo_map: timeline.tempo_map,
+                } } : {}),
+              } }, importOptions.expected_revision);
+            } catch (error) {
+              if (!(error instanceof IntegrationError) || error.category !== 'uncertain') throw error;
+              const actual = (await this.adapter.call('project_dump', {}).catch(() => undefined))?.project;
+              const fieldsMatch = (expected: Record<string, unknown>, received: Record<string, unknown>) =>
+                Object.entries(expected).every(([key, value]) => typeof value === 'number' && typeof received[key] === 'number'
+                  ? Math.abs(value - received[key]) < 1e-7 : value === received[key]);
+              const verified = assignments.every((expected) => {
+                const received = actual?.tracks?.find((track: TrackSummary) => track.track_id === expected.track_id);
+                if (received?.name !== expected.name || received.kind !== expected.kind) return false;
+                return (['notes', 'cc', 'pitch_bend'] as const).every((field) => {
+                  const wanted = expected[field].map((event) => field === 'pitch_bend' && 'beat' in event
+                    ? { ...event, beat: Math.round(event.beat * 1920) / 1920 } : event);
+                  const events = received[field] ?? [];
+                  if (events.length !== wanted.length || !wanted.length) return events.length === wanted.length;
+                  const keys = Object.keys(wanted[0]);
+                  const compare = (a: Record<string, number>, b: Record<string, number>) => {
+                    for (const key of keys) {
+                      if (Math.abs(a[key] - b[key]) >= 1e-7) return a[key] - b[key];
+                    }
+                    return 0;
+                  };
+                  const sorted = [...events].sort(compare);
+                  return wanted.sort(compare).every((event, index) => fieldsMatch(event, sorted[index]));
+                });
+              });
+              const matchesTimeline = !timeline || (fieldsMatch({ bpm: timeline.bpm, numerator: timeline.numerator,
+                denominator: timeline.denominator }, actual?.timeline ?? {}) &&
+                actual.timeline.tempo_map?.length === timeline.tempo_map.length &&
+                timeline.tempo_map.every((point, index) => fieldsMatch(point, actual.timeline.tempo_map[index])));
+              if (!verified || !matchesTimeline) {
+                this.recoveryRequired = true;
+                throw error;
+              }
+            }
+            return { import_id: importId, track_ids: trackIds, revision: this.adapter.getRevision(),
+              tempo_map_applied: Boolean(timeline), ...metadata };
+          });
+          this.invocationQueue = commit.then(() => undefined, () => undefined);
+          projectImport = await commit;
+        }
         return this.sandbox.sanitize({
           ...report,
+          ...(projectImport ? { project_import: projectImport, session_id: importSession, revision: projectImport.revision } : {}),
           ...(published ? { artifact: published.artifact, workspace_artifact: published.workspace_artifact } : {}),
         });
       }
@@ -3755,7 +3844,7 @@ export class MusicService {
             signal, beatGrid, snapshot, decoder: this.audioDecodeProcesses, includeWeightVersions: true,
           });
           completed.push('transcription'); stage = 'bundle_validation';
-          const bundle = extractReferenceBundle(reading, transcription, { originalBars, beatGrid, calibration,
+          const bundle = extractReferenceBundle(reading, transcription, { originalBars, beatGrid: transcription.sourceBeatGrid, calibration,
             name: parsed.name, track_confidence_threshold: parsed.track_confidence_threshold });
           checkAbort();
           const latest = await this.referenceBundles.calibration(reading.sha256, reading.analyzed_range_seconds);
@@ -5051,6 +5140,12 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
     source_mode: sourceModeSchema.optional(),
     provider: z.enum(['auto', 'deterministic_draft', 'basic_pitch_onnx', 'demucs_basic_pitch']).optional(),
     list_providers_only: z.boolean().optional(),
+    project_import: z.object({
+      expected_revision: z.number().int().nonnegative(),
+      import_id: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/),
+      insert_beat: z.number().finite().nonnegative().default(0),
+      use_tempo_map: z.boolean().optional().describe('Apply a compressed source tempo map only when the Lite project is empty.'),
+    }).strict().optional(),
     output_artifact: id.optional(),
     overwrite: z.boolean().optional(),
     detail_level: z.enum(['compact', 'standard']).optional(),
@@ -5201,11 +5296,14 @@ export function parseToolInput(name: string, input: unknown): any {
     }
   }
   const audio = audioOperation(name, args);
+  if (args.project_import !== undefined && audio !== 'audio_transcribe') {
+    throw new IntegrationError('invalid_input', 'invalid_audio_operation_field', false, undefined, { field: 'project_import' });
+  }
   if (audio) {
     const common = ['session_id', 'expected_revision', 'operation_id', 'artifact', 'reference_path', 'expected_sha256',
       'bpm_hint', 'meter_hint', 'start_seconds', 'end_seconds'];
     const specific = audio === 'audio_read' ? ['mode', 'detail_level']
-      : audio === 'audio_transcribe' ? ['mode', 'provider', 'source_mode', 'output_artifact', 'overwrite', 'list_providers_only']
+      : audio === 'audio_transcribe' ? ['mode', 'provider', 'source_mode', 'output_artifact', 'overwrite', 'list_providers_only', 'project_import']
         : audio === 'learn_reference_bundle' ? ['action', 'provider', 'source_mode', 'name', 'calibration', 'overrides', 'track_confidence_threshold']
         : ['action', audio === 'learn_audio' ? 'style_id' : 'form_id', 'name', 'tags', 'overrides', 'save',
           'save_as', 'overwrite', 'min_confidence', 'allow_low_confidence_save', ...(audio === 'learn_audio' ? ['transcription_assist', 'source_mode'] : [])];

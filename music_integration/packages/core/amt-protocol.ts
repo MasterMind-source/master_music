@@ -22,8 +22,9 @@ const track = {
 };
 const legacyTrack = z.object({ ...track, notes: z.array(z.object({ ...note, start: time, length: time.positive() }).strict()).max(20_000),
   pitch_bend: z.array(beatBendSchema).max(8192).optional(), cc: z.array(beatCcSchema).max(8192).optional() }).strict();
+export const transcriptionSourceSchema = z.enum(['adtof_pytorch', 'dsp_drum_onsets', 'bytedance_piano', 'basic_pitch']);
 export const secondsTrackSchema = z.object({
-  ...track, notes: z.array(z.object({ ...note, start_sec: time, duration_sec: time.positive() }).strict()).max(20_000),
+  ...track, transcription_source: transcriptionSourceSchema.optional(), notes: z.array(z.object({ ...note, start_sec: time, duration_sec: time.positive() }).strict()).max(20_000),
   pitch_bend: z.array(z.object({ time_sec: time, ...bend }).strict()).max(8192).optional(),
   cc: z.array(z.object({ time_sec: time, ...cc }).strict()).max(8192).optional(),
 }).strict();
@@ -38,7 +39,7 @@ export const rawSecondsSchema = z.object({
 export type RawSeconds = z.infer<typeof rawSecondsSchema>;
 const common = { device: z.enum(['cpu', 'cuda']), stem_rms_db: z.record(z.number().finite().min(-120).max(12)).optional() };
 export const loadedWeightsSchema = z.record(
-  z.enum(['basic_pitch/nmp.onnx', 'hub/checkpoints/955717e8-8726e21a.th', 'hub/checkpoints/5c90dfd2-34c22ccb.th', 'htdemucs/demucs.th', 'beat_this/final0.ckpt']),
+  z.enum(['basic_pitch/nmp.onnx', 'hub/checkpoints/955717e8-8726e21a.th', 'hub/checkpoints/5c90dfd2-34c22ccb.th', 'htdemucs/demucs.th', 'beat_this/final0.ckpt', 'adtof_pytorch/drums.pt', 'bytedance_piano/key_release.pt']),
   z.string().regex(/^[a-f0-9]{64}$/),
 );
 export const workerResponseSchema = z.discriminatedUnion('protocol_version', [

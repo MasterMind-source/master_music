@@ -64,6 +64,8 @@ def install(source, destination):
             relative = Path(name)
             if name != "basic_pitch/nmp.onnx" and not os.path.lexists(source / relative):
                 continue
+            if spec["sha256"] is None and spec.get("optional"):
+                continue
             if spec["sha256"] is None:
                 raise ValueError("amt_model_checkpoint_unpinned")
             data, digest = read_verified(source, relative, readonly=False)

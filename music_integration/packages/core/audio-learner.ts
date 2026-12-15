@@ -118,6 +118,7 @@ const MINOR_PROGRESSIONS: Record<Slot, string[]> = {
 export function extractStyleProfileFromAudioReading(
   report: AudioReadingReport, options: AudioLearningOptions & {
     style_id?: string;
+    evidenceOnlyHarmony?: boolean;
     transcribedMidi?: ParsedMidi;
     transcriptionTracks?: readonly Pick<TranscribedTrackData, 'channel' | 'role' | 'confidence'>[];
     transcriptionTier?: TranscriptionTier;
@@ -143,22 +144,23 @@ export function extractStyleProfileFromAudioReading(
     evidence.seconds += duration;
     const chord = findAudioChord(bar.chord);
     if (!chord || bar.confidence < 0.5) continue;
-    const degree = settings.key ? audioChordRomanNumeral(chord, tonic) : bar.roman_numeral;
+    const degree = settings.key || options.evidenceOnlyHarmony ? audioChordRomanNumeral(chord, tonic) : bar.roman_numeral;
     if (!degree || degree === 'N') continue;
     evidence.degrees.push(degree);
     evidence.measuredSeconds += duration;
   }
 
-  const progressions = structuredClone(mode === 'minor' ? MINOR_PROGRESSIONS : MAJOR_PROGRESSIONS);
-  const harmonySlots = Object.keys(progressions) as Slot[];
-  const harmonySources = {} as Record<Slot, 'measured' | 'heuristic'>;
+  const defaults = structuredClone(mode === 'minor' ? MINOR_PROGRESSIONS : MAJOR_PROGRESSIONS);
+  const progressions: Record<string, string[]> = options.evidenceOnlyHarmony ? {} : defaults;
+  const harmonySlots = Object.keys(defaults) as Slot[];
+  const harmonySources = {} as Record<Slot, 'measured' | 'heuristic' | 'unavailable'>;
   for (const slot of harmonySlots) {
     const evidence = bySlot.get(slot);
-    if (evidence && evidence.degrees.length >= 2 && evidence.measuredSeconds >= evidence.seconds / 2) {
+    if (evidence && evidence.degrees.length >= (options.evidenceOnlyHarmony ? 1 : 2) && evidence.measuredSeconds >= evidence.seconds / 2) {
       progressions[slot] = evidence.degrees.slice(0, 8);
       harmonySources[slot] = 'measured';
     } else {
-      harmonySources[slot] = 'heuristic';
+      harmonySources[slot] = options.evidenceOnlyHarmony ? 'unavailable' : 'heuristic';
     }
   }
   const measured = Object.values(harmonySources).includes('measured');
@@ -218,7 +220,7 @@ export function extractStyleProfileFromAudioReading(
       meter: settings.meter ? 'override' : meter.status === 'estimated' ? meter.source : 'heuristic',
       key: settings.key ? 'override' : key.status === 'estimated' ? 'estimated' : 'heuristic',
       swing_ratio: groove.status === 'estimated' ? 'estimated' : 'heuristic',
-      harmony_source: measured ? 'measured' : 'heuristic',
+      harmony_source: measured ? 'measured' : options.evidenceOnlyHarmony ? 'unavailable' : 'heuristic',
       harmony_slots: harmonySources, harmony_coverage: round(coverage),
       drum_pattern: 'heuristic', bass_pattern: 'heuristic', cc_profile: 'heuristic',
       velocity_profile: 'heuristic', role_profiles: 'heuristic',
