@@ -172,7 +172,7 @@ test('harmonic minor chord evidence corrects a close parallel-major chroma decis
   ], 0.45))), registry);
   const options = { bpm_hint: 120, meter_hint: { numerator: 4, denominator: 4 } } as const;
   const report = await readAudio(audio, options);
-  assert.equal(report.analyzer_version, 'v3.5.1');
+  assert.equal(report.analyzer_version, 'v3.5.2');
   assert.equal(report.musical.key.key_string, 'C minor', JSON.stringify(report.musical.key));
   assert.equal(report.musical.key.candidates[0].key_string, 'C minor');
   const romans = new Map([['Cm', 'i'], ['Fm', 'iv'], ['G', 'V']]);
@@ -585,4 +585,15 @@ test('synthetic 3/5/10 minute WAV analysis latency and peak RSS', async (t) => {
     });
     t.diagnostic(stdout.trim());
   }
+});
+
+test('C minor with dominant-seventh and leading-tone cadences retains the key across Eb major', async () => {
+  const audio = await ingestAudio(snapshot(wav(progressionSamples([
+    [48, 51, 55], [55, 59, 62, 65], [48, 51, 55], [47, 50, 53],
+    [48, 51, 55], [46, 50, 53, 56], [51, 55, 58], [51, 55, 58],
+  ]))), new AudioDecodeProcessRegistry());
+  const report = await readAudio(audio, { bpm_hint: 120, meter_hint: { numerator: 4, denominator: 4 } });
+  assert.equal(report.musical.key.key_string, 'C minor', JSON.stringify([report.musical.key, report.musical.bars?.map(({ chord, confidence }) => [chord, confidence])]));
+  assert.ok(report.musical.bars?.some(({ chord, roman_numeral }) => chord === 'G7' && roman_numeral === 'V7'));
+  assert.ok(report.musical.bars?.some(({ chord }) => chord === 'Bdim'));
 });

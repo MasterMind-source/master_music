@@ -2,7 +2,7 @@ import { setImmediate as yieldLoop } from 'node:timers/promises';
 import { AUDIO_SAMPLE_RATE as RATE, type IngestedAudio } from './audio-ingest.js';
 import { IntegrationError } from './contracts.js';
 
-export type AudioMeter = { numerator: 3 | 4; denominator: 4 } | { numerator: 6; denominator: 8 };
+export type AudioMeter = { numerator: 2 | 3 | 4; denominator: 4 } | { numerator: 6; denominator: 8 };
 export interface AudioReadingOptions {
   bpm_hint?: number;
   meter_hint?: AudioMeter;
@@ -10,7 +10,7 @@ export interface AudioReadingOptions {
   detail_level?: 'compact' | 'standard';
   signal?: AbortSignal;
 }
-const VERSION = 'v3.5.1';
+const VERSION = 'v3.5.2';
 export const AUDIO_FFT_SIZE = 2048;
 export const AUDIO_HOP_SIZE = 512;
 const N = AUDIO_FFT_SIZE;
@@ -246,7 +246,7 @@ function inferTempo(flux: Float32Array, duration: number, nonSilent: boolean, hi
     if (Math.abs(period / expected - 1) < 0.07) expected = period;
   }
   const intervals = beatFrames.slice(1).map((frame, i) => frame - beatFrames[i]);
-  const stability = clamp(1 - Math.sqrt(mean(intervals.map((gap) => (gap / expected - 1) ** 2))) * 3);
+  const stability = pulseStability(intervals, expected);
   for (const frame of beatFrames) beats.push(frame / FPS);
   if (beats.length < 4 || stability < 0.4) return { tempo: noPulse, peaks, beats: [] };
   const bpm = Math.round(60 * FPS / expected * 10) / 10;
@@ -300,21 +300,71 @@ export function hasReliableBeatGrid(grid?: BeatGrid): grid is BeatGrid {
       (!i || beat.seconds > grid.beats[i - 1].seconds && beat.quarter > grid.beats[i - 1].quarter));
 }
 
-export function gridFromTrackedBeats(raw: import('./amt-protocol.js').RawSeconds, origin: number,
-  bpm: number, meter: { numerator: number; denominator: number }): BeatGrid | undefined {
+function pulseStability(intervals: number[], period: number) {
+  if (!intervals.length || !Number.isFinite(period) || period <= 0) return 0;
+  const pauses = intervals.map(gap => gap > period * 2.5);
+  const pauseCount = pauses.filter(Boolean).length;
+  let run = 0, longest = 0;
+  for (const pause of pauses) {
+    run = pause ? 0 : run + 1;
+    longest = Math.max(longest, run);
+  }
+  // Only sparse, isolated long gaps can separate otherwise regular pulse segments.
+  const segmented = pauseCount > 0 && pauseCount <= Math.max(2, Math.floor(intervals.length * 0.05)) &&
+    pauseCount <= intervals.length / 5 &&
+    longest >= 4 && !pauses.some((pause, i) => pause && pauses[i - 1]);
+  const pulse = segmented ? intervals.filter((_, i) => !pauses[i]) : intervals;
+  return clamp(1 - Math.sqrt(mean(pulse.map(gap => (gap / period - 1) ** 2))) * 3);
+}
+
+function trackedPulse(raw: import('./amt-protocol.js').RawSeconds) {
   if (raw.beat_source !== 'beat_this' || raw.beats_sec.length < 3 || raw.downbeats_sec.length < 2) return;
   const times = raw.beats_sec.map(({ time_sec }) => time_sec);
   const downbeats = raw.downbeats_sec.map(({ time_sec }) =>
     times.findIndex((time) => Math.abs(time - time_sec) < 0.025));
   if (downbeats.includes(-1)) return;
-  const pulses = downbeats[1] - downbeats[0];
-  if (pulses < 1 || downbeats.slice(1).some((beat, i) => beat - downbeats[i] !== pulses)) return;
+  const spans = downbeats.slice(1).map((beat, i) => beat - downbeats[i]);
+  if (spans.some(span => span < 1)) return;
+  const duple = spans.length >= 2 && spans.filter(span => span === 2).length / spans.length >= 0.6;
+  if (!duple && spans.some(span => span !== spans[0])) return;
+  const gaps = times.slice(1).map((time, i) => time - times[i]);
+  if (gaps.some(gap => !Number.isFinite(gap) || gap <= 0)) return;
+  const period = [...gaps].sort((a, b) => a - b)[gaps.length >> 1];
+  const pulseTimes = [times[0]];
+  // Collapse adjacent subdivisions only when they reunite at the prevailing
+  // pulse. The majority of original intervals must already support that pulse.
+  const directSupport = gaps.filter(gap => Math.abs(gap / period - 1) <= 0.2).length / gaps.length;
+  if (directSupport < 0.6) return;
+  const phaseTime = times[downbeats[0]];
+  for (let i = 1; i < times.length; i++) {
+    const previous = pulseTimes.at(-1)!;
+    if (duple && times[i] !== phaseTime && times[i] - previous < period * 0.75 &&
+        Math.abs((times[i + 1] - previous) / period - 1) <= 0.2) i++;
+    pulseTimes.push(times[i]);
+  }
+  const intervals = pulseTimes.slice(1).map((time, i) => time - pulseTimes[i]);
+  const confidence = pulseStability(intervals, period);
+  if (confidence < 0.38) return;
+  return { times: pulseTimes, pulses: duple ? 2 : spans[0], period, confidence, downbeat: pulseTimes.indexOf(phaseTime), duple };
+}
+
+export function trackedDupleMeter(raw: import('./amt-protocol.js').RawSeconds): AudioMeter | undefined {
+  if (trackedPulse(raw)?.duple) return { numerator: 2, denominator: 4 };
+}
+
+export function gridFromTrackedBeats(raw: import('./amt-protocol.js').RawSeconds, origin: number,
+  bpm: number, meter: { numerator: number; denominator: number }): BeatGrid | undefined {
+  const tracked = trackedPulse(raw);
+  if (!tracked) return;
+  const { times, pulses, period, confidence, downbeat } = tracked;
   const quarterPerPulse = meter.numerator * 4 / meter.denominator / pulses;
-  const grid = buildBeatGrid(origin, times, times.map(() => 1), bpm / quarterPerPulse, 1, downbeats[0]);
+  const grid = buildBeatGrid(origin, times, times.map(() => 1), bpm / quarterPerPulse, confidence, downbeat);
+  // Use the tracked main pulse when a boundary itself falls across a fermata.
+  const boundary = (seconds: number) => Math.max(period * 0.67, Math.min(period * 1.5, seconds));
   const scaled = { ...grid, beats: grid.beats.map((beat) => ({ ...beat, quarter: beat.quarter * quarterPerPulse })),
     anacrusisBeats: grid.anacrusisBeats * quarterPerPulse,
-    secondsPerBeatBefore: grid.secondsPerBeatBefore / quarterPerPulse,
-    secondsPerBeatAfter: grid.secondsPerBeatAfter / quarterPerPulse };
+    secondsPerBeatBefore: boundary(grid.secondsPerBeatBefore) / quarterPerPulse,
+    secondsPerBeatAfter: boundary(grid.secondsPerBeatAfter) / quarterPerPulse };
   if (hasReliableBeatGrid(scaled)) return scaled;
 }
 
@@ -367,7 +417,7 @@ function inferMeter(beats: number[], features: Features, hint?: AudioMeter) {
     return Math.max(features.rms[i] ?? 0, features.rms[i + 1] ?? 0, features.rms[i + 2] ?? 0);
   });
   const accentMean = mean(accents);
-  const possibilities = [4, 3].map((size) => {
+  const possibilities = [4, 3, 2].map((size) => {
     const phases = Array.from({ length: size }, (_, phase) => mean(accents.filter((_, i) => i % size === phase)));
     const phase = phases.indexOf(Math.max(...phases));
     const contrast = accentMean > 0 ? (phases[phase] - accentMean) / accentMean : 0;
@@ -379,7 +429,11 @@ function inferMeter(beats: number[], features: Features, hint?: AudioMeter) {
     return { meter: { status: 'estimated' as const, ...hint, source: 'hint' as const, confidence: 1 },
       phase: possibilities.find((item) => item.size === hint.numerator * 4 / hint.denominator)!.phase };
   }
-  const [best, next] = possibilities.sort((a, b) => b.confidence - a.confidence);
+  const [four, , two] = possibilities;
+  // Alternating accents also fit a four-beat template. Prefer two unless
+  // a distinct four-beat accent gives that template materially more support.
+  const ranked = possibilities.filter(({ size }) => size !== 4 || four.confidence - two.confidence >= 0.04);
+  const [best, next] = ranked.sort((a, b) => b.confidence - a.confidence);
   if (beats.length < best.size * 3 || best.confidence < 0.1 || best.confidence - next.confidence < 0.04) {
     return { meter: unknown('insufficient_downbeat_evidence'), phase: 0 };
   }
@@ -397,6 +451,13 @@ function pitchProfile(chroma: Float32Array, from: number, to: number): number[] 
   }
   const sum = profile.reduce((a, b) => a + b, 0);
   return profile.map((value) => sum ? value / sum : 0);
+}
+
+function cadenceStrength(previous: string, root: number) {
+  const dominant = AUDIO_PITCH_CLASSES[(root + 7) % 12];
+  if (previous === dominant + '7' || previous === dominant + '9') return 1;
+  if (previous === AUDIO_PITCH_CLASSES[(root + 11) % 12] + 'dim') return 0.8;
+  return 0;
 }
 
 function inferKey(features: Features, nonSilent: boolean, duration: number, bars: BarFeatures[], chords: number[], confidences: number[]) {
@@ -434,7 +495,7 @@ function inferKey(features: Features, nonSilent: boolean, duration: number, bars
     const total = weights.reduce((sum, value) => sum + value, 0);
     if (count >= 3 && coverage >= duration * 0.5 && total > 0) {
       const qualityWeight = (root: number, minor: boolean) => CHORDS.reduce((sum, chord, i) =>
-        sum + (chord.root === root && (chord.suffix === 'm' || chord.suffix === 'm7') === minor ? weights[i] : 0), 0);
+        sum + (chord.root === root && chord.suffix !== 'dim' && (chord.suffix === 'm' || chord.suffix === 'm7') === minor ? weights[i] : 0), 0);
       const evidence = (candidate: typeof staticBest) => {
         const minor = candidate.mode === 'minor';
         const tonic = qualityWeight(candidate.root, minor);
@@ -467,6 +528,27 @@ function inferKey(features: Features, nonSilent: boolean, duration: number, bars
       }
     }
   }
+  // Repeated resolutions can distinguish a tonic from its dominant in a
+  // mixed-key excerpt even when individual bar-level chords are uncertain.
+  const resolutions = new Map<string, { count: number; strength: number }>();
+  chords.forEach((index, i) => {
+    const tonic = CHORDS[index];
+    const dominant = CHORDS[chords[i - 1]];
+    if (!tonic || !dominant || (tonic.suffix !== '' && tonic.suffix !== 'm')) return;
+    const evidence = Math.min(confidences[i], confidences[i - 1]);
+    const strength = cadenceStrength(dominant.label, tonic.root);
+    if (evidence < 0.2 || !strength) return;
+    const match = resolutions.get(tonic.label) ?? { count: 0, strength: 0 };
+    resolutions.set(tonic.label, { count: match.count + 1, strength: match.strength + evidence * strength });
+  });
+  const leader = candidates[0].score;
+  for (const candidate of candidates) {
+    const resolution = resolutions.get(candidate.tonic + (candidate.mode === 'minor' ? 'm' : ''));
+    if (resolution && resolution.count >= 2 && candidate.score >= Math.max(0.42, leader - 0.15)) {
+      candidate.score = round(clamp(candidate.score + Math.min(0.1, 0.12 * resolution.strength)));
+    }
+  }
+  candidates.sort((a, b) => b.score - a.score);
   const [best, second] = candidates;
   const top = candidates.slice(0, 3).map(({ tonic, mode, key_string, score }) => ({ tonic, mode, key_string, score }));
   if (best.score < 0.42) return { ...unknown('weak_tonal_evidence'), candidates: top };
@@ -502,7 +584,7 @@ function inferGroove(beats: number[], peaks: number[], percussive: number) {
 
 const CHORDS = AUDIO_PITCH_CLASSES.flatMap((note, root) =>
   ([['', [0, 4, 7]], ['m', [0, 3, 7]], ['7', [0, 4, 7, 10]],
-    ['maj7', [0, 4, 7, 11]], ['m7', [0, 3, 7, 10]]] as const).map(([suffix, intervals]) => ({
+    ['maj7', [0, 4, 7, 11]], ['m7', [0, 3, 7, 10]], ['dim', [0, 3, 6]]] as const).map(([suffix, intervals]) => ({
     root, suffix, intervals, label: note + suffix, pitches: intervals.map((interval) => (root + interval) % 12),
   })));
 const ABSOLUTE_CHORDS = new Map(CHORDS.map((chord) => [chord.label, chord]));
@@ -535,12 +617,12 @@ function aggregateBars(features: Features, starts: number[], duration: number, t
       return sum / (to - from);
     });
     const perc = mean(features.perc.subarray(from, to)) / Math.max(1e-8, mean(features.flux.subarray(from, to)));
-    const scores = CHORDS.map(({ root, pitches }) => {
+    const scores = CHORDS.map(({ root, pitches, suffix }) => {
       if (!tonal || energy < 1e-5) return 0;
       const capture = pitches.reduce((sum, pitch) => sum + profile[pitch], 0);
       const missingTone = Math.max(0, 0.12 - profile[pitches[1]]) + Math.max(0, 0.08 - profile[pitches[2]]);
       return capture + bass[root] * 0.22 + profile[root] * 0.17 - missingTone * 2 -
-        (pitches.length === 4 ? 0.09 + Math.max(0, 0.08 - profile[pitches[3]]) : 0);
+        (pitches.length === 4 ? (suffix === '7' ? 0.06 : 0.09) + Math.max(0, 0.08 - profile[pitches[3]]) : 0);
     });
     scores.push(0.56);
     return { start, end, profile, bands, energy, perc, scores };
@@ -768,14 +850,24 @@ const EXTENDED_CHORDS = new Map(HARMONIC_TEMPLATES.map((chord) => [chord.label, 
 
 const MODE_SCALES = {
   ionian: [0, 2, 4, 5, 7, 9, 11], aeolian: [0, 2, 3, 5, 7, 8, 10],
+  harmonic_minor: [0, 2, 3, 5, 7, 8, 11],
   dorian: [0, 2, 3, 5, 7, 9, 10], mixolydian: [0, 2, 4, 5, 7, 9, 10],
   lydian: [0, 2, 4, 6, 7, 9, 11], phrygian: [0, 1, 3, 5, 7, 8, 10],
   major_pentatonic: [0, 2, 4, 7, 9], minor_pentatonic: [0, 3, 5, 7, 10],
 } as const;
 
-export function rankAudioModes(profile: readonly number[]) {
+export function rankAudioModes(profile: readonly number[],
+  chords: readonly { chord: string; confidence: number }[] = []) {
   if (profile.filter((energy) => energy > 0).length < 3) return [];
   const center = mean(profile);
+  const cadences = new Map<string, number>();
+  chords.forEach(({ chord, confidence }, i) => {
+    if (!i || confidence < 0.5 || chords[i - 1].confidence < 0.5) return;
+    const tonic = EXTENDED_CHORDS.get(chord);
+    if (tonic?.quality !== 'min' && tonic?.quality !== 'maj') return;
+    const strength = cadenceStrength(chords[i - 1].chord, tonic.root);
+    if (strength) cadences.set(chord, (cadences.get(chord) ?? 0) + strength);
+  });
   return AUDIO_PITCH_CLASSES.flatMap((tonic, root) => Object.entries(MODE_SCALES).map(([mode, scale]) => {
     const template = AUDIO_PITCH_CLASSES.map((_, pitch) => {
       const interval = (pitch - root + 12) % 12;
@@ -789,7 +881,10 @@ export function rankAudioModes(profile: readonly number[]) {
       energy += a * a;
       norm += b * b;
     }
-    return { tonic, mode, score: round(dot / Math.sqrt(Math.max(1e-20, energy * norm))), evidence_layer: 'fact' as const };
+    const cadence = mode === 'harmonic_minor' ? cadences.get(tonic + 'm') : mode === 'ionian' ? cadences.get(tonic) : undefined;
+    const boost = Math.min(0.12, 0.035 * (cadence ?? 0));
+    return { tonic, mode, score: round(Math.min(1, dot / Math.sqrt(Math.max(1e-20, energy * norm)) + boost)),
+      evidence_layer: 'fact' as const };
   })).sort((a, b) => b.score - a.score);
 }
 
@@ -832,5 +927,5 @@ export function analyzeHarmonicStems(tracks: import('./amt-protocol.js').RawSeco
     return { start_sec, end_sec, chord: best?.template.label ?? 'N', quality: best?.template.quality ?? 'none',
       confidence: best ? round(Math.min(1, best.score) * (ranked[1] && best.score - ranked[1].score < 0.02 ? 0.7 : 1)) : 0 };
   });
-  return { schema_version: 1 as const, evidence_layer: 'fact' as const, chords, mode_candidates: rankAudioModes(total) };
+  return { schema_version: 1 as const, evidence_layer: 'fact' as const, chords, mode_candidates: rankAudioModes(total, chords) };
 }

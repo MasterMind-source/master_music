@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Controlled offline AMT worker protocol. Optional model packages live in the configured venv."""
 import argparse
+from bisect import bisect_left, bisect_right
 import contextlib
 import io
 import json
@@ -504,6 +505,45 @@ def piano_events(result, duration):
     return list(reversed(distinct)), cc
 
 
+def prune_piano_micro_spikes(notes):
+    """Remove isolated high micro-spikes explained by a sustained lower note."""
+    by_pitch = {}
+    for note in notes:
+        by_pitch.setdefault(note["pitch"], []).append(note)
+    onsets = {pitch: [note["start_sec"] for note in events] for pitch, events in by_pitch.items()}
+
+    def is_spike(note):
+        pitch, start = note["pitch"], note["start_sec"]
+        if pitch < 79 or note["duration_sec"] >= 0.020:
+            return False
+        for nearby in range(pitch - 3, pitch + 4):
+            times = onsets.get(nearby, [])
+            count = bisect_right(times, start + 0.12) - bisect_left(times, start - 0.12)
+            if count > (1 if nearby == pitch else 0):
+                return False
+        # A nearly simultaneous octave lasting only a few milliseconds can
+        # be an overtone even when the model assigns comparable velocities.
+        for interval in (12, 19, 24, 28, 31):
+            lower = pitch - interval
+            index = bisect_right(onsets.get(lower, []), start + 0.008) - 1
+            if index < 0:
+                continue
+            fundamental = by_pitch[lower][index]
+            fundamental_end = fundamental["start_sec"] + fundamental["duration_sec"]
+            if fundamental["duration_sec"] < 0.08 or fundamental_end < start + note["duration_sec"]:
+                continue
+            weak_partial = note["velocity"] <= 0.6 * fundamental["velocity"]
+            octave_attack = (interval in (12, 24) and note["duration_sec"] < 0.018
+                             and abs(start - fundamental["start_sec"]) <= 0.008
+                             and note["velocity"] <= 1.1 * fundamental["velocity"]
+                             and fundamental["duration_sec"] >= 8 * note["duration_sec"])
+            if weak_partial or octave_attack:
+                return True
+        return False
+
+    return [note for note in notes if not is_spike(note)]
+
+
 def specialist(path, weight, model_dir, identities, sf, decode):
     name = weight.as_posix()
     if not MANIFEST[name]["sha256"] or MANIFEST[name]["format"] != "torchscript_amt_v1" or name not in identities:
@@ -559,7 +599,7 @@ def drums_for(path, model_dir, identities, loaded, sf, duration):
     return notes, "adtof_pytorch", device
 
 
-def piano_for(path, role, channel, name, model_dir, identities, loaded, sf, duration, fallback):
+def piano_for(path, role, channel, name, model_dir, identities, loaded, sf, duration, fallback, *, prune_spikes=False):
     def decode(result):
         semantics, note_tensor, pedal_tensor = result
         rows = note_tensor.tolist()
@@ -579,6 +619,8 @@ def piano_for(path, role, channel, name, model_dir, identities, loaded, sf, dura
         track["cc"] = [{"time_sec": duration, "controller": 64, "value": 0}]
         return track, "cpu"
     (notes, cc), digest, device = inferred
+    if prune_spikes:
+        notes = prune_piano_micro_spikes(notes)
     loaded[PIANO_WEIGHT.as_posix()] = digest
     return {"name": "Piano", "role": role, "channel": channel, "program": 0, "confidence": 0.7 if notes else 0,
             "notes": notes, "cc": cc, "transcription_source": "bytedance_piano"}, device
@@ -704,7 +746,7 @@ def transcribe(args, cleanup):
         if args.mode == "basic_pitch_onnx":
             if args.source_mode == "solo_piano":
                 track, device = piano_for(args.input, "lead", 0, "Lead",
-                                          model_dir, identities, loaded, sf, duration, notes_for)
+                                          model_dir, identities, loaded, sf, duration, notes_for, prune_spikes=True)
                 tracks.append(track)
             else:
                 tracks.append(notes_for(args.input, "lead", 0, "Lead", 0))

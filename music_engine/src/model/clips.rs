@@ -39,7 +39,7 @@ impl Clip {
     }
     fn project(&self, notes: &mut Vec<Note>, cc: &mut Vec<Cc>) {
         self.project_notes(notes, (0., f64::INFINITY));
-        self.project_cc(cc, (0., f64::INFINITY));
+        self.project_cc(cc, (0., f64::INFINITY), false);
     }
     fn project_notes(&self, notes: &mut Vec<Note>, (from, to): (f64, f64)) {
         let lo = self.source_offset;
@@ -58,11 +58,12 @@ impl Clip {
             }
         }
     }
-    fn project_cc(&self, cc: &mut Vec<Cc>, (from, to): (f64, f64)) {
+    fn project_cc(&self, cc: &mut Vec<Cc>, (from, to): (f64, f64), include_release: bool) {
         let lo = self.source_offset;
         let hi = lo + self.length;
         let mut prior = BTreeMap::<(u8, u8), &Cc>::new();
         let mut pedal = BTreeMap::new();
+        let mut explicit_release = [false; 16];
         for c in &self.cc {
             let key = (c.channel, c.controller);
             if c.beat <= lo && prior.get(&key).is_none_or(|old| old.beat <= c.beat) {
@@ -76,9 +77,21 @@ impl Clip {
             {
                 pedal.insert(c.channel, c);
             }
-            let beat = self.start + (c.beat - lo);
-            if c.beat > lo && c.beat < hi && beat >= from && beat < to {
+            let at_terminal = include_release && c.beat == hi && is_pedal_release(c);
+            let beat = if at_terminal {
+                self.start + self.length
+            } else {
+                self.start + (c.beat - lo)
+            };
+            if c.beat > lo
+                && (c.beat < hi || at_terminal)
+                && beat >= from
+                && (beat < to || (include_release && beat == to && is_pedal_release(c)))
+            {
                 cc.push(Cc { beat, ..c.clone() });
+                if at_terminal {
+                    explicit_release[c.channel as usize] = true;
+                }
             }
         }
         if self.start >= from && self.start < to {
@@ -88,8 +101,11 @@ impl Clip {
             }));
         }
         let beat = self.start + self.length;
-        if beat >= from && beat < to {
-            for c in pedal.values().filter(|c| c.value >= 64) {
+        if beat >= from && (beat < to || (include_release && beat == to)) {
+            for c in pedal
+                .values()
+                .filter(|c| c.value >= 64 && !explicit_release[c.channel as usize])
+            {
                 cc.push(Cc {
                     beat,
                     value: 0,
@@ -241,13 +257,17 @@ pub fn metadata(t: &Track, clip_id: Option<&str>) -> Value {
     }
     json!({"clips":clips})
 }
+fn is_pedal_release(cc: &Cc) -> bool {
+    cc.controller == 64 && cc.value < 64
+}
+
 pub fn midi_page(t: &Track, q: &Value) -> Res<Value> {
     if t.kind != "midi" {
         return err("track_missing");
     }
     let kind = string(q, "event_kind")?;
     let offset = optional_int(q, "offset", 0, u32::MAX as u64, "invalid_midi_page")? as usize;
-    let limit = optional_int(q, "limit", 16, 16, "invalid_midi_page")? as usize;
+    let limit = optional_int(q, "limit", 16, 128, "invalid_midi_page")? as usize;
     if limit == 0 || !matches!(kind, "notes" | "cc" | "pitch_bend") {
         return err("invalid_midi_page");
     }
@@ -335,14 +355,15 @@ pub fn midi_page(t: &Track, q: &Value) -> Res<Value> {
     } else {
         let mut projected = vec![];
         for clip in clips {
-            clip.project_cc(&mut projected, (start, end));
+            clip.project_cc(&mut projected, (start, end), true);
         }
-        let mut cc =
-            t.cc.iter()
-                .filter(|_| clip_id.is_none() || clip_id == Some("@legacy"))
-                .chain(&projected)
-                .filter(|c| c.beat >= start && c.beat < end)
-                .collect::<Vec<_>>();
+        let mut cc = t
+            .cc
+            .iter()
+            .filter(|_| clip_id.is_none() || clip_id == Some("@legacy"))
+            .chain(&projected)
+            .filter(|c| c.beat >= start && (c.beat < end || (c.beat == end && is_pedal_release(c))))
+            .collect::<Vec<_>>();
         cc.sort_by(|a, b| a.beat.total_cmp(&b.beat));
         Ok(page(
             cc.len(),

@@ -141,6 +141,16 @@ export function wavPcm16(input: Pick<TranscriptionInput, 'mono' | 'sampleRate' |
   return Buffer.concat([...wavPcm16Chunks(input)]);
 }
 
+export function measureMixSignal(input: Pick<TranscriptionInput, 'mono' | 'sampleRate' | 'stereo'>, duration: number) {
+  return measureSignal(wavPcm16(input), duration);
+}
+
+function measureSignal(buffer: Buffer, duration: number) {
+  const { integrated_lufs, active_lufs, spectral_centroid_hz, stereo_width, spectrum_bands } = analyzeStemSignal(
+    buffer, { planned_tacet: false, note_count: 0, windows_seconds: [[0, duration]] });
+  return stemSignalSchema.parse({ integrated_lufs, active_lufs, spectral_centroid_hz, stereo_width, spectrum_bands });
+}
+
 async function measureCachedStems(key: string, duration: number, signal: AbortSignal) {
   // The worker still owns the cache lease until we close its input pipe.
   const directory = path.join(process.env.HME_AMT_CACHE_DIR || `/tmp/hme-amt-${process.getuid!()}/stems`, key);
@@ -157,9 +167,7 @@ async function measureCachedStems(key: string, duration: number, signal: AbortSi
       const stat = await handle.stat();
       if (!stat.isFile() || stat.nlink !== 1 || stat.size > AMT_MAX_STEREO_BYTES + 4096)
         throw new IntegrationError('precondition', 'amt_cache_invalid');
-      const { integrated_lufs, active_lufs, spectral_centroid_hz, stereo_width, spectrum_bands } = analyzeStemSignal(
-        await handle.readFile({ signal }), { planned_tacet: false, note_count: 0, windows_seconds: [[0, duration]] });
-      signals[name] = stemSignalSchema.parse({ integrated_lufs, active_lufs, spectral_centroid_hz, stereo_width, spectrum_bands });
+      signals[name] = measureSignal(await handle.readFile({ signal }), duration);
     } finally {
       await handle.close();
     }

@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
 import { readWorkerSeconds, workerResponseSchema, type RawSeconds } from '../packages/core/amt-protocol.js';
-import { analyzeHarmonicStems, gridFromTrackedBeats, rankAudioModes, type BeatGrid } from '../packages/core/audio-reader.js';
+import { analyzeHarmonicStems, gridFromTrackedBeats, rankAudioModes, trackedDupleMeter, type BeatGrid } from '../packages/core/audio-reader.js';
 import { compressTempoMap, planTranscriptionImport } from '../packages/core/transcription-timeline.js';
+import { buildReferenceFacts } from '../packages/core/reference-facts.js';
 import { beatSeconds } from '../packages/core/transport.js';
 
 const piano = { name: 'Piano', role: 'harmony', channel: 5, confidence: 0.9, stem_name: 'piano' } as const;
@@ -100,7 +101,16 @@ test('clean harmonic stems distinguish eleven chord qualities and abstain on seq
   assert.ok(solo.chords.every(({ chord }) => chord === 'N'));
   const dorian = rankAudioModes([1.4, 0, 1, 1, 0, 1, 0, 1, 0, 1, 1, 0]);
   assert.deepEqual(dorian[0], { tonic: 'C', mode: 'dorian', score: 1, evidence_layer: 'fact' });
-  assert.equal(new Set(dorian.map(({ mode }) => mode)).size, 8);
+  assert.equal(new Set(dorian.map(({ mode }) => mode)).size, 9);
+  const harmonicProfile = [1.4, 0, 1, 1, 0, 1, 0, 1, 1, 0, 0, 1];
+  assert.deepEqual(rankAudioModes(harmonicProfile)[0],
+    { tonic: 'C', mode: 'harmonic_minor', score: 1, evidence_layer: 'fact' });
+  const mixedProfile = [1.4, 0, 1, 1, 0, 1, 0, 1, 1, 0, 1, 0.9];
+  const cadence = ['G7', 'Cm', 'Bdim', 'Cm', 'Bb7', 'Eb'].map(chord => ({ chord, confidence: 0.9 }));
+  const cMinorScore = (evidence: typeof cadence) => rankAudioModes(mixedProfile, evidence)
+    .find(({ tonic, mode }) => tonic === 'C' && mode === 'harmonic_minor')!.score;
+  assert.ok(cMinorScore(cadence) > cMinorScore([]));
+  assert.equal(cMinorScore(cadence.map(chord => ({ ...chord, confidence: 0.3 }))), cMinorScore([]));
   assert.ok(dorian.every(({ score }, i) => !i || score <= dorian[i - 1].score));
 });
 
@@ -156,4 +166,71 @@ test('Protocol v1 converts once and v2 preserves raw CC64, bend and provenance',
   const { mapping_version, ...v2 } = raw;
   assert.deepEqual(readWorkerSeconds(workerResponseSchema.parse({ ...v2, protocol_version: 2,
     device: 'cpu', loaded_weights: { 'bytedance_piano/key_release.pt': 'a'.repeat(64) } }), 120), raw);
+});
+
+test('tracked 2/4 keeps isolated fermatas in the map and rejects unstable or weak beat evidence', () => {
+  const makeRaw = (times: number[], source: RawSeconds['beat_source'] = 'beat_this'): RawSeconds => ({
+    ...raw, beat_source: source, beats_sec: times.map(time_sec => ({ time_sec })),
+    downbeats_sec: times.filter((_, i) => i % 2 === 0).map(time_sec => ({ time_sec })),
+  });
+  const stable = makeRaw([0, 2.9, 3.4, 3.9, 4.4, 4.89, 5.38, 8.28, 8.78, 9.28, 9.78, 10.28]);
+  const meter = trackedDupleMeter(stable)!;
+  assert.deepEqual(meter, { numerator: 2, denominator: 4 });
+  const grid = gridFromTrackedBeats(stable, 0, 120, meter)!;
+  assert.ok(grid.confidence > 0.9);
+  assert.equal(grid.beats[1].quarter, 1);
+  assert.equal(buildReferenceFacts(stable, 11, grid).timing_basis, 'nearest_grid_pulse');
+  const target = { bpm: 120, numerator: 4, denominator: 4, sample_rate: 48000 };
+  const options = { emptyLite: true, useTempoMap: true, insertBeat: 0, bpm: 120, meter,
+    originSeconds: 0, sections: [] };
+  const { timeline } = planTranscriptionImport(stable, target, { ...options, grid });
+  assert.ok(timeline?.tempo_map?.length);
+  assert.equal(timeline.numerator, 2);
+  assert.ok(Math.abs(beatSeconds(timeline, 1) - 2.9) < 1e-9);
+  assert.ok(Math.abs(beatSeconds(timeline, 7) - 8.28) < 1e-9);
+
+  const withSubdivision = { ...stable, beats_sec: [
+    ...stable.beats_sec.slice(0, 3), { time_sec: 3.65 }, ...stable.beats_sec.slice(3),
+  ] };
+  assert.deepEqual(trackedDupleMeter(withSubdivision), meter);
+  assert.deepEqual(gridFromTrackedBeats(withSubdivision, 0, 120, meter)?.beats, grid.beats);
+
+  for (const weak of [
+    makeRaw([0, 0.2, 1.6, 1.95, 3.7, 4.1, 4.6, 6.8, 7.1, 7.9, 10.2]),
+    makeRaw([0, 0.5, 1, 1.5, 2], 'dsp'),
+    makeRaw([0, 2.9, 3.4, 3.9, 4.4]),
+  ]) {
+    assert.equal(trackedDupleMeter(weak), undefined);
+    const weakGrid = gridFromTrackedBeats(weak, 0, 120, meter);
+    assert.equal(weakGrid, undefined);
+    assert.equal(planTranscriptionImport(weak, target, { ...options, grid: weakGrid }).timeline, undefined);
+    assert.equal(buildReferenceFacts(weak, 11, weakGrid).timing_basis, 'unavailable');
+  }
+});
+
+test('solo piano overtone filtering preserves close ornaments, attacks and physical timing', () => {
+  const result = spawnSync('python3', ['-B', '-c', `
+import sys
+sys.path.insert(0, 'scripts')
+from amt_worker import piano_for
+from unittest.mock import patch
+
+def note(t, duration, pitch, velocity):
+    return dict(start_sec=t, duration_sec=duration, pitch=pitch, velocity=velocity)
+spike = note(0.20, 0.014, 79, 29)
+octave_spike = note(1.705, 0.009, 90, 78)
+notes = [note(0.1, 0.5, 60, 100), spike, note(0.45, 0.013, 84, 35),
+         note(0.50, 0.016, 85, 40), note(0.75, 0.025, 91, 28),
+         note(1, 0.017, 95, 43), note(1.2, 0.019, 72, 34),
+         note(1.4, 0.5, 64, 90), note(1.403, 0.018, 83, 82),
+         note(1.7, 0.18, 78, 75), octave_spike, note(2.04, 0.14, 78, 75),
+         note(2.07, 0.014, 90, 75)]
+cc = [dict(time_sec=3, controller=64, value=0)]
+with patch('amt_worker.specialist', return_value=((notes, cc), 'hash', 'cpu')):
+    for prune in (False, True):
+        result, _ = piano_for(None, 'lead', 0, 'Piano', None, {}, {}, None, 3, None, prune_spikes=prune)
+        assert result['notes'] == ([n for n in notes if n not in (spike, octave_spike)] if prune else notes), result
+        assert result['cc'] == cc
+`], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
 });

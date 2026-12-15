@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { ReferenceBundleLibrary, exportReferenceFactSkillDraft, extractReferenceBundle, validateReferenceBundle } from '../packages/core/reference-bundle.js';
+import { rankAudioModes } from '../packages/core/audio-reader.js';
 import { suggestReferencePacks } from '../packages/core/reference-palette.js';
 import { extractArrangerPatternFromTranscription } from '../packages/core/arranger-learner.js';
 import { validateArrangerPatternSpec } from '../packages/core/arranger-pattern-spec.js';
@@ -469,8 +470,12 @@ test('reference facts measure raw seconds on the supplied beat grid and remain c
         { start_sec: 0.71, duration_sec: 0.1, pitch: 76, velocity: 110 }] }] };
   const grid = { originSeconds: 0, anacrusisBeats: 0.4, secondsPerBeatBefore: 0.5, secondsPerBeatAfter: 0.5,
     confidence: 0.99, beats: [0.2, 0.7, 1.2].map((seconds, quarter) => ({ seconds, quarter, confidence: 1, observed: true })) };
-  const learned = extractReferenceBundle(reading, { tracks, report: { ...report, source_mode: 'solo_monophonic', raw_seconds: raw } },
+  const mode_candidates = rankAudioModes([1.4, 0, 1, 1, 0, 1, 0, 1, 1, 0, 0, 1]);
+  const learned = extractReferenceBundle(reading, { tracks, report: { ...report, source_mode: 'solo_monophonic', raw_seconds: raw,
+    harmonic_evidence: { schema_version: 1, evidence_layer: 'fact', chords: [], mode_candidates } } },
     { originalBars: bars, beatGrid: grid });
+  assert.equal(learned.skeleton.harmonic_evidence?.mode_candidates.length, 108);
+  assert.equal(learned.skeleton.harmonic_evidence?.mode_candidates[0].mode, 'harmonic_minor');
   assert.equal(learned.fact_profile!.evidence_layer, 'fact');
   assert.deepEqual(learned.fact_profile!.tracks[0].onset_offset_ms, { mean: 0, std: 10, p10: -8, p90: 8 });
   assert.deepEqual(learned.fact_profile!.roles.lead?.velocity, { p10: 74, p50: 90, p90: 106 });
@@ -530,4 +535,42 @@ test('selective reference import reconciles an uncertain Lite write from actual 
   const rechecked = await service.invoke('music_style', { ...args, reference_import: { ...args.reference_import, reconcile_only: true } });
   assert.equal(rechecked.status, 'partial');
   assert.deepEqual(rechecked.track_ids, []);
+});
+
+test('stemless solo references measure the stereo full mix and export it in the fact draft', async t => {
+  const root = await workspace(t);
+  const audioDir = path.join(root, 'audio');
+  await fs.mkdir(audioDir);
+  const mono = wav();
+  const stereo = Buffer.alloc(44 + (mono.length - 44) * 2);
+  mono.copy(stereo, 0, 0, 44);
+  stereo.writeUInt32LE(stereo.length - 8, 4);
+  stereo.writeUInt16LE(2, 22);
+  stereo.writeUInt32LE(88200, 28);
+  stereo.writeUInt16LE(4, 32);
+  stereo.writeUInt32LE(stereo.length - 44, 40);
+  for (let i = 44, j = 44; i < mono.length; i += 2, j += 4) {
+    const sample = mono.readInt16LE(i);
+    stereo.writeInt16LE(sample, j);
+    stereo.writeInt16LE(Math.round(sample / 3), j + 2);
+  }
+  await fs.writeFile(path.join(audioDir, 'solo.wav'), stereo);
+  const previous = process.env.HME_ALLOWED_AUDIO_DIRS;
+  process.env.HME_ALLOWED_AUDIO_DIRS = audioDir;
+  t.after(() => { if (previous === undefined) delete process.env.HME_ALLOWED_AUDIO_DIRS; else process.env.HME_ALLOWED_AUDIO_DIRS = previous; });
+  const service = new MusicService({ workspace: root, engineKind: 'lite', binary: '/not-started' });
+  t.after(() => service.close());
+  for (const source_mode of ['solo_piano', 'solo_monophonic']) {
+    const preview = await service.invoke('music_style', { action: 'learn_reference_bundle',
+      reference_path: 'ref://audio_0/solo.wav', provider: 'deterministic_draft', source_mode });
+    const { bundle } = preview;
+    assert.deepEqual(Object.keys(bundle.fact_profile.stems), ['mix']);
+    const mix = bundle.fact_profile.stems.mix;
+    assert.ok(Number.isFinite(mix.integrated_lufs));
+    assert.ok(mix.spectral_centroid_hz > 400 && mix.spectral_centroid_hz < 500);
+    assert.ok(mix.stereo_width > 0.4);
+    assert.deepEqual(Object.keys(mix.spectrum_bands), ['sub', 'low', 'low_mid', 'mid', 'presence', 'air']);
+    const draft = await service.invoke('music_style', { action: 'export_reference_fact_draft', preview_id: preview.preview_id });
+    assert.match(draft.markdown, /## Stem measurements\n- mix: .*K-weighted LUFS/);
+  }
 });

@@ -55,7 +55,7 @@ export const referenceSkeletonSchema = z.object({
     chords: z.array(z.object({ start_sec: finite.nonnegative(), end_sec: finite.positive(),
       chord: z.string(), quality: z.enum(['maj', 'min', 'dim', 'aug', 'sus2', 'sus4', '7', 'maj7', 'min7', 'm7b5', 'add9', 'none']), confidence }).strict()),
     mode_candidates: z.array(z.object({ tonic: z.string(), mode: z.string(), score: finite.min(-1).max(1),
-      evidence_layer: z.literal('fact') }).strict()).max(96),
+      evidence_layer: z.literal('fact') }).strict()).max(108),
   }).strict().optional(),
   time_mapping: z.object({ mapping_version: z.literal(timeMappingVersion).optional(), mode: z.literal('fixed_bpm_normalized'), bpm: finite.positive(),
     meter: z.object({ numerator: z.number().int().positive(), denominator: z.number().int().positive() }).strict(),
@@ -168,7 +168,12 @@ export function extractReferenceBundle(reading: AudioReadingReport, evidence: {
       .filter((chord) => chord.chord !== 'N' && origin + chord.start_sec < section.end_seconds &&
         origin + chord.end_sec > section.start_seconds).map((chord) => chord.chord))].slice(0, 8),
   })) : reading.musical.sections;
-  const style = extractStyleProfileFromAudioReading({ ...reading, musical: { ...reading.musical, bars, sections } }, {
+  const meter = report.meter.numerator === 2 && report.meter.denominator === 4 &&
+      (reading.musical.meter.status === 'unknown' || reading.musical.meter.source === 'inferred')
+    ? { status: 'estimated' as const, source: 'inferred' as const, numerator: 2, denominator: 4,
+      confidence: options.beatGrid?.confidence ?? 0 }
+    : reading.musical.meter;
+  const style = extractStyleProfileFromAudioReading({ ...reading, musical: { ...reading.musical, bars, sections, meter } }, {
     evidenceOnlyHarmony: true, style_id: ids.style_id, name: options.name, overrides: calibration.overrides,
     transcribedMidi: midi, transcriptionTracks: report.tracks, transcriptionTier: report.transcription_tier });
   const form = extractFormProfileFromAudioReading(reading, { form_id: ids.form_id, name: options.name, overrides: calibration.overrides,

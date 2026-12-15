@@ -11,7 +11,7 @@ export function compressTempoMap(grid: BeatGrid, bpm: number, insertBeat = 0): N
   if (!Number.isFinite(bpm) || bpm < 1 || bpm > 1000) throw new IntegrationError('invalid_input', 'invalid_bpm');
   const points = [{ beat: 0, bpm }];
   if (!hasReliableBeatGrid(grid)) return points;
-  const anchors = grid.beats.filter((point) => point.seconds > grid.originSeconds);
+  const anchors = grid.beats.filter((point) => point.seconds >= grid.originSeconds);
   if (anchors.length < 2) return points;
   const stride = Math.ceil((anchors.length - 1) / (MAX_POINTS - 1));
   let beat = insertBeat + (anchors[0].seconds - grid.originSeconds) * bpm / 60;
@@ -20,7 +20,8 @@ export function compressTempoMap(grid: BeatGrid, bpm: number, insertBeat = 0): N
     const last = anchors[Math.min(i + stride, anchors.length - 1)];
     const seconds = last.seconds - first.seconds;
     const localBpm = boundedBpm(60 * (last.quarter - first.quarter) / seconds);
-    if (Math.abs(localBpm - points.at(-1)!.bpm) > 1e-8) points.push({ beat, bpm: localBpm });
+    if (beat === 0) points[0].bpm = localBpm;
+    else if (Math.abs(localBpm - points.at(-1)!.bpm) > 1e-8) points.push({ beat, bpm: localBpm });
     beat += seconds * points.at(-1)!.bpm / 60;
   }
   return points;

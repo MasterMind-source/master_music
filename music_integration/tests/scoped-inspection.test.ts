@@ -22,7 +22,8 @@ test('scoped inspection reads late clip notes and CC by page and retains same-na
   const lead = await call('music_arrange', { action: 'create_track', kind: 'midi', name: '主旋律' });
   const note = (start: number, pitch = 48) => ({ start, length: 1, pitch, velocity: 80, channel: 0 });
   await call('music_arrange', { action: 'edit_midi', track_id: first.track_id,
-    notes: [note(4, 53), note(450, 55)] });
+    notes: [note(4, 53), note(450, 55)],
+    cc: [{ controller: 64, beat: 451, value: 0, channel: 0 }] });
   const initial = await call('music_inspect', { view: 'summary' });
   const cc = (beat: number, value: number) => ({ controller: 11, beat, value, channel: 0 });
   const edited = await call('music_arrange', {
@@ -32,7 +33,8 @@ test('scoped inspection reads late clip notes and CC by page and retains same-na
       { op: 'clip_create', start: 448, length: 24 },
       { op: 'clip_notes', clip_id: '@created',
         notes: [note(1.5), ...Array.from({ length: 21 }, (_, i) => note(2 + i / 8, 50 + i)), note(6, 90)],
-        cc: [cc(1, 1), ...Array.from({ length: 17 }, (_, i) => cc(2 + i / 8, i + 15)), cc(6, 2)] },
+        cc: [cc(1, 1), ...Array.from({ length: 17 }, (_, i) => cc(2 + i / 8, i + 15)), cc(6, 2), { controller: 64, beat: 6, value: 0, channel: 0 },
+          { controller: 64, beat: 24, value: 0, channel: 0 }] },
     ],
   });
   const clip_id = edited.steps[0].clip_id;
@@ -62,12 +64,31 @@ test('scoped inspection reads late clip notes and CC by page and retains same-na
   assert.equal(new Set(ids).size, 22);
   assert.ok([...page.events, ...next.events].every(note => note.pitch !== 90));
   const controls = await call('music_inspect', { ...slice, event_kind: 'cc' });
-  assert.equal(controls.page.total, 17);
+  assert.equal(controls.page.total, 18);
   assert.equal(controls.events[0].beat, 450);
+  const wide = await call('music_inspect', { ...slice, event_kind: 'cc', limit: 128 });
+  assert.deepEqual(wide.page, { offset: 0, limit: 128, total: 18, next_offset: null });
+  assert.deepEqual(wide.events.at(-1), { controller: 64, beat: 454, value: 0, channel: 0 });
+  const legacyRelease = await call('music_inspect', { ...slice, clip_id: '@legacy', track_id: first.track_id,
+    end_beat: 451, event_kind: 'cc' });
+  assert.equal(legacyRelease.events[0].value, 0);
+  const detail = await call('music_inspect', { ...slice, view: 'track_detail', track_id: first.track_id, end_beat: 451 });
+  assert.equal(detail.tracks[0].cc[0].value, 0);
+  await assert.rejects(call('music_inspect', { ...slice, limit: 129 }), /invalid_tool_arguments/);
+  const clipEnd = await call('music_inspect', { ...slice, start_beat: 471, end_beat: 472, event_kind: 'cc' });
+  assert.deepEqual(clipEnd.events, [{ beat: 472, channel: 0, controller: 64, value: 0 }]);
+  await call('music_arrange', { action: 'edit_midi', track_id: lead.track_id,
+    notes: Array.from({ length: 129 }, (_, i) => note(i)) });
+  const fullPage = await call('music_inspect', { view: 'midi_events', track_id: lead.track_id, limit: 128 });
+  assert.equal(fullPage.events.length, 128);
+  assert.deepEqual(fullPage.page, { offset: 0, limit: 128, total: 129, next_offset: 128 });
+  const finalPage = await call('music_inspect', { view: 'midi_events', track_id: lead.track_id,
+    limit: 128, offset: fullPage.page.next_offset, session_id: fullPage.session_id, expected_revision: fullPage.revision });
+  assert.equal(finalPage.events[0].start, 128);
   const disjoint = await call('music_inspect', { ...slice, start_beat: 480, end_beat: 484 });
   assert.equal(disjoint.range_disjoint, true);
   assert.deepEqual(disjoint.events, []);
-  assert.equal((await call('music_inspect', { view: 'summary' })).revision, page.revision);
+  assert.equal((await call('music_inspect', { view: 'summary' })).revision, fullPage.revision);
   await assert.rejects(call('music_inspect', { ...slice, offset: 16 }), /invalid_midi_page/);
   await add();
   await assert.rejects(call('music_inspect', { ...slice, ...cursor }), /stale_expected_revision/);

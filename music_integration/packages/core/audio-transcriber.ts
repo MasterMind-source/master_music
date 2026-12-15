@@ -3,12 +3,12 @@ import { createHash } from 'node:crypto';
 import { statSync as requireStatSync } from 'node:fs';
 import { setImmediate as yieldLoop } from 'node:timers/promises';
 import { AMT_MAX_STEREO_SECONDS, AUDIO_SAMPLE_RATE, decodeAmtStereo, type IngestedAudio, type AudioDecodeProcessRegistry } from './audio-ingest.js';
-import { AUDIO_FFT_SIZE, AUDIO_HOP_SIZE, AudioSpectrum, analyzeHarmonicStems, findAudioChord, gridFromTrackedBeats, hasReliableBeatGrid, normalizedBeatMapper, normalizedSecondsMapper, type AudioReadingReport, type BeatGrid } from './audio-reader.js';
+import { AUDIO_FFT_SIZE, AUDIO_HOP_SIZE, AudioSpectrum, analyzeHarmonicStems, findAudioChord, gridFromTrackedBeats, hasReliableBeatGrid, trackedDupleMeter, normalizedBeatMapper, normalizedSecondsMapper, type AudioReadingReport, type BeatGrid } from './audio-reader.js';
 import type { AuthorizedAudioSnapshot } from './sandbox.js';
 import { IntegrationError, type ControlChange, type PitchBendEvent } from './contracts.js';
 import { encodeMidiBuffer } from './midi-io.js';
 import { timeMappingVersion, type RawSeconds, type SourceMode, transcriptionSourceSchema } from './amt-protocol.js';
-import { createAmtProviders } from './amt-providers.js';
+import { createAmtProviders, measureMixSignal } from './amt-providers.js';
 import { SubprocessGroupRegistry } from './subprocess-groups.js';
 
 const MAX_NOTES = 20_000;
@@ -567,17 +567,18 @@ export class TranscriptionRegistry {
     if (!provider) throw new IntegrationError('precondition', 'transcription_provider_unavailable', false, 'install_or_configure_the_requested_local_provider');
     const { tempo, meter: detectedMeter } = reading.musical;
     const bpm = options.bpm_override ?? (tempo.status === 'estimated' ? tempo.bpm : options.bpm_hint ?? 120);
-    const meter = detectedMeter.status === 'estimated'
+    let meter = detectedMeter.status === 'estimated'
       ? { numerator: detectedMeter.numerator, denominator: detectedMeter.denominator }
       : { numerator: 4, denominator: 4 };
     const { snapshot, decoder, beatGrid } = options;
     const { start, end } = reading.analyzed_range_seconds;
-    const stereoRequested = id === 'demucs_basic_pitch' && snapshot && decoder;
     if (provider.isolationLevel === 'venv_offline_env' && end - start > AMT_MAX_STEREO_SECONDS + 1e-8) {
       throw new IntegrationError('precondition', 'amt_audio_resource_limit_exceeded', false, 'select_a_range_of_300_seconds_or_less');
     }
     const input: TranscriptionInput = { mono: audio.mono, sampleRate: AUDIO_SAMPLE_RATE, reading, bpm, meter, signal, beatGrid, measureStems: options.measureStems,
       source_mode: options.source_mode ?? (id === 'basic_pitch_onnx' ? 'solo_piano' : sourceMode) };
+    const measureMix = options.measureStems && input.source_mode !== 'full_mix';
+    const stereoRequested = (id === 'demucs_basic_pitch' || measureMix) && snapshot && decoder;
     const run = (owner: AbortSignal) => runProvider(async (scoped) => {
       const previous = provider.maxConcurrency ? this.providerTails.get(id) ?? Promise.resolve() : undefined;
       let release: (() => void) | undefined;
@@ -595,7 +596,12 @@ export class TranscriptionRegistry {
         const stereo = stereoRequested
           ? await decodeAmtStereo(snapshot, decoder, { startSeconds: start, endSeconds: end, signal: scoped })
           : undefined;
-        return await provider.transcribe({ ...input, signal: scoped, stereo });
+        const tracks = await provider.transcribe({ ...input, signal: scoped, stereo: id === 'demucs_basic_pitch' ? stereo : undefined });
+        if (Array.isArray(tracks) && measureMix && !Object.keys(tracks.stem_signals ?? {}).length) {
+          checkAbort(scoped);
+          tracks.stem_signals = { mix: measureMixSignal({ ...input, stereo }, end - start) };
+        }
+        return tracks;
       } finally {
         release?.();
       }
@@ -646,6 +652,10 @@ export class TranscriptionRegistry {
     if (stemRms !== undefined && (typeof stemRms !== 'object' || stemRms === null || Array.isArray(stemRms) ||
         Object.values(stemRms).some((value) => !Number.isFinite(value) || value < -120 || value > 12))) throw invalidTracks();
     checkAbort(signal);
+    if (detectedMeter.status === 'unknown' ||
+        (detectedMeter.source === 'inferred' && meter.numerator === 4 && meter.denominator === 4)) {
+      meter = trackedDupleMeter(rawSeconds) ?? meter;
+    }
     const sourceBeatGrid = gridFromTrackedBeats(rawSeconds, start, bpm, meter) ?? beatGrid;
     const mappedInput = { ...input, beatGrid: sourceBeatGrid };
     if (provider.id !== 'deterministic_draft') {

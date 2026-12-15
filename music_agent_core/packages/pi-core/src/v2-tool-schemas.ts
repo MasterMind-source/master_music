@@ -128,9 +128,9 @@ const arrangementPreferenceFields = {
 
 const audioMeterSchema = {
   type: "object", required: ["numerator", "denominator"], additionalProperties: false,
-  properties: { numerator: { type: "integer", enum: [3, 4, 6] }, denominator: { type: "integer", enum: [4, 8] } },
+  properties: { numerator: { type: "integer", enum: [2, 3, 4, 6] }, denominator: { type: "integer", enum: [4, 8] } },
   oneOf: [
-    { properties: { numerator: { enum: [3, 4] }, denominator: { const: 4 } } },
+    { properties: { numerator: { enum: [2, 3, 4] }, denominator: { const: 4 } } },
     { properties: { numerator: { const: 6 }, denominator: { const: 8 } } },
   ],
 };
@@ -190,7 +190,7 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
       region_id: { type: "string" },
       event_kind: { type: "string", enum: ["notes", "cc", "pitch_bend"] },
       offset: { type: "integer", minimum: 0 },
-      limit: { type: "integer", minimum: 1, maximum: 16 },
+      limit: { type: "integer", minimum: 1, maximum: 128 },
       expected_revision: { type: "integer", minimum: 0 },
       start_bar: { type: "number", minimum: 0 },
       end_bar: { type: "number", exclusiveMinimum: 0 },

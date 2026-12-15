@@ -4933,7 +4933,7 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
     region_id: id.max(128).optional(),
     event_kind: z.enum(['notes', 'cc', 'pitch_bend']).optional(),
     offset: z.number().int().nonnegative().max(0xffffffff).optional(),
-    limit: z.number().int().min(1).max(16).optional(),
+    limit: z.number().int().min(1).max(128).optional(),
     start_bar: z.number().min(0).optional(),
     end_bar: z.number().positive().optional(),
     start_beat: z.number().min(0).optional(),

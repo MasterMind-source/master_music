@@ -1,5 +1,5 @@
 export type ReferenceFactRole = "melody" | "lead" | "harmony" | "bass" | "drums" | "strings";
-export type ReferenceStemName = "vocals" | "drums" | "bass" | "guitar" | "piano" | "other";
+export type ReferenceStemName = "vocals" | "drums" | "bass" | "guitar" | "piano" | "other" | "mix";
 
 export type ReferenceNoteStatistics = {
   note_count: number;

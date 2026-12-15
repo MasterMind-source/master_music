@@ -26,7 +26,7 @@ export const referenceFactProfileSchema = z.object({
   timing_basis: z.enum(['nearest_grid_pulse', 'unavailable']),
   tracks: z.array(statistics.extend({ track_index: z.number().int().nonnegative(), role: roleSchema }).strict()).max(16),
   roles: z.record(roleSchema, statistics),
-  stems: z.record(stemNameSchema, stemSignalSchema),
+  stems: z.record(stemNameSchema.or(z.literal('mix')), stemSignalSchema),
 }).strict();
 
 export type StemSignals = ReferenceFactProfile['stems'];
