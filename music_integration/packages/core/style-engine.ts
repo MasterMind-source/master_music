@@ -109,11 +109,14 @@ const styleProfileSchema = z.object({
     min: boundedInteger(1, 127), max: boundedInteger(1, 127),
   }).refine(({ min, mean, max }) => min <= mean && mean <= max),
   cc_profile: z.object({ uses_sustain: z.boolean(), uses_expression: z.boolean(), cc_per_bar: number.nonnegative() }),
-  harmony_progressions: z.record(text, z.array(text).min(1)).refine((slots) => Object.keys(slots).length > 0),
+  harmony_progressions: z.record(text, z.array(text).min(1)),
   evidence_layer: z.enum(['fact', 'curated', 'heuristic']),
 }).superRefine((profile, ctx) => {
   if (profile.default_bpm < profile.bpm_range[0] || profile.default_bpm > profile.bpm_range[1]) {
     ctx.addIssue({ code: 'custom', path: ['default_bpm'] });
+  }
+  if (profile.source !== 'learned_audio' && Object.keys(profile.harmony_progressions).length === 0) {
+    ctx.addIssue({ code: 'custom', path: ['harmony_progressions'] });
   }
   for (const [slot, progression] of Object.entries(profile.harmony_progressions)) {
     for (const [index, symbol] of progression.entries()) {
@@ -1048,7 +1051,8 @@ export function generateStyleBlueprint(
   const sections: StyleSectionBlueprint[] = allocated.map((sec) => {
     const filteredRoles = sec.active_roles.filter((r) => availableRoles.includes(r));
     const activeRoles = filteredRoles.length > 0 || profile.style_id === 'jazz_swing' ? filteredRoles : [...availableRoles];
-    const rawProg = resolveHarmonySlot(profile.harmony_progressions, sec.harmony_slot, sec.role);
+    const rawProg = Object.keys(profile.harmony_progressions).length
+      ? resolveHarmonySlot(profile.harmony_progressions, sec.harmony_slot, sec.role) : [];
     const harmony_progression = rawProg.map((deg) => (deg.includes(':') ? deg : `${key}:${deg}`));
     const velLo = sec.velocity_range?.[0] ?? Math.max(30, Math.round(velBase - 24 + sec.energy_target * 18));
     const velHi = sec.velocity_range?.[1] ?? Math.min(122, Math.round(velBase - 4 + sec.energy_target * 30));

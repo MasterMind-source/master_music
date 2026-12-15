@@ -386,3 +386,75 @@ test('calibration changes during MIR or transcription cannot publish a stale pre
     assert.equal(failed.preview_id, undefined); assert.equal(failed.saved, false); assert.deepEqual(await service.referenceBundles.list(), []);
   }
 });
+
+test('chordless solo saves without inferring a template progression and legacy library IDs survive', async (t) => {
+  const root = await workspace(t);
+  const library = new ReferenceBundleLibrary(root);
+  const legacy = bundle();
+  await fs.mkdir(path.join(root, 'references'));
+  await fs.writeFile(path.join(root, 'references/library.json'),
+    JSON.stringify({ schema_version: 1, bundles: [legacy], calibrations: {} }));
+  const { reading, bars, tracks, report } = fixture();
+  const solo = extractReferenceBundle(reading, {
+    tracks: [tracks[0]], report: { ...report, source_mode: 'solo_monophonic', tracks: [report.tracks[0]] },
+  }, { originalBars: bars });
+  assert.ok(solo.skeleton.bars.every(({ chord }) => chord === 'N'));
+  assert.ok(solo.skeleton.sections.every(({ representative_chords }) => !representative_chords.length));
+  assert.deepEqual(solo.style.harmony_progressions, {});
+  await library.savePreview(library.preview(solo).preview_id, { allow_low_confidence_save: true });
+  assert.deepEqual(await library.get(legacy.manifest.bundle_id), legacy);
+  assert.deepEqual(await library.get(solo.manifest.bundle_id), solo);
+});
+
+test('audio_transcribe imports raw events in one Lite write and only adopts a tempo map when empty', async (t) => {
+  const root = await workspace(t);
+  const audioDir = path.join(root, 'audio');
+  await fs.mkdir(audioDir);
+  await fs.writeFile(path.join(audioDir, 'ref.wav'), wav());
+  const previous = process.env.HME_ALLOWED_AUDIO_DIRS;
+  process.env.HME_ALLOWED_AUDIO_DIRS = audioDir;
+  t.after(() => { if (previous === undefined) delete process.env.HME_ALLOWED_AUDIO_DIRS; else process.env.HME_ALLOWED_AUDIO_DIRS = previous; });
+  const binary = process.env.HME_BINARY ?? path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine');
+  const service = new MusicService({ workspace: root, engineKind: 'lite', backend: 'dummy', binary });
+  t.after(() => service.close());
+  await service.start();
+  const transcriptions = (service as unknown as { transcriptions: import('../packages/core/audio-transcriber.js').TranscriptionRegistry }).transcriptions;
+  const { report } = fixture();
+  const times = [0.25, 1, 1.7, 2.5, 3.3];
+  const rawTracks = [{ name: 'Piano', role: 'harmony' as const, channel: 5, confidence: 0.9,
+    notes: [{ start_sec: 0.25, duration_sec: 0.75, pitch: 60, velocity: 90 }],
+    cc: [{ time_sec: 0.25, controller: 64, value: 127 }, { time_sec: 1, controller: 64, value: 0 }],
+    pitch_bend: [{ time_sec: 1, value: 0 }] }];
+  t.mock.method(transcriptions, 'transcribe', async () => ({
+    midi: Buffer.alloc(0), tracks: [], report: { ...report, meter: { numerator: 6, denominator: 8 },
+      raw_seconds: { mapping_version: 1, tracks: rawTracks, beat_source: 'beat_this', beats_sec: [],
+        downbeats_sec: [] } },
+    sourceBeatGrid: { originSeconds: 0, anacrusisBeats: 2, secondsPerBeatBefore: 0.5, secondsPerBeatAfter: 0.5,
+      confidence: 0.9, beats: times.map((seconds, i) => ({ seconds, quarter: (i - 1) * 1.5, observed: true, confidence: 1 })) },
+  }));
+  await service.invoke('music_project', { action: 'create', name: 'Phase 1B Import' });
+  const source = { mode: 'audio_transcribe', reference_path: 'ref://audio_0/ref.wav' };
+  const before = await service.adapter.call('session_summary', {});
+  const revision = service.adapter.getRevision();
+  const first = await service.invoke('music_analyze', { ...source, project_import: {
+    expected_revision: revision, import_id: 'first', insert_beat: 2.5, use_tempo_map: true,
+  } });
+  assert.equal(first.project_import.revision, revision + 1);
+  assert.equal(first.project_import.tempo_map_applied, true);
+  const loaded = (await service.adapter.call('project_dump', {})).project;
+  assert.notEqual(loaded.timeline.denominator, before.timeline.denominator);
+  assert.deepEqual(loaded.timeline.tempo_map[0], { beat: 0, bpm: 120, curve: 'step' });
+  assert.equal(loaded.tracks[0].notes[0].channel, 5);
+  assert.equal(loaded.tracks[0].notes[0].start, loaded.tracks[0].cc[0].beat);
+  assert.equal(loaded.tracks[0].cc[1].value, 0);
+  const second = await service.invoke('music_analyze', { ...source, project_import: {
+    expected_revision: revision + 1, import_id: 'second', insert_beat: 4, use_tempo_map: true,
+  } });
+  assert.equal(second.project_import.tempo_map_applied, false);
+  const again = (await service.adapter.call('project_dump', {})).project;
+  assert.deepEqual(again.timeline, loaded.timeline);
+  assert.equal(again.tracks.length, 2);
+  await assert.rejects(service.invoke('music_analyze', { ...source, project_import: {
+    expected_revision: revision + 2, import_id: 'second',
+  } }), /transcription_import_id_already_used/);
+});

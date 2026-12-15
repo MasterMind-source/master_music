@@ -25,6 +25,20 @@
       "source": "https://github.com/CPJKU/beat_this",
       "optional": true,
       "sha256": null
+    },
+    "adtof_pytorch/drums.pt": {
+      "format": "torchscript_amt_v1",
+      "max_bytes": 268435456,
+      "source": "https://github.com/MZehren/ADTOF",
+      "optional": true,
+      "sha256": null
+    },
+    "bytedance_piano/key_release.pt": {
+      "format": "torchscript_amt_v1",
+      "max_bytes": 268435456,
+      "source": "https://github.com/bytedance/piano_transcription",
+      "optional": true,
+      "sha256": null
     }
   }
 }

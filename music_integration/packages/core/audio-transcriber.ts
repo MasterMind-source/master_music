@@ -2,11 +2,11 @@ import { createHash } from 'node:crypto';
 import { statSync as requireStatSync } from 'node:fs';
 import { setImmediate as yieldLoop } from 'node:timers/promises';
 import { AMT_MAX_STEREO_SECONDS, AUDIO_SAMPLE_RATE, decodeAmtStereo, type IngestedAudio, type AudioDecodeProcessRegistry } from './audio-ingest.js';
-import { AUDIO_FFT_SIZE, AUDIO_HOP_SIZE, AudioSpectrum, findAudioChord, hasReliableBeatGrid, normalizedBeatMapper, normalizedSecondsMapper, type AudioReadingReport, type BeatGrid } from './audio-reader.js';
+import { AUDIO_FFT_SIZE, AUDIO_HOP_SIZE, AudioSpectrum, analyzeHarmonicStems, findAudioChord, gridFromTrackedBeats, hasReliableBeatGrid, normalizedBeatMapper, normalizedSecondsMapper, type AudioReadingReport, type BeatGrid } from './audio-reader.js';
 import type { AuthorizedAudioSnapshot } from './sandbox.js';
 import { IntegrationError, type ControlChange, type PitchBendEvent } from './contracts.js';
 import { encodeMidiBuffer } from './midi-io.js';
-import { timeMappingVersion, type RawSeconds, type SourceMode } from './amt-protocol.js';
+import { timeMappingVersion, type RawSeconds, type SourceMode, transcriptionSourceSchema } from './amt-protocol.js';
 import { createAmtProviders } from './amt-providers.js';
 import { SubprocessGroupRegistry } from './subprocess-groups.js';
 
@@ -28,6 +28,7 @@ interface TranscribedNote {
 export interface TranscribedTrackData {
   name: string;
   stem_name?: string;
+  transcription_source?: import('zod').z.infer<typeof transcriptionSourceSchema>;
   role: TranscriptionRole;
   channel: number;
   program?: number;
@@ -101,6 +102,7 @@ export interface AudioTranscriptionReport {
   loaded_weights?: Record<string, string>;
   source_mode?: SourceMode;
   raw_seconds?: RawSeconds;
+  harmonic_evidence?: NonNullable<ReturnType<typeof analyzeHarmonicStems>>;
   stem_rms_db?: Record<string, number>;
   available_providers: string[];
   upgraded_from_draft: boolean;
@@ -270,7 +272,7 @@ export function postProcessTranscriptionTracks(
       const endBeat = mapBeat(time ? time.start_sec + time.duration_sec : end * 60 / bpm);
       let start = startBeat;
       // Move only near an established subdivision. Preserve the tail and short ornament timing.
-      if (track.role !== 'drums' && !seconds?.pitch_bend?.length && input.source_mode !== 'solo_monophonic' && groove?.status === 'estimated' && groove.confidence >= 0.5 && endBeat - startBeat >= 0.10) {
+      if (track.role !== 'drums' && !seconds?.pitch_bend?.length && !seconds?.cc?.length && input.source_mode !== 'solo_monophonic' && groove?.status === 'estimated' && groove.confidence >= 0.5 && endBeat - startBeat >= 0.10) {
         const relative = startBeat - phase;
         const beat = Math.floor(relative);
         const targets = [beat, beat + 0.25, beat + 0.5 + swing, beat + 0.75 + swing / 2, beat + 1];
@@ -346,6 +348,9 @@ export class DeterministicDraftTranscriber implements AudioTranscriptionProvider
     const duration = durationBeats(input);
     const melody = await traceMelody(input, duration);
     const { bars = [], groove } = reading.musical;
+    if (input.source_mode === 'solo_monophonic' || input.source_mode === 'solo_piano') {
+      return normalizeTracks(melody.notes.length ? [melody] : [], duration);
+    }
     const harmony: TranscribedTrackData = { name: 'Harmony', role: 'harmony', channel: 0, program: 0, confidence: 0, notes: [] };
     const bass: TranscribedTrackData = { name: 'Bass', role: 'bass', channel: 1, program: 33, confidence: 0, notes: [] };
     const drums: TranscribedTrackData = { name: 'Drums', role: 'drums', channel: 9, confidence: 0, notes: [] };
@@ -533,7 +538,7 @@ export class TranscriptionRegistry {
   async transcribe(
     audio: IngestedAudio, reading: AudioReadingReport,
     options: { provider?: string; source_mode?: SourceMode; bpm_hint?: number; bpm_override?: number; signal: AbortSignal; beatGrid?: BeatGrid; snapshot?: AuthorizedAudioSnapshot; decoder?: AudioDecodeProcessRegistry; includeWeightVersions?: boolean },
-  ): Promise<{ report: AudioTranscriptionReport; midi: Buffer; tracks: TranscribedTrackData[] }> {
+  ): Promise<{ report: AudioTranscriptionReport; midi: Buffer; tracks: TranscribedTrackData[]; sourceBeatGrid?: BeatGrid }> {
     const { signal } = options;
     checkAbort(signal);
     const requested = options.provider ?? 'auto';
@@ -635,25 +640,33 @@ export class TranscriptionRegistry {
     if (stemRms !== undefined && (typeof stemRms !== 'object' || stemRms === null || Array.isArray(stemRms) ||
         Object.values(stemRms).some((value) => !Number.isFinite(value) || value < -120 || value > 12))) throw invalidTracks();
     checkAbort(signal);
+    const sourceBeatGrid = gridFromTrackedBeats(rawSeconds, start, bpm, meter) ?? beatGrid;
+    const mappedInput = { ...input, beatGrid: sourceBeatGrid };
     if (provider.id !== 'deterministic_draft') {
-      tracks = postProcessTranscriptionTracks(tracks, input, rawSeconds);
+      tracks = postProcessTranscriptionTracks(tracks, mappedInput, rawSeconds);
     }
-    validateTracks(tracks, durationBeats(input));
+    validateTracks(tracks, durationBeats(mappedInput));
     const nonEmptyTracks = tracks.filter((track) => track.notes.length > 0);
     const midi = encodeMidiBuffer({ bpm, ...meter, ticks_per_quarter: TPQ, tracks: nonEmptyTracks.map((track) => ({
       ...track,
       notes: track.notes.map(({ pitch, start, length, velocity }) => ({ pitch, start, length, velocity })),
     })) });
     if (midi.length > MAX_TRANSCRIPTION_MIDI_BYTES) throw new IntegrationError('execution_failed', 'transcription_midi_size_limit_exceeded');
+    const harmonicTracks = input.source_mode === 'solo_piano' && provider.id !== 'deterministic_draft'
+      ? rawSeconds.tracks.map((track) => ({ ...track, stem_name: 'piano' })) : rawSeconds.tracks;
+    const harmonicEvidence = analyzeHarmonicStems(harmonicTracks,
+      rawSeconds.beats_sec.length >= 2 ? rawSeconds.beats_sec.map(({ time_sec }) => time_sec)
+        : hasReliableBeatGrid(beatGrid) ? beatGrid.beats.map(({ seconds }) => seconds - start) : [], end - start);
     const warnings = [...reading.musical.low_confidence_warnings];
     if (!nonEmptyTracks.length) warnings.push('no_transcribable_notes');
     return {
-      midi, tracks: nonEmptyTracks,
+      midi, tracks: nonEmptyTracks, sourceBeatGrid,
       report: {
         report_kind: 'audio_transcription', schema_version: 1, transcription_tier: provider.tier ?? 'draft_chord_and_melody',
         provider: id, provider_version: provider.version, available_providers: providers,
         ...(stemRms && Object.keys(stemRms).length ? { stem_rms_db: stemRms } : {}),
         source_mode: input.source_mode, raw_seconds: rawSeconds,
+        ...(harmonicEvidence ? { harmonic_evidence: harmonicEvidence } : {}),
         ...(loadedWeights ? { loaded_weights: loadedWeights } : {}),
         ...(options.includeWeightVersions ? { weight_versions: loadedWeights ?? await provider.weightVersions?.(signal) ?? {} } : {}),
         upgraded_from_draft: provider.tier !== undefined && provider.tier !== 'draft_chord_and_melody', ...(fallbackReason ? { fallback_reason: fallbackReason } : {}),
@@ -662,9 +675,9 @@ export class TranscriptionRegistry {
         analyzed_range_seconds: reading.analyzed_range_seconds, truncated: reading.truncated,
         bpm, meter, time_unit: 'quarter_note_beats', time_origin: 'analyzed_range_start',
         midi_sha256: createHash('sha256').update(midi).digest('hex'), midi_bytes: midi.length,
-        tracks: nonEmptyTracks.map(({ name, stem_name, role, channel, program, notes, confidence }) => {
+        tracks: nonEmptyTracks.map(({ name, stem_name, transcription_source, role, channel, program, notes, confidence }) => {
           const pitches = notes.map((note) => note.pitch);
-          return { name, ...(stem_name ? { stem_name } : {}), role, channel,
+          return { name, ...(stem_name ? { stem_name } : {}), ...(transcription_source ? { transcription_source } : {}), role, channel,
             ...(program !== undefined ? { program } : {}), confidence: Number(confidence.toFixed(4)), note_count: notes.length,
             pitch_range: [Math.min(...pitches), Math.max(...pitches)] };
         }),

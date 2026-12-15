@@ -3,6 +3,7 @@
 import argparse
 import contextlib
 import io
+import importlib.util
 import json
 import math
 import os
@@ -432,6 +433,155 @@ def beat_result(beats, downbeats, source, duration):
     return {"beats_sec": times(beats), "downbeats_sec": times(downbeats), "beat_source": source}
 
 
+ADTOF_WEIGHT = Path("adtof_pytorch/drums.pt")
+PIANO_WEIGHT = Path("bytedance_piano/key_release.pt")
+DRUM_GM = {
+    "kick": 36, "snare": 38, "hi_hat_closed": 42, "hi_hat_open": 46,
+    "tom_low": 45, "tom_mid": 47, "tom_high": 50, "crash": 49, "ride": 51,
+}
+MAX_CC = 8192
+
+
+def drum_class_notes(events, duration):
+    notes = []
+    for onset, label, confidence in events:
+        if label not in DRUM_GM or not math.isfinite(onset) or not 0 <= onset < duration:
+            raise ValueError("invalid_adtof_class_event")
+        if not math.isfinite(confidence) or not 0 <= confidence <= 1:
+            raise ValueError("invalid_adtof_confidence")
+        notes.append({"start_sec": onset, "duration_sec": min(0.08, duration - onset),
+                      "pitch": DRUM_GM[label], "velocity": max(1, round(127 * confidence)),
+                      "confidence": confidence})
+    return sorted(notes, key=lambda note: (note["start_sec"], note["pitch"]))
+
+
+def piano_events(result, duration):
+    # Offsets must be physical key releases from the export. A checkpoint whose
+    # note labels already include pedal extensions cannot supply this contract.
+    if result["offset_semantics"] != "key_release":
+        raise ValueError("invalid_piano_offset_semantics")
+    notes = []
+    for onset, release, pitch, velocity in result["notes"]:
+        if not (math.isfinite(onset) and math.isfinite(release) and 0 <= onset < min(release, duration)
+                and type(pitch) is int and 21 <= pitch <= 108 and type(velocity) is int and 1 <= velocity <= 127):
+            raise ValueError("invalid_piano_event")
+        notes.append({"start_sec": onset, "duration_sec": min(release, duration) - onset,
+                      "pitch": pitch, "velocity": velocity})
+    intervals = []
+    for start, end in result["pedals"]:
+        if not math.isfinite(start) or not math.isfinite(end) or end <= start:
+            raise ValueError("invalid_piano_pedal")
+        start, end = max(0, start), min(duration, end)
+        if start < end:
+            intervals.append((start, end))
+    merged = []
+    for start, end in sorted(intervals):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(end, merged[-1][1]))
+        else:
+            merged.append((start, end))
+    # Keep complete down/up pairs and always reserve the clip-end release.
+    cc = [{"time_sec": time, "controller": 64, "value": value}
+          for start, end in merged[:(MAX_CC - 1) // 2] for time, value in ((start, 127), (end, 0))]
+    if not cc or cc[-1]["time_sec"] != duration:
+        cc.append({"time_sec": duration, "controller": 64, "value": 0})
+    # A retrigger on the same key terminates the previous key press. Leave the
+    # acoustic tail to CC64 so the MIDI never overlaps two key presses.
+    notes.sort(key=lambda note: (note["start_sec"], note["pitch"], note["velocity"]))
+    next_onsets = {}
+    distinct = []
+    for note in reversed(notes):
+        start, pitch = note["start_sec"], note["pitch"]
+        release = min(start + note["duration_sec"], next_onsets.get(pitch, duration))
+        if release > start:
+            distinct.append({**note, "duration_sec": release - start})
+        next_onsets[pitch] = start
+    return list(reversed(distinct)), cc
+
+
+def specialist(path, weight, packages, model_dir, identities, sf, decode):
+    name = weight.as_posix()
+    if not MANIFEST[name]["sha256"] or MANIFEST[name]["format"] != "torchscript_amt_v1" or name not in identities:
+        return None
+    try:
+        if not any(importlib.util.find_spec(package) for package in packages):
+            return None
+        data, digest = read_verified(model_dir, weight, identities[name])
+        import torch
+        device = "cuda" if torch.cuda.is_available() and os.getenv("HME_AMT_DEVICE") != "cpu" else "cpu"
+        model = torch.jit.load(io.BytesIO(data), map_location="cpu").eval()
+        del data
+        # The pinned export owns preprocessing and chunked inference. It takes
+        # mono float32 PCM and sample rate and returns typed TorchScript values.
+        samples, rate = sf.read(path, dtype="float32", always_2d=True)
+        audio = torch.from_numpy(samples.mean(axis=1))
+        del samples
+        for execution_device in (("cuda", "cpu") if device == "cuda" else ("cpu",)):
+            with contextlib.nullcontext() if execution_device == "cpu" else gpu_lock():
+                try:
+                    with torch.inference_mode():
+                        result = model.to(execution_device)(audio.to(execution_device), rate)
+                    return decode(result), digest, execution_device
+                except RuntimeError:
+                    if execution_device == "cpu":
+                        raise
+                finally:
+                    if execution_device == "cuda":
+                        model.to("cpu")
+                        torch.cuda.empty_cache()
+    except Exception:
+        # Optional weights or runtime incompatibilities leave the baseline intact.
+        return None
+
+
+def drums_for(path, model_dir, identities, loaded, sf, duration):
+    def decode(result):
+        labels, tensor = result
+        rows = tensor.tolist()
+        if (not labels or len(set(labels)) != len(labels) or any(label not in DRUM_GM for label in labels)
+                or len(rows) > 20000):
+            raise ValueError("invalid_adtof_class_map")
+        events = []
+        for onset, index, confidence in rows:
+            if not math.isfinite(index) or index != int(index) or not 0 <= index < len(labels):
+                raise ValueError("invalid_adtof_class_event")
+            events.append((onset, labels[int(index)], confidence))
+        return drum_class_notes(events, duration)
+
+    inferred = specialist(path, ADTOF_WEIGHT, ("adtof_pytorch", "adtof"), model_dir, identities, sf, decode)
+    if inferred is None:
+        return chunked_drums(path, sf), "dsp_drum_onsets", "cpu"
+    notes, digest, device = inferred
+    loaded[ADTOF_WEIGHT.as_posix()] = digest
+    return notes, "adtof_pytorch", device
+
+
+def piano_for(path, role, channel, name, model_dir, identities, loaded, sf, duration, fallback):
+    def decode(result):
+        semantics, note_tensor, pedal_tensor = result
+        rows = note_tensor.tolist()
+        if len(rows) > 20000:
+            raise ValueError("invalid_piano_event_count")
+        notes = []
+        for onset, offset, pitch, velocity in rows:
+            if not all(math.isfinite(value) and int(value) == value for value in (pitch, velocity)):
+                raise ValueError("invalid_piano_event")
+            notes.append((onset, offset, int(pitch), int(velocity)))
+        return piano_events({"offset_semantics": semantics, "notes": notes, "pedals": pedal_tensor.tolist()}, duration)
+
+    inferred = specialist(path, PIANO_WEIGHT, ("piano_transcription_inference",),
+                          model_dir, identities, sf, decode)
+    if inferred is None:
+        track = fallback(path, role, channel, name, 0)
+        track["transcription_source"] = "basic_pitch"
+        track["cc"] = [{"time_sec": duration, "controller": 64, "value": 0}]
+        return track, "cpu"
+    (notes, cc), digest, device = inferred
+    loaded[PIANO_WEIGHT.as_posix()] = digest
+    return {"name": "Piano", "role": role, "channel": channel, "program": 0, "confidence": 0.7 if notes else 0,
+            "notes": notes, "cc": cc, "transcription_source": "bytedance_piano"}, device
+
+
 def probe(provider):
     try:
         model_dir, demucs_weight, identities = model_weights(provider)
@@ -526,7 +676,7 @@ def transcribe(args, cleanup):
                 notes.append((note, contour))
             notes.sort(key=lambda pair: (pair[0]["start_sec"], pair[0]["pitch"]))
             bends = monophonic_bends(notes) if args.source_mode == "solo_monophonic" or role == "melody" else []
-            return {"name": name, "role": role, "channel": channel, "program": program,
+            return {"name": name, "role": role, "channel": channel, **({"program": program} if program is not None else {}),
                     "confidence": 0.7 if notes else 0.0, "notes": [note for note, _ in notes],
                     **({"pitch_bend": bends} if bends else {})}
 
@@ -534,7 +684,12 @@ def transcribe(args, cleanup):
         stem_rms_db = {}
         device = "cpu"
         if args.mode == "basic_pitch_onnx":
-            tracks.append(notes_for(args.input, "lead", 0, "Lead", 0))
+            if args.source_mode == "solo_piano":
+                track, device = piano_for(args.input, "lead", 0, "Lead",
+                                          model_dir, identities, loaded, sf, duration, notes_for)
+                tracks.append(track)
+            else:
+                tracks.append(notes_for(args.input, "lead", 0, "Lead", 0))
         else:
             import torch
             import torchaudio
@@ -582,10 +737,18 @@ def transcribe(args, cleanup):
                         sample_count += block.size
                 stem_rms_db[source] = round(10 * math.log10(max(1e-12, square_sum / max(1, sample_count))), 4)
                 if source == "drums":
-                    drum_notes = chunked_drums(stem_path, sf)
+                    drum_notes, source_label, specialist_device = drums_for(stem_path, model_dir, identities, loaded, sf, duration)
                     confidence = sum(note["confidence"] for note in drum_notes) / max(1, len(drum_notes))
                     track = {"name": name, "role": role, "channel": channel,
                              "confidence": confidence, "notes": drum_notes}
+                    track["transcription_source"] = source_label
+                    if specialist_device == "cuda":
+                        device = "cuda"
+                elif source == "piano":
+                    track, specialist_device = piano_for(stem_path, role, channel, name,
+                                                        model_dir, identities, loaded, sf, duration, notes_for)
+                    if specialist_device == "cuda":
+                        device = "cuda"
                 else:
                     track = notes_for(stem_path, role, channel, name, program)
                 track["stem_name"] = source
@@ -597,6 +760,8 @@ def transcribe(args, cleanup):
         if args.protocol == 1:
             for track in tracks:
                 track.pop("pitch_bend", None)
+                track.pop("cc", None)
+                track.pop("transcription_source", None)
                 track["notes"] = normalize_notes([
                     {**{k: v for k, v in note.items() if k not in ("start_sec", "duration_sec")},
                      "start": round(note["start_sec"] * bpm / 60, 6),

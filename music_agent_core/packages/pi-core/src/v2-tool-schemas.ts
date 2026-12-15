@@ -103,7 +103,7 @@ export const v2ToolDescriptions: Record<V2MusicToolName, string> = {
   music_audition_render:
     "Control realtime transport audition and export WAV/stems/MIDI. Actions: audition (transport_action: play/pause/stop/seek/loop/status), export_wav (artifact + optional range), export_stem (track_id + artifact), export_all_stems (directory), export_midi (artifact).",
   music_analyze:
-    "audio: artifact. audio_transcribe: optional output_artifact MIDI draft. audio_read: artifact or authorized ref:// reference_path without session_id, outside batch. midi: range, phrase_roles. form_audit: sections(name,start_bar,end_bar), optional WAV artifact, export_meta, thresholds. stem_audit: stopped transport, optional range, section_id, track_ids, balance_policy.",
+    "audio: artifact. audio_transcribe: optional output_artifact MIDI draft or revision-bound project_import into Lite. audio_read: artifact or authorized ref:// reference_path without session_id, outside batch. midi: range, phrase_roles. form_audit: sections(name,start_bar,end_bar), optional WAV artifact, export_meta, thresholds. stem_audit: stopped transport, optional range, section_id, track_ids, balance_policy.",
   music_batch:
     "Execute multiple music_* tool calls in one round-trip. Pass steps as an array of flat objects {op: \"music_<tool>\", ...toolArgs}.",
 };
@@ -570,6 +570,13 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
       provider: { type: "string", enum: ["auto", "deterministic_draft", "basic_pitch_onnx", "demucs_basic_pitch"] },
       source_mode: { type: "string", enum: ["full_mix", "solo_piano", "solo_monophonic"] },
       list_providers_only: { type: "boolean" },
+      project_import: { type: "object", required: ["expected_revision", "import_id"], additionalProperties: false,
+        properties: {
+          expected_revision: { type: "integer", minimum: 0 },
+          import_id: { type: "string", pattern: "^[a-zA-Z0-9_-]{1,64}$" },
+          insert_beat: { type: "number", minimum: 0, default: 0 },
+          use_tempo_map: { type: "boolean", description: "Apply the compressed source tempo map only in an empty Lite project." },
+        } },
       output_artifact: { type: "string", pattern: "^[a-zA-Z0-9._-]{1,64}\\.mid$" },
       overwrite: { type: "boolean" },
       detail_level: { type: "string", enum: ["compact", "standard"] },
@@ -601,8 +608,11 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
       if: { required: ["list_providers_only"], properties: { list_providers_only: { const: true } } },
       then: { required: ["mode"], properties: { mode: { const: "audio_transcribe" } }, not: { anyOf: [
         { required: ["artifact"] }, { required: ["reference_path"] }, { required: ["session_id"] },
-        { required: ["output_artifact"] }, { required: ["expected_revision"] },
+        { required: ["output_artifact"] }, { required: ["expected_revision"] }, { required: ["project_import"] },
       ] } },
+    }, {
+      if: { required: ["project_import"] },
+      then: { required: ["mode"], properties: { mode: { const: "audio_transcribe" } } },
     }],
     additionalProperties: true,
   },

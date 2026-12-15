@@ -320,7 +320,7 @@ const AUDIO_PROFILE_KEYS = [
   "swing_ratio", "drum_pattern", "bass_pattern", "role_profiles", "velocity_profile", "cc_profile", "harmony_progressions",
   "evidence_layer", "default_total_bars", "anchor_section_id", "sections", "boundary_confidences", "degradation_flags",
 ];
-const AUDIO_TRACK_KEYS = ["name", "role", "channel", "confidence", "note_count", "pitch_range"];
+const AUDIO_TRACK_KEYS = ["name", "transcription_source", "role", "channel", "confidence", "note_count", "pitch_range"];
 const pickAudioFields = (value: Record<string, unknown>, keys: readonly string[]) =>
   Object.fromEntries(keys.filter((key) => value[key] !== undefined).map((key) => [key, value[key]]));
 
@@ -351,12 +351,16 @@ function compactTranscriptionProviders(payload: Record<string, unknown>): Record
   return { report_kind: "audio_transcription_providers", status: "failed", error_code: "audio_report_size_exceeded" };
 }
 
-/** Independent audio results never carry project session/revision or raw MIDI events into context. */
+/** Keep audio context bounded and include the receipt for an explicit project import. */
 function compactAudioResult(payload: Record<string, unknown>, learning: boolean): Record<string, unknown> {
   const selected = pickAudioFields(payload, AUDIO_RESULT_KEYS);
   if (payload.provider_details !== undefined) selected.provider_details = selectProviders(payload.provider_details);
   if (learning && payload.profile && typeof payload.profile === "object") {
     selected.profile = pickAudioFields(payload.profile as Record<string, unknown>, AUDIO_PROFILE_KEYS);
+  }
+  if (payload.project_import && typeof payload.project_import === "object") {
+    selected.project_import = pickAudioFields(payload.project_import as Record<string, unknown>,
+      ["import_id", "track_ids", "revision", "tempo_map_applied", "midi_export"]);
   }
   if (!learning && Array.isArray(payload.tracks)) selected.tracks = payload.tracks.map((track) => pickAudioFields(track, AUDIO_TRACK_KEYS));
   const clean = redactAudioReading(selected) as Record<string, unknown>;

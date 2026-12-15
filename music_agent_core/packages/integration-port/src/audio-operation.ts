@@ -10,6 +10,7 @@ export function audioOperation(tool: string, input: Record<string, unknown>): st
 
 /** Library writes and audio jobs cannot mutate the active project's invariants. */
 export function projectIndependentOperation(tool: string, input: Record<string, unknown>): string | undefined {
+  if (tool === "music_analyze" && input.mode === "audio_transcribe" && input.project_import !== undefined) return undefined;
   return audioOperation(tool, input) ??
     (tool === "music_style" && (input.action === "learn_arranger" || REFERENCE_BUNDLE_ACTIONS.includes(input.action as never)) ? String(input.action) : undefined);
 }
