@@ -1,7 +1,7 @@
 import type { AudioFailure, AudioStatus, ListeningNote, ListeningRequest, AudioVerification } from "./native-audio";
 import type { ModelPick } from "./composer-options";
-import type { LegacySkill, SaveUserSkillInput, SkillDetail, SkillMode, SkillSummary } from "../../music_agent_core/packages/pi-core/src/skill-types.js" with { "resolution-mode": "import" };
-export type { LegacySkill, SaveUserSkillInput, SkillDetail, SkillMode, SkillSummary };
+import type { LegacySkill, SaveUserSkillInput, SkillAuthorization, SkillDetail, SkillMode, SkillSummary } from "../../music_agent_core/packages/pi-core/src/skill-types.js" with { "resolution-mode": "import" };
+export type { LegacySkill, SaveUserSkillInput, SkillAuthorization, SkillDetail, SkillMode, SkillSummary };
 import type { ProviderInput, ProviderState } from "./model-connection";
 import type { ChatFailure, EditorSelection, ChatProgress, ChatToolEvent, LockScopeInput, MusicInvariantsView, SyncState, VelocityEditResult } from "./sync-types";
 import type { CreationMode, TurnPreferences } from "./composer-options";
@@ -71,9 +71,35 @@ export type ReferenceReading = {
   truncated: boolean;
   saved?: boolean;
 };
+export type ReferenceSourceMode = "full_mix" | "solo_piano" | "solo_monophonic";
+export type ReferenceAsset = { previewId: string; bundleId?: never } | { bundleId: string; previewId?: never };
+export type ReferenceImportInput = ReferenceAsset & {
+  revision: number; importId: string; trackIndexes: number[]; insertBeat?: number; applyTempoMap?: boolean;
+};
+export type ReferenceImportReceipt = {
+  status: "succeeded" | "partial" | "failed" | "uncertain";
+  idempotent_replay?: boolean;
+  import_id: string; source_revision: number; revision: number; track_ids: string[]; tempo_map_applied: boolean;
+};
+export type ReferenceFactProfile = import("../../music_integration/packages/core/reference-fact-types.js", { with: { "resolution-mode": "import" } }).ReferenceFactProfile;
+export type ReferenceStem = {
+  name: string; url: string; integrated_lufs: number | null; relative_lufs: number | null;
+  start_seconds: number; end_seconds: number;
+};
+export type ReferenceSkillDraft = SaveUserSkillInput & { markdown: string; listeningNote?: string };
+export type AmtStatus = {
+  python: string | null; modelDir: string | null; device: "cpu" | "cuda" | "unknown";
+  availableProviders: string[];
+  providers: Array<{ id: string; available: boolean; device?: "cpu" | "cuda" | "unknown"; reason?: string }>;
+  loadedTrustedWeights: Record<string, string>;
+};
 export type ReferenceDraft = {
   preview_id: string;
   calibration_revision: number;
+  fact_profile?: ReferenceFactProfile;
+  source_mode?: ReferenceSourceMode;
+  provider?: string;
+  tracks?: Array<{ index: number; name: string; role: string; stem_name?: string; note_count: number }>;
   calibration_bpm?: number;
   calibration: ReferenceCalibrationInput;
   bpm: number;
@@ -159,8 +185,8 @@ export interface Desktop {
     get(id: string, skillId: string): Promise<SkillDetail>;
     saveUser(id: string, input: SaveUserSkillInput): Promise<SkillDetail>;
     deleteUser(id: string, skillId: string): Promise<void>;
-    setMode(id: string, skillId: string, mode: SkillMode): Promise<SkillSummary[]>;
-    setProjectPinned(id: string, skillId: string, pinned: boolean): Promise<SkillSummary[]>;
+    setMode(id: string, skillId: string, mode: SkillMode, expected?: SkillAuthorization): Promise<SkillSummary[]>;
+    setProjectPinned(id: string, skillId: string, pinned: boolean, expected?: SkillAuthorization): Promise<SkillSummary[]>;
     migrateLegacy(id: string, legacyItems: LegacySkill[]): Promise<{ migrated: number; skills: SkillSummary[] }>;
   };
   platform: string;
@@ -200,7 +226,16 @@ export interface Desktop {
   readReferenceRange(id: string, reference: string, range: ReferenceRange | null): Promise<ReferenceReading>;
   referenceAudio(id: string, reference: string): Promise<string>;
   releaseReferenceAudio(id: string, url: string): Promise<void>;
-  extractReference(id: string, reading: string, calibration: ReferenceCalibrationInput): Promise<ReferenceDraft>;
+  extractReference(id: string, reading: string, calibration: ReferenceCalibrationInput, source_mode?: ReferenceSourceMode): Promise<ReferenceDraft>;
+  cancelReferencePreview(id: string): Promise<void>;
+  getAmtStatus(id: string): Promise<AmtStatus>;
+  setupAmtRuntime(id: string): Promise<AmtStatus | null>;
+  cancelAmtSetup(id: string): Promise<void>;
+  getReferenceStems(id: string, asset: ReferenceAsset): Promise<ReferenceStem[]>;
+  importReferenceTracks(id: string, input: ReferenceImportInput): Promise<ReferenceImportReceipt>;
+  generateReferenceSkillDraft(id: string, asset: ReferenceAsset, listeningNote?: string): Promise<ReferenceSkillDraft>;
+  saveProjectSkill(id: string, input: SaveUserSkillInput): Promise<SkillDetail>;
+  deleteProjectSkill(id: string, skillId: string): Promise<void>;
   saveReference(id: string, preview: string, allowLowConfidence: boolean): Promise<string>;
   onTracksChanged: (listener: (id: string) => void) => () => void;
   onAudio: (f: (id: string, url: string | null) => void) => () => void;

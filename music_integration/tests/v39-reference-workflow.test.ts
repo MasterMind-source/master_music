@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { ReferenceBundleLibrary, extractReferenceBundle, validateReferenceBundle } from '../packages/core/reference-bundle.js';
+import { ReferenceBundleLibrary, exportReferenceFactSkillDraft, extractReferenceBundle, validateReferenceBundle } from '../packages/core/reference-bundle.js';
 import { suggestReferencePacks } from '../packages/core/reference-palette.js';
 import { extractArrangerPatternFromTranscription } from '../packages/core/arranger-learner.js';
 import { validateArrangerPatternSpec } from '../packages/core/arranger-pattern-spec.js';
@@ -13,6 +13,8 @@ import { ArrangerLibrary } from '../packages/core/arranger-library.js';
 import type { AudioReadingReport } from '../packages/core/audio-reader.js';
 import type { AudioTranscriptionReport, TranscribedTrackData } from '../packages/core/audio-transcriber.js';
 import { MusicService, parseToolInput, V2_TOOL_NAMES } from '../packages/mcp-server/tools.js';
+
+import { IntegrationError } from '../packages/core/contracts.js';
 
 const sha = 'a'.repeat(64);
 function fixture() {
@@ -457,4 +459,75 @@ test('audio_transcribe imports raw events in one Lite write and only adopts a te
   await assert.rejects(service.invoke('music_analyze', { ...source, project_import: {
     expected_revision: revision + 2, import_id: 'second',
   } }), /transcription_import_id_already_used/);
+});
+
+test('reference facts measure raw seconds on the supplied beat grid and remain compatible with legacy bundles', () => {
+  const { reading, bars, tracks, report } = fixture();
+  const raw = { mapping_version: 1 as const, beats_sec: [], downbeats_sec: [], beat_source: 'dsp' as const,
+    tracks: [{ name: 'Solo', role: 'lead' as const, channel: 0, confidence: 0.95,
+      notes: [{ start_sec: 0.19, duration_sec: 0.1, pitch: 72, velocity: 70 },
+        { start_sec: 0.71, duration_sec: 0.1, pitch: 76, velocity: 110 }] }] };
+  const grid = { originSeconds: 0, anacrusisBeats: 0.4, secondsPerBeatBefore: 0.5, secondsPerBeatAfter: 0.5,
+    confidence: 0.99, beats: [0.2, 0.7, 1.2].map((seconds, quarter) => ({ seconds, quarter, confidence: 1, observed: true })) };
+  const learned = extractReferenceBundle(reading, { tracks, report: { ...report, source_mode: 'solo_monophonic', raw_seconds: raw } },
+    { originalBars: bars, beatGrid: grid });
+  assert.equal(learned.fact_profile!.evidence_layer, 'fact');
+  assert.deepEqual(learned.fact_profile!.tracks[0].onset_offset_ms, { mean: 0, std: 10, p10: -8, p90: 8 });
+  assert.deepEqual(learned.fact_profile!.roles.lead?.velocity, { p10: 74, p50: 90, p90: 106 });
+  assert.deepEqual(learned.style.harmony_progressions, {});
+  const draft = exportReferenceFactSkillDraft(learned);
+  assert.deepEqual(exportReferenceFactSkillDraft(learned), draft);
+  assert.ok(Buffer.byteLength(draft.markdown) <= 8192);
+  assert.match(draft.markdown, /category: custom\nallow_implicit_invocation: true/u);
+  const { fact_profile: _, ...legacy } = learned;
+  assert.equal(validateReferenceBundle(legacy).manifest.bundle_id, legacy.manifest.bundle_id);
+  assert.throws(() => validateReferenceBundle({ ...learned, fact_profile: { ...learned.fact_profile, schema_version: 99 } }), /invalid_reference_bundle/);
+});
+
+test('selective reference import reconciles an uncertain Lite write from actual notes, CC and pitch bend', async (t) => {
+  const root = await workspace(t);
+  const binary = process.env.HME_BINARY ?? path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine');
+  const service = new MusicService({ workspace: root, engineKind: 'lite', backend: 'dummy', binary });
+  await service.start();
+  t.after(() => service.close());
+  const { reading, bars, tracks, report } = fixture();
+  const raw = { mapping_version: 1 as const, beats_sec: [], downbeats_sec: [], beat_source: 'dsp' as const,
+    tracks: tracks.slice(0, 2).map(({ notes, ...track }) => ({ ...track,
+      notes: notes.slice(0, 1).map(({ start, length, ...note }) => ({ ...note, start_sec: start / 2, duration_sec: length / 2 })),
+      cc: [{ time_sec: 0.25, controller: 64, value: 127 }, { time_sec: 1, controller: 64, value: 0 }],
+      pitch_bend: [{ time_sec: 0.251, value: 23 }, { time_sec: 1, value: 0 }],
+    })) };
+  const grid = { originSeconds: 0, anacrusisBeats: 0, secondsPerBeatBefore: 0.5, secondsPerBeatAfter: 0.5,
+    confidence: 0.99, beats: [0, 0.5, 1.1, 1.7].map((seconds, quarter) => ({ seconds, quarter, confidence: 1, observed: true })) };
+  const learned = extractReferenceBundle(reading, { tracks, report: { ...report, raw_seconds: raw } }, { originalBars: bars, beatGrid: grid });
+  const library = new ReferenceBundleLibrary(root);
+  const { preview_id } = library.preview(learned);
+  await library.savePreview(preview_id, { allow_low_confidence_save: true });
+  await service.invoke('music_project', { action: 'create', name: 'Reference import' });
+  const revision = service.adapter.getRevision();
+  const args = { action: 'import_reference_tracks', bundle_id: learned.manifest.bundle_id, expected_revision: revision,
+    reference_import: { import_id: 'selective-a', track_indexes: [1], apply_tempo_map: true, insert_beat: 2 } };
+  const engineCall = service.adapter.call.bind(service.adapter);
+  const stub = t.mock.method(service.adapter, 'call', async (...args: Parameters<typeof engineCall>) => {
+    const result = await engineCall(...args);
+    if (args[0] === 'project_apply') throw new IntegrationError('uncertain', 'fixture_lost_reply');
+    return result;
+  });
+  const receipt = await service.invoke('music_style', args);
+  assert.equal(receipt.status, 'succeeded', JSON.stringify(receipt));
+  assert.equal(receipt.tempo_map_applied, true);
+  const committed = (await engineCall('project_dump')).project;
+  assert.deepEqual(committed.tracks.map((track: { name: string }) => track.name), ['Bass']);
+  assert.equal(committed.tracks[0].cc.length, 2);
+  assert.equal(committed.tracks[0].pitch_bend.length, 2);
+  assert.equal((await service.invoke('music_style', args)).idempotent_replay, true);
+  await assert.rejects(service.invoke('music_style', { ...args, expected_revision: receipt.revision,
+    reference_import: { ...args.reference_import, import_id: 'selective-b' } }), /requires_empty_project/);
+  stub.mock.restore();
+  await engineCall('project_apply', { mode: 'merge', project: { tracks: [
+    { track_id: receipt.track_ids[0], cc: [] },
+  ] } });
+  const rechecked = await service.invoke('music_style', { ...args, reference_import: { ...args.reference_import, reconcile_only: true } });
+  assert.equal(rechecked.status, 'partial');
+  assert.deepEqual(rechecked.track_ids, []);
 });

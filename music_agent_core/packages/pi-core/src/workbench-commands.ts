@@ -15,7 +15,7 @@ import { describeReadingOverrides, parseReadingOverrides, renderAudioReadingCard
 import { compactToolPayload, normalizeBatchSteps } from "./context-optimizer.ts";
 
 export type WorkbenchNotify = (message: string, level?: "info" | "warning" | "error") => void;
-type ToolInvoker = (tool: string, operationId: string, input: Record<string, unknown>) => Promise<CapabilityResponse>;
+type ToolInvoker = (tool: string, operationId: string, input: Record<string, unknown>, signal?: AbortSignal) => Promise<CapabilityResponse>;
 
 export async function reopenWorkbenchProject(port: CapabilityPort, projectRef: string) {
   if (!isWorkspaceRelativePath(projectRef)) throw new Error("工作台工程引用无效");
@@ -127,8 +127,8 @@ export class WorkbenchCommands {
     this.state = this.options.store ? await this.options.store.update(patch) : { ...this.state, ...patch };
   }
 
-  private async call(tool: string, input: Record<string, unknown>): Promise<CapabilityResponse> {
-    const result = await this.options.invoke(tool, "tui:" + randomUUID(), input);
+  private async call(tool: string, input: Record<string, unknown>, signal?: AbortSignal): Promise<CapabilityResponse> {
+    const result = await this.options.invoke(tool, "tui:" + randomUUID(), input, signal);
     await this.observe(tool, input, result);
     return result;
   }
@@ -566,8 +566,8 @@ export class WorkbenchCommands {
     }
   }
 
-  private async referenceCall(input: Record<string, unknown>): Promise<Record<string, any>> {
-    const result = await this.call("music_style", input);
+  private async referenceCall(input: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, any>> {
+    const result = await this.call("music_style", input, signal);
     const body = (result.result ?? {}) as Record<string, any>;
     if (result.status !== "succeeded" || body.partial_failure || body.error_code) {
       throw new Error([body.failed_stage, body.error_code ?? result.error_code ?? result.summary,
@@ -576,12 +576,16 @@ export class WorkbenchCommands {
     return body;
   }
 
-  async previewReference(selector: string, provider = "auto", name?: string) {
+  async previewReference(selector: string, provider = "auto", name?: string, options: {
+    source_mode?: "full_mix" | "solo_piano" | "solo_monophonic"; signal?: AbortSignal;
+  } = {}) {
     const { input: source, overrides, analyzedRange } = await this.audioSource(selector);
     this.referenceSuggestions = [];
     await this.update({ reference_preview_id: undefined, reference_bundle_id: undefined, reference_pack_id: undefined });
     const body = await this.referenceCall({ action: "learn_reference_bundle", ...source,
-      ...(Object.keys(overrides).length ? { overrides } : {}), provider, ...(name ? { name } : {}) });
+      ...(Object.keys(overrides).length ? { overrides } : {}), provider, ...(name ? { name } : {}),
+      ...(options.source_mode ? { source_mode: options.source_mode } : {}) }, options.signal);
+    options.signal?.throwIfAborted();
     if (typeof body.preview_id !== "string" || !body.bundle?.manifest) throw new Error("参考预览结果无效");
     const decodedRange = body.bundle.manifest.analyzed_range_seconds;
     if (analyzedRange && (decodedRange?.start !== analyzedRange.start || decodedRange?.end !== analyzedRange.end))

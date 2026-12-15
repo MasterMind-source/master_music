@@ -1,8 +1,9 @@
+import { execFile, spawn } from "node:child_process";
 import type { AudioClipRange, ListeningAudioSource, ListeningSource } from "./native-audio.ts";
-export { createSkillStore } from "../../music_agent_core/packages/pi-core/src/skills.ts";
+export { copyProjectSkills, createSkillStore } from "../../music_agent_core/packages/pi-core/src/skills.ts";
 import { PreviewFile, type PreviewAudio, type ReferenceAudioType } from "./preview-file.ts";
 import { barAt, barBeat, beatSeconds } from "./transport.ts";
-import type { BassPreviewReport, ExportFormat, LocalSound, ReferenceCalibrationInput, ReferenceDraft, ReferenceHarmonyChoice, ReferenceHarmonySource, ReferenceRange, ReferenceReading, Summary } from "./desktop-types.ts";
+import type { AmtStatus, ReferenceAsset, ReferenceFactProfile, ReferenceImportInput, ReferenceImportReceipt, ReferenceSkillDraft, ReferenceSourceMode, ReferenceStem, BassPreviewReport, ExportFormat, LocalSound, ReferenceCalibrationInput, ReferenceDraft, ReferenceHarmonyChoice, ReferenceHarmonySource, ReferenceRange, ReferenceReading, Summary } from "./desktop-types.ts";
 import { catalogSound, downloadCatalogSound } from "./sound-library.ts";
 export { soundLibraryCatalog } from "./sound-library.ts";
 import {
@@ -42,6 +43,8 @@ import {
 } from "node:fs/promises";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { randomUUID } from "node:crypto";
+
+const referenceSelector = (asset: ReferenceAsset) => asset.previewId ? { preview_id: asset.previewId } : { bundle_id: asset.bundleId };
 
 const referenceAudioTypes: Readonly<Record<string, ReferenceAudioType>> = {
   ".wav": "audio/wav", ".flac": "audio/flac", ".mp3": "audio/mpeg", ".ogg": "audio/ogg", ".m4a": "audio/mp4",
@@ -157,11 +160,16 @@ export async function openTask(
   let chat: Awaited<ReturnType<typeof createDesktopChat>>;
   let bassPreview: BassPreviewReport | undefined;
   let referenceReading: { summary: ReferenceReading; fileName: string; sha256: string; preview?: { id: string; savable: boolean } } | undefined;
+  let referenceJob: AbortController | undefined;
+  let setupJob: AbortController | undefined;
+  let loadedAmt: { device?: "cpu" | "cuda"; weights: Record<string, string> } = { weights: {} };
   const amtEnv: Record<string, string> = {};
   for (const key of ["HME_AMT_PYTHON", "HME_AMT_MODEL_DIR", "HME_AMT_TIMEOUT_MS", "HME_AMT_CACHE_DIR", "HME_AMT_DEVICE"]) {
     const value = process.env[key];
     if (value) amtEnv[key] = value;
   }
+  const managedModelDir = join(root, "..", "..", "amt-runtime", "models", "current");
+  if (existsSync(managedModelDir)) amtEnv.HME_AMT_MODEL_DIR ??= managedModelDir;
   const pythonPath = process.platform === "win32" ? ["Scripts", "python.exe"] : ["bin", "python"];
   const sourceRoot = resolve(resources, "../../..");
   const localAmt = resolve(resources) === join(sourceRoot, "music_desktop", "build", "runtime") &&
@@ -170,12 +178,21 @@ export async function openTask(
     const python = join(directory, "venv", ...pythonPath);
     const current = join(directory, "models", "current");
     const models = existsSync(current) ? current : join(directory, "models");
-    if (isAbsolute(directory) && existsSync(python) && existsSync(models)) {
+    if (isAbsolute(directory) && existsSync(python)) {
       amtEnv.HME_AMT_PYTHON ??= python;
-      amtEnv.HME_AMT_MODEL_DIR ??= models;
+      if (existsSync(models)) amtEnv.HME_AMT_MODEL_DIR ??= models;
       break;
     }
   }
+  amtEnv.HME_AMT_PYTHON ??= existsSync("/usr/bin/python3") ? "/usr/bin/python3" : "";
+  amtEnv.HME_AMT_MODEL_DIR ??= managedModelDir;
+  const amtWorker = join(resources, "amt_worker.py");
+  const amtInstaller = join(resources, "amt_setup.py");
+  const amtProcessEnv = () => ({
+    ...amtEnv, PATH: process.env.PATH, LANG: "C", LC_ALL: "C", HF_HUB_OFFLINE: "1", TRANSFORMERS_OFFLINE: "1",
+    ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+  });
+
   const makeClient = () => new StdioMcpClient({
     command: runtime,
     args: [join(resources, "mcp.mjs"), "--explicit-copy-targets"],
@@ -372,8 +389,8 @@ export async function openTask(
         active_project_name: "我的创作",
       }),
       resumedSummary: s,
-      invoke: (tool, operation, input) =>
-        runProject(() => session.invoke(tool, operation, input)),
+      invoke: (tool, operation, input, signal) =>
+        runProject(() => session.invoke(tool, operation, input, undefined, signal)),
     });
     chat = await createDesktopChat(
       root, resources, runtime, invokeAgentTool, chatSnapshot, contextAnchors,
@@ -394,6 +411,81 @@ export async function openTask(
       throw new Error("invalid_artifact");
     return file;
   }
+  async function getAmtStatus(signal?: AbortSignal): Promise<AmtStatus> {
+    const result = await runProject(() => session.invoke("music_analyze", randomUUID(),
+      { mode: "audio_transcribe", list_providers_only: true }, undefined, signal));
+    const { providers } = await unwrap(Promise.resolve(result)) as { providers: AmtStatus["providers"] };
+    return {
+      python: amtEnv.HME_AMT_PYTHON || null, modelDir: amtEnv.HME_AMT_MODEL_DIR || null,
+      providers, availableProviders: providers.filter(provider => provider.available).map(provider => provider.id),
+      device: loadedAmt.device ?? providers.find(provider => provider.available && provider.device)?.device ?? "unknown",
+      loadedTrustedWeights: { ...loadedAmt.weights },
+    };
+  }
+
+  async function openReferenceStems(asset: ReferenceAsset): Promise<Array<Omit<ReferenceStem, "url"> & { audio: PreviewFile }>> {
+    const { bundle } = await call("music_style", { action: "get_reference_bundle", ...referenceSelector(asset) });
+    if (bundle.manifest.validity !== "valid") throw Error("参考素材校准已变更");
+    const key = bundle.manifest.amt.stem_cache_key;
+    const profile = bundle.fact_profile as ReferenceFactProfile | undefined;
+    if (typeof key !== "string" || !/^[a-f0-9]{64}$/u.test(key) || !profile) return [];
+    const { start, end } = bundle.manifest.analyzed_range_seconds as ReferenceRange;
+    const stems = Object.entries(profile.stems);
+    if (!stems.length) return [];
+    const child = spawn(amtEnv.HME_AMT_PYTHON, ["-B", amtWorker, "--stem-lease", key], {
+      cwd: root, env: amtProcessEnv(), stdio: ["pipe", "pipe", "ignore"], windowsHide: true, shell: false,
+    });
+    child.stdin.on("error", () => {});
+    let owners = 1;
+    const release = () => {
+      if (--owners === 0) child.stdin.end();
+    };
+    const opened: Array<Omit<ReferenceStem, "url"> & { audio: PreviewFile }> = [];
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const timeout = setTimeout(() => { child.kill(); reject(Error("分轨缓存暂不可用")); }, 5000);
+        child.on("error", () => { clearTimeout(timeout); reject(Error("分轨缓存暂不可用")); });
+        child.once("exit", () => { clearTimeout(timeout); reject(Error("分轨缓存已失效，请重新提取")); });
+        let output = "";
+        child.stdout.on("data", chunk => {
+          output += String(chunk);
+          if (output.length > 256) { child.kill(); clearTimeout(timeout); reject(Error("分轨租约无效")); }
+          if (output.includes("\n")) {
+            clearTimeout(timeout);
+            if (/^\{"leased":\s*true\}\s*$/u.test(output)) resolve();
+            else reject(Error("分轨租约无效"));
+          }
+        });
+      });
+      const cache = amtEnv.HME_AMT_CACHE_DIR || `/tmp/hme-amt-${process.getuid!()}/stems`;
+      const directory = join(cache, key);
+      if (!isAbsolute(cache) || await realpath(directory) !== directory) throw Error("分轨路径无效");
+      const loudest = Math.max(-Infinity, ...stems.flatMap(([, metrics]) => metrics!.integrated_lufs ?? []));
+      for (const [name, metrics] of stems) {
+        if (!metrics || !["vocals", "drums", "bass", "guitar", "piano", "other"].includes(name)) continue;
+        const file = await open(join(directory, name + ".wav"), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        try {
+          const info = await file.stat();
+          if (!info.isFile() || info.nlink !== 1 || info.size < 44 || info.size > 300 * 44100 * 4 + 4096)
+            throw Error("无效分轨音频");
+          const integrated_lufs = metrics.integrated_lufs;
+          owners++;
+          opened.push({ name, integrated_lufs, relative_lufs: integrated_lufs === null ? null : Number((integrated_lufs - loudest).toFixed(2)),
+            start_seconds: start, end_seconds: end, audio: new PreviewFile(file, info.size, release) });
+        } catch (error) {
+          await file.close();
+          throw error;
+        }
+      }
+      return opened;
+    } catch (error) {
+      for (const { audio } of opened) audio.release();
+      throw error;
+    } finally {
+      release();
+    }
+  }
+
   async function artifact(relativePath: string, suffix: string) {
     const file = await artifactPath(relativePath, suffix);
     if ((await stat(file)).size > 32 * 1024 * 1024) throw Error("invalid_artifact");
@@ -1127,53 +1219,144 @@ export async function openTask(
       if (bytes instanceof PreviewFile) bytes.retain();
       return { audio: bytes, contentType: "audio/wav" };
     },
-    async extractReference(reading: string, { bpm, meter, downbeat_seconds }: ReferenceCalibrationInput): Promise<ReferenceDraft> {
-      const source = referenceReading;
-      if (!source || source.summary.reading_key !== reading) throw Error("参考曲已切换，请重新选择音频");
-      const current = source.summary.calibration;
-      const downbeat = downbeat_seconds === undefined ? current.downbeat_seconds : downbeat_seconds;
-      const { range } = source.summary;
-      if (downbeat != null && (!Number.isFinite(downbeat) || downbeat < range.start || downbeat >= range.end ||
-          (bpm ?? current.bpm) === undefined || (meter ?? current.meter) === undefined))
-        throw Error("标记首拍需要明确 BPM 和拍号，且首拍须在分析范围内");
-      source.preview = undefined;
-      if ((bpm !== undefined && bpm !== current.bpm) || (meter !== undefined && meter !== current.meter) ||
-          (downbeat ?? undefined) !== current.downbeat_seconds) {
-        const [numerator, denominator] = meter?.split("/").map(Number) ?? [];
-        const entry = await workbench!.calibrateReading(reading, {
-          ...(bpm !== undefined ? { bpm } : {}),
-          ...(meter ? { meter: { numerator, denominator } } : {}),
-          ...(downbeat_seconds !== undefined ? { downbeat_seconds } : {}),
+    getAmtStatus,
+    async setupAmtRuntime(source: string) {
+      if (setupJob) throw Error("AMT 安装正在进行");
+      const modelDir = process.env.HME_AMT_MODEL_DIR || managedModelDir;
+      if (!amtEnv.HME_AMT_PYTHON || !isAbsolute(amtEnv.HME_AMT_PYTHON) || !isAbsolute(modelDir) ||
+          basename(modelDir) !== "current" || !existsSync(amtInstaller))
+        throw Error("AMT 安装需要现有 Python 和指向模型仓库 current 的配置");
+      const abort = new AbortController();
+      setupJob = abort;
+      try {
+        const directory = await realpath(source);
+        if (!(await stat(directory)).isDirectory()) throw Error("AMT 模型来源无效");
+        abort.signal.throwIfAborted();
+        await new Promise<void>((resolve, reject) => {
+          const child = execFile(amtEnv.HME_AMT_PYTHON, ["-B", amtInstaller, directory, dirname(modelDir)], {
+            cwd: dirname(amtInstaller), env: amtProcessEnv(), timeout: 120_000, maxBuffer: 32 * 1024, windowsHide: true,
+          }, error => {
+            abort.signal.removeEventListener("abort", cancel);
+            if (abort.signal.aborted) reject(Error("AMT 安装已取消"));
+            else if (error) reject(Error("AMT 模型安装失败"));
+            else resolve();
+          });
+          const cancel = () => { child.kill(); };
+          abort.signal.addEventListener("abort", cancel, { once: true });
         });
-        source.summary.calibration = referenceCalibration(entry.user_overrides);
+        loadedAmt = { weights: {} };
+        if (amtEnv.HME_AMT_MODEL_DIR !== modelDir) {
+          amtEnv.HME_AMT_MODEL_DIR = modelDir;
+          await runProject(async () => {
+            reconnectNeeded = true;
+            await recoverRead(readSummary);
+          });
+        }
+        return await getAmtStatus(abort.signal);
+      } finally {
+        setupJob = undefined;
       }
-      const { preview_id, bundle } = await workbench!.previewReference(reading, "deterministic_draft", source.summary.name);
-      const { time_mapping, bars } = bundle.skeleton;
-      const grid = time_mapping.beat_grid;
-      const calibration = referenceCalibration(bundle.manifest.calibration.overrides);
-      source.summary.calibration = calibration;
-      const usableBars = bars.filter(({ chord }: { chord: string }) => chord.trim() && chord !== "N").length;
-      const mode = bundle.manifest.amt.source_mode;
-      const hasTranscribedNotes = (mode === "solo_piano" || mode === "solo_monophonic") &&
-        bundle.skeleton.tracks.some((track: { role: string; notes: unknown[] }) =>
-          (track.role === "lead" || track.role === "melody") && track.notes.length > 0);
-      source.preview = { id: preview_id, savable: usableBars > 0 || hasTranscribedNotes };
-      return {
-        preview_id,
-        calibration_revision: bundle.manifest.calibration.revision,
-        calibration_bpm: bundle.manifest.calibration.overrides.bpm,
-        calibration,
-        bpm: time_mapping.bpm,
-        meter: time_mapping.meter,
-        grid: grid && { confidence: grid.confidence, pickup: grid.anacrusisBeats },
-        fixed_grid: bundle.warnings.includes("fixed_bar_grid_from_calibration"),
-        confidence: bundle.confidence,
-        bars: bars.length,
-        usable_bars: usableBars,
-        has_transcribed_notes: hasTranscribedNotes,
-        first_bars: bars.slice(0, 16).map(({ index, start_seconds, end_seconds, chord, confidence }: ReferenceDraft["first_bars"][number]) =>
-          ({ index, start_seconds, end_seconds, chord, confidence })),
-      };
+    },
+    cancelAmtSetup: () => setupJob?.abort(),
+    cancelReferencePreview: () => referenceJob?.abort(),
+    getReferenceStems: openReferenceStems,
+    async generateReferenceSkillDraft(asset: ReferenceAsset, listeningNote?: string): Promise<ReferenceSkillDraft> {
+      const draft = await call("music_style", { action: "export_reference_fact_draft", ...referenceSelector(asset) }) as ReferenceSkillDraft;
+      // The optional note stays separate from the deterministic fact draft until the user edits it.
+      return { ...draft, ...(listeningNote?.trim() ? { listeningNote: listeningNote.trim() } : {}) };
+    },
+    async importReferenceTracks(input: ReferenceImportInput): Promise<ReferenceImportReceipt> {
+      const receipt = await runProject(async () => {
+        const reference_import = { import_id: input.importId, track_indexes: input.trackIndexes,
+          insert_beat: input.insertBeat ?? 0, apply_tempo_map: input.applyTempoMap ?? false };
+        const send = (reconcile_only: boolean) => client.invokeMcpTool("music_style", {
+          action: "import_reference_tracks", ...referenceSelector(input), expected_revision: input.revision,
+          reference_import: { ...reference_import, reconcile_only },
+        }, undefined, 75_000);
+        let response: Record<string, any>;
+        try {
+          response = await send(false);
+        } catch (error) {
+          if (lostSession(error)) reconnectNeeded = true;
+          response = await recoverRead(() => send(true)).catch(() => ({}));
+        }
+        if (response.status === "uncertain" && !response.import_id)
+          response = await recoverRead(() => send(true)).catch(() => ({}));
+        if (response.error_code) throw Error(response.error_code);
+        if (response.import_id !== input.importId || response.source_revision !== input.revision)
+          return { status: "uncertain" as const, import_id: input.importId, source_revision: input.revision,
+            revision: input.revision, track_ids: [], tempo_map_applied: false };
+        return response as ReferenceImportReceipt;
+      });
+      if (!receipt.idempotent_replay && (receipt.status === "succeeded" || receipt.status === "partial")) {
+        await summary();
+        await recordEdit(receipt.revision, `导入参考音轨 · ${receipt.track_ids.length} 轨`);
+      }
+      return receipt;
+    },
+    async extractReference(reading: string, { bpm, meter, downbeat_seconds }: ReferenceCalibrationInput, source_mode?: ReferenceSourceMode, signal?: AbortSignal): Promise<ReferenceDraft> {
+      if (referenceJob) throw Error("参考曲提取正在进行");
+      const abort = new AbortController();
+      referenceJob = abort;
+      const active = signal ? AbortSignal.any([signal, abort.signal]) : abort.signal;
+      try {
+        active.throwIfAborted();
+        const source = referenceReading;
+        if (!source || source.summary.reading_key !== reading) throw Error("参考曲已切换，请重新选择音频");
+        const current = source.summary.calibration;
+        const downbeat = downbeat_seconds === undefined ? current.downbeat_seconds : downbeat_seconds;
+        const { range } = source.summary;
+        if (downbeat != null && (!Number.isFinite(downbeat) || downbeat < range.start || downbeat >= range.end ||
+            (bpm ?? current.bpm) === undefined || (meter ?? current.meter) === undefined))
+          throw Error("标记首拍需要明确 BPM 和拍号，且首拍须在分析范围内");
+        source.preview = undefined;
+        if ((bpm !== undefined && bpm !== current.bpm) || (meter !== undefined && meter !== current.meter) ||
+            (downbeat ?? undefined) !== current.downbeat_seconds) {
+          const [numerator, denominator] = meter?.split("/").map(Number) ?? [];
+          const entry = await workbench!.calibrateReading(reading, {
+            ...(bpm !== undefined ? { bpm } : {}),
+            ...(meter ? { meter: { numerator, denominator } } : {}),
+            ...(downbeat_seconds !== undefined ? { downbeat_seconds } : {}),
+          });
+          source.summary.calibration = referenceCalibration(entry.user_overrides);
+        }
+        active.throwIfAborted();
+        const { preview_id, bundle, amt_device, loaded_trusted_weights } = await workbench!.previewReference(reading, "auto", source.summary.name,
+          { source_mode, signal: active });
+        active.throwIfAborted();
+        loadedAmt = { device: amt_device, weights: loaded_trusted_weights ?? {} };
+        const { time_mapping, bars } = bundle.skeleton;
+        const grid = time_mapping.beat_grid;
+        const calibration = referenceCalibration(bundle.manifest.calibration.overrides);
+        source.summary.calibration = calibration;
+        const usableBars = bars.filter(({ chord }: { chord: string }) => chord.trim() && chord !== "N").length;
+        const mode = bundle.manifest.amt.source_mode;
+        const rawTracks = bundle.skeleton.raw_seconds?.tracks ?? [];
+        const hasTranscribedNotes = (mode !== "full_mix" || bundle.manifest.amt.provider !== "deterministic_draft") &&
+          bundle.skeleton.tracks.some((track: { notes: unknown[] }) => track.notes.length > 0);
+        source.preview = { id: preview_id, savable: usableBars > 0 || hasTranscribedNotes };
+        return {
+          preview_id,
+          fact_profile: bundle.fact_profile, source_mode: mode, provider: bundle.manifest.amt.provider,
+          tracks: rawTracks.map(({ name, role, stem_name, notes }: { name: string; role: string; stem_name?: string; notes: unknown[] }, index: number) =>
+            ({ index, name, role, stem_name, note_count: notes.length })),
+          calibration_revision: bundle.manifest.calibration.revision,
+          calibration_bpm: bundle.manifest.calibration.overrides.bpm,
+          calibration,
+          bpm: time_mapping.bpm,
+          meter: time_mapping.meter,
+          grid: grid && { confidence: grid.confidence, pickup: grid.anacrusisBeats },
+          fixed_grid: bundle.warnings.includes("fixed_bar_grid_from_calibration"),
+          confidence: bundle.confidence,
+          bars: bars.length,
+          usable_bars: usableBars,
+          has_transcribed_notes: hasTranscribedNotes,
+          first_bars: bars.slice(0, 16).map(({ index, start_seconds, end_seconds, chord, confidence }: ReferenceDraft["first_bars"][number]) =>
+            ({ index, start_seconds, end_seconds, chord, confidence })),
+        };
+      } finally {
+        referenceJob = undefined;
+      }
     },
     async saveReference(preview: string, allowLowConfidence: boolean) {
       const source = referenceReading;
@@ -1391,6 +1574,8 @@ export async function openTask(
       return audio;
     },
     async close() {
+      referenceJob?.abort();
+      setupJob?.abort();
       await chat.close();
       try {
         await projectQueue;

@@ -1,3 +1,5 @@
+import { buildReferenceFacts, referenceFactProfileSchema, type ReferenceFactProfile } from './reference-facts.js';
+export { exportReferenceFactSkillDraft } from './reference-facts.js';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -66,7 +68,7 @@ export const referenceManifestSchema = z.object({
   schema_version: z.literal(1), bundle_id: referenceIdSchema, source_sha256: z.string().regex(/^[a-f0-9]{64}$/),
   reading_key: z.string(), analyzed_range_seconds: rangeSchema, calibration: referenceCalibrationSchema,
   analyzer_version: z.string(), amt: z.object({ provider: z.string(), provider_version: z.string(),
-    weight_versions: z.record(z.string()), source_mode: sourceModeSchema.optional(), transcription_tier: z.string() }).strict(),
+    weight_versions: z.record(z.string()), stem_cache_key: z.string().regex(/^[a-f0-9]{64}$/).optional(), source_mode: sourceModeSchema.optional(), transcription_tier: z.string() }).strict(),
   style_id: referenceIdSchema, form_id: referenceIdSchema, arranger_id: referenceIdSchema,
   sound_palette_hint: soundPaletteHintSchema,
   mix_balance_hint: z.object({
@@ -79,6 +81,7 @@ export const referenceManifestSchema = z.object({
 export interface ReferenceBundle {
   manifest: z.infer<typeof referenceManifestSchema>;
   skeleton: ReferenceSkeleton;
+  fact_profile?: ReferenceFactProfile;
   style: StyleProfile;
   form: FormProfile;
   arranger: ArrangerPatternSpec;
@@ -105,7 +108,7 @@ function roleRelativeDb(stemRmsDb: Record<string, number>) {
 
 export function validateReferenceBundle(raw: unknown): ReferenceBundle {
   const value = z.object({ manifest: referenceManifestSchema, skeleton: referenceSkeletonSchema,
-    style: z.unknown(), form: z.unknown(), arranger: z.unknown(), confidence, warnings: z.array(z.string()) }).strict().safeParse(raw);
+    fact_profile: referenceFactProfileSchema.optional(), style: z.unknown(), form: z.unknown(), arranger: z.unknown(), confidence, warnings: z.array(z.string()) }).strict().safeParse(raw);
   if (!value.success) throw new IntegrationError('invalid_input', 'invalid_reference_bundle');
   const { manifest, skeleton } = value.data;
   const style = validateStyleProfile(value.data.style);
@@ -143,6 +146,9 @@ export function extractReferenceBundle(reading: AudioReadingReport, evidence: {
     identity.update(JSON.stringify([report.source_mode, report.raw_seconds?.mapping_version, report.raw_seconds, 1]));
   }
   if (report.harmonic_evidence) identity.update(JSON.stringify(report.harmonic_evidence));
+  const duration = reading.analyzed_range_seconds.end - reading.analyzed_range_seconds.start;
+  const facts = buildReferenceFacts(report.raw_seconds, duration, options.beatGrid, report.stem_signals, report.transcription_tier === 'draft_chord_and_melody');
+  identity.update(JSON.stringify([facts.schema_version, facts]));
   const suffix = identity.digest('hex').slice(0, 20);
   const ids = { bundle_id: `audio.reference_${suffix}`, style_id: `audio.style_${suffix}`, form_id: `audio.form_${suffix}`, arranger_id: `audio.arranger_${suffix}` };
   const midi = parseMidiBuffer(encodeMidiBuffer({ bpm: report.bpm, ...report.meter, tracks: evidence.tracks.map((track) => ({ ...track, notes: track.notes.map((note) => ({ ...note })) })) }));
@@ -189,7 +195,7 @@ export function extractReferenceBundle(reading: AudioReadingReport, evidence: {
   return validateReferenceBundle({
     manifest: { schema_version: 1, ...ids, source_sha256: reading.sha256, reading_key: reading.reading_key,
       analyzed_range_seconds: reading.analyzed_range_seconds, calibration, analyzer_version: reading.analyzer_version,
-      amt: { provider: report.provider, provider_version: report.provider_version, weight_versions: report.loaded_weights ?? report.weight_versions ?? {}, ...(report.source_mode ? { source_mode: report.source_mode } : {}), transcription_tier: report.transcription_tier },
+      amt: { provider: report.provider, provider_version: report.provider_version, weight_versions: report.loaded_weights ?? report.weight_versions ?? {}, ...(report.stem_cache_key ? { stem_cache_key: report.stem_cache_key } : {}), ...(report.source_mode ? { source_mode: report.source_mode } : {}), transcription_tier: report.transcription_tier },
       sound_palette_hint: { roles: [...roles.values()], preferred_formats: ['sf2', 'sfz', 'wavkit'] },
       ...(mixHint ? { mix_balance_hint: mixHint } : {}), validity: 'valid' },
     skeleton: { schema_version: 1, sections: structuredClone(sections), bars: structuredClone(bars), tracks: structuredClone(evidence.tracks),
@@ -198,6 +204,7 @@ export function extractReferenceBundle(reading: AudioReadingReport, evidence: {
       time_mapping: { ...(report.raw_seconds ? { mapping_version: report.raw_seconds.mapping_version } : {}), mode: 'fixed_bpm_normalized', bpm: report.bpm, meter: report.meter,
         origin_seconds: reading.analyzed_range_seconds.start, ...(options.beatGrid ? { beat_grid: options.beatGrid } : {}),
         bar_beats: bars.map((bar) => ({ index: bar.index, start: map(bar.start_seconds - reading.analyzed_range_seconds.start), end: map(bar.end_seconds - reading.analyzed_range_seconds.start) })) } },
+    fact_profile: facts,
     style: style.profile, form: form.profile, arranger: arranger.spec,
     confidence: Math.min(style.confidence, form.confidence, arranger.overall_confidence),
     warnings: [...new Set([...style.warnings, ...form.warnings, ...arranger.degradation_flags, ...report.limitations])],

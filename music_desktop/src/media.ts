@@ -5,21 +5,25 @@ import { randomUUID } from "node:crypto";
 export class PreviewMedia {
   private registry = new Map<
     string,
-    { data: PreviewAudio; expires: number; taskId?: string; referenceType?: ReferenceAudioType }
+    { data: PreviewAudio; expires: number; taskId?: string; referenceType?: ReferenceAudioType; stem?: boolean; timer?: ReturnType<typeof setTimeout> }
   >();
   private remove(key: string) {
-    const data = this.registry.get(key)?.data;
+    const entry = this.registry.get(key);
+    clearTimeout(entry?.timer);
+    const data = entry?.data;
     if (data && !(data instanceof Uint8Array)) data.release();
     this.registry.delete(key);
   }
-  issue(data: PreviewAudio, taskId?: string, referenceType?: ReferenceAudioType) {
+  issue(data: PreviewAudio, taskId?: string, referenceType?: ReferenceAudioType, stem = false) {
     const key = randomUUID();
     const keys = [...this.registry].filter(
-      ([, entry]) => entry.taskId === taskId && !!entry.referenceType === !!referenceType,
+      ([, entry]) => entry.taskId === taskId && !!entry.referenceType === !!referenceType && !!entry.stem === stem,
     );
-    if (keys.length >= (referenceType ? 1 : 3)) this.remove(keys[0][0]);
+    if (keys.length >= (stem ? 6 : referenceType ? 1 : 3)) this.remove(keys[0][0]);
     if (!(data instanceof Uint8Array)) data.retain();
-    this.registry.set(key, { data, expires: Date.now() + 3600000, taskId, referenceType });
+    const lifetime = 3_600_000;
+    const timer = stem ? setTimeout(() => this.remove(key), lifetime).unref() : undefined;
+    this.registry.set(key, { data, expires: Date.now() + lifetime, taskId, referenceType, stem, timer });
     return "master-media://preview/" + key;
   }
   clear(taskId?: string) {

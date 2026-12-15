@@ -45,7 +45,7 @@ export const loadedWeightsSchema = z.record(
 export const workerResponseSchema = z.discriminatedUnion('protocol_version', [
   z.object({ ...common, protocol_version: z.literal(1), tracks: z.array(legacyTrack).max(16) }).strict(),
   z.object({ ...common, protocol_version: z.literal(2), tracks: z.array(secondsTrackSchema).max(16), ...evidence,
-    loaded_weights: loadedWeightsSchema }).strict(),
+    stem_cache_key: z.string().regex(/^[a-f0-9]{64}$/).optional(), loaded_weights: loadedWeightsSchema }).strict(),
 ]);
 
 export function readWorkerSeconds(result: z.infer<typeof workerResponseSchema>, bpm: number): RawSeconds {

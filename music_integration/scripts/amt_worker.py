@@ -15,7 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from amt_setup import MANIFEST, ModelWeightIdentityError, read_verified
-from amt_cache import CacheFull, gpu_lock, stems
+from amt_cache import CacheFull, audition_lease, gpu_lock, private_root, shared_root, stems
 
 PROTOCOL_STDOUT = sys.stdout
 BASIC_PITCH_WEIGHT = Path("basic_pitch", "nmp.onnx")
@@ -615,11 +615,26 @@ def main():
     parser.add_argument("--probe", choices=("basic_pitch_onnx", "demucs_basic_pitch"))
     parser.add_argument("--mode", choices=("basic_pitch_onnx", "demucs_basic_pitch"))
     parser.add_argument("--input")
+    parser.add_argument("--stem-lease")
+    parser.add_argument("--hold-stems", action="store_true")
     parser.add_argument("--bpm", type=float, default=120.0)
     parser.add_argument("--meter", default="4/4")
     parser.add_argument("--protocol", type=int, choices=(1, 2), default=2)
     parser.add_argument("--source-mode", choices=("full_mix", "solo_piano", "solo_monophonic"))
     args = parser.parse_args()
+    if args.stem_lease:
+        root = Path(os.environ.get("HME_AMT_CACHE_DIR") or shared_root() / "stems")
+        try:
+            if not root.is_absolute():
+                return 3
+            with audition_lease(private_root(root), args.stem_lease):
+                emit({"leased": True})
+                PROTOCOL_STDOUT.write("\n")
+                PROTOCOL_STDOUT.flush()
+                sys.stdin.buffer.read(1)
+            return 0
+        except (OSError, ValueError):
+            return 3
     if args.probe:
         return probe(args.probe)
     if not args.mode or not args.input or not os.path.isfile(args.input):
@@ -682,6 +697,7 @@ def transcribe(args, cleanup):
 
         tracks = []
         stem_rms_db = {}
+        stem_cache_key = None
         device = "cpu"
         if args.mode == "basic_pitch_onnx":
             if args.source_mode == "solo_piano":
@@ -722,6 +738,7 @@ def transcribe(args, cleanup):
             reserve = source_bytes + len(expected_sources) * (4096 + math.ceil(duration * AMT_SAMPLE_RATE) * 4)
             directory = cleanup.enter_context(stems(args.input, digest, device, {name + ".wav" for name in expected_sources},
                                                     reserve, build))
+            stem_cache_key = directory.name
             del model
             for source in STEM_TRACKS:
                 if source not in expected_sources:
@@ -768,8 +785,12 @@ def transcribe(args, cleanup):
                      "length": round(note["duration_sec"] * bpm / 60, 6)}
                     for note in track["notes"]], duration * bpm / 60)
         emit({"protocol_version": args.protocol, "tracks": tracks, "device": device,
-              **({"loaded_weights": loaded, **evidence} if args.protocol == 2 else {}),
+              **({"loaded_weights": loaded, **evidence, **({"stem_cache_key": stem_cache_key} if stem_cache_key else {})} if args.protocol == 2 else {}),
               **({"stem_rms_db": stem_rms_db} if stem_rms_db else {})})
+        if args.hold_stems:
+            PROTOCOL_STDOUT.write("\n")
+            PROTOCOL_STDOUT.flush()
+            sys.stdin.buffer.read(1)
         return 0
     except (ModelWeightIdentityError, CacheFull) as error:
         emit({"error": str(error)})

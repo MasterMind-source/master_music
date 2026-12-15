@@ -1,13 +1,51 @@
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { parse } from "yaml";
 
-import type { SaveUserSkillInput, SkillDetail, SkillMode, SkillStore, SkillSummary, TurnSkillRef } from "./skill-types.d.ts";
+import type { SaveUserSkillInput, SkillDetail, SkillMode, SkillSource, SkillStore, SkillSummary, TurnSkillRef } from "./skill-types.d.ts";
 export type * from "./skill-types.d.ts";
 
-type Preferences = { version: 1; migratedLegacy?: boolean; modes: Record<string, SkillMode> };
+type Preferences = { version: 2; migratedLegacy?: boolean; modes: Record<string, SkillMode> };
+type ProjectState = { version: 2; modes: Record<string, SkillMode>; pins: string[] };
+
+const bodyHash = (body: string) => createHash("sha256").update(body).digest("hex");
+const authorizationKey = (source: SkillSource, id: string, hash: string) => [source, id, hash].join(":");
+const validKey = /^(builtin|user|project):[a-z0-9][a-z0-9-]{0,63}:[a-f0-9]{64}$/u;
+
+// Walk from the filesystem root so even a symlink above the workspace is rejected.
+function checkTraversal(directory: string) {
+  if (directory.split(/[\\/]/u).includes("..")) throw Error("技能路径越界");
+}
+
+function checkedDirectory(directory: string, create = false): boolean {
+  checkTraversal(directory);
+  const target = resolve(directory);
+  const parent = dirname(target);
+  if (parent !== target && !checkedDirectory(parent, create)) return false;
+  try {
+    if (!lstatSync(target).isDirectory() || realpathSync(target) !== target) throw Error("无效技能目录");
+  } catch (error) {
+    if (!missing(error)) throw error;
+    if (!create) return false;
+    mkdirSync(target, { mode: 0o700 });
+    if (realpathSync(target) !== target) throw Error("技能路径越界");
+  }
+  return true;
+}
+
+function checkedFile(file: string): boolean {
+  if (!checkedDirectory(dirname(file))) return false;
+  try {
+    const info = lstatSync(file);
+    if (!info.isFile() || info.nlink !== 1 || realpathSync(file) !== file) throw Error("无效技能文件");
+    return true;
+  } catch (error) {
+    if (!missing(error)) throw error;
+    return false;
+  }
+}
 
 const skillId = /^[a-z0-9][a-z0-9-]{0,63}$/u;
 const fileBytes = 64 * 1024;
@@ -52,15 +90,22 @@ function missing(error: unknown) {
 
 function json(file: string): unknown {
   try {
-    if (!lstatSync(file).isFile()) throw Error("无效技能配置文件");
-    return JSON.parse(readFileSync(file, "utf8"));
+    if (!checkedFile(file)) return;
+    const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      if (!fstatSync(fd).isFile()) throw Error("无效技能配置文件");
+      return JSON.parse(readFileSync(fd, "utf8"));
+    } finally {
+      closeSync(fd);
+    }
   } catch (error) {
     if (!missing(error)) throw error;
   }
 }
 
 function writeAtomic(directory: string, name: string, data: string) {
-  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  checkedDirectory(directory, true);
+  checkedFile(join(directory, name));
   const temporary = join(directory, "." + randomUUID());
   try {
     writeFileSync(temporary, data, { flag: "wx", mode: 0o600 });
@@ -70,7 +115,8 @@ function writeAtomic(directory: string, name: string, data: string) {
   }
 }
 
-function readSkills(root: string) {
+function readSkills(root: string, strict = false) {
+  if (!checkedDirectory(root)) return [];
   let entries;
   try {
     entries = readdirSync(root, { withFileTypes: true });
@@ -78,11 +124,11 @@ function readSkills(root: string) {
     if (!missing(error)) throw error;
     return [];
   }
-  return entries.filter(entry => entry.isDirectory()).sort((a, b) => compare(a.name, b.name)).flatMap(entry => {
+  return entries.filter(entry => isId(entry.name) && (entry.isDirectory() || (strict && entry.isSymbolicLink()))).sort((a, b) => compare(a.name, b.name)).flatMap(entry => {
     const file = join(root, entry.name, "SKILL.md");
     try {
-      if (!lstatSync(file).isFile()) return [];
-      const fd = openSync(file, "r");
+      if (!checkedFile(file)) return [];
+      const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       try {
         if (!fstatSync(fd).isFile()) return [];
         const buffer = Buffer.alloc(fileBytes + 1);
@@ -93,11 +139,13 @@ function readSkills(root: string) {
           size += count;
         }
         if (size > fileBytes) return [];
-        return [{ directory: entry.name, skill: parseSkill(new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, size)), entry.name) }];
+        const markdown = new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, size));
+        return [{ directory: entry.name, skill: parseSkill(markdown, entry.name), markdown }];
       } finally {
         closeSync(fd);
       }
-    } catch {
+    } catch (error) {
+      if (strict) throw error;
       return [];
     }
   });
@@ -107,27 +155,45 @@ const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 const summary = ({ body: _body, ...skill }: SkillDetail): SkillSummary => skill;
 
 export function createSkillStore(builtin: string, projectWorkspaceRoot: string, user = process.env.MASTER_MUSIC_SKILLS_DIR || join(hostHome, ".master-music", "skills")): SkillStore {
-  function preferences(): Preferences {
-    const stored = json(join(user, "preferences.json")) as Partial<Preferences> | undefined;
-    const modes: Preferences["modes"] = Object.create(null);
-    for (const [id, mode] of Object.entries(stored?.version === 1 ? stored.modes ?? {} : {})) {
-      if (isId(id) && isMode(mode)) modes[id] = mode;
-    }
-    return { version: 1, ...(stored?.version === 1 && stored.migratedLegacy === true ? { migratedLegacy: true } : {}), modes };
+  for (const directory of [builtin, projectWorkspaceRoot, user]) checkTraversal(directory);
+  const project = join(projectWorkspaceRoot, "skills");
+  function layers() {
+    const entries = (directory: string, source: SkillSource) => readSkills(directory)
+      .filter(({ directory, skill }) => directory === skill.id)
+      .map(({ skill }) => [skill.id, { ...skill, source, bodySha256: bodyHash(skill.body) }] as const);
+    const builtins = new Map(entries(builtin, "builtin"));
+    const globals = new Map([...builtins, ...entries(user, "user")]);
+    return { builtins, globals, all: new Map([...globals, ...entries(project, "project")]) };
   }
-  function pins(): Set<string> {
-    const stored = json(join(projectWorkspaceRoot, "skills.json")) as { version?: number; pinnedIds?: unknown } | undefined;
-    return new Set(stored?.version === 1 && Array.isArray(stored.pinnedIds) ? stored.pinnedIds.filter(isId) : []);
+  const key = (skill: { source: SkillSource; id: string; bodySha256: string }) =>
+    authorizationKey(skill.source, skill.id, skill.bodySha256);
+  function preferences(): Preferences {
+    const stored = json(join(user, "preferences.json")) as { version?: number; migratedLegacy?: boolean; modes?: Record<string, unknown> } | undefined;
+    const modes: Preferences["modes"] = Object.create(null);
+    for (const [id, mode] of Object.entries(stored?.version === 2 ? stored.modes ?? {} : {})) {
+      if (validKey.test(id) && !id.startsWith("project:") && isMode(mode)) modes[id] = mode;
+    }
+    // An ID-only legacy grant cannot prove which content was approved. Preserve restrictive choices.
+    if (stored?.version === 1) {
+      for (const skill of layers().globals.values()) {
+        if (Object.hasOwn(stored.modes ?? {}, skill.id) && stored.modes?.[skill.id] === "off") modes[key(skill)] = "off";
+      }
+    }
+    return { version: 2, ...(stored?.migratedLegacy === true ? { migratedLegacy: true } : {}), modes };
+  }
+  function projectState(): ProjectState {
+    return readProjectState(projectWorkspaceRoot);
   }
   function details(): SkillDetail[] {
     const { modes } = preferences();
-    const pinned = pins();
-    const builtins = new Map(readSkills(builtin).map(({ skill }) => [skill.id, skill]));
-    const users = new Map(readSkills(user).filter(({ directory, skill }) => directory === skill.id).map(({ skill }) => [skill.id, skill]));
-    return [...new Map([...builtins, ...users]).values()].sort((a, b) => compare(a.id, b.id)).map(skill => ({
-      ...skill, source: users.has(skill.id) ? "user" : "builtin",
-      overriddenBuiltin: users.has(skill.id) && builtins.has(skill.id),
-      mode: modes[skill.id] ?? "auto", projectPinned: pinned.has(skill.id),
+    const state = projectState();
+    const { builtins, all } = layers();
+    return [...all.values()].sort((a, b) => compare(a.id, b.id)).map(skill => ({
+      ...skill,
+      overriddenBuiltin: skill.source !== "builtin" && builtins.has(skill.id),
+      mode: (skill.source === "project" ? state.modes[key(skill)] : modes[key(skill)]) ??
+        (skill.source === "project" ? "off" : "auto"),
+      projectPinned: state.pins.includes(key(skill)),
     }));
   }
   function list() {
@@ -138,42 +204,77 @@ export function createSkillStore(builtin: string, projectWorkspaceRoot: string, 
     if (!skill) throw Error("技能不存在");
     return skill;
   }
-  function saveUser(input: unknown) {
+  function save(input: unknown, source: "user" | "project") {
     const { body, ...metadata } = validate(input);
     const markdown = ["---", ...Object.entries(metadata).map(([key, value]) => key + ": " + JSON.stringify(value)), "---", body].join("\n");
     if (bytes(markdown) > fileBytes) throw Error("技能文件超过 UTF-8 字节上限");
-    const directory = join(user, metadata.id);
-    try {
-      if (!lstatSync(directory).isDirectory()) throw Error("无效用户技能目录");
-    } catch (error) {
-      if (!missing(error)) throw error;
+    const directory = join(source === "project" ? project : user, metadata.id);
+    checkedFile(join(directory, "SKILL.md"));
+    if (source === "project") clearProjectAuthorization(metadata.id);
+    else {
+      const prefs = preferences();
+      const removed = removeModes(prefs.modes, source, metadata.id);
+      if (removed) writeAtomic(user, "preferences.json", JSON.stringify(prefs));
+      clearProjectAuthorization(metadata.id, source);
     }
     writeAtomic(directory, "SKILL.md", markdown);
-    return get(metadata.id);
+    return source === "project" ? get(metadata.id) : {
+      ...metadata, body, bodySha256: bodyHash(body), source, mode: "auto" as const, projectPinned: false,
+      overriddenBuiltin: layers().builtins.has(metadata.id),
+    };
   }
-  function deleteUser(id: unknown) {
-    const directory = join(user, checkedId(id));
-    try {
-      if (lstatSync(directory).isDirectory()) rmSync(join(directory, "SKILL.md"), { force: true });
-    } catch (error) {
-      if (!missing(error)) throw error;
+  function clearProjectAuthorization(id: string, source: SkillSource = "project") {
+    const state = projectState();
+    const previous = state.pins.length;
+    state.pins = state.pins.filter(pin => !pin.startsWith(source + ":" + id + ":"));
+    if (removeModes(state.modes, source, id) || previous !== state.pins.length)
+      writeAtomic(projectWorkspaceRoot, "skills.json", JSON.stringify(state));
+  }
+  function drop(input: unknown, source: "user" | "project") {
+    const id = checkedId(input);
+    const file = join(source === "project" ? project : user, id, "SKILL.md");
+    if (!checkedFile(file)) return;
+    clearProjectAuthorization(id, source);
+    if (source === "user") {
+      const prefs = preferences();
+      if (removeModes(prefs.modes, source, id)) writeAtomic(user, "preferences.json", JSON.stringify(prefs));
     }
+    rmSync(file);
   }
-  function setMode(id: unknown, mode: unknown) {
-    if (!isMode(mode)) throw Error("无效技能模式");
+  const saveUser = (input: unknown) => save(input, "user");
+  function authorize(id: unknown, expected?: unknown) {
     const skill = get(id);
-    const prefs = preferences();
-    prefs.modes[skill.id] = mode;
-    writeAtomic(user, "preferences.json", JSON.stringify(prefs));
+    if (expected !== undefined && (!expected || typeof expected !== "object" ||
+        !("source" in expected) || expected.source !== skill.source ||
+        !("bodySha256" in expected) || expected.bodySha256 !== skill.bodySha256))
+      throw Error("技能已变更，请重新审核");
+    if (skill.source === "project" && expected === undefined) throw Error("请先审核当前项目技能");
+    return skill;
+  }
+  function setMode(id: unknown, mode: unknown, expected?: unknown) {
+    if (!isMode(mode)) throw Error("无效技能模式");
+    const skill = authorize(id, expected);
+    if (skill.source === "project") {
+      const state = projectState();
+      removeModes(state.modes, skill.source, skill.id);
+      state.modes[key(skill)] = mode;
+      if (mode === "off") state.pins = state.pins.filter(pin => pin !== key(skill));
+      writeAtomic(projectWorkspaceRoot, "skills.json", JSON.stringify(state));
+    } else {
+      const prefs = preferences();
+      removeModes(prefs.modes, skill.source, skill.id);
+      prefs.modes[key(skill)] = mode;
+      writeAtomic(user, "preferences.json", JSON.stringify(prefs));
+    }
     return list();
   }
-  function setProjectPinned(id: unknown, pinned: unknown) {
+  function setProjectPinned(id: unknown, pinned: unknown, expected?: unknown) {
     if (typeof pinned !== "boolean") throw Error("无效技能固定状态");
-    const skill = get(id);
-    const ids = pins();
-    if (pinned) ids.add(skill.id);
-    else ids.delete(skill.id);
-    writeAtomic(projectWorkspaceRoot, "skills.json", JSON.stringify({ version: 1, pinnedIds: [...ids].sort(compare) }));
+    const skill = authorize(id, expected);
+    const state = projectState();
+    state.pins = state.pins.filter(pin => !pin.startsWith(skill.source + ":" + skill.id + ":"));
+    if (pinned) state.pins.push(key(skill));
+    writeAtomic(projectWorkspaceRoot, "skills.json", JSON.stringify(state));
     return list();
   }
   function migrateLegacy(items: unknown) {
@@ -198,13 +299,55 @@ export function createSkillStore(builtin: string, projectWorkspaceRoot: string, 
         existing.set(id, saveUser({ id, name, description, body: item.body }));
         migrated++;
       }
-      if (!previous || prefs.modes[id] === undefined) prefs.modes[id] = item.enabled ? "pinned" : "off";
+      const migratedSkill = existing.get(id)!;
+      if (!previous || prefs.modes[key(migratedSkill)] === undefined) prefs.modes[key(migratedSkill)] = item.enabled ? "pinned" : "off";
     }
     prefs.migratedLegacy = true;
     writeAtomic(user, "preferences.json", JSON.stringify(prefs));
     return { migrated, skills: list() };
   }
-  return { details, list, get, saveUser, deleteUser, setMode, setProjectPinned, migrateLegacy };
+  return { details, list, get, saveUser, deleteUser: id => drop(id, "user"),
+    saveProject: input => save(input, "project"), deleteProject: id => drop(id, "project"),
+    setMode, setProjectPinned, migrateLegacy };
+}
+
+function removeModes(modes: Record<string, SkillMode>, source: SkillSource, id: string) {
+  const keys = Object.keys(modes).filter(key => key.startsWith(source + ":" + id + ":"));
+  for (const key of keys) delete modes[key];
+  return keys.length > 0;
+}
+
+function readProjectState(root: string): ProjectState {
+  const raw = json(join(root, "skills.json")) as Partial<ProjectState> | undefined;
+  const modes: ProjectState["modes"] = Object.create(null);
+  for (const [key, mode] of Object.entries(raw?.version === 2 ? raw.modes ?? {} : {})) {
+    if (key.startsWith("project:") && validKey.test(key) && isMode(mode)) modes[key] = mode;
+  }
+  const pins = raw?.version === 2 && Array.isArray(raw.pins)
+    ? raw.pins.filter(key => typeof key === "string" && validKey.test(key)) : [];
+  return { version: 2, modes, pins };
+}
+
+/** The desktop publishes the staging workspace after this synchronous snapshot completes. */
+export function copyProjectSkills(source: string, staging: string, builtin: string) {
+  for (const directory of [source, staging, builtin]) checkTraversal(directory);
+  const state = readProjectState(source);
+  const projectSkills = readSkills(join(source, "skills"), true);
+  const user = process.env.MASTER_MUSIC_SKILLS_DIR || join(hostHome, ".master-music", "skills");
+  const keys = new Set<string>();
+  for (const [layer, entries] of [["builtin", readSkills(builtin)], ["user", readSkills(user)], ["project", projectSkills]] as const) {
+    for (const { directory, skill, markdown } of entries) {
+      if (directory !== skill.id) {
+        if (layer === "project") throw Error("项目技能 ID 与目录不匹配");
+        continue;
+      }
+      keys.add(authorizationKey(layer, skill.id, bodyHash(skill.body)));
+      if (layer === "project") writeAtomic(join(staging, "skills", directory), "SKILL.md", markdown);
+    }
+  }
+  state.pins = state.pins.filter(key => keys.has(key));
+  for (const key of Object.keys(state.modes)) if (!keys.has(key)) delete state.modes[key];
+  if (state.pins.length || Object.keys(state.modes).length) writeAtomic(staging, "skills.json", JSON.stringify(state));
 }
 
 export const musicSkillTool = {

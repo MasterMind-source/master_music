@@ -1,5 +1,7 @@
+import { analyzeStemSignal } from './analysis.js';
+import { stemNameSchema, stemSignalSchema } from './reference-facts.js';
 import { spawn } from 'node:child_process';
-import { existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
+import { constants, existsSync, lstatSync, realpathSync, statSync } from 'node:fs';
 import { mkdtemp, open, rm } from 'node:fs/promises';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -139,7 +141,34 @@ export function wavPcm16(input: Pick<TranscriptionInput, 'mono' | 'sampleRate' |
   return Buffer.concat([...wavPcm16Chunks(input)]);
 }
 
+async function measureCachedStems(key: string, duration: number, signal: AbortSignal) {
+  // The worker still owns the cache lease until we close its input pipe.
+  const directory = path.join(process.env.HME_AMT_CACHE_DIR || `/tmp/hme-amt-${process.getuid!()}/stems`, key);
+  if (realpathSync(directory) !== directory) throw new IntegrationError('precondition', 'amt_cache_invalid');
+  const signals: NonNullable<TranscriptionTracks['stem_signals']> = {};
+  for (const name of stemNameSchema.options) {
+    signal.throwIfAborted();
+    const file = path.join(directory, name + '.wav');
+    const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    if (!handle) continue;
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile() || stat.nlink !== 1 || stat.size > AMT_MAX_STEREO_BYTES + 4096)
+        throw new IntegrationError('precondition', 'amt_cache_invalid');
+      const { integrated_lufs, active_lufs, spectral_centroid_hz, stereo_width, spectrum_bands } = analyzeStemSignal(
+        await handle.readFile({ signal }), { planned_tacet: false, note_count: 0, windows_seconds: [[0, duration]] });
+      signals[name] = stemSignalSchema.parse({ integrated_lufs, active_lufs, spectral_centroid_hz, stereo_width, spectrum_bands });
+    } finally {
+      await handle.close();
+    }
+  }
+  return signals;
+}
+
 async function workerCall(registry: SubprocessGroupRegistry, config: ReturnType<typeof envConfig>, args: string[], signal: AbortSignal, input?: TranscriptionInput): Promise<any> {
+  const holdStems = input?.measureStems && args.includes('demucs_basic_pitch');
   return registry.run(async (shutdown) => {
     const combined = AbortSignal.any([shutdown, signal]);
     const staging = input ? await audioStaging('worker', combined) : undefined;
@@ -160,12 +189,14 @@ async function workerCall(registry: SubprocessGroupRegistry, config: ReturnType<
         ...(process.env.HME_AMT_DEVICE ? { HME_AMT_DEVICE: process.env.HME_AMT_DEVICE } : {}),
         HF_HUB_OFFLINE: '1', TRANSFORMERS_OFFLINE: '1',
         TORCH_HOME: config.modelDir, XDG_CACHE_HOME: cache, TMPDIR: directory, PIP_DISABLE_PIP_VERSION_CHECK: '1' };
-      const child = spawn(config.python, ['-B', WORKER, ...args, ...(input ? ['--input', wavPath, '--bpm', String(input.bpm)] : [])], {
-        cwd: directory, env, shell: false, detached: true, stdio: ['ignore', 'pipe', 'pipe', ...(staging?.leaseFd === undefined ? [] : [staging.leaseFd])],
+      const child = spawn(config.python, ['-B', WORKER, ...args, ...(holdStems ? ['--hold-stems'] : []), ...(input ? ['--input', wavPath, '--bpm', String(input.bpm)] : [])], {
+        cwd: directory, env, shell: false, detached: true, stdio: [holdStems ? 'pipe' : 'ignore', 'pipe', 'pipe', ...(staging?.leaseFd === undefined ? [] : [staging.leaseFd])],
       });
       safeToRemove = false;
       const group = registry.register(child);
       const output: Buffer[] = [];
+      let measurement: Promise<NonNullable<TranscriptionTracks['stem_signals']> | undefined> | undefined;
+      child.stdin?.on('error', () => {});
       let stdoutBytes = 0, stderrBytes = 0, failure: IntegrationError | undefined;
       let rejectTermination!: (error: unknown) => void;
       const terminationFailure = new Promise<never>((_resolve, reject) => { rejectTermination = reject; });
@@ -182,7 +213,23 @@ async function workerCall(registry: SubprocessGroupRegistry, config: ReturnType<
         if (failure) return;
         stdoutBytes += chunk.length;
         if (stdoutBytes > MAX_STDOUT) stop('amt_worker_stdout_limit_exceeded');
-        else output.push(chunk);
+        else {
+          output.push(chunk);
+          if (holdStems && !measurement && chunk.includes(10)) {
+            measurement = (async () => {
+              try {
+                const parsed = workerResponseSchema.parse(JSON.parse(Buffer.concat(output, stdoutBytes).toString('utf8')));
+                if (parsed.protocol_version !== 2 || !parsed.stem_cache_key) return;
+                const range = input.reading.analyzed_range_seconds;
+                return await measureCachedStems(parsed.stem_cache_key, range.end - range.start, combined);
+              } catch {
+                stop('reference_stem_measurement_failed');
+              } finally {
+                child.stdin?.end();
+              }
+            })();
+          }
+        }
       });
       child.stderr!.on('data', (chunk: Buffer) => {
         stderrBytes += chunk.length;
@@ -200,10 +247,11 @@ async function workerCall(registry: SubprocessGroupRegistry, config: ReturnType<
             'amt_audio_resource_limit_exceeded', 'transcription_note_limit_exceeded', 'amt_stem_cache_quota_exceeded']) }).safeParse(parsed);
           throw new IntegrationError('execution_failed', error.success ? error.data.error : 'amt_worker_failed');
         }
-        return parsed;
+        return { payload: parsed, stemSignals: await measurement };
       } finally {
         clearTimeout(timer);
         combined.removeEventListener('abort', abort);
+        await measurement;
         await registry.release(group);
         safeToRemove = true;
       }
@@ -241,7 +289,7 @@ class AmtProvider implements AudioTranscriptionProvider {
   async probe(signal: AbortSignal): Promise<ProviderAvailability> {
     try {
       const config = envConfig(this.id);
-      const result = await workerCall(this.registry, config, ['--probe', this.id], signal);
+      const { payload: result } = await workerCall(this.registry, config, ['--probe', this.id], signal);
       const parsed = probeResponseSchema.safeParse(result);
       if (!parsed.success) throw new IntegrationError('execution_failed', 'amt_worker_invalid_probe');
       return asAvailability(this.id, this.version, this.priority, this.tier, parsed.data);
@@ -255,7 +303,7 @@ class AmtProvider implements AudioTranscriptionProvider {
   async transcribe(input: TranscriptionInput): Promise<TranscriptionTracks> {
     const config = envConfig(this.id);
     const mode = this.id;
-    const result = await workerCall(this.registry, config,
+    const { payload: result, stemSignals } = await workerCall(this.registry, config,
       ['--mode', mode, '--protocol', '2', '--meter', `${input.meter.numerator}/${input.meter.denominator}`,
         ...(input.source_mode ? ['--source-mode', input.source_mode] : [])], input.signal, input);
     const parsed = workerResponseSchema.safeParse(result);
@@ -273,7 +321,15 @@ class AmtProvider implements AudioTranscriptionProvider {
       })),
     }));
     tracks.raw_seconds = raw;
-    if (parsed.data.protocol_version === 2) tracks.loaded_weights = parsed.data.loaded_weights;
+    tracks.amt_device = parsed.data.device;
+    if (parsed.data.protocol_version === 2) {
+      tracks.loaded_weights = parsed.data.loaded_weights;
+      const key = parsed.data.stem_cache_key;
+      if (stemSignals && key && mode === 'demucs_basic_pitch') {
+        tracks.stem_cache_key = key;
+        tracks.stem_signals = stemSignals;
+      }
+    }
     if (parsed.data.stem_rms_db) tracks.stem_rms_db = parsed.data.stem_rms_db;
     return tracks;
   }

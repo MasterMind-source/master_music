@@ -2,7 +2,7 @@ import { AudioError, NativeAudio, audioFailure, nativeAudioFFmpeg, type AudioCli
 import type { SkillStore } from "../../music_agent_core/packages/pi-core/src/skill-types.js" with { "resolution-mode": "import" };
 import { checkedCreationMode, checkedSkills, type CreationMode, type ModelPick, type TurnPreferences } from "./composer-options";
 import type { PreviewAudio, PreviewFile, ReferenceAudioType } from "./preview-file";
-import type { BassPreviewReport, ChatReply, Desktop, ExportFormat, ReferenceCalibrationInput, ReferenceHarmonyChoice, ReferenceRange, SoundImportResult } from "./desktop-types";
+import type { BassPreviewReport, ChatReply, Desktop, ExportFormat, ReferenceAsset, ReferenceCalibrationInput, ReferenceHarmonyChoice, ReferenceImportInput, ReferenceRange, ReferenceSourceMode, ReferenceStem, SoundImportResult } from "./desktop-types";
 import type { EditorSelection, ChatProgress, LockScopeInput } from "./sync-types";
 import { projectFolders } from "./project-folders";
 import { modelConnection } from "./model-connection";
@@ -59,7 +59,14 @@ type Task = {
   currentReference(): Awaited<ReturnType<Desktop["currentReference"]>>;
   readReferenceRange(reference: string, range: ReferenceRange | null): ReturnType<Desktop["readReferenceRange"]>;
   referenceAudio(reference: string): Promise<{ audio: PreviewFile; contentType: ReferenceAudioType }>;
-  extractReference(reading: string, calibration: ReferenceCalibrationInput): ReturnType<Desktop["extractReference"]>;
+  extractReference(reading: string, calibration: ReferenceCalibrationInput, mode?: ReferenceSourceMode, signal?: AbortSignal): ReturnType<Desktop["extractReference"]>;
+  cancelReferencePreview(): void;
+  cancelAmtSetup(): void;
+  getAmtStatus(): ReturnType<Desktop["getAmtStatus"]>;
+  setupAmtRuntime(source: string): ReturnType<Desktop["setupAmtRuntime"]>;
+  getReferenceStems(asset: ReferenceAsset): Promise<Array<Omit<ReferenceStem, "url"> & { audio: PreviewFile }>>;
+  importReferenceTracks(input: ReferenceImportInput): ReturnType<Desktop["importReferenceTracks"]>;
+  generateReferenceSkillDraft(asset: ReferenceAsset, listeningNote?: string): ReturnType<Desktop["generateReferenceSkillDraft"]>;
   saveReference(preview: string, allowLowConfidence: boolean): ReturnType<Desktop["saveReference"]>;
   renderPreview(
     a: number,
@@ -167,6 +174,7 @@ type Session = {
   activeChat?: EnqueuedTurn;
   bassMedia?: { id: string; urls: string[] };
   referenceMedia?: string;
+  referenceStemUrls?: string[];
 };
 const resources = () =>
   app.isPackaged
@@ -206,6 +214,26 @@ function checkedListeningRequest(value: unknown): ListeningRequest {
   return { turnId: request.turnId, consent: true, source, clipRange: request.clipRange, targetEndpoint: request.targetEndpoint };
 }
 
+function checkedReferenceAsset(input: unknown): ReferenceAsset {
+  if (!input || typeof input !== "object" || Array.isArray(input)) throw Error("无效参考素材");
+  const { previewId, bundleId } = input as Partial<ReferenceAsset>;
+  if (typeof previewId === "string" && /^[a-f0-9]{64}$/u.test(previewId) && bundleId === undefined) return { previewId };
+  if (typeof bundleId === "string" && /^[a-z0-9][a-z0-9_.-]{0,63}$/u.test(bundleId) && previewId === undefined) return { bundleId };
+  throw Error("无效参考素材");
+}
+
+function checkedReferenceImport(input: unknown): ReferenceImportInput {
+  const asset = checkedReferenceAsset(input);
+  const { revision, importId, trackIndexes, insertBeat, applyTempoMap } = input as ReferenceImportInput;
+  if (!Number.isSafeInteger(revision) || revision < 0 || typeof importId !== "string" ||
+      !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/u.test(importId) || !Array.isArray(trackIndexes) ||
+      !trackIndexes.length || trackIndexes.length > 16 || new Set(trackIndexes).size !== trackIndexes.length ||
+      !trackIndexes.every(index => Number.isInteger(index) && index >= 0 && index < 16) ||
+      insertBeat !== undefined && (!Number.isFinite(insertBeat) || insertBeat < 0 || insertBeat > 1e6) ||
+      applyTempoMap !== undefined && typeof applyTempoMap !== "boolean") throw Error("无效参考音轨导入请求");
+  return { ...asset, revision, importId, trackIndexes, insertBeat, applyTempoMap };
+}
+
 export function installProjects(
   window: () => BrowserWindow | null,
   uiFile: string,
@@ -231,6 +259,8 @@ export function installProjects(
     emit("tracks-changed", id, undefined);
   }
   let closing = false;
+  let amtSetupOwner: string | undefined;
+  const referenceJobs = new Map<string, AbortController>();
   function enqueue<T>(id: string, operation: () => Promise<T>) {
     const work = (queues.get(id) ?? Promise.resolve()).then(operation);
     const settled = work.then(() => {}, () => {});
@@ -279,6 +309,8 @@ export function installProjects(
     sessions.delete(id);
     media.clear(id);
     entry.task.cancelPreview();
+    entry.task.cancelReferencePreview();
+    entry.task.cancelAmtSetup();
     entry.task.cancelChat();
     await entry.completion?.catch(() => {});
     await entry.task.close();
@@ -286,6 +318,10 @@ export function installProjects(
   function clearBassMedia(id: string, entry: Session) {
     for (const url of entry.bassMedia?.urls ?? []) media.revoke(url, id);
     entry.bassMedia = undefined;
+  }
+  function clearReferenceStems(id: string, entry: Session) {
+    for (const url of entry.referenceStemUrls ?? []) media.revoke(url, id);
+    entry.referenceStemUrls = undefined;
   }
   function acquire(id: string) {
     const existing = sessions.get(id);
@@ -399,10 +435,8 @@ export function installProjects(
       ).catch((error) => {
         if (error.code !== "ENOENT") throw error;
       });
-      await copyFile(path.join(source, "skills.json"), path.join(staging, "skills.json")).catch(error => {
-        if (error.code !== "ENOENT") throw error;
-      });
-      const { migrateForkContext } = await runtimeSession();
+      const { copyProjectSkills, migrateForkContext } = await runtimeSession();
+      copyProjectSkills(source, staging, path.join(resources(), "skills"));
       await migrateForkContext(source, staging, ref, targetRef, taskId);
       await writeFile(path.join(staging, "desktop-project-ref"), targetRef, {
         mode: 0o600,
@@ -460,7 +494,7 @@ export function installProjects(
         throw e;
       }
     }
-    if (typeof op === "string" && op.startsWith("skills:")) {
+    if (op === "saveProjectSkill" || op === "deleteProjectSkill" || typeof op === "string" && op.startsWith("skills:")) {
       const { createSkillStore } = await runtimeSession() as { createSkillStore(builtin: string, projectRoot: string): SkillStore };
       const store = createSkillStore(path.join(resources(), "skills"), await folders.directory(id));
       switch (op) {
@@ -468,8 +502,10 @@ export function installProjects(
         case "skills:get": return store.get(args[0]);
         case "skills:saveUser": return store.saveUser(args[0]);
         case "skills:deleteUser": return store.deleteUser(args[0]);
-        case "skills:setMode": return store.setMode(args[0], args[1]);
-        case "skills:setProjectPinned": return store.setProjectPinned(args[0], args[1]);
+        case "saveProjectSkill": return store.saveProject(args[0]);
+        case "deleteProjectSkill": return store.deleteProject(args[0]);
+        case "skills:setMode": return store.setMode(args[0], args[1], args[2]);
+        case "skills:setProjectPinned": return store.setProjectPinned(args[0], args[1], args[2]);
         case "skills:migrateLegacy": return store.migrateLegacy(args[0]);
         default: throw Error("无效技能操作");
       }
@@ -606,7 +642,9 @@ export function installProjects(
       if (typeof reference !== "string" || !uuid.test(reference) ||
           (range !== null && (!range || typeof range !== "object" || Array.isArray(range))))
         throw Error("无效参考曲片段请求");
-      return task.readReferenceRange(reference, range as ReferenceRange | null);
+      const reading = await task.readReferenceRange(reference, range as ReferenceRange | null);
+      clearReferenceStems(id, entry);
+      return reading;
     }
     if (op === "referenceAudio") {
       const [reference] = args;
@@ -620,8 +658,48 @@ export function installProjects(
         audio.release();
       }
     }
+    if (op === "getAmtStatus") return task.getAmtStatus();
+    if (op === "setupAmtRuntime") {
+      if (amtSetupOwner !== undefined) throw Error("AMT 安装正在进行");
+      amtSetupOwner = id;
+      try {
+        const selection = await dialog.showOpenDialog(window()!, {
+          title: "选择包含 AMT 模型权重的本地目录", properties: ["openDirectory"],
+        });
+        if (selection.canceled || amtSetupOwner !== id) return null;
+        return await task.setupAmtRuntime(selection.filePaths[0]);
+      } finally {
+        amtSetupOwner = undefined;
+      }
+    }
+    if (op === "getReferenceStems") {
+      const stems = await task.getReferenceStems(checkedReferenceAsset(args[0]));
+      const urls: string[] = [];
+      try {
+        const result = stems.map(({ audio, ...stem }) => {
+          const url = media.issue(audio, id, "audio/wav", true);
+          urls.push(url);
+          return { ...stem, url };
+        });
+        clearReferenceStems(id, entry);
+        entry.referenceStemUrls = urls;
+        return result;
+      } catch (error) {
+        for (const url of urls) media.revoke(url, id);
+        throw error;
+      } finally {
+        for (const { audio } of stems) audio.release();
+      }
+    }
+    if (op === "generateReferenceSkillDraft") {
+      const note = args[1];
+      if (note !== undefined && (typeof note !== "string" || Buffer.byteLength(note) > 4096))
+        throw Error("听感笔记超过字节上限");
+      return task.generateReferenceSkillDraft(checkedReferenceAsset(args[0]), note);
+    }
+    if (op === "importReferenceTracks") return task.importReferenceTracks(checkedReferenceImport(args[0]));
     if (op === "extractReference") {
-      const [reading, calibration] = args;
+      const [reading, calibration, mode] = args;
       if (typeof reading !== "string" || reading.length > 256 || !/^[a-f0-9]{64}:/u.test(reading) ||
           !calibration || typeof calibration !== "object" || Array.isArray(calibration))
         throw Error("无效参考曲校准请求");
@@ -631,7 +709,10 @@ export function installProjects(
         throw Error("请核对校准 BPM 和拍号");
       if (downbeat_seconds != null && (!Number.isFinite(downbeat_seconds) || downbeat_seconds < 0))
         throw Error("无效参考首拍");
-      return task.extractReference(reading, { bpm, meter, downbeat_seconds });
+      if (mode !== undefined && mode !== "full_mix" && mode !== "solo_piano" && mode !== "solo_monophonic")
+        throw Error("无效参考曲来源模式");
+      clearReferenceStems(id, entry);
+      return task.extractReference(reading, { bpm, meter, downbeat_seconds }, mode, referenceJobs.get(id)?.signal);
     }
     if (op === "saveReference") {
       const [preview, allowLowConfidence] = args;
@@ -820,6 +901,7 @@ export function installProjects(
       if (selected.canceled) return null;
       if (op === "reference") return task.reference(selected.filePaths[0]);
       const reading = await task.readReference(selected.filePaths[0]);
+      clearReferenceStems(id, entry);
       if (entry.referenceMedia) media.revoke(entry.referenceMedia, id);
       entry.referenceMedia = undefined;
       return reading;
@@ -974,10 +1056,23 @@ export function installProjects(
         audioJobs.delete(id);
       }
     }
+    if (op === "deleteThread" || op === "cancelReferencePreview") {
+      referenceJobs.get(id)?.abort();
+      sessions.get(id)?.task.cancelReferencePreview();
+    }
+    if (op === "deleteThread" || op === "cancelAmtSetup") {
+      if (amtSetupOwner === id) amtSetupOwner = "";
+      sessions.get(id)?.task.cancelAmtSetup();
+    }
+    if (op === "cancelReferencePreview" || op === "cancelAmtSetup") return;
     if (op === "deleteThread") audioJobs.get(id)?.abort.abort();
     if (op === "cancelPreview") return sessions.get(id)?.task.cancelPreview();
     if (op === "releaseReferenceAudio") {
       const entry = sessions.get(id);
+      if (entry?.referenceStemUrls && typeof args[0] === "string" && entry.referenceStemUrls.includes(args[0])) {
+        media.revoke(args[0], id);
+        entry.referenceStemUrls = entry.referenceStemUrls.filter(url => url !== args[0]);
+      }
       if (entry?.referenceMedia && entry.referenceMedia === args[0]) {
         media.revoke(entry.referenceMedia, id);
         entry.referenceMedia = undefined;
@@ -1009,6 +1104,11 @@ export function installProjects(
       turns.set(turnId, turn);
       chatTurns.set(id, turns);
     }
+    const referenceJob = op === "extractReference" ? new AbortController() : undefined;
+    if (referenceJob) {
+      if (referenceJobs.has(id)) throw Error("参考曲提取正在进行");
+      referenceJobs.set(id, referenceJob);
+    }
     const work = enqueue(id, async () => {
       if (deleted.has(id)) {
         if (op === "deleteThread") return;
@@ -1038,6 +1138,7 @@ export function installProjects(
           "mix",
           "addAudio",
           "importAudio",
+          "importReferenceTracks",
           "importSample",
           "dropAudioSample",
           "setTimeline",
@@ -1051,6 +1152,7 @@ export function installProjects(
         changed(id);
       return value;
     });
+    if (referenceJob) return work.finally(() => { referenceJobs.delete(id); });
     if (!turn) return work;
     const turnId = turn.id;
     return work.then((value) => (value as { completion: Promise<ChatReply> }).completion)
@@ -1070,9 +1172,12 @@ export function installProjects(
   return async () => {
     closing = true;
     for (const job of audioJobs.values()) job.abort.abort();
+    for (const job of referenceJobs.values()) job.abort();
     for (const turns of chatTurns.values()) for (const turn of turns.values()) turn.abort.abort();
     for (const { task } of sessions.values()) {
       task.cancelPreview();
+      task.cancelReferencePreview();
+      task.cancelAmtSetup();
       task.cancelChat();
     }
     await Promise.allSettled([...audioJobs.values()].map(job => job.work));

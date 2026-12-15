@@ -1,4 +1,4 @@
-export const REFERENCE_BUNDLE_ACTIONS = ["learn_reference_bundle", "save_reference_bundle", "list_reference_bundles", "get_reference_bundle", "invalidate_reference_bundles", "suggest_reference_packs"] as const;
+export const REFERENCE_BUNDLE_ACTIONS = ["learn_reference_bundle", "save_reference_bundle", "list_reference_bundles", "get_reference_bundle", "invalidate_reference_bundles", "suggest_reference_packs", "export_reference_fact_draft"] as const;
 
 /** Request semantics shared by the transport and both workbench entry points. */
 export function audioOperation(tool: string, input: Record<string, unknown>): string | undefined {
@@ -24,7 +24,7 @@ export function batchAudioOperation(steps: unknown): string | undefined {
     const input = { ...(raw.arguments ?? raw.args ?? raw.params ?? raw.input),
       ...Object.fromEntries(Object.entries(raw).filter(([, value]) => value !== undefined)) };
     const audio = audioOperation(op, input) ??
-      (op === "music_style" && REFERENCE_BUNDLE_ACTIONS.includes(input.action as never) ||
+      (op === "music_style" && (REFERENCE_BUNDLE_ACTIONS.includes(input.action as never) || input.action === "import_reference_tracks") ||
         op === "music_arrange" && input.action === "rearrange_with_style" ? String(input.action) : undefined) ??
       (op === "music_batch" ? batchAudioOperation(input.steps) : undefined);
     if (audio) return audio;

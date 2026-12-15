@@ -20,8 +20,10 @@ export function createProjectSession(
     operationId: string,
     input: Record<string, unknown>,
     expectedRevision?: number,
+    signal?: AbortSignal,
   ) {
-    active.throwIfAborted();
+    const requestSignal = signal ? AbortSignal.any([signal, active]) : active;
+    requestSignal.throwIfAborted();
     if (!Object.hasOwn(V2_OP_MAP, tool)) throw new Error("unknown_music_tool");
     const operation = V2_OP_MAP[tool as keyof typeof V2_OP_MAP];
     const result = await execute(
@@ -34,11 +36,11 @@ export function createProjectSession(
         expected_revision: expectedRevision,
       },
       (request) => {
-        active.throwIfAborted();
-        return port.invoke(request, active);
+        requestSignal.throwIfAborted();
+        return port.invoke(request, requestSignal);
       },
     );
-    active.throwIfAborted();
+    requestSignal.throwIfAborted();
     return result;
   }
   const call = (

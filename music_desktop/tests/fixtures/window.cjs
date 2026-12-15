@@ -151,6 +151,10 @@ writeFileSync(
   { flag: "wx" },
 );
 app.setPath("userData", process.env.DESKTOP_TEST_PROFILE);
+// The UI fixture asserts deterministic fallback chord boundaries.
+process.env.HME_AMT_MODEL_DIR = path.join(process.env.DESKTOP_TEST_PROFILE, "offline-model-fixture");
+process.env.HME_AMT_CACHE_DIR = path.join(process.env.DESKTOP_TEST_PROFILE, "stem-cache-fixture");
+
 app.once("browser-window-created", (_event, win) => {
   const resizeWindow = (width, height) => {
     win.setPosition(0, 0);
@@ -1126,11 +1130,23 @@ app.once("browser-window-created", (_event, win) => {
         );
         await screenshot("workbench-linux.png");
 
+        const projectSkill = await projectB(`
+          const draft = await d.saveProjectSkill(id, {
+            id: "fork-reference", name: "Fork reference", description: "Project reference facts", body: "Reference facts",
+          });
+          if (draft.mode !== "off" || draft.projectPinned) throw Error("Unexpected initial skill authorization");
+          await d.skills.setMode(id, draft.id, "auto", draft);
+          await d.skills.setProjectPinned(id, draft.id, true, draft);
+          return d.skills.get(id, draft.id);
+        `);
         const fork = await projectB("return d.forkThread(id)");
         const copied = (code) =>
           js(
             `(async()=>{const d=window.desktop,id=${JSON.stringify(fork.id)};${code}})()`,
           );
+        assert.deepEqual(await copied('return d.skills.get(id, "fork-reference")'), projectSkill);
+        await copied('await d.deleteProjectSkill(id, "fork-reference")');
+        assert.deepEqual(await projectB('return d.skills.get(id, "fork-reference")'), projectSkill);
         const savedChat = (id) =>
           readFileSync(
             path.join(
@@ -1910,6 +1926,26 @@ app.once("browser-window-created", (_event, win) => {
         await click("提取参考和弦");
         await wait("document.querySelector('[aria-label=参考曲校准]')?.textContent.includes('没有可用和弦')");
         assert.equal(await js("!!" + button("保存参考曲")), false);
+        const facts = await js(`(async()=> {
+          const d = window.desktop, id = ${bassThread};
+          const ref = await d.currentReference(id);
+          const preview = await d.extractReference(id, ref.reading_key, {}, "solo_monophonic");
+          const asset = { previewId: preview.preview_id };
+          const draft = await d.generateReferenceSkillDraft(id, asset, "Audition note");
+          const saved = await d.saveProjectSkill(id, draft);
+          await d.deleteProjectSkill(id, saved.id);
+          const amt = await d.getAmtStatus(id);
+          return { evidence: preview.fact_profile.evidence_layer, mode: preview.source_mode,
+            draftMode: saved.mode, digest: saved.bodySha256, draft: draft.markdown, note: draft.listeningNote,
+            providers: amt.availableProviders };
+        })()`);
+        assert.equal(facts.evidence, "fact");
+        assert.equal(facts.mode, "solo_monophonic");
+        assert.equal(facts.draftMode, "off");
+        assert.match(facts.digest, /^[a-f0-9]{64}$/u);
+        assert.ok(Buffer.byteLength(facts.draft) <= 8192);
+        assert.equal(facts.note, "Audition note");
+        assert.ok(facts.providers.includes("deterministic_draft"));
         await checkNativeAudioIPC(js, JSON.parse(bassThread));
         const audioSelector = "document.querySelector('[aria-label=参考原音]')";
         await wait(audioSelector + "?.readyState >= 2");
@@ -1957,6 +1993,36 @@ app.once("browser-window-created", (_event, win) => {
       }
       await wait("document.querySelector('[aria-label=生成贝斯候选] select')?.selectedIndex === 1");
       assert.equal(await js(`(async()=> (await window.desktop.summary(${bassThread})).revision)()`), refRevision);
+      // Install a two-stem cache fixture and verify that both ranged URLs survive issuance.
+      const libraryPath = path.join(process.env.DESKTOP_TEST_PROFILE, "tasks", JSON.parse(bassThread), "references", "library.json");
+      const originalLibrary = readFileSync(libraryPath);
+      const library = JSON.parse(originalLibrary);
+      const fixtureBundle = library.bundles.find(bundle => bundle.manifest.validity === "valid");
+      const cacheKey = "a".repeat(64);
+      mkdirSync(process.env.HME_AMT_CACHE_DIR, { mode: 0o700 });
+      const cacheDirectory = path.join(process.env.HME_AMT_CACHE_DIR, cacheKey);
+      mkdirSync(cacheDirectory, { mode: 0o700 });
+      const sample = referenceChords({ sustained: true });
+      for (const stem of ["bass", "vocals"]) writeFileSync(path.join(cacheDirectory, stem + ".wav"), sample);
+      fixtureBundle.manifest.amt.stem_cache_key = cacheKey;
+      const measurement = { active_lufs: -22, spectral_centroid_hz: 440, stereo_width: 0,
+        spectrum_bands: { sub: 0, low: 0, low_mid: 0, mid: 1, presence: 0, air: 0 } };
+      fixtureBundle.fact_profile.stems = {
+        bass: { ...measurement, integrated_lufs: -22 }, vocals: { ...measurement, integrated_lufs: -18 },
+      };
+      writeFileSync(libraryPath, JSON.stringify(library));
+      try {
+        const stems = await js(`window.desktop.getReferenceStems(${bassThread}, { bundleId: ${JSON.stringify(fixtureBundle.manifest.bundle_id)} })`);
+        const heard = [];
+        for (const stem of stems) {
+          const response = await win.webContents.session.fetch(stem.url, { headers: { Range: "bytes=0-3" } });
+          heard.push([stem.name, stem.relative_lufs, response.status, await response.text()]);
+          await js(`window.desktop.releaseReferenceAudio(${bassThread}, ${JSON.stringify(stem.url)})`);
+        }
+        assert.deepEqual(heard, [["bass", -4, 206, "RIFF"], ["vocals", 0, 206, "RIFF"]]);
+      } finally {
+        writeFileSync(libraryPath, originalLibrary);
+      }
       await click("生成候选");
       await wait("document.querySelector('.bass-reference-source')?.textContent.includes('校准 r1')");
       assert.match(await js("document.querySelector('.bass-reference-source').textContent"), /C \/ C/);

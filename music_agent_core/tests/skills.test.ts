@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { createSkillStore, createTurnSkills, parseSkill } from "../packages/pi-core/src/skills.ts";
+import { copyProjectSkills, createSkillStore, createTurnSkills, parseSkill } from "../packages/pi-core/src/skills.ts";
 import { buildContextWithSystemHook, registerMusicSkills } from "../packages/pi-core/src/pi-session-bridge.ts";
 import { MusicInvariantsMemory } from "../packages/music-domain/src/music-memory.ts";
 import { v2ToolSchemas } from "../packages/pi-core/src/v2-tool-schemas.ts";
@@ -46,11 +46,60 @@ test("user skill overrides builtin, project pin stays workspace-local, deleting 
   store.setProjectPinned("swing", true);
   assert.equal(store.get("swing").projectPinned, true);
   assert.equal(createSkillStore(builtin, project + "-other", user).get("swing").projectPinned, false);
-  assert.deepEqual(JSON.parse(readFileSync(join(project, "skills.json"), "utf8")), { version: 1, pinnedIds: ["swing"] });
+  assert.deepEqual(JSON.parse(readFileSync(join(project, "skills.json"), "utf8")), {
+    version: 2, modes: {}, pins: ["user:swing:" + store.get("swing").bodySha256],
+  });
   store.deleteUser("swing");
-  assert.deepEqual([store.get("swing").source, store.get("swing").projectPinned, store.get("swing").body], ["builtin", true, "内置正文"]);
+  assert.deepEqual([store.get("swing").source, store.get("swing").projectPinned, store.get("swing").body], ["builtin", false, "内置正文"]);
   assert.throws(() => store.saveUser(input("swing", "音".repeat(22000))), /UTF-8/);
   assert.throws(() => store.deleteUser("../swing"), /ID/);
+});
+
+test("project authorization is specific to reviewed content and the fork copies only matching grants", t => {
+  const { builtin, user, project, store } = fixture(t);
+  const global = store.saveUser(input("reference"));
+  store.setMode(global.id, "pinned", global);
+  const draft = store.saveProject(input(global.id, "项目草稿"));
+  assert.deepEqual([draft.source, draft.mode, draft.projectPinned], ["project", "off", false]);
+  assert.throws(() => store.setMode(draft.id, "auto", global), /重新审核/);
+  assert.throws(() => store.setMode(draft.id, "auto"), /审核/);
+  store.setMode(draft.id, "auto", draft);
+  store.setProjectPinned(draft.id, true, draft);
+  const branch = project + "-fork";
+  copyProjectSkills(project, branch, builtin);
+  const fork = createSkillStore(builtin, branch, user);
+  assert.deepEqual(fork.get(draft.id), store.get(draft.id));
+  const edited = fork.saveProject(input(draft.id, "修订"));
+  assert.deepEqual([edited.mode, edited.projectPinned], ["off", false]);
+  assert.throws(() => fork.setProjectPinned(edited.id, true, draft), /重新审核/);
+  fork.deleteProject(draft.id);
+  assert.deepEqual([fork.get(draft.id).source, fork.get(draft.id).mode], ["user", "pinned"]);
+  assert.equal(store.get(draft.id).projectPinned, true);
+});
+
+test("project skill access refuses symlinks in workspace parents, skill roots and files", t => {
+  const { builtin, user, project, store } = fixture(t);
+  const outside = project + "-outside";
+  mkdirSync(outside);
+  symlinkSync(outside, project, "dir");
+  assert.throws(() => store.saveProject(input("draft")), /目录/);
+  assert.throws(() => store.deleteProject("draft"), /目录/);
+  assert.throws(() => copyProjectSkills(project, project + "-fork", builtin), /目录/);
+  rmSync(project);
+  mkdirSync(project);
+  symlinkSync(outside, join(project, "skills"), "dir");
+  assert.throws(() => store.list(), /目录/);
+  assert.throws(() => store.saveProject(input("draft")), /目录/);
+  rmSync(join(project, "skills"));
+  store.saveProject(input("draft"));
+  const file = join(project, "skills", "draft", "SKILL.md");
+  rmSync(file);
+  writeFileSync(join(outside, "SKILL.md"), "sentinel");
+  symlinkSync(join(outside, "SKILL.md"), file);
+  assert.throws(() => store.deleteProject("draft"), /技能文件/);
+  assert.throws(() => copyProjectSkills(project, project + "-fork", builtin), /技能文件/);
+  assert.equal(readFileSync(join(outside, "SKILL.md"), "utf8"), "sentinel");
+  assert.throws(() => createSkillStore(builtin, project + "/../project", user).list(), /越界/);
 });
 
 test("progressive disclosure resolves off, explicit-only, global pins and exact mentions", t => {

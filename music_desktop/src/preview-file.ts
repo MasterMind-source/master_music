@@ -4,10 +4,10 @@ import type { FileHandle } from "node:fs/promises";
 
 export class PreviewFile {
   private owners = 1;
-  constructor(private handle: FileHandle, readonly size: number) {}
+  constructor(private handle: FileHandle, readonly size: number, private onClose?: () => void) {}
   retain() { this.owners++; }
   release() {
-    if (--this.owners === 0) void this.handle.close().catch(() => {});
+    if (--this.owners === 0) void this.handle.close().catch(() => {}).finally(this.onClose);
   }
   stream(from: number, to: number) {
     this.retain();

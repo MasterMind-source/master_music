@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer, webUtils } from "electron";
-import type { Desktop, ExportFormat, ReferenceCalibrationInput, ReferenceHarmonyChoice, ReferenceRange } from "./desktop-types";
-import type { EditorSelection, ChatProgress, LockScopeInput } from "./sync-types";
+import type { Desktop, ExportFormat, ReferenceHarmonyChoice, ReferenceRange } from "./desktop-types";
+import type { EditorSelection, ChatProgress, ChatToolEvent, LockScopeInput, SyncState } from "./sync-types";
 import type { CreationMode, TurnPreferences } from "./composer-options";
 import type { ReplyStyleId } from "./reply-styles";
 
@@ -9,8 +9,8 @@ const skills: Desktop["skills"] = {
   get: (id, skillId) => ipcRenderer.invoke("desktop-project", id, "skills:get", skillId),
   saveUser: (id, input) => ipcRenderer.invoke("desktop-project", id, "skills:saveUser", input),
   deleteUser: (id, skillId) => ipcRenderer.invoke("desktop-project", id, "skills:deleteUser", skillId),
-  setMode: (id, skillId, mode) => ipcRenderer.invoke("desktop-project", id, "skills:setMode", skillId, mode),
-  setProjectPinned: (id, skillId, pinned) => ipcRenderer.invoke("desktop-project", id, "skills:setProjectPinned", skillId, pinned),
+  setMode: (id, skillId, mode, expected) => ipcRenderer.invoke("desktop-project", id, "skills:setMode", skillId, mode, expected),
+  setProjectPinned: (id, skillId, pinned, expected) => ipcRenderer.invoke("desktop-project", id, "skills:setProjectPinned", skillId, pinned, expected),
   migrateLegacy: (id, items) => ipcRenderer.invoke("desktop-project", id, "skills:migrateLegacy", items),
 };
 
@@ -21,7 +21,7 @@ const nativeAudio: Pick<Desktop, "audioCapabilityStatus" | "verifyAudioEndpoint"
   cancelListeningNote: (id, turnId) => ipcRenderer.invoke("desktop-project", id, "cancelListeningNote", turnId),
 };
 
-contextBridge.exposeInMainWorld("desktop", {
+const desktop: Desktop = {
   ...nativeAudio,
   skills,
   pickProjectFolder: (id:string) => ipcRenderer.invoke("desktop-project",id,"pickProjectFolder"),
@@ -67,15 +67,15 @@ contextBridge.exposeInMainWorld("desktop", {
     ipcRenderer.invoke("desktop-project", id, "lockScope", input),
   unlockScope: (id: string, scopeId: string) =>
     ipcRenderer.invoke("desktop-project", id, "unlockScope", scopeId),
-  onChatTool: (listener: (id: string, event: unknown) => void) => {
-    const f = (_: unknown, id: string, event: unknown) => listener(id, event);
+  onChatTool: (listener: (id: string, event: ChatToolEvent) => void) => {
+    const f = (_: unknown, id: string, event: ChatToolEvent) => listener(id, event);
     ipcRenderer.on("chat-tool", f);
     return () => {
       ipcRenderer.removeListener("chat-tool", f);
     };
   },
-  onSyncState: (listener: (id: string, state: unknown) => void) => {
-    const f = (_: unknown, id: string, state: unknown) => listener(id, state);
+  onSyncState: (listener: (id: string, state: SyncState) => void) => {
+    const f = (_: unknown, id: string, state: SyncState) => listener(id, state);
     ipcRenderer.on("sync-state", f);
     return () => {
       ipcRenderer.removeListener("sync-state", f);
@@ -99,8 +99,16 @@ contextBridge.exposeInMainWorld("desktop", {
     ipcRenderer.invoke("desktop-project", id, "readReferenceRange", reference, range),
   referenceAudio: (id: string, reference: string) => ipcRenderer.invoke("desktop-project", id, "referenceAudio", reference),
   releaseReferenceAudio: (id: string, url: string) => ipcRenderer.invoke("desktop-project", id, "releaseReferenceAudio", url),
-  extractReference: (id: string, reading: string, calibration: ReferenceCalibrationInput) =>
-    ipcRenderer.invoke("desktop-project", id, "extractReference", reading, calibration),
+  extractReference: (id, reading, calibration, mode) => ipcRenderer.invoke("desktop-project", id, "extractReference", reading, calibration, mode),
+  cancelReferencePreview: id => ipcRenderer.invoke("desktop-project", id, "cancelReferencePreview"),
+  getAmtStatus: id => ipcRenderer.invoke("desktop-project", id, "getAmtStatus"),
+  setupAmtRuntime: id => ipcRenderer.invoke("desktop-project", id, "setupAmtRuntime"),
+  cancelAmtSetup: id => ipcRenderer.invoke("desktop-project", id, "cancelAmtSetup"),
+  getReferenceStems: (id, asset) => ipcRenderer.invoke("desktop-project", id, "getReferenceStems", asset),
+  importReferenceTracks: (id, input) => ipcRenderer.invoke("desktop-project", id, "importReferenceTracks", input),
+  generateReferenceSkillDraft: (id, asset, note) => ipcRenderer.invoke("desktop-project", id, "generateReferenceSkillDraft", asset, note),
+  saveProjectSkill: (id, input) => ipcRenderer.invoke("desktop-project", id, "saveProjectSkill", input),
+  deleteProjectSkill: (id, skillId) => ipcRenderer.invoke("desktop-project", id, "deleteProjectSkill", skillId),
   saveReference: (id: string, preview: string, allowLowConfidence: boolean) =>
     ipcRenderer.invoke("desktop-project", id, "saveReference", preview, allowLowConfidence),
   presets: (id: string) => ipcRenderer.invoke("desktop-project", id, "presets"),
@@ -271,4 +279,5 @@ contextBridge.exposeInMainWorld("desktop", {
     ipcRenderer.invoke("desktop-project", id, "renderUrl", a, b, trackId),
   render: (id: string, ...range: number[]) =>
     ipcRenderer.invoke("desktop-project", id, "render", ...range),
-});
+};
+contextBridge.exposeInMainWorld("desktop", desktop);

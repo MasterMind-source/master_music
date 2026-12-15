@@ -1,9 +1,10 @@
+import { ReferenceImportReceipts, referenceImportDigest, referenceImportTrackDigest, referenceImportTimelineDigest, type ReferenceImportPlan } from '../core/reference-import-receipts.js';
 import { sourceModeSchema } from '../core/amt-protocol.js';
 import { balanceOption } from '../core/balance-option.js';
 import { phraseConnection } from '../core/phrase-connection.js';
 import { presetIndex } from '../core/sound-capabilities.js';
 import { compareMotifs } from '../core/motif-comparison.js';
-import { ReferenceBundleLibrary, extractReferenceBundle, referenceCalibrationSchema, referenceIdSchema } from '../core/reference-bundle.js';
+import { ReferenceBundleLibrary, exportReferenceFactSkillDraft, extractReferenceBundle, referenceCalibrationSchema, referenceIdSchema } from '../core/reference-bundle.js';
 import { referencePackMetadataSchema, suggestInstallablePacks, suggestReferencePacks, type ReferencePackMetadata } from '../core/reference-palette.js';
 import { loadOpenSoundIndex } from '../core/open-sound-index.js';
 import { SoundCapabilityIndex } from '../core/sound-capabilities.js';
@@ -190,7 +191,15 @@ const audioAnalysisFields = {
   meter_hint: audioMeterSchema.optional(),
 };
 const audioLearningActions = ['learn_audio', 'learn_form_audio', 'learn_reference_bundle'] as const;
-const referenceActions = ['learn_reference_bundle', 'save_reference_bundle', 'list_reference_bundles', 'get_reference_bundle', 'invalidate_reference_bundles', 'suggest_reference_packs'];
+const referenceTrackImportSchema = z.object({
+  import_id: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/),
+  track_indexes: z.array(z.number().int().min(0).max(15)).min(1).max(16)
+    .refine(indexes => new Set(indexes).size === indexes.length),
+  insert_beat: z.number().finite().nonnegative().max(1e6).default(0),
+  apply_tempo_map: z.boolean().default(false),
+  reconcile_only: z.boolean().default(false),
+}).strict();
+const referenceActions = ['learn_reference_bundle', 'save_reference_bundle', 'list_reference_bundles', 'get_reference_bundle', 'invalidate_reference_bundles', 'suggest_reference_packs', 'export_reference_fact_draft'];
 const audioModes = ['audio_read', 'audio_transcribe'] as const;
 type AudioOperation = typeof audioLearningActions[number] | typeof audioModes[number];
 
@@ -224,7 +233,7 @@ function checkBatchSteps(steps: unknown[], explicitCopyTargets = false): void {
     if (explicitCopyTargets) checkCopyScope(selected, args);
     const { steps: nested, action, mode } = args;
     const blocked = audioOperation(selected, { action, mode }) ??
-      (selected === 'music_style' && referenceActions.includes(action) ||
+      (selected === 'music_style' && (referenceActions.includes(action) || action === 'import_reference_tracks') ||
         selected === 'music_arrange' && ['rearrange_with_style', 'preview_bass_range', 'apply_bass_preview', 'discard_bass_preview'].includes(action) ? action : undefined);
     if (blocked) throw new IntegrationError('invalid_input', blocked + '_not_supported_in_batch');
     if (selected === 'music_batch' && Array.isArray(nested)) {
@@ -349,7 +358,7 @@ function isWriteTool(name: string, input: any): boolean {
         'pack_import', 'pack_apply', 'pack_export', 'pack_delete'].includes(input.action) ||
         (input.action === 'scan' && Boolean(input.auto_register));
     case 'music_style':
-      return ['save_reference_bundle', 'invalidate_reference_bundles', 'save', 'update', 'delete', 'form_save', 'form_update', 'form_delete', 'arranger_delete'].includes(input.action) ||
+      return (input.action === 'import_reference_tracks' && !input.reference_import.reconcile_only) || ['save_reference_bundle', 'invalidate_reference_bundles', 'save', 'update', 'delete', 'form_save', 'form_update', 'form_delete', 'arranger_delete'].includes(input.action) ||
         (input.action === 'blend' && input.save !== false) ||
         (['learn_midi', 'learn_form', 'learn_arranger'].includes(input.action) && Boolean(input.save || input.save_as));
     case 'music_analyze': return input.mode === 'stem_audit' || (input.mode === 'style_profile' && Boolean(input.save_as));
@@ -2357,6 +2366,106 @@ export class MusicService {
     });
   }
 
+  private async importReferenceTracks(input: {
+    preview_id?: string; bundle_id?: string; reference_import: z.infer<typeof referenceTrackImportSchema>;
+    expected_revision: number;
+  }, signal?: AbortSignal) {
+    const { import_id, reconcile_only, ...selection } = input.reference_import;
+    const projectPath = this.adapter.getProjectPath();
+    if (this.adapter.getEngineKind() !== 'lite' || !projectPath || !this.currentSessionId())
+      throw new IntegrationError('precondition', 'transcription_import_requires_open_lite_project');
+    const receipts = new ReferenceImportReceipts(this.sandbox.root, projectPath, import_id);
+    const signature = referenceImportDigest(requestSignature([input.preview_id, input.bundle_id, input.expected_revision,
+      { ...selection, track_indexes: [...selection.track_indexes].sort((a, b) => a - b) }]));
+    const previous = await receipts.read();
+    if (previous && previous.signature !== signature) throw new IntegrationError('conflict', 'reference_import_id_already_used');
+    const result = (status: 'succeeded' | 'failed' | 'partial' | 'uncertain', track_ids: string[], tempo_map_applied: boolean, revision = this.adapter.getRevision()) =>
+      ({ status, ...(status === 'partial' ? { partial_failure: true } : {}),
+        import_id, source_revision: input.expected_revision, revision, track_ids, tempo_map_applied });
+    const reconcile = async (plan: ReferenceImportPlan) => {
+      const actual = (await this.adapter.call('project_dump', {}).catch(() => undefined))?.project;
+      if (!actual) return result('uncertain', [], false);
+      const trackIds: string[] = [];
+      let present = false;
+      for (const wanted of plan.tracks) {
+        const found = actual.tracks.find((track: { track_id: string }) => track.track_id === wanted.id);
+        if (!found) continue;
+        present = true;
+        if (referenceImportTrackDigest(found) === wanted.digest) trackIds.push(wanted.id);
+      }
+      const tempoApplied = !!plan.timeline && referenceImportTimelineDigest(actual.timeline) === plan.timeline;
+      if (trackIds.length === plan.tracks.length && (!plan.timeline || tempoApplied)) {
+        plan.committedRevision ??= this.adapter.getRevision();
+        await receipts.write(plan, true).catch(() => {}); // The pending receipt can still be reconciled.
+        return result('succeeded', trackIds, tempoApplied, plan.committedRevision);
+      }
+      return result(present || tempoApplied ? 'partial' : 'failed', trackIds, tempoApplied);
+    };
+    if (previous?.committedRevision !== undefined && !reconcile_only)
+      return { ...result('succeeded', previous.tracks.map(track => track.id), !!previous.timeline, previous.committedRevision), idempotent_replay: true };
+    if (previous) return reconcile(previous);
+    if (reconcile_only) return result('uncertain', [], false);
+    if (this.recoveryRequired) throw new IntegrationError('precondition', 'RECOVERY_REQUIRED');
+    this.adapter.checkRevision(input.expected_revision);
+    const bundle = input.preview_id ? await this.referenceBundles.getPreview(input.preview_id) : await this.referenceBundles.get(input.bundle_id!);
+    if (bundle.manifest.validity !== 'valid' || !bundle.skeleton.raw_seconds)
+      throw new IntegrationError('precondition', 'reference_raw_transcription_required');
+    const raw = bundle.skeleton.raw_seconds;
+    const sorted = [...selection.track_indexes].sort((a, b) => a - b);
+    const selected = sorted.map(index => raw.tracks[index]);
+    if (selected.some(track => !track?.notes.length)) throw new IntegrationError('invalid_input', 'invalid_reference_track_selection');
+    const actual = (await this.adapter.call('project_dump', {})).project;
+    this.adapter.checkRevision(input.expected_revision);
+    if (selection.apply_tempo_map && actual.tracks.length)
+      throw new IntegrationError('precondition', 'reference_tempo_map_requires_empty_project');
+    const { time_mapping: mapping } = bundle.skeleton;
+    const { tracks, timeline } = planTranscriptionImport({ ...raw, tracks: selected }, actual.timeline, {
+      emptyLite: actual.tracks.length === 0, useTempoMap: selection.apply_tempo_map,
+      insertBeat: selection.insert_beat, bpm: mapping.bpm, meter: mapping.meter,
+      grid: mapping.beat_grid, originSeconds: mapping.origin_seconds, sections: bundle.skeleton.sections,
+    });
+    if (selection.apply_tempo_map && !timeline) throw new IntegrationError('precondition', 'reference_tempo_map_requires_beat_grid');
+    const prefix = 'ref-' + crypto.createHash('sha256').update(import_id).digest('hex').slice(0, 24) + '-';
+    if (actual.tracks.some((track: { track_id: string }) => track.track_id.startsWith(prefix)))
+      throw new IntegrationError('conflict', 'reference_import_track_id_conflict');
+    const countBends = (items: Array<{ pitch_bend?: unknown[]; clips?: Array<{ pitch_bend?: unknown[] }> }>) =>
+      items.reduce((total, track) => total + (track.pitch_bend?.length ?? 0) +
+        (track.clips ?? []).reduce((count, clip) => count + (clip.pitch_bend?.length ?? 0), 0), 0);
+    if (countBends(actual.tracks) + countBends(tracks) > 1_048_576)
+      throw new IntegrationError('precondition', 'reference_import_pitch_bend_limit');
+    const assignments = tracks.map(({ channel, notes, cc, pitch_bend, name }, index) => ({
+      track_id: prefix + sorted[index], name, kind: 'midi', role: selected[index].role,
+      notes: notes.map(note => ({ ...note, channel })),
+      cc: cc.map(event => ({ ...event, channel: event.channel ?? channel })),
+      pitch_bend: pitch_bend.map(event => ({ ...event, channel: event.channel ?? channel })),
+    }));
+    const timelineWrite = timeline && {
+      bpm: timeline.bpm, numerator: timeline.numerator, denominator: timeline.denominator, tempo_map: timeline.tempo_map,
+    };
+    const plan: ReferenceImportPlan = {
+      signature, tracks: assignments.map(track => ({ id: track.track_id, digest: referenceImportTrackDigest(track, true) })),
+      ...(timelineWrite ? { timeline: referenceImportTimelineDigest(timelineWrite) } : {}),
+    };
+    signal?.throwIfAborted();
+    await receipts.write(plan, false);
+    try {
+      await this.adapter.call('project_apply', { mode: 'merge', project: {
+        tracks: assignments, ...(timelineWrite ? { timeline: timelineWrite } : {}),
+      } }, input.expected_revision, undefined, 60_000);
+    } catch (error) {
+      if (error instanceof IntegrationError && ['uncertain', 'partial_failure'].includes(error.category)) {
+        const receipt = await reconcile(plan);
+        if (receipt.status !== 'succeeded') this.recoveryRequired = true;
+        return receipt;
+      }
+      await receipts.discard();
+      throw error;
+    }
+    plan.committedRevision = this.adapter.getRevision();
+    await receipts.write(plan, true).catch(() => {}); // A pending receipt remains recoverable from actual objects.
+    return result('succeeded', assignments.map(track => track.track_id), !!timeline, plan.committedRevision);
+  }
+
   private async handleStyleTool(input: any, signal?: AbortSignal): Promise<any> {
     switch (input.action) {
       case 'list_reference_bundles': {
@@ -2377,7 +2486,14 @@ export class MusicService {
         };
       }
       case 'get_reference_bundle':
-        return this.sandbox.sanitize({ report_kind: 'reference_bundle', bundle: await this.referenceBundles.get(input.bundle_id) });
+        return this.sandbox.sanitize({ report_kind: 'reference_bundle', bundle: input.preview_id
+          ? await this.referenceBundles.getPreview(input.preview_id) : await this.referenceBundles.get(input.bundle_id) });
+      case 'export_reference_fact_draft': {
+        const bundle = input.preview_id ? await this.referenceBundles.getPreview(input.preview_id) : await this.referenceBundles.get(input.bundle_id);
+        return exportReferenceFactSkillDraft(bundle);
+      }
+      case 'import_reference_tracks':
+        return this.importReferenceTracks(input, signal);
       case 'save_reference_bundle':
         return this.sandbox.sanitize(await this.referenceBundles.savePreview(input.preview_id, { ...input, signal }));
       case 'invalidate_reference_bundles':
@@ -3841,7 +3957,7 @@ export class MusicService {
           }
           const transcription = await this.transcriptions.transcribe(audio, reading, {
             provider: parsed.provider, source_mode: parsed.source_mode, bpm_hint: bpmHint, bpm_override: downbeat !== undefined ? calibrated?.bpm : undefined,
-            signal, beatGrid, snapshot, decoder: this.audioDecodeProcesses, includeWeightVersions: true,
+            signal, beatGrid, snapshot, decoder: this.audioDecodeProcesses, includeWeightVersions: true, measureStems: true,
           });
           completed.push('transcription'); stage = 'bundle_validation';
           const bundle = extractReferenceBundle(reading, transcription, { originalBars, beatGrid: transcription.sourceBeatGrid, calibration,
@@ -3849,7 +3965,8 @@ export class MusicService {
           checkAbort();
           const latest = await this.referenceBundles.calibration(reading.sha256, reading.analyzed_range_seconds);
           if (requestSignature(calibration) !== requestSignature(latest)) throw new IntegrationError('conflict', 'reference_calibration_changed');
-          return this.sandbox.sanitize(this.referenceBundles.preview(bundle));
+          return this.sandbox.sanitize({ ...this.referenceBundles.preview(bundle),
+            amt_device: transcription.report.amt_device, loaded_trusted_weights: transcription.report.loaded_weights });
         } catch (error) {
           checkAbort();
           const failure = error instanceof IntegrationError ? error.code : 'reference_extraction_failed';
@@ -3940,6 +4057,7 @@ export class MusicService {
         : [name, ['open', 'reopen'].includes(lifecycle ?? '') ? session_id : undefined, payload]) : '';
       const cached = key && !recovering ? this.arrangerOperations.get(key) ?? this.operationCache.get(key) : undefined;
       if (tracksWrites && this.recoveryRequired && !recovering && name !== 'music_batch' &&
+          !(name === 'music_style' && parsed.action === 'import_reference_tracks') &&
           !(cached && cached.signature === signature && 'error' in cached)) {
         throw new IntegrationError('precondition', 'RECOVERY_REQUIRED', false,
           'reopen_and_inspect_session_before_writing');
@@ -3970,7 +4088,7 @@ export class MusicService {
       };
       const initialRevision = this.adapter.getRevision();
       try {
-        if (!recovering && (tracksWrites || name === 'music_analyze' || name === 'music_sound' && parsed.action === 'capabilities'))
+        if (!recovering && !(name === 'music_style' && parsed.action === 'import_reference_tracks') && (tracksWrites || name === 'music_analyze' || name === 'music_sound' && parsed.action === 'capabilities'))
           this.adapter.checkRevision(expected_revision);
         const dispatched = recovering
           ? await this.recoverProject(lifecycle!, session_id, parsed.project_ref)
@@ -4180,7 +4298,7 @@ export class MusicService {
       case 'music_sound':
         return await this.handleSoundTool(input);
       case 'music_style':
-        return await this.handleStyleTool(input);
+        return await this.handleStyleTool(input, signal);
       case 'music_arrange':
         return await this.handleArrangeTool(input, signal);
       case 'music_revise':
@@ -4886,11 +5004,12 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
       'form_delete',
       'learn_form',
       ...audioLearningActions,
-      'save_reference_bundle', 'list_reference_bundles', 'get_reference_bundle', 'invalidate_reference_bundles', 'suggest_reference_packs',
+      'save_reference_bundle', 'list_reference_bundles', 'get_reference_bundle', 'invalidate_reference_bundles', 'suggest_reference_packs', 'export_reference_fact_draft', 'import_reference_tracks',
     ]),
     style_recipe: styleRecipeSchema.optional(),
     bundle_id: z.string().optional(),
     include_harmony_sources: z.boolean().optional(),
+    reference_import: referenceTrackImportSchema.optional(),
     preview_id: z.string().regex(/^[a-f0-9]{64}$/).optional(),
     calibration: referenceCalibrationSchema.optional(),
     source_sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
@@ -5216,7 +5335,7 @@ const requiredActionFields: Record<string, Record<string, string[]>> = {
     apply_arranger_stage: ['arranger_id', 'stage', 'expected_revision', 'operation_id'],
     rearrange_with_style: ['style_recipe', 'source_skeleton', 'skeleton_confirmed'],
   },
-  music_style: { arranger_get: ['arranger_id'], arranger_delete: ['arranger_id'], get_reference_bundle: ['bundle_id'],
+  music_style: { arranger_get: ['arranger_id'], arranger_delete: ['arranger_id'], import_reference_tracks: ['reference_import', 'expected_revision'],
     save_reference_bundle: ['preview_id'], invalidate_reference_bundles: ['source_sha256', 'analyzed_range_seconds', 'overrides'] },
   music_mix: { update: ['track_id'], apply_style_mix: ['style_id'] },
   music_revise: { transpose: ['semitones'], reharmonize: ['chords'], pitch_bend_curve: ['pitch_bend_points'] },
@@ -5275,8 +5394,10 @@ export function parseToolInput(name: string, input: unknown): any {
       throw new IntegrationError('invalid_input', code, false, 'correct_the_request_fields_and_retry');
     }
   }
-  if (name === 'music_style' && args.action === 'suggest_reference_packs' &&
+  if (name === 'music_style' && ['get_reference_bundle', 'suggest_reference_packs', 'export_reference_fact_draft', 'import_reference_tracks'].includes(args.action) &&
     (Boolean(args.bundle_id) === Boolean(args.preview_id))) throw new IntegrationError('invalid_input', 'reference_bundle_or_preview_required');
+  if (name === 'music_style' && args.reference_import && action !== 'import_reference_tracks')
+    throw new IntegrationError('invalid_input', 'reference_import_action_required');
   if (name === 'music_arrange' && action === 'adjust_velocity') {
     const allowed = ['action', 'track_id', 'start_bar', 'end_bar', 'velocity_delta', 'session_id', 'expected_revision', 'operation_id'];
     if (Object.keys(args).some(field => !allowed.includes(field)) ||

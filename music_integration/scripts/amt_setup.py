@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import stat
 import tempfile
 
@@ -118,7 +119,11 @@ if __name__ == "__main__":
     parser.add_argument("source", type=Path)
     parser.add_argument("destination", type=Path, help="model store; configure HME_AMT_MODEL_DIR to store/current")
     args = parser.parse_args()
+    def cancel(_signum, _frame):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, cancel)
     try:
         print(install(args.source.absolute(), args.destination.absolute()))
-    except (OSError, ValueError):
+    except (OSError, ValueError, KeyboardInterrupt):
         parser.exit(1, "AMT model installation failed\n")

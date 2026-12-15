@@ -1,3 +1,4 @@
+import type { StemSignals } from './reference-facts.js';
 import { createHash } from 'node:crypto';
 import { statSync as requireStatSync } from 'node:fs';
 import { setImmediate as yieldLoop } from 'node:timers/promises';
@@ -48,10 +49,11 @@ export interface TranscriptionInput {
   readonly signal: AbortSignal;
   readonly stereo?: { left: Float32Array; right: Float32Array; sampleRate: 44100 };
   readonly beatGrid?: BeatGrid;
+  readonly measureStems?: boolean;
 }
 
 /** Optional metadata lives on the result, preserving existing array-based providers. */
-export type TranscriptionTracks = TranscribedTrackData[] & { stem_rms_db?: Record<string, number>; raw_seconds?: RawSeconds; loaded_weights?: Record<string, string> };
+export type TranscriptionTracks = TranscribedTrackData[] & { stem_rms_db?: Record<string, number>; raw_seconds?: RawSeconds; loaded_weights?: Record<string, string>; stem_signals?: StemSignals; stem_cache_key?: string; amt_device?: "cpu" | "cuda" };
 
 export interface AudioTranscriptionProvider {
   readonly id: string;
@@ -104,6 +106,9 @@ export interface AudioTranscriptionReport {
   raw_seconds?: RawSeconds;
   harmonic_evidence?: NonNullable<ReturnType<typeof analyzeHarmonicStems>>;
   stem_rms_db?: Record<string, number>;
+  stem_signals?: StemSignals;
+  stem_cache_key?: string;
+  amt_device?: "cpu" | "cuda";
   available_providers: string[];
   upgraded_from_draft: boolean;
   fallback_reason?: string;
@@ -537,7 +542,7 @@ export class TranscriptionRegistry {
 
   async transcribe(
     audio: IngestedAudio, reading: AudioReadingReport,
-    options: { provider?: string; source_mode?: SourceMode; bpm_hint?: number; bpm_override?: number; signal: AbortSignal; beatGrid?: BeatGrid; snapshot?: AuthorizedAudioSnapshot; decoder?: AudioDecodeProcessRegistry; includeWeightVersions?: boolean },
+    options: { provider?: string; source_mode?: SourceMode; bpm_hint?: number; bpm_override?: number; signal: AbortSignal; beatGrid?: BeatGrid; snapshot?: AuthorizedAudioSnapshot; decoder?: AudioDecodeProcessRegistry; includeWeightVersions?: boolean; measureStems?: boolean },
   ): Promise<{ report: AudioTranscriptionReport; midi: Buffer; tracks: TranscribedTrackData[]; sourceBeatGrid?: BeatGrid }> {
     const { signal } = options;
     checkAbort(signal);
@@ -571,7 +576,7 @@ export class TranscriptionRegistry {
     if (provider.isolationLevel === 'venv_offline_env' && end - start > AMT_MAX_STEREO_SECONDS + 1e-8) {
       throw new IntegrationError('precondition', 'amt_audio_resource_limit_exceeded', false, 'select_a_range_of_300_seconds_or_less');
     }
-    const input: TranscriptionInput = { mono: audio.mono, sampleRate: AUDIO_SAMPLE_RATE, reading, bpm, meter, signal, beatGrid,
+    const input: TranscriptionInput = { mono: audio.mono, sampleRate: AUDIO_SAMPLE_RATE, reading, bpm, meter, signal, beatGrid, measureStems: options.measureStems,
       source_mode: options.source_mode ?? (id === 'basic_pitch_onnx' ? 'solo_piano' : sourceMode) };
     const run = (owner: AbortSignal) => runProvider(async (scoped) => {
       const previous = provider.maxConcurrency ? this.providerTails.get(id) ?? Promise.resolve() : undefined;
@@ -598,7 +603,7 @@ export class TranscriptionRegistry {
     let tracks: TranscriptionTracks;
     if (provider.isolationLevel === 'venv_offline_env') {
       const key = JSON.stringify([id, provider.version, this.configKey(), reading.sha256, start, end, bpm, meter,
-        input.source_mode, Boolean(stereoRequested)]);
+        input.source_mode, Boolean(stereoRequested), Boolean(input.measureStems)]);
       let flight = this.inferenceFlights.get(key);
       if (!flight) {
         const controller = new AbortController();
@@ -621,6 +626,7 @@ export class TranscriptionRegistry {
       }
     } else tracks = await run(signal);
     if (!Array.isArray(tracks)) throw invalidTracks();
+    const tracksMetadata = tracks;
     const stemRms = tracks.stem_rms_db;
     const loadedWeights = tracks.loaded_weights;
     if (!tracks.raw_seconds) {
@@ -665,6 +671,7 @@ export class TranscriptionRegistry {
         report_kind: 'audio_transcription', schema_version: 1, transcription_tier: provider.tier ?? 'draft_chord_and_melody',
         provider: id, provider_version: provider.version, available_providers: providers,
         ...(stemRms && Object.keys(stemRms).length ? { stem_rms_db: stemRms } : {}),
+        stem_signals: tracksMetadata.stem_signals, stem_cache_key: tracksMetadata.stem_cache_key, amt_device: tracksMetadata.amt_device,
         source_mode: input.source_mode, raw_seconds: rawSeconds,
         ...(harmonicEvidence ? { harmonic_evidence: harmonicEvidence } : {}),
         ...(loadedWeights ? { loaded_weights: loadedWeights } : {}),
