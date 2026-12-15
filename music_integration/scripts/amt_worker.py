@@ -3,7 +3,6 @@
 import argparse
 import contextlib
 import io
-import importlib.util
 import json
 import math
 import os
@@ -504,13 +503,11 @@ def piano_events(result, duration):
     return list(reversed(distinct)), cc
 
 
-def specialist(path, weight, packages, model_dir, identities, sf, decode):
+def specialist(path, weight, model_dir, identities, sf, decode):
     name = weight.as_posix()
     if not MANIFEST[name]["sha256"] or MANIFEST[name]["format"] != "torchscript_amt_v1" or name not in identities:
         return None
     try:
-        if not any(importlib.util.find_spec(package) for package in packages):
-            return None
         data, digest = read_verified(model_dir, weight, identities[name])
         import torch
         device = "cuda" if torch.cuda.is_available() and os.getenv("HME_AMT_DEVICE") != "cpu" else "cpu"
@@ -553,7 +550,7 @@ def drums_for(path, model_dir, identities, loaded, sf, duration):
             events.append((onset, labels[int(index)], confidence))
         return drum_class_notes(events, duration)
 
-    inferred = specialist(path, ADTOF_WEIGHT, ("adtof_pytorch", "adtof"), model_dir, identities, sf, decode)
+    inferred = specialist(path, ADTOF_WEIGHT, model_dir, identities, sf, decode)
     if inferred is None:
         return chunked_drums(path, sf), "dsp_drum_onsets", "cpu"
     notes, digest, device = inferred
@@ -574,8 +571,7 @@ def piano_for(path, role, channel, name, model_dir, identities, loaded, sf, dura
             notes.append((onset, offset, int(pitch), int(velocity)))
         return piano_events({"offset_semantics": semantics, "notes": notes, "pedals": pedal_tensor.tolist()}, duration)
 
-    inferred = specialist(path, PIANO_WEIGHT, ("piano_transcription_inference",),
-                          model_dir, identities, sf, decode)
+    inferred = specialist(path, PIANO_WEIGHT, model_dir, identities, sf, decode)
     if inferred is None:
         track = fallback(path, role, channel, name, 0)
         track["transcription_source"] = "basic_pitch"

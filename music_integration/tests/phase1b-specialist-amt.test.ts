@@ -59,8 +59,9 @@ for path in (worker.ADTOF_WEIGHT, worker.PIANO_WEIGHT):
                 pass
             else:
                 assert False, "same inode and size must still be hashed"
-            assert worker.specialist('ignored', path, ('phase1b_missing_package',),
-                root, {path.as_posix(): identity}, None, None) is None
+            with patch.object(worker, 'read_verified', wraps=worker.read_verified) as verify:
+                assert worker.specialist('ignored', path, root, {path.as_posix(): identity}, None, None) is None
+                verify.assert_called_once_with(root, path, identity)
 
 envelope = {"offset_semantics": "key_release", "notes": [(.1, .4, 60, 96), (.6, .8, 60, 98)],
             "pedals": [(.2, .9), (.85, 1), (3, 10)]}
