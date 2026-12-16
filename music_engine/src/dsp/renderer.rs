@@ -1154,6 +1154,7 @@ pub fn preview(c: &Catalog, q: &serde_json::Value) -> Res<serde_json::Value> {
         })
         .collect();
     let mut p = Project {
+        commit_identity: None,
         mix_buses: None,
         schema_version: "2.0".into(),
         session_id: "preview".into(),

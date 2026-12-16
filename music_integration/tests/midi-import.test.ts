@@ -298,3 +298,29 @@ test('control-only logical tracks participate in one undoable merge, never repla
   await history('redo');
   assert.deepEqual(await dump(), after);
 });
+
+test('a frozen Desktop can only reconcile MIDI receipts and cannot dispatch a missing import', async t => {
+  const { service, stage, arrange, store } = await fixture(t);
+  const source = await stage();
+  const args = commit(await arrange({ ...source, action: 'preview_midi', track_indexes: [0] }));
+  const before = await service.adapter.call('session_summary');
+  const original: NodeJS.ProcessEnv = { MUSIC_TASK_ID: process.env.MUSIC_TASK_ID, MUSIC_SESSION_GENERATION: process.env.MUSIC_SESSION_GENERATION };
+  try {
+    process.env.MUSIC_TASK_ID = 'task';
+    process.env.MUSIC_SESSION_GENERATION = 'generation';
+    await assert.rejects(service.invoke('music_arrange', args, undefined, {
+      binding: {
+        task_id: 'task', session_generation: 'generation', operation_id: args.operation_id,
+        engine_revision: before.revision, project_revision: service.adapter.getRevision(), midi_receipt_only: true,
+      },
+      event: {},
+    }), /midi_import_receipt_missing/);
+  } finally {
+    for (const key of ['MUSIC_TASK_ID', 'MUSIC_SESSION_GENERATION']) {
+      if (original[key] === undefined) delete process.env[key];
+      else process.env[key] = original[key];
+    }
+  }
+  assert.deepEqual(await service.adapter.call('session_summary'), before);
+  assert.deepEqual(await store.read(source), midi);
+});

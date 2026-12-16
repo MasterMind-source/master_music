@@ -1,3 +1,4 @@
+import { projectTransactions } from "./candidate-project.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { bindOperation, desktopLedger, type AgentCall, type Binding } from "./desktop-ledger.ts";
 import { buildDiagnosticBundle } from "./diagnostics.ts";
@@ -283,7 +284,13 @@ export async function openTask(
   const library = join(dirname(ledgerDirectory ?? root), ".sound-library");
   await mkdir(library, { recursive: true, mode: 0o700 });
   const userRegistry = join(library, "sound_registry.json");
-  async function importManaged(id: string, file: string, meta: Record<string, unknown> = {}) {
+  function importManaged(id: string, file: string, meta: Record<string, unknown> = {}) {
+    return runProject(async () => {
+      await transactions.beforeManualWrite();
+      return importManagedFile(id, file, meta);
+    });
+  }
+  async function importManagedFile(id: string, file: string, meta: Record<string, unknown>) {
     try {
       await promisify(execFile)(engineBinary, ["library-import", id, file, JSON.stringify(meta)], {
         env: { ...windowsEnv, HME_SOUND_REGISTRY: userRegistry, HME_FLUIDR3_GM_SF2: join(resources, "FluidR3_GM.sf2") },
@@ -366,7 +373,7 @@ export async function openTask(
   }
   const makeClient = () => new StdioMcpClient({
     desktop: {
-      bind(name, args) {
+      bind(name, args, midiReceiptOnly) {
         const context = agentCall.getStore();
         if (context && context.binding.session_generation !== generation) throw Error("session_generation_mismatch");
         const operation_id = String(args.operation_id ?? (args.reference_import as any)?.import_id ??
@@ -374,11 +381,19 @@ export async function openTask(
         args.operation_id = operation_id;
         const binding = context?.binding.operation_id === operation_id ? context.binding :
           { task_id: taskId, session_generation: generation, ...head, operation_id };
-        return { ...binding, call_id: context?.call ?? operation_id, turn_id: context?.turn ?? "manual",
+        const scope = transactions.binding();
+        const receiptLookup = midiReceiptOnly && name === "music_arrange" && args.action === "import_midi" &&
+          args.import_id === operation_id;
+        if (memory.snapshot().disk_reopen_required && !receiptLookup && !isReadOnlyMusicTool(name, args) &&
+            !(name === "music_project" && ["reopen", "close"].includes(String(args.action))))
+          throw Error("recovery_required");
+        if (!scope.txn_id && !scope.transaction && !isReadOnlyMusicTool(name,args)) transactions.drop();
+        return { ...binding, ...scope, call_id: context?.call ?? operation_id, turn_id: context?.turn ?? "manual",
           step_id: context?.step ?? operation_id };
       },
       observe(binding, event) {
         if (binding.session_generation !== generation) return;
+        transactions.observe(event);
         if (typeof event.engine_version === "string") engineVersion = event.engine_version;
         const project = event.project_revision_after, engine = event.engine_revision_after;
         if (typeof project === "number" && Number.isSafeInteger(project) && project >= head.project_revision) {
@@ -408,6 +423,9 @@ export async function openTask(
               ? (process.env.PATH ?? "").split(";").map(dir => dir.trim().replace(/^"|"$/g, "")).filter(Boolean).find(dir =>
                   ["ffmpeg.exe", "ffprobe.exe"].every(tool => existsSync(join(dir, tool)))) ?? join(resources, "decoders")
               : join(resources, "decoders"),
+      TMPDIR: process.env.TMPDIR, CARGO_BUILD_JOBS: process.env.CARGO_BUILD_JOBS,
+      RUST_TEST_THREADS: process.env.RUST_TEST_THREADS, RAYON_NUM_THREADS: process.env.RAYON_NUM_THREADS,
+      OMP_NUM_THREADS: process.env.OMP_NUM_THREADS, OPENBLAS_NUM_THREADS: process.env.OPENBLAS_NUM_THREADS,
       MUSIC_TASK_ID: taskId, MUSIC_SESSION_GENERATION: generation,
       HME_DESKTOP_PREVIEW_CANCEL: cancelFile,
       HME_EXPORT_CANCEL_DIR: exportCancelDir,
@@ -422,7 +440,10 @@ export async function openTask(
       HME_USER_SOUND_REGISTRY: userRegistry,
     },
   });
-  let client = makeClient();
+  const transactions = projectTransactions({taskId, resources, memoryFile, memory,
+    generation: () => generation, client: () => client, enqueue:runProject, freeze:freezeWrites,
+    changed() { clearCatalogReads(); syncChanged(); } });
+  let client: StdioMcpClient = makeClient();
   activeClients.add(client);
   async function closeClient() {
     const closing = client;
@@ -474,6 +495,17 @@ export async function openTask(
     revision?: number,
   ) => {
     const result = await runProject(async () => {
+      if (!isReadOnlyMusicTool(name, params)) {
+        await transactions.discard();
+        if (name === "music_arrange" && params.action === "desktop_edit" &&
+            (params.edit_action === "undo" || params.edit_action === "redo")) {
+          const group = await transactions.history(params.edit_action, revision,
+            typeof params.track_id === "string" ? params.track_id : undefined,
+            typeof params.group_id === "string" ? params.group_id : undefined);
+          if (group) return { status:"succeeded" as const, result:group, revision:group.revision, operation_id:group.commit_identity.operation_id,
+            operationId:group.commit_identity.operation_id, summary:"group restored", error_code:undefined, revision_confirmed:true };
+        }
+      }
       if (name === "music_sound" && params.action === "remove") {
         const current = await recoverRead(() => unwrap(session.tracks()));
         if ((current.tracks as Summary["tracks"]).some(track => track.sound_binding?.sound_id === params.sound_id))
@@ -535,6 +567,7 @@ export async function openTask(
     if (attached.project_revision !== attached.revision || !Number.isSafeInteger(attached.engine_revision) ||
         attached.engine_revision < 0) throw Error("project_revision_unverified");
     head = { project_revision: attached.revision, engine_revision: attached.engine_revision };
+    await transactions.reconcile(attached);
     memory.reconcileDiskSession(attached.session_id, attached.revision);
     ledger.record("desktop", generation, "reopen", opened.session_id, { stage: "reopen", status: "succeeded",
       project_revision_after: attached.revision, engine_revision_after: attached.engine_revision });
@@ -548,6 +581,7 @@ export async function openTask(
       }
     }
     reconnectNeeded = true;
+    transactions.drop();
     session.dispose();
     await closeClient();
     generation = randomUUID();
@@ -625,7 +659,10 @@ export async function openTask(
       initialState: await store.update(initialPatch).catch(async () => ({ ...await store.load(), ...initialPatch })),
       resumedSummary: s,
       invoke: (tool, operation, input, signal) =>
-        runProject(() => session.invoke(tool, operation, input, undefined, signal)),
+        runProject(async () => {
+          if (!isReadOnlyMusicTool(tool, input)) await transactions.discard();
+          return session.invoke(tool, operation, input, undefined, signal);
+        }),
     });
     chat = await createDesktopChat(
       root, resources, runtime, invokeAgentTool, chatSnapshot, contextAnchors,
@@ -1352,6 +1389,7 @@ export async function openTask(
     const input = { action: "import_midi", ...draft.source, preview_id, expected_revision,
       track_indexes, timeline_policy, trim_leading_silence, import_id };
     const receipt = await runProject(async (): Promise<MidiImportResult> => {
+      await transactions.discard();
       const result = await session.invoke("music_arrange", import_id, input, expected_revision);
       let body = result.result as Record<string, any>;
       const transportLost = result.status === "uncertain" &&
@@ -1364,7 +1402,7 @@ export async function openTask(
         const session_id = reconnectNeeded ? undefined : preview.session_id;
         const send = () => client.invokeMcpTool("music_arrange", {
           ...input, operation_id: import_id, ...(session_id ? { session_id } : {}),
-        }, undefined, 75_000);
+        }, undefined, 75_000, true);
         body = await (reconnectNeeded ? recoverRead(send) : send()).catch(() => ({}));
       }
       if (body?.status === "uncertain") await freezeWrites();
@@ -1518,6 +1556,7 @@ export async function openTask(
     }
   }
   return {
+    ...transactions.api,
     summary,
     getSyncState,
     diagnostics(desktopVersion?: string) {
@@ -1535,6 +1574,7 @@ export async function openTask(
     },
     lockScope({ target, start_bar, end_bar, reason }: LockScopeInput) {
       return runProject(async () => {
+        if (memory.snapshot().disk_reopen_required) throw Error("recovery_required");
         if (target !== "all") {
           const state = await readSummary();
           if (!(state.tracks as Summary["tracks"]).some((track) => track.track_id === target))
@@ -1561,6 +1601,7 @@ export async function openTask(
     },
     unlockScope(scopeId: string) {
       return runProject(async () => {
+        if (memory.snapshot().disk_reopen_required) throw Error("recovery_required");
         const before = memory.snapshot();
         const lock = before.locked_scopes.find((item) => item.scope_id === scopeId);
         if (!lock) return false;
@@ -1846,6 +1887,7 @@ export async function openTask(
     async importReferenceTracks(input: ReferenceImportInput): Promise<ReferenceImportReceipt> {
       const receipt = await runProject(async () => {
         if (memory.snapshot().recovery_required || chat.requiresReopen()) throw Error("recovery_required");
+        await transactions.discard();
         const reference_import = { import_id: input.importId, track_indexes: input.trackIndexes,
           insert_beat: input.insertBeat ?? 0, apply_tempo_map: input.applyTempoMap ?? false };
         const send = (reconcile_only: boolean) => client.invokeMcpTool("music_style", {
@@ -2013,10 +2055,11 @@ export async function openTask(
       edit_action: string,
       edit_steps: unknown[],
       revision: number,
+      group_id?: string,
     ) {
       const result = await call(
         "music_arrange",
-        { action: "desktop_edit", track_id, edit_action, edit_steps },
+        { action: "desktop_edit", ...(track_id && {track_id}), edit_action, edit_steps, ...(group_id && {group_id}) },
         revision,
       );
       await recordEdit(
@@ -2166,6 +2209,7 @@ export async function openTask(
       return audio;
     },
     async close() {
+      transactions.close();
       referenceJob?.abort();
       setupJob?.abort();
       cancelExports();
@@ -2283,7 +2327,7 @@ export async function migrateForkContext(
     const original = await MusicInvariantsMemory.loadFromFile(memoryFile);
     const memory = MusicInvariantsMemory.fromSnapshot({
       ...original.snapshot(),
-      session_id: undefined, calibration_evidence: undefined, anchor_gate: undefined,
+      session_id: undefined, project_group_id: undefined, project_operation_id: undefined, calibration_evidence: undefined, anchor_gate: undefined,
       audit_revision: undefined, export_revision: undefined, active_checkpoint_id: undefined,
       checkpoints: [], transition_ids: undefined, transition_boundaries: undefined,
     });

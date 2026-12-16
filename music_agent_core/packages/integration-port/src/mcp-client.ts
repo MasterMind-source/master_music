@@ -62,7 +62,7 @@ export interface McpClientOptions {
   readonly toolProfile?: "compat" | "v2";
   readonly hqPacksRoot?: string;
   readonly desktop?: {
-    bind(name: string, args: Record<string, unknown>): Record<string, unknown>;
+    bind(name: string, args: Record<string, unknown>, midiReceiptOnly?: boolean): Record<string, unknown>;
     observe(binding: Record<string, unknown>, event: Record<string, unknown>): void;
   };
 }
@@ -145,7 +145,7 @@ export class StdioMcpClient {
     }
   }
 
-  async invokeMcpTool(name: string, args: Record<string, unknown> = {}, signal?: AbortSignal, deadlineMs?: number): Promise<any> {
+  async invokeMcpTool(name: string, args: Record<string, unknown> = {}, signal?: AbortSignal, deadlineMs?: number, midiReceiptOnly = false): Promise<any> {
     const batchAudio = name === "music_batch" && batchAudioOperation(args.steps);
     if (batchAudio) return { status: "rejected", error_code: batchAudio + "_not_supported_in_batch", error_category: "invalid_input" };
     if (!this.connected) await this.connect(signal);
@@ -173,9 +173,9 @@ export class StdioMcpClient {
       deadlineMs, (this.options.env ?? process.env).HME_AMT_TIMEOUT_MS);
     const rearrangement = (name === "music_arrange" && args.action === "rearrange_with_style") ||
       (name === "music_project" && args.action === "checkpoint_restore" && args.rearrangement_only === true);
-    const binding = this.options.desktop?.bind(name, safeArgs);
+    const binding = this.options.desktop?.bind(name, safeArgs, midiReceiptOnly);
     const result = await this.request("tools/call", { name, arguments: safeArgs,
-      ...(binding && { _meta: { desktop: binding } }) }, signal,
+      ...(binding && { _meta: { desktop: binding, ...(midiReceiptOnly && { midi_receipt_only: true }) } }) }, signal,
       rearrangement ? Math.max(deadline, 120_000) : deadline,
       !!binding || name === "music_batch" || !!(audioOperation(name, args) ?? projectIndependentOperation(name, args)));
     if (binding && result?._meta?.integration) this.options.desktop?.observe(binding, result._meta.integration);

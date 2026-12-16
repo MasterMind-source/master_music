@@ -20,7 +20,8 @@ export type Track = {
 export type Summary = {
   schema_version?: "1.0" | "2.0";
   catalog_revision?: number;
-  edit_history?: { undo: string | null; redo: string | null };
+  undoable_transaction_group?: boolean;
+  edit_history?: { undo: string | null; redo: string | null; undo_group_id?: string | null; redo_group_id?: string | null };
   addedTrack?: string;
   bindError?: string;
   timeline: {
@@ -430,6 +431,7 @@ export interface Desktop {
     action: string,
     steps: unknown[],
     revision: number,
+    groupId?: string,
   ) => Promise<{
     revision: number;
     steps?: Array<{ clip_id?: string; region_id?: string }>;

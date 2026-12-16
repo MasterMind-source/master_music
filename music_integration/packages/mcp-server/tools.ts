@@ -250,6 +250,8 @@ function checkBatchSteps(steps: unknown[], explicitCopyTargets = false): boolean
     const step = stack.pop();
     if (!step || typeof step !== 'object') continue;
     const { toolName: selected, args } = batchStep(step);
+    if (args.txn_id != null || args.candidate_revision != null || args.transaction != null)
+      throw new IntegrationError('invalid_input','untrusted_transaction_fields');
     if (explicitCopyTargets) checkCopyScope(selected, args);
     containsMix ||= writesMix(selected, args.action);
     const { steps: nested, action, mode } = args;
@@ -370,6 +372,15 @@ function lifecycleAction(name: string, action?: string): string | undefined {
   if (name === 'music_project' && action === 'reopen') return 'reopen';
   if (name === 'music_close_project' || (name === 'music_project' && action === 'close')) return 'close';
   return undefined;
+}
+
+function batchMutates(steps: unknown, depth = 0): boolean {
+  if (!Array.isArray(steps) || depth > 32) return true;
+  return steps.some(step => {
+    if (!step || typeof step !== 'object') return true;
+    const { toolName, args } = batchStep(step);
+    return toolName === 'music_batch' ? batchMutates(args.steps, depth + 1) : isWriteTool(toolName, args);
+  });
 }
 
 function isWriteTool(name: string, input: any): boolean {
@@ -540,6 +551,29 @@ export type ServiceOptions = AdapterOptions & { explicitCopyTargets?: boolean };
 type OperationEntry = { signature: string } & ({ result: any } | { error: IntegrationError });
 const MAX_ARRANGER_OPERATIONS = 256;
 
+// Validate the entire static batch before dispatch. PTC dispatches each dynamic
+// call through this same gate and the host terminates the program on failure.
+function requireRollbackable(name: string, input: any, budget = { left: 1024 }, depth = 0): void {
+  if (depth > 32 || --budget.left < 0) throw new IntegrationError('invalid_input', 'candidate_budget_exceeded');
+  const action = input.action;
+  if (name === 'music_batch' && Array.isArray(input.steps)) {
+    for (const step of input.steps) {
+      const { toolName, args } = batchStep(step);
+      requireRollbackable(toolName, args, budget, depth + 1);
+    }
+    return;
+  }
+  if (name === 'music_inspect' || name === 'music_mix' || name === 'music_revise' ||
+      name === 'music_project' && action === 'set_timeline' ||
+      name === 'music_analyze' && (input.mode ?? 'midi') === 'midi' ||
+      name === 'music_arrange' && (['create_track','edit_midi','adjust_velocity','expand_chords',
+        'setup_from_blueprint','copy_section','apply_arranger_stage','apply_transition'].includes(action) ||
+        action === 'desktop_edit' && input.edit_action === 'apply') ||
+      name === 'music_style' && ['list','get','blueprint','form_list','form_get','arranger_list','arranger_get','seam_list'].includes(action) ||
+      name === 'music_sound' && ['bind','catalog','search','capabilities','pack_list','pack_get'].includes(action)) return;
+  throw new IntegrationError('precondition','candidate_operation_forbidden');
+}
+
 export class MusicService {
   readonly adapter: EngineAdapter;
   readonly sandbox: Sandbox;
@@ -571,8 +605,25 @@ export class MusicService {
   private readonly maxConcurrentAudioJobs = 2;
   private readonly transcriptions = new TranscriptionRegistry(createAmtProviders(this.audioDecodeProcesses), { includeBuiltinAmt: false });
 
-  constructor(opts: ServiceOptions) {
-    this.adapter = new EngineAdapter(opts);
+  private candidate?: { service: MusicService; view: import('../core/engine-adapter.js').CandidateView };
+  private readonly groups = new Map<string, {before: ReturnType<MusicService['contextSnapshot']>; after: ReturnType<MusicService['contextSnapshot']>}>();
+  private contextSnapshot() {
+    const id = this.currentSessionId()!;
+    return structuredClone({ roles: this.roleMaps.get(id), setup: this.setupBlueprints.get(id), last: this.lastBlueprint });
+  }
+  private restoreContext(snapshot: ReturnType<MusicService['contextSnapshot']>) {
+    const id = this.currentSessionId()!;
+    const {roles, setup, last} = structuredClone(snapshot);
+    if (last) last.revision = this.adapter.getRevision();
+    if (setup) setup.revision = this.adapter.getRevision();
+    this.lastBlueprint = last;
+    if (roles) this.roleMaps.set(id, roles); else this.roleMaps.delete(id);
+    if (setup) this.setupBlueprints.set(id, setup); else this.setupBlueprints.delete(id);
+    this.transitionCache.clear();
+  }
+
+  constructor(opts: ServiceOptions, adapter?: EngineAdapter) {
+    this.adapter = adapter ?? new EngineAdapter(opts);
     this.soundCapabilities = new SoundCapabilityIndex(this.adapter);
     this.opts = { ...opts, engineKind: this.adapter.getConfiguredEngineKind() };
     this.sandbox = this.adapter.getSandbox();
@@ -2006,6 +2057,7 @@ export class MusicService {
         if (verifiedWrites.size !== plans.length) throw new IntegrationError('uncertain', 'arranger_write_readback_mismatch');
       }
     } catch (error) {
+      if (this.adapter.inCandidate()) throw error;
       const current = observed ?? await this.readMidiTracks(sessionId);
       const restoreAttempted = new Set<string>();
       for (const plan of [...attempted].reverse()) {
@@ -2434,7 +2486,7 @@ export class MusicService {
   private async midiImport(input: {
     staged_ref: string; source_sha256: string; preview_id?: string; import_id?: string; expected_revision?: number;
     track_indexes?: number[]; timeline_policy?: 'keep' | 'apply'; trim_leading_silence?: boolean;
-  }, signal?: AbortSignal) {
+  }, signal?: AbortSignal, receiptOnly = false) {
     const projectPath = this.adapter.getProjectPath();
     const session_id = this.currentSessionId();
     if (!projectPath || !session_id || this.adapter.getEngineKind() !== 'lite')
@@ -2472,6 +2524,7 @@ export class MusicService {
       if (previous.signature !== signature) throw new IntegrationError('conflict', 'midi_import_id_already_used');
       return finish(previous, true);
     }
+    if (receiptOnly) throw new IntegrationError('uncertain', 'midi_import_receipt_missing');
     this.adapter.checkRevision(expected_revision);
     if (!this.adapter.supportsUndoableProjectMerge())
       throw new IntegrationError('unavailable', 'undoable_project_merge_unavailable');
@@ -2969,7 +3022,7 @@ export class MusicService {
         return await this.dispatch('music_create_track', input);
       case 'preview_midi':
       case 'import_midi':
-        return this.midiImport(input, signal);
+        return this.midiImport(input, signal, binding?.midi_receipt_only === true);
       case 'import_audio': {
         this.requireDesktopEdits();
         // Only immutable, application-created media inside this task may be imported.
@@ -2985,7 +3038,10 @@ export class MusicService {
         this.requireDesktopEdits();
         // Integration and Lite use independent revision counters after a reopen.
         // The Integration fence is checked in execute(), and Lite checks the observed on-disk revision.
-        const {revision,tracks}=await this.adapter.call('session_summary',{});
+        const {revision,tracks,edit_history}=await this.adapter.call('session_summary',{});
+        const groupId = edit_history?.[input.edit_action + '_group_id'];
+        if (groupId && (input.group_id !== groupId || binding && binding.history_group !== groupId))
+          throw new IntegrationError('conflict','history_group_mismatch');
         if (input.edit_action === 'apply') {
           const patch: Note[] = [];
           for (const step of input.edit_steps ?? []) if (step.op === 'clip_notes') {
@@ -2999,7 +3055,21 @@ export class MusicService {
           if (patch.length) await this.validateSoundCandidates(tracks.find((t: TrackSummary) => t.track_id === input.track_id), patch);
         }
         const edited=await this.adapter.call('desktop_edit',{action:input.edit_action,track_id:input.track_id,
-          expected_revision:revision,steps:input.edit_steps},input.expected_revision);
+          expected_revision:revision,steps:input.edit_steps, group_id:input.group_id,
+          ...(input.group_id && {operation_id: input.operation_id, task_id:binding?.task_id,
+            session_generation:binding?.session_generation,project_revision:binding?.project_revision,
+            locked_tracks:binding?.locked_tracks})},input.expected_revision);
+        if (this.adapter.inCandidate()) {
+          const roles = this.roleMaps.get(this.currentSessionId()!);
+          const role = roles?.get(input.track_id);
+          for (const [i, step] of input.edit_steps.entries()) {
+            if (step.op === 'track_delete') roles?.delete(input.track_id);
+            const copy = edited.steps[i]?.new_track_id;
+            if (step.op === 'track_copy' && role && copy) roles?.set(copy, role);
+          }
+        }
+        const group = this.groups.get(edited.group_id);
+        if (group) this.restoreContext(input.edit_action === 'undo' ? group.before : group.after);
         return {...edited,session_id:this.currentSessionId(),revision:this.adapter.getRevision()};
       }
       case 'preview_bass_range':
@@ -3325,6 +3395,7 @@ export class MusicService {
             perTrackSummary.push({ track_id: trackId, role, copied_notes: transformed.notes.length, copied_cc: transformed.cc.length });
           }
         } catch (error) {
+          if (this.adapter.inCandidate()) throw error;
           const failedTrack = attempted.at(-1)?.trackId;
           const reread = () => this.readMidiTracks(sum.session_id);
           const current = await reread();
@@ -3521,6 +3592,7 @@ export class MusicService {
           postFingerprints = plans.map(({ trackId, channel }) => fingerprint(postTracks.get(trackId), channel));
           if (postFingerprints.includes(undefined)) throw new IntegrationError('uncertain', 'transition_readback_unavailable');
         } catch (error) {
+          if (this.adapter.inCandidate()) throw error;
           const observed = await readback().catch(() => undefined);
           const affectedTrackIds = new Set(affectedTracks.map((t) => t.track_id));
           const trackStatuses = plans.map((plan) => {
@@ -3989,6 +4061,110 @@ export class MusicService {
     });
   }
 
+  private async discard() {
+    const candidate = this.candidate;
+    this.candidate = undefined;
+    if (candidate) await this.adapter.call('txn_abort', { txn_id: candidate.view.txn_id }).catch((error) => {
+      if (!(error instanceof IntegrationError && error.code === 'invalid_txn_id')) throw error;
+    });
+  }
+
+  // Transaction controls are carried only by the trusted desktop envelope.
+  // The model's ten public tools have no transaction authority.
+  private async transaction(name: string, input: any, binding: Record<string, unknown>,
+      event: Record<string, unknown>, signal?: AbortSignal) {
+    if (!this.adapter.supportsTransactionGroups()) throw new IntegrationError('unavailable','candidate_unavailable');
+    if (this.recoveryRequired) throw new IntegrationError('uncertain','RECOVERY_REQUIRED');
+    const { transaction, operation_id, txn_id, task_id, session_generation, engine_revision, project_revision,
+      candidate_revision, locked_tracks } = binding;
+    const envelope = { task_id, session_generation, operation_id, project_revision, engine_revision,
+      expected_revision: engine_revision, txn_id, candidate_revision, locked_tracks };
+    const current = this.candidate;
+    const key = JSON.stringify([this.currentSessionId(), operation_id]);
+    const active = !!current && current.view.txn_id === txn_id;
+    event.project_revision_before = this.adapter.getRevision();
+    event.engine_revision_before = this.adapter.desktopHead().engine_revision;
+    let committing = false;
+    try {
+      if (input?.txn_id != null || input?.candidate_revision != null || input?.transaction != null)
+        throw new IntegrationError('invalid_input', 'untrusted_transaction_fields');
+      if (transaction != null && name !== 'music_inspect') throw new IntegrationError('invalid_input','invalid_transaction');
+      if (transaction === 'txn_abort') {
+        if (active) this.candidate = undefined;
+        return await this.adapter.call('txn_abort', envelope);
+      }
+      if (transaction !== 'txn_begin' && !active) {
+        if (transaction === 'txn_commit') {
+          const state = await this.adapter.call('session_summary', {include_notes:false});
+          if (state.commit_identity?.txn_id === txn_id && txn_id) {
+            const result = await this.adapter.call('txn_commit', envelope);
+            return { ...result, engine_revision: result.revision, revision: this.adapter.getRevision() };
+          }
+        }
+        throw new IntegrationError('conflict', this.operationCache.has(key) ? 'operation_id_conflict' : 'invalid_txn_id');
+      }
+      signal?.throwIfAborted();
+      this.adapter.checkRevision(Number(project_revision));
+      const main = transaction === 'txn_begin' || transaction === 'txn_commit'
+        ? await this.adapter.call('session_summary', { include_notes: false }) : undefined;
+      const revision = main?.revision ?? current?.view.engine_revision;
+      if (engine_revision !== revision) throw new IntegrationError('conflict','stale_expected_revision');
+      if (transaction === 'txn_begin') {
+        const result = await this.adapter.call('txn_begin', envelope);
+        if (current?.view.txn_id !== result.txn_id) {
+          const service = new MusicService(this.opts, this.adapter);
+          service.referencedSessionId = this.referencedSessionId;
+          service.restoreContext(this.contextSnapshot());
+          this.candidate = {service, view: { task_id: String(task_id), session_generation: String(session_generation),
+            engine_revision: revision, project_revision: this.adapter.getRevision(), txn_id: result.txn_id,
+            candidate_revision: result.candidate_revision, tracks: new Set() }};
+        }
+        if (signal?.aborted) { await this.discard(); signal.throwIfAborted(); }
+        return result;
+      }
+      const { service, view } = current!;
+      const replay = transaction == null && (service.operationCache.has(key) || service.arrangerOperations.has(key));
+      if (candidate_revision !== view.candidate_revision && !replay)
+        throw new IntegrationError('conflict','stale_candidate_revision');
+      if (transaction === 'txn_commit') {
+        signal?.throwIfAborted();
+        committing = true;
+        const result = await this.adapter.call('txn_commit', envelope);
+        this.candidate = undefined;
+        if (signal?.aborted) throw new IntegrationError('uncertain', 'RECOVERY_REQUIRED');
+        if (!result.no_op) {
+          const after = service.contextSnapshot();
+          const retained = new Set(main.edit_history.undo_group_ids);
+          for (const id of this.groups.keys()) if (!retained.has(id)) this.groups.delete(id);
+          this.groups.set(result.group_id, { before: this.contextSnapshot(), after });
+          this.restoreContext(after);
+        }
+        return { ...result, engine_revision: result.revision, revision:this.adapter.getRevision() };
+      }
+      if (transaction != null) throw new IntegrationError('invalid_input','invalid_transaction');
+      requireRollbackable(name, input);
+      return await this.adapter.withCandidate(view, String(operation_id), signal, async () => {
+        // Check liveness even for reads satisfied entirely by caches.
+        await this.adapter.call('session_summary', {include_notes:false});
+        const result = await service.execute(name,input,signal,binding);
+        signal?.throwIfAborted();
+        return { ...result, revision:view.project_revision, project_revision:view.project_revision,
+          engine_revision:view.engine_revision, candidate_revision:result.candidate_revision ?? view.candidate_revision,
+          ...(isWriteTool(name,input) && {staged:true}) };
+      });
+    } catch (error) {
+      if (committing) {
+        this.candidate = undefined;
+        if (!(error instanceof IntegrationError) || error.category === 'uncertain') this.recoveryRequired = true;
+      } else if (active) await this.discard().catch(() => undefined);
+      throw error;
+    } finally {
+      event.project_revision_after = this.adapter.getRevision();
+      event.engine_revision_after = this.adapter.desktopHead().engine_revision;
+      if (active) event.candidate_revision = current!.view.candidate_revision;
+    }
+  }
+
   invoke(name: string, input: any = {}, signal?: AbortSignal, desktop?: {
     binding: Record<string, unknown>; event: Record<string, unknown>;
   }): Promise<any> {
@@ -3999,6 +4175,13 @@ export class MusicService {
           !Number.isSafeInteger(binding.project_revision) || !Number.isSafeInteger(binding.engine_revision))
         return Promise.reject(new IntegrationError('conflict', 'session_generation_mismatch'));
     }
+    if (desktop && ['txn_id','candidate_revision','transaction'].some(key => desktop.binding[key] != null)) {
+      const run = this.invocationQueue.then(() => this.transaction(name, input, desktop.binding, desktop.event, signal));
+      this.invocationQueue = run.then(() => undefined, () => undefined);
+      return run;
+    }
+    if (input?.txn_id != null || input?.candidate_revision != null || input?.transaction != null)
+      return Promise.reject(new IntegrationError('invalid_input', 'untrusted_transaction_fields'));
     if (name === 'music_analyze' && input?.mode === 'audio_transcribe' && input?.list_providers_only === true) {
       for (const key of ['artifact', 'reference_path', 'session_id', 'output_artifact', 'project_import']) {
         if (Object.hasOwn(input, key)) return Promise.reject(new IntegrationError('invalid_input', 'provider_list_forbids_audio_source_fields'));
@@ -4032,6 +4215,8 @@ export class MusicService {
       event.project_revision_before = before;
       const lifecycle = lifecycleAction(name, input.action);
       const write = !lifecycle && isWriteTool(name, input);
+      if ((write || lifecycle) && this.candidate && (name !== 'music_batch' || batchMutates(input.steps)))
+        await this.discard();
       const receipt = input.action === 'import_midi' || input.action === 'import_reference_tracks';
       const key = JSON.stringify([this.currentSessionId(), binding.operation_id]);
       // execute validates the signature before returning a cached operation.
@@ -4053,7 +4238,8 @@ export class MusicService {
         if (typeof result?.checkpoint_id === 'string')
           event.checkpoint_ref = crypto.createHash('sha256').update(result.checkpoint_id).digest('hex');
         if (name === 'music_inspect' && (input.view ?? 'summary') === 'summary')
-          return { ...result, project_revision: result.revision, engine_revision: this.adapter.desktopHead().engine_revision };
+          return { ...result, project_revision: result.revision, engine_revision: this.adapter.desktopHead().engine_revision,
+            undoable_transaction_group: this.adapter.supportsTransactionGroups() };
         return result;
       } finally {
         event.project_revision_after = this.adapter.getRevision();
@@ -4327,7 +4513,7 @@ export class MusicService {
       const tracksWrites = isWriteTool(name, parsed);
       const recovering = this.recoveryRequired && ['open', 'reopen', 'close'].includes(lifecycle ?? '');
       const scope = lifecycle === 'close' && !currentSession ? this.closedSession : currentSession;
-      const key = tracksWrites && operation_id ? JSON.stringify([scope, operation_id]) : undefined;
+      const key = (tracksWrites || this.adapter.inCandidate()) && operation_id ? JSON.stringify([scope, operation_id]) : undefined;
       const arrangerStage = name === 'music_arrange' && parsed.action === 'apply_arranger_stage';
       const receiptImport = name === 'music_arrange' && parsed.action === 'import_midi' ||
         name === 'music_style' && parsed.action === 'import_reference_tracks';
@@ -4335,7 +4521,7 @@ export class MusicService {
         name === 'music_revise' && ['range_replace', 'pitch_bend_curve', 'connect_phrase', ...performanceActions].includes(parsed.action) ||
         ['music_mix', 'music_mix_update'].includes(name) ||
         name === 'music_arrange' && ['desktop_edit', 'adjust_velocity', 'apply_bass_preview'].includes(parsed.action);
-      const signature = key && mixWrite ? crypto.createHash('sha256').update(requestSignature({
+      const signature = key && (mixWrite || this.adapter.inCandidate()) ? crypto.createHash('sha256').update(requestSignature({
         name, scope, operation_id, expected_revision, payload,
         task_id: binding?.task_id, session_generation: binding?.session_generation,
         project_revision: binding?.project_revision ?? expected_revision ?? null,
@@ -4376,9 +4562,6 @@ export class MusicService {
           this.operationCache.set(key, entry);
         }
       };
-      if (mixWrite && (binding?.txn_id != null || binding?.candidate_revision != null)) {
-        throw new IntegrationError('unavailable', 'candidate_unavailable');
-      }
       const initialRevision = this.adapter.getRevision();
       try {
         if (!recovering && !receiptImport && (tracksWrites || name === 'music_analyze' || name === 'music_sound' && parsed.action === 'capabilities'))
@@ -4394,10 +4577,20 @@ export class MusicService {
           name === 'music_sound' && parsed.action === 'bind' || name === 'music_project' && ['save', 'set_timeline'].includes(parsed.action));
         const result = tracksWrites && (midiWrite || desktopWrite) && dispatched && typeof dispatched === 'object'
           ? { ...dispatched, revision: currentRevision } : dispatched;
+        if (this.adapter.inCandidate() && result && typeof result === 'object') {
+          if (result.partial_failure || result.error_code || result.protection_passed === false ||
+              result.recovery_condition === 'RECOVERY_REQUIRED' ||
+              ['failed', 'rejected', 'uncertain', 'partial_failure'].includes(result.status))
+            throw new IntegrationError('execution_failed', 'candidate_step_failed');
+          if (tracksWrites) result.staged = true;
+          // Cache the revision at completion. Later edits must not change a replayed receipt.
+          result.candidate_revision = this.adapter.candidateRevision();
+        }
         const updatedSession = this.currentSessionId();
         if (lifecycle) {
           await this.clearBassPreview();
           this.lastBlueprint = undefined;
+          this.groups.clear();
           this.recoveryRequired = false;
           this.closedSession = lifecycle === 'close' ? currentSession : undefined;
           if (currentSession) {
@@ -5088,6 +5281,8 @@ export class MusicService {
             steps.push({ index, response: { ...response, ...(details?.rollback_status ? { rollback_status: details.rollback_status } : {}) } });
             failedStepIndexes.push(index);
           }
+          if (failedStepIndexes.length && this.adapter.inCandidate())
+            throw new IntegrationError('execution_failed', 'candidate_step_failed');
           if (failedStepIndexes.length && input.stop_on_error) break;
         }
         const partialFailure = failedStepIndexes.length > 0;
@@ -5412,6 +5607,7 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
     velocity_delta: z.number().int().min(-126).max(126).optional(),
     candidate_id: z.string().uuid().optional(),
     reference_harmony: referenceHarmonySchema.optional(),
+    group_id: id.optional(),
     edit_action:z.enum(['apply','undo','redo']).optional(),
     edit_steps:z.array(z.object({
       op:z.enum(['clip_create','clip_place','clip_copy','clip_split','clip_delete','clip_notes','clip_transfer','track_copy','track_delete','track_reorder','track_rename','audio_place','audio_delete','audio_copy','audio_split']),
@@ -5674,7 +5870,7 @@ const requiredActionFields: Record<string, Record<string, string[]>> = {
     preview_midi: ['staged_ref', 'source_sha256'],
     import_midi: ['staged_ref', 'source_sha256', 'preview_id', 'import_id', 'expected_revision', 'track_indexes'],
     import_audio:['media_ref','expected_revision','operation_id'],
-    desktop_edit: ['track_id', 'edit_action', 'session_id', 'expected_revision', 'operation_id'],
+    desktop_edit: ['edit_action', 'session_id', 'expected_revision', 'operation_id'],
     adjust_velocity: ['track_id', 'start_bar', 'end_bar', 'velocity_delta', 'expected_revision', 'operation_id'],
     preview_bass_range: ['track_id', 'start_bar', 'end_bar', 'expected_revision'],
     apply_bass_preview: ['track_id', 'start_bar', 'end_bar', 'candidate_id', 'expected_revision', 'operation_id'],
@@ -5748,6 +5944,10 @@ export function parseToolInput(name: string, input: unknown): any {
   }
   const args = parsed.data;
   const action = args.action ?? args.mode;
+  if (name === 'music_arrange' && action === 'desktop_edit' &&
+      (!args.track_id && !args.group_id || args.group_id && args.edit_action === 'apply')) {
+    throw new IntegrationError('invalid_input', 'track_id_required');
+  }
   if (name === 'music_mix') {
     const routing = ['tracks', 'sends', 'returns', 'sidechains', 'master', 'dsp'].some(k => args[k] !== undefined);
     if (routing !== (action === 'mix_composite') || routing &&

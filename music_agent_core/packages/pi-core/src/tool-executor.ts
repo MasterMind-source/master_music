@@ -280,7 +280,7 @@ export function createMusicToolExecutor(
           const snapshot = memory.snapshot();
           const written = !readOnly && result.revision_confirmed !== false && before.session_id && snapshot.session_id === before.session_id &&
             (body.session_id === undefined || body.session_id === snapshot.session_id) &&
-            validRevision && revision === snapshot.revision && before.revision !== undefined && revision! > before.revision;
+            validRevision && revision === snapshot.revision && before.revision !== undefined && (revision! > before.revision || body.staged === true);
           const window = written ? phraseWindow(snapshot, tool, params, body) : undefined;
           let evidence = body.phrase_review;
           if (window) {
@@ -289,6 +289,7 @@ export function createMusicToolExecutor(
               operation: "analyze", operation_id: operationId + ":phrase-review",
               input: { mode: "midi", session_id: snapshot.session_id, expected_revision: snapshot.revision, ...window },
             })).catch(() => undefined);
+            if (body.staged && read?.status !== "succeeded") return reply("failed","candidate_readback_failed","execution_failed");
             if (read?.status === "succeeded") {
               const readBody = capabilityResultBody(read);
               if ((readBody.session_id === undefined || readBody.session_id === snapshot.session_id) &&

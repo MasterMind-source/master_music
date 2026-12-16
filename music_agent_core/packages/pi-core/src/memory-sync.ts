@@ -55,6 +55,18 @@ function recordLeadMotif(memory: MusicInvariantsMemory, sectionId: string, start
   return true;
 }
 
+/** A group owns arrangement state. Locks and feedback belong to the user at restore time. */
+export function groupMemory(current: MusicInvariantsMemory, target: ReturnType<MusicInvariantsMemory["snapshot"]>,
+    group: string, session: string, revision: number, operationId?: string) {
+  const live = current.snapshot();
+  const next = MusicInvariantsMemory.fromSnapshot({ ...target, project_group_id: group, project_operation_id: operationId,
+    locked_scopes: live.locked_scopes, recent_feedback: live.recent_feedback });
+  next.reconcileDiskSession(session, revision);
+  next.invalidateCalibrationEvidence();
+  next.invalidateAnchorGate();
+  return next;
+}
+
 export function syncMusicMemoryFromResult(
   musicMemory: MusicInvariantsMemory,
   body: Record<string, unknown>,
@@ -363,6 +375,19 @@ export function syncMusicMemoryFromResult(
   if (typeof checkpoint === "string") {
     musicMemory.recordCheckpoint(checkpoint);
     changed = true;
+  }
+  if (body.staged && succeeded && action === "desktop_edit" && params.edit_action === "apply" &&
+      typeof params.track_id === "string" && Array.isArray(params.edit_steps) && Array.isArray(body.steps)) {
+    const source = params.track_id;
+    for (const [i, step] of params.edit_steps.entries()) {
+      const copy = body.steps[i]?.new_track_id;
+      if (step.op === "track_copy" && typeof copy === "string") {
+        const role = snap.role_map?.[source] ?? snap.track_roles[source] ?? "unknown";
+        musicMemory.registerTrackRole(copy, role);
+        if (snap.role_map?.[source]) musicMemory.setRoleMap({ ...musicMemory.snapshot().role_map, [copy]: role });
+      }
+      if (step.op === "track_delete") musicMemory.removeTrackRole(source);
+    }
   }
   if (Array.isArray(body.tracks)) {
     for (const tr of body.tracks as Array<Record<string, any>>) {

@@ -3,6 +3,7 @@ mod edits;
 #[cfg(test)]
 mod merge_tests;
 pub mod project;
+pub(crate) mod transactions;
 use crate::{
     dsp::{audio_io, renderer},
     model::*,
@@ -42,17 +43,25 @@ struct Cached {
     bytes: usize,
 }
 
+#[derive(Default)]
+struct ReplayCache {
+    responses: HashMap<RequestKey, Cached>,
+    bytes: usize,
+    order: VecDeque<RequestKey>,
+}
+
 pub struct Engine {
     pub session: Option<Session>,
     catalog: Catalog,
-    cache: HashMap<RequestKey, Cached>,
-    cache_bytes: usize,
-    order: VecDeque<RequestKey>,
+    replay: ReplayCache,
     active: HashSet<RequestKey>,
     history: edits::History,
+    transaction: Option<transactions::Transaction>,
+    staging: bool,
     pub shutdown: bool,
     last_path: Option<PathBuf>,
     uncertain: bool,
+    group_recovery: bool,
     pending_project: Option<(Session, bool)>,
 }
 
@@ -175,12 +184,20 @@ pub fn failure(q: &Value, code: &str) -> Value {
             | "explicit_sound_id_required"
             | "ambiguous_sound"
             | "confirm_sound_relink"
+            | "candidate_operation_forbidden"
     ) {
         "precondition"
     } else if matches!(
         code,
         "ENGINE_BUSY"
             | "edit_conflict"
+            | "invalid_txn_id"
+            | "sound_catalog_drift"
+            | "session_generation_mismatch"
+            | "stale_candidate_revision"
+            | "history_group_mismatch"
+            | "transaction_busy"
+            | "locked_scope"
             | "track_id_conflict"
             | "stale_expected_revision"
             | "destination_exists"
@@ -281,18 +298,22 @@ impl Engine {
         Ok(Self {
             session: None,
             catalog: Catalog::new()?,
-            cache: HashMap::new(),
-            cache_bytes: 0,
-            order: VecDeque::new(),
+            replay: ReplayCache::default(),
             active: HashSet::new(),
             history: edits::History::default(),
+            transaction: None,
+            staging: false,
             shutdown: false,
             last_path: None,
             uncertain: false,
+            group_recovery: false,
             pending_project: None,
         })
     }
     pub fn handle(&mut self, q: Value) -> Value {
+        self.route(q)
+    }
+    fn checked_request(&mut self, q: Value) -> Value {
         if q.get("request_id")
             .is_some_and(|id| !id.is_null() && !valid_id(id))
         {
@@ -311,8 +332,7 @@ impl Engine {
     fn handle_operation(&mut self, q: Value, fallback: Option<RequestKey>) -> Value {
         // Transport IDs may change on retry. Hash the canonical JSON envelope
         // (including both revisions and the reserved candidate fields).
-        if q["op"] == "desktop_edit"
-            && q["action"] == "mix_composite"
+        if (q["op"] == "desktop_edit" && q["action"] == "mix_composite" || self.staging)
             && q.get("operation_id").is_some()
         {
             if !valid_id(&q["operation_id"]) {
@@ -331,6 +351,21 @@ impl Engine {
 
     fn handle_key(&mut self, q: Value, key: Option<RequestKey>) -> Value {
         let op = q["op"].as_str().unwrap_or("");
+        if self.staging
+            && !q["candidate_revision"].is_null()
+            && self
+                .transaction
+                .as_ref()
+                .is_some_and(|t| t.revision != q["candidate_revision"])
+            && !key
+                .as_ref()
+                .is_some_and(|key| self.replay.responses.contains_key(key))
+        {
+            return failure(&q, "stale_candidate_revision");
+        }
+        if self.group_recovery && matches!(op, "batch" | "open" | "close") {
+            return failure(&q, "state_uncertain");
+        }
         let recovery = self.uncertain && recovery_op(op);
         if self.uncertain && !recovery && !read_op(op, &q) {
             return failure(&q, "state_uncertain");
@@ -347,7 +382,7 @@ impl Engine {
             if self.active.contains(key) {
                 return failure(&q, "request_id_payload_mismatch");
             }
-            if let Some(entry) = self.cache.get(key) {
+            if let Some(entry) = self.replay.responses.get(key) {
                 if entry.digest != digest {
                     return failure(&q, "request_id_payload_mismatch");
                 }
@@ -369,6 +404,17 @@ impl Engine {
                 failure(&q, &code)
             }
         };
+        if self.staging && response["status"] == "succeeded" {
+            let t = self.transaction.as_ref().unwrap();
+            if response["result"].is_object() {
+                response["result"]["candidate_revision"] = json!(t.revision);
+                if !read_op(op, &q) || op == "batch" {
+                    response["result"]["staged"] = json!(true);
+                    response["result"]["revision"] = json!(t.project.revision);
+                }
+            }
+            response["candidate_revision"] = json!(t.revision);
+        }
         let encoded =
             state::bounded_json(&response, false, state::MAX_JSON_BYTES).unwrap_or_else(|_| {
                 response = failure(&q, "response_budget_exceeded");
@@ -387,24 +433,25 @@ impl Engine {
         if bytes > CACHE_BYTES {
             return;
         }
-        if let Some(old) = self.cache.remove(&key) {
-            self.cache_bytes -= old.bytes;
-            self.order.retain(|k| k != &key);
+        if let Some(old) = self.replay.responses.remove(&key) {
+            self.replay.bytes -= old.bytes;
+            self.replay.order.retain(|k| k != &key);
         }
-        while self.order.len() >= 4096 || self.cache_bytes + bytes > CACHE_BYTES {
+        while self.replay.order.len() >= 4096 || self.replay.bytes + bytes > CACHE_BYTES {
             if let Some(old) = self
+                .replay
                 .order
                 .pop_front()
-                .and_then(|key| self.cache.remove(&key))
+                .and_then(|key| self.replay.responses.remove(&key))
             {
-                self.cache_bytes -= old.bytes;
+                self.replay.bytes -= old.bytes;
             } else {
                 break;
             }
         }
-        self.cache_bytes += bytes;
-        self.order.push_back(key.clone());
-        self.cache.insert(
+        self.replay.bytes += bytes;
+        self.replay.order.push_back(key.clone());
+        self.replay.responses.insert(
             key,
             Cached {
                 digest,
@@ -414,6 +461,9 @@ impl Engine {
         );
     }
     fn project(&self) -> Res<&Project> {
+        if self.staging {
+            return Ok(&self.transaction.as_ref().ok_or("invalid_txn_id")?.project);
+        }
         self.session
             .as_ref()
             .map(|s| &s.project)
@@ -426,6 +476,10 @@ impl Engine {
         Ok(v)
     }
     fn commit(&mut self, mut p: Project) -> Res<()> {
+        p.commit_identity = None;
+        if self.staging {
+            return self.stage(p);
+        }
         let s = self.session.as_mut().ok_or("NO_SESSION")?;
         p.revision = p.revision.checked_add(1).ok_or("invalid_revision")?;
         p.dirty = true;
@@ -500,7 +554,19 @@ impl Engine {
         let mut v = json!({"schema_version":p.schema_version,"mix_buses":p.mix_buses,"session_id":p.session_id,"revision":p.revision,"dirty":p.dirty,"sample_rate":p.sample_rate,"timeline":p.timeline.public(),"transport":transport(!inspect),"tracks":tracks});
         v["catalog_revision"] = json!(self.catalog.catalog_revision());
         v["tempo_map_count"] = json!(p.timeline.tempo_map.len());
-        v["edit_history"] = self.history.cursor();
+        if !self.staging && !inspect {
+            v["project_digest"] = json!(state::hash(&serde_json::to_vec(p).unwrap()));
+        }
+        v["edit_history"] = if self.staging {
+            edits::History::default().cursor()
+        } else {
+            self.history.cursor()
+        };
+        if !self.staging {
+            if let Some(identity) = &p.commit_identity {
+                v["commit_identity"] = identity.clone();
+            }
+        }
         if inspect || include_effects {
             v["master"] = json!({"mix":p.master.public(),"effects":p.master.effects});
         }
@@ -518,7 +584,7 @@ impl Engine {
     fn discover(&mut self) -> Res<Value> {
         self.catalog.refresh()?;
         let capabilities: Value = serde_json::from_str(include_str!("capabilities.json")).unwrap();
-        let mut result = json!({"engine_version":"music-engine-0.1.0","sound_mapping":{"version":1},"desktop_edit":{"version":1,"sound_catalog_v2":true,"mix_buses_v1":true,"query":"clip_query","transaction":"desktop_edit","velocity_patch":true,"range_preview":true,"scoped_inspection":true,"undoable_midi_range":true,"undoable_project_merge":true},"protocol":{"name":"stdio-jsonl","draft_version":"0.1"},"backend":{"mode":"Dummy","realtime_audition":{"availability":"unavailable","reason":"Dummy backend selected; realtime audition is disabled"},"offline_export":{"availability":"available","reason":"native SF2, WavKit and SFZ, DSP, WAV/FLAC and SMF1 offline rendering"}},"capabilities":capabilities["capabilities"],"sound_capabilities":capabilities["sound_capabilities"],"sound_catalog":self.catalog.public(),"error_model":{"categories":["precondition","unavailable","invalid_input","conflict","execution_failed","uncertain"],"fields":["error_code","error_category","retryable","recovery_hint"]},"limitations":["single writer per directory project","SF2, WavKit and SFZ offline synthesis","native DSP; parameters aligned to Wave 0 TTL","Dummy transport; realtime audition unavailable","OxiSynth internal 64-sample scheduling granularity"]});
+        let mut result = json!({"engine_version":"music-engine-0.1.0","sound_mapping":{"version":1},"desktop_edit":{"version":1,"sound_catalog_v2":true,"mix_buses_v1":true,"query":"clip_query","transaction":"desktop_edit","velocity_patch":true,"range_preview":true,"scoped_inspection":true,"undoable_midi_range":true,"undoable_project_merge":true,"undoable_transaction_group":true},"protocol":{"name":"stdio-jsonl","draft_version":"0.1"},"backend":{"mode":"Dummy","realtime_audition":{"availability":"unavailable","reason":"Dummy backend selected; realtime audition is disabled"},"offline_export":{"availability":"available","reason":"native SF2, WavKit and SFZ, DSP, WAV/FLAC and SMF1 offline rendering"}},"capabilities":capabilities["capabilities"],"sound_capabilities":capabilities["sound_capabilities"],"sound_catalog":self.catalog.public(),"error_model":{"categories":["precondition","unavailable","invalid_input","conflict","execution_failed","uncertain"],"fields":["error_code","error_category","retryable","recovery_hint"]},"limitations":["single writer per directory project","SF2, WavKit and SFZ offline synthesis","native DSP; parameters aligned to Wave 0 TTL","Dummy transport; realtime audition unavailable","OxiSynth internal 64-sample scheduling granularity"]});
         result["catalog_revision"] = json!(self.catalog.catalog_revision());
         result["midi_pitch_bend"] = json!({"version":1});
         result["midi_export"] = json!({"range":true});
@@ -565,6 +631,7 @@ impl Engine {
         };
         let (dir, file) = Session::acquire(path, true)?;
         let mut p = Project {
+            commit_identity: None,
             mix_buses: None,
             schema_version: version.clone(),
             session_id: format!("sess-{}", &state::hash(state::unique().as_bytes())[..16]),
@@ -701,7 +768,9 @@ impl Engine {
             };
             if result.is_ok() {
                 self.history = edits::History::default();
+                self.transaction = None;
                 self.uncertain = false;
+                self.group_recovery = false;
             }
             return result;
         }
@@ -729,6 +798,7 @@ impl Engine {
                 let mut p = s.project.clone();
                 p.revision = p.revision.checked_add(1).ok_or("invalid_revision")?;
                 p.dirty = false;
+                p.commit_identity = None;
                 s.write(&p)?;
                 s.project = p;
                 Ok(json!({"revision":s.project.revision}))
@@ -741,6 +811,7 @@ impl Engine {
                 let mut p = s.project.clone();
                 p.revision = p.revision.checked_add(1).ok_or("invalid_revision")?;
                 p.dirty = false;
+                p.commit_identity = None;
                 let next = Session {
                     project: p,
                     dir: dir.clone(),
@@ -1334,7 +1405,7 @@ impl Engine {
             .as_array()
             .filter(|s| !s.is_empty())
             .ok_or("invalid_steps")?;
-        let stop = boolean(q, "stop_on_error", true)?;
+        let stop = self.staging || boolean(q, "stop_on_error", true)?;
         let seq;
         let anonymous;
         let parent = match key {
@@ -1349,6 +1420,7 @@ impl Engine {
         };
         let parent_id = match parent {
             RequestKey::Anonymous(seq) => format!("anonymous-batch-{seq}"),
+            RequestKey::Mix(_) if self.staging => string(q, "operation_id")?.to_owned(),
             _ => q["request_id"]
                 .as_str()
                 .ok_or("invalid_request_id")?
@@ -1375,7 +1447,21 @@ impl Engine {
                     RequestKey::Child(Box::new(parent.clone()), i)
                 };
                 request["request_id"] = json!(step_id);
-                self.handle_operation(request, Some(key))
+                if self.staging {
+                    request["txn_id"] = q["txn_id"].clone();
+                    request["candidate_revision"] =
+                        json!(self.transaction.as_ref().unwrap().revision);
+                }
+                if !self.staging
+                    && (!request["txn_id"].is_null() || !request["candidate_revision"].is_null())
+                {
+                    failure(&request, "invalid_txn_id")
+                } else {
+                    if !self.staging && !read_op(request["op"].as_str().unwrap_or(""), &request) {
+                        self.abort_active();
+                    }
+                    self.handle_operation(request, Some(key))
+                }
             };
             let step = json!({"index":i,"request_id":step_id,"response":r});
             let size = state::bounded_json(
@@ -1406,6 +1492,9 @@ impl Engine {
             result["failed_step_index"] = json!(i);
             result["recovery_hint"] =
                 json!("review_completed_steps_and_resume_from_the_failed_step");
+        }
+        if self.staging && failed.is_some() {
+            return err("candidate_step_failed");
         }
         Ok(result)
     }
@@ -1587,9 +1676,15 @@ mod tests {
                 vec![b' '; 9 * 1024 * 1024],
             );
         }
-        assert!(engine.cache_bytes <= CACHE_BYTES);
-        assert_eq!(engine.order.len(), 3);
-        assert!(!engine.cache.contains_key(&RequestKey::Anonymous(0)));
-        assert!(engine.cache.contains_key(&RequestKey::Anonymous(3)));
+        assert!(engine.replay.bytes <= CACHE_BYTES);
+        assert_eq!(engine.replay.order.len(), 3);
+        assert!(!engine
+            .replay
+            .responses
+            .contains_key(&RequestKey::Anonymous(0)));
+        assert!(engine
+            .replay
+            .responses
+            .contains_key(&RequestKey::Anonymous(3)));
     }
 }

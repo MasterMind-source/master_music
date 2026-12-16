@@ -2298,7 +2298,7 @@ test("PTC honors DAW locks and steering interrupts the remaining program without
     }
   });
   track=(await task.add("锁定贝斯","gm.piano")).addedTrack;
-  await task.lockScope({target:track,start_bar:0,end_bar:1,reason:"保留音符"});
+  const lock = await task.lockScope({target:track,start_bar:0,end_bar:1,reason:"保留音符"});
   const model=await modelServer(t,(res,body,n)=>{
     if(n===1) return invokeTool(res,"lock-program","music_program",{code:`call("music_arrange",${JSON.stringify({action:"edit_midi",track_id:track,notes:[{pitch:60,start:0,length:1,velocity:90}]})}); return 1`});
     if(n===3) return invokeTool(res,"steer-program","music_program",{code:`call("music_mix",{action:"update",track_id:${JSON.stringify(track)},volume_db:-8});call("music_arrange",{action:"create_track",kind:"midi",name:"obsolete"});return 2`});
@@ -2308,6 +2308,8 @@ test("PTC honors DAW locks and steering interrupts the remaining program without
   await task.chat("测试锁定范围",model.config,()=>{});
   assert.match(wireText(model.requests[1].request.messages.at(-1)),/locked_scope_violation/);
   assert.equal((await task.summary()).revision,before.revision);
+  // A locked track also rejects gain changes. Exercise steering on a writable track.
+  assert.equal(await task.unlockScope(lock.scope_id), true);
   await task.chat("逐步调整工程",model.config,()=>{},undefined,undefined,{turnId});
   await steer;
   assert.ok(steer);const after=await task.summary();
@@ -2351,7 +2353,7 @@ for (const ptc of [false, true]) {
     const selected = (await task.add("合成贝斯", "gm.piano")).addedTrack;
     await task.gain(named, -6, (await task.summary()).revision);
     await task.gain(selected, -6, (await task.summary()).revision);
-    await task.lockScope({ target: named, start_bar: 0, end_bar: 1, reason: "保留音符" });
+    const lock = await task.lockScope({ target: named, start_bar: 0, end_bar: 1, reason: "保留音符" });
     const before = await task.summary();
     let scenario, rejected, manuallyEdited;
     const model = await modelServer(t, async (res, body) => {
@@ -2386,6 +2388,9 @@ for (const ptc of [false, true]) {
     await assert.rejects(chat("把电贝斯降 3 dB。"), { code: "missing_tool_receipt" });
     assert.equal(rejected.error_code, "gain_target_mismatch");
     assert.deepEqual(await task.summary(), before);
+    await assert.rejects(task.gain(named, -7, before.revision), /locked_scope_violation/);
+    assert.deepEqual(await task.summary(), before);
+    assert.equal(await task.unlockScope(lock.scope_id), true);
     scenario = "stale";
     await assert.rejects(chat("把电贝斯降 3 dB。"), { code: "missing_tool_receipt" });
     assert.equal(rejected.error_code, "stale_expected_revision");

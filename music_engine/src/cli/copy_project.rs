@@ -84,6 +84,7 @@ pub(super) fn copy(source: &Path, destination: &Path, media_root: Option<&Path>)
                 .ok_or("invalid_audio_path")?
                 .into();
         }
+        p.commit_identity = None;
         p.session_id = format!("desktop-{}", state::unique());
         p.dirty = false;
         state::atomic_json(&dest.join("project.mproj.json"), &p)?;

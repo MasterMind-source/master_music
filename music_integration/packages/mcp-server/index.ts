@@ -35,8 +35,9 @@ const descriptions: Record<string, string> = {
 
 for (const name of activeToolNames) {
   const schema = toolSchemas[name]!;
-  // Preserve unknown fields until the action-specific MIDI allowlist has run.
-  const inputSchema = (name === 'music_arrange' || name === 'music_style') && schema instanceof z.ZodObject ? schema.passthrough() : schema;
+  // Preserve reserved fields until the host boundary rejects untrusted transaction IDs.
+  // The service then parses the original tool schema and action-specific allowlists.
+  const inputSchema = schema instanceof z.ZodObject ? schema.passthrough() : schema;
   server.registerTool(
     name,
     { description: descriptions[name] ?? `Music integration tool ${name}`, inputSchema },
@@ -49,7 +50,7 @@ for (const name of activeToolNames) {
       } } } : {};
       try {
         const result = await service.invoke(name, args, extra.signal, binding && typeof binding === 'object'
-          ? { binding: binding as Record<string, unknown>, event } : undefined);
+          ? { binding: { ...binding, midi_receipt_only: extra._meta?.midi_receipt_only === true }, event } : undefined);
         return { ...meta(result?.status ?? 'succeeded'), content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result };
       } catch (e) {
         const result = service.errorResponse(e);

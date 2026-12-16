@@ -2,7 +2,8 @@ import { randomUUID } from "node:crypto";
 import type { CapabilityPort } from "../../integration-port/src/index.ts";
 import { isWorkspaceRelativePath } from "../../runtime-core/src/local-player.ts";
 import { V2_OP_MAP } from "./pi-session-bridge.ts";
-import type { createMusicToolExecutor } from "./tool-executor.ts";
+import { MusicInvariantsMemory } from "../../music-domain/src/music-memory.ts";
+import { createMusicToolExecutor } from "./tool-executor.ts";
 
 type Executor = ReturnType<typeof createMusicToolExecutor>;
 /** One handle per task, sharing that task's executor with the model and slash commands. */
@@ -64,4 +65,12 @@ export function createProjectSession(
       call("music_mix", { action: "update", track_id, volume_db }, revision),
     close: () => call("music_project", { action: "close" }),
   };
+}
+
+/** One executor and read cache per candidate. The host supplies a scoped port,
+ * including for the executor's own readbacks. No persistence callbacks here. */
+export function createCandidateSession(port: CapabilityPort, main: MusicInvariantsMemory) {
+  const memory = MusicInvariantsMemory.fromSnapshot(main.snapshot());
+  const execute = createMusicToolExecutor(memory, undefined, undefined, { authoritativeIds: true });
+  return { memory, session: createProjectSession(port, execute) };
 }

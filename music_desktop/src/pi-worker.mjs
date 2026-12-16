@@ -527,7 +527,9 @@ export function createRequestStream(
     }
     function estimated(request) {
       return (
-        estimateTokens(request.messages) + (request.messages[0]?.toolsAdded?.length ?? 0) * 12
+        // The provider never receives Pi's per-message token and cost counters.
+        estimateTokens(request.messages.map(({ usage, ...message }) => message)) +
+        (request.messages[0]?.toolsAdded?.length ?? 0) * 12
       );
     }
     function publish(request, measured) {

@@ -2,6 +2,20 @@ import { projectIndependentOperation } from "../../integration-port/src/audio-op
 import { activeGlueRoles, type LockedMusicScope, MusicInvariantsMemory } from "../../music-domain/src/music-memory.ts";
 import { normalizeBatchSteps } from "./context-optimizer.ts";
 
+/** Resolve role locks against both sides. An unresolved role cannot prove a safe restore. */
+export function groupLocks(live: ReturnType<MusicInvariantsMemory["snapshot"]>,
+    target: ReturnType<MusicInvariantsMemory["snapshot"]>): string[] {
+  const ids = new Set<string>();
+  for (const {target: name} of live.locked_scopes) {
+    const matches = [live, target].flatMap(side =>
+      [...Object.entries(side.track_roles), ...Object.entries(side.role_map ?? {})]
+        .filter(([id, role]) => id === name || role.toLowerCase() === name.toLowerCase()).map(([id]) => id));
+    if (name === "all" || !matches.length) ids.add("all");
+    for (const id of matches) ids.add(id);
+  }
+  return [...ids].sort();
+}
+
 export interface LockViolationResult {
   readonly blocked: boolean;
   readonly tool: string;

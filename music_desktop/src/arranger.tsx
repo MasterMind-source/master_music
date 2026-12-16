@@ -645,6 +645,7 @@ export function Arranger({
     steps: Step[],
     action = "apply",
     revision = rev,
+    groupId?: string,
   ) => {
     if (locked.current) return;
     locked.current = true;
@@ -658,6 +659,7 @@ export function Arranger({
         action,
         steps,
         revision,
+        groupId,
       );
       await refresh();
       const last = result.steps?.at(-1);
@@ -1469,7 +1471,8 @@ export function Arranger({
   }
   function stepHistory(action: "undo" | "redo") {
     const track = history?.[action];
-    if (!busy && track) void commit(track, [], action);
+    const group = history?.[action === "undo" ? "undo_group_id" : "redo_group_id"];
+    if (!busy && (track || group)) void commit(track ?? "", [], action, rev, group ?? undefined);
   }
   useEffect(() => {
     const keys = (e: KeyboardEvent) => {
@@ -1662,7 +1665,7 @@ export function Arranger({
             type="button"
             aria-label="撤销"
             title="撤回上一步 (Ctrl/⌘+Z)"
-            disabled={busy || !history?.undo}
+            disabled={busy || (!history?.undo && !history?.undo_group_id)}
             onClick={() => stepHistory("undo")}
           >
             <Icon name="undo" size={15} />
@@ -1672,7 +1675,7 @@ export function Arranger({
             type="button"
             aria-label="重做"
             title="前进到下一步 (Ctrl/⌘+Shift+Z / Ctrl+Y)"
-            disabled={busy || !history?.redo}
+            disabled={busy || (!history?.redo && !history?.redo_group_id)}
             onClick={() => stepHistory("redo")}
           >
             <Icon name="redo" size={15} />

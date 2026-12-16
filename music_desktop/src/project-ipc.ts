@@ -164,6 +164,7 @@ type Task = {
     action: string,
     steps: unknown[],
     revision: number,
+    groupId?: string,
   ): Promise<unknown>;
   summary(): Promise<unknown>;
   add(name: string, preset: string): Promise<unknown>;
@@ -844,9 +845,10 @@ export function installProjects(
       ["apply", "undo", "redo"].includes(String(args[1])) &&
       Array.isArray(args[2]) &&
       args[2].length <= 128 &&
-      Number.isSafeInteger(args[3])
+      Number.isSafeInteger(args[3]) &&
+      (args[4] === undefined || (args[1] !== "apply" && typeof args[4] === "string" && /^[a-f0-9]{64}$/.test(args[4])))
     )
-      return task.edit(args[0], String(args[1]), args[2], Number(args[3]));
+      return task.edit(args[0], String(args[1]), args[2], Number(args[3]), args[4]);
     if (op === "bindDefaults") return task.bindDefaults();
     if (op === "sounds") return task.sounds();
     if (op === "soundPreviewPresets" && typeof args[0] === "string")

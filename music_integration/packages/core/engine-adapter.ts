@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import { appendFileSync, existsSync } from 'node:fs';
@@ -63,7 +64,25 @@ const MUTATING_ENGINE_OPS = new Set([
   'set_timeline',
 ]);
 
+export type CandidateView = {
+  txn_id: string; candidate_revision: number; task_id: string; session_generation: string;
+  engine_revision: number; project_revision: number; tracks: Set<string>;
+};
 export class EngineAdapter {
+  private readonly route = new AsyncLocalStorage<{
+    view: CandidateView; operationId: string; step: number; signal?: AbortSignal; failed?: boolean;
+  }>();
+  private transactionGroups = false;
+  supportsTransactionGroups() { return this.transactionGroups; }
+  inCandidate() { return !!this.route.getStore(); }
+  candidateRevision() { return this.route.getStore()?.view.candidate_revision; }
+  withCandidate<T>(view: CandidateView, operationId: string, signal: AbortSignal | undefined, run: () => Promise<T>) {
+    return this.route.run({ view, operationId, step: 0, signal }, async () => {
+      const result = await run();
+      if (this.route.getStore()?.failed) throw new IntegrationError('precondition', 'candidate_aborted');
+      return result;
+    });
+  }
   private proc?: ChildProcessWithoutNullStreams;
   private processFinished?: Promise<void>;
   private rl?: readline.Interface;
@@ -224,6 +243,7 @@ export class EngineAdapter {
       const discovery = await this.call('discover');
       this.engineVersion = discovery?.engine_version?.replace(/^music-engine-/, '');
       this.desktopEdits = this.engineKind === 'lite' && discovery?.desktop_edit?.version === 1;
+      this.transactionGroups = this.desktopEdits && discovery.desktop_edit.undoable_transaction_group === true;
       this.mixBusesV1 = this.desktopEdits && discovery.desktop_edit.mix_buses_v1 === true;
       this.soundCatalogV2 = this.desktopEdits && discovery.desktop_edit.sound_catalog_v2 === true;
       this.velocityPatch = this.desktopEdits && discovery?.desktop_edit?.velocity_patch === true;
@@ -305,7 +325,19 @@ export class EngineAdapter {
     }
 
     const request_id = this.nextRequestId();
+    const context = this.route.getStore();
+    context?.signal?.throwIfAborted();
+    if (context?.failed) throw new IntegrationError('precondition', 'candidate_aborted');
     const req = { request_id, op, ...body };
+    if (context) {
+      const { tracks, ...binding } = context.view;
+      // One tool call can issue many reads and writes. Bind every subrequest
+      // to the host operation and the staged head observed at dispatch.
+      const operation_id = crypto.createHash('sha256').update(JSON.stringify([
+        binding.txn_id, context.operationId, context.step++, binding.candidate_revision,
+      ])).digest('hex');
+      Object.assign(req, binding, { operation_id, expected_revision: binding.engine_revision });
+    }
 
     const response = await new Promise<any>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -333,6 +365,10 @@ export class EngineAdapter {
     });
 
     const clean = this.sandbox.sanitize(response);
+    if (context) {
+      if (clean.status !== 'succeeded' || !Number.isSafeInteger(clean.candidate_revision)) context.failed = true;
+      else context.view.candidate_revision = Math.max(context.view.candidate_revision, clean.candidate_revision);
+    }
     if (clean.status === 'succeeded' && ['create', 'open', 'reopen'].includes(op)) {
       this.projectPath = body.path ?? this.projectPath;
       this.sessionId = clean.result?.session_id ?? this.sessionId;
@@ -378,6 +414,16 @@ export class EngineAdapter {
           }
           throw new IntegrationError(e.error_category, e.error_code, e.retryable, e.recovery_hint, e);
         }
+        const view = this.route.getStore()?.view;
+        if (view) {
+          if (op === 'track_create' && (r.result?.kind ?? body.kind) === 'midi') view.tracks.add(r.result.track_id);
+          if (op === 'track_delete') view.tracks.delete(body.track_id);
+          return r.result;
+        }
+        if (op === 'txn_commit' && r.result.revision !== this.engineRevision) {
+          this.engineRevision = r.result.revision;
+          this.revision++;
+        }
         if (['create', 'open', 'reopen', 'close'].includes(op)) this.createdMidiTracks.clear();
         if (op === 'track_create' && (r.result?.kind ?? body.kind) === 'midi' && r.result?.track_id) {
           this.createdMidiTracks.add(r.result.track_id);
@@ -389,6 +435,7 @@ export class EngineAdapter {
         }
         return r.result;
       } catch (error) {
+        if (this.route.getStore()) { this.route.getStore()!.failed = true; throw error; }
         if (mutates && error instanceof IntegrationError && ['uncertain', 'partial_failure'].includes(error.category)) {
           this.revision += 1;
         }
@@ -477,7 +524,7 @@ export class EngineAdapter {
   }
 
   isMidiTrackCreatedInCurrentOpenSession(trackId: string): boolean {
-    return this.createdMidiTracks.has(trackId);
+    return !!this.route.getStore()?.view.tracks.has(trackId) || this.createdMidiTracks.has(trackId);
   }
 
   async close(): Promise<void> {

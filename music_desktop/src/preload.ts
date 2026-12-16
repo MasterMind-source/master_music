@@ -142,6 +142,7 @@ const desktop: Desktop = {
     action: string,
     steps: unknown[],
     revision: number,
+    groupId?: string,
   ) =>
     ipcRenderer.invoke(
       "desktop-project",
@@ -151,6 +152,7 @@ const desktop: Desktop = {
       action,
       steps,
       revision,
+      groupId,
     ),
   preview: (id: string, preset: string) =>
     ipcRenderer.invoke("desktop-project", id, "preview", preset),

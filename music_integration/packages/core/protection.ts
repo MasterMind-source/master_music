@@ -152,6 +152,12 @@ export function protectionDiff(i: ProtectionInput): ProtectionDiff[] {
   delete metaA.transport;
   delete metaB.edit_history;
   delete metaA.edit_history;
+  // A content digest changes for every valid note edit. Receipts describe the last publication.
+  for (const meta of [metaB, metaA]) {
+    delete meta.project_digest;
+    delete meta.commit_identity;
+    delete meta.candidate_revision;
+  }
   diffs.push({
     kind: 'project_meta',
     passed: stable(metaB) === stable(metaA),

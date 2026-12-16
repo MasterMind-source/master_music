@@ -303,6 +303,7 @@ impl Catalog {
     pub(super) fn overlays(&mut self) -> Res<()> {
         self.resources
             .retain(|r| r.get("internal_origin").is_none());
+        self.user_revision = 0;
         if let Some(path) = &self.user_manifest {
             if path.is_file() {
                 let v: Value = state::read_json_path(path, "manifest_read_failed")?;
@@ -478,5 +479,45 @@ impl Catalog {
             let _ = fs::remove_dir_all(dest);
         }
         result
+    }
+}
+
+// Keep the same registry locks as catalog writers until the project rename completes.
+impl Catalog {
+    pub(crate) fn freeze_catalog(&mut self) -> Res<(Vec<fs::File>, String)> {
+        let mut guards = vec![];
+        if let Some((registry, packs)) = self.locks()? {
+            guards.extend([registry, packs]);
+        }
+        if let Some(path) = &self.user_manifest {
+            let path = state::canonical_file(path)?;
+            if Some(&path) != self.manifest.as_ref() && Some(&path) != self.packs_manifest.as_ref()
+            {
+                // Avoid waiting on an aliased lock while holding the registry pair.
+                guards.push(state::lock(
+                    Path::new(&format!("{}.lock", path.display())),
+                    false,
+                )?);
+            }
+        }
+        self.refresh()?;
+        let resources: Vec<_> = self
+            .resources
+            .iter()
+            .map(|r| {
+                let digest = if r["availability"] == "available" {
+                    Self::identity(r).ok()
+                } else {
+                    None
+                };
+                json!([r["sound_id"], r["availability"], digest, r["presets"]])
+            })
+            .collect();
+        Ok((
+            guards,
+            state::hash(
+                &serde_json::to_vec(&(&self.revision, &self.user_revision, resources)).unwrap(),
+            ),
+        ))
     }
 }

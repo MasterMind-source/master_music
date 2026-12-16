@@ -104,3 +104,33 @@ test("shared import, rename, missing dependency, explicit relink and fork after 
   assert.deepEqual((await task.renderPreview(0, 1)).bytes, before.bytes);
   assert.ok((await task.preview(preset.id)).length > 44);
 });
+
+test("same-task import aborts ACTIVE and a different task's import prevents commit", async t => {
+  const { openTask } = await import("../build/runtime/session.mjs");
+  const base = await temp(t);
+  const sample = join(base, "hit.wav");
+  await fs.writeFile(sample, wave());
+  const task = await openTask(join(base, "primary"), resources, process.execPath);
+  try {
+    const first = await task.beginCandidate();
+    await task.importSound(sample);
+    await assert.rejects(task.candidateCall(first.txn_id, "music_inspect", {}), /invalid_txn_id/);
+    const before = await task.summary();
+    const next = await task.beginCandidate();
+    await task.candidateCall(next.txn_id, "music_mix", { action: "mix_composite", master: { gain_db: -3 } });
+    const other = await openTask(join(base, "other"), resources, process.execPath);
+    try {
+      await other.importSound(sample);
+    } finally {
+      await other.close();
+    }
+    await assert.rejects(task.commitCandidate(next.txn_id), /sound_catalog_drift/);
+    const after = await task.summary();
+    assert.equal(after.engine_revision, before.engine_revision);
+    assert.equal(after.revision, before.revision);
+    assert.deepEqual(after.edit_history, before.edit_history);
+    assert.equal(task.getSyncState().diskReopenRequired, false);
+  } finally {
+    await task.close();
+  }
+});

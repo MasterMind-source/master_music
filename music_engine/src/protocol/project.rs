@@ -59,6 +59,7 @@ pub fn dump(p: &Project) -> Value {
 }
 pub fn empty() -> Project {
     Project {
+        commit_identity: None,
         mix_buses: None,
         schema_version: "2.0".into(),
         session_id: "declarative".into(),
@@ -123,6 +124,7 @@ pub fn apply(
             "sound_pack",
             "sound_pack_id",
             "session_id",
+            "commit_identity",
             "revision",
             "dirty",
             "next_track_seq",

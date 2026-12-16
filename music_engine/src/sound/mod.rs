@@ -210,6 +210,7 @@ impl Catalog {
                     .cloned()
                     .ok_or("manifest_read_failed")?
             } else {
+                self.revision = 0;
                 vec![]
             };
             self.resources.retain(|r| r["builtin"] == true);

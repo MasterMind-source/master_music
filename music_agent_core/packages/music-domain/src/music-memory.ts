@@ -169,6 +169,8 @@ export interface ArrangementSpecSummary {
 
 export interface MusicInvariantsSnapshot {
   readonly schema_version: 2;
+  readonly project_group_id?: string;
+  readonly project_operation_id?: string;
   readonly key: string;
   readonly key_unspecified?: boolean;
   readonly variable_meter?: boolean;
@@ -313,6 +315,12 @@ const snapshotHash = (core: object): string => createHash("sha256").update(JSON.
  * never drift across 30+ rounds. Seamlessly migrates legacy schema_version 1 snapshots.
  */
 export class MusicInvariantsMemory {
+  private projectGroupId?: string;
+  private projectOperationId?: string;
+  /** Keep references held by the workbench and executor valid after coordinated publication. */
+  adoptGroup(next: MusicInvariantsMemory): void {
+    Object.assign(this, next);
+  }
   private key = "C";
   private keyUnspecified = true;
   private variableMeter = false;
@@ -410,6 +418,13 @@ export class MusicInvariantsMemory {
     return this;
   }
 
+  removeTrackRole(trackId: string): void {
+    this.trackRoles.delete(trackId);
+    const roles = { ...this.roleMap };
+    delete roles[trackId];
+    this.roleMap = Object.freeze(roles);
+  }
+
   setRoleMap(roleMap: Record<string, unknown>): this {
     this.roleMap = Object.freeze(Object.fromEntries(Object.entries(roleMap).flatMap(([track, role]) => {
       if (typeof role !== "string" || !role.trim()) return [];
@@ -431,6 +446,7 @@ export class MusicInvariantsMemory {
       this.keyUnspecified = true;
       this.variableMeter = false;
       this.variableTempo = false;
+      this.projectGroupId = this.projectOperationId = undefined;
       this.trackRoles.clear();
       this.roleMap = {};
       this.transitions.clear();
@@ -716,6 +732,8 @@ export class MusicInvariantsMemory {
     const locksArr = [...this.lockedScopes.values()].sort((a, b) => a.scope_id.localeCompare(b.scope_id));
     const core = {
       schema_version: 2 as const,
+      ...(this.projectGroupId && { project_group_id: this.projectGroupId }),
+      ...(this.projectOperationId && { project_operation_id: this.projectOperationId }),
       key: this.key,
       ...(this.keyUnspecified ? { key_unspecified: true } : {}),
       ...(this.variableTempo ? { variable_tempo: true } : {}),
@@ -809,6 +827,8 @@ export class MusicInvariantsMemory {
     const mem = new MusicInvariantsMemory();
     if (!raw || typeof raw !== "object") return mem;
     // Historical snapshots (including partial arrangement snapshots) predate key provenance.
+    if (typeof raw.project_group_id === "string") mem.projectGroupId = raw.project_group_id;
+    if (typeof raw.project_operation_id === "string") mem.projectOperationId = raw.project_operation_id;
     mem.keyUnspecified = raw.key_unspecified === true;
     mem.updateTimeline({
       variable_meter: raw.variable_meter === true,

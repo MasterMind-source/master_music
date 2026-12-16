@@ -150,6 +150,7 @@ pub fn read_project(path: &Path, missing: &str) -> Res<Project> {
         }
     })?;
     project.validate()?;
+    crate::protocol::transactions::verify_stamp(&project)?;
     Ok(project)
 }
 

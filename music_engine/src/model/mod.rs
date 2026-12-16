@@ -161,6 +161,8 @@ impl Track {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Project {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_identity: Option<Value>,
     pub schema_version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mix_buses: Option<Value>,

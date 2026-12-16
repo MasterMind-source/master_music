@@ -1,0 +1,472 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs/promises");
+const { syncBuiltinESMExports } = require("node:module");
+const { tmpdir } = require("node:os");
+const path = require("node:path");
+
+async function fixture(t) {
+  const { openTask } = await import("../build/runtime/session.mjs");
+  const parent = await fs.mkdtemp(path.join(tmpdir(), "batch5a-"));
+  const root = path.join(parent, "task");
+  const task = await openTask(root, path.resolve(__dirname, "../build/runtime"), process.execPath);
+  let closed = false;
+  const close = async () => {
+    if (!closed) {
+      closed = true;
+      await task.close();
+    }
+  };
+  t.after(async () => {
+    await close();
+    await fs.rm(parent, { recursive: true, force: true });
+  });
+  const memory = async () => JSON.parse(await fs.readFile(path.join(root, "music_invariants.json"), "utf8"));
+  return { task, root, memory, close };
+}
+
+async function interceptCommit(t, { afterWrite, disconnect }) {
+  const cp = require("node:child_process");
+  const spawn = cp.spawn;
+  let cut = false, mcp;
+  cp.spawn = function (...args) {
+    const child = spawn.apply(this, args);
+    if (args[1]?.some?.((x) => String(x).endsWith("mcp.mjs"))) {
+      mcp = child;
+      const delivered = disconnect === "response";
+      const stream = delivered ? child.stdout : child.stdin;
+      const method = delivered ? "emit" : "write";
+      const original = stream[method];
+      stream[method] = function (...parts) {
+        const match = delivered
+          ? parts[0] === "data" && String(parts[1]).includes("COMMITTED")
+          : String(parts[0]).includes('"transaction":"txn_commit"');
+
+        if (!cut && match) {
+          cut = true;
+          if (disconnect) {
+            child.stdin.end();
+            return true;
+          }
+          const sent = original.apply(this, parts);
+          afterWrite();
+          return sent;
+        }
+        return original.apply(this, parts);
+      };
+    }
+    return child;
+  };
+  syncBuiltinESMExports();
+  try {
+    return { ...(await fixture(t)), interrupted: () => cut, mcp };
+  } finally {
+    cp.spawn = spawn;
+    syncBuiltinESMExports();
+  }
+}
+
+async function failMemoryRename(root, run) {
+  const rename = fs.rename;
+  let inject = true;
+  try {
+    fs.rename = async (from, to) => {
+      if (inject && to === path.join(root, "music_invariants.json")) {
+        inject = false;
+        throw Object.assign(Error("simulated ENOSPC"), { code: "ENOSPC" });
+      }
+      return rename(from, to);
+    };
+    syncBuiltinESMExports();
+    await assert.rejects(run(), /ENOSPC/);
+  } finally {
+    fs.rename = rename;
+    syncBuiltinESMExports();
+  }
+}
+const track = { action: "create_track", name: "Bass", kind: "midi" };
+const tempo = { action: "set_timeline", bpm: 136, numerator: 4, denominator: 4 };
+
+test("ordinary reads stay on main, candidate batch and PTC see staged tracks, manual write preempts", async (t) => {
+  const { task: s, memory } = await fixture(t);
+  const before = await s.summary(),
+    initial = await memory();
+  assert.equal(before.undoable_transaction_group, true);
+  const { txn_id: id } = await s.beginCandidate();
+  const result = await s.candidateCall(id, "music_batch", {
+    steps: [
+      { op: "music_arrange", ...track },
+      { op: "music_inspect", view: "summary", include_clips: true },
+    ],
+  });
+  assert.equal(result.staged, true);
+  const row = result.steps[1].response.tracks[0];
+  const ptc = await s.candidateCall(id, "music_program", {
+    code: `
+    const track=call("music_inspect",{view:"summary"}).tracks[0];
+    call("music_mix",{action:"update",track_id:track.track_id,pan:0.25});
+    return call("music_inspect",{view:"summary",include_clips:true}).tracks[0];
+  `,
+  });
+  assert.equal(ptc.result.track_id, row.track_id);
+  assert.equal(ptc.result.mix.pan, 0.25);
+  assert.equal(ptc.candidate_revision, 2);
+  assert.deepEqual(await s.summary(), before);
+  assert.deepEqual(await memory(), initial);
+  await s.setTimeline(130, 4, 4, before.revision);
+  await assert.rejects(s.candidateCall(id, "music_inspect", {}), /invalid_txn_id/);
+  await assert.rejects(s.commitCandidate(id), /invalid_txn_id/);
+  const main = await s.summary();
+  assert.equal(main.timeline.bpm, 130);
+  assert.deepEqual(main.tracks, []);
+  assert.deepEqual((await memory()).track_roles, {});
+});
+
+test("PTC error, forbidden substep, cancellation, and task deletion discard ACTIVE without saving memory", async (t) => {
+  const { task: s, root, close, memory } = await fixture(t);
+  const initial = await memory();
+  for (const code of [
+    'call("music_project",{action:"save"})',
+    'call("music_batch",{steps:[{op:"music_project",action:"checkpoint_save"}]})',
+    'throw Error("failure")',
+    'for(let i=0;i<65;i++)call("music_inspect",{view:"summary"})',
+  ]) {
+    const { txn_id: id } = await s.beginCandidate();
+    await s.candidateCall(id, "music_arrange", track);
+    await assert.rejects(s.candidateCall(id, "music_program", { code }));
+    await assert.rejects(s.commitCandidate(id), /invalid_txn_id/);
+    assert.deepEqual(await memory(), initial);
+  }
+  const { txn_id: id } = await s.beginCandidate();
+  await assert.rejects(s.candidateCall(id, "music_arrange", track, AbortSignal.abort()));
+  await assert.rejects(s.commitCandidate(id), /invalid_txn_id/);
+  const pending = await s.beginCandidate();
+  const late = s.candidateCall(pending.txn_id, "music_arrange", track);
+  const closing = close();
+  await assert.rejects(late, /task_closed|Abort/);
+  await closing;
+  await fs.rm(root, { recursive: true, force: true });
+  await assert.rejects(s.commitCandidate(pending.txn_id), /task_closed/);
+  await assert.rejects(fs.stat(root), { code: "ENOENT" });
+});
+
+test("trackless groups, stale cards, no-op, duplicate commit, legacy gestures and locks", async (t) => {
+  const { task: s, memory } = await fixture(t);
+  const original = await s.summary();
+  const { txn_id: first } = await s.beginCandidate();
+  await s.candidateCall(first, "music_project", tempo);
+  await s.candidateCall(first, "music_mix", {
+    action: "mix_composite",
+    master: { gain_db: -4 },
+    returns: [{ bus_id: "room", effects: [] }],
+  });
+  const receipt = await s.commitCandidate(first);
+  assert.equal(receipt.saved, true);
+  assert.deepEqual(await s.commitCandidate(first), receipt);
+  assert.equal((await s.abortCandidate(first)).state, "COMMITTED");
+  assert.equal((await s.summary()).edit_history.undo_group_id, first);
+  const undo = await s.edit("", "undo", [], receipt.revision, first);
+  assert.equal((await s.summary()).timeline.bpm, original.timeline.bpm);
+  const noop = await s.commitCandidate((await s.beginCandidate()).txn_id);
+  assert.equal(noop.no_op, true);
+  assert.equal(noop.revision, undo.revision);
+  await s.edit("", "redo", [], undo.revision, first);
+  await assert.rejects(s.edit("", "undo", [], receipt.revision, first), /stale_expected_revision/);
+  const { txn_id: second } = await s.beginCandidate();
+  const row = await s.candidateCall(second, "music_arrange", track);
+  const committed = await s.commitCandidate(second);
+  assert.equal((await memory()).project_group_id, second);
+  assert.ok((await memory()).track_roles[row.track_id]);
+  const edit = await s.edit(row.track_id, "apply", [{ op: "clip_create", start: 0, length: 4 }], committed.revision);
+  const plain = await s.edit(row.track_id, "undo", [], edit.revision);
+  const lock = await s.lockScope({ target: row.track_id, start_bar: 0, end_bar: 1, reason: "user" });
+  await assert.rejects(s.edit("", "undo", [], plain.revision, second), /locked_scope/);
+  assert.equal((await memory()).locked_scopes[0].scope_id, lock.scope_id);
+  await s.unlockScope(lock.scope_id);
+  const back = await s.edit("", "undo", [], plain.revision, second);
+  assert.deepEqual((await memory()).track_roles, {});
+  const all = await s.lockScope({ target: "all", start_bar: 0, end_bar: 1, reason: "protect" });
+  await assert.rejects(s.edit("", "redo", [], back.revision, second), /locked_scope/);
+  await s.unlockScope(all.scope_id);
+  const forward = await s.edit("", "redo", [], back.revision, second);
+  await s.edit(row.track_id, "redo", [], forward.revision);
+  assert.equal((await s.clips(row.track_id)).clips.length, 1);
+  const { txn_id: third } = await s.beginCandidate();
+  await s.candidateCall(third, "music_mix", { action: "update", track_id: row.track_id, pan: 0.6 });
+  await s.lockScope({ target: row.track_id, start_bar: 0, end_bar: 1, reason: "late" });
+  await assert.rejects(s.commitCandidate(third), /locked_scope/);
+  assert.equal((await s.summary()).tracks[0].mix.pan, 0);
+  assert.equal((await memory()).locked_scopes[0].reason, "late");
+});
+
+test("memory rename failure freezes all writes through summary and reconciles by commit identity on reopen", async (t) => {
+  const { task: s, memory, root } = await fixture(t);
+  const { txn_id: id } = await s.beginCandidate();
+  const row = await s.candidateCall(id, "music_arrange", track);
+  await failMemoryRename(root, () => s.commitCandidate(id));
+  assert.equal(s.getSyncState().diskReopenRequired, true);
+  await s.summary();
+  await assert.rejects(s.saveProject(), /recovery_required/);
+  await assert.rejects(s.lockScope({ target: "all", start_bar: 0, end_bar: 1, reason: "frozen" }), /recovery_required/);
+  const restored = await s.reopen();
+  assert.equal(restored.tracks.length, 1);
+  assert.equal(restored.edit_history.undo_group_id, null);
+  assert.equal(s.getSyncState().diskReopenRequired, false);
+  assert.equal((await memory()).project_group_id, id);
+  assert.ok((await memory()).track_roles[row.track_id]);
+  assert.equal((await s.commitCandidate(id)).group_id, id);
+  await assert.rejects(fs.stat(path.join(root, ".pending-project-group.json")), { code: "ENOENT" });
+});
+
+test("cancellation after commit dispatch requires disk reconciliation, never a second write", async (t) => {
+  const cancel = new AbortController();
+  const { task: s } = await interceptCommit(t, { afterWrite: () => cancel.abort() });
+  const { txn_id: id } = await s.beginCandidate();
+  await s.candidateCall(id, "music_project", tempo);
+  await assert.rejects(s.commitCandidate(id, cancel.signal), /commit_unconfirmed/);
+  assert.equal(cancel.signal.aborted, true);
+  assert.equal(s.getSyncState().diskReopenRequired, true);
+  await assert.rejects(s.abortCandidate(id), /recovery_required/);
+  const restored = await s.reopen();
+  assert.equal(restored.timeline.bpm, 136);
+  assert.equal((await s.commitCandidate(id)).engine_revision, restored.engine_revision);
+  assert.equal((await s.summary()).engine_revision, restored.engine_revision);
+});
+
+test("setup readbacks keep roles, sections and blueprint isolated, then restore by group", async (t) => {
+  const { task: s, memory } = await fixture(t);
+  const original = await memory();
+  const setup = {
+    action: "setup_from_blueprint",
+    style_id: "pop_ballad",
+    form_id: "compact_6part",
+    total_bars: 16,
+    roles: ["bass", "lead"],
+  };
+  for (const abort of [true, false]) {
+    const { txn_id: id } = await s.beginCandidate();
+    const staged = await s.candidateCall(id, "music_arrange", setup);
+    assert.equal(staged.staged, true);
+    assert.equal(staged.tracks.length, 2);
+    assert.equal((await s.candidateCall(id, "music_inspect", { view: "summary" })).tracks.length, 2);
+    assert.deepEqual(await memory(), original);
+    if (abort) {
+      await s.abortCandidate(id);
+      assert.deepEqual(await memory(), original);
+      continue;
+    }
+    const saved = await s.commitCandidate(id);
+    const after = await memory();
+    assert.ok(after.sections.length);
+    assert.equal(after.active_style_id, setup.style_id);
+    assert.deepEqual(after.role_map, staged.role_map);
+    const undone = await s.edit("", "undo", [], saved.revision, id);
+    assert.deepEqual((await memory()).sections, original.sections);
+    await s.edit("", "redo", [], undone.revision, id);
+    assert.deepEqual((await memory()).role_map, after.role_map);
+    assert.deepEqual((await memory()).sections, after.sections);
+  }
+});
+
+test("a newer lock outside the group survives a successful commit, undo and redo", async (t) => {
+  const { task: s, memory } = await fixture(t);
+  const a = (await s.add("Lead", "gm.piano")).addedTrack;
+  const b = (await s.add("Bass", "gm.piano")).addedTrack;
+  const { txn_id: id } = await s.beginCandidate();
+  await s.candidateCall(id, "music_mix", { action: "update", track_id: a, pan: 0.4 });
+  const lock = await s.lockScope({ target: b, start_bar: 0, end_bar: 1, reason: "unrelated" });
+  const saved = await s.commitCandidate(id);
+  assert.equal((await memory()).locked_scopes[0].scope_id, lock.scope_id);
+  const undo = await s.edit("", "undo", [], saved.revision, id);
+  assert.equal((await memory()).locked_scopes[0].scope_id, lock.scope_id);
+  await s.edit("", "redo", [], undo.revision, id);
+  assert.equal((await memory()).locked_scopes[0].scope_id, lock.scope_id);
+});
+
+for (const delivered of [false, true]) {
+  test(
+    "MCP disconnect " + (delivered ? "hides a durable receipt" : "before engine receives commit") + " and reopen",
+    async (t) => {
+      const { task, memory, root, interrupted } = await interceptCommit(t, {
+        disconnect: delivered ? "response" : "request",
+      });
+      const before = await task.summary();
+      const { txn_id: id } = await task.beginCandidate();
+      const row = await task.candidateCall(id, "music_arrange", track);
+      await assert.rejects(task.commitCandidate(id));
+      assert.ok(interrupted());
+      assert.equal(task.getSyncState().diskReopenRequired, true);
+      await assert.rejects(task.saveProject(), /recovery_required/);
+      const state = await task.reopen();
+      assert.equal(state.tracks.length, Number(delivered));
+      assert.equal(state.engine_revision, before.engine_revision + Number(delivered));
+      assert.equal(!!(await memory()).track_roles[row.track_id], delivered);
+      assert.equal(task.getSyncState().diskReopenRequired, false);
+      await assert.rejects(fs.stat(path.join(root, ".pending-project-group.json")), { code: "ENOENT" });
+      if (delivered) {
+        const receipt = await task.commitCandidate(id);
+        await task.reopen();
+        assert.deepEqual((await task.commitCandidate(id)).commit_identity, receipt.commit_identity);
+      } else {
+        await assert.rejects(task.commitCandidate(id), /invalid_txn_id/);
+      }
+    },
+  );
+}
+
+test("candidate host deduplicates stable operation IDs and aborts on changed payload", async (t) => {
+  const { task: s } = await fixture(t);
+  const { txn_id: id } = await s.beginCandidate();
+  const params = { operation_id: "create-once", ...track };
+  const row = await s.candidateCall(id, "music_arrange", params);
+  assert.deepEqual(await s.candidateCall(id, "music_arrange", { ...track, operation_id: "create-once" }), row);
+  await assert.rejects(s.candidateCall(id, "music_arrange", { ...params, name: "different" }), /operation_id_conflict/);
+  await assert.rejects(s.commitCandidate(id), /invalid_txn_id/);
+  assert.deepEqual((await s.summary()).tracks, []);
+});
+
+for (const action of ["undo", "redo"]) {
+  test(
+    "memory write failure after grouped " + action + " preserves the receipt and user locks on reopen",
+    async (t) => {
+      const { task: s, memory, root } = await fixture(t);
+      const other = (await s.add("Lead", "gm.piano")).addedTrack;
+      const { txn_id: id } = await s.beginCandidate();
+      const row = await s.candidateCall(id, "music_arrange", track);
+      const saved = await s.commitCandidate(id);
+      const lock = await s.lockScope({ target: other, start_bar: 0, end_bar: 2, reason: "preserve" });
+      const state = action === "redo" ? await s.edit("", "undo", [], saved.revision, id) : saved;
+      await failMemoryRename(root, () => s.edit("", action, [], state.revision, id));
+      assert.equal(s.getSyncState().diskReopenRequired, true);
+      await assert.rejects(s.beginCandidate(), /recovery_required/);
+      const disk = await s.reopen();
+      assert.equal(disk.commit_identity.action, action);
+      assert.equal(disk.commit_identity.group_id, id);
+      assert.equal(
+        disk.tracks.some((t) => t.track_id === row.track_id),
+        action === "redo",
+      );
+      assert.equal(!!(await memory()).track_roles[row.track_id], action === "redo");
+      assert.equal((await memory()).locked_scopes[0].scope_id, lock.scope_id);
+    },
+  );
+}
+
+test("task deletion waits for COMMITTING and drops the late response without reviving the task", async (t) => {
+  let closing;
+  const { task, close, root } = await interceptCommit(t, {
+    afterWrite: () => {
+      closing = close();
+    },
+  });
+  const { txn_id: id } = await task.beginCandidate();
+  await task.candidateCall(id, "music_project", tempo);
+  await assert.rejects(task.commitCandidate(id), /commit_unconfirmed/);
+  assert.ok(closing);
+  await closing;
+  await fs.rm(root, { recursive: true, force: true });
+  await assert.rejects(task.commitCandidate(id), /task_closed/);
+  await assert.rejects(fs.stat(root), { code: "ENOENT" });
+});
+
+test("a disconnected ACTIVE view cannot serve a cached reply or a local program", async (t) => {
+  const { task, mcp } = await interceptCommit(t, {});
+  const { txn_id } = await task.beginCandidate();
+  const query = { operation_id: "cached", view: "discover" };
+  await task.candidateCall(txn_id, "music_inspect", query);
+  const exited = new Promise((resolve) => mcp.once("close", resolve));
+  mcp.stdin.end();
+  await exited;
+  await assert.rejects(task.candidateCall(txn_id, "music_inspect", query), /invalid_txn_id/);
+  await assert.rejects(task.candidateCall(txn_id, "music_program", { code: "return 1" }), /invalid_txn_id/);
+  await task.reopen();
+  const next = await task.beginCandidate();
+  assert.notEqual(next.txn_id, txn_id);
+  await task.abortCandidate(next.txn_id);
+});
+
+test("PTC validates the outer revision and session even if the program makes no calls", async (t) => {
+  const { task } = await fixture(t);
+  for (const input of [null, { expected_revision: -1 }, { session_id: "other" }, { txn_id: "spoof" }]) {
+    const { txn_id } = await task.beginCandidate();
+    await task.candidateCall(txn_id, "music_arrange", track);
+    await assert.rejects(task.candidateCall(txn_id, "music_program", input && { ...input, code: "return 1" }),
+      /invalid_arguments|stale_expected_revision|session_mismatch|untrusted_transaction_fields/);
+    await assert.rejects(task.commitCandidate(txn_id), /invalid_txn_id/);
+  }
+  assert.deepEqual((await task.summary()).tracks, []);
+});
+
+test("deleting the last track updates role memory only when its group is published", async (t) => {
+  const { task, memory } = await fixture(t);
+  const { txn_id: create } = await task.beginCandidate();
+  const row = await task.candidateCall(create, "music_arrange", track);
+  await task.commitCandidate(create);
+  const initial = await memory();
+  assert.ok(initial.track_roles[row.track_id]);
+  const { txn_id } = await task.beginCandidate();
+  await task.candidateCall(txn_id, "music_arrange", {
+    action: "desktop_edit", edit_action: "apply", track_id: row.track_id, edit_steps: [{ op: "track_delete" }],
+  });
+  assert.deepEqual(await memory(), initial);
+  const receipt = await task.commitCandidate(txn_id);
+  assert.deepEqual((await task.summary()).tracks, []);
+  assert.deepEqual((await memory()).track_roles, {});
+  const undo = await task.edit("", "undo", [], receipt.revision, txn_id);
+  assert.deepEqual((await memory()).track_roles, initial.track_roles);
+  const redo = await task.edit("", "redo", [], undo.revision, txn_id);
+  assert.deepEqual((await memory()).track_roles, {});
+  assert.equal((await memory()).project_operation_id, redo.commit_identity.operation_id);
+});
+
+test("missing journal cannot unfreeze an incomplete undo by matching the group alone", async (t) => {
+  const { task, root } = await fixture(t);
+  const { txn_id } = await task.beginCandidate();
+  await task.candidateCall(txn_id, "music_arrange", track);
+  const saved = await task.commitCandidate(txn_id);
+  await failMemoryRename(root, () => task.edit("", "undo", [], saved.revision, txn_id));
+  const journal = path.join(root, ".pending-project-group.json");
+  await fs.rename(journal, journal + ".bak");
+  await assert.rejects(task.reopen(), /group_memory_mismatch/);
+  assert.equal(task.getSyncState().diskReopenRequired, true);
+  await assert.rejects(task.importSound("missing.wav"), /recovery_required/);
+  await fs.rename(journal + ".bak", journal);
+  assert.deepEqual((await task.reopen()).tracks, []);
+  assert.equal(task.getSyncState().diskReopenRequired, false);
+});
+
+test("candidate phrase review reads the staged MIDI through the Agent's internal analysis call", async (t) => {
+  const { task } = await fixture(t);
+  const lead = (await task.add("Lead", "gm.piano")).addedTrack;
+  const before = await task.summary();
+  const { txn_id } = await task.beginCandidate();
+  const receipt = await task.candidateCall(txn_id, "music_arrange", {
+    action: "edit_midi", track_id: lead,
+    notes: [{ start: 0, pitch: 70, length: 1, velocity: 72 }],
+  });
+  assert.equal(receipt.staged, true);
+  assert.equal(receipt.candidate_revision, 1);
+  assert.equal(receipt.phrase_review.revision, before.revision);
+  assert.equal(receipt.phrase_review.voices.find(v => v.track_id === lead).velocity.mean, 72);
+  assert.deepEqual(await task.summary(), before);
+  await task.abortCandidate(txn_id);
+  assert.deepEqual(await task.summary(), before);
+});
+
+test("Desktop rejects candidate startup when the host summary lacks group capability", async (t) => {
+  const { task, mcp } = await interceptCommit(t, {});
+  const stream = mcp.stdout;
+  const original = stream.emit;
+  stream.emit = function (event, ...args) {
+    if (event === "data")
+      args[0] = Buffer.from(String(args[0]).replaceAll("undoable_transaction_group", "no_group_support"));
+    return original.call(this, event, ...args);
+  };
+  try {
+    await assert.rejects(task.beginCandidate(), /candidate_unavailable/);
+  } finally {
+    stream.emit = original;
+  }
+  const next = await task.beginCandidate();
+  await task.abortCandidate(next.txn_id);
+});
