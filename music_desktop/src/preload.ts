@@ -44,8 +44,13 @@ const desktop: Desktop = {
   importSounds: (id: string) => ipcRenderer.invoke("desktop-project", id, "importSounds"),
   removeSound: (id:string, sound:string) => ipcRenderer.invoke("desktop-project", id, "removeSound", sound),
   providers: {
-    list: (id: string) =>
-      ipcRenderer.invoke("desktop-project", id, "providerList"),
+    onGeneration: listener => {
+      const relay = (_event: Electron.IpcRendererEvent, generation: number) => listener(generation);
+      ipcRenderer.on("connection-generation", relay);
+      return () => ipcRenderer.removeListener("connection-generation", relay);
+    },
+    list: (id: string, pick?: unknown) =>
+      ipcRenderer.invoke("desktop-project", id, "providerList", pick),
     save: (id: string, input: unknown) =>
       ipcRenderer.invoke("desktop-project", id, "providerSave", input),
     delete: (id: string, provider: string) =>

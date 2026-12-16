@@ -1,3 +1,4 @@
+import { connectionFetch } from "./network";
 import { spawn } from "node:child_process";
 import { createHash, randomInt, randomUUID } from "node:crypto";
 import { existsSync, createWriteStream } from "node:fs";
@@ -8,7 +9,8 @@ import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type { PreviewAudio, ReferenceAudioType } from "./preview-file";
-import type { Protocol } from "./model-connection";
+import { capabilityKey, resolveNativeAudioCapability, type AudioEndpoint } from "./audio-capability";
+export { resolveNativeAudioCapability, type AudioEndpoint };
 import type { ResponseInputAudio } from "openai/resources/responses/responses";
 
 export const AUDIO_MAX_BYTES = 2_097_152;
@@ -35,22 +37,11 @@ export function audioFailure(error: unknown, signal?: AbortSignal): AudioFailure
   return { ok: false, code, message: errors[code], mode: "fact-only" };
 }
 
-export type AudioEndpoint = { baseUrl: string; protocol: Protocol; modelId: string; audioInput?: boolean };
-type AudioConnection = AudioEndpoint & { apiKey?: string };
+type AudioConnection = AudioEndpoint & { apiKey?: string; proxyUrl?: string };
 export type AudioStatus = { endpointKey: string; enabled: boolean; verified: boolean; mode: "native-audio" | "fact-only" };
 export type AudioVerification = ({ ok: true } | AudioFailure) & { status: AudioStatus };
-const supported = new Set<Protocol>(["openai-responses", "openai-completions", "google-generative-ai"]);
-const knownEndpoints = new Set([
-  JSON.stringify(["https://api.openai.com/v1", "openai-completions", "gpt-audio"]),
-  JSON.stringify(["https://generativelanguage.googleapis.com/v1beta", "google-generative-ai", "gemini-2.5-flash"]),
-  JSON.stringify(["https://generativelanguage.googleapis.com/v1beta", "google-generative-ai", "gemini-2.5-pro"]),
-]);
 function endpointKey(endpoint: AudioEndpoint) {
-  return JSON.stringify([endpoint.baseUrl.replace(/\/+$/, ""), endpoint.protocol, endpoint.modelId]);
-}
-export function resolveNativeAudioCapability(endpoint: AudioEndpoint): boolean {
-  if (endpoint.audioInput === false || !supported.has(endpoint.protocol)) return false;
-  return endpoint.audioInput === true || knownEndpoints.has(endpointKey(endpoint));
+  return JSON.stringify([endpoint.configGeneration, capabilityKey(endpoint)]);
 }
 export type AudioClipRange = { start: number; end: number };
 export type ListeningSource =
@@ -331,9 +322,9 @@ async function requestAudio(endpoint: AudioConnection, bytes: Buffer, prompt: st
         messages: [{ role: "user", content: [{ type: "text", text: prompt }, audio] }] };
     }
   }
-  const response = await fetch(endpoint.baseUrl.replace(/\/+$/, "") + route, {
+  const response = await connectionFetch(endpoint.baseUrl.replace(/\/+$/, "") + route, {
     method: "POST", headers, body: JSON.stringify(payload), redirect: "error", signal,
-  });
+  }, endpoint.proxyUrl);
   if (!response.ok) {
     if ([413, 415].includes(response.status)) {
       await response.body?.cancel();
@@ -400,6 +391,13 @@ export class NativeAudio {
   private probing = new Set<string>();
   private grants = new AttachmentGrants();
   constructor(private ffmpeg: string) {}
+  private generation = new AbortController();
+  invalidate() {
+    this.generation.abort();
+    this.generation = new AbortController();
+    this.verified.clear();
+    this.grants = new AttachmentGrants();
+  }
   status(endpoint: AudioEndpoint): AudioStatus {
     const key = endpointKey(endpoint);
     const enabled = resolveNativeAudioCapability(endpoint);
@@ -413,7 +411,7 @@ export class NativeAudio {
       return { ...audioFailure(new AudioError(this.probing.has(key) ? "request_failed" : "capability_disabled")), status: this.status(endpoint) };
     this.probing.add(key);
     this.verified.delete(key);
-    const signal = deadline(cancel, 60_000);
+    const signal = deadline(AbortSignal.any([cancel, this.generation.signal]), 60_000);
     let failure: AudioFailure | undefined;
     let dir: string | undefined;
     try {
@@ -427,6 +425,7 @@ export class NativeAudio {
       const { text } = await requestAudio(endpoint, audio, probePrompt, signal);
       if (text.trim().toUpperCase() !== pitches + " " + long)
         throw new AudioError("understanding_unverified");
+      checkAbort(signal);
       this.verified.add(key);
     } catch (error) {
       failure = audioFailure(error, signal);
@@ -444,7 +443,7 @@ export class NativeAudio {
     endpoint: AudioConnection, projectId: string, request: ListeningRequest, cancel: AbortSignal,
     getSource: (signal: AbortSignal) => Promise<ListeningAudioSource>,
   ): Promise<ListeningNote | AudioFailure> {
-    const signal = deadline(cancel, 90_000);
+    const signal = deadline(AbortSignal.any([cancel, this.generation.signal]), 90_000);
     let dir: string | undefined;
     let grant: string | undefined;
     let result: ListeningNote | AudioFailure;

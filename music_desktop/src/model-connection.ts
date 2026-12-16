@@ -1,3 +1,4 @@
+import { ProxyConfigError, connectionFetch, proxyFor, proxySettings, resolvePolicy, type ProxySettings, type ProxyMode } from "./network";
 import { availableEfforts, defaultEffortForModel, type ModelPick } from "./composer-options";
 import { randomUUID, createHash } from "node:crypto";
 import { mkdir, readFile, writeFile, rename, rm } from "node:fs/promises";
@@ -13,6 +14,7 @@ export type Protocol =
   | "google-generative-ai";
 type Selection = { file?: string; modelId?: string; environment?: boolean };
 export type ProviderInput = {
+  proxy?: ProxySettings;
   id?: string;
   name?: string;
   preset?: string;
@@ -48,12 +50,14 @@ type Provider = {
 export type PublicProvider = Omit<
   Provider,
   "apiKey" | "updatedAt" | "environment"
-> & { hasApiKey: boolean; source: string };
+> & { hasApiKey: boolean; source: string; verifiedModel?: string };
 export type ProviderState = {
+  configGeneration: number;
+  proxyMode: ProxyMode;
   activeProviderId: string | null;
   providers: PublicProvider[];
 };
-type Store = { activeProviderId: string | null; providers: Provider[] };
+type Store = { proxy?: ProxySettings; activeProviderId: string | null; providers: Provider[] };
 
 import { PROVIDER_PRESETS } from "./provider-presets";
 export { PROVIDER_PRESETS };
@@ -143,6 +147,7 @@ export function modelConnection(
   home: string,
   profile: string,
   env = process.env,
+  invalidate: (generation: number) => void = () => {},
 ) {
   const defaultFile = path.resolve(home, "data", "api", "ww.env");
   const preferences = path.resolve(profile, "model-selection.json");
@@ -166,7 +171,7 @@ export function modelConnection(
           API_MODEL: env.MASTER_MUSIC_MODEL,
           API_PROTOCOL: env.MASTER_MUSIC_PROTOCOL,
         };
-    const modelId = model(s.modelId ?? (ww ? "gpt-6.2-sol" : v.API_MODEL));
+    const modelId = model(s.modelId ?? v.API_MODEL ?? (ww ? PROVIDER_PRESETS.find(p => p.id === "ww")?.modelId : undefined));
     return {
       id: file
         ? ww
@@ -211,11 +216,47 @@ export function modelConnection(
       throw Error("模型连接文件的服务地址已更改，请重新选择");
     return v.API_KEY;
   }
-  async function publicState(s: Store): Promise<ProviderState> {
+  // Main owns one session generation. Never persist fingerprints or expose credentials over IPC.
+  let configGeneration = 0;
+  let fingerprint = "";
+  let selected: [string, string] | undefined;
+  const verified = new Map<string, string>();
+  let lastProbe = 0;
+  async function observe(s: Store, pick?: ModelPick | null) {
+    const credentials = new Map(await Promise.all(s.providers.map(async p => {
+      try { return [p.id, await key(p)] as const; }
+      catch { return [p.id, null] as const; }
+    })));
+    const policy = resolvePolicy(s.proxy, env);
+    if (pick !== undefined) selected = pick ? [pick.providerId, model(pick.modelId)] : undefined;
+    const active = s.providers.find(p => p.id === s.activeProviderId);
+    if (selected && !credentials.has(selected[0])) selected = undefined;
+    const next = createHash("sha256").update(JSON.stringify([
+      s.activeProviderId, selected ?? [active?.id, active?.modelId], s.proxy?.mode ?? "system", policy,
+      s.providers.map(p => [p.id, p.protocol, p.baseUrl, p.modelId, p.models, p.modelOptions,
+        p.audioInput, p.contextWindow, p.maxTokens, p.envFile, p.environment,
+        credentials.get(p.id) === null ? null : [credentials.get(p.id)]]),
+    ])).digest("hex");
+    if (next !== fingerprint) {
+      fingerprint = next;
+      configGeneration++;
+      verified.clear();
+      invalidate(configGeneration);
+    }
+    return { policy, credentials };
+  }
+  function credential(keys: Map<string, string | null | undefined>, id: string) {
+    const value = keys.get(id);
+    if (value === null) throw Error("无法使用连接文件，请检查服务地址并重新导入。");
+    return value;
+  }
+  async function publicState(s: Store, pick?: ModelPick | null): Promise<ProviderState> {
+    const { credentials } = await observe(s, pick);
     return {
+      configGeneration,
+      proxyMode: s.proxy?.mode ?? "system",
       activeProviderId: s.activeProviderId,
-      providers: await Promise.all(
-        s.providers.map(async (p) => ({
+      providers: s.providers.map((p) => ({
           id: p.id,
           name: p.name,
           preset: p.preset,
@@ -230,9 +271,9 @@ export function modelConnection(
           ...(p.modelOptions?.length ? { modelOptions: p.modelOptions } : {}),
           source: source(p),
           ...(p.envFile ? { envFile: p.envFile } : {}),
-          hasApiKey: Boolean(await key(p).catch(() => undefined)),
+          hasApiKey: Boolean(credentials.get(p.id)),
+          verifiedModel: verified.get(p.id),
         })),
-      ),
     };
   }
   function byId(s: Store, id: unknown) {
@@ -334,20 +375,36 @@ export function modelConnection(
       put(state, p);
       state.activeProviderId = p.id;
       await atomic(storeFile, state);
+      await observe(state, null);
       await atomic(preferences, s);
       return info(p);
     });
   }
-  async function connection(input: unknown, forModels = false) {
-    const s = await store();
-    const p =
-      typeof input === "string" ? byId(s, input) : draft(s, input, forModels);
-    return { ...p, apiKey: await key(p) };
+  function connection(input: unknown, forModels = false) {
+    return serialize(storeFile, async () => {
+      const s = await store();
+      const { credentials } = await observe(s);
+      const p = typeof input === "string" ? byId(s, input) : draft(s, input, forModels);
+      const settings = proxySettings((input as ProviderInput)?.proxy, s.proxy);
+      const policy = resolvePolicy(settings, env);
+      const apiKey = p.envFile || p.environment ? credential(credentials, p.id) : p.apiKey;
+      const saved = s.providers.find(item => item.id === p.id);
+      const matches = saved && saved.baseUrl === p.baseUrl && saved.protocol === p.protocol &&
+        credentials.get(p.id) === apiKey && settings.mode === (s.proxy?.mode ?? "system") &&
+        settings.url === s.proxy?.url;
+      return { ...p, apiKey, proxyUrl: proxyFor(new URL(p.baseUrl), policy)?.href,
+        configGeneration, matches, probe: forModels ? 0 : ++lastProbe };
+    });
   }
   return {
-    listState: async () => publicState(await store()),
-    current: async (pick?: ModelPick) => {
+    listState: (pick?: ModelPick | null) => serialize(storeFile, async () => publicState(await store(), pick)),
+    downloadRoute: () => serialize(storeFile, async () => {
+      const { policy } = await observe(await store());
+      return (url: URL) => proxyFor(url, policy);
+    }),
+    current: (pick?: ModelPick) => serialize(storeFile, async () => {
       const s = await store();
+      const { policy, credentials } = await observe(s, pick ?? null);
       const p = byId(s, pick === undefined ? s.activeProviderId : pick.providerId);
       const modelId = pick ? model(pick.modelId) : p.modelId;
       const levels = availableEfforts(p.protocol, modelId);
@@ -374,14 +431,17 @@ export function modelConnection(
           ...(contextWindow === undefined ? {} : { contextWindow }),
           ...(maxTokens === undefined ? {} : { maxTokens }),
           ...(options?.temperature === undefined ? {} : { temperature: options.temperature }),
-          apiKey: await key(p),
+          apiKey: credential(credentials, p.id),
+          configGeneration,
+          proxyUrl: proxyFor(new URL(p.baseUrl), policy)?.href,
         },
       };
-    },
+    }),
     saveProvider: (input: unknown) =>
       serialize(storeFile, async () => {
         const s = await store();
         const p = draft(s, input);
+        s.proxy = proxySettings((input as ProviderInput).proxy, s.proxy);
         put(s, p);
         s.activeProviderId ??= p.id;
         await atomic(storeFile, s);
@@ -416,45 +476,46 @@ export function modelConnection(
         if (!p.models.includes(p.modelId)) p.models.push(p.modelId);
         p.updatedAt = new Date().toISOString();
         await atomic(storeFile, s);
+        await observe(s, null);
         const legacy = selection(p);
         if (legacy) await atomic(preferences, legacy);
         return info(p);
       }),
     async testProvider(input: unknown) {
       const start = Date.now();
-      try {
-        const p = await connection(input);
-        const { status, body } = await request(p, true);
-        const ok = status >= 200 && status < 300 && !body?.error;
-        return {
-          ok,
-          latencyMs: Date.now() - start,
-          status,
-          message: ok ? "连接成功" : "模型请求失败（HTTP " + status + "）",
-        };
-      } catch (e) {
-        return {
-          ok: false,
-          latencyMs: Date.now() - start,
-          message: requestError(e),
-        };
-      }
+      let p;
+      try { p = await connection(input); }
+      catch (error) { return { ...setupError(error), latencyMs: Date.now() - start }; }
+      const result = await request(p, true).then(({ status }) => ({
+        ok: true, status, message: "连接成功",
+      }), requestError);
+      return serialize(storeFile, async () => {
+        await observe(await store());
+        const latencyMs = Date.now() - start;
+        if (p.configGeneration !== configGeneration || p.probe !== lastProbe)
+          return { ok: false, latencyMs, message: "连接配置或测试已更新，请重新测试。" };
+        if (p.matches) {
+          if (result.ok) verified.set(p.id, p.modelId);
+          else if (verified.get(p.id) === p.modelId) verified.delete(p.id);
+        }
+        return { ...result, latencyMs };
+      });
     },
-    async fetchModels(
-      input: unknown,
-    ): Promise<{ models: string[]; message?: string }> {
+    async fetchModels(input: unknown) {
+      let p;
+      try { p = await connection(input, true); }
+      catch (error) { return { models: [], ...setupError(error) }; }
       try {
-        const p = await connection(input, true);
-        const { status, body } = await request(p, false);
-        if (status < 200 || status >= 300)
-          return {
-            models: [],
-            message: "模型列表请求失败（HTTP " + status + "）",
-          };
+        const { body } = await request(p, false);
+        const latest = await serialize(storeFile, async () => {
+          await observe(await store());
+          return configGeneration;
+        });
+        if (p.configGeneration !== latest) return { models: [], message: "连接已更改，请重新获取模型。" };
         const google = p.protocol === "google-generative-ai";
         const entries = google ? body?.models : body?.data;
         if (!Array.isArray(entries))
-          return { models: [], message: "模型列表格式无效" };
+          return { models: [], ...diagnostic("protocol") };
         const ids = entries.map((x) =>
           google && typeof x?.name === "string"
             ? x.name.replace(/^models\//, "")
@@ -469,27 +530,52 @@ export function modelConnection(
                 (id) =>
                   typeof id === "string" &&
                   modelIdPattern.test(id) &&
-                  !(p.apiKey && id.includes(p.apiKey)),
+                  !containsSecret(id, p),
               ),
             ),
           ],
         };
       } catch (e) {
-        return { models: [], message: requestError(e) };
+        return { models: [], ...requestError(e) };
       }
     },
   };
 }
 
-class ProbeError extends Error {}
+const guidance = {
+  network: "网络或代理连接失败。请检查网络、服务端口、代理地址和代理账号，再重试。",
+  auth: "身份验证或授权失败。请检查 API Key 是否有效，并确认账号有访问权限。",
+  protocol: "接口协议或地址不匹配。请核对协议和 Base URL 的版本路径，勿填写网页或完整请求路径。",
+  model: "找不到模型或模型不可用。请获取模型列表，核对模型 ID 和账号权限。",
+  rate_limit: "请求过于频繁或额度不足。请稍后重试，并检查账号余额与限额。",
+};
+type Failure = keyof typeof guidance;
+function diagnostic(category: Failure, status?: number, message = guidance[category]) {
+  return { ok: false, category, status, message };
+}
+class ProbeError extends Error {
+  constructor(readonly category: Failure, readonly status?: number, message?: string) {
+    super(message ?? guidance[category]);
+  }
+}
+function setupError(error: unknown) {
+  return error instanceof ProxyConfigError ? diagnostic("network", undefined, error.message) : diagnostic("protocol");
+}
 function requestError(e: unknown) {
-  if (e instanceof ProbeError) return e.message;
-  if (e instanceof Error && ["TimeoutError", "AbortError"].includes(e.name))
-    return "模型请求超时";
-  return "模型请求未完成，请检查连接配置";
+  return e instanceof ProbeError ? diagnostic(e.category, e.status, e.message) : diagnostic("network");
+}
+type RequestTarget = Provider & { proxyUrl?: string };
+function containsSecret(value: string, p: RequestTarget) {
+  const proxy = p.proxyUrl && new URL(p.proxyUrl);
+  const user = proxy && decodeURIComponent(proxy.username);
+  const password = proxy && decodeURIComponent(proxy.password);
+  return [p.apiKey, user, password, ...(proxy && (user || password) ? [
+    proxy.username, proxy.password, Buffer.from(user + ":" + password).toString("base64"),
+  ] : [])]
+    .some(secret => secret && value.includes(secret));
 }
 
-async function request(p: Provider, probe: boolean) {
+async function request(p: RequestTarget, probe: boolean) {
   const headers: Record<string, string> = {};
   let base = p.baseUrl;
   let route = "/models";
@@ -529,16 +615,19 @@ async function request(p: Provider, probe: boolean) {
       }
   }
   if (payload) headers["content-type"] = "application/json";
-  const response = await fetch(base + route, {
+  const response = await connectionFetch(base + route, {
     method: probe ? "POST" : "GET",
     headers,
     body: payload && JSON.stringify(payload),
-    redirect: "error",
+    redirect: "manual",
     signal: AbortSignal.timeout(12_000),
-  });
-  if (!response.ok) {
+  }, p.proxyUrl);
+  const status = response.status;
+  const failure = status === 407 || status === 408 || status >= 500 ? "network"
+    : status === 401 || status === 403 ? "auth" : status === 429 ? "rate_limit" : undefined;
+  if (failure) {
     await response.body?.cancel();
-    return { status: response.status, body: undefined };
+    throw new ProbeError(failure, status);
   }
   const chunks: Uint8Array[] = [];
   let size = 0;
@@ -551,7 +640,7 @@ async function request(p: Provider, probe: boolean) {
         size += value.byteLength;
         if (size > 512 * 1024) {
           await reader.cancel();
-          throw new ProbeError("模型响应超出大小限制");
+          throw new ProbeError("protocol", status, "模型响应超出大小限制，请检查接口地址。");
         }
         chunks.push(value);
       }
@@ -559,6 +648,21 @@ async function request(p: Provider, probe: boolean) {
       reader.releaseLock();
     }
   }
-  const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-  return { status: response.status, body };
+  const text = Buffer.concat(chunks).toString("utf8");
+  let body;
+  try { body = JSON.parse(text); } catch {
+    throw new ProbeError(status === 404 && probe && !text.trim() ? "model" : "protocol", status);
+  }
+  const code = body?.error?.code ?? body?.error?.type ?? body?.code;
+  if (code === "model_not_found" || (probe && status === 404 &&
+      !["route_not_found", "endpoint_not_found", "invalid_url", "path_not_found"].includes(code)))
+    throw new ProbeError("model", status);
+  if (!response.ok || body?.error) throw new ProbeError("protocol", status);
+  if (probe) {
+    const items = p.protocol === "openai-responses" ? body?.output
+      : p.protocol === "anthropic-messages" ? body?.content
+      : p.protocol === "google-generative-ai" ? body?.candidates : body?.choices;
+    if (!Array.isArray(items)) throw new ProbeError("protocol", status);
+  }
+  return { status, body };
 }

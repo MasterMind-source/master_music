@@ -83,7 +83,7 @@ type Task = {
   soundPreviewPresets(soundId: string): ReturnType<Desktop["soundPreviewPresets"]>;
   soundPreview(soundId: string, presetId: string): Promise<Uint8Array>;
   importSound(path: string): Promise<string>;
-  installSound(id: string): Promise<string>;
+  installSound(id: string, proxyFor: (url: URL) => URL | undefined): Promise<string>;
   removeSound(id: string): Promise<void>;
   command(text: string, config?: ChatConfig): Promise<string>;
   chat(
@@ -259,10 +259,14 @@ export function installProjects(
   window: () => BrowserWindow | null,
   uiFile: string,
 ) {
-  const models = modelConnection(app.getPath("home"), app.getPath("userData"));
   const folders = projectFolders(app.getPath("userData"));
   const media = new PreviewMedia();
   const audio = new NativeAudio(nativeAudioFFmpeg(resources()));
+  const models = modelConnection(app.getPath("home"), app.getPath("userData"), process.env, generation => {
+    audio.invalidate();
+    const w = window();
+    if (w && !w.isDestroyed()) w.webContents.send("connection-generation", generation);
+  });
   const audioJobs = new Map<string, { turnId?: string; abort: AbortController; work: Promise<unknown> }>();
   protocol.handle("master-media", (request) => media.fetch(request));
   const deleted = new Set<string>();
@@ -305,7 +309,7 @@ export function installProjects(
     "modelFile",
   ]);
   async function providerOperation(op: string, args: unknown[]) {
-    if (op === "providerList") return models.listState();
+    if (op === "providerList") return models.listState(args[0] as ModelPick | null | undefined);
     if (op === "providerSave") return models.saveProvider(args[0]);
     if (op === "providerDelete") return models.deleteProvider(args[0]);
     if (op === "providerActivate") return models.activateProvider(args[0]);
@@ -571,7 +575,7 @@ export function installProjects(
       if (preferences.ptc !== undefined && typeof preferences.ptc !== "boolean") throw Error("PTC 设置无效");
       const config = await models.current(preferences.model).then((model) => ({ ...model.config, skills, ptc: preferences.ptc !== false })).catch((error) => {
         if (!turn.abort.signal.aborted) throw error;
-        return { modelId: "", baseUrl: "", protocol: "openai-completions" as const, effortDefault: false, apiKey: undefined };
+        return { modelId: "", baseUrl: "", configGeneration: 0, proxyUrl: undefined, protocol: "openai-completions" as const, effortDefault: false, apiKey: undefined };
       });
       if (closing) throw Error("窗口已关闭");
       entry.busyChat = true;
@@ -830,7 +834,7 @@ export function installProjects(
       return task.soundPreviewPresets(args[0]);
     if (op === "soundPreview" && typeof args[0] === "string" && typeof args[1] === "string")
       return task.soundPreview(args[0], args[1]);
-    if (op === "installSound" && typeof args[0] === "string") return task.installSound(args[0]);
+    if (op === "installSound" && typeof args[0] === "string") return task.installSound(args[0], await models.downloadRoute());
     if (op === "importSound") {
       const result = await dialog.showOpenDialog(window()!, {title:"导入 SoundFont 音源", properties:["openFile"], filters:[{ name:"SoundFont", extensions:["sf2"] }]});
       return result.canceled ? null : task.importSound(result.filePaths[0]);

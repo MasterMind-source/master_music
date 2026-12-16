@@ -16,7 +16,25 @@ import {
 import type { PublicProvider } from "./model-connection";
 import { Icon } from "./ui-icon";
 
+import { resolveNativeAudioCapability } from "./audio-capability";
+import { PROVIDER_PRESETS } from "./provider-presets";
+
+function modelBadges(p: PublicProvider, modelId: string) {
+  const preset = PROVIDER_PRESETS.find(item => item.id === p.preset && item.modelId === modelId &&
+    item.protocol === p.protocol && (!item.baseUrl || item.baseUrl === p.baseUrl));
+  const option = p.modelOptions?.find(item => item.id === modelId);
+  const providerAudio = p.modelId === modelId ? p.audioInput : undefined;
+  const audioInput = providerAudio === false ? false : option?.audioInput ?? providerAudio;
+  const badges = [p.verifiedModel === modelId ? "连接已验证" : "待验证"];
+  if (preset) badges.push("预设");
+  if (availableEfforts(p.protocol, modelId).length > 1) badges.push("可调推理");
+  if (preset && "toolUse" in preset && preset.toolUse) badges.push("工具调用");
+  if (resolveNativeAudioCapability({ ...p, modelId, audioInput })) badges.push("音频输入已启用");
+  return badges;
+}
+
 type Props = {
+  configGeneration?: number;
   providers: PublicProvider[];
   provider?: PublicProvider;
   modelId?: string;
@@ -30,6 +48,7 @@ type Props = {
 };
 
 export function ModelPopover({
+  configGeneration,
   providers,
   provider,
   modelId,
@@ -75,6 +94,11 @@ export function ModelPopover({
       .some(value => value?.toLowerCase().includes(query.trim().toLowerCase()))),
   }));
 
+  // Keep the focused trigger and open panel mounted across model switches.
+  useLayoutEffect(() => {
+    setCatalog({});
+    setNotice("");
+  }, [configGeneration]);
   useLayoutEffect(() => {
     if (!opened) return;
     panel.current
@@ -315,7 +339,10 @@ export function ModelPopover({
                           title={hint ? `${m} · ${hint.badge}：${hint.detail}` : m}
                           onClick={() => select(p, m)}
                         >
-                          <span>{p.modelOptions?.find(option => option.id === m)?.label ?? m}</span>
+                          <span className="model-description">
+                            <span>{p.modelOptions?.find(option => option.id === m)?.label ?? m}</span>
+                            <span className="model-capabilities">{modelBadges(p, m).map(label => <em key={label}>{label}</em>)}</span>
+                          </span>
                           {p.id === provider?.id && m === modelId && (
                             <Icon name="check" size={14} />
                           )}

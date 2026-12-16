@@ -24,15 +24,24 @@ test("ww selects the exact model, persists overrides and rereads credentials wit
   const write = (key) =>
     fs.writeFile(
       ww,
-      "API_BASE_URL=https://example.invalid/v1\nAPI_MODEL=old\nAPI_PROTOCOL=openai-chat\nAPI_KEY=" +
+      "API_BASE_URL=https://example.invalid/v1\nAPI_MODEL=gpt-6.1-sol\nAPI_PROTOCOL=openai-chat\nAPI_KEY=" +
         key,
     );
   await write("fake-one");
   const load = () => modelConnection(root, root, {});
   assert.deepEqual((await load().current()).info, {
     source: "ww",
-    modelId: "gpt-6.2-sol",
+    modelId: "gpt-6.1-sol",
   });
+  const preset = require("../dist/model-connection").PROVIDER_PRESETS.find(p => p.id === "ww");
+  const config = (await load().current()).config;
+  assert.equal(config.modelId, preset.modelId);
+  assert.equal(config.protocol, preset.protocol);
+  assert.equal(config.effort, "high");
+  assert.equal(require("../dist/composer-options").modelRoleHint(config.modelId).badge, "日常快修");
+  await fs.writeFile(ww, "API_BASE_URL=https://example.invalid/v1\nAPI_MODEL=explicit");
+  assert.equal((await load().current()).config.modelId, "explicit");
+  await write("fake-one");
   await load().setModel("different");
   await write("fake-two");
   assert.equal((await load().current()).config.apiKey, "fake-two");
@@ -57,7 +66,7 @@ test("ww selects the exact model, persists overrides and rereads credentials wit
     modelId: "test",
   });
   await load().selectWW();
-  assert.equal((await load().current()).info.modelId, "gpt-6.2-sol");
+  assert.equal((await load().current()).info.modelId, "gpt-6.1-sol");
 });
 
 async function fixture(t, env = {}) {
@@ -115,6 +124,7 @@ test("concurrent provider updates, active selection, origin-bound keys and delet
   );
   await models.deleteProvider("first");
   assert.deepEqual(await load().listState(), {
+    configGeneration: 1, proxyMode: "system",
     activeProviderId: null,
     providers: [],
   });
@@ -195,7 +205,9 @@ test("probe and model discovery route all protocols, bound response size and ref
     res.end(
       JSON.stringify(
         req.method === "POST"
-          ? { id: "result" }
+          ? req.url.endsWith("/responses") ? { output: [] }
+            : req.url.endsWith("/messages") ? { content: [] }
+            : req.url.endsWith(":generateContent") ? { candidates: [] } : { choices: [] }
           : req.headers["x-goog-api-key"]
             ? {
                 models: [

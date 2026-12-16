@@ -990,3 +990,14 @@
   flex-wrap:wrap;
   gap:6px;
 }
+
+.connect-ai {
+  display:flex;align-items:center;text-align:left;gap:16px;max-width:100%;margin-top:16px;
+  padding:13px 16px;border:1px solid var(--studio-line);border-radius:14px;background:#fafafa;font-size:14px
+}
+.connect-ai small {display:block;margin-top:4px;color:var(--ink-muted);font-size:12px;line-height:1.5}
+.connect-ai button {flex:none;padding:8px 14px;border-radius:9px;background:var(--studio-accent);color:#fff}
+.connect-ai button:hover {background:var(--studio-accent-hover)}
+.model-choice .model-description {display:grid;gap:4px}
+.model-choice .model-capabilities {display:flex;flex-wrap:wrap;gap:3px;white-space:normal}
+.model-capabilities em {font:normal 10px/1.6 sans-serif;padding:0 4px;border:1px solid var(--line);border-radius:4px;color:var(--ink-muted)}

@@ -96,6 +96,12 @@ async function checkNativeAudioIPC(js, task) {
       assert.equal(reply.usage.inputTokens, 99999);
     }
     assert.equal(captured.length, 4);
+    const stale = await call(`
+      const before=await d.audioCapabilityStatus(id,pick);
+      await d.providers.save(id,{id:pick.providerId,apiKey:"fixture-rotated"});
+      const after=await d.audioCapabilityStatus(id,pick);
+      return [before.verified,after.verified,before.endpointKey===after.endpointKey];`);
+    assert.deepEqual(stale, [true, false, false]);
     assert.equal(await call("return localStorage.getItem('music-workspace')"), history);
     assert.deepEqual(persisted(), stored);
     assert.deepEqual(await call("return (await d.syncState(id)).contextUsage"), context);
@@ -560,13 +566,19 @@ app.once("browser-window-created", (_event, win) => {
         sameProfile,
         sameApp,
       ];
-      await Promise.all([
+      if (process.env.MUSIC_SINGLE_ELECTRON === "1") {
+        assert.equal(app.emit("second-instance", {}, launchAgain, process.cwd(), {}), true);
+      } else await Promise.all([
         onceEvent(app, "second-instance", { signal: AbortSignal.timeout(10000) }),
         promisify(execFile)(process.execPath, launchAgain, { timeout: 10000 }),
       ]);
       assert.deepEqual(BrowserWindow.getAllWindows(), [win]);
       assert.equal(await js("!!document.querySelector('.studio')"),false);
       await wait("document.querySelector('.welcome-actions button')?.textContent === '打开编曲台'");
+      await wait("!!document.querySelector('.connect-ai button')");
+      await click("连接 AI");
+      await wait("document.querySelector('dialog[open] .wizard-heading')?.textContent.includes('1 / 3')");
+      await js("document.querySelector('[aria-label=关闭模型设置]').click()");
       await click("打开编曲台");
       await wait("!!document.querySelector('.arranger')");
       assert.ok(
@@ -580,7 +592,7 @@ app.once("browser-window-created", (_event, win) => {
         ),
         false,
       );
-      assert.ok(await js("document.querySelector('.thread-search-toggle svg') && !document.querySelector('.empty button')"));
+      assert.ok(await js("document.querySelector('.thread-search-toggle svg') && !document.querySelector('.welcome-actions') && !!document.querySelector('.connect-ai button')"));
       const wideWidth = await js("innerWidth");
       const splitter = "document.querySelector('[role=separator][aria-label=调整编曲台宽度]')";
       const initialWidth = await js(`Number(${splitter}.getAttribute('aria-valuenow'))`);
@@ -985,6 +997,13 @@ app.once("browser-window-created", (_event, win) => {
             ) +
             ");t.dispatchEvent(new Event('input',{bubbles:true}))})()",
         );
+        await wait("document.querySelector('.wizard-heading').textContent.includes('2 / 3')");
+        await js("(()=>{const s=document.querySelector('[aria-label=全局代理]');s.value='direct';s.dispatchEvent(new Event('change',{bubbles:true}))})()");
+        await click("下一步");
+        await wait("document.querySelector('.wizard-heading').textContent.includes('3 / 3')");
+        await click("上一步");
+        assert.equal(await js("document.querySelector('[aria-label=全局代理]').value"), "direct");
+        await click("下一步");
         await click("获取模型");
         await click("studio-local");
         await js("document.querySelector('.provider-model-editor summary').click()");
@@ -1000,8 +1019,8 @@ app.once("browser-window-created", (_event, win) => {
         const config=JSON.parse(await js("document.querySelector('.config-json textarea').value"));
         assert.equal(config.apiKey,undefined);
         await setRaw("{");await click("应用配置");await wait("!!document.querySelector('.config-json [role=alert]')");
-        await setRaw(JSON.stringify({...config,notes:"本地编曲模型"}));await click("应用配置");await wait("document.querySelector('[placeholder*=工作账号]').value==='本地编曲模型'");
-        await js("document.querySelector('.provider-advanced summary').click()");
+        await setRaw(JSON.stringify({...config,notes:"本地编曲模型"}));await click("应用配置");await wait("!document.querySelector('.config-json textarea')");
+        await js("document.querySelector('.provider-model-editor').open=true");
         resizeWindow(700,520);
         await wait("innerWidth===700");
         assert.ok(await js("(()=>{const r=document.querySelector('.provider-footer .settings-primary').getBoundingClientRect();const pane=document.querySelector('.provider-body');return r.right<=innerWidth&&r.bottom<=innerHeight&&pane.scrollHeight>pane.clientHeight&&document.documentElement.scrollWidth<=innerWidth})()"));
@@ -1009,7 +1028,9 @@ app.once("browser-window-created", (_event, win) => {
         await wait("innerWidth>=900");
         assert.deepEqual(await settingsBounds(), dialogSize);
         await screenshot("desktop-provider-form.png");
-        await click("添加供应商");
+        await click("保存并测试");
+        await wait("document.querySelector('.provider-card')?.textContent.includes('已验证') && !document.querySelector('.connect-ai')");
+        await wait("document.querySelector('.provider-card .provider-note')?.textContent==='本地编曲模型'");
         await wait(
           "document.querySelector('.model-trigger').textContent.includes('studio-local · 自动')",
         );
@@ -1018,8 +1039,10 @@ app.once("browser-window-created", (_event, win) => {
         await click("添加提供商");
         await js("document.querySelector('[aria-label=Ollama]').click()");
         await editValue("document.querySelector('.provider-fields input')", "备用连接");
+        await click("下一步");
         await editValue("[...document.querySelectorAll('.connection-inputs label')].find(l=>l.textContent==='Model ID').querySelector('input')", "spare-model");
-        await click("添加供应商");
+        await click("仅保存");
+        await wait("!!document.querySelector('.connect-ai')");
         const standby = settingsCard("备用连接");
         const original = settingsCard("Ollama");
         await wait(`!!${standby}`);
@@ -1055,6 +1078,8 @@ app.once("browser-window-created", (_event, win) => {
         await wait("document.activeElement===document.querySelector('.model-filter input')");
         await js("(()=>{const e=document.activeElement;Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(e,'6.2-sol');e.dispatchEvent(new Event('input',{bubbles:true}))})()");
         await wait("document.querySelectorAll('.model-choice').length===1");
+        assert.ok(await js("[...document.querySelectorAll('.model-choice .model-capabilities em')].some(b=>b.textContent==='可调推理' && b.offsetWidth>0)"));
+        assert.ok(await js("document.querySelector('.model-choice .model-capabilities').textContent.includes('待验证')"));
         keyPress("Enter");await wait("!document.querySelector('.model-panel:popover-open') && document.querySelector('.model-trigger').textContent.includes('gpt-6.2-sol')");
         await js("document.querySelector('[title=编曲时间线]').click()");
         await wait("!document.querySelector('.studio')");
@@ -1148,7 +1173,7 @@ app.once("browser-window-created", (_event, win) => {
         await js("document.querySelector('[aria-label=关闭模型设置]').click()");
         await js(`(async()=>{const d=window.desktop,id=crypto.randomUUID();try {await d.summary(id);await d.chat(id,'PTC桌面运行测试',undefined,crypto.randomUUID(),undefined,false,{ptc:true})} finally {await d.deleteThread(id)}})()`);
         assert.equal(desktopProgramResult?.status,"succeeded");assert.equal(desktopProgramResult?.output,0);
-        await openModels();await click("studio-local");
+        await openModels();await js("document.querySelector('.model-choice[title=studio-local]').click()");
         await createProject("第二项目");
         await wait(
           "!!document.querySelector('.task-link [aria-label=生成中]')",
@@ -1689,7 +1714,7 @@ app.once("browser-window-created", (_event, win) => {
         await wait("!document.querySelector('.track-header')");
         const studioOpen = await js("!!document.querySelector('.studio')");
         if(studioOpen) {await js("document.querySelector('[title=编曲时间线]').click()");await wait("!document.querySelector('.studio')")}
-        await openModels();await click("gpt-6.2-sol");await openEffort();
+        await openModels();await js("document.querySelector('.model-choice[title^=\"gpt-6.2-sol\"]').click()");await openEffort();
         await wait("document.activeElement===document.querySelector('.effort-scale input')");await wait(anchored);
         await js("Promise.all(document.querySelector('.model-panel').getAnimations().map(a=>a.finished))");
         const highX = await js("(()=>{const e=document.querySelector('.effort-scale input');return 12 + (e.clientWidth-24)*3/Number(e.max)})()");
@@ -2264,7 +2289,7 @@ app.once("browser-window-created", (_event, win) => {
           "return (await d.gain(id,t,-5,(await d.summary(id)).revision)).revision",
         );
         assert.equal(response.destroyed, false);
-        response.end("{}");
+        response.end(JSON.stringify({choices:[]}));
         assert.ok((await js("window.modelProbe")).ok);
         await wait("window.lastSync?.revision === " + revision);
         assert.deepEqual(

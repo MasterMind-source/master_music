@@ -1,4 +1,5 @@
 // This process has a task-private HOME, no shell tools and no direct file or engine tools.
+import { ProxyAgent, setGlobalDispatcher } from "undici";
 import { lifecycle } from "./lifecycle.ts";
 import { setTimeout as sleep } from "node:timers/promises";
 import {
@@ -36,7 +37,7 @@ const adapters = new Map([
   ["google-generative-ai", gemini],
 ]);
 
-function safeError(error, apiKey) {
+function safeError(error, { apiKey, proxyUrl } = {}) {
   let status = error?.status ?? error?.statusCode;
   let reason = typeof error === "string" ? error : error?.message;
   if (typeof reason !== "string") reason = "模型请求未完成";
@@ -55,12 +56,21 @@ function safeError(error, apiKey) {
     }
   }
   if (apiKey) reason = reason.replaceAll(apiKey, "[redacted]");
+  if (proxyUrl) {
+    const proxy = new URL(proxyUrl);
+    const user = decodeURIComponent(proxy.username), pass = decodeURIComponent(proxy.password);
+    if (user || pass) {
+      for (const token of [Buffer.from(user + ":" + pass).toString("base64"), proxy.username, proxy.password, user, pass])
+        if (token) reason = reason.replaceAll(token, "[redacted]");
+    }
+  }
   // Keep the reason before any serialized headers, credentials or stack trace.
   reason = reason
     .split(
       /[\r\n]|\b(?:authorization|proxy-authorization|x-api-key|x-goog-api-key|api[_-]?key|cookie)["']?\s*[:=]/i,
       1,
     )[0]
+    .replace(/https?:\/\/[^\s/]+@/gi, "[redacted]@")
     .replace(/\b(?:Bearer|Basic)\s+[^\s",}]+/gi, "[redacted]")
     .replace(/\b(?:sk-[\w-]+|AIza[\w-]+)/g, "[redacted]")
     .replace(/[\u0000-\u001f\u007f]/g, " ")
@@ -427,7 +437,7 @@ export function createRequestStream(
   // The built-in SOL chat-completions preset supports a lower effort for short
   // project operations. Other models, protocols and expanded workflows keep
   // their configured behavior. Compatible gateways can decline the hint.
-  let lowEffortAllowed = /^gpt-6\.2-sol(?:$|-\d{4}-\d{2}-\d{2}$)/i.test(message.config.modelId)
+  let lowEffortAllowed = /^gpt-6\.[12]-sol(?:$|-\d{4}-\d{2}-\d{2}$)/i.test(message.config.modelId)
     && normalizeProtocol(message.config.protocol) === "openai-completions"
     && message.replyStyle !== "detailed"
     && !/详细|分析|比较|撤[销回]|重做|还原|回滚|恢复|删除|覆盖|in detail|analy[sz]e|compare|restore|undo|redo|delete|rollback/i.test(message.text ?? "");
@@ -792,7 +802,7 @@ export function createRequestStream(
             typeof raw === "string" && info.status
               ? { message: raw, status: info.status }
               : raw,
-            message.config.apiKey,
+            message.config,
           );
       if (!aborted && info.code === "model_ttfb_timeout")
         reason = `本次模型请求尝试了 ${attempt} 次，等待累计约 ${Math.ceil(waited / 1000)} 秒，仍未收到有效输出。`;
@@ -873,7 +883,9 @@ process.on("message", async (m) => {
   let request;
   const user = userMessage(m.text);
   try {
-    const { modelId, baseUrl, apiKey } = m.config;
+    const { modelId, baseUrl, apiKey, proxyUrl } = m.config;
+    // One isolated worker per turn. Only Main's resolved route crosses IPC.
+    if (proxyUrl) setGlobalDispatcher(new ProxyAgent(proxyUrl));
     const api = normalizeProtocol(m.config.protocol);
     const adapter = adapters.get(api);
     if (!adapter) throw Error("不支持的模型协议");
@@ -952,7 +964,7 @@ process.on("message", async (m) => {
       (agent.state.errorMessage
         ? {
             code: "model_request_failed",
-            message: safeError(agent.state.errorMessage, apiKey),
+            message: safeError(agent.state.errorMessage, m.config),
             retryable: false,
           }
         : undefined);
@@ -977,7 +989,7 @@ process.on("message", async (m) => {
       current: [user],
       failure: {
         code: "model_request_failed",
-        message: safeError(error, m.config?.apiKey),
+        message: safeError(error, m.config),
         retryable: false,
       },
     });

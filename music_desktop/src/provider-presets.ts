@@ -1,6 +1,7 @@
 export const PROVIDER_PRESETS = [
   {
     id: "openai",
+    toolUse: true,
     name: "OpenAI",
     protocol: "openai-responses",
     baseUrl: "https://api.openai.com/v1",
@@ -8,6 +9,7 @@ export const PROVIDER_PRESETS = [
   },
   {
     id: "anthropic",
+    toolUse: true,
     name: "Anthropic",
     protocol: "anthropic-messages",
     baseUrl: "https://api.anthropic.com",
@@ -15,6 +17,7 @@ export const PROVIDER_PRESETS = [
   },
   {
     id: "deepseek",
+    toolUse: true,
     name: "DeepSeek",
     protocol: "openai-completions",
     baseUrl: "https://api.deepseek.com/v1",
@@ -22,6 +25,7 @@ export const PROVIDER_PRESETS = [
   },
   {
     id: "google",
+    toolUse: true,
     name: "Google Gemini",
     protocol: "google-generative-ai",
     baseUrl: "https://generativelanguage.googleapis.com/v1beta",
@@ -46,7 +50,7 @@ export const PROVIDER_PRESETS = [
     name: "ww",
     protocol: "openai-completions",
     baseUrl: "",
-    modelId: "gpt-6.2-sol",
+    modelId: "gpt-6.1-sol",
   },
   {
     id: "custom",

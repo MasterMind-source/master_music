@@ -373,13 +373,14 @@ async function unpackSoundfont(file: string, staging: string, archive: SoundArch
   return soundfont;
 }
 
-export async function downloadCatalogSound(root: string, sound: NonNullable<ReturnType<typeof catalogSound>>) {
+export async function downloadCatalogSound(root: string, sound: NonNullable<ReturnType<typeof catalogSound>>,
+  proxyFor?: (url: URL) => URL | undefined) {
   const staging = await mkdtemp(join(root, ".sound-download-"));
   const file = join(staging, "download");
   const signal = AbortSignal.timeout(sound.size > 128 * 1024 ** 2 ? 240_000 : 90_000);
   try {
     // The renderer supplies an index ID. Only this catalog asset's HTTPS URL is fetched.
-    const source = await downloadSound(sound.url, [new URL(sound.url).hostname], signal, undefined, { maxRedirects: 0 });
+    const source = await downloadSound(sound.url, [new URL(sound.url).hostname], signal, undefined, { maxRedirects: 0, proxyFor });
     const hash = createHash("sha256");
     let size = 0;
     const verify = new Transform({

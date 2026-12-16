@@ -1562,13 +1562,13 @@ export async function openTask(
       if (!presets.some(preset => preset.id === presetId)) throw Error("此音源中找不到该预设。");
       return renderInstrumentPreview({ sound_id: soundId, preset_id: presetId }, 2.25);
     },
-    async installSound(id: string) {
+    async installSound(id: string, proxyFor?: (url: URL) => URL | undefined) {
       const source = catalogSound(id);
       if (!source) throw Error("音源不在精选索引中");
       const existing = (await soundResources()).find(resource => resource.sound_id === id);
       if (existing && !installedCatalogSound(existing)) throw Error("此创作中已有其他音源占用该编号");
       if (existing?.availability === "available") return id;
-      const asset = await downloadCatalogSound(root, source);
+      const asset = await downloadCatalogSound(root, source, proxyFor);
       try {
         await call("music_sound", {
           action: "register", sound_id: id, format: "sf2", name: source.name,

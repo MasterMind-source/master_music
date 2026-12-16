@@ -1,3 +1,4 @@
+import type { ProxyMode } from "./network";
 import {connectionJSON,parseConnectionJSON} from "./provider-json";
 import { PresetPicker, PresetMark, presetName, type Preset } from "./preset-picker";
 import { Icon } from "./ui-icon";
@@ -47,12 +48,12 @@ export function ModelSettings({
   effective: (p?: ModelPick) => void;
   prefs: PreferencesProps;
   archived: boolean;
-  onChanged: (ready: boolean) => void;
-  settingsRef?: Ref<{ open: (tab?: SettingsTab) => void }>;
+  onChanged: (ready: boolean, verified: boolean) => void;
+  settingsRef?: Ref<{ open: (tab?: SettingsTab) => void; setup: () => void }>;
 }) {
   const [jsonText,editJSON] = useState<string>();
   const [jsonError,setJSONError] = useState("");
-  const [step,setStep] = useState<"list"|"pick"|"form">("list");
+  const [step,setStep] = useState<"list"|"pick"|"form"|"verify">("list");
   const [baseline,setBaseline] = useState("");
   const [discard,setDiscard] = useState<null|{go:()=>void}>(null);
   const [confirmDelete,setConfirmDelete] = useState<PublicProvider>();
@@ -87,13 +88,18 @@ export function ModelSettings({
     [models, setModels] = useState<string[]>([]),
     [query, search] = useState(""),
     [visible, show] = useState(false);
-  useImperativeHandle(settingsRef, () => ({ open: showSettings }), []);
+
   const api = window.desktop.providers,
     active = state?.providers.find((p) => p.id === state.activeProviderId);
   const provider = pick
     ? state?.providers.find((p) => p.id === pick.providerId)
     : active;
   const modelId = pick?.modelId ?? provider?.modelId;
+  useImperativeHandle(settingsRef, () => ({ open: showSettings, setup() {
+    showSettings();
+    if (provider) open(provider, modelId);
+    else setStep("pick");
+  }}));
   const useModelDefault = pick?.useModelDefault ?? !pick;
   const options = provider?.modelOptions?.find(option => option.id === modelId);
   const effort = useModelDefault && provider && modelId
@@ -111,7 +117,7 @@ export function ModelSettings({
         ? { providerId: provider.id, modelId, effort, useModelDefault }
         : undefined;
     effective(selected);
-    onChanged(!!selected);
+    onChanged(!!selected, !!selected && provider?.verifiedModel === modelId);
   }, [provider, modelId, effort, useModelDefault, id]);
   useEffect(() => {
     if (!settingsOpen || tab !== "models" || !provider || !modelId) return;
@@ -152,12 +158,26 @@ export function ModelSettings({
     }
   }
   function receive(s: ProviderState) {
-    setState(s);
+    setState(previous => previous && previous.configGeneration > s.configGeneration ? previous : s);
+  }
+  useEffect(() => {
+    setProviderTests({});
+    setAudioStatus(undefined);
+  }, [state?.configGeneration]);
+  useEffect(() => api.onGeneration(generation => {
+    setState(previous => !previous || previous.configGeneration >= generation ? previous : {
+      ...previous, configGeneration: generation,
+      providers: previous.providers.map(p => ({ ...p, verifiedModel: undefined })),
+    });
+    report("");
+  }), [id]);
+  function refresh() {
+    return api.list(id, pick ?? null).then(receive);
   }
   useEffect(() => {
     let live = true;
     api
-      .list(id)
+      .list(id, pick ?? null)
       .then((s) => {
         if (live) receive(s);
       })
@@ -167,7 +187,7 @@ export function ModelSettings({
     return () => {
       live = false;
     };
-  }, [id]);
+  }, [id, pick?.providerId, pick?.modelId]);
   function form(p?: ProviderInput) {
     editJSON(undefined);setJSONError("");edit(p);setBaseline(JSON.stringify(p)??"");
     setModels([]);
@@ -176,6 +196,8 @@ export function ModelSettings({
     report("");
   }
   function patch(p: ProviderInput) {
+    if ("baseUrl" in p || "protocol" in p || "apiKey" in p || "proxy" in p) setModels([]);
+    report("");
     edit(previous => ({ ...previous, ...p }));
   }
   async function run(fn: () => Promise<void>) {
@@ -192,6 +214,7 @@ export function ModelSettings({
   function test(p: string | ProviderInput) {
     return run(async () => {
       const r = await api.test(id, p);
+      await refresh();
       const text = [r.status, r.message, r.latencyMs + " ms"].filter(x => x !== undefined).join(" · ");
       if (typeof p === "string") setProviderTests(tests => ({ ...tests, [p]: { ok: r.ok, text } }));
       else report(text);
@@ -205,7 +228,7 @@ export function ModelSettings({
       }
     });
   }
-  function open(p: PublicProvider) {
+  function open(p: PublicProvider, selectedModel = p.modelId) {
     setStep("form");
     form({
       id: p.id,
@@ -213,12 +236,31 @@ export function ModelSettings({
       notes:p.notes,
       protocol: p.protocol,
       baseUrl: p.baseUrl,
-      modelId: p.modelId,
+      modelId: selectedModel,
       contextWindow: p.contextWindow,
       maxTokens: p.maxTokens,
       preset: p.preset,
       models: p.models,
       modelOptions: p.modelOptions,
+    });
+  }
+  const proxyMode = draft?.proxy?.mode ?? state?.proxyMode ?? "system";
+  const canSave = jsonText === undefined && draft?.name?.trim() && draft.modelId?.trim() && draft.baseUrl?.trim();
+  function save(andTest: boolean) {
+    if (!draft?.modelId) return;
+    const target = { providerId: draft.id ?? crypto.randomUUID(), modelId: draft.modelId, effort: "auto", useModelDefault: true } as const;
+    return run(async () => {
+      receive(await api.save(id, { ...draft, id: target.providerId }));
+      form();
+      setStep("list");
+      if (andTest) {
+        if (!archived) choose(target);
+        receive(await api.list(id, archived ? pick ?? null : target));
+        report("已保存，正在测试连接…");
+        const result = await api.test(id, target.providerId);
+        receive(await api.list(id));
+        report([result.status, result.message, result.latencyMs + " ms"].filter(x => x !== undefined).join(" · "));
+      }
     });
   }
   function setDefault(target: PublicProvider) {
@@ -232,7 +274,7 @@ export function ModelSettings({
   }
   return (
     <>
-      {!archived && <ModelPopover providers={state?.providers ?? []} provider={provider} modelId={modelId} effort={effort} useModelDefault={useModelDefault}
+      {!archived && <ModelPopover configGeneration={state?.configGeneration} providers={state?.providers ?? []} provider={provider} modelId={modelId} effort={effort} useModelDefault={useModelDefault}
         choose={choose} manage={() => showSettings()} discover={providerId => api.fetchModels(id, providerId)}/>}
       {createPortal(
         <dialog ref={dialog} className={"model-settings"+(tab==="models"&&step!=="list"?" provider-page":"")} aria-label="设置" onClose={() => setSettingsOpen(false)}
@@ -250,7 +292,13 @@ export function ModelSettings({
             leave(()=>dialog.current?.close());
           }}>
           <header>
-            {tab==="models" && step!=="list" && <button type="button" aria-label={step==="form"&&!draft?.id?"返回选择预设":"返回供应商列表"} onClick={()=>leave(()=>{const next=step==="form"&&!draft?.id?"pick":"list";form();setStep(next)})}><Icon name="back"/></button>}
+            {tab==="models" && step!=="list" && <button type="button"
+              disabled={busy || jsonText !== undefined}
+              aria-label={step==="verify" ? "返回配置连接" : step==="form" && !draft?.id ? "返回选择预设" : "返回供应商列表"}
+              onClick={() => {
+                if (step === "verify") { report(""); setStep("form"); return; }
+                leave(() => { form(); setStep(step==="form" && !draft?.id ? "pick" : "list"); });
+              }}><Icon name="back"/></button>}
             <h2>{tab==="models"&&step!=="list"?(draft?.id?"编辑供应商":"添加新供应商"):"设置"}</h2>
             <button className="settings-close" aria-label="关闭模型设置" onClick={()=>leave(()=>dialog.current?.close())}>×</button>
           </header>
@@ -267,7 +315,7 @@ export function ModelSettings({
           ) : (
             <fieldset disabled={busy} className="provider-pane">
               <div className="provider-body" key={step}>
-              {step==="pick" ? <><div className="wizard-heading"><small>步骤 1 / 2</small><h3>选择供应商预设</h3></div><PresetPicker choose={selectTemplate}/></> : !draft ? (
+              {step==="pick" ? <><div className="wizard-heading"><small>步骤 1 / 3</small><h3>选择供应商预设</h3></div><PresetPicker choose={selectTemplate}/></> : !draft ? (
                 <>
                   <div className="settings-page-title">
                     <div><h3>模型供应商</h3><p>{provider && modelId ? `此对话使用 ${provider.name} · ${modelId}` : "为当前对话选择模型，或设置新对话的默认连接。"}</p></div>
@@ -323,7 +371,7 @@ export function ModelSettings({
                             {current && <span>此对话</span>}
                             {isDefault && <span>新对话默认</span>}
                           </div>
-                          <small>{labels[p.protocol]} · {p.envFile ? ".env 凭据" : p.hasApiKey ? "已保存密钥" : "未配置密钥"}</small>
+                          <small>{p.verifiedModel === p.modelId && "已验证 · "}{labels[p.protocol]} · {p.envFile ? ".env 凭据" : p.hasApiKey ? "已保存密钥" : "未配置密钥"}</small>
                           <p>
                             {new URL(p.baseUrl).host} · {p.modelId}
                             {(() => {
@@ -368,7 +416,10 @@ export function ModelSettings({
                 </>
               ) : (
                 <>
-                  <div className="wizard-heading"><small>{draft.id?"供应商设置":"步骤 2 / 2"}</small><h3>配置连接</h3></div>
+                  <div className="wizard-heading"><small>步骤 {step==="form" ? 2 : 3} / 3</small>
+                    <h3>{step==="form" ? "配置连接" : "选择模型并测试连接"}</h3>
+                  </div>
+                  {step==="form" ? <>
                   <div className="chosen-preset"><PresetMark id={draft.preset}/><div><small>供应商预设</small><strong>{presetName(PROVIDER_PRESETS.find(p=>p.id===draft.preset)??PROVIDER_PRESETS[PROVIDER_PRESETS.length-1])}</strong></div>
                     {!draft.id && <button onClick={()=>leave(()=>{form();setStep("pick")})}>更换预设</button>}</div>
                   <fieldset className="connection-inputs" disabled={jsonText!==undefined}><div className="provider-fields">
@@ -419,6 +470,26 @@ export function ModelSettings({
                   <button aria-pressed={visible} onClick={() => show(!visible)}>
                     {visible ? "隐藏" : "显示"}密钥
                   </button></div>
+                  <div className="provider-fields">
+                    <label>全局代理
+                      <select aria-label="全局代理" value={proxyMode}
+                        onChange={e => patch({ proxy: { mode: e.target.value as ProxyMode } })}>
+                        <option value="system">跟随环境变量</option>
+                        <option value="direct">直连</option>
+                        <option value="manual">手动设置</option>
+                      </select>
+                    </label>
+                    {proxyMode === "manual" && <label>代理地址
+                      <input type="password" autoComplete="off" value={draft.proxy?.url ?? ""}
+                        placeholder={state?.proxyMode === "manual" ? "留空保留已保存的代理" : "http://主机:端口"}
+                        onChange={e => patch({ proxy: { mode: "manual", url: e.target.value } })} />
+                    </label>}
+                  </div>
+                  <small>保存后，所有模型的聊天、音频听辨和音源下载都使用此设置。跟随环境变量时遵循 NO_PROXY。</small>
+                  </fieldset>
+                  </> : <>
+                  <p>从服务获取模型或手动填写 ID。测试会发送一条简短请求，可能消耗额度。</p>
+                  <fieldset className="connection-inputs" disabled={jsonText!==undefined}>
                   <div className="inline-control"><label>
                     Model ID
                     <input
@@ -518,29 +589,23 @@ export function ModelSettings({
                       <button onClick={()=>{editJSON(undefined);setJSONError("")}}>取消编辑 JSON</button></div>
                     </>}
                   </div></details>
+                  </>}
                 </>
               )}
               </div>
-              {step === "form" && draft && (
-                  <footer className="provider-footer"><button className="test-provider" disabled={jsonText!==undefined} onClick={()=>test(draft)}>测试连接</button>
-                    <button onClick={()=>leave(()=>{form();setStep("list")})}>取消</button>
-                    <button className="settings-primary" disabled={jsonText!==undefined || !draft.name?.trim() || !draft.modelId?.trim() || !draft.baseUrl?.trim()}
-                      onClick={() =>
-                        run(async () => {
-                          receive(await api.save(id, draft));setStep("list");
-                          const savedId = draft.id;
-                          if (savedId) setProviderTests(tests => {
-                            const { [savedId]: _, ...rest } = tests;
-                            return rest;
-                          });
-                          form();
-                        })
-                      }
-                    >
-                      {draft.id?"保存修改":"添加供应商"}
-                    </button>
-                  </footer>
-              )}
+              {draft && <footer className="provider-footer">
+                {step === "form" ? <>
+                  <button onClick={()=>leave(()=>{form();setStep("list")})}>取消</button>
+                  <button className="settings-primary" disabled={!draft.name?.trim() || !draft.baseUrl?.trim() ||
+                    (proxyMode === "manual" && state?.proxyMode !== "manual" && !draft.proxy?.url?.trim())}
+                    onClick={() => { report(""); setStep("verify"); }}>下一步</button>
+                </> : <>
+                  <button disabled={jsonText !== undefined} onClick={() => { report(""); setStep("form"); }}>上一步</button>
+                  <button className="test-provider" disabled={!canSave} onClick={()=>test(draft)}>测试连接</button>
+                  <button disabled={!canSave} onClick={() => save(false)}>仅保存</button>
+                  <button className="settings-primary" disabled={!canSave} onClick={() => save(true)}>保存并测试</button>
+                </>}
+              </footer>}
             </fieldset>
           )}
           <output role="status">{message}</output>

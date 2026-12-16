@@ -18,6 +18,8 @@ export type ChatConfig = Partial<ModelLimits> & {
   modelId: string;
   baseUrl: string;
   apiKey?: string;
+  proxyUrl?: string;
+  configGeneration?: number;
   protocol?: string;
 };
 

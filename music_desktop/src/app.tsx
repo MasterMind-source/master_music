@@ -240,7 +240,7 @@ function App() {
   const { tasks, projects, active } = workspace;
   const workspaceRef = useRef(workspace);
   workspaceRef.current = workspace;
-  const modelSettings = useRef<{ open: (tab?:SettingsTab) => void }>(null);
+  const modelSettings = useRef<{ open: (tab?:SettingsTab) => void; setup: () => void }>(null);
   const effectiveModel = useRef<ModelPick | undefined>(undefined);
   const projectDialog = useRef<HTMLDialogElement>(null);
   const creating = useRef(false);
@@ -417,6 +417,7 @@ function App() {
     } catch {}
   }, [replyStyle]);
   const [model, setModel] = useState(false);
+  const [verifiedModel, setVerifiedModel] = useState(false);
   const [pendingByTask, setPendingByTask] = useState<Record<string, number>>(
     {},
   );
@@ -622,6 +623,7 @@ function App() {
     setSync(undefined);
     guide("");
     setModel(false);
+    setVerifiedModel(false);
     setDock(undefined);
     const recover = (id: string, state: SyncState) => {
       if (turns.current.has(id)) return;
@@ -1463,7 +1465,7 @@ function App() {
   }
   const modelControls = <ModelSettings key={task.id} settingsRef={modelSettings} id={task.id} archived={!!task.archived}
     pick={task.modelPick} choose={modelPick=>patch({modelPick})} effective={p=>{effectiveModel.current=p}}
-    onChanged={ready=>{setModel(ready);if(ready)guide("")}}
+    onChanged={(ready, verified)=>{setModel(ready);setVerifiedModel(verified);if(ready)guide("")}}
     prefs={{ptc,setPtc,notifySound,setNotifySound,notifyDesktop,setNotifyDesktop,skills,onSkillsChange:setSkills,style:replyStyle,setStyle:setReplyStyle}}/>;
   const canStop = !!(detachedTurn || (pending && turns.current.get(task.id)?.cancellable));
   const willQueue = !!(pending || detachedTurn || task.queue?.length);
@@ -1828,6 +1830,13 @@ function App() {
                 />
               </div>
               <h1>我们来创作点什么？</h1>
+              {!task.archived && !summary?.tracks.length && !verifiedModel && (
+                <section className="connect-ai" aria-label="连接 AI">
+                  <div><strong>{model ? "验证当前模型" : "让 AI 一起编曲"}</strong>
+                    <small>连接模型后即可对话创作，也可以直接离线编曲。</small></div>
+                  <button type="button" onClick={() => modelSettings.current?.setup()}>连接 AI</button>
+                </section>
+              )}
               {!task.archived && !arranging && <div className="welcome-actions" aria-label="创作入口">
                 <button type="button" onClick={openStudio}><Icon name="arrange" />打开编曲台</button>
                 <button type="button" onClick={add}><Icon name="sound" />添加音轨</button>

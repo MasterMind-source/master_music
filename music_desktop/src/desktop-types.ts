@@ -258,7 +258,8 @@ export interface Desktop {
   };
   platform: string;
   providers: {
-    list(id: string): Promise<ProviderState>;
+    onGeneration(listener: (generation: number) => void): () => void;
+    list(id: string, pick?: ModelPick | null): Promise<ProviderState>;
     save(id: string, input: ProviderInput): Promise<ProviderState>;
     delete(id: string, provider: string): Promise<ProviderState>;
     activate(id: string, provider: string): Promise<ProviderState>;

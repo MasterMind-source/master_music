@@ -136,7 +136,9 @@ async function requestDirect(url: URL, transport: SoundDownloadTransport, signal
 
 export async function downloadSound(
   source: string, hosts: readonly string[], signal: AbortSignal, testTransport?: SoundDownloadTransport,
-  { maxRedirects = 4 }: { maxRedirects?: number } = {},
+  { maxRedirects = 4, proxyFor = soundDownloadProxy }: {
+    maxRedirects?: number; proxyFor?: (target: URL) => URL | undefined;
+  } = {},
 ): Promise<Readable> {
   if (testTransport && !process.env.NODE_TEST_CONTEXT) throw new Error("test_transport_outside_tests");
   const transport = testTransport ?? directTransport;
@@ -144,7 +146,7 @@ export async function downloadSound(
   for (let hop = 0; hop <= maxRedirects; hop++) {
     signal.throwIfAborted();
     const url = authorizedDownloadUrl(next, hosts);
-    const proxy = testTransport ? undefined : soundDownloadProxy(url);
+    const proxy = testTransport ? undefined : proxyFor(url);
     const response = proxy
       ? await requestThroughProxy(url, proxy, signal)
       : await requestDirect(url, transport, signal);

@@ -62,13 +62,19 @@ Lite 默认快照会保存完整工程。恢复快照会还原片段、音轨和
 
 每段程序最多 64 次调用、1 秒计算时间、120 秒总期限，返回的 JSON 最多 16 KiB。模型收到摘要和步骤回执，完整中间结果不写入模型对话。已执行的写入立即生效。失败、暂停或用户纠正会停止后续步骤，未确认的写入需要先核对工程。已产生改动的程序不能在同一回合或同请求恢复时盲目重跑。
 
-点击输入框右侧的「配置模型」，或在模型菜单里打开「管理模型连接」。点「添加提供商」后，可按名称、网址或别名搜索预设，也可选「自定义配置」。在第二步填写连接信息，获取模型或手填模型 ID，测试后点「添加供应商」。高级设置支持修改上下文、输出上限和连接 JSON。JSON 不含密钥。支持 OpenAI Chat、Responses、Anthropic 和 Gemini 协议。远端服务使用 HTTPS，本机服务可使用 HTTP。
+在空工程点击「连接 AI」，或从「设置 → 模型连接 → 添加提供商」进入向导。手动编曲可直接开始。
 
-也可用「导入 .env」读取 `API_BASE_URL`、`API_MODEL` 和可选的 `API_KEY`、`API_PROTOCOL`。「导入 ww」使用用户主目录下的 `data/api/ww.env`。已有 `MASTER_MUSIC_BASE_URL` 和 `MASTER_MUSIC_MODEL` 环境配置时，首次启动可沿用。提供商连接在所有创作间共用，每个对话可分别选择模型和推理档位。
+1. 选择供应商预设或「自定义配置」。
+2. 核对协议、Base URL、API Key 和全局代理。支持 OpenAI Chat、Responses、Anthropic 和 Gemini。远端服务使用 HTTPS，本机服务可使用 HTTP。
+3. 获取模型列表或手填模型 ID。「测试连接」只测试当前草稿，「保存并测试」会保存配置并在当前对话使用该模型。测试会发送简短请求，可能消耗额度。离线准备时可选「仅保存」。高级设置支持修改上下文、输出上限和连接 JSON，JSON 不含密钥和代理凭据。
+
+聊天、音频直听和音源下载共用代理设置。默认跟随应用启动时的 HTTP_PROXY、HTTPS_PROXY 和 NO_PROXY，也可选择直连或填写 HTTP(S) 代理。修改连接、密钥、模型或代理后，需要重新验证连接并重新授权音频。连接测试仅验证对应模型的文本接口，使用音频仍需单独通过听辨验证。
+
+也可用「导入 .env」读取 `API_BASE_URL`、`API_MODEL` 和可选的 `API_KEY`、`API_PROTOCOL`。「导入 ww」使用用户主目录下的 `data/api/ww.env`，优先使用文件中的 `API_MODEL`，缺省时使用预设 `gpt-6.1-sol`。已有 `MASTER_MUSIC_BASE_URL` 和 `MASTER_MUSIC_MODEL` 环境配置时，首次启动可沿用。提供商连接在所有创作间共用，每个对话可分别选择模型和推理档位。
 
 **发送前请核对输入框旁显示的提供商和模型。** 普通文本会连同当前对话、工程摘要和相关音乐工具结果发送给已启用的服务。手动创作无需配置模型。若要在切换服务后隔离历史，请新建创作。
 
-导入连接文件后，应用保存文件路径，使用时重新读取密钥。直接在界面填写的密钥会保存到 Electron 用户数据目录下的 `model-providers.json`，请保护该目录及其备份。
+导入连接文件后，应用保存文件路径，使用时重新读取密钥。直接在界面填写的密钥和手动代理地址（含凭据）会保存到 Electron 用户数据目录下的 `model-providers.json`，请保护该目录及其备份。
 
 问“如果把贝斯降 3 dB 会怎样”时，助手应只解释或检查；说“把贝斯降 3 dB”且目标明确时，助手可直接修改。桌面聊天复制段落必须指定轨道。目标轨的目标小节已有音符或要复制的控制器数据时，助手应按你的选择合并或替换，其余轨道保持原样。
 
@@ -124,7 +130,7 @@ npm run package
 
 - **验证模型选工具**。设置 `MUSIC_LIVE_INTENT=1` 后运行 `node --test --test-name-pattern="live model distinguishes" music_desktop/tests/arrangement.test.cjs`。测试在临时工程中向配置的模型发送三条合成提示，检查咨询、明确编辑和目标歧义，可能产生 API 用量；默认离线测试跳过此项。
 - **验证失败后的重试**。在仓库根目录运行 `MUSIC_LIVE_RETRY=1 node --test --test-name-pattern="live model finishes a retried" music_desktop/tests/context-lifecycle.test.cjs`。测试使用临时工程和虚构的大型检查结果，请模型接着完成一次只读查询。可用 `MUSIC_TEST_MODEL_PROFILE` 指定保存桌面端模型连接的配置目录。此项会产生模型请求，默认跳过。
-- **简单工程操作的响应时间**。短小的混音和工程查询优先复用当前快照，只声明工程、检查和混音工具。模型可用 `music_inspect(view=discover)` 在同一轮取得全部工具。内置 `gpt-6.2-sol` 使用 Chat Completions 时会为简单请求尝试较低的推理强度，接口明确拒绝此参数时会撤掉参数重试。复杂编排、详尽教学和未确认的写入维持原有推理设置。恢复失败回合时，先按原强度核对待办，取得新的成功工具结果后才允许降档。
+- **简单工程操作的响应时间**。短小的混音和工程查询优先复用当前快照，只声明工程、检查和混音工具。模型可用 `music_inspect(view=discover)` 在同一轮取得全部工具。`gpt-6.1-sol` 和 `gpt-6.2-sol` 使用 Chat Completions 时会为简单请求尝试较低的推理强度，接口明确拒绝此参数时会撤掉参数重试。复杂编排、详尽教学和未确认的写入维持原有推理设置。恢复失败回合时，先按原强度核对待办，取得新的成功工具结果后才允许降档。
 - **验证写入后的 HTTP 503**。运行 `node music_desktop/scripts/smoke-chat-retry.cjs`，在临时工程中用已配置的 Chat Completions 模型连续对话三轮。脚本在第二轮写入后注入一次 503，检查模型请求重发、修订只增加一次、第三轮读回正确音量。此项会产生真实模型用量。
 - **单轨音量确认**。明确点名一条音轨或指向当前选区、并指定调高或调低多少 dB 时，模型照常选轨和调用混音工具。若第一步只有这一次写入，工程返回的增益和新修订都吻合，制作人和精简风格直接显示回执。其他回复风格、恢复中的请求、用户中途纠正或包含其他编辑时，仍由模型继续处理。
 - **复测点名和选中轨编辑**。更新桌面后台后，在仓库根目录运行 `MUSIC_CHAT_TIMING=1 MUSIC_LIVE_INTENT=1 MUSIC_LIVE_EDIT_PAIRS=5 node --test --test-reporter=spec --test-name-pattern='^live model resolves' music_desktop/tests/arrangement.test.cjs`。每对都使用两个初始为 −6 dB 的贝斯轨和相同选区，交替变换用例先后顺序，断言只有目标轨变成 −9 dB 且工程版本只增加一次。每个子用例使用新的临时工程并产生真实模型用量。计时日志里的 `gain-confirmed-locally` 表示本轮从引擎回执生成了确认语。
