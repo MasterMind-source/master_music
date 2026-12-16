@@ -2,14 +2,14 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { execFile } = require("node:child_process");
 const { promisify } = require("node:util");
-const { tmpdir } = require("node:os");
+const tempDirectory = require("./fixtures/temp-directory.cjs");
 const { join, resolve, delimiter } = require("node:path");
 const fs = require("node:fs/promises");
 const resources = resolve(__dirname, "../build/runtime");
 const engine = join(resources, process.platform === "win32" ? "music-engine.exe" : "music-engine");
 
 async function temp(t) {
-  const root = await fs.mkdtemp(join(tmpdir(), "batch3-"));
+  const root = await tempDirectory("batch3-");
   t.after(() => fs.rm(root, { recursive: true, force: true, maxRetries: 3 }));
   return root;
 }
@@ -44,7 +44,7 @@ function wave() {
 
 test("shared import, rename, missing dependency, explicit relink and fork after source deletion", async t => {
   const { openTask } = await import("../build/runtime/session.mjs");
-  const base = await fs.mkdtemp(join(tmpdir(), "batch3-")), original = join(base, "source"), other = join(base, "other");
+  const base = await tempDirectory("batch3-"), original = join(base, "source"), other = join(base, "other");
   let task;
   t.after(async () => {
     try { await task?.close(); }

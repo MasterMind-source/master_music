@@ -1,15 +1,15 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { createHash } = require("node:crypto");
-const { copyFile, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } = require("node:fs/promises");
+const { copyFile, mkdir, readFile, readdir, rm, stat, writeFile } = require("node:fs/promises");
 const { COPYFILE_FICLONE } = require("node:fs").constants;
-const { tmpdir } = require("node:os");
+const tempDirectory = require("./fixtures/temp-directory.cjs");
 const path = require("node:path");
 const { midiImportFixture } = require("./fixtures/midi-import.cjs");
 
 test("Desktop stages private MIDI, fences previews and replays only a lost response", async t => {
   const { openTask } = await import("../build/runtime/session.mjs");
-  const root = await mkdtemp(path.join(tmpdir(), "desktop-midi-"));
+  const root = await tempDirectory("desktop-midi-");
   const taskRoot = path.join(root, "task");
   const staging = path.join(taskRoot, ".midi-staging");
   const source = path.join(root, "源文件.MIDI");

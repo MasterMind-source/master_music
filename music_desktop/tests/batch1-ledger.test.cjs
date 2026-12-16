@@ -2,11 +2,11 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const { syncBuiltinESMExports } = require("node:module");
-const { tmpdir } = require("node:os");
+const tempDirectory = require("./fixtures/temp-directory.cjs");
 const path = require("node:path");
 
 test("Main reports ledger ENOSPC without blocking project creation, save, undo or disk reopen", async t => {
-  const root = await fs.mkdtemp(path.join(tmpdir(), "ledger-desktop-"));
+  const root = await tempDirectory("ledger-desktop-");
   const ledger = path.join(root, ".run-ledger");
   const resources = path.resolve(__dirname, "../build/runtime");
   const original = fs.open;

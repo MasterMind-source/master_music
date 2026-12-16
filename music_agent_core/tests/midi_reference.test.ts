@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -36,7 +36,7 @@ test("MIDI reference uses staged read outside audio jobs and batches, and guards
 });
 
 test("serialized MIDI project skills enforce the UTF-8 budget before publication or authorization changes", t => {
-  const root = mkdtempSync(join(tmpdir(), "reference-skill-"));
+  const root = mkdtempSync(join(realpathSync.native(tmpdir()), "reference-skill-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const store = createSkillStore(join(root, "builtin"), root, join(root, "user"));
   const id = "midi-reference-0123456789abcdef0123";

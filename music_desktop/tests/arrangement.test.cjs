@@ -1,13 +1,13 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { mkdir, mkdtemp, readFile, readdir, rename, rm, rmdir, stat, writeFile } = require("node:fs/promises");
+const { mkdir, readFile, readdir, rename, rm, rmdir, stat, writeFile } = require("node:fs/promises");
 const path = require("node:path");
-const { tmpdir } = require("node:os");
+const tempDirectory = require("./fixtures/temp-directory.cjs");
 const { referenceChords } = require("./fixtures/reference-audio.cjs");
 const resources = path.resolve(__dirname, "../build/runtime");
 async function fixture(t, onToolEvent, onSyncChange) {
   const { openTask } = await import("../build/runtime/session.mjs");
-  const root = await mkdtemp(path.join(tmpdir(), "桌面 编曲 "));
+  const root = await tempDirectory("桌面 编曲 ");
   let s = await openTask(
     root,
     resources,

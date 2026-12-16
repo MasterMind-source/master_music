@@ -1,7 +1,7 @@
 import { parse } from "yaml";
 import { buildCacheStableContext } from "../packages/pi-core/src/context-optimizer.ts";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -12,7 +12,7 @@ import { v2ToolSchemas } from "../packages/pi-core/src/v2-tool-schemas.ts";
 import { createMusicToolExecutor } from "../packages/pi-core/src/tool-executor.ts";
 
 function fixture(t: TestContext) {
-  const root = mkdtempSync(join(tmpdir(), "music-skills-"));
+  const root = mkdtempSync(join(realpathSync.native(tmpdir()), "music-skills-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const builtin = join(root, "builtin"), user = join(root, "user"), project = join(root, "project");
   return { builtin, user, project, store: createSkillStore(builtin, project, user) };

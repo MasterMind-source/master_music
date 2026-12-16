@@ -1,7 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { mkdtemp, readFile, readdir, rm } = require("node:fs/promises");
-const { tmpdir } = require("node:os");
+const { readFile, readdir, rm } = require("node:fs/promises");
+const tempDirectory = require("./fixtures/temp-directory.cjs");
 const path = require("node:path");
 const { randomUUID } = require("node:crypto");
 
@@ -10,7 +10,7 @@ test("节拍练习 MIDI reference reopens without staging, preserves all 146 bar
   const { openTask, createSkillStore } = await import("../build/runtime/session.mjs");
   const { parseSkill, createTurnSkills } = await import("../../music_agent_core/packages/pi-core/src/skills.ts");
   const { buildCacheStableContext } = await import("../../music_agent_core/packages/pi-core/src/context-optimizer.ts");
-  const root = await mkdtemp(path.join(tmpdir(), "midi-reference-"));
+  const root = await tempDirectory("midi-reference-");
   const runtime = path.resolve(__dirname, "../build/runtime");
   const open = () => openTask(root, runtime, process.execPath);
   let task;

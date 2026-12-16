@@ -2,12 +2,12 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const { syncBuiltinESMExports } = require("node:module");
-const { tmpdir } = require("node:os");
+const tempDirectory = require("./fixtures/temp-directory.cjs");
 const path = require("node:path");
 
 async function fixture(t) {
   const { openTask } = await import("../build/runtime/session.mjs");
-  const parent = await fs.mkdtemp(path.join(tmpdir(), "batch5a-"));
+  const parent = await tempDirectory("batch5a-");
   const root = path.join(parent, "task");
   const task = await openTask(root, path.resolve(__dirname, "../build/runtime"), process.execPath);
   let closed = false;

@@ -7,6 +7,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# Node can pass pwsh's module search path to powershell.exe. Load this host's
+# Utility module explicitly for Get-FileHash and ConvertTo-Json.
+Import-Module (Join-Path $PSHOME 'Modules\Microsoft.PowerShell.Utility\Microsoft.PowerShell.Utility.psd1')
 . (Join-Path $PSScriptRoot '..\..\..\scripts\windows-package.ps1')
 
 $compiler = Find-MasterMusicInstallerCompiler

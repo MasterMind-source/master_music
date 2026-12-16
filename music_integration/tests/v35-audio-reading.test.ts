@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
-import { mkdtemp, mkdir, link, readFile, readlink, rm, stat, symlink, truncate, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, link, readFile, readlink, realpath, rm, stat, symlink, truncate, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -68,7 +68,7 @@ function getError(error: unknown, code: string) {
 }
 
 test('audio snapshots bind authorization, symlink and hardlink checks to opened file descriptors', async (t) => {
-  const base = await mkdtemp(path.join(os.tmpdir(), 'mi-v35-fd-'));
+  const base = await mkdtemp(path.join(await realpath(os.tmpdir()), 'mi-v35-fd-'));
   const roots = path.join(base, 'authorized');
   const workspace = path.join(base, 'workspace');
   const outside = path.join(base, 'outside');
@@ -284,7 +284,7 @@ test('compressed MP3/FLAC/M4A/OGG round trips preserve audio reading and source 
 });
 
 test('music_analyze ignores attached MJPEG/PNG covers and preserves the audio-only MP3/FLAC/M4A/OGG reading', async (t) => {
-  const directory = await mkdtemp(path.join(os.tmpdir(), 'mi-v351-covers-'));
+  const directory = await mkdtemp(path.join(await realpath(os.tmpdir()), 'mi-v351-covers-'));
   const references = path.join(directory, 'references');
   await mkdir(references);
   const service = new MusicService({ binary: path.resolve('music-engine'), workspace: directory, engineKind: 'lite',
@@ -489,7 +489,7 @@ test('compressed seek shortfall inside a known recording is not source truncatio
 });
 
 test('MCP stdio audio_read uses active artifacts and shutdown reaps the decoder on EOF or signal', async (t) => {
-  const directory = await mkdtemp(path.join(os.tmpdir(), 'mi-v35-stdio-'));
+  const directory = await mkdtemp(path.join(await realpath(os.tmpdir()), 'mi-v35-stdio-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const workspace = path.join(directory, 'workspace');
   const codec = path.join(directory, 'ffmpeg');
