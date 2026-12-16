@@ -1,5 +1,7 @@
 # 0.2.0 安装包来源
 
+`v0.2.0-beta` 的[四个平台安装包](../README.md#下载与开始)均使用包版本 `0.2.0`。发布校验以安装包文件的 SHA-256 为准。GitHub Actions 外层归档的摘要仅用于传输校验。Windows CI 归档另含 `windows-manifest.json`，记录安装包文件名、版本、架构、AppId、安装包和运行时清单的 SHA-256。
+
 桌面运行时使用 [Electron 44.12.2](https://github.com/electron/electron/releases/tag/v44.12.2)。安装后的 `resources/runtime/runtime-manifest.json` 记录运行资源、技能文件摘要与 JavaScript 组件。
 
 ## Rust Lite 引擎（LGPL-2.1-or-later）

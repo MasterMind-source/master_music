@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { existsSync, promises as fs } from 'node:fs';
+import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -17,7 +17,7 @@ import { gmSoundfont } from './fixtures/gm-soundfont.js';
 
 const root = path.resolve(import.meta.dirname, '..');
 const binary = process.env.HME_BINARY ?? path.resolve(root, '../music_engine/target/release/music-engine');
-const sample = '/home/master/data/downloads/unsorted/迟迟(1).mid';
+const sample = path.resolve(import.meta.dirname, 'fixtures/节拍练习.mid');
 const note = { pitch: 60, velocity: 80, start: 4, length: 1 };
 const cc = [127, 0].map(value => ({ channel: 0, beat: 4, controller: 64, value }));
 const midi = encodeMidiBuffer({ bpm: 93, numerator: 7, denominator: 8, tracks: [
@@ -179,9 +179,7 @@ test('both time maps accept 128 points and independently reject 129 before proje
   assert.equal(receipt.timeline.meter_map.length, 128);
 });
 
-test('V2 stdio on real Lite: 迟迟(1).mid, exact FluidR3 binding, undo, replay, redo and fresh import', {
-  skip: !existsSync(sample) && 'optional local MIDI unavailable',
-}, async t => {
+test('V2 stdio on real Lite: 节拍练习.mid, exact FluidR3 binding, undo, replay, redo and fresh import', async t => {
   const dir = await workspace(t);
   const store = new MidiStagingStore(dir, binary);
   const client = new Client({ name: 'midi-import', version: '1' });
@@ -202,7 +200,7 @@ test('V2 stdio on real Lite: 迟迟(1).mid, exact FluidR3 binding, undo, replay,
   assert.deepEqual(tools.map(tool => tool.name), V2_TOOL_NAMES);
   const spec = tools.find(tool => tool.name === 'music_arrange')!.inputSchema.properties as Record<string, any>;
   for (const action of ['preview_midi', 'import_midi']) assert.ok(spec.action.enum.includes(action));
-  await call('music_project', { action: 'create', name: '迟迟' });
+  await call('music_project', { action: 'create', name: '节拍练习' });
   await call('music_sound', { action: 'register', sound_id: 'sf2.test_gm', name: 'FluidR3', format: 'sf2', path: gmSoundfont() });
   const preview = async () => arrange({ action: 'preview_midi', ...await store.stageFile(sample), timeline_policy: 'apply' });
   const p = await preview();

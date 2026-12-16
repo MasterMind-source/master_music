@@ -4,7 +4,7 @@ const { createServer } = require("node:http");
 const { once } = require("node:events");
 const { createHash } = require("node:crypto");
 const { execFileSync } = require("node:child_process");
-const { mkdtemp, writeFile, readFile, readdir, rm, open } = require("node:fs/promises");
+const { mkdtemp, writeFile, readdir, rm, open } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const path = require("node:path");
 const {
@@ -101,37 +101,31 @@ test("FFmpeg enforces duration in the encoded stream and strips metadata", async
     new AbortController().signal), { code: "encode_cap_exceeded" });
 });
 
-test("FFmpeg argv is fixed, stdout overflow kills the child, and cancellation waits for process exit", { skip: process.platform === "win32" }, async t => {
-  const dir = await directory(t);
-  const fake = path.join(dir, "ffmpeg");
-  const argv = path.join(dir, "argv");
-  const pid = path.join(dir, "pid");
-  const cap = { start: 0, end: 120 };
-  await writeFile(fake, `#!/bin/sh
-printf '%s\\n' "$@" > '${argv}'
-exec head -c 2097153 /dev/zero
-`, { mode: 0o700 });
-  await assert.rejects(encodeNativeAudio(fake, "unused", "audio/wav", cap, new AbortController().signal), { code: "encode_cap_exceeded" });
-  const args = (await readFile(argv, "utf8")).trim().split("\n");
+test("FFmpeg argv is fixed, stdout overflow kills the child, and cancellation waits for process exit", async t => {
+  const substituteEncoder = require("./fixtures/encoder.cjs");
+  const fixture = substituteEncoder(t, "fixture-encoder", args => {
+    const bytes = args.includes("overflow.wav") ? AUDIO_MAX_BYTES + 1 : 1;
+    return `process.stdout.write(Buffer.alloc(${bytes})); setTimeout(() => process.exit(2), 15000)`;
+  });
+  const encode = (file, signal) => encodeNativeAudio("fixture-encoder", file, "audio/wav", { start: 0, end: 120 }, signal);
+  const exited = () => {
+    const { child, closed } = fixture.last;
+    assert.equal(closed, true, "encoder promise settled before child close");
+    assert.ok(child.pid);
+    assert.throws(() => process.kill(child.pid, 0), { code: "ESRCH" });
+  };
+  await assert.rejects(encode("overflow.wav", new AbortController().signal), { code: "encode_cap_exceeded" });
+  exited();
+  const { args } = fixture.last;
   assert.deepEqual(args.slice(args.indexOf("-map_metadata"), args.indexOf("-map_metadata") + 2), ["-map_metadata", "-1"]);
   assert.deepEqual(args.slice(args.indexOf("-f"), args.indexOf("-f") + 2), ["-f", "wav"]);
   assert.deepEqual(args.slice(-3), ["-f", "mp3", "pipe:1"]);
-  await writeFile(fake, `#!/bin/sh
-echo "$$" > '${pid}'
-sleep 60
-`);
   const abort = new AbortController();
-  const running = encodeNativeAudio(fake, "unused", "audio/wav", cap, abort.signal);
-  const rejected = assert.rejects(running, { code: "aborted" });
-  let child;
-  for (let i = 0; i < 200 && !child; i++) {
-    child = Number(await readFile(pid, "utf8").catch(() => ""));
-    if (!child) await new Promise(resolve => setTimeout(resolve, 5));
-  }
+  const rejected = assert.rejects(encode("cancel.wav", abort.signal), { code: "aborted" });
+  await once(fixture.last.child.stdout, "data");
   abort.abort();
   await rejected;
-  assert.ok(child);
-  assert.throws(() => process.kill(child, 0), { code: "ESRCH" });
+  exited();
 });
 
 async function gateway(t) {

@@ -2,10 +2,11 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const childProcess = require("node:child_process");
 const { execFileSync } = childProcess;
-const { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } = require("node:fs/promises");
+const { mkdir, mkdtemp, readFile, readdir, rm, writeFile } = require("node:fs/promises");
 const { syncBuiltinESMExports } = require("node:module");
 const path = require("node:path");
 
+const substituteEncoder = require("./fixtures/encoder.cjs");
 const resources = path.resolve(__dirname, "../build/runtime");
 async function temp(t, prefix, close) {
   const scratch = path.resolve(__dirname, "../../.tmp");
@@ -21,20 +22,11 @@ async function temp(t, prefix, close) {
   return root;
 }
 
-async function setup(t, ffmpegScript) {
+async function setup(t) {
   let task;
   const root = await temp(t, "backend-exports-", () => task?.close());
   const { openTask } = await import("../build/runtime/session.mjs");
-  let runtime = resources;
-  if (ffmpegScript) {
-    runtime = path.join(root, "runtime");
-    await mkdir(path.join(runtime, "decoders"), { recursive: true });
-    for (const entry of await readdir(resources)) {
-      if (entry !== "decoders") await symlink(path.join(resources, entry), path.join(runtime, entry));
-    }
-    await writeFile(path.join(runtime, "decoders", "ffmpeg"), "#!/bin/sh\n" + ffmpegScript, { mode: 0o700 });
-  }
-  task = await openTask(root, runtime, process.execPath);
+  task = await openTask(root, resources, process.execPath);
   return { root, task };
 }
 async function content(root, result, name) {
@@ -126,37 +118,37 @@ test("portable MP3 uses the selected mix at 48 kHz stereo 320 kbps, then removes
   assert.deepEqual((await readdir(root)).filter(name => name.startsWith("Master Music")), [out.folder]);
 });
 
-test("MP3 separates missing encoder, unavailable binary, disk full, permissions and cancellation", {
-  skip: process.platform === "win32",
-}, async t => {
+test("MP3 separates missing encoder, unavailable binary, disk full, permissions and cancellation", async t => {
   const { root } = await setup(t);
   const { probeMp3Encoder, encodeExportMp3 } = require("../dist/native-audio.js");
   const helper = path.join(root, "ffmpeg-fixture");
   const signal = new AbortController().signal;
-  const mock = code => writeFile(helper, "#!/bin/sh\n" + code, { mode: 0o700 });
   await assert.rejects(probeMp3Encoder(path.join(root, "missing"), signal), { code: "export_ffmpeg_unavailable" });
-  await mock("echo ' A..... aac'");
+  let program = "console.log(' A..... aac')";
+  substituteEncoder(t, helper, () => program);
   await assert.rejects(probeMp3Encoder(helper, signal), { code: "export_libmp3lame_unavailable" });
   for (const [message, code] of [["No space left on device", "export_disk_full"], ["Permission denied", "export_permission_denied"]]) {
-    await mock("echo '" + message + "' >&2; exit 1");
+    program = "console.error(" + JSON.stringify(message) + "); process.exitCode = 1";
     await assert.rejects(encodeExportMp3(helper, "input.wav", "output.mp3", signal),
       error => error.code === code && !/WAV/.test(error.message));
   }
-  await mock("exec sleep 20");
+  program = "setTimeout(() => {}, 20000)";
   const abort = new AbortController();
   const cancelled = encodeExportMp3(helper, "input.wav", "output.mp3", abort.signal);
   abort.abort();
   await assert.rejects(cancelled, { code: "export_cancelled" });
 });
 
-test("MP3 removes the rendered WAV and a partial encode after a write failure", { skip: process.platform === "win32" }, async t => {
-  const { root, task } = await setup(t, `
-    for arg do
-      if [ "$arg" = "-encoders" ]; then echo ' A..... libmp3lame'; exit 0; fi
-    done
-    printf partial > "$arg"
-    echo 'No space left on device' >&2
-    exit 1
+test("MP3 removes the rendered WAV and a partial encode after a write failure", async t => {
+  const { root, task } = await setup(t);
+  const { nativeAudioFFmpeg } = require("../dist/native-audio.js");
+  substituteEncoder(t, nativeAudioFFmpeg(resources), () => `
+    if (process.argv.includes("-encoders")) console.log(" A..... libmp3lame");
+    else {
+      require("node:fs").writeFileSync(process.argv.at(-1), "partial");
+      console.error("No space left on device");
+      process.exitCode = 1;
+    }
   `);
   const { addedTrack: lead } = await task.add("Lead", "gm.piano");
   await assert.rejects(task.exportFiles("mp3", root, 0, 1, [lead]), { code: "export_disk_full" });

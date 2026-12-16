@@ -116,12 +116,24 @@ Lite 默认快照会保存完整工程。恢复快照会还原片段、音轨和
 - macOS 通过 `MUSIC_DECODER_DIR` 提供可随应用分发的 `ffmpeg`、`ffprobe` 和 `LICENSE.txt`，生成应用 ZIP。
 - Windows 可通过 `scripts/setup.ps1 -Package` 准备打包所需解码器和 Inno Setup 7，生成 `music_desktop/out/make/windows/<架构>/Master-Music-<版本>-win-<架构>-Setup.exe`。已有编译器时可通过 `MUSIC_INNO_ISCC` 指定 `ISCC.exe`。
 
-在 Windows 测试机上，可从仓库根目录生成并验收安装包。
+在无现有安装的独立 Windows x64 测试账户下，从仓库根目录执行 10A。需已备好工具链、Python、Inno Setup、依赖缓存、SF2 和解码器，并能创建符号链接。脚本离线打包并检查关键测试的名称和零跳过结果。
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts/setup.ps1 -Package
-powershell -ExecutionPolicy Bypass -File scripts/smoke-windows.ps1 -VerifyUninstall
+powershell -ExecutionPolicy Bypass -File scripts/test-windows.ps1
 ```
+
+10B 使用登录桌面。保留同一次成功 CI 的 `promote` 摘要，按 `windows_id` 下载归档，解压到 `C:\ci` 并保留同目录的 `windows-manifest.json`。将摘要中的 `windows_sha256` 和已核实的旧版安装包摘要分别赋给下列变量。用新证据目录执行，外部工程目录可另用 `-ProjectRoots` 指定。
+
+```powershell
+./scripts/smoke-windows.ps1 -InstallDirectory 'C:\测试\音乐 安装' -VerifyUninstall `
+  -PreviewSetupPath 'C:\ci\Master-Music-0.1.6-win-x64-Setup.exe' -PreviewSha256 $previewSha256 `
+  -SetupPath 'C:\ci\Master-Music-0.2.0-win-x64-Setup.exe' -ExpectedSha256 $windowsSha256 `
+  -EvidenceDirectory 'C:\ci\upgrade-evidence'
+```
+
+上例先用旧版创建工程，再升级并重开原工程。按提示完成资源管理器拖放、音源改名与重开、混音导出、听审和撤销重做。听审需另行授权。仅传本地包参数的冒烟不能替代跨版本验收。
+
+10B 通过并获得发布确认后，才能在同一提交的 `main` 上手动触发发布工作流。填写 CI 摘要的全部十项字段。若重跑 CI，须重跑全部作业并重新锁定、实测。工作流将在草稿回验和标签复核通过后自动公开预发行。
 
 安装向导默认使用 `%LOCALAPPDATA%\Programs\Master Music`，首次安装可换到其他目录。重装沿用原位置。需要换位置时，可先从 Windows「应用和功能」卸载应用，再运行安装包。工程和偏好设置保存在独立位置。还在使用早期 Squirrel 预览版时，可在运行新版安装包前卸载旧版。
 

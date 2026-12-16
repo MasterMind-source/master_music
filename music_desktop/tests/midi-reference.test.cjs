@@ -1,15 +1,12 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { existsSync } = require("node:fs");
 const { mkdtemp, readFile, readdir, rm } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const path = require("node:path");
 const { randomUUID } = require("node:crypto");
 
-const sample = "/home/master/data/downloads/unsorted/迟迟(1).mid";
-test("迟迟 MIDI reference reopens without staging, preserves all 146 bars in the turn and imports undoably", {
-  skip: !existsSync(sample) && "optional local MIDI unavailable",
-}, async t => {
+const sample = path.resolve(__dirname, "../../music_integration/tests/fixtures/节拍练习.mid");
+test("节拍练习 MIDI reference reopens without staging, preserves all 146 bars in the turn and imports undoably", async t => {
   const { openTask, createSkillStore } = await import("../build/runtime/session.mjs");
   const { parseSkill, createTurnSkills } = await import("../../music_agent_core/packages/pi-core/src/skills.ts");
   const { buildCacheStableContext } = await import("../../music_agent_core/packages/pi-core/src/context-optimizer.ts");

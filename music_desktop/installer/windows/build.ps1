@@ -33,5 +33,18 @@ if ($env:MUSIC_WINDOWS_PFX) {
 
 & $compiler @arguments (Join-Path $PSScriptRoot 'master-music.iss')
 if ($LASTEXITCODE -ne 0) { throw "Inno Setup exited with $LASTEXITCODE" }
-Get-Item -LiteralPath (Join-Path $OutputDirectory "Master-Music-$Version-win-$Architecture-Setup.exe") |
-    Select-Object -ExpandProperty FullName
+$setup = Get-Item -LiteralPath (Join-Path $OutputDirectory "Master-Music-$Version-win-$Architecture-Setup.exe")
+$spec = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'master-music.iss')
+if ($spec -notmatch '(?m)^#define AppId "([^"]+)"\r?$' -or $Matches[1] -cne 'MasterMusic.Desktop') {
+    throw 'Installer AppId changed.'
+}
+$runtime = Join-Path $PackageDirectory 'resources\runtime\runtime-manifest.json'
+[ordered]@{
+    version = $Version
+    architecture = $Architecture
+    appId = $Matches[1]
+    installer = $setup.Name
+    sha256 = (Get-FileHash -LiteralPath $setup.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    runtimeManifestSha256 = (Get-FileHash -LiteralPath $runtime -Algorithm SHA256).Hash.ToLowerInvariant()
+} | ConvertTo-Json | Set-Content -Encoding Ascii -LiteralPath (Join-Path $OutputDirectory 'windows-manifest.json')
+$setup.FullName

@@ -175,10 +175,23 @@ function Test-DecoderDirectory($Directory) {
 
 function Install-Decoders($Temp, $Directory) {
     $zip = Join-Path $Temp 'ffmpeg.zip'
-    try {
-        Get-Download 'https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip' $zip
-    } catch {
-        Get-Download 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' $zip
+    if ($env:GITHUB_ACTIONS -eq 'true') {
+        # Keep the CI payload tied to the sources disclosed in docs/PACKAGE_SOURCES.md.
+        $release = Invoke-RestMethod 'https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases/tags/autobuild-2026-12-10-15-30'
+        $assets = @($release.assets | Where-Object { $_.name -match '^ffmpeg-(N-129786-g3166f4523b.*|master-latest)-win64-gpl\.zip$' })
+        if ($assets.Count -ne 1 -or $assets[0].digest -notmatch '^sha256:[0-9a-f]{64}$') {
+            throw 'Expected one checksummed FFmpeg build matching PACKAGE_SOURCES.'
+        }
+        Get-Download ($assets[0].browser_download_url) $zip
+        if ("sha256:$((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash)" -ne $assets[0].digest) {
+            throw 'FFmpeg archive digest mismatch.'
+        }
+    } else {
+        try {
+            Get-Download 'https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip' $zip
+        } catch {
+            Get-Download 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' $zip
+        }
     }
     $expanded = Join-Path $Temp 'ffmpeg'
     Expand-Archive -LiteralPath $zip -DestinationPath $expanded

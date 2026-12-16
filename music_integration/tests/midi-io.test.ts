@@ -204,15 +204,8 @@ test('SMF keeps zero-length notes and a held key through the exact End of Track 
   assert.equal(midi.bars.length, 1);
 });
 
-test('SMF benchmark parses all 146 source bars of 迟迟(1).mid', async t => {
-  let file: Buffer;
-  try {
-    file = await readFile('/home/master/data/downloads/unsorted/迟迟(1).mid');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    t.skip('External 迟迟(1).mid fixture is absent');
-    return;
-  }
+test('SMF benchmark parses all 146 source bars of 节拍练习.mid', async () => {
+  const file = await readFile(new URL('./fixtures/节拍练习.mid', import.meta.url));
   const midi = parseMidiBuffer(file);
   assert.deepEqual([midi.format, midi.ticks_per_quarter, midi.physical_track_count, midi.tracks.length], [1, 960, 2, 1]);
   const [track] = midi.tracks;

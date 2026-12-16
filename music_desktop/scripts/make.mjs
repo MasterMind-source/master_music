@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import path from "node:path";
 const forge = path.resolve(
@@ -10,8 +10,15 @@ const windows = process.platform === "win32";
 execFileSync(process.execPath, [forge, rpm || windows ? "package" : "make"], {
   stdio: "inherit",
 });
+const { version, productName } = JSON.parse(await readFile("package.json", "utf8"));
+if (process.platform === "darwin") {
+  const output = path.resolve("out/make/zip/darwin", process.arch);
+  await rename(
+    path.join(output, `${productName}-darwin-${process.arch}-${version}.zip`),
+    path.join(output, `Master-Music-${version}-macos-${process.arch}.zip`),
+  );
+}
 if (windows) {
-  const { version, productName } = JSON.parse(await readFile("package.json", "utf8"));
   const architecture = process.arch;
   execFileSync("powershell.exe", [
     "-NoProfile",
@@ -30,7 +37,6 @@ if (rpm) {
     dest = path.resolve("out/make/rpm");
   await mkdir(root, { recursive: true });
   await mkdir(dest, { recursive: true });
-  const { version } = JSON.parse(await readFile("package.json", "utf8"));
   const spec = `Name: master-music-desktop
 Version: ${version}
 Release: 1%{?dist}

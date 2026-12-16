@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { existsSync, promises as fs } from 'node:fs';
+import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { MusicService, V2_TOOL_NAMES } from '../packages/mcp-server/tools.js';
@@ -9,7 +9,7 @@ import { calibrateSmf, encodeMidiBuffer, parseMidiBuffer } from '../packages/cor
 import { extractMidiReference, midiSkillDraft, validateMidiReference } from '../packages/core/midi-reference.js';
 import { gmSoundfont } from './fixtures/gm-soundfont.js';
 
-const sample = '/home/master/data/downloads/unsorted/迟迟(1).mid';
+const sample = path.resolve(import.meta.dirname, 'fixtures/节拍练习.mid');
 const binary = process.env.HME_BINARY ?? path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine');
 
 test('calibration preserves original PPQ, ties, channel separation, overrides and inherited controllers', () => {
@@ -34,9 +34,7 @@ test('calibration preserves original PPQ, ties, channel separation, overrides an
   assert.throws(() => midiSkillDraft(bundle), /size_limit/);
 });
 
-test('迟迟 MIDI-only staged learning, calibration, 146 bars, selective GM merge, undo and receipt', {
-  skip: !existsSync(sample) && 'local MIDI not installed',
-}, async t => {
+test('节拍练习 MIDI-only staged learning, calibration, 146 bars, selective GM merge, undo and receipt', async t => {
   const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'midi-ref-')));
   const service = new MusicService({ workspace: root, engineKind: 'lite', binary, backend: 'dummy' });
   t.after(async () => { await service.close(); await fs.rm(root, { recursive: true, force: true }); });
@@ -51,7 +49,7 @@ test('迟迟 MIDI-only staged learning, calibration, 146 bars, selective GM merg
   await assert.rejects(learn({ ...source, staged_ref: sample }), /invalid_tool_arguments/);
   await assert.rejects(learn({ ...source, source_sha256: '0'.repeat(64) }), /sha256_mismatch/);
   const start = performance.now();
-  const first = await learn({ ...source, name: '迟迟' });
+  const first = await learn({ ...source, name: '节拍练习' });
   t.diagnostic('MIDI analysis ms ' + Math.round(performance.now() - start));
   await service.sandbox.midiStaging().discard(source);
   assert.equal(audio.mock.callCount(), 0);
@@ -85,7 +83,7 @@ test('迟迟 MIDI-only staged learning, calibration, 146 bars, selective GM merg
   assert.equal(draft.body.match(/^\d+\|[a-f0-9]{24}\|/gm).length, 146);
   assert.match(draft.body, /^146\|/m);
   assert.equal(draft.body.match(/^## /gm).length, 10);
-  const { session_id } = await service.invoke('music_project', { action: 'create', name: '迟迟' });
+  const { session_id } = await service.invoke('music_project', { action: 'create', name: '节拍练习' });
   await service.invoke('music_sound', { action: 'register', sound_id: 'sf2.test_gm', name: 'FluidR3', format: 'sf2', path: gmSoundfont() });
   const args = { bundle_id, operation_id: randomUUID(), expected_revision: service.adapter.getRevision(),
     reference_import: { import_id: randomUUID(), track_indexes: [0], apply_tempo_map: true } };

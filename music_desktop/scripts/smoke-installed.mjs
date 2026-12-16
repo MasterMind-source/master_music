@@ -4,7 +4,7 @@ import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { createReadStream } from "node:fs";
-import { mkdtemp, readFile, readdir, rm, mkdir, stat } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, mkdir, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -12,7 +12,13 @@ import { verifiedSkills } from "./skill-resources.mjs";
 import { promisify } from "node:util";
 const exe = process.argv[2] || process.env.DESKTOP_EXECUTABLE;
 if (!exe) throw Error("Pass the installed application executable");
-const profile = await mkdtemp(
+const [mode, receipt] = process.argv.slice(3);
+const seed = mode === "--seed-preview";
+const upgrade = mode === "--reopen-upgrade";
+if (mode && (!(seed || upgrade) || !receipt || !process.env.MUSIC_SMOKE_FIXTURE_PARENT))
+  throw Error("Upgrade smoke requires an isolated profile and receipt");
+const previous = upgrade ? JSON.parse(await readFile(receipt, "utf8")) : undefined;
+const profile = upgrade ? previous.profile : await mkdtemp(
   path.join(
     process.env.MUSIC_SMOKE_FIXTURE_PARENT || tmpdir(),
     "Master Music 安装测试 ",
@@ -33,7 +39,7 @@ const env = Object.fromEntries(
   ].flatMap((k) => (process.env[k] ? [[k, process.env[k]]] : [])),
 );
 const home = path.join(profile, "home");
-await mkdir(home);
+if (!upgrade) await mkdir(home);
 Object.assign(env, {
   HOME: home,
   USERPROFILE: home,
@@ -61,7 +67,7 @@ async function verifyRuntime() {
     required.add("decoders/ffprobe" + suffix);
     required.add("decoders/LICENSE.txt");
   }
-  const skills = await verifiedSkills(path.join(runtime, "skills"));
+  const skills = seed ? new Map() : await verifiedSkills(path.join(runtime, "skills"));
   for (const id of skills.keys()) required.add(`skills/${id}/SKILL.md`);
   for (const entry of manifest.assets) {
     if (entry.name.startsWith("skills/")) assert.ok(required.has(entry.name), entry.name);
@@ -87,7 +93,7 @@ async function verifyRuntime() {
   const exec = promisify(execFile);
   const ffmpeg = path.join(runtime, "decoders", "ffmpeg" + suffix);
   const ffprobe = path.join(runtime, "decoders", "ffprobe" + suffix);
-  const sample = path.join(profile, "decoder.mp3");
+  const sample = path.join(profile, upgrade ? "decoder-upgrade.mp3" : "decoder.mp3");
   const opts = { env, windowsHide: true, timeout: 20000 };
   await exec(ffmpeg, ["-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.25",
     "-c:a", "libmp3lame", sample], opts);
@@ -210,7 +216,7 @@ async function run(expression) {
 try {
   await verifyRuntime();
   const id = "a0fe71b9-1e5d-49ed-823b-cb9a3020509b";
-  const written =
+  const written = upgrade ? previous.written :
     await run(`(async()=>{const d=window.desktop,id='${id}';const a=await d.add(id,'钢琴','gm.piano');
     const t=a.tracks[0].track_id;const b=await d.note(id,t,60,0,1,72,a.revision);const c=await d.note(id,t,67,12,4,96,b.revision);
     const edit=await d.edit(id,t,'apply',[{op:'clip_create',start:32,length:16}],c.revision);
@@ -241,6 +247,7 @@ try {
     Math.abs(rendered[3] - 8) <= 0.001,
     `expected decoded duration near 8s, got ${rendered[3]}`,
   );
+  if (seed) await writeFile(receipt, JSON.stringify({ profile, written }), { flag: "wx" });
   console.log(
     "PASS: installed renderer → shared session → V2 MCP → Lite; project reopened; stereo playback source decodes to eight seconds with nonzero samples.",
   );

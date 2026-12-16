@@ -104,6 +104,7 @@ test("concurrent provider updates, active selection, origin-bound keys and delet
   const file = path.join(root, "model-providers.json");
   if (process.platform !== "win32")
     assert.equal((await fs.stat(file)).mode & 0o777, 0o600);
+  else require("./fixtures/private-acl.cjs")(file);
   const state = await load().listState();
   assert.equal(state.activeProviderId, "first");
   assert.equal(state.providers.length, 2);

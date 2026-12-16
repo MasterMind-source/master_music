@@ -65,6 +65,10 @@ test("Desktop stages private MIDI, fences previews and replays only a lost respo
   if (process.platform !== "win32") {
     assert.equal((await stat(staging)).mode & 0o777, 0o700);
     assert.equal((await stat(path.join(staging, ref + ".mid"))).mode & 0o777, 0o600);
+  } else {
+    const assertPrivateAcl = require("./fixtures/private-acl.cjs");
+    assertPrivateAcl(staging);
+    assertPrivateAcl(path.join(staging, ref + ".mid"));
   }
   assert.equal(preview.logical_tracks[0].instrument.preset_id, "sf2.b0.p0");
   assert.equal(preview.logical_tracks[0].instrument.label, "Yamaha Grand Piano");

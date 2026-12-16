@@ -1,44 +1,105 @@
-name: Publish Release Assets
+name: Verify draft and publish v0.2.0-beta
 
 on:
   workflow_dispatch:
     inputs:
       run_id:
-        description: "CI run ID containing desktop artifacts"
+        description: "Trusted main CI run ID"
         required: true
         type: string
-      tag:
-        description: "Existing GitHub Release tag to attach assets to"
+      attempt:
+        description: "Exact successful attempt"
         required: true
         type: string
-
+      windows_id:
+        description: "Windows Setup artifact ID"
+        required: true
+        type: string
+      windows_sha256:
+        description: "Windows Setup file SHA-256"
+        required: true
+        type: string
+      macos_id:
+        description: "macOS ZIP artifact ID"
+        required: true
+        type: string
+      macos_sha256:
+        description: "macOS ZIP file SHA-256"
+        required: true
+        type: string
+      debian_id:
+        description: "Debian DEB artifact ID"
+        required: true
+        type: string
+      debian_sha256:
+        description: "Debian DEB file SHA-256"
+        required: true
+        type: string
+      fedora_id:
+        description: "Fedora RPM artifact ID"
+        required: true
+        type: string
+      fedora_sha256:
+        description: "Fedora RPM file SHA-256"
+        required: true
+        type: string
 permissions:
-  contents: write
+  contents: read
   actions: read
 
+concurrency:
+  group: master-music-v0.2.0-beta
+  cancel-in-progress: false
+
+env:
+  LOCK_JSON: ${{ toJSON(inputs) }}
+
 jobs:
-  upload:
-    runs-on: ubuntu-latest
+  windows-payload:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-2025
     steps:
-      - name: Download CI artifacts and upload to GitHub Release
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify run, attempt, dereferenced tag and download the locked Setup by ID
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RUN_ID: ${{ inputs.run_id }}
-          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/release_assets.py windows
+      - name: Install and check registry AppId, installed version, PE machine and runtime
+        shell: pwsh
         run: |
-          set -euo pipefail
-          mkdir -p artifacts upload
-          gh run download "$RUN_ID" --repo "${{ github.repository }}" --dir artifacts \
-            --name linux-desktop-deb \
-            --name native-desktop-macos-15 \
-            --name native-desktop-windows-2025
-          deb=$(find artifacts/linux-desktop-deb -type f -name '*.deb' -print -quit)
-          mac=$(find artifacts/native-desktop-macos-15 -type f -name '*.zip' -print -quit)
-          win=$(find artifacts/native-desktop-windows-2025 -type f -name '*Setup.exe' -print -quit)
-          ver="${TAG#v}"
-          ver="${ver%%-*}"
-          cp "$deb" "upload/$(basename "$deb")"
-          cp "$mac" "upload/Master-Music-${ver}-macos-arm64.zip"
-          cp "$win" "upload/$(basename "$win")"
-          ls -lh upload/
-          gh release upload "$TAG" --repo "${{ github.repository }}" --clobber upload/*
+          . ./scripts/windows-package.ps1
+          $lock = $env:LOCK_JSON | ConvertFrom-Json
+          $package = Get-MasterMusicWindowsPackage $PWD.Path 'upload/Master-Music-0.2.0-win-x64-Setup.exe' 'upload/windows-manifest.json' $lock.windows_sha256
+          Install-MasterMusicWindowsPackage $package "$env:RUNNER_TEMP\Master Music"
+
+  publish:
+    needs: windows-payload
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: sudo apt-get update && sudo apt-get install -y rpm
+      - name: Verify all four IDs, package SHA-256, internal versions and architectures
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/release_assets.py prepare
+          (cd upload && sha256sum --check --strict SHA256SUMS.txt)
+      - name: Create draft prerelease, download and verify every asset, recheck the tag and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release_assets.py publish

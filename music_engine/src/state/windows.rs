@@ -345,9 +345,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn chinese_path_writer_lock_excludes_and_releases() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("中文 工程");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("音轨.lock");
+        let writer = lock(&path, true).unwrap();
+        assert_eq!(lock(&path, false).unwrap_err(), "ENGINE_BUSY");
+        drop(writer);
+        drop(lock(&path, false).unwrap());
+    }
+
+    #[test]
     fn atomic_publish_preserves_open_readers() {
         let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("registry.json");
+        let path = temp.path().join("音色 库.json");
         fs::write(&path, b"old").unwrap();
         let mut reader = regular_file(&path).unwrap();
 

@@ -79,11 +79,13 @@ test('audio snapshots bind authorization, symlink and hardlink checks to opened 
   const old = process.env.HME_ALLOWED_AUDIO_DIRS;
   process.env.HME_ALLOWED_AUDIO_DIRS = roots;
   t.after(() => { if (old === undefined) delete process.env.HME_ALLOWED_AUDIO_DIRS; else process.env.HME_ALLOWED_AUDIO_DIRS = old; });
-  const sandbox = new Sandbox(workspace);
+  // Absolute audio references use slash separators on every platform.
+  const ref = (file: string) => file.split(path.sep).join('/');
+  const sandbox = new Sandbox(workspace, process.env.HME_BINARY);
   const authorized = await sandbox.readAuthorizedAudioSnapshot({ kind: 'reference', referencePath: 'ref://audio_0/sound.wav' });
   await link(path.join(roots, 'sound.wav'), path.join(roots, 'hard.wav'));
   await symlink(path.join(roots, 'sound.wav'), path.join(roots, 'sym.wav'));
-  await symlink(outside, path.join(roots, 'dir-link'));
+  await symlink(outside, path.join(roots, 'dir-link'), 'dir');
   await writeFile(path.join(outside, 'escape.wav'), wavBytes);
   await mkdir(path.join(workspace, 'references'));
   await writeFile(path.join(workspace, 'references', 'reference.wav'), wavBytes);
@@ -94,38 +96,38 @@ test('audio snapshots bind authorization, symlink and hardlink checks to opened 
   await assert.rejects(sandbox.readAuthorizedAudioSnapshot({ kind: 'reference', referencePath: 'ref://audio_0/sym.wav' }), (error) => getError(error, 'audio_read_source_unsafe'));
   await assert.rejects(sandbox.readAuthorizedAudioSnapshot({ kind: 'reference', referencePath: 'ref://audio_0/dir-link/escape.wav' }), (error) => getError(error, 'audio_read_source_unsafe'));
   await assert.rejects(sandbox.readAuthorizedAudioSnapshot({ kind: 'reference', referencePath: 'ref://audio_0/hard.wav' }), (error) => getError(error, 'audio_read_source_unsafe'));
-  await assert.rejects(sandbox.readAuthorizedAudioSnapshot({ kind: 'reference', referencePath: path.join(outside, 'escape.wav') }), (error) => getError(error, 'audio_read_source_unauthorized'));
+  await assert.rejects(sandbox.readAuthorizedAudioSnapshot({ kind: 'reference', referencePath: ref(path.join(outside, 'escape.wav')) }), (error) => getError(error, 'audio_read_source_unauthorized'));
   await assert.rejects(sandbox.readAuthorizedAudioSnapshot({ kind: 'reference', referencePath: 'ref://audio_0/../outside.wav' }), (error) => getError(error, 'audio_read_source_unsafe'));
   await assert.rejects(sandbox.readAuthorizedAudioSnapshot({ kind: 'reference', referencePath: 'ref://workspace_refs/reference.wav' }, 12), (error) => getError(error, 'audio_read_size_limit_exceeded'));
   const clean = path.join(roots, 'absolute.wav');
   await writeFile(clean, wavBytes);
-  assert.equal((await sandbox.readAuthorizedAudioSnapshot({ kind: 'reference', referencePath: clean })).sha256, authorized.sha256);
+  assert.equal((await sandbox.readAuthorizedAudioSnapshot({ kind: 'reference', referencePath: ref(clean) })).sha256, authorized.sha256);
   await truncate(clean, 100 * 1024 * 1024 + 1);
-  await assert.rejects(sandbox.readAuthorizedAudioSnapshot({ kind: 'reference', referencePath: clean }),
+  await assert.rejects(sandbox.readAuthorizedAudioSnapshot({ kind: 'reference', referencePath: ref(clean) }),
     (error) => getError(error, 'audio_read_size_limit_exceeded'));
   const project = path.join(workspace, 'projects', 'active');
   const other = path.join(workspace, 'projects', 'other');
   await mkdir(project, { recursive: true });
   await mkdir(other);
   await writeFile(path.join(other, 'other.wav'), wavBytes);
-  await symlink(other, path.join(project, 'linked'));
+  await symlink(other, path.join(project, 'linked'), 'dir');
   sandbox.register('active', project);
   for (const artifact of ['../other/other.wav', 'linked/other.wav', path.join(other, 'other.wav')]) {
     await assert.rejects(sandbox.readAuthorizedAudioSnapshot({ kind: 'artifact', sessionId: 'active', artifact }),
       (error) => getError(error, 'audio_read_source_unsafe'));
   }
   process.env.HME_ALLOWED_AUDIO_DIRS = [workspace, other, base, roots, roots].join(path.delimiter);
-  const restrictive = new Sandbox(workspace);
+  const restrictive = new Sandbox(workspace, process.env.HME_BINARY);
   assert.deepEqual(restrictive.allowedAudioRoots().map(({ alias }) => alias), ['workspace_refs', 'audio_0']);
-  await assert.rejects(restrictive.readAuthorizedAudioSnapshot({ kind: 'reference', referencePath: path.join(other, 'other.wav') }),
+  await assert.rejects(restrictive.readAuthorizedAudioSnapshot({ kind: 'reference', referencePath: ref(path.join(other, 'other.wav')) }),
     (error) => getError(error, 'audio_read_source_unauthorized'));
-  const longerPath = path.join(roots, 'x'.repeat(85) + '\u001b.wav');
+  const longerPath = path.join(roots, 'x'.repeat(85) + (process.platform === 'win32' ? '\u200b.wav' : '\u001b.wav'));
   await writeFile(longerPath, wavBytes);
-  const display = await sandbox.readAuthorizedAudioSnapshot({ kind: 'reference', referencePath: longerPath });
+  const display = await sandbox.readAuthorizedAudioSnapshot({ kind: 'reference', referencePath: ref(longerPath) });
   assert.equal(display.source_ref.length, 80);
   assert.equal(display.extension, '.wav');
   assert.ok(!JSON.stringify(display).includes(base));
-  assert.ok(!display.source_ref.includes('\u001b'));
+  assert.doesNotMatch(display.source_ref, /[\p{Cc}\p{Cf}]/u);
 });
 
 test('strict WAV parser rejects unsupported formats, non-finite samples and truncation', async () => {

@@ -1,0 +1,167 @@
+"""Offline regression checks for the GitHub workflows and release trust boundaries."""
+import json
+import os
+from pathlib import Path
+import plistlib
+import struct
+import tempfile
+import unittest
+from unittest.mock import patch
+from zipfile import ZipFile
+
+import yaml
+
+import release_assets as release
+
+
+class ReleaseTests(unittest.TestCase):
+    def setUp(self):
+        self.lock = dict(run_id="10", attempt="2")
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.folder = Path(self.temp.name)
+        self.payload = {}
+        for i, (platform, name) in enumerate(release.FILES.items(), 1):
+            self.lock[platform + "_id"] = str(i)
+            file = self.folder / name
+            file.write_bytes(platform.encode())
+            self.lock[platform + "_sha256"] = release.sha(file)
+            self.payload[name] = file.read_bytes()
+        sums = "".join(f"{self.lock[key + '_sha256']}  {name}\n" for key, name in release.FILES.items())
+        (self.folder / release.SUMS).write_text(sums, "ascii")
+        self.payload[release.SUMS] = sums.encode()
+        env = patch.dict(os.environ, GITHUB_SHA="a" * 40, GITHUB_REPOSITORY="test/music")
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_workflow_dependencies_and_lock(self):
+        workflows = Path(__file__).resolve().parents[1] / ".github/workflows"
+        ci, publish = [yaml.load((workflows / name).read_text(), Loader=yaml.BaseLoader)
+                       for name in ("ci.yml", "publish-release.yml")]
+        promotion = ci["jobs"]["promote"]
+        self.assertEqual(set(promotion["needs"]), set(ci["jobs"]) - {"promote"})
+        self.assertNotIn("if", promotion)
+        for job in ci["jobs"].values():
+            for step in job["steps"]:
+                self.assertNotIn("continue-on-error", step)
+                if step.get("with", {}).get("name", "").startswith("release-"):
+                    self.assertIs(job, promotion)
+        uploads = [s for s in promotion["steps"] if s.get("uses", "").startswith("actions/upload-artifact")]
+        self.assertEqual([s["id"] for s in uploads], list(release.FILES))
+        for step in uploads:
+            self.assertEqual(step["with"]["name"], "release-${{ github.run_attempt }}-" + step["id"])
+            self.assertEqual(step["with"]["if-no-files-found"], "error")
+        inputs = publish["on"]["workflow_dispatch"]["inputs"]
+        self.assertEqual(set(inputs), set(self.lock))
+        self.assertTrue(all(v["required"] == "true" and v["type"] == "string" for v in inputs.values()))
+        self.assertEqual(publish["permissions"]["contents"], "read")
+        self.assertEqual(publish["jobs"]["publish"]["needs"], "windows-payload")
+        self.assertEqual(publish["jobs"]["publish"]["steps"][-1]["run"], "python3 scripts/release_assets.py publish")
+
+    def test_lock_and_dereferenced_tag(self):
+        commit = os.environ["GITHUB_SHA"]
+        run = dict(id=10, run_attempt=2, status="completed", conclusion="success", head_sha=commit,
+                   head_repository={"full_name": "test/music"}, event="push", head_branch="main",
+                   path=".github/workflows/ci.yml")
+        tag = {"object": dict(type="tag", sha="b" * 40)}
+        with patch.object(release, "output", return_value=commit) as git, patch.object(release, "api") as api:
+            api.side_effect = [run, tag, {"object": dict(type="commit", sha=commit)}]
+            release.verify_source(self.lock)
+            self.assertEqual(git.call_args.args[-1], "refs/tags/v0.2.0-beta^{commit}")
+            for change in [dict(run_attempt=1), dict(conclusion="failure"), dict(head_sha="c" * 40),
+                           dict(event="pull_request"), dict(path=".github/workflows/other.yml")]:
+                api.side_effect = [run | change]
+                with self.assertRaises(ValueError):
+                    release.verify_source(self.lock)
+            api.side_effect = [run, tag, {"object": dict(type="commit", sha="c" * 40)}]
+            with self.assertRaises(ValueError):
+                release.verify_source(self.lock)
+        for change in [dict(macos_id="1"), dict(attempt="02"), dict(debian_sha256=""), dict(run_id="../10")]:
+            with self.assertRaises(ValueError):
+                release.validate_lock(self.lock | change)
+
+    def test_windows_archive_bound_to_attempt_and_manifest(self):
+        meta = dict(id=1, expired=False, name="release-2-windows",
+                    workflow_run=dict(id=10, head_sha=os.environ["GITHUB_SHA"]))
+        name = release.FILES["windows"]
+        manifest = dict(version="0.2.0", appId="MasterMusic.Desktop", architecture="x64",
+                        sha256=self.lock["windows_sha256"], installer=name, runtimeManifestSha256="c" * 64)
+
+        def api(resource, destination=None):
+            if destination is None:
+                self.assertEqual(resource, "actions/artifacts/1")
+                return meta
+            with ZipFile(destination, "w") as archive:
+                archive.writestr(name, b"windows")
+                archive.writestr(release.MANIFEST, json.dumps(manifest))
+
+        with patch.object(release, "api", api):
+            dest = self.folder / "download"
+            dest.mkdir()
+            release.download(self.lock, "windows", dest)
+            for key in manifest:
+                (dest / release.MANIFEST).write_text(json.dumps(manifest | {key: "invalid"}))
+                with self.assertRaises(ValueError):
+                    release.check_package("windows", dest)
+            meta["name"] = "release-1-windows"
+            with self.assertRaises(ValueError):
+                release.download(self.lock, "windows", dest)
+
+    def test_internal_package_metadata(self):
+        for version, arch in [("0.2.0", 0x0100000c), ("0.1.6", 0x0100000c), ("0.2.0", 0x01000007)]:
+            with ZipFile(self.folder / release.FILES["macos"], "w") as archive:
+                info = dict(CFBundleVersion=version, CFBundleShortVersionString=version,
+                            CFBundleExecutable="master-music-desktop")
+                archive.writestr("Master Music.app/Contents/Info.plist", plistlib.dumps(info))
+                archive.writestr("Master Music.app/Contents/MacOS/master-music-desktop",
+                                 struct.pack("<II", 0xfeedfacf, arch))
+            if version == "0.2.0" and arch == 0x0100000c:
+                release.check_package("macos", self.folder)
+            else:
+                with self.assertRaises(ValueError):
+                    release.check_package("macos", self.folder)
+        with patch.object(release, "output", side_effect=["master-music-desktop", "0.2.0", "arm64",
+                                                         "master-music-desktop 0.1.6 1.fc43 x86_64"]):
+            for key in ["debian", "fedora"]:
+                with self.assertRaises(ValueError):
+                    release.check_package(key, self.folder)
+
+    def test_draft_verification_precedes_publication(self):
+        for failure in [None, "asset", "sums", "tag"]:
+            published, downloaded = [], []
+            draft = dict(draft=True, prerelease=True, tag_name=release.TAG, id=123, body=release.NOTES,
+                         assets=[dict(name=name, id=i) for i, name in enumerate(self.payload)])
+
+            def api(resource, method="GET", data=None, destination=None):
+                if destination:
+                    value = self.payload[destination.name]
+                    if failure == ("sums" if destination.name == release.SUMS else "asset"):
+                        value += b"changed"
+                    destination.write_bytes(value)
+                    downloaded.append(destination.name)
+                elif method == "PATCH":
+                    self.assertCountEqual(downloaded, self.payload)
+                    self.assertEqual(source.call_count, 2)
+                    published.append(resource)
+                    return data
+                else:
+                    if method == "POST":
+                        self.assertTrue(data["draft"] and data["prerelease"])
+                    return draft
+
+            with patch.object(release, "UPLOAD", self.folder), patch.object(release, "api", api), \
+                 patch.object(release, "upload", lambda rid, f: list(self.payload).index(f.name)), \
+                 patch.object(release, "verify_source") as source:
+                if failure == "tag":
+                    source.side_effect = [None, ValueError("tag moved")]
+                if failure:
+                    with self.assertRaises(ValueError):
+                        release.publish(self.lock)
+                    self.assertFalse(published)
+                else:
+                    release.publish(self.lock)
+                    self.assertEqual(published, ["releases/123"])
+
+
+if __name__ == "__main__":
+    unittest.main()

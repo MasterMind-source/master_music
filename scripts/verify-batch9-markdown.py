@@ -11,6 +11,8 @@ from urllib.parse import unquote, urlsplit
 
 from markdown_it import MarkdownIt
 
+from release_assets import FILES, VERSION, TAG
+
 
 ROOT = Path(__file__).resolve().parents[1]
 DOCUMENTS = [
@@ -110,14 +112,18 @@ def verify_filenames():
     package = json.loads((desktop / "package.json").read_text())
     ci = (ROOT / ".github/workflows/ci.yml").read_text()
     forge = (desktop / "forge.config.js").read_text()
-    if not all(label in ci for label in ("windows-2025", "macos-15", "linux-desktop-deb")):
+    if not all(label in ci for label in ("windows-2025", "macos-15", "fedora:43", "release-${{ github.run_attempt }}-debian")):
         raise ValueError("missing CI platform or uploader")
     if '@electron-forge/maker-deb' not in forge or '@electron-forge/maker-zip' not in forge:
         raise ValueError("missing desktop packaging target")
     win_template = capture(r"^OutputBaseFilename=(.+)$", "music_desktop/installer/windows/master-music.iss")
     win = win_template.replace("{#AppVersion}", PACKAGE_VERSION).replace("{#AppArchitecture}", "x64") + ".exe"
-    mac_template = capture(r'"upload/([^"]+\.zip)"', ".github/workflows/publish-release.yml")
-    mac = mac_template.replace("${ver}", PACKAGE_VERSION)
+    mac_template = capture(r"path\.join\(output, `(Master-Music-[^`]+\.zip)`", "music_desktop/scripts/make.mjs")
+    mac = mac_template.replace("${version}", PACKAGE_VERSION).replace("${process.arch}", "arm64")
+    lock = json.loads((desktop / "package-lock.json").read_text())
+    if not (package["version"] == lock["version"] == lock["packages"][""]["version"] == VERSION == PACKAGE_VERSION
+            and TAG == f"v{VERSION}-beta" and RELEASE_BASE.endswith(f"/{TAG}/")):
+        raise ValueError("release and desktop versions disagree")
 
     # Forge MakerDeb maps x64 to amd64; its default Debian revision is empty.
     deb = f"{package['name']}_{PACKAGE_VERSION}_amd64.deb"
@@ -125,6 +131,8 @@ def verify_filenames():
     rpm_release = capture(r"^Release: (\d+)%\{\?dist\}$", "music_desktop/scripts/make.mjs")
     rpm = f"{rpm_name}-{PACKAGE_VERSION}-{rpm_release}.fc43.x86_64.rpm"
     expected = {win, mac, deb, rpm}
+    if FILES != dict(windows=win, macos=mac, debian=deb, fedora=rpm) or not all(name in ci for name in expected):
+        raise ValueError("CI/release workflow filenames differ from installer outputs")
 
     assets = [target for kind, target in inspect_markdown(ROOT / "README.md")[0]
               if kind == "link" and target.startswith(RELEASE_BASE)]

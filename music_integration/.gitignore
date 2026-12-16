@@ -3,6 +3,7 @@ build/
 dist/
 *.wav
 *.mid
+!/tests/fixtures/节拍练习.mid
 *.lock
 *.tmp
 *.log
