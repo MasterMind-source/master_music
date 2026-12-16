@@ -2,6 +2,7 @@ import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import path from "node:path";
+import windowsPowerShellEnv from "./windows-powershell-env.cjs";
 const forge = path.resolve(
   "node_modules/@electron-forge/cli/dist/electron-forge.js",
 );
@@ -29,7 +30,7 @@ if (windows) {
     "-Architecture", architecture,
     "-Version", version,
     "-OutputDirectory", path.resolve("out/make/windows", architecture),
-  ], { stdio: "inherit" });
+  ], { stdio: "inherit", env: windowsPowerShellEnv() });
 }
 if (rpm) {
   const source = path.resolve("out", `Master Music-linux-${process.arch}`);
