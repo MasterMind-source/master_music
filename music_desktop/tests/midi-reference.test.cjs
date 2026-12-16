@@ -1,0 +1,80 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const { existsSync } = require("node:fs");
+const { mkdtemp, readFile, readdir, rm } = require("node:fs/promises");
+const { tmpdir } = require("node:os");
+const path = require("node:path");
+const { randomUUID } = require("node:crypto");
+
+const sample = "/home/master/data/downloads/unsorted/迟迟(1).mid";
+test("迟迟 MIDI reference reopens without staging, preserves all 146 bars in the turn and imports undoably", {
+  skip: !existsSync(sample) && "optional local MIDI unavailable",
+}, async t => {
+  const { openTask, createSkillStore } = await import("../build/runtime/session.mjs");
+  const { parseSkill, createTurnSkills } = await import("../../music_agent_core/packages/pi-core/src/skills.ts");
+  const { buildCacheStableContext } = await import("../../music_agent_core/packages/pi-core/src/context-optimizer.ts");
+  const root = await mkdtemp(path.join(tmpdir(), "midi-reference-"));
+  const runtime = path.resolve(__dirname, "../build/runtime");
+  const open = () => openTask(root, runtime, process.execPath);
+  let task;
+  t.after(async () => {
+    try { await task?.close(); } finally { await rm(root, { recursive: true, force: true }); }
+  });
+  task = await open();
+  const reading = await task.readReference(sample);
+  assert.equal(reading.source_type, "midi");
+  assert.equal(reading.preview.bars, 146);
+  assert.equal(reading.preview.midi.leading_beats, 7931 / 960);
+  assert.equal(reading.preview.midi.alignment, 88 / 1086);
+  assert.deepEqual(await readdir(path.join(root, ".midi-staging")), []);
+  const preview = await task.extractReference(reading.reading_key, { bpm: 110, meter: "4/4", chords: { 3: "Db" } });
+  assert.equal(preview.calibration_revision, 1);
+  const bundleId = await task.saveReference(preview.preview_id, false);
+  assert.equal(JSON.parse(await readFile(path.join(root, "workbench_state.json"))).reference_bundle_id, bundleId);
+  await task.close();
+  task = await open();
+  const restored = await task.currentReference();
+  assert.equal(restored.saved, true);
+  assert.equal(restored.bundle.bundle_id, bundleId);
+  assert.equal(restored.bundle.fact_profile.event_source, "midi");
+  assert.equal(restored.bundle.fact_profile.harmony.at(-1).pitch_class_beats.length, 12);
+  assert.equal(restored.bundle.fact_profile.harmony.length, 146);
+  assert.equal(restored.bundle.fact_profile.harmony[2].override, "Db");
+  assert.deepEqual(await task.getReferenceStems({ bundleId }), []);
+  const draft = await task.generateReferenceSkillDraft({ bundleId });
+  const store = createSkillStore(path.join(root, "builtin"), root, path.join(root, "user"));
+  const saved = store.saveProject(draft);
+  assert.equal(saved.mode, "off");
+  const file = path.join(root, "skills", draft.id, "SKILL.md");
+  const markdown = await readFile(file, "utf8");
+  t.diagnostic("SKILL.md UTF-8 bytes " + Buffer.byteLength(markdown));
+  assert.ok(Buffer.byteLength(markdown) <= 8192);
+  assert.equal(markdown, draft.markdown);
+  const parsed = parseSkill(markdown, draft.id);
+  assert.equal(parsed.body, draft.body);
+  assert.doesNotMatch(markdown, /pop_ballad|glue_inferred_default|drum_pattern/);
+  assert.equal(createTurnSkills(store.details(), "$" + draft.id).context, "");
+  const other = store.saveUser({ id: "early", name: "early", description: "test", body: "x".repeat(12000) });
+  store.setMode(other.id, "pinned");
+  store.setMode(saved.id, "pinned", saved);
+  store.setProjectPinned(saved.id, true, saved);
+  const turn = createTurnSkills(store.details(), "使用参考曲");
+  const context = buildCacheStableContext([{ role: "user", content: "使用参考曲" }], "system", "", { skillContext: turn.context });
+  const prompt = context.messages.find(m => m.customType === "music-working-memory").content[0].text;
+  const rows = prompt.split("\n").filter(line => /^\d+\|[0-9a-f]{24}\|/.test(line));
+  assert.deepEqual(rows.map(r => Number(r.split("|")[0])), Array.from({length: 146}, (_, i) => i + 1));
+  assert.match(rows.at(-1), /^146\|[a-f0-9]{24}\|26\|D\|86$/);
+  assert.ok(prompt.includes(parsed.body));
+  assert.equal(store.saveProject(await task.generateReferenceSkillDraft({ bundleId })).mode, "off");
+  assert.equal(store.get(saved.id).projectPinned, false);
+  assert.ok(!createTurnSkills(store.details(), "$" + draft.id).context.includes(rows.at(-1)));
+  const result = await task.importReferenceTracks({ bundleId, importId: randomUUID(), revision: (await task.summary()).revision,
+    trackIndexes: [0], applyTempoMap: true });
+  assert.equal(result.status, "succeeded");
+  const summary = await task.summary();
+  assert.equal(summary.timeline.bpm, 110);
+  assert.equal(summary.tracks[0].sound_binding.preset_id, "sf2.b0.p0");
+  assert.equal((await task.clips(result.track_ids[0])).clips[0].notes[0].start, 7931 / 960);
+  await task.edit(result.track_ids[0], "undo", [], summary.revision);
+  assert.equal((await task.summary()).tracks.length, 0);
+});

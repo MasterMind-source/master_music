@@ -26,3 +26,23 @@ export type ReferenceFactProfile = {
   roles: Partial<Record<ReferenceFactRole, ReferenceNoteStatistics>>;
   stems: Partial<Record<ReferenceStemName, ReferenceStemSignal>>;
 };
+
+export type MidiReferenceFactProfile = {
+  schema_version: 2;
+  evidence_layer: "fact";
+  event_source: "midi";
+  bpm: number;
+  meter: { numerator: number; denominator: number };
+  trim_beats: number;
+  duration_seconds: number;
+  harmony: Array<{
+    bar: number;
+    start_beat: number;
+    end_beat: number;
+    pitch_class_beats: number[];
+    bass: number | null;
+    candidate: string;
+    confidence: number;
+    override?: string;
+  }>;
+};

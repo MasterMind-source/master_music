@@ -10,7 +10,7 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import test from 'node:test';
 import { IntegrationError } from '../packages/core/contracts.js';
 import { AudioDecodeProcessRegistry, decodeCompressedAudio, ingestAudio, parseStrictWav } from '../packages/core/audio-ingest.js';
-import { readAudio } from '../packages/core/audio-reader.js';
+import { readAudio, readAudioWithBeatGrid, type AudioMeter } from '../packages/core/audio-reader.js';
 import { Sandbox } from '../packages/core/sandbox.js';
 import { MusicService, V2_TOOL_NAMES } from '../packages/mcp-server/tools.js';
 
@@ -596,4 +596,28 @@ test('C minor with dominant-seventh and leading-tone cadences retains the key ac
   assert.equal(report.musical.key.key_string, 'C minor', JSON.stringify([report.musical.key, report.musical.bars?.map(({ chord, confidence }) => [chord, confidence])]));
   assert.ok(report.musical.bars?.some(({ chord, roman_numeral }) => chord === 'G7' && roman_numeral === 'V7'));
   assert.ok(report.musical.bars?.some(({ chord }) => chord === 'Bdim'));
+});
+
+
+test('extended meter hints create continuous quarter-note bars, including fractional 7/8 boundaries', async () => {
+  const decoder = new AudioDecodeProcessRegistry();
+  const audio = await ingestAudio({ bytes: wav(goldenSamples(16)), sha256: 'a'.repeat(64), extension: '.wav',
+    source_ref: 'audio:meters.wav' }, decoder);
+  const meters: AudioMeter[] = [
+    { numerator: 5, denominator: 4 }, { numerator: 7, denominator: 8 }, { numerator: 12, denominator: 8 },
+  ];
+  for (const meter of meters) {
+    const { report, originalBars } = await readAudioWithBeatGrid(audio, { bpm_hint: 120, meter_hint: meter });
+    assert.deepEqual(report.musical.meter, { ...meter, status: 'estimated', source: 'hint', confidence: 1 });
+    assert.ok(originalBars.length >= 4);
+    const duration = originalBars[0].end_seconds - originalBars[0].start_seconds;
+    assert.ok(Math.abs(duration - meter.numerator * 2 / meter.denominator) < 0.12, String(duration));
+    const calibrated = await readAudioWithBeatGrid(audio, {
+      calibrated_bar_grid: { bpm: 120, meter, downbeat_seconds: 0.25 },
+    });
+    assert.equal(calibrated.beatGrid?.source, 'manual');
+    assert.deepEqual(calibrated.originalBars.slice(0, 2).map(({ start_seconds }) => start_seconds),
+      [0.25, 0.25 + meter.numerator * 2 / meter.denominator]);
+  }
+  await decoder.closeAll();
 });

@@ -63,6 +63,17 @@ Limiter 的参数为 enable（0–1，默认 1）、drive_db（0–18 dB，默�
 
 `project_apply {mode:"replace"|"merge",project:{...}}` 在工作副本全量校验后提交一次；替换前失败保持 revision、磁盘和内存工程。替换后目录同步失败返回 `save_verify_uncertain`，registry 或 packs 的单文件提交返回 `manifest_commit_uncertain`。不确定错误使用 `error_category:"uncertain"` 与 `retryable:true`。普通写入冻结，直到 `open`、`reopen` 或 `close` 持锁读回工程与注册状态。replace 从默认空工程开始，保留工程身份；merge 按 track_id 合并轨道，只替换显式给出的字段。Notes、CC、effects、automation、audio_regions 数组为整体替换；mix/master/timeline 对象按字段合并。显式 Note ID 保持稳定并检查全工程唯一；省略时自动分配。自动分配轨道 ID 避免现有序号冲突。
 
+当 `discover.desktop_edit` 返回 `version: 1` 和 `undoable_project_merge: true` 时，调用方可显式请求一次可撤销的新增轨道事务。先从引擎的 `session_summary.revision` 读取当前版本。以下示例假设当前版本为 42，且工程为零轨。
+
+```json
+{"op":"project_apply","mode":"merge","record_undo":true,"expected_engine_revision":42,"project":{"tracks":[{"track_id":"trk-12","name":"Piano"}],"timeline":{"bpm":96}}}
+```
+
+- 省略 `record_undo` 或传 `false` 时沿用原语义，不检查 `expected_engine_revision`，不修改历史。开启时必须指定 `merge` 和匹配的引擎版本。工程对象只接受非空 `tracks`、可选的 `schema_version` 和 `timeline`。每轨须显式提供唯一且未占用的 ID。已有轨道时须省略 `timeline`。
+- 一次提交只增加一个版本。用 `session_summary.edit_history` 中的首条新增轨 ID 调用 `desktop_edit` 的 `undo` 或 `redo`，并传当时的 `expected_revision`。此类历史的 `*_track_only` 为 `false`。撤销后即使工程已无轨道，重做仍使用原游标。冲突检查覆盖轨序、新增轨道的存在性与完整内容，以及本次显式指定的时间线。恢复保留 ID 分配高水位。
+- 单侧快照上限为 8 MiB。合并后的撤销栈上限为 32 MiB 和 64 条，缩进格式的工程 JSON 上限为 16 MiB。超限时拒绝合并并保留全部历史。仅在持久化成功后清空重做分支。
+- 历史只驻留内存。遇到 `save_verify_uncertain` 时先 `reopen`，再读取工程和版本核对结果。重开会清空撤销与重做历史。
+
 Project 顶层字段：`schema_version:"1.0"`、name、sample_rate、timeline、master、tracks；可选 `sounds:{alias:{sound_id,preset_id,midi_channel?}}` 复用 registry 绑定，并在轨道使用 `sound_ref`；可选 `sound_pack:{pack_id,track_role_map?,apply_default_mix?}` 或 `sound_pack_id` 原子套用已注册组。资源注册/import 由 sound/sound_pack op 完成。
 
 Track 字段：track_id、name、kind（默认 midi）、role、mix、sound_binding（接受 sound 别名）、sound_ref、notes、cc、effects、automation、audio_regions。Note 为 `{note_id?,pitch,start,length,velocity?:96,channel?}`；CC 为 `{controller,beat,value,channel?}`。省略 channel 时使用绑定 channel 或 0。Master 平铺 gain_db/pan/mute/solo，加 effects 数组。未知声明字段会报错。已持久化的 Wave 1/2 `project.mproj.json` 也可直接作为 CLI 输入。

@@ -88,6 +88,7 @@ export class EngineAdapter {
   private rangePreview = false;
   private scopedInspection = false;
   private undoableMidiRange = false;
+  private undoableProjectMerge = false;
   private soundMapping = false;
   private midiRange = false;
   private exportTrackSelection = false;
@@ -220,6 +221,7 @@ export class EngineAdapter {
       this.velocityPatch = this.desktopEdits && discovery?.desktop_edit?.velocity_patch === true;
       this.rangePreview = this.desktopEdits && discovery?.desktop_edit?.range_preview === true;
       this.scopedInspection = this.desktopEdits && discovery?.desktop_edit?.scoped_inspection === true;
+      this.undoableProjectMerge = this.desktopEdits && discovery.desktop_edit.undoable_project_merge === true;
       this.undoableMidiRange = this.desktopEdits && discovery?.desktop_edit?.undoable_midi_range === true;
       const mixCapability = this.engineKind === 'lite' && Array.isArray(discovery?.capabilities)
         ? discovery.capabilities.find((cap: any) => cap?.capability_id === 'engine.mix.control' &&
@@ -407,6 +409,7 @@ export class EngineAdapter {
   supportsVelocityPatch(): boolean { return this.velocityPatch; }
 
   supportsRangePreview(): boolean { return this.rangePreview; }
+  supportsUndoableProjectMerge(): boolean { return this.undoableProjectMerge; }
   supportsUndoableMidiRange(): boolean { return this.undoableMidiRange; }
   supportsSoundMapping(): boolean { return this.soundMapping; }
 

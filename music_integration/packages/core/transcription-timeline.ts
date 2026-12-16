@@ -10,7 +10,7 @@ const boundedBpm = (bpm: number) => Math.min(1000, Math.max(1, bpm));
 export function compressTempoMap(grid: BeatGrid, bpm: number, insertBeat = 0): NonNullable<Timeline['tempo_map']> {
   if (!Number.isFinite(bpm) || bpm < 1 || bpm > 1000) throw new IntegrationError('invalid_input', 'invalid_bpm');
   const points = [{ beat: 0, bpm }];
-  if (!hasReliableBeatGrid(grid)) return points;
+  if (grid.source === 'manual' || !hasReliableBeatGrid(grid)) return points;
   const anchors = grid.beats.filter((point) => point.seconds >= grid.originSeconds);
   if (anchors.length < 2) return points;
   const stride = Math.ceil((anchors.length - 1) / (MAX_POINTS - 1));

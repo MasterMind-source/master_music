@@ -7,6 +7,7 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 import { IntegrationError } from './contracts.js';
+import { MIDI_STAGING_DIRECTORY, MidiStagingStore } from './midi-staging.js';
 import { MAX_TRANSCRIPTION_MIDI_BYTES } from './audio-transcriber.js';
 
 export interface WavMeta {
@@ -189,6 +190,11 @@ export class Sandbox {
     return relative.split(path.sep).join('/');
   }
 
+  midiStaging(): MidiStagingStore {
+    if (!this.audioSnapshotBinary) throw new IntegrationError('unavailable', 'midi_snapshot_unavailable');
+    return new MidiStagingStore(this.root, this.audioSnapshotBinary);
+  }
+
   async readAuthorizedTranscriptionMidi(relPath: string, expectedSha256?: string, maxBytes = MAX_TRANSCRIPTION_MIDI_BYTES): Promise<Buffer> {
     if (typeof relPath !== 'string' || !/^transcriptions\/[a-zA-Z0-9._-]{1,64}\.mid$/.test(relPath)) {
       throw new IntegrationError('invalid_input', 'transcription_path_unsafe');
@@ -298,7 +304,7 @@ export class Sandbox {
     }
     const base = this.root;
     const full = path.resolve(base, relPath);
-    if (!isWithinDir(full, base)) {
+    if (!isWithinDir(full, base) || isWithinDir(full, path.join(base, MIDI_STAGING_DIRECTORY))) {
       throw new IntegrationError('invalid_input', 'workspace_path_unsafe');
     }
     const rel = path.relative(base, full);

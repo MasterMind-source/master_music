@@ -1,3 +1,4 @@
+import { audioMeterNames } from "./v2-tool-schemas.ts";
 import type { SoundInstaller } from "./sound-installer.ts";
 import { projectIndependentOperation } from "../../integration-port/src/audio-operation.ts";
 import { randomUUID } from "node:crypto";
@@ -483,7 +484,7 @@ export class WorkbenchCommands {
     const filtered = {
       ...(typeof bpm === "number" && Number.isFinite(bpm) && bpm >= 40 && bpm <= 240 ? { bpm } : {}),
       ...(typeof key === "string" && /^[A-G][#b]?(?: major| minor)?$/u.test(key) ? { key_string: key } : {}),
-      ...(meter && ["3/4", "4/4", "6/8"].includes(meter.numerator + "/" + meter.denominator)
+      ...(meter && audioMeterNames.includes(meter.numerator + "/" + meter.denominator)
         ? { meter: { numerator: meter.numerator, denominator: meter.denominator } } : {}),
       ...(typeof raw?.downbeat_seconds === "number" && Number.isFinite(raw.downbeat_seconds) && raw.downbeat_seconds >= 0
         ? { downbeat_seconds: raw.downbeat_seconds } : {}),
@@ -581,7 +582,7 @@ export class WorkbenchCommands {
   } = {}) {
     const { input: source, overrides, analyzedRange } = await this.audioSource(selector);
     this.referenceSuggestions = [];
-    await this.update({ reference_preview_id: undefined, reference_bundle_id: undefined, reference_pack_id: undefined });
+    await this.update({ reference_preview_id: undefined, reference_pack_id: undefined });
     const body = await this.referenceCall({ action: "learn_reference_bundle", ...source,
       ...(Object.keys(overrides).length ? { overrides } : {}), provider, ...(name ? { name } : {}),
       ...(options.source_mode ? { source_mode: options.source_mode } : {}) }, options.signal);
@@ -594,13 +595,33 @@ export class WorkbenchCommands {
     return body;
   }
 
+  async previewMidiReference(source: { staged_ref: string; source_sha256: string; name: string } |
+      { preview_id?: string; bundle_id?: string; midi_overrides: object }, signal?: AbortSignal) {
+    const body = await this.referenceCall({ action: "learn_reference_bundle", ...source }, signal);
+    signal?.throwIfAborted();
+    if (typeof body.preview_id !== "string" || body.bundle?.manifest?.source_type !== "midi")
+      throw new Error("MIDI 参考预览结果无效");
+    this.referenceSuggestions = [];
+    await this.update({ reference_preview_id: body.preview_id, reference_pack_id: undefined });
+    return body;
+  }
+
   async saveReferencePreview(preview_id: string, allowLowConfidence: boolean) {
     if (this.state.reference_preview_id !== preview_id) throw new Error("参考预览已变更，请重新提取并核对");
     const body = await this.referenceCall({ action: "save_reference_bundle", preview_id,
       ...(allowLowConfidence ? { allow_low_confidence_save: true } : {}) });
     const bundleId = body.bundle.manifest.bundle_id as string;
-    await this.update({ reference_bundle_id: bundleId, reference_preview_id: undefined });
+    try {
+      await this.bindReferenceBundle(bundleId);
+    } catch (cause) {
+      throw new Error("参考资产已保存，工作台绑定失败，请从已保存参考曲列表重新选择。", { cause });
+    }
     return bundleId;
+  }
+
+  async bindReferenceBundle(bundleId: string) {
+    await this.update({ reference_bundle_id: bundleId, reference_preview_id: undefined, reference_pack_id: undefined });
+    this.referenceSuggestions = [];
   }
 
   private async referenceMatches(notify: WorkbenchNotify): Promise<void> {
@@ -640,6 +661,7 @@ export class WorkbenchCommands {
     if (use || input === "generate") {
       if (!this.state.reference_bundle_id || this.state.reference_preview_id) throw new Error("请先 /imitate save 确认当前参考资产");
       const body = await this.referenceCall({ action: "get_reference_bundle", bundle_id: this.state.reference_bundle_id });
+      if (body.bundle.manifest.source_type === "midi") throw new Error("请在参考曲面板选轨导入 MIDI 或生成项目参考 Skill");
       if (body.bundle.manifest.validity !== "valid") throw new Error("校准已变更，请重新 /imitate last");
       if (use) {
         if (this.options.engineKind !== "lite") throw new Error("参考音源配对的导入和套用需要 Lite 引擎");

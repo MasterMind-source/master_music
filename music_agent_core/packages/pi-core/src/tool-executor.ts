@@ -63,8 +63,11 @@ export function createMusicToolExecutor(
       const packApply = isPackApply(tool, params);
       const performanceEdit = tool === "music_revise" && ["strum", "velocity_curve", "groove_shift"].includes(String(params.action));
       const automationEdit = tool === "music_mix" && params.automation !== undefined;
-      const explicitOperation = arrangerStage || packApply || performanceEdit || automationEdit;
-      const expectedRevision = request.expected_revision ?? (explicitOperation && typeof params.expected_revision === "number" ? params.expected_revision : undefined);
+      const receiptImport = tool === "music_arrange" && params.action === "import_midi" ||
+        tool === "music_style" && params.action === "import_reference_tracks";
+      const explicitOperation = receiptImport || arrangerStage || packApply || performanceEdit || automationEdit;
+      const suppliedRevision = explicitOperation && typeof params.expected_revision === "number" ? params.expected_revision : undefined;
+      const expectedRevision = receiptImport ? suppliedRevision ?? request.expected_revision : request.expected_revision ?? suppliedRevision;
       const operationId = explicitOperation && typeof params.operation_id === "string" ? params.operation_id : request.operation_id ?? request.operationId ?? "";
       const reply = (status: CapabilityResponse["status"], code: string, category: string, fields: Record<string, unknown> = {}): CapabilityResponse =>
         ({ operation_id: operationId, operationId, status, summary: code, error_code: code, error_category: category, result: fields });
@@ -126,8 +129,8 @@ export function createMusicToolExecutor(
       if (!audioRequest && !readOnly && !switchSession && before.session_id && explicitSession && before.session_id !== explicitSession) {
         return reply("rejected", "session_mismatch", "precondition");
       }
-      // Integration checks a pack replay's operation ID before rejecting a stale revision.
-      if (!audioRequest && !readOnly && !switchSession && !packApply && !contains(batchSteps, isPackApply) && before.revision !== undefined &&
+      // Integration reconciles receipts and pack replays before fencing a new write.
+      if (!audioRequest && !readOnly && !switchSession && !receiptImport && !packApply && !contains(batchSteps, isPackApply) && before.revision !== undefined &&
         expectedRevision !== undefined && expectedRevision < before.revision) {
         return reply("rejected", "stale_expected_revision", "conflict", { revision: before.revision, current_revision: before.revision, next_action: "retry_with_current_revision_or_inspect_summary" });
       }

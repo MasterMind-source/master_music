@@ -2,7 +2,7 @@ import { setImmediate as yieldLoop } from 'node:timers/promises';
 import { AUDIO_SAMPLE_RATE as RATE, type IngestedAudio } from './audio-ingest.js';
 import { IntegrationError } from './contracts.js';
 
-export type AudioMeter = { numerator: 2 | 3 | 4; denominator: 4 } | { numerator: 6; denominator: 8 };
+export type AudioMeter = { numerator: 2 | 3 | 4 | 5; denominator: 4 } | { numerator: 6 | 7 | 12; denominator: 8 };
 export interface AudioReadingOptions {
   bpm_hint?: number;
   meter_hint?: AudioMeter;
@@ -262,6 +262,7 @@ function inferTempo(flux: Float32Array, duration: number, nonSilent: boolean, hi
 }
 
 export interface BeatGrid {
+  readonly source?: 'manual';
   readonly originSeconds: number;
   readonly beats: readonly { seconds: number; quarter: number; confidence: number; observed: boolean }[];
   readonly anacrusisBeats: number;
@@ -295,7 +296,7 @@ export function hasReliableBeatGrid(grid?: BeatGrid): grid is BeatGrid {
   return !!grid && grid.confidence >= 0.38 && Number.isFinite(grid.originSeconds) &&
     Number.isFinite(grid.secondsPerBeatBefore) && grid.secondsPerBeatBefore > 0 &&
     Number.isFinite(grid.secondsPerBeatAfter) && grid.secondsPerBeatAfter > 0 &&
-    grid.beats.filter((beat) => beat.observed).length >= 3 &&
+    (grid.source === 'manual' ? grid.beats.length > 0 : grid.beats.filter((beat) => beat.observed).length >= 3) &&
     grid.beats.every((beat, i) => Number.isFinite(beat.seconds) && Number.isFinite(beat.quarter) &&
       (!i || beat.seconds > grid.beats[i - 1].seconds && beat.quarter > grid.beats[i - 1].quarter));
 }
@@ -373,6 +374,7 @@ export function normalizedBeatMapper(bpm: number, grid?: BeatGrid): (elapsedSeco
   if (!hasReliableBeatGrid(grid)) {
     return (seconds) => seconds * bpm / 60;
   }
+  if (grid.source === 'manual') return (seconds) => seconds / grid.secondsPerBeatBefore;
   const first = grid.beats[0];
   const last = grid.beats[grid.beats.length - 1];
   const originQuarter = first.quarter + (grid.originSeconds - first.seconds) / grid.secondsPerBeatBefore;
@@ -417,18 +419,20 @@ function inferMeter(beats: number[], features: Features, hint?: AudioMeter) {
     return Math.max(features.rms[i] ?? 0, features.rms[i + 1] ?? 0, features.rms[i + 2] ?? 0);
   });
   const accentMean = mean(accents);
-  const possibilities = [4, 3, 2].map((size) => {
+  const score = (size: number) => {
     const phases = Array.from({ length: size }, (_, phase) => mean(accents.filter((_, i) => i % size === phase)));
     const phase = phases.indexOf(Math.max(...phases));
     const contrast = accentMean > 0 ? (phases[phase] - accentMean) / accentMean : 0;
     const within = phases.map((level, p) => mean(accents.filter((_, i) => i % size === p).map((x) => (x - level) ** 2)));
     const confidence = clamp(contrast) * clamp(1 - Math.sqrt(mean(within)) / Math.max(1e-8, accentMean));
     return { size, phase, confidence };
-  });
+  };
   if (hint) {
+    const quarters = hint.numerator * 4 / hint.denominator;
     return { meter: { status: 'estimated' as const, ...hint, source: 'hint' as const, confidence: 1 },
-      phase: possibilities.find((item) => item.size === hint.numerator * 4 / hint.denominator)!.phase };
+      phase: Number.isInteger(quarters) ? score(quarters).phase : 0 };
   }
+  const possibilities = [4, 3, 2].map(score);
   const [four, , two] = possibilities;
   // Alternating accents also fit a four-beat template. Prefer two unless
   // a distinct four-beat accent gives that template materially more support.
@@ -725,18 +729,39 @@ function audioReport(audio: IngestedAudio, options: AudioReadingOptions, feature
   const totalFlux = mean(features.flux);
   const percussive = mean(features.perc) / Math.max(1e-8, totalFlux);
   const { tempo, beats, peaks, beatConfidence } = inferTempo(features.flux, duration, audio.facts.non_silent, options.bpm_hint);
-  const { meter, phase } = inferMeter(beats, features, options.meter_hint);
+  const fixed = options.calibrated_bar_grid;
+  const { meter, phase } = inferMeter(beats, features, fixed?.meter ?? options.meter_hint);
   const groove = inferGroove(beats, peaks, percussive);
   const beatsPerBar = meter.status === 'estimated' ? meter.numerator * 4 / meter.denominator : 4;
-  const downbeat = options.calibrated_bar_grid?.downbeat_seconds;
-  const fixed = audio.facts.non_silent && (tempo.status === 'unknown' || downbeat !== undefined)
-    ? options.calibrated_bar_grid : undefined;
-  const gridStart = fixed ? (fixed.downbeat_seconds ?? start) - start : 0;
-  const secondsPerBar = fixed ? 60 / fixed.bpm * fixed.meter.numerator * 4 / fixed.meter.denominator : undefined;
-  const starts = secondsPerBar
-    ? Array.from({ length: Math.max(0, Math.floor((duration - gridStart) / secondsPerBar + 1e-9)) },
-        (_, index) => gridStart + index * secondsPerBar)
-    : beats.filter((_, i) => i % beatsPerBar === phase);
+  const downbeat = fixed?.downbeat_seconds ?? start;
+  const gridStart = downbeat - start;
+  let beatGrid = !fixed && tempo.status === 'estimated' && beatConfidence
+    ? buildBeatGrid(start, beats, beatConfidence, tempo.bpm, tempo.confidence, phase) : undefined;
+  if (fixed) {
+    const secondsPerBeat = 60 / fixed.bpm;
+    const step = 4 / fixed.meter.denominator;
+    const count = Math.max(1, Math.ceil((duration - gridStart) / (secondsPerBeat * step)));
+    beatGrid = {
+      source: 'manual', originSeconds: start, anacrusisBeats: gridStart / secondsPerBeat, confidence: 1,
+      secondsPerBeatBefore: secondsPerBeat, secondsPerBeatAfter: secondsPerBeat,
+      beats: Array.from({ length: count }, (_, index) => ({
+        seconds: downbeat + index * step * secondsPerBeat, quarter: index * step, confidence: 1, observed: false,
+      })),
+    };
+  }
+  const secondsPerBar = fixed ? 60 / fixed.bpm * beatsPerBar : undefined;
+  const starts: number[] = [];
+  if (secondsPerBar && audio.facts.non_silent) {
+    const count = Math.max(0, Math.floor((duration - gridStart) / secondsPerBar + 1e-9));
+    for (let bar = 0; bar < count; bar++) starts.push(gridStart + bar * secondsPerBar);
+  } else if (!fixed) {
+    for (let pulse = phase; pulse < beats.length; pulse += beatsPerBar) {
+      const index = Math.floor(pulse);
+      const from = beats[index];
+      const to = beats[index + 1] ?? duration;
+      starts.push(from + (pulse - index) * (to - from));
+    }
+  }
   const barEnd = secondsPerBar ? Math.min(duration, gridStart + starts.length * secondsPerBar) : duration;
   // A downbeat sensed a frame or two into the clip belongs to the first bar.
   if (!fixed && starts[0] < 0.12) starts[0] = 0;
@@ -758,7 +783,7 @@ function audioReport(audio: IngestedAudio, options: AudioReadingOptions, feature
   const bars = originalBars.slice(0, 256);
   const warnings: string[] = [];
   if (tempo.status === 'unknown') warnings.push(tempo.abstain_reason);
-  if (fixed && starts.length) warnings.push('fixed_bar_grid_from_calibration');
+  if (fixed) warnings.push('fixed_bar_grid_from_calibration');
   if (meter.status === 'unknown') warnings.push('meter_unknown_default_four_beat_bar_grid');
   if (key.status === 'unknown') warnings.push(key.abstain_reason);
   else if (key.confidence < 0.55) warnings.push('ambiguous_key_candidates');
@@ -778,13 +803,13 @@ function audioReport(audio: IngestedAudio, options: AudioReadingOptions, feature
       anchors_seconds: tempo.beat_times_summary.anchors_seconds.map((second) => round(start + second)),
     },
   } : tempo;
-  const analyzerVersion = fixed && starts.length ? VERSION + '+calibrated-bars' : VERSION;
+  const analyzerVersion = fixed ? VERSION + '+manual-grid' : VERSION;
   const report = {
     report_kind: 'audio_reading' as const, schema_version: 1 as const, analyzer_version: analyzerVersion, human_audition_required: true as const,
     sha256, audio_id: sha256.slice(0, 16),
     reading_key: [sha256, range.start, range.end, options.bpm_hint ?? '',
       options.meter_hint ? `${options.meter_hint.numerator}/${options.meter_hint.denominator}` : '', analyzerVersion,
-      ...(downbeat !== undefined ? [downbeat] : [])].join(':'),
+      ...(fixed ? [fixed.bpm, `${fixed.meter.numerator}/${fixed.meter.denominator}`, downbeat] : [])].join(':'),
     source_ref: audio.source_ref, source_format: audio.format,
     source_duration_seconds: audio.source_duration_seconds, analyzed_range_seconds: range,
     truncated: audio.truncated, ...(audio.truncation_reason ? { truncation_reason: audio.truncation_reason } : {}),
@@ -817,8 +842,6 @@ function audioReport(audio: IngestedAudio, options: AudioReadingOptions, feature
     },
     transcription: { status: 'not_requested' as const, available_providers: [] as string[] },
   };
-  const beatGrid = !fixed && tempo.status === 'estimated' && beatConfidence
-    ? buildBeatGrid(start, beats, beatConfidence, tempo.bpm, tempo.confidence, phase) : undefined;
   return { report, beatGrid, originalBars };
 }
 

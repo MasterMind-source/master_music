@@ -1,3 +1,4 @@
+import { ReferenceSetup } from "./reference-setup";
 import { Icon } from "./ui-icon";
 import { ConversationSearch } from "./conversation-search";
 import {
@@ -317,7 +318,9 @@ function App() {
     document.addEventListener("pointerdown", dismissMenus);
     return () => document.removeEventListener("pointerdown", dismissMenus);
   }, []);
-  const [tracks, setTracks] = useState(false);
+  const [dock, setDock] = useState<{ kind: "sounds"; track?: Track } | { kind: "reference" }>();
+  const tracks = dock?.kind === "sounds";
+  const referenceTrigger = useRef<HTMLElement | null>(null);
   const [arranging, setArranging] = useState(() => localStorage.getItem("music-arranger-open")==="true" && innerWidth>=950);
   useEffect(()=>{try{localStorage.setItem("music-arranger-open",String(arranging))}catch{}},[arranging]);
   const [windowWidth, setWindowWidth] = useState(innerWidth);
@@ -328,8 +331,7 @@ function App() {
     window.addEventListener("resize", measure);
     return () => window.removeEventListener("resize", measure);
   }, []);
-  const [rebind, setRebind] = useState<Track>(),
-    [paneWidth, resize] = useState(Math.round(innerWidth * 0.47)),
+  const [paneWidth, resize] = useState(Math.round(innerWidth * 0.47)),
     [guidance, guide] = useState(""),
     [sync, setSync] = useState<SyncState>();
   const compact = windowWidth < 900;
@@ -344,8 +346,7 @@ function App() {
   }
   function closeStudio() {
     const focusWasInStudio = document.activeElement?.closest("#studio-pane");
-    setTracks(false);
-    setRebind(undefined);
+    setDock(undefined);
     setStudioFocused(false);
     setArranging(false);
     if (focusWasInStudio) requestAnimationFrame(() => {
@@ -353,9 +354,45 @@ function App() {
     });
   }
   function showChat() {
+    if (compact) setDock(undefined);
     setCompactPane("chat");
     setStudioFocused(false);
     focusComposer();
+  }
+  function closeReference() {
+    setDock(undefined);
+    requestAnimationFrame(() => {
+      const trigger = referenceTrigger.current;
+      if (trigger?.getClientRects().length) trigger.focus();
+      if (document.activeElement !== trigger || !trigger) {
+        document.querySelector<HTMLButtonElement>(".arranger [data-reference-trigger]")?.focus();
+      }
+    });
+  }
+  function openReference(trigger: HTMLElement) {
+    referenceTrigger.current = trigger;
+    setDock({ kind: "reference" });
+    openStudio();
+  }
+  useEffect(() => {
+    if (dock?.kind !== "reference" || workspaceView === "chat") return;
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing ||
+          event.keyCode === 229 || document.querySelector("dialog[open]")) return;
+      event.preventDefault();
+      event.stopPropagation();
+      closeReference();
+    };
+    window.addEventListener("keydown", escape, true);
+    return () => window.removeEventListener("keydown", escape, true);
+  }, [dock, workspaceView]);
+  function bringAuditionNoteToChat(text: string) {
+    showChat();
+    setHistoryPreview(undefined);
+    setPopup(false);
+    setTasks(all => all.map(t => t.id === task.id
+      ? { ...t, draft: [t.draft.trimEnd(), text].filter(Boolean).join("\n\n") }
+      : t));
   }
   function toggleStudio() {
     if (!arranging || workspaceView === "chat") openStudio();
@@ -585,8 +622,7 @@ function App() {
     setSync(undefined);
     guide("");
     setModel(false);
-    setTracks(false);
-    setRebind(undefined);
+    setDock(undefined);
     const recover = (id: string, state: SyncState) => {
       if (turns.current.has(id)) return;
       const previous = detachedTurns.current.get(id);
@@ -1175,8 +1211,7 @@ function App() {
     composer.current?.focus();
   }
   function add() {
-    setRebind(undefined);
-    setTracks(true);
+    setDock({ kind: "sounds" });
     openStudio();
   }
   function addThread(projectId: string, created = emptyTask(projectId)) {
@@ -1522,13 +1557,13 @@ function App() {
         </form>
       </dialog>
       <aside className="rail">
-        <button title="对话" aria-label="对话主页" aria-pressed={!tracks} onClick={()=>{setNav(true);setTracks(false);composer.current?.focus()}}><Icon name="home" size={19}/></button>
+        <button title="对话" aria-label="对话主页" aria-pressed={!tracks} onClick={()=>{setNav(true);setDock(undefined);composer.current?.focus()}}><Icon name="home" size={19}/></button>
         <button title="技能" aria-label="管理创作技能" onClick={()=>modelSettings.current?.open("skills")}><Icon name="layers" size={19}/></button>
         <button
           title="声音浏览器"
           aria-expanded={tracks}
           onClick={() => {
-            if (tracks) setTracks(false);
+            if (tracks) setDock(undefined);
             else add();
           }}
         >
@@ -2380,39 +2415,14 @@ function App() {
                 onClick={e=>{if((e.target as HTMLElement).closest("button"))e.currentTarget.hidePopover()}}>
               <button
                 type="button"
-                aria-label="选择参考音频"
-                title="选择参考音频"
-                onClick={async () => {
-                  const id = task.id;
-                  try {
-                    const ref = await window.desktop.reference(id);
-                    if (ref) {
-                      if (activeId.current === id) setHistoryPreview(undefined);
-                      setTasks((all) =>
-                        all.map((t) =>
-                          t.id === id ? { ...t, draft: "/read " + ref } : t,
-                        ),
-                      );
-                    }
-                  } catch (e) {
-                    setTasks((all) =>
-                      all.map((t) =>
-                        t.id === id
-                          ? {
-                              ...t,
-                              messages: [...t.messages, "选择参考音频"],
-                              replies: {
-                                ...t.replies,
-                                [t.messages.length]: String(e),
-                              },
-                            }
-                          : t,
-                      ),
-                    );
-                  }
+                aria-label="打开参考曲"
+                title="打开参考曲"
+                onClick={() => {
+                  const trigger = document.querySelector<HTMLElement>(".composer-plus");
+                  if (trigger) openReference(trigger);
                 }}
               >
-                <Icon name="sound"/>选择参考音频
+                <Icon name="sound"/>参考曲
               </button><button type="button" onClick={()=>modelSettings.current?.open("skills")}><Icon name="layers"/>管理创作技能</button>
               <button type="button" onClick={()=>modelSettings.current?.open("sounds")}><Icon name="sound"/>音源库</button></div>
               <label className="assistant-mode" data-mode={task.chatMode ?? "edit"}>
@@ -2528,28 +2538,27 @@ function App() {
               onChatSelection={updateEditorScope}
               selection={selected?.id === task.id ? selected : undefined}
               onAdd={add}
-              onRebind={(t) => {
-                setRebind(t);
-                setTracks(true);
-              }}
-              onUseAuditionNote={(text) => {
-                showChat();
-                setHistoryPreview(undefined);
-                setPopup(false);
-                setTasks(all => all.map(t => t.id === task.id
-                  ? { ...t, draft: [t.draft.trimEnd(), text].filter(Boolean).join("\n\n") }
-                  : t));
-              }}
-              onSkillsChanged={setSkills}
-              onOpenSkillSettings={() => modelSettings.current?.open("skills")}
+              onRebind={track => setDock({ kind: "sounds", track })}
+              onUseAuditionNote={bringAuditionNoteToChat}
+              referenceOpen={dock?.kind === "reference"}
+              onReference={trigger => dock?.kind === "reference" ? closeReference() : openReference(trigger)}
+              renderReferenceDock={dock?.kind === "reference" && workspaceView !== "chat" ? props => (
+                <ReferenceSetup
+                  {...props}
+                  id={task.id}
+                  onClose={closeReference}
+                  onUseAuditionNote={bringAuditionNoteToChat}
+                  onSkillsChanged={setSkills}
+                  onOpenSkillSettings={() => modelSettings.current?.open("skills")}
+                />
+              ) : undefined}
             />
-            {tracks && (
+            {dock?.kind === "sounds" && workspaceView !== "chat" && (
               <SoundBrowser
-                key={task.id + ":" + (rebind?.track_id ?? "create")}
+                key={task.id + ":" + (dock.track?.track_id ?? "create")}
                 id={task.id}
-                track={rebind}
-                hidden={workspaceView === "chat"}
-                close={() => setTracks(false)}
+                track={dock.track}
+                close={() => setDock(undefined)}
               />
             )}
           </section>

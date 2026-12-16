@@ -1,8 +1,9 @@
+import { isReferenceMeter } from "./desktop-types.js";
 import { AudioError, NativeAudio, audioFailure, nativeAudioFFmpeg, type AudioClipRange, type ListeningAudioSource, type ListeningRequest, type ListeningSource } from "./native-audio";
 import type { SkillStore } from "../../music_agent_core/packages/pi-core/src/skill-types.js" with { "resolution-mode": "import" };
 import { checkedCreationMode, checkedSkills, type CreationMode, type ModelPick, type TurnPreferences } from "./composer-options";
 import type { PreviewAudio, PreviewFile, ReferenceAudioType } from "./preview-file";
-import type { BassPreviewReport, ChatReply, Desktop, ExportFormat, ReferenceAsset, ReferenceCalibrationInput, ReferenceHarmonyChoice, ReferenceImportInput, ReferenceRange, ReferenceSourceMode, ReferenceStem, SoundImportResult } from "./desktop-types";
+import type { BassPreviewReport, ChatReply, Desktop, ExportFormat, MidiImportDraft, MidiImportPreview, MidiImportResult, MidiPreviewOptions, ReferenceAsset, ReferenceCalibrationInput, ReferenceHarmonyChoice, ReferenceImportInput, ReferenceRange, ReferenceSourceMode, ReferenceStem, SoundImportResult } from "./desktop-types";
 import type { EditorSelection, ChatProgress, LockScopeInput } from "./sync-types";
 import { projectFolders } from "./project-folders";
 import { modelConnection } from "./model-connection";
@@ -56,7 +57,9 @@ type Task = {
   cancelPreview(): void;
   reference(file: string): Promise<string>;
   readReference(file: string): ReturnType<Desktop["readReference"]>;
-  currentReference(): Awaited<ReturnType<Desktop["currentReference"]>>;
+  currentReference(): ReturnType<Desktop["currentReference"]>;
+  listReferenceBundles(): ReturnType<Desktop["listReferenceBundles"]>;
+  selectReferenceBundle(bundleId: string): ReturnType<Desktop["selectReferenceBundle"]>;
   readReferenceRange(reference: string, range: ReferenceRange | null): ReturnType<Desktop["readReferenceRange"]>;
   referenceAudio(reference: string): Promise<{ audio: PreviewFile; contentType: ReferenceAudioType }>;
   extractReference(reading: string, calibration: ReferenceCalibrationInput, mode?: ReferenceSourceMode, signal?: AbortSignal): ReturnType<Desktop["extractReference"]>;
@@ -136,6 +139,10 @@ type Task = {
     beat: number,
     rev: number,
   ): Promise<unknown>;
+  stageMidi(file: string): Promise<MidiImportDraft>;
+  previewMidi(source: string, options: MidiPreviewOptions): Promise<MidiImportPreview | null>;
+  commitMidi(source: string, preview: string): Promise<MidiImportResult>;
+  discardMidi(source?: string): Promise<void>;
   setTimeline(
     bpm: number,
     numerator: number,
@@ -229,11 +236,21 @@ function checkedReferenceImport(input: unknown): ReferenceImportInput {
   const { revision, importId, trackIndexes, insertBeat, applyTempoMap } = input as ReferenceImportInput;
   if (!Number.isSafeInteger(revision) || revision < 0 || typeof importId !== "string" ||
       !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/u.test(importId) || !Array.isArray(trackIndexes) ||
-      !trackIndexes.length || trackIndexes.length > 16 || new Set(trackIndexes).size !== trackIndexes.length ||
-      !trackIndexes.every(index => Number.isInteger(index) && index >= 0 && index < 16) ||
+      !trackIndexes.length || trackIndexes.length > 64 || new Set(trackIndexes).size !== trackIndexes.length ||
+      !trackIndexes.every(index => Number.isSafeInteger(index) && index >= 0) ||
       insertBeat !== undefined && (!Number.isFinite(insertBeat) || insertBeat < 0 || insertBeat > 1e6) ||
       applyTempoMap !== undefined && typeof applyTempoMap !== "boolean") throw Error("无效参考音轨导入请求");
   return { ...asset, revision, importId, trackIndexes, insertBeat, applyTempoMap };
+}
+
+function checkedMidiOptions(input: unknown): MidiPreviewOptions {
+  const { track_indexes, timeline_policy, trim_leading_silence } = (input ?? {}) as Partial<MidiPreviewOptions>;
+  if (!Array.isArray(track_indexes) || track_indexes.length > 64 ||
+      new Set(track_indexes).size !== track_indexes.length ||
+      !track_indexes.every(index => Number.isSafeInteger(index) && index >= 0) ||
+      (timeline_policy !== "keep" && timeline_policy !== "apply") || typeof trim_leading_silence !== "boolean")
+    throw Error("无效 MIDI 预检选项");
+  return { track_indexes, timeline_policy, trim_leading_silence };
 }
 
 export function installProjects(
@@ -629,6 +646,28 @@ export function installProjects(
         throw Error("请选择本地 WAV 或 FLAC 文件");
       return task.importSample(track, file, beat, Number(rev));
     }
+    if (op === "pickMidi" || op === "dropMidi") {
+      let file = args[0];
+      if (op === "pickMidi") {
+        const choice = await dialog.showOpenDialog(window()!, {
+          properties: ["openFile"],
+          filters: [{ name: "MIDI", extensions: ["mid", "midi"] }],
+        });
+        if (choice.canceled) return null;
+        file = choice.filePaths[0];
+      }
+      if (typeof file !== "string" || !path.isAbsolute(file) || !/\.midi?$/i.test(file))
+        throw Error("请选择本地 MIDI 文件");
+      return task.stageMidi(file);
+    }
+    if (op === "previewMidi" || op === "commitMidi" || op === "discardMidi") {
+      const [source, input] = args;
+      if (typeof source !== "string" || !uuid.test(source)) throw Error("无效 MIDI 暂存凭证");
+      if (op === "previewMidi") return task.previewMidi(source, checkedMidiOptions(input));
+      if (op === "discardMidi") return task.discardMidi(source);
+      if (typeof input !== "string" || !/^[a-f0-9]{64}$/.test(input)) throw Error("无效 MIDI 预检凭证");
+      return task.commitMidi(source, input);
+    }
     if (op === "clips" && typeof args[0] === "string")
       return task.clips(args[0]);
     if (op === "adjustVelocity") {
@@ -640,6 +679,12 @@ export function installProjects(
     }
     if (op === "referenceHarmonySources") return task.referenceHarmonySources();
     if (op === "currentReference") return task.currentReference();
+    if (op === "listReferenceBundles") return task.listReferenceBundles();
+    if (op === "selectReferenceBundle") {
+      const asset = checkedReferenceAsset({ bundleId: args[0] });
+      if (!asset.bundleId) throw Error("无效参考素材");
+      return task.selectReferenceBundle(asset.bundleId);
+    }
     if (op === "readReferenceRange") {
       const [reference, range] = args;
       if (typeof reference !== "string" || !uuid.test(reference) ||
@@ -706,16 +751,21 @@ export function installProjects(
       if (typeof reading !== "string" || reading.length > 256 || !/^[a-f0-9]{64}:/u.test(reading) ||
           !calibration || typeof calibration !== "object" || Array.isArray(calibration))
         throw Error("无效参考曲校准请求");
-      const { bpm, meter, downbeat_seconds } = calibration as ReferenceCalibrationInput;
+      const { bpm, meter, downbeat_seconds, trim_leading_silence, chords } = calibration as ReferenceCalibrationInput;
+      if (trim_leading_silence !== undefined && !["none", "first_note", "bar"].includes(trim_leading_silence))
+        throw Error("无效前导静音设置");
+      if (chords !== undefined && (!chords || typeof chords !== "object" || Array.isArray(chords) ||
+          Object.entries(chords).some(([bar, symbol]) => !/^[1-9]\d{0,4}$/.test(bar) || typeof symbol !== "string" || symbol.length > 12)))
+        throw Error("无效小节和弦");
       if (bpm !== undefined && (!Number.isFinite(bpm) || bpm < 40 || bpm > 240) ||
-          meter !== undefined && !["3/4", "4/4", "6/8"].includes(meter))
+          meter !== undefined && !isReferenceMeter(meter))
         throw Error("请核对校准 BPM 和拍号");
       if (downbeat_seconds != null && (!Number.isFinite(downbeat_seconds) || downbeat_seconds < 0))
         throw Error("无效参考首拍");
       if (mode !== undefined && mode !== "full_mix" && mode !== "solo_piano" && mode !== "solo_monophonic")
         throw Error("无效参考曲来源模式");
       clearReferenceStems(id, entry);
-      return task.extractReference(reading, { bpm, meter, downbeat_seconds }, mode, referenceJobs.get(id)?.signal);
+      return task.extractReference(reading, { bpm, meter, downbeat_seconds, trim_leading_silence, chords }, mode, referenceJobs.get(id)?.signal);
     }
     if (op === "saveReference") {
       const [preview, allowLowConfidence] = args;
@@ -901,8 +951,8 @@ export function installProjects(
         properties: ["openFile"],
         filters: [
           {
-            name: "参考音频",
-            extensions: ["wav", "flac", "mp3", "ogg", "m4a"],
+            name: op === "readReference" ? "参考音频或 MIDI" : "参考音频",
+            extensions: ["wav", "flac", "mp3", "ogg", "m4a", ...(op === "readReference" ? ["mid", "midi"] : [])],
           },
         ],
       });
@@ -1181,7 +1231,8 @@ export function installProjects(
           "pan",
           "note",
         ].includes(op) ||
-        (op === "checkpoints" && args[0] === "restore")
+        (op === "checkpoints" && args[0] === "restore") ||
+        (op === "commitMidi" && (value as MidiImportResult).status !== "failed")
       )
         changed(id);
       return value;
@@ -1202,7 +1253,7 @@ export function installProjects(
         if (!turns?.size) chatTurns.delete(id);
       });
   });
-  return async () => {
+  async function shutdown() {
     closing = true;
     for (const job of audioJobs.values()) job.abort.abort();
     for (const job of referenceJobs.values()) job.abort();
@@ -1217,5 +1268,12 @@ export function installProjects(
     await Promise.allSettled([...audioJobs.values()].map(job => job.work));
     await Promise.all(queues.values());
     await Promise.allSettled([...sessions.keys()].map(closeSession));
-  };
+  }
+  return Object.assign(shutdown, {
+    discardMidiImports() {
+      if (closing) return;
+      for (const id of new Set([...sessions.keys(), ...queues.keys()]))
+        void enqueue(id, async () => sessions.get(id)?.task.discardMidi()).catch(() => {});
+    },
+  });
 }

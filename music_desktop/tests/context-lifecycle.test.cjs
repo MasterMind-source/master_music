@@ -1419,6 +1419,12 @@ test("staged fork migrates edit watermarks, memory and audio sources with fresh 
     path.join(source, "references", "reference.wav"),
     "reference",
   );
+  await save(source, "workbench_state.json", {
+    schema_version: 1, task_id: path.basename(source), engine_kind: "lite", updated_at: "2026-01-01",
+    active_project_ref: fromRef, reference_bundle_id: "audio.saved", reference_preview_id: "a".repeat(64),
+  });
+  await save(source, "references/library.json", { schema_version: 1, bundles: [], calibrations: {} });
+  await save(source, "references/audio.saved.source.json", { file_name: "reference.wav" });
   await writeFile(
     path.join(source, fromRef, "artifacts", "render.wav"),
     "artifact",
@@ -1430,6 +1436,8 @@ test("staged fork migrates edit watermarks, memory and audio sources with fresh 
       project_ref: fromRef,
       artifact: "artifacts/render.wav",
     },
+    { kind: "reference", reference_path: "ref://workspace_refs/missing.wav" },
+    { kind: "reference", reference_path: "ref://workspace_refs/library.json" },
   ].map((source_locator, index) => {
     const sha256 = String(index).repeat(64);
     return {
@@ -1473,6 +1481,7 @@ test("staged fork migrates edit watermarks, memory and audio sources with fresh 
   assert.deepEqual(await load(staging, "pending-manual-edits.json"), pending);
   const forkReadings = await load(staging, "audio_readings.json");
   assert.equal(forkReadings.task_id, taskId);
+  assert.equal(forkReadings.readings.length, 2);
   assert.deepEqual(forkReadings.readings[0], readings[0]);
   assert.equal(forkReadings.readings[1].source_locator.project_ref, toRef);
   assert.equal(
@@ -1483,6 +1492,14 @@ test("staged fork migrates edit watermarks, memory and audio sources with fresh 
     await readFile(path.join(staging, toRef, "artifacts/render.wav"), "utf8"),
     "artifact",
   );
+  const forkState = await load(staging, "workbench_state.json");
+  assert.equal(forkState.task_id, taskId);
+  assert.equal(forkState.active_project_ref, toRef);
+  assert.equal(forkState.reference_bundle_id, undefined);
+  assert.equal(forkState.reference_preview_id, undefined);
+  await assert.rejects(readFile(path.join(staging, "references/library.json")), { code: "ENOENT" });
+  await assert.rejects(readFile(path.join(staging, "references/audio.saved.source.json")), { code: "ENOENT" });
+  assert.equal((await load(source, "workbench_state.json")).reference_bundle_id, "audio.saved");
 });
 
 test("the bundled stream preserves iteration and result across sync throws and stream deadlines", async () => {

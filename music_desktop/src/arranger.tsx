@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { barAt, barBeat, beatSeconds, secondsBeat } from "./transport";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
+import { barAt, barBeat, beatSeconds, secondsBeat, visibleBarlines } from "./transport";
 import type {
   AuditionLoudnessReading,
   BassComparison,
@@ -10,14 +10,16 @@ import type {
   Region,
   Checkpoint,
   ImportedSample,
+  MidiImportDraft,
+  MidiImportResult,
   ReferenceHarmonyChoice,
   ReferenceHarmonySource,
   ReferenceRange,
-  SkillSummary,
 } from "./desktop-types";
 import { AuditionNotes, auditionPoint, type AuditionNote } from "./audition-notes";
 import { PianoRoll } from "./piano-roll";
-import { ReferenceSetup } from "./reference-setup";
+import { MidiImportPanel, midiImportError } from "./midi-import-panel";
+import type { ReferenceSetup } from "./reference-setup";
 import { Icon } from "./ui-icon";
 import type { EditorSelection, MusicInvariantsView, TimelineLocation } from "./sync-types";
 export const trackShades = [
@@ -29,7 +31,7 @@ export const trackShades = [
   "#eeeeee",
 ];
 type Lane = { track: Track; clips: Clip[]; regions: Region[] };
-type Pick = { explicit?: true; track: string; clip?: string; region?: string };
+type ArrangementPick = { explicit?: true; track: string; clip?: string; region?: string };
 type Step = Record<string, unknown>;
 type Snap = "bar" | "beat" | "quarter" | "off";
 type DragPreview = {
@@ -156,8 +158,9 @@ export function Arranger({
   onAdd,
   onRebind,
   onUseAuditionNote,
-  onSkillsChanged,
-  onOpenSkillSettings,
+  referenceOpen,
+  onReference,
+  renderReferenceDock,
 }: {
   id: string;
   generation: number;
@@ -167,8 +170,10 @@ export function Arranger({
   onAdd: () => void;
   onRebind: (t: Track) => void;
   onUseAuditionNote: (text: string) => void;
-  onSkillsChanged?: (skills: SkillSummary[]) => void;
-  onOpenSkillSettings?: () => void;
+  referenceOpen: boolean;
+  onReference: (trigger: HTMLButtonElement) => void;
+  renderReferenceDock?: (props: Pick<ComponentProps<typeof ReferenceSetup>,
+    "audio" | "stemAudio" | "revision" | "isEmptyProject" | "renderRange" | "onPlay" | "onImported" | "onSaved">) => ReactNode;
 }) {
   const [lanes, setLanes] = useState<Lane[]>([]),
     [rev, setRev] = useState(0),
@@ -180,7 +185,7 @@ export function Arranger({
       return {};
     }
   });
-  const [pick, setPick] = useState<Pick | undefined>(saved.pick),
+  const [pick, setPick] = useState<ArrangementPick | undefined>(saved.pick),
     [editing, setEditing] = useState(false),
     [zoom, setZoom] = useState<number>(saved.zoom ?? 18);
   useEffect(() => {
@@ -192,7 +197,12 @@ export function Arranger({
   const [origin, setOrigin] = useState<number>(saved.origin ?? 0),
     [head, setHead] = useState<number>(saved.head ?? 0);
   const [snapMode, setSnapMode] = useState<Snap>("quarter");
-  const [popover, setPopover] = useState<"timeline" | "checkpoints" | "velocity" | "bass" | "reference">();
+  const [popover, setPopover] = useState<"timeline" | "checkpoints" | "velocity" | "bass">();
+  const [midiDraft, setMidiDraft] = useState<MidiImportDraft>();
+  const [midiOpening, setMidiOpening] = useState(false);
+  const [fitImported, setFitImported] = useState(false);
+  const midiRequest = useRef<Promise<MidiImportDraft | null> | null>(null);
+  const midiTrigger = useRef<HTMLElement | null>(null);
   const [checkpoints, setCheckpoints] = useState<Checkpoint[]>([]);
   const [restoreId, setRestoreId] = useState<string>();
   function snap(value: number) {
@@ -240,6 +250,7 @@ export function Arranger({
   const [rangePreview, setRangePreview] = useState<[number, number]>();
   const audio = useRef<HTMLAudioElement>(null);
   const referenceAudio = useRef<HTMLAudioElement>(null);
+  const referenceStemAudio = useRef<HTMLAudioElement>(null);
   const [playing, setPlaying] = useState(false);
   const [transport, setTransport] = useState<{ range: [number, number]; loop: boolean }>(() => {
     try {
@@ -766,9 +777,15 @@ export function Arranger({
       viewport.current.scrollLeft = limited * zoom;
     }
   }
-  function fitSong() {
+  const fitSong = useCallback(() => {
     setZoomSmooth(fitZoomTarget, 0);
-  }
+  }, [fitZoomTarget, setZoomSmooth]);
+  useLayoutEffect(() => {
+    if (!fitImported) return;
+    fitSong();
+    if (viewport.current) viewport.current.scrollTop = 0;
+    setFitImported(false);
+  }, [fitImported, fitSong]);
   useEffect(() => {
     const canvas = minimap.current;
     const graph = canvas?.getContext("2d");
@@ -808,42 +825,19 @@ export function Arranger({
     g.fillStyle = "#e4e4e4";
     g.fillRect(0, top - 1, w, 1);
     g.font = "600 11px ui-monospace, SFMono-Regular, Menlo, monospace";
-    const meters = timeline?.meter_map?.length
-      ? timeline.meter_map
-      : [
-          {
-            beat: 0,
-            numerator: timeline?.numerator ?? 4,
-            denominator: timeline?.denominator ?? 4,
-          },
-        ];
-    let bar = 1;
-    for (let i = 0; i < meters.length; i++) {
-      const m = meters[i],
-        end = Math.min(
-          origin + (w - left) / zoom,
-          meters[i + 1]?.beat ?? Infinity,
-        );
-      const step = (m.numerator * 4) / m.denominator,
-        skipped = Math.max(
-          0,
-          Math.ceil((Math.min(origin, end) - m.beat) / step),
-        );
-      const barPixels = step * zoom;
+    const rulerTimeline = timeline ?? { bpm: 120, sample_rate: 48000, numerator: 4, denominator: 4 };
+    for (const { bar, beat, length } of visibleBarlines(rulerTimeline, origin, origin + (w - left) / zoom)) {
+      const barPixels = length * zoom;
       const labelStride = barLabelStride(barPixels);
       const lineStride = barPixels < 5 ? labelStride : 1;
-      bar += skipped;
-      for (let beat = m.beat + skipped * step; beat < end; beat += step) {
-        const currentBar = bar++;
-        const x = left + (beat - origin) * zoom;
-        if ((currentBar - 1) % lineStride === 0) {
-          g.fillStyle = "#e4e4e4";
-          g.fillRect(x, 0, 1, h);
-        }
-        if ((currentBar - 1) % labelStride === 0) {
-          g.fillStyle = "#727272";
-          g.fillText(String(currentBar), x + 5, 17);
-        }
+      const x = left + (beat - origin) * zoom;
+      if (bar % lineStride === 0) {
+        g.fillStyle = "#e4e4e4";
+        g.fillRect(x, 0, 1, h);
+      }
+      if (bar % labelStride === 0) {
+        g.fillStyle = "#727272";
+        g.fillText(String(bar + 1), x + 5, 17);
       }
     }
     if (timeline) {
@@ -1403,6 +1397,62 @@ export function Arranger({
         setPick({ explicit: true, track: result.track_id, region: result.region_id });
     });
   }
+  const discardMidiRequest = useCallback(() => {
+    const request = midiRequest.current;
+    midiRequest.current = null;
+    if (!request) return Promise.resolve();
+    return request.then(draft =>
+      draft ? window.desktop.discardMidi(id, draft.preview.staged_ref) : undefined, () => {});
+  }, [id]);
+  useEffect(() => () => { void discardMidiRequest().catch(() => {}); }, [discardMidiRequest]);
+  function restoreMidiFocus() {
+    requestAnimationFrame(() => {
+      if (midiRequest.current) return;
+      const trigger = midiTrigger.current;
+      if (trigger?.isConnected && trigger.getClientRects().length) trigger.focus();
+      else canvas.current?.focus();
+    });
+  }
+  async function openMidi(trigger: HTMLElement | null, file?: File) {
+    if (locked.current || midiRequest.current) return;
+    midiTrigger.current = trigger;
+    setMidiOpening(true);
+    setError("");
+    const request = file ? window.desktop.dropMidi(id, file) : window.desktop.pickMidi(id);
+    midiRequest.current = request;
+    let draft: MidiImportDraft | null = null;
+    try {
+      draft = await request;
+      if (midiRequest.current !== request || !draft) return;
+      setPopover(undefined);
+      setMenu("");
+      setClipMenu(undefined);
+      setMidiDraft(draft);
+    } catch (cause) {
+      if (midiRequest.current === request) setError(midiImportError(cause));
+    } finally {
+      if (midiRequest.current === request) {
+        setMidiOpening(false);
+        if (!draft) {
+          midiRequest.current = null;
+          restoreMidiFocus();
+        }
+      }
+    }
+  }
+  function closeMidi() {
+    void discardMidiRequest().catch(cause => { if (alive.current) setError(midiImportError(cause)); });
+    setMidiDraft(undefined);
+    restoreMidiFocus();
+  }
+  async function midiImported(result: MidiImportResult) {
+    await refresh().catch(cause => { if (alive.current) setError(midiImportError(cause)); });
+    if (!alive.current) return;
+    setEditing(false);
+    if (result.track_ids[0]) setPick({ track: result.track_ids[0] });
+    setFitImported(true);
+    closeMidi();
+  }
   async function listCheckpoints() {
     try {
       const { checkpoints } = await window.desktop.checkpoints(id, "list");
@@ -1448,7 +1498,7 @@ export function Arranger({
         e.defaultPrevented ||
         e.keyCode === 229 ||
         document.querySelector("dialog[open]") ||
-        target?.closest(".sound-browser") ||
+        target?.closest(".sound-browser,.reference-setup") ||
         target?.closest("input,textarea,select") ||
         target?.closest<HTMLElement>("[contenteditable]")?.isContentEditable
       )
@@ -1593,6 +1643,7 @@ export function Arranger({
     return () => document.removeEventListener("pointerdown", dismiss);
   }, [clipMenu]);
   return (
+    <>
     <section
       className="arranger"
       aria-busy={busy}
@@ -1755,33 +1806,13 @@ export function Arranger({
             </form>
           )}
         </div>
-        <div className="transport-popover-anchor">
-          <button disabled={busy || rendering} aria-expanded={popover === "reference"}
-            onClick={() => setPopover(current => current === "reference" ? undefined : "reference")}>
-            参考曲
-          </button>
-          <ReferenceSetup
-            id={id}
-            open={popover === "reference"}
-            audio={referenceAudio}
-            revision={rev}
-            isEmptyProject={lanes.length === 0}
-            renderRange={transport.range}
-            onPlay={() => audio.current?.pause()}
-            onImported={() => void loadArrangement(++requests.current)}
-            onUseAuditionNote={onUseAuditionNote}
-            onSkillsChanged={onSkillsChanged}
-            onOpenSkillSettings={onOpenSkillSettings}
-            onSaved={bundle => {
-              setBassReferenceId(bundle);
-              setBassReferenceStart("1");
-              setBassStatus("参考曲已保存，可从「重编贝斯」生成候选。");
-              setPopover(current => current === "reference"
-                ? (bassTrack && transport.range[1] - transport.range[0] < 8 ? "bass" : undefined)
-                : current);
-            }}
-          />
-        </div>
+        <button type="button" data-reference-trigger disabled={busy || rendering} aria-expanded={referenceOpen}
+          aria-controls={referenceOpen ? "reference-dock" : undefined} onClick={event => {
+            setPopover(undefined);
+            onReference(event.currentTarget);
+          }}>
+          参考曲
+        </button>
         <div className="transport-popover-anchor">
           <button
             disabled={busy || rendering || !bassTrack || transport.range[1] - transport.range[0] >= 8}
@@ -1944,6 +1975,8 @@ export function Arranger({
         >
           导入采样
         </button>
+        <button type="button" disabled={busy || midiOpening || !!midiDraft}
+          onClick={event => void openMidi(event.currentTarget)}>导入 MIDI</button>
         <div className="transport-popover-anchor">
           <button
             aria-expanded={popover === "checkpoints"}
@@ -2334,6 +2367,7 @@ export function Arranger({
             loop={transport.loop}
             onPlay={() => {
               referenceAudio.current?.pause();
+              referenceStemAudio.current?.pause();
               setPlaying(true);
             }}
             onPause={() => setPlaying(false)}
@@ -2547,6 +2581,20 @@ export function Arranger({
         className="timeline"
         style={{ ["--track-header-width" as string]: `${headerWidth}px` }}
         aria-label="多轨时间线"
+        onDragOver={event => {
+          if (!event.dataTransfer.types.includes("Files")) return;
+          event.preventDefault();
+          event.dataTransfer.dropEffect = busy || midiOpening || midiDraft ? "none" : "copy";
+        }}
+        onDrop={event => {
+          if (!event.dataTransfer.types.includes("Files")) return;
+          event.preventDefault();
+          const file = event.dataTransfer.files[0];
+          if (!file || !/\.midi?$/i.test(file.name)) return;
+          setPreview(undefined);
+          const focused = document.activeElement;
+          void openMidi(focused instanceof HTMLElement && focused !== document.body ? focused : canvas.current, file);
+        }}
       >
         <div ref={trackHeadersRef} className="track-headers">
           <div className="ruler-label">音轨</div>
@@ -2730,7 +2778,8 @@ export function Arranger({
             width={w}
             height={h}
             onDragOver={(e) => {
-              if (!e.dataTransfer.types.includes("Files") || busy) return;
+              if (!e.dataTransfer.types.includes("Files") || busy || midiOpening || midiDraft ||
+                  Array.from(e.dataTransfer.items).some(item => item.type.includes("midi"))) return;
               e.preventDefault();
               e.dataTransfer.dropEffect = "copy";
               const { i, beat } = hit(e);
@@ -2747,8 +2796,10 @@ export function Arranger({
               e.preventDefault();
               setPreview(undefined);
               const file = e.dataTransfer.files[0];
+              if (file && /\.midi?$/i.test(file.name)) return;
+              if (busy || midiOpening || midiDraft) return;
               if (!file || !/\.(wav|flac)$/i.test(file.name)) {
-                setError("请选择 WAV 或 FLAC 采样");
+                setError("请选择 MIDI、WAV 或 FLAC 文件");
                 return;
               }
               const { l, beat } = hit(e);
@@ -3084,7 +3135,7 @@ export function Arranger({
             (barAt(timeline!, clip.start + clip.length - 0.00001) + 1) +
             " 小节"
           }
-          beatsPerBar={(timeline!.numerator * 4) / timeline!.denominator}
+          timeline={timeline!}
           key={lane.track.track_id + ":" + clip.clip_id}
           clip={clip}
           invariants={invariants}
@@ -3111,6 +3162,23 @@ export function Arranger({
           }}
         />
       )}
+      {midiDraft && <MidiImportPanel id={id} draft={midiDraft} close={closeMidi} imported={midiImported} />}
     </section>
+    {renderReferenceDock?.({
+      audio: referenceAudio,
+      stemAudio: referenceStemAudio,
+      revision: rev,
+      isEmptyProject: lanes.length === 0,
+      renderRange: transport.range,
+      onPlay: () => audio.current?.pause(),
+      onImported: () => { if (alive.current) void loadArrangement(++requests.current); },
+      onSaved: bundle => {
+        if (!alive.current) return;
+        setBassReferenceId(bundle);
+        setBassReferenceStart("1");
+        setBassStatus("参考曲已保存，可从「重编贝斯」生成候选。");
+      },
+    })}
+    </>
   );
 }

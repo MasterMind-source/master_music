@@ -508,7 +508,12 @@ test("V3.6 real Lite MCP commands learn golden WAV profiles, publish SMF1 and re
     assert.equal((learnedForm.result as any).saved, false);
     await run("learn-audio", "last form=golden-form");
     assert.match(notices.at(-2)!.message, /风格预览/u);
-    assert.match(notices.at(-1)!.message, /曲式失败.*low_confidence_form_requires_review/u);
+    assert.match(notices.at(-1)!.message, /曲式已保存 golden-form[\s\S]*fixed_bar_grid_from_calibration/u);
+    const strictForm = await port.invoke({ operation: "style", input: { action: "learn_form_audio", reference_path,
+      expected_sha256: entry.sha256, overrides: { bpm: 120, meter: { numerator: 4, denominator: 4 } },
+      save_as: "strict-form", min_confidence: 1 } });
+    assert.equal(strictForm.status, "failed");
+    assert.equal(strictForm.error_code, "low_confidence_form_requires_review");
     notices.length = 0;
     await run("transcribe", "last provider=auto");
     await assert.rejects(stat(join(workspace, "transcriptions")), { code: "ENOENT" });

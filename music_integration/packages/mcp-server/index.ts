@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs';
+import { z } from 'zod';
 import path from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { engineLifecycle } from '../core/engine-adapter.js';
@@ -27,13 +28,18 @@ const descriptions: Record<string, string> = {
   music_project: 'Manage projects and timelines. On an empty Lite project, omit a tempo or meter map to preserve it, pass [] to clear it, or supply a replacement starting at beat 0.',
   music_inspect: 'Inspect a project. Use summary with include_clips=true for per-track clip geometry, or clips with track_ids for multiple tracks in project order.',
   music_mix: 'Update track or master mix. Lite supports attaching, setting and removing delay and stereo chorus. Automation merges by parameter lane. Empty points clear a lane. Gain and pan automation override static settings from their first point onward.',
+  music_style: 'Reference bundles: learn_reference_bundle accepts staged_ref with source_sha256 for MIDI. Recompute from preview_id or bundle_id with midi_overrides. Import via import_reference_tracks outside batches.',
+  music_arrange: 'Arrange tracks. Outside batches, preview_midi accepts only a task staged_ref and source_sha256 as source. Echo selection, options, preview_id and expected_revision with a new UUID v4 import_id for import_midi. Retry lost responses unchanged.',
   music_revise: 'Revise MIDI. Lite strum, velocity_curve, and groove_shift edit flat tracks and Clips through undoable note transactions.',
 };
 
 for (const name of activeToolNames) {
+  const schema = toolSchemas[name]!;
+  // Preserve unknown fields until the action-specific MIDI allowlist has run.
+  const inputSchema = (name === 'music_arrange' || name === 'music_style') && schema instanceof z.ZodObject ? schema.passthrough() : schema;
   server.registerTool(
     name,
-    { description: descriptions[name] ?? `Music integration tool ${name}`, inputSchema: toolSchemas[name]! },
+    { description: descriptions[name] ?? `Music integration tool ${name}`, inputSchema },
     async (args: any, extra: { signal?: AbortSignal }) => {
       try {
         const result = await service.invoke(name, args, extra.signal);

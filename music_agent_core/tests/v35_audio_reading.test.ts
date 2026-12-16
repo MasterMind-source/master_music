@@ -13,6 +13,7 @@ import { createPiMusicInteractiveSession } from "../packages/pi-core/src/music-t
 import { RuntimeEngine } from "../packages/runtime-core/src/runtime.ts";
 import { compactToolPayload } from "../packages/pi-core/src/context-optimizer.ts";
 import { createMusicToolExecutor, isReadOnlyMusicTool, syncMusicMemoryFromResult, V2_MUSIC_TOOL_NAMES, v2ToolSchemas } from "../packages/pi-core/src/v2-tools-contract.ts";
+import { parseReadingOverrides } from "../packages/pi-core/src/audio-reading-card.ts";
 import { WorkbenchCommands } from "../packages/pi-core/src/workbench-commands.ts";
 import { normalizeAudioPathsInPrompt } from "../packages/runtime-core/src/audio-reference.ts";
 import { AudioReadingStore } from "../packages/runtime-core/src/audio-reading-store.ts";
@@ -91,6 +92,21 @@ test("V3.5 keeps 10 tools and isolates success, timeout, cancellation and batch 
     assert.deepEqual(memory.snapshot(), before);
   }
   assert.equal(changes, 0);
+});
+
+test("all reference meters are accepted consistently by chat calibration and the tool schema", () => {
+  const { meter_hint } = v2ToolSchemas.music_analyze.properties as {
+    meter_hint: { oneOf: Array<{ properties: { numerator: { enum: number[] }; denominator: { const: number } } }> };
+  };
+  const schemaMeters = meter_hint.oneOf.flatMap(({ properties }) =>
+    properties.numerator.enum.map(numerator => `${numerator}/${properties.denominator.const}`));
+  const meters = ["2/4", "3/4", "4/4", "5/4", "6/8", "7/8", "12/8"];
+  assert.deepEqual(schemaMeters, meters);
+  for (const meter of meters) {
+    const [numerator, denominator] = meter.split("/").map(Number);
+    assert.deepEqual(parseReadingOverrides(`meter=${meter}`).meter, { numerator, denominator });
+  }
+  assert.throws(() => parseReadingOverrides("meter=5/8"), /拍号支持/);
 });
 
 test("V3.5 MCP port keeps cache isolated and sends reference calls without session_id", async () => {
@@ -213,12 +229,12 @@ test("V3.5 current uses the full mix after MIDI, stems or range exports and cali
   assert.deepEqual(calls.at(-1), { mode: "audio_read", artifact: mixArtifact });
   assert.match(notices.at(-2)!, /revision 7.*revision 8/u);
   assert.equal(commands.status.revision, 8);
-  await run('fix last bpm=117 key="D minor" meter=3/4');
+  await run('fix last bpm=117 key="D minor" meter=7/8');
   assert.match(notices.at(-1)!, /带新的 bpm_hint \/ meter_hint 重读/u);
   await commands.observe("music_analyze", source, response(report(), 1000));
   await run("list");
-  assert.match(notices.at(-1)!, /已校准 117 BPM · D minor · 3\/4/u);
-  assert.match(await commands.readingOverridesContext() ?? "", /"bpm":117/u);
+  assert.match(notices.at(-1)!, /已校准 117 BPM · D minor · 7\/8/u);
+  assert.match(await commands.readingOverridesContext() ?? "", /"bpm":117.*"meter":\{"numerator":7,"denominator":8\}/u);
   const entry = await store.find("aaa");
   assert.equal(entry?.user_overrides?.bpm, 117);
   assert.equal((await stat(store.filePath)).mode & 0o777, 0o600);

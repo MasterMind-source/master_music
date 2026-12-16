@@ -1,10 +1,15 @@
-import { ReferenceImportReceipts, referenceImportDigest, referenceImportTrackDigest, referenceImportTimelineDigest, type ReferenceImportPlan } from '../core/reference-import-receipts.js';
+import { midiOverridesSchema, extractMidiReference, midiSkillDraft } from '../core/midi-reference.js';
+import { calibrateSmf } from '../core/midi-io.js';
+import { stagedMidiRef } from '../core/midi-staging.js';
+import { planMidiImport } from '../core/midi-import.js';
+import { matchImportReceipt, ReferenceImportReceipts, referenceImportDigest, referenceImportTrackDigest, referenceImportTimelineDigest, type ReferenceImportPlan } from '../core/reference-import-receipts.js';
 import { sourceModeSchema } from '../core/amt-protocol.js';
 import { balanceOption } from '../core/balance-option.js';
 import { phraseConnection } from '../core/phrase-connection.js';
 import { presetIndex } from '../core/sound-capabilities.js';
 import { compareMotifs } from '../core/motif-comparison.js';
-import { ReferenceBundleLibrary, exportReferenceFactSkillDraft, extractReferenceBundle, referenceCalibrationSchema, referenceIdSchema } from '../core/reference-bundle.js';
+import { isAudioReference, ReferenceBundleLibrary, exportReferenceFactSkillDraft, extractReferenceBundle, referenceCalibrationSchema, referenceIdSchema } from '../core/reference-bundle.js';
+import { hasReferenceHarmonyEvidence } from '../core/reference-facts.js';
 import { referencePackMetadataSchema, suggestInstallablePacks, suggestReferencePacks, type ReferencePackMetadata } from '../core/reference-palette.js';
 import { loadOpenSoundIndex } from '../core/open-sound-index.js';
 import { SoundCapabilityIndex } from '../core/sound-capabilities.js';
@@ -193,7 +198,7 @@ const audioAnalysisFields = {
 const audioLearningActions = ['learn_audio', 'learn_form_audio', 'learn_reference_bundle'] as const;
 const referenceTrackImportSchema = z.object({
   import_id: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/),
-  track_indexes: z.array(z.number().int().min(0).max(15)).min(1).max(16)
+  track_indexes: z.array(z.number().int().nonnegative()).min(1).max(64)
     .refine(indexes => new Set(indexes).size === indexes.length),
   insert_beat: z.number().finite().nonnegative().max(1e6).default(0),
   apply_tempo_map: z.boolean().default(false),
@@ -203,7 +208,8 @@ const referenceActions = ['learn_reference_bundle', 'save_reference_bundle', 'li
 const audioModes = ['audio_read', 'audio_transcribe'] as const;
 type AudioOperation = typeof audioLearningActions[number] | typeof audioModes[number];
 
-function audioOperation(tool: string, input?: { action?: string; mode?: string }): AudioOperation | undefined {
+function audioOperation(tool: string, input?: { action?: string; mode?: string; staged_ref?: string; midi_overrides?: unknown }): AudioOperation | undefined {
+  if (input?.action === 'learn_reference_bundle' && (input.staged_ref !== undefined || input.midi_overrides !== undefined)) return undefined;
   if (tool === 'music_style' && audioLearningActions.includes(input?.action as any)) {
     return input!.action as AudioOperation;
   }
@@ -234,7 +240,7 @@ function checkBatchSteps(steps: unknown[], explicitCopyTargets = false): void {
     const { steps: nested, action, mode } = args;
     const blocked = audioOperation(selected, { action, mode }) ??
       (selected === 'music_style' && (referenceActions.includes(action) || action === 'import_reference_tracks') ||
-        selected === 'music_arrange' && ['rearrange_with_style', 'preview_bass_range', 'apply_bass_preview', 'discard_bass_preview'].includes(action) ? action : undefined);
+        selected === 'music_arrange' && ['preview_midi', 'import_midi', 'rearrange_with_style', 'preview_bass_range', 'apply_bass_preview', 'discard_bass_preview'].includes(action) ? action : undefined);
     if (blocked) throw new IntegrationError('invalid_input', blocked + '_not_supported_in_batch');
     if (selected === 'music_batch' && Array.isArray(nested)) {
       for (const child of nested) stack.push(child);
@@ -274,6 +280,7 @@ function referenceHarmonyRanges(bars: readonly { index: number; chord: string }[
   const ranges: { start_bar: number; end_bar: number }[] = [];
   for (const bar of [...bars].sort((a, b) => a.index - b.index)) {
     if (!bar.chord.trim() || bar.chord === 'N') continue;
+    try { parseChordSymbol(bar.chord); } catch { continue; }
     const last = ranges.at(-1);
     if (last?.end_bar === bar.index) last.end_bar = bar.index + 1;
     else ranges.push({ start_bar: bar.index, end_bar: bar.index + 1 });
@@ -351,7 +358,7 @@ function lifecycleAction(name: string, action?: string): string | undefined {
 
 function isWriteTool(name: string, input: any): boolean {
   switch (name) {
-    case 'music_arrange': return !['preview_bass_range', 'discard_bass_preview'].includes(input.action);
+    case 'music_arrange': return !['preview_midi', 'preview_bass_range', 'discard_bass_preview'].includes(input.action);
     case 'music_project': return input.action !== 'checkpoint_list';
     case 'music_sound':
       return ['register', 'update', 'remove', 'bind', 'preview',
@@ -530,6 +537,7 @@ export class MusicService {
   private referencedSessionId?: string;
   private closedSession?: string;
   private lastBlueprint?: { sessionId: string; revision: number; blueprint: StyleBlueprint };
+  private readonly midiPreviewKey = crypto.randomBytes(32);
   private readonly operationCache = new Map<string, OperationEntry>();
   private readonly arrangerOperations = new Map<string, OperationEntry>();
   private arrangerOperationSession?: string;
@@ -585,6 +593,7 @@ export class MusicService {
 
   private async referenceHarmony(scope: ReferenceHarmonyScope, barCount: number): Promise<ReferenceHarmony> {
     const bundle = await this.referenceBundles.get(scope.bundle_id);
+    if (!isAudioReference(bundle)) throw new IntegrationError('precondition', 'audio_reference_required');
     const { manifest, skeleton, style } = bundle;
     if (manifest.validity !== 'valid' || manifest.calibration.revision !== scope.calibration_revision) {
       throw new IntegrationError('conflict', 'bass_preview_reference_changed', false, 'select_a_current_reference_bundle');
@@ -852,17 +861,20 @@ export class MusicService {
     if (relPath.startsWith('transcriptions/')) {
       return this.sandbox.readAuthorizedTranscriptionMidi(relPath, input.expected_midi_sha256);
     }
+    if (path.win32.isAbsolute(relPath) || path.posix.isAbsolute(relPath))
+      throw new IntegrationError('invalid_input', 'workspace_path_unsafe');
+    let data: Buffer | undefined;
     if (input.session_id || this.currentSessionId()) {
-      try {
-        const sid = this.sid(input);
-        const sessFile = this.sandbox.safeArtifact(sid, relPath);
-        return await fs.readFile(sessFile);
-      } catch {
-        // Fall back to workspace-level relative path
-      }
+      const file = this.sandbox.safeArtifact(this.sid(input), relPath);
+      data = await fs.readFile(file).catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+        return undefined;
+      });
     }
-    const wsFile = this.sandbox.safeWorkspaceFile(relPath);
-    return await fs.readFile(wsFile);
+    data ??= await fs.readFile(this.sandbox.safeWorkspaceFile(relPath));
+    if (input.expected_midi_sha256 && crypto.createHash('sha256').update(data).digest('hex') !== input.expected_midi_sha256.toLowerCase())
+      throw new IntegrationError('conflict', 'expected_midi_sha256_mismatch');
+    return data;
   }
 
   private async handleSemanticRevise(input: any): Promise<any> {
@@ -2266,12 +2278,13 @@ export class MusicService {
     }
     const mix = buildSoundboxMixPlan(spec, plans, blueprint);
     const balanceId = input.balance_from_bundle_id ?? recipe.mix_layer.balance_from_bundle_id;
-    const bundles = balanceId ? [] : (await this.referenceBundles.list()).filter(({ manifest }) => manifest.validity === 'valid');
+    const bundles = balanceId ? [] : (await this.referenceBundles.list()).filter(isAudioReference).filter(({ manifest }) => manifest.validity === 'valid');
     const sectionStyles = new Set(Object.values(recipe.section_overrides ?? {}).flatMap((override) => override.style_id ?? []));
     const bundle = balanceId ? await this.referenceBundles.get(balanceId) :
       bundles.find(({ manifest }) => manifest.style_id === recipe.harmony_layer.style_id) ??
       bundles.find(({ manifest }) => manifest.form_id === recipe.form_layer.form_id) ??
       bundles.find(({ manifest }) => Object.hasOwn(pattern_arrangers, manifest.arranger_id) || sectionStyles.has(manifest.style_id));
+    if (bundle && !isAudioReference(bundle)) throw new IntegrationError('precondition', 'audio_reference_required');
     if (bundle?.manifest.validity === 'invalidated') throw new IntegrationError('precondition', 'reference_bundle_invalidated');
     const calibrate = !!balanceId || !!bundle || recipe.mix_layer.calibrate_band === true;
     const tracks = plans.map(({ track, track_id, channel, binding, role }) => {
@@ -2373,6 +2386,113 @@ export class MusicService {
     });
   }
 
+  private async reconcileImport(receipts: ReferenceImportReceipts, plan: ReferenceImportPlan) {
+    const actual = (await this.adapter.call('project_dump', {}).catch(() => undefined))?.project;
+    if (!actual) return { status: 'uncertain' as const, track_ids: [], tempo_map_applied: false };
+    const match = matchImportReceipt(plan, actual);
+    if (match.status === 'succeeded' && plan.committedRevision === undefined) {
+      plan.committedRevision = this.adapter.getRevision();
+      await receipts.write(plan, true).catch(() => {}); // The pending receipt remains recoverable.
+    }
+    return match;
+  }
+
+  private async midiImport(input: {
+    staged_ref: string; source_sha256: string; preview_id?: string; import_id?: string; expected_revision?: number;
+    track_indexes?: number[]; timeline_policy?: 'keep' | 'apply'; trim_leading_silence?: boolean;
+  }, signal?: AbortSignal) {
+    const projectPath = this.adapter.getProjectPath();
+    const session_id = this.currentSessionId();
+    if (!projectPath || !session_id || this.adapter.getEngineKind() !== 'lite')
+      throw new IntegrationError('precondition', 'midi_import_requires_open_lite_project');
+    const { staged_ref, source_sha256, preview_id, import_id, expected_revision, track_indexes,
+      timeline_policy = 'keep', trim_leading_silence = false } = input;
+    const source = { staged_ref, source_sha256 };
+    const store = this.sandbox.midiStaging();
+    const options = { ...source, timeline_policy, trim_leading_silence };
+    const signature = referenceImportDigest(requestSignature(['import_midi', preview_id, expected_revision, track_indexes, options]));
+    const receipts = import_id ? new ReferenceImportReceipts(this.sandbox.root, projectPath, import_id) : undefined;
+    const finish = async (plan: ReferenceImportPlan, replay: boolean, uncertain = false) => {
+      const match = await this.reconcileImport(receipts!, plan);
+      const result = { ...match, import_id, source_revision: expected_revision, session_id,
+        revision: this.adapter.getRevision(), committed_revision: plan.committedRevision };
+      if (match.status !== 'succeeded') {
+        if (uncertain || match.status === 'uncertain') {
+          this.recoveryRequired = true;
+          return { ...result, status: 'uncertain', recovery_condition: 'RECOVERY_REQUIRED' };
+        }
+        return { ...result, partial_failure: match.status === 'partial', recovery_hint: 'preview_again_with_new_import_id' };
+      }
+      const state = await this.summary().catch(() => undefined);
+      if (!state) {
+        this.recoveryRequired = true;
+        return { ...result, status: 'uncertain', recovery_condition: 'RECOVERY_REQUIRED' };
+      }
+      const cleanup_pending = await store.discard(source).then(() => false, () => true);
+      return { ...result, idempotent_replay: replay, cleanup_pending,
+        tracks: state.tracks, timeline: state.timeline, meter_map_applied: match.tempo_map_applied };
+    };
+    // A retry must work after cleanup and after reopening, without another merge.
+    const previous = await receipts?.read();
+    if (previous) {
+      if (previous.signature !== signature) throw new IntegrationError('conflict', 'midi_import_id_already_used');
+      return finish(previous, true);
+    }
+    this.adapter.checkRevision(expected_revision);
+    if (!this.adapter.supportsUndoableProjectMerge())
+      throw new IntegrationError('unavailable', 'undoable_project_merge_unavailable');
+    const midi = parseMidiBuffer(await store.read(source), trim_leading_silence ? { trim_leading_silence: 'first_note' } : {});
+    const catalog = await this.adapter.call('sound_catalog');
+    // summary() exposes Integration's revision, not the Engine fence needed by project_apply.
+    const state = await this.adapter.call('session_summary', { include_notes: false });
+    if (!Number.isSafeInteger(state.revision) || state.revision < 0)
+      throw new IntegrationError('precondition', 'engine_revision_required');
+    const revision = this.adapter.getRevision();
+    const plan = planMidiImport(midi, catalog.resources, state.tracks.length, { track_indexes, timeline_policy });
+    const indexes = plan.selected.map(t => t.logical_track);
+    const token = crypto.createHmac('sha256', this.midiPreviewKey).update(requestSignature([
+      projectPath, session_id, revision, state.revision, options, plan.selected,
+    ])).digest('hex');
+    if (!receipts || !import_id) {
+      return this.sandbox.sanitize({
+        report_kind: 'midi_preview', ...options, session_id, revision, expected_revision: revision, preview_id: token,
+        track_indexes: indexes, logical_tracks: plan.logical_tracks, project_track_count: state.tracks.length,
+        format: midi.format, ticks_per_quarter: midi.ticks_per_quarter, physical_track_count: midi.physical_track_count,
+        time_maps: plan.maps, tempo_map_count: plan.maps.tempo_map.length, meter_map_count: plan.maps.meter_map.length,
+        leading_silence: trim_leading_silence ? midi.trim_offset : midi.first_note, trim_offset: midi.trim_offset,
+        grid_alignment: midi.grid_alignment, bars: midi.bars.length, total_beats: midi.total_beats,
+        missing_instrument_indexes: plan.selected.filter(t => !t.instrument).map(t => t.logical_track),
+      });
+    }
+    if (preview_id !== token) throw new IntegrationError('conflict', 'midi_preview_mismatch');
+    const { receipt, uncertain } = await this.mergeMidi(plan.tracks(import_id), plan.timeline, state.revision,
+      expected_revision!, receipts, signature, signal);
+    return finish(receipt, false, uncertain);
+  }
+
+  private async mergeMidi(tracks: ReturnType<ReturnType<typeof planMidiImport>['tracks']>,
+    timeline: ReturnType<typeof planMidiImport>['timeline'], engineRevision: number, expected_revision: number,
+    receipts: ReferenceImportReceipts, signature: string, signal?: AbortSignal) {
+    const receipt: ReferenceImportPlan = {
+      signature, digestVersion: 2,
+      tracks: tracks.map(track => ({ id: track.track_id, digest: referenceImportTrackDigest(track, true) })),
+      ...(timeline ? { timeline: referenceImportTimelineDigest(timeline) } : {}),
+    };
+    signal?.throwIfAborted();
+    await receipts.write(receipt, false);
+    try {
+      await this.adapter.call('project_apply', { mode: 'merge', record_undo: true,
+        expected_engine_revision: engineRevision, project: { tracks, ...(timeline ? { timeline } : {}) },
+      }, expected_revision, undefined, 60_000);
+    } catch (error) {
+      if (error instanceof IntegrationError && ['uncertain', 'partial_failure'].includes(error.category))
+        return { receipt, uncertain: true };
+      await receipts.discard();
+      throw error;
+    }
+    return { receipt, uncertain: false };
+  }
+
   private async importReferenceTracks(input: {
     preview_id?: string; bundle_id?: string; reference_import: z.infer<typeof referenceTrackImportSchema>;
     expected_revision: number;
@@ -2390,31 +2510,44 @@ export class MusicService {
       ({ status, ...(status === 'partial' ? { partial_failure: true } : {}),
         import_id, source_revision: input.expected_revision, revision, track_ids, tempo_map_applied });
     const reconcile = async (plan: ReferenceImportPlan) => {
-      const actual = (await this.adapter.call('project_dump', {}).catch(() => undefined))?.project;
-      if (!actual) return result('uncertain', [], false);
-      const trackIds: string[] = [];
-      let present = false;
-      for (const wanted of plan.tracks) {
-        const found = actual.tracks.find((track: { track_id: string }) => track.track_id === wanted.id);
-        if (!found) continue;
-        present = true;
-        if (referenceImportTrackDigest(found) === wanted.digest) trackIds.push(wanted.id);
-      }
-      const tempoApplied = !!plan.timeline && referenceImportTimelineDigest(actual.timeline) === plan.timeline;
-      if (trackIds.length === plan.tracks.length && (!plan.timeline || tempoApplied)) {
-        plan.committedRevision ??= this.adapter.getRevision();
-        await receipts.write(plan, true).catch(() => {}); // The pending receipt can still be reconciled.
-        return result('succeeded', trackIds, tempoApplied, plan.committedRevision);
-      }
-      return result(present || tempoApplied ? 'partial' : 'failed', trackIds, tempoApplied);
+      const match = await this.reconcileImport(receipts, plan);
+      return { ...result(match.status, match.track_ids, match.tempo_map_applied,
+        match.status === 'succeeded' ? plan.committedRevision : undefined),
+        ...(previous && match.status === 'succeeded' && !reconcile_only ? { idempotent_replay: true } : {}) };
     };
-    if (previous?.committedRevision !== undefined && !reconcile_only)
-      return { ...result('succeeded', previous.tracks.map(track => track.id), !!previous.timeline, previous.committedRevision), idempotent_replay: true };
     if (previous) return reconcile(previous);
     if (reconcile_only) return result('uncertain', [], false);
     if (this.recoveryRequired) throw new IntegrationError('precondition', 'RECOVERY_REQUIRED');
     this.adapter.checkRevision(input.expected_revision);
     const bundle = input.preview_id ? await this.referenceBundles.getPreview(input.preview_id) : await this.referenceBundles.get(input.bundle_id!);
+    if (!isAudioReference(bundle)) {
+      if (bundle.manifest.validity !== 'valid') throw new IntegrationError('precondition', 'reference_bundle_invalidated');
+      if (!this.adapter.supportsUndoableProjectMerge()) throw new IntegrationError('unavailable', 'undoable_project_merge_unavailable');
+      const midi = calibrateSmf(bundle.skeleton, bundle.manifest.calibration.overrides);
+      const catalog = await this.adapter.call('sound_catalog');
+      const state = await this.adapter.call('session_summary', { include_notes: false });
+      if (!Number.isSafeInteger(state.revision) || state.revision < 0) throw new IntegrationError('precondition', 'engine_revision_required');
+      const plan = planMidiImport(midi, catalog.resources, state.tracks.length, {
+        track_indexes: selection.track_indexes, timeline_policy: selection.apply_tempo_map ? 'apply' : 'keep',
+      });
+      const tracks = plan.tracks(referenceImportDigest(import_id).slice(0, 24));
+      for (const track of tracks) {
+        for (const note of track.notes) note.start += selection.insert_beat;
+        for (const event of [...track.cc, ...track.pitch_bend]) event.beat += selection.insert_beat;
+      }
+      const { receipt, uncertain } = await this.mergeMidi(tracks, plan.timeline, state.revision,
+        input.expected_revision, receipts, signature, signal);
+      const match = await reconcile(receipt);
+      if (match.status !== 'succeeded' && (uncertain || match.status === 'uncertain')) {
+        this.recoveryRequired = true;
+        return { ...match, status: 'uncertain', recovery_condition: 'RECOVERY_REQUIRED' };
+      }
+      if (match.status === 'succeeded') {
+        const summary = await this.summary();
+        return { ...match, session_id: this.currentSessionId(), tracks: summary.tracks, timeline: summary.timeline };
+      }
+      return match;
+    }
     if (bundle.manifest.validity !== 'valid' || !bundle.skeleton.raw_seconds)
       throw new IntegrationError('precondition', 'reference_raw_transcription_required');
     const raw = bundle.skeleton.raw_seconds;
@@ -2450,8 +2583,8 @@ export class MusicService {
       bpm: timeline.bpm, numerator: timeline.numerator, denominator: timeline.denominator, tempo_map: timeline.tempo_map,
     };
     const plan: ReferenceImportPlan = {
-      signature, tracks: assignments.map(track => ({ id: track.track_id, digest: referenceImportTrackDigest(track, true) })),
-      ...(timelineWrite ? { timeline: referenceImportTimelineDigest(timelineWrite) } : {}),
+      signature, digestVersion: 2, tracks: assignments.map(track => ({ id: track.track_id, digest: referenceImportTrackDigest(track, true) })),
+      ...(timelineWrite ? { timeline: referenceImportTimelineDigest({ ...timelineWrite, meter_map: actual.timeline.meter_map }) } : {}),
     };
     signal?.throwIfAborted();
     await receipts.write(plan, false);
@@ -2475,28 +2608,52 @@ export class MusicService {
 
   private async handleStyleTool(input: any, signal?: AbortSignal): Promise<any> {
     switch (input.action) {
+      case 'learn_reference_bundle': {
+        signal?.throwIfAborted();
+        const previous = input.staged_ref ? undefined : input.preview_id
+          ? await this.referenceBundles.getPreview(input.preview_id) : await this.referenceBundles.get(input.bundle_id);
+        if (previous && (isAudioReference(previous) || previous.manifest.validity !== 'valid'))
+          throw new IntegrationError('precondition', 'valid_midi_reference_required');
+        const source = previous?.skeleton ?? parseMidiBuffer(await this.sandbox.midiStaging().read(input));
+        const sha = previous?.manifest.source_sha256 ?? input.source_sha256;
+        const current = await this.referenceBundles.midiCalibration(sha);
+        const overrides = input.midi_overrides ?? current.overrides;
+        const revision = current.revision + Number(requestSignature(overrides) !== requestSignature(current.overrides));
+        const bundle = extractMidiReference(source, sha, previous?.manifest.name ?? input.name ?? 'MIDI', { revision, overrides });
+        signal?.throwIfAborted();
+        return this.sandbox.sanitize(this.referenceBundles.preview(bundle));
+      }
       case 'list_reference_bundles': {
         const bundles = await this.referenceBundles.list();
-        return {
-          report_kind: 'reference_bundle_list', bundles: bundles.map(bundle => bundle.manifest),
+        return this.sandbox.sanitize({
+          report_kind: 'reference_bundle_list', bundles: bundles.map(({ manifest }) => manifest),
+          bundle_names: Object.fromEntries(bundles.map(b => [b.manifest.bundle_id, isAudioReference(b) ? b.style.name : b.manifest.name])),
           ...(input.include_harmony_sources ? {
-            harmony_sources: bundles.filter(({ manifest, skeleton }) => manifest.validity === 'valid' &&
-                skeleton.bars.some(bar => bar.chord.trim() && bar.chord !== 'N'))
-              .map(({ manifest, skeleton, style }) => ({
+            harmony_sources: bundles.filter(isAudioReference).flatMap(({ manifest, skeleton, style }) => {
+              if (manifest.validity !== 'valid') return [];
+              const ranges = referenceHarmonyRanges(skeleton.bars);
+              if (!ranges.length) return [];
+              return [{
                 bundle_id: manifest.bundle_id, name: style.name, source_sha256: manifest.source_sha256,
                 calibration_revision: manifest.calibration.revision,
                 analyzed_range_seconds: manifest.analyzed_range_seconds,
                 last_bar: skeleton.bars.reduce((last, bar) => Math.max(last, bar.index + 1), 0),
-                usable_bar_ranges: referenceHarmonyRanges(skeleton.bars),
-              })),
+                usable_bar_ranges: ranges,
+              }];
+            }),
           } : {}),
-        };
+        });
       }
       case 'get_reference_bundle':
         return this.sandbox.sanitize({ report_kind: 'reference_bundle', bundle: input.preview_id
           ? await this.referenceBundles.getPreview(input.preview_id) : await this.referenceBundles.get(input.bundle_id) });
       case 'export_reference_fact_draft': {
         const bundle = input.preview_id ? await this.referenceBundles.getPreview(input.preview_id) : await this.referenceBundles.get(input.bundle_id);
+        if (!isAudioReference(bundle)) return midiSkillDraft(bundle);
+        if (!input.preview_id && bundle.manifest.validity === 'valid' &&
+            (!bundle.fact_profile || !hasReferenceHarmonyEvidence(bundle.skeleton.harmonic_evidence))) {
+          throw new IntegrationError('precondition', 'reference_fact_and_harmony_evidence_required');
+        }
         return exportReferenceFactSkillDraft(bundle);
       }
       case 'import_reference_tracks':
@@ -2507,6 +2664,7 @@ export class MusicService {
         return this.sandbox.sanitize(await this.referenceBundles.invalidate(input.source_sha256, input.analyzed_range_seconds, input.overrides));
       case 'suggest_reference_packs': {
         const bundle = input.preview_id ? await this.referenceBundles.getPreview(input.preview_id) : await this.referenceBundles.get(input.bundle_id);
+        if (!isAudioReference(bundle)) throw new IntegrationError('precondition', 'audio_reference_required');
         if (bundle.manifest.validity !== 'valid') throw new IntegrationError('conflict', 'reference_bundle_invalidated');
         const listed = await this.adapter.call('sound_pack_list');
         const catalog = await this.adapter.call('sound_catalog');
@@ -2785,6 +2943,9 @@ export class MusicService {
     switch (input.action) {
       case 'create_track':
         return await this.dispatch('music_create_track', input);
+      case 'preview_midi':
+      case 'import_midi':
+        return this.midiImport(input, signal);
       case 'import_audio': {
         this.requireDesktopEdits();
         // Only immutable, application-created media inside this task may be imported.
@@ -3860,7 +4021,7 @@ export class MusicService {
         ? parsed.calibration ?? await this.referenceBundles.calibration(snapshot.sha256, audio.range) : undefined;
       const effectiveOverrides = bundleCalibration?.overrides ?? parsed.overrides;
       const bpmHint = effectiveOverrides?.bpm ?? parsed.bpm_hint;
-      const calibrated = bundleCalibration?.overrides;
+      const calibrated = effectiveOverrides;
       const downbeat = calibrated?.downbeat_seconds;
       if (downbeat !== undefined && (downbeat < audio.range.start || downbeat >= audio.range.end ||
           calibrated?.bpm === undefined || !calibrated.meter)) {
@@ -3980,7 +4141,7 @@ export class MusicService {
             throw new IntegrationError('conflict', 'reference_calibration_changed');
           }
           const transcription = await this.transcriptions.transcribe(audio, reading, {
-            provider: parsed.provider, source_mode: parsed.source_mode, bpm_hint: bpmHint, bpm_override: downbeat !== undefined ? calibrated?.bpm : undefined,
+            provider: parsed.provider, source_mode: parsed.source_mode, bpm_hint: bpmHint,
             signal, beatGrid, snapshot, decoder: this.audioDecodeProcesses, includeWeightVersions: true, measureStems: true,
           });
           completed.push('transcription'); stage = 'bundle_validation';
@@ -4072,7 +4233,9 @@ export class MusicService {
       const scope = lifecycle === 'close' && !currentSession ? this.closedSession : currentSession;
       const key = tracksWrites && operation_id ? JSON.stringify([scope, operation_id]) : undefined;
       const arrangerStage = name === 'music_arrange' && parsed.action === 'apply_arranger_stage';
-      const revisionBound = arrangerStage ||
+      const receiptImport = name === 'music_arrange' && parsed.action === 'import_midi' ||
+        name === 'music_style' && parsed.action === 'import_reference_tracks';
+      const revisionBound = receiptImport || arrangerStage ||
         name === 'music_revise' && ['range_replace', 'pitch_bend_curve', 'connect_phrase', ...performanceActions].includes(parsed.action) ||
         ['music_mix', 'music_mix_update'].includes(name) && parsed.automation !== undefined ||
         name === 'music_arrange' && ['desktop_edit', 'adjust_velocity', 'apply_bass_preview'].includes(parsed.action);
@@ -4086,11 +4249,12 @@ export class MusicService {
         throw new IntegrationError('precondition', 'RECOVERY_REQUIRED', false,
           'reopen_and_inspect_session_before_writing');
       }
-      if (cached) {
-        if (cached.signature !== signature) {
-          throw new IntegrationError('conflict', arrangerStage ? 'operation_id_payload_mismatch' : 'operation_id_conflict',
-            false, 'use_a_new_operation_id_for_different_arguments');
-        }
+      if (cached && cached.signature !== signature) {
+        throw new IntegrationError('conflict', arrangerStage ? 'operation_id_payload_mismatch' : 'operation_id_conflict',
+          false, 'use_a_new_operation_id_for_different_arguments');
+      }
+      // The cache reserves the operation ID. Only live receipt reconciliation can prove an import still exists.
+      if (cached && !receiptImport) {
         if ('error' in cached) throw cached.error;
         const result = structuredClone(cached.result);
         if (name === 'music_batch') this.markBatchPackReplays(parsed.steps, result.steps);
@@ -4112,7 +4276,7 @@ export class MusicService {
       };
       const initialRevision = this.adapter.getRevision();
       try {
-        if (!recovering && !(name === 'music_style' && parsed.action === 'import_reference_tracks') && (tracksWrites || name === 'music_analyze' || name === 'music_sound' && parsed.action === 'capabilities'))
+        if (!recovering && !receiptImport && (tracksWrites || name === 'music_analyze' || name === 'music_sound' && parsed.action === 'capabilities'))
           this.adapter.checkRevision(expected_revision);
         const dispatched = recovering
           ? await this.recoverProject(lifecycle!, session_id, parsed.project_ref)
@@ -4139,7 +4303,7 @@ export class MusicService {
           this.arrangerOperationSession = updatedSession;
         }
         if (key) {
-          const settled = { signature, result: structuredClone(result) };
+          const settled = { signature, result: receiptImport ? undefined : structuredClone(result) };
           remember(settled);
           if (updatedSession !== currentSession && updatedSession && (lifecycle || name === 'music_batch')) {
             this.operationCache.set(JSON.stringify([updatedSession, operation_id]), settled);
@@ -4149,7 +4313,7 @@ export class MusicService {
       } catch (error) {
         const safe = this.sanitizedError(error);
         if (safe.category === 'uncertain') this.recoveryRequired = true;
-        if (key && (arrangerStage || this.adapter.getRevision() !== initialRevision ||
+        if (key && !receiptImport && (arrangerStage || this.adapter.getRevision() !== initialRevision ||
             !['invalid_input', 'precondition', 'conflict'].includes(safe.category))) {
           remember({ signature, error: safe });
         }
@@ -5043,6 +5207,8 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
     bundle_id: z.string().optional(),
     include_harmony_sources: z.boolean().optional(),
     reference_import: referenceTrackImportSchema.optional(),
+    staged_ref: z.string().regex(stagedMidiRef).optional(),
+    midi_overrides: midiOverridesSchema.optional(),
     preview_id: z.string().regex(/^[a-f0-9]{64}$/).optional(),
     calibration: referenceCalibrationSchema.optional(),
     source_sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
@@ -5094,7 +5260,7 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
     ...base,
     action: z.enum([
       'create_track',
-      'edit_midi', 'desktop_edit','adjust_velocity','import_audio','preview_bass_range','apply_bass_preview','discard_bass_preview',
+      'edit_midi', 'desktop_edit','adjust_velocity','import_audio','preview_midi','import_midi','preview_bass_range','apply_bass_preview','discard_bass_preview',
       'expand_chords',
       'setup_from_blueprint',
       'copy_section',
@@ -5102,6 +5268,14 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
       'rearrange_with_style',
       'apply_transition',
     ]),
+    staged_ref: z.string().regex(stagedMidiRef).optional(),
+    source_sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+    preview_id: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+    import_id: z.string().regex(stagedMidiRef).optional(),
+    track_indexes: z.array(z.number().int().nonnegative()).min(1).max(64)
+      .refine(indexes => new Set(indexes).size === indexes.length).optional(),
+    timeline_policy: z.enum(['keep', 'apply']).optional(),
+    trim_leading_silence: z.boolean().optional(),
     media_ref:z.string().optional(),position_samples:z.number().int().nonnegative().optional(),
     velocity_delta: z.number().int().min(-126).max(126).optional(),
     candidate_id: z.string().uuid().optional(),
@@ -5357,6 +5531,8 @@ const requiredActionFields: Record<string, Record<string, string[]>> = {
     cherry_pick: ['checkpoint_id', 'track_id'],
   },
   music_arrange: {
+    preview_midi: ['staged_ref', 'source_sha256'],
+    import_midi: ['staged_ref', 'source_sha256', 'preview_id', 'import_id', 'expected_revision', 'track_indexes'],
     import_audio:['media_ref','expected_revision','operation_id'],
     desktop_edit: ['track_id', 'edit_action', 'session_id', 'expected_revision', 'operation_id'],
     adjust_velocity: ['track_id', 'start_bar', 'end_bar', 'velocity_delta', 'expected_revision', 'operation_id'],
@@ -5444,10 +5620,27 @@ export function parseToolInput(name: string, input: unknown): any {
       throw new IntegrationError('invalid_input', code, false, 'correct_the_request_fields_and_retry');
     }
   }
+  if (name === 'music_style' && (args.staged_ref !== undefined || args.midi_overrides !== undefined)) {
+    const allowed = ['action', 'session_id', 'operation_id', 'expected_revision', 'midi_overrides',
+      ...(args.staged_ref ? ['staged_ref', 'source_sha256', 'name'] : ['bundle_id', 'preview_id'])];
+    if (action !== 'learn_reference_bundle' || Object.keys(input as object).some(key => !allowed.includes(key)) ||
+        (args.staged_ref ? !args.source_sha256 : Boolean(args.preview_id) === Boolean(args.bundle_id)))
+      throw new IntegrationError('invalid_input', 'invalid_midi_reference_arguments');
+  }
+  if (name === 'music_style' && action === 'learn_reference_bundle' &&
+      [args.reference_path, args.artifact].some(value => typeof value === 'string' && /\.midi?$/i.test(value)))
+    throw new IntegrationError('invalid_input', 'midi_reference_staging_required');
   if (name === 'music_style' && ['get_reference_bundle', 'suggest_reference_packs', 'export_reference_fact_draft', 'import_reference_tracks'].includes(args.action) &&
     (Boolean(args.bundle_id) === Boolean(args.preview_id))) throw new IntegrationError('invalid_input', 'reference_bundle_or_preview_required');
   if (name === 'music_style' && args.reference_import && action !== 'import_reference_tracks')
     throw new IntegrationError('invalid_input', 'reference_import_action_required');
+  if (name === 'music_arrange' && ['preview_midi', 'import_midi'].includes(action)) {
+    const allowed = ['action', 'session_id', 'operation_id', 'expected_revision', 'staged_ref', 'source_sha256',
+      'track_indexes', 'timeline_policy', 'trim_leading_silence'];
+    if (action === 'import_midi') allowed.push('preview_id', 'import_id');
+    if (Object.keys(input as object).some(key => !allowed.includes(key)))
+      throw new IntegrationError('invalid_input', 'invalid_midi_import_arguments');
+  }
   if (name === 'music_arrange' && action === 'adjust_velocity') {
     const allowed = ['action', 'track_id', 'start_bar', 'end_bar', 'velocity_delta', 'session_id', 'expected_revision', 'operation_id'];
     if (Object.keys(args).some(field => !allowed.includes(field)) ||

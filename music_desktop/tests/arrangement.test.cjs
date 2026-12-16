@@ -766,6 +766,8 @@ test("a fixed reference drives a scoped, cancellable A/B comparison with protect
   const currentDraft = await s.extractReference(pickedAgain.reading_key, {});
   assert.equal(currentDraft.calibration_revision, draft.calibration_revision);
   const bundle = await s.saveReference(currentDraft.preview_id, true);
+  const stateFile = path.join(f.root, "workbench_state.json");
+  assert.equal(JSON.parse(await readFile(stateFile, "utf8")).reference_bundle_id, bundle);
   assert.equal((await s.referenceHarmonySources()).find(source => source.bundle_id === bundle).name, "固定参考");
   assert.deepEqual(await s.summary(), before);
   const input = { bundle_id: bundle, start_bar: 0, calibration_revision: draft.calibration_revision };
@@ -799,8 +801,187 @@ test("a fixed reference drives a scoped, cancellable A/B comparison with protect
   assert.equal((await s.summary()).revision, manual.revision);
   assert.deepEqual((await s.clips(lead)).clips, leadBefore.clips);
   await f.reopen();
+  const restored = await f.s.currentReference();
+  assert.equal(restored.saved, true);
+  assert.equal(restored.bundle.bundle_id, bundle);
+  assert.equal(restored.bundle.validity, "valid");
+  assert.deepEqual(restored.bundle.first_bars, currentDraft.first_bars);
+  assert.deepEqual(restored.bundle.fact_profile, currentDraft.fact_profile);
+  assert.deepEqual(restored.calibration, currentDraft.calibration);
   assert.equal((await f.s.referenceHarmonySources())[0].bundle_id, bundle);
   assert.equal(f.s.getSyncState().invariants.lockedScopes[0].scope_id, lock.scope_id);
+});
+
+test("a committed reference is recoverable after a pointer write failure or mismatch and reading cache eviction", async t => {
+  const f = await fixture(t);
+  const { AudioReadingStore } = await import("../../music_agent_core/packages/runtime-core/src/audio-reading-store.ts");
+  const file = path.join(f.root, "来源.wav");
+  const state = path.join(f.root, "workbench_state.json");
+  const bytes = referenceChords();
+  await writeFile(file, bytes);
+  const original = await f.s.readReference(file);
+  const reading = await f.s.readReferenceRange(original.reference_id, { start: 0.5, end: 8 });
+  const draft = await f.s.extractReference(reading.reading_key, { bpm: 120, meter: "4/4" }, "solo_monophonic");
+  const workbench = JSON.parse(await readFile(state, "utf8"));
+  await rm(state);
+  await mkdir(state);
+  await assert.rejects(f.s.saveReference(draft.preview_id, true), /参考资产已保存，工作台绑定失败/);
+  const [listed] = await f.s.listReferenceBundles();
+  assert.ok(listed.bundle_id.includes("."));
+  assert.equal(listed.name, "来源");
+  assert.deepEqual(listed.analyzed_range_seconds, reading.range);
+  assert.equal(listed.validity, "valid");
+  await f.reopen();
+  assert.equal(await f.s.currentReference(), null);
+  const duringFailure = await f.s.selectReferenceBundle(listed.bundle_id);
+  assert.equal(duringFailure.saved, true);
+  assert.equal(duringFailure.binding_pending, true);
+  await rmdir(state);
+  await writeFile(state, JSON.stringify({ ...workbench, reference_bundle_id: "missing.bundle" }));
+  await rename(file, path.join(f.root, "移走.wav"));
+
+  const readings = new AudioReadingStore(f.root, path.basename(f.root));
+  for (let index = 1; index <= 24; index++) {
+    const sha256 = index.toString(16).padStart(64, "0");
+    const report = { report_kind: "audio_reading", audio_id: sha256.slice(0, 16), sha256,
+      reading_key: sha256 + ":other", source_ref: "fixture" };
+    await readings.saveReport(report, report);
+  }
+  assert.equal((await readings.list()).length, 24);
+  assert.equal(await readings.find(reading.reading_key), undefined);
+
+  await f.reopen();
+  assert.equal(await f.s.currentReference(), null);
+  assert.deepEqual(await f.s.listReferenceBundles(), [listed]);
+  const selected = await f.s.selectReferenceBundle(listed.bundle_id);
+  assert.equal(selected.binding_pending, undefined);
+  assert.equal(selected.reference_id, original.reference_id);
+  assert.equal(JSON.parse(await readFile(state, "utf8")).reference_bundle_id, listed.bundle_id);
+  await f.reopen();
+  const restored = await f.s.currentReference();
+  assert.equal(restored.saved, true);
+  assert.equal(restored.segment, true);
+  assert.deepEqual(restored.range, reading.range);
+  const { audio } = await f.s.referenceAudio(restored.reference_id);
+  try {
+    assert.deepEqual(Buffer.from(await new Response(audio.stream(0, audio.size - 1)).arrayBuffer()), bytes);
+  } finally {
+    audio.release();
+  }
+  const media = path.join(f.root, "references", original.reference_id + ".wav");
+  await writeFile(media, Buffer.alloc(bytes.length));
+  await assert.rejects(f.s.referenceAudio(restored.reference_id), /参考音频已变更/);
+  await rm(media);
+  await assert.rejects(f.s.referenceAudio(restored.reference_id), /参考原音副本暂不可用/);
+  assert.equal((await f.s.currentReference()).bundle.fact_profile.evidence_layer, "fact");
+  assert.ok((await f.s.summary()).revision >= 0);
+});
+
+test("restored import, facts, Skill, harmony and stem audition use their own evidence", async t => {
+  const f = await fixture(t);
+  const { makeImportId } = await import("../src/reference-import-id.mts");
+  const cache = path.join(f.root, "stem-cache");
+  const env = process.env.HME_AMT_CACHE_DIR;
+  process.env.HME_AMT_CACHE_DIR = cache;
+  t.after(() => {
+    if (env === undefined) delete process.env.HME_AMT_CACHE_DIR;
+    else process.env.HME_AMT_CACHE_DIR = env;
+  });
+  const key = "a".repeat(64);
+  const directory = path.join(cache, key);
+  const file = path.join(f.root, "音轨证据.wav");
+  const bytes = referenceChords();
+  await mkdir(cache, { mode: 0o700 });
+  await mkdir(directory, { mode: 0o700 });
+  await writeFile(path.join(directory, "bass.wav"), bytes);
+  await writeFile(path.join(directory, "vocals.wav"), Buffer.alloc(48));
+  await writeFile(file, bytes);
+  const reading = await f.s.readReference(file);
+  const draft = await f.s.extractReference(reading.reading_key, { bpm: 120, meter: "4/4" }, "solo_monophonic");
+  const savedId = await f.s.saveReference(draft.preview_id, true);
+  const libraryFile = path.join(f.root, "references", "library.json");
+  const library = JSON.parse(await readFile(libraryFile, "utf8"));
+  const [saved] = library.bundles;
+  const evidence = { schema_version: 1, evidence_layer: "fact", mode_candidates: [],
+    chords: [{ start_sec: 0, end_sec: 2, quality: "maj", chord: "C", confidence: 0.9 }] };
+  const noRaw = id => {
+    const bundle = structuredClone(saved);
+    bundle.manifest.bundle_id = id;
+    delete bundle.skeleton.raw_seconds;
+    delete bundle.skeleton.time_mapping.mapping_version;
+    return bundle;
+  };
+  const skill = noRaw("legacy.skill");
+  skill.skeleton.harmonic_evidence = evidence;
+  skill.skeleton.bars = skill.skeleton.bars.map(bar => ({ ...bar, chord: "N" }));
+  const facts = noRaw("legacy.facts");
+  delete facts.skeleton.harmonic_evidence;
+  facts.skeleton.bars[0].chord = "C";
+  const stale = structuredClone(saved);
+  stale.manifest.bundle_id = "legacy.stale";
+  stale.manifest.validity = "invalidated";
+  stale.manifest.invalidation = { reason: "calibration_changed", calibration: { revision: 2, overrides: { bpm: 108 } } };
+  saved.manifest.amt.stem_cache_key = key;
+  delete saved.fact_profile;
+  library.bundles.push(skill, facts, stale);
+  await writeFile(libraryFile, JSON.stringify(library));
+  await f.reopen();
+  const restored = await f.s.currentReference();
+  assert.equal(restored.bundle.bundle_id, savedId);
+  assert.equal(restored.bundle.fact_profile, undefined);
+  assert.equal(restored.bundle.can_generate_skill, false);
+  const stems = await f.s.getReferenceStems({ bundleId: savedId });
+  try {
+    assert.deepEqual(stems.map(({ name, integrated_lufs }) => [name, integrated_lufs]), [["bass", null]]);
+    assert.equal(await new Response(stems[0].audio.stream(0, 3)).text(), "RIFF");
+  } finally {
+    for (const stem of stems) stem.audio.release();
+  }
+  await rm(directory, { recursive: true });
+  assert.deepEqual(await f.s.getReferenceStems({ bundleId: savedId }), []);
+  const playback = await f.s.referenceAudio(restored.reference_id);
+  playback.audio.release();
+  const track = restored.bundle.tracks.find(item => item.note_count > 0);
+  assert.ok(track);
+  const importId = makeImportId();
+  assert.match(importId, /^[a-f\d]{8}-[a-f\d]{4}-4[a-f\d]{3}-[89ab][a-f\d]{3}-[a-f\d]{12}$/u);
+  assert.notEqual(makeImportId(), importId);
+  const receipt = await f.s.importReferenceTracks({ bundleId: savedId,
+    revision: (await f.s.summary()).revision, trackIndexes: [track.index], importId });
+  assert.equal(receipt.status, "succeeded");
+  assert.equal(receipt.import_id, importId);
+
+  const measured = await f.s.selectReferenceBundle(facts.manifest.bundle_id);
+  assert.equal(measured.bundle.fact_profile.evidence_layer, "fact");
+  assert.equal(measured.bundle.tracks, undefined);
+  assert.equal(measured.bundle.can_generate_skill, false);
+  await assert.rejects(f.s.generateReferenceSkillDraft({ bundleId: facts.manifest.bundle_id }), /reference_fact_and_harmony_evidence_required/);
+  const harmony = await f.s.referenceHarmonySources();
+  assert.ok(harmony.some(item => item.bundle_id === facts.manifest.bundle_id));
+  assert.ok(!harmony.some(item => item.bundle_id === skill.manifest.bundle_id));
+  assert.ok(!harmony.some(item => item.bundle_id === stale.manifest.bundle_id));
+
+  const skillReading = await f.s.selectReferenceBundle(skill.manifest.bundle_id);
+  assert.equal(skillReading.bundle.tracks, undefined);
+  assert.equal(skillReading.bundle.can_generate_skill, true);
+  assert.match((await f.s.generateReferenceSkillDraft({ bundleId: skill.manifest.bundle_id })).markdown, /C: 2.00 s/u);
+
+  const stateFile = path.join(f.root, "workbench_state.json");
+  const state = JSON.parse(await readFile(stateFile, "utf8"));
+  await f.s.selectReferenceBundle(stale.manifest.bundle_id);
+  assert.equal(JSON.parse(await readFile(stateFile, "utf8")).reference_bundle_id, skill.manifest.bundle_id);
+  await writeFile(stateFile, JSON.stringify({ ...state, reference_bundle_id: stale.manifest.bundle_id }));
+  await f.reopen();
+  const invalidated = await f.s.currentReference();
+  assert.equal(invalidated.saved, true);
+  assert.equal(invalidated.bundle.validity, "invalidated");
+  assert.equal(invalidated.bundle.fact_profile.evidence_layer, "fact");
+  assert.equal(invalidated.bundle.can_generate_skill, false);
+  assert.deepEqual(await f.s.getReferenceStems({ bundleId: stale.manifest.bundle_id }), []);
+  await assert.rejects(f.s.generateReferenceSkillDraft({ bundleId: stale.manifest.bundle_id }), /reference_bundle_invalidated/);
+  await assert.rejects(f.s.importReferenceTracks({ bundleId: stale.manifest.bundle_id, importId: makeImportId(),
+    revision: (await f.s.summary()).revision, trackIndexes: [track.index] }), /reference_raw_transcription_required/);
+  assert.equal((await f.s.summary()).tracks.length, 1);
 });
 
 test("a reference with changing pulse retains source bar positions in its draft", async t => {
@@ -837,20 +1018,21 @@ test("reference playback and manual downbeat are bound to the selected source", 
     playback.audio.release();
   }
   const before = await s.summary();
-  const observed = await s.extractReference(reading.reading_key, { bpm: 120, meter: "4/4" });
-  assert.ok(observed.grid);
-  const original = await s.saveReference(observed.preview_id, true);
+  const calibrated = await s.extractReference(reading.reading_key, { bpm: 120, meter: "4/4" });
+  assert.equal(calibrated.fixed_grid, true);
+  assert.equal(calibrated.grid, undefined);
+  const original = await s.saveReference(calibrated.preview_id, true);
   await assert.rejects(s.extractReference(reading.reading_key, { downbeat_seconds: 10 }), /首拍须在分析范围内/);
   assert.ok((await s.referenceHarmonySources()).some(source => source.bundle_id === original));
   const marked = await s.extractReference(reading.reading_key, { bpm: 90, downbeat_seconds: 0.075 });
-  assert.equal(marked.calibration_revision, observed.calibration_revision + 1);
+  assert.equal(marked.calibration_revision, calibrated.calibration_revision + 1);
   assert.equal(marked.calibration.downbeat_seconds, 0.075);
   assert.equal(marked.bpm, 90);
   assert.equal(marked.grid, undefined);
   assert.equal(marked.first_bars[0].start_seconds, 0.075);
   assert.equal(marked.first_bars[0].end_seconds, 2.7417);
   assert.deepEqual(await s.referenceHarmonySources(), []);
-  assert.equal(s.currentReference().calibration.downbeat_seconds, 0.075);
+  assert.equal((await s.currentReference()).calibration.downbeat_seconds, 0.075);
   assert.equal((await s.extractReference(reading.reading_key, {})).calibration_revision, marked.calibration_revision);
   assert.deepEqual(await s.summary(), before);
   await f.reopen();
@@ -887,10 +1069,10 @@ test("reference segments share the original media and keep independent calibrati
   const list = await s.command("/read list");
   assert.ok(list.includes(opening.reading_key) && list.includes(later.reading_key), list);
   assert.match(await s.command("/read fix " + later.reading_key.slice(0, 16) + " bpm=110"), /音频 ID 存在歧义/);
-  assert.equal(s.currentReference().calibration.bpm, undefined);
+  assert.equal((await s.currentReference()).calibration.bpm, undefined);
   await assert.rejects(s.readReferenceRange(original.reference_id, { start: 8, end: 12 }), /录音内/);
   await assert.rejects(s.extractReference(opening.reading_key, {}), /参考曲已切换/);
-  assert.equal(s.currentReference().reading_key, later.reading_key);
+  assert.equal((await s.currentReference()).reading_key, later.reading_key);
   const playback = await s.referenceAudio(later.reference_id);
   try { assert.equal(playback.audio.size, bytes.length); } finally { playback.audio.release(); }
   const second = await s.extractReference(later.reading_key, { bpm: 96, meter: "4/4", downbeat_seconds: 5 });

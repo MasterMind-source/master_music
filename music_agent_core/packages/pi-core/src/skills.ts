@@ -55,6 +55,8 @@ const catalogBytes = 4 * 1024;
 const hostHome = homedir();
 const loadBytes = 8 * 1024;
 const bytes = Buffer.byteLength;
+const midiReference = (skill: { source: SkillSource; id: string }) =>
+  skill.source === "project" && /^midi-reference-[a-f0-9]{20}$/.test(skill.id);
 const isId = (id: unknown): id is string => typeof id === "string" && skillId.test(id);
 const isMode = (mode: unknown): mode is SkillMode => mode === "auto" || mode === "pinned" || mode === "off";
 
@@ -207,6 +209,8 @@ export function createSkillStore(builtin: string, projectWorkspaceRoot: string, 
   function save(input: unknown, source: "user" | "project") {
     const { body, ...metadata } = validate(input);
     const markdown = ["---", ...Object.entries(metadata).map(([key, value]) => key + ": " + JSON.stringify(value)), "---", body].join("\n");
+    if (midiReference({ source, id: metadata.id }) && bytes(markdown) > loadBytes)
+      throw Error("MIDI 参考技能含元数据不得超过 8192 字节");
     if (bytes(markdown) > fileBytes) throw Error("技能文件超过 UTF-8 字节上限");
     const directory = join(source === "project" ? project : user, metadata.id);
     checkedFile(join(directory, "SKILL.md"));
@@ -386,11 +390,14 @@ export function createTurnSkills(details: readonly SkillDetail[], text: string, 
     remaining -= bytes(prefix) + bytes(clipped);
     return true;
   }
-  for (const skill of eligible.values()) {
+  // Reserve space for complete MIDI evidence before clipping general pinned instructions.
+  const ordered = [...eligible.values()].sort((a, b) =>
+    Number(midiReference(b)) - Number(midiReference(a)) || Number(mentions.has(b.id)) - Number(mentions.has(a.id)));
+  for (const skill of ordered) {
     const pinned = skill.mode === "pinned" || skill.projectPinned;
     if (!pinned && !mentions.has(skill.id)) continue;
     explicit.add(skill.id);
-    if (append((context ? "\n\n" : "") + "Music skill $" + skill.id + " (" + skill.name + ")\n", skill.body))
+    if (append((context ? "\n\n" : "") + "Music skill $" + skill.id + " (" + skill.name + ")\n", skill.body, !midiReference(skill)))
       refs.set(skill.id, { id: skill.id, name: skill.name, via: mentions.has(skill.id) ? "mention" : "pinned" });
   }
   for (const skill of legacy.filter(item => !skills.some(skill => skill.name === item.name && skill.body === item.body)))
@@ -422,6 +429,7 @@ export function createTurnSkills(details: readonly SkillDetail[], text: string, 
       if (action !== "load" || !isId(skill_id) || Object.keys(input).length !== 2) throw Error("invalid_skill_request");
       const skill = eligible.get(skill_id);
       if (!skill || (!skill.allow_implicit_invocation && !explicit.has(skill.id))) throw Error("skill_unavailable");
+      if (midiReference(skill) && bytes(skill.body) > Math.min(loadBytes, available)) throw Error("skill_budget_exhausted");
       const body = truncateSkillText(skill.body, Math.min(loadBytes, available));
       if (!body && skill.body) throw Error("skill_budget_exhausted");
       available -= bytes(body);

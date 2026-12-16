@@ -65,6 +65,7 @@ export function syncMusicMemoryFromResult(
   if (projectIndependentOperation(tool, params) || ["audio_reading", "audio_transcription_providers", "audio_transcription", "audio_style_learning", "audio_form_learning"].includes(String(body.report_kind))) return false;
   const before = musicMemory.snapshot();
   const action = String(params.action ?? "");
+  if (tool === "music_arrange" && action === "preview_midi") return false;
   if (tool === "music_style" && (action === "seam_list" || action === "blueprint" && params.style_recipe !== undefined)) return false;
   const arrangerStage = tool === "music_arrange" && action === "apply_arranger_stage" && isDelegatableArrangerStage(params.stage)
     ? params.stage : undefined;
@@ -116,12 +117,13 @@ export function syncMusicMemoryFromResult(
     musicMemory.setRoleMap(body.role_map as Record<string, unknown>);
   }
   const packCatalogWrite = tool === "music_sound" && ["pack_import", "pack_export", "pack_delete"].includes(action);
+  const referenceImport = tool === "music_style" && action === "import_reference_tracks";
   const wroteProject = !isReadOnlyMusicTool(tool, params) && !packCatalogWrite &&
-    !["music_style", "music_audition_render", "music_export_artifact", "music_audition"].includes(tool) &&
+    (referenceImport || !["music_style", "music_audition_render", "music_export_artifact", "music_audition"].includes(tool)) &&
     !stemAudit && action !== "checkpoint_save" && body.idempotent_hit !== true && body.idempotent_replay !== true;
   if (tool && wroteProject) musicMemory.invalidateEvidence();
   const mutated = succeeded && body.idempotent_hit !== true && body.idempotent_replay !== true && !body.no_op_reason;
-  if (mutated && ((tool === "music_sound" && ["bind", "pack_apply"].includes(action)) || tool === "music_bind_sound" || setup)) {
+  if (mutated && ((tool === "music_sound" && ["bind", "pack_apply"].includes(action)) || tool === "music_bind_sound" || setup || referenceImport || tool === "music_arrange" && action === "import_midi")) {
     musicMemory.invalidateCalibrationEvidence();
     musicMemory.invalidateAnchorGate();
   }

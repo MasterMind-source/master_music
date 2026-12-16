@@ -1,4 +1,4 @@
-import { assertReferenceAssetWritable, referenceAssets } from './reference-bundle.js';
+import { assertReferenceAssetWritable, audioReferenceAssets } from './reference-bundle.js';
 import fs from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
@@ -1071,7 +1071,7 @@ export class FormLibrary {
 
   async list(filter?: { tag?: string; source?: string }): Promise<FormProfile[]> {
     return this.transaction(async (forms) => {
-      for (const bundle of await referenceAssets(this.workspaceRoot)) forms.set(bundle.form.form_id, bundle.form);
+      for (const bundle of await audioReferenceAssets(this.workspaceRoot)) forms.set(bundle.form.form_id, bundle.form);
       const tag = filter?.tag?.toLowerCase();
       return [...BUILTIN_FORMS, ...forms.values()]
         .filter((form) => (!tag || form.tags.some((t) => t.toLowerCase().includes(tag))) &&
@@ -1084,7 +1084,7 @@ export class FormLibrary {
     const id = typeof formId === 'string' ? formId.trim() : '';
     if (!id) throw new IntegrationError('invalid_input', 'form_id_required', false, 'provide_a_valid_form_id');
     return this.transaction(async (forms) => {
-      for (const bundle of await referenceAssets(this.workspaceRoot)) forms.set(bundle.form.form_id, bundle.form);
+      for (const bundle of await audioReferenceAssets(this.workspaceRoot)) forms.set(bundle.form.form_id, bundle.form);
       const form = forms.get(id) ?? this.findBuiltin(id);
       if (!form) throw new IntegrationError('invalid_input', 'form_not_found', false, 'list_forms_and_choose_a_valid_form_id');
       return structuredClone(form);

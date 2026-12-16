@@ -166,7 +166,13 @@ function checkSingleMutationLock(
   if (toolName === "music_arrange" && params.action === "apply_arranger_stage" && params.stage === "glue") {
     return checkGlueLocks(snap, toolName, params);
   }
-  if (snap.locked_scopes.length === 0) return undefined;
+  if (snap.locked_scopes.length === 0 || toolName === "music_arrange" && params.action === "preview_midi") return undefined;
+  if (toolName === "music_arrange" && params.action === "import_midi" ||
+      toolName === "music_style" && params.action === "import_reference_tracks" &&
+      (params.reference_import as { reconcile_only?: boolean } | undefined)?.reconcile_only !== true) {
+    return { blocked: true, tool: toolName, target: "all", start_bar: 0,
+      end_bar: Math.max(...snap.locked_scopes.map(lock => lock.end_bar)), locks: [...snap.locked_scopes] };
+  }
   // A scalar beats/bar cannot prove disjointness after a meter change.
   const timelineWrite = toolName === "music_set_timeline" || toolName === "set_timeline" ||
     toolName === "music_project" && params.action === "set_timeline";

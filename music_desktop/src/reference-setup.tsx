@@ -1,7 +1,9 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { isReferenceMeter, referenceMeters } from "./desktop-types";
 import type {
   ReferenceCalibrationInput,
-  ReferenceDraft,
+  ReferenceAsset,
+  ReferenceBundleEntry,
   ReferenceFactProfile,
   ReferenceImportReceipt,
   ReferenceRange,
@@ -12,6 +14,7 @@ import type {
   SkillSummary,
 } from "./desktop-types";
 import type { AudioStatus, ListeningNote } from "./native-audio";
+import { makeImportId } from "./reference-import-id.mts";
 
 const percent = (confidence: number) => `${Math.round(confidence * 100)}%`;
 
@@ -20,6 +23,26 @@ const sourceModeOptions: Array<{ value: ReferenceSourceMode; label: string }> = 
   { value: "solo_piano", label: "独奏钢琴（优先钢琴转录 + 踏板）" },
   { value: "solo_monophonic", label: "独奏单音 / 人声（保留弯音）" },
 ];
+
+type RangeFields = { start: string; end: string };
+type ReferenceEdits = {
+  bpm: string;
+  meter: string;
+  sourceMode: ReferenceSourceMode;
+  downbeat?: number | null;
+  downbeatText?: string;
+  range?: RangeFields;
+  trim?: ReferenceCalibrationInput["trim_leading_silence"];
+  chords?: Record<string, string>;
+};
+function referenceEdits(reading?: ReferenceReading): ReferenceEdits {
+  return { bpm: "", meter: "", trim: reading?.calibration.trim_leading_silence ?? "none",
+    chords: reading?.calibration.chords, sourceMode: reading?.preview?.source_mode ?? reading?.bundle?.source_mode ?? "full_mix" };
+}
+
+function draftIdentity(reading: ReferenceReading) {
+  return JSON.stringify([reading.reading_key, reading.bundle?.bundle_id, reading.preview?.preview_id, reading.calibration]);
+}
 
 const roleLabels: Record<string, string> = {
   melody: "主旋律",
@@ -66,22 +89,18 @@ function formatLufs(stem: ReferenceStem): string {
   return "静音";
 }
 
-function makeImportId(previewId: string, indexes: number[]): string {
-  const suffix = typeof crypto !== "undefined" && "randomUUID" in crypto
-    ? crypto.randomUUID().slice(0, 8)
-    : Math.random().toString(36).slice(2, 10);
-  return `ref-${previewId.slice(0, 12)}-${indexes.join("_")}-${suffix}`;
-}
-
-function ReferenceRangeForm({ reading, audio, canSeek, busy, onRange }: {
+function ReferenceRangeForm({ reading, audio, canSeek, busy, fields, onEdit, onRange }: {
   reading: ReferenceReading;
   audio: RefObject<HTMLAudioElement | null>;
   canSeek: boolean;
   busy: boolean;
+  fields?: RangeFields;
+  onEdit: (fields: RangeFields) => void;
   onRange: (range: ReferenceRange | null) => void;
 }) {
-  const [start, setStart] = useState(String(reading.range.start));
-  const [end, setEnd] = useState(String(Number(reading.range.end.toFixed(3))));
+  const { start, end } = fields ?? { start: String(reading.range.start), end: String(Number(reading.range.end.toFixed(3))) };
+  const setStart = (value: string) => onEdit({ start: value, end });
+  const setEnd = (value: string) => onEdit({ start, end: value });
   function capture(set: (value: string) => void) {
     const element = audio.current;
     if (!element) return;
@@ -107,13 +126,18 @@ function ReferenceRangeForm({ reading, audio, canSeek, busy, onRange }: {
   );
 }
 
-function ReferencePlayer({ id, reading, audio, downbeat, pending, busy, onMark, onClear, onRange, onPlay }: {
+function ReferencePlayer({ id, reading, audio, downbeat, pending, busy, readOnly, rangeFields, onRangeEdit, downbeatText, onDownbeatEdit, onMark, onClear, onRange, onPlay }: {
   id: string;
   reading: ReferenceReading;
   audio: RefObject<HTMLAudioElement | null>;
   downbeat: number | undefined;
   pending: boolean;
   busy: boolean;
+  readOnly: boolean;
+  rangeFields?: RangeFields;
+  onRangeEdit: (fields: RangeFields) => void;
+  downbeatText?: string;
+  onDownbeatEdit: (text: string) => void;
   onMark: (time: number) => void;
   onClear: () => void;
   onRange: (range: ReferenceRange | null) => void;
@@ -152,7 +176,8 @@ function ReferencePlayer({ id, reading, audio, downbeat, pending, busy, onMark, 
         onTimeUpdate={event => setPosition(event.currentTarget.currentTime)}
         onPlay={onPlay}
         onError={() => { setPosition(undefined); setError("当前播放器无法解码此文件，可换用 WAV。"); }} />}
-      {error ? <small role="alert">{error}</small> : (
+      {error && <small role="alert">{error}</small>}
+      {!readOnly && !error && (
         <>
           <div className="reference-player-actions">
             <button disabled={busy || !inRange(position)} onClick={() => {
@@ -173,25 +198,19 @@ function ReferencePlayer({ id, reading, audio, downbeat, pending, busy, onMark, 
           {downbeat === undefined ? <output aria-label="参考曲首拍">未标记首拍{pending && " · 提取时生效"}</output> : (
             <label>
               <output aria-label="参考曲首拍">{`首拍 ${downbeat.toFixed(3)} 秒`}{pending && " · 提取时生效"}</output>
-              <input key={downbeat} aria-label="首拍微调秒数" type="number" min={start} max={end} step="0.001"
-                disabled={busy} defaultValue={downbeat} onBlur={event => {
-                  const value = event.currentTarget.valueAsNumber;
-                  if (inRange(value)) {
-                    if (value !== downbeat) onMark(value);
-                  } else event.currentTarget.value = String(downbeat);
-                }} onKeyDown={event => {
-                  if (event.key === "Enter") event.currentTarget.blur();
-                }} />
+              <input aria-label="首拍微调秒数" type="number" min={start} max={end} step="0.001"
+                disabled={busy} value={downbeatText ?? downbeat}
+                onChange={event => onDownbeatEdit(event.currentTarget.value)} />
             </label>
           )}
           {position !== undefined && !inRange(position) && <small>播放位置在分析范围外，可改选分析片段。</small>}
         </>
       )}
-      <details>
+      {!readOnly && !error && <details>
         <summary>分析片段</summary>
         <ReferenceRangeForm key={reading.reading_key} reading={reading} audio={audio}
-          canSeek={position !== undefined} busy={busy} onRange={onRange} />
-      </details>
+          canSeek={position !== undefined} busy={busy} fields={rangeFields} onEdit={onRangeEdit} onRange={onRange} />
+      </details>}
     </div>
   );
 }
@@ -199,7 +218,6 @@ function ReferencePlayer({ id, reading, audio, downbeat, pending, busy, onMark, 
 function FactProfileCard({ profile }: { profile: ReferenceFactProfile }) {
   const stems = Object.entries(profile.stems);
   const roles = Object.entries(profile.roles);
-  if (!stems.length && !roles.length) return null;
   return (
     <details className="reference-card" aria-label="客观事实画像">
       <summary>
@@ -261,8 +279,9 @@ function FactProfileCard({ profile }: { profile: ReferenceFactProfile }) {
 
 export function ReferenceSetup({
   id,
-  open,
   audio,
+  stemAudio: stemAudioRef,
+  onClose,
   revision = 0,
   isEmptyProject = false,
   renderRange,
@@ -274,8 +293,9 @@ export function ReferenceSetup({
   onOpenSkillSettings,
 }: {
   id: string;
-  open: boolean;
   audio: RefObject<HTMLAudioElement | null>;
+  stemAudio: RefObject<HTMLAudioElement | null>;
+  onClose: () => void;
   revision?: number;
   isEmptyProject?: boolean;
   renderRange?: [number, number];
@@ -287,9 +307,22 @@ export function ReferenceSetup({
   onOpenSkillSettings?: () => void;
 }) {
   const [reading, setReading] = useState<ReferenceReading>();
-  const [draft, setDraft] = useState<ReferenceDraft>();
-  const [sourceMode, setSourceMode] = useState<ReferenceSourceMode>("full_mix");
-  const [pendingDownbeat, setPendingDownbeat] = useState<number | null>();
+  const preview = reading?.preview;
+  const [bundles, setBundles] = useState<ReferenceBundleEntry[]>([]);
+  const [bundleListError, setBundleListError] = useState(false);
+  const draft = preview ?? reading?.bundle;
+  const midi = draft?.midi;
+  const midiFacts = draft?.fact_profile?.event_source === "midi" ? draft.fact_profile : undefined;
+  const bundleId = reading?.bundle?.bundle_id;
+  const readOnly = reading?.bundle?.validity === "invalidated";
+  const previewId = preview?.preview_id;
+  const asset: ReferenceAsset | undefined = previewId ? { previewId } : bundleId ? { bundleId } : undefined;
+  const canGenerateSkill = !!preview || reading?.bundle?.can_generate_skill === true;
+  const [edits, setEdits] = useState(referenceEdits);
+  const { bpm: bpmField, meter: meterField, sourceMode, downbeat: pendingDownbeat, downbeatText, range: rangeFields } = edits;
+  const draftStorage = "reference-draft-" + id;
+  const closeButton = useRef<HTMLButtonElement>(null);
+  const extraction = useRef(false);
   const [acknowledged, setAcknowledged] = useState(false);
   const [status, setStatus] = useState("");
   const [extracting, setExtracting] = useState(false);
@@ -298,7 +331,6 @@ export function ReferenceSetup({
   // Stem A/B audition state
   const [stems, setStems] = useState<ReferenceStem[]>([]);
   const [activeStem, setActiveStem] = useState<string | null>(null);
-  const stemAudioRef = useRef<HTMLAudioElement>(null);
   const pendingStemSeek = useRef<{ time: number; play: boolean } | null>(null);
 
   // Selective track import state
@@ -328,22 +360,45 @@ export function ReferenceSetup({
   const pending = useRef(false);
   useEffect(() => {
     alive.current = true;
-    return () => { alive.current = false; };
-  }, []);
+    return () => {
+      alive.current = false;
+      if (extraction.current) void window.desktop.cancelReferencePreview(id).catch(() => {});
+    };
+  }, [id]);
+  useLayoutEffect(() => { closeButton.current?.focus(); }, []);
+  useLayoutEffect(() => {
+    if (!reading) return;
+    try {
+      localStorage.setItem(draftStorage, JSON.stringify({ identity: draftIdentity(reading), edits }));
+    } catch {}
+  }, [draftStorage, reading, edits]);
   useEffect(() => {
-    if (!open || reading) return;
+    let live = true;
+    void window.desktop.listReferenceBundles(id).then(result => {
+      if (live) { setBundles(result); setBundleListError(false); }
+    }).catch(() => {
+      if (live) setBundleListError(true);
+    });
+    return () => { live = false; };
+  }, [id]);
+  useEffect(() => {
     let live = true;
     void window.desktop.currentReference(id).then(result => {
-      if (result && live) setReading(current => current ?? result);
+      if (result && live && !pending.current) {
+        showReference(result);
+        try {
+          const stored = JSON.parse(localStorage.getItem(draftStorage) ?? "null");
+          if (stored?.identity === draftIdentity(result)) setEdits(stored.edits);
+        } catch {}
+      }
     }).catch(() => {
       if (live && !pending.current) setError("参考曲资料暂时无法读取，可重新选择音频。");
     });
     return () => { live = false; };
-  }, [id, open, reading]);
+  }, [id, draftStorage]);
 
   // Check native audio capability when panel opens
   useEffect(() => {
-    if (!open) return;
     let live = true;
     void window.desktop.audioCapabilityStatus(id).then(result => {
       if (!live) return;
@@ -356,29 +411,28 @@ export function ReferenceSetup({
       if (live) setAudioStatus({ endpointKey: "", enabled: false, verified: false, mode: "fact-only" });
     });
     return () => { live = false; };
-  }, [id, open]);
+  }, [id]);
 
-  // Load separated stems & default selected tracks whenever a new draft arrives
   useEffect(() => {
-    setActiveStem(null);
     setImportReceipt(undefined);
     setImportError("");
     setRetryImportId(undefined);
     setCreatedSkill(undefined);
     setSkillMessage("");
     setSkillError("");
-    if (!draft) {
-      setStems([]);
-      setSelectedTracks([]);
-      return;
-    }
-    const defaults = (draft.tracks ?? []).filter(t => t.note_count > 0).map(t => t.index);
+    const defaults = readOnly ? [] : (draft?.tracks ?? []).filter(t => t.note_count > 0).map(t => t.index);
     setSelectedTracks(defaults);
     setApplyTempoMap(false);
+  }, [id, draft, readOnly]);
 
+  useEffect(() => {
+    setActiveStem(null);
+    setStems([]);
+    pendingStemSeek.current = null;
+    if (!asset || readOnly || midi) return;
     let live = true;
     let issued: ReferenceStem[] = [];
-    void window.desktop.getReferenceStems(id, { previewId: draft.preview_id }).then(result => {
+    void window.desktop.getReferenceStems(id, asset).then(result => {
       if (live) {
         issued = result;
         setStems(result);
@@ -390,19 +444,36 @@ export function ReferenceSetup({
     });
     return () => {
       live = false;
-      stemAudioRef.current?.pause();
       for (const stem of issued) void window.desktop.releaseReferenceAudio(id, stem.url).catch(() => {});
     };
-  }, [id, draft?.preview_id]);
-
-  // Pause stem player when popover closes
+  }, [id, previewId, bundleId, readOnly, midi]);
   useEffect(() => {
-    if (!open) stemAudioRef.current?.pause();
-  }, [open]);
+    const element = stemAudioRef.current;
+    return () => element?.pause();
+  }, [stems, activeStem, stemAudioRef]);
 
   const committedDownbeat = reading?.calibration.downbeat_seconds;
-  const downbeat = pendingDownbeat === undefined ? committedDownbeat : pendingDownbeat ?? undefined;
-  const pendingMark = pendingDownbeat !== undefined && downbeat !== committedDownbeat;
+  const typedDownbeat = downbeatText === undefined || downbeatText === "" ? NaN : Number(downbeatText);
+  const invalidDownbeat = downbeatText !== undefined && (!reading || !Number.isFinite(typedDownbeat) ||
+    typedDownbeat < reading.range.start || typedDownbeat >= reading.range.end);
+  const downbeat = downbeatText !== undefined && !invalidDownbeat ? typedDownbeat
+    : pendingDownbeat === undefined ? committedDownbeat : pendingDownbeat ?? undefined;
+  const pendingMark = invalidDownbeat || downbeat !== committedDownbeat;
+  const baseline = referenceEdits(reading);
+  const rangeChanged = !!(rangeFields && reading && (
+    rangeFields.start === "" || rangeFields.end === "" || Number(rangeFields.start) !== reading.range.start ||
+    Number(rangeFields.end) !== Number(reading.range.end.toFixed(3))
+  ));
+  const draftStale = !!draft && (
+    (!!midi && (edits.trim !== baseline.trim || JSON.stringify(edits.chords ?? {}) !== JSON.stringify(baseline.chords ?? {}))) ||
+    pendingMark || rangeChanged || sourceMode !== baseline.sourceMode ||
+    (!!bpmField && Number(bpmField) !== (reading?.calibration.bpm ?? draft.bpm)) ||
+    (!!meterField && meterField !== `${draft.meter.numerator}/${draft.meter.denominator}`));
+  function edit(fields: Partial<ReferenceEdits>) {
+    setEdits(current => ({ ...current, ...fields }));
+    setAcknowledged(false);
+  }
+
   const currentStem = stems.find(s => s.name === activeStem);
 
   function switchAudition(targetStem: ReferenceStem | null) {
@@ -441,22 +512,24 @@ export function ReferenceSetup({
     setError("");
     setStatus(label);
     setExtracting(isExtract);
+    extraction.current = isExtract;
     try {
       await operation();
     } catch (cause) {
       if (alive.current) {
         const message = String(cause);
         if (/reference_(preview_required|calibration_changed)|参考预览已变更/.test(message)) {
-          setDraft(undefined);
+          setReading(current => current && { ...current, preview: undefined });
           setError("参考曲预览已过期，请重新提取。");
         } else if (message.includes("reference_bundle_exists")) {
-          setError("这个版本已保存，可在「重编贝斯」中选用。");
+          setError("这个版本已保存，可从已保存参考曲列表选用。");
         } else {
           setError(message.replace(/^Error: /, ""));
         }
       }
     } finally {
       pending.current = false;
+      extraction.current = false;
       if (alive.current) {
         setStatus("");
         setExtracting(false);
@@ -464,26 +537,34 @@ export function ReferenceSetup({
     }
   }
 
+  function showReference(result: ReferenceReading) {
+    setReading(result);
+    setEdits(referenceEdits(result));
+    setAcknowledged(false);
+    setListeningNote(undefined);
+    setListeningError("");
+  }
+
   async function handleImportTracks() {
-    if (!draft || !selectedTracks.length || importBusy) return;
+    if (!asset || readOnly || draftStale || !selectedTracks.length || importBusy) return;
     setImportBusy(true);
     setImportError("");
-    const importId = retryImportId ?? makeImportId(draft.preview_id, selectedTracks);
+    const importId = retryImportId ?? makeImportId();
     try {
       const receipt = await window.desktop.importReferenceTracks(id, {
-        previewId: draft.preview_id,
+        ...asset,
         revision,
         importId,
         trackIndexes: selectedTracks,
         applyTempoMap: isEmptyProject && applyTempoMap,
       });
+      if (receipt.status !== "uncertain" && receipt.track_ids.length > 0) onImported?.();
       if (!alive.current) return;
       setImportReceipt(receipt);
       if (receipt.status === "uncertain") {
         setRetryImportId(importId);
       } else {
         setRetryImportId(undefined);
-        if (receipt.track_ids.length > 0) onImported?.();
       }
     } catch (cause) {
       if (alive.current) setImportError(String(cause).replace(/^Error: /, ""));
@@ -528,14 +609,14 @@ export function ReferenceSetup({
   }
 
   async function handleGenerateSkill() {
-    if (!draft || skillBusy) return;
+    if (!asset || readOnly || draftStale || !canGenerateSkill || skillBusy) return;
     setSkillBusy(true);
     setSkillError("");
     setSkillMessage("");
     try {
       const generated = await window.desktop.generateReferenceSkillDraft(
         id,
-        { previewId: draft.preview_id },
+        asset,
         listeningNote?.note,
       );
       const saved = await window.desktop.saveProjectSkill(id, {
@@ -563,14 +644,14 @@ export function ReferenceSetup({
     setSkillBusy(true);
     setSkillError("");
     try {
-      const next = await window.desktop.skills.setMode(id, createdSkill.id, "auto", {
+      const next = await window.desktop.skills.setMode(id, createdSkill.id, midi ? "pinned" : "auto", {
         source: createdSkill.source,
         bodySha256: createdSkill.bodySha256,
       });
       if (!alive.current) return;
       const updated = next.find(item => item.id === createdSkill.id);
       setCreatedSkill(prev => prev ? { ...prev, mode: updated?.mode ?? "auto" } : prev);
-      setSkillMessage("已启用该项目级参考 Skill（自动按需加载）。");
+      setSkillMessage(midi ? "已启用并固定 MIDI 参考 Skill。" : "已启用该项目级参考 Skill（自动按需加载）。");
       onSkillsChanged?.(next);
     } catch (cause) {
       if (alive.current) setSkillError(String(cause).replace(/^Error: /, ""));
@@ -579,108 +660,171 @@ export function ReferenceSetup({
     }
   }
 
+  const step = reading?.saved && !draftStale ? 3 : draft && !draftStale ? 2 : reading ? 1 : 0;
+  const steps = ["选择参考曲", "分析与校准", "核对与保存", "使用参考曲"];
   return (
-    <section hidden={!open} className="transport-popover bass-popover reference-setup" aria-label="参考曲校准">
-      <button disabled={!!status} onClick={() => void run("正在读取参考曲…", async () => {
+    <section id="reference-dock" className="reference-setup" aria-label="参考曲校准" data-draft-stale={draftStale}
+      onKeyDown={event => {
+        if (event.key === " " || ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "z")) {
+          event.stopPropagation();
+        }
+      }}>
+      <header>
+        <strong>参考曲</strong>
+        <div className="reference-progress">
+          <span>{step + 1}/{steps.length} · {steps[step]}</span>
+          <progress aria-label="参考曲步骤" value={step + 1} max={steps.length} />
+        </div>
+        <button ref={closeButton} type="button" aria-label="关闭参考曲" onClick={onClose}>×</button>
+      </header>
+      <div className="reference-dock-body">
+      <button disabled={!!status || importBusy || skillBusy} onClick={() => void run("正在读取参考曲…", async () => {
         audio.current?.pause();
         stemAudioRef.current?.pause();
         const result = await window.desktop.readReference(id);
-        if (result && alive.current) {
-          setReading(result);
-          setDraft(undefined);
-          setAcknowledged(false);
-          setPendingDownbeat(undefined);
-          setListeningNote(undefined);
-          setListeningError("");
-        }
-      })}>{reading ? "更换参考音频" : "选择音频并分析"}</button>
+        if (result && alive.current) showReference(result);
+      })}>{reading ? "更换参考曲" : "选择音频或 MIDI 并分析"}</button>
+      {!!bundles.length && <label>已保存参考曲
+        <select value="" disabled={!!status || importBusy || skillBusy} onChange={event => {
+          const selected = event.currentTarget.value;
+          void run("正在读取已保存参考曲…", async () => {
+            const result = await window.desktop.selectReferenceBundle(id, selected);
+            if (alive.current) showReference(result);
+          });
+        }}>
+          <option value="" disabled>{reading?.saved ? "选择其他条目或重新绑定" : "选择参考资产"}</option>
+          {bundles.map(bundle => <option key={bundle.bundle_id} value={bundle.bundle_id}>
+            {bundle.name} · {bundle.analyzed_range_seconds
+              ? `${bundle.analyzed_range_seconds.start.toFixed(1)}–${bundle.analyzed_range_seconds.end.toFixed(1)} 秒` : "MIDI"}
+            {bundle.validity === "invalidated" ? "（已失效）" : ""}
+          </option>)}
+        </select>
+      </label>}
+      {bundleListError && <small role="status">已保存参考曲列表暂时无法读取。</small>}
       {reading && (
         <>
           <small>
             <strong>{reading.name}</strong> · {reading.range.start.toFixed(1)}–{reading.range.end.toFixed(1)} 秒
             {reading.segment ? " · 分段分析" : reading.truncated ? " · 已截取用于分析" : ""}
           </small>
-          {open && <ReferencePlayer key={"player-" + reading.reference_id} id={id} reading={reading}
-            audio={audio} downbeat={downbeat ?? undefined} pending={pendingMark} busy={!!status}
-            onMark={setPendingDownbeat}
+          {!midi && !reading.reference_id && <small role="status">参考原音副本暂不可用。</small>}
+          {!!reading.reference_id && <ReferencePlayer key={bundleId ?? reading.reference_id} id={id} reading={reading}
+            audio={audio} downbeat={downbeat ?? undefined} pending={pendingMark} busy={!!status} readOnly={readOnly}
+            rangeFields={rangeFields} onRangeEdit={range => edit({ range })}
+            downbeatText={downbeatText} onDownbeatEdit={downbeatText => edit({ downbeatText })}
+            onMark={downbeat => edit({ downbeat, downbeatText: undefined })}
             onRange={range => {
               audio.current?.pause();
               stemAudioRef.current?.pause();
               void run("正在读取分析范围…", async () => {
                 const result = await window.desktop.readReferenceRange(id, reading.reference_id, range);
                 if (!alive.current) return;
-                setReading(result);
-                if (result.reading_key !== reading.reading_key) {
-                  setPendingDownbeat(undefined);
-                  setDraft(undefined);
-                  setAcknowledged(false);
+                if (result.reading_key !== reading.reading_key) showReference(result);
+                else {
+                  setReading({ ...result, preview });
+                  edit({ range: undefined });
                 }
               });
             }}
-            onClear={() => setPendingDownbeat(pendingMark ? undefined : null)} onPlay={() => {
+            onClear={() => edit({ downbeat: pendingMark ? undefined : null, downbeatText: undefined })} onPlay={() => {
               stemAudioRef.current?.pause();
               setActiveStem(null);
               onPlay();
             }} />}
-          <dl>
+          {!midi && !reading.saved && <dl>
             <dt>估计速度</dt><dd>{reading.tempo ? `${reading.tempo.bpm} BPM · ${percent(reading.tempo.confidence)}` : "未识别"}</dd>
             <dt>估计拍号</dt><dd>{reading.meter ? `${reading.meter.numerator}/${reading.meter.denominator} · ${percent(reading.meter.confidence)}` : "未识别"}</dd>
             <dt>估计调性</dt><dd>{reading.key ? `${reading.key.key_string} · ${percent(reading.key.confidence)}` : "未识别"}</dd>
-          </dl>
-          {reading.saved && <small>重新校准后，使用旧校准版本的候选需要重新生成。</small>}
-          <form key={reading.reading_key} onChange={() => { setDraft(undefined); setAcknowledged(false); }}
+          </dl>}
+          {reading.saved && <small role="status">{readOnly ? "参考资产已失效，仅可查看。" : "参考曲已保存。"}
+            {reading.binding_pending && " 工作台绑定待保存，可再次选择此条目。"}
+          </small>}
+          {midi && <section className="reference-card" aria-label="MIDI 拍位诊断">
+            <strong>SMF · {midi.ppq} PPQ · {draft.tracks?.length} 条逻辑轨</strong>
+            <dl>
+              <dt>原始网格</dt><dd>{midi.source_bpm} BPM · 十六分对齐 {(midi.alignment * 100).toFixed(2)}%（±10 tick）</dd>
+              <dt>前导静音</dt><dd>{midi.leading_beats.toFixed(2)} 拍 · 已裁 {midi.trim_beats.toFixed(2)} 拍</dd>
+              <dt>原始时间图</dt><dd>{midi.tempo_points} 个速度点 · {midi.meter_points} 个拍号点</dd>
+            </dl>
+            <small>保留原始音符拍位。手动指定速度或拍号时，该项全曲固定。</small>
+          </section>}
+          {!readOnly && (!!reading.reference_id || midi) && <form key={reading.reading_key}
             onSubmit={event => {
               event.preventDefault();
-              const data = new FormData(event.currentTarget);
-              const bpmText = data.get("bpm");
-              const meterText = data.get("meter");
+              if (rangeChanged || invalidDownbeat) return;
               const estimate = reading.meter && `${reading.meter.numerator}/${reading.meter.denominator}`;
-              const bpm = bpmText ? Number(bpmText)
+              const bpm = bpmField ? Number(bpmField)
                 : downbeat != null ? reading.calibration.bpm ?? reading.tempo?.bpm : undefined;
-              const signature = meterText || (downbeat != null && (reading.calibration.meter ?? estimate));
-              const meter = signature === "3/4" || signature === "4/4" || signature === "6/8" ? signature : undefined;
+              const signature = meterField || (downbeat != null && (reading.calibration.meter ?? estimate));
+              const meter = isReferenceMeter(signature) ? signature : undefined;
               if (downbeat != null && (bpm === undefined || meter === undefined)) {
                 setError("标记首拍后，请明确校准 BPM 和拍号。");
                 return;
               }
-              const calibration: ReferenceCalibrationInput = { bpm, meter, downbeat_seconds: pendingMark ? pendingDownbeat : undefined };
-              setDraft(undefined);
+              const calibration: ReferenceCalibrationInput = midi
+                ? { bpm, meter, trim_leading_silence: edits.trim, chords: edits.chords }
+                : { bpm, meter, downbeat_seconds: pendingMark ? downbeat ?? null : undefined };
               setAcknowledged(false);
               audio.current?.pause();
               stemAudioRef.current?.pause();
-              void run("正在提取参考和弦与分轨扒谱…", async () => {
-                const result = await window.desktop.extractReference(id, reading.reading_key, calibration, sourceMode);
-                if (alive.current) {
-                  setDraft(result);
-                  setReading(current => current && { ...current, calibration: result.calibration });
-                  setPendingDownbeat(undefined);
+              void run(midi ? "正在重算 MIDI 小节…" : "正在提取参考和弦与分轨扒谱…", async () => {
+                try {
+                  const preview = await window.desktop.extractReference(id, reading.reading_key, calibration, midi ? undefined : sourceMode);
+                  const current = await window.desktop.currentReference(id);
+                  if (alive.current && current) showReference({ ...current, preview });
+                } catch (cause) {
+                  const current = await window.desktop.currentReference(id).catch(() => null);
+                  if (alive.current && current) setReading(current);
+                  throw cause;
                 }
               }, true);
             }}>
-            <label>提取模式<select name="source_mode" value={sourceMode} disabled={!!status}
-              onChange={event => setSourceMode(event.currentTarget.value as ReferenceSourceMode)}>
+            {midi ? <label>前导静音<select name="trim" disabled={!!status} value={edits.trim}
+              onChange={event => edit({ trim: event.currentTarget.value as ReferenceEdits["trim"] })}>
+              <option value="none">保留</option><option value="bar">裁至首音所在小节</option>
+              <option value="first_note">裁至首音</option>
+            </select></label> : <label>提取模式<select name="source_mode" value={sourceMode} disabled={!!status}
+              onChange={event => edit({ sourceMode: event.currentTarget.value as ReferenceSourceMode })}>
               {sourceModeOptions.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
-            </select></label>
+            </select></label>}
             <label>校准 BPM<input name="bpm" type="number" min="40" max="240" step="any"
-              disabled={!!status} placeholder={String(reading.calibration.bpm ?? reading.tempo?.bpm ?? "")} /></label>
-            <label>校准拍号<select name="meter" disabled={!!status}>
+              disabled={!!status} value={bpmField} onChange={event => edit({ bpm: event.currentTarget.value })}
+              placeholder={String(reading.calibration.bpm ?? reading.tempo?.bpm ?? draft?.bpm ?? "")} /></label>
+            <label>校准拍号<select name="meter" disabled={!!status} value={meterField} onChange={event => edit({ meter: event.currentTarget.value })}>
               <option value="">{reading.calibration.meter ? `沿用 ${reading.calibration.meter}` : "沿用当前参考拍号"}</option>
-              <option>3/4</option><option>4/4</option><option>6/8</option>
+              {referenceMeters.map(meter => <option key={meter}>{meter}</option>)}
             </select></label>
+            <small>可校准和分析扩展拍号。编曲生成取决于所选生成器的拍号支持，变拍工程暂不支持整曲重编。</small>
             <div className="reference-player-actions">
-              <button disabled={!!status}>提取参考和弦</button>
+              <button disabled={!!status || rangeChanged || invalidDownbeat}>{midi ? "应用校准并重算" : "提取参考和弦"}</button>
               {extracting && (
                 <button type="button" onClick={() => void window.desktop.cancelReferencePreview(id)}>
                   取消提取
                 </button>
               )}
             </div>
-          </form>
+          </form>}
         </>
       )}
-      {draft && !pendingMark && (
+      {draftStale && <small role="status">{midi ? "校准已更改，请应用校准并重算。" : "草稿已过期。请撤销改动，或应用片段并重新提取。"}</small>}
+      {draft && (
         <>
-          {draft.usable_bars ? (
+          {midiFacts ? <details className="reference-card" aria-label="MIDI 全曲和声">
+            <summary>全曲 {draft.bars} 小节 · {draft.usable_bars} 小节有和弦 · {draft.bpm} BPM · {draft.meter.numerator}/{draft.meter.denominator} · 校准 r{draft.calibration_revision}</summary>
+            <small>最低音 · 候选和弦及置信度。可填入和弦或 N（未知），留空恢复推断。</small>
+            <ol>{midiFacts.harmony.map(b => <li key={b.bar}
+              title={b.pitch_class_beats.map((beats, i) => pitchNames[i] + " " + beats.toFixed(2) + " 拍").join(" · ")}>
+              {b.bass === null ? "—" : midiPitchName(b.bass)} · {b.candidate} · {percent(b.confidence)}
+              {readOnly && b.override && <span> · 人工覆盖 {b.override}</span>}
+              {!readOnly && <input aria-label={`第 ${b.bar} 小节和弦覆盖`} size={6} maxLength={8} disabled={!!status}
+                value={edits.chords?.[b.bar] ?? ""} placeholder={b.candidate} onChange={event => {
+                  const chords = { ...edits.chords };
+                  if (event.target.value) chords[b.bar] = event.target.value;
+                  else delete chords[b.bar];
+                  edit({ chords });
+                }} />}
+            </li>)}</ol>
+          </details> : draft.usable_bars ? (
             <>
               <small>{draft.calibration_bpm !== undefined && draft.calibration_bpm !== draft.bpm &&
                 `校准 ${draft.calibration_bpm} BPM · `}拍网 {draft.bpm} BPM · {draft.meter.numerator}/{draft.meter.denominator} ·
@@ -689,7 +833,7 @@ export function ReferenceSetup({
               <small>{draft.fixed_grid
                 ? draft.calibration.downbeat_seconds != null
                   ? `从标记的首拍 ${draft.calibration.downbeat_seconds.toFixed(3)} 秒划分固定小节。`
-                  : "按校准值从音频开头划分固定小节，请核对首拍。"
+                  : "按校准值从分析范围起点划分固定小节，请核对首拍。"
                 : draft.grid
                   ? `拍位置信度 ${percent(draft.grid.confidence)}${draft.grid.pickup > 0 ? ` · 估计弱起 ${Number(draft.grid.pickup.toFixed(2))} 拍` : ""}`
                   : "拍位未可靠识别，请核对小节起点。"}</small>
@@ -708,24 +852,28 @@ export function ReferenceSetup({
               </li>
             ))}</ol>
           </details>}
-          {(draft.usable_bars > 0 || draft.has_transcribed_notes) && draft.confidence < 0.5 && (
+          {preview && (draft.usable_bars > 0 || draft.has_transcribed_notes) && draft.confidence < 0.5 && (
             <label className="reference-confidence">
-              <input type="checkbox" checked={acknowledged} disabled={!!status}
+              <input type="checkbox" checked={acknowledged} disabled={!!status || draftStale}
                 onChange={event => setAcknowledged(event.currentTarget.checked)} />接受低置信度草稿
             </label>
           )}
-          <button disabled={!!status || (!draft.usable_bars && !draft.has_transcribed_notes) || draft.confidence < 0.5 && !acknowledged}
+          {preview && <button disabled={!!status || draftStale || (!draft.usable_bars && !draft.has_transcribed_notes) || draft.confidence < 0.5 && !acknowledged}
             onClick={() => void run("正在保存参考曲…", async () => {
-              const bundle = await window.desktop.saveReference(id, draft.preview_id, acknowledged);
-              if (alive.current) {
-                setReading(current => current && { ...current, saved: true });
-                setDraft(undefined);
-                setAcknowledged(false);
-                onSaved(bundle);
+              let bundle: string;
+              try {
+                bundle = await window.desktop.saveReference(id, preview.preview_id, acknowledged);
+              } finally {
+                await window.desktop.listReferenceBundles(id).then(result => {
+                  if (alive.current) { setBundles(result); setBundleListError(false); }
+                }).catch(() => { if (alive.current) setBundleListError(true); });
               }
-            })}>保存参考曲</button>
+              const current = await window.desktop.currentReference(id);
+              if (alive.current && current) showReference(current);
+              onSaved(bundle);
+            })}>保存参考曲</button>}
 
-          {!!stems.length && (
+          {!midi && !!stems.length && (
             <section className="reference-card" aria-label="分轨 A/B 同进度试听">
               <div className="reference-card-head">
                 <span>分轨 A/B 试听</span>
@@ -778,7 +926,7 @@ export function ReferenceSetup({
             </section>
           )}
 
-          {!!draft.tracks?.length && (
+          {!readOnly && draft.tracks?.some(track => track.note_count > 0) && (
             <details className="reference-card" aria-label="选择分轨导入工程">
               <summary>
                 <span>按轨导入工程（{selectedTracks.length}/{draft.tracks.length}）</span>
@@ -817,7 +965,7 @@ export function ReferenceSetup({
                     );
                   })}
                 </div>
-                <label className="reference-tempo-toggle" title={isEmptyProject ? "将压缩后的参考速度图（≤128 点）应用到当前空工程" : "非空工程将沿用现有时间线导入"}>
+                <label className="reference-tempo-toggle" title={isEmptyProject ? "将参考速度与拍号应用到当前空工程" : "非空工程将沿用现有时间线导入"}>
                   <input
                     type="checkbox"
                     checked={isEmptyProject && applyTempoMap}
@@ -827,9 +975,9 @@ export function ReferenceSetup({
                       setApplyTempoMap(event.currentTarget.checked);
                     }}
                   />
-                  <span>{isEmptyProject ? "应用参考变速速度图（仅空工程）" : "非空工程沿用现有时间线"}</span>
+                  <span>{isEmptyProject ? "应用参考速度和拍号（仅空工程）" : "非空工程沿用现有时间线"}</span>
                 </label>
-                <button type="button" disabled={importBusy || !selectedTracks.length} onClick={() => void handleImportTracks()}>
+                <button type="button" disabled={importBusy || draftStale || !selectedTracks.length} onClick={() => void handleImportTracks()}>
                   {importBusy ? "正在导入并核对回执…" : retryImportId ? "核对并重试导入" : "导入所选分轨到工程"}
                 </button>
                 {importReceipt && (
@@ -848,20 +996,20 @@ export function ReferenceSetup({
             </details>
           )}
 
-          {draft.fact_profile && <FactProfileCard profile={draft.fact_profile} />}
+          {draft.fact_profile && draft.fact_profile.event_source !== "midi" && <FactProfileCard profile={draft.fact_profile} />}
 
-          <section className="reference-card" aria-label="生成项目级参考风格技能">
+          {!readOnly && canGenerateSkill && <section className="reference-card" aria-label="生成项目级参考风格技能">
             <div className="reference-card-head">
               <span>项目级参考 Skill</span>
               <small>离线事实画像{listeningNote ? " + 独立听感笔记" : ""} · 默认关闭</small>
             </div>
             <div className="reference-player-actions">
-              <button type="button" disabled={skillBusy} onClick={() => void handleGenerateSkill()}>
+              <button type="button" disabled={skillBusy || draftStale} onClick={() => void handleGenerateSkill()}>
                 {skillBusy ? "正在生成草稿…" : "生成项目级参考 Skill"}
               </button>
               {createdSkill && createdSkill.mode === "off" && (
                 <button type="button" disabled={skillBusy} onClick={() => void enableCreatedSkill()}>
-                  启用（自动按需）
+                  {midi ? "启用并固定" : "启用（自动按需）"}
                 </button>
               )}
               {createdSkill && onOpenSkillSettings && (
@@ -878,11 +1026,11 @@ export function ReferenceSetup({
                 <pre className="reference-skill-preview">{createdSkill.body.trim()}</pre>
               </details>
             )}
-          </section>
+          </section>}
         </>
       )}
 
-      {reading && (
+      {reading?.reference_id && !readOnly && (
         <details className="reference-card" aria-label="独立无工具听感笔记">
           <summary>
             <span>独立原音听感笔记</span>
@@ -944,6 +1092,7 @@ export function ReferenceSetup({
       )}
       {status && <small role="status">{status}</small>}
       {error && <small role="alert">{error}</small>}
+      </div>
     </section>
   );
 }

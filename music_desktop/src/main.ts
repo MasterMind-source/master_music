@@ -16,7 +16,7 @@ let cleaned = false;
 let terminationCode: number | undefined;
 lifecycle("desktop", "start");
 process.on("exit", code => lifecycle("desktop", "exit", { code }));
-let shutdown: (() => Promise<void>) | undefined;
+let shutdown: ReturnType<typeof installProjects> | undefined;
 const uiFile = path.join(__dirname, "ui", "index.html");
 const openWorkbench = async () => {
   const icon = app.isPackaged
@@ -43,9 +43,15 @@ const openWorkbench = async () => {
   current = win;
   win.on("close", () => lifecycle("window", "closing"));
   win.webContents.on("did-finish-load", () => lifecycle("renderer", "ready", { child: win.webContents.getOSProcessId() }));
-  win.webContents.on("render-process-gone", (_event, details) =>
-    lifecycle("renderer", "gone", { reason: details.reason, code: details.exitCode }));
+  win.webContents.on("did-start-navigation", details => {
+    if (details.isMainFrame && !details.isSameDocument) shutdown?.discardMidiImports();
+  });
+  win.webContents.on("render-process-gone", (_event, details) => {
+    lifecycle("renderer", "gone", { reason: details.reason, code: details.exitCode });
+    shutdown?.discardMidiImports();
+  });
   win.on("closed", () => {
+    shutdown?.discardMidiImports();
     current = null;
   });
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));

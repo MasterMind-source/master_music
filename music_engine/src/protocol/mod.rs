@@ -1,5 +1,7 @@
 pub mod bundle;
 mod edits;
+#[cfg(test)]
+mod merge_tests;
 pub mod project;
 use crate::{
     dsp::{audio_io, renderer},
@@ -168,12 +170,14 @@ pub fn failure(q: &Value, code: &str) -> Value {
             | "edit_while_playing"
             | "tempo_map_requires_empty_lite_project"
             | "meter_map_requires_empty_lite_project"
+            | "timeline_requires_empty_lite_project"
     ) {
         "precondition"
     } else if matches!(
         code,
         "ENGINE_BUSY"
             | "edit_conflict"
+            | "track_id_conflict"
             | "stale_expected_revision"
             | "destination_exists"
             | "sound_exists"
@@ -212,6 +216,7 @@ pub fn failure(q: &Value, code: &str) -> Value {
                 | "effect_state_memory_budget_exceeded"
                 | "resource_budget_exceeded"
                 | "json_budget_exceeded"
+                | "history_budget_exceeded"
                 | "request_too_large"
         )
     {
@@ -384,14 +389,18 @@ impl Engine {
             .ok_or("NO_SESSION".into())
     }
     fn mutate(&mut self, f: impl FnOnce(&mut Project) -> Res<Value>) -> Res<Value> {
-        let s = self.session.as_mut().ok_or("NO_SESSION")?;
-        let mut p = s.project.clone();
+        let mut p = self.project()?.clone();
         let v = f(&mut p)?;
+        self.commit(p)?;
+        Ok(v)
+    }
+    fn commit(&mut self, mut p: Project) -> Res<()> {
+        let s = self.session.as_mut().ok_or("NO_SESSION")?;
         p.revision = p.revision.checked_add(1).ok_or("invalid_revision")?;
         p.dirty = true;
         s.write(&p)?;
         s.project = p;
-        Ok(v)
+        Ok(())
     }
     fn summary(
         &self,
@@ -471,7 +480,7 @@ impl Engine {
     fn discover(&mut self) -> Res<Value> {
         self.catalog.refresh()?;
         let capabilities: Value = serde_json::from_str(include_str!("capabilities.json")).unwrap();
-        let mut result = json!({"engine_version":"music-engine-0.1.0","sound_mapping":{"version":1},"desktop_edit":{"version":1,"query":"clip_query","transaction":"desktop_edit","velocity_patch":true,"range_preview":true,"scoped_inspection":true,"undoable_midi_range":true},"protocol":{"name":"stdio-jsonl","draft_version":"0.1"},"backend":{"mode":"Dummy","realtime_audition":{"availability":"unavailable","reason":"Dummy backend selected; realtime audition is disabled"},"offline_export":{"availability":"available","reason":"native SF2, WavKit and SFZ, DSP, WAV/FLAC and SMF1 offline rendering"}},"capabilities":capabilities["capabilities"],"sound_capabilities":capabilities["sound_capabilities"],"sound_catalog":self.catalog.public(),"error_model":{"categories":["precondition","unavailable","invalid_input","conflict","execution_failed","uncertain"],"fields":["error_code","error_category","retryable","recovery_hint"]},"limitations":["single writer per directory project","SF2, WavKit and SFZ offline synthesis","native DSP; parameters aligned to Wave 0 TTL","Dummy transport; realtime audition unavailable","OxiSynth internal 64-sample scheduling granularity"]});
+        let mut result = json!({"engine_version":"music-engine-0.1.0","sound_mapping":{"version":1},"desktop_edit":{"version":1,"query":"clip_query","transaction":"desktop_edit","velocity_patch":true,"range_preview":true,"scoped_inspection":true,"undoable_midi_range":true,"undoable_project_merge":true},"protocol":{"name":"stdio-jsonl","draft_version":"0.1"},"backend":{"mode":"Dummy","realtime_audition":{"availability":"unavailable","reason":"Dummy backend selected; realtime audition is disabled"},"offline_export":{"availability":"available","reason":"native SF2, WavKit and SFZ, DSP, WAV/FLAC and SMF1 offline rendering"}},"capabilities":capabilities["capabilities"],"sound_capabilities":capabilities["sound_capabilities"],"sound_catalog":self.catalog.public(),"error_model":{"categories":["precondition","unavailable","invalid_input","conflict","execution_failed","uncertain"],"fields":["error_code","error_category","retryable","recovery_hint"]},"limitations":["single writer per directory project","SF2, WavKit and SFZ offline synthesis","native DSP; parameters aligned to Wave 0 TTL","Dummy transport; realtime audition unavailable","OxiSynth internal 64-sample scheduling granularity"]});
         result["midi_pitch_bend"] = json!({"version":1});
         result["midi_export"] = json!({"range":true});
         result["artifact_export"] = json!({"track_ids":true,"cancel_job":true});
@@ -1268,24 +1277,7 @@ impl Engine {
                 self.history = edits::History::default();
                 Ok(restored)
             }
-            "project_apply" => {
-                let old = self.project()?.clone();
-                let base = std::env::current_dir().map_err(|_| "invalid_input")?;
-                let work = project::apply(
-                    &old,
-                    q.get("project").ok_or("invalid_project")?,
-                    q.get("mode")
-                        .map(|v| v.as_str().ok_or("invalid_project_mode"))
-                        .transpose()?
-                        .unwrap_or("replace"),
-                    &mut self.catalog,
-                    &base,
-                )?;
-                self.mutate(|p| {
-                    *p = work;
-                    Ok(json!({"applied":true,"track_count":p.tracks.len()}))
-                })
-            }
+            "project_apply" => self.project_apply(q),
             "project_dump" => Ok(json!({"project":project::dump(self.project()?)})),
             "render_bundle" => self.render_bundle(q),
             "batch" => self.batch(q, key),

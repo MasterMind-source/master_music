@@ -329,6 +329,10 @@ pub struct Stage<'a> {
 #[cfg(unix)]
 impl Stage<'_> {
     pub fn publish(mut self) -> Res<()> {
+        #[cfg(test)]
+        if RENAME_FAILURE.replace(false) {
+            return err("atomic_rename_failed");
+        }
         let fd = self.target.parent.as_raw_fd();
         if unsafe { libc::renameat(fd, self.name.as_ptr(), fd, self.target.name.as_ptr()) } != 0 {
             return err("atomic_rename_failed");
@@ -354,6 +358,7 @@ impl Drop for Stage<'_> {
 
 #[cfg(test)]
 thread_local! {
+    pub static RENAME_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub static SYNC_FAILURE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -409,6 +414,8 @@ impl Session {
     }
     pub fn write(&self, project: &Project) -> Res<()> {
         project.validate()?;
+        // Budget the exact on-disk representation before even creating a clip backup.
+        let bytes = bounded_json(project, true, MAX_JSON_BYTES)?;
         if self.project.tracks.iter().all(|t| t.clips.is_empty())
             && project.tracks.iter().any(|t| !t.clips.is_empty())
         {
@@ -425,7 +432,7 @@ impl Session {
                 .and_then(|f| f.sync_all())
                 .map_err(|_| "clip_backup_failed")?;
         }
-        atomic_json(&self.dir.join("project.mproj.json"), project).map_err(|e| {
+        atomic_bytes(&self.dir.join("project.mproj.json"), &bytes).map_err(|e| {
             if e == DIR_SYNC_FAILED {
                 "save_verify_uncertain".into()
             } else {

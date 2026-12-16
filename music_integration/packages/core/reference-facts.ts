@@ -77,14 +77,21 @@ export function buildReferenceFacts(raw: RawSeconds | undefined, duration: numbe
     tracks, roles: Object.fromEntries([...roles].sort(([a], [b]) => a.localeCompare(b)).map(([role, notes]) => [role, stats(notes, role)])), stems };
 }
 
+export function hasReferenceHarmonyEvidence(evidence?: {
+  chords: readonly { chord: string }[]; mode_candidates: readonly unknown[];
+}) {
+  return !!evidence && (evidence.mode_candidates.length > 0 ||
+    evidence.chords.some(({ chord }) => /^[A-G][b#]?(?:[a-zA-Z0-9#()+-]{0,16})$/u.test(chord)));
+}
+
 export function exportReferenceFactSkillDraft(bundle: {
   manifest: { bundle_id: string; validity: string; analyzed_range_seconds: { start: number; end: number } };
   fact_profile?: ReferenceFactProfile;
   skeleton?: { time_mapping: { bpm: number; meter: { numerator: number; denominator: number } };
     harmonic_evidence?: { chords: readonly { chord: string; start_sec: number; end_sec: number }[] } };
 }) {
-  const facts = referenceFactProfileSchema.parse(bundle.fact_profile);
   if (bundle.manifest.validity !== 'valid') throw new IntegrationError('precondition', 'reference_bundle_invalidated');
+  const facts = referenceFactProfileSchema.parse(bundle.fact_profile);
   const id = bundle.manifest.bundle_id.replace(/[^a-z0-9-]/g, '-').slice(0, 64);
   const name = 'Reference audio facts';
   const description = 'Measured reference audio evidence and editable authoring notes.';

@@ -1,9 +1,12 @@
+import { encodeMidiBuffer, parseMidiBuffer } from '../packages/core/midi-io.js';
+import type { MidiReferenceBundle } from '../packages/core/midi-reference.js';
+
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { ReferenceBundleLibrary, exportReferenceFactSkillDraft, extractReferenceBundle, validateReferenceBundle } from '../packages/core/reference-bundle.js';
+import { isAudioReference, ReferenceBundleLibrary, exportReferenceFactSkillDraft, extractReferenceBundle, validateReferenceBundle } from '../packages/core/reference-bundle.js';
 import { rankAudioModes } from '../packages/core/audio-reader.js';
 import { suggestReferencePacks } from '../packages/core/reference-palette.js';
 import { extractArrangerPatternFromTranscription } from '../packages/core/arranger-learner.js';
@@ -92,7 +95,7 @@ test('preview writes nothing; atomic save exposes all assets to fresh libraries'
   assert.deepEqual(await fs.readdir(root), []); assert.deepEqual(await library.list(), []);
   await assert.rejects(library.savePreview('unknown'), /preview_required/);
   await assert.rejects(library.savePreview(preview.preview_id, { min_confidence: 1 }), /requires_review/);
-  const saved = await library.savePreview(preview.preview_id, { allow_low_confidence_save: true }); const { manifest } = saved.bundle;
+  const saved = await library.savePreview(preview.preview_id, { allow_low_confidence_save: true }); assert.ok(isAudioReference(saved.bundle)); const { manifest } = saved.bundle;
   assert.deepEqual(await new ReferenceBundleLibrary(root).get(manifest.bundle_id), saved.bundle);
   assert.equal((await new StyleLibrary(root).get(manifest.style_id)).style_id, manifest.style_id);
   assert.equal((await new FormLibrary(root).get(manifest.form_id)).form_id, manifest.form_id);
@@ -121,6 +124,7 @@ test('calibration invalidates assets and previews across instances, scoped to so
   const other = new ReferenceBundleLibrary(root); const result = await other.invalidate(sha, { start: 0, end: 600 }, { bpm: 110, key_string: 'D minor' });
   assert.equal(result.calibration.revision, 1);
   const stored = await library.get(preview.bundle.manifest.bundle_id);
+  assert.ok(isAudioReference(stored));
   assert.equal(stored.manifest.invalidation?.reason, 'calibration_changed'); assert.equal(stored.manifest.calibration.revision, 0);
   await assert.rejects(library.savePreview(preview.preview_id, { overwrite: true, allow_low_confidence_save: true }), /calibration_changed/);
   await assert.rejects(library.getPreview(preview.preview_id), /calibration_changed/);
@@ -129,6 +133,31 @@ test('calibration invalidates assets and previews across instances, scoped to so
   await assert.rejects(new FormLibrary(root).update(stored.manifest.form_id, {}), /asset_protected/);
   await assert.rejects(new ArrangerLibrary(root).delete(stored.manifest.arranger_id), /asset_protected/);
   assert.deepEqual(await other.calibration(sha, { start: 0, end: 50 }), { revision: 0, overrides: {} });
+});
+
+test('a malformed reference record does not hide recoverable bundles or get erased by their updates', async t => {
+  const root = await workspace(t);
+  const service = new MusicService({ workspace: root, engineKind: 'lite', binary: '/not-started' });
+  t.after(() => service.close());
+  const { preview_id, bundle: saved } = service.referenceBundles.preview(bundle());
+  await service.referenceBundles.savePreview(preview_id, { allow_low_confidence_save: true });
+  const file = path.join(root, 'references/library.json');
+  const store = JSON.parse(await fs.readFile(file, 'utf8'));
+  const malformed = { manifest: { bundle_id: 'malformed' }, skeleton: null };
+  store.bundles.unshift(malformed);
+  await fs.writeFile(file, JSON.stringify(store));
+  const listing = await service.invoke('music_style', { action: 'list_reference_bundles' });
+  assert.deepEqual(listing.bundles.map((manifest: { bundle_id: string }) => manifest.bundle_id), [saved.manifest.bundle_id]);
+  assert.ok(isAudioReference(saved));
+  assert.equal(listing.bundle_names[saved.manifest.bundle_id], saved.style.name);
+  await assert.rejects(service.invoke('music_style', { action: 'get_reference_bundle', bundle_id: 'malformed' }), /invalid_reference_bundle/);
+  const get = { action: 'get_reference_bundle', bundle_id: saved.manifest.bundle_id };
+  assert.equal((await service.invoke('music_style', get)).bundle.manifest.validity, 'valid');
+  await service.referenceBundles.invalidate(sha, { start: 0, end: 600 }, { bpm: 110 });
+  const invalidated = (await service.invoke('music_style', get)).bundle;
+  assert.equal(invalidated.manifest.validity, 'invalidated');
+  assert.deepEqual(invalidated.fact_profile, saved.fact_profile);
+  assert.deepEqual(JSON.parse(await fs.readFile(file, 'utf8')).bundles[0], malformed);
 });
 
 test('bass candidates use the selected reference bars and expire after reference calibration', async (t) => {
@@ -141,6 +170,7 @@ test('bass candidates use the selected reference bars and expire after reference
   Object.assign(withGap.skeleton.bars[3]!, { chord: 'N', confidence: 0 });
   const { preview_id } = service.referenceBundles.preview(withGap);
   const { bundle: saved } = await service.referenceBundles.savePreview(preview_id, { allow_low_confidence_save: true });
+  assert.ok(isAudioReference(saved));
   const { bundle_id } = saved.manifest;
   const listing = { action: 'list_reference_bundles', include_harmony_sources: true };
   assert.deepEqual((await service.invoke('music_style', listing)).harmony_sources, [{
@@ -254,7 +284,8 @@ test('reference calibration supplies complete fixed bars without reporting an ob
   await calibrate({ bpm: 120, meter });
   const { bundle } = await service.invoke('music_style', { ...learn, overrides: { bpm: 120, meter } });
   assert.equal(bundle.manifest.calibration.revision, 2);
-  assert.equal(bundle.skeleton.time_mapping.beat_grid, undefined);
+  assert.equal(bundle.skeleton.time_mapping.beat_grid.source, 'manual');
+  assert.ok(bundle.skeleton.time_mapping.beat_grid.beats.every((point: { observed: boolean }) => !point.observed));
   assert.deepEqual(bundle.skeleton.time_mapping.bar_beats, [
     { index: 0, start: 0, end: 3 }, { index: 1, start: 3, end: 6 },
   ]);
@@ -271,7 +302,8 @@ test('reference calibration supplies complete fixed bars without reporting an ob
   assert.equal(marked.manifest.calibration.revision, 3);
   assert.equal(marked.manifest.calibration.overrides.downbeat_seconds, 0.075);
   assert.notEqual(marked.manifest.reading_key, bundle.manifest.reading_key);
-  assert.equal(marked.skeleton.time_mapping.beat_grid, undefined);
+  assert.equal(marked.skeleton.time_mapping.beat_grid.source, 'manual');
+  assert.equal(marked.skeleton.time_mapping.beat_grid.beats[0].seconds, 0.075);
   assert.deepEqual(marked.skeleton.bars.map((bar: { start_seconds: number; end_seconds: number }) =>
     [bar.start_seconds, bar.end_seconds]), [[0.075, 1.575], [1.575, 3.075]]);
   assert.deepEqual(await service.referenceBundles.list(), []);
@@ -510,7 +542,7 @@ test('selective reference import reconciles an uncertain Lite write from actual 
   await library.savePreview(preview_id, { allow_low_confidence_save: true });
   await service.invoke('music_project', { action: 'create', name: 'Reference import' });
   const revision = service.adapter.getRevision();
-  const args = { action: 'import_reference_tracks', bundle_id: learned.manifest.bundle_id, expected_revision: revision,
+  const args = { action: 'import_reference_tracks', operation_id: 'selective-op', bundle_id: learned.manifest.bundle_id, expected_revision: revision,
     reference_import: { import_id: 'selective-a', track_indexes: [1], apply_tempo_map: true, insert_beat: 2 } };
   const engineCall = service.adapter.call.bind(service.adapter);
   const stub = t.mock.method(service.adapter, 'call', async (...args: Parameters<typeof engineCall>) => {
@@ -526,12 +558,14 @@ test('selective reference import reconciles an uncertain Lite write from actual 
   assert.equal(committed.tracks[0].cc.length, 2);
   assert.equal(committed.tracks[0].pitch_bend.length, 2);
   assert.equal((await service.invoke('music_style', args)).idempotent_replay, true);
-  await assert.rejects(service.invoke('music_style', { ...args, expected_revision: receipt.revision,
+  await assert.rejects(service.invoke('music_style', { ...args, operation_id: 'selective-op-b', expected_revision: receipt.revision,
     reference_import: { ...args.reference_import, import_id: 'selective-b' } }), /requires_empty_project/);
   stub.mock.restore();
   await engineCall('project_apply', { mode: 'merge', project: { tracks: [
     { track_id: receipt.track_ids[0], cc: [] },
   ] } });
+  assert.equal((await service.invoke('music_style', args)).status, 'partial');
+  assert.equal((await service.invoke('music_style', { ...args, operation_id: 'other-op' })).status, 'partial');
   const rechecked = await service.invoke('music_style', { ...args, reference_import: { ...args.reference_import, reconcile_only: true } });
   assert.equal(rechecked.status, 'partial');
   assert.deepEqual(rechecked.track_ids, []);
@@ -573,4 +607,47 @@ test('stemless solo references measure the stereo full mix and export it in the 
     const draft = await service.invoke('music_style', { action: 'export_reference_fact_draft', preview_id: preview.preview_id });
     assert.match(draft.markdown, /## Stem measurements\n- mix: .*K-weighted LUFS/);
   }
+});
+
+test('v1 and v2 share storage and enumeration, never audio bindings or calibration scopes', async t => {
+  const root = await workspace(t);
+  const service = new MusicService({ workspace: root, engineKind: 'lite', binary: '/not-started' });
+  t.after(() => service.close());
+  const library = service.referenceBundles;
+  const audio = bundle();
+  const midi: MidiReferenceBundle = {
+    manifest: { schema_version: 2, source_type: 'midi', name: 'Piano', validity: 'valid',
+      bundle_id: 'midi.reference_12345678901234567890', source_sha256: sha, calibration: { revision: 0, overrides: {} } },
+    skeleton: parseMidiBuffer(encodeMidiBuffer({ bpm: 120, tracks: [{ notes: [{ pitch: 60, velocity: 90, start: 0, length: 1 }] }] })),
+    fact_profile: { schema_version: 2, evidence_layer: 'fact', event_source: 'midi', bpm: 120,
+      meter: { numerator: 4, denominator: 4 }, trim_beats: 0, duration_seconds: 0.5,
+      harmony: [{ bar: 1, start_beat: 0, end_beat: 4, pitch_class_beats: [1,0,0,0,0,0,0,0,0,0,0,0],
+        bass: 60, candidate: 'N', confidence: 0 }] },
+  };
+  for (const asset of [audio, midi]) await library.savePreview(library.preview(asset).preview_id, { allow_low_confidence_save: true });
+  const listed = await service.invoke('music_style', { action: 'list_reference_bundles', include_harmony_sources: true });
+  assert.equal(listed.bundles.length, 2);
+  assert.equal(listed.bundle_names[midi.manifest.bundle_id], 'Piano');
+  assert.deepEqual(listed.harmony_sources.map((x: any) => x.bundle_id), [audio.manifest.bundle_id]);
+  for (const asset of [audio, midi]) {
+    const read = await service.invoke('music_style', { action: 'get_reference_bundle', bundle_id: asset.manifest.bundle_id });
+    assert.deepEqual(read.bundle.manifest, asset.manifest);
+  }
+  await assert.rejects(service.invoke('music_style', { action: 'suggest_reference_packs', bundle_id: midi.manifest.bundle_id }), /audio_reference_required/);
+  assert.deepEqual(await service.styles.get(audio.manifest.style_id), audio.style);
+  assert.deepEqual(await new FormLibrary(root).get(audio.manifest.form_id), audio.form);
+  assert.deepEqual(await new ArrangerLibrary(root).get(audio.manifest.arranger_id), audio.arranger);
+  await library.invalidate(sha, { start: 0, end: 600 }, { bpm: 100 });
+  assert.deepEqual(await library.get(midi.manifest.bundle_id), midi);
+  assert.equal((await library.get(audio.manifest.bundle_id)).manifest.validity, 'invalidated');
+  assert.throws(() => validateReferenceBundle({ ...midi, skeleton: {} }), /invalid_midi_reference_bundle/);
+  const file = path.join(root, 'references/library.json');
+  const store = JSON.parse(await fs.readFile(file, 'utf8'));
+  store.midi_calibrations[sha] = { revision: 'corrupt' };
+  await fs.writeFile(file, JSON.stringify(store));
+  assert.deepEqual((await library.list()).map(b => b.manifest.bundle_id), [audio.manifest.bundle_id]);
+  store.midi_calibrations[sha] = midi.manifest.calibration;
+  store.calibrations[sha + ':0:600'] = null;
+  await fs.writeFile(file, JSON.stringify(store));
+  assert.deepEqual(await library.list(), [midi]);
 });

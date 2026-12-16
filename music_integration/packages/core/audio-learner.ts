@@ -11,8 +11,8 @@ import type { TranscribedTrackData, TranscriptionTier } from './audio-transcribe
 
 export const audioBpmSchema = z.number().finite().min(40).max(240);
 export const audioMeterSchema = z.union([
-  z.object({ numerator: z.union([z.literal(2), z.literal(3), z.literal(4)]), denominator: z.literal(4) }).strict(),
-  z.object({ numerator: z.literal(6), denominator: z.literal(8) }).strict(),
+  z.object({ numerator: z.union([z.literal(2), z.literal(3), z.literal(4), z.literal(5)]), denominator: z.literal(4) }).strict(),
+  z.object({ numerator: z.union([z.literal(6), z.literal(7), z.literal(12)]), denominator: z.literal(8) }).strict(),
 ]);
 const keyPattern = /^([a-g])([#b♯♭]?)\s*(major|minor|maj|min|m)?$/i;
 const MIN_FUSION_TRACK_CONFIDENCE = 0.5;

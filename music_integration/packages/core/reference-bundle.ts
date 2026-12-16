@@ -1,3 +1,4 @@
+import { midiCalibrationSchema, validateMidiReference, type MidiCalibration, type MidiReferenceBundle } from './midi-reference.js';
 import { buildReferenceFacts, referenceFactProfileSchema, type ReferenceFactProfile } from './reference-facts.js';
 export { exportReferenceFactSkillDraft } from './reference-facts.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -43,7 +44,7 @@ const trackSchema = z.object({ transcription_source: transcriptionSourceSchema.o
   pitch_bend: z.array(beatBendSchema).max(8192).optional(), cc: z.array(beatCcSchema).max(8192).optional(),
   notes: z.array(z.object({ start: finite.nonnegative(), length: finite.positive(), pitch: z.number().int().min(0).max(127),
     velocity: z.number().int().min(1).max(127), confidence: confidence.optional() }).strict()) }).strict();
-const gridSchema = z.object({ originSeconds: finite, anacrusisBeats: finite, confidence,
+const gridSchema = z.object({ source: z.literal('manual').optional(), originSeconds: finite, anacrusisBeats: finite, confidence,
   secondsPerBeatBefore: finite.positive(), secondsPerBeatAfter: finite.positive(),
   beats: z.array(z.object({ seconds: finite, quarter: finite, confidence, observed: z.boolean() }).strict()),
 }).strict();
@@ -78,7 +79,12 @@ export const referenceManifestSchema = z.object({
   validity: z.enum(['valid', 'invalidated']),
   invalidation: z.object({ reason: z.literal('calibration_changed'), calibration: referenceCalibrationSchema }).strict().optional(),
 }).strict();
-export interface ReferenceBundle {
+export type ReferenceBundle = AudioReferenceBundle | MidiReferenceBundle;
+export function isAudioReference(bundle: ReferenceBundle): bundle is AudioReferenceBundle {
+  return bundle.manifest.schema_version === 1;
+}
+
+export interface AudioReferenceBundle {
   manifest: z.infer<typeof referenceManifestSchema>;
   skeleton: ReferenceSkeleton;
   fact_profile?: ReferenceFactProfile;
@@ -107,6 +113,11 @@ function roleRelativeDb(stemRmsDb: Record<string, number>) {
 }
 
 export function validateReferenceBundle(raw: unknown): ReferenceBundle {
+  if ((raw as Partial<ReferenceBundle> | null)?.manifest?.schema_version === 2) return validateMidiReference(raw);
+  return validateAudioReference(raw);
+}
+
+function validateAudioReference(raw: unknown): AudioReferenceBundle {
   const value = z.object({ manifest: referenceManifestSchema, skeleton: referenceSkeletonSchema,
     fact_profile: referenceFactProfileSchema.optional(), style: z.unknown(), form: z.unknown(), arranger: z.unknown(), confidence, warnings: z.array(z.string()) }).strict().safeParse(raw);
   if (!value.success) throw new IntegrationError('invalid_input', 'invalid_reference_bundle');
@@ -131,7 +142,7 @@ export function validateReferenceBundle(raw: unknown): ReferenceBundle {
 export function extractReferenceBundle(reading: AudioReadingReport, evidence: {
   tracks: TranscribedTrackData[]; report: AudioTranscriptionReport;
 }, options: { originalBars?: NonNullable<AudioReadingReport['musical']['bars']>; beatGrid?: BeatGrid;
-  calibration?: ReferenceCalibration; name?: string; track_confidence_threshold?: number } = {}): ReferenceBundle {
+  calibration?: ReferenceCalibration; name?: string; track_confidence_threshold?: number } = {}): AudioReferenceBundle {
   const calibration = referenceCalibrationSchema.parse(options.calibration ?? { revision: 0, overrides: {} });
   const report = evidence.report;
   if (report.sha256 !== reading.sha256 || report.reading_key !== reading.reading_key || report.truncated ||
@@ -197,7 +208,7 @@ export function extractReferenceBundle(reading: AudioReadingReport, evidence: {
   }
   const mixHint = report.stem_rms_db ? { stem_rms_db: report.stem_rms_db,
     role_relative_db: roleRelativeDb(report.stem_rms_db) } : undefined;
-  return validateReferenceBundle({
+  return validateAudioReference({
     manifest: { schema_version: 1, ...ids, source_sha256: reading.sha256, reading_key: reading.reading_key,
       analyzed_range_seconds: reading.analyzed_range_seconds, calibration, analyzer_version: reading.analyzer_version,
       amt: { provider: report.provider, provider_version: report.provider_version, weight_versions: report.loaded_weights ?? report.weight_versions ?? {}, ...(report.stem_cache_key ? { stem_cache_key: report.stem_cache_key } : {}), ...(report.source_mode ? { source_mode: report.source_mode } : {}), transcription_tier: report.transcription_tier },
@@ -216,10 +227,50 @@ export function extractReferenceBundle(reading: AudioReadingReport, evidence: {
   });
 }
 
-interface Store { schema_version: 1; bundles: ReferenceBundle[]; calibrations: Record<string, ReferenceCalibration> }
+interface Store {
+  schema_version: 1;
+  bundles: unknown[];
+  calibrations: Record<string, unknown>;
+  midi_calibrations?: Record<string, unknown>;
+}
 const queues = new Map<string, Promise<void>>();
 const scopeKey = (sha: string, range: { start: number; end: number }) => `${sha}:${range.start}:${range.end}`;
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const storedBundleId = (raw: unknown) => (raw as Partial<ReferenceBundle> | null)?.manifest?.bundle_id;
+
+// Validate calibration entries only in their own source scope. Keep unrelated bytes on writes.
+function audioCalibration(store: Store, key: string) {
+  return referenceCalibrationSchema.optional().parse(store.calibrations[key]);
+}
+
+function currentMidiCalibration(store: Store, sha: string) {
+  return midiCalibrationSchema.optional().parse(store.midi_calibrations?.[sha]);
+}
+
+function checkMidiRevision(current: MidiCalibration, next: MidiCalibration) {
+  if (next.revision !== current.revision + 1 && digest(current) !== digest(next))
+    throw new IntegrationError('conflict', 'reference_calibration_changed');
+}
+
+function readStoredBundle(raw: unknown, store: Store) {
+  const bundle = validateReferenceBundle(raw);
+  if (!isAudioReference(bundle)) {
+    const { manifest } = bundle;
+    const current = currentMidiCalibration(store, manifest.source_sha256);
+    if (current && digest(current) !== digest(manifest.calibration)) {
+      manifest.validity = 'invalidated';
+      manifest.invalidation = { reason: 'calibration_changed', calibration: current };
+    }
+    return bundle;
+  }
+  const { manifest } = bundle;
+  const current = audioCalibration(store, scopeKey(manifest.source_sha256, manifest.analyzed_range_seconds));
+  if (manifest.validity === 'valid' && current && digest(current) !== digest(manifest.calibration)) {
+    manifest.validity = 'invalidated';
+    manifest.invalidation = { reason: 'calibration_changed', calibration: current };
+  }
+  return bundle;
+}
 
 /** One rename publishes all four bound assets. No partially visible Style/Form/Arranger files. */
 export class ReferenceBundleLibrary {
@@ -232,8 +283,9 @@ export class ReferenceBundleLibrary {
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { schema_version: 1, bundles: [], calibrations: {} }; throw error; }
     const data = JSON.parse(raw);
     if (data.schema_version !== 1 || !Array.isArray(data.bundles)) throw new IntegrationError('execution_failed', 'invalid_reference_library');
-    return { schema_version: 1, bundles: data.bundles.map(validateReferenceBundle),
-      calibrations: z.record(referenceCalibrationSchema).parse(data.calibrations) };
+    return { schema_version: 1, bundles: data.bundles,
+      calibrations: z.record(z.unknown()).parse(data.calibrations),
+      midi_calibrations: z.record(z.unknown()).optional().parse(data.midi_calibrations) };
   }
   private async transaction<T>(apply: (store: Store) => T, signal?: AbortSignal): Promise<T> {
     const run = (queues.get(this.file) ?? Promise.resolve()).then(async () => {
@@ -255,7 +307,10 @@ export class ReferenceBundleLibrary {
     try { return await run; } finally { if (queues.get(this.file) === settled) queues.delete(this.file); }
   }
   async calibration(sha: string, range: { start: number; end: number }) {
-    return (await this.read()).calibrations[scopeKey(sha, range)] ?? { revision: 0, overrides: {} };
+    return audioCalibration(await this.read(), scopeKey(sha, range)) ?? { revision: 0, overrides: {} };
+  }
+  async midiCalibration(sha: string): Promise<MidiCalibration> {
+    return currentMidiCalibration(await this.read(), sha) ?? { revision: 0, overrides: {} };
   }
   preview(input: ReferenceBundle) {
     const bundle = validateReferenceBundle(input);
@@ -268,6 +323,11 @@ export class ReferenceBundleLibrary {
   async getPreview(id: string) {
     const bundle = this.previews.get(id);
     if (!bundle) throw new IntegrationError('precondition', 'reference_preview_required');
+    if (!isAudioReference(bundle)) {
+      const current = await this.midiCalibration(bundle.manifest.source_sha256);
+      checkMidiRevision(current, bundle.manifest.calibration);
+      return structuredClone(bundle);
+    }
     const current = await this.calibration(bundle.manifest.source_sha256, bundle.manifest.analyzed_range_seconds);
     if (digest(current) !== digest(bundle.manifest.calibration)) throw new IntegrationError('conflict', 'reference_calibration_changed');
     return structuredClone(bundle);
@@ -275,27 +335,41 @@ export class ReferenceBundleLibrary {
   async savePreview(previewId: string, options: { overwrite?: boolean; allow_low_confidence_save?: boolean; min_confidence?: number; signal?: AbortSignal } = {}) {
     const bundle = this.previews.get(previewId);
     if (!bundle) throw new IntegrationError('precondition', 'reference_preview_required');
-    if (bundle.confidence < (options.min_confidence ?? 0.5) && !options.allow_low_confidence_save) {
+    if (isAudioReference(bundle) && bundle.confidence < (options.min_confidence ?? 0.5) && !options.allow_low_confidence_save) {
       throw new IntegrationError('precondition', 'low_confidence_reference_requires_review');
     }
     const saved = await this.transaction((store) => {
-      const { source_sha256: sha, analyzed_range_seconds: range, calibration } = bundle.manifest;
-      const key = scopeKey(sha, range);
-      const current = store.calibrations[key];
-      if (current && digest(current) !== digest(calibration)) throw new IntegrationError('conflict', 'reference_calibration_changed');
-      const index = store.bundles.findIndex((item) => item.manifest.bundle_id === bundle.manifest.bundle_id);
+      const sha = bundle.manifest.source_sha256;
+      if (isAudioReference(bundle)) {
+        const key = scopeKey(sha, bundle.manifest.analyzed_range_seconds);
+        const current = audioCalibration(store, key);
+        if (current && digest(current) !== digest(bundle.manifest.calibration)) throw new IntegrationError('conflict', 'reference_calibration_changed');
+        store.calibrations[key] = bundle.manifest.calibration;
+      } else {
+        const current = currentMidiCalibration(store, sha) ?? { revision: 0, overrides: {} };
+        const next = bundle.manifest.calibration;
+        checkMidiRevision(current, next);
+        (store.midi_calibrations ??= {})[sha] = next;
+      }
+      const index = store.bundles.findIndex((item) => storedBundleId(item) === bundle.manifest.bundle_id);
       if (index >= 0 && !options.overwrite) throw new IntegrationError('conflict', 'reference_bundle_exists');
       if (index >= 0) store.bundles[index] = structuredClone(bundle); else store.bundles.push(structuredClone(bundle));
-      store.calibrations[key] = calibration;
       return structuredClone(bundle);
     }, options.signal);
     return { report_kind: 'reference_bundle_saved', schema_version: 1, saved: true, bundle: saved };
   }
-  async list() { return (await this.read()).bundles; }
+  async list() {
+    const store = await this.read();
+    // Leave unreadable records in the library so valid neighboring assets remain recoverable.
+    return store.bundles.flatMap(raw => {
+      try { return [readStoredBundle(raw, store)]; } catch { return []; }
+    });
+  }
   async get(id: string) {
-    const bundle = (await this.list()).find((item) => item.manifest.bundle_id === id);
+    const store = await this.read();
+    const bundle = store.bundles.find((item) => storedBundleId(item) === id);
     if (!bundle) throw new IntegrationError('invalid_input', 'reference_bundle_not_found');
-    return bundle;
+    return readStoredBundle(bundle, store);
   }
   async invalidate(sha: string, range: { start: number; end: number }, overrides: ReferenceCalibration['overrides']) {
     const parsed = audioLearningOverridesSchema.parse(overrides);
@@ -308,32 +382,35 @@ export class ReferenceBundleLibrary {
     if (!/^[a-f0-9]{64}$/.test(sha)) throw new IntegrationError('invalid_input', 'invalid_reference_source_hash');
     return this.transaction((store) => {
       const key = scopeKey(sha, range);
-      const previous = store.calibrations[key] ?? { revision: 0, overrides: {} };
+      const previous = audioCalibration(store, key) ?? { revision: 0, overrides: {} };
       const calibration = { revision: previous.revision + 1, overrides: parsed };
       store.calibrations[key] = calibration;
       for (const [id, preview] of this.previews) {
-        if (scopeKey(preview.manifest.source_sha256, preview.manifest.analyzed_range_seconds) === key) this.previews.delete(id);
+        if (isAudioReference(preview) && scopeKey(preview.manifest.source_sha256, preview.manifest.analyzed_range_seconds) === key) this.previews.delete(id);
       }
       const invalidated: string[] = [];
-      for (const bundle of store.bundles) {
-        if (scopeKey(bundle.manifest.source_sha256, bundle.manifest.analyzed_range_seconds) !== key) continue;
+      store.bundles = store.bundles.map(raw => {
+        let bundle: ReferenceBundle;
+        try { bundle = validateReferenceBundle(raw); } catch { return raw; }
+        if (!isAudioReference(bundle) || scopeKey(bundle.manifest.source_sha256, bundle.manifest.analyzed_range_seconds) !== key) return raw;
         bundle.manifest.validity = 'invalidated';
         bundle.manifest.invalidation = { reason: 'calibration_changed', calibration };
         invalidated.push(bundle.manifest.bundle_id);
-      }
+        return bundle;
+      });
       return { report_kind: 'reference_bundle_invalidation', calibration, invalidated };
     });
   }
 }
 
-export async function referenceAssets(root: string) {
-  return (await new ReferenceBundleLibrary(root).list()).filter((bundle) => bundle.manifest.validity === 'valid');
+export async function audioReferenceAssets(root: string) {
+  return (await new ReferenceBundleLibrary(root).list()).filter(isAudioReference).filter((bundle) => bundle.manifest.validity === 'valid');
 }
 
 /** Bound assets, including invalidated ones, must only change through the bundle transaction. */
 export async function assertReferenceAssetWritable(root: string, kind: 'style' | 'form' | 'arranger', id: string) {
   const key = `${kind}_id` as 'style_id' | 'form_id' | 'arranger_id';
-  if ((await new ReferenceBundleLibrary(root).list()).some((bundle) => bundle.manifest[key] === id)) {
+  if ((await new ReferenceBundleLibrary(root).list()).filter(isAudioReference).some((bundle) => bundle.manifest[key] === id)) {
     throw new IntegrationError('conflict', 'reference_bundle_asset_protected');
   }
 }

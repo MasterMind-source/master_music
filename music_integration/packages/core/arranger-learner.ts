@@ -325,7 +325,7 @@ export function extractArrangerPatternFromParsedMidis(midis: readonly ParsedMidi
 
 export function extractArrangerPatternFromMidi(input: Buffer | readonly Buffer[], options: LearningOptions = {}) {
   const buffers = Buffer.isBuffer(input) ? [input] : input;
-  return extractArrangerPatternFromParsedMidis(buffers.map(parseMidiBuffer), options);
+  return extractArrangerPatternFromParsedMidis(buffers.map(buffer => parseMidiBuffer(buffer)), options);
 }
 
 /** Track identities, programs and roles come from the same transcription, never channel guesses. */

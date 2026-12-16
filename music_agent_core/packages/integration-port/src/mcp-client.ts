@@ -42,7 +42,7 @@ export function audioRpcDeadlineMs(
       ? 335_000 : demucsBudget + 35_000;
   if (name === "music_analyze" && args.mode === "audio_transcribe" && args.list_providers_only !== true) {
     minimum = providerBudget(args.provider ?? "auto", args.source_mode);
-  } else if (name === "music_style" && args.action === "learn_reference_bundle") {
+  } else if (name === "music_style" && args.action === "learn_reference_bundle" && !args.staged_ref && !args.midi_overrides) {
     minimum = providerBudget(args.provider ?? "auto", args.source_mode);
   } else if (name === "music_style" && args.action === "learn_audio" &&
     args.transcription_assist !== undefined && args.transcription_assist !== "none") {
@@ -337,6 +337,7 @@ export class McpCapabilityPort implements CapabilityPort {
   async close(): Promise<void> { await this.client.close(); }
 
   private mutationRevisionDelta(request: CapabilityRequest, result: any): number {
+    if (request.operation === "arrange" && (request.input as { action?: string })?.action === "preview_midi") return 0;
     if (result?.idempotent_hit === true || result?.idempotent_replay === true) return 0;
     if (request.operation === "create_project" || request.operation === "open" || request.operation === "set_timeline" || request.operation === "create_track" || request.operation === "bind_sound" || request.operation === "midi_edit" || request.operation === "midi_range_replace" || request.operation === "mix_update" || request.operation === "save_verify" || request.operation === "arrange" || request.operation === "revise" || request.operation === "mix") return 1;
     if (request.operation === "project") {
@@ -394,7 +395,7 @@ export class McpCapabilityPort implements CapabilityPort {
       (tool === "music_project" && args.action === "open"));
     const operation = projectIndependentOperation(tool, args);
     const providerQuery = operation === "audio_transcription_providers";
-    const independentLibrary = operation === "learn_arranger" || (tool === "music_style" && !!operation &&
+    const independentLibrary = (operation === "learn_reference_bundle" && !audioOperation(tool, args)) || operation === "learn_arranger" || (tool === "music_style" && !!operation &&
       !["learn_audio", "learn_form_audio", "learn_reference_bundle"].includes(operation));
     if (providerQuery) delete args.expected_revision;
     const externalAudioRequest = !!audioOperation(tool, args) && args.reference_path !== undefined;

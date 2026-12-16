@@ -1,10 +1,16 @@
+import { isReferenceMeter } from "./desktop-types.js";
 import { execFile, spawn } from "node:child_process";
 import { classifyExportError, encodeExportMp3, ExportAudioError, nativeAudioFFmpeg, probeMp3Encoder, type AudioClipRange, type ListeningAudioSource, type ListeningSource } from "./native-audio.ts";
 export { copyProjectSkills, createSkillStore } from "../../music_agent_core/packages/pi-core/src/skills.ts";
 import { PreviewFile, type PreviewAudio, type ReferenceAudioType } from "./preview-file.ts";
 import { amtCacheDirectory, openCachedStem } from "../../music_integration/packages/core/amt-cache.ts";
+import type { AudioReferenceBundle, ReferenceBundle } from "../../music_integration/packages/core/reference-bundle.ts";
+import { hasReferenceHarmonyEvidence } from "../../music_integration/packages/core/reference-facts.ts";
+import { MidiStagingStore, type StagedMidi } from "../../music_integration/packages/core/midi-staging.ts";
+import { parseMidiBuffer } from "../../music_integration/packages/core/midi-io.ts";
+import type { MidiImportDraft, MidiImportPreview, MidiImportResult, MidiPreviewOptions } from "./desktop-types.ts";
 import { barAt, barBeat, beatSeconds, secondsBeat } from "./transport.ts";
-import type { AmtStatus, ReferenceAsset, ReferenceFactProfile, ReferenceImportInput, ReferenceImportReceipt, ReferenceSkillDraft, ReferenceSourceMode, ReferenceStem, BassPreviewReport, ExportFormat, ExportResult, LocalSound, ReferenceCalibrationInput, ReferenceDraft, ReferenceHarmonyChoice, ReferenceHarmonySource, ReferenceRange, ReferenceReading, Summary } from "./desktop-types.ts";
+import type { AmtStatus, ReferenceAsset, ReferenceBundleEntry, ReferenceImportInput, ReferenceImportReceipt, ReferenceSkillDraft, ReferenceSourceMode, ReferenceStem, BassPreviewReport, ExportFormat, ExportResult, LocalSound, ReferenceCalibrationInput, ReferenceDraft, ReferenceHarmonyChoice, ReferenceHarmonySource, ReferenceRange, ReferenceReading, Summary } from "./desktop-types.ts";
 import { catalogSound, downloadCatalogSound } from "./sound-library.ts";
 export { soundLibraryCatalog } from "./sound-library.ts";
 import {
@@ -44,7 +50,7 @@ import {
 } from "node:fs/promises";
 import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { promisify } from "node:util";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 const referenceSelector = (asset: ReferenceAsset) => asset.previewId ? { preview_id: asset.previewId } : { bundle_id: asset.bundleId };
 
@@ -73,6 +79,31 @@ let windowsPython: Promise<string | undefined> | undefined;
 const referenceAudioTypes: Readonly<Record<string, ReferenceAudioType>> = {
   ".wav": "audio/wav", ".flac": "audio/flac", ".mp3": "audio/mpeg", ".ogg": "audio/ogg", ".m4a": "audio/mp4",
 };
+const workspaceReferenceFile = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.(?:wav|flac|mp3|ogg|m4a)$/u;
+const referencePrefix = "ref://workspace_refs/";
+
+type ReferenceSource = {
+  summary: ReferenceReading;
+  fileName?: string;
+  sha256: string;
+  requestedRange?: ReferenceRange;
+  preview?: { id: string; bundleId: string; savable: boolean; draft: ReferenceDraft };
+};
+
+type ReferenceSourceAssociation = {
+  schema_version: 1;
+  file_name: string;
+  sha256: string;
+  reading_key?: string;
+  range: ReferenceRange;
+  requested_range?: ReferenceRange;
+  duration_seconds?: number;
+  truncated: boolean;
+};
+
+function sameReferenceRange(a: ReferenceRange | undefined, b: ReferenceRange) {
+  return a?.start === b.start && a.end === b.end;
+}
 
 function stemFileName(index: number, trackName: string) {
   const cleaned = trackName.replace(/[\p{Cc}\p{Cf}<>:"/\\|?*]/gu, "-").trim();
@@ -84,8 +115,59 @@ function referenceCalibration(overrides?: AudioReadingOverrides): ReferenceCalib
   const meter = overrides?.meter && `${overrides.meter.numerator}/${overrides.meter.denominator}`;
   return {
     bpm: overrides?.bpm,
-    meter: meter === "3/4" || meter === "4/4" || meter === "6/8" ? meter : undefined,
+    meter: isReferenceMeter(meter) ? meter : undefined,
     downbeat_seconds: overrides?.downbeat_seconds ?? undefined,
+  };
+}
+
+function midiReferenceSource(bundle: Exclude<ReferenceBundle, AudioReferenceBundle>, previewId?: string): ReferenceSource {
+  const { manifest, skeleton, fact_profile: facts } = bundle;
+  const { bundle_id: bundleId, source_sha256: sha256, calibration, validity } = manifest;
+  const analysis: Omit<ReferenceDraft, "preview_id"> = {
+    calibration_revision: calibration.revision, calibration: calibration.overrides, fact_profile: facts,
+    bpm: facts.bpm, meter: facts.meter, fixed_grid: false, confidence: 1,
+    bars: facts.harmony.length, usable_bars: facts.harmony.filter(b => (b.override ?? b.candidate) !== "N").length,
+    has_transcribed_notes: true, first_bars: [],
+    tracks: skeleton.tracks.map(t => ({ index: t.index, name: t.name, note_count: t.note_count,
+      role: `逻辑轨 ${t.logical_track + 1} · 通道 ${t.channel + 1} · Program ${t.program ?? 0} · ${t.cc_count} CC` })),
+    midi: {
+      ppq: skeleton.ticks_per_quarter, source_bpm: skeleton.bpm,
+      alignment: skeleton.grid_alignment.within_tolerance_ratio, leading_beats: skeleton.first_note!.beat,
+      trim_beats: facts.trim_beats, tempo_points: skeleton.tempo_map.length, meter_points: skeleton.meter_map.length,
+    },
+  };
+  const summary: ReferenceReading = {
+    source_type: "midi", reference_id: "", reading_key: sha256 + ":" + bundleId, name: manifest.name,
+    range: { start: 0, end: facts.duration_seconds }, segment: false, truncated: false, calibration: calibration.overrides,
+    ...(!previewId && { saved: true, bundle: { ...analysis, bundle_id: bundleId, validity, can_generate_skill: validity === "valid" } }),
+  };
+  if (!previewId) return { summary, sha256 };
+  const draft = { ...analysis, preview_id: previewId };
+  return { summary: { ...summary, preview: draft }, sha256, preview: { id: previewId, bundleId, savable: true, draft } };
+}
+
+function summarizeReferenceBundle(bundle: AudioReferenceBundle): Omit<ReferenceDraft, "preview_id"> {
+  const { manifest, skeleton: { time_mapping, bars, raw_seconds, tracks } } = bundle;
+  const { beat_grid: grid } = time_mapping;
+  const { source_mode, provider } = manifest.amt;
+  return {
+    fact_profile: bundle.fact_profile, source_mode, provider,
+    tracks: raw_seconds?.tracks.map(({ name, role, stem_name, notes }, index) =>
+      ({ index, name, role, stem_name, note_count: notes.length })),
+    calibration_revision: manifest.calibration.revision,
+    calibration_bpm: manifest.calibration.overrides.bpm,
+    calibration: referenceCalibration(manifest.calibration.overrides),
+    bpm: time_mapping.bpm,
+    meter: time_mapping.meter,
+    grid: grid && grid.source !== "manual" ? { confidence: grid.confidence, pickup: grid.anacrusisBeats } : undefined,
+    fixed_grid: bundle.warnings.includes("fixed_bar_grid_from_calibration"),
+    confidence: bundle.confidence,
+    bars: bars.length,
+    usable_bars: bars.filter(({ chord }) => chord.trim() && chord !== "N").length,
+    has_transcribed_notes: (source_mode !== "full_mix" || provider !== "deterministic_draft") &&
+      tracks.some(track => track.notes.length > 0),
+    first_bars: bars.slice(0, 16).map(({ index, start_seconds, end_seconds, chord, confidence }) =>
+      ({ index, start_seconds, end_seconds, chord, confidence })),
   };
 }
 
@@ -178,13 +260,19 @@ export async function openTask(
   const exportCancelDir = join(root, ".tmp", "export-cancel");
   const refFile = join(root, "desktop-project-ref");
   const pendingFile = join(root, "pending-manual-edits.json");
+  const engineBinary = join(resources, process.platform === "win32" ? "music-engine.exe" : "music-engine");
+  const midiStaging = new MidiStagingStore(root, engineBinary);
+  let midiDraft: { source: StagedMidi; preview?: MidiImportPreview; unresolved?: true } | undefined;
+  const taskId = basename(root);
+  const store = new WorkbenchStateStore(root, taskId, "lite");
+  const audioReadings = new AudioReadingStore(root, taskId);
   let pending = await loadPendingEdits(pendingFile);
   let previousSessionEditSeq = pending.lastIssuedSeq;
   let editWrites = Promise.resolve();
   let unsavedEdits = false;
   let chat: Awaited<ReturnType<typeof createDesktopChat>>;
   let bassPreview: BassPreviewReport | undefined;
-  let referenceReading: { summary: ReferenceReading; fileName: string; sha256: string; preview?: { id: string; savable: boolean } } | undefined;
+  let referenceReading: ReferenceSource | undefined;
   let referenceJob: AbortController | undefined;
   let setupJob: AbortController | undefined;
   let loadedAmt: { device?: "cpu" | "cuda"; weights: Record<string, string> } = { weights: {} };
@@ -251,10 +339,7 @@ export async function openTask(
       HME_AUDIO_BACKEND: "dummy",
       HME_ENGINE_KIND: "lite",
       ...(process.env.MUSIC_LIFECYCLE_LOG ? { MUSIC_LIFECYCLE_LOG: process.env.MUSIC_LIFECYCLE_LOG } : {}),
-      HME_BINARY: join(
-        resources,
-        process.platform === "win32" ? "music-engine.exe" : "music-engine",
-      ),
+      HME_BINARY: engineBinary,
       HME_FLUIDR3_GM_SF2: join(resources, "FluidR3_GM.sf2"),
       HME_ALLOWED_SOUND_DIRS: resources,
     },
@@ -385,8 +470,6 @@ export async function openTask(
       await writeFile(refFile + ".tmp", created.project_ref);
       await rename(refFile + ".tmp", refFile);
     }
-    const taskId = root.split(sep).at(-1)!,
-      store = new WorkbenchStateStore(root, taskId, "lite");
     const s = await unwrap(session.tracks());
     if (!validSession(s) || memory.snapshot().recovery_required) throw Error("project_recovery_unconfirmed");
     await memory.saveToFile(memoryFile);
@@ -412,6 +495,11 @@ export async function openTask(
           },
         }
       : undefined;
+    const initialPatch = {
+      active_project_ref: projectRef,
+      active_project_name: "我的创作",
+      reference_preview_id: undefined,
+    };
     workbench = new WorkbenchCommands({
       player,
       taskId,
@@ -420,11 +508,9 @@ export async function openTask(
       store,
       workspace: root,
       workbenchesRoot: join(root, ".."),
-      audioReadings: new AudioReadingStore(root, taskId),
-      initialState: await store.update({
-        active_project_ref: projectRef,
-        active_project_name: "我的创作",
-      }),
+      audioReadings,
+      // Opening the verified project still works if the workbench state cannot be replaced.
+      initialState: await store.update(initialPatch).catch(async () => ({ ...await store.load(), ...initialPatch })),
       resumedSummary: s,
       invoke: (tool, operation, input, signal) =>
         runProject(() => session.invoke(tool, operation, input, undefined, signal)),
@@ -461,16 +547,13 @@ export async function openTask(
   }
 
   async function openReferenceStems(asset: ReferenceAsset): Promise<Array<Omit<ReferenceStem, "url"> & { audio: PreviewFile }>> {
-    const { bundle } = await call("music_style", { action: "get_reference_bundle", ...referenceSelector(asset) });
-    if (bundle.manifest.validity !== "valid") throw Error("参考素材校准已变更");
+    const result = await call("music_style", { action: "get_reference_bundle", ...referenceSelector(asset) }).catch(() => undefined);
+    const bundle = result?.bundle as ReferenceBundle | undefined;
+    if (bundle?.manifest.validity !== "valid" || !("style" in bundle)) return [];
     const key = bundle.manifest.amt.stem_cache_key;
-    const profile = bundle.fact_profile as ReferenceFactProfile | undefined;
-    if (typeof key !== "string" || !/^[a-f0-9]{64}$/u.test(key) || !profile) return [];
-    const { start, end } = bundle.manifest.analyzed_range_seconds as ReferenceRange;
-    const stems = Object.entries(profile.stems);
-    if (!stems.length) return [];
     const python = amtEnv.HME_AMT_PYTHON;
-    if (!python) throw Error("分轨试听需要本地 Python");
+    if (!key || !/^[a-f0-9]{64}$/u.test(key) || !python) return [];
+    const { start, end } = bundle.manifest.analyzed_range_seconds;
     const child = spawn(python, ["-B", amtWorker, "--stem-lease", key], {
       cwd: root, env: amtProcessEnv(), stdio: ["pipe", "pipe", "ignore"], windowsHide: true, shell: false,
     });
@@ -497,27 +580,32 @@ export async function openTask(
         });
       });
       const directory = amtCacheDirectory(key, amtEnv.HME_AMT_CACHE_DIR);
-      const loudest = Math.max(-Infinity, ...stems.flatMap(([, metrics]) => metrics!.integrated_lufs ?? []));
-      for (const [name, metrics] of stems) {
-        if (!metrics || !["vocals", "drums", "bass", "guitar", "piano", "other"].includes(name)) continue;
-        const file = await openCachedStem(join(directory, name + ".wav"));
+      for (const name of ["bass", "drums", "guitar", "other", "piano", "vocals"] as const) {
+        const file = await openCachedStem(join(directory, name + ".wav")).catch(() => undefined);
+        if (!file) continue;
         try {
           const info = await file.stat();
           if (!info.isFile() || info.nlink !== 1 || info.size < 44 || info.size > 300 * 44100 * 4 + 4096)
             throw Error("无效分轨音频");
-          const integrated_lufs = metrics.integrated_lufs;
+          const header = Buffer.alloc(12);
+          await file.read(header, 0, header.length, 0);
+          if (header.toString("ascii", 0, 4) !== "RIFF" || header.toString("ascii", 8, 12) !== "WAVE")
+            throw Error("无效分轨音频");
+          const integrated_lufs = bundle.fact_profile?.stems[name]?.integrated_lufs ?? null;
           owners++;
-          opened.push({ name, integrated_lufs, relative_lufs: integrated_lufs === null ? null : Number((integrated_lufs - loudest).toFixed(2)),
+          opened.push({ name, integrated_lufs, relative_lufs: null,
             start_seconds: start, end_seconds: end, audio: new PreviewFile(file, info.size, release) });
-        } catch (error) {
-          await file.close();
-          throw error;
+        } catch {
+          await file.close().catch(() => {});
         }
       }
+      const loudest = Math.max(-Infinity, ...opened.flatMap(stem => stem.integrated_lufs ?? []));
+      for (const stem of opened)
+        if (stem.integrated_lufs !== null) stem.relative_lufs = Number((stem.integrated_lufs - loudest).toFixed(2));
       return opened;
-    } catch (error) {
+    } catch {
       for (const { audio } of opened) audio.release();
-      throw error;
+      return [];
     } finally {
       release();
     }
@@ -1078,6 +1166,89 @@ export async function openTask(
     );
     return result;
   }
+  async function discardMidi(ref?: string) {
+    if (!midiDraft || (ref !== undefined && ref !== midiDraft.source.staged_ref)) return;
+    await midiStaging.discard(midiDraft.source);
+    midiDraft = undefined;
+  }
+  async function previewMidi(ref: string, options?: MidiPreviewOptions): Promise<MidiImportPreview | null> {
+    const draft = midiDraft;
+    if (!draft || ref !== draft.source.staged_ref || draft.unresolved) throw Error("midi_draft_expired");
+    draft.preview = undefined;
+    if (options?.track_indexes.length === 0) return null;
+    const input = { action: "preview_midi", ...draft.source, ...options };
+    const preview = async (params: typeof input) => await call("music_arrange", params) as MidiImportPreview;
+    try {
+      draft.preview = await preview(input);
+    } catch (error) {
+      if (options?.timeline_policy === "apply" && (error as Error).message === "midi_nonempty_project_requires_keep") {
+        draft.preview = await preview({ ...input, timeline_policy: "keep" });
+      } else if (!options && (error as Error).message === "midi_project_track_limit") {
+        // A file may contain more tracks than the project can accept at once.
+        const midi = parseMidiBuffer(await midiStaging.read(draft.source));
+        const first = midi.tracks.find(track => track.note_count || track.cc_count || track.pitch_bend_count);
+        if (!first) throw error;
+        draft.preview = await preview({ ...input, track_indexes: [first.logical_track] });
+      } else throw error;
+    }
+    return draft.preview;
+  }
+  async function stageMidi(file: string): Promise<MidiImportDraft> {
+    await discardMidi();
+    const source = await midiStaging.stageFile(file);
+    midiDraft = { source };
+    try {
+      const preview = await previewMidi(source.staged_ref);
+      return { name: basename(file), preview: preview! };
+    } catch (error) {
+      await discardMidi(source.staged_ref).catch(() => {});
+      throw error;
+    }
+  }
+  async function commitMidi(ref: string, token: string): Promise<MidiImportResult> {
+    const draft = midiDraft;
+    const preview = draft?.preview;
+    if (!draft || !preview || ref !== draft.source.staged_ref || token !== preview.preview_id) throw Error("midi_preview_expired");
+    draft.preview = undefined;
+    const { preview_id, expected_revision, track_indexes, timeline_policy, trim_leading_silence } = preview;
+    const import_id = randomUUID();
+    const input = { action: "import_midi", ...draft.source, preview_id, expected_revision,
+      track_indexes, timeline_policy, trim_leading_silence, import_id };
+    const receipt = await runProject(async (): Promise<MidiImportResult> => {
+      const result = await session.invoke("music_arrange", import_id, input, expected_revision);
+      let body = result.result as Record<string, any>;
+      const transportLost = result.status === "uncertain" &&
+        (result.error_code === "timeout" && /MCP request deadline exceeded/.test(String(body?.error)) ||
+          result.error_code === "write_outcome_uncertain" && lostSession(body?.error));
+      if (transportLost) {
+        // Preserve the original preview, selection and ID. Batch 5 checks its
+        // durable receipt before consulting the preview or the staged source.
+        if (lostSession(body?.error)) reconnectNeeded = true;
+        const session_id = reconnectNeeded ? undefined : preview.session_id;
+        const send = () => client.invokeMcpTool("music_arrange", {
+          ...input, operation_id: import_id, ...(session_id ? { session_id } : {}),
+        }, undefined, 75_000);
+        body = await (reconnectNeeded ? recoverRead(send) : send()).catch(() => ({}));
+      }
+      if (body?.import_id === import_id && body.source_revision === expected_revision) return body as MidiImportResult;
+      if (transportLost || result.status === "uncertain" || result.status === "partial_failure")
+        return { status: "uncertain", import_id, source_revision: expected_revision, revision: expected_revision, track_ids: [] };
+      throw Error(result.error_code ?? "midi_import_receipt_invalid");
+    });
+    if (receipt.status === "succeeded") {
+      await discardMidi(ref).catch(() => {});
+      // Both the ordinary write and a reconciled replay refresh the shared
+      // workbench summary and the pending manual-edit record.
+      const state = await summary().catch(() => undefined);
+      if (state) await workbench?.observe("music_inspect", { view: "summary" }, {
+        status: "succeeded", result: state, revision: state.revision,
+      });
+      await recordEdit(state?.revision ?? receipt.revision, `导入 MIDI · ${receipt.track_ids.length} 轨`).catch(() => {});
+    } else if (receipt.status === "uncertain" || receipt.status === "partial") {
+      draft.unresolved = true;
+    }
+    return receipt;
+  }
   async function reference(file: string) {
     const ext = extname(file).toLowerCase();
     const info = await stat(file);
@@ -1086,9 +1257,9 @@ export async function openTask(
     const name = randomUUID() + ext;
     await mkdir(join(root, "references"), { recursive: true, mode: 0o700 });
     await copyFile(file, join(root, "references", name));
-    return "ref://workspace_refs/" + name;
+    return referencePrefix + name;
   }
-  async function readReferenceSource(ref: string, name: string, segment?: ReferenceRange) {
+  async function readReferenceSource(ref: string, name: string, segment?: ReferenceRange): Promise<ReferenceSource> {
     const { report, entry } = await workbench!.readReference(ref, segment);
     const range = entry?.analyzed_range_seconds;
     if (!entry || !range) throw Error("参考曲阅读记录未保存");
@@ -1103,18 +1274,105 @@ export async function openTask(
       meter: Number.isInteger(musical?.meter?.numerator) ? musical?.meter : undefined,
       key: typeof musical?.key?.key_string === "string" ? musical.key : undefined,
     };
-    return { summary, fileName: basename(ref), sha256: entry.sha256 };
+    return { summary, fileName: basename(ref), sha256: entry.sha256, requestedRange: segment };
   }
+
+  const associationFile = (bundleId: string) => join(root, "references", bundleId + ".source.json");
+  async function saveSourceAssociation(bundleId: string, source: ReferenceSource) {
+    if (!source.fileName) return;
+    const { reading_key, range, duration_seconds, truncated } = source.summary;
+    const association: ReferenceSourceAssociation = {
+      schema_version: 1, file_name: source.fileName, sha256: source.sha256, reading_key, range,
+      requested_range: source.requestedRange, duration_seconds, truncated,
+    };
+    await writeJsonAtomic(associationFile(bundleId), association);
+  }
+
+  async function recoverSourceAssociation(manifest: AudioReferenceBundle["manifest"]): Promise<ReferenceSourceAssociation | undefined> {
+    const { bundle_id, source_sha256, analyzed_range_seconds, reading_key } = manifest;
+    const file = associationFile(bundle_id);
+    const info = await lstat(file).catch(() => undefined);
+    if (info?.isFile() && info.nlink === 1 && info.size <= 4096 && await realpath(file).catch(() => undefined) === file) {
+      const saved = await readJson(file).catch(() => undefined) as ReferenceSourceAssociation | undefined;
+      if (saved?.schema_version === 1 && saved.sha256 === source_sha256 &&
+          typeof saved.file_name === "string" && workspaceReferenceFile.test(saved.file_name) &&
+          sameReferenceRange(saved.range, analyzed_range_seconds)) {
+        const requested = saved.requested_range;
+        if (requested && (!Number.isFinite(requested.start) || !Number.isFinite(requested.end) ||
+            requested.start < 0 || requested.end <= requested.start)) delete saved.requested_range;
+        return saved;
+      }
+    }
+    // Pre-existing bundles may still have a workspace source in the bounded reading history.
+    const entries = await audioReadings.list().catch(() => []);
+    const candidates = entries.flatMap(entry => {
+      const ref = entry.source_locator?.kind === "reference" ? entry.source_locator.reference_path : entry.source_ref;
+      const fileName = ref.startsWith(referencePrefix) && ref.slice(referencePrefix.length);
+      if (!fileName || !workspaceReferenceFile.test(fileName) || entry.sha256 !== source_sha256 ||
+          !sameReferenceRange(entry.analyzed_range_seconds ?? entry.report.analyzed_range_seconds as ReferenceRange | undefined,
+            analyzed_range_seconds)) return [];
+      const { start, end } = entry.requested_range_seconds ?? {};
+      const duration = entry.report.source_duration_seconds;
+      return [{ entry, association: {
+        schema_version: 1 as const, file_name: fileName, sha256: source_sha256, reading_key: entry.reading_key,
+        range: analyzed_range_seconds,
+        requested_range: typeof start === "number" && typeof end === "number" ? { start, end } : undefined,
+        duration_seconds: typeof duration === "number" && Number.isFinite(duration) ? duration : undefined,
+        truncated: entry.report.truncated === true,
+      } }];
+    });
+    return (candidates.find(({ entry }) => entry.reading_key === reading_key) ?? candidates[0])?.association;
+  }
+
+  async function loadSavedReference(bundleId: string): Promise<ReferenceSource> {
+    const { bundle } = await call("music_style", { action: "get_reference_bundle", bundle_id: bundleId }) as { bundle: ReferenceBundle };
+    if (bundle.manifest.bundle_id !== bundleId) throw Error("reference_bundle_identity_mismatch");
+    if (!("style" in bundle)) return midiReferenceSource(bundle);
+    const { manifest, style } = bundle;
+    const analysis = summarizeReferenceBundle(bundle);
+    const association = await recoverSourceAssociation(manifest);
+    const fileName = association?.file_name;
+    const readingKey = association?.reading_key;
+    const summary: ReferenceReading = {
+      name: style.name,
+      reference_id: fileName ? basename(fileName, extname(fileName)) : "",
+      reading_key: typeof readingKey === "string" && readingKey.length <= 256 && readingKey.startsWith(manifest.source_sha256 + ":")
+        ? readingKey : manifest.reading_key,
+      range: manifest.analyzed_range_seconds,
+      duration_seconds: Number.isFinite(association?.duration_seconds) ? association?.duration_seconds : undefined,
+      segment: !!association?.requested_range || manifest.analyzed_range_seconds.start > 0,
+      truncated: association?.truncated === true,
+      calibration: analysis.calibration,
+      saved: true,
+      bundle: {
+        ...analysis, bundle_id: bundleId, validity: manifest.validity,
+        can_generate_skill: manifest.validity === "valid" && !!bundle.fact_profile &&
+          hasReferenceHarmonyEvidence(bundle.skeleton.harmonic_evidence),
+      },
+    };
+    return { summary, fileName, sha256: manifest.source_sha256, requestedRange: association?.requested_range };
+  }
+
   async function openReferenceAudio(reference: string) {
     const source = referenceReading;
     if (!source || source.summary.reference_id !== reference) throw Error("参考曲已切换");
+    if (!source.fileName || !workspaceReferenceFile.test(source.fileName)) throw Error("参考音频暂不可用");
     const file = join(root, "references", source.fileName);
     const contentType = referenceAudioTypes[extname(file)];
-    if (!contentType || (await realpath(file)) !== file) throw Error("无效参考音频");
+    if (!contentType || await realpath(file).catch(() => undefined) !== file) throw Error("参考原音副本暂不可用");
     const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const info = await handle.stat();
-      if (!info.isFile() || !info.size || info.size > 256 * 1024 * 1024) throw Error("无效参考音频");
+      if (!info.isFile() || info.nlink !== 1 || !info.size || info.size > 256 * 1024 * 1024) throw Error("无效参考音频");
+      const hash = createHash("sha256");
+      const buffer = Buffer.alloc(64 * 1024);
+      for (let offset = 0; offset < info.size;) {
+        const { bytesRead } = await handle.read(buffer, 0, Math.min(info.size - offset, buffer.length), offset);
+        if (!bytesRead) throw Error("参考音频已变更");
+        hash.update(buffer.subarray(0, bytesRead));
+        offset += bytesRead;
+      }
+      if (hash.digest("hex") !== source.sha256 || (await handle.stat()).size !== info.size) throw Error("参考音频已变更");
       return { audio: new PreviewFile(handle, info.size), contentType };
     } catch (error) {
       await handle.close();
@@ -1314,22 +1572,57 @@ export async function openTask(
     cancelExports,
     reference,
     async readReference(file: string): Promise<ReferenceReading> {
+      if (/\.midi?$/i.test(file)) {
+        const staged = await midiStaging.stageFile(file);
+        try {
+          const result = await workbench!.previewMidiReference({ ...staged, name: basename(file).slice(0, 160) });
+          referenceReading = midiReferenceSource(result.bundle, result.preview_id);
+          return referenceReading.summary;
+        } finally { await midiStaging.discard(staged); }
+      }
       const ref = await reference(file);
       const name = basename(file, extname(file)).replace(/[\p{Cc}\p{Cf}]/gu, " ").trim().slice(0, 72) || "参考音频";
       referenceReading = await readReferenceSource(ref, name);
       return referenceReading.summary;
     },
-    currentReference: () => referenceReading?.summary ?? null,
+    async currentReference() {
+      if (!referenceReading) {
+        const { reference_bundle_id } = await store.load();
+        if (reference_bundle_id) {
+          const saved = await loadSavedReference(reference_bundle_id).catch(() => undefined);
+          referenceReading ??= saved;
+        }
+      }
+      return referenceReading ? { ...referenceReading.summary, preview: referenceReading.preview?.draft } : null;
+    },
+    async listReferenceBundles(): Promise<ReferenceBundleEntry[]> {
+      const { bundles, bundle_names } = await call("music_style", { action: "list_reference_bundles" }) as {
+        bundles: ReferenceBundle["manifest"][]; bundle_names?: Record<string, string>;
+      };
+      return bundles.map(m => ({ bundle_id: m.bundle_id, validity: m.validity, name: bundle_names?.[m.bundle_id] ?? m.bundle_id,
+        ...(m.schema_version === 1 && { analyzed_range_seconds: m.analyzed_range_seconds }) }));
+    },
+    async selectReferenceBundle(bundleId: string) {
+      const saved = await loadSavedReference(bundleId);
+      if (saved.summary.bundle?.validity === "valid") {
+        // Upgrade older bundles with a usable locator while it is still in the reading cache.
+        await saveSourceAssociation(bundleId, saved).catch(() => {});
+        await workbench!.bindReferenceBundle(bundleId).catch(() => { saved.summary.binding_pending = true; });
+      }
+      referenceReading = saved;
+      return saved.summary;
+    },
     async readReferenceRange(reference: string, range: ReferenceRange | null) {
       const source = referenceReading;
-      if (!source || source.summary.reference_id !== reference) throw Error("参考曲已切换");
+      if (!source?.fileName || source.summary.reference_id !== reference) throw Error("参考曲已切换");
+      if (source.summary.bundle?.validity === "invalidated") throw Error("参考资产已失效，仅可查看");
       const duration = source.summary.duration_seconds;
       if (range && (!Number.isFinite(range.start) || !Number.isFinite(range.end) || range.start < 0 ||
           range.end <= range.start || range.end - range.start > 600 ||
           (duration !== undefined && (range.start >= duration || range.end > duration + 0.001))))
         throw Error("请在录音内选择不超过 600 秒的分析片段，终点须晚于起点。");
-      const next = await readReferenceSource("ref://workspace_refs/" + source.fileName, source.summary.name, range ?? undefined);
-      if (referenceReading !== source) throw Error("参考曲已切换");
+      const next = await readReferenceSource(referencePrefix + source.fileName, source.summary.name, range ?? undefined);
+      if (referenceReading !== source || next.sha256 !== source.sha256) throw Error("参考曲已切换");
       if (next.summary.reading_key === source.summary.reading_key) {
         source.summary.segment = next.summary.segment;
       } else referenceReading = next;
@@ -1342,7 +1635,8 @@ export async function openTask(
         const reading = referenceReading;
         if (!reading || reading.summary.reading_key !== source.readingKey ||
             range.start < reading.summary.range.start || range.end > reading.summary.range.end) return null;
-        return { ...await openReferenceAudio(source.referenceId), expectedSha256: reading.sha256 };
+        const playback = await openReferenceAudio(source.referenceId).catch(() => null);
+        return playback && { ...playback, expectedSha256: reading.sha256 };
       }
       if ((await summary()).revision !== source.revision) return null;
       signal.throwIfAborted();
@@ -1428,66 +1722,68 @@ export async function openTask(
       }
       return receipt;
     },
-    async extractReference(reading: string, { bpm, meter, downbeat_seconds }: ReferenceCalibrationInput, source_mode?: ReferenceSourceMode, signal?: AbortSignal): Promise<ReferenceDraft> {
+    async extractReference(reading: string, { bpm, meter, downbeat_seconds, trim_leading_silence, chords }: ReferenceCalibrationInput, source_mode?: ReferenceSourceMode, signal?: AbortSignal): Promise<ReferenceDraft> {
       if (referenceJob) throw Error("参考曲提取正在进行");
       const abort = new AbortController();
       referenceJob = abort;
       const active = signal ? AbortSignal.any([signal, abort.signal]) : abort.signal;
       try {
         active.throwIfAborted();
-        const source = referenceReading;
-        if (!source || source.summary.reading_key !== reading) throw Error("参考曲已切换，请重新选择音频");
+        let source = referenceReading;
+        if (source?.summary.source_type === "midi" && source.summary.reading_key === reading) {
+          if (source.summary.bundle?.validity === "invalidated") throw Error("参考资产已失效，仅可查看");
+          const current = source.summary.calibration;
+          const result = await workbench!.previewMidiReference({
+            ...(source.preview ? { preview_id: source.preview.id } : { bundle_id: source.summary.bundle?.bundle_id }),
+            midi_overrides: { bpm: bpm ?? current.bpm, meter: meter ?? current.meter,
+              trim_leading_silence: trim_leading_silence ?? current.trim_leading_silence, chords: chords ?? current.chords },
+          }, active);
+          if (referenceReading !== source) throw Error("参考曲已切换");
+          referenceReading = midiReferenceSource(result.bundle, result.preview_id);
+          return referenceReading.preview!.draft;
+        }
+        if (!source?.fileName || source.summary.reading_key !== reading) throw Error("参考曲已切换，请重新选择音频");
+        if (source.summary.bundle?.validity === "invalidated") throw Error("参考资产已失效，仅可查看");
         const current = source.summary.calibration;
         const downbeat = downbeat_seconds === undefined ? current.downbeat_seconds : downbeat_seconds;
         const { range } = source.summary;
         if (downbeat != null && (!Number.isFinite(downbeat) || downbeat < range.start || downbeat >= range.end ||
             (bpm ?? current.bpm) === undefined || (meter ?? current.meter) === undefined))
           throw Error("标记首拍需要明确 BPM 和拍号，且首拍须在分析范围内");
+        if (source.summary.saved) {
+          const fresh = await readReferenceSource(referencePrefix + source.fileName, source.summary.name, source.requestedRange);
+          if (referenceReading !== source || fresh.sha256 !== source.sha256 || !sameReferenceRange(fresh.summary.range, range))
+            throw Error("参考音频或分析范围已变更，请重新选择音频");
+          source = fresh;
+          reading = fresh.summary.reading_key;
+          referenceReading = fresh;
+        }
         source.preview = undefined;
         if ((bpm !== undefined && bpm !== current.bpm) || (meter !== undefined && meter !== current.meter) ||
             (downbeat ?? undefined) !== current.downbeat_seconds) {
-          const [numerator, denominator] = meter?.split("/").map(Number) ?? [];
+          const effectiveBpm = bpm ?? current.bpm;
+          const effectiveMeter = meter ?? current.meter;
+          const [numerator, denominator] = effectiveMeter?.split("/").map(Number) ?? [];
           const entry = await workbench!.calibrateReading(reading, {
-            ...(bpm !== undefined ? { bpm } : {}),
-            ...(meter ? { meter: { numerator, denominator } } : {}),
-            ...(downbeat_seconds !== undefined ? { downbeat_seconds } : {}),
+            ...(effectiveBpm !== undefined ? { bpm: effectiveBpm } : {}),
+            ...(effectiveMeter ? { meter: { numerator, denominator } } : {}),
+            ...(downbeat !== undefined ? { downbeat_seconds: downbeat } : {}),
           });
           source.summary.calibration = referenceCalibration(entry.user_overrides);
         }
         active.throwIfAborted();
         const { preview_id, bundle, amt_device, loaded_trusted_weights } = await workbench!.previewReference(reading, "auto", source.summary.name,
-          { source_mode, signal: active });
+          { source_mode, signal: active }) as {
+            preview_id: string; bundle: AudioReferenceBundle; amt_device?: "cpu" | "cuda"; loaded_trusted_weights?: Record<string, string>;
+          };
         active.throwIfAborted();
         loadedAmt = { device: amt_device, weights: loaded_trusted_weights ?? {} };
-        const { time_mapping, bars } = bundle.skeleton;
-        const grid = time_mapping.beat_grid;
-        const calibration = referenceCalibration(bundle.manifest.calibration.overrides);
-        source.summary.calibration = calibration;
-        const usableBars = bars.filter(({ chord }: { chord: string }) => chord.trim() && chord !== "N").length;
-        const mode = bundle.manifest.amt.source_mode;
-        const rawTracks = bundle.skeleton.raw_seconds?.tracks ?? [];
-        const hasTranscribedNotes = (mode !== "full_mix" || bundle.manifest.amt.provider !== "deterministic_draft") &&
-          bundle.skeleton.tracks.some((track: { notes: unknown[] }) => track.notes.length > 0);
-        source.preview = { id: preview_id, savable: usableBars > 0 || hasTranscribedNotes };
-        return {
-          preview_id,
-          fact_profile: bundle.fact_profile, source_mode: mode, provider: bundle.manifest.amt.provider,
-          tracks: rawTracks.map(({ name, role, stem_name, notes }: { name: string; role: string; stem_name?: string; notes: unknown[] }, index: number) =>
-            ({ index, name, role, stem_name, note_count: notes.length })),
-          calibration_revision: bundle.manifest.calibration.revision,
-          calibration_bpm: bundle.manifest.calibration.overrides.bpm,
-          calibration,
-          bpm: time_mapping.bpm,
-          meter: time_mapping.meter,
-          grid: grid && { confidence: grid.confidence, pickup: grid.anacrusisBeats },
-          fixed_grid: bundle.warnings.includes("fixed_bar_grid_from_calibration"),
-          confidence: bundle.confidence,
-          bars: bars.length,
-          usable_bars: usableBars,
-          has_transcribed_notes: hasTranscribedNotes,
-          first_bars: bars.slice(0, 16).map(({ index, start_seconds, end_seconds, chord, confidence }: ReferenceDraft["first_bars"][number]) =>
-            ({ index, start_seconds, end_seconds, chord, confidence })),
-        };
+        const analysis = summarizeReferenceBundle(bundle);
+        source.summary.calibration = analysis.calibration;
+        const draft = { preview_id, ...analysis };
+        source.preview = { id: preview_id, bundleId: bundle.manifest.bundle_id,
+          savable: analysis.usable_bars > 0 || !!analysis.has_transcribed_notes, draft };
+        return draft;
       } finally {
         referenceJob = undefined;
       }
@@ -1496,12 +1792,20 @@ export async function openTask(
       const source = referenceReading;
       if (source?.preview?.id !== preview) throw Error("参考预览已变更，请重新提取并核对");
       if (!source.preview.savable) throw Error("参考曲缺少可用的旋律或和弦，请校准后重新提取");
-      const bundle = await workbench!.saveReferencePreview(preview, allowLowConfidence);
-      source.preview = undefined;
-      source.summary.saved = true;
-      return bundle;
+      // Publish the locator before the bundle so a failed pointer update still permits full recovery.
+      await saveSourceAssociation(source.preview.bundleId, source);
+      const bundleId = await workbench!.saveReferencePreview(preview, allowLowConfidence);
+      if (referenceReading === source) {
+        const saved = await loadSavedReference(bundleId).catch(() => undefined);
+        if (referenceReading === source) referenceReading = saved;
+      }
+      return bundleId;
     },
     importAudio,
+    stageMidi,
+    previewMidi,
+    commitMidi,
+    discardMidi,
     importSample: (
       track: string | null,
       file: string,
@@ -1717,6 +2021,7 @@ export async function openTask(
         await projectQueue;
         await ackEdits(chat.ackedEditSeq());
       } finally {
+        await discardMidi().catch(() => {});
         clearPreviews();
         session.dispose();
         await client.close();
@@ -1812,6 +2117,12 @@ async function loadPendingEdits(file: string): Promise<PendingEdits> {
 export async function migrateForkContext(
   source: string, staging: string, sourceRef: string, targetRef: string, taskId: string,
 ) {
+  // The reference library, source associations and receipts belong to the original task.
+  // The fork only inherits readable audio sources, which can be analyzed in its own library.
+  await new WorkbenchStateStore(staging, taskId, "lite").update({
+    active_project_ref: targetRef,
+    reference_bundle_id: undefined, reference_preview_id: undefined, reference_pack_id: undefined,
+  });
   const memoryFile = join(source, "music_invariants.json");
   if (await readJson(memoryFile) !== undefined) {
     const original = await MusicInvariantsMemory.loadFromFile(memoryFile);
@@ -1852,10 +2163,15 @@ export async function migrateForkContext(
   for (const entry of await store.list()) {
     const locator = entry.source_locator;
     const reference = locator?.kind === "reference" ? locator.reference_path : entry.source_ref;
-    if (reference.startsWith("ref://workspace_refs/")) {
-      const file = reference.slice("ref://workspace_refs/".length);
+    if (reference.startsWith(referencePrefix)) {
+      const file = reference.slice(referencePrefix.length);
       if (!isWorkspaceRelativePath(file)) throw Error("invalid_fork_audio_reference");
-      await copyAsset(join(root, "references", file), "references/" + file, false);
+      if (!Object.hasOwn(referenceAudioTypes, extname(file).toLowerCase())) continue;
+      const target = await copyAsset(join(root, "references", file), "references/" + file, false)
+        .catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT" && error.message !== "invalid_fork_audio_source") throw error;
+        });
+      if (!target) continue;
     }
     if (locator?.kind === "artifact") {
       if (locator.project_ref !== sourceRef) throw Error("invalid_fork_audio_project");

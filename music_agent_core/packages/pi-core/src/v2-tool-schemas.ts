@@ -15,6 +15,9 @@ export const V2_MUSIC_TOOL_NAMES = [
 
 export type V2MusicToolName = (typeof V2_MUSIC_TOOL_NAMES)[number];
 
+const MIDI_UUID = { type: "string", pattern: "^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$" };
+const MIDI_HASH = { type: "string", pattern: "^[a-f0-9]{64}$" };
+
 const NOTE_ITEM_SCHEMA = {
   type: "object",
   required: ["pitch", "start", "length", "velocity"],
@@ -93,9 +96,9 @@ export const v2ToolDescriptions: Record<V2MusicToolName, string> = {
   music_sound:
     "Manage sound catalog, binding, and preview. Actions: catalog, search (query/tag/format), register (sound_id/name/format/path/tags/fallback_sound_id), update, remove, scan (dir/scan_lv2/auto_register), validate, bind (track_id + sound_id + preset_id), preview (sound_id + preset_id + artifact), capabilities (read-only track_id plus optional start_bar/end_bar, or sound_id + preset_id; optional pitch/velocity probes), calibrate (optional track_ids/policy_id/balance_policy/target_rms_dbfs/duration_seconds, advisory only). Lite Sound Packs: pack_import (workspace path to manifest or directory, optional pack_id/name/allow_external_paths), pack_list (optional query/tag), pack_get (pack_id), pack_apply (pack_id, optional track_role_map mapping track IDs to roles, apply_default_mix, expected_revision and operation_id), pack_export (pack_id, optional name/path), pack_delete (pack_id). pack_apply changes bindings and optionally mix.",
   music_style:
-    "Unified reference workflow: learn_reference_bundle previews one reading/transcription; save_reference_bundle requires preview_id (optional allow_low_confidence_save); list_reference_bundles/get_reference_bundle(bundle_id); invalidate_reference_bundles(source_sha256, analyzed_range_seconds, overrides); suggest_reference_packs(bundle_id or preview_id, optional public pack_candidates). export_reference_fact_draft returns an offline Markdown fact draft. import_reference_tracks requires expected_revision and reference_import with stable import_id and selected raw track indexes, and writes only to an open Lite project. Reference actions run outside music_batch. Dynamic style, form and arranger library. Learn directly from authorized audio with learn_audio / learn_form_audio (reference_path or artifact, expected_sha256, overrides, optional save_as). Run outside music_batch. Actions: list, get (style_id), learn_midi, save, update, delete, blend, blueprint (style_id + optional form_id/arranger_id/arranger_mode/total_bars/key/bpm/roles/section_overrides/taste_profile/policy_id/arrangement_preset/realizer_ids/section_realizer_overrides), seam_list (discover arrangement_presets, taste_profiles, groove_providers, instrument_realizers and balance_policies), form_list, form_get (form_id), form_save (form_profile), form_update (form_id + form_patch), form_delete (form_id), learn_form (reference_paths or from_current_session + optional save_as/min_confidence/allow_low_confidence_save), arranger_list, arranger_get (arranger_id), arranger_delete (arranger_id), learn_arranger (reference_paths, reference_path, artifact, or from_current_session + optional role_overrides/style_id/form_id/name/tags/save_as/save/overwrite/allow_low_confidence_save).",
+    "Unified reference workflow: learn_reference_bundle previews audio or MIDI (staged_ref + source_sha256, no paths). Recompute MIDI with bundle_id or preview_id and midi_overrides replacing calibration; save_reference_bundle requires preview_id (optional allow_low_confidence_save); list_reference_bundles/get_reference_bundle(bundle_id); invalidate_reference_bundles(source_sha256, analyzed_range_seconds, overrides); suggest_reference_packs(bundle_id or preview_id, optional public pack_candidates). export_reference_fact_draft returns an offline Markdown fact draft. import_reference_tracks requires expected_revision and reference_import with stable import_id and selected raw track indexes, and writes only to an open Lite project. Reference actions run outside music_batch. Dynamic style, form and arranger library. Learn directly from authorized audio with learn_audio / learn_form_audio (reference_path or artifact, expected_sha256, overrides, optional save_as). Run outside music_batch. Actions: list, get (style_id), learn_midi, save, update, delete, blend, blueprint (style_id + optional form_id/arranger_id/arranger_mode/total_bars/key/bpm/roles/section_overrides/taste_profile/policy_id/arrangement_preset/realizer_ids/section_realizer_overrides), seam_list (discover arrangement_presets, taste_profiles, groove_providers, instrument_realizers and balance_policies), form_list, form_get (form_id), form_save (form_profile), form_update (form_id + form_patch), form_delete (form_id), learn_form (reference_paths or from_current_session + optional save_as/min_confidence/allow_low_confidence_save), arranger_list, arranger_get (arranger_id), arranger_delete (arranger_id), learn_arranger (reference_paths, reference_path, artifact, or from_current_session + optional role_overrides/style_id/form_id/name/tags/save_as/save/overwrite/allow_low_confidence_save).",
   music_arrange:
-    "Build and rearrange tracks in place. For desktop_edit set track_id at the top, edit_action=apply, edit_steps=[{op:clip_notes,clip_id,notes}]. Only send changed notes. Updating requires action=update, note_id, pitch, start (clip source beats), length, velocity inside EACH note. Use action=delete with note_id to remove. For undo/redo send edit_steps=[] and current expected_revision. For relative note velocity on one MIDI track, use adjust_velocity with track_id, zero-based half-open start_bar/end_bar and signed integer velocity_delta. Confirm the track and section before editing. Actions include rearrange_with_style (style_recipe, confirmed source_skeleton, skeleton_confirmed=true, optional allow_lead_swing). Arrangement layers accept learned arranger IDs. Optional balance_from_bundle_id or mix_layer.calibrate_band enables actual Lite stem gain calibration; linked reference bundles enable it automatically. Always preserve locked Lead exactly unless that explicit flag is authorized. Other actions create tracks, edit MIDI (pitch_bend accepts beat, signed value, optional channel and clip_id, project beats within one clip on clipped tracks), setup blueprints, apply transitions and arranger stages. For copy_section, list the exact track_ids, even for a whole-section copy. Omit replace_target unless the user specified merge (false) or replace (true). If the destination is occupied and no choice was given, ask before editing.",
+    "Build and rearrange tracks in place. Outside music_batch, preview_midi reads a task staged_ref and source_sha256. Re-preview after changing track_indexes, timeline_policy (keep, or apply on an empty project) or trim_leading_silence. For import_midi echo these fields, preview_id and expected_revision with a fresh UUID v4 import_id. Retry a lost response with identical arguments. After undo start a new import. For desktop_edit set track_id at the top, edit_action=apply, edit_steps=[{op:clip_notes,clip_id,notes}]. Only send changed notes. Updating requires action=update, note_id, pitch, start (clip source beats), length, velocity inside EACH note. Use action=delete with note_id to remove. For undo/redo send edit_steps=[] and current expected_revision. For relative note velocity on one MIDI track, use adjust_velocity with track_id, zero-based half-open start_bar/end_bar and signed integer velocity_delta. Confirm the track and section before editing. Actions include rearrange_with_style (style_recipe, confirmed source_skeleton, skeleton_confirmed=true, optional allow_lead_swing). Arrangement layers accept learned arranger IDs. Optional balance_from_bundle_id or mix_layer.calibrate_band enables actual Lite stem gain calibration; linked reference bundles enable it automatically. Always preserve locked Lead exactly unless that explicit flag is authorized. Other actions create tracks, edit MIDI (pitch_bend accepts beat, signed value, optional channel and clip_id, project beats within one clip on clipped tracks), setup blueprints, apply transitions and arranger stages. For copy_section, list the exact track_ids, even for a whole-section copy. Omit replace_target unless the user specified merge (false) or replace (true). If the destination is occupied and no choice was given, ask before editing.",
   music_revise:
     "Protected local MIDI revision with 7-scope diff verification. Actions: connect_phrase (lengthen only suitable releases in an explicitly connected monophonic phrase, preserve breaths via breath_after onset beats, requires expected_revision), range_replace (notes/cc/pitch_bend), pitch_bend_curve (undoable, pitch_bend_points with increasing positions from 0 to 1 and signed values -8192 to 8191, optional channel and clip_id, project beats within one clip on clipped tracks), humanize (timing_jitter_beats/velocity_jitter/seed), swing (swing_ratio), transpose (semitones), reharmonize (chords/pattern/beats_per_chord/min_pitch/max_pitch/velocity), demud (min_mud_pitch/lift_semitones), double_octave (octave_shift/velocity_scale), cc_envelope (controller/start_value/end_value/step_beats/shape). Lite undoable flat MIDI and Clip actions: strum (direction, spread_beats or spread_ms, optional velocity_taper), velocity_curve (shape, start_velocity/end_velocity; arch uses start as baseline and end as peak), groove_shift (shift_beats or shift_ms, optional pitches). Always pass track_id and a paired bar, beat, or seconds range.",
   music_mix:
@@ -126,13 +129,16 @@ const arrangementPreferenceFields = {
   },
 };
 
+const audioMeterNumerators = { 4: [2, 3, 4, 5], 8: [6, 7, 12] } as const;
+export const audioMeterNames = Object.entries(audioMeterNumerators)
+  .flatMap(([denominator, numerators]) => numerators.map(numerator => `${numerator}/${denominator}`));
+
 const audioMeterSchema = {
   type: "object", required: ["numerator", "denominator"], additionalProperties: false,
-  properties: { numerator: { type: "integer", enum: [2, 3, 4, 6] }, denominator: { type: "integer", enum: [4, 8] } },
-  oneOf: [
-    { properties: { numerator: { enum: [2, 3, 4] }, denominator: { const: 4 } } },
-    { properties: { numerator: { const: 6 }, denominator: { const: 8 } } },
-  ],
+  properties: { numerator: { type: "integer" }, denominator: { type: "integer" } },
+  oneOf: Object.entries(audioMeterNumerators).map(([denominator, numerator]) => ({
+    properties: { numerator: { enum: numerator }, denominator: { const: Number(denominator) } },
+  })),
 };
 const audioAnalysisFields = {
   expected_sha256: { type: "string", pattern: "^[a-fA-F0-9]{64}$" },
@@ -305,9 +311,16 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
       reference_path: { type: "string" },
       transcription_assist: { type: "string", enum: ["none", "auto", "basic_pitch_onnx", "demucs_basic_pitch"] },
       bundle_id: { type: "string" },
+      staged_ref: MIDI_UUID,
+      midi_overrides: { type: "object", additionalProperties: false, properties: {
+        bpm: { type: "number", minimum: 1, maximum: 1000 },
+        meter: { type: "string", enum: ["2/4","3/4","4/4","5/4","6/8","7/8","12/8"] },
+        trim_leading_silence: { type: "string", enum: ["none", "first_note", "bar"] },
+        chords: { type: "object", additionalProperties: { type: "string" } },
+      } },
       reference_import: { type: "object", additionalProperties: false, required: ["import_id", "track_indexes"], properties: {
         import_id: { type: "string", pattern: "^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$" },
-        track_indexes: { type: "array", minItems: 1, maxItems: 16, uniqueItems: true, items: { type: "integer", minimum: 0, maximum: 15 } },
+        track_indexes: { type: "array", minItems: 1, maxItems: 64, uniqueItems: true, items: { type: "integer", minimum: 0 } },
         insert_beat: { type: "number", minimum: 0, maximum: 1000000 },
         apply_tempo_map: { type: "boolean" }, reconcile_only: { type: "boolean" },
       } },
@@ -353,6 +366,10 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
     allOf: [
       { if: { properties: { action: { enum: ["get_reference_bundle", "export_reference_fact_draft", "import_reference_tracks"] } } },
         then: { oneOf: [{ required: ["bundle_id"] }, { required: ["preview_id"] }] } },
+      { if: { required: ["staged_ref"] }, then: { properties: { action: { const: "learn_reference_bundle" } },
+        required: ["source_sha256"], not: { anyOf: [{ required: ["reference_path"] }, { required: ["artifact"] }] } } },
+      { if: { required: ["midi_overrides"] }, then: { properties: { action: { const: "learn_reference_bundle" } },
+        oneOf: [{ required: ["staged_ref"] }, { required: ["bundle_id"] }, { required: ["preview_id"] }] } },
       { if: { properties: { action: { const: "import_reference_tracks" } } }, then: { required: ["reference_import", "expected_revision"] } },
       { if: { properties: { action: { const: "save_reference_bundle" } } }, then: { required: ["preview_id"] } },
       { if: { properties: { action: { const: "invalidate_reference_bundles" } } }, then: { required: ["source_sha256", "analyzed_range_seconds", "overrides"] } },
@@ -366,8 +383,12 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
     properties: {
       action: {
         type: "string",
-        enum: ["create_track", "edit_midi", "desktop_edit", "adjust_velocity", "import_audio", "expand_chords", "setup_from_blueprint", "copy_section", "apply_transition", "apply_arranger_stage", "rearrange_with_style"],
+        enum: ["create_track", "edit_midi", "desktop_edit", "adjust_velocity", "import_audio", "preview_midi", "import_midi", "expand_chords", "setup_from_blueprint", "copy_section", "apply_transition", "apply_arranger_stage", "rearrange_with_style"],
       },
+      staged_ref: MIDI_UUID, source_sha256: MIDI_HASH, preview_id: MIDI_HASH, import_id: MIDI_UUID,
+      track_indexes: { type: "array", minItems: 1, maxItems: 64, uniqueItems: true, items: { type: "integer", minimum: 0 } },
+      timeline_policy: { type: "string", enum: ["keep", "apply"] },
+      trim_leading_silence: { type: "boolean" },
       media_ref:{type:"string"},position_samples:{type:"integer",minimum:0},
       edit_action: {type:"string",enum:["apply","undo","redo"]},
       edit_steps: {type:"array", maxItems:128, items:{type:"object",required:["op"],properties:{op:{type:"string",enum:["clip_create","clip_place","clip_copy","clip_split","clip_delete","clip_notes","clip_transfer","track_copy","track_delete","track_reorder","track_rename","audio_place","audio_delete","audio_copy","audio_split"]}}}},
@@ -437,6 +458,10 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
       operation_id: { type: "string" },
     },
     allOf: [
+      { if: { properties: { action: { const: "preview_midi" } } },
+        then: { required: ["staged_ref", "source_sha256"] } },
+      { if: { properties: { action: { const: "import_midi" } } },
+        then: { required: ["staged_ref", "source_sha256", "preview_id", "import_id", "expected_revision", "track_indexes"] } },
       { if: { properties: { action: { const: "rearrange_with_style" } } },
         then: { required: ["style_recipe", "source_skeleton", "skeleton_confirmed"] } },
       { if: { properties: { action: { const: "adjust_velocity" } } },

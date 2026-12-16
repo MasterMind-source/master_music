@@ -1,5 +1,7 @@
 import type { AudioReadingOverrides } from "../../runtime-core/src/audio-reading-store.ts";
 
+import { audioMeterNames } from "./v2-tool-schemas.ts";
+
 export function describeReadingOverrides(overrides: AudioReadingOverrides): string {
   return [overrides.bpm === undefined ? "" : overrides.bpm + " BPM", overrides.key_string,
     overrides.meter ? overrides.meter.numerator + "/" + overrides.meter.denominator : "", overrides.notes].filter(Boolean).join(" · ");
@@ -49,7 +51,7 @@ export function parseReadingOverrides(input: string): AudioReadingOverrides {
   const key = fields.get("key")?.trim();
   if (key !== undefined && (!key || key.length > 64 || /[\p{Cc}\p{Cf}]/u.test(key))) throw new Error("无效调性");
   const meterText = fields.get("meter");
-  if (meterText !== undefined && !["3/4", "4/4", "6/8"].includes(meterText)) throw new Error("拍号支持 3/4、4/4 和 6/8");
+  if (meterText !== undefined && !audioMeterNames.includes(meterText)) throw new Error("拍号支持 " + audioMeterNames.join("、"));
   const meter = meterText?.split("/").map(Number);
   return { ...(bpm !== undefined ? { bpm } : {}), ...(key !== undefined ? { key_string: key } : {}),
     ...(meter ? { meter: { numerator: meter[0], denominator: meter[1] } } : {}) };

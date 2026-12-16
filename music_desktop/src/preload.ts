@@ -96,6 +96,8 @@ const desktop: Desktop = {
     ipcRenderer.invoke("desktop-project", id, "reference"),
   readReference: (id: string) => ipcRenderer.invoke("desktop-project", id, "readReference"),
   currentReference: (id: string) => ipcRenderer.invoke("desktop-project", id, "currentReference"),
+  listReferenceBundles: (id: string) => ipcRenderer.invoke("desktop-project", id, "listReferenceBundles"),
+  selectReferenceBundle: (id: string, bundleId: string) => ipcRenderer.invoke("desktop-project", id, "selectReferenceBundle", bundleId),
   readReferenceRange: (id: string, reference: string, range: ReferenceRange | null) =>
     ipcRenderer.invoke("desktop-project", id, "readReferenceRange", reference, range),
   referenceAudio: (id: string, reference: string) => ipcRenderer.invoke("desktop-project", id, "referenceAudio", reference),
@@ -182,6 +184,16 @@ const desktop: Desktop = {
     ipcRenderer.invoke("desktop-project", id, "checkpoints", action, labelOrId),
   importSample: (id: string, track: string | null, beat: number, rev: number) =>
     ipcRenderer.invoke("desktop-project", id, "importSample", track, beat, rev),
+  pickMidi: id => ipcRenderer.invoke("desktop-project", id, "pickMidi"),
+  dropMidi: (id, file) => {
+    const filename = webUtils.getPathForFile(file);
+    return filename
+      ? ipcRenderer.invoke("desktop-project", id, "dropMidi", filename)
+      : Promise.reject(Error("请选择本地 MIDI 文件"));
+  },
+  previewMidi: (id, source, options) => ipcRenderer.invoke("desktop-project", id, "previewMidi", source, options),
+  commitMidi: (id, source, preview) => ipcRenderer.invoke("desktop-project", id, "commitMidi", source, preview),
+  discardMidi: (id, source) => ipcRenderer.invoke("desktop-project", id, "discardMidi", source),
   dropAudioSample: (
     id: string,
     file: File,

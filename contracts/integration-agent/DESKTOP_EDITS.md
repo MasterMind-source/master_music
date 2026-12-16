@@ -53,3 +53,15 @@
 Lite 声明 `desktop_edit.undoable_midi_range` 后，`music_revise(action=range_replace)` 通过同一轨道撤回历史提交。散装 MIDI 保留原有音符、CC 编辑语义。片段轨支持仅替换非空音符候选，保留 CC、片段不可见内容与跨边界音符。撤回仍需按整个目标轨核对锁和历史冲突。
 
 2026-12-13 增量。clip_notes 传 note_id 时必须明确 action，更新需提供完整的 pitch、start、length、velocity。缺少动作返回 ambiguous_note_action，不得将 ID 更新误作追加。撤回和重做携带明确 expected_revision 时按历史头去重，同一修订重复请求仍受保护。
+
+## 受控 MIDI 导入（PROPOSED）
+
+继续使用十工具配置。以下两个 `music_arrange` 动作均须独立调用，禁止放进任意层级的 `music_batch`。要求打开 Lite 工程，且 `desktop_edit.version` 为 1、`undoable_project_merge` 为 true。
+
+1. 可信宿主用 Integration 导出的 `new MidiStagingStore(taskRoot, engineBinary).stageFile(selectedPath)` 暂存用户选定的 .mid 或 .midi。任务根目录须与该任务 MCP 的 WORKSPACE 一致。每份文件上限 16 MiB。宿主仅传递返回的 `staged_ref`（UUID v4）和 `source_sha256`（64 位小写十六进制）。取消时宿主可用原引用调用 `discard`。MCP 不接受来源路径。
+2. 只读动作 `preview_midi` 接收上述两项，可选 `track_indexes`（按提交顺序排列、零基、不重复，默认选择所有含音符、CC 或弯音的逻辑轨）、`timeline_policy`（默认 `keep`）和 `trim_leading_silence`（默认 false，开启后以文件首音为零拍）。返回 `logical_tracks`、两张时间图及点数、源前导静音、原始网格对齐统计、预检令牌 `preview_id`、`expected_revision` 和生效的选项。每张图最多 128 点，起点为零，之后严格递增。已有轨道时仅允许 `keep`，空工程也可用 `apply` 同时采用两张图。导入后总轨数最多 64。
+3. 每轨使用首音对应的 GM 程序，缺省为 0。旋律匹配可用 SF2 的 bank 0，通道 9 匹配 bank 128 的相同程序，缺失时仅尝试该鼓库标准套件。无法绑定的选轨列在 `missing_instrument_indexes`，提交前须补齐音源或调整选轨。改变来源、选轨、选项、音色或工程修订后重新预检。未提交的令牌仅在本次服务进程有效。
+4. 写动作 `import_midi` 原样带回来源、令牌、选轨、选项及 `expected_revision`，新增 UUID v4 的 `import_id`。如使用 `operation_id`，每次新导入另取新值。Integration 独立读取 Engine 修订，以一次可撤销 merge 新增所有选轨，首轨 ID 用作撤销和重做游标。成功回执含 `track_ids`、`source_revision`、当前 `revision`、轨道和时间线摘要。对账成功后清理暂存，`cleanup_pending` 为 true 时可用原请求重试清理。
+5. 丢响应时沿用原请求全部业务参数。若返回 `uncertain`，保留暂存并重新打开工程再核对，重开会清空内存历史。进入新会话后使用当前会话 ID。已撤销的导入必须重新暂存、预检并生成新 UUID。
+
+MIDI 和参考曲选轨共用工程级持久回执。新回执使用 `digestVersion: 2`，核对音符、CC 顺序、弯音、音色绑定及混音，写入时间线时同时核对速度图和拍号图。无版本号和版本 1 的回执继续按原摘要算法读取。操作缓存仅检查请求是否一致，每次重放都核对当前工程中的轨道和摘要。

@@ -275,6 +275,10 @@ pub struct Stage<'a> {
 }
 impl Stage<'_> {
     pub fn publish(mut self) -> Res<()> {
+        #[cfg(test)]
+        if RENAME_FAILURE.replace(false) {
+            return err("atomic_rename_failed");
+        }
         let wide: Vec<_> = self.target.path.as_os_str().encode_wide().collect();
         // FileName is NUL-terminated; FileNameLength counts only the path bytes.
         let path_bytes = wide.len() * size_of::<u16>();

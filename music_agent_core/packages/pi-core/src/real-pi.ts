@@ -24,7 +24,8 @@ import {
 } from "./v2-tools-contract.ts";
 
 const READONLY_OPS = new Set<CapabilityOperation>(["discover", "sound_catalog", "session_summary", "audition", "analyze_audio", "analyze_midi", "inspect_view"]);
-const CACHEABLE_READONLY_OPS = new Set<CapabilityOperation>(["discover", "sound_catalog", "inspect_view"]);
+// The executor caches only discovery for inspect_view. A project summary must reflect imports and undo.
+const CACHEABLE_READONLY_OPS = new Set<CapabilityOperation>(["discover", "sound_catalog"]);
 const VERIFY_READBACK_OPS = new Set<CapabilityOperation>(["save_verify", "export_artifact", "midi_range_replace"]);
 type FauxScenario = "probe" | "orchestration" | "revision" | "security";
 

@@ -1,12 +1,31 @@
 //! In-memory undo history is bounded and belongs to one open session.
 use super::*;
 use crate::model::clips::gesture;
+
+const MAX_SNAPSHOT_BYTES: usize = 8 << 20;
+const MAX_HISTORY_BYTES: usize = 32 << 20;
+const MAX_HISTORY_ENTRIES: usize = 64;
+
 #[derive(Default)]
 pub struct History {
     undo: Vec<Entry>,
     redo: Vec<Entry>,
 }
 impl History {
+    // A successful edit replaces the redo branch. Count only the retained undo stack.
+    fn would_exceed(&self, entry: &Entry) -> bool {
+        self.undo.len() >= MAX_HISTORY_ENTRIES
+            || self.undo.iter().map(|e| e.size).sum::<usize>() + entry.size > MAX_HISTORY_BYTES
+    }
+    fn record(&mut self, entry: Entry) {
+        self.redo.clear();
+        // Desktop gestures evict old entries. Explicit merges preflight this limit.
+        while self.would_exceed(&entry) {
+            self.undo.remove(0);
+        }
+        self.undo.push(entry);
+    }
+
     pub(super) fn cursor(&self) -> Value {
         let undo = self.undo.last();
         let redo = self.redo.last();
@@ -25,6 +44,17 @@ struct Entry {
     size: usize,
 }
 impl Entry {
+    fn new(track: String, before: Snapshot, after: Snapshot) -> Res<Self> {
+        let size = state::bounded_json(&before, false, MAX_SNAPSHOT_BYTES)?.len()
+            + state::bounded_json(&after, false, MAX_SNAPSHOT_BYTES)?.len();
+        Ok(Self {
+            track,
+            before,
+            after,
+            size,
+        })
+    }
+
     fn track_only(&self) -> bool {
         self.before.order.is_none() && self.before.tracks.len() == 1
     }
@@ -33,11 +63,18 @@ impl Entry {
 struct Snapshot {
     tracks: Vec<(String, Option<Track>)>,
     order: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timeline: Option<Timeline>,
 }
 fn order(tracks: &[Track]) -> Vec<String> {
     tracks.iter().map(|t| t.track_id.clone()).collect()
 }
-fn capture(tracks: &[Track], ids: &[String], with_order: bool) -> Snapshot {
+fn capture(
+    tracks: &[Track],
+    ids: &[String],
+    with_order: bool,
+    timeline: Option<&Timeline>,
+) -> Snapshot {
     Snapshot {
         tracks: ids
             .iter()
@@ -49,10 +86,14 @@ fn capture(tracks: &[Track], ids: &[String], with_order: bool) -> Snapshot {
             })
             .collect(),
         order: with_order.then(|| order(tracks)),
+        timeline: timeline.cloned(),
     }
 }
 impl Snapshot {
     fn restore(self, p: &mut Project) {
+        if let Some(timeline) = self.timeline {
+            p.timeline = timeline;
+        }
         for (id, track) in self.tracks {
             let index = p.tracks.iter().position(|t| t.track_id == id);
             match (index, track) {
@@ -103,22 +144,60 @@ fn apply_steps(p: &mut Project, id: &str, steps: &[Value]) -> Res<(Vec<Value>, E
         results.push(result);
     }
     let reordered = order(&original) != order(&p.tracks);
-    let before = capture(&original, &touched, reordered);
-    let after = capture(&p.tracks, &touched, reordered);
-    let size = state::bounded_json(&before, false, 8 << 20)?.len()
-        + state::bounded_json(&after, false, 8 << 20)?.len();
-    Ok((
-        results,
-        Entry {
-            track: id.to_owned(),
-            before,
-            after,
-            size,
-        },
-    ))
+    let before = capture(&original, &touched, reordered, None);
+    let after = capture(&p.tracks, &touched, reordered, None);
+    Ok((results, Entry::new(id.to_owned(), before, after)?))
 }
 
 impl Engine {
+    pub(super) fn project_apply(&mut self, q: &Value) -> Res<Value> {
+        let old = &self.session.as_ref().ok_or("NO_SESSION")?.project;
+        let input = q.get("project").ok_or("invalid_project")?;
+        let mode = q
+            .get("mode")
+            .map(|v| v.as_str().ok_or("invalid_project_mode"))
+            .transpose()?
+            .unwrap_or("replace");
+        let added = if boolean(q, "record_undo", false)? {
+            if mode != "merge" {
+                return err("invalid_project_mode");
+            }
+            let expected = integer(
+                q,
+                "expected_engine_revision",
+                (1 << 53) - 1,
+                "invalid_revision",
+            )?;
+            if old.revision != expected {
+                return err("stale_expected_revision");
+            }
+            Some(project::undoable_merge_ids(old, input)?)
+        } else {
+            None
+        };
+        let base = std::env::current_dir().map_err(|_| "invalid_input")?;
+        let work = project::apply(old, input, mode, &mut self.catalog, &base)?;
+        let entry = if let Some(ids) = added {
+            // Capture order even for one added track. The cursor can be absent on redo.
+            let timeline = input.get("timeline");
+            let before = capture(&old.tracks, &ids, true, timeline.map(|_| &old.timeline));
+            let after = capture(&work.tracks, &ids, true, timeline.map(|_| &work.timeline));
+            let entry = Entry::new(ids[0].clone(), before, after)?;
+            if self.history.would_exceed(&entry) {
+                return err("history_budget_exceeded");
+            }
+            Some(entry)
+        } else {
+            None
+        };
+        let count = work.tracks.len();
+        self.commit(work)?;
+        if let Some(entry) = entry {
+            self.history.record(entry);
+        }
+        Ok(json!({"applied":true,"track_count":count}))
+    }
+
     pub(super) fn preview_range_edit(&self, q: &Value) -> Res<Value> {
         let current = self.project()?;
         let expected = integer(q, "expected_revision", (1 << 53) - 1, "invalid_revision")?;
@@ -182,13 +261,7 @@ impl Engine {
                     entry = Some(captured);
                     Ok(json!({"revision":expected+1,"steps":results}))
                 })?;
-                self.history.redo.clear();
-                self.history.undo.push(entry.unwrap());
-                while self.history.undo.len() > 64
-                    || self.history.undo.iter().map(|e| e.size).sum::<usize>() > 32 << 20
-                {
-                    self.history.undo.remove(0);
-                }
+                self.history.record(entry.unwrap());
                 Ok(result)
             }
             action @ ("undo" | "redo") => {
@@ -212,10 +285,12 @@ impl Engine {
                     .iter()
                     .map(|(id, _)| id.clone())
                     .collect::<Vec<_>>();
+                let project = self.project()?;
                 let current = capture(
-                    &self.project()?.tracks,
+                    &project.tracks,
                     &ids,
                     expected_state.order.is_some(),
+                    expected_state.timeline.as_ref().map(|_| &project.timeline),
                 );
                 if serde_json::to_value(current).unwrap()
                     != serde_json::to_value(expected_state).unwrap()

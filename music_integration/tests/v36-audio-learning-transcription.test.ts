@@ -9,9 +9,12 @@ import { extractFormProfileFromAudioReading, extractStyleProfileFromAudioReading
 import { FormLibrary } from '../packages/core/form-engine.js';
 import { parseMidiBuffer } from '../packages/core/midi-io.js';
 import { BUILTIN_STYLES, generateStyleBlueprint, StyleLibrary } from '../packages/core/style-engine.js';
-import { readAudio } from '../packages/core/audio-reader.js';
+import { gridFromTrackedBeats, normalizedBeatMapper, readAudio, readAudioWithBeatGrid, type AudioMeter } from '../packages/core/audio-reader.js';
 import { Sandbox } from '../packages/core/sandbox.js';
-import { TranscriptionRegistry } from '../packages/core/audio-transcriber.js';
+import { TranscriptionRegistry, type TranscribedTrackData } from '../packages/core/audio-transcriber.js';
+
+import { planTranscriptionImport } from '../packages/core/transcription-timeline.js';
+import type { RawSeconds } from '../packages/core/amt-protocol.js';
 
 const RATE = 22050;
 function wav(seconds = 8, tone = true): { bytes: Buffer; samples: Float32Array } {
@@ -311,3 +314,58 @@ test('transcription host checks provider notes and keeps accompaniment relative 
   await decoder.closeAll();
 });
 
+
+
+test('manual extended-meter grid takes precedence over a confident four-beat AMT tracker', async (t) => {
+  const decoder = new AudioDecodeProcessRegistry();
+  t.after(() => decoder.closeAll());
+  const audio = await ingestAudio({ bytes: wav(12).bytes, sha256: 'a'.repeat(64), extension: '.wav',
+    source_ref: 'audio:meter.wav' }, decoder);
+  const registry = new TranscriptionRegistry();
+  const track = { name: 'Melody', role: 'melody', channel: 2, confidence: 1 } as const;
+  const meters: AudioMeter[] = [
+    { numerator: 5, denominator: 4 }, { numerator: 7, denominator: 8 }, { numerator: 12, denominator: 8 },
+  ];
+  for (const meter of meters) {
+    const quarters = meter.numerator * 4 / meter.denominator;
+    const time = quarters / 2;
+    const raw: RawSeconds = {
+      mapping_version: 1, beat_source: 'beat_this',
+      beats_sec: Array.from({ length: 24 }, (_, i) => ({ time_sec: i * 0.5 })),
+      downbeats_sec: Array.from({ length: 6 }, (_, i) => ({ time_sec: i * 2 })),
+      tracks: [{ ...track, notes: [{ pitch: 64, velocity: 90, start_sec: time, duration_sec: 0.25 }],
+        cc: [{ time_sec: time, controller: 64, value: 127 }], pitch_bend: [{ time_sec: time, value: 0 }] }],
+    };
+    const provider = `tracker_${meter.numerator}_${meter.denominator}`;
+    registry.register({ id: provider, version: '1', isAvailable: () => true, transcribe: async () => Object.assign(
+      [{ ...track, notes: [{ pitch: 64, velocity: 90, start: quarters, length: 0.5 }] } satisfies TranscribedTrackData],
+      { raw_seconds: raw },
+    ) });
+    if (meter.numerator === 7) {
+      const tracked = gridFromTrackedBeats(raw, 0, 120, meter);
+      assert.ok(tracked);
+      assert.equal(normalizedBeatMapper(120, tracked)(1.75), 3.0625);
+    }
+    const { report, beatGrid, originalBars } = await readAudioWithBeatGrid(audio, { calibrated_bar_grid: { bpm: 120, meter } });
+    const result = await registry.transcribe(audio, report, { provider, beatGrid, signal: new AbortController().signal });
+    assert.equal(result.sourceBeatGrid, beatGrid);
+    assert.deepEqual(result.report.meter, meter);
+    assert.equal(result.report.bpm, 120);
+    assert.equal(originalBars[1].start_seconds, time);
+    assert.equal(result.tracks[0].notes[0].start, quarters);
+    assert.equal(result.tracks[0].cc?.[0].beat, quarters);
+    assert.equal(result.tracks[0].pitch_bend?.[0].beat, quarters);
+    const midi = parseMidiBuffer(result.midi);
+    assert.deepEqual([midi.numerator, midi.denominator, midi.tracks[0].notes[0].start],
+      [meter.numerator, meter.denominator, quarters]);
+    const plan = planTranscriptionImport(raw, { bpm: 100, numerator: 4, denominator: 4, sample_rate: 48000 }, {
+      emptyLite: true, useTempoMap: true, insertBeat: 0, bpm: result.report.bpm, meter,
+      grid: result.sourceBeatGrid, originSeconds: 0, sections: originalBars,
+    });
+    assert.deepEqual(plan.timeline?.tempo_map, [{ beat: 0, bpm: 120 }]);
+    assert.equal(plan.sections[1].start_beat, quarters);
+    assert.equal(plan.tracks[0].notes[0].start, quarters);
+    assert.equal(plan.tracks[0].cc[0].beat, quarters);
+    assert.equal(plan.tracks[0].pitch_bend[0].beat, quarters);
+  }
+});

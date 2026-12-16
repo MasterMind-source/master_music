@@ -2,6 +2,7 @@ export const REFERENCE_BUNDLE_ACTIONS = ["learn_reference_bundle", "save_referen
 
 /** Request semantics shared by the transport and both workbench entry points. */
 export function audioOperation(tool: string, input: Record<string, unknown>): string | undefined {
+  if (tool === "music_style" && input.action === "learn_reference_bundle" && (input.staged_ref || input.midi_overrides)) return undefined;
   if (tool === "music_analyze" && input.mode === "audio_transcribe" && input.list_providers_only === true) return "audio_transcription_providers";
   if (tool === "music_analyze" && (input.mode === "audio_read" || input.mode === "audio_transcribe")) return input.mode;
   if (tool === "music_style" && (input.action === "learn_audio" || input.action === "learn_form_audio" || input.action === "learn_reference_bundle")) return input.action;
@@ -25,7 +26,7 @@ export function batchAudioOperation(steps: unknown): string | undefined {
       ...Object.fromEntries(Object.entries(raw).filter(([, value]) => value !== undefined)) };
     const audio = audioOperation(op, input) ??
       (op === "music_style" && (REFERENCE_BUNDLE_ACTIONS.includes(input.action as never) || input.action === "import_reference_tracks") ||
-        op === "music_arrange" && input.action === "rearrange_with_style" ? String(input.action) : undefined) ??
+        op === "music_arrange" && ["rearrange_with_style", "preview_midi", "import_midi"].includes(input.action) ? String(input.action) : undefined) ??
       (op === "music_batch" ? batchAudioOperation(input.steps) : undefined);
     if (audio) return audio;
   }

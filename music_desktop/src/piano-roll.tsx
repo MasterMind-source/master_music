@@ -1,5 +1,6 @@
+import { visibleBarlines } from "./transport";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { Clip, Note } from "./desktop-types";
+import type { Clip, Note, Summary } from "./desktop-types";
 import type { MusicInvariantsView } from "./sync-types";
 import {
   clamp,
@@ -55,7 +56,7 @@ function point(e: React.PointerEvent<HTMLCanvasElement>) {
 export function PianoRoll({
   clip,
   title,
-  beatsPerBar,
+  timeline,
   drums,
   invariants,
   playheadBeat,
@@ -68,7 +69,7 @@ export function PianoRoll({
 }: {
   clip: Clip;
   title: string;
-  beatsPerBar: number;
+  timeline: Summary["timeline"];
   drums: boolean;
   invariants?: Pick<MusicInvariantsView, "key" | "mode">;
   playheadBeat?: number;
@@ -413,12 +414,13 @@ export function PianoRoll({
     for (let i = 0; i * grid * px < W; i++) {
       const beat = i * grid,
         x = beat * px;
-      g.fillStyle = v.fillStyle =
-        beat % beatsPerBar === 0
-          ? "#d4d4d4"
-          : beat % 1 === 0
-            ? "#e4e4e4"
-            : "#f1f1f1";
+      g.fillStyle = v.fillStyle = beat % 1 === 0 ? "#e4e4e4" : "#f1f1f1";
+      g.fillRect(x, 0, 1, H);
+      v.fillRect(x, 0, 1, 76);
+    }
+    g.fillStyle = v.fillStyle = "#d4d4d4";
+    for (const { beat } of visibleBarlines(timeline, clipStartBeat, clipStartBeat + W / px)) {
+      const x = (beat - clipStartBeat) * px;
       g.fillRect(x, 0, 1, H);
       v.fillRect(x, 0, 1, 76);
     }
@@ -496,7 +498,8 @@ export function PianoRoll({
     grid,
     px,
     W,
-    beatsPerBar,
+    timeline,
+    clipStartBeat,
     velocity,
   ]);
   function finish(d: Drag) {

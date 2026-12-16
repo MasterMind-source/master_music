@@ -15,11 +15,16 @@ test('SMF 14-bit pitch bend round-trips including bend-only channels and same-ti
   assert.ok(midi.includes(Buffer.from([0xe3, 0, 0])));
   assert.ok(midi.includes(Buffer.from([0xe3, 127, 127])));
   assert.ok(midi.includes(Buffer.from([0xe3, 0, 64])));
-  assert.deepEqual(parseMidiBuffer(midi).tracks[0]?.pitch_bend, events);
-  midi.writeUInt16BE(0, 8);
-  const parsed = parseMidiBuffer(midi);
-  assert.deepEqual(parsed.tracks.map(track => track.channel), [3, 12]);
-  assert.deepEqual(parsed.tracks.flatMap(track => track.pitch_bend ?? []), events);
+  const header = Buffer.from(midi.subarray(0, 14));
+  header.writeUInt16BE(0, 8);
+  header.writeUInt16BE(1, 10);
+  const performance = midi.subarray(22 + midi.readUInt32BE(18));
+  for (const [buffer, physicalTrack] of [[midi, 1], [Buffer.concat([header, performance]), 0]] as const) {
+    const parsed = parseMidiBuffer(buffer);
+    assert.deepEqual(parsed.tracks.map(track => [track.physical_track, track.channel]), [[physicalTrack, 3], [physicalTrack, 12]]);
+    assert.deepEqual(parsed.tracks.flatMap(track => track.pitch_bend ?? []).map(({ beat, value, channel }) => ({ beat, value, channel })), events);
+    assert.deepEqual(parsed.tracks[0]?.pitch_bend?.map(({ tick, order }) => [tick, order]), [[0, 0], [0, 1], [1, 2]]);
+  }
 });
 
 test('expression protection verifies immutable pitch bends at full beat precision', () => {
@@ -64,12 +69,16 @@ test('MCP inspects, exports and undoes bounded pitch bend curves on clips', asyn
   assert.equal(replaced.protection_passed, true);
   const midi = await call('music_export_artifact', { artifact: 'artifacts/bend.mid', format: 'midi' });
   const imported = parseMidiBuffer(await readFile(path.join(workspace, midi.workspace_artifact)));
-  assert.deepEqual(imported.tracks[0]?.pitch_bend, [bend(0, -8192, 3), bend(1, 8191, 3), bend(3, 0, 4)]);
+  const bendsFor = (parsed: typeof imported, channel: number) => parsed.tracks
+    .filter(track => track.channel === channel).flatMap(track => track.pitch_bend ?? [])
+    .map(event => bend(event.beat, event.value, event.channel));
+  assert.deepEqual(bendsFor(imported, 3), [bend(0, -8192, 3), bend(1, 8191, 3)]);
+  assert.deepEqual(bendsFor(imported, 4), [bend(3, 0, 4)]);
 
   const crop = await call('music_export_artifact', { artifact: 'artifacts/bend-crop.mid', format: 'midi',
     start_beat: 0.5, end_beat: 1.5 });
   const cropped = parseMidiBuffer(await readFile(path.join(workspace, crop.workspace_artifact)));
-  assert.deepEqual(cropped.tracks[0]?.pitch_bend, [bend(0, -8192, 3), bend(0.5, 8191, 3), bend(1, 0, 3)]);
+  assert.deepEqual(bendsFor(cropped, 3), [bend(0, -8192, 3), bend(0.5, 8191, 3), bend(1, 0, 3)]);
 
   const placed = await call('music_arrange', { action: 'desktop_edit', edit_action: 'apply', track_id,
     session_id: initial.session_id, expected_revision: replaced.revision, operation_id: 'make-clip',

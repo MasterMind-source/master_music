@@ -69,6 +69,30 @@ pub fn empty() -> Project {
         tracks: vec![],
     }
 }
+// Only fields represented by the history snapshots may change in this mode.
+pub(super) fn undoable_merge_ids(old: &Project, input: &Value) -> Res<Vec<String>> {
+    allowed(input, &["schema_version", "tracks", "timeline"])?;
+    if !old.tracks.is_empty() && input.get("timeline").is_some() {
+        return err("timeline_requires_empty_lite_project");
+    }
+    let tracks = input["tracks"]
+        .as_array()
+        .filter(|tracks| !tracks.is_empty())
+        .ok_or("invalid_tracks")?;
+    let existing: HashSet<_> = old.tracks.iter().map(|t| t.track_id.as_str()).collect();
+    tracks
+        .iter()
+        .map(|track| {
+            let id = string(track, "track_id")?;
+            if existing.contains(id) {
+                return err("track_id_conflict");
+            }
+            // apply() checks duplicates within the request before any commit.
+            Ok(id.to_owned())
+        })
+        .collect()
+}
+
 pub fn apply(
     old: &Project,
     input: &Value,

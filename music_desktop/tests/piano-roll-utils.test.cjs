@@ -11,6 +11,32 @@ const {
   velocityAt,
 } = require("../src/piano-roll-utils.ts");
 
+const { visibleBarlines } = require("../src/transport.ts");
+
+test("arranger barlines follow segmented meters, including a partial bar at a change", () => {
+  const timeline = { bpm: 120, sample_rate: 48000, numerator: 5, denominator: 4, meter_map: [
+    { beat: 0, numerator: 5, denominator: 4 },
+    { beat: 8, numerator: 7, denominator: 8 },
+    { beat: 15, numerator: 12, denominator: 8 },
+  ] };
+  assert.deepEqual([...visibleBarlines(timeline, 0, 22)], [
+    { bar: 0, beat: 0, length: 5 }, { bar: 1, beat: 5, length: 3 },
+    { bar: 2, beat: 8, length: 3.5 }, { bar: 3, beat: 11.5, length: 3.5 },
+    { bar: 4, beat: 15, length: 6 }, { bar: 5, beat: 21, length: 6 },
+  ]);
+  assert.deepEqual([...visibleBarlines(timeline, 10, 21)].map(({ bar, beat }) => [bar, beat]),
+    [[3, 11.5], [4, 15]]);
+});
+
+test("a piano roll starting mid-bar sees absolute fractional and changing meter boundaries", () => {
+  const timeline = { bpm: 120, sample_rate: 48000, numerator: 7, denominator: 8, meter_map: [
+    { beat: 0, numerator: 7, denominator: 8 }, { beat: 10.5, numerator: 12, denominator: 8 },
+  ] };
+  const clipStart = 2.25;
+  const x = [...visibleBarlines(timeline, clipStart, 19)].map(({ beat }) => (beat - clipStart) * 80);
+  assert.deepEqual(x, [100, 380, 660, 1140]);
+});
+
 const note = (note_id, start, length, pitch = 60, velocity = 80) => ({
   note_id,
   start,

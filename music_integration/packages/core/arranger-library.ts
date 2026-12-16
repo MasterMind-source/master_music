@@ -1,4 +1,4 @@
-import { assertReferenceAssetWritable, referenceAssets } from './reference-bundle.js';
+import { assertReferenceAssetWritable, audioReferenceAssets } from './reference-bundle.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -77,7 +77,7 @@ export class ArrangerLibrary {
   }
 
   async list() {
-    const bundles = await referenceAssets(this.workspaceRoot);
+    const bundles = await audioReferenceAssets(this.workspaceRoot);
     return this.transaction((arrangers) => {
       for (const bundle of bundles) arrangers.set(bundle.arranger.arranger_id, bundle.arranger);
       return [...arrangers.values()];

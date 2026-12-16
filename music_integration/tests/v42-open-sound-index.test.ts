@@ -85,7 +85,7 @@ test('MCP preserves the ten tools and old recommendations while adding offline i
   const pack = { pack_id: 'already-local', name: 'Local', formats: ['sf2'],
     roles: { harmony: { sound_id: 'test.piano', preset_id: 'sf2.b0.p0', program: 0 } } };
   t.mock.method(service.referenceBundles, 'getPreview', async () => ({
-    manifest: { validity: 'valid', bundle_id: 'test-preview', sound_palette_hint: hint }, style: { name: 'Pop', tags: ['piano'] },
+    manifest: { schema_version: 1, validity: 'valid', bundle_id: 'test-preview', sound_palette_hint: hint }, style: { name: 'Pop', tags: ['piano'] },
   }));
   const curated = { ...pack, pack_id: 'oss_rock_band_pack' };
   let registered = false;

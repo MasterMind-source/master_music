@@ -31,6 +31,41 @@ export type Summary = {
   revision: number;
   tracks: Track[];
 };
+export type MidiPreviewOptions = {
+  track_indexes: number[];
+  timeline_policy: "keep" | "apply";
+  trim_leading_silence: boolean;
+};
+export type MidiImportPreview = MidiPreviewOptions & {
+  staged_ref: string;
+  source_sha256: string;
+  preview_id: string;
+  session_id: string;
+  expected_revision: number;
+  project_track_count: number;
+  tempo_map_count: number;
+  meter_map_count: number;
+  leading_silence: { beat: number } | null;
+  missing_instrument_indexes: number[];
+  logical_tracks: Array<{
+    logical_track: number;
+    name: string;
+    channel: number;
+    note_count: number;
+    cc_count: number;
+    pitch_bend_count: number;
+    pitch_range: { min: number; max: number } | null;
+    instrument: { label: string; preset_id: string; standard_kit_fallback: boolean } | null;
+  }>;
+};
+export type MidiImportDraft = { name: string; preview: MidiImportPreview };
+export type MidiImportResult = {
+  status: "succeeded" | "uncertain" | "partial" | "failed";
+  import_id: string;
+  source_revision: number;
+  revision: number;
+  track_ids: string[];
+};
 declare global {
   interface Window {
     desktop: Desktop;
@@ -62,8 +97,15 @@ export type ExportResult = {
   mix?: { effectiveTrackCount: number; nonSilent: boolean };
 };
 export type TaskDoneNotification = { taskId: string; title: string; body: string };
-export type ReferenceCalibrationInput = { bpm?: number; meter?: "3/4" | "4/4" | "6/8"; downbeat_seconds?: number | null };
+export const referenceMeters = ["2/4", "3/4", "4/4", "5/4", "6/8", "7/8", "12/8"] as const;
+type ReferenceMeter = typeof referenceMeters[number];
+export function isReferenceMeter(value: unknown): value is ReferenceMeter {
+  return referenceMeters.some(meter => meter === value);
+}
+export type ReferenceCalibrationInput = { bpm?: number; meter?: ReferenceMeter; downbeat_seconds?: number | null;
+  trim_leading_silence?: "none" | "first_note" | "bar"; chords?: Record<string, string> };
 export type ReferenceReading = {
+  source_type?: "audio" | "midi";
   name: string;
   reference_id: string;
   reading_key: string;
@@ -76,6 +118,9 @@ export type ReferenceReading = {
   calibration: ReferenceCalibrationInput;
   truncated: boolean;
   saved?: boolean;
+  bundle?: ReferenceBundleSummary;
+  preview?: ReferenceDraft;
+  binding_pending?: boolean;
 };
 export type ReferenceSourceMode = "full_mix" | "solo_piano" | "solo_monophonic";
 export type ReferenceAsset = { previewId: string; bundleId?: never } | { bundleId: string; previewId?: never };
@@ -100,9 +145,14 @@ export type AmtStatus = {
   loadedTrustedWeights: Record<string, string>;
 };
 export type ReferenceDraft = {
+  midi?: {
+    ppq: number; source_bpm: number; alignment: number; leading_beats: number; trim_beats: number;
+    tempo_points: number; meter_points: number;
+  };
   preview_id: string;
   calibration_revision: number;
-  fact_profile?: ReferenceFactProfile;
+  fact_profile?: ReferenceFactProfile |
+    import("../../music_integration/packages/core/reference-fact-types.js", { with: { "resolution-mode": "import" } }).MidiReferenceFactProfile;
   source_mode?: ReferenceSourceMode;
   provider?: string;
   tracks?: Array<{ index: number; name: string; role: string; stem_name?: string; note_count: number }>;
@@ -117,6 +167,17 @@ export type ReferenceDraft = {
   usable_bars: number;
   has_transcribed_notes?: boolean;
   first_bars: { index: number; start_seconds: number; end_seconds: number; chord: string; confidence: number }[];
+};
+export type ReferenceBundleEntry = {
+  bundle_id: string;
+  name: string;
+  analyzed_range_seconds?: ReferenceRange;
+  validity: "valid" | "invalidated";
+};
+export type ReferenceBundleSummary = Omit<ReferenceDraft, "preview_id"> & {
+  bundle_id: string;
+  validity: ReferenceBundleEntry["validity"];
+  can_generate_skill: boolean;
 };
 export type AuditionLoudnessReading =
   | { status: "ok"; integrated_lufs: number; true_peak_dbtp: number }
@@ -229,6 +290,8 @@ export interface Desktop {
   reference: (id: string) => Promise<string | null>;
   readReference(id: string): Promise<ReferenceReading | null>;
   currentReference(id: string): Promise<ReferenceReading | null>;
+  listReferenceBundles(id: string): Promise<ReferenceBundleEntry[]>;
+  selectReferenceBundle(id: string, bundleId: string): Promise<ReferenceReading>;
   readReferenceRange(id: string, reference: string, range: ReferenceRange | null): Promise<ReferenceReading>;
   referenceAudio(id: string, reference: string): Promise<string>;
   releaseReferenceAudio(id: string, url: string): Promise<void>;
@@ -314,6 +377,11 @@ export interface Desktop {
     beat: number,
     rev: number,
   ): Promise<ImportedSample>;
+  pickMidi(id: string): Promise<MidiImportDraft | null>;
+  dropMidi(id: string, file: File): Promise<MidiImportDraft>;
+  previewMidi(id: string, source: string, options: MidiPreviewOptions): Promise<MidiImportPreview | null>;
+  commitMidi(id: string, source: string, preview: string): Promise<MidiImportResult>;
+  discardMidi(id: string, source: string): Promise<void>;
   importAudio: (
     id: string,
     t: string,

@@ -1,4 +1,4 @@
-import { assertReferenceAssetWritable, referenceAssets } from './reference-bundle.js';
+import { assertReferenceAssetWritable, audioReferenceAssets } from './reference-bundle.js';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -1165,7 +1165,7 @@ export class StyleLibrary {
 
   async list(filter?: { tag?: string; source?: string }): Promise<StyleProfile[]> {
     const styles = await this.readLatest();
-    for (const bundle of await referenceAssets(this.workspaceRoot)) styles.set(bundle.style.style_id, bundle.style);
+    for (const bundle of await audioReferenceAssets(this.workspaceRoot)) styles.set(bundle.style.style_id, bundle.style);
     const tag = filter?.tag?.toLowerCase();
     return [...BUILTIN_STYLES, ...styles.values()]
       .filter((style) => (!tag || style.tags.some((value) => value.toLowerCase().includes(tag))) &&
@@ -1175,7 +1175,7 @@ export class StyleLibrary {
 
   async get(styleId: string): Promise<StyleProfile> {
     const styles = await this.readLatest();
-    for (const bundle of await referenceAssets(this.workspaceRoot)) styles.set(bundle.style.style_id, bundle.style);
+    for (const bundle of await audioReferenceAssets(this.workspaceRoot)) styles.set(bundle.style.style_id, bundle.style);
     const hit = styles.get(styleId) ?? this.findBuiltin(styleId);
     if (!hit) throw new IntegrationError('invalid_input', 'style_not_found', false, 'list_styles_and_choose_a_valid_style_id');
     return structuredClone(hit);

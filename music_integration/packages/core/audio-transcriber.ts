@@ -277,7 +277,7 @@ export function postProcessTranscriptionTracks(
       const endBeat = mapBeat(time ? time.start_sec + time.duration_sec : end * 60 / bpm);
       let start = startBeat;
       // Move only near an established subdivision. Preserve the tail and short ornament timing.
-      if (track.role !== 'drums' && !seconds?.pitch_bend?.length && !seconds?.cc?.length && input.source_mode !== 'solo_monophonic' && groove?.status === 'estimated' && groove.confidence >= 0.5 && endBeat - startBeat >= 0.10) {
+      if (beatGrid?.source !== 'manual' && track.role !== 'drums' && !seconds?.pitch_bend?.length && !seconds?.cc?.length && input.source_mode !== 'solo_monophonic' && groove?.status === 'estimated' && groove.confidence >= 0.5 && endBeat - startBeat >= 0.10) {
         const relative = startBeat - phase;
         const beat = Math.floor(relative);
         const targets = [beat, beat + 0.25, beat + 0.5 + swing, beat + 0.75 + swing / 2, beat + 1];
@@ -566,11 +566,13 @@ export class TranscriptionRegistry {
     const provider = id ? this.providers.get(id) : undefined;
     if (!provider) throw new IntegrationError('precondition', 'transcription_provider_unavailable', false, 'install_or_configure_the_requested_local_provider');
     const { tempo, meter: detectedMeter } = reading.musical;
-    const bpm = options.bpm_override ?? (tempo.status === 'estimated' ? tempo.bpm : options.bpm_hint ?? 120);
+    const { snapshot, decoder, beatGrid } = options;
+    const manual = beatGrid?.source === 'manual' ? beatGrid : undefined;
+    const bpm = manual ? 60 / manual.secondsPerBeatBefore
+      : options.bpm_override ?? (tempo.status === 'estimated' ? tempo.bpm : options.bpm_hint ?? 120);
     let meter = detectedMeter.status === 'estimated'
       ? { numerator: detectedMeter.numerator, denominator: detectedMeter.denominator }
       : { numerator: 4, denominator: 4 };
-    const { snapshot, decoder, beatGrid } = options;
     const { start, end } = reading.analyzed_range_seconds;
     if (provider.isolationLevel === 'venv_offline_env' && end - start > AMT_MAX_STEREO_SECONDS + 1e-8) {
       throw new IntegrationError('precondition', 'amt_audio_resource_limit_exceeded', false, 'select_a_range_of_300_seconds_or_less');
@@ -652,11 +654,11 @@ export class TranscriptionRegistry {
     if (stemRms !== undefined && (typeof stemRms !== 'object' || stemRms === null || Array.isArray(stemRms) ||
         Object.values(stemRms).some((value) => !Number.isFinite(value) || value < -120 || value > 12))) throw invalidTracks();
     checkAbort(signal);
-    if (detectedMeter.status === 'unknown' ||
-        (detectedMeter.source === 'inferred' && meter.numerator === 4 && meter.denominator === 4)) {
+    if (!manual && (detectedMeter.status === 'unknown' ||
+        (detectedMeter.source === 'inferred' && meter.numerator === 4 && meter.denominator === 4))) {
       meter = trackedDupleMeter(rawSeconds) ?? meter;
     }
-    const sourceBeatGrid = gridFromTrackedBeats(rawSeconds, start, bpm, meter) ?? beatGrid;
+    const sourceBeatGrid = manual ?? gridFromTrackedBeats(rawSeconds, start, bpm, meter) ?? beatGrid;
     const mappedInput = { ...input, beatGrid: sourceBeatGrid };
     if (provider.id !== 'deterministic_draft') {
       tracks = postProcessTranscriptionTracks(tracks, mappedInput, rawSeconds);
@@ -671,8 +673,8 @@ export class TranscriptionRegistry {
     const harmonicTracks = input.source_mode === 'solo_piano' && provider.id !== 'deterministic_draft'
       ? rawSeconds.tracks.map((track) => ({ ...track, stem_name: 'piano' })) : rawSeconds.tracks;
     const harmonicEvidence = analyzeHarmonicStems(harmonicTracks,
-      rawSeconds.beats_sec.length >= 2 ? rawSeconds.beats_sec.map(({ time_sec }) => time_sec)
-        : hasReliableBeatGrid(beatGrid) ? beatGrid.beats.map(({ seconds }) => seconds - start) : [], end - start);
+      !manual && rawSeconds.beats_sec.length >= 2 ? rawSeconds.beats_sec.map(({ time_sec }) => time_sec)
+        : hasReliableBeatGrid(sourceBeatGrid) ? sourceBeatGrid.beats.map(({ seconds }) => seconds - start) : [], end - start);
     const warnings = [...reading.musical.low_confidence_warnings];
     if (!nonEmptyTracks.length) warnings.push('no_transcribable_notes');
     return {
@@ -703,7 +705,8 @@ export class TranscriptionRegistry {
             'Melody follows a single dominant pitch (110–1400 Hz); polyphony, quiet passages and octave ambiguities may be missed.',
             'Harmony, bass and drums are synthesized from inferred harmony and rhythmic evidence.',
           ] : selected?.limitations ?? []),
-          'The MIDI uses one tempo, one meter and an approximate beat grid relative to the analyzed segment.',
+          manual ? 'The MIDI uses the calibrated tempo and meter relative to the analyzed segment.'
+            : 'The MIDI uses one tempo, one meter and an approximate beat grid relative to the analyzed segment.',
           ...(reading.musical.bars_omitted_count ? ['The reading capped accompaniment evidence at 256 bars.'] : []),
         ],
       },

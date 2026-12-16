@@ -1,0 +1,62 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { Sandbox } from '../packages/core/sandbox.js';
+import { MAX_STAGED_MIDI_BYTES, MIDI_STAGING_DIRECTORY } from '../packages/core/midi-staging.js';
+import { encodeMidiBuffer } from '../packages/core/midi-io.js';
+
+const binary = process.env.HME_BINARY ?? path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine');
+test('private MIDI snapshot rejects aliases, oversized and changed sources, isolates tasks and cleans only its own copy', async t => {
+  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'stage-midi-')));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const sandbox = new Sandbox(path.join(root, 'task'), binary);
+  await sandbox.init();
+  const store = sandbox.midiStaging();
+  const source = path.join(root, '选择.midi');
+  const bytes = encodeMidiBuffer({ bpm: 90, tracks: [{ notes: [] }] });
+  await fs.writeFile(source, bytes);
+  const staged = await store.stageFile(source);
+  assert.equal(staged.source_sha256, createHash('sha256').update(bytes).digest('hex'));
+  assert.deepEqual(await store.read(staged), bytes);
+  assert.deepEqual(await fs.readdir(sandbox.root), [MIDI_STAGING_DIRECTORY]);
+  const folder = path.join(sandbox.root, MIDI_STAGING_DIRECTORY);
+  const copy = path.join(folder, staged.staged_ref + '.mid');
+  assert.throws(() => sandbox.safeWorkspaceFile(path.relative(sandbox.root, copy)));
+  await assert.rejects(new Sandbox(root, binary).midiStaging().read(staged), /not_found/);
+  for (const ref of ['../x', 'a/../x', source, 'C:\\music.mid', '\\\\host\\share', 'x\0.mid'])
+    await assert.rejects(store.read({ ...staged, staged_ref: ref }), /invalid_staged/);
+  await fs.appendFile(copy, 'x');
+  await assert.rejects(store.read(staged), /sha256_mismatch/);
+  await assert.rejects(store.discard(staged), /sha256_mismatch/);
+  await fs.truncate(copy, MAX_STAGED_MIDI_BYTES + 1);
+  await assert.rejects(store.read(staged), /size_limit/);
+  await assert.rejects(store.stageFile(copy), /size_limit/);
+  await fs.unlink(copy);
+  await fs.link(source, copy);
+  await assert.rejects(store.read(staged), /unsafe/);
+  await fs.unlink(copy);
+  if (process.platform !== 'win32') {
+    await fs.symlink(source, copy);
+    await assert.rejects(store.read(staged), /unsafe/);
+    await assert.rejects(store.stageFile(copy), /unsafe/);
+    await fs.unlink(copy);
+  }
+  await fs.writeFile(copy, bytes);
+  await fs.rename(folder, folder + '-original');
+  await fs.symlink(folder + '-original', folder, 'junction');
+  await assert.rejects(store.read(staged), /unsafe/);
+  await assert.rejects(store.stageFile(source), /unsafe/);
+  await fs.unlink(folder);
+  await fs.rename(folder + '-original', folder);
+  const pending = assert.rejects(store.read(staged), /changed|not_found|unsafe/);
+  await fs.rename(copy, copy + '.old');
+  await fs.writeFile(copy, bytes);
+  await pending;
+  await store.discard(staged);
+  await store.discard(staged);
+  assert.deepEqual(await fs.readFile(source), bytes);
+  await assert.rejects(fs.stat(copy), { code: 'ENOENT' });
+});

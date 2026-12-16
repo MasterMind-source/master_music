@@ -4,12 +4,10 @@ import type { Desktop, Track } from "./desktop-types";
 export function SoundBrowser({
   id,
   track,
-  hidden = false,
   close,
 }: {
   id: string;
   track?: Track;
-  hidden?: boolean;
   close: () => void;
 }) {
   const [presets, setPresets] = useState<
@@ -44,9 +42,6 @@ export function SoundBrowser({
     stop();
     close();
   }
-  useEffect(() => {
-    if (hidden) stop();
-  }, [hidden]);
   useEffect(() => {
     let live = true;
     const load = () => window.desktop.presets(id)

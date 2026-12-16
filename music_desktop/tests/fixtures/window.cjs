@@ -7,6 +7,7 @@ const { mkdirSync, readFileSync, readdirSync, writeFileSync, renameSync, rmdirSy
 const path = require("node:path");
 const { wireText } = require("./model-response.cjs");
 const { referenceChords } = require("./reference-audio.cjs");
+const { midiImportFixture } = require("./midi-import.cjs");
 app.disableHardwareAcceleration();
 
 async function checkNativeAudioIPC(js, task) {
@@ -234,6 +235,172 @@ async function checkSubsetExports({ js, wait, click, task, dialog }) {
     assert.deepEqual(await session("return (await d.summary(id)).tracks"), afterBinding);
   } finally {
     dialog.showOpenDialog = pickDirectory;
+  }
+}
+
+async function checkMidiImport({ win, js, wait, click, task, dialog }) {
+  const root = app.getPath("userData");
+  const chosen = path.join(root, "编曲导入.mid");
+  const dropped = path.join(root, "拖入编曲.midi");
+  const data = midiImportFixture();
+  writeFileSync(chosen, data);
+  writeFileSync(dropped, data);
+  const staging = path.join(root, "tasks", task, ".midi-staging");
+  const summary = () => js(`window.desktop.summary(${JSON.stringify(task)})`);
+  const clips = track => js(`window.desktop.clips(${JSON.stringify(task)}, ${JSON.stringify(track)})`);
+  const panel = "document.querySelector('.midi-import-dialog[open]')";
+  const grid = "document.querySelector('[aria-label=编曲网格]')";
+  const rowCount = "document.querySelectorAll('.track-header').length";
+  const trigger = "[...document.querySelectorAll('.arranger .bar button')].find(b => b.textContent.trim() === '导入 MIDI')";
+  const press = (keyCode, modifiers = []) => {
+    win.webContents.sendInputEvent({ type: "keyDown", keyCode, modifiers });
+    win.webContents.sendInputEvent({ type: "keyUp", keyCode, modifiers });
+  };
+  const history = async (key, modifiers = ["control"]) => {
+    await js(`${grid}.focus()`);
+    press(key, modifiers);
+  };
+  const assertStage = () => {
+    const files = readdirSync(staging);
+    assert.equal(files.length, 1);
+    assert.match(files[0], /^[a-f0-9-]{36}\.mid$/);
+    assert.deepEqual(readFileSync(path.join(staging, files[0])), data);
+  };
+  const waitClean = async () => {
+    for (let i = 0; i < 100; i++) {
+      if (readdirSync(staging).length === 0) return;
+      await new Promise(resolve => setTimeout(resolve, 30));
+    }
+    assert.deepEqual(readdirSync(staging), []);
+  };
+  const picker = dialog.showOpenDialog;
+  const previousSize = win.getSize();
+  try {
+    win.setSize(820, 590);
+    await wait(`innerWidth < 900 && ${rowCount} === 0 && !${trigger}.disabled`);
+    dialog.showOpenDialog = async (_window, options) => {
+      assert.deepEqual(options.filters, [{ name: "MIDI", extensions: ["mid", "midi"] }]);
+      return { canceled: false, filePaths: [chosen] };
+    };
+    await js(`${trigger}.focus(); ${trigger}.click()`);
+    await wait(panel);
+    assertStage();
+    const content = await js(`${panel}.innerText`);
+    assert.match(content, /编曲导入\.mid/);
+    assert.match(content, /Yamaha Grand Piano\s+sf2\.b0\.p0/);
+    assert.match(content, /2 音符 · 2 CC · 音高 60–72/);
+    assert.match(content, /通道 10 · 鼓组/);
+    assert.match(content, /sf2\.b128\.p0/);
+    assert.match(content, /音符保留原始节奏，不做量化/);
+    assert.equal(await js(`${panel}.querySelectorAll('input:checked').length`), 2);
+    assert.equal(await js(`${panel}.querySelector('select').disabled`), false);
+    assert.equal(await js(`${panel}.querySelector('select').value`), "keep");
+    await js(`${panel}.querySelectorAll('li input')[1].click()`);
+    await js(`${panel}.querySelector('.midi-import-options input').click()`);
+    await js(`(() => {
+      const select = ${panel}.querySelector('select');
+      select.value = 'apply';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await click("确认导入");
+    await wait(`!${panel} && ${rowCount} === 1 && document.activeElement === ${trigger}`);
+    await waitClean();
+    const first = await summary();
+    const firstTrack = first.tracks[0].track_id;
+    assert.match(firstTrack, /^midi-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}-0$/);
+    assert.deepEqual([first.timeline.bpm, first.timeline.numerator, first.timeline.denominator], [100, 7, 8]);
+    assert.equal(first.tracks[0].sound_binding.preset_id, "sf2.b0.p0");
+    const noteClips = await clips(firstTrack);
+    assert.deepEqual(noteClips.clips[0].notes.map(note => note.start), [0, 88]);
+    const zoom = `JSON.parse(localStorage.getItem(${JSON.stringify("arranger-" + task)})).zoom`;
+    const fullView = await js(`({zoom: ${zoom}, width: ${grid}.width, scroll: document.querySelector('.timeline').scrollLeft})`);
+    assert.ok(fullView.zoom < 18 && fullView.scroll === 0 && 89 * fullView.zoom < fullView.width);
+    await click("缩放全曲");
+    assert.equal(await js(zoom), fullView.zoom);
+
+    await js(`(() => {
+      const grid = ${grid}, bounds = grid.getBoundingClientRect();
+      grid.dispatchEvent(new MouseEvent('dblclick', { bubbles: true,
+        clientX: bounds.left + ${zoom} * 0.5, clientY: bounds.top + 55 }));
+    })()`);
+    await wait("document.querySelector('[aria-label=音符网格]')");
+    await history("Z");
+    await wait(`${rowCount} === 0 && !document.querySelector('[aria-label=音符网格]')`);
+    assert.equal((await summary()).timeline.numerator, 4);
+    await history("Y");
+    await wait(`${rowCount} === 1`);
+    const redone = await summary();
+    assert.equal(redone.tracks[0].track_id, firstTrack);
+    assert.deepEqual((await clips(firstTrack)).clips, noteClips.clips);
+
+    // Obtain a Chromium file backed by the real path, then drop it through
+    // the visible compact timeline target and the ordinary isolated preload.
+    const debuggerApi = win.webContents.debugger;
+    await js(`document.body.append(Object.assign(document.createElement('input'),
+      { type: 'file', id: 'midi-drop-fixture', hidden: true }))`);
+    debuggerApi.attach("1.3");
+    try {
+      const { root: dom } = await debuggerApi.sendCommand("DOM.getDocument");
+      const { nodeId } = await debuggerApi.sendCommand("DOM.querySelector", {
+        nodeId: dom.nodeId, selector: "#midi-drop-fixture",
+      });
+      await debuggerApi.sendCommand("DOM.setFileInputFiles", { nodeId, files: [dropped] });
+    } finally {
+      debuggerApi.detach();
+    }
+    const drop = async () => {
+      assert.equal(await js(`(() => {
+        const timeline = document.querySelector('.timeline');
+        const bounds = timeline.getBoundingClientRect(), arranger = timeline.closest('.arranger').getBoundingClientRect();
+        const target = document.elementFromPoint(bounds.left + bounds.width / 2,
+          (bounds.top + Math.min(bounds.bottom, arranger.bottom)) / 2);
+        if (!timeline.contains(target)) return false;
+        const transfer = new DataTransfer();
+        transfer.items.add(document.querySelector('#midi-drop-fixture').files[0]);
+        ${grid}.focus();
+        target.dispatchEvent(new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: transfer }));
+        target.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: transfer }));
+        return true;
+      })()`), true);
+      await wait(panel);
+      assertStage();
+    };
+    await drop();
+    assert.match(await js(`${panel}.innerText`), /拖入编曲\.midi/);
+    assert.equal(await js(`${panel}.querySelector('select').disabled`), true);
+    assert.match(await js(`${panel}.innerText`), /工程已有音轨，只能保留当前速度与拍号/);
+    await js(`${panel}.querySelector('li input').focus()`);
+    press("Space");
+    await wait(`!${panel}.querySelector('li input').checked`);
+    press("Z", ["control"]);
+    assert.equal((await summary()).revision, redone.revision, "dialog shortcuts must not edit the project");
+    assert.equal(await js("document.querySelector('.transport-play').getAttribute('aria-pressed')"), "false");
+    press("Escape");
+    await wait(`!${panel} && document.activeElement === ${grid}`);
+    await waitClean();
+
+    await history("Z");
+    await wait(`${rowCount} === 0`);
+    await drop();
+    await click("确认导入");
+    await wait(`!${panel} && ${rowCount} === 2`);
+    const second = await summary();
+    assert.notEqual(second.tracks[0].track_id, firstTrack, "a re-import after undo needs a fresh UUID");
+    assert.equal(second.timeline.numerator, 4, "keep preserves the restored project timeline");
+    assert.deepEqual((await clips(second.tracks[0].track_id)).clips[0].notes.map(note => note.start), [8, 96]);
+    await waitClean();
+    await drop();
+    await click("确认导入");
+    await wait(`!${panel} && ${rowCount} === 4`);
+    await history("Z");
+    await wait(`${rowCount} === 2`);
+    assert.deepEqual((await summary()).tracks, second.tracks);
+    await history("Z", ["control", "shift"]);
+    await wait(`${rowCount} === 4`);
+    await waitClean();
+  } finally {
+    dialog.showOpenDialog = picker;
+    win.setSize(...previousSize);
   }
 }
 
@@ -1599,9 +1766,20 @@ app.once("browser-window-created", (_event, win) => {
       assert.equal(await js("document.querySelector('.bar').firstElementChild.className"), "history-controls");
       await click("添加第一条音轨");
       await wait("document.querySelectorAll('.preset-list>div').length>1");
-      const checkDockLayout = async () => {
+      const referenceDock = "document.querySelector('#studio-pane > .reference-setup')";
+      const referenceTrigger = "document.querySelector('.arranger [data-reference-trigger]')";
+      const openReference = async () => {
+        await wait(`${referenceTrigger} && !${referenceTrigger}.disabled`);
+        await js(referenceTrigger + ".click()");
+        await wait(referenceDock);
+      };
+      const closeReference = async () => {
+        await js("document.querySelector('.reference-setup [aria-label=关闭参考曲]').click()");
+        await wait("!" + referenceDock);
+      };
+      const checkDockLayout = async (selector = ".sound-browser") => {
         const layout = await js(`(() => {
-          const dock = document.querySelector('#studio-pane > .sound-browser');
+          const dock = document.querySelector('#studio-pane > ' + ${JSON.stringify(selector)});
           const arranger = document.querySelector('#studio-pane > .arranger');
           const timeline = arranger.querySelector('.timeline');
           const bounds = dock.getBoundingClientRect();
@@ -1628,6 +1806,22 @@ app.once("browser-window-created", (_event, win) => {
       await checkDockLayout();
       await js(`${expandDock}.click()`);
       await wait(`${collapseDock} && document.querySelectorAll('.preset-list>div').length > 1`);
+      const wideSize = win.getSize();
+      win.setSize(820, 590);
+      await wait("innerWidth < 900 && document.querySelector('.desktop-shell').dataset.workspaceView === 'studio'");
+      await openReference();
+      await wait("!document.querySelector('.sound-browser')");
+      assert.equal(await js("getComputedStyle(document.querySelector('.arranger-empty')).display"), "none");
+      await checkDockLayout(".reference-setup");
+      assert.equal(await js("document.activeElement.getAttribute('aria-label')"), "关闭参考曲");
+      assert.equal(await js(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown',
+        { key: 'Escape', bubbles: true, cancelable: true }))`), false);
+      await wait(`!${referenceDock} && document.activeElement === ${referenceTrigger}`);
+      await click("＋ 音轨");
+      await wait("document.querySelector('.sound-browser')");
+      await checkDockLayout();
+      win.setSize(...wideSize);
+      await wait("innerWidth >= 900 && document.querySelector('.desktop-shell').dataset.workspaceView === 'split'");
       await js("document.querySelector('.sound-browser').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}))");
       await wait("!document.querySelector('.sound-browser')");
       await click("添加第一条音轨");
@@ -1759,6 +1953,25 @@ app.once("browser-window-created", (_event, win) => {
       assert.equal(await historyKeyAllowed(".shortcuts-dialog button"), true);
       await js("document.querySelector('.shortcuts-dialog').close()");
       assert.equal(await desktop("return (await d.summary(id)).revision"), historyRevision);
+      await openReference();
+      const isolatedKeys = await js(`(() => {
+        const close = document.activeElement;
+        const seen = [];
+        const keydown = event => seen.push(event.key);
+        window.addEventListener('keydown', keydown);
+        try {
+          for (const key of [{key: " ", code: "Space"}, {key: "z", ctrlKey: true}, {key: "z", metaKey: true}]) {
+            close.dispatchEvent(new KeyboardEvent('keydown', { ...key, bubbles: true, cancelable: true }));
+          }
+        } finally { window.removeEventListener('keydown', keydown); }
+        return seen;
+      })()`);
+      assert.deepEqual(isolatedKeys, []);
+      assert.equal(await desktop("return (await d.summary(id)).revision"), historyRevision);
+      assert.equal(await js("document.querySelector('.transport-play').getAttribute('aria-pressed')"), "false");
+      await closeReference();
+      await wait(`document.activeElement === ${referenceTrigger}`);
+
       await click("撤销");
       await check(".length===1");
       const arrangerKey = (key, extra = {}) =>
@@ -2228,9 +2441,18 @@ app.once("browser-window-created", (_event, win) => {
       })()`);
       try {
         referenceDialog.showOpenDialog = async () => ({ canceled: false, filePaths: [referenceFile] });
-        await click("参考曲");
-        await click("选择音频并分析");
-        await wait("document.querySelector('[aria-label=参考曲校准] strong')?.textContent === 'reference-chords'");
+        await js("document.querySelector('.composer-plus').click()");
+        await wait("document.querySelector('#composer-tools:popover-open')");
+        await js("document.querySelector('#composer-tools [aria-label=打开参考曲]').click()");
+        await wait(referenceDock);
+        assert.equal(await js("document.querySelectorAll('.reference-setup').length"), 1);
+        await closeReference();
+        await wait("document.activeElement === document.querySelector('.composer-plus')");
+        await openReference();
+        await click("选择音频或 MIDI 并分析");
+        await wait("document.querySelector('.reference-dock-body strong')?.textContent === 'reference-chords'");
+        assert.deepEqual(await js(`Array.from(${referenceDock}.querySelectorAll('[name=meter] option'), option => option.value)`),
+          ["", "2/4", "3/4", "4/4", "5/4", "6/8", "7/8", "12/8"]);
         await click("提取参考和弦");
         await wait("document.querySelector('[aria-label=参考曲校准]')?.textContent.includes('没有可用和弦')");
         assert.equal(await js("!!" + button("保存参考曲")), false);
@@ -2286,11 +2508,16 @@ app.once("browser-window-created", (_event, win) => {
         await js(audioSelector + ".currentTime = 1.125");
         await wait(audioSelector + "?.seeking === false");
         await click("标为首拍");
-        await wait("!document.querySelector('[aria-label=参考曲校准]')?.textContent.includes('校准 r1')");
-        assert.equal(await js("!!" + button("保存参考曲")), false);
+        const save = `Array.from(${referenceDock}.querySelectorAll('button')).find(button => button.textContent === '保存参考曲')`;
+        await wait(`${referenceDock}.dataset.draftStale === 'true' && (${save})?.disabled`);
+        await click("＋ 音轨");
+        await wait(`!${referenceDock} && document.querySelector('.sound-browser')`);
+        await openReference();
+        await wait(`!document.querySelector('.sound-browser') && ${referenceDock}.dataset.draftStale === 'true'`);
+        await wait("document.querySelector('[aria-label=参考曲首拍]')?.textContent.includes('1.125 秒 · 提取时生效')");
         await click("撤销本次首拍调整");
-        await wait("document.querySelector('[aria-label=参考曲校准]')?.textContent.includes('校准 r1')");
-        const consent = "document.querySelector('[aria-label=参考曲校准] input[type=checkbox]')";
+        await wait(`${referenceDock}.dataset.draftStale === 'false' && ${referenceDock}.textContent.includes('校准 r1')`);
+        const consent = "document.querySelector('.reference-setup .reference-confidence input[type=checkbox]')";
         if (await js("!!" + consent)) {
           assert.equal(await js("!!" + button("保存参考曲")), false);
           await js(consent + ".click()");
@@ -2299,7 +2526,8 @@ app.once("browser-window-created", (_event, win) => {
       } finally {
         referenceDialog.showOpenDialog = pickReference;
       }
-      await wait("document.querySelector('[aria-label=生成贝斯候选] select')?.selectedIndex === 1");
+      await wait(`${referenceDock}.textContent.includes('参考曲已保存')`);
+      assert.equal(await js("!!document.querySelector('[aria-label=生成贝斯候选]')"), false);
       assert.equal(await js(`(async()=> (await window.desktop.summary(${bassThread})).revision)()`), refRevision);
       // Install a two-stem cache fixture and verify that both ranged URLs survive issuance.
       const libraryPath = path.join(process.env.DESKTOP_TEST_PROFILE, "tasks", JSON.parse(bassThread), "references", "library.json");
@@ -2332,9 +2560,34 @@ app.once("browser-window-created", (_event, win) => {
           await js(`window.desktop.releaseReferenceAudio(${bassThread}, ${JSON.stringify(stem.url)})`);
         }
         assert.deepEqual(heard, [["bass", -4, 206, "RIFF"], ["vocals", 0, 206, "RIFF"]]);
+        await closeReference();
+        await openReference();
+        const original = "document.querySelector('[aria-label=参考原音]')";
+        await wait(original + "?.readyState >= 2");
+        const originalUrl = await js(original + ".src");
+        const dockUrls = [originalUrl];
+        for (const name of ["贝斯", "人声"]) {
+          const stemButton = `Array.from(${referenceDock}.querySelectorAll('.reference-stem-switcher button'))
+            .find(button => button.firstElementChild?.textContent === ${JSON.stringify(name)})`;
+          await wait(`!!(${stemButton})`);
+          await js(`(${stemButton}).click()`);
+          const stemAudio = `document.querySelector('[aria-label="${name} 分轨试听"]')`;
+          await wait(stemAudio + "?.readyState >= 2");
+          dockUrls.push(await js(stemAudio + ".src"));
+        }
+        await click("＋ 音轨");
+        await wait(`!${referenceDock} && document.querySelector('.sound-browser')`);
+        for (const url of dockUrls) {
+          assert.equal((await win.webContents.session.fetch(url, { method: "HEAD" })).status, 404);
+        }
+        await js("document.querySelector('[aria-label=关闭声音浏览器]').click()");
+        await wait("!document.querySelector('.sound-browser')");
+
       } finally {
         writeFileSync(libraryPath, originalLibrary);
       }
+      await click("重编贝斯");
+      await wait("document.querySelector('[aria-label=生成贝斯候选] select')?.selectedIndex === 1");
       await click("生成候选");
       await wait("document.querySelector('.bass-reference-source')?.textContent.includes('校准 r1')");
       assert.match(await js("document.querySelector('.bass-reference-source').textContent"), /C \/ C/);
@@ -2348,6 +2601,20 @@ app.once("browser-window-created", (_event, win) => {
       await js("document.querySelector('.project-folder:last-of-type .task-link').click()");
       await wait(`JSON.parse(localStorage.getItem('music-workspace')).active === ${bassThread}`);
       assert.equal(await js(`(async()=> (await window.desktop.summary(${bassThread})).revision)()`), refRevision);
+      await openReference();
+      const savedPanel = "document.querySelector('[aria-label=参考曲校准]')";
+      await wait(`${savedPanel}.textContent.includes('参考曲已保存') && !${savedPanel}.hidden`);
+      const savedSelector = `Array.from(${savedPanel}.querySelectorAll("select"))
+        .find(element => element.options[0]?.textContent.includes("重新绑定"))`;
+      await wait(`!!(${savedSelector})`);
+      await js(`(() => {
+        const select = ${savedSelector};
+        select.value = ${JSON.stringify(fixtureBundle.manifest.bundle_id)};
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      })()`);
+      await wait(`(async()=> (await window.desktop.currentReference(${bassThread})).saved)()`);
+      await wait("document.querySelector('[aria-label=参考原音]')?.readyState >= 2");
+      await closeReference();
       await click("重编贝斯");
       await wait("document.querySelector('[aria-label=生成贝斯候选] select')?.options.length === 2");
       await js(`(() => {
@@ -2375,7 +2642,7 @@ app.once("browser-window-created", (_event, win) => {
       await wait("document.querySelector('[aria-label=生成贝斯候选] select')?.selectedIndex === 1");
       await click("生成候选");
       await wait("document.querySelector('.bass-reference-source')?.textContent.includes('校准 r1')");
-      await click("参考曲");
+      await openReference();
       await wait("!!document.querySelector('[aria-label=参考曲校准] [name=bpm]')");
       const referenceAudio = "document.querySelector('[aria-label=参考原音]')";
       await wait(referenceAudio + "?.readyState >= 2");
@@ -2389,14 +2656,13 @@ app.once("browser-window-created", (_event, win) => {
       await click("标为首拍");
       await click("提取参考和弦");
       await wait("document.querySelector('[aria-label=参考曲校准]')?.textContent.includes('校准 r2')");
-      await wait("!document.querySelector('[aria-label=参考曲校准]').hidden");
-      await click("参考曲");
-      await wait("!document.querySelector('[aria-label=参考原音]')");
+      await closeReference();
+      assert.equal(await js(referenceAudio), null);
       await click("应用候选");
       await wait("document.querySelector('.transport-status')?.textContent.includes('参考资产已更新')");
       await wait("!document.querySelector('[aria-label=贝斯候选对比]')");
       assert.equal(await js(`(async()=> (await window.desktop.summary(${bassThread})).revision)()`), afterReferenceUndo);
-      await click("参考曲");
+      await openReference();
       await wait(referenceAudio + "?.readyState >= 2");
       await js("Array.from(document.querySelectorAll('[aria-label=参考曲校准] summary')).find(e => e.textContent === '分析片段').click()");
       await js(referenceAudio + ".currentTime = 5");
@@ -2409,9 +2675,13 @@ app.once("browser-window-created", (_event, win) => {
       await calibrationInput("120");
       await click("提取参考和弦");
       await wait("document.querySelector('[aria-label=参考曲校准]')?.textContent.includes('2/2 小节有和弦')");
-      const consent = "document.querySelector('[aria-label=参考曲校准] input[type=checkbox]')";
+      const consent = "document.querySelector('.reference-setup .reference-confidence input[type=checkbox]')";
       if (await js("!!" + consent)) await js(consent + ".click()");
       await click("保存参考曲");
+      await wait(`${referenceDock}.textContent.includes('参考曲已保存')`);
+      assert.equal(await js(`(async()=> (await window.desktop.summary(${bassThread})).revision)()`), afterReferenceUndo);
+      await closeReference();
+      await click("重编贝斯");
       await wait("document.querySelector('[aria-label=生成贝斯候选]')?.textContent.includes('可用范围 1–2 小节')");
       assert.equal(await js("document.querySelector('[aria-label=生成贝斯候选] button[type=submit], [aria-label=生成贝斯候选] button:not([type])')?.disabled"), true);
       await wait("document.querySelector('[aria-label=生成贝斯候选]')?.textContent.includes('可缩短工程选区')");
@@ -2510,8 +2780,87 @@ app.once("browser-window-created", (_event, win) => {
       const exportTask = await js("JSON.parse(localStorage.getItem('music-workspace')).active");
       if (!await js("!!document.querySelector('#studio-pane')")) await click("打开编曲台");
       await checkSubsetExports({ js, wait, click, task: exportTask, dialog });
+      const meterRevision = await js(`(async () => {
+        const d = window.desktop, id = ${JSON.stringify(exportTask)};
+        const summary = await d.summary(id);
+        const meter = await d.setTimeline(id, 120, 7, 8, summary.revision);
+        const created = await d.edit(id, meter.tracks[0].track_id, "apply",
+          [{ op: "clip_create", start: 1, length: 8 }], meter.revision);
+        return created.revision;
+      })()`);
+      await wait(`document.querySelector('.bar')?.textContent.includes('工程 r${meterRevision} ·')`);
+      const ruler = "document.querySelector('[aria-label=编曲网格]')";
+      const zoom = "JSON.parse(localStorage.getItem(" + JSON.stringify("arranger-" + exportTask) + ")).zoom";
+      const rulerPixel = beat => js(`${ruler}.getContext('2d').getImageData(Math.round(${zoom} * ${beat}), 2, 1, 1).data[0]`);
+      assert.ok(await rulerPixel(3.5) < await rulerPixel(4), "ruler line must land at 3.5 quarters in 7/8");
+      await js(`(() => {
+        const ruler = ${ruler};
+        const bounds = ruler.getBoundingClientRect();
+        ruler.dispatchEvent(new MouseEvent('dblclick', { bubbles: true,
+          clientX: bounds.left + ${zoom} * 2, clientY: bounds.top + 55 }));
+      })()`);
+      await wait("document.querySelector('[aria-label=音符网格]')");
+      const rollPixels = await js(`(() => {
+        const context = document.querySelector('[aria-label=音符网格]').getContext('2d');
+        return [200, 280].map(x => context.getImageData(x, 0, 1, 1).data[0]);
+      })()`);
+      assert.equal(rollPixels[0], 212, "clip starts at beat 1, so the first visible barline is 2.5 quarters later");
+      assert.ok(rollPixels[0] < rollPixels[1]);
+      await createProject("MIDI 直接导入验证");
+      await wait("JSON.parse(localStorage.getItem('music-workspace')).projects.some(p => p.title === 'MIDI 直接导入验证')");
+      const midiTask = await js("JSON.parse(localStorage.getItem('music-workspace')).active");
+      if (!await js("!!document.querySelector('#studio-pane')")) await click("打开编曲台");
+      await checkMidiImport({ win, js, wait, click, task: midiTask, dialog });
       win.setSize(820, 600);
       assert.equal(win.getSize()[0], 820);
+      await wait("innerWidth < 900");
+      const midiRefFile = path.join(app.getPath("userData"), "参考曲.MIDI");
+      writeFileSync(midiRefFile, midiImportFixture());
+      const oldMidiPicker = dialog.showOpenDialog;
+      try {
+        dialog.showOpenDialog = async (_owner, options) => {
+          assert.ok(["mid", "midi", "wav"].every(ext => options.filters[0].extensions.includes(ext)));
+          return { canceled: false, filePaths: [midiRefFile] };
+        };
+        await openReference();
+        await click("选择音频或 MIDI 并分析");
+        const diagnostic = "document.querySelector('[aria-label=\"MIDI 拍位诊断\"]')";
+        await wait(diagnostic);
+        await checkDockLayout(".reference-setup");
+        assert.match(await js(diagnostic + ".textContent"), /480 PPQ.*2 条逻辑轨.*100 BPM.*100.00%.*8.00 拍/);
+        assert.equal(await js(referenceDock + ".querySelectorAll('audio, [name=source_mode], [aria-label*=试听], [aria-label*=听感]').length"), 0);
+        assert.equal(await js(referenceDock + ".querySelectorAll('.reference-track-item').length"), 2);
+        const before = await js(`window.desktop.summary('${midiTask}')`);
+        await inputValue(".reference-setup [name=bpm]", "108");
+        await wait(referenceDock + ".dataset.draftStale === 'true'");
+        await click("应用校准并重算");
+        await wait(referenceDock + ".textContent.includes('108 BPM · 7/8 · 校准 r1')");
+        await click("保存参考曲");
+        await wait(referenceDock + ".textContent.includes('参考曲已保存')");
+        await js(`${referenceDock}.querySelector('[name=bpm]').focus()`);
+        for (const [keyCode, modifiers] of [["Space", []], ["Z", ["control"]], ["Escape", []]]) {
+          win.webContents.sendInputEvent({ type: "keyDown", keyCode, modifiers });
+          win.webContents.sendInputEvent({ type: "keyUp", keyCode, modifiers });
+        }
+        await wait(`!${referenceDock} && document.activeElement === ${referenceTrigger}`);
+        assert.equal(await js("document.querySelector('.transport-play').getAttribute('aria-pressed')"), "false");
+        assert.equal((await js(`window.desktop.summary('${midiTask}')`)).revision, before.revision);
+        // Fork releases the original session. The next read must follow the persisted pointer.
+        const copy = await js(`window.desktop.forkThread('${midiTask}')`);
+        await js(`window.desktop.deleteThread('${copy.id}')`);
+        await openReference();
+        await wait(`${diagnostic} && ${referenceDock}.textContent.includes('参考曲已保存')`);
+        assert.equal(await js(referenceDock + ".querySelectorAll('audio').length"), 0);
+        await click("生成项目级参考 Skill");
+        await wait(referenceDock + ".querySelector('.reference-skill-preview')?.textContent.includes('## 17-28')");
+        await click("启用并固定");
+        await wait(referenceDock + ".textContent.includes('已启用并固定')");
+        await click("生成项目级参考 Skill");
+        await wait(referenceDock + ".textContent.includes('已关闭')");
+        await closeReference();
+      } finally {
+        dialog.showOpenDialog = oldMidiPicker;
+      }
       win.close();
       app.quit();
     } catch (e) {

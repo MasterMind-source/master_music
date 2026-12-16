@@ -2078,7 +2078,7 @@ header span,
   box-shadow: var(--shadow-lg);
 }
 
-.studio:has(> .sound-browser) .arranger-empty {
+.studio:has(> :is(.sound-browser, .reference-setup)) .arranger-empty {
   display: none;
 }
 
@@ -2414,14 +2414,75 @@ header span,
 }
 
 .reference-setup {
-  width: min(360px, 86vw);
-  max-height: min(520px, 72vh);
-  overflow: auto;
-  overflow-wrap: anywhere;
+  display: flex;
+  flex-direction: column;
+  flex: 0 0 auto;
+  max-height: min(40%, 360px);
+  min-width: 0;
+  overflow: hidden;
+  border-top: 1px solid var(--line-strong);
+  background: #fff;
 }
 
-.reference-setup[hidden] {
-  display: none;
+.reference-setup > header {
+  flex: 0 0 auto;
+  min-height: 38px;
+  gap: 10px;
+  padding: 4px 12px;
+  background: #fafafa;
+}
+
+.reference-progress {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px 8px;
+  margin-left: auto;
+  font-size: 12px;
+}
+
+.reference-progress progress {
+  width: 66px;
+  height: 6px;
+  accent-color: var(--ink);
+}
+
+.reference-dock-body {
+  display: grid;
+  align-content: start;
+  gap: 8px;
+  min-height: 0;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+  padding: 10px 12px;
+}
+
+.reference-dock-body > button {
+  justify-self: start;
+}
+
+:where(.reference-setup) label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.reference-setup select {
+  min-width: 0;
+  max-width: 72%;
+}
+
+.reference-setup input[type="number"] {
+  max-width: 100px;
+}
+
+@media (max-width: 899px), (max-height: 640px) {
+  .arranger .arranger-empty {
+    display: none;
+  }
 }
 
 .reference-player audio,
@@ -2975,6 +3036,45 @@ header span,
 .new-project-dialog h2 {margin:0}
 .new-project-dialog label {display:grid;gap:6px;margin:16px 0}
 .new-project-dialog footer {justify-content:flex-end;margin-top:20px}
+
+.midi-import-dialog {
+  box-sizing: border-box;
+  width: min(660px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
+  padding: 20px;
+  color: var(--ink);
+  background: var(--surface, #fff);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+}
+.midi-import-dialog::backdrop { background: #18181855; }
+.midi-import-dialog h2 { margin: 0; font-size: 18px; }
+.midi-import-dialog header p { margin: 4px 0 14px; overflow-wrap: anywhere; }
+.midi-import-dialog small, .midi-import-dialog header p { color: var(--ink-faint); }
+.midi-import-tracks {
+  margin: 0;
+  padding: 0 10px;
+  max-height: min(230px, 38vh);
+  overflow: auto;
+  list-style: none;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.midi-import-tracks li {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr) minmax(0, 1.15fr);
+  align-items: center;
+  gap: 10px;
+  padding: 9px 0;
+  overflow-wrap: anywhere;
+}
+.midi-import-tracks li + li { border-top: 1px solid var(--line); }
+.midi-import-tracks label, .midi-import-options label { display: flex; align-items: center; gap: 8px; }
+.midi-import-tracks small, .midi-import-tracks code { display: block; }
+.midi-import-options { display: grid; gap: 5px; margin: 14px 0; }
+.midi-import-options small + label { margin-top: 5px; }
+.midi-import-dialog footer { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
+.midi-import-dialog footer [role="status"] { margin-right: auto; }
 .settings-pane {padding:2px 20px 18px}
 .settings-sections {padding:10px 16px}
 .new-chat-action::before {content:"＋";margin-right:6px}
