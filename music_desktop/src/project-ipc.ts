@@ -1,6 +1,6 @@
 import { ListenRefineLease } from "./listen-lease";
 import { roundLimit, type Phase, type RefineOptions, type RefineState } from "./listen-contract";
-import { isReferenceMeter } from "./desktop-types.js";
+import { isReferenceMeter, type MixerEdit, type MixResult } from "./desktop-types.js";
 import { AUDIO_MAX_BYTES, AudioError, NativeAudio, audioFailure, nativeAudioFFmpeg, type AudioClipRange, type ListeningAudioSource, type ListeningRequest, type ListeningSource } from "./native-audio";
 import type { SkillStore } from "../../music_agent_core/types.js" with { "resolution-mode": "import" };
 import { checkedCreationMode, checkedSkills, type CreationMode, type ModelPick, type TurnPreferences } from "./composer-options";
@@ -52,6 +52,8 @@ const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const runtimeSession = () => import(pathToFileURL(path.join(resources(), "session.mjs")).href);
 
 type Task = {
+  optimizeMix(config: ChatConfig, note: string, revision: number, signal: AbortSignal): Promise<MixResult>;
+  mixerEdit(edit: MixerEdit, revision: number): Promise<void>;
   listenRefine(audio: NativeAudio, config: ChatConfig, options: RefineOptions, auto: boolean, run: string,
     signal: AbortSignal, report: (phase: Phase) => void, current: () => Promise<number>): Promise<Partial<RefineState>>;
   listeningAudioSource(source: ListeningSource, range: AudioClipRange, signal: AbortSignal): Promise<ListeningAudioSource | null>;
@@ -278,6 +280,7 @@ export function installProjects(
 ) {
   const folders = projectFolders(app.getPath("userData"));
   const media = new PreviewMedia();
+  const mixJobs = new Map<string, AbortController>();
   const leases = new Map<string, ListenRefineLease>();
   const results = new Map<string, RefineState>();
   const automatic = new Map<string, string>();
@@ -320,6 +323,7 @@ export function installProjects(
   const audio: NativeAudio = new NativeAudio(nativeAudioFFmpeg(resources()), () => models.currentGeneration());
   const models = modelConnection(app.getPath("home"), app.getPath("userData"), process.env, generation => {
     automatic.clear();
+    for (const job of mixJobs.values()) job.abort();
     for (const job of leases.values()) job.cancel();
     audio.invalidate();
     const w = window();
@@ -616,6 +620,20 @@ export function installProjects(
     }
     const entry = await acquire(id);
     const task = entry.task;
+    if (op === "optimizeMix") {
+      const [pick, note, revision] = args;
+      if (typeof note !== "string" || note.length > 500 || !Number.isSafeInteger(revision)) throw Error("无效的混音请求");
+      if (entry.busyChat || leases.has(id) || audioJobs.has(id)) throw Error("请等待当前任务结束");
+      const { config } = await models.current(pick as ModelPick | undefined);
+      if (closing || deleting.has(id)) throw Error("会话已关闭");
+      const job = new AbortController();
+      mixJobs.set(id, job);
+      try {
+        return await task.optimizeMix(config, note, Number(revision), job.signal);
+      } finally {
+        mixJobs.delete(id);
+      }
+    }
     if (op === "listenRefine") {
       const { config } = await models.current(args[0] as ModelPick | undefined);
       return startRefine(id, entry, config, args[1] as RefineOptions);
@@ -1057,6 +1075,15 @@ export function installProjects(
       return task.bind(args[0], String(args[1]), Number(args[2]));
     if (op === "clearSolo" && args.length === 1 && Number.isSafeInteger(args[0]))
       return task.clearSolo(Number(args[0]));
+    if (op === "mixerEdit" && args.length === 2 && Number.isSafeInteger(args[1])) {
+      const edit = args[0] as MixerEdit;
+      if (!edit || !["master", "track", "return"].includes(edit.target) || !isScopeIdentifier(edit.id, 128) ||
+          (edit.target === "master" && edit.id !== "master") ||
+          ("effect" in edit ? !isScopeIdentifier(edit.effect?.effect_id, 64) :
+            !Number.isFinite(edit.gain_db) || edit.gain_db < -120 || edit.gain_db > 6))
+        throw Error("无效的调音台参数");
+      return task.mixerEdit(edit, Number(args[1]));
+    }
     if (op === "sendLevel" && args.length === 4 && typeof args[0] === "string" &&
         typeof args[1] === "string" && args[1].length <= 128 && Number.isSafeInteger(args[3]) &&
         (args[2] === null || (typeof args[2] === "number" && args[2] >= -120 && args[2] <= 6)))
@@ -1344,6 +1371,7 @@ export function installProjects(
     if (op === "cancelReferencePreview" || op === "cancelAmtSetup") return;
     if (op === "deleteThread") {
       deleting.add(id);
+      mixJobs.get(id)?.abort();
       automatic.delete(id);
       leases.get(id)?.cancel();
       results.delete(id);
@@ -1418,6 +1446,8 @@ export function installProjects(
           "bindDefaults",
           "mix",
           "sendLevel",
+          "mixerEdit",
+          "optimizeMix",
           "clearSolo",
           "addAudio",
           "importAudio",
@@ -1455,6 +1485,7 @@ export function installProjects(
   });
   async function shutdown() {
     closing = true;
+    for (const job of mixJobs.values()) job.abort();
     for (const lease of leases.values()) lease.cancel();
     for (const job of audioJobs.values()) job.abort.abort();
     for (const job of referenceJobs.values()) job.abort();

@@ -828,6 +828,7 @@ export class MusicService {
     opts: {
       include_notes?: boolean;
       include_automation?: boolean;
+      include_effects?: boolean;
       track_id?: string;
       start_bar?: number;
       end_bar?: number;
@@ -838,8 +839,8 @@ export class MusicService {
     const include_notes = Boolean(opts.include_notes);
     const r = await this.adapter.call('session_summary', {
       include_notes,
-      ...(opts.include_automation && { include_automation: true,
-        ...(this.adapter.supportsDelay() && { include_effects: true }) }),
+      ...(opts.include_automation && { include_automation: true }),
+      ...((opts.include_automation || opts.include_effects) && this.adapter.supportsDelay() && { include_effects: true }),
     });
     assertProjectSchema(r.schema_version);
     let out: any = { ...r, revision: this.adapter.getRevision(), timeline: { ...(r.timeline ?? {}), sample_rate: r.sample_rate ?? r.timeline?.sample_rate ?? 48000 } };
@@ -4796,6 +4797,8 @@ export class MusicService {
         }
         if (input.track_ids !== undefined || input.include_clips) this.adapter.checkRevision(input.expected_revision);
         const state = await this.summary({
+          // The desktop mixer must preserve the entire insert chain when replacing one slot.
+          include_effects: view === 'summary' && !!binding?.task_id,
           include_notes: view === 'track_detail' || (view === 'summary' && Boolean(input.include_notes)),
           track_id: input.track_id,
           start_bar: input.start_bar,

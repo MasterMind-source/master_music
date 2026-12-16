@@ -7,7 +7,7 @@ import { bindOperation, desktopLedger, type AgentCall, type Binding } from "./de
 import { buildDiagnosticBundle } from "./diagnostics.ts";
 export { buildDiagnosticBundle } from "./diagnostics.ts";
 export { bindOperation } from "./desktop-ledger.ts";
-import { isReferenceMeter } from "./desktop-types.js";
+import { isReferenceMeter, mixerReturns, type MixerEdit, type InsertEffect, type MixResult } from "./desktop-types.js";
 import { execFile, spawn } from "node:child_process";
 import { classifyExportError, encodeExportMp3, ExportAudioError, nativeAudioFFmpeg, probeMp3Encoder, type AudioClipRange, type ListeningAudioSource, type ListeningSource } from "./native-audio.ts";
 export { copyProjectSkills, createSkillStore } from "../../music_agent_core/index.ts";
@@ -1582,6 +1582,87 @@ export async function openTask(
       throw error;
     }
   }
+  async function mixerEdit(edit: MixerEdit, revision: number) {
+    const state = await summary() as Summary;
+    if (state.revision !== revision) throw Error("stale_expected_revision");
+    const returns = mixerReturns(state);
+    const target = edit.target === "master" ? state.master : edit.target === "return"
+      ? returns.find(bus => bus.bus_id === edit.id) : state.tracks.find(t => t.track_id === edit.id);
+    if (!target) throw Error("混音通道不可用");
+    function patchEffects(chain: InsertEffect[] | undefined, effect: InsertEffect) {
+      if (!chain) throw Error("未读取到完整效果链，请刷新工程");
+      const found = chain.find(f => f.effect_id === effect.effect_id);
+      const next = { ...found, effect_id: effect.effect_id,
+        parameters: { ...found?.parameters, ...effect.parameters },
+        bypassed: effect.bypassed ?? found?.bypassed ?? false };
+      return found ? chain.map(f => f === found ? next : f) : [...chain, next];
+    }
+    const change = "effect" in edit ? { effects: patchEffects(target.effects, edit.effect) }
+      : { gain_db: edit.gain_db };
+    const patch = edit.target === "master" ? { master: change }
+      : edit.target === "return" ? { returns: returns.map(bus => bus === target ? { ...bus, ...change } : bus) }
+      : { tracks: [{ track_id: edit.id, ...("gain_db" in change ? { mix: change } : change) }] };
+    const result = await call("music_mix", { action: "mix_composite", ...patch }, revision);
+    await saveManualEdit(result, edit.id + " · " + ("effect" in edit ? edit.effect.effect_id : edit.gain_db + " dB"),
+      edit.target === "track" ? edit.id : undefined);
+  }
+
+  // Full master, never a playback selection or loudness-matched player output.
+  async function measureMix(revision: number): Promise<MasterReading> {
+    return runProject(async () => {
+      const fileName = "mix-meter-" + randomUUID() + ".wav";
+      const result = await unwrap(port.invoke({
+        operation: "audition_render", operation_id: randomUUID(), expected_revision: revision,
+        input: { action: "export_wav", artifact: "artifacts/" + fileName },
+        deadline: Date.now() + 130000,
+      }));
+      await rm(await artifactPath(result.workspace_artifact, fileName), { force: true });
+      if (result.revision !== revision) throw Error("stale_expected_revision");
+      const reading = result.engine?.ebu_r128;
+      if (!Number.isFinite(reading?.true_peak_dbtp)) throw Error("全曲真峰值计量不可用");
+      const { integrated_lufs, lra_lu, true_peak_dbtp } = reading;
+      return { integrated_lufs, lra_lu, true_peak_dbtp };
+    });
+  }
+
+  async function optimizeMix(config: ChatConfig, note: string, revision: number, signal: AbortSignal): Promise<MixResult> {
+    const start = generation;
+    const initial = await summary();
+    const block = refineBlock(initial as Summary);
+    if (block) throw Error(block);
+    function check() {
+      signal.throwIfAborted();
+      if (start !== generation || initial.revision !== revision || head.project_revision !== revision ||
+          head.engine_revision !== initial.engine_revision) throw Error("stale_expected_revision");
+    }
+    check();
+    const before = await measureMix(revision);
+    const state = await chatSnapshot();
+    const anchors = await contextAnchors();
+    check();
+    const { txn_id } = await transactions.api.beginCandidate();
+    try {
+      check();
+      const text = "让 AI 混音优化。方向：" + (note || "按当前编配平衡各轨") +
+        "\n工程版本 " + initial.schema_version + "。原版 EBU R128 " + JSON.stringify(before) +
+        (initial.schema_version === "1.0" ? "。旧版不支持发送、返回、M/S、饱和及扩展 EQ 参数。" : "");
+      await refineWithAgent(root, resources, runtime, config, state, anchors, text, signal, (name, args, sig) => {
+        check();
+        return transactions.api.candidateCall(txn_id, name, args, sig);
+      }, note, true);
+      check();
+      // Once publication starts, resolve its receipt even if the UI closes.
+      const saved = await transactions.api.commitCandidate(txn_id, undefined, { verify_true_peak_before_commit: true });
+      if (saved.no_op) return { revision: saved.revision, before, after: before };
+      // A readback failure cannot roll back or obscure a confirmed publication.
+      const after = await measureMix(saved.revision).catch(() => undefined);
+      return { revision: saved.revision, group_id: saved.group_id, before, after };
+    } catch (error) {
+      await transactions.api.abortCandidate(txn_id).catch(() => {});
+      if (memory.snapshot().recovery_required) throw Error("recovery_required");
+      throw error;
+    }
+  }
   async function listenRefine(
     audio: NativeAudio,
     config: AudioConnection,
@@ -1813,6 +1894,8 @@ export async function openTask(
   return {
     ...transactions.api,
     listenRefine,
+    optimizeMix,
+    mixerEdit,
     summary,
     getSyncState,
     timeline: ledger.timeline,
@@ -2012,7 +2095,7 @@ export async function openTask(
     ) {
       const result = await call(
         "music_mix",
-        { action: "update", track_id, [parameter]: value },
+        { action: "mix_composite", tracks: [{ track_id, mix: { [parameter]: value } }] },
         revision,
       );
       await recordEdit(result.revision, `mix: ${parameter}=${value}`, track_id);
@@ -2378,14 +2461,14 @@ export async function openTask(
       const pan = Math.max(-1, Math.min(1, value));
       const result = await call(
         "music_mix",
-        { action: "update", track_id, pan },
+        { action: "mix_composite", tracks: [{ track_id, mix: { pan } }] },
         revision,
       );
       await saveManualEdit(result, `pan: ${pan}`, track_id);
       return summary();
     },
     async gain(id: string, db: number, revision: number) {
-      const result = await call("music_mix", { action: "update", track_id: id, volume_db: db }, revision);
+      const result = await call("music_mix", { action: "mix_composite", tracks: [{ track_id: id, mix: { gain_db: db } }] }, revision);
       await saveManualEdit(result, `gain: ${db} dB`, id);
       return summary();
     },

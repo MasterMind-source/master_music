@@ -150,6 +150,33 @@ function startAgentWorker(resources: string, runtime: string, home: string) {
   });
 }
 
+const mixTools = new Set(["music_inspect", "music_mix", "music_batch"]);
+
+// Only dispatch the canonical steps we checked. Never forward unchecked aliases
+// or a second nested argument envelope to a different batch parser.
+function checkedMixCall(name: string, args: Record<string, unknown>, depth = 0): Record<string, unknown> {
+  const denied = Error("mix_tool_forbidden");
+  if (!mixTools.has(name) || depth > 32) throw denied;
+  if (name === "music_inspect" && !isReadOnlyMusicTool(name, args)) throw denied;
+  if (name === "music_mix" && args.automation !== undefined &&
+      (!Array.isArray(args.automation) || args.automation.some(lane => !["gain_db", "pan"].includes(lane?.parameter))))
+    throw denied;
+  if (name !== "music_batch") return args;
+  if (!Array.isArray(args.steps) || !args.steps.length) throw denied;
+  const steps = args.steps.map(raw => {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw denied;
+    const { op, tool, tool_name, name: label, arguments: input, args: alt, params, input: body, ...flat } = raw;
+    const selectors = [op, tool, tool_name, label].filter(x => x !== undefined);
+    const wrappers = [input, alt, params, body].filter(x => x !== undefined);
+    if (selectors.length !== 1 || wrappers.length > 1 ||
+        wrappers.some(x => !x || typeof x !== "object" || Array.isArray(x))) throw denied;
+    const fields = { ...wrappers[0], ...flat };
+    if (["op","tool","tool_name","name","arguments","args","params","input"].some(k => Object.hasOwn(fields, k))) throw denied;
+    return { op: selectors[0], ...checkedMixCall(selectors[0], fields, depth + 1) };
+  });
+  return { ...args, steps };
+}
+
 // A fresh, history-free Agent. Its only write route is the bound candidate executor.
 // A failed step ends the whole turn, so no model retry can publish partial work.
 export async function refineWithAgent(
@@ -163,6 +190,7 @@ export async function refineWithAgent(
   cancel: AbortSignal,
   invoke: (name: string, args: Record<string, unknown>, signal: AbortSignal) => Promise<unknown>,
   guidance = text,
+  mixOnly = false,
 ) {
   const skills = createTurnSkills(createSkillStore(path.join(resources, "skills"), root).details(), guidance, config.skills);
   const home = path.join(root, "pi-home");
@@ -198,13 +226,16 @@ export async function refineWithAgent(
             const localSkill = event.name === musicSkillTool.name;
             if (busy || !localSkill && !Object.hasOwn(v2ToolSchemas, event.name)) throw Error("invalid_candidate_tool");
             busy = true;
-            budget.reserve(event.name, event.params);
-            const result = localSkill ? skills.load(event.params, event.id) : await invoke(event.name, { ...event.params, operation_id: event.id }, signal);
+            const params = mixOnly && !localSkill ? checkedMixCall(event.name, event.params) : event.params;
+            budget.reserve(event.name, params);
+            const result = localSkill ? skills.load(params, event.id) : await invoke(event.name, { ...params, operation_id: event.id }, signal);
             signal.throwIfAborted();
             busy = false;
             child.send({ type: "tool-result", id: event.id, result, skillDigest: skills.loadDigests.get(event.id) }, (error) => {
               if (error) reject(error);
             });
+          } else if (mixOnly && event.type === "mix-denied") {
+            reject(Error("mix_tool_forbidden"));
           } else if (event.type === "done" && !busy) {
             budget.check();
             resolve();
@@ -221,7 +252,8 @@ export async function refineWithAgent(
           replyStyle: "concise",
           skillContext: skills.context, skillDigests: skills.digests,
           hasActiveSkills: skills.refs().length > 0 || !!config.skills?.length,
-          tools: [...tools, musicSkillTool],
+          mixOnly,
+          tools: [...(mixOnly ? tools.filter(t => mixTools.has(t.name)) : tools), musicSkillTool],
           state,
           anchors,
           text,

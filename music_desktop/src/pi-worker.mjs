@@ -430,7 +430,7 @@ export function createRequestStream(
     JSON.stringify(history[lastUser]?.selection) === JSON.stringify(message.state.selection) &&
     (typeof lastPrompt === "string" ? lastPrompt : lastPrompt?.map(part => part.text ?? "").join("")) === message.text &&
     lastUser >= 0 && history.slice(lastUser + 1).some(entry => entry.role === "toolResult" && !entry.isError);
-  let focused = isProjectQuery(message.text) && !interruptedWrite && !message.history.lastTurnOutcome?.failure?.resume;
+  let focused = !message.mixOnly && isProjectQuery(message.text) && !interruptedWrite && !message.history.lastTurnOutcome?.failure?.resume;
   // A previous slow request has already paid for these old tool payloads. Fold only
   // the request copy, preserving recent evidence and the durable transcript.
   const retryHistory = retryWithResults && message.history.lastTurnOutcome?.failure?.code === "model_ttfb_timeout"
@@ -943,7 +943,9 @@ process.on("message", async (m) => {
       },
       initialState: {
         model,
-        systemPrompt: m.refining
+        systemPrompt: m.mixOnly
+          ? "你是混音师。仅按用户方向优化当前候选混音，尊重锁定和现有处理。允许 music_inspect 检查、music_skill 加载技能、music_mix 调整，music_batch 内也只允许检查和混音。禁止修改音符、CC、音源、时间线和保存。混音保留真峰余量，须低于 -0.3 dBTP。没有收到音频，不要声称听过。"
+          : m.refining
           ? "你是候选工程的音乐编辑。仅针对已验证的听审问题使用工具做最小修改，遵守锁和用户指引。未听区间不得推断听感。只能检查和暂存编辑，禁止存盘、导出、撤销、生命周期操作或自行提交。完成后简短说明。"
           : systemPrompt(m.replyStyle, false, m.readOnly, m.config.ptc !== false,
           !m.readOnly && m.state.track_count === 0 && !m.state.sections?.length &&
@@ -953,6 +955,13 @@ process.on("message", async (m) => {
       },
     });
     agent.subscribe(event => {
+      // The SDK normally turns unknown tool calls into recoverable model errors.
+      // A denied mix turn must discard even previously staged legal changes.
+      if (m.mixOnly && event.type === "message_end" && event.message.role === "assistant" &&
+          event.message.content.some(c => c.type === "toolCall" && !tools.some(t => t.name === c.name))) {
+        send({ type: "mix-denied" });
+        agent.abort();
+      }
       if (event.type === "message_start" && event.message.role === "user" && event.message.correction) {
         plannedCorrection = event.message.correction;
         request.expandTools();

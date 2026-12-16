@@ -19,7 +19,7 @@ async function checkNativeAudioIPC(js, task, { wait, click, closeReference, open
   const profile = app.getPath("userData");
   const pick = { modelId: "gpt-6.3-astra", effort: "auto" };
   const captured = [];
-  let refineTrack;
+  let refineTrack, mixMode;
   const expectedNote = "音色与乐器：柔和。\n空间与混响：偏干。\n乐句与情绪：平稳。\n编曲对比与听审：无明显爆音。";
   const { encodeNativeAudio, nativeAudioFFmpeg } = require("../../dist/native-audio");
   const ffmpeg = nativeAudioFFmpeg(path.resolve(__dirname, "../../build/runtime"));
@@ -32,6 +32,21 @@ async function checkNativeAudioIPC(js, task, { wait, click, closeReference, open
       if (body.messages) {
         if (body.stream) {
           const {invokeTool,answer}=require("./model-response.cjs");
+          if (mixMode) {
+            assert.deepEqual(body.tools.map(t => t.function.name).sort(), ["music_batch", "music_inspect", "music_mix", "music_skill"]);
+            if (mixMode === "noop" || body.messages.at(-1).role === "tool") return answer(res, "完成");
+            assert.ok(JSON.stringify(body.messages).includes("空间自然"));
+            if (mixMode === "peak") return invokeTool(res, "over", "music_mix", {
+              action: "mix_composite",
+              master: { gain_db: 6, effects: [{ effect_id: "eq", parameters: { master_gain: 20 } }] },
+              tracks: [{ track_id: refineTrack, mix: { gain_db: 6 },
+                effects: [{ effect_id: "compressor", parameters: { makeup: 30 } }] }],
+            });
+            return invokeTool(res, "mix-fixture", "music_mix", {
+              action: "mix_composite", master: { gain_db: -15 },
+              tracks: [{ track_id: refineTrack, mix: { pan: 0.23 } }],
+            });
+          }
           assertRefineTools(body.tools);
           if(body.messages.at(-1).role==="tool") return answer(res,"完成");
           return invokeTool(res,"call-pan","music_mix",{action:"update",track_id:refineTrack,pan:0.31});
@@ -179,7 +194,55 @@ async function checkNativeAudioIPC(js, task, { wait, click, closeReference, open
     assert.deepEqual(restored.tracks,before.tracks);
     assert.equal(restored.revision,before.revision+2);
     assert.ok(await js("[...document.querySelectorAll('.bar .listen-controls button')].some(b=>b.disabled && b.textContent.includes('无法撤销'))"));
-    return restored.revision;
+    const ab = "document.querySelector('.mixer-panel .mix-result button')";
+    const launch = async (mode, source) => {
+      mixMode = mode;
+      await wait(`document.querySelector('${source} .mix-optimize')?.disabled === false`);
+      await js(`document.querySelector('${source} .mix-optimize').click()`);
+      await wait("document.querySelector('.mix-dialog[open] textarea')");
+      await js("document.querySelector('.mix-dialog textarea').value = '空间自然'");
+      await click("开始混音");
+      await wait("!document.querySelector('.mix-dialog[open]')");
+    };
+    await launch("peak", ".bar");
+    await wait("document.querySelector('.mixer-panel [role=alert]')?.textContent.includes('−0.3 dBTP')");
+    assert.equal(await call("return (await d.syncState(id)).diskReopenRequired"), false);
+    assert.deepEqual(await call("return d.summary(id)"), restored);
+    await launch("success", ".mixer-panel");
+    await wait(ab + "?.textContent.includes('切换原版')", 600);
+    const mixed = await call("return d.summary(id)");
+    const group = mixed.edit_history.undo_group_id;
+    assert.ok(group);
+    assert.equal(mixed.tracks[0].mix.pan, 0.23);
+    assert.equal(await js("document.querySelectorAll('.mix-result .mix-readings').length"), 2);
+    for (const label of ["LUFS", "LRA", "dBTP"]) {
+      assert.ok(await js(`[...document.querySelectorAll('.mix-readings > div')].every(r => r.textContent.includes('${label}'))`));
+    }
+    await js(ab + ".click()");
+    await wait(ab + "?.textContent.includes('切回混音版')");
+    const back = await call("return d.summary(id)");
+    assert.equal(back.edit_history.redo_group_id, group);
+    assert.deepEqual(back.tracks, before.tracks);
+    await js("document.querySelector('.transcript-content .mix-result button').click()");
+    await wait(ab + "?.textContent.includes('切换原版')");
+    const again = await call("return d.summary(id)");
+    assert.equal(again.edit_history.undo_group_id, group);
+    assert.equal(again.revision, mixed.revision + 2);
+    // A different edit invalidates the card, even after ordinary undo exposes the same group.
+    await call(`return d.gain(id, ${JSON.stringify(refineTrack)}, -8, ${again.revision})`);
+    await wait("!document.querySelector('.mix-result button') && document.querySelector('.mixer-channel output')?.textContent === '-8.0 dB'");
+    await click("撤销");
+    await wait(`(async()=> (await window.desktop.summary('${task}')).edit_history.undo_group_id === '${group}')()`);
+    assert.equal(await js("document.querySelectorAll('.mix-result button').length"), 0);
+    await launch("noop", ".mixer-panel");
+    await wait("document.querySelector('.mixer-panel .mix-result')?.textContent.includes('未发生混音修改')");
+    assert.equal(await js("document.querySelectorAll('.mix-result button').length"), 0);
+    await click("撤销");
+    await wait(`(async()=> (await window.desktop.summary('${task}')).edit_history.redo_group_id === '${group}')()`);
+    await openReference();
+    const final = await call("return d.summary(id)");
+    assert.deepEqual(final.tracks, before.tracks);
+    return final.revision;
   } finally {
     server.closeAllConnections();
     server.close();
@@ -1922,7 +1985,7 @@ app.once("browser-window-created", (_event, win) => {
       await js(`${expandDock}.click()`);
       await wait(`${collapseDock} && document.querySelectorAll('.preset-list>div').length > 1`);
       const wideSize = win.getSize();
-      win.setSize(820, 590);
+      win.setContentSize(820, 600);
       await wait("innerWidth < 900 && document.querySelector('.desktop-shell').dataset.workspaceView === 'studio'");
       await openReference();
       await wait("!document.querySelector('.sound-browser')");
@@ -1935,6 +1998,23 @@ app.once("browser-window-created", (_event, win) => {
       await click("＋ 音轨");
       await wait("document.querySelector('.sound-browser')");
       await checkDockLayout();
+      assert.deepEqual(await js("[innerWidth,innerHeight]"), [820,600]);
+      const mixerTrigger = "document.querySelector('.arranger [data-mixer-trigger]')";
+      for (const [label, selector] of [
+        ["调音台",".mixer-panel"], ["参考曲",".reference-setup"], ["调音台",".mixer-panel"],
+        ["＋ 音轨",".sound-browser"], ["参考曲",".reference-setup"], ["＋ 音轨",".sound-browser"],
+        ["调音台",".mixer-panel"],
+      ]) {
+        await click(label);
+        await wait(`document.activeElement.closest('${selector}')`);
+        assert.equal(await js("document.querySelectorAll('.sound-browser,.reference-setup,.mixer-panel').length"), 1);
+        await checkDockLayout(selector);
+        assert.equal(await js("document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'z',ctrlKey:true,bubbles:true,cancelable:true}))"), true);
+      }
+      assert.equal(await js("document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}))"), false);
+      await wait(`!document.querySelector('.mixer-panel') && document.activeElement === ${mixerTrigger}`);
+      await click("＋ 音轨");
+      await wait("document.querySelector('.sound-browser')");
       win.setSize(...wideSize);
       await wait("innerWidth >= 900 && document.querySelector('.desktop-shell').dataset.workspaceView === 'split'");
       await js("document.querySelector('.sound-browser').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}))");
@@ -1952,6 +2032,17 @@ app.once("browser-window-created", (_event, win) => {
       await wait(
         "document.querySelector('.sync-badge')?.textContent.includes('项手动修改')",
       );
+      win.setContentSize(820, 600);
+      await wait("innerWidth === 820 && innerHeight === 600 && document.querySelector('.desktop-shell').dataset.workspaceView === 'studio'");
+      await click("调音台");
+      await wait("!!document.querySelector('.mixer-channel[data-channel=track]')");
+      await checkDockLayout(".mixer-panel");
+      await js("document.querySelector('.mixer-channel[data-channel=track] button').click()");
+      await wait("!!document.querySelector('.mix-fx-editor')");
+      await checkDockLayout(".mixer-panel");
+      await js("document.querySelector('[aria-label=关闭调音台]').click()");
+      win.setSize(...wideSize);
+      await wait("innerWidth >= 900 && document.querySelector('.desktop-shell').dataset.workspaceView === 'split'");
       const task = await js(
         "JSON.parse(localStorage.getItem('music-workspace')).tasks[0].id",
       );
@@ -2226,7 +2317,39 @@ app.once("browser-window-created", (_event, win) => {
         preAudition,
       );
       await click("调音台");
-      await wait("document.querySelectorAll('.mixer-channel').length===1");
+      await wait("document.querySelectorAll('.mixer-channel').length===4");
+      const idleMixer = "document.querySelector('.arranger').getAttribute('aria-busy')==='false'";
+      const lock = "document.querySelector('.track-header .mix-lock')";
+      await js(lock + ".click()");
+      await wait(lock + ".ariaPressed === 'true' && " + idleMixer);
+      assert.equal(await desktop("return (await d.syncState(id)).invariants.lockedScopes[0].target === t"), true);
+      await js(lock + ".click()");
+      await wait(lock + ".ariaPressed === 'false' && " + idleMixer);
+      assert.equal(await desktop("return (await d.syncState(id)).invariants.lockedScopes.length"), 0);
+      const fullState = `(await window.desktop.summary('${task}'))`;
+      const updated = async condition => wait(`(async()=> ${idleMixer} && ${condition})()`);
+      const reverb = ".mixer-channel[data-channel=return]";
+      await inputValue(reverb + " input", "-6");
+      await js(`document.querySelector('${reverb} input').dispatchEvent(new KeyboardEvent('keyup',{key:'ArrowRight',bubbles:true}))`);
+      await updated(fullState + ".mix_buses?.returns?.[0]?.gain_db === -6");
+      await js(`document.querySelector('${reverb} button').click()`);
+      await inputValue(".mix-fx-editor [aria-label=阻尼]", "0.65");
+      await click("应用调整");
+      await updated(fullState + ".mix_buses?.returns?.[0]?.effects[0].parameters.damping === 0.65");
+      await click("撤销");
+      await updated(fullState + ".mix_buses?.returns?.[0]?.effects[0].parameters.damping === undefined");
+      await click("撤销");
+      await updated("!" + fullState + ".mix_buses?.returns");
+      await click("返回通道");
+      await js("document.querySelector('.mixer-channel[data-channel=track] button').click()");
+      assert.equal(await js("document.querySelectorAll('.eq-band select').length"), 6);
+      await click("软饱和");
+      await inputValue(".mix-fx-editor [aria-label='驱动 dB']", "8");
+      await click("插入效果");
+      await updated(fullState + ".tracks[0].effects.some(e => e.effect_id==='saturation' && e.parameters.drive_db===8)");
+      await click("撤销");
+      await updated("!" + fullState + ".tracks[0].effects.some(e => e.effect_id==='saturation')");
+      await click("返回通道");
       for (const [name, value] of [
         ["声像", 25],
         ["增益", -6],

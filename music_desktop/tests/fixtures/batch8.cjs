@@ -157,7 +157,9 @@ module.exports = async function batch8({ win, js, wait, click, inputValue, resiz
     assert.doesNotMatch(await js("document.querySelector('.master-meter').textContent"), /NaN|Infinity/);
     await press(".transport-play[aria-pressed=true]");
     await call(`const s=await d.summary(id);await d.note(id,'${track}',60,0,1,98,s.revision);return d.add(id,'钢琴','gm.piano')`);
-    await wait("document.querySelectorAll('.mixer-channel').length===2");
+    await wait("document.querySelectorAll('.mixer-channel[data-channel=track]').length===2");
+    assert.equal(await js("document.querySelectorAll('.mixer-channel[data-channel=return]').length"), 2);
+    assert.equal(await js("document.querySelectorAll('.mixer-channel[data-channel=master]').length"), 1);
     for (const [send, db] of [["混响发送",-12],["延迟发送",-16]]) {
       const selector = '.mixer-fader input[aria-label$="'+send+'"]';
       await inputValue(selector,db);

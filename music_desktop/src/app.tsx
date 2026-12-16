@@ -1,3 +1,4 @@
+import { useMixOptimization } from "./mix-optimization";
 import { RunPanel } from "./run-panel";
 import { useListen } from "./listen-controls";
 import { ReferenceSetup } from "./reference-setup";
@@ -320,7 +321,7 @@ function App() {
     document.addEventListener("pointerdown", dismissMenus);
     return () => document.removeEventListener("pointerdown", dismissMenus);
   }, []);
-  const [dock, setDock] = useState<{ kind: "sounds"; track?: Track } | { kind: "reference" }>();
+  const [dock, setDock] = useState<{ kind: "sounds"; track?: Track } | { kind: "reference" | "mixer" }>();
   const tracks = dock?.kind === "sounds";
   const referenceTrigger = useRef<HTMLElement | null>(null);
   const [arranging, setArranging] = useState(() => localStorage.getItem("music-arranger-open")==="true" && innerWidth>=950);
@@ -362,6 +363,10 @@ function App() {
     setStudioFocused(false);
     focusComposer();
   }
+  function toggleMixer(open: boolean) {
+    setDock(open ? { kind: "mixer" } : undefined);
+    if (!open) requestAnimationFrame(() => document.querySelector<HTMLButtonElement>("[data-mixer-trigger]")?.focus());
+  }
   function closeReference() {
     setDock(undefined);
     requestAnimationFrame(() => {
@@ -378,13 +383,14 @@ function App() {
     openStudio();
   }
   useEffect(() => {
-    if (dock?.kind !== "reference" || workspaceView === "chat") return;
+    if (!dock || dock.kind === "sounds" || workspaceView === "chat") return;
     const escape = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented || event.isComposing ||
           event.keyCode === 229 || document.querySelector("dialog[open]")) return;
       event.preventDefault();
       event.stopPropagation();
-      closeReference();
+      if (dock.kind === "mixer") toggleMixer(false);
+      else closeReference();
     };
     window.addEventListener("keydown", escape, true);
     return () => window.removeEventListener("keydown", escape, true);
@@ -1472,8 +1478,12 @@ function App() {
       </div>
     );
   }
-  const listen=useListen(task.id,task.modelPick,summaryOwner.current===task.id?summary:undefined,
-    !!(task.archived || pending || detachedTurn || sync?.diskReopenRequired));
+  const activeSummary = summaryOwner.current === task.id ? summary : undefined;
+  const blocked = !!(task.archived || pending || detachedTurn || sync?.diskReopenRequired);
+  const listen = useListen(task.id, task.modelPick, activeSummary, blocked);
+  // Sync events precede the debounced summary refresh after manual edits.
+  const mixHead = activeSummary && (sync?.revision ?? 0) <= activeSummary.revision ? activeSummary : undefined;
+  const optimization = useMixOptimization(task.id, task.modelPick, mixHead, blocked);
   const modelControls = <ModelSettings key={task.id} settingsRef={modelSettings} id={task.id} archived={!!task.archived}
     pick={task.modelPick} choose={modelPick=>patch({modelPick})} effective={p=>{effectiveModel.current=p}}
     onChanged={(ready, verified)=>{setModel(ready);setVerifiedModel(verified);if(ready)guide("")}}
@@ -1483,6 +1493,7 @@ function App() {
   return (
     <main className="desktop-shell" data-workspace-view={workspaceView}>
       {listen.dialog}
+      {optimization.dialog}
       {searchOpen && <ConversationSearch tasks={tasks} projects={projects} select={setActive} close={()=>setSearchOpen(false)}/>}
       <header className="window-bar"><button aria-label="后退" title="后退" disabled={destination(-1)<0} onClick={()=>navigate(-1)}><Icon name="back"/></button>
         <button aria-label="前进" title="前进" disabled={destination(1)<0} onClick={()=>navigate(1)}><Icon name="forward"/></button>
@@ -2025,6 +2036,7 @@ function App() {
               </div>;
             })
           )}
+          {optimization.card}
           {task.resets?.includes(task.messages.length) && (
             <div className="context-divider" role="separator">
               新开上下文
@@ -2584,6 +2596,9 @@ function App() {
               onAdd={add}
               onRebind={track => setDock({ kind: "sounds", track })}
               onUseAuditionNote={bringAuditionNoteToChat}
+              mixer={dock?.kind === "mixer" && workspaceView !== "chat"}
+              onMixer={toggleMixer}
+              optimization={optimization}
               referenceOpen={dock?.kind === "reference"}
               onReference={trigger => dock?.kind === "reference" ? closeReference() : openReference(trigger)}
               renderReferenceDock={dock?.kind === "reference" && workspaceView !== "chat" ? props => (

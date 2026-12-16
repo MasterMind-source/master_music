@@ -2078,7 +2078,7 @@ header span,
   box-shadow: var(--shadow-lg);
 }
 
-.studio:has(> :is(.sound-browser, .reference-setup)) .arranger-empty {
+.studio:has(> :is(.sound-browser, .reference-setup, .mixer-panel)) .arranger-empty {
   display: none;
 }
 
@@ -2846,28 +2846,127 @@ header span,
 }
 
 .mixer-panel {
-  display: flex;
-  gap: 8px;
-  padding: 8px 10px;
-  overflow-x: auto;
+  flex: 0 0 min(40%, 300px);
+  min-width: 0;
+  min-height: 0;
+  overflow: auto;
+  border-top: 1px solid var(--line-strong);
   background: #fafafa;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  flex-shrink: 0;
+  font-size: 12px;
+}
+
+.mixer-panel > header, .channel-title, .mix-result, .mix-fx nav, .fx-apply {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mixer-panel > header {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 5px 10px;
+  background: white;
+  border-bottom: 1px solid var(--line);
+}
+
+.mixer-panel > header strong, .channel-title strong {
+  flex: 1;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.mixer-panel button, .mix-result button {
+  flex: none;
+  padding: 4px 7px;
+  font-size: 12px;
+  background: #ededed;
+  border-radius: 6px;
+}
+
+.mixer-panel button:hover:not(:disabled) { background: #dedede; }
+.mixer-panel button[aria-pressed="true"], .mix-result button, .mix-dialog button.primary {
+  color: white;
+  background: #244d40;
+}
+.mix-result button:hover:not(:disabled) { background: #15392d; }
+.mix-result {
+  flex-wrap: wrap;
+  justify-content: space-between;
+  padding: 7px 10px;
+  font-size: 12px;
+  background: #edf3ef;
+  color: #22473a;
+  border-radius: 8px;
+}
+.transcript-content > .mix-result { margin: 14px 0; }
+.mix-readings { display: grid; gap: 3px; font-variant-numeric: tabular-nums; }
+.mix-readings > div { display: flex; flex-wrap: wrap; gap: 4px 10px; }
+.peak-warning, .mix-result [role="alert"] { color: #973813; font-weight: 600; }
+
+.mixer-strips {
+  display: flex;
+  padding: 6px 8px;
+  gap: 6px;
+  overflow-x: auto;
 }
 
 .mixer-channel {
   display: grid;
-  gap: 6px;
-  flex: 0 0 166px;
+  align-content: start;
+  gap: 3px;
+  flex: 0 0 190px;
   min-width: 0;
-  padding: 8px;
-  background: #ffffff;
+  padding: 5px 8px;
+  background: white;
   border: 1px solid var(--line);
-  border-top: 3px solid;
-  border-radius: 8px;
-  font-size: 11.5px;
-  box-shadow: var(--shadow-sm);
+  border-top: 3px solid #9da7af;
+  border-radius: 7px;
+}
+.mixer-channel[data-channel="return"] { border-top-color: #c59767; flex-basis: 175px; }
+.mixer-channel[data-channel="master"] { border-top-color: #548677; }
+.mixer-channel .master-meter { display: grid; gap: 2px; font-variant-numeric: tabular-nums; }
+.mixer-channel .mixer-buttons { gap: 4px; flex-wrap: nowrap; }
+.mixer-buttons button.preset-pill { flex: 1; min-width: 0; }
+.mixer-channel .mixer-fader { grid-template-columns: 4em minmax(0, 1fr) 5em; gap: 5px; min-height: 19px; }
+.mixer-channel .mixer-fader input[type="range"], .mixer-channel .mixer-fader output {
+  grid-column: auto;
+  grid-row: auto;
+  text-align: right;
+}
+.mix-fx { padding: 6px 10px; }
+.mix-fx nav { overflow-x: auto; padding-bottom: 6px; }
+.mix-fx-editor fieldset {
+  margin: 0;
+  padding: 0;
+  border: none;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr));
+  gap: 6px;
+}
+.mix-fx-editor fieldset label {
+  display: grid;
+  align-items: center;
+  grid-template-columns: 6em minmax(0, 1fr) 3.4em;
+  font-variant-numeric: tabular-nums;
+  gap: 6px;
+}
+.mix-fx-editor input[type="range"] { width: 100%; min-width: 0; padding: 0; accent-color: #346351; }
+.mix-fx-editor output { text-align: right; }
+.eq-band { padding: 5px 8px; background: white; border: 1px solid var(--line); border-radius: 6px; }
+.eq-band select { padding: 1px 5px; font-size: 12px; }
+.fx-apply { position: sticky; bottom: 0; justify-content: flex-end; padding: 4px; background: #fafafa; }
+.track-header .track-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-height: 700px) {
+  .studio:has(> :is(.sound-browser, .reference-setup, .mixer-panel)) .arranger {
+    padding: 5px 8px;
+    gap: 5px;
+  }
+  .studio:has(> :is(.sound-browser, .reference-setup, .mixer-panel)) .bar:not(:has(.transport-popover)) {
+    max-height: 94px;
+    overflow: auto;
+  }
 }
 
 .mixer-channel strong,

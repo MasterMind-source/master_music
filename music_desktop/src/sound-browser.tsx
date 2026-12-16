@@ -170,7 +170,7 @@ export function SoundBrowser({
           >
             {collapsed ? "展开" : "收起"}
           </button>
-          <button type="button" onClick={dismiss} aria-label="关闭声音浏览器">
+          <button autoFocus type="button" onClick={dismiss} aria-label="关闭声音浏览器">
             ×
           </button>
         </div>

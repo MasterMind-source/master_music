@@ -9,7 +9,28 @@ import type { CreationMode, TurnPreferences } from "./composer-options";
 import type { ReplyStyleId } from "./reply-styles";
 export type { ChatToolEvent, SyncState } from "./sync-types";
 
+export type InsertEffect = { effect_id: string; parameters?: Record<string, number>; bypassed?: boolean };
+export type MixReturn = { bus_id: string; gain_db?: number; mute?: boolean; pan?: number; effects: InsertEffect[] };
+// An absent Return list means the engine's two implicit, fully wet buses.
+// An explicit list (including []) is authoritative.
+export function mixerReturns(state: Summary): MixReturn[] {
+  if (state.schema_version !== "2.0") return [];
+  return state.mix_buses?.returns ?? ["reverb", "delay"]
+    .filter(id => !state.tracks.some(t => t.track_id === id))
+    .map(bus_id => ({ bus_id, effects: [{ effect_id: bus_id, parameters: { blend: 1 } }] }));
+}
+export type MixerEdit = {
+  target: "track" | "return" | "master";
+  id: string;
+} & ({ gain_db: number } | { effect: InsertEffect });
+export type MixResult = {
+  before: MasterReading;
+  after?: MasterReading;
+  revision: number;
+  group_id?: string;
+};
 export type Track = {
+  effects?: InsertEffect[];
   kind: string;
   track_id: string;
   name: string;
@@ -22,9 +43,10 @@ export type MasterReading = {
   integrated_lufs: number | null; lra_lu: number | null; true_peak_dbtp: number | null;
 };
 export type Summary = {
+  master?: { mix: { gain_db: number }; effects: InsertEffect[] };
   mix_buses?: {
     sends?: { track_id: string; bus_id: string; gain_db: number }[];
-    returns?: { bus_id: string; mute?: boolean }[];
+    returns?: MixReturn[];
   } | null;
   schema_version?: "1.0" | "2.0";
   catalog_revision?: number;
@@ -448,6 +470,8 @@ export interface Desktop extends ListenDesktop {
   }>;
   summary: (id: string) => Promise<Summary>;
   add: (id: string, name: string, preset: string) => Promise<Summary>;
+  optimizeMix(id: string, pick: ModelPick | undefined, note: string, revision: number): Promise<MixResult>;
+  mixerEdit(id: string, edit: MixerEdit, revision: number): Promise<void>;
   sendLevel(id: string, track: string, bus: string, db: number | null, revision: number): Promise<void>;
   clearSolo(id: string, revision: number): Promise<void>;
   pan(

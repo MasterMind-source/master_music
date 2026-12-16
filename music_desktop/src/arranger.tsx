@@ -1,3 +1,5 @@
+import { Mixer } from "./mixer";
+import type { useMixOptimization } from "./mix-optimization";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { barAt, barBeat, beatSeconds, secondsBeat, visibleBarlines } from "./transport";
 import type {
@@ -76,63 +78,6 @@ function barLabelStride(barPixels: number): number {
   return Math.ceil(raw / 64) * 64;
 }
 
-function MixerFader({
-  label,
-  reset = 0,
-  trackName,
-  min,
-  max,
-  value,
-  display,
-  disabled,
-  commit,
-}: {
-  label: string;
-  reset?: number;
-  trackName: string;
-  min: number;
-  max: number;
-  value: number;
-  display: (value: number) => string;
-  disabled: boolean;
-  commit: (value: number) => void;
-}) {
-  const [draft, setDraft] = useState(value);
-  useEffect(() => setDraft(value), [value, disabled]);
-  const finish = (input: HTMLInputElement) => {
-    if (!disabled && Number(input.value) !== value) commit(Number(input.value));
-  };
-  return (
-    <label
-      className="mixer-fader"
-      title={`双击重置${label}`}
-      onDoubleClick={() => {
-        if (!disabled) {
-          setDraft(reset);
-          if (value !== reset) commit(reset);
-        }
-      }}
-    >
-      <span>{label}</span>
-      <input
-        type="range"
-        aria-label={trackName + " " + label}
-        min={min}
-        max={max}
-        step={0.1}
-        value={draft}
-        disabled={disabled}
-        onChange={(event) => setDraft(Number(event.currentTarget.value))}
-        onPointerUp={(event) => finish(event.currentTarget)}
-        onPointerCancel={() => setDraft(value)}
-        onKeyUp={(event) => finish(event.currentTarget)}
-        onBlur={(event) => finish(event.currentTarget)}
-      />
-      <output>{display(draft)}</output>
-    </label>
-  );
-}
-
 function barSpan(start: number, end: number) {
   return `${Number((start + 1).toFixed(2))}–${Number(end.toFixed(2))} 小节`;
 }
@@ -152,18 +97,6 @@ function auditionLevel(reading: AuditionLoudnessReading) {
   }
 }
 
-function MasterMeter({ reading }: { reading?: MasterReading }) {
-  const format = (value?: number | null) => value != null && Number.isFinite(value) ? value.toFixed(1) : "—";
-  const gated = reading?.integrated_lufs == null;
-  return <div className="master-meter" aria-label="母带计量" role="status">
-    <strong>母带</strong>
-    <span>综合 {format(reading?.integrated_lufs)} LUFS</span>
-    <span>LRA {format(gated ? null : reading.lra_lu)} LU</span>
-    <span>真峰值 {format(gated && reading?.true_peak_dbtp === -120 ? null : reading?.true_peak_dbtp)} dBTP</span>
-    {gated && <small>{reading ? "静音、过短或低于门限" : "播放主混音后测量当前范围"}</small>}
-  </div>;
-}
-
 export function Arranger({
   playRequest,
   onPlayRequestHandled,
@@ -176,6 +109,9 @@ export function Arranger({
   onAdd,
   onRebind,
   onUseAuditionNote,
+  mixer,
+  onMixer,
+  optimization,
   referenceOpen,
   onReference,
   renderReferenceDock,
@@ -191,6 +127,9 @@ export function Arranger({
   onAdd: () => void;
   onRebind: (t: Track) => void;
   onUseAuditionNote: (text: string) => void;
+  mixer: boolean;
+  onMixer: (open: boolean) => void;
+  optimization: ReturnType<typeof useMixOptimization>;
   referenceOpen: boolean;
   onReference: (trigger: HTMLButtonElement) => void;
   renderReferenceDock?: (props: Pick<ComponentProps<typeof ReferenceSetup>,
@@ -199,7 +138,7 @@ export function Arranger({
   const [lanes, setLanes] = useState<Lane[]>([]),
     [rev, setRev] = useState(0),
     [timeline, setTimeline] = useState<Summary["timeline"]>();
-  const [routing, setRouting] = useState<Summary["mix_buses"]>();
+  const [mixState, setMixState] = useState<Summary>();
   const [soundNames, setSoundNames] = useState(new Map<string, string>());
   const [saved] = useState(() => {
     try {
@@ -260,7 +199,6 @@ export function Arranger({
     return `第 ${bar + 1}.${whole} 拍` + (fraction ? ` + ${fraction}` : "");
   }
   const [selectedOnly, setSelectedOnly] = useState(false);
-  const [mixer, setMixer] = useState(false);
   const [clipMenu, setClipMenu] = useState<{ x: number; y: number }>();
   const minimap = useRef<HTMLCanvasElement>(null);
   const overviewDrag = useRef<{
@@ -301,6 +239,17 @@ export function Arranger({
     ];
   }
   const lockedScopes = invariants?.lockedScopes;
+  function trackMixLock(track: Track) {
+    const lock = lockedScopes?.find(s => s.target === track.track_id && s.start_bar === 0 && s.end_bar === 512);
+    return <button className="mix-lock" aria-pressed={!!lock} aria-label={track.name + " 混音锁"}
+      disabled={busy || !!lock && lock.reason !== "混音锁"}
+      title={lock ? "已锁定整轨 · " + lock.reason : "锁定整轨，保护混音、音符和关联路由"}
+      onClick={event => {
+        event.stopPropagation();
+        void act(() => lock ? window.desktop.unlockScope(id, lock.scope_id) :
+          window.desktop.lockScope(id, { target: track.track_id, start_bar: 0, end_bar: 512, reason: "混音锁" }));
+      }}>锁</button>;
+  }
   const [playback, setPlayback] = useState<{
     url: string;
     meter?: MasterReading;
@@ -626,7 +575,7 @@ export function Arranger({
       if (!alive.current || token !== requests.current) return;
       setSoundNames(new Map(sounds.map(s => [s.id, s.name])));
     }
-    setRouting(s.schema_version === "2.0" ? s.mix_buses ?? {} : undefined);
+    setMixState(s);
     setHistory(s.edit_history);
     setRev(s.revision);
     setLanes(rows);
@@ -1553,7 +1502,7 @@ export function Arranger({
         e.defaultPrevented ||
         e.keyCode === 229 ||
         document.querySelector("dialog[open]") ||
-        target?.closest(".sound-browser,.reference-setup") ||
+        target?.closest(".sound-browser,.reference-setup,.mixer-panel") ||
         target?.closest("input,textarea,select") ||
         target?.closest<HTMLElement>("[contenteditable]")?.isContentEditable
       )
@@ -1642,8 +1591,6 @@ export function Arranger({
     const name = b.sound_id && b.sound_id !== "sf2.fluidr3_gm" && (soundNames.get(b.sound_id) ?? b.display_name);
     return name ? name + " · " + b.preset_id : b.preset_id;
   }
-  const returns = routing?.returns ?? ["reverb", "delay"]
-    .filter(id => !lanes.some(l => l.track.track_id === id)).map(bus_id => ({ bus_id, mute: false }));
   const solos = lanes.filter(l => l.track.mix.solo);
   const muted = lanes.filter(l => l.track.mix.mute);
   const headBar = timeline ? barAt(timeline, head) : 0;
@@ -1767,7 +1714,8 @@ export function Arranger({
             </button>
           ))}
         </div>
-        <button aria-expanded={mixer} onClick={() => setMixer(!mixer)}>
+        <button data-mixer-trigger aria-expanded={mixer} aria-controls={mixer ? "mixer-dock" : undefined}
+          onClick={() => { setPopover(undefined); onMixer(!mixer); }}>
           调音台
         </button>
         <small>
@@ -1877,6 +1825,7 @@ export function Arranger({
             </form>
           )}
         </div>
+        {optimization.trigger(() => onMixer(true))}
         {listenControls}
         <button type="button" data-reference-trigger disabled={busy || rendering} aria-expanded={referenceOpen}
           aria-controls={referenceOpen ? "reference-dock" : undefined} onClick={event => {
@@ -2493,102 +2442,6 @@ export function Arranger({
         locate={locateBassNote}
         onUseNote={onUseAuditionNote}
       />
-      {mixer && <MasterMeter reading={current && !playback.trackId && !playback.comparisonId ? playback.meter : undefined} />}
-      {mixer && (
-        <section className="mixer-panel" aria-label="调音台">
-          {lanes.map(({ track: t }, i) => (
-            <div
-              className="mixer-channel"
-              key={t.track_id}
-              style={{ borderTopColor: trackShades[i % trackShades.length] }}
-            >
-              <strong title={t.name}>{t.name}</strong>
-              <span className="preset-pill" title={presetLabel(t)}>{presetLabel(t)}</span>
-              {invariants?.trackRoles[t.track_id] &&
-                invariants.trackRoles[t.track_id] !== "unknown" && (
-                  <span className="preset-pill" title="音轨角色">
-                    {invariants.trackRoles[t.track_id]}
-                  </span>
-                )}
-              <MixerFader
-                label="增益"
-                trackName={t.name}
-                min={-48}
-                max={6}
-                value={Math.max(-48, t.mix.volume_db)}
-                disabled={busy}
-                display={(value) => value.toFixed(1) + " dB"}
-                commit={(db) =>
-                  void act(() => window.desktop.gain(id, t.track_id, db, rev))
-                }
-              />
-              <MixerFader
-                label="声像"
-                trackName={t.name}
-                min={-50}
-                max={50}
-                value={(t.mix.pan ?? 0) * 50}
-                disabled={busy}
-                display={(value) =>
-                  Math.abs(value) < 0.05
-                    ? "C"
-                    : (value < 0 ? "L" : "R") +
-                      Number(Math.abs(value).toFixed(1))
-                }
-                commit={(value) =>
-                  void act(() =>
-                    window.desktop.pan(id, t.track_id, value / 50, rev),
-                  )
-                }
-              />
-              {routing ? returns.map(({ bus_id, mute }) => {
-                const send = routing.sends?.find(s => s.track_id === t.track_id && s.bus_id === bus_id);
-                const bus = bus_id === "reverb" ? "混响" : bus_id === "delay" ? "延迟" : bus_id;
-                return <MixerFader key={bus_id} label={bus + "发送" + (mute ? "（返回静音）" : "")}
-                  trackName={t.name} min={-121} max={6} reset={-121}
-                  value={send?.gain_db ?? -121} disabled={busy}
-                  display={v => v < -120 ? "关闭" : v.toFixed(1) + " dB"}
-                  commit={db => void act(() => window.desktop.sendLevel(id, t.track_id, bus_id, db < -120 ? null : db, rev))} />;
-              }) : <small>旧版工程不支持发送</small>}
-              <div className="mixer-buttons">
-                {t.kind === "midi" && (
-                  <button aria-label={`更换音色 ${t.name}`} disabled={busy} onClick={() => onRebind(t)}>
-                    更换音色
-                  </button>
-                )}
-                {(["mute", "solo"] as const).map((param, j) => (
-                  <button
-                    key={param}
-                    aria-label={t.name + (j ? " 独奏" : " 静音")}
-                    aria-pressed={t.mix[param]}
-                    disabled={busy}
-                    onClick={() =>
-                      void act(() =>
-                        window.desktop.mix(
-                          id,
-                          t.track_id,
-                          param,
-                          !t.mix[param],
-                          rev,
-                        ),
-                      )
-                    }
-                  >
-                    {j ? "S" : "M"}
-                  </button>
-                ))}
-                <button
-                  aria-label={"试听 " + t.name}
-                  disabled={rendering}
-                  onClick={() => auditionTrack(t.track_id)}
-                >
-                  ▶
-                </button>
-              </div>
-            </div>
-          ))}
-        </section>
-      )}
       {!lanes.length && (
         <div className="arranger-empty">
           <h2>从第一条音轨开始</h2>
@@ -2794,6 +2647,7 @@ export function Arranger({
                     {t.name}
                   </button>
                 )}
+                {trackMixLock(t)}
                 <button
                   aria-label={"试听 " + t.name}
                   disabled={rendering}
@@ -3250,6 +3104,10 @@ export function Arranger({
       )}
       {midiDraft && <MidiImportPanel id={id} draft={midiDraft} close={closeMidi} imported={midiImported} />}
     </section>
+    {mixer && mixState && <Mixer id={id} state={mixState} busy={busy} act={act}
+      close={() => onMixer(false)} onRebind={onRebind} presetLabel={presetLabel} roles={invariants?.trackRoles}
+      audition={auditionTrack} rendering={rendering} optimization={optimization}
+      reading={current && !playback.trackId && !playback.comparisonId ? playback.meter : undefined} />}
     {renderReferenceDock?.({
       audio: referenceAudio,
       stemAudio: referenceStemAudio,
