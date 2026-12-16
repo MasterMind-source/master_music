@@ -1,0 +1,25 @@
+// Explicit host API. Do not start a Pi session or register tools on import.
+export type { CapabilityRequest } from "./packages/integration-port/src/index.ts";
+export { McpCapabilityPort, StdioMcpClient } from "./packages/integration-port/src/mcp-client.ts";
+export { MusicInvariantsMemory, type MusicInvariantsSnapshot } from "./packages/music-domain/src/music-memory.ts";
+export { COMPOSITION_GUIDANCE, ARRANGEMENT_GUIDANCE } from "./packages/music-domain/src/composition-guidance.ts";
+export { SECTION_REUSE_GUIDANCE } from "./packages/music-domain/src/section-planner.ts";
+export { ExecutionBudgetTracker, type ExecutionBudgetLimits } from "./packages/runtime-core/src/budget.ts";
+export { RunLedger, type Correlation, type LedgerEvent } from "./packages/runtime-core/src/run-ledger.ts";
+export { digest } from "./packages/runtime-core/src/segments.ts";
+export { AudioReadingStore, type AudioReadingOverrides } from "./packages/runtime-core/src/audio-reading-store.ts";
+export { WorkbenchStateStore } from "./packages/runtime-core/src/workbench-state.ts";
+export { isWorkspaceRelativePath } from "./packages/runtime-core/src/local-player.ts";
+export { WorkbenchCommands, WORKBENCH_COMMANDS, AUDIO_READING_GUIDANCE } from "./packages/pi-core/src/workbench-commands.ts";
+export { createCandidateSession, createProjectSession } from "./packages/pi-core/src/project-session.ts";
+export { groupLocks } from "./packages/pi-core/src/lock-guard.ts";
+export { groupMemory, needsRecovery } from "./packages/pi-core/src/memory-sync.ts";
+export {
+  buildFullSongContextGuidance, capabilityResultBody, createMusicToolExecutor,
+  isReadOnlyMusicTool, v2ToolDescriptions, v2ToolSchemas,
+} from "./packages/pi-core/src/v2-tools-contract.ts";
+export { compactToolPayload, foldHistoricalToolMessages, normalizeBatchSteps } from "./packages/pi-core/src/context-optimizer.ts";
+export {
+  copyProjectSkills, createSkillStore, createTurnSkills, musicSkillTool, truncateSkillText, verifySkillMessages,
+} from "./packages/pi-core/src/skills.ts";
+export { downloadSound } from "./packages/pi-core/src/sound-download.ts";

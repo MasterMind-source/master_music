@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { resolveSound } from "../../music_integration/packages/core/sound-resolution";
+import { resolveSound } from "../../music_integration/sounds";
 import type { Desktop, Track } from "./desktop-types";
 
 export function SoundBrowser({

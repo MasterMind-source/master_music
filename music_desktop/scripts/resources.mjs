@@ -60,20 +60,20 @@ try {
   await rm(bundledLicense, { force: true });
   throw error;
 }
-const results = await Promise.all([
-  copyFile(
+const results = [
+  await copyFile(
     enginePath,
     path.join(out, engine + "." + process.pid),
   ).then(() =>
     rename(path.join(out, engine + "." + process.pid), path.join(out, engine)),
   ),
-  copyFile(
+  await copyFile(
     path.resolve(root, "../contracts/sound-registry/open_sound_index.json"),
     path.join(out, "open_sound_index.json"),
   ),
-  build({
+  await build({
     entryPoints: [
-      path.resolve(root, "../music_integration/packages/mcp-server/index.ts"),
+      path.resolve(root, "../music_integration/mcp.ts"),
     ],
     metafile: true,
     bundle: true,
@@ -85,13 +85,13 @@ const results = await Promise.all([
     },
     outfile: path.join(out, "mcp.mjs"),
   }),
-  build({
+  await build({
     entryPoints: [path.join(root, "src/ptc-worker.mjs")], metafile: true, bundle: true,
     platform: "node", format: "esm", target: "node22",
     banner: { js: "import {createRequire} from 'node:module';const require=createRequire(import.meta.url);" },
     outfile: path.join(out, "ptc-worker.mjs"),
   }),
-  build({
+  await build({
     entryPoints: [path.join(root, "src/pi-worker.mjs")],
     metafile: true,
     bundle: true,
@@ -103,7 +103,7 @@ const results = await Promise.all([
     },
     outfile: path.join(out, "pi-worker.mjs"),
   }),
-  build({
+  await build({
     entryPoints: [path.resolve(root, "src/backend-entry.ts")],
     metafile: true,
     bundle: true,
@@ -115,7 +115,7 @@ const results = await Promise.all([
     },
     outfile: path.join(out, "session.mjs"),
   }),
-]);
+];
 
 const notices = path.join(out, "notices");
 await mkdir(notices, { recursive: true });

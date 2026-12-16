@@ -1,6 +1,9 @@
-import { ExecutionBudgetTracker, type ExecutionBudgetLimits } from "../../music_agent_core/packages/runtime-core/src/budget.ts";
+import {
+  ExecutionBudgetTracker, type ExecutionBudgetLimits, createSkillStore, createTurnSkills,
+  musicSkillTool, v2ToolSchemas, v2ToolDescriptions, normalizeBatchSteps, isReadOnlyMusicTool,
+  needsRecovery,
+} from "../../music_agent_core/index.ts";
 import type { AgentCall, Binding, ChatHost } from "./desktop-ledger.ts";
-import { createSkillStore, createTurnSkills, musicSkillTool } from "../../music_agent_core/packages/pi-core/src/skills.ts";
 import type { CreationMode } from "./composer-options";
 import { lifecycle } from "./lifecycle.ts";
 import { confirmedGainReply, exactGainEdit, hasGainAutomation, isBatchMixUpdate, matchesVelocityPlan, missingReceipt, requestedGain, requestedVelocity, type Operation, type TurnSnapshot } from "./chat-verification.ts";
@@ -9,13 +12,6 @@ import { fork, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdir, rename, rm } from "node:fs/promises";
 import path from "node:path";
-import {
-  v2ToolSchemas,
-  v2ToolDescriptions,
-} from "../../music_agent_core/packages/pi-core/src/v2-tool-schemas.ts";
-import { normalizeBatchSteps } from "../../music_agent_core/packages/pi-core/src/context-optimizer.ts";
-import { isReadOnlyMusicTool } from "../../music_agent_core/packages/pi-core/src/tool-read-policy.ts";
-import { needsRecovery } from "../../music_agent_core/packages/pi-core/src/memory-sync.ts";
 import {
   contextUsage,
   emptyHistory,

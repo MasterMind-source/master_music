@@ -1,4 +1,4 @@
-import { needsRecovery } from "../../music_agent_core/packages/pi-core/src/memory-sync.ts";
+import { needsRecovery } from "../../music_agent_core/index.ts";
 import {
   compactHistory as compactChatHistory,
   foldCompletedTurns as foldCompletedChatTurns,

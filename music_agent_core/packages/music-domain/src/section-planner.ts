@@ -1,7 +1,17 @@
 import type { CapabilityPort } from "../../integration-port/src/index.ts";
 import type { FullSongStage, MelodyDirective, MusicInvariantsMemory, SectionAnchor, SectionRelationAnchor } from "./music-memory.ts";
 
-export const SECTION_REUSE_GUIDANCE = 'For accompaniment reuse via copy_section, explicitly list the accompaniment track_ids and exclude the Lead. Develop the Lead melody independently in each section, using motif variation where appropriate.';
+export const SECTION_REUSE_GUIDANCE = 'For accompaniment reuse via copy_section, explicitly list the accompaniment track_ids and exclude the Lead. You may keep the existing Lead unchanged.';
+
+// Legacy audit results can mix aesthetic warnings with technical failures.
+const TECHNICAL_FAILURES = new Set([
+  "master_clipping", "stem_silent_signal", "silent_signal", "all_silent", "audio_is_silent",
+  "instrument_missing", "missing_dependency", "binding_mismatch", "missing_stem_wav", "render_failed",
+]);
+
+export function technicalAuditFlags(flags: readonly unknown[]): string[] {
+  return [...new Set(flags.filter((flag): flag is string => typeof flag === "string" && TECHNICAL_FAILURES.has(flag)))];
+}
 
 export function sectionProgressStage(sections: readonly SectionAnchor[], anchor: string | undefined, transitions: number): FullSongStage {
   const drafted = sections.filter((section) => ["drafted", "verified"].includes(section.progress ?? section.status ?? ""));
@@ -198,7 +208,7 @@ export class SectionChunkPlanner {
    * Recommends the next section to compose using Anchor-First (establish core hook/motif first,
    * then propagate variations via copy_section once source section is drafted/verified) or linear order.
    */
-  nextRecommendedChunk(strategy: "anchor_first" | "linear" = "anchor_first"): RecommendedChunkStep | undefined {
+  nextRecommendedChunk(strategy: "anchor_first" | "linear" = "linear"): RecommendedChunkStep | undefined {
     const pending = this.chunks.filter((c) => c.status === "pending");
     if (pending.length === 0) return undefined;
 
@@ -429,9 +439,9 @@ export class FullSongStateMachine {
 
   onFormAudited(flagCodes: readonly string[], memory?: MusicInvariantsMemory): FullSongStateSnapshot {
     if (!this.planner || !canAuditSections(memory?.snapshot().sections ?? this.planner.allChunks)) return this.snapshot();
-    this.lastAuditFlags = [...new Set(flagCodes)];
-    this.stage = flagCodes.length > 0 ? "repair_pending" : "locked_export";
-    if (flagCodes.length === 0 && this.planner) {
+    this.lastAuditFlags = technicalAuditFlags(flagCodes);
+    this.stage = this.lastAuditFlags.length > 0 ? "repair_pending" : "locked_export";
+    if (!this.lastAuditFlags.length) {
       for (const c of this.planner.allChunks) {
         if (c.status === "drafted") this.planner.markStatus(c.id, "verified");
       }
@@ -470,7 +480,7 @@ export class FullSongStateMachine {
   }
 
   snapshot(): FullSongStateSnapshot {
-    const nextStep = this.planner?.nextRecommendedChunk("anchor_first");
+    const nextStep = this.planner?.nextRecommendedChunk();
     const progress = this.planner?.progress();
     return Object.freeze({
       stage: this.stage,
@@ -486,17 +496,9 @@ export class FullSongStateMachine {
     if (!this.planner || this.stage === "idle") return undefined;
     const snap = this.snapshot();
     const prog = snap.progress;
-    const next = snap.next_step;
     const parts = [`full_song_stage=${snap.stage}`];
     if (prog) parts.push(`sections_done=${prog.completed + prog.locked}/${prog.total}`);
-    if (next) {
-      parts.push(
-        `next=${next.chunk.name}[${next.chunk.start_bar}-${next.chunk.end_bar}](${next.recommended_action}${next.source_section ? ` from ${next.source_section.name}[${next.source_section.start_bar}-${next.source_section.end_bar}]` : ""})`,
-      );
-    }
-    if (snap.stage === "form_audit_required") {
-      parts.push(`action_required=run music_analyze(mode="form_audit")`);
-    } else if (snap.stage === "repair_pending" && snap.last_audit_flags.length > 0) {
+    if (snap.stage === "repair_pending" && snap.last_audit_flags.length > 0) {
       parts.push(`repair_flags=[${snap.last_audit_flags.join(",")}]`);
     }
     return parts.join(" | ");

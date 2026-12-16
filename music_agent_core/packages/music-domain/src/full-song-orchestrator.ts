@@ -6,7 +6,7 @@ import { canAuditSections, SectionChunkPlanner, type RecommendedChunkStep } from
 
 type SpecializedMode = Exclude<ArrangementMode, "generic">;
 type Order = "anchor_first" | "linear";
-type Stage = "accompaniment" | "lead_melody" | "glue" | "transition" | "anchor_verification";
+type Stage = "accompaniment" | "lead_melody" | "glue" | "transition";
 
 export interface ArrangerDescriptor {
   readonly arranger_id: string;
@@ -22,7 +22,7 @@ export interface ArrangerDescriptor {
 export interface ArrangementStep {
   readonly stage: Stage;
   readonly section: SectionAnchor;
-  readonly action: RecommendedChunkStep["recommended_action"] | "apply_arranger_stage" | "edit_midi" | "apply_transition" | "stem_audit";
+  readonly action: RecommendedChunkStep["recommended_action"] | "apply_arranger_stage" | "edit_midi" | "apply_transition";
   readonly guidance: string;
   readonly params?: Readonly<Record<string, unknown>>;
   readonly melody_directive?: MelodyDirective;
@@ -40,7 +40,7 @@ export interface ArrangementStrategy {
 export const GENERIC_ARRANGER: ActiveArranger = { arranger_id: "generic", mode: "generic", delegated_stages: [] };
 export const GENERIC_SEAM_ARRANGER_ID = "generic_seam";
 
-const ENSEMBLE_GUIDANCE = "Choose entrances, releases and register by the function of each voice and its articulation. Keep intentional backing lines present. Honor the requested instruments.";
+const ENSEMBLE_GUIDANCE = "Choose entrances, releases and register by the function of each voice and its articulation. Honor the requested instruments.";
 
 function motifGuidance(section: SectionAnchor, motifs: readonly MotifAnchor[]): string {
   if (!motifs.length) {
@@ -49,7 +49,7 @@ function motifGuidance(section: SectionAnchor, motifs: readonly MotifAnchor[]): 
   const relation = section.relation_to;
   const anchor = motifs.find((motif) => motif.section_id === relation?.source_section_id) ?? motifs[0]!;
   const variation = "Use the source gesture and the section's function to decide what stays recognizable and what changes.";
-  return `Develop motif ${anchor.motif_id} from ${anchor.section_id}. ${variation}${
+  return `You can keep or develop motif ${anchor.motif_id} from ${anchor.section_id}. ${variation}${
     relation ? ` Relate this phrase to ${relation.source_section_id}${relation.variation_hint ? ` (${relation.variation_hint})` : ""}.` : ""
   }`;
 }
@@ -59,7 +59,7 @@ export class GenericArrangementStrategy implements ArrangementStrategy {
   readonly mode: ArrangementMode = "generic";
   readonly delegatable_stages: readonly string[] = [];
 
-  planNextStep(memory: MusicInvariantsMemory, order: Order = "anchor_first"): ArrangementStep | undefined {
+  planNextStep(memory: MusicInvariantsMemory, order: Order = "linear"): ArrangementStep | undefined {
     const snap = memory.snapshot();
     if (snap.recovery_required || snap.total_bars < 4 || !snap.sections.length) return undefined;
     const planner = new SectionChunkPlanner(snap.total_bars, snap.sections, memory, { anchorSectionId: snap.anchor_section_id });
@@ -72,7 +72,9 @@ export class GenericArrangementStrategy implements ArrangementStrategy {
     if (next) {
       const section = snap.sections[next.chunk.index]!;
       const melody = section.melody_directive ?? defaultMelodyDirective(section);
-      if (!section.accompaniment_done) {
+      const leadOpen = sectionNeedsLead(section) && !section.lead_done;
+      // A user-specified lead can start the section without a backing sketch.
+      if (!section.accompaniment_done && !(leadOpen && section.active_roles?.[0] === "lead")) {
         const step = this.planAccompaniment(section, next, snap);
         const sectionId = section.id ?? section.name;
         const spec = snap.arrangement_spec;
@@ -94,16 +96,8 @@ export class GenericArrangementStrategy implements ArrangementStrategy {
         }
         return { ...step, guidance };
       }
-      if (sectionNeedsLead(section) && !section.lead_done) {
-        let guidance = `Compose Lead independently on the Lead track against the actual bass and harmony. Follow the melody directive. Shape the entry, register and cadence around the actual handoff and harmonic rhythm. Check repeated_pattern even if the pitches changed. Honor deliberate repetition. Listen to the lead against the backing and use objective MIDI evidence to refine the section. ${motifGuidance(section, snap.motifs)}`;
-        guidance += " Choose breathing space from the actual phrase and meter. Let a supporting voice take the foreground where the section calls for a handoff. Honor explicit instrumentation.";
-        const grid = snap.arrangement_spec?.groove_grid;
-        if (grid) {
-          guidance += ` Align Lead phrasing with primary accents at steps ${grid.primary_accents.join(", ")} (zero-based, ${grid.steps_per_bar} steps per bar).`;
-          const positions = grid.phrase_breath_bar_positions;
-          if (positions?.length) guidance += ` Leave phrase breathing rests at the grid's bar positions ${positions.join(", ")}.`;
-          else if (grid.phrase_breath_bars > 0) guidance += ` Leave phrase breathing rests every ${grid.phrase_breath_bars} bars.`;
-        }
+      if (leadOpen) {
+        const guidance = `Lead is an option here, with or without backing. ${motifGuidance(section, snap.motifs)} Choose breathing space from the actual phrase and meter. A supporting voice can take the foreground at a handoff.`;
         return {
           stage: "lead_melody", section, action: "edit_midi", melody_directive: melody, motifs: snap.motifs,
           guidance,
@@ -112,12 +106,12 @@ export class GenericArrangementStrategy implements ArrangementStrategy {
     }
     if (!canAuditSections(snap.sections)) return undefined;
     const section = snap.sections.find((item, index) => item.status !== "locked" &&
-      item.end_bar === snap.sections[index + 1]?.start_bar && !snap.transition_boundaries?.includes(item.end_bar));
+      item.transition_out && item.transition_out !== "none" && item.end_bar === snap.sections[index + 1]?.start_bar && !snap.transition_boundaries?.includes(item.end_bar));
     if (!section) return undefined;
     return {
       stage: "transition", section, action: "apply_transition",
       params: { action: "apply_transition", boundary_bar: section.end_bar, ...(section.transition_out ? { kind: section.transition_out } : {}) },
-      guidance: "Connect the adjacent sections with a transition appropriate to the accompaniment.",
+      guidance: "The planned transition is optional. The boundary may stay unchanged.",
     };
   }
 
@@ -130,8 +124,8 @@ export class GenericArrangementStrategy implements ArrangementStrategy {
     const canCopy = next.recommended_action === "copy_and_vary" && source && source.bars === next.chunk.bars;
     return {
       stage: "accompaniment", section, action: canCopy || !source ? next.recommended_action : "compose_new",
-      guidance: canCopy ? "Copy and vary accompaniment only. Develop the Lead independently."
-        : "Compose the accompaniment on the active non-Lead tracks.",
+      guidance: canCopy ? "You can reuse the accompaniment while preserving Lead."
+        : "Accompaniment is optional. You may start with Lead, leave space or keep the section unchanged.",
       ...(canCopy ? { params: { action: "copy_section", src_start_bar: source.start_bar, src_end_bar: source.end_bar,
         dst_start_bar: section.start_bar, exclude_roles: ["lead"] } } : {}),
     };
@@ -162,7 +156,7 @@ class SpecializedArrangementStrategy extends GenericArrangementStrategy {
         ...(section.id ? { section_id: section.id } : { start_bar: section.start_bar, end_bar: section.end_bar }),
         exclude_roles: ["lead"], expected_revision: snap.revision,
       },
-      guidance: "Delegate the accompaniment skeleton. Use a unique operation_id and compose Lead independently in the next step.",
+      guidance: "If delegating accompaniment, use a unique operation_id. Lead can be written independently at any time.",
     };
   }
 
@@ -185,7 +179,7 @@ class SpecializedArrangementStrategy extends GenericArrangementStrategy {
         ...(section.id ? { section_id: section.id } : { start_bar: section.start_bar, end_bar: section.end_bar }),
         expected_revision: snap.revision,
       },
-      guidance: "Delegate the glue layer against the completed accompaniment and Lead. Use a unique operation_id. " + ENSEMBLE_GUIDANCE,
+      guidance: "If adding a glue layer, use a unique operation_id. " + ENSEMBLE_GUIDANCE,
     };
   }
 }
@@ -299,29 +293,6 @@ export class FullSongOrchestrator {
         glue_roles: activeGlueRoles(active),
       }, active.mode)
       : new GenericArrangementStrategy();
-    const planned = strategy.planNextStep(memory, order);
-    const gate = snap.anchor_gate;
-    if (!gate || snap.recovery_required) return planned;
-    const sectionId = snap.anchor_section_id ?? gate.section_id;
-    const anchor = snap.sections.find((section) => (section.id ?? section.name) === sectionId);
-    const staleMidi = snap.revision !== undefined && gate.midi_revision !== undefined && gate.midi_revision !== snap.revision;
-    const stale = !gate.passed || gate.session_id !== snap.session_id || gate.section_id !== sectionId ||
-      (anchor && (gate.start_bar !== anchor.start_bar || gate.end_bar !== anchor.end_bar)) ||
-      (snap.revision !== undefined && (gate.audio_revision !== snap.revision ||
-        staleMidi));
-    if (!stale || (planned && planned.stage !== "transition" && (planned.section.id ?? planned.section.name) === sectionId)) return planned;
-    return {
-      stage: "anchor_verification",
-      section: anchor ?? { id: sectionId, name: sectionId, start_bar: gate.start_bar, end_bar: gate.end_bar },
-      action: "stem_audit",
-      params: { mode: "stem_audit", ...(anchor?.id ? { section_id: anchor.id } :
-        { start_bar: anchor?.start_bar ?? gate.start_bar, end_bar: anchor?.end_bar ?? gate.end_bar }),
-        ...(gate.policy_id ? { policy_id: gate.policy_id } : {}) },
-      guidance: [
-        gate.blocking_flags.length ? `Resolve Anchor blocking flags: ${gate.blocking_flags.join(", ")}.` : "Verify the whole Anchor section.",
-        ...(staleMidi ? ['Refresh the Anchor MIDI evidence with music_analyze(mode="midi").'] : []),
-        'Run music_analyze(mode="stem_audit") before advancing. Check ensemble_balance for the summed backing against Lead, then compare individual parts in shared windows. Check headroom and audition any authorized change before further adjustments.',
-      ].join(" "),
-    };
+    return strategy.planNextStep(memory, order);
   }
 }

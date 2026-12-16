@@ -1,4 +1,4 @@
-import type { TurnSkillRef } from "../../music_agent_core/packages/pi-core/src/skill-types.js" with { "resolution-mode": "import" };
+import type { TurnSkillRef } from "../../music_agent_core/types.js" with { "resolution-mode": "import" };
 export type { TurnSkillRef };
 
 export type EditorSelection = {

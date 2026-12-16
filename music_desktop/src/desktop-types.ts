@@ -1,7 +1,7 @@
 import type { ListenDesktop } from "./listen-contract";
 import type { AudioFailure, AudioStatus, ListeningNote, ListeningRequest, AudioVerification } from "./native-audio";
 import type { ModelPick } from "./composer-options";
-import type { LegacySkill, SaveUserSkillInput, SkillAuthorization, SkillDetail, SkillMode, SkillSummary } from "../../music_agent_core/packages/pi-core/src/skill-types.js" with { "resolution-mode": "import" };
+import type { LegacySkill, SaveUserSkillInput, SkillAuthorization, SkillDetail, SkillMode, SkillSummary } from "../../music_agent_core/types.js" with { "resolution-mode": "import" };
 export type { LegacySkill, SaveUserSkillInput, SkillAuthorization, SkillDetail, SkillMode, SkillSummary };
 import type { ProviderInput, ProviderState } from "./model-connection";
 import type { ChatFailure, EditorSelection, ChatProgress, ChatToolEvent, LockScopeInput, MusicInvariantsView, SyncState, VelocityEditResult } from "./sync-types";
@@ -144,7 +144,7 @@ export type ReferenceImportReceipt = {
   idempotent_replay?: boolean;
   import_id: string; source_revision: number; revision: number; track_ids: string[]; tempo_map_applied: boolean;
 };
-export type ReferenceFactProfile = import("../../music_integration/packages/core/reference-fact-types.js", { with: { "resolution-mode": "import" } }).ReferenceFactProfile;
+export type ReferenceFactProfile = import("../../music_integration/types.js", { with: { "resolution-mode": "import" } }).ReferenceFactProfile;
 export type ReferenceStem = {
   name: string; url: string; integrated_lufs: number | null; relative_lufs: number | null;
   start_seconds: number; end_seconds: number;
@@ -164,7 +164,7 @@ export type ReferenceDraft = {
   preview_id: string;
   calibration_revision: number;
   fact_profile?: ReferenceFactProfile |
-    import("../../music_integration/packages/core/reference-fact-types.js", { with: { "resolution-mode": "import" } }).MidiReferenceFactProfile;
+    import("../../music_integration/types.js", { with: { "resolution-mode": "import" } }).MidiReferenceFactProfile;
   source_mode?: ReferenceSourceMode;
   provider?: string;
   tracks?: Array<{ index: number; name: string; role: string; stem_name?: string; note_count: number }>;

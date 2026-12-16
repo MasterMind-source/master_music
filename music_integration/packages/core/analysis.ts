@@ -462,6 +462,7 @@ function signalMetrics(wav: WavSamples, active: BeatWindow[], allowShort: boolea
     : mean(gated.filter(value => value >= relativeGate));
   const lufs = (energy: number) => energy > 0 ? round(-0.691 + 10 * Math.log10(energy), 2) : null;
   return {
+    has_signal: peak > 0,
     peak_dbfs: linearToDbfs(peak),
     rms_dbfs: linearToDbfs(wav.totalSamples ? Math.sqrt(rawPower / wav.totalSamples) : 0),
     integrated_lufs: lufs(integrated),
@@ -716,7 +717,7 @@ function measureWindows(wav: ReturnType<typeof wavSamples>, windows: Array<[numb
     previousEnd = last;
   }
   const rms = samples ? Math.sqrt(energy / samples) : 0;
-  return { rms_dbfs: linearToDbfs(rms), peak_dbfs: linearToDbfs(peak), silent: rms < 0.001 };
+  return { rms_dbfs: linearToDbfs(rms), peak_dbfs: linearToDbfs(peak), silent: peak === 0 };
 }
 
 export interface StemAudibility {
@@ -813,6 +814,7 @@ function measureStemAudibility(
     reference_track_id: comparison.track_id, relative_rms_db: comparison.relativeRms,
     ...(common ? { shared_band_evidence: common } : {}),
   };
+  // Relative level is advisory, even when a part is far below the reference.
   return delta > balance.min_audibility_delta_db
     ? { ...compared, status: 'under_target', suggested_volume_delta_db: round(delta, 2) }
     : { ...compared, status: 'audible' };
@@ -1302,15 +1304,6 @@ export interface FormAuditThresholds {
   abrupt_energy_jump_min: number;
 }
 
-export const DEFAULT_FORM_AUDIT_THRESHOLDS: FormAuditThresholds = {
-  flat_energy_std_min: 0.08,
-  chorus_energy_margin_min: 0.03,
-  chorus_wav_delta_db_min: 0.8,
-  monotonous_similarity_max: 0.995,
-  motif_coherence_min: 0.35,
-  abrupt_energy_jump_min: 0.25,
-};
-
 export interface FormAuditExportMeta {
   bpm?: number;
   numerator?: number;
@@ -1329,7 +1322,6 @@ export interface FormAuditSectionFact {
   end_bar: number;
   bars: number;
   energy_target: number | null;
-  measured_energy: number;
   active_tracks: string[];
   note_count: number;
   notes_per_bar: number;
@@ -1350,38 +1342,14 @@ export interface FormAuditSectionFact {
   };
 }
 
-type LeadAuditCode = 'monotonous_lead_melody' | 'missing_lead_register_contrast' | 'lead_no_breathing_phrases';
-
 export interface LeadAuditCheck {
-  code: LeadAuditCode;
-  evidence_layer: 'heuristic';
-  status: 'flagged' | 'passed' | 'not_applicable';
+  code: 'pattern_repetition' | 'register_shift' | 'phrase_gaps';
+  evidence_layer: 'fact';
+  status: 'measured' | 'not_applicable';
   track_id: string | null;
   section_ids: string[];
   observations: Record<string, number | number[]>;
-  thresholds: Record<string, number>;
   reason?: string;
-}
-
-export interface FormAuditDiagnosticFlag {
-  code:
-    | 'flat_energy_curve'
-    | 'chorus_not_elevated'
-    | 'static_instrumentation'
-    | 'monotonous_loop_copy'
-    | 'low_motif_coherence'
-    | 'abrupt_section_boundary'
-    | LeadAuditCode;
-  severity: 'warning' | 'error';
-  evidence_layer: 'heuristic';
-  message: string;
-  suggestion: string;
-  affected_sections?: string[];
-  boundary_bars?: number[];
-  track_id?: string | null;
-  section_ids?: string[];
-  observations?: Record<string, unknown>;
-  thresholds?: Record<string, number>;
 }
 
 export interface FormAuditResult extends SymbolicAudit {
@@ -1395,23 +1363,20 @@ export interface FormAuditResult extends SymbolicAudit {
     k_weighted_lufs: number | null; spectral_centroid_hz: number | null }>;
   section_count: number;
   wav_analyzed: boolean;
-  thresholds_used: FormAuditThresholds;
+  thresholds_used: Partial<FormAuditThresholds>;
   per_section: FormAuditSectionFact[];
   section_flow: ReturnType<typeof sectionFlow>["flow"];
   texture_contrast: ReturnType<typeof sectionFlow>["contrast"];
   midi_after_sections: ReturnType<typeof midiAfterSections>;
   macro_metrics: {
     evidence_layer: 'fact';
-    energy_curve_actual: number[];
-    energy_curve_std: number;
-    energy_curve_deviation: { max_abs: number; mean_abs: number } | null;
     chorus_vs_verse_delta_db: number | null;
     chorus_vs_verse_density_ratio: number | null;
     instrumentation_change_count: number;
     section_similarity_matrix: number[][];
   };
   lead_checks: LeadAuditCheck[];
-  diagnostic_flags: FormAuditDiagnosticFlag[];
+  diagnostic_flags: Array<{ code: string; severity: 'error'; evidence_layer: 'fact'; message: string }>;
   flag_codes: string[];
 }
 
@@ -1470,23 +1435,6 @@ function inferRoleFromSectionName(name: string, role?: string): string {
 
 type AuditSection = FormAuditSectionInput & { id: string; role: string; bars: number };
 
-const LEAD_THRESHOLDS = {
-  repetition: { minimum_pattern_count: 4, minimum_notes_per_pattern: 2, repetition_ratio: 0.65 },
-  register: { minimum_median_shift_semitones: 4, minimum_outer_quartile_shift_semitones: 2 },
-  breathing: { minimum_rest_beats: 0.25, consecutive_bars_without_rest: 4 },
-};
-
-const BOUNDARY_THRESHOLDS = {
-  local_window_bars: 1,
-  context_window_bars: 2,
-  drum_fill_ratio: 1.35,
-  drum_fill_minimum_extra_hits: 2,
-  boundary_rest_ratio: 0.4,
-  sustained_bridge_bars: 0.125,
-  cc11_delta: 12,
-  cc11_directional_consistency: 0.75,
-};
-
 function clipSounds(notes: readonly Note[], start: number, end: number): Array<[number, number]> {
   return notes.flatMap((note) => {
     const left = Math.max(start, note.start);
@@ -1515,12 +1463,11 @@ function leadAudit(tracks: TrackSummary[], sections: AuditSection[], timeline: R
       `${track.name ?? ''} ${track.sound_binding?.preset_id ?? ''}`);
   });
   const checks: LeadAuditCheck[] = [];
-  const codes = ['monotonous_lead_melody', 'missing_lead_register_contrast', 'lead_no_breathing_phrases'] as const;
-  const thresholdsByCode = [LEAD_THRESHOLDS.repetition, LEAD_THRESHOLDS.register, LEAD_THRESHOLDS.breathing];
-  const record = (code: LeadAuditCode, trackId: string | null, sectionIds: string[], status: LeadAuditCheck['status'],
+  const codes = ['pattern_repetition', 'register_shift', 'phrase_gaps'] as const;
+  const record = (code: LeadAuditCheck['code'], trackId: string | null, sectionIds: string[], status: LeadAuditCheck['status'],
     observations: LeadAuditCheck['observations'] = {}, reason?: string) => {
-    checks.push({ code, evidence_layer: 'heuristic', status, track_id: trackId, section_ids: sectionIds,
-      observations, thresholds: thresholdsByCode[codes.indexOf(code)]!, ...(reason ? { reason } : {}) });
+    checks.push({ code, evidence_layer: 'fact', status, track_id: trackId, section_ids: sectionIds,
+      observations, ...(reason ? { reason } : {}) });
   };
   if (!lead.length) {
     for (const code of codes) record(code, null, sections.map((section) => section.id), 'not_applicable', {}, 'no_lead_track');
@@ -1548,7 +1495,7 @@ function leadAudit(tracks: TrackSummary[], sections: AuditSection[], timeline: R
       for (let i = section.start_bar; i+1 <= section.end_bar; i++) {
         const bar = barsToBeats(timeline,i), bpb = barsToBeats(timeline,i+1)-bar;
         const attacks = notes.filter((note) => note.start >= bar && note.start < bar + bpb);
-        if (attacks.length < LEAD_THRESHOLDS.repetition.minimum_notes_per_pattern) continue;
+        if (attacks.length < 2) continue;
         const quantize = (beat: number) => Math.round(beat * 24);
         const key = JSON.stringify(attacks.map((note) =>
           [note.pitch - attacks[0]!.pitch, quantize(note.start - bar), quantize(Math.min(note.length, bar + bpb - note.start))]));
@@ -1557,8 +1504,7 @@ function leadAudit(tracks: TrackSummary[], sections: AuditSection[], timeline: R
       }
       const repeated = patternCount - patterns.size;
       const repetitionRatio = patternCount ? repeated / patternCount : 0;
-      record(codes[0], track.track_id, [section.id], patternCount < LEAD_THRESHOLDS.repetition.minimum_pattern_count ? 'not_applicable'
-        : repetitionRatio >= LEAD_THRESHOLDS.repetition.repetition_ratio ? 'flagged' : 'passed',
+      record(codes[0], track.track_id, [section.id], 'measured',
         { repeated_pattern_ratio: round(repetitionRatio), pattern_count: patternCount, repeated_pattern_count: repeated });
 
       const gaps: Array<[number, number]> = [];
@@ -1568,20 +1514,18 @@ function leadAudit(tracks: TrackSummary[], sections: AuditSection[], timeline: R
         cursor = right;
       }
       if (cursor < end) gaps.push([cursor, end]);
-      const rests = gaps.filter(([left, right]) => right - left >= LEAD_THRESHOLDS.breathing.minimum_rest_beats);
       let longestWithoutRest = 0;
       let run = 0;
       for (let i = section.start_bar; i+1 <= section.end_bar; i++) {
         const bar = barsToBeats(timeline,i), bpb = barsToBeats(timeline,i+1)-bar;
-        const hasRest = rests.some(([left, right]) => Math.min(bar + bpb, right) > Math.max(bar, left));
+        const hasRest = gaps.some(([left, right]) => Math.min(bar + bpb, right) > Math.max(bar, left));
         run = hasRest ? 0 : run + 1;
         longestWithoutRest = Math.max(longestWithoutRest, run);
       }
-      record(codes[2], track.track_id, [section.id],
-        longestWithoutRest >= LEAD_THRESHOLDS.breathing.consecutive_bars_without_rest ? 'flagged' : 'passed', {
+      record(codes[2], track.track_id, [section.id], 'measured', {
           rest_ratio: round(gaps.reduce((sum, [left, right]) => sum + right - left, 0) / (end - start)),
           longest_gap_beats: round(gaps.reduce((max, [left, right]) => Math.max(max, right - left), 0)),
-          breathing_gap_count: rests.length,
+          gap_count: gaps.length,
           longest_run_bars_without_rest: longestWithoutRest,
         });
       registerEvidence.set(section.id, weightedPitchQuantiles(notes, start, end));
@@ -1604,8 +1548,7 @@ function leadAudit(tracks: TrackSummary[], sections: AuditSection[], timeline: R
         const direction = Math.sign(registerRank[otherBand] - registerRank[band]);
         const shifts = upper.map((pitch, i) => (pitch - lower[i]!) * direction);
         record(codes[1], track.track_id, [section.id, other.id],
-          shifts[1]! < LEAD_THRESHOLDS.register.minimum_median_shift_semitones ||
-          Math.max(shifts[0]!, shifts[2]!) < LEAD_THRESHOLDS.register.minimum_outer_quartile_shift_semitones ? 'flagged' : 'passed',
+          'measured',
           { first_pitch_quartiles: lower, second_pitch_quartiles: upper, directed_quartile_shifts: shifts });
       }
     }
@@ -1616,74 +1559,6 @@ function leadAudit(tracks: TrackSummary[], sections: AuditSection[], timeline: R
     }
   }
   return checks;
-}
-
-function auditBoundaries(tracks: TrackSummary[], sections: AuditSection[], timeline: ReturnType<typeof validateTimeline>, minJump: number) {
-  const bpb = beatsPerBar(timeline);
-  const limits = BOUNDARY_THRESHOLDS;
-  const allNotes = tracks.flatMap((track) => track.notes ?? []);
-  const drumNotes = tracks.filter(isDrumTrack).flatMap((track) => track.notes ?? []);
-  const strikes = (notes: Note[], start: number, end: number) => notes.filter((note) => note.start >= start && note.start < end);
-  const windows = sections.slice(0, -1).flatMap((left, i) => {
-    const right = sections[i + 1]!;
-    if (Math.abs(right.start_bar - left.end_bar) > 1e-6) return [];
-    const boundary = barsToBeats(timeline,left.end_bar);
-    const leftStart = barsToBeats(timeline,left.start_bar);
-    const rightEnd = barsToBeats(timeline,right.end_bar);
-    return [{ left, right, boundary,
-      before: Math.max(leftStart, barsToBeats(timeline,Math.max(0,left.end_bar - limits.local_window_bars))),
-      after: Math.min(rightEnd, barsToBeats(timeline,left.end_bar + limits.local_window_bars)),
-      contextBefore: Math.max(leftStart, barsToBeats(timeline,Math.max(0,left.end_bar - limits.context_window_bars))),
-      contextAfter: Math.min(rightEnd, barsToBeats(timeline,left.end_bar + limits.context_window_bars)) }];
-  });
-  const dens = (start: number, end: number) => strikes(allNotes, start, end).length * bpb / (end - start);
-  const maxDensity = windows.reduce((max, { before, boundary, after }) =>
-    Math.max(max, dens(before, boundary), dens(boundary, after)), 1);
-  const localEnergy = (start: number, end: number) => {
-    const notes = strikes(allNotes, start, end);
-    const velocity = notes.length ? notes.reduce((sum, note) => sum + note.velocity, 0) / notes.length / 127 : 0;
-    const active = tracks.filter((track) => clipSounds(track.notes ?? [], start, end).length > 0).length;
-    return 0.45 * dens(start, end) / maxDensity + 0.35 * velocity + 0.2 * active / Math.max(1, tracks.length);
-  };
-  return windows.flatMap(({ left, right, boundary, before, after, contextBefore, contextAfter }) => {
-    const jump = localEnergy(boundary, after) - localEnergy(before, boundary);
-    if (Math.abs(jump) < minJump) return [];
-    const beforeSounds = mergeIntervals(clipSounds(allNotes, before, boundary));
-    const afterSounds = mergeIntervals(clipSounds(allNotes, boundary, after));
-    const boundaryRest = (boundary - (beforeSounds.at(-1)?.[1] ?? before) + (afterSounds[0]?.[0] ?? after) - boundary) / bpb;
-    const sustainedBridge = allNotes.some((note) =>
-      note.start <= barsToBeats(timeline,Math.max(0,left.end_bar - limits.sustained_bridge_bars)) &&
-      note.start + note.length >= barsToBeats(timeline,left.end_bar + limits.sustained_bridge_bars));
-    const hasFill = (start: number, end: number, referenceStart: number, referenceEnd: number) => {
-      if (referenceEnd <= referenceStart) return false;
-      const hits = strikes(drumNotes, start, end).length;
-      const expected = strikes(drumNotes, referenceStart, referenceEnd).length * (end - start) / (referenceEnd - referenceStart);
-      return hits >= expected * limits.drum_fill_ratio && hits - expected >= limits.drum_fill_minimum_extra_hits;
-    };
-    const fill = hasFill(before, boundary, contextBefore, before) || hasFill(boundary, after, after, contextAfter);
-    const cc11Trend = tracks.some((track) => {
-      const groups = new Map<number, NonNullable<TrackSummary['cc']>>();
-      for (const cc of track.cc ?? []) {
-        if (cc.controller !== 11 || cc.beat < before || cc.beat >= after) continue;
-        const channel = cc.channel ?? track.sound_binding?.midi_channel ?? 0;
-        const events = groups.get(channel) ?? [];
-        events.push(cc);
-        groups.set(channel, events);
-      }
-      return [...groups].some(([channel, events]) => {
-        if (!(track.notes ?? []).some((note) => (note.channel ?? track.sound_binding?.midi_channel ?? 0) === channel &&
-          note.start < after && note.start + note.length > before)) return false;
-        events.sort((a, b) => a.beat - b.beat);
-        if (events.length < 2) return false;
-        const delta = (events.at(-1)!.value - events[0]!.value) * Math.sign(jump);
-        const travel = events.reduce((sum, cc, i) => sum + (i ? Math.abs(cc.value - events[i - 1]!.value) : 0), 0);
-        return delta >= limits.cc11_delta && delta >= travel * limits.cc11_directional_consistency;
-      });
-    });
-    if (fill || boundaryRest >= limits.boundary_rest_ratio || sustainedBridge || cc11Trend) return [];
-    return [{ boundary_bar: left.end_bar, section_ids: [left.id, right.id], local_energy_jump: round(jump),
-      boundary_rest_ratio: round(boundaryRest) }];
-  });
 }
 
 // Compare actual sounding time, not just presence anywhere in a section.
@@ -1797,6 +1672,7 @@ export function analyzeFormAudit(
     sections: FormAuditSectionInput[];
     wavBuffer?: Buffer;
     export_meta?: FormAuditExportMeta;
+    /** Legacy input accepted for compatibility. Form measurements have no aesthetic thresholds. */
     thresholds?: Partial<FormAuditThresholds>;
     role_map?: ReadonlyMap<string, string>;
   },
@@ -1804,13 +1680,6 @@ export function analyzeFormAudit(
   if (!Array.isArray(opts.sections) || opts.sections.length === 0) {
     throw new IntegrationError('invalid_input', 'form_audit_sections_required', false, 'provide_sections_array_or_generate_blueprint_first');
   }
-
-  const thresholds: FormAuditThresholds = {
-    ...DEFAULT_FORM_AUDIT_THRESHOLDS,
-    ...(opts.thresholds ?? {}),
-    abrupt_energy_jump_min: Math.max(0, Math.min(1, opts.thresholds?.abrupt_energy_jump_min ??
-      DEFAULT_FORM_AUDIT_THRESHOLDS.abrupt_energy_jump_min)),
-  };
 
   const timeline = validateTimeline(summary.timeline ?? {});
   const bpb = beatsPerBar(timeline);
@@ -1845,7 +1714,7 @@ export function analyzeFormAudit(
     };
   });
 
-  // First pass: collect raw section stats for relative energy normalization
+  // Keep MIDI activity and WAV measurements independent.
   interface RawSecData {
     texture: FormAuditSectionFact['texture'];
     sec: (typeof normalizedSections)[number];
@@ -1857,7 +1726,6 @@ export function analyzeFormAudit(
     ccCount: number;
     pcNorm: number[];
     rhythmBins: number[];
-    exactNoteFingerprint: string;
     wavMetrics?: FormAuditSectionFact['wav_metrics'];
   }
 
@@ -1872,8 +1740,6 @@ export function analyzeFormAudit(
     const activeTracks: string[] = [];
     const pc = new Array<number>(12).fill(0);
     const rhythmBins = new Array<number>(8).fill(0);
-    const noteKeys: string[] = [];
-    const ccKeys: string[] = [];
     let noteCount = 0;
     let velSum = 0;
     let pitchSum = 0;
@@ -1900,9 +1766,6 @@ export function analyzeFormAudit(
       for (const n of secNotes) {
         noteCount += 1;
         velSum += Number(n.velocity) || 0;
-        const relStart = round(Number(n.start) - secStartBeat, 3);
-        noteKeys.push(`${tr.track_id}:${n.pitch}@${relStart}:${round(Number(n.length), 2)}:${Math.round(Number(n.velocity))}`);
-
         attacks.add(tr.track_id + ':' + n.start);
         const bar = barAt(timeline,n.start);
         const barStart = barsToBeats(timeline,bar), bpb = barsToBeats(timeline,bar+1)-barStart;
@@ -1918,10 +1781,7 @@ export function analyzeFormAudit(
 
       }
 
-      for (const c of secCcs) {
-        ccCount += 1;
-        ccKeys.push(`${tr.track_id}:cc${c.controller}@${round(Number(c.beat) - secStartBeat, 2)}:${c.value}`);
-      }
+      ccCount += secCcs.length;
     }
 
     const pcNormFactor = Math.sqrt(pc.reduce((acc, v) => acc + v * v, 0));
@@ -1966,10 +1826,6 @@ export function analyzeFormAudit(
       }
     }
 
-    noteKeys.sort();
-    ccKeys.sort();
-    const fingerprint = createHash('sha256').update(noteKeys.join('|') + '||' + ccKeys.join('|')).digest('hex').slice(0, 16);
-
     const previous = rawData.at(-1)?.activeTracks ?? [];
     rawData.push({
       texture: { start_beat: secStartBeat, end_beat: secEndBeat,
@@ -1984,25 +1840,13 @@ export function analyzeFormAudit(
       ccCount,
       pcNorm,
       rhythmBins: rbNorm,
-      exactNoteFingerprint: fingerprint,
       wavMetrics,
     });
   }
 
   const maxNotesPerBar = Math.max(1, ...rawData.map((r) => r.notesPerBar));
-  const maxActiveTracks = Math.max(1, midiTracks.length);
 
-  const perSection: FormAuditSectionFact[] = rawData.map((r) => {
-    const densNorm = r.notesPerBar / maxNotesPerBar;
-    const velNorm = r.meanVelocity / 127;
-    const trackNorm = r.activeTracks.length / maxActiveTracks;
-    let measuredEnergy = 0.45 * densNorm + 0.35 * velNorm + 0.20 * trackNorm;
-    if (r.wavMetrics) {
-      // Blend objective WAV loudness (-42..-6 dBFS -> 0..1) into measured energy
-      const wavNorm = Math.max(0, Math.min(1, (r.wavMetrics.rms_dbfs + 42) / 36));
-      measuredEnergy = measuredEnergy * 0.55 + wavNorm * 0.45;
-    }
-    return {
+  const perSection: FormAuditSectionFact[] = rawData.map((r) => ({
       texture: r.texture,
       id: r.sec.id,
       name: r.sec.name,
@@ -2011,7 +1855,6 @@ export function analyzeFormAudit(
       end_bar: r.sec.end_bar,
       bars: r.sec.bars,
       energy_target: r.sec.energy_target ?? null,
-      measured_energy: round(Math.max(0, Math.min(1, measuredEnergy)), 3),
       active_tracks: r.activeTracks,
       note_count: r.noteCount,
       notes_per_bar: r.notesPerBar,
@@ -2021,26 +1864,7 @@ export function analyzeFormAudit(
       pitch_class_histogram: r.pcNorm,
       ...(r.wavMetrics ? { wav_metrics: r.wavMetrics, wav_evidence_status: 'available' as const }
         : decodedWav ? { wav_evidence_status: 'insufficient_evidence' as const } : {}),
-    };
-  });
-
-  // Macro metrics
-  const energyCurve = perSection.map((s) => s.measured_energy);
-  const energyMean = energyCurve.reduce((a, b) => a + b, 0) / Math.max(1, energyCurve.length);
-  const energyStd = round(
-    Math.sqrt(energyCurve.reduce((acc, v) => acc + (v - energyMean) ** 2, 0) / Math.max(1, energyCurve.length)),
-    4,
-  );
-
-  const targetDeltas = perSection
-    .filter((s) => s.energy_target !== null)
-    .map((s) => Math.abs(s.measured_energy - s.energy_target!));
-  const energyDeviation = targetDeltas.length
-    ? {
-        max_abs: round(Math.max(...targetDeltas), 3),
-        mean_abs: round(targetDeltas.reduce((a, b) => a + b, 0) / targetDeltas.length, 3),
-      }
-    : null;
+  }));
 
   // Similarity matrix across sections using combined PC + rhythm + normalized density vector
   const simVectors = rawData.map((r) => [...r.pcNorm, ...r.rhythmBins, r.notesPerBar / maxNotesPerBar]);
@@ -2075,131 +1899,13 @@ export function analyzeFormAudit(
     }
   }
 
-  // Diagnostic flags (heuristic layer with explicit thresholds)
-  const diagnosticFlags: FormAuditDiagnosticFlag[] = [];
-
-  if (perSection.length >= 3 && energyStd < thresholds.flat_energy_std_min) {
-    diagnosticFlags.push({
-      code: 'flat_energy_curve',
-      severity: 'warning',
-      evidence_layer: 'heuristic',
-      message: `Energy standard deviation across sections is ${energyStd} (< ${thresholds.flat_energy_std_min}), indicating a flat dynamic arc.`,
-      suggestion: 'Compare the measured curve with the intended arc and inspect the per-voice activity.',
-    });
-  }
-
-  if (chorusSecs.length > 0 && verseSecs.length > 0) {
-    const avgChorusEnergy = chorusSecs.reduce((a, s) => a + s.measured_energy, 0) / chorusSecs.length;
-    const avgVerseEnergy = verseSecs.reduce((a, s) => a + s.measured_energy, 0) / verseSecs.length;
-    const energyNotElevated = avgChorusEnergy <= avgVerseEnergy + thresholds.chorus_energy_margin_min;
-    const wavNotElevated = chorusVsVerseDeltaDb !== null && chorusVsVerseDeltaDb < thresholds.chorus_wav_delta_db_min;
-    if (energyNotElevated || wavNotElevated) {
-      diagnosticFlags.push({
-        code: 'chorus_not_elevated',
-        severity: 'warning',
-        evidence_layer: 'heuristic',
-        message: `Chorus/Hook sections do not rise clearly above Verse (energy ${round(avgChorusEnergy, 3)} vs ${round(avgVerseEnergy, 3)}${chorusVsVerseDeltaDb !== null ? `, WAV delta ${chorusVsVerseDeltaDb} dB` : ''}).`,
-        suggestion: 'Verify whether a lift was intended at these sections.',
-        affected_sections: chorusSecs.map((s) => s.name),
-      });
-    }
-  }
-
-  if (perSection.length >= 3 && instrumentationChangeCount === 0) {
-    diagnosticFlags.push({
-      code: 'static_instrumentation',
-      severity: 'warning',
-      evidence_layer: 'heuristic',
-      message: 'All sections use the exact same set of active tracks with zero arrangement entrances or exits.',
-      suggestion: 'Check section_flow for changes in voice occupancy and register within the same ensemble.',
-    });
-  }
-
-  // Detect mechanical monotonous loop copying
-  let identicalCopies = 0;
-  const monotonousNames: string[] = [];
-  for (let i = 0; i < rawData.length - 1; i += 1) {
-    if (
-      rawData[i]!.noteCount > 0 &&
-      rawData[i]!.exactNoteFingerprint === rawData[i + 1]!.exactNoteFingerprint &&
-      simMatrix[i]![i + 1]! >= thresholds.monotonous_similarity_max
-    ) {
-      identicalCopies += 1;
-      monotonousNames.push(`${perSection[i]!.name}==${perSection[i + 1]!.name}`);
-    }
-  }
-  if (identicalCopies >= 2) {
-    diagnosticFlags.push({
-      code: 'monotonous_loop_copy',
-      severity: 'warning',
-      evidence_layer: 'heuristic',
-      message: `Detected ${identicalCopies} consecutive identical section copies without rhythmic, velocity, or CC variation.`,
-      suggestion: 'Verify whether literal repetition at these positions is intended.',
-      affected_sections: monotonousNames,
-    });
-  }
-
-  // Detect low motif coherence among same-family recurring sections
-  const familyPairs: Array<[number, number]> = [];
-  for (let i = 0; i < normalizedSections.length; i += 1) {
-    const rel = normalizedSections[i]!.relation_to?.source_section_id;
-    if (rel) {
-      const srcIdx = normalizedSections.findIndex((s) => s.id === rel || s.name === rel);
-      if (srcIdx >= 0 && srcIdx !== i) familyPairs.push([srcIdx, i]);
-    } else if (['chorus', 'hook', 'drop', 'theme_a'].includes(normalizedSections[i]!.role)) {
-      for (let j = i + 1; j < normalizedSections.length; j += 1) {
-        if (normalizedSections[j]!.role === normalizedSections[i]!.role) {
-          familyPairs.push([i, j]);
-        }
-      }
-    }
-  }
-  if (familyPairs.length > 0) {
-    const lowPairs: string[] = [];
-    for (const [a, b] of familyPairs) {
-      if (rawData[a]!.noteCount === 0 || rawData[b]!.noteCount === 0) continue;
-      const sim = simMatrix[a]![b]!;
-      if (sim < thresholds.motif_coherence_min) {
-        lowPairs.push(`${perSection[a]!.name}<->${perSection[b]!.name}(${sim})`);
-      }
-    }
-    if (lowPairs.length > 0) {
-      diagnosticFlags.push({
-        code: 'low_motif_coherence',
-        severity: 'warning',
-        evidence_layer: 'heuristic',
-        message: `Recurring sections show low pitch-class/rhythm coherence (< ${thresholds.motif_coherence_min}): ${lowPairs.join(', ')}.`,
-        suggestion: 'Compare actual theme lines using motif_pair before judging a return.',
-        affected_sections: lowPairs,
-      });
-    }
-  }
-
-  const leadChecks = leadAudit(midiTracks, normalizedSections, timeline, opts.role_map);
-  const leadMessages = {
-    monotonous_lead_melody: ['The Lead repeats its interval and rhythm pattern across bars.', 'Vary the rhythm or melodic contour.'],
-    missing_lead_register_contrast: ['The Lead has little movement in the intended register direction.', 'Separate the registers of the marked sections.'],
-    lead_no_breathing_phrases: ['The Lead has a long run of bars without a phrasing rest.', 'Leave a gap between Lead phrases.'],
-  };
-  for (const check of leadChecks.filter((item) => item.status === 'flagged')) {
-    const [message, suggestion] = leadMessages[check.code];
-    const { status: _status, ...evidence } = check;
-    diagnosticFlags.push({ ...evidence, severity: 'warning', message, suggestion });
-  }
-
-  const abruptBoundaries = auditBoundaries(midiTracks, normalizedSections, timeline, thresholds.abrupt_energy_jump_min);
-  if (abruptBoundaries.length > 0) {
-    diagnosticFlags.push({
-      code: 'abrupt_section_boundary',
-      severity: 'warning',
-      evidence_layer: 'heuristic',
-      message: 'Large local energy jump without a drum fill, rest, sustained bridge, or directional CC11 transition.',
-      suggestion: 'Audition the boundary and consider a short transition before the next section.',
-      boundary_bars: abruptBoundaries.map((boundary) => boundary.boundary_bar),
-      section_ids: [...new Set(abruptBoundaries.flatMap((boundary) => boundary.section_ids))],
-      observations: { boundaries: abruptBoundaries },
-      thresholds: { ...BOUNDARY_THRESHOLDS, abrupt_energy_jump_min: thresholds.abrupt_energy_jump_min },
-    });
+  // Only a completely silent render with expected notes is a technical failure.
+  // A rest in one section or a quiet nonzero signal carries no verdict.
+  const diagnosticFlags: FormAuditResult['diagnostic_flags'] = [];
+  if (decodedWav && perSection.some(s => s.note_count > 0) && perSection.every(s => s.wav_metrics) &&
+      !decodedWav.peakAbs.some(peak => peak > 0)) {
+    diagnosticFlags.push({ code: 'all_silent', severity: 'error', evidence_layer: 'fact',
+      message: 'The rendered audio contains no signal despite MIDI events.' });
   }
 
   const sectionProfile = wav && wavTimeline ? perSection.map(({ name, start_bar, end_bar }) => {
@@ -2233,22 +1939,19 @@ export function analyzeFormAudit(
     ...(sectionProfile ? { section_profile: sectionProfile } : {}),
     section_count: perSection.length,
     wav_analyzed: perSection.some((section) => section.wav_metrics !== undefined),
-    thresholds_used: thresholds,
+    thresholds_used: {},
     per_section: perSection,
     section_flow: flow,
     texture_contrast: contrast,
     midi_after_sections: midiAfterSections(midiTracks, perSection),
     macro_metrics: {
       evidence_layer: 'fact',
-      energy_curve_actual: energyCurve,
-      energy_curve_std: energyStd,
-      energy_curve_deviation: energyDeviation,
       chorus_vs_verse_delta_db: chorusVsVerseDeltaDb,
       chorus_vs_verse_density_ratio: chorusVsVerseDensityRatio,
       instrumentation_change_count: instrumentationChangeCount,
       section_similarity_matrix: simMatrix,
     },
-    lead_checks: leadChecks,
+    lead_checks: leadAudit(midiTracks, normalizedSections, timeline, opts.role_map),
     diagnostic_flags: diagnosticFlags,
     flag_codes: [...new Set(diagnosticFlags.map((f) => f.code))],
     ...analyzeSymbolicAudit(summary, midiTracks, bpb, {

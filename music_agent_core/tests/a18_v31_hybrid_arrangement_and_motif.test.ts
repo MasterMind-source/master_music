@@ -88,7 +88,7 @@ test("A18 Lead records the opening motif after a successful write and guides lat
   assert.deepEqual(first.motifs, []);
   assert.match(first.guidance, /phrase length and entry of the core motif \(pitch contour and rhythm hook\).*recorded as the motif anchor/u);
   assert.match(first.guidance, /breathing space from the actual phrase and meter/u);
-  assert.match(first.guidance, /supporting voice take the foreground.*handoff/u);
+  assert.match(first.guidance, /supporting voice can take the foreground.*handoff/u);
   const edit = { action: "edit_midi", track_id: "t1", notes: [
     { pitch: 76, start: 4, length: 1, velocity: 78 },
     { pitch: 72, start: 0, length: 1.5, velocity: 80 },
@@ -109,7 +109,7 @@ test("A18 Lead records the opening motif after a successful write and guides lat
     assert.match(variation.guidance, /source gesture/);
     assert.doesNotMatch(variation.guidance, /higher register|lower register|taper down/);
     assert.match(variation.guidance, /anchor \(keep the pickup\)/u);
-    assert.match(variation.guidance, /primary accents at steps 0, 8.*every 4 bars/u);
+    assert.doesNotMatch(variation.guidance, /primary accents|every 4 bars/u);
   }
 });
 
@@ -136,7 +136,7 @@ test("A18 accompaniment and glue honor roles without prescribing timbres or a fi
     assert.equal(memory.toCompactAnchor(), before);
     return step.action;
   };
-  assert.equal(checkGuidance("accompaniment"), "compose_anchor");
+  assert.equal(checkGuidance("accompaniment"), "compose_new");
   memory.bindSession("project", 1);
   memory.setRoleMap({ harmony: "harmony", lead: "lead", strings: "strings" });
   memory.setActiveArranger({ arranger_id: "generic_seam", mode: "delegate_stage",

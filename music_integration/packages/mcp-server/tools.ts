@@ -3996,7 +3996,10 @@ export class MusicService {
         if (note_evidence.anomaly_count) warnings.add('note_mapping_anomaly');
         if (note_evidence.below_threshold) warnings.add('quiet_onset_window');
         if (result.status === 'silent_signal') blockingFlags.add('stem_silent_signal');
-        if (result.status === 'under_target' && ['lead', 'bass', 'harmony'].includes(item.role)) blockingFlags.add('stem_inaudible');
+        if (item.activity.note_count && (item.track.missing_dependency ||
+            (this.adapter.getEngineKind() === 'lite' && !item.track.sound_binding?.sound_id))) {
+          blockingFlags.add('instrument_missing');
+        }
         if (analysis.peak_dbfs > -1) warnings.add('stem_hot_headroom');
         stems.push({
           track_id: item.track.track_id, kind: 'midi', role: item.role, sound_binding: item.track.sound_binding,
@@ -4037,7 +4040,7 @@ export class MusicService {
           planned_tacet: false, note_count: 0, windows_seconds: [[0, duration]],
         });
         if (analysis.peak_dbfs > -1) warnings.add('stem_hot_headroom');
-        stems.push({ ...target, ...analysis, status: analysis.peak_dbfs <= -100 ? 'silent_signal' : 'audible' });
+        stems.push({ ...target, ...analysis, status: analysis.has_signal ? 'audible' : 'silent_signal' });
       }
     } finally {
       await fs.rm(directory, { recursive: true, force: true }).catch(() => {});

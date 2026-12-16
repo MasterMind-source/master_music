@@ -212,7 +212,7 @@ export const BUILTIN_FORMS: FormProfile[] = [
         density_target: 0.50,
         harmony_slot: 'Verse',
         active_roles: ['drums', 'bass', 'harmony', 'lead'],
-        transition_out: 'drum_fill',
+        transition_out: 'none',
         cc_expression_curve: 'steady',
       },
       {
@@ -238,7 +238,7 @@ export const BUILTIN_FORMS: FormProfile[] = [
         density_target: 0.85,
         harmony_slot: 'Chorus',
         active_roles: ['drums', 'bass', 'harmony', 'strings', 'lead'],
-        transition_out: 'cymbal_crash',
+        transition_out: 'none',
         cc_expression_curve: 'peak',
       },
       {
@@ -302,7 +302,7 @@ export const BUILTIN_FORMS: FormProfile[] = [
         density_target: 0.48,
         harmony_slot: 'Verse',
         active_roles: ['drums', 'bass', 'harmony', 'lead'],
-        transition_out: 'drum_fill',
+        transition_out: 'none',
         cc_expression_curve: 'steady',
       },
       {
@@ -328,7 +328,7 @@ export const BUILTIN_FORMS: FormProfile[] = [
         density_target: 0.82,
         harmony_slot: 'Chorus',
         active_roles: ['drums', 'bass', 'harmony', 'strings', 'lead'],
-        transition_out: 'cymbal_crash',
+        transition_out: 'none',
         cc_expression_curve: 'peak',
       },
       {
@@ -345,7 +345,7 @@ export const BUILTIN_FORMS: FormProfile[] = [
           source_section_id: 'verse_1',
           variation_hint: 'keep_groove_add_counter_rhythm_and_richer_comping',
         },
-        transition_out: 'drum_fill',
+        transition_out: 'none',
         cc_expression_curve: 'steady',
       },
       {
@@ -392,7 +392,7 @@ export const BUILTIN_FORMS: FormProfile[] = [
         density_target: 0.52,
         harmony_slot: 'Bridge',
         active_roles: ['bass', 'harmony', 'strings', 'lead'],
-        transition_out: 'drum_fill',
+        transition_out: 'none',
         cc_expression_curve: 'contrast',
       },
       {
@@ -409,7 +409,7 @@ export const BUILTIN_FORMS: FormProfile[] = [
           source_section_id: 'chorus_1',
           variation_hint: 'climax_double_octave_lead_and_full_dynamics',
         },
-        transition_out: 'cymbal_crash',
+        transition_out: 'none',
         cc_expression_curve: 'peak',
       },
       {
@@ -447,7 +447,7 @@ export const BUILTIN_FORMS: FormProfile[] = [
         density_target: 0.35,
         harmony_slot: 'Intro',
         active_roles: ['harmony'],
-        transition_out: 'drum_fill',
+        transition_out: 'none',
         cc_expression_curve: 'fade_in',
       },
       {
@@ -473,7 +473,7 @@ export const BUILTIN_FORMS: FormProfile[] = [
         density_target: 0.84,
         harmony_slot: 'Chorus',
         active_roles: ['drums', 'bass', 'harmony', 'lead'],
-        transition_out: 'cymbal_crash',
+        transition_out: 'none',
         cc_expression_curve: 'peak',
       },
       {
@@ -488,7 +488,7 @@ export const BUILTIN_FORMS: FormProfile[] = [
         active_roles: ['drums', 'bass', 'harmony', 'lead'],
         relation_to: {
           source_section_id: 'verse_1',
-          variation_hint: 'add_ghost_snares_and_sparse_lead_fills',
+          variation_hint: 'sparse_lead_fills',
         },
         transition_out: 'mute_drop',
         cc_expression_curve: 'steady',
@@ -520,7 +520,7 @@ export const BUILTIN_FORMS: FormProfile[] = [
         density_target: 0.36,
         harmony_slot: 'Bridge',
         active_roles: ['bass', 'harmony'],
-        transition_out: 'drum_fill',
+        transition_out: 'none',
         cc_expression_curve: 'contrast',
       },
       {
@@ -605,7 +605,7 @@ export const BUILTIN_FORMS: FormProfile[] = [
           source_section_id: 'head_a1',
           variation_hint: 'embellish_melody_tail_and_walking_bass_variation',
         },
-        transition_out: 'drum_fill',
+        transition_out: 'none',
         cc_expression_curve: 'swell',
       },
       {
@@ -635,7 +635,7 @@ export const BUILTIN_FORMS: FormProfile[] = [
           source_section_id: 'head_a1',
           variation_hint: 'restated_head_with_stronger_comping_voicings',
         },
-        transition_out: 'drum_fill',
+        transition_out: 'none',
         cc_expression_curve: 'peak',
       },
       {
@@ -648,7 +648,7 @@ export const BUILTIN_FORMS: FormProfile[] = [
         density_target: 0.82,
         harmony_slot: 'Chorus',
         active_roles: ['drums', 'bass', 'harmony', 'lead'],
-        transition_out: 'cymbal_crash',
+        transition_out: 'none',
         cc_expression_curve: 'peak',
       },
       {
@@ -767,7 +767,7 @@ export const BUILTIN_FORMS: FormProfile[] = [
         density_target: 0.60,
         harmony_slot: 'Verse',
         active_roles: ['drums', 'bass', 'harmony'],
-        transition_out: 'drum_fill',
+        transition_out: 'none',
         cc_expression_curve: 'steady',
       },
       {
@@ -793,7 +793,7 @@ export const BUILTIN_FORMS: FormProfile[] = [
         density_target: 0.92,
         harmony_slot: 'Chorus',
         active_roles: ['drums', 'bass', 'harmony', 'strings', 'lead'],
-        transition_out: 'cymbal_crash',
+        transition_out: 'none',
         cc_expression_curve: 'peak',
       },
       {
@@ -821,7 +821,7 @@ export const BUILTIN_FORMS: FormProfile[] = [
         active_roles: ['drums', 'bass', 'harmony', 'strings', 'lead'],
         relation_to: {
           source_section_id: 'build_1',
-          variation_hint: 'intensify_riser_and_snare_roll',
+          variation_hint: 'revisit_build',
         },
         transition_out: 'mute_drop',
         cc_expression_curve: 'swell',
@@ -838,9 +838,9 @@ export const BUILTIN_FORMS: FormProfile[] = [
         active_roles: ['drums', 'bass', 'harmony', 'strings', 'lead'],
         relation_to: {
           source_section_id: 'drop_1',
-          variation_hint: 'octave_lead_and_extra_percussion',
+          variation_hint: 'octave_lead',
         },
-        transition_out: 'cymbal_crash',
+        transition_out: 'none',
         cc_expression_curve: 'peak',
       },
       {
@@ -1342,26 +1342,6 @@ function defaultCurveForRole(role: SectionRole): CcExpressionCurve {
   }
 }
 
-function defaultTransitionForRole(role: SectionRole, isLast: boolean): TransitionKind {
-  if (isLast) return 'cc11_fade';
-  switch (role) {
-    case 'intro':
-      return 'cc11_swell';
-    case 'pre_chorus':
-    case 'build':
-      return 'mute_drop';
-    case 'chorus':
-    case 'hook':
-    case 'drop':
-      return 'cymbal_crash';
-    case 'bridge':
-    case 'breakdown':
-      return 'drum_fill';
-    default:
-      return 'drum_fill';
-  }
-}
-
 function harmonySlotForRole(role: SectionRole): string {
   switch (role) {
     case 'intro':
@@ -1829,7 +1809,7 @@ export function learnFormFromParsedMidis(
       density_target: seg.density,
       harmony_slot: harmonySlotForRole(role),
       active_roles: singleTrackMode ? ['harmony', 'lead'] : activeRoles,
-      transition_out: defaultTransitionForRole(role, isLast),
+      transition_out: 'none',
       cc_expression_curve: defaultCurveForRole(role),
       ...(isRepeat
         ? {

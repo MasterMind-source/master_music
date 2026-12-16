@@ -1,7 +1,6 @@
 import { projectIndependentOperation } from "../../integration-port/src/audio-operation.ts";
 import { activeGlueRoles, defaultMelodyDirective, isDelegatableArrangerStage, sectionNeedsLead, MusicInvariantsMemory } from "../../music-domain/src/music-memory.ts";
-import { FullSongOrchestrator } from "../../music-domain/src/full-song-orchestrator.ts";
-import { canAuditSections, sectionProgressStage } from "../../music-domain/src/section-planner.ts";
+import { canAuditSections, sectionProgressStage, technicalAuditFlags } from "../../music-domain/src/section-planner.ts";
 import { normalizeBatchSteps } from "./context-optimizer.ts";
 import { arrangerRange, chordWriteRange, copiedAccompaniment, copyDestinationRange, excludedRoles, glueTargetTracks, midiEventRanges, resolveMutationBarRange, validBarRange } from "./lock-guard.ts";
 import { isReadOnlyMusicTool } from "./tool-read-policy.ts";
@@ -317,14 +316,16 @@ export function syncMusicMemoryFromResult(
   }
   if (succeeded && !snap.recovery_required && currentRevision !== undefined) {
     if (tool === "music_analyze" && (params.mode === "midi" || params.mode === undefined) && gate) {
-      // Symbolic warnings are evidence only. The form audit owns the repair_pending stage.
+      // Symbolic warnings only update evidence.
       musicMemory.setAnchorGate({ ...gate, midi_revision: currentRevision });
     }
-    if (stemAudit && anchorId && anchor && sessionId && typeof body.passed === "boolean" &&
+    if (stemAudit && sessionId && typeof body.passed === "boolean" &&
       Array.isArray(body.blocking_flags) && body.blocking_flags.every((flag: unknown) => typeof flag === "string")) {
       const range = body.range && typeof body.range === "object" ? body.range as Record<string, unknown> : body;
       const audited = validBarRange(range.start_bar, range.end_bar);
-      if (audited && audited[0] <= anchor.start_bar && audited[1] >= anchor.end_bar) {
+      const failures = technicalAuditFlags(body.blocking_flags);
+      if (audited && failures.length && snap.sections.length) musicMemory.setSongStage("repair_pending");
+      if (anchorId && anchor && audited && audited[0] <= anchor.start_bar && audited[1] >= anchor.end_bar) {
         const policyId = typeof body.policy_id === "string" && body.policy_id ? body.policy_id : undefined;
         if (snap.calibration_evidence && policyId && policyId !== snap.calibration_evidence.policy_id) {
           musicMemory.invalidateCalibrationEvidence();
@@ -334,7 +335,7 @@ export function syncMusicMemoryFromResult(
         musicMemory.setAnchorGate({ session_id: sessionId, section_id: anchorId,
           start_bar: anchor.start_bar, end_bar: anchor.end_bar, midi_revision: sameAnchor ? gate.midi_revision : undefined,
           audio_revision: currentRevision, policy_id: policyId,
-          passed: body.passed && body.blocking_flags.length === 0, blocking_flags: body.blocking_flags });
+          passed: body.passed && body.blocking_flags.length === 0, blocking_flags: failures });
       }
     }
     if (tool === "music_sound" && action === "calibrate" && sessionId && typeof body.policy_id === "string" && body.policy_id) {
@@ -359,12 +360,15 @@ export function syncMusicMemoryFromResult(
   if (typeof body.transition_id === "string" && musicMemory.recordTransition(body.transition_id, boundary) && snap.sections.length) {
     musicMemory.setSongStage(canAuditSections(snap.sections) ? "form_audit_required" : "transitions_applied");
   }
-  if (tool === "music_analyze" && params.mode === "form_audit" && Array.isArray(body.flag_codes) && Array.isArray(body.per_section) &&
+  if (succeeded && !snap.recovery_required && tool === "music_analyze" && params.mode === "form_audit" && Array.isArray(body.flag_codes) && Array.isArray(body.per_section) &&
     canAuditSections(snap.sections) && snap.sections.every((section) => (body.per_section as any[]).some((entry) =>
       entry?.start_bar === section.start_bar && entry?.end_bar === section.end_bar)) && musicMemory.recordEvidence("audit", currentRevision)) {
-    const flags = new Set(body.flag_codes);
-    musicMemory.setSongStage(flags.size ? "repair_pending" : "locked_export");
-    if (!flags.size) for (const section of snap.sections) musicMemory.updateSectionStatus(section.id ?? section.name, "verified");
+    const failures = technicalAuditFlags(body.flag_codes);
+    if (gate && gate.session_id === snap.session_id && gate.audio_revision === currentRevision) {
+      failures.push(...technicalAuditFlags(gate.blocking_flags));
+    }
+    musicMemory.setSongStage(failures.length ? "repair_pending" : "locked_export");
+    if (!failures.length) for (const section of snap.sections) musicMemory.updateSectionStatus(section.id ?? section.name, "verified");
   }
   if ((action === "export_wav" || tool === "music_export_artifact") && typeof body.artifact === "string" &&
     typeof body.sha256 === "string" && body.non_silent === true &&
@@ -423,23 +427,14 @@ export function buildFullSongContextGuidance(memory: MusicInvariantsMemory | und
   const snap = memory.snapshot();
   if (!snap.sections.length || (!snap.anchor_gate && !snap.active_arranger && (snap.total_bars < 32 || snap.sections.length < 4))) return undefined;
   if (snap.recovery_required) return undefined;
-  try {
-    const next = new FullSongOrchestrator().planNextStep(memory);
-    const arranger = snap.active_arranger;
-    const status = `director_stage=${snap.song_stage} | arranger=${arranger?.arranger_id ?? "generic"}/${arranger?.mode ?? "generic"}`;
-    if (!next) return canAuditSections(snap.sections) ? `${status} | Run form_audit over the complete form.` : status;
-    const section = next.section;
-    return [
-      status,
-      `next=${section.name}[${section.start_bar}-${section.end_bar}]:${next.action}`,
-      JSON.stringify({
-        stage: next.stage, section_id: section.id, accompaniment_done: section.accompaniment_done === true,
-        lead_done: section.lead_done === true, glue_done: section.glue_done,
-        melody_directive: next.melody_directive, motifs: next.motifs, params: next.params,
-      }),
-      next.guidance,
-    ].join(" | ");
-  } catch {
-    return undefined;
-  }
+  const arranger = snap.active_arranger;
+  const gate = snap.anchor_gate;
+  const failures = gate && gate.session_id === snap.session_id && gate.audio_revision === snap.revision
+    ? technicalAuditFlags(gate.blocking_flags) : [];
+  return [
+    `director_stage=${snap.song_stage}`,
+    `arranger=${arranger?.arranger_id ?? "generic"}/${arranger?.mode ?? "generic"}`,
+    ...(failures.length ? [`technical_flags=[${failures.join(",")}]`] : []),
+    "可按需跳步、留白、做减法或原样保留，目标已达到可直接结束。",
+  ].join(" | ");
 }

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { CatalogSound, Desktop, LocalSound, Summary } from "./desktop-types";
-import { resolveSound } from "../../music_integration/packages/core/sound-resolution";
+import { resolveSound } from "../../music_integration/sounds";
 import { Icon } from "./ui-icon";
 import { SoundAudition } from "./sound-audition";
 

@@ -1,7 +1,7 @@
-import { barAt, barBeat, beatSeconds, secondsBeat } from "../../music_integration/packages/core/transport.ts";
+import { barAt, barBeat, beatSeconds, secondsBeat } from "../../music_integration/transport.ts";
 import type { Summary } from "./desktop-types";
 
-export { barAt, barBeat, beatSeconds, secondsBeat } from "../../music_integration/packages/core/transport.ts";
+export { barAt, barBeat, beatSeconds, secondsBeat } from "../../music_integration/transport.ts";
 
 export function* visibleBarlines(timeline: Summary["timeline"], start: number, end: number) {
   let bar = barAt(timeline, Math.max(0, start));

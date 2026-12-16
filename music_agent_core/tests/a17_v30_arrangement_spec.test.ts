@@ -125,7 +125,7 @@ test("A17 consumes Wave 1 blueprint and setup results and clears stale plans on 
 test("A17 generic and delegated accompaniment and Lead guidance share the arrangement summary", () => {
   const memory = new MusicInvariantsMemory().setSections(sections).setActiveForm("form", "anchor");
   const orchestrator = new FullSongOrchestrator();
-  assert.match(orchestrator.planNextStep(memory)!.guidance, /^Compose the accompaniment on the active non-Lead tracks\./u);
+  assert.match(orchestrator.planNextStep(memory)!.guidance, /Accompaniment is optional.*start with Lead/u);
   memory.setArrangementSpec(summary());
   const accompaniment = orchestrator.planNextStep(memory);
   assert.equal(accompaniment?.stage, "accompaniment");
@@ -140,13 +140,13 @@ test("A17 generic and delegated accompaniment and Lead guidance share the arrang
   memory.markSectionPart("anchor", "accompaniment");
   const lead = orchestrator.planNextStep(memory);
   assert.equal(lead?.stage, "lead_melody");
-  assert.match(lead.guidance, /primary accents at steps 0, 8.*every 4 bars/u);
+  assert.doesNotMatch(lead.guidance, /primary accents|every 4 bars/u);
   const spec = summary();
   memory.setArrangementSpec({ ...spec, groove_grid: { ...spec.groove_grid, phrase_breath_bar_positions: [3, 7, 10] } });
-  assert.match(orchestrator.planNextStep(memory)!.guidance, /bar positions 3, 7, 10/u);
+  assert.doesNotMatch(orchestrator.planNextStep(memory)!.guidance, /bar positions|3, 7, 10/u);
   memory.clearArrangementSpec();
   const withoutGrid = orchestrator.planNextStep(memory)?.guidance ?? "";
-  assert.match(withoutGrid, /^Compose Lead independently/u);
+  assert.match(withoutGrid, /with or without backing/u);
   assert.doesNotMatch(withoutGrid, /primary accents|phrase breathing/u);
 });
 

@@ -395,9 +395,7 @@ async function runJ8ADeterministic(): Promise<Record<string, unknown>> {
     assert.equal(formAudit.wav_analyzed, true);
     assert.equal(formAudit.section_count, 7);
     assert.ok(formAudit.macro_metrics.instrumentation_change_count >= 2, "expected instrumentation entrances/exits");
-    assert.ok(!formAudit.flag_codes.includes("flat_energy_curve"), `unexpected flat_energy_curve: ${formAudit.flag_codes}`);
-    assert.ok(!formAudit.flag_codes.includes("static_instrumentation"), `unexpected static_instrumentation: ${formAudit.flag_codes}`);
-    assert.ok(!formAudit.flag_codes.includes("monotonous_loop_copy"), `unexpected monotonous_loop_copy: ${formAudit.flag_codes}`);
+    assert.deepEqual(formAudit.flag_codes, [], "form audit must have no technical failures");
     sm.onFormAudited(formAudit.flag_codes, memory);
 
     // 8) Lock Head A1 & prove lock enforcement allows copy FROM Head A1 while blocking write INTO Head A1 + revise Bridge B
@@ -452,7 +450,10 @@ async function runJ8ADeterministic(): Promise<Record<string, unknown>> {
       active_ratio: 1 - audioAudit.silent_ratio,
       sha256: audioAudit.sha256,
       instrumentation_change_count: formAudit.macro_metrics.instrumentation_change_count,
-      energy_curve_std: formAudit.macro_metrics.energy_curve_std,
+      section_activity: formAudit.per_section.map((section: Record<string, unknown>) => ({
+        name: section.name, notes_per_bar: section.notes_per_bar, mean_velocity: section.mean_velocity,
+        active_tracks: section.active_tracks,
+      })),
       form_audit_flags: formAudit.flag_codes,
       deliverable,
     };

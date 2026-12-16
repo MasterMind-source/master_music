@@ -548,7 +548,7 @@ test('I10 arranger detects an acknowledged write with missing MIDI data', async 
   assert.deepEqual(outcome.details.tracks.map((tr: any) => tr.write_verified), [true, true, false]);
 });
 
-test('I10 Lead audit detects transposed repetitions, missing register contrast, and lack of phrasing gaps', async (t) => {
+test('I10 Lead audit describes repetition, register and gaps without grading', async (t) => {
   const { svc, state } = await mockEngine(t);
   await svc.invoke('music_arrange', setup);
   const lead = state.tracks.find((track) => track.track_id === 'lead')!;
@@ -563,27 +563,27 @@ test('I10 Lead audit detects transposed repetitions, missing register contrast, 
     lead.notes.push(note(68 + bar % 4, bar * 4, 2), note(70 + bar % 4, bar * 4 + 2, 2));
   }
   const result = await svc.invoke('music_analyze', { mode: 'form_audit', sections });
-  for (const code of ['monotonous_lead_melody', 'missing_lead_register_contrast', 'lead_no_breathing_phrases']) {
-    const flag = result.diagnostic_flags.find((item: any) => item.code === code);
-    assert.equal(flag?.evidence_layer, 'heuristic');
-    assert.equal(flag?.track_id, 'lead');
-    assert.ok(flag?.section_ids.length && Object.keys(flag.observations).length && Object.keys(flag.thresholds).length);
-  }
+  assert.deepEqual(result.flag_codes, []);
+  assert.deepEqual(result.diagnostic_flags, []);
+  const observed = (audit: any, code: string) => audit.lead_checks.find((item: any) =>
+    item.code === code && item.section_ids.includes('solo') && item.status === 'measured')?.observations;
+  assert.equal(observed(result, 'pattern_repetition').repeated_pattern_count, 3);
+  assert.equal(observed(result, 'phrase_gaps').rest_ratio, 0);
+  assert.equal(observed(result, 'register_shift').directed_quartile_shifts[1], 0);
   assert.equal(result.lead_checks.filter((item: any) => item.status === 'not_applicable' && item.reason === 'tacet_rest').length, 3);
   lead.notes = lead.notes.map((n) => n.start >= 24
     ? { ...n, pitch: n.pitch + 12, length: 1, start: n.start + (n.start % 3) * 0.125 } : n);
   const improved = await svc.invoke('music_analyze', { mode: 'form_audit', sections });
-  assert.ok(!improved.flag_codes.includes('missing_lead_register_contrast'));
-  assert.equal(improved.lead_checks.find((item: any) => item.code === 'lead_no_breathing_phrases' &&
-    item.section_ids[0] === 'solo')?.status, 'passed');
-  assert.equal(improved.lead_checks.find((item: any) => item.code === 'monotonous_lead_melody' &&
-    item.section_ids[0] === 'solo')?.status, 'passed');
+  assert.deepEqual(improved.flag_codes, []);
+  assert.ok(observed(improved, 'phrase_gaps').rest_ratio > 0);
+  assert.ok(observed(improved, 'pattern_repetition').repeated_pattern_count < 3);
+  assert.equal(observed(improved, 'register_shift').directed_quartile_shifts[1], 12);
   state.tracks = [];
   const noLead = await svc.invoke('music_analyze', { mode: 'form_audit', sections });
   assert.ok(noLead.lead_checks.every((item: any) => item.status === 'not_applicable' && item.reason === 'no_lead_track'));
 });
 
-test('I10 boundary audit uses local attacks, sounding intersections, and directional CC11 per track and channel', () => {
+test('I10 boundary contrast and sustained notes remain measurable without requiring CC11 or fills', () => {
   const notes = [
     note(60, 0, 8, 48), note(60, 8, 4, 48), note(60, 12, 4, 48),
     ...Array.from({ length: 32 }, (_, i) => note(65, 16 + i * 0.5, 0.4, 108)),
@@ -591,27 +591,18 @@ test('I10 boundary audit uses local attacks, sounding intersections, and directi
   const sections = [{ name: 'A', start_bar: 0, end_bar: 4 }, { name: 'B', start_bar: 4, end_bar: 8 }];
   const track: TrackSummary = { kind: 'midi', track_id: 'piano', notes, cc: [] };
   const summary: SessionSummary = { timeline, session_id: 'test', revision: 0, dirty: false, tracks: [track] };
-  const flagged = () => analyzeFormAudit(summary, { sections }).flag_codes.includes('abrupt_section_boundary');
-  assert.equal(flagged(), true);
-  track.cc = [cc11(13, 30), cc11(14, 58), cc11(15, 80)];
-  assert.equal(flagged(), false);
+  const inspect = () => {
+    const result = analyzeFormAudit(summary, { sections });
+    assert.deepEqual(result.flag_codes, []);
+    return result.per_section;
+  };
+  assert.deepEqual(inspect().map(s => s.mean_velocity), [48, 108]);
   track.cc = [cc11(13, 80), cc11(14, 58), cc11(15, 30)];
-  assert.equal(flagged(), true);
-  track.cc = [cc11(13, 30), cc11(15, 80, 1)];
-  assert.equal(flagged(), true);
-  track.cc = [cc11(13, 30), cc11(14, 80), cc11(15, 32)];
-  assert.equal(flagged(), true);
-  track.cc = [cc11(1, 30), cc11(4, 80)];
-  assert.equal(flagged(), true);
+  assert.deepEqual(inspect().map(s => s.cc_count), [3, 0]);
   track.notes = [...notes, note(55, 10, 8, 48)];
-  assert.equal(flagged(), false);
-  track.notes = [...notes.filter((n) => n.start !== 8 && n.start !== 12), note(60, 8, 8, 48)];
-  assert.equal(flagged(), true, 'a note starting before the local window fills the gap up to the boundary');
-  track.notes = notes.map((n) => n.start === 12 ? { ...n, length: 2 } : n);
-  assert.equal(flagged(), false, 'a real two-beat break before the section softens the boundary');
-  track.notes = [...notes.filter((n) => n.start < 12 || n.start >= 16), ...notes.filter((n) => n.start >= 16 && n.start < 20)
-    .map((n) => ({ ...n, start: n.start - 4 }))];
-  assert.equal(flagged(), false, 'matching energy near the boundary overrides the whole-section difference');
+  assert.equal(inspect()[1]!.texture.sustained_in, 1);
+  track.notes = [...notes.filter(n => n.start !== 8 && n.start !== 12), note(60, 8, 8, 48)];
+  assert.equal(inspect()[1]!.texture.sustained_in, 0);
 });
 
 test('I10 real Engine reads back jazz accompaniment and glue with the same MCP tool names', async (t) => {

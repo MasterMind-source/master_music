@@ -561,8 +561,7 @@ async function runSong(song: Song, runRoot: string, profile: Awaited<ReturnType<
     const chorusStems = await call("analyze", "music_analyze", { mode: "stem_audit", section_id: stringsSections[1]!.id });
     const form = await call("analyze", "music_analyze", { mode: "form_audit", sections, artifact: wav });
     assert.ok(form.wav_analyzed && Number.isFinite(form.macro_metrics.chorus_vs_verse_delta_db));
-    const abrupt = form.diagnostic_flags.filter(({ code }: Body) => code === "abrupt_section_boundary");
-    assert.deepEqual(abrupt.flatMap(({ boundary_bars }: Body) => boundary_bars), [], "form_audit abrupt section boundaries");
+    assert.deepEqual(form.flag_codes, [], "form audit must have no technical failures");
     assert.ok(Number.isFinite(symbolic.ctnctr) && Number.isFinite(symbolic.pcs));
     const lil = symbolic.lil_warnings.filter(({ code }: Body) => code === "lil_actual_warning");
     assert.equal(lil.length, 0, "actual low-interval-limit warnings");

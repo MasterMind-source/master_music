@@ -136,6 +136,8 @@ test('activity-window classifier distinguishes tacet, missing, silent, weak, and
   assert.equal(analyzeStemAudibility(active, resolveSoundboxBalancePolicy().roles.lead!, wav(0)).status, 'silent_signal');
   const role = { pan: 0, depth: 'mid' as const, target_relative_rms_db: -6,
     min_audibility_delta_db: 8, activity_kind: 'sustained' as const };
+  assert.equal(analyzeStemAudibility(active, role, wav(0.0001)).status, 'audible');
+  assert.throws(() => analyzeStemAudibility(active, role), /missing_stem_wav/);
   const weak = analyzeStemAudibility(active, role, wav(0.01), [{
     track_id: 'lead', activity: stemActivityWindows([note(72, 0, 1)], range, 'sustained'), wav: wav(0.8),
   }]);
@@ -304,7 +306,8 @@ test('real Engine calibration deduplicates shared bindings and stem audit cleans
   const audit = await service.invoke('music_analyze', { mode: 'stem_audit', start_bar: 0, end_bar: 1 });
   assert.equal(audit.stems.length, 3);
   assert.ok(audit.stems.some((stem: any) => stem.track_id === guitar && stem.status === 'under_target'));
-  assert.ok(audit.blocking_flags.includes('stem_inaudible'));
+  assert.deepEqual(audit.blocking_flags, []);
+  assert.equal(audit.passed, true);
   assert.ok(audit.suggested_mix_deltas.some((delta: any) => delta.track_id === guitar));
   assert.deepEqual(await fs.readdir(path.join(workspace, '.tmp_stem_audit')), []);
 
@@ -380,12 +383,47 @@ test('I12 Live stem audit refuses a playing transport', {
   }
 });
 
+test('I12 stem audit gates playing transport, silent render and missing binding independently of relative level', async t => {
+  const workspace = await fs.mkdtemp(path.join(os.tmpdir(), 'mi-i12-technical-'));
+  const service = new MusicService({ binary: engineBinary, workspace, engineKind: 'lite' });
+  t.after(async () => { await service.close(); await fs.rm(workspace, { recursive: true, force: true }); });
+  service.adapter.getSessionId = () => 'audit-test';
+  const tracks: TrackSummary[] = [
+    { track_id: 'lead', name: 'Lead', kind: 'midi', role: 'lead',
+      sound_binding: { sound_id: 'piano' }, notes: [note(72, 0, 4)] },
+    { track_id: 'silent', name: 'Silent bass', kind: 'midi', role: 'bass',
+      sound_binding: { sound_id: 'bass' }, notes: [note(48, 0, 4)] },
+    { track_id: 'unbound', name: 'Unbound keys', kind: 'midi', role: 'harmony', notes: [note(60, 0, 4)] },
+  ];
+  let playing = true;
+  let renders = 0;
+  (service.adapter as any).call = async (op: string, body: any = {}) => {
+    if (op === 'transport_get') return { state: playing ? 'playing' : 'stopped' };
+    if (op === 'session_summary') return summary(tracks);
+    if (op === 'export_wav' || op === 'export_stem') {
+      renders++;
+      await fs.writeFile(body.path, wav(body.track_id === 'silent' ? 0 : 0.15));
+      return {};
+    }
+    throw new Error('unexpected operation ' + op);
+  };
+  const audit = () => service.invoke('music_analyze', { mode: 'stem_audit', start_bar: 0, end_bar: 1 });
+  await assert.rejects(audit(), (error: any) => error.code === 'stem_audit_while_playing');
+  assert.equal(renders, 0);
+  playing = false;
+  const result = await audit();
+  assert.equal(result.passed, false);
+  assert.deepEqual(result.blocking_flags, ['stem_silent_signal', 'instrument_missing']);
+  assert.equal(result.stems.find((stem: any) => stem.track_id === 'silent')?.status, 'silent_signal');
+  assert.equal(result.stems.find((stem: any) => stem.track_id === 'unbound')?.has_signal, true);
+});
+
 test('stem audit scans 14 stems individually, keeps factual metrics separate and cleans up on cancellation', async t => {
   const workspace = await fs.mkdtemp(path.join(os.tmpdir(), 'mi-stage2-many-stems-'));
   const service = new MusicService({ binary: engineBinary, workspace, engineKind: 'lite' });
   t.after(async () => { await service.close(); await fs.rm(workspace, { recursive: true, force: true }); });
   const tracks: TrackSummary[] = Array.from({ length: 15 }, (_, i) => ({
-    track_id: 'track-' + i, kind: 'midi', name: 'Track ' + i,
+    track_id: 'track-' + i, kind: 'midi', name: 'Track ' + i, sound_binding: { sound_id: 'piano' },
     role: i === 0 || i === 13 ? 'lead' : i === 14 ? 'strings' : 'harmony',
     notes: [note(60, 0, 4)], cc: [],
   }));
@@ -469,8 +507,9 @@ test('stem audit scans 14 stems individually, keeps factual metrics separate and
     [evidence_layer, start_hz, end_hz]), [['fact', 250, 800], ['fact', 2000, 6000]]);
   assert.ok(first.band_overlap.every(({ pairs }: any) => pairs.length === 5 &&
     pairs.every(({ track_ids }: any) => !track_ids.includes('track-14'))));
-  assert.equal(first.passed, false);
-  assert.ok(first.blocking_flags.includes('stem_inaudible'));
+  assert.equal(first.passed, true);
+  assert.deepEqual(first.blocking_flags, []);
+  assert.equal(first.stems.find((s: any) => s.track_id === 'track-1').status, 'under_target');
   antiphase = true;
   exported = scanned = 0;
   const second = await audit();

@@ -1,10 +1,6 @@
-import { truncateSkillText } from "../../music_agent_core/packages/pi-core/src/skills.ts";
+import { truncateSkillText, compactToolPayload, foldHistoricalToolMessages } from "../../music_agent_core/index.ts";
 import { randomUUID } from "node:crypto";
 import { readFile, rename, rm, writeFile } from "node:fs/promises";
-import {
-  compactToolPayload,
-  foldHistoricalToolMessages,
-} from "../../music_agent_core/packages/pi-core/src/context-optimizer.ts";
 import type { ContextUsage, EditorSelection, ManualEdit, TurnOutcome } from "./sync-types.ts";
 import type { Operation } from "./chat-verification.ts";
 

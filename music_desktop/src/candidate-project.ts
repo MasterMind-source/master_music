@@ -3,17 +3,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { open, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
-  McpCapabilityPort,
-  type StdioMcpClient,
-} from "../../music_agent_core/packages/integration-port/src/mcp-client.ts";
-import {
-  MusicInvariantsMemory,
-  type MusicInvariantsSnapshot,
-} from "../../music_agent_core/packages/music-domain/src/music-memory.ts";
-import { createCandidateSession } from "../../music_agent_core/packages/pi-core/src/project-session.ts";
-import { groupMemory } from "../../music_agent_core/packages/pi-core/src/memory-sync.ts";
-import { groupLocks } from "../../music_agent_core/packages/pi-core/src/lock-guard.ts";
-import { capabilityResultBody } from "../../music_agent_core/packages/pi-core/src/tool-executor.ts";
+  McpCapabilityPort, type StdioMcpClient, MusicInvariantsMemory, type MusicInvariantsSnapshot,
+  createCandidateSession, groupMemory, groupLocks, capabilityResultBody,
+} from "../../music_agent_core/index.ts";
 import { runProgram } from "./ptc.ts";
 import { readJson, writeJsonAtomic } from "./context-manager.ts";
 

@@ -89,7 +89,7 @@ test("V2.3a shared reducer advances MIDI and batch chords, deduplicates results 
   await call("music_analyze", "analyze", auditParams, { ...audit, revision: 4 });
   assert.equal(memory.snapshot().revision, 5);
   assert.equal(memory.snapshot().audit_revision, undefined);
-  assert.match(SECTION_REUSE_GUIDANCE, /accompaniment track_ids.*Lead melody independently/u);
+  assert.match(SECTION_REUSE_GUIDANCE, /accompaniment track_ids.*exclude the Lead.*unchanged/u);
   assert.ok(new SectionChunkPlanner(8, sections).nextRecommendedChunk());
 });
 

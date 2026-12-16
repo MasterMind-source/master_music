@@ -21,11 +21,11 @@ import {
   resolveModelLimits,
   sanitizeMessagesForRequest,
 } from "./context-manager.ts";
-import { verifySkillMessages } from "../../music_agent_core/packages/pi-core/src/skills.ts";
+import {
+  verifySkillMessages, AUDIO_READING_GUIDANCE, COMPOSITION_GUIDANCE, ARRANGEMENT_GUIDANCE,
+  SECTION_REUSE_GUIDANCE,
+} from "../../music_agent_core/index.ts";
 import { compactHistory, foldCompletedTurns, foldOlderTurns, shortenToolResult } from "./context-optimizer.ts";
-import { AUDIO_READING_GUIDANCE } from "../../music_agent_core/packages/pi-core/src/workbench-commands.ts";
-import { COMPOSITION_GUIDANCE, ARRANGEMENT_GUIDANCE } from "../../music_agent_core/packages/music-domain/src/composition-guidance.ts";
-import { SECTION_REUSE_GUIDANCE } from "../../music_agent_core/packages/music-domain/src/section-planner.ts";
 import { modelThinking } from "./composer-options.ts";
 import { confirmedGainReply, exactGainEdit } from "./chat-verification.ts";
 import { REPLY_STYLES, resolveReplyStyle } from "./reply-styles.ts";
@@ -129,7 +129,7 @@ function systemPrompt(style, focused = false, readOnly = false, ptc = true, comp
     ...(creationMode === "guided"
       ? ["引导追问模式：仅在新创作且关键音乐方向尚未明确时先不要编辑工程。提出 2–4 个聚焦的音乐问题，并用通俗听感语言说明各选项会怎样改变音乐；若用户尚未明确作品形态，首轮务必确认「纯器乐编曲 vs 带人声主旋律/歌词歌曲」（清晰区分歌词文本、MIDI 声乐旋律参考线与本机无真人人声合成的边界，说明两者在主旋律完整性与伴奏留白上的差异）。用户确认方向或要求直接开始后，即按确认的方向完整创作，同时遵守当前回合的编辑权限。"]
       : composing
-        ? ["自由直写模式：除非用户明确要求歌词或人声旋律，默认按完整纯器乐编曲直接创作（不强行写歌词，也不留空洞待填词的伴奏空壳），确保主旋律连贯完整、跨小节织体自然延续且段落动态推进鲜明。"]
+        ? ["自由直写模式：除非用户明确要求歌词或人声旋律，默认按完整纯器乐编曲直接创作，由音乐意图决定主奏、织体与段落走向。"]
         : []),
     ...(readOnly ? ["本轮仅提供建议。可以查询工程状态，请用文字说明建议，不要调用会写入或修改工程的工具。"] : []),
     "回复风格\n" + instruction,

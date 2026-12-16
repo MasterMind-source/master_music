@@ -7,7 +7,7 @@ import { pipeline } from "node:stream/promises";
 import type { ReadableStream } from "node:stream/web";
 import { extract } from "tar";
 import xz from "xz-decompress";
-import { downloadSound } from "../../music_agent_core/packages/pi-core/src/sound-download.ts";
+import { downloadSound } from "../../music_agent_core/index.ts";
 import type { CatalogSound } from "./desktop-types";
 
 type SoundArchive = { member: string; bytes: number };

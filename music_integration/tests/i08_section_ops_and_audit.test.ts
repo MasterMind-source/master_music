@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { copySectionEvents, generateTransitionEvents } from '../packages/core/music-transforms.js';
+import { BUILTIN_FORMS } from '../packages/core/form-engine.js';
 import { analyzeFormAudit } from '../packages/core/analysis.js';
 import { SessionSummary } from '../packages/core/contracts.js';
 import { MusicService } from '../packages/mcp-server/tools.js';
@@ -356,8 +357,14 @@ test('I08-Group3 unit: form_audit 6/8 WAV slicing accuracy & reverb-tail exclusi
   assert.ok(!audited.flag_codes.includes('chorus_not_elevated'));
 });
 
-test('I08-Group4 unit: form_audit accurately detects all 6 negative diagnostic counterexamples', () => {
-  // Counterexample A: flat_energy_curve + static_instrumentation + monotonous_loop_copy + chorus_not_elevated
+test('built-in forms allow unadorned boundaries without default fills or crashes', () => {
+  const sections = BUILTIN_FORMS.flatMap(form => form.sections);
+  assert.ok(sections.some(s => s.transition_out === 'none'));
+  assert.ok(sections.every(s => !['drum_fill', 'cymbal_crash'].includes(s.transition_out ?? '')));
+  assert.ok(sections.every(s => !s.relation_to?.variation_hint?.includes('extra_percussion')));
+});
+
+test('I08-Group4 unit: repetition and abrupt changes are facts, not repair flags', () => {
   const loopNotes = [];
   for (let sec = 0; sec < 3; sec += 1) {
     const baseBeat = sec * 16;
@@ -380,13 +387,25 @@ test('I08-Group4 unit: form_audit accurately detects all 6 negative diagnostic c
       { id: 'chorus_1', name: 'Chorus 1', role: 'chorus', start_bar: 8, end_bar: 12, energy_target: 0.92 },
     ],
   });
-  assert.ok(flatAudit.flag_codes.includes('flat_energy_curve'), `missing flat_energy_curve in ${flatAudit.flag_codes}`);
-  assert.ok(flatAudit.flag_codes.includes('static_instrumentation'), `missing static_instrumentation in ${flatAudit.flag_codes}`);
-  assert.ok(flatAudit.flag_codes.includes('monotonous_loop_copy'), `missing monotonous_loop_copy in ${flatAudit.flag_codes}`);
-  assert.ok(flatAudit.flag_codes.includes('chorus_not_elevated'), `missing chorus_not_elevated in ${flatAudit.flag_codes}`);
+  assert.deepEqual(flatAudit.flag_codes, []);
+  assert.deepEqual(flatAudit.diagnostic_flags, []);
+  assert.equal(flatAudit.macro_metrics.instrumentation_change_count, 0);
+  assert.equal(flatAudit.macro_metrics.section_similarity_matrix[0]![1], 1);
+  assert.equal(flatAudit.macro_metrics.chorus_vs_verse_density_ratio, 1);
+  assert.ok(!Object.keys(flatAudit.macro_metrics).some(key => key.startsWith('energy_curve')));
+  for (const section of flatAudit.per_section) {
+    assert.equal('measured_energy' in section, false);
+    assert.equal(section.mean_velocity, 80);
+    assert.equal(section.notes_per_bar, 2);
+    assert.deepEqual(section.active_tracks, ['tr1']);
+  }
+  const render = (amp: number) => analyzeFormAudit(flatSummary, {
+    sections: [{ name: 'Intro', start_bar: 0, end_bar: 1 }],
+    wavBuffer: makeSineWav([{ durationSec: 3, amp }]),
+  });
+  assert.deepEqual(render(0).flag_codes, ['all_silent']);
+  assert.deepEqual(render(0.0001).flag_codes, []);
 
-  // Counterexample B: low_motif_coherence (Chorus 1 vs Chorus 2 completely unrelated pitch classes & rhythm)
-  // + abrupt_section_boundary (huge energy jump with zero fill, zero rest, zero CC11)
   const disjointSummary: SessionSummary = {
     session_id: 'disjoint-test',
     revision: 1,
@@ -434,11 +453,9 @@ test('I08-Group4 unit: form_audit accurately detects all 6 negative diagnostic c
       },
     ],
   });
-  assert.ok(disjointAudit.flag_codes.includes('low_motif_coherence'), `missing low_motif_coherence in ${disjointAudit.flag_codes}`);
-  assert.ok(
-    disjointAudit.flag_codes.includes('abrupt_section_boundary'),
-    `missing abrupt_section_boundary in ${disjointAudit.flag_codes}`,
-  );
+  assert.deepEqual(disjointAudit.flag_codes, []);
+  assert.deepEqual(disjointAudit.per_section[1]!.texture.entering, ['tr_drums']);
+  assert.ok(disjointAudit.macro_metrics.section_similarity_matrix[1]![2]! < 0.35);
 });
 
 test('desktop copies only named tracks and requires a choice only for occupied destinations', async (t) => {

@@ -63,7 +63,8 @@ test("A13-1: SectionChunkPlanner rejects invalid/overlapping/out-of-bounds secti
   const planner = new SectionChunkPlanner(48, SAMPLE_48_SECTIONS, undefined, { anchorSectionId: "chorus_1" });
   assert.equal(planner.anchorSectionId, "chorus_1");
 
-  // 1st recommended step must be the anchor section
+  assert.equal(planner.nextRecommendedChunk()?.chunk.id, "intro");
+  // Anchor-first remains available by explicit choice.
   const step1 = planner.nextRecommendedChunk("anchor_first");
   assert.equal(step1?.chunk.id, "chorus_1");
   assert.equal(step1?.recommended_action, "compose_anchor");
@@ -115,10 +116,13 @@ test("A13-2: FullSongStateMachine transitions deterministically through anchor -
   sm.onTransitionApplied(mem);
   assert.equal(sm.currentStage, "form_audit_required");
 
-  // Audit finds flat energy -> repair_pending
+  // Legacy aesthetic warnings cannot reopen a complete form.
   sm.onFormAudited(["flat_energy_curve"], mem);
+  assert.equal(sm.currentStage, "locked_export");
+  assert.deepEqual(sm.snapshot().last_audit_flags, []);
+  sm.onFormAudited(["stem_silent_signal", "flat_energy_curve", "binding_mismatch"], mem);
   assert.equal(sm.currentStage, "repair_pending");
-  assert.ok(sm.toGuidanceLine()?.includes("repair_flags=[flat_energy_curve]"));
+  assert.ok(sm.toGuidanceLine()?.includes("repair_flags=[stem_silent_signal,binding_mismatch]"));
 
   // Repair passes audit -> locked_export
   sm.onFormAudited([], mem);
@@ -290,7 +294,8 @@ test("A13-5: V2.3 schemas, syncMusicMemoryFromResult, compactToolPayload & condi
   });
   const guide = buildFullSongContextGuidance(fullMem);
   assert.ok(guide?.includes("director_stage=blueprint_loaded"));
-  assert.ok(guide?.includes("Chorus 1[12-20]:compose_anchor"));
+  assert.doesNotMatch(guide!, /next=|compose_anchor|apply_transition|lead_melody/);
+  assert.match(guide!, /跳步.*留白.*做减法.*原样保留.*直接结束/);
 
   // compactToolPayload preserves form_audit summary & drops pitch_class_histogram
   const compactAudit = compactToolPayload("music_analyze", {
@@ -300,7 +305,7 @@ test("A13-5: V2.3 schemas, syncMusicMemoryFromResult, compactToolPayload & condi
     wav_analyzed: true,
     flag_codes: ["flat_energy_curve"],
     diagnostic_flags: [{ code: "flat_energy_curve", severity: "warning", message: "flat" }],
-    macro_metrics: { energy_curve_std: 0.02 },
+    macro_metrics: { instrumentation_change_count: 0 },
     per_section: [
       {
         id: "verse_1",
@@ -308,7 +313,7 @@ test("A13-5: V2.3 schemas, syncMusicMemoryFromResult, compactToolPayload & condi
         role: "verse",
         start_bar: 0,
         end_bar: 8,
-        measured_energy: 0.5,
+        notes_per_bar: 3, mean_velocity: 28,
         active_tracks: ["tr1"],
         pitch_class_histogram: [0.1, 0.2, 0.3],
       },
@@ -317,6 +322,9 @@ test("A13-5: V2.3 schemas, syncMusicMemoryFromResult, compactToolPayload & condi
   assert.deepEqual(compactAudit.flag_codes, ["flat_energy_curve"]);
   assert.deepEqual(compactAudit.texture_contrast, { min_active_tracks: 1, max_active_tracks: 2 });
   assert.equal("pitch_class_histogram" in compactAudit.per_section[0], false);
+  assert.equal(compactAudit.per_section[0].notes_per_bar, 3);
+  assert.equal(compactAudit.per_section[0].mean_velocity, 28);
+  assert.equal("measured_energy" in compactAudit.per_section[0], false);
 
   const compactBatch = compactToolPayload("music_batch", {
     status: "succeeded",
@@ -392,4 +400,16 @@ test("A13-6: TUI /form and /lock section commands work end-to-end with MusicInva
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("A13 sync preserves technical failures but ignores legacy form warnings without any transition", () => {
+  const sections = [{ name: "Solo", start_bar: 0, end_bar: 4, status: "drafted" as const }];
+  const memory = new MusicInvariantsMemory().setSections(sections);
+  const audit = (flag_codes: string[]) => syncMusicMemoryFromResult(memory,
+    { session_id: "s", revision: 2, flag_codes, per_section: sections }, "music_analyze", { mode: "form_audit" });
+  audit(["all_silent", "chorus_not_elevated"]);
+  assert.equal(memory.snapshot().song_stage, "repair_pending");
+  audit(["static_instrumentation", "lead_no_breathing_phrases", "stem_inaudible", "unfamiliar_warning"]);
+  assert.equal(memory.snapshot().song_stage, "locked_export");
+  assert.equal(memory.snapshot().sections[0]?.status, "verified");
 });

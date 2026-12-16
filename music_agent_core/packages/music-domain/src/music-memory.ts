@@ -108,7 +108,8 @@ function sectionProgress(section: SectionAnchor): NonNullable<SectionAnchor["pro
   if (section.accompaniment_done === undefined && section.lead_done === undefined) {
     return previous === "drafted" || previous === "verified" ? previous : "pending";
   }
-  if (!section.accompaniment_done || (sectionNeedsLead(section) && !section.lead_done)) return "pending";
+  const leadOnly = section.active_roles?.length === 1 && section.active_roles[0] === "lead";
+  if ((!leadOnly && !section.accompaniment_done) || (sectionNeedsLead(section) && !section.lead_done)) return "pending";
   return previous === "verified" ? "verified" : "drafted";
 }
 

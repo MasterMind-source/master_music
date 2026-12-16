@@ -205,7 +205,7 @@ function compactBatchPayload(payload: Record<string, unknown>): Record<string, u
         name: s?.name,
         start_bar: s?.start_bar,
         end_bar: s?.end_bar,
-        measured_energy: s?.measured_energy, texture:s?.texture,
+        notes_per_bar: s?.notes_per_bar, mean_velocity: s?.mean_velocity, texture: s?.texture,
         active_tracks: Array.isArray(s?.active_tracks) ? s.active_tracks.length : undefined,
         ...(s?.wav_metrics ? { rms_dbfs: s.wav_metrics.rms_dbfs } : {}),
       }));
@@ -498,7 +498,6 @@ function compactAnalysis(payload: Record<string, unknown>): Record<string, unkno
       start_bar: s?.start_bar,
       end_bar: s?.end_bar,
       energy_target: s?.energy_target,
-      measured_energy: s?.measured_energy,
       texture: s?.texture,
       active_tracks: s?.active_tracks,
       note_count: s?.note_count,

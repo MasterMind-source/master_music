@@ -10,39 +10,28 @@ export { bindOperation } from "./desktop-ledger.ts";
 import { isReferenceMeter } from "./desktop-types.js";
 import { execFile, spawn } from "node:child_process";
 import { classifyExportError, encodeExportMp3, ExportAudioError, nativeAudioFFmpeg, probeMp3Encoder, type AudioClipRange, type ListeningAudioSource, type ListeningSource } from "./native-audio.ts";
-export { copyProjectSkills, createSkillStore } from "../../music_agent_core/packages/pi-core/src/skills.ts";
+export { copyProjectSkills, createSkillStore } from "../../music_agent_core/index.ts";
 import { PreviewFile, type PreviewAudio, type ReferenceAudioType } from "./preview-file.ts";
-import { amtCacheDirectory, openCachedStem } from "../../music_integration/packages/core/amt-cache.ts";
-import type { AudioReferenceBundle, ReferenceBundle } from "../../music_integration/packages/core/reference-bundle.ts";
-import { hasReferenceHarmonyEvidence } from "../../music_integration/packages/core/reference-facts.ts";
-import { MidiStagingStore, type StagedMidi } from "../../music_integration/packages/core/midi-staging.ts";
-import { parseMidiBuffer } from "../../music_integration/packages/core/midi-io.ts";
+import {
+  amtCacheDirectory, openCachedStem, type AudioReferenceBundle, type ReferenceBundle,
+  hasReferenceHarmonyEvidence, MidiStagingStore, type StagedMidi, parseMidiBuffer,
+  sendLevelPatch,
+} from "../../music_integration/index.ts";
 import type { MidiImportDraft, MidiImportPreview, MidiImportResult, MidiPreviewOptions } from "./desktop-types.ts";
 import { barAt, barBeat, beatSeconds, secondsBeat, projectBars, listenDuration, type ProjectExtent } from "./transport.ts";
 import type { AmtStatus, ReferenceAsset, ReferenceBundleEntry, ReferenceImportInput, ReferenceImportReceipt, ReferenceSkillDraft, ReferenceSourceMode, ReferenceStem, BassPreviewReport, ExportFormat, ExportResult, MasterReading, LocalSound, ReferenceCalibrationInput, ReferenceDraft, ReferenceHarmonyChoice, ReferenceHarmonySource, ReferenceRange, ReferenceReading, Summary } from "./desktop-types.ts";
 import { catalogSound, downloadCatalogSound } from "./sound-library.ts";
 export { soundLibraryCatalog } from "./sound-library.ts";
 import {
-  WorkbenchCommands,
-  WORKBENCH_COMMANDS,
-} from "../../music_agent_core/packages/pi-core/src/workbench-commands.ts";
-import { AudioReadingStore, type AudioReadingOverrides } from "../../music_agent_core/packages/runtime-core/src/audio-reading-store.ts";
-import { WorkbenchStateStore } from "../../music_agent_core/packages/runtime-core/src/workbench-state.ts";
+  WorkbenchCommands, WORKBENCH_COMMANDS, AudioReadingStore, type AudioReadingOverrides,
+  WorkbenchStateStore, isReadOnlyMusicTool, normalizeBatchSteps, createProjectSession,
+  MusicInvariantsMemory, capabilityResultBody, createMusicToolExecutor,
+  buildFullSongContextGuidance, isWorkspaceRelativePath, type CapabilityRequest,
+  McpCapabilityPort, StdioMcpClient,
+} from "../../music_agent_core/index.ts";
 import { createDesktopChat, refineWithAgent } from "./chat-service.ts";
 import { emptyPendingEdits, readJson, writeJsonAtomic, type ChatConfig, type PendingEdits } from "./context-manager.ts";
 import type { EditorSelection, ChatToolEvent, LockScopeInput, ManualEdit, ProjectResultSnapshot, SyncState, VelocityEditResult } from "./sync-types.ts";
-import { isReadOnlyMusicTool } from "../../music_agent_core/packages/pi-core/src/tool-read-policy.ts";
-import { normalizeBatchSteps } from "../../music_agent_core/packages/pi-core/src/context-optimizer.ts";
-import { createProjectSession } from "../../music_agent_core/packages/pi-core/src/project-session.ts";
-import { MusicInvariantsMemory } from "../../music_agent_core/packages/music-domain/src/music-memory.ts";
-import { capabilityResultBody, createMusicToolExecutor } from "../../music_agent_core/packages/pi-core/src/tool-executor.ts";
-import { buildFullSongContextGuidance } from "../../music_agent_core/packages/pi-core/src/memory-sync.ts";
-import { isWorkspaceRelativePath } from "../../music_agent_core/packages/runtime-core/src/local-player.ts";
-import type { CapabilityRequest } from "../../music_agent_core/packages/integration-port/src/index.ts";
-import {
-  McpCapabilityPort,
-  StdioMcpClient,
-} from "../../music_agent_core/packages/integration-port/src/mcp-client.ts";
 import { constants, writeFileSync, rmSync, existsSync } from "node:fs";
 import {
   copyFile,
@@ -2003,13 +1992,8 @@ export async function openTask(
       return state;
     },
     async sendLevel(track_id: string, bus_id: string, db: number | null, revision: number) {
-      const state = await summary() as Summary;
-      if (state.revision !== revision) throw Error("stale_expected_revision");
-      if (state.schema_version !== "2.0") throw Error("mix_buses_v1_required");
-      // A composite replaces the entire send list. Preserve all other edges.
-      const sends = (state.mix_buses?.sends ?? []).filter(s => s.track_id !== track_id || s.bus_id !== bus_id);
-      if (db !== null) sends.push({ track_id, bus_id, gain_db: db });
-      const result = await call("music_mix", { action: "mix_composite", sends }, revision);
+      const patch = sendLevelPatch(await summary() as Summary, revision, { track_id, bus_id, gain_db: db });
+      const result = await call("music_mix", patch, revision);
       await saveManualEdit(result, "Send " + bus_id + " · " + (db === null ? "关闭" : db + " dB"), track_id);
     },
     async clearSolo(revision: number) {

@@ -250,7 +250,8 @@ test("A16 stem audit is recovery-gated and successful audits refresh Anchor evid
   const firstAudit = harness(MusicInvariantsMemory.fromSnapshot({ ...memory.snapshot(), anchor_gate: undefined }));
   await firstAudit.call("music_analyze", auditParams, { ...audit, passed: false, blocking_flags: ["master_clipping"] });
   assert.equal(firstAudit.memory.snapshot().anchor_gate?.passed, false);
-  assert.equal(new FullSongOrchestrator().planNextStep(firstAudit.memory)?.action, "stem_audit");
+  assert.equal(firstAudit.memory.snapshot().song_stage, "repair_pending");
+  assert.equal(new FullSongOrchestrator().planNextStep(firstAudit.memory)?.section.id, "later");
   assert.match(buildFullSongContextGuidance(firstAudit.memory) ?? "", /master_clipping/u);
 });
 
@@ -291,19 +292,28 @@ test("A16 MIDI evidence warnings do not create repair_pending and tool surface s
   assert.equal(isReadOnlyMusicTool("music_sound", { action: "calibrate" }), true);
 });
 
-test("A16 orchestrator blocks non-Anchor progression for failed or stale gates", () => {
-  const failed = memoryWithGate();
-  failed.setAnchorGate({ ...failed.snapshot().anchor_gate!, passed: false, blocking_flags: ["master_clipping"] });
-  const first = new FullSongOrchestrator().planNextStep(failed, "linear");
-  assert.equal(first?.section.id, "anchor");
-  assert.match(first?.guidance ?? "", /master_clipping/u);
+test("A16 failed or stale Anchor evidence never dictates section order", () => {
+  const memory = memoryWithGate();
+  memory.setAnchorGate({ ...memory.snapshot().anchor_gate!, passed: false, blocking_flags: ["master_clipping"] });
+  const director = new FullSongOrchestrator();
+  assert.equal(director.planNextStep(memory)?.section.id, "later");
+  assert.match(buildFullSongContextGuidance(memory)!, /master_clipping/u);
+  memory.bindSession("session-a", 8);
+  assert.equal(director.planNextStep(memory)?.section.id, "later");
+  assert.doesNotMatch(buildFullSongContextGuidance(memory)!, /master_clipping|stem_audit|next=/u);
+  memory.setAnchorGate({ ...memory.snapshot().anchor_gate!, midi_revision: 8, audio_revision: 8, session_id: "another-session" });
+  assert.equal(director.planNextStep(memory)?.section.id, "later");
+  assert.doesNotMatch(buildFullSongContextGuidance(memory)!, /master_clipping/u);
+});
 
-  const stale = memoryWithGate();
-  stale.bindSession("session-a", 8);
-  const step = new FullSongOrchestrator().planNextStep(stale, "linear");
-  assert.equal(step?.section.id, "anchor");
-  assert.equal(step?.action, "stem_audit");
-  assert.match(step.guidance, /MIDI evidence/u);
-  stale.setAnchorGate({ ...stale.snapshot().anchor_gate!, midi_revision: 8, audio_revision: 8, session_id: "another-session" });
-  assert.equal(new FullSongOrchestrator().planNextStep(stale)?.action, "stem_audit");
+test("A16 legacy quiet-stem verdicts are advisory, silent signal remains a repair", async () => {
+  const { memory, call } = harness(memoryWithGate());
+  const audit = (flag: string) => call("music_analyze", { mode: "stem_audit" },
+    { session_id: "session-a", revision: 7, passed: false, blocking_flags: [flag], range: { start_bar: 0, end_bar: 4 } });
+  await audit("stem_inaudible");
+  assert.notEqual(memory.snapshot().song_stage, "repair_pending");
+  assert.deepEqual(memory.snapshot().anchor_gate?.blocking_flags, []);
+  await audit("stem_silent_signal");
+  assert.equal(memory.snapshot().song_stage, "repair_pending");
+  assert.match(buildFullSongContextGuidance(memory)!, /stem_silent_signal/u);
 });

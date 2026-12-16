@@ -834,7 +834,8 @@ test("guided and direct composition prompts distinguish vocals and preserve phra
   assert.match(guided, /引导追问模式.*纯器乐编曲 vs 带人声主旋律\/歌词歌曲.*MIDI 声乐旋律参考线/);
   assert.match(direct, /自由直写模式.*除非用户明确要求歌词或人声旋律.*默认按完整纯器乐编曲/);
   for (const prompt of [guided, direct]) {
-    assert.match(prompt, /乐句连贯性与跨小节织体延续.*4–8 小节呼吸弧线/);
+    assert.match(prompt, /跳步.*留白.*做减法.*原样保留.*直接结束/);
+    assert.doesNotMatch(prompt, /4–8 小节呼吸弧线|compose the anchor first|先写伴奏/);
   }
 });
 

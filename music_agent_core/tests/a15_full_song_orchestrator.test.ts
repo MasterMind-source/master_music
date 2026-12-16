@@ -89,13 +89,14 @@ test("A15 generic planning uses anchor-first or linear order and keeps section L
   const mem = new MusicInvariantsMemory().setSections(blueprint.sections).setActiveForm("jazz_aaba", "chorus");
   const strategy = new GenericArrangementStrategy();
   assert.equal(strategy.planNextStep(mem, "linear")?.section.id, "intro");
-  assert.equal(strategy.planNextStep(mem)?.section.id, "chorus");
+  assert.equal(strategy.planNextStep(mem)?.section.id, "intro");
+  assert.equal(strategy.planNextStep(mem, "anchor_first")?.section.id, "chorus");
   mem.markSectionPart("chorus", "accompaniment");
-  const lead = strategy.planNextStep(mem);
+  const lead = strategy.planNextStep(mem, "anchor_first");
   assert.equal(lead?.stage, "lead_melody");
   assert.equal(lead?.melody_directive?.melody_mode, "new_theme");
   mem.upsertMotif({ motif_id: "theme", section_id: "chorus", role: "lead", summary: "Rising fourth" });
-  assert.equal(strategy.planNextStep(mem)?.motifs?.[0]?.motif_id, "theme");
+  assert.equal(strategy.planNextStep(mem, "anchor_first")?.motifs?.[0]?.motif_id, "theme");
   mem.markSectionPart("chorus", "lead");
   mem.updateSectionStatus("intro", "drafted");
   const reuse = strategy.planNextStep(mem);
@@ -107,8 +108,10 @@ test("A15 generic planning uses anchor-first or linear order and keeps section L
   mem.markSectionPart("solo", "accompaniment");
   assert.deepEqual(strategy.planNextStep(mem)?.melody_directive, blueprint.sections[3]?.melody_directive);
   mem.markSectionPart("solo", "lead");
+  assert.equal(strategy.planNextStep(mem), undefined);
+  mem.setSections(mem.snapshot().sections.map((s, i) => ({ ...s, transition_out: i === 1 ? "cc11_swell" : "none" })));
   assert.equal(strategy.planNextStep(mem)?.stage, "transition");
-  mem.recordTransition("intro-chorus", 8);
+  assert.equal(strategy.planNextStep(mem)?.params?.kind, "cc11_swell");
   assert.equal(strategy.planNextStep(mem)?.params?.boundary_bar, 16);
 });
 
@@ -347,7 +350,7 @@ test("A15 executor applies authoritative locks, preserves Lead, and derives comp
   assert.equal(chorus.lead_done, undefined);
   assert.equal(chorus.status, "pending");
   assert.equal(canAuditSections(memory.snapshot().sections), false);
-  assert.match(buildFullSongContextGuidance(memory) ?? "", /lead_melody.*new_theme/u);
+  assert.doesNotMatch(buildFullSongContextGuidance(memory) ?? "", /lead_melody|next=/u);
   memory.clearLocks();
   await call("music_arrange", "arrange", { action: "edit_midi", track_id: "track-lead", notes: [{ start: 32, length: 1 }] },
     async () => response({ revision: 6, added: 1 }));
@@ -555,4 +558,17 @@ test("A15 an in-flight write blocks arranger switching until the executor settle
   release();
   await write;
   assert.equal(await execute.switchArranger(delegation), true);
+});
+
+test("A15 lead can precede accompaniment and a solo needs no backing", () => {
+  const director = new FullSongOrchestrator();
+  const section = { id: "a", name: "Solo", start_bar: 0, end_bar: 4 };
+  const memory = new MusicInvariantsMemory().setSections([{ ...section, active_roles: ["lead", "bass"] }]);
+  assert.equal(director.planNextStep(memory)?.stage, "lead_melody");
+  memory.markSectionPart("a", "lead");
+  assert.equal(director.planNextStep(memory)?.stage, "accompaniment");
+  memory.setSections([{ ...section, active_roles: ["lead"] }]);
+  memory.markSectionPart("a", "lead");
+  assert.ok(canAuditSections(memory.snapshot().sections));
+  assert.equal(director.planNextStep(memory), undefined);
 });
