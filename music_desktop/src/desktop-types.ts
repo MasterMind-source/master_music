@@ -14,9 +14,12 @@ export type Track = {
   name: string;
   note_count: number;
   mix: { volume_db: number; pan?: number; mute: boolean; solo: boolean };
-  sound_binding?: { sound_id?:string; preset_id: string; midi_channel?: number };
+  missing_dependency?: boolean;
+  sound_binding?: { sound_id?:string; resource_digest?:string; catalog_revision?:number; display_name?:string; availability?:string; preset_id: string; midi_channel?: number };
 };
 export type Summary = {
+  schema_version?: "1.0" | "2.0";
+  catalog_revision?: number;
   edit_history?: { undo: string | null; redo: string | null };
   addedTrack?: string;
   bindError?: string;
@@ -216,6 +219,12 @@ export type BassPreviewReport = {
 };
 export type BassComparison = BassPreviewReport & { originalUrl: string; candidateUrl: string };
 export type LocalSound = {
+  aliases?: string[];
+  tags?: string[];
+  digest?: string;
+  contentSha256?: string;
+  managed?: boolean;
+  opcodeReport?: { ignored: Record<string, number>; partial: boolean };
   id: string;
   name: string;
   format: string;
@@ -322,10 +331,12 @@ export interface Desktop {
   installSound(id: string, sound: string): Promise<string>;
   importSound(id:string): Promise<string | null>;
   importSounds(id: string): Promise<SoundImportResult | null>;
+  renameSound(id:string, sound:string, name:string): Promise<void>;
+  relinkSound(id:string, sound:string): Promise<string | null>;
   removeSound(id:string, sound:string): Promise<void>;
   presets: (
     id: string,
-  ) => Promise<{ id: string; label: string; category: string; source?:string; soundId?:string }[]>;
+  ) => Promise<{ id: string; label: string; category: string; source?:string; soundId?:string; aliases?:string[]; tags?:string[]; contentSha256?:string }[]>;
   command: (id: string, text: string, readOnly?: boolean) => Promise<string>;
   copyText(text: string): Promise<void>;
   chat: (id: string, text: string, style?: ReplyStyleId, turnId?: string, selection?: EditorSelection, readOnly?: boolean, preferences?: TurnPreferences) => Promise<ChatReply | { failure: ChatFailure; text?: string }>;

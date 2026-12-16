@@ -297,14 +297,17 @@ fn sound_roots_header_checks_and_loop_validation_precede_publication() {
     client.ok(json!({"op":"save"}));
     fs::write(root.join("kit/new.sfz"), "<region> sample=tone.wav").unwrap();
     fs::rename(root.join("kit/new.sfz"), root.join("kit/valid.sfz")).unwrap();
+    client.ok(json!({"op":"reopen"}));
     assert_eq!(
-        client.call(json!({"op":"reopen"}))["error_code"],
-        "sound_source_changed"
+        client.ok(json!({"op":"session_summary"}))["tracks"][0]["missing_dependency"],
+        true
     );
+    client.ok(json!({"op":"save"}));
     assert_eq!(
-        client.call(json!({"op":"save"}))["error_code"],
-        "sound_source_changed"
+        client.call(json!({"op":"export_wav","path":"unsafe.wav","end_beat":1}))["error_code"],
+        "missing_dependency"
     );
+    assert!(!root.join("unsafe.wav").exists());
     assert_eq!(
         client.call(json!({"op":"render_bundle","out_dir":"out","end_beat":2.}))["status"],
         "failed"
@@ -663,6 +666,14 @@ fn mixed_pack_renders_and_round_trips_with_optional_sfz_midi_mapping() {
         "presets":[{"preset_id":"sfz.default","bank":130,"program":5}]}));
     assert!(updated["resource"].get("ignored_opcodes").is_none());
     assert_eq!(updated["resource"]["presets"][0]["midi_channel"], 0);
+    // Changed SFZ content requires an explicit replacement before the new mapping is used.
+    assert_eq!(
+        client.call(json!({"op":"export_midi","path":"mapped.mid"}))["error_code"],
+        "missing_dependency"
+    );
+    client.ok(
+        json!({"op":"sound_bind","track_id":"keys","sound_id":"keys","preset_id":"sfz.default"}),
+    );
     client.ok(json!({"op":"export_midi","path":"mapped.mid"}));
     let bytes = fs::read(root.join("mapped.mid")).unwrap();
     let midi = Smf::parse(&bytes).unwrap();

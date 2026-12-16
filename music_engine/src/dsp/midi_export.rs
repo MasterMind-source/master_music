@@ -90,8 +90,11 @@ pub fn encode(p: &Project, c: &Catalog) -> Res<Vec<u8>> {
     encode_project(&crate::model::clips::playback(p), c, None)
 }
 
+fn included(t: &Track, c: &Catalog) -> bool {
+    t.kind == "midi" && !(t.mix.mute && t.sound_binding.as_ref().is_some_and(|b| !c.available(b)))
+}
 fn encode_project(p: &Project, c: &Catalog, end: Option<u32>) -> Res<Vec<u8>> {
-    let midi: Vec<_> = p.tracks.iter().filter(|t| t.kind == "midi").collect();
+    let midi: Vec<_> = p.tracks.iter().filter(|t| included(t, c)).collect();
     let count = u16::try_from(midi.len() + 1).map_err(|_| "midi_export_failed")?;
     let mut event_budget = MAX_EVENTS;
     for t in &midi {
@@ -198,9 +201,7 @@ fn encode_project(p: &Project, c: &Catalog, end: Option<u32>) -> Res<Vec<u8>> {
             events.push((0, 0, meta(0x21, &[port])));
         }
         if let Some(b) = &t.sound_binding {
-            if let Some((bank, program)) =
-                c.resolve(&b.sound_id, &b.preset_id, false)?.midi_program()
-            {
+            if let Some((bank, program)) = c.resolve_bound(b)?.midi_program() {
                 for ch in channels.iter().map(|ch| mapping[*ch as usize]) {
                     events.push((0, 1, vec![0xb0 | ch, 0, (bank >> 7) as u8]));
                     events.push((0, 1, vec![0xb0 | ch, 32, (bank & 127) as u8]));
@@ -461,6 +462,6 @@ pub fn export(
     }
     target.write_bytes(&bytes)?;
     Ok(
-        json!({"artifact":state::artifact(path),"format":1,"ppq":480,"tracks":p.tracks.iter().filter(|t|t.kind=="midi").count()+1,"bytes":bytes.len()}),
+        json!({"artifact":state::artifact(path),"format":1,"ppq":480,"tracks":p.tracks.iter().filter(|t|included(t,c)).count()+1,"bytes":bytes.len()}),
     )
 }

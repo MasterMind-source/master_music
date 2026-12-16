@@ -28,3 +28,5 @@
 根级契约目录解释公开边界；子项目内部文档解释内部实现。发生冲突时，先暂停受影响的跨项目变更，由提供方、消费方和根级协调者共同确认；未批准的提案不能被当作稳定接口使用。
 
 桌面编曲开发版扩展见[片段、事务与音频引用](integration-agent/DESKTOP_EDITS.md)。创作审查见[联合乐句复核](integration-agent/PHRASE_REVIEW.md)与[音源能力查询](integration-agent/SOUND_CAPABILITIES.md)。
+
+v5 批 3 冻结接口见 [工程 2.0](engine-integration/PROJECT_2.md)、[音源身份](engine-integration/SOUND_V2.md)和[候选事务与混音](engine-integration/CANDIDATE_MIX.md)。

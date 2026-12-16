@@ -67,6 +67,7 @@ pub(super) struct Scope<'a> {
     pub environment_roots: &'a [PathBuf],
     // Older SF2 registrations and imports permit aliases within their authorized roots.
     pub allow_leaf_alias: bool,
+    pub managed: bool,
 }
 
 impl Scope<'_> {
@@ -75,6 +76,7 @@ impl Scope<'_> {
         allowed_roots: &[],
         environment_roots: &[],
         allow_leaf_alias: false,
+        managed: false,
     };
 }
 
@@ -103,6 +105,25 @@ pub(super) fn open_authorized_sound_file(
     .map_err(|_| code)?;
     if state::opened_path(&file).map_err(|_| code)? != canonical_path {
         return err(code);
+    }
+    if scope.managed {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if file.metadata().map_err(|_| code)?.nlink() != 1
+                || state::absolute(path)? != canonical_path
+            {
+                return err("sound_source_unsafe");
+            }
+        }
+        #[cfg(windows)]
+        state::require_single_link(&file)?;
+        if path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        {
+            return err("invalid_pack_path_escape");
+        }
     }
     let identity = FileIdentity::read(&file, code)?;
     Ok(AuthorizedFile {

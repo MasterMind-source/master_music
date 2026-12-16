@@ -217,6 +217,13 @@ const builtinGM = "sf2.fluidr3_gm";
 const importedSound = /^desktop\.[0-9a-f-]{36}$/;
 type SoundResource = {
   sound_id: string;
+  display_name?: string;
+  aliases?: string[];
+  content_sha256?: string;
+  resource_digest?: string;
+  managed?: boolean;
+  fork_copy?: boolean;
+  opcode_report?: { ignored: Record<string, number>; partial: boolean };
   name: string;
   format: string;
   availability: string;
@@ -264,6 +271,7 @@ export async function openTask(
   onToolEvent?: (event: ChatToolEvent) => void,
   onSyncChange?: (state: SyncState) => void,
   ledgerDirectory?: string,
+  onCatalogChange?: () => void,
 ) {
   await mkdir(root, { recursive: true, mode: 0o700 });
   root = await realpath(root);
@@ -272,6 +280,24 @@ export async function openTask(
   const refFile = join(root, "desktop-project-ref");
   const pendingFile = join(root, "pending-manual-edits.json");
   const engineBinary = join(resources, process.platform === "win32" ? "music-engine.exe" : "music-engine");
+  const library = join(dirname(ledgerDirectory ?? root), ".sound-library");
+  await mkdir(library, { recursive: true, mode: 0o700 });
+  const userRegistry = join(library, "sound_registry.json");
+  async function importManaged(id: string, file: string, meta: Record<string, unknown> = {}) {
+    try {
+      await promisify(execFile)(engineBinary, ["library-import", id, file, JSON.stringify(meta)], {
+        env: { ...windowsEnv, HME_SOUND_REGISTRY: userRegistry, HME_FLUIDR3_GM_SF2: join(resources, "FluidR3_GM.sf2") },
+        timeout: 120_000, windowsHide: true, maxBuffer: 16 * 1024 * 1024,
+      });
+    } catch (error) {
+      let code = "sound_import_failed";
+      try { code = JSON.parse(String((error as { stdout?: string }).stdout)).error_code ?? code; } catch {}
+      throw Error(code);
+    }
+    invalidateSounds();
+    onCatalogChange?.();
+    return id;
+  }
   const midiStaging = new MidiStagingStore(root, engineBinary);
   let midiDraft: { source: StagedMidi; preview?: MidiImportPreview; unresolved?: true } | undefined;
   const taskId = basename(root);
@@ -392,7 +418,8 @@ export async function openTask(
       ...(process.env.MUSIC_LIFECYCLE_LOG ? { MUSIC_LIFECYCLE_LOG: process.env.MUSIC_LIFECYCLE_LOG } : {}),
       HME_BINARY: engineBinary,
       HME_FLUIDR3_GM_SF2: join(resources, "FluidR3_GM.sf2"),
-      HME_ALLOWED_SOUND_DIRS: resources,
+      HME_ALLOWED_SOUND_DIRS: [resources, library].join(delimiter),
+      HME_USER_SOUND_REGISTRY: userRegistry,
     },
   });
   let client = makeClient();
@@ -416,6 +443,7 @@ export async function openTask(
     syncChanged();
     await memory.saveToFile(memoryFile);
   }
+  let clearCatalogReads: () => void;
   const makeSession = () => {
     const execute = createMusicToolExecutor(memory, async () => {
       await memory.saveToFile(memoryFile);
@@ -426,6 +454,7 @@ export async function openTask(
       if (context) ledger.record(context.turn, context.call, context.step, context.binding.operation_id,
         { stage: "tool", status: "cached" });
     } });
+    clearCatalogReads = execute.clearReadCache;
     const observeScopedExports: typeof execute = Object.assign(
       (...[tool, params, request, send]: Parameters<typeof execute>) =>
         execute(tool, exportEvidenceScope(tool, params), request, send),
@@ -464,6 +493,11 @@ export async function openTask(
       if (reconnectNeeded) throw Error("工程会话已断开，请先重新读取工程状态。");
       return operation();
     });
+    if (result.status === "succeeded" && name === "music_sound" &&
+        ["update", "remove", "register", "pack_import", "pack_delete"].includes(String(params.action))) {
+      invalidateSounds();
+      onCatalogChange?.();
+    }
     if (!isScopedWavExport(name, params)) await workbench?.observe(name, params, result);
     return result;
   };
@@ -721,6 +755,8 @@ export async function openTask(
   const readSummary = () => unwrap(session.tracks());
   const summary = () => runProject(() => recoverRead(readSummary));
   async function soundResources(): Promise<SoundResource[]> {
+    // Another task (or an external file change) may have invalidated this catalog.
+    clearCatalogReads();
     const { resources = [] } = await call("music_sound", { action: "catalog" });
     return resources as SoundResource[];
   }
@@ -1024,7 +1060,7 @@ export async function openTask(
           const wav = format === "wav" || ffmpeg
             ? await render("export_wav", { artifact: prefix + "/mix.wav", ...args }) : undefined;
           const after = await readSummary();
-          if (before.revision !== after.revision || before.session_id !== after.session_id)
+          if (before.revision !== after.revision || before.session_id !== after.session_id || before.catalog_revision !== after.catalog_revision)
             throw Error("导出期间工程已更新，请重新导出。");
           return { before, stems, midi, wav };
         });
@@ -1094,6 +1130,12 @@ export async function openTask(
     }
   }
   const cache = new Map<string, PreviewAudio>();
+  function invalidateSounds() {
+    clearCatalogReads();
+    cancelPreview();
+    clearPreviews();
+    bassPreview = undefined;
+  }
   function clearPreviews() {
     for (const audio of cache.values()) releaseAudio(audio);
     cache.clear();
@@ -1115,7 +1157,12 @@ export async function openTask(
     cancelled = false;
     signal?.addEventListener("abort", cancelPreview, { once: true });
     try {
-      const { revision, tracks } = await summary();
+      const { revision, tracks, catalog_revision } = await summary();
+      if ((tracks as Summary["tracks"]).some(t => t.missing_dependency && (track_id ? t.track_id === track_id : !t.mix.mute &&
+          (!tracks.some((row: Summary["tracks"][number]) => row.mix.solo) || t.mix.solo)))) {
+        clearPreviews();
+        throw Error("missing_dependency");
+      }
       if (
         track_id &&
         !tracks.some(
@@ -1127,7 +1174,7 @@ export async function openTask(
         clearPreviews();
         cachedRevision = revision;
       }
-      const key = JSON.stringify([start_bar, end_bar, track_id ?? "master"]);
+      const key = JSON.stringify([start_bar, end_bar, track_id ?? "master", catalog_revision]);
       if (cancelled) throw Error("render_cancelled");
       const cached = cache.get(key);
       if (cached) return { revision, bytes: cached };
@@ -1152,8 +1199,9 @@ export async function openTask(
       if (cancelled) throw Error("render_cancelled");
       const bytes = await previewAudio(workspace_artifact);
       try {
-        if ((await summary()).revision !== revision)
-          throw Error("工程已修改，请重新渲染");
+        const fresh = await summary();
+        if (fresh.revision !== revision || fresh.catalog_revision !== catalog_revision)
+          throw Error("工程或音源已修改，请重新渲染");
         if (cancelled) throw Error("render_cancelled");
       } catch (error) {
         releaseAudio(bytes);
@@ -1540,7 +1588,13 @@ export async function openTask(
         const capabilityNote = resource.builtin ? soundCapabilityNotes[id] : undefined;
         return {
           id,
-          name: resource.name,
+          name: resource.display_name ?? resource.name,
+          aliases: resource.aliases,
+          tags: resource.tags,
+          digest: resource.resource_digest,
+          contentSha256: resource.content_sha256,
+          opcodeReport: resource.opcode_report,
+          managed: resource.managed && !resource.fork_copy,
           format: resource.format,
           availability: resource.availability,
           count: resource.presets?.length ?? 0,
@@ -1550,7 +1604,7 @@ export async function openTask(
             (id === builtinGM ? "内置通用 MIDI 音源，覆盖钢琴、弦乐、吉他、鼓组等基础配器。" : undefined),
           categories: [...new Set((resource.presets ?? []).flatMap(preset => preset.category ? [preset.category] : []))],
           usedBy: tracks.filter(track => track.sound_binding?.sound_id === id).map(track => track.name || track.track_id),
-          removable: importedSound.test(id) || !!source,
+          removable: !resource.fork_copy && (importedSound.test(id) || !!source),
           capabilityOnly: !!capabilityNote,
           auditionUnavailable: auditionUnavailable(resource),
         };
@@ -1570,46 +1624,39 @@ export async function openTask(
       if (existing?.availability === "available") return id;
       const asset = await downloadCatalogSound(root, source, proxyFor);
       try {
-        await call("music_sound", {
-          action: "register", sound_id: id, format: "sf2", name: source.name,
-          path: asset, license: source.license, tags: [source.sha256], overwrite: !!existing,
+        return await importManaged(id, join(root, asset), {
+          name: source.name, license: source.license, tags: [source.sha256], sha256: source.archive ? undefined : source.sha256, relink: !!existing,
           ...(source.drumPreset ? { presets: [{
             preset_id: "sf2.b0.p0", label: source.name, bank: 0, program: 0, midi_channel: 9, category: "drums",
           }] } : {}),
         });
-      } catch (error) {
-        if (!existing && !reconnectNeeded) await rm(join(root, asset), { force: true });
-        throw error;
+      } finally {
+        await rm(join(root, asset), { force: true });
       }
-      return id;
     },
     async importSound(file: string) {
-      if (extname(file).toLowerCase() !== ".sf2" || !(await stat(file)).isFile()) throw Error("请选择 SF2 文件");
-      const id = "desktop." + randomUUID(), asset = id + ".sf2";
-      await copyFile(file, join(root, asset), constants.COPYFILE_EXCL);
-      try {
-        await call("music_sound", { action:"register", sound_id:id, format:"sf2", name:basename(file, extname(file)), path:asset });
-      } catch (error) {
-        // A lost engine connection may have committed a registration. Keep its asset in that case.
-        if (!reconnectNeeded) rmSync(join(root, asset), { force:true });
-        throw error;
-      }
-      return id;
+      return importManaged("desktop." + randomUUID(), file);
+    },
+    async renameSound(id: string, displayName: string) {
+      await call("music_sound", { action: "update", sound_id: id, display_name: displayName });
+    },
+    async relinkSound(id: string, file: string) {
+      if (!(await soundResources()).some(r => r.sound_id === id && r.managed)) throw Error("sound_id_missing");
+      return importManaged(id, file, { relink: true });
     },
     async removeSound(id: string) {
-      if (!importedSound.test(id)) {
-        const resource = (await soundResources()).find(sound => sound.sound_id === id);
-        if (!resource || !installedCatalogSound(resource)) throw Error("仅能删除此创作导入或下载的音源");
-      }
+      const resource = (await soundResources()).find(sound => sound.sound_id === id);
+      if (!resource || resource.fork_copy || (!importedSound.test(id) && !installedCatalogSound(resource)))
+        throw Error("仅能移除导入或下载的音源");
       await call("music_sound", { action:"remove", sound_id:id });
-      await rm(join(root, id + ".sf2"), { force: true });
+      if (!resource.managed) await rm(join(root, id + ".sf2"), { force: true });
     },
     async presets() {
       const resources = await soundResources();
-      return resources.filter(r => r.availability === "available" &&
-          (r.sound_id === builtinGM || importedSound.test(r.sound_id) || installedCatalogSound(r)))
+      return resources.filter(r => r.availability === "available" && ["sf2", "sfz", "wavkit"].includes(r.format))
         .flatMap(r => (r.presets ?? []).map(v => ({ id:r.sound_id === builtinGM ? v.preset_id : r.sound_id + "::" + v.preset_id,
-          label:v.label, category:v.category ?? r.name, source:r.name, soundId:r.sound_id })));
+          label:v.label, category:v.category ?? r.name, source:r.display_name ?? r.name, soundId:r.sound_id,
+          aliases:r.aliases, tags:r.tags, contentSha256:r.content_sha256 })));
     },
     async command(text: string, config?: ChatConfig) {
       const [word, ...rest] = text.trim().slice(1).split(/\s+/u);
@@ -2112,6 +2159,7 @@ export async function openTask(
       return result;
     },
     cancelPreview,
+    invalidateSounds,
     async render(start = 0, end = 4) {
       const audio = (await renderPreview(start, end)).bytes;
       if (!(audio instanceof Uint8Array)) throw Error("长音频请使用流式试听");

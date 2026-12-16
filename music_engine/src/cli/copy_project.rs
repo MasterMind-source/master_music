@@ -10,14 +10,13 @@ use std::{
 
 pub(super) fn copy(source: &Path, destination: &Path, media_root: Option<&Path>) -> Res<Value> {
     let (source, _lease) = state::Session::acquire(source, false)?;
-    let mut p: Project =
-        state::read_json_path(&source.join("project.mproj.json"), "invalid_project")?;
-    p.validate()?;
+    let mut p = state::read_project(&source.join("project.mproj.json"), "invalid_project")?;
     let authorized = media_root
         .map(Path::canonicalize)
         .transpose()
         .map_err(|_| "invalid_media_directory")?;
-    let (dest, _dest_lease) = state::Session::acquire(destination, true)?;
+    let (published, _dest_lease) = state::Session::acquire(destination, true)?;
+    let dest = published.with_file_name(format!(".copy-{}", state::unique()));
     fs::create_dir(&dest).map_err(|_| "project_copy_failed")?;
     let result = (|| {
         let mut copied = HashMap::<PathBuf, (PathBuf, String)>::new();
@@ -73,9 +72,22 @@ pub(super) fn copy(source: &Path, destination: &Path, media_root: Option<&Path>)
             audio_io::verify(r)?;
             copied.insert(path, (target, r.sha256.clone()));
         }
+        crate::sound::Catalog::new()?.copy_sounds(&p, &source, &dest)?;
+        for r in p.tracks.iter_mut().flat_map(|t| &mut t.audio_regions) {
+            r.source_path = published
+                .join(
+                    Path::new(&r.source_path)
+                        .file_name()
+                        .ok_or("invalid_audio_path")?,
+                )
+                .to_str()
+                .ok_or("invalid_audio_path")?
+                .into();
+        }
         p.session_id = format!("desktop-{}", state::unique());
         p.dirty = false;
         state::atomic_json(&dest.join("project.mproj.json"), &p)?;
+        fs::rename(&dest, &published).map_err(|_| "project_copy_failed")?;
         Ok(json!({"tracks":p.tracks.len(),"media_files":copied.len()}))
     })();
     if result.is_err() {

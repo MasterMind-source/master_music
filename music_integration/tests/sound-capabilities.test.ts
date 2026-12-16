@@ -297,3 +297,61 @@ test('sound mapping caches bounded labels by resource version and projects only 
   assert.equal(next.probe_schema_version, 2);
   assert.deepEqual(known, [undefined, 'v1', 'v1', 'v1']);
 });
+
+test('v2 catalog resolves IDs before names and aliases, pages presets, and never rebinds by name', async t => {
+  const { tmpdir } = await import('node:os');
+  const workspace = await fs.mkdtemp(path.join(tmpdir(), 'catalog-v2-'));
+  const service = new MusicService({
+    binary: process.env.HME_BINARY ?? path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine'),
+    workspace, backend: 'dummy', engineKind: 'lite',
+  });
+  t.after(async () => {
+    try { await service.close(); } finally { await fs.rm(workspace, { recursive: true, force: true }); }
+  });
+  await service.start();
+  const sound = (action: string, args: object = {}) => service.invoke('music_sound', { action, ...args });
+  await fs.writeFile(path.join(workspace, 'a.wav'), sample());
+  await fs.writeFile(path.join(workspace, 'a.sfz'), '<region> sample=a.wav key=60 vibrato_test=1');
+  for (const sound_id of ['one', 'two']) {
+    await sound('register', { sound_id, display_name: 'Bells', format: 'sfz', path: 'a.sfz', tags: ['brass'] });
+  }
+  const page = await sound('search', { query: 'Bells', limit: 1 });
+  assert.equal(page.total, 2);
+  assert.equal(page.next_offset, 1);
+  assert.equal(page.ambiguous, true);
+  assert.equal(page.fallback, false);
+  assert.equal((await sound('search', { query: 'Bells', limit: 1, offset: 1 })).matches[0].sound_id, 'two');
+  assert.equal(page.matches[0].opcode_report.ignored.vibrato_test, 1);
+  const sha = page.matches[0].content_sha256;
+  assert.match(sha, /^[a-f0-9]{64}$/);
+  assert.equal((await sound('search', { query: sha })).resolution, 'relink');
+  const presets = await sound('search', { query: 'sf2.fluidr3_gm', preset_offset: 25, preset_limit: 3 });
+  assert.equal(presets.matches[0].matched_presets.length, 3);
+  await service.invoke('music_project', { action: 'create', name: 'Catalog' });
+  const { track_id } = await service.invoke('music_arrange', { action: 'create_track', kind: 'midi', name: 'Keys' });
+  const bind = (sound_id: string) => sound('bind', { track_id, sound_id });
+  await assert.rejects(bind('Bells'), (e: any) => e.code === 'ambiguous_sound' && e.details.candidates.length === 2);
+  await assert.rejects(bind(sha), /confirm_sound_relink/);
+  await assert.rejects(sound('preview', { sound_id: 'Bells' }), (e: any) =>
+    e.code === 'ambiguous_sound' && e.details.candidates.length === 2);
+  await assert.rejects(sound('preview', { sound_id: 'one', resource_digest: '0'.repeat(64) }), /missing_dependency/);
+  await sound('update', { sound_id: 'one', display_name: 'two' });
+  assert.equal((await sound('search', { query: 'two' })).matches[0].sound_id, 'two');
+  const bound = await bind('Bells');
+  assert.equal(bound.binding.sound_id, 'two');
+  assert.equal(bound.fallback, true);
+  await sound('update', { sound_id: 'two', display_name: 'Chime' });
+  await assert.rejects(bind('Chime'), /explicit_sound_id_required/);
+  const aliases = await sound('search', { query: 'Bells' });
+  assert.equal(aliases.resolution, 'alias');
+  assert.equal(aliases.candidates.length, 2);
+  const summary = await service.invoke('music_inspect', { view: 'summary' });
+  assert.equal(summary.schema_version, '2.0');
+  assert.equal(summary.tracks[0].sound_binding.display_name, 'Bells');
+  assert.ok(summary.catalog_revision > bound.binding.catalog_revision);
+  const checkpoint = await service.invoke('music_project', { action: 'checkpoint_save', label: 'catalog' });
+  const sid = service.adapter.getSessionId()!;
+  const saved = await service.checkpoints.get(sid, checkpoint.checkpoint_id);
+  assert.deepEqual(saved.summary.tracks[0]?.sound_binding, summary.tracks[0].sound_binding);
+  await assert.rejects(service.checkpoints.save(sid, { ...summary, schema_version: 'future' }), /unsupported_schema_version/);
+});

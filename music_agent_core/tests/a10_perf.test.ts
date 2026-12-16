@@ -265,3 +265,16 @@ test("inspect compaction retains chorus parameters for track and master", () => 
   assert.deepEqual(compactToolPayload("music_inspect", response), response);
   assert.deepEqual(compactToolPayload("music_mix", { effect }), { effect });
 });
+
+test("catalog compaction preserves custom names, aliases, tags and disambiguation receipts on the ten tools", () => {
+  assert.equal(V2_MUSIC_TOOL_NAMES.length, 10);
+  const sound = { sound_id: "desktop.1", name: "青铜", display_name: "青铜", aliases: ["老钟"],
+    tags: ["钟", "custom"], format: "sfz", resource_digest: "a".repeat(64) };
+  const result = compactToolPayload("music_sound", { catalog_revision: 13, resources: [sound] });
+  assert.equal(result.catalog_revision, 13);
+  const row = (result.sound_catalog as any[])[0];
+  for (const [key, value] of Object.entries(sound)) assert.deepEqual(row[key], value);
+  const page = { candidates: [sound, { ...sound, sound_id: "desktop.2" }], next_offset: 2,
+    total: 3, fallback: false, ambiguous: true, resolution: "alias" };
+  assert.deepEqual(compactToolPayload("music_sound", page), page);
+});

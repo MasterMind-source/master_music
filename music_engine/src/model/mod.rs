@@ -74,6 +74,30 @@ pub struct Binding {
     pub preset_id: String,
     pub midi_channel: u8,
     pub availability: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+}
+impl Binding {
+    pub fn for_schema(mut self, schema: &str) -> Self {
+        if schema == "1.0" {
+            self.resource_digest = None;
+            self.catalog_revision = None;
+            self.display_name = None;
+        }
+        self
+    }
+    pub fn check_digest(&self, q: &Value) -> Res<()> {
+        if q.get("resource_digest")
+            .is_some_and(|v| v.as_str() != self.resource_digest.as_deref())
+        {
+            return err("missing_dependency");
+        }
+        Ok(())
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -138,6 +162,8 @@ impl Track {
 #[serde(deny_unknown_fields)]
 pub struct Project {
     pub schema_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mix_buses: Option<Value>,
     pub session_id: String,
     pub name: String,
     pub sample_rate: u32,
@@ -204,6 +230,13 @@ pub fn transport(summary: bool) -> Value {
         json!({"backend":"None (Dummy)","state":"stopped","position_samples":0,"loop_enabled":false,"loop_start_samples":0,"loop_end_samples":0})
     }
 }
+pub fn schema(value: Option<&Value>, default: &str) -> Res<String> {
+    match value {
+        None => Ok(default.into()),
+        Some(Value::String(v)) if matches!(v.as_str(), "1.0" | "2.0") => Ok(v.clone()),
+        _ => err("unsupported_schema_version"),
+    }
+}
 impl Project {
     pub fn track(&self, id: &str) -> Res<&Track> {
         self.tracks
@@ -218,10 +251,23 @@ impl Project {
             .ok_or("track_missing".into())
     }
     pub fn validate(&self) -> Res<()> {
-        if self.schema_version != "1.0"
-            || self.session_id.is_empty()
-            || !(8000..=192000).contains(&self.sample_rate)
-        {
+        if !matches!(self.schema_version.as_str(), "1.0" | "2.0") {
+            return err("unsupported_schema_version");
+        }
+        if let Some(slots) = &self.mix_buses {
+            if self.schema_version != "2.0"
+                || !slots.as_object().is_some_and(|m| {
+                    m.iter().all(|(k, v)| match k.as_str() {
+                        "sends" | "returns" | "sidechains" => v == &json!([]),
+                        "master" | "dsp" => v == &json!({}),
+                        _ => false,
+                    })
+                })
+            {
+                return err("unsupported_mix_buses");
+            }
+        }
+        if self.session_id.is_empty() || !(8000..=192000).contains(&self.sample_rate) {
             return err("invalid_project");
         }
         midi::validate_pitch_bends(self)?;
@@ -312,7 +358,19 @@ impl Project {
                 }
             }
             if let Some(b) = &t.sound_binding {
-                if b.midi_channel > 15 {
+                let valid = match (&b.resource_digest, b.catalog_revision, &b.display_name) {
+                    (None, None, None) => self.schema_version == "1.0",
+                    (Some(d), Some(rev), Some(name)) => {
+                        self.schema_version == "2.0"
+                            && rev < (1 << 53)
+                            && !name.is_empty()
+                            && d.len() == 64
+                            && d.bytes()
+                                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+                    }
+                    _ => false,
+                };
+                if !valid || b.midi_channel > 15 {
                     return err("invalid_project");
                 }
             }

@@ -117,7 +117,7 @@ function compactSoundCatalog(payload: Record<string, unknown>): Record<string, u
       sound_id: sound?.sound_id ?? sound?.id,
       availability: sound?.availability ?? "available",
       preset_count: presets.length,
-      ...pickDefined(sound, ["index_columns", "preset_index", "omitted", "more_presets"]),
+      ...pickDefined(sound, ["display_name", "name", "aliases", "tags", "format", "resource_digest", "index_columns", "preset_index", "omitted", "more_presets"]),
       presets: presets.slice(0, 32).map((preset: any) => ({
         preset_id: preset?.preset_id ?? preset?.id,
         midi_channel: preset?.midi_channel,
@@ -128,6 +128,7 @@ function compactSoundCatalog(payload: Record<string, unknown>): Record<string, u
   return {
     ...(payload.status !== undefined ? { status: payload.status } : {}),
     ...(payload.revision !== undefined ? { revision: payload.revision } : {}),
+    ...pickDefined(payload, ["catalog_revision", "fallback", "next_offset"]),
     sound_catalog: compact,
   };
 }

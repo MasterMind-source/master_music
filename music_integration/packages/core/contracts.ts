@@ -13,8 +13,14 @@ export interface Timeline {
 export interface Note { pitch:number; start:number; length:number; velocity:number; channel?:number; [key:string]:unknown }
 export interface ControlChange { controller:number; beat:number; value:number; channel?:number }
 export interface PitchBendEvent { beat:number; value:number; channel?:number }
-export interface TrackSummary { effects?: unknown[]; automation?: unknown[]; automation_summary?: { has_automation: boolean; active_parameters: string[]; overrides_static_after_first_point: boolean }; track_id:string; name?:string; kind:string; role?:string; role_hint?:string; is_drums?:boolean; channel?:number; note_count?:number; cc_count?:number; clip_count?:number; sample_range?:{start:number;end:number}|null; notes?:Note[]; cc?:ControlChange[]; pitch_bend?:PitchBendEvent[]; beat_range?:{start:number;end:number}; sound_binding?:{sound_id:string;preset_id?:string;midi_channel?:number;availability?:string}; mix?:{volume_db:number;pan:number;mute:boolean;solo:boolean}; }
-export interface SessionSummary { session_id:string; revision:number; dirty:boolean; timeline:Timeline; tracks:TrackSummary[]; artifacts?:Array<{artifact:string;sha256?:string}>; }
+export interface TrackSummary { effects?: unknown[]; automation?: unknown[]; automation_summary?: { has_automation: boolean; active_parameters: string[]; overrides_static_after_first_point: boolean }; track_id:string; name?:string; kind:string; role?:string; role_hint?:string; is_drums?:boolean; channel?:number; note_count?:number; cc_count?:number; clip_count?:number; sample_range?:{start:number;end:number}|null; notes?:Note[]; cc?:ControlChange[]; pitch_bend?:PitchBendEvent[]; beat_range?:{start:number;end:number}; missing_dependency?:boolean; sound_binding?:{sound_id:string;resource_digest?:string;catalog_revision?:number;display_name?:string;preset_id?:string;midi_channel?:number;availability?:string}; mix?:{volume_db:number;pan:number;mute:boolean;solo:boolean}; }
+export interface SessionSummary { schema_version?:"1.0"|"2.0";catalog_revision?:number;mix_buses?:Record<string,unknown>; session_id:string; revision:number; dirty:boolean; timeline:Timeline; tracks:TrackSummary[]; artifacts?:Array<{artifact:string;sha256?:string}>; }
+// Older providers and their snapshots may omit this field.
+export function assertProjectSchema(version: unknown) {
+  if (version !== undefined && version !== '1.0' && version !== '2.0') {
+    throw new IntegrationError('invalid_input', 'unsupported_schema_version');
+  }
+}
 export interface OperationRecord { request_id:string; revision:number; response:Envelope; }
 export function assertFinite(value:unknown, name:string): asserts value is number { if(typeof value!=='number'||!Number.isFinite(value)) throw new IntegrationError('invalid_input',`${name}_not_finite`,false,'correct_the_request_fields_and_retry'); }
 export function assertFiniteRange(value:unknown,name:string,min:number,max:number): asserts value is number { assertFinite(value,name); if(value<min||value>max) throw new IntegrationError('invalid_input',`${name}_out_of_range`,false,'correct_the_request_fields_and_retry'); }

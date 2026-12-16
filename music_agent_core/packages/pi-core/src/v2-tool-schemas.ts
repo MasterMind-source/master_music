@@ -94,7 +94,7 @@ export const v2ToolDescriptions: Record<V2MusicToolName, string> = {
   music_inspect:
     "Read-only inspection. Use summary (track_name for exact-name matches or track_id), clips (track_id, include_notes=false for geometry), audio_regions, or midi_events for a bounded page of notes, CC, or pitch bend. For midi_events pass track_id, optional clip_id, and an optional half-open bar or beat range. Continue with the same scope, offset=page.next_offset, session_id, and expected_revision=revision. track_detail is the legacy detailed view.",
   music_sound:
-    "Manage sound catalog, binding, and preview. Actions: catalog, search (query/tag/format), register (sound_id/name/format/path/tags/fallback_sound_id), update, remove, scan (dir/scan_lv2/auto_register), validate, bind (track_id + sound_id + preset_id), preview (sound_id + preset_id + artifact), capabilities (read-only track_id plus optional start_bar/end_bar, or sound_id + preset_id; optional pitch/velocity probes), calibrate (optional track_ids/policy_id/balance_policy/target_rms_dbfs/duration_seconds, advisory only). Lite Sound Packs: pack_import (workspace path to manifest or directory, optional pack_id/name/allow_external_paths), pack_list (optional query/tag), pack_get (pack_id), pack_apply (pack_id, optional track_role_map mapping track IDs to roles, apply_default_mix, expected_revision and operation_id), pack_export (pack_id, optional name/path), pack_delete (pack_id). pack_apply changes bindings and optionally mix.",
+    "Manage sound catalog, binding, and preview. Actions: catalog, search (query/tag/format, offset/limit, preset_offset/preset_limit, inspect candidates and fallback, use exact sound_id for replacement), register (sound_id/name/format/path/tags/fallback_sound_id), update, remove, scan (dir/scan_lv2/auto_register), validate, bind (track_id + sound_id + preset_id), preview (sound_id + preset_id + artifact), capabilities (read-only track_id plus optional start_bar/end_bar, or sound_id + preset_id; optional pitch/velocity probes), calibrate (optional track_ids/policy_id/balance_policy/target_rms_dbfs/duration_seconds, advisory only). Lite Sound Packs: pack_import (workspace path to manifest or directory, optional pack_id/name/allow_external_paths), pack_list (optional query/tag), pack_get (pack_id), pack_apply (pack_id, optional track_role_map mapping track IDs to roles, apply_default_mix, expected_revision and operation_id), pack_export (pack_id, optional name/path), pack_delete (pack_id). pack_apply changes bindings and optionally mix.",
   music_style:
     "Unified reference workflow: learn_reference_bundle previews audio or MIDI (staged_ref + source_sha256, no paths). Recompute MIDI with bundle_id or preview_id and midi_overrides replacing calibration; save_reference_bundle requires preview_id (optional allow_low_confidence_save); list_reference_bundles/get_reference_bundle(bundle_id); invalidate_reference_bundles(source_sha256, analyzed_range_seconds, overrides); suggest_reference_packs(bundle_id or preview_id, optional public pack_candidates). export_reference_fact_draft returns an offline Markdown fact draft. import_reference_tracks requires expected_revision and reference_import with stable import_id and selected raw track indexes, and writes only to an open Lite project. Reference actions run outside music_batch. Dynamic style, form and arranger library. Learn directly from authorized audio with learn_audio / learn_form_audio (reference_path or artifact, expected_sha256, overrides, optional save_as). Run outside music_batch. Actions: list, get (style_id), learn_midi, save, update, delete, blend, blueprint (style_id + optional form_id/arranger_id/arranger_mode/total_bars/key/bpm/roles/section_overrides/taste_profile/policy_id/arrangement_preset/realizer_ids/section_realizer_overrides), seam_list (discover arrangement_presets, taste_profiles, groove_providers, instrument_realizers and balance_policies), form_list, form_get (form_id), form_save (form_profile), form_update (form_id + form_patch), form_delete (form_id), learn_form (reference_paths or from_current_session + optional save_as/min_confidence/allow_low_confidence_save), arranger_list, arranger_get (arranger_id), arranger_delete (arranger_id), learn_arranger (reference_paths, reference_path, artifact, or from_current_session + optional role_overrides/style_id/form_id/name/tags/save_as/save/overwrite/allow_low_confidence_save).",
   music_arrange:
@@ -158,6 +158,7 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
         enum: ["create", "open", "save", "close", "set_timeline", "checkpoint_save", "checkpoint_list", "checkpoint_restore", "cherry_pick"],
       },
       session_id: { type: "string" },
+      schema_version: { type: "string", enum: ["1.0", "2.0"] },
       project_ref: { type: "string", minLength: 1 },
       name: { type: "string" },
       bpm: { type: "number", exclusiveMinimum: 0 },
@@ -237,6 +238,13 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
       license: { type: "string" },
       plugin_uri: { type: "string" },
       fallback_sound_id: { type: "string" },
+      display_name: { type: "string", minLength: 1, maxLength: 160 },
+      resource_digest: { type: "string", pattern: "^[0-9a-f]{64}$" },
+      available_only: { type: "boolean" },
+      offset: { type: "integer", minimum: 0 },
+      limit: { type: "integer", minimum: 1, maximum: 200 },
+      preset_offset: { type: "integer", minimum: 0 },
+      preset_limit: { type: "integer", minimum: 1, maximum: 200 },
       presets: { type: "array", items: { type: "object" } },
       overwrite: { type: "boolean" },
       path: { type: "string" },

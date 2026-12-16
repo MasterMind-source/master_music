@@ -221,14 +221,17 @@ fn authorization_checks_all_dependencies_before_registry_or_pack_commit() {
         root.join("kit/nested/valid.wav"),
     )
     .unwrap();
+    client.ok(json!({"op":"reopen"}));
     assert_eq!(
-        client.call(json!({"op":"reopen"}))["error_code"],
-        "sound_source_changed"
+        client.ok(json!({"op":"session_summary"}))["tracks"][0]["missing_dependency"],
+        true
     );
+    client.ok(json!({"op":"save"}));
     assert_eq!(
-        client.call(json!({"op":"save"}))["error_code"],
-        "sound_source_changed"
+        client.call(json!({"op":"export_wav","path":"unsafe.wav","end_beat":1}))["error_code"],
+        "missing_dependency"
     );
+    assert!(!root.join("unsafe.wav").exists());
 }
 
 #[test]

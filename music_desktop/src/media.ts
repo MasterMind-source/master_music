@@ -26,6 +26,10 @@ export class PreviewMedia {
     this.registry.set(key, { data, expires: Date.now() + lifetime, taskId, referenceType, stem, timer });
     return "master-media://preview/" + key;
   }
+  clearPreviews(taskId: string) {
+    for (const [key, entry] of this.registry)
+      if (entry.taskId === taskId && !entry.referenceType) this.remove(key);
+  }
   clear(taskId?: string) {
     for (const [key, entry] of this.registry)
       if (taskId === undefined || entry.taskId === taskId)

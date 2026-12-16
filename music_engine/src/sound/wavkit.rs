@@ -209,7 +209,7 @@ pub(super) fn load(path: &Path, scope: Scope<'_>) -> Res<LoadedSampler> {
         let index = if let Some(&index) = paths.get(&path) {
             index
         } else {
-            if dependencies.len() >= MAX_FILES {
+            if sources.len() >= MAX_FILES {
                 return err("invalid_wavkit_file_count");
             }
             let file = open_authorized_sound_file(&path, sample_scope, "wavkit_sample_missing")?;

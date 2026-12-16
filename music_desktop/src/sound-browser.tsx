@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { resolveSound } from "../../music_integration/packages/core/sound-resolution";
 import type { Desktop, Track } from "./desktop-types";
 
 export function SoundBrowser({
@@ -14,7 +15,7 @@ export function SoundBrowser({
     Awaited<ReturnType<Desktop["presets"]>>
   >([]);
   const [preset, select] = useState(
-    track?.sound_binding?.sound_id && track.sound_binding.sound_id !== "sf2.fluidr3_gm"
+    track?.missing_dependency ? "" : track?.sound_binding?.sound_id && track.sound_binding.sound_id !== "sf2.fluidr3_gm"
       ? track.sound_binding.sound_id + "::" + track.sound_binding.preset_id
       : track?.sound_binding?.preset_id ?? "gm.piano",
   );
@@ -48,7 +49,8 @@ export function SoundBrowser({
       .then((p) => {
         if (!live) return;
         setPresets(p);
-        select(previous => p.some(item => item.id === previous) ? previous : "gm.piano");
+        stop();
+        select(previous => p.some(item => item.id === previous) ? previous : "");
       })
       .catch((e) => {
         if (live) report(String(e));
@@ -101,10 +103,16 @@ export function SoundBrowser({
       }
     }
   }
-  const rows = presets.filter(
-    (p) =>
-      (category === "全部" || category === p.category) &&
-      (p.id + " " + p.label + " " + (p.source ?? "")).toLowerCase().includes(query.toLowerCase()),
+  const term = query.trim();
+  const exact = term && resolveSound([...new Map(presets.map(p => [p.soundId, {
+    sound_id: p.soundId ?? "", display_name: p.source, aliases: p.aliases,
+    content_sha256: p.contentSha256, availability: "available",
+  }])).values()], term);
+  const ids = exact && new Set(exact.matches.map(r => r.sound_id));
+  const rows = presets.filter(p =>
+    (category === "全部" || category === p.category) &&
+    (ids ? ids.has(p.soundId ?? "") : [p.id, p.label, p.source, ...(p.aliases ?? []), ...(p.tags ?? [])]
+      .join(" ").toLowerCase().includes(term.toLowerCase())),
   );
   async function confirm() {
     lock(true);
@@ -169,6 +177,7 @@ export function SoundBrowser({
       </header>
       {!collapsed && (
         <fieldset disabled={busy} className="sound-browser-body" data-audio={audio}>
+          {!audio && !preset && <p role="status">原音色不可用，请重连音源或明确选择替代音色。</p>}
           <div className="sound-browser-meta">
             {!track && !retry && (
               <div className="chips">
@@ -215,7 +224,7 @@ export function SoundBrowser({
             <button
               type="button"
               className="primary"
-              disabled={!audio && !presets.some((p) => p.id === preset)}
+              disabled={!audio && !rows.some((p) => p.id === preset)}
               onClick={confirm}
             >
               {retry ? "重试绑定" : track ? "绑定音色" : "创建音轨"}
@@ -229,6 +238,8 @@ export function SoundBrowser({
                 value={query}
                 onChange={(e) => search(e.target.value)}
               />
+              {exact && exact.ambiguous && <p role="status">找到多个音源，请按 ID 选择音色。</p>}
+              {exact && exact.kind === "relink" && <p role="status">内容匹配。请在音源库重连，或手动选择替代音色。</p>}
               <div className="preset-list">
                 {rows.map((p) => (
                   <div key={p.id}>
@@ -238,7 +249,7 @@ export function SoundBrowser({
                       onClick={() => select(p.id)}
                     >
                       {p.label}
-                      <small>{p.soundId === "sf2.fluidr3_gm" ? p.id : p.source}</small>
+                      <small>{p.soundId === "sf2.fluidr3_gm" ? p.id : p.source + " · " + p.soundId?.slice(-8)}</small>
                     </button>
                     <button
                       type="button"

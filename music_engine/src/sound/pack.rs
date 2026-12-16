@@ -53,14 +53,16 @@ impl Catalog {
         #[derive(serde::Serialize)]
         struct Registry<'a> {
             schema_version: u8,
+            catalog_revision: u64,
             sounds: Vec<&'a Value>,
         }
         let v = Registry {
             schema_version: 1,
+            catalog_revision: self.revision,
             sounds: self
                 .resources
                 .iter()
-                .filter(|r| r["builtin"] != true)
+                .filter(|r| r["builtin"] != true && r.get("internal_origin").is_none())
                 .collect(),
         };
         let bytes = state::bounded_json(&v, true, state::MAX_JSON_BYTES)?;
@@ -261,7 +263,7 @@ impl Catalog {
                     a.channel = b.midi_channel;
                 }
             }
-            t.sound_binding = Some(b);
+            t.sound_binding = Some(b.for_schema(&p.schema_version));
             t.role = role;
             if mix {
                 t.mix.gain_db = number(r, "default_gain_db", "invalid_gain_db")?;
@@ -513,6 +515,7 @@ impl Catalog {
             }
             next.recheck_pack_dependencies(&p)?;
             if updated || !created.is_empty() {
+                next.bump()?;
                 if let Err(cause) = next.write_registry() {
                     return if state::uncertain(&cause) {
                         Err(import_uncertain(&p, &created, &cause, "registry", None))

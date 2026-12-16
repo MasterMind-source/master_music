@@ -109,6 +109,16 @@ fn pin_directories(path: &Path, access_mode: u32, share_mode: u32) -> Res<Vec<Fi
     Ok(directories)
 }
 
+pub(crate) fn require_single_link(file: &File) -> Res<BY_HANDLE_FILE_INFORMATION> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
+        || info.nNumberOfLinks != 1
+    {
+        return err("sound_source_unsafe");
+    }
+    Ok(info)
+}
+
 pub(crate) fn audio_snapshot(path: &Path, limit: u64, output: &mut impl Write) -> Res<()> {
     const UNSAFE: &str = "audio_read_source_unsafe";
     const SIZE: &str = "audio_read_size_limit_exceeded";
@@ -145,12 +155,7 @@ pub(crate) fn audio_snapshot(path: &Path, limit: u64, output: &mut impl Write) -
             }
         })
         .and_then(|f| check(f).map_err(|_| UNSAFE))?;
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0
-        || info.nNumberOfLinks != 1
-    {
-        return err(UNSAFE);
-    }
+    let info = require_single_link(&file).map_err(|_| UNSAFE)?;
     let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
     if size == 0 || size > limit {
         return err(SIZE);

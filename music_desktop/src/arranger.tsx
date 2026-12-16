@@ -292,6 +292,12 @@ export function Arranger({
     stayPaused?: boolean;
   }>();
   const [rendering, setRendering] = useState(false);
+  useEffect(() => window.desktop.onSoundsChanged(task => {
+    if (task !== id) return;
+    audio.current?.pause();
+    setPlayback(undefined);
+    setBassComparison(undefined);
+  }), [id]);
   useEffect(() => {
     if (selectedOnly && playback?.trackId !== scopeTrack)
       audio.current?.pause();
@@ -326,9 +332,9 @@ export function Arranger({
       : tracks.filter((t) => !t.mix.mute && (!solo || t.mix.solo));
     if (trackId && !relevant.length) throw Error("音轨已不存在");
     const unbound = relevant.filter(
-      (t) => t.kind === "midi" && !t.sound_binding,
+      (t) => t.kind === "midi" && (!t.sound_binding || t.missing_dependency),
     );
-    const blocked = unbound.some((t) => t.note_count > 0);
+    const blocked = unbound.some((t) => t.missing_dependency || t.note_count > 0);
     setMissing(blocked ? unbound : []);
     if (blocked) setMissingSource("audition");
     return !blocked;
@@ -351,10 +357,10 @@ export function Arranger({
       const audible = tracks.filter((t) => !t.mix.mute && (!projectSolo || t.mix.solo));
       relevant = idSet ? audible.filter((t) => idSet.has(t.track_id)) : audible;
     } else {
-      relevant = selected;
+      relevant = selected.filter(t => !(format === "midi" && t.mix.mute && t.missing_dependency));
     }
     const unbound = relevant.filter(
-      (t) => t.kind === "midi" && !t.sound_binding && t.note_count > 0,
+      (t) => t.kind === "midi" && (t.missing_dependency || (!t.sound_binding && t.note_count > 0)),
     );
     setMissing(unbound);
     if (unbound.length) {
@@ -1586,7 +1592,8 @@ export function Arranger({
       (l) => l.track.track_id === t.track_id && !l.track.sound_binding,
     ),
   );
-  const needsBinding = unbound.some((t) => t.note_count > 0);
+  const missingSounds = missing.filter(t => lanes.some(l => l.track.track_id === t.track_id && l.track.missing_dependency));
+  const needsBinding = unbound.some((t) => t.note_count > 0) || missingSounds.length > 0;
   const regionSplit =
     timeline && Math.round(beatSeconds(timeline, head) * timeline.sample_rate);
   const canSplit = clip
@@ -2152,7 +2159,8 @@ export function Arranger({
           {!error && bassApplied?.revision === rev && bassApplied.trackId === history?.undo && (
             <button disabled={busy} onClick={() => void commit(bassApplied.trackId, [], "undo", bassApplied.revision)}>撤销本次应用</button>
           )}
-          {needsBinding && (
+          {!!missingSounds.length && <div>音源缺失 · {missingSounds.map(t => t.name).join("、")}。请在音源库重连、手动更换音色，或排除这些音轨。</div>}
+          {needsBinding && !missingSounds.length && (
             <div>
               未绑定音色 · {unbound.map((t) => t.name).join("、")}{" "}
               <button
@@ -2425,7 +2433,7 @@ export function Arranger({
             >
               <strong title={t.name}>{t.name}</strong>
               <span className="preset-pill">
-                {t.sound_binding?.preset_id ??
+                {t.missing_dependency ? "音源缺失" : t.sound_binding?.preset_id ??
                   (t.kind === "audio" ? "音频" : "未绑定音色")}
               </span>
               {invariants?.trackRoles[t.track_id] &&
@@ -2739,7 +2747,7 @@ export function Arranger({
                   </button>
                 ) : (
                   <button className="preset-pill" onClick={() => onRebind(t)}>
-                    {t.sound_binding?.preset_id ?? "未绑定音色"}
+                    {t.missing_dependency ? "音源缺失" : t.sound_binding?.preset_id ?? "未绑定音色"}
                   </button>
                 )}
                 {(["mute", "solo"] as const).map((k, j) => (

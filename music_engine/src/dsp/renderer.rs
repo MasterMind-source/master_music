@@ -792,7 +792,7 @@ pub fn render_selected_wavs(
     for (t, audible, stem, meter_active_blocks) in tracks {
         check_cancel()?;
         let midi = if let Some(b) = &t.sound_binding {
-            let resolved = c.resolve(&b.sound_id, &b.preset_id, false)?;
+            let resolved = c.resolve_bound(b)?;
             let events = midi_events(
                 p,
                 t,
@@ -991,7 +991,8 @@ pub fn preview(c: &Catalog, q: &serde_json::Value) -> Res<serde_json::Value> {
     use serde_json::json;
     let sid = string(q, "sound_id")?;
     let preset = q["preset_id"].as_str().unwrap_or("");
-    let resolved = c.resolve(sid, preset, boolean(q, "allow_fallback", false)?)?;
+    let sid = c.select_id(sid, false)?;
+    let resolved = c.resolve(&sid, preset, boolean(q, "allow_fallback", false)?)?;
     let sampler_notes = match &resolved {
         ResolvedSound::Sampler { instrument, .. } => {
             let mut zones: Vec<_> = instrument
@@ -1018,6 +1019,7 @@ pub fn preview(c: &Catalog, q: &serde_json::Value) -> Res<serde_json::Value> {
         _ => None,
     };
     let (binding, fb) = resolved.into_binding();
+    binding.check_digest(q)?;
     let duration = optional_num(q, "duration_seconds", 2., "invalid_duration")?;
     if !(0.25..=10.).contains(&duration) {
         return err("invalid_duration");
@@ -1062,7 +1064,8 @@ pub fn preview(c: &Catalog, q: &serde_json::Value) -> Res<serde_json::Value> {
         })
         .collect();
     let mut p = Project {
-        schema_version: "1.0".into(),
+        mix_buses: None,
+        schema_version: "2.0".into(),
         session_id: "preview".into(),
         name: "Preview".into(),
         sample_rate: 48000,
@@ -1129,6 +1132,7 @@ pub fn preview(c: &Catalog, q: &serde_json::Value) -> Res<serde_json::Value> {
     out["sound_id"] = json!(binding.sound_id);
     out["binding"] = json!(binding);
     out["fallback_used"] = json!(fb);
+    out["fallback"] = json!(fb || preset.is_empty());
     if fb {
         out["requested_sound_id"] = json!(sid);
     }

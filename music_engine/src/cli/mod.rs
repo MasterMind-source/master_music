@@ -4,6 +4,7 @@ use crate::{
     model::*,
     protocol::{self, project},
     sound::Catalog,
+    state,
 };
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, path::Path};
@@ -40,6 +41,10 @@ fn options(
 }
 pub fn run(args: &[String]) -> Res<Value> {
     match args.first().map(String::as_str) {
+        Some("library-import") if args.len() == 4 => {
+            let meta: Value = serde_json::from_str(&args[3]).map_err(|_| "invalid_input")?;
+            Catalog::new()?.import_managed(&args[1], &state::absolute(Path::new(&args[2]))?, &meta)
+        }
         Some("copy-project") if args.len() == 3 || args.len() == 4 => copy_project::copy(
             Path::new(&args[1]),
             Path::new(&args[2]),

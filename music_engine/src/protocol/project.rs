@@ -51,11 +51,16 @@ pub fn dump(p: &Project) -> Value {
             v
         })
         .collect();
-    json!({"schema_version":"1.0","name":p.name,"sample_rate":p.sample_rate,"timeline":p.timeline,"master":p.master,"tracks":tracks})
+    let mut out = json!({"schema_version":p.schema_version,"name":p.name,"sample_rate":p.sample_rate,"timeline":p.timeline,"master":p.master,"tracks":tracks});
+    if let Some(slots) = &p.mix_buses {
+        out["mix_buses"] = slots.clone();
+    }
+    out
 }
 pub fn empty() -> Project {
     Project {
-        schema_version: "1.0".into(),
+        mix_buses: None,
+        schema_version: "2.0".into(),
         session_id: "declarative".into(),
         name: "Untitled".into(),
         sample_rate: 48000,
@@ -103,10 +108,12 @@ pub fn apply(
     if !matches!(mode, "replace" | "merge") {
         return err("invalid_project_mode");
     }
+    let version = schema(input.get("schema_version"), &old.schema_version)?;
     allowed(
         input,
         &[
             "schema_version",
+            "mix_buses",
             "name",
             "sample_rate",
             "timeline",
@@ -131,10 +138,11 @@ pub fn apply(
         p.revision = old.revision;
         p
     };
-    if let Some(v) = input.get("schema_version") {
-        if v != "1.0" {
-            return err("invalid_project");
-        }
+    if mode == "replace" {
+        p.schema_version = version;
+    }
+    if let Some(slots) = input.get("mix_buses") {
+        p.mix_buses = Some(slots.clone());
     }
     if input.get("name").is_some() {
         p.name = string(input, "name")?.into();
@@ -279,7 +287,7 @@ pub fn apply(
                 t.sound_binding = if b.is_null() {
                     None
                 } else {
-                    Some(sound::binding(catalog, b)?)
+                    Some(sound::binding(catalog, b)?.for_schema(&p.schema_version))
                 };
             }
             if let Some(notes) = v.get("notes") {
@@ -419,6 +427,18 @@ pub fn apply(
     }
     for t in &p.tracks {
         if let Some(b) = &t.sound_binding {
+            if !catalog.available(b)
+                && old.tracks.iter().any(|o| {
+                    o.track_id == t.track_id
+                        && o.sound_binding.as_ref().is_some_and(|prev| {
+                            prev.sound_id == b.sound_id
+                                && prev.preset_id == b.preset_id
+                                && prev.resource_digest == b.resource_digest
+                        })
+                })
+            {
+                continue;
+            }
             let b = sound::binding(catalog, &serde_json::to_value(b).unwrap())?;
             catalog.validate_binding_rate(&b, p.sample_rate)?;
             if catalog.find(&b.sound_id)?["format"] == "sf2"
@@ -446,6 +466,7 @@ pub fn load(path: &Path, c: &mut Catalog) -> Res<Project> {
     let canonical = path.canonicalize().map_err(|_| "project_read_failed")?;
     let file = crate::state::regular_file(&canonical).map_err(|_| "project_read_failed")?;
     let v: Value = crate::state::read_json(&file, "invalid_project")?;
+    c.set_project(canonical.parent())?;
     apply(
         &empty(),
         &v,

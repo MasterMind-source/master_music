@@ -57,6 +57,7 @@ type Task = {
   lockScope(input: LockScopeInput): ReturnType<Desktop["lockScope"]>;
   unlockScope(scopeId: string): Promise<boolean>;
   cancelPreview(): void;
+  invalidateSounds(): void;
   reference(file: string): Promise<string>;
   readReference(file: string): ReturnType<Desktop["readReference"]>;
   currentReference(): ReturnType<Desktop["currentReference"]>;
@@ -84,6 +85,8 @@ type Task = {
   soundPreview(soundId: string, presetId: string): Promise<Uint8Array>;
   importSound(path: string): Promise<string>;
   installSound(id: string, proxyFor: (url: URL) => URL | undefined): Promise<string>;
+  renameSound(id: string, name: string): Promise<void>;
+  relinkSound(id: string, path: string): Promise<string>;
   removeSound(id: string): Promise<void>;
   command(text: string, config?: ChatConfig): Promise<string>;
   chat(
@@ -377,6 +380,14 @@ export function installProjects(
         (event: unknown) => emit("chat-tool", id, event),
         (state: unknown) => emit("sync-state", id, state),
         path.join(app.getPath("userData"), ".run-ledger"),
+        () => {
+          for (const [key, session] of sessions) {
+            if (key !== id) session.task.invalidateSounds();
+            media.clearPreviews(key);
+            emit("sounds-changed", key, undefined);
+            changed(key);
+          }
+        },
       );
       const entry: Session = { task, lastUsed: ++clock, busyChat: false };
       sessions.set(id, entry);
@@ -392,6 +403,7 @@ export function installProjects(
     source: string,
     destination: string,
     extra: string[] = [],
+    taskRoot?: string,
   ) {
     try {
       await promisify(execFile)(
@@ -403,9 +415,15 @@ export function installProjects(
         {
           timeout: 120000,
           windowsHide: true,
-          env: process.env.SystemRoot
-            ? { SystemRoot: process.env.SystemRoot }
-            : {},
+          env: {
+            ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+            HME_FLUIDR3_GM_SF2: path.join(resources(), "FluidR3_GM.sf2"),
+            HME_USER_SOUND_REGISTRY: path.join(app.getPath("userData"), ".sound-library", "sound_registry.json"),
+            ...(taskRoot ? {
+              HME_SOUND_REGISTRY: path.join(taskRoot, "sound_registry.json"),
+              HME_ALLOWED_SOUND_DIRS: [taskRoot, path.dirname(destination), resources(), path.join(app.getPath("userData"), ".sound-library")].join(path.delimiter),
+            } : {}),
+          },
         },
       );
     } catch (e) {
@@ -440,11 +458,12 @@ export function installProjects(
     try {
       await mkdir(path.join(staging, "projects"), { mode: 0o700 });
       const copied = path.join(staging, targetRef);
-      await copyProject(project, copied, [source]);
+      await copyProject(project, copied, [source], source);
       // The engine writes canonical media paths. Point them at the published
       // directory before publishing the complete task with a single rename.
       const manifest = path.join(copied, "project.mproj.json");
       const data = JSON.parse(await readFile(manifest, "utf8"));
+      if (!["1.0", "2.0"].includes(data.schema_version)) throw Error("unsupported_schema_version");
       for (const track of data.tracks) {
         for (const region of track.audio_regions ?? []) {
           region.source_path = path.join(
@@ -835,15 +854,22 @@ export function installProjects(
     if (op === "soundPreview" && typeof args[0] === "string" && typeof args[1] === "string")
       return task.soundPreview(args[0], args[1]);
     if (op === "installSound" && typeof args[0] === "string") return task.installSound(args[0], await models.downloadRoute());
+    if (op === "renameSound" && typeof args[0] === "string" && typeof args[1] === "string")
+      return task.renameSound(args[0], args[1]);
+    if (op === "relinkSound" && typeof args[0] === "string") {
+      const pick = await dialog.showOpenDialog(window()!, { title: "重连相同内容的音源", properties: ["openFile"],
+        filters: [{ name: "音源", extensions: ["sf2", "sfz", "wav", "flac"] }] });
+      return pick.canceled ? null : task.relinkSound(args[0], pick.filePaths[0]);
+    }
     if (op === "importSound") {
-      const result = await dialog.showOpenDialog(window()!, {title:"导入 SoundFont 音源", properties:["openFile"], filters:[{ name:"SoundFont", extensions:["sf2"] }]});
+      const result = await dialog.showOpenDialog(window()!, {title:"导入音源", properties:["openFile"], filters:[{ name:"音源", extensions:["sf2", "sfz", "wav", "flac"] }]});
       return result.canceled ? null : task.importSound(result.filePaths[0]);
     }
     if (op === "importSounds") {
       const pick = await dialog.showOpenDialog(window()!, {
-        title: "添加 SoundFont 音源",
+        title: "添加音源",
         properties: ["openFile", "multiSelections"],
-        filters: [{ name: "SoundFont", extensions: ["sf2"] }],
+        filters: [{ name: "音源", extensions: ["sf2", "sfz", "wav", "flac"] }],
       });
       if (pick.canceled) return null;
       const result: SoundImportResult = { added: [], failed: [] };
@@ -1223,9 +1249,6 @@ export function installProjects(
         return;
       }
       const value = await run(id, op, args, turn);
-      if (op === "installSound" || op === "removeSound" ||
-          (op === "importSound" && value) || (op === "importSounds" && (value as SoundImportResult | null)?.added.length))
-        emit("sounds-changed", id, undefined);
       if (
         [
           "command",

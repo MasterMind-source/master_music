@@ -1,4 +1,5 @@
 pub(crate) mod auth;
+mod library;
 mod mapping;
 pub mod pack;
 pub(crate) mod pool;
@@ -144,6 +145,10 @@ impl ResolvedSound {
 pub struct Catalog {
     pub resources: Vec<Value>,
     manifest: Option<PathBuf>,
+    revision: u64,
+    user_revision: u64,
+    user_manifest: Option<PathBuf>,
+    project_root: Option<PathBuf>,
     packs: Vec<Value>,
     packs_manifest: Option<PathBuf>,
 }
@@ -178,6 +183,12 @@ impl Catalog {
         let mut c = Self {
             resources,
             manifest,
+            revision: 0,
+            user_revision: 0,
+            project_root: None,
+            user_manifest: std::env::var_os("HME_USER_SOUND_REGISTRY")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
             packs: vec![],
             packs_manifest: None,
         };
@@ -192,6 +203,7 @@ impl Catalog {
         if let Some(p) = &self.manifest {
             let persisted = if p.try_exists().map_err(|_| "manifest_read_failed")? {
                 let v: Value = state::read_json_path(p, "manifest_read_failed")?;
+                self.revision = v["catalog_revision"].as_u64().unwrap_or(0);
                 v["sounds"]
                     .as_array()
                     .filter(|a| a.iter().all(Value::is_object))
@@ -212,7 +224,7 @@ impl Catalog {
                 }
             }
         }
-        Ok(())
+        self.overlays()
     }
     pub fn refresh(&mut self) -> Res<()> {
         self.read_registry()?;
@@ -222,6 +234,7 @@ impl Catalog {
     fn inspect_resources(&mut self) {
         for r in &mut self.resources {
             Self::inspect_resource(r);
+            library::inspect(r);
         }
     }
     fn inspect_resource(r: &mut Value) {
@@ -317,6 +330,13 @@ impl Catalog {
             midi_channel: optional_int(p, "midi_channel", default_channel, 15, "invalid_presets")?
                 as u8,
             availability: "available".into(),
+            resource_digest: Some(Self::identity(r)?),
+            catalog_revision: Some(if r["internal_origin"] == "user" {
+                self.user_revision
+            } else {
+                self.catalog_revision()
+            }),
+            display_name: Some(string(r, "name")?.into()),
         };
         if let Some(format) = sampler_format {
             let sampler = Self::open_sampler(r, &format)?;
@@ -364,7 +384,9 @@ impl Catalog {
         current.read_registry()?;
         current.read_packs()?;
         Ok((
-            current.manifest == self.manifest
+            current.revision == self.revision
+                && current.user_revision == self.user_revision
+                && current.manifest == self.manifest
                 && current.packs_manifest == self.packs_manifest
                 && current.resources == self.resources
                 && current.packs == self.packs,
@@ -376,6 +398,7 @@ impl Catalog {
             let snapshot = self.snapshot()?;
             let mut next = snapshot.clone();
             next.inspect_resources();
+            next.bump()?;
             let result = change(&mut next)?;
             let (unchanged, _guards) = snapshot.unchanged()?;
             if !unchanged {
@@ -409,10 +432,21 @@ impl Catalog {
             .as_ref()
             .and_then(|p| p.canonicalize().ok())
             .map(|p| p.with_file_name("sound_packs.json"));
+        let closure = self
+            .project_root
+            .as_ref()
+            .map(|p| p.join("sound-closure.json"));
         let protected: Vec<_> = self
             .manifest
             .as_deref()
             .into_iter()
+            .chain(self.user_manifest.as_deref())
+            .chain(closure.as_deref())
+            .chain(
+                self.resources
+                    .iter()
+                    .filter_map(|r| r["internal_path"].as_str().map(Path::new)),
+            )
             .chain(packs.as_deref())
             .chain(canonical_packs.as_deref())
             .chain(
@@ -436,7 +470,8 @@ impl Catalog {
             base_root: r["internal_pack_root"].as_str().map(Path::new),
             allowed_roots: roots,
             environment_roots: if r["builtin"] == true { &[] } else { env },
-            allow_leaf_alias: r["format"] == "sf2",
+            allow_leaf_alias: r["format"] == "sf2" && r["managed"] != true,
+            managed: r["managed"] == true,
         }
     }
     fn recorded_roots(r: &Value) -> Res<Vec<PathBuf>> {
@@ -482,31 +517,19 @@ impl Catalog {
         Ok(())
     }
     pub(crate) fn verify_project_sounds(&self, project: &Project) -> Res<()> {
-        let mut verified = std::collections::HashSet::new();
-        for binding in project
+        for b in project
             .tracks
             .iter()
             .filter_map(|t| t.sound_binding.as_ref())
         {
-            self.validate_binding_rate(binding, project.sample_rate)?;
-            if !verified.insert((&binding.sound_id, &binding.preset_id)) {
-                continue;
-            }
-            if let Ok(resource) = self.find(&binding.sound_id) {
-                if let Some(format) = SamplerFormat::of(resource) {
-                    Self::open_sampler(resource, &format)?;
-                    if !resource["presets"]
-                        .as_array()
-                        .is_some_and(|ps| ps.iter().any(|p| p["preset_id"] == binding.preset_id))
-                    {
-                        return err("preset_id_invalid");
-                    }
-                }
-            } else if matches!(binding.preset_id.as_str(), "wavkit.default" | "sfz.default") {
-                return err("sound_id_missing");
+            if self.available(b) {
+                self.validate_binding_rate(b, project.sample_rate)?;
             }
         }
         Ok(())
+    }
+    pub fn catalog_revision(&self) -> u64 {
+        self.revision.saturating_add(self.user_revision)
     }
     fn format<'a>(q: &'a Value, old: Option<&'a Value>) -> Res<&'a str> {
         let format = q
@@ -542,6 +565,10 @@ impl Catalog {
             },
             |r| Self::scope(r, &allowed, &env),
         );
+        let scope = Scope {
+            managed: scope.managed || q["managed_import"] == true,
+            ..scope
+        };
         let mut resource = Self::resource_from_path(q, old, Path::new(raw), scope)?;
         if !allowed.is_empty() {
             resource["internal_allowed_roots"] = json!(allowed);
@@ -572,6 +599,19 @@ impl Catalog {
                 SamplerFormat::Sfz => path.to_owned(),
             };
             let sampler = format.load(&path, scope)?;
+            if scope.managed {
+                let frames = sampler
+                    .instrument
+                    .sources
+                    .iter()
+                    .try_fold(0usize, |n, s| {
+                        n.checked_add(s.frames.max(s.target_frames(48000)))
+                    })
+                    .ok_or("sound_decode_budget_exceeded")?;
+                if frames > pool::INSTRUMENT_BYTES / 8 {
+                    return err("sound_decode_budget_exceeded");
+                }
+            }
             r["internal_path"] = json!(sampler.dependencies[0].path());
             r["internal_dependencies"] = json!(sampler.dependencies);
             r["internal_pending_dependencies"] = r["internal_dependencies"].clone();
@@ -588,7 +628,7 @@ impl Catalog {
             let file = open_authorized_sound_file(
                 path,
                 Scope {
-                    allow_leaf_alias: true,
+                    allow_leaf_alias: !scope.managed,
                     ..scope
                 },
                 "sf2_missing",
@@ -627,6 +667,10 @@ impl Catalog {
         }
         r["availability"] = json!("available");
         r["reason"] = json!("");
+        if let Some(v) = q.get("display_name") {
+            r["name"] = v.clone();
+        }
+        library::identify(&mut r, old)?;
         Ok(r)
     }
     fn sf2_presets(file: &AuthorizedFile, supplied_presets: Option<&Value>) -> Res<Vec<Value>> {
@@ -680,25 +724,64 @@ impl Catalog {
         Ok(presets)
     }
     pub fn handle(&mut self, op: &str, q: &Value) -> Res<Value> {
+        if matches!(op, "sound_update" | "sound_remove" | "sound_register")
+            && self.user_manifest.is_some()
+        {
+            self.refresh()?;
+            if let Ok(resource) = self.find(string(q, "sound_id")?) {
+                if resource["internal_origin"] == "user" || resource["internal_shared"] == true {
+                    if op == "sound_register"
+                        || q.get("path").is_some()
+                        || q.get("presets").is_some()
+                    {
+                        return err("sound_identity_mismatch");
+                    }
+                    let mut library = self.clone();
+                    library.manifest = library.user_manifest.take();
+                    library.project_root = None;
+                    library.packs_manifest = None;
+                    library.user_revision = 0;
+                    let out = library.handle(op, q)?;
+                    self.refresh()?;
+                    return Ok(out);
+                }
+            }
+        }
         match op {
             "sound_catalog" | "catalog_list" | "discover_sounds" => {
                 self.refresh()?;
-                Ok(json!({"resources":self.public(),"host":host()}))
+                Ok(
+                    json!({"resources":self.public(),"catalog_revision":self.catalog_revision(),"host":host()}),
+                )
             }
             "sound_search" => {
                 self.refresh()?;
-                let term = q
+                let query = q
                     .get("query")
                     .or_else(|| q.get("text"))
                     .and_then(Value::as_str)
                     .unwrap_or("")
-                    .to_lowercase();
-                let a: Vec<_> = self
-                    .public()
-                    .into_iter()
-                    .filter(|r| r.to_string().to_lowercase().contains(&term))
-                    .collect();
-                Ok(json!({"resources":a,"host":host()}))
+                    .trim();
+                let (kind, exact) = self.choices(query);
+                let term = query.to_lowercase();
+                let a: Vec<_> = if exact.is_empty() {
+                    self.public()
+                        .into_iter()
+                        .filter(|r| r.to_string().to_lowercase().contains(&term))
+                        .collect()
+                } else {
+                    exact.iter().map(|r| public(r)).collect()
+                };
+                let offset = optional_int(q, "offset", 0, 1 << 32, "invalid_offset")? as usize;
+                let limit = optional_int(q, "limit", 50, 200, "invalid_limit")? as usize;
+                if limit == 0 {
+                    return err("invalid_limit");
+                }
+                let total = a.len();
+                let candidates:Vec<_>=exact.iter().skip(offset).take(limit).map(|r|json!({"sound_id":r["sound_id"],"display_name":r["display_name"],"resource_digest":r["resource_digest"]})).collect();
+                Ok(
+                    json!({"resolution":kind,"ambiguous":exact.len()>1,"candidates":candidates,"resources":a.into_iter().skip(offset).take(limit).collect::<Vec<_>>(),"host":host(),"fallback":false,"total":total,"next_offset":(offset+limit<total).then_some(offset+limit),"catalog_revision":self.catalog_revision()}),
+                )
             }
             "sound_register" | "sound_update" => self.transaction(|c| {
                 let id = string(q, "sound_id")?;
@@ -711,6 +794,9 @@ impl Catalog {
                 }
                 if op == "sound_register" && idx.is_some() && !boolean(q, "overwrite", false)? {
                     return err("sound_exists");
+                }
+                if idx.is_some_and(|i| c.resources[i]["internal_origin"] == "fork") {
+                    return err("fork_sound_protected");
                 }
                 let r = Self::make_resource(q, idx.map(|i| &c.resources[i]))?;
                 let out = public(&r);
@@ -730,11 +816,14 @@ impl Catalog {
                         }
                     }
                 }
-                Ok(json!({"resource":out}))
+                Ok(json!({"resource":out,"catalog_revision":c.catalog_revision()}))
             }),
             "sound_remove" => self.transaction(|c| {
                 let id = string(q, "sound_id")?;
                 let r = c.find(id)?;
+                if r["internal_origin"] == "fork" {
+                    return err("fork_sound_protected");
+                }
                 if r["builtin"] == true {
                     return err("builtin_sound_protected");
                 }
@@ -742,7 +831,7 @@ impl Catalog {
                     return err("sound_in_use");
                 }
                 c.resources.retain(|r| r["sound_id"] != id);
-                Ok(json!({"removed":true,"sound_id":id}))
+                Ok(json!({"removed":true,"sound_id":id,"catalog_revision":c.catalog_revision()}))
             }),
             "sound_validate" => {
                 self.refresh()?;
@@ -873,6 +962,16 @@ pub fn binding(c: &Catalog, q: &Value) -> Res<Binding> {
         ResolvedSound::Sampler { .. } => None,
     };
     let (mut b, _) = resolved.into_binding();
+    b.check_digest(q)?;
+    if q.get("resource_digest").is_some() {
+        b.display_name = Some(string(q, "display_name")?.into());
+        b.catalog_revision = Some(integer(
+            q,
+            "catalog_revision",
+            (1 << 53) - 1,
+            "invalid_catalog_revision",
+        )?);
+    }
     b.midi_channel = optional_int(
         q,
         "midi_channel",

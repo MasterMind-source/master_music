@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { IntegrationError, SessionSummary } from './contracts.js';
+import { assertProjectSchema, IntegrationError, SessionSummary } from './contracts.js';
 import type { ArrangementSpec } from './arrangement-spec.js';
 import type { StyleBlueprint } from './style-engine.js';
 
@@ -67,6 +67,7 @@ export class CheckpointStore {
     summary: SessionSummary,
     opts: { checkpoint_id?: string; label?: string; rearrangement?: RearrangementCheckpoint; native_snapshot?: string } = {},
   ): Promise<CheckpointMeta> {
+    assertProjectSchema(summary.schema_version);
     const dir = this.sessionDir(sessionId);
     await fs.mkdir(dir, { recursive: true });
     const checkpointId = opts.checkpoint_id ? safeId(opts.checkpoint_id) : `ckpt-${crypto.randomUUID().slice(0, 8)}`;
@@ -130,6 +131,7 @@ export class CheckpointStore {
       for (const f of files) {
         const raw = await fs.readFile(path.join(dir, f), 'utf8');
         const parsed = JSON.parse(raw) as SessionCheckpoint;
+        assertProjectSchema(parsed.summary.schema_version);
         const totalNotes = (parsed.summary.tracks ?? []).reduce((acc, t) => acc + (t.notes?.length ?? t.note_count ?? 0), 0);
         out.push({
           checkpoint_id: parsed.checkpoint_id,
@@ -142,7 +144,8 @@ export class CheckpointStore {
         });
       }
       return out.sort((a, b) => a.created_at.localeCompare(b.created_at));
-    } catch {
+    } catch (error) {
+      if (error instanceof IntegrationError) throw error;
       return [];
     }
   }
@@ -151,8 +154,11 @@ export class CheckpointStore {
     const fp = this.filePath(sessionId, checkpointId);
     try {
       const raw = await fs.readFile(fp, 'utf8');
-      return JSON.parse(raw) as SessionCheckpoint;
-    } catch {
+      const checkpoint = JSON.parse(raw) as SessionCheckpoint;
+      assertProjectSchema(checkpoint.summary.schema_version);
+      return checkpoint;
+    } catch (error) {
+      if (error instanceof IntegrationError) throw error;
       throw new IntegrationError('invalid_input', 'checkpoint_not_found', false, 'list_checkpoints_and_choose_a_valid_id');
     }
   }

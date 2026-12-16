@@ -19,7 +19,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { EngineAdapter, type AdapterOptions } from '../core/engine-adapter.js';
-import { ControlChange, IntegrationError, Note, TrackSummary, sanitizeError, type SoundResourceDiagnostics } from '../core/contracts.js';
+import { resolveSound, selectSound } from '../core/sound-resolution.js';
+import { assertProjectSchema, ControlChange, IntegrationError, Note, TrackSummary, sanitizeError, type SoundResourceDiagnostics } from '../core/contracts.js';
 import { Sandbox, validateTranscriptionFileName, type AudioSnapshotSource } from '../core/sandbox.js';
 import { ingestAudio, AudioDecodeProcessRegistry } from '../core/audio-ingest.js';
 import { measureAuditionPair, measureEnsembleBalance } from '../core/audition-loudness.js';
@@ -771,6 +772,7 @@ export class MusicService {
       ...(opts.include_automation && { include_automation: true,
         ...(this.adapter.supportsDelay() && { include_effects: true }) }),
     });
+    assertProjectSchema(r.schema_version);
     let out: any = { ...r, revision: this.adapter.getRevision(), timeline: { ...(r.timeline ?? {}), sample_rate: r.sample_rate ?? r.timeline?.sample_rate ?? 48000 } };
     if (this.referencedSessionId) out.session_id = this.referencedSessionId;
     if (include_notes && r.tracks?.some((t: any) => t.kind === 'midi' && (!Array.isArray(t.notes) || !Array.isArray(t.cc)))) {
@@ -1200,7 +1202,7 @@ export class MusicService {
               track_id: dst.track_id,
               sound_id: src.sound_binding.sound_id,
               ...(src.sound_binding.preset_id ? { preset_id: src.sound_binding.preset_id } : {}),
-              allow_fallback: true,
+              resource_digest: src.sound_binding.resource_digest, allow_fallback: false,
             });
             soundBindingsRestored.push(dst.track_id);
           }
@@ -1423,6 +1425,27 @@ export class MusicService {
     }
   }
 
+  private async previewSound(request: { sound_id: string; preset_id?: string; resource_digest?: string;
+    midi_channel?: number; path: string; duration_seconds: number; allow_fallback: boolean }) {
+    if (!this.adapter.getSessionId()) return this.adapter.call('sound_preview', request);
+    if (this.adapter.supportsSoundCatalogV2()) {
+      const { resources } = await this.adapter.call('sound_catalog');
+      const resource = selectSound(resources as Array<{ sound_id: string; availability: string; fork_copy?: boolean }>, request.sound_id);
+      request = { ...request, sound_id: resource.sound_id };
+      // Only the project session can see a fork's private, verified copies.
+      if (resource.fork_copy) return this.adapter.call('sound_preview', request);
+    }
+    const preview = new EngineAdapter({
+      ...this.opts, backend: 'dummy', soundRegistryPath: this.adapter.getSoundRegistryPath(),
+    });
+    try {
+      await preview.start();
+      return await preview.call('sound_preview', request);
+    } finally {
+      await preview.close().catch(() => {});
+    }
+  }
+
   private async handleSoundTool(input: any): Promise<any> {
     switch (input.action) {
       case 'capabilities': {
@@ -1490,19 +1513,22 @@ export class MusicService {
       case 'search': {
         const cat = await this.adapter.call('sound_catalog');
         const resources: any[] = Array.isArray(cat?.resources) ? cat.resources : [];
-        const q = String(input.query ?? '').trim().toLowerCase();
+        const query = String(input.query ?? '').trim();
+        const exact = query && resolveSound(resources, query);
+        const presetOffset = input.preset_offset ?? 0, presetLimit = input.preset_limit ?? 24;
+        const q = query.toLowerCase();
         const tag = String(input.tag ?? '').trim().toLowerCase();
         const fmt = String(input.format ?? '').trim().toLowerCase();
         const availOnly = input.available_only !== false;
 
         const matches: any[] = [];
-        for (const r of resources) {
+        for (const r of exact ? exact.matches : resources) {
           if (availOnly && r.availability !== 'available') continue;
           if (fmt && String(r.format ?? '').toLowerCase() !== fmt) continue;
           const rTags: string[] = Array.isArray(r.tags) ? r.tags.map((t: string) => t.toLowerCase()) : [];
           if (tag && !rTags.some((t) => t.includes(tag))) continue;
           const presets: any[] = Array.isArray(r.presets) ? r.presets : [];
-          const matchedPresets = q
+          const matchedPresets = q && !exact
             ? presets.filter(
                 (p) =>
                   String(p.preset_id ?? '').toLowerCase().includes(q) ||
@@ -1511,7 +1537,7 @@ export class MusicService {
               )
             : presets;
           const resMatches =
-            !q ||
+            !!exact || !q || r.aliases?.some((a: string) => a.toLowerCase().includes(q)) ||
             String(r.sound_id ?? '').toLowerCase().includes(q) ||
             String(r.name ?? '').toLowerCase().includes(q) ||
             rTags.some((t) => t.includes(q)) ||
@@ -1525,17 +1551,28 @@ export class MusicService {
               tags: r.tags ?? [],
               fallback_sound_id: r.fallback_sound_id ?? '',
               preset_count: presets.length,
-              matched_presets: matchedPresets.slice(0, 24),
+              display_name: r.display_name ?? r.name, aliases: r.aliases ?? [],
+              content_sha256: r.content_sha256, resource_digest: r.resource_digest,
+              matched_preset_count: matchedPresets.length,
+              next_preset_offset: presetOffset + presetLimit < matchedPresets.length ? presetOffset + presetLimit : null,
+              matched_presets: matchedPresets.slice(presetOffset, presetOffset + presetLimit),
+              fallback: false,
+              ...(r.opcode_report && { opcode_report: r.opcode_report }),
               ...(r.ignored_opcodes === undefined ? {} : { ignored_opcodes: r.ignored_opcodes }),
             });
           }
         }
-        return this.sandbox.sanitize({ query: input.query ?? null, match_count: matches.length, matches });
+        const offset = input.offset ?? 0, limit = input.limit ?? 50;
+        return this.sandbox.sanitize({ query: input.query ?? null, match_count: matches.length,
+          total: matches.length, offset, limit, next_offset: offset + limit < matches.length ? offset + limit : null,
+          catalog_revision: cat.catalog_revision, fallback: false,
+          ...(exact ? { resolution: exact.kind, ambiguous: exact.ambiguous, candidates: exact.candidates.slice(offset, offset + limit) } : {}),
+          matches: matches.slice(offset, offset + limit) });
       }
       case 'register': {
         const payload: any = {
           sound_id: input.sound_id,
-          name: input.name,
+          name: input.display_name ?? input.name,
           format: input.format,
           category: input.category,
           license: input.license,
@@ -1552,7 +1589,7 @@ export class MusicService {
       }
       case 'update': {
         const payload: any = { sound_id: input.sound_id };
-        for (const k of ['name', 'category', 'license', 'fallback_sound_id', 'plugin_uri', 'tags', 'presets'] as const) {
+        for (const k of ['display_name', 'name', 'category', 'license', 'fallback_sound_id', 'plugin_uri', 'tags', 'presets'] as const) {
           if (input[k] !== undefined) payload[k] = input[k];
         }
         if (input.path) {
@@ -1576,18 +1613,20 @@ export class MusicService {
         return this.sandbox.sanitize(
           await this.adapter.call('sound_validate', input.sound_id ? { sound_id: input.sound_id } : {}),
         );
-      case 'bind':
-        return this.sandbox.sanitize(
-          await this.adapter.call(
-            'sound_bind',
-            {
-              track_id: input.track_id,
-              sound_id: input.sound_id,
-              preset_id: input.preset_id,
-              allow_fallback: Boolean(input.allow_fallback),
-            },
-          ),
-        );
+      case 'bind': {
+        const { resources } = await this.adapter.call('sound_catalog');
+        const selected = selectSound(resources, input.sound_id);
+        if (selected.sound_id !== input.sound_id) {
+          const track = (await this.summary()).tracks.find((t: TrackSummary) => t.track_id === input.track_id);
+          if (track?.sound_binding) throw new IntegrationError('precondition', 'explicit_sound_id_required');
+        }
+        const digest = input.resource_digest ?? (selected.availability === 'available' ? selected.resource_digest : undefined);
+        const result = await this.adapter.call('sound_bind', {
+          track_id: input.track_id, sound_id: selected.sound_id, preset_id: input.preset_id,
+          resource_digest: digest, allow_fallback: Boolean(input.allow_fallback),
+        });
+        return this.sandbox.sanitize({ ...result, fallback: Boolean(result.fallback_used || !input.preset_id) });
+      }
       case 'calibrate': {
         const started = Date.now();
         const sessionId = this.sid(input);
@@ -1597,6 +1636,7 @@ export class MusicService {
           track.kind === 'midi' && (!input.track_ids?.length || input.track_ids.includes(track.track_id)));
         const probes = new Map<string, CalibrationProbe>();
         for (const track of selected) {
+          if (track.missing_dependency) throw new IntegrationError('unavailable', 'missing_dependency');
           const binding = track.sound_binding ?? {};
           if (!binding.sound_id) continue;
           const role = track.role ?? this.roleMaps.get(sessionId)?.get(track.track_id) ?? inferRoleFromTrack(track);
@@ -1618,22 +1658,13 @@ export class MusicService {
           const relativePath = `.tmp_calibration/${crypto.randomUUID()}.wav`;
           const fullPath = this.sandbox.safeWorkspaceFile(relativePath);
           await fs.mkdir(path.dirname(fullPath), { recursive: true });
-          const previewAdapter = new EngineAdapter({
-            ...this.opts, backend: 'dummy', soundRegistryPath: this.adapter.getSoundRegistryPath(),
-          });
-          let result: any;
           let probe: Omit<CalibrationProbe, 'wall_elapsed_ms'>;
           try {
-            try {
-              await previewAdapter.start();
-              result = await previewAdapter.call('sound_preview', {
-                sound_id: binding.sound_id, preset_id: binding.preset_id,
-                midi_channel: binding.midi_channel ?? 0, path: fullPath,
-                duration_seconds: input.duration_seconds ?? 1.5, allow_fallback: true,
-              });
-            } finally {
-              await previewAdapter.close().catch(() => {});
-            }
+            const result = await this.previewSound({
+              sound_id: binding.sound_id, preset_id: binding.preset_id, resource_digest: binding.resource_digest,
+              midi_channel: binding.midi_channel ?? 0, path: fullPath,
+              duration_seconds: input.duration_seconds ?? 1.5, allow_fallback: false,
+            });
             const audio = analyzeWavBuffer(await fs.readFile(fullPath));
             const effective = result.binding ?? {
               sound_id: result.sound_id ?? binding.sound_id,
@@ -1675,7 +1706,6 @@ export class MusicService {
               }], probe_flags: [], error_code: safeError.code,
             };
           } finally {
-            await previewAdapter.close().catch(() => {});
             await fs.rm(fullPath, { force: true }).catch(() => {});
           }
           probes.set(key, { ...probe, wall_elapsed_ms: Date.now() - probeStarted });
@@ -1693,28 +1723,14 @@ export class MusicService {
         const full = this.sandbox.safeWorkspaceFile(rel);
         await fs.mkdir(path.dirname(full), { recursive: true });
         const previewReq = {
-          sound_id: input.sound_id,
+          sound_id: input.sound_id, resource_digest: input.resource_digest,
           preset_id: input.preset_id,
           path: full,
           duration_seconds: input.duration_seconds ?? 1.5,
           allow_fallback: Boolean(input.allow_fallback),
         };
-        let r: any;
-        if (this.adapter.getSessionId()) {
-          // Run sound preview in a short-lived isolated dummy engine so an open project is never disrupted.
-          const previewAdapter = new EngineAdapter({
-            ...this.opts, backend: 'dummy', soundRegistryPath: this.adapter.getSoundRegistryPath(),
-          });
-          try {
-            await previewAdapter.start();
-            r = await previewAdapter.call('sound_preview', previewReq);
-          } finally {
-            await previewAdapter.close().catch(() => {});
-          }
-        } else {
-          r = await this.adapter.call('sound_preview', previewReq);
-        }
-        return this.sandbox.sanitize({ ...r, artifact: rel });
+        const r = await this.previewSound(previewReq);
+        return this.sandbox.sanitize({ ...r, fallback: Boolean(r.fallback_used || !input.preset_id), artifact: rel });
       }
       default:
         throw new IntegrationError('invalid_input', `unknown_sound_action:${input.action}`);
@@ -2254,11 +2270,14 @@ export class MusicService {
       const channel = track.sound_binding?.midi_channel ?? (trackRole === 'drums' ? 9 : 0);
       if (override) {
         const { sound_id, preset_id } = typeof override === 'string' ? { sound_id: override, preset_id: undefined } : override;
-        const resource = catalog.find((item) => item.sound_id === sound_id && item.availability === 'available');
+        const resource = selectSound(catalog, sound_id);
+        if (resource.availability !== 'available' || (track.sound_binding && resource.sound_id !== sound_id)) {
+          throw new IntegrationError('invalid_input', 'rearrange_sound_override_unavailable');
+        }
         const preset = resource?.presets?.find((item) => (preset_id === undefined || item.preset_id === preset_id) &&
           (item.midi_channel === undefined || (item.midi_channel === 9) === (trackRole === 'drums')));
-        if (!resource || !preset) throw new IntegrationError('invalid_input', 'rearrange_sound_override_unavailable');
-        binding = { sound_id, preset_id: preset.preset_id, midi_channel: preset.midi_channel ?? channel };
+        if (!preset) throw new IntegrationError('invalid_input', 'rearrange_sound_override_unavailable');
+        binding = { sound_id: resource.sound_id, preset_id: preset.preset_id, midi_channel: preset.midi_channel ?? channel };
       } else if (entry) {
         binding = catalog.some((item) => item.sound_id === entry.sound_id && item.availability === 'available')
           ? entry : entry.fallback ?? entry;
@@ -4385,6 +4404,7 @@ export class MusicService {
   }
 
   private projectResult(result: any, projectPath: string, sessionId?: string) {
+    assertProjectSchema(result.schema_version);
     const project_ref = this.sandbox.projectRef(projectPath);
     this.referencedSessionId = sessionId;
     if (sessionId) this.sandbox.register(sessionId, projectPath);
@@ -4641,7 +4661,7 @@ export class MusicService {
         const slug = (input.name ?? 'project').replace(/[^a-zA-Z0-9_-]+/g, '-').slice(0, 64) || 'project';
         const p = path.join(this.sandbox.root, 'projects', `${slug}-${crypto.randomUUID().slice(0, 8)}`);
         await fs.mkdir(path.dirname(p), { recursive: true });
-        const r = await this.adapter.call('create', { path: p });
+        const r = await this.adapter.call('create', { path: p, ...(input.schema_version && { schema_version: input.schema_version }) });
         return this.projectResult(r, p);
       }
       case 'music_open_project': {
@@ -5158,6 +5178,7 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
       'cherry_pick',
     ]),
     name: z.string().optional(),
+    schema_version: z.enum(['1.0', '2.0']).optional(),
     project_ref: z.string().min(1).optional(),
     bpm: z.number().optional(),
     numerator: z.number().int().optional(),
@@ -5233,6 +5254,12 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
     query: z.string().optional(),
     tag: z.string().optional(),
     available_only: z.boolean().optional(),
+    display_name: z.string().trim().min(1).max(160).optional(),
+    resource_digest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+    offset: z.number().int().nonnegative().max(0xffffffff).optional(),
+    limit: z.number().int().min(1).max(200).optional(),
+    preset_offset: z.number().int().nonnegative().max(0xffffffff).optional(),
+    preset_limit: z.number().int().min(1).max(200).optional(),
   }),
   music_style: z.object({
     ...base,

@@ -300,6 +300,7 @@ impl Parser<'_> {
                     .filter(|rest| rest.starts_with(char::is_whitespace))
                     .ok_or("invalid_sfz_directive")?;
                 let (name, rest) = quoted(args.trim_start()).ok_or("invalid_sfz_include")?;
+                self.check_relative(name)?;
                 let path = relative_path(self.root, directory, name)?;
                 self.parse_file(self.open_dependency(&path, "sfz_include_missing")?)?;
                 line = rest;
@@ -352,7 +353,21 @@ impl Parser<'_> {
         Ok(())
     }
 
+    fn check_relative(&self, path: &str) -> Res<()> {
+        if self.scope.managed
+            && path
+                .split(['/', '\\'])
+                .any(|part| part == ".." || part.contains(':'))
+        {
+            return err(ESCAPE);
+        }
+        Ok(())
+    }
+
     fn opcode(&mut self, directory: &Path, name: &str, value: &str) -> Res<()> {
+        if matches!(name, "sample" | "default_path") {
+            self.check_relative(value)?;
+        }
         if matches!(self.section, Section::Control) && name == "default_path" {
             self.default_path = if value.is_empty() {
                 None

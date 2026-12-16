@@ -3,7 +3,7 @@ mod unix_audio;
 #[cfg(unix)]
 pub(crate) use unix_audio::audio_snapshot;
 #[cfg(windows)]
-pub(crate) use windows::windows_file_identity;
+pub(crate) use windows::{require_single_link, windows_file_identity};
 #[cfg(windows)]
 mod windows;
 use crate::model::*;
@@ -117,7 +117,7 @@ pub fn opened_path(file: &File) -> std::io::Result<PathBuf> {
     Ok(PathBuf::from(OsStr::from_bytes(path.to_bytes())))
 }
 
-pub fn read_json<T: serde::de::DeserializeOwned>(file: &File, error: &str) -> Res<T> {
+fn read_json_bytes(file: &File, error: &str) -> Res<Vec<u8>> {
     if file.metadata().map_err(|_| error)?.len() > MAX_JSON_BYTES as u64 {
         return err("json_budget_exceeded");
     }
@@ -128,7 +128,29 @@ pub fn read_json<T: serde::de::DeserializeOwned>(file: &File, error: &str) -> Re
     if bytes.len() > MAX_JSON_BYTES {
         return err("json_budget_exceeded");
     }
-    serde_json::from_slice(&bytes).map_err(|_| error.into())
+    Ok(bytes)
+}
+
+pub fn read_json<T: serde::de::DeserializeOwned>(file: &File, error: &str) -> Res<T> {
+    serde_json::from_slice(&read_json_bytes(file, error)?).map_err(|_| error.into())
+}
+
+pub fn read_project(path: &Path, missing: &str) -> Res<Project> {
+    let file = regular_file(path).map_err(|_| missing)?;
+    let bytes = read_json_bytes(&file, "invalid_project")?;
+    let project: Project = serde_json::from_slice(&bytes).map_err(|_| {
+        // Future layouts may fail strict deserialization before Project::validate.
+        #[derive(serde::Deserialize)]
+        struct Header {
+            schema_version: serde_json::Value,
+        }
+        match serde_json::from_slice::<Header>(&bytes) {
+            Ok(h) if schema(Some(&h.schema_version), "").is_err() => "unsupported_schema_version",
+            _ => "invalid_project",
+        }
+    })?;
+    project.validate()?;
+    Ok(project)
 }
 
 pub fn read_json_path<T: serde::de::DeserializeOwned>(path: &Path, error: &str) -> Res<T> {
@@ -456,9 +478,7 @@ impl Session {
         Self::read_document(&dir.join("project.mproj.json"), "session_missing")
     }
     fn read_document(path: &Path, missing: &str) -> Res<Project> {
-        let file = regular_file(path).map_err(|_| missing)?;
-        let p: Project = read_json(&file, "invalid_project")?;
-        p.validate()?;
+        let p = read_project(path, missing)?;
         for t in &p.tracks {
             for a in &t.audio_regions {
                 crate::dsp::audio_io::verify(a)?;

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { CatalogSound, LocalSound } from "./desktop-types";
+import { resolveSound } from "../../music_integration/packages/core/sound-resolution";
 import { Icon } from "./ui-icon";
 import { SoundAudition } from "./sound-audition";
 
@@ -25,6 +26,7 @@ export function SoundLibrarySettings({ id }: { id: string }) {
   const [catalog, setCatalog] = useState<CatalogSound[]>();
   const [query, setQuery] = useState("");
   const [busy, setBusy] = useState("");
+  const [renaming, rename] = useState<{ id: string; name: string }>();
   const [confirm, setConfirm] = useState<string>();
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
@@ -35,17 +37,21 @@ export function SoundLibrarySettings({ id }: { id: string }) {
 
   useEffect(() => {
     let active = true;
-    window.desktop.sounds(id).then(result => {
+    const load = () => window.desktop.sounds(id).then(result => {
       if (active) setLocal(result);
     }).catch(error => {
       if (active) setLoadError(String(error));
+    });
+    void load();
+    const unsubscribe = window.desktop.onSoundsChanged(task => {
+      if (task === id) { setAudition(undefined); void load(); }
     });
     window.desktop.soundLibraryCatalog(id).then(result => {
       if (active) setCatalog(result);
     }).catch(error => {
       if (active) setCatalogError(String(error));
     });
-    return () => { active = false; };
+    return () => { active = false; unsubscribe(); };
   }, [id]);
 
   async function change<T>(key: string, operation: () => Promise<T | null>, success: string | ((result: T) => string)) {
@@ -65,13 +71,18 @@ export function SoundLibrarySettings({ id }: { id: string }) {
     } finally {
       setBusy("");
       setConfirm(undefined);
+      rename(undefined);
     }
   }
 
   const words = query.trim().toLowerCase().split(/\s+/u).filter(Boolean);
   const matches = (...fields: string[]) => words.every(word => fields.join(" ").toLowerCase().includes(word));
   const localRows = local?.filter(sound => !sound.capabilityOnly);
-  const matchingLocal = localRows?.filter(sound => matches(sound.name, sound.format, sound.purpose ?? "", origins[sound.origin], ...sound.categories, ...sound.usedBy));
+  const exact = query.trim() && resolveSound((localRows ?? []).map(sound => ({
+    sound_id: sound.id, display_name: sound.name, aliases: sound.aliases,
+    content_sha256: sound.contentSha256, availability: sound.availability, sound,
+  })), query.trim());
+  const matchingLocal = exact ? exact.matches.map(row => row.sound) : localRows?.filter(sound => matches(sound.name, sound.id, ...(sound.aliases ?? []), ...(sound.tags ?? []), sound.format, sound.purpose ?? "", origins[sound.origin], ...sound.categories, ...sound.usedBy));
   const formatNotes = local?.filter(sound => sound.capabilityOnly && matches(sound.name, sound.format, sound.purpose ?? ""));
   const catalogRows = catalog?.filter(sound => (!category || category === sound.category) &&
     matches(sound.name, sound.category, sound.purpose, sound.license, sound.author, "SF2"));
@@ -92,7 +103,7 @@ export function SoundLibrarySettings({ id }: { id: string }) {
   return (
     <section className="settings-pane sound-library-settings">
       <div className="settings-page-title">
-        <div><h3>音源库</h3><p>在这里添加、试听和删除当前创作的音源。</p></div>
+        <div><h3>音源库</h3><p>导入的音源由所有创作共享。WAV 和 FLAC 将分别映射到 MIDI 36。</p></div>
       </div>
       <div className="settings-actions sound-library-tabs" aria-label="音源视图">
         <button aria-pressed={view === "local"} onClick={() => switchView("local")}>本地音源{localRows ? ` · ${localRows.length}` : ""}</button>
@@ -107,7 +118,7 @@ export function SoundLibrarySettings({ id }: { id: string }) {
           <button className="settings-primary" disabled={!!busy} onClick={() => void change("import", () => window.desktop.importSounds(id), result => {
             if (result.failed.length) setError(result.failed.map(item => item.name + " · " + item.message).join("\n"));
             return result.added.length ? `已添加 ${result.added.length} 个音源，可在设置中试听。` : "";
-          })}>添加 SF2…</button>
+          })}>添加 SF2 / SFZ / WAV / FLAC…</button>
         ) : <select aria-label="筛选音源类别" value={category} onChange={e => { setCategory(e.target.value); setAudition(undefined); }}>
           <option value="">全部类别</option>
           {[...new Set(catalog?.map(sound => sound.category))].map(category => <option key={category}>{category}</option>)}
@@ -118,6 +129,8 @@ export function SoundLibrarySettings({ id }: { id: string }) {
       {error && <p className="settings-error sound-library-error" role="alert">{error}</p>}
       {view === "local" ? (
         <>
+          {exact && exact.ambiguous && <p role="status">找到多个音源，请按音源 ID 确认。</p>}
+          {exact && exact.kind === "relink" && <p role="status">入口文件摘要匹配，重连时还会校验采样依赖。</p>}
           {loadError && <p className="settings-error" role="alert">{loadError}</p>}
           {!matchingLocal && !loadError && <p role="status">正在读取本地音源…</p>}
           {matchingLocal?.length === 0 && <p>{query.trim() ? "没有匹配的本地音源。" : "此创作还没有可列出的本地音源。"}</p>}
@@ -127,13 +140,27 @@ export function SoundLibrarySettings({ id }: { id: string }) {
                 <div className="settings-card-title"><strong>{sound.name}</strong><span>{origins[sound.origin]}</span></div>
                 <small>{sound.format.toUpperCase()} · {sound.count} 个预设 · {availability[sound.availability] ?? sound.availability}</small>
                 <p>{sound.purpose ?? formatPurpose[sound.format] ?? "此创作中已注册的音色资源。"}</p>
+                {(sound.managed || (exact && exact.ambiguous)) && <small>{sound.id} {sound.digest?.slice(0, 12)}</small>}
+                {!!sound.aliases?.length && <small>曾用名 · {sound.aliases.join("、")}</small>}
+                {sound.opcodeReport && <small>SFZ 兼容性 · {sound.opcodeReport.partial
+                  ? "已忽略 " + Object.entries(sound.opcodeReport.ignored).map(([key, count]) => key + " × " + count).join("、")
+                  : "没有忽略的 Opcode"}</small>}
+                {renaming?.id === sound.id && <form onSubmit={event => {
+                  event.preventDefault();
+                  void change(sound.id, () => window.desktop.renameSound(id, sound.id, renaming.name.trim()), "名称已更新。");
+                }}>
+                  <input aria-label="音源显示名" maxLength={160} value={renaming.name}
+                    onChange={event => rename({ id: sound.id, name: event.target.value })} />
+                  <button disabled={!!busy || !renaming.name.trim()}>保存名称</button>
+                  <button type="button" onClick={() => rename(undefined)}>取消</button>
+                </form>}
                 {sound.categories.length > 0 && <small>预设类别 · {sound.categories.slice(0, 6).join("、")}{sound.categories.length > 6 ? " 等" : ""}</small>}
                 {sound.usedBy.length > 0 && <small>正在使用 · {sound.usedBy.join("、")}</small>}
                 {sound.auditionUnavailable && <small>试听不可用 · {sound.auditionUnavailable}</small>}
                 {audition === sound.id && <SoundAudition key={sound.id} taskId={id} soundId={sound.id} />}
                 {confirm === sound.id && (
                   <div className="sound-delete-confirm">
-                    <p>{sound.origin === "imported" ? "从此创作删除音源副本。原文件会保留。" : "从此创作删除已下载的音源文件。"}</p>
+                    <p>{sound.managed ? "从共享音源库移除，其他创作可能缺失此音源。保留原文件与托管副本。" : "从此创作移除音源。"}</p>
                     <button disabled={!!busy} onClick={() => setConfirm(undefined)}>取消</button>
                     <button className="settings-danger" disabled={!!busy} onClick={() =>
                       void change("remove", () => window.desktop.removeSound(id, sound.id), `已删除 ${sound.name}。`)}>确认删除</button>
@@ -142,6 +169,11 @@ export function SoundLibrarySettings({ id }: { id: string }) {
               </div>
               <div className="sound-resource-actions">
               {auditionButton(sound)}
+              {sound.managed && <>
+                <button disabled={!!busy} onClick={() => rename({ id: sound.id, name: sound.name })}>改名</button>
+                <button disabled={!!busy} onClick={() => void change(sound.id,
+                  () => window.desktop.relinkSound(id, sound.id), "已校验内容并重连音源。")}>重连</button>
+              </>}
               {sound.removable && confirm !== sound.id && (
                 <button disabled={!!busy || !!sound.usedBy.length} title={sound.usedBy.length ? "请先为使用中的音轨更换音色" : undefined}
                   aria-label={`删除音源 ${sound.name}`} onClick={() => { setAudition(undefined); setConfirm(sound.id); }}>删除</button>

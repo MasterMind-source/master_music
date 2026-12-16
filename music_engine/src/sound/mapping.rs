@@ -40,6 +40,7 @@ impl Catalog {
             .find(|resource| resource["sound_id"] == id)
             .ok_or("sound_id_missing")?;
         Self::inspect_resource(resource);
+        super::library::inspect(resource);
         let resolved = catalog.resolve(id, preset, false)?;
         let version = resolved_version(&resolved, id, preset);
         let token = format!("{version:016x}");

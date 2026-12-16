@@ -171,6 +171,9 @@ pub fn failure(q: &Value, code: &str) -> Value {
             | "tempo_map_requires_empty_lite_project"
             | "meter_map_requires_empty_lite_project"
             | "timeline_requires_empty_lite_project"
+            | "explicit_sound_id_required"
+            | "ambiguous_sound"
+            | "confirm_sound_relink"
     ) {
         "precondition"
     } else if matches!(
@@ -187,6 +190,7 @@ pub fn failure(q: &Value, code: &str) -> Value {
     } else if matches!(
         code,
         "realtime_backend_unavailable"
+            | "missing_dependency"
             | "sound_missing"
             | "sound_id_missing"
             | "sound_unsupported"
@@ -209,6 +213,7 @@ pub fn failure(q: &Value, code: &str) -> Value {
         || matches!(
             code,
             "unknown_operation"
+                | "unsupported_schema_version"
                 | "builtin_sound_protected"
                 | "unsupported_sample_rate"
                 | "wav_capacity_exceeded"
@@ -239,7 +244,7 @@ pub fn failure(q: &Value, code: &str) -> Value {
         "ENGINE_BUSY" => "wait_for_the_other_engine_process_and_retry",
         "edit_while_playing" => "pause_or_stop_transport_then_retry",
         "realtime_backend_unavailable" => "restart_with_dummy_or_a_working_jack_pipewire_backend",
-        "sound_missing" | "sound_id_missing" | "sound_unsupported" => {
+        "missing_dependency" | "sound_missing" | "sound_id_missing" | "sound_unsupported" => {
             "call_discover_or_sound_catalog_and_choose_an_available_sound"
         }
         "builtin_sound_protected" => "modify_or_register_a_custom_sound_id_instead_of_builtin",
@@ -432,6 +437,10 @@ impl Engine {
                 }
                 if !inspect || t.sound_binding.is_some() {
                     track["sound_binding"] = json!(t.sound_binding);
+                    if t.sound_binding.as_ref().is_some_and(|b|!self.catalog.available(b)){
+                        track["missing_dependency"]=json!(true);
+                        track["sound_binding"]["availability"]=json!("missing_dependency");
+                    }
                 }
                 if !inspect {
                     track["note_count"] = json!(t.notes.len());
@@ -462,7 +471,8 @@ impl Engine {
             }
             track
         }).collect();
-        let mut v = json!({"session_id":p.session_id,"revision":p.revision,"dirty":p.dirty,"sample_rate":p.sample_rate,"timeline":p.timeline.public(),"transport":transport(!inspect),"tracks":tracks});
+        let mut v = json!({"schema_version":p.schema_version,"mix_buses":p.mix_buses,"session_id":p.session_id,"revision":p.revision,"dirty":p.dirty,"sample_rate":p.sample_rate,"timeline":p.timeline.public(),"transport":transport(!inspect),"tracks":tracks});
+        v["catalog_revision"] = json!(self.catalog.catalog_revision());
         v["tempo_map_count"] = json!(p.timeline.tempo_map.len());
         v["edit_history"] = self.history.cursor();
         if inspect || include_effects {
@@ -471,6 +481,8 @@ impl Engine {
         if inspect {
             v["host"] = sound::host();
             let diagnostics:Vec<_>=p.tracks.iter().filter(|t|t.kind=="midi"&&t.sound_binding.is_none()).map(|t|json!({"track_id":t.track_id,"code":"missing_instrument","availability":"missing","reason":"MIDI track has no bound SF2 instrument"})).collect();
+            let mut diagnostics = diagnostics;
+            diagnostics.extend(p.tracks.iter().filter(|t| t.sound_binding.as_ref().is_some_and(|b| !self.catalog.available(b))).map(|t|json!({"track_id":t.track_id,"code":"missing_dependency","availability":"missing_dependency"})));
             v["resource_diagnostics"] = json!(diagnostics);
             v["routing"] = json!({"master_bus":"Master","track_outputs":p.tracks.iter().map(|t|json!({"track_id":t.track_id,"destination":"Master"})).collect::<Vec<_>>()});
             v["lock"] = json!("held");
@@ -480,7 +492,8 @@ impl Engine {
     fn discover(&mut self) -> Res<Value> {
         self.catalog.refresh()?;
         let capabilities: Value = serde_json::from_str(include_str!("capabilities.json")).unwrap();
-        let mut result = json!({"engine_version":"music-engine-0.1.0","sound_mapping":{"version":1},"desktop_edit":{"version":1,"query":"clip_query","transaction":"desktop_edit","velocity_patch":true,"range_preview":true,"scoped_inspection":true,"undoable_midi_range":true,"undoable_project_merge":true},"protocol":{"name":"stdio-jsonl","draft_version":"0.1"},"backend":{"mode":"Dummy","realtime_audition":{"availability":"unavailable","reason":"Dummy backend selected; realtime audition is disabled"},"offline_export":{"availability":"available","reason":"native SF2, WavKit and SFZ, DSP, WAV/FLAC and SMF1 offline rendering"}},"capabilities":capabilities["capabilities"],"sound_capabilities":capabilities["sound_capabilities"],"sound_catalog":self.catalog.public(),"error_model":{"categories":["precondition","unavailable","invalid_input","conflict","execution_failed","uncertain"],"fields":["error_code","error_category","retryable","recovery_hint"]},"limitations":["single writer per directory project","SF2, WavKit and SFZ offline synthesis","native DSP; parameters aligned to Wave 0 TTL","Dummy transport; realtime audition unavailable","OxiSynth internal 64-sample scheduling granularity"]});
+        let mut result = json!({"engine_version":"music-engine-0.1.0","sound_mapping":{"version":1},"desktop_edit":{"version":1,"sound_catalog_v2":true,"query":"clip_query","transaction":"desktop_edit","velocity_patch":true,"range_preview":true,"scoped_inspection":true,"undoable_midi_range":true,"undoable_project_merge":true},"protocol":{"name":"stdio-jsonl","draft_version":"0.1"},"backend":{"mode":"Dummy","realtime_audition":{"availability":"unavailable","reason":"Dummy backend selected; realtime audition is disabled"},"offline_export":{"availability":"available","reason":"native SF2, WavKit and SFZ, DSP, WAV/FLAC and SMF1 offline rendering"}},"capabilities":capabilities["capabilities"],"sound_capabilities":capabilities["sound_capabilities"],"sound_catalog":self.catalog.public(),"error_model":{"categories":["precondition","unavailable","invalid_input","conflict","execution_failed","uncertain"],"fields":["error_code","error_category","retryable","recovery_hint"]},"limitations":["single writer per directory project","SF2, WavKit and SFZ offline synthesis","native DSP; parameters aligned to Wave 0 TTL","Dummy transport; realtime audition unavailable","OxiSynth internal 64-sample scheduling granularity"]});
+        result["catalog_revision"] = json!(self.catalog.catalog_revision());
         result["midi_pitch_bend"] = json!({"version":1});
         result["midi_export"] = json!({"range":true});
         result["artifact_export"] = json!({"track_ids":true,"cancel_job":true});
@@ -490,6 +503,8 @@ impl Engine {
         if self.session.is_some() {
             return err("SESSION_ALREADY_OPEN");
         }
+        let version = schema(q.get("schema_version"), "2.0")?;
+        self.catalog.set_project(None)?;
         let path = Path::new(string(q, "path")?);
         let sample_rate = optional_int(q, "sample_rate", 48000, 192000, "invalid_input")? as u32;
         if sample_rate < 8000 {
@@ -524,7 +539,8 @@ impl Engine {
         };
         let (dir, file) = Session::acquire(path, true)?;
         let mut p = Project {
-            schema_version: "1.0".into(),
+            mix_buses: None,
+            schema_version: version.clone(),
             session_id: format!("sess-{}", &state::hash(state::unique().as_bytes())[..16]),
             name: q["name"].as_str().unwrap_or("Untitled").into(),
             sample_rate,
@@ -539,7 +555,7 @@ impl Engine {
         };
         if !templ.is_empty() || binding.is_some() {
             let mut t = Track::new("trk-1".into(), "MIDI 1".into(), "midi".into());
-            t.sound_binding = binding;
+            t.sound_binding = binding.map(|b| b.for_schema(&version));
             p.tracks.push(t);
             p.next_track_seq = 2;
         }
@@ -626,13 +642,13 @@ impl Engine {
             }
         } else {
             let s = Session::open(&path)?;
-            self.catalog.refresh()?;
+            self.catalog.set_project(Some(&s.dir))?;
             self.catalog.verify_project_sounds(&s.project)?;
             self.last_path = Some(s.dir.clone());
             self.session = Some(s);
         }
         let p = self.project()?;
-        let mut response = json!({"session_id":p.session_id,"recovered":recovery});
+        let mut response = json!({"schema_version":p.schema_version,"session_id":p.session_id,"recovered":recovery});
         if recovery {
             response["revision"] = json!(p.revision);
         }
@@ -676,9 +692,6 @@ impl Engine {
             | "sound_validate" => self.catalog.handle(op, q),
             "sound_mapping" => self.catalog.mapping(q),
             "sound_preview" => {
-                if self.session.is_some() {
-                    return err("SESSION_ALREADY_OPEN");
-                }
                 self.catalog.refresh()?;
                 renderer::preview(&self.catalog, q)
             }
@@ -729,6 +742,7 @@ impl Engine {
                 Ok(json!({"snapshot_id":sid}))
             }
             "session_summary" => {
+                self.catalog.refresh()?;
                 if q["track_identity_only"] == true {
                     let p = self.project()?;
                     let id = string(q, "track_id")?;
@@ -750,7 +764,10 @@ impl Engine {
                     boolean(q, "include_effects", false)?,
                 )
             }
-            "inspect" => self.summary(true, true, true, true),
+            "inspect" => {
+                self.catalog.refresh()?;
+                self.summary(true, true, true, true)
+            }
             "timeline_get" => Ok(self.project()?.timeline.public()),
             "timeline_set" | "set_tempo" | "set_tempo_meter" | "tempo_set" => self.mutate(|p| {
                 let bpm = optional_num(q, "bpm", p.timeline.bpm, "invalid_bpm")?;
@@ -901,12 +918,23 @@ impl Engine {
                     return err("track_missing");
                 }
                 let sample_rate = p.sample_rate;
+                let version = p.schema_version.clone();
+                let existing = t.sound_binding.is_some();
+                let previous = t.sound_binding.clone();
                 let sid = q["sound_id"]
                     .as_str()
                     .or_else(|| t.sound_binding.as_ref().map(|b| b.sound_id.as_str()))
                     .ok_or("sound_not_bound")?
                     .to_owned();
                 self.catalog.refresh()?;
+                if q["sound_id"].as_str().is_none()
+                    && previous
+                        .as_ref()
+                        .is_some_and(|b| !self.catalog.available(b))
+                {
+                    return err("missing_dependency");
+                }
+                let sid = self.catalog.select_id(&sid, existing)?;
                 let (binding, fb) = self
                     .catalog
                     .resolve(
@@ -915,12 +943,22 @@ impl Engine {
                         boolean(q, "allow_fallback", false)?,
                     )?
                     .into_binding();
+                binding.check_digest(q)?;
+                let binding = binding.for_schema(&version);
                 self.catalog.validate_binding_rate(&binding, sample_rate)?;
-                self.mutate(|p|{p.track_mut(&id)?.sound_binding=Some(binding.clone());Ok(json!({"track_id":id,"sound_id":binding.sound_id,"binding":binding,"fallback_used":fb}))})
+                self.mutate(|p|{p.track_mut(&id)?.sound_binding=Some(binding.clone());Ok(json!({"track_id":id,"sound_id":binding.sound_id,"binding":binding,"fallback_used":fb,"fallback":fb||q["preset_id"].as_str().is_none_or(str::is_empty)}))})
             }
             "sound_binding_get" | "binding_get" | "instrument_get" => {
+                self.catalog.refresh()?;
                 let t = self.project()?.track(string(q, "track_id")?)?;
-                Ok(json!({"track_id":t.track_id,"binding":t.sound_binding}))
+                let mut result = json!({"track_id":t.track_id,"binding":t.sound_binding});
+                if t.sound_binding
+                    .as_ref()
+                    .is_some_and(|b| !self.catalog.available(b))
+                {
+                    result["binding"]["availability"] = json!("missing_dependency");
+                }
+                Ok(result)
             }
             "mix_get" | "mix_query" => {
                 let p = self.project()?;
@@ -1104,6 +1142,7 @@ impl Engine {
                 Ok(a.public())
             }),
             "export_wav" | "render_wav" | "export_stem" => {
+                self.catalog.refresh()?;
                 let p = self.project()?;
                 let ids = export_track_ids(p, q)?;
                 if ids.is_some() && (op == "export_stem" || q.get("track_id").is_some()) {
@@ -1204,6 +1243,7 @@ impl Engine {
                 Ok(json!({"effect":chain.iter().find(|e|e.effect_id==id).unwrap()}))
             }),
             "export_midi" => {
+                self.catalog.refresh()?;
                 let p = self.project()?;
                 let ids = export_track_ids(p, q)?;
                 if ids.is_some() && q.get("track_id").is_some() {
@@ -1262,6 +1302,7 @@ impl Engine {
             "project_checkpoint_restore" => {
                 let session = self.session.as_ref().ok_or("NO_SESSION")?;
                 let mut snapshot = session.read_checkpoint(string(q, "snapshot_id")?)?;
+                self.catalog.refresh()?;
                 let current = &session.project;
                 if snapshot.session_id != current.session_id {
                     return err("invalid_checkpoint_session");
@@ -1279,7 +1320,10 @@ impl Engine {
             }
             "project_apply" => self.project_apply(q),
             "project_dump" => Ok(json!({"project":project::dump(self.project()?)})),
-            "render_bundle" => self.render_bundle(q),
+            "render_bundle" => {
+                self.catalog.refresh()?;
+                self.render_bundle(q)
+            }
             "batch" => self.batch(q, key),
             _ => err("unknown_operation"),
         }

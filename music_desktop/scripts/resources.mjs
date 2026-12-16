@@ -14,7 +14,7 @@ import {
 import path from "node:path";
 import { build } from "esbuild";
 import { decoderDirectory } from "../../scripts/environment.mjs";
-import { findSoundFont, soundFontHint } from "../../scripts/soundfont.mjs";
+import { findSoundFont, soundFontHint, verifyBundledSoundFont } from "../../scripts/soundfont.mjs";
 
 const root = path.resolve(import.meta.dirname, ".."),
   out = path.join(root, "build/runtime");
@@ -48,17 +48,23 @@ await rm(skillDestination, { recursive: true, force: true });
 await cp(skillSource, skillDestination, { recursive: true }).catch(error => {
   if (error.code !== "ENOENT") throw error;
 });
+const bundledFont = path.join(out, "FluidR3_GM.sf2");
+const bundledLicense = path.join(out, "FluidR3.txt");
+await copyFile(soundFont, bundledFont);
+await copyFile(path.join(root, "licenses/FluidR3.txt"), bundledLicense);
+try {
+  verifyBundledSoundFont(bundledFont, bundledLicense);
+} catch (error) {
+  await rm(bundledFont, { force: true });
+  await rm(bundledLicense, { force: true });
+  throw error;
+}
 const results = await Promise.all([
   copyFile(
     enginePath,
     path.join(out, engine + "." + process.pid),
   ).then(() =>
     rename(path.join(out, engine + "." + process.pid), path.join(out, engine)),
-  ),
-  copyFile(soundFont, path.join(out, "FluidR3_GM.sf2")),
-  copyFile(
-    path.join(root, "licenses/FluidR3.txt"),
-    path.join(out, "FluidR3.txt"),
   ),
   copyFile(
     path.resolve(root, "../contracts/sound-registry/open_sound_index.json"),

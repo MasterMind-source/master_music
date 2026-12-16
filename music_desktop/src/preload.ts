@@ -42,6 +42,8 @@ const desktop: Desktop = {
   },
   importSound: (id:string) => ipcRenderer.invoke("desktop-project", id, "importSound"),
   importSounds: (id: string) => ipcRenderer.invoke("desktop-project", id, "importSounds"),
+  renameSound: (id:string, sound:string, name:string) => ipcRenderer.invoke("desktop-project", id, "renameSound", sound, name),
+  relinkSound: (id:string, sound:string) => ipcRenderer.invoke("desktop-project", id, "relinkSound", sound),
   removeSound: (id:string, sound:string) => ipcRenderer.invoke("desktop-project", id, "removeSound", sound),
   providers: {
     onGeneration: listener => {

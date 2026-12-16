@@ -734,7 +734,7 @@ app.once("browser-window-created", (_event, win) => {
           assert.ok(options.properties.includes("multiSelections"));
           return { canceled: false, filePaths: [path.join(dir, "runtime", "FluidR3_GM.sf2"), invalidSound] };
         };
-        await click("添加 SF2…");
+        await click("添加 SF2 / SFZ / WAV / FLAC…");
         await wait("document.querySelector('.sound-library-settings [role=alert]')?.textContent.includes('not-a-soundfont.txt')");
         await js("document.querySelector('[aria-label=\"删除音源 FluidR3_GM\"]').click()");
         await click("确认删除");
