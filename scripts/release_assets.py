@@ -105,8 +105,10 @@ def validate_lock(lock):
 def api(resource, method="GET", data=None, destination=None):
     args = ["gh", "api", "--method", method, f"repos/{os.environ['GITHUB_REPOSITORY']}/{resource}"]
     if destination:
+        if resource.startswith("releases/assets/"):
+            args += ["-H", "Accept: application/octet-stream"]
         with destination.open("xb") as stream:
-            subprocess.run([*args, "-H", "Accept: application/octet-stream"], stdout=stream, check=True)
+            subprocess.run(args, stdout=stream, check=True)
         return
     if data is not None:
         args += ["--input", "-"]

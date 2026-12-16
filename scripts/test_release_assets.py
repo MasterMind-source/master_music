@@ -80,6 +80,17 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 release.validate_lock(self.lock | change)
 
+    def test_download_accept_headers(self):
+        for resource, headers in [
+            ("actions/artifacts/123/zip", []),
+            ("releases/assets/456", ["-H", "Accept: application/octet-stream"]),
+        ]:
+            with self.subTest(resource=resource), patch.object(release.subprocess, "run") as run:
+                release.api(resource, destination=self.folder / Path(resource).name)
+                self.assertEqual(run.call_args.args[0], [
+                    "gh", "api", "--method", "GET", f"repos/test/music/{resource}", *headers,
+                ])
+
     def test_windows_archive_bound_to_attempt_and_manifest(self):
         meta = dict(id=1, expired=False, name="release-2-windows",
                     workflow_run=dict(id=10, head_sha=os.environ["GITHUB_SHA"]))
