@@ -8,6 +8,7 @@ mod filters;
 mod limiter;
 mod plate;
 mod reverb;
+mod saturation;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Effect {
@@ -70,6 +71,13 @@ pub fn specs(id: &str) -> Res<Vec<(&'static str, f64, f64, f64)>> {
             ("blend", 0., 1., 0.35),
             ("enable", 0., 1., 1.),
         ],
+        "saturation" => vec![
+            ("enable", 0., 1., 1.),
+            ("drive_db", 0., 12., 6.),
+            ("tone_db", -6., 6., 0.),
+            ("output_db", -24., 12., 0.),
+            ("blend", 0., 1., 1.),
+        ],
         "ms_width" => vec![
             ("enable", 0., 1., 1.),
             ("width", 0., 2., 1.),
@@ -95,7 +103,9 @@ impl Effect {
             effect_id: id.into(),
             uri: match id {
                 "compressor" => "urn:ardour:a-comp".into(),
-                "ms_width" | "chorus" | "delay" | "limiter" => format!("urn:music-engine:{id}"),
+                "ms_width" | "chorus" | "delay" | "limiter" | "saturation" => {
+                    format!("urn:music-engine:{id}")
+                }
                 _ => format!("urn:ardour:a-{id}"),
             },
             bypassed: false,
@@ -211,6 +221,7 @@ pub fn work_weight(chain: &[Effect], rate: u32) -> usize {
         .map(|e| match canonical(&e.effect_id) {
             "eq" => 1 + usize::from(filters::Eq::filter_count(e, rate) > 3),
             "reverb" => 3,
+            "saturation" if insert(e) => 6,
             "ms_width" | "compressor" | "limiter" => 1,
             "delay" if e.parameters["blend"] > 0. => {
                 2 + usize::from(
@@ -241,20 +252,52 @@ fn insert(e: &Effect) -> bool {
     active(e)
         && match e.effect_id.as_str() {
             "limiter" => false,
-            "chorus" | "delay" => e.parameters["blend"] > 0.,
+            "chorus" | "delay" | "saturation" => e.parameters["blend"] > 0.,
             _ => true,
         }
 }
 
+// The output limiter always follows the fader regardless of its slot.
+// Compressor keys, in contrast, see only preceding inserts.
+pub fn insert_latency(chain: &[Effect]) -> usize {
+    chain
+        .iter()
+        .filter(|e| insert(e))
+        .map(|e| match e.effect_id.as_str() {
+            "saturation" => saturation::LATENCY,
+            _ => 0,
+        })
+        .sum()
+}
+pub fn key_latency(chain: &[Effect]) -> usize {
+    chain
+        .iter()
+        .position(|e| e.effect_id == "compressor" && active(e))
+        .map_or(0, |index| insert_latency(&chain[..index]))
+}
 pub fn latency(chain: &[Effect], rate: u32) -> usize {
-    if chain.iter().any(|e| active(e) && e.effect_id == "limiter") {
-        (rate as f64 * 0.0025).round() as usize + super::meter::Peak::LATENCY
-    } else {
-        0
-    }
+    insert_latency(chain)
+        + if chain.iter().any(|e| active(e) && e.effect_id == "limiter") {
+            (rate as f64 * 0.0025).round() as usize + super::meter::Peak::LATENCY
+        } else {
+            0
+        }
 }
 pub fn modern_tail(chain: &[Effect], rate: u32) -> usize {
     tail_frames(chain, rate)
+        + chain
+            .iter()
+            .filter(|e| e.effect_id == "saturation" && insert(e))
+            .map(|e| {
+                // Post-ring after delay compensation, plus the 1 kHz tilt filter decay.
+                saturation::LATENCY
+                    + if e.parameters["tone_db"] != 0. {
+                        (rate as usize).div_ceil(250)
+                    } else {
+                        0
+                    }
+            })
+            .sum::<usize>()
         + chain
             .iter()
             .filter(|e| active(e) && e.effect_id == "reverb" && e.parameters["blend"] > 0.)
@@ -279,6 +322,7 @@ fn memory(chain: &[Effect], rate: u32, modern: bool) -> usize {
             .filter(|e| insert(e))
             .map(|e| {
                 let heap = match canonical(&e.effect_id) {
+                    "saturation" => size_of::<saturation::Saturation>(),
                     "eq" => filters::Eq::filter_count(e, rate) * size_of::<filters::Biquad>(),
                     "reverb" if modern => plate::heap_bytes(e, rate),
                     "reverb" => reverb::heap_bytes(e, rate),
@@ -302,6 +346,7 @@ fn finite_sample(x: f64, modern: bool) -> f32 {
 }
 
 enum Processor {
+    Saturation(Box<saturation::Saturation>),
     Plate(Box<plate::Plate>),
     Width(f64, Option<filters::Biquad>),
     Chorus(chorus::Chorus),
@@ -334,6 +379,9 @@ impl Chain {
         let mut effects = Vec::with_capacity(chain.iter().filter(|e| insert(e)).count());
         effects.extend(chain.iter().filter(|e| insert(e)).filter_map(|e| {
             match canonical(&e.effect_id) {
+                "saturation" => Some(Processor::Saturation(Box::new(
+                    saturation::Saturation::new(e, rate),
+                ))),
                 "eq" => Some(Processor::Eq(filters::Eq::new(e, rate))),
                 "reverb" if modern => Some(Processor::Plate(Box::new(plate::Plate::new(e, rate)))),
                 "ms_width" => Some(Processor::Width(
@@ -384,6 +432,7 @@ impl Chain {
         }
         for fx in &mut self.effects {
             match fx {
+                Processor::Saturation(fx) => fx.process(samples),
                 Processor::Plate(plate) => plate.process(samples),
                 Processor::Width(width, highpass) => {
                     for s in samples.iter_mut() {

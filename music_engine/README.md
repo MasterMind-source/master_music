@@ -65,4 +65,9 @@ list, including when empty. The main view uses null transaction fields.
   Schema 1.0 keeps its original Freeverb, limiter and tail calculations.
 - WAV metrics include `ebu_r128`. Integrated loudness is null without a
   gated 400 ms window. Short clips still report RMS and 4× true peak.
-  Gated silence reports zero loudness range and −120 dBTP.
+  The loudness gate never suppresses true peak. A zero signal reports
+  −120 dBTP. Six zero frames flush the meter without extending the audio.
+- Projects containing `saturation` require Master Music 0.2.1 or later,
+  even when bypassed. Check `discover().desktop_edit.saturation_fx_v1`.
+  Schema 1.0 rejects this insert. Master Music 0.2.0 rejects the unknown
+  effect on open and must leave the project intact.

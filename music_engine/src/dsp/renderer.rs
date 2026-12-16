@@ -624,6 +624,47 @@ pub fn render_selected_wavs(
     cancel_file: Option<&Path>,
     track_ids: Option<&std::collections::HashSet<&str>>,
 ) -> Res<RenderResult> {
+    let targets: Vec<_> = outputs.iter().map(|&(id, t)| (id, Some(t))).collect();
+    render(
+        p,
+        c,
+        &targets,
+        (start, end, requested_tail),
+        cancel_file,
+        track_ids,
+    )
+}
+
+/// Meter the unattenuated master using exactly the export signal path, without
+/// staging a file. Never certify a render whose natural tail exceeded the cap.
+pub fn master_true_peak(p: &Project, c: &Catalog) -> Res<f64> {
+    let result = render(
+        p,
+        c,
+        &[("master", None)],
+        range(p, &serde_json::Value::Null)?,
+        None,
+        None,
+    )?;
+    if result.tail_truncated {
+        return err("tail_truncated");
+    }
+    result
+        .metrics
+        .first()
+        .and_then(|m| m.ebu["true_peak_dbtp"].as_f64())
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| "missing_true_peak".into())
+}
+
+fn render(
+    p: &Project,
+    c: &Catalog,
+    outputs: &[(&str, Option<&state::Target>)],
+    (start, end, requested_tail): (usize, usize, Option<usize>),
+    cancel_file: Option<&Path>,
+    track_ids: Option<&std::collections::HashSet<&str>>,
+) -> Res<RenderResult> {
     let check_cancel = || -> Res<()> {
         if cancel_file.is_some_and(Path::exists) {
             return err("render_cancelled");
@@ -975,7 +1016,7 @@ pub fn render_selected_wavs(
         .enumerate()
         .map(|(i, (_, target))| {
             audio_io::Wav::new(
-                target,
+                *target,
                 p.sample_rate,
                 output_frames,
                 modern || master == Some(i),
@@ -1078,7 +1119,9 @@ pub fn render_selected_wavs(
     check_cancel()?;
     let mut metrics = Vec::with_capacity(staged.len());
     for (stage, meter) in staged {
-        stage.publish().map_err(|_| "export_failed")?;
+        if let Some(stage) = stage {
+            stage.publish().map_err(|_| "export_failed")?;
+        }
         metrics.push(meter);
     }
     Ok(RenderResult {

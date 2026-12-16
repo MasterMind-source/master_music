@@ -94,7 +94,7 @@ fn entire_schema_roundtrip_monotone_ids_and_conflict() {
     c.ok(json!({"op":"project_apply","txn_id":id,"candidate_revision":0,"project":project.take()}));
     c.ok(json!({"op":"desktop_edit","action":"mix_composite","txn_id":id,"candidate_revision":1,
  "expected_revision":0,"payload":{"master":{"gain_db":-2.0,"effects":[{"effect_id":"limiter"}]},
- "tracks":[{"track_id":"pad","effects":[{"effect_id":"compressor"}]}],
+ "tracks":[{"track_id":"pad","effects":[{"effect_id":"saturation","parameters":{"drive_db":9.}},{"effect_id":"compressor"}]}],
  "sends":[{"track_id":"trk-42","bus_id":"room","gain_db":-9}],
  "returns":[{"bus_id":"room","effects":[]}],"sidechains":[{"source_id":"trk-42","target_id":"pad"}]}}));
     q["candidate_revision"] = json!(2);
@@ -181,4 +181,146 @@ fn reordering_and_renaming_together_rechecks_locks_on_moved_tracks() {
         c.ok(json!({"op":"session_summary"}))["tracks"][0]["track_id"],
         "a"
     );
+}
+
+#[test]
+fn true_peak_commit_rejects_intersample_and_delayed_tail_preserving_both_stacks() {
+    for rate in [48000, 96000] {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let mut c = Client::new(root);
+        c.ok(json!({"op":"create","path":"project","sample_rate":rate}));
+        let id = c.track("audio");
+        let mut writer = hound::WavWriter::create(
+            root.join("end.wav"),
+            hound::WavSpec {
+                channels: 2,
+                sample_rate: rate,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            },
+        )
+        .unwrap();
+        for x in [0.9f32, 0.9, 0., 0., 0., 0.] {
+            for _ in 0..2 {
+                writer.write_sample(x).unwrap();
+            }
+        }
+        writer.finalize().unwrap();
+        c.ok(
+            json!({"op":"audio_import","track_id":id,"path":"end.wav","position_samples":rate*2-6}),
+        );
+        for rev in [2, 3] {
+            c.ok(
+                json!({"op":"desktop_edit","action":"mix_composite","expected_revision":rev,
+            "payload":{"master":{"gain_db":-4*rev}}}),
+            );
+        }
+        c.ok(
+            json!({"op":"desktop_edit","action":"undo","track_id":"master","expected_revision":4}),
+        );
+        let before = c.ok(json!({"op":"session_summary"}));
+        assert_eq!(before["edit_history"]["undo"], "master");
+        assert_eq!(before["edit_history"]["redo"], "master");
+        let path = root.join("project/project.mproj.json");
+        let disk = fs::read(&path).unwrap();
+        for effects in [
+            json!([]),
+            json!([{"effect_id":"delay","parameters":{"time_ms":20.,"feedback":0.,"blend":1.}}]),
+        ] {
+            let mut q = begin(&mut c, 5);
+            q["verify_true_peak_before_commit"] = json!(true);
+            c.ok(json!({"op":"desktop_edit","action":"mix_composite","txn_id":q["txn_id"],"candidate_revision":0,
+            "expected_revision":5,"payload":{"master":{"gain_db":0,"effects":effects}}}));
+            let reject = c.call(q);
+            assert_eq!(reject["error_code"], "true_peak_rejected", "{reject}");
+            assert!(
+                reject["true_peak_dbtp"].as_f64().unwrap() >= if rate == 48000 { 1. } else { -0.3 }
+            );
+            assert_eq!(before, c.ok(json!({"op":"session_summary"})));
+            assert_eq!(disk, fs::read(&path).unwrap());
+        }
+        let mut q = begin(&mut c, 5);
+        q["verify_true_peak_before_commit"] = json!(true);
+        c.ok(
+            json!({"op":"project_apply","txn_id":q["txn_id"],"candidate_revision":0,
+            "project":{"tracks":[{"track_id":"unbound","notes":[support::note(60,0.,1.)]}]}}),
+        );
+        assert_eq!(c.call(q)["error_code"], "true_peak_rejected");
+        assert_eq!(before, c.ok(json!({"op":"session_summary"})));
+        assert_eq!(disk, fs::read(&path).unwrap());
+        let mut q = begin(&mut c, 5);
+        q["verify_true_peak_before_commit"] = json!(true);
+        c.ok(json!({"op":"mix_set","track_id":"master","gain_db":-10,"txn_id":q["txn_id"],"candidate_revision":0}));
+        assert_eq!(c.ok(q)["state"], "COMMITTED");
+    }
+}
+
+#[test]
+fn live_locks_guard_midi_fx_solo_and_both_sides_of_routing_without_master_fanout() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = Client::new(d.path());
+    c.create();
+    c.ok(json!({"op":"project_apply","project":{"tracks":[{"track_id":"kick"},{"track_id":"bass","effects":[{"effect_id":"compressor"}]},{"track_id":"free"}]}}));
+    let routes = json!({"returns":[{"bus_id":"room","effects":[]},{"bus_id":"unused","effects":[]}],
+        "sends":[{"track_id":"bass","bus_id":"room","gain_db":-3}],
+        "sidechains":[{"source_id":"kick","target_id":"bass"}]});
+    let edit = |rev, body| json!({"op":"desktop_edit","action":"mix_composite","expected_revision":rev,"payload":body,"locked_tracks":["bass"]});
+    let mut setup = edit(1, routes);
+    assert_eq!(c.call(setup.clone())["error_code"], "locked_scope");
+    setup["locked_tracks"] = json!([]);
+    c.ok(setup);
+    let before = c.ok(json!({"op":"session_summary"}));
+    let note = json!({"op":"midi_edit","track_id":"kick","notes":[support::note(36,0.,1.)],"locked_tracks":["bass"]});
+    for rejected in [
+        note.clone(),
+        json!({"op":"effect_attach","track_id":"kick","effect_id":"saturation","locked_tracks":["bass"]}),
+        json!({"op":"mix_set","track_id":"free","solo":true,"locked_tracks":["bass"]}),
+        edit(2, json!({"master":{"gain_db":-2}})),
+        edit(2, json!({"sidechains":[]})),
+        edit(2, json!({"sends":[]})),
+        edit(
+            2,
+            json!({"returns":[{"bus_id":"room","effects":[{"effect_id":"saturation"}]}]}),
+        ),
+        json!({"op":"desktop_edit","action":"undo","track_id":"master","expected_revision":2,"locked_tracks":["bass"]}),
+    ] {
+        assert_eq!(
+            c.call(rejected.clone())["error_code"],
+            "locked_scope",
+            "{rejected}"
+        );
+        assert_eq!(before, c.ok(json!({"op":"session_summary"})));
+    }
+    let mut child = note.clone();
+    child["locked_tracks"] = json!([]);
+    let batch = c.ok(json!({"op":"batch","steps":[child],"locked_tracks":["bass"]}));
+    assert_eq!(batch["steps"][0]["response"]["error_code"], "locked_scope");
+    c.ok(edit(2,json!({"returns":[{"bus_id":"room","effects":[]},{"bus_id":"unused","gain_db":-2,"effects":[]}]})));
+    c.ok(edit(
+        3,
+        json!({"tracks":[{"track_id":"free","mix":{"pan":0.2}}]}),
+    ));
+    let undo = json!({"op":"desktop_edit","action":"undo","track_id":"free","expected_revision":4,"locked_tracks":["bass"]});
+    assert_eq!(
+        c.ok(json!({"op":"session_summary"}))["edit_history"]["undo_track_only"],
+        true
+    );
+    c.ok(undo);
+    let cursor = c.ok(json!({"op":"session_summary"}));
+    let mut redo = json!({"op":"desktop_edit","action":"redo","track_id":"free","expected_revision":5,"locked_tracks":["free"]});
+    assert_eq!(c.call(redo.clone())["error_code"], "locked_scope");
+    assert_eq!(cursor, c.ok(json!({"op":"session_summary"})));
+    redo["locked_tracks"] = json!(["bass"]);
+    c.ok(redo);
+    let mut q = begin(&mut c, 6);
+    let mut staged = note;
+    staged["locked_tracks"] = json!([]);
+    staged["txn_id"] = q["txn_id"].clone();
+    staged["candidate_revision"] = json!(0);
+    c.ok(staged);
+    q["locked_tracks"] = json!(["bass"]);
+    let before = c.ok(json!({"op":"session_summary"}));
+    assert_eq!(c.call(q)["error_code"], "locked_scope");
+    assert_eq!(before, c.ok(json!({"op":"session_summary"})));
 }

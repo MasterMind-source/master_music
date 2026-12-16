@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -151,4 +151,47 @@ test('return PDC alone can push an otherwise identical graph over the state limi
   await assert.rejects(patch(true), /effect_state_memory_budget_exceeded/);
   assert.equal(service.adapter.getRevision(), revision);
   assert.deepEqual((await service.adapter.call('project_dump')).project, before);
+});
+
+test('saturation round trip and live locks cover MIDI, FX, ordinary undo and redo', async t => {
+  const { service, track_id, audio } = await setup(t);
+  assert.equal(service.adapter.supportsSaturation(), true);
+  const mix = { action: 'mix_composite', tracks: [{ track_id: audio, effects: [
+    { effect_id: 'saturation', parameters: { drive_db: 8, tone_db: 2, output_db: -4, blend: 0.8, enable: 1 } },
+    { effect_id: 'compressor' },
+  ] }], sidechains: [{ source_id: track_id, target_id: audio }] };
+  await service.invoke('music_mix', mix);
+  const state = () => service.adapter.call('session_summary', { include_effects: true });
+  const before = await state();
+  assert.equal(before.tracks[1].effects[0].parameters.tone_db, 2);
+  const locked = (name: string, args: unknown, id = audio) => service.invoke(name, args, undefined, undefined, [id]);
+  await assert.rejects(locked('music_arrange', { action: 'edit_midi', track_id,
+    notes: [{ pitch: 60, velocity: 89, start: 0, length: 1 }] }), /locked_scope/);
+  await assert.rejects(locked('music_mix', { action: 'update', track_id,
+    effect: { action: 'attach', effect_id: 'saturation', params: { drive_db: 5 } } }), /locked_scope/);
+  await assert.rejects(service.invoke('music_mix', { action: 'update', track_id: audio,
+    effect: { action: 'set', effect_id: 'saturation', params: { blend: 1.1 } } }), /effect_parameter_range/);
+  assert.deepEqual(await state(), before);
+  const history = (edit_action: string) => ({ action: 'desktop_edit', edit_action, track_id: audio, edit_steps: [],
+    expected_revision: service.adapter.getRevision(), session_id: service.adapter.getSessionId(), operation_id: edit_action + '-locked' });
+  await assert.rejects(locked('music_arrange', history('undo')), /locked_scope/);
+  assert.deepEqual(await state(), before);
+  await service.invoke('music_arrange', { ...history('undo'), operation_id: 'undo-open' });
+  const undone = await state();
+  await assert.rejects(locked('music_arrange', history('redo')), /locked_scope/);
+  assert.deepEqual(await state(), undone);
+});
+
+test('stem_audit flags a sub-full-scale pair with a clipping intersample peak', async t => {
+  const { service, audio, workspace } = await setup(t);
+  const file = path.join(workspace, 'pair.wav');
+  await service.adapter.call('export_wav', { path: file, end_samples: 96000 });
+  const pcm = await readFile(file);
+  for (let i = 0; i < 4; i++) pcm.writeFloatLE(0.9, pcm.length - 6 * 8 + i * 4);
+  await writeFile(file, pcm);
+  await service.adapter.call('audio_import', { path: file, track_id: audio });
+  const audit = await service.invoke('music_analyze', { mode: 'stem_audit', start_bar: 0, end_bar: 1 });
+  assert.ok(audit.master_audio.peak_dbfs < -0.3);
+  assert.ok(audit.master_audio.ebu_r128.true_peak_dbtp >= 1);
+  assert.ok(audit.blocking_flags.includes('master_clipping'));
 });

@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { projectIndependentOperation } from "../../integration-port/src/audio-operation.ts";
 import { activeGlueRoles, type LockedMusicScope, MusicInvariantsMemory } from "../../music-domain/src/music-memory.ts";
 import { normalizeBatchSteps } from "./context-optimizer.ts";
@@ -176,32 +177,90 @@ export function isMixMutation(name: string, input: Record<string, unknown>): boo
   return ["music_mix", "music_mix_update", "mix_update", "mix_set", "effect_set", "effect_attach", "effect_remove"].includes(name);
 }
 
-// Only a revision-fenced summary can supply these edges. Never trust a tool's
-// own list of "affected" IDs. A return can itself be another detector source.
-export function mixDependencies(slots: unknown): Map<string, string[]> {
-  const graph = new Map<string, string[]>();
-  if (!slots || typeof slots !== "object") return graph;
-  const { sends, sidechains } = slots as Record<string, unknown>;
-  const link = (source: unknown, target: unknown) => {
-    if (typeof source !== "string" || typeof target !== "string") return;
-    const neighbors = graph.get(source) ?? [];
-    neighbors.push(target);
-    graph.set(source, neighbors);
+export function needsRouting(name: string, input: Record<string, unknown>): boolean {
+  return isMixMutation(name, input) || ["music_revise", "music_midi_edit", "music_midi_range_replace",
+    "midi_edit", "midi_range_replace", "music_bind_sound"].includes(name) ||
+    name === "music_sound" && ["bind", "pack_apply"].includes(String(input.action)) ||
+    name === "music_arrange" && ["edit_midi", "desktop_edit", "adjust_velocity", "expand_chords",
+      "apply_bass_preview", "import_audio", "copy_section", "apply_transition", "apply_arranger_stage"].includes(String(input.action));
+}
+
+type Routing = Record<string, unknown>;
+const lists = ["sends", "returns", "sidechains"] as const;
+const rows = (slots: Routing, key: string): Routing[] => Array.isArray(slots[key]) ? slots[key] : [];
+
+// Only the revision-fenced summary supplies the original graph. The engine
+// repeats this check on the actual resulting project before publishing.
+export function mixDependencies(value: unknown) {
+  const slots = (value && typeof value === "object" ? value : {}) as Routing;
+  const forward = new Map<string, string[]>(), owners = new Map<string, string[]>();
+  const link = (graph: Map<string, string[]>, src: unknown, dest: unknown) => {
+    if (typeof src !== "string" || typeof dest !== "string") return;
+    const adjacent = graph.get(src) ?? [];
+    adjacent.push(dest);
+    graph.set(src, adjacent);
   };
-  if (Array.isArray(sends)) for (const edge of sends) link(edge?.track_id ?? edge?.source_id, edge?.bus_id);
-  if (Array.isArray(sidechains)) for (const edge of sidechains)
-    link(edge?.source_id ?? edge?.source_track_id, edge?.target_id ?? edge?.target_track_id);
-  return graph;
+  for (const edge of rows(slots, "sends")) {
+    const source = edge.track_id ?? edge.source_id;
+    link(forward, source, edge.bus_id);
+    link(owners, edge.bus_id, source);
+  }
+  for (const edge of rows(slots, "sidechains"))
+    link(forward, edge.source_id ?? edge.source_track_id, edge.target_id ?? edge.target_track_id);
+  return { slots, forward, owners };
+}
+type Dependencies = ReturnType<typeof mixDependencies>;
+
+function affectedTracks(ids: string[], graph?: Dependencies, patch: Routing = {}) {
+  const affected = new Set(ids);
+  if (!graph) return affected;
+  const graphs = [graph];
+  if (lists.some(key => patch[key] !== undefined)) {
+    const next = mixDependencies({ ...graph.slots, ...patch });
+    graphs.push(next);
+    for (const key of lists) {
+      if (patch[key] === undefined) continue;
+      for (const [from, to] of [[graph, next], [next, graph]] as const) {
+        const other = rows(to.slots, key);
+        for (const row of rows(from.slots, key)) {
+          if (other.some(entry => isDeepStrictEqual(row, entry))) continue;
+          const id = key === "sidechains" ? row.target_id ?? row.target_track_id : row.bus_id;
+          if (typeof id === "string") affected.add(id);
+        }
+      }
+    }
+  }
+  const direct = [...affected];
+  for (const { forward, owners } of graphs) {
+    const reached = new Set(direct);
+    for (const id of reached) for (const dest of forward.get(id) ?? []) reached.add(dest);
+    // Only sends are reversible for lock ownership. Never walk back from Master.
+    for (const id of reached) for (const owner of owners.get(id) ?? []) reached.add(owner);
+    for (const id of reached) affected.add(id === "master" || id === "master_bus" ? "all" : id);
+  }
+  return affected;
 }
 
 function checkSingleMutationLock(
   memory: MusicInvariantsMemory,
   toolName: string,
   params: Record<string, unknown>,
-  dependencies?: ReadonlyMap<string, string[]>,
+  dependencies?: Dependencies,
 ): LockViolationResult | undefined {
   if (projectIndependentOperation(toolName, params)) return undefined;
   const snap = memory.snapshot();
+  if (dependencies && needsRouting(toolName, params) && !isMixMutation(toolName, params)) {
+    const sources = [params.track_id, ...requestedTracks(params),
+      ...Object.keys(params.track_role_map ?? {}),
+      ...(Array.isArray(params.edit_steps) ? params.edit_steps.map(step => step?.destination_track_id) : [])]
+      .filter((id): id is string => typeof id === "string");
+    for (const target of affectedTracks(sources, dependencies)) {
+      if (sources.includes(target)) continue; // Direct MIDI writes retain their bar checks below.
+      const locks = memory.findOverlappingLocks(target, 0, Infinity);
+      if (locks.length) return { blocked: true, tool: toolName, target, start_bar: 0,
+        end_bar: Math.max(...locks.map(l => l.end_bar)), locks };
+    }
+  }
   if (toolName === "music_arrange" && params.action === "apply_arranger_stage" && params.stage === "glue") {
     return checkGlueLocks(snap, toolName, params);
   }
@@ -280,21 +339,22 @@ function checkSingleMutationLock(
 
   if (isMixMutation(toolName, params) ||
       toolName === "music_arrange" && action === "setup_from_blueprint") {
-    // Lists replace the old routing, including removed edges. Without a trusted
-    // complete graph in memory we cannot narrow shared or solo changes.
+    // Until a fenced summary supplies both sides of list replacement,
+    // treat routing changes conservatively.
     const tracks = Array.isArray(params.tracks) ? params.tracks : [];
     const global = action === "apply_style_mix" || action === "setup_from_blueprint" ||
-      ["master", "dsp", "sends", "returns", "sidechains", "solo"].some(k => params[k] !== undefined) ||
+      ["master", "dsp", "solo"].some(k => params[k] !== undefined) ||
+      !dependencies && lists.some(key => params[key] !== undefined) ||
       tracks.some(t => t?.mix?.solo !== undefined);
     const ids = toolName === "music_sound" ? Object.keys(params.track_role_map ?? {}) :
       [params.track_id, ...tracks.map(t => t?.track_id)].filter((v): v is string => typeof v === "string");
-    const affected = new Set(ids);
-    for (const id of affected) for (const target of dependencies?.get(id) ?? []) affected.add(target);
-    const targets = global || !affected.size || affected.has("master") || affected.has("master_bus") ? ["all"] : affected;
+    const affected = affectedTracks(ids, dependencies, params);
+    const targets = global || !affected.size && !lists.some(key => params[key] !== undefined) ||
+      affected.has("master") || affected.has("master_bus") ? ["all"] : affected;
     const hits = new Set<LockedMusicScope>();
     for (const id of targets) {
       for (const lock of memory.findOverlappingLocks(id, 0, Infinity)) hits.add(lock);
-      if (!Object.hasOwn(snap.track_roles, id)) {
+      if (ids.includes(id) && !Object.hasOwn(snap.track_roles, id)) {
         for (const lock of snap.locked_scopes) if (!Object.hasOwn(snap.track_roles, lock.target)) hits.add(lock);
       }
     }
@@ -349,7 +409,7 @@ export function checkLockedScopeViolation(
   memory: MusicInvariantsMemory | undefined,
   toolName: string,
   params: Record<string, unknown>,
-  dependencies?: ReadonlyMap<string, string[]>,
+  dependencies?: Dependencies,
 ): LockViolationResult | undefined {
   if (!memory) return undefined;
   if (toolName === "music_batch") {

@@ -198,6 +198,7 @@ pub fn failure(q: &Value, code: &str) -> Value {
             | "history_group_mismatch"
             | "transaction_busy"
             | "locked_scope"
+            | "true_peak_rejected"
             | "track_id_conflict"
             | "stale_expected_revision"
             | "destination_exists"
@@ -261,6 +262,7 @@ pub fn failure(q: &Value, code: &str) -> Value {
             "reduce_delay_times_disable_effects_or_lower_sample_rate"
         }
         "instrument_missing" => "bind_a_sound_to_each_unbound_track_and_retry",
+        "true_peak_rejected" => "verify_full_render_and_lower_true_peak_below_minus_0_3_dbtp",
         "NO_SESSION" => "create_or_open_session_then_retry",
         "SESSION_ALREADY_OPEN" => "close_or_reuse_current_session",
         "ENGINE_BUSY" => "wait_for_the_other_engine_process_and_retry",
@@ -469,13 +471,26 @@ impl Engine {
             .map(|s| &s.project)
             .ok_or("NO_SESSION".into())
     }
-    fn mutate(&mut self, f: impl FnOnce(&mut Project) -> Res<Value>) -> Res<Value> {
+    fn mutate(&mut self, q: &Value, f: impl FnOnce(&mut Project) -> Res<Value>) -> Res<Value> {
         let mut p = self.project()?.clone();
         let v = f(&mut p)?;
-        self.commit(p)?;
+        self.commit(q, p, None)?;
         Ok(v)
     }
-    fn commit(&mut self, mut p: Project) -> Res<()> {
+    fn commit(&mut self, q: &Value, mut p: Project, mut entry: Option<edits::Entry>) -> Res<()> {
+        if entry.is_some()
+            || q.get("locked_tracks")
+                .is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty()))
+        {
+            let scope = transactions::scope(self.project()?, &p)?;
+            transactions::check_locks(q, &scope)?;
+            if let Some(e) = &mut entry {
+                e.scope = scope;
+                if self.history.would_exceed(e) {
+                    return err("history_budget_exceeded");
+                }
+            }
+        }
         p.commit_identity = None;
         if self.staging {
             return self.stage(p);
@@ -485,6 +500,9 @@ impl Engine {
         p.dirty = true;
         s.write(&p)?;
         s.project = p;
+        if let Some(e) = entry {
+            self.history.record(e);
+        }
         Ok(())
     }
     fn summary(
@@ -584,7 +602,7 @@ impl Engine {
     fn discover(&mut self) -> Res<Value> {
         self.catalog.refresh()?;
         let capabilities: Value = serde_json::from_str(include_str!("capabilities.json")).unwrap();
-        let mut result = json!({"engine_version":"music-engine-0.1.0","sound_mapping":{"version":1},"desktop_edit":{"version":1,"sound_catalog_v2":true,"mix_buses_v1":true,"query":"clip_query","transaction":"desktop_edit","velocity_patch":true,"range_preview":true,"scoped_inspection":true,"undoable_midi_range":true,"undoable_project_merge":true,"undoable_transaction_group":true},"protocol":{"name":"stdio-jsonl","draft_version":"0.1"},"backend":{"mode":"Dummy","realtime_audition":{"availability":"unavailable","reason":"Dummy backend selected; realtime audition is disabled"},"offline_export":{"availability":"available","reason":"native SF2, WavKit and SFZ, DSP, WAV/FLAC and SMF1 offline rendering"}},"capabilities":capabilities["capabilities"],"sound_capabilities":capabilities["sound_capabilities"],"sound_catalog":self.catalog.public(),"error_model":{"categories":["precondition","unavailable","invalid_input","conflict","execution_failed","uncertain"],"fields":["error_code","error_category","retryable","recovery_hint"]},"limitations":["single writer per directory project","SF2, WavKit and SFZ offline synthesis","native DSP; parameters aligned to Wave 0 TTL","Dummy transport; realtime audition unavailable","OxiSynth internal 64-sample scheduling granularity"]});
+        let mut result = json!({"engine_version":"music-engine-0.1.0","sound_mapping":{"version":1},"desktop_edit":{"version":1,"sound_catalog_v2":true,"mix_buses_v1":true,"saturation_fx_v1":true,"query":"clip_query","transaction":"desktop_edit","velocity_patch":true,"range_preview":true,"scoped_inspection":true,"undoable_midi_range":true,"undoable_project_merge":true,"undoable_transaction_group":true},"protocol":{"name":"stdio-jsonl","draft_version":"0.1"},"backend":{"mode":"Dummy","realtime_audition":{"availability":"unavailable","reason":"Dummy backend selected; realtime audition is disabled"},"offline_export":{"availability":"available","reason":"native SF2, WavKit and SFZ, DSP, WAV/FLAC and SMF1 offline rendering"}},"capabilities":capabilities["capabilities"],"sound_capabilities":capabilities["sound_capabilities"],"sound_catalog":self.catalog.public(),"error_model":{"categories":["precondition","unavailable","invalid_input","conflict","execution_failed","uncertain"],"fields":["error_code","error_category","retryable","recovery_hint"]},"limitations":["single writer per directory project","SF2, WavKit and SFZ offline synthesis","native DSP; parameters aligned to Wave 0 TTL","Dummy transport; realtime audition unavailable","OxiSynth internal 64-sample scheduling granularity"]});
         result["catalog_revision"] = json!(self.catalog.catalog_revision());
         result["midi_pitch_bend"] = json!({"version":1});
         result["midi_export"] = json!({"range":true});
@@ -866,7 +884,7 @@ impl Engine {
                 self.summary(true, true, true, true)
             }
             "timeline_get" => Ok(self.project()?.timeline.public()),
-            "timeline_set" | "set_tempo" | "set_tempo_meter" | "tempo_set" => self.mutate(|p| {
+            "timeline_set" | "set_tempo" | "set_tempo_meter" | "tempo_set" => self.mutate(q, |p| {
                 let bpm = optional_num(q, "bpm", p.timeline.bpm, "invalid_bpm")?;
                 if !(1. ..=1000.).contains(&bpm) {
                     return err("invalid_bpm");
@@ -944,7 +962,7 @@ impl Engine {
                 p.timeline.validate()?;
                 Ok(p.timeline.public())
             }),
-            "track_create" | "create_track" => self.mutate(|p| {
+            "track_create" | "create_track" => self.mutate(q, |p| {
                 let kind = q["kind"].as_str().unwrap_or("midi");
                 if !matches!(kind, "midi" | "audio") {
                     return err("invalid_track_kind");
@@ -962,7 +980,7 @@ impl Engine {
                 p.tracks.push(t);
                 Ok(json!({"track_id":id,"name":name,"kind":kind}))
             }),
-            "track_rename" | "rename_track" => self.mutate(|p| {
+            "track_rename" | "rename_track" => self.mutate(q, |p| {
                 let t = p.track_mut(string(q, "track_id")?)?;
                 let name = string(q, "name")?;
                 if name.trim().is_empty() {
@@ -971,7 +989,7 @@ impl Engine {
                 t.name = name.into();
                 Ok(json!({"track_id":t.track_id,"name":t.name}))
             }),
-            "track_delete" | "delete_track" => self.mutate(|p| {
+            "track_delete" | "delete_track" => self.mutate(q, |p| {
                 let id = string(q, "track_id")?;
                 p.track(id)?;
                 p.tracks.retain(|t| t.track_id != id);
@@ -979,7 +997,7 @@ impl Engine {
             }),
             "desktop_edit" => self.desktop_edit(q),
             "preview_range_edit" => self.preview_range_edit(q),
-            "clip_create" | "clip_place" => self.mutate(|p| clips::edit(p, q)),
+            "clip_create" | "clip_place" => self.mutate(q, |p| clips::edit(p, q)),
             "clip_query" => {
                 let t = self.project()?.track(string(q, "track_id")?)?;
                 if q["metadata_only"] == true {
@@ -1000,7 +1018,7 @@ impl Engine {
                 Ok(crate::model::midi::query(t))
             }
             "midi_edit" | "midi_batch" | "midi_range_replace" => {
-                self.mutate(|p| clips::edit_midi(p, q, op == "midi_range_replace"))
+                self.mutate(q, |p| clips::edit_midi(p, q, op == "midi_range_replace"))
             }
             "sound_bind"
             | "bind_sound"
@@ -1043,7 +1061,7 @@ impl Engine {
                 binding.check_digest(q)?;
                 let binding = binding.for_schema(&version);
                 self.catalog.validate_binding_rate(&binding, sample_rate)?;
-                self.mutate(|p|{p.track_mut(&id)?.sound_binding=Some(binding.clone());Ok(json!({"track_id":id,"sound_id":binding.sound_id,"binding":binding,"fallback_used":fb,"fallback":fb||q["preset_id"].as_str().is_none_or(str::is_empty)}))})
+                self.mutate(q,|p|{p.track_mut(&id)?.sound_binding=Some(binding.clone());Ok(json!({"track_id":id,"sound_id":binding.sound_id,"binding":binding,"fallback_used":fb,"fallback":fb||q["preset_id"].as_str().is_none_or(str::is_empty)}))})
             }
             "sound_binding_get" | "binding_get" | "instrument_get" => {
                 self.catalog.refresh()?;
@@ -1067,7 +1085,7 @@ impl Engine {
                 };
                 Ok(json!({"mix":m.public()}))
             }
-            "mix_set" => self.mutate(|p| {
+            "mix_set" => self.mutate(q, |p| {
                 let id = string(q, "track_id")?;
                 let master = matches!(id, "master" | "master_bus");
                 if let Some(value) = q.get("automation") {
@@ -1137,7 +1155,7 @@ impl Engine {
                     1u64 << 53,
                     "invalid_audio_position",
                 )?;
-                self.mutate(|p| {
+                self.mutate(q, |p| {
                     let a = AudioRegion {
                         region_id: format!("region-{}", p.next_region_seq),
                         position_samples: position,
@@ -1205,7 +1223,7 @@ impl Engine {
                 }
                 Ok(json!({"regions":out}))
             }
-            "audio_move" | "audio_crop" | "audio_delete" => self.mutate(|p| {
+            "audio_move" | "audio_crop" | "audio_delete" => self.mutate(q, |p| {
                 let t = p.track_mut(string(q, "track_id")?)?;
                 let id = q["region_id"].as_str().ok_or("region_id_required")?;
                 let i = t
@@ -1305,7 +1323,7 @@ impl Engine {
                     Ok(json!({"effects":chain}))
                 }
             }
-            "effect_attach" | "effect_set" | "effect_remove" => self.mutate(|p| {
+            "effect_attach" | "effect_set" | "effect_remove" => self.mutate(q, |p| {
                 let id = string(q, "track_id")?;
                 let chain = if matches!(id, "master" | "master_bus") {
                     &mut p.master.effects
@@ -1357,7 +1375,7 @@ impl Engine {
             "sound_pack_apply" => {
                 let mut work = self.project()?.clone();
                 let out = self.catalog.apply_pack(&mut work, q)?;
-                self.mutate(|p| {
+                self.mutate(q, |p| {
                     *p = work;
                     Ok(out)
                 })
@@ -1383,7 +1401,7 @@ impl Engine {
                 snapshot.next_track_seq = snapshot.next_track_seq.max(current.next_track_seq);
                 snapshot.next_region_seq = snapshot.next_region_seq.max(current.next_region_seq);
                 snapshot.next_note_id = snapshot.next_note_id.max(current.next_note_id);
-                let restored = self.mutate(|p| {
+                let restored = self.mutate(q, |p| {
                     *p = snapshot;
                     Ok(json!({"restored":true}))
                 })?;
@@ -1447,6 +1465,13 @@ impl Engine {
                     RequestKey::Child(Box::new(parent.clone()), i)
                 };
                 request["request_id"] = json!(step_id);
+                if let Some(locks) = q.get("locked_tracks") {
+                    let mut inherited = locks.as_array().ok_or("invalid_locks")?.clone();
+                    if let Some(child) = s.get("locked_tracks") {
+                        inherited.extend_from_slice(child.as_array().ok_or("invalid_locks")?);
+                    }
+                    request["locked_tracks"] = json!(inherited);
+                }
                 if self.staging {
                     request["txn_id"] = q["txn_id"].clone();
                     request["candidate_revision"] =

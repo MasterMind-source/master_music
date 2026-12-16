@@ -145,7 +145,7 @@ export class StdioMcpClient {
     }
   }
 
-  async invokeMcpTool(name: string, args: Record<string, unknown> = {}, signal?: AbortSignal, deadlineMs?: number, midiReceiptOnly = false): Promise<any> {
+  async invokeMcpTool(name: string, args: Record<string, unknown> = {}, signal?: AbortSignal, deadlineMs?: number, midiReceiptOnly = false, lockedTracks?: readonly string[]): Promise<any> {
     const batchAudio = name === "music_batch" && batchAudioOperation(args.steps);
     if (batchAudio) return { status: "rejected", error_code: batchAudio + "_not_supported_in_batch", error_category: "invalid_input" };
     if (!this.connected) await this.connect(signal);
@@ -175,7 +175,8 @@ export class StdioMcpClient {
       (name === "music_project" && args.action === "checkpoint_restore" && args.rearrangement_only === true);
     const binding = this.options.desktop?.bind(name, safeArgs, midiReceiptOnly);
     const result = await this.request("tools/call", { name, arguments: safeArgs,
-      ...(binding && { _meta: { desktop: binding, ...(midiReceiptOnly && { midi_receipt_only: true }) } }) }, signal,
+      ...(binding ? { _meta: { desktop: binding, ...(midiReceiptOnly && { midi_receipt_only: true }) } }
+        : lockedTracks?.length ? { _meta: { locked_tracks: lockedTracks } } : {}) }, signal,
       rearrangement ? Math.max(deadline, 120_000) : deadline,
       !!binding || name === "music_batch" || !!(audioOperation(name, args) ?? projectIndependentOperation(name, args)));
     if (binding && result?._meta?.integration) this.options.desktop?.observe(binding, result._meta.integration);
@@ -304,7 +305,7 @@ export class McpCapabilityPort implements CapabilityPort {
     if (batchAudio) return { operation_id: operationId, operationId, status: "rejected",
       summary: batchAudio + "_not_supported_in_batch", error_code: batchAudio + "_not_supported_in_batch", error_category: "invalid_input" };
     const deadlineMs = request.deadline === undefined ? undefined : Math.max(1, request.deadline - Date.now());
-    let rawResult = await this.client.invokeMcpTool(tool, args, signal, deadlineMs);
+    let rawResult = await this.client.invokeMcpTool(tool, args, signal, deadlineMs, false, request.locked_tracks);
     const status = rawResult?.status === "uncertain" || rawResult?.error_category === "uncertain" ? "uncertain" :
       rawResult?.partial_failure === true || rawResult?.status === "partial_failure" || rawResult?.error_category === "partial_failure" ? "partial_failure" :
       rawResult?.status === "failed" || rawResult?.status === "rejected" ? rawResult.status : "succeeded";

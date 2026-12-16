@@ -62,6 +62,12 @@ pub struct Node {
     pub needed: bool,
 }
 
+impl Node {
+    pub fn detector_delay(&self, source: &Node) -> usize {
+        self.arrival - source.latency + effects::key_latency(&self.effects)
+    }
+}
+
 pub struct Graph {
     pub nodes: Vec<Node>,
 }
@@ -321,9 +327,9 @@ impl Graph {
                 .inputs
                 .iter()
                 .map(|(s, _)| *s)
-                .chain(n.key)
                 .map(|s| n.arrival - self.nodes[s].latency)
                 .sum::<usize>()
+                + n.key.map_or(0, |s| n.detector_delay(&self.nodes[s]))
                 + if n.track.is_some() { n.arrival } else { 0 };
             bytes = bytes.saturating_add(
                 effects::modern_state_bytes(&n.effects, rate) - size_of::<effects::Chain>()

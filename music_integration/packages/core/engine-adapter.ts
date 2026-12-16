@@ -72,6 +72,15 @@ export class EngineAdapter {
   private readonly route = new AsyncLocalStorage<{
     view: CandidateView; operationId: string; step: number; signal?: AbortSignal; failed?: boolean;
   }>();
+  // Host metadata follows every subrequest, including nested batches,
+  // without adding lock authority to any public tool arguments.
+  private readonly locks = new AsyncLocalStorage<string[]>();
+  withLocks<T>(ids: unknown, run: () => Promise<T>): Promise<T> {
+    if (ids === undefined) return run();
+    if (!Array.isArray(ids) || !ids.every(id => typeof id === 'string' && id.trim()))
+      throw new IntegrationError('invalid_input','invalid_locks');
+    return this.locks.run([...ids], run);
+  }
   private transactionGroups = false;
   supportsTransactionGroups() { return this.transactionGroups; }
   inCandidate() { return !!this.route.getStore(); }
@@ -119,6 +128,7 @@ export class EngineAdapter {
   private exportCancellation = false;
   private pitchBend = false;
   private mixEffectIds: string[] = [];
+  private saturationFx = false;
   private soundRegistryPath?: string;
   private allowedPackRoots: string[] = [];
 
@@ -256,6 +266,8 @@ export class EngineAdapter {
           cap.availability === 'available' && Array.isArray(cap.effect_ids))
         : undefined;
       this.mixEffectIds = mixCapability?.effect_ids ?? [];
+      this.saturationFx = this.mixBusesV1 && discovery.desktop_edit.saturation_fx_v1 === true &&
+        this.mixEffectIds.includes('saturation');
       this.pitchBend = discovery?.midi_pitch_bend?.version === 1;
       this.midiRange = discovery?.midi_export?.range === true;
       this.exportTrackSelection = discovery?.artifact_export?.track_ids === true;
@@ -329,6 +341,10 @@ export class EngineAdapter {
     context?.signal?.throwIfAborted();
     if (context?.failed) throw new IntegrationError('precondition', 'candidate_aborted');
     const req = { request_id, op, ...body };
+    const locks = this.locks.getStore();
+    if (locks?.length && this.engineKind === 'lite' &&
+        (MUTATING_ENGINE_OPS.has(op) || ['batch','midi_batch','track_rename','clip_create','clip_place',
+          'audio_move','audio_crop','audio_delete','txn_commit'].includes(op))) req.locked_tracks = locks;
     if (context) {
       const { tracks, ...binding } = context.view;
       // One tool call can issue many reads and writes. Bind every subrequest
@@ -476,6 +492,7 @@ export class EngineAdapter {
   supportsScopedInspection(): boolean { return this.scopedInspection; }
 
   supportsDelay(): boolean { return this.mixEffectIds.includes('delay'); }
+  supportsSaturation(): boolean { return this.saturationFx; }
   supportsChorus(): boolean { return this.mixEffectIds.includes('chorus'); }
 
   supportsPitchBend(): boolean { return this.pitchBend; }

@@ -149,13 +149,11 @@ impl Meter {
     pub fn add(&mut self, samples: &[[f32; 2]]) {
         for frame in samples {
             let x = frame.map(|s| if s.is_normal() { s as f64 } else { 0. });
-            // Retain native peaks through the last frame. Appending synthetic
-            // silence to finish the FIR would measure an artificial cut.
-            self.peak = self
-                .peak
-                .max(x[0].abs())
-                .max(x[1].abs())
-                .max(self.detector.step(x).1);
+            // Phase zero represents input frame samples - LATENCY.
+            let peak = self.detector.step(x).1;
+            if self.samples >= Peak::LATENCY {
+                self.peak = self.peak.max(peak);
+            }
             for (ch, v) in x.into_iter().enumerate() {
                 let v = self.filters[0].step(ch, v);
                 self.power += self.filters[1].step(ch, v).powi(2);
@@ -200,8 +198,17 @@ impl Meter {
                 -120.
             }
         };
-        let silent = integrated.is_none() && self.samples >= self.min_frames;
-        json!({"integrated_lufs":integrated,"lra_lu":lra,"true_peak_dbtp":if silent{-120.}else{db(self.peak)},"rms_dbfs":db(rms)})
+        // Drain only the interpolator. Reporting cannot advance either the
+        // streaming detector or the loudness windows.
+        let mut detector = self.detector.clone();
+        let mut peak = self.peak;
+        for i in 0..Peak::LATENCY {
+            let delayed = detector.step([0.; 2]).1;
+            if self.samples + i >= Peak::LATENCY {
+                peak = peak.max(delayed);
+            }
+        }
+        json!({"integrated_lufs":integrated,"lra_lu":lra,"true_peak_dbtp":db(peak),"rms_dbfs":db(rms)})
     }
 }
 
@@ -259,7 +266,11 @@ mod tests {
             let r = m.report(0.);
             assert!(r["integrated_lufs"].is_null());
             assert_eq!(r["lra_lu"], 0.);
-            assert_eq!(r["true_peak_dbtp"], -120.);
+            if x == 1e-5 {
+                assert!((-101. ..-98.).contains(&r["true_peak_dbtp"].as_f64().unwrap()));
+            } else {
+                assert_eq!(r["true_peak_dbtp"], -120.);
+            }
         }
         let mut m = Meter::new(48000);
         let x: Vec<_> = (0..4800)
@@ -270,5 +281,23 @@ mod tests {
         assert!(r["integrated_lufs"].is_null());
         assert!((r["rms_dbfs"].as_f64().unwrap() + 23.0103).abs() < 0.001);
         assert!((r["true_peak_dbtp"].as_f64().unwrap() + 19.99728).abs() < 0.1);
+    }
+
+    #[test]
+    fn fir_tail_and_last_frame_at_48_and_96_khz() {
+        for rate in [48000, 96000] {
+            let mut m = Meter::new(rate);
+            m.add(&vec![[0.; 2]; rate as usize]);
+            m.add(&[[0.9; 2]; 2]);
+            m.add(&[[0.; 2]; 4]);
+            let report = m.report(0.);
+            let db = report["true_peak_dbtp"].as_f64().unwrap();
+            assert!(db >= if rate == 48000 { 1.0 } else { -0.3 }, "{rate}: {db}");
+            assert_eq!(report, m.report(0.));
+            let mut m = Meter::new(rate);
+            m.add(&vec![[0.; 2]; rate as usize]);
+            m.add(&[[0., -1.]]);
+            assert_eq!(m.report(0.)["true_peak_dbtp"], 0.);
+        }
     }
 }

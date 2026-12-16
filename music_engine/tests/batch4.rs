@@ -333,3 +333,71 @@ fn composite_rejects_invalid_and_over_budget_buses_before_commit() {
     assert_eq!(rejected["error_code"], "effect_parameter_range");
     assert_eq!(before, c.ok(json!({"op":"inspect"})));
 }
+
+#[test]
+fn saturation_before_compressor_aligns_detector_fader_and_limiter_across_blocks() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    let mut c = Client::new(root);
+    c.create();
+    // 0.34 beats at 120 bpm is frame 8160. The delayed detector crosses
+    // the 8192-frame render boundary. A step just after the impulse must
+    // leave the peak untouched, then mute the next pulse.
+    let key = track(&mut c, root, |i| if i == 8160 { [0.8; 2] } else { [0.; 2] });
+    let target = track(&mut c, root, |i| {
+        if i == 8160 || i == 8400 {
+            [0.02; 2]
+        } else {
+            [0.; 2]
+        }
+    });
+    let limiter = json!({"effect_id":"limiter"});
+    let setup = json!({"tracks":[
+        {"track_id":key,"effects":[limiter]},
+        {"track_id":target,"effects":[{"effect_id":"saturation"},
+        {"effect_id":"compressor","parameters":{"threshold":-24.,"attack":0.1,"ratio":10.}},limiter]}],
+        "master":{"effects":[limiter]}});
+    let render = |c: &mut Client, body| {
+        let r = patch(c, body);
+        assert_eq!(r["status"], "succeeded", "{r}");
+        c.ok(json!({"op":"export_wav","track_ids":[target],"end_samples":9000,"path":"pdc.wav","tail_seconds":0}));
+        samples(&root.join("pdc.wav"))
+    };
+    let dry = render(&mut c, setup);
+    let ducked = render(
+        &mut c,
+        json!({"sidechains":[{"source_id":key,"target_id":target}]}),
+    );
+    let at = 8160 * 2;
+    assert!(dry[at] > 0.02 && dry[at] == dry[8400 * 2]);
+    assert_eq!(&ducked[..at], &dry[..at]);
+    assert!(ducked[at] < dry[at] * 0.9);
+    let moved = render(
+        &mut c,
+        json!({"tracks":[{"track_id":target,"automation":[
+        {"parameter":"gain_db","points":[{"beat":0.340625,"value":-60.}]}]}]}),
+    );
+    assert_eq!(moved[at], ducked[at]);
+    assert!((moved[8400 * 2] / ducked[8400 * 2] - 0.001).abs() < 1e-6);
+}
+
+#[test]
+fn saturation_requires_modern_schema_even_when_bypassed() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = Client::new(d.path());
+    let discovery = c.ok(json!({"op":"discover"}));
+    assert_eq!(discovery["desktop_edit"]["version"], 1);
+    assert_eq!(discovery["desktop_edit"]["saturation_fx_v1"], true);
+    c.ok(json!({"op":"create","path":"project","schema_version":"1.0"}));
+    let before = c.ok(json!({"op":"project_dump"}));
+    for e in [
+        json!({"effect_id":"saturation","bypassed":true}),
+        json!({"effect_id":"saturation","parameters":{"enable":0.}}),
+    ] {
+        assert_eq!(
+            patch(&mut c, json!({"master":{"effects":[e]}}))["error_code"],
+            "effect_requires_schema_2"
+        );
+    }
+    assert_eq!(before, c.ok(json!({"op":"project_dump"})));
+}

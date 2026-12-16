@@ -391,7 +391,7 @@ impl Project {
                 .chain(&self.master.effects)
             {
                 let base = crate::dsp::effects::specs(&e.effect_id)?;
-                if e.effect_id == "ms_width"
+                if matches!(e.effect_id.as_str(), "ms_width" | "saturation")
                     || e.parameters
                         .keys()
                         .any(|k| !base.iter().any(|(key, ..)| key == k))

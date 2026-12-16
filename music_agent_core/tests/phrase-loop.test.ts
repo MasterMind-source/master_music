@@ -19,6 +19,11 @@ function fixture() {
     calls.push(request);
     if (request.operation === "analyze" && failRead) throw Error("offline");
     const input = request.input as Record<string, unknown>;
+    if (request.operation === "inspect_view") {
+      assert.deepEqual(request.input, { view: "summary", include_notes: false });
+      return { operation_id: request.operation_id!, operationId: request.operation_id!, status: "succeeded",
+        summary: "routing", revision: memory.snapshot().revision, result: { session_id: "s", mix_buses: null } };
+    }
     const revision = request.operation === "analyze" || !advances ? memory.snapshot().revision! : 4;
     const result = request.operation === "analyze" ? {
       phrase_review: evidence, ...(input.mode === "stem_audit" ? {
@@ -50,12 +55,13 @@ test("a confirmed MIDI write returns current objective evidence from the actual 
   memory.setSections([{ name: "A", start_bar: 0, end_bar: 13 }]);
   const { result, body } = await run("arrange", edit);
   assert.equal(result.status, "succeeded");
-  assert.deepEqual(calls.map(r => r.operation), ["arrange", "analyze"]);
+  assert.deepEqual(calls.map(r => r.operation), ["inspect_view", "arrange", "analyze"]);
+  assert.deepEqual(calls[1]?.locked_tracks, ["flute"]);
   assert.deepEqual(calls.at(-1)?.input, { mode: "midi", session_id: "s", expected_revision: 4, start_bar: 7, end_bar: 8 });
   assert.deepEqual(body.phrase_review, { ...evidence, locked_tracks: ["flute"] });
   assert.equal(body.phrase_decision, undefined);
   await run("arrange", edit);
-  assert.equal(calls.length, 3);
+  assert.deepEqual(calls.slice(3).map(r => r.operation), ["inspect_view", "arrange"]);
 });
 
 test("a batch readback is attempted once and a read failure leaves the write receipt intact", async () => {

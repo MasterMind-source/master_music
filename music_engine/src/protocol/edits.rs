@@ -42,7 +42,7 @@ impl History {
 pub(super) struct Entry {
     track: Option<String>,
     group: Option<String>,
-    scope: Value,
+    pub(super) scope: Value,
     before: Snapshot,
     after: Snapshot,
     size: usize,
@@ -54,7 +54,8 @@ impl Entry {
         Ok(Self {
             track: Some(track),
             group: None,
-            scope: json!({"track_ids":before.tracks.iter().map(|(id,_)|id).collect::<Vec<_>>(),"global":before.timeline.is_some()}),
+            // Filled from both complete routing graphs at publication.
+            scope: Value::Null,
             before,
             after,
             size,
@@ -76,7 +77,13 @@ impl Entry {
         })
     }
     fn track_only(&self) -> bool {
-        self.before.buses.is_none() && self.before.order.is_none() && self.before.tracks.len() == 1
+        self.before.order.is_none()
+            && self.before.tracks.len() == 1
+            && self.scope["global"] == false
+            && self.scope["buses"] == false
+            && self.scope["track_ids"]
+                .as_array()
+                .is_some_and(|ids| ids.len() == 1)
     }
 }
 #[derive(Clone, serde::Serialize)]
@@ -244,18 +251,12 @@ impl Engine {
             let before = capture(&old.tracks, &ids, true, timeline.map(|_| &old.timeline));
             let after = capture(&work.tracks, &ids, true, timeline.map(|_| &work.timeline));
             let entry = Entry::new(ids[0].clone(), before, after)?;
-            if self.history.would_exceed(&entry) {
-                return err("history_budget_exceeded");
-            }
             Some(entry)
         } else {
             None
         };
         let count = work.tracks.len();
-        self.commit(work)?;
-        if let Some(entry) = entry {
-            self.history.record(entry);
-        }
+        self.commit(q, work, entry)?;
         Ok(json!({"applied":true,"track_count":count}))
     }
 
@@ -318,7 +319,7 @@ impl Engine {
             let mut work = old.clone();
             let mut out = project::composite(&mut work, patch)?;
             if self.staging {
-                self.commit(work)?;
+                self.commit(q, work, None)?;
                 return Ok(out);
             }
             let ids: Vec<_> = out["tracks"]
@@ -330,17 +331,12 @@ impl Engine {
             let anchor = ids.first().cloned().unwrap_or_else(|| "master".into());
             let snapshot = |p: &Project| {
                 let mut s = capture(&p.tracks, &ids, false, None);
-                // Even a single fader can drive another track's detector or
-                // change solo audibility. Never advertise a mix as track-only.
+                // Keep the full bus conflict fence even for a single fader.
                 s.buses = Some((p.master.clone(), p.mix_buses.clone()));
                 s
             };
             let entry = Entry::new(anchor.clone(), snapshot(old), snapshot(&work))?;
-            if self.history.would_exceed(&entry) {
-                return err("history_budget_exceeded");
-            }
-            self.commit(work)?;
-            self.history.record(entry);
+            self.commit(q, work, Some(entry))?;
             out["revision"] = json!(expected + 1);
             out["undo_track_id"] = json!(anchor);
             return Ok(out);
@@ -354,13 +350,7 @@ impl Engine {
                     .ok_or("invalid_steps")?;
                 let mut work = self.project()?.clone();
                 let (results, entry) = apply_steps(&mut work, id, steps)?;
-                if !self.staging && self.history.would_exceed(&entry) {
-                    return err("history_budget_exceeded");
-                }
-                self.commit(work)?;
-                if !self.staging {
-                    self.history.record(entry);
-                }
+                self.commit(q, work, (!self.staging).then_some(entry))?;
                 Ok(json!({"revision":expected+1,"steps":results}))
             }
             action @ ("undo" | "redo") => {
@@ -378,7 +368,6 @@ impl Engine {
                 } else if entry.track.as_deref() != Some(string(q, "track_id")?) {
                     return err("history_track_mismatch");
                 }
-                super::transactions::check_locks(q, &entry.scope)?;
                 let (expected_state, target) = if undo {
                     (&entry.after, &entry.before)
                 } else {
@@ -413,6 +402,8 @@ impl Engine {
                 let mut work = project.clone();
                 target.clone().restore(&mut work);
                 let result = if let Some(group) = entry.group.clone() {
+                    let scope = super::transactions::scope(project, &work)?;
+                    super::transactions::check_locks(q, &scope)?;
                     work.revision = expected.checked_add(1).ok_or("invalid_revision")?;
                     work.dirty = false;
                     let identity = super::transactions::stamp(&mut work, q, &group, action, false)?;
@@ -425,7 +416,7 @@ impl Engine {
                     s.project = work;
                     json!({"revision":expected+1,"group_id":group,"commit_identity":identity})
                 } else {
-                    self.commit(work)?;
+                    self.commit(q, work, None)?;
                     json!({"revision":expected+1})
                 };
                 let h = &mut self.history;

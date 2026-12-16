@@ -308,7 +308,8 @@ test("A12-4: v2 slash commands (/audition, /summary, /feedback, /model), /lock h
       uiCtx,
     );
     assert.equal(allowedRes.isError, false);
-    assert.equal(calls.length, callsBeforeLockTest + 1);
+    assert.deepEqual(calls.slice(callsBeforeLockTest).map(call => call.operation), ["inspect_view", "revise"]);
+    assert.deepEqual(calls.at(-1)?.locked_tracks, ["trk-1"]);
 
     // 6) Readonly tool retry via withExponentialBackoff + tracer retry count
     transientAttempts = 0;

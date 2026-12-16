@@ -106,7 +106,7 @@ fn allowed(q: &Value) -> bool {
     }
 }
 
-fn scope(before: &Project, after: &Project) -> Res<Value> {
+pub(super) fn scope(before: &Project, after: &Project) -> Res<Value> {
     let mut ids = Vec::new();
     for (a, b) in [(before, after), (after, before)] {
         for t in &a.tracks {
@@ -152,27 +152,56 @@ fn scope(before: &Project, after: &Project) -> Res<Value> {
             .map(|t| &t.track_id));
     let mut global = solo_changed
         || timeline
-        || buses
         || master
         || before.sample_rate != after.sample_rate
         || before.schema_version != after.schema_version
         || reordered;
-    // Shared routing changes affect the whole project. For an unchanged graph,
-    // follow its topological order through sends and sidechain keys only.
-    if !global && !ids.is_empty() && after.mix_buses.is_some() {
-        let graph = crate::dsp::routing::Graph::build(after)?;
-        let mut affected = vec![false; graph.nodes.len()];
-        for (index, node) in graph.nodes.iter().enumerate() {
-            let keyed = node.key.is_some_and(|source| affected[source]);
-            if node.id == "master" {
-                global |= keyed;
-                continue;
+    if !global && (before.mix_buses.is_some() || after.mix_buses.is_some()) {
+        use crate::dsp::routing::Graph;
+        let old = Graph::build(before)?;
+        let new = Graph::build(after)?;
+        let direct = ids.clone();
+        // Compare resolved IDs, never topological indices. A removed route
+        // matters just as much as a newly added one.
+        for (graph, other) in [(&old, &new), (&new, &old)] {
+            let mut affected = vec![false; graph.nodes.len()];
+            for (i, n) in graph.nodes.iter().enumerate() {
+                let previous = other.nodes.iter().find(|m| m.id == n.id);
+                let key_changed = n.key.map(|k| &graph.nodes[k].id)
+                    != previous.and_then(|m| m.key.map(|k| &other.nodes[k].id));
+                let keyed = key_changed || n.key.is_some_and(|k| affected[k]);
+                if n.id == "master" {
+                    // Ordinary summing is a sink. Only the master detector
+                    // can turn a source change into a project-wide change.
+                    global |= keyed;
+                    continue;
+                }
+                let return_changed = buses
+                    && n.track.is_none()
+                    && previous.is_none_or(|m| {
+                        json!([n.mix, n.effects]) != json!([m.mix, m.effects])
+                            || n.inputs
+                                .iter()
+                                .map(|&(k, g)| (&graph.nodes[k].id, g))
+                                .ne(m.inputs.iter().map(|&(k, g)| (&other.nodes[k].id, g)))
+                    });
+                affected[i] = direct.contains(&n.id)
+                    || keyed
+                    || return_changed
+                    || n.inputs.iter().any(|&(k, _)| affected[k]);
             }
-            affected[index] = ids.contains(&node.id)
-                || keyed
-                || node.inputs.iter().any(|(source, _)| affected[*source]);
-            if affected[index] && node.track.is_some() && !ids.contains(&node.id) {
-                ids.push(node.id.clone());
+            // Protect tracks using a changed shared return, including nested
+            // sends. Do not feed these owners back into unrelated detectors.
+            for (i, n) in graph.nodes.iter().enumerate().rev() {
+                if !affected[i] {
+                    continue;
+                }
+                if n.track.is_some() && !ids.contains(&n.id) {
+                    ids.push(n.id.clone());
+                }
+                for &(source, _) in &n.inputs {
+                    affected[source] = true;
+                }
             }
         }
     }
@@ -512,6 +541,17 @@ impl Engine {
             next.dirty = false;
             Some(entry)
         };
+        if boolean(q, "verify_true_peak_before_commit", false)? {
+            let peak = renderer::master_true_peak(&next, &self.catalog)
+                .map_err(|_| "true_peak_rejected")?;
+            if peak >= -0.3 {
+                return Err(format!(
+                    "true_peak_rejected|{}",
+                    json!({"true_peak_dbtp":peak,"limit_dbtp":-0.3})
+                ));
+            }
+            verify_disk(s)?;
+        }
         let identity = stamp(&mut next, q, id, "commit", no_op)?;
         state::bounded_json(&next, true, state::MAX_JSON_BYTES)?;
         t.phase = Phase::Committing;

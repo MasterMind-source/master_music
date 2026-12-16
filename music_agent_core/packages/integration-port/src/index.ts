@@ -14,6 +14,7 @@ export interface CapabilityRequest {
   readonly operation_id?: string;
   readonly operationId?: string;
   readonly expected_revision?: number;
+  readonly locked_tracks?: readonly string[];
   readonly input?: unknown;
   readonly deadline?: number;
   readonly signal?: AbortSignal;

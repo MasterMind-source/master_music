@@ -342,7 +342,12 @@ test("A15 executor applies authoritative locks, preserves Lead, and derives comp
   uncertainRoles.lockScope({ target: "bass", start_bar: 8, end_bar: 16 });
   assert.ok(checkLockedScopeViolation(uncertainRoles, "music_arrange", explicitStage));
   await call("music_arrange", "arrange", params, async (request) => {
+    if (request.operation === "inspect_view") {
+      assert.deepEqual(request.input, { view: "summary", include_notes: false });
+      return response({ session_id: "project", revision: 4, mix_buses: null });
+    }
     assert.equal(request.operation_id, params.operation_id);
+    assert.deepEqual(request.locked_tracks, ["track-lead"]);
     return response({ revision: 5, section_ids: ["chorus"], effective_track_ids: ["track-bass"] });
   });
   let chorus = memory.snapshot().sections[1]!;

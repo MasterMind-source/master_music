@@ -59,7 +59,12 @@
     {
       "capability_id": "engine.mix.control",
       "availability": "available",
-      "effect_ids": ["eq", "compressor", "reverb", "limiter", "delay", "chorus", "ms_width"],
+      "effect_ids": ["eq", "compressor", "reverb", "limiter", "delay", "chorus", "ms_width", "saturation"],
+      "saturation": {
+        "schema_version": "2.0",
+        "minimum_app_version": "0.2.1",
+        "parameter_ranges": {"enable":[0,1],"drive_db":[0,12],"tone_db":[-6,6],"output_db":[-24,12],"blend":[0,1]}
+      },
       "limitations": [
         "single writer",
         "playback protects writes"

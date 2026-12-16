@@ -470,3 +470,50 @@ test("Desktop rejects candidate startup when the host summary lacks group capabi
   const next = await task.beginCandidate();
   await task.abortCandidate(next.txn_id);
 });
+
+test("candidate-project true peak rejection leaves the writer usable without recovery", async (t) => {
+  const { task, root, memory } = await fixture(t);
+  const audio = path.join(root, "peak.wav");
+  await fs.writeFile(audio, require("./fixtures/reference-audio.cjs").referenceChords());
+  const { tracks, revision } = await task.addAudio("peak");
+  await task.importAudio(tracks[0].track_id, audio, 0, revision);
+  const before = await task.summary(), initial = await memory();
+  const { txn_id } = await task.beginCandidate();
+  await task.candidateCall(txn_id, "music_mix", {
+    action: "mix_composite", master: { gain_db: 6 },
+    tracks: [{ track_id: tracks[0].track_id, mix: { gain_db: 6 } }],
+  });
+  await assert.rejects(task.commitCandidate(txn_id, undefined, { verify_true_peak_before_commit: true }), /true_peak_rejected/);
+  assert.equal(task.getSyncState().diskReopenRequired, false);
+  assert.deepEqual(await memory(), initial);
+  assert.deepEqual(await task.summary(), before);
+  assert.ok(!(await fs.readdir(root)).includes(".pending-project-group.json"));
+  const next = await task.beginCandidate();
+  await task.abortCandidate(next.txn_id);
+});
+
+test("ordinary edits recheck live locks for detector MIDI, Solo and independent undo/redo", async (t) => {
+  const { task } = await fixture(t);
+  const kick = (await task.add("Kick", "gm.piano")).addedTrack;
+  const bass = (await task.add("Bass", "gm.piano")).addedTrack;
+  const free = (await task.add("Lead", "gm.piano")).addedTrack;
+  const { txn_id } = await task.beginCandidate();
+  await task.candidateCall(txn_id, "music_mix", {
+    action: "mix_composite",
+    tracks: [{ track_id: bass, effects: [{ effect_id: "saturation" }, { effect_id: "compressor" }] }],
+    sidechains: [{ source_id: kick, target_id: bass }],
+  });
+  const { revision } = await task.commitCandidate(txn_id);
+  await task.lockScope({ target: bass, start_bar: 0, end_bar: 1 });
+  const before = await task.summary();
+  await assert.rejects(task.appendNote(kick, 36, 0, 1, 96, revision), /locked_scope/);
+  await assert.rejects(task.mix(free, "solo", true, revision), /locked_scope/);
+  assert.deepEqual(await task.summary(), before);
+  const adjusted = await task.gain(free, -5, revision);
+  const undo = await task.edit(free, "undo", [], adjusted.revision);
+  const lock = await task.lockScope({ target: free, start_bar: 0, end_bar: 1 });
+  await assert.rejects(task.edit(free, "redo", [], undo.revision), /locked_scope/);
+  await task.unlockScope(lock.scope_id);
+  await task.edit(free, "redo", [], undo.revision);
+  assert.deepEqual((await task.summary()).tracks, adjusted.tracks);
+});

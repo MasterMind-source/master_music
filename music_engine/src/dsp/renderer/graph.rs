@@ -60,7 +60,12 @@ impl Mixer {
                         block: vec![[0.; 2]; CHUNK_FRAMES],
                         raw: Delay::new(if track.is_some() { n.arrival } else { 0 }),
                         inputs: n.inputs.iter().map(|&(s, _)| edge(s)).collect(),
-                        detector: n.key.map(|s| (edge(s), vec![[0.; 2]; CHUNK_FRAMES])),
+                        detector: n.key.map(|s| {
+                            (
+                                Delay::new(n.detector_delay(&g.nodes[s])),
+                                vec![[0.; 2]; CHUNK_FRAMES],
+                            )
+                        }),
                         chain: effects::Chain::build(&n.effects, p.sample_rate, true),
                         track,
                     }
@@ -117,7 +122,12 @@ impl Mixer {
             });
             state.chain.keyed(block, key)?;
             if let Some(id) = state.track {
-                tracks[id].fader(p, pos, n.arrival, block);
+                tracks[id].fader(
+                    p,
+                    pos,
+                    n.arrival + effects::insert_latency(&n.effects),
+                    block,
+                );
             } else if n.mix.mute {
                 block.fill([0.; 2]);
             } else {

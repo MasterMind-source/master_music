@@ -5,7 +5,7 @@ import type { CapabilityRequest, CapabilityResponse } from "../../integration-po
 import { backingBalance } from "../../music-domain/src/phrase-loop.ts";
 import { currentPhraseReview, phraseWindow } from "./phrase-readback.ts";
 import { normalizeBatchSteps } from "./context-optimizer.ts";
-import { arrangerRange, checkLockedScopeViolation, isMixMutation, mixDependencies } from "./lock-guard.ts";
+import { arrangerRange, checkLockedScopeViolation, groupLocks, needsRouting, mixDependencies } from "./lock-guard.ts";
 import { needsRecovery, syncMusicMemoryFromResult } from "./memory-sync.ts";
 import { isReadOnlyMusicTool } from "./tool-read-policy.ts";
 export { isReadOnlyMusicTool } from "./tool-read-policy.ts";
@@ -112,33 +112,38 @@ export function createMusicToolExecutor(
       if (before.recovery_required && !readOnly && !audioRequest) return rejectRecovery();
       let lock = audioRequest ? undefined : checkLockedScopeViolation(memory, tool, params);
       let routingRevision: number | undefined;
-      if (!lock && before.locked_scopes.length && (isMixMutation(tool, params) || contains(batchSteps, isMixMutation))) {
+      const historyAction = tool === "music_arrange" && params.action === "desktop_edit" &&
+        (params.edit_action === "undo" || params.edit_action === "redo") ? params.edit_action : undefined;
+      const routingPatch = tool === "music_mix" && ["sends","returns","sidechains"].some(k => params[k] !== undefined);
+      if (before.locked_scopes.length && !readOnly && !audioRequest &&
+          (!lock || before.session_id && (historyAction || routingPatch)) &&
+          (needsRouting(tool, params) || contains(batchSteps, needsRouting))) {
+        const revision = expectedRevision ?? before.revision;
+        if (revision !== undefined && before.revision !== undefined && revision < before.revision)
+          return reply("rejected", "stale_expected_revision", "conflict", { revision: before.revision });
         if (!before.session_id) return reply("rejected", "mix_scope_unverified", "precondition");
         const read = await invoke({ operation: "inspect_view", operation_id: `${operationId}:mix-scope`,
           input: { view: "summary", include_notes: false } }).catch(() => undefined);
         const summary = read?.status === "succeeded" ? capabilityResultBody(read) : undefined;
         if (!summary || summary.session_id !== before.session_id || typeof summary.revision !== "number" ||
-            summary.revision !== (expectedRevision ?? before.revision ?? summary.revision)) {
+            summary.revision !== (revision ?? summary.revision)) {
           return reply("rejected", "mix_scope_unverified", "precondition");
         }
         routingRevision = summary.revision;
-        lock = checkLockedScopeViolation(memory, tool, params, mixDependencies(summary.mix_buses));
-      }
-      const historyAction = params.edit_action === "undo" || params.edit_action === "redo" ? params.edit_action : undefined;
-      if (lock && tool === "music_arrange" && params.action === "desktop_edit" &&
-          historyAction && typeof params.track_id === "string" && expectedRevision !== undefined &&
-          before.session_id && !memory.findOverlappingLocks(params.track_id, 0, Infinity).length) {
-        const readback = await invoke({
-          operation: "inspect_view", operation_id: `${operationId}:history-scope`,
-          input: { view: "summary", include_notes: false },
-        }).catch(() => undefined);
-        if (readback?.status === "succeeded") {
-          const summary = capabilityResultBody(readback);
+        const graph = mixDependencies(summary.mix_buses);
+        if (historyAction) {
           const history = summary.edit_history as Record<string, unknown> | undefined;
-          if (summary.session_id === before.session_id && summary.revision === expectedRevision &&
-              history?.[historyAction] === params.track_id && history[`${historyAction}_track_only`] === true) {
-            lock = undefined;
+          const scope = history?.[historyAction + "_scope"] as Record<string, unknown> | undefined;
+          const affected = scope?.track_ids;
+          if (typeof params.track_id === "string" && history?.[historyAction] === params.track_id &&
+              !history[historyAction + "_group_id"] &&
+              (history[historyAction + "_track_only"] === true || scope?.global === false &&
+                Array.isArray(affected) && affected.length && !scope.order)) {
+            const tracks = Array.isArray(affected) ? affected : [params.track_id];
+            lock = checkLockedScopeViolation(memory, "music_mix", { tracks: tracks.map(track_id => ({ track_id })) }, graph);
           }
+        } else {
+          lock = checkLockedScopeViolation(memory, tool, params, graph);
         }
       }
       if (lock) return reply("rejected", "locked_scope_violation", "precondition", {
@@ -203,6 +208,8 @@ export function createMusicToolExecutor(
         }
         forwarded = { ...request, input };
       }
+      if (!readOnly && !audioRequest && before.locked_scopes.length)
+        forwarded = { ...forwarded, locked_tracks: groupLocks(before, before) };
       let result: CapabilityResponse;
       try {
         result = await invoke(forwarded);

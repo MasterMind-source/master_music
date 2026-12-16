@@ -33,7 +33,7 @@ test("the ten-tool contract exposes composite routing and all extended parameter
   assert.equal(Object.keys(v2ToolSchemas).length, 10);
   const schema = JSON.stringify(v2ToolSchemas.music_mix);
   for (const key of ["mix_composite", "sends", "returns", "sidechains", "hp_freq", "lp_freq",
-    "pre_delay_ms", "damping", "detector_hpf_hz", "ms_width", "mono_below_hz", "_q", "_type"]) {
+    "pre_delay_ms", "damping", "detector_hpf_hz", "saturation", "tone_db", "output_db", "ms_width", "mono_below_hz", "_q", "_type"]) {
     assert.ok(schema.includes(key), key);
   }
 });
@@ -79,5 +79,46 @@ test("mix writes with protected tracks require a matching project head", async (
     assert.deepEqual(calls, revision === 4 ? ["inspect_view"] : ["inspect_view", "mix"]);
     if (revision === 4) assert.equal(result.error_code, "mix_scope_unverified");
     else assert.equal(result.status, "succeeded");
+  }
+});
+
+test("MIDI, clip writes and ordinary history use revision-fenced sidechains and live locks", async () => {
+  const memory = new MusicInvariantsMemory().setRoleMap({ kick: "drums", bass: "bass", free: "lead" });
+  memory.bindSession("session", 7);
+  memory.lockScope({ target: "bass", start_bar: 0, end_bar: 2 });
+  const mix_buses = {
+    sends: [{ track_id: "bass", bus_id: "room" }],
+    returns: [{ bus_id: "room", effects: [] }, { bus_id: "empty", effects: [] }],
+    sidechains: [{ source_track_id: "kick", target_track_id: "bass" }],
+  };
+  const notes = [{ start: 0, length: 1, pitch: 36, velocity: 127 }];
+  const write = { action: "edit_midi", track_id: "kick", notes };
+  for (const [tool, input, blocked] of [
+    ["music_arrange", write, true],
+    ["music_batch", { steps: [{ op: "music_arrange", ...write }] }, true],
+    ["music_arrange", { action: "desktop_edit", edit_action: "apply", track_id: "kick",
+      edit_steps: [{ op: "clip_notes", clip_id: "c", notes }] }, true],
+    ["music_mix", { action: "mix_composite", sidechains: [] }, true],
+    ["music_mix", { action: "mix_composite", sends: [] }, true],
+    ["music_mix", { action: "mix_composite", returns: [{ ...mix_buses.returns[0], gain_db: -3 }] }, true],
+    ["music_mix", { action: "mix_composite", returns: [mix_buses.returns[0], { ...mix_buses.returns[1], gain_db: -3 }] }, false],
+    ["music_arrange", { ...write, track_id: "free" }, false],
+    ["music_arrange", { action: "desktop_edit", edit_action: "undo", track_id: "kick" }, true],
+    ["music_arrange", { action: "desktop_edit", edit_action: "redo", track_id: "free" }, false],
+  ] as const) {
+    let dispatched = false;
+    const result = await createMusicToolExecutor(memory)(tool, input, { operation: "arrange", expected_revision: 7, input },
+      async request => {
+        if (request.operation !== "inspect_view") {
+          dispatched = true;
+          assert.deepEqual(request.locked_tracks, ["bass"]);
+          assert.equal(request.expected_revision, 7);
+        }
+        return { operation_id: "read", operationId: "read", status: "succeeded", summary: "ok", revision: 7,
+          result: { session_id: "session", mix_buses, edit_history: { undo: "kick", undo_track_only: true,
+            redo: "free", redo_track_only: true } } };
+      });
+    assert.equal(dispatched, !blocked, JSON.stringify(input));
+    if (blocked) assert.equal(result.error_code, "locked_scope_violation");
   }
 });

@@ -3069,8 +3069,7 @@ export class MusicService {
         const edited=await this.adapter.call('desktop_edit',{action:input.edit_action,track_id:input.track_id,
           expected_revision:revision,steps:input.edit_steps, group_id:input.group_id,
           ...(input.group_id && {operation_id: input.operation_id, task_id:binding?.task_id,
-            session_generation:binding?.session_generation,project_revision:binding?.project_revision,
-            locked_tracks:binding?.locked_tracks})},input.expected_revision);
+            session_generation:binding?.session_generation,project_revision:binding?.project_revision})},input.expected_revision);
         if (this.adapter.inCandidate()) {
           const roles = this.roleMaps.get(this.currentSessionId()!);
           const role = roles?.get(input.track_id);
@@ -3710,6 +3709,12 @@ export class MusicService {
 
   private async compositeMix(input: any, payload: Record<string, unknown>, binding?: Record<string, unknown>, setup = false) {
     if (!this.adapter.supportsMixBusesV1()) throw new IntegrationError('unavailable', 'mix_buses_v1_required');
+    const buses = [...(Array.isArray(payload.tracks) ? payload.tracks : []),
+      ...(Array.isArray(payload.returns) ? payload.returns : []), payload.master];
+    if (buses.some(bus => bus?.effect?.effect_id === 'saturation' ||
+        Array.isArray(bus?.effects) && bus.effects.some((fx: any) => fx?.effect_id === 'saturation')) &&
+        !this.adapter.supportsSaturation())
+      throw new IntegrationError('unsupported', 'saturation_requires_lite_0_2_1');
     const project_revision = this.adapter.getRevision();
     const { revision } = await this.adapter.call('session_summary', { include_notes: false });
     // A direct desktop edit must still match the trusted head after style lookup.
@@ -3953,7 +3958,9 @@ export class MusicService {
           start: beatsToSamples(timeline, sectionStartBeat(section)) - range.start_samples,
           end: beatsToSamples(timeline, sectionEndBeat(section)) - range.start_samples,
         })) : [{ id: 'audit_range', start: 0, end: range.end_samples - range.start_samples }]);
-      if (masterAudio.peak_dbfs >= -0.3) blockingFlags.add('master_clipping');
+      // Non-Lite exporters may only provide sample peaks.
+      const masterPeak = ebu?.true_peak_dbtp ?? masterAudio.peak_dbfs;
+      if (masterPeak >= -0.3) blockingFlags.add('master_clipping');
 
       for (const item of activeTracks) {
         checkAuditCancellation(signal);
@@ -4045,7 +4052,7 @@ export class MusicService {
         checkAuditCancellation(signal);
         ensemble = { ...meter, lead_track_id: leads[0].track_id, backing_track_ids: backing.map(s => s.track_id),
           ...(meter.status === 'measured' ? {
-            max_safe_backing_boost_db: safeBackingBoostDb(masterAudio.peak_dbfs, meter.backing_true_peak_dbtp,
+            max_safe_backing_boost_db: safeBackingBoostDb(masterPeak, meter.backing_true_peak_dbtp,
               backing.map(s => s.max_safe_boost_db ?? 0)),
           } : {}),
         };
@@ -4105,7 +4112,10 @@ export class MusicService {
     const { transaction, operation_id, txn_id, task_id, session_generation, engine_revision, project_revision,
       candidate_revision, locked_tracks } = binding;
     const envelope = { task_id, session_generation, operation_id, project_revision, engine_revision,
-      expected_revision: engine_revision, txn_id, candidate_revision, locked_tracks };
+      expected_revision: engine_revision, txn_id, candidate_revision, locked_tracks,
+      ...(transaction === 'txn_commit' && { verify_true_peak_before_commit: binding.verify_true_peak_before_commit }) };
+    const commit = () => this.adapter.call('txn_commit', envelope, undefined, undefined,
+      binding.verify_true_peak_before_commit ? AUDIO_EXPORT_TIMEOUT_MS : undefined);
     const current = this.candidate;
     const key = JSON.stringify([this.currentSessionId(), operation_id]);
     const active = !!current && current.view.txn_id === txn_id;
@@ -4124,7 +4134,7 @@ export class MusicService {
         if (transaction === 'txn_commit') {
           const state = await this.adapter.call('session_summary', {include_notes:false});
           if (state.commit_identity?.txn_id === txn_id && txn_id) {
-            const result = await this.adapter.call('txn_commit', envelope);
+            const result = await commit();
             return { ...result, engine_revision: result.revision, revision: this.adapter.getRevision() };
           }
         }
@@ -4156,7 +4166,7 @@ export class MusicService {
       if (transaction === 'txn_commit') {
         signal?.throwIfAborted();
         committing = true;
-        const result = await this.adapter.call('txn_commit', envelope);
+        const result = await commit();
         this.candidate = undefined;
         if (signal?.aborted) throw new IntegrationError('uncertain', 'RECOVERY_REQUIRED');
         if (!result.no_op) {
@@ -4194,7 +4204,7 @@ export class MusicService {
 
   invoke(name: string, input: any = {}, signal?: AbortSignal, desktop?: {
     binding: Record<string, unknown>; event: Record<string, unknown>;
-  }): Promise<any> {
+  }, lockedTracks?: unknown): Promise<any> {
     if (desktop || process.env.MUSIC_SESSION_GENERATION) {
       const binding = desktop?.binding;
       if (!binding || !process.env.MUSIC_SESSION_GENERATION || binding.session_generation !== process.env.MUSIC_SESSION_GENERATION ||
@@ -4203,7 +4213,8 @@ export class MusicService {
         return Promise.reject(new IntegrationError('conflict', 'session_generation_mismatch'));
     }
     if (desktop && ['txn_id','candidate_revision','transaction'].some(key => desktop.binding[key] != null)) {
-      const run = this.invocationQueue.then(() => this.transaction(name, input, desktop.binding, desktop.event, signal));
+      const run = this.invocationQueue.then(() => this.adapter.withLocks(desktop.binding.locked_tracks,
+        () => this.transaction(name, input, desktop.binding, desktop.event, signal)));
       this.invocationQueue = run.then(() => undefined, () => undefined);
       return run;
     }
@@ -4234,7 +4245,7 @@ export class MusicService {
       return job.finally(() => this.audioJobs.delete(job));
     }
     const run = this.invocationQueue.then(async () => {
-      if (!desktop) return this.execute(name, input, signal);
+      if (!desktop) return this.adapter.withLocks(lockedTracks, () => this.execute(name, input, signal));
       const { binding, event } = desktop;
       const before = this.adapter.getRevision();
       event.engine_version = this.adapter.desktopHead().engine_version;
@@ -4259,7 +4270,7 @@ export class MusicService {
       }
       signal?.throwIfAborted();
       try {
-        const result = await this.execute(name, input, signal, binding);
+        const result = await this.adapter.withLocks(binding.locked_tracks, () => this.execute(name, input, signal, binding));
         const artifact = result?.artifact_sha256 ?? result?.artifact?.sha256 ?? result?.sha256;
         if (typeof artifact === 'string' && /^[a-f0-9]{64}$/.test(artifact)) event.artifact_sha256 = artifact;
         if (typeof result?.checkpoint_id === 'string')
@@ -5078,6 +5089,8 @@ export class MusicService {
       }
       case 'music_mix_update': {
         const lite = this.adapter.getEngineKind() === 'lite';
+        if (input.effect?.effect_id === 'saturation' && !this.adapter.supportsMixBusesV1())
+          throw new IntegrationError('unsupported', 'saturation_requires_lite_0_2_1');
         if (input.effect?.effect_id === 'delay' && (!lite || !this.adapter.supportsDelay())) {
           throw new IntegrationError('unsupported', 'delay_requires_lite', false, 'Use a Lite engine with delay support.');
         }
@@ -5809,7 +5822,7 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
     effect: z
       .object({
         action: z.enum(['attach', 'set', 'remove']),
-        effect_id: id.describe('Lite EQ hp_freq/lp_freq, low/band1..4/high _freq/_q/_type/_gain, reverb damping/pre_delay_ms, compressor detector_hpf_hz, ms_width width/mono_below_hz, delay, chorus, limiter.'),
+        effect_id: id.describe('Lite EQ hp_freq/lp_freq, low/band1..4/high _freq/_q/_type/_gain, reverb damping/pre_delay_ms, compressor detector_hpf_hz, ms_width width/mono_below_hz, saturation (2.0, app 0.2.1+) enable 0..1 drive_db 0..12 tone_db -6..6 output_db -24..12 blend 0..1, delay, chorus, limiter.'),
         params: z.record(z.unknown()).optional(),
       })
       .optional(),

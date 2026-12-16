@@ -270,8 +270,7 @@ const WRITE_BUFFER: usize = 8192;
 pub(super) const WRITER_BYTES: usize = size_of::<Wav>() + WRITE_BUFFER;
 
 pub struct Wav<'a> {
-    stage: state::Stage<'a>,
-    writer: BufWriter<File>,
+    output: Option<(state::Stage<'a>, BufWriter<File>)>,
     remaining: usize,
     metrics: Metrics,
 }
@@ -287,7 +286,19 @@ fn wav_io_error(error: std::io::Error, fallback: &str) -> String {
 }
 
 impl<'a> Wav<'a> {
-    pub fn new(target: &'a state::Target, rate: u32, frames: usize, modern: bool) -> Res<Self> {
+    pub fn new(
+        target: Option<&'a state::Target>,
+        rate: u32,
+        frames: usize,
+        modern: bool,
+    ) -> Res<Self> {
+        let Some(target) = target else {
+            return Ok(Self {
+                output: None,
+                remaining: frames,
+                metrics: Metrics::new(rate, modern),
+            });
+        };
         let bytes = wav_bytes(frames)?;
         let (stage, file) =
             target.stage_with_open_error(|error| wav_io_error(error, "atomic_open_failed"))?;
@@ -313,8 +324,7 @@ impl<'a> Wav<'a> {
                 .map_err(|error| wav_io_error(error, "export_failed"))?;
         }
         Ok(Self {
-            stage,
-            writer,
+            output: Some((stage, writer)),
             remaining: frames,
             metrics: Metrics::new(rate, modern),
         })
@@ -327,9 +337,12 @@ impl<'a> Wav<'a> {
             .ok_or("export_failed")?;
         // Metrics and encoding use the same validated floating-point samples.
         self.metrics.add(samples)?;
+        let Some((_, writer)) = &mut self.output else {
+            return Ok(());
+        };
         for frame in samples {
             for sample in frame {
-                self.writer
+                writer
                     .write_all(&sample.to_le_bytes())
                     .map_err(|error| wav_io_error(error, "export_failed"))?;
             }
@@ -337,21 +350,26 @@ impl<'a> Wav<'a> {
         Ok(())
     }
 
-    pub fn finish(mut self) -> Res<(state::Stage<'a>, Metrics)> {
+    pub fn finish(mut self) -> Res<(Option<state::Stage<'a>>, Metrics)> {
         if self.remaining != 0 {
             return err("export_failed");
         }
-        self.writer
-            .flush()
-            .map_err(|error| wav_io_error(error, "export_failed"))?;
-        self.writer
-            .get_ref()
-            .sync_all()
-            .map_err(|error| wav_io_error(error, "export_failed"))?;
+        let stage = if let Some((stage, mut writer)) = self.output {
+            writer
+                .flush()
+                .map_err(|error| wav_io_error(error, "export_failed"))?;
+            writer
+                .get_ref()
+                .sync_all()
+                .map_err(|error| wav_io_error(error, "export_failed"))?;
+            Some(stage)
+        } else {
+            None
+        };
         if let Some(mut meter) = self.metrics.meter.take() {
             self.metrics.ebu = meter.report(self.metrics.rms());
         }
-        Ok((self.stage, self.metrics))
+        Ok((stage, self.metrics))
     }
 }
 

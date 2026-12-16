@@ -50,7 +50,7 @@ for (const name of activeToolNames) {
       } } } : {};
       try {
         const result = await service.invoke(name, args, extra.signal, binding && typeof binding === 'object'
-          ? { binding: { ...binding, midi_receipt_only: extra._meta?.midi_receipt_only === true }, event } : undefined);
+          ? { binding: { ...binding, midi_receipt_only: extra._meta?.midi_receipt_only === true }, event } : undefined, extra._meta?.locked_tracks);
         return { ...meta(result?.status ?? 'succeeded'), content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result };
       } catch (e) {
         const result = service.errorResponse(e);

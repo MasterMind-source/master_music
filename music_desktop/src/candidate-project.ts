@@ -66,6 +66,7 @@ function hash(data: unknown) {
 }
 const preflightErrors = new Set([
   "locked_scope",
+  "true_peak_rejected",
   "invalid_locks",
   "stale_expected_revision",
   "stale_candidate_revision",
@@ -131,7 +132,9 @@ export function projectTransactions(host: Host) {
     name = "music_inspect",
     args: Body = { view: "summary", include_notes: false },
   ) {
-    return context.run(meta, () => host.client().invokeMcpTool(name, { ...args, operation_id }));
+    // A checked commit includes the full export deadline plus the receipt.
+    const deadline = meta.verify_true_peak_before_commit ? 130_000 : undefined;
+    return context.run(meta, () => host.client().invokeMcpTool(name, { ...args, operation_id }, undefined, deadline));
   }
   async function inspect() {
     const state = await send({}, randomUUID());
@@ -205,6 +208,7 @@ export function projectTransactions(host: Host) {
     after: MusicInvariantsSnapshot,
     candidate?: Candidate,
     signal?: AbortSignal,
+    verify_true_peak_before_commit?: boolean,
   ) {
     const p: Pending = {
       task_id: taskId,
@@ -233,7 +237,7 @@ export function projectTransactions(host: Host) {
       sent = true;
       const result = candidate
         ? await send(
-            { transaction: "txn_commit", txn_id: id, candidate_revision: candidate.candidate_revision, locked_tracks },
+            { transaction: "txn_commit", txn_id: id, candidate_revision: candidate.candidate_revision, locked_tracks, verify_true_peak_before_commit },
             p.operation_id,
           )
         : await send({ locked_tracks, history_group: id }, p.operation_id, "music_arrange", {
@@ -381,7 +385,7 @@ export function projectTransactions(host: Host) {
         await discard();
         return { state: "ABORTED", txn_id: id };
       }),
-    commitCandidate: (id: string, signal?: AbortSignal) =>
+    commitCandidate: (id: string, signal?: AbortSignal, options?: { verify_true_peak_before_commit?: boolean }) =>
       enqueue(async () => {
         writable();
         if (last?.group_id === id) return last;
@@ -391,7 +395,7 @@ export function projectTransactions(host: Host) {
           const state = await inspect();
           if (state.revision !== c.revision || state.engine_revision !== c.engine)
             throw Error("stale_expected_revision");
-          return await coordinate("commit", id, state, c.memory.snapshot(), c, signal);
+          return await coordinate("commit", id, state, c.memory.snapshot(), c, signal, options?.verify_true_peak_before_commit);
         } finally {
           if (c.phase === "ACTIVE") await discard();
           c.session.dispose();
@@ -413,11 +417,14 @@ export function projectTransactions(host: Host) {
       closed = true;
       drop();
     },
-    binding() {
+    binding(): Body {
       const route = context.getStore();
-      if (!route?.candidate) return route ?? {};
-      const { txn_id, candidate_revision } = active(route.candidate.txn_id);
-      return { txn_id, candidate_revision };
+      const live = memory.snapshot();
+      const target = route?.candidate ? active(route.candidate.txn_id).memory.snapshot() : live;
+      const locks = live.locked_scopes.length ? { locked_tracks: groupLocks(live, target) } : {};
+      if (!route?.candidate) return { ...locks, ...route };
+      const { txn_id, candidate_revision } = route.candidate;
+      return { txn_id, candidate_revision, ...locks };
     },
     observe(event: Body) {
       const c = context.getStore()?.candidate;
