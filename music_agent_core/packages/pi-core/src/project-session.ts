@@ -50,6 +50,7 @@ export function createProjectSession(
   ) => invoke(name, randomUUID(), input, revision);
   return {
     invoke,
+    beginTurn: execute.beginTurn,
     dispose: () => lifetime.abort(),
     open(projectRef: string) {
       if (!isWorkspaceRelativePath(projectRef))

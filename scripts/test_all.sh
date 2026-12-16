@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export TMPDIR="${TMPDIR:-$PWD/.tmp}"
+mkdir -p "$TMPDIR"
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" RUST_TEST_THREADS="${RUST_TEST_THREADS:-1}"
+export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}" OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}" RAYON_NUM_THREADS="${RAYON_NUM_THREADS:-2}"
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export HME_BINARY="$(realpath -m "${HME_BINARY:-$root/music_engine/target/release/music-engine}")"

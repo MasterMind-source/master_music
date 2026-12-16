@@ -56,6 +56,7 @@ export type Compaction = {
   lastCompactedAt: number;
 };
 export type ConfirmedWrite = {
+  binding?: import("./desktop-ledger.ts").Binding;
   tool: string;
   action: string;
   revision: number;
@@ -73,7 +74,8 @@ export type ChatHistory = {
     receipts?: ConfirmedWrite[];
     reads?: Operation[];
   };
-  interruptedWrite?: { turnId: string; request: string };
+  interruptedWrite?: { turnId: string; request: string; binding?: import("./desktop-ledger.ts").Binding };
+  reconciledTurnId?: string;
   schemaVersion: 2;
   compaction: Compaction | null;
   lastModelId: string | null;
@@ -260,7 +262,7 @@ export async function loadChatHistory(file: string): Promise<ChatHistory> {
     messages,
   };
   // Older recovered histories kept the warning only in the UI outcome.
-  const migrateInterrupted = !history.interruptedWrite && history.lastCommittedTurnId &&
+  const migrateInterrupted = !history.interruptedWrite && history.lastCommittedTurnId && history.reconciledTurnId !== history.lastCommittedTurnId &&
     history.lastTurnOutcome?.failure?.code === "write_interrupted";
   if (migrateInterrupted) {
     const request = messages.slice().reverse().find(m => m.role === "user");

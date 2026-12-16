@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export TMPDIR="${TMPDIR:-$PWD/.tmp}"
+mkdir -p "$TMPDIR"
+export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" RUST_TEST_THREADS="${RUST_TEST_THREADS:-1}"
+export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}" OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}" RAYON_NUM_THREADS="${RAYON_NUM_THREADS:-2}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 LOG="$ROOT/build/a07-full-regression.log"
@@ -29,7 +33,7 @@ else
   run scripts/build.sh
 fi
 run npm run typecheck
-run node --experimental-strip-types --test tests/*.test.ts
+run node --experimental-strip-types --test --test-concurrency=1 tests/*.test.ts
 run node --experimental-strip-types examples/contract_samples/verify_contract_samples.ts
 run node --experimental-strip-types tests/acceptance/a07_long_run_acceptance.ts
 # The real-model command is intentionally independent from this offline gate.

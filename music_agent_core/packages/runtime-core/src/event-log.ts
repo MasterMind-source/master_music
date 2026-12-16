@@ -1,6 +1,6 @@
-import { mkdir, open, readFile, rename, readdir } from "node:fs/promises";
-import { spawn, type ChildProcess } from "node:child_process";
-import { dirname, join } from "node:path";
+import { mkdir, readFile, readdir } from "node:fs/promises";
+import { writerLease, appendRecord, encodeRecord, readSegment, SEGMENT_LIMIT } from "./segments.ts";
+import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { assertValidTaskEventEnvelope, type TaskEventEnvelope } from "./envelope.ts";
 import { redactSecretsAndHostPaths } from "./security.ts";
@@ -29,8 +29,11 @@ export class TaskEventLog {
   readonly path: string;
   readonly lockPath: string;
   private events: TaskEventEnvelope[] = [];
-  private lockHandle?: Awaited<ReturnType<typeof open>>;
-  private lockProcess?: ChildProcess;
+  private lease?: Awaited<ReturnType<typeof writerLease>>;
+  private part = 1;
+  private size = 0;
+  private rescan = false;
+  private tail = Promise.resolve();
   private readonly options: EventLogOptions;
   private constructor(options: EventLogOptions) {
     this.options = options;
@@ -40,83 +43,79 @@ export class TaskEventLog {
   static async open(options: EventLogOptions): Promise<TaskEventLog> {
     await mkdir(options.directory, { recursive: true });
     const log = new TaskEventLog(options);
-    await log.acquire();
+    log.lease = await writerLease(log.lockPath, options.leaseBinary);
     try { await log.load(); } catch (error) { await log.close(); throw error; }
     return log;
   }
-  private async acquire(): Promise<void> {
-    // Linux flock(2) owner lease: the kernel releases it on SIGKILL. The lock
-    // metadata is diagnostic only and never used for stale-PID takeover.
-    // Keep the inode for the lifetime of the lease.  The child owns the
-    // kernel flock; the parent only keeps a diagnostic handle on the same
-    // inode.  A released .lock file is therefore expected and safe to reuse.
-    this.lockHandle = await open(this.lockPath, "a+", 0o600);
-    const helper=this.options.leaseBinary??(process.platform!=="linux"?process.env.HME_BINARY:undefined);
-    if(process.platform!=="linux"&&!helper){await this.lockHandle.close();this.lockHandle=undefined;throw new Error("Lite lease helper missing");}
-    // Replace flock with the reader. Otherwise the reader inherits the lease
-    // and may still hold it after close() observes the wrapper exit.
-    const child = spawn(helper??"flock",helper?["task-lease",this.lockPath]: ["-n", "-F", this.lockPath, "-c", "printf 'READY\\n'; exec cat >/dev/null"], { stdio: ["pipe", "pipe", "pipe"] });
-    this.lockProcess = child;
-    await new Promise<void>((resolveReady, reject) => {
-      let stdout = "";
-      child.stdout?.setEncoding("utf8");
-      child.stdout?.on("data", (chunk: string) => {
-        stdout += chunk;
-        if (stdout.includes("READY\n")) resolveReady();
-      });
-      child.once("error", reject);
-      child.once("exit", (code) => {
-        if (!stdout.includes("READY\n")) reject(new Error(code === 0 ? "task owner lease unavailable" : "task owner lease unavailable"));
-      });
-    }).catch(async (error) => { try { await this.lockHandle?.close(); } catch {} this.lockHandle = undefined; this.lockProcess = undefined; throw new Error(`task owner lease unavailable: ${this.options.taskId}`, { cause: error }); });
-    if(process.platform==="win32")return; // Windows byte-range locks also exclude diagnostic writes.
-    await this.lockHandle.truncate(0);
-    await this.lockHandle.writeFile(JSON.stringify({ pid: process.pid, started_at: new Date().toISOString(), task_id: this.options.taskId }));
-    await this.lockHandle.sync();
-  }
+  private segment() { return this.path + "." + String(this.part).padStart(8, "0") + ".ndjson"; }
   private async load(): Promise<void> {
+    // Preserve the legacy V1 file as an immutable prefix.
+    const names = (await readdir(this.options.directory)).filter(name =>
+      name.startsWith(this.options.taskId + ".events.json.")).sort();
+    if (names.some(name => name.includes(".quarantine-"))) throw Error("corrupt TaskEventLog");
+    const legacy = await readFile(this.path, "utf8").catch(error => {
+      if (error.code !== "ENOENT") throw error;
+    });
     try {
-      const raw = JSON.parse(await readFile(this.path, "utf8")) as { schema_version: number; events: TaskEventEnvelope[]; checksum: string };
-      if (raw.schema_version !== 1 || !Array.isArray(raw.events) || raw.checksum !== checksum(raw.events)) throw new Error("checksum mismatch");
-      raw.events.forEach(assertValidTaskEventEnvelope);
-      for (let i = 0; i < raw.events.length; i++) if (raw.events[i]!.sequence !== i + 1) throw new Error("sequence gap");
-      this.events = raw.events.map((event) => Object.freeze(event));
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-      throw new Error(`corrupt TaskEventLog: ${this.path}`, { cause: error });
-    }
+      if (legacy !== undefined) {
+        const raw = JSON.parse(legacy);
+        if (raw.schema_version !== 1 || !Array.isArray(raw.events) || raw.checksum !== checksum(raw.events)) throw Error("checksum mismatch");
+        for (const event of raw.events) {
+          assertValidTaskEventEnvelope(event);
+          if (event.sequence !== this.events.length + 1 || event.task_id !== this.options.taskId) throw Error("sequence gap");
+          this.events.push(Object.freeze(event));
+        }
+      }
+      const files = names.filter(name => name.endsWith(".ndjson"));
+      for (const [i, name] of files.entries()) {
+        this.part = i + 1;
+        if (join(this.options.directory, name) !== this.segment()) throw Error("missing segment");
+        let sequence = this.events.length;
+        const segment = await readSegment(this.segment(), i === files.length - 1, event => {
+          assertValidTaskEventEnvelope(event);
+          if (event.sequence !== ++sequence || event.task_id !== this.options.taskId) throw Error("sequence gap");
+          return Object.freeze(event);
+        });
+        this.events.push(...segment.records);
+        this.size = segment.size;
+      }
+    } catch (error) { throw new Error("corrupt TaskEventLog", { cause: error }); }
   }
   get entries(): readonly TaskEventEnvelope[] { return Object.freeze([...this.events]); }
   async append(event: TaskEventEnvelope): Promise<TaskEventEnvelope> {
-    if (!this.lockHandle) throw new Error("TaskEventLog is closed");
+    const write = this.tail.then(() => this.write(event));
+    this.tail = write.then(() => {}, () => {});
+    return write;
+  }
+  private async write(event: TaskEventEnvelope) {
+    if (!this.lease?.active()) throw Error("TaskEventLog is closed");
+    if (event.task_id !== this.options.taskId) throw Error("task_id mismatch");
     assertValidTaskEventEnvelope(event);
+    if (this.rescan) {
+      this.part = 1;
+      this.size = 0;
+      this.events = [];
+      await this.load();
+      this.rescan = false;
+      // A sync error may have followed a complete append.
+      if (event.sequence === this.events.length && JSON.stringify(event) === JSON.stringify(this.events.at(-1))) return event;
+    }
     const expected = this.events.length + 1;
     if (event.sequence !== expected) throw new Error(`sequence must be ${expected}`);
     if (this.options.sessionId && event.session_id !== this.options.sessionId) throw new Error("session_id mismatch");
     if (this.options.branchId && event.branch_id !== this.options.branchId) throw new Error("branch_id mismatch");
+    const line = encodeRecord(event);
+    if (this.size + Buffer.byteLength(line) > SEGMENT_LIMIT) { this.part++; this.size = 0; }
+    try { await appendRecord(this.segment(), line); }
+    catch (error) { this.rescan = true; throw error; }
+    this.size += Buffer.byteLength(line);
     this.events.push(Object.freeze(event));
-    await this.flush();
     return event;
   }
-  private async flush(): Promise<void> {
-    const tmp = `${this.path}.tmp-${process.pid}-${Date.now()}`;
-    const body = JSON.stringify({ schema_version: 1, events: this.events, checksum: checksum(this.events) });
-    const handle = await open(tmp, "w", 0o600);
-    await handle.writeFile(body);
-    await handle.sync();
-    await handle.close();
-    await rename(tmp, this.path);
-    if(process.platform==="win32")return; // The data was flushed before replacement.
-    const dir = await open(dirname(this.path), "r");
-    await dir.sync();
-    await dir.close();
-  }
   async close(): Promise<void> {
-    if (!this.lockHandle) return;
-    const processToClose = this.lockProcess;
-    try { processToClose?.stdin?.end(); processToClose?.kill("SIGTERM"); } catch {}
-    if (processToClose && processToClose.exitCode === null) await new Promise<void>((resolve) => processToClose.once("exit", () => resolve()));
-    await this.lockHandle.close(); this.lockHandle = undefined; this.lockProcess = undefined;
+    await this.tail;
+    await this.lease?.close();
+    this.lease = undefined;
   }
   async [Symbol.asyncDispose](): Promise<void> { await this.close(); }
   static async scan(directory: string): Promise<{ taskId: string; status: "ok" | "locked" | "needs_recovery" | "corrupt" | "missing"; reason?: string }[]> {
@@ -124,13 +123,13 @@ export class TaskEventLog {
     const names = await readdir(directory).catch(() => [] as string[]);
     const tasks = new Set<string>();
     for (const name of names) {
-      const match = /^(.*)\.events\.json(?:\.tmp-[^/]*)?$/u.exec(name);
+      const match = /^(.*)\.events\.json(?:\.tmp-[^/]*|\.\d+\.ndjson(?:\.quarantine-.*)?)?$/u.exec(name);
       if (match) tasks.add(match[1]!);
     }
     for (const taskId of tasks) {
       const orphan = names.some((name) => name.startsWith(`${taskId}.events.json.tmp-`));
       if (orphan) result.push({ taskId, status: "needs_recovery", reason: "orphan event-log temporary file" });
-      if (!names.includes(`${taskId}.events.json`)) { if (!orphan) result.push({ taskId, status: "missing" }); continue; }
+      if (!names.some(name => name.startsWith(taskId + ".events.json") && (name.endsWith(".json") || name.includes(".ndjson")))) { if (!orphan) result.push({ taskId, status: "missing" }); continue; }
       try { const log = await TaskEventLog.open({ directory, taskId }); await log.close(); if (!orphan) result.push({ taskId, status: "ok" }); }
       catch (error) { const message = String(error); result.push({ taskId, status: /owner lease unavailable/u.test(message) ? "locked" : "corrupt", reason: message }); }
     }

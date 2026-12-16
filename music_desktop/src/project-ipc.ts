@@ -52,6 +52,8 @@ const runtimeSession = () => import(pathToFileURL(path.join(resources(), "sessio
 type Task = {
   listeningAudioSource(source: ListeningSource, range: AudioClipRange, signal: AbortSignal): Promise<ListeningAudioSource | null>;
   getSyncState(): import("./sync-types").SyncState;
+  reopen(): Promise<unknown>;
+  diagnostics(version: string): Record<string, unknown>;
   lockScope(input: LockScopeInput): ReturnType<Desktop["lockScope"]>;
   unlockScope(scopeId: string): Promise<boolean>;
   cancelPreview(): void;
@@ -370,6 +372,7 @@ export function installProjects(
         () => changed(id),
         (event: unknown) => emit("chat-tool", id, event),
         (state: unknown) => emit("sync-state", id, state),
+        path.join(app.getPath("userData"), ".run-ledger"),
       );
       const entry: Session = { task, lastUsed: ++clock, busyChat: false };
       sessions.set(id, entry);
@@ -851,6 +854,14 @@ export function installProjects(
     if (op === "removeSound" && typeof args[0] === "string") return task.removeSound(args[0]);
     if (op === "presets") return task.presets();
     if (op === "syncState") return task.getSyncState();
+    if (op === "diagnostics") return task.diagnostics(app.getVersion());
+    if (op === "reopen") {
+      if (entry.busyChat) throw Error("请先暂停当前对话");
+      if (!task.getSyncState().diskReopenRequired) throw Error("当前工程无需核盘");
+      await task.reopen();
+      changed(id);
+      return;
+    }
     if (op === "lockScope") {
       if (args.length !== 1 || !isLockScopeInput(args[0]))
         throw Error("无效锁定区间");
@@ -1265,9 +1276,15 @@ export function installProjects(
       task.cancelExports?.();
       task.cancelChat();
     }
-    await Promise.allSettled([...audioJobs.values()].map(job => job.work));
-    await Promise.all(queues.values());
-    await Promise.allSettled([...sessions.keys()].map(closeSession));
+    // Break a stuck project RPC before the outer Electron exit deadline.
+    const force = setTimeout(() => {
+      void runtimeSession().then(runtime => runtime.shutdownClients()).catch(() => {});
+    }, 3500);
+    try {
+      await Promise.allSettled([...audioJobs.values()].map(job => job.work));
+      await Promise.allSettled(queues.values());
+      await Promise.allSettled([...sessions.keys()].map(closeSession));
+    } finally { clearTimeout(force); }
   }
   return Object.assign(shutdown, {
     discardMidiImports() {

@@ -335,7 +335,9 @@ test("A12-4: v2 slash commands (/audition, /summary, /feedback, /model), /lock h
     await extRunner.getCommand("checkpoint").handler("restore ck-1", uiCtx);
     assert.equal(calls.length, callsBeforeRecovery);
     await summaryCmd.handler("", uiCtx);
-    assert.equal(musicMemory.snapshot().recovery_required, undefined);
+    assert.equal(musicMemory.snapshot().disk_reopen_required, true);
+    assert.equal(musicMemory.snapshot().recovery_required, true);
+    musicMemory.reconcileDiskSession("reopened", revision);
     await extRunner.getCommand("checkpoint").handler("restore ck-1", uiCtx);
     assert.equal(calls.length, callsBeforeRecovery + 2);
 

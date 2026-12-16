@@ -35,7 +35,7 @@ export function registerWorkbenchTools(
   executeMusicTool: ReturnType<typeof createMusicToolExecutor>,
   setActiveUi: (ui: any) => void,
   refreshStatusUi: (ui?: any) => void,
-  onUnavailableToolCall?: (name: string) => void,
+  budget?: import("../../runtime-core/src/budget.ts").ExecutionBudgetTracker,
 ): void {
   for (const name of V2_MUSIC_TOOL_NAMES) {
     const operation = V2_OP_MAP[name];
@@ -48,8 +48,13 @@ export function registerWorkbenchTools(
       executionMode: "sequential",
       execute: async (id: string, params: Record<string, unknown>, signal?: AbortSignal, _onUpdate?: unknown, ctx?: any) => {
         if (ctx?.ui) setActiveUi(ctx.ui);
+        if (signal?.aborted) return { content: [{ type: "text", text: "turn_cancelled" }],
+          details: { status: "failed", error_code: "turn_cancelled" }, isError: true };
+        if (budget) {
+          signal = signal ? AbortSignal.any([signal, budget.signal]) : budget.signal;
+          budget.reserve(name, operation === "batch" ? { steps: normalizeBatchSteps(params.steps) } : params);
+        }
         if (!options.capabilityPort) {
-          onUnavailableToolCall?.(name);
           return {
             content: [{ type: "text", text: "music capability unavailable (offline mode)" }],
             details: { status: "failed", error_code: "capability_unavailable" },

@@ -11,6 +11,12 @@ import { isReadOnlyMusicTool } from "./tool-read-policy.ts";
 export { isReadOnlyMusicTool } from "./tool-read-policy.ts";
 import { v2ToolSchemas } from "./v2-tool-schemas.ts";
 
+export function hasUnknownOutcome(body: Record<string, unknown>): boolean {
+  if ([body.status, body.error_category, body.error_code, body.rollback_status].some(value =>
+    /uncertain|timeout|timed_out|deadline_exceeded/i.test(String(value)))) return true;
+  return Array.isArray(body.steps) && body.steps.some(step => step?.response && hasUnknownOutcome(step.response));
+}
+
 export function capabilityResultBody(result: CapabilityResponse): Record<string, unknown> {
   const body = result.result && typeof result.result === "object" ? result.result : { result: result.result };
   return { ...body, status: result.status, ...(result.revision !== undefined ? { revision: result.revision } : {}),
@@ -26,14 +32,14 @@ export function createMusicToolExecutor(
   memory: MusicInvariantsMemory,
   onMemoryChanged?: () => Promise<void> | void,
   onRecoveryChanged?: (required: boolean, result: CapabilityResponse) => void,
-  options: { onCacheHit?: (key: string, tool: string) => void; onCacheMiss?: (tool: string) => void } = {},
+  options: { authoritativeIds?: boolean; onCacheHit?: (key: string, tool: string) => void; onCacheMiss?: (tool: string) => void } = {},
 ) {
   let tail = Promise.resolve();
   let pendingWrites = 0;
   const seen = new Map<string, number | undefined>();
   const readCache = new Map<string, CapabilityResponse>();
   let cacheHits = 0;
-  const recentErrors: string[] = [];
+  let failedRequest: string | undefined;
   let consecutiveFingerprint: string | undefined;
   let consecutiveCount = 0;
   const canonical = (value: unknown): unknown => Array.isArray(value) ? value.map(canonical) :
@@ -53,6 +59,7 @@ export function createMusicToolExecutor(
     invoke: (request: CapabilityRequest) => Promise<CapabilityResponse>,
   ): Promise<CapabilityResponse> => {
     const readOnly = isReadOnlyMusicTool(tool, params);
+    const requestKey = JSON.stringify([tool, canonical(params), request.expected_revision, memory.snapshot().hash]);
     const audioRequest = !!projectIndependentOperation(tool, params);
     const cacheCandidate = cacheKey(tool, params);
     if (!readOnly) readCache.clear();
@@ -68,10 +75,12 @@ export function createMusicToolExecutor(
       const explicitOperation = receiptImport || arrangerStage || packApply || performanceEdit || automationEdit;
       const suppliedRevision = explicitOperation && typeof params.expected_revision === "number" ? params.expected_revision : undefined;
       const expectedRevision = receiptImport ? suppliedRevision ?? request.expected_revision : request.expected_revision ?? suppliedRevision;
-      const operationId = explicitOperation && typeof params.operation_id === "string" ? params.operation_id : request.operation_id ?? request.operationId ?? "";
+      const operationId = !options.authoritativeIds && explicitOperation && typeof params.operation_id === "string" ? params.operation_id : request.operation_id ?? request.operationId ?? "";
       const reply = (status: CapabilityResponse["status"], code: string, category: string, fields: Record<string, unknown> = {}): CapabilityResponse =>
         ({ operation_id: operationId, operationId, status, summary: code, error_code: code, error_category: category, result: fields });
       const before = memory.snapshot();
+      if (!audioRequest && consecutiveCount >= 2 && requestKey === failedRequest && !before.recovery_required)
+        return reply("rejected", "failure_loop_blocked", "precondition", { loop_guard_triggered: true, retryable: false });
       if (cacheCandidate && !before.recovery_required) {
         const cached = readCache.get(cacheCandidate);
         if (cached) {
@@ -86,8 +95,8 @@ export function createMusicToolExecutor(
       const summary = tool === "music_session_summary" || (tool === "music_inspect" && [undefined, "summary"].includes(params.view as string | undefined));
       const scopedSummary = ["track_id", "track_ids", "track_name", "start_bar", "end_bar", "start_beat", "end_beat", "start_seconds", "end_seconds"].some((key) => params[key] !== undefined);
       const rejectRecovery = () => reply("rejected", "recovery_required", "precondition", {
-        recovery_condition: "RECOVERY_REQUIRED", recovery_hint: "read_current_session_summary_before_any_write",
-        next_action: "call music_inspect(view='summary', include_notes=false) to clear recovery gate",
+        recovery_condition: "RECOVERY_REQUIRED", recovery_hint: before.disk_reopen_required ? "desktop_reopen" : "read_current_session_summary_before_any_write",
+        next_action: before.disk_reopen_required ? "desktop_reopen" : "call music_inspect(view='summary', include_notes=false) to clear recovery gate",
       });
       const styleActions = (v2ToolSchemas.music_style.properties as { action: { enum: readonly unknown[] } }).action.enum;
       const invalidStyle = (name: string, input: Record<string, unknown>): boolean => name === "music_style" && !styleActions.includes(input.action);
@@ -224,15 +233,16 @@ export function createMusicToolExecutor(
       const validSummary = summary && !scopedSummary && typeof body.session_id === "string" && !!body.session_id &&
         (!before.session_id || body.session_id === before.session_id) && validRevision && Array.isArray(body.tracks);
       if (recovery) {
-        memory.setRecoveryRequired(true);
+        const unknownWrite = !readOnly && result.status !== "rejected" && hasUnknownOutcome(body);
+        memory.setRecoveryRequired(true, unknownWrite);
         if (tool === "music_batch") syncMusicMemoryFromResult(memory, body, tool, params, result.revision);
         result = { ...result, status: result.status === "succeeded" ? "partial_failure" : result.status, result: {
           ...body, recovery_condition: "RECOVERY_REQUIRED",
-          recovery_hint: body.recovery_hint ?? "read_current_session_summary_before_any_write",
+          recovery_hint: unknownWrite ? "desktop_reopen" : body.recovery_hint ?? "read_current_session_summary_before_any_write",
         } };
         onRecoveryChanged?.(true, result);
       } else if (result.status === "succeeded") {
-        if (before.recovery_required && validSummary) {
+        if (before.recovery_required && !before.disk_reopen_required && validSummary) {
           memory.setRecoveryRequired(false);
           onRecoveryChanged?.(false, result);
         } else if (summary && !before.recovery_required && before.session_id && typeof body.session_id === "string" &&
@@ -241,7 +251,7 @@ export function createMusicToolExecutor(
           result = rejectRecovery();
           onRecoveryChanged?.(true, result);
         }
-        if (result.status === "succeeded" && (!before.recovery_required || validSummary) &&
+        if (result.status === "succeeded" && (!before.recovery_required || validSummary && !before.disk_reopen_required) &&
           (readOnly || !operationId || !seen.has(operationId) || seen.get(operationId) !== revision)) {
           syncMusicMemoryFromResult(memory, body, tool, params, result.revision);
           if (blueprintCall && !before.recovery_required && body.blueprint &&
@@ -296,15 +306,15 @@ export function createMusicToolExecutor(
       if (code === "locked_scope_violation") steering.next_action = "modify_outside_locked_bars_or_ask_user_to_unlock";
       if (code === "edit_while_playing") steering.next_action = "call music_audition_render(action='audition', transport_action='stop') then retry";
       if (code === "arranger_delegation_disabled") { steering.active_arranger = memory.snapshot().active_arranger; steering.next_action = "compose_with_edit_midi_or_switch_arranger"; }
-      if (code === "recovery_required") steering.next_action = "call music_inspect(view='summary', include_notes=false) to clear recovery gate";
+      if (code === "recovery_required" || memory.snapshot().disk_reopen_required) steering.next_action = memory.snapshot().disk_reopen_required ? "desktop_reopen" : "call music_inspect(view='summary', include_notes=false) to clear recovery gate";
       const failed = response.status !== "succeeded" || code !== undefined;
+      if (code === "failure_loop_blocked") return response;
       if (failed) {
         const target = params.track_id ?? params.section_id ?? params.arranger_id ?? params.pack_id ?? "";
         const fingerprint = JSON.stringify([tool, params.action ?? params.view ?? "", code ?? "", target]);
-        recentErrors.push(fingerprint);
-        if (recentErrors.length > 6) recentErrors.shift();
-        if (fingerprint === consecutiveFingerprint) consecutiveCount++;
+        if (fingerprint === consecutiveFingerprint && requestKey === failedRequest) consecutiveCount++;
         else { consecutiveFingerprint = fingerprint; consecutiveCount = 1; }
+        failedRequest = requestKey;
         if (consecutiveCount >= 2) {
           steering.loop_guard_triggered = true;
           steering.steering_hint = "Same tool error repeated; do not retry with identical parameters. Inspect current state or change strategy.";
@@ -319,6 +329,7 @@ export function createMusicToolExecutor(
     return result;
   };
   return Object.assign(execute, {
+    beginTurn: () => { consecutiveCount = 0; failedRequest = consecutiveFingerprint = undefined; },
     clearReadCache: () => readCache.clear(),
     getReadCacheStats: () => ({ size: readCache.size, hits: cacheHits }),
     canSwitchArranger: () => pendingWrites === 0 && !memory.snapshot().recovery_required,

@@ -61,6 +61,10 @@ export interface McpClientOptions {
   readonly defaultDeadlineMs?: number;
   readonly toolProfile?: "compat" | "v2";
   readonly hqPacksRoot?: string;
+  readonly desktop?: {
+    bind(name: string, args: Record<string, unknown>): Record<string, unknown>;
+    observe(binding: Record<string, unknown>, event: Record<string, unknown>): void;
+  };
 }
 export interface McpCapabilityPortOptions { readonly defaultLocalRevisionRange?: { readonly start_bar: number; readonly end_bar: number } }
 
@@ -96,6 +100,7 @@ export class StdioMcpClient {
     delete env.OPENAI_API_KEY;
     this.child = spawn(this.options.command, [...(this.options.args ?? [])], {
       cwd: this.options.cwd,
+      detached: process.platform !== "win32",
       env,
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -168,9 +173,12 @@ export class StdioMcpClient {
       deadlineMs, (this.options.env ?? process.env).HME_AMT_TIMEOUT_MS);
     const rearrangement = (name === "music_arrange" && args.action === "rearrange_with_style") ||
       (name === "music_project" && args.action === "checkpoint_restore" && args.rearrangement_only === true);
-    const result = await this.request("tools/call", { name, arguments: safeArgs }, signal,
+    const binding = this.options.desktop?.bind(name, safeArgs);
+    const result = await this.request("tools/call", { name, arguments: safeArgs,
+      ...(binding && { _meta: { desktop: binding } }) }, signal,
       rearrangement ? Math.max(deadline, 120_000) : deadline,
-      !!(audioOperation(name, args) ?? projectIndependentOperation(name, args)));
+      !!binding || name === "music_batch" || !!(audioOperation(name, args) ?? projectIndependentOperation(name, args)));
+    if (binding && result?._meta?.integration) this.options.desktop?.observe(binding, result._meta.integration);
     let payload = result?.structuredContent;
     const text = result?.content?.find((item: any) => item?.type === "text")?.text;
     if (payload === undefined && typeof text === "string") {
@@ -193,14 +201,27 @@ export class StdioMcpClient {
       const child = this.child;
       this.lines?.close();
       if (!child) return;
-      if (child.exitCode === null && child.signalCode === null) {
-        try { child.kill("SIGTERM"); } catch {}
-        await new Promise<void>((resolve) => {
-          if (child.exitCode !== null || child.signalCode !== null) return resolve();
-          const timer = setTimeout(() => { try { child.kill("SIGKILL"); } catch {} }, 5_000);
-          child.once("exit", () => { clearTimeout(timer); resolve(); });
-        });
+      const alive = () => child.exitCode === null && child.signalCode === null;
+      const wait = (ms: number) => new Promise<void>(resolve => {
+        if (!alive()) return resolve();
+        const done = () => { clearTimeout(timer); child.off("exit", done); resolve(); };
+        const timer = setTimeout(done, ms);
+        child.once("exit", done);
+      });
+      if (alive()) {
+        child.stdin.end();
+        if (process.platform !== "win32") child.kill("SIGTERM");
+        await wait(5000);
       }
+      if (child.pid && process.platform !== "win32") {
+        // A dead group leader may still have an Engine or decoder descendant.
+        try { process.kill(-child.pid, "SIGKILL"); } catch { /* group already gone */ }
+      } else if (child.pid && alive()) {
+        const killer = spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore", timeout: 1000 });
+        killer.on("error", () => child.kill("SIGKILL"));
+      }
+      await wait(1200);
+      if (alive()) child.kill("SIGKILL");
       this.child = undefined;
     })();
     return this.closing;
@@ -392,7 +413,7 @@ export class McpCapabilityPort implements CapabilityPort {
         : {};
     const args: Record<string, unknown> = { ...source };
     const refOpen = typeof args.project_ref === "string" && (tool === "music_open_project" ||
-      (tool === "music_project" && args.action === "open"));
+      (tool === "music_project" && (args.action === "open" || args.action === "reopen")));
     const operation = projectIndependentOperation(tool, args);
     const providerQuery = operation === "audio_transcription_providers";
     const independentLibrary = (operation === "learn_reference_bundle" && !audioOperation(tool, args)) || operation === "learn_arranger" || (tool === "music_style" && !!operation &&

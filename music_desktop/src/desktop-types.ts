@@ -277,6 +277,8 @@ export interface Desktop {
     ): Promise<{ models: string[]; message?: string }>;
   };
   syncState(id: string): Promise<SyncState>;
+  reopen(id: string): Promise<void>;
+  diagnostics(id: string): Promise<unknown>;
   lockScope(id: string, input: LockScopeInput): Promise<MusicInvariantsView["lockedScopes"][number]>;
   unlockScope(id: string, scopeId: string): Promise<boolean>;
   onChatTool(listener: (id: string, event: ChatToolEvent) => void): () => void;

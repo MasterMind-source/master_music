@@ -62,6 +62,8 @@ const desktop: Desktop = {
         provider,
       ),
   },
+  reopen: (id: string) => ipcRenderer.invoke("desktop-project", id, "reopen"),
+  diagnostics: (id: string) => ipcRenderer.invoke("desktop-project", id, "diagnostics"),
   syncState: (id: string) =>
     ipcRenderer.invoke("desktop-project", id, "syncState"),
   lockScope: (id: string, input: LockScopeInput) =>

@@ -241,8 +241,7 @@ export async function createPiMusicInteractiveSession(options: PiMusicInteractiv
     }, result.operation_id, result.revision ?? 0);
     void options.runtime.flush();
   }, {
-    onCacheHit: (_key, name) => budget.recordToolCall(name, { cacheHit: true }),
-    onCacheMiss: (name) => budget.recordToolCall(name),
+    onCacheHit: () => budget.recordHit(),
   });
   const projectSession = options.capabilityPort && createProjectSession(options.capabilityPort, executeMusicTool);
   const invokeCommand = async (name: string, operationId: string, input: Record<string, unknown>): Promise<CapabilityResponse> => {
@@ -355,9 +354,9 @@ export async function createPiMusicInteractiveSession(options: PiMusicInteractiv
   const builtinCommandOverrides = new Map<string, any>();
 
   const musicExtensionFactory = (pi: any) => {
-    const skills = registerMusicSkills(pi, root);
+    const skills = registerMusicSkills(pi, root, undefined, budget);
     registerWorkbenchTools(pi, { ...options, tracer }, workbench, executeMusicTool, (ui) => { activeUiCtx = ui; }, refreshStatusUi,
-      (name) => budget.recordToolCall(name));
+      budget);
 
     // 2. Hard pure-music policy guards (block coding tools + !bash escape)
     pi.on("session_start", (_event: any, ctx: any) => {
@@ -384,6 +383,7 @@ export async function createPiMusicInteractiveSession(options: PiMusicInteractiv
     pi.on("model_select", () => refreshStatusUi());
     pi.on("after_provider_response", (event: { status: number }) => fallbackController.observeProviderResponse(event.status));
     pi.on("session_shutdown", async () => {
+      budget.dispose();
       await stopInstaller();
       try { await options.localPlayer?.close(); }
       finally { await options.onShutdown?.(); }
@@ -493,18 +493,23 @@ export async function createPiMusicInteractiveSession(options: PiMusicInteractiv
   let finalOutcome: "completed" | "error" | "aborted" = "aborted";
   const unsubscribeTrace = runtimeHost.session?.subscribe?.((event: any) => {
     if (event?.type === "turn_start") lastTurnStartMs = Date.now();
-    if (event?.type === "agent_start") fallbackController.beginTurn();
+    if (event?.type === "agent_start") {
+      fallbackController.beginTurn();
+      executeMusicTool.beginTurn();
+      budget.beginTurn().signal.addEventListener("abort", () => { void runtimeHost.session.abort(); }, { once: true });
+    }
     if (event?.type === "agent_end" && !event.willRetry) {
       const assistant = [...(event.messages ?? [])].reverse().find((message: any) => message?.role === "assistant");
       finalOutcome = assistant?.stopReason === "error" ? "error" : !assistant || assistant.stopReason === "aborted" ? "aborted" : "completed";
     }
     if (event?.type === "agent_settled") {
+      budget.dispose();
       fallbackController.completeTurn(event.aborted ? "aborted" : finalOutcome);
       finalOutcome = "aborted";
     }
     if (event?.type === "message_end" && event?.message?.role === "assistant" && event.message.usage) {
       const now = Date.now();
-      budget.recordUsage(Number(event.message.usage.input ?? 0), Number(event.message.usage.output ?? 0));
+      budget.recordUsage(Number(event.message.usage.input ?? 0) + Number(event.message.usage.cacheRead ?? 0) + Number(event.message.usage.cacheWrite ?? 0), Number(event.message.usage.output ?? 0));
       tracer.recordTurn({
         input_tokens: Number(event.message.usage.input ?? 0),
         output_tokens: Number(event.message.usage.output ?? 0),
@@ -522,6 +527,7 @@ export async function createPiMusicInteractiveSession(options: PiMusicInteractiv
     registeredCommands: Object.freeze([...new Set(registeredCommands)]),
     activeTools: Object.freeze([...new Set(activeTools)]),
     close: async () => {
+      budget.dispose();
       await stopInstaller();
       disposePlayerListener?.();
       try { await options.localPlayer?.close(); } catch {}

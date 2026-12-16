@@ -2728,7 +2728,7 @@ test("PTC allows 24 programs in one turn and protects both source and write fing
   assert.deepEqual((await task.summary()).tracks.map(t => t.name), ["once"]);
 });
 
-test("PTC settles 256 subcalls per turn and blocks the next step", async t => {
+test("PTC wrappers and cached subcalls share the hard turn limit", async t => {
   let task;
   const root = await temp(t, () => task?.close());
   task = await (await runtime()).openTask(root, resources, process.execPath);
@@ -2738,11 +2738,13 @@ test("PTC settles 256 subcalls per turn and blocks the next step", async t => {
     });
     answer(res, "完成");
   });
-  await task.chat("分批核对能力", model.config, () => {});
-  const receipt = n => JSON.parse(wireText(model.requests[n].request.messages.at(-1)));
-  for (let n = 1; n <= 4; n++) assert.equal(receipt(n).steps.length, 64);
-  assert.equal(receipt(5).error_code, "ptc_turn_call_limit");
-  assert.deepEqual(receipt(5).steps, []);
+  await assert.rejects(task.chat("分批核对能力", model.config, () => {}), { code: "tool_calls_exceeded" });
+  assert.equal(model.requests.length, 4);
+  const outcome = (await load(root)).lastTurnOutcome;
+  assert.equal(outcome.activity.budget.toolCalls, 256);
+  assert.equal(outcome.activity.budget.readonlyCacheHits, 251);
+  assert.equal(outcome.activity.tools.filter(tool => tool.name === "music_inspect").length, 252);
+  assert.equal(outcome.activity.tools.filter(tool => tool.name === "music_program").length, 4);
 });
 
 
@@ -2769,8 +2771,7 @@ test("desktop sends skills dynamically, loads locally and excludes skill calls f
       code: `return call("music_skill", ${JSON.stringify(args)})`,
     });
     if (n === 5) return invokeTool(res, "before-fold", "music_skill", args);
-    if (n === 6) return fault(res, 400, { message: "context_length_exceeded" });
-    if (n === 7) return invokeTool(res, "after-fold", "music_skill", args);
+    if (n === 6) return invokeTool(res, "after-fold", "music_skill", args);
     answer(res, "已完成");
   });
   const ask = (text, config = model.config) => chat.prompt(text, config, () => {});
@@ -2792,11 +2793,12 @@ test("desktop sends skills dynamically, loads locally and excludes skill calls f
 
   await writeFile(skillFile, "---\nname: 特殊分句\ndescription: 大段测试触发\n---\n" + "音🎵".repeat(2000));
   await ask("请给出编排建议", { ...model.config, skills: [{ name: "预算夹具", body: "字".repeat(5000) }] });
-  const [, beforeFold, folded, reloaded] = model.requests.slice(4).map(entry => entry.request);
+  const [, beforeFold, reloaded] = model.requests.slice(4).map(entry => entry.request);
   const resultText = (request, id) => wireText(request.messages.find(message => message.tool_call_id === id));
   const firstBody = resultText(beforeFold, "before-fold");
-  assert.ok(Buffer.byteLength(firstBody) > 8000);
-  assert.ok(Buffer.byteLength(resultText(folded, "before-fold")) <= 1024);
+  assert.match(firstBody, /skill_budget_exhausted/);
+  assert.deepEqual((await load(root)).lastTurnOutcome.activity.skillWarnings, ["skill_budget_exhausted: $test-phrasing-fixture"]);
+  assert.doesNotMatch(firstBody, /音🎵/);
   assert.equal(resultText(reloaded, "after-fold"), firstBody);
   assert.equal(sys(reloaded), sys(initial));
 });
@@ -2971,6 +2973,8 @@ test("partial batch fences only succeeded and unknown writes across direct, PTC 
   assert.deepEqual(receipt.steps[2].batch.unknown_step_indexes, [0]);
   await chats.close();
   chats = await open(9);
+  assert.equal(chats.requiresReopen(), true);
+  await chats.reconciled(); // Desktop has verified a fresh Engine session.
   await ask();
   for (const index of [3, 5, 6]) assert.match(wireText(model.requests[index].request.messages.at(-1)), /ptc_write_already_dispatched/);
   assert.deepEqual(invoked, [
@@ -3047,4 +3051,119 @@ test("the local engine reports a partial batch and permits only the skipped writ
   const after = await task.summary();
   assert.deepEqual(after.tracks.map(t => t.name), ["批次贝斯", "未执行轨"]);
   assert.equal(after.tracks[0].mix.volume_db, -8);
+});
+
+test("Batch 1 accounts for provider usage on length, abort, dropped stream and empty retries", async () => {
+  const { createRequestStream } = await import("../build/runtime/pi-worker.mjs");
+  const { emptyHistory } = await contextManager();
+  const limits = { contextWindow: 32768, maxTokens: 4096 };
+  const model = { id: "test", provider: "desktop", api: "openai-completions", ...limits };
+  const context = { messages: [{ role: "system", content: "test" }, user("prompt")] };
+  for (const reason of ["length", "aborted", "empty", "mixed"]) {
+    let calls = 0;
+    const wrapped = createRequestStream(() => {
+      calls++;
+      if (reason === "mixed" && calls < 3) throw Object.assign(Error("busy"), { status: calls === 1 ? 429 : 503 });
+      const partial = { ...assistant(block(" ")), usage: { input: 4, cacheRead: 2, cacheWrite: 1, output: 3 },
+        stopReason: ["empty", "mixed"].includes(reason) ? "stop" : reason };
+      return {
+        async *[Symbol.asyncIterator]() {
+          yield { type: "start", partial };
+          if (reason === "mixed" && calls === 3) return;
+          yield { type: "done", message: partial };
+        },
+        result: async () => partial,
+      };
+    }, { history: emptyHistory(), config: { modelId: "test" }, state: { revision: 1 }, manualEdits: [], anchors },
+    limits, { backoffMs: 0 });
+    const answer = await wrapped.streamFn(model, context, {}).result();
+    assert.equal(answer.stopReason, "error");
+    const terminal = wrapped.terminal();
+    assert.equal(calls, reason === "length" ? 1 : 4);
+    assert.equal(terminal.failure.code, reason === "length" ? "model_output_limit" :
+      reason === "aborted" ? "model_stream_aborted" : "model_empty_response");
+    const billed = reason === "mixed" ? 2 : calls;
+    assert.equal(terminal.usage.turnInputTokens, billed * 7);
+    assert.equal(terminal.usage.turnOutputTokens, billed * 3);
+    assert.equal(terminal.usage.measuredTokens, 7);
+    assert.equal(answer.usage.output, 3);
+  }
+});
+
+test("Batch 1 stops nested batch and PTC before excess dispatch and cancels active requests", async t => {
+  let chat;
+  const root = await temp(t, () => chat?.close());
+  const { createDesktopChat } = await import("../src/chat-service.ts");
+  const { bindOperation } = await runtime();
+  const host = { beginTurn() {}, event() {}, bind: (turn, call, rev) => bindOperation("task", "gen", rev, 9, turn + call) };
+  let calls = 0, cancelled = false;
+  chat = await createDesktopChat(root, resources, process.execPath, async (_name, _params, _rev, ctx) => {
+    if (++calls === 1) return { status: "succeeded", revision: 2 };
+    return new Promise((_, reject) => ctx.signal.addEventListener("abort", () => { cancelled = true; reject(ctx.signal.reason); }));
+  }, async () => ({ revision: 2 }), async () => anchors, undefined, undefined, undefined, undefined, undefined, undefined, host);
+  const model = await modelServer(t, (res, _req, n) => {
+    if (n === 1) return invokeTool(res, "nested", "music_batch", {
+      steps: [{ op: "music_batch", steps: [{ op: "music_mix", track_id: "no", volume_db: -10 }] }],
+    });
+    if (n === 2) return invokeTool(res, "program", "music_program", {
+      code: "call('music_inspect',{view:'summary'});call('music_mix',{track_id:'no',volume_db:-12})",
+    });
+    invokeTool(res, "active", "music_mix", { track_id: "a", volume_db: -2 });
+  });
+  const run = budgetLimits => chat.prompt("test", model.config, () => {}, undefined, undefined, { budgetLimits });
+  await assert.rejects(run({ maxToolCallsPerRound: 2 }), { code: "tool_calls_exceeded" });
+  assert.equal(calls, 0);
+  await assert.rejects(run({ maxToolCallsPerRound: 2 }), { code: "tool_calls_exceeded" });
+  assert.equal(calls, 1);
+  await assert.rejects(run({ maxWallClockMs: 1200 }), { code: "wall_clock_exceeded", writeState: "uncertain" });
+  assert.equal(cancelled, true);
+  assert.equal(calls, 2);
+  assert.equal(model.requests.length, 3);
+  assert.equal((await load(root)).interruptedWrite.binding.engine_revision, 9);
+  assert.equal((await load(root)).lastTurnOutcome.writeState, "uncertain");
+});
+
+test("Batch 1 summary and chat reset never unfreeze a persisted unknown write", async t => {
+  let chat;
+  const root = await temp(t, () => chat?.close());
+  const { createDesktopChat } = await import("../src/chat-service.ts");
+  const marker = { turnId: randomUUID(), request: "unknown" };
+  await save(root, "desktop-chat.json", { ...(await contextManager()).emptyHistory(), interruptedWrite: marker });
+  let writes = 0;
+  chat = await createDesktopChat(root, resources, process.execPath, async name => {
+    if (name !== "music_inspect") writes++;
+    return { status: "succeeded", revision: 7, tracks: [] };
+  }, async () => ({ revision: 7 }), async () => anchors);
+  const model = await modelServer(t, (res, _, n) => {
+    if (n === 1) return invokeTool(res, "summary", "music_inspect", { view: "summary" });
+    if (n === 2) return invokeTool(res, "retry", "music_mix", { track_id: "a", volume_db: -3 });
+    answer(res, "等待核对");
+  });
+  await chat.prompt("请核对", model.config, () => {});
+  assert.equal(writes, 0);
+  assert.match(wireText(model.requests[2].request.messages.at(-1)), /write_interrupted/);
+  await chat.reset();
+  assert.deepEqual((await load(root)).interruptedWrite, marker);
+  assert.equal(chat.requiresReopen(), true);
+});
+
+test("Batch 1 validates stable operation bindings and redacts diagnostics from scratch", async () => {
+  const { buildDiagnosticBundle, bindOperation } = await runtime();
+  const args = ["task", "generation", 3, 7, "turn/call"];
+  const binding = bindOperation(...args);
+  assert.deepEqual(bindOperation(...args), binding);
+  for (let i = 0; i < args.length; i++)
+    assert.notEqual(bindOperation(...args.map((x, j) => j !== i ? x : typeof x === "number" ? x + 1 : x + "x")).operation_id, binding.operation_id);
+  const secret = "sk-secret http://user:password@proxy.local /home/name/private C:\\Users\\test\\file";
+  const malicious = { args: { token: secret }, proxy: { credentials: secret }, log: secret, stack: secret };
+  const diagnostic = buildDiagnosticBundle({ ...malicious, desktopVersion: "0.1.6", engineVersion: secret,
+    protocol: secret, stage: "streaming", errorCode: secret, durationMs: 4, project_revision: 3, engine_revision: 7,
+    receipts: [secret, malicious, { ...malicious, status: "completed", writeState: "confirmed", errorCode: secret,
+      confirmedRevision: 3, durationMs: { nested: secret }, message: secret }],
+    ledger: { ...malicious, summaryId: binding.operation_id, gap: "ENOSPC", dropped: 2 } });
+  const json = JSON.stringify(diagnostic);
+  assert.doesNotMatch(json, /secret|proxy|password|home|Users|stack|token|credentials|private/);
+  assert.deepEqual(JSON.parse(json), { schemaVersion: 1, desktopVersion: "0.1.6", stage: "streaming", durationMs: 4,
+    project_revision: 3, engine_revision: 7, receipts: [{ status: "completed", writeState: "confirmed", confirmedRevision: 3 }],
+    ledger: { dropped: 2, gap: "ENOSPC", summaryId: binding.operation_id } });
 });

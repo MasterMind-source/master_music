@@ -1,3 +1,8 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { bindOperation, desktopLedger, type AgentCall, type Binding } from "./desktop-ledger.ts";
+import { buildDiagnosticBundle } from "./diagnostics.ts";
+export { buildDiagnosticBundle } from "./diagnostics.ts";
+export { bindOperation } from "./desktop-ledger.ts";
 import { isReferenceMeter } from "./desktop-types.js";
 import { execFile, spawn } from "node:child_process";
 import { classifyExportError, encodeExportMp3, ExportAudioError, nativeAudioFFmpeg, probeMp3Encoder, type AudioClipRange, type ListeningAudioSource, type ListeningSource } from "./native-audio.ts";
@@ -245,6 +250,11 @@ function defaultPreset(name: string): string {
   return "gm." + (instrumentPresets.find(([, pattern]) => pattern.test(words))?.[0] ?? "piano");
 }
 
+const activeClients = new Set<StdioMcpClient>();
+export async function shutdownClients() {
+  await Promise.allSettled([...activeClients].map(client => client.close()));
+}
+
 export async function openTask(
   root: string,
   resources: string,
@@ -253,6 +263,7 @@ export async function openTask(
   onModelEdit?: () => void,
   onToolEvent?: (event: ChatToolEvent) => void,
   onSyncChange?: (state: SyncState) => void,
+  ledgerDirectory?: string,
 ) {
   await mkdir(root, { recursive: true, mode: 0o700 });
   root = await realpath(root);
@@ -312,7 +323,46 @@ export async function openTask(
     ...windowsEnv, ...amtEnv, PATH: process.env.PATH, LANG: "C", LC_ALL: "C", HF_HUB_OFFLINE: "1", TRANSFORMERS_OFFLINE: "1",
   });
 
+  const memoryFile = join(root, "music_invariants.json"),
+    memory = await MusicInvariantsMemory.loadFromFile(memoryFile);
+  const ledger = desktopLedger(ledgerDirectory ?? join(root, "..", ".run-ledger"), taskId, engineBinary, () => { if (chat) syncChanged(); });
+  const agentCall = new AsyncLocalStorage<AgentCall>();
+  let generation = randomUUID();
+  let head = { project_revision: 0, engine_revision: 0 };
+  let engineVersion: string | undefined;
+  let manualSequence = 0;
+  const bindings = new Map<string, Binding>();
+  function bindCall(turn: string, call: string, revision: number) {
+    const key = JSON.stringify([turn, call]);
+    const binding = bindings.get(key) ?? bindOperation(taskId, generation, revision, head.engine_revision, key);
+    bindings.set(key, binding);
+    return binding;
+  }
   const makeClient = () => new StdioMcpClient({
+    desktop: {
+      bind(name, args) {
+        const context = agentCall.getStore();
+        if (context && context.binding.session_generation !== generation) throw Error("session_generation_mismatch");
+        const operation_id = String(args.operation_id ?? (args.reference_import as any)?.import_id ??
+          bindOperation(taskId, generation, head.project_revision, head.engine_revision, JSON.stringify([name, args])).operation_id);
+        args.operation_id = operation_id;
+        const binding = context?.binding.operation_id === operation_id ? context.binding :
+          { task_id: taskId, session_generation: generation, ...head, operation_id };
+        return { ...binding, call_id: context?.call ?? operation_id, turn_id: context?.turn ?? "manual",
+          step_id: context?.step ?? operation_id };
+      },
+      observe(binding, event) {
+        if (binding.session_generation !== generation) return;
+        if (typeof event.engine_version === "string") engineVersion = event.engine_version;
+        const project = event.project_revision_after, engine = event.engine_revision_after;
+        if (typeof project === "number" && Number.isSafeInteger(project) && project >= head.project_revision) {
+          head.project_revision = project;
+          if (typeof engine === "number" && Number.isSafeInteger(engine)) head.engine_revision = engine;
+        }
+        ledger.record(String(binding.turn_id), String(binding.call_id), String(binding.step_id), String(binding.operation_id),
+          { ...event, stage: "integration", status: String(event.status) });
+      },
+    },
     command: runtime,
     args: [join(resources, "mcp.mjs"), "--explicit-copy-targets"],
     cwd: root,
@@ -332,6 +382,7 @@ export async function openTask(
               ? (process.env.PATH ?? "").split(";").map(dir => dir.trim().replace(/^"|"$/g, "")).filter(Boolean).find(dir =>
                   ["ffmpeg.exe", "ffprobe.exe"].every(tool => existsSync(join(dir, tool)))) ?? join(resources, "decoders")
               : join(resources, "decoders"),
+      MUSIC_TASK_ID: taskId, MUSIC_SESSION_GENERATION: generation,
       HME_DESKTOP_PREVIEW_CANCEL: cancelFile,
       HME_EXPORT_CANCEL_DIR: exportCancelDir,
       ELECTRON_RUN_AS_NODE: "1",
@@ -345,8 +396,11 @@ export async function openTask(
     },
   });
   let client = makeClient();
-  const memoryFile = join(root, "music_invariants.json"),
-    memory = await MusicInvariantsMemory.loadFromFile(memoryFile);
+  activeClients.add(client);
+  async function closeClient() {
+    const closing = client;
+    try { await closing.close(); } finally { activeClients.delete(closing); }
+  }
   // DAW locks share the queue with tool preflight and execution so a lock
   // cannot take effect in the middle of an already dispatched write.
   let projectQueue = Promise.resolve();
@@ -356,11 +410,22 @@ export async function openTask(
     return result;
   }
   let port = new McpCapabilityPort(client);
+  async function freezeWrites() {
+    if (memory.snapshot().disk_reopen_required) return;
+    memory.setRecoveryRequired(true, true);
+    syncChanged();
+    await memory.saveToFile(memoryFile);
+  }
   const makeSession = () => {
     const execute = createMusicToolExecutor(memory, async () => {
       await memory.saveToFile(memoryFile);
       syncChanged();
-    });
+    }, undefined, { authoritativeIds: true, onCacheHit() {
+      const context = agentCall.getStore();
+      context?.cacheHit();
+      if (context) ledger.record(context.turn, context.call, context.step, context.binding.operation_id,
+        { stage: "tool", status: "cached" });
+    } });
     const observeScopedExports: typeof execute = Object.assign(
       (...[tool, params, request, send]: Parameters<typeof execute>) =>
         execute(tool, exportEvidenceScope(tool, params), request, send),
@@ -385,8 +450,13 @@ export async function openTask(
         if ((current.tracks as Summary["tracks"]).some(track => track.sound_binding?.sound_id === params.sound_id))
           throw Error("音轨正在使用这个音源，请先更换音色");
       }
+      const context = agentCall.getStore();
+      const logicalId = typeof params.operation_id === "string" ? params.operation_id :
+        revision !== undefined ? JSON.stringify([name, params, revision]) : "manual-" + ++manualSequence;
+      const binding = context?.binding ?? bindOperation(taskId, generation, revision ?? head.project_revision, head.engine_revision, logicalId);
       const operation = async () => {
-        const response = await session.invoke(name, randomUUID(), params, revision);
+        if (context && generation !== binding.session_generation) throw Error("session_generation_mismatch");
+        const response = await session.invoke(name, binding.operation_id, params, revision, context?.signal);
         if (lostSession(response.error_code)) throw Error(response.error_code);
         return response;
       };
@@ -414,7 +484,7 @@ export async function openTask(
     // The persisted ref identifies the project. A new MCP process supplies a
     // new session and revision, so verify both before rebinding the memory.
     const opened = await unwrap(port.invoke({
-      operation: "project", operation_id: randomUUID(), input: { action: "open", project_ref: ref },
+      operation: "project", operation_id: randomUUID(), input: { action: "reopen", project_ref: ref },
     }));
     if (opened.project_ref !== ref || !validSession(opened)) throw Error("project_identity_mismatch");
     const attached = await unwrap(port.invoke({
@@ -428,7 +498,12 @@ export async function openTask(
     // are ordered by their durable edit sequence, even if their revision is higher.
     await editWrites;
     previousSessionEditSeq = pending.lastIssuedSeq;
-    memory.resumeSession(attached.session_id, attached.revision);
+    if (attached.project_revision !== attached.revision || !Number.isSafeInteger(attached.engine_revision) ||
+        attached.engine_revision < 0) throw Error("project_revision_unverified");
+    head = { project_revision: attached.revision, engine_revision: attached.engine_revision };
+    memory.reconcileDiskSession(attached.session_id, attached.revision);
+    ledger.record("desktop", generation, "reopen", opened.session_id, { stage: "reopen", status: "succeeded",
+      project_revision_after: attached.revision, engine_revision_after: attached.engine_revision });
   }
   // Reattach using the task's saved identity. Only a read is replayed, and only once.
   let reconnectNeeded = false;
@@ -440,8 +515,11 @@ export async function openTask(
     }
     reconnectNeeded = true;
     session.dispose();
-    await client.close();
+    await closeClient();
+    generation = randomUUID();
+    head = { project_revision: 0, engine_revision: 0 };
     client = makeClient();
+    activeClients.add(client);
     port = new McpCapabilityPort(client);
     session = makeSession();
     await client.connect();
@@ -518,11 +596,19 @@ export async function openTask(
     chat = await createDesktopChat(
       root, resources, runtime, invokeAgentTool, chatSnapshot, contextAnchors,
       () => { syncChanged(); onModelEdit?.(); }, onToolEvent,
-      pendingAt, ackEdits, syncChanged, projectResult,
+      pendingAt, ackEdits, syncChanged, projectResult, {
+        reopened: !!ref, bind: bindCall, freezeWrites,
+        beginTurn() { bindings.clear(); session.beginTurn(); },
+        event(turn, call, step, fields) {
+          const operation = bindings.get(JSON.stringify([turn, call]))?.operation_id ?? turn + "/" + call;
+          ledger.record(turn, call, step, operation, fields);
+        },
+      },
     );
     await ackEdits(chat.ackedEditSeq());
   } catch (e) {
-    await client.close();
+    await closeClient();
+    await ledger.close();
     throw e;
   }
   async function artifactPath(relativePath: string, suffix: string) {
@@ -654,7 +740,7 @@ export async function openTask(
     });
     return artifact(out.artifact, ".wav");
   }
-  async function invokeAgentTool(name: string, params: Record<string, unknown>, revision?: number) {
+  async function invokeAgentTool(name: string, params: Record<string, unknown>, revision?: number, context?: AgentCall) {
     if (usesBassPreview(name, params)) return {
       status: "rejected", error_code: "desktop_bass_preview_control", retryable: false,
       recovery_hint: "请在编曲台使用「重编贝斯」，试听后由用户应用候选。",
@@ -671,11 +757,13 @@ export async function openTask(
         next_action: "call music_inspect(view='summary', include_notes=false)",
       };
     }
-    const result = await invoke(name, params, revision);
+    const result = await (context ? agentCall.run(context, () => invoke(name, params, revision)) : invoke(name, params, revision));
     return { ...capabilityResultBody(result), ...(result.revision_confirmed === false ? { revision_confirmed: false } : {}) };
   }
   function getSyncState(): SyncState {
     const snapshot = memory.snapshot();
+    // A new append does not change the business state sent to the renderer.
+    const { dropped, gap, degraded } = ledger.snapshot();
     return {
       revision: snapshot.revision ?? 0,
       pendingManualEdits: unackedEdits().map((edit) => ({ ...edit })),
@@ -690,6 +778,7 @@ export async function openTask(
         trackRoles: snapshot.track_roles,
       },
       ...chat?.syncState(),
+      ledger: { dropped, gap, degraded }, diskReopenRequired: !!snapshot.disk_reopen_required || chat?.requiresReopen(),
     };
   }
   function syncChanged() {
@@ -1230,6 +1319,7 @@ export async function openTask(
         }, undefined, 75_000);
         body = await (reconnectNeeded ? recoverRead(send) : send()).catch(() => ({}));
       }
+      if (body?.status === "uncertain") await freezeWrites();
       if (body?.import_id === import_id && body.source_revision === expected_revision) return body as MidiImportResult;
       if (transportLost || result.status === "uncertain" || result.status === "partial_failure")
         return { status: "uncertain", import_id, source_revision: expected_revision, revision: expected_revision, track_ids: [] };
@@ -1382,6 +1472,19 @@ export async function openTask(
   return {
     summary,
     getSyncState,
+    diagnostics(desktopVersion?: string) {
+      return buildDiagnosticBundle({ ...chat.diagnostics(), desktopVersion, engineVersion, ...head, ledger: ledger.snapshot() });
+    },
+    async reopen() {
+      if (chat.syncState().activeTurnId) throw Error("turn_active");
+      return runProject(async () => {
+        reconnectNeeded = true;
+        const state = await recoverRead(readSummary);
+        await chat.reconciled();
+        syncChanged();
+        return state;
+      });
+    },
     lockScope({ target, start_bar, end_bar, reason }: LockScopeInput) {
       return runProject(async () => {
         if (target !== "all") {
@@ -1695,10 +1798,11 @@ export async function openTask(
     },
     async importReferenceTracks(input: ReferenceImportInput): Promise<ReferenceImportReceipt> {
       const receipt = await runProject(async () => {
+        if (memory.snapshot().recovery_required || chat.requiresReopen()) throw Error("recovery_required");
         const reference_import = { import_id: input.importId, track_indexes: input.trackIndexes,
           insert_beat: input.insertBeat ?? 0, apply_tempo_map: input.applyTempoMap ?? false };
         const send = (reconcile_only: boolean) => client.invokeMcpTool("music_style", {
-          action: "import_reference_tracks", ...referenceSelector(input), expected_revision: input.revision,
+          action: "import_reference_tracks", operation_id: input.importId, ...referenceSelector(input), expected_revision: input.revision,
           reference_import: { ...reference_import, reconcile_only },
         }, undefined, 75_000);
         let response: Record<string, any>;
@@ -1710,8 +1814,10 @@ export async function openTask(
         }
         if (response.status === "uncertain" && !response.import_id)
           response = await recoverRead(() => send(true)).catch(() => ({}));
+        const unmatched = response.import_id !== input.importId || response.source_revision !== input.revision;
+        if (response.status === "uncertain" || (unmatched && !response.error_code)) await freezeWrites();
         if (response.error_code) throw Error(response.error_code);
-        if (response.import_id !== input.importId || response.source_revision !== input.revision)
+        if (unmatched)
           return { status: "uncertain" as const, import_id: input.importId, source_revision: input.revision,
             revision: input.revision, track_ids: [], tempo_map_applied: false };
         return response as ReferenceImportReceipt;
@@ -1919,7 +2025,7 @@ export async function openTask(
       return summary();
     },
     async gain(id: string, db: number, revision: number) {
-      const result = await runProject(() => unwrap(session.gain(id, db, revision)));
+      const result = await call("music_mix", { action: "update", track_id: id, volume_db: db }, revision);
       await saveManualEdit(result, `gain: ${db} dB`, id);
       return summary();
     },
@@ -2024,7 +2130,8 @@ export async function openTask(
         await discardMidi().catch(() => {});
         clearPreviews();
         session.dispose();
-        await client.close();
+        await closeClient();
+        await ledger.close();
       }
     },
   };

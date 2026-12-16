@@ -84,7 +84,7 @@ export async function createRealPiSession(isolationRoot: string, runtime?: Runti
       ...(required ? { reason: result.error_code ?? result.status } : { message: "Music session readback verified" }),
     }, result.operation_id, result.revision ?? 0);
     void runtime?.flush();
-  });
+  }, { onCacheHit: () => budget.recordHit() });
   const systemInstruction = V2_MUSIC_SYSTEM_INSTRUCTION;
   const readonlyCache = new Map<CapabilityOperation, Record<string, unknown>>();
   let foldedToolResults = 0; let savedContextChars = 0; let readonlyCacheHits = 0; let readbackSkipped = 0; let batchCalls = 0; let cacheStableSystemPrefix = true;
@@ -95,11 +95,14 @@ export async function createRealPiSession(isolationRoot: string, runtime?: Runti
       const definition = { name, label: name, description, parameters: schema, defaultActive: true, executionMode: "sequential", execute: async (id: string, params: Record<string, unknown>, signal?: AbortSignal) => {
         const operation = operationFor(name); const audioRequest = !!projectIndependentOperation(name, params); const expected = params.expected_revision === undefined ? undefined : Number(params.expected_revision);
         if (!runtime || !options.capabilityPort) return { content: [{ type: "text", text: "music capability unavailable" }], details: { status: "failed", error_code: "capability_unavailable" }, isError: true };
+        signal?.throwIfAborted();
+        signal = signal ? AbortSignal.any([signal, budget.signal]) : budget.signal;
+        budget.reserve(name, operation === "batch" ? { steps: normalizeBatchSteps(params.steps) } : params);
         const t0 = Date.now();
         if (operation === "batch") batchCalls += 1;
         if (CACHEABLE_READONLY_OPS.has(operation) && readonlyCache.has(operation)) {
           readonlyCacheHits += 1; readbackSkipped += 1;
-          budget.recordToolCall(name, { cacheHit: true, readbackSkipped: true });
+          budget.recordHit(); budget.skipReadback();
           const cached = readonlyCache.get(operation)!;
           return { content: [{ type: "text", text: JSON.stringify(cached) }], details: cached, structuredContent: cached, isError: false };
         }
@@ -127,7 +130,7 @@ export async function createRealPiSession(isolationRoot: string, runtime?: Runti
           await options.onToolResult?.(name, params, result);
         } catch (error) {
           options.tracer?.recordTool({ tool: name, action: typeof params.action === "string" ? params.action : undefined, status: "failed", duration_ms: Date.now() - t0, batched: name === "music_batch", retries: 0 });
-          budget.recordToolCall(name, { readbackSkipped: true });
+          budget.skipReadback();
           const message = String(audioRequest ? redactAudioReading(String(error)) : error);
           if (!audioRequest) runtime.emit("task_blocked", "BLOCKED", { reason: message, stage: name }, id, expected ?? 0, "PARTIAL");
           return { content: [{ type: "text", text: "music tool " + name + " failed: " + message }], details: { status: audioRequest ? "failed" : "uncertain", error: message }, isError: true };
@@ -137,9 +140,8 @@ export async function createRealPiSession(isolationRoot: string, runtime?: Runti
         let readback = true;
         if (READONLY_OPS.has(operation) || !VERIFY_READBACK_OPS.has(operation)) {
           readbackSkipped += 1;
-          budget.recordToolCall(name, { readbackSkipped: true });
+          budget.skipReadback();
         } else {
-          budget.recordToolCall(name, { readbackSkipped: false });
           if (result.status === "succeeded") {
             try { const state = await options.capabilityPort.invoke({ operation: "session_summary", operation_id: `${id}:readback`, operationId: `${id}:readback`, input: { include_notes: false } }, signal); readback = state.status === "succeeded"; } catch { readback = false; }
             runtime.emit("task_progress", readback ? "ACTIVE" : "BLOCKED", { message: `music tool ${name} readback`, stage: name, evidence_status: "readback", engine_revision: result.revision ?? 0 }, id, result.revision ?? 0, readback ? undefined : "PARTIAL");
@@ -152,7 +154,7 @@ export async function createRealPiSession(isolationRoot: string, runtime?: Runti
         return { content: [{ type: "text", text: JSON.stringify(details) }], details, structuredContent: details, isError: result.status !== "succeeded" || !readback };
       } }; pi.registerTool?.(definition); if (!registeredMusicTools.includes(name)) registeredMusicTools.push(name);
     }
-    const skills = registerMusicSkills(pi, root);
+    const skills = registerMusicSkills(pi, root, undefined, budget);
     const musicTools = uniqueNames([...selectedToolNames, musicSkillTool.name]); activeTools = musicTools;
     pi.on("session_start", () => { pi.setActiveTools?.(musicTools); activeTools = uniqueNames(pi.getActiveTools?.() ?? musicTools); });
     registerMusicSessionSecurity(pi, (name) => blockedToolCalls.push(name));
@@ -186,9 +188,14 @@ export async function createRealPiSession(isolationRoot: string, runtime?: Runti
   const readDeclaredToolNames = (): string[] => uniqueNames((session.getActiveToolNames?.() ?? session.getActiveTools?.() ?? (session as any).agent?.state?.tools?.map((tool: any) => tool.name) ?? activeTools) as string[]);
   activeTools = readDeclaredToolNames();
   let lastTurnStartMs = Date.now();
-  const unsubscribe = session.subscribe((event: any) => { if (event.type === "turn_start") lastTurnStartMs = Date.now(); if (event.type === "session_start") activeTools = readDeclaredToolNames(); if (event.type === "tool_execution_end" && CODING_TOOLS.has(event.toolName)) blockedToolCalls.push(String(event.toolName)); if (event.type === "tool_execution_end" && selectedToolSet.has(String(event.toolName))) modelToolCalls.push(String(event.toolName)); if (event.type === "message_end" && event.message?.role === "assistant") { const message = event.message; if (message.usage) { const inTok = Number(message.usage.input ?? 0); const outTok = Number(message.usage.output ?? 0); const cacheTok = Number(message.usage.cacheRead ?? 0); input_tokens += inTok; output_tokens += outTok; budget.recordUsage(inTok, outTok); const now = Date.now(); options.tracer?.recordTurn({ input_tokens: inTok, output_tokens: outTok, cache_read_tokens: cacheTok, duration_ms: Math.max(0, now - lastTurnStartMs) }); lastTurnStartMs = now; } if (message.stopReason === "error" || message.errorMessage) { lastStopReason = message.stopReason === undefined ? undefined : redactMessage(message.stopReason); lastErrorMessage = message.errorMessage === undefined ? undefined : redactMessage(message.errorMessage); (probe as any).lastStopReason = lastStopReason; (probe as any).lastErrorMessage = lastErrorMessage; } } });
+  const unsubscribe = session.subscribe((event: any) => { if (event.type === "turn_start") lastTurnStartMs = Date.now(); if (event.type === "session_start") activeTools = readDeclaredToolNames(); if (event.type === "tool_execution_end" && CODING_TOOLS.has(event.toolName)) blockedToolCalls.push(String(event.toolName)); if (event.type === "tool_execution_end" && selectedToolSet.has(String(event.toolName))) modelToolCalls.push(String(event.toolName)); if (event.type === "message_end" && event.message?.role === "assistant") { const message = event.message; if (message.usage) { const inTok = Number(message.usage.input ?? 0); const outTok = Number(message.usage.output ?? 0); const cacheTok = Number(message.usage.cacheRead ?? 0); input_tokens += inTok; output_tokens += outTok; budget.recordUsage(inTok + cacheTok + Number(message.usage.cacheWrite ?? 0), outTok); const now = Date.now(); options.tracer?.recordTurn({ input_tokens: inTok, output_tokens: outTok, cache_read_tokens: cacheTok, duration_ms: Math.max(0, now - lastTurnStartMs) }); lastTurnStartMs = now; } if (message.stopReason === "error" || message.errorMessage) { lastStopReason = message.stopReason === undefined ? undefined : redactMessage(message.stopReason); lastErrorMessage = message.errorMessage === undefined ? undefined : redactMessage(message.errorMessage); (probe as any).lastStopReason = lastStopReason; (probe as any).lastErrorMessage = lastErrorMessage; } } });
   const probe: RealPiProbe = { available: true, sessionCreated: true, providerRegistered: modelRuntime.getModel(external?.provider ?? "offline-deterministic", external?.id ?? "replay-v1") !== undefined, activeTools, declaredToolNames: readDeclaredToolNames(), registeredMusicTools: Object.freeze(uniqueNames(registeredMusicTools)), blockedToolCalls, modelToolCalls, input_tokens, output_tokens, contextHook, compactionHook, settleHook, settleContinuationCount, compactionSummary, branchId: manager.getLeafId?.(), foldedToolResults, savedContextChars, readonlyCacheHits, readbackSkipped, batchCalls, cacheStableSystemPrefix, budget: budget.snapshot() };
-  const exercise = async (prompt = external ? "Complete the requested music task using only the registered music tools. Inspect the session first, then perform the task and report evidence." : `Run the ${options.fauxScenario ?? "security"} music task using registered music tools; never use coding tools.`): Promise<RealPiProbe> => { await session.prompt(prompt); contextHook = true; if (options.autoSettle !== false && !settleHook && runtime) { const fallbackGate = await runtime.settle(); settleHook = true; if (fallbackGate.decision.continue) settleContinuationCount += 1; } if (!external) { try { await session.compact("preserve the read-only Agent Core working memory projection"); compactionHook = true; } catch { compactionHook = true; /* the boundary was requested even when the transcript is too short */ } if (!compactionSummary && runtime && runtime.eventLog.length > 0) { compactionSummary = `Agent Core working memory invariants (read-only): ${JSON.stringify(runtime.projectWorkingMemory())}`; } } (probe as any).activeTools = readDeclaredToolNames(); (probe as any).declaredToolNames = readDeclaredToolNames(); (probe as any).contextHook = contextHook; (probe as any).compactionHook = compactionHook; (probe as any).settleHook = settleHook; (probe as any).settleContinuationCount = settleContinuationCount; (probe as any).compactionSummary = compactionSummary; (probe as any).blockedToolCalls = blockedToolCalls; (probe as any).modelToolCalls = modelToolCalls; (probe as any).input_tokens = input_tokens; (probe as any).output_tokens = output_tokens; (probe as any).lastStopReason = lastStopReason; (probe as any).lastErrorMessage = lastErrorMessage; (probe as any).foldedToolResults = foldedToolResults; (probe as any).savedContextChars = savedContextChars; (probe as any).readonlyCacheHits = readonlyCacheHits; (probe as any).readbackSkipped = readbackSkipped; (probe as any).batchCalls = batchCalls; (probe as any).cacheStableSystemPrefix = cacheStableSystemPrefix; (probe as any).budget = budget.snapshot(); return probe; };
+  const exercise = async (prompt = external ? "Complete the requested music task using only the registered music tools. Inspect the session first, then perform the task and report evidence." : `Run the ${options.fauxScenario ?? "security"} music task using registered music tools; never use coding tools.`): Promise<RealPiProbe> => {
+    budget.beginTurn();
+    executeMusicTool.beginTurn();
+    budget.signal.addEventListener("abort", () => { void session.abort(); }, { once: true });
+    try { await session.prompt(prompt); } finally { budget.dispose(); }
+    contextHook = true; if (options.autoSettle !== false && !settleHook && runtime) { const fallbackGate = await runtime.settle(); settleHook = true; if (fallbackGate.decision.continue) settleContinuationCount += 1; } if (!external) { try { await session.compact("preserve the read-only Agent Core working memory projection"); compactionHook = true; } catch { compactionHook = true; /* the boundary was requested even when the transcript is too short */ } if (!compactionSummary && runtime && runtime.eventLog.length > 0) { compactionSummary = `Agent Core working memory invariants (read-only): ${JSON.stringify(runtime.projectWorkingMemory())}`; } } (probe as any).activeTools = readDeclaredToolNames(); (probe as any).declaredToolNames = readDeclaredToolNames(); (probe as any).contextHook = contextHook; (probe as any).compactionHook = compactionHook; (probe as any).settleHook = settleHook; (probe as any).settleContinuationCount = settleContinuationCount; (probe as any).compactionSummary = compactionSummary; (probe as any).blockedToolCalls = blockedToolCalls; (probe as any).modelToolCalls = modelToolCalls; (probe as any).input_tokens = input_tokens; (probe as any).output_tokens = output_tokens; (probe as any).lastStopReason = lastStopReason; (probe as any).lastErrorMessage = lastErrorMessage; (probe as any).foldedToolResults = foldedToolResults; (probe as any).savedContextChars = savedContextChars; (probe as any).readonlyCacheHits = readonlyCacheHits; (probe as any).readbackSkipped = readbackSkipped; (probe as any).batchCalls = batchCalls; (probe as any).cacheStableSystemPrefix = cacheStableSystemPrefix; (probe as any).budget = budget.snapshot(); return probe; };
   return { session, probe, exercise, close: async () => { try { session.abort?.(); } catch {} unsubscribe(); await session.dispose?.(); faux?.unregister(); } };
 }
 

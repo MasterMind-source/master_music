@@ -24,7 +24,7 @@ export class ExecutionBudgetTracker {
   private readonly maxToolCalls: number;
   private readonly maxInputTokens: number;
   private readonly maxWallClockMs: number;
-  private readonly startedAt: number;
+  private startedAt: number;
   private toolCalls = 0;
   private batchCalls = 0;
   private readonlyCacheHits = 0;
@@ -35,11 +35,71 @@ export class ExecutionBudgetTracker {
   private outputTokens = 0;
 
   constructor(limits: ExecutionBudgetLimits = {}, now = Date.now()) {
-    this.maxToolCalls = Math.max(1, limits.maxToolCallsPerRound ?? 24);
-    this.maxInputTokens = Math.max(1024, limits.maxInputTokensPerRound ?? 180_000);
-    this.maxWallClockMs = Math.max(1000, limits.maxWallClockMs ?? 180_000);
+    for (const value of Object.values(limits))
+      if (value !== undefined && (!Number.isSafeInteger(value) || value < 1)) throw Error("invalid_execution_budget");
+    this.maxToolCalls = limits.maxToolCallsPerRound ?? 24;
+    this.maxInputTokens = Math.max(1, limits.maxInputTokensPerRound ?? 180_000);
+    this.maxWallClockMs = Math.max(1, limits.maxWallClockMs ?? 180_000);
     this.startedAt = now;
   }
+
+  private stop = new AbortController();
+  private timer?: NodeJS.Timeout;
+  get signal() { return this.stop.signal; }
+
+  // Arm once per user prompt, never per tool, model follow-up or retry.
+  beginTurn() {
+    this.stop = new AbortController();
+    this.startedAt = Date.now();
+    this.toolCalls = this.batchCalls = this.readonlyCacheHits = this.readbackSkipped = 0;
+    this.foldedToolResults = this.savedContextChars = this.inputTokens = this.outputTokens = 0;
+    return this.start();
+  }
+  start() {
+    this.dispose();
+    this.timer = setTimeout(() => this.cancel("wall_clock_exceeded"), Math.max(0, this.startedAt + this.maxWallClockMs - Date.now()));
+    this.timer.unref();
+    return this;
+  }
+  dispose() { clearTimeout(this.timer); }
+  cancel(code = "turn_cancelled") {
+    this.dispose();
+    if (!this.signal.aborted) this.stop.abort(Error(code));
+  }
+  check(now = Date.now()) {
+    if (now - this.startedAt >= this.maxWallClockMs) this.cancel("wall_clock_exceeded");
+    if (this.inputTokens > this.maxInputTokens) this.cancel("input_tokens_exceeded");
+    this.signal.throwIfAborted();
+  }
+
+  // Reserve the entire normalized tree before dispatch, including the wrapper.
+  // PTC is dynamic, so each callback reserves against this same tracker.
+  reserve(name: string, params: Record<string, unknown> = {}, now = Date.now()) {
+    this.check(now);
+    const pending = [{ name, params }];
+    while (pending.length) {
+      const call = pending.pop()!;
+      if (this.toolCalls >= this.maxToolCalls) {
+        this.cancel("tool_calls_exceeded");
+        this.signal.throwIfAborted();
+      }
+      this.recordToolCall(call.name);
+      if ((call.name === "music_batch" || call.name === "batch") && Array.isArray(call.params.steps)) {
+        for (const step of call.params.steps) {
+          if (pending.length + this.toolCalls >= this.maxToolCalls) {
+            this.cancel("tool_calls_exceeded");
+            this.signal.throwIfAborted();
+          }
+          const nested = step?.arguments ?? step?.args ?? step?.params ?? step?.input;
+          pending.push({ name: String(step?.op ?? step?.tool ?? step?.tool_name ?? step?.name),
+            params: nested ? { ...nested, ...step } : step ?? {} });
+        }
+      }
+    }
+  }
+
+  recordHit() { this.readonlyCacheHits++; }
+  skipReadback() { this.readbackSkipped++; }
 
   recordToolCall(toolName: string, opts: { cacheHit?: boolean; readbackSkipped?: boolean } = {}): void {
     this.toolCalls += 1;
@@ -54,8 +114,9 @@ export class ExecutionBudgetTracker {
   }
 
   recordUsage(inputDelta: number, outputDelta: number): void {
-    this.inputTokens += Math.max(0, inputDelta);
-    this.outputTokens += Math.max(0, outputDelta);
+    if (Number.isFinite(inputDelta)) this.inputTokens += Math.max(0, inputDelta);
+    if (Number.isFinite(outputDelta)) this.outputTokens += Math.max(0, outputDelta);
+    if (this.inputTokens > this.maxInputTokens) this.cancel("input_tokens_exceeded");
   }
 
   snapshot(now = Date.now()): ExecutionBudgetSnapshot {
@@ -70,6 +131,8 @@ export class ExecutionBudgetTracker {
     if (elapsedMs > this.maxWallClockMs) {
       warnings.push(`wall_clock_exceeded:${elapsedMs}>${this.maxWallClockMs}`);
     }
+    if (this.signal.aborted && !warnings.some(w => w.startsWith(this.signal.reason.message)))
+      warnings.push(this.signal.reason.message);
     const batchHitRatio = this.toolCalls > 0 ? Number((this.batchCalls / this.toolCalls).toFixed(4)) : 0;
     const withinBudget = warnings.length === 0;
     const remediationHint = withinBudget

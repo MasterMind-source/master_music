@@ -40,13 +40,20 @@ for (const name of activeToolNames) {
   server.registerTool(
     name,
     { description: descriptions[name] ?? `Music integration tool ${name}`, inputSchema },
-    async (args: any, extra: { signal?: AbortSignal }) => {
+    async (args: any, extra: { signal?: AbortSignal; _meta?: Record<string, unknown> }) => {
+      const binding = extra._meta?.desktop;
+      const event: Record<string, unknown> = {};
+      const started = Date.now();
+      const meta = (status: string) => binding ? { _meta: { integration: {
+        ...event, stage: 'integration', status, duration_ms: Date.now() - started,
+      } } } : {};
       try {
-        const result = await service.invoke(name, args, extra.signal);
-        return { content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result };
+        const result = await service.invoke(name, args, extra.signal, binding && typeof binding === 'object'
+          ? { binding: binding as Record<string, unknown>, event } : undefined);
+        return { ...meta(result?.status ?? 'succeeded'), content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result };
       } catch (e) {
         const result = service.errorResponse(e);
-        return { isError: true, content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result };
+        return { ...meta(result.error_category === 'uncertain' ? 'uncertain' : 'failed'), isError: true, content: [{ type: 'text', text: JSON.stringify(result) }], structuredContent: result };
       }
     },
   );

@@ -3942,7 +3942,16 @@ export class MusicService {
     });
   }
 
-  invoke(name: string, input: any = {}, signal?: AbortSignal): Promise<any> {
+  invoke(name: string, input: any = {}, signal?: AbortSignal, desktop?: {
+    binding: Record<string, unknown>; event: Record<string, unknown>;
+  }): Promise<any> {
+    if (desktop || process.env.MUSIC_SESSION_GENERATION) {
+      const binding = desktop?.binding;
+      if (!binding || !process.env.MUSIC_SESSION_GENERATION || binding.session_generation !== process.env.MUSIC_SESSION_GENERATION ||
+          binding.task_id !== process.env.MUSIC_TASK_ID || !binding.operation_id || binding.operation_id !== input.operation_id ||
+          !Number.isSafeInteger(binding.project_revision) || !Number.isSafeInteger(binding.engine_revision))
+        return Promise.reject(new IntegrationError('conflict', 'session_generation_mismatch'));
+    }
     if (name === 'music_analyze' && input?.mode === 'audio_transcribe' && input?.list_providers_only === true) {
       for (const key of ['artifact', 'reference_path', 'session_id', 'output_artifact', 'project_import']) {
         if (Object.hasOwn(input, key)) return Promise.reject(new IntegrationError('invalid_input', 'provider_list_forbids_audio_source_fields'));
@@ -3967,7 +3976,47 @@ export class MusicService {
       this.audioJobs.add(job);
       return job.finally(() => this.audioJobs.delete(job));
     }
-    const run = this.invocationQueue.then(() => this.execute(name, input, signal));
+    const run = this.invocationQueue.then(async () => {
+      if (!desktop) return this.execute(name, input, signal);
+      const { binding, event } = desktop;
+      const before = this.adapter.getRevision();
+      event.engine_version = this.adapter.desktopHead().engine_version;
+      event.engine_revision_before = this.adapter.desktopHead().engine_revision;
+      event.project_revision_before = before;
+      const lifecycle = lifecycleAction(name, input.action);
+      const write = !lifecycle && isWriteTool(name, input);
+      const receipt = input.action === 'import_midi' || input.action === 'import_reference_tracks';
+      const key = JSON.stringify([this.currentSessionId(), binding.operation_id]);
+      // execute validates the signature before returning a cached operation.
+      // Import replays reconcile durable receipts before their own revision
+      // check. An unmatched stale import cannot dispatch a new mutation.
+      const replay = receipt ? input.expected_revision !== before :
+        this.operationCache.has(key) || this.arrangerOperations.has(key);
+      if (write && this.currentSessionId() && !replay) {
+        const state = await this.adapter.call('session_summary', { include_notes: false });
+        event.engine_revision_before = state.revision;
+        if (binding.project_revision !== before || binding.engine_revision !== state.revision)
+          throw new IntegrationError('conflict', 'stale_expected_revision');
+      }
+      signal?.throwIfAborted();
+      try {
+        const result = await this.execute(name, input, signal);
+        const artifact = result?.artifact_sha256 ?? result?.artifact?.sha256 ?? result?.sha256;
+        if (typeof artifact === 'string' && /^[a-f0-9]{64}$/.test(artifact)) event.artifact_sha256 = artifact;
+        if (typeof result?.checkpoint_id === 'string')
+          event.checkpoint_ref = crypto.createHash('sha256').update(result.checkpoint_id).digest('hex');
+        if (name === 'music_inspect' && (input.view ?? 'summary') === 'summary')
+          return { ...result, project_revision: result.revision, engine_revision: this.adapter.desktopHead().engine_revision };
+        return result;
+      } finally {
+        event.project_revision_after = this.adapter.getRevision();
+        event.engine_revision_after = this.adapter.desktopHead().engine_revision;
+        if (event.engine_revision_after === undefined && (lifecycle || write) && this.currentSessionId() && !this.recoveryRequired) {
+          const state = await this.adapter.call('session_summary', { include_notes: false }).catch(() => undefined);
+          event.engine_revision_after = state?.revision;
+        }
+      }
+    });
     this.invocationQueue = run.then(() => undefined, () => undefined);
     return run;
   }
@@ -4946,12 +4995,19 @@ export class MusicService {
         const failedStepIndexes: number[] = [];
         const completedStepIndexes: number[] = [];
         let appliedPack = false;
+        let cancelled = false;
         for (const [index, st] of input.steps.entries()) {
+          if (signal?.aborted) {
+            cancelled = true;
+            failedStepIndexes.push(index);
+            steps.push({ index, response: { status: 'rejected', error_code: 'turn_cancelled', retryable: false } });
+            break;
+          }
           const toolName = st.op ?? st.tool ?? st.name;
           // The legacy name selector shares a field with tool arguments such as a track name.
           const args = st.op || st.tool ? st : { ...st, name: undefined };
           try {
-            const response = await this.execute(toolName, args);
+            const response = await this.execute(toolName, args, signal);
             steps.push({ index, response });
             if (response?.partial_failure) failedStepIndexes.push(index);
             else completedStepIndexes.push(index);
@@ -4967,12 +5023,12 @@ export class MusicService {
         }
         const partialFailure = failedStepIndexes.length > 0;
         return {
-          stop_on_error: input.stop_on_error,
+          stop_on_error: cancelled || input.stop_on_error,
           partial_failure: partialFailure,
           steps,
           ...(appliedPack ? { revision: this.adapter.getRevision() } : {}),
           ...(partialFailure ? {
-            ...(input.stop_on_error ? { status: 'failed' } : {}),
+            ...(cancelled || input.stop_on_error ? { status: 'failed' } : {}),
             error_category: 'partial_failure',
             failed_step_index: failedStepIndexes[0],
             failed_step_indexes: failedStepIndexes,

@@ -187,6 +187,7 @@ export interface MusicInvariantsSnapshot {
   readonly export_revision?: number;
   readonly transition_ids?: readonly string[];
   readonly recovery_required?: boolean;
+  readonly disk_reopen_required?: boolean;
   readonly snapshot_corrupt?: boolean;
   readonly active_checkpoint_id?: string;
   readonly checkpoints: readonly string[];
@@ -330,6 +331,7 @@ export class MusicInvariantsMemory {
   private exportRevision?: number;
   private readonly transitions = new Set<string>();
   private recoveryRequired = false;
+  private diskReopenRequired = false;
   private snapshotCorrupt = false;
   private damagedSource?: string;
   private activeCheckpointId?: string;
@@ -496,7 +498,16 @@ export class MusicInvariantsMemory {
     this.transitionBoundaries.clear();
   }
 
-  setRecoveryRequired(required: boolean): void {
+  reconcileDiskSession(sessionId: string, revision: number): void {
+    if (!sessionId || !Number.isSafeInteger(revision) || revision < 0) throw Error("invalid_disk_session");
+    this.resumeSession(sessionId, revision);
+    this.diskReopenRequired = false;
+    this.setRecoveryRequired(false);
+  }
+
+  setRecoveryRequired(required: boolean, disk = false): void {
+    if (required && disk) this.diskReopenRequired = true;
+    if (!required && this.diskReopenRequired) return;
     this.recoveryRequired = required;
     if (required) {
       this.invalidateEvidence();
@@ -723,6 +734,7 @@ export class MusicInvariantsMemory {
       ...(this.exportRevision !== undefined ? { export_revision: this.exportRevision } : {}),
       ...(this.transitions.size ? { transition_ids: Object.freeze([...this.transitions]) } : {}),
       ...(this.recoveryRequired ? { recovery_required: true } : {}),
+      ...(this.diskReopenRequired ? { disk_reopen_required: true } : {}),
       ...(this.snapshotCorrupt ? { snapshot_corrupt: true } : {}),
       ...(this.activeCheckpointId ? { active_checkpoint_id: this.activeCheckpointId } : {}),
       checkpoints: Object.freeze([...this.checkpoints]),
@@ -760,7 +772,7 @@ export class MusicInvariantsMemory {
       ...(snap.song_stage !== "idle" ? [`stage=${snap.song_stage}`] : []),
       ...(snap.active_checkpoint_id ? [`ckpt=${snap.active_checkpoint_id}`] : []),
       ...(snap.revision !== undefined ? [`revision=${snap.revision}`] : []),
-      ...(snap.recovery_required ? ["RECOVERY_REQUIRED=read_current_session_summary"] : []),
+      ...(snap.recovery_required ? [snap.disk_reopen_required ? "RECOVERY_REQUIRED=desktop_reopen" : "RECOVERY_REQUIRED=read_current_session_summary"] : []),
       ...(snap.snapshot_corrupt ? ["snapshot_corrupt=preserved_for_recovery"] : []),
     ];
     if (includeFormDetails && snap.sections.length > 0) {
@@ -837,7 +849,8 @@ export class MusicInvariantsMemory {
     if (mem.revision !== undefined && raw.audit_revision === mem.revision) mem.auditRevision = mem.revision;
     if (mem.revision !== undefined && raw.export_revision === mem.revision) mem.exportRevision = mem.revision;
     if (Array.isArray(raw.transition_ids)) for (const id of raw.transition_ids) if (typeof id === "string") mem.recordTransition(id);
-    mem.recoveryRequired = raw.recovery_required === true;
+    mem.diskReopenRequired = raw.disk_reopen_required === true;
+    mem.recoveryRequired = mem.diskReopenRequired || raw.recovery_required === true;
     mem.snapshotCorrupt = raw.snapshot_corrupt === true;
     if (mem.recoveryRequired || (mem.auditRevision === undefined && (mem.songStage === "locked_export" || raw.audit_revision !== undefined))) {
       mem.invalidateEvidence();

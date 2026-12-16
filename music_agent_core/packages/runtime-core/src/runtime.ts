@@ -47,6 +47,7 @@ export class RuntimeEngine {
   private readonly gate: CompletionGate;
   private readonly events: TaskEventEnvelope[] = [];
   private sequence = 0;
+  private businessSteps = 0;
   private recovery?: RecoveryCondition;
   readonly taskId: string;
   readonly sessionId: string;
@@ -55,8 +56,10 @@ export class RuntimeEngine {
   private proofObligations: ProofObligation[] = [];
   private readonly diskLog?: TaskEventLog;
   private readonly clock: () => Date;
-  private persistQueue: Promise<unknown> = Promise.resolve();
-  constructor(taskId: string, sessionId: string, branchId: string, policy: TaskPolicy = DEFAULT_TASK_POLICY, options: RuntimeOptions = {}) { this.taskId = taskId; this.sessionId = sessionId; this.branchId = branchId; this.policy = policy; this.diskLog = options.eventLog; this.clock = options.clock ?? (() => new Date()); this.gate = new CompletionGate(policy); if (this.diskLog) { this.events.push(...this.diskLog.entries); this.sequence = this.diskLog.entries.at(-1)?.sequence ?? 0; this.status = this.diskLog.entries.at(-1)?.task_status ?? this.status; } }
+  persistenceGap = false;
+  private persisted = 0;
+  private persistQueue: Promise<void> = Promise.resolve();
+  constructor(taskId: string, sessionId: string, branchId: string, policy: TaskPolicy = DEFAULT_TASK_POLICY, options: RuntimeOptions = {}) { this.taskId = taskId; this.sessionId = sessionId; this.branchId = branchId; this.policy = policy; this.diskLog = options.eventLog; this.clock = options.clock ?? (() => new Date()); this.gate = new CompletionGate(policy); if (this.diskLog) { this.events.push(...this.diskLog.entries); this.businessSteps = this.events.filter(e => e.event_type === "task_progress" && e.payload.evidence_status === "intent").length; this.persisted = this.events.length; this.sequence = this.diskLog.entries.at(-1)?.sequence ?? 0; this.status = this.diskLog.entries.at(-1)?.task_status ?? this.status; } }
   static async create(taskId: string, sessionId: string, branchId: string, eventLog: TaskEventLog, policy: TaskPolicy = DEFAULT_TASK_POLICY, clock?: () => Date): Promise<RuntimeEngine> { return new RuntimeEngine(taskId, sessionId, branchId, policy, { eventLog, clock }); }
   async flush(): Promise<void> { await this.persistQueue; }
   get state(): TaskStatus { return this.status; }
@@ -65,12 +68,19 @@ export class RuntimeEngine {
   registerProofObligations(obligations: readonly ProofObligation[]): void { this.proofObligations = [...obligations]; }
   get registeredProofObligations(): readonly ProofObligation[] { return Object.freeze([...this.proofObligations]); }
   emit(eventType: TaskEventEnvelope["event_type"], status: TaskStatus, payload: Record<string, unknown>, operationId = "", expectedRevision = 0, verdict?: DeliveryVerdict, planVersion = 1): TaskEventEnvelope {
-    if (this.sequence >= this.policy.maxSteps) { status = "BLOCKED"; eventType = "task_blocked"; payload = { reason: "step_budget_exhausted" }; }
+    if (eventType === "task_progress" && payload.evidence_status === "intent" && ++this.businessSteps > this.policy.maxSteps) { status = "BLOCKED"; eventType = "task_blocked"; payload = { reason: "step_budget_exhausted" }; }
     const nextSequence = this.sequence + 1;
     const event = makeEvent({ event_id: `${this.taskId}:${nextSequence}`, task_id: this.taskId, session_id: this.sessionId, branch_id: this.branchId, sequence: nextSequence, event_type: eventType, task_status: status, plan_version: planVersion, operation_id: operationId, expected_revision: expectedRevision, payload: this.recovery ? { ...payload, recovery_condition: this.recovery } : payload, delivery_verdict: verdict, clock: this.clock });
     this.status = status; this.sequence = nextSequence;
     this.events.push(event);
-    if (this.diskLog) this.persistQueue = this.persistQueue.then(() => this.diskLog!.append(event)).catch((error) => { this.recovery = "crash"; throw error; });
+    if (this.diskLog) this.persistQueue = this.persistQueue.then(async () => {
+      // This legacy business journal requires contiguous sequence numbers.
+      // Resume at the first unacknowledged fact after a transient failure.
+      while (this.persisted < nextSequence) {
+        await this.diskLog!.append(this.events[this.persisted]!);
+        this.persisted++;
+      }
+    }).catch(() => { this.persistenceGap = true; });
     return event;
   }
   async settle(obligations: readonly ProofObligation[] = this.proofObligations, errorFingerprint?: string): Promise<{ verdict: DeliveryVerdict; decision: ContinuationDecision; missing: readonly string[] }> {

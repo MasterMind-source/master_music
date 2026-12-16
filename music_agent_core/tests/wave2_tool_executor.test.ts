@@ -53,7 +53,9 @@ test("Wave 2 repeated identical failures trigger loop steering and success reset
   const second = await call();
   assert.equal((first.result as any).loop_guard_triggered, undefined);
   assert.equal((second.result as any).loop_guard_triggered, true);
-  await execute("music_project", { action: "save" }, { operation: "project", input: {} }, async () => success());
+  const blocked = await execute("music_project", { action: "save" }, { operation: "project", input: {} }, async () => assert.fail("circuit open"));
+  assert.equal(blocked.error_code, "failure_loop_blocked");
+  await execute("music_inspect", { view: "summary" }, { operation: "inspect_view", input: {} }, async () => success());
   const after = await call();
   assert.equal((after.result as any).loop_guard_triggered, undefined);
 });

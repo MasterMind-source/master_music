@@ -58,6 +58,8 @@ export type ProjectResultSnapshot = {
   denominator: number;
 };
 export type TurnActivity = {
+  skillWarnings?: string[];
+  budget?: { toolCalls: number; inputTokens: number; outputTokens: number; elapsedMs: number };
   skills?: TurnSkillRef[];
   startedAt: number;
   durationMs?: number;
@@ -68,6 +70,8 @@ export type TurnActivity = {
   projectResult?: ProjectResultSnapshot;
 };
 export type SyncState = {
+  ledger?: { dropped: number; gap?: string; degraded: boolean };
+  diskReopenRequired?: boolean;
   activeActivity?: TurnActivity;
   activeTurnId?: string;
   historyNotice?: string;
@@ -81,6 +85,8 @@ export type SyncState = {
 };
 
 export type ContextUsage = {
+  turnInputTokens?: number;
+  turnOutputTokens?: number;
   estimatedTokens: number;
   measuredTokens?: number;
   calibration?: number;
@@ -90,6 +96,8 @@ export type ContextUsage = {
   lastCompactedAt?: number;
 };
 export type ChatSettlement = {
+  writeReceipts?: { binding: { task_id: string; session_generation: string; operation_id: string;
+    project_revision: number; engine_revision: number }; status: "confirmed" | "uncertain" | "rejected"; revision?: number }[];
   phase?: "request_sent" | "headers" | "first_event" | "streaming" | "settled";
   writeState?: "none" | "confirmed" | "uncertain";
   confirmedRevision?: number;

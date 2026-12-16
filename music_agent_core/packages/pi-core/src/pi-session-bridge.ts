@@ -77,7 +77,8 @@ export function registerMusicSessionSecurity(pi: any, onBlocked?: (toolName: str
 }
 
 export function registerMusicSkills(pi: any, projectRoot: string, store =
-  createSkillStore(resolve(import.meta.dirname, "../../..", "skills"), join(projectRoot, ".master-music"))) {
+  createSkillStore(resolve(import.meta.dirname, "../../..", "skills"), join(projectRoot, ".master-music")),
+  budget?: import("../../runtime-core/src/budget.ts").ExecutionBudgetTracker) {
   let turn = createTurnSkills([], "");
   pi.on("message_start", ({ message }: { message: { role: string; content: unknown } }) => {
     if (message.role !== "user") return;
@@ -87,13 +88,16 @@ export function registerMusicSkills(pi: any, projectRoot: string, store =
   });
   pi.registerTool?.({
     ...musicSkillTool, label: "读取创作技能",
-    execute: async (id: string, input: unknown) => ({
-      content: [{ type: "text", text: turn.load(input, id) }],
-    }),
+    execute: async (id: string, input: unknown) => {
+      budget?.reserve(musicSkillTool.name);
+      return { content: [{ type: "text", text: turn.load(input, id) }] };
+    },
   });
   return {
-    context: () => turn.context,
+    protectedSkills: () => turn.loadDigests,
+    context: () => [turn.context, ...turn.warnings].filter(Boolean).join("\n"),
     updateVisibility: (messages: readonly any[]) => {
+      turn.verify(messages);
       const loads = new Map<string, number>();
       for (const message of messages) {
         if (message.role !== "toolResult" || message.toolName !== musicSkillTool.name || !Array.isArray(message.content)) continue;
@@ -137,6 +141,7 @@ export function buildContextWithSystemHook(options: MusicContextOptions) {
       musicInvariantsAnchor: guidance ? `${anchor} | ${guidance}` : anchor,
       sessionState: options.sessionState?.(),
       skillContext: options.skills?.context(),
+      protectedSkills: options.skills?.protectedSkills(),
       audioReadingOverrides: await options.audioReadingOverrides?.().catch(() => undefined),
     });
     options.skills?.updateVisibility(context.messages);

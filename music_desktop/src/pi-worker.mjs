@@ -20,6 +20,7 @@ import {
   resolveModelLimits,
   sanitizeMessagesForRequest,
 } from "./context-manager.ts";
+import { verifySkillMessages } from "../../music_agent_core/packages/pi-core/src/skills.ts";
 import { compactHistory, foldCompletedTurns, foldOlderTurns, shortenToolResult } from "./context-optimizer.ts";
 import { AUDIO_READING_GUIDANCE } from "../../music_agent_core/packages/pi-core/src/workbench-commands.ts";
 import { COMPOSITION_GUIDANCE, ARRANGEMENT_GUIDANCE } from "../../music_agent_core/packages/music-domain/src/composition-guidance.ts";
@@ -188,7 +189,7 @@ function modelError(error, response) {
     status === 429 ||
     (status >= 500 && status <= 599) ||
     (!status &&
-      /ECONNRESET|ECONNREFUSED|EPIPE|ETIMEDOUT|UND_ERR|network|connection (?:error|reset|closed|terminated)|socket|fetch failed|terminated|premature|stream ended without|stream (?:closed|ended) before|model_(?:ttfb|idle)_timeout|overloaded_error/i.test(
+      /ECONNRESET|ECONNREFUSED|EPIPE|ETIMEDOUT|UND_ERR|network|connection (?:error|reset|closed|terminated)|socket|fetch failed|terminated|premature|model_empty_response|model_stream_aborted|stream ended without|stream (?:closed|ended) before|model_(?:ttfb|idle)_timeout|overloaded_error/i.test(
         reason,
       ));
   const headers = response?.headers ?? error?.headers;
@@ -207,7 +208,7 @@ function modelError(error, response) {
       ? "context_length_exceeded"
       : status
         ? "http_" + status
-        : (reason.match(/model_(?:ttfb|idle)_timeout/)?.[0] ??
+        : (reason.match(/model_(?:(?:ttfb|idle)_timeout|empty_response|stream_aborted|input_budget_exceeded)|skill_digest_mismatch/)?.[0] ??
           "model_request_failed"),
     status,
   };
@@ -300,7 +301,7 @@ function makeContextMessage(state, manualEdits, anchors, compaction, latestRevis
       xml("audio_reading_overrides", anchors.audioOverrides),
       ...(interruptedWrite ? [
         xml("interrupted_write", interruptedWrite),
-        "上次工程写入的结果未确认。先调用 music_inspect 读取完整 summary，再按原请求核对相关轨道或片段，只执行仍未完成的修改。",
+        "上次工程写入的结果未确认。请由桌面重新打开工程核对磁盘，再按原请求核对相关轨道或片段，不要自动重写。",
       ] : []),
       ...(recoveredWrites?.length ? [
         xml("recovered_writes", recoveredWrites),
@@ -320,7 +321,7 @@ function makeContextMessage(state, manualEdits, anchors, compaction, latestRevis
   );
 }
 
-function modelSummary(adapter, model, source, options) {
+function modelSummary(adapter, model, source, options, meter) {
   const controller = new AbortController();
   const signal = options.signal
     ? AbortSignal.any([options.signal, controller.signal])
@@ -346,9 +347,11 @@ function modelSummary(adapter, model, source, options) {
         maxTokens: Math.min(model.maxTokens, 1000),
       });
       for await (const event of stream) {
+        meter(event.partial?.usage ?? event.message?.usage ?? event.error?.usage);
         if (event.type === "error") return undefined;
         if (event.type === "done") {
           const result = await stream.result();
+          meter(result.usage);
           return result.content
             .filter((block) => block.type === "text")
             .map((block) => block.text)
@@ -377,7 +380,25 @@ export function createRequestStream(
   limits,
   { firstByteMs = 45_000, idleMs = 60_000, backoffMs = 250 } = {},
 ) {
-  let requestCount = 0;
+  let requestCount = 0, retries = 0;
+  let turnInputTokens = 0, turnOutputTokens = 0;
+  const skillLoads = new Map();
+  // Adapter usage is a cumulative snapshot within an attempt. Keep high-water
+  // marks separately so error, done and result cannot charge the same tokens twice.
+  function usageMeter() {
+    let input = 0, output = 0;
+    return value => {
+      const nextIn = Math.max(input, measuredInput(value) ?? 0);
+      const nextOut = Number.isFinite(value?.output) ? Math.max(output, value.output) : output;
+      if (nextIn === input && nextOut === output) return;
+      turnInputTokens += nextIn - input;
+      turnOutputTokens += nextOut - output;
+      input = nextIn;
+      output = nextOut;
+      send({ type: "meter", turnInputTokens, turnOutputTokens, requestNumber: requestCount });
+      if (turnInputTokens > (message.inputLimit ?? 180_000)) throw Error("model_input_budget_exceeded");
+    };
+  }
   let history = message.history.messages;
   let compaction = message.history.compaction;
   let anchors = message.anchors;
@@ -435,6 +456,7 @@ export function createRequestStream(
     };
     let sentStart = false;
     let lastError;
+    let lastUsage;
     let attempt = 0;
     const { high, firstLimit, waitBudget, retryFirstTimeout } = requestWaitPolicy(
       message.config.effort ?? options.reasoning, toolReturned || currentHasToolResult(context.messages), firstByteMs,
@@ -448,7 +470,7 @@ export function createRequestStream(
     function recordPhase(next) {
       phase = next;
       diagnostics = snapshot();
-      send({ type: "request-phase", ...diagnostics });
+      send({ type: "request-phase", requestNumber, ...diagnostics });
     }
     const overflowBudgets = [1024, 256];
     const [system, ...current] = context.messages;
@@ -463,7 +485,7 @@ export function createRequestStream(
         model.api,
         message.history,
       );
-      return {
+      const prepared = {
         ...context,
         messages: [
           declarations,
@@ -487,9 +509,11 @@ export function createRequestStream(
             message.skillContext,
           ),
           ...current,
-        ].map(entry => entry.role === "toolResult" && resultBudgets.has(entry.toolCallId)
+        ].map(entry => entry.role === "toolResult" && !skillLoads.has(entry.toolCallId) && resultBudgets.has(entry.toolCallId)
           ? shortenToolResult(entry, resultBudgets.get(entry.toolCallId)) : entry),
       };
+      verifySkillMessages(prepared.messages, message.skillContext ?? "", message.skillDigests ?? [], skillLoads);
+      return prepared;
     }
     function estimated(request) {
       return (
@@ -500,7 +524,7 @@ export function createRequestStream(
       const raw = estimated(request);
       usage = {
         ...contextUsage(raw, limits, compaction, measured, calibration),
-        calibration,
+        calibration, turnInputTokens, turnOutputTokens,
       };
       send({ type: "usage", usage });
       return usage;
@@ -541,16 +565,18 @@ export function createRequestStream(
         if (publish(nextContext).percent >= 82 && canCompactHistory(history, keep)) {
           status("compacting", "正在压缩较早的对话");
           await compact(keep, (source) =>
-            modelSummary(adapter, model, source, options),
+            modelSummary(adapter, model, source, options, usageMeter()),
           );
           nextContext = requestContext();
           publish(nextContext);
         }
       }
-      while (attempt < 3) {
+      while (attempt < 4) {
         options.signal?.throwIfAborted();
+        if (turnInputTokens >= (message.inputLimit ?? 180_000)) throw Error("model_input_budget_exceeded");
         firstResponseMs = Math.min(firstLimit, waitBudget - waited);
         if (firstResponseMs <= 0) throw Error("model_ttfb_timeout");
+        if (attempt && ++retries > 3) throw Error("model_retry_exhausted");
         attempt++;
         lastError = undefined;
         const attemptStarted = performance.now();
@@ -564,6 +590,8 @@ export function createRequestStream(
           : controller.signal;
         let response;
         let iterator;
+        const meter = usageMeter();
+        lastUsage = undefined;
         const mark = (stage, metrics = {}) => {
           if (message.timing) send({ type: "timing", stage, metrics: { requestNumber, attempt, ...metrics } });
         };
@@ -615,6 +643,8 @@ export function createRequestStream(
             const next = await withDeadline(() => iterator.next(), controller, remaining, code, options.signal);
             if (next.done) throw Error("premature stream close");
             const event = next.value;
+            lastUsage = event.message?.usage ?? event.error?.usage ?? event.partial?.usage ?? lastUsage;
+            meter(lastUsage);
             if (!receivedEvent && event.type !== "error") {
               receivedEvent = true;
               recordPhase("first_event");
@@ -629,7 +659,10 @@ export function createRequestStream(
               }
               idleBy = now + idleMs;
             }
-            if (event.type === "error") throw event.error;
+            if (event.type === "error") {
+              if (event.error?.stopReason === "aborted" && !signal.aborted) throw Error("model_stream_aborted");
+              throw event.error;
+            }
             if (event.type === "done") {
               const result = await withDeadline(
                 () => stream.result(),
@@ -638,20 +671,21 @@ export function createRequestStream(
                 "model_idle_timeout",
                 options.signal,
               );
-              if (
-                result.stopReason === "error" ||
-                result.stopReason === "aborted"
-              )
-                throw result;
+              lastUsage = result.usage ?? lastUsage;
+              meter(lastUsage);
+              const measured = measuredInput(result.usage);
+              mark("model-done", { inputTokens: measured, cacheRead: result.usage?.cacheRead,
+                outputTokens: result.usage?.output, reason: result.stopReason });
+              if (result.stopReason === "aborted" && !signal.aborted) throw Error("model_stream_aborted");
+              if (result.stopReason === "error" || result.stopReason === "aborted") throw result;
               if (result.stopReason === "length") {
                 // Never execute tool arguments from a response cut off by the provider.
                 const finalText = result.content.filter(p => p.type === "text").map(p => p.text).join("");
                 if (finalText) text = text.slice(0, checkpoint.textLength) + finalText;
                 throw Error("model_output_limit");
               }
-              const measured = measuredInput(result.usage);
-              mark("model-done", { inputTokens: measured, cacheRead: result.usage?.cacheRead,
-                outputTokens: result.usage?.output, reason: result.stopReason });
+              if (!result.content?.some(p => p.type === "toolCall" || p.type === "text" && p.text?.trim()))
+                throw Error("model_empty_response");
               if (measured)
                 calibration = Math.max(
                   0.25,
@@ -677,12 +711,15 @@ export function createRequestStream(
             if (event.type === "start") sentStart = true;
           }
         } catch (error) {
+          lastUsage = error?.usage ?? lastUsage;
+          meter(lastUsage);
+          if (turnInputTokens || turnOutputTokens) publish(nextContext, measuredInput(error?.usage ?? lastUsage));
           const info = modelError(error, response);
           mark("model-error", { code: info.code });
           lastError = info;
           if (idleBy === undefined) waited += performance.now() - attemptStarted;
           controller.abort();
-          if (options.signal?.aborted) throw error;
+          if (options.signal?.aborted || retries >= 3) throw error;
           if ((lowEffort || (reasoning && effortDefault)) && waited < waitBudget && attempt < 3 && [400, 422].includes(info.status) &&
               /reasoning[_ .-]?(?:effort|level)/i.test(error?.errorMessage ?? error?.message ?? String(error))) {
             lowEffortAllowed = false;
@@ -722,8 +759,8 @@ export function createRequestStream(
           }
           const slowStart = info.code === "model_ttfb_timeout";
           const beforeOutput = idleBy === undefined;
-          if (!info.transient || info.context || attempt === 3 ||
-              (beforeOutput && (preOutputRetries >= 1 || slowStart && !retryFirstTimeout))) throw error;
+          if (!info.transient || info.context || attempt >= (info.code === "model_idle_timeout" ? 3 : 4) ||
+              (beforeOutput && slowStart && (preOutputRetries >= 1 || !retryFirstTimeout))) throw error;
           const backoff = Math.max(backoffMs * 2 ** (attempt - 1), info.wait);
           if (backoff >= waitBudget - waited) throw error;
           if (beforeOutput) preOutputRetries++;
@@ -735,7 +772,7 @@ export function createRequestStream(
           resetDeltas();
           status("retrying", slowStart
             ? "模型尚未开始输出，正在剩余等待预算内重试本次请求"
-            : "仅重试本次模型请求（" + (attempt + 1) + "/3），不会重放已执行的工具");
+            : "仅重试本次模型请求（" + (attempt + 1) + "/4），不会重放已执行的工具");
           const backoffStarted = performance.now();
           await sleep(backoff, undefined, { signal: options.signal });
           waited += performance.now() - backoffStarted;
@@ -766,7 +803,7 @@ export function createRequestStream(
       const truncated = !aborted && error?.message === "model_output_limit";
       if (truncated) reason = "达到模型输出上限，本轮回复未完成，已保留收到的文字。";
       diagnostics = snapshot();
-      send({ type: "request-phase", ...diagnostics, phase: "settled", lastPhase: phase });
+      send({ type: "request-phase", requestNumber, ...diagnostics, phase: "settled", lastPhase: phase });
       const suggestion = aborted ? undefined : info.code === "model_ttfb_timeout"
         ? high ? "可调低推理强度或切换模型后重试。" : "可检查网络或代理，或切换模型后重试。"
         : info.transient ? "可检查网络或代理后重试。" : undefined;
@@ -788,7 +825,7 @@ export function createRequestStream(
         model: model.id,
         provider: model.provider,
         timestamp: Date.now(),
-        usage: emptyUsage(),
+        usage: { ...emptyUsage(), ...lastUsage },
         stopReason: aborted ? "aborted" : "error",
         errorMessage: reason,
       };
@@ -801,6 +838,7 @@ export function createRequestStream(
     streamFn,
     expandTools() { focused = false; },
     observeTool(result, name, params) {
+      if (name === "music_skill" && result.skillDigest) skillLoads.set(result.id, result.skillDigest);
       toolReturned = true;
       if (!result.isError) needsRecoveryPlanning = false;
       if (name === "music_inspect" && params?.view === "discover") focused = false;
@@ -810,7 +848,7 @@ export function createRequestStream(
       anchors = result.anchors ?? anchors;
     },
     terminal() {
-      return { history, compaction, usage, text, failure, ...diagnostics };
+      return { history, compaction, usage: usage && { ...usage, turnInputTokens, turnOutputTokens }, text, failure, ...diagnostics };
     },
   };
 }

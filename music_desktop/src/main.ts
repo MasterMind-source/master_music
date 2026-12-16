@@ -111,10 +111,15 @@ app.on("before-quit", (event) => {
   quitting = true;
   lifecycle("desktop", "shutdown-start");
   const close = shutdown;
+  const deadline = setTimeout(() => {
+    lifecycle("desktop", "shutdown-deadline");
+    app.exit(terminationCode ?? 1);
+  }, 12_000);
   void close().then(
     () => lifecycle("desktop", "shutdown-finished"),
     error => lifecycle("desktop", "shutdown-error", { code: (error as NodeJS.ErrnoException)?.code }),
   ).finally(() => {
+    clearTimeout(deadline);
     cleaned = true;
     shutdown = undefined;
     if (terminationCode === undefined) app.quit();

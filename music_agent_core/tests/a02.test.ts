@@ -20,7 +20,10 @@ test("durable TaskEventLog lease, checksum, recovery and no split brain", async 
   assert.equal(deriveWorkingMemory(reopened.entries, "branch-main").sequence, 2);
   assert.equal(checkConsistency(reopened.entries, { sessionId: "session-a02", branchId: "branch-main", leafSequence: 2 }, { revision: 0 }).consistent, true);
   await reopened.close();
-  const raw = JSON.parse(await readFile(join(dir, "task-a02.events.json"), "utf8")); raw.checksum = "bad"; await writeFile(join(dir, "task-a02.events.json"), JSON.stringify(raw));
+  const segment = log.path + ".00000001.ndjson";
+  const lines = (await readFile(segment, "utf8")).split("\n");
+  lines[0] = JSON.stringify({ ...JSON.parse(lines[0]!), checksum: "bad" });
+  await writeFile(segment, lines.join("\n"));
   await assert.rejects(() => TaskEventLog.open({ directory: dir, taskId: "task-a02" }), /corrupt/);
 });
 

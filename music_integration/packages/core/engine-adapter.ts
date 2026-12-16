@@ -74,6 +74,9 @@ export class EngineAdapter {
   private allowUntaggedReplies = true;
   private closed = false;
   private revision = 0;
+  private engineRevision?: number;
+  private engineVersion?: string;
+  desktopHead() { return { engine_revision: this.engineRevision, engine_version: this.engineVersion }; }
   private sessionId?: string;
   private readonly createdMidiTracks = new Set<string>();
   private sandbox: Sandbox;
@@ -217,6 +220,7 @@ export class EngineAdapter {
     try {
       await this.call('ping');
       const discovery = await this.call('discover');
+      this.engineVersion = discovery?.engine_version?.replace(/^music-engine-/, '');
       this.desktopEdits = this.engineKind === 'lite' && discovery?.desktop_edit?.version === 1;
       this.velocityPatch = this.desktopEdits && discovery?.desktop_edit?.velocity_patch === true;
       this.rangePreview = this.desktopEdits && discovery?.desktop_edit?.range_preview === true;
@@ -376,6 +380,9 @@ export class EngineAdapter {
         }
         if (op === 'track_delete') this.createdMidiTracks.delete(body.track_id);
         if (mutates) this.revision += 1;
+        if (mutates || op === 'session_summary') {
+          this.engineRevision = Number.isSafeInteger(r.result?.revision) ? r.result.revision : undefined;
+        }
         return r.result;
       } catch (error) {
         if (mutates && error instanceof IntegrationError && ['uncertain', 'partial_failure'].includes(error.category)) {

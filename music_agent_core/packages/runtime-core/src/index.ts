@@ -2,6 +2,8 @@ export * from "./envelope.ts";
 export * from "./security.ts";
 export * from "./tui.ts";
 export * from "./event-log.ts";
+export * from "./run-ledger.ts";
+export * from "./budget.ts";
 export * from "./runtime.ts";
 export * from "./pi-tui.ts";
 export * from "./resilience.ts";

@@ -2112,6 +2112,11 @@ function App() {
               <fieldset><legend>要调整哪条音轨？</legend>{ambiguousTracks(targetRequest.text, summary?.tracks ?? []).map(t =>
                 <button key={t.track_id} type="button" onClick={() => send(targetRequest.text.replace(gainTarget(targetRequest.text)![1], () => t.name),
                   false, { track_id: t.track_id, revision: summary!.revision, verify: true })}>{t.name} · {t.track_id}</button>)}</fieldset>}
+            {sync?.ledger?.gap && <p role="status">运行记录有缺口（{sync.ledger.gap}），工程操作仍可继续。</p>}
+            {sync?.diskReopenRequired && <p role="alert">工程写入结果待核对。
+              <button type="button" disabled={!!sync.activeTurnId}
+                onClick={() => void window.desktop.reopen(task.id).catch(e => guide(String(e)))}>重新打开并核对磁盘</button>
+            </p>}
             {sync?.historyNotice && <p role="status">{sync.historyNotice}</p>}
             {guidance && (
               <p role="status">

@@ -382,7 +382,7 @@ test("A15 uncertain, partial and timed-out delegation require current readback w
     assert.equal(memory.snapshot().recovery_required, true);
     await call("music_inspect", "inspect_view", { view: "summary" },
       async () => response({ session_id: "project", revision: 5, tracks: [] }));
-    assert.equal(memory.snapshot().recovery_required, undefined);
+    assert.equal(memory.snapshot().recovery_required, outcome.status === "uncertain" ? true : undefined);
     assert.equal(memory.snapshot().sections[1]?.accompaniment_done, undefined);
   }
 });

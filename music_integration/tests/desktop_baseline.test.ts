@@ -374,3 +374,65 @@ test('Phase 2 timeline, lane merge and undoable performance edits through Lite t
     }
   }
 });
+
+test('Desktop fences task, generation and both revisions and returns the original receipt on retry', async t => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), 'desktop-binding-'));
+  const binary = process.env.HME_BINARY ?? path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine');
+  const service = new MusicService({ workspace, engineKind: 'lite', binary });
+  const old = { MUSIC_SESSION_GENERATION: process.env.MUSIC_SESSION_GENERATION, MUSIC_TASK_ID: process.env.MUSIC_TASK_ID };
+  t.after(async () => {
+    for (const [key, value] of Object.entries(old)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await service.close();
+    await rm(workspace, { recursive: true, force: true });
+  });
+  await service.start();
+  await service.invoke('music_project', { action: 'create', name: 'binding' });
+  const { revision, session_id } = await service.invoke('music_inspect', { view: 'summary' });
+  const engine = service.adapter.desktopHead().engine_revision!;
+  assert.ok(Number.isSafeInteger(engine));
+  process.env.MUSIC_SESSION_GENERATION = 'generation';
+  process.env.MUSIC_TASK_ID = 'task';
+  const input = { action: 'create_track', name: 'once', kind: 'midi', session_id, expected_revision: revision, operation_id: 'write' };
+  const binding = { operation_id: 'write', task_id: 'task', session_generation: 'generation', project_revision: revision, engine_revision: engine };
+  const write = (overrides = {}) => service.invoke('music_arrange', input, undefined, { binding: { ...binding, ...overrides }, event: {} });
+  const code = (value: string) => (error: any) => error.code === value;
+  await assert.rejects(service.invoke('music_arrange', input), code('session_generation_mismatch'));
+  for (const key of ['operation_id', 'task_id', 'session_generation'])
+    await assert.rejects(write({ [key]: 'stale' }), code('session_generation_mismatch'));
+  await assert.rejects(write({ project_revision: revision + 1 }), code('stale_expected_revision'));
+  await assert.rejects(write({ engine_revision: engine + 1 }), code('stale_expected_revision'));
+  const first = await write();
+  assert.deepEqual(await write(), first);
+  assert.equal(service.adapter.getRevision(), revision + 1);
+  assert.equal((await service.adapter.call('session_summary', { include_notes: false })).tracks.length, 1);
+});
+
+test('cancellation stops both nested and outer batch even with stop_on_error disabled', async t => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), 'batch-cancel-'));
+  const binary = process.env.HME_BINARY ?? path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine');
+  const service = new MusicService({ workspace, engineKind: 'lite', binary });
+  t.after(async () => {
+    await service.close();
+    await rm(workspace, { recursive: true, force: true });
+  });
+  await service.start();
+  await service.invoke('music_project', { action: 'create', name: 'batch' });
+  const abort = new AbortController();
+  const call = service.adapter.call.bind(service.adapter);
+  service.adapter.call = async (op, ...args) => {
+    const result = await call(op, ...args);
+    if (op === 'track_create') abort.abort();
+    return result;
+  };
+  const track = (name: string) => ({ op: 'music_arrange', action: 'create_track', kind: 'midi', name });
+  const result = await service.invoke('music_batch', { stop_on_error: false, steps: [
+    { op: 'music_batch', stop_on_error: false, steps: [track('first'), track('inner')] }, track('outer'),
+  ] }, abort.signal);
+  assert.equal(result.partial_failure, true);
+  assert.equal(result.steps[0].response.steps[1].response.error_code, 'turn_cancelled');
+  assert.equal(result.steps[1].response.error_code, 'turn_cancelled');
+  assert.deepEqual((await call('session_summary')).tracks.map((tr: any) => tr.name), ['first']);
+});

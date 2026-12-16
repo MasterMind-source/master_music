@@ -15,6 +15,7 @@ test("Desktop stages private MIDI, fences previews and replays only a lost respo
   const source = path.join(root, "源文件.MIDI");
   const runtime = path.join(root, "runtime");
   const evidence = path.join(root, "midi-requests.jsonl");
+  const bindings = path.join(root, "bindings.jsonl");
   let task;
   t.after(async () => {
     try { await task?.close(); }
@@ -37,7 +38,10 @@ test("Desktop stages private MIDI, fences previews and replays only a lost respo
       const request = JSON.parse(line), args = request.params?.arguments;
       if (request.params?.name === "music_arrange" && ["preview_midi", "import_midi"].includes(args?.action)) {
         appendFileSync(${JSON.stringify(evidence)}, JSON.stringify(args) + "\\n");
-        if (args.action === "import_midi") firstImport ??= request.id;
+        if (args.action === "import_midi") {
+          firstImport ??= request.id;
+          appendFileSync(${JSON.stringify(bindings)}, JSON.stringify(request.params._meta.desktop) + "\\n");
+        }
       }
       child.stdin.write(line + "\\n");
     }).on("close", () => child.stdin.end());
@@ -76,6 +80,12 @@ test("Desktop stages private MIDI, fences previews and replays only a lost respo
   const requests = (await readFile(evidence, "utf8")).trim().split("\n").map(JSON.parse);
   assert.deepEqual(requests.map(request => request.action), ["preview_midi", "preview_midi", "import_midi", "import_midi"]);
   assert.deepEqual(requests[2], requests[3], "lost response replays the exact request");
+  const [first, retry] = (await readFile(bindings, "utf8")).trim().split("\n").map(JSON.parse);
+  assert.deepEqual(first, retry);
+  assert.equal(first.operation_id, requests[2].import_id);
+  assert.ok(first.task_id && first.session_generation);
+  assert.equal(first.project_revision, selected.expected_revision);
+  assert.ok(Number.isSafeInteger(first.engine_revision));
   for (const request of requests) {
     assert.equal(request.staged_ref, ref);
     assert.equal(request.source_sha256, preview.source_sha256);
@@ -88,6 +98,15 @@ test("Desktop stages private MIDI, fences previews and replays only a lost respo
   const summary = await task.summary();
   assert.deepEqual(summary.tracks.map(track => track.track_id), imported.track_ids);
   assert.deepEqual([summary.timeline.bpm, summary.timeline.numerator, summary.timeline.denominator], [100, 7, 8]);
+  assert.equal(task.getSyncState().diskReopenRequired, true);
+  const persisted = () => readFile(path.join(taskRoot, "music_invariants.json"), "utf8").then(JSON.parse);
+  assert.equal((await persisted()).disk_reopen_required, true);
+  await assert.rejects(task.saveProject(), /recovery_required/);
+  const disk = await task.reopen();
+  assert.deepEqual(disk.tracks.map(t => t.track_id), imported.track_ids);
+  assert.equal(task.getSyncState().diskReopenRequired, false);
+  assert.equal((await persisted()).disk_reopen_required, undefined);
+  await task.saveProject();
   const tracks = await task.clips(imported.track_ids[0]);
   assert.equal(tracks.clips[0].notes[0].start, 0);
   assert.equal(tracks.clips[0].notes[1].start, 88);

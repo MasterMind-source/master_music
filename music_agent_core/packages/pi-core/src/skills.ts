@@ -57,6 +57,26 @@ const loadBytes = 8 * 1024;
 const bytes = Buffer.byteLength;
 const midiReference = (skill: { source: SkillSource; id: string }) =>
   skill.source === "project" && /^midi-reference-[a-f0-9]{20}$/.test(skill.id);
+const integral = (skill: SkillDetail) => skill.source === "builtin" || midiReference(skill);
+export type SkillDigest = { offset: number; length: number; sha256: string };
+export function verifySkillContext(context: string, digests: readonly SkillDigest[]) {
+  for (const { offset, length, sha256 } of digests)
+    if (bodyHash(context.slice(offset, offset + length)) !== sha256) throw Error("skill_digest_mismatch");
+}
+export function verifySkillMessages(messages: readonly any[], context: string, digests: readonly SkillDigest[], loads: ReadonlyMap<string, string>) {
+  const text = (m: any) => typeof m.content === "string" ? m.content :
+    m.content?.map?.((p: any) => p.text ?? "").join("") ?? "";
+  if (digests.length) {
+    const marker = messages.find(m => m.role === "user" && text(m).includes(context));
+    if (!marker) throw Error("skill_digest_mismatch");
+    const value = text(marker);
+    verifySkillContext(value.slice(value.indexOf(context)), digests);
+  }
+  for (const [id, hash] of loads) {
+    const entry = [...messages].reverse().find(m => m.role === "toolResult" && m.toolCallId === id && m.toolName === "music_skill");
+    if (!entry || bodyHash(text(entry)) !== hash) throw Error("skill_digest_mismatch");
+  }
+}
 const isId = (id: unknown): id is string => typeof id === "string" && skillId.test(id);
 const isMode = (mode: unknown): mode is SkillMode => mode === "auto" || mode === "pinned" || mode === "off";
 
@@ -379,6 +399,9 @@ export function createTurnSkills(details: readonly SkillDetail[], text: string, 
   const mentions = new Set([...text.matchAll(/(?<![a-zA-Z0-9_$-])\$([a-z0-9][a-z0-9-]{0,63})(?![a-zA-Z0-9_-])/gu)].map(match => match[1]));
   const refs = new Map<string, TurnSkillRef>();
   const explicit = new Set<string>();
+  const digests: SkillDigest[] = [];
+  const loadDigests = new Map<string, string>();
+  const warnings: string[] = [];
   let remaining = disclosureBytes;
   let context = "";
   function append(prefix: string, body: string, partial = true) {
@@ -397,8 +420,10 @@ export function createTurnSkills(details: readonly SkillDetail[], text: string, 
     const pinned = skill.mode === "pinned" || skill.projectPinned;
     if (!pinned && !mentions.has(skill.id)) continue;
     explicit.add(skill.id);
-    if (append((context ? "\n\n" : "") + "Music skill $" + skill.id + " (" + skill.name + ")\n", skill.body, !midiReference(skill)))
+    if (append((context ? "\n\n" : "") + "Music skill $" + skill.id + " (" + skill.name + ")\n", skill.body, !integral(skill))) {
       refs.set(skill.id, { id: skill.id, name: skill.name, via: mentions.has(skill.id) ? "mention" : "pinned" });
+      if (integral(skill)) digests.push({ offset: context.length - skill.body.length, length: skill.body.length, sha256: skill.bodySha256 });
+    } else if (integral(skill)) warnings.push("skill_budget_exhausted: $" + skill.id);
   }
   for (const skill of legacy.filter(item => !skills.some(skill => skill.name === item.name && skill.body === item.body)))
     append((context ? "\n\n" : "") + "Music skill (" + skill.name + ")\n", skill.body);
@@ -411,9 +436,11 @@ export function createTurnSkills(details: readonly SkillDetail[], text: string, 
     catalog = true;
   }
   const loads = new Map<string, number>();
+  verifySkillContext(context, digests);
   let available = turnBytes - bytes(context);
   return {
-    context,
+    context, digests, warnings, loadDigests,
+    verify(messages: readonly any[]) { verifySkillMessages(messages, context, digests, loadDigests); },
     retainLoads(retained: ReadonlyMap<string, number>) {
       for (const [id, oldSize] of loads) {
         const size = Math.min(oldSize, retained.get(id) ?? 0);
@@ -429,7 +456,11 @@ export function createTurnSkills(details: readonly SkillDetail[], text: string, 
       if (action !== "load" || !isId(skill_id) || Object.keys(input).length !== 2) throw Error("invalid_skill_request");
       const skill = eligible.get(skill_id);
       if (!skill || (!skill.allow_implicit_invocation && !explicit.has(skill.id))) throw Error("skill_unavailable");
-      if (midiReference(skill) && bytes(skill.body) > Math.min(loadBytes, available)) throw Error("skill_budget_exhausted");
+      if (integral(skill)) {
+        if (bytes(skill.body) > Math.min(loadBytes, available)) throw Error("skill_budget_exhausted");
+        if (bodyHash(skill.body) !== skill.bodySha256) throw Error("skill_digest_mismatch");
+        loadDigests.set(callId, skill.bodySha256);
+      }
       const body = truncateSkillText(skill.body, Math.min(loadBytes, available));
       if (!body && skill.body) throw Error("skill_budget_exhausted");
       available -= bytes(body);

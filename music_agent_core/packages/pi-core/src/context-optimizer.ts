@@ -2,6 +2,7 @@ import { redactAudioReading } from "../../runtime-core/src/audio-reference.ts";
 import { redactSecretsAndHostPaths } from "../../runtime-core/src/security.ts";
 
 export interface FoldOptions {
+  readonly protectedSkills?: ReadonlyMap<string, string>;
   readonly keepRecentToolTurns?: number;
   readonly contextWindowChars?: number;
   readonly maxSummaryChars?: number;
@@ -712,6 +713,7 @@ export function foldHistoricalToolMessages(messages: readonly any[], options: Fo
   let foldedCount = 0;
   let savedChars = 0;
   const out = messages.map((msg, idx) => {
+    if (msg?.toolName === "music_skill" && options.protectedSkills?.has(msg.toolCallId)) return msg;
     if (msg?.role === "assistant" && Array.isArray(msg.content)) {
       let changed = false;
       const content = msg.content.map((part: any) => {
