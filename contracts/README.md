@@ -4,6 +4,7 @@
 
 ## 当前实现与契约状态
 
+- [五层可迁移架构](../docs/architecture/TRANSFERABLE_ARCHITECTURE.md)说明十工具 MCP、双修订和候选事务，以及 Run Ledger 与业务恢复之间的边界。
 - 已批准的 EIP-001 和 AIP-001 版本见[接口登记索引](interface-index.md)。产品功能版本与契约版本分别维护。
 - 后续增量见[参考曲素材](integration-agent/V39_reference_workflow.md)和[分层编曲与响度校准](integration-agent/V40_learned_arrangement_balance.md)。[开放音色索引](sound-registry/open_sound_index.json)提供共用的音色包元数据。
 

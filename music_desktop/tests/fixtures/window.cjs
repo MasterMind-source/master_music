@@ -9,6 +9,10 @@ const { wireText } = require("./model-response.cjs");
 const { referenceChords } = require("./reference-audio.cjs");
 const { midiImportFixture } = require("./midi-import.cjs");
 app.disableHardwareAcceleration();
+const manual = process.env.DESKTOP_TEST_SCENARIO === "manual"
+  ? require("./manual-screenshots.cjs")
+  : undefined;
+manual?.configure(app);
 
 async function checkNativeAudioIPC(js, task, { wait, click, closeReference, openReference, referenceFile, refRevision }) {
   const { createServer } = require("node:http");
@@ -500,6 +504,12 @@ app.once("browser-window-created", (_event, win) => {
   win.webContents.once("did-finish-load", async () => {
     try {
       const js = (code) => win.webContents.executeJavaScript(code).catch(error => { throw Error(code + '\n' + error.message); });
+      if (manual) {
+        await manual.capture({ app, win, js, resizeWindow });
+        win.close();
+        app.quit();
+        return;
+      }
       assert.equal(
         await js("typeof require + '/' + typeof process"),
         "undefined/undefined",
@@ -2974,6 +2984,11 @@ app.once("browser-window-created", (_event, win) => {
       app.quit();
     } catch (e) {
       console.error(e);
+      if (manual) {
+        // Let Main shut down its engine and worker children before Electron exits.
+        process.emit("SIGTERM");
+        return;
+      }
       app.exit(1);
     }
   });
