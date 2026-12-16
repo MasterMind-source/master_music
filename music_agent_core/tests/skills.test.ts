@@ -1,3 +1,5 @@
+import { parse } from "yaml";
+import { buildCacheStableContext } from "../packages/pi-core/src/context-optimizer.ts";
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -200,4 +202,44 @@ test("a batch with a nested skill load is rejected before capability dispatch", 
   const result = await execute("music_batch", params, { operation: "batch", input: params },
     async () => { throw Error("unexpected capability invocation"); });
   assert.equal(result.error_code, "skill_not_supported_in_batch");
+});
+
+test("20 official skills fit the index and survive folding intact, references require explicit selection", t => {
+  const { project, user } = fixture(t);
+  const root = join(import.meta.dirname, "../skills");
+  const details = createSkillStore(root, project, user).details();
+  assert.equal(details.length, 20);
+  for (const family of ["piano", "genre"])
+    assert.equal(details.filter(s => s.id.startsWith("ref-" + family + "-")).length, 5);
+  const catalog = createTurnSkills(details, "写一首古典吉他曲和钢琴赋格");
+  assert.ok(Buffer.byteLength(catalog.context) <= 2344);
+  assert.equal(catalog.refs().length, 0);
+  for (const skill of details) {
+    const { id, body, bodySha256 } = skill;
+    const markdown = readFileSync(join(root, id, "SKILL.md"), "utf8");
+    assert.ok(Buffer.byteLength(markdown) <= 8192, id);
+    assert.deepEqual(Object.keys(parse(markdown.split(/^---\r?$/m)[1])).sort(),
+      ["allow_implicit_invocation", "category", "description", "id", "name"]);
+    assert.equal(parseSkill(markdown, id).body, body);
+    if (id.startsWith("ref-")) {
+      assert.equal(skill.category, "genre");
+      assert.equal(skill.allow_implicit_invocation, false);
+      assert.doesNotMatch(body, /pitch_class_beats|^\d+\|[a-f0-9]{24}\||^## \d+-\d+/m);
+      assert.ok(!catalog.context.includes("$" + id));
+      assert.throws(() => catalog.load(load(id), "implicit"), /skill_unavailable/);
+    } else {
+      assert.ok(catalog.context.includes("$" + id + " | " + skill.name + " | " + skill.description));
+    }
+    const turn = createTurnSkills(details, "$" + id);
+    assert.deepEqual(turn.warnings, []);
+    assert.equal(turn.digests[0].sha256, bodySha256);
+    assert.ok(turn.context.includes(body));
+    assert.equal(turn.load(load(id), id), body);
+    const result = { role: "toolResult", toolName: "music_skill", toolCallId: id, content: [{ type: "text", text: body }] };
+    const { messages } = buildCacheStableContext([{ role: "system", content: "prompt" }, result], "prompt", undefined,
+      { keepRecentToolTurns: 0, protectedSkills: turn.loadDigests, skillContext: turn.context });
+    turn.verify(messages);
+    assert.throws(() => turn.verify(messages.map(m => m.role === "toolResult"
+      ? { ...m, content: body.slice(1) } : m)), /skill_digest_mismatch/);
+  }
 });

@@ -8,6 +8,7 @@ import { mkdtemp, readFile, readdir, rm, mkdir, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { verifiedSkills } from "./skill-resources.mjs";
 import { promisify } from "node:util";
 const exe = process.argv[2] || process.env.DESKTOP_EXECUTABLE;
 if (!exe) throw Error("Pass the installed application executable");
@@ -60,8 +61,11 @@ async function verifyRuntime() {
     required.add("decoders/ffprobe" + suffix);
     required.add("decoders/LICENSE.txt");
   }
+  const skills = await verifiedSkills(path.join(runtime, "skills"));
+  for (const id of skills.keys()) required.add(`skills/${id}/SKILL.md`);
   for (const entry of manifest.assets) {
-    assert.match(entry.name, /^(?:decoders\/)?[\w.-]+$/u);
+    if (entry.name.startsWith("skills/")) assert.ok(required.has(entry.name), entry.name);
+    else assert.match(entry.name, /^(?:decoders\/)?[\w.-]+$/u);
     assert.ok(entry.name !== "." && entry.name !== "..");
     const asset = path.join(runtime, entry.name);
     assert.equal((await stat(asset)).size, entry.bytes, entry.name);

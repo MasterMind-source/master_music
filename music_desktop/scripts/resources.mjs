@@ -5,13 +5,13 @@ import {
   mkdir,
   rm,
   copyFile,
-  cp,
   rename,
   readFile,
   readdir,
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
+import { verifiedSkills } from "./skill-resources.mjs";
 import { build } from "esbuild";
 import { decoderDirectory } from "../../scripts/environment.mjs";
 import { findSoundFont, soundFontHint, verifyBundledSoundFont } from "../../scripts/soundfont.mjs";
@@ -29,6 +29,7 @@ try {
 const soundFont = findSoundFont();
 if (!soundFont) throw new Error(soundFontHint);
 
+const skills = await verifiedSkills(path.resolve(root, "../music_agent_core/skills"));
 await mkdir(out, { recursive: true });
 const logo = "master_music_logo.png";
 let hasLogo = true;
@@ -42,12 +43,12 @@ try {
   hasLogo = false;
   await rm(path.join(out, logo), { force: true });
 }
-const skillSource = path.resolve(root, "../music_agent_core/skills");
 const skillDestination = path.join(out, "skills");
 await rm(skillDestination, { recursive: true, force: true });
-await cp(skillSource, skillDestination, { recursive: true }).catch(error => {
-  if (error.code !== "ENOENT") throw error;
-});
+for (const [id, data] of skills) {
+  await mkdir(path.join(skillDestination, id), { recursive: true });
+  await writeFile(path.join(skillDestination, id, "SKILL.md"), data);
+}
 const bundledFont = path.join(out, "FluidR3_GM.sf2");
 const bundledLicense = path.join(out, "FluidR3.txt");
 await copyFile(soundFont, bundledFont);
@@ -189,6 +190,7 @@ for (const name of [
   ...(hasLogo ? [logo] : []),
   ...decoderFiles,
   ...amtFiles,
+  ...Array.from(skills.keys(), id => `skills/${id}/SKILL.md`),
   "FluidR3_GM.sf2",
   "FluidR3.txt",
   "mcp.mjs",

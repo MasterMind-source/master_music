@@ -24,6 +24,20 @@ export const skillScopeFilters: { value: SkillScopeFilter; label: string }[] = [
   { value: "enabled", label: "已启用" },
 ];
 
+// Search hints only. A search never pins a skill or grants model access.
+const referenceHints: Record<string, RegExp> = {
+  "ref-piano-classical-sonata": /奏鸣曲|sonata|haydn|海顿钢琴/,
+  "ref-piano-fugue-counterpoint": /钢琴赋格|钢琴对位|三声模仿|mozart|fugue|counterpoint/,
+  "ref-piano-romantic-etude": /琶音练习曲|肖邦|chopin|练习曲|[ée]tude/,
+  "ref-piano-romantic-miniature": /抒情钢琴|钢琴小品|舒曼钢琴|schumann|miniature|träumerei/,
+  "ref-piano-impressionist-color": /印象派|德彪西|debussy|impressionis[mt]/,
+  "ref-genre-baroque-organ": /管风琴|托卡塔|bach|\borgan\b|toccata/,
+  "ref-genre-classical-guitar": /古典吉他|尼龙弦|指弹|carcassi|guitar/,
+  "ref-genre-classical-orchestra": /交响|管弦乐|弦乐切分|mozart|symphon|orchestr/,
+  "ref-genre-satb-hymn": /合唱|圣咏|赞美诗|haydn|satb|hymn|choral/,
+  "ref-genre-romantic-lied": /艺术歌曲|独唱|schumann|\blied(er)?\b|art-song/,
+};
+
 export function filterSkills(
   skills: readonly SkillSummary[],
   query: string,
@@ -39,7 +53,8 @@ export function filterSkills(
     if (scope === "enabled" && s.mode === "off") return false;
     if (!words.length) return true;
     const sourceLabel = s.source === "project" ? "项目" : s.source === "builtin" ? "官方" : "我的";
-    const haystack = `${s.name} ${s.id} $${s.id} ${s.description} ${skillCategoryLabels[s.category]} ${sourceLabel}`.toLowerCase();
-    return words.every((w) => haystack.includes(w));
+    const hint = s.source === "builtin" ? referenceHints[s.id] : undefined;
+    const haystack = `${s.name} ${s.id} $${s.id} ${s.description} ${skillCategoryLabels[s.category]} ${sourceLabel}${hint ? " 参考 reference" : ""}`.toLowerCase();
+    return words.every(w => haystack.includes(w) || hint?.test(w));
   });
 }
