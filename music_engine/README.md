@@ -37,3 +37,32 @@ See `docs/WAVKIT.md` for WavKit registration, playback and residency rules.
 See `docs/SFZ.md` for the supported SFZ syntax and path rules.
 `python3 scripts/wave2_e2e.py` reproduces the two local four-SF2 arrangements;
 large WAVs stay under ignored `.local/wave2/` and are never committed.
+
+### Schema 2.0 mixing
+
+Check `discover().desktop_edit.mix_buses_v1` before sending a
+`desktop_edit` with `action: "mix_composite"`. See the
+[frozen payload and revision contract](../contracts/engine-integration/CANDIDATE_MIX.md).
+Send one patch for all affected tracks and the master. Omitted fields keep
+their values. Each supplied effects or routing list replaces the corresponding
+list, including when empty. The main view uses null transaction fields.
+
+- Omitted return definitions provide wet `reverb` and `delay` buses. Explicit
+  definitions replace both defaults. A post-fader send takes `track_id`
+  (track or return), `bus_id` (return), and `gain_db`. A sidechain takes
+  `source_id` and `target_id`. Its target needs a compressor. Send and
+  detector edges must be acyclic together. An unselected key can drive a
+  detector in a subset export while its audio edges stay disconnected.
+  A nonempty `render_bundle.track_ids` array also scopes the master to those
+  tracks. An empty array requests the full master without individual stems.
+- EQ bands `low`, `band1` through `band4`, and `high` accept `_freq` (Hz),
+  `_q`, `_gain` (dB) and `_type`. Values 0 through 6 select low shelf,
+  peak, high shelf, high pass, low pass, notch and band pass respectively.
+  The compressor accepts `detector_hpf_hz`. The `ms_width` effect accepts
+  `width` and `mono_below_hz`.
+- Automatic tails include paths through returns, with a 60-second cap.
+  Check `tail_truncated` or request `tail_seconds: 0` for exact windows.
+  Schema 1.0 keeps its original Freeverb, limiter and tail calculations.
+- WAV metrics include `ebu_r128`. Integrated loudness is null without a
+  gated 400 ms window. Short clips still report RMS and 4× true peak.
+  Gated silence reports zero loudness range and −120 dBTP.

@@ -266,6 +266,9 @@ pub fn wav_bytes(frames: usize) -> Res<u32> {
         .ok_or("wav_capacity_exceeded".into())
 }
 
+const WRITE_BUFFER: usize = 8192;
+pub(super) const WRITER_BYTES: usize = size_of::<Wav>() + WRITE_BUFFER;
+
 pub struct Wav<'a> {
     stage: state::Stage<'a>,
     writer: BufWriter<File>,
@@ -284,11 +287,11 @@ fn wav_io_error(error: std::io::Error, fallback: &str) -> String {
 }
 
 impl<'a> Wav<'a> {
-    pub fn new(target: &'a state::Target, rate: u32, frames: usize) -> Res<Self> {
+    pub fn new(target: &'a state::Target, rate: u32, frames: usize, modern: bool) -> Res<Self> {
         let bytes = wav_bytes(frames)?;
         let (stage, file) =
             target.stage_with_open_error(|error| wav_io_error(error, "atomic_open_failed"))?;
-        let mut writer = BufWriter::new(file);
+        let mut writer = BufWriter::with_capacity(WRITE_BUFFER, file);
         let byte_rate = rate.checked_mul(8).ok_or("export_failed")?;
         let fields: &[&[u8]] = &[
             b"RIFF",
@@ -313,7 +316,7 @@ impl<'a> Wav<'a> {
             stage,
             writer,
             remaining: frames,
-            metrics: Metrics::new(rate),
+            metrics: Metrics::new(rate, modern),
         })
     }
 
@@ -345,11 +348,16 @@ impl<'a> Wav<'a> {
             .get_ref()
             .sync_all()
             .map_err(|error| wav_io_error(error, "export_failed"))?;
+        if let Some(mut meter) = self.metrics.meter.take() {
+            self.metrics.ebu = meter.report(self.metrics.rms());
+        }
         Ok((self.stage, self.metrics))
     }
 }
 
 pub struct Metrics {
+    meter: Option<super::meter::Meter>,
+    pub ebu: serde_json::Value,
     rate: u32,
     frames: usize,
     peak: f64,
@@ -362,8 +370,10 @@ pub struct Metrics {
     windows: usize,
 }
 impl Metrics {
-    fn new(rate: u32) -> Self {
+    fn new(rate: u32, modern: bool) -> Self {
         Self {
+            meter: modern.then(|| super::meter::Meter::new(rate)),
+            ebu: serde_json::Value::Null,
             rate,
             frames: 0,
             peak: 0.,
@@ -378,6 +388,9 @@ impl Metrics {
     }
     fn add(&mut self, samples: &[[f32; 2]]) -> Res<()> {
         validate_samples(samples)?;
+        if let Some(meter) = &mut self.meter {
+            meter.add(samples);
+        }
         self.frames += samples.len();
         for frame in samples {
             for &sample in frame {
@@ -415,9 +428,13 @@ impl Metrics {
         let db = |v: f64| 20. * v.max(1e-6).log10();
         let peak = db(self.peak);
         let rms = db(self.rms());
-        serde_json::json!({"peak_dbfs":peak,"rms_dbfs":rms,
+        let mut result = serde_json::json!({"peak_dbfs":peak,"rms_dbfs":rms,
             "active_ratio":active as f64/windows.max(1) as f64,"clipping":self.clipped>0,
             "clipped_samples":self.clipped,"silent":active==0,
-            "suggested_gain_db":if active==0 {0.}else{(-3.-peak).min(-18.-rms).clamp(-120.,6.)}})
+            "suggested_gain_db":if active==0 {0.}else{(-3.-peak).min(-18.-rms).clamp(-120.,6.)}});
+        if !self.ebu.is_null() {
+            result["ebu_r128"] = self.ebu.clone();
+        }
+        result
     }
 }

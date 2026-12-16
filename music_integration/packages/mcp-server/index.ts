@@ -27,7 +27,7 @@ const server = new McpServer({ name: 'music-integration', version: '0.2.0' });
 const descriptions: Record<string, string> = {
   music_project: 'Manage projects and timelines. On an empty Lite project, omit a tempo or meter map to preserve it, pass [] to clear it, or supply a replacement starting at beat 0.',
   music_inspect: 'Inspect a project. Use summary with include_clips=true for per-track clip geometry, or clips with track_ids for multiple tracks in project order.',
-  music_mix: 'Update track or master mix. Lite supports attaching, setting and removing delay and stereo chorus. Automation merges by parameter lane. Empty points clear a lane. Gain and pan automation override static settings from their first point onward.',
+  music_mix: 'Update track or master mix. With desktop_edit.mix_buses_v1 use mix_composite for one atomic patch of tracks, sends, returns, sidechains and master. Omitted fields stay unchanged and supplied routing lists replace previous lists. Automation merges by parameter lane. Empty points clear a lane. Gain and pan automation override static settings from their first point onward.',
   music_style: 'Reference bundles: learn_reference_bundle accepts staged_ref with source_sha256 for MIDI. Recompute from preview_id or bundle_id with midi_overrides. Import via import_reference_tracks outside batches.',
   music_arrange: 'Arrange tracks. Outside batches, preview_midi accepts only a task staged_ref and source_sha256 as source. Echo selection, options, preview_id and expected_revision with a new UUID v4 import_id for import_midi. Retry lost responses unchanged.',
   music_revise: 'Revise MIDI. Lite strum, velocity_curve, and groove_shift edit flat tracks and Clips through undoable note transactions.',

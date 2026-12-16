@@ -5,11 +5,13 @@ pub(super) struct Biquad {
     z: [[f64; 2]; 2],
 }
 impl Biquad {
-    fn new(kind: usize, f: f64, db: f64, rate: u32) -> Self {
+    fn new(kind: usize, f: f64, db: f64, rate: u32, q: Option<f64>) -> Self {
         let a = 10f64.powf(db / 40.);
         let w = std::f64::consts::TAU * f.min(rate as f64 * 0.45) / rate as f64;
         let (s, c) = w.sin_cos();
-        let alpha = if kind == 1 {
+        let alpha = if let Some(q) = q {
+            s / (2. * q)
+        } else if kind == 1 {
             s * (std::f64::consts::LN_2 * 0.5 * w / s).sinh()
         } else {
             s / std::f64::consts::SQRT_2
@@ -36,6 +38,20 @@ impl Biquad {
                 2. * ((a - 1.) - (a + 1.) * c),
                 (a + 1.) - (a - 1.) * c - t,
             ),
+            3 => (
+                [(1. + c) * 0.5, -1. - c, (1. + c) * 0.5],
+                1. + alpha,
+                -2. * c,
+                1. - alpha,
+            ),
+            4 => (
+                [(1. - c) * 0.5, 1. - c, (1. - c) * 0.5],
+                1. + alpha,
+                -2. * c,
+                1. - alpha,
+            ),
+            5 => ([1., -2. * c, 1.], 1. + alpha, -2. * c, 1. - alpha),
+            6 => ([alpha, 0., -alpha], 1. + alpha, -2. * c, 1. - alpha),
             _ => (
                 [1. + alpha * a, -2. * c, 1. - alpha * a],
                 1. + alpha / a,
@@ -78,6 +94,7 @@ impl Biquad {
             let y = self.b[0] * x + self.z[ch][0];
             self.z[ch][0] = self.b[1] * x - self.a[0] * y + self.z[ch][1];
             self.z[ch][1] = self.b[2] * x - self.a[1] * y;
+            self.z[ch] = self.z[ch].map(crate::dsp::meter::clean);
             y
         })
     }
@@ -108,34 +125,29 @@ impl Eq {
 
     pub(super) fn filter_count(e: &Effect, rate: u32) -> usize {
         let (hp, lp) = Self::pass_filters(e, rate);
+        Self::bands(e, rate).count() + usize::from(hp) + usize::from(lp)
+    }
+    fn bands(e: &Effect, rate: u32) -> impl Iterator<Item = Biquad> + '_ {
+        let freq = [160., 300., 1000., 2500., 6000., 9000.];
         Self::BAND_KEYS
             .iter()
-            .filter(|&&key| e.parameters[key] != 0.)
-            .count()
-            + usize::from(hp)
-            + usize::from(lp)
-    }
-
-    pub(super) fn new(e: &Effect, rate: u32) -> Self {
-        let freq = [160., 300., 1000., 2500., 6000., 9000.];
-        let bands = Self::BAND_KEYS
-            .iter()
             .enumerate()
-            .filter(|(_, k)| e.parameters[**k] != 0.)
-            .map(|(i, k)| {
-                Biquad::new(
-                    if i == 0 {
-                        0
-                    } else if i == 5 {
-                        2
-                    } else {
-                        1
-                    },
-                    freq[i],
-                    e.parameters[*k],
-                    rate,
-                )
-            });
+            .filter_map(move |(i, key)| {
+                let prefix = key.trim_end_matches("_gain");
+                let get = |name: &str| e.parameters.get(&format!("{prefix}_{name}")).copied();
+                let kind = get("type").map(|v| v as usize).unwrap_or(match i {
+                    0 => 0,
+                    5 => 2,
+                    _ => 1,
+                });
+                let gain = e.parameters[*key];
+                (gain != 0. || kind >= 3).then(|| {
+                    Biquad::new(kind, get("freq").unwrap_or(freq[i]), gain, rate, get("q"))
+                })
+            })
+    }
+    pub(super) fn new(e: &Effect, rate: u32) -> Self {
+        let bands = Self::bands(e, rate);
         let hp = e.parameters.get("hp_freq").copied().unwrap_or(0.);
         let lp = e.parameters.get("lp_freq").copied().unwrap_or(0.);
         let (use_hp, use_lp) = Self::pass_filters(e, rate);

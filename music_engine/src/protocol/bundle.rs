@@ -66,7 +66,11 @@ pub fn render(p: &Project, c: &Catalog, q: &Value) -> Res<Value> {
         .map(String::as_str)
         .zip(&targets)
         .collect::<Vec<_>>();
-    let rendered = renderer::render_wavs(p, c, &outputs, (start, end, tail))?;
+    // The CLI uses [] for a master-only full mix.
+    let subset = (p.schema_version == "2.0" && q["track_ids"].is_array() && ids.len() > 1)
+        .then(|| ids[1..].iter().map(String::as_str).collect());
+    let rendered =
+        renderer::render_selected_wavs(p, c, &outputs, (start, end, tail), None, subset.as_ref())?;
     let tracks: Vec<_> = ids
         .iter()
         .zip(names)

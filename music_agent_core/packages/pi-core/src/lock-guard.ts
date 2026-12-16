@@ -156,10 +156,36 @@ function checkArrangementTracks(memory: MusicInvariantsMemory, tool: string, ran
   return locks.length ? { blocked: true, tool, target: locks[0]!.target, start_bar: start, end_bar: end, locks } : undefined;
 }
 
+export function isMixMutation(name: string, input: Record<string, unknown>): boolean {
+  // A pack can also write gain and pan. Lite applies those defaults unless opted out.
+  if (name === "music_sound") return input.action === "pack_apply" &&
+    typeof input.pack_id === "string" && input.apply_default_mix !== false;
+  return ["music_mix", "music_mix_update", "mix_update", "mix_set", "effect_set", "effect_attach", "effect_remove"].includes(name);
+}
+
+// Only a revision-fenced summary can supply these edges. Never trust a tool's
+// own list of "affected" IDs. A return can itself be another detector source.
+export function mixDependencies(slots: unknown): Map<string, string[]> {
+  const graph = new Map<string, string[]>();
+  if (!slots || typeof slots !== "object") return graph;
+  const { sends, sidechains } = slots as Record<string, unknown>;
+  const link = (source: unknown, target: unknown) => {
+    if (typeof source !== "string" || typeof target !== "string") return;
+    const neighbors = graph.get(source) ?? [];
+    neighbors.push(target);
+    graph.set(source, neighbors);
+  };
+  if (Array.isArray(sends)) for (const edge of sends) link(edge?.track_id ?? edge?.source_id, edge?.bus_id);
+  if (Array.isArray(sidechains)) for (const edge of sidechains)
+    link(edge?.source_id ?? edge?.source_track_id, edge?.target_id ?? edge?.target_track_id);
+  return graph;
+}
+
 function checkSingleMutationLock(
   memory: MusicInvariantsMemory,
   toolName: string,
   params: Record<string, unknown>,
+  dependencies?: ReadonlyMap<string, string[]>,
 ): LockViolationResult | undefined {
   if (projectIndependentOperation(toolName, params)) return undefined;
   const snap = memory.snapshot();
@@ -239,17 +265,29 @@ function checkSingleMutationLock(
     return locks.length ? { blocked: true, tool: toolName, target: locks[0]!.target, start_bar: startBar, end_bar: endBar, locks } : undefined;
   }
 
-  const automationWrite = ["music_mix", "music_mix_update", "mix_update"].includes(toolName) &&
-    params.automation !== undefined;
-  if (automationWrite) {
-    // Replacing a lane can remove earlier points and change its indefinite tail.
-    const target = typeof params.track_id === "string" ? params.track_id : "all";
-    const locks = memory.findOverlappingLocks(target, 0, Infinity);
-    const possible = snap.track_roles[target] === undefined
-      ? snap.locked_scopes.filter(lock => !Object.hasOwn(snap.track_roles, lock.target)) : [];
-    const hits = [...new Set([...locks, ...possible])];
-    return hits.length ? { blocked: true, tool: toolName, target, start_bar: 0,
-      end_bar: Math.max(...hits.map(lock => lock.end_bar)), locks: hits } : undefined;
+  if (isMixMutation(toolName, params) ||
+      toolName === "music_arrange" && action === "setup_from_blueprint") {
+    // Lists replace the old routing, including removed edges. Without a trusted
+    // complete graph in memory we cannot narrow shared or solo changes.
+    const tracks = Array.isArray(params.tracks) ? params.tracks : [];
+    const global = action === "apply_style_mix" || action === "setup_from_blueprint" ||
+      ["master", "dsp", "sends", "returns", "sidechains", "solo"].some(k => params[k] !== undefined) ||
+      tracks.some(t => t?.mix?.solo !== undefined);
+    const ids = toolName === "music_sound" ? Object.keys(params.track_role_map ?? {}) :
+      [params.track_id, ...tracks.map(t => t?.track_id)].filter((v): v is string => typeof v === "string");
+    const affected = new Set(ids);
+    for (const id of affected) for (const target of dependencies?.get(id) ?? []) affected.add(target);
+    const targets = global || !affected.size || affected.has("master") || affected.has("master_bus") ? ["all"] : affected;
+    const hits = new Set<LockedMusicScope>();
+    for (const id of targets) {
+      for (const lock of memory.findOverlappingLocks(id, 0, Infinity)) hits.add(lock);
+      if (!Object.hasOwn(snap.track_roles, id)) {
+        for (const lock of snap.locked_scopes) if (!Object.hasOwn(snap.track_roles, lock.target)) hits.add(lock);
+      }
+    }
+    const locks = [...hits];
+    return locks.length ? { blocked: true, tool: toolName, target: locks[0]!.target, start_bar: 0,
+      end_bar: Math.max(...locks.map(lock => lock.end_bar)), locks } : undefined;
   }
 
   let target: string | undefined;
@@ -298,6 +336,7 @@ export function checkLockedScopeViolation(
   memory: MusicInvariantsMemory | undefined,
   toolName: string,
   params: Record<string, unknown>,
+  dependencies?: ReadonlyMap<string, string[]>,
 ): LockViolationResult | undefined {
   if (!memory) return undefined;
   if (toolName === "music_batch") {
@@ -306,7 +345,7 @@ export function checkLockedScopeViolation(
       for (const step of steps) {
         const stepTool = String(step.op ?? "");
         const hit = stepTool === "music_batch" ? walk(normalizeBatchSteps(step.steps)) :
-          checkSingleMutationLock(memory, stepTool, step) ?? checkSingleMutationLock(projected, stepTool, step);
+          checkSingleMutationLock(memory, stepTool, step, dependencies) ?? checkSingleMutationLock(projected, stepTool, step, dependencies);
         if (hit) return hit;
         if (stepTool === "music_set_timeline" || (stepTool === "music_project" && step.action === "set_timeline")) {
           projected.updateTimeline({
@@ -323,6 +362,6 @@ export function checkLockedScopeViolation(
     };
     return walk(normalizeBatchSteps(params.steps));
   }
-  return checkSingleMutationLock(memory, toolName, params);
+  return checkSingleMutationLock(memory, toolName, params, dependencies);
 }
 

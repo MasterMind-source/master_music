@@ -59,7 +59,7 @@
     {
       "capability_id": "engine.mix.control",
       "availability": "available",
-      "effect_ids": ["eq", "compressor", "reverb", "limiter", "delay", "chorus"],
+      "effect_ids": ["eq", "compressor", "reverb", "limiter", "delay", "chorus", "ms_width"],
       "limitations": [
         "single writer",
         "playback protects writes"

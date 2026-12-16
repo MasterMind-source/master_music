@@ -5,7 +5,7 @@ import type { CapabilityRequest, CapabilityResponse } from "../../integration-po
 import { backingBalance } from "../../music-domain/src/phrase-loop.ts";
 import { currentPhraseReview, phraseWindow } from "./phrase-readback.ts";
 import { normalizeBatchSteps } from "./context-optimizer.ts";
-import { arrangerRange, checkLockedScopeViolation } from "./lock-guard.ts";
+import { arrangerRange, checkLockedScopeViolation, isMixMutation, mixDependencies } from "./lock-guard.ts";
 import { needsRecovery, syncMusicMemoryFromResult } from "./memory-sync.ts";
 import { isReadOnlyMusicTool } from "./tool-read-policy.ts";
 export { isReadOnlyMusicTool } from "./tool-read-policy.ts";
@@ -69,10 +69,10 @@ export function createMusicToolExecutor(
       const isPackApply = (name: string, input: Record<string, unknown>) => name === "music_sound" && input.action === "pack_apply";
       const packApply = isPackApply(tool, params);
       const performanceEdit = tool === "music_revise" && ["strum", "velocity_curve", "groove_shift"].includes(String(params.action));
-      const automationEdit = tool === "music_mix" && params.automation !== undefined;
+      const mixEdit = tool === "music_mix" || tool === "music_mix_update";
       const receiptImport = tool === "music_arrange" && params.action === "import_midi" ||
         tool === "music_style" && params.action === "import_reference_tracks";
-      const explicitOperation = receiptImport || arrangerStage || packApply || performanceEdit || automationEdit;
+      const explicitOperation = receiptImport || arrangerStage || packApply || performanceEdit || mixEdit;
       const suppliedRevision = explicitOperation && typeof params.expected_revision === "number" ? params.expected_revision : undefined;
       const expectedRevision = receiptImport ? suppliedRevision ?? request.expected_revision : request.expected_revision ?? suppliedRevision;
       const operationId = !options.authoritativeIds && explicitOperation && typeof params.operation_id === "string" ? params.operation_id : request.operation_id ?? request.operationId ?? "";
@@ -111,6 +111,19 @@ export function createMusicToolExecutor(
       if (invalidStyle(tool, params) || contains(batchSteps, invalidStyle)) return reply("rejected", "unknown_style_action", "invalid_input");
       if (before.recovery_required && !readOnly && !audioRequest) return rejectRecovery();
       let lock = audioRequest ? undefined : checkLockedScopeViolation(memory, tool, params);
+      let routingRevision: number | undefined;
+      if (!lock && before.locked_scopes.length && (isMixMutation(tool, params) || contains(batchSteps, isMixMutation))) {
+        if (!before.session_id) return reply("rejected", "mix_scope_unverified", "precondition");
+        const read = await invoke({ operation: "inspect_view", operation_id: `${operationId}:mix-scope`,
+          input: { view: "summary", include_notes: false } }).catch(() => undefined);
+        const summary = read?.status === "succeeded" ? capabilityResultBody(read) : undefined;
+        if (!summary || summary.session_id !== before.session_id || typeof summary.revision !== "number" ||
+            summary.revision !== (expectedRevision ?? before.revision ?? summary.revision)) {
+          return reply("rejected", "mix_scope_unverified", "precondition");
+        }
+        routingRevision = summary.revision;
+        lock = checkLockedScopeViolation(memory, tool, params, mixDependencies(summary.mix_buses));
+      }
       const historyAction = params.edit_action === "undo" || params.edit_action === "redo" ? params.edit_action : undefined;
       if (lock && tool === "music_arrange" && params.action === "desktop_edit" &&
           historyAction && typeof params.track_id === "string" && expectedRevision !== undefined &&
@@ -175,6 +188,7 @@ export function createMusicToolExecutor(
       const explicit = typeof params.arranger_id === "string" || before.arranger_explicit === true;
       let active: ActiveArranger | undefined;
       let forwarded = explicitOperation ? { ...request, operation_id: operationId, operationId, expected_revision: expectedRevision } : request;
+      if (routingRevision !== undefined) forwarded = { ...forwarded, expected_revision: routingRevision };
       if (blueprintCall && !before.recovery_required) {
         if (arrangerId || selection.form_id) active = activeArrangerOf(await resolveArrangementStrategy(discovery, selection));
         if (typeof params.arranger_id === "string" && params.arranger_id !== "generic" && active?.mode === "generic") {

@@ -94,6 +94,7 @@ export class EngineAdapter {
   private undoableProjectMerge = false;
   private soundMapping = false;
   private soundCatalogV2 = false;
+  private mixBusesV1 = false;
   private midiRange = false;
   private exportTrackSelection = false;
   private exportCancellation = false;
@@ -223,6 +224,7 @@ export class EngineAdapter {
       const discovery = await this.call('discover');
       this.engineVersion = discovery?.engine_version?.replace(/^music-engine-/, '');
       this.desktopEdits = this.engineKind === 'lite' && discovery?.desktop_edit?.version === 1;
+      this.mixBusesV1 = this.desktopEdits && discovery.desktop_edit.mix_buses_v1 === true;
       this.soundCatalogV2 = this.desktopEdits && discovery.desktop_edit.sound_catalog_v2 === true;
       this.velocityPatch = this.desktopEdits && discovery?.desktop_edit?.velocity_patch === true;
       this.rangePreview = this.desktopEdits && discovery?.desktop_edit?.range_preview === true;
@@ -420,6 +422,7 @@ export class EngineAdapter {
   supportsRangePreview(): boolean { return this.rangePreview; }
   supportsUndoableProjectMerge(): boolean { return this.undoableProjectMerge; }
   supportsUndoableMidiRange(): boolean { return this.undoableMidiRange; }
+  supportsMixBusesV1(): boolean { return this.mixBusesV1; }
   supportsSoundCatalogV2(): boolean { return this.soundCatalogV2; }
   supportsSoundMapping(): boolean { return this.soundMapping; }
 

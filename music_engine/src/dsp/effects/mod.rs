@@ -6,6 +6,7 @@ mod chorus;
 mod delay;
 mod filters;
 mod limiter;
+mod plate;
 mod reverb;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -69,6 +70,11 @@ pub fn specs(id: &str) -> Res<Vec<(&'static str, f64, f64, f64)>> {
             ("blend", 0., 1., 0.35),
             ("enable", 0., 1., 1.),
         ],
+        "ms_width" => vec![
+            ("enable", 0., 1., 1.),
+            ("width", 0., 2., 1.),
+            ("mono_below_hz", 0., 500., 0.),
+        ],
         "limiter" => vec![
             ("enable", 0., 1., 1.),
             ("drive_db", 0., 18., 0.),
@@ -89,7 +95,7 @@ impl Effect {
             effect_id: id.into(),
             uri: match id {
                 "compressor" => "urn:ardour:a-comp".into(),
-                "chorus" | "delay" | "limiter" => format!("urn:music-engine:{id}"),
+                "ms_width" | "chorus" | "delay" | "limiter" => format!("urn:music-engine:{id}"),
                 _ => format!("urn:ardour:a-{id}"),
             },
             bypassed: false,
@@ -97,10 +103,27 @@ impl Effect {
         })
     }
     pub fn set(&mut self, key: &str, value: f64) -> Res<()> {
-        let (_, lo, hi, _) = specs(&self.effect_id)?
-            .into_iter()
-            .find(|s| s.0 == key)
-            .ok_or("effect_parameter_invalid")?;
+        let (lo, hi) = if let Some((_, lo, hi, _)) =
+            specs(&self.effect_id)?.into_iter().find(|s| s.0 == key)
+        {
+            (lo, hi)
+        } else if self.effect_id == "compressor" && key == "detector_hpf_hz" {
+            (0., 2000.)
+        } else if self.effect_id == "eq" {
+            match key.split_once('_') {
+                Some(("low" | "band1" | "band2" | "band3" | "band4" | "high", suffix)) => {
+                    match suffix {
+                        "freq" => (20., 20000.),
+                        "q" => (0.1, 20.),
+                        "type" if value.fract() == 0. => (0., 6.),
+                        _ => return err("effect_parameter_invalid"),
+                    }
+                }
+                _ => return err("effect_parameter_invalid"),
+            }
+        } else {
+            return err("effect_parameter_invalid");
+        };
         if !value.is_finite() || (self.effect_id != "limiter" && !(lo..=hi).contains(&value)) {
             return err("effect_parameter_range");
         }
@@ -119,6 +142,19 @@ impl Effect {
         }
         self.parameters.insert(key.into(), value.clamp(lo, hi));
         Ok(())
+    }
+    pub fn insert_value(v: &Value) -> Res<Self> {
+        if !v.as_object().is_some_and(|m| {
+            m.keys()
+                .all(|k| matches!(k.as_str(), "effect_id" | "uri" | "bypassed" | "parameters"))
+        }) {
+            return err("effect_parameter_invalid");
+        }
+        let e = Self::from_value(v)?;
+        if v.get("uri").is_some_and(|uri| uri != &e.uri) {
+            return err("effect_parameter_invalid");
+        }
+        Ok(e)
     }
     pub fn from_value(v: &Value) -> Res<Self> {
         let mut e = Self::new(string(v, "effect_id")?)?;
@@ -175,7 +211,7 @@ pub fn work_weight(chain: &[Effect], rate: u32) -> usize {
         .map(|e| match canonical(&e.effect_id) {
             "eq" => 1 + usize::from(filters::Eq::filter_count(e, rate) > 3),
             "reverb" => 3,
-            "compressor" | "limiter" => 1,
+            "ms_width" | "compressor" | "limiter" => 1,
             "delay" if e.parameters["blend"] > 0. => {
                 2 + usize::from(
                     ["hp_freq", "lp_freq"]
@@ -210,14 +246,41 @@ fn insert(e: &Effect) -> bool {
         }
 }
 
+pub fn latency(chain: &[Effect], rate: u32) -> usize {
+    if chain.iter().any(|e| active(e) && e.effect_id == "limiter") {
+        (rate as f64 * 0.0025).round() as usize + super::meter::Peak::LATENCY
+    } else {
+        0
+    }
+}
+pub fn modern_tail(chain: &[Effect], rate: u32) -> usize {
+    tail_frames(chain, rate)
+        + chain
+            .iter()
+            .filter(|e| active(e) && e.effect_id == "reverb" && e.parameters["blend"] > 0.)
+            .map(|e| plate::tail(e, rate))
+            .sum::<usize>()
+}
+pub fn modern_state_bytes(chain: &[Effect], rate: u32) -> usize {
+    memory(chain, rate, true)
+}
 pub fn state_bytes(chain: &[Effect], rate: u32) -> usize {
+    memory(chain, rate, false)
+}
+fn memory(chain: &[Effect], rate: u32, modern: bool) -> usize {
     size_of::<Chain>()
+        + if chain.iter().any(|e| active(e) && e.effect_id == "limiter") {
+            limiter::heap_bytes(rate)
+        } else {
+            0
+        }
         + chain
             .iter()
             .filter(|e| insert(e))
             .map(|e| {
                 let heap = match canonical(&e.effect_id) {
                     "eq" => filters::Eq::filter_count(e, rate) * size_of::<filters::Biquad>(),
+                    "reverb" if modern => plate::heap_bytes(e, rate),
                     "reverb" => reverb::heap_bytes(e, rate),
                     "chorus" => chorus::heap_bytes(rate),
                     "delay" => delay::heap_bytes(e, rate),
@@ -228,12 +291,19 @@ pub fn state_bytes(chain: &[Effect], rate: u32) -> usize {
             .sum::<usize>()
 }
 
-fn finite_sample(x: f64) -> f32 {
+fn finite_sample(x: f64, modern: bool) -> f32 {
     // Prevent overflow at the f32 storage boundary even for extreme finite inputs.
-    x.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32
+    let y = x.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32;
+    if !modern || y.is_normal() {
+        y
+    } else {
+        0.
+    }
 }
 
 enum Processor {
+    Plate(Box<plate::Plate>),
+    Width(f64, Option<filters::Biquad>),
     Chorus(chorus::Chorus),
     Eq(filters::Eq),
     Reverb(reverb::Reverb),
@@ -241,63 +311,122 @@ enum Processor {
     Compressor(Compressor),
 }
 pub struct Chain {
+    modern: bool,
     effects: Vec<Processor>,
     output_limiter: Option<limiter::Limiter>,
 }
 impl Chain {
     pub fn new(chain: &[Effect], rate: u32) -> Self {
+        Self::build(chain, rate, false)
+    }
+    pub fn build(chain: &[Effect], rate: u32, modern: bool) -> Self {
         let output_limiter = chain
             .iter()
             .find(|e| active(e) && e.effect_id == "limiter")
-            .map(|e| limiter::Limiter::new(e, rate));
+            .map(|e| {
+                let l = limiter::Limiter::new(e, rate);
+                if modern {
+                    l.true_peak(rate)
+                } else {
+                    l
+                }
+            });
         let mut effects = Vec::with_capacity(chain.iter().filter(|e| insert(e)).count());
         effects.extend(chain.iter().filter(|e| insert(e)).filter_map(|e| {
             match canonical(&e.effect_id) {
                 "eq" => Some(Processor::Eq(filters::Eq::new(e, rate))),
+                "reverb" if modern => Some(Processor::Plate(Box::new(plate::Plate::new(e, rate)))),
+                "ms_width" => Some(Processor::Width(
+                    e.parameters["width"],
+                    (e.parameters["mono_below_hz"] > 0.).then(|| {
+                        filters::Biquad::butterworth(e.parameters["mono_below_hz"], rate, true)
+                    }),
+                )),
                 "reverb" => Some(Processor::Reverb(reverb::Reverb::new(e, rate))),
-                "chorus" => Some(Processor::Chorus(chorus::Chorus::new(e, rate))),
-                "delay" => Some(Processor::Delay(delay::Delay::new(e, rate))),
+                "chorus" => Some(Processor::Chorus(chorus::Chorus::new(e, rate, modern))),
+                "delay" => Some(Processor::Delay(delay::Delay::new(e, rate, modern))),
                 "compressor" => Some(Processor::Compressor(Compressor::new(e, rate))),
                 _ => None,
             }
         }));
         Self {
+            modern,
             effects,
             output_limiter,
         }
     }
 
+    fn validate_block(modern: bool, samples: &mut [[f32; 2]]) -> Res<()> {
+        if !modern {
+            return super::audio_io::validate_samples(samples);
+        }
+        for x in samples.iter_mut().flatten() {
+            if !x.is_finite() {
+                return err("non_finite_audio");
+            }
+            if x.is_subnormal() {
+                *x = 0.;
+            }
+        }
+        Ok(())
+    }
+
     pub fn process(&mut self, samples: &mut [[f32; 2]]) -> Res<()> {
+        self.keyed(samples, None)
+    }
+    pub fn keyed(&mut self, samples: &mut [[f32; 2]], key: Option<&[[f32; 2]]>) -> Res<()> {
+        Self::validate_block(self.modern, samples)?;
+        if let Some(k) = key {
+            if k.len() != samples.len() {
+                return err("invalid_detector_length");
+            }
+            super::audio_io::validate_samples(k)?;
+        }
         for fx in &mut self.effects {
             match fx {
+                Processor::Plate(plate) => plate.process(samples),
+                Processor::Width(width, highpass) => {
+                    for s in samples.iter_mut() {
+                        let [l, r] = s.map(f64::from);
+                        let mid = 0.5 * (l + r);
+                        let mut side = 0.5 * (l - r) * *width;
+                        if let Some(filter) = highpass {
+                            side = filter.process_f64([side, 0.])[0];
+                        }
+                        *s = [
+                            finite_sample(mid + side, true),
+                            finite_sample(mid - side, true),
+                        ];
+                    }
+                }
                 Processor::Eq(eq) => eq.process(samples),
                 Processor::Reverb(reverb) => reverb.process(samples),
                 Processor::Chorus(chorus) => {
-                    super::audio_io::validate_samples(samples)?;
                     chorus.process(samples);
                 }
                 Processor::Delay(delay) => {
-                    super::audio_io::validate_samples(samples)?;
                     delay.process(samples);
                 }
-                Processor::Compressor(compressor) => compressor.process(samples),
+                Processor::Compressor(compressor) => compressor.process(samples, key),
             }
-            super::audio_io::validate_samples(samples)?;
+            Self::validate_block(self.modern, samples)?;
         }
         Ok(())
     }
 
     // The limiter protects the output of the other inserts and the fader.
     pub fn limit_output(&mut self, samples: &mut [[f32; 2]]) -> Res<()> {
+        Self::validate_block(self.modern, samples)?;
         if let Some(limiter) = &mut self.output_limiter {
-            super::audio_io::validate_samples(samples)?;
             limiter.process(samples);
+            Self::validate_block(self.modern, samples)?;
         }
         Ok(())
     }
 }
 
 struct Compressor {
+    hp: Option<filters::Biquad>,
     attack: f64,
     release: f64,
     rms_coeff: f64,
@@ -311,6 +440,10 @@ impl Compressor {
     fn new(e: &Effect, rate: u32) -> Self {
         let p = &e.parameters;
         Self {
+            hp: p
+                .get("detector_hpf_hz")
+                .filter(|&&f| f > 0.)
+                .map(|&f| filters::Biquad::butterworth(f, rate, true)),
             attack: (-1. / (p["attack"] * 0.001 * rate as f64)).exp(),
             release: (-1. / (p["release"] * 0.001 * rate as f64)).exp(),
             rms_coeff: (-1. / (0.01 * rate as f64)).exp(),
@@ -321,14 +454,17 @@ impl Compressor {
             makeup: p["makeup"],
         }
     }
-    fn process(&mut self, samples: &mut [[f32; 2]]) {
-        // Stereo-linked RMS detector with a peak guard and a 6 dB soft knee.
-        for s in samples {
-            let peak = (s[0].abs().max(s[1].abs()) as f64).max(1e-12);
-            self.rms = self.rms_coeff * self.rms
-                + (1. - self.rms_coeff)
-                    * (s[0] as f64 * s[0] as f64 + s[1] as f64 * s[1] as f64)
-                    * 0.5;
+    fn process(&mut self, samples: &mut [[f32; 2]], key: Option<&[[f32; 2]]>) {
+        for (i, s) in samples.iter_mut().enumerate() {
+            let mut x = key.map_or(*s, |k| k[i]).map(f64::from);
+            if let Some(f) = &mut self.hp {
+                x = f.process_f64(x);
+            }
+            let peak = x[0].abs().max(x[1].abs()).max(1e-12);
+            self.rms = super::meter::clean(
+                self.rms_coeff * self.rms
+                    + (1. - self.rms_coeff) * (x[0] * x[0] + x[1] * x[1]) * 0.5,
+            );
             let db = 20. * self.rms.sqrt().max(peak * 0.5).max(1e-12).log10();
             let over = db - self.threshold;
             let wanted = if over <= -3. {
@@ -343,7 +479,7 @@ impl Compressor {
             } else {
                 self.release
             };
-            self.reduction = coeff * self.reduction + (1. - coeff) * wanted;
+            self.reduction = super::meter::clean(coeff * self.reduction + (1. - coeff) * wanted);
             let g = 10f64.powf((self.makeup - self.reduction) / 20.) as f32;
             s[0] *= g;
             s[1] *= g;
@@ -517,5 +653,99 @@ mod tests {
         let mut c = dry.clone();
         process(&[eq, comp], &mut c, 48000);
         assert_eq!(c, dry);
+    }
+}
+
+#[cfg(test)]
+mod modern_tests {
+    use super::*;
+    use crate::dsp::meter::Peak;
+    fn tone(hz: f64) -> Vec<[f32; 2]> {
+        (0..12000)
+            .map(|i| {
+                let v = (std::f64::consts::TAU * hz * i as f64 / 48000.).sin() as f32;
+                [v, -v]
+            })
+            .collect()
+    }
+    fn power(x: &[[f32; 2]]) -> f32 {
+        x[6000..].iter().map(|s| s[0] * s[0]).sum()
+    }
+    #[test]
+    fn parametric_notch_detector_hpf_and_bass_mono() {
+        let mut eq = Effect::new("eq").unwrap();
+        for (k, v) in [("band1_freq", 700.), ("band1_type", 5.), ("band1_q", 8.)] {
+            eq.set(k, v).unwrap();
+        }
+        assert!(eq.set("band2_type", 1.5).is_err());
+        let mut width = Effect::new("ms_width").unwrap();
+        width.set("width", 1.5).unwrap();
+        width.set("mono_below_hz", 200.).unwrap();
+        for (e, stop, pass) in [(eq, 700., 3000.), (width, 20., 3000.)] {
+            for hz in [stop, pass] {
+                let mut s = tone(hz);
+                let input = power(&s);
+                Chain::build(&[e.clone()], 48000, true)
+                    .process(&mut s)
+                    .unwrap();
+                if hz == stop {
+                    assert!(power(&s) < input * 0.001);
+                } else {
+                    assert!(power(&s) > input * 0.98);
+                }
+            }
+        }
+        let mut comp = Effect::new("compressor").unwrap();
+        comp.set("threshold", -20.).unwrap();
+        comp.set("detector_hpf_hz", 300.).unwrap();
+        let mut s = vec![[0.1; 2]; 12000];
+        let mut other = s.clone();
+        Chain::build(&[comp.clone()], 48000, true)
+            .keyed(&mut s, Some(&tone(20.)))
+            .unwrap();
+        Chain::build(&[comp], 48000, true)
+            .keyed(&mut other, Some(&tone(3000.)))
+            .unwrap();
+        assert!(power(&s) > 10. * power(&other));
+    }
+    #[test]
+    fn true_peak_overshoot_budget_and_numerical_safety() {
+        let mut l = Effect::new("limiter").unwrap();
+        l.set("ceiling_db", -3.).unwrap();
+        assert_eq!(
+            state_bytes(&[l.clone()], 192000) - state_bytes(&[], 192000),
+            480 * 16 + 481 * 24
+        );
+        let mut x: Vec<_> = (0..10000)
+            .map(|i| [if i % 4 < 2 { 0.69 } else { -0.69 }; 2])
+            .collect();
+        let mut c = Chain::build(&[l], 48000, true);
+        c.limit_output(&mut x).unwrap();
+        let mut peak = Peak::new(48000);
+        let max = x
+            .iter()
+            .map(|s| peak.step(s.map(f64::from)).1)
+            .fold(0., f64::max);
+        assert!((0.69..=0.715).contains(&max), "{max}");
+        let effects: Vec<_> = [
+            "eq",
+            "compressor",
+            "reverb",
+            "ms_width",
+            "delay",
+            "chorus",
+            "limiter",
+        ]
+        .iter()
+        .map(|id| Effect::new(id).unwrap())
+        .collect();
+        let mut c = Chain::build(&effects, 48000, true);
+        for v in [f32::INFINITY, f32::NAN, f32::NEG_INFINITY] {
+            assert!(c.process(&mut [[v; 2]]).is_err());
+        }
+        let mut samples = vec![[f32::from_bits(1); 2]; 4096];
+        c.process(&mut samples).unwrap();
+        c.limit_output(&mut samples).unwrap();
+        assert!(samples.iter().flatten().all(|x| *x == 0.));
     }
 }

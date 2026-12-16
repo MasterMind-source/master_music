@@ -47,6 +47,7 @@ pub(super) fn tail_frames(e: &Effect, rate: u32) -> usize {
 }
 
 pub(super) struct Chorus {
+    modern: bool,
     buffer: Vec<[f32; 2]>,
     cursor: usize,
     phase: f64,
@@ -60,7 +61,7 @@ pub(super) struct Chorus {
 }
 
 impl Chorus {
-    pub(super) fn new(e: &Effect, rate: u32) -> Self {
+    pub(super) fn new(e: &Effect, rate: u32, modern: bool) -> Self {
         let p = &e.parameters;
         let rate_hz = p["rate_hz"].clamp(0.05, 5.);
         // Keep a margin below the strict limit even if a caller bypasses
@@ -68,6 +69,7 @@ impl Chorus {
         // by angular frequency times depth, so the read position advances.
         let depth_ms = bounded_depth_ms(rate_hz, p["depth_ms"]);
         Self {
+            modern,
             buffer: vec![[0.; 2]; buffer_frames(rate)],
             cursor: 0,
             phase: 0.,
@@ -104,11 +106,15 @@ impl Chorus {
             let dry = sample.map(f64::from);
             // Linear interpolation is a convex average. Keeping the HPF
             // outside the feedback loop bounds each repeat by the feedback gain.
-            self.buffer[self.cursor] =
-                std::array::from_fn(|ch| super::finite_sample(dry[ch] + self.feedback * taps[ch]));
+            self.buffer[self.cursor] = std::array::from_fn(|ch| {
+                super::finite_sample(dry[ch] + self.feedback * taps[ch], self.modern)
+            });
             let wet = self.hp.process_f64(taps);
             *sample = std::array::from_fn(|ch| {
-                super::finite_sample(dry[ch] * (1. - self.blend) + wet[ch] * self.blend)
+                super::finite_sample(
+                    dry[ch] * (1. - self.blend) + wet[ch] * self.blend,
+                    self.modern,
+                )
             });
             self.cursor = (self.cursor + 1) % self.buffer.len();
             self.phase += self.phase_step;
@@ -137,7 +143,7 @@ mod tests {
         let mut tone: Vec<_> = (0..rate)
             .map(|i| [(TAU * hz * f64::from(i) / f64::from(rate)).sin() as f32; 2])
             .collect();
-        Chorus::new(&effect(&[("width", width), ("feedback", 0.)]), rate).process(&mut tone);
+        Chorus::new(&effect(&[("width", width), ("feedback", 0.)]), rate, false).process(&mut tone);
         tone.split_off(rate as usize / 2)
     }
 
@@ -177,7 +183,7 @@ mod tests {
         let effect = effect(&[("rate_hz", 5.), ("depth_ms", 10.), ("width", 1.)]);
         effect.validate().unwrap();
         for rate in [8_000, 44_101, 192_000] {
-            let chorus = Chorus::new(&effect, rate);
+            let chorus = Chorus::new(&effect, rate, false);
             assert!(chorus.phase_step * chorus.depth_frames < MAX_DELAY_SLOPE);
             for phase in [FRAC_PI_2, 3. * FRAC_PI_2] {
                 let delay = chorus.tap_delay(phase);

@@ -254,18 +254,8 @@ impl Project {
         if !matches!(self.schema_version.as_str(), "1.0" | "2.0") {
             return err("unsupported_schema_version");
         }
-        if let Some(slots) = &self.mix_buses {
-            if self.schema_version != "2.0"
-                || !slots.as_object().is_some_and(|m| {
-                    m.iter().all(|(k, v)| match k.as_str() {
-                        "sends" | "returns" | "sidechains" => v == &json!([]),
-                        "master" | "dsp" => v == &json!({}),
-                        _ => false,
-                    })
-                })
-            {
-                return err("unsupported_mix_buses");
-            }
+        if self.schema_version == "1.0" && self.mix_buses.is_some() {
+            return err("unsupported_mix_buses");
         }
         if self.session_id.is_empty() || !(8000..=192000).contains(&self.sample_rate) {
             return err("invalid_project");
@@ -390,6 +380,26 @@ impl Project {
                     return err("invalid_project");
                 }
             }
+        }
+        if self.schema_version == "1.0" {
+            for e in self
+                .tracks
+                .iter()
+                .flat_map(|t| &t.effects)
+                .chain(&self.master.effects)
+            {
+                let base = crate::dsp::effects::specs(&e.effect_id)?;
+                if e.effect_id == "ms_width"
+                    || e.parameters
+                        .keys()
+                        .any(|k| !base.iter().any(|(key, ..)| key == k))
+                {
+                    return err("effect_requires_schema_2");
+                }
+            }
+        }
+        if self.mix_buses.is_some() {
+            crate::dsp::routing::Graph::build(self)?;
         }
         Ok(())
     }

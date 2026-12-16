@@ -228,16 +228,30 @@ function checkCopyScope(tool: string, args: Record<string, any>): void {
   }
 }
 
-function checkBatchSteps(steps: unknown[], explicitCopyTargets = false): void {
+function writesMix(name: string, action: unknown) {
+  return name === 'music_mix' || name === 'music_mix_update' ||
+    name === 'music_arrange' && action === 'setup_from_blueprint';
+}
+
+// Resolve selectors and wrapped arguments once for both preflight and dispatch.
+// A flat field takes precedence. "name" is an argument unless it selects the tool.
+function batchStep(raw: Record<string, any>) {
+  const selector = raw.op ?? raw.tool ?? raw.tool_name;
+  const nested = raw.arguments ?? raw.args ?? raw.params ?? raw.input;
+  const args = { ...nested, ...Object.fromEntries(Object.entries(raw).filter(([key, value]) =>
+    value !== undefined && (key !== 'name' || selector !== undefined))) };
+  return { toolName: selector ?? raw.name, args };
+}
+
+function checkBatchSteps(steps: unknown[], explicitCopyTargets = false): boolean {
+  let containsMix = false;
   const stack = [...steps];
   while (stack.length) {
     const step = stack.pop();
     if (!step || typeof step !== 'object') continue;
-    const raw = step as Record<string, any>;
-    const selected = raw.op ?? raw.tool ?? raw.tool_name ?? raw.name;
-    const args = { ...(raw.arguments ?? raw.args ?? raw.params ?? raw.input),
-      ...Object.fromEntries(Object.entries(raw).filter(([, value]) => value !== undefined)) };
+    const { toolName: selected, args } = batchStep(step);
     if (explicitCopyTargets) checkCopyScope(selected, args);
+    containsMix ||= writesMix(selected, args.action);
     const { steps: nested, action, mode } = args;
     const blocked = audioOperation(selected, { action, mode }) ??
       (selected === 'music_style' && (referenceActions.includes(action) || action === 'import_reference_tracks') ||
@@ -247,6 +261,7 @@ function checkBatchSteps(steps: unknown[], explicitCopyTargets = false): void {
       for (const child of nested) stack.push(child);
     }
   }
+  return containsMix;
 }
 
 const soundboxPolicyFields = {
@@ -2948,17 +2963,7 @@ export class MusicService {
     }
   }
 
-  private async upsertLiteEffect(track_id: string, effect_id: string, parameters: Record<string, number>) {
-    const effect = { track_id, effect_id, parameters, bypassed: false };
-    try {
-      await this.adapter.call('effect_attach', effect);
-    } catch (error) {
-      if (!(error instanceof IntegrationError) || error.code !== 'effect_already_attached') throw error;
-      await this.adapter.call('effect_set', effect);
-    }
-  }
-
-  private async handleArrangeTool(input: any, signal?: AbortSignal): Promise<any> {
+  private async handleArrangeTool(input: any, signal?: AbortSignal, binding?: Record<string, unknown>): Promise<any> {
     switch (input.action) {
       case 'create_track':
         return await this.dispatch('music_create_track', input);
@@ -3116,6 +3121,10 @@ export class MusicService {
           const trackName = role.charAt(0).toUpperCase() + role.slice(1);
           return { role, rp, trackName };
         });
+        const engineKind = this.adapter.getEngineKind();
+        if (!this.adapter.supportsMixBusesV1()) {
+          throw new IntegrationError('unavailable', 'mix_buses_v1_required');
+        }
         await this.adapter.call('timeline_set', { bpm: blueprint.bpm, ...blueprint.meter });
         const created: Array<{ role: string; track_id: string; name: string; sound_id: string; preset_id: string }> = [];
         const roleMap = new Map<string, string>();
@@ -3130,11 +3139,6 @@ export class MusicService {
             preset_id: rp.preset_id,
             allow_fallback: true,
           });
-          await this.adapter.call('mix_set', {
-            track_id: tr.track_id,
-            gain_db: rp.volume_db,
-            pan: rp.pan,
-          });
           created.push({
             role,
             track_id: tr.track_id,
@@ -3144,46 +3148,26 @@ export class MusicService {
           });
         }
         let soundboxMixApplied: { tracks_updated: number; reverbs_attached: number } | undefined;
-        if (input.apply_soundbox_mix === true) {
-          const engineKind = this.adapter.getEngineKind();
-          const profile = input.soundbox_mix_profile ?? 'v31_basic';
-          const mixPlan = buildSoundboxMixPlan(arrangement_spec, created.map(({ role, track_id }) => ({ role, track_id, channel: 0 })), blueprint,
-            { engineKind, profile });
-          let reverbsAttached = 0;
-          for (const mix of mixPlan.tracks) {
-            await this.adapter.call('mix_set', { track_id: mix.track_id, pan: mix.pan });
-            if (engineKind !== 'lite') continue;
-            if (profile === 'v32_glued') {
-              if (mix.eq) await this.upsertLiteEffect(mix.track_id, 'eq', mix.eq);
-              if (mix.reverb) {
-                await this.upsertLiteEffect(mix.track_id, 'reverb', { ...mix.reverb });
-                reverbsAttached += 1;
-              }
-            } else if (mix.reverb) {
-              await this.adapter.call('effect_attach', { track_id: mix.track_id, effect_id: 'reverb' });
-              for (const [parameter, value] of Object.entries(mix.reverb)) {
-                await this.adapter.call('effect_set', { track_id: mix.track_id, effect_id: 'reverb', parameter, value });
-              }
-              reverbsAttached += 1;
-            }
-          }
-          if (engineKind === 'lite' && mixPlan.master_compressor && mixPlan.master_limiter) {
-            await this.upsertLiteEffect('master', 'compressor', mixPlan.master_compressor);
-            await this.upsertLiteEffect('master', 'limiter', mixPlan.master_limiter);
-            const { effects } = await this.adapter.call('effect_query', { track_id: 'master' });
-            const chain: Array<{ effect_id: string }> = effects;
-            const compressorIndex = chain.findIndex(({ effect_id }) => effect_id === 'compressor');
-            const limiterIndex = chain.findIndex(({ effect_id }) => effect_id === 'limiter');
-            if (limiterIndex < compressorIndex) {
-              // Updating an existing effect keeps its position. Move the limiter in one write.
-              const [limiter] = chain.splice(limiterIndex, 1);
-              await this.adapter.call('project_apply', {
-                mode: 'merge', project: { master: { effects: [...chain, limiter] } },
-              });
-            }
-          }
-          soundboxMixApplied = { tracks_updated: mixPlan.tracks.length, reverbs_attached: reverbsAttached };
+        const plan = input.apply_soundbox_mix ? buildSoundboxMixPlan(arrangement_spec,
+          created.map(({ role, track_id }) => ({ role, track_id, channel: 0 })), blueprint,
+          { engineKind, profile: input.soundbox_mix_profile ?? 'v31_basic' }) : undefined;
+        const tracks = created.map(({ track_id }, index) => {
+          const { rp } = trackPlans[index]!;
+          const mix = plan?.tracks[index];
+          return { track_id, mix: { gain_db: rp.volume_db, pan: mix?.pan ?? rp.pan },
+            ...(mix && { effects: replaceMixEffects([], { eq: mix.eq, reverb: mix.reverb && { ...mix.reverb } }) }) };
+        });
+        let master;
+        if (plan?.master_limiter || plan?.master_compressor) {
+          const { effects } = await this.adapter.call('effect_query', { track_id: 'master' });
+          master = { effects: replaceMixEffects(effects, {
+            ...(plan.master_compressor && { compressor: plan.master_compressor }),
+            ...(plan.master_limiter && { limiter: plan.master_limiter }),
+          }) };
         }
+        await this.compositeMix({ operation_id: input.operation_id }, { tracks, master }, binding, true);
+        if (plan) soundboxMixApplied = { tracks_updated: tracks.length,
+          reverbs_attached: plan.tracks.filter(t => t.reverb).length };
         this.setupBlueprints.set(sessionId, {
           blueprint: structuredClone(blueprint),
           arrangementSpec: structuredClone(arrangement_spec),
@@ -3640,7 +3624,28 @@ export class MusicService {
       ...(changed_notes ? {} : { no_op_reason: 'no_changed_notes' }) };
   }
 
-  private async handleMixTool(input: any): Promise<any> {
+  private async compositeMix(input: any, payload: Record<string, unknown>, binding?: Record<string, unknown>, setup = false) {
+    if (!this.adapter.supportsMixBusesV1()) throw new IntegrationError('unavailable', 'mix_buses_v1_required');
+    const project_revision = this.adapter.getRevision();
+    const { revision } = await this.adapter.call('session_summary', { include_notes: false });
+    // A direct desktop edit must still match the trusted head after style lookup.
+    // Setup and nested batch steps may already have advanced their own head.
+    if (binding && binding.operation_id === input.operation_id && !setup &&
+        (binding.engine_revision !== revision || binding.project_revision !== project_revision)) {
+      throw new IntegrationError('conflict', 'stale_expected_revision');
+    }
+    return this.adapter.call('desktop_edit', {
+      action: 'mix_composite', payload, expected_revision: revision, engine_revision: revision, project_revision,
+      task_id: binding?.task_id, session_generation: binding?.session_generation, operation_id: input.operation_id,
+      candidate_revision: binding?.candidate_revision ?? null, txn_id: binding?.txn_id ?? null,
+    }, input.expected_revision ?? project_revision);
+  }
+
+  private async handleMixTool(input: any, binding?: Record<string, unknown>): Promise<any> {
+    if (input.action === 'mix_composite') {
+      const { tracks, sends, returns, sidechains, master, dsp } = input;
+      return this.compositeMix(input, { tracks, sends, returns, sidechains, master, dsp }, binding);
+    }
     if (input.action === 'apply_style_mix') {
       if (input.automation !== undefined) throw new IntegrationError('invalid_input', 'automation_requires_mix_update');
       const profile = await this.styles.get(input.style_id);
@@ -3650,16 +3655,14 @@ export class MusicService {
         const role = tr.role ?? this.roleMaps.get(sum.session_id)?.get(tr.track_id) ?? inferRoleFromTrack(tr);
         const rp = profile.role_profiles[role === 'unknown' ? 'harmony' : role];
         if (!rp) continue;
-        await this.adapter.call('mix_set', {
-          track_id: tr.track_id,
-          gain_db: rp.volume_db,
-          pan: rp.pan,
-        });
         applied.push({ track_id: tr.track_id, role, volume_db: rp.volume_db, pan: rp.pan });
       }
+      if (applied.length) await this.compositeMix(input, {
+        tracks: applied.map(({ track_id, volume_db, pan }) => ({ track_id, mix: { gain_db: volume_db, pan } })),
+      }, binding);
       return this.sandbox.sanitize({ style_id: profile.style_id, applied });
     }
-    return await this.dispatch('music_mix_update', input);
+    return await this.dispatch('music_mix_update', input, undefined, binding);
   }
 
   private async handleAuditionRenderTool(input: any): Promise<any> {
@@ -3781,7 +3784,7 @@ export class MusicService {
       ? blueprintEntry?.blueprint.sections.find((section) => section.id === input.section_id)
       : undefined;
     if (input.section_id && !selectedSection) throw new IntegrationError('invalid_input', 'stem_audit_section_not_found');
-    const maxBeat = Math.max(4, ...(summary.tracks ?? []).map((track: any) => Number(track.beat_range?.end ?? 0)));
+    const maxBeat = Math.max(4, ...(summary.tracks ?? []).map((track: any) => Number(track.beat_range?.end ?? secondsBeat(timeline, (track.sample_range?.end ?? 0) / timeline.sample_rate))));
     const range = selectedSection
       ? rangeToSamples(timeline, { start_bar: selectedSection.start_bar, end_bar: selectedSection.end_bar })
       : rangeToSamples(timeline, {
@@ -3803,7 +3806,15 @@ export class MusicService {
     const budget = policyFromInput === undefined ? spec?.soundbox_budget : undefined;
     const tracks = (summary.tracks ?? []).filter((track: any) => track.kind === 'midi' &&
       (!input.track_ids?.length || input.track_ids.includes(track.track_id)));
-    if (input.track_ids?.length && !tracks.length) {
+    const selected = (id: string) => !input.track_ids?.length || input.track_ids.includes(id);
+    const audioTracks: TrackSummary[] = summary.tracks.filter((t: TrackSummary) => t.kind === 'audio' && selected(t.track_id));
+    const returnIds = new Set<string>((summary.mix_buses?.sends ?? []).map((s: { bus_id: string }) => s.bus_id));
+    const extraStems = [
+      ...audioTracks.map(t => ({ track_id: t.track_id, role: t.role || 'audio', kind: 'audio', muted: t.mix?.mute })),
+      ...[...returnIds].filter(selected).map(track_id => ({ track_id, role: 'return', kind: 'return',
+        muted: summary.mix_buses?.returns?.find((r: { bus_id: string }) => r.bus_id === track_id)?.mute ?? false })),
+    ];
+    if (input.track_ids?.length && !tracks.length && !extraStems.length) {
       throw new IntegrationError('invalid_input', 'no_matching_midi_tracks');
     }
     if (Object.keys(input.phrase_roles ?? {}).some(id => !tracks.some((t: TrackSummary) => t.track_id === id)))
@@ -3835,15 +3846,19 @@ export class MusicService {
     const blockingFlags = new Set<string>();
     const warnings = new Set<string>();
     const stems: any[] = [];
+    // Keep all measurements on the same interval, independent of automatic export tails.
+    const crop = this.adapter.supportsMixBusesV1() ? { tail_seconds: 0 } : {};
+    let ebu: { integrated_lufs: number | null; lra_lu: number; true_peak_dbtp: number; rms_dbfs: number } | undefined;
     let masterAudio: ReturnType<typeof analyzeWavBuffer>;
     let ensemble: Record<string, unknown> | undefined;
     try {
       checkAuditCancellation(signal);
       // Ardour renders stems through temporary solo state. Capture the full mix before changing it.
       const masterPath = path.join(directory, 'master.wav');
-      await this.adapter.call('export_wav', {
-        path: masterPath, start_samples: range.start_samples, end_samples: range.end_samples,
+      const master = await this.adapter.call('export_wav', {
+        ...crop, path: masterPath, start_samples: range.start_samples, end_samples: range.end_samples,
       }, undefined, onLateSettlement);
+      ebu = master?.ebu_r128;
       masterAudio = analyzeWavBuffer(await fs.readFile(masterPath));
       if (masterAudio.peak_dbfs >= -0.3) blockingFlags.add('master_clipping');
 
@@ -3851,14 +3866,14 @@ export class MusicService {
         checkAuditCancellation(signal);
         if (item.activity.planned_tacet) {
           stems.push({
-            track_id: item.track.track_id, role: item.role,
+            track_id: item.track.track_id, kind: 'midi', role: item.role,
             ...analyzeStemAudibility(item.activity, item.balance),
           });
           continue;
         }
         const file = path.join(directory, `${safeSlug(item.track.track_id)}.wav`);
         await this.adapter.call('export_stem', {
-          path: file, track_id: item.track.track_id,
+          ...crop, path: file, track_id: item.track.track_id,
           start_samples: range.start_samples, end_samples: range.end_samples,
         }, undefined, onLateSettlement);
         if (this.adapter.getEngineKind() === 'ardour') {
@@ -3910,7 +3925,7 @@ export class MusicService {
         if (result.status === 'under_target' && ['lead', 'bass', 'harmony'].includes(item.role)) blockingFlags.add('stem_inaudible');
         if (analysis.peak_dbfs > -1) warnings.add('stem_hot_headroom');
         stems.push({
-          track_id: item.track.track_id, role: item.role, sound_binding: item.track.sound_binding,
+          track_id: item.track.track_id, kind: 'midi', role: item.role, sound_binding: item.track.sound_binding,
           note_evidence, ...analysis,
           target_relative_rms_db: item.balance.target_relative_rms_db,
           volume_db: item.track.mix?.volume_db, muted: item.track.mix?.mute,
@@ -3938,6 +3953,18 @@ export class MusicService {
           } : {}),
         };
       }
+      const duration = (range.end_samples - range.start_samples) / timeline.sample_rate;
+      for (const [index, target] of extraStems.entries()) {
+        checkAuditCancellation(signal);
+        const file = path.join(directory, `extra-${index}.wav`);
+        await this.adapter.call('export_stem', { ...crop, path: file, track_id: target.track_id,
+          start_samples: range.start_samples, end_samples: range.end_samples }, undefined, onLateSettlement);
+        const analysis = analyzeStemSignal(await fs.readFile(file), {
+          planned_tacet: false, note_count: 0, windows_seconds: [[0, duration]],
+        });
+        if (analysis.peak_dbfs > -1) warnings.add('stem_hot_headroom');
+        stems.push({ ...target, ...analysis, status: analysis.peak_dbfs <= -100 ? 'silent_signal' : 'audible' });
+      }
     } finally {
       await fs.rm(directory, { recursive: true, force: true }).catch(() => {});
       if (lateRender) await fs.rm(directory, { recursive: true, force: true }).catch(() => {});
@@ -3953,7 +3980,8 @@ export class MusicService {
       master_audio: masterAudio ? {
         peak_dbfs: masterAudio.peak_dbfs, rms_dbfs: masterAudio.rms_dbfs,
         duration_seconds: masterAudio.duration_seconds, sha256: masterAudio.sha256,
-        k_weighted_lufs: masterAudio.k_weighted_lufs, spectrum_bands: masterAudio.spectrum_bands,
+        ...(ebu && { ebu_r128: ebu }),
+        k_weighted_lufs: ebu ? ebu.integrated_lufs : masterAudio.k_weighted_lufs, spectrum_bands: masterAudio.spectrum_bands,
         spectral_centroid_hz: masterAudio.spectral_centroid_hz, stereo_width: masterAudio.stereo_width,
       } : null,
       stems, band_overlap: stemBandOverlap(stems.filter(stem => stem.spectrum_bands)),
@@ -4019,7 +4047,7 @@ export class MusicService {
       }
       signal?.throwIfAborted();
       try {
-        const result = await this.execute(name, input, signal);
+        const result = await this.execute(name, input, signal, binding);
         const artifact = result?.artifact_sha256 ?? result?.artifact?.sha256 ?? result?.sha256;
         if (typeof artifact === 'string' && /^[a-f0-9]{64}$/.test(artifact)) event.artifact_sha256 = artifact;
         if (typeof result?.checkpoint_id === 'string')
@@ -4269,7 +4297,7 @@ export class MusicService {
     }
   }
 
-  private async execute(name: string, input: any, signal?: AbortSignal): Promise<any> {
+  private async execute(name: string, input: any, signal?: AbortSignal, binding?: Record<string, unknown>): Promise<any> {
     try {
       const parsed = parseToolInput(name, input);
       if ((parsed.pitch_bend !== undefined || parsed.action === 'pitch_bend_curve' ||
@@ -4279,7 +4307,7 @@ export class MusicService {
         throw new IntegrationError('unavailable', 'pitch_bend_unavailable');
       }
       if (this.opts.explicitCopyTargets) checkCopyScope(name, parsed);
-      if (name === 'music_batch') checkBatchSteps(parsed.steps, this.opts.explicitCopyTargets);
+      const mixWrite = name === 'music_batch' ? checkBatchSteps(parsed.steps, this.opts.explicitCopyTargets) : writesMix(name, parsed.action);
       if (name === 'music_style' && referenceActions.includes(parsed.action)) return await this.handleStyleTool(parsed, signal);
       const currentSession = this.currentSessionId();
       const lifecycle = lifecycleAction(name, parsed.action);
@@ -4305,9 +4333,15 @@ export class MusicService {
         name === 'music_style' && parsed.action === 'import_reference_tracks';
       const revisionBound = receiptImport || arrangerStage ||
         name === 'music_revise' && ['range_replace', 'pitch_bend_curve', 'connect_phrase', ...performanceActions].includes(parsed.action) ||
-        ['music_mix', 'music_mix_update'].includes(name) && parsed.automation !== undefined ||
+        ['music_mix', 'music_mix_update'].includes(name) ||
         name === 'music_arrange' && ['desktop_edit', 'adjust_velocity', 'apply_bass_preview'].includes(parsed.action);
-      const signature = key ? requestSignature(revisionBound
+      const signature = key && mixWrite ? crypto.createHash('sha256').update(requestSignature({
+        name, scope, operation_id, expected_revision, payload,
+        task_id: binding?.task_id, session_generation: binding?.session_generation,
+        project_revision: binding?.project_revision ?? expected_revision ?? null,
+        engine_revision: binding?.engine_revision ?? null, txn_id: binding?.txn_id ?? null,
+        candidate_revision: binding?.candidate_revision ?? null,
+      })).digest('hex') : key ? requestSignature(revisionBound
         ? [name, scope, expected_revision, payload]
         : [name, ['open', 'reopen'].includes(lifecycle ?? '') ? session_id : undefined, payload]) : '';
       const cached = key && !recovering ? this.arrangerOperations.get(key) ?? this.operationCache.get(key) : undefined;
@@ -4342,13 +4376,16 @@ export class MusicService {
           this.operationCache.set(key, entry);
         }
       };
+      if (mixWrite && (binding?.txn_id != null || binding?.candidate_revision != null)) {
+        throw new IntegrationError('unavailable', 'candidate_unavailable');
+      }
       const initialRevision = this.adapter.getRevision();
       try {
         if (!recovering && !receiptImport && (tracksWrites || name === 'music_analyze' || name === 'music_sound' && parsed.action === 'capabilities'))
           this.adapter.checkRevision(expected_revision);
         const dispatched = recovering
           ? await this.recoverProject(lifecycle!, session_id, parsed.project_ref)
-          : await this.dispatch(name, parsed, signal);
+          : await this.dispatch(name, parsed, signal, binding);
         // Use the adapter revision exposed by summary, including after reopening persisted projects.
         const currentRevision = this.adapter.getRevision();
         const midiWrite = ['music_midi_edit', 'music_midi_range_replace', 'music_revise'].includes(name) ||
@@ -4394,8 +4431,7 @@ export class MusicService {
 
   private markBatchPackReplays(requests: any[], responses: any[]) {
     for (const { index, response } of responses) {
-      const { op, tool, name, action, steps } = requests[index];
-      const toolName = op ?? tool ?? name;
+      const { toolName, args: { action, steps } } = batchStep(requests[index]);
       if (toolName === 'music_sound' && action === 'pack_apply' && response.idempotent_replay === false) {
         response.idempotent_replay = true;
       }
@@ -4475,7 +4511,7 @@ export class MusicService {
     }
   }
 
-  private async dispatch(name: string, input: any, signal?: AbortSignal): Promise<any> {
+  private async dispatch(name: string, input: any, signal?: AbortSignal, binding?: Record<string, unknown>): Promise<any> {
     switch (name) {
       // --- V2.1 High-Cohesion Composite Tools ---
       case 'music_project':
@@ -4557,11 +4593,11 @@ export class MusicService {
       case 'music_style':
         return await this.handleStyleTool(input, signal);
       case 'music_arrange':
-        return await this.handleArrangeTool(input, signal);
+        return await this.handleArrangeTool(input, signal, binding);
       case 'music_revise':
         return await this.handleSemanticRevise(input);
       case 'music_mix':
-        return await this.handleMixTool(input);
+        return await this.handleMixTool(input, binding);
       case 'music_audition_render':
         return await this.handleAuditionRenderTool(input);
       case 'music_analyze': {
@@ -4821,6 +4857,20 @@ export class MusicService {
         if (input.effect?.effect_id === 'chorus' && (!lite || !this.adapter.supportsChorus())) {
           throw new IntegrationError('unsupported', 'chorus_requires_lite', false, 'Use a Lite engine with chorus support.');
         }
+        const hasMix = [input.volume_db, input.pan, input.mute, input.solo].some(value => value !== undefined);
+        if (input.automation && input.effect) throw new IntegrationError('invalid_input', 'automation_and_effect_require_separate_updates');
+        if (lite && this.adapter.supportsMixBusesV1() && (hasMix || input.effect || input.automation)) {
+          const { track_id, effect, automation } = input;
+          const master = track_id === 'master' || track_id === 'master_bus';
+          if (master && automation) throw new IntegrationError('invalid_input', 'invalid_automation_track');
+          const patch = {
+            mix: { gain_db: input.volume_db, pan: input.pan, mute: input.mute, solo: input.solo },
+            ...(effect && { effect: { action: effect.action, effect_id: effect.effect_id, parameters: effect.params } }),
+          };
+          const receipt = await this.compositeMix(input, master ? { master: patch } :
+            { tracks: [{ track_id, ...patch, automation }] }, binding);
+          return master ? receipt.master : receipt.tracks[0];
+        }
         if (input.automation !== undefined) {
           if (!lite) throw new IntegrationError('unsupported', 'automation_requires_lite');
           if (input.effect) throw new IntegrationError('invalid_input', 'automation_and_effect_require_separate_updates');
@@ -4834,6 +4884,7 @@ export class MusicService {
         if (!lite && (params.length > 1 || params.some(key => ['hp_freq', 'lp_freq', 'damping', 'pre_delay_ms'].includes(key)))) {
           throw new IntegrationError('unsupported', 'effect_params_require_lite', false, 'Use Lite for multiple effect parameters or for hp_freq, lp_freq, damping, and pre_delay_ms.');
         }
+        if (hasMix && input.effect) throw new IntegrationError('unavailable', 'mix_buses_v1_required');
         let r: any;
         if (input.volume_db !== undefined || input.pan !== undefined || input.mute !== undefined || input.solo !== undefined) {
           r = await this.adapter.call(
@@ -5023,11 +5074,9 @@ export class MusicService {
             steps.push({ index, response: { status: 'rejected', error_code: 'turn_cancelled', retryable: false } });
             break;
           }
-          const toolName = st.op ?? st.tool ?? st.name;
-          // The legacy name selector shares a field with tool arguments such as a track name.
-          const args = st.op || st.tool ? st : { ...st, name: undefined };
+          const { toolName, args } = batchStep(st);
           try {
-            const response = await this.execute(toolName, args, signal);
+            const response = await this.execute(toolName, args, signal, binding);
             steps.push({ index, response });
             if (response?.partial_failure) failedStepIndexes.push(index);
             else completedStepIndexes.push(index);
@@ -5498,7 +5547,15 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
   }),
   music_mix: z.object({
     ...base,
-    action: z.enum(['update', 'apply_style_mix']).default('update'),
+    action: z.enum(['update', 'apply_style_mix', 'mix_composite']).default('update'),
+    tracks: z.array(z.object({ track_id: id, mix: z.record(z.unknown()).optional(),
+      effects: z.array(z.record(z.unknown())).optional() }).strict()).max(64).optional(),
+    sends: z.array(z.object({ track_id: id, bus_id: id, gain_db: z.number().min(-120).max(6) }).strict()).max(512).optional(),
+    returns: z.array(z.object({ bus_id: id, effects: z.array(z.record(z.unknown())),
+      gain_db: z.number().optional(), pan: z.number().optional(), mute: z.boolean().optional() }).strict()).max(16).optional(),
+    sidechains: z.array(z.object({ source_id: id, target_id: id }).strict()).max(81).optional(),
+    master: z.record(z.unknown()).optional(),
+    dsp: z.object({ version: z.literal(1).optional() }).strict().optional(),
     track_id: id.optional(),
     style_id: z.string().optional(),
     automation: automationLanes,
@@ -5509,7 +5566,7 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
     effect: z
       .object({
         action: z.enum(['attach', 'set', 'remove']),
-        effect_id: id.describe('Effect ID. Lite supports delay with millisecond timing and stereo chorus.'),
+        effect_id: id.describe('Lite EQ hp_freq/lp_freq, low/band1..4/high _freq/_q/_type/_gain, reverb damping/pre_delay_ms, compressor detector_hpf_hz, ms_width width/mono_below_hz, delay, chorus, limiter.'),
         params: z.record(z.unknown()).optional(),
       })
       .optional(),
@@ -5691,6 +5748,13 @@ export function parseToolInput(name: string, input: unknown): any {
   }
   const args = parsed.data;
   const action = args.action ?? args.mode;
+  if (name === 'music_mix') {
+    const routing = ['tracks', 'sends', 'returns', 'sidechains', 'master', 'dsp'].some(k => args[k] !== undefined);
+    if (routing !== (action === 'mix_composite') || routing &&
+        ['track_id', 'volume_db', 'pan', 'mute', 'solo', 'automation', 'effect', 'style_id'].some(k => args[k] !== undefined)) {
+      throw new IntegrationError('invalid_input', 'invalid_mix_composite');
+    }
+  }
   if (name === 'music_audition_render' && args.track_ids !== undefined &&
       (args.track_id !== undefined || !['export_wav', 'export_all_stems', 'export_midi'].includes(action))) {
     throw new IntegrationError('invalid_input', 'invalid_track_ids');

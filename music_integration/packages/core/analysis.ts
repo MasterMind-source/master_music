@@ -420,6 +420,7 @@ function signalMetrics(wav: WavSamples, active: BeatWindow[], allowShort: boolea
   const gated: number[] = [];
   const gate = 10 ** ((-70 + 0.691) / 10);
   let window = 0, activeCount = 0, activePower = 0, blockPower = 0, runningPower = 0;
+  let leftEnergy = 0, rightEnergy = 0, cross = 0;
   let leftRightPower = 0, sidePower = 0, peak = 0, rawPower = 0, activeRawPower = 0;
   for (let i = 0; i < wav.frames; i++) {
     let energy = 0, frameRawPower = 0;
@@ -445,11 +446,17 @@ function signalMetrics(wav: WavSamples, active: BeatWindow[], allowShort: boolea
       activeRawPower += frameRawPower;
     }
     if (wav.channels >= 2) {
+      leftEnergy += l * l;
+      rightEnergy += r * r;
+      cross += l * r;
       leftRightPower += (l ** 2 + r ** 2) / 2;
       sidePower += ((l - r) / 2) ** 2;
     }
   }
   const mean = (values: number[]) => values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : 0;
+  // Dynamics use the spread of audible 400 ms windows, distinct from 3 s EBU LRA.
+  gated.sort((a, b) => a - b);
+  const percentile = (p: number) => gated[Math.round((gated.length - 1) * p)]!;
   const relativeGate = mean(gated) / 10;
   const integrated = allowShort && wav.frames < block ? runningPower / Math.max(1, wav.frames)
     : mean(gated.filter(value => value >= relativeGate));
@@ -458,6 +465,8 @@ function signalMetrics(wav: WavSamples, active: BeatWindow[], allowShort: boolea
     peak_dbfs: linearToDbfs(peak),
     rms_dbfs: linearToDbfs(wav.totalSamples ? Math.sqrt(rawPower / wav.totalSamples) : 0),
     integrated_lufs: lufs(integrated),
+    dynamic_range_db: gated.length > 1 ? round(10 * Math.log10(percentile(0.95) / percentile(0.1)), 2) : 0,
+    phase_correlation: leftEnergy && rightEnergy ? round(Math.max(-1, Math.min(1, cross / Math.sqrt(leftEnergy * rightEnergy))), 4) : null,
     active_lufs: lufs(activeRawPower > 0 ? activePower / activeCount : 0),
     stereo_width: leftRightPower > 0 ? round(Math.min(1, Math.sqrt(sidePower / leftRightPower))) : 0,
   };

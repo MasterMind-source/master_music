@@ -304,9 +304,10 @@ test('I11 custom glue roles enforce track selection and roll back only assigned 
   let writeFault = false;
   let writeCount = 0;
   svc.adapter.getSessionId = () => 'custom-glue';
+  svc.adapter.supportsMixBusesV1 = () => true;
   svc.adapter.getRevision = () => revision;
   svc.adapter.call = async (op: string, body: any = {}) => {
-    if (op === 'session_summary') return structuredClone({ session_id: 'custom-glue', tracks, timeline: { bpm: 96, ...meters[0] } });
+    if (op === 'session_summary') return structuredClone({ session_id: 'custom-glue', revision, tracks, timeline: { bpm: 96, ...meters[0] } });
     revision += 1;
     if (op === 'track_create') {
       const track_id = body.name.toLowerCase();

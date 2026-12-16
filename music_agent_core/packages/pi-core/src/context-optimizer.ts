@@ -512,7 +512,7 @@ function compactAnalysis(payload: Record<string, unknown>): Record<string, unkno
 
 function compactDiscovery(payload: Record<string, unknown>): Record<string, unknown> {
   return {
-    ...pickDefined(payload, ["engine_version", "backend"]),
+    ...pickDefined(payload, ["engine_version", "backend", "desktop_edit"]),
     ...(Array.isArray(payload.capabilities) ? { capabilities: payload.capabilities.map((capability) =>
       `${capability?.capability_id}:${capability?.availability}`) } : {}),
     ...pickDefined(payload, ["status", "revision"]),
@@ -580,14 +580,14 @@ export function compactToolPayload(toolName: string, payload: Record<string, unk
     if (!Array.isArray(clean[key])) continue;
     clean[key] = clean[key].slice(0, 24).map(row => ({
       ...summarizeFields(row, ["track_id", "track_name", "name", "kind", "role", "note_count", "cc_count", "status",
-        "peak_dbfs", "rms_dbfs", "k_weighted_lufs", "spectral_centroid_hz", "start_bar", "end_bar"]),
+        "peak_dbfs", "rms_dbfs", "phase_correlation", "dynamic_range_db", "k_weighted_lufs", "spectral_centroid_hz", "start_bar", "end_bar"]),
       ...pickDefined(row, ["automation_summary", "mix"]),
       ...(Array.isArray(row?.clips) ? { clips: row.clips.slice(0, 4),
         ...(row.clips.length > 4 ? { omitted_clips: row.clips.length - 4 } : {}) } : {}),
     }));
   }
   const priority = new Set(["status", "timeline", "session_id", "revision", "tracks", "stems", "section_profile",
-    "band_overlap", "blocking_flags", "suggested_mix_deltas", "evidence_layer", "payload_truncated"]);
+    "master_audio", "band_overlap", "blocking_flags", "suggested_mix_deltas", "evidence_layer", "payload_truncated"]);
   while (size() >= budget) {
     const keys = Object.keys(clean).filter(key => key !== "payload_truncated");
     keys.sort((a, b) => Number(priority.has(a)) - Number(priority.has(b)) ||

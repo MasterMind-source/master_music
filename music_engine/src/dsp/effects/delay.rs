@@ -1,6 +1,7 @@
 use super::{filters::Biquad, finite_sample, Effect};
 
 pub(super) struct Delay {
+    modern: bool,
     buffer: Vec<[f32; 2]>,
     cursor: usize,
     fraction: f64,
@@ -51,10 +52,11 @@ pub(super) fn tail_frames(e: &Effect, rate: u32) -> usize {
 }
 
 impl Delay {
-    pub(super) fn new(e: &Effect, rate: u32) -> Self {
+    pub(super) fn new(e: &Effect, rate: u32, modern: bool) -> Self {
         let frames = delay_frames(e, rate);
         let p = &e.parameters;
         Self {
+            modern,
             buffer: vec![[0.; 2]; frames.ceil() as usize],
             cursor: 0,
             fraction: frames.fract(),
@@ -91,10 +93,13 @@ impl Delay {
             // each have energy gain <= 1. The loop gain is bounded by feedback.
             self.buffer[self.cursor] = std::array::from_fn(|ch| {
                 let crossed = wet[ch] * stereo + wet[1 - ch] * self.ping_pong;
-                finite_sample(feed[ch] + self.feedback * crossed)
+                finite_sample(feed[ch] + self.feedback * crossed, self.modern)
             });
             *sample = std::array::from_fn(|ch| {
-                finite_sample(dry[ch] * (1. - self.blend) + wet[ch] * self.blend)
+                finite_sample(
+                    dry[ch] * (1. - self.blend) + wet[ch] * self.blend,
+                    self.modern,
+                )
             });
             self.cursor = next;
         }
@@ -120,7 +125,7 @@ mod tests {
         assert_eq!(tail_frames(&effect, 8000), 9);
         let mut impulse = [[0.; 2]; 16];
         impulse[0] = [1., -0.5];
-        let mut delay = Delay::new(&effect, 8000);
+        let mut delay = Delay::new(&effect, 8000, false);
         for block in impulse.chunks_mut(5) {
             delay.process(block);
         }
@@ -139,7 +144,7 @@ mod tests {
             ]);
             let mut impulse = [[0.; 2]; 33];
             impulse[0][0] = 1.;
-            Delay::new(&effect, 8000).process(&mut impulse);
+            Delay::new(&effect, 8000, false).process(&mut impulse);
             let first_tap = (1. - 0.5 * ping) as f32;
             assert_eq!(impulse[8], [first_tap, 0.]);
             assert_eq!(
@@ -162,7 +167,7 @@ mod tests {
         ]);
         let mut impulse = [[0.; 2]; 33];
         impulse[0] = [1., 1.];
-        Delay::new(&effect, 8000).process(&mut impulse);
+        Delay::new(&effect, 8000, false).process(&mut impulse);
 
         let mut expected = [[0.; 2]; 33];
         expected[8] = [1., 0.];
@@ -186,7 +191,7 @@ mod tests {
             for (i, s) in samples[..2400].iter_mut().enumerate() {
                 s[0] = (std::f64::consts::TAU * hz * i as f64 / f64::from(rate)).sin() as f32;
             }
-            Delay::new(&effect, rate).process(&mut samples);
+            Delay::new(&effect, rate, false).process(&mut samples);
             let start = repeat * 4800 + 600;
             samples[start..start + 1200]
                 .iter()
@@ -220,7 +225,7 @@ mod tests {
                 ]);
                 let mut impulse = vec![[0.; 2]; rate as usize];
                 impulse[0][0] = 1.;
-                Delay::new(&effect, rate).process(&mut impulse);
+                Delay::new(&effect, rate, false).process(&mut impulse);
                 let energy = |samples: &[[f32; 2]]| {
                     samples
                         .iter()

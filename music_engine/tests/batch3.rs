@@ -38,7 +38,7 @@ fn explicit_migration_roundtrip_and_unknown_versions() {
     let edit = c.ok(json!({"op":"discover"}))["desktop_edit"].clone();
     assert_eq!(edit["version"], 1);
     assert_eq!(edit["sound_catalog_v2"], true);
-    assert!(edit.get("mix_buses_v1").is_none() && edit.get("undoable_transaction_group").is_none());
+    assert!(edit["mix_buses_v1"] == true && edit.get("undoable_transaction_group").is_none());
     assert_eq!(
         c.call(json!({"op":"create","path":"project","schema_version":"3.0"}))["error_code"],
         "unsupported_schema_version"

@@ -2,6 +2,7 @@ use super::Effect;
 use std::collections::VecDeque;
 
 pub(super) struct Limiter {
+    detector: Option<crate::dsp::meter::Peak>,
     drive: f64,
     ceiling: f64,
     release: f64,
@@ -13,6 +14,10 @@ pub(super) struct Limiter {
     gain: f64,
 }
 
+pub(super) fn heap_bytes(rate: u32) -> usize {
+    let n = (rate as f64 * 0.0025).round() as usize;
+    n * size_of::<[f64; 2]>() + (n + 1) * (size_of::<f64>() + size_of::<(usize, f64)>())
+}
 impl Limiter {
     pub(super) fn new(effect: &Effect, rate: u32) -> Self {
         let p = &effect.parameters;
@@ -26,6 +31,7 @@ impl Limiter {
             rounded
         };
         Self {
+            detector: None,
             drive: 10f64.powf(p["drive_db"] / 20.),
             ceiling: f64::from(safe_ceiling),
             release: (-1. / (p["release_ms"] * 0.001 * rate as f64)).exp(),
@@ -38,13 +44,21 @@ impl Limiter {
         }
     }
 
+    pub(super) fn true_peak(mut self, rate: u32) -> Self {
+        self.detector = Some(crate::dsp::meter::Peak::new(rate));
+        self
+    }
     pub(super) fn process(&mut self, samples: &mut [[f32; 2]]) {
         let lookahead = self.delay.len();
         let knee_width = self.ceiling * 0.001;
         let knee = self.ceiling - knee_width;
         for sample in samples {
             let input = sample.map(|x| f64::from(x) * self.drive);
-            let peak = input[0].abs().max(input[1].abs());
+            let (input, peak) = if let Some(d) = &mut self.detector {
+                d.step(input)
+            } else {
+                (input, input[0].abs().max(input[1].abs()))
+            };
             let required = self.ceiling / peak.max(self.ceiling);
             let oldest = self.frame.saturating_sub(lookahead);
             if self.minimums.front().is_some_and(|&(at, _)| at < oldest) {

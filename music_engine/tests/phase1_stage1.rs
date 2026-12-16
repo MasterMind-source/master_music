@@ -30,7 +30,7 @@ fn legacy_effects_round_trip_and_master_renders() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let mut client = Client::new(root);
-    client.create();
+    client.ok(json!({"op":"create","path":"project","schema_version":"1.0"}));
     let track = client.track("audio");
     tone(&root.join("tone.wav"), 12_000, 100.);
     client.ok(json!({"op":"audio_import","track_id":track,"path":"tone.wav"}));

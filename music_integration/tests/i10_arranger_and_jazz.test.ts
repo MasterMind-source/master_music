@@ -61,6 +61,7 @@ async function mockEngine(t: TestContext) {
   let handler = apply;
   svc.adapter.getSessionId = () => state.session_id;
   svc.adapter.getRevision = () => state.revision;
+  svc.adapter.supportsMixBusesV1 = () => true;
   svc.adapter.call = async (op: string, body: any = {}) => {
     calls.push({ op, body });
     if (op === 'session_summary' || op === 'inspect') return structuredClone(state);
@@ -163,6 +164,10 @@ test('I10 melody directives share validation across CRUD, overrides and blueprin
 test('I10 copy_section resolves mapped roles, guards implicit exclusions and returns a no-op', async (t) => {
   const { svc, state, calls } = await mockEngine(t);
   const result = await svc.invoke('music_arrange', setup);
+  const mix = calls.filter(c => c.op === 'desktop_edit' && c.body.action === 'mix_composite');
+  assert.equal(mix.length, 1);
+  assert.deepEqual(mix[0]!.body.payload.tracks.map((tr: any) => tr.track_id), state.tracks.map(tr => tr.track_id));
+  assert.equal(calls.filter(c => c.op === 'mix_set').length, 0);
   assert.deepEqual(result.role_map, { drums: 'drums', bass: 'bass', harmony: 'harmony', lead: 'lead' });
   const lead = state.tracks.find((track) => track.track_id === 'lead')!;
   lead.name = 'Rhythm Player';

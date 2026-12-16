@@ -382,7 +382,7 @@ test('Lite mix updates apply multi-parameter effects in one revision per attach 
     const attach = { track_id, ...(id === 'reverb' ? { volume_db: -4 } : {}), expected_revision: start, operation_id: 'attach-' + id,
       effect: { action: 'attach', effect_id: id, params: initial } };
     const receipt = await service.invoke('music_mix', attach);
-    assert.equal(receipt.revision, start + (id === 'reverb' ? 2 : 1));
+    assert.equal(receipt.revision, start + 1);
     const { mix } = await service.adapter.call('mix_get', { track_id });
     assert.equal(mix.gain_db ?? mix.volume_db, -4);
     const query = async () => (await service.adapter.call('effect_query', { track_id })).effects
@@ -436,7 +436,8 @@ test('Lite saves and renders track and master Stage 1 EQ and reverb parameters v
   for (const id of [track_id, 'master']) for (const effect of cases) await verify(id, effect, effect.final);
   const wet = await render('wet');
   assert.equal(wet.non_silent, true);
-  assert.equal(wet.frames, dry.frames);
+  assert.ok(wet.engine.tail_samples > 0);
+  assert.equal(wet.frames, dry.frames + wet.engine.tail_samples);
   assert.notEqual(wet.sha256, dry.sha256);
 });
 

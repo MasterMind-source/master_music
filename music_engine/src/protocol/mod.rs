@@ -23,13 +23,14 @@ static BATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum RequestKey {
     Explicit(String),
+    Mix(String),
     Anonymous(u64),
     Child(Box<RequestKey>, usize),
 }
 impl RequestKey {
     fn memory(&self) -> usize {
         match self {
-            Self::Explicit(id) => id.capacity(),
+            Self::Explicit(id) | Self::Mix(id) => id.capacity(),
             Self::Anonymous(_) => 0,
             Self::Child(parent, _) => std::mem::size_of::<Self>() + parent.memory(),
         }
@@ -213,6 +214,10 @@ pub fn failure(q: &Value, code: &str) -> Value {
         || matches!(
             code,
             "unknown_operation"
+                | "mix_cycle"
+                | "sidechain_requires_compressor"
+                | "unsupported_mix_buses"
+                | "effect_requires_schema_2"
                 | "unsupported_schema_version"
                 | "builtin_sound_protected"
                 | "unsupported_sample_rate"
@@ -300,7 +305,28 @@ impl Engine {
         let key = q["request_id"]
             .as_str()
             .map(|id| RequestKey::Explicit(id.to_owned()));
-        self.handle_key(q, key)
+        self.handle_operation(q, key)
+    }
+
+    fn handle_operation(&mut self, q: Value, fallback: Option<RequestKey>) -> Value {
+        // Transport IDs may change on retry. Hash the canonical JSON envelope
+        // (including both revisions and the reserved candidate fields).
+        if q["op"] == "desktop_edit"
+            && q["action"] == "mix_composite"
+            && q.get("operation_id").is_some()
+        {
+            if !valid_id(&q["operation_id"]) {
+                return failure(&q, "invalid_request_id");
+            }
+            let session = self.session.as_ref().map(|s| &s.project.session_id);
+            let key = RequestKey::Mix(json!([session, q["operation_id"]]).to_string());
+            let mut request = q;
+            let transport = request["request_id"].take();
+            let mut response = self.handle_key(request, Some(key));
+            response["request_id"] = transport;
+            return response;
+        }
+        self.handle_key(q, fallback)
     }
 
     fn handle_key(&mut self, q: Value, key: Option<RequestKey>) -> Value {
@@ -492,7 +518,7 @@ impl Engine {
     fn discover(&mut self) -> Res<Value> {
         self.catalog.refresh()?;
         let capabilities: Value = serde_json::from_str(include_str!("capabilities.json")).unwrap();
-        let mut result = json!({"engine_version":"music-engine-0.1.0","sound_mapping":{"version":1},"desktop_edit":{"version":1,"sound_catalog_v2":true,"query":"clip_query","transaction":"desktop_edit","velocity_patch":true,"range_preview":true,"scoped_inspection":true,"undoable_midi_range":true,"undoable_project_merge":true},"protocol":{"name":"stdio-jsonl","draft_version":"0.1"},"backend":{"mode":"Dummy","realtime_audition":{"availability":"unavailable","reason":"Dummy backend selected; realtime audition is disabled"},"offline_export":{"availability":"available","reason":"native SF2, WavKit and SFZ, DSP, WAV/FLAC and SMF1 offline rendering"}},"capabilities":capabilities["capabilities"],"sound_capabilities":capabilities["sound_capabilities"],"sound_catalog":self.catalog.public(),"error_model":{"categories":["precondition","unavailable","invalid_input","conflict","execution_failed","uncertain"],"fields":["error_code","error_category","retryable","recovery_hint"]},"limitations":["single writer per directory project","SF2, WavKit and SFZ offline synthesis","native DSP; parameters aligned to Wave 0 TTL","Dummy transport; realtime audition unavailable","OxiSynth internal 64-sample scheduling granularity"]});
+        let mut result = json!({"engine_version":"music-engine-0.1.0","sound_mapping":{"version":1},"desktop_edit":{"version":1,"sound_catalog_v2":true,"mix_buses_v1":true,"query":"clip_query","transaction":"desktop_edit","velocity_patch":true,"range_preview":true,"scoped_inspection":true,"undoable_midi_range":true,"undoable_project_merge":true},"protocol":{"name":"stdio-jsonl","draft_version":"0.1"},"backend":{"mode":"Dummy","realtime_audition":{"availability":"unavailable","reason":"Dummy backend selected; realtime audition is disabled"},"offline_export":{"availability":"available","reason":"native SF2, WavKit and SFZ, DSP, WAV/FLAC and SMF1 offline rendering"}},"capabilities":capabilities["capabilities"],"sound_capabilities":capabilities["sound_capabilities"],"sound_catalog":self.catalog.public(),"error_model":{"categories":["precondition","unavailable","invalid_input","conflict","execution_failed","uncertain"],"fields":["error_code","error_category","retryable","recovery_hint"]},"limitations":["single writer per directory project","SF2, WavKit and SFZ offline synthesis","native DSP; parameters aligned to Wave 0 TTL","Dummy transport; realtime audition unavailable","OxiSynth internal 64-sample scheduling granularity"]});
         result["catalog_revision"] = json!(self.catalog.catalog_revision());
         result["midi_pitch_bend"] = json!({"version":1});
         result["midi_export"] = json!({"range":true});
@@ -1174,6 +1200,9 @@ impl Engine {
                     ids.as_ref(),
                 )?;
                 let mut result = json!({"artifact":state::artifact(path),"content_samples":end-start,"tail_samples":rendered.tail_samples});
+                if !rendered.metrics[0].ebu.is_null() {
+                    result["ebu_r128"] = rendered.metrics[0].ebu.clone();
+                }
                 if target.is_none() {
                     result["effective_track_count"] = json!(rendered.effective_track_count);
                 }
@@ -1212,35 +1241,7 @@ impl Engine {
                 } else {
                     &mut p.track_mut(id)?.effects
                 };
-                let id = crate::dsp::effects::canonical(string(q, "effect_id")?);
-                let idx = chain.iter().position(|e| e.effect_id == id);
-                if op == "effect_remove" {
-                    chain.remove(idx.ok_or("effect_missing")?);
-                    return Ok(json!({"removed":true,"effect_id":id}));
-                }
-                if op == "effect_attach" {
-                    if idx.is_some() {
-                        return err("effect_already_attached");
-                    }
-                    chain.push(crate::dsp::effects::Effect::from_value(q)?);
-                } else {
-                    let e = &mut chain[idx.ok_or("effect_missing")?];
-                    if q.get("bypassed").is_some() {
-                        e.bypassed = boolean(q, "bypassed", false)?;
-                    }
-                    if q.get("parameter").is_some() {
-                        e.set(
-                            string(q, "parameter")?,
-                            number(q, "value", "effect_parameter_range")?,
-                        )?;
-                    }
-                    if let Some(params) = q.get("parameters") {
-                        for (k, v) in params.as_object().ok_or("effect_parameter_invalid")? {
-                            e.set(k, v.as_f64().ok_or("effect_parameter_range")?)?;
-                        }
-                    }
-                }
-                Ok(json!({"effect":chain.iter().find(|e|e.effect_id==id).unwrap()}))
+                project::change_effect(chain, op, q)
             }),
             "export_midi" => {
                 self.catalog.refresh()?;
@@ -1374,7 +1375,7 @@ impl Engine {
                     RequestKey::Child(Box::new(parent.clone()), i)
                 };
                 request["request_id"] = json!(step_id);
-                self.handle_key(request, Some(key))
+                self.handle_operation(request, Some(key))
             };
             let step = json!({"index":i,"request_id":step_id,"response":r});
             let size = state::bounded_json(

@@ -56,7 +56,7 @@ impl Entry {
     }
 
     fn track_only(&self) -> bool {
-        self.before.order.is_none() && self.before.tracks.len() == 1
+        self.before.buses.is_none() && self.before.order.is_none() && self.before.tracks.len() == 1
     }
 }
 #[derive(Clone, serde::Serialize)]
@@ -65,6 +65,8 @@ struct Snapshot {
     order: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     timeline: Option<Timeline>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    buses: Option<(Master, Option<Value>)>,
 }
 fn order(tracks: &[Track]) -> Vec<String> {
     tracks.iter().map(|t| t.track_id.clone()).collect()
@@ -87,10 +89,15 @@ fn capture(
             .collect(),
         order: with_order.then(|| order(tracks)),
         timeline: timeline.cloned(),
+        buses: None,
     }
 }
 impl Snapshot {
     fn restore(self, p: &mut Project) {
+        if let Some((master, buses)) = self.buses {
+            p.master = master;
+            p.mix_buses = buses;
+        }
         if let Some(timeline) = self.timeline {
             p.timeline = timeline;
         }
@@ -248,6 +255,41 @@ impl Engine {
         if self.project()?.revision != expected {
             return err("stale_expected_revision");
         }
+        if q["action"] == "mix_composite" {
+            if !q["txn_id"].is_null() || !q["candidate_revision"].is_null() {
+                return err("candidate_unavailable");
+            }
+            if q.get("engine_revision").is_some() && q["engine_revision"] != expected {
+                return err("stale_expected_revision");
+            }
+            let patch = q.get("payload").ok_or("invalid_mix")?;
+            let old = self.project()?;
+            let mut work = old.clone();
+            let mut out = project::composite(&mut work, patch)?;
+            let ids: Vec<_> = out["tracks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v["track_id"].as_str().unwrap().to_owned())
+                .collect();
+            let anchor = ids.first().cloned().unwrap_or_else(|| "master".into());
+            let snapshot = |p: &Project| {
+                let mut s = capture(&p.tracks, &ids, false, None);
+                // Even a single fader can drive another track's detector or
+                // change solo audibility. Never advertise a mix as track-only.
+                s.buses = Some((p.master.clone(), p.mix_buses.clone()));
+                s
+            };
+            let entry = Entry::new(anchor.clone(), snapshot(old), snapshot(&work))?;
+            if self.history.would_exceed(&entry) {
+                return err("history_budget_exceeded");
+            }
+            self.commit(work)?;
+            self.history.record(entry);
+            out["revision"] = json!(expected + 1);
+            out["undo_track_id"] = json!(anchor);
+            return Ok(out);
+        }
         let id = string(q, "track_id")?.to_owned();
         match string(q, "action")? {
             "apply" => {
@@ -286,12 +328,15 @@ impl Engine {
                     .map(|(id, _)| id.clone())
                     .collect::<Vec<_>>();
                 let project = self.project()?;
-                let current = capture(
+                let mut current = capture(
                     &project.tracks,
                     &ids,
                     expected_state.order.is_some(),
                     expected_state.timeline.as_ref().map(|_| &project.timeline),
                 );
+                if expected_state.buses.is_some() {
+                    current.buses = Some((project.master.clone(), project.mix_buses.clone()));
+                }
                 if serde_json::to_value(current).unwrap()
                     != serde_json::to_value(expected_state).unwrap()
                 {

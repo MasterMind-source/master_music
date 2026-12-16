@@ -29,8 +29,17 @@ test('Lite MCP attaches, sets and removes millisecond delay on tracks and master
     assert.equal(response.isError ?? false, false, JSON.stringify(response));
     return response.structuredContent as any;
   };
+  const { tools } = await client.listTools();
+  assert.equal(tools.length, 10);
+  const schema = tools.find(tool => tool.name === 'music_mix')?.inputSchema;
+  for (const key of ['tracks', 'sends', 'returns', 'sidechains', 'master', 'dsp']) {
+    assert.ok(schema?.properties?.[key], key);
+  }
   await call('music_project', { action: 'create', name: 'Echo' });
   const { track_id } = await call('music_arrange', { action: 'create_track', name: 'Audio', kind: 'audio' });
+  await call('music_mix', { action: 'mix_composite', sends: [{ track_id, bus_id: 'delay', gain_db: -8 }] });
+  const summary = await call('music_inspect', { view: 'summary' });
+  assert.equal(summary.mix_buses.sends[0].bus_id, 'delay');
   for (const track of [track_id, 'master']) {
     const change = (action: string, params?: Record<string, number>) => call('music_mix', {
       track_id: track, effect: { action, effect_id: 'delay', params },

@@ -78,7 +78,7 @@ fn three_minute_mix_with_eq_reverb_and_master_limiter_fits_work_budget() {
     let mut client = Client::new(dir.path());
     let rate = 48_000;
     let frames = 180 * rate;
-    client.ok(json!({"op":"create","path":"project","sample_rate":rate}));
+    client.ok(json!({"op":"create","path":"project","schema_version":"1.0","sample_rate":rate}));
     let mut track_ids = vec![impulse(&mut client, dir.path(), rate)];
     track_ids.extend((1..16).map(|i| format!("audio-{i}")));
     let tracks: Vec<_> = track_ids
@@ -98,7 +98,12 @@ fn three_minute_mix_with_eq_reverb_and_master_limiter_fits_work_budget() {
     for id in &track_ids[1..] {
         client.ok(json!({"op":"audio_import","track_id":id,"path":"impulse.wav"}));
     }
-    client.ok(json!({"op":"export_wav","path":"mix.wav","end_samples":frames}));
+    // New projects default to 2.0. Merge and reopen must not upgrade this legacy mix.
+    assert_eq!(client.ok(json!({"op":"reopen"}))["schema_version"], "1.0");
+    let exported = client.ok(json!({"op":"export_wav","path":"mix.wav","end_samples":frames}));
+    assert_eq!(exported["content_samples"], frames);
+    assert_eq!(exported["tail_samples"], 0);
+    assert!(exported.get("tail_truncated").is_none());
     let wav = hound::WavReader::open(dir.path().join("mix.wav")).unwrap();
     assert_eq!(wav.spec().sample_rate, rate);
     assert_eq!(wav.duration(), frames);
