@@ -11,6 +11,8 @@ test("release skills match the pinned source and runtime manifest", async () => 
   const source = await verifiedSkills(join(__dirname, "../../music_agent_core/skills"));
   assert.equal(source.size, 20);
   assert.deepEqual(await verifiedSkills(join(runtime, "skills")), source);
+  await assert.rejects(verifiedSkills(join(runtime, "skills"), "0.2.0"), /SHA-256 mismatch/);
+  await assert.rejects(verifiedSkills(join(runtime, "skills"), "unknown"), /Invalid skill release/);
   const { assets } = JSON.parse(await fs.readFile(join(runtime, "runtime-manifest.json")));
   assert.deepEqual(assets.filter(a => a.name.startsWith("skills/")), Array.from(source, ([id, data]) => ({
     name: `skills/${id}/SKILL.md`, bytes: data.length, sha256: createHash("sha256").update(data).digest("hex"),

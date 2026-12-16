@@ -18,7 +18,7 @@ $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $package = Get-MasterMusicWindowsPackage $root $SetupPath $ManifestPath $ExpectedSha256
 $upgrade = [bool]$PreviewSetupPath
 if ($upgrade -and (!$SetupPath -or !$EvidenceDirectory -or $PreviewSha256 -notmatch '^[a-f0-9]{64}$')) {
-    throw '10B requires the locked CI Setup, preview SHA-256 and a new evidence directory.'
+    throw '10B requires the locked CI Setup, 0.2.0 SHA-256 and a new evidence directory.'
 }
 if (!$upgrade -and ($PreviewSha256 -or $ProjectRoots.Count)) { throw 'Missing PreviewSetupPath.' }
 if (Test-Path -LiteralPath $MasterMusicUninstallKey) { throw 'Use a clean, isolated Windows test account.' }
@@ -80,7 +80,7 @@ try {
         $old = [pscustomobject]@{
             Setup = (Get-Item -LiteralPath $PreviewSetupPath).FullName
             Sha256 = $PreviewSha256
-            Version = '0.1.6'
+            Version = '0.2.0'
             Architecture = 'x64'
             RuntimeSha256 = $null
             Application = $null
@@ -92,15 +92,20 @@ try {
         $receipt = Join-Path $fixtures 'preview.json'
         Invoke-InstalledSmoke $old.Application @('--seed-preview', $receipt)
         $before = @(Get-ProjectHashes)
-        if (!(Get-ChildItem -LiteralPath $fixtures -Recurse -File -Filter 'project.mproj.json')) {
-            throw 'Preview did not create a user project.'
+        $seed = Get-Content -LiteralPath $receipt -Raw -Encoding UTF8 | ConvertFrom-Json
+        foreach ($schema in @('1.0', '2.0')) {
+            $project = $seed.projects.$schema
+            if (!$project -or !($before | Where-Object { $_.Hash -eq $project.sha256 })) {
+                throw "Missing baseline project for Schema $schema."
+            }
         }
         # No /DIR on upgrade: Inno must recover the exact previous folder and AppId.
         Install-MasterMusicWindowsPackage $package
         if ($package.Application -ne $old.Application) { throw 'Upgrade moved the installation.' }
         Assert-Projects $before
         Invoke-InstalledSmoke $package.Application @('--reopen-upgrade', $receipt)
-        Write-Host 'PASS: v0.1.6-preview to v0.2.0-beta preserved the projects and reopened the preview session.'
+        Assert-Projects $before
+        Write-Host 'PASS: v0.2.0-beta to v0.2.1-beta preserved, reopened and rendered Schema 1.0 and 2.0 projects.'
         Invoke-DesktopChecks
     } else {
         Install-MasterMusicWindowsPackage $package $InstallDirectory

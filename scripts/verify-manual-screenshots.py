@@ -28,6 +28,8 @@ SHOTS = {
     "05-workspace": "直接播放",
     "06-run-ledger": "最后安全续跑点",
     "07-arranger-mixer": "清除全部独奏",
+    "07a-saturation": "软饱和",
+    "07b-mix-ab": "切换原版（撤销）",
     "08-sound-library": "SFZ Opcode 兼容性报告",
     "08a-sound-import": "WAVKIT",
     "09-relink": "重连原文件",

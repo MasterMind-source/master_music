@@ -18,13 +18,15 @@ ROOT = Path(__file__).resolve().parents[1]
 DOCUMENTS = [
     "README.md",
     "docs/USER_MANUAL.md",
+    "docs/PACKAGE_SOURCES.md",
+    "music_desktop/README.md",
     "docs/architecture/TRANSFERABLE_ARCHITECTURE.md",
     "docs/README.md",
     "contracts/README.md",
 ]
 MARKDOWN = MarkdownIt("commonmark").enable("table")
-RELEASE_BASE = "https://github.com/MasterMind-source/master_music/releases/download/v0.2.0-beta/"
-PACKAGE_VERSION = "0.2.0"
+RELEASE_BASE = "https://github.com/MasterMind-source/master_music/releases/download/v0.2.1-beta/"
+PACKAGE_VERSION = "0.2.1"
 
 
 class HTMLTargets(HTMLParser):
@@ -134,8 +136,11 @@ def verify_filenames():
     if FILES != dict(windows=win, macos=mac, debian=deb, fedora=rpm) or not all(name in ci for name in expected):
         raise ValueError("CI/release workflow filenames differ from installer outputs")
 
-    assets = [target for kind, target in inspect_markdown(ROOT / "README.md")[0]
-              if kind == "link" and target.startswith(RELEASE_BASE)]
+    releases = RELEASE_BASE.split("/download/")[0]
+    links = [target for kind, target in inspect_markdown(ROOT / "README.md")[0] if kind == "link"]
+    if [link for link in links if link.startswith(releases + "/tag/")] != [f"{releases}/tag/{TAG}"]:
+        raise ValueError("README release page differs from the target beta")
+    assets = [link for link in links if link.startswith(releases + "/download/")]
     if Counter(assets) != Counter(RELEASE_BASE + name for name in expected):
         raise ValueError(f"release download targets must be exactly {', '.join(sorted(expected))}")
     for name in sorted(expected):

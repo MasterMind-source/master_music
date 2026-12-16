@@ -41,11 +41,15 @@ class ReleaseTests(unittest.TestCase):
         promotion = ci["jobs"]["promote"]
         self.assertEqual(set(promotion["needs"]), set(ci["jobs"]) - {"promote"})
         self.assertNotIn("if", promotion)
+        staged = {}
         for job in ci["jobs"].values():
             for step in job["steps"]:
                 self.assertNotIn("continue-on-error", step)
-                if step.get("with", {}).get("name", "").startswith("release-"):
+                name = step.get("with", {}).get("name", "")
+                if name.startswith("release-"):
                     self.assertIs(job, promotion)
+                if name.startswith("stage-${{ github.run_attempt }}-"):
+                    staged[name.rsplit("-", 1)[1]] = step["with"]["path"]
         uploads = [s for s in promotion["steps"] if s.get("uses", "").startswith("actions/upload-artifact")]
         self.assertEqual([s["id"] for s in uploads], list(release.FILES))
         for step in uploads:
@@ -57,6 +61,12 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(publish["permissions"]["contents"], "read")
         self.assertEqual(publish["jobs"]["publish"]["needs"], "windows-payload")
         self.assertEqual(publish["jobs"]["publish"]["steps"][-1]["run"], "python3 scripts/release_assets.py publish")
+        self.assertIn(release.TAG, publish["name"])
+        self.assertIn(release.TAG, publish["concurrency"]["group"])
+        self.assertIn("upload/" + release.FILES["windows"], (workflows / "publish-release.yml").read_text())
+        self.assertEqual(set(staged), set(release.FILES))
+        for platform, asset in release.FILES.items():
+            self.assertIn(asset, staged[platform])
 
     def test_lock_and_dereferenced_tag(self):
         commit = os.environ["GITHUB_SHA"]
@@ -67,7 +77,7 @@ class ReleaseTests(unittest.TestCase):
         with patch.object(release, "output", return_value=commit) as git, patch.object(release, "api") as api:
             api.side_effect = [run, tag, {"object": dict(type="commit", sha=commit)}]
             release.verify_source(self.lock)
-            self.assertEqual(git.call_args.args[-1], "refs/tags/v0.2.0-beta^{commit}")
+            self.assertEqual(git.call_args.args[-1], "refs/tags/v0.2.1-beta^{commit}")
             for change in [dict(run_attempt=1), dict(conclusion="failure"), dict(head_sha="c" * 40),
                            dict(event="pull_request"), dict(path=".github/workflows/other.yml")]:
                 api.side_effect = [run | change]
@@ -95,7 +105,7 @@ class ReleaseTests(unittest.TestCase):
         meta = dict(id=1, expired=False, name="release-2-windows",
                     workflow_run=dict(id=10, head_sha=os.environ["GITHUB_SHA"]))
         name = release.FILES["windows"]
-        manifest = dict(version="0.2.0", appId="MasterMusic.Desktop", architecture="x64",
+        manifest = dict(version="0.2.1", appId="MasterMusic.Desktop", architecture="x64",
                         sha256=self.lock["windows_sha256"], installer=name, runtimeManifestSha256="c" * 64)
 
         def api(resource, destination=None):
@@ -119,20 +129,20 @@ class ReleaseTests(unittest.TestCase):
                 release.download(self.lock, "windows", dest)
 
     def test_internal_package_metadata(self):
-        for version, arch in [("0.2.0", 0x0100000c), ("0.1.6", 0x0100000c), ("0.2.0", 0x01000007)]:
+        for version, arch in [("0.2.1", 0x0100000c), ("0.2.0", 0x0100000c), ("0.2.1", 0x01000007)]:
             with ZipFile(self.folder / release.FILES["macos"], "w") as archive:
                 info = dict(CFBundleVersion=version, CFBundleShortVersionString=version,
                             CFBundleExecutable="master-music-desktop")
                 archive.writestr("Master Music.app/Contents/Info.plist", plistlib.dumps(info))
                 archive.writestr("Master Music.app/Contents/MacOS/master-music-desktop",
                                  struct.pack("<II", 0xfeedfacf, arch))
-            if version == "0.2.0" and arch == 0x0100000c:
+            if version == "0.2.1" and arch == 0x0100000c:
                 release.check_package("macos", self.folder)
             else:
                 with self.assertRaises(ValueError):
                     release.check_package("macos", self.folder)
-        with patch.object(release, "output", side_effect=["master-music-desktop", "0.2.0", "arm64",
-                                                         "master-music-desktop 0.1.6 1.fc43 x86_64"]):
+        with patch.object(release, "output", side_effect=["master-music-desktop", "0.2.1", "arm64",
+                                                         "master-music-desktop 0.2.0 1.fc43 x86_64"]):
             for key in ["debian", "fedora"]:
                 with self.assertRaises(ValueError):
                     release.check_package(key, self.folder)

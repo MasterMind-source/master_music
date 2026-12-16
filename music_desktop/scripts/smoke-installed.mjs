@@ -67,7 +67,9 @@ async function verifyRuntime() {
     required.add("decoders/ffprobe" + suffix);
     required.add("decoders/LICENSE.txt");
   }
-  const skills = seed ? new Map() : await verifiedSkills(path.join(runtime, "skills"));
+  const version = seed ? "0.2.0" : "0.2.1";
+  const skills = await verifiedSkills(path.join(runtime, "skills"), version);
+  console.log(`PASS: ${version} verified ${skills.size} official skill SHA-256 pins.`);
   for (const id of skills.keys()) required.add(`skills/${id}/SKILL.md`);
   for (const entry of manifest.assets) {
     if (entry.name.startsWith("skills/")) assert.ok(required.has(entry.name), entry.name);
@@ -213,9 +215,52 @@ async function run(expression) {
     );
   }
 }
+
+const id = "a0fe71b9-1e5d-49ed-823b-cb9a3020509b";
+const legacyId = "b341e88e-f23b-486d-b31e-056c9957e043";
+const legacyRef = "projects/legacy";
+const legacyFile = new URL("./fixtures/schema-1.0.mproj.json", import.meta.url);
+
+async function seedLegacy() {
+  const root = path.join(profile, "tasks", legacyId);
+  await mkdir(path.join(root, legacyRef), { recursive: true });
+  await writeFile(path.join(root, legacyRef, "project.mproj.json"), await readFile(legacyFile), { flag: "wx" });
+  await writeFile(path.join(root, "desktop-project-ref"), legacyRef, { flag: "wx" });
+}
+
+async function snapshot() {
+  const projects = {};
+  for (const [schema, task] of [["1.0", legacyId], ["2.0", id]]) {
+    const root = path.join(profile, "tasks", task);
+    const ref = await readFile(path.join(root, "desktop-project-ref"), "utf8");
+    const file = path.resolve(root, ref, "project.mproj.json");
+    assert.ok(file.startsWith(root + path.sep), "Project escaped smoke task");
+    const data = await readFile(file);
+    assert.equal(JSON.parse(data).schema_version, schema);
+    if (schema === "1.0") assert.deepEqual(data, await readFile(legacyFile));
+    projects[schema] = { ref, bytes: data.length, sha256: createHash("sha256").update(data).digest("hex") };
+  }
+  return projects;
+}
+
+async function reopenLegacy() {
+  const rendered = await run(`(async()=>{
+    const d=window.desktop,id='${legacyId}',s=await d.summary(id);
+    const wav=await d.render(id),audio=new AudioContext();
+    try {
+      const decoded=await audio.decodeAudioData(wav.buffer.slice(wav.byteOffset,wav.byteOffset+wav.byteLength));
+      return [s.schema_version,s.tracks.length,s.tracks[0].name,s.tracks[0].note_count,
+        decoded.getChannelData(0).some(n=>Math.abs(n)>0.001)];
+    } finally { await audio.close(); }
+  })()`);
+  assert.deepEqual(rendered, ["1.0", 1, "旧版钢琴", 1, true]);
+  console.log("PASS: Schema 1.0 reopened and rendered non-silent PCM.");
+}
+
 try {
   await verifyRuntime();
-  const id = "a0fe71b9-1e5d-49ed-823b-cb9a3020509b";
+  // Check the installer's effects before the upgraded app can touch either task.
+  if (upgrade) assert.deepEqual(await snapshot(), previous.projects, "Upgrade changed a project");
   const written = upgrade ? previous.written :
     await run(`(async()=>{const d=window.desktop,id='${id}';const a=await d.add(id,'钢琴','gm.piano');
     const t=a.tracks[0].track_id;const b=await d.note(id,t,60,0,1,72,a.revision);const c=await d.note(id,t,67,12,4,96,b.revision);
@@ -224,8 +269,11 @@ try {
     await d.edit(id,t,'redo',[],undo.revision);
     return [t,c.tracks[0].note_count,clip]})()`);
   assert.equal(written[1], 2);
+  if (seed) await seedLegacy();
+  const projects = seed ? await snapshot() : previous?.projects;
   const rendered =
     await run(`(async()=>{const d=window.desktop,id='${id}',s=await d.summary(id);
+    if(s.schema_version!=="2.0")throw Error("expected Schema 2.0");
     if(!(await d.clips(id,s.tracks[0].track_id)).clips.some(c=>c.clip_id==='${written[2]}'))throw Error('clip did not survive reopen');
     const media=await d.renderUrl(id,0,4);if(media.revision!==s.revision)throw Error('preview revision mismatch');
     const player=document.createElement('audio');player.src=media.url;await new Promise((ok,bad)=>{player.onloadedmetadata=ok;player.onerror=()=>bad(Error('media URL failed'));});
@@ -247,7 +295,13 @@ try {
     Math.abs(rendered[3] - 8) <= 0.001,
     `expected decoded duration near 8s, got ${rendered[3]}`,
   );
-  if (seed) await writeFile(receipt, JSON.stringify({ profile, written }), { flag: "wx" });
+  console.log("PASS: Schema 2.0 reopened and rendered non-silent PCM.");
+  if (seed || upgrade) {
+    await reopenLegacy();
+    assert.deepEqual(await snapshot(), projects, "Reopening or rendering changed a project");
+    if (seed) await writeFile(receipt, JSON.stringify({ profile, written, projects }), { flag: "wx" });
+    console.log("PASS: both source projects retained their byte lengths and SHA-256 digests.");
+  }
   console.log(
     "PASS: installed renderer → shared session → V2 MCP → Lite; project reopened; stereo playback source decodes to eight seconds with nonzero samples.",
   );

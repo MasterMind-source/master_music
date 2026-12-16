@@ -126,12 +126,12 @@ powershell -ExecutionPolicy Bypass -File scripts/test-windows.ps1
 
 ```powershell
 ./scripts/smoke-windows.ps1 -InstallDirectory 'C:\测试\音乐 安装' -VerifyUninstall `
-  -PreviewSetupPath 'C:\ci\Master-Music-0.1.6-win-x64-Setup.exe' -PreviewSha256 $previewSha256 `
-  -SetupPath 'C:\ci\Master-Music-0.2.0-win-x64-Setup.exe' -ExpectedSha256 $windowsSha256 `
+  -PreviewSetupPath 'C:\ci\Master-Music-0.2.0-win-x64-Setup.exe' -PreviewSha256 $previewSha256 `
+  -SetupPath 'C:\ci\Master-Music-0.2.1-win-x64-Setup.exe' -ExpectedSha256 $windowsSha256 `
   -EvidenceDirectory 'C:\ci\upgrade-evidence'
 ```
 
-上例先用旧版创建工程，再升级并重开原工程。按提示完成资源管理器拖放、音源改名与重开、混音导出、听审和撤销重做。听审需另行授权。仅传本地包参数的冒烟不能替代跨版本验收。
+上例从 `v0.2.0-beta` 原位升级到 `v0.2.1-beta`。旧版创建默认 Schema 2.0 工程，同时植入固定的 1.0 钢琴工程。两版分别核验 20 份官方技能、重开两个工程并检查非静音渲染。升级后首次启动前及渲染后均比对原文件长度和 SHA-256。按提示完成资源管理器拖放、音源改名与重开、混音导出、听审和撤销重做。听审需另行授权。仅传本地包参数的冒烟不能替代跨版本验收。
 
 10B 通过并获得发布确认后，才能在同一提交的 `main` 上手动触发发布工作流。填写 CI 摘要的全部十项字段。若重跑 CI，须重跑全部作业并重新锁定、实测。工作流将在草稿回验和标签复核通过后自动公开预发行。
 
