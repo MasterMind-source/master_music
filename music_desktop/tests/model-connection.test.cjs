@@ -37,6 +37,12 @@ test("ww selects the exact model, persists overrides and rereads credentials wit
   const config = (await load().current()).config;
   assert.equal(config.modelId, preset.modelId);
   assert.equal(config.protocol, preset.protocol);
+  const astra = "gpt-6.3-astra";
+  assert.equal(preset.recommendedAudioModel, astra);
+  assert.deepEqual((await load().listState()).providers[0].models, [config.modelId, astra]);
+  const picked = (await load().current({ providerId: "ww", modelId: astra, effort: "auto" })).config;
+  assert.equal(picked.audioInput, true);
+  assert.equal((await load().current()).config.modelId, config.modelId);
   assert.equal(config.effort, "high");
   assert.equal(require("../dist/composer-options").modelRoleHint(config.modelId).badge, "日常快修");
   await fs.writeFile(ww, "API_BASE_URL=https://example.invalid/v1\nAPI_MODEL=explicit");
@@ -192,6 +198,7 @@ test("probe and model discovery route all protocols, bound response size and ref
       headers: req.headers,
       body: body && JSON.parse(body),
     });
+    if (mode === "astra") return res.end(JSON.stringify({ data: [{ id: "model-1" }, { id: "gpt-6.3-astra" }] }));
     if (mode === "large") return res.end("x".repeat(600000));
     if (mode === "redirect") {
       res.writeHead(307, { location: "/unexpected" });
@@ -229,6 +236,9 @@ test("probe and model discovery route all protocols, bound response size and ref
     await models.fetchModels({ baseUrl: base, apiKey: "fixture-secret" }),
     { models: ["model-1"] },
   );
+  mode = "astra";
+  assert.deepEqual((await models.fetchModels({ baseUrl: base })).models, ["gpt-6.3-astra", "model-1"]);
+  mode = "ok";
   for (const [wire, pathPrefix, route, authHeader] of [
     ["openai-chat", "/v1", "/chat/completions", "authorization"],
     ["openai-responses", "/v1", "/responses", "authorization"],
@@ -434,4 +444,16 @@ test("audio opt-ins persist only for the configured endpoint and model", async t
   assert.equal(await current("audio-c"), false);
   await assert.rejects(models.saveProvider({ id: provider.id, audioInput: "true" }), /布尔值/);
   await assert.rejects(models.saveProvider({ id: provider.id, modelOptions: [{ id: "audio-a", audioInput: 1 }] }), /布尔值/);
+});
+
+test("Astra audio probe eligibility is scoped to ww and honors explicit opt-out", async t => {
+  const { models } = await fixture(t);
+  const modelId = "gpt-6.3-astra";
+  const provider = { id: "gateway", baseUrl: "https://example.invalid/v1", modelId };
+  await models.saveProvider(provider);
+  assert.equal((await models.current()).config.audioInput, undefined);
+  await models.saveProvider({ ...provider, preset: "ww" });
+  assert.equal((await models.current()).config.audioInput, true);
+  await models.saveProvider({ ...provider, modelOptions: [{ id: modelId, audioInput: false }] });
+  assert.equal((await models.current()).config.audioInput, false);
 });

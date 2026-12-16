@@ -16,20 +16,18 @@ import {
 import type { PublicProvider } from "./model-connection";
 import { Icon } from "./ui-icon";
 
-import { resolveNativeAudioCapability } from "./audio-capability";
+import { modelAudioInput, resolveNativeAudioCapability } from "./audio-capability";
 import { PROVIDER_PRESETS } from "./provider-presets";
 
 function modelBadges(p: PublicProvider, modelId: string) {
   const preset = PROVIDER_PRESETS.find(item => item.id === p.preset && item.modelId === modelId &&
     item.protocol === p.protocol && (!item.baseUrl || item.baseUrl === p.baseUrl));
-  const option = p.modelOptions?.find(item => item.id === modelId);
-  const providerAudio = p.modelId === modelId ? p.audioInput : undefined;
-  const audioInput = providerAudio === false ? false : option?.audioInput ?? providerAudio;
+  const audioInput = modelAudioInput(p, modelId);
   const badges = [p.verifiedModel === modelId ? "连接已验证" : "待验证"];
   if (preset) badges.push("预设");
   if (availableEfforts(p.protocol, modelId).length > 1) badges.push("可调推理");
   if (preset && "toolUse" in preset && preset.toolUse) badges.push("工具调用");
-  if (resolveNativeAudioCapability({ ...p, modelId, audioInput })) badges.push("音频输入已启用");
+  if (resolveNativeAudioCapability({ ...p, modelId, audioInput })) badges.push("可测试音频");
   return badges;
 }
 

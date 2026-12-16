@@ -173,7 +173,7 @@ export function Arranger({
   referenceOpen: boolean;
   onReference: (trigger: HTMLButtonElement) => void;
   renderReferenceDock?: (props: Pick<ComponentProps<typeof ReferenceSetup>,
-    "audio" | "stemAudio" | "revision" | "isEmptyProject" | "renderRange" | "onPlay" | "onImported" | "onSaved">) => ReactNode;
+    "audio" | "stemAudio" | "revision" | "isEmptyProject" | "renderRange" | "renderSeconds" | "onPlay" | "onImported" | "onSaved">) => ReactNode;
 }) {
   const [lanes, setLanes] = useState<Lane[]>([]),
     [rev, setRev] = useState(0),
@@ -3181,6 +3181,8 @@ export function Arranger({
       revision: rev,
       isEmptyProject: lanes.length === 0,
       renderRange: transport.range,
+      renderSeconds: timeline && beatSeconds(timeline, barBeat(timeline, transport.range[1])) -
+        beatSeconds(timeline, barBeat(timeline, transport.range[0] - 1)),
       onPlay: () => audio.current?.pause(),
       onImported: () => { if (alive.current) void loadArrangement(++requests.current); },
       onSaved: bundle => {

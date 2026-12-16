@@ -10,16 +10,16 @@ const { referenceChords } = require("./reference-audio.cjs");
 const { midiImportFixture } = require("./midi-import.cjs");
 app.disableHardwareAcceleration();
 
-async function checkNativeAudioIPC(js, task) {
+async function checkNativeAudioIPC(js, task, { wait, click, closeReference, openReference, referenceFile }) {
   const { createServer } = require("node:http");
   const profile = app.getPath("userData");
-  const providerId = "native-audio-fixture";
-  const pick = { providerId, modelId: "audio-fixture", effort: "auto" };
+  const pick = { modelId: "gpt-6.3-astra", effort: "auto" };
   const captured = [];
   const expectedNote = "音色与乐器：柔和。\n空间与混响：偏干。\n乐句与情绪：平稳。\n编曲对比与听审：无明显爆音。";
+  const { encodeNativeAudio, nativeAudioFFmpeg } = require("../../dist/native-audio");
+  const ffmpeg = nativeAudioFFmpeg(path.resolve(__dirname, "../../build/runtime"));
   function probeAnswer(data) {
-    const ffmpeg = require("../../dist/native-audio").nativeAudioFFmpeg(path.resolve(__dirname, "../../build/runtime"));
-    const pcm = execFileSync(ffmpeg, ["-v", "error", "-f", "mp3", "-i", "pipe:0", "-f", "s16le", "-ac", "1", "-ar", "24000", "pipe:1"],
+    const pcm = execFileSync(ffmpeg, ["-threads", "1", "-filter_threads", "1", "-v", "error", "-f", "mp3", "-i", "pipe:0", "-f", "s16le", "-ac", "1", "-ar", "24000", "pipe:1"],
       { input: Buffer.from(data, "base64") });
     const beeps = [];
     let current;
@@ -51,7 +51,11 @@ async function checkNativeAudioIPC(js, task) {
       const [prompt, audio] = body.input[0].content;
       assert.equal(body.tools, undefined);
       const data = audio.input_audio.data;
+      assert.equal(body.model, pick.modelId);
       captured.push(data);
+      // Only the render button's first attempt is rejected. The retry must stay on this model.
+      assert.equal(audio.input_audio.format, captured.length === 4 ? "wav" : "mp3");
+      if (captured.length === 3) return res.writeHead(415).end();
       const text = prompt.text.startsWith("Listen to the five") ? probeAnswer(data) : expectedNote;
       res.end(JSON.stringify({ output: [{ type: "message", content: [{ type: "output_text", text }] }],
         usage: { input_tokens: 99999 } }));
@@ -69,13 +73,69 @@ async function checkNativeAudioIPC(js, task) {
   };
   try {
     const baseUrl = `http://127.0.0.1:${server.address().port}/v1`;
-    await call(`await d.providers.save(id,{id:pick.providerId,name:"Audio fixture",protocol:"openai-responses",
-      baseUrl:${JSON.stringify(baseUrl)},modelId:pick.modelId,audioInput:true});`);
+    await closeReference();
+    await js("document.querySelector('.model-trigger').click()");
+    await click("添加提供商");
+    await js("document.querySelector('[aria-label=Ollama]').click()");
+    await click("下一步");
+    await js("document.querySelector('.provider-advanced summary').click()");
+    await click("编辑连接 JSON");
+    const draft = { name: "Audio fixture", protocol: "openai-responses", baseUrl, modelId: "text-default",
+      modelOptions: [{ id: pick.modelId, audioInput: true }] };
+    await js(`(()=>{const field=document.querySelector('.config-json textarea');
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(field,${JSON.stringify(JSON.stringify(draft))});
+      field.dispatchEvent(new Event('input',{bubbles:true}));})()`);
+    await click("应用配置");
+    await click("仅保存");
+    await wait("document.querySelector('.model-trigger').textContent.includes('text-default')");
+    await js("document.querySelector('[aria-label=关闭模型设置]').click()");
+    await js("document.querySelector('.model-trigger').click()");
+    await wait("!!document.querySelector('.choose-model')");
+    await js("document.querySelector('.choose-model').click()");
+    await wait("!!document.querySelector('.model-choice[data-role-recommended]')");
+    await js("document.querySelector('.model-choice[data-role-recommended]').click()");
+    await wait("document.querySelector('.model-trigger').textContent.includes('gpt-6.3-astra')");
+    pick.providerId = await call("return (await d.providers.list(id)).activeProviderId");
+    await js("document.querySelector('[aria-label=设置]').click()");
+    await click("模型连接");
+    await click("测试音频听辨");
+    await wait("document.querySelector('.audio-capability-card')?.textContent.includes('已通过真实听辨验证')");
+    await js("document.querySelector('[aria-label=关闭模型设置]').click()");
+    await openReference();
+    const card = "document.querySelector('[aria-label=独立无工具听感笔记]')";
+    await wait(card + "?.textContent.includes('已验证可用')");
+    await js(card + ".querySelector('summary').click()");
+    const consent = card + ".querySelector('input[type=checkbox]')";
+    const listen = async () => {
+      await wait(consent + "?.checked === false");
+      await js(consent + ".click()");
+      await click("生成独立听感笔记");
+      await wait(card + ".querySelector('pre')?.textContent === " + JSON.stringify(expectedNote));
+      assert.equal(await js(consent + ".checked"), false);
+    };
+    await listen();
+    assert.equal(captured.length, 2);
+    const reference = await encodeNativeAudio(ffmpeg, referenceFile, "audio/wav", { start: 0.5, end: 9.75 }, AbortSignal.timeout(5000));
+    assert.ok(reference.equals(Buffer.from(captured[1], "base64")), "reference uses absolute source times");
+    await js(`(()=>{const select=${card}.querySelector('select');select.value='render';
+      select.dispatchEvent(new Event('change',{bubbles:true}));})()`);
+    await wait("!" + card + ".querySelector('pre')");
+    await listen();
+    assert.equal(captured.length, 4);
+    const retry = Buffer.from(captured[3], "base64");
+    assert.equal(retry.toString("ascii", 0, 4), "RIFF");
+    assert.equal(retry.readUInt32LE(24), 8000);
+    assert.ok(retry.length + Buffer.from(captured[2], "base64").length <= 2097152);
+    // The only note begins on beat zero. Reusing the reference offset cuts it out.
+    const onset = execFileSync(ffmpeg, ["-threads", "1", "-filter_threads", "1", "-v", "error",
+      "-f", "mp3", "-i", "pipe:0", "-t", "0.25", "-f", "s16le", "-ac", "1", "pipe:1"],
+      { input: Buffer.from(captured[2], "base64") });
+    assert.ok(new Int16Array(onset.buffer, onset.byteOffset, onset.length / 2).some(sample => Math.abs(sample) > 100));
+    assert.ok(await call("return (await d.audioCapabilityStatus(id,pick)).verified"));
     const history = await call("return localStorage.getItem('music-workspace')");
     const stored = persisted();
     const context = await call("return (await d.syncState(id)).contextUsage");
-    assert.equal((await call("return d.audioCapabilityStatus(id,pick)")).verified, false);
-    assert.equal((await call("return d.verifyAudioEndpoint(id,pick)")).status.verified, true);
+
     const replies = await call(`
       const ref=await d.currentReference(id), summary=await d.summary(id);
       const {endpointKey:targetEndpoint}=await d.audioCapabilityStatus(id,pick);
@@ -95,7 +155,7 @@ async function checkNativeAudioIPC(js, task) {
       assert.equal(reply.note, expectedNote, JSON.stringify(reply));
       assert.equal(reply.usage.inputTokens, 99999);
     }
-    assert.equal(captured.length, 4);
+    assert.equal(captured.length, 7);
     const stale = await call(`
       const before=await d.audioCapabilityStatus(id,pick);
       await d.providers.save(id,{id:pick.providerId,apiKey:"fixture-rotated"});
@@ -108,7 +168,7 @@ async function checkNativeAudioIPC(js, task) {
   } finally {
     server.closeAllConnections();
     server.close();
-    await call("await d.providers.delete(id,pick.providerId)");
+    if (pick.providerId) await call("await d.providers.delete(id,pick.providerId)");
   }
 }
 
@@ -2501,7 +2561,6 @@ app.once("browser-window-created", (_event, win) => {
         assert.ok(Buffer.byteLength(facts.draft) <= 8192);
         assert.equal(facts.note, "Audition note");
         assert.ok(facts.providers.includes("deterministic_draft"));
-        await checkNativeAudioIPC(js, JSON.parse(bassThread));
         const audioSelector = "document.querySelector('[aria-label=参考原音]')";
         await wait(audioSelector + "?.readyState >= 2");
         await js(`(async()=> {
@@ -2521,6 +2580,8 @@ app.once("browser-window-created", (_event, win) => {
         await wait("document.querySelector('[aria-label=参考曲校准]')?.textContent.includes('分段分析')");
         assert.equal(await js(audioSelector + ".src"), originalUrl);
         assert.equal(await js(audioSelector + ".currentTime"), 9.75);
+        await checkNativeAudioIPC(js, JSON.parse(bassThread), { wait, click, closeReference, openReference, referenceFile });
+        await wait(audioSelector + "?.readyState >= 2");
         await js(audioSelector + ".currentTime = 0.75");
         await wait(audioSelector + "?.seeking === false");
         await click("标为首拍");

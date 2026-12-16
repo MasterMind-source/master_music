@@ -13,6 +13,7 @@ import type {
   SkillDetail,
   SkillSummary,
 } from "./desktop-types";
+import type { ModelPick } from "./composer-options";
 import type { AudioStatus, ListeningNote } from "./native-audio";
 import { makeImportId } from "./reference-import-id.mts";
 
@@ -285,6 +286,8 @@ export function ReferenceSetup({
   revision = 0,
   isEmptyProject = false,
   renderRange,
+  renderSeconds,
+  modelPick,
   onSaved,
   onPlay,
   onImported,
@@ -299,6 +302,8 @@ export function ReferenceSetup({
   revision?: number;
   isEmptyProject?: boolean;
   renderRange?: [number, number];
+  renderSeconds?: number;
+  modelPick?: ModelPick;
   onSaved: (bundle: string) => void;
   onPlay: () => void;
   onImported?: () => void;
@@ -345,8 +350,8 @@ export function ReferenceSetup({
   const [audioStatus, setAudioStatus] = useState<AudioStatus>();
   const [listeningConsent, setListeningConsent] = useState(false);
   const [listeningTarget, setListeningTarget] = useState<"reference" | "render">("reference");
-  const [listeningBusy, setListeningBusy] = useState(false);
   const [listeningTurnId, setListeningTurnId] = useState<string>();
+  const listeningBusy = !!listeningTurnId;
   const [listeningNote, setListeningNote] = useState<ListeningNote>();
   const [listeningError, setListeningError] = useState("");
 
@@ -400,7 +405,9 @@ export function ReferenceSetup({
   // Check native audio capability when panel opens
   useEffect(() => {
     let live = true;
-    void window.desktop.audioCapabilityStatus(id).then(result => {
+    setAudioStatus(undefined);
+    const unsubscribe = window.desktop.providers.onGeneration(() => setAudioStatus(undefined));
+    void window.desktop.audioCapabilityStatus(id, modelPick).then(result => {
       if (!live) return;
       if ("ok" in result) {
         setAudioStatus({ endpointKey: "", enabled: false, verified: false, mode: "fact-only" });
@@ -410,8 +417,27 @@ export function ReferenceSetup({
     }).catch(() => {
       if (live) setAudioStatus({ endpointKey: "", enabled: false, verified: false, mode: "fact-only" });
     });
-    return () => { live = false; };
-  }, [id]);
+    return () => { live = false; unsubscribe(); };
+  }, [id, modelPick?.providerId, modelPick?.modelId]);
+
+  const canRender = revision > 0 && !isEmptyProject && renderRange && renderSeconds !== undefined && renderSeconds > 0 &&
+    renderRange[1] - renderRange[0] < 32;
+  const render = listeningTarget === "render" && canRender;
+  const clipRange = render
+    ? { start: 0, end: Math.min(120, renderSeconds) }
+    : reading && { start: reading.range.start, end: Math.min(reading.range.end, reading.range.start + 120) };
+  const activeTurn = useRef<string | undefined>(undefined);
+  useLayoutEffect(() => {
+    setListeningConsent(false);
+    setListeningNote(undefined);
+    setListeningError("");
+    setListeningTurnId(undefined);
+    return () => {
+      if (activeTurn.current) void window.desktop.cancelListeningNote(id, activeTurn.current).catch(() => {});
+      activeTurn.current = undefined;
+    };
+  }, [id, audioStatus?.endpointKey, listeningTarget, reading?.reading_key, clipRange?.start, clipRange?.end,
+      render && revision, render && renderRange?.[0], render && renderRange?.[1]]);
 
   useEffect(() => {
     setImportReceipt(undefined);
@@ -574,35 +600,32 @@ export function ReferenceSetup({
   }
 
   async function handleListeningNote() {
-    if (!reading || !audioStatus || audioStatus.mode !== "native-audio" || !listeningConsent || listeningBusy) return;
-    setListeningBusy(true);
+    if (!reading || !clipRange || audioStatus?.mode !== "native-audio" || !listeningConsent || activeTurn.current) return;
+    setListeningConsent(false);
     setListeningError("");
-    const turnId = `listen-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    setListeningNote(undefined);
+    const turnId = crypto.randomUUID();
+    activeTurn.current = turnId;
     setListeningTurnId(turnId);
     try {
-      const clipEnd = Math.min(reading.range.end, reading.range.start + 120);
-      const source = listeningTarget === "render" && revision > 0 && !isEmptyProject && renderRange
-        ? { kind: "render" as const, revision, startBar: Math.max(0, renderRange[0] - 1), endBar: Math.max(1, renderRange[1]) }
+      const source = render && renderRange
+        ? { kind: "render" as const, revision, startBar: renderRange[0] - 1, endBar: renderRange[1] }
         : { kind: "reference" as const, referenceId: reading.reference_id, readingKey: reading.reading_key };
       const result = await window.desktop.analyzeListeningNote(id, {
-        turnId,
-        source,
-        clipRange: { start: reading.range.start, end: Math.max(reading.range.start + 0.5, clipEnd) },
-        targetEndpoint: audioStatus.endpointKey,
-        consent: true,
-      });
-      if (!alive.current) return;
+        turnId, source, clipRange, targetEndpoint: audioStatus.endpointKey, consent: true,
+        bounds: { formats: ["mp3", "wav"], intervals: [clipRange], maxBytes: 2 * 1024 * 1024, maxTransmissions: 2 },
+      }, modelPick);
+      if (activeTurn.current !== turnId) return;
       if ("ok" in result && !result.ok) {
         setListeningError(result.message);
       } else {
         setListeningNote(result);
-        setListeningConsent(false);
       }
     } catch {
-      if (alive.current) setListeningError("独立听感分析失败，已保持纯事实模式。");
+      if (activeTurn.current === turnId) setListeningError("独立听感分析失败，已保持纯事实模式。");
     } finally {
-      if (alive.current) {
-        setListeningBusy(false);
+      if (activeTurn.current === turnId) {
+        activeTurn.current = undefined;
         setListeningTurnId(undefined);
       }
     }
@@ -1043,7 +1066,7 @@ export function ReferenceSetup({
               </small>
             ) : (
               <>
-                {revision > 0 && !isEmptyProject && renderRange && (
+                {canRender && renderRange && (
                   <label>听审对象<select value={listeningTarget} disabled={listeningBusy}
                     onChange={event => setListeningTarget(event.currentTarget.value as "reference" | "render")}>
                     <option value="reference">参考曲当前片段</option>
@@ -1057,7 +1080,8 @@ export function ReferenceSetup({
                     disabled={listeningBusy}
                     onChange={event => setListeningConsent(event.currentTarget.checked)}
                   />
-                  <span>同意本次发送 ≤120s / ≤2 MiB 去元数据 MP3（独立请求、不留 Base64 历史）</span>
+                  <span>同意向 {audioStatus.destination} 发送{render ? "渲染片段" : "参考原音"} {clipRange?.start}–{clipRange?.end} 秒。
+                    去除元数据，MP3 或紧凑 WAV，仅在 413/415 时换格式重试，最多 2 次，累计 ≤2 MiB。</span>
                 </label>
                 <div className="reference-player-actions">
                   <button type="button" disabled={listeningBusy || !listeningConsent} onClick={() => void handleListeningNote()}>

@@ -59,7 +59,8 @@ export type ProviderState = {
 };
 type Store = { proxy?: ProxySettings; activeProviderId: string | null; providers: Provider[] };
 
-import { PROVIDER_PRESETS } from "./provider-presets";
+import { modelAudioInput } from "./audio-capability";
+import { PROVIDER_PRESETS, wwPreset } from "./provider-presets";
 export { PROVIDER_PRESETS };
 function model(value: unknown): string {
   if (typeof value !== "string" || !modelIdPattern.test(value))
@@ -171,7 +172,7 @@ export function modelConnection(
           API_MODEL: env.MASTER_MUSIC_MODEL,
           API_PROTOCOL: env.MASTER_MUSIC_PROTOCOL,
         };
-    const modelId = model(s.modelId ?? v.API_MODEL ?? (ww ? PROVIDER_PRESETS.find(p => p.id === "ww")?.modelId : undefined));
+    const modelId = model(s.modelId ?? v.API_MODEL ?? (ww ? wwPreset.modelId : undefined));
     return {
       id: file
         ? ww
@@ -183,7 +184,7 @@ export function modelConnection(
       protocol: protocol(v.API_PROTOCOL),
       baseUrl: endpoint(v.API_BASE_URL),
       modelId,
-      models: [modelId],
+      models: ww ? [...new Set([modelId, wwPreset.recommendedAudioModel])] : [modelId],
       ...(file ? { envFile: file } : { environment: true }),
       updatedAt: new Date().toISOString(),
     };
@@ -317,7 +318,7 @@ export function modelConnection(
     const inherit = sameOrigin && input.apiKey === undefined;
     if (input.apiKey !== undefined && typeof input.apiKey !== "string")
       throw Error("密钥格式无效");
-    const models = input.models ?? old?.models ?? [];
+    const models = input.models ?? old?.models ?? (preset === "ww" ? [wwPreset.recommendedAudioModel] : []);
     if (!Array.isArray(models)) throw Error("模型列表格式无效");
     const contextWindow = tokenOverride(input.contextWindow === undefined ? old?.contextWindow : input.contextWindow, 1024, "上下文窗口");
     const maxTokens = tokenOverride(input.maxTokens === undefined ? old?.maxTokens : input.maxTokens, 1, "最大输出");
@@ -398,6 +399,11 @@ export function modelConnection(
   }
   return {
     listState: (pick?: ModelPick | null) => serialize(storeFile, async () => publicState(await store(), pick)),
+    // Re-read credentials and proxy policy without changing Main's selected model.
+    currentGeneration: () => serialize(storeFile, async () => {
+      await observe(await store());
+      return configGeneration;
+    }),
     downloadRoute: () => serialize(storeFile, async () => {
       const { policy } = await observe(await store());
       return (url: URL) => proxyFor(url, policy);
@@ -410,9 +416,7 @@ export function modelConnection(
       const levels = availableEfforts(p.protocol, modelId);
       const inherited = !pick || pick.useModelDefault === true;
       const options = p.modelOptions?.find(option => option.id === modelId);
-      const providerAudio = modelId === p.modelId ? p.audioInput : undefined;
-      const audioInput = providerAudio === false || options?.audioInput === false
-        ? false : options?.audioInput ?? providerAudio;
+      const audioInput = modelAudioInput(p, modelId);
       if (!inherited && !levels.includes(pick.effort)) throw Error("此模型不支持选定的推理档位");
       const configured = options?.defaultEffort;
       const validDefault = configured && levels.includes(configured) ? configured : undefined;
@@ -533,7 +537,7 @@ export function modelConnection(
                   !containsSecret(id, p),
               ),
             ),
-          ],
+          ].sort((a, b) => Number(b === wwPreset.recommendedAudioModel) - Number(a === wwPreset.recommendedAudioModel)),
         };
       } catch (e) {
         return { models: [], ...requestError(e) };

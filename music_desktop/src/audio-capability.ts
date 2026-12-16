@@ -1,4 +1,5 @@
-import type { Protocol } from "./model-connection";
+import { wwPreset } from "./provider-presets";
+import type { Protocol, PublicProvider } from "./model-connection";
 
 export type AudioEndpoint = { baseUrl: string; protocol: Protocol; modelId: string; configGeneration?: number; audioInput?: boolean };
 const supported = new Set<Protocol>(["openai-responses", "openai-completions", "google-generative-ai"]);
@@ -13,4 +14,14 @@ export function capabilityKey(endpoint: AudioEndpoint) {
 export function resolveNativeAudioCapability(endpoint: AudioEndpoint): boolean {
   if (endpoint.audioInput === false || !supported.has(endpoint.protocol)) return false;
   return endpoint.audioInput === true || knownEndpoints.has(capabilityKey(endpoint));
+}
+
+// Eligible for a synthetic listening test only. Never infer gateway support from a model name.
+export function modelAudioInput(provider: Pick<PublicProvider, "modelId" | "preset" | "protocol" | "audioInput" | "modelOptions">, modelId: string) {
+  const configured = provider.modelId === modelId ? provider.audioInput : undefined;
+  const override = provider.modelOptions?.find(item => item.id === modelId)?.audioInput;
+  if (configured === false || override === false) return false;
+  if (configured || override) return true;
+  if (provider.preset === wwPreset.id && modelId === wwPreset.recommendedAudioModel &&
+      (provider.protocol === "openai-completions" || provider.protocol === "openai-responses")) return true;
 }

@@ -51,6 +51,7 @@ export const PROVIDER_PRESETS = [
     protocol: "openai-completions",
     baseUrl: "",
     modelId: "gpt-6.1-sol",
+    recommendedAudioModel: "gpt-6.3-astra",
   },
   {
     id: "custom",
@@ -60,3 +61,5 @@ export const PROVIDER_PRESETS = [
     modelId: "",
   },
 ] as const;
+
+export const wwPreset = PROVIDER_PRESETS.find(p => p.id === "ww")!;

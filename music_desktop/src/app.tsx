@@ -2559,6 +2559,7 @@ function App() {
               renderReferenceDock={dock?.kind === "reference" && workspaceView !== "chat" ? props => (
                 <ReferenceSetup
                   {...props}
+                  modelPick={task.modelPick}
                   id={task.id}
                   onClose={closeReference}
                   onUseAuditionNote={bringAuditionNoteToChat}

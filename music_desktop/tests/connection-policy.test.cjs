@@ -26,7 +26,7 @@ async function fixture(t, handle, env = {}) {
   const server = createServer(handle);
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
-  const audio = new NativeAudio(nativeAudioFFmpeg(resources));
+  const audio = new NativeAudio(nativeAudioFFmpeg(resources), () => models.currentGeneration());
   const models = modelConnection(root, root, env, () => audio.invalidate());
   const baseUrl = "http://127.0.0.1:" + server.address().port;
   const draft = { id: "test", modelId: "fixture", baseUrl, apiKey: secret, audioInput: true };
@@ -121,7 +121,7 @@ test("generations revoke grants, connection and listening verification, includin
   const last = (await models.current()).config;
   assert.equal(last.configGeneration, generation);
   assert.equal(audio.status(last).verified, false);
-  assert.throws(() => grants.consume(token, binding, last), { code: "invalid_grant" });
+  assert.throws(() => grants.consume(token, binding, last, { configGeneration: first.configGeneration }, Buffer.alloc(1)), { code: "invalid_grant" });
   const stale = await audio.analyze(last, "project", { ...binding, consent: true }, AbortSignal.timeout(2000),
     () => assert.fail("old consent opened audio"));
   assert.equal(stale.code, "invalid_grant");
@@ -214,4 +214,33 @@ test("changing credentials cancels an in-flight listening challenge and cannot r
   assert.equal((await verification).ok, false);
   assert.equal(audio.status(first).verified, false);
   assert.equal(audio.status((await models.current()).config).verified, false);
+});
+
+test("Main re-reads a changed credential file before the next audio send without reselecting a model", async t => {
+  let sends = 0;
+  const { models, audio, root, draft } = await fixture(t, (req, res) => {
+    sends++;
+    req.resume();
+    res.end(JSON.stringify({ choices: [{ message: { content: "LLLLH 1" } }] }));
+  });
+  const file = path.join(root, "gateway.env");
+  const configure = value => writeFile(file, "API_BASE_URL=" + draft.baseUrl + "\nAPI_MODEL=default\nAPI_KEY=" + value);
+  await configure("one");
+  await models.selectFile(file);
+  const providerId = (await models.listState()).activeProviderId;
+  await models.saveProvider({ id: providerId, modelOptions: [{ id: "selected", audioInput: true }] });
+  const { config } = await models.current({ providerId, modelId: "selected", effort: "auto" });
+  assert.equal(await models.currentGeneration(), config.configGeneration);
+  const signal = AbortSignal.timeout(5000);
+  const verification = await audio.verifyAudioEndpoint(config, signal, 0);
+  assert.ok(verification.ok);
+  const request = { turnId: "turn", source: { kind: "render", revision: 1, startBar: 0, endBar: 1 },
+    clipRange: { start: 0, end: 1 }, consent: true, targetEndpoint: verification.status.endpointKey };
+  const result = await audio.analyze(config, "project", request, signal, async () => {
+    await configure("two");
+    return { audio: require("./fixtures/reference-audio.cjs").referenceChords(), contentType: "audio/wav" };
+  });
+  assert.equal(result.ok, false);
+  assert.equal(audio.status(config).verified, false);
+  assert.equal(sends, 1);
 });

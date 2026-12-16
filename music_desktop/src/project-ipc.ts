@@ -1,5 +1,5 @@
 import { isReferenceMeter } from "./desktop-types.js";
-import { AudioError, NativeAudio, audioFailure, nativeAudioFFmpeg, type AudioClipRange, type ListeningAudioSource, type ListeningRequest, type ListeningSource } from "./native-audio";
+import { AUDIO_MAX_BYTES, AudioError, NativeAudio, audioFailure, nativeAudioFFmpeg, type AudioClipRange, type ListeningAudioSource, type ListeningRequest, type ListeningSource } from "./native-audio";
 import type { SkillStore } from "../../music_agent_core/packages/pi-core/src/skill-types.js" with { "resolution-mode": "import" };
 import { checkedCreationMode, checkedSkills, type CreationMode, type ModelPick, type TurnPreferences } from "./composer-options";
 import type { PreviewAudio, PreviewFile, ReferenceAudioType } from "./preview-file";
@@ -218,6 +218,12 @@ function checkedListeningRequest(value: unknown): ListeningRequest {
       !uuid.test(request.turnId) || !request.clipRange || !source ||
       !isScopeIdentifier(request.targetEndpoint, 4096))
     throw new AudioError("invalid_grant");
+  // The standalone renderer control authorizes one clip and at most one format retry.
+  const bounds = request.bounds;
+  if (bounds !== undefined && (!bounds || bounds.maxBytes > AUDIO_MAX_BYTES || bounds.maxTransmissions > 2 ||
+      !Array.isArray(bounds.intervals) || bounds.intervals.length !== 1 ||
+      bounds.intervals[0]?.start !== request.clipRange.start || bounds.intervals[0]?.end !== request.clipRange.end))
+    throw new AudioError("invalid_grant");
   if (source.kind === "reference") {
     if (!isScopeIdentifier(source.referenceId, 128) || !isScopeIdentifier(source.readingKey, 256))
       throw new AudioError("invalid_grant");
@@ -226,7 +232,7 @@ function checkedListeningRequest(value: unknown): ListeningRequest {
       !validBarRange(source.startBar, source.endBar) || source.endBar - source.startBar > 32 ||
       (source.kind === "stem" && (!isScopeIdentifier(source.trackId, 128) || ["master", "master_bus"].includes(source.trackId))))
     throw new AudioError("invalid_grant");
-  return { turnId: request.turnId, consent: true, source, clipRange: request.clipRange, targetEndpoint: request.targetEndpoint };
+  return { turnId: request.turnId, consent: true, source, clipRange: request.clipRange, bounds, targetEndpoint: request.targetEndpoint };
 }
 
 function checkedReferenceAsset(input: unknown): ReferenceAsset {
@@ -265,7 +271,7 @@ export function installProjects(
 ) {
   const folders = projectFolders(app.getPath("userData"));
   const media = new PreviewMedia();
-  const audio = new NativeAudio(nativeAudioFFmpeg(resources()));
+  const audio: NativeAudio = new NativeAudio(nativeAudioFFmpeg(resources()), () => models.currentGeneration());
   const models = modelConnection(app.getPath("home"), app.getPath("userData"), process.env, generation => {
     audio.invalidate();
     const w = window();

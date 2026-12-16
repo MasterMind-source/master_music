@@ -331,9 +331,9 @@ export function ModelSettings({
                           <strong>原生音频直听（独立无工具）</strong>
                           <small>
                             {audioStatus?.mode === "native-audio"
-                              ? "已通过真实听辨验证 · 可用于参考曲短片段与成品听审（单次授权、≤2 MiB MP3）"
+                              ? "已通过真实听辨验证 · 可用于参考曲短片段与成品听审（单次授权、MP3 / 紧凑 WAV）"
                               : audioStatus?.enabled
-                                ? "已开启端点能力，但尚未通过真实听辨验证 · 当前使用纯事实模式"
+                                ? "尚未通过听辨验证 · 测试只发送合成音，MP3 遇 413/415 可重试紧凑 WAV，最多 2 次、累计 ≤2 MiB"
                                 : "当前端点未开启原生音频 · 自动使用本地 AMT 纯事实模式"}
                           </small>
                         </div>
