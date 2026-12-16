@@ -57,6 +57,7 @@ type Task = {
   listeningAudioSource(source: ListeningSource, range: AudioClipRange, signal: AbortSignal): Promise<ListeningAudioSource | null>;
   getSyncState(): import("./sync-types").SyncState;
   reopen(): Promise<unknown>;
+  timeline(): ReturnType<Desktop["timeline"]>;
   diagnostics(version: string): Record<string, unknown>;
   lockScope(input: LockScopeInput): ReturnType<Desktop["lockScope"]>;
   unlockScope(scopeId: string): Promise<boolean>;
@@ -82,7 +83,7 @@ type Task = {
     a: number,
     b: number,
     trackId?: string,
-  ): Promise<{ bytes: PreviewAudio; revision: number }>;
+  ): Promise<{ bytes: PreviewAudio; revision: number; meter?: import("./desktop-types").MasterReading }>;
   presets(): Promise<unknown>;
   sounds(): ReturnType<Desktop["sounds"]>;
   soundPreviewPresets(soundId: string): ReturnType<Desktop["soundPreviewPresets"]>;
@@ -120,6 +121,8 @@ type Task = {
   preview(preset: string): Promise<Uint8Array>;
   bindDefaults(): Promise<unknown>;
   bind(track: string, preset: string, rev: number): Promise<unknown>;
+  sendLevel(track: string, bus: string, db: number | null, revision: number): Promise<void>;
+  clearSolo(revision: number): Promise<void>;
   mix(
     track: string,
     param: "mute" | "solo",
@@ -980,6 +983,16 @@ export function installProjects(
     if (op === "removeSound" && typeof args[0] === "string") return task.removeSound(args[0]);
     if (op === "presets") return task.presets();
     if (op === "syncState") return task.getSyncState();
+    if (op === "timeline") return task.timeline();
+    if (op === "exportDiagnostics") {
+      const pick = await dialog.showSaveDialog(window()!, {
+        title: "导出脱敏诊断包", defaultPath: "master-music-diagnostics.json",
+        filters: [{ name: "JSON", extensions: ["json"] }],
+      });
+      if (pick.canceled || !pick.filePath) return false;
+      await writeFile(pick.filePath, JSON.stringify(task.diagnostics(app.getVersion()), null, 2) + "\n", { mode: 0o600 });
+      return true;
+    }
     if (op === "diagnostics") return task.diagnostics(app.getVersion());
     if (op === "reopen") {
       if (entry.busyChat) throw Error("请先暂停当前对话");
@@ -1013,12 +1026,12 @@ export function installProjects(
       Number(args[0]) >= 0 &&
       Number(args[1]) > Number(args[0])
     ) {
-      const { bytes, revision } = await task.renderPreview(
+      const { bytes, revision, meter } = await task.renderPreview(
         Number(args[0]),
         Number(args[1]),
         args[2] as string | undefined,
       );
-      return { url: media.issue(bytes, id), revision };
+      return { url: media.issue(bytes, id), revision, meter };
     }
     if (
       op === "render" &&
@@ -1032,7 +1045,7 @@ export function installProjects(
       return task.render(args[0] as number, args[1] as number);
     const validPreset = (p: unknown) =>
       typeof p === "string" &&
-      /^(?:(?:desktop\.[0-9a-f-]{36}|library\.[a-z0-9-]{1,64})::)?(?:gm\.[a-z0-9_]{1,64}|sf2\.b[0-9]{1,5}\.p[0-9]{1,3})$/u.test(p);
+      /^(?:(?:desktop\.[0-9a-f-]{36}|library\.[a-z0-9-]{1,64})::)?(?:gm\.[a-z0-9_]{1,64}|sf2\.b[0-9]{1,5}\.p[0-9]{1,3}|(?:sfz|wavkit)\.default)$/u.test(p);
     if (op === "preview" && validPreset(args[0]))
       return task.preview(String(args[0]));
     if (
@@ -1042,6 +1055,12 @@ export function installProjects(
       Number.isSafeInteger(args[2])
     )
       return task.bind(args[0], String(args[1]), Number(args[2]));
+    if (op === "clearSolo" && args.length === 1 && Number.isSafeInteger(args[0]))
+      return task.clearSolo(Number(args[0]));
+    if (op === "sendLevel" && args.length === 4 && typeof args[0] === "string" &&
+        typeof args[1] === "string" && args[1].length <= 128 && Number.isSafeInteger(args[3]) &&
+        (args[2] === null || (typeof args[2] === "number" && args[2] >= -120 && args[2] <= 6)))
+      return task.sendLevel(args[0], args[1], args[2], Number(args[3]));
     if (
       op === "mix" &&
       typeof args[0] === "string" &&
@@ -1398,6 +1417,8 @@ export function installProjects(
           "bind",
           "bindDefaults",
           "mix",
+          "sendLevel",
+          "clearSolo",
           "addAudio",
           "importAudio",
           "importReferenceTracks",

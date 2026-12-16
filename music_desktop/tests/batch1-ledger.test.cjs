@@ -30,10 +30,19 @@ test("Main reports ledger ENOSPC without blocking project creation, save, undo o
   await session.saveProject();
   assert.equal((await session.clips(addedTrack)).clips.length, 0);
   assert.equal(session.getSyncState().ledger.gap, "ENOSPC");
+  const safe = session.getSyncState().resumePoint;
+  assert.ok(safe);
+  assert.deepEqual(await session.timeline(), []);
+  await session.mix(addedTrack, "mute", true, safe.revision);
+  assert.equal((await session.summary()).dirty, true);
+  assert.deepEqual(session.getSyncState().resumePoint, safe);
   assert.ok(session.diagnostics().ledger.dropped > 0);
   full = false;
   const restored = await session.reopen();
   assert.equal(restored.tracks[0].track_id, addedTrack);
+  assert.deepEqual(session.getSyncState().resumePoint, {
+    source: "disk", revision: restored.project_revision, engine: restored.engine_revision,
+  });
   for (let i = 0; session.getSyncState().ledger.degraded && i < 100; i++)
     await new Promise(resolve => setTimeout(resolve, 10));
   const { ledger: state } = session.getSyncState();

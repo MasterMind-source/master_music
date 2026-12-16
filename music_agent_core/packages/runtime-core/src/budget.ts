@@ -43,6 +43,10 @@ export class ExecutionBudgetTracker {
     this.startedAt = now;
   }
 
+  get caps() {
+    return { input: this.maxInputTokens, tools: this.maxToolCalls, wall: this.maxWallClockMs };
+  }
+
   private stop = new AbortController();
   private timer?: NodeJS.Timeout;
   get signal() { return this.stop.signal; }

@@ -3,6 +3,7 @@ import { barAt, barBeat, beatSeconds, secondsBeat, visibleBarlines } from "./tra
 import type {
   AuditionLoudnessReading,
   BassComparison,
+  MasterReading,
   ExportFormat,
   Summary,
   Track,
@@ -77,6 +78,7 @@ function barLabelStride(barPixels: number): number {
 
 function MixerFader({
   label,
+  reset = 0,
   trackName,
   min,
   max,
@@ -86,6 +88,7 @@ function MixerFader({
   commit,
 }: {
   label: string;
+  reset?: number;
   trackName: string;
   min: number;
   max: number;
@@ -105,8 +108,8 @@ function MixerFader({
       title={`双击重置${label}`}
       onDoubleClick={() => {
         if (!disabled) {
-          setDraft(0);
-          if (value !== 0) commit(0);
+          setDraft(reset);
+          if (value !== reset) commit(reset);
         }
       }}
     >
@@ -149,7 +152,21 @@ function auditionLevel(reading: AuditionLoudnessReading) {
   }
 }
 
+function MasterMeter({ reading }: { reading?: MasterReading }) {
+  const format = (value?: number | null) => value != null && Number.isFinite(value) ? value.toFixed(1) : "—";
+  const gated = reading?.integrated_lufs == null;
+  return <div className="master-meter" aria-label="母带计量" role="status">
+    <strong>母带</strong>
+    <span>综合 {format(reading?.integrated_lufs)} LUFS</span>
+    <span>LRA {format(gated ? null : reading.lra_lu)} LU</span>
+    <span>真峰值 {format(gated && reading?.true_peak_dbtp === -120 ? null : reading?.true_peak_dbtp)} dBTP</span>
+    {gated && <small>{reading ? "静音、过短或低于门限" : "播放主混音后测量当前范围"}</small>}
+  </div>;
+}
+
 export function Arranger({
+  playRequest,
+  onPlayRequestHandled,
   listenControls,
   id,
   generation,
@@ -165,6 +182,8 @@ export function Arranger({
 }: {
   id: string;
   generation: number;
+  playRequest?: { revision: number; bars: number };
+  onPlayRequestHandled: () => void;
   listenControls?: ReactNode;
   invariants?: MusicInvariantsView;
   selection?: { track: string; click: number; location?: TimelineLocation };
@@ -180,6 +199,8 @@ export function Arranger({
   const [lanes, setLanes] = useState<Lane[]>([]),
     [rev, setRev] = useState(0),
     [timeline, setTimeline] = useState<Summary["timeline"]>();
+  const [routing, setRouting] = useState<Summary["mix_buses"]>();
+  const [soundNames, setSoundNames] = useState(new Map<string, string>());
   const [saved] = useState(() => {
     try {
       return JSON.parse(localStorage.getItem("arranger-" + id) || "{}") ?? {};
@@ -282,6 +303,7 @@ export function Arranger({
   const lockedScopes = invariants?.lockedScopes;
   const [playback, setPlayback] = useState<{
     url: string;
+    meter?: MasterReading;
     revision: number;
     timeline: Summary["timeline"];
     seconds: number;
@@ -433,6 +455,7 @@ export function Arranger({
     recover = false,
     trackId?: string,
     range: [number, number] = transport.range,
+    expectedRevision?: number,
   ) {
     if (!timeline || renderLock.current) return;
     failedAudition.current = { trackId, range };
@@ -457,6 +480,8 @@ export function Arranger({
       if (!(await preflight(trackId)) || !alive.current) return;
       const [a, b] = range;
       const result = await window.desktop.renderUrl(id, a - 1, b, trackId);
+      if (expectedRevision !== undefined && result.revision !== expectedRevision)
+        throw Error("结果卡修订已过期，请重新试听当前工程。");
       if (alive.current) {
         setPosition({ time: 0, duration: 0 });
         setPlayback({
@@ -596,6 +621,12 @@ export function Arranger({
     for (const r of rows)
       if (r.track.kind === "audio")
         waves.current.set(r.track.track_id, r.regions);
+    if (rows.some(({ track }) => track.sound_binding?.sound_id && track.sound_binding.sound_id !== "sf2.fluidr3_gm")) {
+      const sounds = await window.desktop.sounds(id).catch(() => []);
+      if (!alive.current || token !== requests.current) return;
+      setSoundNames(new Map(sounds.map(s => [s.id, s.name])));
+    }
+    setRouting(s.schema_version === "2.0" ? s.mix_buses ?? {} : undefined);
     setHistory(s.edit_history);
     setRev(s.revision);
     setLanes(rows);
@@ -1180,6 +1211,19 @@ export function Arranger({
     frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);
   }, [playing, playback]);
+  useEffect(() => {
+    if (!playRequest || !timeline || rendering || busy) return;
+    onPlayRequestHandled();
+    if (rev !== playRequest.revision) {
+      setError("结果卡修订已过期，请重新试听当前工程。");
+      return;
+    }
+    audio.current?.pause();
+    setSelectedOnly(false);
+    const range: [number, number] = [1, playRequest.bars];
+    setAuditionRange(range, false);
+    void renderRange(false, undefined, range, playRequest.revision);
+  }, [playRequest, timeline, rendering, busy, rev]);
   async function togglePlay() {
     if (playing) {
       audio.current?.pause();
@@ -1591,6 +1635,17 @@ export function Arranger({
     el.addEventListener("wheel", wheel, { passive: false });
     return () => el.removeEventListener("wheel", wheel);
   }, []);
+  function presetLabel(t: Track) {
+    if (t.missing_dependency) return "音源缺失";
+    const b = t.sound_binding;
+    if (!b) return t.kind === "audio" ? "音频" : "未绑定音色";
+    const name = b.sound_id && b.sound_id !== "sf2.fluidr3_gm" && (soundNames.get(b.sound_id) ?? b.display_name);
+    return name ? name + " · " + b.preset_id : b.preset_id;
+  }
+  const returns = routing?.returns ?? ["reverb", "delay"]
+    .filter(id => !lanes.some(l => l.track.track_id === id)).map(bus_id => ({ bus_id, mute: false }));
+  const solos = lanes.filter(l => l.track.mix.solo);
+  const muted = lanes.filter(l => l.track.mix.mute);
   const headBar = timeline ? barAt(timeline, head) : 0;
   const unbound = missing.filter((t) =>
     lanes.some(
@@ -1735,12 +1790,16 @@ export function Arranger({
             取消渲染
           </button>
         )}
-        <button
-          aria-pressed={transport.loop}
-          onClick={() => setTransport({ ...transport, loop: !transport.loop })}
-        >
-          循环
-        </button>
+        <div className="loop-control" data-active={transport.loop}>
+          <button
+            aria-pressed={transport.loop}
+            aria-describedby="loop-range"
+            onClick={() => setTransport({ ...transport, loop: !transport.loop })}
+          >
+            循环
+          </button>
+          <span id="loop-range">{transport.loop ? "● " : ""}{barSpan(transport.range[0] - 1, transport.range[1])}</span>
+        </div>
         <code>
           {headBar + 1}.
           {timeline
@@ -2157,6 +2216,11 @@ export function Arranger({
           </details>
         </div>
       )}
+      {(!!solos.length || !!muted.length) && <div className="mix-notice" role="status">
+        {!!solos.length && <><strong title={solos.map(l => l.track.name).join("、")}>独奏中 · {solos.length} 轨{solos.length < lanes.length && "，其余轨道不发声"}</strong>
+          <button disabled={busy} onClick={() => void act(() => window.desktop.clearSolo(id, rev))}>清除全部独奏</button></>}
+        {!!muted.length && <span title={muted.map(l => l.track.name).join("、")}>已静音 · {muted.length} 轨</span>}
+      </div>}
       {(error || needsBinding || velocityStatus || bassStatus) && (
         <div className="transport-status" role="status">
           {error && <div>{error}</div>}
@@ -2429,6 +2493,7 @@ export function Arranger({
         locate={locateBassNote}
         onUseNote={onUseAuditionNote}
       />
+      {mixer && <MasterMeter reading={current && !playback.trackId && !playback.comparisonId ? playback.meter : undefined} />}
       {mixer && (
         <section className="mixer-panel" aria-label="调音台">
           {lanes.map(({ track: t }, i) => (
@@ -2438,10 +2503,7 @@ export function Arranger({
               style={{ borderTopColor: trackShades[i % trackShades.length] }}
             >
               <strong title={t.name}>{t.name}</strong>
-              <span className="preset-pill">
-                {t.missing_dependency ? "音源缺失" : t.sound_binding?.preset_id ??
-                  (t.kind === "audio" ? "音频" : "未绑定音色")}
-              </span>
+              <span className="preset-pill" title={presetLabel(t)}>{presetLabel(t)}</span>
               {invariants?.trackRoles[t.track_id] &&
                 invariants.trackRoles[t.track_id] !== "unknown" && (
                   <span className="preset-pill" title="音轨角色">
@@ -2479,6 +2541,15 @@ export function Arranger({
                   )
                 }
               />
+              {routing ? returns.map(({ bus_id, mute }) => {
+                const send = routing.sends?.find(s => s.track_id === t.track_id && s.bus_id === bus_id);
+                const bus = bus_id === "reverb" ? "混响" : bus_id === "delay" ? "延迟" : bus_id;
+                return <MixerFader key={bus_id} label={bus + "发送" + (mute ? "（返回静音）" : "")}
+                  trackName={t.name} min={-121} max={6} reset={-121}
+                  value={send?.gain_db ?? -121} disabled={busy}
+                  display={v => v < -120 ? "关闭" : v.toFixed(1) + " dB"}
+                  commit={db => void act(() => window.desktop.sendLevel(id, t.track_id, bus_id, db < -120 ? null : db, rev))} />;
+              }) : <small>旧版工程不支持发送</small>}
               <div className="mixer-buttons">
                 {t.kind === "midi" && (
                   <button aria-label={`更换音色 ${t.name}`} disabled={busy} onClick={() => onRebind(t)}>
@@ -2752,13 +2823,14 @@ export function Arranger({
                     导入音频
                   </button>
                 ) : (
-                  <button className="preset-pill" onClick={() => onRebind(t)}>
-                    {t.missing_dependency ? "音源缺失" : t.sound_binding?.preset_id ?? "未绑定音色"}
+                  <button className="preset-pill" title={presetLabel(t)} onClick={() => onRebind(t)}>
+                    {presetLabel(t)}
                   </button>
                 )}
                 {(["mute", "solo"] as const).map((k, j) => (
                   <button
                     key={k}
+                    aria-label={t.name + (j ? " 独奏" : " 静音")}
                     aria-pressed={t.mix[k]}
                     onClick={() =>
                       act(() =>

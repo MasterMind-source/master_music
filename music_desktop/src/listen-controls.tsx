@@ -115,7 +115,7 @@ export function useListen(id: string, pick: ModelPick | undefined, summary: Summ
     const job = states[key];
     if (job?.running)
       return (
-        <button type="button" className="refine-stop" onClick={() => void window.desktop.cancelRefine(key, job.run)}>
+        <button type="button" className="refine-stop" aria-label={"停止听审 · " + labels[job.phase]} onClick={() => void window.desktop.cancelRefine(key, job.run)}>
           {labels[job.phase]} · 停止
         </button>
       );
@@ -149,7 +149,7 @@ export function useListen(id: string, pick: ModelPick | undefined, summary: Summ
         {undo && (
           <button
             type="button"
-            disabled={drift}
+            disabled={drift || blocked}
             onClick={async () => {
               try {
                 await window.desktop.edit(id, "", "undo", [], state.revision!, state.group_id);
@@ -173,7 +173,7 @@ export function useListen(id: string, pick: ModelPick | undefined, summary: Summ
           </button>
         )}
         {!state?.running && (
-          <small role="status">{feedback || (relevant && state?.message) || (!undo && disable)}</small>
+          <small role="status">{feedback || (relevant && state?.message) || (!undo && !stale && disable)}</small>
         )}
       </div>
     );

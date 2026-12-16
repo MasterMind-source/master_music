@@ -18,7 +18,14 @@ export type Track = {
   missing_dependency?: boolean;
   sound_binding?: { sound_id?:string; resource_digest?:string; catalog_revision?:number; display_name?:string; availability?:string; preset_id: string; midi_channel?: number };
 };
+export type MasterReading = {
+  integrated_lufs: number | null; lra_lu: number | null; true_peak_dbtp: number | null;
+};
 export type Summary = {
+  mix_buses?: {
+    sends?: { track_id: string; bus_id: string; gain_db: number }[];
+    returns?: { bus_id: string; mute?: boolean }[];
+  } | null;
   schema_version?: "1.0" | "2.0";
   catalog_revision?: number;
   undoable_transaction_group?: boolean;
@@ -290,6 +297,8 @@ export interface Desktop extends ListenDesktop {
   };
   syncState(id: string): Promise<SyncState>;
   reopen(id: string): Promise<void>;
+  timeline(id: string): Promise<import("./sync-types").RunEvent[]>;
+  exportDiagnostics(id: string): Promise<boolean>;
   diagnostics(id: string): Promise<unknown>;
   lockScope(id: string, input: LockScopeInput): Promise<MusicInvariantsView["lockedScopes"][number]>;
   unlockScope(id: string, scopeId: string): Promise<boolean>;
@@ -439,6 +448,8 @@ export interface Desktop extends ListenDesktop {
   }>;
   summary: (id: string) => Promise<Summary>;
   add: (id: string, name: string, preset: string) => Promise<Summary>;
+  sendLevel(id: string, track: string, bus: string, db: number | null, revision: number): Promise<void>;
+  clearSolo(id: string, revision: number): Promise<void>;
   pan(
     id: string,
     track: string,
@@ -466,7 +477,7 @@ export interface Desktop extends ListenDesktop {
     a: number,
     b: number,
     trackId?: string,
-  ) => Promise<{ url: string; revision: number }>;
+  ) => Promise<{ url: string; revision: number; meter?: MasterReading }>;
   midi: (id: string) => Promise<Uint8Array<ArrayBuffer>>;
   render: (id: string, ...range: number[]) => Promise<Uint8Array<ArrayBuffer>>;
 }

@@ -282,7 +282,7 @@ export function ModelSettings({
       {!archived && <ModelPopover configGeneration={state?.configGeneration} providers={state?.providers ?? []} provider={provider} modelId={modelId} effort={effort} useModelDefault={useModelDefault}
         choose={choose} manage={() => showSettings()} discover={providerId => api.fetchModels(id, providerId)}/>}
       {createPortal(
-        <dialog ref={dialog} className={"model-settings"+(tab==="models"&&step!=="list"?" provider-page":"")} aria-label="设置" onClose={() => setSettingsOpen(false)}
+        <dialog ref={dialog} className={"model-settings"+(tab==="models"&&step!=="list"?" provider-page":"")} aria-label="设置" onClose={event => { if (!event.currentTarget.open) setSettingsOpen(false); }}
           onPointerDown={e => {
             for (const menu of e.currentTarget.querySelectorAll<HTMLDetailsElement>(".provider-actions[open]")) {
               if (e.target instanceof Node && !menu.contains(e.target)) menu.open = false;

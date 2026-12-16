@@ -23,7 +23,7 @@ export function bindOperation(task_id: string, session_generation: string, proje
 }
 
 // Only session.mjs in Electron Main acquires a writer. All open tasks share
-// its ordering and capacity limits. The renderer receives a gap summary only.
+// its ordering and capacity limits. The renderer receives only display fields on demand.
 export function desktopLedger(directory: string, task: string, binary: string, changed: () => void) {
   let group = writers.get(directory);
   if (!group) {
@@ -44,6 +44,14 @@ export function desktopLedger(directory: string, task: string, binary: string, c
   return {
     record,
     snapshot: () => writer.snapshot(task),
+    async timeline() {
+      const rows = await writer.read(task);
+      return rows.slice(-120).reverse().map(({ sequence, timestamp, stage, status, duration_ms,
+        project_revision_before, project_revision_after, engine_revision_before, engine_revision_after }) => ({
+        sequence, timestamp, stage, status, duration_ms,
+        project_revision_before, project_revision_after, engine_revision_before, engine_revision_after,
+      }));
+    },
     async close() {
       if (!listeners.delete(changed) || listeners.size) return;
       writers.delete(directory);

@@ -630,6 +630,12 @@ app.once("browser-window-created", (_event, win) => {
         "document.querySelectorAll('.pixel-logo').length===3 && [...document.querySelectorAll('.pixel-logo')].every(i=>i.complete&&i.naturalWidth>0)",
       );
       assert.ok(app.hasSingleInstanceLock());
+      if (process.env.DESKTOP_TEST_SCENARIO === "batch8") {
+        await require("./batch8.cjs")({ win, js, wait, click, inputValue, resizeWindow, dir });
+        win.close();
+        app.quit();
+        return;
+      }
       const sameProfile = `--user-data-dir=${app.getPath("userData")}`;
       const sameApp = path.join(__dirname, "../..");
       const launchAgain = [
@@ -1249,6 +1255,7 @@ app.once("browser-window-created", (_event, win) => {
         await wait(
           "!!document.querySelector('.task-link [aria-label=生成中]')",
         );
+        await wait("!!document.querySelector('.thread-row .chat-stop:enabled')");
         const other = await js(
           "JSON.parse(localStorage.getItem('music-workspace')).active",
         );

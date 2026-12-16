@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import type { CatalogSound, LocalSound } from "./desktop-types";
+import { useEffect, useRef, useState } from "react";
+import type { CatalogSound, Desktop, LocalSound, Summary } from "./desktop-types";
 import { resolveSound } from "../../music_integration/packages/core/sound-resolution";
 import { Icon } from "./ui-icon";
 import { SoundAudition } from "./sound-audition";
@@ -23,6 +23,8 @@ const formatPurpose: Record<string, string> = {
 export function SoundLibrarySettings({ id }: { id: string }) {
   const [view, setView] = useState<"local" | "catalog">("local");
   const [local, setLocal] = useState<LocalSound[]>();
+  const [project, setProject] = useState<Summary>();
+  const [presets, setPresets] = useState<Awaited<ReturnType<Desktop["presets"]>>>([]);
   const [catalog, setCatalog] = useState<CatalogSound[]>();
   const [query, setQuery] = useState("");
   const [busy, setBusy] = useState("");
@@ -35,27 +37,43 @@ export function SoundLibrarySettings({ id }: { id: string }) {
   const [audition, setAudition] = useState<string>();
   const [category, setCategory] = useState("");
 
+  const request = useRef(0);
+  const changing = useRef(false);
+  async function load() {
+    const token = ++request.current;
+    try {
+      const sounds = await window.desktop.sounds(id);
+      const state = await window.desktop.summary(id);
+      const choices = state.tracks.some(t => t.missing_dependency) ? await window.desktop.presets(id) : [];
+      if (request.current !== token) return;
+      setLocal(sounds);
+      setProject(state);
+      setPresets(choices);
+      setLoadError("");
+    } catch (error) {
+      if (request.current === token) setLoadError(String(error));
+    }
+  }
   useEffect(() => {
     let active = true;
-    const load = () => window.desktop.sounds(id).then(result => {
-      if (active) setLocal(result);
-    }).catch(error => {
-      if (active) setLoadError(String(error));
-    });
     void load();
     const unsubscribe = window.desktop.onSoundsChanged(task => {
-      if (task === id) { setAudition(undefined); void load(); }
+      if (task === id) setAudition(undefined);
+    });
+    const offTracks = window.desktop.onTracksChanged(task => {
+      if (task === id && !changing.current) void load();
     });
     window.desktop.soundLibraryCatalog(id).then(result => {
       if (active) setCatalog(result);
     }).catch(error => {
       if (active) setCatalogError(String(error));
     });
-    return () => { active = false; unsubscribe(); };
+    return () => { active = false; request.current++; unsubscribe(); offTracks(); };
   }, [id]);
 
   async function change<T>(key: string, operation: () => Promise<T | null>, success: string | ((result: T) => string)) {
-    if (busy) return;
+    if (changing.current) return;
+    changing.current = true;
     setBusy(key);
     setNotice("");
     setError("");
@@ -63,18 +81,19 @@ export function SoundLibrarySettings({ id }: { id: string }) {
     try {
       const result = await operation();
       if (result === null) return;
-      setLocal(await window.desktop.sounds(id));
-      setLoadError("");
+      await load();
       setNotice(typeof success === "string" ? success : success(result));
     } catch (error) {
       setError(String(error));
     } finally {
+      changing.current = false;
       setBusy("");
       setConfirm(undefined);
       rename(undefined);
     }
   }
 
+  const missing = project?.tracks.filter(t => t.missing_dependency) ?? [];
   const words = query.trim().toLowerCase().split(/\s+/u).filter(Boolean);
   const matches = (...fields: string[]) => words.every(word => fields.join(" ").toLowerCase().includes(word));
   const localRows = local?.filter(sound => !sound.capabilityOnly);
@@ -103,7 +122,7 @@ export function SoundLibrarySettings({ id }: { id: string }) {
   return (
     <section className="settings-pane sound-library-settings">
       <div className="settings-page-title">
-        <div><h3>音源库</h3><p>导入的音源由所有创作共享。WAV 和 FLAC 将分别映射到 MIDI 36。</p></div>
+        <div><h3>音源库</h3><p>导入的音源由所有创作共享。WAV / FLAC 自动生成 WavKit，单个采样映射到 MIDI 36。</p></div>
       </div>
       <div className="settings-actions sound-library-tabs" aria-label="音源视图">
         <button aria-pressed={view === "local"} onClick={() => switchView("local")}>本地音源{localRows ? ` · ${localRows.length}` : ""}</button>
@@ -129,6 +148,39 @@ export function SoundLibrarySettings({ id }: { id: string }) {
       {error && <p className="settings-error sound-library-error" role="alert">{error}</p>}
       {view === "local" ? (
         <>
+          {!!missing.length && project && <section className="missing-sounds" aria-label="缺失音源">
+            <strong>缺失音源 · {missing.length} 轨</strong>
+            <p role="alert">涉及缺失轨的播放、导出和听审已阻止。请重连、确认替代，或通过静音和选轨明确排除。</p>
+            {missing.map(track => {
+              const binding = track.sound_binding;
+              const original = local?.find(sound => sound.id === binding?.sound_id);
+              const digest = binding?.resource_digest;
+              const matches = new Set(local?.filter(sound => digest && sound.digest === digest &&
+                sound.availability === "available").map(sound => sound.id));
+              const recommended = presets.filter(p => p.soundId && matches.has(p.soundId));
+              return <div key={track.track_id}>
+                <strong>{track.name} · {original?.name ?? binding?.display_name ?? binding?.sound_id}</strong>
+                {digest && <small title={digest}>SHA-256 · {digest.slice(0, 16)}… {recommended.length ? "库中有相同内容" : "可选择原文件校验"}</small>}
+                {original?.managed && <button type="button" disabled={!!busy} onClick={() => void change(original.id,
+                  () => window.desktop.relinkSound(id, original.id), "已校验音源及采样依赖并重连。")}>重连原文件</button>}
+                <form key={project.revision + "-" + project.catalog_revision} onSubmit={e => {
+                  e.preventDefault();
+                  const preset = String(new FormData(e.currentTarget).get("preset") ?? "");
+                  if (preset) void change(track.track_id, () => window.desktop.bind(id, track.track_id, preset, project.revision),
+                    "已为「" + track.name + "」替换音色。");
+                }}>
+                  <select required name="preset" defaultValue="" aria-label={"替代音色 " + track.name} disabled={!!busy}>
+                    <option value="">手动选择替代音色…</option>
+                    {!!recommended.length && <optgroup label="SHA-256 完全匹配">{recommended.map(p =>
+                      <option key={p.id} value={p.id}>{p.source} · {p.label} · {p.soundId?.slice(-8)}</option>)}</optgroup>}
+                    <optgroup label="其他可用音色">{presets.filter(p => !p.soundId || !matches.has(p.soundId)).map(p =>
+                      <option key={p.id} value={p.id}>{p.source} · {p.label} · {p.soundId?.slice(-8)}</option>)}</optgroup>
+                  </select>
+                  <button disabled={!!busy}>确认替代</button>
+                </form>
+              </div>;
+            })}
+          </section>}
           {exact && exact.ambiguous && <p role="status">找到多个音源，请按音源 ID 确认。</p>}
           {exact && exact.kind === "relink" && <p role="status">入口文件摘要匹配，重连时还会校验采样依赖。</p>}
           {loadError && <p className="settings-error" role="alert">{loadError}</p>}
@@ -142,14 +194,19 @@ export function SoundLibrarySettings({ id }: { id: string }) {
                 <p>{sound.purpose ?? formatPurpose[sound.format] ?? "此创作中已注册的音色资源。"}</p>
                 {(sound.managed || (exact && exact.ambiguous)) && <small>{sound.id} {sound.digest?.slice(0, 12)}</small>}
                 {!!sound.aliases?.length && <small>曾用名 · {sound.aliases.join("、")}</small>}
-                {sound.opcodeReport && <small>SFZ 兼容性 · {sound.opcodeReport.partial
-                  ? "已忽略 " + Object.entries(sound.opcodeReport.ignored).map(([key, count]) => key + " × " + count).join("、")
-                  : "没有忽略的 Opcode"}</small>}
+                {sound.opcodeReport && <details className="opcode-report">
+                  <summary>SFZ Opcode 兼容性报告 · {sound.opcodeReport.partial ? "部分支持" : "全部支持"}</summary>
+                  {sound.opcodeReport.partial ? <>
+                    <p>以下指令已忽略，播放效果可能与原音色不同。</p>
+                    <ul>{Object.entries(sound.opcodeReport.ignored).map(([key, count]) =>
+                      <li key={key}><code>{key}</code> × {count}</li>)}</ul>
+                  </> : <p>没有忽略的 Opcode。</p>}
+                </details>}
                 {renaming?.id === sound.id && <form onSubmit={event => {
                   event.preventDefault();
                   void change(sound.id, () => window.desktop.renameSound(id, sound.id, renaming.name.trim()), "名称已更新。");
                 }}>
-                  <input aria-label="音源显示名" maxLength={160} value={renaming.name}
+                  <input autoFocus aria-label="音源显示名" maxLength={160} value={renaming.name}
                     onChange={event => rename({ id: sound.id, name: event.target.value })} />
                   <button disabled={!!busy || !renaming.name.trim()}>保存名称</button>
                   <button type="button" onClick={() => rename(undefined)}>取消</button>

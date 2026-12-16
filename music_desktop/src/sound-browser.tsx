@@ -177,8 +177,8 @@ export function SoundBrowser({
       </header>
       {!collapsed && (
         <fieldset disabled={busy} className="sound-browser-body" data-audio={audio}>
-          {!audio && !preset && <p role="status">原音色不可用，请重连音源或明确选择替代音色。</p>}
           <div className="sound-browser-meta">
+            {!audio && !preset && <p role="status">原音色不可用，请重连音源或明确选择替代音色。</p>}
             {!track && !retry && (
               <div className="chips">
                 {["MIDI 乐器", "Audio 音频"].map((s, i) => (

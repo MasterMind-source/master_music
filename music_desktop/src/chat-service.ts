@@ -489,6 +489,7 @@ export async function createDesktopChat(
     const budget = new ExecutionBudgetTracker({ maxToolCallsPerRound: 256, ...options.budgetLimits }).start();
     const observe = (call: string, step: string, stage: string, status: string, duration_ms?: number) => {
       const b = budget.snapshot();
+      turn.activity.budget = { ...b, caps: budget.caps };
       host?.event(turn.id, call, step, { stage, status, duration_ms, tool_calls: b.toolCalls,
         cache_hits: b.readonlyCacheHits, input_tokens: b.inputTokens, output_tokens: b.outputTokens, elapsed_ms: b.elapsedMs });
     };
@@ -700,7 +701,7 @@ export async function createDesktopChat(
       }
     }
     budget.dispose();
-    turn.activity.budget = budget.snapshot();
+    turn.activity.budget = { ...budget.snapshot(), caps: budget.caps };
     if (!turn.cancelled && terminal.type === "done" && settlements.some(s => s.uncertainWrite))
       terminal = { ...terminal, type: "failure", failure: { code: "write_outcome_uncertain", retryable: false,
         resume: true, message: "请重新打开任务核对磁盘，未确认的操作不会自动重新执行。" } };
@@ -1004,6 +1005,7 @@ export async function createDesktopChat(
                 meteredInput = input;
                 meteredOutput = output;
                 observe("request-" + event.requestNumber, input + "-" + output, "usage", "started");
+                onSyncChange?.();
               }
               break;
             }

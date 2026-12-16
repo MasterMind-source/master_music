@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { ExportDiagnostics } from "./run-panel";
 import { SoundLibrarySettings } from "./sound-library-settings";
 import type { AmtStatus, SkillDetail, SkillMode, SkillSummary } from "./desktop-types";
 import {
@@ -546,6 +547,8 @@ export function ResourceSettings({
             ))}
           </select>
           <p>{REPLY_STYLES[style].description}</p>
+          <h3>故障排查</h3>
+          <ExportDiagnostics id={id} />
           <h3>工具调用</h3>
           <label className="ptc-setting">
             <input

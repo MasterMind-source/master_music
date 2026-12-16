@@ -19,7 +19,7 @@ import { MidiStagingStore, type StagedMidi } from "../../music_integration/packa
 import { parseMidiBuffer } from "../../music_integration/packages/core/midi-io.ts";
 import type { MidiImportDraft, MidiImportPreview, MidiImportResult, MidiPreviewOptions } from "./desktop-types.ts";
 import { barAt, barBeat, beatSeconds, secondsBeat, projectBars, listenDuration, type ProjectExtent } from "./transport.ts";
-import type { AmtStatus, ReferenceAsset, ReferenceBundleEntry, ReferenceImportInput, ReferenceImportReceipt, ReferenceSkillDraft, ReferenceSourceMode, ReferenceStem, BassPreviewReport, ExportFormat, ExportResult, LocalSound, ReferenceCalibrationInput, ReferenceDraft, ReferenceHarmonyChoice, ReferenceHarmonySource, ReferenceRange, ReferenceReading, Summary } from "./desktop-types.ts";
+import type { AmtStatus, ReferenceAsset, ReferenceBundleEntry, ReferenceImportInput, ReferenceImportReceipt, ReferenceSkillDraft, ReferenceSourceMode, ReferenceStem, BassPreviewReport, ExportFormat, ExportResult, MasterReading, LocalSound, ReferenceCalibrationInput, ReferenceDraft, ReferenceHarmonyChoice, ReferenceHarmonySource, ReferenceRange, ReferenceReading, Summary } from "./desktop-types.ts";
 import { catalogSound, downloadCatalogSound } from "./sound-library.ts";
 export { soundLibraryCatalog } from "./sound-library.ts";
 import {
@@ -364,6 +364,14 @@ export async function openTask(
   const ledger = desktopLedger(ledgerDirectory ?? join(root, "..", ".run-ledger"), taskId, engineBinary, () => { if (chat) syncChanged(); });
   const agentCall = new AsyncLocalStorage<AgentCall>();
   let generation = randomUUID();
+  // Only acknowledged saves and clean Engine business snapshots qualify.
+  // Never infer a resume point from a progress event or a candidate revision.
+  let resumePoint: SyncState["resumePoint"];
+  function verifiedDisk(state: Record<string, any>) {
+    if (state.dirty === false && state.project_revision === state.revision &&
+        Number.isSafeInteger(state.revision) && Number.isSafeInteger(state.engine_revision))
+      resumePoint = { revision: state.revision, engine: state.engine_revision, source: "disk" };
+  }
   let head = { project_revision: 0, engine_revision: 0 };
   let engineVersion: string | undefined;
   let manualSequence = 0;
@@ -522,6 +530,9 @@ export async function openTask(
         if (context && generation !== binding.session_generation) throw Error("session_generation_mismatch");
         const response = await session.invoke(name, binding.operation_id, params, revision, context?.signal);
         if (lostSession(response.error_code)) throw Error(response.error_code);
+        if (name === "music_project" && params.action === "save" && response.status === "succeeded" &&
+            !response.error_code && response.revision_confirmed !== false && Number.isSafeInteger(response.revision))
+          resumePoint = { revision: response.revision!, source: "save" };
         return response;
       };
       if (isReadOnlyMusicTool(name, params)) return recoverRead(operation);
@@ -572,6 +583,8 @@ export async function openTask(
     head = { project_revision: attached.revision, engine_revision: attached.engine_revision };
     await transactions.reconcile(attached);
     memory.reconcileDiskSession(attached.session_id, attached.revision);
+    // Reopen verifies the on-disk identity even when an autosaved edit is still marked dirty.
+    resumePoint = { revision: attached.project_revision, engine: attached.engine_revision, source: "disk" };
     ledger.record("desktop", generation, "reopen", opened.session_id, { stage: "reopen", status: "succeeded",
       project_revision_after: attached.revision, engine_revision_after: attached.engine_revision });
   }
@@ -621,6 +634,7 @@ export async function openTask(
     }
     const s = await unwrap(session.tracks());
     if (!validSession(s) || memory.snapshot().recovery_required) throw Error("project_recovery_unconfirmed");
+    verifiedDisk(s);
     await memory.saveToFile(memoryFile);
     let playing = false;
     const player = onAudio
@@ -792,7 +806,13 @@ export async function openTask(
   function releaseAudio(audio: PreviewAudio) {
     if (!(audio instanceof Uint8Array)) audio.release();
   }
-  const readSummary = () => unwrap(session.tracks());
+  const readSummary = async () => {
+    const state = await unwrap(session.tracks());
+    const previous = resumePoint;
+    verifiedDisk(state);
+    if (resumePoint?.revision !== previous?.revision || resumePoint?.engine !== previous?.engine) syncChanged();
+    return state;
+  };
   const summary = () => runProject(() => recoverRead(readSummary));
   async function soundResources(): Promise<SoundResource[]> {
     // Another task (or an external file change) may have invalidated this catalog.
@@ -854,6 +874,7 @@ export async function openTask(
         trackRoles: snapshot.track_roles,
       },
       ...chat?.syncState(),
+      resumePoint: snapshot.recovery_required || snapshot.disk_reopen_required || chat?.requiresReopen() ? undefined : resumePoint,
       ledger: { dropped, gap, degraded }, diskReopenRequired: !!snapshot.disk_reopen_required || chat?.requiresReopen(),
     };
   }
@@ -904,7 +925,7 @@ export async function openTask(
   async function saveManualEdit(
     result: Record<string, any>,
     description: string,
-    trackId: string,
+    trackId?: string,
   ) {
     try {
       result = await call("music_project", { action: "save" });
@@ -1169,7 +1190,7 @@ export async function openTask(
       }
     }
   }
-  const cache = new Map<string, PreviewAudio>();
+  const cache = new Map<string, { bytes: PreviewAudio; meter?: MasterReading }>();
   function invalidateSounds() {
     clearCatalogReads();
     cancelPreview();
@@ -1177,7 +1198,7 @@ export async function openTask(
     bassPreview = undefined;
   }
   function clearPreviews() {
-    for (const audio of cache.values()) releaseAudio(audio);
+    for (const { bytes } of cache.values()) releaseAudio(bytes);
     cache.clear();
   }
   let cachedRevision: number | undefined;
@@ -1217,8 +1238,8 @@ export async function openTask(
       const key = JSON.stringify([start_bar, end_bar, track_id ?? "master", catalog_revision, listenEnd]);
       if (cancelled) throw Error("render_cancelled");
       const cached = cache.get(key);
-      if (cached) return { revision, bytes: cached };
-      const { workspace_artifact } = listenEnd!==undefined ? await runProject(async()=>{
+      if (cached) return { revision, ...cached };
+      const { workspace_artifact, engine } = listenEnd!==undefined ? await runProject(async()=>{
         signal?.throwIfAborted();
         const result=await client.invokeMcpTool("music_audition_render",{
           action:"export_wav", artifact:"artifacts/desktop-preview.wav", start_seconds:0, end_seconds:listenEnd,
@@ -1257,11 +1278,17 @@ export async function openTask(
       }
       if (cache.size >= 4) {
         const oldest = cache.keys().next().value!;
-        releaseAudio(cache.get(oldest)!);
+        releaseAudio(cache.get(oldest)!.bytes);
         cache.delete(oldest);
       }
-      cache.set(key, bytes);
-      return { revision, bytes };
+      const reading = !track_id && engine?.ebu_r128;
+      const meter: MasterReading | undefined = reading ? {
+        integrated_lufs: reading.integrated_lufs,
+        lra_lu: reading.lra_lu,
+        true_peak_dbtp: reading.true_peak_dbtp,
+      } : undefined;
+      cache.set(key, { bytes, meter });
+      return { revision, bytes, meter };
     } finally {
       signal?.removeEventListener("abort", cancelPreview);
       rendering = false;
@@ -1581,10 +1608,12 @@ export async function openTask(
     const startGeneration = generation;
     let candidate: string | undefined;
     let phase: Phase = "render";
+    let phaseStarted = Date.now();
     function record(stage: Phase, status: string) {
       ledger.record(run, stage, stage, run + "/" + stage, {
         stage,
         status,
+        duration_ms: status === "started" ? undefined : Date.now() - phaseStarted,
         project_revision_before: revision,
         project_revision_after: head.project_revision,
         engine_revision_after: head.engine_revision,
@@ -1594,6 +1623,7 @@ export async function openTask(
       signal.throwIfAborted();
       if (next !== phase) record(phase, "succeeded");
       phase = next;
+      phaseStarted = Date.now();
       record(next, "started");
       report(next);
     }
@@ -1796,6 +1826,7 @@ export async function openTask(
     listenRefine,
     summary,
     getSyncState,
+    timeline: ledger.timeline,
     diagnostics(desktopVersion?: string) {
       return buildDiagnosticBundle({ ...chat.diagnostics(), desktopVersion, engineVersion, ...head, ledger: ledger.snapshot() });
     },
@@ -1970,6 +2001,24 @@ export async function openTask(
         state = await bind(track.track_id, defaultPreset(track.name), state.revision);
       }
       return state;
+    },
+    async sendLevel(track_id: string, bus_id: string, db: number | null, revision: number) {
+      const state = await summary() as Summary;
+      if (state.revision !== revision) throw Error("stale_expected_revision");
+      if (state.schema_version !== "2.0") throw Error("mix_buses_v1_required");
+      // A composite replaces the entire send list. Preserve all other edges.
+      const sends = (state.mix_buses?.sends ?? []).filter(s => s.track_id !== track_id || s.bus_id !== bus_id);
+      if (db !== null) sends.push({ track_id, bus_id, gain_db: db });
+      const result = await call("music_mix", { action: "mix_composite", sends }, revision);
+      await saveManualEdit(result, "Send " + bus_id + " · " + (db === null ? "关闭" : db + " dB"), track_id);
+    },
+    async clearSolo(revision: number) {
+      const state = await summary() as Summary;
+      if (state.revision !== revision) throw Error("stale_expected_revision");
+      const tracks = state.tracks.filter(t => t.mix.solo).map(({ track_id }) => ({ track_id, mix: { solo: false } }));
+      if (!tracks.length) return;
+      const result = await call("music_mix", { action: "mix_composite", tracks }, revision);
+      await saveManualEdit(result, "清除全部独奏");
     },
     async mix(
       track_id: string,

@@ -1,3 +1,4 @@
+import { RunPanel } from "./run-panel";
 import { useListen } from "./listen-controls";
 import { ReferenceSetup } from "./reference-setup";
 import { Icon } from "./ui-icon";
@@ -346,6 +347,7 @@ function App() {
     setArranging(true);
   }
   function closeStudio() {
+    requestPlay(undefined);
     const focusWasInStudio = document.activeElement?.closest("#studio-pane");
     setDock(undefined);
     setStudioFocused(false);
@@ -605,6 +607,7 @@ function App() {
     };
   }, []);
   const summaryOwner = useRef("");
+  const [playRequest, requestPlay] = useState<{ id: string; revision: number; bars: number }>();
   const [targetRequest, chooseTarget] = useState<{ id: string; text: string }>();
   const [summary, setSummary] = useState<Summary>();
   const [summaryError, setSummaryError] = useState("");
@@ -622,6 +625,7 @@ function App() {
     let live = true,
       received = false;
     setSync(undefined);
+    requestPlay(undefined);
     guide("");
     setModel(false);
     setVerifiedModel(false);
@@ -1366,6 +1370,9 @@ function App() {
               ))}
           </button>
         )}
+        {thread.id !== task.id && controllableTurnId(thread.id) &&
+          <button type="button" className="refine-stop chat-stop" aria-label={"停止后台对话 " + thread.title}
+            onClick={() => pause(thread.id)}>停止对话</button>}
         {listen.stop(thread.id)}
         <details className="thread-menu">
           <summary aria-label={thread.title + " 对话操作"}><Icon name="more" size={16}/></summary>
@@ -1773,6 +1780,7 @@ function App() {
             </small>
           )}
 
+          <RunPanel key={task.id} id={task.id} sync={sync} />
           <details className="thread-menu chat-menu" hidden={!task.messages.length}>
             <summary aria-label="聊天操作"><Icon name="more" size={16}/></summary>
             <div>
@@ -1941,6 +1949,8 @@ function App() {
                       </div>
                       {!live && turnActivity?.projectResult && (() => {
                         const pr = turnActivity.projectResult;
+                        const active = summaryOwner.current === task.id ? summary : undefined;
+                        const stale = active && active.revision !== pr.revision;
                         return (
                           <>
                           <button
@@ -1962,7 +1972,16 @@ function App() {
                               {arranging && workspaceView !== "chat" ? "查看编曲台" : "展开编曲台"}
                             </span>
                           </button>
-                          {listen.controls(pr.revision)}
+                          <div className="result-actions">
+                            <button type="button" className="direct-play"
+                              disabled={!active || stale || !!sync?.diskReopenRequired || !!playRequest}
+                              onClick={() => {
+                                requestPlay({ id: task.id, revision: pr.revision, bars: Math.max(1, pr.barCount) });
+                                openStudio();
+                              }}>▶ 直接播放</button>
+                            {listen.controls(pr.revision)}
+                            {stale && <small role="status">此结果为旧修订 r{pr.revision}，当前工程 r{active.revision}。请在编曲台试听当前版本。</small>}
+                          </div>
                           </>
                         );
                       })()}
@@ -2553,6 +2572,8 @@ function App() {
               </button>
             </header>
             <Arranger
+              playRequest={playRequest?.id === task.id ? playRequest : undefined}
+              onPlayRequestHandled={() => requestPlay(undefined)}
               listenControls={listen.controls()}
               key={task.id}
               id={task.id}

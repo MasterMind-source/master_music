@@ -85,6 +85,8 @@ const desktop: Desktop = {
       ),
   },
   reopen: (id: string) => ipcRenderer.invoke("desktop-project", id, "reopen"),
+  timeline: (id: string) => ipcRenderer.invoke("desktop-project", id, "timeline"),
+  exportDiagnostics: (id: string) => ipcRenderer.invoke("desktop-project", id, "exportDiagnostics"),
   diagnostics: (id: string) => ipcRenderer.invoke("desktop-project", id, "diagnostics"),
   syncState: (id: string) =>
     ipcRenderer.invoke("desktop-project", id, "syncState"),
@@ -315,6 +317,9 @@ const desktop: Desktop = {
   midi: (id: string) => ipcRenderer.invoke("desktop-project", id, "midi"),
   cancelPreview: (id: string) =>
     ipcRenderer.invoke("desktop-project", id, "cancelPreview"),
+  sendLevel: (id: string, track: string, bus: string, db: number | null, revision: number) =>
+    ipcRenderer.invoke("desktop-project", id, "sendLevel", track, bus, db, revision),
+  clearSolo: (id: string, revision: number) => ipcRenderer.invoke("desktop-project", id, "clearSolo", revision),
   renderUrl: (id: string, a: number, b: number, trackId?: string) =>
     ipcRenderer.invoke("desktop-project", id, "renderUrl", a, b, trackId),
   render: (id: string, ...range: number[]) =>

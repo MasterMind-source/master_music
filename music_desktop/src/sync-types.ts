@@ -59,7 +59,8 @@ export type ProjectResultSnapshot = {
 };
 export type TurnActivity = {
   skillWarnings?: string[];
-  budget?: { toolCalls: number; inputTokens: number; outputTokens: number; elapsedMs: number };
+  budget?: { toolCalls: number; inputTokens: number; outputTokens: number; elapsedMs: number;
+    caps?: { input: number; tools: number; wall: number } };
   skills?: TurnSkillRef[];
   startedAt: number;
   durationMs?: number;
@@ -69,7 +70,13 @@ export type TurnActivity = {
   delivery?: CompositionDelivery;
   projectResult?: ProjectResultSnapshot;
 };
+export type RunEvent = {
+  sequence: number; timestamp: number; stage: string; status: string; duration_ms?: number;
+  project_revision_before?: number; project_revision_after?: number;
+  engine_revision_before?: number; engine_revision_after?: number;
+};
 export type SyncState = {
+  resumePoint?: { revision: number; engine?: number; source: "disk" | "save" };
   ledger?: { dropped: number; gap?: string; degraded: boolean };
   diskReopenRequired?: boolean;
   activeActivity?: TurnActivity;
