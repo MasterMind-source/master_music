@@ -6,7 +6,7 @@ const { execFileSync } = require("node:child_process");
 const { readFileSync, writeFileSync, renameSync, readdirSync, appendFileSync } = require("node:fs");
 const path = require("node:path");
 const { answer, invokeTool } = require("./model-response.cjs");
-const { probeAnswer } = require("./listening.cjs");
+const { probeAnswer, assertRefineTools } = require("./listening.cjs");
 const { nativeAudioFFmpeg } = require("../../dist/native-audio");
 
 module.exports = async function batch8({ win, js, wait, click, inputValue, resizeWindow, dir }) {
@@ -58,7 +58,7 @@ module.exports = async function batch8({ win, js, wait, click, inputValue, resiz
     for await (const chunk of req) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks));
     if (body.stream) {
-      if (mode === "refine" && body.tools.length !== 10) return res.writeHead(400).end("unexpected tool count");
+      if (mode === "refine") assertRefineTools(body.tools);
       if (mode === "hold-chat") { held++; return; }
       if (body.messages.at(-1).role === "tool") return answer(res, "已调整", {prompt_tokens: 430, completion_tokens: 12, total_tokens: 442});
       return invokeTool(res, mode, "music_mix", { action: "update", track_id: track, pan: mode === "chat" ? 0.1 : 0.31 });

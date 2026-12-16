@@ -1,3 +1,4 @@
+import { scoreMetadata } from "./score-budget.ts";
 import { needsRecovery } from "../../music_agent_core/index.ts";
 import {
   compactHistory as compactChatHistory,
@@ -76,17 +77,17 @@ export function compactBatchReceipt(body: Record<string, unknown>, budget = TOOL
     const { index } = step;
     const ids = Object.fromEntries(["track_id", "clip_id", "region_id", "fragment_id", "checkpoint_id"].flatMap(key =>
       typeof response[key] === "string" ? [[key, response[key].slice(0, 256)]] : []));
-    return { ...compactSteps.get(index), ...ids, index, status: response.status ?? (response.error_code ? "failed" : "succeeded"),
-      ...(Array.isArray(response.steps) ? { batch: compactBatchReceipt(response, budget) } : {}) };
+    return { ...compactSteps.get(index), ...ids, index, score_ref: response.score_ref, error_code: response.error_code, status: response.status ?? (response.error_code ? "failed" : "succeeded"),
+      ...(Array.isArray(response.steps) ? { batch: compactBatchReceipt(response, budget) } : response.batch ? { batch: response.batch } : {}) };
   });
   const essential = { status: body.status, revision: body.revision, step_count: steps.length, ...evidence };
   const full = { ...details, ...essential, steps: stepDetails };
   if (Buffer.byteLength(JSON.stringify(full)) <= budget) return full;
   // IDs and state indexes stay together even when they alone exceed a soft context target.
   return { ...essential, error_code: details.error_code, recovery_hint: details.recovery_hint, payload_truncated: true,
-    steps: stepDetails.flatMap(({ index, status, track_id, clip_id, region_id, fragment_id, checkpoint_id, batch }) =>
-      track_id || clip_id || region_id || fragment_id || checkpoint_id || batch
-        ? [{ index, status, track_id, clip_id, region_id, fragment_id, checkpoint_id, batch }] : []) };
+    steps: stepDetails.flatMap(({ index, status, track_id, clip_id, region_id, fragment_id, checkpoint_id, batch, score_ref, error_code }) =>
+      score_ref || error_code || track_id || clip_id || region_id || fragment_id || checkpoint_id || batch
+        ? [{ index, status, score_ref, error_code, track_id, clip_id, region_id, fragment_id, checkpoint_id, batch }] : []) };
 }
 
 function shortenBatch(message: HistoryMessage, budget: number) {
@@ -94,7 +95,8 @@ function shortenBatch(message: HistoryMessage, budget: number) {
     const text = typeof message.content === "string" ? message.content :
       message.content.find(block => block.type === "text")?.text;
     if (!text || Buffer.byteLength(text) <= budget) return message;
-    const compact = JSON.stringify(compactBatchReceipt(JSON.parse(text), budget));
+    const { score_summary, ...body } = JSON.parse(text);
+    const compact = JSON.stringify({ ...compactBatchReceipt(body, budget), ...scoreMetadata(message) });
     if (compact.length >= text.length) return message;
     const { details: _details, ...rest } = message;
     return { ...rest, content: [{ type: "text", text: compact }] };
@@ -104,13 +106,19 @@ function shortenBatch(message: HistoryMessage, budget: number) {
 }
 
 export function shortenToolResult(message: HistoryMessage, budget: number) {
+  const metadata = scoreMetadata(message);
+  if (metadata && message.toolName !== "music_batch" && Buffer.byteLength(JSON.stringify(message.content)) > budget) {
+    return { ...message, content: [{ type: "text", text: JSON.stringify({ ...metadata, payload_truncated: true }) }] };
+  }
   return message.toolName === "music_batch" ? shortenBatch(message, budget) : shortenChatToolResult(message, budget);
 }
 
 function preserveBatchReceipts(source: HistoryMessage[], folded: HistoryMessage[]) {
   return folded.map((message, index) => {
     const original = source[index];
-    return original !== message && original.toolName === "music_batch" ? shortenBatch(original, 256) : message;
+    if (original === message) return message;
+    if (scoreMetadata(original)) return shortenToolResult(original, 256);
+    return original.toolName === "music_batch" ? shortenBatch(original, 256) : message;
   });
 }
 
@@ -126,6 +134,8 @@ export async function compactHistory(...args: Parameters<typeof compactChatHisto
   const result = await compactChatHistory(...args);
   if (result.compaction === args[1] || !result.compaction) return result;
   const removed = args[0].slice(0, args[0].length - result.messages.length);
+  const scores = removed.map(scoreMetadata).filter(Boolean).slice(-8);
+  if (scores.length) result.compaction.summary += "\n总谱窗口记录\n" + JSON.stringify(scores);
   const evidence = removed.filter(message => message.toolName === "music_batch").slice(-2)
     .map(message => shortenBatch(message, 256))
     .map(message => typeof message.content === "string" ? message.content : message.content[0]?.text);

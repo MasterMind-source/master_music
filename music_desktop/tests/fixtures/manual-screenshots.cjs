@@ -8,7 +8,7 @@ const path = require("node:path");
 const { dialog, ipcMain } = require("electron");
 const { answer, invokeTool } = require("./model-response.cjs");
 const { midiImportFixture } = require("./midi-import.cjs");
-const { probeAnswer } = require("./listening.cjs");
+const { probeAnswer, assertRefineTools } = require("./listening.cjs");
 const { nativeAudioFFmpeg } = require("../../dist/native-audio");
 
 const width = 1600, height = 1000;
@@ -171,7 +171,7 @@ async function capture({ app, win, js, resizeWindow }) {
       for await (const chunk of request) chunks.push(chunk);
       const body = JSON.parse(Buffer.concat(chunks));
       if (body.stream) {
-        if (refining) assert.equal(body.tools.length, 10);
+        if (refining) assertRefineTools(body.tools);
         if (body.messages.at(-1).role === "tool") {
           return answer(response, refining ? "已收窄钟琴声像，给主旋律留出空间。"
             : "《雾港晨光》的八小节草稿已就绪。钢琴引出主题，弦乐铺底，贝斯稳定重拍，钟琴在句末回应。", {

@@ -1,3 +1,4 @@
+import { budgetScoreMessages } from "./score-budget.ts";
 // This process has a task-private HOME, no shell tools and no direct file or engine tools.
 import { ProxyAgent, setGlobalDispatcher } from "undici";
 import { lifecycle } from "./lifecycle.ts";
@@ -522,6 +523,7 @@ export function createRequestStream(
         ].map(entry => entry.role === "toolResult" && !skillLoads.has(entry.toolCallId) && resultBudgets.has(entry.toolCallId)
           ? shortenToolResult(entry, resultBudgets.get(entry.toolCallId)) : entry),
       };
+      prepared.messages = budgetScoreMessages(prepared.messages);
       verifySkillMessages(prepared.messages, message.skillContext ?? "", message.skillDigests ?? [], skillLoads);
       return prepared;
     }

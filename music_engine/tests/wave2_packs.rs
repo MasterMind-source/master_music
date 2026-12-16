@@ -6,6 +6,33 @@ fn role() -> Value {
     json!({"sound_id":"sf2.fluidr3_gm","preset_id":"gm.piano","default_gain_db":-9.,"default_pan":0.2})
 }
 #[test]
+fn pack_preserves_mix_and_distinct_cc_lanes_by_default() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = Client::new(d.path());
+    c.create();
+    c.ok(json!({"op":"sound_pack_create","pack_id":"folk","roles":{"lead":role(),"kit":{"sound_id":"sf2.fluidr3_gm","preset_id":"gm.drums_standard","midi_channel":9}}}));
+    c.ok(json!({"op":"project_apply","project":{"tracks":[{"track_id":"t","role":"lead","mix":{"gain_db":-3.,"pan":-0.1},
+        "cc":[{"channel":2,"controller":64,"beat":0.,"value":127}],
+        "automation":[{"parameter":"cc","controller":64,"channel":1,"points":[{"beat":0.,"value":60.}]},
+        {"parameter":"cc","controller":64,"channel":2,"points":[{"beat":0.,"value":80.}]}]}]}}));
+    let before = c.ok(json!({"op":"project_dump"}));
+    c.ok(json!({"op":"sound_pack_apply","pack_id":"folk"}));
+    let after = c.ok(json!({"op":"project_dump"}));
+    for key in ["mix", "cc", "automation"] {
+        assert_eq!(
+            before["project"]["tracks"][0][key],
+            after["project"]["tracks"][0][key]
+        );
+    }
+    assert_eq!(
+        c.call(json!({"op":"sound_pack_apply","pack_id":"folk","allow_automation":true}))
+            ["error_code"],
+        "automation_channel_collision"
+    );
+    assert_eq!(c.call(json!({"op":"sound_pack_apply","pack_id":"folk","track_role_map":{"t":"kit"},"apply_default_mix":true}))["error_code"],"incompatible_automation_channel");
+    assert_eq!(after, c.ok(json!({"op":"project_dump"})));
+}
+#[test]
 fn pack_memory_crud_apply_export_and_atomic_validation() {
     let d = tempfile::tempdir().unwrap();
     let mut c = Client::new(d.path());
@@ -21,7 +48,7 @@ fn pack_memory_crud_apply_export_and_atomic_validation() {
     let before = c.ok(json!({"op":"inspect"}));
     assert_eq!(c.call(json!({"op":"sound_pack_apply","pack_id":"folk","track_role_map":{id.clone():"lead","missing":"lead"}}))["error_code"],"track_missing");
     assert_eq!(c.ok(json!({"op":"inspect"})), before);
-    c.ok(json!({"op":"sound_pack_apply","pack_id":"folk"}));
+    c.ok(json!({"op":"sound_pack_apply","pack_id":"folk","apply_default_mix":true}));
     let after = c.ok(json!({"op":"inspect"}));
     assert_eq!(after["tracks"][0]["mix"]["gain_db"], -9.);
     assert_eq!(after["tracks"][0]["sound_binding"]["preset_id"], "gm.piano");

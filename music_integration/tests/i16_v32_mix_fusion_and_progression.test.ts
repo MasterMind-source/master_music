@@ -244,7 +244,7 @@ test('I16 real Lite renders the glued band with master limiting and five audible
   const setup = await service.invoke('music_arrange', {
     action: 'setup_from_blueprint', style_id: style.style_id, total_bars: 8, roles,
     arrangement_preset: 'pop_ballad_band', balance_policy: policy.policy_id,
-    apply_soundbox_mix: true, soundbox_mix_profile: 'v32_glued',
+    apply_soundbox_mix: true, allow_master: true, allow_effects: true, soundbox_mix_profile: 'v32_glued',
   });
   assert.deepEqual(setup.soundbox_mix_applied, { tracks_updated: 5, reverbs_attached: 3 });
   assert.equal(setup.arrangement_spec.policy_id, policy.policy_id);
@@ -350,7 +350,7 @@ test('I16 real Lite renders the glued band with master limiting and five audible
   assert.deepEqual(updated.effect.parameters, { ...customLimiter, drive_db: 3, ceiling_db: -2 });
   await service.invoke('music_arrange', {
     action: 'setup_from_blueprint', style_id: style.style_id, total_bars: 8, roles: ['bass'],
-    apply_soundbox_mix: true, soundbox_mix_profile: 'v32_glued',
+    apply_soundbox_mix: true, allow_master: true, allow_effects: true, soundbox_mix_profile: 'v32_glued',
   });
   const { effects: updatedMasterEffects } = await service.adapter.call('effect_query', { track_id: 'master' });
   assert.deepEqual(updatedMasterEffects.map(({ effect_id }: { effect_id: string }) => effect_id), ['compressor', 'limiter']);

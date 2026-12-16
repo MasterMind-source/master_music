@@ -1,3 +1,4 @@
+import { scoreSummary } from '../core/score-summary.js';
 import { midiOverridesSchema, extractMidiReference, midiSkillDraft } from '../core/midi-reference.js';
 import { calibrateSmf } from '../core/midi-io.js';
 import { stagedMidiRef } from '../core/midi-staging.js';
@@ -41,7 +42,7 @@ import {
   analyzeMidiSummary,
   analyzeFormAudit,
   stemBandOverlap,
-  analyzeStemAudibility, analyzeStemAudibilityWithFiles, analyzeStemSignal, inspectNoteWindows, sliceTrackEvents,
+  auditFrames, concurrentBands, sectionLoudness, analyzeStemAudibility, analyzeStemAudibilityWithFiles, analyzeStemSignal, inspectNoteWindows, sliceTrackEvents,
   stemActivityWindows,
   linearToDbfs,
   StemActivity,
@@ -57,7 +58,7 @@ import {
   ArrangementSpec, compileArrangementSpec, compileGenericSeamArranger, GENERIC_SEAM_ARRANGER_ID, renderGenericSeamSection, resolveSectionRealizer,
 } from '../core/arrangement-spec.js';
 import { registerBuiltinIdiomSeams } from '../core/idiom-realizers.js';
-import { buildSoundboxMixPlan, cabinetEqForPreset } from '../core/soundbox-mix.js';
+import { authorizedMixPlan, type MixPermissions, cabinetEqForPreset } from '../core/soundbox-mix.js';
 import { recipeSkeletonSchema, styleRecipeSchema, resolveRecipeSection, type StyleRecipe } from '../core/style-recipe.js';
 import { swingGridBeat } from '../core/arrangement-seam-core.js';
 import { ParsedMidi, parseMidiBuffer } from '../core/midi-io.js';
@@ -1013,6 +1014,7 @@ export class MusicService {
     switch (action) {
       case 'humanize':
         nextInRangeNotes = humanizeNotes(inRangeNotes, {
+          shared_pocket: input.shared_pocket,
           timing_jitter_beats: input.timing_jitter_beats,
           velocity_jitter: input.velocity_jitter,
           strum_beats: input.strum_beats,
@@ -1552,7 +1554,7 @@ export class MusicService {
         return this.adapter.call('sound_pack_get', { pack_id: input.pack_id });
       case 'pack_apply': {
         const result = await this.adapter.call('sound_pack_apply', {
-          pack_id: input.pack_id, track_role_map: input.track_role_map, apply_default_mix: input.apply_default_mix,
+          pack_id: input.pack_id, track_role_map: input.track_role_map, apply_default_mix: input.apply_default_mix, allow_automation: input.allow_automation,
         }, input.expected_revision);
         try {
           await this.summary();
@@ -2163,7 +2165,7 @@ export class MusicService {
 
   private async calibrateRearrangement(
     leads: RearrangementTrack[], plans: Array<{ track_id: string; role: string }>, endBeat: number, bpm: number,
-    relativeDb: Partial<Record<string, number>>, bands: ReturnType<typeof resolveRearrangeRoleBands>, signal?: AbortSignal,
+    relativeDb: Partial<Record<string, number>>, bands: ReturnType<typeof resolveRearrangeRoleBands>, permissions: MixPermissions, signal?: AbortSignal,
   ) {
     const check = () => { if (signal?.aborted) throw new IntegrationError('execution_failed', 'rearrange_cancelled'); };
     const { project } = await this.adapter.call('project_dump') as { project: RearrangementProject };
@@ -2194,7 +2196,7 @@ export class MusicService {
     const directory = await fs.mkdtemp(path.join(parent, 'balance-'));
     const file = path.join(directory, 'stem.wav');
     const leadLevels = new Map<number, number>();
-    const updates: Array<{ track_id: string; mix: { gain_db: number }; automation: RearrangementTrack['automation']; effects: ProjectEffect[] }> = [];
+    const updates: Array<{ track_id: string; mix: { gain_db: number }; automation?: RearrangementTrack['automation']; effects?: ProjectEffect[] }> = [];
     const results: Array<Record<string, unknown>> = [];
     const measure = async (track_id: string, window: ReturnType<typeof windowAt>) => {
       check();
@@ -2232,17 +2234,21 @@ export class MusicService {
         const delta = Math.max(-12, Math.min(12, requested, -3 - stem.peak_dbfs));
         const gainPoints = track.automation.filter((item) => item.parameter === 'gain_db')
           .flatMap((item) => item.points as Array<{ value: number }>).map(({ value }) => value);
+        if (gainPoints.length && !permissions.allow_automation) {
+          results.push({ track_id, role, status: 'skipped_protected_automation' });
+          continue;
+        }
         const peakGain = Math.max(track.mix.gain_db, ...gainPoints);
         // Lite faders stop at +6 dB. Put any bounded remainder in its existing EQ trim.
         const faderDelta = Math.max(-120 - Math.min(track.mix.gain_db, ...gainPoints), Math.min(6 - peakGain, delta));
         const eq = track.effects.find(({ effect_id }) => effect_id === 'eq');
         const oldTrim = eq?.parameters.master_gain ?? 0;
-        const trimDelta = Math.max(-20 - oldTrim, Math.min(20 - oldTrim, delta - faderDelta));
+        const trimDelta = permissions.allow_effects ? Math.max(-20 - oldTrim, Math.min(20 - oldTrim, delta - faderDelta)) : 0;
         const actual = faderDelta + trimDelta;
         updates.push({ track_id, mix: { gain_db: track.mix.gain_db + faderDelta },
-          automation: track.automation.map((item) => item.parameter === 'gain_db' ? { ...item,
-            points: (item.points as Array<{ value: number }>).map((point) => ({ ...point, value: point.value + faderDelta })) } : item),
-          effects: trimDelta ? replaceMixEffects(track.effects, { eq: { ...eq?.parameters, enable: 1, master_gain: oldTrim + trimDelta } }) : track.effects });
+          ...(permissions.allow_automation && { automation: track.automation.map((item) => item.parameter === 'gain_db' ? { ...item,
+            points: (item.points as Array<{ value: number }>).map((point) => ({ ...point, value: point.value + faderDelta })) } : item) }),
+          ...(trimDelta && { effects: replaceMixEffects(track.effects, { eq: { ...eq?.parameters, enable: 1, master_gain: oldTrim + trimDelta } }) }) });
         results.push({ track_id, role, ...window, measured_rms_dbfs: stem.rms_dbfs, target_relative_db: target,
           gain_adjustment_db: actual, predicted_relative_db: stem.rms_dbfs + actual - leadRms,
           status: Math.abs(requested - actual) > 0.1 ? 'bounded' : 'calibrated' });
@@ -2255,7 +2261,7 @@ export class MusicService {
     }
   }
 
-  private async rearrangeWithStyle(input: {
+  private async rearrangeWithStyle(input: MixPermissions & {
     style_recipe: StyleRecipe; expected_revision?: number; allow_lead_swing?: boolean;
     source_skeleton: ReturnType<typeof recipeSkeletonSchema.parse>;
     skeleton_confirmed: true; balance_from_bundle_id?: string;
@@ -2364,48 +2370,52 @@ export class MusicService {
       }
       await this.validateSoundCandidates({ track_id: track.track_id, kind: 'midi', sound_binding: binding }, track.notes);
     }
-    const mix = buildSoundboxMixPlan(spec, plans, blueprint);
+    const mix = authorizedMixPlan(input, spec, plans, blueprint);
+    const calibrate = input.calibrate_band === true;
     const balanceId = input.balance_from_bundle_id ?? recipe.mix_layer.balance_from_bundle_id;
-    const bundles = balanceId ? [] : (await this.referenceBundles.list()).filter(isAudioReference).filter(({ manifest }) => manifest.validity === 'valid');
+    const bundles = !calibrate || balanceId ? [] : (await this.referenceBundles.list()).filter(isAudioReference).filter(({ manifest }) => manifest.validity === 'valid');
     const sectionStyles = new Set(Object.values(recipe.section_overrides ?? {}).flatMap((override) => override.style_id ?? []));
-    const bundle = balanceId ? await this.referenceBundles.get(balanceId) :
+    const bundle = !calibrate ? undefined : balanceId ? await this.referenceBundles.get(balanceId) :
       bundles.find(({ manifest }) => manifest.style_id === recipe.harmony_layer.style_id) ??
       bundles.find(({ manifest }) => manifest.form_id === recipe.form_layer.form_id) ??
       bundles.find(({ manifest }) => Object.hasOwn(pattern_arrangers, manifest.arranger_id) || sectionStyles.has(manifest.style_id));
     if (bundle && !isAudioReference(bundle)) throw new IntegrationError('precondition', 'audio_reference_required');
     if (bundle?.manifest.validity === 'invalidated') throw new IntegrationError('precondition', 'reference_bundle_invalidated');
-    const calibrate = !!balanceId || !!bundle || recipe.mix_layer.calibrate_band === true;
-    const tracks = plans.map(({ track, track_id, channel, binding, role }) => {
+    const tracks = plans.map(({ track, track_id, binding, role }) => {
       const events = generated.tracks.find((item) => item.track_id === track_id);
-      const trackMix = mix.tracks.find((item) => item.track_id === track_id)!;
+      const trackMix = mix?.tracks.find((item) => item.track_id === track_id);
+      const midi = {
+        track_id, notes: events?.notes ?? [],
+        cc: input.allow_automation || !track.cc.length ? events?.cc ?? [] : track.cc,
+        ...(binding ? { sound_binding: binding } : {}),
+      };
+      if (!trackMix) return midi;
       const sectionPan = trackMix.section_pan;
       const effectiveBinding = binding ?? track.sound_binding;
       const preset = role !== 'drums' && effectiveBinding
         ? catalog.find(({ sound_id }) => sound_id === effectiveBinding.sound_id)?.presets?.find(
           ({ preset_id }) => preset_id === effectiveBinding.preset_id) ?? effectiveBinding
         : undefined;
-      const automation = track.automation.filter((item) => item.parameter !== 'pan' && item.parameter !== 'gain_db')
-        .map((item) => item.parameter === 'cc' && binding ? { ...item, channel } : item);
+      const automation = track.automation.filter((item) => item.parameter !== 'pan' && item.parameter !== 'gain_db');
       return {
-        track_id, notes: events?.notes ?? [], cc: events?.cc ?? [],
-        ...(binding ? { sound_binding: binding } : {}),
+        ...midi,
         mix: { pan: trackMix.pan },
-        effects: replaceMixEffects(track.effects, { eq: cabinetEqForPreset(trackMix.eq, preset,
+        ...(input.allow_effects && { effects: replaceMixEffects(track.effects, { eq: cabinetEqForPreset(trackMix.eq, preset,
           calibrate && binding && role === 'harmony' ? track.sound_binding?.preset_id : undefined),
-          reverb: trackMix.reverb ? { ...trackMix.reverb } : undefined }),
-        automation: [...automation, { parameter: 'gain_db', points: trackMix.gain_automation.map((section) => ({
+          reverb: trackMix.reverb ? { ...trackMix.reverb } : undefined }) }),
+        ...(input.allow_automation && { automation: [...automation, { parameter: 'gain_db', points: trackMix.gain_automation.map((section) => ({
           beat: section.start_bar * beats, value: Math.max(-120, Math.min(6, track.mix.gain_db + section.gain_db)), curve: 'step',
         })) }, ...(sectionPan ? [{ parameter: 'pan', points: sectionPan.map((section) => ({
           beat: section.start_bar * beats, value: section.pan, curve: 'step',
-        })) }] : [])],
+        })) }] : [])] }),
       };
     });
     const adapted = leadPlans.filter(({ track, notes }) => notes.some((note, index) => note !== track.notes[index]));
-    const master = { effects: replaceMixEffects(project.master.effects, {
+    const master = mix && input.allow_master && input.allow_effects ? { effects: replaceMixEffects(project.master.effects, {
       compressor: mix.master_compressor, limiter: calibrate
         ? { enable: 1, ceiling_db: -1, release_ms: 60, ...mix.master_limiter, drive_db: 0 }
         : mix.master_limiter,
-    }) };
+    }) } : undefined;
     const priorArrangement = previous ?? { blueprint: original, arrangement_spec: compileArrangementSpec(original) };
     const snapshot: RearrangementCheckpoint = {
       tracks: [...targets, ...adapted.map(({ track }) => track)].map(({ audio_regions: _audio, ...track }: RearrangementTrack & { audio_regions?: unknown }) => ({ ...track })),
@@ -2421,11 +2431,11 @@ export class MusicService {
     let mixBalance: Awaited<ReturnType<MusicService['calibrateRearrangement']>> | undefined;
     let applied = false;
     try {
-      await this.adapter.call('project_apply', { mode: 'merge', project: { tracks: updates, master } }, input.expected_revision, undefined, 60_000);
+      await this.adapter.call('project_apply', { mode: 'merge', project: { tracks: updates, ...(master && { master }) } }, input.expected_revision, undefined, 60_000);
       applied = true;
       if (calibrate) mixBalance = await this.calibrateRearrangement(leads, plans, endBeat, timeline.bpm,
         bundle?.manifest.mix_balance_hint?.role_relative_db ?? {},
-        resolveRearrangeRoleBands(profile, recipe.mix_layer.preset), signal);
+        resolveRearrangeRoleBands(profile, recipe.mix_layer.preset), input, signal);
       const { project: after } = await this.adapter.call('project_dump') as { project: RearrangementProject };
       const expected = project.tracks.filter((track) => !targets.includes(track)).map((track) => ({
         ...track, ...(adapted.find((item) => item.track === track)?.notes ? { notes: adapted.find((item) => item.track === track)!.notes } : {}),
@@ -2465,7 +2475,7 @@ export class MusicService {
     this.adoptBlueprint(blueprint);
     return this.sandbox.sanitize({
       checkpoint_id: checkpoint.checkpoint_id, tracks_updated: tracks.map(({ track_id }) => track_id),
-      harmony_mode: recipe.harmony_layer.reharmonize_mode ?? 'keep', mix_preset: recipe.mix_layer.preset,
+      harmony_mode: recipe.harmony_layer.reharmonize_mode ?? 'keep', ...(mix && { mix_preset: recipe.mix_layer.preset }),
       lead_preserved: adapted.length === 0, lead_swing_adapted: adapted.length > 0,
       ...(mixBalance ? { mix_balance: { ...mixBalance, ...(bundle ? { bundle_id: bundle.manifest.bundle_id } : {}) } } : {}),
       arrangement_spec: spec, harmony_by_section: blueprint.sections.map(({ id, name, harmony_progression }) => ({
@@ -3220,9 +3230,9 @@ export class MusicService {
           });
         }
         let soundboxMixApplied: { tracks_updated: number; reverbs_attached: number } | undefined;
-        const plan = input.apply_soundbox_mix ? buildSoundboxMixPlan(arrangement_spec,
+        const plan = authorizedMixPlan(input, arrangement_spec,
           created.map(({ role, track_id }) => ({ role, track_id, channel: 0 })), blueprint,
-          { engineKind, profile: input.soundbox_mix_profile ?? 'v31_basic' }) : undefined;
+          { engineKind, profile: input.soundbox_mix_profile ?? 'v31_basic' });
         const tracks = created.map(({ track_id }, index) => {
           const { rp } = trackPlans[index]!;
           const mix = plan?.tracks[index];
@@ -3839,7 +3849,7 @@ export class MusicService {
     checkAuditCancellation(signal);
     return {
       file,
-      analysis: analyzeStemSignal(buffer, activity),
+      analysis: analyzeStemSignal(buffer, activity), frames: auditFrames(buffer),
       note_evidence: { ...inspectNoteWindows(buffer, timeline, range, notes, mapping.examples),
         note_counts: mapping.note_counts, anomaly_count: mapping.anomaly_count },
     };
@@ -3924,6 +3934,8 @@ export class MusicService {
     const crop = this.adapter.supportsMixBusesV1() ? { tail_seconds: 0 } : {};
     let ebu: { integrated_lufs: number | null; lra_lu: number; true_peak_dbtp: number; rms_dbfs: number } | undefined;
     let masterAudio: ReturnType<typeof analyzeWavBuffer>;
+    const frames = new Map<string, ReturnType<typeof auditFrames>>();
+    let section_loudness: ReturnType<typeof sectionLoudness>;
     let ensemble: Record<string, unknown> | undefined;
     try {
       checkAuditCancellation(signal);
@@ -3933,7 +3945,14 @@ export class MusicService {
         ...crop, path: masterPath, start_samples: range.start_samples, end_samples: range.end_samples,
       }, undefined, onLateSettlement, AUDIO_EXPORT_TIMEOUT_MS);
       ebu = master?.ebu_r128;
-      masterAudio = analyzeWavBuffer(await fs.readFile(masterPath));
+      const masterBuffer = await fs.readFile(masterPath);
+      masterAudio = analyzeWavBuffer(masterBuffer);
+      section_loudness = sectionLoudness(masterBuffer, intersectingSections.length
+        ? intersectingSections.map(section => ({
+          id: ('section_id' in section ? section.section_id : section.id) ?? String(section.start_bar),
+          start: beatsToSamples(timeline, sectionStartBeat(section)) - range.start_samples,
+          end: beatsToSamples(timeline, sectionEndBeat(section)) - range.start_samples,
+        })) : [{ id: 'audit_range', start: 0, end: range.end_samples - range.start_samples }]);
       if (masterAudio.peak_dbfs >= -0.3) blockingFlags.add('master_clipping');
 
       for (const item of activeTracks) {
@@ -3991,6 +4010,7 @@ export class MusicService {
         const rendered = audio.get(item.track.track_id);
         if (!rendered) continue;
         const { file, analysis, note_evidence } = rendered;
+        frames.set(item.track.track_id, rendered.frames);
         const result = analyzeStemAudibilityWithFiles(item.activity, item.balance, file,
           item.role === 'lead' ? undefined : references);
         if (note_evidence.anomaly_count) warnings.add('note_mapping_anomaly');
@@ -4036,7 +4056,9 @@ export class MusicService {
         const file = path.join(directory, `extra-${index}.wav`);
         await this.adapter.call('export_stem', { ...crop, path: file, track_id: target.track_id,
           start_samples: range.start_samples, end_samples: range.end_samples }, undefined, onLateSettlement, AUDIO_EXPORT_TIMEOUT_MS);
-        const analysis = analyzeStemSignal(await fs.readFile(file), {
+        const buffer = await fs.readFile(file);
+        frames.set(target.track_id, auditFrames(buffer));
+        const analysis = analyzeStemSignal(buffer, {
           planned_tacet: false, note_count: 0, windows_seconds: [[0, duration]],
         });
         if (analysis.peak_dbfs > -1) warnings.add('stem_hot_headroom');
@@ -4061,7 +4083,7 @@ export class MusicService {
         k_weighted_lufs: ebu ? ebu.integrated_lufs : masterAudio.k_weighted_lufs, spectrum_bands: masterAudio.spectrum_bands,
         spectral_centroid_hz: masterAudio.spectral_centroid_hz, stereo_width: masterAudio.stereo_width,
       } : null,
-      stems, band_overlap: stemBandOverlap(stems.filter(stem => stem.spectrum_bands)),
+      stems, ...concurrentBands(frames), section_loudness, band_overlap: stemBandOverlap(stems.filter(stem => stem.spectrum_bands)),
       suggested_mix_deltas: suggestedMixDeltas, ...(ensemble ? { ensemble_balance: ensemble } : {}),
     });
   }
@@ -4732,6 +4754,13 @@ export class MusicService {
             input.include_notes === false || input.clip_id !== undefined, input.clip_id);
           return { ...clips, revision: this.adapter.getRevision() };
         }
+        if (view === 'score_summary') {
+          this.adapter.checkRevision(input.expected_revision);
+          const session_id = this.sid(input);
+          const { project } = await this.adapter.call('project_dump');
+          const revision = this.adapter.getRevision();
+          return { session_id, revision, score_summary: scoreSummary(project, revision, input) };
+        }
         if (view === 'midi_events') {
           if (!this.adapter.supportsScopedInspection()) throw new IntegrationError('unavailable', 'scoped_inspection_unavailable');
           this.adapter.checkRevision(input.expected_revision);
@@ -5261,6 +5290,7 @@ export class MusicService {
       }
       case 'music_batch': {
         const steps = [];
+        let latest: ReturnType<typeof scoreSummary> | undefined;
         const failedStepIndexes: number[] = [];
         const completedStepIndexes: number[] = [];
         let appliedPack = false;
@@ -5275,7 +5305,12 @@ export class MusicService {
           const { toolName, args } = batchStep(st);
           try {
             const response = await this.execute(toolName, args, signal, binding);
-            steps.push({ index, response });
+            if (response?.score_summary) {
+              const { score_summary, ...rest } = response;
+              if (!latest || score_summary.revision >= latest.revision) latest = score_summary;
+              const { revision, window, offset, next_page, carry_unknown, omitted_count } = score_summary;
+              steps.push({ index, response: { ...rest, score_ref: { revision, window, offset, next_page, carry_unknown, omitted_count } } });
+            } else steps.push({ index, response });
             if (response?.partial_failure) failedStepIndexes.push(index);
             else completedStepIndexes.push(index);
             if ((toolName === 'music_sound' && args.action === 'pack_apply') ||
@@ -5292,6 +5327,7 @@ export class MusicService {
         }
         const partialFailure = failedStepIndexes.length > 0;
         return {
+          ...(latest && { score_summary: latest }),
           stop_on_error: cancelled || input.stop_on_error,
           partial_failure: partialFailure,
           steps,
@@ -5446,11 +5482,11 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
   music_inspect: z.object({
     ...base,
     waveform:z.boolean().optional(),
-    view: z.enum(['discover', 'summary', 'track_detail','clips','audio_regions','midi_events']).default('summary'),
+    view: z.enum(['discover', 'summary', 'track_detail','clips','audio_regions','midi_events','score_summary']).default('summary'),
     include_notes: z.boolean().optional(),
     include_clips: z.boolean().describe('Summary only. Include clip IDs and geometry in each track row. Defaults to false.').optional(),
     track_id: id.optional(),
-    track_ids: z.array(id).min(1).describe('Summary or clips only. Select tracks in project order. Mutually exclusive with track_id and track_name.').optional(),
+    track_ids: z.array(id).min(1).describe('Summary, score_summary or clips. Select tracks in project order. Mutually exclusive with track_id and track_name.').optional(),
     track_name: z.string().min(1).max(256).optional(),
     clip_id: id.max(128).optional(),
     region_id: id.max(128).optional(),
@@ -5477,6 +5513,7 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
     pack_id: id.optional(),
     track_role_map: z.record(id, id).optional(),
     apply_default_mix: z.boolean().optional(),
+    allow_automation: z.boolean().optional(),
     allow_external_paths: z.boolean().optional(),
     ...soundboxPolicyFields,
     target_rms_dbfs: z.number().finite().min(-120).max(0).optional(),
@@ -5665,6 +5702,10 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
     bpm: z.number().optional(),
     roles: z.array(z.string()).optional(),
     apply_soundbox_mix: z.boolean().optional(),
+    calibrate_band: z.boolean().optional(),
+    allow_master: z.boolean().optional(),
+    allow_effects: z.boolean().optional(),
+    allow_automation: z.boolean().optional(),
     soundbox_mix_profile: z.enum(['v31_basic', 'v32_glued']).optional(),
     style_recipe: styleRecipeSchema.optional(),
     source_skeleton: recipeSkeletonSchema.optional(),
@@ -5723,6 +5764,7 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
     shift_beats: z.number().min(-1).max(1).optional(),
     shift_ms: z.number().min(-500).max(500).optional(),
     pitches: z.array(z.number().int().min(0).max(127)).max(128).optional(),
+    shared_pocket: z.boolean().optional(),
     timing_jitter_beats: z.number().min(0).max(0.15).optional(),
     velocity_jitter: z.number().min(0).max(30).optional(),
     strum_beats: z.number().min(0).max(0.08).optional(),
@@ -5939,8 +5981,17 @@ export function parseToolInput(name: string, input: unknown): any {
   }
   if (name === 'music_inspect') {
     const { view, track_ids, track_id, track_name, include_clips } = parsed.data;
+    if (view === 'score_summary') {
+      const q = parsed.data;
+      const bars = q.start_bar !== undefined || q.end_bar !== undefined;
+      const beats = q.start_beat !== undefined || q.end_beat !== undefined;
+      if (track_id || bars && beats || bars && !(q.end_bar > q.start_bar) || beats && !(q.end_beat > q.start_beat)
+        || q.offset > 0 && (!q.session_id || q.expected_revision === undefined)) {
+        throw new IntegrationError('invalid_input', 'invalid_score_page');
+      }
+    }
     if (track_ids !== undefined &&
-        (track_id !== undefined || track_name !== undefined || !['summary', 'clips'].includes(view))) {
+        (track_id !== undefined || track_name !== undefined || !['summary', 'score_summary', 'clips'].includes(view))) {
       throw new IntegrationError('invalid_input', 'invalid_track_ids');
     }
     if (include_clips !== undefined && view !== 'summary') {
@@ -6031,7 +6082,7 @@ export function parseToolInput(name: string, input: unknown): any {
     }
   }
   if (name === 'music_arrange' && action === 'rearrange_with_style') {
-    const allowed = ['action', 'style_recipe', 'source_skeleton', 'skeleton_confirmed', 'allow_lead_swing', 'balance_from_bundle_id', 'session_id', 'expected_revision', 'operation_id'];
+    const allowed = ['action', 'style_recipe', 'source_skeleton', 'skeleton_confirmed', 'allow_lead_swing', 'balance_from_bundle_id', 'apply_soundbox_mix', 'calibrate_band', 'allow_master', 'allow_effects', 'allow_automation', 'session_id', 'expected_revision', 'operation_id'];
     if (!args.source_skeleton || args.skeleton_confirmed !== true) {
       throw new IntegrationError('invalid_input', 'confirmed_source_skeleton_required');
     }

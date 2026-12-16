@@ -92,7 +92,8 @@ test("/restyle and /fuse forward confirmed skeletons and announce real checkpoin
   assert.equal(calls.length, 2);
   assert.deepEqual(calls[0]?.source_skeleton, source_skeleton);
   assert.equal(calls[0]?.balance_from_bundle_id, "reference.a");
-  assert.equal((calls[0]?.style_recipe as { mix_layer: { calibrate_band?: boolean } }).mix_layer.calibrate_band, true);
+  assert.equal(calls[0]?.calibrate_band, true);
+  assert.equal(calls[1]?.calibrate_band, undefined);
   assert.equal(calls[1]?.balance_from_bundle_id, "reference.b");
   assert.equal((calls[0]?.style_recipe as typeof style_recipe).arrangement_layers.drums_groove, "jazz_combo_modular");
   assert.deepEqual(calls[1]?.style_recipe, style_recipe);

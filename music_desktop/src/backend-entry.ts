@@ -1786,7 +1786,7 @@ export async function openTask(
             { ...args, operation_id: run + "/" + i + "/" + args.operation_id },
             sig,
           );
-        });
+        }, note ?? "");
         await verifySource();
       }
       step("commit");

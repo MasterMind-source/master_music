@@ -10,7 +10,7 @@ const { once } = require("node:events");
 const { execFileSync } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 const { answer, invokeTool, wireText } = require("./fixtures/model-response.cjs");
-const { probeAnswer } = require("./fixtures/listening.cjs");
+const { probeAnswer, assertRefineTools } = require("./fixtures/listening.cjs");
 const { NativeAudio, nativeAudioFFmpeg } = require("../dist/native-audio");
 const { refineBounds, refineBlock, roundLimit } = require("../dist/listen-contract");
 const { ListenRefineLease } = require("../dist/listen-lease");
@@ -149,7 +149,7 @@ async function fixture(t, long) {
         }
         return res.end(JSON.stringify({ choices: [{ message: { content: text } }] }));
       }
-      assert.equal(body.tools.length, 10);
+      assertRefineTools(body.tools);
       if (body.messages.at(-1).role === "tool") {
         await hooks.staged?.();
         return answer(res, "已暂存。");

@@ -171,9 +171,8 @@ function checkArrangementTracks(memory: MusicInvariantsMemory, tool: string, ran
 }
 
 export function isMixMutation(name: string, input: Record<string, unknown>): boolean {
-  // A pack can also write gain and pan. Lite applies those defaults unless opted out.
   if (name === "music_sound") return input.action === "pack_apply" &&
-    typeof input.pack_id === "string" && input.apply_default_mix !== false;
+    typeof input.pack_id === "string" && (input.apply_default_mix === true || input.allow_automation === true);
   return ["music_mix", "music_mix_update", "mix_update", "mix_set", "effect_set", "effect_attach", "effect_remove"].includes(name);
 }
 

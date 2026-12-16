@@ -1,3 +1,4 @@
+import { budgetScoreMessages, detachScores, newerScore } from "./score-budget.ts";
 import {
   ExecutionBudgetTracker, type ExecutionBudgetLimits, createSkillStore, createTurnSkills,
   musicSkillTool, v2ToolSchemas, v2ToolDescriptions, normalizeBatchSteps, isReadOnlyMusicTool,
@@ -161,7 +162,9 @@ export async function refineWithAgent(
   text: string,
   cancel: AbortSignal,
   invoke: (name: string, args: Record<string, unknown>, signal: AbortSignal) => Promise<unknown>,
+  guidance = text,
 ) {
+  const skills = createTurnSkills(createSkillStore(path.join(resources, "skills"), root).details(), guidance, config.skills);
   const home = path.join(root, "pi-home");
   await mkdir(home, { recursive: true, mode: 0o700 });
   cancel.throwIfAborted();
@@ -189,14 +192,17 @@ export async function refineWithAgent(
             budget.recordUsage(event.turnInputTokens - input, event.turnOutputTokens - output);
             input = event.turnInputTokens;
             output = event.turnOutputTokens;
+          } else if (event.type === "skill-load-visibility" && Array.isArray(event.loads)) {
+            skills.retainLoads(new Map(event.loads));
           } else if (event.type === "tool") {
-            if (busy || !Object.hasOwn(v2ToolSchemas, event.name)) throw Error("invalid_candidate_tool");
+            const localSkill = event.name === musicSkillTool.name;
+            if (busy || !localSkill && !Object.hasOwn(v2ToolSchemas, event.name)) throw Error("invalid_candidate_tool");
             busy = true;
             budget.reserve(event.name, event.params);
-            const result = await invoke(event.name, { ...event.params, operation_id: event.id }, signal);
+            const result = localSkill ? skills.load(event.params, event.id) : await invoke(event.name, { ...event.params, operation_id: event.id }, signal);
             signal.throwIfAborted();
             busy = false;
-            child.send({ type: "tool-result", id: event.id, result }, (error) => {
+            child.send({ type: "tool-result", id: event.id, result, skillDigest: skills.loadDigests.get(event.id) }, (error) => {
               if (error) reject(error);
             });
           } else if (event.type === "done" && !busy) {
@@ -213,7 +219,9 @@ export async function refineWithAgent(
           config: { ...config, skills: undefined, ptc: false },
           history: emptyHistory(),
           replyStyle: "concise",
-          tools,
+          skillContext: skills.context, skillDigests: skills.digests,
+          hasActiveSkills: skills.refs().length > 0 || !!config.skills?.length,
+          tools: [...tools, musicSkillTool],
           state,
           anchors,
           text,
@@ -369,6 +377,7 @@ export async function createDesktopChat(
   async function flushPending() {
     if (!pendingSave) return;
     const next = pendingSave;
+    next.messages = budgetScoreMessages(next.messages);
     await writeJsonAtomic(file, next);
     history = next;
     pendingSave = undefined;
@@ -467,6 +476,7 @@ export async function createDesktopChat(
     return turn.completion;
   }
   async function commit(next: ChatHistory) {
+    next.messages = budgetScoreMessages(next.messages);
     await writeJsonAtomic(file, next);
     history = next;
     liveUsage = undefined;
@@ -1084,6 +1094,7 @@ export async function createDesktopChat(
         const receipts: Record<string,unknown>[] = [];
         const sourceKey = typeof m.params?.code === "string" ? writeFingerprint(PROGRAM,{code:m.params.code}) : "";
         let next = expected;
+        let score: ReturnType<typeof newerScore>;
         let output: unknown, error: string | undefined;
         try {
           if ((m.correction ?? 0) !== correction || turn.cancelled) throw Error("plan_superseded");
@@ -1100,11 +1111,11 @@ export async function createDesktopChat(
             let body: Record<string,unknown> | undefined;
             const subId = m.id + "/step-" + (receipts.length + 1);
             next = await handleTool({name,id:subId,params:args,correction:m.correction},next,
-              {id:m.id,sourceKey,accept:value=>{body=value}});
+              {id:m.id,sourceKey,accept:(value, latest)=>{body=value; score=newerScore(score, latest)}});
             const sub = settlements[settlements.length-1];
             entry.wrote ||= sub.wrote;
             entry.uncertainWrite ||= sub.uncertainWrite;
-            receipts.push({step:receipts.length+1,tool:name,action:String(args.action??args.view??"").slice(0,64),
+            receipts.push({step:receipts.length+1,score_ref:body?.score_ref,tool:name,action:String(args.action??args.view??"").slice(0,64),
               ...(typeof args.track_id==="string"?{track_id:args.track_id.slice(0,128)}:{}),
               revision:next,status:body?.status,error_code:body?.error_code,
               current_revision:body?.current_revision,
@@ -1117,7 +1128,7 @@ export async function createDesktopChat(
         } catch(e) {error = String((e as Error).message).slice(0,400)}
         finally {programAbort=undefined}
         if (error && (entry.wrote || entry.uncertainWrite)) recoveringWrites = true;
-        const result = {status:error?"failed":"succeeded",...(error?{error_code:error,partial_write:!!entry.wrote}:{output}),steps:receipts};
+        const result = {status:error?"failed":"succeeded",score_summary:score,...(error?{error_code:error,partial_write:!!entry.wrote}:{output}),steps:receipts};
         entry.result={role:"toolResult",toolCallId:m.id,toolName:PROGRAM,content:[{type:"text",text:JSON.stringify(result)}],isError:!!error,timestamp:Date.now()};
         toolEvent({...event,phase:error?"error":"done",durationMs:Date.now()-event.startedAt,...(error?{errorCode:error}:{})});
         if(child.connected && !turn.cancelled && !settled){
@@ -1128,7 +1139,7 @@ export async function createDesktopChat(
         return next;
       }
       async function handleTool(m: { [key: string]: any }, expected: number,
-        program?: {id:string;sourceKey:string;accept:(body:Record<string,unknown>)=>void}): Promise<number> {
+        program?: {id:string;sourceKey:string;accept:(body:Record<string,unknown>, latest?: ReturnType<typeof newerScore>)=>void}): Promise<number> {
         if (!program && m.name === PROGRAM && config.ptc !== false) {
           budget.reserve(PROGRAM);
           return handleProgram(m, expected);
@@ -1354,7 +1365,10 @@ export async function createDesktopChat(
           // Also close the manual editing gate for incomplete batch receipts.
           await host?.freezeWrites?.().catch(() => {});
         }
-        const result = skillContent ?? (batch ? compactBatchReceipt(body) : slimToolResponse(m.name, body));
+        const detached = batch || program && body.score_summary ? detachScores(body) : undefined;
+        const result = skillContent ?? (batch
+          ? { ...compactBatchReceipt(detached!.receipt), score_summary: detached!.latest }
+          : slimToolResponse(m.name, detached?.receipt ?? body));
         entry.result = {
           role: "toolResult",
           toolCallId: m.id,
@@ -1450,7 +1464,13 @@ export async function createDesktopChat(
             ? { errorCode: String(body.error_code ?? body.status).slice(0, 80) }
             : {}),
         });
-        if (program) { program.accept(body); return next; }
+        if (program) {
+          if (detached) {
+            const { status, session_id, revision, score_ref, error_code } = detached.receipt;
+            program.accept({ status, session_id, revision, score_ref, error_code }, detached.latest);
+          } else program.accept(body);
+          return next;
+        }
         if (child.connected && !turn.cancelled) {
           const anchors =
             entry.wrote || unscopedSummary(m.name, params)

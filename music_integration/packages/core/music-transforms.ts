@@ -72,6 +72,7 @@ export function performanceNotes<T extends Note>(notes: T[], edit: PerformanceEd
 }
 
 export interface HumanizeOptions {
+  shared_pocket?: boolean;
   timing_jitter_beats?: number;
   velocity_jitter?: number;
   strum_beats?: number;
@@ -97,7 +98,10 @@ export function humanizeNotes(notes: Note[], opts: HumanizeOptions = {}): Note[]
   }
 
   return notes.map((n, idx) => {
-    const dt = (rng() * 2 - 1) * timingJitter + (strumOffsets.get(idx) ?? 0);
+    // Key timing by absolute onset, independent of voicing and track order.
+    const jitter = opts.shared_pocket
+      ? mulberry32((opts.seed ?? 20261201) ^ Math.round(n.start * 10000))() : rng();
+    const dt = (jitter * 2 - 1) * timingJitter + (strumOffsets.get(idx) ?? 0);
     const dv = Math.round((rng() * 2 - 1) * velJitter);
     const maxStart = Number.isFinite(hiBeat) ? Math.max(loBeat, hiBeat - Math.min(n.length, 0.05)) : Number.POSITIVE_INFINITY;
     const newStart = roundBeat(clamp(n.start + dt, Math.max(0, loBeat), maxStart));

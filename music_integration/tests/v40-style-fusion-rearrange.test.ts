@@ -36,6 +36,7 @@ const skeleton = { key: 'C', sections: [
   { section_id: 'A', start_bar: 0, end_bar: 1, chords: ['C|Am'] },
   { section_id: 'B', start_bar: 1, end_bar: 2, chords: ['F|G7'] },
 ] };
+const authorizedMix = { apply_soundbox_mix: true, allow_master: true, allow_effects: true, allow_automation: true };
 const request = { action: 'rearrange_with_style', style_recipe: recipe, source_skeleton: skeleton, skeleton_confirmed: true };
 const jazz = BUILTIN_STYLES.find((style) => style.style_id === 'jazz_swing')!;
 const engine = process.env.HME_BINARY ?? path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine');
@@ -114,7 +115,7 @@ test('Lite transactional restyle preserves Lead events and checkpoint restores a
     { op: 'music_project', action: 'set_timeline', bpm: 73, numerator: 3, denominator: 4 },
     { op: 'music_batch', args: { steps: [{ op: 'music_arrange', args: request }] } },
   ] }), /rearrange_with_style_not_supported_in_batch/);
-  const result = await service.invoke('music_arrange', { ...request, operation_id: 'restyle-v40' });
+  const result = await service.invoke('music_arrange', { ...request, ...authorizedMix, operation_id: 'restyle-v40' });
   assert.equal(result.lead_preserved, true);
   assert.equal(result.tracks_updated.length, 4);
   assert.deepEqual(result.harmony_by_section, skeleton.sections.map(({ section_id, chords }) => ({ section_id, chords })));
@@ -124,7 +125,7 @@ test('Lite transactional restyle preserves Lead events and checkpoint restores a
   assert.deepEqual(after.timeline, before.timeline);
   assert.notDeepEqual(after.tracks[1].notes, before.tracks[1].notes);
   assert.ok(after.tracks[1].effects.some(({ effect_id }: { effect_id: string }) => effect_id === 'reverb'));
-  assert.deepEqual(await service.invoke('music_arrange', { ...request, operation_id: 'restyle-v40' }), result);
+  assert.deepEqual(await service.invoke('music_arrange', { ...request, ...authorizedMix, operation_id: 'restyle-v40' }), result);
   await service.invoke('music_project', { action: 'checkpoint_restore', checkpoint_id: result.checkpoint_id, rearrangement_only: true });
   assert.deepEqual((await service.adapter.call('project_dump')).project, before);
   const adapted = await service.invoke('music_arrange', { ...request, allow_lead_swing: true });
@@ -137,6 +138,39 @@ test('Lite transactional restyle preserves Lead events and checkpoint restores a
     rearrangement_only: true }), /checkpoint_contains_lead_edits/);
   await service.invoke('music_project', { action: 'checkpoint_restore', checkpoint_id: adapted.checkpoint_id });
   assert.deepEqual((await service.adapter.call('project_dump')).project, before);
+});
+
+test('restyle preserves existing CC, automation, FX, mix and master without top-level grants', async t => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), 'music-default-'));
+  const service = new MusicService({ binary: engine, workspace, engineKind: 'lite' });
+  t.after(async () => { await service.close(); await rm(workspace, { recursive: true, force: true }); });
+  await service.start();
+  const bundle = await learnedBundle();
+  await service.referenceBundles.savePreview(service.referenceBundles.preview(bundle).preview_id, { allow_low_confidence_save: true });
+  await service.invoke('music_project', { action: 'create', name: 'preservation' });
+  await service.adapter.call('project_apply', { project: {
+    master: { effects: [{ effect_id: 'limiter', parameters: { drive_db: 2 } }] },
+    tracks: [{ track_id: 'lead', role: 'lead', notes: [{ pitch: 76, start: 0, length: 4, velocity: 88 }] },
+      { track_id: 'h', role: 'harmony', mix: { pan: 0.42, gain_db: -5 },
+        effects: [{ effect_id: 'eq', parameters: { low_gain: 3 } }],
+        automation: ['gain_db', 'pan', 'cc'].map(parameter => ({ parameter,
+          ...(parameter === 'cc' && { controller: 64, channel: 3 }), points: [{ beat: 0, value: 0 }] })),
+        cc: [{ controller: 11, channel: 3, beat: 1, value: 70 }] }],
+  } });
+  const before = (await service.adapter.call('project_dump')).project;
+  const result = await service.invoke('music_arrange', { ...request, style_recipe: { ...recipe,
+    form_layer: { form_id: bundle.manifest.form_id }, mix_layer: { preset: 'v32_glued', calibrate_band: true } } });
+  assert.equal(result.mix_balance, undefined);
+  const after = (await service.adapter.call('project_dump')).project;
+  assert.deepEqual(after.master, before.master);
+  assert.ok(after.tracks[1].notes.length);
+  for (const key of ['mix', 'effects', 'automation', 'cc']) assert.deepEqual(after.tracks[1][key], before.tracks[1][key]);
+  const partial = await service.invoke('music_arrange', { ...request, apply_soundbox_mix: true,
+    balance_from_bundle_id: bundle.manifest.bundle_id });
+  assert.equal(partial.mix_balance, undefined);
+  const panOnly = (await service.adapter.call('project_dump')).project;
+  assert.deepEqual(panOnly.master, before.master);
+  for (const key of ['effects', 'automation', 'cc']) assert.deepEqual(panOnly.tracks[1][key], before.tracks[1][key]);
 });
 
 test('Lite restyle comps through both confirmed sections under a sustained lead', async (t) => {
@@ -364,7 +398,7 @@ test('V4.1 instrumental reference renders a balanced Lite band with cabinet EQ a
   const leadBefore = JSON.stringify((await service.adapter.call('project_dump')).project.tracks.find(
     ({ track_id }: { track_id: string }) => track_id === lead.track_id));
   const pattern = bundle.manifest.arranger_id;
-  const result = await service.invoke('music_arrange', { ...request, style_recipe: { ...recipe,
+  const result = await service.invoke('music_arrange', { ...request, ...authorizedMix, calibrate_band: true, style_recipe: { ...recipe,
     form_layer: { form_id: bundle.manifest.form_id }, harmony_layer: { style_id: bundle.manifest.style_id },
     arrangement_layers: { drums_groove: pattern, bass: pattern, harmony_comping: pattern, strings_pad: pattern, lead_phrasing: 'inherit' },
     instrument_layer: { role_sound_overrides: { harmony: { sound_id: 'sf2.fluidr3_gm', preset_id: 'gm.overdriven_guitar' } } },
@@ -418,7 +452,7 @@ test('reference stem levels calibrate real Lite sound-pack stems within 12 dB of
       drums_groove: bundle.manifest.arranger_id, bass: bundle.manifest.arranger_id,
       harmony_comping: bundle.manifest.arranger_id, strings_pad: bundle.manifest.arranger_id, lead_phrasing: 'inherit' },
     mix_layer: { preset: 'dry_lofi' } };
-  const calibratedRequest = { ...request, style_recipe: learnedRecipe };
+  const calibratedRequest = { ...request, ...authorizedMix, calibrate_band: true, style_recipe: learnedRecipe };
   await service.invoke('music_arrange', calibratedRequest);
   const measure = async (track_id: string) => {
     const file = path.join(workspace, `measure-${track_id}.wav`);

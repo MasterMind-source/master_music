@@ -347,6 +347,7 @@ test('Mandopop rearranges and calibrates late-entry Lite stems, then renders wit
       { section_id: 'chorus', start_bar: 10, end_bar: 14, chords: ['G', 'A', 'F#m', 'Bm'] },
       { section_id: 'outro', start_bar: 14, end_bar: 16, chords: ['G', 'Bm'] },
     ] },
+    apply_soundbox_mix: true, allow_effects: true, allow_automation: true, allow_master: true, calibrate_band: true,
     style_recipe: { ...mandopopRecipe, mix_layer: { preset: 'v32_glued', calibrate_band: true } },
   });
   const { project } = await service.adapter.call('project_dump');
@@ -373,6 +374,7 @@ test('Mandopop rearranges and calibrates late-entry Lite stems, then renders wit
 
   const tacet = await service.invoke('music_arrange', { action: 'rearrange_with_style', skeleton_confirmed: true,
     source_skeleton: { key: 'B', sections: [{ section_id: 'outro', start_bar: 0, end_bar: 16, chords: Array(16).fill('Bm') }] },
+    apply_soundbox_mix: true, allow_effects: true, allow_automation: true, allow_master: true, calibrate_band: true,
     style_recipe: { ...mandopopRecipe, mix_layer: { preset: 'v32_glued', calibrate_band: true } },
   });
   for (const role of ['bass', 'drums']) {

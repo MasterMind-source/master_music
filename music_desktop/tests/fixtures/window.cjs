@@ -23,7 +23,7 @@ async function checkNativeAudioIPC(js, task, { wait, click, closeReference, open
   const expectedNote = "音色与乐器：柔和。\n空间与混响：偏干。\n乐句与情绪：平稳。\n编曲对比与听审：无明显爆音。";
   const { encodeNativeAudio, nativeAudioFFmpeg } = require("../../dist/native-audio");
   const ffmpeg = nativeAudioFFmpeg(path.resolve(__dirname, "../../build/runtime"));
-  const {probeAnswer}=require("./listening.cjs");
+  const {probeAnswer, assertRefineTools}=require("./listening.cjs");
   const server = createServer(async (req, res) => {
     try {
       const chunks = [];
@@ -32,7 +32,7 @@ async function checkNativeAudioIPC(js, task, { wait, click, closeReference, open
       if (body.messages) {
         if (body.stream) {
           const {invokeTool,answer}=require("./model-response.cjs");
-          assert.equal(body.tools.length,10);
+          assertRefineTools(body.tools);
           if(body.messages.at(-1).role==="tool") return answer(res,"完成");
           return invokeTool(res,"call-pan","music_mix",{action:"update",track_id:refineTrack,pan:0.31});
         }

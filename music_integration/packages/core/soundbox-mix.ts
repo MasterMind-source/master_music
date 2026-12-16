@@ -48,6 +48,21 @@ const gluedReverbByDepth = Object.freeze({
   back: Object.freeze({ blend: 0.14, room_size: 0.64 }),
 });
 
+// Only the current command grants write access. A stored recipe is descriptive.
+export interface MixPermissions {
+  apply_soundbox_mix?: boolean;
+  calibrate_band?: boolean;
+  allow_master?: boolean;
+  allow_effects?: boolean;
+  allow_automation?: boolean;
+}
+
+export function authorizedMixPlan(input: MixPermissions, ...args: Parameters<typeof buildSoundboxMixPlan>) {
+  if (input.apply_soundbox_mix !== true) return undefined;
+  const plan = buildSoundboxMixPlan(...args);
+  return input.allow_master && input.allow_effects ? plan : { ...plan, master_compressor: undefined, master_limiter: undefined };
+}
+
 export function buildSoundboxMixPlan(
   spec: ArrangementSpec, tracks: readonly AccompanimentTrack[], blueprint: StyleBlueprint,
   opts: { engineKind?: 'lite' | 'ardour'; profile?: SoundboxMixProfile; reverbScale?: number; widthScale?: number } = {},

@@ -1,0 +1,89 @@
+import type { HistoryMessage } from "./context-manager.ts";
+
+type Body = Record<string, unknown>;
+type Score = Body & { revision: number };
+const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
+const limit = 6144;
+
+export function newerScore(a?: Score, b?: Score) {
+  return !b || a && a.revision > b.revision ? a : b;
+}
+
+function reference(score: Score) {
+  const { revision, window, offset, next_page, carry_unknown, omitted_count, error_code, status } = score;
+  return { revision, window, offset, next_page, carry_unknown, omitted_count, error_code, status };
+}
+
+// Detach before generic receipt compression and before crossing into the program sandbox.
+export function detachScores(body: Body) {
+  let latest: Score | undefined;
+  function visit(value: unknown): unknown {
+    if (Array.isArray(value)) return value.map(visit);
+    if (!value || typeof value !== "object") return value;
+    const record = value as Body;
+    const clean: Body = Object.create(null);
+    for (const [key, item] of Object.entries(record)) {
+      if (key === "score_summary" && item && typeof item === "object") {
+        const score = item as Score;
+        clean.score_ref = reference(score);
+        if (Number.isSafeInteger(score.revision) && bytes(score) <= limit) latest = newerScore(latest, score);
+        else clean.score_truncated = true;
+      } else clean[key] = visit(item);
+    }
+    return clean;
+  }
+  const receipt = visit(body) as Body;
+  return { receipt, latest };
+}
+
+function toolBody(message: HistoryMessage): Body | undefined {
+  if (message.role !== "toolResult") return;
+  const text = typeof message.content === "string" ? message.content : message.content[0]?.text;
+  if (!text?.includes('"score_summary"') && !text?.includes('"score_ref"')) return;
+  try { return JSON.parse(text); } catch { return; }
+}
+
+export function scoreMetadata(message: HistoryMessage) {
+  const body = toolBody(message);
+  if (!body) return;
+  const { receipt } = detachScores(body);
+  const { status, revision, error_code, current_revision, session_id, score_ref } = receipt;
+  const steps = Array.isArray(receipt.steps) ? receipt.steps.flatMap(step =>
+    step.score_ref || step.error_code ? [{ step: step.step ?? step.index, status: step.status,
+      score_ref: step.score_ref, error_code: step.error_code }] : []) : [];
+  return { status, revision, error_code, current_revision, session_id, score_ref,
+    ...(steps.length && message.toolName === "music_program" ? { steps } : {}) };
+}
+
+// Each outbound context and each saved history is checked independently, across turns.
+export function budgetScoreMessages(messages: HistoryMessage[]): HistoryMessage[] {
+  let latest: Score | undefined, owner = -1;
+  const result = messages.map((message, index) => {
+    const body = toolBody(message);
+    if (!body) return message;
+    const detached = detachScores(body);
+    if (detached.latest && newerScore(latest, detached.latest) === detached.latest) {
+      latest = detached.latest;
+      owner = index;
+    }
+    const { details: _details, ...rest } = message;
+    return { ...rest, content: [{ type: "text", text: JSON.stringify(detached.receipt) }] };
+  });
+  if (latest) {
+    const original = result[owner];
+    const body = toolBody(original)!;
+    delete body.score_ref;
+    result[owner] = { ...original, content: [{ type: "text", text: JSON.stringify({ ...body, score_summary: latest }) }] };
+  }
+  let total = 0, count = 0;
+  function check(value: unknown) {
+    if (!value || typeof value !== "object") return;
+    for (const [key, child] of Object.entries(value)) {
+      if (key === "score_summary") { total += bytes(child); count++; }
+      else check(child);
+    }
+  }
+  for (const message of result) check(toolBody(message));
+  if (count > 1 || total > limit) throw Error("score_summary_budget_exceeded");
+  return result;
+}

@@ -56,7 +56,8 @@ test("a gain change cannot indirectly duck a locked track via a return", async (
 test("pack gain and pan defaults honor locks, binding-only packs keep their old behavior", () => {
   const memory = new MusicInvariantsMemory().setRoleMap({ a: "bass", b: "lead" });
   memory.lockScope({ target: "lead", start_bar: 0, end_bar: 4 });
-  const pack = { action: "pack_apply", pack_id: "band", track_role_map: { b: "lead" } };
+  const pack = { action: "pack_apply", apply_default_mix: true, pack_id: "band", track_role_map: { b: "lead" } };
+  assert.equal(checkLockedScopeViolation(memory, "music_sound", { ...pack, apply_default_mix: undefined }), undefined);
   assert.ok(checkLockedScopeViolation(memory, "music_sound", pack)?.blocked);
   assert.ok(checkLockedScopeViolation(memory, "music_sound", { ...pack, track_role_map: undefined })?.blocked);
   assert.equal(checkLockedScopeViolation(memory, "music_sound", { ...pack, apply_default_mix: false }), undefined);

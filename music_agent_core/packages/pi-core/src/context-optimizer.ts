@@ -174,7 +174,7 @@ function compactBatchPayload(payload: Record<string, unknown>): Record<string, u
       "generated_notes",
       "bpm",
       "section_flow", "texture_contrast", "midi_after_sections", "motif_comparison", "phrase_review",
-      "stem_count",
+      "stem_count", "score_ref",
       "restored",
       "flag_codes",
       "lead_checks",
@@ -237,6 +237,7 @@ function compactBatchPayload(payload: Record<string, unknown>): Record<string, u
     ...(payload.partial_failure !== undefined ? { partial_failure: payload.partial_failure } : {}),
     ...(payload.failed_step_index !== undefined ? { failed_step_index: payload.failed_step_index } : {}),
     ...(payload.recovery_hint !== undefined ? { recovery_hint: payload.recovery_hint } : {}),
+    ...(payload.score_summary ? { score_summary: payload.score_summary } : {}),
     step_count: compactSteps.length,
     steps: compactSteps,
   };
@@ -402,7 +403,7 @@ const ANALYZE_KEYS = [
     "timeline", "analyzed_bars", "track_count", "total_notes", "total_cc", "tracks",
     "register_overlaps", "low_end_crowding", "measured_facts", "profile", "technical_flags",
     "section_flow", "texture_contrast", "midi_after_sections", "motif_comparison", "session_id", "revision", "section_count", "wav_analyzed", "macro_metrics", "diagnostic_flags", "flag_codes", "thresholds_used", "lead_checks",
-    "error_code", "error_category", "recovery_condition", "recovery_hint", "stems",
+    "error_code", "error_category", "recovery_condition", "recovery_hint", "stems", "low_frequency_pairs", "mid_masking_hotspots", "section_loudness",
     ...AUDIO_METRIC_KEYS, ...MIDI_METRIC_KEYS, ...ANALYSIS_EVIDENCE_KEYS,
 ];
 const EXPORT_KEYS = [
@@ -534,7 +535,9 @@ function compactGeneric(toolName: string, payload: Record<string, unknown>): Rec
       ? pickDefined(value as Record<string, unknown>, ["added", "removed", "updated"]) : value]));
 }
 
-const compactInspect = (payload: Record<string, unknown>) => boundedInspect(payload) as Record<string, unknown>;
+const compactInspect = (payload: Record<string, unknown>) => payload.score_summary
+  ? pickDefined(payload, ["status", "session_id", "revision", "score_summary"])
+  : boundedInspect(payload) as Record<string, unknown>;
 const TOOL_PAYLOAD_COMPACTORS: Readonly<Record<string, (payload: Record<string, unknown>) => Record<string, unknown>>> = {
   music_sound: compactSound,
   music_sound_catalog: compactSound,
@@ -579,14 +582,14 @@ export function compactToolPayload(toolName: string, payload: Record<string, unk
     if (!Array.isArray(clean[key])) continue;
     clean[key] = clean[key].slice(0, 24).map(row => ({
       ...summarizeFields(row, ["track_id", "track_name", "name", "kind", "role", "note_count", "cc_count", "status",
-        "peak_dbfs", "rms_dbfs", "phase_correlation", "dynamic_range_db", "k_weighted_lufs", "spectral_centroid_hz", "start_bar", "end_bar"]),
+        "peak_dbfs", "rms_dbfs", "crest_factor_db", "phase_correlation", "dynamic_range_db", "k_weighted_lufs", "spectral_centroid_hz", "start_bar", "end_bar"]),
       ...pickDefined(row, ["automation_summary", "mix"]),
       ...(Array.isArray(row?.clips) ? { clips: row.clips.slice(0, 4),
         ...(row.clips.length > 4 ? { omitted_clips: row.clips.length - 4 } : {}) } : {}),
     }));
   }
   const priority = new Set(["status", "timeline", "session_id", "revision", "tracks", "stems", "section_profile",
-    "master_audio", "band_overlap", "blocking_flags", "suggested_mix_deltas", "evidence_layer", "payload_truncated"]);
+    "master_audio", "band_overlap", "low_frequency_pairs", "mid_masking_hotspots", "section_loudness", "blocking_flags", "suggested_mix_deltas", "evidence_layer", "payload_truncated"]);
   while (size() >= budget) {
     const keys = Object.keys(clean).filter(key => key !== "payload_truncated");
     keys.sort((a, b) => Number(priority.has(a)) - Number(priority.has(b)) ||

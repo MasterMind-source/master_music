@@ -48,4 +48,13 @@ function probeAnswer(data, ffmpeg) {
     (1 + beeps.findIndex((beep) => beep.frames > 50))
   );
 }
-module.exports = { probeAnswer };
+function assertRefineTools(tools) {
+  const assert = require("node:assert/strict");
+  const names = tools.map(tool => tool.function.name);
+  assert.deepEqual(names.filter(name => name !== "music_skill").sort(), [
+    "music_analyze", "music_arrange", "music_audition_render", "music_batch", "music_inspect",
+    "music_mix", "music_project", "music_revise", "music_sound", "music_style",
+  ]);
+  assert.equal(names.filter(name => name === "music_skill").length, 1);
+}
+module.exports = { probeAnswer, assertRefineTools };

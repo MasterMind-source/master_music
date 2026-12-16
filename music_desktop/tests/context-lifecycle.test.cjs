@@ -3173,3 +3173,111 @@ test("Batch 1 validates stable operation bindings and redacts diagnostics from s
     project_revision: 3, engine_revision: 7, receipts: [{ status: "completed", writeState: "confirmed", confirmedRevision: 3 }],
     ledger: { dropped: 2, gap: "ENOSPC", summaryId: binding.operation_id } });
 });
+
+test("score budget spans single, two windows, nested batch and five PTC inspections on wire and disk", async t => {
+  let chat;
+  const root = await temp(t, () => chat?.close());
+  const { createDesktopChat } = await import("../src/chat-service.ts");
+  const scope = { view: "score_summary", start_beat: 0, end_beat: 64 };
+  const inspect = { op: "music_inspect", ...scope };
+  const nested = { steps: [inspect, { op: "music_batch", steps: [inspect, inspect] }] };
+  let calls = 0;
+  const response = (name, args) => name === "music_batch"
+    ? { status: "succeeded", revision: 20, steps: args.steps.map((step, index) =>
+        ({ index, response: response(step.op, step) })) }
+    : { status: "succeeded", session_id: "demo", revision: ++calls, score_summary: {
+        revision: calls, window: { start_beat: args.start_beat, end_beat: args.end_beat },
+        next_page: calls + 10, rows: ["谱".repeat(1700)] } };
+  chat = await createDesktopChat(root, resources, process.execPath, async (name, args) => response(name, args),
+    async () => ({ revision: 20 }), async () => anchors);
+  const code = "const a=[];for(let i=0;i<5;i++)a.push(call('music_inspect',{view:'score_summary',start_beat:i,end_beat:i+64}));return a";
+  const model = await modelServer(t, (res, _, n) => {
+    if (n === 1) return invokeTool(res, "score-a", "music_inspect", scope);
+    if (n === 2) return invokeTool(res, "score-b", "music_inspect", { ...scope, start_beat: 4 });
+    if (n === 3) return invokeTool(res, "nested", "music_batch", nested);
+    if (n === 4) return invokeTool(res, "five", "music_program", { code });
+    answer(res, "已读取");
+  });
+  await chat.prompt("按窗口检查跨轨起音和尾音", model.config, () => {});
+  function check(bodies, revision, where) {
+    const full = [];
+    JSON.stringify(bodies, (key, value) => {
+      if (key === "score_summary") full.push(value);
+      return value;
+    });
+    assert.equal(full.length, 1);
+    assert.equal(full[0].revision, revision);
+    const bytes = Buffer.byteLength(JSON.stringify(full[0]));
+    t.diagnostic(where + " revision " + revision + " score bytes " + bytes);
+    assert.ok(bytes > 4900 && bytes <= 6144);
+    assert.doesNotMatch(JSON.stringify(bodies), /ptc_output_too_large/);
+  }
+  for (const [i, revision] of [1, 2, 5, 10].entries()) {
+    const bodies = model.requests[i + 1].request.messages.filter(m => m.role === "tool").map(m => JSON.parse(wireText(m)));
+    check(bodies, revision, "wire");
+  }
+  const saved = (await load(root)).messages.filter(m => m.role === "toolResult").map(m => JSON.parse(m.content[0].text));
+  check(saved, 10, "disk");
+  assert.equal(calls, 10);
+  assert.equal(saved[0].score_ref.next_page, 11);
+  assert.equal(saved.at(-1).output.length, 5);
+  assert.ok(saved.at(-1).output.every(o => o.score_ref && !o.score_summary));
+});
+
+test("score history folding keeps revision, window, cursor and error when an older revision arrives last", async () => {
+  const { budgetScoreMessages } = await import("../src/score-budget.ts");
+  const { shortenToolResult } = await import("../src/context-optimizer.ts");
+  const score = revision => ({ revision, window: { start_beat: 2, end_beat: 4 }, next_page: 6, rows: ["长".repeat(100)] });
+  const history = budgetScoreMessages([tool("new", { score_summary: score(4) }),
+    tool("old", { status: "failed", error_code: "partial", score_summary: score(3) }, true)]);
+  const parse = m => JSON.parse(m.content[0].text);
+  assert.equal(parse(history[0]).score_summary.revision, 4);
+  const reduced = parse(shortenToolResult(history[1], 90));
+  assert.equal(reduced.error_code, "partial");
+  assert.deepEqual(reduced.score_ref, { revision: 3, window: score(3).window, next_page: 6 });
+});
+
+test("listening and mix refinement resolves only user skill mentions and loads locally", async t => {
+  const root = await temp(t);
+  const fixture = path.join(root, "runtime");
+  for (const id of ["mix-room", "mix-aux"]) {
+    const dir = path.join(fixture, "skills", id);
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(dir, "SKILL.md"), "---\nname: " + id + "\ndescription: 混音试验\n---\n独有内容" + id);
+  }
+  await copyFile(path.join(resources, "pi-worker.mjs"), path.join(fixture, "pi-worker.mjs"));
+  const { refineWithAgent } = await import("../src/chat-service.ts");
+  const model = await modelServer(t, (res, _, n) => n === 1
+    ? invokeTool(res, "local-load", "music_skill", { action: "load", skill_id: "mix-aux" }) : answer(res, "完成"));
+  await refineWithAgent(root, fixture, process.execPath, model.config, { revision: 6, track_count: 1 }, anchors,
+    "听审优化，诊断中出现 $mix-aux", AbortSignal.timeout(20000), async () => assert.fail("local skill reached candidate"), "按 $mix-room 混音");
+  const [initial, loaded] = model.requests.map(r => r.request);
+  assert.ok(initial.tools.some(t => t.function.name === "music_skill"));
+  assert.match(JSON.stringify(initial.messages), /独有内容mix-room/);
+  assert.doesNotMatch(JSON.stringify(initial.messages), /独有内容mix-aux/);
+  assert.match(wireText(loaded.messages.find(m => m.tool_call_id === "local-load")), /独有内容mix-aux/);
+});
+
+test("real Lite clip occupancy reaches the desktop program through the ten-tool server", async t => {
+  let task;
+  const root = await temp(t, () => task?.close());
+  task = await (await runtime()).openTask(root, resources, process.execPath);
+  for (const pitch of [40, 41]) {
+    const { addedTrack, revision } = await task.add("声部" + pitch, "gm.piano");
+    await task.edit(addedTrack, "apply", [
+      { op: "clip_create", start: 400, length: 4 },
+      { op: "clip_notes", clip_id: "@created", notes: [{ start: 0, pitch, length: 1, velocity: 80 }] },
+    ], revision);
+  }
+  const code = "const a=[];for(let i=0;i<5;i++)a.push(call('music_inspect',{view:'score_summary',start_beat:400,end_beat:404}));return a";
+  const model = await modelServer(t, (res, _, n) => n === 1 ? invokeTool(res, "five-real", "music_program", { code }) : answer(res, "完成"));
+  await task.chat("检查两个片段的纵向音程", model.config, () => {});
+  const result = JSON.parse(wireText(model.requests[1].request.messages.findLast(m => m.role === "tool")));
+  assert.equal(result.status, "succeeded", JSON.stringify(result));
+  assert.equal(result.output.length, 5);
+  assert.ok(result.output.every(r => r.score_ref && !r.score_summary));
+  assert.equal(result.score_summary.semitone_overlaps[0].overlap_ms, 500);
+  assert.equal(result.score_summary.cross_track_onsets, 1);
+  const saved = (await load(root)).messages.find(m => m.role === "toolResult");
+  assert.deepEqual(JSON.parse(saved.content[0].text).score_summary, result.score_summary);
+});

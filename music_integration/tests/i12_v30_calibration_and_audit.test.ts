@@ -488,6 +488,9 @@ test('stem audit scans 14 stems individually, keeps factual metrics separate and
   const first = await audit();
   assert.equal(scanned, 14);
   assert.equal(first.stems.length, 15);
+  assert.ok(first.mid_masking_hotspots.length > 0);
+  assert.ok(first.section_loudness.sections.length > 0);
+  assert.ok(first.stems.some((stem: any) => stem.crest_factor_db > 0 && stem.phase_correlation === 1));
   assert.equal(first.master_audio.stereo_width, 0);
   for (const key of ['k_weighted_lufs', 'spectral_centroid_hz']) assert.equal(typeof first.master_audio[key], 'number');
   assert.equal(Object.keys(first.master_audio.spectrum_bands).length, 6);

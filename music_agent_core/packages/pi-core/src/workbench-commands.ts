@@ -831,13 +831,14 @@ export class WorkbenchCommands {
               ...(input.pack_id === undefined ? {} : { pack_id: input.pack_id }),
               ...(input.role_sound_overrides === undefined ? {} : { role_sound_overrides: input.role_sound_overrides }),
             },
-            mix_layer: { preset: input.mix_preset ?? mix,
-              ...(input.calibrate_band === undefined ? {} : { calibrate_band: input.calibrate_band }) },
+            mix_layer: { preset: input.mix_preset ?? mix },
           };
         }
         if (!recipe) throw new Error(WORKBENCH_COMMANDS.fuse);
         const result = await this.call("music_arrange", {
           action: "rearrange_with_style", style_recipe: recipe, source_skeleton: input.source_skeleton,
+          ...Object.fromEntries(["apply_soundbox_mix", "calibrate_band", "allow_master", "allow_effects", "allow_automation"]
+            .filter(key => input[key] === true).map(key => [key, true])),
           ...(input.balance_from_bundle_id === undefined ? {} : { balance_from_bundle_id: input.balance_from_bundle_id }),
           skeleton_confirmed: true, ...(input.allow_lead_swing === true ? { allow_lead_swing: true } : {}),
           expected_revision: this.options.memory.snapshot().revision,

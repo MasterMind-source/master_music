@@ -322,7 +322,9 @@ export function spectrumFftSize(sampleRate: number) {
   return sampleRate <= 48000 ? 4096 : sampleRate <= 96000 ? 8192 : 16384;
 }
 
-function spectrumMetrics(wav: WavSamples, windows: BeatWindow[]) {
+export interface AuditFrame { start_seconds: number; end_seconds: number; low: number; mid: number[] }
+
+function spectrumMetrics(wav: WavSamples, windows: BeatWindow[], audit?: AuditFrame[]) {
   const size = spectrumFftSize(wav.sampleRate);
   const totalFrames = windows.reduce((sum, [start, end]) => sum + end - start, 0);
   const frameCount = Math.min(48, Math.ceil(totalFrames / size));
@@ -342,6 +344,10 @@ function spectrumMetrics(wav: WavSamples, windows: BeatWindow[]) {
     const [start, end] = windows[windowIndex]!;
     const count = Math.min(size, end - start);
     const first = Math.max(start, Math.min(end - count, start + center - windowOffset - Math.floor(count / 2)));
+    const frame = audit && { start_seconds: first / wav.sampleRate, end_seconds: (first + count) / wav.sampleRate,
+      low: 0, mid: Array<number>(11).fill(0) };
+    if (frame) audit!.push(frame);
+    const normalization = size * count * wav.channels * (count < 3 ? 1 : 0.375);
     for (let ch = 0; ch < wav.channels; ch++) {
       re.fill(0);
       im.fill(0);
@@ -356,6 +362,8 @@ function spectrumMetrics(wav: WavSamples, windows: BeatWindow[]) {
         const weight = (k === 0 || k === size / 2 ? 1 : 2) * (re[k]! ** 2 + im[k]! ** 2);
         power += weight;
         frequencyPower += weight * hz;
+        if (frame && hz < 120) frame.low += weight / normalization;
+        if (frame && hz >= 250 && hz < 3000) frame.mid[Math.floor(hz / 250) - 1] += weight / normalization;
         while (band < bands.length && hz >= SPECTRAL_EDGES[band + 1]!) band++;
         if (band < bands.length && hz >= SPECTRAL_EDGES[band]!) bands[band]! += weight;
       }
@@ -371,6 +379,73 @@ function spectrumMetrics(wav: WavSamples, windows: BeatWindow[]) {
     spectrum_bands: Object.fromEntries(SPECTRAL_KEYS.map((key, i) => [key, units[i]! / 10000])) as SpectrumBands,
     spectral_centroid_hz: power > 0 ? round(frequencyPower / power, 2) : null,
   };
+}
+
+// All stems use the same project-relative FFT windows, including silent gaps.
+// Keep only 48 small power vectors per stem, never retain PCM across exports.
+export function auditFrames(buffer: Buffer) {
+  const wav = wavSamples(buffer);
+  const frames: AuditFrame[] = [];
+  spectrumMetrics(wav, [[0, wav.frames]], frames);
+  return frames;
+}
+
+export function concurrentBands(stems: Map<string, AuditFrame[]>) {
+  const entries = [...stems];
+  function pairs(low: boolean) {
+    const results = [];
+    for (const [i, [left, frames]] of entries.entries()) {
+      for (const [right, other] of entries.slice(i + 1)) {
+        let peak = 0, band = 0, window: AuditFrame | undefined;
+        for (const [j, a] of frames.entries()) {
+          const b = other[j];
+          if (!b || a.start_seconds !== b.start_seconds || a.end_seconds !== b.end_seconds) continue;
+          for (let k = 0; k < (low ? 1 : a.mid.length); k++) {
+            const common = Math.min(low ? a.low : a.mid[k], low ? b.low : b.mid[k]);
+            if (common > peak) { peak = common; band = k; window = a; }
+          }
+        }
+        if (window) results.push({ track_ids: [left, right], start_seconds: round(window.start_seconds, 4),
+          end_seconds: round(window.end_seconds, 4), start_hz: low ? 0 : 250 * (band + 1),
+          end_hz: low ? 120 : 250 * (band + 2), weaker_band_rms_dbfs: round(10 * Math.log10(peak), 2) });
+      }
+    }
+    return results.sort((a, b) => b.weaker_band_rms_dbfs - a.weaker_band_rms_dbfs).slice(0, 8);
+  }
+  return { low_frequency_pairs: pairs(true), mid_masking_hotspots: pairs(false) };
+}
+
+export function sectionLoudness(buffer: Buffer, sections: { id: string; start: number; end: number }[]) {
+  const wav = wavSamples(buffer);
+  const weights = channelWeights(wav);
+  const filters = weights.map(() => kWeighting(wav.sampleRate));
+  const size = 3 * wav.sampleRate;
+  const ring = new Float64Array(size);
+  const rows = [];
+  let position = 0;
+  for (const section of sections) {
+    const start = Math.max(0, section.start), end = Math.min(wav.frames, section.end);
+    if (end <= start) continue;
+    let power = 0, min = Infinity, max = -Infinity;
+    for (; position < end; position++) {
+      let energy = 0;
+      for (let ch = 0; ch < wav.channels; ch++) energy += weights[ch] * filters[ch](wav.sample(position, ch)) ** 2;
+      if (position < start) continue;
+      const n = position - start + 1, slot = position % size;
+      power += energy - (n > size ? ring[slot] : 0);
+      ring[slot] = energy;
+      if ((n >= size && n % wav.sampleRate === 0 || position + 1 === end) && power > 0) {
+        const lu = -0.691 + 10 * Math.log10(power / Math.min(size, n));
+        min = Math.min(min, lu);
+        max = Math.max(max, lu);
+      }
+    }
+    rows.push({ section_id: section.id, window_seconds: Math.min(3, (end - start) / wav.sampleRate),
+      min_lufs: Number.isFinite(min) ? round(min, 2) : null, max_lufs: Number.isFinite(max) ? round(max, 2) : null,
+      contrast_lu: Number.isFinite(max) ? round(max - min, 2) : null });
+  }
+  const peaks = rows.flatMap(row => row.max_lufs === null ? [] : [row.max_lufs]);
+  return { sections: rows, peak_contrast_lu: peaks.length ? round(Math.max(...peaks) - Math.min(...peaks), 2) : null };
 }
 
 function kWeighting(sampleRate: number) {
@@ -478,7 +553,9 @@ export function analyzeStemSignal(buffer: Buffer, activity: StemActivity) {
   const windows: BeatWindow[] = activity.windows_seconds.map(([start, end]) =>
     [Math.max(0, Math.floor(start * wav.sampleRate)), Math.min(wav.frames, Math.ceil(end * wav.sampleRate))]);
   const active = mergeIntervals(windows.filter(([start, end]) => end > start));
-  return { ...signalMetrics(wav, active, false), ...spectrumMetrics(wav, active) };
+  const signal = signalMetrics(wav, active, false);
+  return { ...signal, ...spectrumMetrics(wav, active),
+    crest_factor_db: signal.has_signal ? round(signal.peak_dbfs - signal.rms_dbfs, 2) : null };
 }
 
 export function analyzeWavBuffer(buf: Buffer, opts: AudioAnalysisOptions = {}): AudioAnalysisResult {

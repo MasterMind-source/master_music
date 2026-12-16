@@ -238,7 +238,8 @@ impl Catalog {
         if assignments.is_empty() {
             return err("invalid_track_role_map");
         }
-        let mix = boolean(q, "apply_default_mix", true)?;
+        let mix = boolean(q, "apply_default_mix", false)?;
+        let remap = boolean(q, "allow_automation", false)?;
         let mut work = p.clone();
         let mut applied = vec![];
         for (id, role) in assignments {
@@ -255,13 +256,32 @@ impl Catalog {
             for n in &mut t.notes {
                 n.channel = b.midi_channel;
             }
-            for c in &mut t.cc {
-                c.channel = b.midi_channel;
-            }
-            for a in &mut t.automation {
-                if a.parameter == "cc" {
+            // A preset change alone does not authorize collapsing MIDI lanes.
+            let sf2 = self.find(&b.sound_id)?["format"] == "sf2";
+            let incompatible = |channel: u8| sf2 && (channel == 9) != (b.midi_channel == 9);
+            if remap {
+                for c in &mut t.cc {
+                    c.channel = b.midi_channel;
+                }
+                let mut controllers = HashSet::new();
+                for a in t.automation.iter_mut().filter(|a| a.parameter == "cc") {
+                    if !controllers.insert(a.controller) {
+                        return err("automation_channel_collision");
+                    }
                     a.channel = b.midi_channel;
                 }
+            } else if t.cc.iter().any(|c| incompatible(c.channel))
+                || t.automation
+                    .iter()
+                    .any(|a| a.parameter == "cc" && incompatible(a.channel))
+            {
+                return err("incompatible_automation_channel");
+            }
+            if t.clips.iter().any(|clip| {
+                clip.cc.iter().any(|c| incompatible(c.channel))
+                    || clip.notes.iter().any(|n| incompatible(n.channel))
+            }) {
+                return err("invalid_drum_channel");
             }
             t.sound_binding = Some(b.for_schema(&p.schema_version));
             t.role = role;
