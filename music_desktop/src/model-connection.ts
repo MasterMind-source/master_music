@@ -408,9 +408,9 @@ export function modelConnection(
       const { policy } = await observe(await store());
       return (url: URL) => proxyFor(url, policy);
     }),
-    current: (pick?: ModelPick) => serialize(storeFile, async () => {
+    current: (pick?: ModelPick, passive = false) => serialize(storeFile, async () => {
       const s = await store();
-      const { policy, credentials } = await observe(s, pick ?? null);
+      const { policy, credentials } = await observe(s, passive ? undefined : pick ?? null);
       const p = byId(s, pick === undefined ? s.activeProviderId : pick.providerId);
       const modelId = pick ? model(pick.modelId) : p.modelId;
       const levels = availableEfforts(p.protocol, modelId);

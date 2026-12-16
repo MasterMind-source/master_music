@@ -6,7 +6,8 @@ const fields = ["task_id", "run_id", "turn_id", "step_id", "call_id", "operation
 const counts = ["duration_ms", "input_tokens", "output_tokens", "tool_calls", "cache_hits", "elapsed_ms",
   "project_revision_before", "project_revision_after", "engine_revision_before", "engine_revision_after"] as const;
 const hashes = ["artifact_sha256", "checkpoint_ref", "diagnostic_id"] as const;
-const stages = ["turn", "request_sent", "headers", "first_event", "streaming", "settled", "usage", "tool", "integration", "reopen"];
+const stages = ["turn", "request_sent", "headers", "first_event", "streaming", "settled", "usage", "tool", "integration", "reopen",
+  "render", "audit", "sample", "listen", "diagnose", "refine", "commit", "abort", "cancel"];
 const statuses = ["started", "succeeded", "failed", "rejected", "partial_failure", "uncertain", "aborted", "completed", "cached"];
 const hex = (v: unknown) => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
 const integer = (v: unknown) => Number.isSafeInteger(v) && Number(v) >= 0;

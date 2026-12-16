@@ -150,6 +150,7 @@ function auditionLevel(reading: AuditionLoudnessReading) {
 }
 
 export function Arranger({
+  listenControls,
   id,
   generation,
   invariants,
@@ -164,6 +165,7 @@ export function Arranger({
 }: {
   id: string;
   generation: number;
+  listenControls?: ReactNode;
   invariants?: MusicInvariantsView;
   selection?: { track: string; click: number; location?: TimelineLocation };
   onChatSelection: (id: string, selection?: EditorSelection, name?: string) => void;
@@ -1816,6 +1818,7 @@ export function Arranger({
             </form>
           )}
         </div>
+        {listenControls}
         <button type="button" data-reference-trigger disabled={busy || rendering} aria-expanded={referenceOpen}
           aria-controls={referenceOpen ? "reference-dock" : undefined} onClick={event => {
             setPopover(undefined);

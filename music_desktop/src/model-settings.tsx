@@ -174,10 +174,15 @@ export function ModelSettings({
   function refresh() {
     return api.list(id, pick ?? null).then(receive);
   }
+  // Mounting a different task is navigation. Only an explicit change to
+  // the mounted task's selection should invalidate other tasks' grants.
+  const mounted = useRef(false);
   useEffect(() => {
     let live = true;
+    const selection = mounted.current ? pick ?? null : undefined;
+    mounted.current = true;
     api
-      .list(id, pick ?? null)
+      .list(id, selection)
       .then((s) => {
         if (live) receive(s);
       })

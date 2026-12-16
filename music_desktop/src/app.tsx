@@ -1,3 +1,4 @@
+import { useListen } from "./listen-controls";
 import { ReferenceSetup } from "./reference-setup";
 import { Icon } from "./ui-icon";
 import { ConversationSearch } from "./conversation-search";
@@ -1365,6 +1366,7 @@ function App() {
               ))}
           </button>
         )}
+        {listen.stop(thread.id)}
         <details className="thread-menu">
           <summary aria-label={thread.title + " 对话操作"}><Icon name="more" size={16}/></summary>
           <div
@@ -1463,14 +1465,17 @@ function App() {
       </div>
     );
   }
+  const listen=useListen(task.id,task.modelPick,summaryOwner.current===task.id?summary:undefined,
+    !!(task.archived || pending || detachedTurn || sync?.diskReopenRequired));
   const modelControls = <ModelSettings key={task.id} settingsRef={modelSettings} id={task.id} archived={!!task.archived}
     pick={task.modelPick} choose={modelPick=>patch({modelPick})} effective={p=>{effectiveModel.current=p}}
     onChanged={(ready, verified)=>{setModel(ready);setVerifiedModel(verified);if(ready)guide("")}}
-    prefs={{ptc,setPtc,notifySound,setNotifySound,notifyDesktop,setNotifyDesktop,skills,onSkillsChange:setSkills,style:replyStyle,setStyle:setReplyStyle}}/>;
+    prefs={{...listen.preferences,ptc,setPtc,notifySound,setNotifySound,notifyDesktop,setNotifyDesktop,skills,onSkillsChange:setSkills,style:replyStyle,setStyle:setReplyStyle}}/>;
   const canStop = !!(detachedTurn || (pending && turns.current.get(task.id)?.cancellable));
   const willQueue = !!(pending || detachedTurn || task.queue?.length);
   return (
     <main className="desktop-shell" data-workspace-view={workspaceView}>
+      {listen.dialog}
       {searchOpen && <ConversationSearch tasks={tasks} projects={projects} select={setActive} close={()=>setSearchOpen(false)}/>}
       <header className="window-bar"><button aria-label="后退" title="后退" disabled={destination(-1)<0} onClick={()=>navigate(-1)}><Icon name="back"/></button>
         <button aria-label="前进" title="前进" disabled={destination(1)<0} onClick={()=>navigate(1)}><Icon name="forward"/></button>
@@ -1937,6 +1942,7 @@ function App() {
                       {!live && turnActivity?.projectResult && (() => {
                         const pr = turnActivity.projectResult;
                         return (
+                          <>
                           <button
                             type="button"
                             className="project-result-card"
@@ -1956,6 +1962,8 @@ function App() {
                               {arranging && workspaceView !== "chat" ? "查看编曲台" : "展开编曲台"}
                             </span>
                           </button>
+                          {listen.controls(pr.revision)}
+                          </>
                         );
                       })()}
                       {!task.failures?.[i] && (task.paused?.[i] || task.interrupted?.[i]) && (
@@ -2545,6 +2553,7 @@ function App() {
               </button>
             </header>
             <Arranger
+              listenControls={listen.controls()}
               key={task.id}
               id={task.id}
               generation={generation}

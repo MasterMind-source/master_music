@@ -1,3 +1,6 @@
+import { audibleTracks, refineBlock, refineBounds, roundLimit, type Diagnosis, type Finding, type Phase, type RefineOptions } from "./listen-contract.ts";
+import { barTimes, diagnosticPrompt, peaks, samplePlan, validateDiagnosis } from "./listen-refine.ts";
+import type { AudioConnection, NativeAudio } from "./native-audio.ts";
 import { projectTransactions } from "./candidate-project.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { bindOperation, desktopLedger, type AgentCall, type Binding } from "./desktop-ledger.ts";
@@ -15,7 +18,7 @@ import { hasReferenceHarmonyEvidence } from "../../music_integration/packages/co
 import { MidiStagingStore, type StagedMidi } from "../../music_integration/packages/core/midi-staging.ts";
 import { parseMidiBuffer } from "../../music_integration/packages/core/midi-io.ts";
 import type { MidiImportDraft, MidiImportPreview, MidiImportResult, MidiPreviewOptions } from "./desktop-types.ts";
-import { barAt, barBeat, beatSeconds, secondsBeat } from "./transport.ts";
+import { barAt, barBeat, beatSeconds, secondsBeat, projectBars, listenDuration, type ProjectExtent } from "./transport.ts";
 import type { AmtStatus, ReferenceAsset, ReferenceBundleEntry, ReferenceImportInput, ReferenceImportReceipt, ReferenceSkillDraft, ReferenceSourceMode, ReferenceStem, BassPreviewReport, ExportFormat, ExportResult, LocalSound, ReferenceCalibrationInput, ReferenceDraft, ReferenceHarmonyChoice, ReferenceHarmonySource, ReferenceRange, ReferenceReading, Summary } from "./desktop-types.ts";
 import { catalogSound, downloadCatalogSound } from "./sound-library.ts";
 export { soundLibraryCatalog } from "./sound-library.ts";
@@ -25,7 +28,7 @@ import {
 } from "../../music_agent_core/packages/pi-core/src/workbench-commands.ts";
 import { AudioReadingStore, type AudioReadingOverrides } from "../../music_agent_core/packages/runtime-core/src/audio-reading-store.ts";
 import { WorkbenchStateStore } from "../../music_agent_core/packages/runtime-core/src/workbench-state.ts";
-import { createDesktopChat } from "./chat-service.ts";
+import { createDesktopChat, refineWithAgent } from "./chat-service.ts";
 import { emptyPendingEdits, readJson, writeJsonAtomic, type ChatConfig, type PendingEdits } from "./context-manager.ts";
 import type { EditorSelection, ChatToolEvent, LockScopeInput, ManualEdit, ProjectResultSnapshot, SyncState, VelocityEditResult } from "./sync-types.ts";
 import { isReadOnlyMusicTool } from "../../music_agent_core/packages/pi-core/src/tool-read-policy.ts";
@@ -1186,7 +1189,7 @@ export async function openTask(
       writeFileSync(cancelFile, "", { mode: 0o600 });
     }
   }
-  async function renderPreview(start_bar = 0, end_bar = 4, track_id?: string, signal?: AbortSignal) {
+  async function renderPreview(start_bar = 0, end_bar = 4, track_id?: string, signal?: AbortSignal, listenEnd?:number) {
     signal?.throwIfAborted();
     if (rendering) throw Error("preview_busy");
     rmSync(cancelFile, { force: true });
@@ -1211,11 +1214,19 @@ export async function openTask(
         clearPreviews();
         cachedRevision = revision;
       }
-      const key = JSON.stringify([start_bar, end_bar, track_id ?? "master", catalog_revision]);
+      const key = JSON.stringify([start_bar, end_bar, track_id ?? "master", catalog_revision, listenEnd]);
       if (cancelled) throw Error("render_cancelled");
       const cached = cache.get(key);
       if (cached) return { revision, bytes: cached };
-      const { workspace_artifact } = await call(
+      const { workspace_artifact } = listenEnd!==undefined ? await runProject(async()=>{
+        signal?.throwIfAborted();
+        const result=await client.invokeMcpTool("music_audition_render",{
+          action:"export_wav", artifact:"artifacts/desktop-preview.wav", start_seconds:0, end_seconds:listenEnd,
+          expected_revision:revision, operation_id:randomUUID(),
+        },signal,180000);
+        if(result.error_code) throw Error(result.error_code);
+        return result;
+      }) : await call(
         "music_audition_render",
         {
           ...(track_id
@@ -1555,8 +1566,234 @@ export async function openTask(
       throw error;
     }
   }
+  async function listenRefine(
+    audio: NativeAudio,
+    config: AudioConnection,
+    options: RefineOptions,
+    auto: boolean,
+    run: string,
+    signal: AbortSignal,
+    report: (phase: Phase) => void,
+    current: () => Promise<number>,
+  ) {
+    const { revision, targetEndpoint, consent, note } = options;
+    const rounds = roundLimit(auto, options.rounds);
+    const startGeneration = generation;
+    let candidate: string | undefined;
+    let phase: Phase = "render";
+    function record(stage: Phase, status: string) {
+      ledger.record(run, stage, stage, run + "/" + stage, {
+        stage,
+        status,
+        project_revision_before: revision,
+        project_revision_after: head.project_revision,
+        engine_revision_after: head.engine_revision,
+      });
+    }
+    function step(next: Phase) {
+      signal.throwIfAborted();
+      if (next !== phase) record(phase, "succeeded");
+      phase = next;
+      record(next, "started");
+      report(next);
+    }
+    function check() {
+      signal.throwIfAborted();
+      const status = audio.status(config);
+      if (!status.verified || consent !== true || status.endpointKey !== targetEndpoint) throw Error("invalid_grant");
+      if (startGeneration !== generation || head.project_revision !== revision) throw Error("stale_expected_revision");
+    }
+    const cancelled = () => record("cancel", "aborted");
+    signal.addEventListener("abort", cancelled, { once: true });
+    try {
+      step("render");
+      const initial = await summary();
+      check();
+      const block = refineBlock(initial as Summary);
+      if (block) throw Error(block);
+      const bars = projectBars(initial as ProjectExtent);
+      const times = barTimes(initial.timeline, bars);
+      const end = listenDuration(initial as ProjectExtent, bars);
+      const bounds = auto ? refineBounds(end, rounds) : options.bounds;
+      if (!bounds) throw Error("invalid_grant");
+      const ids = audibleTracks(initial as Summary).map(t => t.track_id);
+      const verifySource = async () => {
+        check();
+        const s = await summary();
+        if ((await current()) !== config.configGeneration) throw Error("invalid_grant");
+        check();
+        if (
+          s.session_id !== initial.session_id ||
+          s.revision !== revision ||
+          s.engine_revision !== initial.engine_revision ||
+          s.catalog_revision !== initial.catalog_revision ||
+          s.project_digest !== initial.project_digest
+        )
+          throw Error("stale_expected_revision");
+      };
+      const rendered = await renderPreview(0, bars, undefined, signal, end);
+      if (rendered.revision !== revision) throw Error("stale_expected_revision");
+      const bytes = rendered.bytes;
+      if (bytes instanceof PreviewFile) bytes.retain();
+      let transferred = false;
+      let diagnosis: Diagnosis;
+      let passes: Finding[][] = [];
+      try {
+        check();
+        step("audit");
+        const selected =
+          ids.length === initial.tracks.length
+            ? undefined
+            : [...ids, ...new Set<string>((initial.mix_buses?.sends ?? []).map((s: { bus_id: string }) => s.bus_id))];
+        const audit = await runProject(async () => {
+          check();
+          return client.invokeMcpTool(
+            "music_analyze",
+            {
+              mode: "stem_audit",
+              start_bar: 0,
+              end_bar: bars,
+              track_ids: selected,
+              session_id: initial.session_id,
+              expected_revision: revision,
+              operation_id: randomUUID(),
+            },
+            signal,
+            180000,
+          );
+        });
+        check();
+        if (audit.error_code || !audit.master_audio?.ebu_r128 || !Array.isArray(audit.stems))
+          throw Error(audit.error_code ?? "stem_audit_unavailable");
+        const metrics: Diagnosis["audit"] = {
+          ebu_r128: audit.master_audio.ebu_r128,
+          blocking_flags: audit.blocking_flags,
+          warnings: audit.warnings,
+          stems: audit.stems.map(
+            ({ track_id, kind, peak_dbfs, rms_dbfs, status }: Diagnosis["audit"]["stems"][number]) => ({
+              track_id,
+              kind,
+              peak_dbfs,
+              rms_dbfs,
+              status,
+            }),
+          ),
+        };
+        step("sample");
+        const { duration, values } = await peaks(bytes, signal);
+        if (duration + 0.00001 < end) throw Error("incomplete_preview");
+        const { clips, heard, unheard } = samplePlan(times, memory.snapshot().sections, values, end);
+        const ranges = Array.from({ length: rounds }, () => heard).flat();
+        await verifySource();
+        step("listen");
+        const replies = await audio.diagnose(
+          config,
+          taskId,
+          {
+            turnId: run,
+            source: { kind: "render", revision, startBar: 0, endBar: bars },
+            targetEndpoint,
+            consent,
+            bounds,
+            clipRange: ranges[0],
+          },
+          signal,
+          async () => {
+            check();
+            transferred = true;
+            return { audio: bytes, contentType: "audio/wav" };
+          },
+          ranges.slice(1),
+          (i) =>
+            diagnosticPrompt(clips[i % clips.length], unheard, ids, times, 1 + Math.floor(i / clips.length), metrics),
+          (text, i) => validateDiagnosis(text, clips[i % clips.length], ids),
+        );
+        check();
+        if (!Array.isArray(replies)) throw Error(replies.code);
+        step("diagnose");
+        const seen = new Set<string>();
+        passes = Array.from({ length: rounds }, (_, i) =>
+          replies
+            .slice(i * clips.length, (i + 1) * clips.length)
+            .flat()
+            .filter((f) => {
+              const key = JSON.stringify(f);
+              if (seen.has(key)) return false;
+              seen.add(key);
+              return true;
+            }),
+        );
+        diagnosis = { heard, unheard, findings: passes.flat(), audit: metrics };
+      } finally {
+        if (!transferred) releaseAudio(bytes);
+      }
+      await verifySource();
+      if (!diagnosis.findings.length) {
+        record(phase, "succeeded");
+        record("abort", "completed");
+        return { diagnosis, message: "未发现需要调整的问题，工程未改动。" };
+      }
+      step("refine");
+      const state = await chatSnapshot();
+      const anchors = await contextAnchors();
+      await verifySource();
+      const { txn_id } = await transactions.api.beginCandidate();
+      candidate = txn_id;
+      await verifySource();
+      for (const [i, findings] of passes.entries()) {
+        if (!findings.length) continue;
+        const staged = i
+          ? await transactions.api.candidateCall(
+              txn_id,
+              "music_inspect",
+              { view: "summary", include_notes: false },
+              signal,
+            )
+          : undefined;
+        check();
+        const text =
+          "听审优化。诊断来自原混音，结合客观分轨指标及候选现状修改，避免重复调整。未听区间不得推断听感。\n" +
+          JSON.stringify({
+            round: i + 1,
+            note,
+            diagnosis: { ...diagnosis, findings },
+            staged: staged?.tracks?.map((t: Summary["tracks"][number]) => ({ track_id: t.track_id, mix: t.mix })),
+          });
+        await refineWithAgent(root, resources, runtime, config, state, anchors, text, signal, (name, args, sig) => {
+          check();
+          return transactions.api.candidateCall(
+            txn_id,
+            name,
+            { ...args, operation_id: run + "/" + i + "/" + args.operation_id },
+            sig,
+          );
+        });
+        await verifySource();
+      }
+      step("commit");
+      const saved = await transactions.api.commitCandidate(txn_id, signal);
+      candidate = undefined;
+      signal.throwIfAborted();
+      record(phase, "succeeded");
+      return saved.no_op
+        ? { diagnosis, message: "听审完成，未发生工程修改。" }
+        : { diagnosis, revision: saved.revision as number, group_id: saved.group_id as string };
+    } catch (error) {
+      if (candidate) await transactions.api.abortCandidate(candidate).catch(() => {});
+      if (!signal.aborted) {
+        const frozen = memory.snapshot().recovery_required;
+        record(phase, frozen ? "uncertain" : "failed");
+        if (!frozen) record("abort", "aborted");
+        if (frozen) throw Error("recovery_required");
+      }
+      throw error;
+    } finally {
+      signal.removeEventListener("abort", cancelled);
+    }
+  }
   return {
     ...transactions.api,
+    listenRefine,
     summary,
     getSyncState,
     diagnostics(desktopVersion?: string) {
@@ -2229,32 +2466,11 @@ export async function openTask(
   };
 }
 
-export function summarizeProjectResult(state: {
-  title?: string;
-  revision: number;
-  timeline: Summary["timeline"];
-  tracks: Array<{
-    kind: string;
-    clip_end_beat?: number;
-    beat_range?: { start: number; end: number } | null;
-    sample_range?: { start: number; end: number } | null;
-  }>;
-}): ProjectResultSnapshot {
+export function summarizeProjectResult(state: ProjectExtent & { title?: string; revision: number }): ProjectResultSnapshot {
   const { timeline, revision, tracks, title } = state;
-  let midiEnd = 0;
-  let audioEnd = 0;
-  for (const track of tracks) {
-    if (track.kind === "midi") midiEnd = Math.max(midiEnd, track.clip_end_beat ?? 0, track.beat_range?.end ?? 0);
-    else if (track.kind === "audio") audioEnd = Math.max(audioEnd, track.sample_range?.end ?? 0);
-  }
-  const midiBar = barAt(timeline, midiEnd);
-  const audioBar = barAt(timeline, secondsBeat(timeline, audioEnd / timeline.sample_rate));
-  const midiCount = midiBar + Number(barBeat(timeline, midiBar) < midiEnd);
-  // Use the renderer's sample rounding to compare a sample endpoint to a bar boundary.
-  const audioCount = audioBar + Number(Math.round(beatSeconds(timeline, barBeat(timeline, audioBar)) * timeline.sample_rate) < audioEnd);
   const { bpm, numerator, denominator } = timeline;
   return { ...(title ? { title } : {}), revision, trackCount: tracks.length,
-    barCount: Math.max(midiCount, audioCount), bpm, numerator, denominator };
+    barCount: projectBars(state), bpm, numerator, denominator };
 }
 
 function isScopedWavExport(tool: string, input: Record<string, unknown>) {

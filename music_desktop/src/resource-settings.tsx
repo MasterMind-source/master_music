@@ -25,6 +25,10 @@ export const tabLabels = {
 };
 
 export type PreferencesProps = {
+  autoListen: boolean;
+  listenVerified: boolean;
+  listenUnavailable: boolean;
+  setAutoListen: (enabled:boolean)=>void;
   ptc: boolean;
   setPtc: (enabled: boolean) => void;
   notifySound: boolean;
@@ -171,6 +175,7 @@ function downloadSkillFile(skill: SkillDetail) {
 }
 
 export function ResourceSettings({
+  autoListen, listenVerified, listenUnavailable, setAutoListen,
   tab,
   id,
   skills,
@@ -554,6 +559,12 @@ export function ResourceSettings({
           <p>
             允许助手用程序连续查询、筛选或编辑当前工程。沿用本轮编辑权限。设置对之后提交的消息生效，已提交或排队的消息保留原设置。
           </p>
+          <h3>听审与优化</h3>
+          <label className="ptc-setting">
+            <input type="checkbox" role="switch" checked={autoListen} disabled={!autoListen && (!listenVerified || listenUnavailable)}
+              onChange={e=>setAutoListen(e.target.checked)} /> 完整编曲后自动听审 1 轮
+          </label>
+          <p>{listenVerified?"仅限当前任务和本次应用会话。需要引擎支持分组撤销，且发声音轨无缺失音源。连接变更时自动关闭。":"请先在模型连接中通过音频盲测。未验证时不会发送工程音频。"}</p>
           <h3>任务完成提醒</h3>
           <div className="notification-settings">
             <label className="ptc-setting">

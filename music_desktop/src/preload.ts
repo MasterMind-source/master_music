@@ -23,6 +23,21 @@ const nativeAudio: Pick<Desktop, "audioCapabilityStatus" | "verifyAudioEndpoint"
 
 const desktop: Desktop = {
   ...nativeAudio,
+  listenStatus: (id,pick) => ipcRenderer.invoke("desktop-project",id,"listenStatus",pick),
+  listenAuto: (id,pick,key) => ipcRenderer.invoke("desktop-project",id,"listenAuto",pick,key),
+  listenRefine: (id,pick,options) => ipcRenderer.invoke("desktop-project",id,"listenRefine",pick,options),
+  cancelRefine: (id,run) => ipcRenderer.invoke("desktop-project",id,"cancelRefine",run),
+  refineStates: id => ipcRenderer.invoke("desktop-project",id,"refineStates"),
+  onListenCapability: listener => {
+    const relay=()=>listener();
+    ipcRenderer.on("listen-capability",relay);
+    return ()=>ipcRenderer.removeListener("listen-capability",relay);
+  },
+  onRefine: listener => {
+    const relay=(_event:unknown,id:string,state?:import("./listen-contract").RefineState)=>listener(id,state);
+    ipcRenderer.on("listen-refine",relay);
+    return ()=>ipcRenderer.removeListener("listen-refine",relay);
+  },
   copyText: (text) => ipcRenderer.invoke("desktop:copy-text", text),
   skills,
   pickProjectFolder: (id:string) => ipcRenderer.invoke("desktop-project",id,"pickProjectFolder"),

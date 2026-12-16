@@ -128,6 +128,118 @@ const tools = Object.entries(v2ToolSchemas).map(([name, parameters]) => ({
     : v2ToolDescriptions[name as keyof typeof v2ToolDescriptions],
 }));
 
+function startAgentWorker(resources: string, runtime: string, home: string) {
+  return fork(path.join(resources, "pi-worker.mjs"), [], {
+    execPath: runtime,
+    execArgv: [],
+    cwd: home,
+    stdio: ["ignore", "ignore", "pipe", "ipc"],
+    env: {
+      ELECTRON_RUN_AS_NODE: "1",
+      HOME: home,
+      USERPROFILE: home,
+      PI_CODING_AGENT_DIR: home,
+      PI_OFFLINE: "1",
+      TMPDIR: process.env.TMPDIR,
+      CARGO_BUILD_JOBS: process.env.CARGO_BUILD_JOBS,
+      RUST_TEST_THREADS: process.env.RUST_TEST_THREADS,
+      RAYON_NUM_THREADS: process.env.RAYON_NUM_THREADS,
+      OMP_NUM_THREADS: process.env.OMP_NUM_THREADS,
+      OPENBLAS_NUM_THREADS: process.env.OPENBLAS_NUM_THREADS,
+      ...(process.env.MUSIC_LIFECYCLE_LOG ? { MUSIC_LIFECYCLE_LOG: process.env.MUSIC_LIFECYCLE_LOG } : {}),
+      PATH: "",
+      ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+    },
+  });
+}
+
+// A fresh, history-free Agent. Its only write route is the bound candidate executor.
+// A failed step ends the whole turn, so no model retry can publish partial work.
+export async function refineWithAgent(
+  root: string,
+  resources: string,
+  runtime: string,
+  config: ChatConfig,
+  state: TurnSnapshot,
+  anchors: ContextAnchors,
+  text: string,
+  cancel: AbortSignal,
+  invoke: (name: string, args: Record<string, unknown>, signal: AbortSignal) => Promise<unknown>,
+) {
+  const home = path.join(root, "pi-home");
+  await mkdir(home, { recursive: true, mode: 0o700 });
+  cancel.throwIfAborted();
+  const child = startAgentWorker(resources, runtime, home);
+  const budget = new ExecutionBudgetTracker().start();
+  const signal = AbortSignal.any([cancel, budget.signal]);
+  const closed = new Promise<void>((resolve) => {
+    child.once("exit", () => resolve());
+    child.once("error", () => resolve());
+  });
+  let input = 0,
+    output = 0,
+    busy = false;
+  const stop = () => child.kill("SIGKILL");
+  try {
+    await new Promise<void>((resolve, reject) => {
+      signal.addEventListener("abort", stop, { once: true });
+      child.once("error", reject);
+      child.once("exit", () => reject(Error("refine_worker_exited")));
+      child.stderr?.resume();
+      child.on("message", async (event: Record<string, any>) => {
+        try {
+          signal.throwIfAborted();
+          if (event.type === "meter") {
+            budget.recordUsage(event.turnInputTokens - input, event.turnOutputTokens - output);
+            input = event.turnInputTokens;
+            output = event.turnOutputTokens;
+          } else if (event.type === "tool") {
+            if (busy || !Object.hasOwn(v2ToolSchemas, event.name)) throw Error("invalid_candidate_tool");
+            busy = true;
+            budget.reserve(event.name, event.params);
+            const result = await invoke(event.name, { ...event.params, operation_id: event.id }, signal);
+            signal.throwIfAborted();
+            busy = false;
+            child.send({ type: "tool-result", id: event.id, result }, (error) => {
+              if (error) reject(error);
+            });
+          } else if (event.type === "done" && !busy) {
+            budget.check();
+            resolve();
+          } else if (event.type === "failure" || event.type === "aborted") reject(Error("refine_agent_failed"));
+        } catch (error) {
+          reject(error);
+        }
+      });
+      child.send(
+        {
+          type: "prompt",
+          config: { ...config, skills: undefined, ptc: false },
+          history: emptyHistory(),
+          replyStyle: "concise",
+          tools,
+          state,
+          anchors,
+          text,
+          manualEdits: [],
+          recoveredWrites: [],
+          refining: true,
+        },
+        (error) => {
+          if (error) reject(error);
+        },
+      );
+    });
+  } finally {
+    signal.removeEventListener("abort", stop);
+    budget.dispose();
+    if (child.connected) child.disconnect();
+    const kill = setTimeout(stop, 1000);
+    await closed;
+    clearTimeout(kill);
+  }
+  signal.throwIfAborted();
+}
 function unscopedSummary(
   name: string,
   params: Record<string, unknown>,
@@ -548,24 +660,7 @@ export async function createDesktopChat(
             current: [userMessage(text), { role: "assistant", content: velocityEdit.clarification }],
           };
         } else if (!turn.cancelled) {
-          worker = fork(path.join(resources, "pi-worker.mjs"), [], {
-            execPath: runtime,
-            execArgv: [],
-            cwd: home,
-            stdio: ["ignore", "ignore", "pipe", "ipc"],
-            env: {
-              ELECTRON_RUN_AS_NODE: "1",
-              HOME: home,
-              USERPROFILE: home,
-              PI_CODING_AGENT_DIR: home,
-              PI_OFFLINE: "1",
-              ...(process.env.MUSIC_LIFECYCLE_LOG ? { MUSIC_LIFECYCLE_LOG: process.env.MUSIC_LIFECYCLE_LOG } : {}),
-              PATH: "",
-              ...(process.env.SystemRoot
-                ? { SystemRoot: process.env.SystemRoot }
-                : {}),
-            },
-          });
+          worker = startAgentWorker(resources, runtime, home);
           workerStarted = true;
           recordStage("worker-started", { child: worker.pid, revision: state.revision });
           terminal = await receiveWorker(worker, state.revision, {

@@ -37,7 +37,7 @@ export function audioFailure(error: unknown, signal?: AbortSignal): AudioFailure
   return { ok: false, code, message: errors[code], mode: "fact-only" };
 }
 
-type AudioConnection = AudioEndpoint & { apiKey?: string; proxyUrl?: string };
+export type AudioConnection = AudioEndpoint & { apiKey?: string; proxyUrl?: string };
 export type AudioStatus = { endpointKey: string; destination?: string; enabled: boolean; verified: boolean; mode: "native-audio" | "fact-only" };
 export type AudioVerification = ({ ok: true } | AudioFailure) & { status: AudioStatus };
 function endpointKey(endpoint: AudioEndpoint) {
@@ -480,13 +480,14 @@ export class NativeAudio {
   private async sendClip(
     endpoint: AudioConnection, grant: string, binding: Binding, file: string, contentType: ReferenceAudioType,
     range: AudioClipRange, formats: AudioFormat[], signal: AbortSignal,
+    prompt = binding.sourceKind === "probe" ? probePrompt : listeningPrompt, prepared?: Buffer,
   ) {
-    const prompt = binding.sourceKind === "probe" ? probePrompt : listeningPrompt;
     const preferred = this.verified.get(binding.targetEndpoint);
     const order = preferred && formats.includes(preferred)
       ? [preferred, ...formats.filter(f => f !== preferred)] : formats;
     for (const format of order) {
-      const bytes = await encodeNativeAudio(this.ffmpeg, file, contentType, range, deadline(signal, 30_000), format);
+      const bytes = prepared && format === order[0] ? prepared :
+        await encodeNativeAudio(this.ffmpeg, file, contentType, range, deadline(signal, 30_000), format);
       const sha256 = digest(bytes);
       const configGeneration = this.currentGeneration ? await this.currentGeneration() : endpoint.configGeneration;
       checkAbort(signal);
@@ -556,10 +557,28 @@ export class NativeAudio {
     endpoint: AudioConnection, projectId: string, request: ListeningRequest, cancel: AbortSignal,
     getSource: (signal: AbortSignal) => Promise<ListeningAudioSource>, additional: AudioClipRange[] = [],
   ): Promise<ListeningNote[] | AudioFailure> {
+    return this.sequence(endpoint, projectId, request, cancel, getSource, additional,
+      () => listeningPrompt, (wire, bytes, key) => listeningNote(wire, bytes, key));
+  }
+
+  // Only Main supplies the prompt and validator. No arbitrary prompts or wire replies cross IPC.
+  async diagnose<T>(endpoint: AudioConnection, projectId: string, request: ListeningRequest, cancel: AbortSignal,
+    getSource: (signal: AbortSignal) => Promise<ListeningAudioSource>, additional: AudioClipRange[],
+    prompt: (index: number) => string, validate: (text: string, index: number) => T) {
+    return this.sequence(endpoint, projectId, request, cancel, getSource, additional,
+      prompt, (wire, _bytes, _key, index) => validate(wire.text, index), true);
+  }
+
+  private async sequence<T>(
+    endpoint: AudioConnection, projectId: string, request: ListeningRequest, cancel: AbortSignal,
+    getSource: (signal: AbortSignal) => Promise<ListeningAudioSource>, additional: AudioClipRange[],
+    prompt: (index: number) => string, validate: (wire: WireResult, bytes: Buffer, key: string, index: number) => T,
+    preflight = false,
+  ): Promise<T[] | AudioFailure> {
     const signal = deadline(AbortSignal.any([cancel, this.generation.signal]), 90_000);
     let dir: string | undefined;
     let grant: string | undefined;
-    let result: ListeningNote[] | AudioFailure;
+    let result: T[] | AudioFailure;
     try {
       checkAbort(signal);
       const status = this.status(endpoint);
@@ -588,12 +607,28 @@ export class NativeAudio {
         readingKeyOrRevision: source.kind === "reference" ? source.readingKey : source.revision,
         sourceSha256, clipRange: ranges[0], targetEndpoint: status.endpointKey,
       };
+      // Check the entire planned upload before its first byte leaves the machine.
+      const prepared = new Map<string, Buffer>();
+      const preferred = this.verified.get(status.endpointKey);
+      if (preflight) {
+        if (!preferred || !bounds.formats.includes(preferred)) invalidGrant();
+        let remaining = bounds.maxBytes;
+        for (const range of ranges) {
+          const key = JSON.stringify(range);
+          const bytes = prepared.get(key) ?? await encodeNativeAudio(this.ffmpeg, file, contentType, range, deadline(signal, 30_000), preferred);
+          prepared.set(key, bytes);
+          remaining -= bytes.length;
+          if (remaining < 0) invalidGrant();
+        }
+      }
       grant = this.grants.issue(binding, endpoint, true, bounds);
       result = [];
       for (const range of ranges) {
         const { wire, bytes } = await this.sendClip(endpoint, grant, binding, file, contentType,
-          range, bounds.formats, signal);
-        result.push(listeningNote(wire, bytes, status.endpointKey));
+          range, bounds.formats, signal, prompt(result.length),
+          preferred === this.verified.get(status.endpointKey) ? prepared.get(JSON.stringify(range)) : undefined);
+        checkAbort(signal);
+        result.push(validate(wire, bytes, status.endpointKey, result.length));
       }
     } catch (error) {
       result = audioFailure(error, signal);

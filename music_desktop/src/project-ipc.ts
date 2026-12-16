@@ -1,3 +1,5 @@
+import { ListenRefineLease } from "./listen-lease";
+import { roundLimit, type Phase, type RefineOptions, type RefineState } from "./listen-contract";
 import { isReferenceMeter } from "./desktop-types.js";
 import { AUDIO_MAX_BYTES, AudioError, NativeAudio, audioFailure, nativeAudioFFmpeg, type AudioClipRange, type ListeningAudioSource, type ListeningRequest, type ListeningSource } from "./native-audio";
 import type { SkillStore } from "../../music_agent_core/packages/pi-core/src/skill-types.js" with { "resolution-mode": "import" };
@@ -50,6 +52,8 @@ const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const runtimeSession = () => import(pathToFileURL(path.join(resources(), "session.mjs")).href);
 
 type Task = {
+  listenRefine(audio: NativeAudio, config: ChatConfig, options: RefineOptions, auto: boolean, run: string,
+    signal: AbortSignal, report: (phase: Phase) => void, current: () => Promise<number>): Promise<Partial<RefineState>>;
   listeningAudioSource(source: ListeningSource, range: AudioClipRange, signal: AbortSignal): Promise<ListeningAudioSource | null>;
   getSyncState(): import("./sync-types").SyncState;
   reopen(): Promise<unknown>;
@@ -271,8 +275,49 @@ export function installProjects(
 ) {
   const folders = projectFolders(app.getPath("userData"));
   const media = new PreviewMedia();
+  const leases = new Map<string, ListenRefineLease>();
+  const results = new Map<string, RefineState>();
+  const automatic = new Map<string, string>();
+  const deleting = new Set<string>();
+  function startRefine(id: string, entry: Session, config: ChatConfig, options: RefineOptions, auto = false) {
+    if (closing || deleting.has(id) || deleted.has(id) || sessions.get(id) !== entry) throw Error("会话已关闭");
+    const status = audio.status(config);
+    if (!status.verified || options?.consent !== true || options.targetEndpoint !== status.endpointKey)
+      throw Error("请先在模型连接中通过音频盲测并授权本次听审");
+    if (leases.has(id) || entry.busyChat || audioJobs.has(id)) throw Error("当前任务正在运行，请稍后再试");
+    roundLimit(auto, options.rounds);
+    if (!Number.isSafeInteger(options.revision) || typeof options.note !== "string" || options.note.length > 500)
+      throw Error("无效的听审请求");
+    if (
+      !auto &&
+      (!options.bounds ||
+        options.bounds.maxBytes > options.rounds * AUDIO_MAX_BYTES ||
+        options.bounds.maxTransmissions > options.rounds * 12 ||
+        options.bounds.intervals?.length > 33)
+    )
+      throw Error("听审授权超限");
+    const lease = new ListenRefineLease(
+      options.revision,
+      auto,
+      (run, signal, report) =>
+        entry.task.listenRefine(audio, config, options, auto, run, signal, report, models.currentGeneration),
+      (state) => {
+        if (closing || deleting.has(id) || leases.get(id) !== lease || sessions.get(id) !== entry) return;
+        results.set(id, state);
+        emit("listen-refine", id, state);
+        if (state.group_id) changed(id);
+      },
+      status.endpointKey,
+    );
+    leases.set(id, lease);
+    void lease.work.finally(() => {
+      if (leases.get(id) === lease) leases.delete(id);
+    });
+  }
   const audio: NativeAudio = new NativeAudio(nativeAudioFFmpeg(resources()), () => models.currentGeneration());
   const models = modelConnection(app.getPath("home"), app.getPath("userData"), process.env, generation => {
+    automatic.clear();
+    for (const job of leases.values()) job.cancel();
     audio.invalidate();
     const w = window();
     if (w && !w.isDestroyed()) w.webContents.send("connection-generation", generation);
@@ -341,6 +386,9 @@ export function installProjects(
   async function closeSession(id: string) {
     const entry = sessions.get(id);
     if (!entry) return;
+    const lease = leases.get(id);
+    lease?.cancel();
+    await lease?.work;
     sessions.delete(id);
     media.clear(id);
     entry.task.cancelPreview();
@@ -369,7 +417,7 @@ export function installProjects(
       if (closing) throw Error("窗口已关闭");
       if (sessions.size >= 4) {
         const oldest = [...sessions]
-          .filter(([key, entry]) => !entry.busyChat && !queues.has(key))
+          .filter(([key, entry]) => !entry.busyChat && !leases.has(key) && !queues.has(key))
           .sort((a, b) => a[1].lastUsed - b[1].lastUsed)[0];
         if (!oldest) throw Error("四个创作会话均在使用中，请等待其中一个完成");
         await closeSession(oldest[0]);
@@ -565,6 +613,10 @@ export function installProjects(
     }
     const entry = await acquire(id);
     const task = entry.task;
+    if (op === "listenRefine") {
+      const { config } = await models.current(args[0] as ModelPick | undefined);
+      return startRefine(id, entry, config, args[1] as RefineOptions);
+    }
     if (op === "forkThread") return forkThread(id, entry);
     if (op === "retryChatSave" && typeof args[0] === "string" && uuid.test(args[0])) return task.retryChatSave(args[0]);
     if (op === "resetChat") return task.resetChat();
@@ -623,6 +675,42 @@ export function installProjects(
           entry.activeChat = undefined;
           entry.completion = undefined;
           entry.lastUsed = ++clock;
+        });
+      void completion
+        .then((reply) => {
+          if (
+            typeof reply !== "string" ||
+            closing ||
+            deleting.has(id) ||
+            turn.abort.signal.aborted ||
+            args[4] === true ||
+            !automatic.has(id) ||
+            leases.has(id) ||
+            sessions.get(id) !== entry
+          )
+            return;
+          const state = task.getSyncState();
+          const outcome = state.lastTurnOutcome;
+          const activity = outcome?.activity;
+          const key = automatic.get(id);
+          if (
+            state.lastCommittedTurnId === turn.id &&
+            outcome?.status === "completed" &&
+            activity?.delivery?.saved &&
+            activity.delivery.formAudit === "complete" &&
+            activity.projectResult &&
+            key === audio.status(config).endpointKey
+          )
+            startRefine(
+              id,
+              entry,
+              config,
+              { revision: activity.projectResult.revision, rounds: 1, note: "", consent: true, targetEndpoint: key },
+              true,
+            );
+        })
+        .catch(() => {
+          /* A failed or superseded turn cannot authorize a new run. */
         });
       entry.completion = completion;
       return { completion };
@@ -1147,6 +1235,34 @@ export function installProjects(
       if (!sound) throw Error("音源不在精选索引中");
       return shell.openExternal(sound.source);
     }
+    if (op === "refineStates") return Object.fromEntries(results);
+    if (op === "cancelRefine") {
+      const job = leases.get(id);
+      if (job && args[0] === job.run) {
+        job.cancel();
+        await job.work;
+      }
+      return;
+    }
+    if (op === "listenStatus" || op === "listenAuto") {
+      if (deleted.has(id) || deleting.has(id)) throw Error("会话已关闭");
+      if (op === "listenAuto" && args[1] === null) {
+        automatic.delete(id);
+        const job = leases.get(id);
+        if (job?.auto) job.cancel();
+        return;
+      }
+      const model = await models.current(args[0] as ModelPick | undefined, op === "listenStatus").catch(() => undefined);
+      if (!model) {
+        if (op === "listenStatus") return { enabled: false, verified: false, auto: false, endpointKey: "" };
+        throw Error("请先配置模型连接");
+      }
+      const status = audio.status(model.config);
+      if (op === "listenStatus") return { ...status, auto: automatic.get(id) === status.endpointKey };
+      if (!status.verified || args[1] !== status.endpointKey) throw Error("请先完成音频盲测");
+      automatic.set(id, status.endpointKey);
+      return;
+    }
     if (op === "audioCapabilityStatus") {
       try {
         return audio.status((await models.current(args[0] as ModelPick | undefined)).config);
@@ -1171,7 +1287,16 @@ export function installProjects(
       const selection = args[request ? 1 : 0] as ModelPick | undefined;
       const work = (async () => {
         const { config } = await models.current(selection);
-        if (!request) return audio.verifyAudioEndpoint(config, abort.signal);
+        if (!request) {
+          const endpoint = audio.status(config).endpointKey;
+          for (const [key, value] of automatic) if (value === endpoint) automatic.delete(key);
+          for (const job of leases.values()) if (job.targetEndpoint === endpoint) job.cancel();
+          try { return await audio.verifyAudioEndpoint(config, abort.signal); }
+          finally {
+            const w = window();
+            if (!closing && w && !w.isDestroyed()) w.webContents.send("listen-capability");
+          }
+        }
         const input = request;
         return audio.analyze(config, id, input, abort.signal, signal => enqueue(id, async () => {
           signal.throwIfAborted();
@@ -1198,7 +1323,14 @@ export function installProjects(
       sessions.get(id)?.task.cancelAmtSetup();
     }
     if (op === "cancelReferencePreview" || op === "cancelAmtSetup") return;
-    if (op === "deleteThread") audioJobs.get(id)?.abort.abort();
+    if (op === "deleteThread") {
+      deleting.add(id);
+      automatic.delete(id);
+      leases.get(id)?.cancel();
+      results.delete(id);
+      emit("listen-refine", id, undefined);
+      audioJobs.get(id)?.abort.abort();
+    }
     if (op === "cancelPreview") return sessions.get(id)?.task.cancelPreview();
     if (op === "releaseReferenceAudio") {
       const entry = sessions.get(id);
@@ -1283,6 +1415,7 @@ export function installProjects(
         changed(id);
       return value;
     });
+    if (op === "deleteThread") return work.finally(() => deleting.delete(id));
     if (referenceJob) return work.finally(() => { referenceJobs.delete(id); });
     if (!turn) return work;
     const turnId = turn.id;
@@ -1301,6 +1434,7 @@ export function installProjects(
   });
   async function shutdown() {
     closing = true;
+    for (const lease of leases.values()) lease.cancel();
     for (const job of audioJobs.values()) job.abort.abort();
     for (const job of referenceJobs.values()) job.abort();
     for (const turns of chatTurns.values()) for (const turn of turns.values()) turn.abort.abort();
@@ -1316,6 +1450,7 @@ export function installProjects(
       void runtimeSession().then(runtime => runtime.shutdownClients()).catch(() => {});
     }, 3500);
     try {
+      await Promise.allSettled([...leases.values()].map(job => job.work));
       await Promise.allSettled([...audioJobs.values()].map(job => job.work));
       await Promise.allSettled(queues.values());
       await Promise.allSettled([...sessions.keys()].map(closeSession));

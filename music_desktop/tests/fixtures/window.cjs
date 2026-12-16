@@ -10,44 +10,34 @@ const { referenceChords } = require("./reference-audio.cjs");
 const { midiImportFixture } = require("./midi-import.cjs");
 app.disableHardwareAcceleration();
 
-async function checkNativeAudioIPC(js, task, { wait, click, closeReference, openReference, referenceFile }) {
+async function checkNativeAudioIPC(js, task, { wait, click, closeReference, openReference, referenceFile, refRevision }) {
   const { createServer } = require("node:http");
   const profile = app.getPath("userData");
   const pick = { modelId: "gpt-6.3-astra", effort: "auto" };
   const captured = [];
+  let refineTrack;
   const expectedNote = "音色与乐器：柔和。\n空间与混响：偏干。\n乐句与情绪：平稳。\n编曲对比与听审：无明显爆音。";
   const { encodeNativeAudio, nativeAudioFFmpeg } = require("../../dist/native-audio");
   const ffmpeg = nativeAudioFFmpeg(path.resolve(__dirname, "../../build/runtime"));
-  function probeAnswer(data) {
-    const pcm = execFileSync(ffmpeg, ["-threads", "1", "-filter_threads", "1", "-v", "error", "-f", "mp3", "-i", "pipe:0", "-f", "s16le", "-ac", "1", "-ar", "24000", "pipe:1"],
-      { input: Buffer.from(data, "base64") });
-    const beeps = [];
-    let current;
-    for (let offset = 0; offset + 480 <= pcm.length; offset += 480) {
-      let peak = 0;
-      let crossings = 0;
-      for (let pos = offset; pos < offset + 480; pos += 2) {
-        const sample = pcm.readInt16LE(pos);
-        peak = Math.max(peak, Math.abs(sample));
-        if (pos > offset && (sample >= 0) !== (pcm.readInt16LE(pos - 2) >= 0)) crossings++;
-      }
-      if (peak > 2000) {
-        if (!current) {
-          current = { frames: 0, high: 0 };
-          beeps.push(current);
-        }
-        current.frames++;
-        if (crossings > 12) current.high++;
-      } else current = undefined;
-    }
-    return beeps.map(beep => beep.high > beep.frames / 2 ? "H" : "L").join("") +
-      " " + (1 + beeps.findIndex(beep => beep.frames > 50));
-  }
+  const {probeAnswer}=require("./listening.cjs");
   const server = createServer(async (req, res) => {
     try {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
       const body = JSON.parse(Buffer.concat(chunks));
+      if (body.messages) {
+        if (body.stream) {
+          const {invokeTool,answer}=require("./model-response.cjs");
+          assert.equal(body.tools.length,10);
+          if(body.messages.at(-1).role==="tool") return answer(res,"完成");
+          return invokeTool(res,"call-pan","music_mix",{action:"update",track_id:refineTrack,pan:0.31});
+        }
+        const [instruction,input]=body.messages[0].content;
+        const content=instruction.text.startsWith("Listen to the five")
+          ? probeAnswer(input.input_audio.data,ffmpeg)
+          : JSON.stringify({findings:[{track_id:refineTrack,start_bar:0,end_bar:1,category:"stereo"}]});
+        return res.end(JSON.stringify({choices:[{message:{content}}]}));
+      }
       const [prompt, audio] = body.input[0].content;
       assert.equal(body.tools, undefined);
       const data = audio.input_audio.data;
@@ -56,7 +46,7 @@ async function checkNativeAudioIPC(js, task, { wait, click, closeReference, open
       // Only the render button's first attempt is rejected. The retry must stay on this model.
       assert.equal(audio.input_audio.format, captured.length === 4 ? "wav" : "mp3");
       if (captured.length === 3) return res.writeHead(415).end();
-      const text = prompt.text.startsWith("Listen to the five") ? probeAnswer(data) : expectedNote;
+      const text = prompt.text.startsWith("Listen to the five") ? probeAnswer(data,ffmpeg) : expectedNote;
       res.end(JSON.stringify({ output: [{ type: "message", content: [{ type: "output_text", text }] }],
         usage: { input_tokens: 99999 } }));
     } catch {
@@ -165,6 +155,27 @@ async function checkNativeAudioIPC(js, task, { wait, click, closeReference, open
     assert.equal(await call("return localStorage.getItem('music-workspace')"), history);
     assert.deepEqual(persisted(), stored);
     assert.deepEqual(await call("return (await d.syncState(id)).contextUsage"), context);
+
+    const trigger="document.querySelector('.bar .listen-controls button')";
+    await wait(trigger+"?.disabled === true");
+    const before=await call("return d.summary(id)");
+    assert.equal(before.revision, refRevision, "reference listening must not edit the project");
+    refineTrack=before.tracks[0].track_id;
+    const verified=await call(`
+      await d.providers.save(id,{id:pick.providerId,protocol:"openai-completions",modelId:pick.modelId,audioInput:true});
+      return d.verifyAudioEndpoint(id,pick);`);
+    assert.equal(verified.ok,true);
+    await wait(trigger+"?.disabled === false");
+    await js(trigger+".click()");
+    await wait("!!document.querySelector('.listen-dialog[open] textarea')");
+    await click("同意发送并优化");
+    await click("撤销本次优化");
+    await wait("document.querySelector('.bar .listen-controls')?.textContent.includes('修订已变化')");
+    const restored=await call("return d.summary(id)");
+    assert.deepEqual(restored.tracks,before.tracks);
+    assert.equal(restored.revision,before.revision+2);
+    assert.ok(await js("[...document.querySelectorAll('.bar .listen-controls button')].some(b=>b.disabled && b.textContent.includes('无法撤销'))"));
+    return restored.revision;
   } finally {
     server.closeAllConnections();
     server.close();
@@ -1701,6 +1712,8 @@ app.once("browser-window-created", (_event, win) => {
         const resultCard = `${saveReceipt}?.parentElement.querySelector('.assistant .project-result-card')`;
         await wait(`${resultCard}?.previousElementSibling?.matches('[aria-live=polite]') &&
           ${resultCard}.previousElementSibling.textContent.includes('并行回复 16')`);
+        assert.equal(await js("document.querySelectorAll('button button').length"),0);
+        assert.ok(await js(`${resultCard}.nextElementSibling.textContent.includes('让 AI 听并优化')`));
         assert.match(await js(`${resultCard}.textContent`), new RegExp(`r${savedProject.revision} · ${savedProject.tracks.length} 轨`));
         await js("document.querySelector('[aria-label=收起编曲台]').click()");
         await wait("!document.querySelector('#studio-pane')");
@@ -2514,7 +2527,7 @@ app.once("browser-window-created", (_event, win) => {
       writeFileSync(referenceFile, referenceChords({ sustained: true }));
       const referenceDialog = require("electron").dialog;
       const pickReference = referenceDialog.showOpenDialog;
-      const refRevision = await js(`(async()=> (await window.desktop.summary(${bassThread})).revision)()`);
+      let refRevision = await js(`(async()=> (await window.desktop.summary(${bassThread})).revision)()`);
       const calibrationInput = (bpm) => js(`(() => {
         const panel = document.querySelector('[aria-label=参考曲校准]');
         const input = panel.querySelector('[name=bpm]');
@@ -2580,7 +2593,10 @@ app.once("browser-window-created", (_event, win) => {
         await wait("document.querySelector('[aria-label=参考曲校准]')?.textContent.includes('分段分析')");
         assert.equal(await js(audioSelector + ".src"), originalUrl);
         assert.equal(await js(audioSelector + ".currentTime"), 9.75);
-        await checkNativeAudioIPC(js, JSON.parse(bassThread), { wait, click, closeReference, openReference, referenceFile });
+        // The real refine click and its grouped undo each advance the revision.
+        refRevision = await checkNativeAudioIPC(js, JSON.parse(bassThread), {
+          wait, click, closeReference, openReference, referenceFile, refRevision,
+        });
         await wait(audioSelector + "?.readyState >= 2");
         await js(audioSelector + ".currentTime = 0.75");
         await wait(audioSelector + "?.seeking === false");

@@ -1,3 +1,4 @@
+import type { ListenDesktop } from "./listen-contract";
 import type { AudioFailure, AudioStatus, ListeningNote, ListeningRequest, AudioVerification } from "./native-audio";
 import type { ModelPick } from "./composer-options";
 import type { LegacySkill, SaveUserSkillInput, SkillAuthorization, SkillDetail, SkillMode, SkillSummary } from "../../music_agent_core/packages/pi-core/src/skill-types.js" with { "resolution-mode": "import" };
@@ -252,7 +253,7 @@ export type CatalogSound = {
 };
 export type SoundImportResult = { added: string[]; failed: { name: string; message: string }[] };
 export type ChatReply = string | { paused: true; historyError?: string };
-export interface Desktop {
+export interface Desktop extends ListenDesktop {
   audioCapabilityStatus(id: string, pick?: ModelPick): Promise<AudioStatus | AudioFailure>;
   verifyAudioEndpoint(id: string, pick?: ModelPick): Promise<AudioVerification | AudioFailure>;
   analyzeListeningNote(id: string, request: ListeningRequest, pick?: ModelPick): Promise<ListeningNote | AudioFailure>;

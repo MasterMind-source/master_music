@@ -941,7 +941,9 @@ process.on("message", async (m) => {
       },
       initialState: {
         model,
-        systemPrompt: systemPrompt(m.replyStyle, false, m.readOnly, m.config.ptc !== false,
+        systemPrompt: m.refining
+          ? "你是候选工程的音乐编辑。仅针对已验证的听审问题使用工具做最小修改，遵守锁和用户指引。未听区间不得推断听感。只能检查和暂存编辑，禁止存盘、导出、撤销、生命周期操作或自行提交。完成后简短说明。"
+          : systemPrompt(m.replyStyle, false, m.readOnly, m.config.ptc !== false,
           !m.readOnly && m.state.track_count === 0 && !m.state.sections?.length &&
           (m.creationMode === "guided" || /创作|编曲|谱曲|写.*(?:曲|歌|音乐)|作曲|原创|compos|arrang|write.*(?:song|music|piece)/i.test(m.text)),
           m.creationMode),

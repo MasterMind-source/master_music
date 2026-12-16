@@ -857,6 +857,7 @@ pub fn render_selected_wavs(
         super::routing::check_budget(
             state_bytes
                 + outputs.len() * audio_io::WRITER_BYTES
+                + usize::from(master.is_some()) * super::meter::HEAP_BYTES
                 + (1 + tracks.len().min(PARALLEL_TRACKS)) * CHUNK_FRAMES * 8,
         )?;
     }
@@ -969,7 +970,17 @@ pub fn render_selected_wavs(
 
     let mut writers: Vec<_> = outputs
         .iter()
-        .map(|(_, target)| audio_io::Wav::new(target, p.sample_rate, output_frames, modern))
+        // Legacy sessions keep their original mixer but need the same master
+        // measurements for stem_audit. Metering does not alter rendered samples.
+        .enumerate()
+        .map(|(i, (_, target))| {
+            audio_io::Wav::new(
+                target,
+                p.sample_rate,
+                output_frames,
+                modern || master == Some(i),
+            )
+        })
         .collect::<Res<_>>()?;
     let mut mix = vec![[0.; 2]; CHUNK_FRAMES];
     let mut scratch = vec![vec![[0.; 2]; CHUNK_FRAMES]; states.len().min(PARALLEL_TRACKS)];
