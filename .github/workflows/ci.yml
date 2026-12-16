@@ -36,10 +36,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ffmpeg fluid-soundfont-gm python3-numpy python3-yaml python3-markdown-it
-          sudo mkdir -p /usr/share/soundfonts
-          if [[ -f /usr/share/sounds/sf2/FluidR3_GM.sf2 && ! -e /usr/share/soundfonts/FluidR3_GM.sf2 ]]; then
-            sudo ln -s /usr/share/sounds/sf2/FluidR3_GM.sf2 /usr/share/soundfonts/FluidR3_GM.sf2
-          fi
+          font=$(node scripts/soundfont.mjs)
+          echo "HME_TEST_SF2=$font" >> "$GITHUB_ENV"
+          echo "HME_FLUIDR3_GM_SF2=$font" >> "$GITHUB_ENV"
       - name: Validate workflows and planned release names
         run: |
           /usr/bin/python3 scripts/test_release_assets.py
@@ -61,10 +60,9 @@ jobs:
           node --experimental-strip-types --test --test-concurrency=1 --test-name-pattern="distinct task names" tests/v34_tui_workbench.test.ts
           node --experimental-strip-types --test --test-concurrency=1 tests/desktop_session.test.ts tests/v39_reference_workflow.test.ts tests/v40_style_fusion_rearrange.test.ts
       - name: Build and exercise the Linux desktop package
-        env:
-          HME_FLUIDR3_GM_SF2: /usr/share/soundfonts/FluidR3_GM.sf2
         run: |
-          sudo apt-get install -y --no-install-recommends xvfb xauth fakeroot dpkg-dev
+          sudo apt-get install -y --no-install-recommends xvfb xauth fakeroot dpkg-dev \
+            libgtk-3-0t64 libnss3 libgbm1 libasound2t64
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           npm --prefix music_desktop ci
           npm --prefix music_desktop run typecheck
@@ -74,6 +72,7 @@ jobs:
           package=music_desktop/out/make/deb/x64/master-music-desktop_0.2.0_amd64.deb
           dpkg-deb -x "$package" "$RUNNER_TEMP/desktop-package"
           executable=$(find "$RUNNER_TEMP/desktop-package/usr/lib" -type f -name master-music-desktop -print -quit)
+          test -x "$executable"
           xvfb-run -a npm --prefix music_desktop run smoke:installed -- "$executable"
       - uses: actions/upload-artifact@v4
         with:
@@ -84,14 +83,13 @@ jobs:
       - name: Stage licensed GM fixture for native desktop builds
         run: |
           mkdir -p "$RUNNER_TEMP/desktop-gm"
-          cp -L "$HME_TEST_FONT" "$RUNNER_TEMP/desktop-gm/FluidR3_GM.sf2"
+          cp -L "$HME_TEST_SF2" "$RUNNER_TEMP/desktop-gm/FluidR3_GM.sf2"
           cp music_desktop/licenses/FluidR3.txt "$RUNNER_TEMP/desktop-gm/"
-        env:
-          HME_TEST_FONT: /usr/share/soundfonts/FluidR3_GM.sf2
       - uses: actions/upload-artifact@v4
         with:
           name: licensed-gm-${{ github.run_attempt }}
           path: ${{ runner.temp }}/desktop-gm
+          if-no-files-found: error
           retention-days: 2
 
   fedora:
@@ -99,7 +97,7 @@ jobs:
     runs-on: ubuntu-latest
     container: fedora:43
     steps:
-      - run: dnf install -y git tar gzip unzip gcc gcc-c++ make python3 rust cargo rpm-build redhat-rpm-config
+      - run: dnf install -y git tar gzip xz unzip findutils which gcc gcc-c++ make python3 rust cargo rpm-build redhat-rpm-config
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
@@ -152,20 +150,21 @@ jobs:
         run: |
           ./scripts/setup.ps1 -Package -NoDownload
           ./scripts/test-windows.ps1 -Prepared
+          (Resolve-Path -LiteralPath 'music_desktop/build/runtime/decoders').Path >> $env:GITHUB_PATH
           ./scripts/smoke-windows.ps1 -InstallDirectory "$env:RUNNER_TEMP\Master Music 安装验证" -VerifyUninstall
       - name: Prepare macOS desktop
         if: runner.os == 'macOS'
         env:
           HME_FLUIDR3_GM_SF2: ${{ runner.temp }}/desktop-gm/FluidR3_GM.sf2
         run: |
-          command -v ffmpeg >/dev/null 2>&1 || brew install ffmpeg
+          if ! command -v ffmpeg || ! command -v ffprobe; then brew install ffmpeg; fi
           npm run setup -- --desktop-only --no-download
+      - name: Typecheck the native desktop
+        run: npm --prefix music_desktop run typecheck
       - name: Test the native desktop
         env:
           HME_FLUIDR3_GM_SF2: ${{ runner.temp }}/desktop-gm/FluidR3_GM.sf2
-        run: |
-          npm --prefix music_desktop run typecheck
-          npm --prefix music_desktop test
+        run: npm --prefix music_desktop test
       - name: Build and smoke the macOS ZIP
         if: runner.os == 'macOS'
         env:

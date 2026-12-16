@@ -7,7 +7,7 @@ import os from 'node:os';
 import { MusicService, V2_TOOL_NAMES } from '../packages/mcp-server/tools.js';
 import { calibrateSmf, encodeMidiBuffer, parseMidiBuffer } from '../packages/core/midi-io.js';
 import { extractMidiReference, midiSkillDraft, validateMidiReference } from '../packages/core/midi-reference.js';
-import { gmSoundfont } from './fixtures/gm-soundfont.js';
+import { stageGmSoundfont } from './fixtures/gm-soundfont.js';
 
 const sample = path.resolve(import.meta.dirname, 'fixtures/节拍练习.mid');
 const binary = process.env.HME_BINARY ?? path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine');
@@ -84,7 +84,7 @@ test('节拍练习 MIDI-only staged learning, calibration, 146 bars, selective G
   assert.match(draft.body, /^146\|/m);
   assert.equal(draft.body.match(/^## /gm).length, 10);
   const { session_id } = await service.invoke('music_project', { action: 'create', name: '节拍练习' });
-  await service.invoke('music_sound', { action: 'register', sound_id: 'sf2.test_gm', name: 'FluidR3', format: 'sf2', path: gmSoundfont() });
+  await service.invoke('music_sound', { action: 'register', sound_id: 'sf2.test_gm', name: 'FluidR3', format: 'sf2', path: await stageGmSoundfont(root) });
   const args = { bundle_id, operation_id: randomUUID(), expected_revision: service.adapter.getRevision(),
     reference_import: { import_id: randomUUID(), track_indexes: [0], apply_tempo_map: true } };
   const commit = () => style('import_reference_tracks', args);
@@ -108,7 +108,7 @@ test('selective reference import uses logical tracks, GM drum bank and calibrate
   t.after(async () => { await service.close(); await fs.rm(root, { recursive: true, force: true }); });
   await service.start();
   await service.invoke('music_project', { action: 'create', name: 'selection' });
-  await service.invoke('music_sound', { action: 'register', sound_id: 'sf2.test_gm', name: 'FluidR3', format: 'sf2', path: gmSoundfont() });
+  await service.invoke('music_sound', { action: 'register', sound_id: 'sf2.test_gm', name: 'FluidR3', format: 'sf2', path: await stageGmSoundfont(root) });
   await service.invoke('music_arrange', { action: 'create_track', kind: 'midi', name: 'existing' });
   const note = { pitch: 60, start: 4.125, length: 1, velocity: 90 };
   const file = path.join(root, 'split.midi');

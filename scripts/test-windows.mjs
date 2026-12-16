@@ -9,11 +9,7 @@ assert.equal(process.arch, "x64");
 const binary = process.env.HME_BINARY;
 assert.ok(path.isAbsolute(binary));
 function run(cwd, command, args, encoding = "utf8") {
-  // Only Integration needs the bundled GM directory. Rust tests use their own temporary sound roots.
-  const env = cwd === "music_integration"
-    ? { ...process.env, HME_ALLOWED_SOUND_DIRS: path.dirname(process.env.HME_TEST_SF2) }
-    : process.env;
-  const result = spawnSync(command, args, { cwd, env, encoding, stdio: ["ignore", "pipe", "inherit"], maxBuffer: 32 << 20 });
+  const result = spawnSync(command, args, { cwd, encoding, stdio: ["ignore", "pipe", "inherit"], maxBuffer: 32 << 20 });
   if (encoding) process.stdout.write(result.stdout || "");
   if (result.error) throw result.error;
   assert.equal(result.status, 0, command);

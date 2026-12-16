@@ -23,9 +23,9 @@ import {
   transposeNotes,
 } from '../packages/core/music-transforms.js';
 import { analyzeWavBuffer } from '../packages/core/analysis.js';
+import { stageGmSoundfont, useBuiltinGm } from './fixtures/gm-soundfont.js';
 
 const BINARY = process.env.HME_BINARY ?? path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine');
-const SYSTEM_SF2 = '/usr/share/soundfonts/FluidR3_GM.sf2';
 
 function assertNoHostLeaks(payload: unknown, label: string): void {
   const text = JSON.stringify(payload);
@@ -99,8 +99,8 @@ test('I04 unit: semantic transforms (humanize, swing, transpose, demud, octave, 
 test('I04 MCP profile=v2 exposes exactly 10 lean composite tools', async () => {
   const ws = await fs.mkdtemp(path.join(os.tmpdir(), 'mi-v2-profile-'));
   const transport = new StdioClientTransport({
-    command: 'npx',
-    args: ['tsx', 'packages/mcp-server/index.ts'],
+    command: process.execPath,
+    args: ['--import', 'tsx', 'packages/mcp-server/index.ts'],
     cwd: process.cwd(),
     env: {
       ...process.env,
@@ -121,24 +121,20 @@ test('I04 MCP profile=v2 exposes exactly 10 lean composite tools', async () => {
   }
 });
 
-test('I04 real engine: E11 sound CRUD+preview, semantic revise+7-scope protection, A/B cherry-pick, export_all_stems', async () => {
+test('I04 real engine: E11 sound CRUD+preview, semantic revise+7-scope protection, A/B cherry-pick, export_all_stems', async t => {
+  useBuiltinGm(t);
   const ws = await fs.mkdtemp(path.join(os.tmpdir(), 'mi-i04-real-'));
   const svc = new MusicService({ binary: BINARY, workspace: ws, backend: 'dummy' });
   try {
     await svc.start();
 
     // 1) E11 sound registration + auto phdr + preview + search + builtin guard (before opening a session)
-    const customSf2Rel = 'sounds/custom_pack.sf2';
-    const customSf2Abs = path.join(ws, customSf2Rel);
-    await fs.mkdir(path.dirname(customSf2Abs), { recursive: true });
-    await fs.copyFile(SYSTEM_SF2, customSf2Abs);
-
     const reg = await svc.invoke('music_sound', {
       action: 'register',
       sound_id: 'sf2.i04_pack',
       name: 'I04 Custom Pack',
       format: 'sf2',
-      path: customSf2Rel,
+      path: await stageGmSoundfont(ws),
       tags: ['i04', 'custom', 'keys'],
       fallback_sound_id: 'sf2.fluidr3_gm',
     });

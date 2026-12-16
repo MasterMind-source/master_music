@@ -13,7 +13,7 @@ import { MidiStagingStore, MIDI_STAGING_DIRECTORY } from '../packages/core/midi-
 import { matchImportReceipt, ReferenceImportReceipts, referenceImportTrackDigest as digest,
   referenceImportTimelineDigest as timelineDigest } from '../packages/core/reference-import-receipts.js';
 import { MusicService, V2_TOOL_NAMES } from '../packages/mcp-server/tools.js';
-import { gmSoundfont } from './fixtures/gm-soundfont.js';
+import { stageGmSoundfont, useBuiltinGm } from './fixtures/gm-soundfont.js';
 
 const root = path.resolve(import.meta.dirname, '..');
 const binary = process.env.HME_BINARY ?? path.resolve(root, '../music_engine/target/release/music-engine');
@@ -30,6 +30,7 @@ async function workspace() {
 }
 
 async function fixture(t: test.TestContext) {
+  useBuiltinGm(t);
   const dir = await workspace();
   const service = new MusicService({ workspace: dir, binary, backend: 'dummy', engineKind: 'lite' });
   t.after(async () => { await service.close(); await fs.rm(dir, { recursive: true, force: true }); });
@@ -201,7 +202,7 @@ test('V2 stdio on real Lite: 节拍练习.mid, exact FluidR3 binding, undo, repl
   const spec = tools.find(tool => tool.name === 'music_arrange')!.inputSchema.properties as Record<string, any>;
   for (const action of ['preview_midi', 'import_midi']) assert.ok(spec.action.enum.includes(action));
   await call('music_project', { action: 'create', name: '节拍练习' });
-  await call('music_sound', { action: 'register', sound_id: 'sf2.test_gm', name: 'FluidR3', format: 'sf2', path: gmSoundfont() });
+  await call('music_sound', { action: 'register', sound_id: 'sf2.test_gm', name: 'FluidR3', format: 'sf2', path: await stageGmSoundfont(dir) });
   const preview = async () => arrange({ action: 'preview_midi', ...await store.stageFile(sample), timeline_policy: 'apply' });
   const p = await preview();
   assert.equal(p.bars, 146);

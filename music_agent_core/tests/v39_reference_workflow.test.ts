@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { gmTestSoundfont } from '../scripts/music-engine-env.ts';
 import type { CapabilityOperation, CapabilityResponse } from '../packages/integration-port/src/index.ts';
 import { REFERENCE_BUNDLE_ACTIONS, audioOperation, projectIndependentOperation, batchAudioOperation } from '../packages/integration-port/src/audio-operation.ts';
 import { audioRpcDeadlineMs, MCP_V2_TOOL_NAMES, McpCapabilityPort, StdioMcpClient } from '../packages/integration-port/src/mcp-client.ts';
@@ -24,7 +26,7 @@ const response = (result: unknown, status: CapabilityResponse['status'] = 'succe
 const reading = { report_kind: 'audio_reading', sha256: sha, audio_id: sha.slice(0, 16), reading_key: sha + ':0:16:::test',
   source_ref: 'audio_0:ref.wav', analyzed_range_seconds: { start: 0, end: 16 }, musical: {} };
 async function fixture(t: test.TestContext) {
-  const dir = await mkdtemp(resolve(import.meta.dirname, '../build/v39-agent-'));
+  const dir = await mkdtemp(join(await realpath(tmpdir()), 'v39-agent-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const workspace = join(dir, 'workspace'); const audio = join(dir, 'audio'); const packs = join(dir, 'packs');
   await Promise.all([mkdir(workspace), mkdir(audio), mkdir(join(packs, 'test'), { recursive: true })]);
@@ -266,7 +268,8 @@ test('real Lite MCP /imitate previews, saves, generates notes and invalidates af
   const root = resolve(import.meta.dirname, '..');
   const port = new McpCapabilityPort(new StdioMcpClient({ command: process.execPath,
     args: ['--import', 'tsx', 'packages/mcp-server/index.ts'], cwd: resolve(root, '../music_integration'), toolProfile: 'v2',
-    env: { PATH: '/usr/bin:/bin', HOME: f.dir, WORKSPACE: f.workspace, HME_ENGINE_KIND: 'lite', HME_AUDIO_BACKEND: 'dummy',
+    env: { PATH: process.platform === 'win32' ? process.env.PATH : '/usr/bin:/bin', HOME: f.dir, WORKSPACE: f.workspace,
+      HME_ENGINE_KIND: 'lite', HME_AUDIO_BACKEND: 'dummy', HME_FLUIDR3_GM_SF2: gmTestSoundfont(),
       HME_BINARY: process.env.HME_BINARY ?? resolve(root, '../music_engine/target/release/music-engine'), HME_ALLOWED_AUDIO_DIRS: f.audio } }));
   const memory = new MusicInvariantsMemory(); const execute = createMusicToolExecutor(memory);
   const operations: Record<string, CapabilityOperation> = { music_style: 'style', music_project: 'project', music_arrange: 'arrange',
@@ -278,7 +281,7 @@ test('real Lite MCP /imitate previews, saves, generates notes and invalidates af
       audioReadings: f.readings, store: f.store, packsRoot: f.packs,
       invoke: (tool, operation_id, input) => execute(tool, input, { operation: operations[tool], operation_id, input }, (request) => port.invoke(request)) });
     const run = (command: keyof typeof WORKBENCH_COMMANDS, args: string) => commands.run(command, args, (message, level) => messages.push({ message, level }));
-    await run('read', join(f.audio, 'ref.wav'));
+    await run('read', 'ref://audio_0/ref.wav');
     const before = memory.snapshot();
     await run('imitate', 'last provider=deterministic_draft');
     assert.ok((await f.store.load()).reference_preview_id, JSON.stringify(messages)); assert.deepEqual(memory.snapshot(), before);
