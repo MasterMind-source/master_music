@@ -550,6 +550,8 @@ export type ServiceOptions = AdapterOptions & { explicitCopyTargets?: boolean };
 
 type OperationEntry = { signature: string } & ({ result: any } | { error: IntegrationError });
 const MAX_ARRANGER_OPERATIONS = 256;
+// A full-range audit render needs the same per-request budget as an ordinary audio export.
+const AUDIO_EXPORT_TIMEOUT_MS = 120_000;
 
 // Validate the entire static batch before dispatch. PTC dispatches each dynamic
 // call through this same gate and the host terminates the program on failure.
@@ -3929,7 +3931,7 @@ export class MusicService {
       const masterPath = path.join(directory, 'master.wav');
       const master = await this.adapter.call('export_wav', {
         ...crop, path: masterPath, start_samples: range.start_samples, end_samples: range.end_samples,
-      }, undefined, onLateSettlement);
+      }, undefined, onLateSettlement, AUDIO_EXPORT_TIMEOUT_MS);
       ebu = master?.ebu_r128;
       masterAudio = analyzeWavBuffer(await fs.readFile(masterPath));
       if (masterAudio.peak_dbfs >= -0.3) blockingFlags.add('master_clipping');
@@ -3947,7 +3949,7 @@ export class MusicService {
         await this.adapter.call('export_stem', {
           ...crop, path: file, track_id: item.track.track_id,
           start_samples: range.start_samples, end_samples: range.end_samples,
-        }, undefined, onLateSettlement);
+        }, undefined, onLateSettlement, AUDIO_EXPORT_TIMEOUT_MS);
         if (this.adapter.getEngineKind() === 'ardour') {
           // Ardour restores its temporary solo/mute controls asynchronously after a stem export.
           // Confirm restoration before another render or a caller can close the session.
@@ -4030,7 +4032,7 @@ export class MusicService {
         checkAuditCancellation(signal);
         const file = path.join(directory, `extra-${index}.wav`);
         await this.adapter.call('export_stem', { ...crop, path: file, track_id: target.track_id,
-          start_samples: range.start_samples, end_samples: range.end_samples }, undefined, onLateSettlement);
+          start_samples: range.start_samples, end_samples: range.end_samples }, undefined, onLateSettlement, AUDIO_EXPORT_TIMEOUT_MS);
         const analysis = analyzeStemSignal(await fs.readFile(file), {
           planned_tacet: false, note_count: 0, windows_seconds: [[0, duration]],
         });
@@ -5134,7 +5136,7 @@ export class MusicService {
         const op = input.format === 'midi' ? 'export_midi' : input.format === 'stem' ? 'export_stem' : 'export_wav';
         if (op === 'export_stem' && input.track_id) body.track_id = input.track_id;
         const r = await this.adapter.call(op, body, input.expected_revision ?? sum.revision, undefined,
-          input.export_job_id ? 960_000 : op === 'export_midi' ? undefined : 120_000);
+          input.export_job_id ? 960_000 : op === 'export_midi' ? undefined : AUDIO_EXPORT_TIMEOUT_MS);
         if (op === 'export_midi') {
           const raw = await fs.readFile(full);
           const result = this.sandbox.sanitize({

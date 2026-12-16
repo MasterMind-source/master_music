@@ -81,7 +81,14 @@ test('stem_audit measures MIDI, imported audio, shared returns and master R128',
   await service.invoke('music_mix', { action: 'mix_composite', sends: [
     { track_id: audio, bus_id: 'reverb', gain_db: -9 }, { track_id, bus_id: 'delay', gain_db: -9 },
   ] });
+  const engine = t.mock.method(service.adapter, 'call');
   const audit = await service.invoke('music_analyze', { mode: 'stem_audit', start_bar: 0, end_bar: 1 });
+  const renders = engine.mock.calls.filter(({ arguments: [op] }) => op === 'export_wav' || op === 'export_stem');
+  assert.equal(renders.length, 1 + audit.stems.length);
+  for (const { arguments: [op, , , onLateSettlement, timeoutMs] } of renders) {
+    assert.equal(timeoutMs, 120_000, `${op} should use the audio export deadline`);
+    assert.equal(typeof onLateSettlement, 'function');
+  }
   assert.deepEqual(audit.stems.map((s: any) => s.kind).sort(), ['audio', 'midi', 'return', 'return']);
   for (const s of audit.stems) {
     assert.ok(Number.isFinite(s.phase_correlation) && Math.abs(s.phase_correlation) <= 1, s.track_id);
