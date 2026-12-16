@@ -25,17 +25,15 @@ const midi = encodeMidiBuffer({ bpm: 93, numerator: 7, denominator: 8, tracks: [
   { channel: 9, program: 0, notes: [{ ...note, pitch: 36, channel: 9 }] },
 ] });
 
-async function workspace(t: test.TestContext) {
-  const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'midi-import-')));
-  t.after(() => fs.rm(dir, { recursive: true, force: true }));
-  return dir;
+async function workspace() {
+  return fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'midi-import-')));
 }
 
 async function fixture(t: test.TestContext) {
-  const dir = await workspace(t);
+  const dir = await workspace();
   const service = new MusicService({ workspace: dir, binary, backend: 'dummy', engineKind: 'lite' });
+  t.after(async () => { await service.close(); await fs.rm(dir, { recursive: true, force: true }); });
   await service.start();
-  t.after(() => service.close());
   await service.invoke('music_project', { action: 'create', name: 'test' });
   const store = service.sandbox.midiStaging();
   const stage = async (data = midi) => {
@@ -78,7 +76,9 @@ test('v2 receipt detects simultaneous CC order, sound, mix and meter changes and
     assert.equal(digest(track, false, 1), digest({ ...track, ...patch }, false, 1));
   }
   assert.notEqual(timelineDigest(timeline), timelineDigest(changed));
-  const receipts = new ReferenceImportReceipts(await workspace(t), 'project', 'selective-a');
+  const dir = await workspace();
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const receipts = new ReferenceImportReceipts(dir, 'project', 'selective-a');
   for (const digestVersion of [undefined, 1] as const) {
     await receipts.write({ signature: 'a'.repeat(64), digestVersion, committedRevision: 5,
       tracks: [{ id: 'one', digest: digest(track, false, 1) }], timeline: timelineDigest(timeline, 1) }, !!digestVersion);
@@ -180,15 +180,15 @@ test('both time maps accept 128 points and independently reject 129 before proje
 });
 
 test('V2 stdio on real Lite: 节拍练习.mid, exact FluidR3 binding, undo, replay, redo and fresh import', async t => {
-  const dir = await workspace(t);
+  const dir = await workspace();
   const store = new MidiStagingStore(dir, binary);
   const client = new Client({ name: 'midi-import', version: '1' });
+  t.after(async () => { await client.close(); await fs.rm(dir, { recursive: true, force: true }); });
   await client.connect(new StdioClientTransport({
     command: process.execPath, cwd: root, args: ['--import', 'tsx', 'packages/mcp-server/index.ts'],
     env: { ...process.env, WORKSPACE: dir, MUSIC_MCP_TOOL_PROFILE: 'v2', HME_ENGINE_KIND: 'lite',
       HME_AUDIO_BACKEND: 'dummy', HME_BINARY: binary },
   }));
-  t.after(() => client.close());
   const call = async (name: string, args: object) => {
     const reply = await client.callTool({ name, arguments: { ...args } });
     assert.ok(!reply.isError, JSON.stringify(reply.content));

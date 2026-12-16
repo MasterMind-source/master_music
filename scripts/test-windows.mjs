@@ -9,7 +9,11 @@ assert.equal(process.arch, "x64");
 const binary = process.env.HME_BINARY;
 assert.ok(path.isAbsolute(binary));
 function run(cwd, command, args, encoding = "utf8") {
-  const result = spawnSync(command, args, { cwd, encoding, stdio: ["ignore", "pipe", "inherit"], maxBuffer: 32 << 20 });
+  // Only Integration needs the bundled GM directory. Rust tests use their own temporary sound roots.
+  const env = cwd === "music_integration"
+    ? { ...process.env, HME_ALLOWED_SOUND_DIRS: path.dirname(process.env.HME_TEST_SF2) }
+    : process.env;
+  const result = spawnSync(command, args, { cwd, env, encoding, stdio: ["ignore", "pipe", "inherit"], maxBuffer: 32 << 20 });
   if (encoding) process.stdout.write(result.stdout || "");
   if (result.error) throw result.error;
   assert.equal(result.status, 0, command);
@@ -45,6 +49,7 @@ tests("music_integration", ["tests/v35-audio-reading.test.ts", "tests/v38-amt-pr
   ["audio snapshots bind authorization", "Phase 1A stem quota"], "^(audio snapshots bind authorization|Phase 1A stem quota)");
 tests("music_integration", ["tests/midi-io.test.ts", "tests/midi-import.test.ts", "tests/midi-reference.test.ts"],
   ["SMF benchmark parses all 146", "V2 stdio on real Lite: 节拍练习.mid", "节拍练习 MIDI-only"]);
+tests("music_integration", ["tests/midi-staging.test.ts"], ["private MIDI snapshot rejects aliases"]);
 tests("music_desktop", ["tests/backend-exports.test.cjs"],
   ["portable MP3 uses", "MP3 separates", "MP3 removes"], "^(portable MP3 uses|MP3 separates|MP3 removes)");
 tests("music_desktop", ["tests/native-audio.test.cjs", "tests/midi-import.test.cjs", "tests/midi-reference.test.cjs",
@@ -53,4 +58,6 @@ tests("music_desktop", ["tests/native-audio.test.cjs", "tests/midi-import.test.c
   "Desktop stages private MIDI", "节拍练习 MIDI reference reopens", "concurrent provider updates",
   "shared import, rename", "same-task import aborts ACTIVE",
 ]);
+tests("music_desktop", ["tests/skill-resources.test.cjs"],
+  ["release skills match the pinned source", "packaging rejects missing, unexpected, nested and modified inputs"]);
 console.log("PASS Windows 10A: all critical checks present and zero skipped");

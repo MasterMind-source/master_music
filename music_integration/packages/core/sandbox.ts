@@ -414,12 +414,14 @@ export class Sandbox {
     if (process.platform === 'win32' || process.platform === 'darwin') {
       if (signal?.aborted) throw new IntegrationError('execution_failed', 'audio_read_cancelled');
       if (!this.audioSnapshotBinary) throw unsafe();
+      let bytes: Buffer;
       try {
-        const { stdout: bytes } = await promisify(execFile)(this.audioSnapshotBinary,
+        const { stdout } = await promisify(execFile)(this.audioSnapshotBinary,
           ['audio-snapshot', target, String(maxBytes)], {
-            encoding: 'buffer', maxBuffer: maxBytes, signal, windowsHide: true,
+            // execFile applies maxBuffer to stderr too. Keep the native error code intact for tiny limits.
+            encoding: 'buffer', maxBuffer: Math.max(64, maxBytes), signal, windowsHide: true,
           });
-        return { bytes, sha256: createHash('sha256').update(bytes).digest('hex'), extension, source_ref };
+        bytes = stdout;
       } catch (error) {
         if (signal?.aborted) throw new IntegrationError('execution_failed', 'audio_read_cancelled');
         const detail = (error as { stderr?: Buffer }).stderr?.toString().trim();
@@ -427,6 +429,8 @@ export class Sandbox {
             detail === 'audio_read_size_limit_exceeded') throw new IntegrationError('invalid_input', detail);
         throw unsafe();
       }
+      if (bytes.length > maxBytes) throw new IntegrationError('invalid_input', 'audio_read_size_limit_exceeded');
+      return { bytes, sha256: createHash('sha256').update(bytes).digest('hex'), extension, source_ref };
     }
 
     const segments = target.split('/').slice(1);
