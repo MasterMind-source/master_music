@@ -312,7 +312,11 @@ mod tests {
         }
         // Windows prevents moving a directory containing an open file.
         #[cfg(windows)]
-        fs::rename(&path, dir.path().join("moved.flac")).unwrap();
+        {
+            // Wait past a Windows clock tick so the rename advances NTFS ChangeTime.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            fs::rename(&path, dir.path().join("moved.flac")).unwrap();
+        }
         fs::write(&path, b"replacement").unwrap();
 
         #[cfg(unix)]
