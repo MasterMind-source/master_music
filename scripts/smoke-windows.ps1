@@ -18,7 +18,7 @@ $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $package = Get-MasterMusicWindowsPackage $root $SetupPath $ManifestPath $ExpectedSha256
 $upgrade = [bool]$PreviewSetupPath
 if ($upgrade -and (!$SetupPath -or !$EvidenceDirectory -or $PreviewSha256 -notmatch '^[a-f0-9]{64}$')) {
-    throw '10B requires the locked CI Setup, 0.2.0 SHA-256 and a new evidence directory.'
+    throw '10B requires the locked CI Setup, 0.2.1 SHA-256 and a new evidence directory.'
 }
 if (!$upgrade -and ($PreviewSha256 -or $ProjectRoots.Count)) { throw 'Missing PreviewSetupPath.' }
 if (Test-Path -LiteralPath $MasterMusicUninstallKey) { throw 'Use a clean, isolated Windows test account.' }
@@ -80,7 +80,7 @@ try {
         $old = [pscustomobject]@{
             Setup = (Get-Item -LiteralPath $PreviewSetupPath).FullName
             Sha256 = $PreviewSha256
-            Version = '0.2.0'
+            Version = '0.2.1'
             Architecture = 'x64'
             RuntimeSha256 = $null
             Application = $null
@@ -105,7 +105,7 @@ try {
         Assert-Projects $before
         Invoke-InstalledSmoke $package.Application @('--reopen-upgrade', $receipt)
         Assert-Projects $before
-        Write-Host 'PASS: v0.2.0-beta to v0.2.1-beta preserved, reopened and rendered Schema 1.0 and 2.0 projects.'
+        Write-Host 'PASS: v0.2.1-beta to v0.2.2-beta preserved, reopened and rendered Schema 1.0 and 2.0 projects.'
         Invoke-DesktopChecks
     } else {
         Install-MasterMusicWindowsPackage $package $InstallDirectory

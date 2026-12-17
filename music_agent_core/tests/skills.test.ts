@@ -214,6 +214,10 @@ test("20 official skills fit the index and survive folding intact, references re
   const catalog = createTurnSkills(details, "写一首古典吉他曲和钢琴赋格");
   assert.ok(Buffer.byteLength(catalog.context) <= 2344);
   assert.equal(catalog.refs().length, 0);
+  const mix = createTurnSkills(details, "$clean-mixing-spatial");
+  assert.match(mix.context, /stem_audit.*预审计/s);
+  assert.match(mix.context, /input_trim_db.*gr_stats.*0 dB/s);
+  assert.doesNotMatch(mix.context, /form_audit|target_relative_rms_db|suggested_mix_deltas/);
   for (const skill of details) {
     const { id, body, bodySha256 } = skill;
     const markdown = readFileSync(join(root, id, "SKILL.md"), "utf8");

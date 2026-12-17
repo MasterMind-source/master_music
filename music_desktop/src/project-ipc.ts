@@ -21,6 +21,7 @@ import {
 } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { isMixerEdit } from "./mixer-edit";
 import { PreviewMedia } from "./media";
 import { app, clipboard, dialog, ipcMain, Notification, protocol, shell, type BrowserWindow, type IpcMainInvokeEvent } from "electron";
 import path from "node:path";
@@ -52,7 +53,8 @@ const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const runtimeSession = () => import(pathToFileURL(path.join(resources(), "session.mjs")).href);
 
 type Task = {
-  optimizeMix(config: ChatConfig, note: string, revision: number, signal: AbortSignal): Promise<MixResult>;
+  optimizeMix(config: ChatConfig, note: string, revision: number, signal: AbortSignal,
+    publish: (before: PreviewAudio, after: PreviewAudio) => { before_audio: string; after_audio: string }): Promise<MixResult>;
   mixerEdit(edit: MixerEdit, revision: number): Promise<void>;
   listenRefine(audio: NativeAudio, config: ChatConfig, options: RefineOptions, auto: boolean, run: string,
     signal: AbortSignal, report: (phase: Phase) => void, current: () => Promise<number>): Promise<Partial<RefineState>>;
@@ -557,6 +559,10 @@ export function installProjects(
   }
   async function run(id: string, op: string, args: unknown[], turn?: EnqueuedTurn) {
     if (closing) throw new Error("窗口已关闭");
+    if (op === "previewStatus" || op === "monoCheck") {
+      if (args.length !== 1 || typeof args[0] !== "string") throw Error("invalid_preview");
+      return op === "previewStatus" ? media.status(args[0], id) : media.monoCheck(args[0], id);
+    }
     if (op === "importProject") {
       const select = await dialog.showOpenDialog(window()!, {
         title: "选择包含 project.mproj.json 的 Lite 工程目录",
@@ -629,7 +635,8 @@ export function installProjects(
       const job = new AbortController();
       mixJobs.set(id, job);
       try {
-        return await task.optimizeMix(config, note, Number(revision), job.signal);
+        return await task.optimizeMix(config, note, Number(revision), job.signal,
+          (before, after) => media.issueMix(before, after, id));
       } finally {
         mixJobs.delete(id);
       }
@@ -1076,13 +1083,8 @@ export function installProjects(
     if (op === "clearSolo" && args.length === 1 && Number.isSafeInteger(args[0]))
       return task.clearSolo(Number(args[0]));
     if (op === "mixerEdit" && args.length === 2 && Number.isSafeInteger(args[1])) {
-      const edit = args[0] as MixerEdit;
-      if (!edit || !["master", "track", "return"].includes(edit.target) || !isScopeIdentifier(edit.id, 128) ||
-          (edit.target === "master" && edit.id !== "master") ||
-          ("effect" in edit ? !isScopeIdentifier(edit.effect?.effect_id, 64) :
-            !Number.isFinite(edit.gain_db) || edit.gain_db < -120 || edit.gain_db > 6))
-        throw Error("无效的调音台参数");
-      return task.mixerEdit(edit, Number(args[1]));
+      if (!isMixerEdit(args[0])) throw Error("无效的调音台参数");
+      return task.mixerEdit(args[0], Number(args[1]));
     }
     if (op === "sendLevel" && args.length === 4 && typeof args[0] === "string" &&
         typeof args[1] === "string" && args[1].length <= 128 && Number.isSafeInteger(args[3]) &&

@@ -1,11 +1,12 @@
 import type { PreviewAudio, ReferenceAudioType } from "./preview-file";
+import { monoPreview } from "./mono-preview";
 import { randomUUID } from "node:crypto";
 
 /** Media stays in this application session. URLs are scoped to their issuing task. */
 export class PreviewMedia {
   private registry = new Map<
     string,
-    { data: PreviewAudio; expires: number; taskId?: string; referenceType?: ReferenceAudioType; stem?: boolean; timer?: ReturnType<typeof setTimeout> }
+    { data: PreviewAudio; expires: number; taskId?: string; referenceType?: ReferenceAudioType; stem?: boolean; timer: ReturnType<typeof setTimeout> }
   >();
   private remove(key: string) {
     const entry = this.registry.get(key);
@@ -22,9 +23,44 @@ export class PreviewMedia {
     if (keys.length >= (stem ? 6 : referenceType ? 1 : 3)) this.remove(keys[0][0]);
     if (!(data instanceof Uint8Array)) data.retain();
     const lifetime = 3_600_000;
-    const timer = stem ? setTimeout(() => this.remove(key), lifetime).unref() : undefined;
+    const timer = setTimeout(() => this.remove(key), lifetime).unref();
     this.registry.set(key, { data, expires: Date.now() + lifetime, taskId, referenceType, stem, timer });
     return "master-media://preview/" + key;
+  }
+  issueMix(before: PreviewAudio, after: PreviewAudio, taskId: string) {
+    const before_audio = this.issue(before, taskId);
+    try {
+      return { before_audio, after_audio: this.issue(after, taskId) };
+    } catch (error) {
+      this.revoke(before_audio, taskId);
+      throw error;
+    }
+  }
+  private preview(url: string, taskId: string) {
+    const prefix = "master-media://preview/";
+    if (!url.startsWith(prefix)) return;
+    const key = url.slice(prefix.length);
+    const entry = this.registry.get(key);
+    if (!entry || entry.taskId !== taskId || entry.referenceType) return;
+    if (entry.expires <= Date.now()) {
+      this.remove(key);
+      return;
+    }
+    return entry.data;
+  }
+  status(url: string, taskId: string) {
+    return this.preview(url, taskId) ? "ready" : "preview_expired";
+  }
+  async monoCheck(url: string, taskId: string) {
+    const source = this.preview(url, taskId);
+    if (!source) return { status: "preview_expired" } as const;
+    const mono = await monoPreview(source);
+    try {
+      if (this.preview(url, taskId) !== source) return { status: "preview_expired" } as const;
+      return { status: "ready", url: this.issue(mono, taskId) } as const;
+    } finally {
+      if (!(mono instanceof Uint8Array)) mono.release();
+    }
   }
   clearPreviews(taskId: string) {
     for (const [key, entry] of this.registry)
@@ -44,7 +80,7 @@ export class PreviewMedia {
       id = url.pathname.slice(1),
       entry = this.registry.get(id);
     if (url.host !== "preview" || !entry) return new Response(null, { status: 404 });
-    if (entry.expires < Date.now()) {
+    if (entry.expires <= Date.now()) {
       this.remove(id);
       return new Response(null, { status: 404 });
     }

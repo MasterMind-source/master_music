@@ -2,6 +2,7 @@ use super::Effect;
 use std::collections::VecDeque;
 
 pub(super) struct Limiter {
+    pub(super) gr: super::GainReduction,
     detector: Option<crate::dsp::meter::Peak>,
     drive: f64,
     ceiling: f64,
@@ -31,6 +32,7 @@ impl Limiter {
             rounded
         };
         Self {
+            gr: super::GainReduction::default(),
             detector: None,
             drive: 10f64.powf(p["drive_db"] / 20.),
             ceiling: f64::from(safe_ceiling),
@@ -83,12 +85,18 @@ impl Limiter {
             let delayed = std::mem::replace(&mut self.delay[self.frame % lookahead], input);
             let mut output = delayed.map(|x| x * self.gain);
             let peak = output[0].abs().max(output[1].abs());
+            let mut applied = self.gain;
             if peak > knee {
                 // A narrow soft knee preserves the stereo image and bounds
                 // rounding error at the ceiling.
                 let over = peak - knee;
                 let safe_peak = knee + knee_width * (over / (over + knee_width));
-                output = output.map(|x| x * (safe_peak / peak));
+                let scale = safe_peak / peak;
+                output = output.map(|x| x * scale);
+                applied *= scale;
+            }
+            if self.gr.window.contains(&self.frame) && applied < 1. {
+                self.gr.add(-20. * applied.max(f64::MIN_POSITIVE).log10());
             }
             *sample = output.map(|x| x.clamp(-self.ceiling, self.ceiling) as f32);
             self.frame += 1;

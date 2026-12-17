@@ -52,6 +52,9 @@ pub fn dump(p: &Project) -> Value {
         })
         .collect();
     let mut out = json!({"schema_version":p.schema_version,"name":p.name,"sample_rate":p.sample_rate,"timeline":p.timeline,"master":p.master,"tracks":tracks});
+    if let Some(version) = &p.minimum_app_version {
+        out["minimum_app_version"] = json!(version);
+    }
     if let Some(slots) = &p.mix_buses {
         out["mix_buses"] = slots.clone();
     }
@@ -60,6 +63,7 @@ pub fn dump(p: &Project) -> Value {
 pub fn empty() -> Project {
     Project {
         commit_identity: None,
+        minimum_app_version: None,
         mix_buses: None,
         schema_version: "2.0".into(),
         session_id: "declarative".into(),
@@ -125,6 +129,7 @@ pub fn apply(
             "sound_pack_id",
             "session_id",
             "commit_identity",
+            "minimum_app_version",
             "revision",
             "dirty",
             "next_track_seq",
@@ -460,6 +465,13 @@ pub fn apply(
                 return err("invalid_drum_channel");
             }
         }
+    }
+    p.refresh_version();
+    if input
+        .get("minimum_app_version")
+        .is_some_and(|v| v != "0.2.2" || p.minimum_app_version.is_none())
+    {
+        return err("unsupported_app_version");
     }
     p.validate()?;
     Ok(p)

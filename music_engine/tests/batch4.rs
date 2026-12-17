@@ -401,3 +401,331 @@ fn saturation_requires_modern_schema_even_when_bypassed() {
     }
     assert_eq!(before, c.ok(json!({"op":"project_dump"})));
 }
+
+#[test]
+fn v022_parameters_are_optional_bounded_and_schema_scoped() {
+    for version in ["1.0", "2.0"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = Client::new(dir.path());
+        let d = c.ok(json!({"op":"discover"}));
+        assert_eq!(d["desktop_edit"]["version"], 1);
+        assert_eq!(d["desktop_edit"]["mix_v022_fx_v1"], true);
+        let caps = d["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|v| v["capability_id"] == "engine.mix.control")
+            .unwrap();
+        assert_eq!(caps["mix_v022_fx_v1"], true);
+        assert_eq!(caps["mix_v022"]["minimum_app_version"], "0.2.2");
+        assert_eq!(caps["saturation"]["minimum_app_version"], "0.2.1");
+        c.ok(json!({"op":"create","path":"project","schema_version":version}));
+        let id = c.track("audio");
+        let before = c.ok(json!({"op":"project_dump"}));
+        assert!(before["project"].get("minimum_app_version").is_none());
+        for bad in [json!(-24.01), json!(24.01), json!("0"), Value::Null] {
+            assert_ne!(
+                c.call(json!({"op":"mix_set","track_id":id,"input_trim_db":bad}))["status"],
+                "succeeded"
+            );
+            assert_ne!(
+                patch(
+                    &mut c,
+                    json!({"tracks":[{"track_id":id,"mix":{"input_trim_db":bad}}]})
+                )["status"],
+                "succeeded"
+            );
+        }
+        for bad in [json!(-0.01), json!(1.01), json!("NaN"), Value::Null] {
+            assert_eq!(c.call(json!({"op":"effect_attach","track_id":id,"effect_id":"compressor","parameters":{"blend":bad}}))["error_code"],"effect_parameter_range");
+        }
+        assert_ne!(
+            c.call(json!({"op":"mix_set","track_id":"master_bus","input_trim_db":0}))["status"],
+            "succeeded"
+        );
+        for body in [
+            json!({"master":{"input_trim_db":0}}),
+            json!({"master":{"mix":{"input_trim_db":1}}}),
+            json!({"returns":[{"bus_id":"aux","effects":[],"input_trim_db":1}]}),
+        ] {
+            assert_ne!(patch(&mut c, body)["status"], "succeeded");
+        }
+        if version == "1.0" {
+            assert_eq!(
+                patch(
+                    &mut c,
+                    json!({"tracks":[{"track_id":id,"mix":{"input_trim_db":0}}]})
+                )["error_code"],
+                "input_trim_requires_schema_2"
+            );
+            assert_eq!(
+                patch(
+                    &mut c,
+                    json!({"master":{"effects":[{"effect_id":"compressor","bypassed":true,"parameters":{"blend":1}}]}})
+                )["error_code"],
+                "effect_requires_schema_2"
+            );
+        }
+        assert_eq!(c.ok(json!({"op":"project_dump"})), before);
+        if version == "2.0" {
+            for db in [-24., 24.] {
+                c.ok(json!({"op":"mix_set","track_id":id,"input_trim_db":db}));
+                c.ok(json!({"op":"reopen"}));
+                assert_eq!(
+                    c.ok(json!({"op":"mix_get","track_id":id}))["mix"]["input_trim_db"],
+                    db
+                );
+            }
+        }
+    }
+}
+
+fn assert_gr(row: &Value, input: &[f32], output: &[f32]) {
+    assert_eq!(input.len(), output.len());
+    let mut peak = 0f64;
+    let mut sum = 0.;
+    for (&x, &y) in input.iter().zip(output) {
+        let db = -20. * (f64::from(y) / f64::from(x)).log10();
+        peak = peak.max(db);
+        sum += db;
+    }
+    let avg = sum / input.len() as f64;
+    assert!(peak > avg && avg > 0.);
+    assert!(
+        (row["peak_gr_db"].as_f64().unwrap() - peak).abs() < 0.00001,
+        "{row} expected {peak}"
+    );
+    assert!(
+        (row["avg_gr_db"].as_f64().unwrap() - avg).abs() < 0.00001,
+        "{row} expected {avg}"
+    );
+}
+
+#[test]
+fn v022_trim_before_inserts_parallel_pcm_and_local_gr_windows() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut c = Client::new(root);
+    c.create();
+    let id = track(&mut c, root, |i| {
+        [if i < 7000 {
+            0.95
+        } else if i < 8190 {
+            0.06
+        } else {
+            0.31
+        }; 2]
+    });
+    let window = |c: &mut Client, effects: Value| {
+        let receipt = patch(
+            c,
+            json!({"tracks":[{"track_id":id,"mix":{"input_trim_db":6.0},"effects":effects}]}),
+        );
+        assert_eq!(
+            receipt["result"]["tracks"][0]["mix"]["input_trim_db"], 6.0,
+            "{receipt}"
+        );
+        let out=c.ok(json!({"op":"export_wav","path":"out.wav","start_samples":8000,"end_samples":8999,"tail_seconds":0}));
+        (samples(&root.join("out.wav")), out["gr_stats"].clone())
+    };
+    let (dry, none) = window(&mut c, json!([]));
+    assert!(none.is_null());
+    assert_eq!(dry.len(), 999 * 2);
+    assert_eq!(dry[0], 0.06 * 10f32.powf(6. / 20.));
+    assert_eq!(dry[380], 0.31 * 10f32.powf(6. / 20.));
+    let mut comp =
+        json!({"effect_id":"compressor","parameters":{"threshold":-18.,"attack":0.1,"release":5.}});
+    let (wet, gr) = window(&mut c, json!([comp]));
+    assert_gr(&gr[0], &dry, &wet);
+    comp["parameters"]["blend"] = json!(1.);
+    assert_eq!(window(&mut c, json!([comp])), (wet.clone(), gr.clone()));
+    comp["parameters"]["blend"] = json!(0.5);
+    let (half, parallel) = window(&mut c, json!([comp]));
+    for ((x, y), z) in dry.iter().zip(&wet).zip(&half) {
+        assert_eq!(*z, x * 0.5 + y * 0.5);
+    }
+    assert_gr(&parallel[0], &dry, &half);
+    comp["parameters"]["makeup"] = json!(9.);
+    assert_eq!(window(&mut c, json!([comp])).1, parallel);
+    comp["parameters"]["blend"] = json!(0.);
+    let (zero, stats) = window(
+        &mut c,
+        json!([comp,{"effect_id":"compressor","bypassed":true},
+        {"effect_id":"compressor","parameters":{"enable":0}},{"effect_id":"limiter","bypassed":true},
+        {"effect_id":"limiter","parameters":{"enable":0}}]),
+    );
+    assert_eq!(zero, dry);
+    assert_eq!(stats.as_array().unwrap().len(), 5);
+    for (i, row) in stats.as_array().unwrap().iter().enumerate() {
+        assert_eq!(row["slot"], i);
+        assert_eq!(row["node_id"], id);
+        assert_eq!(row["peak_gr_db"], 0.);
+        assert_eq!(row["avg_gr_db"], 0.);
+    }
+
+    // Both the FIR and the lookahead straddle the block boundary and the crop.
+    let sat = json!({"effect_id":"saturation","parameters":{"drive_db":2.}});
+    let (saturated, _) = window(&mut c, json!([sat]));
+    let compressor =
+        json!({"effect_id":"compressor","parameters":{"threshold":-14.,"attack":0.1,"release":5.}});
+    let (compressed, stats) = window(&mut c, json!([sat, compressor]));
+    assert_gr(&stats[0], &saturated, &compressed);
+    let limit = json!({"effect_id":"limiter","parameters":{"ceiling_db":-10.,"release_ms":5.}});
+    let (limited, stats) = window(&mut c, json!([limit, sat, compressor]));
+    assert_eq!(stats[0]["slot"], 0);
+    assert_eq!(stats[1]["slot"], 2);
+    assert_gr(&stats[1], &saturated, &compressed);
+    assert_gr(&stats[0], &compressed, &limited);
+    let (once, _) = window(&mut c, json!([limit]));
+    let (twice, stats) = window(
+        &mut c,
+        json!([limit,{"effect_id":"limiter","parameters":{"ceiling_db":-12.,"release_ms":5.}}]),
+    );
+    assert_gr(&stats[0], &dry, &once);
+    assert_gr(&stats[1], &once, &twice);
+
+    // Swap equal pre/post gains. Only the input trim must drive the detector.
+    let fader = patch(
+        &mut c,
+        json!({"tracks":[{"track_id":id,"mix":{"input_trim_db":0.,"gain_db":6.},"effects":[compressor,limit]}]}),
+    );
+    assert_eq!(fader["status"], "succeeded");
+    let stem=c.ok(json!({"op":"export_stem","track_id":id,"path":"stem.wav","start_samples":8000,"end_samples":8999,"tail_seconds":0}));
+    assert!(
+        stem["gr_stats"][0]["peak_gr_db"].as_f64().unwrap() < gr[0]["peak_gr_db"].as_f64().unwrap()
+    );
+    assert!(stem["gr_stats"][1]["peak_gr_db"].as_f64().unwrap() > 0.);
+}
+
+#[test]
+fn v022_gr_omits_detector_only_tracks_and_private_returns() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Client::new(dir.path());
+    c.create();
+    let key = track(&mut c, dir.path(), |_| [0.95; 2]);
+    let program = track(&mut c, dir.path(), |_| [0.1; 2]);
+    let send = track(&mut c, dir.path(), |_| [0.001; 2]);
+    let comp = json!({"effect_id":"compressor","parameters":{"threshold":-30.,"attack":0.1}});
+    for muted in [true, false] {
+        let result = patch(
+            &mut c,
+            json!({"tracks":[
+            {"track_id":key,"mix":{"mute":muted},"effects":[{"effect_id":"limiter"}]},
+            {"track_id":program,"mix":{"solo":!muted},"effects":[comp,{"effect_id":"saturation"},comp]},
+            {"track_id":send,"mix":{"solo":!muted}}
+        ],"sends":[{"track_id":key,"bus_id":"aux","gain_db":0},{"track_id":send,"bus_id":"aux","gain_db":0}],
+        "returns":[{"bus_id":"aux","effects":[comp]}],
+        "sidechains":[{"source_id":"aux","target_id":program}],
+        "master":{"effects":[{"effect_id":"limiter"}]}}),
+        );
+        assert_eq!(result["status"], "succeeded", "{result}");
+        let out = c.ok(
+            json!({"op":"render_bundle","out_dir":"bundle","end_samples":8700,"tail_seconds":0}),
+        );
+        let rows = out["gr_stats"].as_array().unwrap();
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert!(out["master"]["metrics"]["active_ratio"].is_number());
+        assert_eq!(rows[0]["node_id"], "return:aux");
+        assert_eq!(rows[0]["peak_gr_db"], 0.);
+        assert_eq!(rows[1]["node_id"], program);
+        assert!(rows[1]["avg_gr_db"].as_f64().unwrap() > 0.);
+        assert_eq!(rows[2]["slot"], 2);
+        assert_eq!(rows[2]["avg_gr_db"], rows[1]["avg_gr_db"]);
+        assert_eq!(
+            rows[3],
+            json!({"node_id":"master","slot":0,"effect_id":"limiter","peak_gr_db":0.,"avg_gr_db":0.})
+        );
+    }
+}
+
+// Set HME_V021_BINARY to an independent v0.2.1-beta build for the cross-version gate.
+#[test]
+fn v022_version_follows_field_presence_and_old_engine_refuses_without_writes() {
+    use sha2::{Digest, Sha256};
+    use std::{fs, process::Command};
+    let old = std::env::var_os("HME_V021_BINARY");
+    let comp = json!({"effect_id":"compressor","parameters":{"blend":1.},"bypassed":true});
+    let cases = [
+        (
+            "trim",
+            json!({"tracks":[{"track_id":"a","mix":{"input_trim_db":0.}}]}),
+        ),
+        (
+            "track",
+            json!({"tracks":[{"track_id":"a","effects":[comp]}]}),
+        ),
+        (
+            "return",
+            json!({"mix_buses":{"returns":[{"bus_id":"aux","effects":[comp]}]}}),
+        ),
+        (
+            "master",
+            json!({"master":{"effects":[comp,{"effect_id":"saturation"}]}}),
+        ),
+    ];
+    for (name, project) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut c = Client::new(root);
+        c.create();
+        c.ok(json!({"op":"project_apply","project":project}));
+        c.ok(json!({"op":"save"}));
+        c.ok(json!({"op":"reopen"}));
+        let dump = c.ok(json!({"op":"project_dump"}))["project"].take();
+        assert_eq!(dump["minimum_app_version"], "0.2.2");
+        let file = root.join("one.json");
+        fs::write(&file, dump.to_string()).unwrap();
+        let cli = |bin: &Path| {
+            let out = Command::new(bin)
+                .current_dir(root)
+                .arg("validate")
+                .arg(&file)
+                .output()
+                .unwrap();
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()
+        };
+        assert_eq!(
+            cli(Path::new(env!("CARGO_BIN_EXE_music-engine")))["status"],
+            "succeeded"
+        );
+        drop(c);
+        let native = root.join("project/project.mproj.json");
+        let on_disk: Value = serde_json::from_slice(&fs::read(&native).unwrap()).unwrap();
+        assert_eq!(on_disk["minimum_app_version"], "0.2.2");
+        if let Some(binary) = old.as_deref() {
+            let mut old = Client::with_binary(root, binary.as_ref(), &[]);
+            let d = old.ok(json!({"op":"discover"}));
+            assert_eq!(d["desktop_edit"]["saturation_fx_v1"], true);
+            assert!(d["desktop_edit"].get("mix_v022_fx_v1").is_none());
+            let digest = |p: &Path| format!("{:x}", Sha256::digest(fs::read(p).unwrap()));
+            let snapshot = || (digest(&file), digest(&native));
+            let before = snapshot();
+            for _ in 0..2 {
+                let single = cli(binary.as_ref());
+                let directory = old.call(json!({"op":"open","path":"project"}));
+                assert_eq!(single["error_code"], "invalid_project_fields", "{single}");
+                assert_eq!(directory["error_code"], "invalid_project", "{directory}");
+                assert_eq!(snapshot(), before);
+                assert_eq!(fs::read_dir(root.join("project")).unwrap().count(), 1);
+            }
+            eprintln!(
+                "{name} v0.2.1 refused twice, unchanged SHA-256 (single, directory) {before:?}"
+            );
+            // Also verify the fields themselves fail closed on a hand-written project.
+            fs::write(&file, project.to_string()).unwrap();
+            let raw = digest(&file);
+            assert_ne!(cli(binary.as_ref())["status"], "succeeded");
+            assert_eq!(digest(&file), raw);
+        }
+        let mut c = Client::new(root);
+        c.ok(json!({"op":"open","path":"project"}));
+        c.ok(json!({"op":"project_apply","project":{"master":{"effects":[{"effect_id":"saturation","bypassed":true}]}}}));
+        assert_eq!(
+            c.ok(json!({"op":"session_summary"}))["minimum_app_version"],
+            "0.2.1"
+        );
+        assert!(c.ok(json!({"op":"project_dump"}))["project"]
+            .get("minimum_app_version")
+            .is_none());
+    }
+}

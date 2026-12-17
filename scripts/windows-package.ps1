@@ -27,7 +27,7 @@ function Get-MasterMusicWindowsPackage(
 ) {
     $desktop = Join-Path $Root 'music_desktop'
     $version = (Get-Content -LiteralPath (Join-Path $desktop 'package.json') -Raw | ConvertFrom-Json).version
-    if ($version -cne '0.2.1') { throw 'Unexpected desktop release version.' }
+    if ($version -cne '0.2.2') { throw 'Unexpected desktop release version.' }
     if ($SetupPath) {
         $arch = 'x64'
         if ($ExpectedSha256 -notmatch '^[a-fA-F0-9]{64}$') { throw 'Supply the locked CI installer SHA-256.' }

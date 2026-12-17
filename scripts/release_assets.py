@@ -13,18 +13,18 @@ import sys
 import tempfile
 from zipfile import ZipFile
 
-VERSION = "0.2.1"
-TAG = "v0.2.1-beta"
+VERSION = "0.2.2"
+TAG = "v0.2.2-beta"
 FILES = {
-    "windows": "Master-Music-0.2.1-win-x64-Setup.exe",
-    "macos": "Master-Music-0.2.1-macos-arm64.zip",
-    "debian": "master-music-desktop_0.2.1_amd64.deb",
-    "fedora": "master-music-desktop-0.2.1-1.fc43.x86_64.rpm",
+    "windows": "Master-Music-0.2.2-win-x64-Setup.exe",
+    "macos": "Master-Music-0.2.2-macos-arm64.zip",
+    "debian": "master-music-desktop_0.2.2_amd64.deb",
+    "fedora": "master-music-desktop-0.2.2-1.fc43.x86_64.rpm",
 }
 MANIFEST = "windows-manifest.json"
 SUMS = "SHA256SUMS.txt"
 UPLOAD = Path("upload")
-NOTES = """Master Music v0.2.1-beta (0.2.1) — testing builds.
+NOTES = """Master Music v0.2.2-beta (0.2.2) — testing builds.
 Windows Setup is unsigned. macOS has no Developer ID signature or notarization
 (an ad-hoc signature is not publisher authentication). DEB and RPM are unsigned.
 Verify package integrity against SHA256SUMS.txt. Windows bundles GPLv3 FFmpeg

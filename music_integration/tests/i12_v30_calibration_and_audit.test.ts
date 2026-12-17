@@ -166,7 +166,7 @@ test('stem audit removes its exclusive directory when cancellation arrives durin
       session_id: 'cancel-session', revision: 4, dirty: false,
       timeline: { bpm: 120, numerator: 4, denominator: 4, sample_rate: 48000 },
       tracks: [{
-        track_id: 'lead', name: 'Lead', kind: 'midi',
+        track_id: 'lead', name: 'Lead', kind: 'midi', role: 'lead',
         sound_binding: { sound_id: 'sf2.fluidr3_gm', preset_id: 'gm.flute', midi_channel: 0 },
         notes: [note(72, 0, 4)], cc: [], beat_range: { start: 0, end: 4 },
       }],
@@ -185,6 +185,7 @@ test('stem audit removes its exclusive directory when cancellation arrives durin
     (error: any) => error instanceof IntegrationError && error.code === 'audit_cancelled',
   );
   assert.equal(exported, true);
+  assert.equal((service as any).roleMaps.size, 0);
   assert.deepEqual(await fs.readdir(path.join(workspace, '.tmp_stem_audit')), []);
 });
 
@@ -450,6 +451,7 @@ test('stem audit scans 14 stems individually, keeps factual metrics separate and
   };
   let antiphase = false, cancel: AbortController | undefined;
   let exported = 0, scanned = 0;
+  const files = new Set<string>();
   const scannedBuffers: WeakRef<Buffer>[] = [];
   const readFile = fs.readFile.bind(fs);
   const originalReadFile = fs.readFile;
@@ -477,6 +479,9 @@ test('stem audit scans 14 stems individually, keeps factual metrics separate and
         }
         exported++;
       }
+      assert.match(path.basename(body.path), /^(master|track|extra)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.wav$/);
+      assert.ok(!files.has(path.basename(body.path)));
+      files.add(path.basename(body.path));
       await fs.writeFile(body.path, stereo(body.track_id === 'track-1' ? 0.01 : 0.2,
         antiphase ? -1 : 1, antiphase ? 0.5 : 0.1));
       if (exported === 12) cancel?.abort();
@@ -492,6 +497,8 @@ test('stem audit scans 14 stems individually, keeps factual metrics separate and
   assert.ok(first.section_loudness.sections.length > 0);
   assert.ok(first.stems.some((stem: any) => stem.crest_factor_db > 0 && stem.phase_correlation === 1));
   assert.equal(first.master_audio.stereo_width, 0);
+  assert.equal(first.master_audio.phase_correlation, 1);
+  assert.ok(first.master_audio.crest_factor_db > 0);
   for (const key of ['k_weighted_lufs', 'spectral_centroid_hz']) assert.equal(typeof first.master_audio[key], 'number');
   assert.equal(Object.keys(first.master_audio.spectrum_bands).length, 6);
   for (const stem of first.stems) {

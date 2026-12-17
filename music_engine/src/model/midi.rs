@@ -324,6 +324,7 @@ mod tests {
     fn validates_bend_bounds_and_project_budget() {
         let mut project = Project {
             commit_identity: None,
+            minimum_app_version: None,
             mix_buses: None,
             schema_version: "1.0".into(),
             session_id: "test".into(),

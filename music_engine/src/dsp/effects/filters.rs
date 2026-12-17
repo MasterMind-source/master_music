@@ -168,3 +168,51 @@ impl Eq {
         }
     }
 }
+
+#[test]
+fn desktop_eq_response_vectors() {
+    use serde_json::Value;
+    let cases: Value = serde_json::from_str(include_str!(
+        "../../../../contracts/engine-integration/eq-response.json"
+    ))
+    .unwrap();
+    for case in cases["cases"].as_array().unwrap() {
+        let rate = case["rate"].as_u64().unwrap() as u32;
+        let mut effect = Effect::insert_value(&case["effect"]).unwrap();
+        // The UI mask removes an entire band, including gain-independent types.
+        if let Some(mask) = case["bypass"].as_array() {
+            for prefix in mask {
+                let prefix = prefix.as_str().unwrap();
+                if matches!(prefix, "hp" | "lp") {
+                    effect.set(&format!("{prefix}_freq"), 0.).unwrap();
+                } else {
+                    effect.set(&format!("{prefix}_type"), 1.).unwrap();
+                    effect.set(&format!("{prefix}_gain"), 0.).unwrap();
+                }
+            }
+        }
+        let eq = Eq::new(&effect, rate);
+        let frequencies = cases["hz"].as_array().unwrap();
+        let expected = case["db"].as_array().unwrap();
+        assert_eq!(frequencies.len(), expected.len());
+        for (hz, reference) in frequencies.iter().zip(expected) {
+            let w = std::f64::consts::TAU * hz.as_f64().unwrap() / f64::from(rate);
+            // Factor out exp(-jw) and evaluate each section's magnitude.
+            let magnitude =
+                |x: f64, y: f64, z: f64| ((x + z) * w.cos() + y).hypot((x - z) * w.sin());
+            let mut gain = f64::from(eq.gain);
+            for f in &eq.filters {
+                gain *= magnitude(f.b[0], f.b[1], f.b[2]) / magnitude(1., f.a[0], f.a[1]);
+            }
+            let db = if super::active(&effect) {
+                20. * gain.log10()
+            } else {
+                0.
+            };
+            assert!(
+                (db - reference.as_f64().unwrap()).abs() < 1e-6,
+                "{case} at {hz}: {db}"
+            );
+        }
+    }
+}

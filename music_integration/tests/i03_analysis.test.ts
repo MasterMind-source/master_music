@@ -312,3 +312,29 @@ test('stem signal measures active windows separately from the integrated audit s
   assert.equal(empty.spectral_centroid_hz, null);
   assert.equal(empty.stereo_width, 0);
 });
+
+test('Hann band powers use window energy, channel and frame means before the dB conversion', () => {
+  const rate = 48000;
+  const stem = (samples: number[], gains = [1]) => analyzeStemSignal(
+    makePcm16Wav(rate, samples, gains.length, i => gains[i]!),
+    { note_count: 1, planned_tacet: false, windows_seconds: [[0, samples.length / rate]] });
+  const near = (actual: number, expected: number) =>
+    assert.ok(Math.abs(actual - expected) < 0.03, `${actual} dBFS vs ${expected} dBFS`);
+  const silence = stem(Array(4096).fill(0));
+  assert.deepEqual(Object.values(silence.spectrum_bands_dbfs), Array(6).fill(-120));
+  assert.equal(silence.spectral_tilt_db, null);
+  for (const n of [1024, 4096, 16384]) {
+    const sine = makeSine(rate, n / rate, 1500, 0.5);
+    near(stem(sine).spectrum_bands_dbfs.mid, 10 * Math.log10(0.125));
+    near(stem(sine, [1, -1]).spectrum_bands_dbfs.mid, 10 * Math.log10(0.125));
+    near(stem(sine, [1, 0]).spectrum_bands_dbfs.mid, 10 * Math.log10(0.0625));
+  }
+  const samples = [4, 12, 32, 128, 256, 768].map((bin, i) =>
+    makeSine(rate, 8192 / rate, bin * rate / 4096, i < 4 ? 0.125 : 0.0625));
+  const facts = stem(samples[0]!.map((_, i) => samples.reduce((sum, wave) => sum + wave[i]!, 0)));
+  assert.deepEqual(Object.keys(facts.spectrum_bands_dbfs), ['sub', 'low', 'low_mid', 'mid', 'presence', 'air']);
+  Object.values(facts.spectrum_bands_dbfs).forEach((db, i) =>
+    near(db, 10 * Math.log10((i < 4 ? 0.125 : 0.0625) ** 2 / 2)));
+  near(facts.spectral_tilt_db!, 10 * Math.log10(0.25));
+  assert.ok(Math.abs(Object.values(facts.spectrum_bands).reduce((x, y) => x + y) - 1) < 1e-6);
+});

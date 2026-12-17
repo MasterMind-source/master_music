@@ -11,14 +11,25 @@ pub use timeline::Timeline;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Mix {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "trim_db"
+    )]
+    pub input_trim_db: Option<f64>,
     pub gain_db: f64,
     pub pan: f64,
     pub mute: bool,
     pub solo: bool,
 }
+// An omitted trim is unity. Explicit null must not silently clear a saved trim.
+fn trim_db<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    f64::deserialize(d).map(Some)
+}
 impl Default for Mix {
     fn default() -> Self {
         Self {
+            input_trim_db: None,
             gain_db: 0.,
             pan: 0.,
             mute: false,
@@ -28,7 +39,9 @@ impl Default for Mix {
 }
 impl Mix {
     pub fn public(&self) -> Value {
-        json!({"gain_db":self.gain_db,"gain_linear":10f64.powf(self.gain_db/20.),"pan":self.pan,"mute":self.mute,"solo":self.solo})
+        let mut mix = serde_json::to_value(self).unwrap();
+        mix["gain_linear"] = json!(10f64.powf(self.gain_db / 20.));
+        mix
     }
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -163,6 +176,8 @@ impl Track {
 pub struct Project {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_identity: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minimum_app_version: Option<String>,
     pub schema_version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mix_buses: Option<Value>,
@@ -240,6 +255,48 @@ pub fn schema(value: Option<&Value>, default: &str) -> Res<String> {
     }
 }
 impl Project {
+    pub fn required_version(&self) -> Option<&'static str> {
+        if self.tracks.iter().any(|t| t.mix.input_trim_db.is_some()) {
+            return Some("0.2.2");
+        }
+        let mut version = None;
+        let mut check = |id: &str, blend: bool| match crate::dsp::effects::canonical(id) {
+            "compressor" if blend => version = Some("0.2.2"),
+            "saturation" if version.is_none() => version = Some("0.2.1"),
+            _ => {}
+        };
+        for e in self
+            .tracks
+            .iter()
+            .flat_map(|t| &t.effects)
+            .chain(&self.master.effects)
+        {
+            check(&e.effect_id, e.parameters.contains_key("blend"));
+        }
+        if let Some(buses) = &self.mix_buses {
+            for e in buses["returns"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|bus| bus["effects"].as_array().into_iter().flatten())
+            {
+                check(
+                    e["effect_id"].as_str().unwrap_or_default(),
+                    e["parameters"].get("blend").is_some(),
+                );
+            }
+        }
+        version
+    }
+
+    // Earlier releases had no serialized version marker, including saturation.
+    pub fn refresh_version(&mut self) {
+        self.minimum_app_version = self
+            .required_version()
+            .filter(|v| *v == "0.2.2")
+            .map(str::to_owned);
+    }
+
     pub fn track(&self, id: &str) -> Res<&Track> {
         self.tracks
             .iter()
@@ -262,9 +319,19 @@ impl Project {
         if self.session_id.is_empty() || !(8000..=192000).contains(&self.sample_rate) {
             return err("invalid_project");
         }
+        if self.master.input_trim_db.is_some() {
+            return err("input_trim_requires_track");
+        }
+        if self
+            .minimum_app_version
+            .as_deref()
+            .is_some_and(|v| Some(v) != self.required_version())
+        {
+            return err("unsupported_app_version");
+        }
         midi::validate_pitch_bends(self)?;
         self.timeline.validate()?;
-        crate::dsp::effects::validate_chain(&self.master.effects)?;
+        crate::dsp::effects::validate_chain(&self.master.effects, self.schema_version == "2.0")?;
         let mut tids = std::collections::HashSet::new();
         let mut nids = std::collections::HashSet::new();
         for m in std::iter::once(&self.master.mix).chain(self.tracks.iter().map(|t| &t.mix)) {
@@ -278,6 +345,14 @@ impl Project {
         }
         let mut clip_ids = std::collections::HashSet::new();
         for t in &self.tracks {
+            if let Some(trim) = t.mix.input_trim_db {
+                if self.schema_version != "2.0" {
+                    return err("input_trim_requires_schema_2");
+                }
+                if !(-24.0..=24.0).contains(&trim) {
+                    return err("invalid_input_trim_db");
+                }
+            }
             if !t.clips.is_empty()
                 && (t.kind != "midi"
                     || !t.notes.is_empty()
@@ -289,7 +364,7 @@ impl Project {
             {
                 return err("invalid_clip");
             }
-            crate::dsp::effects::validate_chain(&t.effects)?;
+            crate::dsp::effects::validate_chain(&t.effects, self.schema_version == "2.0")?;
             let mut lanes = std::collections::HashSet::new();
             for a in &t.automation {
                 a.validate()?;

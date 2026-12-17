@@ -698,7 +698,10 @@ export function createRequestStream(
                 if (finalText) text = text.slice(0, checkpoint.textLength) + finalText;
                 throw Error("model_output_limit");
               }
-              if (!result.content?.some(p => p.type === "toolCall" || p.type === "text" && p.text?.trim()))
+              // A normally completed mix may omit commentary. Keep transport
+              // failures, truncation and aborted streams fatal to the candidate.
+              if (!(message.mixOnly && result.stopReason === "stop") &&
+                  !result.content?.some(p => p.type === "toolCall" || p.type === "text" && p.text?.trim()))
                 throw Error("model_empty_response");
               if (measured)
                 calibration = Math.max(
@@ -931,7 +934,7 @@ process.on("message", async (m) => {
       finishTurn: ({ message, toolResults }, signal) => {
         const style = resolveReplyStyle(m.replyStyle);
         if (++steps !== 1 || (style !== "producer" && style !== "concise") ||
-            m.readOnly || m.hasActiveSkills || m.history.interruptedWrite ||
+            m.mixOnly || m.readOnly || m.hasActiveSkills || m.history.interruptedWrite ||
             (m.history.lastTurnOutcome && m.history.lastTurnOutcome.status !== "completed") ||
             plannedCorrection || agent.hasQueuedMessages() || cancelled || signal?.aborted ||
             toolResults.length !== 1 || toolResults[0].isError || !lastResult || lastResult.isError ||
@@ -944,7 +947,7 @@ process.on("message", async (m) => {
       initialState: {
         model,
         systemPrompt: m.mixOnly
-          ? "你是混音师。仅按用户方向优化当前候选混音，尊重锁定和现有处理。允许 music_inspect 检查、music_skill 加载技能、music_mix 调整，music_batch 内也只允许检查和混音。禁止修改音符、CC、音源、时间线和保存。混音保留真峰余量，须低于 -0.3 dBTP。没有收到音频，不要声称听过。"
+          ? "你是混音师。仅按用户方向优化当前候选混音，尊重锁定和现有处理。允许 music_inspect 检查、music_skill 加载技能、music_mix 调整，music_batch 内也只允许检查和混音。禁止修改音符、CC、音源、时间线和保存。根据宿主提供的客观证据和用户方向判断，缺项可用 music_inspect 补查。零尾音预审计不能代替宿主独立的全尾音验峰，提交须低于 -0.3 dBTP。没有收到音频，不要声称听过。结束时用一两句通俗中文说明调整原因或为何保持原样，不要声称已提交。"
           : m.refining
           ? "你是候选工程的音乐编辑。仅针对已验证的听审问题使用工具做最小修改，遵守锁和用户指引。未听区间不得推断听感。只能检查和暂存编辑，禁止存盘、导出、撤销、生命周期操作或自行提交。完成后简短说明。"
           : systemPrompt(m.replyStyle, false, m.readOnly, m.config.ptc !== false,
@@ -991,8 +994,12 @@ process.on("message", async (m) => {
       if (m.timing) send({ type: "timing", stage: "gain-confirmed-locally", metrics: {} });
       send({ type: "delta", text: delta });
     }
+    const last = current.at(-1);
+    const mixReason = m.mixOnly && last?.role === "assistant" && !last.content.some(c => c.type === "toolCall")
+      ? last.content.filter(c => c.type === "text").map(c => c.text).join(" ").trim().slice(0, 500) : "";
     send({
       ...terminal,
+      ...(m.mixOnly && { mixReason }),
       failure,
       type: cancelled ? "aborted" : failure ? "failure" : "done",
       current: current.length ? current : [user],

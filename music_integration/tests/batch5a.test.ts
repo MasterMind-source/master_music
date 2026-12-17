@@ -166,3 +166,38 @@ test('later staged edits do not rewrite the original operation receipt', async (
   await assert.rejects(call('music_arrange', edit, { ...view, candidate_revision: 2 }), /operation_id_conflict/);
   assert.deepEqual((await read()).tracks, []);
 });
+
+test('nested validation retains leaf details, candidate rolls back, empty batch commits no change', async t => {
+  const { call, read, begin, service } = await fixture(t);
+  const before = await read();
+  assert.equal(before.mix_v022_fx_v1, true);
+  const invalid = { op: 'music_mix', track_id: 'track', input_trim_db: 25 };
+  const nested = { op: 'music_batch', steps: [invalid] };
+  const ordinary = await call('music_batch', { steps: [nested] });
+  assert.equal(ordinary.partial_failure, true);
+  assert.deepEqual(ordinary.step_path, [0, 0]);
+  assert.equal(ordinary.original_error_code, 'invalid_tool_arguments');
+  assert.deepEqual(ordinary.field_path, ['input_trim_db']);
+  assert.deepEqual(ordinary.validation_details, ordinary.steps[0].response.steps[0].response.details);
+
+  const view = await begin();
+  await assert.rejects(call('music_batch', { stop_on_error: false, steps: [
+    { op: 'music_arrange', action: 'create_track', name: 'temporary', kind: 'midi' }, nested,
+  ] }, view), error => {
+    const response = service.errorResponse(error);
+    assert.equal(response.error_code, 'candidate_step_failed');
+    assert.deepEqual(response.details, { failed_step_index: 1, step_path: [1, 0],
+      original_error_code: 'invalid_tool_arguments', field_path: ['input_trim_db'],
+      validation_details: [{ path: ['input_trim_db'], code: 'too_big' }] });
+    return true;
+  });
+  await assert.rejects(read(view), /invalid_txn_id/);
+  assert.deepEqual(await read(), before);
+  const empty = await begin();
+  const result = await call('music_batch', { steps: [] }, empty);
+  assert.equal(result.candidate_revision, 0);
+  const receipt = await call('music_inspect', {}, { ...empty, transaction: 'txn_commit' });
+  assert.equal(receipt.no_op, true);
+  assert.equal(receipt.revision, before.revision);
+  assert.deepEqual((await read()).edit_history, before.edit_history);
+});

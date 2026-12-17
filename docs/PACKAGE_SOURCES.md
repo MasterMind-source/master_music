@@ -1,12 +1,24 @@
-# 0.2.1 安装包来源
+# Master Music 安装包与素材来源
 
-`v0.2.1-beta` 的[四个平台安装包](../README.md#下载与开始)均使用包版本 `0.2.1`。发布校验以安装包文件的 SHA-256 为准。GitHub Actions 外层归档的摘要仅用于传输校验。Windows CI 归档另含 `windows-manifest.json`，记录安装包文件名、版本、架构、AppId、安装包和运行时清单的 SHA-256。
+[下载表](../README.md#下载与开始)对应 [发布清单](../scripts/release_assets.py)中的 `v0.2.2-beta`，四个平台安装包的版本均为 `0.2.2`。混音功能见[图文手册](USER_MANUAL.md#4-编曲混音与导出)。安装包版本、工程最低版本和工程 Schema 分别核对。
 
-桌面运行时使用 [Electron 44.12.2](https://github.com/electron/electron/releases/tag/v44.12.2)。安装后的 `resources/runtime/runtime-manifest.json` 记录运行资源、技能文件摘要与 JavaScript 组件。
+## 核对安装包与运行资源
 
-本版加入音轨、Return 和 Master 的 FX 微调、整轨混音锁与受限 AI 混音优化。引擎在提交 AI 混音前检查含尾音的全曲真峰值。工程格式保持 Schema 2.0，含软饱和（`saturation`）的工程最低需要 **0.2.1**，旁通仍有此要求。0.2.0 拒开且不覆盖原文件。Schema 1.0 工程显式禁用 `saturation`。
+- 下载后按预发行页的 `SHA256SUMS.txt` 核对安装包文件本身。GitHub Actions 外层归档摘要只用于传输校验。Windows CI 归档另含 `windows-manifest.json`，记录文件名、版本、架构、AppId、安装包和运行时清单的 SHA-256。
+- 桌面运行时使用 [Electron 44.12.2](https://github.com/electron/electron/releases/tag/v44.12.2)，版本见[桌面依赖](../music_desktop/package.json)。安装后的 `resources/runtime/runtime-manifest.json` 记录运行资源、技能摘要与 JavaScript 组件。
+- [官方技能摘要清单](../music_desktop/scripts/skill-resources.mjs)按 0.2.0、0.2.1、0.2.2 分别固定 20 份技能。0.2.2 相对 0.2.1 更新了[清透混音技能](../music_agent_core/skills/clean-mixing-spatial/SKILL.md)，下方 10 份参考曲风的原始 MIDI 摘要与技能文件摘要用途不同。
+- Windows 的[原位升级示例](../music_desktop/README.md#测试与打包)覆盖 0.2.1 到 0.2.2。验收时按版本核对技能，检查 Schema 1.0 夹具和默认 2.0 工程能否重开并离线渲染出非静音音频，同时比对原文件长度和摘要。
 
-Windows 原位升级以 `v0.2.0-beta` 为起点。验收时按版本分别核对 [20 份官方技能的固定 SHA-256](../music_desktop/scripts/skill-resources.mjs)，并检查旧版的 Schema 1.0 夹具和默认 2.0 工程均可重开、离线渲染出非静音音频且原文件摘要不变。
+## 工程兼容性
+
+新工程仍使用 Schema 2.0。交接工程前，请按**已写入的字段**核对 `minimum_app_version`。协作者还在用旧版时，先保留原工程副本，或交付[同起点的 MIDI 和分轨](USER_MANUAL.md#导出当前工程)。
+
+| 工程内容 | 最低应用版本与限制 |
+| --- | --- |
+| [软饱和](../contracts/engine-integration/CANDIDATE_MIX.md#021-批次-3-增量) `saturation`，未使用新版输入增益或并行压缩 | 最低 0.2.1，旁通也一样。0.2.0 拒绝打开且不覆盖原文件。 |
+| [输入增益或并行压缩](../contracts/engine-integration/CANDIDATE_MIX.md#022-批次-1a) | 显式写入音轨 `input_trim_db` 或压缩器 `blend` 后最低 0.2.2。即使写入 0 dB、全湿或处于旁通状态，0.2.1 仍会拒开。其他效果原有的 `blend` 不触发这一要求。 |
+
+Schema 1.0 禁用软饱和及上述两个新字段。新调音台的[效果器编辑](USER_MANUAL.md#效果器与信号流)、[离线 GR 统计](../contracts/engine-integration/CANDIDATE_MIX.md#离线增益衰减)与[混音结果试听](USER_MANUAL.md#试听和撤销)使用本地引擎和桌面播放器。AI 混音优化发送摘要与计量，不发送音频。[提交前的真峰值检查](../contracts/integration-agent/DESKTOP_EDITS.md#022-批次-2--ai-混音优化回执)覆盖全曲及完整自然尾音，要求 `< -0.3 dBTP`。
 
 ## Rust Lite 引擎（LGPL-2.1-or-later）
 

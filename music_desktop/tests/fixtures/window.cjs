@@ -44,7 +44,7 @@ async function checkNativeAudioIPC(js, task, { wait, click, closeReference, open
             });
             return invokeTool(res, "mix-fixture", "music_mix", {
               action: "mix_composite", master: { gain_db: -15 },
-              tracks: [{ track_id: refineTrack, mix: { pan: 0.23 } }],
+              tracks: [{ track_id: refineTrack, mix: { pan: 0.23 }, effects: [{ effect_id: "compressor", parameters: { threshold: -30 } }] }],
             });
           }
           assertRefineTools(body.tools);
@@ -194,7 +194,7 @@ async function checkNativeAudioIPC(js, task, { wait, click, closeReference, open
     assert.deepEqual(restored.tracks,before.tracks);
     assert.equal(restored.revision,before.revision+2);
     assert.ok(await js("[...document.querySelectorAll('.bar .listen-controls button')].some(b=>b.disabled && b.textContent.includes('无法撤销'))"));
-    const ab = "document.querySelector('.mixer-panel .mix-result button')";
+    const ab = "document.querySelector('.mixer-panel .mix-history')";
     const launch = async (mode, source) => {
       mixMode = mode;
       await wait(`document.querySelector('${source} .mix-optimize')?.disabled === false`);
@@ -218,25 +218,74 @@ async function checkNativeAudioIPC(js, task, { wait, click, closeReference, open
     for (const label of ["LUFS", "LRA", "dBTP"]) {
       assert.ok(await js(`[...document.querySelectorAll('.mix-readings > div')].every(r => r.textContent.includes('${label}'))`));
     }
+    const audio = "document.querySelector('.playback-strip audio')";
+    const a = "document.querySelector('.mix-preview [data-side=before]')";
+    const b = "document.querySelector('.mix-preview [data-side=after]')";
+    const align = "document.querySelector('.mix-preview input')";
+    const mono = "document.querySelector('.mono-check')";
+    assert.ok(await js(align + ".checked && !" + align + ".disabled"));
+    assert.ok(await js("document.querySelector('.mixer-channel[data-changed] .fx-slot[data-changed][data-effect=compressor]') !== null"));
+    for (const fact of [refineTrack, "模型说明", "effects", "0.23", "compressor", "GR"])
+      assert.ok(await js("document.querySelector('.mix-facts')?.textContent.includes(" + JSON.stringify(fact) + ")"), fact);
+    await js(a + ".click()");
+    await wait(audio + "?.readyState >= 2 && !" + audio + ".paused && " + a + ".ariaPressed === 'true'");
+    const source = await js(audio + ".src");
+    const attenuated = await js(audio + ".volume");
+    await js(align + ".click()");
+    const volume = await js(audio + ".volume");
+    assert.ok(attenuated > 0 && attenuated < volume);
+    await js(align + ".click()");
+    await js(audio + ".currentTime = 0.4");
+    await js(b + ".click()");
+    await wait(`${b}.ariaPressed === 'true' && ${audio}?.readyState >= 2 && !${audio}.paused && ${audio}.currentTime >= 0.4`);
+    assert.notEqual(await js(audio + ".src"), source);
+    assert.equal(await js(audio + ".volume"), volume);
+    assert.ok(await js(audio + ".currentTime < 1.2"));
+    await js(`${audio}.pause(); ${audio}.currentTime = 0.3`);
+    await js(a + ".click()");
+    const paused = `${audio}?.readyState >= 2 && ${audio}.paused && Math.abs(${audio}.currentTime - 0.3) < 0.02`;
+    await wait(`${a}.ariaPressed === 'true' && ${paused}`);
+    assert.equal(await js(audio + ".volume"), attenuated);
+    await js(mono + ".click()");
+    await wait(`${mono}?.ariaPressed === 'true' && ${paused}`);
+    assert.notEqual(await js(audio + ".src"), source);
+    await js(mono + ".click()");
+    await wait(`${mono}?.ariaPressed === 'false' && ${paused}`);
+    assert.equal(await js(audio + ".src"), source);
+    assert.deepEqual(await call("return d.summary(id)"), mixed);
+    // A, B and Mono now occupy the three ordinary slots. Evict each stereo URL in turn.
+    await call("await d.renderUrl(id, 0, 1)");
+    await js(a + ".click()");
+    await wait(a + ".disabled && " + a + ".textContent.includes('试听已过期')");
+    assert.equal(await js(b + ".disabled"), false);
+    await call("await d.renderUrl(id, 0, 1)");
+    await js(b + ".click()");
+    await wait(b + ".disabled && " + b + ".textContent.includes('试听已过期')");
+    assert.equal(await js(ab + ".disabled"), false);
     await js(ab + ".click()");
     await wait(ab + "?.textContent.includes('切回混音版')");
     const back = await call("return d.summary(id)");
     assert.equal(back.edit_history.redo_group_id, group);
     assert.deepEqual(back.tracks, before.tracks);
-    await js("document.querySelector('.transcript-content .mix-result button').click()");
+    await js("document.querySelector('.transcript-content .mix-history').click()");
     await wait(ab + "?.textContent.includes('切换原版')");
     const again = await call("return d.summary(id)");
     assert.equal(again.edit_history.undo_group_id, group);
     assert.equal(again.revision, mixed.revision + 2);
     // A different edit invalidates the card, even after ordinary undo exposes the same group.
     await call(`return d.gain(id, ${JSON.stringify(refineTrack)}, -8, ${again.revision})`);
-    await wait("!document.querySelector('.mix-result button') && document.querySelector('.mixer-channel output')?.textContent === '-8.0 dB'");
+    await wait("!document.querySelector('.mix-history') && document.querySelector('.mixer-channel input[aria-label$=增益]')?.value === '-8'");
     await click("撤销");
     await wait(`(async()=> (await window.desktop.summary('${task}')).edit_history.undo_group_id === '${group}')()`);
-    assert.equal(await js("document.querySelectorAll('.mix-result button').length"), 0);
+    assert.equal(await js("document.querySelectorAll('.mix-history').length"), 0);
+    await call("return d.gain(id, (await d.summary(id)).tracks[0].track_id, -100, (await d.summary(id)).revision)");
+    await wait("document.querySelector('.mixer-channel input[aria-label$=增益]')?.value === '-100'");
     await launch("noop", ".mixer-panel");
     await wait("document.querySelector('.mixer-panel .mix-result')?.textContent.includes('未发生混音修改')");
-    assert.equal(await js("document.querySelectorAll('.mix-result button').length"), 0);
+    assert.equal(await js("document.querySelectorAll('.mix-history').length"), 0);
+    assert.ok(await js(align + ".disabled && !" + align + ".checked && document.querySelector('.mix-preview').textContent.includes('缺少有效 LUFS')"));
+    await click("撤销");
+    await wait(`(async()=> (await window.desktop.summary('${task}')).edit_history.undo_group_id === '${group}')()`);
     await click("撤销");
     await wait(`(async()=> (await window.desktop.summary('${task}')).edit_history.redo_group_id === '${group}')()`);
     await openReference();
@@ -2037,9 +2086,42 @@ app.once("browser-window-created", (_event, win) => {
       await click("调音台");
       await wait("!!document.querySelector('.mixer-channel[data-channel=track]')");
       await checkDockLayout(".mixer-panel");
-      await js("document.querySelector('.mixer-channel[data-channel=track] button').click()");
+      const dockHeight = await js("document.querySelector('.mixer-panel').offsetHeight");
+      await js("document.querySelector('.mixer-channel[data-channel=track] .fx-add').click()");
       await wait("!!document.querySelector('.mix-fx-editor')");
+      const curve = "document.querySelector('.eq-response polyline').getAttribute('points')";
+      const flat = await js(curve);
+      assert.equal(await js("document.querySelectorAll('.eq-response :is(circle, [tabindex], [draggable])').length"), 0);
+      await inputValue('.mix-fx-editor [aria-label="频段 2 dB"]', 6);
+      const boost = await js(curve);
+      assert.notEqual(boost, flat);
+      await inputValue('.mix-fx-editor [aria-label="输出 dB"]', -3);
+      assert.notEqual(await js(curve), boost);
+      await js("document.querySelector('.fx-apply input').click()");
+      assert.equal(await js(curve), flat);
+      assert.ok(await js(`(() => {
+        const input = document.querySelector('.mix-fx-editor input');
+        input.focus();
+        return document.activeElement === input &&
+          input.dispatchEvent(new KeyboardEvent('keydown',{key:'z',ctrlKey:true,bubbles:true,cancelable:true}));
+      })()`));
       await checkDockLayout(".mixer-panel");
+      assert.equal(await js("document.querySelector('.mixer-panel').offsetHeight"), dockHeight);
+      const rulerCanvas = ".timeline-content canvas";
+      await js("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
+      const hit = await js(`(() => {
+        const grid = document.querySelector('.timeline-content canvas');
+        const {left, top} = grid.getBoundingClientRect();
+        const target = document.elementFromPoint(left + 180, top + 12);
+        grid.addEventListener("pointerdown", e => { grid.dataset.hit = String(e.isTrusted); }, {once:true});
+        return { grid: target === grid, left, top, target: target?.outerHTML.slice(0, 120) };
+      })()`);
+      assert.ok(hit.grid, JSON.stringify(hit));
+      await gesture(rulerCanvas, 180, 12, 0, 0);
+      assert.deepEqual(await js(`(() => {
+        const grid = document.querySelector('.timeline-content canvas');
+        return [grid.dataset.hit, document.activeElement.tagName, document.activeElement === grid];
+      })()`), ["true", "CANVAS", true]);
       await js("document.querySelector('[aria-label=关闭调音台]').click()");
       win.setSize(...wideSize);
       await wait("innerWidth >= 900 && document.querySelector('.desktop-shell').dataset.workspaceView === 'split'");
@@ -2126,7 +2208,7 @@ app.once("browser-window-created", (_event, win) => {
       assert.deepEqual(await js(`(async()=>${clips})()`), copiedClips);
       assert.ok(await js(`!${undoButton}.disabled && ${redoButton}.disabled`));
 
-      const pressHistoryKey = async (selector, keyCode, modifiers = ["control"]) => {
+      const pressFocusedKey = async (selector, keyCode, modifiers = ["control"]) => {
         assert.ok(await js(`(() => {
           const target = document.querySelector(${JSON.stringify(selector)});
           target.focus();
@@ -2135,13 +2217,13 @@ app.once("browser-window-created", (_event, win) => {
         win.webContents.sendInputEvent({ type: "keyDown", keyCode, modifiers });
         win.webContents.sendInputEvent({ type: "keyUp", keyCode, modifiers });
       };
-      await pressHistoryKey(grid, "Z");
+      await pressFocusedKey(grid, "Z");
       await check(".length===1");
-      await pressHistoryKey(".track-header .track-name", "Z", ["control", "shift"]);
+      await pressFocusedKey(".track-header .track-name", "Z", ["control", "shift"]);
       await check(".length===2");
-      await pressHistoryKey(".bar .transport-play", "Z");
+      await pressFocusedKey(".bar .transport-play", "Z");
       await check(".length===1");
-      await pressHistoryKey(".bar .transport-play", "Y");
+      await pressFocusedKey(".bar .transport-play", "Y");
       await check(".length===2");
 
       const historyKeyAllowed = (selector, repeat = false) => js(`(() => {
@@ -2319,7 +2401,7 @@ app.once("browser-window-created", (_event, win) => {
       await click("调音台");
       await wait("document.querySelectorAll('.mixer-channel').length===4");
       const idleMixer = "document.querySelector('.arranger').getAttribute('aria-busy')==='false'";
-      const lock = "document.querySelector('.track-header .mix-lock')";
+      const lock = "document.querySelector('.mixer-buttons .mix-lock')";
       await js(lock + ".click()");
       await wait(lock + ".ariaPressed === 'true' && " + idleMixer);
       assert.equal(await desktop("return (await d.syncState(id)).invariants.lockedScopes[0].target === t"), true);
@@ -2329,10 +2411,10 @@ app.once("browser-window-created", (_event, win) => {
       const fullState = `(await window.desktop.summary('${task}'))`;
       const updated = async condition => wait(`(async()=> ${idleMixer} && ${condition})()`);
       const reverb = ".mixer-channel[data-channel=return]";
-      await inputValue(reverb + " input", "-6");
-      await js(`document.querySelector('${reverb} input').dispatchEvent(new KeyboardEvent('keyup',{key:'ArrowRight',bubbles:true}))`);
+      await inputValue(reverb + " input[aria-label$=增益]", "-6");
+      await js(`document.querySelector('${reverb} input[aria-label$=增益]').dispatchEvent(new KeyboardEvent('keyup',{key:'ArrowRight',bubbles:true}))`);
       await updated(fullState + ".mix_buses?.returns?.[0]?.gain_db === -6");
-      await js(`document.querySelector('${reverb} button').click()`);
+      await js(`document.querySelector('${reverb} .fx-open').click()`);
       await inputValue(".mix-fx-editor [aria-label=阻尼]", "0.65");
       await click("应用调整");
       await updated(fullState + ".mix_buses?.returns?.[0]?.effects[0].parameters.damping === 0.65");
@@ -2341,7 +2423,7 @@ app.once("browser-window-created", (_event, win) => {
       await click("撤销");
       await updated("!" + fullState + ".mix_buses?.returns");
       await click("返回通道");
-      await js("document.querySelector('.mixer-channel[data-channel=track] button').click()");
+      await js("document.querySelector('.mixer-channel[data-channel=track] .fx-add').click()");
       assert.equal(await js("document.querySelectorAll('.eq-band select').length"), 6);
       await click("软饱和");
       await inputValue(".mix-fx-editor [aria-label='驱动 dB']", "8");
@@ -2349,8 +2431,73 @@ app.once("browser-window-created", (_event, win) => {
       await updated(fullState + ".tracks[0].effects.some(e => e.effect_id==='saturation' && e.parameters.drive_db===8)");
       await click("撤销");
       await updated("!" + fullState + ".tracks[0].effects.some(e => e.effect_id==='saturation')");
+      const strip = ".mixer-channel[data-channel=track]";
+      const press = async selector => {
+        const element = "document.querySelector(" + JSON.stringify(selector) + ")";
+        await wait(element + "?.disabled === false");
+        await js(element + ".click()");
+      };
+      const chain = fullState + ".tracks[0].effects";
+      const insert = async label => {
+        await press(strip + " .fx-add");
+        await click(label);
+        await click("插入效果");
+        await wait("!document.querySelector('.mix-fx-editor') && " + idleMixer);
+      };
+      await press(reverb + " .mixer-buttons button");
+      await updated(fullState + ".mix_buses.returns[0].mute === true");
+      await inputValue(reverb + " input[aria-label$=声像]", "-25");
+      await js(`document.querySelector('${reverb} input[aria-label$=声像]').dispatchEvent(new KeyboardEvent('keyup',{key:'ArrowRight',bubbles:true}))`);
+      await updated(fullState + ".mix_buses.returns[0].pan === -0.5");
+      await click("撤销");
+      await updated(fullState + ".mix_buses.returns[0].pan !== -0.5");
+      await click("撤销");
+      await updated("!" + fullState + ".mix_buses?.returns");
+      await insert("限幅器");
+      await insert("合唱");
+      await press(strip + " .fx-add");
+      await click("延迟");
+      const bpm = await desktop("return (await d.summary(id)).timeline.bpm");
+      await press(".delay-beats button:nth-of-type(3)");
+      const ms = Math.round(45000 / bpm * 100) / 100;
+      assert.equal(await js("document.querySelector('.mix-fx-editor [aria-label=\"时间 ms\"]').valueAsNumber"), ms);
+      await inputValue('.mix-fx-editor [aria-label="高通 Hz"]', 90);
+      await inputValue('.mix-fx-editor [aria-label="低通 Hz"]', 8800);
+      await click("插入效果");
+      await updated(chain + ".some(f => f.effect_id === 'delay' && f.parameters.time_ms === " + ms +
+        " && f.parameters.hp_freq === 90 && f.parameters.lp_freq === 8800)");
+      const order = chain + ".map(f => f.effect_id).join(',')";
+      await press(strip + " [aria-label=上移延迟]");
+      await updated(order + " === 'delay,chorus,limiter'");
+      await press(strip + " [aria-label=下移延迟]");
+      await updated(order + " === 'chorus,delay,limiter'");
+      assert.equal(await js("document.querySelector('[aria-label=下移延迟]').disabled"), true);
+      assert.equal(await js("document.querySelectorAll('[aria-label=上移限幅器]').length"), 0);
+      await press(strip + " [aria-label=旁通合唱]");
+      await updated(chain + "[0].bypassed === true");
+      await insert("压缩器");
+      await press(strip + " [data-effect=compressor] .fx-open");
+      await inputValue('.mix-fx-editor [aria-label="湿声"]', 0.48);
+      await click("应用调整");
+      await updated(chain + "[2].parameters.blend === 0.48");
+      await js(`(() => { const input = document.querySelector('[aria-label=侧链源]');
+        input.value = 'reverb'; input.dispatchEvent(new Event('change', {bubbles:true})); })()`);
+      await updated(fullState + ".mix_buses?.sidechains?.[0]?.source_id === 'reverb'");
       await click("返回通道");
+      await press(strip + " [aria-label=删除压缩器]");
+      await updated(order + " === 'chorus,delay,limiter' && !" + fullState + ".mix_buses?.sidechains?.length");
+      await click("撤销");
+      await updated(chain + "[2].effect_id === 'compressor' && " + fullState + ".mix_buses.sidechains[0].source_id === 'reverb'");
+      for (const name of ["压缩器", "合唱", "延迟", "限幅器"]) {
+        await press(strip + " [aria-label=删除" + name + "]");
+        await wait("!document.querySelector('" + strip + " [aria-label=删除" + name + "]') && " + idleMixer);
+      }
+      await pressFocusedKey(strip + " input[aria-label$=增益]", "Left", ["shift"]);
+      await updated(fullState + ".tracks[0].mix.volume_db === -0.01");
+      await pressFocusedKey(strip + " input[aria-label$=增益]", "Right", ["shift"]);
+      await updated(fullState + ".tracks[0].mix.volume_db === 0");
       for (const [name, value] of [
+        ["Trim", -3],
         ["声像", 25],
         ["增益", -6],
       ]) {
@@ -2360,7 +2507,7 @@ app.once("browser-window-created", (_event, win) => {
           input.dispatchEvent(new Event('input',{bubbles:true}));
           input.dispatchEvent(new KeyboardEvent('keyup',{key:'ArrowRight',bubbles:true}));
         })()`);
-        const field = name === "声像" ? "pan" : "volume_db";
+        const field = name === "声像" ? "pan" : name === "Trim" ? "input_trim_db" : "volume_db";
         await wait(
           `(async()=> (await window.desktop.summary(${JSON.stringify(task)})).tracks[0].mix.${field}===${name === "声像" ? 0.5 : value})()`,
         );

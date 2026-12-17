@@ -583,6 +583,7 @@ pub fn range(p: &Project, q: &serde_json::Value) -> Res<(usize, usize, Option<us
     Ok((start, end, q.get("tail_seconds").map(|_| tail)))
 }
 pub struct RenderResult {
+    pub gr_stats: Vec<serde_json::Value>,
     pub metrics: Vec<audio_io::Metrics>,
     pub tail_samples: usize,
     pub tail_truncated: bool,
@@ -1026,7 +1027,11 @@ fn render(
     let mut mix = vec![[0.; 2]; CHUNK_FRAMES];
     let mut scratch = vec![vec![[0.; 2]; CHUNK_FRAMES]; states.len().min(PARALLEL_TRACKS)];
     let pool = if states.len() > 1 { pool() } else { None };
-    let mut mixer = graph.map(|g| graph::Mixer::new(g, p, &mut states));
+    let export = outputs
+        .iter()
+        .any(|(_, target)| target.is_some())
+        .then_some(start..output_end);
+    let mut mixer = graph.map(|g| graph::Mixer::new(g, p, &mut states, export.clone()));
     let mut master_effects = master
         .filter(|_| !modern)
         .map(|_| effects::Chain::new(&p.master.effects, p.sample_rate));
@@ -1125,6 +1130,9 @@ fn render(
         metrics.push(meter);
     }
     Ok(RenderResult {
+        gr_stats: mixer
+            .filter(|_| export.is_some())
+            .map_or_else(Vec::new, |m| m.gr_stats()),
         metrics,
         tail_samples: tail,
         tail_truncated: natural_tail > tail || requested_tail.is_some_and(|n| n > tail),
@@ -1209,6 +1217,7 @@ pub fn preview(c: &Catalog, q: &serde_json::Value) -> Res<serde_json::Value> {
         .collect();
     let mut p = Project {
         commit_identity: None,
+        minimum_app_version: None,
         mix_buses: None,
         schema_version: "2.0".into(),
         session_id: "preview".into(),

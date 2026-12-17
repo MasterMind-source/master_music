@@ -5,11 +5,26 @@ const { join } = require("node:path");
 const { tmpdir } = require("node:os");
 const { createHash } = require("node:crypto");
 
+test("the two upgrade sources retain all twenty reviewed hashes independently", async () => {
+  const { skillReleases } = await import("../scripts/skill-resources.mjs");
+  for (const [version, hash] of Object.entries({
+    "0.2.0": "dbbf08ec629a966957c2045c3796e23f982e7f560c19b1935b5ab9fd44b0cc42",
+    "0.2.1": "160ae5c22db63c187a1807099a15788b70d98e4269ae54b1085551df1a03551c",
+  })) {
+    const pins = skillReleases[version];
+    assert.ok(Object.isFrozen(pins));
+    assert.equal(Object.keys(pins).length, 20);
+    assert.equal(createHash("sha256").update(JSON.stringify(pins, Object.keys(pins).sort())).digest("hex"), hash);
+  }
+});
+
 test("release skills match the pinned source and runtime manifest", async () => {
   const { verifiedSkills } = await import("../scripts/skill-resources.mjs");
   const runtime = join(__dirname, "../build/runtime");
   const source = await verifiedSkills(join(__dirname, "../../music_agent_core/skills"));
   assert.equal(source.size, 20);
+  assert.deepEqual(await verifiedSkills(join(runtime, "skills"), "0.2.2"), source);
+  await assert.rejects(verifiedSkills(join(runtime, "skills"), "0.2.1"), /SHA-256 mismatch/);
   assert.deepEqual(await verifiedSkills(join(runtime, "skills")), source);
   await assert.rejects(verifiedSkills(join(runtime, "skills"), "0.2.0"), /SHA-256 mismatch/);
   await assert.rejects(verifiedSkills(join(runtime, "skills"), "unknown"), /Invalid skill release/);

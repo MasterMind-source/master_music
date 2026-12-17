@@ -17,6 +17,22 @@ export function engineLifecycle(event: string, fields: Record<string, string | n
   } catch { /* Diagnostics do not own the engine lifecycle. */ }
 }
 
+export interface RenderMeters {
+  ebu_r128?: { integrated_lufs: number | null; lra_lu: number; true_peak_dbtp: number; rms_dbfs: number };
+  gr_stats?: Array<{
+    node_id: string; effect_id: 'compressor' | 'limiter'; slot: number; peak_gr_db: number; avg_gr_db: number;
+  }>;
+  tail_truncated?: boolean;
+}
+
+// Carry the engine's per-render readings only. A stem and the main mix may process different nodes.
+export function renderMeters(result: RenderMeters | undefined) {
+  return {
+    ...(result?.ebu_r128 && { ebu_r128: result.ebu_r128 }),
+    ...(result?.gr_stats?.length && { gr_stats: result.gr_stats }),
+  };
+}
+
 export interface AdapterOptions {
   binary: string;
   workspace: string;
@@ -129,6 +145,7 @@ export class EngineAdapter {
   private pitchBend = false;
   private mixEffectIds: string[] = [];
   private saturationFx = false;
+  private mixV022Fx = false;
   private soundRegistryPath?: string;
   private allowedPackRoots: string[] = [];
 
@@ -266,6 +283,8 @@ export class EngineAdapter {
           cap.availability === 'available' && Array.isArray(cap.effect_ids))
         : undefined;
       this.mixEffectIds = mixCapability?.effect_ids ?? [];
+      this.mixV022Fx = this.mixBusesV1 && discovery.desktop_edit.mix_v022_fx_v1 === true &&
+        mixCapability?.mix_v022_fx_v1 === true;
       this.saturationFx = this.mixBusesV1 && discovery.desktop_edit.saturation_fx_v1 === true &&
         this.mixEffectIds.includes('saturation');
       this.pitchBend = discovery?.midi_pitch_bend?.version === 1;
@@ -492,6 +511,7 @@ export class EngineAdapter {
   supportsScopedInspection(): boolean { return this.scopedInspection; }
 
   supportsDelay(): boolean { return this.mixEffectIds.includes('delay'); }
+  supportsMixV022Fx(): boolean { return this.mixV022Fx; }
   supportsSaturation(): boolean { return this.saturationFx; }
   supportsChorus(): boolean { return this.mixEffectIds.includes('chorus'); }
 

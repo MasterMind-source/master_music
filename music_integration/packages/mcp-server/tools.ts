@@ -15,11 +15,11 @@ import { referencePackMetadataSchema, suggestInstallablePacks, suggestReferenceP
 import { loadOpenSoundIndex } from '../core/open-sound-index.js';
 import { SoundCapabilityIndex } from '../core/sound-capabilities.js';
 import { z } from 'zod';
-import { constants } from 'node:fs';
+import { constants, writeFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { EngineAdapter, type AdapterOptions } from '../core/engine-adapter.js';
+import { EngineAdapter, renderMeters, type RenderMeters, type AdapterOptions } from '../core/engine-adapter.js';
 import { resolveSound, selectSound } from '../core/sound-resolution.js';
 import { assertProjectSchema, ControlChange, IntegrationError, Note, TrackSummary, sanitizeError, type SoundResourceDiagnostics } from '../core/contracts.js';
 import { Sandbox, validateTranscriptionFileName, type AudioSnapshotSource } from '../core/sandbox.js';
@@ -244,25 +244,52 @@ function batchStep(raw: Record<string, any>) {
   return { toolName: selector ?? raw.name, args };
 }
 
+// Preserve the leaf validation issues without copying a nested batch's successful responses.
+function batchFailure(index: number, response: Record<string, any>) {
+  const nested = response.partial_failure ? response : response.details;
+  if (Array.isArray(nested?.step_path) && typeof nested.original_error_code === 'string') {
+    return { failed_step_index: index, step_path: [index, ...nested.step_path],
+      original_error_code: nested.original_error_code, field_path: nested.field_path,
+      validation_details: nested.validation_details };
+  }
+  const details = response.details;
+  const issue = Array.isArray(details) ? details[0] : details;
+  return { failed_step_index: index, step_path: [index], original_error_code: response.error_code,
+    field_path: issue?.field_path ?? issue?.path, validation_details: details };
+}
+
 function checkBatchSteps(steps: unknown[], explicitCopyTargets = false): boolean {
   let containsMix = false;
-  const stack = [...steps];
-  while (stack.length) {
-    const step = stack.pop();
-    if (!step || typeof step !== 'object') continue;
-    const { toolName: selected, args } = batchStep(step);
-    if (args.txn_id != null || args.candidate_revision != null || args.transaction != null)
-      throw new IntegrationError('invalid_input','untrusted_transaction_fields');
-    if (explicitCopyTargets) checkCopyScope(selected, args);
-    containsMix ||= writesMix(selected, args.action);
-    const { steps: nested, action, mode } = args;
-    const blocked = audioOperation(selected, { action, mode }) ??
-      (selected === 'music_style' && (referenceActions.includes(action) || action === 'import_reference_tracks') ||
-        selected === 'music_arrange' && ['preview_midi', 'import_midi', 'rearrange_with_style', 'preview_bass_range', 'apply_bass_preview', 'discard_bass_preview'].includes(action) ? action : undefined);
-    if (blocked) throw new IntegrationError('invalid_input', blocked + '_not_supported_in_batch');
-    if (selected === 'music_batch' && Array.isArray(nested)) {
-      for (const child of nested) stack.push(child);
+  const stack = [steps.entries()];
+  const path: number[] = [];
+  try {
+    while (stack.length) {
+      const next = stack.at(-1)!.next();
+      if (next.done) {
+        stack.pop();
+        path.pop();
+        continue;
+      }
+      const [index, step] = next.value;
+      path[stack.length - 1] = index;
+      if (!step || typeof step !== 'object') continue;
+      const { toolName: selected, args } = batchStep(step);
+      if (args.txn_id != null || args.candidate_revision != null || args.transaction != null)
+        throw new IntegrationError('invalid_input','untrusted_transaction_fields');
+      if (explicitCopyTargets) checkCopyScope(selected, args);
+      containsMix ||= writesMix(selected, args.action);
+      const { steps: nested, action, mode } = args;
+      const blocked = audioOperation(selected, { action, mode }) ??
+        (selected === 'music_style' && (referenceActions.includes(action) || action === 'import_reference_tracks') ||
+          selected === 'music_arrange' && ['preview_midi', 'import_midi', 'rearrange_with_style', 'preview_bass_range', 'apply_bass_preview', 'discard_bass_preview'].includes(action) ? action : undefined);
+      if (blocked) throw new IntegrationError('invalid_input', blocked + '_not_supported_in_batch');
+      if (selected === 'music_batch' && Array.isArray(nested)) stack.push(nested.entries());
     }
+  } catch (error) {
+    const e = sanitizeError(error);
+    throw new IntegrationError(e.category, e.code, e.retryable, e.hint, {
+      ...batchFailure(path[0]!, { error_code: e.code, details: e.details }), step_path: path,
+    });
   }
   return containsMix;
 }
@@ -560,9 +587,17 @@ function requireRollbackable(name: string, input: any, budget = { left: 1024 }, 
   if (depth > 32 || --budget.left < 0) throw new IntegrationError('invalid_input', 'candidate_budget_exceeded');
   const action = input.action;
   if (name === 'music_batch' && Array.isArray(input.steps)) {
-    for (const step of input.steps) {
-      const { toolName, args } = batchStep(step);
-      requireRollbackable(toolName, args, budget, depth + 1);
+    for (const [index, step] of input.steps.entries()) {
+      try {
+        if (!step || typeof step !== 'object' || Array.isArray(step))
+          throw new IntegrationError('invalid_input', 'invalid_tool_arguments');
+        const { toolName, args } = batchStep(step);
+        requireRollbackable(toolName, args, budget, depth + 1);
+      } catch (error) {
+        const e = sanitizeError(error);
+        throw new IntegrationError(e.category, e.code, e.retryable, e.hint,
+          batchFailure(index, { error_code: e.code, details: e.details }));
+      }
     }
     return;
   }
@@ -596,6 +631,7 @@ export class MusicService {
   private arrangerOperationSession?: string;
   private readonly transitionCache = new Map<string, { signature: string; fingerprint?: string; result?: any }>();
   private readonly soundCapabilities: SoundCapabilityIndex;
+  private mixOnly = false;
   private readonly roleMaps = new Map<string, Map<string, string>>();
   private bassPreview?: BassPreview;
   private readonly setupBlueprints = new Map<string, {
@@ -829,6 +865,7 @@ export class MusicService {
       include_notes?: boolean;
       include_automation?: boolean;
       include_effects?: boolean;
+      cache_roles?: boolean;
       track_id?: string;
       start_bar?: number;
       end_bar?: number;
@@ -870,7 +907,7 @@ export class MusicService {
       role_hint: this.roleMaps.get(out.session_id)?.get(t.track_id) ?? inferRoleFromTrack(t),
       mix: t.mix ? { ...t.mix, volume_db: t.mix.volume_db ?? (t.mix as { gain_db?: number }).gain_db } : t.mix,
     }));
-    if (out.session_id) {
+    if (out.session_id && opts.cache_roles !== false && !this.mixOnly) {
       const roles = this.roleMaps.get(out.session_id) ?? new Map<string, string>();
       for (const track of tracks) {
         if (track.role) roles.set(track.track_id, track.role);
@@ -3710,8 +3747,30 @@ export class MusicService {
 
   private async compositeMix(input: any, payload: Record<string, unknown>, binding?: Record<string, unknown>, setup = false) {
     if (!this.adapter.supportsMixBusesV1()) throw new IntegrationError('unavailable', 'mix_buses_v1_required');
-    const buses = [...(Array.isArray(payload.tracks) ? payload.tracks : []),
-      ...(Array.isArray(payload.returns) ? payload.returns : []), payload.master];
+    const tracks = Array.isArray(payload.tracks) ? payload.tracks : [];
+    const returns = Array.isArray(payload.returns) ? payload.returns : [];
+    const buses = [...tracks, ...returns, payload.master];
+    for (const [index, bus] of buses.entries()) {
+      const scope = bus === payload.master ? ['master'] :
+        index < tracks.length ? ['tracks', index] : ['returns', index - tracks.length];
+      const invalid = (code: string, path: (string | number)[]) =>
+        new IntegrationError('invalid_input', code, false, 'correct_the_request_fields_and_retry', [{ path, code }]);
+      const trim = bus?.mix?.input_trim_db !== undefined ? bus.mix.input_trim_db : bus?.input_trim_db;
+      if (trim !== undefined) {
+        if (bus === payload.master || bus.bus_id !== undefined || !Number.isFinite(trim) || trim < -24 || trim > 24)
+          throw invalid('invalid_input_trim_db', input.input_trim_db !== undefined ? ['input_trim_db'] :
+            [...scope, ...(bus.mix?.input_trim_db !== undefined ? ['mix'] : []), 'input_trim_db']);
+        if (!this.adapter.supportsMixV022Fx()) throw new IntegrationError('unsupported', 'mix_v022_fx_v1_required');
+      }
+      for (const [i, fx] of [bus?.effect, ...(Array.isArray(bus?.effects) ? bus.effects : [])].entries()) {
+        if (!['comp', 'compressor'].includes(fx?.effect_id) || fx.parameters?.blend === undefined) continue;
+        const blend = fx.parameters.blend;
+        if (!Number.isFinite(blend) || blend < 0 || blend > 1)
+          throw invalid('effect_parameter_range', i === 0 && input.effect ? ['effect', 'params', 'blend'] :
+            [...scope, ...(i === 0 ? ['effect'] : ['effects', i - 1]), 'parameters', 'blend']);
+        if (!this.adapter.supportsMixV022Fx()) throw new IntegrationError('unsupported', 'mix_v022_fx_v1_required');
+      }
+    }
     if (buses.some(bus => bus?.effect?.effect_id === 'saturation' ||
         Array.isArray(bus?.effects) && bus.effects.some((fx: any) => fx?.effect_id === 'saturation')) &&
         !this.adapter.supportsSaturation())
@@ -3794,11 +3853,11 @@ export class MusicService {
             end_samples: range.end_samples,
             ...job,
           }, input.expected_revision ?? sum.revision, undefined, input.export_job_id ? 960_000 : undefined);
-          await render();
+          let rendered = await render();
           let buf = await fs.readFile(full);
           let analyzed = analyzeWavBuffer(buf);
           if (!analyzed.non_silent && Number(tr.note_count ?? 0) > 0) {
-            await render();
+            rendered = await render();
             buf = await fs.readFile(full);
             analyzed = analyzeWavBuffer(buf);
           }
@@ -3806,6 +3865,8 @@ export class MusicService {
             track_id: tr.track_id,
             track_name: tr.name ?? tr.track_id,
             artifact: relArt,
+            ...renderMeters(rendered),
+            render_tail_mode: this.exportTailMode(rendered),
             sha256: analyzed.sha256,
             sample_rate: analyzed.sample_rate,
             duration_seconds: analyzed.duration_seconds,
@@ -3841,6 +3902,11 @@ export class MusicService {
     return selected;
   }
 
+  private exportTailMode(result: RenderMeters) {
+    if (!this.adapter.supportsMixBusesV1()) return 'engine_default';
+    return result?.tail_truncated ? 'truncated_tail' : 'natural_tail';
+  }
+
   private exportJob(input: any) {
     if (input.export_job_id === undefined) return {};
     if (!this.adapter.supportsExportCancellation())
@@ -3861,13 +3927,35 @@ export class MusicService {
     };
   }
 
+  // Owned by the trusted desktop turn. Keep the marker until the renderer
+  // settles, even if the client has already cancelled its MCP request.
+  private async mixRender<T>(signal: AbortSignal | undefined, render: (id: string) => Promise<T>) {
+    const directory = process.env.HME_EXPORT_CANCEL_DIR;
+    if (!directory || !this.adapter.supportsExportCancellation())
+      throw new IntegrationError('unavailable', 'export_cancellation_unavailable');
+    await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+    const id = crypto.randomUUID();
+    const marker = path.join(directory, id);
+    const cancel = () => {
+      try { writeFileSync(marker, '', { mode: 0o600, flag: 'wx' }); } catch { /* still stop between calls */ }
+    };
+    signal?.addEventListener('abort', cancel, { once: true });
+    try {
+      checkAuditCancellation(signal);
+      return await render(id);
+    } finally {
+      signal?.removeEventListener('abort', cancel);
+      await fs.rm(marker, { force: true, maxRetries: 3 });
+    }
+  }
+
   private async runStemAudit(input: any, signal?: AbortSignal): Promise<any> {
     const sessionId = this.sid(input);
     const transport = await this.adapter.call('transport_get', {});
     if (transport?.state === 'playing' || transport?.state === 'rolling') {
       throw new IntegrationError('precondition', 'stem_audit_while_playing');
     }
-    const summary = await this.summary({ include_notes: true });
+    const summary = await this.summary({ include_notes: true, cache_roles: false });
     const timeline = validateTimeline(summary.timeline ?? {});
     const blueprintEntry = this.setupBlueprints.get(sessionId);
     const selectedSection = input.section_id
@@ -3926,19 +4014,24 @@ export class MusicService {
 
     const parent = this.sandbox.safeWorkspaceFile('.tmp_stem_audit');
     await fs.mkdir(parent, { recursive: true });
-    const directory = await fs.mkdtemp(path.join(parent, 'audit-'));
-    const audio = new Map<string, Awaited<ReturnType<MusicService['scanAuditStem']>>>();
-    let lateRender = false;
+    const directory = path.join(parent, 'audit-' + crypto.randomUUID());
+    await fs.mkdir(directory, { mode: 0o700 });
+    const audio = new Map<string, Awaited<ReturnType<MusicService['scanAuditStem']>> & { meters: RenderMeters }>();
     const onLateSettlement = async () => {
-      lateRender = true;
       await fs.rm(directory, { recursive: true, force: true });
     };
     const blockingFlags = new Set<string>();
     const warnings = new Set<string>();
     const stems: any[] = [];
     // Keep all measurements on the same interval, independent of automatic export tails.
-    const crop = this.adapter.supportsMixBusesV1() ? { tail_seconds: 0 } : {};
-    let ebu: { integrated_lufs: number | null; lra_lu: number; true_peak_dbtp: number; rms_dbfs: number } | undefined;
+    const render_tail_mode = this.adapter.supportsMixBusesV1() ? 'zero_tail' : 'engine_default';
+    const crop = { ...(render_tail_mode === 'zero_tail' && { tail_seconds: 0 }),
+      ...(input.export_job_id && { export_job_id: input.export_job_id }) };
+    const stemMeters = (rendered?: RenderMeters) => ({
+      render_tail_mode, ...renderMeters(rendered),
+      ebu_r128: summary.schema_version === '1.0' ? null : rendered?.ebu_r128 ?? null,
+    });
+    let masterMeters: RenderMeters;
     let masterAudio: ReturnType<typeof analyzeWavBuffer>;
     const frames = new Map<string, ReturnType<typeof auditFrames>>();
     let section_loudness: ReturnType<typeof sectionLoudness>;
@@ -3946,11 +4039,14 @@ export class MusicService {
     try {
       checkAuditCancellation(signal);
       // Ardour renders stems through temporary solo state. Capture the full mix before changing it.
-      const masterPath = path.join(directory, 'master.wav');
+      const masterPath = path.join(directory, `master-${crypto.randomUUID()}.wav`);
       const master = await this.adapter.call('export_wav', {
         ...crop, path: masterPath, start_samples: range.start_samples, end_samples: range.end_samples,
       }, undefined, onLateSettlement, AUDIO_EXPORT_TIMEOUT_MS);
-      ebu = master?.ebu_r128;
+      checkAuditCancellation(signal);
+      // Legacy 1.0 meters the master even though it does not meter individual stems.
+      masterMeters = renderMeters(master);
+      const ebu = masterMeters.ebu_r128;
       const masterBuffer = await fs.readFile(masterPath);
       masterAudio = analyzeWavBuffer(masterBuffer);
       section_loudness = sectionLoudness(masterBuffer, intersectingSections.length
@@ -3968,12 +4064,12 @@ export class MusicService {
         if (item.activity.planned_tacet) {
           stems.push({
             track_id: item.track.track_id, kind: 'midi', role: item.role,
-            ...analyzeStemAudibility(item.activity, item.balance),
+            ...stemMeters(), ...analyzeStemAudibility(item.activity, item.balance),
           });
           continue;
         }
-        const file = path.join(directory, `${safeSlug(item.track.track_id)}.wav`);
-        await this.adapter.call('export_stem', {
+        const file = path.join(directory, `track-${crypto.randomUUID()}.wav`);
+        const meters = await this.adapter.call('export_stem', {
           ...crop, path: file, track_id: item.track.track_id,
           start_samples: range.start_samples, end_samples: range.end_samples,
         }, undefined, onLateSettlement, AUDIO_EXPORT_TIMEOUT_MS);
@@ -4007,7 +4103,8 @@ export class MusicService {
         const mapping = await this.soundCapabilities.inspect(binding?.preset_id ?
           { ...binding, preset_id: binding.preset_id } : undefined, notes, [], true);
         checkAuditCancellation(signal);
-        audio.set(item.track.track_id, await this.scanAuditStem(file, item.activity, timeline, range, notes, mapping, signal));
+        audio.set(item.track.track_id, { meters,
+          ...await this.scanAuditStem(file, item.activity, timeline, range, notes, mapping, signal) });
       }
       const references = activeTracks.filter(item => item.role === 'lead').flatMap(item => {
         const rendered = audio.get(item.track.track_id);
@@ -4031,7 +4128,7 @@ export class MusicService {
         if (analysis.peak_dbfs > -1) warnings.add('stem_hot_headroom');
         stems.push({
           track_id: item.track.track_id, kind: 'midi', role: item.role, sound_binding: item.track.sound_binding,
-          note_evidence, ...analysis,
+          note_evidence, ...analysis, ...stemMeters(rendered.meters),
           target_relative_rms_db: item.balance.target_relative_rms_db,
           volume_db: item.track.mix?.volume_db, muted: item.track.mix?.mute,
           max_safe_boost_db: Number.isFinite(item.track.mix?.volume_db) && Number.isFinite(analysis.peak_dbfs)
@@ -4059,24 +4156,25 @@ export class MusicService {
         };
       }
       const duration = (range.end_samples - range.start_samples) / timeline.sample_rate;
-      for (const [index, target] of extraStems.entries()) {
+      for (const target of extraStems) {
         checkAuditCancellation(signal);
-        const file = path.join(directory, `extra-${index}.wav`);
-        await this.adapter.call('export_stem', { ...crop, path: file, track_id: target.track_id,
+        const file = path.join(directory, `extra-${crypto.randomUUID()}.wav`);
+        const meters = await this.adapter.call('export_stem', { ...crop, path: file, track_id: target.track_id,
           start_samples: range.start_samples, end_samples: range.end_samples }, undefined, onLateSettlement, AUDIO_EXPORT_TIMEOUT_MS);
+        checkAuditCancellation(signal);
         const buffer = await fs.readFile(file);
         frames.set(target.track_id, auditFrames(buffer));
         const analysis = analyzeStemSignal(buffer, {
           planned_tacet: false, note_count: 0, windows_seconds: [[0, duration]],
         });
         if (analysis.peak_dbfs > -1) warnings.add('stem_hot_headroom');
-        stems.push({ ...target, ...analysis, status: analysis.has_signal ? 'audible' : 'silent_signal' });
+        stems.push({ ...target, ...analysis, ...stemMeters(meters), status: analysis.has_signal ? 'audible' : 'silent_signal' });
       }
     } finally {
-      await fs.rm(directory, { recursive: true, force: true }).catch(() => {});
-      if (lateRender) await fs.rm(directory, { recursive: true, force: true }).catch(() => {});
+      await fs.rm(directory, { recursive: true, force: true, maxRetries: 3 });
     }
 
+    checkAuditCancellation(signal);
     const suggestedMixDeltas = stems.flatMap((stem) => stem.status === 'under_target'
       ? [{ track_id: stem.track_id, suggested_volume_delta_db: stem.suggested_volume_delta_db }] : []);
     return this.sandbox.sanitize({
@@ -4084,11 +4182,16 @@ export class MusicService {
       policy_id: budget ? spec!.policy_id : policy.policy_id, range: { start_bar: barAt(timeline,range.start_beat),
         end_bar: barAt(timeline,range.end_beat - 1e-7)+1 },
       passed: blockingFlags.size === 0, blocking_flags: [...blockingFlags], warnings: [...warnings],
+      render_tail_mode,
+      ...(masterMeters.gr_stats && { gr_stats: masterMeters.gr_stats }),
       master_audio: masterAudio ? {
         peak_dbfs: masterAudio.peak_dbfs, rms_dbfs: masterAudio.rms_dbfs,
+        crest_factor_db: masterAudio.crest_factor_db, phase_correlation: masterAudio.phase_correlation,
         duration_seconds: masterAudio.duration_seconds, sha256: masterAudio.sha256,
-        ...(ebu && { ebu_r128: ebu }),
-        k_weighted_lufs: ebu ? ebu.integrated_lufs : masterAudio.k_weighted_lufs, spectrum_bands: masterAudio.spectrum_bands,
+        render_tail_mode, ebu_r128: masterMeters.ebu_r128 ?? null,
+        k_weighted_lufs: masterMeters.ebu_r128 ? masterMeters.ebu_r128.integrated_lufs : masterAudio.k_weighted_lufs,
+        spectrum_bands: masterAudio.spectrum_bands, spectrum_bands_dbfs: masterAudio.spectrum_bands_dbfs,
+        spectral_tilt_db: masterAudio.spectral_tilt_db,
         spectral_centroid_hz: masterAudio.spectral_centroid_hz, stereo_width: masterAudio.stereo_width,
       } : null,
       stems, ...concurrentBands(frames), section_loudness, band_overlap: stemBandOverlap(stems.filter(stem => stem.spectrum_bands)),
@@ -4152,6 +4255,7 @@ export class MusicService {
         if (current?.view.txn_id !== result.txn_id) {
           const service = new MusicService(this.opts, this.adapter);
           service.referencedSessionId = this.referencedSessionId;
+          service.mixOnly = binding.mix_only === true;
           service.restoreContext(this.contextSnapshot());
           this.candidate = {service, view: { task_id: String(task_id), session_generation: String(session_generation),
             engine_revision: revision, project_revision: this.adapter.getRevision(), txn_id: result.txn_id,
@@ -4171,11 +4275,11 @@ export class MusicService {
         this.candidate = undefined;
         if (signal?.aborted) throw new IntegrationError('uncertain', 'RECOVERY_REQUIRED');
         if (!result.no_op) {
-          const after = service.contextSnapshot();
+          const after = service.mixOnly ? this.contextSnapshot() : service.contextSnapshot();
           const retained = new Set(main.edit_history.undo_group_ids);
           for (const id of this.groups.keys()) if (!retained.has(id)) this.groups.delete(id);
           this.groups.set(result.group_id, { before: this.contextSnapshot(), after });
-          this.restoreContext(after);
+          if (!service.mixOnly) this.restoreContext(after);
         }
         return { ...result, engine_revision: result.revision, revision:this.adapter.getRevision() };
       }
@@ -4797,8 +4901,10 @@ export class MusicService {
         }
         if (input.track_ids !== undefined || input.include_clips) this.adapter.checkRevision(input.expected_revision);
         const state = await this.summary({
+          cache_roles: binding?.mix_only !== true,
+          include_automation: binding?.mix_snapshot === true,
           // The desktop mixer must preserve the entire insert chain when replacing one slot.
-          include_effects: view === 'summary' && !!binding?.task_id,
+          include_effects: view === 'summary' && (!!binding?.task_id || this.adapter.supportsMixV022Fx()),
           include_notes: view === 'track_detail' || (view === 'summary' && Boolean(input.include_notes)),
           track_id: input.track_id,
           start_bar: input.start_bar,
@@ -4806,6 +4912,7 @@ export class MusicService {
           start_beat: input.start_beat,
           end_beat: input.end_beat,
         });
+        if (view === 'summary') state.mix_v022_fx_v1 = this.adapter.supportsMixV022Fx();
         const ids = input.track_ids === undefined ? undefined : new Set<string>(input.track_ids);
         const filtered = ids !== undefined || input.track_name !== undefined;
         const selected: TrackSummary[] = filtered
@@ -4840,6 +4947,25 @@ export class MusicService {
       case 'music_mix':
         return await this.handleMixTool(input, binding);
       case 'music_audition_render':
+        if (binding?.mix_only === true && input.action === 'export_wav') {
+          return this.mixRender(signal, async export_job_id => {
+            const artifact = 'artifacts/mix-meter-' + export_job_id + '.wav';
+            const file = this.sandbox.safeArtifact(this.sid(input), artifact);
+            try {
+              const result = await this.dispatch('music_export_artifact', { ...input, format: 'wav', artifact, export_job_id }, signal, binding);
+              // Only the desktop pre-creates this private directory. Never recreate it on
+              // a late reply: cancellation may already have removed the destination.
+              if (typeof input.artifact === 'string' && /^\.tmp\/mix-preview-[a-f0-9-]{36}\/mix\.wav$/.test(input.artifact)) {
+                signal?.throwIfAborted();
+                const target = this.sandbox.safeArtifact(this.sid(input), input.artifact);
+                await fs.rename(file, target);
+              }
+              return result;
+            } finally {
+              await fs.rm(file, { force: true, maxRetries: 3 });
+            }
+          });
+        }
         return await this.handleAuditionRenderTool(input);
       case 'music_analyze': {
         const mode = input.mode ?? 'midi';
@@ -4847,6 +4973,8 @@ export class MusicService {
             [input.start_beat,input.end_beat,input.start_bar,input.end_bar].some(v => v !== undefined)))
           throw new IntegrationError('invalid_input','motif_pair_requires_full_midi');
         if (mode === 'stem_audit') {
+          if (binding?.mix_only === true)
+            return this.mixRender(signal, export_job_id => this.runStemAudit({ ...input, export_job_id }, signal));
           const audit = await this.runStemAudit(input, signal);
           return {...audit, balance_option:balanceOption(audit)};
         }
@@ -5100,20 +5228,23 @@ export class MusicService {
         if (input.effect?.effect_id === 'chorus' && (!lite || !this.adapter.supportsChorus())) {
           throw new IntegrationError('unsupported', 'chorus_requires_lite', false, 'Use a Lite engine with chorus support.');
         }
-        const hasMix = [input.volume_db, input.pan, input.mute, input.solo].some(value => value !== undefined);
+        const hasMix = [input.volume_db, input.input_trim_db, input.pan, input.mute, input.solo].some(value => value !== undefined);
         if (input.automation && input.effect) throw new IntegrationError('invalid_input', 'automation_and_effect_require_separate_updates');
         if (lite && this.adapter.supportsMixBusesV1() && (hasMix || input.effect || input.automation)) {
           const { track_id, effect, automation } = input;
           const master = track_id === 'master' || track_id === 'master_bus';
           if (master && automation) throw new IntegrationError('invalid_input', 'invalid_automation_track');
           const patch = {
-            mix: { gain_db: input.volume_db, pan: input.pan, mute: input.mute, solo: input.solo },
+            mix: { gain_db: input.volume_db, input_trim_db: input.input_trim_db, pan: input.pan, mute: input.mute, solo: input.solo },
             ...(effect && { effect: { action: effect.action, effect_id: effect.effect_id, parameters: effect.params } }),
           };
           const receipt = await this.compositeMix(input, master ? { master: patch } :
             { tracks: [{ track_id, ...patch, automation }] }, binding);
           return master ? receipt.master : receipt.tracks[0];
         }
+        if (input.input_trim_db !== undefined || ['comp', 'compressor'].includes(input.effect?.effect_id) &&
+            input.effect.params?.blend !== undefined)
+          throw new IntegrationError('unsupported', 'mix_v022_fx_v1_required');
         if (input.automation !== undefined) {
           if (!lite) throw new IntegrationError('unsupported', 'automation_requires_lite');
           if (input.effect) throw new IntegrationError('invalid_input', 'automation_and_effect_require_separate_updates');
@@ -5160,7 +5291,7 @@ export class MusicService {
         const art = input.artifact ?? 'artifacts/export.wav';
         const full = this.sandbox.safeArtifact(sid, art);
         await fs.mkdir(path.dirname(full), { recursive: true });
-        const sum = await this.summary({ include_notes: false });
+        const sum = await this.summary({ include_notes: false, cache_roles: binding?.mix_only !== true });
         const selected = this.exportTracks(input, sum.tracks ?? []);
         if (input.track_ids !== undefined && input.format === 'midi' && !selected.some(track => track.kind === 'midi'))
           throw new IntegrationError('invalid_input', 'export_no_midi_tracks');
@@ -5183,8 +5314,12 @@ export class MusicService {
         }
         const op = input.format === 'midi' ? 'export_midi' : input.format === 'stem' ? 'export_stem' : 'export_wav';
         if (op === 'export_stem' && input.track_id) body.track_id = input.track_id;
-        const r = await this.adapter.call(op, body, input.expected_revision ?? sum.revision, undefined,
-          input.export_job_id ? 960_000 : op === 'export_midi' ? undefined : AUDIO_EXPORT_TIMEOUT_MS);
+        const temporary = binding?.mix_only === true;
+        signal?.throwIfAborted();
+        const r = await this.adapter.call(op, body, input.expected_revision ?? sum.revision,
+          temporary ? () => fs.rm(full, { force: true }) : undefined,
+          temporary ? AUDIO_EXPORT_TIMEOUT_MS : input.export_job_id ? 960_000 : op === 'export_midi' ? undefined : AUDIO_EXPORT_TIMEOUT_MS);
+        if (temporary) return { revision: sum.revision, engine: renderMeters(r), render_tail_mode: this.exportTailMode(r) };
         if (op === 'export_midi') {
           const raw = await fs.readFile(full);
           const result = this.sandbox.sanitize({
@@ -5205,6 +5340,8 @@ export class MusicService {
           frames: meta.frames,
           duration_seconds: meta.duration_seconds,
           non_silent: meta.non_silent,
+          ...renderMeters(r),
+          render_tail_mode: this.exportTailMode(r),
           ...(r?.effective_track_count !== undefined ? { effective_track_count: r.effective_track_count } : {}),
           revision: sum.revision,
           peak: meta.peak,
@@ -5338,7 +5475,8 @@ export class MusicService {
             failedStepIndexes.push(index);
           }
           if (failedStepIndexes.length && this.adapter.inCandidate())
-            throw new IntegrationError('execution_failed', 'candidate_step_failed');
+            throw new IntegrationError('execution_failed', 'candidate_step_failed', false, undefined,
+              batchFailure(index, steps.at(-1)!.response));
           if (failedStepIndexes.length && input.stop_on_error) break;
         }
         const partialFailure = failedStepIndexes.length > 0;
@@ -5351,7 +5489,7 @@ export class MusicService {
           ...(partialFailure ? {
             ...(cancelled || input.stop_on_error ? { status: 'failed' } : {}),
             error_category: 'partial_failure',
-            failed_step_index: failedStepIndexes[0],
+            ...batchFailure(failedStepIndexes[0]!, steps[failedStepIndexes[0]!]!.response),
             failed_step_indexes: failedStepIndexes,
             completed_step_indexes: completedStepIndexes,
             recovery_hint: 'review_completed_steps_and_resume_from_the_failed_step',
@@ -5411,6 +5549,7 @@ const legacyToolSchemas: Record<string, z.ZodTypeAny> = {
     ...base,
     track_id: id,
     automation: automationLanes,
+    input_trim_db: z.number().finite().min(-24).max(24).optional(),
     volume_db: z.number().optional(),
     pan: z.number().optional(),
     mute: z.boolean().optional(),
@@ -5818,6 +5957,7 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
     track_id: id.optional(),
     style_id: z.string().optional(),
     automation: automationLanes,
+    input_trim_db: z.number().finite().min(-24).max(24).optional(),
     volume_db: z.number().optional(),
     pan: z.number().optional(),
     mute: z.boolean().optional(),
@@ -5825,7 +5965,7 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
     effect: z
       .object({
         action: z.enum(['attach', 'set', 'remove']),
-        effect_id: id.describe('Lite EQ hp_freq/lp_freq, low/band1..4/high _freq/_q/_type/_gain, reverb damping/pre_delay_ms, compressor detector_hpf_hz, ms_width width/mono_below_hz, saturation (2.0, app 0.2.1+) enable 0..1 drive_db 0..12 tone_db -6..6 output_db -24..12 blend 0..1, delay, chorus, limiter.'),
+        effect_id: id.describe('Lite EQ hp_freq/lp_freq, low/band1..4/high _freq/_q/_type/_gain, reverb damping/pre_delay_ms, compressor detector_hpf_hz and blend (0..1, app 0.2.2+), ms_width width/mono_below_hz, saturation (2.0, app 0.2.1+) enable 0..1 drive_db 0..12 tone_db -6..6 output_db -24..12 blend 0..1, delay, chorus, limiter.'),
         params: z.record(z.unknown()).optional(),
       })
       .optional(),
@@ -6022,7 +6162,8 @@ export function parseToolInput(name: string, input: unknown): any {
   }
   if (name === 'music_mix') {
     const routing = ['tracks', 'sends', 'returns', 'sidechains', 'master', 'dsp'].some(k => args[k] !== undefined);
-    if (routing !== (action === 'mix_composite') || routing &&
+    if (args.input_trim_db !== undefined && action !== 'update' ||
+        routing !== (action === 'mix_composite') || routing &&
         ['track_id', 'volume_db', 'pan', 'mute', 'solo', 'automation', 'effect', 'style_id'].some(k => args[k] !== undefined)) {
       throw new IntegrationError('invalid_input', 'invalid_mix_composite');
     }

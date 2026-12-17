@@ -102,11 +102,11 @@ export const v2ToolDescriptions: Record<V2MusicToolName, string> = {
   music_revise:
     "Protected local MIDI revision with 7-scope diff verification. Actions: connect_phrase (lengthen only suitable releases in an explicitly connected monophonic phrase, preserve breaths via breath_after onset beats, requires expected_revision), range_replace (notes/cc/pitch_bend), pitch_bend_curve (undoable, pitch_bend_points with increasing positions from 0 to 1 and signed values -8192 to 8191, optional channel and clip_id, project beats within one clip on clipped tracks), humanize (timing_jitter_beats/velocity_jitter/seed, shared_pocket=true for common onset jitter across tracks), swing (swing_ratio), transpose (semitones), reharmonize (chords/pattern/beats_per_chord/min_pitch/max_pitch/velocity), demud (min_mud_pitch/lift_semitones), double_octave (octave_shift/velocity_scale), cc_envelope (controller/start_value/end_value/step_beats/shape). Lite undoable flat MIDI and Clip actions: strum (direction, spread_beats or spread_ms, optional velocity_taper), velocity_curve (shape, start_velocity/end_velocity; arch uses start as baseline and end as peak), groove_shift (shift_beats or shift_ms, optional pitches). Always pass track_id and a paired bar, beat, or seconds range.",
   music_mix:
-    "Change the mix only when the user requests an edit. For advice or hypothetical changes, use the supplied snapshot or inspect. volume_db is an absolute gain; for a relative change, apply the delta to the current gain. Lite update automation patches only the named gain_db, pan or cc lane (CC keyed by controller and channel). Empty points clears that lane. From the first gain or pan point onward, automation overrides the static setting. Actions: update (track_id + volume_db/pan/mute/solo/effect/automation), apply_style_mix (style_id), mix_composite (tracks, sends, returns, sidechains, master, dsp). Omitted fields stay unchanged. Supplied lists replace the whole scope. track_id accepts a track ID or \"master\". Lite supports multi-parameter effects: eq (hp_freq, lp_freq, and six bands), reverb (blend, room_size, damping, pre_delay_ms), compressor, limiter, delay (time_ms, feedback, hp_freq, lp_freq, ping_pong, blend), saturation (Schema 2.0, Master Music 0.2.1+, drive_db, tone_db, output_db, blend), and stereo chorus (rate_hz, depth_ms, feedback, width, blend).",
+    "Change the mix only when the user requests an edit. For advice or hypothetical changes, use the supplied snapshot or inspect. volume_db is an absolute gain; for a relative change, apply the delta to the current gain. Lite update automation patches only the named gain_db, pan or cc lane (CC keyed by controller and channel). Empty points clears that lane. From the first gain or pan point onward, automation overrides the static setting. Actions: update (track_id + volume_db/pan/mute/solo/effect/automation), apply_style_mix (style_id), mix_composite (tracks, sends, returns, sidechains, master, dsp). Omitted fields stay unchanged. Supplied lists replace the whole scope. track_id accepts a track ID or \"master\". Schema 2.0 with mix_v022_fx_v1 allows track-only input_trim_db (-24..24 dB) and compressor blend (0..1). Use effect.params for update and effects[].parameters for mix_composite. Lite supports multi-parameter effects: eq (hp_freq, lp_freq, and six bands), reverb (blend, room_size, damping, pre_delay_ms), compressor, limiter, delay (time_ms, feedback, hp_freq, lp_freq, ping_pong, blend), saturation (Schema 2.0, Master Music 0.2.1+, drive_db, tone_db, output_db, blend), and stereo chorus (rate_hz, depth_ms, feedback, width, blend).",
   music_audition_render:
     "Control realtime transport audition and export WAV/stems/MIDI. Actions: audition (transport_action: play/pause/stop/seek/loop/status), export_wav (artifact + optional range), export_stem (track_id + artifact), export_all_stems (directory), export_midi (artifact).",
   music_analyze:
-    "audio: artifact. audio_transcribe: optional output_artifact MIDI draft or revision-bound project_import into Lite. audio_read: artifact or authorized ref:// reference_path without session_id, outside batch. midi: range, phrase_roles. form_audit: sections(name,start_bar,end_bar), optional WAV artifact, export_meta, thresholds. stem_audit: stopped transport, optional range, section_id, track_ids, balance_policy.",
+    "audio: artifact. audio_transcribe: optional output_artifact MIDI draft or revision-bound project_import into Lite. audio_read: artifact or authorized ref:// reference_path without session_id, outside batch. midi: range, phrase_roles. form_audit: sections(name,start_bar,end_bar), optional WAV artifact, export_meta, thresholds. stem_audit: stopped transport, optional range, section_id, track_ids, balance_policy. Zero-tail audit peaks exclude natural tails and cannot verify a full commit.",
   music_batch:
     "Execute multiple music_* tool calls in one round-trip. Pass steps as an array of flat objects {op: \"music_<tool>\", ...toolArgs}.",
 };
@@ -146,6 +146,25 @@ const audioAnalysisFields = {
   meter_hint: audioMeterSchema,
   start_seconds: { type: "number", minimum: 0 },
   end_seconds: { type: "number", exclusiveMinimum: 0 },
+};
+
+const INPUT_TRIM = {
+  type: "number", minimum: -24, maximum: 24,
+  description: "仅限普通轨道，插入效果前的输入增益（dB）。要求 Schema 2.0 和 mix_v022_fx_v1。",
+};
+const FX_PARAMETERS = {
+  type: "object",
+  properties: {
+    blend: { type: "number", minimum: 0, maximum: 1,
+      description: "湿声比例。compressor 要求 Schema 2.0 和 mix_v022_fx_v1，0 全干，1 全湿（默认，含 makeup）。" },
+  },
+  additionalProperties: { type: "number" },
+};
+const INSERT_CHAIN = {
+  type: "array", description: "完整效果链，按槽位顺序替换。",
+  items: { type: "object", required: ["effect_id"], properties: {
+    effect_id: { type: "string" }, parameters: FX_PARAMETERS, bypassed: { type: "boolean" },
+  } },
 };
 
 export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
@@ -549,21 +568,21 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
     properties: {
       action: { type: "string", enum: ["update", "apply_style_mix", "mix_composite"] },
       tracks: { type: "array", maxItems: 64, items: { type: "object", required: ["track_id"], properties: {
-        track_id: { type: "string" }, mix: { type: "object", description: "gain_db -120..6, pan -1..1, mute, solo" },
-        effects: { type: "array", description: "完整效果链，每项包含 effect_id、parameters、可选 bypassed。", items: { type: "object" } },
+        track_id: { type: "string" }, mix: { type: "object", properties: { input_trim_db: INPUT_TRIM }, description: "gain_db -120..6, pan -1..1, mute, solo" },
+        effects: INSERT_CHAIN,
       } } },
       sends: { type: "array", maxItems: 512, items: { type: "object", required: ["track_id", "bus_id", "gain_db"], properties: {
         track_id: { type: "string" }, bus_id: { type: "string", description: "默认共享 reverb、delay" },
         gain_db: { type: "number", minimum: -120, maximum: 6 },
       } } },
       returns: { type: "array", maxItems: 16, items: { type: "object", required: ["bus_id", "effects"], properties: {
-        bus_id: { type: "string" }, effects: { type: "array", items: { type: "object" } },
+        bus_id: { type: "string" }, effects: INSERT_CHAIN,
         gain_db: { type: "number" }, pan: { type: "number" }, mute: { type: "boolean" },
       } } },
       sidechains: { type: "array", maxItems: 81, items: { type: "object", required: ["source_id", "target_id"], properties: {
         source_id: { type: "string" }, target_id: { type: "string", description: "已挂 compressor 的轨道或总线" },
       } } },
-      master: { type: "object", description: "gain_db, pan, mute, effects" },
+      master: { type: "object", properties: { effects: INSERT_CHAIN }, description: "gain_db, pan, mute, effects" },
       dsp: { type: "object", properties: { version: { const: 1 } } },
       session_id: { type: "string" },
       track_id: { type: "string" },
@@ -581,6 +600,7 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
           } },
         },
       } },
+      input_trim_db: INPUT_TRIM,
       volume_db: { type: "number" },
       pan: { type: "number", minimum: -1, maximum: 1 },
       mute: { type: "boolean" },
@@ -592,9 +612,8 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
           action: { type: "string", enum: ["attach", "set", "remove"] },
           effect_id: { type: "string", enum: ["reverb", "eq", "compressor", "limiter", "delay", "chorus", "ms_width", "saturation"] },
           params: {
-            type: "object",
-            description: "用于 attach 或 set。所有效果器支持 enable 0..1。reverb: blend 0..1, room_size 0.5..1, damping 0..1, pre_delay_ms 0..100。eq 支持 hp_freq 0..2000 Hz、lp_freq 0..20000 Hz。low、band1 到 band4、high 可设 _freq 20..20000 Hz、_q 0.1..20、_type 0..6（低架、峰值、高架、高通、低通、陷波、带通）。low_gain, band1_gain 到 band4_gain, high_gain, master_gain 均为 -20..20 dB。compressor: attack 0.1..100 ms, release 1..2000 ms, ratio 1..20, threshold -60..0 dB, makeup 0..30 dB, detector_hpf_hz 0..2000。saturation 仅限 Schema 2.0，要求 Master Music 0.2.1 或更高版本。drive_db 0..12，tone_db -6..6，output_db -24..12，blend 0..1。ms_width 使用 width 0..2 和 mono_below_hz 0..500。limiter: drive_db 0..18, ceiling_db -12..0, release_ms 5..500。delay（仅 Lite）使用 time_ms 1..2000、feedback 0..0.92、hp_freq 0..2000 Hz、lp_freq 0..20000 Hz、ping_pong 0..1、blend 0..1。滤波频率为 0 时旁通。chorus（仅 Lite）使用 rate_hz 0.05..5 Hz、depth_ms 0.1..10 ms、feedback 0..0.6、width 0..1、blend 0..1。",
-            additionalProperties: { type: "number" },
+            ...FX_PARAMETERS,
+            description: "用于 attach 或 set。所有效果器支持 enable 0..1。reverb: blend 0..1, room_size 0.5..1, damping 0..1, pre_delay_ms 0..100。eq 支持 hp_freq 0..2000 Hz、lp_freq 0..20000 Hz。low、band1 到 band4、high 可设 _freq 20..20000 Hz、_q 0.1..20、_type 0..6（低架、峰值、高架、高通、低通、陷波、带通）。low_gain, band1_gain 到 band4_gain, high_gain, master_gain 均为 -20..20 dB。compressor: attack 0.1..100 ms, release 1..2000 ms, ratio 1..20, threshold -60..0 dB, makeup 0..30 dB, detector_hpf_hz 0..2000，blend 0..1（0.2.2+）。saturation 仅限 Schema 2.0，要求 Master Music 0.2.1 或更高版本。drive_db 0..12，tone_db -6..6，output_db -24..12，blend 0..1。ms_width 使用 width 0..2 和 mono_below_hz 0..500。limiter: drive_db 0..18, ceiling_db -12..0, release_ms 5..500。delay（仅 Lite）使用 time_ms 1..2000、feedback 0..0.92、hp_freq 0..2000 Hz、lp_freq 0..20000 Hz、ping_pong 0..1、blend 0..1。滤波频率为 0 时旁通。chorus（仅 Lite）使用 rate_hz 0.05..5 Hz、depth_ms 0.1..10 ms、feedback 0..0.6、width 0..1、blend 0..1。",
           },
         },
       },

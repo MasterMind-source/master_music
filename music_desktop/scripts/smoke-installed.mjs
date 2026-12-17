@@ -67,7 +67,7 @@ async function verifyRuntime() {
     required.add("decoders/ffprobe" + suffix);
     required.add("decoders/LICENSE.txt");
   }
-  const version = seed ? "0.2.0" : "0.2.1";
+  const version = seed ? "0.2.1" : "0.2.2";
   const skills = await verifiedSkills(path.join(runtime, "skills"), version);
   console.log(`PASS: ${version} verified ${skills.size} official skill SHA-256 pins.`);
   for (const id of skills.keys()) required.add(`skills/${id}/SKILL.md`);

@@ -60,12 +60,7 @@ pub struct Node {
     pub tail: usize,
     pub output: Option<usize>,
     pub needed: bool,
-}
-
-impl Node {
-    pub fn detector_delay(&self, source: &Node) -> usize {
-        self.arrival - source.latency + effects::key_latency(&self.effects)
-    }
+    pub on_audio_path: bool,
 }
 
 pub struct Graph {
@@ -105,6 +100,7 @@ impl Graph {
                         tail: 0,
                         output: None,
                         needed: false,
+                        on_audio_path: false,
                     },
                 )
                 .is_none()
@@ -138,6 +134,7 @@ impl Graph {
         for bus in returns {
             let id = bus.bus_id;
             let mix = Mix {
+                input_trim_db: None,
                 gain_db: bus.gain_db,
                 pan: bus.pan,
                 mute: bus.mute,
@@ -148,7 +145,7 @@ impl Graph {
                 .iter()
                 .map(Effect::insert_value)
                 .collect::<Res<Vec<_>>>()?;
-            effects::validate_chain(&chain)?;
+            effects::validate_chain(&chain, true)?;
             if id.trim().is_empty()
                 || id.len() > 128
                 || id == "master_bus"
@@ -283,6 +280,7 @@ impl Graph {
             let (prev, rest) = self.nodes.split_at_mut(i);
             let n = &mut rest[0];
             n.needed = n.output.is_some();
+            n.on_audio_path = n.output.is_some();
             n.arrival = n
                 .inputs
                 .iter()
@@ -302,6 +300,12 @@ impl Graph {
         for i in (0..self.nodes.len()).rev() {
             let (prev, rest) = self.nodes.split_at_mut(i);
             let n = &rest[0];
+            // Detector-only sources and private return copies never own export meters.
+            if n.on_audio_path {
+                for &(src, _) in &n.inputs {
+                    prev[src].on_audio_path = true;
+                }
+            }
             if n.needed {
                 for s in n.inputs.iter().map(|(s, _)| *s).chain(n.key) {
                     prev[s].needed = true;
@@ -329,7 +333,7 @@ impl Graph {
                 .map(|(s, _)| *s)
                 .map(|s| n.arrival - self.nodes[s].latency)
                 .sum::<usize>()
-                + n.key.map_or(0, |s| n.detector_delay(&self.nodes[s]))
+                + n.key.map_or(0, |s| n.arrival - self.nodes[s].latency)
                 + if n.track.is_some() { n.arrival } else { 0 };
             bytes = bytes.saturating_add(
                 effects::modern_state_bytes(&n.effects, rate) - size_of::<effects::Chain>()

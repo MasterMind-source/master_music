@@ -318,6 +318,8 @@ const desktop: Desktop = {
   cancelPreview: (id: string) =>
     ipcRenderer.invoke("desktop-project", id, "cancelPreview"),
   optimizeMix: (id, pick, note, revision) => ipcRenderer.invoke("desktop-project", id, "optimizeMix", pick, note, revision),
+  previewStatus: (id, url) => ipcRenderer.invoke("desktop-project", id, "previewStatus", url),
+  monoCheck: (id, url) => ipcRenderer.invoke("desktop-project", id, "monoCheck", url),
   mixerEdit: (id, edit, revision) => ipcRenderer.invoke("desktop-project", id, "mixerEdit", edit, revision),
   sendLevel: (id: string, track: string, bus: string, db: number | null, revision: number) =>
     ipcRenderer.invoke("desktop-project", id, "sendLevel", track, bus, db, revision),

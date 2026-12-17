@@ -36,7 +36,10 @@ impl Client {
         Self::with_env(cwd, &[])
     }
     pub fn with_env(cwd: &Path, env: &[(&str, &str)]) -> Self {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_music-engine"));
+        Self::with_binary(cwd, Path::new(env!("CARGO_BIN_EXE_music-engine")), env)
+    }
+    pub fn with_binary(cwd: &Path, binary: &Path, env: &[(&str, &str)]) -> Self {
+        let mut cmd = Command::new(binary);
         cmd.current_dir(cwd)
             .env("HME_AUDIO_BACKEND", "dummy")
             .env("HME_SOUND_REGISTRY", "")

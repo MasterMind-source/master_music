@@ -1,5 +1,5 @@
 import type { AudioBounds, AudioClipRange } from "./native-audio";
-import type { Summary } from "./desktop-types";
+import type { AuditReading, AuditTailMode, GainReduction, StemAuditReading, Summary } from "./desktop-types";
 import type { ModelPick } from "./composer-options";
 
 export const issues = [
@@ -19,8 +19,10 @@ export type Diagnosis = {
   unheard: AudioClipRange[];
   findings: Finding[];
   audit: {
-    ebu_r128: { integrated_lufs: number | null; lra_lu: number; true_peak_dbtp: number };
-    stems: { track_id: string; kind: string; peak_dbfs?: number; rms_dbfs?: number; status: string }[];
+    render_tail_mode: AuditTailMode;
+    ebu_r128: AuditReading;
+    gr_stats?: GainReduction[];
+    stems: StemAuditReading[];
     blocking_flags: string[];
     warnings: string[];
   };

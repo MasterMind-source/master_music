@@ -2036,7 +2036,7 @@ function App() {
               </div>;
             })
           )}
-          {optimization.card}
+          {optimization.card()}
           {task.resets?.includes(task.messages.length) && (
             <div className="context-divider" role="separator">
               新开上下文

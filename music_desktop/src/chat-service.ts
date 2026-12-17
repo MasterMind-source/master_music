@@ -142,6 +142,7 @@ function startAgentWorker(resources: string, runtime: string, home: string) {
       RUST_TEST_THREADS: process.env.RUST_TEST_THREADS,
       RAYON_NUM_THREADS: process.env.RAYON_NUM_THREADS,
       OMP_NUM_THREADS: process.env.OMP_NUM_THREADS,
+      OMP_THREAD_LIMIT: process.env.OMP_THREAD_LIMIT,
       OPENBLAS_NUM_THREADS: process.env.OPENBLAS_NUM_THREADS,
       ...(process.env.MUSIC_LIFECYCLE_LOG ? { MUSIC_LIFECYCLE_LOG: process.env.MUSIC_LIFECYCLE_LOG } : {}),
       PATH: "",
@@ -192,7 +193,20 @@ export async function refineWithAgent(
   guidance = text,
   mixOnly = false,
 ) {
-  const skills = createTurnSkills(createSkillStore(path.join(resources, "skills"), root).details(), guidance, config.skills);
+  const details = createSkillStore(path.join(resources, "skills"), root).details();
+  const mixId = "clean-mixing-spatial";
+  // The merged store resolves overrides first. Never fall through to a shadowed
+  // copy or let pins, legacy bodies or user mentions force it back into the turn.
+  const available = details.filter(s => s.id !== mixId || (s.source === "builtin" && s.mode !== "off"));
+  const mountMix = mixOnly && available.some(s => s.id === mixId);
+  let skills = mixOnly
+    ? createTurnSkills(available, mountMix ? "$" + mixId + " " + guidance : guidance)
+    : createTurnSkills(details, guidance, config.skills);
+  if (mountMix && !skills.refs().some(s => s.id === mixId)) {
+    // Preserve normal explicit selections and pins unless they exhaust the
+    // disclosure budget. In that case reserve the built-in instructions first.
+    skills = createTurnSkills(available.filter(s => s.id === mixId), "$" + mixId);
+  }
   const home = path.join(root, "pi-home");
   await mkdir(home, { recursive: true, mode: 0o700 });
   cancel.throwIfAborted();
@@ -206,12 +220,13 @@ export async function refineWithAgent(
   let input = 0,
     output = 0,
     busy = false;
+  let reason = "";
   const stop = () => child.kill("SIGKILL");
   try {
     await new Promise<void>((resolve, reject) => {
       signal.addEventListener("abort", stop, { once: true });
       child.once("error", reject);
-      child.once("exit", () => reject(Error("refine_worker_exited")));
+      child.once("exit", () => reject(signal.reason ?? Error("refine_worker_exited")));
       child.stderr?.resume();
       child.on("message", async (event: Record<string, any>) => {
         try {
@@ -238,6 +253,8 @@ export async function refineWithAgent(
             reject(Error("mix_tool_forbidden"));
           } else if (event.type === "done" && !busy) {
             budget.check();
+            const explanation = event.mixReason ?? event.text;
+            if (mixOnly && typeof explanation === "string") reason = explanation.trim();
             resolve();
           } else if (event.type === "failure" || event.type === "aborted") reject(Error("refine_agent_failed"));
         } catch (error) {
@@ -251,7 +268,7 @@ export async function refineWithAgent(
           history: emptyHistory(),
           replyStyle: "concise",
           skillContext: skills.context, skillDigests: skills.digests,
-          hasActiveSkills: skills.refs().length > 0 || !!config.skills?.length,
+          hasActiveSkills: skills.refs().length > 0 || (!mixOnly && !!config.skills?.length),
           mixOnly,
           tools: [...(mixOnly ? tools.filter(t => mixTools.has(t.name)) : tools), musicSkillTool],
           state,
@@ -275,6 +292,7 @@ export async function refineWithAgent(
     clearTimeout(kill);
   }
   signal.throwIfAborted();
+  return reason;
 }
 function unscopedSummary(
   name: string,

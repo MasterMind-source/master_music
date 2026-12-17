@@ -69,8 +69,8 @@ export function createProjectSession(
 
 /** One executor and read cache per candidate. The host supplies a scoped port,
  * including for the executor's own readbacks. No persistence callbacks here. */
-export function createCandidateSession(port: CapabilityPort, main: MusicInvariantsMemory) {
+export function createCandidateSession(port: CapabilityPort, main: MusicInvariantsMemory, mixOnly = false) {
   const memory = MusicInvariantsMemory.fromSnapshot(main.snapshot());
-  const execute = createMusicToolExecutor(memory, undefined, undefined, { authoritativeIds: true });
+  const execute = createMusicToolExecutor(memory, undefined, undefined, { authoritativeIds: true, mixOnly });
   return { memory, session: createProjectSession(port, execute) };
 }

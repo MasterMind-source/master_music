@@ -517,3 +517,33 @@ test("ordinary edits recheck live locks for detector MIDI, Solo and independent 
   await task.edit(free, "redo", [], undo.revision);
   assert.deepEqual((await task.summary()).tracks, adjusted.tracks);
 });
+
+test("nested mix errors reach the host with step and field paths, aborting even with stop_on_error false", async t => {
+  const { task, memory } = await fixture(t);
+  const before = await task.summary(), initial = await memory();
+  assert.equal(before.mix_v022_fx_v1, true);
+  const { txn_id } = await task.beginCandidate();
+  const invalid = { op: "music_mix", action: "mix_composite",
+    master: { effects: [{ effect_id: "compressor", parameters: { blend: 1.1 } }] } };
+  await assert.rejects(task.candidateCall(txn_id, "music_batch", { stop_on_error: false, steps: [
+    { op: "music_arrange", ...track }, { op: "music_batch", steps: [invalid] },
+  ] }), error => {
+    assert.equal(error.code, "candidate_step_failed");
+    assert.equal(error.details.failed_step_index, 1);
+    assert.deepEqual(error.details.step_path, [1, 0]);
+    assert.equal(error.details.original_error_code, "effect_parameter_range");
+    assert.deepEqual(error.details.field_path, ["master", "effects", 0, "parameters", "blend"]);
+    assert.deepEqual(error.details.validation_details[0].path, error.details.field_path);
+    assert.match(error.message, /steps\[1\]\.steps\[0\] effect_parameter_range master\.effects\.0\.parameters\.blend/);
+    return true;
+  });
+  await assert.rejects(task.commitCandidate(txn_id), /invalid_txn_id/);
+  assert.deepEqual(await task.summary(), before);
+  assert.deepEqual(await memory(), initial);
+  const empty = await task.beginCandidate();
+  await task.candidateCall(empty.txn_id, "music_batch", { steps: [] });
+  const receipt = await task.commitCandidate(empty.txn_id);
+  assert.equal(receipt.no_op, true);
+  assert.equal(receipt.revision, before.revision);
+  assert.deepEqual((await task.summary()).edit_history, before.edit_history);
+});

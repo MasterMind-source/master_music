@@ -249,7 +249,7 @@ export function useListen(id: string, pick: ModelPick | undefined, summary: Summ
             <>
               <h2>听审报告 · r{state.sourceRevision}</h2>
               <p>
-                综合响度 {report.audit.ebu_r128.integrated_lufs?.toFixed(1) ?? "—"} LUFS · LRA{" "}
+                {report.audit.render_tail_mode === "zero_tail" ? "审计区间（不含尾音）" : "审计区间"} · 综合响度 {report.audit.ebu_r128.integrated_lufs?.toFixed(1) ?? "—"} LUFS · LRA{" "}
                 {report.audit.ebu_r128.lra_lu.toFixed(1)} LU · 真峰值{" "}
                 {report.audit.ebu_r128.true_peak_dbtp.toFixed(1)} dBTP
               </p>

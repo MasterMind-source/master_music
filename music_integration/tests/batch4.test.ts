@@ -5,7 +5,7 @@ import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { MusicService } from '../packages/mcp-server/tools.js';
 
-async function setup(t: TestContext) {
+async function setup(t: TestContext, schema_version = '2.0') {
   const workspace = await mkdtemp(path.join(os.tmpdir(), 'batch4-'));
   const binary = process.env.HME_BINARY ?? path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine');
   const service = new MusicService({ workspace, engineKind: 'lite', binary });
@@ -14,7 +14,7 @@ async function setup(t: TestContext) {
     await rm(workspace, { recursive: true, force: true });
   });
   await service.start();
-  await service.invoke('music_project', { action: 'create', name: 'Routing' });
+  await service.invoke('music_project', { action: 'create', name: 'Routing', schema_version });
   const { track_id } = await service.invoke('music_arrange', { action: 'create_track', name: 'Lead', kind: 'midi' });
   const audio = await service.invoke('music_arrange', { action: 'create_track', name: 'Audio', kind: 'audio' });
   return { service, track_id, audio: audio.track_id, workspace };
@@ -81,10 +81,34 @@ test('stem_audit measures MIDI, imported audio, shared returns and master R128',
   await service.invoke('music_mix', { action: 'mix_composite', sends: [
     { track_id: audio, bus_id: 'reverb', gain_db: -9 }, { track_id, bus_id: 'delay', gain_db: -9 },
   ] });
+  await service.invoke('music_mix', { action: 'mix_composite',
+    tracks: [{ track_id, effects: [{ effect_id: 'eq' },
+      { effect_id: 'compressor', parameters: { threshold: -60, ratio: 5, blend: 0.5 } }] }],
+    master: { effects: [{ effect_id: 'limiter' }] } });
   const engine = t.mock.method(service.adapter, 'call');
   const audit = await service.invoke('music_analyze', { mode: 'stem_audit', start_bar: 0, end_bar: 1 });
   const renders = engine.mock.calls.filter(({ arguments: [op] }) => op === 'export_wav' || op === 'export_stem');
   assert.equal(renders.length, 1 + audit.stems.length);
+  assert.equal(audit.render_tail_mode, 'zero_tail');
+  assert.equal(audit.master_audio.render_tail_mode, 'zero_tail');
+  assert.equal(Object.keys(audit.master_audio.spectrum_bands_dbfs).length, 6);
+  for (const render of renders) {
+    assert.equal(render.arguments[1].tail_seconds, 0);
+    const raw = await render.result;
+    const target = render.arguments[0] === 'export_wav' ? audit :
+      audit.stems.find((stem: any) => stem.track_id === render.arguments[1].track_id);
+    assert.deepEqual(target.gr_stats, raw.gr_stats);
+    assert.deepEqual((target.master_audio ?? target).ebu_r128, raw.ebu_r128);
+  }
+  const comp = audit.gr_stats.find((row: any) => row.node_id === track_id);
+  assert.equal(comp.slot, 1);
+  assert.equal(comp.effect_id, 'compressor');
+  assert.ok(comp.peak_gr_db >= comp.avg_gr_db && comp.avg_gr_db > 0);
+  assert.ok(audit.gr_stats.some((row: any) => row.node_id === 'master' && row.effect_id === 'limiter'));
+  const full = await service.invoke('music_audition_render', { action: 'export_wav', artifact: 'artifacts/full.wav' });
+  assert.equal(full.render_tail_mode, 'natural_tail');
+  assert.deepEqual(full.gr_stats, full.engine.gr_stats);
+  assert.deepEqual(full.ebu_r128, full.engine.ebu_r128);
   for (const { arguments: [op, , , onLateSettlement, timeoutMs] } of renders) {
     assert.equal(timeoutMs, 120_000, `${op} should use the audio export deadline`);
     assert.equal(typeof onLateSettlement, 'function');
@@ -94,6 +118,10 @@ test('stem_audit measures MIDI, imported audio, shared returns and master R128',
     assert.ok(Number.isFinite(s.phase_correlation) && Math.abs(s.phase_correlation) <= 1, s.track_id);
     assert.ok(Number.isFinite(s.dynamic_range_db) && s.dynamic_range_db >= 0);
     assert.ok(s.spectrum_bands);
+    assert.equal(s.render_tail_mode, 'zero_tail');
+    assert.ok(Number.isFinite(s.ebu_r128.true_peak_dbtp) && Number.isFinite(s.ebu_r128.lra_lu));
+    assert.equal(Object.keys(s.spectrum_bands_dbfs).length, 6);
+    assert.ok(Number.isFinite(s.spectral_tilt_db));
   }
   assert.ok(audit.band_overlap.some((b: any) => b.pairs.some((p: any) => p.track_ids.includes('reverb'))));
   for (const key of ['integrated_lufs', 'lra_lu', 'true_peak_dbtp', 'rms_dbfs']) {
@@ -194,4 +222,55 @@ test('stem_audit flags a sub-full-scale pair with a clipping intersample peak', 
   assert.ok(audit.master_audio.peak_dbfs < -0.3);
   assert.ok(audit.master_audio.ebu_r128.true_peak_dbtp >= 1);
   assert.ok(audit.blocking_flags.includes('master_clipping'));
+});
+
+test('music_mix gates 0.2.2 before writing trim and compressor blend', async t => {
+  const { service, track_id } = await setup(t);
+  assert.equal(service.adapter.supportsMixV022Fx(), true);
+  const update = (blend: number) => ({ track_id, input_trim_db: -6,
+    effect: { action: 'attach', effect_id: 'compressor', params: { blend } } });
+  const composite = (blend: number) => ({ action: 'mix_composite',
+    tracks: [{ track_id, mix: { input_trim_db: 24 } }],
+    returns: [{ bus_id: 'room', effects: [{ effect_id: 'comp', bypassed: true, parameters: { blend } }] }],
+  });
+  const revision = service.adapter.getRevision();
+  for (const blend of [-0.01, 1.01, NaN, Infinity]) {
+    await assert.rejects(service.invoke('music_mix', update(blend)), /effect_parameter_range/);
+    await assert.rejects(service.invoke('music_mix', composite(blend)), /effect_parameter_range/);
+  }
+  await assert.rejects(service.invoke('music_mix', { track_id, input_trim_db: -25 }), /invalid_tool_arguments/);
+  await assert.rejects(service.invoke('music_mix', { track_id: 'master', input_trim_db: 0 }), /invalid_input_trim_db/);
+  assert.equal(service.adapter.getRevision(), revision);
+  const changed = await service.invoke('music_mix', update(0.5));
+  assert.equal(changed.mix.input_trim_db, -6);
+  assert.equal(changed.effect.parameters.blend, 0.5);
+  const summary = await service.invoke('music_inspect', { view: 'summary' });
+  assert.equal(summary.mix_v022_fx_v1, true);
+  assert.equal(summary.tracks[0].mix.input_trim_db, -6);
+  assert.equal(summary.tracks[0].effects[0].parameters.blend, 0.5);
+  await service.invoke('music_mix', composite(1));
+  const state = await service.adapter.call('session_summary');
+  assert.equal(state.minimum_app_version, '0.2.2');
+  assert.equal(state.tracks[0].mix.input_trim_db, 24);
+
+  t.mock.method(service.adapter, 'supportsMixV022Fx', () => false);
+  for (const input of [{ track_id, input_trim_db: 0 }, { track_id, effect: update(1).effect },
+    { action: 'mix_composite', returns: composite(0).returns }]) {
+    await assert.rejects(service.invoke('music_mix', input), /mix_v022_fx_v1_required/);
+  }
+  assert.equal(service.adapter.getRevision(), revision + 2);
+});
+
+test('Schema 1.0 preserves master R128, reports null stem R128 and omits GR', async t => {
+  const { service, track_id } = await setup(t, '1.0');
+  await service.invoke('music_sound', { action: 'bind', track_id, sound_id: 'sf2.fluidr3_gm', preset_id: 'gm.piano' });
+  await service.invoke('music_arrange', { action: 'edit_midi', track_id,
+    notes: [{ pitch: 60, start: 0, length: 1, velocity: 90 }] });
+  const audit = await service.invoke('music_analyze', { mode: 'stem_audit', track_ids: [track_id] });
+  assert.equal(audit.render_tail_mode, 'zero_tail');
+  assert.ok(Number.isFinite(audit.master_audio.ebu_r128.true_peak_dbtp));
+  assert.equal(audit.stems.length, 1);
+  assert.equal(audit.stems[0].ebu_r128, null);
+  assert.equal(audit.gr_stats, undefined);
+  assert.equal(audit.stems[0].gr_stats, undefined);
 });

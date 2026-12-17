@@ -1288,7 +1288,14 @@ test("long song auditions stream the requested bytes and survive the next render
   media.issue(mini, "song");
   media.issue(mini, "song");
   const reference = media.issue(mini, "song", "audio/flac");
-  assert.equal(fetch().status, 200);
+  const response = fetch();
+  assert.equal(response.status, 200);
+  await response.body.cancel();
+  const mono = await media.monoCheck(url, "song");
+  assert.equal(mono.status, "ready");
+  const head = media.fetch(new Request(mono.url, { method: "HEAD" }));
+  assert.equal(head.headers.get("content-length"), String(44 + (bytes.size - 44) / 2));
+  assert.equal(media.status(url, "song"), "preview_expired");
   assert.equal(media.fetch(new Request(previousReference)).status, 404);
   assert.equal(media.fetch(new Request(reference, { method: "HEAD" })).headers.get("content-type"), "audio/flac");
   media.clear("song");

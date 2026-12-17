@@ -107,6 +107,20 @@ fn three_minute_mix_with_eq_reverb_and_master_limiter_fits_work_budget() {
     let wav = hound::WavReader::open(dir.path().join("mix.wav")).unwrap();
     assert_eq!(wav.spec().sample_rate, rate);
     assert_eq!(wav.duration(), frames);
+    assert!(exported.get("gr_stats").is_none());
+    if let Some(binary) = std::env::var_os("HME_V021_BINARY") {
+        drop(client);
+        let mut old = Client::with_binary(dir.path(), binary.as_ref(), &[]);
+        old.ok(json!({"op":"open","path":"project"}));
+        old.ok(json!({"op":"export_wav","path":"old.wav","end_samples":frames}));
+        // Compare the float bits, including signed zero, without loading both WAVs.
+        let old_wav = hound::WavReader::open(dir.path().join("old.wav")).unwrap();
+        let bits = |r: hound::WavReader<std::io::BufReader<fs::File>>| {
+            r.into_samples::<f32>().map(|s| s.unwrap().to_bits())
+        };
+        assert!(bits(wav).eq(bits(old_wav)));
+        eprintln!("Schema 1.0 v0.2.1 PCM equal: {} stereo frames", frames);
+    }
 }
 
 #[test]

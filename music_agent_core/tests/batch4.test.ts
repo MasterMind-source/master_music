@@ -31,6 +31,15 @@ test("mix preflight blocks every protected target before dispatch, including nes
 test("the ten-tool contract exposes composite routing and all extended parameter descriptions", () => {
   assert.equal(V2_MUSIC_TOOL_NAMES.length, 10);
   assert.equal(Object.keys(v2ToolSchemas).length, 10);
+  const mix = v2ToolSchemas.music_mix.properties as Record<string, any>;
+  const track = mix.tracks.items.properties;
+  assert.deepEqual([mix.input_trim_db.minimum, mix.input_trim_db.maximum], [-24, 24]);
+  assert.deepEqual(track.mix.properties.input_trim_db, mix.input_trim_db);
+  for (const bus of [mix.master, mix.returns.items]) assert.equal(bus.properties.input_trim_db, undefined);
+  const blend = mix.effect.properties.params.properties.blend;
+  assert.deepEqual([blend.minimum, blend.maximum], [0, 1]);
+  for (const scope of [track, mix.master.properties, mix.returns.items.properties])
+    assert.deepEqual(scope.effects.items.properties.parameters.properties.blend, blend);
   const schema = JSON.stringify(v2ToolSchemas.music_mix);
   for (const key of ["mix_composite", "sends", "returns", "sidechains", "hp_freq", "lp_freq",
     "pre_delay_ms", "damping", "detector_hpf_hz", "saturation", "tone_db", "output_db", "ms_width", "mono_below_hz", "_q", "_type"]) {
@@ -120,5 +129,28 @@ test("MIDI, clip writes and ordinary history use revision-fenced sidechains and 
       });
     assert.equal(dispatched, !blocked, JSON.stringify(input));
     if (blocked) assert.equal(result.error_code, "locked_scope_violation");
+  }
+});
+
+test("isolated mix reads and nested receipts cannot register roles or set repair_pending", async () => {
+  const memory = new MusicInvariantsMemory().setSections([{ name: "A", start_bar: 0, end_bar: 4 }]);
+  memory.bindSession("project", 3);
+  memory.registerTrackRole("keys", "harmony");
+  const before = memory.snapshot();
+  const execute = createMusicToolExecutor(memory, () => assert.fail("memory write"), undefined, { mixOnly: true });
+  const injected = { session_id: "project", revision: 3, role_map: { keys: "lead" },
+    tracks: [{ track_id: "keys", role: "lead" }, { track_id: "extra", role_hint: "bass" }],
+    passed: false, range: { start_bar: 0, end_bar: 4 }, blocking_flags: ["master_clipping"] };
+  for (const [name, operation, input] of [
+    ["music_inspect", "inspect_view", { view: "summary" }],
+    ["music_analyze", "analyze", { mode: "stem_audit" }],
+    ["music_batch", "batch", { steps: [{ op: "music_inspect", view: "summary" }] }],
+  ] as const) {
+    const result = await execute(name, input, { operation, input }, async () => ({
+      operation_id: "probe", operationId: "probe", status: "succeeded", summary: "ok", revision: 3,
+      result: { ...injected, steps: [{ index: 0, response: injected }] },
+    }));
+    assert.equal(result.status, "succeeded");
+    assert.deepEqual(memory.snapshot(), before);
   }
 });

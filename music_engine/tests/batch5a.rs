@@ -324,3 +324,55 @@ fn live_locks_guard_midi_fx_solo_and_both_sides_of_routing_without_master_fanout
     assert_eq!(c.call(q)["error_code"], "locked_scope");
     assert_eq!(before, c.ok(json!({"op":"session_summary"})));
 }
+
+#[test]
+fn signed_pre_v022_mix_survives_open_save_and_render() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let binary = std::env::var_os("HME_V021_BINARY")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_music-engine").into());
+    let mut old = Client::with_binary(root, binary.as_ref(), &[]);
+    old.create();
+    wav(&root.join("source.wav"), 48000, 16, false, 2);
+    let track = old.ok(json!({"op":"audio_import","path":"source.wav","track_name":"Source"}))
+        ["track_id"]
+        .clone();
+    old.ok(json!({"op":"project_apply","mode":"merge","project":{"tracks":[{"track_id":track,"effects":[
+        {"effect_id":"saturation"},{"effect_id":"compressor","parameters":{"threshold":-24,"detector_hpf_hz":90}}
+    ]}],"master":{"effects":[{"effect_id":"limiter","parameters":{"drive_db":12}}]}}}));
+    let q = begin(&mut old, 2);
+    old.ok(json!({"op":"timeline_set","bpm":132,"txn_id":q["txn_id"],"candidate_revision":0}));
+    let receipt = old.ok(q.clone());
+    let file = root.join("project/project.mproj.json");
+    let signed = fs::read(&file).unwrap();
+    let dump = old.ok(json!({"op":"project_dump"}));
+    assert!(dump["project"]["tracks"][0]["mix"]
+        .get("input_trim_db")
+        .is_none());
+    assert!(dump["project"]["tracks"][0]["effects"][1]["parameters"]
+        .get("blend")
+        .is_none());
+    let render = json!({"op":"export_wav","path":"out.wav","end_samples":10000,"tail_seconds":0});
+    old.ok(render.clone());
+    let pcm = fs::read(root.join("out.wav")).unwrap();
+    assert!(pcm[44..].iter().any(|&x| x != 0));
+    old.ok(json!({"op":"save"}));
+    let saved = fs::read(&file).unwrap();
+    drop(old);
+    fs::write(&file, &signed).unwrap();
+
+    let mut c = Client::new(root);
+    c.ok(json!({"op":"open","path":"project"}));
+    assert_eq!(c.ok(q), receipt);
+    assert_eq!(fs::read(&file).unwrap(), signed);
+    assert_eq!(c.ok(json!({"op":"project_dump"})), dump);
+    assert_eq!(
+        c.ok(json!({"op":"session_summary"}))["minimum_app_version"],
+        "0.2.1"
+    );
+    c.ok(json!({"op":"save"}));
+    assert_eq!(fs::read(&file).unwrap(), saved);
+    c.ok(json!({"op":"reopen"}));
+    c.ok(render);
+    assert_eq!(fs::read(root.join("out.wav")).unwrap(), pcm);
+}

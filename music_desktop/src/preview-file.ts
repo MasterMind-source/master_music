@@ -9,6 +9,13 @@ export class PreviewFile {
   release() {
     if (--this.owners === 0) void this.handle.close().catch(() => {}).finally(this.onClose);
   }
+  async readInto(buffer: Uint8Array, position: number) {
+    for (let offset = 0; offset < buffer.length;) {
+      const { bytesRead } = await this.handle.read(buffer, offset, buffer.length - offset, position + offset);
+      if (!bytesRead) throw Error("incomplete_preview");
+      offset += bytesRead;
+    }
+  }
   stream(from: number, to: number) {
     this.retain();
     let position = from, done = false;

@@ -39,7 +39,12 @@ pub(super) struct Mixer {
     states: Vec<Option<State>>,
 }
 impl Mixer {
-    pub fn new(g: Graph, p: &Project, tracks: &mut [TrackRender<'_>]) -> Self {
+    pub fn new(
+        g: Graph,
+        p: &Project,
+        tracks: &mut [TrackRender<'_>],
+        export: Option<std::ops::Range<usize>>,
+    ) -> Self {
         let states = g
             .nodes
             .iter()
@@ -56,17 +61,20 @@ impl Mixer {
                     if let Some(i) = track {
                         tracks[i].node = Some(idx);
                     }
+                    let mut chain = effects::Chain::build(&n.effects, p.sample_rate, true);
+                    if let Some(window) = export.as_ref().filter(|_| n.on_audio_path) {
+                        chain.meter_export(
+                            window.start + n.arrival,
+                            window.end + n.arrival,
+                            p.sample_rate,
+                        );
+                    }
                     State {
                         block: vec![[0.; 2]; CHUNK_FRAMES],
                         raw: Delay::new(if track.is_some() { n.arrival } else { 0 }),
                         inputs: n.inputs.iter().map(|&(s, _)| edge(s)).collect(),
-                        detector: n.key.map(|s| {
-                            (
-                                Delay::new(n.detector_delay(&g.nodes[s])),
-                                vec![[0.; 2]; CHUNK_FRAMES],
-                            )
-                        }),
-                        chain: effects::Chain::build(&n.effects, p.sample_rate, true),
+                        detector: n.key.map(|s| (edge(s), vec![[0.; 2]; CHUNK_FRAMES])),
+                        chain,
                         track,
                     }
                 })
@@ -74,6 +82,25 @@ impl Mixer {
             .collect();
         Self { graph: g, states }
     }
+    pub fn gr_stats(&self) -> Vec<serde_json::Value> {
+        let mut rows = Vec::new();
+        for (n, state) in self.graph.nodes.iter().zip(&self.states) {
+            if n.on_audio_path {
+                let id = if n.track.is_none() && n.id != "master" {
+                    format!("return:{}", n.id)
+                } else {
+                    n.id.clone()
+                };
+                state
+                    .as_ref()
+                    .unwrap()
+                    .chain
+                    .gr_stats(&n.effects, &id, &mut rows);
+            }
+        }
+        rows
+    }
+
     pub fn begin(&mut self, len: usize) {
         for state in self.states.iter_mut().flatten() {
             state.block[..len].fill([0.; 2]);
@@ -113,12 +140,18 @@ impl Mixer {
                     y[1] += x[1] * gain;
                 }
             }
+            if let (Some(_), Some(db)) = (n.track, n.mix.input_trim_db) {
+                let gain = 10f32.powf(db as f32 / 20.);
+                for sample in block.iter_mut().flatten() {
+                    *sample *= gain;
+                }
+            }
             let key = state.detector.as_mut().map(|(delay, buffer)| {
                 let input = &prev[n.key.unwrap()].as_ref().unwrap().block;
                 for (y, &x) in buffer[..len].iter_mut().zip(input) {
                     *y = delay.step(x);
                 }
-                &buffer[..len]
+                &mut buffer[..len]
             });
             state.chain.keyed(block, key)?;
             if let Some(id) = state.track {

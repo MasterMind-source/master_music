@@ -235,6 +235,9 @@ pub fn failure(q: &Value, code: &str) -> Value {
                 | "mix_cycle"
                 | "sidechain_requires_compressor"
                 | "unsupported_mix_buses"
+                | "input_trim_requires_track"
+                | "input_trim_requires_schema_2"
+                | "unsupported_app_version"
                 | "effect_requires_schema_2"
                 | "unsupported_schema_version"
                 | "builtin_sound_protected"
@@ -492,6 +495,7 @@ impl Engine {
             }
         }
         p.commit_identity = None;
+        p.refresh_version();
         if self.staging {
             return self.stage(p);
         }
@@ -570,6 +574,9 @@ impl Engine {
             track
         }).collect();
         let mut v = json!({"schema_version":p.schema_version,"mix_buses":p.mix_buses,"session_id":p.session_id,"revision":p.revision,"dirty":p.dirty,"sample_rate":p.sample_rate,"timeline":p.timeline.public(),"transport":transport(!inspect),"tracks":tracks});
+        if let Some(version) = p.required_version() {
+            v["minimum_app_version"] = json!(version);
+        }
         v["catalog_revision"] = json!(self.catalog.catalog_revision());
         v["tempo_map_count"] = json!(p.timeline.tempo_map.len());
         if !self.staging && !inspect {
@@ -602,7 +609,7 @@ impl Engine {
     fn discover(&mut self) -> Res<Value> {
         self.catalog.refresh()?;
         let capabilities: Value = serde_json::from_str(include_str!("capabilities.json")).unwrap();
-        let mut result = json!({"engine_version":"music-engine-0.1.0","sound_mapping":{"version":1},"desktop_edit":{"version":1,"sound_catalog_v2":true,"mix_buses_v1":true,"saturation_fx_v1":true,"query":"clip_query","transaction":"desktop_edit","velocity_patch":true,"range_preview":true,"scoped_inspection":true,"undoable_midi_range":true,"undoable_project_merge":true,"undoable_transaction_group":true},"protocol":{"name":"stdio-jsonl","draft_version":"0.1"},"backend":{"mode":"Dummy","realtime_audition":{"availability":"unavailable","reason":"Dummy backend selected; realtime audition is disabled"},"offline_export":{"availability":"available","reason":"native SF2, WavKit and SFZ, DSP, WAV/FLAC and SMF1 offline rendering"}},"capabilities":capabilities["capabilities"],"sound_capabilities":capabilities["sound_capabilities"],"sound_catalog":self.catalog.public(),"error_model":{"categories":["precondition","unavailable","invalid_input","conflict","execution_failed","uncertain"],"fields":["error_code","error_category","retryable","recovery_hint"]},"limitations":["single writer per directory project","SF2, WavKit and SFZ offline synthesis","native DSP; parameters aligned to Wave 0 TTL","Dummy transport; realtime audition unavailable","OxiSynth internal 64-sample scheduling granularity"]});
+        let mut result = json!({"engine_version":"music-engine-0.1.0","sound_mapping":{"version":1},"desktop_edit":{"version":1,"sound_catalog_v2":true,"mix_buses_v1":true,"saturation_fx_v1":true,"mix_v022_fx_v1":true,"query":"clip_query","transaction":"desktop_edit","velocity_patch":true,"range_preview":true,"scoped_inspection":true,"undoable_midi_range":true,"undoable_project_merge":true,"undoable_transaction_group":true},"protocol":{"name":"stdio-jsonl","draft_version":"0.1"},"backend":{"mode":"Dummy","realtime_audition":{"availability":"unavailable","reason":"Dummy backend selected; realtime audition is disabled"},"offline_export":{"availability":"available","reason":"native SF2, WavKit and SFZ, DSP, WAV/FLAC and SMF1 offline rendering"}},"capabilities":capabilities["capabilities"],"sound_capabilities":capabilities["sound_capabilities"],"sound_catalog":self.catalog.public(),"error_model":{"categories":["precondition","unavailable","invalid_input","conflict","execution_failed","uncertain"],"fields":["error_code","error_category","retryable","recovery_hint"]},"limitations":["single writer per directory project","SF2, WavKit and SFZ offline synthesis","native DSP; parameters aligned to Wave 0 TTL","Dummy transport; realtime audition unavailable","OxiSynth internal 64-sample scheduling granularity"]});
         result["catalog_revision"] = json!(self.catalog.catalog_revision());
         result["midi_pitch_bend"] = json!({"version":1});
         result["midi_export"] = json!({"range":true});
@@ -650,6 +657,7 @@ impl Engine {
         let (dir, file) = Session::acquire(path, true)?;
         let mut p = Project {
             commit_identity: None,
+            minimum_app_version: None,
             mix_buses: None,
             schema_version: version.clone(),
             session_id: format!("sess-{}", &state::hash(state::unique().as_bytes())[..16]),
@@ -817,6 +825,7 @@ impl Engine {
                 p.revision = p.revision.checked_add(1).ok_or("invalid_revision")?;
                 p.dirty = false;
                 p.commit_identity = None;
+                p.refresh_version();
                 s.write(&p)?;
                 s.project = p;
                 Ok(json!({"revision":s.project.revision}))
@@ -830,6 +839,7 @@ impl Engine {
                 p.revision = p.revision.checked_add(1).ok_or("invalid_revision")?;
                 p.dirty = false;
                 p.commit_identity = None;
+                p.refresh_version();
                 let next = Session {
                     project: p,
                     dir: dir.clone(),
@@ -1112,6 +1122,9 @@ impl Engine {
                 if !(-1. ..=1.).contains(&pan) {
                     return err("invalid_pan");
                 }
+                if q.get("input_trim_db").is_some() {
+                    m.input_trim_db = Some(number(q, "input_trim_db", "invalid_input_trim_db")?);
+                }
                 m.gain_db = gain;
                 m.pan = pan;
                 m.mute = boolean(q, "mute", m.mute)?;
@@ -1294,6 +1307,9 @@ impl Engine {
                 }
                 if target.is_none() {
                     result["effective_track_count"] = json!(rendered.effective_track_count);
+                }
+                if !rendered.gr_stats.is_empty() {
+                    result["gr_stats"] = Value::Array(rendered.gr_stats);
                 }
                 if rendered.tail_truncated {
                     result["tail_truncated"] = json!(true);

@@ -1,13 +1,15 @@
 import { audibleTracks, refineBlock, refineBounds, roundLimit, type Diagnosis, type Finding, type Phase, type RefineOptions } from "./listen-contract.ts";
 import { barTimes, diagnosticPrompt, peaks, samplePlan, validateDiagnosis } from "./listen-refine.ts";
 import type { AudioConnection, NativeAudio } from "./native-audio.ts";
+import { mixAlignment, objectiveAudit, mixerSnapshot, mixChanges, mixReason, mixContext } from "./mix-evidence.ts";
 import { projectTransactions } from "./candidate-project.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { bindOperation, desktopLedger, type AgentCall, type Binding } from "./desktop-ledger.ts";
 import { buildDiagnosticBundle } from "./diagnostics.ts";
 export { buildDiagnosticBundle } from "./diagnostics.ts";
 export { bindOperation } from "./desktop-ledger.ts";
-import { isReferenceMeter, mixerReturns, type MixerEdit, type InsertEffect, type MixResult } from "./desktop-types.js";
+import { isReferenceMeter, type MixerEdit, type MixResult } from "./desktop-types.js";
+import { mixerPatch } from "./mixer-edit.js";
 import { execFile, spawn } from "node:child_process";
 import { classifyExportError, encodeExportMp3, ExportAudioError, nativeAudioFFmpeg, probeMp3Encoder, type AudioClipRange, type ListeningAudioSource, type ListeningSource } from "./native-audio.ts";
 export { copyProjectSkills, createSkillStore } from "../../music_agent_core/index.ts";
@@ -25,7 +27,7 @@ export { soundLibraryCatalog } from "./sound-library.ts";
 import {
   WorkbenchCommands, WORKBENCH_COMMANDS, AudioReadingStore, type AudioReadingOverrides,
   WorkbenchStateStore, isReadOnlyMusicTool, normalizeBatchSteps, createProjectSession,
-  MusicInvariantsMemory, capabilityResultBody, createMusicToolExecutor,
+  MusicInvariantsMemory, capabilityResultBody, createMusicToolExecutor, groupLocks, ExecutionBudgetTracker,
   buildFullSongContextGuidance, isWorkspaceRelativePath, type CapabilityRequest,
   McpCapabilityPort, StdioMcpClient,
 } from "../../music_agent_core/index.ts";
@@ -82,6 +84,7 @@ const referencePrefix = "ref://workspace_refs/";
 
 type ReferenceSource = {
   summary: ReferenceReading;
+  facts?: Record<string, unknown>;
   fileName?: string;
   sha256: string;
   requestedRange?: ReferenceRange;
@@ -384,7 +387,7 @@ export async function openTask(
         const scope = transactions.binding();
         const receiptLookup = midiReceiptOnly && name === "music_arrange" && args.action === "import_midi" &&
           args.import_id === operation_id;
-        if (memory.snapshot().disk_reopen_required && !receiptLookup && !isReadOnlyMusicTool(name, args) &&
+        if ((transactions.mixFrozen() || memory.snapshot().disk_reopen_required) && !receiptLookup && !isReadOnlyMusicTool(name, args) &&
             !(name === "music_project" && ["reopen", "close"].includes(String(args.action))))
           throw Error("recovery_required");
         if (!scope.txn_id && !scope.transaction && !isReadOnlyMusicTool(name,args)) transactions.drop();
@@ -425,6 +428,7 @@ export async function openTask(
               : join(resources, "decoders"),
       TMPDIR: process.env.TMPDIR, CARGO_BUILD_JOBS: process.env.CARGO_BUILD_JOBS,
       RUST_TEST_THREADS: process.env.RUST_TEST_THREADS, RAYON_NUM_THREADS: process.env.RAYON_NUM_THREADS,
+      OMP_THREAD_LIMIT: process.env.OMP_THREAD_LIMIT,
       OMP_NUM_THREADS: process.env.OMP_NUM_THREADS, OPENBLAS_NUM_THREADS: process.env.OPENBLAS_NUM_THREADS,
       MUSIC_TASK_ID: taskId, MUSIC_SESSION_GENERATION: generation,
       HME_DESKTOP_PREVIEW_CANCEL: cancelFile,
@@ -442,7 +446,11 @@ export async function openTask(
   });
   const transactions = projectTransactions({taskId, resources, memoryFile, memory,
     generation: () => generation, client: () => client, enqueue:runProject, freeze:freezeWrites,
-    changed() { clearCatalogReads(); syncChanged(); } });
+    changed(mixRevision) {
+      if (mixRevision !== undefined) resumePoint = { revision: mixRevision, source: "save" };
+      clearCatalogReads();
+      syncChanged();
+    } });
   let client: StdioMcpClient = makeClient();
   activeClients.add(client);
   async function closeClient() {
@@ -850,7 +858,8 @@ export async function openTask(
     // A new append does not change the business state sent to the renderer.
     const { dropped, gap, degraded } = ledger.snapshot();
     return {
-      revision: snapshot.revision ?? 0,
+      // A confirmed mix advances the project without writing musical memory.
+      revision: Math.max(snapshot.revision ?? 0, resumePoint?.revision ?? 0),
       pendingManualEdits: unackedEdits().map((edit) => ({ ...edit })),
       invariants: {
         key: snapshot.key,
@@ -863,8 +872,8 @@ export async function openTask(
         trackRoles: snapshot.track_roles,
       },
       ...chat?.syncState(),
-      resumePoint: snapshot.recovery_required || snapshot.disk_reopen_required || chat?.requiresReopen() ? undefined : resumePoint,
-      ledger: { dropped, gap, degraded }, diskReopenRequired: !!snapshot.disk_reopen_required || chat?.requiresReopen(),
+      resumePoint: transactions.mixFrozen() || snapshot.recovery_required || snapshot.disk_reopen_required || chat?.requiresReopen() ? undefined : resumePoint,
+      ledger: { dropped, gap, degraded }, diskReopenRequired: transactions.mixFrozen() || !!snapshot.disk_reopen_required || chat?.requiresReopen(),
     };
   }
   function syncChanged() {
@@ -1043,6 +1052,19 @@ export async function openTask(
   const exportJobs = new Map<string, { abort: AbortController; work: Promise<ExportResult> }>();
   const cancelExports = () => { for (const job of exportJobs.values()) job.abort.abort(); };
 
+  async function privateExportDirectory(prefix: string) {
+    const ref = await readFile(refFile, "utf8");
+    if (!isWorkspaceRelativePath(ref)) throw Error("invalid_project_ref");
+    const project = await realpath(join(root, ref));
+    if (!project.startsWith(root + sep)) throw Error("invalid_project_ref");
+    const tempRoot = join(project, ".tmp");
+    await mkdir(tempRoot, { mode: 0o700 }).catch(error => { if (error.code !== "EEXIST") throw error; });
+    if (!(await lstat(tempRoot)).isDirectory() || await realpath(tempRoot) !== tempRoot)
+      throw Error("invalid_export_artifact");
+    await mkdir(join(project, prefix), { mode: 0o700 });
+    return join(project, prefix);
+  }
+
   function exportFiles(format: ExportFormat, destination: string, start_bar: number, end_bar: number,
     trackIds?: string[], cancellation?: AbortSignal) {
     const jobId = randomUUID();
@@ -1076,17 +1098,8 @@ export async function openTask(
         const artifacts = await runProject(async () => {
           checkCancelled();
           const before = await recoverRead(readSummary);
-          const ref = await readFile(refFile, "utf8");
-          if (!isWorkspaceRelativePath(ref)) throw Error("invalid_project_ref");
-          const project = await realpath(join(root, ref));
-          if (!project.startsWith(root + sep)) throw Error("invalid_project_ref");
           const prefix = ".tmp/export-" + jobId;
-          const tempRoot = join(project, ".tmp");
-          await mkdir(tempRoot, { mode: 0o700 }).catch(error => { if (error.code !== "EEXIST") throw error; });
-          if (!(await lstat(tempRoot)).isDirectory() || await realpath(tempRoot) !== tempRoot)
-            throw Error("invalid_export_artifact");
-          await mkdir(join(project, prefix), { mode: 0o700 });
-          temporary = join(project, prefix);
+          temporary = await privateExportDirectory(prefix);
           signal.addEventListener("abort", cancelRender, { once: true });
           renderDeadline = setTimeout(() => abort.abort(new ExportAudioError("export_timeout")), 15 * 60_000);
           renderDeadline.unref();
@@ -1270,11 +1283,12 @@ export async function openTask(
         releaseAudio(cache.get(oldest)!.bytes);
         cache.delete(oldest);
       }
-      const reading = !track_id && engine?.ebu_r128;
+      const reading = engine?.ebu_r128;
       const meter: MasterReading | undefined = reading ? {
         integrated_lufs: reading.integrated_lufs,
         lra_lu: reading.lra_lu,
         true_peak_dbtp: reading.true_peak_dbtp,
+        ...(engine.gr_stats && { gr_stats: engine.gr_stats }),
       } : undefined;
       cache.set(key, { bytes, meter });
       return { revision, bytes, meter };
@@ -1477,7 +1491,8 @@ export async function openTask(
       meter: Number.isInteger(musical?.meter?.numerator) ? musical?.meter : undefined,
       key: typeof musical?.key?.key_string === "string" ? musical.key : undefined,
     };
-    return { summary, fileName: basename(ref), sha256: entry.sha256, requestedRange: segment };
+    return { summary, fileName: basename(ref), sha256: entry.sha256, requestedRange: segment,
+      facts: report.facts as Record<string, unknown> | undefined };
   }
 
   const associationFile = (bundleId: string) => join(root, "references", bundleId + ".source.json");
@@ -1585,83 +1600,123 @@ export async function openTask(
   async function mixerEdit(edit: MixerEdit, revision: number) {
     const state = await summary() as Summary;
     if (state.revision !== revision) throw Error("stale_expected_revision");
-    const returns = mixerReturns(state);
-    const target = edit.target === "master" ? state.master : edit.target === "return"
-      ? returns.find(bus => bus.bus_id === edit.id) : state.tracks.find(t => t.track_id === edit.id);
-    if (!target) throw Error("混音通道不可用");
-    function patchEffects(chain: InsertEffect[] | undefined, effect: InsertEffect) {
-      if (!chain) throw Error("未读取到完整效果链，请刷新工程");
-      const found = chain.find(f => f.effect_id === effect.effect_id);
-      const next = { ...found, effect_id: effect.effect_id,
-        parameters: { ...found?.parameters, ...effect.parameters },
-        bypassed: effect.bypassed ?? found?.bypassed ?? false };
-      return found ? chain.map(f => f === found ? next : f) : [...chain, next];
-    }
-    const change = "effect" in edit ? { effects: patchEffects(target.effects, edit.effect) }
-      : { gain_db: edit.gain_db };
-    const patch = edit.target === "master" ? { master: change }
-      : edit.target === "return" ? { returns: returns.map(bus => bus === target ? { ...bus, ...change } : bus) }
-      : { tracks: [{ track_id: edit.id, ...("gain_db" in change ? { mix: change } : change) }] };
+    const patch = mixerPatch(state, edit);
     const result = await call("music_mix", { action: "mix_composite", ...patch }, revision);
-    await saveManualEdit(result, edit.id + " · " + ("effect" in edit ? edit.effect.effect_id : edit.gain_db + " dB"),
-      edit.target === "track" ? edit.id : undefined);
+    const label = "effect" in edit ? edit.effect.effect_id : "gain_db" in edit ? edit.gain_db + " dB" : edit.action;
+    await saveManualEdit(result, edit.id + " · " + label, edit.target === "track" ? edit.id : undefined);
   }
 
-  // Full master, never a playback selection or loudness-matched player output.
-  async function measureMix(revision: number): Promise<MasterReading> {
-    return runProject(async () => {
-      const fileName = "mix-meter-" + randomUUID() + ".wav";
-      const result = await unwrap(port.invoke({
-        operation: "audition_render", operation_id: randomUUID(), expected_revision: revision,
-        input: { action: "export_wav", artifact: "artifacts/" + fileName },
-        deadline: Date.now() + 130000,
-      }));
-      await rm(await artifactPath(result.workspace_artifact, fileName), { force: true });
-      if (result.revision !== revision) throw Error("stale_expected_revision");
-      const reading = result.engine?.ebu_r128;
-      if (!Number.isFinite(reading?.true_peak_dbtp)) throw Error("全曲真峰值计量不可用");
-      const { integrated_lufs, lra_lu, true_peak_dbtp } = reading;
-      return { integrated_lufs, lra_lu, true_peak_dbtp };
-    });
-  }
-
-  async function optimizeMix(config: ChatConfig, note: string, revision: number, signal: AbortSignal): Promise<MixResult> {
+  async function optimizeMix(config: ChatConfig, note: string, revision: number, cancel: AbortSignal,
+    publish?: (before: PreviewAudio, after: PreviewAudio) => { before_audio: string; after_audio: string }): Promise<MixResult> {
+    const budget = new ExecutionBudgetTracker().start();
+    const deadline = Date.now() + budget.caps.wall;
+    const signal = AbortSignal.any([cancel, budget.signal]);
     const start = generation;
-    const initial = await summary();
-    const block = refineBlock(initial as Summary);
-    if (block) throw Error(block);
-    function check() {
+    // The desktop owns only its private destination. Integration cleans up
+    // the original render and cancellation marker even on lost replies.
+    const previews: PreviewAudio[] = [];
+    function render(name: string, input: Record<string, unknown>, expected_revision: number) {
+      return runProject(async () => {
+        signal.throwIfAborted();
+        if (generation !== start || head.project_revision !== expected_revision) throw Error("stale_expected_revision");
+        try {
+          const result = await client.invokeMcpTool(name, { ...input, expected_revision, operation_id: randomUUID() },
+            signal, Math.max(1, deadline - Date.now()));
+          signal.throwIfAborted();
+          if (result.error_code) throw Error(result.error_code);
+          if (result.revision !== expected_revision) throw Error("stale_expected_revision");
+          return result;
+        } catch (error) {
+          // The MCP cancellation notification precedes this queued read. Allow
+          // the remote finally to settle before returning to the editor.
+          if (signal.aborted || String(error).includes("deadline exceeded"))
+            await client.invokeMcpTool("music_inspect", { view: "summary", include_notes: false,
+              operation_id: randomUUID() }, undefined, 5000).catch(() => {});
+          throw signal.reason ?? error;
+        }
+      });
+    }
+    async function measureMix(at: number): Promise<MasterReading> {
+      const prefix = ".tmp/mix-preview-" + randomUUID();
+      const directory = publish && await privateExportDirectory(prefix);
+      try {
+        const result = await render("music_audition_render", { action: "export_wav",
+          ...(directory && { artifact: prefix + "/mix.wav" }) }, at);
+        const reading = result.engine?.ebu_r128;
+        if (result.render_tail_mode !== "natural_tail" || !Number.isFinite(reading?.true_peak_dbtp))
+          throw Error("全曲真峰值计量不可用");
+        if (directory) previews.push(await previewAudio(relative(root, join(directory, "mix.wav"))));
+        const { integrated_lufs, lra_lu, true_peak_dbtp } = reading;
+        return { integrated_lufs: Number.isFinite(integrated_lufs) ? integrated_lufs : null,
+          lra_lu, true_peak_dbtp, render_tail_mode: result.render_tail_mode,
+          ...(result.engine.gr_stats && { gr_stats: result.engine.gr_stats }) };
+      } finally {
+        if (directory) await rm(directory, { recursive: true, force: true, maxRetries: 3 });
+      }
+    }
+    return transactions.runMix(signal, async () => {
       signal.throwIfAborted();
-      if (start !== generation || initial.revision !== revision || head.project_revision !== revision ||
-          head.engine_revision !== initial.engine_revision) throw Error("stale_expected_revision");
-    }
-    check();
-    const before = await measureMix(revision);
-    const state = await chatSnapshot();
-    const anchors = await contextAnchors();
-    check();
-    const { txn_id } = await transactions.api.beginCandidate();
-    try {
+      const initial = await transactions.readMixer();
+      if (initial.error_code) throw Error(initial.error_code);
+      const project = initial as Summary;
+      const block = refineBlock(project);
+      if (block) throw Error(block);
+      function check() {
+        budget.check();
+        signal.throwIfAborted();
+        if (start !== generation || initial.revision !== revision || head.project_revision !== revision ||
+            head.engine_revision !== initial.engine_revision) throw Error("stale_expected_revision");
+      }
       check();
-      const text = "让 AI 混音优化。方向：" + (note || "按当前编配平衡各轨") +
-        "\n工程版本 " + initial.schema_version + "。原版 EBU R128 " + JSON.stringify(before) +
-        (initial.schema_version === "1.0" ? "。旧版不支持发送、返回、M/S、饱和及扩展 EQ 参数。" : "");
-      await refineWithAgent(root, resources, runtime, config, state, anchors, text, signal, (name, args, sig) => {
+      const original = mixerSnapshot(project);
+      const audit = await render("music_analyze", { mode: "stem_audit", session_id: initial.session_id,
+        start_bar: 0, end_bar: Math.max(1, projectBars(initial as ProjectExtent)) }, revision);
+      check();
+      const evidence = objectiveAudit(audit, project.tracks);
+      const before = await measureMix(revision);
+      check();
+      const live = memory.snapshot();
+      const locks = groupLocks(live, live);
+      const locked_track_ids = project.tracks.map(t => t.track_id).filter(id => locks.includes("all") || locks.includes(id));
+      const state = mixContext(project, original, locked_track_ids, referenceReading?.summary, referenceReading?.facts);
+      const text = "让 AI 混音优化。方向：" + (note.trim().slice(0, 500) || "按当前编配平衡各轨") +
+        (project.schema_version === "1.0" ? "。旧版不支持输入 Trim、发送、返回、M/S、饱和及扩展 EQ 参数。" : "") +
+        "\n原版全尾音计量 " + JSON.stringify({ ...before, gr_stats: undefined }) +
+        "\n客观预审计 stem_audit " + JSON.stringify(evidence);
+      check();
+      const { txn_id } = await transactions.api.beginCandidate();
+      try {
         check();
-        return transactions.api.candidateCall(txn_id, name, args, sig);
-      }, note, true);
-      check();
-      // Once publication starts, resolve its receipt even if the UI closes.
-      const saved = await transactions.api.commitCandidate(txn_id, undefined, { verify_true_peak_before_commit: true });
-      if (saved.no_op) return { revision: saved.revision, before, after: before };
-      // A readback failure cannot roll back or obscure a confirmed publication.
-      const after = await measureMix(saved.revision).catch(() => undefined);
-      return { revision: saved.revision, group_id: saved.group_id, before, after };
-    } catch (error) {
-      await transactions.api.abortCandidate(txn_id).catch(() => {});
-      if (memory.snapshot().recovery_required) throw Error("recovery_required");
-      throw error;
-    }
+        const reason = await refineWithAgent(root, resources, runtime, config, state,
+          { invariants: "", lockedScopes: locked_track_ids }, text, signal, (name, args, sig) => {
+            check();
+            return transactions.api.candidateCall(txn_id, name, args, sig);
+          }, note, true);
+        check();
+        const saved = await transactions.api.commitCandidate(txn_id, signal, { verify_true_peak_before_commit: true });
+        const no_op = !!saved.no_op;
+        const diff = mixChanges(original, no_op ? original : saved.mixer);
+        const after = no_op ? before : await measureMix(saved.revision).catch(() => undefined);
+        const limitations = [...state.limitations];
+        if (saved.snapshot_fallback) limitations.push("提交后回读失败，变更单使用已确认提交的候选快照。");
+        if (!after) limitations.push("已提交，暂时无法读取提交后的全曲计量。");
+        let audio;
+        if (publish && after) {
+          try { audio = publish(previews[0], no_op ? previews[0] : previews[1]); }
+          catch { limitations.push("短期试听不可用，历史记录仍可使用。"); }
+        }
+        return { revision: saved.revision, ...(!no_op && { group_id: saved.group_id }), before, after,
+          ...audio, alignment: mixAlignment(before.integrated_lufs, after?.integrated_lufs),
+          no_op, ...diff, ...mixReason(diff.changes, no_op, reason), locked_track_ids, limitations };
+      } catch (error) {
+        await transactions.api.abortCandidate(txn_id).catch(() => {});
+        if (transactions.mixFrozen() || memory.snapshot().recovery_required) throw Error("recovery_required");
+        throw signal.reason ?? error;
+      }
+    }).finally(() => {
+      previews.forEach(releaseAudio);
+      budget.dispose();
+    });
   }
   async function listenRefine(
     audio: NativeAudio,
@@ -1766,16 +1821,21 @@ export async function openTask(
         if (audit.error_code || !audit.master_audio?.ebu_r128 || !Array.isArray(audit.stems))
           throw Error(audit.error_code ?? "stem_audit_unavailable");
         const metrics: Diagnosis["audit"] = {
+          render_tail_mode: audit.render_tail_mode,
           ebu_r128: audit.master_audio.ebu_r128,
+          ...(audit.gr_stats && { gr_stats: audit.gr_stats }),
           blocking_flags: audit.blocking_flags,
           warnings: audit.warnings,
           stems: audit.stems.map(
-            ({ track_id, kind, peak_dbfs, rms_dbfs, status }: Diagnosis["audit"]["stems"][number]) => ({
-              track_id,
-              kind,
-              peak_dbfs,
-              rms_dbfs,
-              status,
+            ({ track_id, kind, peak_dbfs, rms_dbfs, status, render_tail_mode, ebu_r128, gr_stats,
+              spectrum_bands, spectrum_bands_dbfs, spectral_tilt_db }: Diagnosis["audit"]["stems"][number]) => ({
+              track_id, kind, status, render_tail_mode, ebu_r128,
+              ...(peak_dbfs !== undefined && { peak_dbfs }),
+              ...(rms_dbfs !== undefined && { rms_dbfs }),
+              ...(gr_stats && { gr_stats }),
+              ...(spectrum_bands && { spectrum_bands }),
+              ...(spectrum_bands_dbfs && { spectrum_bands_dbfs }),
+              ...(spectral_tilt_db !== undefined && { spectral_tilt_db }),
             }),
           ),
         };
@@ -1914,7 +1974,7 @@ export async function openTask(
     },
     lockScope({ target, start_bar, end_bar, reason }: LockScopeInput) {
       return runProject(async () => {
-        if (memory.snapshot().disk_reopen_required) throw Error("recovery_required");
+        if (transactions.mixFrozen() || memory.snapshot().disk_reopen_required) throw Error("recovery_required");
         if (target !== "all") {
           const state = await readSummary();
           if (!(state.tracks as Summary["tracks"]).some((track) => track.track_id === target))
@@ -1941,7 +2001,7 @@ export async function openTask(
     },
     unlockScope(scopeId: string) {
       return runProject(async () => {
-        if (memory.snapshot().disk_reopen_required) throw Error("recovery_required");
+        if (transactions.mixFrozen() || memory.snapshot().disk_reopen_required) throw Error("recovery_required");
         const before = memory.snapshot();
         const lock = before.locked_scopes.find((item) => item.scope_id === scopeId);
         if (!lock) return false;

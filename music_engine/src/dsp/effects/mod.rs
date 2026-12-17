@@ -119,6 +119,8 @@ impl Effect {
             (lo, hi)
         } else if self.effect_id == "compressor" && key == "detector_hpf_hz" {
             (0., 2000.)
+        } else if self.effect_id == "compressor" && key == "blend" {
+            (0., 1.)
         } else if self.effect_id == "eq" {
             match key.split_once('_') {
                 Some(("low" | "band1" | "band2" | "band3" | "band4" | "high", suffix)) => {
@@ -198,11 +200,13 @@ impl Effect {
         Ok(())
     }
 }
-pub fn validate_chain(chain: &[Effect]) -> Res<()> {
+pub fn validate_chain(chain: &[Effect], modern: bool) -> Res<()> {
     let mut ids = HashSet::new();
     for e in chain {
         e.validate()?;
-        if !ids.insert(&e.effect_id) {
+        if !ids.insert(&e.effect_id)
+            && !(modern && matches!(e.effect_id.as_str(), "compressor" | "limiter"))
+        {
             return err("effect_exists");
         }
     }
@@ -269,19 +273,17 @@ pub fn insert_latency(chain: &[Effect]) -> usize {
         })
         .sum()
 }
-pub fn key_latency(chain: &[Effect]) -> usize {
+pub fn latency(chain: &[Effect], rate: u32) -> usize {
+    insert_latency(chain) + limiter_count(chain) * limiter_latency(rate)
+}
+fn limiter_count(chain: &[Effect]) -> usize {
     chain
         .iter()
-        .position(|e| e.effect_id == "compressor" && active(e))
-        .map_or(0, |index| insert_latency(&chain[..index]))
+        .filter(|e| active(e) && e.effect_id == "limiter")
+        .count()
 }
-pub fn latency(chain: &[Effect], rate: u32) -> usize {
-    insert_latency(chain)
-        + if chain.iter().any(|e| active(e) && e.effect_id == "limiter") {
-            (rate as f64 * 0.0025).round() as usize + super::meter::Peak::LATENCY
-        } else {
-            0
-        }
+fn limiter_latency(rate: u32) -> usize {
+    (rate as f64 * 0.0025).round() as usize + super::meter::Peak::LATENCY
 }
 pub fn modern_tail(chain: &[Effect], rate: u32) -> usize {
     tail_frames(chain, rate)
@@ -312,11 +314,7 @@ pub fn state_bytes(chain: &[Effect], rate: u32) -> usize {
 }
 fn memory(chain: &[Effect], rate: u32, modern: bool) -> usize {
     size_of::<Chain>()
-        + if chain.iter().any(|e| active(e) && e.effect_id == "limiter") {
-            limiter::heap_bytes(rate)
-        } else {
-            0
-        }
+        + limiter_count(chain) * (size_of::<limiter::Limiter>() + limiter::heap_bytes(rate))
         + chain
             .iter()
             .filter(|e| insert(e))
@@ -345,6 +343,28 @@ fn finite_sample(x: f64, modern: bool) -> f32 {
     }
 }
 
+// Windows are in the local processor's output time, including its own PDC.
+// Keep only two aggregates, regardless of the length of the export.
+#[derive(Default)]
+struct GainReduction {
+    window: std::ops::Range<usize>,
+    peak: f64,
+    sum: f64,
+}
+impl GainReduction {
+    fn add(&mut self, db: f64) {
+        self.peak = self.peak.max(db);
+        self.sum += db;
+    }
+
+    fn values(&self) -> (f64, f64) {
+        (
+            self.peak,
+            (self.sum / self.window.len().max(1) as f64).min(self.peak),
+        )
+    }
+}
+
 enum Processor {
     Saturation(Box<saturation::Saturation>),
     Plate(Box<plate::Plate>),
@@ -358,24 +378,27 @@ enum Processor {
 pub struct Chain {
     modern: bool,
     effects: Vec<Processor>,
-    output_limiter: Option<limiter::Limiter>,
+    output_limiters: Vec<limiter::Limiter>,
 }
 impl Chain {
     pub fn new(chain: &[Effect], rate: u32) -> Self {
         Self::build(chain, rate, false)
     }
     pub fn build(chain: &[Effect], rate: u32, modern: bool) -> Self {
-        let output_limiter = chain
-            .iter()
-            .find(|e| active(e) && e.effect_id == "limiter")
-            .map(|e| {
-                let l = limiter::Limiter::new(e, rate);
-                if modern {
-                    l.true_peak(rate)
-                } else {
-                    l
-                }
-            });
+        let mut output_limiters = Vec::with_capacity(limiter_count(chain));
+        output_limiters.extend(
+            chain
+                .iter()
+                .filter(|e| active(e) && e.effect_id == "limiter")
+                .map(|e| {
+                    let l = limiter::Limiter::new(e, rate);
+                    if modern {
+                        l.true_peak(rate)
+                    } else {
+                        l
+                    }
+                }),
+        );
         let mut effects = Vec::with_capacity(chain.iter().filter(|e| insert(e)).count());
         effects.extend(chain.iter().filter(|e| insert(e)).filter_map(|e| {
             match canonical(&e.effect_id) {
@@ -400,7 +423,42 @@ impl Chain {
         Self {
             modern,
             effects,
-            output_limiter,
+            output_limiters,
+        }
+    }
+
+    pub fn meter_export(&mut self, start: usize, end: usize, rate: u32) {
+        let mut delay = 0;
+        for processor in &mut self.effects {
+            match processor {
+                Processor::Saturation(_) => delay += saturation::LATENCY,
+                Processor::Compressor(c) => c.gr.window = start + delay..end + delay,
+                _ => {}
+            }
+        }
+        for limiter in &mut self.output_limiters {
+            delay += limiter_latency(rate);
+            limiter.gr.window = start + delay..end + delay;
+        }
+    }
+
+    pub fn gr_stats(&self, chain: &[Effect], node: &str, rows: &mut Vec<Value>) {
+        let mut compressors = self.effects.iter().filter_map(|fx| match fx {
+            Processor::Compressor(c) => Some(&c.gr),
+            _ => None,
+        });
+        let mut limiters = self.output_limiters.iter();
+        for (slot, e) in chain.iter().enumerate() {
+            let meter = match canonical(&e.effect_id) {
+                "compressor" => active(e).then(|| compressors.next().unwrap()),
+                "limiter" => active(e).then(|| &limiters.next().unwrap().gr),
+                _ => continue,
+            };
+            let (peak, avg) = meter.map_or((0., 0.), GainReduction::values);
+            rows.push(
+                serde_json::json!({"node_id":node, "effect_id":canonical(&e.effect_id),
+                "slot":slot, "peak_gr_db":peak, "avg_gr_db":avg}),
+            );
         }
     }
 
@@ -422,9 +480,9 @@ impl Chain {
     pub fn process(&mut self, samples: &mut [[f32; 2]]) -> Res<()> {
         self.keyed(samples, None)
     }
-    pub fn keyed(&mut self, samples: &mut [[f32; 2]], key: Option<&[[f32; 2]]>) -> Res<()> {
+    pub fn keyed(&mut self, samples: &mut [[f32; 2]], mut key: Option<&mut [[f32; 2]]>) -> Res<()> {
         Self::validate_block(self.modern, samples)?;
-        if let Some(k) = key {
+        if let Some(k) = key.as_deref() {
             if k.len() != samples.len() {
                 return err("invalid_detector_length");
             }
@@ -432,7 +490,13 @@ impl Chain {
         }
         for fx in &mut self.effects {
             match fx {
-                Processor::Saturation(fx) => fx.process(samples),
+                Processor::Saturation(fx) => {
+                    fx.process(samples);
+                    // Compressors on opposite sides of this insert need different key delays.
+                    if let Some(k) = key.as_deref_mut() {
+                        fx.delay_key(k);
+                    }
+                }
                 Processor::Plate(plate) => plate.process(samples),
                 Processor::Width(width, highpass) => {
                     for s in samples.iter_mut() {
@@ -456,7 +520,7 @@ impl Chain {
                 Processor::Delay(delay) => {
                     delay.process(samples);
                 }
-                Processor::Compressor(compressor) => compressor.process(samples, key),
+                Processor::Compressor(compressor) => compressor.process(samples, key.as_deref()),
             }
             Self::validate_block(self.modern, samples)?;
         }
@@ -466,7 +530,7 @@ impl Chain {
     // The limiter protects the output of the other inserts and the fader.
     pub fn limit_output(&mut self, samples: &mut [[f32; 2]]) -> Res<()> {
         Self::validate_block(self.modern, samples)?;
-        if let Some(limiter) = &mut self.output_limiter {
+        for limiter in &mut self.output_limiters {
             limiter.process(samples);
             Self::validate_block(self.modern, samples)?;
         }
@@ -475,6 +539,8 @@ impl Chain {
 }
 
 struct Compressor {
+    gr: GainReduction,
+    frame: usize,
     hp: Option<filters::Biquad>,
     attack: f64,
     release: f64,
@@ -484,11 +550,14 @@ struct Compressor {
     slope: f64,
     threshold: f64,
     makeup: f64,
+    blend: f32,
 }
 impl Compressor {
     fn new(e: &Effect, rate: u32) -> Self {
         let p = &e.parameters;
         Self {
+            gr: GainReduction::default(),
+            frame: 0,
             hp: p
                 .get("detector_hpf_hz")
                 .filter(|&&f| f > 0.)
@@ -501,9 +570,13 @@ impl Compressor {
             slope: 1. - 1. / p["ratio"],
             threshold: p["threshold"],
             makeup: p["makeup"],
+            blend: p.get("blend").copied().unwrap_or(1.) as f32,
         }
     }
     fn process(&mut self, samples: &mut [[f32; 2]], key: Option<&[[f32; 2]]>) {
+        if self.blend == 0. {
+            return;
+        }
         for (i, s) in samples.iter_mut().enumerate() {
             let mut x = key.map_or(*s, |k| k[i]).map(f64::from);
             if let Some(f) = &mut self.hp {
@@ -529,9 +602,27 @@ impl Compressor {
                 self.release
             };
             self.reduction = super::meter::clean(coeff * self.reduction + (1. - coeff) * wanted);
+            if self.gr.window.contains(&self.frame) {
+                // Parallel attenuation before the wet path's makeup gain.
+                let db = if self.blend == 1. {
+                    self.reduction
+                } else {
+                    let wet = 10f64.powf(-self.reduction / 20.);
+                    -20. * (1. + f64::from(self.blend) * (wet - 1.)).log10()
+                };
+                self.gr.add(db);
+            }
+            self.frame += 1;
             let g = 10f64.powf((self.makeup - self.reduction) / 20.) as f32;
-            s[0] *= g;
-            s[1] *= g;
+            if self.blend == 1. {
+                s[0] *= g;
+                s[1] *= g;
+            } else {
+                for dry in s {
+                    let wet = *dry * g;
+                    *dry = *dry * (1. - self.blend) + wet * self.blend;
+                }
+            }
         }
     }
 }
@@ -542,6 +633,18 @@ mod tests {
         let mut chain = Chain::new(chain, rate);
         chain.process(samples).unwrap();
         chain.limit_output(samples).unwrap();
+    }
+    #[test]
+    fn optional_compressor_blend_is_finite_and_latency_free() {
+        let mut comp = Effect::new("compressor").unwrap();
+        assert!(!comp.parameters.contains_key("blend"));
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(comp.set("blend", value).is_err());
+        }
+        for blend in [0., 0.5, 1.] {
+            comp.set("blend", blend).unwrap();
+            assert_eq!(latency(std::slice::from_ref(&comp), 48000), 0);
+        }
     }
     fn rms(s: &[[f32; 2]]) -> f64 {
         (s.iter()
@@ -750,10 +853,10 @@ mod modern_tests {
         let mut s = vec![[0.1; 2]; 12000];
         let mut other = s.clone();
         Chain::build(&[comp.clone()], 48000, true)
-            .keyed(&mut s, Some(&tone(20.)))
+            .keyed(&mut s, Some(&mut tone(20.)))
             .unwrap();
         Chain::build(&[comp], 48000, true)
-            .keyed(&mut other, Some(&tone(3000.)))
+            .keyed(&mut other, Some(&mut tone(3000.)))
             .unwrap();
         assert!(power(&s) > 10. * power(&other));
     }
@@ -763,7 +866,7 @@ mod modern_tests {
         l.set("ceiling_db", -3.).unwrap();
         assert_eq!(
             state_bytes(&[l.clone()], 192000) - state_bytes(&[], 192000),
-            480 * 16 + 481 * 24
+            size_of::<limiter::Limiter>() + 480 * 16 + 481 * 24
         );
         let mut x: Vec<_> = (0..10000)
             .map(|i| [if i % 4 < 2 { 0.69 } else { -0.69 }; 2])

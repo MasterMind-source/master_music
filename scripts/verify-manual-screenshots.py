@@ -170,7 +170,7 @@ def capture_once(work, display, scratch):
     capture.mkdir()
     env = dict(display,
         TMPDIR=str(scratch), CARGO_BUILD_JOBS="2", RUST_TEST_THREADS="1",
-        OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", RAYON_NUM_THREADS="2",
+        OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", OMP_THREAD_LIMIT="1", RAYON_NUM_THREADS="2",
         MUSIC_SINGLE_ELECTRON="1", LANG="C.UTF-8", TZ="Asia/Shanghai",
         XDG_CONFIG_HOME=str(profile / "config"), XDG_CACHE_HOME=str(profile / "cache"),
         DESKTOP_TEST_PROFILE=str(profile), DESKTOP_TEST_SCENARIO="manual",

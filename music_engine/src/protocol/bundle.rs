@@ -81,6 +81,9 @@ pub fn render(p: &Project, c: &Catalog, q: &Value) -> Res<Value> {
         .collect();
     let deltas:Vec<_>=tracks.iter().map(|r|json!({"track_id":r["track_id"],"gain_db_delta":r["metrics"]["suggested_gain_db"],"reason":"target peak -3 dBFS and RMS -18 dBFS, bounded suggestion only"})).collect();
     let mut result = json!({"master":tracks[0],"tracks":tracks[1..],"content_samples":end-start,"tail_samples":rendered.tail_samples,"start_samples":start,"end_samples":end,"suggested_mix_deltas":deltas});
+    if !rendered.gr_stats.is_empty() {
+        result["gr_stats"] = Value::Array(rendered.gr_stats);
+    }
     if rendered.tail_truncated {
         result["tail_truncated"] = json!(true);
     }

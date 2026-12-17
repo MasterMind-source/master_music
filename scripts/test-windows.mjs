@@ -54,6 +54,14 @@ tests("music_desktop", ["tests/native-audio.test.cjs", "tests/midi-import.test.c
   "Desktop stages private MIDI", "节拍练习 MIDI reference reopens", "concurrent provider updates",
   "shared import, rename", "same-task import aborts ACTIVE",
 ]);
+tests("music_desktop", ["tests/eq-curve.test.cjs", "tests/mixer-ipc.test.cjs", "tests/mix-evidence.test.cjs",
+  "tests/mixer.test.cjs"], [
+  "EQ responses match Rust", "preload routes mixer edits", "objective audit admits only physical fields",
+  "complete mixer diff", "mix alignment attenuates", "mixer preserves FX chains", "legacy 1.0 reopens",
+  "dedicated mix worker", "mix preflight cancels", "mix publication freezes", "indexed FX edits",
+  "mono of the current render", "file-backed PCM16 mono", "channel strips receive offline stem loudness",
+]);
+tests("music_desktop", ["tests/batch5a.test.cjs"], ["nested mix errors reach the host"], "^nested mix errors reach the host");
 tests("music_desktop", ["tests/skill-resources.test.cjs"],
   ["release skills match the pinned source", "packaging rejects missing, unexpected, nested and modified inputs"]);
 console.log("PASS Windows 10A: all critical checks present and zero skipped");

@@ -37,6 +37,8 @@ fn taps() -> &'static Phases {
 
 pub(super) struct Saturation {
     input: [Frame; N],
+    key: [[f32; 2]; LATENCY],
+    key_pos: usize,
     wet: [[Frame; N]; 4],
     low: Frame,
     alpha: f64,
@@ -48,11 +50,20 @@ pub(super) struct Saturation {
 }
 
 impl Saturation {
+    pub(super) fn delay_key(&mut self, key: &mut [[f32; 2]]) {
+        for frame in key {
+            std::mem::swap(frame, &mut self.key[self.key_pos]);
+            self.key_pos = (self.key_pos + 1) % LATENCY;
+        }
+    }
+
     pub(super) fn new(effect: &Effect, rate: u32) -> Self {
         let p = &effect.parameters;
         let treble = 10f64.powf(p["tone_db"] / 40.);
         Self {
             input: [[0.; 2]; N],
+            key: [[0.; 2]; LATENCY],
+            key_pos: 0,
             wet: [[[0.; 2]; N]; 4],
             low: [0.; 2],
             alpha: 1. - (-2. * PI * 1000. / rate as f64).exp(),

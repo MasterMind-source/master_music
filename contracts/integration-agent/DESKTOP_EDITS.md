@@ -65,3 +65,50 @@ Lite 声明 `desktop_edit.undoable_midi_range` 后，`music_revise(action=range_
 5. 丢响应时沿用原请求全部业务参数。若返回 `uncertain`，保留暂存并重新打开工程再核对，重开会清空内存历史。进入新会话后使用当前会话 ID。已撤销的导入必须重新暂存、预检并生成新 UUID。
 
 MIDI 和参考曲选轨共用工程级持久回执。新回执使用 `digestVersion: 2`，核对音符、CC 顺序、弯音、音色绑定及混音，写入时间线时同时核对速度图和拍号图。无版本号和版本 1 的回执继续按原摘要算法读取。操作缓存仅检查请求是否一致，每次重放都核对当前工程中的轨道和摘要。
+
+## 0.2.2 批次 1B · 混音与审计
+
+沿用十个 V2 工具。`music_inspect(view="summary")` 的 `mix_v022_fx_v1` 汇总引擎的两处声明。写入轨道 `input_trim_db` 或压缩器 `blend` 还要求工程为 2.0，范围及槽位语义见[引擎混音契约](../engine-integration/CANDIDATE_MIX.md)。
+
+- `music_analyze(mode="stem_audit")` 在顶层、`master_audio` 和 `stems[]` 标注 `render_tail_mode`。`zero_tail` 指仅计量请求区间，尾音追加为零。无法指定尾音的旧提供方标为 `engine_default`。两者都不能用作完整提交验峰。普通音频导出区分 `natural_tail`、`truncated_tail` 和 `engine_default`。提交时由引擎独立计量完整候选 Master。
+- `stems[].ebu_r128` 保留引擎返回的 `integrated_lufs`、`lra_lu`、`true_peak_dbtp`、`rms_dbfs`。Schema 1.0、未渲染或缺计量的分轨显式返回 `null`。旧工程仍保留 Master 计量。顶层 `gr_stats` 来自 Master 渲染，`stems[].gr_stats` 来自各自分轨渲染，无实例则省略。不要合并累加。
+- `master_audio` 和已分析的 `stems[]` 在相对比例 `spectrum_bands` 旁增加 `spectrum_bands_dbfs`。频段依次为 `sub/low/low_mid/mid/presence/air`，边界为 20、80、250、800、2000、6000、20000 Hz。沿用原分析窗口，单边 FFT 能量按 FFT 长度、实际 Hann 窗平方和、通道数及分析帧数归一化，按功率换算，最低 −120 dBFS。`spectral_tilt_db` 取 `10 log10((presence + air) / (sub + low))`，使用取整及限幅前的线性功率，任一侧为零时为 `null`。旧字段保持兼容。
+- 候选中的 `music_batch` 执行失败返回 `error_code="candidate_step_failed"` 并中止整个候选。`details.failed_step_index` 是外层零基索引，`step_path` 为由外到内的零基索引数组，`original_error_code` 为叶步骤错误码，`field_path` 为首个校验字段相对叶参数的路径，`validation_details` 保留脱敏后的原始明细。没有校验明细时省略对应字段。预检拒绝保留原错误码。普通批次仍按 `stop_on_error` 执行，首次失败的同组字段放在结果顶层，所有步骤响应仍可在 `steps[]` 中查看。
+
+## 0.2.2 批次 2 · AI 混音优化回执
+
+桌面继续调用 `optimizeMix(id, pick, note, revision)`。接口只返回宿主确认的结果，失败沿用现有错误通道。模型只可使用 `music_inspect`、`music_mix`、递归受限的 `music_batch` 和本地只读 `music_skill`，关闭 PTC。十个 MCP 工具及引擎 RPC 集合保持不变。
+
+宿主在候选事务前读取全量调音台、预跑 `stem_audit` 和单独计量全尾音原版。模型只接收客观审计摘要、当前混音、用户方向、锁轨及可用参考音频特征。审计摘要序列化后最多 6144 UTF-8 字节。`omitted_count` 只数未纳入的分轨（含 Return），`omitted_pair_count` 数省略的热点对，`gr_omitted_count` 数当前读数省略的处理器实例。零尾音分析与提交验峰相互独立。提交固定要求引擎对含自然尾音的候选执行 `verify_true_peak_before_commit: true`，真峰值须低于 −0.3 dBTP。
+
+### 批次 3 消费的 MixResult
+
+| 字段 | 显示与交互 |
+| --- | --- |
+| `revision`、`group_id?`、`no_op` | 仅非空提交有分组。撤销或重做前仍须核对当前工程修订与 undo/redo 栈顶分组。空提交的变化数组为空，计量沿用原版。 |
+| `before`、`after?` | 两个全曲 Master 读数使用 `integrated_lufs`、`lra_lu`、`true_peak_dbtp`、`render_tail_mode`、可选 `gr_stats[]`。按 `node_id` 和零基 `slot` 定位同类实例，展示 `effect_id`、`peak_gr_db` 和 `avg_gr_db`。缺项显示“不可用”。提交成功后复测失败仍有回执，省略 `after`。 |
+| `touched_track_ids` | 按工程轨序列出直接改变参数、发送或混音自动化的普通轨道。共享通道单独列示。 |
+| `changes[]` | 每条含 `target`（`track/return/master/routing`）、`id`、`field`、`before`、`after`。字段包括 `input_trim_db/volume_db/pan/mute/solo/effects/sends/automation/bus/sidechains/dsp`。FX、发送、侧链和自动化保留完整有序列表。Return 增删用 `bus` 表示，缺省侧为 `null`。缺省 Trim 与显式 0 分开记录。 |
+| `reason`、`reason_source` | `model` 表示末条模型说明，`host` 表示缺少说明或空提交时的宿主事实摘要。前端以纯文本展示，只用 `changes` 判定实际变更。 |
+| `locked_track_ids`、`limitations[]` | 展示跳过的锁轨、单轨鼓组处理限制和提交后读取异常。主视图回读失败时使用同一写队列内最终候选快照，且仅在确认提交后返回。 |
+
+混音预审计直接走宿主 MCP 客户端，绕开工程记忆同步、一般对话和角色缓存写入。候选保留实时锁与读写预检。混音专用的 `.mix-commit.json` 只存引擎提交身份，供重开核验。提交结果不确定时保留原有待对账日志，冻结写入，重开后核对磁盘，不重放混音。
+
+## 0.2.2 批次 3A · 调音台与短期试听
+
+调用 `window.desktop.mixerEdit(taskId, edit, revision)`，成功后刷新 `summary`。每个编辑都带 `target`（`track/return/master`）和通道 `id`（Master 固定为 `master`），经一次公开 `music_mix/mix_composite` 提交。保留无 action 的 `gain_db` 和 `effect` 调用。新操作按当前 `effects[]` 的零基 `index` 定位，可分别编辑多个压缩器。
+
+| action | 附加字段与约束 |
+| --- | --- |
+| `add` | `effect: { effect_id, parameters?, bypassed? }`，可选 `index`。默认插在首个 Limiter 之前，Limiter 只能追加到链末。 |
+| `remove`、`move` | `index`。删除压缩器会同时清除指向该通道的侧链。移动另传 `direction: "up"或"down"`，禁止移动或跨过推子后的 Limiter。 |
+| `bypass`、`parameters` | `index`，分别传 `bypassed: boolean` 或要合并的 `parameters`。Chorus 支持 `rate_hz/depth_ms/feedback/width/blend`，Delay 用 `hp_freq/lp_freq`（也接受 `hp_hz/lp_hz`），Compressor 支持 `blend` 0–1。 |
+| `sidechain` | 目标须有压缩器。`source_id` 传音轨或 Return ID，传 `null` 解除。侧链作用于目标通道，由引擎检查路由环。 |
+| `trim`、`pan`、`mute` | 普通轨 `input_trim_db` 为 −24 至 +24。Return 使用 `pan` −1 至 1 或 `mute` 布尔值。 |
+
+整轨锁沿用 `lockScope(taskId, {target: track_id, start_bar: 0, end_bar: 512, reason: "混音锁"})` 与 `unlockScope(taskId, scope_id)`。仅解开对应整轨锁，保留其他范围锁。
+
+- `optimizeMix` 的 `MixResult.before_audio/after_audio` 是可选的普通媒体 URL。两个全尾音读数仍在 `before/after`。空提交复用同一次渲染。若复测失败或无法签发，查看 `limitations`。
+- `alignment.enabled` 为真时，`target_lufs` 取较低读数，`before_gain_db/after_gain_db` 均非正。播放器音量可乘以 `10 ** (gain_db / 20)`。任一读数缺失或非有限则禁用，目标为 `null`，两侧增益归零。
+- `previewStatus(taskId, url)` 返回 `ready` 或 `preview_expired`。`monoCheck(taskId, url)` 从该任务的普通双声道 WAV 生成单声道，返回 `{status:"ready", url}` 或 `{status:"preview_expired"}`。每个任务共用 3 个普通 URL，有效期 1 小时。过期、淘汰或释放时只停用相关试听，分组历史操作独立可用。
+- `eqCurve(effect, summary.timeline.sample_rate, bypassedBands?)(hz)` 返回 dB。可选单段旁通列表使用 `low/band1/band2/band3/band4/high/hp/lp`，仅影响只读曲线。整效果旁通遵循 `bypassed` 或 `enable < 0.5`。

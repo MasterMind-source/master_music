@@ -247,6 +247,8 @@ for (const long of [false, true])
       assert.deepEqual(phases, ["render", "audit", "sample", "listen", "diagnose", "refine", "commit"]);
       assert.equal(f.calls.length, 1);
       assert.deepEqual(f.calls[0], r.diagnosis);
+      assert.equal(r.diagnosis.audit.render_tail_mode, "zero_tail");
+      if (long) assert.ok(r.diagnosis.audit.stems.every(stem => stem.ebu_r128 === null));
       for (const k of ["integrated_lufs", "lra_lu", "true_peak_dbtp"])
         assert.ok(Number.isFinite(r.diagnosis.audit.ebu_r128[k]));
       const after = await f.task.summary();

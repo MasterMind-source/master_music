@@ -34,6 +34,7 @@ typecheck:
 test:
 	bash scripts/test_all.sh
 
+test-desktop: export MUSIC_SINGLE_ELECTRON = 1
 test-desktop:
 	npm --prefix music_desktop run typecheck
 	npm --prefix music_desktop run resources

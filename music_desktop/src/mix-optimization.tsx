@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState, type ReactNode } from "react";
 import type { ModelPick } from "./composer-options";
 import type { MasterReading, MixResult, Summary } from "./desktop-types";
 import { refineBlock } from "./listen-contract";
@@ -23,7 +23,7 @@ function mixMessage(error: unknown) {
 }
 
 export function MeterValues({ reading }: { reading?: MasterReading }) {
-  const format = (v?: number | null) => v != null && Number.isFinite(v) ? v.toFixed(1) : "—";
+  const format = (v?: number | null) => v != null && Number.isFinite(v) ? v.toFixed(1) : "不可用";
   const gated = reading?.integrated_lufs == null;
   const peak = reading?.true_peak_dbtp;
   return <>
@@ -34,6 +34,71 @@ export function MeterValues({ reading }: { reading?: MasterReading }) {
       {peak != null && peak >= -0.3 && (peak >= 0 ? " · 削波风险" : " · 余量不足")}
     </span>
   </>;
+}
+
+const fieldNames = {
+  input_trim_db: "输入增益", volume_db: "推子增益", pan: "声像", mute: "静音", solo: "独奏",
+  effects: "效果链", sends: "发送", automation: "自动化", bus: "返回通道", sidechains: "侧链", dsp: "DSP",
+};
+
+const MixFacts = memo(function MixFacts({ result }: { result: MixResult }) {
+  const { before, after } = result;
+  const readings = [before, after];
+  const processors = new Map(readings.flatMap(r => r?.gr_stats ?? []).map(row =>
+    [JSON.stringify([row.node_id, row.slot, row.effect_id]), row]));
+  return <>
+    <div className="mix-readings">
+      {readings.map((reading, i) => <div key={i}><b>{i ? "B 优化后" : "A 优化前"}</b>
+        <MeterValues reading={reading}/></div>)}
+    </div>
+    <div className="mix-facts">
+      <div><b>{result.reason_source === "model" ? "模型说明" : "宿主摘要"}</b> · {result.reason}</div>
+      <div>涉及音轨 · {result.touched_track_ids.join("、") || "无"}　跳过锁轨 · {result.locked_track_ids.join("、") || "无"}</div>
+      {result.limitations.map((text, i) => <div key={i}>限制 · {text}</div>)}
+      <details>
+        <summary>宿主变更单 · {result.changes.length} 项　离线 GR · {processors.size || "不可用"}</summary>
+        {result.changes.map(({target, id, field, before, after}, i) =>
+          <div key={i}><b>{target} / {id} · {fieldNames[field]} ({field})</b> {JSON.stringify(before)} → {JSON.stringify(after)}</div>)}
+        {!!processors.size && <table>
+          <thead><tr><th>通道 / 槽位 · GR 峰值 / 平均 (dB)</th><th>A 优化前</th><th>B 优化后</th></tr></thead>
+          <tbody>{[...processors].map(([key, row]) => <tr key={key}>
+            <td>{row.node_id} / {row.slot} · {row.effect_id}</td>
+            {readings.map((reading, i) => {
+              const gr = reading?.gr_stats?.find(r => r.node_id === row.node_id && r.slot === row.slot && r.effect_id === row.effect_id);
+              return <td key={i}>{gr ? gr.peak_gr_db.toFixed(2) + " / " + gr.avg_gr_db.toFixed(2) : "不可用"}</td>;
+            })}
+          </tr>)}</tbody>
+        </table>}
+      </details>
+    </div>
+  </>;
+});
+
+export type MixSide = "before" | "after";
+
+export function canAlign(result: MixResult) {
+  return result.alignment.enabled && Number.isFinite(result.before.integrated_lufs) &&
+    Number.isFinite(result.after?.integrated_lufs) && Number.isFinite(result.alignment.before_gain_db) &&
+    Number.isFinite(result.alignment.after_gain_db);
+}
+
+export function MixPreview({ result, side, aligned, setAligned, choose, expired, busy }: {
+  result: MixResult; side?: MixSide; aligned: boolean; setAligned(enabled: boolean): void;
+  choose(side: MixSide): void; expired: string[]; busy: boolean;
+}) {
+  const available = canAlign(result);
+  return <div className="mix-preview" role="group" aria-label="短期等响试听">
+    {(["before", "after"] as const).map(key => {
+      const url = result[key === "before" ? "before_audio" : "after_audio"];
+      const stale = url && expired.includes(url);
+      return <button key={key} data-side={key} aria-pressed={side === key} disabled={!url || !!stale || busy}
+        onClick={() => choose(key)}>{key === "before" ? "A 优化前" : "B 优化后"}
+        {stale ? " · 试听已过期" : !url ? " · 不可用" : ""}</button>;
+    })}
+    <label><input type="checkbox" checked={available && aligned} disabled={!available}
+      onChange={e => setAligned(e.target.checked)}/>等响</label>
+    <small>{available ? "仅衰减较响一方 · 最长 1 小时，后续试听可能提前替换" : "缺少有效 LUFS，无法等响对齐"}</small>
+  </div>;
 }
 
 export function useMixOptimization(id: string, model: ModelPick | undefined, summary: Summary | undefined, blocked: boolean) {
@@ -70,23 +135,21 @@ export function useMixOptimization(id: string, model: ModelPick | undefined, sum
       update({ ...state, error: mixMessage(error) });
     }
   }
-  const card = state && <section className="mix-result" aria-label="AI 混音结果" aria-live="polite">
+  const card = (preview?: ReactNode) => state && <section className="mix-result" aria-label="AI 混音结果" aria-live="polite">
     {state.busy && <span>{result ? "切换中…" : "正在检查并优化全曲混音…"}</span>}
     {state.error && <span role="alert">{state.error}</span>}
     {result && <>
-      <div className="mix-readings">
-        <div><b>原版</b><MeterValues reading={result.before}/></div>
-        <div><b>混音</b>{result.after ? <MeterValues reading={result.after}/> : "已提交，计量回读失败"}</div>
-      </div>
-      {!result.group_id ? <small>未发生混音修改</small> : current ?
-        <button disabled={blocked || state.busy} onClick={toggle}>
+      {preview}
+      {result.no_op ? <strong>未发生混音修改 · 未新增历史分组</strong> : current ?
+        <button className="mix-history" disabled={blocked || state.busy} onClick={toggle}>
           {state.original ? "切回混音版（重做）" : "切换原版（撤销）"}
         </button> : <small>历史结果 · 当前修订不可切换</small>}
+      <MixFacts result={result}/>
     </>}
   </section>;
   return {
-    card,
-    reading: current ? (state.original ? result.before : result.after) : undefined,
+    card, result,
+    reading: current || (result?.no_op && result.revision === summary?.revision) ? (state.original ? result.before : result.after) : undefined,
     trigger: (openMixer?: () => void) =>
       <button type="button" className="mix-optimize" disabled={!!reason || state?.busy} title={reason}
         onClick={() => {

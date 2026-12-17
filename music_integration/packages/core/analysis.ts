@@ -58,8 +58,11 @@ export interface AudioAnalysisResult {
   approx_lufs: number;
   k_weighted_lufs: number | null;
   spectrum_bands: SpectrumBands;
+  spectrum_bands_dbfs: SpectrumBands;
+  spectral_tilt_db: number | null;
   spectral_centroid_hz: number | null;
   stereo_width: number;
+  phase_correlation: number | null;
   headroom_db: number;
   export_readiness: {
     safe: boolean;
@@ -329,6 +332,7 @@ function spectrumMetrics(wav: WavSamples, windows: BeatWindow[], audit?: AuditFr
   const totalFrames = windows.reduce((sum, [start, end]) => sum + end - start, 0);
   const frameCount = Math.min(48, Math.ceil(totalFrames / size));
   const bands = SPECTRAL_KEYS.map(() => 0);
+  const bandPower = SPECTRAL_KEYS.map(() => 0);
   let power = 0;
   let frequencyPower = 0;
   const re = new Float64Array(size);
@@ -347,7 +351,10 @@ function spectrumMetrics(wav: WavSamples, windows: BeatWindow[], audit?: AuditFr
     const frame = audit && { start_seconds: first / wav.sampleRate, end_seconds: (first + count) / wav.sampleRate,
       low: 0, mid: Array<number>(11).fill(0) };
     if (frame) audit!.push(frame);
-    const normalization = size * count * wav.channels * (count < 3 ? 1 : 0.375);
+    // Parseval for an unscaled FFT. The half-sample shifted Hann has sum(w²) = 3N/8.
+    // Use the actual window length for short, zero-padded activity intervals.
+    const windowEnergy = count < 3 ? count : count * 3 / 8;
+    const normalization = size * windowEnergy * wav.channels;
     for (let ch = 0; ch < wav.channels; ch++) {
       re.fill(0);
       im.fill(0);
@@ -365,7 +372,10 @@ function spectrumMetrics(wav: WavSamples, windows: BeatWindow[], audit?: AuditFr
         if (frame && hz < 120) frame.low += weight / normalization;
         if (frame && hz >= 250 && hz < 3000) frame.mid[Math.floor(hz / 250) - 1] += weight / normalization;
         while (band < bands.length && hz >= SPECTRAL_EDGES[band + 1]!) band++;
-        if (band < bands.length && hz >= SPECTRAL_EDGES[band]!) bands[band]! += weight;
+        if (band < bands.length && hz >= SPECTRAL_EDGES[band]!) {
+          bands[band]! += weight;
+          bandPower[band]! += weight / normalization / frameCount;
+        }
       }
     }
   }
@@ -375,7 +385,12 @@ function spectrumMetrics(wav: WavSamples, windows: BeatWindow[], audit?: AuditFr
   const residual = total ? 10000 - units.reduce((sum, value) => sum + value, 0) : 0;
   const order = exact.map((_, index) => index).sort((a, b) => (exact[b]! - units[b]!) - (exact[a]! - units[a]!));
   for (const index of order.slice(0, residual)) units[index]!++;
+  // High (2–20 kHz) vs low (20–250 Hz), before rounding or applying the display floor.
+  const low = bandPower[0]! + bandPower[1]!, high = bandPower[4]! + bandPower[5]!;
   return {
+    spectrum_bands_dbfs: Object.fromEntries(SPECTRAL_KEYS.map((key, i) =>
+      [key, round(10 * Math.log10(Math.max(1e-12, bandPower[i]!)), 2)])) as SpectrumBands,
+    spectral_tilt_db: high > 0 && low > 0 ? round(10 * Math.log10(high / low), 2) : null,
     spectrum_bands: Object.fromEntries(SPECTRAL_KEYS.map((key, i) => [key, units[i]! / 10000])) as SpectrumBands,
     spectral_centroid_hz: power > 0 ? round(frequencyPower / power, 2) : null,
   };
@@ -674,11 +689,11 @@ export function analyzeWavBuffer(buf: Buffer, opts: AudioAnalysisOptions = {}): 
   if (nonSilent && headroomDb < 1.0) readinessWarnings.push('headroom_below_1db_risk_of_intersample_clipping');
   if (nonSilent && approxLufs < -34) readinessWarnings.push('loudness_very_low');
 
-  const { integrated_lufs, stereo_width } = signalMetrics(wav, [], true);
+  const { integrated_lufs, stereo_width, phase_correlation } = signalMetrics(wav, [], true);
   return {
     ...spectrumMetrics(wav, frames ? [[0, frames]] : []),
     k_weighted_lufs: integrated_lufs,
-    stereo_width,
+    stereo_width, phase_correlation,
     evidence_layer: 'fact',
     human_audition_required: true,
     sample_rate: sampleRate,

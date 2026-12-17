@@ -1,5 +1,5 @@
 import { Mixer } from "./mixer";
-import type { useMixOptimization } from "./mix-optimization";
+import { MixPreview, canAlign, type MixSide, type useMixOptimization } from "./mix-optimization";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { barAt, barBeat, beatSeconds, secondsBeat, visibleBarlines } from "./transport";
 import type {
@@ -263,6 +263,8 @@ export function Arranger({
     variant?: "original" | "candidate";
     seekTo?: number;
     stayPaused?: boolean;
+    mixSide?: MixSide;
+    stereoUrl?: string;
   }>();
   const [rendering, setRendering] = useState(false);
   useEffect(() => window.desktop.onSoundsChanged(task => {
@@ -1109,11 +1111,80 @@ export function Arranger({
   const bassComparisonCurrent = !!bassComparison && comparisonRevisionCurrent &&
     bassComparison.track_id === bassTrack?.track_id &&
     bassComparison.start_bar === transport.range[0] - 1 && bassComparison.end_bar === transport.range[1];
-  const current =
-    playback?.revision === rev &&
+  const mixResult = optimization.result;
+  const [aligned, setAligned] = useState(true);
+  const [expired, setExpired] = useState<string[]>([]);
+  const [switching, setSwitching] = useState(false);
+  const stereo = playback?.stereoUrl ?? playback?.url;
+  const side = playback?.mixSide;
+  const currentMix = !!side && !!mixResult && stereo === (side === "before" ? mixResult.before_audio : mixResult.after_audio);
+  const current = playback && (side ? currentMix : (
+    playback.revision === rev &&
     playback.range === transport.range.join("-") &&
     playback.trackId === scopeTrack &&
-    (!playback.comparisonId || bassComparisonCurrent);
+    (!playback.comparisonId || bassComparisonCurrent)));
+  useEffect(() => {
+    setAligned(true);
+    setExpired([]);
+    if (side && !currentMix) clearPlayback();
+  }, [mixResult?.before_audio, mixResult?.after_audio]);
+
+  function clearPlayback() {
+    audio.current?.pause();
+    setPlaying(false);
+    setPlayback(undefined);
+  }
+  function markExpired(url: string) {
+    setExpired(prev => prev.includes(url) ? prev : [...prev, url]);
+    if (url === playback?.url) clearPlayback();
+  }
+  useEffect(() => {
+    if (!mixer || !mixResult) return;
+    let live = true;
+    function check() {
+      for (const url of new Set([mixResult?.before_audio, mixResult?.after_audio])) {
+        if (!url || expired.includes(url)) continue;
+        void window.desktop.previewStatus(id, url).then(status => {
+          if (live && status === "preview_expired") markExpired(url);
+        }).catch(() => {}); // A transient IPC failure does not imply expiry.
+      }
+    }
+    check();
+    const timer = window.setInterval(check, 15000);
+    return () => { live = false; clearInterval(timer); };
+  }, [id, mixer, mixResult, playback?.url, expired]);
+
+  async function switchPreview(nextSide?: MixSide) {
+    const source = nextSide ? (nextSide === "before" ? mixResult?.before_audio : mixResult?.after_audio) : stereo;
+    if (!source || !timeline || rendering || switching) return;
+    const player = audio.current;
+    setSwitching(true);
+    try {
+      const mono = !nextSide && !playback?.stereoUrl;
+      const next = mono ? await window.desktop.monoCheck(id, source)
+        : { status: await window.desktop.previewStatus(id, source), url: source };
+      if (!alive.current || audio.current !== player) return;
+      if (next.status === "preview_expired") {
+        markExpired(source);
+        if (!nextSide) setError("试听已过期，请重新试听。");
+        return;
+      }
+      const keep = !nextSide || currentMix;
+      const seekTo = keep ? player?.currentTime : 0;
+      const stayPaused = keep && player?.paused;
+      const base = nextSide ? { mixSide: nextSide, timeline, seconds: 0, range: "全曲", revision: mixResult!.revision } : playback!;
+      if (playback?.url !== next.url) {
+        player?.pause();
+        setPlaying(false);
+        setPosition({ time: seekTo ?? 0, duration: 0 });
+      }
+      setPlayback({ ...base, url: next.url, stereoUrl: mono ? source : undefined, seekTo, stayPaused });
+    } catch (error) {
+      if (alive.current) audioFailure(error);
+    } finally {
+      if (alive.current) setSwitching(false);
+    }
+  }
   useEffect(() => {
     const el = audio.current;
     if (!playback || !el) return;
@@ -1135,7 +1206,9 @@ export function Arranger({
     };
   }, [playback?.url]);
   const auditionMatch = bassComparison?.loudness?.match;
-  const gainDb = matchLoudness && auditionMatch && playback?.comparisonId === bassComparison?.candidate_id && playback?.variant
+  const gainDb = currentMix && aligned && canAlign(mixResult)
+    ? Math.min(0, side === "before" ? mixResult.alignment.before_gain_db : mixResult.alignment.after_gain_db)
+    : matchLoudness && auditionMatch && playback?.comparisonId === bassComparison?.candidate_id && playback?.variant
     ? (playback.variant === "original" ? auditionMatch.original_gain_db : auditionMatch.candidate_gain_db)
     : 0;
   useLayoutEffect(() => {
@@ -1179,7 +1252,19 @@ export function Arranger({
       return;
     }
     if (current && audio.current) {
-      await audio.current.play().catch(audioFailure);
+      const player = audio.current;
+      if (side || playback.stereoUrl) {
+        try {
+          const status = await window.desktop.previewStatus(id, playback.url);
+          if (player !== audio.current) return;
+          if (status === "preview_expired") {
+            markExpired(playback.url);
+            setError("试听已过期，请重新试听。");
+            return;
+          }
+        } catch (error) { audioFailure(error); return; }
+      }
+      await player.play().catch(audioFailure);
       return;
     }
     if (!rendering) {
@@ -1690,7 +1775,7 @@ export function Arranger({
           className="transport-play"
           aria-pressed={playing}
           disabled={
-            !timeline || rendering || (selectedOnly && !scopeTrack && !playing)
+            !timeline || rendering || switching || (selectedOnly && !scopeTrack && !playing && !currentMix)
           }
           onClick={togglePlay}
         >
@@ -1703,6 +1788,7 @@ export function Arranger({
               disabled={rendering}
               aria-pressed={selectedOnly === !!i}
               onClick={() => {
+                if (side) clearPlayback();
                 if (selectedOnly !== !!i) {
                   audio.current?.pause();
                   setMissing([]);
@@ -1722,7 +1808,7 @@ export function Arranger({
           {rendering
             ? "渲染中"
             : (playback
-                ? (playback.variant === "original" ? "原版 A" : playback.variant === "candidate" ? "候选 B" : playback.trackId
+                ? (side ? (side === "before" ? "A 优化前" : "B 优化后") : playback.variant === "original" ? "原版 A" : playback.variant === "candidate" ? "候选 B" : playback.trackId
                     ? `单轨「${playback.trackName ?? playback.trackId}」`
                     : "主混音") +
                   " r" +
@@ -2402,11 +2488,13 @@ export function Arranger({
             onLoadedMetadata={(e) => updatePosition(e.currentTarget)}
             onSeeked={(e) => updatePosition(e.currentTarget)}
             onError={(e) => {
-              setPlaying(false);
-              setPlayback(undefined);
-              audioFailure(
-                e.currentTarget.error?.message || "音频无法读取或解码",
-              );
+              if (side || playback.stereoUrl) {
+                markExpired(playback.url);
+                setError("试听已过期或音频无法读取。");
+              } else {
+                clearPlayback();
+                audioFailure(e.currentTarget.error?.message || "音频无法读取或解码");
+              }
             }}
           />
           <input
@@ -2424,6 +2512,10 @@ export function Arranger({
           <small>
             {position.time.toFixed(1)} / {position.duration.toFixed(1)}s
           </small>
+          {side && <button disabled={switching} onClick={clearPlayback}>退出 A/B</button>}
+          <button className="mono-check" aria-pressed={!!playback.stereoUrl}
+            disabled={switching || rendering} onClick={() => void switchPreview()}
+            title="仅试听离线 (L+R)/2 副本，不改工程">{playback.stereoUrl ? "切回立体声" : "单声道检查 (Mono)"}</button>
           <input
             type="range"
             aria-label="试听音量"
@@ -3107,7 +3199,12 @@ export function Arranger({
     {mixer && mixState && <Mixer id={id} state={mixState} busy={busy} act={act}
       close={() => onMixer(false)} onRebind={onRebind} presetLabel={presetLabel} roles={invariants?.trackRoles}
       audition={auditionTrack} rendering={rendering} optimization={optimization}
-      reading={current && !playback.trackId && !playback.comparisonId ? playback.meter : undefined} />}
+      trackLock={trackMixLock} bar={transport.range[0]}
+      preview={mixResult && <MixPreview result={mixResult} side={currentMix ? side : undefined}
+        aligned={aligned} setAligned={setAligned} expired={expired} busy={switching || rendering}
+        choose={next => void switchPreview(next)}/>}
+      readingTrack={playback?.trackId}
+      reading={playback?.revision === rev && !playback.comparisonId ? playback.meter : undefined} />}
     {renderReferenceDock?.({
       audio: referenceAudio,
       stemAudio: referenceStemAudio,

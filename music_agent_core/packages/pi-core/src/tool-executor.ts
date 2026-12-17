@@ -32,7 +32,7 @@ export function createMusicToolExecutor(
   memory: MusicInvariantsMemory,
   onMemoryChanged?: () => Promise<void> | void,
   onRecoveryChanged?: (required: boolean, result: CapabilityResponse) => void,
-  options: { authoritativeIds?: boolean; onCacheHit?: (key: string, tool: string) => void; onCacheMiss?: (tool: string) => void } = {},
+  options: { mixOnly?: boolean; authoritativeIds?: boolean; onCacheHit?: (key: string, tool: string) => void; onCacheMiss?: (tool: string) => void } = {},
 ) {
   let tail = Promise.resolve();
   let pendingWrites = 0;
@@ -256,7 +256,7 @@ export function createMusicToolExecutor(
       if (recovery) {
         const unknownWrite = !readOnly && result.status !== "rejected" && hasUnknownOutcome(body);
         memory.setRecoveryRequired(true, unknownWrite);
-        if (tool === "music_batch") syncMusicMemoryFromResult(memory, body, tool, params, result.revision);
+        if (!options.mixOnly && tool === "music_batch") syncMusicMemoryFromResult(memory, body, tool, params, result.revision);
         result = { ...result, status: result.status === "succeeded" ? "partial_failure" : result.status, result: {
           ...body, recovery_condition: "RECOVERY_REQUIRED",
           recovery_hint: unknownWrite ? "desktop_reopen" : body.recovery_hint ?? "read_current_session_summary_before_any_write",
@@ -272,7 +272,7 @@ export function createMusicToolExecutor(
           result = rejectRecovery();
           onRecoveryChanged?.(true, result);
         }
-        if (result.status === "succeeded" && (!before.recovery_required || validSummary && !before.disk_reopen_required) &&
+        if (!options.mixOnly && result.status === "succeeded" && (!before.recovery_required || validSummary && !before.disk_reopen_required) &&
           (readOnly || !operationId || !seen.has(operationId) || seen.get(operationId) !== revision)) {
           syncMusicMemoryFromResult(memory, body, tool, params, result.revision);
           if (blueprintCall && !before.recovery_required && body.blueprint &&

@@ -174,7 +174,7 @@ async function capture({ app, win, js, resizeWindow }) {
         if (mixing) {
           assert.deepEqual(body.tools.map(t => t.function.name).sort(),
             ["music_batch", "music_inspect", "music_mix", "music_skill"]);
-          if (body.messages.at(-1).role === "tool") return answer(response, "已调整钟琴和主混音。");
+          if (body.messages.at(-1).role === "tool") return answer(response, "调低钟琴并把声像稍向中央移动，让钢琴主题更清楚。降低主输出，给强拍留出余量。");
           return invokeTool(response, "mix-balance", "music_mix", {
             action: "mix_composite", master: { gain_db: -4 },
             tracks: [{ track_id: track, mix: { pan: 0.16, gain_db: -3 } }],
@@ -279,26 +279,57 @@ async function capture({ app, win, js, resizeWindow }) {
     await click("专注编曲");
     const sidebar = "[aria-label=展开或收起侧栏]";
     await select(sidebar + "[aria-expanded=true]");
+    // Fit only after ResizeObserver has committed the full-width timeline.
+    await wait('document.querySelector(".song-overview canvas")?.width > 1300');
+    await click("缩放全曲");
     await click("调音台");
-    for (const [name, level] of [["混响", -12], ["延迟", -18]]) {
-      const fader = query(`.mixer-fader input[aria-label="钟琴 · 回应 ${name}发送"]`);
-      await input(`.mixer-fader input[aria-label="钟琴 · 回应 ${name}发送"]`, level);
+    await select('.fx-add[aria-label="钢琴 · 主题 FX"]');
+    await click("软饱和");
+    await input('.mix-fx-editor [aria-label="驱动 dB"]', 4);
+    await input('.mix-fx-editor [aria-label="湿声"]', 0.35);
+    await shot("07a-saturation", "document.querySelector('.mix-fx-editor')?.innerText.includes('0.35')");
+    await click("返回通道");
+    await select('.fx-add[aria-label="钟琴 · 回应 FX"]');
+    await input('.mix-fx-editor [aria-label="高通 Hz"]', 120);
+    await wait('document.querySelector(".eq-response polyline")?.points.length > 1');
+    await click("插入效果");
+    await wait('!!document.querySelector(".mixer-channel[data-channel=track] [data-effect=eq]")');
+    for (const [name, level] of [["Trim", -2], ["混响发送", -12], ["延迟发送", -18]]) {
+      const fader = query(`.mixer-fader input[aria-label="钟琴 · 回应 ${name}"]`);
+      await input(`.mixer-fader input[aria-label="钟琴 · 回应 ${name}"]`, level);
       await js(`${fader}.dispatchEvent(new KeyboardEvent('keyup', { key: 'ArrowRight', bubbles: true }))`);
       await wait(`${fader}.closest('label').innerText.includes("${level}.0 dB") && document.querySelector('.arranger')?.getAttribute('aria-busy') === 'false'`);
     }
+    await select('.fx-add[aria-label="Master FX"]');
+    await click("限幅器");
+    await input('.mix-fx-editor [aria-label="上限 dB"]', -1.5);
+    await click("插入效果");
+    await wait('!!document.querySelector(".mixer-channel[data-channel=master] [data-effect=limiter]")');
     await click("循环");
     await select('.mixer-buttons [aria-label="钟琴 · 回应 独奏"]');
     await wait(`${query(".mix-notice")}?.innerText.includes("独奏中")`);
     await select('.mixer-buttons [aria-label="贝斯 · 根音 静音"]');
     await wait(`${query(".mix-notice")}?.innerText.includes("静音")`);
-    const lock = '.track-header [aria-label="钢琴 · 主题 混音锁"]';
+    const lock = '.mixer-buttons [aria-label="钢琴 · 主题 混音锁"]';
     await select(lock);
     await wait(`${query(lock)}.ariaPressed === 'true'`);
     await select(".transport-play");
     await wait("/综合 -?[0-9.]+ LUFS/.test(document.querySelector('.master-meter')?.innerText)");
     await select(".transport-play[aria-pressed=true]");
     await js("const player = document.querySelector('.arranger audio'); if (player) player.currentTime = 0;");
+    await wait(`${query(".playback-strip small")}?.innerText.startsWith("0.0 /")`);
+    const fullyVisible = selector => js(`(() => {
+      const body = document.querySelector(".mixer-body");
+      const panel = body.getBoundingClientRect();
+      const nodes = body.querySelectorAll(${JSON.stringify(selector)});
+      return nodes.length > 0 && [...nodes].every(el => {
+        const r = el.getBoundingClientRect();
+        return r.width && r.height && r.left >= panel.left && r.right <= panel.right &&
+          r.top >= panel.top && r.bottom <= panel.bottom;
+      });
+    })()`);
     assert.ok(await js("document.querySelector('.mixer-strips').scrollWidth <= document.querySelector('.mixer-strips').clientWidth"));
+    assert.ok(await fullyVisible(".mixer-strips .mini-meter, .master-meter, .fx-slot"), "clipped mixer");
     await shot("07-arranger-mixer", "!!document.querySelector('.mix-notice') && /LUFS.*LRA.*dBTP/s.test(document.querySelector('.master-meter')?.innerText)");
 
     await select(lock);
@@ -307,16 +338,20 @@ async function capture({ app, win, js, resizeWindow }) {
     await wait(`!${query(".mix-notice strong")}`);
     await select('.mixer-buttons [aria-label="贝斯 · 根音 静音"]');
     await wait("!document.querySelector('.mix-notice')");
-    await select('[aria-label="钢琴 · 主题 FX"]');
-    await click("软饱和");
-    await input('.mix-fx-editor [aria-label="驱动 dB"]', 4);
-    await input('.mix-fx-editor [aria-label="湿声"]', 0.35);
-    await shot("07a-saturation", "document.querySelector('.mix-fx-editor')?.innerText.includes('0.35')");
-    await click("返回通道");
     mixing = true;
     await select(".mixer-panel .mix-optimize");
     await select(".mix-dialog[open] button.primary");
-    await shot("07b-mix-ab", "document.querySelector('.mixer-panel .mix-result button:enabled')?.textContent.includes('切换原版')");
+    await wait("document.querySelector('.mixer-panel .mix-history:enabled')?.textContent.includes('切换原版') && document.querySelectorAll('.mix-preview button:enabled').length === 2 && document.querySelector('.mix-preview input')?.checked");
+    await select(".mixer-panel .mix-facts summary");
+    await select(".mix-preview [data-side=after]");
+    const audio = query(".playback-strip audio");
+    await wait(`${audio}?.readyState >= 2 && !${audio}.paused`);
+    await js(`${audio}.pause(); ${audio}.currentTime = 7`);
+    await shot("07b-mix-ab", `${audio}.paused && !${audio}.seeking && ${query(".mono-check")}?.ariaPressed === "false" &&
+      ${query(".mix-preview [data-side=after]")}?.ariaPressed === "true" &&
+      ${query(".mixer-panel .mix-facts details[open]")}?.innerText.includes("volume_db")`);
+    assert.ok(await fullyVisible(".mix-preview, .mix-facts details[open], .mix-readings"), "clipped mix result");
+    await click("退出 A/B");
     await select(sidebar + "[aria-expanded=false]");
     await click("返回并排");
     const sound = JSON.parse(readFileSync(path.join(profile, ".sound-library", "sound_registry.json"), "utf8"))

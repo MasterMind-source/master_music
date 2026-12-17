@@ -9,7 +9,7 @@ import type { CreationMode, TurnPreferences } from "./composer-options";
 import type { ReplyStyleId } from "./reply-styles";
 export type { ChatToolEvent, SyncState } from "./sync-types";
 
-export type InsertEffect = { effect_id: string; parameters?: Record<string, number>; bypassed?: boolean };
+export type InsertEffect = { effect_id: string; parameters?: Record<string, number> & { blend?: number }; bypassed?: boolean };
 export type MixReturn = { bus_id: string; gain_db?: number; mute?: boolean; pan?: number; effects: InsertEffect[] };
 // An absent Return list means the engine's two implicit, fully wet buses.
 // An explicit list (including []) is authoritative.
@@ -22,35 +22,98 @@ export function mixerReturns(state: Summary): MixReturn[] {
 export type MixerEdit = {
   target: "track" | "return" | "master";
   id: string;
-} & ({ gain_db: number } | { effect: InsertEffect });
+} & (
+  | { action?: undefined; gain_db: number }
+  | { action?: undefined; effect: InsertEffect } // existing editor upsert
+  | { action: "trim"; target: "track"; input_trim_db: number }
+  | { action: "pan"; target: "return"; pan: number }
+  | { action: "mute"; target: "return"; mute: boolean }
+  | { action: "add"; effect: InsertEffect; index?: number }
+  | { action: "remove"; index: number }
+  | { action: "move"; index: number; direction: "up" | "down" }
+  | { action: "bypass"; index: number; bypassed: boolean }
+  | { action: "parameters"; index: number; parameters: Record<string, number> }
+  | { action: "sidechain"; source_id: string | null }
+);
+export type MixAlignment = {
+  enabled: boolean;
+  target_lufs: number | null;
+  before_gain_db: number;
+  after_gain_db: number;
+};
+export type PreviewStatus = "ready" | "preview_expired";
+export type MixChange = {
+  target: "track" | "return" | "master" | "routing";
+  id: string;
+  field: "input_trim_db" | "volume_db" | "pan" | "mute" | "solo" | "effects" | "sends" |
+    "automation" | "bus" | "sidechains" | "dsp";
+  before: unknown;
+  after: unknown;
+};
 export type MixResult = {
+  no_op: boolean;
+  touched_track_ids: string[];
+  changes: MixChange[];
+  locked_track_ids: string[];
+  limitations: string[];
+  reason: string;
+  reason_source: "model" | "host";
+  before_audio?: string;
+  after_audio?: string;
+  alignment: MixAlignment;
   before: MasterReading;
   after?: MasterReading;
   revision: number;
   group_id?: string;
 };
 export type Track = {
+  role?: string;
+  role_hint?: string;
+  automation?: { parameter: string; points: unknown[] }[];
   effects?: InsertEffect[];
   kind: string;
   track_id: string;
   name: string;
   note_count: number;
-  mix: { volume_db: number; pan?: number; mute: boolean; solo: boolean };
+  mix: { volume_db: number; input_trim_db?: number; pan?: number; mute: boolean; solo: boolean };
   missing_dependency?: boolean;
   sound_binding?: { sound_id?:string; resource_digest?:string; catalog_revision?:number; display_name?:string; availability?:string; preset_id: string; midi_channel?: number };
 };
+export type GainReduction = {
+  node_id: string; effect_id: "compressor" | "limiter"; slot: number; peak_gr_db: number; avg_gr_db: number;
+};
+export type AuditSpectrum = Record<"sub" | "low" | "low_mid" | "mid" | "presence" | "air", number>;
+export type AuditReading = {
+  integrated_lufs: number | null; lra_lu: number; true_peak_dbtp: number; rms_dbfs: number;
+};
+export type AuditTailMode = "zero_tail" | "engine_default";
+export type StemAuditReading = {
+  track_id: string; kind: string; peak_dbfs?: number; rms_dbfs?: number; status: string;
+  render_tail_mode: AuditTailMode;
+  ebu_r128: AuditReading | null;
+  gr_stats?: GainReduction[];
+  spectrum_bands?: AuditSpectrum;
+  spectrum_bands_dbfs?: AuditSpectrum;
+  spectral_tilt_db?: number | null;
+};
 export type MasterReading = {
+  render_tail_mode?: "natural_tail" | "truncated_tail" | "engine_default";
+  gr_stats?: GainReduction[];
   integrated_lufs: number | null; lra_lu: number | null; true_peak_dbtp: number | null;
 };
 export type Summary = {
-  master?: { mix: { gain_db: number }; effects: InsertEffect[] };
+  master?: { mix: { gain_db: number; pan?: number; mute?: boolean; solo?: boolean }; effects: InsertEffect[] };
   mix_buses?: {
     sends?: { track_id: string; bus_id: string; gain_db: number }[];
     returns?: MixReturn[];
+    sidechains?: { source_id: string; target_id: string }[];
+    dsp?: { version?: number };
   } | null;
   schema_version?: "1.0" | "2.0";
   catalog_revision?: number;
   undoable_transaction_group?: boolean;
+  mix_v022_fx_v1?: boolean;
+  minimum_app_version?: string;
   edit_history?: { undo: string | null; redo: string | null; undo_group_id?: string | null; redo_group_id?: string | null };
   addedTrack?: string;
   bindError?: string;
@@ -471,6 +534,8 @@ export interface Desktop extends ListenDesktop {
   summary: (id: string) => Promise<Summary>;
   add: (id: string, name: string, preset: string) => Promise<Summary>;
   optimizeMix(id: string, pick: ModelPick | undefined, note: string, revision: number): Promise<MixResult>;
+  previewStatus(id: string, url: string): Promise<PreviewStatus>;
+  monoCheck(id: string, url: string): Promise<{ status: "ready"; url: string } | { status: "preview_expired" }>;
   mixerEdit(id: string, edit: MixerEdit, revision: number): Promise<void>;
   sendLevel(id: string, track: string, bus: string, db: number | null, revision: number): Promise<void>;
   clearSolo(id: string, revision: number): Promise<void>;

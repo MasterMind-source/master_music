@@ -6,6 +6,8 @@ import {
   McpCapabilityPort, type StdioMcpClient, MusicInvariantsMemory, type MusicInvariantsSnapshot,
   createCandidateSession, groupMemory, groupLocks, capabilityResultBody,
 } from "../../music_agent_core/index.ts";
+import { mixerSnapshot } from "./mix-evidence.ts";
+import type { Summary } from "./desktop-types.ts";
 import { runProgram } from "./ptc.ts";
 import { readJson, writeJsonAtomic } from "./context-manager.ts";
 
@@ -18,6 +20,7 @@ type Pending = {
   group_id: string;
   action: Action;
   previous_digest: string;
+  mix_only?: boolean;
   engine_revision: number;
   before: MusicInvariantsSnapshot;
   after: MusicInvariantsSnapshot;
@@ -30,6 +33,7 @@ type Candidate = ReturnType<typeof createCandidateSession> & {
   engine: number;
   calls: Map<string, { signature: string; result: Body }>;
   sequence: number;
+  mixOnly: boolean;
   phase: "ACTIVE" | "COMMITTING" | "COMMITTED" | "ABORTED" | "UNCERTAIN";
 };
 type Host = {
@@ -39,7 +43,7 @@ type Host = {
   memory: MusicInvariantsMemory;
   generation(): string;
   client(): StdioMcpClient;
-  changed(): void;
+  changed(mixRevision?: number): void;
   freeze(): Promise<void>;
   enqueue<T>(run: () => Promise<T>): Promise<T>;
 };
@@ -100,13 +104,16 @@ export function projectTransactions(host: Host) {
   const directory = dirname(memoryFile);
   const journal = join(directory, ".pending-project-group.json");
   const context = new AsyncLocalStorage<Body>();
+  const mixTurn = new AsyncLocalStorage<AbortSignal>();
+  const mixReceipt = join(directory, ".mix-commit.json");
   const groups = new Map<string, Pick<Pending, "before" | "after">>();
   let current: Candidate | undefined,
     closed = false;
   let last: Body | undefined;
+  let mixFrozen = false;
   function writable() {
     if (closed) throw Error("task_closed");
-    if (memory.snapshot().recovery_required) throw Error("recovery_required");
+    if (mixFrozen || memory.snapshot().recovery_required) throw Error("recovery_required");
   }
   function dropDisconnected() {
     const child = host.client().process;
@@ -134,7 +141,8 @@ export function projectTransactions(host: Host) {
   ) {
     // A checked commit includes the full export deadline plus the receipt.
     const deadline = meta.verify_true_peak_before_commit ? 130_000 : undefined;
-    return context.run(meta, () => host.client().invokeMcpTool(name, { ...args, operation_id }, undefined, deadline));
+    const signal = meta.transaction === "txn_abort" || meta.transaction === "txn_commit" ? undefined : mixTurn.getStore();
+    return context.run(meta, () => host.client().invokeMcpTool(name, { ...args, operation_id }, signal, deadline));
   }
   async function inspect() {
     const state = await send({}, randomUUID());
@@ -154,6 +162,18 @@ export function projectTransactions(host: Host) {
     await send({ transaction: "txn_abort", txn_id, candidate_revision }, randomUUID()).catch(() => undefined);
   }
   async function publish(p: Pending, state: Body, applied: boolean) {
+    if (p.mix_only) {
+      // Only the engine receipt is durable. Nothing from the turn (including
+      // readbacks, roles, audit flags or model prose) belongs in project memory.
+      if (applied && !state.commit_identity.no_op) {
+        await writeJsonAtomic(mixReceipt, state.commit_identity);
+        await sync(mixReceipt);
+        if (process.platform !== "win32") await sync(directory);
+      }
+      await rm(journal);
+      host.changed(applied ? state.revision : undefined);
+      return;
+    }
     const target = applied && !state.commit_identity?.no_op ? p.after : p.before;
     const next =
       applied && !state.commit_identity?.no_op
@@ -186,9 +206,13 @@ export function projectTransactions(host: Host) {
     // side of it is durable when there is no intent left to repair memory.
     if (identity?.task_id === taskId && !identity.no_op) {
       const saved = memory.snapshot();
-      if (saved.project_group_id !== identity.group_id || saved.project_operation_id !== identity.operation_id)
-        throw Error("group_memory_mismatch");
+      if (saved.project_group_id !== identity.group_id || saved.project_operation_id !== identity.operation_id) {
+        const receipt = await readJson(mixReceipt);
+        if (!receipt || identity.action !== "commit" || hash(receipt) !== hash(identity))
+          throw Error("group_memory_mismatch");
+      }
     }
+    mixFrozen = false;
     if (identity?.task_id === taskId && identity.action === "commit")
       last = {
         saved: true,
@@ -217,6 +241,7 @@ export function projectTransactions(host: Host) {
       group_id: id,
       action,
       previous_digest: state.project_digest,
+      ...(candidate?.mixOnly && { mix_only: true }),
       engine_revision: state.engine_revision,
       before: memory.snapshot(),
       after,
@@ -247,7 +272,8 @@ export function projectTransactions(host: Host) {
             session_id: state.session_id,
             expected_revision: state.revision,
           });
-      if (closed || signal?.aborted) throw Error("commit_unconfirmed");
+      // Cancellation may stop a mix before dispatch. Once sent, resolve its receipt.
+      if (closed || (!p.mix_only && signal?.aborted)) throw Error("commit_unconfirmed");
       if (
         preflightErrors.has(result.error_code) &&
         result.error_category !== "uncertain" &&
@@ -276,7 +302,12 @@ export function projectTransactions(host: Host) {
     } catch (error) {
       if (sent || (!rejected && !signal?.aborted && !closed)) {
         if (candidate && sent) candidate.phase = "UNCERTAIN";
-        await host.freeze().catch(() => undefined);
+        if (p.mix_only) {
+          // The pending journal is already durable. Freeze without touching
+          // invariants, including on lost commit replies or receipt write failure.
+          mixFrozen = true;
+          host.changed();
+        } else await host.freeze().catch(() => undefined);
       }
       throw error;
     }
@@ -305,9 +336,10 @@ export function projectTransactions(host: Host) {
         if (state.undoable_transaction_group !== true) throw Error("candidate_unavailable");
         const result = await send({ transaction: "txn_begin" }, randomUUID());
         if (!result.txn_id || result.state !== "ACTIVE") throw Error(result.error_code ?? "candidate_unavailable");
-        const view = createCandidateSession(new McpCapabilityPort(host.client()), memory);
+        const mixOnly = !!mixTurn.getStore();
+        const view = createCandidateSession(new McpCapabilityPort(host.client()), memory, mixOnly);
         current = {
-          ...view,
+          ...view, mixOnly,
           txn_id: result.txn_id,
           candidate_revision: 0,
           generation: host.generation(),
@@ -350,10 +382,21 @@ export function projectTransactions(host: Host) {
             const result = await context.run({ candidate: c }, () =>
               c.session.invoke(name, op, { ...args, session_id: c.memory.snapshot().session_id }, c.revision, signal),
             );
-            if (result.status !== "succeeded" || result.error_code || c.memory.snapshot().recovery_required)
-              throw Error(result.error_code ?? "candidate_step_failed");
+            const body = capabilityResultBody(result);
+            if (result.status !== "succeeded" || result.error_code || c.memory.snapshot().recovery_required) {
+              const code = result.error_code ?? "candidate_step_failed";
+              const details = (body.partial_failure ? body : body.details) as Body | undefined;
+              if (name === "music_batch" && Array.isArray(details?.step_path)) {
+                // Keep the path in the message as well for callers crossing the IPC boundary.
+                const steps = details.step_path.map((i: number) => `steps[${i}]`).join(".");
+                const field = Array.isArray(details.field_path) ? details.field_path.join(".") : details.field_path;
+                const message = [code, steps, details.original_error_code, field].filter(Boolean).join(" ");
+                throw Object.assign(Error(message), { code, details });
+              }
+              throw Error(code);
+            }
             active(id);
-            return capabilityResultBody(result);
+            return body;
           };
           const signature = key && hash([tool, input]);
           const cached = c.calls.get(key);
@@ -395,7 +438,19 @@ export function projectTransactions(host: Host) {
           const state = await inspect();
           if (state.revision !== c.revision || state.engine_revision !== c.engine)
             throw Error("stale_expected_revision");
-          return await coordinate("commit", id, state, c.memory.snapshot(), c, signal, options?.verify_true_peak_before_commit);
+          if (!c.mixOnly)
+            return await coordinate("commit", id, state, c.memory.snapshot(), c, signal, options?.verify_true_peak_before_commit);
+          // Keep a complete, revision-fenced fallback in case the confirmed commit
+          // is followed by a lost connection. Read both views under the writer.
+          const staged = await send({ candidate: c, mix_snapshot: true }, randomUUID());
+          if (staged.error_code) throw Error(staged.error_code);
+          const fallback = mixerSnapshot(staged as Summary);
+          const saved = await coordinate("commit", id, state, memory.snapshot(), c, signal, true);
+          if (saved.no_op) return saved;
+          const published = await send({ mix_snapshot: true }, randomUUID()).then(view =>
+            view.revision === saved.revision && view.engine_revision === saved.engine_revision
+              ? mixerSnapshot(view as Summary) : undefined).catch(() => undefined);
+          return { ...saved, mixer: published ?? fallback, snapshot_fallback: !published };
         } finally {
           if (c.phase === "ACTIVE") await discard();
           c.session.dispose();
@@ -405,6 +460,14 @@ export function projectTransactions(host: Host) {
   };
   return {
     api,
+    runMix: <T>(signal: AbortSignal, work: () => Promise<T>) => mixTurn.run(signal, work),
+    mixFrozen: () => mixFrozen,
+    readMixer: () => enqueue(() => {
+      writable();
+      dropDisconnected();
+      if (current) throw Error("transaction_busy");
+      return send({ mix_snapshot: true }, randomUUID());
+    }),
     reconcile,
     history,
     discard,
@@ -421,7 +484,11 @@ export function projectTransactions(host: Host) {
       const route = context.getStore();
       const live = memory.snapshot();
       const target = route?.candidate ? active(route.candidate.txn_id).memory.snapshot() : live;
-      const locks = live.locked_scopes.length ? { locked_tracks: groupLocks(live, target) } : {};
+      const locks = {
+        ...(live.locked_scopes.length && { locked_tracks: groupLocks(live, target) }),
+        ...(mixTurn.getStore() && { mix_only: true }),
+        ...(route?.mix_snapshot && { mix_snapshot: true }),
+      };
       if (!route?.candidate) return { ...locks, ...route };
       const { txn_id, candidate_revision } = route.candidate;
       return { txn_id, candidate_revision, ...locks };
