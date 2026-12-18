@@ -7,7 +7,7 @@ import {
   createCandidateSession, groupMemory, groupLocks, capabilityResultBody,
 } from "../../music_agent_core/index.ts";
 import { mixerSnapshot } from "./mix-evidence.ts";
-import type { Summary } from "./desktop-types.ts";
+import type { HistoryGroups, LockConflict, Summary } from "./desktop-types.ts";
 import { runProgram } from "./ptc.ts";
 import { readJson, writeJsonAtomic } from "./context-manager.ts";
 
@@ -68,6 +68,12 @@ function hash(data: unknown) {
   );
   return createHash("sha256").update(canonical).digest("hex");
 }
+export function projectError(code: string, details?: unknown) {
+  return (code === "locked_scope" || code === "locked_scope_violation") && details
+    ? Object.assign(Error(code), { code, details: details as LockConflict })
+    : Error(code);
+}
+
 const preflightErrors = new Set([
   "locked_scope",
   "true_peak_rejected",
@@ -284,7 +290,7 @@ export function projectTransactions(host: Host) {
         sent = false;
         rejected = true;
         if (candidate) candidate.phase = "ABORTED";
-        throw Error(result.error_code);
+        throw projectError(result.error_code, result.details);
       }
       if (result.error_code || !matches(p, result.commit_identity))
         throw Error(result.error_code ?? "commit_unconfirmed");
@@ -293,8 +299,6 @@ export function projectTransactions(host: Host) {
         candidate.phase = "COMMITTED";
         last = result;
         if (!result.no_op) {
-          const retained = new Set(state.edit_history.undo_group_ids);
-          for (const key of groups.keys()) if (!retained.has(key)) groups.delete(key);
           groups.set(id, { before: p.before, after });
         }
       }
@@ -393,7 +397,7 @@ export function projectTransactions(host: Host) {
                 const message = [code, steps, details.original_error_code, field].filter(Boolean).join(" ");
                 throw Object.assign(Error(message), { code, details });
               }
-              throw Error(code);
+              throw projectError(code, body.details);
             }
             active(id);
             return body;
@@ -494,6 +498,11 @@ export function projectTransactions(host: Host) {
       return { txn_id, candidate_revision, ...locks };
     },
     observe(event: Body) {
+      const live: HistoryGroups | undefined = event.history_groups;
+      if (live) {
+        const retained = new Set([...live.undo_group_ids, ...live.redo_group_ids]);
+        for (const key of groups.keys()) if (!retained.has(key)) groups.delete(key);
+      }
       const c = context.getStore()?.candidate;
       if (c && Number.isSafeInteger(event.candidate_revision))
         c.candidate_revision = Math.max(c.candidate_revision, event.candidate_revision);

@@ -29,7 +29,7 @@ async function fixture(t: TestContext) {
     await rm(workspace, { recursive: true, force: true });
   });
   await service.start();
-  const call = (name: string, args: Record<string, unknown> = {}, scope: Record<string, unknown> = {}) => {
+  const call = (name: string, args: Record<string, unknown> = {}, scope: Record<string, unknown> = {}, event: Record<string, unknown> = {}) => {
     const operation_id = String(args.operation_id ?? randomUUID());
     const binding = {
       operation_id,
@@ -39,7 +39,7 @@ async function fixture(t: TestContext) {
       engine_revision: service.adapter.desktopHead().engine_revision ?? 0,
       ...scope,
     };
-    return service.invoke(name, { ...args, operation_id }, undefined, { binding, event: {} });
+    return service.invoke(name, { ...args, operation_id }, undefined, { binding, event });
   };
   await call('music_project', { action: 'create', name: 'candidate' });
   const read = (scope?: Record<string, unknown>) =>
@@ -200,4 +200,51 @@ test('nested validation retains leaf details, candidate rolls back, empty batch 
   assert.equal(receipt.no_op, true);
   assert.equal(receipt.revision, before.revision);
   assert.deepEqual((await read()).edit_history, before.edit_history);
+});
+
+test('candidate rename validates the name only and ordinary FIFO evictions prune both hosts', async t => {
+  const { call, begin, read, service } = await fixture(t);
+  const title = { action: 'rename', project: { name: '夜曲' } };
+  await assert.rejects(call('music_project', title), /candidate_operation_forbidden/);
+  for (const project of [{ name: '  ' }, { name: 'a\nb' }, { name: 2 }, { name: 'bad', tracks: [] }]) {
+    await assert.rejects(call('music_project', { action: 'rename', project }, await begin()), /invalid_tool_arguments/);
+  }
+  const before = await read();
+  const view = await begin();
+  const staged = await call('music_project', title, view);
+  assert.equal((await read()).name, before.name);
+  const event: Record<string, unknown> = {};
+  const { group_id } = await call('music_inspect', {}, { ...view,
+    candidate_revision: staged.candidate_revision, transaction: 'txn_commit' }, event);
+  assert.deepEqual(event.history_groups, { undo_group_ids: [group_id], redo_group_ids: [] });
+  assert.equal((await read()).name, '夜曲');
+  const edit = (edit_action: string) => call('music_arrange', {
+    action: 'desktop_edit', edit_action, session_id: before.session_id, group_id,
+    expected_revision: service.adapter.getRevision(),
+  }, { history_group: group_id });
+  await edit('undo');
+  assert.ok(service['groups'].has(group_id));
+  assert.deepEqual((await read()).edit_history.redo_group_ids, [group_id]);
+  await edit('redo');
+  for (let i = 0; i < 64; i++) {
+    const update: Record<string, unknown> = {};
+    await call('music_mix', { action: 'mix_composite', master: { gain_db: -1 - i % 2 } }, {}, update);
+    assert.deepEqual(update.history_groups, { undo_group_ids: i === 63 ? [] : [group_id], redo_group_ids: [] });
+  }
+  assert.equal(service['groups'].size, 0);
+  assert.deepEqual((await read()).edit_history.undo_group_ids, []);
+});
+
+test('shared Return lock evidence survives adapter and sanitized error response', async t => {
+  const { call, service } = await fixture(t);
+  const { track_id } = await call('music_arrange', { action: 'create_track', kind: 'midi', name: 'Voice' });
+  await call('music_mix', { action: 'mix_composite', returns: [{ bus_id: 'room', effects: [] }],
+    sends: [{ track_id, bus_id: 'room', gain_db: -6 }] });
+  await assert.rejects(call('music_mix', { action: 'mix_composite', sends: [] }, { locked_tracks: [track_id] }),
+    error => {
+      const response = service.errorResponse(error);
+      assert.equal(response.error_code, 'locked_scope');
+      assert.deepEqual(response.details, { conflict_kind: 'shared_return', bus_id: 'room', locked_track_ids: [track_id] });
+      return true;
+    });
 });

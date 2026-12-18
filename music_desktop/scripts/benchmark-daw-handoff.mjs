@@ -14,6 +14,18 @@ const resources = path.resolve(import.meta.dirname, "../build/runtime");
 const script = path.join(import.meta.dirname, "inspect-daw-handoff.lua");
 const score = JSON.parse(await readFile(path.resolve(import.meta.dirname,
   "../../examples/knock-fate-showcase/project/project.mproj.json"), "utf8"));
+// Upgrade only this fixture copy using the bundled GM identity. Keep the
+// original notes, controllers and names for the independent host comparison.
+const gm = JSON.parse(await readFile(path.join(resources, "tide-letter.mproj.json"), "utf8")).tracks[0].sound_binding;
+score.schema_version = "2.0";
+for (const track of score.tracks) {
+  assert.equal(track.sound_binding.sound_id, gm.sound_id);
+  track.sound_binding = { ...gm, ...track.sound_binding };
+}
+score.mix_buses = {
+  returns: [{ bus_id: "room", effects: [{ effect_id: "reverb", parameters: { blend: 1 } }] }],
+  sends: score.tracks.slice(0, 2).map(t => ({ track_id: t.track_id, bus_id: "room", gain_db: -12 })),
+};
 const scratch = await mkdtemp(path.join(tmpdir(), "music-daw-"));
 const mapped = {
   ...score.timeline,
@@ -39,9 +51,13 @@ async function exportFixture(name, timeline) {
     const { folder, count } = await task.exportFiles("daw", job, 2, 5);
     const exportMs = Math.round(performance.now() - started);
     assert.deepEqual(await task.summary(), before);
-    assert.equal(count, score.tracks.length + 2);
+    assert.equal(count, score.tracks.length + 3);
     const bundle = path.join(job, folder);
     const manifest = JSON.parse(await readFile(path.join(bundle, "交接清单.json"), "utf8"));
+    assert.deepEqual(manifest.returns.map(r => r.bus_id), ["room"]);
+    assert.match(manifest.returns[0].filename, /^Return-01\.wav$/);
+    assert.ok(manifest.returns[0].tail_samples > 0);
+    assert.ok(manifest.stems.some(s => s.padding_samples > 0));
     return { job, bundle, manifest, exportMs };
   } finally {
     await task.close();
@@ -56,7 +72,7 @@ async function readHost(data, name, end) {
   await writeFile(config, "[reaper]\nverchk=0\naudioclose=1\nmidiimport=3\n");
   const probe = name === "mapped" ? [0, 4.001, 7.001, end - from] : [0, end - from];
   await writeFile(path.join(job, "timeline-probes.txt"), probe.join("\n") + "\n");
-  await writeFile(path.join(job, "stems.txt"), manifest.stems.map(stem => path.join(bundle, stem.filename)).join("\n") + "\n");
+  await writeFile(path.join(job, "stems.txt"), [...manifest.stems, ...manifest.returns].map(stem => path.join(bundle, stem.filename)).join("\n") + "\n");
   const started = performance.now();
   await run("xvfb-run", ["-a", "-s", "-screen 0 1280x900x24", "bash", "-c", `
     set -e
@@ -89,13 +105,18 @@ function verifyHandoff(data, host, end, name) {
   const tracks = rows("track");
   const names = new Map(tracks);
   const stems = rows("stem");
-  assert.equal(stems.length, manifest.stems.length);
+  const outputs = [...manifest.stems, ...manifest.returns];
+  assert.equal(stems.length, outputs.length);
+  const padded = frames + Math.max(...outputs.map(s => s.tail_samples));
   for (const [index, file, rate, position, length, offset, speed] of stems) {
-    const expected = manifest.stems.find(stem => stem.filename === path.basename(file));
+    const expected = outputs.find(stem => stem.filename === path.basename(file));
     assert.ok(expected, file);
     assert.equal(names.get(index), path.parse(expected.filename).name);
     assert.deepEqual([Number(rate), Number(position), Number(offset), Number(speed)], [manifest.sample_rate, 0, 0, 1]);
-    assert.equal(Math.round(Number(length) * manifest.sample_rate), frames);
+    assert.equal(expected.start_samples, manifest.source_range.start_samples);
+    assert.equal(frames + expected.tail_samples + expected.padding_samples, padded);
+    assert.equal(expected.frames, padded);
+    assert.equal(Math.round(Number(length) * manifest.sample_rate), padded);
   }
   let noteCount = 0, ccCount = 0, maxNoteErrorTicks = 0;
   for (const track of score.tracks) {
@@ -132,7 +153,7 @@ function verifyHandoff(data, host, end, name) {
     ccCount += actualCc.length;
   }
   return { scenario: name, host: rows("host")[0][0], export_ms: data.exportMs, import_and_verify_ms: host.importMs,
-    midi_tracks: score.tracks.length, stems: stems.length, notes: noteCount, cc11: ccCount, frames, sample_rate: manifest.sample_rate,
+    midi_tracks: score.tracks.length, stems: manifest.stems.length, returns: manifest.returns.length, padded, notes: noteCount, cc11: ccCount, frames, sample_rate: manifest.sample_rate,
     clock_error_frames: clockErrorFrames, max_note_error_ticks: maxNoteErrorTicks, grid, bundle: path.relative(out, data.bundle) };
 }
 

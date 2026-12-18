@@ -1,4 +1,4 @@
-name: Verify draft and publish v0.2.2-beta
+name: Verify draft and publish v0.2.3-beta
 
 on:
   workflow_dispatch:
@@ -48,7 +48,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: master-music-v0.2.2-beta
+  group: master-music-v0.2.3-beta
   cancel-in-progress: false
 
 env:
@@ -75,12 +75,13 @@ jobs:
         run: |
           . ./scripts/windows-package.ps1
           $lock = $env:LOCK_JSON | ConvertFrom-Json
-          $package = Get-MasterMusicWindowsPackage $PWD.Path 'upload/Master-Music-0.2.2-win-x64-Setup.exe' 'upload/windows-manifest.json' $lock.windows_sha256
+          $package = Get-MasterMusicWindowsPackage $PWD.Path 'upload/Master-Music-0.2.3-win-x64-Setup.exe' 'upload/windows-manifest.json' $lock.windows_sha256
           Install-MasterMusicWindowsPackage $package "$env:RUNNER_TEMP\Master Music"
 
   publish:
     needs: windows-payload
     runs-on: ubuntu-latest
+    environment: release-10b
     permissions:
       contents: write
       actions: read
@@ -99,7 +100,8 @@ jobs:
         run: |
           python3 scripts/release_assets.py prepare
           (cd upload && sha256sum --check --strict SHA256SUMS.txt)
-      - name: Create draft prerelease, download and verify every asset, recheck the tag and publish
+      - name: Check approved 10B evidence, verify draft, publish and check anonymous downloads
         env:
           GH_TOKEN: ${{ github.token }}
+          APPROVED_10B_JSON: ${{ secrets.APPROVED_10B_JSON }}
         run: python3 scripts/release_assets.py publish

@@ -1,0 +1,503 @@
+{
+  "title": "海盐咖啡",
+  "prompt": [
+    "我想做一首海边小咖啡馆里的爵士 Bossa Nova《海盐咖啡》。先不写入，用两个简短问题帮我选律动和主奏。",
+    "纯器乐，轻盈松弛的巴西律动，主奏选柔和萨克斯。现在开始写入，16 小节，4/4，约 112 BPM，前后两段各八小节。这轮只铺尼龙吉他切分与电钢琴七、九和弦，后段换一组和声色彩再回主调。仅用内置 FluidR3 GM，各轮用一次简短的 music_program 查音色、分轨循环创作并保存，只返回摘要，一句话回复。",
+    "沿用现有和声和长度，加原声贝斯与轻盈拉丁打击乐。贝斯以 Bossa 根五律动为主，转折处用短暂的 walking 连接，边击和沙锤与吉他错开。用一段简短的 music_program 循环写入并保存，简短回复。",
+    "保留伴奏，加入带呼吸的萨克斯主奏，前八小节用短句问答，后八小节变化再现并柔和落地。用力度和音量平衡主奏与节奏组，留出峰值余量。用一次简短的 music_program 完成并保存，无需导出，一句话回复。"
+  ],
+  "provider": "ds",
+  "model": "deepseek-flash",
+  "protocol": "openai-completions",
+  "mode": "guided",
+  "status": "completed",
+  "empty_start": true,
+  "user_turns": 4,
+  "manual_edits": 0,
+  "elapsed_seconds": 105.75,
+  "attempt_count": 1,
+  "request_count": 8,
+  "tool_calls": 36,
+  "retries": 0,
+  "attempts": [
+    {
+      "attempt": 1,
+      "prompt": [
+        "我想做一首海边小咖啡馆里的爵士 Bossa Nova《海盐咖啡》。先不写入，用两个简短问题帮我选律动和主奏。",
+        "纯器乐，轻盈松弛的巴西律动，主奏选柔和萨克斯。现在开始写入，16 小节，4/4，约 112 BPM，前后两段各八小节。这轮只铺尼龙吉他切分与电钢琴七、九和弦，后段换一组和声色彩再回主调。仅用内置 FluidR3 GM，各轮用一次简短的 music_program 查音色、分轨循环创作并保存，只返回摘要，一句话回复。",
+        "沿用现有和声和长度，加原声贝斯与轻盈拉丁打击乐。贝斯以 Bossa 根五律动为主，转折处用短暂的 walking 连接，边击和沙锤与吉他错开。用一段简短的 music_program 循环写入并保存，简短回复。",
+        "保留伴奏，加入带呼吸的萨克斯主奏，前八小节用短句问答，后八小节变化再现并柔和落地。用力度和音量平衡主奏与节奏组，留出峰值余量。用一次简短的 music_program 完成并保存，无需导出，一句话回复。"
+      ],
+      "status": "completed",
+      "process_seconds": 110.964,
+      "turns": [
+        {
+          "mode": "guided",
+          "status": "completed",
+          "ms": 6181,
+          "revision": 2,
+          "failure": null,
+          "tools": [
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 4
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 8
+            }
+          ],
+          "budget_tool_calls": 2,
+          "turn": 1,
+          "prompt": "我想做一首海边小咖啡馆里的爵士 Bossa Nova《海盐咖啡》。先不写入，用两个简短问题帮我选律动和主奏。",
+          "requests": 2,
+          "retries": 0,
+          "tool_errors": 0,
+          "reply_has_question": true,
+          "tracks": 0,
+          "notes": 0
+        },
+        {
+          "mode": "guided",
+          "status": "completed",
+          "ms": 40248,
+          "revision": 10,
+          "failure": null,
+          "tools": [
+            {
+              "name": "music_program",
+              "phase": "done",
+              "durationMs": 577
+            },
+            {
+              "name": "music_project",
+              "phase": "done",
+              "durationMs": 26,
+              "appliedRevision": 3
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 12
+            },
+            {
+              "name": "music_arrange",
+              "phase": "done",
+              "durationMs": 32,
+              "appliedRevision": 4
+            },
+            {
+              "name": "music_arrange",
+              "phase": "done",
+              "durationMs": 29,
+              "appliedRevision": 5
+            },
+            {
+              "name": "music_inspect",
+              "phase": "done",
+              "durationMs": 3
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 110,
+              "appliedRevision": 6
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 18,
+              "appliedRevision": 7
+            },
+            {
+              "name": "music_revise",
+              "phase": "done",
+              "durationMs": 165,
+              "appliedRevision": 8
+            },
+            {
+              "name": "music_revise",
+              "phase": "done",
+              "durationMs": 47,
+              "appliedRevision": 9
+            },
+            {
+              "name": "music_inspect",
+              "phase": "done",
+              "durationMs": 2
+            },
+            {
+              "name": "music_project",
+              "phase": "done",
+              "durationMs": 29,
+              "appliedRevision": 10
+            }
+          ],
+          "budget_tool_calls": 12,
+          "turn": 2,
+          "prompt": "纯器乐，轻盈松弛的巴西律动，主奏选柔和萨克斯。现在开始写入，16 小节，4/4，约 112 BPM，前后两段各八小节。这轮只铺尼龙吉他切分与电钢琴七、九和弦，后段换一组和声色彩再回主调。仅用内置 FluidR3 GM，各轮用一次简短的 music_program 查音色、分轨循环创作并保存，只返回摘要，一句话回复。",
+          "requests": 2,
+          "retries": 0,
+          "tool_errors": 0,
+          "reply_has_question": false,
+          "tracks": 2,
+          "notes": 352,
+          "project_sha256": "a91d5bd673ec4426320e29bc7345f574e450091656f3c9705c99b2aa3584d281"
+        },
+        {
+          "mode": "guided",
+          "status": "completed",
+          "ms": 32049,
+          "revision": 17,
+          "failure": null,
+          "tools": [
+            {
+              "name": "music_program",
+              "phase": "done",
+              "durationMs": 337
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 7
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 3
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 3
+            },
+            {
+              "name": "music_arrange",
+              "phase": "done",
+              "durationMs": 27,
+              "appliedRevision": 11
+            },
+            {
+              "name": "music_arrange",
+              "phase": "done",
+              "durationMs": 29,
+              "appliedRevision": 12
+            },
+            {
+              "name": "music_inspect",
+              "phase": "done",
+              "durationMs": 1
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 32,
+              "appliedRevision": 13
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 29,
+              "appliedRevision": 14
+            },
+            {
+              "name": "music_revise",
+              "phase": "done",
+              "durationMs": 40,
+              "appliedRevision": 15
+            },
+            {
+              "name": "music_revise",
+              "phase": "done",
+              "durationMs": 51,
+              "appliedRevision": 16
+            },
+            {
+              "name": "music_inspect",
+              "phase": "done",
+              "durationMs": 3
+            },
+            {
+              "name": "music_project",
+              "phase": "done",
+              "durationMs": 28,
+              "appliedRevision": 17
+            }
+          ],
+          "budget_tool_calls": 13,
+          "turn": 3,
+          "prompt": "沿用现有和声和长度，加原声贝斯与轻盈拉丁打击乐。贝斯以 Bossa 根五律动为主，转折处用短暂的 walking 连接，边击和沙锤与吉他错开。用一段简短的 music_program 循环写入并保存，简短回复。",
+          "requests": 2,
+          "retries": 0,
+          "tool_errors": 0,
+          "reply_has_question": false,
+          "tracks": 4,
+          "notes": 678,
+          "project_sha256": "02805ed04cd3a0122fa4e21eaf446af8d51f44c66e6d80260724288877031655"
+        },
+        {
+          "mode": "guided",
+          "status": "completed",
+          "ms": 27272,
+          "revision": 22,
+          "failure": null,
+          "tools": [
+            {
+              "name": "music_program",
+              "phase": "done",
+              "durationMs": 283
+            },
+            {
+              "name": "music_arrange",
+              "phase": "done",
+              "durationMs": 25,
+              "appliedRevision": 18
+            },
+            {
+              "name": "music_inspect",
+              "phase": "done",
+              "durationMs": 3
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 30,
+              "appliedRevision": 19
+            },
+            {
+              "name": "music_revise",
+              "phase": "done",
+              "durationMs": 60,
+              "appliedRevision": 20
+            },
+            {
+              "name": "music_inspect",
+              "phase": "done",
+              "durationMs": 6
+            },
+            {
+              "name": "music_mix",
+              "phase": "done",
+              "durationMs": 44,
+              "appliedRevision": 21
+            },
+            {
+              "name": "music_inspect",
+              "phase": "done",
+              "durationMs": 3
+            },
+            {
+              "name": "music_project",
+              "phase": "done",
+              "durationMs": 25,
+              "appliedRevision": 22
+            }
+          ],
+          "budget_tool_calls": 9,
+          "turn": 4,
+          "prompt": "保留伴奏，加入带呼吸的萨克斯主奏，前八小节用短句问答，后八小节变化再现并柔和落地。用力度和音量平衡主奏与节奏组，留出峰值余量。用一次简短的 music_program 完成并保存，无需导出，一句话回复。",
+          "requests": 2,
+          "retries": 0,
+          "tool_errors": 0,
+          "reply_has_question": false,
+          "tracks": 5,
+          "notes": 744,
+          "project_sha256": "1252e8994ccdae3a200bcae91382835b4721cba3512ffae293b4772a886455b9"
+        }
+      ],
+      "requests": [
+        {
+          "model": "deepseek-flash",
+          "sha256": "a493e239af71fd46aa63790494730b4347aa12176b7ec8d6fa81ca9b097cb481",
+          "http": 200,
+          "header_ms": 262,
+          "transport_error": null,
+          "turn": 1,
+          "reported_model": "deepseek-flash",
+          "number": 1,
+          "attempt": 1,
+          "elapsed_ms": 1798,
+          "status": "toolUse"
+        },
+        {
+          "model": "deepseek-flash",
+          "sha256": "cab72845b31650013b57e97e7025fe99d743beccfea0c254b93d789b57602aee",
+          "http": 200,
+          "header_ms": 260,
+          "transport_error": null,
+          "turn": 1,
+          "reported_model": "deepseek-flash",
+          "number": 2,
+          "attempt": 1,
+          "elapsed_ms": 4208,
+          "status": "stop"
+        },
+        {
+          "model": "deepseek-flash",
+          "sha256": "994b7596893ac646eba49e835c8bcbdbcc44d35ab1a4fbc7e8008dfbf892b7d2",
+          "http": 200,
+          "header_ms": 817,
+          "transport_error": null,
+          "turn": 2,
+          "reported_model": "deepseek-flash",
+          "number": 1,
+          "attempt": 1,
+          "elapsed_ms": 37462,
+          "status": "toolUse"
+        },
+        {
+          "model": "deepseek-flash",
+          "sha256": "5d5b0c8e796d51460de9c6e67590c8cf40e45375a7f24dc25947c155821e5b0d",
+          "http": 200,
+          "header_ms": 201,
+          "transport_error": null,
+          "turn": 2,
+          "reported_model": "deepseek-flash",
+          "number": 2,
+          "attempt": 1,
+          "elapsed_ms": 2038,
+          "status": "stop"
+        },
+        {
+          "model": "deepseek-flash",
+          "sha256": "eb141f0da0115fc2912028f2384e50f26cb4d3cb1711abcb8c94f15273e18428",
+          "http": 200,
+          "header_ms": 268,
+          "transport_error": null,
+          "turn": 3,
+          "reported_model": "deepseek-flash",
+          "number": 1,
+          "attempt": 1,
+          "elapsed_ms": 29574,
+          "status": "toolUse"
+        },
+        {
+          "model": "deepseek-flash",
+          "sha256": "320042a29f3ef1f45afa8982bf757132d3cdc0fa81e7f0eeabab27eaca1ea4b8",
+          "http": 200,
+          "header_ms": 450,
+          "transport_error": null,
+          "turn": 3,
+          "reported_model": "deepseek-flash",
+          "number": 2,
+          "attempt": 1,
+          "elapsed_ms": 1964,
+          "status": "stop"
+        },
+        {
+          "model": "deepseek-flash",
+          "sha256": "23aeace71d4aa260ba74b9634276150d4ea95e2949da52a66b25513b5b5bff67",
+          "http": 200,
+          "header_ms": 366,
+          "transport_error": null,
+          "turn": 4,
+          "reported_model": "deepseek-flash",
+          "number": 1,
+          "attempt": 1,
+          "elapsed_ms": 25880,
+          "status": "toolUse"
+        },
+        {
+          "model": "deepseek-flash",
+          "sha256": "98646e41a2978bd85649a10b3cf8e3acb637822362add07a23544a6f38135961",
+          "http": 200,
+          "header_ms": 105,
+          "transport_error": null,
+          "turn": 4,
+          "reported_model": "deepseek-flash",
+          "number": 2,
+          "attempt": 1,
+          "elapsed_ms": 922,
+          "status": "stop"
+        }
+      ],
+      "tool_calls": 36,
+      "inner_tool_events": 33,
+      "retries": 0
+    }
+  ],
+  "tracks": 5,
+  "bars": 16,
+  "notes": 744,
+  "bpm": 112.0,
+  "duration_seconds": 34.285708,
+  "sample_rate": 48000,
+  "tail_samples": 0,
+  "lufs": -22.43,
+  "dbtp": -10.33,
+  "wav_check": {
+    "peak": 0.3041176,
+    "frames": 1645714,
+    "finite": true,
+    "non_silent": true,
+    "clipped_samples": 0,
+    "lufs": -22.48,
+    "dbtp": -10.34,
+    "sha256": "a41391ceb83a96b41a168f46ddb54c7a5c387292d0fa4576cc0b25d60a608634"
+  },
+  "preview": {
+    "path": "preview.mp3",
+    "sha256": "ffccf88b9a60f7a8b6b1141161d2c3f3aceecfbb8e1759ce570350f0a5b5790e",
+    "kbps": 192,
+    "seconds": 34.32,
+    "sample_rate": 48000,
+    "lufs": -22.74,
+    "dbtp": -10.61,
+    "peak": 0.2946984,
+    "frames": 1645714,
+    "finite": true,
+    "non_silent": true,
+    "clipped_samples": 0
+  },
+  "project": {
+    "path": "project.mproj.json",
+    "name": "Untitled",
+    "reopened": true,
+    "tracks": 5,
+    "revision": 21,
+    "sha256": "1252e8994ccdae3a200bcae91382835b4721cba3512ffae293b4772a886455b9"
+  },
+  "engine_sha256": "1ed491e1f9ed9239e38cb5322469f07d45297fd72566e5c3dfac381b2d4ee89f",
+  "failed_runs": 0,
+  "http_failures": 0,
+  "request_failures": 0,
+  "tool_errors": 0,
+  "lra_lu": 1.44,
+  "notes_per_bar": 46.5,
+  "sound_sources": [
+    {
+      "name": "FluidR3 GM",
+      "id": "sf2.fluidr3_gm",
+      "sha256": "74594e8f4250680adf590507a306655a299935343583256f3b722c48a1bc1cb0"
+    }
+  ],
+  "instrumentation": [
+    {
+      "name": "Nylon Guitar Bossa",
+      "preset": "sf2.b0.p24",
+      "notes": 224
+    },
+    {
+      "name": "Rhodes EP",
+      "preset": "sf2.b0.p4",
+      "notes": 128
+    },
+    {
+      "name": "Upright Bass",
+      "preset": "sf2.b0.p32",
+      "notes": 38
+    },
+    {
+      "name": "Latin Percussion",
+      "preset": "sf2.b128.p0",
+      "notes": 288
+    },
+    {
+      "name": "Tenor Sax Lead",
+      "preset": "sf2.b0.p66",
+      "notes": 66
+    }
+  ]
+}

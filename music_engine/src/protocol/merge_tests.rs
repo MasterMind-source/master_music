@@ -61,7 +61,7 @@ fn snapshot_over_8_mib_preserves_redo() {
 }
 
 #[test]
-fn history_over_32_mib_rejects_without_eviction_or_losing_redo() {
+fn history_over_32_mib_evicts_only_the_oldest_complete_entries() {
     let (_dir, mut engine) = setup();
     ok(
         &mut engine,
@@ -78,50 +78,104 @@ fn history_over_32_mib_rejects_without_eviction_or_losing_redo() {
     seed_redo(&mut engine);
     let mut q = merge(6, "large");
     q["project"]["tracks"][0]["name"] = Value::String("x".repeat(2 << 20));
-    rejected(&mut engine, q, "history_budget_exceeded");
-    let mut group = candidate(&mut engine, 6);
+    state::RENAME_FAILURE.set(true);
+    rejected(&mut engine, q.clone(), "atomic_rename_failed");
+    ok(&mut engine, q);
+    assert!(engine.history.cursor()["redo"].is_null());
+    let mut group = candidate(&mut engine, 7);
     stage(
         &mut engine,
         &mut group,
         json!({"op":"timeline_set","bpm":135}),
     );
-    rejected(&mut engine, group.clone(), "history_budget_exceeded");
-    rejected(&mut engine, group, "invalid_txn_id");
-    ok(&mut engine, edit("redo", "branch", 6));
-    ok(&mut engine, edit("undo", "branch", 7));
-    for rev in 8..=10 {
-        ok(&mut engine, edit("undo", "existing", rev));
-    }
-    assert_eq!(engine.project().unwrap().tracks[0].name, "existing");
+    let id = ok(&mut engine, group)["group_id"].clone();
+    ok(
+        &mut engine,
+        json!({"op":"desktop_edit","action":"undo","expected_revision":8,"group_id":id}),
+    );
+    ok(&mut engine, edit("undo", "large", 9));
+    ok(&mut engine, edit("undo", "existing", 10));
+    assert_eq!(engine.project().unwrap().tracks[0].name, "edit-2");
+    rejected(&mut engine, edit("undo", "existing", 11), "history_empty");
 }
 
 #[test]
-fn entry_65_is_rejected_but_a_new_branch_at_64_can_commit() {
+fn failed_candidate_write_does_not_evict() {
     let (_dir, mut engine) = setup();
-    for rev in 0..64 {
-        ok(&mut engine, merge(rev, &format!("id-{rev}")));
+    let mut ids = Vec::new();
+    for rev in 0..72 {
+        let mut group = candidate(&mut engine, rev);
+        stage(
+            &mut engine,
+            &mut group,
+            json!({"op":"project_apply","mode":"merge","project":{"name":format!("song-{rev}")}}),
+        );
+        if rev == 64 {
+            state::RENAME_FAILURE.set(true);
+            let failure = engine.handle(group);
+            assert_eq!(failure["error_code"], "save_verify_uncertain");
+            assert_eq!(engine.history.groups()["undo_group_ids"], json!(ids));
+            // The uncertain write freezes this session and is tested separately.
+            break;
+        }
+        ids.push(ok(&mut engine, group)["group_id"].clone());
     }
-    rejected(
-        &mut engine,
-        merge(64, "overflow"),
-        "history_budget_exceeded",
-    );
-    let mut group = candidate(&mut engine, 64);
-    stage(
-        &mut engine,
-        &mut group,
-        json!({"op":"timeline_set","bpm":135}),
-    );
-    rejected(&mut engine, group.clone(), "history_budget_exceeded");
-    rejected(&mut engine, group, "invalid_txn_id");
-    ok(&mut engine, edit("undo", "id-63", 64));
-    ok(&mut engine, merge(65, "new-branch"));
-    assert!(engine.history.cursor()["redo"].is_null());
-    ok(&mut engine, edit("undo", "new-branch", 66));
-    for i in (0..63).rev() {
-        ok(&mut engine, edit("undo", &format!("id-{i}"), 129 - i));
+}
+
+#[test]
+fn rolling_history_keeps_64_across_groups_replay_noops_and_reopen() {
+    let (dir, mut engine) = setup();
+    let mut ids = Vec::new();
+    for rev in 0..72 {
+        let mut group = candidate(&mut engine, rev);
+        stage(
+            &mut engine,
+            &mut group,
+            json!({"op":"project_apply","mode":"merge","project":{"name":format!("song-{rev}")}}),
+        );
+        ids.push(ok(&mut engine, group)["group_id"].clone());
     }
-    assert!(engine.project().unwrap().tracks.is_empty());
+    assert_eq!(engine.history.groups()["undo_group_ids"], json!(&ids[8..]));
+    let mut ordinary = merge(72, "ordinary");
+    ordinary["request_id"] = json!("ordinary-replay");
+    state::RENAME_FAILURE.set(true);
+    rejected(&mut engine, merge(72, "failed"), "atomic_rename_failed");
+    let response = engine.handle(ordinary.clone());
+    assert_eq!(
+        response["history_groups"]["undo_group_ids"],
+        json!(&ids[9..])
+    );
+    ok(&mut engine, edit("undo", "ordinary", 73));
+    let step = |action: &str, i: usize, rev: usize| json!({"op":"desktop_edit","action":action,"group_id":ids[i],"expected_revision":rev});
+    for i in (9..72).rev() {
+        ok(&mut engine, step("undo", i, 145 - i));
+    }
+    assert_eq!(engine.project().unwrap().name, "song-8");
+    rejected(&mut engine, step("undo", 8, 137), "history_empty");
+    let before = engine.history.groups();
+    assert_eq!(before["redo_group_ids"].as_array().unwrap().len(), 63);
+    assert_eq!(engine.handle(ordinary)["history_groups"], before);
+    let noop = candidate(&mut engine, 137);
+    assert_eq!(ok(&mut engine, noop)["no_op"], true);
+    assert_eq!(engine.history.groups(), before);
+    for i in 9..72 {
+        ok(&mut engine, step("redo", i, 128 + i));
+    }
+    ok(&mut engine, edit("redo", "ordinary", 200));
+    ok(&mut engine, edit("undo", "ordinary", 201));
+    ok(&mut engine, step("undo", 71, 202));
+    ok(&mut engine, merge(203, "branch"));
+    assert_eq!(engine.history.groups()["redo_group_ids"], json!([]));
+    ok(&mut engine, json!({"op":"close"}));
+    ok(
+        &mut engine,
+        json!({"op":"open","path":dir.path().join("project")}),
+    );
+    assert_eq!(engine.project().unwrap().name, "song-70");
+    assert_eq!(
+        engine.history.groups(),
+        json!({"undo_group_ids":[],"redo_group_ids":[]})
+    );
 }
 
 #[test]
@@ -401,4 +455,33 @@ fn noop_retains_consumed_ids_and_group_restore_requires_reopen_on_sync_error() {
         e.project().unwrap().commit_identity.as_ref().unwrap()["action"],
         "undo"
     );
+}
+
+#[test]
+fn ordinary_noop_preserves_redo() {
+    let (_dir, mut engine) = setup();
+    ok(&mut engine, merge(0, "kept"));
+    seed_redo(&mut engine);
+    let before = engine.history.cursor();
+    let mut q = edit("apply", "kept", 3);
+    q["steps"] = json!([{"op":"track_rename","name":"kept"}]);
+    ok(&mut engine, q);
+    assert_eq!(engine.history.cursor(), before);
+    ok(&mut engine, edit("redo", "branch", 4));
+}
+
+#[test]
+fn import_charges_each_full_source_and_resampled_length_before_commit() {
+    let (dir, mut engine) = setup();
+    let file = dir.path().join("small.wav");
+    crate::test_fixtures::wav(&file, 24000, 16, false, 1);
+    let q = json!({"op":"audio_import","track_name":"audio","path":file});
+    ok(&mut engine, q.clone());
+    // Model cropped regions without allocating a second 16M-frame buffer.
+    let session = engine.session.as_mut().unwrap();
+    let region = &mut session.project.tracks[0].audio_regions[0];
+    region.source_frames = (audio_io::MAX_AUDIO_FRAMES as u64 - 12000) / 2;
+    session.write(&session.project).unwrap();
+    ok(&mut engine, q.clone());
+    rejected(&mut engine, q, "audio_budget_exceeded");
 }

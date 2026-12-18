@@ -1,3 +1,6 @@
+import { lockGuidance } from "./lock-guidance";
+import { projectBars } from "./transport";
+import { SongBar, ThemePicker } from "./song-bar";
 import { useMixOptimization } from "./mix-optimization";
 import { RunPanel } from "./run-panel";
 import { useListen } from "./listen-controls";
@@ -23,16 +26,18 @@ import type { SettingsTab } from "./resource-settings";
 import { SkillPopover } from "./skill-popover";
 import { ambiguousTracks, gainTarget, isSelectedGainTarget } from "./chat-verification";
 import { ModelSettings } from "./model-settings";
-import { Arranger, trackShades } from "./arranger";
+import { trackShades } from "./theme";
+import { Arranger } from "./arranger";
 import { removeAuditionNotes } from "./audition-notes";
 import { SoundBrowser } from "./sound-browser";
-import type { Track, Summary, SyncState, ChatToolEvent, LegacySkill, SkillSummary } from "./desktop-types";
+import type { LockConflict, Track, Summary, SyncState, ChatToolEvent, LegacySkill, SkillSummary } from "./desktop-types";
 import type { ChatFailure, EditorSelection, TimelineLocation, TurnActivity, TurnSkillRef } from "./sync-types";
 import { resolveReplyStyle } from "./reply-styles";
 import { Markdown } from "./markdown";
 import { ActivityDetails, restoreActivity, type Activity } from "./turn-activity";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
+import "./themes.css";
 import "./workbench.css";
 import "./shell.css";
 
@@ -564,7 +569,10 @@ function App() {
       return remaining;
     });
   }, [task.id]);
+  const [conflicts, setConflicts] = useState<Record<string, LockConflict | null>>({});
   useEffect(() => {
+    const notify = (id: string, details?: LockConflict) => setConflicts(previous => ({ ...previous, [id]: details ?? null }));
+    const offLock = window.desktop.onLockConflict(notify);
     const offDelta = window.desktop.onChatDelta((id, text, turnId) => {
       const turn = turns.current.get(id);
       if (turn?.turnId === turnId) {
@@ -582,6 +590,8 @@ function App() {
     const offTool = window.desktop.onChatTool((id, event) => {
       const current = turns.current.get(id);
       if (!current || event.turnId && event.turnId !== current.turnId) return;
+      if (event.errorCode === "locked_scope" || event.errorCode === "locked_scope_violation")
+        notify(id, event.lockConflict);
       const tools = current.tools.slice();
       const index = tools.findIndex((t) => t.callId === event.callId);
       if (index < 0) tools.push(event);
@@ -606,6 +616,7 @@ function App() {
       setActivityByTask((all) => ({ ...all, [id]: { ...current } }));
     });
     return () => {
+      offLock();
       offProgress();
       offDelta();
       offThinking();
@@ -613,6 +624,7 @@ function App() {
     };
   }, []);
   const summaryOwner = useRef("");
+  const exampleToPlay = useRef<string | null>(null);
   const [playRequest, requestPlay] = useState<{ id: string; revision: number; bars: number }>();
   const [targetRequest, chooseTarget] = useState<{ id: string; text: string }>();
   const [summary, setSummary] = useState<Summary>();
@@ -631,6 +643,7 @@ function App() {
     let live = true,
       received = false;
     setSync(undefined);
+    if (exampleToPlay.current !== task.id) exampleToPlay.current = null;
     requestPlay(undefined);
     guide("");
     setModel(false);
@@ -697,6 +710,10 @@ function App() {
       .summary(task.id)
       .then((s) => {
         if (live) {
+          if (exampleToPlay.current === task.id) {
+            exampleToPlay.current = null;
+            requestPlay({ id: task.id, revision: s.revision, bars: projectBars(s) });
+          }
           summaryOwner.current = task.id;
           setSummary(s);
           setSummaryError("");
@@ -1252,6 +1269,23 @@ function App() {
       setSearchOpen(false);focusComposer();
     }catch(e){guide(String(e))}finally{creating.current=false}
   }
+  async function openProject(example = false) {
+    if (managing) return;
+    setManaging(true);
+    try {
+      const imported = example ? await window.desktop.openExample(task.id) : await window.desktop.importProject(task.id);
+      if (example && imported) {
+        exampleToPlay.current = imported.id;
+        if (windowWidth <= 950) setNav(false);
+        openStudio();
+      }
+      if (imported) addThread(task.projectId, { ...emptyTask(task.projectId), ...imported });
+    } catch (e) {
+      window.alert(String(e));
+    } finally {
+      setManaging(false);
+    }
+  }
   async function createProject(fromFolder=false) {
     if(creating.current)return;
     creating.current=true;
@@ -1479,6 +1513,11 @@ function App() {
     );
   }
   const activeSummary = summaryOwner.current === task.id ? summary : undefined;
+  const conflict = Object.hasOwn(conflicts, task.id) ? lockGuidance(conflicts[task.id] ?? undefined, activeSummary) : undefined;
+  const dismissConflict = () => setConflicts(previous => {
+    const { [task.id]: _, ...rest } = previous;
+    return rest;
+  });
   const blocked = !!(task.archived || pending || detachedTurn || sync?.diskReopenRequired);
   const listen = useListen(task.id, task.modelPick, activeSummary, blocked);
   // Sync events precede the debounced summary refresh after manual edits.
@@ -1488,17 +1527,34 @@ function App() {
     pick={task.modelPick} choose={modelPick=>patch({modelPick})} effective={p=>{effectiveModel.current=p}}
     onChanged={(ready, verified)=>{setModel(ready);setVerifiedModel(verified);if(ready)guide("")}}
     prefs={{...listen.preferences,ptc,setPtc,notifySound,setNotifySound,notifyDesktop,setNotifyDesktop,skills,onSkillsChange:setSkills,style:replyStyle,setStyle:setReplyStyle}}/>;
+  const exampleButton = <button type="button" className="open-example" disabled={locked}
+    onClick={() => void openProject(true)} title="新建独立副本并试听《潮汐来信》">
+    <Icon name="sound"/>打开离线示例工程</button>;
   const canStop = !!(detachedTurn || (pending && turns.current.get(task.id)?.cancellable));
   const willQueue = !!(pending || detachedTurn || task.queue?.length);
   return (
     <main className="desktop-shell" data-workspace-view={workspaceView}>
       {listen.dialog}
       {optimization.dialog}
+      {conflict && <div className="lock-guidance transport-status" role="alert">
+        <span>{conflict.reason}</span>
+        <button type="button" disabled={task.archived} onClick={() => {
+          patch({ draft: [draft.trimEnd(), conflict.suggestion].filter(Boolean).join("\n") });
+          dismissConflict();
+          showChat();
+        }}>填入建议</button>
+        <button type="button" onClick={dismissConflict}>关闭</button>
+      </div>}
       {searchOpen && <ConversationSearch tasks={tasks} projects={projects} select={setActive} close={()=>setSearchOpen(false)}/>}
       <header className="window-bar"><button aria-label="后退" title="后退" disabled={destination(-1)<0} onClick={()=>navigate(-1)}><Icon name="back"/></button>
         <button aria-label="前进" title="前进" disabled={destination(1)<0} onClick={()=>navigate(1)}><Icon name="forward"/></button>
         <button title="项目导航" aria-label="展开或收起侧栏" aria-expanded={nav} onClick={()=>setNav(!nav)}><Icon name="panels"/></button>
         <span className="window-location">{projects.find(p=>p.id===task.projectId)?.title}</span>
+        <SongBar key={task.id} id={task.id} summary={activeSummary}
+          disabled={blocked || locked || !!sync?.pendingSaveTurnId}
+          frozen={!!sync?.invariants?.lockedScopes.some(lock => lock.target === "all")}
+          refresh={() => bump(n => n + 1)}/>
+        <ThemePicker/>
         {compact && arranging && <button className="window-pane-button" type="button" aria-pressed={workspaceView === "chat"}
           onClick={showChat}>对话</button>}
         <button className="window-pane-button" title="编曲时间线" aria-label={compact ? "编曲台" : "展开或收起编曲台"}
@@ -1507,13 +1563,13 @@ function App() {
           onClick={compact && arranging ? openStudio : toggleStudio}><Icon name="arrange"/><span>编曲台</span></button>
       </header>
       {task.archived && modelControls}
-      <dialog className="new-project-dialog" aria-label="新建项目" ref={projectDialog}>
+      <dialog className="new-project-dialog" aria-label="新建分组" ref={projectDialog}>
         <form onSubmit={e=>{e.preventDefault();void createProject()}}>
-          <h2>新建项目</h2><p>把相关的创作对话放在同一个项目中。</p>
-          <label>项目名称<input autoFocus maxLength={100} placeholder="例如：冬日组曲" value={projectName} onChange={e=>nameProject(e.target.value)}/></label>
+          <h2>新建分组</h2><p>把相关曲目收在一起，每首曲目拥有独立的工程和对话。</p>
+          <label>分组名称<input autoFocus maxLength={100} placeholder="例如：冬日组曲" value={projectName} onChange={e=>nameProject(e.target.value)}/></label>
           <button type="button" onClick={()=>void createProject(true)}>选择项目文件夹…</button>
           <footer><button type="button" onClick={()=>projectDialog.current?.close()}>取消</button>
-          <button className="primary" disabled={!projectName.trim()}>创建项目</button></footer>
+          <button className="primary" disabled={!projectName.trim()}>创建分组</button></footer>
         </form>
       </dialog>
       <dialog
@@ -1540,7 +1596,7 @@ function App() {
             <kbd>Ctrl/⌘+K</kbd>
           </dt>
           <dd>搜索对话</dd>
-          <dt><kbd>Ctrl/⌘+N</kbd></dt><dd>新建对话</dd>
+          <dt><kbd>Ctrl/⌘+N</kbd></dt><dd>新建曲目</dd>
           <dt><kbd>Ctrl/⌘+B</kbd></dt><dd>展开或收起侧栏</dd>
           <dt><kbd>Ctrl/⌘+Shift+E</kbd></dt><dd>展开或收起编曲台</dd>
           <dt><kbd>Alt+← / →</kbd></dt><dd>返回上一个或前往下一个对话</dd>
@@ -1624,31 +1680,16 @@ function App() {
               <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.6 4.6"/></svg>
             </button>
           </strong>
-          <button className="new-chat-action" disabled={locked} title="新建对话 (Ctrl/⌘+N)" onClick={()=>void newChat(task.projectId)}><Icon name="compose"/>新建对话</button>
-          <div className="projects-label"><span>项目</span><button title="新建项目" aria-label="新建项目" disabled={locked} onClick={()=>{nameProject("");projectDialog.current?.showModal()}}><Icon name="plus" size={15}/></button>
-          <details className="thread-menu"><summary aria-label="更多项目操作"><Icon name="more" size={15}/></summary><div>
-          <button
-            disabled={locked}
-            onClick={async () => {
-              try {
-                document.querySelector<HTMLDetailsElement>(".projects-label details")!.open=false;
-                setManaging(true);
-                const imported = await window.desktop.importProject(task.id);
-                if (imported)
-                  addThread(task.projectId, {
-                    ...emptyTask(task.projectId),
-                    ...imported,
-                  });
-              } catch (e) {
-                window.alert(String(e));
-              } finally {
-                setManaging(false);
-              }
-            }}
-          >
-            导入工程副本
+          <button className="new-chat-action" disabled={locked} title="新建曲目 (Ctrl/⌘+N)" onClick={()=>void newChat(task.projectId)}><Icon name="compose"/>新建曲目</button>
+          <button className="open-project" disabled={locked} onClick={() => void openProject()} title="导入工程副本，保留原件">
+            <Icon name="folder"/>打开工程<small>导入工程副本</small>
           </button>
-          </div></details></div>
+          {exampleButton}
+          <div className="projects-label"><span>分组</span>
+            <button aria-label="新建分组" disabled={locked} onClick={()=>{nameProject("");projectDialog.current?.showModal()}}>
+              <Icon name="plus" size={14}/>新建分组
+            </button>
+          </div>
           {tasks.some(t=>t.pinned&&!t.archived) && <section className="pinned-list"><small>已置顶</small>{tasks.filter(t=>t.pinned&&!t.archived).map(threadRow)}</section>}
           <div className="project-list">
                 {projects.map((project) => (
@@ -1681,7 +1722,7 @@ function App() {
                         </button>
                       )}
                       <button
-                        title="新建对话"
+                        title="新建曲目"
                         disabled={locked}
                         onClick={() => void newChat(project.id)}
                       >
@@ -1689,8 +1730,8 @@ function App() {
                       </button>
                       <details className="thread-menu folder-menu"><summary aria-label={project.title+" 项目操作"}><Icon name="more" size={14}/></summary>
                         <div onClick={e=>{e.currentTarget.closest("details")!.open=false}}>
-                          <button disabled={locked} onClick={()=>void newChat(project.id)}>在此项目新建对话</button>
-                          <button disabled={locked} onClick={()=>setRenaming(project.id)}>重命名项目</button>
+                          <button disabled={locked} onClick={()=>void newChat(project.id)}>在此分组新建曲目</button>
+                          <button disabled={locked} onClick={()=>setRenaming(project.id)}>重命名分组</button>
                         </div></details>
                     </div>
                     {!project.collapsed &&
@@ -1864,6 +1905,8 @@ function App() {
               {!task.archived && !arranging && <div className="welcome-actions" aria-label="创作入口">
                 <button type="button" onClick={openStudio}><Icon name="arrange" />打开编曲台</button>
                 <button type="button" onClick={add}><Icon name="sound" />添加音轨</button>
+                <button type="button" disabled={locked} onClick={() => void openProject()} title="导入工程副本，保留原件"><Icon name="folder"/>打开工程</button>
+                {exampleButton}
               </div>}
             </div>
           ) : (

@@ -57,4 +57,8 @@ test("preload routes mixer edits, track locks and read-only preview checks throu
   assert.equal(wav.readUInt16LE(22), 1);
   assert.deepEqual(await desktop.summary(task), state);
   assert.ok(!events.includes("tracks-changed"));
+
+  const details = { conflict_kind: "shared_return", locked_track_ids: [id], bus_id: "room" };
+  electron.ipcRenderer.invoke = async () => ({ error_code: "locked_scope", details });
+  await assert.rejects(desktop.optimizeMix(task, undefined, "", state.revision), { code: "locked_scope", details });
 });

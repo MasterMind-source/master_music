@@ -88,7 +88,7 @@ test("FFmpeg enforces duration in the encoded stream and strips metadata", async
   const wav = path.join(dir, "source.wav");
   const flac = path.join(dir, "tagged.flac");
   await writeFile(wav, wave(121));
-  execFileSync(ffmpeg, ["-threads", "1", "-filter_threads", "1", "-v", "error", "-i", wav, "-metadata", "title=PRIVATE_FIXTURE", flac]);
+  execFileSync(ffmpeg, ["-nostdin", "-hide_banner", "-threads", "1", "-filter_threads", "1", "-v", "error", "-i", wav, "-metadata", "title=PRIVATE_FIXTURE", flac]);
   const audio = await encodeNativeAudio(ffmpeg, flac, "audio/flac", { start: 0, end: 120 }, new AbortController().signal);
   assert.ok(audio.length > 1_000_000 && audio.length <= AUDIO_MAX_BYTES);
   assert.equal(audio.includes("PRIVATE_FIXTURE"), false);

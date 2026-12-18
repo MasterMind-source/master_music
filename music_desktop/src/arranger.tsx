@@ -1,18 +1,21 @@
+import { useTheme, canvasColors, trackShades } from "./theme";
 import { Mixer } from "./mixer";
 import { MixPreview, canAlign, type MixSide, type useMixOptimization } from "./mix-optimization";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
+import { useMemo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { barAt, barBeat, beatSeconds, secondsBeat, visibleBarlines } from "./transport";
+import { scoreGrids, type ScoreGrid } from "./desktop-types";
 import type {
   AuditionLoudnessReading,
   BassComparison,
   MasterReading,
   ExportFormat,
+  AudioPreset,
   Summary,
   Track,
   Clip,
   Region,
   Checkpoint,
-  ImportedSample,
+  SampleProgress,
   MidiImportDraft,
   MidiImportResult,
   ReferenceHarmonyChoice,
@@ -25,14 +28,6 @@ import { MidiImportPanel, midiImportError } from "./midi-import-panel";
 import type { ReferenceSetup } from "./reference-setup";
 import { Icon } from "./ui-icon";
 import type { EditorSelection, MusicInvariantsView, TimelineLocation } from "./sync-types";
-export const trackShades = [
-  "#d8d8d8",
-  "#ececec",
-  "#cecece",
-  "#e4e4e4",
-  "#d2d2d2",
-  "#eeeeee",
-];
 type Lane = { track: Track; clips: Clip[]; regions: Region[] };
 type ArrangementPick = { explicit?: true; track: string; clip?: string; region?: string };
 type Step = Record<string, unknown>;
@@ -135,6 +130,8 @@ export function Arranger({
   renderReferenceDock?: (props: Pick<ComponentProps<typeof ReferenceSetup>,
     "audio" | "stemAudio" | "revision" | "isEmptyProject" | "renderRange" | "renderSeconds" | "onPlay" | "onImported" | "onSaved">) => ReactNode;
 }) {
+  const theme = useTheme();
+  const colors = useMemo(canvasColors, [theme]);
   const [lanes, setLanes] = useState<Lane[]>([]),
     [rev, setRev] = useState(0),
     [timeline, setTimeline] = useState<Summary["timeline"]>();
@@ -291,6 +288,9 @@ export function Arranger({
   >(undefined);
   const [missing, setMissing] = useState<Track[]>([]);
   const [missingSource, setMissingSource] = useState<"audition" | "export">("audition");
+  const [grid, setGrid] = useState<ScoreGrid>("1/16");
+  const [packageAudio, setPackageAudio] = useState<AudioPreset>("wav");
+  const [exportId, setExportId] = useState<string>();
   const [exporting, setExporting] = useState(false);
   const [multiTracks, setMultiTracks] = useState<string[]>([]);
   const [multiAnchor, setMultiAnchor] = useState<string>();
@@ -323,11 +323,12 @@ export function Arranger({
       return false;
     }
     if ((format === "midi" || format === "daw") && !selected.some((t) => t.kind === "midi")) {
-      setError("所选音轨中没有 MIDI 轨，无法导出 MIDI。");
+      setError(format === "daw" ? "纯音频选区无法导出 DAW 包，请改用 WAV 分轨导出。" : "所选音轨中没有 MIDI 轨，无法导出 MIDI。");
       return false;
     }
     let relevant: Track[];
-    if (format === "wav" || format === "mp3") {
+    if (format === "markdown" || format === "musicxml" || format === "pdf") return true;
+    if (["wav", "mp3", "m4a", "flac", "package"].includes(format)) {
       const projectSolo = tracks.some((track) => track.mix.solo);
       const audible = tracks.filter((t) => !t.mix.mute && (!projectSolo || t.mix.solo));
       relevant = idSet ? audible.filter((t) => idSet.has(t.track_id)) : audible;
@@ -372,12 +373,15 @@ export function Arranger({
         if (!alive.current) return;
       }
       if (!(await preflightExport(format, trackIds)) || !alive.current) return;
+      const jobId = crypto.randomUUID();
+      setExportId(jobId);
       const r = await window.desktop.exportFiles(
         id,
         format,
         range[0] - 1,
         range[1],
-        trackIds,
+        trackIds, jobId, format === "package" ? packageAudio : undefined,
+        ["musicxml", "pdf", "package"].includes(format) ? grid : undefined,
       );
       if (alive.current && r) {
         const mixNote = r.mix
@@ -387,7 +391,8 @@ export function Arranger({
               ? "（渲染结果为静音）"
               : ""
           : "";
-        setError(`已导出 ${r.count} 个文件到 ${r.folder}${mixNote}`);
+        const rate = r.resample ? `（MP3 已降采样 ${r.resample.from / 1000} → ${r.resample.to / 1000} kHz）` : "";
+        setError(`已导出 ${r.count} 个文件到 ${r.folder}${rate}${mixNote}`);
         setMissing([]);
       }
     } catch (e) {
@@ -399,7 +404,7 @@ export function Arranger({
         }
       }
     } finally {
-      if (alive.current) setExporting(false);
+      if (alive.current) { setExportId(undefined); setExporting(false); }
     }
   }
   async function renderRange(
@@ -663,7 +668,7 @@ export function Arranger({
         });
     } catch (e) {
       if (alive.current) {
-        setError(String(e));
+        setError(String(e).includes("locked_scope") ? "修改涉及锁定范围，已保留原设置。" : String(e));
         await refresh().catch(() => {});
       }
     } finally {
@@ -778,7 +783,7 @@ export function Arranger({
     if (viewport.current) viewport.current.scrollTop = 0;
     setFitImported(false);
   }, [fitImported, fitSong]);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const canvas = minimap.current;
     const graph = canvas?.getContext("2d");
     if (!canvas || !graph) return;
@@ -786,7 +791,7 @@ export function Arranger({
     const stripe = 22 / Math.max(1, lanes.length);
     graph.clearRect(0, 0, canvas.width, canvas.height);
     lanes.forEach(({ clips, regions }, i) => {
-      graph.fillStyle = trackShades[i % trackShades.length];
+      graph.fillStyle = colors.tracks[i % colors.tracks.length];
       const segments = [
         ...clips.map((c) => [c.start, c.start + c.length]),
         ...regions.map((r) => [r.start_beat, r.end_beat]),
@@ -801,20 +806,20 @@ export function Arranger({
     });
     const x = overviewOrigin * scale;
     const w = overviewWindow * scale;
-    graph.fillStyle = "#2222221c";
+    graph.fillStyle = colors.highlight;
     graph.fillRect(x, 0, w, 28);
-    graph.strokeStyle = "#5d5d5d";
+    graph.strokeStyle = colors["ink-muted"];
     graph.strokeRect(x + 0.5, 0.5, Math.max(0, w - 1), 27);
-  }, [lanes, viewWidth, overviewEnd, overviewWindow, overviewOrigin]);
+  }, [theme, colors, lanes, viewWidth, overviewEnd, overviewWindow, overviewOrigin]);
   const w = viewWidth,
     h = top + row * Math.max(lanes.length, 1);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const g = canvas.current?.getContext("2d");
     if (!g) return;
     g.clearRect(0, 0, w, h);
-    g.fillStyle = "#f4f4f4";
+    g.fillStyle = colors["bg-subtle"];
     g.fillRect(0, 0, w, top);
-    g.fillStyle = "#e4e4e4";
+    g.fillStyle = colors.line;
     g.fillRect(0, top - 1, w, 1);
     g.font = "600 11px ui-monospace, SFMono-Regular, Menlo, monospace";
     const rulerTimeline = timeline ?? { bpm: 120, sample_rate: 48000, numerator: 4, denominator: 4 };
@@ -824,11 +829,11 @@ export function Arranger({
       const lineStride = barPixels < 5 ? labelStride : 1;
       const x = left + (beat - origin) * zoom;
       if (bar % lineStride === 0) {
-        g.fillStyle = "#e4e4e4";
-        g.fillRect(x, 0, 1, h);
+        g.fillStyle = colors.barline;
+        g.fillRect(Math.round(x), 0, 1, h);
       }
       if (bar % labelStride === 0) {
-        g.fillStyle = "#727272";
+        g.fillStyle = colors["ink-faint"];
         g.fillText(String(bar + 1), x + 5, 17);
       }
     }
@@ -840,28 +845,28 @@ export function Arranger({
         b =
           (barBeat(timeline, (rangePreview ?? transport.range)[1]) - origin) *
           zoom;
-      g.fillStyle = transport.loop ? "#181818" : "#a2a2a2";
+      g.fillStyle = transport.loop ? colors.ink : colors["ink-faint"];
       g.beginPath();
       g.roundRect(a, top - 6, Math.max(4, b - a), 4, 2);
       g.fill();
     }
     if (zoom >= 8) {
       for (let beat = Math.ceil(origin); beat < origin + w / zoom; beat++) {
-        g.fillStyle = "#f4f4f4";
+        g.fillStyle = colors["bg-subtle"];
         g.fillRect((beat - origin) * zoom, top, 1, h - top);
       }
     }
     function grip(right: number, y: number, width: number) {
       if (!g || width < 15) return;
-      g.fillStyle = "#727272";
+      g.fillStyle = colors["ink-faint"];
       g.fillRect(right - 6, y + 22, 1, 16);
       g.fillRect(right - 3, y + 22, 1, 16);
     }
     lanes.forEach(({ track, clips, regions }, i) => {
       const y = top + i * row;
-      g.fillStyle = i % 2 === 0 ? "#ffffff" : "#fafafa";
+      g.fillStyle = i % 2 === 0 ? colors["bg-canvas"] : colors["bg-sidebar"];
       g.fillRect(0, y, w, row - 1);
-      g.fillStyle = "#ececec";
+      g.fillStyle = colors["bg-hover"];
       g.fillRect(0, y + row - 1, w, 1);
       g.save();
       g.beginPath();
@@ -870,11 +875,11 @@ export function Arranger({
       for (const r of regions) {
         const x = left + (r.start_beat - origin) * zoom,
           rw = Math.max(4, (r.end_beat - r.start_beat) * zoom);
-        g.fillStyle = pick?.region === r.region_id ? "#d4d4d4" : "#e4e4e4";
+        g.fillStyle = pick?.region === r.region_id ? colors["line-strong"] : colors.line;
         g.beginPath();
         g.roundRect(x, y + 5, rw, row - 10, 6);
         g.fill();
-        g.fillStyle = "#404040";
+        g.fillStyle = colors["ink-muted"];
         const peaks = r.peaks ?? [];
         peaks.forEach((v, j) => {
           const height = Math.max(2, Math.min(1, v) * (row - 16));
@@ -892,18 +897,18 @@ export function Arranger({
         const x = left + (c.start - origin) * zoom,
           cw = Math.max(6, c.length * zoom - 2),
           selectedClip = c.clip_id === pick?.clip;
-        g.fillStyle = trackShades[i % trackShades.length];
+        g.fillStyle = colors.tracks[i % colors.tracks.length];
         g.beginPath();
         g.roundRect(x, y + 5, cw, row - 10, 6);
         g.fill();
-        g.fillStyle = "rgba(9, 9, 9, 0.06)";
+        g.fillStyle = colors.wash;
         g.beginPath();
         g.roundRect(x, y + 5, cw, 17, [6, 6, 0, 0]);
         g.fill();
         g.font = "600 11px system-ui, sans-serif";
-        g.fillStyle = "#181818";
+        g.fillStyle = colors.ink;
         g.fillText(track.name, x + 6, y + 17, Math.max(1, cw - 12));
-        g.fillStyle = "rgba(24, 24, 24, 0.65)";
+        g.fillStyle = colors.wave;
         for (const n of c.notes) {
           const a = Math.max(0, n.start - c.source_offset),
             b = Math.min(c.length, n.start + n.length - c.source_offset);
@@ -917,7 +922,7 @@ export function Arranger({
         }
         if (selectedClip) {
           g.lineWidth = 1.5;
-          g.strokeStyle = "#181818";
+          g.strokeStyle = colors.ink;
           g.beginPath();
           g.roundRect(x + 0.75, y + 5.75, cw - 1.5, row - 11.5, 6);
           g.stroke();
@@ -934,9 +939,9 @@ export function Arranger({
         g.beginPath();
         g.rect(x, y, right - x, height);
         g.clip();
-        g.fillStyle = "#1818180d";
+        g.fillStyle = colors.wash;
         g.fillRect(x, y, right - x, height);
-        g.strokeStyle = "#18181829";
+        g.strokeStyle = colors.highlight;
         g.beginPath();
         for (let stripe = x - height; stripe < right; stripe += 8) {
           g.moveTo(stripe, y + height);
@@ -958,7 +963,7 @@ export function Arranger({
     }
     if (head >= origin) {
       const pxHead = left + (head - origin) * zoom;
-      g.fillStyle = "#161616";
+      g.fillStyle = colors.playhead;
       g.fillRect(pxHead, 0, 1.5, h);
       g.beginPath();
       g.moveTo(pxHead - 4, 0);
@@ -970,11 +975,11 @@ export function Arranger({
     if (preview) {
       const y = top + preview.lane * row;
       const x = left + (preview.start - origin) * zoom;
-      const accent = preview.invalid ? "#535353" : "#171717";
+      const accent = preview.invalid ? colors["warn-ink"] : colors.accent;
       const boxWidth = Math.max(4, preview.length * zoom - 2);
-      g.fillStyle = "#18181812";
+      g.fillStyle = colors.wash;
       g.fillRect(0, y, w, row);
-      g.fillStyle = preview.invalid ? "#18181812" : "#18181833";
+      g.fillStyle = preview.invalid ? colors.wash : colors.highlight;
       g.strokeStyle = accent;
       g.lineWidth = 1.5;
       g.beginPath();
@@ -997,10 +1002,11 @@ export function Arranger({
       g.beginPath();
       g.roundRect(badgeX, y + 9, labelWidth, 19, 4);
       g.fill();
-      g.fillStyle = "#fff";
+      g.fillStyle = colors["bg-canvas"];
       g.fillText(label, badgeX + 6, y + 22);
     }
   }, [
+    theme, colors,
     lanes,
     pick?.clip,
     pick?.region,
@@ -1305,7 +1311,7 @@ export function Arranger({
       await refresh();
     } catch (e) {
       if (alive.current) {
-        setError(String(e));
+        setError(String(e).includes("locked_scope") ? "修改涉及锁定范围，已保留原设置。" : String(e));
         await refresh().catch(() => {});
       }
     } finally {
@@ -1476,10 +1482,16 @@ export function Arranger({
       setPopover(undefined);
     });
   }
-  function importSample(track: string | null, beat: number, file?: File) {
+  const [samples, setSamples] = useState<SampleProgress[]>([]);
+  useEffect(() => window.desktop.onSampleProgress((taskId, item) => {
+    if (taskId === id) setSamples(previous => [...previous.slice(0, item.index - 1), item]);
+  }), [id]);
+  function importSample(track: string | null, beat: number, files?: File[]) {
+    if (!timeline) return setError("正在载入工程，请等时间线就绪后再拖入采样。");
     void act(async () => {
-      const result: ImportedSample | null = file
-        ? await window.desktop.dropAudioSample(id, file, track, beat, rev)
+      setSamples([]);
+      const result = files
+        ? await window.desktop.dropAudioSample(id, files, track, beat, rev)
         : await window.desktop.importSample(id, track, beat, rev);
       if (result && alive.current)
         setPick({ explicit: true, track: result.track_id, region: result.region_id });
@@ -2189,7 +2201,9 @@ export function Arranger({
         </div>
         <button onClick={fitSong}>缩放全曲</button>
         <button onClick={onAdd}>＋ 音轨</button>
-        <button
+        {exportId ? <button onClick={() => void window.desktop.cancelExport(id, exportId).catch(e => setError(String(e)))}>
+          取消导出
+        </button> : <button
           aria-expanded={menu === "export"}
           onClick={() => {
             if (menu === "export") {
@@ -2201,7 +2215,7 @@ export function Arranger({
           }}
         >
           导出
-        </button>
+        </button>}
       </div>
       {bassComparison && (
         <div className="playback-strip bass-comparison" role="group" aria-label="贝斯候选对比">
@@ -2255,6 +2269,16 @@ export function Arranger({
         {!!solos.length && <><strong title={solos.map(l => l.track.name).join("、")}>独奏中 · {solos.length} 轨{solos.length < lanes.length && "，其余轨道不发声"}</strong>
           <button disabled={busy} onClick={() => void act(() => window.desktop.clearSolo(id, rev))}>清除全部独奏</button></>}
         {!!muted.length && <span title={muted.map(l => l.track.name).join("、")}>已静音 · {muted.length} 轨</span>}
+      </div>}
+      {samples.length > 0 && <div className="transport-status" role="status">
+        <div className="sample-results">
+          {samples.slice().reverse().map(item => <div key={item.index}>
+            {item.index}/{item.total} · {item.name} · {item.status}{item.reason && " · " + item.reason}
+          </div>)}
+        </div>
+        {busy && samples.at(-1)?.status === "导入中"
+          ? <button onClick={() => void window.desktop.cancelSamples(id)}>取消导入</button>
+          : <button onClick={() => setSamples([])}>收起结果</button>}
       </div>}
       {(error || needsBinding || velocityStatus || bassStatus) && (
         <div className="transport-status" role="status">
@@ -2319,7 +2343,7 @@ export function Arranger({
           <div className="actions export-actions" role="group" aria-label="工程导出">
             <div className="export-header-row">
               <small>
-                音频及 DAW 交接 · {barSpan(transport.range[0] - 1, transport.range[1])} ·{" "}
+                音频、曲谱及 DAW 交接 · {barSpan(transport.range[0] - 1, transport.range[1])} ·{" "}
                 {allSelected
                   ? `全部 ${allIds.length} 轨`
                   : `已选 ${activeExportIds.length} / ${allIds.length} 轨`}
@@ -2392,7 +2416,9 @@ export function Arranger({
               {(
                 [
                   ["wav", "导出 WAV"],
+                  ["flac", "导出 FLAC"],
                   ["mp3", "导出 MP3"],
+                  ["m4a", "导出 M4A"],
                   ["midi", "导出整曲 MIDI"],
                   ["stems", "导出分轨"],
                   ["daw", "导出 DAW 交接包"],
@@ -2412,6 +2438,33 @@ export function Arranger({
               {activeExportIds.length === 0 && (
                 <small role="status">请至少选择 1 条音轨</small>
               )}
+            </div>
+            <div className="export-format-buttons">
+              <label>曲谱量化（含资料包） <select value={grid} disabled={exporting}
+                onChange={e => setGrid(e.target.value as ScoreGrid)}>
+                {scoreGrids.map(g => <option key={g}>{g}</option>)}
+              </select></label>
+              {(["musicxml", "pdf"] as const).map(format =>
+                <button key={format} disabled={busy || exporting || !activeExportIds.length}
+                  onClick={() => { setMenu(""); void runExport(format, transport.range, submitTrackIds); }}>
+                  {format === "pdf" ? "导出 PDF 曲谱" : "导出 MusicXML"}
+                </button>)}
+            </div>
+            <div className="export-format-buttons">
+              <small>整曲 · 全部音轨</small>
+              <select aria-label="资料包主混音格式" value={packageAudio} disabled={exporting}
+                onChange={e => setPackageAudio(e.target.value as AudioPreset)}>
+                <option value="wav">WAV float32</option>
+                <option value="flac">FLAC 24-bit</option>
+                <option value="mp3">MP3 320k</option>
+                <option value="m4a">M4A AAC 256k</option>
+              </select>
+              <button disabled={busy || exporting || !allIds.length} onClick={() => {
+                setMenu(""); void runExport("package");
+              }}>导出作品资料包</button>
+              <button disabled={busy || exporting || !allIds.length} onClick={() => {
+                setMenu(""); void runExport("markdown");
+              }}>导出歌曲简介</button>
             </div>
           </div>
         );
@@ -2614,14 +2667,18 @@ export function Arranger({
         onDragOver={event => {
           if (!event.dataTransfer.types.includes("Files")) return;
           event.preventDefault();
-          event.dataTransfer.dropEffect = busy || midiOpening || midiDraft ? "none" : "copy";
+          event.dataTransfer.dropEffect = !timeline || busy || midiOpening || midiDraft ? "none" : "copy";
         }}
         onDrop={event => {
           if (!event.dataTransfer.types.includes("Files")) return;
           event.preventDefault();
-          const file = event.dataTransfer.files[0];
-          if (!file || !/\.midi?$/i.test(file.name)) return;
+          if (busy || midiOpening || midiDraft) return;
+          const files = Array.from(event.dataTransfer.files);
+          const file = files[0];
+          if (!file) return;
           setPreview(undefined);
+          if (!files.some(item => /\.midi?$/i.test(item.name))) return importSample(null, head, files);
+          if (files.length > 1) return setError("MIDI 请一次单独拖入一个文件。");
           const focused = document.activeElement;
           void openMidi(focused instanceof HTMLElement && focused !== document.body ? focused : canvas.current, file);
         }}
@@ -2760,11 +2817,8 @@ export function Arranger({
               <div>
                 {t.kind === "audio" ? (
                   <button
-                    onClick={() =>
-                      act(() =>
-                        window.desktop.importAudio(id, t.track_id, 0, rev),
-                      )
-                    }
+                    disabled={busy}
+                    onClick={() => importSample(t.track_id, 0)}
                   >
                     导入音频
                   </button>
@@ -2810,7 +2864,7 @@ export function Arranger({
             width={w}
             height={h}
             onDragOver={(e) => {
-              if (!e.dataTransfer.types.includes("Files") || busy || midiOpening || midiDraft ||
+              if (!e.dataTransfer.types.includes("Files") || !timeline || busy || midiOpening || midiDraft ||
                   Array.from(e.dataTransfer.items).some(item => item.type.includes("midi"))) return;
               e.preventDefault();
               e.dataTransfer.dropEffect = "copy";
@@ -2827,18 +2881,15 @@ export function Arranger({
               if (!e.dataTransfer.types.includes("Files")) return;
               e.preventDefault();
               setPreview(undefined);
-              const file = e.dataTransfer.files[0];
-              if (file && /\.midi?$/i.test(file.name)) return;
+              const files = Array.from(e.dataTransfer.files);
+              if (!files.length || files.some(item => /\.midi?$/i.test(item.name))) return;
+              e.stopPropagation();
               if (busy || midiOpening || midiDraft) return;
-              if (!file || !/\.(wav|flac)$/i.test(file.name)) {
-                setError("请选择 MIDI、WAV 或 FLAC 文件");
-                return;
-              }
               const { l, beat } = hit(e);
               importSample(
                 l?.track.kind === "audio" ? l.track.track_id : null,
                 snap(beat),
-                file,
+                files,
               );
             }}
             onContextMenu={(event) => {

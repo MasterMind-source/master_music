@@ -12,22 +12,30 @@ pub struct History {
     redo: Vec<Entry>,
 }
 impl History {
-    // A successful edit replaces the redo branch. Count only the retained undo stack.
-    pub(super) fn would_exceed(&self, entry: &Entry) -> bool {
-        self.undo.len() >= MAX_HISTORY_ENTRIES
-            || self.undo.iter().map(|e| e.size).sum::<usize>() + entry.size > MAX_HISTORY_BYTES
-    }
+    // Both sides have already passed the snapshot limit and the write succeeded.
     pub(super) fn record(&mut self, entry: Entry) {
         self.redo.clear();
-        debug_assert!(!self.would_exceed(&entry));
+        let mut bytes = entry.size + self.undo.iter().map(|e| e.size).sum::<usize>();
+        let mut drop_count = 0;
+        while self.undo.len() - drop_count >= MAX_HISTORY_ENTRIES || bytes > MAX_HISTORY_BYTES {
+            bytes -= self.undo[drop_count].size;
+            drop_count += 1;
+        }
+        self.undo.drain(..drop_count);
         self.undo.push(entry);
+    }
+
+    pub(super) fn groups(&self) -> Value {
+        json!({
+            "undo_group_ids": self.undo.iter().filter_map(|e|e.group.as_ref()).collect::<Vec<_>>(),
+            "redo_group_ids": self.redo.iter().filter_map(|e|e.group.as_ref()).collect::<Vec<_>>(),
+        })
     }
 
     pub(super) fn cursor(&self) -> Value {
         let undo = self.undo.last();
         let redo = self.redo.last();
-        json!({
-            "undo_group_ids": self.undo.iter().filter_map(|e|e.group.as_ref()).collect::<Vec<_>>(),
+        let mut cursor = json!({
             "undo": undo.and_then(|entry| entry.track.as_ref()),
             "redo": redo.and_then(|entry| entry.track.as_ref()),
             "undo_group_id":undo.and_then(|e|e.group.as_ref()),
@@ -36,7 +44,12 @@ impl History {
             "redo_scope":redo.map(|e|&e.scope),
             "undo_track_only": undo.is_some_and(Entry::track_only),
             "redo_track_only": redo.is_some_and(Entry::track_only),
-        })
+        });
+        cursor
+            .as_object_mut()
+            .unwrap()
+            .extend(self.groups().as_object().unwrap().clone());
+        cursor
     }
 }
 pub(super) struct Entry {
@@ -402,8 +415,7 @@ impl Engine {
                 let mut work = project.clone();
                 target.clone().restore(&mut work);
                 let result = if let Some(group) = entry.group.clone() {
-                    let scope = super::transactions::scope(project, &work)?;
-                    super::transactions::check_locks(q, &scope)?;
+                    super::transactions::checked_scope(q, project, &work)?;
                     work.revision = expected.checked_add(1).ok_or("invalid_revision")?;
                     work.dirty = false;
                     let identity = super::transactions::stamp(&mut work, q, &group, action, false)?;

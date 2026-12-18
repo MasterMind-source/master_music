@@ -859,12 +859,8 @@ fn render(
             .iter()
             .filter(|a| a.position_samples < end as u64)
         {
-            let source_frames =
-                usize::try_from(a.source_frames).map_err(|_| "audio_budget_exceeded")?;
-            let resampled = (source_frames as f64 * p.sample_rate as f64
-                / a.source_sample_rate as f64)
-                .round() as usize;
-            decode_frames = decode_frames.saturating_add(source_frames.max(resampled));
+            decode_frames =
+                decode_frames.saturating_add(audio_io::decode_frames(a, p.sample_rate)?);
             work = work
                 .saturating_add(frames.div_ceil(CHUNK_FRAMES))
                 .saturating_add(a.length_samples.min(end as u64 - a.position_samples) as usize);

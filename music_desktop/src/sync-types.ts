@@ -39,6 +39,7 @@ export type ChatToolEvent = {
   startedAt: number;
   durationMs?: number;
   errorCode?: string;
+  lockConflict?: import("./desktop-types").LockConflict;
   appliedRevision?: number;
   needsReview?: boolean;
   location?: TimelineLocation;

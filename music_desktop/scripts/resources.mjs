@@ -184,9 +184,12 @@ const amtFiles = ["amt_worker.py", "amt_setup.py", "amt-models.json", "amt_cache
 for (const file of amtFiles) {
   await copyFile(path.resolve(root, "../music_integration/scripts", file), path.join(out, file));
 }
+const example = "tide-letter.mproj.json";
+await copyFile(path.join(root, "assets", example), path.join(out, example));
 const assets = [];
 for (const name of [
   engine,
+  example,
   ...(hasLogo ? [logo] : []),
   ...decoderFiles,
   ...amtFiles,

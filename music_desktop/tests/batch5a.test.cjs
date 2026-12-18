@@ -547,3 +547,61 @@ test("nested mix errors reach the host with step and field paths, aborting even 
   assert.equal(receipt.revision, before.revision);
   assert.deepEqual((await task.summary()).edit_history, before.edit_history);
 });
+
+
+test("title changes use candidate history and retain lock evidence across MCP", async t => {
+  const { task: s } = await fixture(t);
+  const target = (await s.add("Lead", "gm.piano")).addedTrack;
+  const before = await s.summary();
+  const lock = await s.lockScope({ target, start_bar: 0, end_bar: 1, reason: "local" });
+  const { txn_id: id } = await s.beginCandidate();
+  const rename = { action: "rename", project: { name: "山间 · 夜雨" } };
+  await s.candidateCall(id, "music_project", rename);
+  assert.equal((await s.summary()).name, before.name);
+  const saved = await s.commitCandidate(id);
+  assert.equal((await s.summary()).name, rename.project.name);
+  const undo = await s.edit("", "undo", [], saved.revision, id);
+  assert.equal((await s.summary()).name, before.name);
+  assert.deepEqual((await s.summary()).edit_history.redo_group_ids, [id]);
+  await s.edit("", "redo", [], undo.revision, id);
+  await s.unlockScope(lock.scope_id);
+  const next = await s.beginCandidate();
+  await s.candidateCall(next.txn_id, "music_project", { action: "rename", project: { name: "blocked" } });
+  await s.lockScope({ target: "all", start_bar: 0, end_bar: 1, reason: "freeze" });
+  await assert.rejects(s.commitCandidate(next.txn_id), {
+    code: "locked_scope", details: { conflict_kind: "global_freeze", locked_track_ids: [] },
+  });
+  assert.equal((await s.summary()).name, rename.project.name);
+});
+
+
+test("late shared Return lock supplies the bus and protected sender", async t => {
+  const { task: s } = await fixture(t);
+  const target = (await s.add("Voice", "gm.piano")).addedTrack;
+  const route = await s.beginCandidate();
+  await s.candidateCall(route.txn_id, "music_mix", {
+    action: "mix_composite", returns: [{ bus_id: "room", effects: [] }],
+    sends: [{ track_id: target, bus_id: "room", gain_db: -6 }],
+  });
+  await s.commitCandidate(route.txn_id);
+  const edit = await s.beginCandidate();
+  await s.candidateCall(edit.txn_id, "music_mix", { action: "mix_composite", sends: [] });
+  await s.lockScope({ target, start_bar: 0, end_bar: 1, reason: "local" });
+  await assert.rejects(s.commitCandidate(edit.txn_id), {
+    code: "locked_scope",
+    details: { conflict_kind: "shared_return", bus_id: "room", locked_track_ids: [target] },
+  });
+  assert.equal((await s.summary()).mix_buses.sends.length, 1);
+});
+
+test("desktop rename fences stale revisions and reconciles a lost commit reply", async t => {
+  const { task, interrupted } = await interceptCommit(t, { disconnect: "response" });
+  const before = await task.summary();
+  await assert.rejects(task.renameProject("旧修订", before.revision + 1), /stale_expected_revision/);
+  assert.equal((await task.summary()).name, before.name);
+  await assert.rejects(task.renameProject("断线后的曲名", before.revision));
+  assert.ok(interrupted());
+  assert.equal(task.getSyncState().diskReopenRequired, true);
+  assert.equal((await task.reopen()).name, "断线后的曲名");
+  assert.equal(task.getSyncState().diskReopenRequired, false);
+});

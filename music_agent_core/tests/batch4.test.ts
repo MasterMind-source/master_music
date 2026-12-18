@@ -129,6 +129,8 @@ test("MIDI, clip writes and ordinary history use revision-fenced sidechains and 
       });
     assert.equal(dispatched, !blocked, JSON.stringify(input));
     if (blocked) assert.equal(result.error_code, "locked_scope_violation");
+    if (blocked && ("returns" in input || "sends" in input))
+      assert.deepEqual((result.result as any).details, { conflict_kind: "shared_return", locked_track_ids: ["bass"], bus_id: "room" });
   }
 });
 

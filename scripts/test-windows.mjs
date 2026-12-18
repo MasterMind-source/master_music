@@ -23,6 +23,8 @@ for (const name of [
   "state::windows::tests::atomic_publish_preserves_open_readers",
   "state::windows::tests::audio_snapshot_rejects_reparse_points_and_hard_links",
   "snapshot_cli_reads_the_selected_file_and_checks_size",
+  "candidate_title_respects_global_freeze_roundtrips_and_opens_in_v022",
+  "unselected_key_changes_envelope_but_zero_crosstalk_on_dry_sends_and_nested_returns",
   "three_minute_mix_with_eq_reverb_and_master_limiter_fits_work_budget",
   "mixed_pack_preview_render_midi_save_and_open",
   "sound_roots_header_checks_and_loop_validation_precede_publication",
@@ -46,6 +48,15 @@ tests("music_integration", ["tests/v35-audio-reading.test.ts", "tests/v38-amt-pr
 tests("music_integration", ["tests/midi-io.test.ts", "tests/midi-import.test.ts", "tests/midi-reference.test.ts"],
   ["SMF benchmark parses all 146", "V2 stdio on real Lite: 节拍练习.mid", "节拍练习 MIDI-only"]);
 tests("music_integration", ["tests/midi-staging.test.ts"], ["private MIDI snapshot rejects aliases"]);
+tests("music_desktop", ["tests/score.test.cjs"], ["MusicXML 3.1", "146 bars"]);
+tests("music_desktop", ["tests/score-print.test.cjs"], ["Electron prints isolated A4 scores"]);
+tests("music_desktop", ["tests/sample-import.test.cjs"], [
+  "four real decoders", "sample snapshot denies", "no FFmpeg still imports", "cancel waits for FFmpeg close",
+]);
+tests("music_desktop", ["tests/delivery.test.cjs"], [
+  "four presets preserve raw float WAV", "96 kHz project", "job cancellation", "selected Returns retain",
+], "^(four presets preserve|96 kHz project|job cancellation|selected Returns retain)");
+tests("music_desktop", ["tests/window.test.cjs"], ["top bar rename supports undo and redo"], "^Offline example opens");
 tests("music_desktop", ["tests/backend-exports.test.cjs"],
   ["portable MP3 uses", "MP3 separates", "MP3 removes"], "^(portable MP3 uses|MP3 separates|MP3 removes)");
 tests("music_desktop", ["tests/native-audio.test.cjs", "tests/midi-import.test.cjs", "tests/midi-reference.test.cjs",
@@ -61,7 +72,9 @@ tests("music_desktop", ["tests/eq-curve.test.cjs", "tests/mixer-ipc.test.cjs", "
   "dedicated mix worker", "mix preflight cancels", "mix publication freezes", "indexed FX edits",
   "mono of the current render", "file-backed PCM16 mono", "channel strips receive offline stem loudness",
 ]);
-tests("music_desktop", ["tests/batch5a.test.cjs"], ["nested mix errors reach the host"], "^nested mix errors reach the host");
+tests("music_desktop", ["tests/batch5a.test.cjs"],
+  ["nested mix errors reach the host", "title changes use candidate history", "desktop rename fences"],
+  "^(nested mix errors reach the host|title changes use candidate history|desktop rename fences)");
 tests("music_desktop", ["tests/skill-resources.test.cjs"],
-  ["release skills match the pinned source", "packaging rejects missing, unexpected, nested and modified inputs"]);
+  ["all four skill releases", "release skills match the pinned source", "packaging rejects missing, unexpected, nested and modified inputs"]);
 console.log("PASS Windows 10A: all critical checks present and zero skipped");

@@ -1510,6 +1510,7 @@ export async function createDesktopChat(
           ...(write && acceptedRevision !== undefined && acceptedRevision > expected
             ? { appliedRevision: acceptedRevision }
             : {}),
+          ...((body.error_code === "locked_scope" || body.error_code === "locked_scope_violation") && { lockConflict: body.details }),
           ...(isError
             ? { errorCode: String(body.error_code ?? body.status).slice(0, 80) }
             : {}),

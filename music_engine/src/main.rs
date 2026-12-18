@@ -14,12 +14,17 @@ fn main() {
         std::process::exit(2)
     }
     let args: Vec<_> = std::env::args().skip(1).collect();
-    if let [op, path, limit] = args.as_slice() {
+    if let [op, path, limit, mode @ ..] = args.as_slice() {
         if op == "audio-snapshot" {
+            let max_mib = match mode {
+                [] => 100,
+                [flag] if flag == "--sample" => 256,
+                _ => 0,
+            };
             let result = limit
                 .parse::<u64>()
                 .ok()
-                .filter(|limit| (1..=100 * 1024 * 1024).contains(limit))
+                .filter(|limit| (1..=max_mib * 1024 * 1024).contains(limit))
                 .ok_or_else(|| "audio_read_size_limit_exceeded".to_owned())
                 .and_then(|limit| {
                     state::audio_snapshot(

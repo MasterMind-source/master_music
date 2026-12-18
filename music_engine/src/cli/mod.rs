@@ -45,11 +45,18 @@ pub fn run(args: &[String]) -> Res<Value> {
             let meta: Value = serde_json::from_str(&args[3]).map_err(|_| "invalid_input")?;
             Catalog::new()?.import_managed(&args[1], &state::absolute(Path::new(&args[2]))?, &meta)
         }
-        Some("copy-project") if args.len() == 3 || args.len() == 4 => copy_project::copy(
-            Path::new(&args[1]),
-            Path::new(&args[2]),
-            args.get(3).map(Path::new),
-        ),
+        Some("copy-project") => {
+            let (pos, opts) = options(&args[1..], &["--relative-media"], &["--relative-media"])?;
+            if !(2..=3).contains(&pos.len()) {
+                return err("invalid_cli_arguments");
+            }
+            copy_project::copy(
+                Path::new(&pos[0]),
+                Path::new(&pos[1]),
+                pos.get(2).map(Path::new),
+                opts.contains_key("--relative-media"),
+            )
+        }
         Some("validate") => {
             if args.len() != 2 {
                 return err("invalid_cli_arguments");

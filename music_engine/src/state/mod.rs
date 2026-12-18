@@ -479,9 +479,20 @@ impl Session {
         Self::read_document(&dir.join("project.mproj.json"), "session_missing")
     }
     fn read_document(path: &Path, missing: &str) -> Res<Project> {
-        let p = read_project(path, missing)?;
-        for t in &p.tracks {
-            for a in &t.audio_regions {
+        let mut p = read_project(path, missing)?;
+        for t in &mut p.tracks {
+            for a in &mut t.audio_regions {
+                if Path::new(&a.source_path).is_relative() {
+                    let dir = path.parent().ok_or("invalid_audio_path")?;
+                    let media = dir
+                        .join(&a.source_path)
+                        .canonicalize()
+                        .map_err(|_| "audio_source_missing")?;
+                    if !media.starts_with(dir) {
+                        return err("external_media_authorization_required");
+                    }
+                    a.source_path = media.to_str().ok_or("invalid_audio_path")?.into();
+                }
                 crate::dsp::audio_io::verify(a)?;
             }
         }

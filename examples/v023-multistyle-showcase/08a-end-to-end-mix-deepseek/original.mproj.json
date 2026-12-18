@@ -1,0 +1,5580 @@
+{
+  "schema_version": "2.0",
+  "session_id": "sess-023fe4a0117da237",
+  "name": "潮汐来信",
+  "sample_rate": 48000,
+  "revision": 1,
+  "dirty": false,
+  "next_track_seq": 9,
+  "next_note_id": 637,
+  "next_region_seq": 1,
+  "timeline": {
+    "bpm": 108.0,
+    "numerator": 4,
+    "denominator": 4
+  },
+  "master": {
+    "gain_db": 0.0,
+    "pan": 0.0,
+    "mute": false,
+    "solo": false,
+    "effects": []
+  },
+  "tracks": [
+    {
+      "track_id": "trk-1",
+      "name": "晚风 · 长笛",
+      "kind": "midi",
+      "mix": {
+        "gain_db": 0.0,
+        "pan": 0.0,
+        "mute": false,
+        "solo": false
+      },
+      "sound_binding": {
+        "sound_id": "sf2.fluidr3_gm",
+        "preset_id": "gm.flute",
+        "midi_channel": 0,
+        "availability": "available",
+        "resource_digest": "74594e8f4250680adf590507a306655a299935343583256f3b722c48a1bc1cb0",
+        "catalog_revision": 0,
+        "display_name": "FluidR3 GM"
+      },
+      "notes": [],
+      "cc": [],
+      "clips": [
+        {
+          "clip_id": "verse-1",
+          "start": 8.0,
+          "length": 32.0,
+          "source_offset": 0.0,
+          "notes": [
+            {
+              "note_id": 33,
+              "pitch": 69,
+              "start": 0.5,
+              "length": 0.42,
+              "velocity": 84,
+              "channel": 0
+            },
+            {
+              "note_id": 34,
+              "pitch": 74,
+              "start": 1.0,
+              "length": 0.73,
+              "velocity": 81,
+              "channel": 0
+            },
+            {
+              "note_id": 35,
+              "pitch": 76,
+              "start": 2.0,
+              "length": 0.42,
+              "velocity": 78,
+              "channel": 0
+            },
+            {
+              "note_id": 36,
+              "pitch": 78,
+              "start": 2.5,
+              "length": 1.25,
+              "velocity": 79,
+              "channel": 0
+            },
+            {
+              "note_id": 63,
+              "pitch": 76,
+              "start": 4.0,
+              "length": 0.7,
+              "velocity": 84,
+              "channel": 0
+            },
+            {
+              "note_id": 64,
+              "pitch": 74,
+              "start": 5.0,
+              "length": 0.41,
+              "velocity": 81,
+              "channel": 0
+            },
+            {
+              "note_id": 65,
+              "pitch": 73,
+              "start": 5.5,
+              "length": 0.41,
+              "velocity": 78,
+              "channel": 0
+            },
+            {
+              "note_id": 66,
+              "pitch": 71,
+              "start": 6.0,
+              "length": 1.25,
+              "velocity": 79,
+              "channel": 0
+            },
+            {
+              "note_id": 95,
+              "pitch": 71,
+              "start": 8.0,
+              "length": 0.42,
+              "velocity": 84,
+              "channel": 0
+            },
+            {
+              "note_id": 96,
+              "pitch": 74,
+              "start": 8.5,
+              "length": 0.43,
+              "velocity": 81,
+              "channel": 0
+            },
+            {
+              "note_id": 97,
+              "pitch": 78,
+              "start": 9.0,
+              "length": 1.18,
+              "velocity": 82,
+              "channel": 0
+            },
+            {
+              "note_id": 98,
+              "pitch": 76,
+              "start": 10.5,
+              "length": 0.46,
+              "velocity": 75,
+              "channel": 0
+            },
+            {
+              "note_id": 99,
+              "pitch": 74,
+              "start": 11.0,
+              "length": 0.73,
+              "velocity": 72,
+              "channel": 0
+            },
+            {
+              "note_id": 126,
+              "pitch": 73,
+              "start": 12.0,
+              "length": 1.65,
+              "velocity": 88,
+              "channel": 0
+            },
+            {
+              "note_id": 127,
+              "pitch": 69,
+              "start": 14.0,
+              "length": 0.8,
+              "velocity": 81,
+              "channel": 0
+            },
+            {
+              "note_id": 128,
+              "pitch": 71,
+              "start": 15.5,
+              "length": 0.42,
+              "velocity": 78,
+              "channel": 0
+            },
+            {
+              "note_id": 157,
+              "pitch": 73,
+              "start": 16.0,
+              "length": 0.87,
+              "velocity": 84,
+              "channel": 0
+            },
+            {
+              "note_id": 158,
+              "pitch": 76,
+              "start": 17.0,
+              "length": 0.42,
+              "velocity": 81,
+              "channel": 0
+            },
+            {
+              "note_id": 159,
+              "pitch": 78,
+              "start": 17.5,
+              "length": 0.88,
+              "velocity": 78,
+              "channel": 0
+            },
+            {
+              "note_id": 160,
+              "pitch": 81,
+              "start": 18.5,
+              "length": 1.12,
+              "velocity": 79,
+              "channel": 0
+            },
+            {
+              "note_id": 189,
+              "pitch": 78,
+              "start": 20.0,
+              "length": 1.18,
+              "velocity": 88,
+              "channel": 0
+            },
+            {
+              "note_id": 190,
+              "pitch": 75,
+              "start": 21.5,
+              "length": 0.38,
+              "velocity": 81,
+              "channel": 0
+            },
+            {
+              "note_id": 191,
+              "pitch": 71,
+              "start": 22.0,
+              "length": 1.52,
+              "velocity": 82,
+              "channel": 0
+            },
+            {
+              "note_id": 222,
+              "pitch": 76,
+              "start": 24.0,
+              "length": 0.88,
+              "velocity": 84,
+              "channel": 0
+            },
+            {
+              "note_id": 223,
+              "pitch": 78,
+              "start": 25.0,
+              "length": 0.42,
+              "velocity": 81,
+              "channel": 0
+            },
+            {
+              "note_id": 224,
+              "pitch": 79,
+              "start": 25.5,
+              "length": 0.86,
+              "velocity": 78,
+              "channel": 0
+            },
+            {
+              "note_id": 225,
+              "pitch": 78,
+              "start": 26.5,
+              "length": 0.4,
+              "velocity": 75,
+              "channel": 0
+            },
+            {
+              "note_id": 226,
+              "pitch": 76,
+              "start": 27.0,
+              "length": 0.76,
+              "velocity": 72,
+              "channel": 0
+            },
+            {
+              "note_id": 255,
+              "pitch": 73,
+              "start": 28.0,
+              "length": 1.3,
+              "velocity": 88,
+              "channel": 0
+            },
+            {
+              "note_id": 256,
+              "pitch": 71,
+              "start": 29.5,
+              "length": 0.42,
+              "velocity": 81,
+              "channel": 0
+            },
+            {
+              "note_id": 257,
+              "pitch": 69,
+              "start": 30.0,
+              "length": 0.84,
+              "velocity": 78,
+              "channel": 0
+            },
+            {
+              "note_id": 258,
+              "pitch": 73,
+              "start": 31.0,
+              "length": 0.38,
+              "velocity": 75,
+              "channel": 0
+            },
+            {
+              "note_id": 259,
+              "pitch": 76,
+              "start": 31.5,
+              "length": 0.42,
+              "velocity": 72,
+              "channel": 0
+            }
+          ],
+          "cc": []
+        },
+        {
+          "clip_id": "chorus-1",
+          "start": 40.0,
+          "length": 32.0,
+          "source_offset": 0.0,
+          "notes": [
+            {
+              "note_id": 293,
+              "pitch": 79,
+              "start": 0.0,
+              "length": 0.75,
+              "velocity": 91,
+              "channel": 0
+            },
+            {
+              "note_id": 295,
+              "pitch": 78,
+              "start": 1.0,
+              "length": 0.4,
+              "velocity": 88,
+              "channel": 0
+            },
+            {
+              "note_id": 296,
+              "pitch": 81,
+              "start": 1.5,
+              "length": 1.18,
+              "velocity": 89,
+              "channel": 0
+            },
+            {
+              "note_id": 298,
+              "pitch": 78,
+              "start": 3.0,
+              "length": 0.42,
+              "velocity": 82,
+              "channel": 0
+            },
+            {
+              "note_id": 299,
+              "pitch": 76,
+              "start": 3.5,
+              "length": 0.42,
+              "velocity": 79,
+              "channel": 0
+            },
+            {
+              "note_id": 332,
+              "pitch": 76,
+              "start": 4.0,
+              "length": 0.89,
+              "velocity": 91,
+              "channel": 0
+            },
+            {
+              "note_id": 334,
+              "pitch": 73,
+              "start": 5.0,
+              "length": 0.42,
+              "velocity": 88,
+              "channel": 0
+            },
+            {
+              "note_id": 335,
+              "pitch": 76,
+              "start": 5.5,
+              "length": 0.42,
+              "velocity": 85,
+              "channel": 0
+            },
+            {
+              "note_id": 336,
+              "pitch": 81,
+              "start": 6.0,
+              "length": 1.28,
+              "velocity": 86,
+              "channel": 0
+            },
+            {
+              "note_id": 338,
+              "pitch": 83,
+              "start": 7.5,
+              "length": 0.4,
+              "velocity": 79,
+              "channel": 0
+            },
+            {
+              "note_id": 372,
+              "pitch": 85,
+              "start": 8.0,
+              "length": 1.31,
+              "velocity": 95,
+              "channel": 0
+            },
+            {
+              "note_id": 374,
+              "pitch": 81,
+              "start": 9.5,
+              "length": 0.4,
+              "velocity": 88,
+              "channel": 0
+            },
+            {
+              "note_id": 375,
+              "pitch": 78,
+              "start": 10.0,
+              "length": 0.78,
+              "velocity": 85,
+              "channel": 0
+            },
+            {
+              "note_id": 376,
+              "pitch": 76,
+              "start": 11.0,
+              "length": 0.43,
+              "velocity": 82,
+              "channel": 0
+            },
+            {
+              "note_id": 377,
+              "pitch": 73,
+              "start": 11.5,
+              "length": 0.42,
+              "velocity": 79,
+              "channel": 0
+            },
+            {
+              "note_id": 409,
+              "pitch": 74,
+              "start": 12.0,
+              "length": 1.42,
+              "velocity": 95,
+              "channel": 0
+            },
+            {
+              "note_id": 411,
+              "pitch": 78,
+              "start": 13.5,
+              "length": 0.44,
+              "velocity": 88,
+              "channel": 0
+            },
+            {
+              "note_id": 412,
+              "pitch": 71,
+              "start": 14.0,
+              "length": 1.65,
+              "velocity": 89,
+              "channel": 0
+            },
+            {
+              "note_id": 447,
+              "pitch": 79,
+              "start": 16.0,
+              "length": 0.84,
+              "velocity": 91,
+              "channel": 0
+            },
+            {
+              "note_id": 449,
+              "pitch": 78,
+              "start": 17.0,
+              "length": 0.4,
+              "velocity": 88,
+              "channel": 0
+            },
+            {
+              "note_id": 450,
+              "pitch": 81,
+              "start": 17.5,
+              "length": 1.15,
+              "velocity": 89,
+              "channel": 0
+            },
+            {
+              "note_id": 452,
+              "pitch": 83,
+              "start": 19.0,
+              "length": 0.83,
+              "velocity": 82,
+              "channel": 0
+            },
+            {
+              "note_id": 485,
+              "pitch": 81,
+              "start": 20.0,
+              "length": 0.82,
+              "velocity": 91,
+              "channel": 0
+            },
+            {
+              "note_id": 487,
+              "pitch": 78,
+              "start": 21.0,
+              "length": 0.43,
+              "velocity": 88,
+              "channel": 0
+            },
+            {
+              "note_id": 488,
+              "pitch": 76,
+              "start": 21.5,
+              "length": 0.68,
+              "velocity": 85,
+              "channel": 0
+            },
+            {
+              "note_id": 489,
+              "pitch": 73,
+              "start": 22.5,
+              "length": 1.22,
+              "velocity": 86,
+              "channel": 0
+            },
+            {
+              "note_id": 524,
+              "pitch": 76,
+              "start": 24.0,
+              "length": 0.44,
+              "velocity": 91,
+              "channel": 0
+            },
+            {
+              "note_id": 526,
+              "pitch": 78,
+              "start": 24.5,
+              "length": 0.44,
+              "velocity": 88,
+              "channel": 0
+            },
+            {
+              "note_id": 527,
+              "pitch": 79,
+              "start": 25.0,
+              "length": 0.8,
+              "velocity": 85,
+              "channel": 0
+            },
+            {
+              "note_id": 528,
+              "pitch": 83,
+              "start": 26.0,
+              "length": 0.86,
+              "velocity": 82,
+              "channel": 0
+            },
+            {
+              "note_id": 529,
+              "pitch": 81,
+              "start": 27.0,
+              "length": 0.84,
+              "velocity": 79,
+              "channel": 0
+            },
+            {
+              "note_id": 561,
+              "pitch": 76,
+              "start": 28.0,
+              "length": 1.31,
+              "velocity": 95,
+              "channel": 0
+            },
+            {
+              "note_id": 563,
+              "pitch": 73,
+              "start": 29.5,
+              "length": 0.43,
+              "velocity": 88,
+              "channel": 0
+            },
+            {
+              "note_id": 564,
+              "pitch": 69,
+              "start": 30.0,
+              "length": 0.81,
+              "velocity": 85,
+              "channel": 0
+            },
+            {
+              "note_id": 565,
+              "pitch": 73,
+              "start": 31.0,
+              "length": 0.42,
+              "velocity": 82,
+              "channel": 0
+            },
+            {
+              "note_id": 566,
+              "pitch": 76,
+              "start": 31.5,
+              "length": 0.4,
+              "velocity": 79,
+              "channel": 0
+            }
+          ],
+          "cc": []
+        }
+      ],
+      "audio_regions": [],
+      "role": "melody",
+      "effects": [],
+      "automation": []
+    },
+    {
+      "track_id": "trk-2",
+      "name": "玻璃 · 电钢琴",
+      "kind": "midi",
+      "mix": {
+        "gain_db": 0.0,
+        "pan": 0.0,
+        "mute": false,
+        "solo": false
+      },
+      "sound_binding": {
+        "sound_id": "sf2.fluidr3_gm",
+        "preset_id": "gm.electric_piano",
+        "midi_channel": 0,
+        "availability": "available",
+        "resource_digest": "74594e8f4250680adf590507a306655a299935343583256f3b722c48a1bc1cb0",
+        "catalog_revision": 0,
+        "display_name": "FluidR3 GM"
+      },
+      "notes": [],
+      "cc": [],
+      "clips": [
+        {
+          "clip_id": "intro-2",
+          "start": 0.0,
+          "length": 8.0,
+          "source_offset": 0.0,
+          "notes": [
+            {
+              "note_id": 6,
+              "pitch": 54,
+              "start": 0.0,
+              "length": 2.85,
+              "velocity": 70,
+              "channel": 0
+            },
+            {
+              "note_id": 7,
+              "pitch": 59,
+              "start": 0.013,
+              "length": 2.85,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 8,
+              "pitch": 62,
+              "start": 0.026,
+              "length": 2.85,
+              "velocity": 66,
+              "channel": 0
+            },
+            {
+              "note_id": 9,
+              "pitch": 69,
+              "start": 0.039,
+              "length": 2.85,
+              "velocity": 64,
+              "channel": 0
+            },
+            {
+              "note_id": 19,
+              "pitch": 55,
+              "start": 4.0,
+              "length": 2.85,
+              "velocity": 70,
+              "channel": 0
+            },
+            {
+              "note_id": 20,
+              "pitch": 59,
+              "start": 4.013,
+              "length": 2.85,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 21,
+              "pitch": 61,
+              "start": 4.026,
+              "length": 2.85,
+              "velocity": 66,
+              "channel": 0
+            },
+            {
+              "note_id": 22,
+              "pitch": 64,
+              "start": 4.039,
+              "length": 2.85,
+              "velocity": 64,
+              "channel": 0
+            }
+          ],
+          "cc": []
+        },
+        {
+          "clip_id": "verse-2",
+          "start": 8.0,
+          "length": 32.0,
+          "source_offset": 0.0,
+          "notes": [
+            {
+              "note_id": 37,
+              "pitch": 57,
+              "start": 0.0,
+              "length": 2.85,
+              "velocity": 70,
+              "channel": 0
+            },
+            {
+              "note_id": 38,
+              "pitch": 61,
+              "start": 0.013,
+              "length": 2.85,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 39,
+              "pitch": 64,
+              "start": 0.026,
+              "length": 2.85,
+              "velocity": 66,
+              "channel": 0
+            },
+            {
+              "note_id": 40,
+              "pitch": 66,
+              "start": 0.039,
+              "length": 2.85,
+              "velocity": 64,
+              "channel": 0
+            },
+            {
+              "note_id": 67,
+              "pitch": 54,
+              "start": 4.0,
+              "length": 2.85,
+              "velocity": 70,
+              "channel": 0
+            },
+            {
+              "note_id": 68,
+              "pitch": 57,
+              "start": 4.013,
+              "length": 2.85,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 69,
+              "pitch": 62,
+              "start": 4.026,
+              "length": 2.85,
+              "velocity": 66,
+              "channel": 0
+            },
+            {
+              "note_id": 70,
+              "pitch": 66,
+              "start": 4.039,
+              "length": 2.85,
+              "velocity": 64,
+              "channel": 0
+            },
+            {
+              "note_id": 100,
+              "pitch": 54,
+              "start": 8.0,
+              "length": 2.85,
+              "velocity": 70,
+              "channel": 0
+            },
+            {
+              "note_id": 101,
+              "pitch": 59,
+              "start": 8.013,
+              "length": 2.85,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 102,
+              "pitch": 62,
+              "start": 8.026,
+              "length": 2.85,
+              "velocity": 66,
+              "channel": 0
+            },
+            {
+              "note_id": 103,
+              "pitch": 69,
+              "start": 8.039,
+              "length": 2.85,
+              "velocity": 64,
+              "channel": 0
+            },
+            {
+              "note_id": 129,
+              "pitch": 55,
+              "start": 12.0,
+              "length": 2.85,
+              "velocity": 70,
+              "channel": 0
+            },
+            {
+              "note_id": 130,
+              "pitch": 59,
+              "start": 12.013,
+              "length": 2.85,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 131,
+              "pitch": 61,
+              "start": 12.026,
+              "length": 2.85,
+              "velocity": 66,
+              "channel": 0
+            },
+            {
+              "note_id": 132,
+              "pitch": 64,
+              "start": 12.039,
+              "length": 2.85,
+              "velocity": 64,
+              "channel": 0
+            },
+            {
+              "note_id": 161,
+              "pitch": 52,
+              "start": 16.0,
+              "length": 2.85,
+              "velocity": 70,
+              "channel": 0
+            },
+            {
+              "note_id": 162,
+              "pitch": 57,
+              "start": 16.013,
+              "length": 2.85,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 163,
+              "pitch": 61,
+              "start": 16.026,
+              "length": 2.85,
+              "velocity": 66,
+              "channel": 0
+            },
+            {
+              "note_id": 164,
+              "pitch": 66,
+              "start": 16.039,
+              "length": 2.85,
+              "velocity": 64,
+              "channel": 0
+            },
+            {
+              "note_id": 192,
+              "pitch": 57,
+              "start": 20.0,
+              "length": 2.85,
+              "velocity": 70,
+              "channel": 0
+            },
+            {
+              "note_id": 193,
+              "pitch": 60,
+              "start": 20.013,
+              "length": 2.85,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 194,
+              "pitch": 63,
+              "start": 20.026,
+              "length": 2.85,
+              "velocity": 66,
+              "channel": 0
+            },
+            {
+              "note_id": 195,
+              "pitch": 66,
+              "start": 20.039,
+              "length": 2.85,
+              "velocity": 64,
+              "channel": 0
+            },
+            {
+              "note_id": 227,
+              "pitch": 55,
+              "start": 24.0,
+              "length": 2.85,
+              "velocity": 70,
+              "channel": 0
+            },
+            {
+              "note_id": 228,
+              "pitch": 59,
+              "start": 24.013,
+              "length": 2.85,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 229,
+              "pitch": 62,
+              "start": 24.026,
+              "length": 2.85,
+              "velocity": 66,
+              "channel": 0
+            },
+            {
+              "note_id": 230,
+              "pitch": 66,
+              "start": 24.039,
+              "length": 2.85,
+              "velocity": 64,
+              "channel": 0
+            },
+            {
+              "note_id": 260,
+              "pitch": 55,
+              "start": 28.0,
+              "length": 1.85,
+              "velocity": 70,
+              "channel": 0
+            },
+            {
+              "note_id": 261,
+              "pitch": 59,
+              "start": 28.013,
+              "length": 1.85,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 262,
+              "pitch": 61,
+              "start": 28.026,
+              "length": 1.85,
+              "velocity": 66,
+              "channel": 0
+            },
+            {
+              "note_id": 263,
+              "pitch": 64,
+              "start": 28.039,
+              "length": 1.85,
+              "velocity": 64,
+              "channel": 0
+            }
+          ],
+          "cc": []
+        },
+        {
+          "clip_id": "chorus-2",
+          "start": 40.0,
+          "length": 32.0,
+          "source_offset": 0.0,
+          "notes": [
+            {
+              "note_id": 300,
+              "pitch": 54,
+              "start": 0.0,
+              "length": 2.85,
+              "velocity": 78,
+              "channel": 0
+            },
+            {
+              "note_id": 301,
+              "pitch": 59,
+              "start": 0.013,
+              "length": 2.85,
+              "velocity": 76,
+              "channel": 0
+            },
+            {
+              "note_id": 302,
+              "pitch": 62,
+              "start": 0.026,
+              "length": 2.85,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 303,
+              "pitch": 69,
+              "start": 0.039,
+              "length": 2.85,
+              "velocity": 72,
+              "channel": 0
+            },
+            {
+              "note_id": 339,
+              "pitch": 55,
+              "start": 4.0,
+              "length": 2.85,
+              "velocity": 78,
+              "channel": 0
+            },
+            {
+              "note_id": 340,
+              "pitch": 59,
+              "start": 4.013,
+              "length": 2.85,
+              "velocity": 76,
+              "channel": 0
+            },
+            {
+              "note_id": 341,
+              "pitch": 61,
+              "start": 4.026,
+              "length": 2.85,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 342,
+              "pitch": 64,
+              "start": 4.039,
+              "length": 2.85,
+              "velocity": 72,
+              "channel": 0
+            },
+            {
+              "note_id": 378,
+              "pitch": 52,
+              "start": 8.0,
+              "length": 2.85,
+              "velocity": 78,
+              "channel": 0
+            },
+            {
+              "note_id": 379,
+              "pitch": 57,
+              "start": 8.013,
+              "length": 2.85,
+              "velocity": 76,
+              "channel": 0
+            },
+            {
+              "note_id": 380,
+              "pitch": 61,
+              "start": 8.026,
+              "length": 2.85,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 381,
+              "pitch": 66,
+              "start": 8.039,
+              "length": 2.85,
+              "velocity": 72,
+              "channel": 0
+            },
+            {
+              "note_id": 414,
+              "pitch": 54,
+              "start": 12.0,
+              "length": 2.85,
+              "velocity": 78,
+              "channel": 0
+            },
+            {
+              "note_id": 415,
+              "pitch": 57,
+              "start": 12.013,
+              "length": 2.85,
+              "velocity": 76,
+              "channel": 0
+            },
+            {
+              "note_id": 416,
+              "pitch": 62,
+              "start": 12.026,
+              "length": 2.85,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 417,
+              "pitch": 66,
+              "start": 12.039,
+              "length": 2.85,
+              "velocity": 72,
+              "channel": 0
+            },
+            {
+              "note_id": 453,
+              "pitch": 54,
+              "start": 16.0,
+              "length": 2.85,
+              "velocity": 78,
+              "channel": 0
+            },
+            {
+              "note_id": 454,
+              "pitch": 59,
+              "start": 16.013,
+              "length": 2.85,
+              "velocity": 76,
+              "channel": 0
+            },
+            {
+              "note_id": 455,
+              "pitch": 62,
+              "start": 16.026,
+              "length": 2.85,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 456,
+              "pitch": 69,
+              "start": 16.039,
+              "length": 2.85,
+              "velocity": 72,
+              "channel": 0
+            },
+            {
+              "note_id": 491,
+              "pitch": 52,
+              "start": 20.0,
+              "length": 2.85,
+              "velocity": 78,
+              "channel": 0
+            },
+            {
+              "note_id": 492,
+              "pitch": 57,
+              "start": 20.013,
+              "length": 2.85,
+              "velocity": 76,
+              "channel": 0
+            },
+            {
+              "note_id": 493,
+              "pitch": 61,
+              "start": 20.026,
+              "length": 2.85,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 494,
+              "pitch": 66,
+              "start": 20.039,
+              "length": 2.85,
+              "velocity": 72,
+              "channel": 0
+            },
+            {
+              "note_id": 530,
+              "pitch": 55,
+              "start": 24.0,
+              "length": 2.85,
+              "velocity": 78,
+              "channel": 0
+            },
+            {
+              "note_id": 531,
+              "pitch": 59,
+              "start": 24.013,
+              "length": 2.85,
+              "velocity": 76,
+              "channel": 0
+            },
+            {
+              "note_id": 532,
+              "pitch": 62,
+              "start": 24.026,
+              "length": 2.85,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 533,
+              "pitch": 66,
+              "start": 24.039,
+              "length": 2.85,
+              "velocity": 72,
+              "channel": 0
+            },
+            {
+              "note_id": 567,
+              "pitch": 55,
+              "start": 28.0,
+              "length": 1.85,
+              "velocity": 78,
+              "channel": 0
+            },
+            {
+              "note_id": 568,
+              "pitch": 59,
+              "start": 28.013,
+              "length": 1.85,
+              "velocity": 76,
+              "channel": 0
+            },
+            {
+              "note_id": 569,
+              "pitch": 61,
+              "start": 28.026,
+              "length": 1.85,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 570,
+              "pitch": 64,
+              "start": 28.039,
+              "length": 1.85,
+              "velocity": 72,
+              "channel": 0
+            }
+          ],
+          "cc": []
+        },
+        {
+          "clip_id": "outro-2",
+          "start": 72.0,
+          "length": 8.0,
+          "source_offset": 0.0,
+          "notes": [
+            {
+              "note_id": 608,
+              "pitch": 54,
+              "start": 0.0,
+              "length": 2.85,
+              "velocity": 70,
+              "channel": 0
+            },
+            {
+              "note_id": 609,
+              "pitch": 59,
+              "start": 0.013,
+              "length": 2.85,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 610,
+              "pitch": 62,
+              "start": 0.026,
+              "length": 2.85,
+              "velocity": 66,
+              "channel": 0
+            },
+            {
+              "note_id": 611,
+              "pitch": 69,
+              "start": 0.039,
+              "length": 2.85,
+              "velocity": 64,
+              "channel": 0
+            },
+            {
+              "note_id": 626,
+              "pitch": 57,
+              "start": 4.0,
+              "length": 2.85,
+              "velocity": 70,
+              "channel": 0
+            },
+            {
+              "note_id": 627,
+              "pitch": 61,
+              "start": 4.013,
+              "length": 2.85,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 628,
+              "pitch": 64,
+              "start": 4.026,
+              "length": 2.85,
+              "velocity": 66,
+              "channel": 0
+            },
+            {
+              "note_id": 629,
+              "pitch": 66,
+              "start": 4.039,
+              "length": 2.85,
+              "velocity": 64,
+              "channel": 0
+            }
+          ],
+          "cc": []
+        }
+      ],
+      "audio_regions": [],
+      "role": "harmony",
+      "effects": [],
+      "automation": []
+    },
+    {
+      "track_id": "trk-3",
+      "name": "栈桥 · 尼龙吉他",
+      "kind": "midi",
+      "mix": {
+        "gain_db": 0.0,
+        "pan": 0.0,
+        "mute": false,
+        "solo": false
+      },
+      "sound_binding": {
+        "sound_id": "sf2.fluidr3_gm",
+        "preset_id": "gm.nylon_guitar",
+        "midi_channel": 0,
+        "availability": "available",
+        "resource_digest": "74594e8f4250680adf590507a306655a299935343583256f3b722c48a1bc1cb0",
+        "catalog_revision": 0,
+        "display_name": "FluidR3 GM"
+      },
+      "notes": [],
+      "cc": [],
+      "clips": [
+        {
+          "clip_id": "intro-3",
+          "start": 0.0,
+          "length": 8.0,
+          "source_offset": 0.0,
+          "notes": [
+            {
+              "note_id": 10,
+              "pitch": 54,
+              "start": 0.0,
+              "length": 0.44,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 11,
+              "pitch": 59,
+              "start": 0.51,
+              "length": 0.44,
+              "velocity": 71,
+              "channel": 0
+            },
+            {
+              "note_id": 12,
+              "pitch": 62,
+              "start": 1.5,
+              "length": 0.44,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 13,
+              "pitch": 69,
+              "start": 2.0,
+              "length": 0.44,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 14,
+              "pitch": 62,
+              "start": 2.53,
+              "length": 0.44,
+              "velocity": 71,
+              "channel": 0
+            },
+            {
+              "note_id": 15,
+              "pitch": 59,
+              "start": 3.5,
+              "length": 0.32,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 23,
+              "pitch": 59,
+              "start": 4.5,
+              "length": 0.44,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 24,
+              "pitch": 61,
+              "start": 5.0,
+              "length": 0.44,
+              "velocity": 71,
+              "channel": 0
+            },
+            {
+              "note_id": 25,
+              "pitch": 64,
+              "start": 5.51,
+              "length": 0.44,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 26,
+              "pitch": 59,
+              "start": 6.5,
+              "length": 0.44,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 27,
+              "pitch": 55,
+              "start": 7.03,
+              "length": 0.44,
+              "velocity": 71,
+              "channel": 0
+            }
+          ],
+          "cc": []
+        },
+        {
+          "clip_id": "verse-3",
+          "start": 8.0,
+          "length": 32.0,
+          "source_offset": 0.0,
+          "notes": [
+            {
+              "note_id": 41,
+              "pitch": 57,
+              "start": 0.0,
+              "length": 0.44,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 42,
+              "pitch": 61,
+              "start": 0.51,
+              "length": 0.44,
+              "velocity": 71,
+              "channel": 0
+            },
+            {
+              "note_id": 43,
+              "pitch": 64,
+              "start": 1.5,
+              "length": 0.44,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 44,
+              "pitch": 66,
+              "start": 2.0,
+              "length": 0.44,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 45,
+              "pitch": 64,
+              "start": 2.53,
+              "length": 0.44,
+              "velocity": 71,
+              "channel": 0
+            },
+            {
+              "note_id": 46,
+              "pitch": 61,
+              "start": 3.5,
+              "length": 0.32,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 71,
+              "pitch": 57,
+              "start": 4.5,
+              "length": 0.44,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 72,
+              "pitch": 62,
+              "start": 5.0,
+              "length": 0.44,
+              "velocity": 71,
+              "channel": 0
+            },
+            {
+              "note_id": 73,
+              "pitch": 66,
+              "start": 5.51,
+              "length": 0.44,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 74,
+              "pitch": 57,
+              "start": 6.5,
+              "length": 0.44,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 75,
+              "pitch": 54,
+              "start": 7.03,
+              "length": 0.44,
+              "velocity": 71,
+              "channel": 0
+            },
+            {
+              "note_id": 104,
+              "pitch": 54,
+              "start": 8.0,
+              "length": 0.44,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 105,
+              "pitch": 59,
+              "start": 8.51,
+              "length": 0.44,
+              "velocity": 71,
+              "channel": 0
+            },
+            {
+              "note_id": 106,
+              "pitch": 62,
+              "start": 9.5,
+              "length": 0.44,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 107,
+              "pitch": 69,
+              "start": 10.0,
+              "length": 0.44,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 108,
+              "pitch": 62,
+              "start": 10.53,
+              "length": 0.44,
+              "velocity": 71,
+              "channel": 0
+            },
+            {
+              "note_id": 109,
+              "pitch": 59,
+              "start": 11.5,
+              "length": 0.32,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 133,
+              "pitch": 59,
+              "start": 12.5,
+              "length": 0.44,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 134,
+              "pitch": 61,
+              "start": 13.0,
+              "length": 0.44,
+              "velocity": 71,
+              "channel": 0
+            },
+            {
+              "note_id": 135,
+              "pitch": 64,
+              "start": 13.51,
+              "length": 0.44,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 136,
+              "pitch": 59,
+              "start": 14.5,
+              "length": 0.44,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 137,
+              "pitch": 55,
+              "start": 15.03,
+              "length": 0.44,
+              "velocity": 71,
+              "channel": 0
+            },
+            {
+              "note_id": 165,
+              "pitch": 52,
+              "start": 16.0,
+              "length": 0.44,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 166,
+              "pitch": 57,
+              "start": 16.51,
+              "length": 0.44,
+              "velocity": 71,
+              "channel": 0
+            },
+            {
+              "note_id": 167,
+              "pitch": 61,
+              "start": 17.5,
+              "length": 0.44,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 168,
+              "pitch": 66,
+              "start": 18.0,
+              "length": 0.44,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 169,
+              "pitch": 61,
+              "start": 18.53,
+              "length": 0.44,
+              "velocity": 71,
+              "channel": 0
+            },
+            {
+              "note_id": 170,
+              "pitch": 57,
+              "start": 19.5,
+              "length": 0.32,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 196,
+              "pitch": 60,
+              "start": 20.5,
+              "length": 0.44,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 197,
+              "pitch": 63,
+              "start": 21.0,
+              "length": 0.44,
+              "velocity": 71,
+              "channel": 0
+            },
+            {
+              "note_id": 198,
+              "pitch": 66,
+              "start": 21.51,
+              "length": 0.44,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 199,
+              "pitch": 60,
+              "start": 22.5,
+              "length": 0.44,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 200,
+              "pitch": 57,
+              "start": 23.03,
+              "length": 0.44,
+              "velocity": 71,
+              "channel": 0
+            },
+            {
+              "note_id": 231,
+              "pitch": 55,
+              "start": 24.0,
+              "length": 0.44,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 232,
+              "pitch": 59,
+              "start": 24.51,
+              "length": 0.44,
+              "velocity": 71,
+              "channel": 0
+            },
+            {
+              "note_id": 233,
+              "pitch": 62,
+              "start": 25.5,
+              "length": 0.44,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 234,
+              "pitch": 66,
+              "start": 26.0,
+              "length": 0.44,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 235,
+              "pitch": 62,
+              "start": 26.53,
+              "length": 0.44,
+              "velocity": 71,
+              "channel": 0
+            },
+            {
+              "note_id": 236,
+              "pitch": 59,
+              "start": 27.5,
+              "length": 0.32,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 264,
+              "pitch": 59,
+              "start": 28.5,
+              "length": 0.44,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 265,
+              "pitch": 61,
+              "start": 29.0,
+              "length": 0.44,
+              "velocity": 71,
+              "channel": 0
+            },
+            {
+              "note_id": 266,
+              "pitch": 64,
+              "start": 29.51,
+              "length": 0.44,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 267,
+              "pitch": 59,
+              "start": 30.5,
+              "length": 0.44,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 268,
+              "pitch": 55,
+              "start": 31.03,
+              "length": 0.44,
+              "velocity": 71,
+              "channel": 0
+            }
+          ],
+          "cc": []
+        },
+        {
+          "clip_id": "chorus-3",
+          "start": 40.0,
+          "length": 32.0,
+          "source_offset": 0.0,
+          "notes": [
+            {
+              "note_id": 304,
+              "pitch": 54,
+              "start": 0.0,
+              "length": 0.44,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 305,
+              "pitch": 59,
+              "start": 0.51,
+              "length": 0.44,
+              "velocity": 71,
+              "channel": 0
+            },
+            {
+              "note_id": 306,
+              "pitch": 62,
+              "start": 1.5,
+              "length": 0.44,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 307,
+              "pitch": 69,
+              "start": 2.0,
+              "length": 0.44,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 308,
+              "pitch": 62,
+              "start": 2.53,
+              "length": 0.44,
+              "velocity": 71,
+              "channel": 0
+            },
+            {
+              "note_id": 309,
+              "pitch": 59,
+              "start": 3.5,
+              "length": 0.32,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 343,
+              "pitch": 59,
+              "start": 4.5,
+              "length": 0.44,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 344,
+              "pitch": 61,
+              "start": 5.0,
+              "length": 0.44,
+              "velocity": 71,
+              "channel": 0
+            },
+            {
+              "note_id": 345,
+              "pitch": 64,
+              "start": 5.51,
+              "length": 0.44,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 346,
+              "pitch": 59,
+              "start": 6.5,
+              "length": 0.44,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 347,
+              "pitch": 55,
+              "start": 7.03,
+              "length": 0.44,
+              "velocity": 71,
+              "channel": 0
+            },
+            {
+              "note_id": 382,
+              "pitch": 52,
+              "start": 8.0,
+              "length": 0.44,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 383,
+              "pitch": 57,
+              "start": 8.51,
+              "length": 0.44,
+              "velocity": 71,
+              "channel": 0
+            },
+            {
+              "note_id": 384,
+              "pitch": 61,
+              "start": 9.5,
+              "length": 0.44,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 385,
+              "pitch": 66,
+              "start": 10.0,
+              "length": 0.44,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 386,
+              "pitch": 61,
+              "start": 10.53,
+              "length": 0.44,
+              "velocity": 71,
+              "channel": 0
+            },
+            {
+              "note_id": 387,
+              "pitch": 57,
+              "start": 11.5,
+              "length": 0.32,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 418,
+              "pitch": 57,
+              "start": 12.5,
+              "length": 0.44,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 419,
+              "pitch": 62,
+              "start": 13.0,
+              "length": 0.44,
+              "velocity": 71,
+              "channel": 0
+            },
+            {
+              "note_id": 420,
+              "pitch": 66,
+              "start": 13.51,
+              "length": 0.44,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 421,
+              "pitch": 57,
+              "start": 14.5,
+              "length": 0.44,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 422,
+              "pitch": 54,
+              "start": 15.03,
+              "length": 0.44,
+              "velocity": 71,
+              "channel": 0
+            },
+            {
+              "note_id": 457,
+              "pitch": 54,
+              "start": 16.0,
+              "length": 0.44,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 458,
+              "pitch": 59,
+              "start": 16.51,
+              "length": 0.44,
+              "velocity": 71,
+              "channel": 0
+            },
+            {
+              "note_id": 459,
+              "pitch": 62,
+              "start": 17.5,
+              "length": 0.44,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 460,
+              "pitch": 69,
+              "start": 18.0,
+              "length": 0.44,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 461,
+              "pitch": 62,
+              "start": 18.53,
+              "length": 0.44,
+              "velocity": 71,
+              "channel": 0
+            },
+            {
+              "note_id": 462,
+              "pitch": 59,
+              "start": 19.5,
+              "length": 0.32,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 495,
+              "pitch": 57,
+              "start": 20.5,
+              "length": 0.44,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 496,
+              "pitch": 61,
+              "start": 21.0,
+              "length": 0.44,
+              "velocity": 71,
+              "channel": 0
+            },
+            {
+              "note_id": 497,
+              "pitch": 66,
+              "start": 21.51,
+              "length": 0.44,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 498,
+              "pitch": 57,
+              "start": 22.5,
+              "length": 0.44,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 499,
+              "pitch": 52,
+              "start": 23.03,
+              "length": 0.44,
+              "velocity": 71,
+              "channel": 0
+            },
+            {
+              "note_id": 534,
+              "pitch": 55,
+              "start": 24.0,
+              "length": 0.44,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 535,
+              "pitch": 59,
+              "start": 24.51,
+              "length": 0.44,
+              "velocity": 71,
+              "channel": 0
+            },
+            {
+              "note_id": 536,
+              "pitch": 62,
+              "start": 25.5,
+              "length": 0.44,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 537,
+              "pitch": 66,
+              "start": 26.0,
+              "length": 0.44,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 538,
+              "pitch": 62,
+              "start": 26.53,
+              "length": 0.44,
+              "velocity": 71,
+              "channel": 0
+            },
+            {
+              "note_id": 539,
+              "pitch": 59,
+              "start": 27.5,
+              "length": 0.32,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 571,
+              "pitch": 59,
+              "start": 28.5,
+              "length": 0.44,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 572,
+              "pitch": 61,
+              "start": 29.0,
+              "length": 0.44,
+              "velocity": 71,
+              "channel": 0
+            },
+            {
+              "note_id": 573,
+              "pitch": 64,
+              "start": 29.51,
+              "length": 0.44,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 574,
+              "pitch": 59,
+              "start": 30.5,
+              "length": 0.44,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 575,
+              "pitch": 55,
+              "start": 31.03,
+              "length": 0.44,
+              "velocity": 71,
+              "channel": 0
+            }
+          ],
+          "cc": []
+        },
+        {
+          "clip_id": "outro-3",
+          "start": 72.0,
+          "length": 8.0,
+          "source_offset": 0.0,
+          "notes": [
+            {
+              "note_id": 612,
+              "pitch": 54,
+              "start": 0.0,
+              "length": 0.44,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 613,
+              "pitch": 59,
+              "start": 0.51,
+              "length": 0.44,
+              "velocity": 71,
+              "channel": 0
+            },
+            {
+              "note_id": 614,
+              "pitch": 62,
+              "start": 1.5,
+              "length": 0.44,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 615,
+              "pitch": 69,
+              "start": 2.0,
+              "length": 0.44,
+              "velocity": 74,
+              "channel": 0
+            },
+            {
+              "note_id": 616,
+              "pitch": 62,
+              "start": 2.53,
+              "length": 0.44,
+              "velocity": 71,
+              "channel": 0
+            },
+            {
+              "note_id": 617,
+              "pitch": 59,
+              "start": 3.5,
+              "length": 0.32,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 630,
+              "pitch": 57,
+              "start": 4.0,
+              "length": 2.18,
+              "velocity": 66,
+              "channel": 0
+            },
+            {
+              "note_id": 631,
+              "pitch": 61,
+              "start": 4.21,
+              "length": 2.18,
+              "velocity": 62,
+              "channel": 0
+            },
+            {
+              "note_id": 632,
+              "pitch": 64,
+              "start": 4.42,
+              "length": 2.18,
+              "velocity": 58,
+              "channel": 0
+            },
+            {
+              "note_id": 633,
+              "pitch": 66,
+              "start": 4.63,
+              "length": 2.18,
+              "velocity": 54,
+              "channel": 0
+            }
+          ],
+          "cc": []
+        }
+      ],
+      "audio_regions": [],
+      "role": "guitar",
+      "effects": [],
+      "automation": []
+    },
+    {
+      "track_id": "trk-4",
+      "name": "潮汐 · 指弹贝斯",
+      "kind": "midi",
+      "mix": {
+        "gain_db": 0.0,
+        "pan": 0.0,
+        "mute": false,
+        "solo": false
+      },
+      "sound_binding": {
+        "sound_id": "sf2.fluidr3_gm",
+        "preset_id": "gm.electric_bass_finger",
+        "midi_channel": 0,
+        "availability": "available",
+        "resource_digest": "74594e8f4250680adf590507a306655a299935343583256f3b722c48a1bc1cb0",
+        "catalog_revision": 0,
+        "display_name": "FluidR3 GM"
+      },
+      "notes": [],
+      "cc": [],
+      "clips": [
+        {
+          "clip_id": "verse-4",
+          "start": 8.0,
+          "length": 32.0,
+          "source_offset": 0.0,
+          "notes": [
+            {
+              "note_id": 47,
+              "pitch": 38,
+              "start": 0.0,
+              "length": 1.31,
+              "velocity": 84,
+              "channel": 0
+            },
+            {
+              "note_id": 48,
+              "pitch": 45,
+              "start": 1.51,
+              "length": 0.39,
+              "velocity": 73,
+              "channel": 0
+            },
+            {
+              "note_id": 49,
+              "pitch": 38,
+              "start": 2.0,
+              "length": 0.91,
+              "velocity": 78,
+              "channel": 0
+            },
+            {
+              "note_id": 50,
+              "pitch": 33,
+              "start": 3.52,
+              "length": 0.39,
+              "velocity": 70,
+              "channel": 0
+            },
+            {
+              "note_id": 76,
+              "pitch": 35,
+              "start": 4.0,
+              "length": 1.31,
+              "velocity": 84,
+              "channel": 0
+            },
+            {
+              "note_id": 77,
+              "pitch": 42,
+              "start": 5.51,
+              "length": 0.39,
+              "velocity": 73,
+              "channel": 0
+            },
+            {
+              "note_id": 78,
+              "pitch": 35,
+              "start": 6.0,
+              "length": 0.91,
+              "velocity": 78,
+              "channel": 0
+            },
+            {
+              "note_id": 79,
+              "pitch": 42,
+              "start": 7.52,
+              "length": 0.39,
+              "velocity": 70,
+              "channel": 0
+            },
+            {
+              "note_id": 110,
+              "pitch": 43,
+              "start": 8.0,
+              "length": 1.31,
+              "velocity": 84,
+              "channel": 0
+            },
+            {
+              "note_id": 111,
+              "pitch": 38,
+              "start": 9.51,
+              "length": 0.39,
+              "velocity": 73,
+              "channel": 0
+            },
+            {
+              "note_id": 112,
+              "pitch": 43,
+              "start": 10.0,
+              "length": 0.91,
+              "velocity": 78,
+              "channel": 0
+            },
+            {
+              "note_id": 113,
+              "pitch": 43,
+              "start": 11.52,
+              "length": 0.39,
+              "velocity": 70,
+              "channel": 0
+            },
+            {
+              "note_id": 138,
+              "pitch": 45,
+              "start": 12.0,
+              "length": 1.31,
+              "velocity": 84,
+              "channel": 0
+            },
+            {
+              "note_id": 139,
+              "pitch": 40,
+              "start": 13.51,
+              "length": 0.39,
+              "velocity": 73,
+              "channel": 0
+            },
+            {
+              "note_id": 140,
+              "pitch": 45,
+              "start": 14.0,
+              "length": 0.91,
+              "velocity": 78,
+              "channel": 0
+            },
+            {
+              "note_id": 141,
+              "pitch": 41,
+              "start": 15.52,
+              "length": 0.39,
+              "velocity": 70,
+              "channel": 0
+            },
+            {
+              "note_id": 171,
+              "pitch": 42,
+              "start": 16.0,
+              "length": 1.31,
+              "velocity": 84,
+              "channel": 0
+            },
+            {
+              "note_id": 172,
+              "pitch": 37,
+              "start": 17.51,
+              "length": 0.39,
+              "velocity": 73,
+              "channel": 0
+            },
+            {
+              "note_id": 173,
+              "pitch": 42,
+              "start": 18.0,
+              "length": 0.91,
+              "velocity": 78,
+              "channel": 0
+            },
+            {
+              "note_id": 174,
+              "pitch": 33,
+              "start": 19.52,
+              "length": 0.39,
+              "velocity": 70,
+              "channel": 0
+            },
+            {
+              "note_id": 201,
+              "pitch": 35,
+              "start": 20.0,
+              "length": 1.31,
+              "velocity": 84,
+              "channel": 0
+            },
+            {
+              "note_id": 202,
+              "pitch": 42,
+              "start": 21.51,
+              "length": 0.39,
+              "velocity": 73,
+              "channel": 0
+            },
+            {
+              "note_id": 203,
+              "pitch": 35,
+              "start": 22.0,
+              "length": 0.91,
+              "velocity": 78,
+              "channel": 0
+            },
+            {
+              "note_id": 204,
+              "pitch": 39,
+              "start": 23.52,
+              "length": 0.39,
+              "velocity": 70,
+              "channel": 0
+            },
+            {
+              "note_id": 237,
+              "pitch": 40,
+              "start": 24.0,
+              "length": 1.31,
+              "velocity": 84,
+              "channel": 0
+            },
+            {
+              "note_id": 238,
+              "pitch": 47,
+              "start": 25.51,
+              "length": 0.39,
+              "velocity": 73,
+              "channel": 0
+            },
+            {
+              "note_id": 239,
+              "pitch": 40,
+              "start": 26.0,
+              "length": 0.91,
+              "velocity": 78,
+              "channel": 0
+            },
+            {
+              "note_id": 240,
+              "pitch": 43,
+              "start": 27.52,
+              "length": 0.39,
+              "velocity": 70,
+              "channel": 0
+            },
+            {
+              "note_id": 269,
+              "pitch": 45,
+              "start": 28.0,
+              "length": 1.31,
+              "velocity": 84,
+              "channel": 0
+            },
+            {
+              "note_id": 270,
+              "pitch": 40,
+              "start": 29.51,
+              "length": 0.39,
+              "velocity": 73,
+              "channel": 0
+            },
+            {
+              "note_id": 271,
+              "pitch": 45,
+              "start": 30.0,
+              "length": 0.91,
+              "velocity": 78,
+              "channel": 0
+            },
+            {
+              "note_id": 272,
+              "pitch": 42,
+              "start": 31.52,
+              "length": 0.39,
+              "velocity": 70,
+              "channel": 0
+            }
+          ],
+          "cc": []
+        },
+        {
+          "clip_id": "chorus-4",
+          "start": 40.0,
+          "length": 32.0,
+          "source_offset": 0.0,
+          "notes": [
+            {
+              "note_id": 310,
+              "pitch": 43,
+              "start": 0.0,
+              "length": 1.31,
+              "velocity": 91,
+              "channel": 0
+            },
+            {
+              "note_id": 311,
+              "pitch": 38,
+              "start": 1.51,
+              "length": 0.39,
+              "velocity": 73,
+              "channel": 0
+            },
+            {
+              "note_id": 312,
+              "pitch": 55,
+              "start": 2.0,
+              "length": 0.91,
+              "velocity": 78,
+              "channel": 0
+            },
+            {
+              "note_id": 313,
+              "pitch": 43,
+              "start": 3.52,
+              "length": 0.39,
+              "velocity": 70,
+              "channel": 0
+            },
+            {
+              "note_id": 348,
+              "pitch": 45,
+              "start": 4.0,
+              "length": 1.31,
+              "velocity": 91,
+              "channel": 0
+            },
+            {
+              "note_id": 349,
+              "pitch": 40,
+              "start": 5.51,
+              "length": 0.39,
+              "velocity": 73,
+              "channel": 0
+            },
+            {
+              "note_id": 350,
+              "pitch": 57,
+              "start": 6.0,
+              "length": 0.91,
+              "velocity": 78,
+              "channel": 0
+            },
+            {
+              "note_id": 351,
+              "pitch": 41,
+              "start": 7.52,
+              "length": 0.39,
+              "velocity": 70,
+              "channel": 0
+            },
+            {
+              "note_id": 388,
+              "pitch": 42,
+              "start": 8.0,
+              "length": 1.31,
+              "velocity": 91,
+              "channel": 0
+            },
+            {
+              "note_id": 389,
+              "pitch": 37,
+              "start": 9.51,
+              "length": 0.39,
+              "velocity": 73,
+              "channel": 0
+            },
+            {
+              "note_id": 390,
+              "pitch": 54,
+              "start": 10.0,
+              "length": 0.91,
+              "velocity": 78,
+              "channel": 0
+            },
+            {
+              "note_id": 391,
+              "pitch": 33,
+              "start": 11.52,
+              "length": 0.39,
+              "velocity": 70,
+              "channel": 0
+            },
+            {
+              "note_id": 423,
+              "pitch": 35,
+              "start": 12.0,
+              "length": 1.31,
+              "velocity": 91,
+              "channel": 0
+            },
+            {
+              "note_id": 424,
+              "pitch": 42,
+              "start": 13.51,
+              "length": 0.39,
+              "velocity": 73,
+              "channel": 0
+            },
+            {
+              "note_id": 425,
+              "pitch": 47,
+              "start": 14.0,
+              "length": 0.91,
+              "velocity": 78,
+              "channel": 0
+            },
+            {
+              "note_id": 426,
+              "pitch": 42,
+              "start": 15.52,
+              "length": 0.39,
+              "velocity": 70,
+              "channel": 0
+            },
+            {
+              "note_id": 463,
+              "pitch": 43,
+              "start": 16.0,
+              "length": 1.31,
+              "velocity": 91,
+              "channel": 0
+            },
+            {
+              "note_id": 464,
+              "pitch": 38,
+              "start": 17.51,
+              "length": 0.39,
+              "velocity": 73,
+              "channel": 0
+            },
+            {
+              "note_id": 465,
+              "pitch": 55,
+              "start": 18.0,
+              "length": 0.91,
+              "velocity": 78,
+              "channel": 0
+            },
+            {
+              "note_id": 466,
+              "pitch": 40,
+              "start": 19.52,
+              "length": 0.39,
+              "velocity": 70,
+              "channel": 0
+            },
+            {
+              "note_id": 500,
+              "pitch": 42,
+              "start": 20.0,
+              "length": 1.31,
+              "velocity": 91,
+              "channel": 0
+            },
+            {
+              "note_id": 501,
+              "pitch": 37,
+              "start": 21.51,
+              "length": 0.39,
+              "velocity": 73,
+              "channel": 0
+            },
+            {
+              "note_id": 502,
+              "pitch": 54,
+              "start": 22.0,
+              "length": 0.91,
+              "velocity": 78,
+              "channel": 0
+            },
+            {
+              "note_id": 503,
+              "pitch": 39,
+              "start": 23.52,
+              "length": 0.39,
+              "velocity": 70,
+              "channel": 0
+            },
+            {
+              "note_id": 540,
+              "pitch": 40,
+              "start": 24.0,
+              "length": 1.31,
+              "velocity": 91,
+              "channel": 0
+            },
+            {
+              "note_id": 541,
+              "pitch": 47,
+              "start": 25.51,
+              "length": 0.39,
+              "velocity": 73,
+              "channel": 0
+            },
+            {
+              "note_id": 542,
+              "pitch": 52,
+              "start": 26.0,
+              "length": 0.91,
+              "velocity": 78,
+              "channel": 0
+            },
+            {
+              "note_id": 543,
+              "pitch": 43,
+              "start": 27.52,
+              "length": 0.39,
+              "velocity": 70,
+              "channel": 0
+            },
+            {
+              "note_id": 576,
+              "pitch": 45,
+              "start": 28.0,
+              "length": 1.31,
+              "velocity": 91,
+              "channel": 0
+            },
+            {
+              "note_id": 577,
+              "pitch": 40,
+              "start": 29.51,
+              "length": 0.39,
+              "velocity": 73,
+              "channel": 0
+            },
+            {
+              "note_id": 578,
+              "pitch": 57,
+              "start": 30.0,
+              "length": 0.91,
+              "velocity": 78,
+              "channel": 0
+            },
+            {
+              "note_id": 579,
+              "pitch": 42,
+              "start": 31.52,
+              "length": 0.39,
+              "velocity": 70,
+              "channel": 0
+            }
+          ],
+          "cc": []
+        },
+        {
+          "clip_id": "outro-4",
+          "start": 72.0,
+          "length": 8.0,
+          "source_offset": 0.0,
+          "notes": [
+            {
+              "note_id": 618,
+              "pitch": 43,
+              "start": 0.0,
+              "length": 2.73,
+              "velocity": 84,
+              "channel": 0
+            },
+            {
+              "note_id": 634,
+              "pitch": 38,
+              "start": 4.0,
+              "length": 2.73,
+              "velocity": 84,
+              "channel": 0
+            }
+          ],
+          "cc": []
+        }
+      ],
+      "audio_regions": [],
+      "role": "bass",
+      "effects": [],
+      "automation": []
+    },
+    {
+      "track_id": "trk-5",
+      "name": "暮色 · 弦乐",
+      "kind": "midi",
+      "mix": {
+        "gain_db": 0.0,
+        "pan": 0.0,
+        "mute": false,
+        "solo": false
+      },
+      "sound_binding": {
+        "sound_id": "sf2.fluidr3_gm",
+        "preset_id": "gm.string_ensemble",
+        "midi_channel": 0,
+        "availability": "available",
+        "resource_digest": "74594e8f4250680adf590507a306655a299935343583256f3b722c48a1bc1cb0",
+        "catalog_revision": 0,
+        "display_name": "FluidR3 GM"
+      },
+      "notes": [],
+      "cc": [],
+      "clips": [
+        {
+          "clip_id": "intro-5",
+          "start": 0.0,
+          "length": 8.0,
+          "source_offset": 0.0,
+          "notes": [
+            {
+              "note_id": 28,
+              "pitch": 59,
+              "start": 4.02,
+              "length": 3.81,
+              "velocity": 51,
+              "channel": 0
+            },
+            {
+              "note_id": 29,
+              "pitch": 61,
+              "start": 4.02,
+              "length": 3.81,
+              "velocity": 51,
+              "channel": 0
+            }
+          ],
+          "cc": []
+        },
+        {
+          "clip_id": "verse-5",
+          "start": 8.0,
+          "length": 32.0,
+          "source_offset": 0.0,
+          "notes": [
+            {
+              "note_id": 175,
+              "pitch": 57,
+              "start": 16.02,
+              "length": 3.81,
+              "velocity": 51,
+              "channel": 0
+            },
+            {
+              "note_id": 176,
+              "pitch": 61,
+              "start": 16.02,
+              "length": 3.81,
+              "velocity": 51,
+              "channel": 0
+            },
+            {
+              "note_id": 205,
+              "pitch": 60,
+              "start": 20.02,
+              "length": 3.81,
+              "velocity": 51,
+              "channel": 0
+            },
+            {
+              "note_id": 206,
+              "pitch": 63,
+              "start": 20.02,
+              "length": 3.81,
+              "velocity": 51,
+              "channel": 0
+            },
+            {
+              "note_id": 241,
+              "pitch": 59,
+              "start": 24.02,
+              "length": 3.81,
+              "velocity": 51,
+              "channel": 0
+            },
+            {
+              "note_id": 242,
+              "pitch": 62,
+              "start": 24.02,
+              "length": 3.81,
+              "velocity": 51,
+              "channel": 0
+            },
+            {
+              "note_id": 273,
+              "pitch": 59,
+              "start": 28.02,
+              "length": 3.81,
+              "velocity": 51,
+              "channel": 0
+            },
+            {
+              "note_id": 274,
+              "pitch": 61,
+              "start": 28.02,
+              "length": 3.81,
+              "velocity": 51,
+              "channel": 0
+            }
+          ],
+          "cc": []
+        },
+        {
+          "clip_id": "chorus-5",
+          "start": 40.0,
+          "length": 32.0,
+          "source_offset": 0.0,
+          "notes": [
+            {
+              "note_id": 314,
+              "pitch": 59,
+              "start": 0.02,
+              "length": 3.81,
+              "velocity": 58,
+              "channel": 0
+            },
+            {
+              "note_id": 315,
+              "pitch": 74,
+              "start": 0.02,
+              "length": 3.81,
+              "velocity": 58,
+              "channel": 0
+            },
+            {
+              "note_id": 316,
+              "pitch": 69,
+              "start": 0.02,
+              "length": 3.81,
+              "velocity": 58,
+              "channel": 0
+            },
+            {
+              "note_id": 352,
+              "pitch": 59,
+              "start": 4.02,
+              "length": 3.81,
+              "velocity": 58,
+              "channel": 0
+            },
+            {
+              "note_id": 353,
+              "pitch": 73,
+              "start": 4.02,
+              "length": 3.81,
+              "velocity": 58,
+              "channel": 0
+            },
+            {
+              "note_id": 354,
+              "pitch": 64,
+              "start": 4.02,
+              "length": 3.81,
+              "velocity": 58,
+              "channel": 0
+            },
+            {
+              "note_id": 392,
+              "pitch": 57,
+              "start": 8.02,
+              "length": 3.81,
+              "velocity": 58,
+              "channel": 0
+            },
+            {
+              "note_id": 393,
+              "pitch": 73,
+              "start": 8.02,
+              "length": 3.81,
+              "velocity": 58,
+              "channel": 0
+            },
+            {
+              "note_id": 394,
+              "pitch": 66,
+              "start": 8.02,
+              "length": 3.81,
+              "velocity": 58,
+              "channel": 0
+            },
+            {
+              "note_id": 427,
+              "pitch": 57,
+              "start": 12.02,
+              "length": 3.81,
+              "velocity": 58,
+              "channel": 0
+            },
+            {
+              "note_id": 428,
+              "pitch": 74,
+              "start": 12.02,
+              "length": 3.81,
+              "velocity": 58,
+              "channel": 0
+            },
+            {
+              "note_id": 429,
+              "pitch": 66,
+              "start": 12.02,
+              "length": 3.81,
+              "velocity": 58,
+              "channel": 0
+            },
+            {
+              "note_id": 467,
+              "pitch": 59,
+              "start": 16.02,
+              "length": 3.81,
+              "velocity": 58,
+              "channel": 0
+            },
+            {
+              "note_id": 468,
+              "pitch": 74,
+              "start": 16.02,
+              "length": 3.81,
+              "velocity": 58,
+              "channel": 0
+            },
+            {
+              "note_id": 469,
+              "pitch": 69,
+              "start": 16.02,
+              "length": 3.81,
+              "velocity": 58,
+              "channel": 0
+            },
+            {
+              "note_id": 504,
+              "pitch": 57,
+              "start": 20.02,
+              "length": 3.81,
+              "velocity": 58,
+              "channel": 0
+            },
+            {
+              "note_id": 505,
+              "pitch": 73,
+              "start": 20.02,
+              "length": 3.81,
+              "velocity": 58,
+              "channel": 0
+            },
+            {
+              "note_id": 506,
+              "pitch": 66,
+              "start": 20.02,
+              "length": 3.81,
+              "velocity": 58,
+              "channel": 0
+            },
+            {
+              "note_id": 544,
+              "pitch": 59,
+              "start": 24.02,
+              "length": 3.81,
+              "velocity": 58,
+              "channel": 0
+            },
+            {
+              "note_id": 545,
+              "pitch": 74,
+              "start": 24.02,
+              "length": 3.81,
+              "velocity": 58,
+              "channel": 0
+            },
+            {
+              "note_id": 546,
+              "pitch": 66,
+              "start": 24.02,
+              "length": 3.81,
+              "velocity": 58,
+              "channel": 0
+            },
+            {
+              "note_id": 580,
+              "pitch": 59,
+              "start": 28.02,
+              "length": 3.81,
+              "velocity": 58,
+              "channel": 0
+            },
+            {
+              "note_id": 581,
+              "pitch": 73,
+              "start": 28.02,
+              "length": 3.81,
+              "velocity": 58,
+              "channel": 0
+            },
+            {
+              "note_id": 582,
+              "pitch": 64,
+              "start": 28.02,
+              "length": 3.81,
+              "velocity": 58,
+              "channel": 0
+            }
+          ],
+          "cc": []
+        },
+        {
+          "clip_id": "outro-5",
+          "start": 72.0,
+          "length": 8.0,
+          "source_offset": 0.0,
+          "notes": [
+            {
+              "note_id": 619,
+              "pitch": 59,
+              "start": 0.02,
+              "length": 3.81,
+              "velocity": 51,
+              "channel": 0
+            },
+            {
+              "note_id": 620,
+              "pitch": 62,
+              "start": 0.02,
+              "length": 3.81,
+              "velocity": 51,
+              "channel": 0
+            },
+            {
+              "note_id": 635,
+              "pitch": 61,
+              "start": 4.02,
+              "length": 2.6,
+              "velocity": 51,
+              "channel": 0
+            },
+            {
+              "note_id": 636,
+              "pitch": 64,
+              "start": 4.02,
+              "length": 2.6,
+              "velocity": 51,
+              "channel": 0
+            }
+          ],
+          "cc": []
+        }
+      ],
+      "audio_regions": [],
+      "role": "strings",
+      "effects": [],
+      "automation": []
+    },
+    {
+      "track_id": "trk-6",
+      "name": "回声 · 钢琴",
+      "kind": "midi",
+      "mix": {
+        "gain_db": 0.0,
+        "pan": 0.0,
+        "mute": false,
+        "solo": false
+      },
+      "sound_binding": {
+        "sound_id": "sf2.fluidr3_gm",
+        "preset_id": "gm.piano",
+        "midi_channel": 0,
+        "availability": "available",
+        "resource_digest": "74594e8f4250680adf590507a306655a299935343583256f3b722c48a1bc1cb0",
+        "catalog_revision": 0,
+        "display_name": "FluidR3 GM"
+      },
+      "notes": [],
+      "cc": [],
+      "clips": [
+        {
+          "clip_id": "intro-6",
+          "start": 0.0,
+          "length": 8.0,
+          "source_offset": 0.0,
+          "notes": [
+            {
+              "note_id": 1,
+              "pitch": 74,
+              "start": 0.0,
+              "length": 0.72,
+              "velocity": 84,
+              "channel": 0
+            },
+            {
+              "note_id": 2,
+              "pitch": 78,
+              "start": 1.0,
+              "length": 0.42,
+              "velocity": 81,
+              "channel": 0
+            },
+            {
+              "note_id": 3,
+              "pitch": 81,
+              "start": 1.5,
+              "length": 1.15,
+              "velocity": 82,
+              "channel": 0
+            },
+            {
+              "note_id": 4,
+              "pitch": 78,
+              "start": 3.0,
+              "length": 0.41,
+              "velocity": 75,
+              "channel": 0
+            },
+            {
+              "note_id": 5,
+              "pitch": 76,
+              "start": 3.5,
+              "length": 0.4,
+              "velocity": 72,
+              "channel": 0
+            },
+            {
+              "note_id": 16,
+              "pitch": 73,
+              "start": 4.0,
+              "length": 1.3,
+              "velocity": 88,
+              "channel": 0
+            },
+            {
+              "note_id": 17,
+              "pitch": 71,
+              "start": 5.5,
+              "length": 0.42,
+              "velocity": 81,
+              "channel": 0
+            },
+            {
+              "note_id": 18,
+              "pitch": 69,
+              "start": 6.0,
+              "length": 1.4,
+              "velocity": 82,
+              "channel": 0
+            }
+          ],
+          "cc": []
+        },
+        {
+          "clip_id": "chorus-6",
+          "start": 40.0,
+          "length": 32.0,
+          "source_offset": 0.0,
+          "notes": [
+            {
+              "note_id": 294,
+              "pitch": 67,
+              "start": 0.012,
+              "length": 0.6900000000000001,
+              "velocity": 79,
+              "channel": 0
+            },
+            {
+              "note_id": 297,
+              "pitch": 69,
+              "start": 1.512,
+              "length": 1.0856,
+              "velocity": 79,
+              "channel": 0
+            },
+            {
+              "note_id": 333,
+              "pitch": 64,
+              "start": 4.012,
+              "length": 0.8188000000000001,
+              "velocity": 79,
+              "channel": 0
+            },
+            {
+              "note_id": 337,
+              "pitch": 69,
+              "start": 6.012,
+              "length": 1.1776,
+              "velocity": 79,
+              "channel": 0
+            },
+            {
+              "note_id": 373,
+              "pitch": 73,
+              "start": 8.012,
+              "length": 1.2052,
+              "velocity": 79,
+              "channel": 0
+            },
+            {
+              "note_id": 410,
+              "pitch": 62,
+              "start": 12.012,
+              "length": 1.3064,
+              "velocity": 79,
+              "channel": 0
+            },
+            {
+              "note_id": 413,
+              "pitch": 59,
+              "start": 14.012,
+              "length": 1.518,
+              "velocity": 79,
+              "channel": 0
+            },
+            {
+              "note_id": 448,
+              "pitch": 67,
+              "start": 16.012,
+              "length": 0.7728,
+              "velocity": 79,
+              "channel": 0
+            },
+            {
+              "note_id": 451,
+              "pitch": 69,
+              "start": 17.512,
+              "length": 1.058,
+              "velocity": 79,
+              "channel": 0
+            },
+            {
+              "note_id": 486,
+              "pitch": 69,
+              "start": 20.012,
+              "length": 0.7544,
+              "velocity": 79,
+              "channel": 0
+            },
+            {
+              "note_id": 490,
+              "pitch": 61,
+              "start": 22.512,
+              "length": 1.1224,
+              "velocity": 79,
+              "channel": 0
+            },
+            {
+              "note_id": 525,
+              "pitch": 64,
+              "start": 24.012,
+              "length": 0.4048,
+              "velocity": 79,
+              "channel": 0
+            },
+            {
+              "note_id": 562,
+              "pitch": 64,
+              "start": 28.012,
+              "length": 1.2052,
+              "velocity": 79,
+              "channel": 0
+            }
+          ],
+          "cc": []
+        },
+        {
+          "clip_id": "outro-6",
+          "start": 72.0,
+          "length": 8.0,
+          "source_offset": 0.0,
+          "notes": [
+            {
+              "note_id": 603,
+              "pitch": 74,
+              "start": 0.0,
+              "length": 0.74,
+              "velocity": 84,
+              "channel": 0
+            },
+            {
+              "note_id": 604,
+              "pitch": 78,
+              "start": 1.0,
+              "length": 0.42,
+              "velocity": 81,
+              "channel": 0
+            },
+            {
+              "note_id": 605,
+              "pitch": 81,
+              "start": 1.5,
+              "length": 1.11,
+              "velocity": 82,
+              "channel": 0
+            },
+            {
+              "note_id": 606,
+              "pitch": 78,
+              "start": 3.0,
+              "length": 0.42,
+              "velocity": 75,
+              "channel": 0
+            },
+            {
+              "note_id": 607,
+              "pitch": 76,
+              "start": 3.5,
+              "length": 0.41,
+              "velocity": 72,
+              "channel": 0
+            },
+            {
+              "note_id": 625,
+              "pitch": 74,
+              "start": 4.0,
+              "length": 2.54,
+              "velocity": 88,
+              "channel": 0
+            }
+          ],
+          "cc": []
+        }
+      ],
+      "audio_regions": [],
+      "role": "piano",
+      "effects": [],
+      "automation": []
+    },
+    {
+      "track_id": "trk-7",
+      "name": "飞鸟 · 拨奏",
+      "kind": "midi",
+      "mix": {
+        "gain_db": 0.0,
+        "pan": 0.0,
+        "mute": false,
+        "solo": false
+      },
+      "sound_binding": {
+        "sound_id": "sf2.fluidr3_gm",
+        "preset_id": "gm.pizzicato_strings",
+        "midi_channel": 0,
+        "availability": "available",
+        "resource_digest": "74594e8f4250680adf590507a306655a299935343583256f3b722c48a1bc1cb0",
+        "catalog_revision": 0,
+        "display_name": "FluidR3 GM"
+      },
+      "notes": [],
+      "cc": [],
+      "clips": [
+        {
+          "clip_id": "verse-7",
+          "start": 8.0,
+          "length": 32.0,
+          "source_offset": 0.0,
+          "notes": [
+            {
+              "note_id": 80,
+              "pitch": 69,
+              "start": 6.51,
+              "length": 0.31,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 81,
+              "pitch": 74,
+              "start": 7.01,
+              "length": 0.31,
+              "velocity": 72,
+              "channel": 0
+            },
+            {
+              "note_id": 82,
+              "pitch": 78,
+              "start": 7.51,
+              "length": 0.31,
+              "velocity": 76,
+              "channel": 0
+            },
+            {
+              "note_id": 142,
+              "pitch": 71,
+              "start": 14.51,
+              "length": 0.31,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 143,
+              "pitch": 73,
+              "start": 15.01,
+              "length": 0.31,
+              "velocity": 72,
+              "channel": 0
+            },
+            {
+              "note_id": 144,
+              "pitch": 76,
+              "start": 15.51,
+              "length": 0.31,
+              "velocity": 76,
+              "channel": 0
+            },
+            {
+              "note_id": 207,
+              "pitch": 72,
+              "start": 22.51,
+              "length": 0.31,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 208,
+              "pitch": 75,
+              "start": 23.01,
+              "length": 0.31,
+              "velocity": 72,
+              "channel": 0
+            },
+            {
+              "note_id": 209,
+              "pitch": 78,
+              "start": 23.51,
+              "length": 0.31,
+              "velocity": 76,
+              "channel": 0
+            },
+            {
+              "note_id": 275,
+              "pitch": 71,
+              "start": 30.51,
+              "length": 0.31,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 276,
+              "pitch": 73,
+              "start": 31.01,
+              "length": 0.31,
+              "velocity": 72,
+              "channel": 0
+            },
+            {
+              "note_id": 277,
+              "pitch": 76,
+              "start": 31.51,
+              "length": 0.31,
+              "velocity": 76,
+              "channel": 0
+            }
+          ],
+          "cc": []
+        },
+        {
+          "clip_id": "chorus-7",
+          "start": 40.0,
+          "length": 32.0,
+          "source_offset": 0.0,
+          "notes": [
+            {
+              "note_id": 355,
+              "pitch": 71,
+              "start": 6.51,
+              "length": 0.31,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 356,
+              "pitch": 73,
+              "start": 7.01,
+              "length": 0.31,
+              "velocity": 72,
+              "channel": 0
+            },
+            {
+              "note_id": 357,
+              "pitch": 76,
+              "start": 7.51,
+              "length": 0.31,
+              "velocity": 76,
+              "channel": 0
+            },
+            {
+              "note_id": 430,
+              "pitch": 69,
+              "start": 14.51,
+              "length": 0.31,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 431,
+              "pitch": 74,
+              "start": 15.01,
+              "length": 0.31,
+              "velocity": 72,
+              "channel": 0
+            },
+            {
+              "note_id": 432,
+              "pitch": 78,
+              "start": 15.51,
+              "length": 0.31,
+              "velocity": 76,
+              "channel": 0
+            },
+            {
+              "note_id": 507,
+              "pitch": 69,
+              "start": 22.51,
+              "length": 0.31,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 508,
+              "pitch": 73,
+              "start": 23.01,
+              "length": 0.31,
+              "velocity": 72,
+              "channel": 0
+            },
+            {
+              "note_id": 509,
+              "pitch": 78,
+              "start": 23.51,
+              "length": 0.31,
+              "velocity": 76,
+              "channel": 0
+            },
+            {
+              "note_id": 583,
+              "pitch": 71,
+              "start": 30.51,
+              "length": 0.31,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 584,
+              "pitch": 73,
+              "start": 31.01,
+              "length": 0.31,
+              "velocity": 72,
+              "channel": 0
+            },
+            {
+              "note_id": 585,
+              "pitch": 76,
+              "start": 31.51,
+              "length": 0.31,
+              "velocity": 76,
+              "channel": 0
+            }
+          ],
+          "cc": []
+        },
+        {
+          "clip_id": "outro-7",
+          "start": 72.0,
+          "length": 8.0,
+          "source_offset": 0.0,
+          "notes": [
+            {
+              "note_id": 621,
+              "pitch": 71,
+              "start": 2.51,
+              "length": 0.31,
+              "velocity": 68,
+              "channel": 0
+            },
+            {
+              "note_id": 622,
+              "pitch": 74,
+              "start": 3.01,
+              "length": 0.31,
+              "velocity": 72,
+              "channel": 0
+            },
+            {
+              "note_id": 623,
+              "pitch": 81,
+              "start": 3.51,
+              "length": 0.31,
+              "velocity": 76,
+              "channel": 0
+            }
+          ],
+          "cc": []
+        }
+      ],
+      "audio_regions": [],
+      "role": "countermelody",
+      "effects": [],
+      "automation": []
+    },
+    {
+      "track_id": "trk-8",
+      "name": "律动 · 鼓组",
+      "kind": "midi",
+      "mix": {
+        "gain_db": 0.0,
+        "pan": 0.0,
+        "mute": false,
+        "solo": false
+      },
+      "sound_binding": {
+        "sound_id": "sf2.fluidr3_gm",
+        "preset_id": "gm.drums_standard",
+        "midi_channel": 9,
+        "availability": "available",
+        "resource_digest": "74594e8f4250680adf590507a306655a299935343583256f3b722c48a1bc1cb0",
+        "catalog_revision": 0,
+        "display_name": "FluidR3 GM"
+      },
+      "notes": [],
+      "cc": [],
+      "clips": [
+        {
+          "clip_id": "intro-8",
+          "start": 0.0,
+          "length": 8.0,
+          "source_offset": 0.0,
+          "notes": [
+            {
+              "note_id": 30,
+              "pitch": 37,
+              "start": 6.5,
+              "length": 0.13,
+              "velocity": 54,
+              "channel": 9
+            },
+            {
+              "note_id": 31,
+              "pitch": 37,
+              "start": 7.0,
+              "length": 0.13,
+              "velocity": 61,
+              "channel": 9
+            },
+            {
+              "note_id": 32,
+              "pitch": 42,
+              "start": 7.5,
+              "length": 0.13,
+              "velocity": 68,
+              "channel": 9
+            }
+          ],
+          "cc": []
+        },
+        {
+          "clip_id": "verse-8",
+          "start": 8.0,
+          "length": 32.0,
+          "source_offset": 0.0,
+          "notes": [
+            {
+              "note_id": 51,
+              "pitch": 42,
+              "start": 0.0,
+              "length": 0.16,
+              "velocity": 55,
+              "channel": 9
+            },
+            {
+              "note_id": 59,
+              "pitch": 36,
+              "start": 0.0,
+              "length": 0.19,
+              "velocity": 88,
+              "channel": 9
+            },
+            {
+              "note_id": 52,
+              "pitch": 42,
+              "start": 0.522,
+              "length": 0.16,
+              "velocity": 37,
+              "channel": 9
+            },
+            {
+              "note_id": 53,
+              "pitch": 42,
+              "start": 1.0,
+              "length": 0.16,
+              "velocity": 48,
+              "channel": 9
+            },
+            {
+              "note_id": 61,
+              "pitch": 37,
+              "start": 1.015,
+              "length": 0.16,
+              "velocity": 74,
+              "channel": 9
+            },
+            {
+              "note_id": 54,
+              "pitch": 42,
+              "start": 1.522,
+              "length": 0.16,
+              "velocity": 40,
+              "channel": 9
+            },
+            {
+              "note_id": 55,
+              "pitch": 42,
+              "start": 2.0,
+              "length": 0.16,
+              "velocity": 59,
+              "channel": 9
+            },
+            {
+              "note_id": 60,
+              "pitch": 36,
+              "start": 2.5,
+              "length": 0.19,
+              "velocity": 76,
+              "channel": 9
+            },
+            {
+              "note_id": 56,
+              "pitch": 42,
+              "start": 2.522,
+              "length": 0.16,
+              "velocity": 38,
+              "channel": 9
+            },
+            {
+              "note_id": 57,
+              "pitch": 42,
+              "start": 3.0,
+              "length": 0.16,
+              "velocity": 45,
+              "channel": 9
+            },
+            {
+              "note_id": 62,
+              "pitch": 37,
+              "start": 3.015,
+              "length": 0.16,
+              "velocity": 74,
+              "channel": 9
+            },
+            {
+              "note_id": 58,
+              "pitch": 42,
+              "start": 3.522,
+              "length": 0.16,
+              "velocity": 43,
+              "channel": 9
+            },
+            {
+              "note_id": 83,
+              "pitch": 42,
+              "start": 4.0,
+              "length": 0.16,
+              "velocity": 55,
+              "channel": 9
+            },
+            {
+              "note_id": 91,
+              "pitch": 36,
+              "start": 4.0,
+              "length": 0.19,
+              "velocity": 88,
+              "channel": 9
+            },
+            {
+              "note_id": 84,
+              "pitch": 42,
+              "start": 4.522,
+              "length": 0.16,
+              "velocity": 37,
+              "channel": 9
+            },
+            {
+              "note_id": 85,
+              "pitch": 42,
+              "start": 5.0,
+              "length": 0.16,
+              "velocity": 48,
+              "channel": 9
+            },
+            {
+              "note_id": 93,
+              "pitch": 37,
+              "start": 5.015,
+              "length": 0.16,
+              "velocity": 74,
+              "channel": 9
+            },
+            {
+              "note_id": 86,
+              "pitch": 42,
+              "start": 5.522,
+              "length": 0.16,
+              "velocity": 40,
+              "channel": 9
+            },
+            {
+              "note_id": 87,
+              "pitch": 42,
+              "start": 6.0,
+              "length": 0.16,
+              "velocity": 59,
+              "channel": 9
+            },
+            {
+              "note_id": 92,
+              "pitch": 36,
+              "start": 6.5,
+              "length": 0.19,
+              "velocity": 76,
+              "channel": 9
+            },
+            {
+              "note_id": 88,
+              "pitch": 42,
+              "start": 6.522,
+              "length": 0.16,
+              "velocity": 38,
+              "channel": 9
+            },
+            {
+              "note_id": 89,
+              "pitch": 42,
+              "start": 7.0,
+              "length": 0.16,
+              "velocity": 45,
+              "channel": 9
+            },
+            {
+              "note_id": 94,
+              "pitch": 37,
+              "start": 7.015,
+              "length": 0.16,
+              "velocity": 74,
+              "channel": 9
+            },
+            {
+              "note_id": 90,
+              "pitch": 42,
+              "start": 7.522,
+              "length": 0.16,
+              "velocity": 43,
+              "channel": 9
+            },
+            {
+              "note_id": 114,
+              "pitch": 42,
+              "start": 8.0,
+              "length": 0.16,
+              "velocity": 55,
+              "channel": 9
+            },
+            {
+              "note_id": 122,
+              "pitch": 36,
+              "start": 8.0,
+              "length": 0.19,
+              "velocity": 88,
+              "channel": 9
+            },
+            {
+              "note_id": 115,
+              "pitch": 42,
+              "start": 8.522,
+              "length": 0.16,
+              "velocity": 37,
+              "channel": 9
+            },
+            {
+              "note_id": 116,
+              "pitch": 42,
+              "start": 9.0,
+              "length": 0.16,
+              "velocity": 48,
+              "channel": 9
+            },
+            {
+              "note_id": 124,
+              "pitch": 37,
+              "start": 9.015,
+              "length": 0.16,
+              "velocity": 74,
+              "channel": 9
+            },
+            {
+              "note_id": 117,
+              "pitch": 42,
+              "start": 9.522,
+              "length": 0.16,
+              "velocity": 40,
+              "channel": 9
+            },
+            {
+              "note_id": 118,
+              "pitch": 42,
+              "start": 10.0,
+              "length": 0.16,
+              "velocity": 59,
+              "channel": 9
+            },
+            {
+              "note_id": 123,
+              "pitch": 36,
+              "start": 10.5,
+              "length": 0.19,
+              "velocity": 76,
+              "channel": 9
+            },
+            {
+              "note_id": 119,
+              "pitch": 42,
+              "start": 10.522,
+              "length": 0.16,
+              "velocity": 38,
+              "channel": 9
+            },
+            {
+              "note_id": 120,
+              "pitch": 42,
+              "start": 11.0,
+              "length": 0.16,
+              "velocity": 45,
+              "channel": 9
+            },
+            {
+              "note_id": 125,
+              "pitch": 37,
+              "start": 11.015,
+              "length": 0.16,
+              "velocity": 74,
+              "channel": 9
+            },
+            {
+              "note_id": 121,
+              "pitch": 42,
+              "start": 11.522,
+              "length": 0.16,
+              "velocity": 43,
+              "channel": 9
+            },
+            {
+              "note_id": 145,
+              "pitch": 42,
+              "start": 12.0,
+              "length": 0.16,
+              "velocity": 55,
+              "channel": 9
+            },
+            {
+              "note_id": 153,
+              "pitch": 36,
+              "start": 12.0,
+              "length": 0.19,
+              "velocity": 88,
+              "channel": 9
+            },
+            {
+              "note_id": 146,
+              "pitch": 42,
+              "start": 12.522,
+              "length": 0.16,
+              "velocity": 37,
+              "channel": 9
+            },
+            {
+              "note_id": 147,
+              "pitch": 42,
+              "start": 13.0,
+              "length": 0.16,
+              "velocity": 48,
+              "channel": 9
+            },
+            {
+              "note_id": 155,
+              "pitch": 37,
+              "start": 13.015,
+              "length": 0.16,
+              "velocity": 74,
+              "channel": 9
+            },
+            {
+              "note_id": 148,
+              "pitch": 42,
+              "start": 13.522,
+              "length": 0.16,
+              "velocity": 40,
+              "channel": 9
+            },
+            {
+              "note_id": 149,
+              "pitch": 42,
+              "start": 14.0,
+              "length": 0.16,
+              "velocity": 59,
+              "channel": 9
+            },
+            {
+              "note_id": 154,
+              "pitch": 36,
+              "start": 14.5,
+              "length": 0.19,
+              "velocity": 76,
+              "channel": 9
+            },
+            {
+              "note_id": 150,
+              "pitch": 42,
+              "start": 14.522,
+              "length": 0.16,
+              "velocity": 38,
+              "channel": 9
+            },
+            {
+              "note_id": 151,
+              "pitch": 42,
+              "start": 15.0,
+              "length": 0.16,
+              "velocity": 45,
+              "channel": 9
+            },
+            {
+              "note_id": 156,
+              "pitch": 37,
+              "start": 15.015,
+              "length": 0.16,
+              "velocity": 74,
+              "channel": 9
+            },
+            {
+              "note_id": 152,
+              "pitch": 42,
+              "start": 15.522,
+              "length": 0.16,
+              "velocity": 43,
+              "channel": 9
+            },
+            {
+              "note_id": 177,
+              "pitch": 42,
+              "start": 16.0,
+              "length": 0.16,
+              "velocity": 55,
+              "channel": 9
+            },
+            {
+              "note_id": 185,
+              "pitch": 36,
+              "start": 16.0,
+              "length": 0.19,
+              "velocity": 88,
+              "channel": 9
+            },
+            {
+              "note_id": 178,
+              "pitch": 42,
+              "start": 16.522,
+              "length": 0.16,
+              "velocity": 37,
+              "channel": 9
+            },
+            {
+              "note_id": 179,
+              "pitch": 42,
+              "start": 17.0,
+              "length": 0.16,
+              "velocity": 48,
+              "channel": 9
+            },
+            {
+              "note_id": 187,
+              "pitch": 37,
+              "start": 17.015,
+              "length": 0.16,
+              "velocity": 74,
+              "channel": 9
+            },
+            {
+              "note_id": 180,
+              "pitch": 42,
+              "start": 17.522,
+              "length": 0.16,
+              "velocity": 40,
+              "channel": 9
+            },
+            {
+              "note_id": 181,
+              "pitch": 42,
+              "start": 18.0,
+              "length": 0.16,
+              "velocity": 59,
+              "channel": 9
+            },
+            {
+              "note_id": 186,
+              "pitch": 36,
+              "start": 18.5,
+              "length": 0.19,
+              "velocity": 76,
+              "channel": 9
+            },
+            {
+              "note_id": 182,
+              "pitch": 42,
+              "start": 18.522,
+              "length": 0.16,
+              "velocity": 38,
+              "channel": 9
+            },
+            {
+              "note_id": 183,
+              "pitch": 42,
+              "start": 19.0,
+              "length": 0.16,
+              "velocity": 45,
+              "channel": 9
+            },
+            {
+              "note_id": 188,
+              "pitch": 37,
+              "start": 19.015,
+              "length": 0.16,
+              "velocity": 74,
+              "channel": 9
+            },
+            {
+              "note_id": 184,
+              "pitch": 42,
+              "start": 19.522,
+              "length": 0.16,
+              "velocity": 43,
+              "channel": 9
+            },
+            {
+              "note_id": 210,
+              "pitch": 42,
+              "start": 20.0,
+              "length": 0.16,
+              "velocity": 55,
+              "channel": 9
+            },
+            {
+              "note_id": 218,
+              "pitch": 36,
+              "start": 20.0,
+              "length": 0.19,
+              "velocity": 88,
+              "channel": 9
+            },
+            {
+              "note_id": 211,
+              "pitch": 42,
+              "start": 20.522,
+              "length": 0.16,
+              "velocity": 37,
+              "channel": 9
+            },
+            {
+              "note_id": 212,
+              "pitch": 42,
+              "start": 21.0,
+              "length": 0.16,
+              "velocity": 48,
+              "channel": 9
+            },
+            {
+              "note_id": 220,
+              "pitch": 37,
+              "start": 21.015,
+              "length": 0.16,
+              "velocity": 74,
+              "channel": 9
+            },
+            {
+              "note_id": 213,
+              "pitch": 42,
+              "start": 21.522,
+              "length": 0.16,
+              "velocity": 40,
+              "channel": 9
+            },
+            {
+              "note_id": 214,
+              "pitch": 42,
+              "start": 22.0,
+              "length": 0.16,
+              "velocity": 59,
+              "channel": 9
+            },
+            {
+              "note_id": 219,
+              "pitch": 36,
+              "start": 22.5,
+              "length": 0.19,
+              "velocity": 76,
+              "channel": 9
+            },
+            {
+              "note_id": 215,
+              "pitch": 42,
+              "start": 22.522,
+              "length": 0.16,
+              "velocity": 38,
+              "channel": 9
+            },
+            {
+              "note_id": 216,
+              "pitch": 42,
+              "start": 23.0,
+              "length": 0.16,
+              "velocity": 45,
+              "channel": 9
+            },
+            {
+              "note_id": 221,
+              "pitch": 37,
+              "start": 23.015,
+              "length": 0.16,
+              "velocity": 74,
+              "channel": 9
+            },
+            {
+              "note_id": 217,
+              "pitch": 42,
+              "start": 23.522,
+              "length": 0.16,
+              "velocity": 43,
+              "channel": 9
+            },
+            {
+              "note_id": 243,
+              "pitch": 42,
+              "start": 24.0,
+              "length": 0.16,
+              "velocity": 55,
+              "channel": 9
+            },
+            {
+              "note_id": 251,
+              "pitch": 36,
+              "start": 24.0,
+              "length": 0.19,
+              "velocity": 88,
+              "channel": 9
+            },
+            {
+              "note_id": 244,
+              "pitch": 42,
+              "start": 24.522,
+              "length": 0.16,
+              "velocity": 37,
+              "channel": 9
+            },
+            {
+              "note_id": 245,
+              "pitch": 42,
+              "start": 25.0,
+              "length": 0.16,
+              "velocity": 48,
+              "channel": 9
+            },
+            {
+              "note_id": 253,
+              "pitch": 37,
+              "start": 25.015,
+              "length": 0.16,
+              "velocity": 74,
+              "channel": 9
+            },
+            {
+              "note_id": 246,
+              "pitch": 42,
+              "start": 25.522,
+              "length": 0.16,
+              "velocity": 40,
+              "channel": 9
+            },
+            {
+              "note_id": 247,
+              "pitch": 42,
+              "start": 26.0,
+              "length": 0.16,
+              "velocity": 59,
+              "channel": 9
+            },
+            {
+              "note_id": 252,
+              "pitch": 36,
+              "start": 26.5,
+              "length": 0.19,
+              "velocity": 76,
+              "channel": 9
+            },
+            {
+              "note_id": 248,
+              "pitch": 42,
+              "start": 26.522,
+              "length": 0.16,
+              "velocity": 38,
+              "channel": 9
+            },
+            {
+              "note_id": 249,
+              "pitch": 42,
+              "start": 27.0,
+              "length": 0.16,
+              "velocity": 45,
+              "channel": 9
+            },
+            {
+              "note_id": 254,
+              "pitch": 37,
+              "start": 27.015,
+              "length": 0.16,
+              "velocity": 74,
+              "channel": 9
+            },
+            {
+              "note_id": 250,
+              "pitch": 42,
+              "start": 27.522,
+              "length": 0.16,
+              "velocity": 43,
+              "channel": 9
+            },
+            {
+              "note_id": 278,
+              "pitch": 42,
+              "start": 28.0,
+              "length": 0.16,
+              "velocity": 55,
+              "channel": 9
+            },
+            {
+              "note_id": 286,
+              "pitch": 36,
+              "start": 28.0,
+              "length": 0.19,
+              "velocity": 88,
+              "channel": 9
+            },
+            {
+              "note_id": 279,
+              "pitch": 42,
+              "start": 28.522,
+              "length": 0.16,
+              "velocity": 37,
+              "channel": 9
+            },
+            {
+              "note_id": 280,
+              "pitch": 42,
+              "start": 29.0,
+              "length": 0.16,
+              "velocity": 48,
+              "channel": 9
+            },
+            {
+              "note_id": 288,
+              "pitch": 37,
+              "start": 29.015,
+              "length": 0.16,
+              "velocity": 74,
+              "channel": 9
+            },
+            {
+              "note_id": 281,
+              "pitch": 42,
+              "start": 29.522,
+              "length": 0.16,
+              "velocity": 40,
+              "channel": 9
+            },
+            {
+              "note_id": 282,
+              "pitch": 42,
+              "start": 30.0,
+              "length": 0.16,
+              "velocity": 59,
+              "channel": 9
+            },
+            {
+              "note_id": 287,
+              "pitch": 36,
+              "start": 30.5,
+              "length": 0.19,
+              "velocity": 76,
+              "channel": 9
+            },
+            {
+              "note_id": 283,
+              "pitch": 42,
+              "start": 30.522,
+              "length": 0.16,
+              "velocity": 38,
+              "channel": 9
+            },
+            {
+              "note_id": 284,
+              "pitch": 42,
+              "start": 31.0,
+              "length": 0.16,
+              "velocity": 45,
+              "channel": 9
+            },
+            {
+              "note_id": 289,
+              "pitch": 37,
+              "start": 31.015,
+              "length": 0.16,
+              "velocity": 74,
+              "channel": 9
+            },
+            {
+              "note_id": 290,
+              "pitch": 50,
+              "start": 31.25,
+              "length": 0.17,
+              "velocity": 69,
+              "channel": 9
+            },
+            {
+              "note_id": 291,
+              "pitch": 47,
+              "start": 31.5,
+              "length": 0.17,
+              "velocity": 76,
+              "channel": 9
+            },
+            {
+              "note_id": 285,
+              "pitch": 42,
+              "start": 31.522,
+              "length": 0.16,
+              "velocity": 43,
+              "channel": 9
+            },
+            {
+              "note_id": 292,
+              "pitch": 45,
+              "start": 31.75,
+              "length": 0.17,
+              "velocity": 83,
+              "channel": 9
+            }
+          ],
+          "cc": []
+        },
+        {
+          "clip_id": "chorus-8",
+          "start": 40.0,
+          "length": 32.0,
+          "source_offset": 0.0,
+          "notes": [
+            {
+              "note_id": 317,
+              "pitch": 42,
+              "start": 0.0,
+              "length": 0.16,
+              "velocity": 63,
+              "channel": 9
+            },
+            {
+              "note_id": 325,
+              "pitch": 36,
+              "start": 0.0,
+              "length": 0.19,
+              "velocity": 88,
+              "channel": 9
+            },
+            {
+              "note_id": 331,
+              "pitch": 49,
+              "start": 0.0,
+              "length": 0.53,
+              "velocity": 69,
+              "channel": 9
+            },
+            {
+              "note_id": 318,
+              "pitch": 42,
+              "start": 0.522,
+              "length": 0.16,
+              "velocity": 45,
+              "channel": 9
+            },
+            {
+              "note_id": 319,
+              "pitch": 42,
+              "start": 1.0,
+              "length": 0.16,
+              "velocity": 56,
+              "channel": 9
+            },
+            {
+              "note_id": 329,
+              "pitch": 38,
+              "start": 1.015,
+              "length": 0.16,
+              "velocity": 82,
+              "channel": 9
+            },
+            {
+              "note_id": 326,
+              "pitch": 36,
+              "start": 1.5,
+              "length": 0.19,
+              "velocity": 76,
+              "channel": 9
+            },
+            {
+              "note_id": 320,
+              "pitch": 42,
+              "start": 1.522,
+              "length": 0.16,
+              "velocity": 48,
+              "channel": 9
+            },
+            {
+              "note_id": 321,
+              "pitch": 42,
+              "start": 2.0,
+              "length": 0.16,
+              "velocity": 67,
+              "channel": 9
+            },
+            {
+              "note_id": 327,
+              "pitch": 36,
+              "start": 2.0,
+              "length": 0.19,
+              "velocity": 76,
+              "channel": 9
+            },
+            {
+              "note_id": 322,
+              "pitch": 42,
+              "start": 2.522,
+              "length": 0.16,
+              "velocity": 46,
+              "channel": 9
+            },
+            {
+              "note_id": 328,
+              "pitch": 36,
+              "start": 2.75,
+              "length": 0.19,
+              "velocity": 76,
+              "channel": 9
+            },
+            {
+              "note_id": 323,
+              "pitch": 42,
+              "start": 3.0,
+              "length": 0.16,
+              "velocity": 53,
+              "channel": 9
+            },
+            {
+              "note_id": 330,
+              "pitch": 38,
+              "start": 3.015,
+              "length": 0.16,
+              "velocity": 82,
+              "channel": 9
+            },
+            {
+              "note_id": 324,
+              "pitch": 46,
+              "start": 3.522,
+              "length": 0.16,
+              "velocity": 51,
+              "channel": 9
+            },
+            {
+              "note_id": 358,
+              "pitch": 42,
+              "start": 4.0,
+              "length": 0.16,
+              "velocity": 63,
+              "channel": 9
+            },
+            {
+              "note_id": 366,
+              "pitch": 36,
+              "start": 4.0,
+              "length": 0.19,
+              "velocity": 88,
+              "channel": 9
+            },
+            {
+              "note_id": 359,
+              "pitch": 42,
+              "start": 4.522,
+              "length": 0.16,
+              "velocity": 45,
+              "channel": 9
+            },
+            {
+              "note_id": 360,
+              "pitch": 42,
+              "start": 5.0,
+              "length": 0.16,
+              "velocity": 56,
+              "channel": 9
+            },
+            {
+              "note_id": 370,
+              "pitch": 38,
+              "start": 5.015,
+              "length": 0.16,
+              "velocity": 82,
+              "channel": 9
+            },
+            {
+              "note_id": 367,
+              "pitch": 36,
+              "start": 5.5,
+              "length": 0.19,
+              "velocity": 76,
+              "channel": 9
+            },
+            {
+              "note_id": 361,
+              "pitch": 42,
+              "start": 5.522,
+              "length": 0.16,
+              "velocity": 48,
+              "channel": 9
+            },
+            {
+              "note_id": 362,
+              "pitch": 42,
+              "start": 6.0,
+              "length": 0.16,
+              "velocity": 67,
+              "channel": 9
+            },
+            {
+              "note_id": 368,
+              "pitch": 36,
+              "start": 6.0,
+              "length": 0.19,
+              "velocity": 76,
+              "channel": 9
+            },
+            {
+              "note_id": 363,
+              "pitch": 42,
+              "start": 6.522,
+              "length": 0.16,
+              "velocity": 46,
+              "channel": 9
+            },
+            {
+              "note_id": 369,
+              "pitch": 36,
+              "start": 6.75,
+              "length": 0.19,
+              "velocity": 76,
+              "channel": 9
+            },
+            {
+              "note_id": 364,
+              "pitch": 42,
+              "start": 7.0,
+              "length": 0.16,
+              "velocity": 53,
+              "channel": 9
+            },
+            {
+              "note_id": 371,
+              "pitch": 38,
+              "start": 7.015,
+              "length": 0.16,
+              "velocity": 82,
+              "channel": 9
+            },
+            {
+              "note_id": 365,
+              "pitch": 46,
+              "start": 7.522,
+              "length": 0.16,
+              "velocity": 51,
+              "channel": 9
+            },
+            {
+              "note_id": 395,
+              "pitch": 42,
+              "start": 8.0,
+              "length": 0.16,
+              "velocity": 63,
+              "channel": 9
+            },
+            {
+              "note_id": 403,
+              "pitch": 36,
+              "start": 8.0,
+              "length": 0.19,
+              "velocity": 88,
+              "channel": 9
+            },
+            {
+              "note_id": 396,
+              "pitch": 42,
+              "start": 8.522,
+              "length": 0.16,
+              "velocity": 45,
+              "channel": 9
+            },
+            {
+              "note_id": 397,
+              "pitch": 42,
+              "start": 9.0,
+              "length": 0.16,
+              "velocity": 56,
+              "channel": 9
+            },
+            {
+              "note_id": 407,
+              "pitch": 38,
+              "start": 9.015,
+              "length": 0.16,
+              "velocity": 82,
+              "channel": 9
+            },
+            {
+              "note_id": 404,
+              "pitch": 36,
+              "start": 9.5,
+              "length": 0.19,
+              "velocity": 76,
+              "channel": 9
+            },
+            {
+              "note_id": 398,
+              "pitch": 42,
+              "start": 9.522,
+              "length": 0.16,
+              "velocity": 48,
+              "channel": 9
+            },
+            {
+              "note_id": 399,
+              "pitch": 42,
+              "start": 10.0,
+              "length": 0.16,
+              "velocity": 67,
+              "channel": 9
+            },
+            {
+              "note_id": 405,
+              "pitch": 36,
+              "start": 10.0,
+              "length": 0.19,
+              "velocity": 76,
+              "channel": 9
+            },
+            {
+              "note_id": 400,
+              "pitch": 42,
+              "start": 10.522,
+              "length": 0.16,
+              "velocity": 46,
+              "channel": 9
+            },
+            {
+              "note_id": 406,
+              "pitch": 36,
+              "start": 10.75,
+              "length": 0.19,
+              "velocity": 76,
+              "channel": 9
+            },
+            {
+              "note_id": 401,
+              "pitch": 42,
+              "start": 11.0,
+              "length": 0.16,
+              "velocity": 53,
+              "channel": 9
+            },
+            {
+              "note_id": 408,
+              "pitch": 38,
+              "start": 11.015,
+              "length": 0.16,
+              "velocity": 82,
+              "channel": 9
+            },
+            {
+              "note_id": 402,
+              "pitch": 46,
+              "start": 11.522,
+              "length": 0.16,
+              "velocity": 51,
+              "channel": 9
+            },
+            {
+              "note_id": 433,
+              "pitch": 42,
+              "start": 12.0,
+              "length": 0.16,
+              "velocity": 63,
+              "channel": 9
+            },
+            {
+              "note_id": 441,
+              "pitch": 36,
+              "start": 12.0,
+              "length": 0.19,
+              "velocity": 88,
+              "channel": 9
+            },
+            {
+              "note_id": 434,
+              "pitch": 42,
+              "start": 12.522,
+              "length": 0.16,
+              "velocity": 45,
+              "channel": 9
+            },
+            {
+              "note_id": 435,
+              "pitch": 42,
+              "start": 13.0,
+              "length": 0.16,
+              "velocity": 56,
+              "channel": 9
+            },
+            {
+              "note_id": 445,
+              "pitch": 38,
+              "start": 13.015,
+              "length": 0.16,
+              "velocity": 82,
+              "channel": 9
+            },
+            {
+              "note_id": 442,
+              "pitch": 36,
+              "start": 13.5,
+              "length": 0.19,
+              "velocity": 76,
+              "channel": 9
+            },
+            {
+              "note_id": 436,
+              "pitch": 42,
+              "start": 13.522,
+              "length": 0.16,
+              "velocity": 48,
+              "channel": 9
+            },
+            {
+              "note_id": 437,
+              "pitch": 42,
+              "start": 14.0,
+              "length": 0.16,
+              "velocity": 67,
+              "channel": 9
+            },
+            {
+              "note_id": 443,
+              "pitch": 36,
+              "start": 14.0,
+              "length": 0.19,
+              "velocity": 76,
+              "channel": 9
+            },
+            {
+              "note_id": 438,
+              "pitch": 42,
+              "start": 14.522,
+              "length": 0.16,
+              "velocity": 46,
+              "channel": 9
+            },
+            {
+              "note_id": 444,
+              "pitch": 36,
+              "start": 14.75,
+              "length": 0.19,
+              "velocity": 76,
+              "channel": 9
+            },
+            {
+              "note_id": 439,
+              "pitch": 42,
+              "start": 15.0,
+              "length": 0.16,
+              "velocity": 53,
+              "channel": 9
+            },
+            {
+              "note_id": 446,
+              "pitch": 38,
+              "start": 15.015,
+              "length": 0.16,
+              "velocity": 82,
+              "channel": 9
+            },
+            {
+              "note_id": 440,
+              "pitch": 46,
+              "start": 15.522,
+              "length": 0.16,
+              "velocity": 51,
+              "channel": 9
+            },
+            {
+              "note_id": 470,
+              "pitch": 42,
+              "start": 16.0,
+              "length": 0.16,
+              "velocity": 63,
+              "channel": 9
+            },
+            {
+              "note_id": 478,
+              "pitch": 36,
+              "start": 16.0,
+              "length": 0.19,
+              "velocity": 88,
+              "channel": 9
+            },
+            {
+              "note_id": 484,
+              "pitch": 49,
+              "start": 16.0,
+              "length": 0.53,
+              "velocity": 69,
+              "channel": 9
+            },
+            {
+              "note_id": 471,
+              "pitch": 42,
+              "start": 16.522,
+              "length": 0.16,
+              "velocity": 45,
+              "channel": 9
+            },
+            {
+              "note_id": 472,
+              "pitch": 42,
+              "start": 17.0,
+              "length": 0.16,
+              "velocity": 56,
+              "channel": 9
+            },
+            {
+              "note_id": 482,
+              "pitch": 38,
+              "start": 17.015,
+              "length": 0.16,
+              "velocity": 82,
+              "channel": 9
+            },
+            {
+              "note_id": 479,
+              "pitch": 36,
+              "start": 17.5,
+              "length": 0.19,
+              "velocity": 76,
+              "channel": 9
+            },
+            {
+              "note_id": 473,
+              "pitch": 42,
+              "start": 17.522,
+              "length": 0.16,
+              "velocity": 48,
+              "channel": 9
+            },
+            {
+              "note_id": 474,
+              "pitch": 42,
+              "start": 18.0,
+              "length": 0.16,
+              "velocity": 67,
+              "channel": 9
+            },
+            {
+              "note_id": 480,
+              "pitch": 36,
+              "start": 18.0,
+              "length": 0.19,
+              "velocity": 76,
+              "channel": 9
+            },
+            {
+              "note_id": 475,
+              "pitch": 42,
+              "start": 18.522,
+              "length": 0.16,
+              "velocity": 46,
+              "channel": 9
+            },
+            {
+              "note_id": 481,
+              "pitch": 36,
+              "start": 18.75,
+              "length": 0.19,
+              "velocity": 76,
+              "channel": 9
+            },
+            {
+              "note_id": 476,
+              "pitch": 42,
+              "start": 19.0,
+              "length": 0.16,
+              "velocity": 53,
+              "channel": 9
+            },
+            {
+              "note_id": 483,
+              "pitch": 38,
+              "start": 19.015,
+              "length": 0.16,
+              "velocity": 82,
+              "channel": 9
+            },
+            {
+              "note_id": 477,
+              "pitch": 46,
+              "start": 19.522,
+              "length": 0.16,
+              "velocity": 51,
+              "channel": 9
+            },
+            {
+              "note_id": 510,
+              "pitch": 42,
+              "start": 20.0,
+              "length": 0.16,
+              "velocity": 63,
+              "channel": 9
+            },
+            {
+              "note_id": 518,
+              "pitch": 36,
+              "start": 20.0,
+              "length": 0.19,
+              "velocity": 88,
+              "channel": 9
+            },
+            {
+              "note_id": 511,
+              "pitch": 42,
+              "start": 20.522,
+              "length": 0.16,
+              "velocity": 45,
+              "channel": 9
+            },
+            {
+              "note_id": 512,
+              "pitch": 42,
+              "start": 21.0,
+              "length": 0.16,
+              "velocity": 56,
+              "channel": 9
+            },
+            {
+              "note_id": 522,
+              "pitch": 38,
+              "start": 21.015,
+              "length": 0.16,
+              "velocity": 82,
+              "channel": 9
+            },
+            {
+              "note_id": 519,
+              "pitch": 36,
+              "start": 21.5,
+              "length": 0.19,
+              "velocity": 76,
+              "channel": 9
+            },
+            {
+              "note_id": 513,
+              "pitch": 42,
+              "start": 21.522,
+              "length": 0.16,
+              "velocity": 48,
+              "channel": 9
+            },
+            {
+              "note_id": 514,
+              "pitch": 42,
+              "start": 22.0,
+              "length": 0.16,
+              "velocity": 67,
+              "channel": 9
+            },
+            {
+              "note_id": 520,
+              "pitch": 36,
+              "start": 22.0,
+              "length": 0.19,
+              "velocity": 76,
+              "channel": 9
+            },
+            {
+              "note_id": 515,
+              "pitch": 42,
+              "start": 22.522,
+              "length": 0.16,
+              "velocity": 46,
+              "channel": 9
+            },
+            {
+              "note_id": 521,
+              "pitch": 36,
+              "start": 22.75,
+              "length": 0.19,
+              "velocity": 76,
+              "channel": 9
+            },
+            {
+              "note_id": 516,
+              "pitch": 42,
+              "start": 23.0,
+              "length": 0.16,
+              "velocity": 53,
+              "channel": 9
+            },
+            {
+              "note_id": 523,
+              "pitch": 38,
+              "start": 23.015,
+              "length": 0.16,
+              "velocity": 82,
+              "channel": 9
+            },
+            {
+              "note_id": 517,
+              "pitch": 46,
+              "start": 23.522,
+              "length": 0.16,
+              "velocity": 51,
+              "channel": 9
+            },
+            {
+              "note_id": 547,
+              "pitch": 42,
+              "start": 24.0,
+              "length": 0.16,
+              "velocity": 63,
+              "channel": 9
+            },
+            {
+              "note_id": 555,
+              "pitch": 36,
+              "start": 24.0,
+              "length": 0.19,
+              "velocity": 88,
+              "channel": 9
+            },
+            {
+              "note_id": 548,
+              "pitch": 42,
+              "start": 24.522,
+              "length": 0.16,
+              "velocity": 45,
+              "channel": 9
+            },
+            {
+              "note_id": 549,
+              "pitch": 42,
+              "start": 25.0,
+              "length": 0.16,
+              "velocity": 56,
+              "channel": 9
+            },
+            {
+              "note_id": 559,
+              "pitch": 38,
+              "start": 25.015,
+              "length": 0.16,
+              "velocity": 82,
+              "channel": 9
+            },
+            {
+              "note_id": 556,
+              "pitch": 36,
+              "start": 25.5,
+              "length": 0.19,
+              "velocity": 76,
+              "channel": 9
+            },
+            {
+              "note_id": 550,
+              "pitch": 42,
+              "start": 25.522,
+              "length": 0.16,
+              "velocity": 48,
+              "channel": 9
+            },
+            {
+              "note_id": 551,
+              "pitch": 42,
+              "start": 26.0,
+              "length": 0.16,
+              "velocity": 67,
+              "channel": 9
+            },
+            {
+              "note_id": 557,
+              "pitch": 36,
+              "start": 26.0,
+              "length": 0.19,
+              "velocity": 76,
+              "channel": 9
+            },
+            {
+              "note_id": 552,
+              "pitch": 42,
+              "start": 26.522,
+              "length": 0.16,
+              "velocity": 46,
+              "channel": 9
+            },
+            {
+              "note_id": 558,
+              "pitch": 36,
+              "start": 26.75,
+              "length": 0.19,
+              "velocity": 76,
+              "channel": 9
+            },
+            {
+              "note_id": 553,
+              "pitch": 42,
+              "start": 27.0,
+              "length": 0.16,
+              "velocity": 53,
+              "channel": 9
+            },
+            {
+              "note_id": 560,
+              "pitch": 38,
+              "start": 27.015,
+              "length": 0.16,
+              "velocity": 82,
+              "channel": 9
+            },
+            {
+              "note_id": 554,
+              "pitch": 46,
+              "start": 27.522,
+              "length": 0.16,
+              "velocity": 51,
+              "channel": 9
+            },
+            {
+              "note_id": 586,
+              "pitch": 42,
+              "start": 28.0,
+              "length": 0.16,
+              "velocity": 63,
+              "channel": 9
+            },
+            {
+              "note_id": 594,
+              "pitch": 36,
+              "start": 28.0,
+              "length": 0.19,
+              "velocity": 88,
+              "channel": 9
+            },
+            {
+              "note_id": 587,
+              "pitch": 42,
+              "start": 28.522,
+              "length": 0.16,
+              "velocity": 45,
+              "channel": 9
+            },
+            {
+              "note_id": 588,
+              "pitch": 42,
+              "start": 29.0,
+              "length": 0.16,
+              "velocity": 56,
+              "channel": 9
+            },
+            {
+              "note_id": 598,
+              "pitch": 38,
+              "start": 29.015,
+              "length": 0.16,
+              "velocity": 82,
+              "channel": 9
+            },
+            {
+              "note_id": 595,
+              "pitch": 36,
+              "start": 29.5,
+              "length": 0.19,
+              "velocity": 76,
+              "channel": 9
+            },
+            {
+              "note_id": 589,
+              "pitch": 42,
+              "start": 29.522,
+              "length": 0.16,
+              "velocity": 48,
+              "channel": 9
+            },
+            {
+              "note_id": 590,
+              "pitch": 42,
+              "start": 30.0,
+              "length": 0.16,
+              "velocity": 67,
+              "channel": 9
+            },
+            {
+              "note_id": 596,
+              "pitch": 36,
+              "start": 30.0,
+              "length": 0.19,
+              "velocity": 76,
+              "channel": 9
+            },
+            {
+              "note_id": 591,
+              "pitch": 42,
+              "start": 30.522,
+              "length": 0.16,
+              "velocity": 46,
+              "channel": 9
+            },
+            {
+              "note_id": 597,
+              "pitch": 36,
+              "start": 30.75,
+              "length": 0.19,
+              "velocity": 76,
+              "channel": 9
+            },
+            {
+              "note_id": 592,
+              "pitch": 42,
+              "start": 31.0,
+              "length": 0.16,
+              "velocity": 53,
+              "channel": 9
+            },
+            {
+              "note_id": 599,
+              "pitch": 38,
+              "start": 31.015,
+              "length": 0.16,
+              "velocity": 82,
+              "channel": 9
+            },
+            {
+              "note_id": 600,
+              "pitch": 50,
+              "start": 31.25,
+              "length": 0.17,
+              "velocity": 69,
+              "channel": 9
+            },
+            {
+              "note_id": 601,
+              "pitch": 47,
+              "start": 31.5,
+              "length": 0.17,
+              "velocity": 76,
+              "channel": 9
+            },
+            {
+              "note_id": 593,
+              "pitch": 46,
+              "start": 31.522,
+              "length": 0.16,
+              "velocity": 51,
+              "channel": 9
+            },
+            {
+              "note_id": 602,
+              "pitch": 45,
+              "start": 31.75,
+              "length": 0.17,
+              "velocity": 83,
+              "channel": 9
+            }
+          ],
+          "cc": []
+        },
+        {
+          "clip_id": "outro-8",
+          "start": 72.0,
+          "length": 8.0,
+          "source_offset": 0.0,
+          "notes": [
+            {
+              "note_id": 624,
+              "pitch": 49,
+              "start": 0.0,
+              "length": 0.53,
+              "velocity": 56,
+              "channel": 9
+            }
+          ],
+          "cc": []
+        }
+      ],
+      "audio_regions": [],
+      "role": "drums",
+      "effects": [],
+      "automation": []
+    }
+  ]
+}

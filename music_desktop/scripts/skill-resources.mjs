@@ -3,7 +3,7 @@ import { lstat, readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 // Reviewed release inputs. Never derive this list from the packaging directory at build time.
-const current = {
+const v022 = {
   "acoustic-guitar-folk": "2b4abc0b1a0d9d439d9f56f89af316d45fc348ee2399c163dcacfbbe7ebe9fb0",
   "chinese-traditional-fusion": "e5190b8ee37b07f784d44a2bf109a220fde369c6764f1283aecefcbe0cdaa7b3",
   "classical-piano": "b5bea777b093b2110ea51cfda6f7e820e6bad35eda6ce9f1284ba282f2ae9b8c",
@@ -76,10 +76,11 @@ const baseline = {
 export const skillReleases = Object.freeze({
   "0.2.0": Object.freeze(baseline),
   "0.2.1": Object.freeze(previous),
-  "0.2.2": Object.freeze(current),
+  "0.2.2": Object.freeze(v022),
+  "0.2.3": Object.freeze({ ...v022 }),
 });
 
-export async function verifiedSkills(directory, version = "0.2.2") {
+export async function verifiedSkills(directory, version = "0.2.3") {
   const digests = Object.hasOwn(skillReleases, version) && skillReleases[version];
   if (!digests || Object.keys(digests).length !== 20) throw Error("Invalid skill release: " + version);
   if (!(await lstat(directory)).isDirectory()) throw Error("Invalid skills directory");

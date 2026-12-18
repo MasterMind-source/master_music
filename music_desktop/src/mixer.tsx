@@ -133,7 +133,7 @@ function EqResponse({ effect, sampleRate }: { effect: InsertEffect; sampleRate: 
       <text x={x(hz)} y="147" textAnchor="middle">{hz >= 1000 ? hz / 1000 + "k" : hz}</text>
     </g>)}
     <text x="17" y="147" textAnchor="middle">dB</text>
-    <polyline points={points.join(" ")} fill="none" stroke="#56dfba" strokeWidth="2"/>
+    <polyline points={points.join(" ")} fill="none" stroke="var(--signal)" strokeWidth="2"/>
   </svg>;
 }
 

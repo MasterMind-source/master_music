@@ -83,8 +83,8 @@ module.exports = async function batch8({ win, js, wait, click, inputValue, resiz
     await resize(1600,1000);
     await click("打开编曲台");
     const sfz = path.join(profile,"glass.sfz"), wav = path.join(profile,"tap.wav"), flac = path.join(profile,"rim.flac");
-    execFileSync(ffmpeg, ["-v","error","-threads","1","-f","lavfi","-i","sine=frequency=470:duration=0.7",wav]);
-    execFileSync(ffmpeg, ["-v","error","-threads","1","-i",wav,flac]);
+    execFileSync(ffmpeg, ["-nostdin","-hide_banner","-threads","1","-filter_threads","1","-v","error","-f","lavfi","-i","sine=frequency=470:duration=0.7",wav]);
+    execFileSync(ffmpeg, ["-nostdin","-hide_banner","-threads","1","-filter_threads","1","-v","error","-i",wav,flac]);
     writeFileSync(sfz,"<region> key=60 sample=tap.wav unsupported_test=5");
     const settings = async () => {
       await press("[aria-label=设置]");
@@ -194,6 +194,29 @@ module.exports = async function batch8({ win, js, wait, click, inputValue, resiz
       await bounds(".mixer-channel");
       await bounds(".mix-notice");
     }
+    const sidebar = "[aria-label=展开或收起侧栏]";
+    if (!await js("!!document.querySelector('main>nav')")) await press(sidebar);
+    await bounds(".window-bar");
+    await bounds("main>nav");
+    assert.deepEqual(await js(`(()=>{
+      const nav=document.querySelector('main>nav'), failures=[];
+      if (nav.scrollHeight>nav.clientHeight+1) failures.push("vertical overflow");
+      for (const b of document.querySelectorAll('.window-bar button,nav>.new-chat-action,nav>.open-project,nav>.open-example,nav .projects-label button')) {
+        const r=b.getBoundingClientRect(), center=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
+        if (!r.width || r.top<0 || r.bottom>innerHeight || !b.contains(center)) failures.push(b.outerHTML);
+      }
+      return failures;
+    })()`), []);
+    await press("nav button[aria-label=新建分组]");
+    await wait("!!document.querySelector('.new-project-dialog[open] input')");
+    await press(".new-project-dialog footer button[type=button]");
+    let picked = false;
+    dialog.showOpenDialog = async () => { picked=true; return {canceled:true,filePaths:[]}; };
+    try {
+      await press("nav>.open-project");
+      await wait("!document.querySelector('nav>.open-project').disabled");
+      assert.ok(picked);
+    } finally { dialog.showOpenDialog=open; }
     await resize(1600,1000);
     await press("[aria-label=收起编曲台]");
     const chat = async text => {

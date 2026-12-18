@@ -1,3 +1,4 @@
+import { readTheme, themeBackground } from "./preferences";
 import { lifecycle } from "./lifecycle";
 import { installProjects } from "./project-ipc";
 import { app, BrowserWindow, protocol, session } from "electron";
@@ -25,6 +26,7 @@ const openWorkbench = async () => {
         __dirname,
         "../../music_agent_core/assets/master_music_logo.png",
       );
+  const theme = await readTheme(app.getPath("userData"));
   const win = new BrowserWindow({
     ...(existsSync(icon) ? { icon } : {}),
     width: 1360,
@@ -32,8 +34,9 @@ const openWorkbench = async () => {
     autoHideMenuBar: true,
     minWidth: 680,
     minHeight: 480,
-    backgroundColor: "#fafafa",
+    backgroundColor: themeBackground[theme],
     webPreferences: {
+      additionalArguments: [`--music-theme=${theme}`],
       sandbox: true,
       contextIsolation: true,
       nodeIntegration: false,

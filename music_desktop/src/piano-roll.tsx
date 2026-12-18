@@ -1,3 +1,4 @@
+import { useTheme, canvasColors } from "./theme";
 import { visibleBarlines } from "./transport";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { Clip, Note, Summary } from "./desktop-types";
@@ -80,6 +81,8 @@ export function PianoRoll({
   close: () => void;
   submit: (notes: Changes, clipLength?: number) => Promise<void>;
 }) {
+  const theme = useTheme();
+  const colors = useMemo(canvasColors, [theme]);
   const [ids, select] = useState<number[]>([]),
     [tool, setTool] = useState("铅笔"),
     [grid, snap] = useState(0.25),
@@ -356,45 +359,41 @@ export function PianoRoll({
     viewport.addEventListener("wheel", zoom, { passive: false });
     return () => viewport.removeEventListener("wheel", zoom);
   }, []);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const g = cv.current?.getContext("2d"),
       k = keys.current?.getContext("2d"),
       v = lane.current?.getContext("2d");
     if (!g || !k || !v) return;
-    k.fillStyle = "#ffffff";
+    k.fillStyle = colors["bg-canvas"];
     k.fillRect(0, 0, 64, H);
-    const blackGrad = k.createLinearGradient(0, 0, 42, 0);
-    blackGrad.addColorStop(0, "#181818");
-    blackGrad.addColorStop(0.85, "#272727");
-    blackGrad.addColorStop(1, "#090909");
     k.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace";
     for (let p = high; p >= low; p--) {
       const y = (high - p) * row,
         black = [1, 3, 6, 8, 10].includes(p % 12),
         isRoot = scale !== "off" && p % 12 === root;
       g.fillStyle = !inScale(p, root, scale)
-        ? "#ededed"
+        ? colors["bg-hover"]
         : black
-          ? "#f8f8f8"
-          : "#ffffff";
+          ? colors["bg-sidebar"]
+          : colors["bg-canvas"];
       g.fillRect(0, y, W, row);
-      g.fillStyle = p % 12 === 0 ? "#e4e4e4" : "#f1f1f1";
+      g.fillStyle = p % 12 === 0 ? colors.line : colors["bg-subtle"];
       g.fillRect(0, y + row - 1, W, 1);
       if (black) {
-        k.fillStyle = blackGrad;
+        k.fillStyle = colors["black-key"];
         k.beginPath();
         k.roundRect(0, y + 1, 41, row - 2, [0, 3, 3, 0]);
         k.fill();
       } else {
-        k.fillStyle = "#e4e4e4";
+        k.fillStyle = colors.line;
         k.fillRect(0, y + row - 1, 64, 1);
       }
       if (isRoot) {
-        k.fillStyle = black ? "#f4f4f4" : "#404040";
+        k.fillStyle = black ? colors["key-label"] : colors["ink-muted"];
         k.fillRect(4, y + 6, 4, 4);
       }
       if (drums || p % 12 === 0 || isRoot) {
-        k.fillStyle = black && !isRoot ? "#f4f4f4" : "#727272";
+        k.fillStyle = black && drums ? colors["key-label"] : colors["ink-faint"];
         k.textAlign = drums ? "left" : "right";
         k.fillText(
           drums ? (drum[p - 35] ?? "") : name(p),
@@ -405,20 +404,20 @@ export function PianoRoll({
       }
     }
     k.textAlign = "left";
-    k.fillStyle = "#e4e4e4";
+    k.fillStyle = colors.line;
     k.fillRect(63, 0, 1, H);
-    v.fillStyle = "#fafafa";
+    v.fillStyle = colors["bg-sidebar"];
     v.fillRect(0, 0, W, 76);
-    v.fillStyle = "#ececec";
+    v.fillStyle = colors["bg-hover"];
     v.fillRect(0, 38, W, 1);
     for (let i = 0; i * grid * px < W; i++) {
       const beat = i * grid,
         x = beat * px;
-      g.fillStyle = v.fillStyle = beat % 1 === 0 ? "#e4e4e4" : "#f1f1f1";
+      g.fillStyle = v.fillStyle = beat % 1 === 0 ? colors.line : colors["bg-subtle"];
       g.fillRect(x, 0, 1, H);
       v.fillRect(x, 0, 1, 76);
     }
-    g.fillStyle = v.fillStyle = "#d4d4d4";
+    g.fillStyle = v.fillStyle = colors.barline;
     for (const { beat } of visibleBarlines(timeline, clipStartBeat, clipStartBeat + W / px)) {
       const x = (beat - clipStartBeat) * px;
       g.fillRect(x, 0, 1, H);
@@ -434,20 +433,21 @@ export function PianoRoll({
           4,
           (Math.min(end, n.start + n.length) - start) * px - x - 1,
         );
-      const lightness = active ? 37 - n.velocity * 0.12 : 48 - n.velocity * 0.1;
-      g!.fillStyle = `hsl(0 0% ${lightness}%)`;
+      g!.fillStyle = active ? colors.accent : colors.ink;
+      g!.globalAlpha = active ? 1 : 0.78 + (n.velocity / 127) * 0.21;
       g!.beginPath();
       g!.roundRect(x + 1, y + 1.5, width, row - 3, 4);
       g!.fill();
+      g!.globalAlpha = 1;
       if (active) {
         g!.lineWidth = 1.5;
-        g!.strokeStyle = "#181818";
+        g!.strokeStyle = colors.ink;
         g!.stroke();
         g!.lineWidth = 1;
       }
       if (width >= 26) {
         g!.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace";
-        g!.fillStyle = "#ffffff";
+        g!.fillStyle = colors["bg-canvas"];
         g!.fillText(name(n.pitch), x + 5, y + 11.5, width - 8);
       }
     }
@@ -465,7 +465,7 @@ export function PianoRoll({
       const stemH = Math.max(3, (value * 64) / 127);
       const sy = 73 - stemH;
       v.fillStyle =
-        chosen || brushValues?.has(n.note_id) ? "#181818" : "#727272";
+        chosen || brushValues?.has(n.note_id) ? colors.ink : colors["ink-faint"];
       v.beginPath();
       v.roundRect(sx + 1, sy + 2, 4, stemH, 2);
       v.fill();
@@ -476,7 +476,7 @@ export function PianoRoll({
     if (drag) {
       if (drag.mode === "create") rect(created(drag), true);
       if (drag.mode === "box") {
-        g.strokeStyle = "#535353";
+        g.strokeStyle = colors["focus-ring"];
         g.strokeRect(
           drag.a.x,
           drag.a.y,
@@ -486,6 +486,7 @@ export function PianoRoll({
       }
     }
   }, [
+    theme, colors,
     notes,
     ids,
     drag,

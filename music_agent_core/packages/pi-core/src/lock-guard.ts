@@ -17,7 +17,14 @@ export function groupLocks(live: ReturnType<MusicInvariantsMemory["snapshot"]>,
   return [...ids].sort();
 }
 
+type ConflictDetails = {
+  conflict_kind: "global_freeze" | "global" | "master" | "track" | "sidechain" | "shared_return";
+  locked_track_ids: string[];
+  bus_id?: string;
+};
+
 export interface LockViolationResult {
+  readonly details?: ConflictDetails;
   readonly blocked: boolean;
   readonly tool: string;
   readonly target: string;
@@ -213,7 +220,8 @@ type Dependencies = ReturnType<typeof mixDependencies>;
 
 function affectedTracks(ids: string[], graph?: Dependencies, patch: Routing = {}) {
   const affected = new Set(ids);
-  if (!graph) return affected;
+  const shared = new Map<string, string>();
+  if (!graph) return { affected, shared };
   const graphs = [graph];
   if (lists.some(key => patch[key] !== undefined)) {
     const next = mixDependencies({ ...graph.slots, ...patch });
@@ -235,10 +243,26 @@ function affectedTracks(ids: string[], graph?: Dependencies, patch: Routing = {}
     const reached = new Set(direct);
     for (const id of reached) for (const dest of forward.get(id) ?? []) reached.add(dest);
     // Only sends are reversible for lock ownership. Never walk back from Master.
-    for (const id of reached) for (const owner of owners.get(id) ?? []) reached.add(owner);
+    for (const id of reached) for (const owner of owners.get(id) ?? []) {
+      if (!reached.has(owner)) shared.set(owner, id);
+      reached.add(owner);
+    }
     for (const id of reached) affected.add(id === "master" || id === "master_bus" ? "all" : id);
   }
-  return affected;
+  return { affected, shared };
+}
+
+// Explain only a proven hit. A conservative preflight without an identified
+// track or a revision-fenced routing graph must not invent a return bus.
+function conflictDetails(locks: readonly LockedMusicScope[], id: string, direct: string[],
+    shared: Map<string, string>): ConflictDetails | undefined {
+  if (locks.some(l => l.target === "all")) return { conflict_kind: "global_freeze", locked_track_ids: [] };
+  if (id === "all") return;
+  const locked_track_ids = [id];
+  if (direct.includes(id)) return { conflict_kind: "track", locked_track_ids };
+  const bus_id = shared.get(id);
+  return bus_id ? { conflict_kind: "shared_return", locked_track_ids, bus_id } :
+    { conflict_kind: "sidechain", locked_track_ids };
 }
 
 function checkSingleMutationLock(
@@ -254,11 +278,12 @@ function checkSingleMutationLock(
       ...Object.keys(params.track_role_map ?? {}),
       ...(Array.isArray(params.edit_steps) ? params.edit_steps.map(step => step?.destination_track_id) : [])]
       .filter((id): id is string => typeof id === "string");
-    for (const target of affectedTracks(sources, dependencies)) {
+    const { affected, shared } = affectedTracks(sources, dependencies);
+    for (const target of affected) {
       if (sources.includes(target)) continue; // Direct MIDI writes retain their bar checks below.
       const locks = memory.findOverlappingLocks(target, 0, Infinity);
       if (locks.length) return { blocked: true, tool: toolName, target, start_bar: 0,
-        end_bar: Math.max(...locks.map(l => l.end_bar)), locks };
+        end_bar: Math.max(...locks.map(l => l.end_bar)), locks, details: conflictDetails(locks, target, sources, shared) };
     }
   }
   if (toolName === "music_arrange" && params.action === "apply_arranger_stage" && params.stage === "glue") {
@@ -348,18 +373,29 @@ function checkSingleMutationLock(
       tracks.some(t => t?.mix?.solo !== undefined);
     const ids = toolName === "music_sound" ? Object.keys(params.track_role_map ?? {}) :
       [params.track_id, ...tracks.map(t => t?.track_id)].filter((v): v is string => typeof v === "string");
-    const affected = affectedTracks(ids, dependencies, params);
+    const { affected, shared } = affectedTracks(ids, dependencies, params);
     const targets = global || !affected.size && !lists.some(key => params[key] !== undefined) ||
       affected.has("master") || affected.has("master_bus") ? ["all"] : affected;
     const hits = new Set<LockedMusicScope>();
+    let details: ConflictDetails | undefined;
     for (const id of targets) {
-      for (const lock of memory.findOverlappingLocks(id, 0, Infinity)) hits.add(lock);
+      for (const lock of memory.findOverlappingLocks(id, 0, Infinity)) {
+        hits.add(lock);
+        if (lock.target === "all") details = { conflict_kind: "global_freeze", locked_track_ids: [] };
+        else if (!details && id === "all" && Object.hasOwn(snap.track_roles, lock.target)) {
+          if (params.master !== undefined || affected.has("master") || affected.has("master_bus"))
+            details = { conflict_kind: "master", locked_track_ids: [lock.target], bus_id: "master" };
+          else if (global && !lists.some(k => params[k] !== undefined))
+            details = { conflict_kind: "global", locked_track_ids: [lock.target] };
+        } else if (!details && Object.hasOwn(snap.track_roles, id))
+          details = conflictDetails([lock], id, ids, shared);
+      }
       if (ids.includes(id) && !Object.hasOwn(snap.track_roles, id)) {
         for (const lock of snap.locked_scopes) if (!Object.hasOwn(snap.track_roles, lock.target)) hits.add(lock);
       }
     }
     const locks = [...hits];
-    return locks.length ? { blocked: true, tool: toolName, target: locks[0]!.target, start_bar: 0,
+    return locks.length ? { ...(details && { details }), blocked: true, tool: toolName, target: locks[0]!.target, start_bar: 0,
       end_bar: Math.max(...locks.map(lock => lock.end_bar)), locks } : undefined;
   }
 

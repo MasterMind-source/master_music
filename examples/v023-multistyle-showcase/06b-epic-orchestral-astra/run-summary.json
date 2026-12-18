@@ -1,0 +1,596 @@
+{
+  "title": "破晓之门",
+  "prompt": [
+    "为电影里远征队越过山脊看到曙光的镜头创作史诗管弦配乐《破晓之门》。先别写入，请用两个简短问题帮我确定音乐走向与配器。",
+    "纯器乐，从暗夜的压抑到看见曙光，弦乐打底，木管、铜管和定音鼓逐层进入。请现在开始写入，16 小节，4/4，约 96 BPM，暗夜、攀登、破晓、远景各四小节。这轮只写低弦脉动与高弦和声两轨，让小调在破晓转亮。全曲仅用内置 FluidR3 GM，各轮用一次简短的 music_program 查音色、分轨循环创作并保存，只返回摘要，一句话回复。",
+    "沿用现有和声与长度，加两条独立声部。木管在暗夜吹出有留白的主题，圆号从攀登开始接过动机，破晓时拓宽音域形成对答，远景回归简洁。用一段简短的 music_program 循环写入并保存，简短回复。",
+    "保留现有声部，加入定音鼓和辉煌的铜管强奏，突出攀登渐强、破晓高潮与远景渐弱的反差，结尾留出余韵。用力度、音量和适量大厅混响拉开远近，留足峰值余量。用一次简短的 music_program 完成并保存，无需导出，一句话回复。"
+  ],
+  "provider": "ww",
+  "model": "gpt-6.3-astra",
+  "protocol": "openai-completions",
+  "mode": "guided",
+  "status": "completed",
+  "empty_start": true,
+  "user_turns": 4,
+  "manual_edits": 0,
+  "elapsed_seconds": 125.312,
+  "attempt_count": 1,
+  "request_count": 8,
+  "tool_calls": 52,
+  "retries": 0,
+  "attempts": [
+    {
+      "attempt": 1,
+      "prompt": [
+        "为电影里远征队越过山脊看到曙光的镜头创作史诗管弦配乐《破晓之门》。先别写入，请用两个简短问题帮我确定音乐走向与配器。",
+        "纯器乐，从暗夜的压抑到看见曙光，弦乐打底，木管、铜管和定音鼓逐层进入。请现在开始写入，16 小节，4/4，约 96 BPM，暗夜、攀登、破晓、远景各四小节。这轮只写低弦脉动与高弦和声两轨，让小调在破晓转亮。全曲仅用内置 FluidR3 GM，各轮用一次简短的 music_program 查音色、分轨循环创作并保存，只返回摘要，一句话回复。",
+        "沿用现有和声与长度，加两条独立声部。木管在暗夜吹出有留白的主题，圆号从攀登开始接过动机，破晓时拓宽音域形成对答，远景回归简洁。用一段简短的 music_program 循环写入并保存，简短回复。",
+        "保留现有声部，加入定音鼓和辉煌的铜管强奏，突出攀登渐强、破晓高潮与远景渐弱的反差，结尾留出余韵。用力度、音量和适量大厅混响拉开远近，留足峰值余量。用一次简短的 music_program 完成并保存，无需导出，一句话回复。"
+      ],
+      "status": "completed",
+      "process_seconds": 130.368,
+      "turns": [
+        {
+          "mode": "guided",
+          "status": "completed",
+          "ms": 13074,
+          "revision": 2,
+          "failure": null,
+          "tools": [],
+          "budget_tool_calls": 0,
+          "turn": 1,
+          "prompt": "为电影里远征队越过山脊看到曙光的镜头创作史诗管弦配乐《破晓之门》。先别写入，请用两个简短问题帮我确定音乐走向与配器。",
+          "requests": 1,
+          "retries": 0,
+          "tool_errors": 0,
+          "reply_has_question": true,
+          "tracks": 0,
+          "notes": 0
+        },
+        {
+          "mode": "guided",
+          "status": "completed",
+          "ms": 54154,
+          "revision": 10,
+          "failure": null,
+          "tools": [
+            {
+              "name": "music_program",
+              "phase": "done",
+              "durationMs": 68
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 6
+            },
+            {
+              "name": "music_program",
+              "phase": "done",
+              "durationMs": 523
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 4
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 3
+            },
+            {
+              "name": "music_project",
+              "phase": "done",
+              "durationMs": 32,
+              "appliedRevision": 3
+            },
+            {
+              "name": "music_arrange",
+              "phase": "done",
+              "durationMs": 25,
+              "appliedRevision": 4
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 102,
+              "appliedRevision": 5
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 95
+            },
+            {
+              "name": "music_arrange",
+              "phase": "done",
+              "durationMs": 39,
+              "appliedRevision": 6
+            },
+            {
+              "name": "music_arrange",
+              "phase": "done",
+              "durationMs": 32,
+              "appliedRevision": 7
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 23,
+              "appliedRevision": 8
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 2
+            },
+            {
+              "name": "music_arrange",
+              "phase": "done",
+              "durationMs": 43,
+              "appliedRevision": 9
+            },
+            {
+              "name": "music_analyze",
+              "phase": "done",
+              "durationMs": 7
+            },
+            {
+              "name": "music_project",
+              "phase": "done",
+              "durationMs": 30,
+              "appliedRevision": 10
+            },
+            {
+              "name": "music_inspect",
+              "phase": "done",
+              "durationMs": 3
+            }
+          ],
+          "budget_tool_calls": 17,
+          "turn": 2,
+          "prompt": "纯器乐，从暗夜的压抑到看见曙光，弦乐打底，木管、铜管和定音鼓逐层进入。请现在开始写入，16 小节，4/4，约 96 BPM，暗夜、攀登、破晓、远景各四小节。这轮只写低弦脉动与高弦和声两轨，让小调在破晓转亮。全曲仅用内置 FluidR3 GM，各轮用一次简短的 music_program 查音色、分轨循环创作并保存，只返回摘要，一句话回复。",
+          "requests": 3,
+          "retries": 0,
+          "tool_errors": 0,
+          "reply_has_question": false,
+          "tracks": 2,
+          "notes": 117,
+          "project_sha256": "7050f5766aad215635df06a36c60a43f21a631b2546a0b7e670f3dafcdd49fb1"
+        },
+        {
+          "mode": "guided",
+          "status": "completed",
+          "ms": 30537,
+          "revision": 17,
+          "failure": null,
+          "tools": [
+            {
+              "name": "music_program",
+              "phase": "done",
+              "durationMs": 459
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 4
+            },
+            {
+              "name": "music_arrange",
+              "phase": "done",
+              "durationMs": 32,
+              "appliedRevision": 11
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 31,
+              "appliedRevision": 12
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 83
+            },
+            {
+              "name": "music_arrange",
+              "phase": "done",
+              "durationMs": 37,
+              "appliedRevision": 13
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 3
+            },
+            {
+              "name": "music_arrange",
+              "phase": "done",
+              "durationMs": 28,
+              "appliedRevision": 14
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 32,
+              "appliedRevision": 15
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 48
+            },
+            {
+              "name": "music_arrange",
+              "phase": "done",
+              "durationMs": 33,
+              "appliedRevision": 16
+            },
+            {
+              "name": "music_analyze",
+              "phase": "done",
+              "durationMs": 8
+            },
+            {
+              "name": "music_project",
+              "phase": "done",
+              "durationMs": 30,
+              "appliedRevision": 17
+            },
+            {
+              "name": "music_inspect",
+              "phase": "done",
+              "durationMs": 3
+            }
+          ],
+          "budget_tool_calls": 14,
+          "turn": 3,
+          "prompt": "沿用现有和声与长度，加两条独立声部。木管在暗夜吹出有留白的主题，圆号从攀登开始接过动机，破晓时拓宽音域形成对答，远景回归简洁。用一段简短的 music_program 循环写入并保存，简短回复。",
+          "requests": 2,
+          "retries": 0,
+          "tool_errors": 0,
+          "reply_has_question": false,
+          "tracks": 4,
+          "notes": 173,
+          "project_sha256": "05b891418d98daae9f65343860d8fc9fe293965a0fcfee8d5acac2737b4ff077"
+        },
+        {
+          "mode": "guided",
+          "status": "completed",
+          "ms": 27547,
+          "revision": 31,
+          "failure": null,
+          "tools": [
+            {
+              "name": "music_program",
+              "phase": "done",
+              "durationMs": 557
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 3
+            },
+            {
+              "name": "music_arrange",
+              "phase": "done",
+              "durationMs": 19,
+              "appliedRevision": 18
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 21,
+              "appliedRevision": 19
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 39
+            },
+            {
+              "name": "music_arrange",
+              "phase": "done",
+              "durationMs": 40,
+              "appliedRevision": 20
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 3
+            },
+            {
+              "name": "music_arrange",
+              "phase": "done",
+              "durationMs": 24,
+              "appliedRevision": 21
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 18,
+              "appliedRevision": 22
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 54
+            },
+            {
+              "name": "music_arrange",
+              "phase": "done",
+              "durationMs": 38,
+              "appliedRevision": 23
+            },
+            {
+              "name": "music_mix",
+              "phase": "done",
+              "durationMs": 30,
+              "appliedRevision": 24
+            },
+            {
+              "name": "music_mix",
+              "phase": "done",
+              "durationMs": 29,
+              "appliedRevision": 25
+            },
+            {
+              "name": "music_mix",
+              "phase": "done",
+              "durationMs": 29,
+              "appliedRevision": 26
+            },
+            {
+              "name": "music_mix",
+              "phase": "done",
+              "durationMs": 24,
+              "appliedRevision": 27
+            },
+            {
+              "name": "music_mix",
+              "phase": "done",
+              "durationMs": 19,
+              "appliedRevision": 28
+            },
+            {
+              "name": "music_mix",
+              "phase": "done",
+              "durationMs": 19,
+              "appliedRevision": 29
+            },
+            {
+              "name": "music_mix",
+              "phase": "done",
+              "durationMs": 24,
+              "appliedRevision": 30
+            },
+            {
+              "name": "music_analyze",
+              "phase": "done",
+              "durationMs": 8
+            },
+            {
+              "name": "music_project",
+              "phase": "done",
+              "durationMs": 28,
+              "appliedRevision": 31
+            },
+            {
+              "name": "music_inspect",
+              "phase": "done",
+              "durationMs": 2
+            }
+          ],
+          "budget_tool_calls": 21,
+          "turn": 4,
+          "prompt": "保留现有声部，加入定音鼓和辉煌的铜管强奏，突出攀登渐强、破晓高潮与远景渐弱的反差，结尾留出余韵。用力度、音量和适量大厅混响拉开远近，留足峰值余量。用一次简短的 music_program 完成并保存，无需导出，一句话回复。",
+          "requests": 2,
+          "retries": 0,
+          "tool_errors": 0,
+          "reply_has_question": false,
+          "tracks": 6,
+          "notes": 253,
+          "project_sha256": "61784d55d583036d7f9e3c1bff856ca6a669fba3f6a86a94709b5440ca90db09"
+        }
+      ],
+      "requests": [
+        {
+          "model": "gpt-6.3-astra",
+          "sha256": "5121d9b6395a26e84fce6a86ce323f028ed8bb92e94e81a255227767f942f0d2",
+          "http": 200,
+          "header_ms": 4315,
+          "transport_error": null,
+          "turn": 1,
+          "reported_model": "gpt-6.3-astra",
+          "number": 1,
+          "attempt": 1,
+          "elapsed_ms": 12929,
+          "status": "stop"
+        },
+        {
+          "model": "gpt-6.3-astra",
+          "sha256": "407cd5047e0544d27d621b5f1d0cf8b6b351f98cf5eca278bb69dbe2a33686fe",
+          "http": 200,
+          "header_ms": 5226,
+          "transport_error": null,
+          "turn": 2,
+          "reported_model": "gpt-6.3-astra",
+          "number": 1,
+          "attempt": 1,
+          "elapsed_ms": 25182,
+          "status": "toolUse"
+        },
+        {
+          "model": "gpt-6.3-astra",
+          "sha256": "20472ca776e661fe549ae937ad690a4508a9a66685dbc7279076a342fa9daec4",
+          "http": 200,
+          "header_ms": 4588,
+          "transport_error": null,
+          "turn": 2,
+          "reported_model": "gpt-6.3-astra",
+          "number": 2,
+          "attempt": 1,
+          "elapsed_ms": 22104,
+          "status": "toolUse"
+        },
+        {
+          "model": "gpt-6.3-astra",
+          "sha256": "2623b32a5d0ac6f6429433c672c13af54238a0f91f2749e109088f9504ec42ad",
+          "http": 200,
+          "header_ms": 4374,
+          "transport_error": null,
+          "turn": 2,
+          "reported_model": "gpt-6.3-astra",
+          "number": 3,
+          "attempt": 1,
+          "elapsed_ms": 6117,
+          "status": "stop"
+        },
+        {
+          "model": "gpt-6.3-astra",
+          "sha256": "95f5d6014caa7b48258374ac0557189822dc7c4a563abc7ee3a25aee2837cb0c",
+          "http": 200,
+          "header_ms": 4686,
+          "transport_error": null,
+          "turn": 3,
+          "reported_model": "gpt-6.3-astra",
+          "number": 1,
+          "attempt": 1,
+          "elapsed_ms": 25340,
+          "status": "toolUse"
+        },
+        {
+          "model": "gpt-6.3-astra",
+          "sha256": "dd685e7ac6c32a69a8fd83b894a6857deabe790dc23c88a477cce3c0e2d50469",
+          "http": 200,
+          "header_ms": 3792,
+          "transport_error": null,
+          "turn": 3,
+          "reported_model": "gpt-6.3-astra",
+          "number": 2,
+          "attempt": 1,
+          "elapsed_ms": 4575,
+          "status": "stop"
+        },
+        {
+          "model": "gpt-6.3-astra",
+          "sha256": "ba2bea6fa8a0bb0c835c8d836654c02451cdb1b4d01ad8e77cdc078e5e9ab6bf",
+          "http": 200,
+          "header_ms": 5597,
+          "transport_error": null,
+          "turn": 4,
+          "reported_model": "gpt-6.3-astra",
+          "number": 1,
+          "attempt": 1,
+          "elapsed_ms": 21200,
+          "status": "toolUse"
+        },
+        {
+          "model": "gpt-6.3-astra",
+          "sha256": "8c873249031ad4c4264868e37746f8cf64925587d08be3b50172b0c504647710",
+          "http": 200,
+          "header_ms": 4587,
+          "transport_error": null,
+          "turn": 4,
+          "reported_model": "gpt-6.3-astra",
+          "number": 2,
+          "attempt": 1,
+          "elapsed_ms": 5591,
+          "status": "stop"
+        }
+      ],
+      "tool_calls": 52,
+      "inner_tool_events": 48,
+      "retries": 0
+    }
+  ],
+  "tracks": 6,
+  "bars": 16,
+  "notes": 253,
+  "bpm": 96.0,
+  "duration_seconds": 55.325958,
+  "sample_rate": 48000,
+  "tail_samples": 737084,
+  "lufs": -33.41,
+  "dbtp": -18.61,
+  "wav_check": {
+    "peak": 0.1170212,
+    "frames": 2655646,
+    "finite": true,
+    "non_silent": true,
+    "clipped_samples": 0,
+    "lufs": -33.42,
+    "dbtp": -18.61,
+    "sha256": "89623354bba51475c229afb4bb82d2b67d46787f0e8cf408d92dea3bf36e3ef7"
+  },
+  "preview": {
+    "path": "preview.mp3",
+    "sha256": "00dbb2a864a7045d318a60bc71b99238c5c68d546f86613ef1ada3320f419a58",
+    "kbps": 192,
+    "seconds": 55.368,
+    "sample_rate": 48000,
+    "lufs": -33.71,
+    "dbtp": -18.92,
+    "peak": 0.1129695,
+    "frames": 2655646,
+    "finite": true,
+    "non_silent": true,
+    "clipped_samples": 0
+  },
+  "project": {
+    "path": "project.mproj.json",
+    "name": "Untitled",
+    "reopened": true,
+    "tracks": 6,
+    "revision": 30,
+    "sha256": "61784d55d583036d7f9e3c1bff856ca6a669fba3f6a86a94709b5440ca90db09"
+  },
+  "engine_sha256": "1ed491e1f9ed9239e38cb5322469f07d45297fd72566e5c3dfac381b2d4ee89f",
+  "failed_runs": 0,
+  "http_failures": 0,
+  "request_failures": 0,
+  "tool_errors": 0,
+  "lra_lu": 16.34,
+  "notes_per_bar": 15.812,
+  "sound_sources": [
+    {
+      "name": "FluidR3 GM",
+      "id": "sf2.fluidr3_gm",
+      "sha256": "74594e8f4250680adf590507a306655a299935343583256f3b722c48a1bc1cb0"
+    }
+  ],
+  "instrumentation": [
+    {
+      "name": "低弦脉动",
+      "preset": "gm.cello",
+      "notes": 60
+    },
+    {
+      "name": "高弦和声",
+      "preset": "gm.string_ensemble",
+      "notes": 57
+    },
+    {
+      "name": "双簧管 · 夜色",
+      "preset": "sf2.b0.p68",
+      "notes": 31
+    },
+    {
+      "name": "圆号 · 越岭",
+      "preset": "sf2.b0.p60",
+      "notes": 25
+    },
+    {
+      "name": "定音鼓 · 攀升",
+      "preset": "sf2.b0.p47",
+      "notes": 39
+    },
+    {
+      "name": "铜管齐奏 · 晨光",
+      "preset": "gm.brass_section",
+      "notes": 41
+    }
+  ]
+}

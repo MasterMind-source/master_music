@@ -225,13 +225,44 @@ fn import_copy_requires_released_project_and_explicit_external_media_scope() {
     assert!(!destination.exists());
     assert_eq!(copy(true)["status"], "succeeded");
     assert_eq!(before, fs::read(&manifest).unwrap());
+    let portable = root.join("portable");
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_music-engine"));
+    cmd.arg("copy-project")
+        .arg(&source)
+        .arg(&portable)
+        .arg("--relative-media");
+    assert!(!cmd.status().unwrap().success());
+    assert!(cmd.arg(&media).status().unwrap().success());
+    let moved = root.join("已移动");
+    fs::rename(portable, &moved).unwrap();
+    let raw = fs::read(moved.join("project.mproj.json")).unwrap();
+    let doc: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    let region = &doc["tracks"][0]["audio_regions"][0];
+    assert_eq!(region["source_path"], "media-1.wav");
+    assert_eq!(region["source"], "media-1.wav");
+    assert_eq!(
+        fs::read(moved.join("media-1.wav")).unwrap(),
+        fs::read(&wav_path).unwrap()
+    );
     fs::remove_file(wav_path).unwrap();
+    c.ok(json!({"op":"open","path":moved}));
+    c.ok(json!({"op":"export_wav","path":"moved.wav","start_beat":0,"end_beat":1}));
+    c.ok(json!({"op":"close"}));
+    fs::write(moved.join("media-1.wav"), b"changed").unwrap();
+    assert_eq!(
+        c.call(json!({"op":"open","path":moved}))["error_code"],
+        "audio_source_changed"
+    );
     c.ok(json!({"op":"open","path":destination}));
     assert_eq!(
         c.ok(json!({"op":"audio_query","track_id":t}))["regions"][0]["position_samples"],
         120
     );
     c.ok(json!({"op":"export_wav","path":"copied.wav","start_beat":0,"end_beat":1}));
+    assert_eq!(
+        fs::read(root.join("moved.wav")).unwrap(),
+        fs::read(root.join("copied.wav")).unwrap()
+    );
 }
 
 #[test]

@@ -106,7 +106,27 @@ fn allowed(q: &Value) -> bool {
     }
 }
 
-pub(super) fn scope(before: &Project, after: &Project) -> Res<Value> {
+fn conflict(kind: &str, bus: Option<&str>, tracks: &[&str]) -> String {
+    let mut details = json!({"conflict_kind":kind, "locked_track_ids":tracks});
+    if let Some(id) = bus {
+        details["bus_id"] = json!(id);
+    }
+    format!("locked_scope|{}", json!({"details":details}))
+}
+
+pub(super) fn checked_scope(q: &Value, before: &Project, after: &Project) -> Res<Value> {
+    let locks = match q.get("locked_tracks") {
+        None => &[][..],
+        Some(v) => v.as_array().ok_or("invalid_locks")?.as_slice(),
+    };
+    if locks.iter().any(|id| !valid_id(id)) {
+        return err("locked_scope");
+    }
+    if locks.iter().any(|id| id == "all") {
+        return Err(conflict("global_freeze", None, &[]));
+    }
+    // A title change has no track dependencies. Only a global freeze blocks it.
+    let locked = |id: &str| locks.iter().any(|lock| lock == id);
     let mut ids = Vec::new();
     for (a, b) in [(before, after), (after, before)] {
         for t in &a.tracks {
@@ -150,12 +170,15 @@ pub(super) fn scope(before: &Project, after: &Project) -> Res<Value> {
             .iter()
             .filter(|t| t.mix.solo)
             .map(|t| &t.track_id));
+    let mut master_affected = master;
     let mut global = solo_changed
         || timeline
         || master
         || before.sample_rate != after.sample_rate
         || before.schema_version != after.schema_version
         || reordered;
+    let mut shared_return = None;
+    let direct_count = ids.len();
     if !global && (before.mix_buses.is_some() || after.mix_buses.is_some()) {
         use crate::dsp::routing::Graph;
         let old = Graph::build(before)?;
@@ -173,6 +196,7 @@ pub(super) fn scope(before: &Project, after: &Project) -> Res<Value> {
                 if n.id == "master" {
                     // Ordinary summing is a sink. Only the master detector
                     // can turn a source change into a project-wide change.
+                    master_affected |= keyed;
                     global |= keyed;
                     continue;
                 }
@@ -200,31 +224,41 @@ pub(super) fn scope(before: &Project, after: &Project) -> Res<Value> {
                     ids.push(n.id.clone());
                 }
                 for &(source, _) in &n.inputs {
+                    let owner = &graph.nodes[source];
+                    if owner.track.is_some() && locked(&owner.id) && shared_return.is_none() {
+                        shared_return = Some((n.id.clone(), owner.id.clone()));
+                    }
                     affected[source] = true;
                 }
             }
         }
     }
+    if global && !locks.is_empty() {
+        let tracks: Vec<_> = locks.iter().filter_map(Value::as_str).take(8).collect();
+        return Err(if master_affected {
+            conflict("master", Some("master"), &tracks)
+        } else {
+            conflict("global", None, &tracks)
+        });
+    }
+    let direct: Vec<_> = ids[..direct_count]
+        .iter()
+        .map(String::as_str)
+        .filter(|id| locked(id))
+        .take(8)
+        .collect();
+    if !direct.is_empty() {
+        return Err(conflict("track", None, &direct));
+    }
+    if let Some((bus, track)) = shared_return {
+        return Err(conflict("shared_return", Some(&bus), &[&track]));
+    }
+    if let Some(id) = ids[direct_count..].iter().find(|id| locked(id)) {
+        return Err(conflict("sidechain", None, &[id]));
+    }
     Ok(
         json!({"track_ids":ids,"timeline":timeline,"master":master,"buses":buses,"order":order,"global":global}),
     )
-}
-
-pub(super) fn check_locks(q: &Value, scope: &Value) -> Res<()> {
-    if let Some(locks) = q.get("locked_tracks") {
-        for lock in locks.as_array().ok_or("invalid_locks")? {
-            if !valid_id(lock)
-                || scope["global"] == true
-                || lock == "all"
-                || scope["track_ids"]
-                    .as_array()
-                    .is_some_and(|ids| ids.contains(lock))
-            {
-                return err("locked_scope");
-            }
-        }
-    }
-    Ok(())
 }
 
 // Only the latest receipt, never the snapshots, is part of the atomic document.
@@ -527,12 +561,8 @@ impl Engine {
             next.dirty = s.project.dirty;
             None
         } else {
-            let affected = scope(&s.project, &next)?;
-            check_locks(q, &affected)?;
+            let affected = checked_scope(q, &s.project, &next)?;
             let entry = edits::Entry::group(id.into(), &s.project, &next, affected)?;
-            if self.history.would_exceed(&entry) {
-                return err("history_budget_exceeded");
-            }
             next.revision = s
                 .project
                 .revision

@@ -1,8 +1,24 @@
 import { contextBridge, ipcRenderer, webUtils } from "electron";
-import type { Desktop, ExportFormat, ReferenceHarmonyChoice, ReferenceRange } from "./desktop-types";
+import type { Desktop, Theme, AudioPreset, ScoreGrid, ExportFormat, ReferenceHarmonyChoice, ReferenceRange } from "./desktop-types";
 import type { EditorSelection, ChatProgress, ChatToolEvent, LockScopeInput, SyncState } from "./sync-types";
 import type { CreationMode, TurnPreferences } from "./composer-options";
 import type { ReplyStyleId } from "./reply-styles";
+
+// Sandboxed preloads cannot require local modules. Apply at parser start, even
+// when Chromium has not yet inserted <html> into the empty document.
+const argument = process.argv.slice().reverse().find(arg => arg.startsWith("--music-theme="))?.slice("--music-theme=".length);
+const initialTheme: Theme = argument === "dark" || argument === "eyecare" || argument === "neon" ? argument : "light";
+if (typeof document !== "undefined") {
+  if (document.documentElement) document.documentElement.dataset.theme = initialTheme;
+  else {
+    const observer = new MutationObserver(() => {
+      if (!document.documentElement) return;
+      observer.disconnect();
+      document.documentElement.dataset.theme = initialTheme;
+    });
+    observer.observe(document, { childList: true });
+  }
+}
 
 const skills: Desktop["skills"] = {
   list: (id) => ipcRenderer.invoke("desktop-project", id, "skills:list"),
@@ -21,8 +37,24 @@ const nativeAudio: Pick<Desktop, "audioCapabilityStatus" | "verifyAudioEndpoint"
   cancelListeningNote: (id, turnId) => ipcRenderer.invoke("desktop-project", id, "cancelListeningNote", turnId),
 };
 
+async function invokeEdit(id: string, op: string, ...args: unknown[]) {
+  const value = await ipcRenderer.invoke("desktop-project", id, op, ...args);
+  if (value?.error_code === "locked_scope" || value?.error_code === "locked_scope_violation")
+    throw Object.assign(Error(value.error_code), { code: value.error_code, details: value.details });
+  return value;
+}
+
 const desktop: Desktop = {
   ...nativeAudio,
+  initialTheme,
+  async setTheme(theme) {
+    await ipcRenderer.invoke("desktop:set-theme", theme);
+    document.documentElement.dataset.theme = theme;
+    window.dispatchEvent(new Event("music-theme"));
+  },
+  renameProject: (id, name, revision) => invokeEdit(id, "renameProject", name, revision),
+  getSongMeta: id => ipcRenderer.invoke("desktop-project", id, "getSongMeta"),
+  setSongMeta: (id, meta) => ipcRenderer.invoke("desktop-project", id, "setSongMeta", meta),
   listenStatus: (id,pick) => ipcRenderer.invoke("desktop-project",id,"listenStatus",pick),
   listenAuto: (id,pick,key) => ipcRenderer.invoke("desktop-project",id,"listenAuto",pick,key),
   listenRefine: (id,pick,options) => ipcRenderer.invoke("desktop-project",id,"listenRefine",pick,options),
@@ -116,6 +148,7 @@ const desktop: Desktop = {
     ["modelInfo", "modelWW", "modelId", "modelFile"].includes(action)
       ? ipcRenderer.invoke("desktop-project", id, action, value)
       : Promise.reject(Error("无效模型操作")),
+  openExample: id => ipcRenderer.invoke("desktop-project", id, "openExample"),
   importProject: (id: string) =>
     ipcRenderer.invoke("desktop-project", id, "importProject"),
   reference: (id: string) =>
@@ -161,16 +194,7 @@ const desktop: Desktop = {
     revision: number,
     groupId?: string,
   ) =>
-    ipcRenderer.invoke(
-      "desktop-project",
-      id,
-      "edit",
-      track,
-      action,
-      steps,
-      revision,
-      groupId,
-    ),
+    invokeEdit(id, "edit", track, action, steps, revision, groupId),
   preview: (id: string, preset: string) =>
     ipcRenderer.invoke("desktop-project", id, "preview", preset),
   bindDefaults: (id: string) =>
@@ -178,9 +202,10 @@ const desktop: Desktop = {
   bind: (id: string, t: string, p: string, r: number) =>
     ipcRenderer.invoke("desktop-project", id, "bind", t, p, r),
   mix: (id: string, t: string, p: string, v: boolean, r: number) =>
-    ipcRenderer.invoke("desktop-project", id, "mix", t, p, v, r),
-  exportFiles: (id: string, f: ExportFormat, a: number, b: number, trackIds?: string[]) =>
-    ipcRenderer.invoke("desktop-project", id, "exportFiles", f, a, b, ...(trackIds === undefined ? [] : [trackIds])),
+    invokeEdit(id, "mix", t, p, v, r),
+  exportFiles: (id: string, f: ExportFormat, a: number, b: number, trackIds?: string[], jobId?: string, packageAudio?: AudioPreset, grid?: ScoreGrid) =>
+    ipcRenderer.invoke("desktop-project", id, "exportFiles", f, a, b, trackIds, jobId, packageAudio, grid),
+  cancelExport: (id: string, jobId: string) => ipcRenderer.invoke("desktop-project", id, "cancelExport", jobId),
   notifyTaskDone: (payload) => ipcRenderer.invoke("desktop:notify-task-done", payload),
   addAudio: (id: string, name: string) =>
     ipcRenderer.invoke("desktop-project", id, "addAudio", name),
@@ -222,24 +247,21 @@ const desktop: Desktop = {
   previewMidi: (id, source, options) => ipcRenderer.invoke("desktop-project", id, "previewMidi", source, options),
   commitMidi: (id, source, preview) => ipcRenderer.invoke("desktop-project", id, "commitMidi", source, preview),
   discardMidi: (id, source) => ipcRenderer.invoke("desktop-project", id, "discardMidi", source),
-  dropAudioSample: (
-    id: string,
-    file: File,
-    track: string | null,
-    beat: number,
-    rev: number,
-  ) => {
-    const filename = webUtils.getPathForFile(file);
-    return filename
-      ? ipcRenderer.invoke(
-          "desktop-project",
-          id,
-          "dropAudioSample",
-          track,
-          beat,
-          rev,
-          filename,
-        )
+  onLockConflict: listener => {
+    const receive = (_: unknown, id: string, details: Parameters<typeof listener>[1]) => listener(id, details);
+    ipcRenderer.on("lock-conflict", receive);
+    return () => ipcRenderer.removeListener("lock-conflict", receive);
+  },
+  onSampleProgress: listener => {
+    const receive = (_: unknown, id: string, item: Parameters<typeof listener>[1]) => listener(id, item);
+    ipcRenderer.on("sample-progress", receive);
+    return () => ipcRenderer.removeListener("sample-progress", receive);
+  },
+  cancelSamples: id => ipcRenderer.invoke("desktop-project", id, "cancelSamples"),
+  dropAudioSample: (id, files, track, beat, rev) => {
+    const names = files.map(file => webUtils.getPathForFile(file));
+    return names.every(Boolean)
+      ? ipcRenderer.invoke("desktop-project", id, "dropAudioSample", track, beat, rev, names)
       : Promise.reject(Error("请选择本地音频文件"));
   },
   command: (id: string, text: string, readOnly?: boolean) =>
@@ -291,9 +313,9 @@ const desktop: Desktop = {
   add: (id: string, name: string, preset: string) =>
     ipcRenderer.invoke("desktop-project", id, "add", name, preset),
   pan: (id: string, track: string, value: number, revision: number) =>
-    ipcRenderer.invoke("desktop-project", id, "pan", track, value, revision),
+    invokeEdit(id, "pan", track, value, revision),
   gain: (id: string, track: string, db: number, revision: number) =>
-    ipcRenderer.invoke("desktop-project", id, "gain", track, db, revision),
+    invokeEdit(id, "gain", track, db, revision),
   note: (
     id: string,
     track: string,
@@ -317,13 +339,13 @@ const desktop: Desktop = {
   midi: (id: string) => ipcRenderer.invoke("desktop-project", id, "midi"),
   cancelPreview: (id: string) =>
     ipcRenderer.invoke("desktop-project", id, "cancelPreview"),
-  optimizeMix: (id, pick, note, revision) => ipcRenderer.invoke("desktop-project", id, "optimizeMix", pick, note, revision),
+  optimizeMix: (id, pick, note, revision) => invokeEdit(id, "optimizeMix", pick, note, revision),
   previewStatus: (id, url) => ipcRenderer.invoke("desktop-project", id, "previewStatus", url),
   monoCheck: (id, url) => ipcRenderer.invoke("desktop-project", id, "monoCheck", url),
-  mixerEdit: (id, edit, revision) => ipcRenderer.invoke("desktop-project", id, "mixerEdit", edit, revision),
+  mixerEdit: (id, edit, revision) => invokeEdit(id, "mixerEdit", edit, revision),
   sendLevel: (id: string, track: string, bus: string, db: number | null, revision: number) =>
-    ipcRenderer.invoke("desktop-project", id, "sendLevel", track, bus, db, revision),
-  clearSolo: (id: string, revision: number) => ipcRenderer.invoke("desktop-project", id, "clearSolo", revision),
+    invokeEdit(id, "sendLevel", track, bus, db, revision),
+  clearSolo: (id: string, revision: number) => invokeEdit(id, "clearSolo", revision),
   renderUrl: (id: string, a: number, b: number, trackId?: string) =>
     ipcRenderer.invoke("desktop-project", id, "renderUrl", a, b, trackId),
   render: (id: string, ...range: number[]) =>

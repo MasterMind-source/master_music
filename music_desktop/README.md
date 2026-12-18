@@ -122,18 +122,20 @@ Lite 默认快照会保存完整工程。恢复快照会还原片段、音轨和
 powershell -ExecutionPolicy Bypass -File scripts/test-windows.ps1
 ```
 
-10B 使用登录桌面。保留同一次成功 CI 的 `promote` 摘要，按 `windows_id` 下载归档，解压到 `C:\ci` 并保留同目录的 `windows-manifest.json`。将摘要中的 `windows_sha256` 和已核实的旧版安装包摘要分别赋给下列变量。用新证据目录执行，外部工程目录可另用 `-ProjectRoots` 指定。
+10B 使用登录桌面和 CI 对应提交的干净工作树。将同一次成功 CI 的 `promote` 摘要中十项字段原样保存为 `frozen-lock.json`，按 `windows_id` 下载归档，解压到变量 `$ciDir` 指向的目录，并保留同目录的 `windows-manifest.json`。将摘要中的 `windows_sha256` 和已核实的旧版安装包摘要分别赋给下列变量。用新证据目录执行，外部工程目录可另用 `-ProjectRoots` 指定。
 
 ```powershell
-./scripts/smoke-windows.ps1 -InstallDirectory 'C:\测试\音乐 安装' -VerifyUninstall `
-  -PreviewSetupPath 'C:\ci\Master-Music-0.2.1-win-x64-Setup.exe' -PreviewSha256 $previewSha256 `
-  -SetupPath 'C:\ci\Master-Music-0.2.2-win-x64-Setup.exe' -ExpectedSha256 $windowsSha256 `
-  -EvidenceDirectory 'C:\ci\upgrade-evidence'
+./scripts/smoke-windows.ps1 -InstallDirectory (Join-Path $env:LOCALAPPDATA '测试\音乐 安装') -VerifyUninstall `
+  -PreviewSetupPath (Join-Path $ciDir 'Master-Music-0.2.2-win-x64-Setup.exe') -PreviewSha256 $previewSha256 `
+  -SetupPath (Join-Path $ciDir 'Master-Music-0.2.3-win-x64-Setup.exe') -ExpectedSha256 $windowsSha256 `
+  -LockPath (Join-Path $ciDir 'frozen-lock.json') -EvidenceDirectory (Join-Path $ciDir 'upgrade-evidence')
 ```
 
-上例从 `v0.2.1-beta` 原位升级到 `v0.2.2-beta`。旧版创建默认 Schema 2.0 工程，同时植入固定的 1.0 钢琴工程。两版分别核验 20 份官方技能、重开两个工程并检查非静音渲染。升级后首次启动前及渲染后均比对原文件长度和 SHA-256。按提示完成资源管理器拖放、音源改名与重开、混音导出、听审和撤销重做。听审需另行授权。仅传本地包参数的冒烟不能替代跨版本验收。
+上例从 `v0.2.2-beta` 原位升级到 `v0.2.3-beta`。旧版创建含输入增益、并行压缩、发送、混响返回和锁轨的 Schema 2.0 工程，同时植入固定的 1.0 钢琴工程。两版分别核验 20 份官方技能、重开两个工程并检查非静音渲染。安装、重装和卸载前后逐文件比对工程和 `music_invariants.json` 的 SHA-256。重开时 MCP 会重建会话 ID，验收会复核工程原始摘要、记忆文件内部校验值，以及除会话 ID 和派生校验值外所有字段的摘要，并验证锁轨保护共享返回。新版还会校验《潮汐来信》并重开副本试听。按提示完成资源管理器拖放、音源改名与重开、混音导出、听审和撤销重做。听审需另行授权。仅传本地包参数的冒烟不能替代跨版本验收。
 
-10B 通过并获得发布确认后，才能在同一提交的 `main` 上手动触发发布工作流。填写 CI 摘要的全部十项字段。若重跑 CI，须重跑全部作业并重新锁定、实测。工作流将在草稿回验和标签复核通过后自动公开预发行。
+10B 在重装、卸载及文件校验全部通过后生成 `upgrade-evidence/10b.json`。由发布审批人核验完整记录，确认提交、十项冻结身份与 0.2.2 安装包 SHA-256 一致后，将该文件内容写入 GitHub 受保护环境 `release-10b` 的环境密钥 `APPROVED_10B_JSON`，并为环境配置必需审批人。其他含本机路径的验收文件仅留在测试机。
+
+获得发布授权后，在同一提交上创建并推送对应标签，从 `main` 手动触发工作流，只填写 CI 摘要的十项字段。重跑 CI 后须重新冻结并重做 10B。审批通过后，工作流会在创建草稿前核对回执，回读草稿并复核标签，再公开预发行。公开后自动匿名核验发布页、四包和 `SHA256SUMS.txt`。若此步失败，预发行可能已经公开，须先检查公开状态。
 
 安装向导默认使用 `%LOCALAPPDATA%\Programs\Master Music`，首次安装可换到其他目录。重装沿用原位置。需要换位置时，可先从 Windows「应用和功能」卸载应用，再运行安装包。工程和偏好设置保存在独立位置。还在使用早期 Squirrel 预览版时，可在运行新版安装包前卸载旧版。
 
@@ -155,9 +157,15 @@ npm run package
 - **单轨音量确认**。明确点名一条音轨或指向当前选区、并指定调高或调低多少 dB 时，模型照常选轨和调用混音工具。若第一步只有这一次写入，工程返回的增益和新修订都吻合，制作人和精简风格直接显示回执。其他回复风格、恢复中的请求、用户中途纠正或包含其他编辑时，仍由模型继续处理。
 - **复测点名和选中轨编辑**。更新桌面后台后，在仓库根目录运行 `MUSIC_CHAT_TIMING=1 MUSIC_LIVE_INTENT=1 MUSIC_LIVE_EDIT_PAIRS=5 node --test --test-reporter=spec --test-name-pattern='^live model resolves' music_desktop/tests/arrangement.test.cjs`。每对都使用两个初始为 −6 dB 的贝斯轨和相同选区，交替变换用例先后顺序，断言只有目标轨变成 −9 dB 且工程版本只增加一次。每个子用例使用新的临时工程并产生真实模型用量。计时日志里的 `gain-confirmed-locally` 表示本轮从引擎回执生成了确认语。
 - **拆分对话耗时**。先运行 `npm --prefix music_desktop run resources` 更新桌面后台。在仓库根目录运行 `MUSIC_CHAT_TIMING=1 MUSIC_LIVE_INTENT=1 MUSIC_LIVE_RETRY=1 node --test --test-name-pattern='^live model ' music_desktop/tests/{arrangement,context-lifecycle}.test.cjs` 可复测三组真实模型用例（Bash）。每行 `music-chat-timing` 给出从本轮开始经过的毫秒数。按 `turn`、`requestNumber` 和 `attempt` 区分回合、模型请求和自动重试。`http-send` 到 `http-headers` 是客户端等待响应头的时间，`first-content` 是首个文本、思考片段或工具调用，`tool-finished.durationMs` 是本地工具耗时。计时默认关闭，不输出提示词、回复、工具参数或密钥。
-- **验证 Linux 安装产物**。运行 `xvfb-run -a npm --prefix music_desktop run smoke:installed -- "/绝对路径/master-music-desktop"`。Fedora 还可运行 `bash music_desktop/scripts/smoke-fedora.sh <RPM路径>`，在临时根目录验证安装、同版本重装与卸载后工程仍可读取。
+- **验证 Linux 安装产物**。将 `APP_BINARY` 设为安装后可执行文件的路径，运行 `xvfb-run -a npm --prefix music_desktop run smoke:installed -- "$APP_BINARY"`。Fedora 还可运行 `bash music_desktop/scripts/smoke-fedora.sh <RPM路径>`，在临时根目录验证安装、同版本重装与卸载后工程仍可读取。
 - **测量渲染时间**。运行 `node music_desktop/scripts/benchmark.mjs`，脚本会在临时任务中测量 32 轨全曲导出和单轨独奏四小节的耗时。
-- **签名与验证范围**。本地默认产物未签名。Windows 可配置 `MUSIC_WINDOWS_PFX` 和 `MUSIC_WINDOWS_PFX_PASSWORD`，macOS 可配置 `MUSIC_MAC_IDENTITY` 和 `MUSIC_APPLE_KEYCHAIN_PROFILE`。原生平台安装、跨版本升级与人工试听的验证记录见[桌面开发计划](../docs/DESKTOP_GUI_DEVELOPMENT_PLAN.md)。
+- **签名与验证范围**。本地默认产物未签名。Windows 可配置 `MUSIC_WINDOWS_PFX` 和 `MUSIC_WINDOWS_PFX_PASSWORD`，macOS 可配置 `MUSIC_MAC_IDENTITY` 和 `MUSIC_APPLE_KEYCHAIN_PROFILE`。本轮安装、升级与试听请按上面的 10A / 10B 流程分别核验。
+
+### 早期平台验收记录
+
+- Fedora 43 x86_64 在隔离 RPM 根目录验证了安装、同版本重装和卸载，工程摘要保持一致。使用宿主图形和音频库，未覆盖全新系统的依赖解析。
+- 2026-12-12，Windows 10 专业版 x64（19045）使用未签名 Squirrel 0.1.0 开发包，验证了快捷方式、中文与空格路径、随包编解码、重开、MIDI、8 秒非静音 WAV、同版本重装及卸载，工程摘要保持一致。安装包 SHA-256 为 `b2c2d6402796d6877c0b7be45924003676fe6f9663a0d5a76397ee4978b4330e`。
+- 以上记录不覆盖当前安装包、Windows 11、macOS、跨版本升级或人工听感。
 
 ## 项目、对话与设置
 

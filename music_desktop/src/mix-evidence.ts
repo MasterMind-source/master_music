@@ -121,6 +121,53 @@ export function mixChanges(before: Mixer, after: Mixer) {
   return { changes, touched_track_ids: [...new Set(changes.filter(c => c.target === "track").map(c => c.id))] };
 }
 
+// Use the complete graph, including Return-to-Return sends that do not
+// belong to any track row. Ordinary summing into Master is not a sidechain.
+function protectedRoutes(state: Summary, locked: string[]) {
+  if (!locked.length) return;
+  const sends = state.mix_buses?.sends ?? [], keys = state.mix_buses?.sidechains ?? [];
+  const owners = new Map<string, Set<string>>(locked.map(id => [id, new Set([id])]));
+  for (let changed = true; changed;) {
+    changed = false;
+    for (const { track_id, bus_id } of sends) {
+      const sources = owners.get(track_id);
+      if (!sources) continue;
+      const bus = owners.get(bus_id) ?? new Set<string>();
+      const count = bus.size;
+      for (const id of sources) bus.add(id);
+      owners.set(bus_id, bus);
+      if (count !== bus.size) changed = true;
+    }
+  }
+  const protectedIds = new Set([...owners.keys(), "master"]);
+  for (let count = -1; count !== protectedIds.size;) {
+    count = protectedIds.size;
+    for (const { source_id, target_id } of keys) if (protectedIds.has(target_id)) protectedIds.add(source_id);
+    for (const { track_id, bus_id } of sends) if (protectedIds.has(bus_id)) protectedIds.add(track_id);
+  }
+  const routes = {
+    master: true,
+    returns: mixerReturns(state).filter(bus => protectedIds.has(bus.bus_id)).map(({ bus_id }) => ({
+      bus_id, locked_track_ids: [...(owners.get(bus_id) ?? [])],
+      sources: sends.filter(s => s.bus_id === bus_id).map(s => s.track_id),
+    })),
+    sidechains: keys.filter(k => protectedIds.has(k.target_id)),
+  };
+  // Dense fan-out repeats the same UUIDs hundreds of times. Keep every edge
+  // by referring to a single ordered list of IDs when the graph dominates.
+  if (size(routes) + size(locked) <= 12_288) return routes;
+  const node_ids = [...protectedIds];
+  const index = (id: string) => node_ids.indexOf(id);
+  return {
+    master: true, node_ids,
+    returns: routes.returns.map(bus => ({
+      bus_id: bus.bus_id, locked_node_indexes: bus.locked_track_ids.map(index),
+      source_node_indexes: bus.sources.map(index),
+    })),
+    sidechain_node_indexes: routes.sidechains.map(k => [index(k.source_id), index(k.target_id)]),
+  };
+}
+
 export function mixContext(state: Summary, snapshot: Mixer, locked_track_ids: string[], reference?: ReferenceReading, facts?: Row) {
   const profile = reference?.bundle?.validity === "valid" ? reference.bundle.fact_profile : reference?.preview?.fact_profile;
   const reference_audio = profile?.schema_version === 1 ? Object.fromEntries(
@@ -144,7 +191,7 @@ export function mixContext(state: Summary, snapshot: Mixer, locked_track_ids: st
   ];
   const result = {
     revision: state.revision, schema_version: state.schema_version, mix_v022_fx_v1: state.mix_v022_fx_v1,
-    locked_track_ids, limitations, reference_audio, track_count: channels.length, tracks: channels,
+    locked_track_ids, protected_routes: protectedRoutes(state, locked_track_ids), limitations, reference_audio, track_count: channels.length, tracks: channels,
     returns: snapshot.returns.map(({ id, ...bus }) => ({ bus_id: id, ...compact(bus) })), master: compact(snapshot.master),
     sidechains: snapshot.routing.sidechains.slice(0, 16), sidechain_count: snapshot.routing.sidechains.length,
     omitted_channels: 0,

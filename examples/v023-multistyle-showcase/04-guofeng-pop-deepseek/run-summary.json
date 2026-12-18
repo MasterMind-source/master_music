@@ -1,0 +1,695 @@
+{
+  "title": "渡口春迟",
+  "prompt": [
+    "想做一首中国风民乐与流行抒情融合的《渡口春迟》，像春雨中等船。先别写入，请用两个简短问题帮我选主奏和段落走向。",
+    "选纯器乐，笛声领奏，先静后开。请现在开始写入，16 小节，4/4，约 80 BPM，A 段四小节、B 段四小节、副歌八小节。这轮只写钢琴分解和弦与温暖弦乐铺底，让和声从朦胧转明朗。全曲仅用内置 FluidR3 GM，各轮请用一次简短的 music_program 查音色、分轨循环创作并保存，只返回摘要，一句话回复。",
+    "沿用已写的和声与长度，加一条五声音阶笛子主旋律和一条古筝感的拨弦回应，可用 GM 的长笛和 Koto。A 段留白，B 段上行，副歌把开头动机唱开。用一段简短的 music_program 循环写入并保存，简短回复。",
+    "保留现有声部，再加流行贝斯和克制的现代鼓组，副歌才全面进入，最后两小节渐弱收住。用力度和音量让笛声靠前，留足峰值余量，适合时加少许空间混响。用一次简短的 music_program 完成并保存，无需导出，一句话回复。"
+  ],
+  "provider": "ds",
+  "model": "deepseek-flash",
+  "protocol": "openai-completions",
+  "mode": "guided",
+  "status": "completed",
+  "empty_start": true,
+  "user_turns": 4,
+  "manual_edits": 0,
+  "elapsed_seconds": 146.119,
+  "attempt_count": 1,
+  "request_count": 11,
+  "tool_calls": 61,
+  "retries": 0,
+  "attempts": [
+    {
+      "attempt": 1,
+      "prompt": [
+        "想做一首中国风民乐与流行抒情融合的《渡口春迟》，像春雨中等船。先别写入，请用两个简短问题帮我选主奏和段落走向。",
+        "选纯器乐，笛声领奏，先静后开。请现在开始写入，16 小节，4/4，约 80 BPM，A 段四小节、B 段四小节、副歌八小节。这轮只写钢琴分解和弦与温暖弦乐铺底，让和声从朦胧转明朗。全曲仅用内置 FluidR3 GM，各轮请用一次简短的 music_program 查音色、分轨循环创作并保存，只返回摘要，一句话回复。",
+        "沿用已写的和声与长度，加一条五声音阶笛子主旋律和一条古筝感的拨弦回应，可用 GM 的长笛和 Koto。A 段留白，B 段上行，副歌把开头动机唱开。用一段简短的 music_program 循环写入并保存，简短回复。",
+        "保留现有声部，再加流行贝斯和克制的现代鼓组，副歌才全面进入，最后两小节渐弱收住。用力度和音量让笛声靠前，留足峰值余量，适合时加少许空间混响。用一次简短的 music_program 完成并保存，无需导出，一句话回复。"
+      ],
+      "status": "completed",
+      "process_seconds": 151.903,
+      "turns": [
+        {
+          "mode": "guided",
+          "status": "completed",
+          "ms": 13957,
+          "revision": 2,
+          "failure": null,
+          "tools": [
+            {
+              "name": "music_skill",
+              "phase": "done",
+              "durationMs": 0
+            },
+            {
+              "name": "music_skill",
+              "phase": "done",
+              "durationMs": 0
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 3
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 9
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 4
+            }
+          ],
+          "budget_tool_calls": 5,
+          "turn": 1,
+          "prompt": "想做一首中国风民乐与流行抒情融合的《渡口春迟》，像春雨中等船。先别写入，请用两个简短问题帮我选主奏和段落走向。",
+          "requests": 3,
+          "retries": 0,
+          "tool_errors": 0,
+          "reply_has_question": true,
+          "tracks": 0,
+          "notes": 0
+        },
+        {
+          "mode": "guided",
+          "status": "completed",
+          "ms": 68487,
+          "revision": 12,
+          "failure": null,
+          "tools": [
+            {
+              "name": "music_program",
+              "phase": "error",
+              "errorCode": "note_outside_range",
+              "durationMs": 420
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 5
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 3
+            },
+            {
+              "name": "music_project",
+              "phase": "done",
+              "durationMs": 31,
+              "appliedRevision": 3
+            },
+            {
+              "name": "music_arrange",
+              "phase": "done",
+              "durationMs": 31,
+              "appliedRevision": 4
+            },
+            {
+              "name": "music_arrange",
+              "phase": "done",
+              "durationMs": 30,
+              "appliedRevision": 5
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 105,
+              "appliedRevision": 6
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 32,
+              "appliedRevision": 7
+            },
+            {
+              "name": "music_revise",
+              "phase": "error",
+              "errorCode": "note_outside_range",
+              "durationMs": 102
+            },
+            {
+              "name": "music_program",
+              "phase": "error",
+              "errorCode": "tool_error",
+              "durationMs": 68
+            },
+            {
+              "name": "music_program",
+              "phase": "done",
+              "durationMs": 283
+            },
+            {
+              "name": "music_inspect",
+              "phase": "done",
+              "durationMs": 5
+            },
+            {
+              "name": "music_revise",
+              "phase": "done",
+              "durationMs": 46,
+              "appliedRevision": 8
+            },
+            {
+              "name": "music_revise",
+              "phase": "done",
+              "durationMs": 33,
+              "appliedRevision": 9
+            },
+            {
+              "name": "music_revise",
+              "phase": "done",
+              "durationMs": 50,
+              "appliedRevision": 10
+            },
+            {
+              "name": "music_revise",
+              "phase": "done",
+              "durationMs": 47,
+              "appliedRevision": 11
+            },
+            {
+              "name": "music_project",
+              "phase": "done",
+              "durationMs": 24,
+              "appliedRevision": 12
+            },
+            {
+              "name": "music_inspect",
+              "phase": "done",
+              "durationMs": 3
+            }
+          ],
+          "budget_tool_calls": 18,
+          "turn": 2,
+          "prompt": "选纯器乐，笛声领奏，先静后开。请现在开始写入，16 小节，4/4，约 80 BPM，A 段四小节、B 段四小节、副歌八小节。这轮只写钢琴分解和弦与温暖弦乐铺底，让和声从朦胧转明朗。全曲仅用内置 FluidR3 GM，各轮请用一次简短的 music_program 查音色、分轨循环创作并保存，只返回摘要，一句话回复。",
+          "requests": 4,
+          "retries": 0,
+          "tool_errors": 3,
+          "reply_has_question": false,
+          "tracks": 2,
+          "notes": 170,
+          "project_sha256": "52f76a47f134b33ea264e7eba89cf0e1f63976e6b6d77a22340e68f9b0996aae"
+        },
+        {
+          "mode": "guided",
+          "status": "completed",
+          "ms": 36575,
+          "revision": 21,
+          "failure": null,
+          "tools": [
+            {
+              "name": "music_program",
+              "phase": "done",
+              "durationMs": 456
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 3
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 2
+            },
+            {
+              "name": "music_arrange",
+              "phase": "done",
+              "durationMs": 27,
+              "appliedRevision": 13
+            },
+            {
+              "name": "music_arrange",
+              "phase": "done",
+              "durationMs": 24,
+              "appliedRevision": 14
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 31,
+              "appliedRevision": 15
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 25,
+              "appliedRevision": 16
+            },
+            {
+              "name": "music_revise",
+              "phase": "done",
+              "durationMs": 49,
+              "appliedRevision": 17
+            },
+            {
+              "name": "music_revise",
+              "phase": "done",
+              "durationMs": 60,
+              "appliedRevision": 18
+            },
+            {
+              "name": "music_revise",
+              "phase": "done",
+              "durationMs": 46,
+              "appliedRevision": 19
+            },
+            {
+              "name": "music_revise",
+              "phase": "done",
+              "durationMs": 59,
+              "appliedRevision": 20
+            },
+            {
+              "name": "music_project",
+              "phase": "done",
+              "durationMs": 38,
+              "appliedRevision": 21
+            },
+            {
+              "name": "music_inspect",
+              "phase": "done",
+              "durationMs": 6
+            }
+          ],
+          "budget_tool_calls": 13,
+          "turn": 3,
+          "prompt": "沿用已写的和声与长度，加一条五声音阶笛子主旋律和一条古筝感的拨弦回应，可用 GM 的长笛和 Koto。A 段留白，B 段上行，副歌把开头动机唱开。用一段简短的 music_program 循环写入并保存，简短回复。",
+          "requests": 2,
+          "retries": 0,
+          "tool_errors": 0,
+          "reply_has_question": false,
+          "tracks": 4,
+          "notes": 301,
+          "project_sha256": "f79d40b39a6c0aab62b38231e49e504c211932467ff6943d8a37173fc0e76bca"
+        },
+        {
+          "mode": "guided",
+          "status": "completed",
+          "ms": 27100,
+          "revision": 42,
+          "failure": null,
+          "tools": [
+            {
+              "name": "music_program",
+              "phase": "done",
+              "durationMs": 742
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 3
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 3
+            },
+            {
+              "name": "music_arrange",
+              "phase": "done",
+              "durationMs": 21,
+              "appliedRevision": 22
+            },
+            {
+              "name": "music_arrange",
+              "phase": "done",
+              "durationMs": 25,
+              "appliedRevision": 23
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 31,
+              "appliedRevision": 24
+            },
+            {
+              "name": "music_sound",
+              "phase": "done",
+              "durationMs": 25,
+              "appliedRevision": 25
+            },
+            {
+              "name": "music_revise",
+              "phase": "done",
+              "durationMs": 39,
+              "appliedRevision": 26
+            },
+            {
+              "name": "music_revise",
+              "phase": "done",
+              "durationMs": 41,
+              "appliedRevision": 27
+            },
+            {
+              "name": "music_mix",
+              "phase": "done",
+              "durationMs": 22,
+              "appliedRevision": 28
+            },
+            {
+              "name": "music_mix",
+              "phase": "done",
+              "durationMs": 19,
+              "appliedRevision": 29
+            },
+            {
+              "name": "music_mix",
+              "phase": "done",
+              "durationMs": 25,
+              "appliedRevision": 30
+            },
+            {
+              "name": "music_mix",
+              "phase": "done",
+              "durationMs": 24,
+              "appliedRevision": 31
+            },
+            {
+              "name": "music_mix",
+              "phase": "done",
+              "durationMs": 32,
+              "appliedRevision": 32
+            },
+            {
+              "name": "music_mix",
+              "phase": "done",
+              "durationMs": 25,
+              "appliedRevision": 33
+            },
+            {
+              "name": "music_mix",
+              "phase": "done",
+              "durationMs": 25,
+              "appliedRevision": 34
+            },
+            {
+              "name": "music_mix",
+              "phase": "done",
+              "durationMs": 24,
+              "appliedRevision": 35
+            },
+            {
+              "name": "music_mix",
+              "phase": "done",
+              "durationMs": 25,
+              "appliedRevision": 36
+            },
+            {
+              "name": "music_mix",
+              "phase": "done",
+              "durationMs": 24,
+              "appliedRevision": 37
+            },
+            {
+              "name": "music_mix",
+              "phase": "done",
+              "durationMs": 59,
+              "appliedRevision": 38
+            },
+            {
+              "name": "music_mix",
+              "phase": "done",
+              "durationMs": 63,
+              "appliedRevision": 39
+            },
+            {
+              "name": "music_mix",
+              "phase": "done",
+              "durationMs": 47,
+              "appliedRevision": 40
+            },
+            {
+              "name": "music_mix",
+              "phase": "done",
+              "durationMs": 39,
+              "appliedRevision": 41
+            },
+            {
+              "name": "music_project",
+              "phase": "done",
+              "durationMs": 19,
+              "appliedRevision": 42
+            },
+            {
+              "name": "music_inspect",
+              "phase": "done",
+              "durationMs": 3
+            }
+          ],
+          "budget_tool_calls": 25,
+          "turn": 4,
+          "prompt": "保留现有声部，再加流行贝斯和克制的现代鼓组，副歌才全面进入，最后两小节渐弱收住。用力度和音量让笛声靠前，留足峰值余量，适合时加少许空间混响。用一次简短的 music_program 完成并保存，无需导出，一句话回复。",
+          "requests": 2,
+          "retries": 0,
+          "tool_errors": 0,
+          "reply_has_question": false,
+          "tracks": 6,
+          "notes": 447,
+          "project_sha256": "10b943e5fd137c5f25bcd97154d851e6135a31c574754b725c32f3b6f19996d7"
+        }
+      ],
+      "requests": [
+        {
+          "model": "deepseek-flash",
+          "sha256": "a506bb71e9d34ceeaeceec250bd952c765fdaf893d008f9fc189bfb1861bfdb3",
+          "http": 200,
+          "header_ms": 261,
+          "transport_error": null,
+          "turn": 1,
+          "reported_model": "deepseek-flash",
+          "number": 1,
+          "attempt": 1,
+          "elapsed_ms": 2872,
+          "status": "toolUse"
+        },
+        {
+          "model": "deepseek-flash",
+          "sha256": "7301138c1111de4e5e2e1c7265e4f4f6d93bfdaa70e200ecd2d0c0853c94552d",
+          "http": 200,
+          "header_ms": 316,
+          "transport_error": null,
+          "turn": 1,
+          "reported_model": "deepseek-flash",
+          "number": 2,
+          "attempt": 1,
+          "elapsed_ms": 1010,
+          "status": "toolUse"
+        },
+        {
+          "model": "deepseek-flash",
+          "sha256": "767072c6c6d7bb118ecafe181e5b00a6e5d9040ce88300774e8562a598b72ce6",
+          "http": 200,
+          "header_ms": 410,
+          "transport_error": null,
+          "turn": 1,
+          "reported_model": "deepseek-flash",
+          "number": 3,
+          "attempt": 1,
+          "elapsed_ms": 9871,
+          "status": "stop"
+        },
+        {
+          "model": "deepseek-flash",
+          "sha256": "ead7754af15940e28df9adf340071bc9b78011f4503305e7a4f513935359acf7",
+          "http": 200,
+          "header_ms": 154,
+          "transport_error": null,
+          "turn": 2,
+          "reported_model": "deepseek-flash",
+          "number": 1,
+          "attempt": 1,
+          "elapsed_ms": 45242,
+          "status": "toolUse"
+        },
+        {
+          "model": "deepseek-flash",
+          "sha256": "3585d208776f84449573b2a5baad1a70f21a15bc3a92f3598b7585808c999695",
+          "http": 200,
+          "header_ms": 194,
+          "transport_error": null,
+          "turn": 2,
+          "reported_model": "deepseek-flash",
+          "number": 2,
+          "attempt": 1,
+          "elapsed_ms": 11173,
+          "status": "toolUse"
+        },
+        {
+          "model": "deepseek-flash",
+          "sha256": "33e0409cd1ebd5e57baa2e7588732387deb1269db155728c07445af51ac833e6",
+          "http": 200,
+          "header_ms": 160,
+          "transport_error": null,
+          "turn": 2,
+          "reported_model": "deepseek-flash",
+          "number": 3,
+          "attempt": 1,
+          "elapsed_ms": 4696,
+          "status": "toolUse"
+        },
+        {
+          "model": "deepseek-flash",
+          "sha256": "6a1a7bc1ac7102a2ffa9a876adb95372b0f7ba58fde5c0c1a5a177f07df2343f",
+          "http": 200,
+          "header_ms": 216,
+          "transport_error": null,
+          "turn": 2,
+          "reported_model": "deepseek-flash",
+          "number": 4,
+          "attempt": 1,
+          "elapsed_ms": 6405,
+          "status": "stop"
+        },
+        {
+          "model": "deepseek-flash",
+          "sha256": "702246b603d339bbf4a518380ddbb64ac24915d09bbd56f229744277f4b5e5be",
+          "http": 200,
+          "header_ms": 172,
+          "transport_error": null,
+          "turn": 3,
+          "reported_model": "deepseek-flash",
+          "number": 1,
+          "attempt": 1,
+          "elapsed_ms": 34647,
+          "status": "toolUse"
+        },
+        {
+          "model": "deepseek-flash",
+          "sha256": "3df8e5c8f71fcdbb59460f9c5fd8f86853434dd115c2c658a9e2434e05674ebf",
+          "http": 200,
+          "header_ms": 649,
+          "transport_error": null,
+          "turn": 3,
+          "reported_model": "deepseek-flash",
+          "number": 2,
+          "attempt": 1,
+          "elapsed_ms": 1277,
+          "status": "stop"
+        },
+        {
+          "model": "deepseek-flash",
+          "sha256": "c5178d426e8655f8b2403500e0ccc84d49b9a2bbb8562ca3773ac8064e7d091a",
+          "http": 200,
+          "header_ms": 240,
+          "transport_error": null,
+          "turn": 4,
+          "reported_model": "deepseek-flash",
+          "number": 1,
+          "attempt": 1,
+          "elapsed_ms": 24326,
+          "status": "toolUse"
+        },
+        {
+          "model": "deepseek-flash",
+          "sha256": "82c1f8eb95f8a31661b8bafa97c436fe5e39c95fea6739c652a06b13e8283f8d",
+          "http": 200,
+          "header_ms": 398,
+          "transport_error": null,
+          "turn": 4,
+          "reported_model": "deepseek-flash",
+          "number": 2,
+          "attempt": 1,
+          "elapsed_ms": 1824,
+          "status": "stop"
+        }
+      ],
+      "tool_calls": 61,
+      "inner_tool_events": 56,
+      "retries": 0
+    }
+  ],
+  "tracks": 6,
+  "bars": 16,
+  "notes": 447,
+  "bpm": 80.0,
+  "duration_seconds": 61.741083,
+  "sample_rate": 48000,
+  "tail_samples": 659572,
+  "lufs": -20.99,
+  "dbtp": -7.39,
+  "wav_check": {
+    "peak": 0.4271244,
+    "frames": 2963572,
+    "finite": true,
+    "non_silent": true,
+    "clipped_samples": 0,
+    "lufs": -21.03,
+    "dbtp": -7.39,
+    "sha256": "24b01ff035428540fe9efd9e3472431780707053f9d00f45028b32b19081afbc"
+  },
+  "preview": {
+    "path": "preview.mp3",
+    "sha256": "4ba52c19c3dcd2593dae0e34168d7604dbda026fef8e6cc0a15b59318af3b383",
+    "kbps": 192,
+    "seconds": 61.776,
+    "sample_rate": 48000,
+    "lufs": -21.29,
+    "dbtp": -7.59,
+    "peak": 0.4171929,
+    "frames": 2963572,
+    "finite": true,
+    "non_silent": true,
+    "clipped_samples": 0
+  },
+  "project": {
+    "path": "project.mproj.json",
+    "name": "Untitled",
+    "reopened": true,
+    "tracks": 6,
+    "revision": 41,
+    "sha256": "10b943e5fd137c5f25bcd97154d851e6135a31c574754b725c32f3b6f19996d7"
+  },
+  "engine_sha256": "1ed491e1f9ed9239e38cb5322469f07d45297fd72566e5c3dfac381b2d4ee89f",
+  "failed_runs": 0,
+  "http_failures": 0,
+  "request_failures": 0,
+  "tool_errors": 3,
+  "lra_lu": 14.39,
+  "notes_per_bar": 27.938,
+  "sound_sources": [
+    {
+      "name": "FluidR3 GM",
+      "id": "sf2.fluidr3_gm",
+      "sha256": "74594e8f4250680adf590507a306655a299935343583256f3b722c48a1bc1cb0"
+    }
+  ],
+  "instrumentation": [
+    {
+      "name": "钢琴分解",
+      "preset": "gm.piano",
+      "notes": 120
+    },
+    {
+      "name": "温暖弦乐铺底",
+      "preset": "gm.slow_strings",
+      "notes": 50
+    },
+    {
+      "name": "竹笛领奏",
+      "preset": "gm.flute",
+      "notes": 57
+    },
+    {
+      "name": "古筝回应",
+      "preset": "sf2.b8.p107",
+      "notes": 74
+    },
+    {
+      "name": "流行贝斯",
+      "preset": "gm.electric_bass_finger",
+      "notes": 47
+    },
+    {
+      "name": "现代鼓组",
+      "preset": "gm.drums_standard",
+      "notes": 99
+    }
+  ]
+}

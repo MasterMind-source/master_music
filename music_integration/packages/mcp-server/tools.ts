@@ -602,7 +602,7 @@ function requireRollbackable(name: string, input: any, budget = { left: 1024 }, 
     return;
   }
   if (name === 'music_inspect' || name === 'music_mix' || name === 'music_revise' ||
-      name === 'music_project' && action === 'set_timeline' ||
+      name === 'music_project' && ['set_timeline','rename'].includes(action) ||
       name === 'music_analyze' && (input.mode ?? 'midi') === 'midi' ||
       name === 'music_arrange' && (['create_track','edit_midi','adjust_velocity','expand_chords',
         'setup_from_blueprint','copy_section','apply_arranger_stage','apply_transition'].includes(action) ||
@@ -1190,6 +1190,10 @@ export class MusicService {
         return await this.dispatch('music_save_verify', input);
       case 'close':
         return await this.dispatch('music_close_project', input);
+      case 'rename':
+        if (!this.adapter.inCandidate() || this.mixOnly)
+          throw new IntegrationError('precondition', 'candidate_operation_forbidden');
+        return this.adapter.call('project_apply', { mode: 'merge', project: { name: input.project.name } });
       case 'set_timeline':
         return await this.dispatch('music_set_timeline', input);
       case 'checkpoint_save': {
@@ -3839,52 +3843,83 @@ export class MusicService {
           input.end_seconds !== undefined;
         const range = hasRange ? rangeToSamples(tl, input) : defaultExportRange(tl, sum.tracks ?? []);
         const prefix = (input.directory ?? 'artifacts/stems').replace(/\/+$/, '');
-        const stems: any[] = [];
-        for (let i = 0; i < tracks.length; i += 1) {
-          const tr = tracks[i]!;
-          const slug = `${String(i + 1).padStart(2, '0')}_${safeSlug(tr.name ?? tr.track_id)}`;
-          const relArt = `${prefix}/${slug}.wav`;
+        // Follow post-fader audio edges only. The renderer resolves detector dependencies
+        // independently, including unselected keys and per-node latency compensation.
+        const solo = sum.tracks.some((t: TrackSummary) => t.mix?.solo);
+        const live = new Set(tracks.filter(t => !t.mix?.mute && (!solo || t.mix?.solo)).map(t => t.track_id));
+        const muted = new Set((sum.mix_buses?.returns ?? []).filter((r: any) => r.mute).map((r: any) => r.bus_id));
+        const buses: string[] = [];
+        for (let prior = -1; prior !== live.size;) {
+          prior = live.size;
+          for (const { track_id, source_id, bus_id } of sum.mix_buses?.sends ?? []) {
+            if (live.has(track_id ?? source_id) && !live.has(bus_id) && !muted.has(bus_id)) {
+              live.add(bus_id);
+              buses.push(bus_id);
+            }
+          }
+        }
+        const outputs = [];
+        let frames = 0;
+        for (let i = 0; i < tracks.length + buses.length; i++) {
+          const tr = tracks.at(i);
+          const bus = buses[i - tracks.length];
+          const number = String(i + 1).padStart(2, '0');
+          const relArt = `${prefix}/${number}_${tr ? safeSlug(tr.name ?? tr.track_id) : 'Return'}.wav`;
           const full = this.sandbox.safeArtifact(sid, relArt);
           await fs.mkdir(path.dirname(full), { recursive: true });
           const render = () => this.adapter.call('export_stem', {
-            path: full,
-            track_id: tr.track_id,
-            start_samples: range.start_samples,
-            end_samples: range.end_samples,
-            ...job,
+            path: full, track_id: tr ? tr.track_id : bus,
+            ...(!tr && input.track_ids && { source_track_ids: input.track_ids }),
+            start_samples: range.start_samples, end_samples: range.end_samples, ...job,
           }, input.expected_revision ?? sum.revision, undefined, input.export_job_id ? 960_000 : undefined);
           let rendered = await render();
-          let buf = await fs.readFile(full);
-          let analyzed = analyzeWavBuffer(buf);
-          if (!analyzed.non_silent && Number(tr.note_count ?? 0) > 0) {
+          let audio = analyzeWavBuffer(await fs.readFile(full));
+          if (!audio.non_silent && Number(tr?.note_count ?? 0) > 0) {
             rendered = await render();
-            buf = await fs.readFile(full);
-            analyzed = analyzeWavBuffer(buf);
+            audio = analyzeWavBuffer(await fs.readFile(full));
+          }
+          frames = Math.max(frames, audio.frames);
+          outputs.push({ full, relArt, tr, bus, rendered, audio });
+        }
+        const stems: Record<string, unknown>[] = [], returns: Record<string, unknown>[] = [];
+        for (const { full, relArt, tr, bus, rendered, audio } of outputs) {
+          const padding_samples = frames - audio.frames;
+          // Lite writes a fixed 44-byte stereo float32 header. Extend only the end
+          // and recompute file evidence after padding (including the RIFF sizes).
+          let analyzed = audio;
+          if (padding_samples) {
+            const handle = await fs.open(full, 'r+');
+            try {
+              const h = Buffer.alloc(44);
+              await handle.read(h, 0, h.length, 0);
+              if (h.toString('ascii', 0, 4) !== 'RIFF' || h.toString('ascii', 36, 40) !== 'data' ||
+                  h.readUInt16LE(20) !== 3 || h.readUInt16LE(32) !== 8 ||
+                  h.readUInt32LE(40) !== audio.frames * 8 || (await handle.stat()).size !== 44 + audio.frames * 8)
+                throw new IntegrationError('invalid_input', 'unsupported_stem_padding');
+              await handle.truncate(44 + frames * 8);
+              h.writeUInt32LE(36 + frames * 8, 4);
+              h.writeUInt32LE(frames * 8, 40);
+              await handle.write(h, 0, h.length, 0);
+            } finally { await handle.close(); }
+            analyzed = analyzeWavBuffer(await fs.readFile(full));
           }
           const stem = this.sandbox.sanitize({
-            track_id: tr.track_id,
-            track_name: tr.name ?? tr.track_id,
-            artifact: relArt,
-            ...renderMeters(rendered),
-            render_tail_mode: this.exportTailMode(rendered),
-            sha256: analyzed.sha256,
-            sample_rate: analyzed.sample_rate,
-            duration_seconds: analyzed.duration_seconds,
-            non_silent: analyzed.non_silent,
-            peak_dbfs: analyzed.peak_dbfs,
-            rms_dbfs: analyzed.rms_dbfs,
-            approx_lufs: analyzed.approx_lufs,
-            headroom_db: analyzed.headroom_db,
-            has_clipping: analyzed.has_clipping,
-            export_readiness: analyzed.export_readiness,
+            ...(tr ? { track_id: tr.track_id, track_name: tr.name ?? tr.track_id } : { bus_id: bus }),
+            artifact: relArt, start_samples: range.start_samples, frames, padding_samples,
+            tail_samples: audio.frames - (range.end_samples - range.start_samples),
+            ...renderMeters(rendered), render_tail_mode: this.exportTailMode(rendered),
+            sha256: analyzed.sha256, sample_rate: analyzed.sample_rate,
+            duration_seconds: analyzed.duration_seconds, non_silent: analyzed.non_silent,
+            peak_dbfs: analyzed.peak_dbfs, rms_dbfs: analyzed.rms_dbfs,
+            approx_lufs: analyzed.approx_lufs, headroom_db: analyzed.headroom_db,
+            has_clipping: analyzed.has_clipping, export_readiness: analyzed.export_readiness,
           });
-          stems.push({ ...stem, workspace_artifact: this.sandbox.workspaceRelative(full) });
+          (tr ? stems : returns).push({ ...stem, workspace_artifact: this.sandbox.workspaceRelative(full) });
         }
         return {
-          revision: sum.revision,
-          stem_count: stems.length,
+          revision: sum.revision, stem_count: stems.length,
           range: { start_samples: range.start_samples, end_samples: range.end_samples },
-          stems,
+          stems, returns,
         };
       }
       default:
@@ -4207,6 +4242,16 @@ export class MusicService {
     });
   }
 
+  // Consume once at the end of each serialized invocation, including ordinary
+  // edits nested in other tools. Cached operation receipts never drive eviction.
+  private syncHistory(event?: Record<string, unknown>) {
+    const groups = this.adapter.takeHistoryGroups();
+    if (!groups) return;
+    const retained = new Set([...groups.undo_group_ids, ...groups.redo_group_ids]);
+    for (const id of this.groups.keys()) if (!retained.has(id)) this.groups.delete(id);
+    if (event) event.history_groups = groups;
+  }
+
   // Transaction controls are carried only by the trusted desktop envelope.
   // The model's ten public tools have no transaction authority.
   private async transaction(name: string, input: any, binding: Record<string, unknown>,
@@ -4276,8 +4321,6 @@ export class MusicService {
         if (signal?.aborted) throw new IntegrationError('uncertain', 'RECOVERY_REQUIRED');
         if (!result.no_op) {
           const after = service.mixOnly ? this.contextSnapshot() : service.contextSnapshot();
-          const retained = new Set(main.edit_history.undo_group_ids);
-          for (const id of this.groups.keys()) if (!retained.has(id)) this.groups.delete(id);
           this.groups.set(result.group_id, { before: this.contextSnapshot(), after });
           if (!service.mixOnly) this.restoreContext(after);
         }
@@ -4319,7 +4362,8 @@ export class MusicService {
     }
     if (desktop && ['txn_id','candidate_revision','transaction'].some(key => desktop.binding[key] != null)) {
       const run = this.invocationQueue.then(() => this.adapter.withLocks(desktop.binding.locked_tracks,
-        () => this.transaction(name, input, desktop.binding, desktop.event, signal)));
+        () => this.transaction(name, input, desktop.binding, desktop.event, signal)))
+        .finally(() => this.syncHistory(desktop.event));
       this.invocationQueue = run.then(() => undefined, () => undefined);
       return run;
     }
@@ -4392,7 +4436,7 @@ export class MusicService {
           event.engine_revision_after = state?.revision;
         }
       }
-    });
+    }).finally(() => this.syncHistory(desktop?.event));
     this.invocationQueue = run.then(() => undefined, () => undefined);
     return run;
   }
@@ -5330,6 +5374,23 @@ export class MusicService {
           });
           return { ...result, revision: sum.revision, workspace_artifact: this.sandbox.workspaceRelative(full) };
         }
+        if (input.project_snapshot) {
+          if (op !== 'export_wav' || !input.export_job_id || art !== `.tmp/export-${input.export_job_id}/mix.wav` ||
+              input.track_ids || !process.env.HME_EXPORT_CANCEL_DIR)
+            throw new IntegrationError('invalid_input', 'invalid_snapshot_export');
+          // The engine creates a sibling without switching sessions. Keep the
+          // original project (including private media references) inside this job.
+          const { snapshot_id } = await this.adapter.call('snapshot', {}, sum.revision);
+          if (!/^snapshot-[0-9]+-[0-9]+$/.test(snapshot_id))
+            throw new IntegrationError('invalid_input', 'invalid_snapshot_id');
+          const source = this.sandbox.sessionPath(sid) + '.' + snapshot_id;
+          try {
+            await fs.rename(source, path.join(path.dirname(full), 'snapshot'));
+          } finally {
+            await fs.rm(source, { recursive: true, force: true });
+            await fs.rm(path.join(path.dirname(source), '.' + path.basename(source) + '.headless_engine.lock'), { force: true });
+          }
+        }
         const meta = await this.sandbox.metadata(sid, art);
         return {
           artifact: art,
@@ -5612,12 +5673,14 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
       'save',
       'close',
       'set_timeline',
+      'rename',
       'checkpoint_save',
       'checkpoint_list',
       'checkpoint_restore',
       'cherry_pick',
     ]),
     name: z.string().optional(),
+    project: z.object({ name: z.string().min(1).max(256).refine(s => !!s.trim() && !/[\p{Cc}]/u.test(s)) }).strict().optional(),
     schema_version: z.enum(['1.0', '2.0']).optional(),
     project_ref: z.string().min(1).optional(),
     bpm: z.number().optional(),
@@ -5986,6 +6049,7 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
     track_ids: z.array(id.refine(value => value.trim().length > 0 && !/[\u0000-\u001f\u007f-\u009f]/u.test(value)))
       .nonempty().refine(values => new Set(values).size === values.length).optional(),
     export_job_id: z.string().uuid().optional(),
+    project_snapshot: z.literal(true).optional(),
     ...rangeFields,
   }),
   music_analyze: z.object({
@@ -6065,6 +6129,7 @@ export const toolSchemas: Record<string, z.ZodTypeAny> = {
 
 const requiredActionFields: Record<string, Record<string, string[]>> = {
   music_project: {
+    rename: ['project'],
     set_timeline: ['bpm', 'numerator', 'denominator'],
     checkpoint_restore: ['checkpoint_id'],
     cherry_pick: ['checkpoint_id', 'track_id'],
@@ -6156,6 +6221,8 @@ export function parseToolInput(name: string, input: unknown): any {
   }
   const args = parsed.data;
   const action = args.action ?? args.mode;
+  if (name === 'music_project' && args.project !== undefined && action !== 'rename')
+    throw new IntegrationError('invalid_input', 'invalid_tool_arguments');
   if (name === 'music_arrange' && action === 'desktop_edit' &&
       (!args.track_id && !args.group_id || args.group_id && args.edit_action === 'apply')) {
     throw new IntegrationError('invalid_input', 'track_id_required');

@@ -11,20 +11,22 @@ import struct
 import subprocess
 import sys
 import tempfile
+from urllib.request import urlopen
 from zipfile import ZipFile
 
-VERSION = "0.2.2"
-TAG = "v0.2.2-beta"
+VERSION = "0.2.3"
+TAG = "v0.2.3-beta"
+PREVIEW_SHA256 = "ca0900ffce099be910f7f135d324e2d77a04547d50b2470ac04b159450a74e34"
 FILES = {
-    "windows": "Master-Music-0.2.2-win-x64-Setup.exe",
-    "macos": "Master-Music-0.2.2-macos-arm64.zip",
-    "debian": "master-music-desktop_0.2.2_amd64.deb",
-    "fedora": "master-music-desktop-0.2.2-1.fc43.x86_64.rpm",
+    "windows": "Master-Music-0.2.3-win-x64-Setup.exe",
+    "macos": "Master-Music-0.2.3-macos-arm64.zip",
+    "debian": "master-music-desktop_0.2.3_amd64.deb",
+    "fedora": "master-music-desktop-0.2.3-1.fc43.x86_64.rpm",
 }
 MANIFEST = "windows-manifest.json"
 SUMS = "SHA256SUMS.txt"
 UPLOAD = Path("upload")
-NOTES = """Master Music v0.2.2-beta (0.2.2) — testing builds.
+NOTES = """Master Music v0.2.3-beta (0.2.3) — testing builds.
 Windows Setup is unsigned. macOS has no Developer ID signature or notarization
 (an ad-hoc signature is not publisher authentication). DEB and RPM are unsigned.
 Verify package integrity against SHA256SUMS.txt. Windows bundles GPLv3 FFmpeg
@@ -94,6 +96,8 @@ def stage(summary):
 
 
 def validate_lock(lock):
+    require(set(lock) == {"run_id", "attempt"} | {key + suffix for key in FILES for suffix in ("_id", "_sha256")},
+            "expected exactly ten CI identities")
     ids = [lock[key + "_id"] for key in FILES]
     require(len(set(ids)) == 4, "duplicate artifact ID")
     for value in [lock["run_id"], lock["attempt"], *ids]:
@@ -181,7 +185,30 @@ def upload(release_id, file):
         conn.close()
 
 
+def verify_upgrade(lock):
+    validate_lock(lock)
+    proof = json.loads(os.environ.get("APPROVED_10B_JSON") or "null")
+    require(proof == dict(result="PASS", commit=os.environ["GITHUB_SHA"], lock=lock,
+                          preview_sha256=PREVIEW_SHA256), "missing or stale approved 10B evidence")
+
+
+def verify_public(lock):
+    base = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases"
+    # No gh client, cookies or token on the public download path.
+    with urlopen(f"{base}/tag/{TAG}", timeout=60) as page:
+        require(page.status == 200 and TAG.encode() in page.read(), "public release page unavailable")
+    with tempfile.TemporaryDirectory() as temp:
+        folder = Path(temp)
+        for name in [SUMS, *FILES.values()]:
+            with urlopen(f"{base}/download/{TAG}/{name}", timeout=600) as response, (folder / name).open("xb") as dst:
+                require(response.status == 200, "public download failed: " + name)
+                shutil.copyfileobj(response, dst)
+        require(sha(folder / SUMS) == sha(UPLOAD / SUMS), "public sums changed")
+        verify_files(folder, lock)
+
+
 def publish(lock):
+    verify_upgrade(lock)
     verify_files(UPLOAD, lock)
     verify_source(lock)
     draft = api("releases", "POST", dict(tag_name=TAG, name="Master Music " + TAG,
@@ -203,6 +230,7 @@ def publish(lock):
     verify_source(lock)
     result = api(f"releases/{rid}", "PATCH", dict(draft=False, prerelease=True))
     require(result["prerelease"] and not result["draft"], "publication failed")
+    verify_public(lock)
 
 
 def main(action):

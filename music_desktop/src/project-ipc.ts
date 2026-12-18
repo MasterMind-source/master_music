@@ -1,11 +1,13 @@
+import { isTheme, saveTheme, themeBackground, readSongMeta, writeSongMeta } from "./preferences";
 import { ListenRefineLease } from "./listen-lease";
 import { roundLimit, type Phase, type RefineOptions, type RefineState } from "./listen-contract";
-import { isReferenceMeter, type MixerEdit, type MixResult } from "./desktop-types.js";
+import { printScore } from "./score-print";
+import { scoreGrids, type ScoreGrid, audioPresets, type AudioPreset, isReferenceMeter, type MixerEdit, type MixResult } from "./desktop-types.js";
 import { AUDIO_MAX_BYTES, AudioError, NativeAudio, audioFailure, nativeAudioFFmpeg, type AudioClipRange, type ListeningAudioSource, type ListeningRequest, type ListeningSource } from "./native-audio";
 import type { SkillStore } from "../../music_agent_core/types.js" with { "resolution-mode": "import" };
 import { checkedCreationMode, checkedSkills, type CreationMode, type ModelPick, type TurnPreferences } from "./composer-options";
 import type { PreviewAudio, PreviewFile, ReferenceAudioType } from "./preview-file";
-import type { BassPreviewReport, ChatReply, Desktop, ExportFormat, MidiImportDraft, MidiImportPreview, MidiImportResult, MidiPreviewOptions, ReferenceAsset, ReferenceCalibrationInput, ReferenceHarmonyChoice, ReferenceImportInput, ReferenceRange, ReferenceSourceMode, ReferenceStem, SoundImportResult } from "./desktop-types";
+import type { ImportedSample, SampleProgress, BassPreviewReport, ChatReply, Desktop, ExportFormat, MidiImportDraft, MidiImportPreview, MidiImportResult, MidiPreviewOptions, ReferenceAsset, ReferenceCalibrationInput, ReferenceHarmonyChoice, ReferenceImportInput, ReferenceRange, ReferenceSourceMode, ReferenceStem, SoundImportResult } from "./desktop-types";
 import type { EditorSelection, ChatProgress, LockScopeInput } from "./sync-types";
 import { projectFolders } from "./project-folders";
 import { modelConnection } from "./model-connection";
@@ -53,6 +55,7 @@ const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const runtimeSession = () => import(pathToFileURL(path.join(resources(), "session.mjs")).href);
 
 type Task = {
+  renameProject(name: string, revision: number): Promise<void>;
   optimizeMix(config: ChatConfig, note: string, revision: number, signal: AbortSignal,
     publish: (before: PreviewAudio, after: PreviewAudio) => { before_audio: string; after_audio: string }): Promise<MixResult>;
   mixerEdit(edit: MixerEdit, revision: number): Promise<void>;
@@ -138,7 +141,8 @@ type Task = {
     destination: string,
     start: number,
     end: number,
-    trackIds?: string[],
+    trackIds?: string[], signal?: AbortSignal, jobId?: string, packageAudio?: AudioPreset,
+    grid?: ScoreGrid, printer?: typeof printScore,
   ): Promise<unknown>;
   cancelExports?(): void;
   regions(track: string, waveform?: boolean): Promise<unknown>;
@@ -148,13 +152,15 @@ type Task = {
     file: string,
     at: number,
     rev: number,
-  ): Promise<unknown>;
+    signal: AbortSignal,
+  ): Promise<ImportedSample & { revision: number }>;
   importSample(
     track: string | null,
     file: string,
     beat: number,
     rev: number,
-  ): Promise<unknown>;
+    signal: AbortSignal,
+  ): Promise<ImportedSample & { revision: number }>;
   stageMidi(file: string): Promise<MidiImportDraft>;
   previewMidi(source: string, options: MidiPreviewOptions): Promise<MidiImportPreview | null>;
   commitMidi(source: string, preview: string): Promise<MidiImportResult>;
@@ -308,7 +314,8 @@ export function installProjects(
       options.revision,
       auto,
       (run, signal, report) =>
-        entry.task.listenRefine(audio, config, options, auto, run, signal, report, models.currentGeneration),
+        entry.task.listenRefine(audio, config, options, auto, run, signal, report, models.currentGeneration)
+          .catch(error => reportConflict(id, error)),
       (state) => {
         if (closing || deleting.has(id) || leases.get(id) !== lease || sessions.get(id) !== entry) return;
         results.set(id, state);
@@ -344,11 +351,19 @@ export function installProjects(
     if (sessions.has(id) && w && !w.isDestroyed())
       w.webContents.send(channel, id, payload);
   }
+  // contextBridge may strip custom Error fields. Send structured data before
+  // propagating the rejection so existing controls keep their failure semantics.
+  function reportConflict(id: string, error: Error & { details?: unknown }): never {
+    if (error?.message?.includes("locked_scope")) emit("lock-conflict", id, error.details);
+    throw error;
+  }
   function changed(id: string) {
     emit("tracks-changed", id, undefined);
   }
   let closing = false;
   let amtSetupOwner: string | undefined;
+  const exportJobs = new Map<string, { abort: AbortController; done: Promise<unknown> }>();
+  const sampleJobs = new Map<string, AbortController>();
   const referenceJobs = new Map<string, AbortController>();
   function enqueue<T>(id: string, operation: () => Promise<T>) {
     const work = (queues.get(id) ?? Promise.resolve()).then(operation);
@@ -545,6 +560,8 @@ export function installProjects(
       ).catch((error) => {
         if (error.code !== "ENOENT") throw error;
       });
+      const meta = await readSongMeta(source);
+      if (Object.keys(meta).length) await writeSongMeta(staging, meta);
       const { copyProjectSkills, migrateForkContext } = await runtimeSession();
       copyProjectSkills(source, staging, path.join(resources(), "skills"));
       await migrateForkContext(source, staging, ref, targetRef, taskId);
@@ -559,28 +576,41 @@ export function installProjects(
   }
   async function run(id: string, op: string, args: unknown[], turn?: EnqueuedTurn) {
     if (closing) throw new Error("窗口已关闭");
+    if (op === "getSongMeta" && !args.length) return readSongMeta(await folders.directory(id));
+    if (op === "setSongMeta" && args.length === 1) return writeSongMeta(await folders.directory(id), args[0]);
     if (op === "previewStatus" || op === "monoCheck") {
       if (args.length !== 1 || typeof args[0] !== "string") throw Error("invalid_preview");
       return op === "previewStatus" ? media.status(args[0], id) : media.monoCheck(args[0], id);
     }
-    if (op === "importProject") {
-      const select = await dialog.showOpenDialog(window()!, {
+    if (op === "importProject" || op === "openExample") {
+      const select = op === "openExample" ? undefined : await dialog.showOpenDialog(window()!, {
         title: "选择包含 project.mproj.json 的 Lite 工程目录",
         properties: ["openDirectory"],
       });
-      if (select.canceled) return null;
+      if (select?.canceled) return null;
       const taskId = randomUUID(), projectFolder = await folders.folderOf(id);
       if(projectFolder) await folders.attach(projectFolder, taskId);
-      const source = select.filePaths[0],
-        root = await folders.directory(taskId),
+      const root = await folders.directory(taskId),
         ref = "projects/imported";
       await mkdir(path.join(root, "projects"), {
         recursive: true,
         mode: 0o700,
       });
       try {
-        try {
-          await copyProject(source, path.join(root, ref));
+        if (!select) {
+          // copy-project leases its source. Only the private copy may be leased.
+          const staging = await mkdtemp(path.join(app.getPath("userData"), "example-"));
+          try {
+            // The engine creates the lease beside the source directory.
+            const source = path.join(staging, "source");
+            await mkdir(source, { mode: 0o700 });
+            await copyFile(path.join(resources(), "tide-letter.mproj.json"), path.join(source, "project.mproj.json"));
+            await copyProject(source, path.join(root, ref));
+          } finally {
+            await rm(staging, { recursive: true, force: true });
+          }
+        } else try {
+          await copyProject(select.filePaths[0], path.join(root, ref));
         } catch (e) {
           if ((e as Error).message === "ENGINE_BUSY")
             throw Error(
@@ -596,13 +626,13 @@ export function installProjects(
             await rm(root, { recursive: true, force: true });
             return null;
           }
-          await copyProject(source, path.join(root, ref), [media.filePaths[0]]);
+          await copyProject(select.filePaths[0], path.join(root, ref), [media.filePaths[0]]);
         }
         await writeFile(path.join(root, "desktop-project-ref"), ref, {
           flag: "wx",
           mode: 0o600,
         });
-        return { id: taskId, title: path.basename(source) + " 副本" };
+        return { id: taskId, title: select ? path.basename(select.filePaths[0]) + " 副本" : "潮汐来信" };
       } catch (e) {
         await rm(root, { recursive: true, force: true });
         throw e;
@@ -644,6 +674,14 @@ export function installProjects(
     if (op === "listenRefine") {
       const { config } = await models.current(args[0] as ModelPick | undefined);
       return startRefine(id, entry, config, args[1] as RefineOptions);
+    }
+    if (op === "renameProject") {
+      const [name, revision] = args;
+      if (args.length !== 2 || typeof name !== "string" || !name.trim() || name.length > 256 ||
+          /[\p{Cc}]/u.test(name) || !Number.isSafeInteger(revision) || Number(revision) < 0)
+        throw Error("无效曲名或工程修订");
+      if (entry.busyChat || leases.has(id)) throw Error("请等待当前任务结束");
+      return task.renameProject(name.trim(), Number(revision));
     }
     if (op === "forkThread") return forkThread(id, entry);
     if (op === "retryChatSave" && typeof args[0] === "string" && uuid.test(args[0])) return task.retryChatSave(args[0]);
@@ -771,29 +809,53 @@ export function installProjects(
         return task.checkpoints(action, value.trim());
       throw Error("无效快照操作");
     }
-    if (op === "importSample" || op === "dropAudioSample") {
-      const [track, beat, rev, dropped] = args;
-      if (
-        (track !== null && typeof track !== "string") ||
-        typeof beat !== "number" ||
-        !Number.isFinite(beat) ||
-        beat < 0 ||
-        beat > 100000 ||
-        !Number.isSafeInteger(rev)
-      )
+    if (op === "importSample" || op === "dropAudioSample" || op === "importAudio") {
+      const [track, position, rev, dropped] = args;
+      if ((typeof track !== "string" && !(op !== "importAudio" && track === null)) ||
+          typeof position !== "number" || !Number.isFinite(position) || position < 0 ||
+          (op === "importAudio" ? !Number.isSafeInteger(position) : position > 100000) || !Number.isSafeInteger(rev))
         throw Error("无效采样导入位置");
-      let file = dropped;
-      if (op === "importSample") {
+      const signal = sampleJobs.get(id)!.signal;
+      if (signal.aborted) return null;
+      let files = dropped;
+      if (op !== "dropAudioSample") {
         const choice = await dialog.showOpenDialog(window()!, {
-          properties: ["openFile"],
-          filters: [{ name: "采样", extensions: ["wav", "flac"] }],
+          properties: ["openFile", "multiSelections"],
+          filters: [{ name: "采样", extensions: ["wav", "flac", "mp3", "ogg", "m4a", "aif", "aiff"] }],
         });
         if (choice.canceled) return null;
-        file = choice.filePaths[0];
+        files = choice.filePaths;
       }
-      if (typeof file !== "string" || !path.isAbsolute(file))
-        throw Error("请选择本地 WAV 或 FLAC 文件");
-      return task.importSample(track, file, beat, Number(rev));
+      if (!Array.isArray(files) || !files.length || files.length > 64 ||
+          !files.every(f => typeof f === "string" && path.isAbsolute(f))) throw Error("请一次选择 1–64 个本地音频文件");
+      let revision = Number(rev), last: ImportedSample | null = null;
+      for (const [index, file] of files.entries()) {
+        if (signal.aborted) break;
+        const report = (status: SampleProgress["status"], reason?: string) =>
+          emit("sample-progress", id, { index: index + 1, total: files.length, name: path.basename(file), status, reason });
+        report("导入中");
+        try {
+          const item = op === "importAudio"
+            ? await task.importAudio(String(track), file, position, revision, signal)
+            : await task.importSample(track, file, position, revision, signal);
+          revision = item.revision;
+          last = item;
+          report("已导入");
+        } catch (cause) {
+          const error = cause as Error & { uncertain?: boolean; details?: unknown };
+          const reasons: Record<string, string> = {
+            audio_channels_unsupported: "仅支持单声道或双声道采样",
+            audio_budget_exceeded: "请检查采样率（8000–192000 Hz）和工程累计帧数（上限 16,777,216）",
+            audio_import_failed: "音频无法解码", stale_expected_revision: "工程已更新，请核对后再导入",
+            locked_scope: "目标音轨已锁定", locked_scope_violation: "操作涉及已锁定范围",
+          };
+          const locked = error.message === "locked_scope" || error.message === "locked_scope_violation";
+          if (locked) emit("lock-conflict", id, error.details);
+          report(signal.aborted && !error.uncertain ? "已取消" : "失败", reasons[error.message] ?? error.message);
+          if (error.uncertain || error.message === "stale_expected_revision" || locked) break;
+        }
+      }
+      return last;
     }
     if (op === "pickMidi" || op === "dropMidi") {
       let file = args[0];
@@ -1109,13 +1171,19 @@ export function installProjects(
       return task.regions(args[0], args[1] === true);
     if (
       op === "exportFiles" &&
-      typeof args[0] === "string" && ["wav", "mp3", "stems", "midi", "daw"].includes(args[0]) &&
+      typeof args[0] === "string" && [...audioPresets, "stems", "midi", "daw", "package", "markdown", "musicxml", "pdf"].includes(args[0]) &&
       Number.isSafeInteger(args[1]) &&
       Number.isSafeInteger(args[2]) &&
       Number(args[1]) >= 0 &&
       Number(args[2]) > Number(args[1])
     ) {
       const trackIds = args[3];
+      const jobId = args[4] as string;
+      const signal = exportJobs.get(id + "/" + jobId)!.abort.signal;
+      if (signal.aborted) throw Error("导出已取消。");
+      if (args.length > 7 || args[6] !== undefined && !scoreGrids.includes(args[6] as ScoreGrid) ||
+          args[5] !== undefined && !audioPresets.includes(args[5] as AudioPreset) ||
+          trackIds !== undefined && (args[0] === "package" || args[0] === "markdown")) throw Error("无效导出选项");
       if (trackIds !== undefined && (!Array.isArray(trackIds) || !trackIds.length ||
         trackIds.some(id => typeof id !== "string" || !id.trim() || /[\u0000-\u001f\u007f-\u009f]/u.test(id)) ||
         new Set(trackIds).size !== trackIds.length)) throw Error("无效导出音轨");
@@ -1128,7 +1196,8 @@ export function installProjects(
         choice.filePaths[0],
         Number(args[1]),
         Number(args[2]),
-        trackIds as string[] | undefined,
+        trackIds as string[] | undefined, signal, jobId, args[5] as AudioPreset | undefined,
+        args[6] as ScoreGrid | undefined, printScore,
       );
     }
     if (op === "reference" || op === "readReference") {
@@ -1148,25 +1217,6 @@ export function installProjects(
       if (entry.referenceMedia) media.revoke(entry.referenceMedia, id);
       entry.referenceMedia = undefined;
       return reading;
-    }
-    if (
-      op === "importAudio" &&
-      typeof args[0] === "string" &&
-      Number.isSafeInteger(args[1]) &&
-      Number(args[1]) >= 0 &&
-      Number.isSafeInteger(args[2])
-    ) {
-      const choice = await dialog.showOpenDialog(window()!, {
-        properties: ["openFile"],
-        filters: [{ name: "音频", extensions: ["wav", "flac"] }],
-      });
-      if (choice.canceled) return null;
-      return task.importAudio(
-        args[0],
-        choice.filePaths[0],
-        Number(args[1]),
-        Number(args[2]),
-      );
     }
     if (
       op === "add" &&
@@ -1235,6 +1285,13 @@ export function installProjects(
     return sender && event.sender === sender &&
       event.senderFrame === sender.mainFrame && event.senderFrame?.url === uiUrl;
   }
+  ipcMain.handle("desktop:set-theme", (event, theme: unknown) => {
+    if (!trustedSender(event) || closing || !isTheme(theme)) throw Error("无效主题请求");
+    return enqueue("theme", async () => {
+      await saveTheme(app.getPath("userData"), theme);
+      window()?.setBackgroundColor(themeBackground[theme]);
+    });
+  });
   ipcMain.handle("desktop:copy-text", (event, text: unknown) => {
     if (!trustedSender(event) || closing) throw Error("无效剪贴板请求");
     if (typeof text !== "string" || text.length > 256 * 1024) throw Error("无效剪贴板文本");
@@ -1362,6 +1419,10 @@ export function installProjects(
         audioJobs.delete(id);
       }
     }
+    if (op === "deleteThread" || op === "cancelSamples") {
+      sampleJobs.get(id)?.abort();
+      if (op === "cancelSamples") return;
+    }
     if (op === "deleteThread" || op === "cancelReferencePreview") {
       referenceJobs.get(id)?.abort();
       sessions.get(id)?.task.cancelReferencePreview();
@@ -1379,6 +1440,13 @@ export function installProjects(
       results.delete(id);
       emit("listen-refine", id, undefined);
       audioJobs.get(id)?.abort.abort();
+    }
+    if (op === "cancelExport") {
+      if (typeof args[0] !== "string" || !uuid.test(args[0])) throw Error("无效导出任务");
+      const pending = exportJobs.get(id + "/" + args[0]);
+      pending?.abort.abort();
+      await pending?.done.catch(() => {});
+      return;
     }
     if (op === "cancelPreview") return sessions.get(id)?.task.cancelPreview();
     if (op === "releaseReferenceAudio") {
@@ -1418,6 +1486,18 @@ export function installProjects(
       turns.set(turnId, turn);
       chatTurns.set(id, turns);
     }
+    let exportKey: string | undefined;
+    if (op === "exportFiles") {
+      args[4] ??= randomUUID();
+      if (typeof args[4] !== "string" || !uuid.test(args[4])) throw Error("无效导出任务");
+      exportKey = id + "/" + args[4];
+      if (exportJobs.has(exportKey)) throw Error("导出任务已存在");
+    }
+    const samples = ["importSample", "importAudio", "dropAudioSample"].includes(op);
+    if (samples) {
+      if (sampleJobs.has(id)) throw Error("正在导入采样");
+      sampleJobs.set(id, new AbortController());
+    }
     const referenceJob = op === "extractReference" ? new AbortController() : undefined;
     if (referenceJob) {
       if (referenceJobs.has(id)) throw Error("参考曲提取正在进行");
@@ -1437,11 +1517,13 @@ export function installProjects(
         deleted.add(id);
         return;
       }
-      const value = await run(id, op, args, turn);
+      const value = await run(id, op, args, turn).catch(error => reportConflict(id, error));
       if (
         [
           "command",
           "edit",
+          "renameProject",
+          "setSongMeta",
           "adjustVelocity",
           "applyBassPreview",
           "bind",
@@ -1469,7 +1551,19 @@ export function installProjects(
       return value;
     });
     if (op === "deleteThread") return work.finally(() => deleting.delete(id));
+    if (exportKey) {
+      exportJobs.set(exportKey, { abort: new AbortController(), done: work });
+      return work.finally(() => { exportJobs.delete(exportKey); });
+    }
+    if (samples) return work.finally(() => { sampleJobs.delete(id); });
     if (referenceJob) return work.finally(() => { referenceJobs.delete(id); });
+    // Electron serializes rejected Errors without their custom fields.
+    if (["optimizeMix", "mixerEdit", "mix", "edit", "renameProject", "sendLevel", "clearSolo", "pan", "gain"].includes(op)) {
+      return work.catch(error => {
+        if (!["locked_scope", "locked_scope_violation"].includes(error?.code) || !error.details) throw error;
+        return { error_code: error.code, details: error.details };
+      });
+    }
     if (!turn) return work;
     const turnId = turn.id;
     return work.then((value) => (value as { completion: Promise<ChatReply> }).completion)
@@ -1490,6 +1584,8 @@ export function installProjects(
     for (const job of mixJobs.values()) job.abort();
     for (const lease of leases.values()) lease.cancel();
     for (const job of audioJobs.values()) job.abort.abort();
+    for (const job of exportJobs.values()) job.abort.abort();
+    for (const job of sampleJobs.values()) job.abort();
     for (const job of referenceJobs.values()) job.abort();
     for (const turns of chatTurns.values()) for (const turn of turns.values()) turn.abort.abort();
     for (const { task } of sessions.values()) {

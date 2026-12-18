@@ -8,7 +8,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(super) fn copy(source: &Path, destination: &Path, media_root: Option<&Path>) -> Res<Value> {
+pub(super) fn copy(
+    source: &Path,
+    destination: &Path,
+    media_root: Option<&Path>,
+    relative_media: bool,
+) -> Res<Value> {
     let (source, _lease) = state::Session::acquire(source, false)?;
     let mut p = state::read_project(&source.join("project.mproj.json"), "invalid_project")?;
     let authorized = media_root
@@ -72,17 +77,21 @@ pub(super) fn copy(source: &Path, destination: &Path, media_root: Option<&Path>)
             audio_io::verify(r)?;
             copied.insert(path, (target, r.sha256.clone()));
         }
-        crate::sound::Catalog::new()?.copy_sounds(&p, &source, &dest)?;
+        // Portable exports retain sound bindings, but never redistribute custom sound packages.
+        if !relative_media {
+            crate::sound::Catalog::new()?.copy_sounds(&p, &source, &dest)?;
+        }
         for r in p.tracks.iter_mut().flat_map(|t| &mut t.audio_regions) {
-            r.source_path = published
-                .join(
-                    Path::new(&r.source_path)
-                        .file_name()
-                        .ok_or("invalid_audio_path")?,
-                )
-                .to_str()
-                .ok_or("invalid_audio_path")?
-                .into();
+            let name = Path::new(&r.source_path)
+                .file_name()
+                .ok_or("invalid_audio_path")?;
+            let path = if relative_media {
+                r.source = name.to_str().ok_or("invalid_audio_path")?.into();
+                PathBuf::from(name)
+            } else {
+                published.join(name)
+            };
+            r.source_path = path.to_str().ok_or("invalid_audio_path")?.into();
         }
         p.commit_identity = None;
         p.session_id = format!("desktop-{}", state::unique());

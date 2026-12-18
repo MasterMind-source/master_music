@@ -1,3 +1,4 @@
+import type { AudioPreset, SongMeta } from "./desktop-types";
 import { connectionFetch } from "./network";
 import { spawn } from "node:child_process";
 import { createHash, randomInt, randomUUID } from "node:crypto";
@@ -152,7 +153,8 @@ const exportErrors = {
   export_disk_full: "磁盘空间不足，无法完成导出。",
   export_permission_denied: "没有读取或写入导出文件的权限。",
   export_timeout: "导出超时。",
-  export_encode_failed: "MP3 转码失败。",
+  export_encode_failed: "音频转码失败。",
+  export_encoder_unavailable: "FFmpeg 缺少所选编码器，可以改导 WAV。",
 } as const;
 
 export class ExportAudioError extends Error {
@@ -173,7 +175,7 @@ export function classifyExportError(error: unknown, signal?: AbortSignal) {
   return error;
 }
 
-function killFFmpeg(child: ReturnType<typeof spawn>, grouped: boolean) {
+export function killFFmpeg(child: ReturnType<typeof spawn>, grouped: boolean) {
   if (!child.pid) return;
   try {
     if (grouped) process.kill(-child.pid, "SIGKILL");
@@ -184,7 +186,7 @@ function killFFmpeg(child: ReturnType<typeof spawn>, grouped: boolean) {
 function runExportFFmpeg(ffmpeg: string, args: string[], signal: AbortSignal, timeoutMs: number, probe: boolean) {
   signal.throwIfAborted();
   const grouped = process.platform !== "win32";
-  const child = spawn(ffmpeg, ["-threads", "1", "-filter_threads", "1", "-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe", ...args], {
+  const child = spawn(ffmpeg, ["-threads", "1", "-filter_threads", "1", "-nostdin", "-hide_banner", "-v", "error", "-protocol_whitelist", "file,pipe", ...args], {
     detached: grouped, windowsHide: true, stdio: ["ignore", probe ? "pipe" : "ignore", "pipe"],
   });
   return new Promise<string>((resolve, reject) => {
@@ -221,18 +223,29 @@ function runExportFFmpeg(ffmpeg: string, args: string[], signal: AbortSignal, ti
   });
 }
 
-export async function probeMp3Encoder(ffmpeg: string, signal: AbortSignal) {
+type EncodedPreset = Exclude<AudioPreset, "wav">;
+
+export async function probeExportEncoder(ffmpeg: string, format: EncodedPreset, signal: AbortSignal) {
   const encoders = await runExportFFmpeg(ffmpeg, ["-encoders"], signal, 5_000, true);
-  if (!/^\s*A[.A-Z]{5}\s+libmp3lame(?:\s|$)/m.test(encoders))
-    throw new ExportAudioError("export_libmp3lame_unavailable");
+  const name = format === "mp3" ? "libmp3lame" : format === "m4a" ? "aac" : "flac";
+  if (!encoders.split("\n").some(row => /^\s*A[.A-Z]{5}\s+/.test(row) && row.trim().split(/\s+/)[1] === name))
+    throw new ExportAudioError(format === "mp3" ? "export_libmp3lame_unavailable" : "export_encoder_unavailable");
 }
 
-export async function encodeExportMp3(ffmpeg: string, wav: string, output: string, signal: AbortSignal) {
+export async function encodeExportAudio(ffmpeg: string, wav: string, output: string, signal: AbortSignal,
+  format: EncodedPreset, rate: number, title: string, meta: SongMeta) {
+  const preset = format === "flac" ? ["-c:a", "flac", "-sample_fmt", "s32", "-bits_per_raw_sample", "24", "-f", "flac"]
+    : format === "mp3" ? ["-c:a", "libmp3lame", "-ar", String(Math.min(rate, 48000)), "-b:a", "320k", "-f", "mp3"]
+    : ["-c:a", "aac", "-b:a", "256k", "-movflags", "+use_metadata_tags", "-f", "ipod"];
+  const tags = { title, artist: meta.artist, genre: meta.genre, comment: meta.comment,
+    composer: meta.composer, lyricist: meta.lyricist, arranger: meta.arranger, vocalist: meta.vocalist };
   await runExportFFmpeg(ffmpeg, [
     "-n", "-f", "wav", "-i", wav, "-map", "0:a:0", "-map_metadata", "-1", "-map_chapters", "-1",
-    "-c:a", "libmp3lame", "-ar", "48000", "-ac", "2", "-b:a", "320k", "-f", "mp3", output,
+    "-threads", "1", "-ac", "2", ...preset,
+    ...Object.entries(tags).flatMap(([key, value]) => value ? ["-metadata", key + "=" + value] : []), output,
   ], signal, 10 * 60_000, false);
 }
+
 function checkedRange(range: AudioClipRange) {
   if (!range || !Number.isFinite(range.start) || !Number.isFinite(range.end) ||
       range.start < 0 || range.end <= range.start) throw new AudioError("invalid_grant");

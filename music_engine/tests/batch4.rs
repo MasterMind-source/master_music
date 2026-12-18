@@ -109,6 +109,20 @@ fn unselected_key_changes_envelope_but_zero_crosstalk_on_dry_sends_and_nested_re
         samples(&root.join("subset.wav"))
     };
     let dry = render(&mut c);
+    let stem = |id: &str, ids: Value| json!({"op":"export_stem","track_id":id,"source_track_ids":ids,"end_samples":9000,"path":"return.wav","tail_seconds":0});
+    for invalid in [
+        stem(&target, json!([target])),
+        stem("master", json!([target])),
+        stem("shared", json!([])),
+        stem("shared", json!([target, target])),
+    ] {
+        assert_eq!(c.call(invalid)["error_code"], "invalid_track_ids");
+    }
+    let selected_return = |c: &mut Client| {
+        c.ok(stem("echo", json!([target])));
+        samples(&root.join("return.wav"))
+    };
+    let plain_return = selected_return(&mut c);
     assert_eq!(
         patch(
             &mut c,
@@ -117,6 +131,14 @@ fn unselected_key_changes_envelope_but_zero_crosstalk_on_dry_sends_and_nested_re
         "succeeded"
     );
     let ducked = render(&mut c);
+    let wet = selected_return(&mut c);
+    assert!(wet[8000] > 0. && wet[8000] < plain_return[8000] * 0.3);
+    assert!(wet.iter().skip(1).step_by(2).all(|x| *x == 0.));
+    for (id, flag) in [(&key, "solo"), (&target, "mute")] {
+        c.ok(json!({"op":"mix_set","track_id":id,(flag):true}));
+        assert!(selected_return(&mut c).iter().all(|x| *x == 0.));
+        c.ok(json!({"op":"mix_set","track_id":id,(flag):false}));
+    }
     assert!(dry[8000] > 0.05 && ducked[8000] > 0. && ducked[8000] < dry[8000] * 0.3);
     assert!(ducked.iter().skip(1).step_by(2).all(|x| *x == 0.));
     assert!(ducked[13000..].iter().all(|x| *x == 0.));

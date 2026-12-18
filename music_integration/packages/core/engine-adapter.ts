@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import { appendFileSync, existsSync } from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
-import { IntegrationError, failed, type ResourceBudgetDetails } from './contracts.js';
+import { IntegrationError, failed, type HistoryGroups, type LockConflict, type ResourceBudgetDetails } from './contracts.js';
 import { Sandbox } from './sandbox.js';
 
 export function engineLifecycle(event: string, fields: Record<string, string | number | null | undefined> = {}) {
@@ -119,6 +119,12 @@ export class EngineAdapter {
   private closed = false;
   private revision = 0;
   private engineRevision?: number;
+  private historyGroups?: HistoryGroups;
+  takeHistoryGroups() {
+    const groups = this.historyGroups;
+    this.historyGroups = undefined;
+    return groups;
+  }
   private engineVersion?: string;
   desktopHead() { return { engine_revision: this.engineRevision, engine_version: this.engineVersion }; }
   private sessionId?: string;
@@ -400,6 +406,11 @@ export class EngineAdapter {
     });
 
     const clean = this.sandbox.sanitize(response);
+    const groups = clean.history_groups;
+    if (!context && clean.status === 'succeeded' && Array.isArray(groups?.undo_group_ids)
+        && Array.isArray(groups.redo_group_ids)) {
+      this.historyGroups = groups;
+    }
     if (context) {
       if (clean.status !== 'succeeded' || !Number.isSafeInteger(clean.candidate_revision)) context.failed = true;
       else context.view.candidate_revision = Math.max(context.view.candidate_revision, clean.candidate_revision);
@@ -430,6 +441,17 @@ export class EngineAdapter {
             retryable: r.retryable ?? false,
             recovery_hint: r.recovery_hint ?? 'inspect_the_error_and_retry_only_after_the_precondition_is_resolved',
           };
+          if (e.error_code === 'locked_scope') {
+            const data = e.details ?? r.details;
+            let details: LockConflict | undefined;
+            if (data && ['global_freeze','global','master','track','sidechain','shared_return'].includes(data.conflict_kind)
+                && Array.isArray(data.locked_track_ids) && data.locked_track_ids.length <= 8
+                && data.locked_track_ids.every((id: unknown) => typeof id === 'string' && id.length <= 1024)) {
+              details = { conflict_kind: data.conflict_kind, locked_track_ids: data.locked_track_ids,
+                ...(typeof data.bus_id === 'string' && data.bus_id.length <= 128 && { bus_id: data.bus_id }) };
+            }
+            throw new IntegrationError(e.error_category, e.error_code, e.retryable, e.recovery_hint, details);
+          }
           if (e.error_code === 'instrument_missing') {
             const ids = (e.details ?? r.details ?? r).unbound_track_ids;
             if (Array.isArray(ids) && ids.every(id => typeof id === 'string')) {

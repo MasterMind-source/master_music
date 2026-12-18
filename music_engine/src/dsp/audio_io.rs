@@ -11,6 +11,14 @@ use symphonia::core::{
     io::MediaSourceStream, meta::MetadataOptions, probe::Hint,
 };
 pub const MAX_AUDIO_FRAMES: usize = 16 * 1024 * 1024;
+// Each region decodes its entire source, even if the audible clip is cropped.
+pub fn decode_frames(region: &AudioRegion, rate: u32) -> Res<usize> {
+    let source = usize::try_from(region.source_frames).map_err(|_| "audio_budget_exceeded")?;
+    let resampled =
+        (source as f64 * rate as f64 / region.source_sample_rate as f64).round() as usize;
+    Ok(source.max(resampled))
+}
+
 const MAX_SOURCE_BYTES: u64 = 512 * 1024 * 1024;
 pub struct Decoded {
     pub hash: String,

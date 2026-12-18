@@ -7,6 +7,7 @@ param(
     [string]$ExpectedSha256,
     [string]$PreviewSetupPath,
     [string]$PreviewSha256,
+    [string]$LockPath,
     [string[]]$ProjectRoots = @(),
     [switch]$VerifyUninstall
 )
@@ -17,10 +18,27 @@ $ProgressPreference = 'SilentlyContinue'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $package = Get-MasterMusicWindowsPackage $root $SetupPath $ManifestPath $ExpectedSha256
 $upgrade = [bool]$PreviewSetupPath
-if ($upgrade -and (!$SetupPath -or !$EvidenceDirectory -or $PreviewSha256 -notmatch '^[a-f0-9]{64}$')) {
-    throw '10B requires the locked CI Setup, 0.2.1 SHA-256 and a new evidence directory.'
+if ($upgrade) {
+    if (!$SetupPath -or !$EvidenceDirectory -or !$LockPath -or !$VerifyUninstall -or
+        $PreviewSha256 -ne 'ca0900ffce099be910f7f135d324e2d77a04547d50b2470ac04b159450a74e34') {
+        throw '10B requires the CI lock, locked Setup, published 0.2.2 SHA-256, a new evidence directory and VerifyUninstall.'
+    }
+    $lock = Get-Content -LiteralPath $LockPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if (@($lock.PSObject.Properties).Count -ne 10 -or $lock.windows_sha256 -ne $package.Sha256) {
+        throw '10B requires the ten CI identities for this exact Setup.'
+    }
+    foreach ($field in @('run_id', 'attempt', 'windows_id', 'macos_id', 'debian_id', 'fedora_id')) {
+        if ($lock.$field -isnot [string] -or $lock.$field -notmatch '^[1-9][0-9]*$') { throw "Invalid $field" }
+    }
+    foreach ($field in @('windows_sha256', 'macos_sha256', 'debian_sha256', 'fedora_sha256')) {
+        if ($lock.$field -isnot [string] -or $lock.$field -cnotmatch '^[a-f0-9]{64}$') { throw "Invalid $field" }
+    }
+    $commit = & git -C $root rev-parse HEAD
+    if ($LASTEXITCODE -ne 0 -or $commit -cnotmatch '^[a-f0-9]{40}$') { throw 'Missing 10B checkout.' }
+    $changes = & git -C $root status --porcelain --untracked-files=no
+    if ($LASTEXITCODE -ne 0 -or $changes) { throw 'Use the unchanged CI checkout for 10B.' }
 }
-if (!$upgrade -and ($PreviewSha256 -or $ProjectRoots.Count)) { throw 'Missing PreviewSetupPath.' }
+if (!$upgrade -and ($PreviewSha256 -or $LockPath -or $ProjectRoots.Count)) { throw 'Missing PreviewSetupPath.' }
 if (Test-Path -LiteralPath $MasterMusicUninstallKey) { throw 'Use a clean, isolated Windows test account.' }
 if (Get-Process -Name master-music-desktop -ErrorAction SilentlyContinue) { throw 'Close Master Music first.' }
 
@@ -29,7 +47,8 @@ function Get-ProjectHashes {
     $tasks = Join-Path $env:APPDATA 'Master Music\tasks'
     if (Test-Path -LiteralPath $tasks) { $roots += $tasks }
     foreach ($folder in $roots) {
-        Get-ChildItem -LiteralPath $folder -Recurse -Force -File -Filter '*.mproj.json' |
+        Get-ChildItem -LiteralPath $folder -Recurse -Force -File |
+            Where-Object { $_.Name -like '*.mproj.json' -or $_.Name -eq 'music_invariants.json' } |
             ForEach-Object { Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256 }
     }
 }
@@ -80,7 +99,7 @@ try {
         $old = [pscustomobject]@{
             Setup = (Get-Item -LiteralPath $PreviewSetupPath).FullName
             Sha256 = $PreviewSha256
-            Version = '0.2.1'
+            Version = '0.2.2'
             Architecture = 'x64'
             RuntimeSha256 = $null
             Application = $null
@@ -99,13 +118,19 @@ try {
                 throw "Missing baseline project for Schema $schema."
             }
         }
+        if (!($before | Where-Object { $_.Hash -eq $seed.invariants.sha256 })) {
+            throw 'Missing music_invariants.json baseline.'
+        }
         # No /DIR on upgrade: Inno must recover the exact previous folder and AppId.
         Install-MasterMusicWindowsPackage $package
         if ($package.Application -ne $old.Application) { throw 'Upgrade moved the installation.' }
         Assert-Projects $before
         Invoke-InstalledSmoke $package.Application @('--reopen-upgrade', $receipt)
-        Assert-Projects $before
-        Write-Host 'PASS: v0.2.1-beta to v0.2.2-beta preserved, reopened and rendered Schema 1.0 and 2.0 projects.'
+        # MCP rebinds session IDs on open. Node checks the persistent fields and the new checksum.
+        Assert-Projects ($before | Where-Object {
+            $_.Path -like '*.mproj.json' -or !$_.Path.StartsWith($seed.profile + '\', [StringComparison]::OrdinalIgnoreCase)
+        })
+        Write-Host 'PASS: v0.2.2-beta to v0.2.3-beta preserved, reopened and rendered Schema 1.0 and 2.0 projects.'
         Invoke-DesktopChecks
     } else {
         Install-MasterMusicWindowsPackage $package $InstallDirectory
@@ -125,6 +150,16 @@ try {
         }
         Assert-Projects $projects
         Write-Host 'PASS: reinstall and uninstall preserved the Windows test projects.'
+        if ($upgrade) {
+            $proof = [ordered]@{
+                result = 'PASS'
+                commit = $commit
+                lock = $lock
+                preview_sha256 = $PreviewSha256.ToLowerInvariant()
+            }
+            $proof | ConvertTo-Json -Depth 4 -Compress |
+                Set-Content -LiteralPath (Join-Path $fixtures '10b.json') -Encoding Ascii
+        }
     }
 } finally {
     $env:MUSIC_SMOKE_FIXTURE_PARENT = $previousFixtureParent

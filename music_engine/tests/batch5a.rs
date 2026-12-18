@@ -150,7 +150,12 @@ fn rechecks_indirect_sidechain_locks_without_blocking_unrelated_tracks() {
         c.ok(json!({"op":"mix_set","track_id":"source","pan":0.5,"txn_id":q["txn_id"],"candidate_revision":0}));
         q["locked_tracks"] = json!([lock]);
         if lock == "target" {
-            assert_eq!(c.call(q)["error_code"], "locked_scope");
+            let denied = c.call(q);
+            assert_eq!(denied["error_code"], "locked_scope");
+            assert_eq!(
+                denied["details"],
+                json!({"conflict_kind":"sidechain","locked_track_ids":["target"]})
+            );
         } else {
             let group = c.ok(q);
             assert_eq!(
@@ -267,9 +272,18 @@ fn live_locks_guard_midi_fx_solo_and_both_sides_of_routing_without_master_fanout
         "sidechains":[{"source_id":"kick","target_id":"bass"}]});
     let edit = |rev, body| json!({"op":"desktop_edit","action":"mix_composite","expected_revision":rev,"payload":body,"locked_tracks":["bass"]});
     let mut setup = edit(1, routes);
-    assert_eq!(c.call(setup.clone())["error_code"], "locked_scope");
+    let denied = c.call(setup.clone());
+    assert_eq!(denied["error_code"], "locked_scope");
+    let evidence =
+        json!({"conflict_kind":"shared_return","bus_id":"room","locked_track_ids":["bass"]});
+    assert_eq!(denied["details"], evidence);
     setup["locked_tracks"] = json!([]);
     c.ok(setup);
+    assert_eq!(c.call(edit(2, json!({"sends":[]})))["details"], evidence);
+    assert_eq!(
+        c.call(edit(2, json!({"master":{"gain_db":-3}})))["details"],
+        json!({"conflict_kind":"master","bus_id":"master","locked_track_ids":["bass"]})
+    );
     let before = c.ok(json!({"op":"session_summary"}));
     let note = json!({"op":"midi_edit","track_id":"kick","notes":[support::note(36,0.,1.)],"locked_tracks":["bass"]});
     for rejected in [
@@ -375,4 +389,80 @@ fn signed_pre_v022_mix_survives_open_save_and_render() {
     c.ok(json!({"op":"reopen"}));
     c.ok(render);
     assert_eq!(fs::read(root.join("out.wav")).unwrap(), pcm);
+}
+
+#[test]
+fn candidate_title_respects_global_freeze_roundtrips_and_opens_in_v022() {
+    let binary = std::env::var_os("HME_V022_BINARY")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_music-engine").into());
+    for (schema, track, required) in [
+        ("1.0", json!({"track_id":"lead"}), Value::Null),
+        ("2.0", json!({"track_id":"lead"}), Value::Null),
+        (
+            "2.0",
+            json!({"track_id":"lead","effects":[{"effect_id":"saturation"}]}),
+            json!("0.2.1"),
+        ),
+        (
+            "2.0",
+            json!({"track_id":"lead","mix":{"input_trim_db":0.}}),
+            json!("0.2.2"),
+        ),
+        (
+            "2.0",
+            json!({"track_id":"lead","effects":[{"effect_id":"compressor","parameters":{"blend":1.}}]}),
+            json!("0.2.2"),
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut c = Client::new(root);
+        c.ok(json!({"op":"create","path":"project","name":"原名","schema_version":schema}));
+        c.ok(json!({"op":"project_apply","mode":"merge","project":{"tracks":[track]}}));
+        let initial = c.ok(json!({"op":"project_dump"}));
+        let rename = |c: &mut Client| {
+            let q = begin(c, 1);
+            c.ok(
+                json!({"op":"project_apply","mode":"merge","project":{"name":"月光 · 新曲"},
+                "txn_id":q["txn_id"],"candidate_revision":0,"locked_tracks":["lead"]}),
+            );
+            q
+        };
+        let mut forbidden = rename(&mut c);
+        forbidden["locked_tracks"] = json!(["all"]);
+        assert_eq!(
+            c.call(forbidden)["details"]["conflict_kind"],
+            "global_freeze"
+        );
+        assert_eq!(c.ok(json!({"op":"project_dump"})), initial);
+        let mut q = rename(&mut c);
+        q["locked_tracks"] = json!(["lead"]);
+        let receipt = c.ok(q);
+        let step = |a: &str, rev: u64| {
+            json!({"op":"desktop_edit","action":a,"expected_revision":rev,
+            "group_id":receipt["group_id"],"locked_tracks":["lead"]})
+        };
+        let mut expected = initial.clone();
+        expected["project"]["name"] = json!("月光 · 新曲");
+        assert_eq!(c.ok(json!({"op":"project_dump"})), expected);
+        c.ok(step("undo", 2));
+        assert_eq!(c.ok(json!({"op":"project_dump"})), initial);
+        c.ok(step("redo", 3));
+        let state = c.ok(json!({"op":"session_summary"}));
+        assert_eq!(state["name"], "月光 · 新曲");
+        assert_eq!(state["schema_version"], schema);
+        assert_eq!(state["minimum_app_version"], required);
+        drop(c);
+        let file = root.join("project/project.mproj.json");
+        let before = fs::read(&file).unwrap();
+        let mut old = Client::with_binary(root, binary.as_ref(), &[]);
+        old.ok(json!({"op":"open","path":"project"}));
+        assert_eq!(old.ok(json!({"op":"project_dump"})), expected);
+        assert_eq!(
+            old.ok(json!({"op":"session_summary"}))["commit_identity"],
+            state["commit_identity"]
+        );
+        old.ok(json!({"op":"close"}));
+        assert_eq!(fs::read(file).unwrap(), before);
+    }
 }

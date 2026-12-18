@@ -1,4 +1,5 @@
 """Offline regression checks for the GitHub workflows and release trust boundaries."""
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -33,7 +34,9 @@ class ReleaseTests(unittest.TestCase):
         sums = "".join(f"{self.lock[key + '_sha256']}  {name}\n" for key, name in release.FILES.items())
         (self.folder / release.SUMS).write_text(sums, "ascii")
         self.payload[release.SUMS] = sums.encode()
-        env = patch.dict(os.environ, GITHUB_SHA="a" * 40, GITHUB_REPOSITORY="test/music")
+        self.proof = dict(result="PASS", commit="a" * 40, lock=self.lock, preview_sha256=release.PREVIEW_SHA256)
+        env = patch.dict(os.environ, GITHUB_SHA="a" * 40, GITHUB_REPOSITORY="test/music",
+                         APPROVED_10B_JSON=json.dumps(self.proof))
         env.start()
         self.addCleanup(env.stop)
 
@@ -63,6 +66,9 @@ class ReleaseTests(unittest.TestCase):
         self.assertTrue(all(v["required"] == "true" and v["type"] == "string" for v in inputs.values()))
         self.assertEqual(publish["permissions"]["contents"], "read")
         self.assertEqual(publish["jobs"]["publish"]["needs"], "windows-payload")
+        self.assertEqual(publish["jobs"]["publish"]["environment"], "release-10b")
+        self.assertEqual(publish["jobs"]["publish"]["steps"][-1]["env"]["APPROVED_10B_JSON"],
+                         "${{ secrets.APPROVED_10B_JSON }}")
         self.assertEqual(publish["jobs"]["publish"]["steps"][-1]["run"], "python3 scripts/release_assets.py publish")
         self.assertIn(release.TAG, publish["name"])
         self.assertIn(release.TAG, publish["concurrency"]["group"])
@@ -80,7 +86,7 @@ class ReleaseTests(unittest.TestCase):
         with patch.object(release, "output", return_value=commit) as git, patch.object(release, "api") as api:
             api.side_effect = [run, tag, {"object": dict(type="commit", sha=commit)}]
             release.verify_source(self.lock)
-            self.assertEqual(git.call_args.args[-1], "refs/tags/v0.2.2-beta^{commit}")
+            self.assertEqual(git.call_args.args[-1], "refs/tags/v0.2.3-beta^{commit}")
             for change in [dict(run_attempt=1), dict(conclusion="failure"), dict(head_sha="c" * 40),
                            dict(event="pull_request"), dict(path=".github/workflows/other.yml")]:
                 api.side_effect = [run | change]
@@ -108,7 +114,7 @@ class ReleaseTests(unittest.TestCase):
         meta = dict(id=1, expired=False, name="release-2-windows",
                     workflow_run=dict(id=10, head_sha=os.environ["GITHUB_SHA"]))
         name = release.FILES["windows"]
-        manifest = dict(version="0.2.2", appId="MasterMusic.Desktop", architecture="x64",
+        manifest = dict(version="0.2.3", appId="MasterMusic.Desktop", architecture="x64",
                         sha256=self.lock["windows_sha256"], installer=name, runtimeManifestSha256="c" * 64)
 
         def api(resource, destination=None):
@@ -132,23 +138,59 @@ class ReleaseTests(unittest.TestCase):
                 release.download(self.lock, "windows", dest)
 
     def test_internal_package_metadata(self):
-        for version, arch in [("0.2.2", 0x0100000c), ("0.2.1", 0x0100000c), ("0.2.2", 0x01000007)]:
+        for version, arch in [("0.2.3", 0x0100000c), ("0.2.2", 0x0100000c), ("0.2.3", 0x01000007)]:
             with ZipFile(self.folder / release.FILES["macos"], "w") as archive:
                 info = dict(CFBundleVersion=version, CFBundleShortVersionString=version,
                             CFBundleExecutable="master-music-desktop")
                 archive.writestr("Master Music.app/Contents/Info.plist", plistlib.dumps(info))
                 archive.writestr("Master Music.app/Contents/MacOS/master-music-desktop",
                                  struct.pack("<II", 0xfeedfacf, arch))
-            if version == "0.2.2" and arch == 0x0100000c:
+            if version == "0.2.3" and arch == 0x0100000c:
                 release.check_package("macos", self.folder)
             else:
                 with self.assertRaises(ValueError):
                     release.check_package("macos", self.folder)
-        with patch.object(release, "output", side_effect=["master-music-desktop", "0.2.2", "arm64",
-                                                         "master-music-desktop 0.2.1 1.fc43 x86_64"]):
+        with patch.object(release, "output", side_effect=["master-music-desktop", "0.2.3", "arm64",
+                                                         "master-music-desktop 0.2.2 1.fc43 x86_64"]):
             for key in ["debian", "fedora"]:
                 with self.assertRaises(ValueError):
                     release.check_package(key, self.folder)
+
+    def test_approved_upgrade_required_before_draft(self):
+        self.assertIn(release.PREVIEW_SHA256, Path(__file__).with_name("smoke-windows.ps1").read_text("utf-8"))
+        release.verify_upgrade(self.lock)
+        bad = [None, self.proof | dict(result="FAIL"), self.proof | dict(commit="b" * 40),
+               self.proof | dict(preview_sha256="0" * 64)]
+        for key in self.lock:
+            bad.append(self.proof | dict(lock=self.lock | {key: "changed"}))
+        with patch.object(release, "api") as api:
+            for proof in bad:
+                with patch.dict(os.environ, APPROVED_10B_JSON=json.dumps(proof)), self.assertRaisesRegex(ValueError, "10B"):
+                    release.publish(self.lock)
+            api.assert_not_called()
+        with self.assertRaises(ValueError):
+            release.validate_lock(self.lock | dict(extra="11"))
+
+    def test_public_downloads_match_frozen_assets_without_credentials(self):
+        base = "https://github.com/test/music/releases/"
+        urls = {base + "tag/" + release.TAG: release.TAG.encode()}
+        urls.update({base + "download/" + release.TAG + "/" + name: data for name, data in self.payload.items()})
+        for corrupted in [None, *urls]:
+            seen = []
+
+            def anonymous(url, timeout):
+                seen.append(url)
+                stream = BytesIO(b"wrong" if url == corrupted else urls[url])
+                stream.status = 200
+                return stream
+
+            with patch.object(release, "UPLOAD", self.folder), patch.object(release, "urlopen", anonymous):
+                if corrupted:
+                    with self.assertRaises(ValueError):
+                        release.verify_public(self.lock)
+                else:
+                    release.verify_public(self.lock)
+                    self.assertCountEqual(seen, urls.keys())
 
     def test_draft_verification_precedes_publication(self):
         for failure in [None, "asset", "sums", "tag"]:
@@ -175,16 +217,18 @@ class ReleaseTests(unittest.TestCase):
 
             with patch.object(release, "UPLOAD", self.folder), patch.object(release, "api", api), \
                  patch.object(release, "upload", lambda rid, f: list(self.payload).index(f.name)), \
-                 patch.object(release, "verify_source") as source:
+                 patch.object(release, "verify_source") as source, patch.object(release, "verify_public") as public:
                 if failure == "tag":
                     source.side_effect = [None, ValueError("tag moved")]
                 if failure:
                     with self.assertRaises(ValueError):
                         release.publish(self.lock)
                     self.assertFalse(published)
+                    public.assert_not_called()
                 else:
                     release.publish(self.lock)
                     self.assertEqual(published, ["releases/123"])
+                    public.assert_called_once_with(self.lock)
 
 
 if __name__ == "__main__":

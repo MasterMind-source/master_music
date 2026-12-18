@@ -36,6 +36,10 @@ const env = Object.fromEntries(
     "WINDIR",
     "LANG",
     "LC_ALL",
+    "OPENBLAS_NUM_THREADS",
+    "OMP_NUM_THREADS",
+    "OMP_THREAD_LIMIT",
+    "RAYON_NUM_THREADS",
   ].flatMap((k) => (process.env[k] ? [[k, process.env[k]]] : [])),
 );
 const home = path.join(profile, "home");
@@ -60,6 +64,7 @@ async function verifyRuntime() {
   const suffix = process.platform === "win32" ? ".exe" : "";
   const required = new Set(["music-engine" + suffix, "FluidR3_GM.sf2", "FluidR3.txt",
     "mcp.mjs", "session.mjs", "pi-worker.mjs", "ptc-worker.mjs", "open_sound_index.json"]);
+  if (!seed) required.add("tide-letter.mproj.json");
   if (process.platform === "win32")
     assert.equal(manifest.decoder_provider, "bundled", "Windows package must include its audio decoder");
   if (manifest.decoder_provider === "bundled") {
@@ -67,7 +72,7 @@ async function verifyRuntime() {
     required.add("decoders/ffprobe" + suffix);
     required.add("decoders/LICENSE.txt");
   }
-  const version = seed ? "0.2.1" : "0.2.2";
+  const version = seed ? "0.2.2" : "0.2.3";
   const skills = await verifiedSkills(path.join(runtime, "skills"), version);
   console.log(`PASS: ${version} verified ${skills.size} official skill SHA-256 pins.`);
   for (const id of skills.keys()) required.add(`skills/${id}/SKILL.md`);
@@ -83,6 +88,11 @@ async function verifyRuntime() {
     required.delete(entry.name);
   }
   assert.deepEqual([...required], [], "missing assets in installed runtime");
+  if (!seed) {
+    const name = "tide-letter.mproj.json";
+    assert.deepEqual(await readFile(path.join(runtime, name)),
+      await readFile(new URL("../assets/" + name, import.meta.url)), "unexpected offline example");
+  }
   for (const dependency of manifest.bundled_js_packages) {
     for (const notice of dependency.notices) {
       assert.match(notice, /^notices\/[\w.-]+$/u);
@@ -97,12 +107,12 @@ async function verifyRuntime() {
   const ffprobe = path.join(runtime, "decoders", "ffprobe" + suffix);
   const sample = path.join(profile, upgrade ? "decoder-upgrade.mp3" : "decoder.mp3");
   const opts = { env, windowsHide: true, timeout: 20000 };
-  await exec(ffmpeg, ["-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.25",
+  await exec(ffmpeg, ["-nostdin", "-hide_banner", "-threads", "1", "-filter_threads", "1", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.25",
     "-c:a", "libmp3lame", sample], opts);
   const { stdout } = await exec(ffprobe, ["-v", "error", "-show_entries", "stream=codec_name",
     "-of", "json", sample], opts);
   assert.ok(JSON.parse(stdout).streams.some((stream) => stream.codec_name === "mp3"));
-  const decoded = await exec(ffmpeg, ["-v", "error", "-i", sample, "-f", "s16le", "-"], {
+  const decoded = await exec(ffmpeg, ["-nostdin", "-hide_banner", "-threads", "1", "-filter_threads", "1", "-v", "error", "-i", sample, "-f", "s16le", "-"], {
     ...opts, encoding: "buffer",
   });
   assert.ok(decoded.stdout.length > 16000 && decoded.stdout.some((sampleByte) => sampleByte !== 0));
@@ -228,19 +238,70 @@ async function seedLegacy() {
   await writeFile(path.join(root, "desktop-project-ref"), legacyRef, { flag: "wx" });
 }
 
-async function snapshot() {
+function fingerprint(data) {
+  return { bytes: data.length, sha256: createHash("sha256").update(data).digest("hex") };
+}
+
+function checkMix(song, locks, track) {
+  const voice = song.tracks[0];
+  assert.equal(voice.track_id, track);
+  assert.equal(voice.mix.input_trim_db, -2);
+  assert.equal(voice.effects[0].effect_id, "compressor");
+  assert.equal(voice.effects[0].parameters.blend, 0.25);
+  const send = song.mix_buses.sends.find(s => s.track_id === track && s.bus_id === "reverb");
+  assert.equal(send?.gain_db, -9);
+  const bus = song.mix_buses.returns.find(b => b.bus_id === "reverb");
+  assert.equal(bus?.gain_db, -4);
+  assert.equal(bus.effects[0].effect_id, "reverb");
+  assert.deepEqual(locks, [{ scope_id: track + ":0-512", target: track, start_bar: 0, end_bar: 512, reason: "混音锁" }]);
+}
+
+async function snapshot(track) {
   const projects = {};
+  let invariants;
   for (const [schema, task] of [["1.0", legacyId], ["2.0", id]]) {
     const root = path.join(profile, "tasks", task);
     const ref = await readFile(path.join(root, "desktop-project-ref"), "utf8");
     const file = path.resolve(root, ref, "project.mproj.json");
     assert.ok(file.startsWith(root + path.sep), "Project escaped smoke task");
     const data = await readFile(file);
-    assert.equal(JSON.parse(data).schema_version, schema);
+    const song = JSON.parse(data);
+    assert.equal(song.schema_version, schema);
     if (schema === "1.0") assert.deepEqual(data, await readFile(legacyFile));
-    projects[schema] = { ref, bytes: data.length, sha256: createHash("sha256").update(data).digest("hex") };
+    projects[schema] = { ref, ...fingerprint(data) };
+    if (schema === "2.0") {
+      const memory = await readFile(path.join(root, "music_invariants.json"));
+      const { hash, ...core } = JSON.parse(memory);
+      assert.equal(core.schema_version, 2);
+      assert.equal(hash, fingerprint(Buffer.from(JSON.stringify(core))).sha256.slice(0, 16));
+      const { session_id, ...persistent } = core;
+      assert.match(session_id, /^sess-[a-f0-9-]+$/);
+      assert.equal(song.minimum_app_version, "0.2.2");
+      checkMix(song, core.locked_scopes, track);
+      invariants = { ...fingerprint(memory), persistent: fingerprint(Buffer.from(JSON.stringify(persistent))) };
+    }
   }
-  return projects;
+  return { projects, invariants };
+}
+
+async function reopenExample() {
+  const copy = await run(`(async()=>{
+    const d=window.desktop,copy=await d.openExample('${id}'),s=await d.summary(copy.id);
+    return {id:copy.id,name:s.name,tracks:s.tracks.map(t=>[t.track_id,t.note_count])};
+  })()`);
+  assert.equal(copy.name, "潮汐来信");
+  assert.equal(copy.tracks.length, 8);
+  const result = await run(`(async()=>{
+    const d=window.desktop,id=${JSON.stringify(copy.id)},s=await d.summary(id);
+    const wav=await d.render(id),audio=new AudioContext();
+    try {
+      const decoded=await audio.decodeAudioData(wav.buffer.slice(wav.byteOffset,wav.byteOffset+wav.byteLength));
+      return {id,name:s.name,tracks:s.tracks.map(t=>[t.track_id,t.note_count]),
+        audible:decoded.getChannelData(0).some(n=>Math.abs(n)>0.001)};
+    } finally { await audio.close(); }
+  })()`);
+  assert.deepEqual(result, { ...copy, audible: true });
+  console.log("PASS: tide-letter.mproj.json matched source, reopened and rendered eight tracks.");
 }
 
 async function reopenLegacy() {
@@ -260,50 +321,69 @@ async function reopenLegacy() {
 try {
   await verifyRuntime();
   // Check the installer's effects before the upgraded app can touch either task.
-  if (upgrade) assert.deepEqual(await snapshot(), previous.projects, "Upgrade changed a project");
+  if (upgrade) assert.deepEqual(await snapshot(previous.written[0]),
+    { projects: previous.projects, invariants: previous.invariants }, "Upgrade changed a project or music_invariants.json");
   const written = upgrade ? previous.written :
     await run(`(async()=>{const d=window.desktop,id='${id}';const a=await d.add(id,'钢琴','gm.piano');
     const t=a.tracks[0].track_id;const b=await d.note(id,t,60,0,1,72,a.revision);const c=await d.note(id,t,67,12,4,96,b.revision);
     const edit=await d.edit(id,t,'apply',[{op:'clip_create',start:32,length:16}],c.revision);
     const clip=edit.steps[0].clip_id,undo=await d.edit(id,t,'undo',[],edit.revision);
     await d.edit(id,t,'redo',[],undo.revision);
+    const mix=async patch=>d.mixerEdit(id,patch,(await d.summary(id)).revision);
+    await mix({target:'track',id:t,action:'trim',input_trim_db:-2});
+    await mix({target:'track',id:t,action:'add',effect:{effect_id:'compressor',parameters:{blend:0.25}}});
+    await d.sendLevel(id,t,'reverb',-9,(await d.summary(id)).revision);
+    await mix({target:'return',id:'reverb',gain_db:-4});
+    await d.lockScope(id,{target:t,start_bar:0,end_bar:512,reason:'混音锁'});
     return [t,c.tracks[0].note_count,clip]})()`);
   assert.equal(written[1], 2);
   if (seed) await seedLegacy();
-  const projects = seed ? await snapshot() : previous?.projects;
+  const before = seed ? await snapshot(written[0]) : previous;
   const rendered =
     await run(`(async()=>{const d=window.desktop,id='${id}',s=await d.summary(id);
     if(s.schema_version!=="2.0")throw Error("expected Schema 2.0");
+    const locks=(await d.syncState(id)).invariants.lockedScopes;
+    const denied=await d.mixerEdit(id,{target:'return',id:'reverb',gain_db:-5},s.revision)
+      .then(()=>false,e=>e.message.includes('locked_scope'));
+    if(!denied)throw Error('track lock did not protect its shared return');
     if(!(await d.clips(id,s.tracks[0].track_id)).clips.some(c=>c.clip_id==='${written[2]}'))throw Error('clip did not survive reopen');
-    const media=await d.renderUrl(id,0,4);if(media.revision!==s.revision)throw Error('preview revision mismatch');
+    const media=await d.renderUrl(id,0,4,s.tracks[0].track_id);if(media.revision!==s.revision)throw Error('preview revision mismatch');
     const player=document.createElement('audio');player.src=media.url;await new Promise((ok,bad)=>{player.onloadedmetadata=ok;player.onerror=()=>bad(Error('media URL failed'));});
     if(Math.abs(player.duration-8)>0.001)throw Error('media duration mismatch');
     const midi=Array.from(await d.midi(id));const wav=await d.render(id);const audio=new AudioContext();try{const decoded=await audio.decodeAudioData(wav.buffer.slice(wav.byteOffset,wav.byteOffset+wav.byteLength));
-    return [s.tracks[0].track_id,s.tracks[0].sound_binding.preset_id,s.tracks[0].note_count,decoded.duration,
-      decoded.getChannelData(0).some(n=>Math.abs(n)>0.001),midi];}finally{await audio.close();}})()`);
-  const bytes = Buffer.from(rendered.pop());
+    const pcm=decoded.getChannelData(0);
+    return {song:s,locks,midi,duration:decoded.duration,audible:pcm.some(n=>Math.abs(n)>0.001),
+      wetTail:pcm.subarray(8*decoded.sampleRate).some(n=>Math.abs(n)>0.00001)};
+    }finally{await audio.close();}})()`);
+  const bytes = Buffer.from(rendered.midi);
+  checkMix(rendered.song, rendered.locks, written[0]);
   assert.equal(bytes.toString("ascii", 0, 4), "MThd");
   assert.ok(
     bytes.includes(Buffer.from([0x90, 60, 72])) &&
       bytes.includes(Buffer.from([0x90, 67, 96])),
   );
-  assert.deepEqual(
-    [rendered[0], rendered[1], rendered[2], rendered[4]],
-    [written[0], "gm.piano", 2, true],
-  );
-  assert.ok(
-    Math.abs(rendered[3] - 8) <= 0.001,
-    `expected decoded duration near 8s, got ${rendered[3]}`,
-  );
-  console.log("PASS: Schema 2.0 reopened and rendered non-silent PCM.");
+  const piano = rendered.song.tracks[0];
+  assert.equal(piano.sound_binding.preset_id, "gm.piano");
+  assert.equal(piano.note_count, 2);
+  assert.ok(rendered.audible);
+  // The isolated piano is eight seconds. The master includes the shared reverb tail.
+  const { duration } = rendered;
+  assert.ok(duration > 8 && rendered.wetTail, "missing audible return tail");
+  if (upgrade) assert.ok(Math.abs(duration - previous.duration) <= 0.001, "upgrade changed wet mix duration");
+  console.log("PASS: Schema 2.0 reopened with FX, send, locked return and audible tail.", duration);
   if (seed || upgrade) {
     await reopenLegacy();
-    assert.deepEqual(await snapshot(), projects, "Reopening or rendering changed a project");
-    if (seed) await writeFile(receipt, JSON.stringify({ profile, written, projects }), { flag: "wx" });
-    console.log("PASS: both source projects retained their byte lengths and SHA-256 digests.");
+    const after = await snapshot(written[0]);
+    assert.deepEqual(after.projects, before.projects, "Reopening or rendering changed a project");
+    // First reopen populates track roles and resets revision. Each MCP restart
+    // then rebinds session_id and the derived hash, even without a musical edit.
+    if (seed) await writeFile(receipt, JSON.stringify({ profile, written, ...after, duration }), { flag: "wx" });
+    else assert.deepEqual(after.invariants.persistent, before.invariants.persistent, "Changed persistent invariants");
+    console.log("PASS: both project digests, music_invariants.json checksum and lock verified.");
   }
+  if (!seed) await reopenExample();
   console.log(
-    "PASS: installed renderer → shared session → V2 MCP → Lite; project reopened; stereo playback source decodes to eight seconds with nonzero samples.",
+    "PASS: installed renderer → shared session → V2 MCP → Lite; eight-second piano stem and non-silent mix.",
   );
 } finally {
   if (!process.env.MUSIC_SMOKE_FIXTURE_PARENT)

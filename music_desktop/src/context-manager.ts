@@ -1,6 +1,7 @@
 import { truncateSkillText, compactToolPayload, foldHistoricalToolMessages } from "../../music_agent_core/index.ts";
-import { randomUUID } from "node:crypto";
-import { readFile, rename, rm, writeFile } from "node:fs/promises";
+import { writeJsonAtomic } from "./atomic-json.ts";
+export { writeJsonAtomic };
+import { readFile } from "node:fs/promises";
 import type { ContextUsage, EditorSelection, ManualEdit, TurnOutcome } from "./sync-types.ts";
 import type { Operation } from "./chat-verification.ts";
 
@@ -226,22 +227,6 @@ export async function readJson(file: string): Promise<unknown> {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
-  }
-}
-
-export async function writeJsonAtomic(
-  file: string,
-  value: unknown,
-): Promise<void> {
-  const temporary = file + "." + randomUUID() + ".tmp";
-  try {
-    await writeFile(temporary, JSON.stringify(value), {
-      flag: "wx",
-      mode: 0o600,
-    });
-    await rename(temporary, file);
-  } finally {
-    await rm(temporary, { force: true });
   }
 }
 

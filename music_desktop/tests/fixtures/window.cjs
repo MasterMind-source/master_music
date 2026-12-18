@@ -136,7 +136,7 @@ async function checkNativeAudioIPC(js, task, { wait, click, closeReference, open
     assert.equal(retry.readUInt32LE(24), 8000);
     assert.ok(retry.length + Buffer.from(captured[2], "base64").length <= 2097152);
     // The only note begins on beat zero. Reusing the reference offset cuts it out.
-    const onset = execFileSync(ffmpeg, ["-threads", "1", "-filter_threads", "1", "-v", "error",
+    const onset = execFileSync(ffmpeg, ["-nostdin", "-hide_banner", "-threads", "1", "-filter_threads", "1", "-v", "error",
       "-f", "mp3", "-i", "pipe:0", "-t", "0.25", "-f", "s16le", "-ac", "1", "pipe:1"],
       { input: Buffer.from(captured[2], "base64") });
     assert.ok(new Int16Array(onset.buffer, onset.byteOffset, onset.length / 2).some(sample => Math.abs(sample) > 100));
@@ -339,6 +339,79 @@ function registerPreviewFixtures(workspace, runtime) {
     sources.map(() => "succeeded"), result);
 }
 
+async function checkSong({ js, wait, inputValue, task }) {
+  const call = code => js(`(async()=>{const d=desktop,id='${task}';${code}})()`);
+  const before = await call("return d.summary(id)");
+  const title = "document.querySelector('.edit-song span')?.textContent";
+  const press = async selector => {
+    const element = `document.querySelector(${JSON.stringify(selector)})`;
+    await wait(`${element} && !${element}.disabled`);
+    await js(element + ".click()");
+  };
+  const local = await call(`return d.lockScope(id,{target:'${before.tracks[0].track_id}',start_bar:0,end_bar:1})`);
+  await wait(title + "===" + JSON.stringify(before.name));
+  await press(".edit-song");
+  await inputValue(".song-title input", "雨后 · 7/8");
+  await press(".song-title form button");
+  await wait(title + "==='雨后 · 7/8'");
+  await wait("document.querySelector('.bar').textContent.includes('工程 r" + (await call("return (await d.summary(id)).revision")) + " ·')");
+  await press(".history-controls [aria-label=撤销]");
+  await wait(title + "===" + JSON.stringify(before.name));
+  await press(".history-controls [aria-label=重做]");
+  await wait(title + "==='雨后 · 7/8'");
+  await call(`await d.unlockScope(id,'${local.scope_id}')`);
+  const global = await call("return d.lockScope(id,{target:'all',start_bar:0,end_bar:1})");
+  await wait("document.querySelector('.edit-song').disabled");
+  await assert.rejects(call("await d.renameProject(id,'拒绝', (await d.summary(id)).revision)"), /locked_scope/);
+  await call(`await d.unlockScope(id,'${global.scope_id}')`);
+  await wait("!document.querySelector('.edit-song').disabled");
+  assert.equal((await call("return d.summary(id)")).name, "雨后 · 7/8");
+
+  await press(".window-bar [aria-haspopup=dialog]");
+  await wait("!!document.querySelector('.song-info [name=artist]')");
+  assert.ok(await js(`[...document.querySelectorAll('.song-info footer button')].every(b => {
+    const rect = b.getBoundingClientRect();
+    return b.scrollWidth <= b.clientWidth && b.scrollHeight <= b.clientHeight &&
+      b.contains(document.elementFromPoint(rect.x+rect.width/2, rect.y+rect.height/2));
+  })`));
+  await inputValue(".song-info [name=artist]", "小乐队");
+  await press(".song-info .primary");
+  await wait("!document.querySelector('.song-info')");
+  const file = path.join(app.getPath("userData"), "tasks", task, "song-meta.json");
+  assert.deepEqual(JSON.parse(readFileSync(file)), {artist:"小乐队"});
+  await assert.rejects(call("await d.setSongMeta(id,{title:'bad'})"), /无效歌曲信息/);
+  await assert.rejects(call("await d.setSongMeta(id,{comment:'曲'.repeat(12000)})"), /32 KiB/);
+  await assert.rejects(call("await d.getSongMeta('../outside')"), /无效任务/);
+  await call("await Promise.all(['甲','乙'].map(artist=>d.setSongMeta(id,{artist})))");
+  assert.deepEqual(await call("return d.getSongMeta(id)"), {artist:"乙"});
+}
+
+function contrast(a, b) {
+  const luminance = rgb => rgb.slice(0,3).map(n => n / 255)
+    .map(n => n <= 0.04045 ? n / 12.92 : ((n + 0.055) / 1.055) ** 2.4)
+    .reduce((y, n, i) => y + n * [0.2126,0.7152,0.0722][i], 0);
+  const x = luminance(a), y = luminance(b);
+  return (Math.max(x,y) + 0.05) / (Math.min(x,y) + 0.05);
+}
+
+async function checkThemeColors(js, wait) {
+  for (const theme of ["dark","eyecare","neon","light"]) {
+    await js(`desktop.setTheme('${theme}')`);
+    await wait(`document.querySelector('[data-palette=${theme}]').ariaPressed==='true'`);
+    const result = await js(`(async()=>{
+      const button = document.querySelector('.sound-library-toolbar .settings-primary');
+      await Promise.all(button.getAnimations().map(animation=>animation.finished));
+      const style = getComputedStyle(button);
+      const token = key => getComputedStyle(document.documentElement).getPropertyValue('--'+key).trim().slice(1).match(/../g).map(v=>parseInt(v,16));
+      return {text:style.color.match(/\\d+/g).map(Number),bg:style.backgroundColor.match(/\\d+/g).map(Number),
+        accent:token('accent'), ink:token('ink'), surface:token('bg-canvas'), faint:token('ink-faint')};
+    })()`);
+    assert.deepEqual(result.bg,result.accent,theme);
+    assert.ok(contrast(result.text,result.bg)>=4.5 && contrast(result.ink,result.surface)>=4.5 &&
+      contrast(result.faint,result.surface)>=4.5, theme + " AA");
+  }
+}
+
 async function checkSubsetExports({ js, wait, click, task, dialog }) {
   const session = code => js(`(async () => {
     const d = window.desktop, id = ${JSON.stringify(task)};
@@ -379,13 +452,17 @@ async function checkSubsetExports({ js, wait, click, task, dialog }) {
   const checked = "Array.from(document.querySelectorAll('.export-track-chip input:checked'), input => input.nextElementSibling.textContent)";
   await click("导出");
   await expectTracks(checked, [0, 2]);
+  assert.ok(await js(`(() => {
+    const list = document.querySelector('.export-track-list'), style = getComputedStyle(list);
+    return style.overflowY === 'auto' && Math.abs(parseFloat(style.maxHeight)-Math.min(420,Math.max(120,innerHeight*.32))) < 1;
+  })()`));
   await click("全选");
   await expectTracks(checked, [0, 1, 2, 3]);
   await click("仅当前轨");
   await expectTracks(checked, [2]);
   await click("清空");
   await expectTracks(checked, []);
-  assert.equal(await js("Array.from(document.querySelectorAll('.export-format-buttons button')).filter(button => button.disabled).length"), 5);
+  assert.equal(await js("Array.from(document.querySelectorAll('.export-format-buttons button')).filter(button => button.disabled).length"), 9);
   for (const [index, checkedIndices] of [[0, [0]], [1, [0, 1]], [1, [0]], [2, [0, 2]]]) {
     await js(`document.querySelectorAll('.export-track-chip input')[${index}].click()`);
     await expectTracks(checked, checkedIndices);
@@ -426,6 +503,21 @@ async function checkSubsetExports({ js, wait, click, task, dialog }) {
     assert.deepEqual(readdirSync(path.join(root, folders[0])), ["混音.mp3"]);
     assert.ok(readFileSync(path.join(root, folders[0], "混音.mp3")).length > 0);
     assert.deepEqual(await session("return (await d.summary(id)).tracks"), afterBinding);
+    for (const [button, file] of [["导出 MusicXML", "曲谱.musicxml"], ["导出 PDF 曲谱", "曲谱.pdf"]]) {
+      await click("导出");
+      await wait("!!document.querySelector('.export-actions label select')");
+      assert.deepEqual(await js("Array.from(document.querySelector('.export-actions label select').options,o=>o.value)"),
+        ["1/16","1/8","1/32"]);
+      await js("(()=>{const s=document.querySelector('.export-actions label select');s.value='1/32';s.dispatchEvent(new Event('change',{bubbles:true}));})()");
+      const previous = await js(status);
+      await click(button);
+      await wait(`${status}?.includes('已导出 1 个文件') && ${status} !== ${JSON.stringify(previous)}`);
+      const folder = readdirSync(root).find(name => readdirSync(path.join(root,name)).includes(file));
+      assert.ok(folder, file);
+      const bytes = readFileSync(path.join(root,folder,file));
+      if (file.endsWith(".pdf")) assert.equal(bytes.subarray(0,5).toString(),"%PDF-");
+      else assert.equal(bytes.toString().match(/<score-part id=/g)?.length,2);
+    }
   } finally {
     dialog.showOpenDialog = pickDirectory;
   }
@@ -752,6 +844,14 @@ app.once("browser-window-created", (_event, win) => {
         "document.querySelectorAll('.pixel-logo').length===3 && [...document.querySelectorAll('.pixel-logo')].every(i=>i.complete&&i.naturalWidth>0)",
       );
       assert.ok(app.hasSingleInstanceLock());
+      if (process.env.DESKTOP_TEST_SCENARIO === "offline-example") {
+        await require("./offline-example.cjs")({ js, wait, click, resizeWindow, dir });
+        const task = await js("JSON.parse(localStorage.getItem('music-workspace')).active");
+        await checkSong({ js, wait, inputValue, task });
+        win.close();
+        app.quit();
+        return;
+      }
       if (process.env.DESKTOP_TEST_SCENARIO === "batch8") {
         await require("./batch8.cjs")({ win, js, wait, click, inputValue, resizeWindow, dir });
         win.close();
@@ -908,7 +1008,7 @@ app.once("browser-window-created", (_event, win) => {
       await click("音源库");
       await wait("document.querySelector('.settings-pane .resource-row')?.innerText.includes('SF2')");
       assert.deepEqual(await settingsBounds(), dialogSize);
-      assert.equal(await js("getComputedStyle(document.querySelector('.sound-library-toolbar .settings-primary')).backgroundColor"), "rgb(9, 9, 9)");
+      await checkThemeColors(js, wait);
       await js("document.querySelector('.sound-library-settings [aria-label^=\"试听音源\"]').click()");
       await click("播放试听");
       await wait("document.querySelector('.model-settings[open] .settings-sound-audition audio')?.readyState >= 2");
@@ -994,9 +1094,9 @@ app.once("browser-window-created", (_event, win) => {
       await wait("document.querySelector('.skill-pin-count')?.textContent === '1'");
       await js("document.querySelector('.skill-panel').hidePopover()");
       const createProject = async (name) => {
-        await js("document.querySelector('[aria-label=新建项目]').click()");
+        await js("document.querySelector('nav button[aria-label=新建分组]').click()");
         await js(`(()=>{const e=document.querySelector('.new-project-dialog input');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(e,${JSON.stringify(name)});e.dispatchEvent(new Event('input',{bubbles:true}))})()`);
-        await click("创建项目");
+        await click("创建分组");
       };
       const draft = async (value) =>
         js(
@@ -3096,6 +3196,32 @@ app.once("browser-window-created", (_event, win) => {
         assert.equal(manifest.origin_samples, 0);
         assert.equal(manifest.source_range.end_bar - manifest.source_range.start_bar, 4);
         assert.ok(manifest.stems.some(stem => stem.track_name === "恢复测试贝斯"));
+        assert.ok(Array.isArray(manifest.returns));
+        await click("导出");
+        await wait("!!document.querySelector('[aria-label=资料包主混音格式]')");
+        assert.deepEqual(await js("Array.from(document.querySelector('[aria-label=资料包主混音格式]').options, o => o.value)"),
+          ["wav", "flac", "mp3", "m4a"]);
+        await js("(()=>{const s=document.querySelector('[aria-label=资料包主混音格式]');s.value='flac';s.dispatchEvent(new Event('change',{bubbles:true}));})()");
+        await click("导出作品资料包");
+        await wait("document.body.innerText.includes('Master Music 作品-')");
+        const bundle = readdirSync(handoffDir).find(name => name.startsWith("Master Music 作品-"));
+        for (const name of ["混音.flac", "曲谱.musicxml", "曲谱.pdf"])
+          assert.ok(readdirSync(path.join(handoffDir, bundle)).includes(name));
+        await click("导出");
+        await click("导出歌曲简介");
+        await wait("document.querySelector('.transport-status')?.textContent.includes('已导出 1 个文件到 Master Music 导出-')");
+        const brief = readdirSync(handoffDir).find(name => name.startsWith("Master Music 导出-"));
+        assert.deepEqual(readdirSync(path.join(handoffDir, brief)), ["歌曲简介.md"]);
+        // Hold the queued directory chooser open while cancellation crosses the real bridge.
+        referenceDialog.showOpenDialog = async () => {
+          await new Promise(resolve => setTimeout(resolve, 500));
+          return { canceled: false, filePaths: [handoffDir] };
+        };
+        await click("导出");
+        await click("导出 M4A");
+        await click("取消导出");
+        await wait("document.querySelector('.transport-status')?.textContent.includes('导出已取消')");
+        assert.equal(readdirSync(handoffDir).length, 3);
       } finally {
         referenceDialog.showOpenDialog = pickReference;
       }
@@ -3145,7 +3271,7 @@ app.once("browser-window-created", (_event, win) => {
       const oldPicker = dialog.showOpenDialog;
       try {
         dialog.showOpenDialog = async () => ({canceled:false,filePaths:[folder]});
-        await js("document.querySelector('[aria-label=新建项目]').click()");await click("选择项目文件夹…");
+        await js("document.querySelector('nav button[aria-label=新建分组]').click()");await click("选择项目文件夹…");
         await wait("JSON.parse(localStorage.getItem('music-workspace')).projects.some(p=>p.title==='音乐文件夹')");
         const first = await js("JSON.parse(localStorage.getItem('music-workspace')).active");
         await js(`window.desktop.summary(${JSON.stringify(first)})`);
@@ -3160,8 +3286,8 @@ app.once("browser-window-created", (_event, win) => {
         await wait("document.querySelector('.work textarea').value==='留在第一条对话的草稿'");
         await js("document.querySelector('[aria-label=前进]').click()");
         await wait("JSON.parse(localStorage.getItem('music-workspace')).active==="+JSON.stringify(second));
-        await click("新建对话");assert.equal(await js("JSON.parse(localStorage.getItem('music-workspace')).active"),second);
-        await js("document.querySelector('[aria-label=新建项目]').click()");await js("document.querySelector('.new-project-dialog footer button[type=button]').click()");
+        await click("新建曲目");assert.equal(await js("JSON.parse(localStorage.getItem('music-workspace')).active"),second);
+        await js("document.querySelector('nav button[aria-label=新建分组]').click()");await js("document.querySelector('.new-project-dialog footer button[type=button]').click()");
         assert.equal(await js("JSON.parse(localStorage.getItem('music-workspace')).active"),second);
       } finally { dialog.showOpenDialog=oldPicker; }
       await createProject("子集导出验证");
@@ -3169,6 +3295,7 @@ app.once("browser-window-created", (_event, win) => {
       const exportTask = await js("JSON.parse(localStorage.getItem('music-workspace')).active");
       if (!await js("!!document.querySelector('#studio-pane')")) await click("打开编曲台");
       await checkSubsetExports({ js, wait, click, task: exportTask, dialog });
+      await checkSong({ js, wait, inputValue, task: exportTask });
       const meterRevision = await js(`(async () => {
         const d = window.desktop, id = ${JSON.stringify(exportTask)};
         const summary = await d.summary(id);
@@ -3180,8 +3307,6 @@ app.once("browser-window-created", (_event, win) => {
       await wait(`document.querySelector('.bar')?.textContent.includes('工程 r${meterRevision} ·')`);
       const ruler = "document.querySelector('[aria-label=编曲网格]')";
       const zoom = "JSON.parse(localStorage.getItem(" + JSON.stringify("arranger-" + exportTask) + ")).zoom";
-      const rulerPixel = beat => js(`${ruler}.getContext('2d').getImageData(Math.round(${zoom} * ${beat}), 2, 1, 1).data[0]`);
-      assert.ok(await rulerPixel(3.5) < await rulerPixel(4), "ruler line must land at 3.5 quarters in 7/8");
       await js(`(() => {
         const ruler = ${ruler};
         const bounds = ruler.getBoundingClientRect();
@@ -3189,12 +3314,43 @@ app.once("browser-window-created", (_event, win) => {
           clientX: bounds.left + ${zoom} * 2, clientY: bounds.top + 55 }));
       })()`);
       await wait("document.querySelector('[aria-label=音符网格]')");
-      const rollPixels = await js(`(() => {
-        const context = document.querySelector('[aria-label=音符网格]').getContext('2d');
-        return [200, 280].map(x => context.getImageData(x, 0, 1, 1).data[0]);
+      const palettes = new Set();
+      for (const theme of ["dark", "eyecare", "neon", "light"]) {
+        await js(`document.querySelector('[data-palette=${theme}]').click()`);
+        await wait(`document.querySelector('[data-palette=${theme}]').ariaPressed==='true'`);
+        const { line, samples } = await js(`(() => {
+          const token = getComputedStyle(document.documentElement).getPropertyValue('--barline').trim();
+          const sample = (cv, x, other, y) => {
+            const context = cv.getContext('2d');
+            return [x,x-2,x+2,other].map(p=>Array.from(context.getImageData(p,y,1,1).data.slice(0,3)));
+          };
+          return { line: token.slice(1).match(/../g).map(v=>parseInt(v,16)), samples: [
+            sample(${ruler}, Math.round(${zoom} * 3.5), Math.round(${zoom} * 4), 2),
+            sample(document.querySelector('[aria-label=音符网格]'), 200, 280, 0)
+          ] };
+        })()`);
+        palettes.add(line.join());
+        for (const [bar, ...neighbors] of samples) {
+          assert.deepEqual(bar, line, theme + " 7/8 barline");
+          for (const near of neighbors) assert.ok(contrast(bar, near) >= 1.2, theme + " barline neighborhood");
+        }
+      }
+      assert.equal(palettes.size, 4);
+      await js(`(async () => {
+        for (let i=0; i<18; i++) await desktop.addAudio('${exportTask}', '多轨滚动校验 · ' + i + ' · ' + '和声'.repeat(14));
       })()`);
-      assert.equal(rollPixels[0], 212, "clip starts at beat 1, so the first visible barline is 2.5 quarters later");
-      assert.ok(rollPixels[0] < rollPixels[1]);
+      await wait("document.querySelectorAll('.track-header').length===22");
+      await click("导出");
+      await wait("document.querySelectorAll('.export-track-chip').length===22");
+      assert.equal(await js(`(() => {
+        const list=document.querySelector('.export-track-list'), last=list.lastElementChild.querySelector('input');
+        last.scrollIntoView({block:'nearest'});
+        const r=last.getBoundingClientRect(), checked=last.checked;
+        const hit=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
+        if (hit!==last || !list.scrollTop || list.scrollWidth>list.clientWidth+1) return false;
+        hit.click();
+        return last.checked!==checked;
+      })()`), true);
       await createProject("MIDI 直接导入验证");
       await wait("JSON.parse(localStorage.getItem('music-workspace')).projects.some(p => p.title === 'MIDI 直接导入验证')");
       const midiTask = await js("JSON.parse(localStorage.getItem('music-workspace')).active");
@@ -3235,7 +3391,9 @@ app.once("browser-window-created", (_event, win) => {
         assert.equal(await js("document.querySelector('.transport-play').getAttribute('aria-pressed')"), "false");
         assert.equal((await js(`window.desktop.summary('${midiTask}')`)).revision, before.revision);
         // Fork releases the original session. The next read must follow the persisted pointer.
+        await js(`desktop.setSongMeta('${midiTask}',{genre:'民谣'})`);
         const copy = await js(`window.desktop.forkThread('${midiTask}')`);
+        assert.deepEqual(await js(`desktop.getSongMeta('${copy.id}')`), {genre:'民谣'});
         await js(`window.desktop.deleteThread('${copy.id}')`);
         await openReference();
         await wait(`${diagnostic} && ${referenceDock}.textContent.includes('参考曲已保存')`);

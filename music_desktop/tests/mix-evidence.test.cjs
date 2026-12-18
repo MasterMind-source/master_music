@@ -97,3 +97,52 @@ test("mix alignment attenuates only the louder preview and rejects missing or no
       assert.deepEqual(result, { enabled: false, target_lufs: null, before_gain_db: 0, after_gain_db: 0 });
   }
 });
+
+test("locked routes survive a truncated 64-track console independently of the objective audit", async () => {
+  const { mixerSnapshot, mixContext, objectiveAudit } = await import("../src/mix-evidence.ts");
+  const state = { schema_version: "2.0", revision: 8, master: { mix: { gain_db: 0 }, effects: [] },
+    tracks: Array.from({ length: 64 }, (_, i) => ({ track_id: "t" + i, name: "副歌和声".repeat(20), effects: [],
+      mix: { volume_db: -4, pan: 0, mute: false, solo: false } })),
+    mix_buses: {
+      returns: ["room", "hall", "unused"].map(bus_id => ({ bus_id, effects: [] })),
+      sends: [["room","hall"],["t3","hall"],["t63","room"]].map(([track_id,bus_id]) => ({track_id,bus_id,gain_db:-12})),
+      sidechains: [{source_id:"t8",target_id:"master"},{source_id:"t9",target_id:"t63"}],
+    } };
+  const audit = { master_audio: { ebu_r128: {} }, render_tail_mode: "zero_tail", stems: state.tracks };
+  const before = JSON.stringify(objectiveAudit(audit, state.tracks));
+  const mix = mixContext(state, mixerSnapshot(state), ["t63"]);
+  assert.ok(!mix.tracks.some(t => t.track_id === "t63"));
+  assert.deepEqual(mix.protected_routes, { master:true, returns:[
+    {bus_id:"room",locked_track_ids:["t63"],sources:["t63"]},
+    {bus_id:"hall",locked_track_ids:["t63"],sources:["room","t3"]},
+  ], sidechains:state.mix_buses.sidechains });
+  assert.ok(JSON.stringify(mix).indexOf('"protected_routes"') < JSON.stringify(mix).indexOf('"tracks"'));
+  assert.ok(Buffer.byteLength(JSON.stringify(mix)) <= 16384);
+  assert.ok(Buffer.byteLength(before) <= 6144 && Buffer.byteLength(before) > 5600);
+  assert.equal(JSON.stringify(objectiveAudit(audit, state.tracks)), before);
+
+  const ids = state.tracks.map(t => t.track_id = require("node:crypto").randomUUID());
+  const returns = Array.from({ length: 8 }, (_, n) => ({ bus_id: "room" + n, effects: [] }));
+  state.mix_buses = { returns, sends: returns.flatMap(({bus_id}) => ids.map(track_id => ({track_id,bus_id,gain_db:-9}))) };
+  const dense = mixContext(state, mixerSnapshot(state), ids);
+  assert.ok(Buffer.byteLength(JSON.stringify(dense)) <= 16384);
+  const routes = dense.protected_routes;
+  assert.equal(routes.returns.length, 8);
+  for (const bus of routes.returns) {
+    assert.deepEqual(bus.locked_node_indexes.map(i => routes.node_ids[i]), ids);
+    assert.deepEqual(bus.source_node_indexes.map(i => routes.node_ids[i]), ids);
+  }
+});
+
+test("lock guidance distinguishes all six conflict kinds, with a safe fallback", async () => {
+  const { lockGuidance } = await import("../src/lock-guidance.ts");
+  for (const [conflict_kind, text] of Object.entries({global_freeze:"冻结",global:"全局",track:"人声",
+      master:"主输出",shared_return:"共享混响",sidechain:"侧链"})) {
+    const guide = lockGuidance({conflict_kind, bus_id:"reverb",locked_track_ids:["v"]},
+      { schema_version:"2.0", tracks:[{track_id:"v",name:"人声"}] });
+    assert.ok(guide.reason.includes(text) && guide.suggestion.includes(text));
+    assert.doesNotMatch(guide.suggestion, /解锁|重试/);
+  }
+  assert.deepEqual(lockGuidance({}), lockGuidance());
+  assert.match(lockGuidance().reason, /锁定/);
+});

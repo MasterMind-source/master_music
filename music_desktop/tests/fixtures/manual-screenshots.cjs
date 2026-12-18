@@ -17,6 +17,7 @@ const frames = "new Promise(resolve => requestAnimationFrame(() => requestAnimat
 const query = selector => "document.querySelector(" + JSON.stringify(selector) + ")";
 
 function configure(app) {
+  writeFileSync(path.join(process.env.DESKTOP_TEST_PROFILE, "theme.json"), JSON.stringify("light"));
   app.commandLine.appendSwitch("force-device-scale-factor", "1");
   app.commandLine.appendSwitch("disable-lcd-text");
   app.commandLine.appendSwitch("disable-font-subpixel-positioning");
@@ -131,6 +132,7 @@ async function capture({ app, win, js, resizeWindow }) {
   };
   const shot = async (name, ready) => {
     await wait(ready);
+    assert.equal(await js("document.documentElement.dataset.theme"), "light");
     win.webContents.sendInputEvent({ type: "mouseMove", x: 0, y: 0 });
     await js(frames);
     assert.deepEqual(await js("[innerWidth, innerHeight, devicePixelRatio]"), [width, height, 1]);
@@ -149,6 +151,8 @@ async function capture({ app, win, js, resizeWindow }) {
   };
 
   await style();
+  // The asynchronous project summary replaces the title placeholder behind the wizard.
+  await wait("!!document.querySelector('.edit-song:enabled')");
   await shot("01-welcome", "!!document.querySelector('.connect-ai button') && !!document.querySelector('.welcome-actions')");
   await click("连接 AI");
   const providers = ".preset-categories button:nth-child(2)";
@@ -212,7 +216,7 @@ async function capture({ app, win, js, resizeWindow }) {
     await click("打开编曲台");
     const sample = path.join(profile, "柔和钟琴.wav");
     const sfz = path.join(profile, "潮汐钟琴.sfz");
-    execFileSync(ffmpeg, ["-v", "error", "-threads", "1", "-f", "lavfi", "-i", "sine=frequency=520:duration=0.7", sample]);
+    execFileSync(ffmpeg, ["-nostdin", "-hide_banner", "-threads", "1", "-filter_threads", "1", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=520:duration=0.7", sample]);
     writeFileSync(sfz, "<region> key=60 sample=柔和钟琴.wav unsupported_demo=5\n");
     dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [sfz, sample] });
     await settings("音源库");

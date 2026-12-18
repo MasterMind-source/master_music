@@ -101,7 +101,14 @@ export type MasterReading = {
   gr_stats?: GainReduction[];
   integrated_lufs: number | null; lra_lu: number | null; true_peak_dbtp: number | null;
 };
+export type LockConflict = {
+  conflict_kind: "global_freeze" | "global" | "master" | "track" | "sidechain" | "shared_return";
+  bus_id?: string;
+  locked_track_ids: string[];
+};
+export type HistoryGroups = { undo_group_ids: string[]; redo_group_ids: string[] };
 export type Summary = {
+  name?: string;
   master?: { mix: { gain_db: number; pan?: number; mute?: boolean; solo?: boolean }; effects: InsertEffect[] };
   mix_buses?: {
     sends?: { track_id: string; bus_id: string; gain_db: number }[];
@@ -114,7 +121,7 @@ export type Summary = {
   undoable_transaction_group?: boolean;
   mix_v022_fx_v1?: boolean;
   minimum_app_version?: string;
-  edit_history?: { undo: string | null; redo: string | null; undo_group_id?: string | null; redo_group_id?: string | null };
+  edit_history?: Partial<HistoryGroups> & { undo: string | null; redo: string | null; undo_group_id?: string | null; redo_group_id?: string | null };
   addedTrack?: string;
   bindError?: string;
   timeline: {
@@ -173,6 +180,9 @@ export type Checkpoint = {
   label: string;
   created_at: string;
 };
+export type SampleProgress = {
+  index: number; total: number; name: string; status: "导入中" | "已导入" | "已取消" | "失败"; reason?: string;
+};
 export type ImportedSample = { track_id: string; region_id: string };
 export type ReferenceHarmonyChoice = {
   bundle_id: string;
@@ -187,10 +197,15 @@ export type ReferenceHarmonySource = Omit<ReferenceHarmonyChoice, "start_bar"> &
   usable_bar_ranges: Array<{ start_bar: number; end_bar: number }>;
 };
 export type ReferenceRange = { start: number; end: number };
-export type ExportFormat = "wav" | "mp3" | "stems" | "midi" | "daw";
+export const audioPresets = ["wav", "flac", "mp3", "m4a"] as const;
+export type AudioPreset = typeof audioPresets[number];
+export const scoreGrids = ["1/16", "1/8", "1/32"] as const;
+export type ScoreGrid = typeof scoreGrids[number];
+export type ExportFormat = AudioPreset | "musicxml" | "pdf" | "stems" | "midi" | "daw" | "package" | "markdown";
 export type ExportResult = {
   count: number;
   folder: string;
+  resample?: { from: number; to: number };
   mix?: { effectiveTrackCount: number; nonSilent: boolean };
 };
 export type TaskDoneNotification = { taskId: string; title: string; body: string };
@@ -345,7 +360,19 @@ export type CatalogSound = {
 };
 export type SoundImportResult = { added: string[]; failed: { name: string; message: string }[] };
 export type ChatReply = string | { paused: true; historyError?: string };
+export type Theme = "light" | "dark" | "eyecare" | "neon";
+export const songFields = {
+  lyricist: "作词", composer: "作曲", arranger: "编曲", vocalist: "演唱",
+  artist: "艺人", genre: "风格", comment: "备注",
+} as const;
+export type SongMeta = Partial<Record<keyof typeof songFields, string>>;
+
 export interface Desktop extends ListenDesktop {
+  readonly initialTheme: Theme;
+  setTheme(theme: Theme): Promise<void>;
+  renameProject(id: string, name: string, revision: number): Promise<void>;
+  getSongMeta(id: string): Promise<SongMeta>;
+  setSongMeta(id: string, meta: SongMeta): Promise<void>;
   audioCapabilityStatus(id: string, pick?: ModelPick): Promise<AudioStatus | AudioFailure>;
   verifyAudioEndpoint(id: string, pick?: ModelPick): Promise<AudioVerification | AudioFailure>;
   analyzeListeningNote(id: string, request: ListeningRequest, pick?: ModelPick): Promise<ListeningNote | AudioFailure>;
@@ -394,6 +421,7 @@ export interface Desktop extends ListenDesktop {
     action: "modelInfo" | "modelWW" | "modelId" | "modelFile",
     value?: string,
   ) => Promise<import("./model-connection").ModelInfo | null>;
+  openExample: (id: string) => Promise<{ id: string; title: string }>;
   importProject: (id: string) => Promise<{ id: string; title: string } | null>;
   reference: (id: string) => Promise<string | null>;
   readReference(id: string): Promise<ReferenceReading | null>;
@@ -474,6 +502,9 @@ export interface Desktop extends ListenDesktop {
     action: "restore",
     checkpointId: string,
   ): Promise<{ restored: boolean }>;
+  onLockConflict(listener: (id: string, details?: LockConflict) => void): () => void;
+  onSampleProgress(listener: (id: string, progress: SampleProgress) => void): () => void;
+  cancelSamples(id: string): Promise<void>;
   importSample(
     id: string,
     track: string | null,
@@ -482,11 +513,11 @@ export interface Desktop extends ListenDesktop {
   ): Promise<ImportedSample | null>;
   dropAudioSample(
     id: string,
-    file: File,
+    files: File[],
     track: string | null,
     beat: number,
     rev: number,
-  ): Promise<ImportedSample>;
+  ): Promise<ImportedSample | null>;
   pickMidi(id: string): Promise<MidiImportDraft | null>;
   dropMidi(id: string, file: File): Promise<MidiImportDraft>;
   previewMidi(id: string, source: string, options: MidiPreviewOptions): Promise<MidiImportPreview | null>;
@@ -504,7 +535,11 @@ export interface Desktop extends ListenDesktop {
     startBar: number,
     endBar: number,
     trackIds?: string[],
+    jobId?: string,
+    packageAudio?: AudioPreset,
+    grid?: ScoreGrid,
   ) => Promise<ExportResult | null>;
+  cancelExport(id: string, jobId: string): Promise<void>;
   notifyTaskDone: (payload: TaskDoneNotification) => Promise<void>;
   regions: (
     id: string,

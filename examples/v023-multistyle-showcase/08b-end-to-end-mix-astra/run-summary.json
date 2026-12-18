@@ -1,0 +1,548 @@
+{
+  "title": "潮汐来信",
+  "provider": "ww",
+  "model": "gpt-6.3-astra",
+  "protocol": "openai-completions",
+  "mode": "optimizeMix",
+  "empty_start": false,
+  "prompt": [
+    "不查轨，不调用 inspect，不传 session_id 或 expected_revision，宿主自动绑定。根据预审计突出长笛，低频清晰。仅用一次 music_mix 的 mix_composite 实做各轨电平与声像、针对性 EQ、压缩和轻微饱和（三种都用），创建共享混响 Return 并分层发送多轨含长笛，保留动态和充足编码余量，兼顾单声道。接口：tracks[].mix 用 gain_db、pan，effects[] 用 effect_id 与 parameters；eq 用 hp_freq、low_gain、band1_gain 至 band4_gain、high_gain，compressor 用 threshold、ratio、attack、release、makeup，saturation 用 drive_db、tone_db、output_db、blend，returns 的 reverb 用 room_size（合法范围0.5到1）、damping、pre_delay_ms、blend，sends 使用 track_id、bus_id、gain_db。",
+    "长笛 trk-1 已全曲锁定。请据预审计实际微调其余配器的前后层次与重心。关键：同一共享混响的任何发送轨，即使只改电平或声像，也会触发 locked_scope_violation。严格排除 protected_routes.returns 的全部 sources（包括未锁轨），只选完全不发送到这些返回的轨道，优先在无发送的鼓组和贝斯中选择，只要有一条可用就实际调整。不查轨，不调用 inspect，不传 session_id、expected_revision，直接用一次 music_mix 的 mix_composite，仅提交安全轨的 track_id 和 mix 内 gain_db 或 pan。省略其他字段，保留全部发送、返回、效果链与总输出。"
+  ],
+  "manual_edits": 0,
+  "model_fallback": false,
+  "segmented_render": false,
+  "elapsed_seconds": 64.987,
+  "process_seconds": 70.48,
+  "request_count": 4,
+  "http_failures": 0,
+  "interrupted_streams": 0,
+  "attempts": [
+    {
+      "process": 1,
+      "process_seconds": 70.48,
+      "turns": [
+        {
+          "turn": 1,
+          "ms": 39852,
+          "status": "completed",
+          "revision": 2,
+          "requests": 2,
+          "candidates": [
+            {
+              "ms": 39852,
+              "error": null
+            }
+          ],
+          "calls": [
+            {
+              "turn": 1,
+              "name": "music_mix",
+              "track_ids": [
+                "trk-1",
+                "trk-2",
+                "trk-3",
+                "trk-4",
+                "trk-5",
+                "trk-6",
+                "trk-7",
+                "trk-8"
+              ],
+              "action": "mix_composite",
+              "attempt": 1
+            }
+          ]
+        },
+        {
+          "turn": 2,
+          "ms": 25135,
+          "status": "completed",
+          "revision": 3,
+          "requests": 2,
+          "candidates": [
+            {
+              "ms": 25135,
+              "error": null
+            }
+          ],
+          "calls": [
+            {
+              "turn": 2,
+              "name": "music_mix",
+              "track_ids": [
+                "trk-4"
+              ],
+              "action": "mix_composite",
+              "attempt": 1
+            }
+          ]
+        }
+      ],
+      "requests": [
+        {
+          "turn": 1,
+          "model": "gpt-6.3-astra",
+          "reported_model": "gpt-6.3-astra",
+          "http": 200,
+          "headers_ms": 4971,
+          "body_sha256": "e29eecc558ee309de8929e0f3f4fb1ecdbfe3632344552398db70264ca39968b",
+          "candidate": 1,
+          "number": 1,
+          "status": "tool_calls",
+          "elapsed_ms": 25787
+        },
+        {
+          "turn": 1,
+          "model": "gpt-6.3-astra",
+          "reported_model": "gpt-6.3-astra",
+          "http": 200,
+          "headers_ms": 2666,
+          "body_sha256": "3857847a5512df5b5ec57dff5dc21046fbc8523baef985ef40ac9214c15d9f84",
+          "candidate": 1,
+          "number": 2,
+          "status": "stop",
+          "elapsed_ms": 4893
+        },
+        {
+          "turn": 2,
+          "model": "gpt-6.3-astra",
+          "reported_model": "gpt-6.3-astra",
+          "http": 200,
+          "headers_ms": 5640,
+          "body_sha256": "52212f09af27b18d95ad1509d3ae18c019c8f47e10045e7fc14cd61a8151319c",
+          "candidate": 1,
+          "number": 1,
+          "status": "tool_calls",
+          "elapsed_ms": 6912
+        },
+        {
+          "turn": 2,
+          "model": "gpt-6.3-astra",
+          "reported_model": "gpt-6.3-astra",
+          "http": 200,
+          "headers_ms": 3686,
+          "body_sha256": "2c617842c42f67bb21a168f56bd84c1a8f9bc1510ef0dfb7c0f2b5b00a41468b",
+          "candidate": 1,
+          "number": 2,
+          "status": "stop",
+          "elapsed_ms": 5477
+        }
+      ],
+      "prompts": [
+        "不查轨，不调用 inspect，不传 session_id 或 expected_revision，宿主自动绑定。根据预审计突出长笛，低频清晰。仅用一次 music_mix 的 mix_composite 实做各轨电平与声像、针对性 EQ、压缩和轻微饱和（三种都用），创建共享混响 Return 并分层发送多轨含长笛，保留动态和充足编码余量，兼顾单声道。接口：tracks[].mix 用 gain_db、pan，effects[] 用 effect_id 与 parameters；eq 用 hp_freq、low_gain、band1_gain 至 band4_gain、high_gain，compressor 用 threshold、ratio、attack、release、makeup，saturation 用 drive_db、tone_db、output_db、blend，returns 的 reverb 用 room_size（合法范围0.5到1）、damping、pre_delay_ms、blend，sends 使用 track_id、bus_id、gain_db。",
+        "长笛 trk-1 已全曲锁定。请据预审计实际微调其余配器的前后层次与重心。关键：同一共享混响的任何发送轨，即使只改电平或声像，也会触发 locked_scope_violation。严格排除 protected_routes.returns 的全部 sources（包括未锁轨），只选完全不发送到这些返回的轨道，优先在无发送的鼓组和贝斯中选择，只要有一条可用就实际调整。不查轨，不调用 inspect，不传 session_id、expected_revision，直接用一次 music_mix 的 mix_composite，仅提交安全轨的 track_id 和 mix 内 gain_db 或 pan。省略其他字段，保留全部发送、返回、效果链与总输出。"
+      ]
+    }
+  ],
+  "locks": [
+    {
+      "scope_id": "trk-1:0-512",
+      "target": "trk-1",
+      "start_bar": 0,
+      "end_bar": 512,
+      "reason": "全曲保护"
+    }
+  ],
+  "locked_scope_conflicts": [],
+  "tracks": 8,
+  "notes": 636,
+  "sample_rate": 48000,
+  "bpm": 108.0,
+  "original": {
+    "path": "original.mproj.json",
+    "reopened": true,
+    "tracks": 8,
+    "revision": 1,
+    "sha256": "1b42e80dc3cdee935f435861db4255fdca5f2b6a37e11f08eb19022caa0eef57"
+  },
+  "project": {
+    "path": "project.mproj.json",
+    "reopened": true,
+    "tracks": 8,
+    "revision": 3,
+    "sha256": "dec3f2c138c1581eb0e7594e43d3bf68029d6a8d301aa6431b1a360a5c59b90e"
+  },
+  "engine_sha256": "1ed491e1f9ed9239e38cb5322469f07d45297fd72566e5c3dfac381b2d4ee89f",
+  "sound_sources": [
+    {
+      "name": "FluidR3 GM",
+      "id": "sf2.fluidr3_gm",
+      "sha256": "74594e8f4250680adf590507a306655a299935343583256f3b722c48a1bc1cb0"
+    }
+  ],
+  "instrumentation": [
+    {
+      "name": "晚风 · 长笛",
+      "preset": "gm.flute",
+      "notes": 69
+    },
+    {
+      "name": "玻璃 · 电钢琴",
+      "preset": "gm.electric_piano",
+      "notes": 80
+    },
+    {
+      "name": "栈桥 · 尼龙吉他",
+      "preset": "gm.nylon_guitar",
+      "notes": 109
+    },
+    {
+      "name": "潮汐 · 指弹贝斯",
+      "preset": "gm.electric_bass_finger",
+      "notes": 66
+    },
+    {
+      "name": "暮色 · 弦乐",
+      "preset": "gm.string_ensemble",
+      "notes": 38
+    },
+    {
+      "name": "回声 · 钢琴",
+      "preset": "gm.piano",
+      "notes": 27
+    },
+    {
+      "name": "飞鸟 · 拨奏",
+      "preset": "gm.pizzicato_strings",
+      "notes": 27
+    },
+    {
+      "name": "律动 · 鼓组",
+      "preset": "gm.drums_standard",
+      "notes": 220
+    }
+  ],
+  "audio": {
+    "wav": {
+      "original": {
+        "peak": 0.8153089,
+        "frames": 2133333,
+        "finite": true,
+        "non_silent": true,
+        "clipped_samples": 0,
+        "lufs": -15.56,
+        "dbtp": -1.77,
+        "lra_lu": 5.6,
+        "sha256": "65017a21e6e7a5f34e7a32bcade841f0cdf8e662312a548df6b6784c7a7a72b3",
+        "content_frames": 2133333,
+        "tail_frames": 0,
+        "tail_seconds": 0.0,
+        "seconds": 44.444437,
+        "engine_ebu_r128": {
+          "integrated_lufs": -15.416848782918157,
+          "lra_lu": 4.197699976288131,
+          "rms_dbfs": -18.11475394049715,
+          "true_peak_dbtp": -1.7629380631031717
+        },
+        "common_window": {
+          "lufs": -15.56,
+          "dbtp": -1.77,
+          "lra_lu": 5.6,
+          "phase_correlation": 0.684134,
+          "dual_mono_lufs": -16.45,
+          "mono_delta_lu": -0.89
+        }
+      },
+      "mixed": {
+        "peak": 0.5080551,
+        "frames": 2483241,
+        "finite": true,
+        "non_silent": true,
+        "clipped_samples": 0,
+        "lufs": -18.5,
+        "dbtp": -5.88,
+        "lra_lu": 7.4,
+        "sha256": "36a1c2a7353148141b586097d8a552fdbac5bdfb42f1e9b55be1a3df475c2186",
+        "content_frames": 2133333,
+        "tail_frames": 349908,
+        "tail_seconds": 7.28975,
+        "seconds": 51.734187,
+        "engine_ebu_r128": {
+          "integrated_lufs": -18.471020771368334,
+          "lra_lu": 7.315509347931222,
+          "rms_dbfs": -22.05510413465082,
+          "true_peak_dbtp": -5.874837200894443
+        },
+        "common_window": {
+          "lufs": -18.64,
+          "dbtp": -5.88,
+          "lra_lu": 8.0,
+          "phase_correlation": 0.649062,
+          "dual_mono_lufs": -19.63,
+          "mono_delta_lu": -0.99
+        }
+      }
+    },
+    "mp3": [
+      {
+        "path": "01_original.mp3",
+        "sha256": "273c4957d7463087598fff99d24f00a75769d208a6cf2925d1086c533543f283",
+        "kbps": 320,
+        "seconds": 44.472,
+        "sample_rate": 48000,
+        "lufs": -15.56,
+        "dbtp": -1.72,
+        "lra_lu": 5.6,
+        "peak": 0.8192846,
+        "frames": 2133333,
+        "finite": true,
+        "non_silent": true,
+        "clipped_samples": 0,
+        "common_window": {
+          "lufs": -15.56,
+          "dbtp": -1.72,
+          "lra_lu": 5.6,
+          "phase_correlation": 0.684112,
+          "dual_mono_lufs": -16.45,
+          "mono_delta_lu": -0.89
+        }
+      },
+      {
+        "path": "02_mixed.mp3",
+        "sha256": "f90b998f0b4f1536f31155cd768fdbb99910b195a2512897f364f76c3bcf2b80",
+        "kbps": 320,
+        "seconds": 51.768,
+        "sample_rate": 48000,
+        "lufs": -18.5,
+        "dbtp": -5.85,
+        "lra_lu": 7.4,
+        "peak": 0.5097817,
+        "frames": 2483241,
+        "finite": true,
+        "non_silent": true,
+        "clipped_samples": 0,
+        "common_window": {
+          "lufs": -18.64,
+          "dbtp": -5.85,
+          "lra_lu": 8.0,
+          "phase_correlation": 0.64905,
+          "dual_mono_lufs": -19.63,
+          "mono_delta_lu": -0.99
+        }
+      },
+      {
+        "path": "03_loudness_matched.mp3",
+        "sha256": "c23706252dcd8386889398833624207307f15fcd4bc928a5e8e4dfc5b88af580",
+        "kbps": 320,
+        "seconds": 51.768,
+        "sample_rate": 48000,
+        "lufs": -15.42,
+        "dbtp": -2.81,
+        "lra_lu": 7.3,
+        "peak": 0.7229395,
+        "frames": 2483241,
+        "finite": true,
+        "non_silent": true,
+        "clipped_samples": 0,
+        "common_window": {
+          "lufs": -15.57,
+          "dbtp": -2.81,
+          "lra_lu": 7.9,
+          "phase_correlation": 0.649048,
+          "dual_mono_lufs": -16.55,
+          "mono_delta_lu": -0.98
+        }
+      }
+    ],
+    "matching": {
+      "start_frame": 0,
+      "end_frame_exclusive": 2133333,
+      "seconds": 44.444437,
+      "reference": "01_original.mp3",
+      "adjusted": "02_mixed.mp3",
+      "gain_db": 3.08,
+      "decoded_delta_lu": 0.01,
+      "mono": "Dual mono (L + R) / 2 on both channels, Pearson L/R over content frames",
+      "meter": "FFmpeg loudnorm input EBU R128"
+    }
+  },
+  "status": "completed",
+  "bars": 20,
+  "source": {
+    "source_sha256": "1195fad21bda2825e81baf9ec58ffa52fb041ca96127adedede779788f96f776",
+    "seed_sha256": "1b42e80dc3cdee935f435861db4255fdca5f2b6a37e11f08eb19022caa0eef57",
+    "engine_sha256": "1ed491e1f9ed9239e38cb5322469f07d45297fd72566e5c3dfac381b2d4ee89f",
+    "render_sha256": "65017a21e6e7a5f34e7a32bcade841f0cdf8e662312a548df6b6784c7a7a72b3"
+  },
+  "preparation": "《潮汐来信》八轨与总输出增益和声像归零，移除原发送与返回。未改动编曲。",
+  "audits": [
+    {
+      "input_sha256": "496195044b0175fee037781e578a691437fcc67ca3fdc379d5fd3a39c17345bd",
+      "revision": 2,
+      "zero_tail_mix": {
+        "peak_dbfs": -1.77,
+        "rms_dbfs": -18.11,
+        "crest_factor_db": 16.34,
+        "spectral_tilt_db": -11.52,
+        "spectral_centroid_hz": 594.19,
+        "phase_correlation": 0.6842,
+        "stereo_width": 0.3974,
+        "spectrum_bands_dbfs": {
+          "sub": -35.38,
+          "low": -24.17,
+          "low_mid": -20.97,
+          "mid": -25.58,
+          "presence": -35.53,
+          "air": -49.74
+        },
+        "spectrum_bands": {
+          "sub": 0.0191,
+          "low": 0.2525,
+          "low_mid": 0.5268,
+          "mid": 0.1825,
+          "presence": 0.0184,
+          "air": 0.0007
+        },
+        "render_tail_mode": "zero_tail",
+        "ebu_r128": {
+          "integrated_lufs": -15.416848782918157,
+          "true_peak_dbtp": -1.7629380631031717,
+          "lra_lu": 4.197699976288131,
+          "rms_dbfs": -18.11475394049715
+        }
+      },
+      "stems_in_prompt": 7,
+      "omitted_stems": 1,
+      "full_before": {
+        "integrated_lufs": -15.416848782918157,
+        "true_peak_dbtp": -1.7629380631031717,
+        "lra_lu": 4.197699976288131,
+        "render_tail_mode": "natural_tail"
+      },
+      "full_after": {
+        "integrated_lufs": -18.400037498770256,
+        "true_peak_dbtp": -5.631578473354991,
+        "lra_lu": 7.230970480552145,
+        "render_tail_mode": "natural_tail"
+      },
+      "locked_track_ids": [],
+      "changes": 31,
+      "touched": [
+        "trk-1",
+        "trk-2",
+        "trk-3",
+        "trk-4",
+        "trk-5",
+        "trk-6",
+        "trk-7",
+        "trk-8"
+      ]
+    },
+    {
+      "input_sha256": "6b72d33cc428a3738c8250c4daa028630dba3a82bea8069f88ac6117b88ba4fe",
+      "revision": 3,
+      "zero_tail_mix": {
+        "peak_dbfs": -5.64,
+        "rms_dbfs": -21.31,
+        "crest_factor_db": 15.67,
+        "spectral_tilt_db": -9.33,
+        "spectral_centroid_hz": 715.34,
+        "phase_correlation": 0.6562,
+        "stereo_width": 0.4146,
+        "spectrum_bands_dbfs": {
+          "sub": -38.13,
+          "low": -28.39,
+          "low_mid": -24.49,
+          "mid": -27.27,
+          "presence": -37.42,
+          "air": -52.33
+        },
+        "spectrum_bands": {
+          "sub": 0.0213,
+          "low": 0.2006,
+          "low_mid": 0.4923,
+          "mid": 0.2599,
+          "presence": 0.0251,
+          "air": 0.0008
+        },
+        "render_tail_mode": "zero_tail",
+        "ebu_r128": {
+          "integrated_lufs": -18.400037498770256,
+          "true_peak_dbtp": -5.631578473354991,
+          "lra_lu": 6.169295323873445,
+          "rms_dbfs": -21.30594839169231
+        }
+      },
+      "stems_in_prompt": 6,
+      "omitted_stems": 3,
+      "full_before": {
+        "integrated_lufs": -18.400037498770256,
+        "true_peak_dbtp": -5.631578473354991,
+        "lra_lu": 7.230970480552145,
+        "render_tail_mode": "natural_tail"
+      },
+      "full_after": {
+        "integrated_lufs": -18.471020771368334,
+        "true_peak_dbtp": -5.874837200894443,
+        "lra_lu": 7.315509347931222,
+        "render_tail_mode": "natural_tail"
+      },
+      "locked_track_ids": [
+        "trk-1"
+      ],
+      "changes": 1,
+      "touched": [
+        "trk-4"
+      ]
+    }
+  ],
+  "arrangement_sha256": "68e188cdffb7058d342fdb2baa0584139f7c5bee37a590d3a8eb7a246d23d1b3",
+  "locked_tracks": [
+    {
+      "track_id": "trk-1",
+      "name": "晚风 · 长笛",
+      "notes": 69,
+      "before_sha256": "f5477bc1afbb27358dc2c733daf3b55f54ba0d9f785837b4a591298f017cc721",
+      "after_sha256": "f5477bc1afbb27358dc2c733daf3b55f54ba0d9f785837b4a591298f017cc721",
+      "bytes": 16067,
+      "changed_bytes": 0
+    }
+  ],
+  "locked_routing_unchanged": true,
+  "first_mix_sha256": "cda68fb853a4bd0fdd06355b83743c2d2c6450645a3cd1edbdf514648e4463a3",
+  "mix_changes": {
+    "overall": {
+      "gain_db": [
+        "trk-1",
+        "trk-2",
+        "trk-3",
+        "trk-4",
+        "trk-5",
+        "trk-6",
+        "trk-7",
+        "trk-8"
+      ],
+      "pan": [
+        "trk-2",
+        "trk-3",
+        "trk-5",
+        "trk-6",
+        "trk-7"
+      ]
+    },
+    "followup": {
+      "gain_db": [
+        "trk-4"
+      ],
+      "pan": []
+    },
+    "track_fx": {
+      "eq": 8,
+      "compressor": 3,
+      "ms_width": 3,
+      "saturation": 1
+    },
+    "output_fx": {
+      "limiter": 1
+    },
+    "return_fx": {
+      "eq": 1,
+      "reverb": 1,
+      "delay": 1
+    },
+    "returns": 2,
+    "sends": 7
+  },
+  "comparison_seconds": 64.987,
+  "comparison_requests": 4
+}

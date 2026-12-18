@@ -277,12 +277,14 @@ test("DAW handoff exports the named stems and selected MIDI with one shared orig
   assert.equal(result.count, 4);
   const directory = path.join(root, result.folder);
   const manifest = JSON.parse(await readFile(path.join(directory, "交接清单.json"), "utf8"));
+  assert.match(manifest.note, /不保证复现非线性 Master/);
   assert.deepEqual(manifest, {
+    note: manifest.note, returns: [],
     schema_version: 1, midi: "工程.mid", sample_rate: 48000, origin_samples: 0,
     source_range: { start_bar: 1, end_bar: 2, start_samples: 96000, end_samples: 192000, revision: before.revision },
     stems: [
-      { filename: "01 胡琴-主奏.wav", track_id: lead, track_name: "胡琴/主奏" },
-      { filename: "02 胡琴-主奏.wav", track_id: bass, track_name: "胡琴/主奏" },
+      { filename: "01 胡琴-主奏.wav", track_id: lead, track_name: "胡琴/主奏", start_samples: 96000, frames: 96000, tail_samples: 0, padding_samples: 0 },
+      { filename: "02 胡琴-主奏.wav", track_id: bass, track_name: "胡琴/主奏", start_samples: 96000, frames: 96000, tail_samples: 0, padding_samples: 0 },
     ],
   });
   const midi = await readFile(path.join(directory, manifest.midi));

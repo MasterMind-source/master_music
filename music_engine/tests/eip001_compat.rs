@@ -279,3 +279,33 @@ fn snapshot_cli_reads_the_selected_file_and_checks_size() {
         "audio_read_size_limit_exceeded"
     );
 }
+
+#[test]
+fn sample_snapshot_uses_separate_cap_and_same_link_checks() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().canonicalize().unwrap();
+    let path = dir.join("sample.wav");
+    fs::write(&path, b"RIFFtest").unwrap();
+    let read = |path: &std::path::Path, mib: u64, sample: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_music-engine"));
+        cmd.arg("audio-snapshot")
+            .arg(path)
+            .arg((mib << 20).to_string());
+        if sample {
+            cmd.arg("--sample");
+        }
+        cmd.output().unwrap()
+    };
+    assert!(read(&path, 100, false).status.success());
+    assert!(!read(&path, 101, false).status.success());
+    assert_eq!(read(&path, 256, true).stdout, b"RIFFtest");
+    assert!(!read(&path, 257, true).status.success());
+    #[cfg(unix)]
+    {
+        let link = dir.join("link");
+        support::symlink_dir(&dir, &link).unwrap();
+        assert!(!read(&link.join("sample.wav"), 256, true).status.success());
+    }
+    fs::hard_link(&path, dir.join("alias")).unwrap();
+    assert!(!read(&path, 256, true).status.success());
+}

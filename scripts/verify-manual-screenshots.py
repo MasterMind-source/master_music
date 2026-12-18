@@ -16,6 +16,8 @@ from urllib.parse import unquote, urlsplit
 
 from PIL import Image, ImageChops, ImageStat
 
+from public_privacy import check_privacy
+
 
 ROOT = Path(__file__).resolve().parents[1]
 DESTINATION = ROOT / "docs/assets/manual"
@@ -42,11 +44,6 @@ SAFE_HOSTS = {
     "api.example.invalid", "api.openai.com", "api.anthropic.com",
     "api.deepseek.com", "generativelanguage.googleapis.com", "www.w3.org",
 }
-SENSITIVE = {
-    "local path": r"(?:file://|/(?:home|Users|root|tmp|var|mnt|media|run/user|private|workspace)(?:/|\\)|\b[A-Z]:[\\/]|\\\\[\w-]+\\)",
-    "credential": r"(?:\b(?:sk|rk|pk)-(?:[a-z]+-)?[a-z0-9_-]{12,}|\b(?:gh[pousr]_|github_pat_|xox[baprs]-|AIza)[a-z0-9_-]{12,}|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bbearer\s+[a-z0-9._~+/-]{12,}|\b(?:api[_ -]?key|password|secret|token)\s*[:=]\s*[\w./+-]{12,}|\beyJ[a-z0-9_-]{10,}\.[a-z0-9_-]{10,}\.)",
-    "local or private proxy": r"(?:\b(?:localhost|127(?:\.\d{1,3}){3}|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2})\b|\bsocks[45h]*://|\b(?:https?_proxy|all_proxy|proxy[_ -]?url)\s*[:=]\s*\S+)",
-}
 BARE_HOST = re.compile(r"\b(?:[a-z0-9-]+\.)+(?:com|net|org|dev|io|cn|cloud|ai|local|lan|invalid)\b", re.I)
 WEB_URL = re.compile(r"https?://[^\s<>\x22\x27]+", re.I)
 
@@ -63,8 +60,9 @@ def scan_sensitive(text, location, *, ocr=False):
         host = (host or "").lower()
         return host in SAFE_HOSTS or (ocr and host.endswith(".invalid"))
 
-    for label, pattern in SENSITIVE.items():
-        require(not re.search(pattern, text, re.I), f"{location}: {label}")
+    # The A/B change list and GR table display literal engine bus IDs.
+    text = re.sub(r"\bmaster\s*/\s*(?:master\b|\d+(?=\s*\S?\s*limiter))", "bus", text)
+    check_privacy(text, location)
     for match in WEB_URL.findall(text):
         url = urlsplit(match.rstrip(".,);"))
         require(allowed_host(url.hostname) and not url.username and not url.password and url.port is None,
@@ -118,6 +116,11 @@ def verify_dom(file, required):
         scan_sensitive(" ".join(node["text"]), f"{file.name} DOM text")
         attrs = dict(node["attributes"])
         for name, value in attrs.items():
+            # Internal mixer identifiers and the preview URI scheme are not usernames.
+            if name == "src":
+                value = value.removeprefix("master-media://preview/")
+            if (name, value) in {("class", "master-meter"), ("data-channel", "master")}:
+                continue
             scan_sensitive(value, f"{file.name} DOM attribute {name}")
         if "value" in node:
             require(not (attrs.get("type") == "password" and node["value"]),

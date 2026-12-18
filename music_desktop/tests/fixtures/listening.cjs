@@ -3,6 +3,7 @@ function probeAnswer(data, ffmpeg) {
   const pcm = execFileSync(
     ffmpeg,
     [
+      "-nostdin", "-hide_banner",
       "-threads",
       "1",
       "-filter_threads",

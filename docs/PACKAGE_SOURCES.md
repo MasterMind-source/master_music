@@ -1,13 +1,13 @@
 # Master Music 安装包与素材来源
 
-[下载表](../README.md#下载与开始)对应 [发布清单](../scripts/release_assets.py)中的 `v0.2.2-beta`，四个平台安装包的版本均为 `0.2.2`。混音功能见[图文手册](USER_MANUAL.md#4-编曲混音与导出)。安装包版本、工程最低版本和工程 Schema 分别核对。
+[下载表](../README.md#下载与开始)对应 [发布清单](../scripts/release_assets.py)中的 `v0.2.3-beta`，四个平台安装包的版本均为 `0.2.3`。混音功能见[图文手册](USER_MANUAL.md#4-编曲混音与导出)。安装包版本、工程最低版本和工程 Schema 分别核对。
 
 ## 核对安装包与运行资源
 
 - 下载后按预发行页的 `SHA256SUMS.txt` 核对安装包文件本身。GitHub Actions 外层归档摘要只用于传输校验。Windows CI 归档另含 `windows-manifest.json`，记录文件名、版本、架构、AppId、安装包和运行时清单的 SHA-256。
 - 桌面运行时使用 [Electron 44.12.2](https://github.com/electron/electron/releases/tag/v44.12.2)，版本见[桌面依赖](../music_desktop/package.json)。安装后的 `resources/runtime/runtime-manifest.json` 记录运行资源、技能摘要与 JavaScript 组件。
-- [官方技能摘要清单](../music_desktop/scripts/skill-resources.mjs)按 0.2.0、0.2.1、0.2.2 分别固定 20 份技能。0.2.2 相对 0.2.1 更新了[清透混音技能](../music_agent_core/skills/clean-mixing-spatial/SKILL.md)，下方 10 份参考曲风的原始 MIDI 摘要与技能文件摘要用途不同。
-- Windows 的[原位升级示例](../music_desktop/README.md#测试与打包)覆盖 0.2.1 到 0.2.2。验收时按版本核对技能，检查 Schema 1.0 夹具和默认 2.0 工程能否重开并离线渲染出非静音音频，同时比对原文件长度和摘要。
+- [官方技能摘要清单](../music_desktop/scripts/skill-resources.mjs)按 0.2.0、0.2.1、0.2.2、0.2.3 分别固定 20 份技能。0.2.3 与 0.2.2 的内容摘要一致。0.2.2 相对 0.2.1 更新了[清透混音技能](../music_agent_core/skills/clean-mixing-spatial/SKILL.md)，下方 10 份参考曲风的原始 MIDI 摘要与技能文件摘要用途不同。
+- Windows 的[原位升级示例](../music_desktop/README.md#测试与打包)覆盖 0.2.2 到 0.2.3。验收时按版本核对技能，检查 Schema 1.0 夹具和含效果器、发送、返回和锁轨的 2.0 工程能否重开并离线渲染出非静音音频，同时比对工程和 `music_invariants.json` 的长度和摘要。
 
 ## 工程兼容性
 
@@ -36,6 +36,17 @@ Frank Wen 的 [Fluid SoundFont 3.1](https://github.com/pianobooster/fluid-soundf
 | --- | --- |
 | [FluidR3_GM.sf2](https://github.com/pianobooster/fluid-soundfont/releases/download/v3.1/FluidR3_GM.sf2)，148398306 B | `74594e8f4250680adf590507a306655a299935343583256f3b722c48a1bc1cb0` |
 | FluidR3.txt，换行统一为 LF | `2c32fec804c1a8e98975931a3f01f93e334854ac430fad0a1251086f729fd6d6` |
+
+## 源码新增的示例与曲谱依赖
+
+下列资源对应当前开发源码。下载版以发布清单及包内的运行时清单为准。
+
+| 资源 | 来源与用途 | 核验 |
+| --- | --- | --- |
+| [tide-letter.mproj.json](../music_desktop/assets/tide-letter.mproj.json)，57,590 B | 仓内《潮汐来信》离线示例。8 条 MIDI 轨、20 小节，仅绑定随包 FluidR3 GM，带共享混响，无外部音频。 | [资源脚本](../music_desktop/scripts/resources.mjs)复制到运行时并登记大小和 SHA-256。`1195fad21bda2825e81baf9ec58ffa52fb041ca96127adedede779788f96f776` |
+| [@xmldom/xmldom 0.9.12](https://registry.npmjs.org/@xmldom/xmldom/-/xmldom-0.9.12.tgz) | MIT。[桌面构建依赖](../music_desktop/package.json)，[排谱模块](../music_desktop/src/score-pages.ts)用它读取本机生成的 MusicXML 3.1 并排版静态 SVG，再由 Electron 隔离打印 A4 PDF。 | [锁文件](../music_desktop/package-lock.json)中的 npm 完整性摘要为 `sha512-5AXjrcMClTryPe9LgZrygpB1lj7s0S9E0+W+AHaVKAVyHanafK86iPSvG5xHVSp/jC+VH1UXu0TAEmY279xH7A==` |
+
+[示例回归](../music_desktop/tests/offline-example.test.cjs)逐字节核对原件与清单并渲染各段。[实测图库与作品](../examples/v023-multistyle-showcase/SHOWCASE_REPORT.md)保留不同编曲和混音快照，08 的干声起点与随包混响示例有区别。作品资料包只列音源依赖，接收方需自行准备相应音源。
 
 ## 10 份参考曲风技能（H8）
 

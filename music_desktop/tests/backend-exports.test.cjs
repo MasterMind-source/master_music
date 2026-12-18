@@ -64,10 +64,13 @@ test("desktop exports ordered subsets and keeps concurrent jobs, project and aud
   assert.deepEqual(await content(root, audible, "混音.wav"), Buffer.from(preview));
   assert.deepEqual((await readdir(path.join(root, stems.folder))).sort(), ["01 Lead.wav", "02 Bass.wav"]);
   assert.ok((await content(root, stems, "01 Lead.wav")).subarray(44).some(byte => byte !== 0));
-  assert.deepEqual(JSON.parse(await content(root, daw, "交接清单.json")), {
+  const manifest = JSON.parse(await content(root, daw, "交接清单.json"));
+  assert.match(manifest.note, /非线性 Master/);
+  assert.deepEqual(manifest, {
+    note: manifest.note, returns: [],
     schema_version: 1, midi: "工程.mid", sample_rate: 48000, origin_samples: 0,
     source_range: { start_bar: 0, end_bar: 1, start_samples: 0, end_samples: 96000, revision: before.revision },
-    stems: [{ filename: "01 Lead.wav", track_id: lead, track_name: "Lead" }],
+    stems: [{ filename: "01 Lead.wav", track_id: lead, track_name: "Lead", start_samples: 0, frames: 96000, tail_samples: 0, padding_samples: 0 }],
   });
   const selectedMidi = await content(root, midi, "工程.mid");
   assert.equal(selectedMidi.readUInt16BE(10), 2);
@@ -82,15 +85,15 @@ test("desktop exports ordered subsets and keeps concurrent jobs, project and aud
 
 test("portable MP3 uses the selected mix at 48 kHz stereo 320 kbps, then removes its temporary WAV", async t => {
   const { root, task } = await setup(t);
-  const { nativeAudioFFmpeg, probeMp3Encoder } = require("../dist/native-audio.js");
+  const { nativeAudioFFmpeg, probeExportEncoder } = require("../dist/native-audio.js");
   try {
     execFileSync("ffprobe", ["-version"], { stdio: "ignore" });
-    if (!execFileSync(nativeAudioFFmpeg(resources), ["-encoders"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })
+    if (!execFileSync(nativeAudioFFmpeg(resources), ["-nostdin", "-hide_banner", "-threads", "1", "-filter_threads", "1", "-encoders"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })
       .includes("libmp3lame")) return t.skip("libmp3lame unavailable");
   } catch {
     return t.skip("ffprobe or FFmpeg unavailable");
   }
-  await probeMp3Encoder(nativeAudioFFmpeg(resources), new AbortController().signal);
+  await probeExportEncoder(nativeAudioFFmpeg(resources), "mp3", new AbortController().signal);
   const { addedTrack: lead } = await task.add("Lead", "gm.piano");
   await task.appendNote(lead, 60, 0, 1, 72, (await task.summary()).revision);
   const out = await task.exportFiles("mp3", root, 0, 1, [lead]);
@@ -120,21 +123,21 @@ test("portable MP3 uses the selected mix at 48 kHz stereo 320 kbps, then removes
 
 test("MP3 separates missing encoder, unavailable binary, disk full, permissions and cancellation", async t => {
   const { root } = await setup(t);
-  const { probeMp3Encoder, encodeExportMp3 } = require("../dist/native-audio.js");
+  const { probeExportEncoder, encodeExportAudio } = require("../dist/native-audio.js");
   const helper = path.join(root, "ffmpeg-fixture");
   const signal = new AbortController().signal;
-  await assert.rejects(probeMp3Encoder(path.join(root, "missing"), signal), { code: "export_ffmpeg_unavailable" });
+  await assert.rejects(probeExportEncoder(path.join(root, "missing"), "mp3", signal), { code: "export_ffmpeg_unavailable" });
   let program = "console.log(' A..... aac')";
   substituteEncoder(t, helper, () => program);
-  await assert.rejects(probeMp3Encoder(helper, signal), { code: "export_libmp3lame_unavailable" });
+  await assert.rejects(probeExportEncoder(helper, "mp3", signal), { code: "export_libmp3lame_unavailable" });
   for (const [message, code] of [["No space left on device", "export_disk_full"], ["Permission denied", "export_permission_denied"]]) {
     program = "console.error(" + JSON.stringify(message) + "); process.exitCode = 1";
-    await assert.rejects(encodeExportMp3(helper, "input.wav", "output.mp3", signal),
+    await assert.rejects(encodeExportAudio(helper, "input.wav", "output.mp3", signal, "mp3", 48000, "", {}),
       error => error.code === code && !/WAV/.test(error.message));
   }
   program = "setTimeout(() => {}, 20000)";
   const abort = new AbortController();
-  const cancelled = encodeExportMp3(helper, "input.wav", "output.mp3", abort.signal);
+  const cancelled = encodeExportAudio(helper, "input.wav", "output.mp3", abort.signal, "mp3", 48000, "", {});
   abort.abort();
   await assert.rejects(cancelled, { code: "export_cancelled" });
 });

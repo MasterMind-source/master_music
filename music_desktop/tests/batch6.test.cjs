@@ -69,6 +69,7 @@ function signalPeak(data) {
   const pcm = execFileSync(
     ffmpeg,
     [
+      "-nostdin", "-hide_banner",
       "-threads",
       "1",
       "-filter_threads",

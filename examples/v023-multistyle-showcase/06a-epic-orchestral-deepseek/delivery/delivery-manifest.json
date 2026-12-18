@@ -1,0 +1,165 @@
+{
+  "title": "破晓之门 · DeepSeek",
+  "source_sha256": "d4d15b61be5c2872db592694940dc147a052830a43685f9014736fdb0e3375ef",
+  "source_snapshot_revision": 25,
+  "package_snapshot_revision": 26,
+  "opened_session_revision": 1,
+  "export_session_revision": 2,
+  "revision_note": "隔离副本以桌面接口改名。简介与计量采用同一会话修订，持久化编号独立。音轨、时间线与混音未改动。",
+  "bars": 16,
+  "tracks": 6,
+  "engine_sha256": "1ed491e1f9ed9239e38cb5322469f07d45297fd72566e5c3dfac381b2d4ee89f",
+  "audio": {
+    "wav": {
+      "codec": "pcm_f32le",
+      "channels": 2,
+      "sample_rate_hz": 48000,
+      "sample_format": "flt",
+      "bits_per_sample": 32,
+      "bit_rate_bps": 3072000,
+      "bit_rate_source": "stream",
+      "duration_seconds": 58.592583,
+      "bytes": 22499596,
+      "sha256": "14c842b4e444ecc2e9579d7094a736d419e4434d7ccbdd65a30a77309f8a13c6",
+      "tags_read_back": {
+        "title": "破晓之门 · DeepSeek",
+        "composer": "示范作品组",
+        "artist": "音乐创作工坊",
+        "genre": "史诗管弦",
+        "comment": "暗夜、攀登、破晓与远景"
+      },
+      "native_tags": {},
+      "tags_source": "独立 ID3v2.4 副本，原始 WAV 无标签。主哈希为桌面原件。",
+      "tagged_sha256": "b27406bdefb7f4206ac85e204290cf8c18e7964353bc2eda3b7b4247e14eb72f",
+      "pcm_sha256": "df53fe4c1b176e53bbdacb5989e3ceb6cdc109d15a67807df0007a00f2010e43",
+      "pcm_identical": true
+    },
+    "flac": {
+      "codec": "flac",
+      "channels": 2,
+      "sample_rate_hz": 48000,
+      "sample_format": "s32",
+      "bits_per_sample": 24,
+      "bit_rate_bps": 968206,
+      "bit_rate_source": "container",
+      "duration_seconds": 58.592583,
+      "bytes": 7091213,
+      "sha256": "745ad6fcf18b272bd2cb79bd3b2b3df3c2121aa14b6a7156a3e0e1f5831c717d",
+      "tags_read_back": {
+        "title": "破晓之门 · DeepSeek",
+        "composer": "示范作品组",
+        "artist": "音乐创作工坊",
+        "genre": "史诗管弦",
+        "comment": "暗夜、攀登、破晓与远景"
+      }
+    },
+    "mp3": {
+      "codec": "mp3",
+      "channels": 2,
+      "sample_rate_hz": 48000,
+      "sample_format": "fltp",
+      "bits_per_sample": null,
+      "bit_rate_bps": 320000,
+      "bit_rate_source": "stream",
+      "duration_seconds": 58.632,
+      "bytes": 2346454,
+      "sha256": "75a368750e8b79bf024637b5a1d1883309f3df46dc6d8dc2f0ba64a8875cffe8",
+      "tags_read_back": {
+        "title": "破晓之门 · DeepSeek",
+        "composer": "示范作品组",
+        "artist": "音乐创作工坊",
+        "genre": "史诗管弦",
+        "comment": "暗夜、攀登、破晓与远景"
+      },
+      "target_bps": 320000,
+      "path": "export_320k.mp3"
+    },
+    "m4a": {
+      "codec": "aac",
+      "channels": 2,
+      "sample_rate_hz": 48000,
+      "sample_format": "fltp",
+      "bits_per_sample": null,
+      "bit_rate_bps": 225750,
+      "bit_rate_source": "stream",
+      "duration_seconds": 58.592,
+      "bytes": 1666152,
+      "sha256": "dbcfc07e3ff1044ab1aadf84681b2602af8e8331b6c5bd2533370d9a7b4c662d",
+      "tags_read_back": {
+        "title": "破晓之门 · DeepSeek",
+        "composer": "示范作品组",
+        "artist": "音乐创作工坊",
+        "genre": "史诗管弦",
+        "comment": "暗夜、攀登、破晓与远景"
+      },
+      "target_bps": 256000,
+      "profile": "LC",
+      "path": "export.m4a"
+    }
+  },
+  "musicxml": {
+    "version": "3.1",
+    "parts": 6,
+    "measures_per_part": 16,
+    "grid": "1/16",
+    "note_elements": 605,
+    "measure_durations_verified": true
+  },
+  "pdf": {
+    "pages": 6,
+    "paper": "A4",
+    "chinese_title_extracted": true,
+    "first_page_pixels": [
+      1488,
+      2105
+    ],
+    "first_page_ink_ratio": 0.032975,
+    "javascript": false,
+    "sandbox": true,
+    "nodeIntegration": false,
+    "contextIsolation": true
+  },
+  "brief": {
+    "session_revision": 2,
+    "ebu_r128": {
+      "integrated_lufs": -15.833202431840109,
+      "lra_lu": 17.31790954603825,
+      "rms_dbfs": -22.336363905990737,
+      "true_peak_dbtp": -3.2984963027888234
+    }
+  },
+  "package": {
+    "packageAudio": "m4a",
+    "file_count": 7,
+    "files_sha256": {
+      "工程.mid": "3630c9d24201bfcd526eb336429445956976324e3c65dc637d07499fa2687945",
+      "混音.m4a": "dbcfc07e3ff1044ab1aadf84681b2602af8e8331b6c5bd2533370d9a7b4c662d",
+      "歌曲简介.md": "a0cafa0972a7ea98c9dbb95bf99fc87567965bf3549fdebbec67e957ffdd53ed",
+      "音源依赖.json": "86760ada79dd4c62b37470c1b7299d849088df1b25cde70050a7a52c3edc9892",
+      "曲谱.musicxml": "90a2f70d55106635a76ba6bdf948c1bef6373e064c7cdf2c9969ad80eaff985d",
+      "曲谱.pdf": "206035d82d1a141e177970f6a8a21dace80ec59583146541a6be677e380b84b5",
+      "工程/project.mproj.json": "b72bcf3b5a8be90a445acc5dcaa89925710140c5f8e268417c044e156abce7de"
+    },
+    "scope": "独立资料包原始相对清单。公开目录仅列交付选件，单独打印的 PDF 与包内版逐页提取文本一致。",
+    "relocation": {
+      "fresh_directory": true,
+      "offline_open": true,
+      "render_sha256": "14c842b4e444ecc2e9579d7094a736d419e4434d7ccbdd65a30a77309f8a13c6",
+      "matches_native_wav": true,
+      "content_samples": 1920000,
+      "tail_samples": 892444,
+      "effective_tracks": 6,
+      "tail_truncated": false
+    }
+  },
+  "published_sha256": {
+    "export.m4a": "dbcfc07e3ff1044ab1aadf84681b2602af8e8331b6c5bd2533370d9a7b4c662d",
+    "export_320k.mp3": "75a368750e8b79bf024637b5a1d1883309f3df46dc6d8dc2f0ba64a8875cffe8",
+    "score.musicxml": "90a2f70d55106635a76ba6bdf948c1bef6373e064c7cdf2c9969ad80eaff985d",
+    "score.pdf": "ce83127d1b5be7cedc74acdac73f13deaea976dfc609b6649f361998d2432c8d",
+    "song-meta.json": "b598903f4c73caa7a03eae24680fd641a207a8a97e8d8647e42b0ccf650954e3",
+    "工程.mid": "3630c9d24201bfcd526eb336429445956976324e3c65dc637d07499fa2687945",
+    "歌曲简介.md": "a0cafa0972a7ea98c9dbb95bf99fc87567965bf3549fdebbec67e957ffdd53ed",
+    "音源依赖.json": "86760ada79dd4c62b37470c1b7299d849088df1b25cde70050a7a52c3edc9892"
+  }
+}

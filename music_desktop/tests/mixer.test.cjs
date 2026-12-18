@@ -243,7 +243,16 @@ test("mix preflight cancels before staging, keeps roles and memory private, and 
     { master: { gain_db: -9 } },
     { returns: [{ bus_id: "reverb", effects: [], gain_db: -9 }] },
     { tracks: [{ track_id, mix: { input_trim_db: -1 } }] },
-  ]) await assert.rejects(run([["music_mix", { action: "mix_composite", ...patch }]]), /locked_scope/);
+  ]) {
+    await assert.rejects(run([["music_mix", { action: "mix_composite", ...patch }]]), error => {
+      assert.match(error.message, /locked_scope/);
+      if (patch.returns) assert.deepEqual(error.details,
+        { conflict_kind: "shared_return", bus_id: "reverb", locked_track_ids: [track_id] });
+      return true;
+    });
+    assert.equal(requests.length, 1, "locked edits must not retry automatically");
+    assert.deepEqual(await read(), locked);
+  }
   const noop = await run();
   assert.ok(noop.no_op);
   assert.equal(noop.group_id, undefined);
@@ -255,6 +264,7 @@ test("mix preflight cancels before staging, keeps roles and memory private, and 
   assert.match(noop.limitations.join(" "), /锁轨.*单轨鼓组/);
   assert.deepEqual(await read(), locked);
   assert.match(prompt(), /locked_track_ids/);
+  assert.match(prompt(), /protected_routes/);
   assert.doesNotMatch(prompt(), /LOCK_PRIVATE|repair_pending|legacy-secret/);
   await task.unlockScope(lock.scope_id);
   const unlocked = await read();

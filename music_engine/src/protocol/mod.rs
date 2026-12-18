@@ -87,7 +87,23 @@ fn recovery_op(op: &str) -> bool {
 }
 
 fn export_track_ids<'a>(p: &Project, q: &'a Value) -> Res<Option<HashSet<&'a str>>> {
-    let Some(value) = q.get("track_ids") else {
+    let field = if q.get("source_track_ids").is_some() {
+        // The renderer validates remaining Return IDs against the resolved graph,
+        // including the implicit reverb and delay buses.
+        let target = string(q, "track_id")?;
+        if q["op"] != "export_stem"
+            || q.get("track_ids").is_some()
+            || p.schema_version != "2.0"
+            || matches!(target, "master" | "master_bus")
+            || p.track(target).is_ok()
+        {
+            return err("invalid_track_ids");
+        }
+        "source_track_ids"
+    } else {
+        "track_ids"
+    };
+    let Some(value) = q.get(field) else {
         return Ok(None);
     };
     let ids = value
@@ -316,7 +332,16 @@ impl Engine {
         })
     }
     pub fn handle(&mut self, q: Value) -> Value {
-        self.route(q)
+        // Live metadata stays outside cached results and durable commit receipts.
+        let publish_groups = matches!(
+            q["op"].as_str(),
+            Some("txn_commit" | "desktop_edit" | "project_apply" | "batch")
+        ) && (q["txn_id"].is_null() || q["op"] == "txn_commit");
+        let mut response = self.route(q);
+        if publish_groups && response["status"] == "succeeded" {
+            response["history_groups"] = self.history.groups();
+        }
+        response
     }
     fn checked_request(&mut self, q: Value) -> Value {
         if q.get("request_id")
@@ -485,12 +510,16 @@ impl Engine {
             || q.get("locked_tracks")
                 .is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty()))
         {
-            let scope = transactions::scope(self.project()?, &p)?;
-            transactions::check_locks(q, &scope)?;
+            let scope = transactions::checked_scope(q, self.project()?, &p)?;
             if let Some(e) = &mut entry {
-                e.scope = scope;
-                if self.history.would_exceed(e) {
-                    return err("history_budget_exceeded");
+                if scope["track_ids"].as_array().unwrap().is_empty()
+                    && scope["global"] == false
+                    && scope["buses"] == false
+                {
+                    // An unchanged gesture must not replace the redo branch.
+                    entry = None;
+                } else {
+                    e.scope = scope;
                 }
             }
         }
@@ -573,7 +602,7 @@ impl Engine {
             }
             track
         }).collect();
-        let mut v = json!({"schema_version":p.schema_version,"mix_buses":p.mix_buses,"session_id":p.session_id,"revision":p.revision,"dirty":p.dirty,"sample_rate":p.sample_rate,"timeline":p.timeline.public(),"transport":transport(!inspect),"tracks":tracks});
+        let mut v = json!({"name":p.name,"schema_version":p.schema_version,"mix_buses":p.mix_buses,"session_id":p.session_id,"revision":p.revision,"dirty":p.dirty,"sample_rate":p.sample_rate,"timeline":p.timeline.public(),"transport":transport(!inspect),"tracks":tracks});
         if let Some(version) = p.required_version() {
             v["minimum_app_version"] = json!(version);
         }
@@ -1154,13 +1183,14 @@ impl Engine {
                     None
                 };
                 let path = state::absolute(Path::new(string(q, "path")?))?;
-                let d = audio_io::decode(
-                    &path,
-                    p.sample_rate,
+                let remaining = p.tracks.iter().flat_map(|t| &t.audio_regions).try_fold(
                     audio_io::MAX_AUDIO_FRAMES,
-                    None,
-                    &mut 0,
+                    |left, region| {
+                        left.checked_sub(audio_io::decode_frames(region, p.sample_rate)?)
+                            .ok_or_else(|| "audio_budget_exceeded".to_owned())
+                    },
                 )?;
+                let d = audio_io::decode(&path, p.sample_rate, remaining, None, &mut 0)?;
                 let position = optional_int(
                     q,
                     "position_samples",
@@ -1273,7 +1303,9 @@ impl Engine {
                 self.catalog.refresh()?;
                 let p = self.project()?;
                 let ids = export_track_ids(p, q)?;
-                if ids.is_some() && (op == "export_stem" || q.get("track_id").is_some()) {
+                if q.get("track_ids").is_some()
+                    && (op == "export_stem" || q.get("track_id").is_some())
+                {
                     return err("invalid_track_ids");
                 }
                 let (start, end, tail) = renderer::range(p, q)?;
