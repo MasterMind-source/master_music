@@ -452,15 +452,14 @@
 .ptc-setting input::after {content:"";display:block;width:14px;height:14px;border-radius:50%;background:var(--bg-canvas);box-shadow:0 1px 2px var(--shadow-medium)}
 .ptc-setting input:checked::after {transform:translateX(13px)}
 
-.creation-mode-pill[data-creation-mode=guided],
-.creation-mode-pill[data-creation-mode=blueprint] {
+.creation-mode-pill[data-creation-mode=guided] {
   background:var(--bg-hover);
   color:var(--ink);
   font-weight:500;
 }
 .blueprint-panel {
   margin:0 0 10px;
-  padding:8px 10px;
+  padding:4px 6px;
   border:1px solid var(--bg-hover);
   border-radius:6px;
   background:var(--bg-sidebar);
@@ -468,9 +467,19 @@
 .blueprint-header {
   display:flex;
   align-items:center;
-  justify-content:space-between;
-  gap:8px;
+  flex-wrap:wrap;
+  gap:4px;
 }
+.blueprint-enable {
+  display:inline-flex;
+  align-items:center;
+  gap:5px;
+  margin-left:auto;
+  padding:3px 6px;
+  font-size:12px;
+  cursor:pointer;
+}
+.blueprint-enable input {margin:0;accent-color:var(--accent);cursor:pointer}
 .blueprint-toggle {
   display:inline-flex;
   align-items:center;

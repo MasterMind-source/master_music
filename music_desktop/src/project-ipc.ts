@@ -714,6 +714,8 @@ export function installProjects(
         throw Error("此对话正在运行");
       }
       const preferences = (args[5] ?? {}) as TurnPreferences;
+      // ChatService resolves the creation budget from this mode, the request and continuation history.
+      // Keep the token cap host-owned so ordinary edits in guided mode retain their edit budget.
       const creationMode = checkedCreationMode(preferences.creationMode);
       const skills = checkedSkills(preferences.skills);
       if (preferences.ptc !== undefined && typeof preferences.ptc !== "boolean") throw Error("PTC 设置无效");

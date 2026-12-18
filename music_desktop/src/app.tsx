@@ -58,9 +58,10 @@ type Task = {
   modelPick?: ModelPick;
   placeholder?: boolean;
   chatMode?: "edit"|"ask";
-  creationMode?: CreationMode | "blueprint";
+  creationMode?: CreationMode;
   creationModes?: Record<number, CreationMode>;
   blueprint?: BlueprintDraft;
+  blueprintEnabled?: boolean;
   blueprintOpen?: boolean;
   archived?: boolean;
   pinned?: boolean;
@@ -98,6 +99,7 @@ const emptyTask = (projectId = defaultProject.id): Task => ({
 });
 
 type Workspace = { projects: Project[]; tasks: Task[]; active: string };
+type SavedTask = Omit<Task, "creationMode"> & { creationMode?: CreationMode | "blueprint" };
 
 function loadWorkspace(): Workspace {
   const fallback: Workspace = {
@@ -108,8 +110,12 @@ function loadWorkspace(): Workspace {
   try {
     const saved = JSON.parse(localStorage.getItem(workspaceKey) ?? "null");
     if (saved?.projects?.length && saved.tasks?.length)
-      return { ...saved, tasks: (saved as Workspace).tasks.map(t => ({
-        ...t, queue: t.queue?.map(item => ({
+      return { ...saved, tasks: saved.tasks.map((t: SavedTask): Task => ({
+        ...t,
+        // Earlier workspaces stored an enabled Direct blueprint as a third UI mode.
+        creationMode: t.creationMode === "blueprint" ? "direct" : t.creationMode,
+        blueprintEnabled: t.blueprintEnabled ?? t.creationMode === "blueprint",
+        queue: t.queue?.map(item => ({
           ...item, confirmSend: true, steering: false,
           selection: item.selection ? { ...item.selection, verify: true } : undefined,
         })),
@@ -788,15 +794,15 @@ function App() {
   const editorRange = activeEditorScope?.selection.bar_range;
   const needsEditorTrack = task.chatMode !== "ask" && !activeEditorScope && isSelectedGainTarget(gainTarget(draft)?.[1]);
   const creationMode = task.creationMode ?? "direct";
-  const turnMode = creationMode === "guided" ? "guided" : "direct";
-  const composerPrompt = creationMode === "blueprint"
+  const useBlueprint = task.blueprintEnabled && !draft.trimStart().startsWith("/");
+  const composerPrompt = useBlueprint
     ? compileBlueprintPrompt(task.blueprint ?? {}, draft) : draft;
   function submitComposer() {
-    if (send(composerPrompt) && creationMode === "blueprint" && !composerPrompt.trimStart().startsWith("/"))
+    if (send(composerPrompt) && useBlueprint)
       patch({ blueprintOpen: false, blueprint: {} });
   }
   function send(prompt: string, priority = false, selection: EditorSelection | null = activeEditorScope?.selection ?? null,
-    originalReadOnly = false, mode: CreationMode = turnMode) {
+    originalReadOnly = false, mode: CreationMode = creationMode) {
     const readOnly = originalReadOnly || task.chatMode === "ask";
     const message = prompt.trim();
     if (!message || locked || task.archived) return;
@@ -2229,7 +2235,7 @@ function App() {
               </span> : <span role="status">先在编曲台选中要调整的音轨。</span>}
               {needsEditorTrack && workspaceView === "chat" && <button type="button" onClick={openStudio}>选音轨</button>}
             </div>}
-            {creationMode === "blueprint" && (() => {
+            {(() => {
               const filledCount = (Object.keys(blueprintFields) as (keyof BlueprintDraft)[])
                 .filter(field => !!task.blueprint?.[field]?.trim()).length;
               return (
@@ -2238,9 +2244,14 @@ function App() {
                     <button type="button" className="blueprint-toggle" aria-expanded={task.blueprintOpen === true} onClick={() => patch({ blueprintOpen: !task.blueprintOpen })}>
                       <Icon name="layers" size={14} />
                       <span>{task.blueprintOpen ? "收起蓝图" : "展开蓝图"}</span>
-                      <small>{filledCount ? `已填 ${filledCount} 项` : "全部可选，留空由模型自主决定"}</small>
+                      <small>{filledCount ? `已填 ${filledCount} 项` : "全部可选"}</small>
                       <Icon name={task.blueprintOpen ? "up" : "down"} size={12} />
                     </button>
+                    <label className="blueprint-enable">
+                      <input type="checkbox" role="switch" checked={!!task.blueprintEnabled}
+                        onChange={e => patch({ blueprintEnabled: e.target.checked })} />
+                      启用蓝图
+                    </label>
                     {filledCount > 0 && (
                       <button
                         type="button"
@@ -2394,10 +2405,10 @@ function App() {
               ref={composer}
               aria-label="创作想法"
               placeholder={
-                creationMode === "guided"
-                  ? "描述灵感或想表达的画面，助手会先追问关键音乐细节并解释不同选择的听感效果…"
-                  : creationMode === "blueprint"
-                    ? "可补充自由创作说明，或直接填写上方专业蓝图后按 Enter 发送…"
+                task.blueprintEnabled
+                  ? "已启用蓝图，可补充创作想法，或直接发送已填内容…"
+                  : creationMode === "guided"
+                    ? "描述想听到的音乐，方向不清楚时可一起选，也可以直接开始…"
                     : "描述你想创作的音乐，输入 / 查看命令…"
               }
               value={draft}
@@ -2532,16 +2543,14 @@ function App() {
                 </select>
               </label>
               <label className="assistant-mode creation-mode-pill" data-creation-mode={creationMode}>
-                <Icon name={creationMode === "blueprint" ? "layers" : "compose"} size={14}/>
-                <span aria-hidden="true">{creationMode === "guided" ? "引导追问" : creationMode === "blueprint" ? "专业蓝图" : "自由直写"}</span>
+                <Icon name="compose" size={14}/>
+                <span aria-hidden="true">{creationMode === "guided" ? "引导追问" : "自由直写"}</span>
                 <Icon name="down" size={11}/>
                 <select className="creation-mode" aria-label="创作模式" value={creationMode} onChange={e => {
-                  const value = e.target.value as Task["creationMode"];
-                  patch({ creationMode: value, blueprintOpen: value === "blueprint" });
+                  patch({ creationMode: e.target.value as CreationMode });
                 }}>
                   <option value="direct">自由直写</option>
                   <option value="guided">引导追问</option>
-                  <option value="blueprint">专业蓝图</option>
                 </select>
               </label>
               <SkillPopover

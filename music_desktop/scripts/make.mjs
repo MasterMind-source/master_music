@@ -52,6 +52,7 @@ Local music composition workbench with the Lite audio engine.
 %install
 mkdir -p "%{buildroot}/usr/lib/%{name}" "%{buildroot}/usr/bin" "%{buildroot}/usr/share/applications"
 cp -a "$DESKTOP_PACKAGE_DIR/." "%{buildroot}/usr/lib/%{name}/"
+chmod 0755 "%{buildroot}/usr/lib/%{name}"
 ln -s ../lib/%{name}/%{name} "%{buildroot}/usr/bin/%{name}"
 cat >"%{buildroot}/usr/share/applications/%{name}.desktop" <<'ENTRY'
 [Desktop Entry]

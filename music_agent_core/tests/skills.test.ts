@@ -204,7 +204,7 @@ test("a batch with a nested skill load is rejected before capability dispatch", 
   assert.equal(result.error_code, "skill_not_supported_in_batch");
 });
 
-test("20 official skills fit the index and survive folding intact, references require explicit selection", t => {
+test("20 official skills keep the pure implicit catalog at 2055 B and survive folding intact, references require explicit selection", t => {
   const { project, user } = fixture(t);
   const root = join(import.meta.dirname, "../skills");
   const details = createSkillStore(root, project, user).details();
@@ -212,7 +212,7 @@ test("20 official skills fit the index and survive folding intact, references re
   for (const family of ["piano", "genre"])
     assert.equal(details.filter(s => s.id.startsWith("ref-" + family + "-")).length, 5);
   const catalog = createTurnSkills(details, "写一首古典吉他曲和钢琴赋格");
-  assert.ok(Buffer.byteLength(catalog.context) <= 2344);
+  assert.equal(Buffer.byteLength(catalog.context, "utf8"), 2055);
   assert.equal(catalog.refs().length, 0);
   const mix = createTurnSkills(details, "$clean-mixing-spatial");
   assert.match(mix.context, /stem_audit.*预审计/s);

@@ -2024,32 +2024,111 @@ app.once("browser-window-created", (_event, win) => {
         await gesture(".effort-scale input",12,12,highX-12,0);
         await wait("document.querySelector('.effort-scale input').getAttribute('aria-valuetext')==='高'");
         await screenshot("desktop-conversation-reasoning.png");keyPress("Escape");await wait("!document.querySelector('.model-panel:popover-open')");
-        if(studioOpen) {await js("document.querySelector('[title=编曲时间线]').click()");await wait("!!document.querySelector('.studio')")}
-        await switchCreation("blueprint");
+        assert.deepEqual(await js("Array.from(document.querySelector('.creation-mode').options, o => o.value)"), ["direct", "guided"]);
         const blueprintToggle = "document.querySelector('.blueprint-toggle')";
+        const enabled = "document.querySelector('.blueprint-enable input').checked";
+        const expanded = blueprintToggle + ".getAttribute('aria-expanded') === 'true'";
+        const blueprintSize = win.getContentSize();
+        // Close the floating navigation drawer before interacting with the narrow composer.
+        const sidebarOpen = await js("!!document.querySelector('.desktop-shell > nav')");
+        if (sidebarOpen) await toggleSidebar();
+        await wait("!document.querySelector('.desktop-shell > nav')");
+        resizeWindow(820, 600);
+        await wait("innerWidth === 820 && innerHeight === 600 && document.querySelector('main').dataset.workspaceView === 'chat'");
+        assert.equal(await js(enabled), false);
+        await gesture(".blueprint-toggle", 15, 10, 0, 0);
+        await wait(expanded);
+        assert.equal(await js(enabled), false);
         const selectBlueprint = (label, value) => js(`(() => {
           const select = document.querySelector('select[aria-label="${label}"]');
           select.value = ${JSON.stringify(value)};
           select.dispatchEvent(new Event('change', { bubbles: true }));
         })()`);
-        const sendBlueprint = async (message) => {
+        const sendBlueprint = async (message, mode, staysOpen = false) => {
           const reply = JSON.stringify("并行回复 " + (streamTurns + 1));
-          await js("document.querySelector('[aria-label=发送]').click()");
+          await gesture(".submit-turn", 15, 15, 0, 0);
           await wait(`!document.querySelector('.working-card') && [...document.querySelectorAll('.assistant [aria-live]')].some(el => el.textContent === ${reply})`);
           assert.ok(await js(`[...document.querySelectorAll('.user-turn p')].some(p => p.textContent === ${JSON.stringify(message)})`));
-          assert.equal(await js(blueprintToggle + ".getAttribute('aria-expanded')"), "false");
+          assert.equal(await js(expanded), staysOpen);
           assert.equal(requests.at(-1).at(-1).content[0].text, message);
-          assert.doesNotMatch(systemPrompts.at(-1), /引导追问模式/);
+          assert.equal(systemPrompts.at(-1).includes("引导追问模式"), mode === "guided");
         };
-        await wait(blueprintToggle + "?.getAttribute('aria-expanded') === 'true'");
+        await switchCreation("guided");
         await selectBlueprint("主音", "D");
         await wait("document.querySelector('[aria-label=主音]').value === 'D'");
         await selectBlueprint("调式", "多利亚");
         await editValue("[...document.querySelectorAll('.blueprint-fields label')].find(e => e.textContent.includes('主奏乐器')).querySelector('input')", "大提琴");
-        await sendBlueprint("创作蓝图\n\n- 调式与主音：D 多利亚\n- 主奏乐器：大提琴");
+        // An expanded, disabled draft must neither enable Send nor leak into a free-text turn.
+        assert.ok(await js("document.querySelector('.submit-turn').disabled"));
+        await gesture(".blueprint-enable", 12, 10, 0, 0);
+        await wait(enabled + " && !document.querySelector('.submit-turn').disabled");
+        await wait(docked);
+
+        // 820×600: only the 32vh fieldset scrolls. Hit-test every row, including the last.
+        const layout = await js(`(() => {
+          const get = selector => document.querySelector(selector);
+          const fields = get('.blueprint-fields');
+          const rect = el => el.getBoundingClientRect();
+          const visible = el => {
+            const r = rect(el);
+            return r.width > 0 && r.height > 0 && r.left >= 0 && r.right <= innerWidth &&
+              r.top >= 0 && r.bottom <= innerHeight && el.scrollWidth <= el.clientWidth;
+          };
+          const clickable = el => {
+            const r = rect(el);
+            return !el.disabled && el.contains(document.elementFromPoint(r.x + r.width/2, r.y + r.height/2));
+          };
+          const rows = [...fields.querySelectorAll(':scope > label, :scope > .blueprint-field-group')];
+          const controls = [...fields.querySelectorAll('input, select')];
+          const reachable = controls.every(el => {
+            el.scrollIntoView({block:'nearest'});
+            const r = rect(el), box = rect(fields);
+            return r.top >= box.top && r.bottom <= box.bottom && r.left >= box.left && r.right <= box.right && clickable(el);
+          });
+          const surrounding = ['.blueprint-toggle', '.blueprint-clear', '.blueprint-enable input',
+            '[aria-label=创作想法]', '.composer-plus', '.creation-mode', '[aria-label=助手编辑权限]', '.model-trigger', '.submit-turn'].map(get);
+          const blocks = ['.work > header', '.work > article', '.blueprint-header', '.blueprint-fields',
+            '[aria-label=创作想法]', '.work > form > footer', '.composer-hint'].map(get);
+          const separated = blocks.every((el, i) => !i || rect(blocks[i-1]).bottom <= rect(el).top);
+          return {
+            viewport: [innerWidth, innerHeight], height: rect(fields).height, rows: rows.length,
+            scrollable: getComputedStyle(fields).overflowY === 'auto' && fields.scrollTop > 0 &&
+              fields.scrollTop + fields.clientHeight >= fields.scrollHeight - 3,
+            contained: [document.documentElement, get('.work > form'), get('.blueprint-panel'), ...blocks].every(visible) &&
+              document.documentElement.scrollHeight <= innerHeight,
+            separated, reachable, clickable: surrounding.every(clickable),
+          };
+        })()`);
+        assert.deepEqual(layout, { viewport: [820,600], height: 192, rows: 11, scrollable: true,
+          contained: true, separated: true, reachable: true, clickable: true });
+        await screenshot("desktop-blueprint-820x600.png");
+        await gesture(".blueprint-fields label:last-child input", 12, 10, 0, 0);
+        await wait("document.activeElement.matches('.blueprint-fields label:last-child input')");
+        await gesture(".blueprint-enable", 12, 10, 0, 0);
+        await wait("!" + enabled + " && document.querySelector('.submit-turn').disabled");
+        await gesture("[aria-label=创作想法]", 10, 12, 0, 0);
+        await wait("document.activeElement === " + composerInput);
+        await draft("先听听想法");
+        await sendBlueprint("先听听想法", "guided", true);
+        await gesture(".blueprint-enable", 12, 10, 0, 0);
+        await wait(enabled);
+        await gesture(".blueprint-toggle", 15, 10, 0, 0);
+        await wait("!(" + expanded + ") && " + enabled);
+        await gesture(".blueprint-enable", 12, 10, 0, 0);
+        await wait("!" + enabled + " && document.querySelector('.submit-turn').disabled");
+        await gesture(".blueprint-enable", 12, 10, 0, 0);
+        await wait(enabled + " && !document.querySelector('.submit-turn').disabled");
+        await sendBlueprint("创作蓝图\n\n- 调式与主音：D 多利亚\n- 主奏乐器：大提琴", "guided");
+
+        resizeWindow(...blueprintSize);
+        await wait("innerWidth >= 900");
+        if (sidebarOpen) await toggleSidebar();
+        if(studioOpen) {await js("document.querySelector('[title=编曲时间线]').click()");await wait("!!document.querySelector('.studio')")}
 
         await js(blueprintToggle + ".click()");
-        await wait(blueprintToggle + ".getAttribute('aria-expanded') === 'true'");
+        await wait(expanded);
+        await switchCreation("direct");
+        await wait(expanded + " && " + enabled);
         await selectBlueprint("调式", "__custom__");
         await selectBlueprint("拍号", "__custom__");
         const customKey = "document.querySelector('[aria-label=自定义调式与主音]')";
@@ -2057,8 +2136,8 @@ app.once("browser-window-created", (_event, win) => {
         await wait(`!!${customKey} && !!${customMeter}`);
         await editValue(customKey, "E 弗拉门戈调式");
         await editValue(customMeter, "11/8");
-        await sendBlueprint("创作蓝图\n\n- 调式与主音：E 弗拉门戈调式\n- 拍号：11/8");
-        await switchCreation("direct");
+        await sendBlueprint("创作蓝图\n\n- 调式与主音：E 弗拉门戈调式\n- 拍号：11/8", "direct");
+        await js("document.querySelector('.blueprint-enable input').click()");
         await openModels();await click("管理模型连接…");
         assert.ok(temperatures.some((temperature, i) => temperature === 0.35 && modelCalls[i][0] === "studio-local"));
         await wait("!!document.querySelector('dialog[open]')");

@@ -146,3 +146,17 @@ test("lock guidance distinguishes all six conflict kinds, with a safe fallback",
   assert.deepEqual(lockGuidance({}), lockGuidance());
   assert.match(lockGuidance().reason, /锁定/);
 });
+
+test("32 long Chinese names cannot push active Returns out of the 6144-byte audit", async () => {
+  const { objectiveAudit } = await import("../src/mix-evidence.ts");
+  const tracks = Array.from({ length: 32 }, (_, i) => ({ track_id: "t" + i, name: "交响乐队伴奏声部".repeat(40) + i }));
+  const stems = [...tracks.map(({ track_id }) => ({ track_id, kind: "midi" })),
+    { track_id: "mute", kind: "return", muted: true },
+    { track_id: "reverb", kind: "return" }, { track_id: "delay", kind: "return", muted: false }];
+  const result = objectiveAudit({ render_tail_mode: "zero_tail", master_audio: { ebu_r128: {} }, stems }, tracks);
+  assert.deepEqual(result.stems.slice(0, 2).map(s => s.track_id), ["reverb", "delay"]);
+  assert.equal(result.omitted_count, stems.length - result.stems.length);
+  assert.ok(result.omitted_count > 0);
+  assert.ok(Buffer.byteLength(JSON.stringify(result)) <= 6144);
+  assert.equal(stems[0].track_id, "t0");
+});

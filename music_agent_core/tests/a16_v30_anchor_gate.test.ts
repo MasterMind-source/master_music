@@ -194,8 +194,8 @@ test("A16 half-open MIDI, CC, copy and arranger ranges invalidate only Anchor ov
       expected_revision: 7, operation_id: "accompaniment", section_id: "anchor" }, { section_ids: ["anchor"] }, true],
     ["music_arrange", { action: "apply_arranger_stage", stage: "glue", arranger_id: "jazz_combo",
       expected_revision: 7, operation_id: "glue", section_id: "later" }, { section_ids: ["later"] }, false],
-    ["music_revise", { action: "range_replace", start_bar: 3, end_bar: 5 }, {}, true],
-    ["music_revise", { action: "range_replace", start_bar: 4, end_bar: 6 }, {}, false],
+    ["music_revise", { action: "range_replace", track_id: "strings", start_bar: 3, end_bar: 5 }, {}, true],
+    ["music_revise", { action: "range_replace", track_id: "strings", start_bar: 4, end_bar: 6 }, {}, false],
   ] as const) {
     const { memory, call } = harness(memoryWithGate().setRoleMap({ strings: "strings" }));
     const result = await call(tool, params, { ...body, revision: 8 });

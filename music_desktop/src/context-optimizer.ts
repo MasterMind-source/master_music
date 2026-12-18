@@ -1,5 +1,5 @@
 import { scoreMetadata } from "./score-budget.ts";
-import { needsRecovery } from "../../music_agent_core/index.ts";
+import { foldHistoricalToolMessages, needsRecovery } from "../../music_agent_core/index.ts";
 import {
   compactHistory as compactChatHistory,
   foldCompletedTurns as foldCompletedChatTurns,
@@ -77,17 +77,17 @@ export function compactBatchReceipt(body: Record<string, unknown>, budget = TOOL
     const { index } = step;
     const ids = Object.fromEntries(["track_id", "clip_id", "region_id", "fragment_id", "checkpoint_id"].flatMap(key =>
       typeof response[key] === "string" ? [[key, response[key].slice(0, 256)]] : []));
-    return { ...compactSteps.get(index), ...ids, index, score_ref: response.score_ref, error_code: response.error_code, status: response.status ?? (response.error_code ? "failed" : "succeeded"),
+    return { ...compactSteps.get(index), ...ids, index, note_diagnostics: response.note_diagnostics, score_ref: response.score_ref, error_code: response.error_code, status: response.status ?? (response.error_code ? "failed" : "succeeded"),
       ...(Array.isArray(response.steps) ? { batch: compactBatchReceipt(response, budget) } : response.batch ? { batch: response.batch } : {}) };
   });
-  const essential = { status: body.status, revision: body.revision, step_count: steps.length, ...evidence };
+  const essential = { status: body.status, note_diagnostics: body.note_diagnostics, revision: body.revision, step_count: steps.length, ...evidence };
   const full = { ...details, ...essential, steps: stepDetails };
   if (Buffer.byteLength(JSON.stringify(full)) <= budget) return full;
   // IDs and state indexes stay together even when they alone exceed a soft context target.
   return { ...essential, error_code: details.error_code, recovery_hint: details.recovery_hint, payload_truncated: true,
-    steps: stepDetails.flatMap(({ index, status, track_id, clip_id, region_id, fragment_id, checkpoint_id, batch, score_ref, error_code }) =>
-      score_ref || error_code || track_id || clip_id || region_id || fragment_id || checkpoint_id || batch
-        ? [{ index, status, score_ref, error_code, track_id, clip_id, region_id, fragment_id, checkpoint_id, batch }] : []) };
+    steps: stepDetails.flatMap(({ index, status, track_id, clip_id, region_id, fragment_id, checkpoint_id, batch, score_ref, error_code, note_diagnostics }) =>
+      note_diagnostics || score_ref || error_code || track_id || clip_id || region_id || fragment_id || checkpoint_id || batch
+        ? [{ index, status, score_ref, error_code, note_diagnostics, track_id, clip_id, region_id, fragment_id, checkpoint_id, batch }] : []) };
 }
 
 function shortenBatch(message: HistoryMessage, budget: number) {
@@ -120,6 +120,25 @@ function preserveBatchReceipts(source: HistoryMessage[], folded: HistoryMessage[
     if (scoreMetadata(original)) return shortenToolResult(original, 256);
     return original.toolName === "music_batch" ? shortenBatch(original, 256) : message;
   });
+}
+
+// Only pass results to the historical folder: live assistant arguments and
+// reasoning signatures must still match the calls. Keep two whole steps,
+// including every parallel result, even when the latest step is small.
+export function emergencyToolResults(current: HistoryMessage[]) {
+  let steps = 0;
+  const stale: HistoryMessage[] = [];
+  for (let i = current.length - 1; i >= 0; i--) {
+    const entry = current[i];
+    if (entry.role === "user") break;
+    if (entry.role === "assistant") steps++;
+    if (steps < 2 || entry.role !== "toolResult" || !entry.toolCallId || entry.isError ||
+        entry.toolName === "music_skill") continue;
+    stale.push(entry);
+  }
+  const folded = foldHistoricalToolMessages(stale, { keepRecentToolTurns: 0, maxSummaryChars: 128 });
+  return preserveBatchReceipts(stale, folded.messages).filter((entry, i) =>
+    entry !== stale[i] && JSON.stringify(entry).length < JSON.stringify(stale[i]).length);
 }
 
 export function foldOlderTurns(messages: HistoryMessage[], keep: number) {

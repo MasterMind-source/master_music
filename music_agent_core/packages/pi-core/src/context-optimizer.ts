@@ -1,3 +1,4 @@
+import { technicalAuditFlags } from "../../music-domain/src/section-planner.ts";
 import { redactAudioReading } from "../../runtime-core/src/audio-reference.ts";
 import { redactSecretsAndHostPaths } from "../../runtime-core/src/security.ts";
 
@@ -133,6 +134,49 @@ function compactSoundCatalog(payload: Record<string, unknown>): Record<string, u
   };
 }
 
+export function isMidiWrite(tool: string, action: unknown): boolean {
+  return ["music_revise", "music_midi_edit", "music_midi_range_replace", "midi_edit", "midi_range_replace"].includes(tool) ||
+    tool === "music_arrange" && ["edit_midi", "copy_section", "apply_arranger_stage", "adjust_velocity",
+      "apply_bass_preview", "expand_chords"].includes(String(action));
+}
+
+// A write may include a legacy inline analysis. Only project the mutation receipt.
+export function midiWriteReceipt(payload: Record<string, unknown>): Record<string, unknown> {
+  const result = pickDefined(payload, [
+    "op", "action", "status", "session_id", "operation_id", "revision", "source_revision", "engine_revision",
+    "project_revision", "candidate_revision", "staged", "undoable", "idempotent_hit", "idempotent_replay", "no_op_reason",
+    "track_id", "track_ids", "effective_track_ids", "excluded_track_ids", "clip_id", "section_ids", "stage", "arranger_id",
+    "start_bar", "end_bar", "start_beat", "end_beat", "dst_start_bar", "dst_end_bar", "src_start_bar", "src_end_bar",
+    "locked_tracks", "locked_track_ids", "protection_passed", "protection_diff", "partial_failure", "technical_errors",
+    "technical_anomalies", "boundary_notes_skipped", "notes_clamped", "clipped_overhang_count", "sustain_closed_tracks",
+    "omitted_unmapped_accents", "notes_written", "cc_written", "changed_notes",
+    "notes_changed", "generated_notes", "copied_notes", "transformed_notes", "generated_cc", "lifted_count", ...ERROR_KEYS,
+  ]);
+  for (const key of ["range", "written_range", "effective_range"]) {
+    if (payload[key]) result[key] = summarizeFields(payload[key], ["start_bar", "end_bar", "start_beat", "end_beat", "start_seconds", "end_seconds"]);
+  }
+  const deltas = ["added", "removed", "updated"];
+  Object.assign(result, summarizeFields(payload, deltas));
+  if (payload.engine) result.engine = summarizeFields(payload.engine, deltas);
+  if (Array.isArray(payload.tracks_updated)) result.tracks_updated = payload.tracks_updated.map(row =>
+    summarizeFields(row, ["track_id", "notes_written", "cc_written", "copied_notes"]));
+  for (const key of ["technical_flags", "flag_codes", "blocking_flags"]) {
+    const flags = payload[key];
+    if (!Array.isArray(flags)) continue;
+    const failures = technicalAuditFlags(flags);
+    if (failures.length) result[key] = failures;
+  }
+  if (Array.isArray(payload.diagnostic_flags)) {
+    const errors = payload.diagnostic_flags.filter(flag => flag?.severity === "error");
+    if (errors.length) result.diagnostic_flags = errors;
+  }
+  if (Array.isArray(payload.warnings)) {
+    const warnings = payload.warnings.filter(w => w?.severity === "error" || typeof w === "string" && w.includes("overhanging note"));
+    if (warnings.length) result.warnings = warnings;
+  }
+  return result;
+}
+
 function compactBatchPayload(payload: Record<string, unknown>): Record<string, unknown> {
   const steps = Array.isArray(payload.steps) ? payload.steps : [];
   const compactSteps = steps.map((step: any, idx: number) => {
@@ -141,6 +185,11 @@ function compactBatchPayload(payload: Record<string, unknown>): Record<string, u
       index: step?.index ?? idx,
       status: resp.status ?? (resp.error_code ? "failed" : "succeeded"),
     };
+    if (Array.isArray(resp.steps) && resp.steps.some(s => s?.response)) return { ...out, ...compactBatchPayload(resp) };
+    if (isMidiWrite(String(resp.op ?? step?.op), resp.action ?? step?.action) || resp.written_range || resp.effective_range ||
+        resp.protection_passed !== undefined && resp.track_id !== undefined) {
+      return { ...out, ...midiWriteReceipt(resp) };
+    }
     for (const k of [
       "op",
       "action",
@@ -149,6 +198,7 @@ function compactBatchPayload(payload: Record<string, unknown>): Record<string, u
       "revision",
       "added",
       "removed",
+      "note_diagnostics",
       "note_count",
       "cc_count",
       "artifact",
@@ -173,7 +223,7 @@ function compactBatchPayload(payload: Record<string, unknown>): Record<string, u
       "lifted_count",
       "generated_notes",
       "bpm",
-      "section_flow", "texture_contrast", "midi_after_sections", "motif_comparison", "phrase_review",
+      "section_flow", "texture_contrast", "midi_after_sections", "motif_comparison",
       "stem_count", "score_ref",
       "restored",
       "flag_codes",
@@ -192,7 +242,23 @@ function compactBatchPayload(payload: Record<string, unknown>): Record<string, u
     ]) {
       if (resp[k] !== undefined) out[k] = resp[k];
     }
+    if (resp.op === "music_analyze" || step?.op === "music_analyze" || resp.analyzed_bars !== undefined || resp.section_count !== undefined) {
+      Object.assign(out, pickDefined(resp, ["phrase_review", "technical_flags", "macro_metrics"]));
+    }
     if (resp.report_kind === "sound_capabilities") Object.assign(out, compactSound(resp));
+    else if (Array.isArray(resp.resources)) {
+      const { sound_catalog, ...page } = compactSound(resp);
+      Object.assign(out, page, { resources: sound_catalog }, pickDefined(resp, ["offset", "limit", "total", "cursor", "next_cursor"]));
+    } else if (Array.isArray(resp.matches) || (Array.isArray(resp.candidates) && resp.ambiguous !== undefined)) {
+      Object.assign(out, pickDefined(resp, ["query", "match_count", "total", "offset", "limit", "next_offset",
+        "catalog_revision", "resolution", "ambiguous", "fallback", "matched_presets", "next_preset_offset"]));
+      if (Array.isArray(resp.candidates)) out.candidates = resp.candidates.map(candidate =>
+        pickDefined(candidate, ["sound_id", "display_name", "name", "availability", "resource_digest"]));
+      if (Array.isArray(resp.matches)) out.matches = resp.matches.map(match => pickDefined(match, [
+        "sound_id", "name", "display_name", "format", "availability", "resource_digest", "fallback", "fallback_sound_id",
+        "preset_count", "matched_preset_count", "matched_presets", "next_preset_offset",
+      ]));
+    }
     if (Array.isArray(resp.diagnostic_flags)) {
       out.diagnostic_flags = resp.diagnostic_flags.map((f: any) => ({
         code: f?.code,
@@ -232,8 +298,7 @@ function compactBatchPayload(payload: Record<string, unknown>): Record<string, u
     return out;
   });
   return {
-    ...(payload.status !== undefined ? { status: payload.status } : {}),
-    ...(payload.revision !== undefined ? { revision: payload.revision } : {}),
+    ...pickDefined(payload, ["status", "revision", "session_id", "locked_tracks", "staged", "candidate_revision", "protection_passed"]),
     ...(payload.partial_failure !== undefined ? { partial_failure: payload.partial_failure } : {}),
     ...(payload.failed_step_index !== undefined ? { failed_step_index: payload.failed_step_index } : {}),
     ...(payload.recovery_hint !== undefined ? { recovery_hint: payload.recovery_hint } : {}),
@@ -401,7 +466,7 @@ const ANALYZE_KEYS = [
     "crest_factor_db", "dynamic_range_db", "clipped_samples", "has_clipping", "non_silent",
     "silent_ratio", "silent_segments", "stereo_balance_db", "coarse_spectrum_energy",
     "timeline", "analyzed_bars", "track_count", "total_notes", "total_cc", "tracks",
-    "register_overlaps", "low_end_crowding", "measured_facts", "profile", "technical_flags",
+    "phrase_review", "register_overlaps", "low_end_crowding", "measured_facts", "profile", "technical_flags",
     "section_flow", "texture_contrast", "midi_after_sections", "motif_comparison", "session_id", "revision", "section_count", "wav_analyzed", "macro_metrics", "diagnostic_flags", "flag_codes", "thresholds_used", "lead_checks",
     "error_code", "error_category", "recovery_condition", "recovery_hint", "stems", "low_frequency_pairs", "mid_masking_hotspots", "section_loudness",
     ...AUDIO_METRIC_KEYS, ...MIDI_METRIC_KEYS, ...ANALYSIS_EVIDENCE_KEYS,
@@ -441,7 +506,7 @@ const TOOL_PAYLOAD_KEYS: Readonly<Record<string, readonly string[]>> = {
   analyze_midi: MIDI_ANALYSIS_KEYS,
 };
 
-const ERROR_KEYS = ["error_code", "error_category", "error", "retryable", "rollback_status", "recovery_hint", "recovery_condition", "locks", "next_action", "steering_hint", "loop_guard_triggered", "current_revision"];
+const ERROR_KEYS = ["note_diagnostics", "error_code", "error_category", "error", "retryable", "rollback_status", "recovery_hint", "recovery_condition", "locks", "next_action", "steering_hint", "loop_guard_triggered", "current_revision"];
 const DROP_HEAVY_PAYLOAD = new Set([
   "music_sound", "music_sound_catalog", "sound_catalog", "music_arrange", "music_revise",
   "music_midi_edit", "midi_edit", "music_midi_range_replace", "midi_range_replace",
@@ -570,8 +635,12 @@ export function compactToolPayload(toolName: string, payload: Record<string, unk
   if (toolName === "music_analyze" && payload.report_kind === "audio_reading") return compactAudioReadingReport(payload);
   const compact = Object.hasOwn(TOOL_PAYLOAD_COMPACTORS, toolName) ? TOOL_PAYLOAD_COMPACTORS[toolName] : undefined;
   const keys = Object.hasOwn(TOOL_PAYLOAD_KEYS, toolName) ? TOOL_PAYLOAD_KEYS[toolName] : undefined;
-  const result = compact ? compact(payload) : keys ? pickDefined(payload, keys) : compactGeneric(toolName, payload);
-  Object.assign(result, pickDefined(payload, [...ERROR_KEYS, "phrase_review"]));
+  const write = isMidiWrite(toolName, payload.action) || toolName === "music_arrange" &&
+    (payload.written_range !== undefined || payload.effective_range !== undefined || payload.phrase_review !== undefined);
+  const result = write && !payload.error_code ? midiWriteReceipt(payload) :
+    compact ? compact(payload) : keys ? pickDefined(payload, keys) : compactGeneric(toolName, payload);
+  if (DROP_HEAVY_PAYLOAD.has(toolName) && result.phrase_review !== undefined) delete result.phrase_review;
+  Object.assign(result, pickDefined(payload, ERROR_KEYS));
   const clean = redactSecretsAndHostPaths(result) as Record<string, unknown>;
   const budget = 24 * 1024;
   const size = () => Buffer.byteLength(JSON.stringify(clean), "utf8");
@@ -584,6 +653,8 @@ export function compactToolPayload(toolName: string, payload: Record<string, unk
       ...summarizeFields(row, ["track_id", "track_name", "name", "kind", "role", "note_count", "cc_count", "status",
         "peak_dbfs", "rms_dbfs", "crest_factor_db", "phase_correlation", "dynamic_range_db", "k_weighted_lufs", "spectral_centroid_hz", "start_bar", "end_bar"]),
       ...pickDefined(row, ["automation_summary", "mix"]),
+      ...(row?.note_evidence && { note_evidence: pickDefined(row.note_evidence,
+        ["applicable", "reason", "anomaly_count", "below_threshold"]) }),
       ...(Array.isArray(row?.clips) ? { clips: row.clips.slice(0, 4),
         ...(row.clips.length > 4 ? { omitted_clips: row.clips.length - 4 } : {}) } : {}),
     }));
@@ -594,7 +665,17 @@ export function compactToolPayload(toolName: string, payload: Record<string, unk
     const keys = Object.keys(clean).filter(key => key !== "payload_truncated");
     keys.sort((a, b) => Number(priority.has(a)) - Number(priority.has(b)) ||
       Buffer.byteLength(JSON.stringify(clean[b])) - Buffer.byteLength(JSON.stringify(clean[a])));
-    delete clean[keys[0]!];
+    const key = keys[0]!;
+    // Only shrink an explicit analysis when its review would otherwise be dropped.
+    const review = clean.phrase_review as Record<string, unknown> | undefined;
+    if (key === "phrase_review" && review?.structural_repetition && (!priority.has(key) || Object.keys(review).length > 1)) {
+      // Even the lock list may exceed the budget. Fall back to the fact alone in that case.
+      clean[key] = priority.has(key) ? { structural_repetition: review.structural_repetition }
+        : pickDefined(review, ["session_id", "revision", "locked_tracks", "structural_repetition"]);
+      priority.add(key);
+      continue;
+    }
+    delete clean[key];
   }
   return clean;
 }

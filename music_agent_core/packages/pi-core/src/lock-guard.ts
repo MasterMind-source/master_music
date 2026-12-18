@@ -59,15 +59,27 @@ function transitionAllowsRole(kind: string, role: string): boolean {
   return role !== "drums";
 }
 
+export class InvalidTimeRange extends Error {}
+
+// Mirror Integration's rangeUnit before any lock shortcut, including replay
+// and batches with no active locks. Unbounded scopes are valid for other tools.
+function mutationUnit(params: Record<string, unknown>, paired = false) {
+  const units = ["bar", "beat", "seconds", "sec"].filter(unit =>
+    params[`start_${unit}`] !== undefined || params[`end_${unit}`] !== undefined);
+  if (units.length > 1) throw new InvalidTimeRange("mixed_time_units");
+  const unit = units[0];
+  if (paired && (!unit || !validBarRange(params[`start_${unit}`], params[`end_${unit}`])))
+    throw new InvalidTimeRange("invalid_half_open_range");
+  return unit;
+}
+
 export function resolveMutationBarRange(params: Record<string, unknown>, beatsPerBar: number, bpm: number) {
+  const unit = mutationUnit(params);
   const barAt = (boundary: "start" | "end", fallback: number): number => {
-    const seconds = params[`${boundary}_seconds`];
-    const beats = params[`${boundary}_beat`];
-    const bars = params[`${boundary}_bar`];
-    if (typeof seconds === "number") return seconds * bpm / 60 / beatsPerBar;
-    if (typeof beats === "number") return beats / beatsPerBar;
-    if (typeof bars === "number") return bars;
-    return fallback;
+    const value = params[`${boundary}_${unit}`];
+    if (typeof value !== "number") return fallback;
+    if (unit === "seconds" || unit === "sec") return value * bpm / 60 / beatsPerBar;
+    return unit === "beat" ? value / beatsPerBar : value;
   };
   return { startBar: barAt("start", 0), endBar: barAt("end", Infinity) };
 }
@@ -271,6 +283,8 @@ function checkSingleMutationLock(
   params: Record<string, unknown>,
   dependencies?: Dependencies,
 ): LockViolationResult | undefined {
+  const isRevision = toolName === "music_revise" || toolName === "music_midi_range_replace";
+  const unit = mutationUnit(params, isRevision);
   if (projectIndependentOperation(toolName, params)) return undefined;
   const snap = memory.snapshot();
   if (dependencies && needsRouting(toolName, params) && !isMixMutation(toolName, params)) {
@@ -400,7 +414,7 @@ function checkSingleMutationLock(
   }
 
   let target: string | undefined;
-  if (toolName === "music_revise" || toolName === "music_midi_range_replace" || toolName === "music_midi_edit") {
+  if (isRevision || toolName === "music_midi_edit") {
     target = typeof params.track_id === "string" ? params.track_id : "all";
   } else if (toolName === "music_arrange" && ["edit_midi", "expand_chords", "adjust_velocity", "apply_bass_preview"].includes(action)) {
     target = typeof params.track_id === "string" ? params.track_id : "all";
@@ -412,11 +426,9 @@ function checkSingleMutationLock(
     return undefined;
   }
 
-  const { startBar, endBar } = snap.variable_tempo && (params.start_seconds !== undefined || params.end_seconds !== undefined)
+  const { startBar, endBar } = snap.variable_tempo && (unit === "seconds" || unit === "sec")
     ? { startBar: 0, endBar: Infinity } : resolveMutationBarRange(params, beatsPerBar, snap.bpm);
-  const performanceEdit = toolName === "music_revise" && ["strum", "velocity_curve", "groove_shift"].includes(action);
-  const pitchBendRange = action === "pitch_bend_curve" || params.pitch_bend !== undefined &&
-    (toolName === "music_revise" || toolName === "music_midi_range_replace");
+  const pitchBendRange = action === "pitch_bend_curve" || params.pitch_bend !== undefined && isRevision;
   const ranges: Array<[number, number, boolean?]> =
     pitchBendRange ? [[Math.round(startBar * beatsPerBar * 1920) / 1920 / beatsPerBar, Infinity]] :
     toolName === "music_midi_edit" || action === "edit_midi" ? midiEventRanges(params, beatsPerBar) :
@@ -425,11 +437,15 @@ function checkSingleMutationLock(
   for (const [start, end, point] of ranges) {
     if (!point && end <= start) continue;
     const locks = [...memory.findOverlappingLocks(target, start, end, point)];
-    if ((performanceEdit || pitchBendRange || params.pitch_bend !== undefined) && snap.track_roles[target] === undefined) {
+    const role = Object.hasOwn(snap.track_roles, target) ? snap.track_roles[target]?.trim().toLowerCase() : undefined;
+    if ((isRevision || params.pitch_bend !== undefined) && (!role || role === "unknown")) {
       // An unresolved track can still belong to a locked role.
       for (const lock of snap.locked_scopes) {
-        if (!locks.includes(lock) && !Object.hasOwn(snap.track_roles, lock.target) &&
-            start < lock.end_bar && end > lock.start_bar) locks.push(lock);
+        // A role and a track can share a name. Only a distinct track ID
+        // proves that the unresolved target cannot be covered by this lock.
+        const possibleRole = !Object.hasOwn(snap.track_roles, lock.target) ||
+          Object.values(snap.track_roles).some(value => value.toLowerCase() === lock.target.toLowerCase());
+        if (!locks.includes(lock) && possibleRole && start < lock.end_bar && end > lock.start_bar) locks.push(lock);
       }
     }
     if (locks.length) return { blocked: true, tool: toolName, target, start_bar: start, end_bar: end === Infinity ? Math.max(...locks.map((lock) => lock.end_bar)) : end, locks };

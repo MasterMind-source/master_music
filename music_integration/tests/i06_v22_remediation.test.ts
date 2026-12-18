@@ -211,7 +211,10 @@ test('I06-4: Real engine E2E — concurrent EngineAdapter calls, no-duplicate ra
     });
     assertNoHostLeaks(preview, 'open-session preview');
     assert.equal(preview.non_silent, true);
-    assert.equal(preview.artifact, 'previews/in_session.wav');
+    assert.match(preview.artifact, /^artifacts\/preview-[a-f0-9-]+\.wav$/);
+    const audio = await svc.invoke('music_analyze', { mode: 'audio', artifact: preview.artifact });
+    assert.equal(audio.artifact, preview.artifact);
+    assert.equal(audio.non_silent, true);
 
     // Verify main project session is completely intact after preview
     const sumAfterPreview = await svc.invoke('music_inspect', { view: 'summary', include_notes: true });

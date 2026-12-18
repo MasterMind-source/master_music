@@ -270,7 +270,7 @@ async function capture({ app, win, js, resizeWindow }) {
     await shot("05-workspace", "!!document.querySelector('.result-actions .direct-play:enabled') && !!document.querySelector('.result-actions .listen-controls button:enabled')");
 
     await select(".run-trigger");
-    await shot("06-run-ledger", "document.querySelectorAll('.turn-budget progress').length === 3 && !!document.querySelector('.run-timeline li') && /r\\d+/.test(document.querySelector('.resume-point')?.textContent)");
+    await shot("06-run-ledger", "document.querySelectorAll('.turn-budget progress').length === 2 && !!document.querySelector('.run-timeline li') && /r\\d+/.test(document.querySelector('.resume-point')?.textContent)");
     await select("[aria-label=关闭运行记录]");
 
     refining = true;

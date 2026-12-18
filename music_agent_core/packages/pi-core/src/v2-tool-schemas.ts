@@ -18,6 +18,29 @@ export type V2MusicToolName = (typeof V2_MUSIC_TOOL_NAMES)[number];
 const MIDI_UUID = { type: "string", pattern: "^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$" };
 const MIDI_HASH = { type: "string", pattern: "^[a-f0-9]{64}$" };
 
+const REVISE_ID = { type: "string", minLength: 1, pattern: "\\S" };
+
+// Keep the flat tool surface while limiting options to the actions that consume them.
+const reviseOptionGroups = [
+  [["range_replace"], ["notes", "cc", "control_changes", "pitch_bend"]],
+  [["range_replace", "pitch_bend_curve"], ["clip_id"]],
+  [["pitch_bend_curve"], ["pitch_bend_points"]],
+  [["pitch_bend_curve", "cc_envelope", "reharmonize"], ["channel"]],
+  [["connect_phrase"], ["breath_after"]],
+  [["humanize"], ["timing_jitter_beats", "velocity_jitter", "seed", "strum_beats", "shared_pocket"]],
+  [["swing"], ["swing_ratio", "grid_beats"]],
+  [["transpose"], ["semitones", "skip_drums"]],
+  [["transpose", "reharmonize", "demud"], ["min_pitch", "max_pitch"]],
+  [["demud"], ["min_mud_pitch", "lift_semitones"]],
+  [["double_octave"], ["octave_shift", "velocity_scale"]],
+  [["reharmonize"], ["chords", "pattern", "beats_per_chord", "velocity"]],
+  [["cc_envelope"], ["controller", "start_value", "end_value", "curve", "step_beats", "steps"]],
+  [["cc_envelope", "velocity_curve"], ["shape"]],
+  [["velocity_curve"], ["start_velocity", "end_velocity"]],
+  [["strum"], ["direction", "spread_beats", "spread_ms", "velocity_taper"]],
+  [["groove_shift"], ["shift_beats", "shift_ms", "pitches"]],
+] as const;
+
 const NOTE_ITEM_SCHEMA = {
   type: "object",
   required: ["pitch", "start", "length", "velocity"],
@@ -100,9 +123,9 @@ export const v2ToolDescriptions: Record<V2MusicToolName, string> = {
   music_arrange:
     "Build and rearrange tracks in place. Outside music_batch, preview_midi reads a task staged_ref and source_sha256. Re-preview after changing track_indexes, timeline_policy (keep, or apply on an empty project) or trim_leading_silence. For import_midi echo these fields, preview_id and expected_revision with a fresh UUID v4 import_id. Retry a lost response with identical arguments. After undo start a new import. For desktop_edit set track_id at the top, edit_action=apply, edit_steps=[{op:clip_notes,clip_id,notes}]. Only send changed notes. Updating requires action=update, note_id, pitch, start (clip source beats), length, velocity inside EACH note. Use action=delete with note_id to remove. For undo/redo send edit_steps=[] and current expected_revision. For relative note velocity on one MIDI track, use adjust_velocity with track_id, zero-based half-open start_bar/end_bar and signed integer velocity_delta. Confirm the track and section before editing. Actions include rearrange_with_style (style_recipe, confirmed source_skeleton, skeleton_confirmed=true, optional allow_lead_swing). Arrangement layers accept learned arranger IDs. Only explicit top-level flags authorize mix writes. apply_soundbox_mix opts into recipe pan, calibrate_band into stem calibration (optional balance_from_bundle_id). allow_effects and allow_automation permit FX and automation changes independently. Master FX require allow_master plus allow_effects and recipe opt-in. References grant no permissions. Always preserve locked Lead exactly unless that explicit flag is authorized. Other actions create tracks, edit MIDI (pitch_bend accepts beat, signed value, optional channel and clip_id, project beats within one clip on clipped tracks), setup blueprints, apply transitions and arranger stages. For copy_section, list the exact track_ids, even for a whole-section copy. Omit replace_target unless the user specified merge (false) or replace (true). If the destination is occupied and no choice was given, ask before editing.",
   music_revise:
-    "Protected local MIDI revision with 7-scope diff verification. Actions: connect_phrase (lengthen only suitable releases in an explicitly connected monophonic phrase, preserve breaths via breath_after onset beats, requires expected_revision), range_replace (notes/cc/pitch_bend), pitch_bend_curve (undoable, pitch_bend_points with increasing positions from 0 to 1 and signed values -8192 to 8191, optional channel and clip_id, project beats within one clip on clipped tracks), humanize (timing_jitter_beats/velocity_jitter/seed, shared_pocket=true for common onset jitter across tracks), swing (swing_ratio), transpose (semitones), reharmonize (chords/pattern/beats_per_chord/min_pitch/max_pitch/velocity), demud (min_mud_pitch/lift_semitones), double_octave (octave_shift/velocity_scale), cc_envelope (controller/start_value/end_value/step_beats/shape). Lite undoable flat MIDI and Clip actions: strum (direction, spread_beats or spread_ms, optional velocity_taper), velocity_curve (shape, start_velocity/end_velocity; arch uses start as baseline and end as peak), groove_shift (shift_beats or shift_ms, optional pitches). Always pass track_id and a paired bar, beat, or seconds range.",
+    "Protected local MIDI revision with 7-scope diff verification. Actions: connect_phrase (lengthen only suitable releases in an explicitly connected monophonic phrase, preserve breaths via breath_after onset beats, requires expected_revision and bar or beat range), range_replace (notes/cc/pitch_bend), pitch_bend_curve (undoable, pitch_bend_points with increasing positions from 0 to 1 and signed values -8192 to 8191, optional channel and clip_id, project beats within one clip on clipped tracks), humanize (timing_jitter_beats/velocity_jitter/strum_beats/seed, shared_pocket=true for common onset jitter across tracks), swing (swing_ratio/grid_beats), transpose (semitones/min_pitch/max_pitch/skip_drums), reharmonize (chords/pattern/beats_per_chord/min_pitch/max_pitch/velocity), demud (lift by lift_semitones repeatedly below min_mud_pitch, capped by max_pitch), double_octave (octave_shift/velocity_scale), cc_envelope (controller/start_value/end_value/step_beats/shape, default linear, 2..128 points, last value at last grid point before range end, legacy curve and steps are alternatives to shape and step_beats). Lite undoable flat MIDI and Clip actions: strum (direction, spread_beats or spread_ms, optional velocity_taper), velocity_curve (shape, start_velocity/end_velocity; arch/swell use start as baseline and end as peak, fade_out aliases diminuendo), groove_shift (shift_beats or shift_ms, optional pitches). Always pass track_id and a paired bar, beat, or seconds range.",
   music_mix:
-    "Change the mix only when the user requests an edit. For advice or hypothetical changes, use the supplied snapshot or inspect. volume_db is an absolute gain; for a relative change, apply the delta to the current gain. Lite update automation patches only the named gain_db, pan or cc lane (CC keyed by controller and channel). Empty points clears that lane. From the first gain or pan point onward, automation overrides the static setting. Actions: update (track_id + volume_db/pan/mute/solo/effect/automation), apply_style_mix (style_id), mix_composite (tracks, sends, returns, sidechains, master, dsp). Omitted fields stay unchanged. Supplied lists replace the whole scope. track_id accepts a track ID or \"master\". Schema 2.0 with mix_v022_fx_v1 allows track-only input_trim_db (-24..24 dB) and compressor blend (0..1). Use effect.params for update and effects[].parameters for mix_composite. Lite supports multi-parameter effects: eq (hp_freq, lp_freq, and six bands), reverb (blend, room_size, damping, pre_delay_ms), compressor, limiter, delay (time_ms, feedback, hp_freq, lp_freq, ping_pong, blend), saturation (Schema 2.0, Master Music 0.2.1+, drive_db, tone_db, output_db, blend), and stereo chorus (rate_hz, depth_ms, feedback, width, blend).",
+    "Change the mix only when the user requests an edit. For advice or hypothetical changes, use the supplied snapshot or inspect. volume_db is an absolute gain; for a relative change, apply the delta to the current gain. Automation is only supported by update on MIDI/audio tracks, never on master or master_bus. Lite update automation patches only the named gain_db, pan or cc lane (CC keyed by controller and channel). Empty points clears that lane. From the first gain or pan point onward, automation overrides the static setting. Actions: update (track_id + volume_db/pan/mute/solo/effect/automation), apply_style_mix (style_id), mix_composite (tracks, sends, returns, sidechains, master, dsp). Omitted fields stay unchanged. Supplied lists replace the whole scope. track_id accepts a track ID or \"master\". Schema 2.0 with mix_v022_fx_v1 allows track-only input_trim_db (-24..24 dB) and compressor blend (0..1). Use effect.params for update and effects[].parameters for mix_composite. Lite supports multi-parameter effects: eq (hp_freq, lp_freq, and six bands), reverb (blend, room_size, damping, pre_delay_ms), compressor, limiter, delay (time_ms, feedback, hp_freq, lp_freq, ping_pong, blend), saturation (Schema 2.0, Master Music 0.2.1+, drive_db, tone_db, output_db, blend), and stereo chorus (rate_hz, depth_ms, feedback, width, blend).",
   music_audition_render:
     "Control realtime transport audition and export WAV/stems/MIDI. Actions: audition (transport_action: play/pause/stop/seek/loop/status), export_wav (artifact + optional range), export_stem (track_id + artifact), export_all_stems (directory), export_midi (artifact).",
   music_analyze:
@@ -509,22 +532,25 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
         type: "string",
         enum: ["range_replace", "pitch_bend_curve", "connect_phrase", "humanize", "strum", "velocity_curve", "groove_shift", "swing", "transpose", "reharmonize", "demud", "double_octave", "cc_envelope"],
       },
-      session_id: { type: "string" },
+      session_id: REVISE_ID,
       pitch_bend_points: { type: "array", minItems: 2, maxItems: 128, items: {
         type: "object", required: ["position", "value"], additionalProperties: false,
         properties: { position: { type: "number", minimum: 0, maximum: 1 },
           value: { type: "integer", minimum: -8192, maximum: 8191 } },
       } },
       breath_after: { type:"array", maxItems:128, items:{type:"number",minimum:0} },
-      track_id: { type: "string", minLength: 1 },
+      track_id: REVISE_ID,
       start_bar: { type: "number", minimum: 0 },
       end_bar: { type: "number", exclusiveMinimum: 0 },
       start_beat: { type: "number", minimum: 0 },
       end_beat: { type: "number", exclusiveMinimum: 0 },
-      notes: { type: "array", items: NOTE_ITEM_SCHEMA },
+      notes: { type: "array", items: { ...NOTE_ITEM_SCHEMA, additionalProperties: false,
+        properties: { ...NOTE_ITEM_SCHEMA.properties, pitch: { type: "integer", minimum: 0, maximum: 127 },
+          velocity: { type: "integer", minimum: 1, maximum: 127 } } } },
       cc: { type: "array", items: CC_ITEM_SCHEMA },
+      control_changes: { type: "array", items: CC_ITEM_SCHEMA },
       pitch_bend: PITCH_BEND_ARRAY_SCHEMA,
-      clip_id: { type: "string" },
+      clip_id: REVISE_ID,
       direction: { type: "string", enum: ["down", "up", "alternate"] },
       spread_beats: { type: "number", minimum: 0, maximum: 1 },
       spread_ms: { type: "number", minimum: 0, maximum: 500 },
@@ -536,13 +562,18 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
       pitches: { type: "array", maxItems: 128, items: { type: "integer", minimum: 0, maximum: 127 } },
       start_seconds: { type: "number", minimum: 0 },
       end_seconds: { type: "number", exclusiveMinimum: 0 },
+      start_sec: { type: "number", minimum: 0 },
+      end_sec: { type: "number", exclusiveMinimum: 0 },
       shared_pocket: { type: "boolean" },
-      timing_jitter_beats: { type: "number", minimum: 0 },
-      velocity_jitter: { type: "number", minimum: 0 },
-      seed: { type: "integer" },
-      swing_ratio: { type: "number", minimum: 0, maximum: 0.45 },
+      timing_jitter_beats: { type: "number", minimum: 0, maximum: 0.15, default: 0.025 },
+      velocity_jitter: { type: "number", minimum: 0, maximum: 30, default: 8 },
+      strum_beats: { type: "number", minimum: 0, maximum: 0.08 },
+      seed: { type: "integer", default: 20261201 },
+      grid_beats: { type: "number", exclusiveMinimum: 0, default: 0.5 },
+      skip_drums: { type: "boolean" },
+      swing_ratio: { type: "number", minimum: 0, maximum: 0.35, default: 0.16 },
       semitones: { type: "integer", minimum: -36, maximum: 36 },
-      chords: { type: "array", items: { type: "string" } },
+      chords: { type: "array", minItems: 1, items: { type: "string", minLength: 1 } },
       pattern: { type: "string", enum: ["block", "arpeggio", "syncopated"] },
       beats_per_chord: { type: "number", exclusiveMinimum: 0 },
       min_pitch: { type: "integer", minimum: 0, maximum: 127 },
@@ -555,13 +586,36 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
       controller: { type: "integer", minimum: 0, maximum: 127 },
       start_value: { type: "integer", minimum: 0, maximum: 127 },
       end_value: { type: "integer", minimum: 0, maximum: 127 },
+      curve: { type: "string", enum: ["linear", "crescendo", "decrescendo", "swell"] },
+      steps: { type: "integer", minimum: 2, maximum: 128 },
       step_beats: { type: "number", exclusiveMinimum: 0 },
       shape: { type: "string", enum: ["linear", "swell", "fade_out", "arch", "crescendo", "diminuendo"] },
       channel: { type: "integer", minimum: 0, maximum: 15 },
       expected_revision: { type: "integer", minimum: 0 },
-      operation_id: { type: "string" },
+      operation_id: REVISE_ID,
     },
-    additionalProperties: true,
+    allOf: [
+      ...reviseOptionGroups.map(([actions, fields]) => ({
+        if: { anyOf: fields.map(field => ({ required: [field] })) },
+        then: { properties: { action: { enum: actions } } },
+      })),
+      { oneOf: ["bar", "beat", "seconds", "sec"].map(unit => ({ required: [`start_${unit}`, `end_${unit}`] })) },
+      ...["bar", "beat", "seconds", "sec"].map(unit => ({
+        if: { anyOf: [{ required: [`start_${unit}`] }, { required: [`end_${unit}`] }] },
+        then: { required: [`start_${unit}`, `end_${unit}`] },
+      })),
+      ...[["shape", "curve"], ["step_beats", "steps"], ["cc", "control_changes"], ["min_pitch", "min_mud_pitch"]]
+        .map(required => ({ not: { required } })),
+      ...[["transpose", "semitones"], ["reharmonize", "chords"], ["pitch_bend_curve", "pitch_bend_points"]]
+        .map(([action, field]) => ({ if: { properties: { action: { const: action } } }, then: { required: [field] } })),
+      { if: { properties: { action: { const: "connect_phrase" } } },
+        then: { required: ["expected_revision"], anyOf: [{ required: ["start_bar"] }, { required: ["start_beat"] }] } },
+      ...[["strum", "spread"], ["groove_shift", "shift"]].map(([action, key]) => ({
+        if: { properties: { action: { const: action } } },
+        then: { oneOf: [{ required: [key + "_ms"] }, { required: [key + "_beats"] }] },
+      })),
+    ],
+    additionalProperties: false,
   },
   music_mix: {
     type: "object",

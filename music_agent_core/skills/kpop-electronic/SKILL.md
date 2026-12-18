@@ -8,13 +8,13 @@ allow_implicit_invocation: true
 
 # K-Pop 与现代电子流行编曲
 
-现代 K-Pop 与电子流行的魅力在于**抓耳的鼓组与低音 Pocket、利落的切分和弦 Stab、极简洗脑的 Hook 动机以及 Drop 前后的剧烈能量反差**——最忌讳把编曲写成“铺满 16 分音符单音琶音的复古游戏配乐（Game OST / Chiptune 感）”。
+现代 K-Pop 与电子流行的魅力在于**抓耳的鼓组与低音 Pocket、利落的切分和弦 Stab、极简洗脑的 Hook 动机或段落间的能量反差**——最忌讳把编曲写成“铺满 16 分音符单音琶音的复古游戏配乐（Game OST / Chiptune 感）”。
 
-## 1. 强反差段落结构与高效编排
-- **极简抓耳的 Intro / Verse**：以干净的切分鼓点 + 弹性 Synth Bass + 短促电钢/钢琴和弦 Stab 切入，留出大量静默呼吸空间，把最厚重的 Sub Bass 与宽广 Warm Pad 留到副歌/Drop。
-- **Pre-Chorus 抬升张力**：抽掉底鼓，让电钢/舞曲钢琴与宽广 Warm Pad 撑起和声张力，用上升乐句、`music_arrange(apply_transition)` 的 `cc11_swell` 与最后一拍的 `mute_drop`（瞬间静默停拍）制造下落前的失重悬念。
-- **Chorus / Drop 干脆爆发**：第一拍底鼓、808/Sub Bass、切分和弦 Stab 与洗脑 Hook 齐发；Hook 旋律贵在**短促、高辨识度、有明确休止符呼吸**，绝不用连绵不断的 16 分音符游戏式跑动琶音塞满全曲。
-- **模块化铺曲（严防漏掉轨道与混音）**：先精心写好每个段落（Intro/Verse/Pre-Chorus/Chorus/Bridge）的 4–8 小节核心律动与和声，再用 `music_arrange(copy_section)` 铺展重复段落并做局部变奏；**确保鼓、贝斯、和弦键盘/钢琴、暖铺底 Pad、Hook 主奏五层职责完整落地**，留足余量完成混音精修。
+## 1. 可选的段落对比手法
+- **极简抓耳的 Intro / Verse**：可从切分鼓点、弹性 Synth Bass 或短促和弦 Stab 中挑一个切入，在空拍里安排回应。
+- **Pre-Chorus 抬升张力**：可抽掉底鼓，让电钢/舞曲钢琴与宽广 Warm Pad 撑起和声张力，用上升乐句、`music_arrange(apply_transition)` 的 `cc11_swell` 与最后一拍的 `mute_drop`（瞬间静默停拍）制造下落前的失重悬念。
+- **Chorus / Drop 的落点**：可以让 Hook 抢在重拍前露头，让 808 在底鼓之后接答，也可以省去 Drop，只留近耳的旋律。短促的切分与休止能让 Hook 更鲜明。
+- **乐句与配器**：让动机的长短和律动决定段落长度。按听感取舍声部，鼓和贝斯也能独立撑起一段，和弦、Pad 或主奏可交替出现。重复段落可用 `music_arrange(copy_section)` 原样复现或局部变奏。
 
 ## 2. 鼓组、贝斯与和声咬合
 - **核对现代鼓映射与强 Pocket**：写现代电子鼓前，务必先用 `music_sound(capabilities)` 查明 `key_labels` 与各件单音特性。以**扎实的底鼓（Kick）+ 2、4 拍清脆干脆的军鼓/拍手（Snare/Clap）+ 带强弱切分的闭/开踩镲（Hi-Hat）**构成核心驱动，切忌整套鼓等力度平推。

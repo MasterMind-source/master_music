@@ -1,13 +1,13 @@
 # Master Music 安装包与素材来源
 
-[下载表](../README.md#下载与开始)对应 [发布清单](../scripts/release_assets.py)中的 `v0.2.3-beta`，四个平台安装包的版本均为 `0.2.3`。混音功能见[图文手册](USER_MANUAL.md#4-编曲混音与导出)。安装包版本、工程最低版本和工程 Schema 分别核对。
+[下载表](../README.md#下载与开始)对应 [发布清单](../scripts/release_assets.py)中的 `v0.2.4`，四个平台安装包的版本均为 `0.2.4`。混音功能见[图文手册](USER_MANUAL.md#4-编曲混音与导出)。安装包版本、工程最低版本和工程 Schema 分别核对。
 
 ## 核对安装包与运行资源
 
-- 下载后按预发行页的 `SHA256SUMS.txt` 核对安装包文件本身。GitHub Actions 外层归档摘要只用于传输校验。Windows CI 归档另含 `windows-manifest.json`，记录文件名、版本、架构、AppId、安装包和运行时清单的 SHA-256。
+- 下载后按发布页的 `SHA256SUMS.txt` 核对安装包文件本身。GitHub Actions 外层归档摘要只用于传输校验。Windows CI 归档另含 `windows-manifest.json`，记录文件名、版本、架构、AppId、安装包和运行时清单的 SHA-256。
 - 桌面运行时使用 [Electron 44.12.2](https://github.com/electron/electron/releases/tag/v44.12.2)，版本见[桌面依赖](../music_desktop/package.json)。安装后的 `resources/runtime/runtime-manifest.json` 记录运行资源、技能摘要与 JavaScript 组件。
-- [官方技能摘要清单](../music_desktop/scripts/skill-resources.mjs)按 0.2.0、0.2.1、0.2.2、0.2.3 分别固定 20 份技能。0.2.3 与 0.2.2 的内容摘要一致。0.2.2 相对 0.2.1 更新了[清透混音技能](../music_agent_core/skills/clean-mixing-spatial/SKILL.md)，下方 10 份参考曲风的原始 MIDI 摘要与技能文件摘要用途不同。
-- Windows 的[原位升级示例](../music_desktop/README.md#测试与打包)覆盖 0.2.2 到 0.2.3。验收时按版本核对技能，检查 Schema 1.0 夹具和含效果器、发送、返回和锁轨的 2.0 工程能否重开并离线渲染出非静音音频，同时比对工程和 `music_invariants.json` 的长度和摘要。
+- [官方技能摘要清单](../music_desktop/scripts/skill-resources.mjs)为 0.2.0 至 0.2.4 的每个版本分别固定 20 份技能。0.2.4 更新了 [C-Pop 抒情](../music_agent_core/skills/cpop-ballad/SKILL.md)和 [K-Pop 电子](../music_agent_core/skills/kpop-electronic/SKILL.md)两份技能的摘要。下方 10 份参考曲风的原始 MIDI 摘要与技能文件摘要用途不同。
+- Windows 的[原位升级示例](../music_desktop/README.md#测试与打包)覆盖 0.2.2 到 0.2.4。验收时按版本核对技能，检查 Schema 1.0 夹具和含效果器、发送、返回和锁轨的 2.0 工程能否重开并离线渲染出非静音音频，同时比对工程和 `music_invariants.json` 的长度和摘要。
 
 ## 工程兼容性
 

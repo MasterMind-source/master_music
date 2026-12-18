@@ -562,6 +562,7 @@ export async function openTask(
     input: Record<string, unknown>,
     revision?: number,
   ) => unwrap(invoke(tool, input, revision));
+  let projectRef = "";
   async function attach(ref: string) {
     bassPreview = undefined;
     if (!isWorkspaceRelativePath(ref)) throw Error("invalid_project_ref");
@@ -587,6 +588,7 @@ export async function openTask(
     head = { project_revision: attached.revision, engine_revision: attached.engine_revision };
     await transactions.reconcile(attached);
     memory.reconcileDiskSession(attached.session_id, attached.revision);
+    projectRef = ref;
     // Reopen verifies the on-disk identity even when an autosaved edit is still marked dirty.
     resumePoint = { revision: attached.project_revision, engine: attached.engine_revision, source: "disk" };
     ledger.record("desktop", generation, "reopen", opened.session_id, { stage: "reopen", status: "succeeded",
@@ -627,7 +629,6 @@ export async function openTask(
       if (e.code === "ENOENT") return "";
       throw e;
     });
-    let projectRef = ref;
     if (ref) {
       await attach(ref);
     } else {
@@ -790,8 +791,9 @@ export async function openTask(
     }
   }
 
-  async function artifact(relativePath: string, suffix: string) {
-    const file = await artifactPath(relativePath, suffix);
+  async function artifact(relativePath: string, suffix: string, project?: string) {
+    const file = await artifactPath(project ? join(project, relativePath) : relativePath, suffix);
+    if (project && !file.startsWith(join(root, project) + sep)) throw Error("invalid_artifact");
     if ((await stat(file)).size > 32 * 1024 * 1024) throw Error("invalid_artifact");
     return new Uint8Array(await readFile(file));
   }
@@ -837,9 +839,9 @@ export async function openTask(
       action: "preview",
       ...binding,
       duration_seconds: duration,
-      artifact: "previews/desktop-instrument.wav",
     });
-    return artifact(out.artifact, ".wav");
+    if (!isWorkspaceRelativePath(projectRef) || !isWorkspaceRelativePath(out.artifact)) throw Error("invalid_artifact");
+    return artifact(out.artifact, ".wav", projectRef);
   }
   async function invokeAgentTool(name: string, params: Record<string, unknown>, revision?: number, context?: AgentCall) {
     if (usesBassPreview(name, params)) return {
@@ -1027,6 +1029,7 @@ export async function openTask(
     const { bpm, numerator, denominator } = s.timeline;
     return {
       revision: s.revision as number,
+      dirty: s.dirty,
       session_id: s.session_id as string,
       bpm,
       timeline: { bpm, numerator, denominator,

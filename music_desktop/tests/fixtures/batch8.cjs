@@ -229,8 +229,9 @@ module.exports = async function batch8({ win, js, wait, click, inputValue, resiz
     await wait("!!document.querySelector('.result-actions .direct-play:enabled')");
     await bounds(".result-actions");
     await press(".run-trigger");
-    await wait("document.querySelectorAll('.turn-budget progress').length===3 && !!document.querySelector('.run-timeline li')");
-    assert.deepEqual(await js("[...document.querySelectorAll('.turn-budget progress')].map(e=>e.max)"), [180000,256,180000]);
+    await wait("document.querySelectorAll('.turn-budget progress').length===2 && !!document.querySelector('.run-timeline li')");
+    assert.match(await js("document.querySelector('.turn-budget label b').textContent"), /^累计 [\d,]+$/);
+    assert.deepEqual(await js("[...document.querySelectorAll('.turn-budget progress')].map(e=>e.max)"), [256,600000]);
     assert.ok(await js("[...document.querySelectorAll('.turn-budget progress')].every(e=>e.value>0)"));
     assert.match(await js("document.querySelector('.resume-point').textContent"), /r\d+/);
     assert.match(await js("document.querySelector('.run-timeline ol').textContent"), /工程操作成功\d+ msr\d+.*e\d+/);

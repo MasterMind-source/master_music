@@ -8,7 +8,7 @@ import { mkdtemp, readFile, readdir, rm, mkdir, stat, writeFile } from "node:fs/
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { verifiedSkills } from "./skill-resources.mjs";
+import { bundledSkillVersion, verifiedSkills } from "./skill-resources.mjs";
 import { promisify } from "node:util";
 const exe = process.argv[2] || process.env.DESKTOP_EXECUTABLE;
 if (!exe) throw Error("Pass the installed application executable");
@@ -72,7 +72,7 @@ async function verifyRuntime() {
     required.add("decoders/ffprobe" + suffix);
     required.add("decoders/LICENSE.txt");
   }
-  const version = seed ? "0.2.2" : "0.2.3";
+  const version = seed ? "0.2.2" : bundledSkillVersion;
   const skills = await verifiedSkills(path.join(runtime, "skills"), version);
   console.log(`PASS: ${version} verified ${skills.size} official skill SHA-256 pins.`);
   for (const id of skills.keys()) required.add(`skills/${id}/SKILL.md`);

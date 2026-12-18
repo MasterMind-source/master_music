@@ -4,6 +4,7 @@ import { appendRecord, CorruptSegment, digest, encodeRecord, readSegment, SEGMEN
 
 const fields = ["task_id", "run_id", "turn_id", "step_id", "call_id", "operation_id"] as const;
 const counts = ["duration_ms", "input_tokens", "output_tokens", "tool_calls", "cache_hits", "elapsed_ms",
+  "uncached_input_tokens", "cache_read_tokens", "cache_write_tokens", "reasoning_tokens",
   "project_revision_before", "project_revision_after", "engine_revision_before", "engine_revision_after"] as const;
 const hashes = ["artifact_sha256", "checkpoint_ref", "diagnostic_id"] as const;
 const stages = ["turn", "request_sent", "headers", "first_event", "streaming", "settled", "usage", "tool", "integration", "reopen",

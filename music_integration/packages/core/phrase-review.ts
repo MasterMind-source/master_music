@@ -1,5 +1,5 @@
 import { phraseConnection } from './phrase-connection.js';
-import type { ControlChange, Note, SessionSummary, TrackSummary } from './contracts.js';
+import type { ControlChange, Note, SessionSummary, Timeline, TrackSummary } from './contracts.js';
 import { leadRests } from './arranger-phrasing.js';
 import { barsToBeats, beatsPerBar, validateTimeline } from './time.js';
 import { barAt } from './transport.js';
@@ -173,6 +173,63 @@ function compareRegisters(left: Register[], right: Register[]) {
     overlap_ratio: round(weightedOverlap / shared), median_pitch_delta: median?.[0] ?? 0 };
 }
 
+function structuralRepetition(timeline: Timeline, tracks: Map<string, TrackSummary>, trackIds: string[],
+  groups: Map<string, Event[]>, from: number, to: number) {
+  const epsilon = 1e-6; // Beat arithmetic only. Do not quantize the performance.
+  let best: { track_id: string; bars: [number, number, number]; notes: number; velocity_delta: number } | undefined;
+  for (const track_id of trackIds) {
+    const group = groups.get(track_id);
+    if (!group || group.length < 4) continue;
+    const track = tracks.get(track_id)!;
+    const channel = (n: Note) => n.channel ?? track.channel ?? track.sound_binding?.midi_channel ?? 0;
+    // Only index occupied bars. A meter change can cut the preceding bar short.
+    const bars = new Map<number, { start: number; width: number; notes: Note[] }>();
+    for (const { note } of group) {
+      if (note.start < from) continue;
+      const bar = barAt(timeline, note.start);
+      let cell = bars.get(bar);
+      if (!cell) {
+        const start = barsToBeats(timeline, bar), end = barsToBeats(timeline, bar + 1);
+        if (start < from || end > to) continue;
+        let width = beatsPerBar(timeline);
+        for (const meter of timeline.meter_map ?? []) {
+          if (meter.beat > start) break;
+          width = meter.numerator * 4 / meter.denominator;
+        }
+        if (Math.abs(end - start - width) > epsilon) continue;
+        cell = { start, width, notes: [] };
+        bars.set(bar, cell);
+      }
+      cell.notes.push(note);
+    }
+    // Canonical order also pairs shuffled chord tones and duplicate pitches one-to-one.
+    for (const { notes } of bars.values()) notes.sort((a, b) =>
+      channel(a) - channel(b) || a.pitch - b.pitch || a.start - b.start || a.length - b.length || a.velocity - b.velocity);
+    for (const span of [8, 4, 2]) {
+      if (best && span <= best.bars[1] - best.bars[0]) break;
+      candidate: for (const start of bars.keys()) {
+        let notes = 0, delta: number | undefined;
+        for (let i = 0; i < span; i++) {
+          const a = bars.get(start + i), b = bars.get(start + span + i);
+          if (!a || !b || a.width !== b.width || a.notes.length !== b.notes.length) continue candidate;
+          for (const [j, x] of a.notes.entries()) {
+            const y = b.notes[j]!;
+            delta ??= y.velocity - x.velocity;
+            if (channel(x) !== channel(y) || x.pitch !== y.pitch || y.velocity - x.velocity !== delta ||
+              Math.abs((x.start - a.start) - (y.start - b.start)) > epsilon ||
+              Math.abs(x.length - y.length) > epsilon) continue candidate;
+          }
+          notes += a.notes.length;
+        }
+        best = { track_id, bars: [start, start + span, start + 2 * span], notes, velocity_delta: delta! };
+        if (span === 8) return best;
+        break;
+      }
+    }
+  }
+  return best;
+}
+
 function reviewVoices(summary: SessionSummary, events: Event[], scope: Scope) {
   const timeline = validateTimeline(summary.timeline);
   const from = scope.start_beat ?? 0;
@@ -187,6 +244,7 @@ function reviewVoices(summary: SessionSummary, events: Event[], scope: Scope) {
   const tracks = new Map(summary.tracks.filter(t => t.kind === 'midi').map(t => [t.track_id, t]));
   const trackIds = [...tracks.keys()].sort((a, b) =>
     Number(groups.has(b)) - Number(groups.has(a)) || a.localeCompare(b));
+  const repetition = structuralRepetition(timeline, tracks, trackIds, groups, from, to);
   const lead = events.filter(e => e.role === 'lead' && e.note.start < to && e.note.start + e.note.length > from)
     .map(e => e.note).sort((a,b) => a.start - b.start);
   const leadStarts = new Set(lead.map(n => n.start));
@@ -288,6 +346,7 @@ function reviewVoices(summary: SessionSummary, events: Event[], scope: Scope) {
     return [{ owner: owner.track_id, track_id: other.track_id, ...metrics }];
   })).sort((a, b) => b.overlapping_beats - a.overlapping_beats || b.shared_beats - a.shared_beats).slice(0, 4);
   return {
+    ...(repetition ? { structural_repetition: repetition } : {}),
     voices: voices.map(voice => ({
       ...voice,
       register_overlap: pairs.filter(pair => pair.owner === voice.track_id).map(({ owner, ...pair }) => pair),

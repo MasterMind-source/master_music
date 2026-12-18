@@ -15,11 +15,11 @@ function marker(prefix: string, before?: number, after?: number) {
   if (before === undefined && after === undefined) return "";
   return prefix + (before ?? after) + (after !== undefined && before !== undefined && after !== before ? "→" + after : "");
 }
-function progress(label: string, value: number, max?: number, scale = 1) {
+function progress(label: string, value: number, max?: number | "unlimited", scale = 1) {
   const format = (n: number) => Math.floor(n / scale).toLocaleString();
   return <label>
-    <span>{label}</span><b>{format(value)} / {max ? format(max) : "—"}</b>
-    {max && <progress value={value} max={max} aria-label={label} />}
+    <span>{label}</span><b>{typeof max === "number" ? `${format(value)} / ${format(max)}` : `累计 ${format(value)}`}</b>
+    {typeof max === "number" && <progress value={value} max={max} aria-label={label} />}
   </label>;
 }
 function Budget({ activity, active }: { activity?: TurnActivity; active: boolean }) {

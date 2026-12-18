@@ -1,7 +1,9 @@
 import { projectIndependentOperation } from "../../integration-port/src/audio-operation.ts";
 import { normalizeBatchSteps } from "./context-optimizer.ts";
 
-export function isReadOnlyMusicTool(tool: string, params: Record<string, unknown>): boolean {
+// A stem render still needs the engine's playback and recovery fences. Only the
+// desktop replay guard can treat this temporary render as a repeatable read.
+export function isReadOnlyMusicTool(tool: string, params: Record<string, unknown>, purpose?: "dedup"): boolean {
   if (tool === "music_analyze" && params.project_import !== undefined) return false;
   if (projectIndependentOperation(tool, params) === "audio_transcription_providers") return true;
   if (tool === "music_style" && ["save_reference_bundle", "invalidate_reference_bundles"].includes(String(params.action))) return false;
@@ -9,10 +11,10 @@ export function isReadOnlyMusicTool(tool: string, params: Record<string, unknown
   if (projectIndependentOperation(tool, params)) return true;
   if (tool === "music_batch") {
     const steps = normalizeBatchSteps(params.steps);
-    return steps.length > 0 && steps.every((step) => isReadOnlyMusicTool(String(step.op), step));
+    return steps.length > 0 && steps.every((step) => isReadOnlyMusicTool(String(step.op), step, purpose));
   }
   if (["music_inspect", "music_session_summary", "music_discover", "music_sound_catalog", "music_analyze_audio", "music_analyze_midi"].includes(tool)) return true;
-  if (tool === "music_analyze") return params.mode === "audio_read" || (params.mode !== "stem_audit" && (params.mode !== "style_profile" || !params.save_as));
+  if (tool === "music_analyze") return params.mode !== "stem_audit" || purpose === "dedup";
   const action = String(params.action ?? "");
   if (tool === "music_project") return action === "checkpoint_list";
   if (tool === "music_arrange") return ["preview_midi", "preview_bass_range", "discard_bass_preview"].includes(action);

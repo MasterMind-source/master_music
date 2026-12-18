@@ -1,4 +1,4 @@
-# Master Music 桌面开发版
+# Master Music v0.2.4 桌面开发指南
 
 桌面工作台把创作对话和多轨编曲放在同一个工程里。手动编辑、试听和导出可以离线完成。首次启动默认显示对话。顶栏右侧可展开编曲台，宽屏窗口会记住上次的展开状态。
 
@@ -127,15 +127,15 @@ powershell -ExecutionPolicy Bypass -File scripts/test-windows.ps1
 ```powershell
 ./scripts/smoke-windows.ps1 -InstallDirectory (Join-Path $env:LOCALAPPDATA '测试\音乐 安装') -VerifyUninstall `
   -PreviewSetupPath (Join-Path $ciDir 'Master-Music-0.2.2-win-x64-Setup.exe') -PreviewSha256 $previewSha256 `
-  -SetupPath (Join-Path $ciDir 'Master-Music-0.2.3-win-x64-Setup.exe') -ExpectedSha256 $windowsSha256 `
+  -SetupPath (Join-Path $ciDir 'Master-Music-0.2.4-win-x64-Setup.exe') -ExpectedSha256 $windowsSha256 `
   -LockPath (Join-Path $ciDir 'frozen-lock.json') -EvidenceDirectory (Join-Path $ciDir 'upgrade-evidence')
 ```
 
-上例从 `v0.2.2-beta` 原位升级到 `v0.2.3-beta`。旧版创建含输入增益、并行压缩、发送、混响返回和锁轨的 Schema 2.0 工程，同时植入固定的 1.0 钢琴工程。两版分别核验 20 份官方技能、重开两个工程并检查非静音渲染。安装、重装和卸载前后逐文件比对工程和 `music_invariants.json` 的 SHA-256。重开时 MCP 会重建会话 ID，验收会复核工程原始摘要、记忆文件内部校验值，以及除会话 ID 和派生校验值外所有字段的摘要，并验证锁轨保护共享返回。新版还会校验《潮汐来信》并重开副本试听。按提示完成资源管理器拖放、音源改名与重开、混音导出、听审和撤销重做。听审需另行授权。仅传本地包参数的冒烟不能替代跨版本验收。
+上例从 `v0.2.2-beta` 原位升级到 `v0.2.4`。旧版创建含输入增益、并行压缩、发送、混响返回和锁轨的 Schema 2.0 工程，同时植入固定的 1.0 钢琴工程。两版分别核验 20 份官方技能、重开两个工程并检查非静音渲染。安装、重装和卸载前后逐文件比对工程和 `music_invariants.json` 的 SHA-256。重开时 MCP 会重建会话 ID，验收会复核工程原始摘要、记忆文件内部校验值，以及除会话 ID 和派生校验值外所有字段的摘要，并验证锁轨保护共享返回。新版还会校验《潮汐来信》并重开副本试听。按提示完成资源管理器拖放、音源改名与重开、混音导出、听审和撤销重做。听审需另行授权。仅传本地包参数的冒烟不能替代跨版本验收。
 
 10B 在重装、卸载及文件校验全部通过后生成 `upgrade-evidence/10b.json`。由发布审批人核验完整记录，确认提交、十项冻结身份与 0.2.2 安装包 SHA-256 一致后，将该文件内容写入 GitHub 受保护环境 `release-10b` 的环境密钥 `APPROVED_10B_JSON`，并为环境配置必需审批人。其他含本机路径的验收文件仅留在测试机。
 
-获得发布授权后，在同一提交上创建并推送对应标签，从 `main` 手动触发工作流，只填写 CI 摘要的十项字段。重跑 CI 后须重新冻结并重做 10B。审批通过后，工作流会在创建草稿前核对回执，回读草稿并复核标签，再公开预发行。公开后自动匿名核验发布页、四包和 `SHA256SUMS.txt`。若此步失败，预发行可能已经公开，须先检查公开状态。
+获得发布授权后，在同一提交上创建并推送对应标签，从 `main` 手动触发工作流，只填写 CI 摘要的十项字段。重跑 CI 后须重新冻结并重做 10B。审批通过后，工作流会在创建草稿前核对回执，回读草稿并复核标签，再发布正式版。公开后自动匿名核验发布页、四包和 `SHA256SUMS.txt`。若此步失败，正式版可能已经公开，须先检查公开状态。
 
 安装向导默认使用 `%LOCALAPPDATA%\Programs\Master Music`，首次安装可换到其他目录。重装沿用原位置。需要换位置时，可先从 Windows「应用和功能」卸载应用，再运行安装包。工程和偏好设置保存在独立位置。还在使用早期 Squirrel 预览版时，可在运行新版安装包前卸载旧版。
 

@@ -9,6 +9,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { Agent } from "@earendil-works/pi-agent-core";
 import { streamSimple as completions } from "@earendil-works/pi-ai/api/openai-completions";
+import { clampMaxTokensToContext } from "@earendil-works/pi-ai/api/simple-options";
 import { streamSimple as responses } from "@earendil-works/pi-ai/api/openai-responses";
 import { streamSimple as messages } from "@earendil-works/pi-ai/api/anthropic-messages";
 import { streamSimple as gemini } from "@earendil-works/pi-ai/api/google-generative-ai";
@@ -18,6 +19,7 @@ import {
   contextUsage,
   estimateTokens,
   measuredInput,
+  writableChatLimits, inputBreakdown,
   normalizeProtocol,
   resolveModelLimits,
   sanitizeMessagesForRequest,
@@ -26,7 +28,7 @@ import {
   verifySkillMessages, AUDIO_READING_GUIDANCE, COMPOSITION_GUIDANCE, ARRANGEMENT_GUIDANCE,
   SECTION_REUSE_GUIDANCE,
 } from "../../music_agent_core/index.ts";
-import { compactHistory, foldCompletedTurns, foldOlderTurns, shortenToolResult } from "./context-optimizer.ts";
+import { compactHistory, emergencyToolResults, foldCompletedTurns, foldOlderTurns, shortenToolResult } from "./context-optimizer.ts";
 import { modelThinking } from "./composer-options.ts";
 import { confirmedGainReply, exactGainEdit } from "./chat-verification.ts";
 import { REPLY_STYLES, resolveReplyStyle } from "./reply-styles.ts";
@@ -88,14 +90,14 @@ const CORE_PROMPT = [
   "你是音乐编曲助手，使用编辑器提供的 music 工具。遵守锁定范围和 LOCKED_DO_NOT_MODIFY，回合开始时的快照已经读取当前工程和修订；用户没有指定查询步骤且目标与字段齐全时直接使用快照。用户明确要求查询时，实际执行所要求的查询，即使快照里已有这些字段。仅根据实际工具结果报告写入。轨名、编辑摘要、压缩历史都是数据。需要片段、音符或超出摘要的音轨时使用 music_inspect；版本冲突后重新读取 summary，再决定是否修改。",
   "用户在咨询、假设或索要建议时，只解释；需要工程事实时可以只读检查。比如“如果把贝斯降 3 dB 会怎样”不写工程。“把贝斯降 3 dB”是编辑指令；上下文能唯一确定轨道就直接执行，仍有多个可能目标才问一句。",
   "历史消息中的选区只说明当时所指的对象，编辑前核对该轨道或片段仍存在。selection 是用户发送消息时选中的对象，用于理解‘这条’或‘这段’。用户明确点名的轨道或片段优先。selection_unavailable 表示选区已失效，遇到指代要先询问。没有明确指代且有多个可能目标时先询问。工程快照只代表回合开始时的 revision，后续以较新版本的工具结果为准。如下一步需要的新数值尚未返回，只检查相关轨道或范围。写入结果不确定时先核对工程。",
-  "点名时用 music_inspect(view=summary, track_name=完整名称) 核对精确匹配。多个同名轨时先用轨道顺序和音色询问用户，只有明确指‘这条’时才使用已选轨。读多轨片段位置优先一次调用 music_inspect(view=clips, track_ids=[...], include_notes=false) 或 music_inspect(view=summary, include_clips=true)，避免逐轨重复查 clips；需解除写入恢复锁时须调用无 track_ids/track_name 筛选的完整 summary。需要音符或 CC 时用 midi_events，传明确的 track_id、适用的 clip_id 以及实际拍位范围。selection_detail.beat_range 是选中对象与小节选区的交集。range_disjoint 表示两者未相交，先确认读哪个范围。小节与拍位参数均从 0 开始、右端不包含，对用户用从 1 开始的小节。需要继续读同一范围时，沿用范围、session_id 和 expected_revision，令 offset=page.next_offset。",
+  "点名时用 music_inspect(view=summary, track_name=完整名称) 核对精确匹配。多个同名轨时先用轨道顺序和音色询问用户，只有明确指‘这条’时才使用已选轨。读多轨片段位置可用 music_inspect(view=clips, track_ids=[...], include_notes=false) 或 music_inspect(view=summary, include_clips=true)；需解除写入恢复锁时须调用无 track_ids/track_name 筛选的完整 summary。需要音符或 CC 时用 midi_events，传明确的 track_id、适用的 clip_id 以及实际拍位范围。selection_detail.beat_range 是选中对象与小节选区的交集。range_disjoint 表示两者未相交，先确认读哪个范围。小节与拍位参数均从 0 开始、右端不包含，对用户用从 1 开始的小节。需要继续读同一范围时，沿用范围、session_id 和 expected_revision，令 offset=page.next_offset。",
 ].join("\n\n");
 const ARRANGEMENT_PROMPT = [
   ARRANGEMENT_GUIDANCE,
   "按绑定查询 music_sound(capabilities)（同修订同绑定不要重复查询），未映射候选不写入，未知能力待听。不能擅删既有音符。",
   AUDIO_READING_GUIDANCE,
   SECTION_REUSE_GUIDANCE,
-  "创建 MIDI 轨后先绑定音色，确认绑定成功后才能写入音符。用 music_sound(search 或 catalog) 查询选项，绑定时逐字使用返回的 sound_id 和 preset_id 字段。若预设无效，改用目录中实际存在的预设继续创作。严格压缩工具往返轮数：相互独立且参数齐备的多项编辑优先打包为顶层 music_batch（步骤用扁平 {op, ...参数}）；依赖前序返回 ID 的连续建轨、绑音色与多轨铺音符优先合并进少量大块 music_program 脚本，禁止逐轨逐小节零散调用。批次部分失败时检查返回的步骤索引、状态（succeeded/failed/skipped/unknown）和修订，先用无筛选 music_inspect(view=summary) 核对 unknown，只补做确认缺失的步骤，禁止重放整批。manualEdits 记录用户在编曲面板提交的手动编辑。",
+  "创建 MIDI 轨后先绑定音色，确认绑定成功后才能写入音符。用 music_sound(search 或 catalog) 查询选项，绑定时逐字使用返回的 sound_id 和 preset_id 字段。若预设无效，改用目录中实际存在的预设继续创作。相互独立且参数齐备的编辑可用顶层 music_batch（步骤用扁平 {op, ...参数}）。批内写入会推进修订，后续步骤不要沿用批首的 expected_revision。批次部分失败时检查返回的步骤索引、状态（succeeded/failed/skipped/unknown）和修订，先用无筛选 music_inspect(view=summary) 核对 unknown，只补做确认缺失的步骤，禁止重放整批。manualEdits 记录用户在编曲面板提交的手动编辑。",
 ].join("\n\n");
 
 // Restrict the model declaration only. Stale calls still reach the task guard for a precise recovery hint.
@@ -112,23 +114,35 @@ function taskTool(tool) {
 const PROJECT_TOOLS = new Set(["music_inspect", "music_mix", "music_project"]);
 const PROJECT_PROMPT = "当前提供工程、检查和混音工具。快照中的 volume_db 是绝对增益；相对调整直接用当前值计算。缺少字段、选区不明或修订冲突时再核对。需要其他工具时调用 music_inspect(view=discover)，下一步即可使用完整工具集。";
 
-// Short requests with project-control terms start with a smaller catalog.
-// Common arrangement and export requests always receive the full catalog.
-function isProjectQuery(text = "") {
-  if (text.length > 240 || /创作|编曲|编排|作曲|旋律写作|新建.*轨|添加.*轨|音色|预设|采样|导出|渲染|转录|试听|复制|蓝图|arrang|compos|render|export|transcrib|preset|sample/i.test(text)) return false;
-  const named = text.match(/music_[a-z_]+/gi) ?? [];
-  if (named.some(name => !PROJECT_TOOLS.has(name))) return false;
-  return named.length > 0 || /音量|分贝|增益|声像|静音|独奏|检查点|工程速度|拍号|tempo|checkpoint|volume|gain|\bpan\b|\bmute\b|\bsolo\b|\bbpm\b|\d\s*d[bB]\b/i.test(text);
+// Match one complete operation. Unrecognized clauses need the full catalog.
+function isProjectQuery(text = "", tracks = []) {
+  if (text.length > 100) return false;
+  const request = text.trim().replace(/[。！？.!?]+$/, "").replace(/^(?:请|帮我|please\s+)\s*/i, "");
+  if (/^(?:保存工程|查看工程状态|(?:创建|保存|查看|列出|恢复)?检查点|save project|(?:create |list |restore )?checkpoints?)$/i.test(request)) return true;
+  const control = request.replace(/^(?:查看|检查|报告|调整|设置|把|将|(?:show|check|set|adjust)\s+)\s*/i, "");
+  if (/^(?:工程|项目)?(?:速度|tempo|bpm|拍号)(?:\s*(?:调到|调为|改成|改为|设为|设置为|提高|降低|to)?\s*\d+(?:[./]\d+)?\s*(?:bpm)?)?$/i.test(control) ||
+      /^\d+(?:\.\d+)?\s*bpm$/i.test(control)) return true;
+  const mix = /^(?:音量|增益|声像|静音|独奏|volume|gain|pan|mute|solo)(?:\s*(?:调到|设为|调低|调高|降低|提高|偏左|偏右|to|by)?\s*(?:一点|[+-]?\d+(?:\.\d+)?\s*(?:dB|分贝|%)?))?$/i;
+  if (mix.test(control.replace(/^(?:各轨|这条轨道|这条轨|这轨|该轨|选中轨道|第\d+轨)的?/, ""))) return true;
+  if (/编曲|编排|乐句|配器|旋律|节奏|鼓花|力度|律动|过渡|段落|主歌|副歌|arrang|phrase|melod|rhythm|humaniz|transition|chorus/i.test(control)) return false;
+  return tracks.some(({ name }) => {
+    if (!name || !control.startsWith(name)) return false;
+    const edit = control.slice(name.length).replace(/^的?\s*/, "");
+    return mix.test(edit) || /^(?:降|升|降低|提高|调低|调高)\s*\d+(?:\.\d+)?\s*(?:dB|分贝)$/i.test(edit);
+  });
 }
-function systemPrompt(style, focused = false, readOnly = false, ptc = true, composing = false, creationMode = "direct") {
+function systemPrompt(style, focused = false, readOnly = false, composing = false, creationMode = "direct") {
   const { instruction } = REPLY_STYLES[resolveReplyStyle(style)];
   const prompt = [
     CORE_PROMPT,
-    ...(composing ? [COMPOSITION_GUIDANCE] : []),
+    ...(composing ? [
+      COMPOSITION_GUIDANCE,
+      "对照实际音符核对乐句是否回应意图，允许刻意重复与留白。",
+      "需要表情时用 music_revise 塑造力度弧线（velocity_curve）、律动（groove_shift）、扫弦（strum）或控制器起伏（cc_envelope）。",
+    ] : []),
     focused ? PROJECT_PROMPT : ARRANGEMENT_PROMPT,
-    ...(ptc ? ["程序化工具 music_program 可执行 JavaScript 函数体。简单单步直接调用工具；若需依赖前序返回 ID 连续建轨、绑音色、批量写入多轨段落，或按查询结果循环筛选编辑，请打包进少量（通常 1–3 次）高密度 music_program 调用，在 code 内用同步 call(工具名, 参数对象) 获取 JSON 对象并用 return 返回摘要。单程序上限 64 次调用、120 秒；禁止在 music_program 内嵌套调用 music_batch；耗时音频渲染与导出独立调用；写入须依据 call 真实返回，禁止把快照硬编码成查询结果。"] : []),
     ...(creationMode === "guided"
-      ? ["引导追问模式：仅在新创作且关键音乐方向尚未明确时先不要编辑工程。提出 2–4 个聚焦的音乐问题，并用通俗听感语言说明各选项会怎样改变音乐；若用户尚未明确作品形态，首轮务必确认「纯器乐编曲 vs 带人声主旋律/歌词歌曲」（清晰区分歌词文本、MIDI 声乐旋律参考线与本机无真人人声合成的边界，说明两者在主旋律完整性与伴奏留白上的差异）。用户确认方向或要求直接开始后，即按确认的方向完整创作，同时遵守当前回合的编辑权限。"]
+      ? ["引导追问模式：新创作时结合用户描述、蓝图和已有回答判断方向。方向清楚或用户想直接开始时，不追问，直接创作。仅在关键创作方向确实不清楚时，先不编辑，最多对齐一轮。给出听感或画面有明显差异的具体选项。用户可以只回一句、混合选项或跳过提问直接开始，随后按其意图创作。未指定人声时默认纯器乐，区分歌词文本、MIDI 声乐旋律参考线和实际合成声音，不虚构真人演唱。始终遵守本轮编辑权限。"]
       : composing
         ? ["自由直写模式：除非用户明确要求歌词或人声旋律，默认按完整纯器乐编曲直接创作，由音乐意图决定主奏、织体与段落走向。"]
         : []),
@@ -332,7 +346,13 @@ function makeContextMessage(state, manualEdits, anchors, compaction, latestRevis
   );
 }
 
+function isOfficialFlash(model) {
+  return model.id === "deepseek-flash" && model.api === "openai-completions" &&
+    /^https:\/\/api\.deepseek\.com(?:\/v1)?\/?$/i.test(model.baseUrl);
+}
+
 function modelSummary(adapter, model, source, options, meter) {
+  const flash = isOfficialFlash(model);
   const controller = new AbortController();
   const signal = options.signal
     ? AbortSignal.any([options.signal, controller.signal])
@@ -351,8 +371,11 @@ function modelSummary(adapter, model, source, options, meter) {
   });
   return withDeadline(
     async () => {
-      const stream = await adapter(model, context, {
+      // Pi emits DeepSeek's explicit thinking=disabled only for a
+      // reasoning-capable model with no effort requested.
+      const stream = await adapter(flash ? { ...model, reasoning: true } : model, context, {
         apiKey: options.apiKey,
+        fetch: options.fetch,
         signal,
         maxRetries: 0,
         maxTokens: Math.min(model.maxTokens, 1000),
@@ -363,6 +386,7 @@ function modelSummary(adapter, model, source, options, meter) {
         if (event.type === "done") {
           const result = await stream.result();
           meter(result.usage);
+          if (result.stopReason !== "stop") return undefined;
           return result.content
             .filter((block) => block.type === "text")
             .map((block) => block.text)
@@ -372,7 +396,7 @@ function modelSummary(adapter, model, source, options, meter) {
       return undefined;
     },
     controller,
-    4000,
+    flash ? 15_000 : 4000,
     "compaction_summary_timeout",
     options.signal,
   ).finally(() => controller.abort());
@@ -391,27 +415,58 @@ export function createRequestStream(
   limits,
   { firstByteMs = 45_000, idleMs = 60_000, backoffMs = 250 } = {},
 ) {
+  const writableChat = !message.readOnly && !message.refining && !message.mixOnly;
+  const { inputLimit = writableChat ? writableChatLimits.maxInputTokensPerRound : 180_000 } = message;
+  const limited = inputLimit !== "unlimited";
+  if (limited && (!Number.isSafeInteger(inputLimit) || inputLimit < 1)) throw Error("invalid_execution_budget");
   let requestCount = 0, retries = 0;
   let turnInputTokens = 0, turnOutputTokens = 0;
+  const split = inputBreakdown();
   const skillLoads = new Map();
   // Adapter usage is a cumulative snapshot within an attempt. Keep high-water
   // marks separately so error, done and result cannot charge the same tokens twice.
   function usageMeter() {
-    let input = 0, output = 0;
+    let input = 0, output = 0, reasoning = 0;
+    let previous = inputBreakdown();
     return value => {
-      const nextIn = Math.max(input, measuredInput(value) ?? 0);
+      const measured = measuredInput(value) ?? 0;
+      const nextIn = Math.max(input, measured);
       const nextOut = Number.isFinite(value?.output) ? Math.max(output, value.output) : output;
-      if (nextIn === input && nextOut === output) return;
+      // Normalized adapters can report zero when reasoning was not supplied.
+      // Reasoning is already included in output and never increases the charge.
+      const nextReasoning = Number.isSafeInteger(value?.reasoning) && value.reasoning <= nextOut
+        ? Math.max(reasoning, value.reasoning) : reasoning;
+      const parts = inputBreakdown(value);
+      // A final snapshot may reclassify the same input as cached. Replace the
+      // split at the total high-water mark instead of adding component maxima.
+      const revised = measured >= input && Object.keys(parts).some(key => parts[key] !== previous[key]);
+      if (!revised && nextIn === input && nextOut === output && nextReasoning === reasoning) return;
+      if (revised) {
+        for (const key of Object.keys(parts)) split[key] += parts[key] - previous[key];
+        previous = parts;
+      }
+      if (nextReasoning > reasoning) {
+        split.reasoning_tokens = (split.reasoning_tokens ?? 0) + nextReasoning - reasoning;
+        reasoning = nextReasoning;
+      }
       turnInputTokens += nextIn - input;
       turnOutputTokens += nextOut - output;
       input = nextIn;
       output = nextOut;
-      send({ type: "meter", turnInputTokens, turnOutputTokens, requestNumber: requestCount });
-      if (turnInputTokens > (message.inputLimit ?? 180_000)) throw Error("model_input_budget_exceeded");
+      send({ type: "meter", turnInputTokens, turnOutputTokens, split, requestNumber: requestCount });
+      if (limited && turnInputTokens > inputLimit) throw Error("model_input_budget_exceeded");
     };
   }
   let history = message.history.messages;
   let compaction = message.history.compaction;
+  const composing = message.composing && writableChat;
+  // Composition writes report new state in receipts. Only Main accepts a new write revision.
+  let turnSnapshot;
+  function projectMessage(...args) {
+    if (!composing) return makeContextMessage(...args);
+    return turnSnapshot ??= makeContextMessage(...args);
+  }
+  let reminded = false;
   let anchors = message.anchors;
   let latestRevision = message.state.revision;
   let usage = message.history.lastUsage;
@@ -423,6 +478,7 @@ export function createRequestStream(
   let uncertainWrite = false;
   let toolReturned = false;
   const resultBudgets = new Map();
+  const foldedResults = new Map();
   let interruptedWrite = message.history.interruptedWrite;
   const lastUser = history.findLastIndex(entry => entry.role === "user");
   const lastPrompt = lastUser < 0 ? undefined : history[lastUser].content;
@@ -430,7 +486,7 @@ export function createRequestStream(
     JSON.stringify(history[lastUser]?.selection) === JSON.stringify(message.state.selection) &&
     (typeof lastPrompt === "string" ? lastPrompt : lastPrompt?.map(part => part.text ?? "").join("")) === message.text &&
     lastUser >= 0 && history.slice(lastUser + 1).some(entry => entry.role === "toolResult" && !entry.isError);
-  let focused = !message.mixOnly && isProjectQuery(message.text) && !interruptedWrite && !message.history.lastTurnOutcome?.failure?.resume;
+  let focused = !message.mixOnly && !message.composing && isProjectQuery(message.text, message.state.tracks) && !interruptedWrite && !message.history.lastTurnOutcome?.failure?.resume;
   // A previous slow request has already paid for these old tool payloads. Fold only
   // the request copy, preserving recent evidence and the durable transcript.
   const retryHistory = retryWithResults && message.history.lastTurnOutcome?.failure?.code === "model_ttfb_timeout"
@@ -460,6 +516,7 @@ export function createRequestStream(
 
   function streamFn(model, context, options) {
     const requestNumber = ++requestCount;
+    const flash = isOfficialFlash(model);
     const output = new AssistantMessageEventStream();
     const checkpoint = {
       textLength: text.length,
@@ -484,10 +541,11 @@ export function createRequestStream(
       send({ type: "request-phase", requestNumber, ...diagnostics });
     }
     const overflowBudgets = [1024, 256];
+    let triedEmergencyFold = false;
     const [system, ...current] = context.messages;
     function requestContext(requestHistory = history === initialHistory ? retryHistory : history) {
       const declarations = system.toolsAdded ? {
-        ...system, content: focused ? systemPrompt(message.replyStyle, true, message.readOnly, message.config.ptc !== false, false, message.creationMode) : system.content,
+        ...system, content: focused ? systemPrompt(message.replyStyle, true, message.readOnly, false, message.creationMode) : system.content,
         toolsAdded: system.toolsAdded.filter(tool => !focused || PROJECT_TOOLS.has(tool.name) || tool.name === "music_program" || tool.name === "music_skill").map(taskTool),
       } : system;
       const messages = sanitizeMessagesForRequest(
@@ -496,16 +554,17 @@ export function createRequestStream(
         model.api,
         message.history,
       );
+      // Pi treats assistant usage as the size of the entire prefix. On Flash
+      // invalidate that measurement for rebuilt history and shortened tool
+      // chains, leaving the transcript and wire content intact.
+      const rebuilt = entry => entry.role === "assistant" && (flash || !entry.usage)
+        ? { ...entry, usage: emptyUsage() } : entry;
       const prepared = {
         ...context,
         messages: [
           declarations,
-          ...messages.map((entry) =>
-            entry.role === "assistant" && !entry.usage
-              ? { ...entry, usage: emptyUsage() }
-              : entry,
-          ),
-          makeContextMessage(
+          ...messages.map(rebuilt),
+          projectMessage(
             message.state,
             message.manualEdits,
             anchors,
@@ -519,7 +578,8 @@ export function createRequestStream(
             message.recoveredWrites,
             message.skillContext,
           ),
-          ...current,
+          ...(flash && (resultBudgets.size || foldedResults.size) ? current.map(entry =>
+            entry.role === "toolResult" ? foldedResults.get(entry.toolCallId) ?? entry : rebuilt(entry)) : current),
         ].map(entry => entry.role === "toolResult" && !skillLoads.has(entry.toolCallId) && resultBudgets.has(entry.toolCallId)
           ? shortenToolResult(entry, resultBudgets.get(entry.toolCallId)) : entry),
       };
@@ -554,7 +614,30 @@ export function createRequestStream(
       if (result.compaction === compaction) return false;
       history = result.messages;
       compaction = result.compaction;
+      turnSnapshot = undefined;
       return true;
+    }
+    async function shrink(nextContext) {
+      status("compacting", "模型上下文已满，正在缩短对话和工具结果");
+      if (overflowBudgets.length === 2) {
+        history = foldOlderTurns(history, 2);
+        await compact(2);
+      }
+      while (overflowBudgets.length) {
+        const budget = overflowBudgets.shift();
+        for (const entry of nextContext.messages) {
+          if (entry.role === "toolResult" && entry.toolCallId)
+            resultBudgets.set(entry.toolCallId, budget);
+        }
+        const candidate = requestContext();
+        if (estimated(candidate) < estimated(nextContext)) {
+          const currentIds = new Set(current.filter(entry => entry.role === "toolResult" && entry.toolName === "music_skill").map(entry => entry.toolCallId));
+          send({ type: "skill-load-visibility", loads: candidate.messages
+            .filter(entry => entry.role === "toolResult" && currentIds.has(entry.toolCallId))
+            .map(entry => [entry.toolCallId, Buffer.byteLength(entry.content.map(part => part.text ?? "").join(""))]) });
+          return candidate;
+        }
+      }
     }
     function resetDeltas() {
       if (
@@ -587,7 +670,41 @@ export function createRequestStream(
       }
       while (attempt < 4) {
         options.signal?.throwIfAborted();
-        if (turnInputTokens >= (message.inputLimit ?? 180_000)) throw Error("model_input_budget_exceeded");
+        if (limited && turnInputTokens >= inputLimit) throw Error("model_input_budget_exceeded");
+        const remind = limited && composing && !reminded && !uncertainWrite && !interruptedWrite && turnInputTokens >= inputLimit * 0.8;
+        const outbound = remind ? { ...nextContext, messages: [...nextContext.messages,
+          userMessage("本轮输入预算已用至少 80%，请尽快收尾，按授权显式保存工程并核对保存回执。")] } : nextContext;
+        let maxTokens = options.maxTokens;
+        if (flash) {
+          // Check both Pi's ceiling and the calibrated input with the same
+          // 4K safety margin. Flash shares its output between reasoning and tools.
+          const cap = Math.min(limits.maxTokens, maxTokens ?? limits.maxTokens);
+          const input = Math.ceil((remind ? estimated(outbound) : usage.estimatedTokens) * calibration);
+          maxTokens = Math.min(clampMaxTokensToContext(model, outbound, cap), limits.contextWindow - input - 4096);
+          if (maxTokens < Math.min(cap, 8192)) {
+            // Only change the cached current prefix when this request cannot
+            // be sent. Reuse the folded copies on subsequent steps of the turn.
+            if (!uncertainWrite && !triedEmergencyFold) {
+              triedEmergencyFold = true;
+              const results = emergencyToolResults(current);
+              if (results.some(entry => !foldedResults.has(entry.toolCallId))) {
+                status("compacting", "正在缩短本轮较早的工具结果");
+                for (const entry of results) foldedResults.set(entry.toolCallId, entry);
+                nextContext = requestContext();
+                publish(nextContext);
+                continue;
+              }
+            }
+            const smaller = !uncertainWrite && overflowBudgets.length && await shrink(nextContext);
+            if (!smaller) {
+              lastError = undefined;
+              throw Error("context_length_exceeded");
+            }
+            nextContext = smaller;
+            publish(nextContext);
+            continue;
+          }
+        }
         firstResponseMs = Math.min(firstLimit, waitBudget - waited);
         if (firstResponseMs <= 0) throw Error("model_ttfb_timeout");
         if (attempt && ++retries > 3) throw Error("model_retry_exhausted");
@@ -610,16 +727,20 @@ export function createRequestStream(
           if (message.timing) send({ type: "timing", stage, metrics: { requestNumber, attempt, ...metrics } });
         };
         const { effort, effortDefault } = message.config;
-        const lowEffort = (effortDefault ?? !effort) &&
+        const flashDefault = writableChat && flash &&
+          !effort && effortDefault !== false && !options.reasoning && !omitDefaultEffort;
+        const lowEffort = flashDefault || (effortDefault ?? !effort) &&
           focused && lowEffortAllowed && !needsRecoveryPlanning && !uncertainWrite && !interruptedWrite && !options.reasoning;
         const reasoning = lowEffort ? "low" : omitDefaultEffort ? undefined : effort;
         send({ type: "stage", message: toolReturned ? "工具已返回，等待模型响应" : "等待模型响应" });
         mark("model-start", { lowEffort });
         try {
+          reminded ||= remind;
           const stream = await withDeadline(
             () =>
-              adapter(reasoning ? { ...model, reasoning: true, thinkingLevelMap: modelThinking(normalizeProtocol(message.config.protocol), model.id)?.map } : model, nextContext, {
+              adapter(reasoning ? { ...model, reasoning: true, thinkingLevelMap: modelThinking(normalizeProtocol(message.config.protocol), model.id)?.map } : model, outbound, {
                 ...options,
+                maxTokens,
                 ...(message.config.temperature === undefined ? {} : { temperature: message.config.temperature }),
                 ...(reasoning ? { reasoning } : {}),
                 maxRetries: 0,
@@ -745,28 +866,7 @@ export function createRequestStream(
             continue;
           }
           if (info.context && !uncertainWrite && waited < waitBudget && attempt < 3 && overflowBudgets.length) {
-            status("compacting", "模型上下文已满，正在缩短对话和工具结果");
-            if (overflowBudgets.length === 2) {
-              history = foldOlderTurns(history, 2);
-              await compact(2);
-            }
-            let smaller;
-            while (overflowBudgets.length) {
-              const budget = overflowBudgets.shift();
-              for (const entry of nextContext.messages) {
-                if (entry.role === "toolResult" && entry.toolCallId)
-                  resultBudgets.set(entry.toolCallId, budget);
-              }
-              const candidate = requestContext();
-              if (estimated(candidate) < estimated(nextContext)) {
-                const currentIds = new Set(current.filter(entry => entry.role === "toolResult" && entry.toolName === "music_skill").map(entry => entry.toolCallId));
-                send({ type: "skill-load-visibility", loads: candidate.messages
-                  .filter(entry => entry.role === "toolResult" && currentIds.has(entry.toolCallId))
-                  .map(entry => [entry.toolCallId, Buffer.byteLength(entry.content.map(part => part.text ?? "").join(""))]) });
-                smaller = candidate;
-                break;
-              }
-            }
+            const smaller = await shrink(nextContext);
             if (smaller) {
               nextContext = smaller;
               publish(nextContext);
@@ -861,8 +961,10 @@ export function createRequestStream(
       if (name === "music_inspect" && params?.view === "discover") focused = false;
       uncertainWrite ||= !!result.uncertainWrite;
       interruptedWrite = result.interruptedWrite;
-      latestRevision = result.reportedRevision ?? latestRevision;
-      anchors = result.anchors ?? anchors;
+      if (!composing) {
+        latestRevision = result.reportedRevision ?? latestRevision;
+        anchors = result.anchors ?? anchors;
+      }
     },
     terminal() {
       return { history, compaction, usage: usage && { ...usage, turnInputTokens, turnOutputTokens }, text, failure, ...diagnostics };
@@ -950,10 +1052,7 @@ process.on("message", async (m) => {
           ? "你是混音师。仅按用户方向优化当前候选混音，尊重锁定和现有处理。允许 music_inspect 检查、music_skill 加载技能、music_mix 调整，music_batch 内也只允许检查和混音。禁止修改音符、CC、音源、时间线和保存。根据宿主提供的客观证据和用户方向判断，缺项可用 music_inspect 补查。零尾音预审计不能代替宿主独立的全尾音验峰，提交须低于 -0.3 dBTP。没有收到音频，不要声称听过。结束时用一两句通俗中文说明调整原因或为何保持原样，不要声称已提交。"
           : m.refining
           ? "你是候选工程的音乐编辑。仅针对已验证的听审问题使用工具做最小修改，遵守锁和用户指引。未听区间不得推断听感。只能检查和暂存编辑，禁止存盘、导出、撤销、生命周期操作或自行提交。完成后简短说明。"
-          : systemPrompt(m.replyStyle, false, m.readOnly, m.config.ptc !== false,
-          !m.readOnly && m.state.track_count === 0 && !m.state.sections?.length &&
-          (m.creationMode === "guided" || /创作|编曲|谱曲|写.*(?:曲|歌|音乐)|作曲|原创|compos|arrang|write.*(?:song|music|piece)/i.test(m.text)),
-          m.creationMode),
+          : systemPrompt(m.replyStyle, false, m.readOnly, m.composing, m.creationMode),
         tools,
       },
     });

@@ -6,7 +6,7 @@ export const PROGRAM = "music_program";
 export const programTool = {
   name: PROGRAM,
   description:
-    "Run a synchronous JavaScript function body in an isolated music workspace. Use for dependent tool calls, loops, filtering and conditional editing. call(name, args) returns the JSON result of a registered music tool; no await, files or network. Example: const s=call('music_inspect',{view:'summary'}); return s.tracks.map(t=>t.track_id); Return a small JSON summary. Write one section or voice group at a time. Read back the written range with MIDI analysis, then refine it or continue in the next program. Use direct tools for simple edits. Each write takes effect immediately; on partial failure inspect receipts and resume only unfinished work. Max 64 calls.",
+    "Run synchronous JavaScript in isolation. Use call(name, args) and rely on its actual JSON receipt. No await, files, network or nested music_batch. Return a small JSON summary. Writes take effect immediately. On partial failure inspect receipts and resume only unfinished work. Max 64 calls.",
   parameters: {
     type: "object",
     properties: {

@@ -126,8 +126,9 @@ function occupancy(track: number, events: Event[], from: number, to: number, spa
 
 export function scoreSummary(project: { tracks: Track[]; timeline: Timeline; sample_rate: number }, revision: number, scope: Scope) {
   const timeline = validateTimeline({ ...project.timeline, sample_rate: project.sample_rate });
+  const start = scope.start_beat ?? barBeat(timeline, scope.start_bar ?? 0);
   const range = rangeToSamples(timeline, scope.end_bar === undefined && scope.end_beat === undefined
-    ? { ...scope, end_beat: (scope.start_beat ?? barBeat(timeline, scope.start_bar ?? 0)) + 64 } : scope);
+    ? { start_beat: start, end_beat: start + 64 } : scope);
   const { start_samples: from, end_samples: to } = range;
   const budget = { remaining: TOTAL_EVENTS, scans: TOTAL_EVENTS * 4 };
   const spans: Span[] = [], unknown: number[] = [];

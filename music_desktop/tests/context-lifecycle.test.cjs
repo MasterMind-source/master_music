@@ -344,10 +344,21 @@ for (const needsCompaction of [false, true]) {
     session = await (await runtime()).openTask(root, resources, process.execPath);
     const model = await modelServer(t, (res, request) =>
       answer(res, request.tools?.length ? "继续编曲" : "第一回合摘要"));
-    await session.chat("继续编曲", { ...model.config, contextWindow: 32000, maxTokens: 1000 }, () => {});
+    await session.chat("继续编曲", { ...model.config, modelId: "deepseek-flash", contextWindow: 33000, maxTokens: 2000 }, () => {});
     const history = await load(root);
     assert.equal(model.requests.length, needsCompaction ? 2 : 1);
     assert.equal(history.compaction?.count ?? 0, needsCompaction ? 1 : 0);
+    if (needsCompaction) {
+      const [summary, chat] = model.requests.map(entry => entry.request);
+      assert.equal(summary.model, "deepseek-flash");
+      assert.ok(!summary.tools?.length);
+      assert.equal(summary.thinking, undefined); // Compatible endpoint keeps its own defaults.
+      assert.equal(summary.max_tokens ?? summary.max_completion_tokens, 1000);
+      assert.match(wireText(summary.messages.at(-1)), /用户\[1\] 历史意图 0/);
+      assert.equal(history.compaction.summary, "第一回合摘要");
+      assert.ok(chat.tools.length);
+      assert.match(chat.messages.map(wireText).join("\n"), /<compaction_summary>[\s\S]*第一回合摘要/);
+    }
     assert.deepEqual(history.messages.filter(m => m.role === "user").map(wireText),
       needsCompaction ? ["检查整个编曲", "继续编曲"] : ["历史意图 0", "检查整个编曲", "继续编曲"]);
     assert.ok(wireText(history.messages.find(m => m.toolCallId === "early-1")).length < wireText(messages[8]).length);
@@ -814,12 +825,60 @@ test("guided instructions reach full and focused turns and ask still fences writ
   await task.chat("查看各轨的声像", model.config, () => {}, undefined, undefined, { creationMode: "guided", readOnly: true });
   await task.chat("创作一首有夜色的音乐", model.config, () => {});
   const prompts = model.requests.map(({ request }) => wireText(request.messages.find(m => m.role === "system")));
-  assert.match(prompts[0], /引导追问模式.*2–4.*听感/);
+  assert.match(prompts[0], /引导追问模式.*方向清楚.*不追问.*确实不清楚.*最多对齐一轮/);
+  assert.match(prompts[0], /听感或画面.*具体选项.*只回一句.*混合选项.*跳过提问直接开始/);
   assert.match(prompts[1], /本轮仅提供建议/);
   assert.match(prompts[1], /引导追问模式/);
   assert.match(wireText(model.requests[2].request.messages.find(m => m.tool_call_id === "guided-ask-write")), /read_only_explanation/);
   assert.doesNotMatch(prompts.at(-1), /引导追问模式/);
   assert.deepEqual(await task.summary(), before);
+});
+
+test("a guided direction choice with BPM continues an unwritten composition for one turn", async t => {
+  let task;
+  const root = await temp(t, () => task?.close());
+  task = await (await runtime()).openTask(root, resources, process.execPath);
+  const track_id = (await task.add("钢琴", "gm.piano")).addedTrack;
+  const model = await modelServer(t, (res, request) => {
+    const last = request.messages.at(-1);
+    if (wireText(last) === "写一首钢琴曲") return invokeTool(res, "write", "music_mix", { action: "update", track_id, volume_db: -8 });
+    answer(res, last.role === "tool" || wireText(last).includes("挑选") ? "一是慵懒，二是轻快有律动。你选哪种方向？" : "收到");
+  });
+  const ask = async (text, composing) => {
+    await task.chat(text, model.config, () => {}, undefined, undefined, { creationMode: "guided" });
+    const { messages, tools } = model.requests.at(-1).request;
+    assert.equal(/实际音符.*乐句/.test(wireText(messages.find(m => m.role === "system"))), composing, text);
+    if (composing) assert.equal(tools.length, 12, text);
+  };
+  const brief = "我想写一首夜行的纯器乐，先给我两个方向挑选";
+  for (const reply of ["选第二个，106 BPM", "选偏向轻快有律动的那个方向，速度大概 106 BPM 左右", "106 BPM"]) {
+    await ask(brief, true);
+    await ask(reply, true);
+  }
+  await ask("106 BPM", false);
+  await ask(brief, true);
+  await ask("把选中轨道的音量调低", false);
+  await ask("写一首钢琴曲", true);
+  assert.equal((await task.summary()).tracks[0].mix.volume_db, -8);
+  await ask("选第二个，106 BPM", false);
+});
+
+test("multi-turn arrangement and expressive edits keep all tools even with BPM, pan or volume", async t => {
+  let task;
+  const root = await temp(t, () => task?.close());
+  task = await (await runtime()).openTask(root, resources, process.execPath);
+  const model = await modelServer(t, res => answer(res, "收到"));
+  for (const [text, count] of [
+    ["写一首轻快的纯器乐", 12],
+    ["提快 6 到 8 BPM，精简铺底轨，副歌前加过渡停顿和鼓花", 12],
+    ["把各乐器的左右声像拉开，主旋律加自然的强弱呼吸和微律动", 12],
+    ["调整音量并删掉第二轨", 12], ["声像和音量都调一下", 12],
+    ["Set tempo to 106 BPM and humanize the rhythm", 12],
+    ["把速度调到 106 BPM", 5], ["查看各轨的声像", 5], ["创建检查点", 5],
+  ]) {
+    await task.chat(text, model.config, () => {});
+    assert.equal(model.requests.at(-1).request.tools.length, count, text);
+  }
 });
 
 test("guided and direct composition prompts distinguish vocals and preserve phrase continuity", async t => {
@@ -831,10 +890,11 @@ test("guided and direct composition prompts distinguish vocals and preserve phra
     await task.chat("创作一首有夜色的音乐", model.config, () => {}, undefined, undefined, { creationMode });
   }
   const [guided, direct] = model.requests.map(({ request }) => wireText(request.messages.find(m => m.role === "system")));
-  assert.match(guided, /引导追问模式.*纯器乐编曲 vs 带人声主旋律\/歌词歌曲.*MIDI 声乐旋律参考线/);
+  assert.match(guided, /引导追问模式.*蓝图.*未指定人声.*纯器乐.*歌词文本.*MIDI 声乐旋律参考线.*不虚构真人演唱/);
   assert.match(direct, /自由直写模式.*除非用户明确要求歌词或人声旋律.*默认按完整纯器乐编曲/);
   for (const prompt of [guided, direct]) {
     assert.match(prompt, /跳步.*留白.*做减法.*原样保留.*直接结束/);
+    assert.doesNotMatch(prompt, /2–4 个|首轮务必|严格压缩工具往返|少量大块|1–3 次|单程序上限|24–32 小节/);
     assert.doesNotMatch(prompt, /4–8 小节呼吸弧线|compose the anchor first|先写伴奏/);
   }
 });
@@ -2573,9 +2633,9 @@ test("joint phrase review reaches the next model request and respects an actual 
   });
   await session.chat("编曲调整，只在和声轨第 5 小节第 3 拍加一个半拍的 E4。", write.config, () => {});
   const receipt = JSON.parse(wireText(write.requests.at(-1).request.messages.findLast(m => m.role === "tool")));
-  const voice = receipt.phrase_review?.voices.find(v => v.track_id === backing);
-  assert.deepEqual(voice?.velocity, { min: 62, max: 75, mean: 68.5, stddev: 6.5, distinct_values: 2 }, JSON.stringify(receipt));
-  assert.equal(receipt.phrase_review.revision, before.revision + 1);
+  assert.equal(receipt.phrase_review, undefined);
+  assert.equal(receipt.track_id, backing);
+  assert.equal(receipt.revision, before.revision + 1);
   assert.deepEqual(receipt.written_range, { start_bar: 4, end_bar: 5 });
   assert.equal(receipt.phrase_decision, undefined);
   assert.equal((await session.summary()).revision, before.revision + 1);
@@ -2626,6 +2686,23 @@ test("an Agent worker exiting after a confirmed write leaves the task usable and
   assert.equal(await task.chat("现在还能对话吗？", model.config, () => {}), "任务仍可使用。");
 });
 
+test("desktop chat snapshots reflect the actual dirty flag before and after saving", async t => {
+  let task;
+  const root = await temp(t, () => task?.close());
+  task = await (await runtime()).openTask(root, resources, process.execPath);
+  const { addedTrack, revision } = await task.add("钢琴", "gm.piano");
+  await task.mix(addedTrack, "mute", true, revision);
+  const model = await modelServer(t, (res, _, n) => n === 1
+    ? invokeTool(res, "save", "music_project", { action: "save" }) : answer(res, "收到"));
+  for (const [text, dirty] of [["保存工程", true], ["查看工程状态", false]]) {
+    assert.equal((await task.summary()).dirty, dirty);
+    const index = model.requests.length;
+    await task.chat(text, model.config, () => {});
+    const snapshot = model.requests[index].request.messages.map(wireText).find(s => s.startsWith("当前工程状态"));
+    assert.equal(JSON.parse(snapshot.split("\n")[1]).dirty, dirty);
+  }
+});
+
 test("repeat save is a no-op until a new write changes the project revision", async t => {
   let task;
   const root = await temp(t, () => task?.close());
@@ -2662,7 +2739,7 @@ test("undo and redo are scoped to the explicitly observed history revision, not 
   assert.equal(key("apply",2),key("apply",4));
 });
 
-test("a mix change allows the same PTC stem recheck once on the new revision", async t => {
+test("PTC stem audits rerun after a mix change and at the same revision", async t => {
   let task;
   const root = await temp(t, () => task?.close());
   task = await (await runtime()).openTask(root, resources, process.execPath);
@@ -2681,7 +2758,8 @@ test("a mix change allows the same PTC stem recheck once on the new revision", a
   assert.equal(result(2).status, "succeeded");
   assert.equal(result(4).status, "succeeded");
   assert.equal(result(4).steps[0].revision, result(2).steps[0].revision + 1);
-  assert.match(result(5).error_code, /ptc_write_already_dispatched/);
+  assert.equal(result(5).status, "succeeded");
+  assert.equal(result(5).steps[0].revision, result(4).steps[0].revision);
 });
 
 test("explicit analysis matches the requested mode, including stem render receipts", async () => {
@@ -3059,6 +3137,117 @@ test("the local engine reports a partial batch and permits only the skipped writ
   assert.equal(after.tracks[0].mix.volume_db, -8);
 });
 
+test("writable chat shares one budget while expressive guidance is limited to composition", async t => {
+  const { createDesktopChat } = await import("../src/chat-service.ts");
+  let chat, trackCount = 0, input = 206935;
+  const root = await temp(t, () => chat?.close());
+  chat = await createDesktopChat(root, path.resolve(__dirname, "../src"), process.execPath,
+    async () => assert.fail("unexpected tool call"),
+    async () => ({ revision: 1, track_count: trackCount, sections: trackCount ? [{ name: "主歌" }] : [] }),
+    async () => anchors);
+  const model = await modelServer(t, res => answer(res, "收到", { prompt_tokens: input, completion_tokens: 1 }));
+  const ask = (text, options) => chat.prompt(text, { ...model.config, contextWindow: 400000 }, () => {}, undefined, undefined, options);
+  const caps = () => {
+    const { input, tools, wall } = chat.syncState().lastTurnOutcome.activity.budget.caps;
+    return [input, tools, wall];
+  };
+  const guided = { creationMode: "guided" };
+  for (const [text, options] of [
+    ["写一首钢琴小品", guided], ["就按你推荐的方向来，直接完成并保存工程。", guided],
+    ["续写 8 小节，保持 96 BPM"], ["继续"], ["Continue the melody for eight bars"],
+  ]) {
+    await ask(text, options);
+    assert.deepEqual(caps(), ["unlimited", 256, 600000], text);
+    assert.equal(chat.syncState().lastTurnOutcome.activity.budget.inputTokens, input);
+    const { messages, tools } = model.requests.at(-1).request;
+    const prompt = wireText(messages.find(m => m.role === "system"));
+    assert.match(prompt, /实际音符.*乐句.*意图.*重复.*留白/);
+    assert.match(prompt, /music_revise.*velocity_curve.*groove_shift.*strum.*cc_envelope/);
+    assert.match(prompt, /批内.*修订.*不要沿用.*expected_revision/);
+    assert.doesNotMatch(prompt, /写完骨架后|Return 混响|全曲空间核对|stem_audit|深夜独白|灯火的街道|music_program/);
+    if (options === guided) assert.match(prompt, /方向清楚.*不追问.*最多对齐一轮.*跳过提问/);
+    const program = tools.find(tool => tool.function.name === "music_program").function.description;
+    assert.match(program, /synchronous.*call.*actual JSON receipt.*partial failure.*resume only unfinished work.*64 calls/i);
+    assert.doesNotMatch(program, /one section|voice group|read back|MIDI analysis/i);
+    trackCount = 2;
+  }
+  input = 100;
+  for (const [text, options] of [
+    ["调整玻璃琴的声像", guided], ["继续"], ["继续把贝斯降低 3 dB"],
+    ["编曲调整，只在和声轨第 5 小节第 3 拍加一个半拍的 E4。"], ["续写该怎么处理？", { readOnly: true }],
+  ]) {
+    await ask(text, options);
+    assert.deepEqual(caps(), options?.readOnly ? [180000, 256, 180000] : ["unlimited", 256, 600000], text);
+    assert.doesNotMatch(wireText(model.requests.at(-1).request.messages.find(m => m.role === "system")), /实际音符.*乐句|velocity_curve|Return 混响|全曲空间核对/);
+  }
+  input = 180001;
+  await ask("检查声像");
+  await assert.rejects(ask("检查声像", { readOnly: true }), { code: "input_tokens_exceeded" });
+  input = 2000001;
+  await assert.rejects(ask("继续写副歌", { budgetLimits: { maxInputTokensPerRound: 2000000 } }), { code: "input_tokens_exceeded" });
+});
+
+test("writable chat keeps metering past two million input tokens without a wrap-up reminder", async t => {
+  const { createDesktopChat } = await import("../src/chat-service.ts");
+  let chat;
+  const root = await temp(t, () => chat?.close());
+  chat = await createDesktopChat(root, resources, process.execPath,
+    async () => ({ status: "succeeded", revision: 1, tracks: [] }), async () => ({ revision: 1 }), async () => anchors);
+  const model = await modelServer(t, (res, _, n) => {
+    const usage = { prompt_tokens: 250000, prompt_tokens_details: { cached_tokens: 240000 }, completion_tokens: 3 };
+    if (n % 10 === 0) return answer(res, "收到", usage);
+    invokeTool(res, "meter-" + n, "music_inspect", { view: "summary" }, usage);
+  });
+  for (const text of ["写一首钢琴小品", "把声像调到 0.1"]) {
+    const start = model.requests.length;
+    assert.equal(await chat.prompt(text, { ...model.config, contextWindow: 400000 }, () => {}), "收到");
+    assert.equal(model.requests.length - start, 10);
+    for (const { request } of model.requests.slice(start)) assert.doesNotMatch(request.messages.map(wireText).join("\n"), /80%.*收尾/);
+    const budget = chat.syncState().lastTurnOutcome.activity.budget;
+    assert.deepEqual([budget.inputTokens, budget.outputTokens, budget.withinBudget, budget.warnings], [2500000, 30, true, []]);
+  }
+});
+
+test("composition budgets count cached input across requests and stop before the next call at the cap", async () => {
+  const { createRequestStream } = await import("../src/pi-worker.mjs");
+  const { emptyHistory } = await contextManager();
+  const limits = { contextWindow: 400000, maxTokens: 4096 };
+  const model = { id: "test", provider: "desktop", api: "openai-completions", ...limits };
+  const context = { messages: [{ role: "system", content: "test" }, user("续写")] };
+  let calls = 0;
+  const wrapped = createRequestStream(() => {
+    calls++;
+    const message = { ...assistant(block("收到")), usage: { input: 150000, cacheRead: 90000, cacheWrite: 10000, output: 1 } };
+    return {
+      async *[Symbol.asyncIterator]() { yield { type: "done", message }; },
+      result: async () => message,
+    };
+  }, { inputLimit: 2000000, history: emptyHistory(), config: { modelId: "test" },
+    state: { revision: 1 }, manualEdits: [], anchors }, limits);
+  const request = () => wrapped.streamFn(model, context, {}).result();
+  for (let i = 0; i < 8; i++) assert.equal((await request()).stopReason, "stop");
+  assert.equal(wrapped.terminal().usage.turnInputTokens, 2000000);
+  assert.equal((await request()).stopReason, "error");
+  assert.equal(wrapped.terminal().failure.code, "model_input_budget_exceeded");
+  assert.equal(calls, 8);
+});
+
+test("composition budgets reject invalid overrides before starting a worker", async t => {
+  const { createDesktopChat } = await import("../src/chat-service.ts");
+  const { createRequestStream } = await import("../src/pi-worker.mjs");
+  let chat;
+  const root = await temp(t, () => chat?.close());
+  chat = await createDesktopChat(root, resources, process.execPath, assert.fail, assert.fail, assert.fail);
+  for (const value of [0, null, Infinity, -1, "unlimited"]) {
+    for (const key of ["maxInputTokensPerRound", "maxWallClockMs", "maxToolCallsPerRound"]) {
+      if (key === "maxInputTokensPerRound" && value === "unlimited") continue;
+      await assert.rejects(chat.prompt("创作一首器乐曲", {}, () => {}, undefined, undefined,
+        { budgetLimits: { [key]: value } }), /invalid_execution_budget/);
+    }
+    if (value !== "unlimited") assert.throws(() => createRequestStream(assert.fail, { inputLimit: value }, {}), /invalid_execution_budget/);
+  }
+});
+
 test("Batch 1 accounts for provider usage on length, abort, dropped stream and empty retries", async () => {
   const { createRequestStream } = await import("../build/runtime/pi-worker.mjs");
   const { emptyHistory } = await contextManager();
@@ -3280,4 +3469,441 @@ test("real Lite clip occupancy reaches the desktop program through the ten-tool 
   assert.equal(result.score_summary.cross_track_onsets, 1);
   const saved = (await load(root)).messages.find(m => m.role === "toolResult");
   assert.deepEqual(JSON.parse(saved.content[0].text).score_summary, result.score_summary);
+});
+
+test("Batch A note diagnostics survive direct, nested batch, PTC and score truncation", async t => {
+  const { createDesktopChat } = await import("../src/chat-service.ts");
+  const { compactBatchReceipt, shortenToolResult } = await import("../src/context-optimizer.ts");
+  const { slimToolResponse } = await contextManager();
+  const { midiWriteReceipt } = await import("../../music_agent_core/packages/pi-core/src/context-optimizer.ts");
+  const dropped = [{ track_id: "trk-1", requested_new_notes: 268, added: 184, dropped_notes: 84, reconcilable: true }];
+  const outside = [{ track_id: "trk-2", requested_new_notes: 1, reconcilable: false, reason: "execution_failed",
+    out_of_bounds: { pitch: 40, bar_number: 32, start_beat: 127.5, end_beat: 128.3, boundary_limit: 128 } }];
+  const ok = { status: "succeeded", revision: 2, note_diagnostics: dropped, protection_diff: [long.repeat(50)] };
+  const failure = { status: "failed", error_code: "note_outside_range", note_diagnostics: outside };
+  assert.deepEqual(midiWriteReceipt(ok).note_diagnostics, dropped);
+  const direct = slimToolResponse("music_revise", ok);
+  assert.ok(direct.payload_truncated);
+  assert.deepEqual(direct.note_diagnostics, dropped);
+  assert.deepEqual(slimToolResponse("music_revise", failure).note_diagnostics, outside);
+  const nested = { steps: [{ index: 0, response: { steps: [{ index: 0, response: ok }, { index: 1, response: failure }] } }] };
+  const batch = compactBatchReceipt(nested, 100);
+  assert.deepEqual(batch.steps[0].batch.steps.map(step => step.note_diagnostics), [dropped, outside]);
+  const parse = message => JSON.parse(wireText(message));
+  const shorten = (body, name) => parse(shortenToolResult({ ...tool("id", body), toolName: name }, 90));
+  assert.deepEqual(shorten(batch, "music_batch").steps[0].batch.steps[1].note_diagnostics, outside);
+  const score_summary = { revision: 2, window: { start_beat: 0, end_beat: 4 }, rows: [long] };
+  assert.deepEqual(shorten({ ...ok, score_summary }, "music_revise").note_diagnostics, dropped);
+  let chat;
+  const root = await temp(t, () => chat?.close());
+  chat = await createDesktopChat(root, resources, process.execPath,
+    async (_, args) => ({ ...(args.track_id === "trk-1" ? ok : failure), score_summary }),
+    async () => ({ revision: 1 }), async () => anchors);
+  const code = "for (const track_id of ['trk-1','trk-2']) call('music_revise',{action:'range_replace',track_id});return 1";
+  const model = await modelServer(t, (res, _, n) => n === 1 ? invokeTool(res, "program", "music_program", { code }) : answer(res, "已检查"));
+  await chat.prompt("检查片段", model.config, () => {});
+  const ptc = parse(model.requests[1].request.messages.at(-1));
+  assert.equal(ptc.error_code, "note_outside_range");
+  assert.deepEqual(ptc.steps.map(step => step.note_diagnostics), [dropped, outside]);
+  assert.deepEqual(shorten(ptc, "music_program").steps.map(step => step.note_diagnostics), [dropped, outside]);
+  delete ptc.score_summary;
+  assert.deepEqual(shorten(ptc, "music_program").steps.map(step => step.note_diagnostics), [dropped, outside]);
+});
+
+test("Batch A audit retries preserve execution fences and block repeated PTC import/save analysis", async t => {
+  const { isReadOnlyMusicTool } = await import("../../music_agent_core/index.ts");
+  const { createDesktopChat } = await import("../src/chat-service.ts");
+  const audit = { mode: "stem_audit" };
+  const writes = [{ mode: "audio_transcribe", project_import: {} }, { mode: "style_profile", save_as: "one" }];
+  assert.equal(isReadOnlyMusicTool("music_analyze", audit), false);
+  assert.equal(isReadOnlyMusicTool("music_batch", { steps: [{ op: "music_analyze", ...audit }] }, "dedup"), true);
+  for (const args of [...writes, { ...audit, save: true }, { ...audit, output_artifact: "x" }])
+    assert.equal(isReadOnlyMusicTool("music_analyze", args, "dedup"), false);
+  let chat, calls = 0;
+  const root = await temp(t, () => chat?.close());
+  chat = await createDesktopChat(root, resources, process.execPath, async () => ({ status: "succeeded", revision: ++calls }),
+    async () => ({ revision: 0 }), async () => anchors);
+  const model = await modelServer(t, (res, _, n) => {
+    if (n > 4) return answer(res, "已检查");
+    const args = writes[Math.floor((n - 1) / 2)];
+    invokeTool(res, "write-" + n, "music_program", { code: "call('music_analyze'," + JSON.stringify(args) + ");return " + n });
+  });
+  await chat.prompt("检查素材", model.config, () => {});
+  for (const n of [2, 4]) assert.match(JSON.parse(wireText(model.requests[n].request.messages.at(-1))).error_code, /ptc_write_already_dispatched/);
+  assert.equal(calls, 2);
+});
+
+test("Batch A ledger persists cumulative uncached, cache and explicit reasoning usage without double charging", async t => {
+  let task;
+  const root = await temp(t, () => task?.close());
+  task = await (await runtime()).openTask(path.join(root, "task"), resources, process.execPath);
+  const model = await modelServer(t, (res, _, n) => {
+    if (n === 1) return invokeTool(res, "inspect", "music_inspect", { view: "summary" },
+      { prompt_tokens: 100, prompt_tokens_details: { cached_tokens: 20, cache_write_tokens: 5 }, completion_tokens: 8 });
+    answer(res, "完成", { prompt_tokens: 90, prompt_cache_hit_tokens: 30,
+      completion_tokens: 10, completion_tokens_details: { reasoning_tokens: 6 } });
+  });
+  await task.chat("检查工程", model.config, () => {});
+  await task.close();
+  task = undefined;
+  const dir = path.join(root, ".run-ledger");
+  const files = (await require("node:fs/promises").readdir(dir)).filter(f => f.endsWith(".ndjson"));
+  const records = [];
+  for (const file of files) records.push(...(await readFile(path.join(dir, file), "utf8")).trim().split("\n").map(s => JSON.parse(s).record));
+  const rows = records.filter(r => r.stage === "usage");
+  assert.deepEqual(rows.map(r => [r.input_tokens, r.uncached_input_tokens, r.cache_read_tokens, r.cache_write_tokens,
+    r.output_tokens, r.reasoning_tokens]), [[100, 75, 20, 5, 8, undefined], [190, 135, 50, 5, 18, 6]]);
+  assert.ok(records.some(r => r.stage === "turn" && r.input_tokens === 190 && r.reasoning_tokens === 6));
+});
+
+test("Batch A Lite note receipts reach the model through direct and PTC writes", async t => {
+  let task;
+  const root = await temp(t, () => task?.close());
+  task = await (await runtime()).openTask(root, resources, process.execPath);
+  const track_id = (await task.add("旋律", "gm.piano")).addedTrack;
+  const note = { start: 0, length: 1, velocity: 80, pitch: 60 };
+  const replace = { action: "range_replace", track_id, start_beat: 0, end_beat: 4 };
+  const model = await modelServer(t, (res, _, n) => {
+    if (n === 1) return invokeTool(res, "write", "music_revise", { ...replace, notes: [note, note] });
+    if (n === 2) {
+      const args = { ...replace, notes: [{ ...note, start: 3.5 }] };
+      return invokeTool(res, "check", "music_program", { code: "return call('music_revise'," + JSON.stringify(args) + ")" });
+    }
+    answer(res, "已检查");
+  });
+  await task.chat("检查音符写入回执", model.config, () => {});
+  const receipt = n => JSON.parse(wireText(model.requests[n].request.messages.at(-1)));
+  assert.equal(receipt(1).note_diagnostics?.[0].dropped_notes, 1, JSON.stringify(receipt(1)));
+  assert.equal(receipt(2).steps[0].note_diagnostics?.[0].out_of_bounds.boundary_limit, 4, JSON.stringify(receipt(2)));
+});
+
+test("composition freezes the wire prefix across writes and conflicts until the next turn", async t => {
+  const { createDesktopChat } = await import("../src/chat-service.ts");
+  let chat, revision = 1;
+  const root = await temp(t, () => chat?.close());
+  const expected = [];
+  chat = await createDesktopChat(root, resources, process.execPath, async (name, args, head) => {
+    if (name === "music_inspect") return { status: "succeeded", revision, tracks: [] };
+    expected.push(head);
+    if (args.name === "conflict") revision = 8;
+    if (head !== revision) return { status: "rejected", error_code: "stale_expected_revision", current_revision: revision };
+    return { status: "succeeded", revision: ++revision, track_id: args.name };
+  }, async () => ({ revision }), async () => ({ ...anchors, invariants: "anchor-" + revision }));
+  const steps = ["one", "two", "conflict", "unverified", "summary", "verified"];
+  const model = await modelServer(t, (res, _, n) => {
+    const name = steps[n - 1];
+    if (!name) return answer(res, "收到");
+    if (name === "summary") return invokeTool(res, name, "music_inspect", { view: "summary" });
+    invokeTool(res, name, "music_arrange", { action: "create_track", kind: "midi", name });
+  });
+  await chat.prompt("创作一首乐曲", model.config, () => {});
+  assert.deepEqual(expected, [1, 2, 3, 3, 8]);
+  const requests = model.requests.map(entry => entry.request.messages);
+  const prefix = Buffer.from(JSON.stringify(requests[0]).slice(0, -1));
+  assert.match(prefix.toString(), /anchor-1/);
+  for (const messages of requests.slice(1)) {
+    assert.ok(Buffer.from(JSON.stringify(messages)).subarray(0, prefix.length).equals(prefix));
+  }
+  const receipts = requests.at(-1).filter(m => m.role === "tool").map(m => JSON.parse(wireText(m)));
+  assert.deepEqual(receipts.map(r => r.revision ?? r.current_revision), [2, 3, 8, 8, 8, 9]);
+  assert.equal(receipts[3].error_code, "stale_expected_revision");
+  await chat.prompt("继续写副歌", model.config, () => {});
+  const fresh = model.requests.at(-1).request.messages.map(wireText).find(s => s.startsWith("当前工程状态"));
+  assert.equal(JSON.parse(fresh.split("\n")[1]).revision, 9);
+  assert.match(fresh, /anchor-9/);
+});
+
+test("80% of cumulative input adds one outbound save reminder only to writable composition", async t => {
+  const { createDesktopChat } = await import("../src/chat-service.ts");
+  let chat;
+  const root = await temp(t, () => chat?.close());
+  chat = await createDesktopChat(root, resources, process.execPath, async () => ({ status: "succeeded", revision: 2, tracks: [] }),
+    async () => ({ revision: 2 }), async () => anchors);
+  const args = { view: "summary" };
+  const model = await modelServer(t, (res, _, n) => {
+    const step = (n - 1) % 4;
+    if (step === 3) return answer(res, "收到");
+    const out = stream(res);
+    out.chunk({ role: "assistant", reasoning_content: "复核" + n });
+    out.chunk({ tool_calls: [{ index: 0, id: "check-" + n, type: "function",
+      function: { name: "music_inspect", arguments: JSON.stringify(args) } }] });
+    out.chunk({}, "tool_calls", { prompt_tokens: [60, 20, 10][step], prompt_tokens_details: { cached_tokens: 5 }, completion_tokens: 3 });
+    out.finish();
+  });
+  for (const [text, readOnly] of [["续写一段", false], ["续写一段", true], ["检查工程", false]]) {
+    await chat.prompt(text, model.config, () => {}, undefined, undefined,
+      { readOnly, budgetLimits: { maxInputTokensPerRound: 100 } });
+  }
+  const requests = model.requests.map(({ request }) => request.messages);
+  const reminders = requests.flatMap((messages, i) => messages.filter(m => /80%.*收尾.*显式保存/.test(wireText(m))).map(() => i));
+  assert.deepEqual(reminders, [2]);
+  const messages = requests[2];
+  assert.equal(messages.at(-1).role, "user");
+  for (const n of [1, 2]) {
+    const i = messages.findIndex(m => m.tool_calls?.[0].id === "check-" + n);
+    assert.equal(messages[i].reasoning_content, "复核" + n);
+    assert.deepEqual(JSON.parse(messages[i].tool_calls[0].function.arguments), args);
+    assert.equal(messages[i + 1].tool_call_id, "check-" + n);
+  }
+  const saved = (await load(root)).messages;
+  assert.doesNotMatch(JSON.stringify(saved), /显式保存/);
+  assert.equal(saved.filter(m => m.role === "user").length, 3);
+  assert.equal(saved.filter(m => m.role === "toolResult").length, 9);
+});
+
+async function flashStream(messages, limits = { contextWindow: 128000, maxTokens: 32768 }) {
+  const { createRequestStream } = await import("../src/pi-worker.mjs");
+  const { streamSimple } = await import("@earendil-works/pi-ai/api/openai-completions");
+  const { emptyHistory } = await contextManager();
+  const model = { id: "deepseek-flash", api: "openai-completions", provider: "desktop",
+    baseUrl: "https://api.deepseek.com", input: ["text"], reasoning: false,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, ...limits };
+  const wrapped = createRequestStream(streamSimple, { config: { modelId: model.id, baseUrl: model.baseUrl },
+    history: { ...emptyHistory(), messages }, state: { revision: 1 }, manualEdits: [], anchors }, limits);
+  const sent = [];
+  const current = [{ role: "system", content: "test", timestamp: 0 }, user("继续编曲")];
+  const request = (fetch = respond) => wrapped.streamFn(model, { messages: current }, { apiKey: "fixture", fetch }).result();
+  function respond(_, init) {
+    sent.push(JSON.parse(init.body));
+    const data = JSON.stringify({ choices: [{ index: 0, delta: { role: "assistant", content: "收到" }, finish_reason: "stop" }] });
+    return new Response("data: " + data + "\n\ndata: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
+  }
+  return { wrapped, sent, current, request, respond };
+}
+
+test("Flash invalidates stale prefix usage after compaction and keeps five full tool-loop budgets", async () => {
+  const history = [user("开头"), assistant(block("旧".repeat(82000))), user("保留"), {
+    ...assistant(block("已完成")), usage: { totalTokens: 99384, input: 97796, output: 1588 },
+  }];
+  const { wrapped, sent, current, request } = await flashStream(history);
+  for (let i = 0; i < 5; i++) {
+    assert.equal((await request()).stopReason, "stop");
+    current.push({ ...assistant(call("inspect-" + i)), usage: { totalTokens: 55000 + 5000 * i } },
+      tool("inspect-" + i, { revision: i, details: "x".repeat(22000) }));
+  }
+  const [summary, ...main] = sent;
+  assert.equal(summary.max_tokens, 1000);
+  assert.deepEqual(summary.thinking, { type: "disabled" });
+  assert.equal(summary.reasoning_effort, undefined);
+  assert.equal(wrapped.terminal().compaction.summary, "收到");
+  assert.equal(wrapped.terminal().history.at(-1).usage.totalTokens, 99384);
+  assert.deepEqual(main.map(m => m.max_tokens), Array(5).fill(32768));
+  for (const [index, body] of main.entries()) {
+    assert.equal(body.reasoning_effort, "low");
+    assert.equal(body.messages.filter(m => m.role === "tool").length, index);
+    if (index) assert.deepEqual(body.messages.slice(0, -2), main[index - 1].messages);
+  }
+});
+
+test("Flash shortens only the request copy before a tiny output and refuses an irreducible overflow", async () => {
+  const limits = { contextWindow: 24000, maxTokens: 9000 };
+  const { current, request, sent, wrapped } = await flashStream([], limits);
+  const result = tool("big", { status: "succeeded", revision: 6, details: "x".repeat(71000) });
+  current.push({ ...assistant(call("big")), usage: { totalTokens: 0 } }, result);
+  assert.equal((await request()).stopReason, "stop");
+  assert.equal(sent[0].max_tokens, 9000);
+  assert.equal(wrapped.terminal().attempts, 1);
+  const reduced = JSON.parse(wireText(sent[0].messages.at(-1)));
+  assert.equal(reduced.payload_truncated, true);
+  assert.equal(reduced.revision, 6);
+  assert.equal(JSON.parse(wireText(result)).details.length, 71000);
+  current.push(user("x".repeat(71000)));
+  assert.equal((await request()).stopReason, "error");
+  assert.equal(wrapped.terminal().failure.code, "context_length_exceeded");
+  assert.equal(sent.length, 1);
+});
+
+test("Flash folds stale current results only below the output floor and keeps the new prefix stable", async () => {
+  const limits = { contextWindow: 24000, maxTokens: 9000 };
+  const { current, request, sent, wrapped } = await flashStream([user("旧意图"), assistant(block("已完成"))], limits);
+  const midi = { status: "succeeded", track_id: "piano", revision: 8, events: ["x".repeat(145)] };
+  assert.ok(JSON.stringify(midi).length < 256); // Both general overflow budgets leave this intact.
+  for (let i = 0; i < 25; i++) {
+    const id = "read-" + i;
+    current.push(assistant(call(id, "music_inspect", { view: "midi_events", start_bar: i })), tool(id, midi));
+  }
+  current.push(assistant(call("a"), call("b")), tool("a", midi), tool("b", midi));
+  assert.equal((await request()).stopReason, "stop");
+  const byId = (request, id) => wireText(request.messages.find(m => m.tool_call_id === id));
+  assert.deepEqual(JSON.parse(byId(sent[0], "read-0")), midi);
+  const room = limits.contextWindow - 4096 - 8192 - wrapped.terminal().usage.estimatedTokens;
+  current.push(assistant(block("音".repeat(room + 360)), call("last")), tool("last", midi));
+  const original = structuredClone(current);
+  assert.equal((await request()).stopReason, "stop");
+  assert.equal(wrapped.terminal().attempts, 1);
+  assert.equal(sent.length, 2);
+  assert.ok(sent[1].max_tokens >= 8192);
+  assert.match(byId(sent[1], "read-0"), /folded.*rev=8.*trk=piano/);
+  for (const id of ["a", "b", "last"]) assert.deepEqual(JSON.parse(byId(sent[1], id)), midi);
+  assert.deepEqual(sent[1].messages.filter(m => m.role !== "tool").slice(0, -1),
+    sent[0].messages.filter(m => m.role !== "tool"));
+  assert.deepEqual(current, original);
+  current.push(assistant(call("next")), tool("next", midi));
+  assert.equal((await request()).stopReason, "stop");
+  assert.deepEqual(sent[2].messages.slice(0, -2), sent[1].messages);
+});
+
+test("emergency folding keeps errors, skills, step diagnostics and earlier user context", async () => {
+  const { emergencyToolResults } = await import("../src/context-optimizer.ts");
+  const diagnostic = [{ track_id: "piano", requested_new_notes: 10, added: 9, dropped_notes: 1 }];
+  const large = { status: "succeeded", revision: 9, output: "x".repeat(2000) };
+  const program = { ...tool("program", { ...large, steps: [{ step: 2, status: "succeeded", note_diagnostics: diagnostic }] }),
+    toolName: "music_program" };
+  const current = [user("old"), assistant(call("old")), tool("old", large), user("new"),
+    assistant(call("error"), call("skill", "music_skill"), call("program", "music_program")),
+    tool("error", { error_code: "bad_input", ...large }, true), { ...tool("skill", large), toolName: "music_skill" }, program,
+    assistant(call("one")), tool("one", large), assistant(call("two")), tool("two", large)];
+  const results = emergencyToolResults(current);
+  assert.deepEqual(results.map(m => m.toolCallId), ["program"]);
+  const body = JSON.parse(wireText(results[0]));
+  assert.equal(body.revision, 9);
+  assert.equal(body.steps[0].step, 2);
+  assert.deepEqual(body.steps[0].note_diagnostics, diagnostic);
+  assert.equal(body.payload_truncated, true);
+});
+
+test("Flash reserves calibrated Chinese input space within a custom window", async () => {
+  const limits = { contextWindow: 32000, maxTokens: 16000 };
+  const { current, request, sent, wrapped } = await flashStream([], limits);
+  current.push(user("音".repeat(18000)));
+  assert.equal((await request()).stopReason, "stop");
+  const available = limits.contextWindow - wrapped.terminal().usage.estimatedTokens - 4096;
+  assert.ok(available >= 8192 && available < limits.maxTokens);
+  assert.equal(sent[0].max_tokens, available);
+});
+
+test("Flash summary survives 4004 ms but aborts at 15 s and falls back locally", async t => {
+  const history = [user("保留开头意图"), assistant(block("旧".repeat(82000))), ...historyTurns(1)];
+  const { wrapped, request, respond } = await flashStream(history);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const started = Promise.withResolvers();
+  const pending = request(async (url, init) => {
+    if (JSON.parse(init.body).max_tokens !== 1000) return respond(url, init);
+    started.resolve(init.signal);
+    return new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason)));
+  });
+  const signal = await started.promise;
+  t.mock.timers.tick(4004);
+  assert.equal(signal.aborted, false);
+  t.mock.timers.tick(15000 - 4004);
+  assert.equal(signal.aborted, true);
+  assert.equal((await pending).stopReason, "stop");
+  assert.match(wrapped.terminal().compaction.summary, /保留开头意图/);
+});
+
+test("official Flash defaults to native low for writable composition and follow-up edits and blocks truncated calls", async () => {
+  const { createRequestStream } = await import("../src/pi-worker.mjs");
+  const { streamSimple } = await import("@earendil-works/pi-ai/api/openai-completions");
+  const { emptyHistory } = await contextManager();
+  const limits = { contextWindow: 128000, maxTokens: 32768 };
+  const official = "https://api.deepseek.com/v1";
+  for (const [mode, override, expected, baseUrl = official, id = "deepseek-flash"] of [
+    [{ composing: true }, {}, "low"],
+    [{ composing: true }, { effortDefault: true }, "low", "https://api.deepseek.com"],
+    [{ composing: true }, { effort: "high", effortDefault: false }, "high"],
+    [{ composing: true }, { effortDefault: false }, undefined],
+    [{ composing: false }, { effortDefault: true }, "low"],
+    [{}, {}, "low"],
+    [{}, { effort: "high", effortDefault: false }, "high"],
+    [{}, { effortDefault: false }, undefined],
+    [{ readOnly: true }, {}, undefined],
+    [{ refining: true }, {}, undefined],
+    [{ mixOnly: true }, {}, undefined],
+    [{}, {}, undefined, "https://api.deepseek.com.example.invalid/v1"],
+    [{}, {}, undefined, official, "deepseek-pro"],
+  ]) {
+    const model = { id, api: "openai-completions", provider: "desktop", baseUrl,
+      input: ["text"], reasoning: false, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, ...limits };
+    const text = mode.composing ? "创作" : "给伴奏和主旋律加上自然的强弱呼吸和微律动";
+    const history = emptyHistory();
+    if (!mode.composing) history.messages = historyTurns(2);
+    const wrapped = createRequestStream(streamSimple, { config: { modelId: model.id, baseUrl, ...override }, ...mode,
+      text, history, state: { revision: 1 }, manualEdits: [], anchors }, limits);
+    const sent = [];
+    const result = await wrapped.streamFn(model, { messages: [{ role: "system", content: "test" }, user(text)] }, {
+      apiKey: "fixture", fetch: async (_, init) => {
+        sent.push(JSON.parse(init.body));
+        const delta = { role: "assistant", tool_calls: [{ index: 0, id: "cut", type: "function",
+          function: { name: "music_project", arguments: '{"action":"save"}' } }] };
+        const data = JSON.stringify({ choices: [{ index: 0, delta, finish_reason: "length" }] });
+        return new Response("data: " + data + "\n\ndata: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
+      },
+    }).result();
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].reasoning_effort, expected);
+    assert.deepEqual(sent[0].thinking, expected ? { type: "enabled" } : undefined);
+    assert.equal(wrapped.terminal().failure.code, "model_output_limit");
+    assert.equal(result.content.some(c => c.type === "toolCall"), false);
+  }
+});
+
+test("default composition stem audit keeps failures, peaks and mapping evidence without gain advice", async t => {
+  const { createDesktopChat } = await import("../src/chat-service.ts");
+  const { slimToolResponse } = await contextManager();
+  const bands = { sub: 0.13, bass: 0.17, low_mid: 0.29, mid: 0.24, presence: 0.12, air: 0.05 };
+  const audit = {
+    status: "succeeded", revision: 4, passed: false, policy_id: "default_balanced",
+    blocking_flags: ["master_clipping", "stem_silent_signal", "instrument_missing"],
+    warnings: ["quiet_onset_window", "note_mapping_anomaly", "stem_hot_headroom"],
+    band_overlap: [{ band: "presence", pairs: [{ track_ids: ["t1", "t2"], overlap_fraction: 0.4 }] }],
+    master_audio: { peak_dbfs: -0.4, ebu_r128: { true_peak_dbtp: 0.1, integrated_lufs: -15 } },
+    suggested_mix_deltas: [{ track_id: "t1", suggested_volume_delta_db: 6 }],
+    stems: Array.from({ length: 7 }, (_, i) => ({
+      track_id: "t" + i, kind: "midi", role: "harmony", status: !i ? "silent_signal" : i === 1 ? "under_target" : "audible",
+      sound_binding: { sound_id: "piano", preset_id: "grand", resource_digest: "a".repeat(64) },
+      muted: false, volume_db: -3, note_count: 12, peak_dbfs: i ? -2 : null, rms_dbfs: i ? -21 : null,
+      ebu_r128: { true_peak_dbtp: i ? -1.8 : null, integrated_lufs: -22, lra_lu: 3, rms_dbfs: -21 },
+      target_relative_rms_db: -5, relative_rms_db: -11, max_safe_boost_db: 4, ...(i === 1 && { suggested_volume_delta_db: 6 }),
+      spectrum_bands: bands, spectrum_bands_dbfs: bands, spectral_centroid_hz: 920, stereo_width: 0.3,
+      shared_band_evidence: { start_seconds: 1, end_seconds: 4, overlap: 0.4 },
+      note_evidence: { attribution: "stem_window_only", below_threshold: 1, threshold_dbfs: -60, windows: 12,
+        anomaly_count: i === 1 ? 1 : 0, note_counts: { mapped: 11, unmapped: 1 },
+        examples: [{ start_beat: 0, peak_dbfs: null }, ...(i === 1 ? [{ start_beat: 1, mapping_suspect_pitch: 48 }] : [])] },
+    })),
+  };
+  let chat;
+  const root = await temp(t, () => chat?.close());
+  chat = await createDesktopChat(root, resources, process.execPath, async () => audit,
+    async () => ({ revision: 4 }), async () => anchors);
+  const full = slimToolResponse("music_analyze", audit);
+  const model = await modelServer(t, (res, _, n) => n % 2
+    ? invokeTool(res, "audit-" + n, "music_analyze", { mode: "stem_audit", ...(n === 3 && { policy_id: "folk_intimate" }) })
+    : answer(res, "已检查"));
+  for (const text of ["写一首钢琴曲", "续写副歌", "检查混音"]) await chat.prompt(text, model.config, () => {});
+  const [filtered, explicit, ordinary] = [1, 3, 5].map(i => JSON.parse(wireText(model.requests[i].request.messages.at(-1))));
+  assert.deepEqual(explicit, full);
+  assert.deepEqual(ordinary, full);
+  assert.deepEqual(filtered.blocking_flags, audit.blocking_flags);
+  assert.equal(filtered.passed, false);
+  assert.deepEqual(filtered.warnings, ["note_mapping_anomaly", "stem_hot_headroom"]);
+  assert.equal(filtered.band_overlap, undefined);
+  assert.deepEqual(explicit.band_overlap, audit.band_overlap);
+  assert.deepEqual(filtered.master_audio, audit.master_audio);
+  assert.equal(filtered.stems[0].status, "silent_signal");
+  assert.deepEqual(filtered.stems.map(s => s.ebu_r128), audit.stems.map(s => s.ebu_r128));
+  assert.equal(filtered.stems[1].note_evidence.anomaly_count, 1);
+  assert.equal(filtered.stems[1].note_evidence.examples[0].mapping_suspect_pitch, 48);
+  assert.doesNotMatch(JSON.stringify(filtered), /quiet_onset_window|below_threshold|suggested_|under_target|relative_rms|max_safe_boost/);
+  const bytes = value => Buffer.byteLength(JSON.stringify(value));
+  t.diagnostic(`stem_audit fixture ${bytes(full)} B -> ${bytes(filtered)} B`);
+  assert.ok(bytes(filtered) < bytes(full) * 0.5);
+});
+
+test("desktop batch receipts carry both catalog and search pagination through shared compaction", async () => {
+  const { compactBatchReceipt } = await import("../src/context-optimizer.ts");
+  const sound = { sound_id: "keys", display_name: "Piano" };
+  const preset = { preset_id: "felt", label: "Felt Piano" };
+  const { steps } = compactBatchReceipt({ status: "succeeded", steps: [
+    { index: 0, response: { resources: [{ ...sound, presets: [preset] }], next_cursor: "page-2" } },
+    { index: 1, response: { matches: [{ ...sound, matched_presets: [preset], next_preset_offset: 1 }],
+      candidates: [sound], ambiguous: true, fallback: false, next_offset: 3 } },
+  ] });
+  assert.equal(steps[0].resources[0].presets[0].preset_id, "felt");
+  assert.equal(steps[0].next_cursor, "page-2");
+  assert.equal(steps[1].next_offset, 3);
+  assert.deepEqual(steps[1].matches[0].matched_presets, [preset]);
+  assert.equal(steps[1].matches[0].next_preset_offset, 1);
+  assert.deepEqual(steps[1].candidates, [sound]);
+  assert.equal(steps[1].ambiguous, true);
+  assert.equal(steps[1].fallback, false);
 });

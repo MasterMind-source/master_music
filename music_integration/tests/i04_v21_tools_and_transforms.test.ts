@@ -154,6 +154,8 @@ test('I04 real engine: E11 sound CRUD+preview, semantic revise+7-scope protectio
       duration_seconds: 1.5,
     });
     assertNoHostLeaks(preview, 'music_sound(preview)');
+    assert.equal(preview.artifact, 'previews/i04_ep.wav');
+    await fs.access(path.join(ws, preview.artifact));
     assert.equal(preview.non_silent, true);
     assert.equal(preview.sample_rate, 48000);
     assert.equal(preview.clipped, 0);
@@ -165,6 +167,27 @@ test('I04 real engine: E11 sound CRUD+preview, semantic revise+7-scope protectio
     // 2) Create project + 3 tracks via V2 composite tools
     const proj = await svc.invoke('music_project', { action: 'create', name: 'i04-composite' });
     const sid = proj.session_id;
+    assert.equal((await svc.adapter.call('discover')).desktop_edit.version, 1);
+    assert.equal((await svc.invoke('music_inspect', { view: 'summary' })).schema_version, '2.0');
+    const play = () => svc.invoke('music_sound', { action: 'preview', sound_id: 'sf2.i04_pack',
+      preset_id: 'sf2.b0.p4', artifact: preview.artifact, duration_seconds: 0.5 });
+    const first = await play(), second = await play();
+    assert.notEqual(first.artifact, second.artifact);
+    for (const { artifact } of [first, second]) {
+      assert.match(artifact, /^artifacts\/preview-[a-f0-9-]+\.wav$/);
+      const analyzed = await svc.invoke('music_analyze', { mode: 'audio', artifact });
+      assert.equal(analyzed.artifact, artifact);
+      assert.equal(analyzed.non_silent, true);
+    }
+    // This file really exists at workspace level, outside the open project.
+    await assert.rejects(svc.invoke('music_analyze', { mode: 'audio', artifact: preview.artifact }), /integration_error/);
+    await assert.rejects(svc.invoke('music_analyze', { mode: 'audio', artifact: '../' + preview.artifact }), /artifact_path_unsafe/);
+    await assert.rejects(svc.invoke('music_analyze', { mode: 'audio', artifact: first.artifact, session_id: 'other' }), /session_mismatch/);
+    for (const track_id of ['master', 'master_bus']) {
+      await assert.rejects(svc.invoke('music_mix', { action: 'update', track_id,
+        automation: [{ parameter: 'gain_db', points: [{ beat: 0, value: -2 }] }] }),
+        { code: 'invalid_automation_track', hint: /per MIDI\/audio track/ });
+    }
     await svc.invoke('music_project', { action: 'set_timeline', bpm: 120, numerator: 4, denominator: 4 });
 
     const trBass = await svc.invoke('music_arrange', { action: 'create_track', kind: 'midi', name: 'Bass' });

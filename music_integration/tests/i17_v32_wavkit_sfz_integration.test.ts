@@ -5,7 +5,6 @@ import path from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { analyzeWavBuffer } from '../packages/core/analysis.js';
 import type { SessionSummary } from '../packages/core/contracts.js';
 import { parseMidiBuffer } from '../packages/core/midi-io.js';
 
@@ -185,7 +184,8 @@ test('I17 MCP renders and audits a mixed SF2, WavKit and SFZ Sound Pack with Lit
     assert.partialDeepStrictEqual(bound.binding, { ...binding, sound_id });
     const preview = await sound('preview', { sound_id, artifact: `previews/${format}.wav` });
     assert.partialDeepStrictEqual(preview.binding, { ...binding, sound_id });
-    const audio = analyzeWavBuffer(await fs.readFile(path.join(workspace, preview.artifact)));
+    const audio = await call('music_analyze', { mode: 'audio', artifact: preview.artifact });
+    assert.equal(audio.artifact, preview.artifact);
     assert.equal(audio.non_silent, true);
     assert.equal(audio.clipped_samples, 0);
   }

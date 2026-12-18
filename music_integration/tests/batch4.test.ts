@@ -115,6 +115,7 @@ test('stem_audit measures MIDI, imported audio, shared returns and master R128',
   }
   assert.deepEqual(audit.stems.map((s: any) => s.kind).sort(), ['audio', 'midi', 'return', 'return']);
   for (const s of audit.stems) {
+    if (s.kind !== 'midi') assert.deepEqual(s.note_evidence, { applicable: false, reason: s.kind });
     assert.ok(Number.isFinite(s.phase_correlation) && Math.abs(s.phase_correlation) <= 1, s.track_id);
     assert.ok(Number.isFinite(s.dynamic_range_db) && s.dynamic_range_db >= 0);
     assert.ok(s.spectrum_bands);
@@ -273,4 +274,84 @@ test('Schema 1.0 preserves master R128, reports null stem R128 and omits GR', as
   assert.equal(audit.stems[0].ebu_r128, null);
   assert.equal(audit.gr_stats, undefined);
   assert.equal(audit.stems[0].gr_stats, undefined);
+});
+
+test('note receipts reconcile engine additions, localize range failures and keep batch steps distinct', async t => {
+  const { service, track_id } = await setup(t);
+  const note = { start: 0, length: 1, pitch: 60, velocity: 80 };
+  const replace = { action: 'range_replace', track_id, start_beat: 0, end_beat: 4 };
+  const write = (notes: object[]) => service.invoke('music_revise', { ...replace, notes,
+    expected_revision: service.adapter.getRevision() });
+  const result = await write([note, note]);
+  assert.deepEqual(result.note_diagnostics, [{ track_id, requested_new_notes: 2, added: 1, dropped_notes: 1, reconcilable: true }]);
+  const inspect = () => service.invoke('music_inspect', { view: 'summary', include_notes: true });
+  const before = await inspect();
+  const bad = { ...note, start: 3.5, length: 0.8 };
+  await assert.rejects(write([bad]), error => {
+    const receipt = service.errorResponse(error);
+    assert.equal(receipt.error_code, 'note_outside_range');
+    assert.deepEqual(receipt.note_diagnostics, [{ track_id, requested_new_notes: 1, reconcilable: false,
+      reason: 'execution_failed', out_of_bounds: { bar_number: 1, pitch: 60, start_beat: 3.5, end_beat: 4.3, boundary_limit: 4 } }]);
+    return true;
+  });
+  assert.deepEqual((await inspect()).tracks[0].notes, before.tracks[0].notes);
+  const batch = await service.invoke('music_batch', { stop_on_error: false, steps: [
+    { op: 'music_revise', ...replace, notes: [bad], expected_revision: before.revision },
+    { op: 'music_revise', ...replace, notes: [note, note], expected_revision: before.revision },
+  ] });
+  assert.equal(batch.steps[0].response.note_diagnostics[0].out_of_bounds.boundary_limit, 4);
+  assert.equal(batch.steps[1].response.note_diagnostics[0].dropped_notes, 1);
+
+  const edit = { action: 'edit_midi', track_id, notes: [note] };
+  await assert.rejects(service.invoke('music_arrange', edit, undefined, undefined, [track_id]), error => {
+    assert.deepEqual(service.errorResponse(error).note_diagnostics,
+      [{ track_id, requested_new_notes: 1, reconcilable: false, reason: 'lock_rejected' }]);
+    return true;
+  });
+  const call = service.adapter.call.bind(service.adapter);
+  t.mock.method(service.adapter, 'call', async (...args: Parameters<typeof call>) =>
+    args[0] === 'midi_edit' ? { updated: 1, removed: 1 } : call(...args));
+  const mixed = await service.invoke('music_arrange', { ...edit, notes: [note,
+    { ...note, action: 'update', note_id: 1 }, { ...note, action: 'delete', note_id: 2 }] });
+  assert.deepEqual(mixed.note_diagnostics, [{ track_id, requested_new_notes: 1, reconcilable: false, reason: 'missing_added' }]);
+});
+
+test('clip source diagnostics use timeline beats and count only additions per edit step', async t => {
+  const { service, track_id } = await setup(t);
+  const { session_id, revision } = await service.invoke('music_inspect', { view: 'summary' });
+  const note = { start: 3.5, length: 1, pitch: 61, velocity: 80 };
+  const edit = await service.invoke('music_arrange', { action: 'desktop_edit', track_id, session_id,
+    edit_action: 'apply', expected_revision: revision, operation_id: 'diag-clip', edit_steps: [
+      { op: 'clip_create', start: 8, length: 4 }, { op: 'clip_notes', clip_id: '@created', notes: [note] },
+    ] });
+  assert.deepEqual(edit.note_diagnostics, [{ track_id, clip_id: '@created', edit_step_index: 1, requested_new_notes: 1,
+    added: 1, dropped_notes: 0, reconcilable: true, out_of_bounds: { bar_number: 3, pitch: 61,
+      start_beat: 11.5, end_beat: 12.5, boundary_limit: 12 } }]);
+  const clip_id = edit.steps[0].clip_id;
+  const clip = await service.invoke('music_inspect', { view: 'clips', track_id });
+  const original = clip.clips[0].notes[0];
+  assert.equal(original.length, 1);
+  const patch = await service.invoke('music_arrange', { action: 'desktop_edit', track_id, session_id,
+    edit_action: 'apply', expected_revision: edit.revision, operation_id: 'diag-clip-patch', edit_steps: [
+      { op: 'clip_notes', clip_id, notes: [{ action: 'delete', note_id: original.note_id }, note] },
+    ] });
+  assert.equal(patch.note_diagnostics[0].requested_new_notes, 1);
+  assert.equal(patch.note_diagnostics[0].out_of_bounds.boundary_limit, 12);
+});
+
+test('silent MIDI stems infer blank and unknown roles and keep unresolved voices unknown', async t => {
+  const { service, track_id } = await setup(t);
+  const create = (name: string) => service.invoke('music_arrange', { action: 'create_track', name, kind: 'midi' });
+  const bass = await create('贝斯');
+  const other = await create('未命名');
+  const call = service.adapter.call.bind(service.adapter);
+  t.mock.method(service.adapter, 'call', async (...args: Parameters<typeof call>) => {
+    const result = await call(...args);
+    if (args[0] === 'session_summary') for (const track of result.tracks) track.role = track.track_id === track_id ? '' : 'unknown';
+    return result;
+  });
+  const audit = await service.invoke('music_analyze', { mode: 'stem_audit', start_bar: 0, end_bar: 1,
+    track_ids: [track_id, bass.track_id, other.track_id] });
+  assert.deepEqual(audit.stems.map((s: any) => s.role), ['lead', 'bass', 'unknown']);
+  for (const stem of audit.stems) assert.deepEqual(stem.note_evidence, { applicable: false, reason: 'no_active_notes' });
 });

@@ -33,8 +33,8 @@ SHOWCASES = ["examples/v022-mix-showcase", "examples/v023-multistyle-showcase"]
 DOCUMENTS += sorted(str(file.relative_to(ROOT)) for folder in SHOWCASES
                     for file in (ROOT / folder).rglob("*.md"))
 MARKDOWN = MarkdownIt("commonmark").enable("table")
-RELEASE_BASE = "https://github.com/MasterMind-source/master_music/releases/download/v0.2.3-beta/"
-PACKAGE_VERSION = "0.2.3"
+RELEASE_BASE = "https://github.com/MasterMind-source/master_music/releases/download/v0.2.4/"
+PACKAGE_VERSION = "0.2.4"
 
 
 class HTMLTargets(HTMLParser):
@@ -149,7 +149,7 @@ def verify_filenames():
     mac = mac_template.replace("${version}", PACKAGE_VERSION).replace("${process.arch}", "arm64")
     lock = json.loads((desktop / "package-lock.json").read_text())
     if not (package["version"] == lock["version"] == lock["packages"][""]["version"] == VERSION == PACKAGE_VERSION
-            and TAG == f"v{VERSION}-beta" and RELEASE_BASE.endswith(f"/{TAG}/")):
+            and TAG == f"v{VERSION}" and RELEASE_BASE.endswith(f"/{TAG}/")):
         raise ValueError("release and desktop versions disagree")
 
     # Forge MakerDeb maps x64 to amd64; its default Debian revision is empty.
@@ -171,7 +171,7 @@ def verify_filenames():
         raise ValueError("release page and four package URLs must be in 下载与开始")
     links = [target for kind, target in inspect_markdown(readme)[0] if kind == "link"]
     if [link for link in links if link.startswith(releases + "/tag/")] != [f"{releases}/tag/{TAG}"]:
-        raise ValueError("README release page differs from the target beta")
+        raise ValueError("README release page differs from the target release")
     assets = [link for link in links if link.startswith(releases + "/download/")]
     if Counter(assets) != Counter(RELEASE_BASE + name for name in expected):
         raise ValueError(f"release download targets must be exactly {', '.join(sorted(expected))}")

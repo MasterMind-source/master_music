@@ -1,6 +1,6 @@
 export interface ExecutionBudgetLimits {
   readonly maxToolCallsPerRound?: number;
-  readonly maxInputTokensPerRound?: number;
+  readonly maxInputTokensPerRound?: number | "unlimited";
   readonly maxWallClockMs?: number;
 }
 
@@ -22,7 +22,7 @@ export interface ExecutionBudgetSnapshot {
 
 export class ExecutionBudgetTracker {
   private readonly maxToolCalls: number;
-  private readonly maxInputTokens: number;
+  private readonly maxInputTokens: number | "unlimited";
   private readonly maxWallClockMs: number;
   private startedAt: number;
   private toolCalls = 0;
@@ -35,16 +35,22 @@ export class ExecutionBudgetTracker {
   private outputTokens = 0;
 
   constructor(limits: ExecutionBudgetLimits = {}, now = Date.now()) {
-    for (const value of Object.values(limits))
+    for (const [key, value] of Object.entries(limits)) {
+      if (key === "maxInputTokensPerRound" && value === "unlimited") continue;
       if (value !== undefined && (!Number.isSafeInteger(value) || value < 1)) throw Error("invalid_execution_budget");
+    }
     this.maxToolCalls = limits.maxToolCallsPerRound ?? 24;
-    this.maxInputTokens = Math.max(1, limits.maxInputTokensPerRound ?? 180_000);
+    this.maxInputTokens = limits.maxInputTokensPerRound ?? 180_000;
     this.maxWallClockMs = Math.max(1, limits.maxWallClockMs ?? 180_000);
     this.startedAt = now;
   }
 
   get caps() {
     return { input: this.maxInputTokens, tools: this.maxToolCalls, wall: this.maxWallClockMs };
+  }
+
+  private get inputExceeded() {
+    return this.maxInputTokens !== "unlimited" && this.inputTokens > this.maxInputTokens;
   }
 
   private stop = new AbortController();
@@ -72,7 +78,7 @@ export class ExecutionBudgetTracker {
   }
   check(now = Date.now()) {
     if (now - this.startedAt >= this.maxWallClockMs) this.cancel("wall_clock_exceeded");
-    if (this.inputTokens > this.maxInputTokens) this.cancel("input_tokens_exceeded");
+    if (this.inputExceeded) this.cancel("input_tokens_exceeded");
     this.signal.throwIfAborted();
   }
 
@@ -120,7 +126,7 @@ export class ExecutionBudgetTracker {
   recordUsage(inputDelta: number, outputDelta: number): void {
     if (Number.isFinite(inputDelta)) this.inputTokens += Math.max(0, inputDelta);
     if (Number.isFinite(outputDelta)) this.outputTokens += Math.max(0, outputDelta);
-    if (this.inputTokens > this.maxInputTokens) this.cancel("input_tokens_exceeded");
+    if (this.inputExceeded) this.cancel("input_tokens_exceeded");
   }
 
   snapshot(now = Date.now()): ExecutionBudgetSnapshot {
@@ -129,7 +135,7 @@ export class ExecutionBudgetTracker {
     if (this.toolCalls > this.maxToolCalls) {
       warnings.push(`tool_calls_exceeded:${this.toolCalls}>${this.maxToolCalls}`);
     }
-    if (this.inputTokens > this.maxInputTokens) {
+    if (this.inputExceeded) {
       warnings.push(`input_tokens_exceeded:${this.inputTokens}>${this.maxInputTokens}`);
     }
     if (elapsedMs > this.maxWallClockMs) {
@@ -141,7 +147,7 @@ export class ExecutionBudgetTracker {
     const withinBudget = warnings.length === 0;
     const remediationHint = withinBudget
       ? undefined
-      : "Combine track creation, sound binding, MIDI edits, and mix updates with music_batch and query sliced music_session_summary before retrying.";
+      : "Combine track creation, sound binding, MIDI edits, and mix updates with music_batch and query music_inspect(view=summary) before retrying.";
     return Object.freeze({
       toolCalls: this.toolCalls,
       batchCalls: this.batchCalls,

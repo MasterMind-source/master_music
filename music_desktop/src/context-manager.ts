@@ -339,6 +339,7 @@ export function sanitizeMessagesForRequest(
 }
 
 const diagnosticKeys = [
+  "note_diagnostics",
   "status",
   "revision",
   "error_code",
@@ -490,19 +491,16 @@ export function estimateTokens(value: unknown): number {
   return Math.ceil(ordinary / 3.7 + wide);
 }
 
-export function measuredInput(
-  usage: Record<string, unknown> | undefined,
-): number | undefined {
-  const values = [usage?.input, usage?.cacheRead, usage?.cacheWrite];
-  const total = values.reduce<number>(
-    (sum, value) =>
-      sum +
-      (typeof value === "number" && Number.isFinite(value) && value >= 0
-        ? value
-        : 0),
-    0,
-  );
-  return total > 0 ? total : undefined;
+export const writableChatLimits = { maxInputTokensPerRound: "unlimited", maxWallClockMs: 600_000 } as const;
+
+export function inputBreakdown(usage?: Record<string, unknown>) {
+  const tokens = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+  return { uncached_input_tokens: tokens(usage?.input), cache_read_tokens: tokens(usage?.cacheRead),
+    cache_write_tokens: tokens(usage?.cacheWrite) };
+}
+
+export function measuredInput(usage: Record<string, unknown> | undefined): number | undefined {
+  return Object.values(inputBreakdown(usage)).reduce((sum, n) => sum + n, 0) || undefined;
 }
 
 export function contextUsage(

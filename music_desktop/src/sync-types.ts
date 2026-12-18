@@ -61,7 +61,7 @@ export type ProjectResultSnapshot = {
 export type TurnActivity = {
   skillWarnings?: string[];
   budget?: { toolCalls: number; inputTokens: number; outputTokens: number; elapsedMs: number;
-    caps?: { input: number; tools: number; wall: number } };
+    caps?: { input?: number | "unlimited"; tools: number; wall: number } };
   skills?: TurnSkillRef[];
   startedAt: number;
   durationMs?: number;
@@ -120,6 +120,7 @@ export type ChatFailure = ChatSettlement & {
   resume?: boolean;
 };
 export type TurnOutcome = ChatSettlement & {
+  awaitingDirection?: boolean;
   activity?: TurnActivity;
   status: "completed" | "aborted" | "failed";
   text: string;

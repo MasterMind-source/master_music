@@ -5,6 +5,17 @@ import { normalizeBatchSteps } from "./context-optimizer.ts";
 import { arrangerRange, chordWriteRange, copiedAccompaniment, copyDestinationRange, excludedRoles, glueTargetTracks, midiEventRanges, resolveMutationBarRange, validBarRange } from "./lock-guard.ts";
 import { isReadOnlyMusicTool } from "./tool-read-policy.ts";
 
+function knownRole(value: unknown): string | undefined {
+  const role = typeof value === "string" ? value.trim().toLowerCase() : "";
+  return role && role !== "unknown" ? role : undefined;
+}
+
+export function resolveTrackRole(snap: ReturnType<MusicInvariantsMemory["snapshot"]>, id: string,
+  explicit?: unknown, hint?: unknown): string {
+  const project = knownRole(snap.role_map?.[id]) ?? knownRole(snap.track_roles[id]);
+  return knownRole(explicit) ?? project ?? knownRole(hint) ?? "unknown";
+}
+
 function syncArrangementSpec(memory: MusicInvariantsMemory, raw: unknown): void {
   const spec = raw as Record<string, any> | undefined;
   if (!spec || !Array.isArray(spec.section_plans) || !spec.groove_grid) {
@@ -276,7 +287,7 @@ export function syncMusicMemoryFromResult(
   if (edited.length && snap.sections.length) {
     const roleMap = snap.role_map ?? {};
     const target = typeof params.track_id === "string" ? params.track_id : undefined;
-    const role = target ? roleMap[target] ?? snap.track_roles[target] : undefined;
+    const role = target ? resolveTrackRole(snap, target, params.role ?? body.role, body.role_hint) : undefined;
     const copiesAccompaniment = action === "copy_section" && copiedAccompaniment(body, params, roleMap);
     const notes = Array.isArray(params.notes) ? params.notes.filter((note) => Number.isFinite(note?.start) && note.length > 0) : [];
     let needsMotif = mutated && !snap.motifs.length && role === "lead" &&
@@ -386,27 +397,29 @@ export function syncMusicMemoryFromResult(
     for (const [i, step] of params.edit_steps.entries()) {
       const copy = body.steps[i]?.new_track_id;
       if (step.op === "track_copy" && typeof copy === "string") {
-        const role = snap.role_map?.[source] ?? snap.track_roles[source] ?? "unknown";
+        const role = resolveTrackRole(snap, source);
         musicMemory.registerTrackRole(copy, role);
         if (snap.role_map?.[source]) musicMemory.setRoleMap({ ...musicMemory.snapshot().role_map, [copy]: role });
       }
       if (step.op === "track_delete") musicMemory.removeTrackRole(source);
     }
   }
+  // Keep the assignment used by section tracking and the role used by locks in sync.
+  const updates: Record<string, string> = {};
+  const register = (id: string, explicit: unknown, hint: unknown) => {
+    const role = resolveTrackRole(snap, id, explicit, hint);
+    if (snap.role_map && Object.hasOwn(snap.role_map, id) && role !== snap.role_map[id]) updates[id] = role;
+    musicMemory.registerTrackRole(id, role);
+  };
   if (Array.isArray(body.tracks)) {
-    for (const tr of body.tracks as Array<Record<string, any>>) {
-      if (typeof tr?.track_id === "string") {
-        const known = snap.track_roles[tr.track_id];
-        const role = snap.role_map?.[tr.track_id] || tr.role || (known !== "unknown" && known) || tr.role_hint;
-        musicMemory.registerTrackRole(tr.track_id, typeof role === "string" ? role.toLowerCase() : "unknown");
-        changed = true;
-      }
+    for (const tr of body.tracks) {
+      if (typeof tr?.track_id === "string") register(tr.track_id, tr.role, tr.role_hint);
     }
   }
   if (typeof body.track_id === "string" && (action === "create_track" || tool === "music_create_track")) {
-    const role = body.role || body.role_hint;
-    musicMemory.registerTrackRole(body.track_id, typeof role === "string" ? role.toLowerCase() : "unknown");
+    register(body.track_id, knownRole(params.role) ?? body.role, body.role_hint);
   }
+  if (Object.keys(updates).length) musicMemory.setRoleMap({ ...musicMemory.snapshot().role_map, ...updates });
   return changed || before.hash !== musicMemory.snapshot().hash;
 }
 

@@ -1,4 +1,4 @@
-"""Release invariants shared by CI promotion and the manual beta workflow."""
+"""Release invariants shared by CI promotion and the manual release workflow."""
 import hashlib
 import http.client
 import json
@@ -14,19 +14,19 @@ import tempfile
 from urllib.request import urlopen
 from zipfile import ZipFile
 
-VERSION = "0.2.3"
-TAG = "v0.2.3-beta"
+VERSION = "0.2.4"
+TAG = "v0.2.4"
 PREVIEW_SHA256 = "ca0900ffce099be910f7f135d324e2d77a04547d50b2470ac04b159450a74e34"
 FILES = {
-    "windows": "Master-Music-0.2.3-win-x64-Setup.exe",
-    "macos": "Master-Music-0.2.3-macos-arm64.zip",
-    "debian": "master-music-desktop_0.2.3_amd64.deb",
-    "fedora": "master-music-desktop-0.2.3-1.fc43.x86_64.rpm",
+    "windows": "Master-Music-0.2.4-win-x64-Setup.exe",
+    "macos": "Master-Music-0.2.4-macos-arm64.zip",
+    "debian": "master-music-desktop_0.2.4_amd64.deb",
+    "fedora": "master-music-desktop-0.2.4-1.fc43.x86_64.rpm",
 }
 MANIFEST = "windows-manifest.json"
 SUMS = "SHA256SUMS.txt"
 UPLOAD = Path("upload")
-NOTES = """Master Music v0.2.3-beta (0.2.3) — testing builds.
+NOTES = """Master Music v0.2.4
 Windows Setup is unsigned. macOS has no Developer ID signature or notarization
 (an ad-hoc signature is not publisher authentication). DEB and RPM are unsigned.
 Verify package integrity against SHA256SUMS.txt. Windows bundles GPLv3 FFmpeg
@@ -212,8 +212,8 @@ def publish(lock):
     verify_files(UPLOAD, lock)
     verify_source(lock)
     draft = api("releases", "POST", dict(tag_name=TAG, name="Master Music " + TAG,
-                target_commitish=os.environ["GITHUB_SHA"], body=NOTES, draft=True, prerelease=True))
-    require(draft["draft"] and draft["prerelease"] and draft["tag_name"] == TAG, "expected draft prerelease")
+                target_commitish=os.environ["GITHUB_SHA"], body=NOTES, draft=True, prerelease=False))
+    require(draft["draft"] and draft["prerelease"] is False and draft["tag_name"] == TAG, "expected standard release draft")
     rid = draft["id"]
     uploaded = {f.name: upload(rid, f) for f in UPLOAD.iterdir()}
     with tempfile.TemporaryDirectory() as temp:
@@ -223,13 +223,13 @@ def publish(lock):
         require(sha(folder / SUMS) == sha(UPLOAD / SUMS), "draft sums changed")
         verify_files(folder, lock)
     current = api(f"releases/{rid}")
-    require(current["draft"] and current["prerelease"] and current["tag_name"] == TAG
+    require(current["draft"] and current["prerelease"] is False and current["tag_name"] == TAG
             and current["body"].replace("\r\n", "\n") == NOTES
             and sorted((a["name"], a["id"]) for a in current["assets"]) == sorted(uploaded.items()),
             "draft changed during verification")
     verify_source(lock)
-    result = api(f"releases/{rid}", "PATCH", dict(draft=False, prerelease=True))
-    require(result["prerelease"] and not result["draft"], "publication failed")
+    result = api(f"releases/{rid}", "PATCH", dict(draft=False, prerelease=False))
+    require(result["prerelease"] is False and not result["draft"], "publication failed")
     verify_public(lock)
 
 

@@ -435,7 +435,7 @@ test("missing journal cannot unfreeze an incomplete undo by matching the group a
   assert.equal(task.getSyncState().diskReopenRequired, false);
 });
 
-test("candidate phrase review reads the staged MIDI through the Agent's internal analysis call", async (t) => {
+test("candidate validation keeps staged MIDI private until explicit analysis", async (t) => {
   const { task } = await fixture(t);
   const lead = (await task.add("Lead", "gm.piano")).addedTrack;
   const before = await task.summary();
@@ -446,8 +446,16 @@ test("candidate phrase review reads the staged MIDI through the Agent's internal
   });
   assert.equal(receipt.staged, true);
   assert.equal(receipt.candidate_revision, 1);
-  assert.equal(receipt.phrase_review.revision, before.revision);
-  assert.equal(receipt.phrase_review.voices.find(v => v.track_id === lead).velocity.mean, 72);
+  assert.equal(receipt.phrase_review, undefined);
+  assert.deepEqual(receipt.written_range, { start_bar: 0, end_bar: 1 });
+  const analysis = await task.candidateCall(txn_id, "music_analyze", { mode: "midi" });
+  assert.equal(analysis.phrase_review.revision, before.revision);
+  assert.equal(analysis.phrase_review.voices.find(v => v.track_id === lead).velocity.mean, 72);
+  const program = await task.candidateCall(txn_id, "music_program", {
+    code: `call("music_arrange", {action: "edit_midi", track_id: ${JSON.stringify(lead)},
+      notes: [{start: 4, pitch: 72, length: 1, velocity: 80}]}); return {done: true};`,
+  });
+  assert.deepEqual(program, { staged: true, candidate_revision: 2, result: { done: true } });
   assert.deepEqual(await task.summary(), before);
   await task.abortCandidate(txn_id);
   assert.deepEqual(await task.summary(), before);

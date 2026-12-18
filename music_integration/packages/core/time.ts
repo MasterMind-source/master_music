@@ -1,4 +1,4 @@
-import { assertFiniteRange, Timeline } from './contracts.js';
+import { assertFiniteRange, IntegrationError, Timeline } from './contracts.js';
 import { barBeat, beatSeconds, secondsBeat } from './transport.js';
 
 export const SAMPLE_RATE = 48000;
@@ -53,28 +53,40 @@ type Range = {
   end_bar?: number;
   start_beat?: number;
   end_beat?: number;
+  start_sec?: number;
+  end_sec?: number;
   start_seconds?: number;
   end_seconds?: number;
 };
+// Check the raw request before Zod can strip a boundary. Seek and audio windows
+// may be open-ended, but an interval must always use exactly one unit.
+export function rangeUnit(range: Range, paired = false) {
+  const units = (['bar', 'beat', 'seconds', 'sec'] as const).filter(unit =>
+    range[`start_${unit}`] !== undefined || range[`end_${unit}`] !== undefined);
+  if (units.length > 1) throw new IntegrationError('invalid_input', 'mixed_time_units');
+  const unit = units[0];
+  if (paired) {
+    const start = unit && range[`start_${unit}`];
+    const end = unit && range[`end_${unit}`];
+    if (start === undefined || end === undefined || !Number.isFinite(start) || !Number.isFinite(end) ||
+        start < 0 || end <= start) throw new IntegrationError('invalid_input', 'invalid_half_open_range');
+  }
+  return unit;
+}
+
 export function rangeToSamples(t: Timeline, range: Range) {
-  const beat = (bars?: number, beats?: number, seconds = 0) =>
-    beats ??
-    (bars === undefined ? secondsBeat(t, seconds) : barsToBeats(t, bars));
-  const start_beat = beat(
-    range.start_bar,
-    range.start_beat,
-    range.start_seconds,
-  );
-  const end_beat = beat(range.end_bar, range.end_beat, range.end_seconds);
-  const start_samples = secondsToSamples(
-    range.start_seconds ?? beatsToSeconds(t, start_beat),
-    t.sample_rate,
-  );
-  const end_samples = secondsToSamples(
-    range.end_seconds ?? beatsToSeconds(t, end_beat),
-    t.sample_rate,
-  );
-  if (end_samples <= start_samples) throw new Error('invalid_half_open_range');
+  const unit = rangeUnit(range, true)!;
+  const start = range[`start_${unit}`]!;
+  const end = range[`end_${unit}`]!;
+  const beat = (value: number) => unit === 'beat' ? value :
+    unit === 'bar' ? barsToBeats(t, value) : secondsBeat(t, value);
+  const start_beat = beat(start);
+  const end_beat = beat(end);
+  const samples = (value: number, beats: number) => unit === 'seconds' || unit === 'sec'
+    ? secondsToSamples(value, t.sample_rate) : beatsToSamples(t, beats);
+  const start_samples = samples(start, start_beat);
+  const end_samples = samples(end, end_beat);
+  if (end_samples <= start_samples) throw new IntegrationError('invalid_input', 'invalid_half_open_range');
   return { start_samples, end_samples, start_beat, end_beat };
 }
 

@@ -62,7 +62,8 @@ export function objectiveAudit(audit: Row, tracks: Summary["tracks"] = []) {
   // Retain the strongest pair in each band before filling the remaining space with stems.
   if (low.length) pair(low[0], result.low_frequency_pairs);
   if (mid.length) pair(mid[0], result.mid_masking_hotspots);
-  for (const stem of rows(audit.stems)) {
+  const activeReturn = (stem: Row) => Number(stem.kind === "return" && !stem.muted);
+  for (const stem of rows(audit.stems).sort((a, b) => activeReturn(b) - activeReturn(a))) {
     if (typeof stem.track_id !== "string") continue;
     const name = names.get(stem.track_id) ?? stem.track_name ?? stem.name;
     add(result.stems, {

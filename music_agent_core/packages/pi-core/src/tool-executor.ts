@@ -3,10 +3,10 @@ import { isDelegatableArrangerStage, type ActiveArranger, MusicInvariantsMemory 
 import { activeArrangerOf, GENERIC_ARRANGER, GENERIC_SEAM_ARRANGER_ID, resolveArrangementStrategy } from "../../music-domain/src/full-song-orchestrator.ts";
 import type { CapabilityRequest, CapabilityResponse } from "../../integration-port/src/index.ts";
 import { backingBalance } from "../../music-domain/src/phrase-loop.ts";
-import { currentPhraseReview, phraseWindow } from "./phrase-readback.ts";
+import { currentPhraseReview, phraseWindow, writeReceipt } from "./phrase-readback.ts";
 import { normalizeBatchSteps } from "./context-optimizer.ts";
-import { arrangerRange, checkLockedScopeViolation, groupLocks, needsRouting, mixDependencies } from "./lock-guard.ts";
-import { needsRecovery, syncMusicMemoryFromResult } from "./memory-sync.ts";
+import { InvalidTimeRange, arrangerRange, checkLockedScopeViolation, groupLocks, needsRouting, mixDependencies } from "./lock-guard.ts";
+import { needsRecovery, resolveTrackRole, syncMusicMemoryFromResult } from "./memory-sync.ts";
 import { isReadOnlyMusicTool } from "./tool-read-policy.ts";
 export { isReadOnlyMusicTool } from "./tool-read-policy.ts";
 import { v2ToolSchemas } from "./v2-tool-schemas.ts";
@@ -68,11 +68,11 @@ export function createMusicToolExecutor(
       const arrangerStage = tool === "music_arrange" && params.action === "apply_arranger_stage";
       const isPackApply = (name: string, input: Record<string, unknown>) => name === "music_sound" && input.action === "pack_apply";
       const packApply = isPackApply(tool, params);
-      const performanceEdit = tool === "music_revise" && ["strum", "velocity_curve", "groove_shift"].includes(String(params.action));
+      const revisionEdit = tool === "music_revise";
       const mixEdit = tool === "music_mix" || tool === "music_mix_update";
       const receiptImport = tool === "music_arrange" && params.action === "import_midi" ||
         tool === "music_style" && params.action === "import_reference_tracks";
-      const explicitOperation = receiptImport || arrangerStage || packApply || performanceEdit || mixEdit;
+      const explicitOperation = receiptImport || arrangerStage || packApply || revisionEdit || mixEdit;
       const suppliedRevision = explicitOperation && typeof params.expected_revision === "number" ? params.expected_revision : undefined;
       const expectedRevision = receiptImport ? suppliedRevision ?? request.expected_revision : request.expected_revision ?? suppliedRevision;
       const operationId = !options.authoritativeIds && explicitOperation && typeof params.operation_id === "string" ? params.operation_id : request.operation_id ?? request.operationId ?? "";
@@ -110,7 +110,18 @@ export function createMusicToolExecutor(
       if (batchAudio) return reply("rejected", batchAudio + "_not_supported_in_batch", "invalid_input");
       if (invalidStyle(tool, params) || contains(batchSteps, invalidStyle)) return reply("rejected", "unknown_style_action", "invalid_input");
       if (before.recovery_required && !readOnly && !audioRequest) return rejectRecovery();
-      let lock = audioRequest ? undefined : checkLockedScopeViolation(memory, tool, params);
+      const invalidReviseId = (name: string, input: Record<string, unknown>) => name === "music_revise" &&
+        ["track_id", "session_id", "clip_id", "operation_id"].some(key =>
+          (key === "track_id" || input[key] !== undefined) && (typeof input[key] !== "string" || !input[key].trim()));
+      if (invalidReviseId(tool, params) || contains(batchSteps, invalidReviseId))
+        return reply("rejected", "invalid_tool_arguments", "invalid_input");
+      let lock;
+      try {
+        lock = audioRequest ? undefined : checkLockedScopeViolation(memory, tool, params);
+      } catch (error) {
+        if (error instanceof InvalidTimeRange) return reply("rejected", error.message, "invalid_input");
+        throw error;
+      }
       let routingRevision: number | undefined;
       const historyAction = tool === "music_arrange" && params.action === "desktop_edit" &&
         (params.edit_action === "undo" || params.edit_action === "redo") ? params.edit_action : undefined;
@@ -285,37 +296,54 @@ export function createMusicToolExecutor(
             if (current.active_arranger === before.active_arranger) memory.setActiveArranger(active ?? GENERIC_ARRANGER, explicit);
           }
           const snapshot = memory.snapshot();
-          const written = !readOnly && result.revision_confirmed !== false && before.session_id && snapshot.session_id === before.session_id &&
+          const staged = body.staged === true && !readOnly && result.revision_confirmed !== false &&
+            before.session_id && snapshot.session_id === before.session_id &&
             (body.session_id === undefined || body.session_id === snapshot.session_id) &&
-            validRevision && revision === snapshot.revision && before.revision !== undefined && (revision! > before.revision || body.staged === true);
-          const window = written ? phraseWindow(snapshot, tool, params, body) : undefined;
-          let evidence = body.phrase_review;
+            validRevision && revision === snapshot.revision && before.revision !== undefined;
+          const window = staged ? phraseWindow(snapshot, tool, params, body) : undefined;
           if (window) {
-            // Optional evidence cannot turn a committed write into a failed receipt.
+            // Candidate validation is transaction-scoped. Its analysis stays internal.
             const read = await Promise.resolve().then(() => invoke({
               operation: "analyze", operation_id: operationId + ":phrase-review",
               input: { mode: "midi", session_id: snapshot.session_id, expected_revision: snapshot.revision, ...window },
             })).catch(() => undefined);
-            if (body.staged && read?.status !== "succeeded") return reply("failed","candidate_readback_failed","execution_failed");
-            if (read?.status === "succeeded") {
-              const readBody = capabilityResultBody(read);
-              if ((readBody.session_id === undefined || readBody.session_id === snapshot.session_id) &&
-                  (readBody.revision === undefined || readBody.revision === snapshot.revision)) {
-                evidence = readBody.phrase_review;
-              }
+            const checked = read?.status === "succeeded" ? capabilityResultBody(read) : undefined;
+            if (!checked || checked.error_code || needsRecovery(checked) ||
+                (checked.session_id !== undefined && checked.session_id !== snapshot.session_id) ||
+                (checked.revision !== undefined && checked.revision !== snapshot.revision) ||
+                (body.candidate_revision !== undefined && checked.candidate_revision !== body.candidate_revision) ||
+                !currentPhraseReview(memory, checked.phrase_review)) {
+              return reply("failed", "candidate_readback_failed", "execution_failed");
             }
           }
-          const balance = tool === "music_analyze" && params.mode === "stem_audit" ? backingBalance(memory, body) : undefined;
-          if (evidence || body.balance_option) {
+          if (tool === "music_analyze" && (body.phrase_review || body.balance_option)) {
+            const balance = params.mode === "stem_audit" ? backingBalance(memory, body) : undefined;
+            const review = currentPhraseReview(memory, body.phrase_review);
+            const roles = params.phrase_roles as Record<string, unknown> | undefined;
+            if (review && Array.isArray(review.voices)) {
+              review.voices = review.voices.map(voice => {
+                if (typeof voice?.track_id !== "string") return voice;
+                const id = voice.track_id;
+                const explicit = roles && Object.hasOwn(roles, id) ? roles[id] : undefined;
+                const role = resolveTrackRole(snapshot, id, explicit ?? voice.role, voice.role_hint);
+                return role === "unknown" ? voice : { ...voice, role };
+              });
+            }
             result = { ...result, result: { ...body, balance_option: undefined,
-              ...(balance ? { backing_balance: balance } : {}),
-              phrase_review: currentPhraseReview(memory, evidence) } };
+              ...(balance ? { backing_balance: balance } : {}), phrase_review: review } };
           }
           if (!readOnly && operationId) {
             seen.set(operationId, revision);
             if (seen.size > 256) seen.delete(seen.keys().next().value!);
           }
         }
+      }
+      if (!readOnly && result.result && typeof result.result === "object") {
+        const raw = result.result as Record<string, unknown>;
+        const receipt = writeReceipt(memory.snapshot(), tool, params, raw);
+        if (receipt !== raw) result = { ...result, result: {
+          ...(forwarded.locked_tracks?.length ? { locked_tracks: forwarded.locked_tracks } : {}), ...receipt,
+        } };
       }
       if (before.hash !== memory.snapshot().hash) await onMemoryChanged?.();
       return result;

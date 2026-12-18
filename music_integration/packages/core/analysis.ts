@@ -1154,7 +1154,7 @@ export function analyzeMidiSummary(
     register_overlaps: registerOverlaps,
     low_end_crowding: lowEndCrowding,
     technical_flags: [...flags].sort(),
-    ...analyzeSymbolicAudit(summary, tracks, bpb, opts),
+    ...analyzeSymbolicAudit(summary, analysisTracks(tracks, opts), bpb, opts),
   };
 }
 
@@ -1230,14 +1230,45 @@ interface SoundingNote {
   passingNeighbors?: [Note, Note];
 }
 
-function soundingNotes(tracks: TrackSummary[], start: number, end: number, roles?: ReadonlyMap<string, string>, includeRhythm = false): SoundingNote[] {
+export function inferRoleFromTrack(t: Pick<TrackSummary, 'name' | 'role'> & { sound_binding?: TrackSummary['sound_binding'] | null }): string {
+  const role = knownRole(t.role);
+  if (role) return role;
+  const ch = t.sound_binding?.midi_channel ?? 0;
+  const preset = String(t.sound_binding?.preset_id ?? '').toLowerCase();
+  const name = String(t.name ?? '').toLowerCase();
+  if (ch === 9 || /drum|perc|kit/.test(name) || /drum/.test(preset)) return 'drums';
+  if (/lead|melody|flute|sax|trumpet|vocal|solo|主旋律|主奏/.test(name)) return 'lead';
+  if (/bass|贝斯/.test(name)) return 'bass';
+  if (/string|pad|弦乐/.test(name)) return 'strings';
+  if (/harmony|chord|comping|accomp|和声|伴奏/.test(name)) return 'harmony';
+  if (/flute|sax|trumpet|lead|vocal/.test(preset)) return 'lead';
+  if (/bass/.test(preset)) return 'bass';
+  if (/string|pad/.test(preset)) return 'strings';
+  return 'unknown';
+}
+
+function knownRole(value?: string) {
+  const role = value?.trim().toLowerCase();
+  return role && role !== 'unknown' ? role : undefined;
+}
+
+// A query override is local. Prefer the live track over a cached project assignment.
+function analysisTracks(tracks: TrackSummary[], opts: SymbolicAuditOptions) {
+  return tracks.map(track => {
+    const id = track.track_id;
+    const explicit = opts.phrase_roles && Object.hasOwn(opts.phrase_roles, id) ? opts.phrase_roles[id] : undefined;
+    const project = knownRole(track.role) ?? knownRole(opts.role_map?.get(id));
+    const role = knownRole(explicit) ?? project ?? knownRole(track.role_hint) ??
+      knownRole(inferRoleFromTrack(track));
+    return { ...track, role };
+  });
+}
+
+function soundingNotes(tracks: TrackSummary[], start: number, end: number, includeRhythm = false): SoundingNote[] {
   return tracks.flatMap((track) => {
-    const role = roles?.get(track.track_id) ?? track.role ??
-      (/\bbass\b|贝斯/i.test(track.name ?? '') ? 'bass' : /\b(lead|melody)\b|主旋律|主奏/i.test(track.name ?? '') ? 'lead' :
-        /\b(harmony|accomp|chords?)\b|和声|伴奏/i.test(track.name ?? '') ? 'harmony' :
-        /\b(strings|pad)\b|弦乐/i.test(track.name ?? '') ? 'strings' : undefined);
-    const rhythm = track.is_drums || track.channel === 9 || track.role === 'drums' || role === 'drums' ||
-      role === 'rhythm' || isDrumTrack(track);
+    const role = track.role;
+    const rhythm = track.is_drums || track.channel === 9 || track.sound_binding?.midi_channel === 9 ||
+      role === 'drums' || role === 'rhythm';
     if (rhythm && !includeRhythm) return [];
     const notes = (track.notes ?? []).filter((note) => (includeRhythm || note.channel !== 9) && Number.isInteger(note.pitch) &&
       note.pitch >= 0 && note.pitch <= 127 && Number.isFinite(note.start) && Number.isFinite(note.length) &&
@@ -1303,9 +1334,7 @@ function harmonyMetrics(counts: HarmonyCounts): HarmonyMetrics {
 function analyzeSymbolicAudit(summary: SessionSummary, tracks: TrackSummary[], bpb: number, opts: SymbolicAuditOptions): SymbolicAudit {
   const start = opts.start_beat ?? 0;
   const timeline = validateTimeline(summary.timeline);
-  const roles = new Map(opts.role_map);
-  for (const [id, role] of Object.entries(opts.phrase_roles ?? {})) roles.set(id, role);
-  const notes = soundingNotes(tracks, start, opts.end_beat ?? Infinity, roles);
+  const notes = soundingNotes(tracks, start, opts.end_beat ?? Infinity);
   const end = notes.reduce((latest, note) => Math.max(latest, note.end), start);
   const warnings: LilWarning[] = [];
   const sustained = notes.filter((note) => note.end - note.start >= MIN_LIL_OVERLAP);
@@ -1383,8 +1412,8 @@ function analyzeSymbolicAudit(summary: SessionSummary, tracks: TrackSummary[], b
   });
   warnings.sort((a, b) => a.beat - b.beat || a.code.localeCompare(b.code));
   for (const warning of warnings) warning.bar = barAt(timeline, warning.beat);
-  const phraseEvents = soundingNotes(tracks, start, opts.end_beat ?? Infinity, roles, true);
-  return { phrase_review: reviewPhrases(summary, phraseEvents, opts), ...harmonyMetrics(overall), harmony_metrics_by_section: perSection, lil_warnings: warnings, warnings };
+  const phraseEvents = soundingNotes(tracks, start, opts.end_beat ?? Infinity, true);
+  return { phrase_review: reviewPhrases({ ...summary, tracks }, phraseEvents, opts), ...harmonyMetrics(overall), harmony_metrics_by_section: perSection, lil_warnings: warnings, warnings };
 }
 
 export interface FormAuditThresholds {
@@ -1547,13 +1576,8 @@ function weightedPitchQuantiles(notes: readonly Note[], start: number, end: numb
   }) : [];
 }
 
-function leadAudit(tracks: TrackSummary[], sections: AuditSection[], timeline: ReturnType<typeof validateTimeline>, roleMap?: ReadonlyMap<string, string>): LeadAuditCheck[] {
-  const lead = tracks.filter((track) => {
-    const knownRole = roleMap?.get(track.track_id);
-    if (knownRole) return knownRole === 'lead';
-    return !isDrumTrack(track) && /lead|melody|flute|sax|trumpet|vocal|solo/i.test(
-      `${track.name ?? ''} ${track.sound_binding?.preset_id ?? ''}`);
-  });
+function leadAudit(tracks: TrackSummary[], sections: AuditSection[], timeline: ReturnType<typeof validateTimeline>): LeadAuditCheck[] {
+  const lead = tracks.filter(track => track.role === 'lead');
   const checks: LeadAuditCheck[] = [];
   const codes = ['pattern_repetition', 'register_shift', 'phrase_gaps'] as const;
   const record = (code: LeadAuditCheck['code'], trackId: string | null, sectionIds: string[], status: LeadAuditCheck['status'],
@@ -1767,6 +1791,7 @@ export function analyzeFormAudit(
     /** Legacy input accepted for compatibility. Form measurements have no aesthetic thresholds. */
     thresholds?: Partial<FormAuditThresholds>;
     role_map?: ReadonlyMap<string, string>;
+    phrase_roles?: Record<string, string>;
   },
 ): FormAuditResult {
   if (!Array.isArray(opts.sections) || opts.sections.length === 0) {
@@ -1775,7 +1800,7 @@ export function analyzeFormAudit(
 
   const timeline = validateTimeline(summary.timeline ?? {});
   const bpb = beatsPerBar(timeline);
-  const midiTracks = (summary.tracks ?? []).filter((t) => t.kind === 'midi');
+  const midiTracks = analysisTracks((summary.tracks ?? []).filter((t) => t.kind === 'midi'), opts);
   const wav = opts.wavBuffer ? wavSamples(opts.wavBuffer) : null;
   const decodedWav = wav ? decodeWavToMono(wav) : null;
   // Exporters also echo the initial values for variable timelines. Preserve
@@ -2043,12 +2068,11 @@ export function analyzeFormAudit(
       instrumentation_change_count: instrumentationChangeCount,
       section_similarity_matrix: simMatrix,
     },
-    lead_checks: leadAudit(midiTracks, normalizedSections, timeline, opts.role_map),
+    lead_checks: leadAudit(midiTracks, normalizedSections, timeline),
     diagnostic_flags: diagnosticFlags,
     flag_codes: [...new Set(diagnosticFlags.map((f) => f.code))],
     ...analyzeSymbolicAudit(summary, midiTracks, bpb, {
       sections: normalizedSections,
-      role_map: opts.role_map,
       start_beat: barsToBeats(timeline, Math.min(...normalizedSections.map((section) => section.start_bar))),
       end_beat: barsToBeats(timeline, Math.max(...normalizedSections.map((section) => section.end_bar))),
     }),

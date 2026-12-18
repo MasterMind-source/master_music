@@ -115,6 +115,15 @@ test('Lite renders the new ballad balance with more backing and no gain stacking
     await service.invoke('music_midi_edit', { track_id: target.track_id, notes: row.notes, cc: row.cc });
   }
   const revision = service.adapter.getRevision();
+  const leadId = setup.tracks.find((t: { role: string }) => t.role === 'lead').track_id;
+  const form = await service.invoke('music_analyze', { mode: 'form_audit', sections: [{ name: 'A', start_bar: 0, end_bar: 8 }],
+    phrase_roles: { [leadId]: 'unassigned' } });
+  assert.ok(form.lead_checks.every((check: {status: string}) => check.status === 'not_applicable'));
+  assert.equal(form.phrase_review.status, 'missing_lead');
+  assert.equal(form.macro_metrics.section_similarity_matrix.length, 1);
+  const midi = await service.invoke('music_analyze', { mode: 'midi' });
+  assert.equal(midi.phrase_review.lead_track_id, leadId);
+  assert.equal(midi.phrase_review.lead_relation, 'repeat');
   const audit = await service.invoke('music_analyze', { mode: 'stem_audit', start_bar: 0, end_bar: 8 });
   assert.equal(service.adapter.getRevision(), revision);
   assert.deepEqual(audit.band_overlap.map(({ evidence_layer, band, start_hz, end_hz }: any) =>
@@ -422,4 +431,63 @@ test('section peak pitch includes carried notes and excludes percussion', async 
   };
   const sections = [0, 1, 2].map(start_bar => ({ name: String(start_bar), start_bar, end_bar: start_bar + 1 }));
   assert.deepEqual(analyzeFormAudit(summary, { sections }).section_flow.map(s => s.peak_pitch), [76, 76, null]);
+});
+
+test('MIDI and form audits share explicit, live project, cached and inferred roles, including silent voices', async () => {
+  const { analyzeFormAudit } = await import('../packages/core/analysis.js');
+  const s: SessionSummary = {
+    session_id: 'roles', revision: 2, dirty: false, timeline: { bpm: 90, numerator: 4, denominator: 4, sample_rate: 48000 },
+    tracks: [
+      { kind: 'midi', track_id: 'a', name: 'Bass', role: 'harmony', role_hint: 'bass', notes: lead },
+      { kind: 'midi', track_id: 'b', name: 'Lead', role: ' BASS ', role_hint: 'lead', notes: lead },
+      { kind: 'midi', track_id: 'c', name: 'Lead', role: 'unknown', role_hint: 'lead', notes: lead },
+      { kind: 'midi', track_id: 'd', name: 'Lead', role_hint: 'response', notes: lead },
+      { kind: 'midi', track_id: 'e', name: '和声', role_hint: 'unknown', notes: lead },
+      { kind: 'midi', track_id: 'f', name: 'Lead', role: 'lead', notes: [] },
+    ],
+  };
+  const options = { sections: [section], phrase_roles: { a: 'lead', f: 'unassigned' },
+    role_map: new Map([['a', 'bass'], ['b', 'lead'], ['c', 'strings']]) };
+  const form = analyzeFormAudit(s, options);
+  const midi = analyzeMidiSummary(s, options);
+  for (const review of [midi.phrase_review, form.phrase_review]) {
+    assert.deepEqual(review.voices.map(v => v.role), ['lead', 'bass', 'strings', 'response', 'harmony', 'unassigned']);
+    assert.equal(review.status, 'compared');
+    assert.ok('lead_track_id' in review && review.lead_track_id === 'a');
+    assert.equal(review.voices[0]!.velocity?.max, 81);
+    assert.ok(review.voices[1]!.duration_modes.length);
+    assert.ok(review.voices[1]!.register_overlap.length);
+  }
+  assert.deepEqual([...new Set(form.lead_checks.map(c => c.track_id))], ['a']);
+  assert.equal(form.macro_metrics.section_similarity_matrix.length, 1);
+  assert.equal(s.tracks[0]!.role, 'harmony');
+});
+
+test('handoffs, section activity and explicit diagnostics survive multi-lead and zero-lead audits', async () => {
+  const { analyzeFormAudit } = await import('../packages/core/analysis.js');
+  const s: SessionSummary = {
+    session_id: 'group', revision: 3, dirty: false, timeline: { bpm: 90, numerator: 4, denominator: 4, sample_rate: 48000 },
+    tracks: ['a', 'b'].map((track_id, i) => ({ kind: 'midi', track_id, name: 'Solo', role: 'lead',
+      notes: Array.from({ length: 16 }, (_, n) => ({ start: 16 * i + n, length: 1, pitch: 72, velocity: 90 })),
+      cc: [{ beat: 16 * i, controller: 11, value: 64 }] })),
+  };
+  const sections = [{ name: 'A', start_bar: 0, end_bar: 4 }, { name: 'B', start_bar: 4, end_bar: 8 }];
+  for (const role of ['lead', 'unassigned']) {
+    const opts = { sections, phrase_roles: { a: role, b: role } };
+    const result = analyzeFormAudit(s, opts);
+    const midi = analyzeMidiSummary(s, opts);
+    assert.deepEqual(result.flag_codes, []);
+    assert.deepEqual(result.diagnostic_flags, []);
+    assert.deepEqual(result.section_flow.map(x => x.silent_track_ids), [['b'], ['a']]);
+    assert.equal(result.macro_metrics.section_similarity_matrix.length, 2);
+    assert.ok(midi.technical_flags.includes('static_velocity'));
+    for (const review of [result.phrase_review, midi.phrase_review]) {
+      assert.equal(review.status, role === 'lead' ? 'multiple_leads' : 'missing_lead');
+      assert.equal('lead_relation' in review, false);
+      assert.deepEqual(review.lead_handoffs, role === 'lead' ? [{ from_track_id: 'a', to_track_id: 'b', start_beat: 16 }] : []);
+      assert.ok(review.voices.every(v => v.velocity?.stddev === 0 && v.cc_summary.length === 1));
+    }
+    if (role === 'lead') assert.deepEqual([...new Set(result.lead_checks.filter(c => c.status === 'measured').map(c => c.track_id))], ['a', 'b']);
+    else assert.ok(result.lead_checks.every(c => c.status === 'not_applicable'));
+  }
 });

@@ -78,9 +78,17 @@ export const skillReleases = Object.freeze({
   "0.2.1": Object.freeze(previous),
   "0.2.2": Object.freeze(v022),
   "0.2.3": Object.freeze({ ...v022 }),
+  "0.2.4": Object.freeze({
+    ...v022,
+    "cpop-ballad": "54d18b8f919c96540df5812999a566af5229d7ab01a807b67dd251ff5d1375ff",
+    "kpop-electronic": "2b7cf04bc9ae61df36824a9badc361c256fa7e3c223ca595430c9fdca0d08684",
+  }),
 });
 
-export async function verifiedSkills(directory, version = "0.2.3") {
+// The bundled skills can advance independently of the desktop package version.
+export const bundledSkillVersion = "0.2.4";
+
+export async function verifiedSkills(directory, version = bundledSkillVersion) {
   const digests = Object.hasOwn(skillReleases, version) && skillReleases[version];
   if (!digests || Object.keys(digests).length !== 20) throw Error("Invalid skill release: " + version);
   if (!(await lstat(directory)).isDirectory()) throw Error("Invalid skills directory");

@@ -10,7 +10,7 @@ import {
   normalizeBatchSteps,
 } from "../packages/pi-core/src/context-optimizer.ts";
 import { createRealPiSession } from "../packages/pi-core/src/real-pi.ts";
-import { V2_MUSIC_TOOL_NAMES } from "../packages/pi-core/src/v2-tools-contract.ts";
+import { V2_MUSIC_TOOL_NAMES, v2ToolSchemas, v2ToolDescriptions } from "../packages/pi-core/src/v2-tools-contract.ts";
 import { ExecutionBudgetTracker } from "../packages/runtime-core/src/budget.ts";
 import { RuntimeEngine } from "../packages/runtime-core/src/runtime.ts";
 import type { CapabilityPort, CapabilityRequest, CapabilityResponse } from "../packages/integration-port/src/index.ts";
@@ -142,7 +142,8 @@ test("A10 ExecutionBudgetTracker computes batchHitRatio and flags budget overflo
   const overSnap = tracker.snapshot(8000);
   assert.equal(overSnap.withinBudget, false);
   assert.equal(overSnap.warnings.length, 3);
-  assert.match(overSnap.remediationHint ?? "", /music_batch/u);
+  assert.match(overSnap.remediationHint ?? "", /music_batch.*music_inspect\(view=summary\)/u);
+  assert.doesNotMatch(overSnap.remediationHint ?? "", /music_session_summary/);
 });
 
 test("A10 32-turn isolated Pi long-run preserves compaction invariants and skips redundant readonly inspect", async () => {
@@ -277,4 +278,29 @@ test("catalog compaction preserves custom names, aliases, tags and disambiguatio
   const page = { candidates: [sound, { ...sound, sound_id: "desktop.2" }], next_offset: 2,
     total: 3, fallback: false, ambiguous: true, resolution: "alias" };
   assert.deepEqual(compactToolPayload("music_sound", page), page);
+});
+
+test("batch catalog and search keep separate sound and preset pages without step op metadata", () => {
+  const preset = { preset_id: "felt", label: "Felt Piano", midi_channel: 0 };
+  const sound = { sound_id: "keys", availability: "available", display_name: "Piano", resource_digest: "abc" };
+  const catalog = { resources: [{ ...sound, presets: [preset] }], next_offset: 4, catalog_revision: 3 };
+  const search = { resolution: "alias", ambiguous: true, fallback: false, candidates: [sound],
+    matches: [{ ...sound, matched_presets: [preset], next_preset_offset: 1, fallback: false }],
+    next_offset: null, match_count: 2 };
+  const { steps } = compactToolPayload("music_batch", { steps: [catalog, search].map((response, index) => ({ index, response })) });
+  const [list, found] = steps as any[];
+  assert.equal(list.resources[0].presets[0].preset_id, "felt");
+  assert.equal(list.next_offset, 4);
+  assert.equal(list.catalog_revision, 3);
+  assert.equal(list.matches, undefined);
+  assert.equal(found.resources, undefined);
+  for (const [key, value] of Object.entries(search)) assert.deepEqual(found[key], value);
+});
+
+test("the ten MCP tools retain their conditional schemas and describe per-track automation", () => {
+  assert.equal(V2_MUSIC_TOOL_NAMES.length, 10);
+  assert.deepEqual(Object.keys(v2ToolSchemas).sort(), [...V2_MUSIC_TOOL_NAMES].sort());
+  assert.deepEqual(V2_MUSIC_TOOL_NAMES.filter(name => Array.isArray(v2ToolSchemas[name].allOf)).sort(),
+    ["music_analyze", "music_arrange", "music_revise", "music_sound", "music_style"]);
+  assert.match(v2ToolDescriptions.music_mix, /automation.*update.*MIDI\/audio.*never.*master.*master_bus/i);
 });

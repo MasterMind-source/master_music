@@ -1,4 +1,4 @@
-import { ControlChange, IntegrationError, Note } from './contracts.js';
+import { assertFiniteRange, ControlChange, IntegrationError, Note } from './contracts.js';
 
 function roundBeat(v: number): number {
   return Math.round(v * 10000) / 10000;
@@ -30,9 +30,12 @@ function chordOnsets(notes: Note[]) {
   return groups;
 }
 
+export const envelopeShapes = ['linear', 'crescendo', 'diminuendo', 'arch', 'swell', 'fade_out'] as const;
+type EnvelopeShape = typeof envelopeShapes[number];
+
 export type PerformanceEdit =
   | { action: 'strum'; direction?: 'down' | 'up' | 'alternate'; spread_beats?: number; spread_ms?: number; velocity_taper?: number }
-  | { action: 'velocity_curve'; shape?: 'linear' | 'crescendo' | 'diminuendo' | 'arch'; start_velocity?: number; end_velocity?: number }
+  | { action: 'velocity_curve'; shape?: EnvelopeShape; start_velocity?: number; end_velocity?: number }
   | { action: 'groove_shift'; shift_beats?: number; shift_ms?: number; pitches?: number[] };
 
 export function performanceNotes<T extends Note>(notes: T[], edit: PerformanceEdit,
@@ -44,12 +47,13 @@ export function performanceNotes<T extends Note>(notes: T[], edit: PerformanceEd
       : note);
   }
   if (edit.action === 'velocity_curve') {
-    const from = edit.start_velocity ?? (edit.shape === 'diminuendo' ? 100 : 64);
-    const to = edit.end_velocity ?? (edit.shape === 'diminuendo' ? 64 : 100);
+    const shape = edit.shape === 'swell' ? 'arch' : edit.shape === 'fade_out' ? 'diminuendo' : edit.shape;
+    const from = edit.start_velocity ?? (shape === 'diminuendo' ? 100 : 64);
+    const to = edit.end_velocity ?? (shape === 'diminuendo' ? 64 : 100);
     return notes.map(note => {
       const progress = clamp((note.start - range.start_beat) / (range.end_beat - range.start_beat), 0, 1);
-      const weight = edit.shape === 'arch' ? 4 * progress * (1 - progress) :
-        edit.shape === 'crescendo' || edit.shape === 'diminuendo' ? progress ** 2 : progress;
+      const weight = shape === 'arch' ? 4 * progress * (1 - progress) :
+        shape === 'crescendo' || shape === 'diminuendo' ? progress ** 2 : progress;
       return { ...note, velocity: velocity(from + (to - from) * weight) };
     });
   }
@@ -71,6 +75,12 @@ export function performanceNotes<T extends Note>(notes: T[], edit: PerformanceEd
   return result;
 }
 
+const humanizeDefaults = { timing_jitter_beats: 0.025, velocity_jitter: 8, seed: 20261201 };
+export const maxTimingJitter = 0.15;
+export const maxVelocityJitter = 30;
+export const defaultSwingRatio = 0.16;
+export const maxSwingRatio = 0.35;
+
 export interface HumanizeOptions {
   shared_pocket?: boolean;
   timing_jitter_beats?: number;
@@ -82,10 +92,15 @@ export interface HumanizeOptions {
 }
 
 export function humanizeNotes(notes: Note[], opts: HumanizeOptions = {}): Note[] {
-  const timingJitter = Math.max(0, Math.min(0.15, opts.timing_jitter_beats ?? 0.025));
-  const velJitter = Math.max(0, Math.min(30, opts.velocity_jitter ?? 8));
-  const strum = Math.max(0, Math.min(0.08, opts.strum_beats ?? 0));
-  const rng = mulberry32(opts.seed ?? 20261201);
+  const timingJitter = opts.timing_jitter_beats ?? humanizeDefaults.timing_jitter_beats;
+  const velJitter = opts.velocity_jitter ?? humanizeDefaults.velocity_jitter;
+  const strum = opts.strum_beats ?? 0;
+  const seed = opts.seed ?? humanizeDefaults.seed;
+  assertFiniteRange(timingJitter, 'timing_jitter_beats', 0, maxTimingJitter);
+  assertFiniteRange(velJitter, 'velocity_jitter', 0, maxVelocityJitter);
+  assertFiniteRange(strum, 'strum_beats', 0, 0.08);
+  if (!Number.isInteger(seed)) throw new IntegrationError('invalid_input', 'invalid_seed');
+  const rng = mulberry32(seed);
   const loBeat = opts.start_beat ?? 0;
   const hiBeat = opts.end_beat ?? Number.POSITIVE_INFINITY;
 
@@ -97,10 +112,10 @@ export function humanizeNotes(notes: Note[], opts: HumanizeOptions = {}): Note[]
     }
   }
 
-  return notes.map((n, idx) => {
+  const shifted = notes.map((n, idx) => {
     // Key timing by absolute onset, independent of voicing and track order.
     const jitter = opts.shared_pocket
-      ? mulberry32((opts.seed ?? 20261201) ^ Math.round(n.start * 10000))() : rng();
+      ? mulberry32(seed ^ Math.round(n.start * 10000))() : rng();
     const dt = (jitter * 2 - 1) * timingJitter + (strumOffsets.get(idx) ?? 0);
     const dv = Math.round((rng() * 2 - 1) * velJitter);
     const maxStart = Number.isFinite(hiBeat) ? Math.max(loBeat, hiBeat - Math.min(n.length, 0.05)) : Number.POSITIVE_INFINITY;
@@ -110,19 +125,56 @@ export function humanizeNotes(notes: Note[], opts: HumanizeOptions = {}): Note[]
     const newVel = clamp(Math.round(n.velocity + dv), 1, 127);
     return { ...n, start: newStart, length: newLen, velocity: newVel };
   });
+
+  if (!timingJitter && !strum) return shifted;
+  // Keep the original attack order even when jitter/strum would swap two
+  // repeats. Reserve a short gate for each, then trim only colliding tails.
+  const voices = new Map<number, number[]>();
+  for (const [i, note] of notes.entries()) {
+    const key = (note.channel ?? 0) * 128 + note.pitch;
+    if (!voices.has(key)) voices.set(key, []);
+    voices.get(key)!.push(i);
+  }
+  const ticks = (beats: number) => Math.round(beats * 1920);
+  for (const voice of voices.values()) {
+    voice.sort((a, b) => notes[a].start - notes[b].start);
+    for (let i = 0; i < voice.length; i++) {
+      const index = voice[i], note = shifted[index];
+      const original = ticks(notes[index].start);
+      if (i + 1 < voice.length) {
+        const next = ticks(notes[voice[i + 1]].start);
+        const gate = Math.min(ticks(0.04), ticks(note.length), next - original);
+        note.start = Math.min(note.start, (next - gate) / 1920);
+      }
+      if (!i) continue;
+      const previous = shifted[voice[i - 1]];
+      const start = ticks(previous.start);
+      const earliest = Math.min(original, start + Math.min(ticks(0.04), ticks(previous.length)));
+      note.start = Math.max(note.start, earliest / 1920);
+      const gap = ticks(note.start) - start;
+      if (gap > 0 && ticks(previous.length) >= gap) {
+        // Leave one tick of clearance when possible, including after rounding.
+        if (gap === 1) previous.start = start / 1920;
+        previous.length = Math.max(1, gap - 1) / 1920;
+      }
+      note.length = Math.min(note.length, hiBeat - note.start);
+    }
+  }
+  return shifted;
 }
 
 export interface SwingOptions {
-  swing_ratio: number; // 0.0 = straight, 0.1667 = triplet swing, up to 0.35
+  swing_ratio?: number; // 0.0 = straight, 0.1667 = triplet swing, up to 0.35
   grid_beats?: number; // 0.5 = 8th-note swing (default), 0.25 = 16th-note swing
   start_beat?: number;
   end_beat?: number;
 }
 
-export function applySwing(notes: Note[], opts: SwingOptions): Note[] {
-  const ratio = clamp(opts.swing_ratio, 0, 0.35);
+export function applySwing(notes: Note[], opts: SwingOptions = {}): Note[] {
+  const ratio = opts.swing_ratio ?? defaultSwingRatio;
+  assertFiniteRange(ratio, 'swing_ratio', 0, maxSwingRatio);
   const grid = opts.grid_beats ?? 0.5;
-  if (grid <= 0) throw new IntegrationError('invalid_input', 'invalid_swing_grid');
+  if (!Number.isFinite(grid) || grid <= 0) throw new IntegrationError('invalid_input', 'invalid_swing_grid');
   const pair = grid * 2;
   const hiBeat = opts.end_beat ?? Number.POSITIVE_INFINITY;
 
@@ -163,16 +215,24 @@ export function transposeNotes(notes: Note[], opts: TransposeOptions): Note[] {
   });
 }
 
-export function demudNotes(notes: Note[], opts: { min_pitch?: number; max_pitch?: number } = {}): { notes: Note[]; lifted_count: number } {
-  const minPitch = opts.min_pitch ?? 55; // G3
-  const maxPitch = opts.max_pitch ?? 96;
+export function demudNotes(notes: Note[], opts: {
+  min_mud_pitch?: number; lift_semitones?: number; min_pitch?: number; max_pitch?: number;
+} = {}): { notes: Note[]; lifted_count: number } {
+  if (opts.min_pitch !== undefined && opts.min_mud_pitch !== undefined)
+    throw new IntegrationError('invalid_input', 'ambiguous_demud_threshold');
+  const minPitch = opts.min_mud_pitch ?? opts.min_pitch ?? 55;
+  const maxPitch = opts.max_pitch ?? 127;
+  const lift = opts.lift_semitones ?? 12;
+  if (!Number.isInteger(minPitch) || !Number.isInteger(maxPitch) || minPitch < 0 || maxPitch > 127 ||
+      !Number.isInteger(lift) || lift < 1 || lift > 24 || maxPitch < minPitch)
+    throw new IntegrationError('invalid_input', 'invalid_demud_range');
   let lifted = 0;
   const out = notes.map((n) => {
     if (n.channel === 9) return { ...n };
     if (n.pitch < minPitch) {
       let p = n.pitch;
-      while (p < minPitch && p + 12 <= maxPitch) p += 12;
-      lifted += 1;
+      while (p < minPitch && p + lift <= maxPitch) p += lift;
+      if (p !== n.pitch) lifted += 1;
       return { ...n, pitch: clamp(p, 0, 127) };
     }
     return { ...n };
@@ -182,7 +242,10 @@ export function demudNotes(notes: Note[], opts: { min_pitch?: number; max_pitch?
 
 export function doubleOctave(notes: Note[], opts: { octave_shift?: number; velocity_scale?: number } = {}): Note[] {
   const shift = opts.octave_shift ?? 12;
-  const velScale = clamp(opts.velocity_scale ?? 0.78, 0.2, 1.2);
+  if (!Number.isInteger(shift) || shift < -24 || shift > 24)
+    throw new IntegrationError('invalid_input', 'invalid_octave_shift');
+  const velScale = opts.velocity_scale ?? 0.78;
+  assertFiniteRange(velScale, 'velocity_scale', 0.2, 1.2);
   const out: Note[] = [];
   for (const n of notes) {
     out.push({ ...n });
@@ -414,7 +477,10 @@ export function expandChords(opts: ExpandChordsOptions): Note[] {
   if (!opts.chords.length) throw new IntegrationError('invalid_input', 'chords_empty');
   const minPitch = opts.min_pitch ?? 55;
   const maxPitch = opts.max_pitch ?? 76;
-  const velocity = clamp(Math.round(opts.velocity ?? 78), 1, 127);
+  const velocity = opts.velocity ?? 78;
+  if (!Number.isInteger(velocity) || velocity < 1 || velocity > 127)
+    throw new IntegrationError('invalid_input', 'invalid_velocity');
+  if (minPitch > maxPitch) throw new IntegrationError('invalid_input', 'invalid_pitch_range');
   const channel = opts.channel ?? 0;
   const pattern = opts.pattern ?? 'block';
   const totalSpan = opts.end_beat !== undefined ? Math.max(0.5, opts.end_beat - opts.start_beat) : undefined;
@@ -477,6 +543,8 @@ export interface CcEnvelopeOptions {
   end_beat: number;
   start_value?: number;
   end_value?: number;
+  shape?: EnvelopeShape;
+  step_beats?: number;
   curve?: 'linear' | 'crescendo' | 'decrescendo' | 'swell';
   steps?: number;
   channel?: number;
@@ -485,18 +553,31 @@ export interface CcEnvelopeOptions {
 export function generateCcEnvelope(opts: CcEnvelopeOptions): ControlChange[] {
   const controller = clamp(Math.round(opts.controller ?? 11), 0, 127);
   const startBeat = Math.max(0, opts.start_beat);
-  const endBeat = Math.max(startBeat + 0.25, opts.end_beat);
-  const curve = opts.curve ?? 'linear';
+  const endBeat = opts.end_beat;
+  if (opts.shape !== undefined && opts.curve !== undefined || opts.step_beats !== undefined && opts.steps !== undefined)
+    throw new IntegrationError('invalid_input', 'ambiguous_cc_envelope');
+  const shape = opts.shape ?? opts.curve ?? 'linear';
+  const curve = shape === 'arch' ? 'swell' : shape === 'fade_out' || shape === 'diminuendo' ? 'decrescendo' : shape;
   const startVal = clamp(Math.round(opts.start_value ?? (curve === 'decrescendo' ? 108 : 68)), 0, 127);
   const endVal = clamp(Math.round(opts.end_value ?? (curve === 'decrescendo' ? 56 : 112)), 0, 127);
-  const steps = clamp(Math.round(opts.steps ?? Math.max(4, Math.round((endBeat - startBeat) * 2))), 2, 128);
+  // A beat grid is half-open. Put the requested final value on its last in-range point.
+  const spacing = opts.step_beats;
+  const steps = spacing === undefined
+    ? opts.steps ?? clamp(Math.round((endBeat - startBeat) * 2), 4, 128)
+    : Math.ceil((endBeat - startBeat) / spacing - 1e-10);
+  if (!(endBeat > startBeat) || !Number.isInteger(steps) || steps < 2 || steps > 128)
+    throw new IntegrationError('invalid_input', 'invalid_cc_envelope_grid');
   const channel = clamp(Math.round(opts.channel ?? 0), 0, 15);
 
   const out: ControlChange[] = [];
-  const safeEnd = Math.max(startBeat + 0.01, endBeat - 0.01);
+  const safeEnd = endBeat - Math.min(0.01, (endBeat - startBeat) / steps);
   for (let i = 0; i < steps; i += 1) {
     const t = i / (steps - 1);
-    const beat = roundBeat(startBeat + t * (safeEnd - startBeat));
+    const beat = spacing === undefined
+      ? startBeat + t * (safeEnd - startBeat)
+      : startBeat + i * spacing;
+    if (beat < startBeat || beat >= endBeat || (i > 0 && beat <= out[i - 1]!.beat))
+      throw new IntegrationError('invalid_input', 'invalid_cc_envelope_grid');
     let val: number;
     if (curve === 'swell') {
       const peak = Math.max(startVal, endVal);

@@ -36,22 +36,23 @@ export function detachScores(body: Body) {
   return { receipt, latest };
 }
 
-function toolBody(message: HistoryMessage): Body | undefined {
+function toolBody(message: HistoryMessage, includeDiagnostics = false): Body | undefined {
   if (message.role !== "toolResult") return;
   const text = typeof message.content === "string" ? message.content : message.content[0]?.text;
-  if (!text?.includes('"score_summary"') && !text?.includes('"score_ref"')) return;
+  if (!text?.includes('"score_summary"') && !text?.includes('"score_ref"') &&
+      !(includeDiagnostics && text?.includes('"note_diagnostics"'))) return;
   try { return JSON.parse(text); } catch { return; }
 }
 
 export function scoreMetadata(message: HistoryMessage) {
-  const body = toolBody(message);
+  const body = toolBody(message, true);
   if (!body) return;
   const { receipt } = detachScores(body);
-  const { status, revision, error_code, current_revision, session_id, score_ref } = receipt;
+  const { status, revision, error_code, current_revision, session_id, score_ref, note_diagnostics, recovery_hint, recovery_condition, retryable } = receipt;
   const steps = Array.isArray(receipt.steps) ? receipt.steps.flatMap(step =>
-    step.score_ref || step.error_code ? [{ step: step.step ?? step.index, status: step.status,
-      score_ref: step.score_ref, error_code: step.error_code }] : []) : [];
-  return { status, revision, error_code, current_revision, session_id, score_ref,
+    step.score_ref || step.error_code || step.note_diagnostics ? [{ step: step.step ?? step.index, status: step.status,
+      score_ref: step.score_ref, error_code: step.error_code, note_diagnostics: step.note_diagnostics }] : []) : [];
+  return { status, revision, error_code, current_revision, session_id, score_ref, note_diagnostics, recovery_hint, recovery_condition, retryable,
     ...(steps.length && message.toolName === "music_program" ? { steps } : {}) };
 }
 

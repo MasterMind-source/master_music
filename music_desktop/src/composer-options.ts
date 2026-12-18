@@ -1,4 +1,4 @@
-import { modelEfforts } from "./model-efforts.generated";
+import { modelEfforts } from "./model-efforts.generated.ts";
 export type Effort =
   "auto" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 export type ModelPick = { providerId: string; modelId: string; effort: Effort; useModelDefault?: boolean };
