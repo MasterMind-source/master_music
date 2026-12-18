@@ -4,10 +4,10 @@
 
 | V3.2-A 曲目 | WAV（48 kHz 双声道） | MIDI（SMF Type 1，6 轨） |
 | --- | --- | --- |
-| 东亚流行抒情 | [song1_pop_ballad_v32a.wav](../../build/v32a_live_llm_audition/song1_pop_ballad_v32a.wav) | [song1_pop_ballad_v32a.mid](../../build/v32a_live_llm_audition/song1_pop_ballad_v32a.mid) |
-| 深夜 Lo-Fi 爵士 | [song2_lofi_jazz_v32a.wav](../../build/v32a_live_llm_audition/song2_lofi_jazz_v32a.wav) | [song2_lofi_jazz_v32a.mid](../../build/v32a_live_llm_audition/song2_lofi_jazz_v32a.mid) |
+| 东亚流行抒情 | song1_pop_ballad_v32a.wav（未随仓库分发） | song1_pop_ballad_v32a.mid（未随仓库分发） |
+| 深夜 Lo-Fi 爵士 | song2_lofi_jazz_v32a.wav（未随仓库分发） | song2_lofi_jazz_v32a.mid（未随仓库分发） |
 
-[report.json](../../build/v32a_live_llm_audition/report.json) 包含段落角色预算、弦乐 MIDI 实测、全曲与副歌 stem 审计、form 审计、绝对推子电平、模型调用和产物 SHA-256。复现入口见 [run_v32a_live_llm_audition.ts](../../scripts/run_v32a_live_llm_audition.ts)，上一轮产物已备份至 `build/v32a_before_strings_restraint`。
+report.json（未随仓库分发） 包含段落角色预算、弦乐 MIDI 实测、全曲与副歌 stem 审计、form 审计、绝对推子电平、模型调用和产物 SHA-256。复现入口见 [run_v32a_live_llm_audition.ts](../../scripts/run_v32a_live_llm_audition.ts)，上一轮产物已备份至 `build/v32a_before_strings_restraint`。
 
 ## 实测对比
 

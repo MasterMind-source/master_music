@@ -2,7 +2,7 @@
 
 Agent Core 管理创作意图、任务、音乐规划、修订决策与工作台交互。当前 V4.4 工作台支持参考曲提取、音色包安装、风格融合和原位重编曲。
 
-从本目录运行 `./scripts/music_tui.sh --task my-song` 启动工作台，默认连接 Lite 引擎。`./scripts/music_tui.sh --list-tasks` 列出可续作任务。环境准备见[项目首页](../README.md)，命令和校准流程见[日常使用手册](../docs/DAILY_USAGE_GUIDE.md)。
+从本目录运行 `./scripts/music_tui.sh --task my-song` 启动工作台，默认连接 Lite 引擎。`./scripts/music_tui.sh --list-tasks` 列出可续作任务。环境准备见[项目首页](../README.md)，命令和校准流程见[手册的终端与参考曲章节](../docs/USER_MANUAL.md#终端与参考曲)。
 
 原生 Pi TUI 使用 master_music 专属启动 Header，按终端宽度展示 Logo、任务、引擎、音频后端、音源包和当前模型，终端标题同步为 `master_music — <taskId>`。透明底高清 Logo 位于 [`assets/master_music_logo.png`](assets/master_music_logo.png)；`NO_COLOR=1` 可关闭 Header 颜色。
 

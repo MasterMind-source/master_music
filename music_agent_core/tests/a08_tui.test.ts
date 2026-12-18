@@ -72,7 +72,7 @@ test("A08 renderWorkbenchPanel and real Pi TuiBase render cleanly at width=60 an
       plan_version: 1,
       expected_revision: 2,
       protection_scope: ["notes", "expression", "sound", "mix", "timeline", "artifact", "project_meta"],
-      side_effect_summary: "4 轨编曲；绝不泄露 Authorization: Bearer sk-ABCDEFGHIJKLMNOPQRSTUV /home/master/secret",
+      side_effect_summary: "4 轨编曲；绝不泄露 Authorization: Bearer sk-ABCDEFGHIJKLMNOPQRSTUV /home/example/secret",
     },
   });
   runtime.emit("artifact_ready", "ACTIVE", { artifact_id: "art-v1", evidence_status: "technical_rendered" });
@@ -88,7 +88,7 @@ test("A08 renderWorkbenchPanel and real Pi TuiBase render cleanly at width=60 an
     assert.match(panel, /Artifact 试听与反馈/u);
     assert.match(panel, /Protection Diff/u);
     assert.doesNotMatch(panel, /sk-ABCD/u);
-    assert.doesNotMatch(panel, /\/home\/master\/secret/u);
+    assert.doesNotMatch(panel, /\/home\/example\/secret/u);
   }
 
   const piNarrow = await renderTaskWithPiTui(view, 60);

@@ -137,11 +137,11 @@ test("V3.7 compactors retain provider and transcription evidence under 10 KiB UT
   const providerReport = compactToolPayload("music_analyze", { report_kind: "audio_transcription_providers", schema_version: 1,
     providers: ["deterministic_draft", "basic_pitch_onnx", "demucs_basic_pitch"].map((id, i) => ({ id, tier: `tier${i}`,
       priority: 100 + i * 100, available: i === 0, device: i ? "cpu" : "unknown", reason: "音频引擎状态。".repeat(1000),
-      install_hint: "/home/master/models/amt " + "挂载说明。".repeat(1000), ignored: "drop" })) });
+      install_hint: "/home/example/models/amt " + "挂载说明。".repeat(1000), ignored: "drop" })) });
   const transcription = compactToolPayload("music_analyze", { report_kind: "audio_transcription", schema_version: 1,
     transcription_tier: "ai_polyphonic_solo", provider: "basic_pitch_onnx", upgraded_from_draft: true,
     fallback_reason: "社区模型转录说明。".repeat(1000), provider_details: [{ id: "basic_pitch_onnx", tier: "ai_polyphonic_solo",
-      priority: 200, available: true, device: "cpu", reason: "运行状态。".repeat(1000), install_hint: "/home/master/model " + "说明。".repeat(1000) }],
+      priority: 200, available: true, device: "cpu", reason: "运行状态。".repeat(1000), install_hint: "/home/example/model " + "说明。".repeat(1000) }],
     tracks: [{ name: "lead", note_count: 14 }] });
   for (const result of [providerReport, transcription]) assert.ok(Buffer.byteLength(JSON.stringify(result), "utf8") <= 10 * 1024);
   const providers = providerReport.providers as any[];
@@ -151,7 +151,7 @@ test("V3.7 compactors retain provider and transcription evidence under 10 KiB UT
     { id: "demucs_basic_pitch", tier: "tier2", priority: 300, available: false, device: "cpu" },
   ]);
   assert.match(JSON.stringify(providerReport), /挂载说明/u);
-  assert.doesNotMatch(JSON.stringify(providerReport), /\/home\/master/u);
+  assert.doesNotMatch(JSON.stringify(providerReport), /\/home\/example/u);
   assert.equal(transcription.upgraded_from_draft, true);
   assert.ok(transcription.provider_details);
   assert.ok(transcription.fallback_reason);
@@ -159,7 +159,7 @@ test("V3.7 compactors retain provider and transcription evidence under 10 KiB UT
 
 test("V3.7 AMT process environment forwards only configured launch values", () => {
   assert.deepEqual(amtProcessEnvironment({ HME_AMT_PYTHON: "/private/venv/bin/python", HME_AMT_MODEL_DIR: "/private/models",
-    HME_AMT_TIMEOUT_MS: "250000", HOME: "/home/master", API_KEY: "secret" }), {
+    HME_AMT_TIMEOUT_MS: "250000", HOME: "/home/example", API_KEY: "secret" }), {
     HME_AMT_PYTHON: "/private/venv/bin/python", HME_AMT_MODEL_DIR: "/private/models", HME_AMT_TIMEOUT_MS: "250000",
   });
 });

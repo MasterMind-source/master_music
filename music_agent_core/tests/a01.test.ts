@@ -31,9 +31,9 @@ test("unsafe paths are hard denied", async () => {
 });
 
 test("secret and host path redaction is deterministic", () => {
-  const line = redactJsonLine({ token: "token=sk-live-value", path: "/home/master/.pi/session.json", nested: "/usr/bin/pi" });
+  const line = redactJsonLine({ token: "token=sk-live-value", path: "/home/example/.pi/session.json", nested: "/usr/bin/pi" });
   assert.match(line, /\[REDACTED\]/);
-  assert.doesNotMatch(line, /sk-live-value|\/home\/master|\/usr\/bin/);
+  assert.doesNotMatch(line, /sk-live-value|\/home\/example|\/usr\/bin/);
 });
 
 test("music plan approvals are immutable and bind the approved revision", () => {

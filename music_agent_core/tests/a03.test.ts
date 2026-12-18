@@ -53,10 +53,10 @@ test("Agent-owned design log is controlled, redacted, and complete", async () =>
   const plan = skeleton("task-design");
   const validation = validateMusicPlan(plan);
   const writer = new MusicDesignLogWriter(root);
-  const path = await writer.write({ task_id: "task-design", plan_version: 1, intent: "create token=sk-live-secret at /home/master/.pi/session", assumptions: ["default tempo"], rationale: ["leave headroom"], diff: "Skeleton -> Elaboration", validation, artifact_refs: ["artifacts/render-1.wav"] });
+  const path = await writer.write({ task_id: "task-design", plan_version: 1, intent: "create token=sk-live-secret at /home/example/.pi/session", assumptions: ["default tempo"], rationale: ["leave headroom"], diff: "Skeleton -> Elaboration", validation, artifact_refs: ["artifacts/render-1.wav"] });
   const text = await readFile(path, "utf8");
   assert.match(text, /Three-way evaluation/);
-  assert.doesNotMatch(text, /sk-live-secret|\/home\/master|\/usr\//);
+  assert.doesNotMatch(text, /sk-live-secret|\/home\/example|\/usr\//);
   assert.throws(() => new MusicDesignLogWriter("relative-dir"), /absolute/);
 });
 

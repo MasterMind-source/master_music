@@ -1,0 +1,1002 @@
+{
+  "trk-1": {
+    "automation": {
+      "before": [],
+      "after": [
+        {
+          "parameter": "gain_db",
+          "controller": null,
+          "channel": 0,
+          "points": [
+            {
+              "beat": 0.0,
+              "value": -8.0,
+              "curve": "step"
+            },
+            {
+              "beat": 63.49,
+              "value": -8.0,
+              "curve": "step"
+            },
+            {
+              "beat": 63.5,
+              "value": -120.0,
+              "curve": "step"
+            },
+            {
+              "beat": 63.99,
+              "value": -120.0,
+              "curve": "step"
+            },
+            {
+              "beat": 64.0,
+              "value": -8.0,
+              "curve": "step"
+            },
+            {
+              "beat": 127.49,
+              "value": -8.0,
+              "curve": "step"
+            },
+            {
+              "beat": 127.5,
+              "value": -120.0,
+              "curve": "step"
+            },
+            {
+              "beat": 127.99,
+              "value": -120.0,
+              "curve": "step"
+            },
+            {
+              "beat": 128.0,
+              "value": -8.0,
+              "curve": "step"
+            },
+            {
+              "beat": 160.0,
+              "value": -8.0,
+              "curve": "step"
+            }
+          ]
+        }
+      ]
+    },
+    "effects": {
+      "before": [
+        {
+          "effect_id": "eq",
+          "uri": "urn:ardour:a-eq",
+          "bypassed": false,
+          "parameters": {
+            "band1_gain": 0.0,
+            "band2_gain": 0.0,
+            "band3_gain": 0.0,
+            "band4_gain": 0.0,
+            "enable": 1.0,
+            "high_gain": -0.5,
+            "hp_freq": 30.0,
+            "low_gain": 0.5,
+            "lp_freq": 14500.0,
+            "master_gain": 0.0
+          }
+        },
+        {
+          "effect_id": "compressor",
+          "uri": "urn:ardour:a-comp",
+          "bypassed": false,
+          "parameters": {
+            "attack": 10.0,
+            "enable": 1.0,
+            "makeup": 2.5,
+            "ratio": 3.0,
+            "release": 90.0,
+            "threshold": -15.0
+          }
+        }
+      ],
+      "after": [
+        {
+          "effect_id": "eq",
+          "uri": "urn:ardour:a-eq",
+          "bypassed": false,
+          "parameters": {
+            "band1_freq": 280.0,
+            "band1_gain": -2.5,
+            "band1_q": 1.0,
+            "band1_type": 1.0,
+            "band2_freq": 4200.0,
+            "band2_gain": 1.5,
+            "band2_q": 0.8,
+            "band2_type": 1.0,
+            "band3_gain": 0.0,
+            "band4_gain": 0.0,
+            "enable": 1.0,
+            "high_gain": 0.5,
+            "hp_freq": 34.0,
+            "low_gain": 2.0,
+            "lp_freq": 15000.0,
+            "master_gain": 0.0
+          }
+        },
+        {
+          "effect_id": "compressor",
+          "uri": "urn:ardour:a-comp",
+          "bypassed": false,
+          "parameters": {
+            "attack": 8.0,
+            "enable": 1.0,
+            "makeup": 2.5,
+            "ratio": 3.0,
+            "release": 70.0,
+            "threshold": -15.0
+          }
+        }
+      ]
+    },
+    "eq": {
+      "before": [
+        {
+          "effect_id": "eq",
+          "uri": "urn:ardour:a-eq",
+          "bypassed": false,
+          "parameters": {
+            "band1_gain": 0.0,
+            "band2_gain": 0.0,
+            "band3_gain": 0.0,
+            "band4_gain": 0.0,
+            "enable": 1.0,
+            "high_gain": -0.5,
+            "hp_freq": 30.0,
+            "low_gain": 0.5,
+            "lp_freq": 14500.0,
+            "master_gain": 0.0
+          }
+        }
+      ],
+      "after": [
+        {
+          "effect_id": "eq",
+          "uri": "urn:ardour:a-eq",
+          "bypassed": false,
+          "parameters": {
+            "band1_freq": 280.0,
+            "band1_gain": -2.5,
+            "band1_q": 1.0,
+            "band1_type": 1.0,
+            "band2_freq": 4200.0,
+            "band2_gain": 1.5,
+            "band2_q": 0.8,
+            "band2_type": 1.0,
+            "band3_gain": 0.0,
+            "band4_gain": 0.0,
+            "enable": 1.0,
+            "high_gain": 0.5,
+            "hp_freq": 34.0,
+            "low_gain": 2.0,
+            "lp_freq": 15000.0,
+            "master_gain": 0.0
+          }
+        }
+      ]
+    }
+  },
+  "trk-2": {
+    "automation": {
+      "before": [],
+      "after": [
+        {
+          "parameter": "gain_db",
+          "controller": null,
+          "channel": 0,
+          "points": [
+            {
+              "beat": 0.0,
+              "value": -5.5,
+              "curve": "step"
+            },
+            {
+              "beat": 63.49,
+              "value": -5.5,
+              "curve": "step"
+            },
+            {
+              "beat": 63.5,
+              "value": -120.0,
+              "curve": "step"
+            },
+            {
+              "beat": 63.99,
+              "value": -120.0,
+              "curve": "step"
+            },
+            {
+              "beat": 64.0,
+              "value": -5.5,
+              "curve": "step"
+            },
+            {
+              "beat": 127.49,
+              "value": -5.5,
+              "curve": "step"
+            },
+            {
+              "beat": 127.5,
+              "value": -120.0,
+              "curve": "step"
+            },
+            {
+              "beat": 127.99,
+              "value": -120.0,
+              "curve": "step"
+            },
+            {
+              "beat": 128.0,
+              "value": -5.5,
+              "curve": "step"
+            },
+            {
+              "beat": 160.0,
+              "value": -5.5,
+              "curve": "step"
+            }
+          ]
+        }
+      ]
+    },
+    "effects": {
+      "before": [
+        {
+          "effect_id": "eq",
+          "uri": "urn:ardour:a-eq",
+          "bypassed": false,
+          "parameters": {
+            "band1_gain": 0.0,
+            "band2_gain": 0.0,
+            "band3_gain": 0.0,
+            "band4_gain": 0.0,
+            "enable": 1.0,
+            "high_gain": 0.0,
+            "hp_freq": 28.0,
+            "low_gain": 1.0,
+            "lp_freq": 2400.0,
+            "master_gain": 0.0
+          }
+        },
+        {
+          "effect_id": "compressor",
+          "uri": "urn:ardour:a-comp",
+          "bypassed": false,
+          "parameters": {
+            "attack": 5.0,
+            "enable": 1.0,
+            "makeup": 3.5,
+            "ratio": 4.0,
+            "release": 75.0,
+            "threshold": -18.0
+          }
+        },
+        {
+          "effect_id": "saturation",
+          "uri": "urn:music-engine:saturation",
+          "bypassed": false,
+          "parameters": {
+            "blend": 0.35,
+            "drive_db": 3.0,
+            "enable": 1.0,
+            "output_db": -1.5,
+            "tone_db": 0.5
+          }
+        }
+      ],
+      "after": [
+        {
+          "effect_id": "eq",
+          "uri": "urn:ardour:a-eq",
+          "bypassed": false,
+          "parameters": {
+            "band1_freq": 280.0,
+            "band1_gain": -1.5,
+            "band1_q": 0.9,
+            "band1_type": 1.0,
+            "band2_freq": 720.0,
+            "band2_gain": 2.8,
+            "band2_q": 1.0,
+            "band2_type": 1.0,
+            "band3_gain": 0.0,
+            "band4_gain": 0.0,
+            "enable": 1.0,
+            "high_gain": 0.0,
+            "hp_freq": 38.0,
+            "low_gain": -1.0,
+            "lp_freq": 2600.0,
+            "master_gain": 0.0
+          }
+        },
+        {
+          "effect_id": "compressor",
+          "uri": "urn:ardour:a-comp",
+          "bypassed": false,
+          "parameters": {
+            "attack": 5.0,
+            "enable": 1.0,
+            "makeup": 3.5,
+            "ratio": 4.0,
+            "release": 70.0,
+            "threshold": -18.0
+          }
+        },
+        {
+          "effect_id": "saturation",
+          "uri": "urn:music-engine:saturation",
+          "bypassed": false,
+          "parameters": {
+            "blend": 0.4,
+            "drive_db": 3.5,
+            "enable": 1.0,
+            "output_db": -1.5,
+            "tone_db": 1.5
+          }
+        }
+      ]
+    },
+    "eq": {
+      "before": [
+        {
+          "effect_id": "eq",
+          "uri": "urn:ardour:a-eq",
+          "bypassed": false,
+          "parameters": {
+            "band1_gain": 0.0,
+            "band2_gain": 0.0,
+            "band3_gain": 0.0,
+            "band4_gain": 0.0,
+            "enable": 1.0,
+            "high_gain": 0.0,
+            "hp_freq": 28.0,
+            "low_gain": 1.0,
+            "lp_freq": 2400.0,
+            "master_gain": 0.0
+          }
+        }
+      ],
+      "after": [
+        {
+          "effect_id": "eq",
+          "uri": "urn:ardour:a-eq",
+          "bypassed": false,
+          "parameters": {
+            "band1_freq": 280.0,
+            "band1_gain": -1.5,
+            "band1_q": 0.9,
+            "band1_type": 1.0,
+            "band2_freq": 720.0,
+            "band2_gain": 2.8,
+            "band2_q": 1.0,
+            "band2_type": 1.0,
+            "band3_gain": 0.0,
+            "band4_gain": 0.0,
+            "enable": 1.0,
+            "high_gain": 0.0,
+            "hp_freq": 38.0,
+            "low_gain": -1.0,
+            "lp_freq": 2600.0,
+            "master_gain": 0.0
+          }
+        }
+      ]
+    }
+  },
+  "trk-3": {
+    "automation": {
+      "before": [],
+      "after": [
+        {
+          "parameter": "gain_db",
+          "controller": null,
+          "channel": 0,
+          "points": [
+            {
+              "beat": 0.0,
+              "value": 0.0,
+              "curve": "step"
+            },
+            {
+              "beat": 63.49,
+              "value": 0.0,
+              "curve": "step"
+            },
+            {
+              "beat": 63.5,
+              "value": -120.0,
+              "curve": "step"
+            },
+            {
+              "beat": 63.99,
+              "value": -120.0,
+              "curve": "step"
+            },
+            {
+              "beat": 64.0,
+              "value": 0.0,
+              "curve": "step"
+            },
+            {
+              "beat": 127.49,
+              "value": 0.0,
+              "curve": "step"
+            },
+            {
+              "beat": 127.5,
+              "value": -120.0,
+              "curve": "step"
+            },
+            {
+              "beat": 127.99,
+              "value": -120.0,
+              "curve": "step"
+            },
+            {
+              "beat": 128.0,
+              "value": 0.0,
+              "curve": "step"
+            },
+            {
+              "beat": 160.0,
+              "value": 0.0,
+              "curve": "step"
+            }
+          ]
+        }
+      ]
+    },
+    "effects": {
+      "before": [
+        {
+          "effect_id": "eq",
+          "uri": "urn:ardour:a-eq",
+          "bypassed": false,
+          "parameters": {
+            "band1_gain": 0.0,
+            "band2_gain": 0.0,
+            "band3_gain": 0.0,
+            "band4_gain": 0.0,
+            "enable": 1.0,
+            "high_gain": 0.0,
+            "hp_freq": 240.0,
+            "low_gain": 0.0,
+            "lp_freq": 7800.0,
+            "master_gain": 0.0
+          }
+        },
+        {
+          "effect_id": "chorus",
+          "uri": "urn:music-engine:chorus",
+          "bypassed": false,
+          "parameters": {
+            "blend": 0.22,
+            "depth_ms": 1.6,
+            "enable": 1.0,
+            "feedback": 0.08,
+            "rate_hz": 0.45,
+            "width": 0.85
+          }
+        },
+        {
+          "effect_id": "delay",
+          "uri": "urn:music-engine:delay",
+          "bypassed": false,
+          "parameters": {
+            "blend": 0.22,
+            "enable": 1.0,
+            "feedback": 0.28,
+            "hp_freq": 350.0,
+            "lp_freq": 5200.0,
+            "ping_pong": 0.65,
+            "time_ms": 363.0
+          }
+        }
+      ],
+      "after": [
+        {
+          "effect_id": "eq",
+          "uri": "urn:ardour:a-eq",
+          "bypassed": false,
+          "parameters": {
+            "band1_gain": 0.0,
+            "band2_gain": 0.0,
+            "band3_gain": 0.0,
+            "band4_gain": 0.0,
+            "enable": 1.0,
+            "high_gain": 0.0,
+            "hp_freq": 220.0,
+            "low_gain": 0.0,
+            "lp_freq": 8500.0,
+            "master_gain": 0.0
+          }
+        },
+        {
+          "effect_id": "chorus",
+          "uri": "urn:music-engine:chorus",
+          "bypassed": false,
+          "parameters": {
+            "blend": 0.3,
+            "depth_ms": 2.2,
+            "enable": 1.0,
+            "feedback": 0.12,
+            "rate_hz": 0.32,
+            "width": 0.95
+          }
+        },
+        {
+          "effect_id": "delay",
+          "uri": "urn:music-engine:delay",
+          "bypassed": false,
+          "parameters": {
+            "blend": 0.24,
+            "enable": 1.0,
+            "feedback": 0.3,
+            "hp_freq": 350.0,
+            "lp_freq": 5600.0,
+            "ping_pong": 0.82,
+            "time_ms": 363.0
+          }
+        },
+        {
+          "effect_id": "ms_width",
+          "uri": "urn:music-engine:ms_width",
+          "bypassed": false,
+          "parameters": {
+            "enable": 1.0,
+            "mono_below_hz": 260.0,
+            "width": 1.35
+          }
+        }
+      ]
+    },
+    "eq": {
+      "before": [
+        {
+          "effect_id": "eq",
+          "uri": "urn:ardour:a-eq",
+          "bypassed": false,
+          "parameters": {
+            "band1_gain": 0.0,
+            "band2_gain": 0.0,
+            "band3_gain": 0.0,
+            "band4_gain": 0.0,
+            "enable": 1.0,
+            "high_gain": 0.0,
+            "hp_freq": 240.0,
+            "low_gain": 0.0,
+            "lp_freq": 7800.0,
+            "master_gain": 0.0
+          }
+        }
+      ],
+      "after": [
+        {
+          "effect_id": "eq",
+          "uri": "urn:ardour:a-eq",
+          "bypassed": false,
+          "parameters": {
+            "band1_gain": 0.0,
+            "band2_gain": 0.0,
+            "band3_gain": 0.0,
+            "band4_gain": 0.0,
+            "enable": 1.0,
+            "high_gain": 0.0,
+            "hp_freq": 220.0,
+            "low_gain": 0.0,
+            "lp_freq": 8500.0,
+            "master_gain": 0.0
+          }
+        }
+      ]
+    },
+    "mix": {
+      "before": {
+        "gain_db": 0.0,
+        "pan": -0.32,
+        "mute": false,
+        "solo": false
+      },
+      "after": {
+        "gain_db": 0.0,
+        "pan": -0.45,
+        "mute": false,
+        "solo": false
+      }
+    },
+    "pan": {
+      "before": -0.32,
+      "after": -0.45
+    }
+  },
+  "trk-4": {
+    "automation": {
+      "before": [],
+      "after": [
+        {
+          "parameter": "gain_db",
+          "controller": null,
+          "channel": 0,
+          "points": [
+            {
+              "beat": 0.0,
+              "value": -3.0,
+              "curve": "step"
+            },
+            {
+              "beat": 63.49,
+              "value": -3.0,
+              "curve": "step"
+            },
+            {
+              "beat": 63.5,
+              "value": -120.0,
+              "curve": "step"
+            },
+            {
+              "beat": 63.99,
+              "value": -120.0,
+              "curve": "step"
+            },
+            {
+              "beat": 64.0,
+              "value": -3.0,
+              "curve": "step"
+            },
+            {
+              "beat": 127.49,
+              "value": -3.0,
+              "curve": "step"
+            },
+            {
+              "beat": 127.5,
+              "value": -120.0,
+              "curve": "step"
+            },
+            {
+              "beat": 127.99,
+              "value": -120.0,
+              "curve": "step"
+            },
+            {
+              "beat": 128.0,
+              "value": -3.0,
+              "curve": "step"
+            },
+            {
+              "beat": 160.0,
+              "value": -3.0,
+              "curve": "step"
+            }
+          ]
+        }
+      ]
+    },
+    "effects": {
+      "before": [
+        {
+          "effect_id": "eq",
+          "uri": "urn:ardour:a-eq",
+          "bypassed": false,
+          "parameters": {
+            "band1_gain": 0.0,
+            "band2_gain": 0.0,
+            "band3_gain": 0.0,
+            "band4_gain": 0.0,
+            "enable": 1.0,
+            "high_gain": 0.0,
+            "hp_freq": 180.0,
+            "low_gain": 0.0,
+            "lp_freq": 6200.0,
+            "master_gain": 0.0
+          }
+        },
+        {
+          "effect_id": "chorus",
+          "uri": "urn:music-engine:chorus",
+          "bypassed": false,
+          "parameters": {
+            "blend": 0.35,
+            "depth_ms": 2.5,
+            "enable": 1.0,
+            "feedback": 0.12,
+            "rate_hz": 0.22,
+            "width": 1.0
+          }
+        }
+      ],
+      "after": [
+        {
+          "effect_id": "eq",
+          "uri": "urn:ardour:a-eq",
+          "bypassed": false,
+          "parameters": {
+            "band1_gain": 0.0,
+            "band2_gain": 0.0,
+            "band3_gain": 0.0,
+            "band4_gain": 0.0,
+            "enable": 1.0,
+            "high_gain": 0.0,
+            "hp_freq": 220.0,
+            "low_gain": 0.0,
+            "lp_freq": 7000.0,
+            "master_gain": 0.0
+          }
+        },
+        {
+          "effect_id": "chorus",
+          "uri": "urn:music-engine:chorus",
+          "bypassed": false,
+          "parameters": {
+            "blend": 0.42,
+            "depth_ms": 3.0,
+            "enable": 1.0,
+            "feedback": 0.15,
+            "rate_hz": 0.18,
+            "width": 1.0
+          }
+        },
+        {
+          "effect_id": "ms_width",
+          "uri": "urn:music-engine:ms_width",
+          "bypassed": false,
+          "parameters": {
+            "enable": 1.0,
+            "mono_below_hz": 220.0,
+            "width": 1.5
+          }
+        }
+      ]
+    },
+    "eq": {
+      "before": [
+        {
+          "effect_id": "eq",
+          "uri": "urn:ardour:a-eq",
+          "bypassed": false,
+          "parameters": {
+            "band1_gain": 0.0,
+            "band2_gain": 0.0,
+            "band3_gain": 0.0,
+            "band4_gain": 0.0,
+            "enable": 1.0,
+            "high_gain": 0.0,
+            "hp_freq": 180.0,
+            "low_gain": 0.0,
+            "lp_freq": 6200.0,
+            "master_gain": 0.0
+          }
+        }
+      ],
+      "after": [
+        {
+          "effect_id": "eq",
+          "uri": "urn:ardour:a-eq",
+          "bypassed": false,
+          "parameters": {
+            "band1_gain": 0.0,
+            "band2_gain": 0.0,
+            "band3_gain": 0.0,
+            "band4_gain": 0.0,
+            "enable": 1.0,
+            "high_gain": 0.0,
+            "hp_freq": 220.0,
+            "low_gain": 0.0,
+            "lp_freq": 7000.0,
+            "master_gain": 0.0
+          }
+        }
+      ]
+    },
+    "mix": {
+      "before": {
+        "gain_db": -3.0,
+        "pan": 0.22,
+        "mute": false,
+        "solo": false
+      },
+      "after": {
+        "gain_db": -3.0,
+        "pan": 0.36,
+        "mute": false,
+        "solo": false
+      }
+    },
+    "pan": {
+      "before": 0.22,
+      "after": 0.36
+    }
+  },
+  "trk-5": {
+    "effects": {
+      "before": [
+        {
+          "effect_id": "eq",
+          "uri": "urn:ardour:a-eq",
+          "bypassed": false,
+          "parameters": {
+            "band1_gain": 0.0,
+            "band2_gain": 0.0,
+            "band3_gain": 0.0,
+            "band4_gain": 0.0,
+            "enable": 1.0,
+            "high_gain": 0.0,
+            "hp_freq": 190.0,
+            "low_gain": 0.0,
+            "lp_freq": 10000.0,
+            "master_gain": 0.0
+          }
+        },
+        {
+          "effect_id": "compressor",
+          "uri": "urn:ardour:a-comp",
+          "bypassed": false,
+          "parameters": {
+            "attack": 8.0,
+            "enable": 1.0,
+            "makeup": 2.0,
+            "ratio": 3.0,
+            "release": 110.0,
+            "threshold": -16.0
+          }
+        },
+        {
+          "effect_id": "delay",
+          "uri": "urn:music-engine:delay",
+          "bypassed": false,
+          "parameters": {
+            "blend": 0.2,
+            "enable": 1.0,
+            "feedback": 0.3,
+            "hp_freq": 320.0,
+            "lp_freq": 6800.0,
+            "ping_pong": 0.35,
+            "time_ms": 363.0
+          }
+        },
+        {
+          "effect_id": "reverb",
+          "uri": "urn:ardour:a-reverb",
+          "bypassed": false,
+          "parameters": {
+            "blend": 0.14,
+            "damping": 0.45,
+            "enable": 1.0,
+            "pre_delay_ms": 22.0,
+            "room_size": 0.72
+          }
+        }
+      ],
+      "after": [
+        {
+          "effect_id": "eq",
+          "uri": "urn:ardour:a-eq",
+          "bypassed": false,
+          "parameters": {
+            "band1_gain": 0.0,
+            "band2_gain": 0.0,
+            "band3_gain": 0.0,
+            "band4_gain": 0.0,
+            "enable": 1.0,
+            "high_gain": 0.0,
+            "hp_freq": 170.0,
+            "low_gain": 0.0,
+            "lp_freq": 11000.0,
+            "master_gain": 0.0
+          }
+        },
+        {
+          "effect_id": "compressor",
+          "uri": "urn:ardour:a-comp",
+          "bypassed": false,
+          "parameters": {
+            "attack": 8.0,
+            "enable": 1.0,
+            "makeup": 2.0,
+            "ratio": 3.0,
+            "release": 110.0,
+            "threshold": -16.0
+          }
+        },
+        {
+          "effect_id": "delay",
+          "uri": "urn:music-engine:delay",
+          "bypassed": false,
+          "parameters": {
+            "blend": 0.22,
+            "enable": 1.0,
+            "feedback": 0.34,
+            "hp_freq": 320.0,
+            "lp_freq": 7200.0,
+            "ping_pong": 0.68,
+            "time_ms": 363.0
+          }
+        },
+        {
+          "effect_id": "reverb",
+          "uri": "urn:ardour:a-reverb",
+          "bypassed": false,
+          "parameters": {
+            "blend": 0.18,
+            "damping": 0.4,
+            "enable": 1.0,
+            "pre_delay_ms": 24.0,
+            "room_size": 0.78
+          }
+        },
+        {
+          "effect_id": "ms_width",
+          "uri": "urn:music-engine:ms_width",
+          "bypassed": false,
+          "parameters": {
+            "enable": 1.0,
+            "mono_below_hz": 300.0,
+            "width": 1.25
+          }
+        }
+      ]
+    },
+    "eq": {
+      "before": [
+        {
+          "effect_id": "eq",
+          "uri": "urn:ardour:a-eq",
+          "bypassed": false,
+          "parameters": {
+            "band1_gain": 0.0,
+            "band2_gain": 0.0,
+            "band3_gain": 0.0,
+            "band4_gain": 0.0,
+            "enable": 1.0,
+            "high_gain": 0.0,
+            "hp_freq": 190.0,
+            "low_gain": 0.0,
+            "lp_freq": 10000.0,
+            "master_gain": 0.0
+          }
+        }
+      ],
+      "after": [
+        {
+          "effect_id": "eq",
+          "uri": "urn:ardour:a-eq",
+          "bypassed": false,
+          "parameters": {
+            "band1_gain": 0.0,
+            "band2_gain": 0.0,
+            "band3_gain": 0.0,
+            "band4_gain": 0.0,
+            "enable": 1.0,
+            "high_gain": 0.0,
+            "hp_freq": 170.0,
+            "low_gain": 0.0,
+            "lp_freq": 11000.0,
+            "master_gain": 0.0
+          }
+        }
+      ]
+    },
+    "mix": {
+      "before": {
+        "gain_db": 1.0,
+        "pan": 0.06,
+        "mute": false,
+        "solo": false
+      },
+      "after": {
+        "gain_db": 1.0,
+        "pan": 0.0,
+        "mute": false,
+        "solo": false
+      }
+    },
+    "pan": {
+      "before": 0.06,
+      "after": 0.0
+    }
+  }
+}

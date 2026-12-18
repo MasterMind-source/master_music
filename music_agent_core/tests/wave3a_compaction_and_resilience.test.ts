@@ -20,7 +20,7 @@ test("hybrid compaction keeps recent user intent, redacts sensitive material, an
         { role: "user", content: "Make the bass warmer" },
         { role: "user", customType: "music-working-memory", content: "<working_memory>synthetic</working_memory>" },
         { role: "user", content: "Keep the chorus wide and bright" },
-        { role: "toolResult", isError: true, content: [{ type: "text", text: "error_code=render_failed at /home/master/private/session" }] },
+        { role: "toolResult", isError: true, content: [{ type: "text", text: "error_code=render_failed at /home/example/private/session" }] },
       ],
       turnPrefixMessages: [
         { role: "user", content: "Use api_key=sk-abcdefghijklmnop and preserve the vocal" },

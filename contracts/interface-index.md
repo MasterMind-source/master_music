@@ -41,7 +41,7 @@ V2.1 / V2.2 增量演进证据（2026-12-01，变更记录见 [`changelog/2026-1
 - Agent Core（`A11–A12 + J6–J7`）：日常入口默认启用 `v2` 10 工具 + 确定性持久化工作区 `build/workbench/<taskId>`、`MusicInvariantsMemory` 落盘与 `/lock` 工具层硬拦截（`locked_scope_violation`）、全量 `v2ToolSchemas`、`ModelRouter`/`withExponentialBackoff`/`ExecutionTracer` 全接线（67/67 回归全绿 + `J6`/`J7` 真机验收）。
 
 J5 正式收敛证据（2026-11-30，变更审批见 [`changelog/2026-11-30_J5_eip001_aip001_stable.md`](changelog/2026-11-30_J5_eip001_aip001_stable.md)）：
-- Engine（`E00–E09 + E08.2`）：11 项能力全部 `integration-verified`，含 28 种 GM 预设 + Ch10 鼓组 + MIDI CC + JACK/Dummy 试听，入口 [`headless_music_engine/docs/INTEGRATION_READINESS.md`](../headless_music_engine/docs/INTEGRATION_READINESS.md) 与 [`E09_gm_presets_drums_and_cc.md`](../headless_music_engine/docs/experiments/E09_gm_presets_drums_and_cc.md)。
+- Engine（`E00–E09 + E08.2`）：11 项能力全部 `integration-verified`，含 28 种 GM 预设 + Ch10 鼓组 + MIDI CC + JACK/Dummy 试听，入口 `headless_music_engine/docs/INTEGRATION_READINESS.md`（未随仓库分发） 与 `E09_gm_presets_drums_and_cc.md`（未随仓库分发）。
 - Integration（`I00–I03 + J2/J5`）：TypeScript 内核 + **18 工具**标准 stdio MCP Server（含 `music_analyze_audio`、`music_analyze_midi`、`music_audition` 与全区间 `export_stem`），入口 [`music_integration/docs/DESIGN_MCP_SLICE.md`](../music_integration/docs/DESIGN_MCP_SLICE.md)。
 - Agent Core（`A00–A10 + J1–J4`）：7 项需求全部 `integration-verified`，原生隔离 Pi v1.7.0 `InteractiveMode` TUI + 16–64 小节专业编曲与自检闭环 + 较 J1 降 86.7% input tokens 的 `A10` 优化，见 [`J1`](../music_agent_core/docs/experiments/J1_multi_instrument_e2e_report.md)、[`J2`](../music_agent_core/docs/experiments/J2_tui_mcp_live_audition_report.md)、[`J3`](../music_agent_core/docs/experiments/J3_full_form_and_self_check_report.md)、[`J4`](../music_agent_core/docs/experiments/J4_pi_perf_benchmark_report.md)。
 

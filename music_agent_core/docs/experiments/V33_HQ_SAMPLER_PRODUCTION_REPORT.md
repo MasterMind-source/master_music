@@ -4,12 +4,12 @@
 
 | 曲目 | 曲式与速度 | 48 kHz 双声道 WAV | SMF Type 1 MIDI |
 | --- | --- | --- | --- |
-| 流行抒情 | `compact_6part`，32 小节，C 调，76 BPM | [WAV](../../build/v33_hq_sampler_production/song1_pop_ballad_v33_hq.wav) | [MIDI](../../build/v33_hq_sampler_production/song1_pop_ballad_v33_hq.mid) |
-| Lo-Fi 爵士 | `compact_6part`，32 小节，F 调，86 BPM | [WAV](../../build/v33_hq_sampler_production/song2_jazz_lofi_v33_hq.wav) | [MIDI](../../build/v33_hq_sampler_production/song2_jazz_lofi_v33_hq.mid) |
+| 流行抒情 | `compact_6part`，32 小节，C 调，76 BPM | WAV（未随仓库分发） | MIDI（未随仓库分发） |
+| Lo-Fi 爵士 | `compact_6part`，32 小节，F 调，86 BPM | WAV（未随仓库分发） | MIDI（未随仓库分发） |
 
 ## 实际绑定
 
-两首各绑定五轨，音色目录、工程读回与校准探针一致，且全部为 `used_fallback: false`。包内文件及采样来源见 Wave 1 清单。 [流行抒情包](../../build/hq_sound_packs/hq_pop_ballad_pack/sound_pack.json) · [Lo-Fi 爵士包](../../build/hq_sound_packs/hq_jazz_lofi_pack/sound_pack.json) · [Wave 1 验证清单](../../build/hq_sound_packs/manifest_report.json)
+两首各绑定五轨，音色目录、工程读回与校准探针一致，且全部为 `used_fallback: false`。包内文件及采样来源见 Wave 1 清单。 流行抒情包（本地构建产物 `hq_pop_ballad_pack/sound_pack.json`） · Lo-Fi 爵士包（本地构建产物 `hq_jazz_lofi_pack/sound_pack.json`） · Wave 1 验证清单（本地构建产物 `manifest_report.json`）
 
 | 轨道 | 流行抒情 | Lo-Fi 爵士 |
 | --- | --- | --- |
@@ -27,7 +27,7 @@
 
 ## V3.3 同音色包 A/B 实测
 
-各轮由模型独立创作，响度差反映整轮制作中编曲和混音的共同变化。 [旧版 A/B 备份](../../build/v33_before_full_density_limiter/) · [本轮原始审计与 SHA-256](../../build/v33_hq_sampler_production/report.json)
+各轮由模型独立创作，响度差反映整轮制作中编曲和混音的共同变化。 旧版 A/B 备份（未随仓库分发） · 本轮原始审计与 SHA-256（未随仓库分发）
 
 | 指标 | 流行抒情旧版 | 流行抒情全密度 | Lo-Fi 爵士旧版 | Lo-Fi 爵士全密度 |
 | --- | ---: | ---: | ---: | ---: |

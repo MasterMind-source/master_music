@@ -123,18 +123,18 @@ Engine 拥有真实工程、轨道、资源、执行状态和持久化生命周�
 
 ## 实测证据
 
-- [E06 实验报告](../../headless_music_engine/docs/experiments/E06_public_api_and_client_experience.md)
-- [独立参考客户端](../../headless_music_engine/examples/reference_client.py)
-- [E06 客户端验收](../../headless_music_engine/tests/e06_client.py)
-- [E01–E05 客户端与报告](../../headless_music_engine/tests/)
-- [E07 长程稳定性与完整作品验收](../../headless_music_engine/docs/experiments/E07_acceptance_report.md)（技术验收已通过；人工试听仍由 `HUMAN_LISTENING_COMPLETED=NO` 明确留白）
-- [E08 Integration 交接包](../../headless_music_engine/docs/INTEGRATION_READINESS.md)
-- [E08 七类契约样例](../../headless_music_engine/examples/contract_samples/README.md)
-- [E08 一键独立回归](../../headless_music_engine/scripts/run_all_tests.sh)
+- E06 实验报告（未随仓库分发）
+- 独立参考客户端（未随仓库分发）
+- E06 客户端验收（未随仓库分发）
+- E01–E05 客户端与报告（未随仓库分发）
+- E07 长程稳定性与完整作品验收（未随仓库分发）（技术验收已通过；人工试听仍由 `HUMAN_LISTENING_COMPLETED=NO` 明确留白）
+- E08 Integration 交接包（未随仓库分发）
+- E08 七类契约样例（未随仓库分发）
+- E08 一键独立回归（未随仓库分发）
 
 ## J5 正式联合评审决议（2026-11-30，`STABLE` v1.0）
 
-- 联合证据链已闭合：[`E09 多乐器与 CC 报告`](../../headless_music_engine/docs/experiments/E09_gm_presets_drums_and_cc.md)、[`J1 多乐器联调`](../../music_agent_core/docs/experiments/J1_multi_instrument_e2e_report.md)、[`J2 交互 TUI 与 JACK/Dummy 试听`](../../music_agent_core/docs/experiments/J2_tui_mcp_live_audition_report.md)、[`J3 32 小节与分析自检`](../../music_agent_core/docs/experiments/J3_full_form_and_self_check_report.md)、[`J4 Pi 性能基准`](../../music_agent_core/docs/experiments/J4_pi_perf_benchmark_report.md)。
+- 联合证据链已闭合：`E09 多乐器与 CC 报告`（未随仓库分发）、[`J1 多乐器联调`](../../music_agent_core/docs/experiments/J1_multi_instrument_e2e_report.md)、[`J2 交互 TUI 与 JACK/Dummy 试听`](../../music_agent_core/docs/experiments/J2_tui_mcp_live_audition_report.md)、[`J3 32 小节与分析自检`](../../music_agent_core/docs/experiments/J3_full_form_and_self_check_report.md)、[`J4 Pi 性能基准`](../../music_agent_core/docs/experiments/J4_pi_perf_benchmark_report.md)。
 - 评审结论：
   1. 确认 stdio JSONL 作为 Engine 本地控制面，由 `music_integration` 对上提供标准 stdio MCP Server；
   2. 确认 `batch` 维持 `stop_on_error` + 显式恢复语义；

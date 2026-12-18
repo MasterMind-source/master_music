@@ -37,8 +37,8 @@
 ```text
 git ls-remote --tags --refs https://github.com/badlogic/pi-mono.git refs/tags/v1.7.0
 git ls-remote --tags --refs https://github.com/earendil-works/pi.git refs/tags/v1.7.0
-git clone --depth 1 --branch v1.7.0 <candidate> /tmp/a00-candidate
-git -C /tmp/a00-candidate rev-parse HEAD^{tree}
+git clone --depth 1 --branch v1.7.0 <candidate> ${TMPDIR}/a00-candidate
+git -C ${TMPDIR}/a00-candidate rev-parse HEAD^{tree}
 ```
 
 两候选均返回 `fb0fe823539f6d04850f6e34748c01f01f212e1f`，tree 比较为 `tree_equal=yes`。本报告不把漂移的 `main`/`master` 当作基线。
@@ -69,7 +69,7 @@ PI_CODING_AGENT_DIR=<isolated>/pi-agent
 PI_CODING_AGENT_SESSION_DIR=<isolated>/pi-sessions
 PI_OFFLINE=1
 CI=true
-PATH=/home/master/.local/bin:/home/master/.npm-global/bin:/usr/bin:/bin
+PATH=${HOME}/.local/bin:${HOME}/.npm-global/bin:/usr/bin:/bin
 ```
 
 构建副本加入临时 `pnpm-workspace.yaml`，只为在上游 npm workspace 上执行 pnpm 11 依赖链接；该文件不写回参考基线。最终命令为：
@@ -90,7 +90,7 @@ pnpm --filter @earendil-works/pi-coding-agent run build:unbundled
 
 ## 6. 可追溯文件
 
-- 源码基线：[`reference/pi/`](../../reference/pi/)
+- 源码基线：`reference/pi/`（本地只读副本）
 - 控制矩阵：[`A00_pi_control_matrix.md`](A00_pi_control_matrix.md)
 - 内核差异台账：[`../PI_KERNEL_DIFFS.md`](../PI_KERNEL_DIFFS.md)
-- 宿主快照：[`host_pi_snapshots/`](host_pi_snapshots/)
+- 宿主快照：`host_pi_snapshots/`（本地快照）

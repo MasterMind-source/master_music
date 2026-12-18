@@ -30,21 +30,21 @@
 执行命令：
 
 ```text
-$ /home/master/.local/bin/pi --version
+$ ${PI_BIN} --version
 1.4.0
 
 $ node --version
 v24.18.0
 
-$ readlink -f /home/master/.local/bin/pi
-/home/master/.local/bin/pi
+$ readlink -f ${PI_BIN}
+${PI_BIN}
 
-$ sed -n '1,8p' /home/master/.local/bin/pi
+$ sed -n '1,8p' ${PI_BIN}
 #!/usr/bin/env bash
 # Keep Pi's native DeepSeek provider disabled. CCSwitch's explicit
-exec env -u DEEPSEEK_API_KEY node /home/master/data/apps/ai/agent/pi/packages/coding-agent/dist/cli.js "$@"
+exec env -u DEEPSEEK_API_KEY node ${PI_SOURCE}/packages/coding-agent/dist/cli.js "$@"
 
-$ cd /home/master/data/apps/ai/agent/pi
+$ cd ${PI_SOURCE}
 $ git log -1 --oneline -- packages/coding-agent/package.json
 4a080252f Release v1.4.0
 
@@ -57,14 +57,14 @@ $ sed -n '1,8p' packages/coding-agent/package.json
   "version": "1.4.0",
 ```
 
-这些输出证明本机命令包装器实际指向 `/home/master/data/apps/ai/agent/pi/packages/coding-agent/dist/cli.js`，包版本和源码仓库标签均为 `1.4.0`。包装器会移除 `DEEPSEEK_API_KEY`，所以不能把 `pi --help` 中的 Provider 清单或一次 `get_state` 结果理解为所有 Provider 都具备可用凭据。
+这些输出证明本机命令包装器实际指向 `${PI_SOURCE}/packages/coding-agent/dist/cli.js`，包版本和源码仓库标签均为 `1.4.0`。包装器会移除 `DEEPSEEK_API_KEY`，所以不能把 `pi --help` 中的 Provider 清单或一次 `get_state` 结果理解为所有 Provider 都具备可用凭据。
 
 ### 3.2 CLI 公开控制面
 
 执行命令：
 
 ```text
-$ /home/master/.local/bin/pi --help
+$ ${PI_BIN} --help
 pi - AI coding assistant with read, bash, edit, write tools
 
 Options:
@@ -88,7 +88,7 @@ Options:
 ```text
 $ (printf '%s\n' '{"id":"s1","type":"get_state"}'; \
    printf '%s\n' '{"id":"m1","type":"get_available_models"}') | \
-  timeout 8s /home/master/.local/bin/pi --mode rpc --no-session --offline --no-extensions
+  timeout 8s ${PI_BIN} --mode rpc --no-session --offline --no-extensions
 {"id":"s1","type":"response","command":"get_state","success":true,
  "data":{"isStreaming":false,"isCompacting":false,"sessionId":"01a221da-6787-7596-80be-43bee6a7eb6e",
  "autoCompactionEnabled":true,"messageCount":0,"pendingMessageCount":0}}
@@ -104,12 +104,12 @@ $ (printf '%s\n' '{"id":"s1","type":"get_state"}'; \
 
 只读源码与文档位置：
 
-- `/home/master/data/apps/ai/agent/pi/packages/coding-agent/docs/extensions.md:62-125` 描述 `before_agent_start → agent_start → turns → agent_end → agent_before_settle → agent_settled` 的生命周期。
+- `${PI_SOURCE}/packages/coding-agent/docs/extensions.md:62-125` 描述 `before_agent_start → agent_start → turns → agent_end → agent_before_settle → agent_settled` 的生命周期。
 - 同文件 `:147-167` 明确 `context_with_system` 用于修改包含 system message 的完整 transcript，`agent_before_settle` 可追加条目并请求一次 continuation，`agent_settled` 只适合最终通知。
-- `/home/master/data/apps/ai/agent/pi/packages/coding-agent/src/core/extensions/types.ts:784-821` 定义 `session_before_compact`。它可以取消压缩或返回自定义 `CompactionResult`，并接收 `reason`、`willRetry`、`AbortSignal`。
+- `${PI_SOURCE}/packages/coding-agent/src/core/extensions/types.ts:784-821` 定义 `session_before_compact`。它可以取消压缩或返回自定义 `CompactionResult`，并接收 `reason`、`willRetry`、`AbortSignal`。
 - 同文件 `:895-898` 定义 `context_with_system`，`:1027-1037` 定义 `agent_before_settle`，`:1251-1263` 和 `:1454-1463` 定义 `tool_call` 的 `block`/`terminate`。
-- `/home/master/data/apps/ai/agent/pi/packages/coding-agent/src/core/agent-session.ts:846-895` 在 `turn_end` 边界提交 Extension continuation。`:2017-2039` 在 `agent_before_settle` 边界提交条目、检查上下文是否仍可运行，再决定是否继续。
-- `/home/master/data/apps/ai/agent/pi/packages/coding-agent/docs/rpc.md:58-71` 明确 `agent_end` 不是最终 idle，客户端要等 `agent_settled`。
+- `${PI_SOURCE}/packages/coding-agent/src/core/agent-session.ts:846-895` 在 `turn_end` 边界提交 Extension continuation。`:2017-2039` 在 `agent_before_settle` 边界提交条目、检查上下文是否仍可运行，再决定是否继续。
+- `${PI_SOURCE}/packages/coding-agent/docs/rpc.md:58-71` 明确 `agent_end` 不是最终 idle，客户端要等 `agent_settled`。
 
 结论是“原生完全做不到”不成立，但“RPC/Extension 可以无条件完成设计中所有控制”也不成立。
 
@@ -120,7 +120,7 @@ $ (printf '%s\n' '{"id":"s1","type":"get_state"}'; \
 
 ### 3.5 Provider 与多模型事实
 
-`/home/master/data/apps/ai/agent/pi/packages/coding-agent/docs/custom-provider.md:19-30`、`:162-206` 证明 Provider 可由 Extension 注册，既可复用受支持协议，也可实现 `streamSimple`。自定义流必须自行维护 start/done/error、usage、stop reason、取消和 tool-call 事件。模型切换和 Provider 注册不等于所有模型的上下文窗口、工具协议、usage 或停止语义相同。
+`${PI_SOURCE}/packages/coding-agent/docs/custom-provider.md:19-30`、`:162-206` 证明 Provider 可由 Extension 注册，既可复用受支持协议，也可实现 `streamSimple`。自定义流必须自行维护 start/done/error、usage、stop reason、取消和 tool-call 事件。模型切换和 Provider 注册不等于所有模型的上下文窗口、工具协议、usage 或停止语义相同。
 
 ## 4. V1 `integrations/pi/` 只读探查实证摘要
 
@@ -301,7 +301,7 @@ A00–A08 还存在顺序问题。A01/A02 需要先有语言、TaskEventLog、�
 - **位置**：§4.2、§5.5、§7 A01/A06/A08、§8.7。
 - **问题本质**：文档描述了 TUI、RPC、Batch 的可能性，却没有规定它们的共同事件模型、输入队列、人工等待、取消、artifact 引用和版本比较。
 - **为什么会出事**：TUI 可以等待 UI prompt，RPC 客户端可能只看到 `agent_settled`，Batch 不能交互。用户在长任务中发送“停一下，只保留鼓组第 17–24 小节”时，steer 可能等到当前工具批次结束才生效。试听反馈没有稳定的 revision/artifact 关联。
-- **证据性质**：Pi 输入队列事实 + 架构推演，见 `/home/master/data/apps/ai/agent/pi/packages/coding-agent/docs/rpc-commands.md:20-128`。
+- **证据性质**：Pi 输入队列事实 + 架构推演，见 `${PI_SOURCE}/packages/coding-agent/docs/rpc-commands.md:20-128`。
 - **具体修改建议**：在 A00/A01 前定义统一 task event envelope。最少包含 `task_waiting_user`、`task_progress`、`artifact_ready`、`task_blocked`、`task_settled`、`abort_requested`、`steer_queued`。把 TUI、RPC、Batch 都映射到同一事件语义，试听反馈必须引用 artifact、plan_version 和 engine revision。
 
 #### M-10｜MusicPlan 和符号自检把事实校验、启发式和审美判断混为一层

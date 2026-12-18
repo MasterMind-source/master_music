@@ -11,7 +11,7 @@ test("V2 revision memory keeps feedback tied to the artifact version and refuses
   assert.equal(feedback.length, 2);
   assert.equal(feedback[0]?.artifact_id, "task:artifact:v1@revision-3");
   assert.equal(feedback[1]?.artifact_id, "task:artifact:v2@revision-4");
-  assert.doesNotMatch(JSON.stringify(feedback), /\/home\/master|\.\./u);
+  assert.doesNotMatch(JSON.stringify(feedback), /\/home\/|\.\./u);
 });
 
 test("V2 executor and public tool surface remain exactly ten named schemas", async () => {

@@ -6,7 +6,7 @@
 
 - 上游：`badlogic/pi-mono@v1.7.0`，`fb0fe823539f6d04850f6e34748c01f01f212e1f`。
 - `reference/pi/` 保持只读且未写入；`scripts/build.sh` 只复制 coding-agent 的依赖闭包到 git-ignored `build/pi-v1.7.0/`。
-- 启动硬断言覆盖 `HOME`、XDG 四目录、`PI_CODING_AGENT_DIR`、`PI_CODING_AGENT_SESSION_DIR`；路径不会落入宿主 `~/.pi` 或 `/home/master/data/apps/ai/agent/pi`。
+- 启动硬断言覆盖 `HOME`、XDG 四目录、`PI_CODING_AGENT_DIR`、`PI_CODING_AGENT_SESSION_DIR`；路径不会落入宿主 `~/.pi` 或 `${PI_SOURCE}`。
 
 ## 实现证据
 

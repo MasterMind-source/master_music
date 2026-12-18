@@ -6,7 +6,7 @@
 
 ## 1. 隔离前置条件与证据
 
-所有探针进程均显式使用以下环境变量；`PATH` 仅用于找到 Node/pnpm，命令正文没有调用 `pi` 或 `/home/master/.local/bin/pi`：
+所有探针进程均显式使用以下环境变量；`PATH` 仅用于找到 Node/pnpm，命令正文没有调用 `pi` 或 `${PI_BIN}`：
 
 ```text
 HOME=<tmp>/home
@@ -27,7 +27,7 @@ before entries=25645
 after entries=25645
 ```
 
-快照文件：[`host_pi_snapshots/`](host_pi_snapshots/)。这证明本轮探针对宿主主力 Pi 的文件列表、大小、权限、mtime、ctime 均为零变化。
+快照文件：`host_pi_snapshots/`（本地快照）。这证明本轮探针对宿主主力 Pi 的文件列表、大小、权限、mtime、ctime 均为零变化。
 
 ## 2. 总矩阵
 

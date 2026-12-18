@@ -1,0 +1,797 @@
+{
+  "trk-1": {
+    "name": "指弹木吉他",
+    "fader_db": 0.0,
+    "pan": -0.32,
+    "eq": [
+      {
+        "effect_id": "eq",
+        "uri": "urn:ardour:a-eq",
+        "bypassed": false,
+        "parameters": {
+          "band1_freq": 240.0,
+          "band1_gain": -2.0,
+          "band1_q": 0.9,
+          "band1_type": 1.0,
+          "band2_freq": 420.0,
+          "band2_gain": -1.0,
+          "band2_q": 1.1,
+          "band2_type": 1.0,
+          "band3_freq": 2800.0,
+          "band3_gain": 0.8,
+          "band3_q": 0.9,
+          "band3_type": 1.0,
+          "band4_gain": 0.0,
+          "enable": 1.0,
+          "high_freq": 8000.0,
+          "high_gain": 0.8,
+          "hp_freq": 65.0,
+          "low_freq": 110.0,
+          "low_gain": 0.3,
+          "lp_freq": 0.0,
+          "master_gain": 0.0
+        }
+      }
+    ],
+    "sends": [
+      {
+        "bus_id": "cabin_hall",
+        "gain_db": -17,
+        "track_id": "trk-1"
+      }
+    ],
+    "effects": [
+      {
+        "effect_id": "eq",
+        "uri": "urn:ardour:a-eq",
+        "bypassed": false,
+        "parameters": {
+          "band1_freq": 240.0,
+          "band1_gain": -2.0,
+          "band1_q": 0.9,
+          "band1_type": 1.0,
+          "band2_freq": 420.0,
+          "band2_gain": -1.0,
+          "band2_q": 1.1,
+          "band2_type": 1.0,
+          "band3_freq": 2800.0,
+          "band3_gain": 0.8,
+          "band3_q": 0.9,
+          "band3_type": 1.0,
+          "band4_gain": 0.0,
+          "enable": 1.0,
+          "high_freq": 8000.0,
+          "high_gain": 0.8,
+          "hp_freq": 65.0,
+          "low_freq": 110.0,
+          "low_gain": 0.3,
+          "lp_freq": 0.0,
+          "master_gain": 0.0
+        }
+      },
+      {
+        "effect_id": "compressor",
+        "uri": "urn:ardour:a-comp",
+        "bypassed": false,
+        "parameters": {
+          "attack": 3.0,
+          "blend": 1.0,
+          "detector_hpf_hz": 90.0,
+          "enable": 1.0,
+          "makeup": 1.3,
+          "ratio": 2.0,
+          "release": 140.0,
+          "threshold": -24.0
+        }
+      }
+    ],
+    "automation": [],
+    "mix": {
+      "gain_db": 0.0,
+      "pan": -0.32,
+      "mute": false,
+      "solo": false
+    }
+  },
+  "trk-2": {
+    "name": "钢琴",
+    "fader_db": 0.5,
+    "pan": 0.3,
+    "eq": [
+      {
+        "effect_id": "eq",
+        "uri": "urn:ardour:a-eq",
+        "bypassed": false,
+        "parameters": {
+          "band1_freq": 280.0,
+          "band1_gain": -1.8,
+          "band1_q": 0.9,
+          "band1_type": 1.0,
+          "band2_freq": 450.0,
+          "band2_gain": -1.0,
+          "band2_q": 1.1,
+          "band2_type": 1.0,
+          "band3_freq": 2400.0,
+          "band3_gain": 0.5,
+          "band3_q": 0.8,
+          "band3_type": 1.0,
+          "band4_gain": 0.0,
+          "enable": 1.0,
+          "high_freq": 9000.0,
+          "high_gain": 0.5,
+          "hp_freq": 80.0,
+          "low_gain": 0.0,
+          "lp_freq": 0.0,
+          "master_gain": 0.0
+        }
+      }
+    ],
+    "sends": [
+      {
+        "bus_id": "cabin_hall",
+        "gain_db": -13,
+        "track_id": "trk-2"
+      }
+    ],
+    "effects": [
+      {
+        "effect_id": "eq",
+        "uri": "urn:ardour:a-eq",
+        "bypassed": false,
+        "parameters": {
+          "band1_freq": 280.0,
+          "band1_gain": -1.8,
+          "band1_q": 0.9,
+          "band1_type": 1.0,
+          "band2_freq": 450.0,
+          "band2_gain": -1.0,
+          "band2_q": 1.1,
+          "band2_type": 1.0,
+          "band3_freq": 2400.0,
+          "band3_gain": 0.5,
+          "band3_q": 0.8,
+          "band3_type": 1.0,
+          "band4_gain": 0.0,
+          "enable": 1.0,
+          "high_freq": 9000.0,
+          "high_gain": 0.5,
+          "hp_freq": 80.0,
+          "low_gain": 0.0,
+          "lp_freq": 0.0,
+          "master_gain": 0.0
+        }
+      },
+      {
+        "effect_id": "compressor",
+        "uri": "urn:ardour:a-comp",
+        "bypassed": false,
+        "parameters": {
+          "attack": 5.0,
+          "blend": 1.0,
+          "detector_hpf_hz": 100.0,
+          "enable": 1.0,
+          "makeup": 1.3,
+          "ratio": 2.0,
+          "release": 200.0,
+          "threshold": -26.0
+        }
+      }
+    ],
+    "automation": [],
+    "mix": {
+      "gain_db": 0.5,
+      "pan": 0.3,
+      "mute": false,
+      "solo": false
+    }
+  },
+  "trk-3": {
+    "name": "单簧管",
+    "fader_db": -6.0,
+    "pan": 0.0,
+    "eq": [
+      {
+        "effect_id": "eq",
+        "uri": "urn:ardour:a-eq",
+        "bypassed": false,
+        "parameters": {
+          "band1_freq": 350.0,
+          "band1_gain": -1.5,
+          "band1_q": 1.0,
+          "band1_type": 1.0,
+          "band2_freq": 800.0,
+          "band2_gain": -0.6,
+          "band2_q": 1.0,
+          "band2_type": 1.0,
+          "band3_freq": 2800.0,
+          "band3_gain": 1.2,
+          "band3_q": 0.9,
+          "band3_type": 1.0,
+          "band4_gain": 0.0,
+          "enable": 1.0,
+          "high_freq": 8000.0,
+          "high_gain": 0.4,
+          "hp_freq": 120.0,
+          "low_gain": 0.0,
+          "lp_freq": 0.0,
+          "master_gain": 0.0
+        }
+      }
+    ],
+    "sends": [
+      {
+        "bus_id": "cabin_hall",
+        "gain_db": -11,
+        "track_id": "trk-3"
+      }
+    ],
+    "effects": [
+      {
+        "effect_id": "eq",
+        "uri": "urn:ardour:a-eq",
+        "bypassed": false,
+        "parameters": {
+          "band1_freq": 350.0,
+          "band1_gain": -1.5,
+          "band1_q": 1.0,
+          "band1_type": 1.0,
+          "band2_freq": 800.0,
+          "band2_gain": -0.6,
+          "band2_q": 1.0,
+          "band2_type": 1.0,
+          "band3_freq": 2800.0,
+          "band3_gain": 1.2,
+          "band3_q": 0.9,
+          "band3_type": 1.0,
+          "band4_gain": 0.0,
+          "enable": 1.0,
+          "high_freq": 8000.0,
+          "high_gain": 0.4,
+          "hp_freq": 120.0,
+          "low_gain": 0.0,
+          "lp_freq": 0.0,
+          "master_gain": 0.0
+        }
+      },
+      {
+        "effect_id": "compressor",
+        "uri": "urn:ardour:a-comp",
+        "bypassed": false,
+        "parameters": {
+          "attack": 20.0,
+          "blend": 1.0,
+          "detector_hpf_hz": 140.0,
+          "enable": 1.0,
+          "makeup": 2.0,
+          "ratio": 2.0,
+          "release": 180.0,
+          "threshold": -25.0
+        }
+      }
+    ],
+    "automation": [],
+    "mix": {
+      "gain_db": -6.0,
+      "pan": 0.0,
+      "mute": false,
+      "solo": false
+    }
+  },
+  "trk-4": {
+    "name": "小提琴",
+    "fader_db": -3.0,
+    "pan": -0.46,
+    "eq": [
+      {
+        "effect_id": "eq",
+        "uri": "urn:ardour:a-eq",
+        "bypassed": false,
+        "parameters": {
+          "band1_freq": 300.0,
+          "band1_gain": -1.8,
+          "band1_q": 1.0,
+          "band1_type": 1.0,
+          "band2_freq": 650.0,
+          "band2_gain": -0.8,
+          "band2_q": 1.1,
+          "band2_type": 1.0,
+          "band3_freq": 3200.0,
+          "band3_gain": 0.8,
+          "band3_q": 0.9,
+          "band3_type": 1.0,
+          "band4_gain": 0.0,
+          "enable": 1.0,
+          "high_freq": 9000.0,
+          "high_gain": 0.5,
+          "hp_freq": 170.0,
+          "low_gain": 0.0,
+          "lp_freq": 0.0,
+          "master_gain": 0.0
+        }
+      }
+    ],
+    "sends": [
+      {
+        "bus_id": "cabin_hall",
+        "gain_db": -10,
+        "track_id": "trk-4"
+      }
+    ],
+    "effects": [
+      {
+        "effect_id": "eq",
+        "uri": "urn:ardour:a-eq",
+        "bypassed": false,
+        "parameters": {
+          "band1_freq": 300.0,
+          "band1_gain": -1.8,
+          "band1_q": 1.0,
+          "band1_type": 1.0,
+          "band2_freq": 650.0,
+          "band2_gain": -0.8,
+          "band2_q": 1.1,
+          "band2_type": 1.0,
+          "band3_freq": 3200.0,
+          "band3_gain": 0.8,
+          "band3_q": 0.9,
+          "band3_type": 1.0,
+          "band4_gain": 0.0,
+          "enable": 1.0,
+          "high_freq": 9000.0,
+          "high_gain": 0.5,
+          "hp_freq": 170.0,
+          "low_gain": 0.0,
+          "lp_freq": 0.0,
+          "master_gain": 0.0
+        }
+      },
+      {
+        "effect_id": "compressor",
+        "uri": "urn:ardour:a-comp",
+        "bypassed": false,
+        "parameters": {
+          "attack": 18.0,
+          "blend": 1.0,
+          "detector_hpf_hz": 180.0,
+          "enable": 1.0,
+          "makeup": 2.0,
+          "ratio": 2.0,
+          "release": 200.0,
+          "threshold": -26.0
+        }
+      },
+      {
+        "effect_id": "ms_width",
+        "uri": "urn:music-engine:ms_width",
+        "bypassed": false,
+        "parameters": {
+          "enable": 1.0,
+          "mono_below_hz": 180.0,
+          "width": 1.15
+        }
+      }
+    ],
+    "automation": [],
+    "mix": {
+      "gain_db": -3.0,
+      "pan": -0.46,
+      "mute": false,
+      "solo": false
+    }
+  },
+  "trk-5": {
+    "name": "中提琴",
+    "fader_db": -4.0,
+    "pan": 0.42,
+    "eq": [
+      {
+        "effect_id": "eq",
+        "uri": "urn:ardour:a-eq",
+        "bypassed": false,
+        "parameters": {
+          "band1_freq": 260.0,
+          "band1_gain": -1.8,
+          "band1_q": 1.0,
+          "band1_type": 1.0,
+          "band2_freq": 520.0,
+          "band2_gain": -1.0,
+          "band2_q": 1.1,
+          "band2_type": 1.0,
+          "band3_freq": 1800.0,
+          "band3_gain": 0.3,
+          "band3_q": 0.8,
+          "band3_type": 1.0,
+          "band4_gain": 0.0,
+          "enable": 1.0,
+          "high_freq": 8000.0,
+          "high_gain": 0.3,
+          "hp_freq": 130.0,
+          "low_gain": 0.0,
+          "lp_freq": 0.0,
+          "master_gain": 0.0
+        }
+      }
+    ],
+    "sends": [
+      {
+        "bus_id": "cabin_hall",
+        "gain_db": -9,
+        "track_id": "trk-5"
+      }
+    ],
+    "effects": [
+      {
+        "effect_id": "eq",
+        "uri": "urn:ardour:a-eq",
+        "bypassed": false,
+        "parameters": {
+          "band1_freq": 260.0,
+          "band1_gain": -1.8,
+          "band1_q": 1.0,
+          "band1_type": 1.0,
+          "band2_freq": 520.0,
+          "band2_gain": -1.0,
+          "band2_q": 1.1,
+          "band2_type": 1.0,
+          "band3_freq": 1800.0,
+          "band3_gain": 0.3,
+          "band3_q": 0.8,
+          "band3_type": 1.0,
+          "band4_gain": 0.0,
+          "enable": 1.0,
+          "high_freq": 8000.0,
+          "high_gain": 0.3,
+          "hp_freq": 130.0,
+          "low_gain": 0.0,
+          "lp_freq": 0.0,
+          "master_gain": 0.0
+        }
+      },
+      {
+        "effect_id": "compressor",
+        "uri": "urn:ardour:a-comp",
+        "bypassed": false,
+        "parameters": {
+          "attack": 18.0,
+          "blend": 1.0,
+          "detector_hpf_hz": 140.0,
+          "enable": 1.0,
+          "makeup": 2.0,
+          "ratio": 1.8,
+          "release": 220.0,
+          "threshold": -28.0
+        }
+      },
+      {
+        "effect_id": "ms_width",
+        "uri": "urn:music-engine:ms_width",
+        "bypassed": false,
+        "parameters": {
+          "enable": 1.0,
+          "mono_below_hz": 150.0,
+          "width": 1.18
+        }
+      }
+    ],
+    "automation": [],
+    "mix": {
+      "gain_db": -4.0,
+      "pan": 0.42,
+      "mute": false,
+      "solo": false
+    }
+  },
+  "trk-6": {
+    "name": "大提琴",
+    "fader_db": -2.5,
+    "pan": 0.02,
+    "eq": [
+      {
+        "effect_id": "eq",
+        "uri": "urn:ardour:a-eq",
+        "bypassed": false,
+        "parameters": {
+          "band1_freq": 180.0,
+          "band1_gain": -1.5,
+          "band1_q": 0.95,
+          "band1_type": 1.0,
+          "band2_freq": 320.0,
+          "band2_gain": -1.5,
+          "band2_q": 1.05,
+          "band2_type": 1.0,
+          "band3_freq": 1200.0,
+          "band3_gain": 0.3,
+          "band3_q": 0.8,
+          "band3_type": 1.0,
+          "band4_gain": 0.0,
+          "enable": 1.0,
+          "high_freq": 8000.0,
+          "high_gain": 0.2,
+          "hp_freq": 45.0,
+          "low_freq": 90.0,
+          "low_gain": 0.4,
+          "lp_freq": 0.0,
+          "master_gain": 0.0
+        }
+      }
+    ],
+    "sends": [
+      {
+        "bus_id": "cabin_hall",
+        "gain_db": -14,
+        "track_id": "trk-6"
+      }
+    ],
+    "effects": [
+      {
+        "effect_id": "eq",
+        "uri": "urn:ardour:a-eq",
+        "bypassed": false,
+        "parameters": {
+          "band1_freq": 180.0,
+          "band1_gain": -1.5,
+          "band1_q": 0.95,
+          "band1_type": 1.0,
+          "band2_freq": 320.0,
+          "band2_gain": -1.5,
+          "band2_q": 1.05,
+          "band2_type": 1.0,
+          "band3_freq": 1200.0,
+          "band3_gain": 0.3,
+          "band3_q": 0.8,
+          "band3_type": 1.0,
+          "band4_gain": 0.0,
+          "enable": 1.0,
+          "high_freq": 8000.0,
+          "high_gain": 0.2,
+          "hp_freq": 45.0,
+          "low_freq": 90.0,
+          "low_gain": 0.4,
+          "lp_freq": 0.0,
+          "master_gain": 0.0
+        }
+      },
+      {
+        "effect_id": "compressor",
+        "uri": "urn:ardour:a-comp",
+        "bypassed": false,
+        "parameters": {
+          "attack": 20.0,
+          "blend": 1.0,
+          "detector_hpf_hz": 60.0,
+          "enable": 1.0,
+          "makeup": 1.8,
+          "ratio": 2.0,
+          "release": 200.0,
+          "threshold": -24.0
+        }
+      },
+      {
+        "effect_id": "ms_width",
+        "uri": "urn:music-engine:ms_width",
+        "bypassed": false,
+        "parameters": {
+          "enable": 1.0,
+          "mono_below_hz": 120.0,
+          "width": 1.08
+        }
+      }
+    ],
+    "automation": [],
+    "mix": {
+      "gain_db": -2.5,
+      "pan": 0.02,
+      "mute": false,
+      "solo": false
+    }
+  },
+  "trk-7": {
+    "name": "轻打击乐",
+    "fader_db": 3.0,
+    "pan": 0.36,
+    "eq": [
+      {
+        "effect_id": "eq",
+        "uri": "urn:ardour:a-eq",
+        "bypassed": false,
+        "parameters": {
+          "band1_freq": 350.0,
+          "band1_gain": -1.0,
+          "band1_q": 1.0,
+          "band1_type": 1.0,
+          "band2_gain": 0.0,
+          "band3_gain": 0.0,
+          "band4_gain": 0.0,
+          "enable": 1.0,
+          "high_freq": 9000.0,
+          "high_gain": 0.6,
+          "hp_freq": 55.0,
+          "low_gain": 0.0,
+          "lp_freq": 0.0,
+          "master_gain": 0.0
+        }
+      }
+    ],
+    "sends": [
+      {
+        "bus_id": "cabin_hall",
+        "gain_db": -14,
+        "track_id": "trk-7"
+      }
+    ],
+    "effects": [
+      {
+        "effect_id": "eq",
+        "uri": "urn:ardour:a-eq",
+        "bypassed": false,
+        "parameters": {
+          "band1_freq": 350.0,
+          "band1_gain": -1.0,
+          "band1_q": 1.0,
+          "band1_type": 1.0,
+          "band2_gain": 0.0,
+          "band3_gain": 0.0,
+          "band4_gain": 0.0,
+          "enable": 1.0,
+          "high_freq": 9000.0,
+          "high_gain": 0.6,
+          "hp_freq": 55.0,
+          "low_gain": 0.0,
+          "lp_freq": 0.0,
+          "master_gain": 0.0
+        }
+      },
+      {
+        "effect_id": "compressor",
+        "uri": "urn:ardour:a-comp",
+        "bypassed": false,
+        "parameters": {
+          "attack": 1.0,
+          "blend": 1.0,
+          "detector_hpf_hz": 100.0,
+          "enable": 1.0,
+          "makeup": 1.5,
+          "ratio": 3.0,
+          "release": 80.0,
+          "threshold": -32.0
+        }
+      }
+    ],
+    "automation": [],
+    "mix": {
+      "gain_db": 3.0,
+      "pan": 0.36,
+      "mute": false,
+      "solo": false
+    }
+  },
+  "master": {
+    "name": "Master",
+    "fader_db": 0.0,
+    "pan": 0.0,
+    "eq": [],
+    "sends": [],
+    "effects": [
+      {
+        "effect_id": "compressor",
+        "uri": "urn:ardour:a-comp",
+        "bypassed": false,
+        "parameters": {
+          "attack": 5.0,
+          "blend": 1.0,
+          "detector_hpf_hz": 80.0,
+          "enable": 1.0,
+          "makeup": 1.0,
+          "ratio": 1.8,
+          "release": 180.0,
+          "threshold": -20.0
+        }
+      },
+      {
+        "effect_id": "limiter",
+        "uri": "urn:music-engine:limiter",
+        "bypassed": false,
+        "parameters": {
+          "ceiling_db": -4.0,
+          "drive_db": 0.0,
+          "enable": 1.0,
+          "release_ms": 80.0
+        }
+      }
+    ],
+    "automation": [],
+    "mix": {
+      "gain_db": 0.0,
+      "pan": 0.0,
+      "mute": false,
+      "solo": false,
+      "effects": [
+        {
+          "effect_id": "compressor",
+          "uri": "urn:ardour:a-comp",
+          "bypassed": false,
+          "parameters": {
+            "attack": 5.0,
+            "blend": 1.0,
+            "detector_hpf_hz": 80.0,
+            "enable": 1.0,
+            "makeup": 1.0,
+            "ratio": 1.8,
+            "release": 180.0,
+            "threshold": -20.0
+          }
+        },
+        {
+          "effect_id": "limiter",
+          "uri": "urn:music-engine:limiter",
+          "bypassed": false,
+          "parameters": {
+            "ceiling_db": -4.0,
+            "drive_db": 0.0,
+            "enable": 1.0,
+            "release_ms": 80.0
+          }
+        }
+      ]
+    }
+  },
+  "mix_buses": {
+    "dsp": {
+      "version": 1
+    },
+    "returns": [
+      {
+        "bus_id": "cabin_hall",
+        "effects": [
+          {
+            "effect_id": "reverb",
+            "parameters": {
+              "blend": 1,
+              "damping": 0.58,
+              "pre_delay_ms": 24,
+              "room_size": 0.62
+            }
+          }
+        ],
+        "gain_db": -1.5
+      }
+    ],
+    "sends": [
+      {
+        "bus_id": "cabin_hall",
+        "gain_db": -17,
+        "track_id": "trk-1"
+      },
+      {
+        "bus_id": "cabin_hall",
+        "gain_db": -13,
+        "track_id": "trk-2"
+      },
+      {
+        "bus_id": "cabin_hall",
+        "gain_db": -11,
+        "track_id": "trk-3"
+      },
+      {
+        "bus_id": "cabin_hall",
+        "gain_db": -10,
+        "track_id": "trk-4"
+      },
+      {
+        "bus_id": "cabin_hall",
+        "gain_db": -9,
+        "track_id": "trk-5"
+      },
+      {
+        "bus_id": "cabin_hall",
+        "gain_db": -14,
+        "track_id": "trk-6"
+      },
+      {
+        "bus_id": "cabin_hall",
+        "gain_db": -14,
+        "track_id": "trk-7"
+      }
+    ]
+  }
+}

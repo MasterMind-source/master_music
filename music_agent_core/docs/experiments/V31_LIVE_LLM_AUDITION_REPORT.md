@@ -8,10 +8,10 @@
 
 | 曲目 | WAV | MIDI |
 | --- | --- | --- |
-| 东亚流行抒情 | [build/v31_live_llm_audition/song1_pop_ballad_hybrid.wav](../../build/v31_live_llm_audition/song1_pop_ballad_hybrid.wav) | [build/v31_live_llm_audition/song1_pop_ballad_hybrid.mid](../../build/v31_live_llm_audition/song1_pop_ballad_hybrid.mid) |
-| 深夜 Lo-Fi 爵士 | [build/v31_live_llm_audition/song2_lofi_jazz_hybrid.wav](../../build/v31_live_llm_audition/song2_lofi_jazz_hybrid.wav) | [build/v31_live_llm_audition/song2_lofi_jazz_hybrid.mid](../../build/v31_live_llm_audition/song2_lofi_jazz_hybrid.mid) |
+| 东亚流行抒情 | build/v31_live_llm_audition/song1_pop_ballad_hybrid.wav（未随仓库分发） | build/v31_live_llm_audition/song1_pop_ballad_hybrid.mid（未随仓库分发） |
+| 深夜 Lo-Fi 爵士 | build/v31_live_llm_audition/song2_lofi_jazz_hybrid.wav（未随仓库分发） | build/v31_live_llm_audition/song2_lofi_jazz_hybrid.mid（未随仓库分发） |
 
-[report.json](../../build/v31_live_llm_audition/report.json) 含 WAV 与 MIDI 的字节数、SHA-256、最终轨道音色绑定和工具证据。
+report.json（未随仓库分发） 含 WAV 与 MIDI 的字节数、SHA-256、最终轨道音色绑定和工具证据。
 
 ## 实测指标
 

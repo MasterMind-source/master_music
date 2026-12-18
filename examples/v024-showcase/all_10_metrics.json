@@ -1,0 +1,886 @@
+{
+  "version": "0.2.4",
+  "commit": "9fb6548801d1c4c8d4491b247128720f41b6bada",
+  "model": "deepseek-flash",
+  "provider": "DeepSeek",
+  "tracks": [
+    {
+      "id": "01",
+      "title": "破晓冲刺",
+      "style": "流行摇滚纯器乐",
+      "interaction_mode": "direct",
+      "turns": 1,
+      "bpm": 128.0,
+      "track_count": 7,
+      "note_count": 3282,
+      "dirty": false,
+      "duration_sec": 137.459167,
+      "lufs": -16.45,
+      "true_peak_dbtp": -2.58,
+      "full_lra_lu": 11.0,
+      "main_body_lra_lu": 7.8,
+      "main_bars": [
+        9,
+        61
+      ],
+      "clipped_samples": 0,
+      "wav_sha256": "e4fabc78b600f85cbae637f21ecd9a10cf54dfec85c077f6670ea848db3039c2",
+      "steps": [
+        {
+          "step": "turn1",
+          "input_tokens": 617709,
+          "cache_read_tokens": 582144,
+          "elapsed_ms": 147805,
+          "native_low": true,
+          "requests": 11
+        }
+      ],
+      "reopen_consistent": true,
+      "boundary_notes": [
+        "S1 原始保存版。",
+        "原工程名为 Untitled，已在桌面副本中填写展示名，音乐数据不变。"
+      ],
+      "status": "final",
+      "cache_hit_rate": 0.94242435,
+      "cache_hit_pct": 94.242,
+      "elapsed_sec": 147.805,
+      "project": "t01/project.mproj.json",
+      "conversation": "t01/conversation.json",
+      "screenshots": [
+        "t01/screenshots/arrange.png",
+        "t01/screenshots/mixer.png"
+      ],
+      "mp3_filename": "t01/final.mp3",
+      "mp3_size_mb": 4.399872,
+      "mp3_size_bytes": 4399872
+    },
+    {
+      "id": "02",
+      "title": "都市霓虹",
+      "style": "复古都市电子乐",
+      "interaction_mode": "guided",
+      "turns": 2,
+      "bpm": 106.0,
+      "track_count": 4,
+      "note_count": 1423,
+      "dirty": false,
+      "duration_sec": 83.703833,
+      "lufs": -18.43,
+      "true_peak_dbtp": -1.71,
+      "full_lra_lu": 9.2,
+      "main_body_lra_lu": 1.8,
+      "main_bars": [
+        5,
+        28
+      ],
+      "clipped_samples": 0,
+      "wav_sha256": "4305db5cb2be0659849040e499a27a9cc12b5e43cf2632b9add98b52acc34714",
+      "steps": [
+        {
+          "step": "turn1",
+          "input_tokens": 20093,
+          "cache_read_tokens": 19072,
+          "elapsed_ms": 4897,
+          "native_low": true,
+          "requests": 1
+        },
+        {
+          "step": "turn2",
+          "input_tokens": 311376,
+          "cache_read_tokens": 302848,
+          "elapsed_ms": 63893,
+          "native_low": true,
+          "requests": 10
+        }
+      ],
+      "reopen_consistent": true,
+      "boundary_notes": [
+        "S2 首轮选方向，次轮成曲。主体响度变化小，首尾拉高全曲 LRA。",
+        "原工程名为 Untitled，已在桌面副本中填写展示名，音乐数据不变。"
+      ],
+      "status": "final",
+      "cache_hit_rate": 0.97119188,
+      "cache_hit_pct": 97.119,
+      "elapsed_sec": 68.79,
+      "project": "t02/project.mproj.json",
+      "conversation": "t02/conversation.json",
+      "screenshots": [
+        "t02/screenshots/arrange.png",
+        "t02/screenshots/mixer.png"
+      ],
+      "mp3_filename": "t02/final.mp3",
+      "mp3_size_mb": 2.679552,
+      "mp3_size_bytes": 2679552
+    },
+    {
+      "id": "03",
+      "title": "晴空单车",
+      "style": "原声室内流行",
+      "interaction_mode": "blueprint (7)",
+      "turns": 1,
+      "bpm": 102.0,
+      "track_count": 5,
+      "note_count": 1921,
+      "dirty": false,
+      "duration_sec": 144.626062,
+      "lufs": -16.21,
+      "true_peak_dbtp": -1.42,
+      "full_lra_lu": 7.4,
+      "main_body_lra_lu": 5.6,
+      "main_bars": [
+        8,
+        50
+      ],
+      "clipped_samples": 0,
+      "wav_sha256": "83051e852153206fba900e74a03aab11d66053a71663c1482ebdc0b95022fb31",
+      "steps": [
+        {
+          "step": "turn1",
+          "input_tokens": 2152666,
+          "cache_read_tokens": 2113280,
+          "elapsed_ms": 267591,
+          "native_low": true,
+          "requests": 30
+        }
+      ],
+      "reopen_consistent": true,
+      "boundary_notes": [
+        "S3 七项蓝图。",
+        "原工程名为 Untitled，已在桌面副本中填写展示名，音乐数据不变。"
+      ],
+      "status": "final",
+      "cache_hit_rate": 0.98170362,
+      "cache_hit_pct": 98.17,
+      "elapsed_sec": 267.591,
+      "project": "t03/project.mproj.json",
+      "conversation": "t03/conversation.json",
+      "screenshots": [
+        "t03/screenshots/arrange.png",
+        "t03/screenshots/mixer.png"
+      ],
+      "mp3_filename": "t03/final.mp3",
+      "mp3_size_mb": 4.629504,
+      "mp3_size_bytes": 4629504
+    },
+    {
+      "id": "04",
+      "title": "雨后晴空",
+      "style": "轻快器乐",
+      "interaction_mode": "direct + spoken refinement",
+      "turns": 3,
+      "bpm": 111.0,
+      "track_count": 6,
+      "note_count": 860,
+      "dirty": false,
+      "duration_sec": 80.504021,
+      "lufs": -15.17,
+      "true_peak_dbtp": -1.58,
+      "full_lra_lu": 19.3,
+      "main_body_lra_lu": 20.1,
+      "main_bars": [
+        5,
+        28
+      ],
+      "clipped_samples": 0,
+      "wav_sha256": "85eae6437ab3c08a50b256d386f99df0a60aec6645254c37deaff2c43ac8f47c",
+      "steps": [
+        {
+          "step": "turn1",
+          "input_tokens": 1280912,
+          "cache_read_tokens": 1265024,
+          "elapsed_ms": 159856,
+          "native_low": true,
+          "requests": 24
+        },
+        {
+          "step": "turn2",
+          "input_tokens": 864394,
+          "cache_read_tokens": 686976,
+          "elapsed_ms": 108067,
+          "native_low": false,
+          "requests": 10
+        },
+        {
+          "step": "turn3",
+          "input_tokens": 634490,
+          "cache_read_tokens": 540672,
+          "elapsed_ms": 59505,
+          "native_low": true,
+          "requests": 10
+        }
+      ],
+      "reopen_consistent": true,
+      "boundary_notes": [
+        "原第三轮因 model_output_limit 中止，未入选。使用同一第二轮工程和对话续接的 v024_release_verify/run3 第三轮。重复导出在分发前被拒，最终复核无缺失回执，四次工具失败未中止本轮。主体和全曲动态较宽。旧第二轮未显式发送 low。",
+        "原工程名为 Untitled，已在桌面副本中填写展示名，音乐数据不变。"
+      ],
+      "comparison": {
+        "before": {
+          "bpm": 104.0,
+          "track_count": 6,
+          "note_count": 899,
+          "dirty": false,
+          "duration_sec": 85.160979,
+          "lufs": -18.73,
+          "true_peak_dbtp": -3.8,
+          "full_lra_lu": 14.9,
+          "main_body_lra_lu": 13.7,
+          "main_bars": [
+            5,
+            28
+          ],
+          "clipped_samples": 0,
+          "wav_sha256": "2fc0a5dcc2ed9a1251f6e89e1195a0f07da478762ae48504ac2afee2336ab846"
+        },
+        "after": {
+          "bpm": 111.0,
+          "track_count": 6,
+          "note_count": 860,
+          "dirty": false,
+          "duration_sec": 80.504021,
+          "lufs": -15.17,
+          "true_peak_dbtp": -1.58,
+          "full_lra_lu": 19.3,
+          "main_body_lra_lu": 20.1,
+          "main_bars": [
+            5,
+            28
+          ],
+          "clipped_samples": 0,
+          "wav_sha256": "85eae6437ab3c08a50b256d386f99df0a60aec6645254c37deaff2c43ac8f47c"
+        },
+        "after_minus_before": {
+          "bpm": 7.0,
+          "track_count": 0,
+          "note_count": -39,
+          "duration_sec": -4.656958,
+          "lufs": 3.56,
+          "true_peak_dbtp": 2.22,
+          "full_lra_lu": 4.4,
+          "main_body_lra_lu": 6.4,
+          "clipped_samples": 0
+        },
+        "before_mp3": "t04/turn1.mp3",
+        "before_mb": 2.7264,
+        "after_mp3": "t04/turn3_run3.mp3"
+      },
+      "status": "final",
+      "cache_hit_rate": 0.89671041,
+      "cache_hit_pct": 89.671,
+      "elapsed_sec": 327.428,
+      "project": "t04/project.mproj.json",
+      "conversation": "t04/conversation.json",
+      "screenshots": [
+        "t04/screenshots/arrange.png",
+        "t04/screenshots/mixer.png"
+      ],
+      "mp3_filename": "t04/turn3_run3.mp3",
+      "mp3_size_mb": 2.577408,
+      "mp3_size_bytes": 2577408
+    },
+    {
+      "id": "05",
+      "title": "长安月下",
+      "style": "新国风纯器乐",
+      "interaction_mode": "direct",
+      "turns": 1,
+      "bpm": 100.0,
+      "track_count": 8,
+      "note_count": 2088,
+      "dirty": false,
+      "duration_sec": 213.72625,
+      "lufs": -18.17,
+      "true_peak_dbtp": -2.25,
+      "full_lra_lu": 22.4,
+      "main_body_lra_lu": 21.2,
+      "main_bars": [
+        11,
+        74
+      ],
+      "clipped_samples": 0,
+      "wav_sha256": "1245a762ac6b38bfa3ab8c2e9ded19d0eaacd0608ae4e7889a69954368ea8e56",
+      "steps": [
+        {
+          "step": "turn1",
+          "input_tokens": 2245498,
+          "cache_read_tokens": 2125568,
+          "elapsed_ms": 278350,
+          "native_low": true,
+          "requests": 28
+        }
+      ],
+      "reopen_consistent": true,
+      "boundary_notes": [
+        "使用 FluidR3 GM 模拟民乐，首尾及主体动态均较宽。"
+      ],
+      "status": "final",
+      "cache_hit_rate": 0.94659091,
+      "cache_hit_pct": 94.659,
+      "elapsed_sec": 278.35,
+      "project": "t05/project.mproj.json",
+      "conversation": "t05/conversation.json",
+      "screenshots": [
+        "t05/screenshots/arrange.png",
+        "t05/screenshots/mixer.png"
+      ],
+      "mp3_filename": "t05/final.mp3",
+      "mp3_size_mb": 6.840576,
+      "mp3_size_bytes": 6840576
+    },
+    {
+      "id": "06",
+      "title": "冬夜前奏曲",
+      "style": "浪漫派钢琴独奏",
+      "interaction_mode": "blueprint (11)",
+      "turns": 1,
+      "bpm": 72.0,
+      "track_count": 1,
+      "note_count": 386,
+      "dirty": false,
+      "duration_sec": 98.270667,
+      "lufs": -25.44,
+      "true_peak_dbtp": -6.61,
+      "full_lra_lu": 14.3,
+      "main_body_lra_lu": 13.2,
+      "main_bars": [
+        5,
+        32
+      ],
+      "clipped_samples": 0,
+      "wav_sha256": "e5bc599725b2b39958300db1920a339e5c56109fb45a8292841c7c2d5cae1b68",
+      "steps": [
+        {
+          "step": "turn1",
+          "input_tokens": 565580,
+          "cache_read_tokens": 557696,
+          "elapsed_ms": 112946,
+          "native_low": true,
+          "requests": 14
+        }
+      ],
+      "reopen_consistent": true,
+      "boundary_notes": [
+        "独奏钢琴有速度变化和踏板，综合响度较低，保留原动态。"
+      ],
+      "status": "final",
+      "cache_hit_rate": 0.98606033,
+      "cache_hit_pct": 98.606,
+      "elapsed_sec": 112.946,
+      "project": "t06/project.mproj.json",
+      "conversation": "t06/conversation.json",
+      "screenshots": [
+        "t06/screenshots/arrange.png",
+        "t06/screenshots/piano.png"
+      ],
+      "mp3_filename": "t06/final.mp3",
+      "mp3_size_mb": 3.145728,
+      "mp3_size_bytes": 3145728
+    },
+    {
+      "id": "07",
+      "title": "星港启航",
+      "style": "科幻管弦电影配乐",
+      "interaction_mode": "guided",
+      "turns": 2,
+      "bpm": 72.0,
+      "track_count": 12,
+      "note_count": 1495,
+      "dirty": false,
+      "duration_sec": 145.454583,
+      "lufs": -18.05,
+      "true_peak_dbtp": -2.85,
+      "full_lra_lu": 23.7,
+      "main_body_lra_lu": 14.2,
+      "main_bars": [
+        6,
+        35
+      ],
+      "clipped_samples": 0,
+      "wav_sha256": "0faf54039cdaefd2bd32ffc21cd135a8e5eeadb83d120642231c2a28b7ae20cb",
+      "steps": [
+        {
+          "step": "turn1",
+          "input_tokens": 20122,
+          "cache_read_tokens": 19200,
+          "elapsed_ms": 8494,
+          "native_low": true,
+          "requests": 1
+        },
+        {
+          "step": "turn2",
+          "input_tokens": 931363,
+          "cache_read_tokens": 915584,
+          "elapsed_ms": 169528,
+          "native_low": true,
+          "requests": 16
+        }
+      ],
+      "reopen_consistent": true,
+      "boundary_notes": [
+        "首次引导驱动误停。唯一干净重试的原始导出 +3.65 dBTP，2960 个超限样本，自动导出未过门槛。最终版仅通过 GUI 将 Master 从 0 调至 −6.5 dB 并重导。全曲动态较宽。"
+      ],
+      "raw_failure": {
+        "duration_sec": 145.454583,
+        "lufs": -11.58,
+        "true_peak_dbtp": 3.65,
+        "full_lra_lu": 23.7,
+        "main_body_lra_lu": 14.2,
+        "main_bars": [
+          6,
+          35
+        ],
+        "clipped_samples": 2960,
+        "wav_sha256": "fa65513ac1249531b6063a149a3f1fad717c9709dd4554c33a648f8c28992118"
+      },
+      "status": "final",
+      "cache_hit_rate": 0.98244744,
+      "cache_hit_pct": 98.245,
+      "elapsed_sec": 178.022,
+      "project": "t07/project.mproj.json",
+      "conversation": "t07/conversation.json",
+      "screenshots": [
+        "t07/screenshots/arrange.png",
+        "t07/screenshots/mixer.png"
+      ],
+      "mp3_filename": "t07/final.mp3",
+      "mp3_size_mb": 4.655616,
+      "mp3_size_bytes": 4655616
+    },
+    {
+      "id": "08",
+      "title": "午后林荫道",
+      "style": "轻爵士室内三重奏 / Bossa Nova",
+      "interaction_mode": "direct",
+      "turns": 1,
+      "bpm": 116.0,
+      "track_count": 3,
+      "note_count": 786,
+      "dirty": false,
+      "duration_sec": 74.293063,
+      "lufs": -20.05,
+      "true_peak_dbtp": -6.49,
+      "full_lra_lu": 3.5,
+      "main_body_lra_lu": 3.3,
+      "main_bars": [
+        5,
+        28
+      ],
+      "clipped_samples": 0,
+      "wav_sha256": "6bebbabb2964fd253b3819d5ca7b5497bba81007286b978da7e2e55f8b72da5b",
+      "steps": [
+        {
+          "step": "turn1",
+          "input_tokens": 1347068,
+          "cache_read_tokens": 1325440,
+          "elapsed_ms": 182895,
+          "native_low": true,
+          "requests": 23
+        }
+      ],
+      "reopen_consistent": true,
+      "boundary_notes": [
+        "三件乐器，无独立鼓轨。"
+      ],
+      "status": "final",
+      "cache_hit_rate": 0.98394439,
+      "cache_hit_pct": 98.394,
+      "elapsed_sec": 182.895,
+      "project": "t08/project.mproj.json",
+      "conversation": "t08/conversation.json",
+      "screenshots": [
+        "t08/screenshots/arrange.png",
+        "t08/screenshots/mixer.png"
+      ],
+      "mp3_filename": "t08/final.mp3",
+      "mp3_size_mb": 2.378496,
+      "mp3_size_bytes": 2378496
+    },
+    {
+      "id": "09",
+      "title": "霓虹午夜疾驰",
+      "style": "电子舞曲 / Synthwave",
+      "interaction_mode": "direct + spoken refinement",
+      "turns": 2,
+      "bpm": 124.0,
+      "track_count": 5,
+      "note_count": 2436,
+      "dirty": false,
+      "duration_sec": 90.838479,
+      "lufs": -14.93,
+      "true_peak_dbtp": -4.0,
+      "full_lra_lu": 5.8,
+      "main_body_lra_lu": 5.1,
+      "main_bars": [
+        6,
+        35
+      ],
+      "clipped_samples": 0,
+      "wav_sha256": "2d0ec9f2486041f3976ba0522c01124a4ac0541bbc29a7ea965b56f899ce39b0",
+      "steps": [
+        {
+          "step": "turn1",
+          "input_tokens": 975703,
+          "cache_read_tokens": 948096,
+          "elapsed_ms": 129072,
+          "native_low": true,
+          "requests": 20
+        },
+        {
+          "step": "turn2",
+          "input_tokens": 1538330,
+          "cache_read_tokens": 1266944,
+          "elapsed_ms": 90828,
+          "native_low": true,
+          "requests": 20
+        }
+      ],
+      "reopen_consistent": true,
+      "boundary_notes": [
+        "同一会话同一工程两轮，保留两版原始电平。",
+        "首次执行在保存前退出 143。唯一重试的首轮主奏 84 个音符存于 MIDI 片段，旧脚本漏计。按片段复核后，在同一桌面任务和对话中重开首版再精修。",
+        "两次 Drop 前最后半拍均无新增鼓点，落点新增重音。琶音、铺底和主奏都增加了立体声宽度处理，鼓和贝斯 EQ 有调整。"
+      ],
+      "drum_onsets": [
+        {
+          "turn": 1,
+          "drop_bar": 17,
+          "prior_half_beat": 4,
+          "first_sixteenth": 4
+        },
+        {
+          "turn": 1,
+          "drop_bar": 33,
+          "prior_half_beat": 4,
+          "first_sixteenth": 5
+        },
+        {
+          "turn": 2,
+          "drop_bar": 17,
+          "prior_half_beat": 0,
+          "first_sixteenth": 7
+        },
+        {
+          "turn": 2,
+          "drop_bar": 33,
+          "prior_half_beat": 0,
+          "first_sixteenth": 7
+        }
+      ],
+      "comparison": {
+        "before": {
+          "bpm": 124.0,
+          "track_count": 5,
+          "note_count": 2388,
+          "dirty": false,
+          "duration_sec": 88.053813,
+          "lufs": -14.43,
+          "true_peak_dbtp": -4.0,
+          "full_lra_lu": 5.3,
+          "main_body_lra_lu": 4.5,
+          "main_bars": [
+            6,
+            35
+          ],
+          "clipped_samples": 0,
+          "wav_sha256": "dfe8a6e38a1bbe501efa6b4656c6175769c895ea9c39ff956b614a267fbc4320"
+        },
+        "after": {
+          "bpm": 124.0,
+          "track_count": 5,
+          "note_count": 2436,
+          "dirty": false,
+          "duration_sec": 90.838479,
+          "lufs": -14.93,
+          "true_peak_dbtp": -4.0,
+          "full_lra_lu": 5.8,
+          "main_body_lra_lu": 5.1,
+          "main_bars": [
+            6,
+            35
+          ],
+          "clipped_samples": 0,
+          "wav_sha256": "2d0ec9f2486041f3976ba0522c01124a4ac0541bbc29a7ea965b56f899ce39b0"
+        },
+        "after_minus_before": {
+          "bpm": 0.0,
+          "track_count": 0,
+          "note_count": 48,
+          "duration_sec": 2.784666,
+          "lufs": -0.5,
+          "true_peak_dbtp": 0.0,
+          "full_lra_lu": 0.5,
+          "main_body_lra_lu": 0.6,
+          "clipped_samples": 0
+        },
+        "before_mp3": "t09/turn1.mp3",
+        "before_mb": 2.81856,
+        "mixer_diff": "t09/mixer_diff.json",
+        "changed_channels": {
+          "trk-1": [
+            "automation",
+            "effects",
+            "eq"
+          ],
+          "trk-2": [
+            "automation",
+            "effects",
+            "eq"
+          ],
+          "trk-3": [
+            "automation",
+            "effects",
+            "eq",
+            "mix",
+            "pan"
+          ],
+          "trk-4": [
+            "automation",
+            "effects",
+            "eq",
+            "mix",
+            "pan"
+          ],
+          "trk-5": [
+            "effects",
+            "eq",
+            "mix",
+            "pan"
+          ]
+        },
+        "after_mp3": "t09/turn2.mp3"
+      },
+      "status": "final",
+      "cache_hit_rate": 0.88107038,
+      "cache_hit_pct": 88.107,
+      "elapsed_sec": 219.9,
+      "project": "t09/project.mproj.json",
+      "conversation": "t09/conversation.json",
+      "screenshots": [
+        "t09/screenshots/arrange.png",
+        "t09/screenshots/mixer.png"
+      ],
+      "mp3_filename": "t09/turn2.mp3",
+      "mp3_size_mb": 2.907648,
+      "mp3_size_bytes": 2907648
+    },
+    {
+      "id": "10",
+      "title": "山谷木屋",
+      "style": "原声民谣室内乐",
+      "interaction_mode": "direct + chat AI mix",
+      "turns": 2,
+      "bpm": 88.0,
+      "track_count": 7,
+      "note_count": 930,
+      "dirty": false,
+      "duration_sec": 96.475333,
+      "lufs": -19.93,
+      "true_peak_dbtp": -7.11,
+      "full_lra_lu": 6.4,
+      "main_body_lra_lu": 6.4,
+      "main_bars": [
+        5,
+        29
+      ],
+      "clipped_samples": 0,
+      "wav_sha256": "3bed430f9e0878ea07b1017586f6b6956d7940d7ac79573a9a72022b6fd15751",
+      "steps": [
+        {
+          "step": "turn1",
+          "input_tokens": 1277243,
+          "cache_read_tokens": 1249024,
+          "elapsed_ms": 149095,
+          "native_low": true,
+          "requests": 21
+        },
+        {
+          "step": "turn2",
+          "purpose": "chat_ai_mix",
+          "input_tokens": 1316375,
+          "cache_read_tokens": 1240192,
+          "elapsed_ms": 158346,
+          "native_low": true,
+          "requests": 15
+        }
+      ],
+      "reopen_consistent": true,
+      "boundary_notes": [
+        "首次独立混音因 session_mismatch 未提交，已核验混音前工程字节未变。使用同一工程重开，仅重试一次。",
+        "重试报 invalid_mix。独立混音沿用界面自动档，v0.2.4 在该路径未显式发送 low。两次错误后均无已提交的混音差异。",
+        "成品来自原对话的一轮自由直写混音。逐音符及编曲数据未变，重开复核推子、声像、效果链及总线路由。"
+      ],
+      "ai_mix_attempts": [
+        {
+          "error": "session_mismatch",
+          "direction": "给《山谷木屋》做一次完整混音，保留原声乐器温暖的木质感。请实际逐轨调整推子和均衡，清掉中低频堆积，主旋律靠前。用左右声像把弦乐、吉他和钢琴分开，给它们一点共用的小厅混响发送，用轻柔压缩控制突出的动态，保留演奏的呼吸。总线请给高潮和尾音留至少 3 dB 真峰值余量。",
+          "elapsed_sec": 13.515,
+          "effort": "provider-default",
+          "usage": {
+            "input": 8157,
+            "output": 949,
+            "total": 9106,
+            "reasoning": 791,
+            "cache": 768
+          }
+        },
+        {
+          "error": "invalid_mix",
+          "direction": "请直接用当前工程给出的七轨和计量数据混音，不用额外查谱。会话和版本由工作台自动关联，这两项始终留空，不要填写编号或默认值。想要木屋里温暖自然的现场感，请逐轨调推子、左右声像和均衡，清理中低频，轻压突出的动态。木吉他和钢琴左右拉开，弦乐再宽一点，单簧管居中靠前，给一点小房间混响。用简单的轨道处理就好，不改路由，总线留 3 dB 以上峰值余量。",
+          "elapsed_sec": 72.593,
+          "effort": "provider-default",
+          "usage": {
+            "input": 8181,
+            "output": 16451,
+            "total": 24632,
+            "reasoning": 15083,
+            "cache": 5120
+          }
+        }
+      ],
+      "comparison": {
+        "before": {
+          "bpm": 88.0,
+          "track_count": 7,
+          "note_count": 930,
+          "dirty": false,
+          "duration_sec": 90.0,
+          "lufs": -20.23,
+          "true_peak_dbtp": -7.17,
+          "full_lra_lu": 7.0,
+          "main_body_lra_lu": 6.9,
+          "main_bars": [
+            5,
+            29
+          ],
+          "clipped_samples": 0,
+          "wav_sha256": "44076e3b4ce6a79ec0dc9fc570f24a5299519ea3a16b2c3be2297ebe61ef2bf1"
+        },
+        "after": {
+          "bpm": 88.0,
+          "track_count": 7,
+          "note_count": 930,
+          "dirty": false,
+          "duration_sec": 96.475333,
+          "lufs": -19.93,
+          "true_peak_dbtp": -7.11,
+          "full_lra_lu": 6.4,
+          "main_body_lra_lu": 6.4,
+          "main_bars": [
+            5,
+            29
+          ],
+          "clipped_samples": 0,
+          "wav_sha256": "3bed430f9e0878ea07b1017586f6b6956d7940d7ac79573a9a72022b6fd15751"
+        },
+        "after_minus_before": {
+          "bpm": 0.0,
+          "track_count": 0,
+          "note_count": 0,
+          "duration_sec": 6.475333,
+          "lufs": 0.3,
+          "true_peak_dbtp": 0.06,
+          "full_lra_lu": -0.6,
+          "main_body_lra_lu": -0.5,
+          "clipped_samples": 0
+        },
+        "before_mp3": "t10/pre_mix.mp3",
+        "after_mp3": "t10/post_mix.mp3",
+        "before_mb": 2.880768,
+        "after_mb": 3.088128,
+        "mixer_diff": "t10/mixer_diff.json",
+        "changed_channels": {
+          "master": [
+            "effects",
+            "fader_db",
+            "mix"
+          ],
+          "mix_buses": [
+            "dsp",
+            "returns",
+            "sends"
+          ],
+          "trk-1": [
+            "effects",
+            "eq",
+            "mix",
+            "pan",
+            "sends"
+          ],
+          "trk-2": [
+            "effects",
+            "eq",
+            "fader_db",
+            "mix",
+            "pan",
+            "sends"
+          ],
+          "trk-3": [
+            "effects",
+            "eq",
+            "fader_db",
+            "mix",
+            "sends"
+          ],
+          "trk-4": [
+            "effects",
+            "eq",
+            "fader_db",
+            "mix",
+            "pan",
+            "sends"
+          ],
+          "trk-5": [
+            "effects",
+            "eq",
+            "fader_db",
+            "mix",
+            "pan",
+            "sends"
+          ],
+          "trk-6": [
+            "effects",
+            "eq",
+            "fader_db",
+            "mix",
+            "pan",
+            "sends"
+          ],
+          "trk-7": [
+            "effects",
+            "eq",
+            "fader_db",
+            "mix",
+            "pan",
+            "sends"
+          ]
+        }
+      },
+      "status": "final",
+      "cache_hit_rate": 0.95974658,
+      "cache_hit_pct": 95.975,
+      "elapsed_sec": 307.441,
+      "project": "t10/project.mproj.json",
+      "conversation": "t10/conversation.json",
+      "screenshots": [
+        "t10/screenshots/arrange.png",
+        "t10/screenshots/mixer.png"
+      ],
+      "mp3_filename": "t10/post_mix.mp3",
+      "mp3_size_mb": 3.088128,
+      "mp3_size_bytes": 3088128
+    }
+  ],
+  "methods": {
+    "audio": "WAV 为桌面原始全曲导出，含自然尾音。FFmpeg loudnorm input_i / input_tp 测量 LUFS 与 dBTP，ebur128 测 LRA，浮点样本绝对值 ≥1 计为超限。未做人耳试听，曲风依据提示、配器和谱面。07 使用 GUI 修正后的总线增益。",
+    "main_body": "按末音结束位置确定总小节数，首尾各去掉 floor(总小节数 / 8) 小节，按速度与拍号映射换算采样区间。主体为统一近似区间，未自动判别安静段落。",
+    "cache": "入选步骤的缓存读取 token 合计除以输入 token 合计。elapsed_sec 为选中各轮提交至完成耗时之和，10 统计作曲和聊天混音各一轮，独立混音失败耗时另列，排除重试、手工操作和单独导出。turns 只计对话轮数。",
+    "mp3": "libmp3lame，256 kbps CBR，48 kHz 双声道。无增益调整。ffprobe 核验流、格式和空标签，每帧检查头及长度，另全曲解码测量。MB 为十进制。对比后版复用成品。",
+    "privacy": "工程保留必要内部标识及音色绑定，聊天只收用户输入和可见回复节选。截图由 Electron 原始捕获。"
+  },
+  "mp3_count": 13,
+  "mp3_total_mb": 45.728256,
+  "final_10_mb": 37.302528,
+  "final_count": 10,
+  "unavailable": [],
+  "screenshot_count": 20
+}

@@ -44,7 +44,7 @@ jobs:
         run: |
           /usr/bin/python3 scripts/test_release_assets.py
           /usr/bin/python3 -B scripts/verify-batch9-markdown.py
-      - name: Audit 16 committed manual screenshots offline
+      - name: Audit 12 committed manual screenshots offline
         env:
           OMP_THREAD_LIMIT: '1'
         run: /usr/bin/python3 -B scripts/verify-manual-screenshots.py

@@ -1,6 +1,6 @@
 # Music Integration｜开发交接
 
-面向没有此前对话上下文的新开发会话。工作区根目录为 `/home/master/data/workspace/develop/msater_music/`，本项目目录为 `music_integration/`。
+面向没有此前对话上下文的新开发会话。工作区根目录为 `${REPO_ROOT}/`，本项目目录为 `music_integration/`。
 
 ## 定位与已确定方向
 
@@ -12,8 +12,8 @@ Integration 不接管 Engine 的真实工程状态，不替 Agent Core 作用户
 
 - 根级共享规范：[`contracts/README.md`](../../contracts/README.md)、[`contracts/principles.md`](../../contracts/principles.md)、[`contracts/interface-index.md`](../../contracts/interface-index.md)。
 - 本项目约定：[`../AGENTS.md`](../AGENTS.md)。
-- R00 状态：[`../../docs/R00_归档验证与回滚报告.md`](../../docs/R00_归档验证与回滚报告.md)，结论为 `R00_STATUS=PARTIAL`；该风险和证据保持不变。
-- V1 参考：[`../../archive/v1/`](../../archive/v1/)，只读、非 V2 技术基线，不要求向后兼容。
+- R00 状态：`../../docs/R00_归档验证与回滚报告.md`（未随仓库分发），结论为 `R00_STATUS=PARTIAL`；该风险和证据保持不变。
+- V1 参考：`../../archive/v1/`（未随仓库分发），只读、非 V2 技术基线，不要求向后兼容。
 
 ## 独立研究与验收
 

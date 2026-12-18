@@ -1,0 +1,123 @@
+{
+  "trk-1": {
+    "name": "指弹木吉他",
+    "fader_db": 0.0,
+    "pan": -0.16,
+    "eq": [],
+    "sends": [],
+    "effects": [],
+    "automation": [],
+    "mix": {
+      "gain_db": 0.0,
+      "pan": -0.16,
+      "mute": false,
+      "solo": false
+    }
+  },
+  "trk-2": {
+    "name": "钢琴",
+    "fader_db": -0.5,
+    "pan": 0.22,
+    "eq": [],
+    "sends": [],
+    "effects": [],
+    "automation": [],
+    "mix": {
+      "gain_db": -0.5,
+      "pan": 0.22,
+      "mute": false,
+      "solo": false
+    }
+  },
+  "trk-3": {
+    "name": "单簧管",
+    "fader_db": -6.5,
+    "pan": 0.0,
+    "eq": [],
+    "sends": [],
+    "effects": [],
+    "automation": [],
+    "mix": {
+      "gain_db": -6.5,
+      "pan": 0.0,
+      "mute": false,
+      "solo": false
+    }
+  },
+  "trk-4": {
+    "name": "小提琴",
+    "fader_db": -4.0,
+    "pan": -0.28,
+    "eq": [],
+    "sends": [],
+    "effects": [],
+    "automation": [],
+    "mix": {
+      "gain_db": -4.0,
+      "pan": -0.28,
+      "mute": false,
+      "solo": false
+    }
+  },
+  "trk-5": {
+    "name": "中提琴",
+    "fader_db": -5.0,
+    "pan": 0.26,
+    "eq": [],
+    "sends": [],
+    "effects": [],
+    "automation": [],
+    "mix": {
+      "gain_db": -5.0,
+      "pan": 0.26,
+      "mute": false,
+      "solo": false
+    }
+  },
+  "trk-6": {
+    "name": "大提琴",
+    "fader_db": -3.0,
+    "pan": 0.05,
+    "eq": [],
+    "sends": [],
+    "effects": [],
+    "automation": [],
+    "mix": {
+      "gain_db": -3.0,
+      "pan": 0.05,
+      "mute": false,
+      "solo": false
+    }
+  },
+  "trk-7": {
+    "name": "轻打击乐",
+    "fader_db": 2.0,
+    "pan": 0.3,
+    "eq": [],
+    "sends": [],
+    "effects": [],
+    "automation": [],
+    "mix": {
+      "gain_db": 2.0,
+      "pan": 0.3,
+      "mute": false,
+      "solo": false
+    }
+  },
+  "master": {
+    "name": "Master",
+    "fader_db": 1.5,
+    "pan": 0.0,
+    "eq": [],
+    "sends": [],
+    "effects": [],
+    "automation": [],
+    "mix": {
+      "gain_db": 1.5,
+      "pan": 0.0,
+      "mute": false,
+      "solo": false,
+      "effects": []
+    }
+  }
+}

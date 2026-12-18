@@ -43,8 +43,8 @@ const gatedWrite = await execute("music_project", { action: "create" }, { operat
   throw new Error("recovery gate must prevent writes");
 });
 assert.equal(gatedWrite.error_code, "recovery_required");
-const line = redactJsonLine({ token: "sk-" + "A".repeat(32), path: "/home/master/.pi/session.json" });
-assert.doesNotMatch(line, /sk-|\/home\/master/u);
+const line = redactJsonLine({ token: "sk-" + "A".repeat(32), path: "/home/example/.pi/session.json" });
+assert.doesNotMatch(line, /sk-|\/home\/example/u);
 await mkdir(join(process.cwd(), "build"), { recursive: true });
 const eventDirectory = await mkdtemp(join(process.cwd(), "build", "contract-samples-events-"));
 const log = await TaskEventLog.open({ directory: eventDirectory, taskId: "samples", sessionId: "samples-session", branchId: "main" });

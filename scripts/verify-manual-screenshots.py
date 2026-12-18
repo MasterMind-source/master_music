@@ -3,6 +3,7 @@
 
 import argparse
 import hashlib
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -23,22 +24,18 @@ ROOT = Path(__file__).resolve().parents[1]
 DESTINATION = ROOT / "docs/assets/manual"
 SIZE = (1600, 1000)
 SHOTS = {
-    "01-welcome": "连接 AI",
-    "02-provider": "选择供应商预设",
-    "03-connection": "配置连接",
-    "04-model-test": "选择模型并测试连接",
-    "05-workspace": "直接播放",
-    "06-run-ledger": "最后安全续跑点",
-    "07-arranger-mixer": "清除全部独奏",
-    "07a-saturation": "软饱和",
-    "07b-mix-ab": "切换原版（撤销）",
-    "08-sound-library": "SFZ Opcode 兼容性报告",
-    "08a-sound-import": "WAVKIT",
-    "09-relink": "重连原文件",
-    "10-listen-undo": "撤销本次优化",
-    "11-reference": "参考旋律.mid",
-    "12-skills": "$ref-",
-    "13-diagnostics": "已导出脱敏 JSON",
+    "01-workspace": ("潮汐来信", "晚风 · 长笛", "律动 · 鼓组", "缩放全曲"),
+    "02-provider": ("选择供应商预设", "OpenAI"),
+    "03-connection": ("配置连接", "Base URL"),
+    "04-model-test": ("选择模型并测试连接", "默认推理档位", "gpt-5.4"),
+    "05-direct": ("自由直写", "八分音符", "直接播放"),
+    "06-guided": ("引导追问", "① 等船", "② 离港", "③ 入夜"),
+    "07-blueprint": ("收起蓝图", "已填 11 项", "特别要求或禁忌"),
+    "08-piano-roll": ("试听此片段", "应用相对力度", "统一力度"),
+    "09-mixer": ("Return · 混响", "混响发送", "6 段 EQ", "压缩器", "限幅器", "LUFS", "dBTP"),
+    "10-refine": ("工程已保存", "尼龙吉他稍微靠右", "电钢琴移到了左侧"),
+    "11-export": ("导出 WAV", "导出 MP3", "导出整曲 MIDI", "导出 MusicXML", "导出分轨", "导出 DAW 交接包"),
+    "12-ai-mix": ("让 AI 混音优化", "混音方向", "开始混音"),
 }
 SAFE_HOSTS = {
     "api.example.invalid", "api.openai.com", "api.anthropic.com",
@@ -60,8 +57,6 @@ def scan_sensitive(text, location, *, ocr=False):
         host = (host or "").lower()
         return host in SAFE_HOSTS or (ocr and host.endswith(".invalid"))
 
-    # The A/B change list and GR table display literal engine bus IDs.
-    text = re.sub(r"\bmaster\s*/\s*(?:master\b|\d+(?=\s*\S?\s*limiter))", "bus", text)
     check_privacy(text, location)
     for match in WEB_URL.findall(text):
         url = urlsplit(match.rstrip(".,);"))
@@ -71,8 +66,23 @@ def scan_sensitive(text, location, *, ocr=False):
         require(allowed_host(host), f"{location}: unexpected host")
 
 
+def optimize(file):
+    original = file.read_bytes()
+    with Image.open(BytesIO(original)) as source:
+        encoded = BytesIO()
+        source.save(encoded, format="PNG", optimize=True)
+        if encoded.tell() < len(original):
+            file.write_bytes(encoded.getvalue())
+        if shutil.which("optipng"):
+            subprocess.run(["optipng", "-quiet", "-o2", "-nx", str(file)], check=True, timeout=60)
+        with Image.open(file) as optimized:
+            require(source.mode == optimized.mode and source.size == optimized.size
+                    and source.tobytes() == optimized.tobytes(), f"{file.name}: lossy optimization")
+
+
 def verify_png(file):
     data = file.read_bytes()
+    require(len(data) < 1_000_000, f"{file.name}: unusually large screenshot")
     require(data.startswith(b"\x89PNG\r\n\x1a\n"), f"{file.name}: bad PNG signature")
     offset = 8
     chunk = None
@@ -95,6 +105,7 @@ def verify_png(file):
                 f"{file.name}: expected opaque {SIZE[0]}×{SIZE[1]} RGB PNG")
         image.verify()
     with Image.open(file) as image:
+        digest = hashlib.sha256(image.tobytes()).digest()
         pixels = image.convert("L")
         entropy = pixels.entropy()
         contrast = ImageStat.Stat(pixels).stddev[0]
@@ -102,15 +113,21 @@ def verify_png(file):
     require(entropy >= 1.0 and contrast >= 12 and high - low >= 150,
             f"{file.name}: blank, flat or insufficient contrast ({entropy:.2f}, {contrast:.1f})")
     ocr = subprocess.run(["tesseract", str(file), "stdout", "-l", "chi_sim+eng", "--psm", "11"],
-                         check=True, text=True, capture_output=True, timeout=30).stdout
+                         check=True, text=True, capture_output=True, timeout=30,
+                         env=dict(os.environ, OMP_THREAD_LIMIT="1")).stdout
     require(len(re.findall(r"[A-Za-z\u4e00-\u9fff]", ocr)) >= 35, f"{file.name}: insufficient readable text")
     scan_sensitive(ocr, f"{file.name} OCR", ocr=True)
-    return hashlib.sha256(data).hexdigest(), entropy, contrast
+    return hashlib.sha256(data).hexdigest(), digest, entropy, contrast
 
 
 def verify_dom(file, required):
     data = json.loads(file.read_text())
-    require(required in data["text"], f"{file.name}: missing expected rendered text")
+    require(all(label in data["text"] for label in required), f"{file.name}: missing expected rendered text")
+    values = {node.get("value") for node in data["dom"]}
+    if file.stem == "03-connection.dom":
+        require("https://api.example.invalid/v1" in values, "missing demo URL")
+    if file.stem == "04-model-test.dom":
+        require({"gpt-5.4", "high"} <= values, "missing reasoning effort")
     scan_sensitive(data["text"], f"{file.name} rendered text")
     for node in data["dom"]:
         scan_sensitive(" ".join(node["text"]), f"{file.name} DOM text")
@@ -135,15 +152,11 @@ def audit(directory, with_dom=False):
     for file in files:
         if with_dom:
             verify_dom(file.with_suffix(".dom.json"), SHOTS[file.stem])
-        digest, entropy, contrast = verify_png(file)
-        require(digest not in hashes, f"{file.name}: duplicate screenshot")
-        hashes.add(digest)
+        digest, pixels, entropy, contrast = verify_png(file)
+        require(pixels not in hashes, f"{file.name}: duplicate screenshot")
+        hashes.add(pixels)
         checks = "pixels, OCR, PNG metadata" + (", rendered text and DOM" if with_dom else "")
         print(f"{file.name}: {checks} passed (H={entropy:.2f}, σ={contrast:.1f}, sha256={digest})")
-    if with_dom:
-        bundle = json.loads((directory / "demo-diagnostics.json").read_text())
-        scan_sensitive(json.dumps(bundle), "exported diagnostics")
-        require(bundle.get("schemaVersion") == 1 and bundle.get("receipts"), "missing diagnostic receipts")
 
 
 def compare(first, second):
@@ -194,6 +207,8 @@ def capture_once(work, display, scratch):
                     os.killpg(electron.pid, signal.SIGKILL)
                     electron.wait()
         require(status == 0, f"desktop capture exited with status {status}")
+    for file in sorted(capture.glob("*.png")):
+        optimize(file)
     audit(capture, with_dom=True)
     return capture
 
@@ -205,7 +220,7 @@ def generate(repeat):
         require(chosen == family, f"Install the {family} font for repeatable captures.")
 
     # Inherit only the display/toolchain environment. The fixture uses a new
-    # profile, bundled skills, generated music and a loopback model service.
+    # profile, bundled skills, the offline example and a loopback model service.
     display = {key: os.environ[key] for key in ("DISPLAY", "XAUTHORITY", "PATH") if key in os.environ}
     scratch = ROOT / ".tmp"
     scratch.mkdir(exist_ok=True)

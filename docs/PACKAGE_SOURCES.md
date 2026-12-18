@@ -1,6 +1,6 @@
 # Master Music 安装包与素材来源
 
-[下载表](../README.md#下载与开始)对应 [发布清单](../scripts/release_assets.py)中的 `v0.2.4`，四个平台安装包的版本均为 `0.2.4`。混音功能见[图文手册](USER_MANUAL.md#4-编曲混音与导出)。安装包版本、工程最低版本和工程 Schema 分别核对。
+[下载表](../README.md#下载与开始)对应 [发布清单](../scripts/release_assets.py)中的 `v0.2.4`，四个平台安装包的版本均为 `0.2.4`。混音功能见[图文手册](USER_MANUAL.md#调音台与母带计量)。安装包版本、工程最低版本和工程 Schema 分别核对。
 
 ## 核对安装包与运行资源
 
@@ -46,7 +46,7 @@ Frank Wen 的 [Fluid SoundFont 3.1](https://github.com/pianobooster/fluid-soundf
 | [tide-letter.mproj.json](../music_desktop/assets/tide-letter.mproj.json)，57,590 B | 仓内《潮汐来信》离线示例。8 条 MIDI 轨、20 小节，仅绑定随包 FluidR3 GM，带共享混响，无外部音频。 | [资源脚本](../music_desktop/scripts/resources.mjs)复制到运行时并登记大小和 SHA-256。`1195fad21bda2825e81baf9ec58ffa52fb041ca96127adedede779788f96f776` |
 | [@xmldom/xmldom 0.9.12](https://registry.npmjs.org/@xmldom/xmldom/-/xmldom-0.9.12.tgz) | MIT。[桌面构建依赖](../music_desktop/package.json)，[排谱模块](../music_desktop/src/score-pages.ts)用它读取本机生成的 MusicXML 3.1 并排版静态 SVG，再由 Electron 隔离打印 A4 PDF。 | [锁文件](../music_desktop/package-lock.json)中的 npm 完整性摘要为 `sha512-5AXjrcMClTryPe9LgZrygpB1lj7s0S9E0+W+AHaVKAVyHanafK86iPSvG5xHVSp/jC+VH1UXu0TAEmY279xH7A==` |
 
-[示例回归](../music_desktop/tests/offline-example.test.cjs)逐字节核对原件与清单并渲染各段。[实测图库与作品](../examples/v023-multistyle-showcase/SHOWCASE_REPORT.md)保留不同编曲和混音快照，08 的干声起点与随包混响示例有区别。作品资料包只列音源依赖，接收方需自行准备相应音源。
+[示例回归](../music_desktop/tests/offline-example.test.cjs)逐字节核对原件与清单并渲染各段。[实测图库与作品](../examples/v024-showcase/README.md)包含《山谷木屋》的干声与聊天混音对照。作品资料包只列音源依赖，接收方需自行准备相应音源。
 
 ## 10 份参考曲风技能（H8）
 

@@ -28,8 +28,8 @@
 | --- | --- | --- |
 | **Lite 掌握工程状态，Integration 适配，Agent 负责意图** | GUI 和 Agent 已共享 Integration 工具与引擎能力。工程可存取，支持限定范围的试听、MIDI 和分轨导出。无模型也可手动编曲。 [桌面会话与工具调用](../music_desktop/src/backend-entry.ts#L118) · [MCP 服务入口](../music_integration/packages/mcp-server/index.ts) | 一个编辑在桌面会话、Integration 与 Lite 间流转，尤其是重开后的两个修订计数器需要分别校验。继续沿现有链路收敛编辑语义能降低适配成本。增加引擎前，需要明确共同能力以及每种宿主的降级行为。 [双修订检查](../music_integration/packages/mcp-server/tools.ts#L2322-L2329) |
 | **可撤销编辑、保护和重编回读** | `desktop_edit` 能以修订条件一次提交 1–128 个步骤。已有轨道保护、会话内撤销重做、独立检查点。重编提交后回读对照受保护轨，失败时尝试恢复。 [桌面编辑契约](../contracts/integration-agent/DESKTOP_EDITS.md#L5-L14) · [重编回读与恢复](../music_integration/packages/mcp-server/tools.ts#L1958-L2009) | 原子编辑、通用 `music_batch` 与持久检查点语义各异。通用批次允许部分成功，会话内撤销上限为 64 项、32 MiB。多步生成若直接连调通用工具，用户可能要做多次撤回或使用检查点。 [通用批次执行](../music_integration/packages/mcp-server/tools.ts#L3839-L3877) |
-| **参考曲变成可追溯资产，按乐器角色重编** | 已有源哈希、校准版本、拍位网格、置信度、曲式与转录骨架。参考曲证据可用于选音色、配器及声部相对电平。保护旋律后重做伴奏比单次生成更适合反复修改。 [参考曲资产与降级](../contracts/integration-agent/V39_reference_workflow.md#L5-L22) · [真实 Lite 分轨校准测试](../music_integration/tests/v40-style-fusion-rearrange.test.ts#L389) | 低置信度扒谱需要校准或确认，固定 BPM MIDI 会丢掉参考录音的实际速度曲线。完整资产流程有 TUI 命令，桌面能添加参考音频并由 Agent 调工具，仍值得做成清楚的可操作流程。 [桌面参考音频入口](../music_desktop/src/backend-entry.ts#L945) · [转录后端与就绪检查](../docs/DAILY_USAGE_GUIDE.md#L50-L52) |
-| **离线先渲染，再试听** | 在同一渲染链路试听和导出可减少声音语义差异。桌面按修订和范围缓存，渲染完成后再次检查修订，防止播放编辑前的版本。 [桌面试听实现](../music_desktop/src/backend-entry.ts#L610-L664) | 工程编辑后会清理试听缓存，首次试听需等渲染。实时输入监听、插件宿主和低延迟多轨播放是另一套成本。Electron 和随包工具也使预览版 Windows / Fedora 安装包约 400 / 244 MiB。 [实时能力边界](../docs/architecture/DESKTOP_GUI_TECH_STACK.md#L95) · [安装包记录](../README.md#下载与安装) |
+| **参考曲变成可追溯资产，按乐器角色重编** | 已有源哈希、校准版本、拍位网格、置信度、曲式与转录骨架。参考曲证据可用于选音色、配器及声部相对电平。保护旋律后重做伴奏比单次生成更适合反复修改。 [参考曲资产与降级](../contracts/integration-agent/V39_reference_workflow.md#L5-L22) · [真实 Lite 分轨校准测试](../music_integration/tests/v40-style-fusion-rearrange.test.ts#L389) | 低置信度扒谱需要校准或确认，固定 BPM MIDI 会丢掉参考录音的实际速度曲线。完整资产流程有 TUI 命令，桌面能添加参考音频并由 Agent 调工具，仍值得做成清楚的可操作流程。 [桌面参考音频入口](../music_desktop/src/backend-entry.ts#L945) · [转录后端与就绪检查](../docs/USER_MANUAL.md#终端与参考曲) |
+| **离线先渲染，再试听** | 在同一渲染链路试听和导出可减少声音语义差异。桌面按修订和范围缓存，渲染完成后再次检查修订，防止播放编辑前的版本。 [桌面试听实现](../music_desktop/src/backend-entry.ts#L610-L664) | 工程编辑后会清理试听缓存，首次试听需等渲染。实时输入监听、插件宿主和低延迟多轨播放是另一套成本。Electron 和随包工具也使预览版 Windows / Fedora 安装包约 400 / 244 MiB。 [实时能力边界](../docs/ARCHITECTURE.md#音频信号流) · [安装包记录](../README.md#下载与开始) |
 
 ## 可复现的效果
 
@@ -56,7 +56,7 @@ ffmpeg -hide_banner -nostats -i examples/knock-fate-showcase/audio/knock-huqin-e
 
 ### 现有模型编排基线
 
-仓库 2026-12-11 的程序化工具调用（PTC）实验中，依赖读回结果的多轨操作中位数从 16.4 秒降至 7.8 秒，平均输入 token 从 22,324 降至 5,931，两组各 3 例。写后 503 场景则从 12.2 秒升至 17.5 秒，两组均完成且只写入一次。单轨样本未调用 PTC。可先把 PTC 用于有条件、有中间结果的场景，再优化恢复时的额外查询。 [现有 PTC 数据、测试口径与样本](../docs/benchmarks/ptc-ab-2026-12-11.md#对比结果)
+程序化工具调用（PTC）适合需要读取中间结果再决定下一步的任务。部分成功后要先核对回执，避免重复写入。见[工具与沙箱](../docs/ARCHITECTURE.md#工具与沙箱)。
 
 ### 本次本地回归
 
