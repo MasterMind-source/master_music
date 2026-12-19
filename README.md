@@ -1,4 +1,4 @@
-# Master Music v0.2.4
+# Master Music v0.2.5
 
 **用一句话起稿，在钢琴卷帘里改一个音，再把整首歌交给 DAW。**
 
@@ -10,7 +10,7 @@
 
 ## 怎样做一首歌
 
-当前源码版使用一条可折叠的项目侧栏，集中管理新建、打开、搜索、置顶对话和项目树，底部可打开音色库与设置。宽窗口内对话与编曲台可拖动分隔线并排使用，窄窗口可在两者之间切换。
+当前源码版使用一条可折叠的项目侧栏，集中管理新建、打开、搜索、置顶与拖拽排序的项目和对话树，底部可打开音色库与设置。宽窗口内对话与编曲台可拖动分隔线并排使用，窄窗口可在两者之间切换。
 
 - **起稿**　选「自由直写」或「引导追问」，也可在蓝图弹窗填写已确定的要求，发送前可逐个移除标签。只讨论想法时可独立开启「仅提供建议」。
 - **精修**　锁住想保留的声部，逐音调整力度与时值。逐轮保存的写入可在[版本历史](docs/USER_MANUAL.md#版本历史)按每页 30 条查阅。可在当前工程和选定历史版本之间切换试听，确认回滚时会先保存保护版本。
@@ -43,22 +43,22 @@
 
 ## 下载与开始
 
-从 [v0.2.4 发布页][release]下载对应平台安装包。下载后请用发布页的 `SHA256SUMS.txt` 核对文件，升级前退出应用并[备份工程](music_desktop/README.md#导入备份与恢复)。
+从 [v0.2.5 发布页][release]下载对应平台安装包。下载后请用发布页的 `SHA256SUMS.txt` 核对文件，升级前退出应用并[备份工程](music_desktop/README.md#导入备份与恢复)。
 
 | 系统 | 安装包 | 安装方法 |
 | --- | --- | --- |
-| Windows 10 / 11 x64 | [Master-Music-0.2.4-win-x64-Setup.exe][windows] | 运行安装向导，从开始菜单启动 |
-| macOS Apple Silicon | [Master-Music-0.2.4-macos-arm64.zip][macos] | 解压，将 `Master Music.app` 拖入「应用程序」 |
-| Debian / Ubuntu amd64 | [master-music-desktop_0.2.4_amd64.deb][debian] | 在下载目录运行 `sudo apt install ./master-music-desktop_0.2.4_amd64.deb` |
-| Fedora 43 x86_64 | [master-music-desktop-0.2.4-1.fc43.x86_64.rpm][fedora] | 在下载目录运行 `sudo dnf install ./master-music-desktop-0.2.4-1.fc43.x86_64.rpm` |
+| Windows 10 / 11 x64 | [Master-Music-0.2.5-win-x64-Setup.exe][windows] | 运行安装向导，从开始菜单启动 |
+| macOS Apple Silicon | [Master-Music-0.2.5-macos-arm64.zip][macos] | 解压，将 `Master Music.app` 拖入「应用程序」 |
+| Debian / Ubuntu amd64 | [master-music-desktop_0.2.5_amd64.deb][debian] | 在下载目录运行 `sudo apt install ./master-music-desktop_0.2.5_amd64.deb` |
+| Fedora 43 x86_64 | [master-music-desktop-0.2.5-1.fc43.x86_64.rpm][fedora] | 在下载目录运行 `sudo dnf install ./master-music-desktop-0.2.5-1.fc43.x86_64.rpm` |
 
 Windows、DEB 和 RPM 安装包未签名，macOS 版没有 Developer ID 签名或公证。请核对[安装包与素材来源](docs/PACKAGE_SOURCES.md)。
 
-[release]: https://github.com/MasterMind-source/master_music/releases/tag/v0.2.4
-[windows]: https://github.com/MasterMind-source/master_music/releases/download/v0.2.4/Master-Music-0.2.4-win-x64-Setup.exe
-[macos]: https://github.com/MasterMind-source/master_music/releases/download/v0.2.4/Master-Music-0.2.4-macos-arm64.zip
-[debian]: https://github.com/MasterMind-source/master_music/releases/download/v0.2.4/master-music-desktop_0.2.4_amd64.deb
-[fedora]: https://github.com/MasterMind-source/master_music/releases/download/v0.2.4/master-music-desktop-0.2.4-1.fc43.x86_64.rpm
+[release]: https://github.com/MasterMind-source/master_music/releases/tag/v0.2.5
+[windows]: https://github.com/MasterMind-source/master_music/releases/download/v0.2.5/Master-Music-0.2.5-win-x64-Setup.exe
+[macos]: https://github.com/MasterMind-source/master_music/releases/download/v0.2.5/Master-Music-0.2.5-macos-arm64.zip
+[debian]: https://github.com/MasterMind-source/master_music/releases/download/v0.2.5/master-music-desktop_0.2.5_amd64.deb
+[fedora]: https://github.com/MasterMind-source/master_music/releases/download/v0.2.5/master-music-desktop-0.2.5-1.fc43.x86_64.rpm
 
 1. 在项目侧栏点「打开离线示例工程」，播放《潮汐来信》。静音长笛再恢复，比较电钢琴的应答。
 2. 从侧栏新建空工程即可手动编辑。需要 AI 时进入[「设置 → 模型连接」](docs/USER_MANUAL.md#连接模型)，在单页表单选预设，粘贴 API Key、Base URL 和 Model ID，按需展开高级设置。当前对话和新对话默认模型可分别设置。连接检查和创作可能计费。

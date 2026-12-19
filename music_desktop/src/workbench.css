@@ -61,11 +61,11 @@ main {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: var(--line-strong);
-  border-radius: 4px;
+  background: color-mix(in srgb, var(--ink) 16%, transparent);
+  border-radius: 999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: var(--ink-faint);
+  background: color-mix(in srgb, var(--ink) 32%, transparent);
 }
 
 button,
@@ -78,7 +78,7 @@ textarea {
 
 button {
   border: 0;
-  border-radius: var(--radius-sm);
+  border-radius: 7px;
   cursor: pointer;
   background: transparent;
   padding: 5px 10px;
@@ -86,6 +86,7 @@ button {
     background-color 0.12s ease,
     border-color 0.12s ease,
     color 0.12s ease,
+    opacity 0.12s ease,
     box-shadow 0.12s ease;
 }
 

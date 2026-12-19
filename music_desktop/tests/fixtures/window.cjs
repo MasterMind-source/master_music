@@ -2882,6 +2882,20 @@ app.once("browser-window-created", (_event, win) => {
       const newThreadRow = `document.querySelector('[data-thread-id="${newThread}"]')`;
       await wait(`${newThreadRow}?.querySelector('.task-link').ariaCurrent === 'page' &&
         ${newThreadRow}.closest('.project-folder').querySelector('.project-heading button span').textContent === '第三项目'`);
+      // Verify project pin, reorder, and drag attributes on sidebar items.
+      assert.equal(await js(`${newThreadRow}.draggable && ${newThreadRow}.closest('.project-folder').querySelector('.project-heading').draggable`), true);
+      await js("document.querySelector('.project-folder:last-of-type .folder-menu summary').click()");
+      await click("置顶分组");
+      await wait("document.querySelector('.project-folder:first-of-type')?.dataset.pinned === 'true' && document.querySelector('.project-folder:first-of-type .project-heading button span').textContent === '第三项目'");
+      await js("document.querySelector('.project-folder:first-of-type .folder-menu summary').click()");
+      await click("取消置顶");
+      await wait("document.querySelector('.project-folder:last-of-type .project-heading button span')?.textContent === '第三项目'");
+      await js("document.querySelector('.project-folder:last-of-type .folder-menu summary').click()");
+      await click("上移分组");
+      await wait("[...document.querySelectorAll('.project-folder .project-heading button span')].map(s=>s.textContent)[1] === '第三项目'");
+      await js("document.querySelectorAll('.project-folder')[1].querySelector('.folder-menu summary').click()");
+      await click("下移分组");
+      await wait("document.querySelector('.project-folder:last-of-type .project-heading button span')?.textContent === '第三项目'");
       const songTitle = "归档中的曲名";
       await wait("!!document.querySelector('.edit-song:enabled')");
       await js("document.querySelector('.edit-song').click()");

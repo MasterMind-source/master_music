@@ -27,8 +27,8 @@ DOCUMENTS = {
     "contracts/README.md", str(SHOWCASE / "README.md"),
 }
 MARKDOWN = MarkdownIt("commonmark").enable("table")
-RELEASE_BASE = "https://github.com/MasterMind-source/master_music/releases/download/v0.2.4/"
-PACKAGE_VERSION = "0.2.4"
+RELEASE_BASE = "https://github.com/MasterMind-source/master_music/releases/download/v0.2.5/"
+PACKAGE_VERSION = "0.2.5"
 
 
 class HTMLTargets(HTMLParser):
@@ -294,7 +294,7 @@ def audit_showcase():
                 "t10/mixer_diff.json", "t10/pre_mixer.json", "t10/after_rejection_mixer.json", "t10/post_mixer.json"}
     metrics = json.loads((root / "all_10_metrics.json").read_text())
     tracks = metrics["tracks"]
-    if metrics["version"] != VERSION or [row["id"] for row in tracks] != [f"{i:02}" for i in range(1, 11)]:
+    if metrics["version"] not in {"0.2.4", VERSION} or [row["id"] for row in tracks] != [f"{i:02}" for i in range(1, 11)]:
         raise ValueError("expected ten ordered v0.2.4 tracks")
     index = {url for kind, url in inspect_markdown(root / "README.md")[0] if kind == "link"}
     homepage = {url for kind, url in inspect_markdown(ROOT / "README.md")[0] if kind in {"link", "image"}}

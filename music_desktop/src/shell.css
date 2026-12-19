@@ -6,13 +6,13 @@
 .window-location {flex:1;margin-left:8px;font-size:12px;color:var(--ink-faint)}
 .project-sidebar {
   display:flex;flex:none;flex-direction:column;min-height:0;padding:8px;
-  background:var(--bg-sidebar);border:1px solid var(--studio-line);border-radius:6px 0 0 6px;
+  background:var(--bg-sidebar);border:1px solid var(--studio-line);border-radius:10px 0 0 10px;
 }
 .project-sidebar[hidden] {display:none}
 .sidebar-actions {display:grid;gap:2px;flex:none}
 .sidebar-actions button,.open-example {
-  display:flex;align-items:center;gap:8px;padding:7px 8px;
-  width:100%;text-align:left;border-radius:6px;color:var(--ink);font-size:13px;
+  display:flex;align-items:center;gap:8px;padding:7px 9px;
+  width:100%;text-align:left;border-radius:8px;color:var(--ink);font-size:13px;
 }
 .sidebar-actions svg,.open-example svg,.project-heading svg,.quick-model svg {flex:none}
 .sidebar-actions button[aria-expanded=true] {background:var(--bg-hover)}
@@ -240,16 +240,17 @@
   width:auto;min-height:28px;padding:3px 9px;color:var(--ink-muted);white-space:nowrap;
 }
 .window-pane-button:is([aria-expanded=true],[aria-pressed=true]) {background:var(--line);color:var(--ink)}
-.desktop-shell>.work {--chat-width:736px;border:1px solid var(--studio-line);border-radius:6px;background:var(--bg-canvas)}
-.desktop-shell[data-compact=false]>.project-sidebar:not([hidden])+.work {border-left:0;border-radius:0 6px 6px 0}
-.work>header {height:49px;min-height:49px;padding-inline:18px;background:transparent}
-.work>header .thread-title {display:inline-flex;align-items:center;gap:10px;font-weight:500}
+.desktop-shell>.work {--chat-width:740px;border:1px solid var(--studio-line);border-radius:10px;background:var(--bg-canvas)}
+.desktop-shell[data-compact=false]>.project-sidebar:not([hidden])+.work {border-left:0;border-radius:0 10px 10px 0}
+.work>header {height:44px;min-height:44px;padding-inline:18px;background:transparent}
+.work>header .thread-title {display:inline-flex;align-items:center;gap:8px;font-weight:500;color:var(--ink-muted);font-size:12.5px}
 .thread-title svg {flex:none}
 .work>header .chat-menu {margin-left:auto}
-.thread-row {position:relative;padding:0 0 0 20px}
+.thread-row {position:relative;padding:0 0 0 18px;border-radius:8px;transition:background-color .12s ease,opacity .12s ease,box-shadow .12s ease}
 .thread-menu:not([open]) > div {display:none}
-.thread-row .task-link[aria-current=page] {background:var(--bg-hover);color:var(--ink)}
-.work>form,.work>form:focus-within {padding:12px 14px 10px;border:1px solid var(--line);border-radius:18px;background:var(--bg-canvas);box-shadow:0 2px 10px var(--shadow-light),0 8px 24px var(--shadow-light)}
+.thread-row .task-link {border-radius:8px;padding:6px 9px;font-weight:400}
+.thread-row .task-link[aria-current=page] {background:var(--bg-hover);color:var(--ink);font-weight:550}
+.work>form,.work>form:focus-within {padding:13px 16px 10px;border:1px solid var(--line);border-radius:20px;background:var(--bg-canvas);box-shadow:0 2px 10px var(--shadow-light),0 8px 24px var(--shadow-light)}
 .work>form:has(textarea:focus-visible) {border-color:var(--line-strong);box-shadow:0 2px 12px var(--shadow-light),0 10px 28px var(--shadow-medium)}
 .work>form textarea {display:block;height:auto;field-sizing:content;min-height:44px;max-height:min(156px,24vh);padding:2px 2px 8px;line-height:1.65}
 .work>form .queue-editor textarea {min-height:42px;max-height:64px;padding:4px 6px;border:1px solid var(--line-strong);border-radius:8px;background:var(--bg-canvas);font-size:13px}
@@ -296,7 +297,7 @@
 .desktop-shell[data-workspace-view=studio] > .work,
 .desktop-shell[data-workspace-view=chat] > .studio {display:none}
 .desktop-shell > .studio {
-  min-width:0;overflow:hidden;border:1px solid var(--studio-line);border-radius:6px;background:var(--bg-canvas);
+  min-width:0;overflow:hidden;border:1px solid var(--studio-line);border-radius:10px;background:var(--bg-canvas);
 }
 .desktop-shell[data-workspace-view=studio] > .studio {flex:1}
 .desktop-shell > .studio > header {min-height:47px;justify-content:flex-start;gap:8px;background:var(--bg-sidebar)}
@@ -1222,4 +1223,80 @@
   border-top:0;
   border-radius:4px;
   margin-block:-4px;
+}
+
+/* Codex-style sidebar polish, hover-reveal actions & drag-and-drop reorder */
+.project-heading {
+  border-radius:8px;
+  transition:background-color .12s ease,opacity .12s ease,box-shadow .12s ease;
+}
+.project-heading > button:first-child {
+  border-radius:8px;
+  gap:6px;
+  font-weight:500;
+  color:var(--ink);
+}
+.project-heading > button:first-child svg {color:var(--ink-faint)}
+.project-heading .pin-badge {
+  display:inline-flex;
+  align-items:center;
+  margin-left:auto;
+  padding-left:2px;
+  color:var(--ink-faint);
+  font-style:normal;
+}
+.project-heading .folder-quick-new,
+.project-heading .folder-menu,
+.thread-row > .thread-menu {
+  opacity:0;
+  transition:opacity .12s ease;
+}
+.project-heading:hover .folder-quick-new,
+.project-heading:focus-within .folder-quick-new,
+.project-heading:hover .folder-menu,
+.project-heading:focus-within .folder-menu,
+.project-heading .folder-menu[open],
+.thread-row:hover > .thread-menu,
+.thread-row:focus-within > .thread-menu,
+.thread-row > .thread-menu[open] {
+  opacity:1;
+}
+.project-folder[data-dragging=true],
+.thread-row[data-dragging=true] {
+  opacity:.42;
+}
+.project-heading[data-drop-position=before],
+.thread-row[data-drop-position=before] {
+  box-shadow:inset 0 2px 0 var(--accent);
+}
+.project-heading[data-drop-position=after],
+.thread-row[data-drop-position=after] {
+  box-shadow:inset 0 -2px 0 var(--accent);
+}
+.project-heading[data-drop-position=inside] {
+  background:var(--accent-soft);
+}
+.project-heading[draggable=true] > button:first-child:active,
+.thread-row[draggable=true] > .task-link:active {
+  cursor:grabbing;
+}
+
+/* Unified Codex-style surface radii & calm elevation */
+.window-bar > button {border-radius:7px}
+.window-bar .window-pane-button {border-radius:7px}
+.window-bar .edit-song {border-radius:7px;padding:3px 7px}
+.window-location:not(:empty)::after {content:"/";margin-left:8px;color:var(--line-strong)}
+.assistant {font-size:14px}
+.assistant ul,.assistant ol {padding-left:20px;margin:6px 0 10px}
+.assistant li {margin:3px 0}
+.assistant pre {border-radius:10px}
+.assistant > div > .reply-actions {opacity:.65;transition:opacity .14s ease}
+.assistant:is(:hover,:focus-within) > div > .reply-actions {opacity:1}
+.timeline,.song-overview,.section-lock-bar,.playback-strip {border-radius:10px}
+.thread-menu > div,.composer-tools,.model-panel,.skill-panel,.slash-menu,.transport-popover,.clip-context-menu {
+  border-radius:11px;
+  box-shadow:0 4px 16px var(--shadow-medium);
+}
+.model-settings,.run-panel,.song-info,.new-project-dialog,.shortcuts-dialog,.listen-dialog,.conversation-search,.workbench-dialog,.midi-import-dialog {
+  border-radius:14px;
 }

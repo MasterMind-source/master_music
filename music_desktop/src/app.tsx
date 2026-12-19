@@ -85,7 +85,7 @@ type QueuedMessage = {
   text: string;
   style: ReturnType<typeof resolveReplyStyle>;
 };
-type Project = { id: string; title: string; collapsed?: boolean };
+type Project = { id: string; title: string; collapsed?: boolean; pinned?: boolean };
 const defaultProject = { id: "default", title: "我的音乐" };
 const replyStyleKey = "music-reply-style";
 const workspaceKey = "music-workspace";
@@ -341,6 +341,129 @@ function App() {
   const legacySkillsChecked = useRef(false);
 
   const [renaming, setRenaming] = useState("");
+  const [sidebarDrag, setSidebarDrag] = useState<
+    | { kind: "project"; id: string }
+    | { kind: "thread"; id: string }
+  >();
+  const [sidebarDrop, setSidebarDrop] = useState<
+    | { kind: "project"; id: string; position: "before" | "after" | "inside" }
+    | { kind: "thread"; id: string; position: "before" | "after" }
+  >();
+  function clearSidebarDrag() {
+    setSidebarDrag(undefined);
+    setSidebarDrop(undefined);
+  }
+  function moveProject(sourceId: string, targetId: string, position: "before" | "after") {
+    if (sourceId === targetId) return;
+    setWorkspace((w) => {
+      const source = w.projects.find((p) => p.id === sourceId);
+      const target = w.projects.find((p) => p.id === targetId);
+      if (!source || !target) return w;
+      const rest = w.projects.filter((p) => p.id !== sourceId);
+      const idx = rest.findIndex((p) => p.id === targetId);
+      if (idx < 0) return w;
+      const moved: Project = { ...source, pinned: !!target.pinned };
+      const insertAt = position === "before" ? idx : idx + 1;
+      rest.splice(insertAt, 0, moved);
+      return { ...w, projects: rest };
+    });
+  }
+  function shiftProject(projectId: string, delta: -1 | 1) {
+    setWorkspace((w) => {
+      const current = w.projects.find((p) => p.id === projectId);
+      if (!current) return w;
+      const siblings = w.projects.filter((p) => !!p.pinned === !!current.pinned);
+      const idx = siblings.findIndex((p) => p.id === projectId);
+      const swap = siblings[idx + delta];
+      if (!swap) return w;
+      const ordered = [...w.projects];
+      const a = ordered.findIndex((p) => p.id === projectId);
+      const b = ordered.findIndex((p) => p.id === swap.id);
+      if (a < 0 || b < 0) return w;
+      [ordered[a], ordered[b]] = [ordered[b], ordered[a]];
+      return { ...w, projects: ordered };
+    });
+  }
+  function togglePinProject(projectId: string) {
+    setWorkspace((w) => ({
+      ...w,
+      projects: w.projects.map((p) => (p.id === projectId ? { ...p, pinned: !p.pinned } : p)),
+    }));
+  }
+  function deleteProject(projectId: string) {
+    if (projectId === defaultProject.id) return;
+    setWorkspace((w) => {
+      const fallbackId = w.projects.find((p) => p.id !== projectId)?.id ?? defaultProject.id;
+      return {
+        ...w,
+        projects: w.projects.filter((p) => p.id !== projectId),
+        tasks: w.tasks.map((t) => (t.projectId === projectId ? { ...t, projectId: fallbackId } : t)),
+      };
+    });
+  }
+  function moveThread(sourceId: string, targetId: string, position: "before" | "after") {
+    if (sourceId === targetId) return;
+    setWorkspace((w) => {
+      const source = w.tasks.find((t) => t.id === sourceId);
+      const target = w.tasks.find((t) => t.id === targetId);
+      if (!source || !target || source.archived || target.archived) return w;
+      const rest = w.tasks.filter((t) => t.id !== sourceId);
+      const idx = rest.findIndex((t) => t.id === targetId);
+      if (idx < 0) return w;
+      const moved: Task = {
+        ...source,
+        placeholder: false,
+        pinned: !!target.pinned,
+        projectId: target.pinned ? source.projectId : target.projectId,
+      };
+      const insertAt = position === "before" ? idx : idx + 1;
+      rest.splice(insertAt, 0, moved);
+      return {
+        ...w,
+        tasks: rest,
+        projects: target.pinned
+          ? w.projects
+          : w.projects.map((p) => (p.id === target.projectId ? { ...p, collapsed: false } : p)),
+      };
+    });
+  }
+  function moveThreadToProject(sourceId: string, projectId: string) {
+    setWorkspace((w) => {
+      const source = w.tasks.find((t) => t.id === sourceId);
+      if (!source || source.archived) return w;
+      const moved: Task = { ...source, placeholder: false, pinned: false, projectId };
+      const rest = w.tasks.filter((t) => t.id !== sourceId);
+      const firstInTarget = rest.findIndex((t) => t.projectId === projectId && !t.archived && !t.pinned);
+      if (firstInTarget >= 0) rest.splice(firstInTarget, 0, moved);
+      else rest.push(moved);
+      return {
+        ...w,
+        tasks: rest,
+        projects: w.projects.map((p) => (p.id === projectId ? { ...p, collapsed: false } : p)),
+      };
+    });
+  }
+  function shiftThread(threadId: string, delta: -1 | 1) {
+    setWorkspace((w) => {
+      const current = w.tasks.find((t) => t.id === threadId);
+      if (!current || current.archived) return w;
+      const siblings = w.tasks.filter((t) =>
+        !t.archived &&
+        !!t.pinned === !!current.pinned &&
+        (current.pinned || t.projectId === current.projectId) &&
+        (!t.placeholder || t.id === w.active || !canRestoreBlueprint(t)),
+      );
+      const idx = siblings.findIndex((t) => t.id === threadId);
+      const swap = siblings[idx + delta];
+      if (!swap) return w;
+      const ordered = [...w.tasks];
+      const a = ordered.findIndex((t) => t.id === threadId);
+      const b = ordered.findIndex((t) => t.id === swap.id);
+      if (a < 0 || b < 0) return w;
+      [ordered[a], ordered[b]] = [ordered[b], ordered[a]];
+      return { ...w, tasks: ordered };
+    });
+  }
   const [copyFeedback, setCopyFeedback] = useState("");
   const copyTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   useEffect(() => () => clearTimeout(copyTimer.current), []);
@@ -1606,8 +1729,56 @@ function App() {
   }
   function threadRow(thread: Task) {
     const title = threadLabel(thread, thread.id === task.id ? activeSummary : undefined);
+    const siblings = thread.archived ? [] : tasks.filter((t) =>
+      !t.archived &&
+      !!t.pinned === !!thread.pinned &&
+      (thread.pinned || t.projectId === thread.projectId) &&
+      (!t.placeholder || t.id === task.id || !canRestoreBlueprint(t)),
+    );
+    const siblingIndex = siblings.findIndex((t) => t.id === thread.id);
+    const dropPos = sidebarDrop?.kind === "thread" && sidebarDrop.id === thread.id ? sidebarDrop.position : undefined;
+    const isDragging = sidebarDrag?.kind === "thread" && sidebarDrag.id === thread.id;
     return (
-      <div className="thread-row" key={thread.id} data-thread-id={thread.id}>
+      <div
+        className="thread-row"
+        key={thread.id}
+        data-thread-id={thread.id}
+        data-dragging={isDragging || undefined}
+        data-drop-position={dropPos}
+        draggable={!locked && !thread.archived && renaming !== thread.id}
+        onDragStart={(e) => {
+          if (locked || thread.archived || renaming === thread.id) return;
+          e.stopPropagation();
+          setSidebarDrag({ kind: "thread", id: thread.id });
+          e.dataTransfer.effectAllowed = "move";
+          e.dataTransfer.setData("text/plain", "thread:" + thread.id);
+        }}
+        onDragOver={(e) => {
+          if (thread.archived || sidebarDrag?.kind !== "thread" || sidebarDrag.id === thread.id) return;
+          e.preventDefault();
+          e.stopPropagation();
+          e.dataTransfer.dropEffect = "move";
+          const rect = e.currentTarget.getBoundingClientRect();
+          const position = e.clientY < rect.top + rect.height / 2 ? "before" : "after";
+          setSidebarDrop({ kind: "thread", id: thread.id, position });
+        }}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null) &&
+              sidebarDrop?.kind === "thread" && sidebarDrop.id === thread.id) {
+            setSidebarDrop(undefined);
+          }
+        }}
+        onDrop={(e) => {
+          if (thread.archived || sidebarDrag?.kind !== "thread" || sidebarDrag.id === thread.id) return;
+          e.preventDefault();
+          e.stopPropagation();
+          const rect = e.currentTarget.getBoundingClientRect();
+          const position = e.clientY < rect.top + rect.height / 2 ? "before" : "after";
+          moveThread(sidebarDrag.id, thread.id, position);
+          clearSidebarDrag();
+        }}
+        onDragEnd={clearSidebarDrag}
+      >
         {renaming === thread.id ? (
           renameField(thread.id, title, (title) =>
             setTasks((all) =>
@@ -1619,7 +1790,13 @@ function App() {
             className="task-link"
             aria-current={task.id === thread.id ? "page" : undefined}
             disabled={locked}
+            title={thread.archived ? title : `${title}（拖动可排序，双击改名）`}
             onClick={() => selectConversation(thread.id)}
+            onDoubleClick={(e) => {
+              if (locked || thread.archived) return;
+              e.preventDefault();
+              setRenaming(thread.id);
+            }}
           >
             {title}
             {task.id !== thread.id &&
@@ -1667,6 +1844,22 @@ function App() {
                 >
                   {thread.pinned ? "取消置顶" : "置顶"}
                 </button>
+                {siblings.length > 1 && (
+                  <>
+                    <button
+                      disabled={locked || siblingIndex <= 0}
+                      onClick={() => shiftThread(thread.id, -1)}
+                    >
+                      上移对话
+                    </button>
+                    <button
+                      disabled={locked || siblingIndex < 0 || siblingIndex >= siblings.length - 1}
+                      onClick={() => shiftThread(thread.id, 1)}
+                    >
+                      下移对话
+                    </button>
+                  </>
+                )}
                 <button
                   disabled={
                     locked ||
@@ -1918,9 +2111,68 @@ function App() {
           </div>
           <div className="project-list">
             {exampleButton}
-            {projects.map((project) => (
-              <section key={project.id} className="project-folder" data-project-id={project.id}>
-                <div className="project-heading">
+            {[...projects.filter((p) => p.pinned), ...projects.filter((p) => !p.pinned)].map((project) => {
+              const groupSiblings = projects.filter((p) => !!p.pinned === !!project.pinned);
+              const groupIndex = groupSiblings.findIndex((p) => p.id === project.id);
+              const projectDrop = sidebarDrop?.kind === "project" && sidebarDrop.id === project.id ? sidebarDrop.position : undefined;
+              const isProjectDragging = sidebarDrag?.kind === "project" && sidebarDrag.id === project.id;
+              return (
+              <section
+                key={project.id}
+                className="project-folder"
+                data-project-id={project.id}
+                data-pinned={project.pinned || undefined}
+                data-dragging={isProjectDragging || undefined}
+              >
+                <div
+                  className="project-heading"
+                  data-drop-position={projectDrop}
+                  draggable={!locked && renaming !== project.id}
+                  onDragStart={(e) => {
+                    if (locked || renaming === project.id) return;
+                    e.stopPropagation();
+                    setSidebarDrag({ kind: "project", id: project.id });
+                    e.dataTransfer.effectAllowed = "move";
+                    e.dataTransfer.setData("text/plain", "project:" + project.id);
+                  }}
+                  onDragOver={(e) => {
+                    if (!sidebarDrag) return;
+                    if (sidebarDrag.kind === "project") {
+                      if (sidebarDrag.id === project.id) return;
+                      e.preventDefault();
+                      e.stopPropagation();
+                      e.dataTransfer.dropEffect = "move";
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      const position = e.clientY < rect.top + rect.height / 2 ? "before" : "after";
+                      setSidebarDrop({ kind: "project", id: project.id, position });
+                    } else if (sidebarDrag.kind === "thread") {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      e.dataTransfer.dropEffect = "move";
+                      setSidebarDrop({ kind: "project", id: project.id, position: "inside" });
+                    }
+                  }}
+                  onDragLeave={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node | null) &&
+                        sidebarDrop?.kind === "project" && sidebarDrop.id === project.id) {
+                      setSidebarDrop(undefined);
+                    }
+                  }}
+                  onDrop={(e) => {
+                    if (!sidebarDrag) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (sidebarDrag.kind === "project" && sidebarDrag.id !== project.id) {
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      const position = e.clientY < rect.top + rect.height / 2 ? "before" : "after";
+                      moveProject(sidebarDrag.id, project.id, position);
+                    } else if (sidebarDrag.kind === "thread") {
+                      moveThreadToProject(sidebarDrag.id, project.id);
+                    }
+                    clearSidebarDrag();
+                  }}
+                  onDragEnd={clearSidebarDrag}
+                >
                   {renaming === project.id ? (
                     renameField(project.id, project.title, (title) =>
                       setWorkspace((w) => ({
@@ -1933,6 +2185,7 @@ function App() {
                   ) : (
                     <button
                       aria-expanded={!project.collapsed}
+                      title={`${project.title}（拖动可排序，双击改名）`}
                       onClick={() =>
                         setWorkspace((w) => ({
                           ...w,
@@ -1943,11 +2196,20 @@ function App() {
                           ),
                         }))
                       }
+                      onDoubleClick={(e) => {
+                        if (locked) return;
+                        e.preventDefault();
+                        setRenaming(project.id);
+                      }}
                     >
-                      <Icon name={project.collapsed ? "next" : "down"} size={13}/><span>{project.title}</span>
+                      <Icon name={project.collapsed ? "next" : "down"} size={12}/>
+                      <Icon name="folder" size={14}/>
+                      <span>{project.title}</span>
+                      {project.pinned && <i className="pin-badge" aria-label="已置顶"><Icon name="pin" size={11}/></i>}
                     </button>
                   )}
                   <button
+                    className="folder-quick-new"
                     aria-label={project.title + " · 新建曲目"}
                     title="新建曲目"
                     disabled={locked}
@@ -1962,7 +2224,21 @@ function App() {
                       menu.querySelector("summary")?.focus();
                     }}>
                       <button disabled={locked} onClick={()=>void newChat(project.id)}>在此分组新建曲目</button>
+                      <button disabled={locked} onClick={()=>togglePinProject(project.id)}>{project.pinned ? "取消置顶" : "置顶分组"}</button>
+                      {groupSiblings.length > 1 && (
+                        <>
+                          <button disabled={locked || groupIndex <= 0} onClick={()=>shiftProject(project.id, -1)}>上移分组</button>
+                          <button disabled={locked || groupIndex < 0 || groupIndex >= groupSiblings.length - 1} onClick={()=>shiftProject(project.id, 1)}>下移分组</button>
+                        </>
+                      )}
                       <button disabled={locked} onClick={()=>setRenaming(project.id)}>重命名分组</button>
+                      {project.id !== defaultProject.id && (
+                        <button disabled={locked} onClick={() => {
+                          const count = tasks.filter((t) => t.projectId === project.id && !t.archived).length;
+                          if (count > 0 && !window.confirm(`删除分组「${project.title}」？组内 ${count} 个对话将移回默认分组。`)) return;
+                          deleteProject(project.id);
+                        }}>删除分组</button>
+                      )}
                     </div></details>
                 </div>
                 {!project.collapsed &&
@@ -1973,7 +2249,8 @@ function App() {
                     )
                     .map(threadRow)}
               </section>
-            ))}
+              );
+            })}
             {tasks.some(t => t.archived) && <details>
               <summary>已归档对话</summary>
               {tasks.filter(t => t.archived).map(threadRow)}

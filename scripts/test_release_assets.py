@@ -89,7 +89,7 @@ class ReleaseTests(unittest.TestCase):
         with patch.object(release, "output", return_value=commit) as git, patch.object(release, "api") as api:
             api.side_effect = [run, tag, {"object": dict(type="commit", sha=commit)}]
             release.verify_source(self.lock)
-            self.assertEqual(git.call_args.args[-1], "refs/tags/v0.2.4^{commit}")
+            self.assertEqual(git.call_args.args[-1], f"refs/tags/{release.TAG}^{{commit}}")
             for change in [dict(run_attempt=1), dict(conclusion="failure"), dict(head_sha="c" * 40),
                            dict(event="pull_request"), dict(path=".github/workflows/other.yml")]:
                 api.side_effect = [run | change]
@@ -117,7 +117,7 @@ class ReleaseTests(unittest.TestCase):
         meta = dict(id=1, expired=False, name="release-2-windows",
                     workflow_run=dict(id=10, head_sha=os.environ["GITHUB_SHA"]))
         name = release.FILES["windows"]
-        manifest = dict(version="0.2.4", appId="MasterMusic.Desktop", architecture="x64",
+        manifest = dict(version=release.VERSION, appId="MasterMusic.Desktop", architecture="x64",
                         sha256=self.lock["windows_sha256"], installer=name, runtimeManifestSha256="c" * 64)
 
         def api(resource, destination=None):
@@ -141,19 +141,19 @@ class ReleaseTests(unittest.TestCase):
                 release.download(self.lock, "windows", dest)
 
     def test_internal_package_metadata(self):
-        for version, arch in [("0.2.4", 0x0100000c), ("0.2.2", 0x0100000c), ("0.2.4", 0x01000007)]:
+        for version, arch in [(release.VERSION, 0x0100000c), ("0.2.2", 0x0100000c), (release.VERSION, 0x01000007)]:
             with ZipFile(self.folder / release.FILES["macos"], "w") as archive:
                 info = dict(CFBundleVersion=version, CFBundleShortVersionString=version,
                             CFBundleExecutable="master-music-desktop")
                 archive.writestr("Master Music.app/Contents/Info.plist", plistlib.dumps(info))
                 archive.writestr("Master Music.app/Contents/MacOS/master-music-desktop",
                                  struct.pack("<II", 0xfeedfacf, arch))
-            if version == "0.2.4" and arch == 0x0100000c:
+            if version == release.VERSION and arch == 0x0100000c:
                 release.check_package("macos", self.folder)
             else:
                 with self.assertRaises(ValueError):
                     release.check_package("macos", self.folder)
-        with patch.object(release, "output", side_effect=["master-music-desktop", "0.2.4", "arm64",
+        with patch.object(release, "output", side_effect=["master-music-desktop", release.VERSION, "arm64",
                                                          "master-music-desktop 0.2.2 1.fc43 x86_64"]):
             for key in ["debian", "fedora"]:
                 with self.assertRaises(ValueError):
