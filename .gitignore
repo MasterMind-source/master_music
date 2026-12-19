@@ -28,3 +28,19 @@ music_engine/wave0/
 host_pi_snapshots/
 
 /music_desktop/out/
+
+# Local process docs, experiment/test reports, audits, handoffs & research memos (do not push to GitHub)
+research/
+**/docs/experiments/
+**/docs/reviews/
+**/docs/adr/
+docs/reports/
+docs/handoff/
+docs/scratch/
+**/DEVELOPMENT_HANDOFF.md
+**/DEVELOPMENT_WORKFLOW.md
+**/WORK_STATE.md
+**/*ACCEPTANCE_REPORT*.md
+**/*_TEST_REPORT*.md
+**/*_EVAL_REPORT*.md
+**/*_AUDIT*.md
