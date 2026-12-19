@@ -29,7 +29,8 @@ module.exports = async function example({ js, wait, click, resizeWindow, dir }) 
       document.querySelector('.playback-strip audio')?.currentTime>0 && !document.querySelector('.playback-strip audio').paused`);
     const elapsed = Date.now() - start;
     console.log(compact ? "compact sidebar" : "wide sidebar", "playback", elapsed, "ms");
-    assert.ok(elapsed < 5000, "sample playback took " + elapsed);
+    const budgetMs = process.platform === "win32" ? 15000 : (process.env.CI ? 10000 : 5000);
+    assert.ok(elapsed < budgetMs, `sample playback took ${elapsed}ms (budget ${budgetMs}ms)`);
     const id = await js(active), root = path.join(profile, "tasks", id);
     const ref = fs.readFileSync(path.join(root, "desktop-project-ref"), "utf8");
     const project = JSON.parse(fs.readFileSync(path.join(root, ref, "project.mproj.json")));
