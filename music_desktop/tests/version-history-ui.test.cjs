@@ -77,8 +77,9 @@ test("historical audition uses only its own audio and verifies the returned vers
 test("real song titles survive blank and default names while old prompt labels drop away", () => {
   const name = "一首比旧版首条消息截断长度更长的曲名 · 回到海边";
   assert.equal(projectTitle(" 我的创作 ", "\n", " " + name), name);
+  assert.equal(projectTitle("Untitled", " untitled ", name), name);
   assert.equal(projectTitle(name, "旧标题"), name);
-  assert.equal(projectTitle(undefined, "", "我的创作"), undefined);
+  assert.equal(projectTitle(undefined, "", "我的创作", "Untitled"), undefined);
 
   const first = "这是一条以前会被截断并当成工程名称显示的创作指令";
   assert.equal(conversationLabel(first.slice(0, 22), first), undefined);

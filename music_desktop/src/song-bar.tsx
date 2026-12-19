@@ -7,12 +7,24 @@ const themes: Record<Theme, string> = { light: "极简", dark: "深炭", eyecare
 
 export function ThemePicker() {
   const theme = useTheme();
-  return <div className="theme-picker" role="group" aria-label="外观主题">
-    {(Object.keys(themes) as Theme[]).map(key =>
-      <button key={key} data-palette={key} aria-pressed={theme === key}
-        onClick={() => void window.desktop.setTheme(key).catch(() => window.alert("主题未保存，请检查应用目录。"))}>
-        {themes[key]}
-      </button>)}
+  const popover = useRef<HTMLDivElement>(null);
+  return <div className="theme-menu">
+    <button type="button" className="window-pane-button theme-trigger" popoverTarget="theme-popover"
+      aria-label={`外观主题：${themes[theme] ?? "极简"}`} title="切换外观主题">
+      <span>{themes[theme] ?? "极简"}</span>
+      <Icon name="down" size={11}/>
+    </button>
+    <div id="theme-popover" ref={popover} popover="auto" className="theme-picker" role="group" aria-label="外观主题">
+      {(Object.keys(themes) as Theme[]).map(key =>
+        <button key={key} type="button" data-palette={key} aria-pressed={theme === key}
+          onClick={() => {
+            popover.current?.hidePopover?.();
+            void window.desktop.setTheme(key).catch(() => window.alert("主题未保存，请检查应用目录。"));
+          }}>
+          <span>{themes[key]}</span>
+          {theme === key && <Icon name="check" size={13}/>}
+        </button>)}
+    </div>
   </div>;
 }
 

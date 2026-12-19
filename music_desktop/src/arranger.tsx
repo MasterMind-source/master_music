@@ -54,6 +54,10 @@ const MAX_ZOOM = 80;
 const BASE_MIN_ZOOM = 0.25;
 const ABS_MIN_ZOOM = 0.05;
 const ZOOM_STEP_RATIO = 1.25;
+const rollRatioKey = "music-piano-roll-ratio";
+const defaultRollRatio = 0.56;
+const minRollHeight = 240;
+const minTimelineHeight = 140;
 
 function clampZoom(value: number, minZoom: number): number {
   if (!Number.isFinite(value)) return 18;
@@ -160,6 +164,7 @@ export function Arranger({
   optimization,
   referenceOpen,
   onReference,
+  dockHandle,
   renderReferenceDock,
 }: {
   id: string;
@@ -179,6 +184,7 @@ export function Arranger({
   optimization: ReturnType<typeof useMixOptimization>;
   referenceOpen: boolean;
   onReference: (trigger: HTMLButtonElement) => void;
+  dockHandle?: ReactNode;
   renderReferenceDock?: (props: Pick<ComponentProps<typeof ReferenceSetup>,
     "audio" | "stemAudio" | "revision" | "isEmptyProject" | "renderRange" | "renderSeconds" | "onPlay" | "onImported" | "onSaved">) => ReactNode;
 }) {
@@ -522,6 +528,41 @@ export function Arranger({
     }
   }
   const viewport = useRef<HTMLDivElement>(null);
+  const arrangerRef = useRef<HTMLElement>(null);
+  const moreTriggerRef = useRef<HTMLButtonElement>(null);
+  const moreMenuRef = useRef<HTMLDivElement>(null);
+  const rollGrab = useRef(0);
+  const [arrangerHeight, setArrangerHeight] = useState(640);
+  const [rollRatio, setRollRatio] = useState(() => {
+    try {
+      const parsed = Number(localStorage.getItem(rollRatioKey));
+      return Number.isFinite(parsed) && parsed >= 0.2 && parsed <= 0.78 ? parsed : defaultRollRatio;
+    } catch {
+      return defaultRollRatio;
+    }
+  });
+  useEffect(() => {
+    try { localStorage.setItem(rollRatioKey, String(rollRatio)); } catch {}
+  }, [rollRatio]);
+  useEffect(() => {
+    const el = arrangerRef.current;
+    if (!el) return;
+    const measure = () => setArrangerHeight(el.clientHeight || 640);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+  const maxRollHeight = Math.max(minRollHeight, arrangerHeight - minTimelineHeight - 100);
+  const constrainRoll = (height: number) => Math.max(minRollHeight, Math.min(height, maxRollHeight));
+  const effectiveRollHeight = constrainRoll(Math.round(arrangerHeight * rollRatio));
+  function resizeRoll(height: number) {
+    const clamped = constrainRoll(height);
+    if (arrangerHeight > 0) setRollRatio(clamped / arrangerHeight);
+  }
+  function closeMoreMenu() {
+    moreMenuRef.current?.hidePopover?.();
+  }
   const trackHeadersRef = useRef<HTMLDivElement>(null);
   const pendingScrollBeat = useRef<number | null>(null);
   useEffect(() => {
@@ -1840,417 +1881,479 @@ export function Arranger({
   return (
     <>
     <section
+      ref={arrangerRef}
       className="arranger"
       aria-busy={busy}
       data-daw-menu={clipMenu || popover || menu ? "" : undefined}
+      style={{ ["--roll-height" as string]: `${effectiveRollHeight}px` }}
     >
       <div className="bar">
-        <div className="history-controls" role="group" aria-label="编辑历史" title={`工程 r${rev}`}>
-          <button
-            type="button"
-            aria-label="撤销"
-            title="撤回上一步 (Ctrl/⌘+Z)"
-            disabled={busy || (!history?.undo && !history?.undo_group_id)}
-            onClick={() => stepHistory("undo")}
-          >
-            <Icon name="undo" size={15} />
-            <span className="sr-only">撤销</span>
-          </button>
-          <button
-            type="button"
-            aria-label="重做"
-            title="前进到下一步 (Ctrl/⌘+Shift+Z / Ctrl+Y)"
-            disabled={busy || (!history?.redo && !history?.redo_group_id)}
-            onClick={() => stepHistory("redo")}
-          >
-            <Icon name="redo" size={15} />
-            <span className="sr-only">重做</span>
-          </button>
-        </div>
-        <button
-          className="transport-play"
-          aria-pressed={playing}
-          disabled={
-            !timeline || rendering || switching || (selectedOnly && !scopeTrack && !playing && !currentMix)
-          }
-          onClick={togglePlay}
-        >
-          {playing ? "停止" : "▶ 播放"}
-        </button>
-        <div className="playback-scope" role="group" aria-label="试听范围">
-          {["全曲", "仅选中轨"].map((label, i) => (
+        <div className="bar-row bar-primary">
+          <div className="history-controls" role="group" aria-label="编辑历史" title={`工程 r${rev}`}>
             <button
-              key={label}
-              disabled={rendering}
-              aria-pressed={selectedOnly === !!i}
-              onClick={() => {
-                if (side) clearPlayback();
-                if (selectedOnly !== !!i) {
-                  audio.current?.pause();
-                  setMissing([]);
-                  setSelectedOnly(!!i);
-                }
-              }}
+              type="button"
+              aria-label="撤销"
+              title="撤回上一步 (Ctrl/⌘+Z)"
+              disabled={busy || (!history?.undo && !history?.undo_group_id)}
+              onClick={() => stepHistory("undo")}
             >
-              {label}
+              <Icon name="undo" size={15} />
+              <span className="sr-only">撤销</span>
             </button>
-          ))}
-        </div>
-        <button data-mixer-trigger aria-expanded={mixer} aria-controls={mixer ? "mixer-dock" : undefined}
-          onClick={() => { setPopover(undefined); onMixer(!mixer); }}>
-          调音台
-        </button>
-        {(rendering || playback) && <span className="transport-playback-state" role="status">
-          {rendering ? "正在渲染" :
-            playback?.trackName && playback.revision === rev && (current || playing)
-              ? `单轨「${playback.trackName}」` :
-            !current ? "试听待刷新" :
-            side ? (side === "before" ? "优化前" : "优化后") :
-            playback?.variant === "original" ? "原版" : playback?.variant === "candidate" ? "候选" :
-            "主混音"}
-        </span>}
-        {rendering && (
-          <button onClick={() => window.desktop.cancelPreview(id)}>
-            取消渲染
-          </button>
-        )}
-        <div className="loop-control" data-active={transport.loop}>
-          <button
-            aria-pressed={transport.loop}
-            aria-describedby="loop-range"
-            onClick={() => setTransport({ ...transport, loop: !transport.loop })}
-          >
-            循环
-          </button>
-          <span id="loop-range">{transport.loop ? "● " : ""}{barSpan(transport.range[0] - 1, transport.range[1])}</span>
-        </div>
-        <code>
-          {headBar + 1}.
-          {timeline
-            ? Math.floor(
-                ((head - barBeat(timeline, headBar)) *
-                  (timeline.meter_map?.filter((m) => m.beat <= head).at(-1)
-                    ?.denominator ?? timeline.denominator)) /
-                  4,
-              ) + 1
-            : 1}
-        </code>
-        <span className="transport-range">
-          第{" "}
-          <input
-            type="number"
-            aria-label="试听起始小节"
-            min={1}
-            max={transport.range[1]}
-            value={transport.range[0]}
-            onChange={(e) => {
-              const a = e.target.valueAsNumber;
-              if (Number.isSafeInteger(a))
-                setAuditionRange([
-                    Math.max(1, Math.min(a, transport.range[1])),
-                    transport.range[1],
-                ]);
-            }}
-          />
-          –{" "}
-          <input
-            type="number"
-            aria-label="试听结束小节"
-            min={transport.range[0]}
-            value={transport.range[1]}
-            onChange={(e) => {
-              const b = e.target.valueAsNumber;
-              if (Number.isSafeInteger(b))
-                setAuditionRange([transport.range[0], Math.max(transport.range[0], b)]);
-            }}
-          />{" "}
-          小节
-          <button
-            disabled={!timeline}
-            onClick={() => {
-              if (timeline)
-                setAuditionRange([
-                    1,
-                    barAt(timeline, Math.max(0, songEnd - 0.00001)) + 1,
-                ]);
-            }}
-          >
-            全曲范围
-          </button>
-        </span>
-        <div className="transport-popover-anchor">
-          <button
-            disabled={busy || !timeline || !velocityTrack}
-            title={velocityTrack ? "调整当前小节范围内的音符" : "先选择一条乐器轨"}
-            aria-expanded={popover === "velocity"}
-            onClick={() => setPopover(popover === "velocity" ? undefined : "velocity")}
-          >
-            选区力度
-          </button>
-          {popover === "velocity" && velocityTrack && (
-            <form className="transport-popover" aria-label="调整选区力度" onSubmit={(event) => {
-              event.preventDefault();
-              adjustSelectedVelocity(Number(new FormData(event.currentTarget).get("velocityDelta")));
-            }}>
-              <small>{velocityTrack.name} · {barSpan(transport.range[0] - 1, transport.range[1])}</small>
-              <label>
-                力度增减
-                <input name="velocityDelta" type="number" min="-126" max="126" step="1" defaultValue={-5} required />
-              </label>
-              <button disabled={busy}>应用</button>
-            </form>
-          )}
-        </div>
-        {optimization.trigger(() => onMixer(true), targets)}
-        {listenControls}
-        <button type="button" data-reference-trigger disabled={busy || rendering} aria-expanded={referenceOpen}
-          aria-controls={referenceOpen ? "reference-dock" : undefined} onClick={event => {
-            setPopover(undefined);
-            onReference(event.currentTarget);
-          }}>
-          参考曲
-        </button>
-        <div className="transport-popover-anchor">
-          <button
-            disabled={busy || rendering || !bassTrack || transport.range[1] - transport.range[0] >= 8}
-            title={bassTrack ? "根据和弦生成选区候选（最多 8 小节）" : "先选中一条已绑定音色的贝斯轨"}
-            aria-expanded={popover === "bass"}
-            onClick={() => setPopover(popover === "bass" ? undefined : "bass")}
-          >
-            重编贝斯
-          </button>
-          {popover === "bass" && bassTrack && (
-            <form className="transport-popover bass-popover" aria-label="生成贝斯候选" onSubmit={(event) => {
-              event.preventDefault();
-              if (bassReferenceId) {
-                if (validReference && bassReference) void generateBassPreview([], {
-                  bundle_id: bassReference.bundle_id, start_bar: Number(bassReferenceStart) - 1,
-                  calibration_revision: bassReference.calibration_revision,
-                });
-                return;
-              }
-              const text = String(new FormData(event.currentTarget).get("chords") ?? "").trim();
-              void generateBassPreview(text ? text.split(/[\s,，]+/u) : []);
-            }}>
-              <small>{bassTrack.name} · {barSpan(transport.range[0] - 1, transport.range[1])}</small>
-              <label>
-                和声来源
-                <select value={bassReferenceId} onChange={event => {
-                  setBassReferenceId(event.currentTarget.value);
-                  setBassReferenceStart("1");
-                }}>
-                  <option value="">编曲蓝图或手填和弦</option>
-                  {bassReferenceId && !bassReference && <option value={bassReferenceId} disabled>已选参考暂不可用</option>}
-                  {bassReferences?.map(reference => (
-                    <option key={reference.bundle_id} value={reference.bundle_id}>
-                      {reference.name} · {sourceTimeSpan(reference.analyzed_range_seconds)} · {reference.source_sha256.slice(0, 8)}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              {bassReferencesFailed && <small>参考资产列表加载失败，重新打开可重试。</small>}
-              {!bassReferencesFailed && !bassReferences && <small>正在读取参考资产…</small>}
-              {bassReferences?.length === 0 && <small>可从「参考曲」分析音频、校准并保存和弦。</small>}
-              {bassReference && (
-                <>
-                  <label>
-                    参考起始小节
-                    <input type="number" min="1" max={Math.max(1, bassReference.last_bar - transport.range[1] + transport.range[0])}
-                      required value={bassReferenceStart} onChange={event => setBassReferenceStart(event.currentTarget.value)} />
-                  </label>
-                  <small>{validReference
-                    ? `参考第 ${bassReferenceStart}–${referenceLast} 小节，每小节映射一个和弦。`
-                    : `选区需要连续的参考和弦。可用范围 ${bassReference.usable_bar_ranges.slice(0, 6)
-                      .map(({ start_bar, end_bar }) => barSpan(start_bar, end_bar)).join("、")}${bassReference.usable_bar_ranges.length > 6 ? "等" : ""}。`}</small>
-                  {!validReference && fittingReferenceRanges.length > 0 && <div className="reference-range-choices">
-                    {fittingReferenceRanges.slice(0, 3).map(({ start_bar }) => <button type="button" key={start_bar}
-                      onClick={() => setBassReferenceStart(String(start_bar + 1))}>从第 {start_bar + 1} 小节开始</button>)}
-                  </div>}
-                  {!validReference && !fittingReferenceRanges.length && <small>可缩短工程选区，或更换和声来源。</small>}
-                </>
-              )}
-              {!bassReferenceId && (
-                <>
-                  <label>
-                    和弦
-                    <input name="chords" type="text" placeholder="Am F C G" maxLength={255}
-                      value={bassChords} onChange={event => setBassChords(event.currentTarget.value)} />
-                  </label>
-                  <small>每小节一个，循环使用。留空沿用编曲蓝图的和弦。</small>
-                </>
-              )}
-              <button disabled={busy || rendering || (!!bassReferenceId && !validReference)}>生成候选</button>
-            </form>
-          )}
-        </div>
-        <div className="transport-popover-anchor">
-          <button
-            className="bpm-pill"
-            disabled={!timeline}
-            aria-expanded={popover === "timeline"}
-            onClick={() =>
-              setPopover(popover === "timeline" ? undefined : "timeline")
-            }
-          >
-            {timeline
-              ? `${timeline.bpm} BPM · ${timeline.numerator}/${timeline.denominator}`
-              : "120 BPM · 4/4"}
-          </button>
-          {popover === "timeline" && timeline && (
-            <form
-              className="transport-popover"
-              onSubmit={(e) => {
-                e.preventDefault();
-                const data = new FormData(e.currentTarget);
-                void act(async () => {
-                  await window.desktop.setTimeline(
-                    id,
-                    Number(data.get("bpm")),
-                    Number(data.get("numerator")),
-                    Number(data.get("denominator")),
-                    rev,
-                  );
-                  if (alive.current) setPopover(undefined);
-                });
-              }}
+            <button
+              type="button"
+              aria-label="重做"
+              title="前进到下一步 (Ctrl/⌘+Shift+Z / Ctrl+Y)"
+              disabled={busy || (!history?.redo && !history?.redo_group_id)}
+              onClick={() => stepHistory("redo")}
             >
-              <label>
-                BPM{" "}
-                <input
-                  name="bpm"
-                  type="number"
-                  min="20"
-                  max="300"
-                  step="any"
-                  defaultValue={timeline.bpm}
-                  required
-                />
-              </label>
-              <label>
-                拍号{" "}
-                <input
-                  name="numerator"
-                  aria-label="拍号分子"
-                  type="number"
-                  min="1"
-                  max="32"
-                  defaultValue={timeline.numerator}
-                  required
-                />
-              </label>
-              <select
-                name="denominator"
-                aria-label="拍号分母"
-                defaultValue={timeline.denominator}
-              >
-                {[1, 2, 4, 8, 16, 32].map((n) => (
-                  <option key={n}>{n}</option>
-                ))}
-              </select>
-              <button disabled={busy}>应用</button>
-            </form>
-          )}
-        </div>
-        <select
-          aria-label="时间线吸附"
-          value={snapMode}
-          onChange={(e) => setSnapMode(e.target.value as Snap)}
-        >
-          <option value="bar">1 小节</option>
-          <option value="beat">1 拍</option>
-          <option value="quarter">1/4 拍</option>
-          <option value="off">关闭</option>
-        </select>
-        <button
-          disabled={busy || !timeline}
-          onClick={() =>
-            importSample(
-              lane?.track.kind === "audio" ? lane.track.track_id : null,
-              head,
-            )
-          }
-        >
-          导入采样
-        </button>
-        <button type="button" disabled={busy || midiOpening || !!midiDraft}
-          onClick={event => void openMidi(event.currentTarget)}>导入 MIDI</button>
-        <div className="transport-popover-anchor">
+              <Icon name="redo" size={15} />
+              <span className="sr-only">重做</span>
+            </button>
+          </div>
           <button
-            aria-expanded={popover === "checkpoints"}
-            onClick={() => setPopover(popover === "checkpoints" ? undefined : "checkpoints")}
+            className="transport-play"
+            aria-pressed={playing}
+            disabled={
+              !timeline || rendering || switching || (selectedOnly && !scopeTrack && !playing && !currentMix)
+            }
+            onClick={togglePlay}
           >
-            保存快照
+            {playing ? "停止" : "▶ 播放"}
           </button>
-          {popover === "checkpoints" && (
-            <div className="transport-popover checkpoint-popover">
-              <form
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  const form = e.currentTarget;
-                  const label = String(new FormData(form).get("label")).trim();
-                  if (!label) return;
-                  void act(async () => {
-                    await window.desktop.checkpoints(id, "save", label);
-                    form.reset();
-                    if (alive.current) setPopover(undefined);
-                  });
+          <div className="playback-scope" role="group" aria-label="试听范围">
+            {["全曲", "仅选中轨"].map((label, i) => (
+              <button
+                key={label}
+                disabled={rendering}
+                aria-pressed={selectedOnly === !!i}
+                onClick={() => {
+                  if (side) clearPlayback();
+                  if (selectedOnly !== !!i) {
+                    audio.current?.pause();
+                    setMissing([]);
+                    setSelectedOnly(!!i);
+                  }
                 }}
               >
-                <input
-                  name="label"
-                  aria-label="快照名称"
-                  placeholder="快照名称"
-                  maxLength={100}
-                  required
-                />
-                <button disabled={busy}>保存</button>
-              </form>
-            </div>
+                {label}
+              </button>
+            ))}
+          </div>
+          <div className="loop-control" data-active={transport.loop}>
+            <button
+              aria-pressed={transport.loop}
+              aria-describedby="loop-range"
+              onClick={() => setTransport({ ...transport, loop: !transport.loop })}
+            >
+              循环
+            </button>
+            <span id="loop-range">{transport.loop ? "● " : ""}{barSpan(transport.range[0] - 1, transport.range[1])}</span>
+          </div>
+          <code>
+            {headBar + 1}.
+            {timeline
+              ? Math.floor(
+                  ((head - barBeat(timeline, headBar)) *
+                    (timeline.meter_map?.filter((m) => m.beat <= head).at(-1)
+                      ?.denominator ?? timeline.denominator)) /
+                    4,
+                ) + 1
+              : 1}
+          </code>
+          {(rendering || playback) && <span className="transport-playback-state" role="status">
+            {rendering ? "正在渲染" :
+              playback?.trackName && playback.revision === rev && (current || playing)
+                ? `单轨「${playback.trackName}」` :
+              !current ? "试听待刷新" :
+              side ? (side === "before" ? "优化前" : "优化后") :
+              playback?.variant === "original" ? "原版" : playback?.variant === "candidate" ? "候选" :
+              "主混音"}
+          </span>}
+          {rendering && (
+            <button onClick={() => window.desktop.cancelPreview(id)}>
+              取消渲染
+            </button>
           )}
+          <div className="bar-primary-right">
+            <div className="transport-popover-anchor">
+              <button
+                className="bpm-pill"
+                disabled={!timeline}
+                aria-expanded={popover === "timeline"}
+                onClick={() =>
+                  setPopover(popover === "timeline" ? undefined : "timeline")
+                }
+              >
+                {timeline
+                  ? `${timeline.bpm} BPM · ${timeline.numerator}/${timeline.denominator}`
+                  : "120 BPM · 4/4"}
+              </button>
+              {popover === "timeline" && timeline && (
+                <form
+                  className="transport-popover"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const data = new FormData(e.currentTarget);
+                    void act(async () => {
+                      await window.desktop.setTimeline(
+                        id,
+                        Number(data.get("bpm")),
+                        Number(data.get("numerator")),
+                        Number(data.get("denominator")),
+                        rev,
+                      );
+                      if (alive.current) setPopover(undefined);
+                    });
+                  }}
+                >
+                  <label>
+                    BPM{" "}
+                    <input
+                      name="bpm"
+                      type="number"
+                      min="20"
+                      max="300"
+                      step="any"
+                      defaultValue={timeline.bpm}
+                      required
+                    />
+                  </label>
+                  <label>
+                    拍号{" "}
+                    <input
+                      name="numerator"
+                      aria-label="拍号分子"
+                      type="number"
+                      min="1"
+                      max="32"
+                      defaultValue={timeline.numerator}
+                      required
+                    />
+                  </label>
+                  <select
+                    name="denominator"
+                    aria-label="拍号分母"
+                    defaultValue={timeline.denominator}
+                  >
+                    {[1, 2, 4, 8, 16, 32].map((n) => (
+                      <option key={n}>{n}</option>
+                    ))}
+                  </select>
+                  <button disabled={busy}>应用</button>
+                </form>
+              )}
+            </div>
+            <button data-mixer-trigger aria-expanded={mixer} aria-controls={mixer ? "mixer-dock" : undefined}
+              onClick={() => { setPopover(undefined); onMixer(!mixer); }}>
+              调音台
+            </button>
+            <button ref={exportTrigger} type="button" className="bar-export-btn" aria-haspopup="dialog" aria-expanded={exportOpen}
+              onClick={() => {
+                setMenu("");
+                setPopover(undefined);
+                setClipMenu(undefined);
+                setExportOpen(true);
+              }}>导出</button>
+          </div>
         </div>
-        {["选择", "铅笔"].map((t) => (
-          <button key={t} aria-pressed={tool === t} onClick={() => setTool(t)}>
-            {t}
-          </button>
-        ))}
-        <div className="zoom-controls" role="group" aria-label="时间线缩放">
-          <button
-            type="button"
-            aria-label="缩小时间线"
-            title="缩小时间线"
-            disabled={zoom <= minZoom + 1e-4}
-            onClick={() => setZoomSmooth((z) => z / ZOOM_STEP_RATIO)}
+        <div className="bar-row bar-secondary">
+          <span className="transport-range">
+            第{" "}
+            <input
+              type="number"
+              aria-label="试听起始小节"
+              min={1}
+              max={transport.range[1]}
+              value={transport.range[0]}
+              onChange={(e) => {
+                const a = e.target.valueAsNumber;
+                if (Number.isSafeInteger(a))
+                  setAuditionRange([
+                      Math.max(1, Math.min(a, transport.range[1])),
+                      transport.range[1],
+                  ]);
+              }}
+            />
+            –{" "}
+            <input
+              type="number"
+              aria-label="试听结束小节"
+              min={transport.range[0]}
+              value={transport.range[1]}
+              onChange={(e) => {
+                const b = e.target.valueAsNumber;
+                if (Number.isSafeInteger(b))
+                  setAuditionRange([transport.range[0], Math.max(transport.range[0], b)]);
+              }}
+            />{" "}
+            小节
+            <button
+              disabled={!timeline}
+              onClick={() => {
+                if (timeline)
+                  setAuditionRange([
+                      1,
+                      barAt(timeline, Math.max(0, songEnd - 0.00001)) + 1,
+                  ]);
+              }}
+            >
+              全曲范围
+            </button>
+          </span>
+          <div className="playback-scope tool-switch" role="group" aria-label="编辑工具">
+            {["选择", "铅笔"].map((t) => (
+              <button key={t} aria-pressed={tool === t} onClick={() => setTool(t)}>
+                {t}
+              </button>
+            ))}
+          </div>
+          <select
+            aria-label="时间线吸附"
+            value={snapMode}
+            onChange={(e) => setSnapMode(e.target.value as Snap)}
           >
-            −
-          </button>
-          <input
-            type="range"
-            aria-label="缩放"
-            min="0"
-            step="1"
-            max="100"
-            value={zoomToSlider(zoom, minZoom)}
-            onChange={(e) => setZoomSmooth(sliderToZoom(+e.target.value, minZoom))}
-          />
-          <button
-            type="button"
-            aria-label="放大时间线"
-            title="放大时间线"
-            disabled={zoom >= MAX_ZOOM - 1e-4}
-            onClick={() => setZoomSmooth((z) => z * ZOOM_STEP_RATIO)}
-          >
-            +
-          </button>
+            <option value="bar">1 小节</option>
+            <option value="beat">1 拍</option>
+            <option value="quarter">1/4 拍</option>
+            <option value="off">关闭</option>
+          </select>
+          <div className="zoom-controls" role="group" aria-label="时间线缩放">
+            <button
+              type="button"
+              aria-label="缩小时间线"
+              title="缩小时间线"
+              disabled={zoom <= minZoom + 1e-4}
+              onClick={() => setZoomSmooth((z) => z / ZOOM_STEP_RATIO)}
+            >
+              −
+            </button>
+            <input
+              type="range"
+              aria-label="缩放"
+              min="0"
+              step="1"
+              max="100"
+              value={zoomToSlider(zoom, minZoom)}
+              onChange={(e) => setZoomSmooth(sliderToZoom(+e.target.value, minZoom))}
+            />
+            <button
+              type="button"
+              aria-label="放大时间线"
+              title="放大时间线"
+              disabled={zoom >= MAX_ZOOM - 1e-4}
+              onClick={() => setZoomSmooth((z) => z * ZOOM_STEP_RATIO)}
+            >
+              +
+            </button>
+          </div>
+          <button onClick={fitSong}>缩放全曲</button>
+          <button onClick={onAdd}>＋ 音轨</button>
+          <div className="transport-popover-anchor bar-more-anchor">
+            <button
+              ref={moreTriggerRef}
+              type="button"
+              className="bar-more-trigger"
+              popoverTarget="arranger-more-menu"
+              aria-label="更多编曲操作"
+              title="更多编曲操作"
+            >
+              <Icon name="more" size={16} />
+            </button>
+            <div
+              id="arranger-more-menu"
+              ref={moreMenuRef}
+              popover="auto"
+              className="arranger-more-menu"
+              role="menu"
+              aria-label="更多编曲操作"
+            >
+              <button
+                type="button"
+                data-reference-trigger
+                disabled={busy || rendering}
+                aria-expanded={referenceOpen}
+                aria-controls={referenceOpen ? "reference-dock" : undefined}
+                onClick={event => {
+                  closeMoreMenu();
+                  setPopover(undefined);
+                  onReference(moreTriggerRef.current ?? event.currentTarget);
+                }}
+              >
+                参考曲
+              </button>
+              <div className="arranger-more-slot" onClick={() => closeMoreMenu()}>
+                {optimization.trigger(() => onMixer(true), targets)}
+              </div>
+              <div className="arranger-more-slot" onClick={event => {
+                if ((event.target as HTMLElement).closest("button:not(:disabled)")) closeMoreMenu();
+              }}>
+                {listenControls}
+              </div>
+              <hr />
+              <button
+                type="button"
+                disabled={busy || !timeline || !velocityTrack}
+                title={velocityTrack ? "调整当前小节范围内的音符" : "先选择一条乐器轨"}
+                aria-expanded={popover === "velocity"}
+                onClick={() => {
+                  closeMoreMenu();
+                  setPopover(popover === "velocity" ? undefined : "velocity");
+                }}
+              >
+                选区力度
+              </button>
+              <button
+                type="button"
+                disabled={busy || rendering || !bassTrack || transport.range[1] - transport.range[0] >= 8}
+                title={bassTrack ? "根据和弦生成选区候选（最多 8 小节）" : "先选中一条已绑定音色的贝斯轨"}
+                aria-expanded={popover === "bass"}
+                onClick={() => {
+                  closeMoreMenu();
+                  setPopover(popover === "bass" ? undefined : "bass");
+                }}
+              >
+                重编贝斯
+              </button>
+              <hr />
+              <button
+                type="button"
+                disabled={busy || !timeline}
+                onClick={() => {
+                  closeMoreMenu();
+                  importSample(
+                    lane?.track.kind === "audio" ? lane.track.track_id : null,
+                    head,
+                  );
+                }}
+              >
+                导入采样
+              </button>
+              <button
+                type="button"
+                disabled={busy || midiOpening || !!midiDraft}
+                onClick={event => {
+                  closeMoreMenu();
+                  void openMidi(moreTriggerRef.current ?? event.currentTarget);
+                }}
+              >
+                导入 MIDI
+              </button>
+              <button
+                type="button"
+                aria-expanded={popover === "checkpoints"}
+                onClick={() => {
+                  closeMoreMenu();
+                  setPopover(popover === "checkpoints" ? undefined : "checkpoints");
+                }}
+              >
+                保存快照
+              </button>
+            </div>
+            {popover === "velocity" && velocityTrack && (
+              <form className="transport-popover" aria-label="调整选区力度" onSubmit={(event) => {
+                event.preventDefault();
+                adjustSelectedVelocity(Number(new FormData(event.currentTarget).get("velocityDelta")));
+              }}>
+                <small>{velocityTrack.name} · {barSpan(transport.range[0] - 1, transport.range[1])}</small>
+                <label>
+                  力度增减
+                  <input name="velocityDelta" type="number" min="-126" max="126" step="1" defaultValue={-5} required />
+                </label>
+                <button disabled={busy}>应用</button>
+              </form>
+            )}
+            {popover === "bass" && bassTrack && (
+              <form className="transport-popover bass-popover" aria-label="生成贝斯候选" onSubmit={(event) => {
+                event.preventDefault();
+                if (bassReferenceId) {
+                  if (validReference && bassReference) void generateBassPreview([], {
+                    bundle_id: bassReference.bundle_id, start_bar: Number(bassReferenceStart) - 1,
+                    calibration_revision: bassReference.calibration_revision,
+                  });
+                  return;
+                }
+                const text = String(new FormData(event.currentTarget).get("chords") ?? "").trim();
+                void generateBassPreview(text ? text.split(/[\s,，]+/u) : []);
+              }}>
+                <small>{bassTrack.name} · {barSpan(transport.range[0] - 1, transport.range[1])}</small>
+                <label>
+                  和声来源
+                  <select value={bassReferenceId} onChange={event => {
+                    setBassReferenceId(event.currentTarget.value);
+                    setBassReferenceStart("1");
+                  }}>
+                    <option value="">编曲蓝图或手填和弦</option>
+                    {bassReferenceId && !bassReference && <option value={bassReferenceId} disabled>已选参考暂不可用</option>}
+                    {bassReferences?.map(reference => (
+                      <option key={reference.bundle_id} value={reference.bundle_id}>
+                        {reference.name} · {sourceTimeSpan(reference.analyzed_range_seconds)} · {reference.source_sha256.slice(0, 8)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                {bassReferencesFailed && <small>参考资产列表加载失败，重新打开可重试。</small>}
+                {!bassReferencesFailed && !bassReferences && <small>正在读取参考资产…</small>}
+                {bassReferences?.length === 0 && <small>可从「参考曲」分析音频、校准并保存和弦。</small>}
+                {bassReference && (
+                  <>
+                    <label>
+                      参考起始小节
+                      <input type="number" min="1" max={Math.max(1, bassReference.last_bar - transport.range[1] + transport.range[0])}
+                        required value={bassReferenceStart} onChange={event => setBassReferenceStart(event.currentTarget.value)} />
+                    </label>
+                    <small>{validReference
+                      ? `参考第 ${bassReferenceStart}–${referenceLast} 小节，每小节映射一个和弦。`
+                      : `选区需要连续的参考和弦。可用范围 ${bassReference.usable_bar_ranges.slice(0, 6)
+                        .map(({ start_bar, end_bar }) => barSpan(start_bar, end_bar)).join("、")}${bassReference.usable_bar_ranges.length > 6 ? "等" : ""}。`}</small>
+                    {!validReference && fittingReferenceRanges.length > 0 && <div className="reference-range-choices">
+                      {fittingReferenceRanges.slice(0, 3).map(({ start_bar }) => <button type="button" key={start_bar}
+                        onClick={() => setBassReferenceStart(String(start_bar + 1))}>从第 {start_bar + 1} 小节开始</button>)}
+                    </div>}
+                    {!validReference && !fittingReferenceRanges.length && <small>可缩短工程选区，或更换和声来源。</small>}
+                  </>
+                )}
+                {!bassReferenceId && (
+                  <>
+                    <label>
+                      和弦
+                      <input name="chords" type="text" placeholder="Am F C G" maxLength={255}
+                        value={bassChords} onChange={event => setBassChords(event.currentTarget.value)} />
+                    </label>
+                    <small>每小节一个，循环使用。留空沿用编曲蓝图的和弦。</small>
+                  </>
+                )}
+                <button disabled={busy || rendering || (!!bassReferenceId && !validReference)}>生成候选</button>
+              </form>
+            )}
+            {popover === "checkpoints" && (
+              <div className="transport-popover checkpoint-popover">
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const form = e.currentTarget;
+                    const label = String(new FormData(form).get("label")).trim();
+                    if (!label) return;
+                    void act(async () => {
+                      await window.desktop.checkpoints(id, "save", label);
+                      form.reset();
+                      if (alive.current) setPopover(undefined);
+                    });
+                  }}
+                >
+                  <input
+                    name="label"
+                    aria-label="快照名称"
+                    placeholder="快照名称"
+                    maxLength={100}
+                    required
+                  />
+                  <button disabled={busy}>保存</button>
+                </form>
+              </div>
+            )}
+          </div>
         </div>
-        <button onClick={fitSong}>缩放全曲</button>
-        <button onClick={onAdd}>＋ 音轨</button>
-        <button ref={exportTrigger} type="button" aria-haspopup="dialog" aria-expanded={exportOpen}
-          onClick={() => {
-            setMenu("");
-            setPopover(undefined);
-            setClipMenu(undefined);
-            setExportOpen(true);
-          }}>导出</button>
       </div>
       {bassComparison && (
         <div className="playback-strip bass-comparison" role="group" aria-label="贝斯候选对比">
@@ -3119,7 +3222,44 @@ export function Arranger({
         </div>
       )}
       {editing && clip && lane && (
-        <PianoRoll
+        <>
+          <div
+            role="separator"
+            aria-label="调整钢琴卷帘高度"
+            aria-orientation="horizontal"
+            aria-valuemin={minRollHeight}
+            aria-valuemax={maxRollHeight}
+            aria-valuenow={effectiveRollHeight}
+            aria-valuetext={`${effectiveRollHeight} 像素`}
+            tabIndex={0}
+            className="studio-split-resize roll-split-resize"
+            title="拖动调整钢琴卷帘高度，双击恢复默认"
+            onDoubleClick={() => setRollRatio(defaultRollRatio)}
+            onKeyDown={event => {
+              const heights: Record<string, number> = {
+                ArrowUp: effectiveRollHeight + 28,
+                ArrowDown: effectiveRollHeight - 28,
+                Home: maxRollHeight,
+                End: minRollHeight,
+              };
+              if (!Object.hasOwn(heights, event.key)) return;
+              event.preventDefault();
+              resizeRoll(heights[event.key]);
+            }}
+            onPointerDown={event => {
+              if (event.button !== 0) return;
+              const bounds = event.currentTarget.getBoundingClientRect();
+              rollGrab.current = event.clientY - bounds.top;
+              event.currentTarget.setPointerCapture(event.pointerId);
+            }}
+            onPointerMove={event => {
+              if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
+              const arrangerBounds = arrangerRef.current?.getBoundingClientRect();
+              if (!arrangerBounds) return;
+              resizeRoll(arrangerBounds.bottom - event.clientY + rollGrab.current);
+            }}
+          />
+          <PianoRoll
           title={
             lane.track.name +
             " · 第 " +
@@ -3153,10 +3293,12 @@ export function Arranger({
               });
             return commit(lane.track.track_id, steps);
           }}
-        />
+          />
+        </>
       )}
       {midiDraft && <MidiImportPanel id={id} draft={midiDraft} close={closeMidi} imported={midiImported} />}
     </section>
+    {mixer && mixState && dockHandle}
     {mixer && mixState && <Mixer id={id} state={mixState} busy={busy || optimization.pending || optimization.busy} act={act}
       focus={focus} targets={targets} songEnd={songEnd} chorus={chorus}
       onFocus={track => { choose(track); setMultiTracks([]); setEditing(false); }}
@@ -3170,6 +3312,7 @@ export function Arranger({
         choose={next => void switchPreview(next)}/>}
       readingTrack={playback?.trackId}
       reading={playback?.revision === rev && !playback.comparisonId ? playback.meter : undefined} />}
+    {renderReferenceDock && dockHandle}
     {renderReferenceDock?.({
       audio: referenceAudio,
       stemAudio: referenceStemAudio,

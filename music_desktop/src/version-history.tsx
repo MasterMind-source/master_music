@@ -16,7 +16,8 @@ const kindLabels: Record<ProjectVersion["kind"], string> = {
 };
 
 export function projectTitle(...candidates: (string | null | undefined)[]) {
-  return candidates.map(candidate => candidate?.trim()).find(title => title && title !== "我的创作");
+  return candidates.map(candidate => candidate?.trim())
+    .find(title => title && title !== "我的创作" && title.toLowerCase() !== "untitled");
 }
 
 export function conversationLabel(title: string, firstMessage?: string, custom = false) {

@@ -75,7 +75,8 @@ export const ActivityDetails = memo(function ActivityDetails({ activity, started
   const writes = tools.filter(tool => tool.appliedRevision !== undefined).length;
   const review = tools.filter(tool => receiptNeedsReview(tool, live)).length;
   const failed = tools.filter(tool => tool.phase === "error" && !receiptNeedsReview(tool, live) && tool.errorCode !== "plan_superseded").length;
-  const hasDetails = !!(tools.length || thinking || corrections?.length || progress?.length || delivery);
+  const hasDetails = !!(tools.length || thinking || corrections?.length || progress?.length || delivery || skills?.length);
+  const unresolvedFailed = failed > 0 && !delivery?.saved;
   const duration = `用时 ${(durationMs / 1000).toFixed(1)} 秒`;
   const located = live ? [] : tools.filter(tool => tool.phase === "done" && tool.location && !receiptNeedsReview(tool, false));
   const singleLocation = located.length === 1 ? located[0] : undefined;
@@ -88,30 +89,30 @@ export const ActivityDetails = memo(function ActivityDetails({ activity, started
           <ElapsedTime startedAt={startedAt} />
         </div>
       )}
-      {!!skills?.length && (
-        <div className="activity-skills" aria-label="本轮参考技能">
-          <span className="activity-skills-label">参考技能</span>
-          {skills.map(ref => (
-            <span
-              key={ref.id}
-              className="activity-skill-badge"
-              data-via={ref.via}
-              title={`$${ref.id} · ${skillViaLabels[ref.via]}`}
-            >
-              <span>{ref.name}</span>
-              <small>{skillViaLabels[ref.via]}</small>
-            </span>
-          ))}
-        </div>
-      )}
       {hasDetails ? (
         <details className="activity-details">
           <summary>
-            <span>{live ? "工作详情" : `详情 · ${duration}`}</span>
-            {!live && delivery && <span>{delivery.saved ? "工程已保存" : "待确认保存"}</span>}
+            <span>{live ? "工作详情" : duration}</span>
+            {!live && delivery && <span className="activity-meta">{delivery.saved ? "工程已保存" : "待确认保存"}</span>}
             {!!review && <span className="receipt-warning">有改动待核对</span>}
-            {!!failed && <span className="receipt-error">有操作未完成</span>}
+            {unresolvedFailed && <span className="receipt-error">有操作未完成</span>}
           </summary>
+          {!!skills?.length && (
+            <div className="activity-skills" aria-label="本轮参考技能">
+              <span className="activity-skills-label">参考技能</span>
+              {skills.map(ref => (
+                <span
+                  key={ref.id}
+                  className="activity-skill-badge"
+                  data-via={ref.via}
+                  title={`$${ref.id} · ${skillViaLabels[ref.via]}`}
+                >
+                  <span>{ref.name}</span>
+                  <small>{skillViaLabels[ref.via]}</small>
+                </span>
+              ))}
+            </div>
+          )}
           {!!tools.length && <small>{tools.length} 次工具调用 · {writes} 次工程更新</small>}
           {!live && delivery && <p>{delivery.formAudit === "complete" ? "曲式检查完成" :
             delivery.formAudit === "failed" ? "曲式检查未通过" : "曲式待检查"} · 听感待试听确认</p>}

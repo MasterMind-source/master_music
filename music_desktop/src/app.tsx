@@ -93,6 +93,10 @@ const compactWidth = 950;
 const frameInset = 8;
 const splitterWidth = 9;
 const defaultStudioRatio = 0.47;
+const dockRatioKey = "music-studio-dock-ratio";
+const defaultDockRatio = 0.38;
+const minDockHeight = 160;
+const minArrangerHeight = 200;
 const emptyTask = (projectId = defaultProject.id): Task => ({
   id: crypto.randomUUID(),
   projectId,
@@ -104,12 +108,30 @@ const emptyTask = (projectId = defaultProject.id): Task => ({
 type Workspace = { projects: Project[]; tasks: Task[]; active: string };
 type SavedTask = Omit<Task, "creationMode"> & { creationMode?: CreationMode | "blueprint" };
 
+function inferredReplyTitle(replies?: Record<number, string>): string | undefined {
+  if (!replies) return undefined;
+  const entries = Object.entries(replies).sort((a, b) => Number(b[0]) - Number(a[0]));
+  for (const [, text] of entries) {
+    const match = /《([^《》\n]{1,40})》/.exec(text);
+    const found = projectTitle(match?.[1]);
+    if (found) return found;
+  }
+  return undefined;
+}
+
 function threadLabel(task: Task, summary?: Summary) {
   const label = conversationLabel(task.title, task.messages[0], task.customTitle);
   if (task.customTitle && label) return label;
-  const name = summary ? summary.name : task.projectName !== undefined ? task.projectName :
-    Object.values(task.activity ?? {}).reverse().find(activity => activity.projectResult)?.projectResult?.title;
-  return projectTitle(name, label) ?? (task.messages.length ? "未命名对话" : "新对话");
+  const activityTitle = Object.values(task.activity ?? {}).reverse()
+    .find(activity => projectTitle(activity.projectResult?.title))?.projectResult?.title;
+  const resolved = projectTitle(
+    summary?.name,
+    task.projectName,
+    activityTitle,
+    label,
+    inferredReplyTitle(task.replies),
+  );
+  return resolved ?? (task.messages.length ? "未命名对话" : "新对话");
 }
 
 function migrateBlueprint(task: SavedTask): Task {
@@ -398,9 +420,78 @@ function App() {
   const [compactPane, setCompactPane] = useState<"chat" | "studio">("studio");
   const [studioFocused, setStudioFocused] = useState(false);
   const [studioRatio, setStudioRatio] = useState(defaultStudioRatio),
+    [dockRatio, setDockRatio] = useState(() => {
+      try {
+        const parsed = Number(localStorage.getItem(dockRatioKey));
+        return Number.isFinite(parsed) && parsed >= 0.15 && parsed <= 0.8 ? parsed : defaultDockRatio;
+      } catch {
+        return defaultDockRatio;
+      }
+    }),
+    [studioHeight, setStudioHeight] = useState(720),
+    [soundBrowserCollapsed, setSoundBrowserCollapsed] = useState(false),
     [guidance, guide] = useState(""),
     [sync, setSync] = useState<SyncState>();
   const workspaceView = !arranging ? "chat" : compact ? compactPane : studioFocused ? "studio" : "split";
+  const studioPane = useRef<HTMLElement>(null);
+  const dockGrab = useRef(0);
+  useEffect(() => {
+    try { localStorage.setItem(dockRatioKey, String(dockRatio)); } catch {}
+  }, [dockRatio]);
+  useEffect(() => {
+    const el = studioPane.current;
+    if (!el || !arranging) return;
+    const measure = () => setStudioHeight(el.clientHeight || 720);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [arranging, workspaceView]);
+  const maxDockHeight = Math.max(minDockHeight, studioHeight - minArrangerHeight);
+  const constrainDock = (height: number) => Math.max(minDockHeight, Math.min(height, maxDockHeight));
+  const effectiveDockHeight = constrainDock(Math.round(studioHeight * dockRatio));
+  function resizeDock(height: number) {
+    const clamped = constrainDock(height);
+    if (studioHeight > 0) setDockRatio(clamped / studioHeight);
+  }
+  const studioDockHandle = (
+    <div
+      role="separator"
+      aria-label="调整底部面板高度"
+      aria-orientation="horizontal"
+      aria-valuemin={minDockHeight}
+      aria-valuemax={maxDockHeight}
+      aria-valuenow={effectiveDockHeight}
+      aria-valuetext={`${effectiveDockHeight} 像素`}
+      tabIndex={0}
+      className="studio-split-resize"
+      title="拖动调整面板高度，双击恢复默认"
+      onDoubleClick={() => setDockRatio(defaultDockRatio)}
+      onKeyDown={event => {
+        const heights: Record<string, number> = {
+          ArrowUp: effectiveDockHeight + 28,
+          ArrowDown: effectiveDockHeight - 28,
+          Home: maxDockHeight,
+          End: minDockHeight,
+        };
+        if (!Object.hasOwn(heights, event.key)) return;
+        event.preventDefault();
+        resizeDock(heights[event.key]);
+      }}
+      onPointerDown={event => {
+        if (event.button !== 0) return;
+        const bounds = event.currentTarget.getBoundingClientRect();
+        dockGrab.current = event.clientY - bounds.top;
+        event.currentTarget.setPointerCapture(event.pointerId);
+      }}
+      onPointerMove={event => {
+        if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
+        const paneBounds = studioPane.current?.getBoundingClientRect();
+        if (!paneBounds) return;
+        resizeDock(paneBounds.bottom - event.clientY + dockGrab.current);
+      }}
+    />
+  );
   const sidebarWidth = Math.round(Math.max(228, Math.min(288, windowWidth * 0.16)));
   const splitWidth = windowWidth - frameInset - splitterWidth - (nav && !compact ? sidebarWidth : 0);
   const minStudioWidth = 350;
@@ -441,7 +532,9 @@ function App() {
       const trigger = referenceTrigger.current;
       if (trigger?.getClientRects().length) trigger.focus();
       if (document.activeElement !== trigger || !trigger) {
-        document.querySelector<HTMLButtonElement>(".arranger [data-reference-trigger]")?.focus();
+        const fallback = document.querySelector<HTMLButtonElement>(".arranger .bar-more-trigger")
+          ?? document.querySelector<HTMLButtonElement>(".arranger [data-reference-trigger]");
+        fallback?.focus();
       }
     });
   }
@@ -1342,6 +1435,7 @@ function App() {
     composer.current?.focus();
   }
   function add() {
+    setSoundBrowserCollapsed(false);
     setDock({ kind: "sounds" });
     openStudio();
   }
@@ -1892,9 +1986,9 @@ function App() {
             else {
               if (compact) setNav(false, false);
               add();
-              requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('.sound-browser [aria-label="关闭声音浏览器"]')?.focus());
+              requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('.sound-browser [aria-label="关闭音色库"]')?.focus());
             }
-          }}><Icon name="sound"/>声音浏览器</button>
+          }}><Icon name="sound"/>音色库</button>
           <button type="button" aria-haspopup="dialog" onClick={() => modelSettings.current?.open("general")}>
             <Icon name="settings"/>设置
           </button>
@@ -1902,9 +1996,13 @@ function App() {
       </nav>
       <section className={"work" + (!task.messages.length && !task.archived ? " new-conversation" : "")}>
         <header>
-          <span className="thread-title" data-named={activeTitle !== "新对话"}><Icon name="folder" size={15}/>
-            <span title={activeTitle}>{activeTitle}{task.archived && " · 已归档"}</span>
-          </span>
+          {(task.archived || (task.customTitle && activeTitle !== (projectTitle(activeSummary?.name) ?? ""))) && (
+            <span className="thread-title" data-named="true">
+              <span title={activeTitle}>
+                {task.customTitle ? activeTitle : ""}{task.archived ? (task.customTitle ? " · 已归档" : "已归档") : ""}
+              </span>
+            </span>
+          )}
           <RunPanel key={task.id} id={task.id} sync={sync} />
           <details className="thread-menu chat-menu" hidden={!task.messages.length}>
             <summary aria-label="聊天操作"><Icon name="more" size={16}/></summary>
@@ -2463,13 +2561,6 @@ function App() {
                 <Icon name="arrow" size={16}/>
               </button>}
             </footer>
-            <div className="composer-hint" aria-label="输入快捷键">
-              {menu ? <><kbd>↑ ↓</kbd> 选择 <kbd>Esc</kbd> 关闭命令</>
-                : mentionMenu ? <><kbd>↑ ↓</kbd> 选择技能 <kbd>Enter</kbd> 插入 <kbd>Esc</kbd> 关闭</>
-                  : historyPreview?.taskId === task.id ? <><kbd>Esc</kbd> 恢复草稿</>
-                    : composerPrompt.trim() ? <><kbd>Enter</kbd> {needsEditorTrack ? "选音轨" : willQueue ? "排队" : "发送"}<span><kbd>Shift+Enter</kbd> 换行</span></>
-                      : canStop ? <><kbd>Esc</kbd> 停止当前回复</> : <><kbd>/</kbd> 查找命令 <span><kbd>$</kbd> 指定技能</span></>}
-            </div>
           </form>
         )}
       </section>
@@ -2513,7 +2604,15 @@ function App() {
                 resizeStudio(windowWidth - frameInset - event.clientX - splitterGrab.current);
             }}
           />}
-          <section className="studio" id="studio-pane" style={workspaceView === "split" ? { width: effectiveStudioWidth } : undefined}>
+          <section
+            ref={studioPane}
+            className="studio"
+            id="studio-pane"
+            style={{
+              ...(workspaceView === "split" ? { width: effectiveStudioWidth } : {}),
+              ["--studio-dock-height" as string]: `${effectiveDockHeight}px`,
+            }}
+          >
             <header>
               <strong>编曲台</strong>
               {!compact && <button className="studio-focus" type="button" aria-pressed={studioFocused}
@@ -2537,13 +2636,17 @@ function App() {
               onChatSelection={updateEditorScope}
               selection={selected?.id === task.id ? selected : undefined}
               onAdd={add}
-              onRebind={track => setDock({ kind: "sounds", track })}
+              onRebind={track => {
+                setSoundBrowserCollapsed(false);
+                setDock({ kind: "sounds", track });
+              }}
               onUseAuditionNote={bringAuditionNoteToChat}
               mixer={dock?.kind === "mixer" && workspaceView !== "chat"}
               onMixer={toggleMixer}
               optimization={optimization}
               referenceOpen={dock?.kind === "reference"}
               onReference={trigger => dock?.kind === "reference" ? closeReference() : openReference(trigger)}
+              dockHandle={studioDockHandle}
               renderReferenceDock={dock?.kind === "reference" && workspaceView !== "chat" ? props => (
                 <ReferenceSetup
                   {...props}
@@ -2557,19 +2660,24 @@ function App() {
               ) : undefined}
             />
             {dock?.kind === "sounds" && workspaceView !== "chat" && (
-              <SoundBrowser
-                key={task.id + ":" + (dock.track?.track_id ?? "create")}
-                id={task.id}
-                track={dock.track}
-                close={() => {
-                  setDock(undefined);
-                  if (document.activeElement?.closest(".sound-browser")) requestAnimationFrame(() => {
-                    const trigger = soundsToggle.current;
-                    if (trigger?.getClientRects().length) trigger.focus();
-                    else navToggle.current?.focus();
-                  });
-                }}
-              />
+              <>
+                {!soundBrowserCollapsed && studioDockHandle}
+                <SoundBrowser
+                  key={task.id + ":" + (dock.track?.track_id ?? "create")}
+                  id={task.id}
+                  track={dock.track}
+                  collapsed={soundBrowserCollapsed}
+                  onCollapsedChange={setSoundBrowserCollapsed}
+                  close={() => {
+                    setDock(undefined);
+                    if (document.activeElement?.closest(".sound-browser")) requestAnimationFrame(() => {
+                      const trigger = soundsToggle.current;
+                      if (trigger?.getClientRects().length) trigger.focus();
+                      else navToggle.current?.focus();
+                    });
+                  }}
+                />
+              </>
             )}
           </section>
         </>

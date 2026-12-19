@@ -172,8 +172,8 @@ export function useListen(id: string, pick: ModelPick | undefined, summary: Summ
             听审报告
           </button>
         )}
-        {!state?.running && (
-          <small role="status">{feedback || (relevant && state?.message) || (!undo && !stale && disable)}</small>
+        {!state?.running && (feedback || (relevant && state?.message)) && (
+          <small role="status">{feedback || (relevant && state?.message)}</small>
         )}
       </div>
     );

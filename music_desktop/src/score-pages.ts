@@ -133,10 +133,64 @@ const flaggedTypes: readonly string[] = durationTypes.slice(3);
 const arc = (a: number, b: number, y: number, bend: number, kind: string) =>
   `<path class="tie ${kind}" d="M${a} ${y + bend * 4}q${(b-a)/2} ${bend * 8} ${b-a} 0" stroke="black" stroke-width="1.5" fill="none"/>`;
 const dot = (x: number, y: number) => `<circle class="dot" cx="${x}" cy="${y}" r="1.8"/>`;
+function restBounds(type: string, flags: number): [number, number] {
+  if (type === "whole") return [-9, -5];
+  if (type === "half") return [-4, 0];
+  if (!flags) return [-15, 15];
+  return [-9, 3 + 6 * flags];
+}
+
+function restY(event: Event, events: Event[], voiceRank: Map<number, number>, placed: [number, number][]) {
+  const flags = flaggedTypes.indexOf(event.type) + 1;
+  const [relTop, relBottom] = restBounds(event.type, flags);
+  const rank = voiceRank.get(event.voice) ?? 0;
+  const count = voiceRank.size;
+  // Upper voices prefer above-center placement; lower voices prefer below-center placement.
+  const base = count <= 1 ? 18 : rank === 0 ? 4.5 : rank === count - 1 ? 31.5 : 18;
+  const dir = rank === 0 ? -1 : 1;
+  const blocked: [number, number][] = [...placed];
+  for (const other of events) {
+    if (other.tick !== event.tick || !other.tones.length) continue;
+    for (const t of other.tones) blocked.push([t.y - 6, t.y + 6]);
+  }
+  const fits = (y: number) => {
+    const top = y + relTop - 2, bottom = y + relBottom + 2;
+    return blocked.every(([a, b]) => bottom <= a || top >= b);
+  };
+  if (fits(base)) return base;
+  for (let step = 1; step <= 12; step++) {
+    for (const sign of [dir, -dir]) {
+      const candidate = base + sign * step * 4.5;
+      if (candidate >= -24 && candidate <= 64 && fits(candidate)) return candidate;
+    }
+  }
+  return base;
+}
+
+function voiceOrder(events: Event[]) {
+  const sums = new Map<number, { total: number; count: number }>();
+  for (const n of events) {
+    const entry = sums.get(n.voice) ?? { total: 0, count: 0 };
+    for (const t of n.tones) {
+      entry.total += t.y;
+      entry.count++;
+    }
+    sums.set(n.voice, entry);
+  }
+  const ordered = [...sums.entries()].sort((a, b) => {
+    const meanA = a[1].count ? a[1].total / a[1].count : 18;
+    const meanB = b[1].count ? b[1].total / b[1].count : 18;
+    return meanA - meanB || a[0] - b[0];
+  });
+  return new Map(ordered.map(([voice], index) => [voice, index]));
+}
+
 function staff(events: Event[], xAt: (tick: number) => number, width: number, beat: number,
   origin: number, ties: Map<string, Tie>, endLine: boolean) {
   let svg = "";
   const multiple = events.some(n => n.voice > 1);
+  const rank = multiple ? voiceOrder(events) : new Map<number, number>();
+  const placedRests = new Map<number, [number, number][]>();
   const stems: { x: number; y: number; up: boolean; flags: number; event: Event }[] = [];
   const size = events.reduce((max, n) => Math.max(max, n.tick + n.duration), 0);
   for (const n of events) {
@@ -144,7 +198,14 @@ function staff(events: Event[], xAt: (tick: number) => number, width: number, be
     const flags = flaggedTypes.indexOf(n.type) + 1;
     if (!n.tones.length) {
       if (multiple && n.type === "whole") continue;
-      const y = multiple ? (n.voice % 2 ? -5 : 41) : 18;
+      let y = 18;
+      if (multiple) {
+        const list = placedRests.get(n.tick) ?? [];
+        y = restY(n, events, rank, list);
+        const [relTop, relBottom] = restBounds(n.type, flags);
+        list.push([y + relTop - 2, y + relBottom + 2]);
+        placedRests.set(n.tick, list);
+      }
       svg += at(n.type === "whole" ? width / 2 : x, y, rest(n.type, flags));
       if (n.dotted) svg += dot(x + 10, y - 4.5);
       continue;
@@ -243,11 +304,31 @@ export function scorePages(xml: string) {
       unit = +value(measure, "beat-type");
       quarter = +value(measure, "divisions");
     }
-    const heading = all(measure, "direction").map(d => {
-      const bpm = value(d, "per-minute"), offset = +value(d, "offset");
-      return bpm ? (offset ? `+${+(offset / quarter).toFixed(2)}  ` : "") +
-        `${+Number(bpm).toFixed(1)} BPM ${value(d, "words")}` : value(d, "rehearsal");
-    }).join("  ·  ");
+    const headingParts: string[] = [];
+    let lastRampTarget: number | undefined;
+    for (const d of all(measure, "direction")) {
+      const bpmText = value(d, "per-minute"), offset = +value(d, "offset");
+      if (!bpmText) {
+        const reh = value(d, "rehearsal").trim();
+        if (reh) headingParts.push(reh);
+        continue;
+      }
+      const bpmNum = +Number(bpmText).toFixed(1);
+      const words = value(d, "words").trim();
+      const rampMatch = /→\s*([\d.]+)/.exec(words);
+      const prefix = offset ? `+${+(offset / quarter).toFixed(2)} ` : "";
+      if (rampMatch) {
+        const targetNum = +Number(rampMatch[1]).toFixed(1);
+        lastRampTarget = targetNum;
+        headingParts.push(Math.abs(targetNum - bpmNum) >= 0.05
+          ? `${prefix}${bpmNum} → ${targetNum} BPM`
+          : `${prefix}${bpmNum} BPM`);
+      } else {
+        if (offset && lastRampTarget !== undefined && Math.abs(bpmNum - lastRampTarget) < 0.05) continue;
+        headingParts.push(`${prefix}${bpmNum} BPM${words ? " " + words : ""}`);
+      }
+    }
+    const heading = headingParts.join(" · ");
     const slots = new Map<number, Slot>();
     const beat = beatGroup({ numerator: beats, denominator: unit }, quarter);
     const rows = parts.map(p => readEvents(p.bars[index], p.signs, p.fifths, beat, slots));
@@ -261,7 +342,12 @@ export function scorePages(xml: string) {
       span += left + right;
       return x;
     });
-    const minimum = Math.max(172, Math.min(span + 10, capacity - 32), [...heading].length * 13 + 52);
+    const headingWidth = [...heading].reduce((sum, ch) => sum + (ch.charCodeAt(0) > 127 ? 12 : 7), 0);
+    const minimum = Math.max(
+      172,
+      Math.min(span + 10, capacity - 32),
+      Math.min(headingWidth + 46, Math.floor((capacity - 32) / 2)),
+    );
     if (minimum > capacity - 32 || span > (capacity - 42) * 1.35) throw Error("单小节过密，请降低曲谱量化精度。");
     return { rows, ticks, positions, span, beats, unit, beat, heading, number: measure.getAttribute("number")!,
       partial: measure.getAttribute("implicit") === "yes", minimum, changed };
@@ -272,9 +358,28 @@ export function scorePages(xml: string) {
     const dimensions = parts.map((part, p) => {
       const staves = part.signs.map((sign, i) => {
         let above = 39, below = 68;
-        for (const c of columns) for (const n of c.rows[p][i]) for (const t of n.tones) {
-          above = Math.max(above, (n.up ? 34 : 19) - t.y);
-          below = Math.max(below, (n.up ? 19 : 34) + t.y);
+        for (const c of columns) {
+          const staffEvents = c.rows[p][i];
+          const multiple = staffEvents.some(n => n.voice > 1);
+          const rank = multiple ? voiceOrder(staffEvents) : new Map<number, number>();
+          const placed = new Map<number, [number, number][]>();
+          for (const n of staffEvents) {
+            if (!n.tones.length && multiple && n.type !== "whole") {
+              const flags = flaggedTypes.indexOf(n.type) + 1;
+              const list = placed.get(n.tick) ?? [];
+              const ry = restY(n, staffEvents, rank, list);
+              const [relTop, relBottom] = restBounds(n.type, flags);
+              list.push([ry + relTop - 2, ry + relBottom + 2]);
+              placed.set(n.tick, list);
+              above = Math.max(above, 10 - (ry + relTop));
+              below = Math.max(below, ry + relBottom + 18);
+              continue;
+            }
+            for (const t of n.tones) {
+              above = Math.max(above, (n.up ? 34 : 19) - t.y);
+              below = Math.max(below, (n.up ? 19 : 34) + t.y);
+            }
+          }
         }
         return { sign, above, below };
       });
@@ -309,9 +414,9 @@ export function scorePages(xml: string) {
         for (const [j, c] of columns.entries()) {
           if (first && !i) {
             page += label(x, headingY, c.number + (c.partial ? "*" : ""), 14, "start", 10, true);
-            page += label(x + 40, headingY, c.heading, 13);
+            page += label(x + 32, headingY, c.heading, 12);
           }
-          if (!j || c.changed) {
+          if (c.changed) {
             page += label(x + 10, top + 16, String(c.beats), 19, "middle", 3, true);
             page += label(x + 10, top + 34, String(c.unit), 19, "middle", 3, true);
             x += 32;
@@ -342,7 +447,7 @@ export function scorePages(xml: string) {
       row = [];
       used = 0;
     }
-    used += c.minimum + (!row.length || c.changed ? 32 : 0);
+    used += c.minimum + (c.changed ? 32 : 0);
     row.push(c);
   }
   system(row, used, true);

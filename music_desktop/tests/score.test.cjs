@@ -83,7 +83,8 @@ test("MusicXML 3.1 conserves every voice, handles truncated meters, ramps, percu
   assert.match(xml, /&quot;&lt;&amp;&gt;/);
   const html = scorePages(xml);
   assert.doesNotMatch(html, /<script|<img|<iframe|javascript:/i);
-  assert.match(html, /线性变速/);
+  assert.match(xml, /线性变速/);
+  assert.match(html, /90 → 150 BPM/);
 });
 
 test("MusicXML grids quantize onsets and ends, default 1/16", () => {

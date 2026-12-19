@@ -5,10 +5,14 @@ import type { Desktop, Track } from "./desktop-types";
 export function SoundBrowser({
   id,
   track,
+  collapsed: controlledCollapsed,
+  onCollapsedChange,
   close,
 }: {
   id: string;
   track?: Track;
+  collapsed?: boolean;
+  onCollapsedChange?: (collapsed: boolean) => void;
   close: () => void;
 }) {
   const [presets, setPresets] = useState<
@@ -22,7 +26,12 @@ export function SoundBrowser({
   const [category, filter] = useState("全部"),
     [query, search] = useState(""),
     [audio, setAudio] = useState(false),
-    [collapsed, setCollapsed] = useState(false);
+    [localCollapsed, setLocalCollapsed] = useState(false);
+  const collapsed = controlledCollapsed ?? localCollapsed;
+  const setCollapsed = (next: boolean) => {
+    setLocalCollapsed(next);
+    onCollapsedChange?.(next);
+  };
   const [name, setName] = useState(""),
     [error, report] = useState(""),
     [busy, lock] = useState(false),
@@ -153,30 +162,31 @@ export function SoundBrowser({
     <aside
       className="sound-browser sound-browser-dock"
       role="region"
-      aria-label="声音浏览器"
+      aria-label="音色库"
       data-collapsed={collapsed}
     >
       <header>
-        <h2>{track ? `更换音色 · ${track.name}` : "添加音轨"}</h2>
+        <h2>{track ? `更换音色 · ${track.name}` : "音色库 · 添加音轨"}</h2>
         <div className="sound-browser-header-actions">
           <button
             type="button"
             aria-expanded={!collapsed}
-            aria-label={collapsed ? "展开声音浏览器" : "折叠声音浏览器"}
+            aria-label={collapsed ? "展开音色库" : "折叠音色库"}
             onClick={() => {
               if (!collapsed) stop();
-              setCollapsed((prev) => !prev);
+              setCollapsed(!collapsed);
             }}
           >
             {collapsed ? "展开" : "收起"}
           </button>
-          <button autoFocus type="button" onClick={dismiss} aria-label="关闭声音浏览器">
+          <button autoFocus type="button" onClick={dismiss} aria-label="关闭音色库">
             ×
           </button>
         </div>
       </header>
       {!collapsed && (
-        <fieldset disabled={busy} className="sound-browser-body" data-audio={audio}>
+        <div className="sound-browser-scroll">
+          <fieldset disabled={busy} className="sound-browser-body" data-audio={audio}>
           <div className="sound-browser-meta">
             {!audio && !preset && <p role="status">原音色不可用，请重连音源或明确选择替代音色。</p>}
             {!track && !retry && (
@@ -265,7 +275,8 @@ export function SoundBrowser({
               </div>
             </div>
           )}
-        </fieldset>
+          </fieldset>
+        </div>
       )}
     </aside>
   );

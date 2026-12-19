@@ -3117,7 +3117,7 @@ export async function openTask(
 export function summarizeProjectResult(state: ProjectExtent & { name?: string; title?: string; revision: number }): ProjectResultSnapshot {
   const { timeline, revision, tracks } = state;
   const title = [state.name, state.title].map(value => typeof value === "string" ? value.trim() : "")
-    .find(value => value && value !== "我的创作");
+    .find(value => value && value !== "我的创作" && value.toLowerCase() !== "untitled");
   const { bpm, numerator, denominator } = timeline;
   return { ...(title ? { title } : {}), revision, trackCount: tracks.length,
     barCount: projectBars(state), bpm, numerator, denominator };

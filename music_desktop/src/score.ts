@@ -86,7 +86,9 @@ function measures(timeline: Summary["timeline"], sections: readonly Section[], r
       const value = +bpm.toFixed(4);
       if (visible || linear) {
         if (++directions > eventLimit) throw tooLarge();
-        const ramp = linear ? `<direction-type><words>线性变速 → ${+next.bpm.toFixed(2)}</words></direction-type>` : "";
+        const ramp = linear && Math.abs(next.bpm - bpm) >= 0.05
+          ? `<direction-type><words>线性变速 → ${+next.bpm.toFixed(2)}</words></direction-type>`
+          : "";
         marks += visible
           ? `<direction placement="above"><direction-type><metronome><beat-unit>quarter</beat-unit><per-minute>${value}</per-minute></metronome></direction-type>${ramp}<offset sound="yes">${offset}</offset><sound tempo="${value}"/></direction>`
           : `<sound tempo="${value}"><offset>${offset}</offset></sound>`;

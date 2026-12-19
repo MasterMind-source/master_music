@@ -125,7 +125,7 @@ module.exports = async function batch8({ win, js, wait, click, inputValue, resiz
     await close();
     await press(".track-header .preset-pill");
     await wait("document.querySelector('.sound-browser .preset-list')?.textContent.includes('玻璃钟')");
-    await press("[aria-label=关闭声音浏览器]");
+    await press("[aria-label=关闭音色库]");
     const source = JSON.parse(readFileSync(path.join(profile,".sound-library","sound_registry.json"))).sounds.find(s=>s.sound_id===preset.soundId);
     renameSync(source.internal_path, source.internal_path+".offline");
     await settings();
@@ -210,6 +210,7 @@ module.exports = async function batch8({ win, js, wait, click, inputValue, resiz
       const nav=${query(sidebar)}, failures=[];
       if (nav.scrollHeight>nav.clientHeight+1) failures.push("vertical overflow");
       for (const b of document.querySelectorAll('.window-bar button, #project-sidebar .sidebar-actions button, #project-sidebar .open-example, #project-sidebar .projects-label button')) {
+        if (b.closest('[popover]:not(:popover-open)')) continue;
         const r=b.getBoundingClientRect(), center=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
         if (!r.width || r.top<0 || r.bottom>innerHeight || !b.contains(center)) failures.push(b.outerHTML);
       }
@@ -343,9 +344,11 @@ module.exports = async function batch8({ win, js, wait, click, inputValue, resiz
       return js(active);
     };
     mode = "hold-listen";
+    await press(".bar .bar-more-trigger");
+    await wait("!!document.querySelector('#arranger-more-menu:popover-open')");
     await press(".bar .listen-controls span button");
     await press(".listen-dialog[open] button.primary");
-    await wait("document.querySelector('.bar .refine-stop')?.innerText.includes('听审中')");
+    await wait("document.querySelector('.bar .refine-stop')?.textContent.includes('听审中')");
     for (let n = 0; n < 150 && !held; n++) await new Promise(r=>setTimeout(r,20));
     assert.equal(held,1);
     const other = await newTask();
