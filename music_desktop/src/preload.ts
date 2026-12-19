@@ -229,6 +229,9 @@ const desktop: Desktop = {
       denominator,
       rev,
     ),
+  listVersions: (id, page) => ipcRenderer.invoke("desktop-project", id, "listVersions", page),
+  auditionVersion: (id, versionId) => ipcRenderer.invoke("desktop-project", id, "auditionVersion", versionId),
+  restoreVersion: (id, versionId, revision) => invokeEdit(id, "restoreVersion", versionId, revision),
   checkpoints: (
     id: string,
     action: "list" | "save" | "restore",

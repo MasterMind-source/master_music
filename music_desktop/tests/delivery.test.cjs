@@ -91,6 +91,12 @@ test("four presets preserve raw float WAV, 24-bit FLAC, MP3 320k, AAC 256k and s
   }
 });
 
+test("unspecified tonality does not emit a default key signature", async t => {
+  const { deliver } = await fixture(t);
+  const out = await deliver("musicxml");
+  assert.doesNotMatch(await fs.readFile(path.join(out.folder, "曲谱.musicxml"), "utf8"), /<key>/);
+});
+
 test("96 kHz project discloses 48 kHz MP3 conversion", async t => {
   const { deliver } = await fixture(t, undefined, 96000);
   const out = await deliver("mp3");
@@ -146,7 +152,10 @@ test("Markdown escapes each field and accepts only a current full master measure
 });
 
 test("whitelist package moves, reimports and renders offline without the original media or task files", async t => {
-  const { root, base, task, deliver, openTask, song } = await fixture(t);
+  const { root, base, task, deliver, openTask, song } = await fixture(t, async (_, root) => {
+    const { MusicInvariantsMemory } = await import("../../music_agent_core/packages/music-domain/src/music-memory.ts");
+    await new MusicInvariantsMemory().updateTimeline({ key: "D", mode: "minor" }).saveToFile(path.join(root, "music_invariants.json"));
+  });
   const src = path.join(base, "原素材.wav");
   await fs.writeFile(src, impulses(24000, [0, 500], 0.1));
   await task.importSample(null, src, 0, (await task.summary()).revision);
@@ -156,7 +165,11 @@ test("whitelist package moves, reimports and renders offline without the origina
   const out = await deliver("package", undefined, "flac");
   assert.deepEqual(await task.summary(), before);
   assert.deepEqual((await fs.readdir(out.folder)).sort(), ["工程", "曲谱.musicxml", "曲谱.pdf", "音源依赖.json", "歌曲简介.md", "混音.flac", "工程.mid"].sort());
-  assert.match(await fs.readFile(path.join(out.folder, "曲谱.musicxml"), "utf8"), /纯音频轨（无记谱音符）/);
+  const xml = await fs.readFile(path.join(out.folder, "曲谱.musicxml"), "utf8");
+  assert.match(xml, /纯音频轨（无记谱音符）/);
+  assert.ok(xml.includes("<key><fifths>-1</fifths><mode>minor</mode></key>"));
+  const standalone = await deliver("musicxml");
+  assert.equal(await fs.readFile(path.join(standalone.folder, "曲谱.musicxml"), "utf8"), xml);
   assert.equal((await fs.readFile(path.join(out.folder, "曲谱.pdf"))).subarray(0,5).toString(), "%PDF-");
   const entries = await fs.readdir(out.folder, { recursive: true });
   assert.equal(out.count, entries.length - 1);

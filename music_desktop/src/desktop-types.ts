@@ -201,6 +201,22 @@ declare global {
     desktop: Desktop;
   }
 }
+export type VersionPage = { offset?: number; limit?: number };
+export type ProjectVersion = {
+  id: string;
+  revision: number;
+  createdAt: string;
+  kind: "manual" | "manual-edit" | "chat" | "mix" | "listen" | "protection" | "restore" | "partial";
+  summary: string;
+  turnId?: string;
+  messageId?: string;
+  valid: boolean;
+  reason?: string;
+  missingAssets: string[];
+};
+export type VersionList = { items: ProjectVersion[]; total: number; hasMore: boolean };
+export type VersionAudition = { version: ProjectVersion; url: string };
+export type VersionRestore = { project: Summary; protectionVersionId: string; warnings: string[] };
 export type Checkpoint = {
   checkpoint_id: string;
   label: string;
@@ -523,6 +539,9 @@ export interface Desktop extends ListenDesktop {
     denominator: number,
     rev: number,
   ): Promise<Summary>;
+  listVersions(id: string, page?: VersionPage): Promise<VersionList>;
+  auditionVersion(id: string, versionId: string): Promise<VersionAudition>;
+  restoreVersion(id: string, versionId: string, expectedRevision: number): Promise<VersionRestore>;
   checkpoints(
     id: string,
     action: "list",

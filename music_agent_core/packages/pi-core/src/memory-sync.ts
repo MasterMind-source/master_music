@@ -77,6 +77,27 @@ export function groupMemory(current: MusicInvariantsMemory, target: ReturnType<M
   return next;
 }
 
+/** Rebind a historical arrangement to the current session. User constraints survive rollback.
+ * A legacy checkpoint has no key provenance or section plan. */
+export function restoredMusicMemory(current: MusicInvariantsMemory, saved: object | undefined,
+    project: Record<string, any>, checkpointId: string) {
+  const live = current.snapshot();
+  const next = MusicInvariantsMemory.fromSnapshot({
+    ...(!saved ? { key_unspecified: true } : saved),
+    project_group_id: undefined, project_operation_id: undefined,
+    locked_scopes: live.locked_scopes, recent_feedback: live.recent_feedback,
+    checkpoints: live.checkpoints, active_checkpoint_id: checkpointId,
+  });
+  next.reconcileDiskSession(project.session_id, project.revision);
+  next.invalidateEvidence();
+  next.invalidateCalibrationEvidence();
+  next.invalidateAnchorGate();
+  const ids = new Set(project.tracks.map((track: { track_id: string }) => track.track_id));
+  for (const id of Object.keys(next.snapshot().track_roles)) if (!ids.has(id)) next.removeTrackRole(id);
+  syncMusicMemoryFromResult(next, project, "music_inspect", { view: "summary" });
+  return next;
+}
+
 export function syncMusicMemoryFromResult(
   musicMemory: MusicInvariantsMemory,
   body: Record<string, unknown>,

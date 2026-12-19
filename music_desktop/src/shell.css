@@ -35,7 +35,7 @@
 }
 .work {--chat-width:780px}
 .work>header {height:42px;min-height:42px;border:0}
-.new-conversation>header>.thread-title {visibility:hidden}
+.new-conversation>header>.thread-title:not([data-named=true]) {visibility:hidden}
 .new-conversation .hero-logo {width:42px;height:42px;margin-bottom:12px}
 .empty h1 {font-size:clamp(23px,2.2vw,32px);font-weight:550;margin-bottom:4px;letter-spacing:-.045em}
 .empty-sub {display:inline-flex;align-items:center;justify-content:center;gap:6px}
@@ -559,9 +559,9 @@
 }
 .project-result-bar > svg {flex:none;color:var(--ink-muted)}
 .project-result-bar > strong {flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.project-result-bar > small {white-space:nowrap}
 .project-result-bar .listen-controls {display:contents}
 .project-result-bar > button {white-space:nowrap;border:1px solid var(--line);padding:3px 7px}
+.project-result-bar > .version-chip {border-radius:999px;color:var(--ink-muted);font-variant-numeric:tabular-nums}
 /* Skills: Settings library, quick project-pin popover, $ autocomplete, and turn badges */
 .skills-settings {display:grid;gap:14px}
 .skill-group {display:grid;gap:8px}
@@ -902,7 +902,7 @@
 
 /* Run history and turn budget */
 .work>header>.run-trigger {margin-left:0; padding:5px 9px}
-.work>header>.thread-title {flex:1}
+.work>header>.thread-title {flex:1;min-width:0}
 .work>header>.chat-menu {margin-left:0}
 .run-panel {box-sizing:border-box;width:min(630px,94vw);max-height:90vh;overflow:auto;
   padding:20px;border:1px solid var(--line);border-radius:6px;color:var(--ink);font-size:13px;box-shadow:0 14px 50px var(--shadow-medium)}
@@ -1018,6 +1018,42 @@
 .export-dialog .export-recovery {display:flex;flex-wrap:wrap;gap:5px;color:var(--warn-ink)}
 .export-dialog .export-recovery p {flex-basis:100%;overflow-wrap:anywhere}
 .export-dialog footer span {flex:1;min-width:0;overflow-wrap:anywhere}
+
+.desktop-shell[data-compact=true] .version-history-trigger span {display:none}
+.version-history[open] {display:flex;flex-direction:column}
+.version-history > header {flex:none;min-height:64px}
+.version-history > header p {margin-top:4px;font-size:12px;color:var(--ink-muted)}
+.version-history .version-audition {flex:none;padding:10px 16px;border-bottom:1px solid var(--line);background:var(--bg-sidebar)}
+.version-audition audio {display:block;width:100%;height:40px;margin-top:8px}
+.version-audition p {margin-top:8px;font-size:13px}
+.version-actions {display:flex;align-items:center;flex-wrap:wrap;gap:6px}
+.version-actions button,.version-more {border:1px solid var(--line);border-radius:6px}
+.version-actions button[aria-pressed=true] {border-color:var(--accent);color:var(--accent)}
+.version-actions .version-refresh {margin-inline-start:auto}
+.version-timeline {min-height:0;overflow:auto;overscroll-behavior:contain;padding:12px 16px}
+.version-timeline ol {list-style:none;margin:0;padding:0}
+.version-timeline li {position:relative;border-inline-start:1px solid var(--line);margin-inline-start:5px;padding:0 0 4px 12px}
+.version-timeline li::before {
+  content:"";position:absolute;inset:15px auto auto -4px;width:7px;height:7px;
+  border-radius:50%;background:var(--line-strong);
+}
+.version-timeline li:has([aria-pressed=true])::before {background:var(--accent)}
+.version-timeline .version-row {
+  display:grid;gap:4px;width:100%;padding:8px 10px;text-align:start;
+  border:1px solid transparent;border-radius:6px;overflow-wrap:anywhere;
+}
+.version-timeline .version-row[aria-pressed=true] {border-color:var(--line-strong);background:var(--bg-hover)}
+.version-row-meta {display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 10px;font-size:12px;color:var(--ink-muted)}
+.version-row-meta strong {font-size:13px;color:var(--ink)}
+.version-row-meta time {font-variant-numeric:tabular-nums}
+.version-summary,.version-empty {font-size:13px;color:var(--ink-muted)}
+.version-issue,.version-message {font-size:12px;color:var(--warn-ink);overflow-wrap:anywhere}
+.version-timeline > p {padding:5px 0 8px}
+.version-more {margin:6px 0 0 18px}
+.version-history > footer {flex:none;max-height:35dvh;overflow:auto;font-size:13px}
+.version-history footer :is(.version-result,.version-message,.version-confirm) {flex-basis:100%;line-height:1.5;overflow-wrap:anywhere}
+.version-result ul {margin:4px 0;padding-inline-start:20px;color:var(--warn-ink)}
+
 .transport-playback-state {max-width:100%;white-space:normal;overflow-wrap:anywhere;color:var(--ink-muted);font-size:12px}
 
 .desktop-shell > .lock-guidance {

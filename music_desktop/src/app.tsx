@@ -22,6 +22,7 @@ import { SkillPopover } from "./skill-popover";
 import { ambiguousTracks, gainTarget, isSelectedGainTarget } from "./chat-verification";
 import { ModelSettings } from "./model-settings";
 import { Arranger } from "./arranger";
+import { VersionHistory, conversationLabel, projectTitle, type VersionTarget } from "./version-history";
 import { removeAuditionNotes } from "./audition-notes";
 import { SoundBrowser } from "./sound-browser";
 import type { LockConflict, Track, Summary, SyncState, ChatToolEvent, LegacySkill, SkillSummary } from "./desktop-types";
@@ -43,6 +44,8 @@ const logo = new URL(
 type Task = {
   id: string;
   title: string;
+  customTitle?: boolean;
+  projectName?: string | null;
   messages: string[];
   replies?: Record<number, string>;
   draft: string;
@@ -100,6 +103,14 @@ const emptyTask = (projectId = defaultProject.id): Task => ({
 
 type Workspace = { projects: Project[]; tasks: Task[]; active: string };
 type SavedTask = Omit<Task, "creationMode"> & { creationMode?: CreationMode | "blueprint" };
+
+function threadLabel(task: Task, summary?: Summary) {
+  const label = conversationLabel(task.title, task.messages[0], task.customTitle);
+  if (task.customTitle && label) return label;
+  const name = summary ? summary.name : task.projectName !== undefined ? task.projectName :
+    Object.values(task.activity ?? {}).reverse().find(activity => activity.projectResult)?.projectResult?.title;
+  return projectTitle(name, label) ?? (task.messages.length ? "未命名对话" : "新对话");
+}
 
 function migrateBlueprint(task: SavedTask): Task {
   return {
@@ -185,6 +196,8 @@ function reconcileTurn(task: Task, state: SyncState): Task {
         ...next.activity,
         [index]: restoreActivity(outcome.activity, next.activity?.[index]),
       };
+      if (missingProjectResult && outcome.activity?.projectResult?.revision === state.revision)
+        next.projectName = projectTitle(outcome.activity.projectResult.title) ?? null;
       delete next.interrupted![index];
       if (outcome.failure) next.failures![index] = outcome.failure;
       else delete next.failures![index];
@@ -684,6 +697,18 @@ function App() {
   const summaryOwner = useRef("");
   const exampleToPlay = useRef<string | null>(null);
   const [playRequest, requestPlay] = useState<{ id: string; revision: number; bars: number }>();
+  const [versionPanel, setVersionPanel] = useState<{ id: string; target?: VersionTarget }>();
+  const versionPanelOpen = versionPanel?.id === task.id;
+  function applyProjectSummary(id: string, state: Summary) {
+    const name = projectTitle(state.name) ?? null;
+    summaryOwner.current = id;
+    setSummary(state);
+    setWorkspace(workspace => {
+      const thread = workspace.tasks.find(t => t.id === id);
+      if (!thread || thread.projectName === name) return workspace;
+      return { ...workspace, tasks: workspace.tasks.map(t => t === thread ? { ...t, projectName: name } : t) };
+    });
+  }
   const [targetRequest, chooseTarget] = useState<{ id: string; text: string }>();
   const [summary, setSummary] = useState<Summary>();
   const [selected, selectTrack] = useState<{
@@ -770,8 +795,7 @@ function App() {
             exampleToPlay.current = null;
             requestPlay({ id: task.id, revision: s.revision, bars: projectBars(s) });
           }
-          summaryOwner.current = task.id;
-          setSummary(s);
+          applyProjectSummary(task.id, s);
         }
       })
       .catch(() => {
@@ -785,16 +809,25 @@ function App() {
     {},
   );
   const commandAudio = audioByTask[task.id];
+  const commandPlayer = useRef<HTMLAudioElement>(null);
+  function openVersionHistory(target?: VersionTarget) {
+    commandPlayer.current?.pause();
+    setAudioByTask(all => ({ ...all, [task.id]: null }));
+    if (exampleToPlay.current === task.id) exampleToPlay.current = null;
+    requestPlay(undefined);
+    setVersionPanel({ id: task.id, target });
+  }
   useEffect(
     () =>
       window.desktop.onAudio((id, url) => {
-        setAudioByTask((all) => ({ ...all, [id]: url }));
+        if (id !== versionPanel?.id) setAudioByTask((all) => ({ ...all, [id]: url }));
       }),
-    [],
+    [versionPanel?.id],
   );
   useEffect(() => {
     setSummary(undefined);
     setSummaryError("");
+    setVersionPanel(undefined);
   }, [task.id]);
   const transcript = useRef<HTMLElement>(null);
   const transcriptContent = useRef<HTMLDivElement>(null);
@@ -1038,7 +1071,6 @@ function App() {
       ...t,
       placeholder: false,
       modelPick:t.modelPick ?? item.preferences?.model,
-      title: index || t.title !== "新创作" ? t.title : (item.blueprint?.text.trim() || (item.blueprint ? "蓝图创作" : message)).slice(0, 22),
       messages: [...t.messages, message],
       queue: t.queue?.filter(q => q.key !== item.key),
       selections: item.selection ? { ...t.selections, [index]: item.selection } : t.selections,
@@ -1098,8 +1130,8 @@ function App() {
           if (notifyPrefsRef.current.desktop && (document.hidden || !document.hasFocus())) {
             const pr = settledActivity?.projectResult;
             const summaryBody = pr
-              ? `${pr.title?.trim() || "编曲结果"}已就绪`
-              : `${thread.title} 已完成回复`;
+              ? `${projectTitle(pr.title) ?? "编曲结果"}已就绪`
+              : `${threadLabel(workspaceRef.current.tasks.find(t => t.id === id) ?? thread)} 已完成回复`;
             void window.desktop.notifyTaskDone?.({
               taskId: id,
               title: "Master Music 创作完成",
@@ -1141,6 +1173,7 @@ function App() {
           t.id === id
             ? settleBlueprint({
                 ...t,
+                ...(settled?.projectResult ? { projectName: projectTitle(settled.projectResult.title) ?? null } : {}),
                 activity: { ...t.activity, [index]: activity },
                 replies: { ...t.replies, [index]: reply },
                 paused: paused ? { ...t.paused, [index]: true } : t.paused,
@@ -1479,12 +1512,13 @@ function App() {
       '[data-thread-id] [aria-current="page"]');
   }
   function threadRow(thread: Task) {
+    const title = threadLabel(thread, thread.id === task.id ? activeSummary : undefined);
     return (
       <div className="thread-row" key={thread.id} data-thread-id={thread.id}>
         {renaming === thread.id ? (
-          renameField(thread.id, thread.title, (title) =>
+          renameField(thread.id, title, (title) =>
             setTasks((all) =>
-              all.map((t) => (t.id === thread.id ? { ...t, title, placeholder:false } : t)),
+              all.map((t) => (t.id === thread.id ? { ...t, title, customTitle: true, placeholder:false } : t)),
             ),
           )
         ) : (
@@ -1494,7 +1528,7 @@ function App() {
             disabled={locked}
             onClick={() => selectConversation(thread.id)}
           >
-            {thread.title}
+            {title}
             {task.id !== thread.id &&
               (pendingByTask[thread.id] ? (
                 <i className="working-pulse" aria-label="生成中" />
@@ -1506,11 +1540,11 @@ function App() {
           </button>
         )}
         {thread.id !== task.id && controllableTurnId(thread.id) &&
-          <button type="button" className="refine-stop chat-stop" aria-label={"停止后台对话 " + thread.title}
+          <button type="button" className="refine-stop chat-stop" aria-label={"停止后台对话 " + title}
             onClick={() => pause(thread.id)}>停止对话</button>}
         {listen.stop(thread.id)}
         <details className="thread-menu">
-          <summary aria-label={thread.title + " 对话操作"}><Icon name="more" size={16}/></summary>
+          <summary aria-label={title + " 对话操作"}><Icon name="more" size={16}/></summary>
           <div
             onClick={(e) => {
               const menu = e.currentTarget.closest("details")!;
@@ -1553,7 +1587,8 @@ function App() {
                       addThread(thread.projectId, {
                         ...thread,
                         ...fork,
-                        title: thread.title + " · 分支",
+                        title: title + " · 分支",
+                        customTitle: true,
                         draft: "",
                         pinned: false,
                       });
@@ -1588,7 +1623,7 @@ function App() {
               }
               onClick={async () => {
                 if (
-                  !window.confirm(`永久删除「${thread.title}」及其本地工程？`)
+                  !window.confirm(`永久删除「${title}」及其本地工程？`)
                 )
                   return;
                 setManaging(true);
@@ -1611,6 +1646,8 @@ function App() {
     );
   }
   const activeSummary = summaryOwner.current === task.id ? summary : undefined;
+  const activeTitle = threadLabel(task, activeSummary);
+  const currentRevision = sync?.revision ?? activeSummary?.revision;
   const conflict = Object.hasOwn(conflicts, task.id) ? lockGuidance(conflicts[task.id] ?? undefined, activeSummary) : undefined;
   const dismissConflict = () => setConflicts(previous => {
     const { [task.id]: _, ...rest } = previous;
@@ -1635,6 +1672,22 @@ function App() {
       style={{ paddingRight: frameInset }}>
       {listen.dialog}
       {optimization.dialog}
+      {versionPanelOpen && <VersionHistory key={task.id} id={task.id} target={versionPanel.target}
+        summary={activeSummary} revision={currentRevision} generation={generation}
+        mixPending={optimization.pending}
+        restoreBlocked={sync?.diskReopenRequired ? "请重新打开工程后再恢复版本。" :
+          pending || detachedTurn || sync?.activeTurnId || sync?.pendingSaveTurnId ? "请先结束对话并保存当前工程。" : undefined}
+        close={() => setVersionPanel(undefined)}
+        openMixer={() => {
+          setVersionPanel(undefined);
+          openStudio();
+          toggleMixer(true);
+        }}
+        refreshProject={() => bump(n => n + 1)}
+        onRestored={({ project }) => {
+          applyProjectSummary(task.id, project);
+          bump(n => n + 1);
+        }}/>}
       {conflict && <div className="lock-guidance transport-status" role="alert">
         <span>{conflict.reason}</span>
         <button type="button" disabled={task.archived} onClick={() => {
@@ -1644,16 +1697,23 @@ function App() {
         }}>填入建议</button>
         <button type="button" onClick={dismissConflict}>关闭</button>
       </div>}
-      {searchOpen && <ConversationSearch tasks={tasks} projects={projects} select={selectConversation} close={closeSearch}/>}
+      {searchOpen && <ConversationSearch
+        tasks={tasks.map(t => ({ ...t, title: threadLabel(t, t.id === task.id ? activeSummary : undefined) }))}
+        projects={projects} select={selectConversation} close={closeSearch}/>}
       <header className="window-bar"><button aria-label="后退" title="后退" disabled={destination(-1)<0} onClick={()=>navigate(-1)}><Icon name="back"/></button>
         <button aria-label="前进" title="前进" disabled={destination(1)<0} onClick={()=>navigate(1)}><Icon name="forward"/></button>
         <button ref={navToggle} type="button" title="项目导航 (Ctrl/⌘+B)" aria-label="展开或收起侧栏"
           aria-controls="project-sidebar" aria-expanded={nav} aria-keyshortcuts="Control+B Meta+B" onClick={() => setNav(!nav)}><Icon name="panels"/></button>
         <span className="window-location">{projects.find(p=>p.id===task.projectId)?.title}</span>
-        <SongBar key={task.id} id={task.id} summary={activeSummary}
+        <SongBar key={task.id} id={task.id}
+          summary={activeSummary && { ...activeSummary, name: projectTitle(activeSummary.name) }}
           disabled={blocked || locked || !!sync?.pendingSaveTurnId}
           frozen={!!sync?.invariants?.lockedScopes.some(lock => lock.target === "all")}
           refresh={() => bump(n => n + 1)}/>
+        <button type="button" className="window-pane-button version-history-trigger" aria-haspopup="dialog"
+          aria-label="版本历史" title="版本历史" onClick={() => openVersionHistory()}>
+          <Icon name="reset" size={16}/><span>版本历史</span>
+        </button>
         <ThemePicker/>
         <button type="button" aria-label="键盘快捷键" title="键盘快捷键" onClick={() => shortcuts.current?.showModal()}>
           <Icon name="help" size={16}/>
@@ -1843,9 +1903,8 @@ function App() {
       </nav>
       <section className={"work" + (!task.messages.length && !task.archived ? " new-conversation" : "")}>
         <header>
-          <span className="thread-title"><Icon name="folder" size={15}/>
-            {task.messages.length===0&&task.title==="新创作"?"新对话":task.title}
-            {task.archived && " · 已归档"}
+          <span className="thread-title" data-named={activeTitle !== "新对话"}><Icon name="folder" size={15}/>
+            <span title={activeTitle}>{activeTitle}{task.archived && " · 已归档"}</span>
           </span>
           <RunPanel key={task.id} id={task.id} sync={sync} />
           <details className="thread-menu chat-menu" hidden={!task.messages.length}>
@@ -1877,8 +1936,8 @@ function App() {
             </div>
           </details>
         </header>
-        {commandAudio && (
-          <audio aria-label="命令试听" controls autoPlay src={commandAudio} />
+        {commandAudio && !versionPanelOpen && (
+          <audio ref={commandPlayer} aria-label="命令试听" controls autoPlay src={commandAudio} />
         )}
         <article
           key={task.id}
@@ -1990,15 +2049,17 @@ function App() {
                       </div>
                       {!live && turnActivity?.projectResult && (() => {
                         const result = turnActivity.projectResult;
-                        const revision = sync?.revision ?? activeSummary?.revision;
-                        const version = revision === result.revision ? "当前版本" : `修订 ${result.revision}`;
-                        const name = result.title?.trim() ||
-                          (activeSummary?.revision === result.revision ? activeSummary.name?.trim() : undefined);
-                        const title = name && name !== "我的创作" ? name : "编曲结果";
+                        const turnId = task.turnIds?.[i];
+                        const title = projectTitle(result.title, turnId && turnId === sync?.lastCommittedTurnId &&
+                          activeSummary?.revision === result.revision ? activeSummary.name : undefined) ?? "编曲结果";
                         return <div className="project-result-bar" role="group" aria-label="编曲结果">
                           <Icon name="arrange" size={16}/>
                           <strong title={title}>{title}</strong>
-                          <small title={`修订 ${result.revision}`}>{version}</small>
+                          <button type="button" className="version-chip" aria-haspopup="dialog"
+                            title={turnId ? "在版本历史中定位" : "查看版本历史"}
+                            onClick={() => openVersionHistory(turnId ? { revision: result.revision, turnId } : undefined)}>
+                            修订 {result.revision}
+                          </button>
                           <button type="button" onClick={openStudio}>查看编曲台</button>
                           {listen.controls(result.revision)}
                         </div>;
@@ -2468,6 +2529,7 @@ function App() {
             <Arranger
               playRequest={playRequest?.id === task.id ? playRequest : undefined}
               onPlayRequestHandled={() => requestPlay(undefined)}
+              suspendPlayback={versionPanelOpen}
               listenControls={listen.controls()}
               key={task.id}
               id={task.id}

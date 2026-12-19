@@ -28,6 +28,7 @@ type Pending = {
   action: Action;
   previous_digest: string;
   mix_only?: boolean;
+  listenRun?: string;
   mixEvent?: AppliedMix;
   engine_revision: number;
   before: MusicInvariantsSnapshot;
@@ -56,6 +57,8 @@ type Host = {
   dropped(id: string): void;
   changed(mixRevision?: number): void;
   freeze(): Promise<void>;
+  preserveVersion(): Promise<void>;
+  archiveVersion(kind: "listen" | "mix", revision: number, turnId?: string): Promise<void>;
   enqueue<T>(run: () => Promise<T>): Promise<T>;
 };
 
@@ -193,6 +196,9 @@ export function projectTransactions(host: Host) {
           await sync(file);
         }
         if (process.platform !== "win32") await sync(directory);
+        // Keep the intent until the confirmed revision is archived. Reconciliation
+        // can finish this step after a lost reply without replaying the commit.
+        await host.archiveVersion("mix", state.revision);
       }
       await rm(journal);
       host.changed(applied ? state.revision : undefined);
@@ -208,6 +214,8 @@ export function projectTransactions(host: Host) {
     await sync(memoryFile);
     if (process.platform !== "win32") await sync(directory);
     memory.adoptGroup(next);
+    if (applied && !state.commit_identity.no_op && p.listenRun !== undefined)
+      await host.archiveVersion("listen", state.revision, p.listenRun);
     await rm(journal);
     host.changed();
   }
@@ -258,6 +266,7 @@ export function projectTransactions(host: Host) {
     signal?: AbortSignal,
     verify_true_peak_before_commit?: boolean,
     mixEvent?: AppliedMix,
+    listenRun?: string,
   ) {
     const p: Pending = {
       task_id: taskId,
@@ -267,6 +276,7 @@ export function projectTransactions(host: Host) {
       action,
       previous_digest: state.project_digest,
       ...(candidate?.mixOnly && { mix_only: true, mixEvent }),
+      ...(listenRun !== undefined && { listenRun }),
       engine_revision: state.engine_revision,
       before: memory.snapshot(),
       after,
@@ -472,7 +482,7 @@ export function projectTransactions(host: Host) {
         await discard();
         return { state: "ABORTED", txn_id: id };
       }),
-    commitCandidate: (id: string, signal?: AbortSignal, options?: { verify_true_peak_before_commit?: boolean; mixEvent?: AppliedMix; candidate_revision?: number }) =>
+    commitCandidate: (id: string, signal?: AbortSignal, options?: { listenRun?: string; verify_true_peak_before_commit?: boolean; mixEvent?: AppliedMix; candidate_revision?: number }) =>
       enqueue(async () => {
         writable();
         if (last?.group_id === id) return last;
@@ -485,8 +495,10 @@ export function projectTransactions(host: Host) {
           const state = await inspect();
           if (state.revision !== c.revision || state.engine_revision !== c.engine)
             throw Error("stale_expected_revision");
+          if (c.mixOnly || options?.listenRun !== undefined) await host.preserveVersion();
           if (!c.mixOnly)
-            return await coordinate("commit", id, state, c.memory.snapshot(), c, signal, options?.verify_true_peak_before_commit);
+            return await coordinate("commit", id, state, c.memory.snapshot(), c, signal,
+              options?.verify_true_peak_before_commit, undefined, options?.listenRun);
           // Keep a complete, revision-fenced fallback in case the confirmed commit
           // is followed by a lost connection. Read both views under the writer.
           const staged = await send({ candidate: c, mix_snapshot: true }, randomUUID());
@@ -528,6 +540,11 @@ export function projectTransactions(host: Host) {
     }),
     runMix: <T>(signal: AbortSignal, work: () => Promise<T>) => mixTurn.run(signal, work),
     mixFrozen: () => mixFrozen,
+    assertRestorable() {
+      if (current?.phase === "ACTIVE") throw Error("有尚未采纳的候选，请先采纳或放弃混音后再恢复版本。");
+      writable();
+    },
+    restored() { groups.clear(); last = undefined; },
     readMixer: () => enqueue(() => {
       writable();
       dropDisconnected();

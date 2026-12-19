@@ -7,7 +7,7 @@ import { AUDIO_MAX_BYTES, AudioError, NativeAudio, audioFailure, nativeAudioFFmp
 import type { SkillStore } from "../../music_agent_core/types.js" with { "resolution-mode": "import" };
 import { checkedCreationMode, checkedSkills, type CreationMode, type ModelPick, type TurnPreferences } from "./composer-options";
 import type { PreviewAudio, PreviewFile, ReferenceAudioType } from "./preview-file";
-import type { ImportedSample, SampleProgress, BassPreviewReport, ChatReply, Desktop, ExportFormat, ExportResult, MidiImportDraft, MidiImportPreview, MidiImportResult, MidiPreviewOptions, ReferenceAsset, ReferenceCalibrationInput, ReferenceHarmonyChoice, ReferenceImportInput, ReferenceRange, ReferenceSourceMode, ReferenceStem, SoundImportResult } from "./desktop-types";
+import type { VersionPage, ProjectVersion, ImportedSample, SampleProgress, BassPreviewReport, ChatReply, Desktop, ExportFormat, ExportResult, MidiImportDraft, MidiImportPreview, MidiImportResult, MidiPreviewOptions, ReferenceAsset, ReferenceCalibrationInput, ReferenceHarmonyChoice, ReferenceImportInput, ReferenceRange, ReferenceSourceMode, ReferenceStem, SoundImportResult } from "./desktop-types";
 import type { EditorSelection, ChatProgress, LockScopeInput } from "./sync-types";
 import { projectFolders } from "./project-folders";
 import { modelConnection } from "./model-connection";
@@ -177,6 +177,9 @@ type Task = {
     denominator: number,
     rev: number,
   ): Promise<unknown>;
+  listVersions(page?: VersionPage): ReturnType<Desktop["listVersions"]>;
+  auditionVersion(versionId: string): Promise<{ version: ProjectVersion; bytes: PreviewAudio }>;
+  restoreVersion(versionId: string, expectedRevision: number): ReturnType<Desktop["restoreVersion"]>;
   checkpoints(
     action: "list" | "save" | "restore",
     labelOrId?: string,
@@ -661,6 +664,8 @@ export function installProjects(
         default: throw Error("无效技能操作");
       }
     }
+    // Historical playback must never reopen a closed writer or evict another session.
+    if (op === "auditionVersion" && !sessions.has(id)) throw Error("工程会话已关闭，请重新打开版本列表。");
     const entry = await acquire(id);
     const task = entry.task;
     const publishMix: PublishMix = (a, b) => media.issueMix(a, b, id);
@@ -822,6 +827,23 @@ export function installProjects(
       )
         throw Error("无效速度或拍号");
       return task.setTimeline(bpm, numerator, denominator, rev);
+    }
+    if (op === "listVersions") {
+      const page = args[0] as VersionPage | undefined;
+      if (page !== undefined && (!page || typeof page !== "object" || Array.isArray(page))) throw Error("无效版本分页");
+      return task.listVersions(page);
+    }
+    if (op === "auditionVersion" || op === "restoreVersion") {
+      const version = args[0];
+      if (typeof version !== "string" || !/^[a-zA-Z0-9._-]{1,64}$/.test(version)) throw Error("无效版本编号");
+      if (op === "restoreVersion") {
+        if (entry.busyChat || leases.has(id) || audioJobs.has(id) || mixJobs.has(id)) throw Error("请等待当前任务结束");
+        if (!Number.isSafeInteger(args[1]) || Number(args[1]) < 0) throw Error("无效工程修订");
+        return task.restoreVersion(version, Number(args[1]));
+      }
+      const { bytes, version: metadata } = await task.auditionVersion(version);
+      try { return { url: media.issue(bytes, id), version: metadata }; }
+      finally { if (!(bytes instanceof Uint8Array)) bytes.release(); }
     }
     if (op === "checkpoints") {
       const [action, value] = args;
@@ -1590,7 +1612,7 @@ export function installProjects(
           "pan",
           "note",
         ].includes(op) ||
-        (op === "checkpoints" && args[0] === "restore") ||
+        op === "restoreVersion" || (op === "checkpoints" && args[0] === "restore") ||
         (op === "commitMidi" && (value as MidiImportResult).status !== "failed")
       )
         changed(id);
@@ -1604,7 +1626,7 @@ export function installProjects(
     if (samples) return work.finally(() => { sampleJobs.delete(id); });
     if (referenceJob) return work.finally(() => { referenceJobs.delete(id); });
     // Electron serializes rejected Errors without their custom fields.
-    if (["optimizeMix", "applyMix", "mixerEdit", "mix", "edit", "renameProject", "sendLevel", "clearSolo", "pan", "gain"].includes(op)) {
+    if (["restoreVersion", "optimizeMix", "applyMix", "mixerEdit", "mix", "edit", "renameProject", "sendLevel", "clearSolo", "pan", "gain"].includes(op)) {
       return work.catch(error => {
         if (!["locked_scope", "locked_scope_violation"].includes(error?.code) || !error.details) throw error;
         return { error_code: error.code, details: error.details };

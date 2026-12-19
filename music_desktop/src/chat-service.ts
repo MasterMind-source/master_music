@@ -419,7 +419,7 @@ export async function createDesktopChat(
   ackManualEdits?: (throughSeq: number) => Promise<void>,
   onSyncChange?: () => void,
   projectResult?: (revision: number, sessionId?: string) => Promise<ProjectResultSnapshot | undefined>,
-  host?: ChatHost,
+  host?: ChatHost & { finishVersion?(turnId: string, settlement: ChatSettlement): Promise<void> },
 ) {
   const file = path.join(root, "desktop-chat.json");
   const receiptFile = path.join(root, "desktop-chat-pending.json");
@@ -893,6 +893,13 @@ export async function createDesktopChat(
     if (wrote || uncertainWrite) failure.resume = true;
     if (uncertainWrite) failure.retryable = false;
     if (status === "failed") failure.message += " " + writeSummary(resultSettlement);
+    if (host?.finishVersion) {
+      try { await host.finishVersion(turn.id, resultSettlement); }
+      catch {
+        historyNotice = "工程已写入，版本留档失败。请检查可用空间和工程目录权限。";
+        onSyncChange?.();
+      }
+    }
     const peak = status === "completed" && resultSettlement.writeState === "confirmed" ? mixPeak : undefined;
     let warning = "";
     if (peak?.true_peak_warning === "master_clipping" && peak.true_peak_dbtp !== undefined &&
@@ -1724,6 +1731,14 @@ export async function createDesktopChat(
     reset,
     compact,
     syncState, reconciled,
+    async projectRestored() {
+      // The next prompt derives state/anchors and pending edits from the new head.
+      // Never rewrite the frozen history prefix or retry an old program on this head.
+      if (history.ptcRecovery || history.interruptedWrite)
+        await commit({ ...history, ptcRecovery: undefined, interruptedWrite: undefined });
+      const receipt = await readJson(path.join(root, ".mix-commit.json")) as { operation_id?: string } | undefined;
+      if (receipt?.operation_id) await writeJsonAtomic(path.join(root, ".applied-mix-ack.json"), receipt.operation_id);
+    },
     requiresReopen: () => {
       const marker = (pendingSave ?? history).interruptedWrite;
       return !!marker && verifiedTurn !== marker.turnId;

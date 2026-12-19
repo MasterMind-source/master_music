@@ -1,3 +1,6 @@
+import { CheckpointStore, type VersionEntry, type VersionKind } from "../../music_integration/packages/core/checkpoints.ts";
+import { restoredMusicMemory } from "../../music_agent_core/packages/pi-core/src/memory-sync.ts";
+import type { ProjectVersion, VersionPage, VersionRestore } from "./desktop-types.ts";
 import { readSongMeta } from "./preferences.ts";
 import { checkExportSpace, selectHandoffMidi, songMarkdown, stagePortableProject, type FullMaster } from "./delivery.ts";
 import { musicXML, scoreParts } from "./score.ts";
@@ -362,6 +365,11 @@ export async function openTask(
   const memoryFile = join(root, "music_invariants.json"),
     memory = await MusicInvariantsMemory.loadFromFile(memoryFile);
   const ledger = desktopLedger(ledgerDirectory ?? join(root, "..", ".run-ledger"), taskId, engineBinary, () => { if (chat) syncChanged(); });
+  const checkpoints = new CheckpointStore(root);
+  const historyAudio = new Map<string, { file: string; size: number }>();
+  let nativeSession = "";
+  let initialEmptyRevision: number | undefined;
+  let pendingTurn: { turnId: string; revision: number } | undefined;
   const agentCall = new AsyncLocalStorage<AgentCall>();
   let generation = randomUUID();
   // Only acknowledged saves and clean Engine business snapshots qualify.
@@ -456,6 +464,7 @@ export async function openTask(
   });
   const transactions = projectTransactions({taskId, resources, memoryFile, memory,
     generation: () => generation, client: () => client, enqueue:runProject, freeze:freezeWrites,
+    preserveVersion, archiveVersion,
     dropped: id => listening.dropped(id),
     changed(mixRevision) {
       if (mixRevision !== undefined) resumePoint = { revision: mixRevision, source: "save" };
@@ -471,6 +480,7 @@ export async function openTask(
     try { await closing.close(); } finally {
       activeClients.delete(closing);
       listening.clear();
+      historyAudio.clear();
       await rm(directory, { recursive: true, force: true, maxRetries: 3 });
     }
   }
@@ -521,13 +531,33 @@ export async function openTask(
     revision?: number,
   ) => {
     const result = await runProject(async () => {
+      const context = agentCall.getStore();
+      if (name === "music_batch" && containsRestore(name, params))
+        throw Error("请单独恢复版本，以便先备份当前工程。");
+      if (name === "music_project" && params.action === "checkpoint_restore") {
+        transactions.assertRestorable();
+        const id = String(params.checkpoint_id ?? "");
+        const record = await checkpoints.get(nativeSession, id);
+        if (record.native_snapshot) {
+          if (params.rearrangement_only) throw Error("此版本是完整工程，不能仅恢复编曲。");
+          const restored = await restoreVersion(id, revision ?? head.project_revision, context);
+          return restored.receipt;
+        }
+        // Older partial arrangement commands retain their scoped engine semantics.
+        await protectCurrent(revision ?? head.project_revision);
+      }
+      const mutation = !isReadOnlyMusicTool(name, params, "dedup") && name !== "music_audition_render" &&
+        !(name === "music_project" && ["checkpoint_save", "save"].includes(String(params.action)));
       if (!isReadOnlyMusicTool(name, params)) {
+        if (pendingTurn && pendingTurn.turnId !== context?.turn) await flushTurn();
+        if (context && mutation && !pendingTurn && revision === head.project_revision) await preserveVersion();
         await transactions.discard();
         if (name === "music_arrange" && params.action === "desktop_edit" &&
             (params.edit_action === "undo" || params.edit_action === "redo")) {
           const group = await transactions.history(params.edit_action, revision,
             typeof params.track_id === "string" ? params.track_id : undefined,
             typeof params.group_id === "string" ? params.group_id : undefined);
+          if (group && context) pendingTurn = { turnId: context.turn, revision: group.revision };
           if (group) return { status:"succeeded" as const, result:group, revision:group.revision, operation_id:group.commit_identity.operation_id,
             operationId:group.commit_identity.operation_id, summary:"group restored", error_code:undefined, revision_confirmed:true };
         }
@@ -537,14 +567,18 @@ export async function openTask(
         if ((current.tracks as Summary["tracks"]).some(track => track.sound_binding?.sound_id === params.sound_id))
           throw Error("音轨正在使用这个音源，请先更换音色");
       }
-      const context = agentCall.getStore();
       if (name === "music_mix" || name === "music_batch") params = hostArguments(params, memory.snapshot().session_id);
       const logicalId = typeof params.operation_id === "string" ? params.operation_id :
         revision !== undefined ? JSON.stringify([name, params, revision]) : "manual-" + ++manualSequence;
       const binding = context?.binding ?? bindOperation(taskId, generation, revision ?? head.project_revision, head.engine_revision, logicalId);
       const operation = async () => {
         if (context && generation !== binding.session_generation) throw Error("session_generation_mismatch");
+        const before = head.engine_revision;
         const response = await session.invoke(name, binding.operation_id, params, revision, context?.signal);
+        if (context && (mutation || pendingTurn) && head.engine_revision > before &&
+            (response.status === "succeeded" && !response.error_code || name === "music_batch") &&
+            response.revision_confirmed !== false)
+          pendingTurn = { turnId: context.turn, revision: head.project_revision };
         if (lostSession(response.error_code)) throw Error(response.error_code);
         if (name === "music_project" && params.action === "save" && response.status === "succeeded" &&
             !response.error_code && response.revision_confirmed !== false && Number.isSafeInteger(response.revision))
@@ -598,9 +632,10 @@ export async function openTask(
     if (attached.project_revision !== attached.revision || !Number.isSafeInteger(attached.engine_revision) ||
         attached.engine_revision < 0) throw Error("project_revision_unverified");
     head = { project_revision: attached.revision, engine_revision: attached.engine_revision };
+    projectRef = ref;
+    await identifyNativeSession();
     await transactions.reconcile(attached);
     memory.reconcileDiskSession(attached.session_id, attached.revision);
-    projectRef = ref;
     // Reopen verifies the on-disk identity even when an autosaved edit is still marked dirty.
     resumePoint = { revision: attached.project_revision, engine: attached.engine_revision, source: "disk" };
     ledger.record("desktop", generation, "reopen", opened.session_id, { stage: "reopen", status: "succeeded",
@@ -654,6 +689,7 @@ export async function openTask(
     const s = await unwrap(session.tracks());
     if (!validSession(s) || memory.snapshot().recovery_required) throw Error("project_recovery_unconfirmed");
     verifiedDisk(s);
+    if (!ref) await identifyNativeSession();
     await memory.saveToFile(memoryFile);
     let playing = false;
     const player = onAudio
@@ -696,7 +732,10 @@ export async function openTask(
       resumedSummary: s,
       invoke: (tool, operation, input, signal) =>
         runProject(async () => {
-          if (!isReadOnlyMusicTool(tool, input)) await transactions.discard();
+          if (!isReadOnlyMusicTool(tool, input)) {
+            await flushTurn();
+            await transactions.discard();
+          }
           return session.invoke(tool, operation, input, undefined, signal);
         }),
     });
@@ -705,6 +744,11 @@ export async function openTask(
       () => { syncChanged(); onModelEdit?.(); }, onToolEvent,
       pendingAt, ackEdits, syncChanged, projectResult, {
         reopened: !!ref, bind: bindCall, freezeWrites,
+        finishVersion: (turnId, settlement) => runProject(async () => {
+          if (pendingTurn?.turnId !== turnId) return;
+          if (settlement.writeState !== "confirmed") { pendingTurn = undefined; return; }
+          await flushTurn();
+        }),
         beginTurn() { bindings.clear(); session.beginTurn(); },
         event(turn, call, step, fields) {
           const operation = bindings.get(JSON.stringify([turn, call]))?.operation_id ?? turn + "/" + call;
@@ -811,7 +855,10 @@ export async function openTask(
     return new Uint8Array(await readFile(file));
   }
   async function previewAudio(relativePath: string): Promise<PreviewAudio> {
-    const handle = await open(await artifactPath(relativePath, ".wav"), "r");
+    return openAudio(await artifactPath(relativePath, ".wav"));
+  }
+  async function openAudio(file: string): Promise<PreviewAudio> {
+    const handle = await open(file, "r");
     let retained = false;
     try {
       const info = await handle.stat();
@@ -834,6 +881,204 @@ export async function openTask(
     return state;
   };
   const summary = () => runProject(() => recoverRead(readSummary));
+  // All callers already own runProject. Never enqueue a nested session operation here.
+  function projectDirectory() { return join(root, projectRef); }
+  function versionEntries() { return checkpoints.versions(nativeSession, projectDirectory()); }
+  async function identifyNativeSession() {
+    const disk = JSON.parse(await readFile(join(projectDirectory(), "project.mproj.json"), "utf8"));
+    nativeSession = disk.session_id;
+    initialEmptyRevision = !disk.tracks.length && disk.name === "我的创作" && disk.revision <= 1 ? disk.revision : undefined;
+  }
+  async function captureVersion(kind: VersionKind, revision: number, label?: string, turnId?: string) {
+    const dir = projectDirectory();
+    const bytes = await readFile(join(dir, "project.mproj.json"));
+    const disk = JSON.parse(bytes.toString("utf8"));
+    if (disk.session_id !== nativeSession || disk.revision !== head.engine_revision ||
+        revision !== head.project_revision ||
+        (kind !== "mix" && kind !== "listen" && (memory.snapshot().recovery_required || transactions.mixFrozen())))
+      throw Error("无法确认工程修订，请重新读取工程。");
+    // The public revision restarts on reopen. The native revision and payload
+    // identify a durable head across sessions, including clean vs dirty saves.
+    if (kind !== "manual") {
+      const digest = createHash("sha256").update(bytes).digest("hex");
+      const existing = (await versionEntries()).find(v => v.valid && v.engineRevision === disk.revision && v.digest === digest &&
+        (kind === "manual-edit" || v.kind === kind));
+      if (existing) return { checkpoint_id: existing.checkpoint_id, revision };
+    }
+    const labels = { manual: "手动快照", "manual-edit": "手动编辑", chat: "对话创作",
+      listen: "听审优化", mix: "采纳混音", protection: "恢复前备份", restore: "恢复版本" };
+    const tracks = disk.tracks.map((track: Record<string, any>) => ({
+      track_id: track.track_id, name: track.name, kind: track.kind, sound_binding: track.sound_binding,
+      note_count: track.notes.length + (track.clips ?? []).reduce((n: number, c: { notes: unknown[] }) => n + c.notes.length, 0),
+      clip_count: track.clips?.length, ...(kind === "manual" && { notes: track.notes, cc: track.cc }),
+    }));
+    const result = await checkpoints.archive(dir, bytes, {
+      session_id: nativeSession, revision, schema_version: disk.schema_version, dirty: disk.dirty, name: disk.name,
+      timeline: { ...disk.timeline, sample_rate: disk.sample_rate }, tracks,
+    }, label?.trim() || labels[kind], { kind, turnId, engineRevision: disk.revision, memory: memory.snapshot(),
+      arrangement: await checkpoints.arrangement(nativeSession) });
+    const indexed = (await versionEntries()).find(item => item.checkpoint_id === result.checkpoint_id);
+    if (!indexed?.valid) throw Error("版本快照校验失败");
+    return result;
+  }
+  async function archiveVersion(kind: VersionKind, revision: number, turnId?: string) {
+    await captureVersion(kind, revision, undefined, turnId);
+  }
+  async function flushTurn() {
+    if (!pendingTurn) return;
+    await archiveVersion("chat", pendingTurn.revision, pendingTurn.turnId);
+    pendingTurn = undefined;
+  }
+  async function preserveVersion() {
+    await flushTurn();
+    if (head.engine_revision !== initialEmptyRevision)
+      await archiveVersion("manual-edit", head.project_revision);
+  }
+
+  async function describeVersion(row: VersionEntry, catalog?: Map<string, SoundResource>): Promise<ProjectVersion> {
+    const missing = new Set<string>();
+    for (const source of row.audio) {
+      const file = resolve(projectDirectory(), source);
+      const canonical = await realpath(file).catch(() => "");
+      if (!canonical.startsWith(root + sep) || !(await stat(canonical).catch(() => undefined))?.isFile())
+        missing.add("音频素材 " + basename(source));
+    }
+    for (const { id, preset, digest } of row.sounds) {
+      const resource = catalog?.get(id);
+      if (id === builtinGM && !existsSync(join(resources, "FluidR3_GM.sf2")) ||
+          catalog && (!resource || resource.availability !== "available" ||
+            !resource.presets?.some(p => p.preset_id === preset) ||
+            digest && resource.resource_digest && digest !== resource.resource_digest))
+        missing.add((id === builtinGM ? "SoundFont " : "音源 ") + id + " / " + preset);
+    }
+    return { id: row.checkpoint_id, revision: row.revision, createdAt: row.created_at,
+      kind: row.kind, summary: row.label, valid: row.valid, reason: row.reason,
+      turnId: row.turnId, messageId: row.messageId, missingAssets: [...missing] };
+  }
+  async function listVersions({ offset = 0, limit = 30 }: VersionPage = {}) {
+    if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 500)
+      throw Error("无效版本分页");
+    const rows = await versionEntries();
+    const page = rows.slice(offset, offset + limit);
+    let catalog: Map<string, SoundResource> | undefined;
+    if (page.some(row => row.sounds.length)) {
+      const result = await client.invokeMcpTool("music_sound", { action: "catalog", operation_id: randomUUID() }).catch(() => undefined);
+      if (Array.isArray(result?.resources))
+        catalog = new Map(result.resources.map((item: SoundResource) => [item.sound_id, item]));
+    }
+    const items = await Promise.all(page.map(row => describeVersion(row, catalog)));
+    return { items, total: rows.length, hasMore: offset + items.length < rows.length };
+  }
+  async function loadVersion(id: string) {
+    const row = (await versionEntries()).find(item => item.checkpoint_id === id);
+    if (!row?.valid) throw Error(row?.reason ?? "找不到此工程版本");
+    const version = await describeVersion(row);
+    if (version.missingAssets.length) throw Error("版本缺少资源，请先找回" + version.missingAssets.join("、"));
+    const record = await checkpoints.get(nativeSession, id);
+    const { project, hash } = await checkpoints.nativeProject(projectDirectory(), record);
+    if (hash !== row.digest) throw Error("版本快照已变化，请刷新列表");
+    // Rebase relative media onto the original project, never onto the renderer cwd.
+    for (const track of project.tracks)
+      for (const region of track.audio_regions ?? []) region.source_path = resolve(projectDirectory(), region.source_path);
+    return { version, record, project, hash };
+  }
+  async function isolatedVersion(target: Awaited<ReturnType<typeof loadVersion>>, output?: string) {
+    const dir = await mkdtemp(join(previewDir, "history-"));
+    try {
+      const input = join(dir, "project.mproj.json");
+      await writeFile(input, JSON.stringify(target.project), { flag: "wx", mode: 0o400 });
+      const args = output ? ["render", input, "-o", dir] : ["validate", input];
+      // The standalone CLI reads a document. No session, ledger, transaction or live project lock.
+      await promisify(execFile)(engineBinary, args, {
+        cwd: dir, timeout: 180000, windowsHide: true, maxBuffer: 32 * 1024 * 1024,
+        env: { ...windowsEnv, HME_AUDIO_BACKEND: "dummy", HME_SOUND_REGISTRY: join(root, "sound_registry.json"),
+          HME_USER_SOUND_REGISTRY: userRegistry, HME_FLUIDR3_GM_SF2: join(resources, "FluidR3_GM.sf2"),
+          HME_ALLOWED_SOUND_DIRS: [root, resources, library].join(delimiter) },
+      }).catch(() => { throw Error("无法读取此版本，请检查工程快照、音频素材和 SoundFont 乐器资源。"); });
+      if (output) await rename(join(dir, "master.wav"), output);
+    } finally {
+      await rm(dir, { recursive: true, force: true, maxRetries: 3 });
+    }
+  }
+  async function auditionVersion(id: string) {
+    const target = await loadVersion(id);
+    const key = JSON.stringify([nativeSession, id, target.hash]);
+    let entry = historyAudio.get(key);
+    if (!entry || !existsSync(entry.file)) {
+      const file = join(previewDir, randomUUID() + ".wav");
+      await isolatedVersion(target, file);
+      entry = { file, size: (await stat(file)).size };
+    }
+    historyAudio.delete(key);
+    historyAudio.set(key, entry);
+    let size = [...historyAudio.values()].reduce((n, item) => n + item.size, 0);
+    for (const [old, item] of historyAudio) {
+      if (old === key || historyAudio.size <= 6 && size <= 256 * 1024 * 1024) break;
+      await rm(item.file, { force: true });
+      historyAudio.delete(old);
+      size -= item.size;
+    }
+    return { version: target.version, path: entry.file, bytes: await openAudio(entry.file) };
+  }
+  async function protectCurrent(revision: number) {
+    await flushTurn();
+    try {
+      return (await captureVersion("protection", revision)).checkpoint_id;
+    } catch {
+      throw Error("恢复前备份失败，已停止恢复。请检查工程目录权限与可用空间。");
+    }
+  }
+  async function restoreVersion(id: string, expectedRevision: number, context?: AgentCall) {
+    transactions.assertRestorable();
+    const sync = chat.syncState();
+    if ((sync.activeTurnId && sync.activeTurnId !== context?.turn) || sync.pendingSaveTurnId || chat.requiresReopen()) throw Error("请先结束对话并保存当前工程");
+    if (expectedRevision !== head.project_revision) throw Error("stale_expected_revision");
+    if (memory.snapshot().locked_scopes.length) throw Error("工程中有锁定范围，请先解除锁定再恢复版本。");
+    const target = await loadVersion(id);
+    await isolatedVersion(target);
+    const saved = target.record.version?.memory;
+    if (saved) MusicInvariantsMemory.fromSnapshot(saved); // Reject damaged metadata before the write.
+    const protectionVersionId = await protectCurrent(expectedRevision);
+    const currentRecord = await checkpoints.get(nativeSession, id);
+    if (currentRecord.native_snapshot !== target.record.native_snapshot ||
+        (await checkpoints.nativeProject(projectDirectory(), currentRecord)).hash !== target.hash)
+      throw Error("版本快照已变化，请刷新列表");
+    context?.signal.throwIfAborted();
+    const receipt = await session.invoke("music_project", context?.binding.operation_id ?? randomUUID(),
+      { action: "checkpoint_restore", checkpoint_id: id }, expectedRevision);
+    if (receipt.status !== "succeeded" || receipt.error_code)
+      throw projectError(receipt.error_code ?? receipt.status, capabilityResultBody(receipt).details);
+    const result = capabilityResultBody(receipt);
+    if (!result.restored) throw Error("未收到版本恢复确认");
+    transactions.restored();
+    listening.clear();
+    invalidateSounds();
+    fullMaster = undefined;
+    const warnings: string[] = saved ? [] : ["旧版快照没有音乐记忆，已按恢复后的工程重新校准。"];
+    try {
+      const project = await readSummary();
+      const next = restoredMusicMemory(memory, saved, project, id);
+      memory.adoptGroup(next);
+      await memory.saveToFile(memoryFile);
+      await checkpoints.setArrangement(nativeSession, target.record.version?.arrangement);
+      await updateEdits(value => {
+        const seq = value.lastIssuedSeq + 1;
+        return { lastIssuedSeq: seq, lastAckedSeq: value.lastIssuedSeq, edits: [{
+          seq, revision: project.revision, timestamp: Date.now(),
+          summary: "已恢复工程版本 " + id + "，以当前工程、段落和音轨为准。",
+        }] };
+      }, true);
+      await chat.projectRestored();
+      syncChanged();
+      await archiveVersion("restore", project.revision, context?.turn).catch(() => warnings.push("工程已恢复，新版本留档失败。"));
+      const restored: VersionRestore = { project: project as Summary, protectionVersionId, warnings };
+      return { restored, receipt };
+    } catch {
+      await freezeWrites().catch(() => {});
+      throw Error("工程已恢复，音乐记忆同步未完成，请重新打开工程核对。备份版本 " + protectionVersionId);
+    }
+  }
+
   async function soundResources(): Promise<SoundResource[]> {
     // Another task (or an external file change) may have invalidated this catalog.
     clearCatalogReads();
@@ -1218,8 +1463,11 @@ export async function openTask(
             throw Error("导出期间工程已更新，请重新导出。");
           if (wav && master_trim_db === undefined && wholeMaster && !wav.engine?.tail_truncated)
             rememberMaster(before, wav.engine?.ebu_r128);
+          const scoreMemory = parts && memory.snapshot();
+          const tonality = scoreMemory && { key: scoreMemory.key, mode: scoreMemory.mode,
+            key_unspecified: scoreMemory.key_unspecified };
           return { before, stems, midi, routedMidi, wav, meta, legacyDigests, master: fullMaster,
-            parts, range, sections: parts ? memory.snapshot().sections : [] };
+            parts, range, sections: scoreMemory?.sections ?? [], tonality };
         });
         clearTimeout(renderDeadline);
         signal.removeEventListener("abort", cancelRender);
@@ -1322,7 +1570,7 @@ export async function openTask(
         );
         checkCancelled();
         if (artifacts.parts) {
-          const xml = musicXML(before as Summary, artifacts.parts, artifacts.meta, artifacts.sections, artifacts.range, grid);
+          const xml = musicXML(before as Summary, artifacts.parts, artifacts.meta, artifacts.sections, artifacts.range, grid, artifacts.tonality);
           if (format !== "pdf") {
             await writeFile(join(output, "曲谱.musicxml"), xml, { flag: "wx", signal });
             count++;
@@ -2131,7 +2379,7 @@ export async function openTask(
         await verifySource();
       }
       step("commit");
-      const saved = await transactions.api.commitCandidate(txn_id, signal, { verify_true_peak_before_commit: true });
+      const saved = await transactions.api.commitCandidate(txn_id, signal, { verify_true_peak_before_commit: true, listenRun: run });
       candidate = undefined;
       signal.throwIfAborted();
       record(phase, "succeeded");
@@ -2641,18 +2889,17 @@ export async function openTask(
       );
       return summary();
     },
+    listVersions: (page?: VersionPage) => runProject(() => listVersions(page)),
+    auditionVersion: (id: string) => runProject(() => auditionVersion(id)),
+    restoreVersion: (id: string, expectedRevision: number) =>
+      runProject(async () => (await restoreVersion(id, expectedRevision)).restored),
     async checkpoints(action: "list" | "save" | "restore", labelOrId?: string) {
-      const result = await call("music_project", {
-        action: "checkpoint_" + action,
-        ...(action === "save" ? { label: labelOrId, full_project: true } : {}),
-        ...(action === "restore" ? { checkpoint_id: labelOrId } : {}),
+      if (action === "list") return call("music_project", { action: "checkpoint_list" });
+      return runProject(async () => {
+        if (action === "save") return captureVersion("manual", head.project_revision, labelOrId);
+        const { restored: result } = await restoreVersion(labelOrId ?? "", head.project_revision);
+        return { ...result, restored: true, checkpoint_id: labelOrId, revision: result.project.revision };
       });
-      if (action === "restore")
-        await recordEdit(
-          (await summary()).revision,
-          `checkpoint_restore: ${labelOrId}`,
-        );
-      return result;
     },
     clips: (track_id: string) =>
       call("music_inspect", { view: "clips", track_id }),
@@ -2860,8 +3107,10 @@ export async function openTask(
   };
 }
 
-export function summarizeProjectResult(state: ProjectExtent & { title?: string; revision: number }): ProjectResultSnapshot {
-  const { timeline, revision, tracks, title } = state;
+export function summarizeProjectResult(state: ProjectExtent & { name?: string; title?: string; revision: number }): ProjectResultSnapshot {
+  const { timeline, revision, tracks } = state;
+  const title = [state.name, state.title].map(value => typeof value === "string" ? value.trim() : "")
+    .find(value => value && value !== "我的创作");
   const { bpm, numerator, denominator } = timeline;
   return { ...(title ? { title } : {}), revision, trackCount: tracks.length,
     barCount: projectBars(state), bpm, numerator, denominator };
@@ -2881,6 +3130,11 @@ function exportEvidenceScope(tool: string, input: Record<string, unknown>): Reco
   if (tool === "music_batch")
     return { ...input, steps: normalizeBatchSteps(input.steps).map(step => exportEvidenceScope(String(step.op), step)) };
   return input;
+}
+
+function containsRestore(tool: string, args: Record<string, unknown>): boolean {
+  if (tool === "music_project") return args.action === "checkpoint_restore";
+  return tool === "music_batch" && normalizeBatchSteps(args.steps).some(step => containsRestore(String(step.op), step));
 }
 
 function changesTaskProject(tool: string, args: Record<string, unknown>): boolean {

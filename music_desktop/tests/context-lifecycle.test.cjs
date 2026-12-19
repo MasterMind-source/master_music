@@ -1712,11 +1712,19 @@ test("settled project result uses the full engine summary beyond the 128-track m
   assert.equal(outcome.activity.projectResult.revision, (await task.summary()).revision);
 });
 
+test("project result uses the engine name and omits placeholder titles", async () => {
+  const { summarizeProjectResult } = await runtime();
+  const state = { revision: 1, tracks: [], timeline: { bpm: 120, numerator: 4, denominator: 4, sample_rate: 48000 } };
+  for (const name of ["   ", " 我的创作 "]) assert.ok(!("title" in summarizeProjectResult({ ...state, name })));
+  assert.equal(summarizeProjectResult({ ...state, name: "  夏夜 ", title: "旧名" }).title, "夏夜");
+});
+
 test("a failed history commit after a track write survives restart and retries only the save", async t => {
   let task;
   const root = await temp(t, () => task?.close());
   const { openTask } = await runtime();
   task = await openTask(root, resources, process.execPath);
+  await task.renameProject("夜航", (await task.summary()).revision);
   const file = path.join(root, "desktop-chat.json");
   await mkdir(file);
   const model = await modelServer(t, (res, _, n) => n === 1
@@ -1733,7 +1741,7 @@ test("a failed history commit after a track write survives restart and retries o
   assert.equal(task.getSyncState().pendingSaveTurnId, turnId);
   assert.deepEqual((await task.summary()).tracks.map(t => t.name), ["仅一次"]);
   const settlementSnapshot = (await load(root, "desktop-chat-pending.json")).next.lastTurnOutcome.activity.projectResult;
-  assert.deepEqual(settlementSnapshot, { revision: (await task.summary()).revision, trackCount: 1,
+  assert.deepEqual(settlementSnapshot, { title: "夜航", revision: (await task.summary()).revision, trackCount: 1,
     barCount: 0, bpm: 120, numerator: 4, denominator: 4 });
   await assert.rejects(submit());
   await task.close();
@@ -1744,6 +1752,9 @@ test("a failed history commit after a track write survives restart and retries o
   assert.equal(recovered.status, "completed");
   assert.equal(recovered.text, "创建完成");
   assert.deepEqual(recovered.activity.projectResult, settlementSnapshot);
+  const versions = (await task.listVersions()).items.filter(item => item.turnId === turnId);
+  assert.equal(versions.length, 1);
+  assert.equal(versions[0].revision, settlementSnapshot.revision);
   assert.deepEqual(recovered.activity.tools.map(e => [e.name, e.phase]), [["music_arrange", "done"]]);
   assert.equal(await submit(), "创建完成");
   assert.equal(model.requests.length, 2);

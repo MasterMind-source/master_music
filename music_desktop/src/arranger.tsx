@@ -3,7 +3,7 @@ import { safeCopy, verifiedCopy, type SafeCopy } from "./safe-export";
 import { ExportModal } from "./export-modal";
 import { Mixer } from "./mixer";
 import { MixPreview, matchGain, type MixSide, type useMixOptimization } from "./mix-optimization";
-import { useMemo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
+import { useMemo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode, type RefObject } from "react";
 import { barAt, barBeat, beatSeconds, secondsBeat, visibleBarlines } from "./transport";
 import type { ScoreGrid } from "./desktop-types";
 import type {
@@ -16,7 +16,6 @@ import type {
   Track,
   Clip,
   Region,
-  Checkpoint,
   SampleProgress,
   MidiImportDraft,
   MidiImportResult,
@@ -102,9 +101,51 @@ function auditionLevel(reading: AuditionLoudnessReading) {
   }
 }
 
+export function WorkbenchAudio({
+  player, src, seekTo, stayPaused, suspended, onPlaybackError, ...props
+}: Omit<ComponentProps<"audio">, "ref" | "autoPlay"> & {
+  player: RefObject<HTMLAudioElement | null>;
+  seekTo?: number;
+  stayPaused?: boolean;
+  suspended?: boolean;
+  onPlaybackError: (error: unknown) => void;
+}) {
+  const pausedByPanel = useRef(suspended);
+  useLayoutEffect(() => {
+    pausedByPanel.current = suspended;
+    if (suspended) player.current?.pause();
+  }, [player, suspended]);
+  useLayoutEffect(() => {
+    const el = player.current;
+    return () => el?.pause();
+  }, [player, src]);
+
+  useEffect(() => {
+    const el = player.current;
+    if (!el || pausedByPanel.current) return;
+    let live = true;
+    function start() {
+      if (!el || pausedByPanel.current) return;
+      if (seekTo) el.currentTime = Math.min(seekTo, Number.isFinite(el.duration) ? el.duration : seekTo);
+      if (!stayPaused) void el.play().catch((error) => {
+        if (live && error.name !== "AbortError") onPlaybackError(error);
+      });
+    }
+    if (seekTo && el.readyState < 1) el.addEventListener("loadedmetadata", start, { once: true });
+    else start();
+    return () => {
+      live = false;
+      el.removeEventListener("loadedmetadata", start);
+    };
+  }, [player, src]);
+
+  return <audio {...props} ref={player} src={src}/>;
+}
+
 export function Arranger({
   playRequest,
   onPlayRequestHandled,
+  suspendPlayback,
   listenControls,
   id,
   generation,
@@ -125,6 +166,7 @@ export function Arranger({
   generation: number;
   playRequest?: { revision: number; bars: number };
   onPlayRequestHandled: () => void;
+  suspendPlayback: boolean;
   listenControls?: ReactNode;
   invariants?: MusicInvariantsView;
   selection?: { track: string; click: number; location?: TimelineLocation };
@@ -172,8 +214,6 @@ export function Arranger({
   const [fitImported, setFitImported] = useState(false);
   const midiRequest = useRef<Promise<MidiImportDraft | null> | null>(null);
   const midiTrigger = useRef<HTMLElement | null>(null);
-  const [checkpoints, setCheckpoints] = useState<Checkpoint[]>([]);
-  const [restoreId, setRestoreId] = useState<string>();
   function snap(value: number) {
     const beat = Math.max(0, value);
     if (snapMode === "bar" && timeline) {
@@ -220,6 +260,11 @@ export function Arranger({
   const referenceAudio = useRef<HTMLAudioElement>(null);
   const referenceStemAudio = useRef<HTMLAudioElement>(null);
   const [playing, setPlaying] = useState(false);
+  useLayoutEffect(() => {
+    if (!suspendPlayback) return;
+    referenceAudio.current?.pause();
+    referenceStemAudio.current?.pause();
+  }, [suspendPlayback]);
   const [transport, setTransport] = useState<{ range: [number, number]; loop: boolean }>(() => {
     try {
       return (
@@ -1239,26 +1284,6 @@ export function Arranger({
       if (alive.current) setSwitching(false);
     }
   }
-  useEffect(() => {
-    const el = audio.current;
-    if (!playback || !el) return;
-    let live = true;
-    function start() {
-      if (!el || !playback) return;
-      if (playback.seekTo) {
-        el.currentTime = Math.min(playback.seekTo, Number.isFinite(el.duration) ? el.duration : playback.seekTo);
-      }
-      if (!playback.stayPaused) el.play().catch((e) => {
-        if (live && e.name !== "AbortError") audioFailure(e);
-      });
-    }
-    if (playback.seekTo && el.readyState < 1) el.addEventListener("loadedmetadata", start, { once: true });
-    else start();
-    return () => {
-      live = false;
-      el.removeEventListener("loadedmetadata", start);
-    };
-  }, [playback?.url]);
   const auditionMatch = bassComparison?.loudness?.match;
   const gainDb = matchLoudness && auditionMatch && playback?.comparisonId === bassComparison?.candidate_id && playback?.variant
     ? (playback.variant === "original" ? auditionMatch.original_gain_db : auditionMatch.candidate_gain_db)
@@ -1307,7 +1332,7 @@ export function Arranger({
     return () => cancelAnimationFrame(frame);
   }, [playing, playback]);
   useEffect(() => {
-    if (!playRequest || !timeline || rendering || busy) return;
+    if (!playRequest || !timeline || rendering || busy || suspendPlayback) return;
     onPlayRequestHandled();
     if (rev !== playRequest.revision) {
       setError("工程已更新，请重新试听当前版本。");
@@ -1318,7 +1343,7 @@ export function Arranger({
     const range: [number, number] = [1, playRequest.bars];
     setAuditionRange(range, false);
     void renderRange(false, undefined, range, playRequest.revision);
-  }, [playRequest, timeline, rendering, busy, rev]);
+  }, [playRequest, timeline, rendering, busy, rev, suspendPlayback]);
   async function togglePlay() {
     if (playing) {
       audio.current?.pause();
@@ -1620,14 +1645,6 @@ export function Arranger({
     setFitImported(true);
     closeMidi();
   }
-  async function listCheckpoints() {
-    try {
-      const { checkpoints } = await window.desktop.checkpoints(id, "list");
-      if (alive.current) setCheckpoints(checkpoints);
-    } catch (e) {
-      if (alive.current) setError(String(e));
-    }
-  }
   function stepHistory(action: "undo" | "redo") {
     const track = history?.[action];
     const group = history?.[action === "undo" ? "undo_group_id" : "redo_group_id"];
@@ -1649,13 +1666,12 @@ export function Arranger({
           drag.current ||
           ruler.current !== null ||
           headerDrag.current;
-        if (navigating || clipMenu || popover || menu || restoreId) {
+        if (navigating || clipMenu || popover || menu) {
           cancelGesture();
           overviewDrag.current = null;
           setClipMenu(undefined);
           setMenu("");
           setPopover(undefined);
-          setRestoreId(undefined);
           headerDrag.current = null;
           setHeaderTarget(undefined);
           e.preventDefault();
@@ -2158,16 +2174,9 @@ export function Arranger({
         <div className="transport-popover-anchor">
           <button
             aria-expanded={popover === "checkpoints"}
-            onClick={() => {
-              setRestoreId(undefined);
-              if (popover === "checkpoints") setPopover(undefined);
-              else {
-                setPopover("checkpoints");
-                void listCheckpoints();
-              }
-            }}
+            onClick={() => setPopover(popover === "checkpoints" ? undefined : "checkpoints")}
           >
-            快照
+            保存快照
           </button>
           {popover === "checkpoints" && (
             <div className="transport-popover checkpoint-popover">
@@ -2180,7 +2189,7 @@ export function Arranger({
                   void act(async () => {
                     await window.desktop.checkpoints(id, "save", label);
                     form.reset();
-                    await listCheckpoints();
+                    if (alive.current) setPopover(undefined);
                   });
                 }}
               >
@@ -2193,34 +2202,6 @@ export function Arranger({
                 />
                 <button disabled={busy}>保存</button>
               </form>
-              {checkpoints.map((checkpoint) => (
-                <div key={checkpoint.checkpoint_id} className="checkpoint-row">
-                  <span title={checkpoint.created_at}>{checkpoint.label}</span>
-                  <button
-                    disabled={busy}
-                    onClick={() => setRestoreId(checkpoint.checkpoint_id)}
-                  >
-                    恢复
-                  </button>
-                  {restoreId === checkpoint.checkpoint_id && (
-                    <button
-                      disabled={busy}
-                      onClick={() =>
-                        void act(async () => {
-                          await window.desktop.checkpoints(
-                            id,
-                            "restore",
-                            checkpoint.checkpoint_id,
-                          );
-                          if (alive.current) setRestoreId(undefined);
-                        })
-                      }
-                    >
-                      确认恢复
-                    </button>
-                  )}
-                </div>
-              ))}
             </div>
           )}
         </div>
@@ -2444,14 +2425,22 @@ export function Arranger({
       )}
       {playback && (
         <div className="playback-strip">
-          <audio
+          <WorkbenchAudio
             key={playback.url}
-            ref={audio}
+            player={audio}
             aria-label="编曲试听"
             crossOrigin={side ? "anonymous" : undefined}
             src={playback.url}
+            seekTo={playback.seekTo}
+            stayPaused={playback.stayPaused}
+            suspended={suspendPlayback}
+            onPlaybackError={audioFailure}
             loop={side ? !!mixResult?.loop || loopMix : transport.loop}
-            onPlay={() => {
+            onPlay={event => {
+              if (suspendPlayback) {
+                event.currentTarget.pause();
+                return;
+              }
               referenceAudio.current?.pause();
               referenceStemAudio.current?.pause();
               setPlaying(true);
@@ -3186,7 +3175,12 @@ export function Arranger({
       renderRange: transport.range,
       renderSeconds: timeline && beatSeconds(timeline, barBeat(timeline, transport.range[1])) -
         beatSeconds(timeline, barBeat(timeline, transport.range[0] - 1)),
-      onPlay: () => audio.current?.pause(),
+      onPlay: () => {
+        if (suspendPlayback) {
+          referenceAudio.current?.pause();
+          referenceStemAudio.current?.pause();
+        } else audio.current?.pause();
+      },
       onImported: () => { if (alive.current) void loadArrangement(++requests.current); },
       onSaved: bundle => {
         if (!alive.current) return;
