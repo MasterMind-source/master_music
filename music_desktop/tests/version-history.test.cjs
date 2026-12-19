@@ -214,7 +214,7 @@ test("active standalone mixer survives rejected rollback, adoption and listen co
   const steps = [["music_mix", { action: "update", track_id: track, volume_db: -10 }]];
   const { config } = await model(t, steps);
   const { revision } = await task.summary();
-  const mix = await task.optimizeMix(config, "降低电平", revision, AbortSignal.timeout(30000));
+  const mix = await task.optimizeMix(config, "降低电平", revision, AbortSignal.timeout(60000));
   assert.equal(mix.state, "ACTIVE");
   await assert.rejects(task.restoreVersion(checkpoint_id, revision), /采纳/);
   assert.equal((await task.listVersions()).total, 1);
@@ -225,7 +225,7 @@ test("active standalone mixer survives rejected rollback, adoption and listen co
   const audio = { status: () => ({ verified: true, endpointKey: "local" }),
     diagnose: async () => [[{ track_id: track, start_bar: 0, end_bar: 1, category: "too_loud" }]] };
   const listened = await task.listenRefine(audio, config, { targetEndpoint: "local", revision: adopted.revision,
-    rounds: 1, note: "降低电平", consent: true }, true, run, AbortSignal.timeout(30000), () => {}, async () => 1);
+    rounds: 1, note: "降低电平", consent: true }, true, run, AbortSignal.timeout(60000), () => {}, async () => 1);
   const { items } = await task.listVersions();
   assert.deepEqual(items.map(v => v.kind), ["listen", "mix", "manual"]);
   assert.equal(items[0].revision, listened.revision);

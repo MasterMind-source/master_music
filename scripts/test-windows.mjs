@@ -73,8 +73,8 @@ tests("music_desktop", ["tests/eq-curve.test.cjs", "tests/mixer-ipc.test.cjs", "
   "mono of the current render", "file-backed PCM16 mono", "channel strips receive offline stem loudness",
 ]);
 tests("music_desktop", ["tests/batch5a.test.cjs"],
-  ["nested mix errors reach the host", "title changes use candidate history", "desktop rename fences"],
-  "^(nested mix errors reach the host|title changes use candidate history|desktop rename fences)");
+  ["nested mix validation precedes track creation", "title changes use candidate history", "desktop rename fences"],
+  "^(nested mix validation precedes track creation|title changes use candidate history|desktop rename fences)");
 tests("music_desktop", ["tests/skill-resources.test.cjs"],
-  ["all four skill releases", "release skills match the pinned source", "packaging rejects missing, unexpected, nested and modified inputs"]);
+  ["all six skill releases", "release skills match the pinned source", "packaging rejects missing, unexpected, nested and modified inputs"]);
 console.log("PASS Windows 10A: all critical checks present and zero skipped");
