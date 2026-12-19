@@ -167,7 +167,7 @@ test('later staged edits do not rewrite the original operation receipt', async (
   assert.deepEqual((await read()).tracks, []);
 });
 
-test('nested validation retains leaf details, candidate rolls back, empty batch commits no change', async t => {
+test('nested validation retains leaf details, candidate remains unchanged, empty batch commits no change', async t => {
   const { call, read, begin, service } = await fixture(t);
   const before = await read();
   assert.equal(before.mix_v022_fx_v1, true);
@@ -185,13 +185,13 @@ test('nested validation retains leaf details, candidate rolls back, empty batch 
     { op: 'music_arrange', action: 'create_track', name: 'temporary', kind: 'midi' }, nested,
   ] }, view), error => {
     const response = service.errorResponse(error);
-    assert.equal(response.error_code, 'candidate_step_failed');
-    assert.deepEqual(response.details, { failed_step_index: 1, step_path: [1, 0],
-      original_error_code: 'invalid_tool_arguments', field_path: ['input_trim_db'],
-      validation_details: [{ path: ['input_trim_db'], code: 'too_big' }] });
+    assert.equal(response.error_code, 'invalid_tool_arguments');
+    assert.deepEqual(response.field_path, ['steps', 1, 'steps', 0, 'input_trim_db']);
+    assert.equal((response.details as any).state, 'ACTIVE');
     return true;
   });
-  await assert.rejects(read(view), /invalid_txn_id/);
+  assert.deepEqual((await read(view)).tracks, before.tracks);
+  await call('music_inspect', {}, { ...view, transaction: 'txn_abort' });
   assert.deepEqual(await read(), before);
   const empty = await begin();
   const result = await call('music_batch', { steps: [] }, empty);
@@ -247,4 +247,105 @@ test('shared Return lock evidence survives adapter and sanitized error response'
       assert.deepEqual(response.details, { conflict_kind: 'shared_return', bus_id: 'room', locked_track_ids: [track_id] });
       return true;
     });
+});
+
+test('candidate validation has no writes, replays the rejection and allows two fresh corrections', async t => {
+  const { call, begin, read, service } = await fixture(t);
+  const { track_id } = await call('music_arrange', { action: 'create_track', kind: 'audio', name: 'dry' });
+  const view = await begin();
+  const initial = await read(view);
+  const engine = t.mock.method(service.adapter, 'call');
+  const reject = async (input: object, field: (string | number)[], retries: number) => {
+    await assert.rejects(call('music_mix', { session_id: 'stale', ...input }, view), error => {
+      const r = service.errorResponse(error);
+      assert.equal(r.retryable, true);
+      assert.deepEqual(r.field_path, field);
+      assert.match(r.recovery_hint, /operation_id/);
+      assert.deepEqual(r.details, { state: 'ACTIVE', pre_write_validation: true, candidate_revision: 0,
+        field_path: field, validation_details: (r.details as any).validation_details, retries_remaining: retries });
+      return true;
+    });
+  };
+  const bad = { operation_id: 'bad-gain', action: 'mix_composite',
+    tracks: [{ track_id, mix: { session_id: 0, volume_db: -6, gain_db: -4 } }] };
+  await reject(bad, ['tracks', 0, 'mix', 'volume_db'], 2);
+  await reject(bad, ['tracks', 0, 'mix', 'volume_db'], 2);
+  await reject({ operation_id: 'bad-group', track_id, output_bus: 'missing' }, ['output_bus'], 1);
+  assert.ok(engine.mock.calls.length > 0 && engine.mock.calls.every(row => row.arguments[0] === 'session_summary'));
+  assert.deepEqual(await read(view), initial);
+  const good = await call('music_mix', { operation_id: 'correct', track_id, gain_db: -7 }, view);
+  assert.equal(good.candidate_revision, 1);
+  assert.equal((await read({ ...view, candidate_revision: 1 })).tracks[0].mix.volume_db, -7);
+  assert.equal((await read()).tracks[0].mix.volume_db, 0);
+  await call('music_inspect', {}, { ...view, candidate_revision: 1, transaction: 'txn_commit' });
+  assert.equal((await read()).tracks[0].mix.volume_db, -7);
+});
+
+test('whole mix batch preflight never stages earlier steps and exhaustion aborts', async t => {
+  const { call, begin, read, service } = await fixture(t);
+  const view = await begin();
+  const before = await read(view);
+  const bad = (operation_id: string) => call('music_batch', { operation_id, steps: [
+    { op: 'music_mix', track_id: 'master', volume_db: -5 },
+    { op: 'music_mix', action: 'mix_composite', master: { gain_automation: [
+      { beat: 1, value: 0 }, { beat: 0, value: 6 },
+    ] } },
+  ] }, view);
+  for (const id of ['initial', 'retry']) {
+    await assert.rejects(bad(id), e => {
+      assert.deepEqual(service.errorResponse(e).field_path, ['steps', 1, 'master', 'gain_automation', 1, 'beat']);
+      return true;
+    });
+    assert.deepEqual(await read(view), before);
+  }
+  await assert.rejects(bad('last'), /candidate_retry_exhausted/);
+  await assert.rejects(read(view), /invalid_txn_id/);
+  assert.equal((await read()).master.mix.gain_db, 0);
+});
+
+test('changed payload under rejected ID, revision drift and any execution failure abort', async t => {
+  const { call, begin, read, service } = await fixture(t);
+  const before = await read();
+  const view = await begin();
+  const fx = { action: 'effect_set', node_id: 'master', slot: 7, effect_id: 'eq', operation_id: 'reserved' };
+  await assert.rejects(call('music_mix', fx, view), /invalid_effect_slot/);
+  await assert.rejects(call('music_mix', { ...fx, slot: 0 }, view), /operation_id_conflict/);
+  await assert.rejects(read(view), /invalid_txn_id/);
+  for (const scope of [{ engine_revision: 999 }, { session_generation: 'different' }]) {
+    const active = await begin();
+    await assert.rejects(call('music_mix', { track_id: 'master', gain_db: -1 }, { ...active, ...scope }),
+      /stale_expected_revision|session_generation_mismatch/);
+    await assert.rejects(read(active), /invalid_txn_id/);
+  }
+  const active = await begin();
+  const raw = service.adapter.call.bind(service.adapter);
+  let writes = 0;
+  service.adapter.call = async (op, ...args) => {
+    if (op === 'desktop_edit' && ++writes === 2) throw new Error('engine failure');
+    return raw(op, ...args);
+  };
+  await assert.rejects(call('music_batch', { steps: [-2, -4].map(gain_db =>
+    ({ op: 'music_mix', track_id: 'master', gain_db })) }, active), /candidate_step_failed/);
+  assert.equal(writes, 2);
+  await assert.rejects(read(active), /invalid_txn_id/);
+  assert.deepEqual(await read(), before);
+});
+
+test('bad slot after a staged write leaves the earlier insert intact for correction', async t => {
+  const { call, begin, read, service } = await fixture(t);
+  const view = await begin();
+  const target = { node_id: 'master', effect_id: 'reverb' };
+  const added = await call('music_mix', { ...target, action: 'effect_attach', slot: 0, spatial_mode: 'plate' }, view);
+  const active = { ...view, candidate_revision: added.candidate_revision };
+  const staged = await read(active);
+  await assert.rejects(call('music_mix', { ...target, action: 'effect_set', slot: 1, spatial_mode: 'hall' }, active), e => {
+    const issue = service.errorResponse(e);
+    assert.deepEqual(issue.field_path, ['slot']);
+    assert.equal(issue.retryable, true);
+    return true;
+  });
+  assert.deepEqual(await read(active), staged);
+  const updated = await call('music_mix', { ...target, action: 'effect_set', slot: 0, spatial_mode: 'hall' }, active);
+  await call('music_inspect', {}, { ...view, candidate_revision: updated.candidate_revision, transaction: 'txn_commit' });
+  assert.equal((await read()).master.effects[0].spatial_mode, 'hall');
 });

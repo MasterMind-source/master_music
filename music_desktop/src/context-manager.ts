@@ -339,6 +339,7 @@ export function sanitizeMessagesForRequest(
 }
 
 const diagnosticKeys = [
+  "true_peak_dbtp", "true_peak_warning", "suggested_master_trim_db", "render_tail_mode",
   "note_diagnostics",
   "status",
   "revision",

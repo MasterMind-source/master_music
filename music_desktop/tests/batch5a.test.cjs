@@ -385,13 +385,13 @@ test("a disconnected ACTIVE view cannot serve a cached reply or a local program"
   await task.abortCandidate(next.txn_id);
 });
 
-test("PTC validates the outer revision and session even if the program makes no calls", async (t) => {
+test("PTC validates outer revision and transaction fields even if the program makes no calls", async (t) => {
   const { task } = await fixture(t);
-  for (const input of [null, { expected_revision: -1 }, { session_id: "other" }, { txn_id: "spoof" }]) {
+  for (const input of [null, { expected_revision: -1 }, { txn_id: "spoof" }]) {
     const { txn_id } = await task.beginCandidate();
     await task.candidateCall(txn_id, "music_arrange", track);
     await assert.rejects(task.candidateCall(txn_id, "music_program", input && { ...input, code: "return 1" }),
-      /invalid_arguments|stale_expected_revision|session_mismatch|untrusted_transaction_fields/);
+      /invalid_arguments|stale_expected_revision|untrusted_transaction_fields/);
     await assert.rejects(task.commitCandidate(txn_id), /invalid_txn_id/);
   }
   assert.deepEqual((await task.summary()).tracks, []);
@@ -526,25 +526,23 @@ test("ordinary edits recheck live locks for detector MIDI, Solo and independent 
   assert.deepEqual((await task.summary()).tracks, adjusted.tracks);
 });
 
-test("nested mix errors reach the host with step and field paths, aborting even with stop_on_error false", async t => {
+test("nested mix validation precedes track creation and prevents an uncorrected commit", async t => {
   const { task, memory } = await fixture(t);
   const before = await task.summary(), initial = await memory();
   assert.equal(before.mix_v022_fx_v1, true);
   const { txn_id } = await task.beginCandidate();
   const invalid = { op: "music_mix", action: "mix_composite",
     master: { effects: [{ effect_id: "compressor", parameters: { blend: 1.1 } }] } };
-  await assert.rejects(task.candidateCall(txn_id, "music_batch", { stop_on_error: false, steps: [
+  const failure = await task.candidateCall(txn_id, "music_batch", { stop_on_error: false, steps: [
     { op: "music_arrange", ...track }, { op: "music_batch", steps: [invalid] },
-  ] }), error => {
-    assert.equal(error.code, "candidate_step_failed");
-    assert.equal(error.details.failed_step_index, 1);
-    assert.deepEqual(error.details.step_path, [1, 0]);
-    assert.equal(error.details.original_error_code, "effect_parameter_range");
-    assert.deepEqual(error.details.field_path, ["master", "effects", 0, "parameters", "blend"]);
-    assert.deepEqual(error.details.validation_details[0].path, error.details.field_path);
-    assert.match(error.message, /steps\[1\]\.steps\[0\] effect_parameter_range master\.effects\.0\.parameters\.blend/);
-    return true;
-  });
+  ] });
+  assert.equal(failure.error_code, "effect_parameter_range");
+  assert.equal(failure.details.state, "ACTIVE");
+  assert.deepEqual(failure.field_path, ["steps", 1, "steps", 0, "master", "effects", 0, "parameters", "blend"]);
+  const unchanged = await task.candidateCall(txn_id, "music_inspect", { view: "summary" });
+  assert.equal(unchanged.candidate_revision, 0);
+  assert.equal(unchanged.tracks.length, before.tracks.length);
+  await assert.rejects(task.commitCandidate(txn_id), /steps\[1\]\.steps\[0\] effect_parameter_range master\.effects\.0\.parameters\.blend/);
   await assert.rejects(task.commitCandidate(txn_id), /invalid_txn_id/);
   assert.deepEqual(await task.summary(), before);
   assert.deepEqual(await memory(), initial);
@@ -612,4 +610,45 @@ test("desktop rename fences stale revisions and reconciles a lost commit reply",
   assert.equal(task.getSyncState().diskReopenRequired, true);
   assert.equal((await task.reopen()).name, "断线后的曲名");
   assert.equal(task.getSyncState().diskReopenRequired, false);
+});
+
+test("candidate host overrides every supplied session and returns actionable errors before staging", async t => {
+  const { task, memory } = await fixture(t);
+  const before = await task.summary(), saved = await memory();
+  const { txn_id } = await task.beginCandidate();
+  const call = args => task.candidateCall(txn_id, "music_mix", { session_id: "wrong", ...args });
+  const invalid = { operation_id: "bad", action: "mix_composite", master: { gain_db: -2, volume_db: -3 } };
+  const first = await call(invalid);
+  assert.equal(first.error_code, "conflicting_gain_aliases");
+  assert.deepEqual(first.field_path, ["master", "volume_db"]);
+  assert.equal(first.details.candidate_revision, 0);
+  assert.deepEqual(await call(invalid), first);
+  const second = await call({ operation_id: "retry", action: "mix_composite",
+    groups: [{ bus_id: "strings", effects: [{ effect_id: "reverb", spatial_mode: "invalid" }] }] });
+  assert.equal(second.details.retries_remaining, 1);
+  assert.deepEqual(second.field_path, ["groups", 0, "effects", 0, "spatial_mode"]);
+  assert.deepEqual(await memory(), saved);
+  assert.deepEqual(await task.summary(), before);
+  const ok = await call({ operation_id: "last", action: "mix_composite",
+    groups: [{ session_id: 0, bus_id: "strings", effects: [{ session_id: {}, effect_id: "reverb", spatial_mode: "room" }] }],
+    master: { mix: { session_id: false, volume_db: -3 } } });
+  assert.equal(ok.candidate_revision, 1);
+  await task.commitCandidate(txn_id);
+  const state = await task.summary();
+  assert.equal(state.master.mix.gain_db, -3);
+  assert.equal(state.mix_buses.groups[0].effects[0].spatial_mode, "room");
+});
+
+test("removing one compressor keeps the surviving detector on its shifted slot", async t => {
+  const { task } = await fixture(t);
+  const id = (await task.add("Voice", "gm.piano")).addedTrack;
+  const source_id = (await task.add("Key", "gm.piano")).addedTrack;
+  const { txn_id } = await task.beginCandidate();
+  const compressor = { effect_id: "compressor" };
+  await task.candidateCall(txn_id, "music_mix", { action: "mix_composite",
+    tracks: [{ track_id: id, effects: [compressor, compressor] }],
+    sidechains: [0, 1].map(target_slot => ({ source_id, target_id: id, target_slot })) });
+  await task.commitCandidate(txn_id);
+  await task.mixerEdit({ target: "track", id, action: "remove", index: 0 }, (await task.summary()).revision);
+  assert.deepEqual((await task.summary()).mix_buses.sidechains, [{ source_id, target_id: id, target_slot: 0 }]);
 });

@@ -1,3 +1,4 @@
+import { prepareMixArguments } from "../../music_integration/mix-wire.ts";
 import { budgetScoreMessages } from "./score-budget.ts";
 // This process has a task-private HOME, no shell tools and no direct file or engine tools.
 import { ProxyAgent, setGlobalDispatcher } from "undici";
@@ -101,7 +102,16 @@ const ARRANGEMENT_PROMPT = [
 ].join("\n\n");
 
 // Restrict the model declaration only. Stale calls still reach the task guard for a precise recovery hint.
-function taskTool(tool) {
+function taskTool(tool, compactMix) {
+  if (tool.name === "music_mix" && compactMix && tool.parameters?.properties) {
+    const { track_id, volume_db, gain_db, pan, mute, solo, input_trim_db, effect, automation,
+      expected_revision, operation_id } = tool.parameters.properties;
+    return { ...tool,
+      description: "Only edit on request. volume_db (alias gain_db) is absolute. Use track_id or master. For composite routing, groups, send/master automation and effect slots call music_inspect(view=discover) for the full schema.",
+      parameters: { type: "object", properties: { action: { type: "string", enum: ["update"] },
+        track_id, volume_db, gain_db, pan, mute, solo, input_trim_db, effect, automation, expected_revision, operation_id } },
+    };
+  }
   if (tool.name !== "music_project") return tool;
   const { parameters } = tool;
   const { properties } = parameters;
@@ -487,6 +497,11 @@ export function createRequestStream(
     (typeof lastPrompt === "string" ? lastPrompt : lastPrompt?.map(part => part.text ?? "").join("")) === message.text &&
     lastUser >= 0 && history.slice(lastUser + 1).some(entry => entry.role === "toolResult" && !entry.isError);
   let focused = !message.mixOnly && !message.composing && isProjectQuery(message.text, message.state.tracks) && !interruptedWrite && !message.history.lastTurnOutcome?.failure?.resume;
+  // Keep one expanded mix declaration from consuming over 10% of a small chat window.
+  const mixTool = message.tools?.find(tool => tool.name === "music_mix");
+  let compactMix = focused || (!message.mixOnly && mixTool &&
+    estimateTokens(mixTool) > (limits.contextWindow - limits.maxTokens) / 10);
+  function expandTools() { focused = compactMix = false; }
   // A previous slow request has already paid for these old tool payloads. Fold only
   // the request copy, preserving recent evidence and the durable transcript.
   const retryHistory = retryWithResults && message.history.lastTurnOutcome?.failure?.code === "model_ttfb_timeout"
@@ -546,7 +561,8 @@ export function createRequestStream(
     function requestContext(requestHistory = history === initialHistory ? retryHistory : history) {
       const declarations = system.toolsAdded ? {
         ...system, content: focused ? systemPrompt(message.replyStyle, true, message.readOnly, false, message.creationMode) : system.content,
-        toolsAdded: system.toolsAdded.filter(tool => !focused || PROJECT_TOOLS.has(tool.name) || tool.name === "music_program" || tool.name === "music_skill").map(taskTool),
+        toolsAdded: system.toolsAdded.filter(tool => !focused || PROJECT_TOOLS.has(tool.name) || tool.name === "music_program" || tool.name === "music_skill").map(tool =>
+          taskTool(message.tools?.find(d => d.name === tool.name) ?? tool, compactMix)),
       } : system;
       const messages = sanitizeMessagesForRequest(
         requestHistory,
@@ -953,12 +969,12 @@ export function createRequestStream(
   }
   return {
     streamFn,
-    expandTools() { focused = false; },
+    expandTools,
     observeTool(result, name, params) {
       if (name === "music_skill" && result.skillDigest) skillLoads.set(result.id, result.skillDigest);
       toolReturned = true;
       if (!result.isError) needsRecoveryPlanning = false;
-      if (name === "music_inspect" && params?.view === "discover") focused = false;
+      if (name === "music_inspect" && params?.view === "discover") expandTools();
       uncertainWrite ||= !!result.uncertainWrite;
       interruptedWrite = result.interruptedWrite;
       if (!composing) {
@@ -1019,6 +1035,11 @@ process.on("message", async (m) => {
     const tools = m.tools.map((d) => ({
       ...d,
       label: d.name,
+      prepareArguments: d.name === "music_mix" ? prepareMixArguments : undefined,
+      // Preserve null unbinds and invalid fields until the trusted service
+      // validates the whole request. requestContext advertises the full schema.
+      ...((d.name === "music_mix" || d.name === "music_batch" || m.refining && d.name !== "music_skill") &&
+        { parameters: { type: "object", additionalProperties: true } }),
       execute: async (id, params, signal) => {
         const result = await toolResult(id, d.name, params, signal);
         lastResult = result;

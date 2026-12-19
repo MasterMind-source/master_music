@@ -303,4 +303,5 @@ test("the ten MCP tools retain their conditional schemas and describe per-track 
   assert.deepEqual(V2_MUSIC_TOOL_NAMES.filter(name => Array.isArray(v2ToolSchemas[name].allOf)).sort(),
     ["music_analyze", "music_arrange", "music_revise", "music_sound", "music_style"]);
   assert.match(v2ToolDescriptions.music_mix, /automation.*update.*MIDI\/audio.*never.*master.*master_bus/i);
+  assert.match(v2ToolDescriptions.music_mix, /mix_composite.*send_automation.*master\.gain_automation/);
 });

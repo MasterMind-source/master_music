@@ -160,3 +160,99 @@ test("32 long Chinese names cannot push active Returns out of the 6144-byte audi
   assert.ok(Buffer.byteLength(JSON.stringify(result)) <= 6144);
   assert.equal(stems[0].track_id, "t0");
 });
+
+for (const count of [12, 20]) test("all " + count + " tracks precede optional audit details", async t => {
+  const { objectiveAudit } = await import("../src/mix-evidence.ts");
+  const tracks = Array.from({ length: count }, (_, i) => ({
+    track_id: "轨道" + i, name: "弦乐声部🎻".repeat(48), output_bus: i % 2 ? "弦乐" : undefined,
+  }));
+  const locked = [tracks[0].track_id, tracks.at(-1).track_id];
+  const buses = { groups: [{ bus_id: "弦乐", gain_db: -3, effects: [] }],
+    returns: [{ bus_id: "室内" }, { bus_id: "大厅" }],
+    sends: [...tracks.map(({ track_id }) => ({ track_id, bus_id: "室内", gain_db: -18 })),
+      { track_id: "室内", bus_id: "大厅", gain_db: -24 }] };
+  const metric = { ebu_r128: { integrated_lufs: -15, true_peak_dbtp: 1.75 },
+    spectrum_bands_dbfs: { sub: -28, low_mid: -31 }, phase_correlation: 0.81, stereo_width: 0.4 };
+  const section_loudness = { peak_contrast_lu: 4, sections: ["主歌", "副歌"].map((section_id, i) => ({
+    section_id, window_seconds: 3, min_lufs: -20, max_lufs: -17 + i * 4, contrast_lu: 3 + i * 4 })) };
+  const audit = { render_tail_mode: "zero_tail", master_audio: metric, section_loudness,
+    true_peak_dbtp: 1.75, true_peak_location: { bar: 5, beat: 21.5 }, suggested_master_trim_db: -2.15,
+    low_frequency_pairs: Array(8).fill({ track_ids: locked, weaker_band_rms_dbfs: -24 }),
+    stems: [...tracks.map(({ track_id }, i) => ({ ...metric, track_id, peak_dbfs: -2 - i })),
+      { track_id: "室内", kind: "return", peak_dbfs: -10 }] };
+  const result = objectiveAudit(audit, tracks, locked, buses);
+  const bytes = Buffer.byteLength(JSON.stringify(result), "utf8");
+  t.diagnostic(count + " tracks, " + bytes + " B");
+  assert.ok(bytes <= 6144);
+  assert.equal(result.tracks.length, count);
+  tracks.forEach(({ track_id, output_bus }, i) => assert.deepEqual(result.tracks[i],
+    { track_id, peak_dbfs: -2 - i, locked: locked.includes(track_id), output_bus: output_bus ?? null, sends: ["室内"] }));
+  assert.deepEqual(result.returns[0].sends, ["大厅"]);
+  assert.equal(result.groups[0].bus_id, "弦乐");
+  assert.deepEqual(result.section_loudness.sections, section_loudness.sections);
+  assert.deepEqual(result.true_peak_location, audit.true_peak_location);
+  assert.equal(result.true_peak_dbtp, 1.75);
+  assert.equal(result.suggested_master_trim_db, -2.15);
+});
+
+test("mixer snapshot keeps group membership, slots, return sends and stable automation bindings", async () => {
+  const { mixerSnapshot, mixChanges, mixReason } = await import("../src/mix-evidence.ts");
+  const eq = { effect_id: "eq" }, comp = { effect_id: "compressor" };
+  const points = [{ beat: 0, value: -9 }, { beat: 12, value: -15, curve: "step" }];
+  const state = { schema_version: "2.0", tracks: [{ track_id: "v", mix: {}, effects: [comp, comp] }],
+    mix_buses: { groups: [{ bus_id: "a", effects: [eq, comp, eq] }, { bus_id: "old", effects: [] }],
+      returns: [{ bus_id: "r", effects: [{ effect_id: "reverb", spatial_mode: "room" }] }, { bus_id: "d", effects: [] }],
+      sends: [{ track_id: "v", bus_id: "r", gain_db: -12 }, { track_id: "r", bus_id: "d", gain_db: -18 }],
+      sidechains: [{ source_id: "r", target_id: "v", target_slot: 0 }] },
+    master: { mix: { gain_db: 0 }, effects: [] } };
+  const before = mixerSnapshot(state);
+  const b = state.mix_buses;
+  b.sends[1].gain_db = -15;
+  assert.deepEqual(mixChanges(before, mixerSnapshot(state)).changes.map(c => [c.target, c.id, c.field]),
+    [["return", "r", "sends"]]);
+  state.tracks[0].output_bus = "a";
+  b.groups[1].bus_id = "new";
+  b.groups[0].gain_db = -4;
+  b.groups[0].effects[2] = { ...eq, parameters: { band1_gain: -2 } };
+  b.returns[0].effects[0].spatial_mode = "hall";
+  b.sidechains[0].target_slot = 1;
+  b.send_automation = [{ source_id: "r", bus_id: "d", points }, { source_id: "v", bus_id: "r", points }];
+  b.master = { gain_automation: points };
+  const after = mixerSnapshot(state);
+  const { changes, touched_track_ids } = mixChanges(before, after);
+  const get = (id, field) => changes.find(c => c.id === id && c.field === field);
+  assert.deepEqual(touched_track_ids, ["v"]);
+  assert.equal(get("v", "output_bus").after, "a");
+  assert.equal(get("a", "volume_db").after, -4);
+  assert.equal(get("old", "bus").after, null);
+  assert.equal(get("new", "bus").before, null);
+  assert.equal(get("a", "effects").node_id, "group:a");
+  assert.deepEqual(get("a", "effects").slots, [2]);
+  assert.equal(get("r", "effects").after[0].spatial_mode, "hall");
+  assert.equal(get("routing", "sidechains").after[0].target_slot, 1);
+  assert.deepEqual(get("r", "send_automation").after[0].points, points);
+  assert.deepEqual(get("v", "send_automation").after[0].points, points);
+  assert.deepEqual(get("master", "gain_automation").after, points);
+  assert.doesNotMatch(mixReason(changes, false, "").reason, /undefined/);
+  b.sends.reverse();
+  b.send_automation.reverse();
+  assert.deepEqual(mixChanges(after, mixerSnapshot(state)).changes, []);
+});
+
+test("dense sends and long IDs keep index-addressable tracks, buses and section readings", async () => {
+  const { objectiveAudit } = await import("../src/mix-evidence.ts");
+  const groups = Array.from({ length: 16 }, (_, i) => ({ bus_id: "组".repeat(40) + i, gain_db: -3 }));
+  const returns = Array.from({ length: 8 }, (_, i) => ({ bus_id: "返".repeat(40) + i }));
+  const tracks = Array.from({ length: 64 }, (_, i) => ({
+    track_id: "轨".repeat(40) + i, output_bus: groups[i % 16].bus_id, peak_dbfs: -2.5,
+  }));
+  const sends = tracks.flatMap(({ track_id }) => returns.map(({ bus_id }) => ({ track_id, bus_id, gain_db: -9 })));
+  const sections = Array.from({ length: 12 }, (_, i) => ({ section_id: "段落".repeat(60) + i,
+    min_lufs: -23, max_lufs: -19, window_seconds: 3 }));
+  const result = objectiveAudit({ render_tail_mode: "zero_tail", master_audio: { ebu_r128: {} },
+    section_loudness: { sections }, stems: tracks }, tracks, [tracks[63].track_id], { groups, returns, sends });
+  assert.equal(result.tracks.length, 64);
+  assert.deepEqual(result.tracks[63], [63, -2.5, true, 15, [0, 1, 2, 3, 4, 5, 6, 7]]);
+  assert.deepEqual(result.section_loudness.sections[11], [11, -23, -19, 3]);
+  assert.ok(Buffer.byteLength(JSON.stringify(result)) <= 6144);
+});

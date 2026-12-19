@@ -120,6 +120,9 @@ export type ChatFailure = ChatSettlement & {
   resume?: boolean;
 };
 export type TurnOutcome = ChatSettlement & {
+  true_peak_dbtp?: number;
+  true_peak_warning?: "master_clipping" | "measurement_unavailable";
+  suggested_master_trim_db?: number;
   awaitingDirection?: boolean;
   activity?: TurnActivity;
   status: "completed" | "aborted" | "failed";

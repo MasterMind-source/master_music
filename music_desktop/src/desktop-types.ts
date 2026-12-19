@@ -9,7 +9,7 @@ import type { CreationMode, TurnPreferences } from "./composer-options";
 import type { ReplyStyleId } from "./reply-styles";
 export type { ChatToolEvent, SyncState } from "./sync-types";
 
-export type InsertEffect = { effect_id: string; parameters?: Record<string, number> & { blend?: number }; bypassed?: boolean };
+export type InsertEffect = { effect_id: string; spatial_mode?: "plate" | "room" | "hall"; parameters?: Record<string, number> & { blend?: number }; bypassed?: boolean };
 export type MixReturn = { bus_id: string; gain_db?: number; mute?: boolean; pan?: number; effects: InsertEffect[] };
 // An absent Return list means the engine's two implicit, fully wet buses.
 // An explicit list (including []) is authoritative.
@@ -43,10 +43,12 @@ export type MixAlignment = {
 };
 export type PreviewStatus = "ready" | "preview_expired";
 export type MixChange = {
-  target: "track" | "return" | "master" | "routing";
+  target: "track" | "group" | "return" | "master" | "routing";
+  node_id?: string;
+  slots?: number[];
   id: string;
   field: "input_trim_db" | "volume_db" | "pan" | "mute" | "solo" | "effects" | "sends" |
-    "automation" | "bus" | "sidechains" | "dsp";
+    "output_bus" | "send_automation" | "gain_automation" | "automation" | "bus" | "sidechains" | "dsp";
   before: unknown;
   after: unknown;
 };
@@ -67,6 +69,7 @@ export type MixResult = {
   group_id?: string;
 };
 export type Track = {
+  output_bus?: string | null;
   role?: string;
   role_hint?: string;
   automation?: { parameter: string; points: unknown[] }[];
@@ -97,23 +100,30 @@ export type StemAuditReading = {
   spectral_tilt_db?: number | null;
 };
 export type MasterReading = {
+  suggested_master_trim_db?: number;
   render_tail_mode?: "natural_tail" | "truncated_tail" | "engine_default";
   gr_stats?: GainReduction[];
   integrated_lufs: number | null; lra_lu: number | null; true_peak_dbtp: number | null;
 };
 export type LockConflict = {
-  conflict_kind: "global_freeze" | "global" | "master" | "track" | "sidechain" | "shared_return";
+  conflict_kind: "global_freeze" | "global" | "master" | "track" | "sidechain" | "shared_return" | "group";
   bus_id?: string;
   locked_track_ids: string[];
 };
 export type HistoryGroups = { undo_group_ids: string[]; redo_group_ids: string[] };
+type GainPoint = { beat: number; value: number; curve?: "linear" | "step" };
 export type Summary = {
+  mix_v025_bus_auto_v1?: boolean;
+  routing?: { track_outputs: { track_id: string; destination: string }[] };
   name?: string;
   master?: { mix: { gain_db: number; pan?: number; mute?: boolean; solo?: boolean }; effects: InsertEffect[] };
   mix_buses?: {
     sends?: { track_id: string; bus_id: string; gain_db: number }[];
+    groups?: MixReturn[];
+    send_automation?: { source_id: string; bus_id: string; points: GainPoint[] }[];
+    master?: { gain_automation?: GainPoint[] };
     returns?: MixReturn[];
-    sidechains?: { source_id: string; target_id: string }[];
+    sidechains?: { source_id: string; target_id: string; target_slot?: number }[];
     dsp?: { version?: number };
   } | null;
   schema_version?: "1.0" | "2.0";
@@ -203,6 +213,9 @@ export const scoreGrids = ["1/16", "1/8", "1/32"] as const;
 export type ScoreGrid = typeof scoreGrids[number];
 export type ExportFormat = AudioPreset | "musicxml" | "pdf" | "stems" | "midi" | "daw" | "package" | "markdown";
 export type ExportResult = {
+  true_peak_dbtp?: number;
+  true_peak_warning?: "master_clipping";
+  suggested_master_trim_db?: number;
   count: number;
   folder: string;
   resample?: { from: number; to: number };

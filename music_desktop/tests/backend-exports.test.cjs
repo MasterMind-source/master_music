@@ -242,3 +242,33 @@ test("chat snapshots require a confirmed matching revision after a timeout and o
   }
   assert.equal(workerExits.length, 3);
 });
+
+test("decoded intersample peaks override a quiet source and a broken decode publishes nothing", async t => {
+  const { root, task } = await setup(t);
+  const { nativeAudioFFmpeg } = require("../dist/native-audio.js");
+  let broken = false;
+  substituteEncoder(t, nativeAudioFFmpeg(resources), args => {
+    if (args.includes("-encoders")) return 'console.log(" A..... libmp3lame")';
+    if (!args.includes("pipe:1")) return 'require("node:fs").writeFileSync(process.argv.at(-1), "encoded")';
+    assert.ok(args[args.indexOf("-i") + 1].endsWith("混音.mp3"));
+    assert.ok(args.includes("pcm_f32le"));
+    if (broken) return "process.stdout.write(Buffer.alloc(3))";
+    return `
+      const frames = Buffer.alloc(16 * 8);
+      for (let i = 0; i < 4; i++) frames.writeFloatLE(0.9, 6 * 8 + i * 4);
+      process.stdout.write(frames.subarray(0, 51));
+      setTimeout(() => process.stdout.write(frames.subarray(51)), 10);
+    `;
+  });
+  await task.addAudio("silence");
+  const before = await task.summary();
+  const first = await task.exportFiles("mp3", root, 0, 1);
+  assert.equal(first.true_peak_warning, "master_clipping");
+  assert.ok(first.true_peak_dbtp > 1 && first.suggested_master_trim_db < -1.4);
+  assert.equal((await content(root, first, "混音.mp3")).toString(), "encoded");
+  broken = true;
+  await assert.rejects(task.exportFiles("mp3", root, 0, 1), { code: "export_meter_failed" });
+  assert.deepEqual((await readdir(root)).filter(name => /^(Master Music|\.master-export-)/.test(name)), [first.folder]);
+  assert.deepEqual(await task.summary(), before);
+  await assertClean(root);
+});

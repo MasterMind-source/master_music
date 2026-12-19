@@ -215,6 +215,11 @@ test("20 official skills keep the pure implicit catalog at 2055 B and survive fo
   assert.equal(Buffer.byteLength(catalog.context, "utf8"), 2055);
   assert.equal(catalog.refs().length, 0);
   const mix = createTurnSkills(details, "$clean-mixing-spatial");
+  for (const key of ["output_bus", "reverb.spatial_mode", "(node_id, slot)", "send_automation",
+      "master.gain_automation", "suggested_master_trim_db"]) {
+    assert.ok(mix.context.includes(key), key);
+    assert.ok(!catalog.context.includes(key), key);
+  }
   assert.match(mix.context, /stem_audit.*预审计/s);
   assert.match(mix.context, /input_trim_db.*gr_stats.*0 dB/s);
   assert.doesNotMatch(mix.context, /form_audit|target_relative_rms_db|suggested_mix_deltas/);

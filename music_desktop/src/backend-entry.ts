@@ -1,8 +1,9 @@
+import { hostArguments } from "../../music_integration/mix-wire.ts";
 import { readSongMeta } from "./preferences.ts";
 import { checkExportSpace, selectHandoffMidi, songMarkdown, stagePortableProject, type FullMaster } from "./delivery.ts";
 import { musicXML, scoreParts } from "./score.ts";
 import { scorePages } from "./score-pages.ts";
-import { audioPresets, type AudioPreset, scoreGrids, type ScoreGrid } from "./desktop-types.ts";
+import { mixerReturns, audioPresets, type AudioPreset, scoreGrids, type ScoreGrid } from "./desktop-types.ts";
 import { stageSample } from "./sample-import.ts";
 import { audibleTracks, refineBlock, refineBounds, roundLimit, type Diagnosis, type Finding, type Phase, type RefineOptions } from "./listen-contract.ts";
 import { barTimes, diagnosticPrompt, peaks, samplePlan, validateDiagnosis } from "./listen-refine.ts";
@@ -17,13 +18,13 @@ export { bindOperation } from "./desktop-ledger.ts";
 import { isReferenceMeter, type MixerEdit, type MixResult } from "./desktop-types.js";
 import { mixerPatch } from "./mixer-edit.js";
 import { execFile, spawn } from "node:child_process";
-import { classifyExportError, encodeExportAudio, ExportAudioError, nativeAudioFFmpeg, probeExportEncoder, type AudioClipRange, type ListeningAudioSource, type ListeningSource } from "./native-audio.ts";
+import { classifyExportError, decodeExportAudio, encodeExportAudio, ExportAudioError, nativeAudioFFmpeg, probeExportEncoder, type AudioClipRange, type ListeningAudioSource, type ListeningSource } from "./native-audio.ts";
 export { copyProjectSkills, createSkillStore } from "../../music_agent_core/index.ts";
 import { PreviewFile, type PreviewAudio, type ReferenceAudioType } from "./preview-file.ts";
 import {
   amtCacheDirectory, openCachedStem, type AudioReferenceBundle, type ReferenceBundle,
   hasReferenceHarmonyEvidence, MidiStagingStore, type StagedMidi, parseMidiBuffer,
-  sendLevelPatch,
+  sendLevelPatch, masterHeadroom, TruePeakMeter, measureWavPeak,
 } from "../../music_integration/index.ts";
 import type { MidiImportDraft, MidiImportPreview, MidiImportResult, MidiPreviewOptions } from "./desktop-types.ts";
 import { barAt, barBeat, beatSeconds, secondsBeat, projectBars, listenDuration, type ProjectExtent } from "./transport.ts";
@@ -527,6 +528,7 @@ export async function openTask(
           throw Error("音轨正在使用这个音源，请先更换音色");
       }
       const context = agentCall.getStore();
+      if (name === "music_mix" || name === "music_batch") params = hostArguments(params, memory.snapshot().session_id);
       const logicalId = typeof params.operation_id === "string" ? params.operation_id :
         revision !== undefined ? JSON.stringify([name, params, revision]) : "manual-" + ++manualSequence;
       const binding = context?.binding ?? bindOperation(taskId, generation, revision ?? head.project_revision, head.engine_revision, logicalId);
@@ -1176,15 +1178,16 @@ export async function openTask(
             ? await render("export_all_stems", { directory: prefix + "/stems", ...args }) : undefined;
           const midi = bundle || handoff || format === "midi"
             ? await render("export_midi", { artifact: prefix + "/project.mid", ...(handoff ? args : {}) }) : undefined;
+          const wholeMaster = !track_ids && range.start_bar === 0 && range.end_bar === bars;
           const wav = audio
-            ? await render("export_wav", { artifact: prefix + "/mix.wav", ...range, ...(bundle && { project_snapshot: true }) })
+            ? await render("export_wav", { artifact: prefix + "/mix.wav", ...(!wholeMaster && range), ...(bundle && { project_snapshot: true }) })
             : undefined;
           const parts = score ? await scoreParts(before as Summary & { session_id: string }, track_ids, range,
             input => client.invokeMcpTool("music_inspect", input, signal), signal) : undefined;
           const after = await readSummary();
           if (before.revision !== after.revision || before.session_id !== after.session_id || before.catalog_revision !== after.catalog_revision)
             throw Error("导出期间工程已更新，请重新导出。");
-          if (wav && !track_ids && range.start_bar === 0 && range.end_bar === bars && !wav.engine?.tail_truncated)
+          if (wav && wholeMaster && !wav.engine?.tail_truncated)
             rememberMaster(before, wav.engine?.ebu_r128);
           return { before, stems, midi, routedMidi, wav, meta, legacyDigests, master: fullMaster,
             parts, range, sections: parts ? memory.snapshot().sections : [] };
@@ -1239,6 +1242,26 @@ export async function openTask(
             if (!(await stat(target)).size) throw new ExportAudioError("export_encode_failed");
           } else await copyFile(file.source, target, constants.COPYFILE_EXCL);
         }
+        // Measure the exact staged Master before the atomic directory rename.
+        // Keep engine WAV export independent of optional external codecs.
+        const rate = before.timeline.sample_rate;
+        let headroom: ReturnType<typeof masterHeadroom> = {};
+        if (wav) {
+          const file = join(output, "混音." + audio);
+          try {
+            if (encoded) {
+              const meter = new TruePeakMeter(encoded === "mp3" ? Math.min(rate, 48000) : rate);
+              await decodeExportAudio(ffmpeg, file, signal, (left, right) => meter.add(left, right));
+              headroom = masterHeadroom(meter.finish().true_peak_dbtp);
+            } else {
+              headroom = masterHeadroom((await measureWavPeak(file, signal)).true_peak_dbtp);
+            }
+          } catch (error) {
+            checkCancelled();
+            if (error instanceof ExportAudioError) throw error;
+            throw new ExportAudioError("export_meter_failed");
+          }
+        }
         if (handoff) await writeFile(join(output, "交接清单.json"), JSON.stringify({
           schema_version: 1, midi: "工程.mid", sample_rate: before.timeline.sample_rate, origin_samples: 0,
           source_range: { ...args, start_samples: stems!.range.start_samples,
@@ -1275,8 +1298,7 @@ export async function openTask(
         await rename(output, join(destination, folder));
         const mix = wav && (track_ids !== undefined || encoded) && typeof wav.effective_track_count === "number" &&
           typeof wav.non_silent === "boolean" ? { effectiveTrackCount: wav.effective_track_count, nonSilent: wav.non_silent } : undefined;
-        const rate = before.timeline.sample_rate;
-        return { folder, count, ...(mix ? { mix } : {}),
+        return { folder, count, ...headroom, ...(mix ? { mix } : {}),
           ...(encoded === "mp3" && rate > 48000 && { resample: { from: rate, to: 48000 } }) };
       } catch (error) {
         throw classifyExportError(error, signal);
@@ -1388,6 +1410,7 @@ export async function openTask(
         integrated_lufs: reading.integrated_lufs,
         lra_lu: reading.lra_lu,
         true_peak_dbtp: reading.true_peak_dbtp,
+        ...(Number.isFinite(engine.suggested_master_trim_db) && { suggested_master_trim_db: engine.suggested_master_trim_db }),
         ...(engine.gr_stats && { gr_stats: engine.gr_stats }),
       } : undefined;
       if (!track_id && !engine?.tail_truncated && (listenEnd === undefined
@@ -1753,6 +1776,7 @@ export async function openTask(
         const { integrated_lufs, lra_lu, true_peak_dbtp } = reading;
         return { integrated_lufs: Number.isFinite(integrated_lufs) ? integrated_lufs : null,
           lra_lu, true_peak_dbtp, render_tail_mode: result.render_tail_mode,
+          ...(Number.isFinite(result.engine.suggested_master_trim_db) && { suggested_master_trim_db: result.engine.suggested_master_trim_db }),
           ...(result.engine.gr_stats && { gr_stats: result.engine.gr_stats }) };
       } finally {
         if (directory) await rm(directory, { recursive: true, force: true, maxRetries: 3 });
@@ -1776,12 +1800,13 @@ export async function openTask(
       const audit = await render("music_analyze", { mode: "stem_audit", session_id: initial.session_id,
         start_bar: 0, end_bar: Math.max(1, projectBars(initial as ProjectExtent)) }, revision);
       check();
-      const evidence = objectiveAudit(audit, project.tracks);
       const before = await measureMix(revision);
       check();
       const live = memory.snapshot();
       const locks = groupLocks(live, live);
       const locked_track_ids = project.tracks.map(t => t.track_id).filter(id => locks.includes("all") || locks.includes(id));
+      const evidence = objectiveAudit(audit, project.tracks, locked_track_ids, project.schema_version === "2.0"
+        ? { ...project.mix_buses, returns: mixerReturns(project) } : null);
       const state = mixContext(project, original, locked_track_ids, referenceReading?.summary, referenceReading?.facts);
       const text = "让 AI 混音优化。方向：" + (note.trim().slice(0, 500) || "按当前编配平衡各轨") +
         (project.schema_version === "1.0" ? "。旧版不支持输入 Trim、发送、返回、M/S、饱和及扩展 EQ 参数。" : "") +
@@ -2035,7 +2060,7 @@ export async function openTask(
         await verifySource();
       }
       step("commit");
-      const saved = await transactions.api.commitCandidate(txn_id, signal);
+      const saved = await transactions.api.commitCandidate(txn_id, signal, { verify_true_peak_before_commit: true });
       candidate = undefined;
       signal.throwIfAborted();
       record(phase, "succeeded");
@@ -2803,7 +2828,7 @@ function validSession(result: Record<string, unknown>) {
 function desktopToolDeadline(request: CapabilityRequest): number {
   const input = request.input as Record<string, unknown> | undefined;
   const long = (name: string, params: Record<string, unknown>): boolean =>
-    name === "music_audition_render" ||
+    name === "music_audition_render" || name === "music_mix" ||
     name === "music_analyze" && /^(audio|stem_audit)/.test(String(params.mode)) ||
     name === "music_style" && ["learn_audio", "learn_form_audio", "learn_reference_bundle"].includes(String(params.action)) ||
     name === "music_project" && params.action === "checkpoint_restore" ||

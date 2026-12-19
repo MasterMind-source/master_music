@@ -1,3 +1,4 @@
+import { prepareMixArguments } from "../../../../music_integration/mix-wire.ts";
 import { audioOperation, projectIndependentOperation } from "../../integration-port/src/audio-operation.ts";
 import type { CapabilityPort } from "../../integration-port/src/index.ts";
 import { redactAudioReading, toAuthorizedAudioRef } from "../../runtime-core/src/audio-reference.ts";
@@ -44,6 +45,7 @@ export function registerWorkbenchTools(
       label: name,
       description: v2ToolDescriptions[name],
       parameters: v2ToolSchemas[name],
+      prepareArguments: name === "music_mix" ? prepareMixArguments : undefined,
       defaultActive: true,
       executionMode: "sequential",
       execute: async (id: string, params: Record<string, unknown>, signal?: AbortSignal, _onUpdate?: unknown, ctx?: any) => {

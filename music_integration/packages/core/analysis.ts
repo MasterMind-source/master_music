@@ -5,6 +5,8 @@ import { ControlChange, IntegrationError, Note, SessionSummary, TrackSummary } f
 import { MelodyDirective, validateMelodyDirective } from './form-engine.js';
 import { parseChordSymbol } from './music-transforms.js';
 import type { SoundboxRoleBalance } from './arrangement-seams.js';
+import { setImmediate } from 'node:timers/promises';
+import { TruePeakMeter } from './true-peak.js';
 import { barAt } from './transport.js';
 import { barsToBeats, beatsToSeconds, beatsPerBar, validateTimeline } from './time.js';
 
@@ -299,6 +301,23 @@ function openWavSamples(path: string) {
     close();
     throw error;
   }
+}
+
+// Re-read the delivered WAV in bounded pages, without requiring an external decoder.
+export async function measureWavPeak(source: string | Buffer, signal?: AbortSignal) {
+  const file = typeof source === 'string' ? openWavSamples(source) : undefined;
+  try {
+    const wav = typeof source === 'string' ? file!.wav : wavSamples(source);
+    const meter = new TruePeakMeter(wav.sampleRate);
+    for (let i = 0; i < wav.frames; i++) {
+      if (i % 65536 === 0) {
+        await setImmediate();
+        signal?.throwIfAborted();
+      }
+      meter.add(wav.sample(i, 0), wav.sample(i, wav.channels > 1 ? 1 : 0));
+    }
+    return meter.finish();
+  } finally { file?.close(); }
 }
 
 const SPECTRAL_EDGES = [20, 80, 250, 800, 2000, 6000, 20000];

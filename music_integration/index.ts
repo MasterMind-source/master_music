@@ -5,3 +5,5 @@ export { hasReferenceHarmonyEvidence } from './packages/core/reference-facts.js'
 export { MidiStagingStore, type StagedMidi } from './packages/core/midi-staging.js';
 export { parseMidiBuffer } from './packages/core/midi-io.js';
 export { sendLevelPatch } from './packages/core/send-routing.js';
+export { masterHeadroom, TruePeakMeter } from './packages/core/true-peak.js';
+export { measureWavPeak } from './packages/core/analysis.js';

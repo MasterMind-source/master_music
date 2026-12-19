@@ -1,3 +1,4 @@
+import { hostArguments, supportsMixV025, usesMixV025 } from "../../../../music_integration/mix-wire.ts";
 import { audioOperation, projectIndependentOperation, batchAudioOperation } from "./audio-operation.ts";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { lstatSync, realpathSync } from "node:fs";
@@ -284,9 +285,22 @@ const operationTool: Partial<Record<CapabilityOperation, McpMusicToolName>> = {
   arrange: "music_arrange", revise: "music_revise", mix: "music_mix", audition_render: "music_audition_render", analyze: "music_analyze",
 };
 
+function requiresMixExtension(name: string, args: Record<string, unknown>): boolean {
+  if (name === "music_batch" && Array.isArray(args.steps)) {
+    return args.steps.some(step => {
+      if (!step || typeof step !== "object") return false;
+      const nested = step.arguments ?? step.args ?? step.params ?? step.input;
+      return requiresMixExtension(step.op ?? step.tool ?? step.tool_name ?? step.name, { ...nested, ...step });
+    });
+  }
+  return ["music_mix", "music_mix_update", "music_audition_render", "music_export_artifact"].includes(name) &&
+    usesMixV025(args);
+}
+
 /** Maps the AIP-001 capability port to the real MCP tool contracts. */
 export class McpCapabilityPort implements CapabilityPort {
   private sessionId?: string;
+  private mixV025?: boolean;
   private revision = 0;
   private readonly exportRevisions = new Map<string, number | undefined>();
   private readonly history: Array<{ operation: CapabilityOperation; tool: McpMusicToolName; result: unknown }> = [];
@@ -305,7 +319,19 @@ export class McpCapabilityPort implements CapabilityPort {
     if (batchAudio) return { operation_id: operationId, operationId, status: "rejected",
       summary: batchAudio + "_not_supported_in_batch", error_code: batchAudio + "_not_supported_in_batch", error_category: "invalid_input" };
     const deadlineMs = request.deadline === undefined ? undefined : Math.max(1, request.deadline - Date.now());
+    if (requiresMixExtension(tool, args)) {
+      if (this.mixV025 === undefined) {
+        const tools = this.client.discoveredTools.length ? this.client.discoveredTools : await this.client.connect(signal);
+        const inspect = tools.includes("music_inspect") ? "music_inspect" : "music_discover";
+        const discovery = await this.client.invokeMcpTool(inspect, { view: "discover", operation_id: operationId + ":discover" }, signal, deadlineMs);
+        this.mixV025 = supportsMixV025(discovery);
+      }
+      if (!this.mixV025) return { operation_id: operationId, operationId, status: "rejected",
+        summary: "mix_v025_bus_auto_v1_required", error_code: "mix_v025_bus_auto_v1_required", error_category: "unsupported" };
+    }
     let rawResult = await this.client.invokeMcpTool(tool, args, signal, deadlineMs, false, request.locked_tracks);
+    if (tool === "music_discover" || tool === "music_inspect" && args.view === "discover")
+      this.mixV025 = supportsMixV025(rawResult);
     const status = rawResult?.status === "uncertain" || rawResult?.error_category === "uncertain" ? "uncertain" :
       rawResult?.partial_failure === true || rawResult?.status === "partial_failure" || rawResult?.error_category === "partial_failure" ? "partial_failure" :
       rawResult?.status === "failed" || rawResult?.status === "rejected" ? rawResult.status : "succeeded";
@@ -356,9 +382,10 @@ export class McpCapabilityPort implements CapabilityPort {
       retryable: result?.retryable, recovery_hint: result?.recovery_hint, rollback_status: result?.rollback_status,
     };
   }
-  async close(): Promise<void> { await this.client.close(); }
+  async close(): Promise<void> { this.mixV025 = undefined; await this.client.close(); }
 
   private mutationRevisionDelta(request: CapabilityRequest, result: any): number {
+    if (request.operation === "mix" && (request.input as { action?: string })?.action === "effect_query") return 0;
     if (request.operation === "arrange" && (request.input as { action?: string })?.action === "preview_midi") return 0;
     if (result?.idempotent_hit === true || result?.idempotent_replay === true) return 0;
     if (request.operation === "create_project" || request.operation === "open" || request.operation === "set_timeline" || request.operation === "create_track" || request.operation === "bind_sound" || request.operation === "midi_edit" || request.operation === "midi_range_replace" || request.operation === "mix_update" || request.operation === "save_verify" || request.operation === "arrange" || request.operation === "revise" || request.operation === "mix") return 1;
@@ -412,7 +439,8 @@ export class McpCapabilityPort implements CapabilityPort {
       : request.input && typeof request.input === "object"
         ? { ...(request.input as Record<string, unknown>) }
         : {};
-    const args: Record<string, unknown> = { ...source };
+    const args: Record<string, unknown> = ["music_mix", "music_mix_update", "music_batch"].includes(tool)
+      ? hostArguments(source, this.sessionId) : { ...source };
     const refOpen = typeof args.project_ref === "string" && (tool === "music_open_project" ||
       (tool === "music_project" && (args.action === "open" || args.action === "reopen")));
     const operation = projectIndependentOperation(tool, args);

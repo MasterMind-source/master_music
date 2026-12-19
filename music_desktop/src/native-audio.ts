@@ -153,6 +153,7 @@ const exportErrors = {
   export_disk_full: "磁盘空间不足，无法完成导出。",
   export_permission_denied: "没有读取或写入导出文件的权限。",
   export_timeout: "导出超时。",
+  export_meter_failed: "交付文件真峰值复测失败，未发布导出。",
   export_encode_failed: "音频转码失败。",
   export_encoder_unavailable: "FFmpeg 缺少所选编码器，可以改导 WAV。",
 } as const;
@@ -183,14 +184,16 @@ export function killFFmpeg(child: ReturnType<typeof spawn>, grouped: boolean) {
   } catch { /* The process has already exited. */ }
 }
 
-function runExportFFmpeg(ffmpeg: string, args: string[], signal: AbortSignal, timeoutMs: number, probe: boolean) {
+function runExportFFmpeg(ffmpeg: string, args: string[], signal: AbortSignal, timeoutMs: number, probe: boolean,
+  consume?: (chunk: Buffer) => void) {
   signal.throwIfAborted();
   const grouped = process.platform !== "win32";
   const child = spawn(ffmpeg, ["-threads", "1", "-filter_threads", "1", "-nostdin", "-hide_banner", "-v", "error", "-protocol_whitelist", "file,pipe", ...args], {
-    detached: grouped, windowsHide: true, stdio: ["ignore", probe ? "pipe" : "ignore", "pipe"],
+    detached: grouped, windowsHide: true, stdio: ["ignore", probe || consume ? "pipe" : "ignore", "pipe"],
   });
   return new Promise<string>((resolve, reject) => {
     let stdout = "", stderr = "";
+    let invalidAudio = false;
     let spawnError: NodeJS.ErrnoException | undefined;
     let timedOut = false;
     const stop = () => killFFmpeg(child, grouped);
@@ -199,7 +202,10 @@ function runExportFFmpeg(ffmpeg: string, args: string[], signal: AbortSignal, ti
     signal.addEventListener("abort", stop, { once: true });
     if (signal.aborted) stop();
     child.stdout?.on("data", (chunk: Buffer) => {
-      if (stdout.length < 256 * 1024) stdout += chunk.toString();
+      if (consume) {
+        try { consume(chunk); }
+        catch { invalidAudio = true; stop(); }
+      } else if (stdout.length < 256 * 1024) stdout += chunk.toString();
     });
     child.stderr?.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString()).slice(-8192); });
     child.once("error", (error: NodeJS.ErrnoException) => { spawnError = error; });
@@ -211,7 +217,8 @@ function runExportFFmpeg(ffmpeg: string, args: string[], signal: AbortSignal, ti
       else if (spawnError) {
         const classified = classifyExportError(spawnError);
         reject(classified === spawnError ? new ExportAudioError("export_ffmpeg_unavailable") : classified);
-      } else if (code === 0) resolve(stdout);
+      } else if (invalidAudio || consume && code !== 0) reject(new ExportAudioError("export_meter_failed"));
+      else if (code === 0) resolve(stdout);
       else if (/no space left|disk quota exceeded|not enough space|disk full/i.test(stderr))
         reject(new ExportAudioError("export_disk_full"));
       else if (/permission denied|operation not permitted|access is denied|read-only file system/i.test(stderr))
@@ -244,6 +251,21 @@ export async function encodeExportAudio(ffmpeg: string, wav: string, output: str
     "-threads", "1", "-ac", "2", ...preset,
     ...Object.entries(tags).flatMap(([key, value]) => value ? ["-metadata", key + "=" + value] : []), output,
   ], signal, 10 * 60_000, false);
+}
+
+// Preserve decoded overshoots. Integer PCM would clip before measurement.
+export async function decodeExportAudio(ffmpeg: string, file: string, signal: AbortSignal,
+  add: (left: number, right: number) => void) {
+  let pending = Buffer.alloc(0);
+  await runExportFFmpeg(ffmpeg, [
+    "-xerror", "-i", file, "-map", "0:a:0", "-ac", "2", "-c:a", "pcm_f32le", "-f", "f32le", "pipe:1",
+  ], signal, 10 * 60_000, false, chunk => {
+    const data = pending.length ? Buffer.concat([pending, chunk]) : chunk;
+    let i = 0;
+    for (; i + 8 <= data.length; i += 8) add(data.readFloatLE(i), data.readFloatLE(i + 4));
+    pending = Buffer.from(data.subarray(i));
+  });
+  if (pending.length) throw new ExportAudioError("export_meter_failed");
 }
 
 function checkedRange(range: AudioClipRange) {

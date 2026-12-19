@@ -1,9 +1,11 @@
 import { isDeepStrictEqual } from "node:util";
-import { mixerReturns, type MixChange, type ReferenceReading, type Summary } from "./desktop-types.ts";
+import { mixerReturns, type MixReturn, type MixChange, type ReferenceReading, type Summary } from "./desktop-types.ts";
 
 type Row = Record<string, any>;
 const size = (value: unknown) => Buffer.byteLength(JSON.stringify(value), "utf8");
 const rows = (value: unknown): Row[] => Array.isArray(value) ? value.filter(r => r && typeof r === "object") : [];
+const auditBytes = 6144;
+const sendSource = (edge: { track_id: string; source_id?: string }) => edge.track_id ?? edge.source_id;
 const bands = ["sub", "low", "low_mid", "mid", "presence", "air"];
 function numbers(source: Row, keys: string[]) {
   return Object.fromEntries(keys.filter(k => source[k] === null || Number.isFinite(source[k])).map(k => [k, source[k]]));
@@ -32,45 +34,122 @@ function reductions(source: Row, limit: number) {
   return { gr_stats, gr_omitted_count: all.length - gr_stats.length };
 }
 
-// Count whole stems separately from omitted hotspot pairs and processor instances.
-// Test the serialized object including its counters before admitting each row.
-export function objectiveAudit(audit: Row, tracks: Summary["tracks"] = []) {
+// Reserve every channel and the master profile before spending bytes on details.
+// The compact rows are independent of the optional, richer stem observations.
+export function objectiveAudit(audit: Row, tracks: Summary["tracks"] = [], lockedIds: string[] = [],
+  buses: Summary["mix_buses"] = audit.mix_buses) {
   if (!audit.master_audio?.ebu_r128 || !tail(audit.render_tail_mode) || !Array.isArray(audit.stems))
     throw Error("stem_audit_unavailable");
-  const names = new Map(tracks.map(t => [t.track_id, t.name]));
+  const locked = new Set(lockedIds);
+  const stems = rows(audit.stems).filter(s => typeof s.track_id === "string" && Buffer.byteLength(s.track_id) <= 128);
+  const measured = new Map(stems.map(s => [s.track_id, s]));
+  const channels: Row[] = tracks.length ? tracks : stems.filter(s => s.kind !== "return" && s.kind !== "group");
+  const names = new Map(channels.map(t => [t.track_id, t.name]));
+  const sends = (id: string) => (buses?.sends ?? []).filter(s => sendSource(s) === id).map(s => s.bus_id);
+  const peak = (s?: Row) => s && Number.isFinite(s.peak_dbfs) ? s.peak_dbfs : null;
+  const summary = channels.map(t => {
+    const stem = measured.get(t.track_id);
+    return { track_id: t.track_id, peak_dbfs: peak(stem), locked: locked.has(t.track_id) || t.locked === true,
+      output_bus: t.output_bus ?? stem?.output_bus ?? null, sends: sends(t.track_id) };
+  });
+  const groups = (buses?.groups ?? []).map(g => ({ bus_id: g.bus_id, mute: !!g.mute, gain_db: g.gain_db ?? 0 }));
+  const returns = [...new Set([...(buses?.returns ?? []).map(r => r.bus_id),
+    ...(buses?.sends ?? []).map(s => s.bus_id), ...stems.filter(s => s.kind === "return").map(s => s.track_id)])].map(bus_id => ({
+    bus_id, mute: buses?.returns?.find(r => r.bus_id === bus_id)?.mute ?? !!measured.get(bus_id)?.muted,
+    peak_dbfs: peak(measured.get(bus_id)), sends: sends(bus_id),
+  }));
   const low = rows(audit.low_frequency_pairs), mid = rows(audit.mid_masking_hotspots);
-  const result = {
-    render_tail_mode: tail(audit.render_tail_mode), master_audio: signalMetrics(audit.master_audio),
-    ...reductions(audit, 4), low_frequency_pairs: [] as Row[], mid_masking_hotspots: [] as Row[],
-    omitted_pair_count: low.length + mid.length, stems: [] as Row[], omitted_count: audit.stems.length,
+  const sections = rows(audit.section_loudness?.sections);
+  const result: Row = {
+    render_tail_mode: tail(audit.render_tail_mode),
+    master_audio: { ebu_r128: signalMetrics(audit.master_audio).ebu_r128 },
+    ...numbers(audit, ["true_peak_dbtp", "suggested_master_trim_db"]),
+    ...(audit.true_peak_warning === "master_clipping" && { true_peak_warning: audit.true_peak_warning }),
+    true_peak_location: audit.true_peak_location && numbers(audit.true_peak_location, ["bar", "beat"]),
+    tracks: summary, groups, returns,
+    section_loudness: { sections: [], ...numbers(audit.section_loudness ?? {}, ["peak_contrast_lu"]),
+      omitted_count: sections.length },
+    low_frequency_pairs: [], mid_masking_hotspots: [], omitted_pair_count: low.length + mid.length,
+    stems: [], omitted_count: audit.stems.length,
   };
-  function add(list: Row[], item: Row, counter: "omitted_count" | "omitted_pair_count") {
-    list.push(item);
-    result[counter]--;
-    if (size(result) > 6144) {
-      list.pop();
-      result[counter]++;
+  const fits = () => size(result) <= auditBytes;
+  // Keep space for up to twelve short-term windows, even with long identifiers.
+  const routeBudget = auditBytes - 12 * 112;
+  // Dense routes repeat the same return IDs. Index the bus tables and share
+  // column names instead of dropping the last tracks or their lock state.
+  if (size(result) > routeBudget) {
+    const group = (id: string) => groups.findIndex(g => g.bus_id === id);
+    const send = (id: string) => returns.findIndex(r => r.bus_id === id);
+    result.track_columns = ["track_id", "peak_dbfs", "locked", "group_index", "return_indexes"];
+    result.tracks = summary.map(t => [t.track_id, t.peak_dbfs, t.locked, t.output_bus == null ? null : group(t.output_bus),
+      t.sends.map(send)]);
+    if (size(result) > routeBudget) {
+      result.group_columns = ["group_index", "mute", "gain_db"];
+      result.groups = groups.map((g, i) => [i, g.mute, g.gain_db]);
+      result.return_columns = ["return_index", "mute", "peak_dbfs", "return_indexes"];
+      result.returns = returns.map((r, i) => [i, r.mute, r.peak_dbfs, r.sends.map(send)]);
+    }
+    if (size(result) > routeBudget) {
+      // The ordered project snapshot is authoritative even for long UUIDs.
+      result.track_columns[0] = "track_index";
+      result.tracks.forEach((row: unknown[], i: number) => { row[0] = i; });
+    }
+    if (size(result) > routeBudget) {
+      // Keep all routes and round only the displayed per-track sample peaks.
+      result.tracks.forEach((row: Row) => {
+        if (row[1] !== null) row[1] = Number(row[1].toFixed(3));
+      });
     }
   }
-  if (size(result) > 6144) throw Error("invalid_audit_metrics");
+  if (!fits()) throw Error("mix_routes_too_large");
+  function enrich(target: Row, extra: Row) {
+    const original = { ...target };
+    Object.assign(target, extra);
+    if (fits()) return;
+    for (const key of Object.keys(extra)) delete target[key];
+    Object.assign(target, original);
+  }
+  function add(list: Row[], item: Row, counter: string, owner = result) {
+    list.push(item);
+    owner[counter]--;
+    if (!fits()) {
+      list.pop();
+      owner[counter]++;
+    }
+  }
+  const profile: Row[] = sections.map(s => ({
+    section_id: typeof s.section_id === "string" ? s.section_id : undefined,
+    ...numbers(s, ["window_seconds", "min_lufs", "max_lufs", "contrast_lu"]),
+  }));
+  if (size(result) + size(profile) <= auditBytes) {
+    result.section_loudness.sections = profile;
+    result.section_loudness.omitted_count = 0;
+  } else {
+    enrich(result.section_loudness, { columns: ["section_index", "min_lufs", "max_lufs", "window_seconds"] });
+    if (result.section_loudness.columns) profile.forEach((s, i) =>
+      add(result.section_loudness.sections, [i, s.min_lufs, s.max_lufs, s.window_seconds],
+        "omitted_count", result.section_loudness));
+  }
+  enrich(result.master_audio, signalMetrics(audit.master_audio));
+  enrich(result, reductions(audit, 4));
   function pair(input: Row, list: Row[]) {
     if (!Array.isArray(input.track_ids) || input.track_ids.length !== 2 ||
         !input.track_ids.every((id: unknown) => typeof id === "string")) return;
     add(list, { track_ids: input.track_ids, ...numbers(input,
       ["start_seconds", "end_seconds", "start_hz", "end_hz", "weaker_band_rms_dbfs"]) }, "omitted_pair_count");
   }
-  // Retain the strongest pair in each band before filling the remaining space with stems.
   if (low.length) pair(low[0], result.low_frequency_pairs);
   if (mid.length) pair(mid[0], result.mid_masking_hotspots);
   const activeReturn = (stem: Row) => Number(stem.kind === "return" && !stem.muted);
-  for (const stem of rows(audit.stems).sort((a, b) => activeReturn(b) - activeReturn(a))) {
-    if (typeof stem.track_id !== "string") continue;
+  for (const stem of stems.sort((a, b) => activeReturn(b) - activeReturn(a))) {
     const name = names.get(stem.track_id) ?? stem.track_name ?? stem.name;
-    add(result.stems, {
-      track_id: stem.track_id, track_name: typeof name === "string" ? name : undefined,
+    const detail = {
+      track_id: stem.track_id,
       kind: ["midi", "audio", "return"].includes(stem.kind) ? stem.kind : undefined,
       ...signalMetrics(stem), ...reductions(stem, 2),
-    }, "omitted_count");
+    };
+    add(result.stems, detail, "omitted_count");
+    if (result.stems.at(-1) === detail && typeof name === "string") enrich(detail, { track_name: name });
   }
   for (const row of low.slice(1)) pair(row, result.low_frequency_pairs);
   for (const row of mid.slice(1)) pair(row, result.mid_masking_hotspots);
@@ -78,23 +157,33 @@ export function objectiveAudit(audit: Row, tracks: Summary["tracks"] = []) {
 }
 
 export function mixerSnapshot(state: Summary) {
-  if (!state.master || !Array.isArray(state.master.effects) || !Array.isArray(state.tracks) ||
-      state.tracks.some(t => !Array.isArray(t.effects)) || mixerReturns(state).some(r => !Array.isArray(r.effects)))
-    throw Error("incomplete_mixer_snapshot");
   const buses = state.mix_buses;
+  if (!state.master || !Array.isArray(state.master.effects) || !Array.isArray(state.tracks) ||
+      state.tracks.some(t => !Array.isArray(t.effects)) ||
+      [...mixerReturns(state), ...(buses?.groups ?? [])].some(r => !Array.isArray(r.effects)))
+    throw Error("incomplete_mixer_snapshot");
+  const byBus = (a: { bus_id: string }, b: { bus_id: string }) => a.bus_id < b.bus_id ? -1 : a.bus_id > b.bus_id ? 1 : 0;
+  const routes = (id: string) => ({
+    sends: (buses?.sends ?? []).filter(s => sendSource(s) === id).sort(byBus),
+    send_automation: (buses?.send_automation ?? []).filter(s => s.source_id === id).sort(byBus),
+  });
   const tracks = state.tracks.map(t => ({
     id: t.track_id, input_trim_db: t.mix.input_trim_db ?? null, volume_db: t.mix.volume_db,
     pan: t.mix.pan ?? 0, mute: t.mix.mute, solo: t.mix.solo, effects: t.effects!,
-    sends: (buses?.sends ?? []).filter(s => s.track_id === t.track_id),
+    output_bus: t.output_bus ?? null, ...routes(t.track_id),
     automation: (t.automation ?? []).filter(a => a.parameter === "gain_db" || a.parameter === "pan"),
   }));
-  const returns = mixerReturns(state).map(r => ({
+  const bus = (r: MixReturn) => ({
     id: r.bus_id, volume_db: r.gain_db ?? 0, pan: r.pan ?? 0, mute: r.mute ?? false, effects: r.effects,
-  }));
+  });
+  const returns = mixerReturns(state).map(r => ({ ...bus(r), ...routes(r.bus_id) }));
+  const groups = (buses?.groups ?? []).map(bus);
   const master = { id: "master", volume_db: state.master.mix.gain_db, pan: state.master.mix.pan ?? 0,
-    mute: state.master.mix.mute ?? false, solo: state.master.mix.solo ?? false, effects: state.master.effects };
-  const routing = { id: "routing", sidechains: buses?.sidechains ?? [], dsp: buses?.dsp };
-  return structuredClone({ tracks, returns, master, routing });
+    mute: state.master.mix.mute ?? false, solo: state.master.mix.solo ?? false, effects: state.master.effects,
+    gain_automation: buses?.master?.gain_automation ?? [] };
+  const routing = { id: "routing", sidechains: [...(buses?.sidechains ?? [])].sort((a, b) =>
+    a.target_id === b.target_id ? (a.target_slot ?? -1) - (b.target_slot ?? -1) : a.target_id < b.target_id ? -1 : 1), dsp: buses?.dsp };
+  return structuredClone({ tracks, groups, returns, master, routing });
 }
 type Mixer = ReturnType<typeof mixerSnapshot>;
 
@@ -110,12 +199,21 @@ export function mixChanges(before: Mixer, after: Mixer) {
         continue;
       }
       for (const field of Object.keys(a)) {
-        if (field !== "id" && !isDeepStrictEqual(a[field], b[field]))
-          changes.push({ target, id, field: field as MixChange["field"], before: a[field] ?? null, after: b[field] ?? null });
+        if (field === "id" || isDeepStrictEqual(a[field], b[field])) continue;
+        const change: MixChange = { target, id, field: field as MixChange["field"],
+          before: a[field] ?? null, after: b[field] ?? null };
+        if (field === "effects") {
+          // Preserve the full before/after chains and identify every changed raw slot.
+          change.node_id = target === "group" || target === "return" ? target + ":" + id : id;
+          change.slots = Array.from({ length: Math.max(a.effects.length, b.effects.length) }, (_, i) => i)
+            .filter(i => !isDeepStrictEqual(a.effects[i], b.effects[i]));
+        }
+        changes.push(change);
       }
     }
   }
   compare("track", before.tracks, after.tracks);
+  compare("group", before.groups, after.groups);
   compare("return", before.returns, after.returns);
   compare("master", [before.master], [after.master]);
   compare("routing", [before.routing], [after.routing]);
@@ -126,7 +224,8 @@ export function mixChanges(before: Mixer, after: Mixer) {
 // belong to any track row. Ordinary summing into Master is not a sidechain.
 function protectedRoutes(state: Summary, locked: string[]) {
   if (!locked.length) return;
-  const sends = state.mix_buses?.sends ?? [], keys = state.mix_buses?.sidechains ?? [];
+  const sends = (state.mix_buses?.sends ?? []).map(s => ({ ...s, track_id: sendSource(s) }));
+  const keys = state.mix_buses?.sidechains ?? [];
   const owners = new Map<string, Set<string>>(locked.map(id => [id, new Set([id])]));
   for (let changed = true; changed;) {
     changed = false;
@@ -146,8 +245,12 @@ function protectedRoutes(state: Summary, locked: string[]) {
     for (const { source_id, target_id } of keys) if (protectedIds.has(target_id)) protectedIds.add(source_id);
     for (const { track_id, bus_id } of sends) if (protectedIds.has(bus_id)) protectedIds.add(track_id);
   }
+  const groups = (state.mix_buses?.groups ?? []).flatMap(({ bus_id }) => {
+    const members = state.tracks.filter(t => t.output_bus === bus_id && protectedIds.has(t.track_id));
+    return members.length ? [{ bus_id, protected_track_ids: members.map(t => t.track_id) }] : [];
+  });
   const routes = {
-    master: true,
+    master: true, ...(groups.length && { groups }),
     returns: mixerReturns(state).filter(bus => protectedIds.has(bus.bus_id)).map(({ bus_id }) => ({
       bus_id, locked_track_ids: [...(owners.get(bus_id) ?? [])],
       sources: sends.filter(s => s.bus_id === bus_id).map(s => s.track_id),
@@ -161,11 +264,15 @@ function protectedRoutes(state: Summary, locked: string[]) {
   const index = (id: string) => node_ids.indexOf(id);
   return {
     master: true, node_ids,
+    ...(groups.length && { groups: groups.map(g => ({
+      bus_id: g.bus_id, protected_node_indexes: g.protected_track_ids.map(index),
+    })) }),
     returns: routes.returns.map(bus => ({
       bus_id: bus.bus_id, locked_node_indexes: bus.locked_track_ids.map(index),
       source_node_indexes: bus.sources.map(index),
     })),
-    sidechain_node_indexes: routes.sidechains.map(k => [index(k.source_id), index(k.target_id)]),
+    sidechain_node_indexes: routes.sidechains.map(k => [index(k.source_id), index(k.target_id),
+      ...(k.target_slot !== undefined ? [k.target_slot] : [])]),
   };
 }
 
@@ -178,13 +285,14 @@ export function mixContext(state: Summary, snapshot: Mixer, locked_track_ids: st
   const compact = <T extends { effects: unknown[] }>(row: T) => ({
     ...row, effects: row.effects.slice(0, 4), effect_count: row.effects.length,
   });
-  const channels = snapshot.tracks.map(({ id, automation, sends, ...t }, i) => {
+  const channels = snapshot.tracks.map(({ id, automation, sends, send_automation, ...t }, i) => {
     const source = state.tracks[i];
     return { ...compact(t), input_trim_db: t.input_trim_db ?? 0, track_id: id, kind: source.kind,
       name: String(source.name ?? id).slice(0, 96),
       role: source.role || source.role_hint, sends: sends.slice(0, 8), send_count: sends.length,
-      automation: automation.map(a => a.parameter) };
+      send_automation: send_automation.map(a => a.bus_id), automation: automation.map(a => a.parameter) };
   });
+  const { gain_automation, ...master } = snapshot.master;
   const drums = channels.filter(t => t.role === "drums" || t.role === "rhythm");
   const limitations = [
     ...(locked_track_ids.length ? ["已跳过锁轨及其受保护的关联通路，不能调整共享返回或主输出以绕过锁定。"] : []),
@@ -192,13 +300,17 @@ export function mixContext(state: Summary, snapshot: Mixer, locked_track_ids: st
   ];
   const result = {
     revision: state.revision, schema_version: state.schema_version, mix_v022_fx_v1: state.mix_v022_fx_v1,
+    mix_v025_bus_auto_v1: state.mix_v025_bus_auto_v1,
     locked_track_ids, protected_routes: protectedRoutes(state, locked_track_ids), limitations, reference_audio, track_count: channels.length, tracks: channels,
-    returns: snapshot.returns.map(({ id, ...bus }) => ({ bus_id: id, ...compact(bus) })), master: compact(snapshot.master),
+    groups: snapshot.groups.map(({ id, ...bus }) => ({ bus_id: id, ...compact(bus) })),
+    returns: snapshot.returns.map(({ id, send_automation, ...bus }) => ({ bus_id: id, ...compact(bus),
+      send_automation: send_automation.map(a => a.bus_id) })),
+    master: { ...compact(master), gain_automation_count: gain_automation.length },
     sidechains: snapshot.routing.sidechains.slice(0, 16), sidechain_count: snapshot.routing.sidechains.length,
     omitted_channels: 0,
   };
   while (size(result) > 16384) {
-    if (!result.tracks.pop() && !result.returns.pop()) throw Error("mix_context_too_large");
+    if (!result.tracks.pop() && !result.returns.pop() && !result.groups.pop()) throw Error("mix_context_too_large");
     result.omitted_channels++;
   }
   return result;
@@ -207,8 +319,9 @@ export function mixContext(state: Summary, snapshot: Mixer, locked_track_ids: st
 export function mixReason(changes: MixChange[], noOp: boolean, model: string) {
   if (noOp) return { reason: "本次未修改混音。", reason_source: "host" as const };
   if (model.trim()) return { reason: model.trim().slice(0, 500), reason_source: "model" as const };
-  const names = { track: "音轨", return: "返回", master: "主输出", routing: "路由" };
+  const names = { track: "音轨", group: "分组", return: "返回", master: "主输出", routing: "路由" };
   const fields = { input_trim_db: "输入增益", volume_db: "音量", pan: "声像", mute: "静音", solo: "独奏",
+    output_bus: "主输出路由", send_automation: "发送自动化", gain_automation: "增益自动化",
     effects: "效果链", sends: "发送", automation: "自动化", bus: "总线", sidechains: "侧链", dsp: "处理配置" };
   const items = changes.slice(0, 5).map(c => names[c.target] + " " + c.id + " 的" + fields[c.field]);
   return { reason: items.length ? "调整了" + items.join("、") + (changes.length > 5 ? "等。" : "。") :

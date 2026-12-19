@@ -16,3 +16,11 @@ test('incremental send changes preserve unrelated edges and require the current 
   assert.throws(() => sendLevelPatch(state, 6, lead), /stale_expected_revision/);
   assert.throws(() => sendLevelPatch({ ...state, schema_version: '1.0' }, 7, lead), /mix_buses_v1_required/);
 });
+
+test('an edited send retains its original source spelling and edge attributes', () => {
+  const edge = { source_id: 'lead', bus_id: 'hall', gain_db: -8, metadata: { label: 'main' } };
+  const state = { revision: 1, schema_version: '2.0', mix_buses: { sends: [edge], groups: [] } };
+  const patch = sendLevelPatch(state, 1, { track_id: 'lead', bus_id: 'hall', gain_db: -3 });
+  assert.deepEqual(patch.sends, [{ ...edge, gain_db: -3 }]);
+  assert.equal(edge.gain_db, -8);
+});

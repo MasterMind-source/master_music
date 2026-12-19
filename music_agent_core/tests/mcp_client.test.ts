@@ -127,3 +127,46 @@ test("Sound Pack revision tracking prefers Integration and skips replay in direc
   response = {};
   assert.equal((await port.invoke({ operation: "sound", input: { action: "pack_list" } })).revision, 40);
 });
+
+test("a partial handshake blocks direct and batched extensions without legacy retries", async () => {
+  const seen: string[] = [];
+  const client = {
+    discoveredTools: ["music_inspect", "music_mix", "music_batch"],
+    async invokeMcpTool(name: string) {
+      seen.push(name);
+      return { desktop_edit: { version: 1, mix_v025_bus_auto_v1: true }, capabilities: [] };
+    },
+  } as unknown as StdioMcpClient;
+  const port = new McpCapabilityPort(client);
+  const input = { track_id: "dry", output_bus: null };
+  const direct = await port.invoke({ operation: "mix", input });
+  const batch = await port.invoke({ operation: "batch", input: [{ op: "music_mix", args: input }] });
+  assert.equal(direct.error_code, "mix_v025_bus_auto_v1_required");
+  assert.equal(batch.error_code, direct.error_code);
+  assert.deepEqual(seen, ["music_inspect"]);
+});
+
+test("real v2 port negotiates grouped mix with exactly ten tools and raw host-bound arguments", async t => {
+  const workspace = await mkdtemp(join(tmpdir(), "music-agent-v2-"));
+  t.after(() => rm(workspace, { recursive: true, force: true }));
+  const port = new McpCapabilityPort(new StdioMcpClient({
+    command: process.execPath, toolProfile: "v2",
+    args: ["--import", "tsx", "packages/mcp-server/index.ts"],
+    cwd: resolve(import.meta.dirname, "../../music_integration"),
+    env: { PATH: "/usr/bin:/bin", ...musicEngineEnv(), WORKSPACE: workspace, HME_AUDIO_BACKEND: "dummy" },
+  }));
+  try {
+    const tools = await port.connect();
+    assert.equal(tools.length, 10);
+    assert.deepEqual(new Set(tools), new Set(MCP_V2_TOOL_NAMES));
+    const created = await port.invoke({ operation: "project", input: { action: "create", name: "Host" } });
+    assert.equal(created.status, "succeeded");
+    const mix = await port.invoke({ operation: "mix", input: { action: "mix_composite", session_id: "stale",
+      groups: [{ bus_id: "pads", volume_db: -4, session_id: 9, effects: [] }] } });
+    assert.equal(mix.status, "succeeded", mix.summary);
+    const state = await port.invoke({ operation: "inspect_view", input: { view: "summary" } });
+    assert.equal((state.result as any).mix_buses.groups[0].gain_db, -4);
+  } finally {
+    await port.close();
+  }
+});

@@ -160,9 +160,11 @@ function checkedMixCall(name: string, args: Record<string, unknown>, depth = 0):
   const denied = Error("mix_tool_forbidden");
   if (!mixTools.has(name) || depth > 32) throw denied;
   if (name === "music_inspect" && !isReadOnlyMusicTool(name, args)) throw denied;
-  if (name === "music_mix" && args.automation !== undefined &&
-      (!Array.isArray(args.automation) || args.automation.some(lane => !["gain_db", "pan"].includes(lane?.parameter))))
-    throw denied;
+  if (name === "music_mix") {
+    const tracks = Array.isArray(args.tracks) ? args.tracks : [];
+    if ([args, ...tracks].some(row => Array.isArray(row?.automation) &&
+        row.automation.some((lane: any) => lane?.parameter === "cc"))) throw denied;
+  }
   if (name !== "music_batch") return args;
   if (!Array.isArray(args.steps) || !args.steps.length) throw denied;
   const steps = args.steps.map(raw => {
@@ -180,7 +182,7 @@ function checkedMixCall(name: string, args: Record<string, unknown>, depth = 0):
 }
 
 // A fresh, history-free Agent. Its only write route is the bound candidate executor.
-// A failed step ends the whole turn, so no model retry can publish partial work.
+// Execution failures end the turn. Preflight receipts go back to the model for correction.
 export async function refineWithAgent(
   root: string,
   resources: string,
@@ -247,7 +249,7 @@ export async function refineWithAgent(
             const result = localSkill ? skills.load(params, event.id) : await invoke(event.name, { ...params, operation_id: event.id }, signal);
             signal.throwIfAborted();
             busy = false;
-            child.send({ type: "tool-result", id: event.id, result, skillDigest: skills.loadDigests.get(event.id) }, (error) => {
+            child.send({ type: "tool-result", id: event.id, result, isError: !!(result as { error_code?: string })?.error_code, skillDigest: skills.loadDigests.get(event.id) }, (error) => {
               if (error) reject(error);
             });
           } else if (mixOnly && event.type === "mix-denied") {
@@ -665,6 +667,7 @@ export async function createDesktopChat(
     let workerStarted = false;
     let markedWrite = false;
     let confirmedRevision: number | undefined;
+    let mixPeak: Pick<TurnOutcome, "true_peak_dbtp" | "true_peak_warning" | "suggested_master_trim_db"> | undefined;
     let snapshotRevision: number | undefined;
     let recoveredRevision: number | undefined;
     let requestSettlement: ChatSettlement = {};
@@ -880,7 +883,24 @@ export async function createDesktopChat(
     if (wrote || uncertainWrite) failure.resume = true;
     if (uncertainWrite) failure.retryable = false;
     if (status === "failed") failure.message += " " + writeSummary(resultSettlement);
-    const answer = terminal.text ?? partial;
+    const peak = status === "completed" && resultSettlement.writeState === "confirmed" ? mixPeak : undefined;
+    let warning = "";
+    if (peak?.true_peak_warning === "master_clipping" && peak.true_peak_dbtp !== undefined &&
+        peak.suggested_master_trim_db !== undefined) {
+      warning = "\n主输出真峰值 " + peak.true_peak_dbtp.toFixed(2) + " dBTP，达到或超过 −0.3 dBTP。" +
+        "建议额外调整 " + peak.suggested_master_trim_db.toFixed(2) + " dB 后复测，未自动衰减。";
+    } else if (peak?.true_peak_warning === "measurement_unavailable") {
+      warning = "\n本次混音的真峰值计量不可用。";
+    }
+    const answer = (terminal.text ?? partial) + warning;
+    if (warning) {
+      try { onDelta(warning); } catch { /* The confirmed edit and outcome remain authoritative. */ }
+      const last = terminal.current?.at(-1);
+      if (last?.role === "assistant") {
+        if (typeof last.content === "string") last.content = answer;
+        else last.content.push({ type: "text", text: warning });
+      }
+    }
     const emptyFailure = status === "failed" && !settlements.length && !answer &&
       failure.code !== "missing_tool_receipt" && failure.code !== "model_output_limit" &&
       (terminal.compaction?.count ?? 0) <= (history.compaction?.count ?? 0);
@@ -896,7 +916,7 @@ export async function createDesktopChat(
       resultSettlement.writeState === "none" &&
       /[?？]|选择|选项|挑一个|方向|方案|偏好|更喜欢|(?:^|\n)\s*[AB12一二][、.．：:]|\b(?:choose|prefer|options?)\b/iu.test(answer);
     const outcome: TurnOutcome = {
-      ...resultSettlement,
+      ...resultSettlement, ...peak,
       ...(awaitingDirection && { awaitingDirection }),
       status,
       text: answer,
@@ -1223,6 +1243,8 @@ export async function createDesktopChat(
             receipts.push({step:receipts.length+1,score_ref:body?.score_ref,tool:name,action:String(args.action??args.view??"").slice(0,64),
               ...(typeof args.track_id==="string"?{track_id:args.track_id.slice(0,128)}:{}),
               revision:next,status:body?.status,error_code:body?.error_code,
+              true_peak_dbtp:body?.true_peak_dbtp, true_peak_warning:body?.true_peak_warning,
+              suggested_master_trim_db:body?.suggested_master_trim_db,
               current_revision:body?.current_revision, note_diagnostics:body?.note_diagnostics,
               volume_db: body?.status === "succeeded" ? confirmedVolume(name, args, body) : undefined,
               ...Object.fromEntries(["track_id","clip_id","region_id","checkpoint_id","artifact","recovery_hint"].flatMap(k=>
@@ -1491,7 +1513,16 @@ export async function createDesktopChat(
           (write || unscopedSummary(m.name, params)) ? body.revision : undefined;
         if (binding && write && dispatched) writeReceipts.push({ binding, revision: acceptedRevision,
           status: uncertainWrite ? "uncertain" : isError && !entry.wrote ? "rejected" : "confirmed" });
-        if (entry.wrote && acceptedRevision !== undefined) confirmedRevision = acceptedRevision;
+        if (entry.wrote && acceptedRevision !== undefined) {
+          // Do not carry a warning from an earlier revision across a corrected mix.
+          if (acceptedRevision !== confirmedRevision) mixPeak = undefined;
+          confirmedRevision = acceptedRevision;
+          if (!isError && (m.name === "music_mix" || batch) &&
+              (Number.isFinite(body.true_peak_dbtp) || body.true_peak_warning === "measurement_unavailable")) {
+            mixPeak = { true_peak_dbtp: body.true_peak_dbtp, true_peak_warning: body.true_peak_warning,
+              suggested_master_trim_db: body.suggested_master_trim_db };
+          }
+        }
         if (entry.wrote) snapshotRevision = body.revision_confirmed === false
           ? batchRevision : acceptedRevision;
         if (batch && entry.wrote && acceptedRevision !== undefined && acceptedRevision !== batchRevision)

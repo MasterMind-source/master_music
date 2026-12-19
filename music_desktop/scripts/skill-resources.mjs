@@ -73,20 +73,26 @@ const baseline = {
   "transcription-cleanup": "0e67c92fc08a07af294a68ce87881c09cf23c16838efa63684afef8a5a5bdd19"
 };
 
+const v024 = {
+  ...v022,
+  "cpop-ballad": "54d18b8f919c96540df5812999a566af5229d7ab01a807b67dd251ff5d1375ff",
+  "kpop-electronic": "2b7cf04bc9ae61df36824a9badc361c256fa7e3c223ca595430c9fdca0d08684",
+};
+
 export const skillReleases = Object.freeze({
   "0.2.0": Object.freeze(baseline),
   "0.2.1": Object.freeze(previous),
   "0.2.2": Object.freeze(v022),
   "0.2.3": Object.freeze({ ...v022 }),
-  "0.2.4": Object.freeze({
-    ...v022,
-    "cpop-ballad": "54d18b8f919c96540df5812999a566af5229d7ab01a807b67dd251ff5d1375ff",
-    "kpop-electronic": "2b7cf04bc9ae61df36824a9badc361c256fa7e3c223ca595430c9fdca0d08684",
+  "0.2.4": Object.freeze(v024),
+  "0.2.5": Object.freeze({
+    ...v024,
+    "clean-mixing-spatial": "58247c103282d3c6f532f28f8bfbe41e25b1bae68753d935f44acb2d4c00246f",
   }),
 });
 
 // The bundled skills can advance independently of the desktop package version.
-export const bundledSkillVersion = "0.2.4";
+export const bundledSkillVersion = "0.2.5";
 
 export async function verifiedSkills(directory, version = bundledSkillVersion) {
   const digests = Object.hasOwn(skillReleases, version) && skillReleases[version];

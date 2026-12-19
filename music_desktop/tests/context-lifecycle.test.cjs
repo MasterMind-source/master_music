@@ -768,6 +768,10 @@ test("a mixer request uses smaller declarations and can discover the complete to
   const [first, expanded] = model.requests.map(entry => entry.request);
   assert.deepEqual(first.tools.map(t => t.function.name).sort(), ["music_inspect", "music_mix", "music_program", "music_project", "music_skill"]);
   assert.equal(expanded.tools.length, 12);
+  const mix = request => request.tools.find(t => t.function.name === "music_mix").function.parameters.properties;
+  assert.deepEqual(mix(first).action.enum, ["update"]);
+  assert.ok(mix(first).volume_db && mix(first).pan);
+  assert.ok(mix(expanded).groups && mix(expanded).send_automation && mix(expanded).master.properties.gain_automation);
   assert.ok(Buffer.byteLength(JSON.stringify(first.tools)) < Buffer.byteLength(JSON.stringify(expanded.tools)) / 4);
   assert.ok(expanded.messages.some(m => m.tool_call_id === "discover-more"));
   await task.chat("调整音量并导出分轨", model.config, () => {});

@@ -125,9 +125,9 @@ export const v2ToolDescriptions: Record<V2MusicToolName, string> = {
   music_revise:
     "Protected local MIDI revision with 7-scope diff verification. Actions: connect_phrase (lengthen only suitable releases in an explicitly connected monophonic phrase, preserve breaths via breath_after onset beats, requires expected_revision and bar or beat range), range_replace (notes/cc/pitch_bend), pitch_bend_curve (undoable, pitch_bend_points with increasing positions from 0 to 1 and signed values -8192 to 8191, optional channel and clip_id, project beats within one clip on clipped tracks), humanize (timing_jitter_beats/velocity_jitter/strum_beats/seed, shared_pocket=true for common onset jitter across tracks), swing (swing_ratio/grid_beats), transpose (semitones/min_pitch/max_pitch/skip_drums), reharmonize (chords/pattern/beats_per_chord/min_pitch/max_pitch/velocity), demud (lift by lift_semitones repeatedly below min_mud_pitch, capped by max_pitch), double_octave (octave_shift/velocity_scale), cc_envelope (controller/start_value/end_value/step_beats/shape, default linear, 2..128 points, last value at last grid point before range end, legacy curve and steps are alternatives to shape and step_beats). Lite undoable flat MIDI and Clip actions: strum (direction, spread_beats or spread_ms, optional velocity_taper), velocity_curve (shape, start_velocity/end_velocity; arch/swell use start as baseline and end as peak, fade_out aliases diminuendo), groove_shift (shift_beats or shift_ms, optional pitches). Always pass track_id and a paired bar, beat, or seconds range.",
   music_mix:
-    "Change the mix only when the user requests an edit. For advice or hypothetical changes, use the supplied snapshot or inspect. volume_db is an absolute gain; for a relative change, apply the delta to the current gain. Automation is only supported by update on MIDI/audio tracks, never on master or master_bus. Lite update automation patches only the named gain_db, pan or cc lane (CC keyed by controller and channel). Empty points clears that lane. From the first gain or pan point onward, automation overrides the static setting. Actions: update (track_id + volume_db/pan/mute/solo/effect/automation), apply_style_mix (style_id), mix_composite (tracks, sends, returns, sidechains, master, dsp). Omitted fields stay unchanged. Supplied lists replace the whole scope. track_id accepts a track ID or \"master\". Schema 2.0 with mix_v022_fx_v1 allows track-only input_trim_db (-24..24 dB) and compressor blend (0..1). Use effect.params for update and effects[].parameters for mix_composite. Lite supports multi-parameter effects: eq (hp_freq, lp_freq, and six bands), reverb (blend, room_size, damping, pre_delay_ms), compressor, limiter, delay (time_ms, feedback, hp_freq, lp_freq, ping_pong, blend), saturation (Schema 2.0, Master Music 0.2.1+, drive_db, tone_db, output_db, blend), and stereo chorus (rate_hz, depth_ms, feedback, width, blend).",
+    "Change the mix only when the user requests an edit. For advice or hypothetical changes, use the supplied snapshot or inspect. volume_db is an absolute gain; for a relative change, apply the delta to the current gain. gain_db and volume_db are aliases. Track automation in update applies only to MIDI/audio tracks, never to master or master_bus. With mix_v025_bus_auto_v1 use mix_composite for groups, tracks[].output_bus (null unbinds), send_automation and master.gain_automation. Address effect_query, effect_attach, effect_set or effect_remove by node_id (track ID, group:<id>, return:<id>, master) and zero-based slot. Use a fresh operation_id after correcting validation errors. Lite update automation patches only the named gain_db, pan or cc lane (CC keyed by controller and channel). Empty points clears that lane. From the first gain or pan point onward, automation overrides the static setting. Actions: update (track_id + volume_db/pan/mute/solo/effect/automation), apply_style_mix (style_id), mix_composite (tracks, sends, returns, sidechains, master, dsp). Omitted fields stay unchanged. Supplied lists replace the whole scope. track_id accepts a track ID or \"master\". Schema 2.0 with mix_v022_fx_v1 allows track-only input_trim_db (-24..24 dB) and compressor blend (0..1). Use effect.params for update and effects[].parameters for mix_composite. Lite supports multi-parameter effects: eq (hp_freq, lp_freq, and six bands), reverb (blend, room_size, damping, pre_delay_ms), compressor, limiter, delay (time_ms, feedback, hp_freq, lp_freq, ping_pong, blend), saturation (Schema 2.0, Master Music 0.2.1+, drive_db, tone_db, output_db, blend), and stereo chorus (rate_hz, depth_ms, feedback, width, blend).",
   music_audition_render:
-    "Control realtime transport audition and export WAV/stems/MIDI. Actions: audition (transport_action: play/pause/stop/seek/loop/status), export_wav (artifact + optional range), export_stem (track_id + artifact), export_all_stems (directory), export_midi (artifact).",
+    "Control realtime transport audition and export WAV/stems/MIDI. Actions: audition (transport_action: play/pause/stop/seek/loop/status), export_wav/render_wav (artifact + optional range and master_trim_db), render_bundle (directory, source_track_ids and output_targets with track_ids/group_ids, optional master_trim_db), export_stem (track_id + artifact), export_all_stems (directory), export_midi (artifact).",
   music_analyze:
     "audio: artifact. audio_transcribe: optional output_artifact MIDI draft or revision-bound project_import into Lite. audio_read: artifact or authorized ref:// reference_path without session_id, outside batch. midi: range, phrase_roles. form_audit: sections(name,start_bar,end_bar), optional WAV artifact, export_meta, thresholds. stem_audit: stopped transport, optional range, section_id, track_ids, balance_policy. Zero-tail audit peaks exclude natural tails and cannot verify a full commit.",
   music_batch:
@@ -183,12 +183,40 @@ const FX_PARAMETERS = {
   },
   additionalProperties: { type: "number" },
 };
+const SLOT = { type: "integer", minimum: 0 };
+const SPATIAL = { type: "string", enum: ["plate", "room", "hall"], description: "reverb only" };
+const OUTPUT_BUS = { type: ["string", "null"], description: "Group bus_id, null restores direct master output." };
+const GAIN = { type: "number", minimum: -120, maximum: 6 };
+const FADER = { gain_db: GAIN, volume_db: GAIN, pan: { type: "number", minimum: -1, maximum: 1 }, mute: { type: "boolean" } };
+const GAIN_POINTS = { type: "array", maxItems: 8192, items: { type: "object", required: ["beat", "value"],
+  properties: { beat: { type: "number", minimum: 0 }, value: GAIN, curve: { type: "string", enum: ["linear", "step"] } } } };
+const EFFECT_FIELDS = { effect_id: { type: "string" }, parameters: FX_PARAMETERS, bypassed: { type: "boolean" }, spatial_mode: SPATIAL };
+const EFFECT_CHANGE = { type: "object", required: ["action", "effect_id"], properties: {
+  ...EFFECT_FIELDS, slot: SLOT, action: { type: "string", enum: ["attach", "set", "remove"] },
+} };
 const INSERT_CHAIN = {
   type: "array", description: "完整效果链，按槽位顺序替换。",
   items: { type: "object", required: ["effect_id"], properties: {
-    effect_id: { type: "string" }, parameters: FX_PARAMETERS, bypassed: { type: "boolean" },
+    ...EFFECT_FIELDS,
   } },
 };
+
+const MIX_BUSES = { type: "array", maxItems: 16, items: { type: "object", required: ["bus_id", "effects"],
+  properties: { bus_id: { type: "string" }, ...FADER, effects: INSERT_CHAIN } } };
+const TRACK_LANES = { type: "array", minItems: 1, maxItems: 128, items: {
+        type: "object", required: ["parameter", "points"], properties: {
+          parameter: { type: "string", enum: ["gain_db", "pan", "cc"] },
+          controller: { type: "integer", minimum: 0, maximum: 127 },
+          channel: { type: "integer", minimum: 0, maximum: 15 },
+          points: { type: "array", maxItems: 8192, items: {
+            type: "object", required: ["beat", "value"], properties: {
+              beat: { type: "number", minimum: 0 }, value: { type: "number" },
+              curve: { type: "string", enum: ["step", "linear"] },
+            },
+          } },
+        },
+      } };
+const TARGET_IDS = { type: "array", uniqueItems: true, items: { type: "string" } };
 
 export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
   music_project: {
@@ -230,7 +258,7 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
   music_inspect: {
     type: "object",
     properties: {
-      view: { type: "string", enum: ["discover", "summary", "track_detail", "clips","audio_regions","midi_events","score_summary"] },
+      view: { type: "string", enum: ["discover", "summary", "routing", "track_detail", "clips","audio_regions","midi_events","score_summary"] },
       session_id: { type: "string" },
       include_notes: { type: "boolean" },
       include_clips: { type: "boolean", description: "Summary only. Include geometry-only clips in each track row. Defaults to false." },
@@ -620,42 +648,30 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
   music_mix: {
     type: "object",
     properties: {
-      action: { type: "string", enum: ["update", "apply_style_mix", "mix_composite"] },
+      action: { type: "string", enum: ["update", "apply_style_mix", "mix_composite", "effect_query", "effect_set", "effect_attach", "effect_remove"] },
+      node_id: { type: "string" }, slot: SLOT, ...EFFECT_FIELDS, output_bus: OUTPUT_BUS,
+      groups: MIX_BUSES, returns: MIX_BUSES,
+      send_automation: { type: "array", maxItems: 512, items: { type: "object", required: ["source_id", "bus_id", "points"],
+        properties: { source_id: { type: "string" }, bus_id: { type: "string" }, points: { ...GAIN_POINTS, minItems: 1 } } } },
       tracks: { type: "array", maxItems: 64, items: { type: "object", required: ["track_id"], properties: {
-        track_id: { type: "string" }, mix: { type: "object", properties: { input_trim_db: INPUT_TRIM }, description: "gain_db -120..6, pan -1..1, mute, solo" },
-        effects: INSERT_CHAIN,
+        track_id: { type: "string" }, mix: { type: "object", properties: { ...FADER, solo: { type: "boolean" }, input_trim_db: INPUT_TRIM }, description: "gain_db -120..6, pan -1..1, mute, solo" },
+        effects: INSERT_CHAIN, effect: EFFECT_CHANGE, automation: TRACK_LANES, output_bus: OUTPUT_BUS,
       } } },
-      sends: { type: "array", maxItems: 512, items: { type: "object", required: ["track_id", "bus_id", "gain_db"], properties: {
+      sends: { type: "array", maxItems: 512, items: { type: "object", required: ["bus_id"], properties: {
         track_id: { type: "string" }, bus_id: { type: "string", description: "默认共享 reverb、delay" },
-        gain_db: { type: "number", minimum: -120, maximum: 6 },
-      } } },
-      returns: { type: "array", maxItems: 16, items: { type: "object", required: ["bus_id", "effects"], properties: {
-        bus_id: { type: "string" }, effects: INSERT_CHAIN,
-        gain_db: { type: "number" }, pan: { type: "number" }, mute: { type: "boolean" },
+        source_id: { type: "string" }, gain_db: GAIN, volume_db: GAIN,
       } } },
       sidechains: { type: "array", maxItems: 81, items: { type: "object", required: ["source_id", "target_id"], properties: {
-        source_id: { type: "string" }, target_id: { type: "string", description: "已挂 compressor 的轨道或总线" },
+        target_slot: SLOT, source_id: { type: "string" }, target_id: { type: "string", description: "已挂 compressor 的轨道或总线" },
       } } },
-      master: { type: "object", properties: { effects: INSERT_CHAIN }, description: "gain_db, pan, mute, effects" },
+      master: { type: "object", properties: { ...FADER, mix: { type: "object", properties: FADER }, effects: INSERT_CHAIN, effect: EFFECT_CHANGE, gain_automation: GAIN_POINTS }, description: "gain_db, pan, mute, effects" },
       dsp: { type: "object", properties: { version: { const: 1 } } },
       session_id: { type: "string" },
       track_id: { type: "string" },
       style_id: { type: "string" },
-      automation: { type: "array", minItems: 1, maxItems: 128, items: {
-        type: "object", required: ["parameter", "points"], properties: {
-          parameter: { type: "string", enum: ["gain_db", "pan", "cc"] },
-          controller: { type: "integer", minimum: 0, maximum: 127 },
-          channel: { type: "integer", minimum: 0, maximum: 15 },
-          points: { type: "array", maxItems: 8192, items: {
-            type: "object", required: ["beat", "value"], properties: {
-              beat: { type: "number", minimum: 0 }, value: { type: "number" },
-              curve: { type: "string", enum: ["step", "linear"] },
-            },
-          } },
-        },
-      } },
+      automation: TRACK_LANES,
       input_trim_db: INPUT_TRIM,
-      volume_db: { type: "number" },
+      volume_db: GAIN, gain_db: GAIN,
       pan: { type: "number", minimum: -1, maximum: 1 },
       mute: { type: "boolean" },
       solo: { type: "boolean" },
@@ -663,6 +679,7 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
         type: "object",
         required: ["action", "effect_id"],
         properties: {
+          slot: SLOT, spatial_mode: SPATIAL, bypassed: { type: "boolean" }, parameters: FX_PARAMETERS,
           action: { type: "string", enum: ["attach", "set", "remove"] },
           effect_id: { type: "string", enum: ["reverb", "eq", "compressor", "limiter", "delay", "chorus", "ms_width", "saturation"] },
           params: {
@@ -680,11 +697,17 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
     type: "object",
     required: ["action"],
     properties: {
-      action: { type: "string", enum: ["audition", "export_wav", "export_stem", "export_all_stems", "export_midi"] },
+      action: { type: "string", enum: ["audition", "export_wav", "render_wav", "render_bundle", "export_stem", "export_all_stems", "export_midi"] },
+      source_track_ids: { ...TARGET_IDS, minItems: 1 },
+      track_ids: { anyOf: [TARGET_IDS, { const: "all" }] },
+      output_targets: { type: "object", properties: { track_ids: TARGET_IDS, group_ids: TARGET_IDS } },
+      master_trim_db: { type: "number", minimum: -120, maximum: 0 },
+      tail_seconds: { type: "number", minimum: 0, maximum: 60 },
+      start_samples: SLOT, end_samples: { type: "integer", minimum: 1 },
       session_id: { type: "string" },
       transport_action: { type: "string", enum: ["play", "pause", "stop", "seek", "loop", "status"] },
       artifact: { type: "string" },
-      directory: { type: "string" },
+      directory: { type: "string" }, out_dir: { type: "string" },
       track_id: { type: "string" },
       start_bar: { type: "number", minimum: 0 },
       end_bar: { type: "number", exclusiveMinimum: 0 },

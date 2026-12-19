@@ -1,4 +1,5 @@
-import { batchAudioOperation, projectIndependentOperation } from "../../integration-port/src/audio-operation.ts";
+import { hostArguments, normalizeMix } from "../../../../music_integration/mix-wire.ts";
+import { audioOperation, batchAudioOperation, projectIndependentOperation } from "../../integration-port/src/audio-operation.ts";
 import { isDelegatableArrangerStage, type ActiveArranger, MusicInvariantsMemory } from "../../music-domain/src/music-memory.ts";
 import { activeArrangerOf, GENERIC_ARRANGER, GENERIC_SEAM_ARRANGER_ID, resolveArrangementStrategy } from "../../music-domain/src/full-song-orchestrator.ts";
 import type { CapabilityRequest, CapabilityResponse } from "../../integration-port/src/index.ts";
@@ -58,11 +59,32 @@ export function createMusicToolExecutor(
     request: CapabilityRequest,
     invoke: (request: CapabilityRequest) => Promise<CapabilityResponse>,
   ): Promise<CapabilityResponse> => {
+    const mixing = tool === "music_mix" || tool === "music_mix_update";
+    const audioRequest = !!projectIndependentOperation(tool, params);
+    if (options.authoritativeIds || options.mixOnly || mixing || tool === "music_batch") {
+      // The port binds project artifacts. External references must stay sessionless.
+      const session = audioRequest || audioOperation(tool, params) ? undefined : memory.snapshot().session_id;
+      params = hostArguments(params, session);
+      if (mixing) {
+        try {
+          params = normalizeMix(params, field_path => { throw field_path; });
+        } catch (field_path) {
+          if (!Array.isArray(field_path)) throw field_path;
+          // The candidate service owns retry accounting, including alias conflicts.
+          if (!options.authoritativeIds) {
+            const operation_id = request.operation_id ?? request.operationId ?? "";
+            return Promise.resolve({ operation_id, operationId: operation_id, status: "rejected",
+              error_code: "conflicting_gain_aliases", error_category: "invalid_input", summary: "Conflicting fader values",
+              recovery_hint: "Use one gain value.", result: { field_path } });
+          }
+        }
+      }
+      request = { ...request, input: params };
+    }
     const readOnly = isReadOnlyMusicTool(tool, params);
     const requestKey = JSON.stringify([tool, canonical(params), request.expected_revision, memory.snapshot().hash]);
-    const audioRequest = !!projectIndependentOperation(tool, params);
     const cacheCandidate = cacheKey(tool, params);
-    if (!readOnly) readCache.clear();
+    if (!readOnly && !options.authoritativeIds) readCache.clear();
     if (!readOnly) pendingWrites++;
     const dispatch = async (): Promise<CapabilityResponse> => {
       const arrangerStage = tool === "music_arrange" && params.action === "apply_arranger_stage";
@@ -79,7 +101,7 @@ export function createMusicToolExecutor(
       const reply = (status: CapabilityResponse["status"], code: string, category: string, fields: Record<string, unknown> = {}): CapabilityResponse =>
         ({ operation_id: operationId, operationId, status, summary: code, error_code: code, error_category: category, result: fields });
       const before = memory.snapshot();
-      if (!audioRequest && consecutiveCount >= 2 && requestKey === failedRequest && !before.recovery_required)
+      if (!options.authoritativeIds && !audioRequest && consecutiveCount >= 2 && requestKey === failedRequest && !before.recovery_required)
         return reply("rejected", "failure_loop_blocked", "precondition", { loop_guard_triggered: true, retryable: false });
       if (cacheCandidate && !before.recovery_required) {
         const cached = readCache.get(cacheCandidate);
@@ -125,7 +147,7 @@ export function createMusicToolExecutor(
       let routingRevision: number | undefined;
       const historyAction = tool === "music_arrange" && params.action === "desktop_edit" &&
         (params.edit_action === "undo" || params.edit_action === "redo") ? params.edit_action : undefined;
-      const routingPatch = tool === "music_mix" && ["sends","returns","sidechains"].some(k => params[k] !== undefined);
+      const routingPatch = tool === "music_mix" && ["sends","returns","sidechains","groups","send_automation","output_bus","node_id"].some(k => params[k] !== undefined);
       if (before.locked_scopes.length && !readOnly && !audioRequest &&
           (!lock || before.session_id && (historyAction || routingPatch)) &&
           (needsRouting(tool, params) || contains(batchSteps, needsRouting))) {
@@ -141,7 +163,7 @@ export function createMusicToolExecutor(
           return reply("rejected", "mix_scope_unverified", "precondition");
         }
         routingRevision = summary.revision;
-        const graph = mixDependencies(summary.mix_buses);
+        const graph = mixDependencies(summary.mix_buses, summary.tracks);
         if (historyAction) {
           const history = summary.edit_history as Record<string, unknown> | undefined;
           const scope = history?.[historyAction + "_scope"] as Record<string, unknown> | undefined;
@@ -358,7 +380,9 @@ export function createMusicToolExecutor(
       if (code === "arranger_delegation_disabled") { steering.active_arranger = memory.snapshot().active_arranger; steering.next_action = "compose_with_edit_midi_or_switch_arranger"; }
       if (code === "recovery_required" || memory.snapshot().disk_reopen_required) steering.next_action = memory.snapshot().disk_reopen_required ? "desktop_reopen" : "call music_inspect(view='summary', include_notes=false) to clear recovery gate";
       const failed = response.status !== "succeeded" || code !== undefined;
-      if (code === "failure_loop_blocked") return response;
+      if (code === "failure_loop_blocked" || options.authoritativeIds &&
+          (responseResult.details as Record<string, unknown> | undefined)?.pre_write_validation === true) return response;
+      if (!readOnly && options.authoritativeIds) readCache.clear();
       if (failed) {
         const target = params.track_id ?? params.section_id ?? params.arranger_id ?? params.pack_id ?? "";
         const fingerprint = JSON.stringify([tool, params.action ?? params.view ?? "", code ?? "", target]);

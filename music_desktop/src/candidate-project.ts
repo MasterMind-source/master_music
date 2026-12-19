@@ -1,3 +1,4 @@
+import { hostArguments } from "../../music_integration/mix-wire.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { open, rm } from "node:fs/promises";
@@ -33,6 +34,8 @@ type Candidate = ReturnType<typeof createCandidateSession> & {
   engine: number;
   calls: Map<string, { signature: string; result: Body }>;
   sequence: number;
+  sessionId: string;
+  correctionPending?: Error;
   mixOnly: boolean;
   phase: "ACTIVE" | "COMMITTING" | "COMMITTED" | "ABORTED" | "UNCERTAIN";
 };
@@ -352,6 +355,7 @@ export function projectTransactions(host: Host) {
           engine: state.engine_revision,
           calls: new Map(),
           sequence: 0,
+          sessionId: state.session_id,
         };
         if (closed) {
           await discard();
@@ -364,8 +368,6 @@ export function projectTransactions(host: Host) {
         const c = active(id);
         const validate = (args: Body) => {
           if (!args || typeof args !== "object" || Array.isArray(args)) throw Error("invalid_arguments");
-          if (args.session_id !== undefined && args.session_id !== c.memory.snapshot().session_id)
-            throw Error("session_mismatch");
           if (args.expected_revision !== undefined && args.expected_revision !== c.revision)
             throw Error("stale_expected_revision");
           if (args.txn_id != null || args.candidate_revision != null || args.transaction != null)
@@ -373,6 +375,7 @@ export function projectTransactions(host: Host) {
         };
         try {
           signal?.throwIfAborted();
+          input = hostArguments(input, c.sessionId);
           validate(input);
           const key = input.operation_id;
           if (key !== undefined && (typeof key !== "string" || !key)) throw Error("invalid_operation_id");
@@ -381,15 +384,33 @@ export function projectTransactions(host: Host) {
           const invoke = async (name: string, args: Body) => {
             active(id);
             signal?.throwIfAborted();
+            args = hostArguments(args, c.sessionId);
             validate(args);
             const op = hash([taskId, c.generation, c.revision, c.engine, id, call, step++]);
+            const before = c.candidate_revision;
             const result = await context.run({ candidate: c }, () =>
-              c.session.invoke(name, op, { ...args, session_id: c.memory.snapshot().session_id }, c.revision, signal),
+              c.session.invoke(name, op, args, c.revision, signal),
             );
             const body = capabilityResultBody(result);
             if (result.status !== "succeeded" || result.error_code || c.memory.snapshot().recovery_required) {
               const code = result.error_code ?? "candidate_step_failed";
               const details = (body.partial_failure ? body : body.details) as Body | undefined;
+              // Programs may already have staged other calls. Only the service's
+              // whole-request preflight receipt can keep a direct call alive.
+              if (tool !== "music_program" && result.error_category === "invalid_input" && result.retryable &&
+                  !c.memory.snapshot().recovery_required && details?.pre_write_validation === true &&
+                  details.state === "ACTIVE" && Array.isArray(details.field_path) &&
+                  details.candidate_revision === before && c.candidate_revision === before) {
+                const path = [...details.field_path];
+                const steps = [];
+                while (path[0] === "steps" && typeof path[1] === "number") {
+                  steps.push("steps[" + path[1] + "]");
+                  path.splice(0, 2);
+                }
+                c.correctionPending = Object.assign(Error([steps.join("."), code, path.join(".")].filter(Boolean).join(" ")),
+                  { code, details });
+                return body;
+              }
               if (name === "music_batch" && Array.isArray(details?.step_path)) {
                 // Keep the path in the message as well for callers crossing the IPC boundary.
                 const steps = details.step_path.map((i: number) => `steps[${i}]`).join(".");
@@ -397,9 +418,12 @@ export function projectTransactions(host: Host) {
                 const message = [code, steps, details.original_error_code, field].filter(Boolean).join(" ");
                 throw Object.assign(Error(message), { code, details });
               }
+              if (code === "candidate_retry_exhausted")
+                throw Object.assign(Error(code), { code, details, field_path: details?.field_path });
               throw projectError(code, body.details);
             }
             active(id);
+            if (c.candidate_revision > before) c.correctionPending = undefined;
             return body;
           };
           const signature = key && hash([tool, input]);
@@ -439,6 +463,7 @@ export function projectTransactions(host: Host) {
         const c = active(id);
         try {
           signal?.throwIfAborted();
+          if (c.correctionPending) throw c.correctionPending;
           const state = await inspect();
           if (state.revision !== c.revision || state.engine_revision !== c.engine)
             throw Error("stale_expected_revision");

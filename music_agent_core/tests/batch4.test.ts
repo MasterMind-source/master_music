@@ -156,3 +156,73 @@ test("isolated mix reads and nested receipts cannot register roles or set repair
     assert.deepEqual(memory.snapshot(), before);
   }
 });
+
+test("desktop authoritative IDs keep reference audio independent of the open project", async () => {
+  const memory = new MusicInvariantsMemory();
+  memory.bindSession("live", 4);
+  const execute = createMusicToolExecutor(memory, undefined, undefined, { authoritativeIds: true });
+  const input = { mode: "audio_read", reference_path: "ref://audio/song.wav", session_id: "old" };
+  const result = await execute("music_analyze", input, { operation: "analyze", input }, async request => {
+    assert.deepEqual(request.input, { mode: "audio_read", reference_path: input.reference_path });
+    return { operation_id: "read", operationId: "read", status: "succeeded", summary: "ok" };
+  });
+  assert.equal(result.status, "succeeded");
+});
+
+test("mix executor binds the live session recursively, honors gain aliases and retains explicit null", async () => {
+  const memory = new MusicInvariantsMemory();
+  memory.bindSession("live", 4);
+  const execute = createMusicToolExecutor(memory);
+  const input = { session_id: "old", action: "mix_composite",
+    tracks: [{ track_id: "a", output_bus: null, mix: { session_id: 0, volume_db: -4 } }],
+    groups: [{ bus_id: "g", effects: [{ effect_id: "reverb", spatial_mode: "room", session_id: "x" }] }] };
+  const response = await execute("music_mix", input, { operation: "mix", input }, async request => {
+    assert.deepEqual(request.input, { session_id: "live", action: "mix_composite",
+      tracks: [{ track_id: "a", output_bus: null, mix: { gain_db: -4 } }],
+      groups: [{ bus_id: "g", effects: [{ effect_id: "reverb", spatial_mode: "room" }] }] });
+    return { operation_id: "op", operationId: "op", status: "succeeded", summary: "ok" };
+  });
+  assert.equal(response.status, "succeeded");
+  assert.equal(input.session_id, "old");
+  const conflict = { track_id: "a", volume_db: 0, gain_db: -1 };
+  const rejected = await execute("music_mix", conflict, { operation: "mix", input: conflict },
+    async () => assert.fail("alias conflict must be rejected before dispatch"));
+  assert.deepEqual(rejected.result, { field_path: ["gain_db"] });
+});
+
+test("group processing and reassignment protect the members of both graphs", async () => {
+  const memory = new MusicInvariantsMemory().setRoleMap({ a: "bass", b: "lead" });
+  memory.bindSession("live", 1);
+  memory.lockScope({ target: "b", start_bar: 0, end_bar: 1 });
+  for (const input of [{ action: "effect_set", node_id: "group:band", slot: 0, effect_id: "eq" },
+    { action: "mix_composite", tracks: [{ track_id: "a", output_bus: "band" }] }]) {
+    const result = await createMusicToolExecutor(memory)("music_mix", input, { operation: "mix", input }, async request => {
+      assert.equal(request.operation, "inspect_view");
+      return { operation_id: "op", operationId: "op", status: "succeeded", summary: "ok", revision: 1,
+        result: { session_id: "live", tracks: [{ track_id: "a" }, { track_id: "b", output_bus: "band" }],
+          mix_buses: { groups: [{ bus_id: "band", effects: [{ effect_id: "eq" }] }] } } };
+    });
+    assert.equal(result.error_code, "locked_scope_violation");
+    assert.equal((result.result as any).details.conflict_kind, "group");
+  }
+});
+
+test("compact mix readback retains group membership, spatial mode and bus envelopes", async () => {
+  const { compactToolPayload } = await import("../packages/pi-core/src/context-optimizer.ts");
+  const points = [{ beat: 2, value: -6, curve: "step" }];
+  const buses = { groups: [{ bus_id: "pad", effects: [{ effect_id: "reverb", spatial_mode: "hall", parameters: {} }] }],
+    send_automation: [{ source_id: "a", bus_id: "room", points }], master: { gain_automation: points } };
+  const payload = { tracks: [{ track_id: "a", output_bus: "pad" }], mix_buses: buses };
+  assert.deepEqual(compactToolPayload("music_inspect", payload), payload);
+});
+
+test("objective master peak and trim survive individual, batch and oversized analysis receipts", async () => {
+  const { compactToolPayload } = await import("../packages/pi-core/src/context-optimizer.ts");
+  const facts = { true_peak_dbtp: 1.2, true_peak_warning: "master_clipping", suggested_master_trim_db: -1.6 };
+  for (const name of ["music_mix", "music_batch", "music_export_artifact", "music_audition_render", "music_analyze"]) {
+    const result = compactToolPayload(name, { ...facts, steps: [{ index: 0, response: facts }],
+      true_peak_location: { bar: 2, beat: 9 }, stems: Array(50).fill({ track_id: "a", name: "长".repeat(1200) }) });
+    for (const [key, value] of Object.entries(facts)) assert.equal(result[key], value, name);
+    if (name === "music_analyze") assert.deepEqual(result.true_peak_location, { bar: 2, beat: 9 });
+  }
+});

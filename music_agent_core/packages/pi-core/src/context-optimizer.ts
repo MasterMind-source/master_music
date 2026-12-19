@@ -22,7 +22,9 @@ export interface CacheStableContextResult extends FoldResult {
 const COMPACT_DROP_KEYS = new Set(["notes", "cc", "pitch_bend", "pitch_bend_points", "control_changes", "raw", "debug", "automation"]);
 const AUDIO_METRIC_KEYS = ["k_weighted_lufs", "spectrum_bands", "spectral_centroid_hz", "stereo_width"];
 const MIDI_METRIC_KEYS = ["concurrent_harmonic_tracks_avg", "concurrent_harmonic_tracks_max"];
+const MASTER_PEAK_KEYS = ["true_peak_dbtp", "true_peak_warning", "suggested_master_trim_db", "render_tail_mode"];
 const ANALYSIS_EVIDENCE_KEYS = [
+  ...MASTER_PEAK_KEYS, "true_peak_location",
   "policy_id", "range", "passed", "blocking_flags", "warnings", "lil_warnings",
   "ctnctr", "pcs", "harmony_metrics_status", "master_audio", "suggested_mix_deltas", "backing_balance", "ensemble_balance",
 ];
@@ -37,9 +39,9 @@ function boundedInspect(value: unknown, depth = 0): unknown {
       ...(value.length > limit ? [{ omitted_count: value.length - limit }] : [])];
   }
   const entries = Object.entries(value);
-  const priority = entries.filter(([key]) => ["session_id", "revision", "track_id", "track_name", "name", "role", "timeline", "tracks", "clips", "effects", "note_count", "cc_count", "error_code", "recovery_hint"].includes(key));
+  const priority = entries.filter(([key]) => ["session_id", "revision", "track_id", "track_name", "name", "role", "timeline", "tracks", "clips", "effects", "output_bus", "mix_buses", "mix_v025_bus_auto_v1", "note_count", "cc_count", "error_code", "recovery_hint"].includes(key));
   const other = entries.filter((entry) => !priority.includes(entry));
-  return Object.fromEntries([...priority, ...other].slice(0, 24).flatMap(([key, child]) => {
+  return Object.fromEntries([...priority, ...other].slice(0, 24).flatMap<[string, unknown]>(([key, child]) => {
     if (depth === 2 && key === "clips" && Array.isArray(child)) {
       return [[key, child.map(clip => summarizeFields(clip, ["clip_id", "start", "length", "source_offset"]))]];
     }
@@ -53,9 +55,13 @@ function boundedInspect(value: unknown, depth = 0): unknown {
     }
     if (key === "effects" && Array.isArray(child)) {
       return [[key, child.slice(0, 8).map(effect => ({
-        ...summarizeFields(effect, ["effect_id", "bypassed"]),
+        ...summarizeFields(effect, ["effect_id", "bypassed", "spatial_mode"]),
         parameters: summarizeFields(effect?.parameters, Object.keys(effect?.parameters ?? {}).slice(0, 16)),
       }))]];
+    }
+    if ((key === "points" || key === "gain_automation") && Array.isArray(child)) {
+      return [[key, child.slice(0, 8).map(point => summarizeFields(point, ["beat", "value", "curve"]))],
+        ...(child.length > 8 ? [["point_count", child.length] as [string, number]] : [])];
     }
     if (key === "automation") return [];
     if (COMPACT_DROP_KEYS.has(key) && Array.isArray(child)) {
@@ -143,7 +149,7 @@ export function isMidiWrite(tool: string, action: unknown): boolean {
 // A write may include a legacy inline analysis. Only project the mutation receipt.
 export function midiWriteReceipt(payload: Record<string, unknown>): Record<string, unknown> {
   const result = pickDefined(payload, [
-    "op", "action", "status", "session_id", "operation_id", "revision", "source_revision", "engine_revision",
+    ...MASTER_PEAK_KEYS, "op", "action", "status", "session_id", "operation_id", "revision", "source_revision", "engine_revision",
     "project_revision", "candidate_revision", "staged", "undoable", "idempotent_hit", "idempotent_replay", "no_op_reason",
     "track_id", "track_ids", "effective_track_ids", "excluded_track_ids", "clip_id", "section_ids", "stage", "arranger_id",
     "start_bar", "end_bar", "start_beat", "end_beat", "dst_start_bar", "dst_end_bar", "src_start_bar", "src_end_bar",
@@ -298,7 +304,7 @@ function compactBatchPayload(payload: Record<string, unknown>): Record<string, u
     return out;
   });
   return {
-    ...pickDefined(payload, ["status", "revision", "session_id", "locked_tracks", "staged", "candidate_revision", "protection_passed"]),
+    ...pickDefined(payload, [...MASTER_PEAK_KEYS, "status", "revision", "session_id", "locked_tracks", "staged", "candidate_revision", "protection_passed"]),
     ...(payload.partial_failure !== undefined ? { partial_failure: payload.partial_failure } : {}),
     ...(payload.failed_step_index !== undefined ? { failed_step_index: payload.failed_step_index } : {}),
     ...(payload.recovery_hint !== undefined ? { recovery_hint: payload.recovery_hint } : {}),
@@ -472,6 +478,7 @@ const ANALYZE_KEYS = [
     ...AUDIO_METRIC_KEYS, ...MIDI_METRIC_KEYS, ...ANALYSIS_EVIDENCE_KEYS,
 ];
 const EXPORT_KEYS = [
+    ...MASTER_PEAK_KEYS, "gr_stats", "ebu_r128",
     "status",
     "revision",
     "artifact",
@@ -506,7 +513,7 @@ const TOOL_PAYLOAD_KEYS: Readonly<Record<string, readonly string[]>> = {
   analyze_midi: MIDI_ANALYSIS_KEYS,
 };
 
-const ERROR_KEYS = ["note_diagnostics", "error_code", "error_category", "error", "retryable", "rollback_status", "recovery_hint", "recovery_condition", "locks", "next_action", "steering_hint", "loop_guard_triggered", "current_revision"];
+const ERROR_KEYS = ["field_path", "note_diagnostics", "error_code", "error_category", "error", "retryable", "rollback_status", "recovery_hint", "recovery_condition", "locks", "next_action", "steering_hint", "loop_guard_triggered", "current_revision"];
 const DROP_HEAVY_PAYLOAD = new Set([
   "music_sound", "music_sound_catalog", "sound_catalog", "music_arrange", "music_revise",
   "music_midi_edit", "midi_edit", "music_midi_range_replace", "midi_range_replace",
@@ -579,7 +586,9 @@ function compactDiscovery(payload: Record<string, unknown>): Record<string, unkn
   return {
     ...pickDefined(payload, ["engine_version", "backend", "desktop_edit"]),
     ...(Array.isArray(payload.capabilities) ? { capabilities: payload.capabilities.map((capability) =>
-      `${capability?.capability_id}:${capability?.availability}`) } : {}),
+      capability?.capability_id === "engine.mix.control" ? pickDefined(capability,
+        ["capability_id", "availability", "mix_v025_bus_auto_v1", "mix_v025"]) :
+        `${capability?.capability_id}:${capability?.availability}`) } : {}),
     ...pickDefined(payload, ["status", "revision"]),
   };
 }
@@ -602,6 +611,7 @@ function compactGeneric(toolName: string, payload: Record<string, unknown>): Rec
 
 const compactInspect = (payload: Record<string, unknown>) => payload.score_summary
   ? pickDefined(payload, ["status", "session_id", "revision", "score_summary"])
+  : Array.isArray(payload.capabilities) && payload.desktop_edit ? compactDiscovery(payload)
   : boundedInspect(payload) as Record<string, unknown>;
 const TOOL_PAYLOAD_COMPACTORS: Readonly<Record<string, (payload: Record<string, unknown>) => Record<string, unknown>>> = {
   music_sound: compactSound,
@@ -652,14 +662,14 @@ export function compactToolPayload(toolName: string, payload: Record<string, unk
     clean[key] = clean[key].slice(0, 24).map(row => ({
       ...summarizeFields(row, ["track_id", "track_name", "name", "kind", "role", "note_count", "cc_count", "status",
         "peak_dbfs", "rms_dbfs", "crest_factor_db", "phase_correlation", "dynamic_range_db", "k_weighted_lufs", "spectral_centroid_hz", "start_bar", "end_bar"]),
-      ...pickDefined(row, ["automation_summary", "mix"]),
+      ...pickDefined(row, ["automation_summary", "mix", "output_bus"]),
       ...(row?.note_evidence && { note_evidence: pickDefined(row.note_evidence,
         ["applicable", "reason", "anomaly_count", "below_threshold"]) }),
       ...(Array.isArray(row?.clips) ? { clips: row.clips.slice(0, 4),
         ...(row.clips.length > 4 ? { omitted_clips: row.clips.length - 4 } : {}) } : {}),
     }));
   }
-  const priority = new Set(["status", "timeline", "session_id", "revision", "tracks", "stems", "section_profile",
+  const priority = new Set([...MASTER_PEAK_KEYS, "true_peak_location", "status", "timeline", "session_id", "revision", "tracks", "stems", "section_profile",
     "master_audio", "band_overlap", "low_frequency_pairs", "mid_masking_hotspots", "section_loudness", "blocking_flags", "suggested_mix_deltas", "evidence_layer", "payload_truncated"]);
   while (size() >= budget) {
     const keys = Object.keys(clean).filter(key => key !== "payload_truncated");

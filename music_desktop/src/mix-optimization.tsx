@@ -38,7 +38,8 @@ export function MeterValues({ reading }: { reading?: MasterReading }) {
 
 const fieldNames = {
   input_trim_db: "输入增益", volume_db: "推子增益", pan: "声像", mute: "静音", solo: "独奏",
-  effects: "效果链", sends: "发送", automation: "自动化", bus: "返回通道", sidechains: "侧链", dsp: "DSP",
+  output_bus: "主输出路由", send_automation: "发送自动化", gain_automation: "增益自动化",
+  effects: "效果链", sends: "发送", automation: "自动化", bus: "总线", sidechains: "侧链", dsp: "DSP",
 };
 
 const MixFacts = memo(function MixFacts({ result }: { result: MixResult }) {

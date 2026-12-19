@@ -15,6 +15,8 @@ export function lockGuidance(details?: LockConflict, state?: Summary) {
   const tracks = details.locked_track_ids.slice(0, 8).map(id =>
     "「" + (state?.tracks.find(t => t.track_id === id)?.name || id).slice(0, 48) + "」").join("、");
   switch (details.conflict_kind) {
+    case "group": return { reason: `分组处理会影响已锁定的${tracks}，这次修改已被阻止。`,
+      suggestion: "保留该组的成员和处理，仅调整其他未锁定的音轨。" };
     case "shared_return": {
       const bus = state && mixerReturns(state).find(r => r.bus_id === details.bus_id);
       const label = bus?.effects.some(e => e.effect_id === "reverb") || details.bus_id === "reverb" ? "共享混响" :

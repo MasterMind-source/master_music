@@ -14,6 +14,7 @@ test("two command sources share a revision fence and write exactly once", async 
     invoke: async (request) => {
       assert.deepEqual(request.input, {
         action: "update",
+        session_id: "project-a",
         track_id: "trk-1",
         volume_db: -3,
       });

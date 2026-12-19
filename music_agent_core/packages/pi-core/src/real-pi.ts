@@ -1,3 +1,4 @@
+import { prepareMixArguments } from "../../../../music_integration/mix-wire.ts";
 import { musicSkillTool } from "./skills.ts";
 import { audioOperation, projectIndependentOperation } from "../../integration-port/src/audio-operation.ts";
 import { mkdir } from "node:fs/promises";
@@ -92,7 +93,8 @@ export async function createRealPiSession(isolationRoot: string, runtime?: Runti
     for (const name of selectedToolNames) {
       const schema = (v2ToolSchemas as Record<string, Record<string, unknown>>)[name];
       const description = (v2ToolDescriptions as Record<string, string>)[name];
-      const definition = { name, label: name, description, parameters: schema, defaultActive: true, executionMode: "sequential", execute: async (id: string, params: Record<string, unknown>, signal?: AbortSignal) => {
+      const definition = { name, label: name, description, parameters: schema,
+        prepareArguments: name === "music_mix" ? prepareMixArguments : undefined, defaultActive: true, executionMode: "sequential", execute: async (id: string, params: Record<string, unknown>, signal?: AbortSignal) => {
         const operation = operationFor(name); const audioRequest = !!projectIndependentOperation(name, params); const expected = params.expected_revision === undefined ? undefined : Number(params.expected_revision);
         if (!runtime || !options.capabilityPort) return { content: [{ type: "text", text: "music capability unavailable" }], details: { status: "failed", error_code: "capability_unavailable" }, isError: true };
         signal?.throwIfAborted();
@@ -112,7 +114,7 @@ export async function createRealPiSession(isolationRoot: string, runtime?: Runti
           operation === "create_project" ? { ...(typeof params.name === "string" ? { name: params.name } : {}) } :
           operation === "create_track" ? { kind: params.kind ?? "midi", name: String(params.name ?? params.track_id ?? "track") } :
           operation === "bind_sound" ? { sound_id: String(params.sound_id ?? ""), ...(typeof params.preset_id === "string" ? { preset_id: params.preset_id } : {}) } :
-          operation === "mix_update" ? { volume_db: params.volume_db ?? params.volume, pan: params.pan, mute: params.mute, solo: params.solo, effect: params.effect } :
+          operation === "mix_update" ? { ...params, volume_db: params.volume_db ?? params.volume } :
           operation === "set_timeline" ? { bpm: params.bpm, time_signature: { numerator: params.numerator, denominator: params.denominator } } :
           operation === "session_summary" ? { include_notes: params.include_notes, ...(typeof params.track_id === "string" ? { track_id: params.track_id } : {}), ...(params.start_bar !== undefined ? { start_bar: params.start_bar } : {}), ...(params.end_bar !== undefined ? { end_bar: params.end_bar } : {}), ...(params.start_beat !== undefined ? { start_beat: params.start_beat } : {}), ...(params.end_beat !== undefined ? { end_beat: params.end_beat } : {}) } :
           operation === "midi_edit" ? { ...(Array.isArray(params.cc) ? { cc: params.cc } : {}) } :

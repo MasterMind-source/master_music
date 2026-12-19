@@ -90,14 +90,14 @@ export function rangeToSamples(t: Timeline, range: Range) {
   return { start_samples, end_samples, start_beat, end_beat };
 }
 
-/** Keep the existing MIDI release allowance and include the last audio frame. */
+/** Explicit common stem window. Whole Master exports delegate to the engine. */
 export function defaultExportRange(t: Timeline, tracks: ReadonlyArray<{
-  beat_range?: { end: number } | null; sample_range?: { end: number } | null;
+  beat_range?: { end: number } | null; clip_end_beat?: number; sample_range?: { end: number } | null;
 }>) {
-  let beatEnd = 4, sampleEnd = 0;
+  let beatEnd = 0, sampleEnd = 2 * t.sample_rate;
   for (const track of tracks) {
-    beatEnd = Math.max(beatEnd, track.beat_range?.end ?? 0);
+    beatEnd = Math.max(beatEnd, track.beat_range?.end ?? 0, track.clip_end_beat ?? 0);
     sampleEnd = Math.max(sampleEnd, track.sample_range?.end ?? 0);
   }
-  return { start_samples: 0, end_samples: Math.max(sampleEnd, beatsToSamples(t, beatEnd + 2)) };
+  return { start_samples: 0, end_samples: Math.max(sampleEnd, beatsToSamples(t, beatEnd)) };
 }

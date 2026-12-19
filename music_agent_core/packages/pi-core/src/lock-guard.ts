@@ -18,7 +18,7 @@ export function groupLocks(live: ReturnType<MusicInvariantsMemory["snapshot"]>,
 }
 
 type ConflictDetails = {
-  conflict_kind: "global_freeze" | "global" | "master" | "track" | "sidechain" | "shared_return";
+  conflict_kind: "global_freeze" | "global" | "master" | "track" | "sidechain" | "shared_return" | "group";
   locked_track_ids: string[];
   bus_id?: string;
 };
@@ -191,6 +191,7 @@ function checkArrangementTracks(memory: MusicInvariantsMemory, tool: string, ran
 }
 
 export function isMixMutation(name: string, input: Record<string, unknown>): boolean {
+  if (name === "music_mix" && input.action === "effect_query") return false;
   if (name === "music_sound") return input.action === "pack_apply" &&
     typeof input.pack_id === "string" && (input.apply_default_mix === true || input.allow_automation === true);
   return ["music_mix", "music_mix_update", "mix_update", "mix_set", "effect_set", "effect_attach", "effect_remove"].includes(name);
@@ -205,12 +206,12 @@ export function needsRouting(name: string, input: Record<string, unknown>): bool
 }
 
 type Routing = Record<string, unknown>;
-const lists = ["sends", "returns", "sidechains"] as const;
+const lists = ["sends", "returns", "sidechains", "groups", "send_automation"] as const;
 const rows = (slots: Routing, key: string): Routing[] => Array.isArray(slots[key]) ? slots[key] : [];
 
 // Only the revision-fenced summary supplies the original graph. The engine
 // repeats this check on the actual resulting project before publishing.
-export function mixDependencies(value: unknown) {
+export function mixDependencies(value: unknown, tracks?: unknown) {
   const slots = (value && typeof value === "object" ? value : {}) as Routing;
   const forward = new Map<string, string[]>(), owners = new Map<string, string[]>();
   const link = (graph: Map<string, string[]>, src: unknown, dest: unknown) => {
@@ -219,6 +220,11 @@ export function mixDependencies(value: unknown) {
     adjacent.push(dest);
     graph.set(src, adjacent);
   };
+  const members: Routing[] = Array.isArray(tracks) ? tracks : [];
+  for (const track of members) {
+    link(forward, track.track_id, track.output_bus);
+    link(owners, track.output_bus, track.track_id);
+  }
   for (const edge of rows(slots, "sends")) {
     const source = edge.track_id ?? edge.source_id;
     link(forward, source, edge.bus_id);
@@ -226,7 +232,7 @@ export function mixDependencies(value: unknown) {
   }
   for (const edge of rows(slots, "sidechains"))
     link(forward, edge.source_id ?? edge.source_track_id, edge.target_id ?? edge.target_track_id);
-  return { slots, forward, owners };
+  return { slots, forward, owners, members };
 }
 type Dependencies = ReturnType<typeof mixDependencies>;
 
@@ -235,8 +241,11 @@ function affectedTracks(ids: string[], graph?: Dependencies, patch: Routing = {}
   const shared = new Map<string, string>();
   if (!graph) return { affected, shared };
   const graphs = [graph];
-  if (lists.some(key => patch[key] !== undefined)) {
-    const next = mixDependencies({ ...graph.slots, ...patch });
+  const changes = new Map([patch, ...rows(patch, "tracks")].filter(row => row?.output_bus !== undefined)
+    .map(row => [row.track_id, row.output_bus]));
+  if (changes.size || lists.some(key => patch[key] !== undefined)) {
+    const next = mixDependencies({ ...graph.slots, ...patch }, graph.members.map(row =>
+      changes.has(row.track_id) ? { ...row, output_bus: changes.get(row.track_id) } : row));
     graphs.push(next);
     for (const key of lists) {
       if (patch[key] === undefined) continue;
@@ -254,7 +263,7 @@ function affectedTracks(ids: string[], graph?: Dependencies, patch: Routing = {}
   for (const { forward, owners } of graphs) {
     const reached = new Set(direct);
     for (const id of reached) for (const dest of forward.get(id) ?? []) reached.add(dest);
-    // Only sends are reversible for lock ownership. Never walk back from Master.
+    // Sends and group membership are reversible for lock ownership. Never walk back from Master.
     for (const id of reached) for (const owner of owners.get(id) ?? []) {
       if (!reached.has(owner)) shared.set(owner, id);
       reached.add(owner);
@@ -386,7 +395,7 @@ function checkSingleMutationLock(
       !dependencies && lists.some(key => params[key] !== undefined) ||
       tracks.some(t => t?.mix?.solo !== undefined);
     const ids = toolName === "music_sound" ? Object.keys(params.track_role_map ?? {}) :
-      [params.track_id, ...tracks.map(t => t?.track_id)].filter((v): v is string => typeof v === "string");
+      [params.track_id, typeof params.node_id === "string" ? params.node_id.replace(/^(group|return):/, "") : undefined, ...tracks.map(t => t?.track_id)].filter((v): v is string => typeof v === "string");
     const { affected, shared } = affectedTracks(ids, dependencies, params);
     const targets = global || !affected.size && !lists.some(key => params[key] !== undefined) ||
       affected.has("master") || affected.has("master_bus") ? ["all"] : affected;
@@ -403,6 +412,9 @@ function checkSingleMutationLock(
             details = { conflict_kind: "global", locked_track_ids: [lock.target] };
         } else if (!details && Object.hasOwn(snap.track_roles, id))
           details = conflictDetails([lock], id, ids, shared);
+        if (details?.conflict_kind === "shared_return" && dependencies &&
+            [...rows(dependencies.slots, "groups"), ...rows(params, "groups")].some(g => g.bus_id === details?.bus_id))
+          details.conflict_kind = "group";
       }
       if (ids.includes(id) && !Object.hasOwn(snap.track_roles, id)) {
         for (const lock of snap.locked_scopes) if (!Object.hasOwn(snap.track_roles, lock.target)) hits.add(lock);

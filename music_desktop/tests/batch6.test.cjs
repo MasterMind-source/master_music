@@ -94,7 +94,7 @@ function signalPeak(data) {
   for (let i = 0; i < pcm.length; i += 2) peak = Math.max(peak, Math.abs(pcm.readInt16LE(i)));
   return peak;
 }
-async function fixture(t, long) {
+async function fixture(t, long, hot = false) {
   const { openTask } = await import("../build/runtime/session.mjs");
   const parent = await fs.mkdtemp(path.join(tmpdir(), "batch6-"));
   const root = path.join(parent, randomUUID());
@@ -103,7 +103,15 @@ async function fixture(t, long) {
   await fs.mkdir(path.dirname(project), { recursive: true });
   await fs.writeFile(path.join(root, "desktop-project-ref"), "projects/song");
   if (long) {
-    await fs.writeFile(project, JSON.stringify(longProject()));
+    const song = longProject();
+    if (hot) {
+      // Simultaneous piano attacks become overloaded only in the proposed mix.
+      for (const track of song.tracks) {
+        track.mix.gain_db = -24;
+        track.notes = track.notes.slice(0, 8).map((n, i) => ({ ...n, pitch: 60 + i, start: 0, velocity: 127 }));
+      }
+    }
+    await fs.writeFile(project, JSON.stringify(song));
     const sections = [
       ["intro", 0, 8],
       ["verse", 8, 40],
@@ -134,6 +142,7 @@ async function fixture(t, long) {
           const peak = signalPeak(data);
           captures.push({ clip, peak, unheard });
           const findings = [];
+          if (hot) findings.push({ track_id: "trk-1", start_bar: 0, end_bar: 1, category: "too_quiet" });
           if (!long && peak > 0)
             findings.push({ track_id: "trk-4", start_bar: 8, end_bar: 10, category: "too_loud" });
           if (long && peak > 2000) {
@@ -158,6 +167,10 @@ async function fixture(t, long) {
       const user = body.messages.find((m) => m.role === "user" && wireText(m).includes("听审优化。"));
       const { diagnosis } = JSON.parse(wireText(user).split("\n").at(-1));
       calls.push(diagnosis);
+      if (hot) return invokeTool(res, "raise", "music_mix", {
+        action: "mix_composite", master: { gain_db: 6 },
+        tracks: [1, 2, 3].map(i => ({ track_id: "trk-" + i, mix: { gain_db: 6 } })),
+      });
       return invokeTool(res, "call-refine", "music_batch", {
         steps: [...new Set(diagnosis.findings.map((f) => f.track_id))].map((track_id) => ({
           op: "music_mix",
@@ -224,6 +237,19 @@ async function fixture(t, long) {
   }
   return { task, run, initial, verify, captures, calls, project, memory, close, parent, hooks, audio, options };
 }
+test("listen audit rejects an overloaded candidate at commit and preserves disk, memory and history", async t => {
+  const f = await fixture(t, true, true);
+  await f.verify();
+  const before = await fs.readFile(f.project, "utf8");
+  const memory = await fs.readFile(f.memory, "utf8");
+  const phases = [];
+  await assert.rejects(f.run({}, undefined, phase => phases.push(phase)), /true_peak_rejected/);
+  assert.ok(phases.includes("commit"));
+  assert.equal(await fs.readFile(f.project, "utf8"), before);
+  assert.equal(await fs.readFile(f.memory, "utf8"), memory);
+  assert.deepEqual(await f.task.summary(), f.initial);
+});
+
 for (const long of [false, true])
   test(
     long ? "160s chorus and outro faults" : "76.6s brush drum copy",

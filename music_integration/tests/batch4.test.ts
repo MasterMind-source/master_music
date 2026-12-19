@@ -223,6 +223,21 @@ test('stem_audit flags a sub-full-scale pair with a clipping intersample peak', 
   assert.ok(audit.master_audio.peak_dbfs < -0.3);
   assert.ok(audit.master_audio.ebu_r128.true_peak_dbtp >= 1);
   assert.ok(audit.blocking_flags.includes('master_clipping'));
+  assert.equal(audit.true_peak_location.bar, 0);
+  assert.ok(Math.abs(audit.true_peak_location.beat * 24000 - 95994.5) < 0.01);
+  assert.equal(audit.true_peak_warning, 'master_clipping');
+  assert.ok(audit.section_loudness.sections[0].max_lufs !== null);
+  const mix = await service.invoke('music_mix', { track_id: audio, pan: 0 });
+  assert.equal(mix.true_peak_warning, audit.true_peak_warning);
+  assert.equal(mix.true_peak_dbtp, audit.true_peak_dbtp);
+  assert.equal(mix.suggested_master_trim_db, audit.suggested_master_trim_db);
+  const batch = await service.invoke('music_batch', { steps: [{ op: 'music_mix', track_id: audio, gain_db: 0 }] });
+  assert.equal(batch.suggested_master_trim_db, mix.suggested_master_trim_db);
+  assert.equal(batch.steps[0].response.true_peak_warning, undefined);
+  const output = await service.invoke('music_audition_render', { action: 'export_wav', start_samples: 0, end_samples: 96000 });
+  assert.equal(output.true_peak_warning, mix.true_peak_warning);
+  assert.equal(output.suggested_master_trim_db, mix.suggested_master_trim_db);
+  assert.ok(Math.abs(output.suggested_master_trim_db + 0.4 + output.ebu_r128.true_peak_dbtp) < 1e-6);
 });
 
 test('music_mix gates 0.2.2 before writing trim and compressor blend', async t => {
@@ -354,4 +369,130 @@ test('silent MIDI stems infer blank and unknown roles and keep unresolved voices
     track_ids: [track_id, bass.track_id, other.track_id] });
   assert.deepEqual(audit.stems.map((s: any) => s.role), ['lead', 'bass', 'unknown']);
   for (const stem of audit.stems) assert.deepEqual(stem.note_evidence, { applicable: false, reason: 'no_active_notes' });
+});
+
+test('negotiation requires both advertisements and never downgrades extension requests', async t => {
+  const { supportsMixV025 } = await import('../mix-wire.js');
+  const { service, track_id } = await setup(t);
+  const discovery = await service.adapter.call('discover');
+  const desktop = discovery.desktop_edit;
+  const mix = discovery.capabilities.find((c: any) => c.capability_id === 'engine.mix.control');
+  assert.equal(supportsMixV025(discovery), true);
+  for (const desktop_edit of [undefined, {}, { ...desktop, version: '1' }, { ...desktop, mix_v025_bus_auto_v1: false }])
+    assert.equal(supportsMixV025({ ...discovery, desktop_edit }), false);
+  for (const capabilities of [[], [mix, mix], [{ ...mix, mix_v025_bus_auto_v1: false }],
+    [{ ...mix, availability: 'unknown' }], [{ ...mix, mix_v025: null }],
+    [{ ...mix, mix_v025: { ...mix.mix_v025, schema_version: '1.0' } }],
+    [{ ...mix, mix_v025: { ...mix.mix_v025, minimum_app_version: '0.2.4' } }]])
+    assert.equal(supportsMixV025({ ...discovery, capabilities }), false);
+  t.mock.method(service.adapter, 'supportsMixV025', () => false);
+  const calls = t.mock.method(service.adapter, 'call');
+  const required = /mix_v025_bus_auto_v1_required/;
+  for (const patch of [{ groups: [] }, { tracks: [{ track_id, output_bus: null }] },
+    { master: { gain_automation: [] } }, { send_automation: [] }, { sidechains: [{ target_slot: 0 }] },
+    { master: { effects: [{ effect_id: 'eq' }, { effect_id: 'eq' }] } },
+    { master: { effects: [{ effect_id: 'reverb', spatial_mode: 'plate' }] } }])
+    await assert.rejects(service.invoke('music_mix', { action: 'mix_composite', ...patch }), required);
+  await assert.rejects(service.invoke('music_mix', { action: 'effect_query', node_id: 'master', slot: 0 }), required);
+  await assert.rejects(service.invoke('music_audition_render', { action: 'render_bundle', output_targets: {} }), required);
+  await assert.rejects(service.invoke('music_audition_render', { action: 'export_wav', master_trim_db: 0 }), required);
+  assert.equal(calls.mock.callCount(), 0);
+  await service.invoke('music_mix', { track_id, gain_db: -4 });
+});
+
+test('sealed engine round trip preserves routing, slots, automation and stem selection', async t => {
+  const { service, track_id, audio } = await setup(t);
+  const mix = (args: object) => service.invoke('music_mix', { session_id: 'wrong', ...args });
+  const read = () => service.invoke('music_inspect', { view: 'summary' });
+  const lane = [{ beat: 0, value: -9 }, { beat: 1, value: -6, curve: 'step' }];
+  const group = { bus_id: 'band', volume_db: -1, effects: [
+    { effect_id: 'eq' }, { effect_id: 'compressor' }, { effect_id: 'eq' },
+  ] };
+  const send = { track_id, bus_id: 'hall', volume_db: -15 };
+  await mix({ action: 'mix_composite', groups: [group], sends: [send],
+    tracks: [{ track_id, output_bus: 'band', mix: { volume_db: -3, session_id: 77 } },
+      { track_id: audio, effects: [{ effect_id: 'compressor' }, { effect_id: 'compressor' }] }],
+    returns: [{ bus_id: 'hall', volume_db: -2, effects: [{ effect_id: 'reverb', spatial_mode: 'room' }] }],
+    sidechains: [{ source_id: track_id, target_id: audio, target_slot: 1 }],
+    send_automation: [{ source_id: track_id, bus_id: 'hall', points: lane }],
+    master: { volume_db: -1, gain_db: -1, gain_automation: lane } });
+  const target = { node_id: 'group:band', slot: 2 };
+  await mix({ action: 'effect_set', ...target, effect_id: 'eq', parameters: { band1_gain: -2 } });
+  const query = await mix({ action: 'effect_query', ...target });
+  assert.equal(query.effect.parameters.band1_gain, -2);
+  await mix({ action: 'effect_attach', node_id: 'master', slot: 0, effect_id: 'reverb', spatial_mode: 'hall' });
+  await mix({ action: 'effect_remove', node_id: 'master', slot: 0, effect_id: 'reverb' });
+  const state = await read();
+  assert.equal(state.mix_v025_bus_auto_v1, true);
+  assert.equal(state.minimum_app_version, '0.2.5');
+  assert.equal(state.tracks[0].output_bus, 'band');
+  assert.equal(state.tracks[0].mix.volume_db, -3);
+  assert.equal(state.mix_buses.groups[0].gain_db, -1);
+  assert.equal(state.mix_buses.returns[0].effects[0].spatial_mode, 'room');
+  assert.equal(state.mix_buses.sidechains[0].target_slot, 1);
+  assert.deepEqual(state.mix_buses.master.gain_automation, lane);
+  assert.deepEqual(state.mix_buses.send_automation[0].points, lane);
+  const { routing } = await service.invoke('music_inspect', { view: 'routing' });
+  assert.equal(routing.track_outputs[0].destination, 'group:band');
+  const { sendLevelPatch } = await import('../index.js');
+  await mix(sendLevelPatch(state, state.revision, { track_id, bus_id: 'hall', gain_db: -12 }));
+  const after = await read();
+  assert.deepEqual(after.mix_buses, { ...state.mix_buses, sends: [{ track_id, bus_id: 'hall', gain_db: -12 }] });
+  await service.invoke('music_sound', { action: 'bind', track_id, sound_id: 'sf2.fluidr3_gm', preset_id: 'gm.piano' });
+  await service.invoke('music_arrange', { action: 'edit_midi', track_id, notes: [{ pitch: 60, start: 0, length: 1, velocity: 100 }] });
+  const window = { start_samples: 0, end_samples: 12000, tail_seconds: 0 };
+  const render = (input: object) => service.invoke('music_audition_render', { ...window, ...input });
+  const rendered = await render({ action: 'render_bundle', source_track_ids: [track_id],
+    output_targets: { track_ids: [track_id], group_ids: ['band'] }, master_trim_db: -2 });
+  assert.equal(rendered.groups[0].node_id, 'group:band');
+  assert.equal(rendered.tracks[0].track_id, track_id);
+  assert.ok(rendered.gr_stats.some((g: any) => g.node_id === 'group:band' && g.slot === 1));
+  const wav = await render({ action: 'render_wav', master_trim_db: -3 });
+  const original = await render({ action: 'export_wav' });
+  assert.ok(Math.abs(original.ebu_r128.true_peak_dbtp - wav.ebu_r128.true_peak_dbtp - 3) < 0.01);
+  await mix({ action: 'update', track_id, output_bus: null, gain_db: -2 });
+  assert.equal((await read()).tracks[0].output_bus, undefined);
+  await mix({ action: 'mix_composite', groups: [], send_automation: [], master: { gain_automation: [] } });
+  assert.equal((await read()).mix_buses.groups, undefined);
+});
+
+test('a later gain alias conflict prevents the first ordinary batch write', async t => {
+  const { service, track_id } = await setup(t);
+  const revision = service.adapter.getRevision();
+  await assert.rejects(service.invoke('music_batch', { session_id: 'stale', steps: [
+    { op: 'music_mix', track_id, gain_db: -6 },
+    { op: 'music_mix', action: 'mix_composite', sends: [{ track_id, bus_id: 'delay', gain_db: -3, volume_db: -2 }] },
+  ] }), error => {
+    const response = service.errorResponse(error);
+    assert.equal(response.error_code, 'conflicting_gain_aliases');
+    assert.deepEqual((response.details as any).step_path, [1]);
+    assert.deepEqual(response.field_path, ['sends', 0, 'volume_db']);
+    return true;
+  });
+  assert.equal(service.adapter.getRevision(), revision);
+});
+
+test('whole Master export matches native default plus the automatic fade tail, explicit ranges stay exact', async t => {
+  const { defaultExportRange, validateTimeline } = await import('../packages/core/time.js');
+  assert.equal(defaultExportRange(validateTimeline({}), [{ beat_range: { end: 8 } }]).end_samples, 192000);
+  assert.equal(defaultExportRange(validateTimeline({ bpm: 60 }), []).end_samples, 96000);
+  assert.equal(defaultExportRange(validateTimeline({}), [{ clip_end_beat: 10 }]).end_samples, 240000);
+  const { service, track_id, workspace } = await setup(t);
+  await service.invoke('music_sound', { action: 'bind', track_id, sound_id: 'sf2.fluidr3_gm', preset_id: 'gm.piano' });
+  await service.invoke('music_arrange', { action: 'edit_midi', track_id, notes: [{ pitch: 64, start: 7, length: 1, velocity: 105 }] });
+  await service.invoke('music_mix', { action: 'mix_composite', master: {
+    gain_automation: [{ beat: 8, value: 0 }, { beat: 14, value: -90 }] } });
+  const native = path.join(workspace, 'master.wav');
+  const measured = await service.adapter.call('export_wav', { path: native });
+  const output = await service.invoke('music_audition_render', { action: 'export_wav' });
+  assert.deepEqual(output.ebu_r128, measured.ebu_r128);
+  assert.ok(output.frames >= 14 * 24000);
+  assert.ok((await readFile(native)).equals(await readFile(path.join(workspace, output.workspace_artifact))));
+  assert.equal(output.true_peak_warning, undefined);
+  const clipped = await service.invoke('music_audition_render', { action: 'export_wav', start_beat: 7, end_beat: 8, tail_seconds: 0 });
+  assert.equal(clipped.frames, 24000);
+  const { masterHeadroom } = await import('../packages/core/true-peak.js');
+  assert.equal(masterHeadroom(-0.3).true_peak_warning, 'master_clipping');
+  assert.equal(masterHeadroom(-0.3001).suggested_master_trim_db, undefined);
+  assert.deepEqual(masterHeadroom(NaN), {});
 });

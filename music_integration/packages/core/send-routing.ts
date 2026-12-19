@@ -1,4 +1,4 @@
-type Send = { track_id: string; bus_id: string; gain_db: number };
+type Send = { track_id?: string; source_id?: string; bus_id: string; gain_db: number };
 type RoutingSnapshot = {
   revision: number;
   schema_version?: string;
@@ -12,7 +12,11 @@ export function sendLevelPatch(state: RoutingSnapshot, revision: number,
   if (state.revision !== revision) throw Error('stale_expected_revision');
   if (state.schema_version !== '2.0') throw Error('mix_buses_v1_required');
   const { track_id, bus_id, gain_db } = change;
-  const sends = (state.mix_buses?.sends ?? []).filter(s => s.track_id !== track_id || s.bus_id !== bus_id);
-  if (gain_db !== null) sends.push({ track_id, bus_id, gain_db });
+  // Only replace sends. All other routing fields remain owned by the engine,
+  // which also prunes automation for an explicitly removed edge.
+  const edges = state.mix_buses?.sends ?? [];
+  const matches = (s: Send) => (s.track_id ?? s.source_id) === track_id && s.bus_id === bus_id;
+  const sends = edges.filter(s => !matches(s));
+  if (gain_db !== null) sends.push({ ...(edges.find(matches) ?? { track_id, bus_id }), gain_db });
   return { action: 'mix_composite' as const, sends };
 }

@@ -80,7 +80,8 @@ export function compactBatchReceipt(body: Record<string, unknown>, budget = TOOL
     return { ...compactSteps.get(index), ...ids, index, note_diagnostics: response.note_diagnostics, score_ref: response.score_ref, error_code: response.error_code, status: response.status ?? (response.error_code ? "failed" : "succeeded"),
       ...(Array.isArray(response.steps) ? { batch: compactBatchReceipt(response, budget) } : response.batch ? { batch: response.batch } : {}) };
   });
-  const essential = { status: body.status, note_diagnostics: body.note_diagnostics, revision: body.revision, step_count: steps.length, ...evidence };
+  const essential = { true_peak_dbtp: body.true_peak_dbtp, true_peak_warning: body.true_peak_warning,
+    suggested_master_trim_db: body.suggested_master_trim_db, render_tail_mode: body.render_tail_mode, status: body.status, note_diagnostics: body.note_diagnostics, revision: body.revision, step_count: steps.length, ...evidence };
   const full = { ...details, ...essential, steps: stepDetails };
   if (Buffer.byteLength(JSON.stringify(full)) <= budget) return full;
   // IDs and state indexes stay together even when they alone exceed a soft context target.

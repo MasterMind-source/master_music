@@ -1,3 +1,4 @@
+import { supportsMixV025, usesMixV025 } from '../../mix-wire.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -18,6 +19,7 @@ export function engineLifecycle(event: string, fields: Record<string, string | n
 }
 
 export interface RenderMeters {
+  suggested_master_trim_db?: number;
   ebu_r128?: { integrated_lufs: number | null; lra_lu: number; true_peak_dbtp: number; rms_dbfs: number };
   gr_stats?: Array<{
     node_id: string; effect_id: 'compressor' | 'limiter'; slot: number; peak_gr_db: number; avg_gr_db: number;
@@ -28,6 +30,7 @@ export interface RenderMeters {
 // Carry the engine's per-render readings only. A stem and the main mix may process different nodes.
 export function renderMeters(result: RenderMeters | undefined) {
   return {
+    ...(Number.isFinite(result?.suggested_master_trim_db) && { suggested_master_trim_db: result!.suggested_master_trim_db }),
     ...(result?.ebu_r128 && { ebu_r128: result.ebu_r128 }),
     ...(result?.gr_stats?.length && { gr_stats: result.gr_stats }),
   };
@@ -151,6 +154,7 @@ export class EngineAdapter {
   private pitchBend = false;
   private mixEffectIds: string[] = [];
   private saturationFx = false;
+  private mixV025 = false;
   private mixV022Fx = false;
   private soundRegistryPath?: string;
   private allowedPackRoots: string[] = [];
@@ -289,6 +293,7 @@ export class EngineAdapter {
           cap.availability === 'available' && Array.isArray(cap.effect_ids))
         : undefined;
       this.mixEffectIds = mixCapability?.effect_ids ?? [];
+      this.mixV025 = this.engineKind === 'lite' && supportsMixV025(discovery);
       this.mixV022Fx = this.mixBusesV1 && discovery.desktop_edit.mix_v022_fx_v1 === true &&
         mixCapability?.mix_v022_fx_v1 === true;
       this.saturationFx = this.mixBusesV1 && discovery.desktop_edit.saturation_fx_v1 === true &&
@@ -361,6 +366,11 @@ export class EngineAdapter {
       );
     }
 
+    if (op === 'desktop_edit' && body.action === 'mix_composite' || op.startsWith('effect_') ||
+        ['project_apply', 'render_bundle', 'render_wav', 'export_wav', 'mix_set'].includes(op))
+      this.requireMixV025(body);
+    if (op === 'txn_preview_render' && !this.supportsMixV025())
+      throw new IntegrationError('unsupported', 'mix_v025_bus_auto_v1_required');
     const request_id = this.nextRequestId();
     const context = this.route.getStore();
     context?.signal?.throwIfAborted();
@@ -444,7 +454,7 @@ export class EngineAdapter {
           if (e.error_code === 'locked_scope') {
             const data = e.details ?? r.details;
             let details: LockConflict | undefined;
-            if (data && ['global_freeze','global','master','track','sidechain','shared_return'].includes(data.conflict_kind)
+            if (data && ['global_freeze','global','master','track','sidechain','shared_return','group'].includes(data.conflict_kind)
                 && Array.isArray(data.locked_track_ids) && data.locked_track_ids.length <= 8
                 && data.locked_track_ids.every((id: unknown) => typeof id === 'string' && id.length <= 1024)) {
               details = { conflict_kind: data.conflict_kind, locked_track_ids: data.locked_track_ids,
@@ -533,6 +543,11 @@ export class EngineAdapter {
   supportsScopedInspection(): boolean { return this.scopedInspection; }
 
   supportsDelay(): boolean { return this.mixEffectIds.includes('delay'); }
+  supportsMixV025(): boolean { return this.mixV025; }
+  requireMixV025(body: unknown) {
+    if (!this.supportsMixV025() && usesMixV025(body))
+      throw new IntegrationError('unsupported', 'mix_v025_bus_auto_v1_required');
+  }
   supportsMixV022Fx(): boolean { return this.mixV022Fx; }
   supportsSaturation(): boolean { return this.saturationFx; }
   supportsChorus(): boolean { return this.mixEffectIds.includes('chorus'); }

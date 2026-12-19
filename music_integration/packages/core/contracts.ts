@@ -13,14 +13,28 @@ export interface Timeline {
 export interface Note { pitch:number; start:number; length:number; velocity:number; channel?:number; [key:string]:unknown }
 export interface ControlChange { controller:number; beat:number; value:number; channel?:number }
 export interface PitchBendEvent { beat:number; value:number; channel?:number }
-export interface TrackSummary { effects?: unknown[]; automation?: unknown[]; automation_summary?: { has_automation: boolean; active_parameters: string[]; overrides_static_after_first_point: boolean }; track_id:string; name?:string; kind:string; role?:string; role_hint?:string; is_drums?:boolean; channel?:number; note_count?:number; cc_count?:number; clip_count?:number; sample_range?:{start:number;end:number}|null; notes?:Note[]; cc?:ControlChange[]; pitch_bend?:PitchBendEvent[]; beat_range?:{start:number;end:number}; missing_dependency?:boolean; sound_binding?:{sound_id:string;resource_digest?:string;catalog_revision?:number;display_name?:string;preset_id?:string;midi_channel?:number;availability?:string}; mix?:{volume_db:number;input_trim_db?:number;pan:number;mute:boolean;solo:boolean}; }
+export interface MixEffect {
+  effect_id: string; spatial_mode?: 'plate' | 'room' | 'hall'; bypassed?: boolean;
+  parameters?: Record<string, number>; uri?: string;
+}
+export interface MixBus { bus_id: string; gain_db?: number; pan?: number; mute?: boolean; effects: MixEffect[] }
+export interface GainPoint { beat: number; value: number; curve?: 'linear' | 'step' }
+export interface MixBuses {
+  groups?: MixBus[]; returns?: MixBus[];
+  sends?: { track_id?: string; source_id?: string; bus_id: string; gain_db: number }[];
+  sidechains?: { source_id: string; target_id: string; target_slot?: number }[];
+  send_automation?: { source_id: string; bus_id: string; points: GainPoint[] }[];
+  master?: { gain_automation?: GainPoint[] };
+  dsp?: { version?: number };
+}
+export interface TrackSummary { output_bus?: string | null; effects?: MixEffect[]; automation?: unknown[]; automation_summary?: { has_automation: boolean; active_parameters: string[]; overrides_static_after_first_point: boolean }; track_id:string; name?:string; kind:string; role?:string; role_hint?:string; is_drums?:boolean; channel?:number; note_count?:number; cc_count?:number; clip_count?:number; sample_range?:{start:number;end:number}|null; notes?:Note[]; cc?:ControlChange[]; pitch_bend?:PitchBendEvent[]; beat_range?:{start:number;end:number}; missing_dependency?:boolean; sound_binding?:{sound_id:string;resource_digest?:string;catalog_revision?:number;display_name?:string;preset_id?:string;midi_channel?:number;availability?:string}; mix?:{volume_db:number;input_trim_db?:number;pan:number;mute:boolean;solo:boolean}; }
 export interface HistoryGroups { undo_group_ids: string[]; redo_group_ids: string[] }
 export interface LockConflict {
-  conflict_kind: 'global_freeze' | 'global' | 'master' | 'track' | 'sidechain' | 'shared_return';
+  conflict_kind: 'global_freeze' | 'global' | 'master' | 'track' | 'sidechain' | 'shared_return' | 'group';
   bus_id?: string;
   locked_track_ids: string[];
 }
-export interface SessionSummary { name?:string; edit_history?: Partial<HistoryGroups> & Record<string, unknown>; minimum_app_version?:string;schema_version?:"1.0"|"2.0";catalog_revision?:number;mix_buses?:Record<string,unknown>; session_id:string; revision:number; dirty:boolean; timeline:Timeline; tracks:TrackSummary[]; artifacts?:Array<{artifact:string;sha256?:string}>; }
+export interface SessionSummary { name?:string; edit_history?: Partial<HistoryGroups> & Record<string, unknown>; minimum_app_version?:string;schema_version?:"1.0"|"2.0";catalog_revision?:number;mix_v025_bus_auto_v1?:boolean; mix_buses?:MixBuses|null; routing?:{track_outputs:{track_id:string;destination:string}[]}; session_id:string; revision:number; dirty:boolean; timeline:Timeline; tracks:TrackSummary[]; artifacts?:Array<{artifact:string;sha256?:string}>; }
 // Older providers and their snapshots may omit this field.
 export function assertProjectSchema(version: unknown) {
   if (version !== undefined && version !== '1.0' && version !== '2.0') {

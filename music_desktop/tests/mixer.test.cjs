@@ -129,8 +129,13 @@ test("dedicated mix worker rejects non-mix tools and nested writes, gates true p
   assert.deepEqual(await task.summary(), initial);
   assert.equal(task.getSyncState().diskReopenRequired, false);
   assert.ok(!(await fs.readdir(root)).includes(".pending-project-group.json"));
+  const invalid = ["music_mix", { action: "mix_composite", master: { gain_db: 12 } }];
+  await assert.rejects(run(invalid, invalid, invalid), /candidate_retry_exhausted/);
+  assert.deepEqual(await disk(), original);
   const mix = await run(["music_skill", { action: "load", skill_id: "clean-mixing-spatial" }],
-    ["music_batch", { steps: [{ op: "music_inspect", view: "summary" }, { op: "music_mix", ...gain[1] }] }]);
+    invalid, ["music_batch", { session_id: "model", steps: [{ op: "music_inspect", view: "summary" },
+      { op: "music_mix", track_id, session_id: "also-wrong", gain_db: -9 }] }]);
+  assert.match(JSON.stringify(requests[2].messages.at(-1)), /field_path.*master.*gain_db/);
   assert.deepEqual(requests[0].tools.map(t => t.function.name).sort(), ["music_batch","music_inspect","music_mix","music_skill"]);
   assert.match(JSON.stringify(requests[0].messages), /从听到的问题决定是否调整/);
   assert.match(JSON.stringify(requests[1].messages.at(-1)), /从听到的问题决定是否调整/);
@@ -530,4 +535,51 @@ test("channel strips receive offline stem loudness and per-slot GR without chang
   }
   assert.deepEqual(await task.summary(), before);
   assert.deepEqual(await disk(), saved);
+});
+
+test("chat exposes measured headroom and final WAV, MP3, FLAC and AAC are independently metered", async t => {
+  const { root, task, disk } = await fixture(t);
+  const file = path.join(root, "signal.wav");
+  await fs.writeFile(file, require("./fixtures/reference-audio.cjs").referenceChords());
+  const { tracks, revision } = await task.addAudio("voice");
+  const track_id = tracks[0].track_id;
+  await task.importAudio(track_id, file, 0, revision);
+  const requests = [];
+  const server = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    requests.push(JSON.parse(Buffer.concat(chunks)));
+    if (requests.length === 1) invokeTool(res, "hot", "music_mix", { action: "mix_composite",
+      master: { gain_db: 6 }, tracks: [{ track_id, mix: { gain_db: 6 } }] });
+    else answer(res, "已调整。");
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const config = { protocol: "openai-completions", baseUrl: "http://127.0.0.1:" + server.address().port + "/v1", modelId: "mix-test" };
+  const deltas = [];
+  const reply = await task.chat("调整音轨和主输出的增益", config, s => deltas.push(s));
+  assert.match(reply, /真峰值.*dBTP.*未自动衰减/);
+  assert.equal(deltas.join(""), reply);
+  assert.match(JSON.stringify(requests[1].messages), /suggested_master_trim_db/);
+  const outcome = JSON.parse(await fs.readFile(path.join(root, "desktop-chat.json"))).lastTurnOutcome;
+  assert.equal(outcome.true_peak_warning, "master_clipping");
+  const before = await disk();
+  assert.equal(before.master.gain_db, 6);
+  const { TruePeakMeter } = await import("../../music_integration/packages/core/true-peak.ts");
+  for (const format of ["wav", "mp3", "flac", "m4a"]) {
+    const result = await task.exportFiles(format, root, 0, 5);
+    const delivered = path.join(root, result.folder, "混音." + format);
+    const pcm = require("node:child_process").execFileSync("ffmpeg", ["-v", "error", "-nostdin", "-i", delivered,
+      "-map", "0:a:0", "-f", "f32le", "-"], { maxBuffer: 8 * 1024 * 1024 });
+    const meter = new TruePeakMeter(48000);
+    for (let i = 0; i < pcm.length; i += 8) meter.add(pcm.readFloatLE(i), pcm.readFloatLE(i + 4));
+    assert.equal(result.true_peak_dbtp, meter.finish().true_peak_dbtp);
+    assert.equal(result.true_peak_warning, "master_clipping");
+    assert.ok(Math.abs(result.suggested_master_trim_db + 0.4 + result.true_peak_dbtp) < 1e-6);
+    if (format === "wav") assert.ok(Math.abs(result.true_peak_dbtp - outcome.true_peak_dbtp) < 1e-6);
+    if (format === "flac") assert.ok(result.true_peak_dbtp < outcome.true_peak_dbtp - 1);
+    t.diagnostic(format + " " + result.true_peak_dbtp.toFixed(4) + " dBTP");
+  }
+  assert.deepEqual(await disk(), before);
 });

@@ -48,8 +48,9 @@ export function isMixerEdit(v: unknown): v is MixerEdit {
       if (v.action === undefined && "gain_db" in v) return only("gain_db") && within(v.gain_db, -120, 6);
       const fx = v.effect;
       return (v.action === "add" ? only("effect", "index") && (v.index === undefined || index(v.index)) : only("effect")) &&
-        record(fx) && Object.keys(fx).every(k => ["effect_id", "parameters", "bypassed"].includes(k)) &&
+        record(fx) && Object.keys(fx).every(k => ["effect_id", "parameters", "bypassed", "spatial_mode"].includes(k)) &&
         typeof fx.effect_id === "string" && Object.hasOwn(ranges, fx.effect_id) &&
+        (fx.spatial_mode === undefined || fx.effect_id === "reverb" && ["plate", "room", "hall"].some(v => v === fx.spatial_mode)) &&
         (fx.bypassed === undefined || typeof fx.bypassed === "boolean") &&
         (fx.parameters === undefined || numeric(fx.parameters));
     }
@@ -69,7 +70,7 @@ function mergeEffect(base: InsertEffect, patch: Partial<InsertEffect>) {
     parameters[key] = value;
   }
   if (patch.bypassed === false && changes.enable === undefined && (parameters.enable ?? 1) < 0.5) parameters.enable = 1;
-  return { ...base, parameters, bypassed: patch.bypassed ?? base.bypassed ?? false };
+  return { ...base, ...(patch.spatial_mode && { spatial_mode: patch.spatial_mode }), parameters, bypassed: patch.bypassed ?? base.bypassed ?? false };
 }
 
 export function mixerPatch(state: Summary, edit: MixerEdit) {
@@ -101,10 +102,12 @@ export function mixerPatch(state: Summary, edit: MixerEdit) {
     return { sidechains: others };
   }
   const limiter = (f: InsertEffect) => f.effect_id === "limiter";
-  let clearKey = false;
+  // Keep instance identity through moves, edited copies and limiter ordering.
+  const original = new Map(chain.map((fx, i) => [fx, i]));
+  const replace = (i: number, fx: InsertEffect) => { original.set(fx, i); chain[i] = fx; };
   if ("effect" in edit) {
     const found = chain.findIndex(f => f.effect_id === edit.effect.effect_id);
-    if (edit.action === undefined && found >= 0) chain[found] = mergeEffect(chain[found], edit.effect);
+    if (edit.action === undefined && found >= 0) replace(found, mergeEffect(chain[found], edit.effect));
     else {
       const first = chain.findIndex(limiter);
       const end = first < 0 ? chain.length : first;
@@ -118,7 +121,6 @@ export function mixerPatch(state: Summary, edit: MixerEdit) {
     switch (edit.action) {
       case "remove":
         chain.splice(i, 1);
-        clearKey = fx.effect_id === "compressor" && others.length !== routes.length;
         break;
       case "move": {
         const j = i + (edit.direction === "up" ? -1 : 1);
@@ -126,11 +128,18 @@ export function mixerPatch(state: Summary, edit: MixerEdit) {
         [chain[i], chain[j]] = [chain[j], fx];
         break;
       }
-      case "bypass": chain[i] = mergeEffect(fx, { bypassed: edit.bypassed }); break;
-      case "parameters": chain[i] = mergeEffect(fx, { parameters: edit.parameters }); break;
+      case "bypass": replace(i, mergeEffect(fx, { bypassed: edit.bypassed })); break;
+      case "parameters": replace(i, mergeEffect(fx, { parameters: edit.parameters })); break;
     }
   }
   // Old projects may store output limiters between inserts. Preserve order within each stage.
   const effects = [...chain.filter(f => !limiter(f)), ...chain.filter(limiter)];
-  return { ...channel({ effects }), ...(clearKey && { sidechains: others }) };
+  const sidechains = routes.flatMap(edge => {
+    if (edge.target_id !== edit.id) return [edge];
+    if (edge.target_slot === undefined) return effects.some(f => f.effect_id === "compressor") ? [edge] : [];
+    const target_slot = effects.findIndex(f => original.get(f) === edge.target_slot);
+    return target_slot < 0 ? [] : [{ ...edge, target_slot }];
+  });
+  const bound = routes.some(edge => edge.target_id === edit.id && edge.target_slot !== undefined);
+  return { ...channel({ effects }), ...((bound || sidechains.length !== routes.length) && { sidechains }) };
 }
