@@ -37,12 +37,18 @@ test("song metadata accepts only seven strings and counts encoded JSON bytes bef
   const data = { lyricist: "词", composer: "曲", arranger: "编", vocalist: "唱", artist: "乐队", genre: "民谣", comment: "一\n二" };
   await writeSongMeta(root, data);
   assert.deepEqual(await readSongMeta(root), data);
-  const old = await fs.open(file, "r");
   const boundary = { comment: "曲" + "x".repeat(32768 - Buffer.byteLength('{"comment":"曲"}')) };
-  try {
+  if (process.platform === "win32") {
+    const beforeIno = (await fs.stat(file, { bigint: true })).ino;
     await writeSongMeta(root, boundary);
-    assert.deepEqual(JSON.parse(await old.readFile("utf8")), data);
-  } finally { await old.close(); }
+    assert.notEqual((await fs.stat(file, { bigint: true })).ino, beforeIno);
+  } else {
+    const old = await fs.open(file, "r");
+    try {
+      await writeSongMeta(root, boundary);
+      assert.deepEqual(JSON.parse(await old.readFile("utf8")), data);
+    } finally { await old.close(); }
+  }
   assert.equal((await fs.stat(file)).size, 32768);
   for (const value of [null, [], { title: "alias" }, { path: "../" }, { artist: 0 },
     { genre: {} }, { genre: "a\0b" }, JSON.parse('{"__proto__":"test"}'), { comment: boundary.comment + "x" }])
