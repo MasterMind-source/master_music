@@ -17,11 +17,11 @@ sha2 = "0.10"
 symphonia = { version = "=0.5.5", default-features = false, features = ["wav", "flac", "pcm"] }
 rubato = { version = "=0.16.2", default-features = false, features = ["fft_resampler"] }
 rustfft = "=6.4.1"
+tempfile = "3.27"
 
 [dev-dependencies]
 hound = { version = "=3.5.1", default-features = false }
 midly = { version = "=0.5.3", default-features = false, features = ["std"] }
-tempfile = "3.27"
 
 [patch.crates-io]
 oxisynth = { path = "vendor/oxisynth" }

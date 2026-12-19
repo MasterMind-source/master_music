@@ -1,5 +1,5 @@
 use super::*;
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Point {
     pub beat: f64,
@@ -10,7 +10,7 @@ pub struct Point {
 fn linear() -> String {
     "linear".into()
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Automation {
     #[serde(alias = "target")]
@@ -22,6 +22,21 @@ pub struct Automation {
     pub points: Vec<Point>,
 }
 impl Automation {
+    pub fn gain(points: &Value) -> Res<Self> {
+        let list = points.as_array().ok_or("invalid_automation")?;
+        if list.len() > 8192 || list.iter().any(|p| !p.is_object()) {
+            return err("invalid_automation");
+        }
+        let lane = Self {
+            parameter: "gain_db".into(),
+            channel: 0,
+            controller: None,
+            points: serde_json::from_value(points.clone()).map_err(|_| "invalid_automation")?,
+        };
+        lane.validate()?;
+        Ok(lane)
+    }
+
     pub fn validate(&self) -> Res<()> {
         let (min, max) = match self.parameter.as_str() {
             "gain_db" => (-120., 6.),

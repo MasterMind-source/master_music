@@ -60,6 +60,8 @@
       "capability_id": "engine.mix.control",
       "availability": "available",
       "effect_ids": ["eq", "compressor", "reverb", "limiter", "delay", "chorus", "ms_width", "saturation"],
+      "mix_v025_bus_auto_v1": true,
+      "mix_v025": {"schema_version": "2.0", "minimum_app_version": "0.2.5"},
       "mix_v022_fx_v1": true,
       "mix_v022": {
         "schema_version": "2.0",

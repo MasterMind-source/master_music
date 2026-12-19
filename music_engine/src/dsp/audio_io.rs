@@ -280,6 +280,7 @@ pub(super) const WRITER_BYTES: usize = size_of::<Wav>() + WRITE_BUFFER;
 pub struct Wav<'a> {
     output: Option<(state::Stage<'a>, BufWriter<File>)>,
     remaining: usize,
+    trim: Option<f32>,
     metrics: Metrics,
 }
 
@@ -299,11 +300,13 @@ impl<'a> Wav<'a> {
         rate: u32,
         frames: usize,
         modern: bool,
+        trim: Option<f32>,
     ) -> Res<Self> {
         let Some(target) = target else {
             return Ok(Self {
                 output: None,
                 remaining: frames,
+                trim,
                 metrics: Metrics::new(rate, modern),
             });
         };
@@ -334,15 +337,23 @@ impl<'a> Wav<'a> {
         Ok(Self {
             output: Some((stage, writer)),
             remaining: frames,
+            trim,
             metrics: Metrics::new(rate, modern),
         })
     }
 
-    pub fn write(&mut self, samples: &[[f32; 2]]) -> Res<()> {
+    pub fn write(&mut self, samples: &mut [[f32; 2]]) -> Res<()> {
         self.remaining = self
             .remaining
             .checked_sub(samples.len())
             .ok_or("export_failed")?;
+        // Only the final Master writer receives trim. Both mixers have already
+        // applied automation and the last limiter, including the tail.
+        if let Some(gain) = self.trim {
+            for sample in samples.iter_mut().flatten() {
+                *sample *= gain;
+            }
+        }
         // Metrics and encoding use the same validated floating-point samples.
         self.metrics.add(samples)?;
         let Some((_, writer)) = &mut self.output else {

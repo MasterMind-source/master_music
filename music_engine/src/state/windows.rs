@@ -240,6 +240,30 @@ impl Target {
         }
         Ok(target)
     }
+    pub(super) fn backup(&self) -> Res<Option<PathBuf>> {
+        let backup = self.path.with_file_name(format!(".hme-{}.bak", unique()));
+        match fs::hard_link(&self.path, &backup) {
+            Ok(()) => Ok(Some(backup)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(_) => err("atomic_backup_failed"),
+        }
+    }
+
+    pub(super) fn finish_backup(&self, backup: Option<PathBuf>, restore: bool) {
+        match (restore, backup) {
+            (true, Some(path)) => {
+                let _ = fs::rename(path, &self.path);
+            }
+            (true, None) => {
+                let _ = fs::remove_file(&self.path);
+            }
+            (false, Some(path)) => {
+                let _ = fs::remove_file(path);
+            }
+            (false, None) => (),
+        }
+    }
+
     pub fn stage(&self) -> Res<(Stage<'_>, File)> {
         self.stage_with_open_error(|_| "atomic_open_failed".into())
     }
@@ -274,7 +298,7 @@ impl Target {
     }
 }
 pub struct Stage<'a> {
-    target: &'a Target,
+    pub(super) target: &'a Target,
     f: File,
     published: bool,
 }

@@ -2,6 +2,7 @@ use crate::model::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
+mod acoustic;
 mod chorus;
 mod delay;
 mod filters;
@@ -17,6 +18,15 @@ pub struct Effect {
     #[serde(default)]
     pub bypassed: bool,
     pub parameters: BTreeMap<String, f64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "mode_string"
+    )]
+    pub spatial_mode: Option<String>,
+}
+fn mode_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
 }
 pub fn canonical(id: &str) -> &str {
     if id == "comp" {
@@ -109,6 +119,7 @@ impl Effect {
                 _ => format!("urn:ardour:a-{id}"),
             },
             bypassed: false,
+            spatial_mode: None,
             parameters,
         })
     }
@@ -157,8 +168,12 @@ impl Effect {
     }
     pub fn insert_value(v: &Value) -> Res<Self> {
         if !v.as_object().is_some_and(|m| {
-            m.keys()
-                .all(|k| matches!(k.as_str(), "effect_id" | "uri" | "bypassed" | "parameters"))
+            m.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "effect_id" | "uri" | "bypassed" | "parameters" | "spatial_mode"
+                )
+            })
         }) {
             return err("effect_parameter_invalid");
         }
@@ -170,15 +185,36 @@ impl Effect {
     }
     pub fn from_value(v: &Value) -> Res<Self> {
         let mut e = Self::new(string(v, "effect_id")?)?;
-        if let Some(p) = v.get("parameters") {
-            for (k, v) in p.as_object().ok_or("effect_parameter_invalid")? {
-                e.set(k, v.as_f64().ok_or("effect_parameter_range")?)?;
-            }
-        }
-        e.bypassed = boolean(v, "bypassed", false)?;
+        e.patch(v)?;
         Ok(e)
     }
+    pub fn patch(&mut self, v: &Value) -> Res<()> {
+        if let Some(mode) = v.get("spatial_mode") {
+            self.spatial_mode = Some(mode.as_str().ok_or("effect_parameter_invalid")?.to_owned());
+            self.validate_mode()?;
+        }
+        if let Some(p) = v.get("parameters") {
+            for (k, v) in p.as_object().ok_or("effect_parameter_invalid")? {
+                if k == "spatial_mode" {
+                    return err("effect_parameter_invalid");
+                }
+                self.set(k, v.as_f64().ok_or("effect_parameter_range")?)?;
+            }
+        }
+        self.bypassed = boolean(v, "bypassed", self.bypassed)?;
+        Ok(())
+    }
+    fn validate_mode(&self) -> Res<()> {
+        match (self.effect_id.as_str(), self.spatial_mode.as_deref()) {
+            (_, None) | ("reverb", Some("plate" | "room" | "hall")) => Ok(()),
+            _ => err("effect_parameter_invalid"),
+        }
+    }
+    fn acoustic(&self) -> bool {
+        matches!(self.spatial_mode.as_deref(), Some("room" | "hall"))
+    }
     pub fn validate(&self) -> Res<()> {
+        self.validate_mode()?;
         let mut e = Self::new(&self.effect_id)?;
         if self.uri != e.uri
             || e.parameters.keys().any(|key| {
@@ -203,9 +239,12 @@ impl Effect {
 pub fn validate_chain(chain: &[Effect], modern: bool) -> Res<()> {
     let mut ids = HashSet::new();
     for e in chain {
+        if !modern && e.spatial_mode.is_some() {
+            return err("effect_requires_schema_2");
+        }
         e.validate()?;
         if !ids.insert(&e.effect_id)
-            && !(modern && matches!(e.effect_id.as_str(), "compressor" | "limiter"))
+            && !(modern && matches!(e.effect_id.as_str(), "eq" | "compressor" | "limiter"))
         {
             return err("effect_exists");
         }
@@ -303,7 +342,13 @@ pub fn modern_tail(chain: &[Effect], rate: u32) -> usize {
         + chain
             .iter()
             .filter(|e| active(e) && e.effect_id == "reverb" && e.parameters["blend"] > 0.)
-            .map(|e| plate::tail(e, rate))
+            .map(|e| {
+                if e.acoustic() {
+                    acoustic::tail(e, rate)
+                } else {
+                    plate::tail(e, rate)
+                }
+            })
             .sum::<usize>()
 }
 pub fn modern_state_bytes(chain: &[Effect], rate: u32) -> usize {
@@ -322,6 +367,7 @@ fn memory(chain: &[Effect], rate: u32, modern: bool) -> usize {
                 let heap = match canonical(&e.effect_id) {
                     "saturation" => size_of::<saturation::Saturation>(),
                     "eq" => filters::Eq::filter_count(e, rate) * size_of::<filters::Biquad>(),
+                    "reverb" if modern && e.acoustic() => acoustic::heap_bytes(e, rate),
                     "reverb" if modern => plate::heap_bytes(e, rate),
                     "reverb" => reverb::heap_bytes(e, rate),
                     "chorus" => chorus::heap_bytes(rate),
@@ -368,13 +414,19 @@ impl GainReduction {
 enum Processor {
     Saturation(Box<saturation::Saturation>),
     Plate(Box<plate::Plate>),
+    Acoustic(Box<acoustic::Space>),
     Width(f64, Option<filters::Biquad>),
     Chorus(chorus::Chorus),
     Eq(filters::Eq),
     Reverb(reverb::Reverb),
     Delay(delay::Delay),
-    Compressor(Compressor),
+    Compressor(usize, Compressor),
 }
+pub struct Detector {
+    pub slot: Option<usize>,
+    pub block: Vec<[f32; 2]>,
+}
+
 pub struct Chain {
     modern: bool,
     effects: Vec<Processor>,
@@ -400,26 +452,35 @@ impl Chain {
                 }),
         );
         let mut effects = Vec::with_capacity(chain.iter().filter(|e| insert(e)).count());
-        effects.extend(chain.iter().filter(|e| insert(e)).filter_map(|e| {
-            match canonical(&e.effect_id) {
-                "saturation" => Some(Processor::Saturation(Box::new(
-                    saturation::Saturation::new(e, rate),
-                ))),
-                "eq" => Some(Processor::Eq(filters::Eq::new(e, rate))),
-                "reverb" if modern => Some(Processor::Plate(Box::new(plate::Plate::new(e, rate)))),
-                "ms_width" => Some(Processor::Width(
-                    e.parameters["width"],
-                    (e.parameters["mono_below_hz"] > 0.).then(|| {
-                        filters::Biquad::butterworth(e.parameters["mono_below_hz"], rate, true)
-                    }),
-                )),
-                "reverb" => Some(Processor::Reverb(reverb::Reverb::new(e, rate))),
-                "chorus" => Some(Processor::Chorus(chorus::Chorus::new(e, rate, modern))),
-                "delay" => Some(Processor::Delay(delay::Delay::new(e, rate, modern))),
-                "compressor" => Some(Processor::Compressor(Compressor::new(e, rate))),
-                _ => None,
-            }
-        }));
+        effects.extend(
+            chain
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| insert(e))
+                .filter_map(|(slot, e)| match canonical(&e.effect_id) {
+                    "saturation" => Some(Processor::Saturation(Box::new(
+                        saturation::Saturation::new(e, rate),
+                    ))),
+                    "eq" => Some(Processor::Eq(filters::Eq::new(e, rate))),
+                    "reverb" if modern && e.acoustic() => {
+                        Some(Processor::Acoustic(Box::new(acoustic::Space::new(e, rate))))
+                    }
+                    "reverb" if modern => {
+                        Some(Processor::Plate(Box::new(plate::Plate::new(e, rate))))
+                    }
+                    "ms_width" => Some(Processor::Width(
+                        e.parameters["width"],
+                        (e.parameters["mono_below_hz"] > 0.).then(|| {
+                            filters::Biquad::butterworth(e.parameters["mono_below_hz"], rate, true)
+                        }),
+                    )),
+                    "reverb" => Some(Processor::Reverb(reverb::Reverb::new(e, rate))),
+                    "chorus" => Some(Processor::Chorus(chorus::Chorus::new(e, rate, modern))),
+                    "delay" => Some(Processor::Delay(delay::Delay::new(e, rate, modern))),
+                    "compressor" => Some(Processor::Compressor(slot, Compressor::new(e, rate))),
+                    _ => None,
+                }),
+        );
         Self {
             modern,
             effects,
@@ -432,7 +493,7 @@ impl Chain {
         for processor in &mut self.effects {
             match processor {
                 Processor::Saturation(_) => delay += saturation::LATENCY,
-                Processor::Compressor(c) => c.gr.window = start + delay..end + delay,
+                Processor::Compressor(_, c) => c.gr.window = start + delay..end + delay,
                 _ => {}
             }
         }
@@ -444,7 +505,7 @@ impl Chain {
 
     pub fn gr_stats(&self, chain: &[Effect], node: &str, rows: &mut Vec<Value>) {
         let mut compressors = self.effects.iter().filter_map(|fx| match fx {
-            Processor::Compressor(c) => Some(&c.gr),
+            Processor::Compressor(_, c) => Some(&c.gr),
             _ => None,
         });
         let mut limiters = self.output_limiters.iter();
@@ -478,25 +539,27 @@ impl Chain {
     }
 
     pub fn process(&mut self, samples: &mut [[f32; 2]]) -> Res<()> {
-        self.keyed(samples, None)
+        self.keyed(samples, &mut [])
     }
-    pub fn keyed(&mut self, samples: &mut [[f32; 2]], mut key: Option<&mut [[f32; 2]]>) -> Res<()> {
+    pub fn keyed(&mut self, samples: &mut [[f32; 2]], keys: &mut [Detector]) -> Res<()> {
         Self::validate_block(self.modern, samples)?;
-        if let Some(k) = key.as_deref() {
-            if k.len() != samples.len() {
+        for detector in keys.iter() {
+            let Some(k) = detector.block.get(..samples.len()) else {
                 return err("invalid_detector_length");
-            }
+            };
             super::audio_io::validate_samples(k)?;
         }
         for fx in &mut self.effects {
             match fx {
                 Processor::Saturation(fx) => {
                     fx.process(samples);
-                    // Compressors on opposite sides of this insert need different key delays.
-                    if let Some(k) = key.as_deref_mut() {
-                        fx.delay_key(k);
+                    // Slot keys already include preceding insert latency at their input delay.
+                    // Only the shared whole-node detector travels through this chain.
+                    if let Some(k) = keys.first_mut().filter(|k| k.slot.is_none()) {
+                        fx.delay_key(&mut k.block[..samples.len()]);
                     }
                 }
+                Processor::Acoustic(space) => space.process(samples),
                 Processor::Plate(plate) => plate.process(samples),
                 Processor::Width(width, highpass) => {
                     for s in samples.iter_mut() {
@@ -520,7 +583,12 @@ impl Chain {
                 Processor::Delay(delay) => {
                     delay.process(samples);
                 }
-                Processor::Compressor(compressor) => compressor.process(samples, key.as_deref()),
+                Processor::Compressor(slot, compressor) => {
+                    let key = keys
+                        .iter()
+                        .find(|k| k.slot.is_none() || k.slot == Some(*slot));
+                    compressor.process(samples, key.map(|k| &k.block[..samples.len()]));
+                }
             }
             Self::validate_block(self.modern, samples)?;
         }
@@ -853,10 +921,22 @@ mod modern_tests {
         let mut s = vec![[0.1; 2]; 12000];
         let mut other = s.clone();
         Chain::build(&[comp.clone()], 48000, true)
-            .keyed(&mut s, Some(&mut tone(20.)))
+            .keyed(
+                &mut s,
+                &mut [Detector {
+                    slot: None,
+                    block: tone(20.),
+                }],
+            )
             .unwrap();
         Chain::build(&[comp], 48000, true)
-            .keyed(&mut other, Some(&mut tone(3000.)))
+            .keyed(
+                &mut other,
+                &mut [Detector {
+                    slot: None,
+                    block: tone(3000.),
+                }],
+            )
             .unwrap();
         assert!(power(&s) > 10. * power(&other));
     }

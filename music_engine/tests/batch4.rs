@@ -751,3 +751,177 @@ fn v022_version_follows_field_presence_and_old_engine_refuses_without_writes() {
             .is_none());
     }
 }
+
+#[test]
+fn subgroup_replaces_direct_route_and_gates_member_sends_before_shared_returns() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut c = Client::new(root);
+    c.create();
+    let a = track(&mut c, root, |_| [0.125, 0.]);
+    let b = track(&mut c, root, |_| [0., 0.25]);
+    let other = track(&mut c, root, |_| [0., 0.0625]);
+    let render = |c: &mut Client, mut q: Value| {
+        q["op"] = json!("render_bundle");
+        q["out_dir"] = json!("mix");
+        q["end_samples"] = json!(100);
+        q["tail_seconds"] = json!(0);
+        c.ok(q)
+    };
+    let pcm = |file: &str| samples(&root.join(format!("mix/{file}.wav")));
+    let change = |c: &mut Client, body: Value| {
+        let r = patch(c, body);
+        assert_eq!(r["status"], "succeeded", "{r}");
+    };
+    let direct = render(&mut c, json!({}));
+    assert!(direct.get("groups").is_none());
+    let reference = pcm("master");
+    assert_eq!(&reference[..2], &[0.125, 0.3125]);
+    change(
+        &mut c,
+        json!({"tracks":[{"track_id":a,"output_bus":"mix/音"},{"track_id":b,"output_bus":"mix/音"}],
+        "groups":[{"bus_id":"mix/音","effects":[]}]}),
+    );
+    let targets = json!({"output_targets":{"track_ids":[b,a],"group_ids":["mix/音"]}});
+    let out = render(&mut c, targets.clone());
+    assert_eq!(out["tracks"][0]["track_id"], b);
+    assert_eq!(out["groups"][0]["artifact"], "group_mix__.wav");
+    assert_eq!(out["groups"][0]["node_id"], "group:mix/音");
+    assert_eq!(pcm("master"), reference);
+    let group = "group_mix__";
+    assert_eq!(&pcm(group)[..2], &[0.125, 0.25]);
+    change(
+        &mut c,
+        json!({"groups":[{"bus_id":"mix/音","effects":[],"gain_db":-6,"pan":0.5}],
+        "returns":[{"bus_id":"wet","effects":[]}],
+        "sends":[{"track_id":a,"bus_id":"wet","gain_db":0},{"track_id":other,"bus_id":"wet","gain_db":0}]}),
+    );
+    render(&mut c, targets.clone());
+    let gain = 10f32.powf(-6. / 20.);
+    assert_eq!(&pcm(group)[..2], &[0.0625 * gain, 0.25 * gain]);
+    assert_eq!(
+        &pcm("master")[..2],
+        &[0.0625 * gain + 0.125, 0.25 * gain + 0.125]
+    );
+    assert_eq!(&pcm(&a)[..2], &[0.125, 0.]);
+    let only = render(
+        &mut c,
+        json!({"source_track_ids":[other],"output_targets":{"group_ids":["mix/音"]}}),
+    );
+    assert_eq!(only["tracks"], json!([]));
+    assert!(pcm(group).iter().all(|s| *s == 0.));
+    assert_eq!(&pcm("master")[..2], &[0., 0.125]);
+    c.ok(json!({"op":"mix_set","track_id":a,"solo":true}));
+    render(&mut c, targets.clone());
+    assert_eq!(&pcm("master")[..2], &[0.0625 * gain + 0.125, 0.]);
+    assert_eq!(&pcm(&b)[..2], &[0., 0.25]);
+    render(
+        &mut c,
+        json!({"source_track_ids":[b,other],"output_targets":{"group_ids":["mix/音"]}}),
+    );
+    assert!(pcm("master").iter().chain(&pcm(group)).all(|x| *x == 0.));
+    c.ok(json!({"op":"mix_set","track_id":a,"solo":false}));
+    change(
+        &mut c,
+        json!({"groups":[{"bus_id":"mix/音","effects":[],"mute":true}]}),
+    );
+    render(&mut c, targets);
+    assert_eq!(&pcm("master")[..2], &[0., 0.125]);
+    assert!(pcm(group).iter().all(|x| *x == 0.));
+    assert_eq!(&pcm(&a)[..2], &[0.125, 0.]);
+    let legacy = render(&mut c, json!({"track_ids":[a]}));
+    assert!(legacy.get("groups").is_none());
+    assert!(pcm("master").iter().all(|x| *x == 0.));
+}
+
+#[test]
+fn subgroup_pdc_aligns_dry_group_master_and_auto_tail_across_chunks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut c = Client::new(root);
+    c.create();
+    let impulse = |i| {
+        if i == 73 || i == 8999 {
+            [0.025; 2]
+        } else {
+            [0.; 2]
+        }
+    };
+    let a = track(&mut c, root, impulse);
+    let b = track(&mut c, root, impulse);
+    let lim = json!({"effect_id":"limiter"});
+    let r = patch(
+        &mut c,
+        json!({"tracks":[{"track_id":a,"output_bus":"g","effects":[lim]}],
+        "groups":[{"bus_id":"g","effects":[lim]}],"master":{"effects":[lim]}}),
+    );
+    assert_eq!(r["status"], "succeeded", "{r}");
+    let request = json!({"op":"render_bundle","out_dir":"aligned","start_samples":73,"end_samples":9000,
+        "output_targets":{"track_ids":[a,b],"group_ids":["g"]}});
+    let out = c.ok(request.clone());
+    assert_eq!(out["gr_stats"].as_array().unwrap().len(), 3);
+    let pcm = |file: &str| samples(&root.join(format!("aligned/{file}.wav")));
+    assert_eq!(pcm(&a), pcm(&b));
+    assert_eq!(pcm("group_g"), pcm(&a));
+    let master = pcm("master");
+    assert_eq!(master.len(), 2 * (9000 - 73));
+    assert_eq!(master[..2], [0.05; 2]);
+    assert_eq!(master[master.len() - 2..], [0.05; 2]);
+    assert!(master[2..master.len() - 2].iter().all(|s| *s == 0.));
+    let r = patch(
+        &mut c,
+        json!({"groups":[{"bus_id":"g","effects":[lim,{"effect_id":"delay","parameters":{"time_ms":1,"feedback":0,"blend":1}}]}]}),
+    );
+    assert_eq!(r["status"], "succeeded", "{r}");
+    let out = c.ok(request);
+    let tail = out["tail_samples"].as_u64().unwrap() as usize;
+    assert!(tail >= 48);
+    for id in ["master", "group_g", &a, &b] {
+        assert_eq!(pcm(id).len(), 2 * (9000 - 73 + tail));
+    }
+    assert_eq!(pcm("group_g")[96], 0.025);
+    assert_eq!(pcm("master")[2 * (8999 - 73 + 48)], 0.025);
+    assert_eq!(pcm(&a)[2 * (8999 - 73 + 48)], 0.);
+}
+
+#[test]
+fn subgroup_dynamics_meter_excludes_preroll_and_off_source_detector_audio() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut c = Client::new(root);
+    c.create();
+    let a = track(
+        &mut c,
+        root,
+        |i| if i < 8100 { [0.02; 2] } else { [0.5; 2] },
+    );
+    let key = track(&mut c, root, |_| [0., 0.9]);
+    let comp =
+        json!({"effect_id":"compressor","parameters":{"threshold":-20,"attack":0.1,"ratio":10}});
+    let r = patch(
+        &mut c,
+        json!({"tracks":[{"track_id":a,"output_bus":"v","effects":[{"effect_id":"limiter"},comp]},
+        {"track_id":key,"output_bus":"v","effects":[{"effect_id":"limiter"}]}],
+        "groups":[{"bus_id":"v","effects":[{"effect_id":"eq","bypassed":true},comp]}],
+        "sends":[{"track_id":key,"bus_id":"delay","gain_db":0}],"sidechains":[{"source_id":key,"target_id":a}]}),
+    );
+    assert_eq!(r["status"], "succeeded", "{r}");
+    let out=c.ok(json!({"op":"render_bundle","out_dir":"sub","source_track_ids":[a],
+        "output_targets":{"track_ids":[a],"group_ids":["v"]},"start_samples":7900,"end_samples":8900,"tail_seconds":0}));
+    let pcm = |file: &str| samples(&root.join(format!("sub/{file}.wav")));
+    let dry = pcm(&a);
+    assert!(dry[0] > 0. && dry[0] < 0.006);
+    let group = pcm("group_v");
+    assert_eq!(pcm("master"), group);
+    let rows = out["gr_stats"].as_array().unwrap();
+    assert!(rows.iter().all(|row| row["node_id"] != key));
+    let mut groups = rows.iter().filter(|row| row["node_id"] == "group:v");
+    let row = groups.next().unwrap();
+    assert!(groups.next().is_none());
+    assert_eq!(row["slot"], 1);
+    assert_eq!(row["effect_id"], "compressor");
+    assert_gr(row, &dry, &group);
+}
+
+#[path = "batch4/mix_v025.rs"]
+mod mix_v025;

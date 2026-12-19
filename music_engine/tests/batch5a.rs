@@ -466,3 +466,36 @@ fn candidate_title_respects_global_freeze_roundtrips_and_opens_in_v022() {
         assert_eq!(fs::read(file).unwrap(), before);
     }
 }
+
+#[test]
+fn subgroup_candidate_commit_rechecks_members_and_roundtrips_group_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Client::new(dir.path());
+    c.create();
+    c.ok(json!({"op":"project_apply","project":{"tracks":[{"track_id":"a"},{"track_id":"b"}]}}));
+    let before = c.ok(json!({"op":"project_dump"}));
+    let mut commit = begin(&mut c, 1);
+    let id = commit["txn_id"].clone();
+    c.ok(
+        json!({"op":"desktop_edit","action":"mix_composite","txn_id":id,"candidate_revision":0,
+        "expected_revision":1,"payload":{"groups":[{"bus_id":"bus","effects":[]}],
+        "tracks":[{"track_id":"a","output_bus":"bus"},{"track_id":"b","output_bus":"bus"}]}}),
+    );
+    assert_eq!(before, c.ok(json!({"op":"project_dump"})));
+    c.ok(commit.clone());
+    let bound = c.ok(json!({"op":"project_dump"}));
+    assert_eq!(bound["project"]["minimum_app_version"], "0.2.5");
+    let history = |action: &str, rev: u64| json!({"op":"desktop_edit","action":action,"group_id":id,"expected_revision":rev});
+    c.ok(history("undo", 2));
+    assert_eq!(before, c.ok(json!({"op":"project_dump"})));
+    c.ok(history("redo", 3));
+    assert_eq!(bound, c.ok(json!({"op":"project_dump"})));
+    c.ok(json!({"op":"reopen"}));
+    assert_eq!(bound, c.ok(json!({"op":"project_dump"})));
+    commit = begin(&mut c, 4);
+    c.ok(json!({"op":"desktop_edit","action":"mix_composite","txn_id":commit["txn_id"],
+        "candidate_revision":0,"expected_revision":4,"payload":{"tracks":[{"track_id":"a","output_bus":null}]}}));
+    commit["locked_tracks"] = json!(["b"]);
+    assert_eq!(c.call(commit)["error_code"], "locked_scope");
+    assert_eq!(bound, c.ok(json!({"op":"project_dump"})));
+}

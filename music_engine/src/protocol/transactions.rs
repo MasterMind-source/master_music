@@ -1,6 +1,9 @@
 //! The stdio dispatcher owns the single writer. Only allowlisted operations can
 //! enter the staged view. No session path, lock, or history stack is swapped.
 use super::*;
+mod preview;
+pub(super) use preview::contains_preview;
+pub use preview::PreviewHost;
 
 #[derive(PartialEq)]
 enum Phase {
@@ -19,6 +22,7 @@ pub(super) struct Transaction {
     catalog: String,
     catalog_revision: u64,
     replay: ReplayCache,
+    pub(super) previews: ReplayCache,
     pub(super) project: Project,
     pub(super) revision: u64,
 }
@@ -141,7 +145,15 @@ pub(super) fn checked_scope(q: &Value, before: &Project, after: &Project) -> Res
     }
     let timeline = json!(before.timeline) != json!(after.timeline);
     let buses = before.mix_buses != after.mix_buses;
-    let master = json!(before.master) != json!(after.master);
+    let master = json!(before.master) != json!(after.master)
+        || before
+            .mix_buses
+            .as_ref()
+            .and_then(|b| b["master"].get("gain_automation"))
+            != after
+                .mix_buses
+                .as_ref()
+                .and_then(|b| b["master"].get("gain_automation"));
     let order = before
         .tracks
         .iter()
@@ -177,7 +189,7 @@ pub(super) fn checked_scope(q: &Value, before: &Project, after: &Project) -> Res
         || before.sample_rate != after.sample_rate
         || before.schema_version != after.schema_version
         || reordered;
-    let mut shared_return = None;
+    let mut shared_bus = None;
     let direct_count = ids.len();
     if !global && (before.mix_buses.is_some() || after.mix_buses.is_some()) {
         use crate::dsp::routing::Graph;
@@ -187,12 +199,33 @@ pub(super) fn checked_scope(q: &Value, before: &Project, after: &Project) -> Res
         // Compare resolved IDs, never topological indices. A removed route
         // matters just as much as a newly added one.
         for (graph, other) in [(&old, &new), (&new, &old)] {
+            // Changing a group mute also changes its members' post-fader
+            // sends. Ordinary strip changes only affect the group output.
+            let mut changed_sends = vec![false; graph.nodes.len()];
+            for group in graph.nodes.iter().filter(|n| n.group) {
+                if other
+                    .nodes
+                    .iter()
+                    .find(|n| n.group && n.id == group.id)
+                    .is_some_and(|n| n.mix.mute != group.mix.mute)
+                {
+                    for &(member, _) in &group.inputs {
+                        changed_sends[member] = true;
+                    }
+                }
+            }
             let mut affected = vec![false; graph.nodes.len()];
             for (i, n) in graph.nodes.iter().enumerate() {
                 let previous = other.nodes.iter().find(|m| m.id == n.id);
-                let key_changed = n.key.map(|k| &graph.nodes[k].id)
-                    != previous.and_then(|m| m.key.map(|k| &other.nodes[k].id));
-                let keyed = key_changed || n.key.is_some_and(|k| affected[k]);
+                let key_changed = n
+                    .keys
+                    .iter()
+                    .map(|&(slot, k)| (slot, &graph.nodes[k].id))
+                    .ne(previous
+                        .into_iter()
+                        .flat_map(|m| &m.keys)
+                        .map(|&(slot, k)| (slot, &other.nodes[k].id)));
+                let keyed = key_changed || n.keys.iter().any(|&(_, k)| affected[k]);
                 if n.id == "master" {
                     // Ordinary summing is a sink. Only the master detector
                     // can turn a source change into a project-wide change.
@@ -200,21 +233,24 @@ pub(super) fn checked_scope(q: &Value, before: &Project, after: &Project) -> Res
                     global |= keyed;
                     continue;
                 }
-                let return_changed = buses
+                let bus_changed = buses
                     && n.track.is_none()
                     && previous.is_none_or(|m| {
-                        json!([n.mix, n.effects]) != json!([m.mix, m.effects])
+                        n.group != m.group
+                            || json!([n.mix, n.effects]) != json!([m.mix, m.effects])
                             || n.inputs
                                 .iter()
-                                .map(|&(k, g)| (&graph.nodes[k].id, g))
-                                .ne(m.inputs.iter().map(|&(k, g)| (&other.nodes[k].id, g)))
+                                .map(|&(k, ref g)| (&graph.nodes[k].id, g))
+                                .ne(m.inputs.iter().map(|&(k, ref g)| (&other.nodes[k].id, g)))
                     });
                 affected[i] = direct.contains(&n.id)
                     || keyed
-                    || return_changed
-                    || n.inputs.iter().any(|&(k, _)| affected[k]);
+                    || bus_changed
+                    || n.inputs
+                        .iter()
+                        .any(|&(k, _)| affected[k] || changed_sends[k]);
             }
-            // Protect tracks using a changed shared return, including nested
+            // Protect members and tracks using a changed shared bus, including nested
             // sends. Do not feed these owners back into unrelated detectors.
             for (i, n) in graph.nodes.iter().enumerate().rev() {
                 if !affected[i] {
@@ -225,8 +261,9 @@ pub(super) fn checked_scope(q: &Value, before: &Project, after: &Project) -> Res
                 }
                 for &(source, _) in &n.inputs {
                     let owner = &graph.nodes[source];
-                    if owner.track.is_some() && locked(&owner.id) && shared_return.is_none() {
-                        shared_return = Some((n.id.clone(), owner.id.clone()));
+                    if owner.track.is_some() && locked(&owner.id) && shared_bus.is_none() {
+                        let kind = if n.group { "group" } else { "shared_return" };
+                        shared_bus = Some((kind, n.id.clone(), owner.id.clone()));
                     }
                     affected[source] = true;
                 }
@@ -250,8 +287,8 @@ pub(super) fn checked_scope(q: &Value, before: &Project, after: &Project) -> Res
     if !direct.is_empty() {
         return Err(conflict("track", None, &direct));
     }
-    if let Some((bus, track)) = shared_return {
-        return Err(conflict("shared_return", Some(&bus), &[&track]));
+    if let Some((kind, bus, track)) = shared_bus {
+        return Err(conflict(kind, Some(&bus), &[&track]));
     }
     if let Some(id) = ids[direct_count..].iter().find(|id| locked(id)) {
         return Err(conflict("sidechain", None, &[id]));
@@ -305,6 +342,32 @@ pub(super) fn verify_disk(session: &Session) -> Res<()> {
         return err("state_uncertain");
     }
     Ok(())
+}
+
+fn verify_resources(t: &Transaction, catalog: &mut Catalog) -> Res<Vec<fs::File>> {
+    let (guards, digest) = catalog.freeze_catalog()?;
+    if digest != t.catalog || catalog.catalog_revision() != t.catalog_revision {
+        return err("sound_catalog_drift");
+    }
+    for b in t
+        .project
+        .tracks
+        .iter()
+        .filter_map(|t| t.sound_binding.as_ref())
+    {
+        if !catalog.available(b) {
+            return err("sound_catalog_drift");
+        }
+    }
+    for region in t
+        .project
+        .tracks
+        .iter()
+        .flat_map(|track| &track.audio_regions)
+    {
+        audio_io::verify(region).map_err(|_| "sound_catalog_drift")?;
+    }
+    Ok(guards)
 }
 
 impl Engine {
@@ -469,6 +532,7 @@ impl Engine {
             catalog,
             catalog_revision: self.catalog.catalog_revision(),
             replay: ReplayCache::default(),
+            previews: ReplayCache::default(),
             project,
             revision: 0,
         });
@@ -504,6 +568,7 @@ impl Engine {
         state::bounded_json(&p, false, 8 << 20)?;
         state::bounded_json(&p, true, state::MAX_JSON_BYTES)?;
         t.revision = t.revision.checked_add(1).ok_or("invalid_revision")?;
+        t.previews.discard_previews();
         t.project = p;
         Ok(())
     }
@@ -530,28 +595,7 @@ impl Engine {
         if q["candidate_revision"] != t.revision {
             return err("stale_candidate_revision");
         }
-        let (_guards, digest) = self.catalog.freeze_catalog()?;
-        if digest != t.catalog {
-            return err("sound_catalog_drift");
-        }
-        for b in t
-            .project
-            .tracks
-            .iter()
-            .filter_map(|t| t.sound_binding.as_ref())
-        {
-            if !self.catalog.available(b) {
-                return err("sound_catalog_drift");
-            }
-        }
-        for region in t
-            .project
-            .tracks
-            .iter()
-            .flat_map(|track| &track.audio_regions)
-        {
-            audio_io::verify(region).map_err(|_| "sound_catalog_drift")?;
-        }
+        let _guards = verify_resources(t, &mut self.catalog)?;
         verify_disk(s)?;
         let mut next = t.project.clone();
         let no_op = serde_json::to_vec(&edits::business(&s.project)).unwrap()
@@ -584,6 +628,7 @@ impl Engine {
         }
         let identity = stamp(&mut next, q, id, "commit", no_op)?;
         state::bounded_json(&next, true, state::MAX_JSON_BYTES)?;
+        t.previews.discard_previews();
         t.phase = Phase::Committing;
         if s.write(&next).is_err() {
             t.phase = Phase::Uncertain;

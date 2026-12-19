@@ -26,13 +26,16 @@ struct State {
     block: Vec<Frame>,
     raw: Delay,
     inputs: Vec<Delay>,
-    detector: Option<(Delay, Vec<Frame>)>,
+    key_delays: Vec<Delay>,
+    detectors: Vec<effects::Detector>,
     chain: effects::Chain,
     track: Option<usize>,
 }
 // Vec<Option<State>> reserves the inline slot even for pruned nodes.
 pub(in crate::dsp) const STATE_SLOT: usize = size_of::<Option<State>>();
 pub(in crate::dsp) const EDGE_SLOT: usize = size_of::<Delay>();
+
+pub(in crate::dsp) const KEY_SLOT: usize = EDGE_SLOT + size_of::<effects::Detector>();
 
 pub(super) struct Mixer {
     graph: Graph,
@@ -73,7 +76,19 @@ impl Mixer {
                         block: vec![[0.; 2]; CHUNK_FRAMES],
                         raw: Delay::new(if track.is_some() { n.arrival } else { 0 }),
                         inputs: n.inputs.iter().map(|&(s, _)| edge(s)).collect(),
-                        detector: n.key.map(|s| (edge(s), vec![[0.; 2]; CHUNK_FRAMES])),
+                        key_delays: n
+                            .keys
+                            .iter()
+                            .map(|&(slot, s)| Delay::new(n.key_delay(slot, &g.nodes[s])))
+                            .collect(),
+                        detectors: n
+                            .keys
+                            .iter()
+                            .map(|&(slot, _)| effects::Detector {
+                                slot,
+                                block: vec![[0.; 2]; CHUNK_FRAMES],
+                            })
+                            .collect(),
                         chain,
                         track,
                     }
@@ -86,11 +101,7 @@ impl Mixer {
         let mut rows = Vec::new();
         for (n, state) in self.graph.nodes.iter().zip(&self.states) {
             if n.on_audio_path {
-                let id = if n.track.is_none() && n.id != "master" {
-                    format!("return:{}", n.id)
-                } else {
-                    n.id.clone()
-                };
+                let id = n.node_id();
                 state
                     .as_ref()
                     .unwrap()
@@ -132,10 +143,11 @@ impl Mixer {
                     }
                 }
             }
-            for (&(src, gain), delay) in n.inputs.iter().zip(&mut state.inputs) {
+            for (&(src, ref gain), delay) in n.inputs.iter().zip(&mut state.inputs) {
                 let input = &prev[src].as_ref().unwrap().block;
-                for (y, &x) in block.iter_mut().zip(input) {
+                for (j, (y, &x)) in block.iter_mut().zip(input).enumerate() {
                     let x = delay.step(x);
+                    let gain = gain.at(p, (pos + j).saturating_sub(n.arrival));
                     y[0] += x[0] * gain;
                     y[1] += x[1] * gain;
                 }
@@ -146,14 +158,18 @@ impl Mixer {
                     *sample *= gain;
                 }
             }
-            let key = state.detector.as_mut().map(|(delay, buffer)| {
-                let input = &prev[n.key.unwrap()].as_ref().unwrap().block;
-                for (y, &x) in buffer[..len].iter_mut().zip(input) {
+            for ((&(_, src), delay), detector) in n
+                .keys
+                .iter()
+                .zip(&mut state.key_delays)
+                .zip(&mut state.detectors)
+            {
+                let input = &prev[src].as_ref().unwrap().block;
+                for (y, &x) in detector.block[..len].iter_mut().zip(input) {
                     *y = delay.step(x);
                 }
-                &mut buffer[..len]
-            });
-            state.chain.keyed(block, key)?;
+            }
+            state.chain.keyed(block, &mut state.detectors)?;
             if let Some(id) = state.track {
                 tracks[id].fader(
                     p,
@@ -163,6 +179,13 @@ impl Mixer {
                 );
             } else if n.mix.mute {
                 block.fill([0.; 2]);
+            } else if n.fader.automation.is_some() {
+                let delay = n.arrival + effects::insert_latency(&n.effects);
+                for (j, sample) in block.iter_mut().enumerate() {
+                    let gain = n.fader.at(p, (pos + j).saturating_sub(delay));
+                    sample[0] *= (1. - n.mix.pan.max(0.)) as f32 * gain;
+                    sample[1] *= (1. + n.mix.pan.min(0.)) as f32 * gain;
+                }
             } else {
                 apply_mix(block, &n.mix);
             }
@@ -173,7 +196,7 @@ impl Mixer {
                 let first = (start + n.latency).saturating_sub(pos).min(len);
                 let last = (end + n.latency).saturating_sub(pos).min(len);
                 if last > first {
-                    writers[writer].write(&block[first..last])?;
+                    writers[writer].write(&mut block[first..last])?;
                 }
             }
         }

@@ -18,8 +18,8 @@ use std::{
 };
 
 pub(super) const CHUNK_FRAMES: usize = 8192;
-const MAX_TRACKS: usize = 64;
-pub const MAX_OUTPUTS: usize = MAX_TRACKS + 1;
+pub const MAX_TRACKS: usize = 64;
+pub const MAX_OUTPUTS: usize = MAX_TRACKS + super::routing::MAX_GROUPS + 1;
 const MAX_TAIL_SECONDS: usize = 60;
 const MAX_RENDER_WORK: usize = 1024 * 1024 * 1024;
 const SF2_FRAME_WORK: usize = 4;
@@ -614,6 +614,7 @@ pub fn render_wavs_interruptible(
         (start, end, requested_tail),
         cancel_file,
         None,
+        None,
     )
 }
 
@@ -624,6 +625,7 @@ pub fn render_selected_wavs(
     (start, end, requested_tail): (usize, usize, Option<usize>),
     cancel_file: Option<&Path>,
     track_ids: Option<&std::collections::HashSet<&str>>,
+    master_trim: Option<f32>,
 ) -> Res<RenderResult> {
     let targets: Vec<_> = outputs.iter().map(|&(id, t)| (id, Some(t))).collect();
     render(
@@ -633,6 +635,7 @@ pub fn render_selected_wavs(
         (start, end, requested_tail),
         cancel_file,
         track_ids,
+        master_trim,
     )
 }
 
@@ -644,6 +647,7 @@ pub fn master_true_peak(p: &Project, c: &Catalog) -> Res<f64> {
         c,
         &[("master", None)],
         range(p, &serde_json::Value::Null)?,
+        None,
         None,
         None,
     )?;
@@ -665,6 +669,7 @@ fn render(
     (start, end, requested_tail): (usize, usize, Option<usize>),
     cancel_file: Option<&Path>,
     track_ids: Option<&std::collections::HashSet<&str>>,
+    master_trim: Option<f32>,
 ) -> Res<RenderResult> {
     let check_cancel = || -> Res<()> {
         if cancel_file.is_some_and(Path::exists) {
@@ -692,28 +697,18 @@ fn render(
     }
     let solo = p.tracks.iter().any(|t| t.mix.solo);
     // Solo is evaluated on the whole project before applying the export selection.
-    let feeds_master = |t: &Track| {
-        master.is_some()
-            && (track_ids.is_none() || !p.master.mute)
-            && !t.mix.mute
+    let audible = |t: &Track| {
+        !t.mix.mute
             && (!solo || t.mix.solo)
             && track_ids.is_none_or(|ids| ids.contains(t.track_id.as_str()))
     };
-    let effective_track_count = if p.master.mute {
-        0
-    } else {
-        p.tracks.iter().filter(|t| feeds_master(t)).count()
-    };
+    let feeds_master =
+        |t: &Track| master.is_some() && (track_ids.is_none() || !p.master.mute) && audible(t);
     let mut needed = std::collections::HashSet::new();
-    if let Some(g) = &mut graph {
-        g.select(
+    let live_tracks = if let Some(g) = &mut graph {
+        let count = g.select(
             p.sample_rate,
-            |i| {
-                let t = &p.tracks[i];
-                !t.mix.mute
-                    && (!solo || t.mix.solo)
-                    && track_ids.is_none_or(|ids| ids.contains(t.track_id.as_str()))
-            },
+            |i| audible(&p.tracks[i]),
             &outputs.iter().map(|o| o.0).collect::<Vec<_>>(),
         );
         needed.extend(
@@ -722,7 +717,15 @@ fn render(
                 .filter(|n| n.needed)
                 .filter_map(|n| n.track.map(|i| p.tracks[i].track_id.as_str())),
         );
-    }
+        count
+    } else {
+        p.tracks.iter().filter(|t| audible(t)).count()
+    };
+    let effective_track_count = if master.is_some() && !p.master.mute {
+        live_tracks
+    } else {
+        0
+    };
     let selected = |t: &Track| {
         if modern {
             needed.contains(t.track_id.as_str())
@@ -755,10 +758,26 @@ fn render(
         .flat_map(|g| &g.nodes)
         .filter(|n| n.output.is_some());
     let pdc = output_nodes.clone().map(|n| n.latency).max().unwrap_or(0);
+    // Selection has already pruned muted and detector-only routes. Automation
+    // endpoints are absolute project times, independent of the render start.
+    let automation_tail = graph
+        .iter()
+        .flat_map(|g| &g.nodes)
+        .filter(|n| n.on_audio_path && !n.inputs.is_empty())
+        .flat_map(|n| n.inputs.iter().map(|(_, g)| g).chain([&n.fader]))
+        .filter_map(|g| g.automation.as_ref()?.points.last())
+        .map(|point| {
+            p.timeline
+                .beat_to_sample(point.beat, p.sample_rate)
+                .saturating_sub(end)
+        })
+        .max()
+        .unwrap_or(0);
     let natural_tail = output_nodes
         .map(|n| n.tail)
         .max()
-        .unwrap_or(stem_tail.max(master_tail));
+        .unwrap_or(stem_tail.max(master_tail))
+        .max(automation_tail);
     let tail = requested_tail
         .unwrap_or(natural_tail)
         .min(p.sample_rate as usize * MAX_TAIL_SECONDS);
@@ -802,7 +821,13 @@ fn render(
                 0
             };
             let cost = bus
-                + usize::from(n.key.is_some())
+                + n.keys.len()
+                + (n.inputs
+                    .iter()
+                    .filter(|(_, g)| g.automation.is_some())
+                    .count()
+                    + usize::from(n.fader.automation.is_some()))
+                    * (1 + p.timeline.tempo_map.len())
                 + usize::from(n.output.is_some())
                 + 2 * usize::from(n.latency > n.arrival)
                 + if n.id == "master" { 0 } else { n.inputs.len() }
@@ -1017,6 +1042,7 @@ fn render(
                 p.sample_rate,
                 output_frames,
                 modern || master == Some(i),
+                if master == Some(i) { master_trim } else { None },
             )
         })
         .collect::<Res<_>>()?;
@@ -1075,23 +1101,23 @@ fn render(
             } else {
                 group.iter_mut().zip(&mut scratch).try_for_each(render)?;
             }
-            for (track, scratch) in group.iter().zip(&scratch) {
+            for (track, scratch) in group.iter().zip(&mut scratch) {
                 if track.silent_block {
                     continue;
                 }
-                let block = &scratch[..len];
+                let block = &mut scratch[..len];
                 if let Some(mixer) = &mut mixer {
                     mixer.source(track.node.unwrap(), block);
                     continue;
                 }
                 if track.audible {
-                    for (m, s) in mix.iter_mut().zip(block) {
+                    for (m, s) in mix.iter_mut().zip(block.iter()) {
                         m[0] += s[0];
                         m[1] += s[1];
                     }
                 }
                 if let Some(stem) = track.stem {
-                    writers[stem].write(&block[crop..])?;
+                    writers[stem].write(&mut block[crop..])?;
                 }
             }
         }
@@ -1108,7 +1134,7 @@ fn render(
                 master_effects.limit_output(mix)?;
             }
             audio_io::validate_samples(mix)?;
-            writers[master].write(&mix[crop..])?;
+            writers[master].write(&mut mix[crop..])?;
         }
     }
 
@@ -1118,12 +1144,13 @@ fn render(
         .map(audio_io::Wav::finish)
         .collect::<Res<Vec<_>>>()?;
     check_cancel()?;
-    let mut metrics = Vec::with_capacity(staged.len());
-    for (stage, meter) in staged {
-        if let Some(stage) = stage {
-            stage.publish().map_err(|_| "export_failed")?;
-        }
-        metrics.push(meter);
+    let (stages, metrics): (Vec<_>, Vec<_>) = staged.into_iter().unzip();
+    // Single-file exports keep their existing atomic replacement semantics.
+    if stages.len() > 1 {
+        state::publish_bundle(stages.into_iter().flatten().collect())
+            .map_err(|_| "export_failed")?;
+    } else if let Some(stage) = stages.into_iter().flatten().next() {
+        stage.publish().map_err(|_| "export_failed")?;
     }
     Ok(RenderResult {
         gr_stats: mixer

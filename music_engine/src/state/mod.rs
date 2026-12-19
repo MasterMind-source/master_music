@@ -138,19 +138,71 @@ pub fn read_json<T: serde::de::DeserializeOwned>(file: &File, error: &str) -> Re
 pub fn read_project(path: &Path, missing: &str) -> Res<Project> {
     let file = regular_file(path).map_err(|_| missing)?;
     let bytes = read_json_bytes(&file, "invalid_project")?;
-    let project: Project = serde_json::from_slice(&bytes).map_err(|_| {
+    let mut project: Project = serde_json::from_slice(&bytes).map_err(|_| {
         // Future layouts may fail strict deserialization before Project::validate.
         #[derive(serde::Deserialize)]
         struct Header {
             schema_version: serde_json::Value,
         }
+        #[derive(serde::Deserialize)]
+        struct Routing {
+            tracks: Vec<Output>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Output {
+            output_bus: Option<serde_json::Value>,
+        }
         match serde_json::from_slice::<Header>(&bytes) {
             Ok(h) if schema(Some(&h.schema_version), "").is_err() => "unsupported_schema_version",
+            Ok(h)
+                if serde_json::from_slice::<Routing>(&bytes).is_ok_and(|r| {
+                    r.tracks
+                        .iter()
+                        .any(|t| t.output_bus.as_ref().is_some_and(|id| !id.is_string()))
+                }) =>
+            {
+                if h.schema_version == "1.0" {
+                    "unsupported_mix_buses"
+                } else {
+                    "invalid_output_bus"
+                }
+            }
+            Ok(h)
+                if serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|v| {
+                    v["tracks"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .chain([&v["master"]])
+                        .flat_map(|t| t["effects"].as_array().into_iter().flatten())
+                        .any(|fx| {
+                            fx.get("spatial_mode").is_some_and(|m| !m.is_string())
+                                || fx["parameters"].get("spatial_mode").is_some()
+                        })
+                }) =>
+            {
+                if h.schema_version == "1.0" {
+                    "effect_requires_schema_2"
+                } else {
+                    "effect_parameter_invalid"
+                }
+            }
             _ => "invalid_project",
         }
     })?;
     project.validate()?;
     crate::protocol::transactions::verify_stamp(&project)?;
+    if project.commit_identity.is_none()
+        && (project.uses_mix_v025()
+            || project.mix_buses.as_ref().is_some_and(|b| {
+                b.get("groups").is_some()
+                    || b.get("send_automation").is_some()
+                    || b["master"].get("gain_automation").is_some()
+            }))
+    {
+        project.omit_empty_extensions();
+        project.refresh_version();
+    }
     Ok(project)
 }
 
@@ -304,6 +356,36 @@ impl Target {
         Ok(target)
     }
 
+    // Keep the old inode reachable until every bundle member is durable.
+    // Use the pinned parent for both backup and rollback, just like publish.
+    fn backup(&self) -> Res<Option<CString>> {
+        let fd = self.parent.as_raw_fd();
+        let backup = c_name(OsStr::new(&format!(".hme-{}.bak", unique())))?;
+        if unsafe { libc::linkat(fd, self.name.as_ptr(), fd, backup.as_ptr(), 0) } == 0 {
+            Ok(Some(backup))
+        } else if std::io::Error::last_os_error().kind() == std::io::ErrorKind::NotFound {
+            Ok(None)
+        } else {
+            err("atomic_backup_failed")
+        }
+    }
+
+    fn finish_backup(&self, backup: Option<CString>, restore: bool) {
+        let fd = self.parent.as_raw_fd();
+        match (restore, backup) {
+            (true, Some(name)) => unsafe {
+                libc::renameat(fd, name.as_ptr(), fd, self.name.as_ptr());
+            },
+            (true, None) => unsafe {
+                libc::unlinkat(fd, self.name.as_ptr(), 0);
+            },
+            (false, Some(name)) => unsafe {
+                libc::unlinkat(fd, name.as_ptr(), 0);
+            },
+            (false, None) => (),
+        }
+    }
+
     pub fn stage(&self) -> Res<(Stage<'_>, File)> {
         self.stage_with_open_error(|_| "atomic_open_failed".into())
     }
@@ -377,6 +459,48 @@ impl Drop for Stage<'_> {
             unsafe { libc::unlinkat(self.target.parent.as_raw_fd(), self.name.as_ptr(), 0) };
         }
     }
+}
+
+/// A later rename or sync failure must also roll back earlier WAVs.
+/// A sync error occurs *after* the failing member has been renamed.
+pub fn publish_bundle(stages: Vec<Stage<'_>>) -> Res<()> {
+    let mut backups = Vec::with_capacity(stages.len());
+    // Preflight all replacements before publishing the first file.
+    let mut published = 0;
+    let result = (|| {
+        for stage in &stages {
+            backups.push((stage.target, stage.target.backup()?));
+        }
+        for stage in stages {
+            let result = stage.publish();
+            if result.is_ok() || result.as_ref().is_err_and(|code| code == DIR_SYNC_FAILED) {
+                published += 1;
+            }
+            result?;
+        }
+        Ok(())
+    })();
+    for (i, (target, backup)) in backups.into_iter().enumerate().rev() {
+        target.finish_backup(backup, result.is_err() && i < published);
+    }
+    result
+}
+
+#[test]
+fn bundle_sync_failure_restores_previous_files_and_removes_new_members() {
+    let dir = tempfile::tempdir().unwrap();
+    let master = dir.path().join("master.wav");
+    fs::write(&master, b"previous").unwrap();
+    let targets = ["master.wav", "member.wav", "group_mix.wav"]
+        .map(|name| Target::artifact(&dir.path().join(name), &[], false).unwrap());
+    let stages = targets
+        .iter()
+        .map(|target| target.stage().unwrap().0)
+        .collect();
+    SYNC_FAILURE.set(3);
+    assert_eq!(publish_bundle(stages).unwrap_err(), DIR_SYNC_FAILED);
+    assert_eq!(fs::read(master).unwrap(), b"previous");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 }
 
 #[cfg(test)]

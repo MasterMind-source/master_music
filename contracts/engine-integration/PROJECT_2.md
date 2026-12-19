@@ -10,6 +10,10 @@
 ```
 `mix_buses` 以稳定 `track_id` / `bus_id` 连接 Send、Return 和侧链，`master` 为既有主总线的扩展，`dsp` 保存算法与参数版本。统一无环图，稳定求和，全路径 PDC，未选侧链仅供检测，返回尾音计入截断报告，状态总预算 128 MiB。
 
+## 混音特性与最低应用版本
+
+[混音扩展 0.2.5](MIX_V025.md) 保持 Schema 2.0，增加可选的 `tracks[].output_bus`、`mix_buses.groups[]`、`mix_buses.send_automation[]` 和 `mix_buses.master.gain_automation` 等字段。使用扩展前核对 `mix_v025_bus_auto_v1`。根 `minimum_app_version` 按全工程最高特性要求推导，使用这些持久化特性时为 `"0.2.5"`。旧工程不补空列表或默认模式。
+
 ## 迁移边界
 
 1. 读取磁盘工程或原生 checkpoint 时，先验证版本和字段。未知版本返回 `unsupported_schema_version`，不改变当前工程。Integration 仅为旧提供方保留无版本快照的读取能力。

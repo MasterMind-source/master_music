@@ -66,3 +66,25 @@ list, including when empty. The main view uses null transaction fields.
   even when bypassed. Check `discover().desktop_edit.saturation_fx_v1`.
   Schema 1.0 rejects this insert. Master Music 0.2.0 rejects the unknown
   effect on open and must leave the project intact.
+
+### Candidate Master audition
+
+Check both `mix_v025_bus_auto_v1` flags in
+[the 0.2.5 contract](../contracts/engine-integration/MIX_V025.md).
+To enable `txn_preview_render`, the host launches the engine with
+`MUSIC_TASK_ID`, `MUSIC_SESSION_GENERATION` and `HME_TXN_PREVIEW_DIR`.
+The last variable names an existing private temporary directory dedicated to
+that session. The host must own the stdio pipe exclusively and keep raw
+requests from tools and other untrusted clients off it. Ordinary dispatch
+and nested batches reject audition. JSON fields cannot opt in or set a path.
+
+Resolve `artifact` relative to that directory. Retry with the entire original
+request, including `request_id`. The engine rechecks the candidate and WAV
+digest before replay and removes previews on edits, commit or abort.
+The host can remove the session directory after the engine exits.
+
+For Master WAVs, bundles and auditions, apply `suggested_master_trim_db`
+only by issuing a new render with that value as `master_trim_db`. Check the
+new true peak. This output trim leaves stems and the candidate unchanged.
+With `verify_true_peak_before_commit: true`, commit meters the original
+candidate with its full natural tail.

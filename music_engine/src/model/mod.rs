@@ -2,6 +2,7 @@ pub mod automation;
 pub mod clips;
 pub mod midi;
 pub mod timeline;
+mod version;
 use crate::dsp::effects::Effect;
 pub use midi::PitchBendEvent;
 use serde::{Deserialize, Serialize};
@@ -134,6 +135,8 @@ impl AudioRegion {
 #[serde(deny_unknown_fields)]
 pub struct Track {
     pub track_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_bus: Option<String>,
     pub name: String,
     pub kind: String,
     pub mix: Mix,
@@ -156,6 +159,7 @@ impl Track {
     pub fn new(id: String, name: String, kind: String) -> Self {
         Self {
             track_id: id,
+            output_bus: None,
             name,
             kind,
             mix: Mix::default(),
@@ -255,48 +259,6 @@ pub fn schema(value: Option<&Value>, default: &str) -> Res<String> {
     }
 }
 impl Project {
-    pub fn required_version(&self) -> Option<&'static str> {
-        if self.tracks.iter().any(|t| t.mix.input_trim_db.is_some()) {
-            return Some("0.2.2");
-        }
-        let mut version = None;
-        let mut check = |id: &str, blend: bool| match crate::dsp::effects::canonical(id) {
-            "compressor" if blend => version = Some("0.2.2"),
-            "saturation" if version.is_none() => version = Some("0.2.1"),
-            _ => {}
-        };
-        for e in self
-            .tracks
-            .iter()
-            .flat_map(|t| &t.effects)
-            .chain(&self.master.effects)
-        {
-            check(&e.effect_id, e.parameters.contains_key("blend"));
-        }
-        if let Some(buses) = &self.mix_buses {
-            for e in buses["returns"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .flat_map(|bus| bus["effects"].as_array().into_iter().flatten())
-            {
-                check(
-                    e["effect_id"].as_str().unwrap_or_default(),
-                    e["parameters"].get("blend").is_some(),
-                );
-            }
-        }
-        version
-    }
-
-    // Earlier releases had no serialized version marker, including saturation.
-    pub fn refresh_version(&mut self) {
-        self.minimum_app_version = self
-            .required_version()
-            .filter(|v| *v == "0.2.2")
-            .map(str::to_owned);
-    }
-
     pub fn track(&self, id: &str) -> Res<&Track> {
         self.tracks
             .iter()
@@ -309,11 +271,45 @@ impl Project {
             .find(|t| t.track_id == id)
             .ok_or("track_missing".into())
     }
+    pub(crate) fn omit_empty_extensions(&mut self) {
+        if let Some(Value::Object(buses)) = &mut self.mix_buses {
+            let mut cleared = false;
+            for k in ["groups", "send_automation"] {
+                if buses
+                    .get(k)
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty)
+                {
+                    buses.remove(k);
+                    cleared = true;
+                }
+            }
+            if let Some(Value::Object(master)) = buses.get_mut("master") {
+                if master
+                    .get("gain_automation")
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty)
+                {
+                    master.remove("gain_automation");
+                    if master.is_empty() {
+                        buses.remove("master");
+                    }
+                    cleared = true;
+                }
+            }
+            if cleared && buses.is_empty() {
+                self.mix_buses = None;
+            }
+        }
+    }
+
     pub fn validate(&self) -> Res<()> {
         if !matches!(self.schema_version.as_str(), "1.0" | "2.0") {
             return err("unsupported_schema_version");
         }
-        if self.schema_version == "1.0" && self.mix_buses.is_some() {
+        let has_routing =
+            self.mix_buses.is_some() || self.tracks.iter().any(|t| t.output_bus.is_some());
+        if self.schema_version == "1.0" && has_routing {
             return err("unsupported_mix_buses");
         }
         if self.session_id.is_empty() || !(8000..=192000).contains(&self.sample_rate) {
@@ -475,7 +471,14 @@ impl Project {
                 }
             }
         }
-        if self.mix_buses.is_some() {
+        if self
+            .mix_buses
+            .as_ref()
+            .is_some_and(|b| b.get("groups").is_some())
+            || self.uses_mix_v025()
+        {
+            crate::dsp::routing::Graph::validate_edit(self)?;
+        } else if has_routing {
             crate::dsp::routing::Graph::build(self)?;
         }
         Ok(())

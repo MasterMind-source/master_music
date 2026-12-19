@@ -78,6 +78,7 @@ fn main() {
             std::process::exit(1)
         }
     };
+    let preview_host = protocol::PreviewHost::from_env();
     let stdin = io::stdin();
     let mut stdout = io::BufWriter::new(io::stdout().lock());
     let mut input = stdin.lock();
@@ -90,7 +91,10 @@ fn main() {
                     continue;
                 }
                 match serde_json::from_slice(&line) {
-                    Ok(q) => engine.handle(q),
+                    Ok(q) => match &preview_host {
+                        Some(host) => host.handle(&mut engine, q),
+                        None => engine.handle(q),
+                    },
                     Err(_) => protocol::failure(&serde_json::Value::Null, "invalid_request"),
                 }
             }

@@ -1,4 +1,5 @@
 //! Declarative project normalization is shared by JSONL and the stateless CLI.
+use super::effect;
 use crate::{
     dsp::{audio_io, effects::Effect},
     model::*,
@@ -27,12 +28,32 @@ fn mix(value: &Value, old: &Mix) -> Res<Mix> {
     merge_object(&mut v, value)?;
     serde_json::from_value(v).map_err(|_| "invalid_mix".into())
 }
+fn output_bus(value: &Value, modern: bool) -> Res<Option<String>> {
+    if !modern {
+        return err("unsupported_mix_buses");
+    }
+    match value {
+        Value::Null => Ok(None),
+        Value::String(id) => Ok(Some(id.clone())),
+        _ => err("invalid_output_bus"),
+    }
+}
+
 // Declarative inserts accept partial overrides and expand them to full defaults.
-fn chain(v: &Value) -> Res<Vec<Effect>> {
-    v.as_array()
-        .ok_or("invalid_effects")?
+fn chain(v: &Value, modern: bool, strict: bool) -> Res<Vec<Effect>> {
+    let entries = v.as_array().ok_or("invalid_effects")?;
+    if !modern && entries.iter().any(|e| e.get("spatial_mode").is_some()) {
+        return err("effect_requires_schema_2");
+    }
+    entries
         .iter()
-        .map(Effect::from_value)
+        .map(|e| {
+            if strict || e.get("spatial_mode").is_some() {
+                Effect::insert_value(e)
+            } else {
+                Effect::from_value(e)
+            }
+        })
         .collect()
 }
 pub fn dump(p: &Project) -> Value {
@@ -148,8 +169,32 @@ pub fn apply(
     if mode == "replace" {
         p.schema_version = version;
     }
+    if mode == "merge" {
+        effect::check_replacements(old, input, &input["mix_buses"])?;
+    }
     if let Some(slots) = input.get("mix_buses") {
+        if p.schema_version != "2.0" {
+            return err("unsupported_mix_buses");
+        }
         p.mix_buses = Some(slots.clone());
+        if mode == "merge" {
+            if let Some(previous) = old.mix_buses.as_ref() {
+                for key in ["sidechains", "send_automation"] {
+                    if slots.is_object()
+                        && slots.get(key).is_none()
+                        && previous.get(key).is_some()
+                        && (key == "send_automation"
+                            || previous[key].as_array().is_some_and(|edges| {
+                                edges.iter().any(|e| e.get("target_slot").is_some())
+                            }))
+                    {
+                        p.mix_buses.as_mut().unwrap()[key] = previous[key].clone();
+                    }
+                }
+                prune_send_curves(&mut p, slots);
+            }
+        }
+        p.omit_empty_extensions();
     }
     if input.get("name").is_some() {
         p.name = string(input, "name")?.into();
@@ -174,7 +219,7 @@ pub fn apply(
         let fx = v.as_object_mut().ok_or("invalid_mix")?.remove("effects");
         p.master.mix = mix(&v, &p.master.mix)?;
         if let Some(fx) = fx {
-            p.master.effects = chain(&fx)?;
+            p.master.effects = chain(&fx, p.schema_version == "2.0", false)?;
         }
     }
     catalog.refresh()?;
@@ -225,6 +270,7 @@ pub fn apply(
                     "name",
                     "kind",
                     "role",
+                    "output_bus",
                     "mix",
                     "sound_binding",
                     "sound",
@@ -269,11 +315,14 @@ pub fn apply(
             if let Some(role) = v.get("role") {
                 t.role = role.as_str().ok_or("invalid_role")?.into();
             }
+            if let Some(bus) = v.get("output_bus") {
+                t.output_bus = output_bus(bus, p.schema_version == "2.0")?;
+            }
             if let Some(m) = v.get("mix") {
                 t.mix = mix(m, &t.mix)?;
             }
             if let Some(e) = v.get("effects") {
-                t.effects = chain(e)?;
+                t.effects = chain(e, p.schema_version == "2.0", false)?;
             }
             if let Some(a) = v.get("automation") {
                 t.automation =
@@ -467,11 +516,13 @@ pub fn apply(
         }
     }
     p.refresh_version();
-    if input
-        .get("minimum_app_version")
-        .is_some_and(|v| v != "0.2.2" || p.minimum_app_version.is_none())
-    {
-        return err("unsupported_app_version");
+    if let Some(declared) = input.get("minimum_app_version") {
+        if p.minimum_app_version
+            .as_deref()
+            .is_none_or(|expected| declared != expected)
+        {
+            return err("unsupported_app_version");
+        }
     }
     p.validate()?;
     Ok(p)
@@ -490,39 +541,41 @@ pub fn load(path: &Path, c: &mut Catalog) -> Res<Project> {
     )
 }
 
-pub(super) fn change_effect(chain: &mut Vec<Effect>, op: &str, q: &Value) -> Res<Value> {
-    let id = crate::dsp::effects::canonical(string(q, "effect_id")?);
-    let idx = chain.iter().position(|e| e.effect_id == id);
-    if op == "effect_remove" {
-        chain.remove(idx.ok_or("effect_missing")?);
-        return Ok(json!({"removed":true,"effect_id":id}));
+// A supplied automation list must validate in its entirety. Only inherited
+// curves are pruned when their send disappears, regardless of send order.
+fn prune_send_curves(p: &mut Project, patch: &Value) {
+    if patch.get("send_automation").is_some() {
+        return;
     }
-    if op == "effect_attach" {
-        if idx.is_some() {
-            return err("effect_already_attached");
-        }
-        chain.push(crate::dsp::effects::Effect::from_value(q)?);
-    } else {
-        let e = &mut chain[idx.ok_or("effect_missing")?];
-        if q.get("bypassed").is_some() {
-            e.bypassed = boolean(q, "bypassed", false)?;
-        }
-        if q.get("parameter").is_some() {
-            e.set(
-                string(q, "parameter")?,
-                number(q, "value", "effect_parameter_range")?,
-            )?;
-        }
-        if let Some(params) = q.get("parameters") {
-            for (k, v) in params.as_object().ok_or("effect_parameter_invalid")? {
-                e.set(k, v.as_f64().ok_or("effect_parameter_range")?)?;
-            }
-        }
+    let Some(buses) = p.mix_buses.as_mut() else {
+        return;
+    };
+    let sends: HashSet<_> = patch["sends"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|s| {
+            (
+                s.get("track_id").unwrap_or(&s["source_id"]).as_str(),
+                s["bus_id"].as_str(),
+            )
+        })
+        .collect();
+    if let Some(lanes) = buses
+        .get_mut("send_automation")
+        .and_then(Value::as_array_mut)
+    {
+        lanes.retain(|lane| sends.contains(&(lane["source_id"].as_str(), lane["bus_id"].as_str())));
     }
-    Ok(json!({"effect":chain.iter().find(|e|e.effect_id==id).unwrap()}))
 }
 
-fn patch_bus(v: &Value, m: &mut Mix, fx: &mut Vec<Effect>) -> Res<Value> {
+fn patch_bus(
+    v: &Value,
+    m: &mut Mix,
+    fx: &mut Vec<Effect>,
+    id: &str,
+    modern: bool,
+) -> Res<(Value, Option<usize>)> {
     let mut fields = v.clone();
     let obj = fields.as_object_mut().ok_or("invalid_mix")?;
     let chain_value = obj.remove("effects");
@@ -538,43 +591,72 @@ fn patch_bus(v: &Value, m: &mut Mix, fx: &mut Vec<Effect>) -> Res<Value> {
         if effect.is_some() {
             return err("invalid_effects");
         }
-        *fx = chain_value
-            .as_array()
-            .ok_or("invalid_effects")?
-            .iter()
-            .map(Effect::insert_value)
-            .collect::<Res<_>>()?;
+        *fx = chain(&chain_value, modern, true)?;
     }
+    let mut removed = None;
     let mut receipt = if let Some(e) = effect {
-        allowed(&e, &["action", "effect_id", "parameters", "bypassed"])?;
+        allowed(
+            &e,
+            &[
+                "action",
+                "effect_id",
+                "parameters",
+                "bypassed",
+                "spatial_mode",
+                "slot",
+            ],
+        )?;
         let op = match string(&e, "action")? {
             "attach" => "effect_attach",
             "set" => "effect_set",
             "remove" => "effect_remove",
             _ => return err("invalid_effect_action"),
         };
-        change_effect(fx, op, &e)?
+        let (receipt, slot) = effect::change(fx, op, &e, id, modern)?;
+        removed = (op == "effect_remove").then_some(slot);
+        receipt
     } else {
         json!({})
     };
     receipt["mix"] = m.public();
-    Ok(receipt)
+    Ok((receipt, removed))
 }
 
 pub(super) fn composite(p: &mut Project, patch: &Value) -> Res<Value> {
     allowed(
         patch,
-        &["tracks", "master", "sends", "returns", "sidechains", "dsp"],
+        &[
+            "tracks",
+            "master",
+            "groups",
+            "sends",
+            "send_automation",
+            "returns",
+            "sidechains",
+            "dsp",
+        ],
     )?;
     let mut seen = HashSet::new();
     let mut results = vec![];
+    effect::check_replacements(p, patch, patch)?;
+    let modern = p.schema_version == "2.0";
     if let Some(tracks) = patch.get("tracks") {
         for v in tracks
             .as_array()
             .filter(|tracks| tracks.len() <= 64)
             .ok_or("invalid_tracks")?
         {
-            allowed(v, &["track_id", "mix", "effects", "effect", "automation"])?;
+            allowed(
+                v,
+                &[
+                    "track_id",
+                    "output_bus",
+                    "mix",
+                    "effects",
+                    "effect",
+                    "automation",
+                ],
+            )?;
             let id = string(v, "track_id")?;
             if !seen.insert(id) {
                 return err("track_id_conflict");
@@ -583,20 +665,55 @@ pub(super) fn composite(p: &mut Project, patch: &Value) -> Res<Value> {
             let mut fields = v.clone();
             let obj = fields.as_object_mut().unwrap();
             obj.remove("track_id");
+            if let Some(bus) = obj.remove("output_bus") {
+                t.output_bus = output_bus(&bus, modern)?;
+            }
             if let Some(a) = obj.remove("automation") {
                 automation::merge(t, &a)?;
             }
-            let mut result = patch_bus(&fields, &mut t.mix, &mut t.effects)?;
+            let (mut result, removed) = patch_bus(&fields, &mut t.mix, &mut t.effects, id, modern)?;
             result["track_id"] = json!(id);
             result["automation_summary"] = automation::summary(&t.automation);
+            if let Some(slot) = removed {
+                let has_compressor = t.effects.iter().any(|e| e.effect_id == "compressor");
+                effect::removed(p, id, slot, has_compressor);
+            }
             results.push(result);
         }
     }
     let mut out = json!({"tracks":results});
     if let Some(master) = patch.get("master") {
-        out["master"] = patch_bus(master, &mut p.master.mix, &mut p.master.effects)?;
+        let mut fields = master.clone();
+        if let Some(lane) = fields
+            .as_object_mut()
+            .and_then(|m| m.remove("gain_automation"))
+        {
+            if !modern {
+                return err("unsupported_mix_buses");
+            }
+            p.mix_buses.get_or_insert_with(|| json!({}))["master"]["gain_automation"] = lane;
+        }
+        let (result, removed) = patch_bus(
+            &fields,
+            &mut p.master.mix,
+            &mut p.master.effects,
+            "master",
+            modern,
+        )?;
+        if let Some(slot) = removed {
+            let has_compressor = p.master.effects.iter().any(|e| e.effect_id == "compressor");
+            effect::removed(p, "master", slot, has_compressor);
+        }
+        out["master"] = result;
     }
-    for k in ["sends", "returns", "sidechains", "dsp"] {
+    for k in [
+        "groups",
+        "sends",
+        "send_automation",
+        "returns",
+        "sidechains",
+        "dsp",
+    ] {
         if let Some(value) = patch.get(k) {
             if p.schema_version != "2.0" {
                 return err("unsupported_mix_buses");
@@ -605,6 +722,10 @@ pub(super) fn composite(p: &mut Project, patch: &Value) -> Res<Value> {
         }
     }
     if p.schema_version == "2.0" {
+        if patch.get("sends").is_some() {
+            prune_send_curves(p, patch);
+        }
+        p.omit_empty_extensions();
         crate::dsp::routing::Graph::validate_edit(p)?;
     } else {
         let bytes = p

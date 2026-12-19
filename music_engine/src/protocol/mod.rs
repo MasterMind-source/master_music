@@ -1,5 +1,6 @@
 pub mod bundle;
 mod edits;
+mod effect;
 #[cfg(test)]
 mod merge_tests;
 pub mod project;
@@ -17,8 +18,10 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
+pub use transactions::PreviewHost;
 const CACHE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_BATCH_STEPS: usize = 1024;
+const MIX_V025_CAPABILITY: &str = "mix_v025_bus_auto_v1";
 static BATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -38,6 +41,7 @@ impl RequestKey {
     }
 }
 struct Cached {
+    preview: Option<tempfile::TempPath>,
     digest: String,
     response: Vec<u8>,
     bytes: usize,
@@ -48,6 +52,48 @@ struct ReplayCache {
     responses: HashMap<RequestKey, Cached>,
     bytes: usize,
     order: VecDeque<RequestKey>,
+}
+
+impl ReplayCache {
+    fn cache_response(
+        &mut self,
+        key: RequestKey,
+        digest: String,
+        response: Vec<u8>,
+        preview: Option<tempfile::TempPath>,
+    ) {
+        // Two owned keys, serialized response capacity and a conservative per-entry overhead.
+        let bytes = response.capacity() + digest.capacity() + 2 * key.memory() + 512;
+        if bytes > CACHE_BYTES {
+            return;
+        }
+        if let Some(old) = self.responses.remove(&key) {
+            self.bytes -= old.bytes;
+            self.order.retain(|k| k != &key);
+        }
+        while self.order.len() >= 4096 || self.bytes + bytes > CACHE_BYTES {
+            if let Some(old) = self
+                .order
+                .pop_front()
+                .and_then(|key| self.responses.remove(&key))
+            {
+                self.bytes -= old.bytes;
+            } else {
+                break;
+            }
+        }
+        self.bytes += bytes;
+        self.order.push_back(key.clone());
+        self.responses.insert(
+            key,
+            Cached {
+                preview,
+                digest,
+                response,
+                bytes,
+            },
+        );
+    }
 }
 
 pub struct Engine {
@@ -122,6 +168,46 @@ fn export_track_ids<'a>(p: &Project, q: &'a Value) -> Res<Option<HashSet<&'a str
         p.track(id)?;
     }
     Ok(Some(selected))
+}
+
+fn master_trim(q: &Value) -> Res<Option<f32>> {
+    let db = optional_num(q, "master_trim_db", 0., "invalid_master_trim_db")?;
+    if !(-120. ..=0.).contains(&db) {
+        return err("invalid_master_trim_db");
+    }
+    Ok((db != 0.).then(|| 10f64.powf(db / 20.) as f32))
+}
+
+fn suggest_master_trim(result: &mut Value) {
+    let peak = result["ebu_r128"]["true_peak_dbtp"]
+        .as_f64()
+        .or_else(|| result["master"]["metrics"]["ebu_r128"]["true_peak_dbtp"].as_f64());
+    if let Some(p) = peak.filter(|p| p.is_finite() && *p >= -0.3) {
+        result["suggested_master_trim_db"] = json!(-0.4 - p);
+    }
+}
+
+fn wav_result(
+    rendered: renderer::RenderResult,
+    artifact: &str,
+    content: usize,
+    master: bool,
+) -> Value {
+    let mut result =
+        json!({"artifact":artifact,"content_samples":content,"tail_samples":rendered.tail_samples});
+    if !rendered.metrics[0].ebu.is_null() {
+        result["ebu_r128"] = rendered.metrics[0].ebu.clone();
+    }
+    if master {
+        suggest_master_trim(&mut result);
+    }
+    if !rendered.gr_stats.is_empty() {
+        result["gr_stats"] = Value::Array(rendered.gr_stats);
+    }
+    if rendered.tail_truncated {
+        result["tail_truncated"] = json!(true);
+    }
+    result
 }
 
 fn export_cancel_file(q: &Value) -> Res<Option<PathBuf>> {
@@ -332,6 +418,11 @@ impl Engine {
         })
     }
     pub fn handle(&mut self, q: Value) -> Value {
+        // Reject the entire batch before a preceding step can run, abort the
+        // transaction, or consult a committed replay entry.
+        if transactions::contains_preview(&q) {
+            return failure(&q, "candidate_operation_forbidden");
+        }
         // Live metadata stays outside cached results and durable commit receipts.
         let publish_groups = matches!(
             q["op"].as_str(),
@@ -370,6 +461,14 @@ impl Engine {
             }
             let session = self.session.as_ref().map(|s| &s.project.session_id);
             let key = RequestKey::Mix(json!([session, q["operation_id"]]).to_string());
+            if self.staging
+                && self
+                    .transaction
+                    .as_ref()
+                    .is_some_and(|t| t.previews.responses.contains_key(&key))
+            {
+                return failure(&q, "request_id_payload_mismatch");
+            }
             let mut request = q;
             let transport = request["request_id"].take();
             let mut response = self.handle_key(request, Some(key));
@@ -452,44 +551,11 @@ impl Engine {
             });
         if let Some(key) = key {
             self.active.remove(&key);
-            self.cache_response(key, digest, encoded);
+            self.replay.cache_response(key, digest, encoded, None);
         }
         response
     }
 
-    fn cache_response(&mut self, key: RequestKey, digest: String, response: Vec<u8>) {
-        // Two owned keys, serialized response capacity and a conservative per-entry overhead.
-        let bytes = response.capacity() + digest.capacity() + 2 * key.memory() + 512;
-        if bytes > CACHE_BYTES {
-            return;
-        }
-        if let Some(old) = self.replay.responses.remove(&key) {
-            self.replay.bytes -= old.bytes;
-            self.replay.order.retain(|k| k != &key);
-        }
-        while self.replay.order.len() >= 4096 || self.replay.bytes + bytes > CACHE_BYTES {
-            if let Some(old) = self
-                .replay
-                .order
-                .pop_front()
-                .and_then(|key| self.replay.responses.remove(&key))
-            {
-                self.replay.bytes -= old.bytes;
-            } else {
-                break;
-            }
-        }
-        self.replay.bytes += bytes;
-        self.replay.order.push_back(key.clone());
-        self.replay.responses.insert(
-            key,
-            Cached {
-                digest,
-                response,
-                bytes,
-            },
-        );
-    }
     fn project(&self) -> Res<&Project> {
         if self.staging {
             return Ok(&self.transaction.as_ref().ok_or("invalid_txn_id")?.project);
@@ -549,6 +615,9 @@ impl Engine {
         let playback = clips::playback(p);
         let tracks: Vec<_> = playback.tracks.iter().zip(&p.tracks).map(|(t,source)| {
             let mut track = json!({"track_id":t.track_id,"name":t.name,"kind":t.kind,"mix":t.mix.public()});
+            if let Some(bus) = &t.output_bus {
+                track["output_bus"] = json!(bus);
+            }
             if !t.role.is_empty() {
                 track["role"] = json!(t.role);
             }
@@ -630,7 +699,18 @@ impl Engine {
             let mut diagnostics = diagnostics;
             diagnostics.extend(p.tracks.iter().filter(|t| t.sound_binding.as_ref().is_some_and(|b| !self.catalog.available(b))).map(|t|json!({"track_id":t.track_id,"code":"missing_dependency","availability":"missing_dependency"})));
             v["resource_diagnostics"] = json!(diagnostics);
-            v["routing"] = json!({"master_bus":"Master","track_outputs":p.tracks.iter().map(|t|json!({"track_id":t.track_id,"destination":"Master"})).collect::<Vec<_>>()});
+            let outputs = p
+                .tracks
+                .iter()
+                .map(|t| {
+                    let destination = t
+                        .output_bus
+                        .as_ref()
+                        .map_or_else(|| "Master".into(), |id| format!("group:{id}"));
+                    json!({"track_id":t.track_id, "destination":destination})
+                })
+                .collect::<Vec<_>>();
+            v["routing"] = json!({"master_bus":"Master","track_outputs":outputs});
             v["lock"] = json!("held");
         }
         Ok(v)
@@ -638,7 +718,20 @@ impl Engine {
     fn discover(&mut self) -> Res<Value> {
         self.catalog.refresh()?;
         let capabilities: Value = serde_json::from_str(include_str!("capabilities.json")).unwrap();
-        let mut result = json!({"engine_version":"music-engine-0.1.0","sound_mapping":{"version":1},"desktop_edit":{"version":1,"sound_catalog_v2":true,"mix_buses_v1":true,"saturation_fx_v1":true,"mix_v022_fx_v1":true,"query":"clip_query","transaction":"desktop_edit","velocity_patch":true,"range_preview":true,"scoped_inspection":true,"undoable_midi_range":true,"undoable_project_merge":true,"undoable_transaction_group":true},"protocol":{"name":"stdio-jsonl","draft_version":"0.1"},"backend":{"mode":"Dummy","realtime_audition":{"availability":"unavailable","reason":"Dummy backend selected; realtime audition is disabled"},"offline_export":{"availability":"available","reason":"native SF2, WavKit and SFZ, DSP, WAV/FLAC and SMF1 offline rendering"}},"capabilities":capabilities["capabilities"],"sound_capabilities":capabilities["sound_capabilities"],"sound_catalog":self.catalog.public(),"error_model":{"categories":["precondition","unavailable","invalid_input","conflict","execution_failed","uncertain"],"fields":["error_code","error_category","retryable","recovery_hint"]},"limitations":["single writer per directory project","SF2, WavKit and SFZ offline synthesis","native DSP; parameters aligned to Wave 0 TTL","Dummy transport; realtime audition unavailable","OxiSynth internal 64-sample scheduling granularity"]});
+        let mut result = json!({"engine_version":"music-engine-0.1.0","sound_mapping":{"version":1},"desktop_edit":{"version":1,"sound_catalog_v2":true,"mix_buses_v1":true,"saturation_fx_v1":true,"query":"clip_query","transaction":"desktop_edit","velocity_patch":true,"range_preview":true,"scoped_inspection":true,"undoable_midi_range":true,"undoable_project_merge":true,"undoable_transaction_group":true},"protocol":{"name":"stdio-jsonl","draft_version":"0.1"},"backend":{"mode":"Dummy","realtime_audition":{"availability":"unavailable","reason":"Dummy backend selected; realtime audition is disabled"},"offline_export":{"availability":"available","reason":"native SF2, WavKit and SFZ, DSP, WAV/FLAC and SMF1 offline rendering"}},"capabilities":capabilities["capabilities"],"sound_capabilities":capabilities["sound_capabilities"],"sound_catalog":self.catalog.public(),"error_model":{"categories":["precondition","unavailable","invalid_input","conflict","execution_failed","uncertain"],"fields":["error_code","error_category","retryable","recovery_hint"]},"limitations":["single writer per directory project","SF2, WavKit and SFZ offline synthesis","native DSP; parameters aligned to Wave 0 TTL","Dummy transport; realtime audition unavailable","OxiSynth internal 64-sample scheduling granularity"]});
+        // Only mirror implemented extensions from engine.mix.control. Keep both
+        // discovery surfaces silent until the full extension is available.
+        let mix = capabilities["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|cap| cap["capability_id"] == "engine.mix.control")
+            .unwrap();
+        for key in ["mix_v022_fx_v1", MIX_V025_CAPABILITY] {
+            if mix[key] == true {
+                result["desktop_edit"][key] = json!(true);
+            }
+        }
         result["catalog_revision"] = json!(self.catalog.catalog_revision());
         result["midi_pitch_bend"] = json!({"version":1});
         result["midi_export"] = json!({"range":true});
@@ -1300,6 +1393,11 @@ impl Engine {
                 Ok(a.public())
             }),
             "export_wav" | "render_wav" | "export_stem" => {
+                let trim = if op == "export_stem" {
+                    None
+                } else {
+                    master_trim(q)?
+                };
                 self.catalog.refresh()?;
                 let p = self.project()?;
                 let ids = export_track_ids(p, q)?;
@@ -1332,19 +1430,17 @@ impl Engine {
                     (start, end, tail),
                     cancel.as_deref(),
                     ids.as_ref(),
+                    trim,
                 )?;
-                let mut result = json!({"artifact":state::artifact(path),"content_samples":end-start,"tail_samples":rendered.tail_samples});
-                if !rendered.metrics[0].ebu.is_null() {
-                    result["ebu_r128"] = rendered.metrics[0].ebu.clone();
-                }
+                let count = rendered.effective_track_count;
+                let mut result = wav_result(
+                    rendered,
+                    &state::artifact(path),
+                    end - start,
+                    target.is_none(),
+                );
                 if target.is_none() {
-                    result["effective_track_count"] = json!(rendered.effective_track_count);
-                }
-                if !rendered.gr_stats.is_empty() {
-                    result["gr_stats"] = Value::Array(rendered.gr_stats);
-                }
-                if rendered.tail_truncated {
-                    result["tail_truncated"] = json!(true);
+                    result["effective_track_count"] = json!(count);
                 }
                 Ok(result)
             }
@@ -1353,33 +1449,10 @@ impl Engine {
                 Ok(transport(true))
             }
             "play" | "pause" | "stop" | "seek" | "loop" => err("realtime_backend_unavailable"),
-            "effect_query" => {
-                let p = self.project()?;
-                let id = string(q, "track_id")?;
-                let chain = if matches!(id, "master" | "master_bus") {
-                    &p.master.effects
-                } else {
-                    &p.track(id)?.effects
-                };
-                if let Some(id) = q.get("effect_id") {
-                    let id =
-                        crate::dsp::effects::canonical(id.as_str().ok_or("effect_id_invalid")?);
-                    Ok(
-                        json!({"effect":chain.iter().find(|e|e.effect_id==id).ok_or("effect_missing")?}),
-                    )
-                } else {
-                    Ok(json!({"effects":chain}))
-                }
+            "effect_query" => effect::query(self.project()?, q),
+            "effect_attach" | "effect_set" | "effect_remove" => {
+                self.mutate(q, |p| effect::edit(p, op, q))
             }
-            "effect_attach" | "effect_set" | "effect_remove" => self.mutate(q, |p| {
-                let id = string(q, "track_id")?;
-                let chain = if matches!(id, "master" | "master_bus") {
-                    &mut p.master.effects
-                } else {
-                    &mut p.track_mut(id)?.effects
-                };
-                project::change_effect(chain, op, q)
-            }),
             "export_midi" => {
                 self.catalog.refresh()?;
                 let p = self.project()?;
@@ -1585,6 +1658,31 @@ mod tests {
 
     use crate::test_fixtures::sf2_fixture;
 
+    #[test]
+    fn mix_version_discovery_only_advertises_supported_extensions() {
+        let mut engine = Engine::new().unwrap();
+        for op in ["discover", "capabilities"] {
+            let reply = engine.handle(json!({"op":op}));
+            let result = &reply["result"];
+            assert_eq!(result["desktop_edit"]["version"], 1);
+            let mix = result["capabilities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|cap| cap["capability_id"] == "engine.mix.control")
+                .unwrap();
+            for surface in [&result["desktop_edit"], mix] {
+                assert_eq!(surface["mix_v022_fx_v1"], true);
+                assert_eq!(surface[MIX_V025_CAPABILITY], true);
+            }
+            assert_eq!(mix["availability"], "available");
+            assert_eq!(
+                mix["mix_v025"],
+                json!({"schema_version":"2.0","minimum_app_version":"0.2.5"})
+            );
+        }
+    }
+
     fn assert_uncertain(response: &Value, code: &str) {
         assert_eq!(response["status"], "failed", "{response}");
         assert_eq!(response["error_code"], code);
@@ -1743,10 +1841,11 @@ mod tests {
     fn idempotency_cache_evicts_by_bytes_before_4096_entries() {
         let mut engine = Engine::new().unwrap();
         for i in 0..4 {
-            engine.cache_response(
+            engine.replay.cache_response(
                 RequestKey::Anonymous(i),
                 "digest".into(),
                 vec![b' '; 9 * 1024 * 1024],
+                None,
             );
         }
         assert!(engine.replay.bytes <= CACHE_BYTES);

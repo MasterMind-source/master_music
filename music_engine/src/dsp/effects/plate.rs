@@ -9,7 +9,7 @@ const LENGTHS: [usize; 12] = [
 fn scale(n: usize, rate: u32) -> usize {
     (n as f64 * rate as f64 / 29761.).round() as usize
 }
-fn predelay(e: &Effect, rate: u32) -> usize {
+pub(super) fn predelay(e: &Effect, rate: u32) -> usize {
     (e.parameters.get("pre_delay_ms").copied().unwrap_or(0.) * rate as f64 / 1000.).round() as usize
 }
 pub fn heap_bytes(e: &Effect, rate: u32) -> usize {
@@ -24,21 +24,21 @@ pub fn tail(e: &Effect, rate: u32) -> usize {
     let turns = (1e-4f64.ln() / (4. * decay(e).ln())).ceil() as usize;
     predelay(e, rate) + scale(24000, rate) * (1 + turns)
 }
-struct Line {
+pub(super) struct Line {
     buf: Vec<f64>,
     i: usize,
 }
 impl Line {
-    fn new(n: usize) -> Self {
+    pub(super) fn new(n: usize) -> Self {
         Self {
             buf: vec![0.; n],
             i: 0,
         }
     }
-    fn tap(&self, n: usize) -> f64 {
+    pub(super) fn tap(&self, n: usize) -> f64 {
         self.buf[(self.i + self.buf.len() - n) % self.buf.len()]
     }
-    fn push(&mut self, x: f64) -> f64 {
+    pub(super) fn push(&mut self, x: f64) -> f64 {
         if self.buf.is_empty() {
             return x;
         }
@@ -46,7 +46,7 @@ impl Line {
         self.i = (self.i + 1) % self.buf.len();
         y
     }
-    fn diffuse(&mut self, x: f64, g: f64, modulation: f64) -> f64 {
+    pub(super) fn diffuse(&mut self, x: f64, g: f64, modulation: f64) -> f64 {
         let delay = self.buf.len() - modulation.floor() as usize;
         let y = self.tap(delay);
         let y = y + (self.tap(delay - 1) - y) * modulation.fract();
