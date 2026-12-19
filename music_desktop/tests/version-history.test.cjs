@@ -181,6 +181,33 @@ test("chat preserves manual edits, archives once per turn, and restore refreshes
   assert.equal((await task.listVersions()).total, 4);
 });
 
+test("slash restyle preserves manual edits and archives the confirmed full project", async t => {
+  const { task, disk, native } = await fixture(t);
+  const { addedTrack: lead } = await task.add("Lead", "gm.flute");
+  const { addedTrack: bass, revision } = await task.add("Bass", "gm.electric_bass_finger");
+  await task.appendNote(lead, 72, 0, 1, 88, revision);
+  const before = await fs.readFile(disk);
+  const manualRevision = (await task.summary()).revision;
+  await task.command("/tracks");
+  assert.equal((await task.listVersions()).total, 0);
+
+  const result = await task.command("/restyle jazz_swing " + JSON.stringify({
+    skeleton_confirmed: true,
+    source_skeleton: { key: "C", sections: [{ section_id: "A", start_bar: 0, end_bar: 2, chords: ["C", "G7"] }] },
+  }));
+  assert.match(result, /原位重编曲完成/);
+  const after = await fs.readFile(disk);
+  assert.ok(JSON.parse(after).tracks.find(track => track.track_id === bass).notes.length > 0);
+  const full = (await task.listVersions()).items.filter(item => item.kind !== "partial");
+  assert.deepEqual(full.map(item => item.kind), ["chat", "manual-edit"]);
+  assert.ok(full.every(item => item.valid));
+  assert.equal(full[1].revision, manualRevision);
+  assert.equal(full[0].revision, (await task.summary()).revision);
+  assert.ok(full[0].revision > manualRevision);
+  assert.deepEqual(await fs.readFile(await native(full[1].id)), before);
+  assert.deepEqual(await fs.readFile(await native(full[0].id)), after);
+});
+
 test("active standalone mixer survives rejected rollback, adoption and listen commits archive in the project queue", async t => {
   const { task, track } = await fixture(t);
   const { checkpoint_id } = await task.checkpoints("save", "初稿");

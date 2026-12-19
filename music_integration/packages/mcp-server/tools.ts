@@ -1445,9 +1445,23 @@ export class MusicService {
         if (!srcTrack) throw new IntegrationError('invalid_input', 'source_track_missing_in_checkpoint');
 
         const dstNotes: Note[] = Array.isArray(dstTrack.notes) ? dstTrack.notes : [];
-        const dstCc: ControlChange[] = Array.isArray(dstTrack.cc) ? dstTrack.cc : [];
-        const srcNotes: Note[] = Array.isArray(srcTrack.notes) ? srcTrack.notes : [];
-        const srcCc: ControlChange[] = Array.isArray(srcTrack.cc) ? srcTrack.cc : [];
+        // Automatic versions keep event counts in the summary and MIDI data in the native project.
+        let { notes: srcNotes, cc: srcCc } = srcTrack;
+        if (ckpt.native_snapshot && (!Array.isArray(srcNotes) || !Array.isArray(srcCc))) {
+          const dir = this.adapter.getProjectPath();
+          if (!dir) throw new IntegrationError('precondition', 'checkpoint_project_path_missing');
+          const { project } = await this.checkpoints.nativeProject(dir, ckpt).catch(() => {
+            throw new IntegrationError('invalid_input', 'checkpoint_native_snapshot_invalid');
+          });
+          const track = project.tracks.find((t: TrackSummary) => t.track_id === srcTrack.track_id);
+          if (!track) throw new IntegrationError('invalid_input', 'source_track_missing_in_checkpoint');
+          if (!Array.isArray(srcNotes)) srcNotes = track.notes;
+          if (!Array.isArray(srcCc)) srcCc = track.cc;
+        }
+        // An explicit empty range is valid. Missing notes must never become a destructive empty replacement.
+        if (!Array.isArray(srcNotes)) throw new IntegrationError('invalid_input', 'checkpoint_track_notes_missing');
+        if (!Array.isArray(srcCc) && (ckpt.native_snapshot || srcCc !== undefined))
+          throw new IntegrationError('invalid_input', 'checkpoint_track_cc_missing');
 
         const maxBeat = Math.max(
           4,
@@ -1475,7 +1489,7 @@ export class MusicService {
             ...(n.channel !== undefined ? { channel: n.channel } : {}),
           }));
         const pickedCc = srcCc
-          .filter((c) => c.beat >= range.start_beat && c.beat < range.end_beat)
+          ?.filter((c) => c.beat >= range.start_beat && c.beat < range.end_beat)
           .map((c) => ({
             controller: c.controller,
             beat: Math.max(range.start_beat, Math.min(range.end_beat - 0.005, c.beat)),
@@ -1490,7 +1504,7 @@ export class MusicService {
             start: range.start_beat,
             end: range.end_beat,
             notes: pickedNotes,
-            ...(pickedCc.length ? { cc: pickedCc } : {}),
+            ...(pickedCc?.length ? { cc: pickedCc } : {}),
           },
         );
 
@@ -1508,7 +1522,7 @@ export class MusicService {
           track_id: input.track_id,
           range: { start_beat: range.start_beat, end_beat: range.end_beat },
           copied_notes: pickedNotes.length,
-          copied_cc: pickedCc.length,
+          copied_cc: pickedCc?.length ?? 0,
           protection_diff: diffs,
           protection_passed: diffs.every((d) => d.passed),
         });

@@ -14,7 +14,7 @@ export { isWorkspaceRelativePath } from "./packages/runtime-core/src/local-playe
 export { WorkbenchCommands, WORKBENCH_COMMANDS, AUDIO_READING_GUIDANCE } from "./packages/pi-core/src/workbench-commands.ts";
 export { createCandidateSession, createProjectSession } from "./packages/pi-core/src/project-session.ts";
 export { groupLocks } from "./packages/pi-core/src/lock-guard.ts";
-export { groupMemory, needsRecovery } from "./packages/pi-core/src/memory-sync.ts";
+export { groupMemory, needsRecovery, restoredMusicMemory } from "./packages/pi-core/src/memory-sync.ts";
 export {
   buildFullSongContextGuidance, capabilityResultBody, createMusicToolExecutor,
   isReadOnlyMusicTool, v2ToolDescriptions, v2ToolSchemas,

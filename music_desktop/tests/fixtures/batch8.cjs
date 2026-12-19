@@ -60,6 +60,9 @@ module.exports = async function batch8({ win, js, wait, click, inputValue, resiz
     if (body.stream) {
       if (mode === "refine") assertRefineTools(body.tools);
       if (mode === "hold-chat") { held++; return; }
+      // The resume point advances only on a confirmed save, not a dirty mix edit.
+      if (mode === "chat" && body.messages.at(-1).tool_call_id === "chat")
+        return invokeTool(res, "save", "music_project", { action: "save" });
       if (body.messages.at(-1).role === "tool") return answer(res, "已调整", {prompt_tokens: 430, completion_tokens: 12, total_tokens: 442});
       return invokeTool(res, mode, "music_mix", { action: "update", track_id: track, pan: mode === "chat" ? 0.1 : 0.31 });
     }
@@ -81,14 +84,15 @@ module.exports = async function batch8({ win, js, wait, click, inputValue, resiz
     await reload;
     await wait("document.querySelector('.model-trigger')?.textContent.includes('gpt-6.3-astra')");
     await resize(1600,1000);
-    await click("打开编曲台");
+    await press(".window-bar [aria-label=展开或收起编曲台][aria-expanded=false]");
     const sfz = path.join(profile,"glass.sfz"), wav = path.join(profile,"tap.wav"), flac = path.join(profile,"rim.flac");
     execFileSync(ffmpeg, ["-nostdin","-hide_banner","-threads","1","-filter_threads","1","-v","error","-f","lavfi","-i","sine=frequency=470:duration=0.7",wav]);
     execFileSync(ffmpeg, ["-nostdin","-hide_banner","-threads","1","-filter_threads","1","-v","error","-i",wav,flac]);
     writeFileSync(sfz,"<region> key=60 sample=tap.wav unsupported_test=5");
     const settings = async () => {
-      await press("[aria-label=设置]");
-      await press(".model-settings[open] .settings-sections button:nth-child(2)");
+      if (await js("document.querySelector('#project-sidebar').hidden")) await press("[aria-controls=project-sidebar]");
+      await click("设置", "#project-sidebar:not([hidden]) .sidebar-footer");
+      await click("音源库", ".model-settings[open] .settings-sections");
       await wait("!!document.querySelector('.sound-resource-card')");
     };
     const close = () => press("[aria-label=关闭模型设置]");
@@ -197,14 +201,15 @@ module.exports = async function batch8({ win, js, wait, click, inputValue, resiz
       await bounds(".mixer-channel");
       await bounds(".mix-notice");
     }
-    const sidebar = "[aria-label=展开或收起侧栏]";
-    if (!await js("!!document.querySelector('main>nav')")) await press(sidebar);
+    const sidebar = "#project-sidebar:not([hidden])";
+    if (!await js("!!" + query(sidebar))) await press("[aria-controls=project-sidebar]");
+    await wait("!!" + query(sidebar));
     await bounds(".window-bar");
-    await bounds("main>nav");
+    await bounds(sidebar);
     assert.deepEqual(await js(`(()=>{
-      const nav=document.querySelector('main>nav'), failures=[];
+      const nav=${query(sidebar)}, failures=[];
       if (nav.scrollHeight>nav.clientHeight+1) failures.push("vertical overflow");
-      for (const b of document.querySelectorAll('.window-bar button,nav>.new-chat-action,nav>.open-project,nav>.open-example,nav .projects-label button')) {
+      for (const b of document.querySelectorAll('.window-bar button, #project-sidebar .sidebar-actions button, #project-sidebar .open-example, #project-sidebar .projects-label button')) {
         const r=b.getBoundingClientRect(), center=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
         if (!r.width || r.top<0 || r.bottom>innerHeight || !b.contains(center)) failures.push(b.outerHTML);
       }
@@ -216,12 +221,17 @@ module.exports = async function batch8({ win, js, wait, click, inputValue, resiz
     let picked = false;
     dialog.showOpenDialog = async () => { picked=true; return {canceled:true,filePaths:[]}; };
     try {
-      await press("nav>.open-project");
-      await wait("!document.querySelector('nav>.open-project').disabled");
+      await press("#project-sidebar .open-project");
+      await wait("!document.querySelector('#project-sidebar .open-project').disabled");
       assert.ok(picked);
     } finally { dialog.showOpenDialog=open; }
     await resize(1600,1000);
-    await press("[aria-label=收起编曲台]");
+    await press(".window-bar [aria-label=展开或收起编曲台][aria-expanded=true]");
+    const songTitle = "玻璃琴 · 夜航";
+    await press("[aria-label=编辑曲名]");
+    await inputValue("input[aria-label=曲名]", songTitle);
+    await press(".song-title form button");
+    await wait(`document.querySelector('.edit-song span')?.textContent === ${JSON.stringify(songTitle)}`);
     const chat = async text => {
       await js(`(()=>{const e=document.querySelector('.work textarea');
         Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(e,${JSON.stringify(text)});
@@ -229,25 +239,36 @@ module.exports = async function batch8({ win, js, wait, click, inputValue, resiz
       await press("[aria-label=发送]");
     };
     await chat("调整玻璃琴的声像 private-chat-canary /home/private/music");
-    await wait("!!document.querySelector('.result-actions .direct-play:enabled')");
-    await bounds(".result-actions");
+    const result = ".project-result-bar";
+    await wait(`document.querySelector('${result} strong')?.textContent === ${JSON.stringify(songTitle)}`);
+    await bounds(result);
+    const writtenRevision = (await summary()).revision;
+    assert.equal(await js(query(result + " .version-chip") + ".textContent.trim()"), `修订 ${writtenRevision}`);
     await press(".run-trigger");
-    await wait("document.querySelectorAll('.turn-budget progress').length===2 && !!document.querySelector('.run-timeline li')");
+    await wait("document.querySelector('.run-panel[open] .resume-point')?.textContent.includes('已确认工程保存')");
+    await press(".run-panel[open] .run-timeline:not([open]) summary");
+    await wait("document.querySelectorAll('.run-timeline[open] .turn-budget progress').length===2 && !!document.querySelector('.run-timeline[open] li')");
     assert.match(await js("document.querySelector('.turn-budget label b').textContent"), /^累计 [\d,]+$/);
     assert.deepEqual(await js("[...document.querySelectorAll('.turn-budget progress')].map(e=>e.max)"), [256,600000]);
     assert.ok(await js("[...document.querySelectorAll('.turn-budget progress')].every(e=>e.value>0)"));
-    assert.match(await js("document.querySelector('.resume-point').textContent"), /r\d+/);
-    assert.match(await js("document.querySelector('.run-timeline ol').textContent"), /工程操作成功\d+ msr\d+.*e\d+/);
+    const checkpoint = ".run-timeline[open] > p:first-of-type";
+    await wait(`${query(checkpoint)}?.textContent.includes('工程 r${writtenRevision}')`);
+    assert.match(await js(query(checkpoint) + ".textContent"), new RegExp(`工程 r${writtenRevision}(?: / 引擎 e\\d+)?$`));
+    assert.ok(await js(`[...document.querySelectorAll('.run-timeline[open] li')].some(row =>
+      row.querySelector('strong').textContent === '工程操作' && row.querySelector('[data-status=succeeded]') &&
+      /^\\d+(?:\\.\\d+)? (?:ms|s)$/.test(row.children[3].textContent) &&
+      /r\\d+.*e\\d+/.test(row.lastElementChild.textContent))`));
     await press(".run-timeline summary");
     await wait("!document.querySelector('.run-timeline').open");
     await press(".run-timeline summary");
-    const point = await js("document.querySelector('.resume-point').textContent");
+    const point = await js(query(checkpoint) + ".textContent");
     const ledger = path.join(profile,".run-ledger");
     const part = readdirSync(ledger).find(f=>f.endsWith(".ndjson"));
     appendFileSync(path.join(ledger,part), '{"record":');
     await press(".run-key button");
-    await wait("document.querySelector('.run-panel [role=status]')?.textContent.includes('partial_tail')");
-    assert.equal(await js("document.querySelector('.resume-point').textContent"), point);
+    await wait(`document.querySelector('.run-panel > [role=status]')?.textContent === '部分运行记录暂不可用。' &&
+      [...document.querySelectorAll('.run-timeline[open] > p')].some(p => p.textContent.includes('partial_tail'))`);
+    assert.equal(await js(query(checkpoint) + ".textContent"), point);
     await bounds(".run-panel");
     await resize(820,600);
     await bounds(".run-panel");
@@ -258,7 +279,7 @@ module.exports = async function batch8({ win, js, wait, click, inputValue, resiz
       return { canceled:false,filePath:output };
     };
     await press(".run-panel .diagnostic-action button");
-    await wait("document.querySelector('.diagnostic-action small')?.innerText.includes('已导出脱敏')");
+    await wait("document.querySelector('.diagnostic-action small')?.innerText.includes('已导出诊断报告')");
     const json = readFileSync(output,"utf8");
     const bundle = JSON.parse(json);
     assert.equal(bundle.schemaVersion,1);
@@ -272,10 +293,12 @@ module.exports = async function batch8({ win, js, wait, click, inputValue, resiz
     assert.doesNotMatch(json,/private-|canary|\/home|localhost|127\.0\.0\.1|玻璃琴|apiKey|operation_id|tool_calls/);
     assert.ok(!json.includes(profile));
     await press("[aria-label=关闭运行记录]");
-    await press(".direct-play");
-    await wait("!!document.querySelector('.transport-play[aria-pressed=true]')");
-    await press(".transport-play");
-    const listen = ".result-actions .listen-controls span button";
+    await click("查看编曲台", result);
+    await wait("!!document.querySelector('.arranger')");
+    await press(".transport-play[aria-pressed=false]");
+    await wait("!!document.querySelector('.transport-play[aria-pressed=true]') && document.querySelector('.playback-strip audio')?.currentTime > 0");
+    await press(".transport-play[aria-pressed=true]");
+    const listen = ".project-result-bar .listen-controls span button";
     assert.equal(await js(query(listen)+".disabled"),true);
     const verified = await call("return d.verifyAudioEndpoint(id,{providerId:(await d.providers.list(id)).activeProviderId,modelId:'gpt-6.3-astra',effort:'auto'})");
     assert.equal(verified.ok,true,verified.code);
@@ -283,13 +306,33 @@ module.exports = async function batch8({ win, js, wait, click, inputValue, resiz
     const before = await summary();
     await press(listen);
     await press(".listen-dialog[open] button.primary");
-    const undo = "[...document.querySelectorAll('.result-actions button')].find(b=>b.textContent==='撤销本次优化')";
+    const undo = "[...document.querySelectorAll('.project-result-bar button')].find(b=>b.textContent==='撤销本次优化')";
     await wait("!!"+undo);
     assert.equal((await summary()).tracks[0].mix.pan,0.31);
     await js(undo+".click()");
-    await wait("document.querySelector('.result-actions').innerText.includes('无法撤销')");
+    await wait("document.querySelector('.project-result-bar').innerText.includes('无法撤销')");
     assert.deepEqual((await summary()).tracks,before.tracks);
-    assert.ok(await js("document.querySelector('.direct-play').disabled && document.querySelector('.result-actions').innerText.includes('旧修订')"));
+    await wait(`${query(listen)}.disabled && ${query(listen)}.parentElement.title.includes('工程已更新')`);
+    await press(result + " .version-chip");
+    const history = "dialog.version-history[open]";
+    await wait(`document.querySelector('${history}:modal .version-row[aria-pressed=true]')?.textContent.includes('修订 ${writtenRevision}')`);
+    const current = await summary();
+    const historyAudio = `${history} audio[aria-label^=历史版本试听]`;
+    await click(`选定历史版本 · 修订 ${writtenRevision}`, history);
+    await wait(`${query(historyAudio)}?.readyState >= 2 && !${query(historyAudio)}.paused && ${query(historyAudio)}.currentTime > 0`);
+    const historicalUrl = await js(query(historyAudio) + ".src");
+    await click("当前版本", history);
+    const currentAudio = `${history} audio[aria-label=当前版本试听]`;
+    await wait(`${query(currentAudio)}?.readyState >= 2 && !${query(currentAudio)}.paused && ${query(currentAudio)}.currentTime > 0`);
+    assert.notEqual(await js(query(currentAudio) + ".src"), historicalUrl);
+    assert.deepEqual(await summary(), current);
+    await click("恢复这个版本", history);
+    await wait(`document.querySelector('${history} .version-confirm')?.textContent.includes('先保存为保护版本')`);
+    await click("取消", history);
+    await wait(`!document.querySelector('${history} .version-confirm')`);
+    assert.deepEqual(await summary(), current);
+    await press(history + " [aria-label=关闭版本历史]");
+    await wait("!document.querySelector('.version-history')");
     assert.equal(await js("document.querySelectorAll('button button').length"),0);
 
     // Keep a live lease in the first task and a separate turn in the second.

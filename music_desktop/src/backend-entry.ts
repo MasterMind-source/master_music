@@ -1,5 +1,3 @@
-import { CheckpointStore, type VersionEntry, type VersionKind } from "../../music_integration/packages/core/checkpoints.ts";
-import { restoredMusicMemory } from "../../music_agent_core/packages/pi-core/src/memory-sync.ts";
 import type { ProjectVersion, VersionPage, VersionRestore } from "./desktop-types.ts";
 import { readSongMeta } from "./preferences.ts";
 import { checkExportSpace, selectHandoffMidi, songMarkdown, stagePortableProject, type FullMaster } from "./delivery.ts";
@@ -26,6 +24,7 @@ import { classifyExportError, decodeExportAudio, encodeExportAudio, ExportAudioE
 export { copyProjectSkills, createSkillStore } from "../../music_agent_core/index.ts";
 import { PreviewFile, type PreviewAudio, type ReferenceAudioType } from "./preview-file.ts";
 import {
+  CheckpointStore, type VersionEntry, type VersionKind,
   amtCacheDirectory, openCachedStem, type AudioReferenceBundle, type ReferenceBundle,
   hasReferenceHarmonyEvidence, MidiStagingStore, type StagedMidi, parseMidiBuffer,
   sendLevelPatch, masterHeadroom, TruePeakMeter, measureWavPeak,
@@ -38,7 +37,7 @@ export { soundLibraryCatalog } from "./sound-library.ts";
 import {
   WorkbenchCommands, WORKBENCH_COMMANDS, AudioReadingStore, type AudioReadingOverrides,
   WorkbenchStateStore, isReadOnlyMusicTool, normalizeBatchSteps, createProjectSession,
-  MusicInvariantsMemory, capabilityResultBody, createMusicToolExecutor, groupLocks, ExecutionBudgetTracker,
+  MusicInvariantsMemory, capabilityResultBody, createMusicToolExecutor, groupLocks, restoredMusicMemory, ExecutionBudgetTracker,
   buildFullSongContextGuidance, isWorkspaceRelativePath, type CapabilityRequest,
   McpCapabilityPort, StdioMcpClient, hostArguments,
 } from "../../music_agent_core/index.ts";
@@ -732,11 +731,19 @@ export async function openTask(
       resumedSummary: s,
       invoke: (tool, operation, input, signal) =>
         runProject(async () => {
-          if (!isReadOnlyMusicTool(tool, input)) {
-            await flushTurn();
-            await transactions.discard();
-          }
-          return session.invoke(tool, operation, input, undefined, signal);
+          if (isReadOnlyMusicTool(tool, input)) return session.invoke(tool, operation, input, undefined, signal);
+          // Workbench exports, library imports and reference jobs leave the score untouched.
+          const writesProject = tool === "music_arrange" || tool === "music_project" ||
+            tool === "music_sound" && (input.action === "bind" || input.action === "pack_apply");
+          if (writesProject) await preserveVersion();
+          else await flushTurn();
+          await transactions.discard();
+          const before = head.engine_revision;
+          const response = await session.invoke(tool, operation, input, undefined, signal);
+          if (writesProject && head.engine_revision > before && response.status === "succeeded" &&
+              !response.error_code && response.revision_confirmed !== false)
+            await captureVersion("chat", head.project_revision, "工作台命令");
+          return response;
         }),
     });
     chat = await createDesktopChat(

@@ -37,13 +37,13 @@ make desktop
 
 ## 模型连接与沙箱要点
 
-- **协议与配置**：支持 OpenAI Chat Completions、OpenAI Responses、Anthropic 与 Gemini 协议，支持界面填写或导入 `.env`（读取 `API_BASE_URL`、`API_MODEL` 与可选 `API_KEY`、`API_PROTOCOL`）。远端服务须使用 HTTPS，本地服务可使用 HTTP。在界面填写的密钥与手动代理凭据保存在 Electron 用户数据目录的 `model-providers.json` 中，请注意妥善保管。
+- **协议与配置**：支持 OpenAI Chat Completions、OpenAI Responses、Anthropic 与 Gemini 协议，支持在单页表单填写或导入 `.env`（读取 `API_BASE_URL`、`API_MODEL` 与可选 `API_KEY`、`API_PROTOCOL`）。远端服务须使用 HTTPS，本地服务可使用 HTTP。在界面填写的密钥与手动代理凭据保存在 Electron 用户数据目录的 `model-providers.json` 中，请注意妥善保管。
 - **程序化工具调用（PTC）**：桌面 Agent 默认启用本地 `music_program`（可在「设置 → 对话偏好 → 工具调用」开关），运行在独立 Worker 的 QuickJS/WASM 沙箱中，无文件、网络与 Shell 权限，单程序限制 64 次调用、1 秒纯计算与 120 秒总时长，受同一工程锁与修订校验约束。
-- **AI 音频听审**：常规对话与独立 AI 混音仅发送文本、工程摘要与计量，不上传音频；仅「让 AI 听并优化」会在通过音频听辨测试且经用户明示授权后按受控范围发送音频。
+- **AI 音频听审**：常规对话与独立 AI 混音仅发送文本、工程摘要与计量，不上传音频；「试听与优化」会在音频连接检测通过并获得用户授权后按受控范围发送音频。
 
 ## 导入、备份与恢复
 
-- **导入工程**：点击「打开工程 / 导入工程副本」选择包含 `project.mproj.json` 的目录，应用会创建独立任务并复制已引用的 WAV/FLAC 素材（若素材位于目录外会提示授权读取）。自定义第三方音源需在「设置 → 音源库」单独安装。
+- **导入工程**：点击侧栏「打开工程」选择包含 `project.mproj.json` 的目录，应用会创建独立任务并复制已引用的 WAV/FLAC 素材（若素材位于目录外会提示授权读取）。自定义第三方音源需在「设置 → 音源库」单独安装。
 - **数据位置与备份**：本机任务工程保存在 Electron 用户数据目录的 `tasks/<任务 ID>` 下；文件夹项目的独立对话工程保存在项目目录的 `.master-music/chats/<对话 ID>` 下。升级或重装前请退出应用，并备份用户数据目录（以及关联的项目文件夹）。
 - **恢复与安全迁移**：恢复时请在应用完全关闭的状态下还原至原位置。从旧版散装 MIDI 轨迁移到片段轨时，工程目录会自动保留 `project.before-clips.json`；若聊天历史文件损坏，原文件会保留为 `desktop-chat.damaged-*.json`，不影响编曲台手动编辑。
 

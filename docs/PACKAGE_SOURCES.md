@@ -44,7 +44,7 @@ Frank Wen 的 [Fluid SoundFont 3.1](https://github.com/pianobooster/fluid-soundf
 | [tide-letter.mproj.json](../music_desktop/assets/tide-letter.mproj.json)，57,590 B | 内置《潮汐来信》离线示例工程。8 条 MIDI 轨、20 小节，仅绑定随包 FluidR3 GM，含共享混响，无外部音频。 | [资源脚本](../music_desktop/scripts/resources.mjs)打包时登记大小与 SHA-256：`1195fad21bda2825e81baf9ec58ffa52fb041ca96127adedede779788f96f776` |
 | [@xmldom/xmldom 0.9.12](https://registry.npmjs.org/@xmldom/xmldom/-/xmldom-0.9.12.tgz) | MIT。[桌面依赖](../music_desktop/package.json)，[排谱模块](../music_desktop/src/score-pages.ts)用于读取本机生成的 MusicXML 3.1 并排版静态 SVG，再由 Electron 隔离打印 A4 PDF。 | [锁文件](../music_desktop/package-lock.json)完整性摘要：`sha512-5AXjrcMClTryPe9LgZrygpB1lj7s0S9E0+W+AHaVKAVyHanafK86iPSvG5xHVSp/jC+VH1UXu0TAEmY279xH7A==` |
 
-[离线示例测试](../music_desktop/tests/offline-example.test.cjs)负责逐字节校验内置示例并渲染各段。更多完整作品与工程见[十首作品展区](../examples/v024-showcase/README.md)。导出的作品资料包仅列出音源依赖清单，接收方需自行准备第三方音源。
+内置示例通过项目侧栏打开，每次生成独立工程副本。更多完整作品与工程见[十首作品展区](../examples/v024-showcase/README.md)。导出的作品资料包仅列出音源依赖清单，接收方需自行准备第三方音源。
 
 ## 10 份参考曲风技能的公有领域溯源
 
@@ -86,10 +86,10 @@ Frank Wen 的 [Fluid SoundFont 3.1](https://github.com/pianobooster/fluid-soundf
 
 ### 统计特征复算方法
 
-按上表下载至临时目录并核对 SHA-256 后，可用[离线统计脚本](../music_integration/scripts/reference-stats.ts)复算各技能中的汇总统计特征（核对完成后清除临时 MIDI）：
+按上表下载至 `reference-midis/` 目录并核对 SHA-256 后，可用[离线统计脚本](../music_integration/scripts/reference-stats.ts)复算各技能中的汇总统计特征（核对完成后清除临时 MIDI）：
 
 ```sh
-music_integration/node_modules/.bin/tsx music_integration/scripts/reference-stats.ts .tmp/reference-midis/*.mid
+music_integration/node_modules/.bin/tsx music_integration/scripts/reference-stats.ts reference-midis/*.mid
 ```
 
 脚本调用 [parseMidiBuffer](../music_integration/packages/core/midi-io.ts) 与 [extractMidiReference / validateMidiReference](../music_integration/packages/core/midi-reference.ts)。初速以四分音符计，并发峰值按左闭右开音符区间统计，密度为音数除以从零到末音释音的四分音符数，三段起音按总拍长三等分统计，偏拍与跨拍比例均以总音数为分母，三和弦率为候选非 `N` 的小节占比。

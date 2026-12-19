@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -119,6 +120,47 @@ test('I04 MCP profile=v2 exposes exactly 10 lean composite tools', async () => {
     await client.close();
     await fs.rm(ws, { recursive: true, force: true });
   }
+});
+
+test('cherry_pick hydrates automatic versions and never replaces a range from missing notes', async t => {
+  const workspace = await fs.mkdtemp(path.join(os.tmpdir(), 'mi-cherry-'));
+  const svc = new MusicService({ binary: BINARY, workspace, engineKind: 'lite' });
+  t.after(async () => { await svc.close(); await fs.rm(workspace, { recursive: true, force: true }); });
+  await svc.start();
+  await svc.invoke('music_project', { action: 'create', name: 'cherry' });
+  const add = (name: string) => svc.invoke('music_arrange', { action: 'create_track', kind: 'midi', name });
+  const source = await add('Lead');
+  const target = await add('Harmony');
+  const note = { pitch: 72, start: 0, length: 1, velocity: 90 };
+  const cc = { controller: 11, beat: 0.5, value: 80, channel: 0 };
+  await svc.invoke('music_arrange', { action: 'edit_midi', track_id: source.track_id, notes: [note], cc: [cc] });
+  await svc.invoke('music_arrange', { action: 'edit_midi', track_id: target.track_id, notes: [{ ...note, pitch: 48 }] });
+
+  const dir = svc.adapter.getProjectPath()!;
+  const bytes = await fs.readFile(path.join(dir, 'project.mproj.json'));
+  const project = JSON.parse(bytes.toString());
+  const summary = await svc.invoke('music_inspect', { view: 'summary' });
+  summary.session_id = project.session_id;
+  assert.equal(summary.tracks[0].notes, undefined);
+  const version = await svc.checkpoints.archive(dir, bytes, summary, 'chat', {
+    kind: 'chat', engineRevision: project.revision, memory: { hash: createHash('sha256').update('{}').digest('hex').slice(0, 16) },
+  });
+  const pick = (checkpoint_id: string) => svc.invoke('music_project', {
+    action: 'cherry_pick', checkpoint_id, track_id: target.track_id, source_track_id: source.track_id,
+  });
+  const detail = () => svc.invoke('music_inspect', { view: 'track_detail', track_id: target.track_id });
+  const picked = await pick(version.checkpoint_id);
+  assert.equal(picked.copied_notes, 1);
+  assert.equal(picked.copied_cc, 1);
+  const after = await detail();
+  assert.deepEqual(after.tracks[0].notes.map((n: typeof note) => n.pitch), [72]);
+  assert.deepEqual(after.tracks[0].cc, [cc]);
+
+  const incomplete = await svc.checkpoints.save(project.session_id, summary);
+  const calls = t.mock.method(svc.adapter, 'call');
+  await assert.rejects(pick(incomplete.checkpoint_id), { code: 'checkpoint_track_notes_missing' });
+  assert.ok(!calls.mock.calls.some(({ arguments: [op] }) => op === 'midi_range_replace'));
+  assert.deepEqual((await detail()).tracks, after.tracks);
 });
 
 test('I04 real engine: E11 sound CRUD+preview, semantic revise+7-scope protection, A/B cherry-pick, export_all_stems', async t => {

@@ -216,12 +216,12 @@ test("error paths release leases and keep gateway echoes and invalid output out 
   assert.equal((await service.analyze(endpoint, "project", { ...request, targetEndpoint: "stale" }, abort.signal,
     () => assert.fail("opened source for a different endpoint"))).code, "invalid_grant");
   for (const [reply, code, message] of [
-    [413, "payload_too_large", "音频请求超过端点大小限制，已降级为纯事实模式。"],
-    [400, "request_failed", "音频操作失败，已降级为纯事实模式。"],
-    [415, "unsupported_audio_format", "端点或本机解码器不支持此音频格式，已降级为纯事实模式。"],
-    [422, "unsupported_audio_format", "端点或本机解码器不支持此音频格式，已降级为纯事实模式。"],
-    ["echo", "request_failed", "音频操作失败，已降级为纯事实模式。"],
-    ["长".repeat(1400), "request_failed", "音频操作失败，已降级为纯事实模式。"],
+    [413, "payload_too_large", "片段超过模型服务的大小限制，仍可查看本地音频分析。"],
+    [400, "request_failed", "暂时无法分析音频，请检查模型连接后重试。"],
+    [415, "unsupported_audio_format", "暂时无法读取这种音频格式，请试试其他格式。"],
+    [422, "unsupported_audio_format", "暂时无法读取这种音频格式，请试试其他格式。"],
+    ["echo", "request_failed", "暂时无法分析音频，请检查模型连接后重试。"],
+    ["长".repeat(1400), "request_failed", "暂时无法分析音频，请检查模型连接后重试。"],
   ]) {
     mock.respond(reply);
     assert.deepEqual(await service.analyze(endpoint, "project", request, abort.signal, source),

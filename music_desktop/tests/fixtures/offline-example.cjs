@@ -10,18 +10,16 @@ module.exports = async function example({ js, wait, click, resizeWindow, dir }) 
     [folder, ...fs.readdirSync(folder).map(name => path.join(folder, name))].map(file => [file, fs.statSync(file).mtimeMs]));
   const before = stamp(), sessions = new Set();
   const original = JSON.parse(fs.readFileSync(path.join(dir, "runtime/tide-letter.mproj.json")));
-  const labels = await js("[...document.querySelectorAll('.welcome-actions button')].map(b=>b.textContent.trim())");
-  assert.equal(labels[0], "打开编曲台");
-  assert.equal(labels.at(-1), "打开离线示例工程");
-  for (const selector of [".welcome-actions .open-example", "nav>.open-example"]) {
-    if (sessions.size) {
-      await resizeWindow(820, 600);
-      await wait("innerWidth <= 820");
-      await js("new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>r(true))))");
-      if (!(await js("!!document.querySelector('nav>.open-example')")))
-        await js("document.querySelector('[aria-label=展开或收起侧栏]').click()");
+  const selector = "#project-sidebar:not([hidden]) .open-example";
+  for (const compact of [false, true]) {
+    if (compact) await resizeWindow(820, 600);
+    await wait(`document.querySelector('main').dataset.compact === '${compact}'`);
+    if (await js("document.querySelector('#project-sidebar').hidden")) {
+      await js("document.querySelector('[aria-controls=project-sidebar]').click()");
     }
     await wait(`!!document.querySelector('${selector}:enabled')`);
+    assert.deepEqual(await js("Array.from(document.querySelectorAll('button.open-example'), b => b.textContent.trim())"),
+      ["打开离线示例工程"]);
     const previous = await js(active);
     const start = Date.now();
     assert.ok(await js(`(()=>{const b=document.querySelector('${selector}'),r=b.getBoundingClientRect();
@@ -30,7 +28,7 @@ module.exports = async function example({ js, wait, click, resizeWindow, dir }) 
     await wait(`${active}!=='${previous}' && document.querySelectorAll('.track-header').length===8 &&
       document.querySelector('.playback-strip audio')?.currentTime>0 && !document.querySelector('.playback-strip audio').paused`);
     const elapsed = Date.now() - start;
-    console.log(selector, "playback", elapsed, "ms");
+    console.log(compact ? "compact sidebar" : "wide sidebar", "playback", elapsed, "ms");
     assert.ok(elapsed < 5000, "sample playback took " + elapsed);
     const id = await js(active), root = path.join(profile, "tasks", id);
     const ref = fs.readFileSync(path.join(root, "desktop-project-ref"), "utf8");
@@ -41,7 +39,7 @@ module.exports = async function example({ js, wait, click, resizeWindow, dir }) 
     assert.ok(!fs.readdirSync(profile).some(file => /^\.?example-/.test(file)));
     await js("document.querySelector('.transport-play').click()");
     await wait("document.querySelector('.transport-play').ariaPressed==='false'");
-    if (sessions.size === 1) {
+    if (!compact) {
       const initial = await js(`desktop.summary('${id}')`);
       const voice = initial.tracks[0];
       await js(`desktop.lockScope('${id}',{target:'${voice.track_id}',start_bar:0,end_bar:512,reason:'混音锁'})`);

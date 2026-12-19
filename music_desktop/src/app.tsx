@@ -826,7 +826,6 @@ function App() {
   );
   useEffect(() => {
     setSummary(undefined);
-    setSummaryError("");
     setVersionPanel(undefined);
   }, [task.id]);
   const transcript = useRef<HTMLElement>(null);

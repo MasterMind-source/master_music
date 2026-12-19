@@ -123,7 +123,7 @@ async function checkWorkbenchPaste(win) {
   }
   win.focus();
   wc.focus();
-  await wait('document.hasFocus() && !!document.querySelector(".connect-ai button")');
+  await wait('document.hasFocus() && !!document.querySelector(".model-trigger[aria-label=配置模型]")');
   assert.equal(win.isMenuBarVisible(), false);
   clipboard.writeText("permission-test");
   assert.ok(await js('navigator.clipboard.readText().then(() => false, e => e.name === "NotAllowedError")'));
@@ -147,7 +147,7 @@ async function checkWorkbenchPaste(win) {
 
   async function check(label, type, prefix) {
     const field = type === "textarea" ? 'document.querySelector(".work textarea")'
-      : `[...document.querySelectorAll("dialog label")].find(l => l.textContent.trim() === ${JSON.stringify(label)})?.querySelector("input")`;
+      : `[...document.querySelectorAll("dialog.provider-page[open] label")].find(l => l.textContent.trim() === ${JSON.stringify(label)})?.querySelector("input")`;
     await wait(`!!${field}`);
     for (const method of ["Ctrl+V", "Shift+Insert", "native", "context"]) {
       const [actualType, focused, x, y] = await js(`(() => {
@@ -191,17 +191,18 @@ async function checkWorkbenchPaste(win) {
     }
   }
   await check("Chat", "textarea", "乐句 🎵 ");
-  await js('document.querySelector(".connect-ai button").click()');
-  await wait('!!document.querySelector("[aria-label=Ollama]")');
-  await js('document.querySelector("[aria-label=Ollama]").click()');
+  await js('document.querySelector(".model-trigger[aria-label=配置模型]").click()');
+  const preset = '[...document.querySelectorAll("dialog.provider-page[open] [aria-label=供应商预设] button")].find(b => b.textContent.trim() === "Ollama")';
+  await wait(`!!${preset}`);
+  await js(`${preset}.click()`);
   await check("API Key", "password", "fake-key-");
-  await check("Base URL", "text", "https://example.invalid/");
+  await check("Base URL", "url", "https://example.invalid/");
+  await check("Model ID", "text", "test-model-");
+  await js('document.querySelector("dialog.provider-page[open] .provider-advanced summary").click()');
   await js(`(() => {
     const proxy = document.querySelector('[aria-label=全局代理]');
     proxy.value = "manual";
     proxy.dispatchEvent(new Event("change", { bubbles: true }));
   })()`);
   await check("代理地址", "password", "http://127.0.0.1:8080/");
-  await js('[...document.querySelectorAll("dialog button")].find(b => b.textContent.trim() === "下一步").click()');
-  await check("Model ID", "text", "test-model-");
 }

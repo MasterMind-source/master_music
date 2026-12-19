@@ -1845,7 +1845,7 @@ export function Arranger({
       data-daw-menu={clipMenu || popover || menu ? "" : undefined}
     >
       <div className="bar">
-        <div className="history-controls" role="group" aria-label="编辑历史">
+        <div className="history-controls" role="group" aria-label="编辑历史" title={`工程 r${rev}`}>
           <button
             type="button"
             aria-label="撤销"
@@ -1901,10 +1901,13 @@ export function Arranger({
           调音台
         </button>
         {(rendering || playback) && <span className="transport-playback-state" role="status">
-          {rendering ? "正在渲染" : !current ? "试听待刷新" :
+          {rendering ? "正在渲染" :
+            playback?.trackName && playback.revision === rev && (current || playing)
+              ? `单轨「${playback.trackName}」` :
+            !current ? "试听待刷新" :
             side ? (side === "before" ? "优化前" : "优化后") :
             playback?.variant === "original" ? "原版" : playback?.variant === "candidate" ? "候选" :
-            playback?.trackName || "主混音"}
+            "主混音"}
         </span>}
         {rendering && (
           <button onClick={() => window.desktop.cancelPreview(id)}>

@@ -91,6 +91,9 @@ export function RunPanel({ id, sync }: { id: string; sync?: SyncState }) {
           <summary>详情</summary>
           {point && <p>{point.source === "disk" ? "已从磁盘确认" : "已收到保存确认"} · 工程 r{point.revision}
             {point.engine !== undefined && ` / 引擎 e${point.engine}`}</p>}
+          {!!sync?.pendingManualEdits.length && <p className="sync-badge">
+            {sync.pendingManualEdits.length} 项手动修改将在下一轮对话中同步。
+          </p>}
           <Budget active={!!sync?.activeTurnId} activity={sync?.activeActivity ?? sync?.lastTurnOutcome?.activity} />
           {ledger?.gap && <p>记录缺口 · {ledger.gap} · {ledger.dropped} 次异常 · {ledger.degraded ? "记录已降级" : "已恢复记录"}</p>}
           <div className="run-key"><small>仅供排查 · r 工程 / e 引擎 · 最新在前</small>

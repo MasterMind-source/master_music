@@ -7,7 +7,7 @@ const { ipcMain } = require("electron");
 const { answer, invokeTool } = require("./model-response.cjs");
 const { probeAnswer } = require("./listening.cjs");
 const { nativeAudioFFmpeg } = require("../../dist/native-audio");
-const { blueprintFields } = require("../../dist/composer-options");
+const { blueprintFields, blueprintPlaceholders } = require("../../dist/composer-options");
 
 const width = 1600, height = 1000;
 const clock = Date.parse("2026-12-16T02:30:00Z");
@@ -105,9 +105,6 @@ async function capture({ app, win, js, resizeWindow }) {
   await reload();
   const css = `
     :root, button, input, textarea, select, kbd, .preset-mark { font-family: "Noto Sans CJK SC", sans-serif !important; }
-    /* Give long preset names and the wizard room without scaling text. */
-    .model-settings[open]:has(.preset-choices) { width: 1000px; }
-    .model-settings .preset-choices small { font-size: 13px; }
     .studio .song-overview span { flex-basis: 264px; }
     [data-workspace-view=split] .work .user-turn { margin-block: 6px; }
     [data-workspace-view=split] .work article { padding-block: 4px; }
@@ -139,11 +136,12 @@ async function capture({ app, win, js, resizeWindow }) {
   const select = selector => press(query(selector));
   const click = label => press(`[...document.querySelectorAll('button')].find(
     el => el.textContent.trim() === ${JSON.stringify(label)} && el.getClientRects().length && !el.closest('details:not([open])'))`);
-  const input = (selector, value) => js(`(() => {
-    const el = ${query(selector)};
+  const setInput = (expression, value) => js(`(() => {
+    const el = ${expression};
     Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value').set.call(el, ${JSON.stringify(value)});
     el.dispatchEvent(new Event('input', { bubbles: true }));
   })()`);
+  const input = (selector, value) => setInput(query(selector), value);
   const change = (selector, value) => js(`(() => {
     const el = ${query(selector)};
     el.value = ${JSON.stringify(value)};
@@ -157,17 +155,17 @@ async function capture({ app, win, js, resizeWindow }) {
   };
   // Check the actual controls, not just text present below a scroll fold.
   const visible = {
-    "01-workspace": ".track-header, .direct-play, .user-turn p",
-    "02-provider": ".preset-choices button",
-    "03-connection": ".connection-address input",
-    "04-model-test": ".provider-model-parameters select",
-    "05-direct": ".direct-play, .creation-mode-pill",
+    "01-workspace": ".track-header, .project-result-bar .version-chip, .user-turn p",
+    "02-provider": "dialog.provider-page[open] [aria-label=供应商预设] button",
+    "03-connection": "dialog.provider-page[open] .connection-inputs:not(.provider-advanced *) input",
+    "04-model-test": "dialog.provider-page[open] .provider-model-parameters select, .provider-footer .test-provider",
+    "05-direct": ".project-result-bar .version-chip, .creation-mode-pill",
     "06-guided": ".assistant [aria-live], .creation-mode-pill",
-    "07-blueprint": ".blueprint-fields input, .blueprint-fields select",
+    "07-blueprint": "dialog.blueprint-dialog[open] .blueprint-fields :is(input, select), dialog.blueprint-dialog[open] footer button",
     "08-piano-roll": ".roll-scroll, .velocity-row, .batch",
     "09-mixer": ".track-header, .mixer-channel, .master-meter, .fx-slot, .mixer-fader",
-    "10-refine": ".transcript-content > div:nth-child(n+3) .user-turn p, .transcript-content > div:nth-child(4) .activity-details summary, .direct-play:enabled",
-    "11-export": ".export-actions button, .playback-strip",
+    "10-refine": ".transcript-content > div:nth-child(n+3) .user-turn p, .transcript-content > div:nth-child(4) .activity-details summary, .transcript-content > div:nth-child(4) .project-result-bar .version-chip",
+    "11-export": "dialog.export-dialog[open] .export-format-buttons button, dialog.export-dialog[open] .export-format-buttons select",
     "12-ai-mix": ".mix-dialog textarea, .mix-dialog button",
   };
   const shot = async (name, ready) => {
@@ -229,24 +227,28 @@ async function capture({ app, win, js, resizeWindow }) {
   };
 
   await style();
-  // The asynchronous project summary replaces the title placeholder behind the wizard.
   await wait("!!document.querySelector('.edit-song:enabled')");
-  await select(".model-trigger");
-  await click("添加提供商");
-  const providers = ".preset-categories button:nth-child(2)";
-  await select(providers);
-  await shot("02-provider", `${query(providers)}?.ariaPressed === "true" && document.querySelectorAll(".preset-choices button").length === 4 &&
-    ${query(".wizard-heading")}?.innerText.includes("1 / 3")`);
-  await select("[aria-label=OpenAI]");
-  await input(".connection-address input", "https://api.example.invalid/v1");
-  await shot("03-connection", `${query(".wizard-heading")}?.innerText.includes("2 / 3")`);
-  await click("下一步");
-  await wait("!!document.querySelector('.inline-control input')");
-  await input(".inline-control input", "gpt-5.4");
+  await select(".model-trigger[aria-label=配置模型]");
+  const providerPage = "dialog.provider-page[open]";
+  const presets = providerPage + " [aria-label=供应商预设]";
+  const field = name => `[...document.querySelectorAll('${providerPage} label')].find(label =>
+    label.textContent.trim() === ${JSON.stringify(name)})?.querySelector('input')`;
+  await shot("02-provider", `!!document.querySelector('${providerPage}:modal') &&
+    document.querySelectorAll('${presets} button').length === 8 &&
+    document.querySelector('${providerPage} .provider-advanced').open === false`);
+  await click("OpenAI");
+  await setInput(field("Base URL"), "https://api.example.invalid/v1");
+  await setInput(field("Model ID"), "gpt-5.4");
+  await shot("03-connection", `${field("Base URL")}.value === 'https://api.example.invalid/v1' &&
+    ${field("API Key")}.type === 'password' && ${field("Model ID")}.value === 'gpt-5.4'`);
+  await select(".provider-advanced summary");
   await select(".provider-model-editor summary");
-  await select(".provider-model-row-head button");
-  await change(".provider-model-parameters select", "high");
-  await shot("04-model-test", "document.querySelector('.provider-model-parameters select')?.value === 'high'");
+  await click("参数");
+  const effort = ".provider-model-parameters select:not([aria-label])";
+  await change(effort, "high");
+  await js(`${query(effort)}.scrollIntoView({block:'nearest'})`);
+  await shot("04-model-test", `${query(effort)}?.value === 'high' &&
+    !!document.querySelector('${providerPage} .provider-footer .test-provider:enabled')`);
 
   const id = await js("JSON.parse(localStorage.getItem('music-workspace')).tasks[0].id");
   const call = code => js(`(async () => {const d = window.desktop, id = ${JSON.stringify(id)}; ${code}})()`);
@@ -302,11 +304,6 @@ async function capture({ app, win, js, resizeWindow }) {
     const provider = { name: "创作示例", baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
       protocol: "openai-completions", modelId: "gpt-5.4", audioInput: true, proxy: { mode: "direct" } };
     await call(`await d.providers.save(id, ${JSON.stringify(provider)})`);
-    await js(`(() => {
-      const workspace = JSON.parse(localStorage.getItem("music-workspace"));
-      workspace.tasks[0].title = "潮汐来信 · 编曲";
-      localStorage.setItem("music-workspace", JSON.stringify(workspace));
-    })()`);
     await reload();
     await style();
     await wait(`${query(".model-trigger")}?.textContent.includes("gpt-5.4")`);
@@ -316,8 +313,10 @@ async function capture({ app, win, js, resizeWindow }) {
     await turn("《潮汐来信》想写傍晚的码头，有哪些方向？",
       "① 等船 · 长笛先唱，电钢琴在换气时接一句。\n\n② 离港 · 吉他弹切分，贝斯带出船身的摇晃。\n\n③ 入夜 · 弦乐慢慢铺开，最后只剩两声钢琴。\n\n选一个方向，也可以把两种画面接起来。");
     await shot("06-guided", "document.querySelector('.creation-mode').value === 'guided' && document.querySelector('.assistant').innerText.includes('③ 入夜')");
-    await select(".blueprint-toggle");
-    await select(".blueprint-enable input");
+    await input("textarea[aria-label=创作想法]", "从等船写到入夜，尾声留一点空白。");
+    await select("[aria-label=创作蓝图]");
+    const blueprint = "dialog.blueprint-dialog[open]";
+    await wait(`!!document.querySelector('${blueprint}:modal')`);
     const draft = {
       style: "轻爵士室内乐", mood: "黄昏，海风渐息", key: "D 大调", meter: "4/4", bpm: "108",
       duration: "20 小节", lead: "长笛", backing: "电钢琴、吉他、贝斯", space: "短混响，近景",
@@ -328,21 +327,28 @@ async function capture({ app, win, js, resizeWindow }) {
     await change("[aria-label=拍号]", draft.meter);
     for (const [key, value] of Object.entries(draft)) {
       if (key === "key" || key === "meter") continue;
-      const index = Object.keys(blueprintFields).indexOf(key);
-      await input(`.blueprint-fields > label:nth-child(${index + 2}) input`, value);
+      await input(`${blueprint} input[placeholder=${JSON.stringify(blueprintPlaceholders[key])}]`, value);
     }
-    await input("textarea[aria-label=创作想法]", "从等船写到入夜，尾声留一点空白。");
-    await wait("document.querySelector('.blueprint-toggle').innerText.includes('已填 11 项')");
+    await shot("07-blueprint", `document.querySelector('${blueprint} input[role=switch]')?.checked &&
+      [...document.querySelectorAll('${blueprint} .blueprint-fields :is(input, select)')].every(control => control.value)`);
+    await click("完成");
+    const pills = "[aria-label=随消息发送的蓝图]";
+    await wait(`!document.querySelector('${blueprint}') && document.querySelectorAll('${pills} button').length === ${Object.keys(draft).length}`);
+    assert.deepEqual(await js(`Array.from(document.querySelectorAll('${pills} button'), button => button.title)`),
+      Object.entries(draft).map(([key, value]) => `${blueprintFields[key]}：${value}`));
     assert.deepEqual(await js("JSON.parse(localStorage.getItem('music-workspace')).tasks[0].blueprint"), draft);
-    await shot("07-blueprint", "document.querySelector('.blueprint-enable input').checked && !!document.querySelector('.blueprint-fields')");
-    await select(".blueprint-enable input");
+    await select("[aria-label=创作蓝图]");
     await click("清空");
-    await select(".blueprint-toggle");
+    await click("完成");
+    await wait(`!document.querySelector('${blueprint}, ${pills}')`);
     await change(".creation-mode", "direct");
     await turn("选等船。长笛居中，进主题前加两个轻柔的引子音。",
       "长笛已经移到中央。第二小节末尾加了两个轻轻上行的八分音符，把旋律引进第三小节。",
       { track_id: "trk-1", pan: 0 });
-    await shot("05-direct", "document.querySelector('.creation-mode').value === 'direct' && !!document.querySelector('.result-actions .listen-controls button:enabled')");
+    await shot("05-direct", `document.querySelector('.creation-mode').value === 'direct' &&
+      document.querySelector('.project-result-bar strong')?.textContent === '潮汐来信' &&
+      !!document.querySelector('.project-result-bar .version-chip:enabled') &&
+      !!document.querySelector('.project-result-bar .listen-controls button:enabled')`);
     await select("[aria-label=展开或收起编曲台]");
     const tracks = "document.querySelectorAll('.track-header').length";
     await wait(`${tracks} === 8 && document.querySelector('.song-overview canvas')?.width > 400`);
@@ -354,7 +360,7 @@ async function capture({ app, win, js, resizeWindow }) {
     if (position > 0) await input(zoom, position - 1);
     await js("document.querySelector('.work article').scrollTop = 0");
     await shot("01-workspace", `${tracks} === 8 && document.querySelector('main').dataset.workspaceView === 'split'`);
-    await select("[aria-label=收起编曲台]");
+    await select("[aria-label=展开或收起编曲台][aria-expanded=true]");
     await turn("中间听起来还是有点挤，有什么办法？",
       "先把两件伴奏乐器分开。电钢琴往左，尼龙吉他往右，给长笛留出正中的位置。音量可以先不动。");
     await turn("就这么调。尾声再加一声轻轻的长笛，改好就保存。",
@@ -439,8 +445,8 @@ async function capture({ app, win, js, resizeWindow }) {
     await wait("!document.querySelector('.mixer-panel') && document.activeElement.matches('[data-mixer-trigger]')");
     await js("document.activeElement.blur()");
     await click("导出");
-    await shot("11-export", `document.activeElement === document.body && document.querySelector(".playback-strip audio")?.readyState >= 2 && ['导出 WAV','导出 MP3','导出整曲 MIDI','导出 MusicXML','导出分轨','导出 DAW 交接包'].every(label =>
-      [...document.querySelectorAll('.export-actions button:enabled')].some(b => b.innerText === label))`);
+    await shot("11-export", `!!document.querySelector("dialog.export-dialog[open]:modal") && document.querySelector(".playback-strip audio")?.readyState >= 2 && ['导出 WAV','导出 MP3','导出整曲 MIDI','导出 MusicXML','导出分轨','导出 DAW 交接包'].every(label =>
+      [...document.querySelectorAll('dialog.export-dialog[open] .export-actions button:enabled')].some(b => b.innerText === label))`);
   } finally {
     server.closeAllConnections();
     server.close();

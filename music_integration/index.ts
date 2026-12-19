@@ -1,4 +1,5 @@
 // Public host API. The MCP server starts only through its executable entry.
+export { CheckpointStore, type VersionEntry, type VersionKind } from './packages/core/checkpoints.js';
 export { amtCacheDirectory, openCachedStem } from './packages/core/amt-cache.js';
 export type { AudioReferenceBundle, ReferenceBundle } from './packages/core/reference-bundle.js';
 export { hasReferenceHarmonyEvidence } from './packages/core/reference-facts.js';
