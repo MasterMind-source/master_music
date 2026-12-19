@@ -1,6 +1,6 @@
 # EIP-001｜Headless Engine 核心公开能力
 
-状态：`STABLE`（**v1.1**，2026-12-01 在 v1.0 稳定基线上向后兼容演进，完成 `E11/E12` 动态音源目录 + `request_id` 全量回显 + `export_stem` 冷启动修复）
+状态：`STABLE`（v1.1，向后兼容）
 
 ## 提出方与用途
 
@@ -121,32 +121,10 @@ Engine 拥有真实工程、轨道、资源、执行状态和持久化生命周�
 - 局部保护：范围替换只修改指定范围，其他轨道与范围保持不变；跨边界长音符当前保留原音符。
 - 版本：本文件和 `stdio-jsonl/0.1` 均为草案。向后兼容要求保留旧 `status`/`error_code`，新增字段应可忽略；破坏性变更递增协议草案版本并重新实测。
 
-## 实测证据
+## 兼容性与扩展能力
 
-- E06 实验报告（未随仓库分发）
-- 独立参考客户端（未随仓库分发）
-- E06 客户端验收（未随仓库分发）
-- E01–E05 客户端与报告（未随仓库分发）
-- E07 长程稳定性与完整作品验收（未随仓库分发）（技术验收已通过；人工试听仍由 `HUMAN_LISTENING_COMPLETED=NO` 明确留白）
-- E08 Integration 交接包（未随仓库分发）
-- E08 七类契约样例（未随仓库分发）
-- E08 一键独立回归（未随仓库分发）
-
-## J5 正式联合评审决议（2026-11-30，`STABLE` v1.0）
-
-- 联合证据链已闭合：`E09 多乐器与 CC 报告`（未随仓库分发）、[`J1 多乐器联调`](../../music_agent_core/docs/experiments/J1_multi_instrument_e2e_report.md)、[`J2 交互 TUI 与 JACK/Dummy 试听`](../../music_agent_core/docs/experiments/J2_tui_mcp_live_audition_report.md)、[`J3 32 小节与分析自检`](../../music_agent_core/docs/experiments/J3_full_form_and_self_check_report.md)、[`J4 Pi 性能基准`](../../music_agent_core/docs/experiments/J4_pi_perf_benchmark_report.md)。
-- 评审结论：
-  1. 确认 stdio JSONL 作为 Engine 本地控制面，由 `music_integration` 对上提供标准 stdio MCP Server；
-  2. 确认 `batch` 维持 `stop_on_error` + 显式恢复语义；
-  3. 确认相对 `artifact` 路径由 Integration 沙箱管理并附带 SHA-256 与音频元数据；
-  4. 确认 `session_summary` 与 `midi_range_replace` 的半开区间 `[start, end)` 与 CC 保护满足全部 V2 编曲/修订需求；
-  5. 经 `HUMAN_REVIEW` 批准，`EIP-001` 正式晋升为 **`STABLE`（v1.0）**，11 项能力全部标记 `integration-verified`，变更记录见 [`contracts/changelog/2026-11-30_J5_eip001_aip001_stable.md`](../changelog/2026-11-30_J5_eip001_aip001_stable.md)。向后兼容规则：保留既有 `status`/`op`/`error_code` 语义，新增响应字段对旧消费方可忽略，破坏性变更须递增主版本号并重新走联合评审。
-
-## V2.1 / V2.2 增量演进（2026-12-01，`STABLE` v1.1，向后兼容）
-
-- 对应变更记录：[`contracts/changelog/2026-12-01_V2.2_contracts_v1.1.md`](../changelog/2026-12-01_V2.2_contracts_v1.1.md)
-- 实测证据：`headless_music_engine/tests/e11_sound_registry_client.py`、`music_integration/tests/i06_v22_remediation.test.ts`、`music_agent_core/scripts/run_j6_v21_three_layer_e2e.ts`、`music_agent_core/scripts/run_j7_v22_real_llm_v2_e2e.ts`。
-- v1.1 新增与加固语义（100% 向后兼容 v1.0）：
-  1. **动态音源注册表与预览**（`E11`）：新增 `sound_search`、`sound_register`、`sound_update`、`sound_remove`、`sound_scan`、`sound_validate`、`sound_preview`，支持自动解析 SF2 `phdr` 全量 Bank/Program 预设、动态发现系统 LV2 乐器、配置 `fallback_sound_id` 及 manifest 持久化（`flock` + `fsync` 原子落盘，失败显式返回 `manifest_save_failed`）；
-  2. **全量 `request_id` 响应回显**（`E12`）：所有成功、拒绝与失败 JSONL 响应均稳定回显请求方 `request_id`，配合上层 `EngineAdapter` 串行队列与精确关联杜绝并发串包；
-  3. **`export_stem` 首次冷启动修复与安全边界**（`E12`）：`master`/`master_bus` 直接跳过 solo 走全混导出；普通轨在导出前保存/恢复 solo 与 mute 并内置非空 MIDI 冷启动重渲染兜底；`sound_scan` 强制深度上限（`<= 6`）、条目上限（`<= 2000`）与跳过 symlink/dotfile；`track_delete` 同步清理 `sound_bindings_`；`discover` 报告 `headless-music-engine-v2.2`。
+- **向后兼容规则**：保留既有 `status`、`op` 与 `error_code` 语义；新增响应字段对旧消费方可安全忽略；破坏性变更须递增协议主版本。
+- **动态音源注册与预览**：支持 `sound_search`、`sound_register`、`sound_update`、`sound_remove`、`sound_scan`、`sound_validate`、`sound_preview`，支持 SF2 `phdr` 预设解析、`fallback_sound_id` 及带 `flock` + `fsync` 原子落盘的注册表持久化；`sound_scan` 约束深度与条目上限并跳过符号链接和隐藏文件。
+- **全量 `request_id` 回显**：所有成功、拒绝与失败 JSONL 响应均回显请求方 `request_id`，配合上层串行队列实现精确关联。
+- **分轨导出保护**：`export_stem` 在导出前保存并恢复轨道 `solo`/`mute` 状态，主总线导出不修改单轨独奏状态；删除轨道时同步清理绑定关系。
+- **Schema 2.0、音源绑定与候选混音扩展**：见 [PROJECT_2.md](PROJECT_2.md)、[SOUND_V2.md](SOUND_V2.md) 与 [CANDIDATE_MIX.md](CANDIDATE_MIX.md)。

@@ -1,4 +1,4 @@
-# 音源能力查询（EXPERIMENTAL）
+# 音源能力查询
 
 `music_sound(action=capabilities)` 按实际绑定查询 `track_id`，也可在选音色前传 `sound_id` 和 `preset_id`。轨道查询可附零基右开 `start_bar`、`end_bar`，以及 `session_id`、`expected_revision`。可用 `probes` 提交最多 16 对 `pitch`、`velocity` 验证孤立发声。查询保留工程修订和撤回历史。
 

@@ -1,4 +1,4 @@
-# 创作与曲式复核（EXPERIMENTAL）
+# 创作与曲式复核
 
 Agent 按音乐意图组织动机、段落、声部和音色。绑定音色后可用 `music_inspect(view=sound_capabilities)` 查验可演奏范围与控制能力。按乐段写入后，可用 [MIDI 乐句复核](PHRASE_REVIEW.md)、曲式审计和渲染测量核对实际工程，再由 Agent 决定如何修订。
 
@@ -10,8 +10,6 @@ Agent 按音乐意图组织动机、段落、声部和音色。绑定音色后�
 - `texture_contrast` 汇总 `min_active_tracks`、`max_active_tracks`、`full_cast_sections`、`total_sections` 和最多 16 个 `always_active_track_ids`。`full_cast_sections` 统计全部 MIDI 轨均发声的段落，零轨工程为 0。
 - `midi_after_sections` 记录审计范围后仍存在的新起音和跨界持音，可在整曲复核时定位尾段。
 - `music_style` 与参考曲重编继续使用现有风格、曲式与配器能力。自由原创可直接使用工程写入、MIDI 回读和音频复核。
-
-本次移除实验模式 `gestures`、`origins`、`develop`、`place`、`realization`、`sketch`，以及 `form_audit` 的 `sketch_ref` 路径。
 
 ## 层级边界
 

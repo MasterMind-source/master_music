@@ -1,62 +1,59 @@
 # Master Music 安装包与素材来源
 
-[下载表](../README.md#下载与开始)对应 [发布清单](../scripts/release_assets.py)中的 `v0.2.4`，四个平台安装包的版本均为 `0.2.4`。混音功能见[图文手册](USER_MANUAL.md#调音台与母带计量)。安装包版本、工程最低版本和工程 Schema 分别核对。
+[下载表](../README.md#下载与开始)对应 [发布清单](../scripts/release_assets.py)中的 `v0.2.4`，四个平台安装包的版本均为 `0.2.4`。调音台与混音操作见[图文手册](USER_MANUAL.md#调音台与母带计量)。安装包版本、工程最低应用版本和工程 Schema 版本各自独立核对。
 
 ## 核对安装包与运行资源
 
-- 下载后按发布页的 `SHA256SUMS.txt` 核对安装包文件本身。GitHub Actions 外层归档摘要只用于传输校验。Windows CI 归档另含 `windows-manifest.json`，记录文件名、版本、架构、AppId、安装包和运行时清单的 SHA-256。
-- 桌面运行时使用 [Electron 44.12.2](https://github.com/electron/electron/releases/tag/v44.12.2)，版本见[桌面依赖](../music_desktop/package.json)。安装后的 `resources/runtime/runtime-manifest.json` 记录运行资源、技能摘要与 JavaScript 组件。
-- [官方技能摘要清单](../music_desktop/scripts/skill-resources.mjs)为 0.2.0 至 0.2.4 的每个版本分别固定 20 份技能。0.2.4 更新了 [C-Pop 抒情](../music_agent_core/skills/cpop-ballad/SKILL.md)和 [K-Pop 电子](../music_agent_core/skills/kpop-electronic/SKILL.md)两份技能的摘要。下方 10 份参考曲风的原始 MIDI 摘要与技能文件摘要用途不同。
-- Windows 的[原位升级示例](../music_desktop/README.md#测试与打包)覆盖 0.2.2 到 0.2.4。验收时按版本核对技能，检查 Schema 1.0 夹具和含效果器、发送、返回和锁轨的 2.0 工程能否重开并离线渲染出非静音音频，同时比对工程和 `music_invariants.json` 的长度和摘要。
+- 下载后请按发布页的 `SHA256SUMS.txt` 核对安装包文件本身。Windows CI 归档另含 `windows-manifest.json`，记录文件名、版本、架构、AppId、安装包与运行时清单的 SHA-256。
+- 桌面运行时使用 [Electron 44.12.2](https://github.com/electron/electron/releases/tag/v44.12.2)，依赖清单见[桌面配置](../music_desktop/package.json)。安装目录中的 `resources/runtime/runtime-manifest.json` 记录了运行资源、技能摘要与 JavaScript 组件。
+- [官方技能摘要清单](../music_desktop/scripts/skill-resources.mjs)固定 20 份内置官方技能的 SHA-256（其中 `v0.2.4` 更新了 [C-Pop 抒情](../music_agent_core/skills/cpop-ballad/SKILL.md)和 [K-Pop 电子](../music_agent_core/skills/kpop-electronic/SKILL.md)两份技能）。下方 10 份参考曲风的原始 MIDI 摘要与技能文件摘要用途不同。
 
 ## 工程兼容性
 
-新工程仍使用 Schema 2.0。交接工程前，请按**已写入的字段**核对 `minimum_app_version`。协作者还在用旧版时，先保留原工程副本，或交付[同起点的 MIDI 和分轨](USER_MANUAL.md#导出当前工程)。
+新工程默认使用 Schema 2.0。分享或迁移工程前，请按已写入的特性核对 `minimum_app_version`。若协作者仍在使用旧版本，建议先保留原工程副本，或导出[同起点对齐的 MIDI 和分轨](USER_MANUAL.md#导出当前工程)。
 
-| 工程内容 | 最低应用版本与限制 |
+| 工程特性 | 最低应用版本与限制 |
 | --- | --- |
-| [软饱和](../contracts/engine-integration/CANDIDATE_MIX.md#021-批次-3-增量) `saturation`，未使用新版输入增益或并行压缩 | 最低 0.2.1，旁通也一样。0.2.0 拒绝打开且不覆盖原文件。 |
-| [输入增益或并行压缩](../contracts/engine-integration/CANDIDATE_MIX.md#022-批次-1a) | 显式写入音轨 `input_trim_db` 或压缩器 `blend` 后最低 0.2.2。即使写入 0 dB、全湿或处于旁通状态，0.2.1 仍会拒开。其他效果原有的 `blend` 不触发这一要求。 |
+| [软饱和](../contracts/engine-integration/CANDIDATE_MIX.md#软饱和效果与提交验峰) `saturation`（未使用输入增益或并行压缩） | 最低 `0.2.1`（即使处于旁通状态）。`0.2.0` 拒绝打开且不覆盖原文件。 |
+| [输入增益或并行压缩](../contracts/engine-integration/CANDIDATE_MIX.md#输入增益与并行压缩) | 显式写入音轨 `input_trim_db` 或压缩器 `blend` 后最低 `0.2.2`（即使值为 0 dB、全湿或旁通）。其他效果原有的 `blend` 不触发此要求。 |
 
-Schema 1.0 禁用软饱和及上述两个新字段。新调音台的[效果器编辑](USER_MANUAL.md#效果器与信号流)、[离线 GR 统计](../contracts/engine-integration/CANDIDATE_MIX.md#离线增益衰减)与[混音结果试听](USER_MANUAL.md#试听和撤销)使用本地引擎和桌面播放器。AI 混音优化发送摘要与计量，不发送音频。[提交前的真峰值检查](../contracts/integration-agent/DESKTOP_EDITS.md#022-批次-2--ai-混音优化回执)覆盖全曲及完整自然尾音，要求 `< -0.3 dBTP`。
+Schema 1.0 禁用软饱和及上述两项新字段。调音台[效果器编辑](USER_MANUAL.md#效果器与信号流)、[离线 GR 统计](../contracts/engine-integration/CANDIDATE_MIX.md#离线增益衰减)与[混音对比试听](USER_MANUAL.md#试听和撤销)均在本地运行。独立 AI 混音仅发送工程摘要与计量数据，不上传音频，[提交前的真峰值校验](../contracts/integration-agent/DESKTOP_EDITS.md#ai-混音优化回执)覆盖全曲及完整自然尾音，要求严格低于 `−0.3 dBTP`。
 
-## Rust Lite 引擎（LGPL-2.1-or-later）
+## Rust 音频引擎（LGPL-2.1-or-later）
 
 随包引擎由本仓库的 [music_engine](../music_engine/) 构建，许可见 [Cargo.toml](../music_engine/Cargo.toml)。运行时清单按平台记录可执行文件的 SHA-256。
 
 ## Windows 随包 FFmpeg 与 FFprobe（GPLv3）
 
-Linux 安装包（Fedora RPM / Debian DEB）通过系统软件包依赖提供 FFmpeg。macOS 可通过 Homebrew 或系统环境提供 FFmpeg。Windows 安装包附带 FFmpeg 和 FFprobe 的 GPLv3 静态构建 `N-129786-g3166f4523b-20261210`，许可随解码器保存。可查阅 [FFmpeg 对应源码](https://github.com/FFmpeg/FFmpeg/tree/3166f4523bb7c31e18fdcc498d41fc5c284a21ab)、[固定版本的构建脚本与依赖来源](https://github.com/FFmpeg-Builds/FFmpeg-Builds/tree/572b5a81cf03f3b5cee8763e21d8bac1201edf0b)和[上游 Windows 原始构建](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-12-10-15-30)。构建脚本的 `download.sh` 与 `scripts.d/` 提供依赖源码下载方式，可在[对应构建记录](https://github.com/FFmpeg-Builds/FFmpeg-Builds/actions/runs/48561951709)中查看上游归档。
+Linux 安装包（Fedora RPM / Debian DEB）通过系统软件包依赖提供 FFmpeg；macOS 可通过 Homebrew 或系统环境提供 FFmpeg。Windows 安装包附带 FFmpeg 和 FFprobe 的 GPLv3 静态构建 `N-129786-g3166f4523b-20261210`，许可随解码器一并保存。对应来源见 [FFmpeg 源码](https://github.com/FFmpeg/FFmpeg/tree/3166f4523bb7c31e18fdcc498d41fc5c284a21ab)、[固定版本构建脚本与依赖](https://github.com/FFmpeg-Builds/FFmpeg-Builds/tree/572b5a81cf03f3b5cee8763e21d8bac1201edf0b)、[上游 Windows 构建发布](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-12-10-15-30)与[上游构建归档](https://github.com/FFmpeg-Builds/FFmpeg-Builds/actions/runs/48561951709)。
 
 ## 随包 FluidR3 GM（SF2）
 
-Frank Wen 的 [Fluid SoundFont 3.1](https://github.com/pianobooster/fluid-soundfont/releases/tag/v3.1) 使用 MIT 许可，随包保留[版权和许可全文](../music_desktop/licenses/FluidR3.txt)。[打包校验](../scripts/soundfont.mjs)分别核对以下两项。
+Frank Wen 的 [Fluid SoundFont 3.1](https://github.com/pianobooster/fluid-soundfont/releases/tag/v3.1) 采用 MIT 许可，随包保留[版权与许可全文](../music_desktop/licenses/FluidR3.txt)。[校验脚本](../scripts/soundfont.mjs)核对以下两项摘要：
 
 | 文件 | SHA-256 |
 | --- | --- |
-| [FluidR3_GM.sf2](https://github.com/pianobooster/fluid-soundfont/releases/download/v3.1/FluidR3_GM.sf2)，148398306 B | `74594e8f4250680adf590507a306655a299935343583256f3b722c48a1bc1cb0` |
-| FluidR3.txt，换行统一为 LF | `2c32fec804c1a8e98975931a3f01f93e334854ac430fad0a1251086f729fd6d6` |
+| [FluidR3_GM.sf2](https://github.com/pianobooster/fluid-soundfont/releases/download/v3.1/FluidR3_GM.sf2)，148,398,306 B | `74594e8f4250680adf590507a306655a299935343583256f3b722c48a1bc1cb0` |
+| FluidR3.txt（LF 换行） | `2c32fec804c1a8e98975931a3f01f93e334854ac430fad0a1251086f729fd6d6` |
 
-## 源码新增的示例与曲谱依赖
-
-下列资源对应当前开发源码。下载版以发布清单及包内的运行时清单为准。
+## 内置离线示例与曲谱排版依赖
 
 | 资源 | 来源与用途 | 核验 |
 | --- | --- | --- |
-| [tide-letter.mproj.json](../music_desktop/assets/tide-letter.mproj.json)，57,590 B | 仓内《潮汐来信》离线示例。8 条 MIDI 轨、20 小节，仅绑定随包 FluidR3 GM，带共享混响，无外部音频。 | [资源脚本](../music_desktop/scripts/resources.mjs)复制到运行时并登记大小和 SHA-256。`1195fad21bda2825e81baf9ec58ffa52fb041ca96127adedede779788f96f776` |
-| [@xmldom/xmldom 0.9.12](https://registry.npmjs.org/@xmldom/xmldom/-/xmldom-0.9.12.tgz) | MIT。[桌面构建依赖](../music_desktop/package.json)，[排谱模块](../music_desktop/src/score-pages.ts)用它读取本机生成的 MusicXML 3.1 并排版静态 SVG，再由 Electron 隔离打印 A4 PDF。 | [锁文件](../music_desktop/package-lock.json)中的 npm 完整性摘要为 `sha512-5AXjrcMClTryPe9LgZrygpB1lj7s0S9E0+W+AHaVKAVyHanafK86iPSvG5xHVSp/jC+VH1UXu0TAEmY279xH7A==` |
+| [tide-letter.mproj.json](../music_desktop/assets/tide-letter.mproj.json)，57,590 B | 内置《潮汐来信》离线示例工程。8 条 MIDI 轨、20 小节，仅绑定随包 FluidR3 GM，含共享混响，无外部音频。 | [资源脚本](../music_desktop/scripts/resources.mjs)打包时登记大小与 SHA-256：`1195fad21bda2825e81baf9ec58ffa52fb041ca96127adedede779788f96f776` |
+| [@xmldom/xmldom 0.9.12](https://registry.npmjs.org/@xmldom/xmldom/-/xmldom-0.9.12.tgz) | MIT。[桌面依赖](../music_desktop/package.json)，[排谱模块](../music_desktop/src/score-pages.ts)用于读取本机生成的 MusicXML 3.1 并排版静态 SVG，再由 Electron 隔离打印 A4 PDF。 | [锁文件](../music_desktop/package-lock.json)完整性摘要：`sha512-5AXjrcMClTryPe9LgZrygpB1lj7s0S9E0+W+AHaVKAVyHanafK86iPSvG5xHVSp/jC+VH1UXu0TAEmY279xH7A==` |
 
-[示例回归](../music_desktop/tests/offline-example.test.cjs)逐字节核对原件与清单并渲染各段。[实测图库与作品](../examples/v024-showcase/README.md)包含《山谷木屋》的干声与聊天混音对照。作品资料包只列音源依赖，接收方需自行准备相应音源。
+[离线示例测试](../music_desktop/tests/offline-example.test.cjs)负责逐字节校验内置示例并渲染各段。更多完整作品与工程见[十首作品展区](../examples/v024-showcase/README.md)。导出的作品资料包仅列出音源依赖清单，接收方需自行准备第三方音源。
 
-## 10 份参考曲风技能（H8）
+## 10 份参考曲风技能的公有领域溯源
 
-2026-12-16 逐曲核对。发行内容仅有汇总统计和原创写作建议。原始 MIDI、谱面、逐小节和声草稿和音符序列均不随包分发。[白名单](../music_desktop/scripts/skill-resources.mjs)固定全部 20 份技能文件的 SHA-256，区别于下表的下载摘要。
+以下 10 份参考曲风技能仅包含汇总统计特征与原创写作建议，**不随包分发**原始 MIDI、谱面、逐小节和声草稿或音符序列。[技能清单](../music_desktop/scripts/skill-resources.mjs)固定全部 20 份技能文件的 SHA-256，与下表的原始 MIDI 下载摘要分别管理。
 
-### 三层依据
+### 三层版权核对依据
 
-- **作品**按[作曲家生卒资料](https://www.mutopiaproject.org/composers.html)及所列出版记录核对。作者均已去世逾 70 年，表中旧版均于 1912 年或以前出版。PD 表示公有领域。对早期出版物按美国[版权期限说明](https://www.copyright.gov/circs/circ15a.pdf)核对，即使计满 95 年也已届满。其他地区适用当地期限。
-- **编配与版本**逐项列出曲目页 Source 对应的旧版及特别编订者。各页 Copyright 均为 Public Domain，新制谱贡献按 [Mutopia 的公有领域声明](https://www.mutopiaproject.org/legal.html#publicdomain)核对。歌曲只统计器乐及声部 MIDI，不采用歌词。
-- **MIDI 序列**按[站点列明的 MIDI 发行范围](https://www.mutopiaproject.org/)和各曲目页同一 PD 声明下的 MIDI file 直链核对。下列均为 LilyPond 制谱回放，文件内生成器版本与页载版本相符，无冲突版权事件。表中列出维护者及生成器版本。许可依据来自页面，文件内元数据仅用于交叉核对。
+- **作品**：按[作曲家生卒资料](https://www.mutopiaproject.org/composers.html)及出版记录核对。作者均已去世逾 70 年，所引旧版均于 1912 年或以前出版（PD 表示公有领域；按美国[版权期限说明](https://www.copyright.gov/circs/circ15a.pdf)亦已届满，其他地区适用当地法律）。
+- **编配与版本**：逐项核对曲目页 Source 对应的旧版及编订者，各页 Copyright 均为 Public Domain，新制谱贡献按 [Mutopia 公有领域声明](https://www.mutopiaproject.org/legal.html#publicdomain)核对；声乐作品仅统计器乐与声部 MIDI，不包含歌词。
+- **MIDI 序列**：均来自 [Mutopia Project](https://www.mutopiaproject.org/) 同一公有领域声明下的 LilyPond 制谱回放直链，文件内元数据与页面维护者及生成器版本一致，无冲突版权声明。
 
 | 曲目及许可页 | 作品（卒年） | 编配与版本 | MIDI 序列 |
 | --- | --- | --- | --- |
@@ -86,20 +83,18 @@ Frank Wen 的 [Fluid SoundFont 3.1](https://github.com/pianobooster/fluid-soundf
 | [ref-genre-romantic-lied](../music_agent_core/skills/ref-genre-romantic-lied/SKILL.md) | [#2046](https://www.mutopiaproject.org/ftp/SchumannR/O25/02_Freisinn/02_Freisinn.mid) | `32d7a2ef76df3974140fdd8f0332a2b2c922984f3848cf645004fc5a7a31c9e0` |
 | [ref-genre-satb-hymn](../music_agent_core/skills/ref-genre-satb-hymn/SKILL.md) | [#522](https://www.mutopiaproject.org/ftp/HaydnFJ/Austria/Austria.mid) | `5bb7cd104ee5e1532860b922c62862458d869db90e3af84aa9f5e17c061b9867` |
 
-### 统计复算
+### 统计特征复算方法
 
-按上表下载至仓库根目录下的 `.tmp/batch7-midis/<编号>.mid`，以原始字节核对摘要。用仓库已安装的 tsx 运行[离线统计脚本](../music_integration/scripts/reference-stats.ts)，核完清除临时 MIDI。
+按上表下载至临时目录并核对 SHA-256 后，可用[离线统计脚本](../music_integration/scripts/reference-stats.ts)复算各技能中的汇总统计特征（核对完成后清除临时 MIDI）：
 
 ```sh
-music_integration/node_modules/.bin/tsx music_integration/scripts/reference-stats.ts .tmp/batch7-midis/*.mid
+music_integration/node_modules/.bin/tsx music_integration/scripts/reference-stats.ts .tmp/reference-midis/*.mid
 ```
 
-脚本调用 [parseMidiBuffer](../music_integration/packages/core/midi-io.ts) 和 [extractMidiReference、validateMidiReference](../music_integration/packages/core/midi-reference.ts)，校准 revision 0，无覆盖、无裁头。初速以四分音符计，拍号按首次出现顺序去重。按起音到释音的左闭右开区间统计并发峰值，密度为音数除以从零到最后释音的四分音符数。三段按这段拍长等分，分别计起音数。
-
-偏拍为起点不在整四分拍上的音，跨拍为其中持续超过下一整拍的音，分母均为总音数。跨拍只作切分的近似指标，受弱起、复拍与网格偏移影响。三和弦率为候选非 `N` 的小节比例，不代表实际和声标注。比例保留一位小数，速度与密度最多两位。
+脚本调用 [parseMidiBuffer](../music_integration/packages/core/midi-io.ts) 与 [extractMidiReference / validateMidiReference](../music_integration/packages/core/midi-reference.ts)。初速以四分音符计，并发峰值按左闭右开音符区间统计，密度为音数除以从零到末音释音的四分音符数，三段起音按总拍长三等分统计，偏拍与跨拍比例均以总音数为分母，三和弦率为候选非 `N` 的小节占比。
 
 | 编号 | 初速 / 拍号 | 小节 / 音数 | 音高 / 力度 | 峰值 / 密度 | 偏拍 / 跨拍 % | 三和弦 % | 三段起音 |
-| --- | --- | --- | --- | --- | --- | --- | --- |
+| --- | --- | --- | --- | --- | --- | ---: | --- |
 | 185 | 120 · 2/4 | 143 / 1475 | 35–86 / 90 | 5 / 5.17 | 68 / 6.8 | 74.8 | 453 / 506 / 516 |
 | 424 | 110 · 4/4 | 67 / 1021 | 36–87 / 90 | 3 / 3.86 | 93.5 / 58.7 | 74.6 | 318 / 384 / 319 |
 | 1777 | 144 · 4/4、2/4 | 107 / 1448 | 28–92 / 90 | 7 / 3.42 | 44.2 / 1.3 | 87.9 | 487 / 457 / 504 |

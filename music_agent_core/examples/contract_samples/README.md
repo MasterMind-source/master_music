@@ -1,4 +1,4 @@
-# A06 契约样例集
+# 契约样例集
 
 本目录是 AIP-001 的黑盒夹具。运行下面的命令会在内存中驱动高保真 `Eip001FaultSimulator`，只通过公开操作和 `TaskEventEnvelope` 做断言，并生成 7 类 JSONL 报文、事件投影和泄露审计报告：
 

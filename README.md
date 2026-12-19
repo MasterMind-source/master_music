@@ -4,11 +4,11 @@
 
 在 Windows、macOS 或 Linux 上，聊天和手动编曲共用一份本地工程。无需连接模型就能打开示例、换音色、试听和导出。
 
-[下载安装](#下载与开始) · [图文手册](docs/USER_MANUAL.md) · [十首实测](examples/v024-showcase/README.md) · [系统架构](docs/ARCHITECTURE.md) · [设计取舍](docs/DESIGN_PHILOSOPHY.md)
+[下载安装](#下载与开始) · [图文手册](docs/USER_MANUAL.md) · [十首作品](examples/v024-showcase/README.md) · [系统架构](docs/ARCHITECTURE.md) · [设计哲学](docs/DESIGN_PHILOSOPHY.md)
 
 ![《潮汐来信》的桌面工作区与多轨时间线](docs/assets/manual/01-workspace.png)
 
-## 这一版怎样做一首歌
+## 怎样做一首歌
 
 - **起稿**　选「自由直写」或「引导追问」，也可只填蓝图里已经想好的几项。下一轮直接说“副歌前空半拍”，在同一工程里接着改。
 - **精修**　锁住想保留的声部，逐音调整力度与时值。给多轨发送同一条混响，听干湿差别，再查全曲响度与真峰值。
@@ -16,7 +16,7 @@
 
 ## 十种风格试听
 
-点曲名看实机编曲图，点 MP3 打开音频。先听《霓虹午夜疾驰》的[初稿](examples/v024-showcase/t09/turn1.mp3)，再听表中的成品，留意鼓组进入副歌前的半拍。
+点曲名看桌面编曲图，点 MP3 打开音频。可以先听《霓虹午夜疾驰》的[初稿](examples/v024-showcase/t09/turn1.mp3)，再听表中的成品，留意鼓组进入副歌前的半拍。
 
 | 作品与截图 | 风格 | 交互 | BPM / 轨数 | 试听 |
 | --- | --- | --- | ---: | --- |
@@ -31,15 +31,15 @@
 | [09 霓虹午夜疾驰](examples/v024-showcase/t09/screenshots/arrange.png) | 电子舞曲 / Synthwave | 直写＋口语精修 | 124 / 5 | [MP3](examples/v024-showcase/t09/turn2.mp3) |
 | [10 山谷木屋](examples/v024-showcase/t10/screenshots/arrange.png) | 原声民谣室内乐 | 直写＋聊天 AI 混音 | 88 / 7 | [MP3](examples/v024-showcase/t10/post_mix.mp3) |
 
-[查看工程、对话与完整计量](examples/v024-showcase/README.md#实测数据) · [三组改前改后对照](examples/v024-showcase/README.md#版本对照) · [试听范围与人工干预](examples/v024-showcase/README.md#来源与边界)
+[查看工程、对话与完整参数](examples/v024-showcase/README.md#作品参数) · [三组改前改后对照](examples/v024-showcase/README.md#版本对照) · [说明与边界](examples/v024-showcase/README.md#说明与边界)
 
 ## 为什么能接着改
 
-[架构说明](docs/ARCHITECTURE.md)沿着一次写入，解释模型如何通过十个 MCP 工具操作工程，以及 Rust 怎样把音符、效果和共享返回渲染为声音。[设计复盘](docs/DESIGN_PHILOSOPHY.md)从等响盲听、缓存失效和同音重叠丢音讲起，说明哪些决定交给创作者，哪些需要程序校验。
+[系统架构](docs/ARCHITECTURE.md)沿着一次写入，说明模型如何通过十个 MCP 工具操作工程，以及 Rust 音频引擎如何把音符、效果和共享返回渲染为声音。[设计哲学](docs/DESIGN_PHILOSOPHY.md)按产品形态、审美边界、架构分层、交互路由、上下文缓存与交付验证六个维度，说明哪些决定留给创作者、哪些交由程序强校验。
 
 ## 下载与开始
 
-[正式版发布页][release]对应 **v0.2.4**。下列链接在发布后生效。下载后请用发布页的 `SHA256SUMS.txt` 核对安装包，升级前退出应用并[备份工程](music_desktop/README.md#导入备份与恢复)。
+从 [v0.2.4 发布页][release]下载对应平台安装包。下载后请用发布页的 `SHA256SUMS.txt` 核对文件，升级前退出应用并[备份工程](music_desktop/README.md#导入备份与恢复)。
 
 | 系统 | 安装包 | 安装方法 |
 | --- | --- | --- |

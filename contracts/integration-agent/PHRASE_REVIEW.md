@@ -1,4 +1,4 @@
-# AIP-PHRASE-01 · MIDI 乐句复核（EXPERIMENTAL）
+# AIP-PHRASE-01 · MIDI 乐句复核
 
 `music_analyze(mode=midi)` 从当前工程返回带 `session_id`、`revision` 的 `phrase_review`。窗口可用小节或拍位指定，零起算、右端不包含。`phrase_roles` 可显式指派 `lead`、`response`、`harmony`、`bass`、`rhythm` 或 `unassigned`。声部事实支持变拍，包括起音、跨小节时值、连奏空隙、主奏交接和声部互动。具备可比材料时，额外返回重复、近重复、移调、留白与应答的证据。
 

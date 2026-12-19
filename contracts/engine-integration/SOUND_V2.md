@@ -1,4 +1,4 @@
-# v5 批 3 冻结 · 用户音源与版本化绑定
+# 用户音源与版本化绑定
 
 Engine 管理用户库与任务本地资源。用户库在任务外持久化，sound_id 永不随名称、路径改变。display_name 可改，aliases 为去重的历史显示名数组。content_sha256 对入口文件原始字节取摘要，sample_dependencies 保存相对路径和各文件 sha256。无采样依赖时 resource_digest 等于 content_sha256，否则对入口摘要和按路径排序的依赖清单作 SHA-256。托管路径仅限宿主。资源变更须新建身份，同内容重连必须校验完整摘要及预设。catalog_revision 在持锁写入时单调递增，known_version 仅为资源探测缓存令牌。改名与重连使预览和各入口列表失效。
 

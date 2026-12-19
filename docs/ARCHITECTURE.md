@@ -1,6 +1,6 @@
 # Master Music v0.2.4 系统架构
 
-从工作区拖动一个音符，或请模型修改整段伴奏，最终都要回答三个问题。谁可以改这份工程？哪一步真的写入了？现在听到的是哪个修订？下文按这三条线说明桌面版的实现。操作步骤见[用户手册](USER_MANUAL.md)，故障数据见[设计复盘](DESIGN_PHILOSOPHY.md)。
+从工作区拖动一个音符，或请模型修改整段伴奏，最终都要回答三个问题。谁可以改这份工程？哪一步真的写入了？现在听到的是哪个修订？下文按这三条线说明桌面版的实现。操作步骤见[用户手册](USER_MANUAL.md)，设计原则与取舍见[设计哲学](DESIGN_PHILOSOPHY.md)。
 
 ## 五层架构
 
@@ -128,4 +128,4 @@ sequenceDiagram
 - **提交与撤销**　活动候选可取消，进入 `COMMITTING` 后断连须核对持久提交身份，确认 `COMMITTED`、`ABORTED` 或进入 `UNCERTAIN`。同一提交可取回原回执。工程和任务记忆按 `group_id` 协调，保存异常先冻结写入并对账。整组撤销或重做重验锁、修订和栈顶身份。重开可能失去内存历史。
 - **可观测性**　[Run Ledger](../music_desktop/src/desktop-ledger.ts)由 Electron Main 单写，按任务、运行、轮、步骤与调用关联，分段追加 NDJSON。队列有界，磁盘满会报告缺口。仅修复末段残缺末行，中段损坏隔离。全局限 128 MiB、保留 30 天。续作依据是保存回执与核盘结果，日志仅供定位。
 
-[共享契约目录](../contracts/README.md) · [演示工程与实测](../examples/v024-showcase/README.md) · [设计与故障复盘](DESIGN_PHILOSOPHY.md)
+[共享契约目录](../contracts/README.md) · [十首作品与工程](../examples/v024-showcase/README.md) · [设计哲学与架构取舍](DESIGN_PHILOSOPHY.md)

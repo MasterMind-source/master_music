@@ -1,18 +1,13 @@
 # Integration ↔ Agent Core 边界
 
-状态：`PROPOSED`。本页是 Integration 提供可发现、可适配能力，Agent Core 消费公开能力时的提案入口，不是已经冻结的协议。
+本目录记录 Integration（`music_integration`）通过 MCP 协议向 Agent Core 与桌面工作台暴露的能力语义、编辑事务和恢复约定。
 
-## 边界目的
+## 规范列表
 
-Integration 暴露能力语义、限制、适配和组合结果；Agent Core 负责用户意图、音乐规划、创作与修订决策、反馈和设计记录。Agent Core 不应依赖 Engine 或 Ardour 的内部实现。
-
-## 提案记录位置
-
-后续提案可在本目录新增 Markdown 文件，并在 [`../interface-index.md`](../interface-index.md) 登记。每份提案遵循接口提案最小记录，明确能力不可用、输入非法、执行失败和状态不确定时的语义。
-
-## R01 待研究
-
-- Agent 场景如何表达能力需求、保护范围、优先级和预期结果。
-- Integration 如何区分直接匹配、组合封装、语义转换、暂不支持和待验证。
-- 反馈、设计记录和外部执行结果如何保持各自所有权。
-- 模拟 Integration 与真实能力联调之间的证据边界。
+- [AIP-001 能力需求与端口契约](AIP-001_agent_core_capability_needs.md)：十工具 MCP 协议、局部修订保护与恢复边界。
+- [桌面编曲与混音扩展](DESKTOP_EDITS.md)：片段与音符事务、选区力度、贝斯局部重编、MIDI 分页与导入、DAW 交接包、调音台编辑与 AI 混音回执。
+- [参考曲工作流](V39_reference_workflow.md)：参考音频/MIDI 提取、拍位与调性校准及可追溯资产管理。
+- [分层编曲与参考响度校准](V40_learned_arrangement_balance.md)：风格融合、局部重编曲与声部电平对照。
+- [联合乐句复核](PHRASE_REVIEW.md)：乐句连接客观证据与受保护范围修订。
+- [创作与曲式复核](COMPOSITION_REVIEW.md)：曲式、声部与合奏客观复核证据。
+- [音源能力查询](SOUND_CAPABILITIES.md)：音源只读能力元数据与映射说明。
