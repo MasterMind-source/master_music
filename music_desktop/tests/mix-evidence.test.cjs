@@ -112,6 +112,10 @@ test("locked routes survive a truncated 64-track console independently of the ob
   const before = JSON.stringify(objectiveAudit(audit, state.tracks));
   const mix = mixContext(state, mixerSnapshot(state), ["t63"]);
   assert.ok(!mix.tracks.some(t => t.track_id === "t63"));
+  const focus = mixContext(state, mixerSnapshot(state), [], undefined, undefined, ["t63"]);
+  assert.equal(focus.tracks[0].track_id, "t63");
+  assert.deepEqual(focus.target_track_ids, ["t63"]);
+  assert.ok(Buffer.byteLength(JSON.stringify(focus)) <= 16384);
   assert.deepEqual(mix.protected_routes, { master:true, returns:[
     {bus_id:"room",locked_track_ids:["t63"],sources:["t63"]},
     {bus_id:"hall",locked_track_ids:["t63"],sources:["room","t3"]},
@@ -234,6 +238,15 @@ test("mixer snapshot keeps group membership, slots, return sends and stable auto
   assert.deepEqual(get("v", "send_automation").after[0].points, points);
   assert.deepEqual(get("master", "gain_automation").after, points);
   assert.doesNotMatch(mixReason(changes, false, "").reason, /undefined/);
+  const { mixCategories } = await import("../src/mix-evidence.ts");
+  const categories = mixCategories(changes, { integrated_lufs: -20, true_peak_dbtp: 0.8 },
+    { integrated_lufs: -18, true_peak_dbtp: -1.2 });
+  assert.deepEqual(categories.map(c => c.title), ["音量与声像", "音色与动态", "空间与自动化", "母带与安全余量"]);
+  const [volume, tone, space, safety] = categories.map(c => c.items.join(" "));
+  assert.match(volume, /输出至.*分组.*-4 dB/);
+  assert.match(tone, /槽位 3.*EQ.*侧链/);
+  assert.match(space, /发送自动化.*房间.*大厅.*母带 增益自动化/);
+  assert.match(safety, /-20.00 LUFS.*-18.00 LUFS.*0.80 dBTP.*-1.20 dBTP.*余量 0.90 dB/);
   b.sends.reverse();
   b.send_automation.reverse();
   assert.deepEqual(mixChanges(after, mixerSnapshot(state)).changes, []);

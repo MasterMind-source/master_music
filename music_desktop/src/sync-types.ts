@@ -77,6 +77,7 @@ export type RunEvent = {
   engine_revision_before?: number; engine_revision_after?: number;
 };
 export type SyncState = {
+  pendingMix?: { txn_id: string; candidate_revision: number; audio_digest?: string };
   resumePoint?: { revision: number; engine?: number; source: "disk" | "save" };
   ledger?: { dropped: number; gap?: string; degraded: boolean };
   diskReopenRequired?: boolean;
@@ -141,6 +142,7 @@ export type MusicInvariantsView = {
   songStage: string;
   sections: readonly {
     id?: string;
+    role?: string;
     name: string;
     start_bar: number;
     end_bar: number;

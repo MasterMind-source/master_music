@@ -18,7 +18,14 @@ test("preload routes mixer edits, track locks and read-only preview checks throu
     await shutdown?.();
     await rm(profile, { recursive: true, force: true, maxRetries: 3 });
   });
+  const fixture = path.join(profile, "signal.wav");
+  let directoryPicks = 0;
   const electron = {
+    dialog: { showOpenDialog: async (_, { properties }) => {
+      if (properties.includes("openFile")) return { filePaths: [fixture] };
+      directoryPicks++;
+      return { filePaths: [profile] };
+    } },
     app: { getPath: () => profile, isPackaged: false },
     protocol: { handle: (_, handler) => { fetchMedia = handler; } },
     ipcMain: { handle: (channel, handler) => handlers.set(channel, handler) },
@@ -58,6 +65,33 @@ test("preload routes mixer edits, track locks and read-only preview checks throu
   assert.deepEqual(await desktop.summary(task), state);
   assert.ok(!events.includes("tracks-changed"));
 
+  await assert.rejects(desktop.optimizeMix(task, undefined, "", state.revision, { transaction: "txn_commit" }), /无效的混音请求/);
+  const forged = { txn_id: "other", candidate_revision: 0, audio_digest: "a".repeat(64) };
+  for (const action of ["previewMix", "applyMix", "discardMix"])
+    await assert.rejects(desktop[action](task, forged), /stale_mix_preview/);
+  await assert.rejects(desktop.resignMix(task), /mix_preview_unavailable/);
+  await assert.rejects(desktop.refreshMix(task, -1), /stale_expected_revision/);
+  await assert.rejects(desktop.exportFiles(task, "mp3", 0, 1, undefined, randomUUID(), undefined, undefined, 2),
+    /invalid_master_trim_db/);
+  assert.deepEqual(await desktop.summary(task), state);
+  assert.ok(!events.includes("tracks-changed"));
+  await t.test("warned export reuses the chosen folder once and meters a separate copy", async () => {
+    await require("node:fs/promises").writeFile(fixture, require("./fixtures/reference-audio.cjs").referenceChords());
+    const added = await desktop.addAudio(task, "signal");
+    const track = added.tracks.at(-1).track_id;
+    const sample = await desktop.importAudio(task, track, 0, added.revision);
+    await desktop.mixerEdit(task, { target: "track", id: track, gain_db: 6 }, sample.revision);
+    const head = await desktop.summary(task);
+    const exportWav = db => desktop.exportFiles(task, "wav", 0, 1, [track], randomUUID(), undefined, undefined, db);
+    const hot = await exportWav();
+    assert.equal(hot.true_peak_warning, "master_clipping");
+    assert.deepEqual(hot.copyRange, { start_bar: 0, end_bar: 1, revision: head.revision });
+    const safe = await exportWav(hot.suggested_master_trim_db);
+    assert.equal(directoryPicks, 1);
+    assert.ok(safe.true_peak_dbtp < -0.3);
+    assert.notEqual(hot.folder, safe.folder);
+    assert.deepEqual(await desktop.summary(task), head);
+  });
   const details = { conflict_kind: "shared_return", locked_track_ids: [id], bus_id: "room" };
   electron.ipcRenderer.invoke = async () => ({ error_code: "locked_scope", details });
   await assert.rejects(desktop.optimizeMix(task, undefined, "", state.revision), { code: "locked_scope", details });

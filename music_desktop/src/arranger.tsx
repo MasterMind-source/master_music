@@ -1,6 +1,7 @@
 import { useTheme, canvasColors, trackShades } from "./theme";
+import { SafeExport, safeCopy, verifiedCopy, type SafeCopy } from "./safe-export";
 import { Mixer } from "./mixer";
-import { MixPreview, canAlign, type MixSide, type useMixOptimization } from "./mix-optimization";
+import { MixPreview, matchGain, type MixSide, type useMixOptimization } from "./mix-optimization";
 import { useMemo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { barAt, barBeat, beatSeconds, secondsBeat, visibleBarlines } from "./transport";
 import { scoreGrids, type ScoreGrid } from "./desktop-types";
@@ -239,7 +240,7 @@ export function Arranger({
   function trackMixLock(track: Track) {
     const lock = lockedScopes?.find(s => s.target === track.track_id && s.start_bar === 0 && s.end_bar === 512);
     return <button className="mix-lock" aria-pressed={!!lock} aria-label={track.name + " 混音锁"}
-      disabled={busy || !!lock && lock.reason !== "混音锁"}
+      disabled={busy || optimization.pending || optimization.busy || !!lock && lock.reason !== "混音锁"}
       title={lock ? "已锁定整轨 · " + lock.reason : "锁定整轨，保护混音、音符和关联路由"}
       onClick={event => {
         event.stopPropagation();
@@ -261,6 +262,8 @@ export function Arranger({
     seekTo?: number;
     stayPaused?: boolean;
     mixSide?: MixSide;
+    mixDraft?: string;
+    mixEnd?: number;
     stereoUrl?: string;
   }>();
   const [rendering, setRendering] = useState(false);
@@ -290,6 +293,7 @@ export function Arranger({
   const [missingSource, setMissingSource] = useState<"audition" | "export">("audition");
   const [grid, setGrid] = useState<ScoreGrid>("1/16");
   const [packageAudio, setPackageAudio] = useState<AudioPreset>("wav");
+  const [copy, setCopy] = useState<SafeCopy>();
   const [exportId, setExportId] = useState<string>();
   const [exporting, setExporting] = useState(false);
   const [multiTracks, setMultiTracks] = useState<string[]>([]);
@@ -350,8 +354,10 @@ export function Arranger({
     range: [number, number] = transport.range,
     trackIds?: string[],
     recover = false,
+    safe?: SafeCopy,
   ) {
     if (exporting) return;
+    if (!safe) setCopy(undefined);
     failedExport.current = { format, range, trackIds };
     setExporting(true);
     setError("");
@@ -373,6 +379,8 @@ export function Arranger({
         if (!alive.current) return;
       }
       if (!(await preflightExport(format, trackIds)) || !alive.current) return;
+      if (safe && (await window.desktop.summary(id)).revision !== safe.revision)
+        throw Error("工程已更新，请重新导出并检查峰值。");
       const jobId = crypto.randomUUID();
       setExportId(jobId);
       const r = await window.desktop.exportFiles(
@@ -381,7 +389,7 @@ export function Arranger({
         range[0] - 1,
         range[1],
         trackIds, jobId, format === "package" ? packageAudio : undefined,
-        ["musicxml", "pdf", "package"].includes(format) ? grid : undefined,
+        ["musicxml", "pdf", "package"].includes(format) ? grid : undefined, safe?.trim,
       );
       if (alive.current && r) {
         const mixNote = r.mix
@@ -392,7 +400,9 @@ export function Arranger({
               : ""
           : "";
         const rate = r.resample ? `（MP3 已降采样 ${r.resample.from / 1000} → ${r.resample.to / 1000} kHz）` : "";
-        setError(`已导出 ${r.count} 个文件到 ${r.folder}${rate}${mixNote}`);
+        setError(safe ? verifiedCopy(r) : `已导出 ${r.count} 个文件到 ${r.folder}${rate}${mixNote}`);
+        setCopy(safe ? undefined : safeCopy(r, r.copyRange?.revision ?? rev, format === "package" ? packageAudio : format,
+          r.copyRange ? [r.copyRange.start_bar + 1, r.copyRange.end_bar] : range, trackIds));
         setMissing([]);
       }
     } catch (e) {
@@ -1118,6 +1128,16 @@ export function Arranger({
     bassComparison.track_id === bassTrack?.track_id &&
     bassComparison.start_bar === transport.range[0] - 1 && bassComparison.end_bar === transport.range[1];
   const mixResult = optimization.result;
+  const mixDraft = mixResult?.state === "ACTIVE" ? mixResult.txn_id : undefined;
+  const focus = pick?.explicit ? pick.track : undefined;
+  const targets = multiTracks.length ? multiTracks : focus ? [focus] : [];
+  const chorus = invariants?.sections.find(s => s.role === "chorus" ||
+    (/副歌|chorus|refrain/i.test(s.name) && !/预副歌|pre.?chorus/i.test(s.name)))
+    ?? (rangeChosen ? { name: "选区", start_bar: transport.range[0] - 1, end_bar: transport.range[1] } : undefined);
+  const [monoMix, setMonoMix] = useState(false);
+  const [loopMix, setLoopMix] = useState(false);
+  const context = useRef<AudioContext | null>(null);
+  const matchNode = useRef<GainNode | null>(null);
   const [aligned, setAligned] = useState(true);
   const [expired, setExpired] = useState<string[]>([]);
   const [switching, setSwitching] = useState(false);
@@ -1130,9 +1150,27 @@ export function Arranger({
     playback.trackId === scopeTrack &&
     (!playback.comparisonId || bassComparisonCurrent)));
   useEffect(() => {
-    setAligned(true);
+    if (mixDraft) {
+      setAligned(true);
+      setMonoMix(false);
+      setLoopMix(false);
+    }
+  }, [mixDraft]);
+  useEffect(() => {
     setExpired([]);
-    if (side && !currentMix) clearPlayback();
+    if (!side || currentMix) return;
+    const url = side === "before" ? mixResult?.before_audio : mixResult?.after_audio;
+    if (url && mixDraft && playback.mixDraft === mixDraft && mixResult && timeline) {
+      // A new range starts at its own origin. A reissued URL keeps the playhead.
+      const seconds = (mixResult.start_samples ?? 0) / timeline.sample_rate;
+      const sameRange = seconds === playback.seconds && playback.mixEnd === mixResult.end_samples &&
+        !!mixResult.loop === (playback.range === "选段");
+      const seekTo = sameRange ? audio.current?.currentTime : 0;
+      const stayPaused = audio.current?.paused;
+      audio.current?.pause();
+      setPlaying(false);
+      setPlayback({ ...playback, url, seconds, mixEnd: mixResult.end_samples, range: mixResult.loop ? "选段" : "全曲", seekTo, stayPaused });
+    } else clearPlayback();
   }, [mixResult?.before_audio, mixResult?.after_audio]);
 
   function clearPlayback() {
@@ -1145,7 +1183,7 @@ export function Arranger({
     if (url === playback?.url) clearPlayback();
   }
   useEffect(() => {
-    if (!mixer || !mixResult) return;
+    if (!mixer || !mixResult || mixResult.state === "UNCHANGED") return;
     let live = true;
     function check() {
       for (const url of new Set([mixResult?.before_audio, mixResult?.after_audio])) {
@@ -1166,6 +1204,10 @@ export function Arranger({
     const player = audio.current;
     setSwitching(true);
     try {
+      if (nextSide) {
+        context.current ??= new AudioContext();
+        await context.current.resume();
+      }
       const mono = !nextSide && !playback?.stereoUrl;
       const next = mono ? await window.desktop.monoCheck(id, source)
         : { status: await window.desktop.previewStatus(id, source), url: source };
@@ -1175,10 +1217,18 @@ export function Arranger({
         if (!nextSide) setError("试听已过期，请重新试听。");
         return;
       }
+      if (nextSide && player && playback?.url === next.url) {
+        if (player.paused) await player.play();
+        else player.pause();
+        return;
+      }
       const keep = !nextSide || currentMix;
-      const seekTo = keep ? player?.currentTime : 0;
-      const stayPaused = keep && player?.paused;
-      const base = nextSide ? { mixSide: nextSide, timeline, seconds: 0, range: "全曲", revision: mixResult!.revision } : playback!;
+      const waiting = player && player.readyState < 1;
+      const seekTo = keep ? waiting ? playback?.seekTo : player?.currentTime : 0;
+      const stayPaused = keep && (waiting ? playback?.stayPaused : player?.paused);
+      const base = nextSide ? { mixSide: nextSide, mixDraft, mixEnd: mixResult!.end_samples, timeline,
+        seconds: (mixResult!.start_samples ?? 0) / timeline.sample_rate,
+        range: mixResult!.loop ? "选段" : "全曲", revision: mixResult!.revision } : playback!;
       if (playback?.url !== next.url) {
         player?.pause();
         setPlaying(false);
@@ -1212,14 +1262,33 @@ export function Arranger({
     };
   }, [playback?.url]);
   const auditionMatch = bassComparison?.loudness?.match;
-  const gainDb = currentMix && aligned && canAlign(mixResult)
-    ? Math.min(0, side === "before" ? mixResult.alignment.before_gain_db : mixResult.alignment.after_gain_db)
-    : matchLoudness && auditionMatch && playback?.comparisonId === bassComparison?.candidate_id && playback?.variant
+  const gainDb = matchLoudness && auditionMatch && playback?.comparisonId === bassComparison?.candidate_id && playback?.variant
     ? (playback.variant === "original" ? auditionMatch.original_gain_db : auditionMatch.candidate_gain_db)
     : 0;
+  useEffect(() => () => { void context.current?.close(); }, []);
   useLayoutEffect(() => {
-    if (audio.current) audio.current.volume = volume * 10 ** (gainDb / 20);
-  }, [volume, gainDb, playback?.url]);
+    const el = audio.current, ctx = context.current;
+    if (!el || !side || !ctx) return;
+    const input = ctx.createMediaElementSource(el);
+    const gain = ctx.createGain();
+    input.connect(gain).connect(ctx.destination);
+    matchNode.current = gain;
+    return () => {
+      input.disconnect();
+      gain.disconnect();
+      matchNode.current = null;
+    };
+  }, [side, playback?.url]);
+  useLayoutEffect(() => {
+    const gain = matchNode.current;
+    if (gain && currentMix) {
+      // The Web Audio speakers matrix averages stereo to (L + R) / 2 at one channel.
+      gain.channelCountMode = "explicit";
+      gain.channelInterpretation = "speakers";
+      gain.channelCount = monoMix ? 1 : 2;
+      gain.gain.value = volume * matchGain(mixResult, side, aligned);
+    } else if (audio.current) audio.current.volume = volume * 10 ** (gainDb / 20);
+  }, [volume, gainDb, playback?.url, currentMix, mixResult, side, aligned, monoMix]);
   function updatePosition(el: HTMLAudioElement) {
     if (!playback) return;
     setPosition({
@@ -1923,7 +1992,7 @@ export function Arranger({
             </form>
           )}
         </div>
-        {optimization.trigger(() => onMixer(true))}
+        {optimization.trigger(() => onMixer(true), targets)}
         {listenControls}
         <button type="button" data-reference-trigger disabled={busy || rendering} aria-expanded={referenceOpen}
           aria-controls={referenceOpen ? "reference-dock" : undefined} onClick={event => {
@@ -2280,6 +2349,9 @@ export function Arranger({
           ? <button onClick={() => void window.desktop.cancelSamples(id)}>取消导入</button>
           : <button onClick={() => setSamples([])}>收起结果</button>}
       </div>}
+      {copy && copy.revision === rev && <SafeExport copy={copy} busy={exporting || busy}
+        close={() => setCopy(undefined)}
+        confirm={request => void runExport(request.format, request.range, request.trackIds, false, request)}/>}
       {(error || needsBinding || velocityStatus || bassStatus) && (
         <div className="transport-status" role="status">
           {error && <div>{error}</div>}
@@ -2529,8 +2601,9 @@ export function Arranger({
             key={playback.url}
             ref={audio}
             aria-label="编曲试听"
+            crossOrigin={side ? "anonymous" : undefined}
             src={playback.url}
-            loop={transport.loop}
+            loop={side ? !!mixResult?.loop || loopMix : transport.loop}
             onPlay={() => {
               referenceAudio.current?.pause();
               referenceStemAudio.current?.pause();
@@ -2566,9 +2639,9 @@ export function Arranger({
             {position.time.toFixed(1)} / {position.duration.toFixed(1)}s
           </small>
           {side && <button disabled={switching} onClick={clearPlayback}>退出 A/B</button>}
-          <button className="mono-check" aria-pressed={!!playback.stereoUrl}
+          {!side && <button className="mono-check" aria-pressed={!!playback.stereoUrl}
             disabled={switching || rendering} onClick={() => void switchPreview()}
-            title="仅试听离线 (L+R)/2 副本，不改工程">{playback.stereoUrl ? "切回立体声" : "单声道检查 (Mono)"}</button>
+            title="仅试听离线 (L+R)/2 副本，不改工程">{playback.stereoUrl ? "切回立体声" : "单声道检查 (Mono)"}</button>}
           <input
             type="range"
             aria-label="试听音量"
@@ -3247,12 +3320,16 @@ export function Arranger({
       )}
       {midiDraft && <MidiImportPanel id={id} draft={midiDraft} close={closeMidi} imported={midiImported} />}
     </section>
-    {mixer && mixState && <Mixer id={id} state={mixState} busy={busy} act={act}
+    {mixer && mixState && <Mixer id={id} state={mixState} busy={busy || optimization.pending || optimization.busy} act={act}
+      focus={focus} targets={targets} songEnd={songEnd} chorus={chorus}
+      onFocus={track => { choose(track); setMultiTracks([]); setEditing(false); }}
       close={() => onMixer(false)} onRebind={onRebind} presetLabel={presetLabel} roles={invariants?.trackRoles}
       audition={auditionTrack} rendering={rendering} optimization={optimization}
       trackLock={trackMixLock} bar={transport.range[0]}
       preview={mixResult && <MixPreview result={mixResult} side={currentMix ? side : undefined}
-        aligned={aligned} setAligned={setAligned} expired={expired} busy={switching || rendering}
+        aligned={aligned} setAligned={setAligned} expired={expired} busy={switching || rendering || optimization.busy}
+        mono={monoMix} setMono={setMonoMix} looping={loopMix} setLooping={setLoopMix}
+        range={transport.range} sections={invariants?.sections} preview={optimization.preview} resign={optimization.resign}
         choose={next => void switchPreview(next)}/>}
       readingTrack={playback?.trackId}
       reading={playback?.revision === rev && !playback.comparisonId ? playback.meter : undefined} />}

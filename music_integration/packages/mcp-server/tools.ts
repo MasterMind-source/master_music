@@ -4430,6 +4430,15 @@ export class MusicService {
       const replay = transaction == null && (service.operationCache.has(key) || service.arrangerOperations.has(key));
       if (candidate_revision !== view.candidate_revision && !replay)
         throw new IntegrationError('conflict','stale_candidate_revision');
+      if (transaction === 'txn_preview_render') {
+        // Host-only read. Never forward tool arguments, paths or mutable candidate routing.
+        const { start_beat, end_beat } = binding;
+        return await this.mixRender(signal, export_job_id => this.adapter.call('txn_preview_render', {
+          task_id, session_generation, operation_id, project_revision, expected_revision: engine_revision,
+          txn_id, candidate_revision, export_job_id,
+          ...(start_beat !== undefined || end_beat !== undefined ? { start_beat, end_beat, tail_seconds: 0 } : {}),
+        }, undefined, undefined, AUDIO_EXPORT_TIMEOUT_MS));
+      }
       if (transaction === 'txn_commit') {
         if (current!.correctionPending) throw new IntegrationError('precondition', 'candidate_correction_pending');
         signal?.throwIfAborted();
@@ -4497,7 +4506,7 @@ export class MusicService {
       if (committing) {
         this.candidate = undefined;
         if (!(error instanceof IntegrationError) || error.category === 'uncertain') this.recoveryRequired = true;
-      } else if (active && (!recoverable || error !== recoverable || signal?.aborted)) await this.discard().catch(() => undefined);
+      } else if (transaction !== 'txn_preview_render' && active && (!recoverable || error !== recoverable || signal?.aborted)) await this.discard().catch(() => undefined);
       throw error;
     } finally {
       event.project_revision_after = this.adapter.getRevision();
@@ -4515,7 +4524,7 @@ export class MusicService {
           binding.task_id !== process.env.MUSIC_TASK_ID || !binding.operation_id || binding.operation_id !== input.operation_id ||
           !Number.isSafeInteger(binding.project_revision) || !Number.isSafeInteger(binding.engine_revision)) {
         const mismatch = new IntegrationError('conflict', 'session_generation_mismatch');
-        if (!binding?.txn_id) return Promise.reject(mismatch);
+        if (!binding?.txn_id || binding.transaction === 'txn_preview_render') return Promise.reject(mismatch);
         const run = this.invocationQueue.then(async () => {
           if (this.candidate?.view.txn_id === binding.txn_id) await this.discard();
           throw mismatch;

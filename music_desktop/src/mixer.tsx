@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { mixerReturns, type Summary, type Track, type InsertEffect, type MixerEdit, type MasterReading } from "./desktop-types";
 import { eqCurve } from "./eq-curve";
-import { barBeat } from "./transport";
+import { barAt, barBeat } from "./transport";
 import { MeterValues, type useMixOptimization } from "./mix-optimization";
 
 function MixerFader({
@@ -46,6 +46,7 @@ function MixerFader({
       <span>{label}</span>
       <input
         type="range"
+        data-testid={label === "增益" ? "mixer-fader" : label === "声像" ? "mixer-pan" : undefined}
         aria-label={trackName + " " + label}
         min={min}
         max={max}
@@ -84,7 +85,7 @@ function MixerFader({
 type Control = [key: string, label: string, min: number, max: number, initial: number, step?: number];
 const blend: Control = ["blend", "湿声", 0, 1, 0.3, 0.01];
 const effects = {
-  eq: "6 段 EQ", compressor: "压缩器", saturation: "软饱和", reverb: "Plate 混响",
+  eq: "6 段 EQ", compressor: "压缩器", saturation: "软饱和", reverb: "混响",
   delay: "延迟", chorus: "合唱", ms_width: "M/S 宽度", limiter: "限幅器",
 };
 type Slot = keyof typeof effects;
@@ -165,6 +166,7 @@ function EffectEditor({ slot, existing, state, busy, apply, toggle, bar, childre
 }) {
   const modern = state.schema_version === "2.0";
   const [draft, setDraft] = useState<Record<string, number>>({});
+  const [mode, setMode] = useState(existing?.spatial_mode);
   const [insertBypassed, setInsertBypassed] = useState(false);
   const bypass = existing ? bypassed(existing) : insertBypassed;
   const params = useMemo(() => ({ ...existing?.parameters, ...draft }), [existing, draft]);
@@ -182,11 +184,16 @@ function EffectEditor({ slot, existing, state, busy, apply, toggle, bar, childre
   }
   return <form className="mix-fx-editor" onSubmit={event => {
     event.preventDefault();
-    apply({ effect_id: slot, parameters: draft, bypassed: bypass });
+    apply({ effect_id: slot, parameters: draft, bypassed: bypass, ...(mode && { spatial_mode: mode }) });
   }}>
     {response}
     <div className="fx-parameters">
       <fieldset disabled={busy}>
+        {slot === "reverb" && modern && state.mix_v025_bus_auto_v1 &&
+          <label>空间模式<select data-testid="reverb-mode" value={mode ?? "plate"}
+            onChange={e => setMode(e.target.value as InsertEffect["spatial_mode"])}>
+            <option value="room">房间 Room</option><option value="plate">板式 Plate</option><option value="hall">大厅 Hall</option>
+          </select></label>}
         {slot === "delay" && <DelayBeats timeline={state.timeline} bar={bar} set={n => set("time_ms", n)}/>}
         {controls[slot].map(c => {
           if (slot === "compressor" && ((!modern && c[0] === "detector_hpf_hz") ||
@@ -210,7 +217,7 @@ function EffectEditor({ slot, existing, state, busy, apply, toggle, bar, childre
     <div className="fx-apply">
       <label><input type="checkbox" checked={bypass} disabled={busy}
         onChange={e => existing ? toggle(e.target.checked) : setInsertBypassed(e.target.checked)}/>旁通</label>
-      <button disabled={busy || (!!existing && !Object.keys(draft).length)}>{existing ? "应用调整" : "插入效果"}</button>
+      <button disabled={busy || (!!existing && mode === existing.spatial_mode && !Object.keys(draft).length)}>{existing ? "应用调整" : "插入效果"}</button>
     </div>
   </form>;
 }
@@ -218,7 +225,9 @@ function EffectEditor({ slot, existing, state, busy, apply, toggle, bar, childre
 type Selection = { id: string; slot: Slot; index?: number };
 
 export function Mixer({ id, state, busy, act, close, onRebind, presetLabel, roles, audition, rendering,
-  reading, readingTrack, optimization, trackLock, bar, preview }: {
+  reading, readingTrack, optimization, trackLock, bar, preview, focus, onFocus, targets, songEnd, chorus }: {
+  focus?: string; onFocus(track: string): void; targets: string[]; songEnd: number;
+  chorus?: { start_bar: number; end_bar: number; name: string };
   id: string; state: Summary; busy: boolean; act(fn: () => Promise<unknown>): Promise<void>;
   close(): void; onRebind(t: Track): void; presetLabel(t: Track): string; roles?: Readonly<Record<string, string>>;
   audition(track: string): void; rendering: boolean; reading?: MasterReading; readingTrack?: string;
@@ -226,10 +235,22 @@ export function Mixer({ id, state, busy, act, close, onRebind, presetLabel, role
 }) {
   const [selection, select] = useState<Selection>();
   const modern = state.schema_version === "2.0";
+  const [expanded, setExpanded] = useState(false);
+  const groupStart = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (expanded) groupStart.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [expanded]);
+  const [detail, setDetail] = useState(focus);
+  useEffect(() => { setDetail(focus); select(undefined); }, [focus]);
+  const extended = modern && state.mix_v025_bus_auto_v1;
+  const groups = state.mix_buses?.groups ?? [];
   const rev = state.revision;
   const returns = mixerReturns(state);
+  const space = returns.find(r => r.effects.some(f => f.effect_id === "reverb"));
+  const fade = state.mix_buses?.master?.gain_automation?.length;
   const channels: Channel[] = [
     ...state.tracks.map(t => ({ target: "track" as const, id: t.track_id, label: t.name, effects: t.effects })),
+    ...(expanded ? groups : []).map(g => ({ target: "group" as const, id: g.bus_id, label: "分组 · " + g.bus_id, effects: g.effects })),
     ...returns.map(r => ({ target: "return" as const, id: r.bus_id, label: "Return · " + busName(r.bus_id), effects: r.effects })),
     { target: "master", id: "master", label: "Master", effects: state.master?.effects },
   ];
@@ -238,7 +259,8 @@ export function Mixer({ id, state, busy, act, close, onRebind, presetLabel, role
   const existing = index === undefined ? undefined : active?.effects?.[index];
   const meter = optimization.reading ?? (readingTrack ? undefined : reading);
   const stats = meter?.gr_stats ?? reading?.gr_stats;
-  const gr = stats?.find(row => row.node_id === active?.id && row.slot === index && row.effect_id === selection?.slot);
+  const nodeId = (target: Channel["target"], key: string) => target === "group" ? "group:" + key : key;
+  const gr = active && stats?.find(row => row.node_id === nodeId(active.target, active.id) && row.slot === index && row.effect_id === selection?.slot);
   const commit = (edit: MixerEdit) => void act(async () => {
     await window.desktop.mixerEdit(id, edit, rev);
     if (edit.action === "add") select(undefined);
@@ -248,26 +270,33 @@ export function Mixer({ id, state, busy, act, close, onRebind, presetLabel, role
     <header>
       <strong>{editing ? active.label + " · " + effects[selection.slot] : "调音台"}</strong>
       {editing && <button autoFocus onClick={() => select(undefined)}>返回通道</button>}
-      {optimization.trigger(() => select(undefined))}
+      {!editing && groups.length > 0 && <button data-testid="mixer-subgroups" aria-controls="mixer-group-strips" aria-expanded={expanded}
+        onClick={() => setExpanded(!expanded)}>分组总线 · {groups.length} {expanded ? "▾" : "▸"}</button>}
+      {!editing && extended && state.master && <button data-testid={fade ? "clear-fade" : "ending-fade"}
+        disabled={busy || (!fade && !songEnd)} title={fade ? "移除母带增益自动化" : "最后两小节渐弱至静音"}
+        onClick={() => commit({ target: "master", id: "master", action: "fade",
+          range: fade ? null : [barBeat(state.timeline, Math.max(0, barAt(state.timeline, songEnd - 1e-7) - 1)), songEnd] })}>
+        {fade ? "母带自动化 ×" : "尾声淡出"}</button>}
+      {optimization.trigger(() => select(undefined), targets)}
       <button type="button" autoFocus aria-label="关闭调音台" onClick={close}>×</button>
     </header>
     {editing ? <div className="mix-fx">
       {index === undefined && <nav aria-label="新增效果器">
         {(Object.keys(effects) as Slot[]).filter(key => modern || !["saturation","ms_width","chorus"].includes(key)).map(key =>
           <button key={key} aria-pressed={selection.slot === key} onClick={() => select({ id: active.id, slot: key })}>
-            {key === "reverb" && !modern ? "混响" : effects[key]}
+            {effects[key]}
           </button>)}
       </nav>}
-      <EffectEditor key={JSON.stringify([active.id, selection.slot, index, existing?.parameters])} slot={selection.slot}
+      <EffectEditor key={JSON.stringify([active.id, selection.slot, index, existing?.parameters, existing?.spatial_mode])} slot={selection.slot}
         existing={existing} state={state} bar={bar} busy={busy}
         toggle={bypassed => index !== undefined && commit({ target: active.target, id: active.id, action: "bypass", index, bypassed })}
         apply={effect => commit(index === undefined ? { target: active.target, id: active.id, action: "add", effect }
-          : { target: active.target, id: active.id, action: "parameters", index, parameters: effect.parameters! })}>
-        {selection.slot === "compressor" && modern && <div className="fx-sidechain">
+          : { target: active.target, id: active.id, action: "parameters", index, parameters: effect.parameters!, spatial_mode: effect.spatial_mode })}>
+        {selection.slot === "compressor" && modern && active.target !== "group" && <div className="fx-sidechain">
           侧链源 {existing ? <select aria-label="侧链源" value={state.mix_buses?.sidechains?.find(s => s.target_id === active.id)?.source_id ?? ""}
             onChange={e => commit({ action: "sidechain", target: active.target, id: active.id, source_id: e.target.value || null })}>
             <option value="">无</option>
-            {channels.filter(c => c.id !== active.id && c.target !== "master").map(c =>
+            {channels.filter(c => c.id !== active.id && c.target !== "master" && c.target !== "group").map(c =>
               <option key={c.id} value={c.id}>{c.label}</option>)}
           </select> : "插入后可设置"}
         </div>}
@@ -277,79 +306,116 @@ export function Mixer({ id, state, busy, act, close, onRebind, presetLabel, role
     </div> : <div className="mixer-body">
       {optimization.card(preview)}
       <div className="mixer-strips">
-      {channels.map(({ target, id: key, label, effects: chain }, i) => {
-        const track = target === "track" ? state.tracks[i] : undefined;
-        const bus = target === "return" ? returns.find(r => r.bus_id === key) : undefined;
-        const gain = track?.mix.volume_db ?? (bus ? bus.gain_db ?? 0 : state.master?.mix.gain_db);
-        const role = roles?.[key];
-        const changed = optimization.result?.changes.find(c => c.target === target && c.id === key && c.field === "effects");
-        const touched = changed || (track && optimization.result?.touched_track_ids.includes(key));
-        const measured = target === "master" ? meter : readingTrack === key ? reading : undefined;
-        const reductions = stats?.filter(row => row.node_id === key) ?? [];
-        const slots = chain?.map((fx, index) => ({ fx, index })) ?? [];
-        const inserts = slots.filter(({fx}) => fx.effect_id !== "limiter");
-        const limiters = slots.filter(({fx}) => fx.effect_id === "limiter");
-        function slotRow({fx, index}: typeof slots[number], position: number) {
-          const slot = fx.effect_id as Slot;
-          const name = effects[slot] ?? slot;
-          const fixed = slot === "limiter";
-          const highlight = changed && Array.isArray(changed.before) && Array.isArray(changed.after) &&
-            JSON.stringify(changed.before[index]) !== JSON.stringify(changed.after[index]);
-          return <div key={index} className="fx-slot" data-effect={slot} data-changed={highlight || undefined}>
-            <button className="fx-open" disabled={busy || !Object.hasOwn(effects, slot)}
-              onClick={() => select({ id: key, slot, index })}>{name}</button>
-            {fixed ? <small>推子后</small> : (["up", "down"] as const).map(direction =>
-              <button key={direction} aria-label={(direction === "up" ? "上移" : "下移") + name}
-                disabled={busy || (direction === "up" ? position === 0 : position === inserts.length - 1)}
-                onClick={() => commit({ target, id: key, action: "move", direction, index })}>{direction === "up" ? "↑" : "↓"}</button>)}
-            <button aria-label={"旁通" + name} aria-pressed={bypassed(fx)} disabled={busy}
-              onClick={() => commit({ target, id: key, action: "bypass", index, bypassed: !bypassed(fx) })}>旁通</button>
-            <button aria-label={"删除" + name} disabled={busy}
-              onClick={() => commit({ target, id: key, action: "remove", index })}>×</button>
-          </div>;
-        }
-        return <div className="mixer-channel" key={key} data-channel={target} data-changed={!!touched || undefined}>
+      {renderChannels()}
+      </div>
+    </div>}
+  </section>;
+
+  function renderChannels() {
+    const strips = channels.map(({ target, id: key, label, effects: chain }, i) => {
+      const track = target === "track" ? state.tracks[i] : undefined;
+      const open = key === detail;
+      const bus = target === "group" ? groups.find(g => g.bus_id === key) : target === "return" ? returns.find(r => r.bus_id === key) : undefined;
+      const gain = track?.mix.volume_db ?? (bus ? bus.gain_db ?? 0 : state.master?.mix.gain_db);
+      const role = roles?.[key];
+      const changed = optimization.result?.changes.find(c => c.target === target && c.id === key && c.field === "effects");
+      const touched = changed || (track && optimization.result?.touched_track_ids.includes(key));
+      const measured = target === "master" ? meter : readingTrack === key ? reading : undefined;
+      const reductions = stats?.filter(row => row.node_id === nodeId(target, key)) ?? [];
+      const slots = chain?.map((fx, index) => ({ fx, index })) ?? [];
+      const inserts = slots.filter(({fx}) => fx.effect_id !== "limiter");
+      const limiters = slots.filter(({fx}) => fx.effect_id === "limiter");
+      function slotRow({fx, index}: typeof slots[number], position: number) {
+        const slot = fx.effect_id as Slot;
+        const name = slot === "eq" ? "EQ · 槽 " + (index + 1) : effects[slot] ?? slot;
+        const fixed = slot === "limiter";
+        const highlight = changed && Array.isArray(changed.before) && Array.isArray(changed.after) &&
+          JSON.stringify(changed.before[index]) !== JSON.stringify(changed.after[index]);
+        return <div key={index} className="fx-slot" data-effect={slot} data-changed={highlight || undefined}>
+          <button className="fx-open" disabled={busy || !Object.hasOwn(effects, slot)}
+            onClick={() => select({ id: key, slot, index })}>{name}</button>
+          {fixed ? <small>推子后</small> : (["up", "down"] as const).map(direction =>
+            <button key={direction} aria-label={(direction === "up" ? "上移" : "下移") + name}
+              disabled={busy || (direction === "up" ? position === 0 : position === inserts.length - 1)}
+              onClick={() => commit({ target, id: key, action: "move", direction, index })}>{direction === "up" ? "↑" : "↓"}</button>)}
+          <button aria-label={"旁通" + name} aria-pressed={bypassed(fx)} disabled={busy}
+            onClick={() => commit({ target, id: key, action: "bypass", index, bypassed: !bypassed(fx) })}>旁通</button>
+          <button aria-label={"删除" + name} disabled={busy}
+            onClick={() => commit({ target, id: key, action: "remove", index })}>×</button>
+        </div>;
+      }
+      const curves = state.mix_buses?.send_automation?.filter(c => c.source_id === key) ?? [];
+      function sendFader({ bus_id, mute }: typeof returns[number]) {
+          const send = state.mix_buses?.sends?.find(s => s.track_id === key && s.bus_id === bus_id);
+          return <MixerFader key={bus_id} label={busName(bus_id) + "发送" + (mute ? " (静音)" : "")}
+            trackName={label} min={-121} max={6} reset={-121} value={send?.gain_db ?? -121} disabled={busy}
+            display={v => v < -120 ? "关闭" : db(v)}
+            commit={v => void act(() => window.desktop.sendLevel(id, key, bus_id, v < -120 ? null : v, rev))}/>;
+      }
+      const eq = chain?.find(f => f.effect_id === "eq");
+      return <div className="mixer-channel" key={key} data-channel={target} data-changed={!!touched || undefined}
+        data-testid={`mixer-strip-${target}-${key}`} data-open={open || undefined}>
+        <div className="channel-title">
+          <button data-testid={`mixer-select-${key}`} title={label} aria-expanded={open} onClick={() => {
+            setDetail(open ? undefined : key);
+            if (track && !open) onFocus(key);
+          }}>{open ? "▾" : "▸"} {label}</button>
+          {touched && <small>AI</small>}
+        </div>
+        {(track || bus) && <MixerFader label="声像" trackName={label} min={-50} max={50}
+          value={(track?.mix.pan ?? bus?.pan ?? 0) * 50} disabled={busy}
+          display={v => v === 0 ? "C" : (v < 0 ? "L" : "R") + Math.abs(v)}
+          commit={v => track ? void act(() => window.desktop.pan(id, key, v / 50, rev))
+            : commit({ target: target === "group" ? "group" : "return", id: key, action: "pan", pan: v / 50 })}/>}
+        <MixerFader label="增益" trackName={label} min={-120} max={6} value={gain ?? 0}
+          disabled={busy || gain === undefined} display={db} commit={gain_db => commit({ target, id: key, gain_db })}/>
+
+        {track && <div className="mixer-buttons">
+          {(["mute","solo"] as const).map((param, j) =>
+            <button key={param} aria-label={label + (j ? " 独奏" : " 静音")} aria-pressed={track.mix[param]}
+              disabled={busy} onClick={() => void act(() => window.desktop.mix(id, key, param, !track.mix[param], rev))}>
+              {j ? "S" : "M"}
+            </button>)}
+          {trackLock(track)}
+        </div>}
+        {bus && <div className="mixer-buttons">
+          <button aria-label={label + " 静音"} aria-pressed={!!bus.mute} disabled={busy}
+            onClick={() => commit({ target: target === "group" ? "group" : "return", id: key, action: "mute", mute: !bus.mute })}>M</button>
+        </div>}
+        {track && space && sendFader(space)}
+        {extended && (target === "track" || target === "return") && curves.map(c =>
+          <button key={c.bus_id} className="auto-badge" disabled={busy} data-testid={`clear-space-${key}-${c.bus_id}`}
+            title="移除此发送的自动化" onClick={() => commit({ action: "space", target, id: key, bus_id: c.bus_id, range: null })}>
+            {busName(c.bus_id)}自动化 ×</button>)}
+        {open && <aside className="channel-detail" data-testid="mixer-inspector">
+          <div className="channel-title"><strong>{role && role !== "unknown" ? role : "通道详情"}</strong>
+            <button data-testid="mixer-add-fx" className="fx-add" aria-label={label + " FX"} disabled={!chain || busy}
+              onClick={() => select({ id: key, slot: "eq" })}>+ FX</button></div>
           {track && modern && state.mix_v022_fx_v1 && <MixerFader label="Trim" trackName={label} min={-24} max={24}
             value={track.mix.input_trim_db ?? 0} disabled={busy} display={db}
             commit={input_trim_db => commit({ target: "track", id: key, action: "trim", input_trim_db })}/>}
-          <div className="channel-title">
-            <strong title={label}>{label}</strong>
-            {changed && <small>AI · FX</small>}
-            <button className="fx-add" aria-label={label + " FX"} disabled={!chain || busy}
-              onClick={() => select({ id: key, slot: "eq" })}>+ FX</button>
-          </div>
+          {track && extended && groups.length > 0 && <label>输出至 <select disabled={busy} data-testid="output-bus"
+            value={track.output_bus ?? ""} onChange={e => commit({ target: "track", id: key, action: "output", output_bus: e.target.value || null })}>
+            <option value="">Master</option>{groups.map(g => <option key={g.bus_id}>{g.bus_id}</option>)}
+          </select></label>}
+          {track && extended && space && !curves.some(c => c.bus_id === space.bus_id) &&
+            <button disabled={busy || !chorus} data-testid="chorus-space"
+              title={chorus ? chorus.name + " · 第 " + (chorus.start_bar + 1) + "–" + chorus.end_bar + " 小节" : "请先选择副歌小节范围"}
+              onClick={() => chorus && commit({ action: "space", target: "track", id: key, bus_id: space.bus_id,
+                range: [barBeat(state.timeline, chorus.start_bar), barBeat(state.timeline, chorus.end_bar)] })}>
+              副歌加大空间{!chorus ? " · 先选小节" : chorus.name === "选区" ? " · 选区" : ""}</button>}
+          {track && returns.filter(r => r !== space).map(sendFader)}
+          {target === "return" && controls.eq.slice(0, 2).map(([param, name, min, max]) =>
+            <MixerFader key={param} label={name} trackName={label} min={min} max={max} disabled={busy}
+              value={eq?.parameters?.[param] ?? 0} display={n => n ? Math.round(n) + " Hz" : "关闭"}
+              commit={n => commit({ target, id: key, effect: { effect_id: "eq", parameters: { [param]: Math.round(n) } } })}/>)}
           {inserts.map(slotRow)}
-          {track && returns.map(({ bus_id, mute }) => {
-            const send = state.mix_buses?.sends?.find(s => s.track_id === key && s.bus_id === bus_id);
-            return <MixerFader key={bus_id} label={busName(bus_id) + "发送" + (mute ? " (静音)" : "")}
-              trackName={label} min={-121} max={6} reset={-121} value={send?.gain_db ?? -121} disabled={busy}
-              display={v => v < -120 ? "关闭" : db(v)}
-              commit={v => void act(() => window.desktop.sendLevel(id, key, bus_id, v < -120 ? null : v, rev))}/>;
-          })}
-          {(track || bus) && <MixerFader label="声像" trackName={label} min={-50} max={50}
-            value={(track?.mix.pan ?? bus?.pan ?? 0) * 50} disabled={busy}
-            display={v => v === 0 ? "C" : (v < 0 ? "L" : "R") + Math.abs(v)}
-            commit={v => track ? void act(() => window.desktop.pan(id, key, v / 50, rev))
-              : commit({ target: "return", id: key, action: "pan", pan: v / 50 })}/>}
-          <MixerFader label="增益" trackName={label} min={-120} max={6} value={gain ?? 0}
-            disabled={busy || gain === undefined} display={db} commit={gain_db => commit({ target, id: key, gain_db })}/>
           {limiters.map(slotRow)}
           {track && <div className="mixer-buttons">
-            {(["mute","solo"] as const).map((param, j) =>
-              <button key={param} aria-label={label + (j ? " 独奏" : " 静音")} aria-pressed={track.mix[param]}
-                disabled={busy} onClick={() => void act(() => window.desktop.mix(id, key, param, !track.mix[param], rev))}>
-                {j ? "S" : "M"}
-              </button>)}
-            {trackLock(track)}
             <button aria-label={"试听 " + label} disabled={rendering} onClick={() => audition(key)}>▶</button>
             {track.kind === "midi" && <button className="preset-pill" title={presetLabel(track)}
               aria-label={"更换音色 " + label} disabled={busy} onClick={() => onRebind(track)}>{presetLabel(track)}</button>}
           </div>}
-          {bus && <div className="mixer-buttons">
-            <button aria-label={label + " 静音"} aria-pressed={!!bus.mute} disabled={busy}
-              onClick={() => commit({ target: "return", id: key, action: "mute", mute: !bus.mute })}>M</button>
-          </div>}
-          <strong className="channel-name" title={label}>{touched && "AI · "}{label}{role && role !== "unknown" && " · " + role}</strong>
           <div className="mini-meter" aria-label="离线读数" title="离线真峰值 dBTP · 综合 LUFS · 最大增益衰减 dB。横线表示无读数">
             <span>Peak {measured?.true_peak_dbtp?.toFixed(1) ?? "—"}</span>
             <span>LUFS {measured?.integrated_lufs?.toFixed(1) ?? "—"}</span>
@@ -360,9 +426,17 @@ export function Mixer({ id, state, busy, act, close, onRebind, presetLabel, role
             {!meter && <small>播放主混音后测量当前范围</small>}
             {meter && <small>{optimization.reading ? "全曲" : "试听范围"}{meter.integrated_lufs == null && " · 静音、过短或低于门限"}</small>}
           </div>}
-        </div>;
-      })}
+        </aside>}
+      </div>;
+    });
+    if (!expanded || !groups.length) return strips;
+    const start = state.tracks.length;
+    return <>
+      {strips.slice(0, start)}
+      <div id="mixer-group-strips" data-testid="subgroup-section" role="group" aria-label="分组总线" ref={groupStart}>
+        {strips.slice(start, start + groups.length)}
       </div>
-    </div>}
-  </section>;
+      {strips.slice(start + groups.length)}
+    </>;
+  }
 }

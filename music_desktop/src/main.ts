@@ -8,7 +8,7 @@ import path from "node:path";
 protocol.registerSchemesAsPrivileged([
   {
     scheme: "master-media",
-    privileges: { standard: true, secure: true, stream: true },
+    privileges: { standard: true, secure: true, stream: true, corsEnabled: true },
   },
 ]);
 let current: BrowserWindow | null = null;

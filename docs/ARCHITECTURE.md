@@ -52,17 +52,19 @@ flowchart LR
     Audio[音频片段] --> Input
     Input --> Trim[Input Trim] --> FX[顺序插入 FX]
     FX --> Fader[增益与声像自动化] --> Lim[可选限幅器]
-    Lim --> Sum[主输入求和]
-    Lim --> Send[推子后发送] --> ReturnFX[Return 效果与推子及可选限幅]
+    Lim -->|直达| Sum[主输入求和]
+    Lim -->|编组| Group[单层 Group 效果与推子及可选限幅] --> Sum
+    Lim --> Send[推子后发送与发送增益自动化] --> ReturnFX[Return 效果与推子及可选限幅]
     ReturnFX --> Sum
     Detector[侧链源] -.检测信号.-> FX
-    Sum --> Bus[Master 插入与推子及可选限幅]
+    Sum --> Bus[Master 插入与增益自动化及可选限幅]
     Bus --> Meter[响度 真峰 尾音计量]
     Bus --> PCM[离线 PCM] --> Output[试听与导出]
 ```
 
 - [SF2](../music_engine/src/sound/sf2.rs)按音库及预设合成，关闭合成器内置混响和合唱。[SFZ](../music_engine/docs/SFZ.md)支持键域、力度层、轮替、触发与循环等子集，依赖采样需保持相对引用。遇到未支持的指令以导入报告为准。[WavKit](../music_engine/docs/WAVKIT.md)承载本地采样映射。
-- Schema 2.0 的 `mix_buses` 以轨道和总线 ID 连边。[路由](../music_engine/src/dsp/routing.rs)要求无环，固定求和次序并补偿路径延迟。侧链只进入检测器。默认混响和延迟返回全湿，没有发送就没有返回声。每条发送的线性倍率为 `10^(dB/20)`。
+- Schema 2.0 的 `mix_buses` 以轨道和总线 ID 连边。[路由](../music_engine/src/dsp/routing.rs)要求无环，固定求和次序并补偿路径延迟。每轨主输出直达 Master 或经单层 Group 汇入 Master。成员的推子后发送独立于组推子。默认混响和延迟返回全湿，没有发送就没有返回声。每条发送的线性倍率为 `10^(dB/20)`。
+- [混音扩展](../contracts/engine-integration/MIX_V025.md)按节点和槽位区分同链多个 EQ。侧链只进入检测器，可用 `target_slot` 指定压缩器。混响的 `spatial_mode` 支持 `room`、`plate`、`hall`。发送自动化按来源与返回总线配对，Master 增益自动化在最终限幅前作用于含湿声的总和。
 - [渲染图](../music_engine/src/dsp/renderer/graph.rs)依次计算输入、普通轨 Trim、插入、推子和可选的链尾限幅。增益与声像自动化在相应时间覆盖静态值。Return、Master 也有各自的处理链。默认空效果链不会自动压缩或归一化。分轨和返回之和未经过同一非线性母带链，可能与主混音不同。
 - [离线计量](../music_engine/src/dsp/meter.rs)随渲染记录综合响度、LRA、真峰与处理器增益衰减。比较时对齐范围、尾音和算法。桌面按修订、范围与目标复用试听，旧产物仍代表旧版本。播放器的定位、循环、等响和 Mono 检查不修改谱面。桌面采用离线预渲染，无法提供实时输入监听。
 

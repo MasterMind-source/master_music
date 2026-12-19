@@ -86,7 +86,20 @@ test("dedicated mix worker rejects non-mix tools and nested writes, gates true p
   const { tracks, revision } = await task.addAudio("peak");
   const track_id = tracks[0].track_id;
   await task.importAudio(track_id, audio, 0, revision);
+  const reference = await task.readReference(audio);
   const initial = await task.summary(), original = await disk();
+  const tmp = await fs.realpath(require("node:os").tmpdir());
+  const hash = data => require("node:crypto").createHash("sha256").update(data).digest("hex");
+  const prefix = "master-mix-" + hash(root).slice(0, 24) + "-";
+  const directories = (await fs.readdir(tmp)).filter(name => name.startsWith(prefix));
+  assert.equal(directories.length, 1);
+  const directory = path.join(tmp, directories[0]);
+  if (process.platform !== "win32") assert.equal((await fs.stat(directory)).mode & 0o077, 0);
+  const files = async () => (await fs.readdir(directory)).filter(f => f.endsWith(".wav"));
+  const memory = path.join(root, "music_invariants.json");
+  const invariants = await fs.readFile(memory);
+  const history = () => fs.readFile(path.join(root, "desktop-chat.json")).catch(e => { if (e.code !== "ENOENT") throw e; });
+  const frozen = await history();
   let requests, steps;
   const server = createServer(async (req, res) => {
     const chunks = [];
@@ -107,7 +120,7 @@ test("dedicated mix worker rejects non-mix tools and nested writes, gates true p
     requests = [];
     steps = calls;
     return task.optimizeMix(config, "$clean-mixing-spatial 低频收紧、声像更自然", initial.revision, AbortSignal.timeout(20000),
-      (a, b) => media.issueMix(a, b, "song"));
+      (a, b) => media.issueMix(a, b, "song"), { targetTrackIds: [track_id], referenceTrack: reference.reference_id });
   };
   const gain = ["music_mix", { action: "update", track_id, volume_db: -9 }];
   for (const [tool, params] of [
@@ -123,23 +136,75 @@ test("dedicated mix worker rejects non-mix tools and nested writes, gates true p
   await assert.rejects(run(["music_mix", { action: "update", track_id,
     automation: [{ parameter: "cc", controller: 64, points: [] }] }]), /mix_tool_forbidden/);
   await assert.rejects(run(["music_batch", { steps: [{ op: "music_mix", tool: "music_sound", ...gain[1] }] }]), /mix_tool_forbidden/);
-  await assert.rejects(run(["music_mix", { action: "mix_composite", master: { gain_db: 6 },
-    tracks: [{ track_id, mix: { gain_db: 6 } }] }]), /true_peak_rejected/);
+  const discarded = await run(gain);
+  assert.match(JSON.stringify(requests[0].messages), /target_track_ids/);
+  assert.match(JSON.stringify(requests[0].messages), /reference_audio/);
+  assert.ok((await files()).length);
+  const bars = await task.previewMix(discarded, { start_bar: 0, end_bar: 1 });
+  assert.equal(bars.tail_samples, 0);
+  assert.equal(bars.end_samples, 96000);
+  await task.discardMix(bars);
+  assert.equal(media.status(discarded.after_audio, "song"), "preview_expired");
+  assert.deepEqual(await files(), []);
+  assert.deepEqual(await disk(), original);
+  assert.equal((await fs.readdir(root)).some(f => f.startsWith(".applied-mix-")), false);
+  const hot = await run(["music_mix", { action: "mix_composite", master: { gain_db: 6 },
+    tracks: [{ track_id, mix: { gain_db: 6 } }] }]);
+  assert.equal(hot.state, "ACTIVE");
+  assert.ok(hot.after.true_peak_dbtp >= -0.3);
+  await assert.rejects(task.applyMix(hot), /true_peak_rejected/);
   assert.deepEqual(await disk(), original);
   assert.deepEqual(await task.summary(), initial);
+  assert.deepEqual(await files(), []);
   assert.equal(task.getSyncState().diskReopenRequired, false);
   assert.ok(!(await fs.readdir(root)).includes(".pending-project-group.json"));
   const invalid = ["music_mix", { action: "mix_composite", master: { gain_db: 12 } }];
   await assert.rejects(run(invalid, invalid, invalid), /candidate_retry_exhausted/);
   assert.deepEqual(await disk(), original);
-  const mix = await run(["music_skill", { action: "load", skill_id: "clean-mixing-spatial" }],
+  const draft = await run(["music_skill", { action: "load", skill_id: "clean-mixing-spatial" }],
     invalid, ["music_batch", { session_id: "model", steps: [{ op: "music_inspect", view: "summary" },
       { op: "music_mix", track_id, session_id: "also-wrong", gain_db: -9 }] }]);
   assert.match(JSON.stringify(requests[2].messages.at(-1)), /field_path.*master.*gain_db/);
   assert.deepEqual(requests[0].tools.map(t => t.function.name).sort(), ["music_batch","music_inspect","music_mix","music_skill"]);
   assert.match(JSON.stringify(requests[0].messages), /从听到的问题决定是否调整/);
   assert.match(JSON.stringify(requests[1].messages.at(-1)), /从听到的问题决定是否调整/);
+  assert.equal(draft.state, "ACTIVE");
+  assert.deepEqual(await disk(), original);
+  const publish = (a, b) => media.issueMix(a, b, "song");
+  assert.equal(hash(Buffer.from(await media.fetch(new Request(draft.after_audio)).arrayBuffer())), draft.audio_digest);
+  assert.deepEqual(task.getSyncState().pendingMix, { txn_id: draft.txn_id, candidate_revision: draft.candidate_revision,
+    audio_digest: draft.audio_digest });
+  for (const patch of [{ txn_id: "forged" }, { candidate_revision: 999 }, { audio_digest: "bad" }])
+    await assert.rejects(task.previewMix({ ...draft, ...patch }), /stale_mix_preview/);
+  await assert.rejects(task.previewMix(draft, { start_beat: 2, end_beat: 2 }), /invalid_range/);
+  await assert.rejects(task.previewMix(draft, { start_beat: 0, end_beat: 1, path: "outside" }), /invalid_range/);
+  const replay = await task.previewMix(draft, undefined, publish);
+  assert.equal(replay.audio_digest, draft.audio_digest);
+  const baselineWav = Buffer.from(await media.fetch(new Request(replay.before_audio)).arrayBuffer());
+  const loop = await task.previewMix(draft, { start_beat: 1, end_beat: 2 }, publish);
+  assert.equal(loop.tail_samples, 0);
+  assert.ok(loop.start_samples > 0);
+  assert.ok(loop.loop);
+  const responseA = media.fetch(new Request(loop.before_audio, { headers: { Origin: "null" } }));
+  assert.equal(responseA.headers.get("access-control-allow-origin"), "null");
+  const sliceA = Buffer.from(await responseA.arrayBuffer());
+  const stride = baselineWav.readUInt16LE(32);
+  assert.deepEqual(sliceA.subarray(44), baselineWav.subarray(44 + stride * loop.start_samples, 44 + stride * loop.end_samples));
+  assert.equal(sliceA.length, (await media.fetch(new Request(loop.after_audio)).arrayBuffer()).byteLength);
+  assert.deepEqual(loop.alignment, draft.alignment);
+  await assert.rejects(task.applyMix(draft), /stale_mix_preview/);
+  const mix = await task.applyMix(loop, publish);
   assert.ok(mix.group_id);
+  assert.equal(mix.state, "COMMITTED");
+  assert.deepEqual(await files(), []);
+  assert.deepEqual(await history(), frozen);
+  assert.deepEqual(await fs.readFile(memory), invariants);
+  const operation = (await task.summary()).commit_identity.operation_id;
+  const event = JSON.parse(await fs.readFile(path.join(root, ".applied-mix-" + operation + ".json")));
+  assert.equal(event.operation_id, operation);
+  assert.equal(event.after.true_peak_dbtp, draft.after.true_peak_dbtp);
+  assert.equal(event.before.integrated_lufs, draft.before.integrated_lufs);
+  assert.match(JSON.stringify(event.summary), /-9 dB/);
   assert.equal(mix.before.render_tail_mode, "natural_tail");
   assert.equal(mix.after.render_tail_mode, "natural_tail");
   assert.ok(mix.after.true_peak_dbtp < -0.3);
@@ -162,6 +227,16 @@ test("dedicated mix worker rejects non-mix tools and nested writes, gates true p
   assert.deepEqual(await media.monoCheck(mix.before_audio, "song"), { status: "preview_expired" });
   media.issue(after, "song");
   assert.equal(media.status(mix.after_audio, "song"), "preview_expired");
+  const signed = task.resignMix(publish);
+  assert.deepEqual(await wav(signed.before_audio), before);
+  assert.deepEqual(await wav(signed.after_audio), after);
+  const now = Date.now;
+  try {
+    Date.now = () => now() + 3_600_001;
+    assert.equal(media.status(signed.before_audio, "song"), "preview_expired");
+    assert.equal(media.status(signed.after_audio, "song"), "preview_expired");
+  } finally { Date.now = now; }
+  assert.deepEqual(await wav(task.resignMix(publish).before_audio), before);
   assert.equal((await task.summary()).edit_history.undo_group_id, mix.group_id);
   await assert.rejects(task.edit("", "undo", [], mix.revision, "a".repeat(64)), /history_group_mismatch/);
   const back = await task.edit("", "undo", [], mix.revision, mix.group_id);
@@ -171,6 +246,29 @@ test("dedicated mix worker rejects non-mix tools and nested writes, gates true p
   assert.ok(again.revision > back.revision);
   const edited = await task.gain(track_id, -7, again.revision);
   await assert.rejects(task.edit("", "undo", [], edited.revision, mix.group_id), /history_group_mismatch/);
+  const refreshed = await task.refreshMix(edited.revision, publish);
+  assert.deepEqual(await wav(refreshed.before_audio), before);
+  assert.deepEqual(refreshed.before, mix.before);
+  assert.notDeepEqual(await wav(refreshed.after_audio), after);
+  assert.ok(refreshed.after.integrated_lufs > mix.after.integrated_lufs);
+  requests = [];
+  steps = [];
+  await task.chat("聊聊上次的混音", config, () => {});
+  assert.match(JSON.stringify(requests[0].messages), /applied_mix/);
+  assert.ok(JSON.stringify(requests[0].messages).includes(event.operation_id));
+  assert.doesNotMatch(String(await history()), /applied_mix|低频收紧/);
+  assert.doesNotMatch(String(await fs.readFile(memory)), /applied_mix|低频收紧/);
+  requests = [];
+  await task.chat("继续聊", config, () => {});
+  assert.doesNotMatch(JSON.stringify(requests[0].messages), /applied_mix/);
+  await task.close();
+  await assert.rejects(fs.stat(directory), { code: "ENOENT" });
+  const abandoned = await fs.mkdtemp(path.join(tmp, prefix + "99999999-"));
+  await fs.writeFile(path.join(abandoned, "leftover.wav"), "obsolete");
+  const { openTask } = await import("../build/runtime/session.mjs");
+  const reopened = await openTask(root, runtime, process.execPath);
+  try { await assert.rejects(fs.stat(abandoned), { code: "ENOENT" }); }
+  finally { await reopened.close(); }
 });
 
 test("mix preflight cancels before staging, keeps roles and memory private, and publishes only measured changes", async t => {
@@ -286,14 +384,14 @@ test("mix preflight cancels before staging, keeps roles and memory private, and 
   await fs.rm(path.dirname(external), { recursive: true });
   assert.deepEqual(await read(), unlocked);
 
-  const result = await run([["music_inspect", { view: "summary" }], ["music_mix", { action: "mix_composite",
+  const result = await task.applyMix(await run([["music_inspect", { view: "summary" }], ["music_mix", { action: "mix_composite",
     tracks: [{ track_id, mix: { input_trim_db: -2, gain_db: -5, pan: 0.2 },
       effects: [{ effect_id: "compressor", parameters: { blend: 0.5 } }] }],
     sends: [{ track_id, bus_id: "reverb", gain_db: -15 }],
     returns: [{ bus_id: "reverb", effects: [{ effect_id: "reverb", parameters: { blend: 1, damping: 0.5 } }],
       gain_db: -4, pan: -0.1 }],
     master: { gain_db: -4, effects: [{ effect_id: "limiter", parameters: { drive_db: 1 } }] },
-  }]]);
+  }]]));
   assert.deepEqual(await read(), unlocked);
   assert.match(prompt(), /先理清增益分级/);
   for (const key of ["stem_audit", "zero_tail", "spectrum_bands_dbfs", "spectral_tilt_db", "gr_stats", "locked_track_ids",
@@ -321,7 +419,7 @@ test("mix preflight cancels before staging, keeps roles and memory private, and 
   await clean();
   source = await task.summary();
   reply = "  ";
-  const fallback = await run([["music_mix", { action: "update", track_id, input_trim_db: -3 }]]);
+  const fallback = await task.applyMix(await run([["music_mix", { action: "update", track_id, input_trim_db: -3 }]]));
   assert.equal(fallback.reason_source, "host");
   assert.match(fallback.reason, /输入增益/);
   await task.close();
@@ -355,7 +453,7 @@ test("mix publication freezes on receipt failure without rewriting invariants an
   await fs.mkdir(receipt);
   const config = { protocol: "openai-completions", baseUrl: "http://127.0.0.1:" + server.address().port + "/v1",
     modelId: "mix-recovery" };
-  await assert.rejects(task.optimizeMix(config, "调整电平", state.revision, AbortSignal.timeout(20000)), /recovery_required/);
+  await assert.rejects(task.applyMix(await task.optimizeMix(config, "调整电平", state.revision, AbortSignal.timeout(20000))), /recovery_required/);
   assert.equal(task.getSyncState().diskReopenRequired, true);
   await assert.rejects(task.beginCandidate(), /recovery_required/);
   await assert.rejects(task.lockScope({ target: "all", start_bar: 0, end_bar: 4, reason: "frozen" }), /recovery_required/);
@@ -544,6 +642,8 @@ test("chat exposes measured headroom and final WAV, MP3, FLAC and AAC are indepe
   const { tracks, revision } = await task.addAudio("voice");
   const track_id = tracks[0].track_id;
   await task.importAudio(track_id, file, 0, revision);
+  const { addedTrack: piano } = await task.add("钢琴", "gm.piano");
+  await task.appendNote(piano, 62, 0, 1, 72, (await task.summary()).revision);
   const requests = [];
   const server = createServer(async (req, res) => {
     const chunks = [];
@@ -565,7 +665,12 @@ test("chat exposes measured headroom and final WAV, MP3, FLAC and AAC are indepe
   const outcome = JSON.parse(await fs.readFile(path.join(root, "desktop-chat.json"))).lastTurnOutcome;
   assert.equal(outcome.true_peak_warning, "master_clipping");
   const before = await disk();
+  const unchanged = await task.summary();
+  assert.equal(unchanged.tracks.at(-1).note_count, 1);
   assert.equal(before.master.gain_db, 6);
+  for (const trim of [-121, 1, NaN, Infinity, "0"])
+    await assert.rejects(task.exportFiles("wav", root, 0, 5, undefined, undefined, undefined, undefined, undefined,
+      undefined, trim), /invalid_master_trim_db/);
   const { TruePeakMeter } = await import("../../music_integration/packages/core/true-peak.ts");
   for (const format of ["wav", "mp3", "flac", "m4a"]) {
     const result = await task.exportFiles(format, root, 0, 5);
@@ -579,7 +684,19 @@ test("chat exposes measured headroom and final WAV, MP3, FLAC and AAC are indepe
     assert.ok(Math.abs(result.suggested_master_trim_db + 0.4 + result.true_peak_dbtp) < 1e-6);
     if (format === "wav") assert.ok(Math.abs(result.true_peak_dbtp - outcome.true_peak_dbtp) < 1e-6);
     if (format === "flac") assert.ok(result.true_peak_dbtp < outcome.true_peak_dbtp - 1);
-    t.diagnostic(format + " " + result.true_peak_dbtp.toFixed(4) + " dBTP");
+    const safe = await task.exportFiles(format, root, 0, 5, undefined, undefined, undefined, undefined, undefined,
+      undefined, result.suggested_master_trim_db);
+    assert.ok(safe.master_trim_db <= result.suggested_master_trim_db);
+    assert.notEqual(safe.folder, result.folder);
+    assert.equal(safe.true_peak_warning, undefined);
+    const copy = require("node:child_process").execFileSync("ffmpeg", ["-v", "error", "-nostdin", "-i",
+      path.join(root, safe.folder, "混音." + format), "-map", "0:a:0", "-f", "f32le", "-"], { maxBuffer: 8 * 1024 * 1024 });
+    const checked = new TruePeakMeter(48000);
+    for (let i = 0; i < copy.length; i += 8) checked.add(copy.readFloatLE(i), copy.readFloatLE(i + 4));
+    assert.equal(safe.true_peak_dbtp, checked.finish().true_peak_dbtp);
+    assert.ok(safe.true_peak_dbtp < -0.3);
+    t.diagnostic(format + " " + result.true_peak_dbtp.toFixed(4) + " → " + safe.true_peak_dbtp.toFixed(4) + " dBTP");
   }
   assert.deepEqual(await disk(), before);
+  assert.deepEqual(await task.summary(), unchanged);
 });

@@ -665,6 +665,8 @@ export async function createDesktopChat(
     let partial = "";
     const settlements: ToolSettlement[] = [];
     let workerStarted = false;
+    let appliedMix: { operation_id: string } | undefined;
+    const acknowledgedMix = path.join(root, ".applied-mix-ack.json");
     let markedWrite = false;
     let confirmedRevision: number | undefined;
     let mixPeak: Pick<TurnOutcome, "true_peak_dbtp" | "true_peak_warning" | "suggested_master_trim_db"> | undefined;
@@ -773,6 +775,14 @@ export async function createDesktopChat(
             current: [userMessage(text), { role: "assistant", content: velocityEdit.clarification }],
           };
         } else if (!turn.cancelled) {
+          // Only a durable standalone commit can select a task event. Neither
+          // its payload nor acknowledgement belongs in the transcript.
+          const receipt = await readJson(path.join(root, ".mix-commit.json")) as { operation_id?: string } | undefined;
+          const id = receipt?.operation_id;
+          if (id && /^[a-f0-9-]{36}$/.test(id) && id !== await readJson(acknowledgedMix)) {
+            const event = await readJson(path.join(root, ".applied-mix-" + id + ".json")) as typeof appliedMix;
+            if (event?.operation_id === id) appliedMix = event;
+          }
           worker = startAgentWorker(resources, runtime, home);
           workerStarted = true;
           recordStage("worker-started", { child: worker.pid, revision: state.revision });
@@ -783,7 +793,7 @@ export async function createDesktopChat(
             recoveredWrites: confirmedWrites.slice(),
             history: { ...history, lastTurnOutcome: history.lastTurnOutcome && { ...history.lastTurnOutcome, activity: undefined }, turnOutcomes: undefined },
             state: velocityEdit?.plan ? { ...state, requested_velocity_edit: velocityEdit.plan } : state,
-            anchors,
+            anchors: { ...anchors, appliedMix },
             manualEdits,
             config: { ...config, skills: undefined },
             skillContext: turnSkills.context, skillDigests: turnSkills.digests,
@@ -979,6 +989,8 @@ export async function createDesktopChat(
       throw error;
     }
     if (markedWrite) await clearReceipt();
+    if (appliedMix && status === "completed")
+      await writeJsonAtomic(acknowledgedMix, appliedMix.operation_id).catch(() => {});
     if (lastEdit) {
       // Recovery reconciles this persisted watermark if the edit file write fails.
       await ackManualEdits?.(lastEdit.seq).catch(() => {});

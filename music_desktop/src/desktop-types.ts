@@ -20,19 +20,22 @@ export function mixerReturns(state: Summary): MixReturn[] {
     .map(bus_id => ({ bus_id, effects: [{ effect_id: bus_id, parameters: { blend: 1 } }] }));
 }
 export type MixerEdit = {
-  target: "track" | "return" | "master";
+  target: "track" | "group" | "return" | "master";
   id: string;
 } & (
   | { action?: undefined; gain_db: number }
   | { action?: undefined; effect: InsertEffect } // existing editor upsert
   | { action: "trim"; target: "track"; input_trim_db: number }
-  | { action: "pan"; target: "return"; pan: number }
-  | { action: "mute"; target: "return"; mute: boolean }
+  | { action: "pan"; target: "return" | "group"; pan: number }
+  | { action: "mute"; target: "return" | "group"; mute: boolean }
+  | { action: "output"; target: "track"; output_bus: string | null }
+  | { action: "space"; target: "track" | "return"; bus_id: string; range: [number, number] | null }
+  | { action: "fade"; target: "master"; range: [number, number] | null }
   | { action: "add"; effect: InsertEffect; index?: number }
   | { action: "remove"; index: number }
   | { action: "move"; index: number; direction: "up" | "down" }
   | { action: "bypass"; index: number; bypassed: boolean }
-  | { action: "parameters"; index: number; parameters: Record<string, number> }
+  | { action: "parameters"; index: number; parameters: Record<string, number>; spatial_mode?: InsertEffect["spatial_mode"] }
   | { action: "sidechain"; source_id: string | null }
 );
 export type MixAlignment = {
@@ -52,7 +55,20 @@ export type MixChange = {
   before: unknown;
   after: unknown;
 };
-export type MixResult = {
+export type MixOptions = { targetTrackIds?: string[]; referenceTrack?: string };
+export type MixWindow = { start_beat: number; end_beat: number } | { start_bar: number; end_bar: number };
+export type MixBinding = { txn_id: string; candidate_revision: number; audio_digest: string };
+export type MixCategory = {
+  title: "音量与声像" | "音色与动态" | "空间与自动化" | "母带与安全余量";
+  items: string[];
+};
+export type MixResult = (({ state: "ACTIVE" } & MixBinding) |
+  { state: "COMMITTED" | "CURRENT" | "UNCHANGED" }) & {
+  categories: MixCategory[];
+  loop?: MixWindow;
+  start_samples?: number;
+  end_samples?: number;
+  tail_samples?: number;
   no_op: boolean;
   touched_track_ids: string[];
   changes: MixChange[];
@@ -101,7 +117,7 @@ export type StemAuditReading = {
 };
 export type MasterReading = {
   suggested_master_trim_db?: number;
-  render_tail_mode?: "natural_tail" | "truncated_tail" | "engine_default";
+  render_tail_mode?: "zero_tail" | "natural_tail" | "truncated_tail" | "engine_default";
   gr_stats?: GainReduction[];
   integrated_lufs: number | null; lra_lu: number | null; true_peak_dbtp: number | null;
 };
@@ -213,6 +229,8 @@ export const scoreGrids = ["1/16", "1/8", "1/32"] as const;
 export type ScoreGrid = typeof scoreGrids[number];
 export type ExportFormat = AudioPreset | "musicxml" | "pdf" | "stems" | "midi" | "daw" | "package" | "markdown";
 export type ExportResult = {
+  copyRange?: { start_bar: number; end_bar: number; revision: number };
+  master_trim_db?: number;
   true_peak_dbtp?: number;
   true_peak_warning?: "master_clipping";
   suggested_master_trim_db?: number;
@@ -550,7 +568,7 @@ export interface Desktop extends ListenDesktop {
     trackIds?: string[],
     jobId?: string,
     packageAudio?: AudioPreset,
-    grid?: ScoreGrid,
+    grid?: ScoreGrid, master_trim_db?: number,
   ) => Promise<ExportResult | null>;
   cancelExport(id: string, jobId: string): Promise<void>;
   notifyTaskDone: (payload: TaskDoneNotification) => Promise<void>;
@@ -581,7 +599,12 @@ export interface Desktop extends ListenDesktop {
   }>;
   summary: (id: string) => Promise<Summary>;
   add: (id: string, name: string, preset: string) => Promise<Summary>;
-  optimizeMix(id: string, pick: ModelPick | undefined, note: string, revision: number): Promise<MixResult>;
+  optimizeMix(id: string, pick: ModelPick | undefined, note: string, revision: number, options?: MixOptions): Promise<MixResult>;
+  previewMix(id: string, binding: NonNullable<SyncState["pendingMix"]>, range?: MixWindow): Promise<MixResult>;
+  applyMix(id: string, binding: MixBinding): Promise<MixResult>;
+  discardMix(id: string, binding: Pick<MixBinding, "txn_id" | "candidate_revision">): Promise<void>;
+  resignMix(id: string): Promise<MixResult>;
+  refreshMix(id: string, revision: number): Promise<MixResult>;
   previewStatus(id: string, url: string): Promise<PreviewStatus>;
   monoCheck(id: string, url: string): Promise<{ status: "ready"; url: string } | { status: "preview_expired" }>;
   mixerEdit(id: string, edit: MixerEdit, revision: number): Promise<void>;

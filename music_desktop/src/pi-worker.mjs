@@ -1,4 +1,3 @@
-import { prepareMixArguments } from "../../music_integration/mix-wire.ts";
 import { budgetScoreMessages } from "./score-budget.ts";
 // This process has a task-private HOME, no shell tools and no direct file or engine tools.
 import { ProxyAgent, setGlobalDispatcher } from "undici";
@@ -27,7 +26,7 @@ import {
 } from "./context-manager.ts";
 import {
   verifySkillMessages, AUDIO_READING_GUIDANCE, COMPOSITION_GUIDANCE, ARRANGEMENT_GUIDANCE,
-  SECTION_REUSE_GUIDANCE,
+  SECTION_REUSE_GUIDANCE, prepareMixArguments,
 } from "../../music_agent_core/index.ts";
 import { compactHistory, emergencyToolResults, foldCompletedTurns, foldOlderTurns, shortenToolResult } from "./context-optimizer.ts";
 import { modelThinking } from "./composer-options.ts";
@@ -334,6 +333,8 @@ function makeContextMessage(state, manualEdits, anchors, compaction, latestRevis
       }),
       xml("director_guidance", anchors.director),
       xml("audio_reading_overrides", anchors.audioOverrides),
+      ...(anchors.appliedMix ? [xml("applied_mix", anchors.appliedMix),
+        "上次已采纳的混音记录仅作背景。以当前工程为准，不要重复执行。"] : []),
       ...(interruptedWrite ? [
         xml("interrupted_write", interruptedWrite),
         "上次工程写入的结果未确认。请由桌面重新打开工程核对磁盘，再按原请求核对相关轨道或片段，不要自动重写。",

@@ -14,6 +14,13 @@ const manual = process.env.DESKTOP_TEST_SCENARIO === "manual"
   : undefined;
 manual?.configure(app);
 
+async function inspectChannel(js, wait, kind) {
+  const channel = "document.querySelector('.mixer-channel[data-channel=" + kind + "]')";
+  await wait(channel + "?.querySelector('.channel-title button')");
+  await js(channel + ".querySelector('.channel-title button[aria-expanded=false]')?.click()");
+  await wait("!!" + channel + ".querySelector('.channel-detail')");
+}
+
 async function checkNativeAudioIPC(js, task, { wait, click, closeReference, openReference, referenceFile, refRevision }) {
   const { createServer } = require("node:http");
   const profile = app.getPath("userData");
@@ -36,6 +43,9 @@ async function checkNativeAudioIPC(js, task, { wait, click, closeReference, open
             assert.deepEqual(body.tools.map(t => t.function.name).sort(), ["music_batch", "music_inspect", "music_mix", "music_skill"]);
             if (mixMode === "noop" || body.messages.at(-1).role === "tool") return answer(res, "完成");
             assert.ok(JSON.stringify(body.messages).includes("空间自然"));
+            if (mixMode === "quiet") return invokeTool(res, "quiet-pan", "music_mix", {
+              action: "update", track_id: refineTrack, pan: -0.23,
+            });
             if (mixMode === "peak") return invokeTool(res, "over", "music_mix", {
               action: "mix_composite",
               master: { gain_db: 6, effects: [{ effect_id: "eq", parameters: { master_gain: 20 } }] },
@@ -194,7 +204,7 @@ async function checkNativeAudioIPC(js, task, { wait, click, closeReference, open
     assert.deepEqual(restored.tracks,before.tracks);
     assert.equal(restored.revision,before.revision+2);
     assert.ok(await js("[...document.querySelectorAll('.bar .listen-controls button')].some(b=>b.disabled && b.textContent.includes('无法撤销'))"));
-    const ab = "document.querySelector('.mixer-panel .mix-history')";
+    const apply = "document.querySelector('[data-testid=mix-apply]')";
     const launch = async (mode, source) => {
       mixMode = mode;
       await wait(`document.querySelector('${source} .mix-optimize')?.disabled === false`);
@@ -205,16 +215,23 @@ async function checkNativeAudioIPC(js, task, { wait, click, closeReference, open
       await wait("!document.querySelector('.mix-dialog[open]')");
     };
     await launch("peak", ".bar");
+    await wait(apply + "?.disabled === false");
+    assert.deepEqual(await call("return d.summary(id)"), restored);
+    await click("应用此混音");
     await wait("document.querySelector('.mixer-panel [role=alert]')?.textContent.includes('−0.3 dBTP')");
     assert.equal(await call("return (await d.syncState(id)).diskReopenRequired"), false);
     assert.deepEqual(await call("return d.summary(id)"), restored);
     await launch("success", ".mixer-panel");
-    await wait(ab + "?.textContent.includes('切换原版')", 600);
+    await wait(apply + "?.disabled === false", 600);
+    assert.deepEqual(await call("return d.summary(id)"), restored);
+    assert.ok(await js("document.querySelector('[data-testid=mix-b]').textContent.includes('候选 B')"));
+    await click("应用此混音");
+    await wait("document.querySelector('.mix-result')?.textContent.includes('已应用')");
     const mixed = await call("return d.summary(id)");
     const group = mixed.edit_history.undo_group_id;
     assert.ok(group);
     assert.equal(mixed.tracks[0].mix.pan, 0.23);
-    assert.equal(await js("document.querySelectorAll('.mix-result .mix-readings').length"), 2);
+    assert.equal(await js("document.querySelectorAll('.mix-result .mix-readings > div').length"), 2);
     for (const label of ["LUFS", "LRA", "dBTP"]) {
       assert.ok(await js(`[...document.querySelectorAll('.mix-readings > div')].every(r => r.textContent.includes('${label}'))`));
     }
@@ -222,68 +239,94 @@ async function checkNativeAudioIPC(js, task, { wait, click, closeReference, open
     const a = "document.querySelector('.mix-preview [data-side=before]')";
     const b = "document.querySelector('.mix-preview [data-side=after]')";
     const align = "document.querySelector('.mix-preview input')";
-    const mono = "document.querySelector('.mono-check')";
+    const mono = "document.querySelector('[data-testid=mix-mono]')";
     assert.ok(await js(align + ".checked && !" + align + ".disabled"));
-    assert.ok(await js("document.querySelector('.mixer-channel[data-changed] .fx-slot[data-changed][data-effect=compressor]') !== null"));
-    for (const fact of [refineTrack, "模型说明", "effects", "0.23", "compressor", "GR"])
+    assert.equal(mixed.tracks[0].effects[0].effect_id, "compressor");
+    await inspectChannel(js, wait, "track");
+    await wait("document.querySelector('.mixer-channel[data-changed] .fx-slot[data-changed][data-effect=compressor]') !== null");
+    for (const fact of [refineTrack, "模型说明", "完成", "音色与动态", "压缩器", "右23%", "compressor", "GR"])
       assert.ok(await js("document.querySelector('.mix-facts')?.textContent.includes(" + JSON.stringify(fact) + ")"), fact);
+    // Mix matching and downmixing run on the Web Audio node, not the media element.
+    await js(`(() => {
+      const create = AudioContext.prototype.createGain;
+      AudioContext.prototype.createGain = function (...args) {
+        return window.mixGain = create.apply(this, args);
+      };
+      window.restoreGain = () => { AudioContext.prototype.createGain = create; delete window.mixGain; };
+    })()`);
     await js(a + ".click()");
     await wait(audio + "?.readyState >= 2 && !" + audio + ".paused && " + a + ".ariaPressed === 'true'");
     const source = await js(audio + ".src");
-    const attenuated = await js(audio + ".volume");
+    const attenuated = await js("window.mixGain.gain.value");
     await js(align + ".click()");
-    const volume = await js(audio + ".volume");
+    const volume = await js("window.mixGain.gain.value");
     assert.ok(attenuated > 0 && attenuated < volume);
     await js(align + ".click()");
     await js(audio + ".currentTime = 0.4");
     await js(b + ".click()");
     await wait(`${b}.ariaPressed === 'true' && ${audio}?.readyState >= 2 && !${audio}.paused && ${audio}.currentTime >= 0.4`);
     assert.notEqual(await js(audio + ".src"), source);
-    assert.equal(await js(audio + ".volume"), volume);
+    const sourceB = await js(audio + ".src");
+    assert.equal(await js("window.mixGain.gain.value"), volume);
     assert.ok(await js(audio + ".currentTime < 1.2"));
     await js(`${audio}.pause(); ${audio}.currentTime = 0.3`);
     await js(a + ".click()");
     const paused = `${audio}?.readyState >= 2 && ${audio}.paused && Math.abs(${audio}.currentTime - 0.3) < 0.02`;
     await wait(`${a}.ariaPressed === 'true' && ${paused}`);
-    assert.equal(await js(audio + ".volume"), attenuated);
+    assert.equal(await js("window.mixGain.gain.value"), attenuated);
     await js(mono + ".click()");
     await wait(`${mono}?.ariaPressed === 'true' && ${paused}`);
-    assert.notEqual(await js(audio + ".src"), source);
+    assert.equal(await js("window.mixGain.channelCount"), 1);
+    assert.equal(await js(audio + ".src"), source);
     await js(mono + ".click()");
     await wait(`${mono}?.ariaPressed === 'false' && ${paused}`);
+    assert.equal(await js("window.mixGain.channelCount"), 2);
+    await js("window.restoreGain(); delete window.restoreGain");
     assert.equal(await js(audio + ".src"), source);
     assert.deepEqual(await call("return d.summary(id)"), mixed);
-    // A, B and Mono now occupy the three ordinary slots. Evict each stereo URL in turn.
-    await call("await d.renderUrl(id, 0, 1)");
+    // Mono reuses A. Fill the third slot and evict A, then B. The UI requires a valid pair.
+    await call("await d.renderUrl(id, 0, 1); await d.renderUrl(id, 0, 1)");
+    const status = url => call("return d.previewStatus(id, " + JSON.stringify(url) + ")");
+    assert.equal(await status(source), "preview_expired");
+    assert.equal(await status(sourceB), "ready");
     await js(a + ".click()");
-    await wait(a + ".disabled && " + a + ".textContent.includes('试听已过期')");
-    assert.equal(await js(b + ".disabled"), false);
+    await wait(a + ".disabled && " + b + ".disabled && !!document.querySelector('[data-testid=mix-resign]')");
     await call("await d.renderUrl(id, 0, 1)");
-    await js(b + ".click()");
-    await wait(b + ".disabled && " + b + ".textContent.includes('试听已过期')");
-    assert.equal(await js(ab + ".disabled"), false);
-    await js(ab + ".click()");
-    await wait(ab + "?.textContent.includes('切回混音版')");
+    assert.equal(await status(sourceB), "preview_expired");
+    await click("重新获取试听");
+    await wait("!" + a + ".disabled && !" + b + ".disabled");
+    assert.deepEqual(await call("return d.summary(id)"), mixed);
+    await click("撤销");
+    await wait(`(async()=> (await window.desktop.summary('${task}')).edit_history.redo_group_id === '${group}')()`);
     const back = await call("return d.summary(id)");
     assert.equal(back.edit_history.redo_group_id, group);
     assert.deepEqual(back.tracks, before.tracks);
-    await js("document.querySelector('.transcript-content .mix-history').click()");
-    await wait(ab + "?.textContent.includes('切换原版')");
+    await click("重做");
+    await wait(`(async()=> (await window.desktop.summary('${task}')).edit_history.undo_group_id === '${group}')()`);
     const again = await call("return d.summary(id)");
     assert.equal(again.edit_history.undo_group_id, group);
+    assert.deepEqual(again.tracks, mixed.tracks);
     assert.equal(again.revision, mixed.revision + 2);
-    // A different edit invalidates the card, even after ordinary undo exposes the same group.
+    // A different edit leaves B stale even after undo exposes the same group.
     await call(`return d.gain(id, ${JSON.stringify(refineTrack)}, -8, ${again.revision})`);
     await wait("!document.querySelector('.mix-history') && document.querySelector('.mixer-channel input[aria-label$=增益]')?.value === '-8'");
+    await wait("!!document.querySelector('[data-testid=mix-refresh-b]')");
     await click("撤销");
     await wait(`(async()=> (await window.desktop.summary('${task}')).edit_history.undo_group_id === '${group}')()`);
     assert.equal(await js("document.querySelectorAll('.mix-history').length"), 0);
     await call("return d.gain(id, (await d.summary(id)).tracks[0].track_id, -100, (await d.summary(id)).revision)");
     await wait("document.querySelector('.mixer-channel input[aria-label$=增益]')?.value === '-100'");
-    await launch("noop", ".mixer-panel");
-    await wait("document.querySelector('.mixer-panel .mix-result')?.textContent.includes('未发生混音修改')");
-    assert.equal(await js("document.querySelectorAll('.mix-history').length"), 0);
+    const quiet = await call("return d.summary(id)");
+    await launch("quiet", ".mixer-panel");
+    await wait(apply + "?.disabled === false");
     assert.ok(await js(align + ".disabled && !" + align + ".checked && document.querySelector('.mix-preview').textContent.includes('缺少有效 LUFS')"));
+    await click("放弃");
+    await wait("!document.querySelector('.mix-result')");
+    assert.deepEqual(await call("return d.summary(id)"), quiet);
+    await launch("noop", ".mixer-panel");
+    await wait("document.querySelector('.mixer-panel .mix-result')?.textContent.includes('本次未修改混音')");
+    assert.equal(await js("document.querySelectorAll('.mix-history, .mix-preview').length"), 0);
+    assert.deepEqual(await call("return d.summary(id)"), quiet);
     await click("撤销");
     await wait(`(async()=> (await window.desktop.summary('${task}')).edit_history.undo_group_id === '${group}')()`);
     await click("撤销");
@@ -853,7 +896,7 @@ app.once("browser-window-created", (_event, win) => {
         return;
       }
       if (process.env.DESKTOP_TEST_SCENARIO === "batch8") {
-        await require("./batch8.cjs")({ win, js, wait, click, inputValue, resizeWindow, dir });
+        await require("./batch8.cjs")({ win, js, wait, click, inputValue, resizeWindow, dir, inspectChannel });
         win.close();
         app.quit();
         return;
@@ -2266,6 +2309,7 @@ app.once("browser-window-created", (_event, win) => {
       await wait("!!document.querySelector('.mixer-channel[data-channel=track]')");
       await checkDockLayout(".mixer-panel");
       const dockHeight = await js("document.querySelector('.mixer-panel').offsetHeight");
+      await inspectChannel(js, wait, "track");
       await js("document.querySelector('.mixer-channel[data-channel=track] .fx-add').click()");
       await wait("!!document.querySelector('.mix-fx-editor')");
       const curve = "document.querySelector('.eq-response polyline').getAttribute('points')";
@@ -2577,6 +2621,7 @@ app.once("browser-window-created", (_event, win) => {
         await desktop("return (await d.summary(id)).revision"),
         preAudition,
       );
+      await js("document.querySelector('[aria-label=关闭钢琴卷帘]').click()");
       await click("调音台");
       await wait("document.querySelectorAll('.mixer-channel').length===4");
       const idleMixer = "document.querySelector('.arranger').getAttribute('aria-busy')==='false'";
@@ -2593,6 +2638,7 @@ app.once("browser-window-created", (_event, win) => {
       await inputValue(reverb + " input[aria-label$=增益]", "-6");
       await js(`document.querySelector('${reverb} input[aria-label$=增益]').dispatchEvent(new KeyboardEvent('keyup',{key:'ArrowRight',bubbles:true}))`);
       await updated(fullState + ".mix_buses?.returns?.[0]?.gain_db === -6");
+      await inspectChannel(js, wait, "return");
       await js(`document.querySelector('${reverb} .fx-open').click()`);
       await inputValue(".mix-fx-editor [aria-label=阻尼]", "0.65");
       await click("应用调整");
@@ -2602,6 +2648,7 @@ app.once("browser-window-created", (_event, win) => {
       await click("撤销");
       await updated("!" + fullState + ".mix_buses?.returns");
       await click("返回通道");
+      await inspectChannel(js, wait, "track");
       await js("document.querySelector('.mixer-channel[data-channel=track] .fx-add').click()");
       assert.equal(await js("document.querySelectorAll('.eq-band select').length"), 6);
       await click("软饱和");
@@ -2706,7 +2753,6 @@ app.once("browser-window-created", (_event, win) => {
       await screenshot("arranger-linux.png");
       win.setContentSize(1360, 820);
       await click("调音台");
-      await js("document.querySelector('[aria-label=关闭钢琴卷帘]').click()");
       await desktop(
         "for(let i=1;i<32;i++){const s=await d.add(id,'测试 '+i,'gm.piano');await d.note(id,s.addedTrack,48+i,i===31?1199:i*32,1,72,s.revision);}return true;",
       );

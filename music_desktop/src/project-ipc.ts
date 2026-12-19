@@ -2,12 +2,12 @@ import { isTheme, saveTheme, themeBackground, readSongMeta, writeSongMeta } from
 import { ListenRefineLease } from "./listen-lease";
 import { roundLimit, type Phase, type RefineOptions, type RefineState } from "./listen-contract";
 import { printScore } from "./score-print";
-import { scoreGrids, type ScoreGrid, audioPresets, type AudioPreset, isReferenceMeter, type MixerEdit, type MixResult } from "./desktop-types.js";
+import { scoreGrids, type ScoreGrid, audioPresets, type AudioPreset, isReferenceMeter, type MixerEdit, type MixOptions, type MixBinding, type MixWindow, type MixResult } from "./desktop-types.js";
 import { AUDIO_MAX_BYTES, AudioError, NativeAudio, audioFailure, nativeAudioFFmpeg, type AudioClipRange, type ListeningAudioSource, type ListeningRequest, type ListeningSource } from "./native-audio";
 import type { SkillStore } from "../../music_agent_core/types.js" with { "resolution-mode": "import" };
 import { checkedCreationMode, checkedSkills, type CreationMode, type ModelPick, type TurnPreferences } from "./composer-options";
 import type { PreviewAudio, PreviewFile, ReferenceAudioType } from "./preview-file";
-import type { ImportedSample, SampleProgress, BassPreviewReport, ChatReply, Desktop, ExportFormat, MidiImportDraft, MidiImportPreview, MidiImportResult, MidiPreviewOptions, ReferenceAsset, ReferenceCalibrationInput, ReferenceHarmonyChoice, ReferenceImportInput, ReferenceRange, ReferenceSourceMode, ReferenceStem, SoundImportResult } from "./desktop-types";
+import type { ImportedSample, SampleProgress, BassPreviewReport, ChatReply, Desktop, ExportFormat, ExportResult, MidiImportDraft, MidiImportPreview, MidiImportResult, MidiPreviewOptions, ReferenceAsset, ReferenceCalibrationInput, ReferenceHarmonyChoice, ReferenceImportInput, ReferenceRange, ReferenceSourceMode, ReferenceStem, SoundImportResult } from "./desktop-types";
 import type { EditorSelection, ChatProgress, LockScopeInput } from "./sync-types";
 import { projectFolders } from "./project-folders";
 import { modelConnection } from "./model-connection";
@@ -54,10 +54,16 @@ type EnqueuedTurn = { id: string; abort: AbortController };
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const runtimeSession = () => import(pathToFileURL(path.join(resources(), "session.mjs")).href);
 
+type PublishMix = (before: PreviewAudio, after: PreviewAudio) => ReturnType<PreviewMedia["issueMix"]>;
 type Task = {
   renameProject(name: string, revision: number): Promise<void>;
   optimizeMix(config: ChatConfig, note: string, revision: number, signal: AbortSignal,
-    publish: (before: PreviewAudio, after: PreviewAudio) => { before_audio: string; after_audio: string }): Promise<MixResult>;
+    publish: PublishMix, options?: MixOptions): Promise<MixResult>;
+  previewMix(binding: Partial<MixBinding>, range: MixWindow | undefined, publish: PublishMix): Promise<MixResult>;
+  applyMix(binding: MixBinding, publish: PublishMix): Promise<MixResult>;
+  discardMix(binding: Partial<MixBinding>): Promise<void>;
+  refreshMix(revision: number, publish: PublishMix): Promise<MixResult>;
+  resignMix(publish: PublishMix): MixResult;
   mixerEdit(edit: MixerEdit, revision: number): Promise<void>;
   listenRefine(audio: NativeAudio, config: ChatConfig, options: RefineOptions, auto: boolean, run: string,
     signal: AbortSignal, report: (phase: Phase) => void, current: () => Promise<number>): Promise<Partial<RefineState>>;
@@ -142,8 +148,8 @@ type Task = {
     start: number,
     end: number,
     trackIds?: string[], signal?: AbortSignal, jobId?: string, packageAudio?: AudioPreset,
-    grid?: ScoreGrid, printer?: typeof printScore,
-  ): Promise<unknown>;
+    grid?: ScoreGrid, printer?: typeof printScore, master_trim_db?: number,
+  ): Promise<ExportResult>;
   cancelExports?(): void;
   regions(track: string, waveform?: boolean): Promise<unknown>;
   addAudio(name: string): Promise<unknown>;
@@ -204,6 +210,7 @@ type Session = {
   busyChat: boolean;
   completion?: Promise<ChatReply>;
   activeChat?: EnqueuedTurn;
+  safeCopy?: { request: string; directory: string; revision: number };
   bassMedia?: { id: string; urls: string[] };
   referenceMedia?: string;
   referenceStemUrls?: string[];
@@ -441,7 +448,7 @@ export function installProjects(
       if (closing) throw Error("窗口已关闭");
       if (sessions.size >= 4) {
         const oldest = [...sessions]
-          .filter(([key, entry]) => !entry.busyChat && !leases.has(key) && !queues.has(key))
+          .filter(([key, entry]) => !entry.busyChat && !leases.has(key) && !queues.has(key) && !entry.task.getSyncState().pendingMix)
           .sort((a, b) => a[1].lastUsed - b[1].lastUsed)[0];
         if (!oldest) throw Error("四个创作会话均在使用中，请等待其中一个完成");
         await closeSession(oldest[0]);
@@ -656,8 +663,25 @@ export function installProjects(
     }
     const entry = await acquire(id);
     const task = entry.task;
+    const publishMix: PublishMix = (a, b) => media.issueMix(a, b, id);
+    if (op === "resignMix") return task.resignMix(publishMix);
+    if (["previewMix", "applyMix", "discardMix", "refreshMix"].includes(op)) {
+      if (entry.busyChat || leases.has(id) || audioJobs.has(id)) throw Error("请等待当前任务结束");
+      if (op === "refreshMix") {
+        if (!Number.isSafeInteger(args[0])) throw Error("invalid_revision");
+        return task.refreshMix(Number(args[0]), publishMix);
+      }
+      const binding = args[0] as MixBinding;
+      if (!binding || typeof binding.txn_id !== "string" || !Number.isSafeInteger(binding.candidate_revision))
+        throw Error("invalid_preview_binding");
+      if (op === "discardMix") return task.discardMix(binding);
+      if (op === "applyMix") return task.applyMix(binding, publishMix);
+      return task.previewMix(binding, args[1] as MixWindow | undefined, publishMix);
+    }
     if (op === "optimizeMix") {
-      const [pick, note, revision] = args;
+      const [pick, note, revision, options] = args;
+      if (options !== undefined && (!options || typeof options !== "object" || Array.isArray(options) ||
+          Object.keys(options).some(k => !["targetTrackIds", "referenceTrack"].includes(k)))) throw Error("无效的混音请求");
       if (typeof note !== "string" || note.length > 500 || !Number.isSafeInteger(revision)) throw Error("无效的混音请求");
       if (entry.busyChat || leases.has(id) || audioJobs.has(id)) throw Error("请等待当前任务结束");
       const { config } = await models.current(pick as ModelPick | undefined);
@@ -666,7 +690,7 @@ export function installProjects(
       mixJobs.set(id, job);
       try {
         return await task.optimizeMix(config, note, Number(revision), job.signal,
-          (before, after) => media.issueMix(before, after, id));
+          publishMix, options as MixOptions | undefined);
       } finally {
         mixJobs.delete(id);
       }
@@ -1183,24 +1207,44 @@ export function installProjects(
       const jobId = args[4] as string;
       const signal = exportJobs.get(id + "/" + jobId)!.abort.signal;
       if (signal.aborted) throw Error("导出已取消。");
-      if (args.length > 7 || args[6] !== undefined && !scoreGrids.includes(args[6] as ScoreGrid) ||
+      const trim = args[7] as number | undefined;
+      if (trim !== undefined && (!audioPresets.includes(args[0] as AudioPreset) || !Number.isFinite(trim) ||
+          trim < -120 || trim >= 0)) throw Error("invalid_master_trim_db");
+      if (args.length > 8 || args[6] !== undefined && !scoreGrids.includes(args[6] as ScoreGrid) ||
           args[5] !== undefined && !audioPresets.includes(args[5] as AudioPreset) ||
           trackIds !== undefined && (args[0] === "package" || args[0] === "markdown")) throw Error("无效导出选项");
       if (trackIds !== undefined && (!Array.isArray(trackIds) || !trackIds.length ||
         trackIds.some(id => typeof id !== "string" || !id.trim() || /[\u0000-\u001f\u007f-\u009f]/u.test(id)) ||
         new Set(trackIds).size !== trackIds.length)) throw Error("无效导出音轨");
-      const choice = await dialog.showOpenDialog(window()!, {
-        properties: ["openDirectory", "createDirectory"],
-      });
-      if (choice.canceled) return null;
-      return task.exportFiles(
+      // Reuse the user-selected directory once, only for the warned audio export.
+      const request = (format: unknown, start: unknown, end: unknown, db: unknown) =>
+        JSON.stringify([format, start, end, trackIds, db]);
+      const copy = entry.safeCopy;
+      let directory: string;
+      if (trim !== undefined && copy?.request === request(args[0], args[1], args[2], trim)) {
+        if (task.getSyncState().revision !== copy.revision) throw Error("工程已更新，请重新导出。");
+        directory = copy.directory;
+      } else {
+        const choice = await dialog.showOpenDialog(window()!, {
+          properties: ["openDirectory", "createDirectory"],
+        });
+        if (choice.canceled) return null;
+        directory = choice.filePaths[0];
+      }
+      const exported = await task.exportFiles(
         args[0] as ExportFormat,
-        choice.filePaths[0],
+        directory,
         Number(args[1]),
         Number(args[2]),
         trackIds as string[] | undefined, signal, jobId, args[5] as AudioPreset | undefined,
-        args[6] as ScoreGrid | undefined, printScore,
+        args[6] as ScoreGrid | undefined, printScore, trim,
       );
+      const range = exported.copyRange;
+      entry.safeCopy = range && exported.true_peak_warning ? {
+        directory, revision: range.revision, request: request(args[0] === "package" ? args[5] ?? "wav" : args[0],
+          range.start_bar, range.end_bar, exported.suggested_master_trim_db),
+      } : undefined;
+      return exported;
     }
     if (op === "reference" || op === "readReference") {
       const selected = await dialog.showOpenDialog(window()!, {
@@ -1533,7 +1577,7 @@ export function installProjects(
           "mix",
           "sendLevel",
           "mixerEdit",
-          "optimizeMix",
+          "applyMix",
           "clearSolo",
           "addAudio",
           "importAudio",
@@ -1560,7 +1604,7 @@ export function installProjects(
     if (samples) return work.finally(() => { sampleJobs.delete(id); });
     if (referenceJob) return work.finally(() => { referenceJobs.delete(id); });
     // Electron serializes rejected Errors without their custom fields.
-    if (["optimizeMix", "mixerEdit", "mix", "edit", "renameProject", "sendLevel", "clearSolo", "pan", "gain"].includes(op)) {
+    if (["optimizeMix", "applyMix", "mixerEdit", "mix", "edit", "renameProject", "sendLevel", "clearSolo", "pan", "gain"].includes(op)) {
       return work.catch(error => {
         if (!["locked_scope", "locked_scope_violation"].includes(error?.code) || !error.details) throw error;
         return { error_code: error.code, details: error.details };

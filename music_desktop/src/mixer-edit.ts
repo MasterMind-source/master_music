@@ -29,20 +29,28 @@ const index = (v: unknown) => Number.isSafeInteger(v) && Number(v) >= 0;
 const numeric = (v: unknown): v is Record<string, number> => record(v) && Object.values(v).every(Number.isFinite);
 
 export function isMixerEdit(v: unknown): v is MixerEdit {
-  if (!record(v) || !identifier(v.id) || !["master", "track", "return"].some(t => v.target === t) ||
+  if (!record(v) || !identifier(v.id) || !["master", "track", "return", "group"].some(t => v.target === t) ||
       (v.target === "master" && v.id !== "master")) return false;
   const only = (...keys: string[]) => Object.keys(v).every(k => ["target", "id", "action", ...keys].includes(k));
+  const bus = v.target === "return" || v.target === "group";
+  const validRange = v.range === null || (Array.isArray(v.range) && v.range.length === 2 &&
+    v.range.every(Number.isFinite) && v.range[0] >= 0 && v.range[1] > v.range[0]);
   switch (v.action) {
+    case "output": return only("output_bus") && v.target === "track" && (v.output_bus === null || identifier(v.output_bus));
+    case "space": return only("bus_id", "range") && identifier(v.bus_id) && validRange &&
+      (v.target === "track" || v.target === "return" && v.range === null);
+    case "fade": return only("range") && v.target === "master" && validRange;
     case "trim": return only("input_trim_db") && v.target === "track" && within(v.input_trim_db, -24, 24);
-    case "pan": return only("pan") && v.target === "return" && within(v.pan, -1, 1);
-    case "mute": return only("mute") && v.target === "return" && typeof v.mute === "boolean";
-    case "sidechain": return only("source_id") && (v.source_id === null ||
+    case "pan": return only("pan") && bus && within(v.pan, -1, 1);
+    case "mute": return only("mute") && bus && typeof v.mute === "boolean";
+    case "sidechain": return v.target !== "group" && only("source_id") && (v.source_id === null ||
       (identifier(v.source_id) && v.source_id !== v.id && v.source_id !== "master"));
     case "remove": return only("index") && index(v.index);
     case "move": return only("index", "direction") && index(v.index) && (v.direction === "up" || v.direction === "down");
     case "bypass": return only("index", "bypassed") && index(v.index) && typeof v.bypassed === "boolean";
-    case "parameters": return only("index", "parameters") && index(v.index) && numeric(v.parameters) &&
-      Object.keys(v.parameters).length > 0;
+    case "parameters": return only("index", "parameters", "spatial_mode") && index(v.index) && numeric(v.parameters) &&
+      (v.spatial_mode === undefined ? Object.keys(v.parameters).length > 0 :
+        ["plate", "room", "hall"].some(mode => mode === v.spatial_mode));
     case undefined:
     case "add": {
       if (v.action === undefined && "gain_db" in v) return only("gain_db") && within(v.gain_db, -120, 6);
@@ -76,13 +84,47 @@ function mergeEffect(base: InsertEffect, patch: Partial<InsertEffect>) {
 export function mixerPatch(state: Summary, edit: MixerEdit) {
   if (!isMixerEdit(edit)) throw Error("无效的调音台参数");
   const returns = mixerReturns(state);
-  const target = edit.target === "master" ? state.master : edit.target === "return"
+  const groups = state.mix_buses?.groups ?? [];
+  if ((edit.target === "group" || ["output", "space", "fade"].includes(edit.action ?? "") ||
+      ("spatial_mode" in edit && edit.spatial_mode) || ("effect" in edit && edit.effect.spatial_mode)) &&
+      !(state.schema_version === "2.0" && state.mix_v025_bus_auto_v1)) throw Error("mix_v025_bus_auto_v1_required");
+  const target = edit.target === "group" ? groups.find(g => g.bus_id === edit.id) :
+    edit.target === "master" ? state.master : edit.target === "return"
     ? returns.find(bus => bus.bus_id === edit.id) : state.tracks.find(t => t.track_id === edit.id);
   if (!target) throw Error("混音通道不可用");
   const channel = (change: { effects?: InsertEffect[]; gain_db?: number; input_trim_db?: number; pan?: number; mute?: boolean }) =>
     edit.target === "master" ? { master: change }
+    : edit.target === "group" ? { groups: groups.map(bus => bus === target ? { ...bus, ...change } : bus) }
     : edit.target === "return" ? { returns: returns.map(bus => bus === target ? { ...bus, ...change } : bus) }
     : { tracks: [{ track_id: edit.id, ...(change.effects ? { effects: change.effects } : { mix: change }) }] };
+  if (edit.action === "output") {
+    if (edit.output_bus !== null && !groups.some(g => g.bus_id === edit.output_bus)) throw Error("invalid_output_bus");
+    return { tracks: [{ track_id: edit.id, output_bus: edit.output_bus }] };
+  }
+  if (edit.action === "fade") {
+    if (edit.range && state.mix_buses?.master?.gain_automation?.length) throw Error("请先移除已有母带自动化");
+    return { master: { gain_automation: edit.range ? [
+      { beat: edit.range[0], value: state.master!.mix.gain_db },
+      { beat: edit.range[1], value: -120 },
+    ] : [] } };
+  }
+  if (edit.action === "space") {
+    const { id: source_id, bus_id, range } = edit;
+    const curves = state.mix_buses?.send_automation ?? [];
+    const send_automation = curves.filter(c => c.source_id !== source_id || c.bus_id !== bus_id);
+    if (!range) return { send_automation };
+    if (curves.length !== send_automation.length) throw Error("请先移除已有发送自动化");
+    if (!returns.some(r => r.bus_id === bus_id)) throw Error("invalid_send");
+    const sends = state.mix_buses?.sends ?? [];
+    const send = sends.find(s => s.track_id === source_id && s.bus_id === bus_id);
+    const base = send?.gain_db ?? -120;
+    const lift = base <= -120 ? -14 : Math.min(6, base + 4);
+    if (base === lift) throw Error("发送已达上限");
+    send_automation.push({ source_id, bus_id, points: [
+      { beat: range[0], value: lift, curve: "step" }, { beat: range[1], value: base },
+    ] });
+    return { send_automation, ...(!send && { sends: [...sends, { track_id: source_id, bus_id, gain_db: base }] }) };
+  }
   if ("gain_db" in edit) return channel({ gain_db: edit.gain_db });
   if (edit.action === "trim") return channel({ input_trim_db: edit.input_trim_db });
   if (edit.action === "pan") return channel({ pan: edit.pan });
@@ -129,7 +171,10 @@ export function mixerPatch(state: Summary, edit: MixerEdit) {
         break;
       }
       case "bypass": replace(i, mergeEffect(fx, { bypassed: edit.bypassed })); break;
-      case "parameters": replace(i, mergeEffect(fx, { parameters: edit.parameters })); break;
+      case "parameters":
+        if (edit.spatial_mode && fx.effect_id !== "reverb") throw Error("effect_parameter_invalid");
+        replace(i, mergeEffect(fx, { parameters: edit.parameters, spatial_mode: edit.spatial_mode }));
+        break;
     }
   }
   // Old projects may store output limiters between inserts. Preserve order within each stage.

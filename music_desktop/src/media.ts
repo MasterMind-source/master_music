@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 export class PreviewMedia {
   private registry = new Map<
     string,
-    { data: PreviewAudio; expires: number; taskId?: string; referenceType?: ReferenceAudioType; stem?: boolean; timer: ReturnType<typeof setTimeout> }
+    { data: PreviewAudio; mix?: boolean; expires: number; taskId?: string; referenceType?: ReferenceAudioType; stem?: boolean; timer: ReturnType<typeof setTimeout> }
   >();
   private remove(key: string) {
     const entry = this.registry.get(key);
@@ -15,7 +15,7 @@ export class PreviewMedia {
     if (data && !(data instanceof Uint8Array)) data.release();
     this.registry.delete(key);
   }
-  issue(data: PreviewAudio, taskId?: string, referenceType?: ReferenceAudioType, stem = false) {
+  issue(data: PreviewAudio, taskId?: string, referenceType?: ReferenceAudioType, stem = false, mix = false) {
     const key = randomUUID();
     const keys = [...this.registry].filter(
       ([, entry]) => entry.taskId === taskId && !!entry.referenceType === !!referenceType && !!entry.stem === stem,
@@ -24,13 +24,17 @@ export class PreviewMedia {
     if (!(data instanceof Uint8Array)) data.retain();
     const lifetime = 3_600_000;
     const timer = setTimeout(() => this.remove(key), lifetime).unref();
-    this.registry.set(key, { data, expires: Date.now() + lifetime, taskId, referenceType, stem, timer });
+    this.registry.set(key, { data, mix, expires: Date.now() + lifetime, taskId, referenceType, stem, timer });
     return "master-media://preview/" + key;
   }
   issueMix(before: PreviewAudio, after: PreviewAudio, taskId: string) {
-    const before_audio = this.issue(before, taskId);
+    const before_audio = this.issue(before, taskId, undefined, false, true);
     try {
-      return { before_audio, after_audio: this.issue(after, taskId) };
+      const after_audio = this.issue(after, taskId, undefined, false, true);
+      return { before_audio, after_audio, revoke: () => {
+        this.revoke(before_audio, taskId);
+        this.revoke(after_audio, taskId);
+      } };
     } catch (error) {
       this.revoke(before_audio, taskId);
       throw error;
@@ -94,6 +98,11 @@ export class PreviewMedia {
       "accept-ranges": "bytes",
       "cache-control": "no-store",
     };
+    // Web Audio silences cross-origin media without a CORS response. Only
+    // signed A/B URLs are readable by the local file renderer.
+    const origin = request.headers.get("Origin");
+    if (entry.mix && (origin === "null" || origin === "file://"))
+      headers["access-control-allow-origin"] = origin;
     if (range) {
       const m = /^bytes=(\d*)-(\d*)$/i.exec(range);
       if (m?.[1]) {

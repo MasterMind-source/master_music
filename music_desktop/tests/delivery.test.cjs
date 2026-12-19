@@ -69,7 +69,11 @@ test("four presets preserve raw float WAV, 24-bit FLAC, MP3 320k, AAC 256k and s
     assert.equal(audio.sample_rate, "48000");
     assert.equal(out.resample, undefined);
     if (format === "wav") {
-      assert.deepEqual(await fs.readFile(file), preview);
+      const wav = await fs.readFile(file);
+      assert.equal(wav.readUInt32LE(40), 192000 * 8); // Two full bars, including the release after beat 7.
+      // Compare every byte without constructing a multi-million-line diff on failure.
+      assert.equal(wav.length, preview.length);
+      assert.ok(wav.equals(preview), "exported float WAV must match the preview byte for byte");
       continue;
     }
     for (const [key, value] of Object.entries({ title: song.name, ...meta }))

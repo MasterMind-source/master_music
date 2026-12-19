@@ -1528,7 +1528,7 @@ function App() {
   const listen = useListen(task.id, task.modelPick, activeSummary, blocked);
   // Sync events precede the debounced summary refresh after manual edits.
   const mixHead = activeSummary && (sync?.revision ?? 0) <= activeSummary.revision ? activeSummary : undefined;
-  const optimization = useMixOptimization(task.id, task.modelPick, mixHead, blocked);
+  const optimization = useMixOptimization(task.id, task.modelPick, mixHead, blocked, sync?.pendingMix);
   const modelControls = <ModelSettings key={task.id} settingsRef={modelSettings} id={task.id} archived={!!task.archived}
     pick={task.modelPick} choose={modelPick=>patch({modelPick})} effective={p=>{effectiveModel.current=p}}
     onChanged={(ready, verified)=>{setModel(ready);setVerifiedModel(verified);if(ready)guide("")}}
@@ -2085,7 +2085,7 @@ function App() {
               </div>;
             })
           )}
-          {optimization.card()}
+          {(dock?.kind !== "mixer" || workspaceView === "chat") && optimization.card()}
           {task.resets?.includes(task.messages.length) && (
             <div className="context-divider" role="separator">
               新开上下文

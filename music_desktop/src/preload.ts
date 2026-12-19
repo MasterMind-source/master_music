@@ -203,8 +203,8 @@ const desktop: Desktop = {
     ipcRenderer.invoke("desktop-project", id, "bind", t, p, r),
   mix: (id: string, t: string, p: string, v: boolean, r: number) =>
     invokeEdit(id, "mix", t, p, v, r),
-  exportFiles: (id: string, f: ExportFormat, a: number, b: number, trackIds?: string[], jobId?: string, packageAudio?: AudioPreset, grid?: ScoreGrid) =>
-    ipcRenderer.invoke("desktop-project", id, "exportFiles", f, a, b, trackIds, jobId, packageAudio, grid),
+  exportFiles: (id: string, f: ExportFormat, a: number, b: number, trackIds?: string[], jobId?: string, packageAudio?: AudioPreset, grid?: ScoreGrid, master_trim_db?: number) =>
+    ipcRenderer.invoke("desktop-project", id, "exportFiles", f, a, b, trackIds, jobId, packageAudio, grid, master_trim_db),
   cancelExport: (id: string, jobId: string) => ipcRenderer.invoke("desktop-project", id, "cancelExport", jobId),
   notifyTaskDone: (payload) => ipcRenderer.invoke("desktop:notify-task-done", payload),
   addAudio: (id: string, name: string) =>
@@ -339,7 +339,12 @@ const desktop: Desktop = {
   midi: (id: string) => ipcRenderer.invoke("desktop-project", id, "midi"),
   cancelPreview: (id: string) =>
     ipcRenderer.invoke("desktop-project", id, "cancelPreview"),
-  optimizeMix: (id, pick, note, revision) => invokeEdit(id, "optimizeMix", pick, note, revision),
+  optimizeMix: (id, pick, note, revision, options) => invokeEdit(id, "optimizeMix", pick, note, revision, options),
+  previewMix: (id, binding, range) => invokeEdit(id, "previewMix", binding, range),
+  applyMix: (id, binding) => invokeEdit(id, "applyMix", binding),
+  discardMix: (id, binding) => invokeEdit(id, "discardMix", binding),
+  resignMix: id => invokeEdit(id, "resignMix"),
+  refreshMix: (id, revision) => invokeEdit(id, "refreshMix", revision),
   previewStatus: (id, url) => ipcRenderer.invoke("desktop-project", id, "previewStatus", url),
   monoCheck: (id, url) => ipcRenderer.invoke("desktop-project", id, "monoCheck", url),
   mixerEdit: (id, edit, revision) => invokeEdit(id, "mixerEdit", edit, revision),

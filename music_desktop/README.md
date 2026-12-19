@@ -27,6 +27,14 @@ make desktop
 
 无 Make 时可用 `npm run setup`、`npm run doctor` 与 `npm start`。首次启动会自动下载并校验随包 FluidR3 GM 音色；本地已有匹配文件时可通过 `HME_FLUIDR3_GM_SF2` 指定，或以 `-- --no-download` 跳过下载。多格式导出与参考音频分析需要 FFmpeg / FFprobe。
 
+## 桌面混音
+
+源码版[调音台](../docs/USER_MANUAL.md#调音台与母带计量)默认显示精简通道条，选中通道后展开效果和计量。工程有分组时才显示可折叠的分组总线。「副歌加大空间」写入混响发送自动化，「尾声淡出」写入 Master 增益自动化。
+
+[混音扩展](../contracts/engine-integration/MIX_V025.md)沿用 Schema 2.0。启用前检查 `mix_v025_bus_auto_v1`。同一效果链可插入多个 EQ，侧链可用 `target_slot` 指定压缩器槽位。桌面「侧链源」按通道设置，修改时会替换该通道已有的槽位绑定。
+
+独立 AI 混音在应用前提供[等响 A/B 试听](../docs/USER_MANUAL.md#试听和撤销)。应用后可接着对话或手调推子，刷新 B 时保留最初的 A。安全导出仅对本次主混音副本衰减并复测，不写回工程。
+
 ## 模型连接与沙箱要点
 
 - **协议与配置**：支持 OpenAI Chat Completions、OpenAI Responses、Anthropic 与 Gemini 协议，支持界面填写或导入 `.env`（读取 `API_BASE_URL`、`API_MODEL` 与可选 `API_KEY`、`API_PROTOCOL`）。远端服务须使用 HTTPS，本地服务可使用 HTTP。在界面填写的密钥与手动代理凭据保存在 Electron 用户数据目录的 `model-providers.json` 中，请注意妥善保管。

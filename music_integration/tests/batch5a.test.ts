@@ -349,3 +349,44 @@ test('bad slot after a staged write leaves the earlier insert intact for correct
   await call('music_inspect', {}, { ...view, candidate_revision: updated.candidate_revision, transaction: 'txn_commit' });
   assert.equal((await read()).master.effects[0].spatial_mode, 'hall');
 });
+
+test('host preview failures and cancellation keep ACTIVE while public inputs have no preview authority', async t => {
+  const { call, begin, read, service } = await fixture(t);
+  const view = await begin();
+  const request = { ...view, transaction: 'txn_preview_render' };
+  await assert.rejects(call('music_inspect', request), /untrusted_transaction_fields/);
+  await assert.rejects(call('music_inspect', {}, { ...request, candidate_revision: 99 }), /stale_candidate_revision/);
+  await assert.rejects(call('music_inspect', {}, { ...request, session_generation: 'stale' }), /session_generation_mismatch/);
+  const operation_id = randomUUID();
+  await assert.rejects(service.invoke('music_inspect', { operation_id }, AbortSignal.abort(), {
+    binding: { ...request, task_id: 'task', session_generation: 'generation', operation_id,
+      project_revision: service.adapter.getRevision(), engine_revision: service.adapter.desktopHead().engine_revision },
+    event: {},
+  }), /abort/i);
+  const old = process.env.HME_EXPORT_CANCEL_DIR;
+  const directory = await mkdtemp(path.join(tmpdir(), 'cancel-preview-'));
+  process.env.HME_EXPORT_CANCEL_DIR = directory;
+  t.after(async () => {
+    if (old === undefined) delete process.env.HME_EXPORT_CANCEL_DIR;
+    else process.env.HME_EXPORT_CANCEL_DIR = old;
+    await rm(directory, { recursive: true, force: true });
+  });
+  const original = service.adapter.call.bind(service.adapter);
+  let attempts = 0;
+  service.adapter.call = async (op, ...args) => {
+    if (op !== 'txn_preview_render') return original(op, ...args);
+    attempts++;
+    const body = args[0];
+    assert.equal(body.start_beat, 2);
+    assert.equal(body.end_beat, 4);
+    assert.equal(body.tail_seconds, 0);
+    assert.equal(body.path, undefined);
+    assert.equal(body.op, undefined);
+    throw Error('render_cancelled');
+  };
+  await assert.rejects(call('music_inspect', { path: 'untrusted', op: 'txn_abort' },
+    { ...request, start_beat: 2, end_beat: 4 }), /render_cancelled/);
+  assert.equal(attempts, 1);
+  assert.equal((await read(view)).candidate_revision, view.candidate_revision);
+  assert.equal((await call('music_inspect', {}, { ...view, transaction: 'txn_abort' })).state, 'ABORTED');
+});

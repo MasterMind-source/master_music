@@ -1,4 +1,5 @@
 // Explicit host API. Do not start a Pi session or register tools on import.
+export { hostArguments, prepareMixArguments } from "../music_integration/mix-wire.ts";
 export type { CapabilityRequest } from "./packages/integration-port/src/index.ts";
 export { McpCapabilityPort, StdioMcpClient } from "./packages/integration-port/src/mcp-client.ts";
 export { MusicInvariantsMemory, type MusicInvariantsSnapshot } from "./packages/music-domain/src/music-memory.ts";

@@ -3655,7 +3655,7 @@ test("80% of cumulative input adds one outbound save reminder only to writable c
   assert.equal(saved.filter(m => m.role === "toolResult").length, 9);
 });
 
-async function flashStream(messages, limits = { contextWindow: 128000, maxTokens: 32768 }) {
+async function flashStream(messages, limits = { contextWindow: 128000, maxTokens: 32768 }, appliedMix) {
   const { createRequestStream } = await import("../src/pi-worker.mjs");
   const { streamSimple } = await import("@earendil-works/pi-ai/api/openai-completions");
   const { emptyHistory } = await contextManager();
@@ -3663,7 +3663,7 @@ async function flashStream(messages, limits = { contextWindow: 128000, maxTokens
     baseUrl: "https://api.deepseek.com", input: ["text"], reasoning: false,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, ...limits };
   const wrapped = createRequestStream(streamSimple, { config: { modelId: model.id, baseUrl: model.baseUrl },
-    history: { ...emptyHistory(), messages }, state: { revision: 1 }, manualEdits: [], anchors }, limits);
+    history: { ...emptyHistory(), messages }, state: { revision: 1 }, manualEdits: [], anchors: { ...anchors, appliedMix } }, limits);
   const sent = [];
   const current = [{ role: "system", content: "test", timestamp: 0 }, user("继续编曲")];
   const request = (fetch = respond) => wrapped.streamFn(model, { messages: current }, { apiKey: "fixture", fetch }).result();
@@ -3910,4 +3910,24 @@ test("desktop batch receipts carry both catalog and search pagination through sh
   assert.deepEqual(steps[1].candidates, [sound]);
   assert.equal(steps[1].ambiguous, true);
   assert.equal(steps[1].fallback, false);
+});
+
+test("applied mix is dynamic context only, with a byte-identical frozen prefix and no new user message", async () => {
+  const history = [user("原来的要求"), assistant(block("已完成"))];
+  const frozen = Buffer.from(JSON.stringify(history));
+  const base = await flashStream(history);
+  const event = { operation_id: "confirmed", intent: "钢琴靠前", summary: ["钢琴音量提高 1 dB"],
+    before: { integrated_lufs: -18 }, after: { integrated_lufs: -17 } };
+  const next = await flashStream(history, undefined, event);
+  for (const stream of [base, next]) assert.equal((await stream.request()).stopReason, "stop");
+  const a = base.sent[0].messages, b = next.sent[0].messages;
+  const index = b.findIndex(m => wireText(m).includes("<applied_mix>"));
+  assert.ok(index >= history.length);
+  assert.deepEqual(Buffer.from(JSON.stringify(a.slice(0, index))), Buffer.from(JSON.stringify(b.slice(0, index))));
+  assert.deepEqual(a.map(m => m.role), b.map(m => m.role));
+  assert.deepEqual(a.slice(index + 1), b.slice(index + 1));
+  assert.match(wireText(b[index]), /钢琴靠前.*钢琴音量提高.*integrated_lufs/);
+  assert.deepEqual(Buffer.from(JSON.stringify(history)), frozen);
+  assert.deepEqual(next.wrapped.terminal().history, base.wrapped.terminal().history);
+  assert.doesNotMatch(JSON.stringify(next.wrapped.terminal().history), /applied_mix|钢琴靠前/);
 });

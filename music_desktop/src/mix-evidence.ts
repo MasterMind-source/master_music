@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { mixerReturns, type MixReturn, type MixChange, type ReferenceReading, type Summary } from "./desktop-types.ts";
+import { mixerReturns, type MixReturn, type MasterReading, type MixCategory, type MixChange, type ReferenceReading, type Summary } from "./desktop-types.ts";
 
 type Row = Record<string, any>;
 const size = (value: unknown) => Buffer.byteLength(JSON.stringify(value), "utf8");
@@ -276,7 +276,7 @@ function protectedRoutes(state: Summary, locked: string[]) {
   };
 }
 
-export function mixContext(state: Summary, snapshot: Mixer, locked_track_ids: string[], reference?: ReferenceReading, facts?: Row) {
+export function mixContext(state: Summary, snapshot: Mixer, locked_track_ids: string[], reference?: ReferenceReading, facts?: Row, targetTrackIds?: string[]) {
   const profile = reference?.bundle?.validity === "valid" ? reference.bundle.fact_profile : reference?.preview?.fact_profile;
   const reference_audio = profile?.schema_version === 1 ? Object.fromEntries(
     Object.entries(profile.stems).map(([key, value]) => [key, signalMetrics(value)])) :
@@ -292,6 +292,11 @@ export function mixContext(state: Summary, snapshot: Mixer, locked_track_ids: st
       role: source.role || source.role_hint, sends: sends.slice(0, 8), send_count: sends.length,
       send_automation: send_automation.map(a => a.bus_id), automation: automation.map(a => a.parameter) };
   });
+  // Keep selected strips visible even when the prompt budget drops later tracks.
+  if (targetTrackIds) {
+    const selected = new Set(targetTrackIds);
+    channels.sort((a, b) => Number(selected.has(b.track_id)) - Number(selected.has(a.track_id)));
+  }
   const { gain_automation, ...master } = snapshot.master;
   const drums = channels.filter(t => t.role === "drums" || t.role === "rhythm");
   const limitations = [
@@ -301,6 +306,7 @@ export function mixContext(state: Summary, snapshot: Mixer, locked_track_ids: st
   const result = {
     revision: state.revision, schema_version: state.schema_version, mix_v022_fx_v1: state.mix_v022_fx_v1,
     mix_v025_bus_auto_v1: state.mix_v025_bus_auto_v1,
+    ...(targetTrackIds && { target_track_ids: targetTrackIds }),
     locked_track_ids, protected_routes: protectedRoutes(state, locked_track_ids), limitations, reference_audio, track_count: channels.length, tracks: channels,
     groups: snapshot.groups.map(({ id, ...bus }) => ({ bus_id: id, ...compact(bus) })),
     returns: snapshot.returns.map(({ id, send_automation, ...bus }) => ({ bus_id: id, ...compact(bus),
@@ -333,4 +339,79 @@ export function mixAlignment(before: number | null, after?: number | null): impo
     return { enabled: false, target_lufs: null, before_gain_db: 0, after_gain_db: 0 };
   const target = Math.min(before, after);
   return { enabled: true, target_lufs: target, before_gain_db: target - before, after_gain_db: target - after };
+}
+
+export function mixCategories(changes: MixChange[], before: MasterReading,
+  after: MasterReading, names: Record<string, string> = {}) {
+  const categories: MixCategory[] = [
+    { title: "音量与声像", items: [] }, { title: "音色与动态", items: [] },
+    { title: "空间与自动化", items: [] }, { title: "母带与安全余量", items: [] },
+  ];
+  const effects: Record<string, string> = { eq: "均衡器 EQ", compressor: "压缩器", limiter: "限幅器",
+    saturation: "饱和", reverb: "混响", delay: "延迟", chorus: "合唱", ms_width: "立体声宽度" };
+  const modes: Record<string, string> = { room: "房间", plate: "板式", hall: "大厅" };
+  const label: Record<string, string> = { volume_db: "音量", input_trim_db: "输入增益", pan: "声像", mute: "静音",
+    solo: "独奏", output_bus: "输出至", sends: "发送", automation: "轨道自动化", send_automation: "发送自动化",
+    gain_automation: "增益自动化", sidechains: "侧链", dsp: "处理配置" };
+  const parameters: Record<string, string> = {
+    enable: "启用", hp_freq: "高通 Hz", lp_freq: "低通 Hz", master_gain: "输出 dB", threshold: "阈值 dB",
+    ratio: "压缩比", attack: "起动 ms", release: "释放 ms", makeup: "补偿 dB", detector_hpf_hz: "检测高通 Hz",
+    blend: "湿声比例", drive_db: "驱动 dB", tone_db: "音色 dB", output_db: "输出 dB", room_size: "空间大小",
+    damping: "阻尼", pre_delay_ms: "预延迟 ms", time_ms: "延迟 ms", feedback: "反馈", ping_pong: "乒乓延迟",
+    rate_hz: "速率 Hz", depth_ms: "深度 ms", width: "宽度", mono_below_hz: "低频单声道 Hz",
+    ceiling_db: "上限 dB", release_ms: "释放 ms",
+  };
+  function parameter(key: string) {
+    const band = /^(low|band[1-4]|high)_(gain|freq|q|type|enable)$/.exec(key);
+    if (!band) return parameters[key] ?? key;
+    const part = band[1] === "low" ? "低频" : band[1] === "high" ? "高频" : "频段" + band[1].at(-1);
+    return part + ({ gain: "增益 dB", freq: "频率 Hz", q: "Q", type: "类型", enable: "启用" } as Record<string,string>)[band[2]];
+  }
+  const fx = (e?: Row) => {
+    if (!e) return "无";
+    const params = Object.entries(e.parameters ?? {}).map(([key, value]) => parameter(key) + " " + value);
+    return [effects[e.effect_id] ?? e.effect_id, modes[e.spatial_mode], e.bypassed && "旁通", ...params].filter(Boolean).join(" ");
+  };
+  const format = (key: string, value: unknown): string => {
+    if (typeof value === "boolean") return value ? "开" : "关";
+    if (key === "output_bus") return String(value ?? "母带");
+    if (key.endsWith("_db")) return (value ?? 0) + " dB";
+    if (key === "pan" && typeof value === "number") return value ? (value < 0 ? "左" : "右") + Math.round(Math.abs(value)*100) + "%" : "居中";
+    if (Array.isArray(value)) {
+      if (key === "gain_automation") return value.length + " 个点";
+      return value.map(v => key === "sidechains" ? v.source_id + " → " + v.target_id +
+          (v.target_slot == null ? "" : " 槽位 " + (v.target_slot + 1)) :
+        key === "sends" ? v.bus_id + " " + v.gain_db + " dB" :
+        (v.bus_id ?? (v.parameter === "gain_db" ? "音量" : label[v.parameter] ?? v.parameter)) + " " + (v.points?.length ?? 0) + " 个点").join("、") || "无";
+    }
+    return String(value ?? "默认");
+  };
+  for (const c of changes) {
+    const node = c.target === "master" ? "母带" : c.target === "routing" ? "路由" :
+      ({ track: "音轨", group: "分组", return: "返回" })[c.target] + "「" + (names[c.id] ?? c.id) + "」";
+    const add = (i: number, line: string) => categories[i].items.push(node + " " + line);
+    const field = c.field;
+    if (field === "bus") {
+      const bus = (c.after ?? c.before) as Row;
+      add(c.target === "return" ? 2 : 0, (c.after ? "新增" : "移除") + "，音量 " + bus.volume_db + " dB");
+      bus.effects?.forEach((e: Row, index: number) => add(["reverb","delay","chorus"].includes(e.effect_id) ? 2 : 1,
+        "槽位 " + (index + 1) + (c.after ? " 新增 " : " 移除 ") + fx(e)));
+    } else if (field === "effects") {
+      const a = rows(c.before), b = rows(c.after);
+      for (const i of c.slots ?? Array.from({ length: Math.max(a.length, b.length) }, (_, i) => i)) {
+        const space = ["reverb", "delay", "chorus"].includes((b[i] ?? a[i]).effect_id);
+        add(c.target === "master" ? 3 : space ? 2 : 1, "槽位 " + (i + 1) + " " + fx(a[i]) + " → " + fx(b[i]));
+      }
+    } else {
+      const category = field.endsWith("automation") || field === "sends" ? 2 : c.target === "master" ? 3 :
+        field === "sidechains" || field === "dsp" ? 1 : c.target === "return" ? 2 : 0;
+      const a = format(field, c.before), b = format(field, c.after);
+      add(category, label[field] + (a === b ? "已调整" : " " + a + " → " + b));
+    }
+  }
+  const meter = (v: number | null, unit: string) => v != null && Number.isFinite(v) ? v.toFixed(2) + " " + unit : "暂无读数";
+  categories[3].items.push("综合响度 " + meter(before.integrated_lufs, "LUFS") + " → " + meter(after.integrated_lufs, "LUFS"),
+    "真峰值 " + meter(before.true_peak_dbtp, "dBTP") + " → " + meter(after.true_peak_dbtp, "dBTP"),
+    "距 −0.3 dBTP 安全线的余量 " + meter(after.true_peak_dbtp == null ? null : -0.3 - after.true_peak_dbtp, "dB"));
+  return categories;
 }

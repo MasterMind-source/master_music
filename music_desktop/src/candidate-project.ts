@@ -1,11 +1,10 @@
-import { hostArguments } from "../../music_integration/mix-wire.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { open, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
   McpCapabilityPort, type StdioMcpClient, MusicInvariantsMemory, type MusicInvariantsSnapshot,
-  createCandidateSession, groupMemory, groupLocks, capabilityResultBody,
+  createCandidateSession, groupMemory, groupLocks, capabilityResultBody, hostArguments,
 } from "../../music_agent_core/index.ts";
 import { mixerSnapshot } from "./mix-evidence.ts";
 import type { HistoryGroups, LockConflict, Summary } from "./desktop-types.ts";
@@ -13,6 +12,13 @@ import { runProgram } from "./ptc.ts";
 import { readJson, writeJsonAtomic } from "./context-manager.ts";
 
 type Body = Record<string, any>;
+type Measurement = Pick<import("./desktop-types").MasterReading, "integrated_lufs" | "true_peak_dbtp" | "lra_lu">;
+type AppliedMix = {
+  intent: string;
+  summary: { title: string; count: number; items: string[] }[];
+  before: Measurement;
+  after: Measurement;
+};
 type Action = "commit" | "undo" | "redo";
 type Pending = {
   task_id: string;
@@ -22,6 +28,7 @@ type Pending = {
   action: Action;
   previous_digest: string;
   mix_only?: boolean;
+  mixEvent?: AppliedMix;
   engine_revision: number;
   before: MusicInvariantsSnapshot;
   after: MusicInvariantsSnapshot;
@@ -46,6 +53,7 @@ type Host = {
   memory: MusicInvariantsMemory;
   generation(): string;
   client(): StdioMcpClient;
+  dropped(id: string): void;
   changed(mixRevision?: number): void;
   freeze(): Promise<void>;
   enqueue<T>(run: () => Promise<T>): Promise<T>;
@@ -137,9 +145,11 @@ export function projectTransactions(host: Host) {
   }
   function drop() {
     if (current?.phase === "ACTIVE") {
+      const id = current.txn_id;
       current.phase = "ABORTED";
       current.session.dispose();
       current = undefined;
+      host.dropped(id);
     }
   }
   async function send(
@@ -149,7 +159,7 @@ export function projectTransactions(host: Host) {
     args: Body = { view: "summary", include_notes: false },
   ) {
     // A checked commit includes the full export deadline plus the receipt.
-    const deadline = meta.verify_true_peak_before_commit ? 130_000 : undefined;
+    const deadline = meta.verify_true_peak_before_commit || meta.transaction === "txn_preview_render" ? 130_000 : undefined;
     const signal = meta.transaction === "txn_abort" || meta.transaction === "txn_commit" ? undefined : mixTurn.getStore();
     return context.run(meta, () => host.client().invokeMcpTool(name, { ...args, operation_id }, signal, deadline));
   }
@@ -177,6 +187,11 @@ export function projectTransactions(host: Host) {
       if (applied && !state.commit_identity.no_op) {
         await writeJsonAtomic(mixReceipt, state.commit_identity);
         await sync(mixReceipt);
+        if (p.mixEvent) {
+          const file = join(directory, ".applied-mix-" + p.operation_id + ".json");
+          await writeJsonAtomic(file, { ...p.mixEvent, operation_id: p.operation_id, revision: state.revision });
+          await sync(file);
+        }
         if (process.platform !== "win32") await sync(directory);
       }
       await rm(journal);
@@ -242,6 +257,7 @@ export function projectTransactions(host: Host) {
     candidate?: Candidate,
     signal?: AbortSignal,
     verify_true_peak_before_commit?: boolean,
+    mixEvent?: AppliedMix,
   ) {
     const p: Pending = {
       task_id: taskId,
@@ -250,7 +266,7 @@ export function projectTransactions(host: Host) {
       group_id: id,
       action,
       previous_digest: state.project_digest,
-      ...(candidate?.mixOnly && { mix_only: true }),
+      ...(candidate?.mixOnly && { mix_only: true, mixEvent }),
       engine_revision: state.engine_revision,
       before: memory.snapshot(),
       after,
@@ -456,11 +472,13 @@ export function projectTransactions(host: Host) {
         await discard();
         return { state: "ABORTED", txn_id: id };
       }),
-    commitCandidate: (id: string, signal?: AbortSignal, options?: { verify_true_peak_before_commit?: boolean }) =>
+    commitCandidate: (id: string, signal?: AbortSignal, options?: { verify_true_peak_before_commit?: boolean; mixEvent?: AppliedMix; candidate_revision?: number }) =>
       enqueue(async () => {
         writable();
         if (last?.group_id === id) return last;
         const c = active(id);
+        if (options?.candidate_revision !== undefined && options.candidate_revision !== c.candidate_revision)
+          throw Error("stale_candidate_revision");
         try {
           signal?.throwIfAborted();
           if (c.correctionPending) throw c.correctionPending;
@@ -474,7 +492,7 @@ export function projectTransactions(host: Host) {
           const staged = await send({ candidate: c, mix_snapshot: true }, randomUUID());
           if (staged.error_code) throw Error(staged.error_code);
           const fallback = mixerSnapshot(staged as Summary);
-          const saved = await coordinate("commit", id, state, memory.snapshot(), c, signal, true);
+          const saved = await coordinate("commit", id, state, memory.snapshot(), c, signal, true, options?.mixEvent);
           if (saved.no_op) return saved;
           const published = await send({ mix_snapshot: true }, randomUUID()).then(view =>
             view.revision === saved.revision && view.engine_revision === saved.engine_revision
@@ -482,6 +500,7 @@ export function projectTransactions(host: Host) {
           return { ...saved, mixer: published ?? fallback, snapshot_fallback: !published };
         } finally {
           if (c.phase === "ACTIVE") await discard();
+          if (c.phase !== "COMMITTED") host.dropped(c.txn_id);
           c.session.dispose();
           current = undefined;
         }
@@ -489,6 +508,24 @@ export function projectTransactions(host: Host) {
   };
   return {
     api,
+    stagedMix: (id: string) => enqueue(async () => {
+      const c = active(id);
+      if (c.correctionPending) throw c.correctionPending;
+      const state = await send({ candidate: c, mix_snapshot: true }, randomUUID());
+      if (state.error_code) throw Error(state.error_code);
+      return { mixer: mixerSnapshot(state as Summary), candidate_revision: c.candidate_revision };
+    }),
+    previewMix: <T>(id: string, revision: number, window: { start_beat: number; end_beat: number } | undefined,
+      receive: (result: Body) => Promise<T>) => enqueue(async () => {
+      const c = active(id);
+      if (!c.mixOnly || revision !== c.candidate_revision) throw Error("stale_candidate_revision");
+      const result = await send({ transaction: "txn_preview_render", txn_id: id,
+        candidate_revision: revision, ...window }, randomUUID());
+      if (result.error_code) throw Error(result.error_code);
+      if (result.state !== "ACTIVE" || result.txn_id !== id || result.candidate_revision !== revision)
+        throw Error("invalid_preview_binding");
+      return receive(result);
+    }),
     runMix: <T>(signal: AbortSignal, work: () => Promise<T>) => mixTurn.run(signal, work),
     mixFrozen: () => mixFrozen,
     readMixer: () => enqueue(() => {

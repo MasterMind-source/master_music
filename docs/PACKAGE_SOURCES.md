@@ -16,8 +16,9 @@
 | --- | --- |
 | [软饱和](../contracts/engine-integration/CANDIDATE_MIX.md#软饱和效果与提交验峰) `saturation`（未使用输入增益或并行压缩） | 最低 `0.2.1`（即使处于旁通状态）。`0.2.0` 拒绝打开且不覆盖原文件。 |
 | [输入增益或并行压缩](../contracts/engine-integration/CANDIDATE_MIX.md#输入增益与并行压缩) | 显式写入音轨 `input_trim_db` 或压缩器 `blend` 后最低 `0.2.2`（即使值为 0 dB、全湿或旁通）。其他效果原有的 `blend` 不触发此要求。 |
+| [混音扩展](../contracts/engine-integration/MIX_V025.md) | 保存分组路由、显式混响模式、同链多个 EQ、按槽位绑定的侧链、发送或 Master 增益自动化时最低为 `0.2.5`。仅试听或衰减导出副本不会提高工程版本。 |
 
-Schema 1.0 禁用软饱和及上述两项新字段。调音台[效果器编辑](USER_MANUAL.md#效果器与信号流)、[离线 GR 统计](../contracts/engine-integration/CANDIDATE_MIX.md#离线增益衰减)与[混音对比试听](USER_MANUAL.md#试听和撤销)均在本地运行。独立 AI 混音仅发送工程摘要与计量数据，不上传音频，[提交前的真峰值校验](../contracts/integration-agent/DESKTOP_EDITS.md#ai-混音优化回执)覆盖全曲及完整自然尾音，要求严格低于 `−0.3 dBTP`。
+Schema 1.0 不支持表中扩展。调音台[效果器编辑](USER_MANUAL.md#效果器与信号流)、[离线 GR 统计](../contracts/engine-integration/CANDIDATE_MIX.md#离线增益衰减)与[混音对比试听](USER_MANUAL.md#试听和撤销)均在本地运行。独立 AI 混音不上传音频，[提交前的真峰值校验](../contracts/integration-agent/DESKTOP_EDITS.md#ai-混音优化回执)覆盖全曲及完整自然尾音，要求严格低于 `−0.3 dBTP`。
 
 ## Rust 音频引擎（LGPL-2.1-or-later）
 

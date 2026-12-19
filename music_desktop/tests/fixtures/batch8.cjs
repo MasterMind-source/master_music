@@ -9,7 +9,7 @@ const { answer, invokeTool } = require("./model-response.cjs");
 const { probeAnswer, assertRefineTools } = require("./listening.cjs");
 const { nativeAudioFFmpeg } = require("../../dist/native-audio");
 
-module.exports = async function batch8({ win, js, wait, click, inputValue, resizeWindow, dir }) {
+module.exports = async function batch8({ win, js, wait, click, inputValue, resizeWindow, dir, inspectChannel }) {
   const profile = app.getPath("userData");
   const ffmpeg = nativeAudioFFmpeg(path.join(dir, "runtime"));
   const open = dialog.showOpenDialog, save = dialog.showSaveDialog;
@@ -152,6 +152,7 @@ module.exports = async function batch8({ win, js, wait, click, inputValue, resiz
     await resize(1600,1000);
     await click("调音台");
     await wait("!!document.querySelector('.mixer-channel')");
+    await inspectChannel(js, wait, "master");
     await press(".transport-play");
     await wait("document.querySelector('.master-meter')?.textContent.includes('静音')");
     assert.doesNotMatch(await js("document.querySelector('.master-meter').textContent"), /NaN|Infinity/);
@@ -160,6 +161,7 @@ module.exports = async function batch8({ win, js, wait, click, inputValue, resiz
     await wait("document.querySelectorAll('.mixer-channel[data-channel=track]').length===2");
     assert.equal(await js("document.querySelectorAll('.mixer-channel[data-channel=return]').length"), 2);
     assert.equal(await js("document.querySelectorAll('.mixer-channel[data-channel=master]').length"), 1);
+    await inspectChannel(js, wait, "track");
     for (const [send, db] of [["混响发送",-12],["延迟发送",-16]]) {
       const selector = '.mixer-fader input[aria-label$="'+send+'"]';
       await inputValue(selector,db);
@@ -184,6 +186,7 @@ module.exports = async function batch8({ win, js, wait, click, inputValue, resiz
     assert.ok((await summary()).tracks.every(t=>!t.mix.solo));
     await click("循环");
     await wait("document.querySelector('.loop-control[data-active=true]')?.innerText.includes('1–4 小节')");
+    await inspectChannel(js, wait, "master");
     await press(".transport-play");
     await wait("/综合 -?[0-9.]+ LUFS/.test(document.querySelector('.master-meter')?.innerText)");
     assert.match(await js("document.querySelector('.master-meter').innerText"), /LRA[\s\S]*真峰值 -?[0-9.]+ dBTP/);
