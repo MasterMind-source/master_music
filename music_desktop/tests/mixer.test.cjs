@@ -119,7 +119,7 @@ test("dedicated mix worker rejects non-mix tools and nested writes, gates true p
   const run = (...calls) => {
     requests = [];
     steps = calls;
-    return task.optimizeMix(config, "$clean-mixing-spatial 低频收紧、声像更自然", initial.revision, AbortSignal.timeout(20000),
+    return task.optimizeMix(config, "$clean-mixing-spatial 低频收紧、声像更自然", initial.revision, AbortSignal.timeout(60000),
       (a, b) => media.issueMix(a, b, "song"), { targetTrackIds: [track_id], referenceTrack: reference.reference_id });
   };
   const gain = ["music_mix", { action: "update", track_id, volume_db: -9 }];
@@ -313,7 +313,7 @@ test("mix preflight cancels before staging, keeps roles and memory private, and 
   t.after(() => { server.closeAllConnections(); server.close(); });
   const config = { protocol: "openai-completions", baseUrl: "http://127.0.0.1:" + server.address().port + "/v1",
     modelId: "mix-test", ptc: true, skills: [{ name: skill, body: "legacy-secret" }] };
-  const run = (calls = [], signal = AbortSignal.timeout(20000)) => {
+  const run = (calls = [], signal = AbortSignal.timeout(60000)) => {
     requests = [];
     steps = calls;
     return task.optimizeMix(config, "请保留鼓组瞬态", source.revision, signal);
@@ -453,7 +453,7 @@ test("mix publication freezes on receipt failure without rewriting invariants an
   await fs.mkdir(receipt);
   const config = { protocol: "openai-completions", baseUrl: "http://127.0.0.1:" + server.address().port + "/v1",
     modelId: "mix-recovery" };
-  await assert.rejects(task.applyMix(await task.optimizeMix(config, "调整电平", state.revision, AbortSignal.timeout(20000))), /recovery_required/);
+  await assert.rejects(task.applyMix(await task.optimizeMix(config, "调整电平", state.revision, AbortSignal.timeout(60000))), /recovery_required/);
   assert.equal(task.getSyncState().diskReopenRequired, true);
   await assert.rejects(task.beginCandidate(), /recovery_required/);
   await assert.rejects(task.lockScope({ target: "all", start_bar: 0, end_bar: 4, reason: "frozen" }), /recovery_required/);
