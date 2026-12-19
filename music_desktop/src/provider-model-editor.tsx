@@ -3,8 +3,8 @@ import { availableEfforts, defaultEffortForModel, effortLabels, type Effort } fr
 import type { ProviderInput } from "./model-connection";
 import { maximumTemperature, modelIdPattern, type ProviderModel } from "./provider-models";
 
-export function ProviderModelEditor({ draft, change, test }: {
-  draft: ProviderInput; change: (patch: ProviderInput) => void; test: (id: string) => void;
+export function ProviderModelEditor({ draft, change, canTest, test }: {
+  draft: ProviderInput; change: (patch: ProviderInput) => void; canTest: boolean; test: (id: string) => void;
 }) {
   const [input, setInput] = useState("");
   const [editing, setEditing] = useState("");
@@ -33,7 +33,7 @@ export function ProviderModelEditor({ draft, change, test }: {
     <details className="provider-model-editor">
       <summary>已配置模型 · {models.length}</summary>
       <div className="provider-model-toolbar">
-        <input aria-label="添加模型 ID" placeholder="手动输入模型 ID" value={input} onChange={e => { setInput(e.target.value); setError(""); }}
+        <input aria-label="添加模型 ID" placeholder="输入模型 ID" value={input} onChange={e => { setInput(e.target.value); setError(""); }}
           onKeyDown={e => { if (e.key === "Enter" && !e.nativeEvent.isComposing) { e.preventDefault(); add(); } }} />
         <button type="button" disabled={!input.trim()} onClick={add}>添加模型</button>
       </div>
@@ -50,7 +50,7 @@ export function ProviderModelEditor({ draft, change, test }: {
               <div><strong>{option?.label || id}</strong>{option?.label && <small>{id}</small>}</div>
               {selected ? <small>默认模型</small> : <button type="button" onClick={() => change({ modelId: id })}>设为默认</button>}
               <button type="button" aria-expanded={editing === id} onClick={() => setEditing(editing === id ? "" : id)}>参数</button>
-              <button type="button" onClick={() => test(id)}>测试</button>
+              <button type="button" disabled={!canTest} onClick={() => test(id)}>检查连接</button>
               <button type="button" disabled={selected} aria-label={`移除模型 ${id}`} title={selected ? "请先选择其他默认模型" : undefined}
                 onClick={() => change({ models: models.filter(value => value !== id), modelOptions: options.filter(value => value.id !== id) })}>移除</button>
             </div>
@@ -67,11 +67,11 @@ export function ProviderModelEditor({ draft, change, test }: {
                   <option value="">继承（{effortLabels[defaultEffortForModel(protocol, id)]}）</option>
                   {levels.map(level => <option key={level} value={level}>{effortLabels[level]}</option>)}
                 </select></label>}
-                <label>原生音频直听<select aria-label={`${id} 原生音频直听`} value={option?.audioInput === undefined ? "" : String(option.audioInput)}
+                <label>直接听音<select aria-label={`${id} 直接听音`} value={option?.audioInput === undefined ? "" : String(option.audioInput)}
                   onChange={e => edit(id, { audioInput: e.target.value === "" ? undefined : e.target.value === "true" })}>
-                  <option value="">默认（未知端点关闭）</option>
-                  <option value="true">允许（需通过听辨验证）</option>
-                  <option value="false">禁用（纯事实模式）</option>
+                  <option value="">沿用模型默认设置</option>
+                  <option value="true">允许（需完成音频检测）</option>
+                  <option value="false">仅使用本地音频分析</option>
                 </select></label>
               </div>
             )}

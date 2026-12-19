@@ -75,8 +75,8 @@ export const ActivityDetails = memo(function ActivityDetails({ activity, started
   const writes = tools.filter(tool => tool.appliedRevision !== undefined).length;
   const review = tools.filter(tool => receiptNeedsReview(tool, live)).length;
   const failed = tools.filter(tool => tool.phase === "error" && !receiptNeedsReview(tool, live) && tool.errorCode !== "plan_superseded").length;
-  const hasDetails = !!(tools.length || thinking || corrections?.length || progress?.length);
-  const summary = live ? "工作详情" : `用时 ${(durationMs / 1000).toFixed(1)} 秒`;
+  const hasDetails = !!(tools.length || thinking || corrections?.length || progress?.length || delivery);
+  const duration = `用时 ${(durationMs / 1000).toFixed(1)} 秒`;
   const located = live ? [] : tools.filter(tool => tool.phase === "done" && tool.location && !receiptNeedsReview(tool, false));
   const singleLocation = located.length === 1 ? located[0] : undefined;
   return (
@@ -107,18 +107,14 @@ export const ActivityDetails = memo(function ActivityDetails({ activity, started
       {hasDetails ? (
         <details className="activity-details">
           <summary>
-            <span>{summary}</span>
-            {!!tools.length && <span>{tools.length} 次工具调用</span>}
-            {!!writes && <span>{writes} 次工程更新</span>}
-            {!live && delivery && <>
-              <span>{delivery.saved ? "工程已保存" : "待确认保存"}</span>
-              <span>{delivery.formAudit === "complete" ? "结构审计完成" :
-                delivery.formAudit === "failed" ? "结构审计失败" : "结构审计待核验"}</span>
-              <span>审美待试听</span>
-            </>}
-            {!!review && <span className="receipt-warning">{review} 项待核对</span>}
-            {!!failed && <span className="receipt-error">{failed} 项失败</span>}
+            <span>{live ? "工作详情" : `详情 · ${duration}`}</span>
+            {!live && delivery && <span>{delivery.saved ? "工程已保存" : "待确认保存"}</span>}
+            {!!review && <span className="receipt-warning">有改动待核对</span>}
+            {!!failed && <span className="receipt-error">有操作未完成</span>}
           </summary>
+          {!!tools.length && <small>{tools.length} 次工具调用 · {writes} 次工程更新</small>}
+          {!live && delivery && <p>{delivery.formAudit === "complete" ? "曲式检查完成" :
+            delivery.formAudit === "failed" ? "曲式检查未通过" : "曲式待检查"} · 听感待试听确认</p>}
           {!!tools.length && (
             <ol className="activity-tools" aria-label="工具回执">
               {tools.map(tool => (
@@ -160,8 +156,8 @@ export const ActivityDetails = memo(function ActivityDetails({ activity, started
             </details>
           )}
         </details>
-      ) : !live && <span className="activity-duration">{summary}</span>}
-      {singleLocation?.location && <button type="button" className="activity-locate" title={singleLocation.summary}
+      ) : !live && <span className="activity-duration">{duration}</span>}
+      {singleLocation?.location && <button type="button" className="activity-locate"
         onClick={() => onLocate(singleLocation.location!)}>{singleLocation.appliedRevision === undefined ? "定位结果" : "定位改动"}</button>}
     </div>
   );

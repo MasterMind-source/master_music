@@ -26,8 +26,7 @@ function modelBadges(p: PublicProvider, modelId: string) {
   const badges = [p.verifiedModel === modelId ? "连接已验证" : "待验证"];
   if (preset) badges.push("预设");
   if (availableEfforts(p.protocol, modelId).length > 1) badges.push("可调推理");
-  if (preset && "toolUse" in preset && preset.toolUse) badges.push("工具调用");
-  if (resolveNativeAudioCapability({ ...p, modelId, audioInput })) badges.push("可测试音频");
+  if (resolveNativeAudioCapability({ ...p, modelId, audioInput })) badges.push("支持音频检测");
   return badges;
 }
 
@@ -186,7 +185,7 @@ export function ModelPopover({
         role="dialog"
         className="model-panel"
         data-view={view}
-        aria-label={view === "effort" ? "调整推理强度" : "选择模型"}
+        aria-label={view === "effort" ? "调整推理强度" : "选择当前对话模型"}
         onToggle={(e) => setOpened(e.newState === "open")}
         onBlur={(e) => {
           if (
@@ -296,7 +295,7 @@ export function ModelPopover({
                   <Icon name="back" size={15} />
                 </button>
               )}
-              <strong>切换模型</strong>
+              <strong>当前对话模型</strong>
             </div>
             <label className="model-filter">
               <Icon name="search" size={15} />

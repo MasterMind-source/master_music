@@ -1,3 +1,4 @@
+import { accidentalMemory, beatGroup, durationTypes } from "./score-notation.ts";
 import { DOMParser, type Element } from "@xmldom/xmldom";
 
 // Read only the MusicXML emitted by score.ts. Never copy XML nodes, attributes
@@ -16,6 +17,7 @@ const at = (x: number, y: number, content: string) => `<g transform="translate($
 
 function clef(sign: string) {
   if (sign === "percussion") return '<path d="M7 7h5v22H7zM16 7h5v22h-5z"/>';
+  if (sign === "C") return '<path d="M2 0h4v36H2zM8 0h1.5v36H8zM10 18L14 10Q15 16 18 15C25 13 20 -3 15 3A3 3 0 1 1 12 2C25 -8 31 19 16 17L14 18L16 19C31 17 25 44 12 34A3 3 0 1 1 15 33C20 39 25 23 18 21Q15 20 14 26Z"/>';
   if (sign === "F") return '<path d="M2 32C27 22 23 -2 10 -1Q0 0 1 10A4 4 0 1 0 4 5C10 -7 25 7 2 32"/><circle cx="24" cy="5" r="2"/><circle cx="24" cy="14" r="2"/>';
   return '<path d="M15 33C2 26 18 15 23 26C27 38 4 40 5 26C6 14 27 6 17 -13C12 -10 9 -3 12 9L20 45Q21 54 10 50Q22 56 22 45L13 7Q11 -4 17 -8C22 3 0 14 1 26C2 43 29 41 27 25C25 10 0 24 15 33"/><circle cx="12" cy="47" r="4"/>';
 }
@@ -29,76 +31,152 @@ function rest(type: string, flags: number) {
   return shape;
 }
 
-type Tone = { y: number; sharp: boolean; cross: boolean; start: boolean; stop: boolean };
-type Event = { tick: number; voice: number; duration: number; type: string; tones: Tone[] };
-function readEvents(measure: Element, sign: string) {
-  const events: Event[] = [];
+const symbol = (name: string) => name === "flat" ? "♭" : name === "sharp" ? "♯" : name === "natural" ? "♮" : "";
+function keySignature(fifths: number, sign: string) {
+  if (!fifths || sign === "percussion") return "";
+  const positions = fifths < 0 ? [4, 1, 5, 2, 6, 3, 7] : [0, 3, -1, 2, 5, 1, 4];
+  return '<g class="key-signature">' + positions.slice(0, Math.abs(fifths)).map((pos, i) =>
+    label(6 + i * 12, (pos + (sign === "F" ? 2 : sign === "C" ? 1 : 0)) * 4.5 + 6, fifths < 0 ? "♭" : "♯", 20, "middle")).join("") + "</g>";
+}
+
+type Tone = {
+  id: string; step: string; octave: number; alter: number; accidental: string; y: number; dx: number; column: number;
+  cross: boolean; start: boolean; stop: boolean;
+};
+type Event = {
+  tick: number; voice: number; duration: number; type: string; dotted: boolean; tones: Tone[]; up: boolean; dx: number;
+};
+type Slot = { left: number; right: number };
+function readEvents(measure: Element, signs: string[], fifths: number, beat: number, slots: Map<number, Slot>) {
+  const rows = signs.map(() => [] as Event[]);
   let tick = 0;
   for (const e of Array.from(measure.childNodes)) {
     if (e.nodeName === "backup") tick -= +value(e as Element, "duration");
+    if (e.nodeName === "forward") tick += +value(e as Element, "duration");
     if (e.nodeName !== "note") continue;
     const n = e as Element;
+    const index = (+value(n, "staff") || 1) - 1, events = rows[index], sign = signs[index];
     if (!all(n, "chord").length) {
       const duration = +value(n, "duration");
-      events.push({ tick, duration, voice: +value(n, "voice"), type: value(n, "type") || "whole", tones: [] });
+      events.push({ tick, duration, voice: +value(n, "voice") || 1, type: value(n, "type") || "whole",
+        dotted: !!all(n, "dot").length, tones: [], up: true, dx: 0 });
       tick += duration;
     }
     if (all(n, "rest").length) continue;
     const step = value(n, "step") || value(n, "display-step");
     const octave = +(value(n, "octave") || value(n, "display-octave"));
-    const bottom = sign === "F" ? 18 : sign === "G" ? 30 : 23; // G2, E4, E3
+    const bottom = sign === "F" ? 18 : sign === "G" ? 30 : sign === "C" ? 24 : 23;
     const y = 36 - ("CDEFGAB".indexOf(step) + 7 * octave - bottom) * 4.5;
     const ties = all(n, "tie").map(t => t.getAttribute("type"));
-    events.at(-1)!.tones.push({ y, sharp: !!+value(n, "alter"), cross: value(n, "notehead") === "x",
-      start: ties.includes("start"), stop: ties.includes("stop") });
+    const alter = +value(n, "alter");
+    const id = all(n, "instrument")[0]?.getAttribute("id") ?? step + octave + ":" + alter;
+    events.at(-1)!.tones.push({ id, step, octave, alter, accidental: value(n, "accidental"),
+      y, dx: 0, column: 0, cross: value(n, "notehead") === "x", start: ties.includes("start"), stop: ties.includes("stop") });
   }
-  return events;
+  const recall = accidentalMemory(fifths);
+  for (const [index, events] of rows.entries()) {
+    const multiple = events.some(n => n.voice > 1);
+    let heads: Tone[] = [], columns: number[][] = [], previous = -1;
+    let beam: Event | undefined;
+    for (const n of events.sort((a, b) => a.tick - b.tick)) {
+      if (previous !== n.tick) {
+        heads = [];
+        columns = [];
+        previous = n.tick;
+      }
+      const slot = slots.get(n.tick) ?? { left: 11, right: 13 };
+      slots.set(n.tick, slot);
+      if (!n.tones.length) continue;
+      // Resolve accidentals in MusicXML order before reversing a down-stem chord.
+      for (const t of n.tones) {
+        const inferred = t.stop || signs[index] === "percussion" ? undefined : recall(index + 1, t.step, t.octave, t.alter);
+        t.accidental = symbol(t.accidental || inferred || "");
+      }
+      n.tones.sort((a, b) => b.y - a.y);
+      n.up = multiple ? n.voice % 2 === 1 : n.tones[0].y + n.tones.at(-1)!.y > 36;
+      // A single beam keeps its direction even when it crosses the middle line.
+      if (flaggedTypes.includes(n.type)) {
+        if (!multiple && beam && beam.tick + beam.duration === n.tick && Math.floor(beam.tick / beat) === Math.floor(n.tick / beat))
+          n.up = beam.up;
+        beam = n;
+      }
+      if (!n.up) n.tones.reverse();
+      let last = Infinity;
+      for (const t of n.tones) {
+        // Alternate seconds on either side of the same stem.
+        if (Math.abs(t.y - last) < 8) t.dx = n.up ? 10 : -10;
+        last = t.dx ? Infinity : t.y;
+        for (const h of heads) {
+          if (Math.abs(h.y - t.y) < 8) n.dx = Math.max(n.dx, h.dx + 11 - t.dx);
+        }
+      }
+      for (const t of n.tones) {
+        t.dx += n.dx;
+        heads.push(t);
+        if (t.accidental) {
+          let col = 0;
+          while (columns[col]?.some(y => Math.abs(y - t.y) < 21)) col++;
+          (columns[col] ??= []).push(t.y);
+          t.column = col;
+        }
+      }
+      slot.left = Math.max(slot.left, 11 - Math.min(0, ...heads.map(t => t.dx)) + columns.length * 12,
+        n.tones.some(t => t.stop) && !n.tick ? 22 : 0);
+      slot.right = Math.max(slot.right, Math.max(...n.tones.map(t => t.dx)) + (n.dotted ? 17 : 13));
+    }
+  }
+  return rows;
 }
 
-function staff(events: Event[], xAt: (tick: number) => number, width: number, beat: number) {
+type Tie = { x: number; side: number };
+const flaggedTypes: readonly string[] = durationTypes.slice(3);
+const arc = (a: number, b: number, y: number, bend: number, kind: string) =>
+  `<path class="tie ${kind}" d="M${a} ${y + bend * 4}q${(b-a)/2} ${bend * 8} ${b-a} 0" stroke="black" stroke-width="1.5" fill="none"/>`;
+const dot = (x: number, y: number) => `<circle class="dot" cx="${x}" cy="${y}" r="1.8"/>`;
+function staff(events: Event[], xAt: (tick: number) => number, width: number, beat: number,
+  origin: number, ties: Map<string, Tie>, endLine: boolean) {
   let svg = "";
   const multiple = events.some(n => n.voice > 1);
-  const altered = new Set<number>();
   const stems: { x: number; y: number; up: boolean; flags: number; event: Event }[] = [];
-  const ordered = [...events].sort((a, b) => a.tick - b.tick);
-  const offsets = new Map<Event, number>();
-  for (let i = 0; i < ordered.length; i++) {
-    const n = ordered[i];
-    const clash = multiple && ordered.slice(Math.max(0, i - 32), i).some(other => other.tick === n.tick &&
-      n.tones.some(t => other.tones.some(b => Math.abs(b.y - t.y) <= 4.5)));
-    offsets.set(n, xAt(n.tick) + (clash ? 11 : 0));
-  }
-  for (const n of ordered) {
-    const x = offsets.get(n)!;
-    const flags = ["eighth", "16th", "32nd", "64th", "128th", "256th", "512th"].indexOf(n.type) + 1;
+  const size = events.reduce((max, n) => Math.max(max, n.tick + n.duration), 0);
+  for (const n of events) {
+    const center = xAt(n.tick), x = center + n.dx, up = n.up;
+    const flags = flaggedTypes.indexOf(n.type) + 1;
     if (!n.tones.length) {
       if (multiple && n.type === "whole") continue;
-      svg += at(n.type === "whole" ? width / 2 : x, multiple ? (n.voice % 2 ? -5 : 41) : 18, rest(n.type, flags));
+      const y = multiple ? (n.voice % 2 ? -5 : 41) : 18;
+      svg += at(n.type === "whole" ? width / 2 : x, y, rest(n.type, flags));
+      if (n.dotted) svg += dot(x + 10, y - 4.5);
       continue;
     }
     const ys = n.tones.map(t => t.y);
     const top = Math.min(...ys), bottom = Math.max(...ys);
-    const up = multiple ? n.voice % 2 === 1 : top + bottom > 36;
-    for (let h = -9; h >= top; h -= 9) svg += line(x - 9, h, x + 9, h);
-    for (let h = 45; h <= bottom; h += 9) svg += line(x - 9, h, x + 9, h);
-    let previous = Infinity;
+    const left = center + Math.min(0, ...n.tones.map(t => t.dx));
+    const right = center + Math.max(...n.tones.map(t => t.dx));
+    for (let h = -9; h >= top; h -= 9) svg += line(left - 8, h, right + 8, h);
+    for (let h = 45; h <= bottom; h += 9) svg += line(left - 8, h, right + 8, h);
+    const dots = new Set<number>();
     for (const t of n.tones) {
-      const y = t.y, dx = Math.abs(y - previous) < 8 ? (up ? 10 : -10) : 0;
-      previous = dx ? Infinity : y;
-      if (altered.has(y) !== t.sharp) {
-        svg += at(x - 15 + Math.min(0, dx), y, t.sharp
-          ? '<path d="M-2 -8V10M2 -10V8" stroke="black"/><path d="M-5 -3L5 -6V-3L-5 0ZM-5 4L5 1V4L-5 7Z"/>'
-          : '<path d="M-2 -10V4L2 2V10M-2 -2L2 -4V3" fill="none" stroke="black" stroke-width="1.6"/>');
-        if (t.sharp) altered.add(y); else altered.delete(y);
-      }
-      svg += at(x + dx, y, t.cross ? line(-4, -4, 4, 4, 2) + line(-4, 4, 4, -4, 2)
+      const y = t.y, head = center + t.dx;
+      if (t.accidental) svg += label(left - 16 - 12 * t.column, y + 6, t.accidental, 20, "middle");
+      svg += at(head, y, t.cross ? line(-4, -4, 4, 4, 2) + line(-4, 4, 4, -4, 2)
         : `<ellipse rx="5" ry="3.4" transform="rotate(-22)" stroke="black" stroke-width="1.6" fill="${["half","whole"].includes(n.type) ? "white" : "black"}"/>`);
+      if (n.dotted) {
+        let dy = y % 9 ? y : y - 4.5;
+        while (dots.has(dy)) dy += up ? -9 : 9;
+        dots.add(dy);
+        svg += dot(right + 10, dy);
+      }
       const side = up ? 1 : -1;
-      if (t.start || t.stop && !n.tick) {
-        const arc = (a: number, b: number) =>
-          `<path d="M${a} ${y + side * 4}q${(b-a)/2} ${side * 8} ${b-a} 0" stroke="black" stroke-width="1.5" fill="none"/>`;
-        if (t.start) svg += arc(x + 4, xAt(n.tick + n.duration) - 5);
-        if (t.stop && !n.tick) svg += arc(1, x - 5);
+      const id = n.voice + ":" + t.id;
+      if (t.stop) {
+        const from = ties.get(id);
+        svg += from ? arc(from.x - origin, head - 5, y, from.side, "joined") : arc(1, head - 5, y, side, "incoming");
+        ties.delete(id);
+      }
+      if (t.start) {
+        if (endLine && n.tick + n.duration === size) svg += arc(head + 5, width - 1, y, side, "outgoing");
+        else ties.set(id, { x: origin + head + 5, side });
       }
     }
     if (n.type !== "whole")
@@ -139,9 +217,15 @@ export function scorePages(xml: string) {
     return (role === "composer" ? "作曲" : role === "lyricist" ? "作词" : "编曲") + "  " + c.textContent;
   }).join("     /     ");
   const names = all(root, "part-name").map(e => e.textContent ?? "");
-  const parts = all(root, "part").map(p => ({ sign: value(p, "sign"), bars: all(p, "measure") }));
+  const parts = all(root, "part").map(p => {
+    const bars = all(p, "measure");
+    const signs = all(bars[0], "clef").map(c => value(c, "sign"));
+    const fifths = +value(bars[0], "fifths");
+    return { signs, fifths, bars };
+  });
   const pages: string[] = [];
-  const right = 946, left = 54, start = 100, capacity = right - start;
+  const right = 946, left = 54;
+  const start = 100 + Math.max(...parts.map(p => Math.abs(p.fifths))) * 12, capacity = right - start;
   let y = 145, page = "", bytes = 0;
   function finish() {
     if (pages.length >= 120) throw Error("PDF 曲谱超过 120 页，请缩短区间或减少音轨。");
@@ -164,57 +248,88 @@ export function scorePages(xml: string) {
       return bpm ? (offset ? `+${+(offset / quarter).toFixed(2)}  ` : "") +
         `${+Number(bpm).toFixed(1)} BPM ${value(d, "words")}` : value(d, "rehearsal");
     }).join("  ·  ");
-    const rows = parts.map(p => readEvents(p.bars[index], p.sign));
-    const ticks = [...new Set(rows.flatMap(row => row.map(n => n.tick)))].sort((a, b) => a - b);
-    const minimum = Math.max(172, ticks.length * 24 + 18, [...heading].length * 13 + 52);
-    if (minimum > capacity - 32) throw Error("单小节过密，请降低曲谱量化精度。");
-    return { rows, ticks, beats, unit, beat: quarter * 4 / unit, heading, number: measure.getAttribute("number")!,
+    const slots = new Map<number, Slot>();
+    const beat = beatGroup({ numerator: beats, denominator: unit }, quarter);
+    const rows = parts.map(p => readEvents(p.bars[index], p.signs, p.fifths, beat, slots));
+    const ticks = [...slots.keys()].sort((a, b) => a - b);
+    // Keep the existing fixed measure layout. Reserve extra room only at
+    // attacks that need accidental columns, displaced heads or dots.
+    let span = 0;
+    const positions = ticks.map(tick => {
+      const { left, right } = slots.get(tick)!;
+      const x = span + left;
+      span += left + right;
+      return x;
+    });
+    const minimum = Math.max(172, Math.min(span + 10, capacity - 32), [...heading].length * 13 + 52);
+    if (minimum > capacity - 32 || span > (capacity - 42) * 1.35) throw Error("单小节过密，请降低曲谱量化精度。");
+    return { rows, ticks, positions, span, beats, unit, beat, heading, number: measure.getAttribute("number")!,
       partial: measure.getAttribute("implicit") === "yes", minimum, changed };
   }
   type Column = ReturnType<typeof column>;
   function system(columns: Column[], length: number, last: boolean) {
     const extra = (capacity - length) / columns.length;
-    // Avoid splitting a multi-track system across pages if it fits on a fresh sheet.
-    if (parts.length > 1 && page && y + parts.length * 134 + 35 > 1335) finish();
+    const dimensions = parts.map((part, p) => {
+      const staves = part.signs.map((sign, i) => {
+        let above = 39, below = 68;
+        for (const c of columns) for (const n of c.rows[p][i]) for (const t of n.tones) {
+          above = Math.max(above, (n.up ? 34 : 19) - t.y);
+          below = Math.max(below, (n.up ? 19 : 34) + t.y);
+        }
+        return { sign, above, below };
+      });
+      const height = staves.reduce((sum, s) => sum + s.above + s.below, 0);
+      return { staves, height };
+    });
+    const total = dimensions.reduce((sum, d) => sum + d.height + 14, 18);
+    if (page && total <= 1190 && y + total > 1335) finish();
     let first = true;
     for (const [p, part] of parts.entries()) {
-      const ys = columns.flatMap(c => c.rows[p].flatMap(n => n.tones.map(t => t.y)));
-      const above = Math.max(39, 19 - Math.min(0, ...ys));
-      const below = Math.max(68, 19 + Math.max(36, ...ys));
-      if (y + above + below + 35 > 1335) {
+      // The whole part, including both piano staves, moves as one unit.
+      const { staves, height } = dimensions[p];
+      if (page && y + height + (first ? 32 : 14) > 1335) {
         finish();
         first = true;
       }
-      const top = y + above + (first ? 32 : 14);
       const audio = names[p].includes("纯音频轨（无记谱音符）");
       const name = audio ? names[p].split(" · 纯音频轨")[0] : names[p];
-      page += label(left, y + (first ? 33 : 14), `${String(p + 1).padStart(2, "0")}   ${name}`, 15, "start", 50, true);
-      if (audio) page += label(right, y + (first ? 33 : 14), "纯音频轨（无记谱音符）", 15, "end");
-      for (let h = 0; h <= 36; h += 9) page += line(left, top + h, right, top + h);
-      page += line(left, top, left, top + 36, 1.8) + at(left + 7, top, clef(part.sign));
-      let x = start;
-      for (const [j, c] of columns.entries()) {
-        const meter = !j || c.changed;
-        if (first) {
-          page += label(x, y + 8, c.number + (c.partial ? "*" : ""), 14, "start", 10, true);
-          page += label(x + 40, y + 8, c.heading, 13);
+      const headingY = y + 8;
+      y += first ? 32 : 14;
+      page += label(left, y, `${String(p + 1).padStart(2, "0")}   ${name}`, 15, "start", 50, true);
+      if (audio) page += label(right, y, "纯音频轨（无记谱音符）", 15, "end");
+      const firstTop = y + staves[0].above;
+      for (const [i, { sign, above, below }] of staves.entries()) {
+        const top = y + above;
+        const ties = new Map<string, Tie>();
+        page += `<g data-part="${p + 1}" data-staff="${i + 1}">`;
+        for (let h = 0; h <= 36; h += 9) page += line(left, top + h, right, top + h);
+        page += line(left, firstTop, left, top + 36, 1.8) + at(left + 7, top, clef(sign));
+        if (part.fifths) page += at(98, top, keySignature(part.fifths, sign));
+        let x = start;
+        for (const [j, c] of columns.entries()) {
+          if (first && !i) {
+            page += label(x, headingY, c.number + (c.partial ? "*" : ""), 14, "start", 10, true);
+            page += label(x + 40, headingY, c.heading, 13);
+          }
+          if (!j || c.changed) {
+            page += label(x + 10, top + 16, String(c.beats), 19, "middle", 3, true);
+            page += label(x + 10, top + 34, String(c.unit), 19, "middle", 3, true);
+            x += 32;
+          }
+          const w = c.minimum + extra;
+          const position = (tick: number) => {
+            const slot = c.ticks.indexOf(tick);
+            const spare = w - 10 - c.span;
+            return 5 + c.positions[slot] * Math.min(1, (w - 10) / c.span) + Math.max(0, spare) * slot / c.ticks.length;
+          };
+          page += at(x, top, staff(c.rows[p][i], position, w, c.beat, x, ties, j === columns.length - 1));
+          x += w;
+          page += line(x, top, x, top + 36, 1.5);
         }
-        if (meter) {
-          page += label(x + 10, top + 16, String(c.beats), 19, "middle", 3, true);
-          page += label(x + 10, top + 34, String(c.unit), 19, "middle", 3, true);
-          x += 32;
-        }
-        const w = c.minimum + extra;
-        const position = (tick: number) => {
-          const slot = c.ticks.indexOf(tick);
-          return slot < 0 ? w : 22 + (w - 18) * slot / c.ticks.length;
-        };
-        page += at(x, top, staff(c.rows[p], position, w, c.beat));
-        x += w;
-        page += line(x, top, x, top + 36, 1.5);
+        if (last) page += line(right - 5, top, right - 5, top + 36, 3);
+        page += "</g>";
+        y = top + below;
       }
-      if (last) page += line(right - 5, top, right - 5, top + 36, 3);
-      y = top + below;
       first = false;
     }
     y += 18;

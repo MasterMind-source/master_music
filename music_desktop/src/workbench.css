@@ -148,8 +148,6 @@ p {
 
 header,
 footer,
-.brand,
-.track-heading,
 .roll-toolbar,
 .actions,
 .batch,
@@ -181,102 +179,12 @@ header span,
   text-overflow: ellipsis;
 }
 
-/* Left Icon Rail (Codex Style) */
-.rail {
-  width: 52px;
-  flex: none;
-  background: var(--bg-rail);
-  border-right: 1px solid var(--line);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  padding: 10px 0 12px;
-  gap: 6px;
-}
-
-.rail button {
-  width: 36px;
-  height: 36px;
-  padding: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 6px;
-  font-size: 15px;
-  color: var(--ink-muted);
-}
-
-.rail button:hover:not(:disabled) {
-  background: var(--line);
-  color: var(--ink);
-}
-
-.rail button[aria-expanded="true"] {
-  background: var(--bg-canvas);
-  color: var(--ink);
-  box-shadow: var(--shadow-sm);
-}
-
 .pixel-logo {
   object-fit: contain;
   image-rendering: pixelated;
   filter: grayscale(1);
   width: 28px;
   height: 28px;
-}
-
-.rail-logo {
-  margin-top: auto;
-  width: 34px;
-  height: 34px;
-  padding: 3px;
-  background: var(--bg-canvas);
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  box-shadow: var(--shadow-sm);
-}
-
-/* Left Sidebar (Codex Pure White/Gray Tree) */
-.desktop-shell > nav {
-  width: 244px;
-  flex: none;
-  background: var(--bg-sidebar);
-  border-right: 1px solid var(--line);
-  padding: 12px 10px;
-  overflow: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.brand {
-  gap: 9px;
-  font-size: 15px;
-  font-weight: 650;
-  letter-spacing: -0.02em;
-  color: var(--ink);
-  padding: 2px 6px 12px;
-  margin-bottom: 6px;
-  border-bottom: 1px solid var(--line);
-}
-
-.desktop-shell > nav > button {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  text-align: left;
-  width: 100%;
-  padding: 7px 10px;
-  border-radius: 6px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  overflow: hidden;
-  font-size: 13px;
-  color: var(--ink);
-}
-
-.desktop-shell > nav > button:hover:not(:disabled) {
-  background: var(--bg-hover);
 }
 
 /* Project folders & Thread rows */
@@ -467,65 +375,6 @@ header span,
   color: var(--ink);
 }
 
-.track-heading {
-  margin-top: 16px;
-  margin-bottom: 4px;
-  padding: 8px 4px 0 8px;
-  border-top: 1px solid var(--line);
-  justify-content: space-between;
-}
-
-.track-heading small {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--ink-faint);
-}
-
-.track-heading button {
-  width: 24px;
-  height: 24px;
-  padding: 0;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 6px;
-  color: var(--ink-muted);
-}
-
-.sidebar-tracks {
-  max-height: 28vh;
-  overflow: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.sidebar-tracks > small {
-  padding: 4px 8px;
-  font-size: 12px;
-  color: var(--ink-faint);
-}
-
-.sidebar-tracks button {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  width: 100%;
-  text-align: left;
-  padding: 6px 8px;
-  font-size: 12.5px;
-  border-radius: 6px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.sidebar-tracks button small {
-  margin-left: auto;
-  font-size: 11px;
-  color: var(--ink-faint);
-}
-
 .track-dot,
 .status-dot {
   display: inline-block;
@@ -571,22 +420,6 @@ header span,
   white-space: nowrap;
 }
 
-.work > header > small {
-  flex-shrink: 0;
-  white-space: nowrap;
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-  padding: 2px 7px;
-  background: var(--bg-subtle);
-  border: 1px solid var(--line);
-  border-radius: 4px;
-  color: var(--ink-muted);
-}
-
-.work > header > small:empty {
-  display: none;
-}
-
 .work > header > button {
   flex-shrink: 0;
   white-space: nowrap;
@@ -610,25 +443,6 @@ header span,
   font-weight: 600;
 }
 
-.sync-badge {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 6px 14px;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--ink-muted);
-  background: var(--bg-sidebar);
-  border-bottom: 1px solid var(--line);
-}
-
-.sync-badge::before {
-  content: "↻";
-  font-size: 13px;
-  font-weight: 700;
-  color: var(--ink);
-}
-
 .work article {
   flex: 1;
   width: 100%;
@@ -645,19 +459,6 @@ header span,
   display: flex;
   flex-direction: column;
   align-items: center;
-}
-
-.hero-badge {
-  width: 80px;
-  height: 80px;
-  border-radius: 6px;
-  background: var(--bg-sidebar);
-  border: 1px solid var(--line);
-  box-shadow: 0 4px 18px var(--shadow-light);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  margin-bottom: 16px;
 }
 
 .hero-logo {
@@ -1160,7 +961,7 @@ header span,
   gap: 8px;
 }
 
-.work footer > button:first-child {
+.work footer > .composer-plus {
   width: 30px;
   height: 30px;
   padding: 0;
@@ -1315,8 +1116,7 @@ header span,
 
 /* Right DAW Studio Pane (Codex Clean White) */
 .studio {
-  max-width: calc(100% - 285px);
-  flex: 0 1 auto;
+  flex: 0 0 auto;
   background: var(--bg-canvas);
 }
 
@@ -1582,11 +1382,6 @@ header span,
   overflow-wrap: anywhere;
 }
 
-.export-actions > small {
-  flex-basis: 100%;
-  color: var(--ink-muted);
-}
-
 .audition-loudness[open] {
   flex-basis: 100%;
 }
@@ -1764,12 +1559,6 @@ header span,
 .track-header[data-multi-selected="true"] {
   background: var(--bg-hover);
   box-shadow: inset 0 0 0 1px var(--line-strong);
-}
-
-.export-actions {
-  flex-direction: column;
-  align-items: stretch;
-  gap: 8px;
 }
 
 .export-header-row {
@@ -2292,26 +2081,6 @@ header span,
 
 .sound-browser p:empty {
   display: none;
-}
-
-@media (max-width: 950px) {
-  .studio {
-    max-width: calc(100% - 110px);
-  }
-  .desktop-shell > nav {
-    position: absolute;
-    left: 52px;
-    top: 0;
-    bottom: 0;
-    z-index: 5;
-    box-shadow: 6px 0 24px var(--shadow-medium);
-  }
-  .work {
-    min-width: 140px;
-  }
-  .work header small {
-    font-size: 10.5px;
-  }
 }
 
 .transport-popover-anchor {

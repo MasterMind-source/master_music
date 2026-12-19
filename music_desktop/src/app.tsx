@@ -7,16 +7,11 @@ import { useListen } from "./listen-controls";
 import { ReferenceSetup } from "./reference-setup";
 import { Icon } from "./ui-icon";
 import { ConversationSearch } from "./conversation-search";
+import { BlueprintModal } from "./blueprint-modal";
 import {
-  BLUEPRINT_KEY_MODES,
-  BLUEPRINT_KEY_ROOTS,
-  BLUEPRINT_METERS,
+  blueprintEntries,
   blueprintFields,
-  blueprintPlaceholders,
   compileBlueprintPrompt,
-  formatBlueprintKey,
-  parseBlueprintKey,
-  parseBlueprintMeter,
   type BlueprintDraft,
   type CreationMode,
   type ModelPick,
@@ -26,7 +21,6 @@ import type { SettingsTab } from "./resource-settings";
 import { SkillPopover } from "./skill-popover";
 import { ambiguousTracks, gainTarget, isSelectedGainTarget } from "./chat-verification";
 import { ModelSettings } from "./model-settings";
-import { trackShades } from "./theme";
 import { Arranger } from "./arranger";
 import { removeAuditionNotes } from "./audition-notes";
 import { SoundBrowser } from "./sound-browser";
@@ -51,7 +45,6 @@ type Task = {
   title: string;
   messages: string[];
   replies?: Record<number, string>;
-  synced?: Record<number, number>;
   draft: string;
   sentAt?: Record<number, number>;
   projectId: string;
@@ -62,7 +55,8 @@ type Task = {
   creationModes?: Record<number, CreationMode>;
   blueprint?: BlueprintDraft;
   blueprintEnabled?: boolean;
-  blueprintOpen?: boolean;
+  inFlightBlueprint?: { key: string; submission: BlueprintSubmission };
+  blueprintRecovery?: BlueprintSubmission[];
   archived?: boolean;
   pinned?: boolean;
   paused?: Record<number, true>;
@@ -76,7 +70,9 @@ type Task = {
   resets?: number[];
   activity?: Record<number, Activity>;
 };
+type BlueprintSubmission = { fields: BlueprintDraft; text: string; readOnly: boolean };
 type QueuedMessage = {
+  blueprint?: BlueprintSubmission;
   preferences?: TurnPreferences;
   confirmSend?: boolean;
   steering?: boolean;
@@ -90,6 +86,10 @@ type Project = { id: string; title: string; collapsed?: boolean };
 const defaultProject = { id: "default", title: "我的音乐" };
 const replyStyleKey = "music-reply-style";
 const workspaceKey = "music-workspace";
+const compactWidth = 950;
+const frameInset = 8;
+const splitterWidth = 9;
+const defaultStudioRatio = 0.47;
 const emptyTask = (projectId = defaultProject.id): Task => ({
   id: crypto.randomUUID(),
   projectId,
@@ -101,6 +101,16 @@ const emptyTask = (projectId = defaultProject.id): Task => ({
 type Workspace = { projects: Project[]; tasks: Task[]; active: string };
 type SavedTask = Omit<Task, "creationMode"> & { creationMode?: CreationMode | "blueprint" };
 
+function migrateBlueprint(task: SavedTask): Task {
+  return {
+    ...task,
+    creationMode: task.creationMode === "blueprint" ? "direct" : task.creationMode,
+    // The legacy mode recorded an explicit opt-in. A populated draft alone did not.
+    blueprintEnabled: task.blueprintEnabled === true ||
+      (task.blueprintEnabled === undefined && task.creationMode === "blueprint"),
+  };
+}
+
 function loadWorkspace(): Workspace {
   const fallback: Workspace = {
     projects: [defaultProject],
@@ -111,10 +121,7 @@ function loadWorkspace(): Workspace {
     const saved = JSON.parse(localStorage.getItem(workspaceKey) ?? "null");
     if (saved?.projects?.length && saved.tasks?.length)
       return { ...saved, tasks: saved.tasks.map((t: SavedTask): Task => ({
-        ...t,
-        // Earlier workspaces stored an enabled Direct blueprint as a third UI mode.
-        creationMode: t.creationMode === "blueprint" ? "direct" : t.creationMode,
-        blueprintEnabled: t.blueprintEnabled ?? t.creationMode === "blueprint",
+        ...migrateBlueprint(t),
         queue: t.queue?.map(item => ({
           ...item, confirmSend: true, steering: false,
           selection: item.selection ? { ...item.selection, verify: true } : undefined,
@@ -135,11 +142,28 @@ function loadWorkspace(): Workspace {
     ) {
       return {
         ...fallback,
-        tasks: legacy.map((t) => ({ ...t, projectId: defaultProject.id })),
+        tasks: legacy.map((t) => migrateBlueprint({ ...t, projectId: defaultProject.id })),
       };
     }
   } catch {}
   return fallback;
+}
+
+function canRestoreBlueprint(task: Task) {
+  return !task.draft.trim() && !blueprintEntries(task.blueprint).length;
+}
+
+function restoreBlueprint(task: Task, submission: BlueprintSubmission): Task {
+  if (!canRestoreBlueprint(task))
+    return { ...task, blueprintRecovery: [...(task.blueprintRecovery ?? []), submission] };
+  return { ...task, draft: submission.text, blueprint: submission.fields, blueprintEnabled: true,
+    chatMode: submission.readOnly ? "ask" : task.chatMode };
+}
+
+function settleBlueprint(task: Task, key: string, recover: boolean): Task {
+  if (task.inFlightBlueprint?.key !== key) return task;
+  const next = { ...task, inFlightBlueprint: undefined };
+  return recover ? restoreBlueprint(next, task.inFlightBlueprint.submission) : next;
 }
 
 function reconcileTurn(task: Task, state: SyncState): Task {
@@ -148,6 +172,7 @@ function reconcileTurn(task: Task, state: SyncState): Task {
     const index = Number(key);
     const outcome = turnId === state.lastCommittedTurnId ? state.lastTurnOutcome : undefined;
     if (outcome && turnId !== state.pendingSaveTurnId) {
+      next = settleBlueprint(next, turnId, outcome.status === "aborted" || !!outcome.failure);
       const { interrupted, failures, paused, replies } = next;
       const missingProjectResult = !!outcome.activity?.projectResult && !next.activity?.[index]?.projectResult;
       if ((!outcome.activity || (next.activity?.[index] && !missingProjectResult)) &&
@@ -179,9 +204,9 @@ function reconcileTurn(task: Task, state: SyncState): Task {
     if (turnId === state.activeTurnId || task.replies?.[index] !== undefined || task.paused?.[index] ||
         task.interrupted?.[index] || task.failures?.[index]) continue;
     if (turnId === state.lastCommittedTurnId) {
-      next = { ...next, replies: { ...next.replies, [index]: "" } };
+      next = settleBlueprint({ ...next, replies: { ...next.replies, [index]: "" } }, turnId, false);
     } else {
-      next = { ...next, interrupted: { ...next.interrupted, [index]: true } };
+      next = settleBlueprint({ ...next, interrupted: { ...next.interrupted, [index]: true } }, turnId, true);
     }
   }
   return next;
@@ -298,31 +323,51 @@ function App() {
       guide("复制失败：" + String(e));
     }
   }
-  const [customBlueprintKey, setCustomBlueprintKey] = useState(false);
-  const [customBlueprintMeter, setCustomBlueprintMeter] = useState(false);
+  const [blueprintTask, setBlueprintTask] = useState<string>();
+  const blueprintTrigger = useRef<HTMLButtonElement>(null);
+  function closeBlueprint() {
+    setBlueprintTask(undefined);
+    requestAnimationFrame(() => {
+      const trigger = blueprintTrigger.current;
+      if (trigger?.getClientRects().length) trigger.focus();
+    });
+  }
   function setTasks(update: (tasks: Task[]) => Task[]) {
     setWorkspace((w) => ({ ...w, tasks: update(w.tasks) }));
   }
   function setActive(id: string) {
     setWorkspace((w) => ({ ...w, active: id }));
   }
-  const [nav, updateNav] = useState(() => {
-    const preference = localStorage.getItem("music-sidebar-open");
-    return preference === null ? innerWidth > 950 : preference === "true";
-  });
-  function setNav(value: boolean | ((previous: boolean) => boolean)) {
-    updateNav(previous => {
-      const next = typeof value === "function" ? value(previous) : value;
+  const [windowWidth, setWindowWidth] = useState(innerWidth);
+  const compact = windowWidth <= compactWidth;
+  const [wideNav, setWideNav] = useState(() => localStorage.getItem("music-sidebar-open") !== "false");
+  const [compactNav, setCompactNav] = useState(false);
+  const nav = compact ? compactNav : wideNav;
+  const navToggle = useRef<HTMLButtonElement>(null);
+  const soundsToggle = useRef<HTMLButtonElement>(null);
+  const sidebar = useRef<HTMLElement>(null);
+  function setNav(next: boolean, focus = true) {
+    if (compact) setCompactNav(next);
+    else {
+      setWideNav(next);
       localStorage.setItem("music-sidebar-open", String(next));
-      return next;
+    }
+    if (focus) requestAnimationFrame(() => {
+      if (next) sidebar.current?.querySelector<HTMLElement>("button:not(:disabled)")?.focus();
+      else navToggle.current?.focus();
     });
   }
   useEffect(() => {
-    const wide = matchMedia("(min-width: 951px)");
-    const adapt = () => { if (localStorage.getItem("music-sidebar-open") === null) updateNav(wide.matches) };
-    wide.addEventListener("change", adapt);
-    return () => wide.removeEventListener("change", adapt);
-  }, []);
+    const measure = () => {
+      const nextCompact = innerWidth <= compactWidth;
+      if (nextCompact !== compact && sidebar.current?.contains(document.activeElement) &&
+          !(nextCompact ? compactNav : wideNav)) navToggle.current?.focus();
+      if (innerWidth > compactWidth) setCompactNav(false);
+      setWindowWidth(innerWidth);
+    };
+    window.addEventListener("resize", measure);
+    return () => window.removeEventListener("resize", measure);
+  }, [compact, compactNav, wideNav]);
   useEffect(() => {
     const dismissMenus = (event: PointerEvent) => {
       for (const menu of document.querySelectorAll<HTMLDetailsElement>(".thread-menu[open]")) {
@@ -335,25 +380,24 @@ function App() {
   const [dock, setDock] = useState<{ kind: "sounds"; track?: Track } | { kind: "reference" | "mixer" }>();
   const tracks = dock?.kind === "sounds";
   const referenceTrigger = useRef<HTMLElement | null>(null);
-  const [arranging, setArranging] = useState(() => localStorage.getItem("music-arranger-open")==="true" && innerWidth>=950);
+  const [arranging, setArranging] = useState(() => localStorage.getItem("music-arranger-open") === "true");
   useEffect(()=>{try{localStorage.setItem("music-arranger-open",String(arranging))}catch{}},[arranging]);
-  const [windowWidth, setWindowWidth] = useState(innerWidth);
   const [compactPane, setCompactPane] = useState<"chat" | "studio">("studio");
   const [studioFocused, setStudioFocused] = useState(false);
-  useEffect(() => {
-    const measure = () => setWindowWidth(innerWidth);
-    window.addEventListener("resize", measure);
-    return () => window.removeEventListener("resize", measure);
-  }, []);
-  const [paneWidth, resize] = useState(Math.round(innerWidth * 0.47)),
+  const [studioRatio, setStudioRatio] = useState(defaultStudioRatio),
     [guidance, guide] = useState(""),
     [sync, setSync] = useState<SyncState>();
-  const compact = windowWidth < 900;
   const workspaceView = !arranging ? "chat" : compact ? compactPane : studioFocused ? "studio" : "split";
-  const sidebarWidth = nav && windowWidth > 950 ? Math.max(228, Math.min(288, windowWidth * 0.16)) : 0;
-  const minStudioWidth = 280;
-  const maxStudioWidth = Math.max(minStudioWidth, Math.floor(windowWidth - sidebarWidth - 350));
-  const effectiveStudioWidth = Math.max(minStudioWidth, Math.min(paneWidth, maxStudioWidth));
+  const sidebarWidth = Math.round(Math.max(228, Math.min(288, windowWidth * 0.16)));
+  const splitWidth = windowWidth - frameInset - splitterWidth - (nav && !compact ? sidebarWidth : 0);
+  const minStudioWidth = 350;
+  const maxStudioWidth = Math.max(minStudioWidth, splitWidth - 350);
+  const constrainStudio = (width: number) => Math.max(minStudioWidth, Math.min(width, maxStudioWidth));
+  const effectiveStudioWidth = constrainStudio(Math.round(splitWidth * studioRatio));
+  const splitterGrab = useRef(0);
+  function resizeStudio(width: number) {
+    setStudioRatio(constrainStudio(width) / splitWidth);
+  }
   function openStudio() {
     setCompactPane("studio");
     setArranging(true);
@@ -437,7 +481,6 @@ function App() {
     } catch {}
   }, [replyStyle]);
   const [model, setModel] = useState(false);
-  const [verifiedModel, setVerifiedModel] = useState(false);
   const [pendingByTask, setPendingByTask] = useState<Record<string, number>>(
     {},
   );
@@ -540,6 +583,15 @@ function App() {
     : -1);
   const activeStartedAt = pending ?? activeSnapshot?.startedAt;
   const [searchOpen, setSearchOpen] = useState(false);
+  const searchTrigger = useRef<HTMLElement>(null);
+  function openSearch() {
+    searchTrigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setSearchOpen(true);
+  }
+  function closeSearch() {
+    setSearchOpen(false);
+    requestAnimationFrame(() => searchTrigger.current?.focus());
+  }
   const navigation=useRef({ids:[task.id],index:0});
   const [,redrawHistory]=useState(0);
   useEffect(()=>{
@@ -562,7 +614,7 @@ function App() {
         event.key.toLowerCase() === "k"
       ) {
         event.preventDefault();
-        if (!document.querySelector("dialog[open]")) setSearchOpen(true);
+        if (!document.querySelector("dialog[open]")) openSearch();
       }
     };
     window.addEventListener("keydown", shortcut);
@@ -634,7 +686,6 @@ function App() {
   const [playRequest, requestPlay] = useState<{ id: string; revision: number; bars: number }>();
   const [targetRequest, chooseTarget] = useState<{ id: string; text: string }>();
   const [summary, setSummary] = useState<Summary>();
-  const [summaryError, setSummaryError] = useState("");
   const [selected, selectTrack] = useState<{
     id: string;
     track: string;
@@ -653,7 +704,6 @@ function App() {
     requestPlay(undefined);
     guide("");
     setModel(false);
-    setVerifiedModel(false);
     setDock(undefined);
     const recover = (id: string, state: SyncState) => {
       if (turns.current.has(id)) return;
@@ -722,14 +772,10 @@ function App() {
           }
           summaryOwner.current = task.id;
           setSummary(s);
-          setSummaryError("");
         }
       })
-      .catch((e) => {
-        if (live) {
-          setSummary(undefined);
-          setSummaryError(String(e));
-        }
+      .catch(() => {
+        if (live) setSummary(undefined);
       });
     return () => {
       live = false;
@@ -794,27 +840,31 @@ function App() {
   const editorRange = activeEditorScope?.selection.bar_range;
   const needsEditorTrack = task.chatMode !== "ask" && !activeEditorScope && isSelectedGainTarget(gainTarget(draft)?.[1]);
   const creationMode = task.creationMode ?? "direct";
-  const useBlueprint = task.blueprintEnabled && !draft.trimStart().startsWith("/");
-  const composerPrompt = useBlueprint
-    ? compileBlueprintPrompt(task.blueprint ?? {}, draft) : draft;
-  function submitComposer() {
-    if (send(composerPrompt) && useBlueprint)
-      patch({ blueprintOpen: false, blueprint: {} });
+  const filledBlueprint = blueprintEntries(task.blueprint);
+  const activeBlueprint = task.blueprintEnabled && filledBlueprint.length > 0 && !draft.trimStart().startsWith("/");
+  const composerPrompt = activeBlueprint ? compileBlueprintPrompt(task.blueprint ?? {}, draft) : draft;
+  function submitComposer(text = draft, selection: EditorSelection | null = activeEditorScope?.selection ?? null) {
+    const blueprint = activeBlueprint ? {
+      fields: Object.fromEntries(filledBlueprint), text, readOnly: task.chatMode === "ask",
+    } : undefined;
+    send(text, false, selection, false, creationMode, { blueprint });
   }
   function send(prompt: string, priority = false, selection: EditorSelection | null = activeEditorScope?.selection ?? null,
-    originalReadOnly = false, mode: CreationMode = creationMode) {
+    originalReadOnly = false, mode: CreationMode = creationMode, composerSubmission?: { blueprint?: BlueprintSubmission }) {
     const readOnly = originalReadOnly || task.chatMode === "ask";
-    const message = prompt.trim();
+    const blueprint = composerSubmission?.blueprint;
+    const text = prompt.trim();
+    const message = blueprint ? compileBlueprintPrompt(blueprint.fields, text) : text;
     if (!message || locked || task.archived) return;
-    if (!readOnly && !selection && isSelectedGainTarget(gainTarget(message)?.[1])) {
+    if (!readOnly && !selection && isSelectedGainTarget(gainTarget(text)?.[1])) {
       openStudio();
       return;
     }
     if (!pending && !detachedTurn && summaryOwner.current === task.id && !selection?.verify && !readOnly &&
-        ambiguousTracks(message, summary?.tracks ?? []).length) {
+        ambiguousTracks(text, summary?.tracks ?? []).length) {
       setHistoryPreview(undefined);
-      patch({ draft: message });
-      chooseTarget({ id: task.id, text: message }); return;
+      patch({ draft: text });
+      chooseTarget({ id: task.id, text }); return;
     }
     chooseTarget(undefined);
     if (!message.startsWith("/") && !model) {
@@ -825,16 +875,18 @@ function App() {
     setPopup(false);
     setMentionPopup(false);
     setHistoryPreview(undefined);
-    const item = { key: crypto.randomUUID(), text: message, style: replyStyle, preferences:{creationMode: mode, ptc, model:effectiveModel.current}, readOnly, selection: selection ?? undefined };
+    const item: QueuedMessage = { key: crypto.randomUUID(), text: message, blueprint, style: replyStyle,
+      preferences: { creationMode: mode, ptc, model: effectiveModel.current }, readOnly, selection: selection ?? undefined };
 
     if (turns.current.has(task.id) || detachedTurn || task.queue?.length) {
-      updateQueue(task.id, items => priority ? [item, ...items] : [...items, item]);
-      patch({ draft: "" });
+      setTasks(all => all.map(t => t.id === task.id ? { ...t, draft: composerSubmission ? "" : t.draft,
+        ...(blueprint ? { blueprint: {}, blueprintEnabled: false } : {}),
+        queue: priority ? [item, ...(t.queue ?? [])] : [...(t.queue ?? []), item],
+      } : t));
     } else {
       scrollToBottom();
-      void runTurn(task, item, true);
+      void runTurn(task, item, !!composerSubmission);
     }
-    return true;
   }
   useEffect(() => {
     for (const thread of tasks) {
@@ -861,7 +913,7 @@ function App() {
   function steerable(item: QueuedMessage) {
     const running = turns.current.get(task.id);
     const turnId = controllableTurnId(task.id);
-    if (!turnId || task.chatMode === "ask" || item.confirmSend || item.readOnly || item.text.startsWith("/")) return;
+    if (!turnId || task.chatMode === "ask" || item.confirmSend || item.blueprint || item.readOnly || item.text.startsWith("/")) return;
     const savedIndex = running?.index ?? Object.keys(task.turnIds ?? {}).map(Number)
       .find(index => task.turnIds?.[index] === turnId);
     if (savedIndex === undefined || (running?.readOnly ?? task.readOnlyTurns?.[savedIndex])) return;
@@ -896,9 +948,10 @@ function App() {
         const failures = { ...t.failures };
         if (outcome.failure) failures[index] = outcome.failure;
         else delete failures[index];
-        return { ...t, failures, replies: { ...t.replies, [index]: outcome.text },
+        const next = { ...t, failures, replies: { ...t.replies, [index]: outcome.text },
           activity: outcome.activity ? { ...t.activity, [index]: restoreActivity(outcome.activity, t.activity?.[index]) } : t.activity,
-          paused: outcome.status === "aborted" ? { ...t.paused, [index]: true } : t.paused };
+          paused: outcome.status === "aborted" ? { ...t.paused, [index]: true as const } : t.paused };
+        return settleBlueprint(next, task.turnIds![index], outcome.status === "aborted" || !!outcome.failure);
       }));
     } catch (error) { guide(String(error)); }
   }
@@ -913,13 +966,18 @@ function App() {
       true, originalSelection(index), task.readOnlyTurns?.[index], task.creationModes?.[index] ?? "direct",
     );
   }
-  function removeQueued(id: string, key: string) {
-    updateQueue(id, items => items.filter(item => item.key !== key));
+  function removeQueued(id: string, key: string, recover = false) {
+    setTasks(all => all.map(t => {
+      if (t.id !== id) return t;
+      const submission = t.queue?.find(item => item.key === key)?.blueprint;
+      const next = { ...t, queue: t.queue?.filter(item => item.key !== key) };
+      return recover && submission ? restoreBlueprint(next, submission) : next;
+    }));
   }
   function editQueued(item: QueuedMessage) {
     if (task.queueEdit || item.steering || locked) return;
     setPopup(false);
-    patch({ queueEdit: { key: item.key, text: item.text } });
+    patch({ queueEdit: { key: item.key, text: item.blueprint?.text ?? item.text } });
     requestAnimationFrame(() => {
       if (activeId.current !== task.id) return;
       const input = queuedInput.current;
@@ -929,16 +987,21 @@ function App() {
   }
   function finishQueueEdit(save: boolean) {
     const edit = task.queueEdit;
-    if (!edit || (save && (locked || !edit.text.trim()))) return;
+    const bound = task.queue?.find(item => item.key === edit?.key)?.blueprint;
+    if (!edit || (save && (locked || (!edit.text.trim() && !bound)))) return;
     setTasks(all => all.map(thread => {
       if (thread.id !== task.id || thread.queueEdit?.key !== edit.key) return thread;
-      return {
+      const text = edit.text.trim();
+      const bypass = save && bound && text.startsWith("/");
+      const blueprint = bound && !bypass ? { ...bound, text } : undefined;
+      const next = {
         ...thread,
         queueEdit: undefined,
         queue: save ? thread.queue?.map(item => item.key === edit.key
-          ? { ...item, text: edit.text.trim() }
+          ? { ...item, blueprint, text: blueprint ? compileBlueprintPrompt(blueprint.fields, text) : text }
           : item) : thread.queue,
       };
+      return bypass && bound ? restoreBlueprint(next, { ...bound, text: "" }) : next;
     }));
     focusComposer();
   }
@@ -975,7 +1038,7 @@ function App() {
       ...t,
       placeholder: false,
       modelPick:t.modelPick ?? item.preferences?.model,
-      title: index || t.title !== "新创作" ? t.title : message.slice(0, 22),
+      title: index || t.title !== "新创作" ? t.title : (item.blueprint?.text.trim() || (item.blueprint ? "蓝图创作" : message)).slice(0, 22),
       messages: [...t.messages, message],
       queue: t.queue?.filter(q => q.key !== item.key),
       selections: item.selection ? { ...t.selections, [index]: item.selection } : t.selections,
@@ -984,6 +1047,10 @@ function App() {
       readOnlyTurns: running.readOnly ? { ...t.readOnlyTurns, [index]: true as const } : t.readOnlyTurns,
       turnIds: running.cancellable ? { ...t.turnIds, [index]: running.turnId } : t.turnIds,
       draft: clearDraft ? "" : t.draft,
+      ...(item.blueprint ? {
+        inFlightBlueprint: { key: item.key, submission: { ...item.blueprint, readOnly: running.readOnly } },
+        ...(clearDraft ? { blueprint: {}, blueprintEnabled: false } : {}),
+      } : {}),
     } : t);
     if (running.cancellable) {
       // Save the renderer's turn ID before the backend can commit it.
@@ -996,7 +1063,6 @@ function App() {
       if (message.startsWith("/")) {
         save(message === "/compact" ? await window.desktop.compactChat(id,item.preferences?.model) : await window.desktop.command(id, message, running.readOnly));
       } else {
-        const beforeState = window.desktop.syncState(id).catch(() => undefined);
         const reply = await window.desktop.chat(id, message, style, running.turnId, item.selection, running.readOnly, item.preferences);
         if (typeof reply !== "string") {
           const settledAfter = await window.desktop.syncState(id).catch(() => undefined);
@@ -1006,29 +1072,22 @@ function App() {
               : undefined;
           if ("failure" in reply) {
             holdQueue(id);
-            save(reply.text ?? running.text, 0, false, reply.failure, settledActivity);
+            save(reply.text ?? running.text, false, reply.failure, settledActivity);
             return;
           }
-          save(running.text, 0, true, undefined, settledActivity);
+          save(running.text, true, undefined, settledActivity);
           if (reply.historyError && activeId.current === id)
             guide(reply.historyError);
           return;
         }
 
-        const before = await beforeState;
         const after = await window.desktop.syncState(id).catch(() => undefined);
-        const synced =
-          after && before
-            ? before.pendingManualEdits.filter(
-                (x) => !after.pendingManualEdits.some((y) => y.seq === x.seq),
-              ).length
-            : 0;
         const settledOutcome =
           after?.lastCommittedTurnId === running.turnId
             ? after.lastTurnOutcome
             : undefined;
         const settledActivity = settledOutcome?.activity;
-        save(reply, synced, false, undefined, settledActivity);
+        save(reply, false, undefined, settledActivity);
         const turnKey = `${id}:${running.turnId}`;
         const elapsedMs = settledActivity?.durationMs ?? Date.now() - startedAt;
         const isLongTask = elapsedMs >= 3000 || running.tools.length > 0 || !!settledActivity?.tools.length;
@@ -1039,7 +1098,7 @@ function App() {
           if (notifyPrefsRef.current.desktop && (document.hidden || !document.hasFocus())) {
             const pr = settledActivity?.projectResult;
             const summaryBody = pr
-              ? `${pr.title || thread.title} · r${pr.revision} · ${pr.trackCount} 轨 · ${pr.barCount} 小节`
+              ? `${pr.title?.trim() || "编曲结果"}已就绪`
               : `${thread.title} 已完成回复`;
             void window.desktop.notifyTaskDone?.({
               taskId: id,
@@ -1052,7 +1111,7 @@ function App() {
     } catch (e) {
       holdQueue(id);
       if (running.cancellable) {
-        save(running.text, 0, false, running.failure ?? {
+        save(running.text, false, running.failure ?? {
           code: "chat_failed", message: e instanceof Error ? e.message : String(e), retryable: true,
         });
       } else save(String(e));
@@ -1064,7 +1123,7 @@ function App() {
       if (activeId.current === id) bump((n) => n + 1);
       else setUnreadDoneByTask((all) => ({ ...all, [id]: true }));
     }
-    function save(reply: string, synced = 0, paused = false, failure?: ChatFailure, settled?: TurnActivity) {
+    function save(reply: string, paused = false, failure?: ChatFailure, settled?: TurnActivity) {
       const { thinking, tools } = running;
       const resolvedSkills = settled?.skills ?? running.skills;
       const activity: Activity = {
@@ -1080,14 +1139,13 @@ function App() {
       setTasks((all) =>
         all.map((t) =>
           t.id === id
-            ? {
+            ? settleBlueprint({
                 ...t,
                 activity: { ...t.activity, [index]: activity },
-                synced: { ...t.synced, [index]: synced },
                 replies: { ...t.replies, [index]: reply },
                 paused: paused ? { ...t.paused, [index]: true } : t.paused,
                 failures: failure ? { ...t.failures, [index]: failure } : t.failures,
-              }
+              }, item.key, paused || !!failure)
             : t,
         ),
       );
@@ -1099,8 +1157,7 @@ function App() {
   useLayoutEffect(() => {
     setHistoryPreview(undefined);
     setPopup(false);
-    setCustomBlueprintKey(false);
-    setCustomBlueprintMeter(false);
+    setBlueprintTask(undefined);
   }, [task.id]);
   function previewHistory(next: typeof recalled, text: string, caret: number) {
     setHistoryPreview(next);
@@ -1182,7 +1239,7 @@ function App() {
         return;
       if(event.altKey && !document.querySelector("dialog[open]") && ["ArrowLeft","ArrowRight"].includes(event.key)){event.preventDefault();navigate(event.key==="ArrowLeft"?-1:1);return}
       if ((event.ctrlKey || event.metaKey) && !event.altKey && !document.querySelector("dialog[open]")) {
-        if(event.key.toLowerCase()==="b" && !event.shiftKey){event.preventDefault();setNav(open=>!open);return}
+        if(event.key.toLowerCase()==="b" && !event.shiftKey){event.preventDefault();if(!event.repeat)setNav(!nav);return}
         if (event.shiftKey && event.key.toLowerCase() === "e" && !document.querySelector(":popover-open, .sound-browser")) {
           event.preventDefault();
           if (!event.repeat) toggleStudio();
@@ -1206,8 +1263,14 @@ function App() {
         document.querySelectorAll<HTMLDetailsElement>(".thread-menu[open]");
       if (openMenus.length) {
         openMenus.forEach((menu) => {
+          if (menu.contains(document.activeElement)) menu.querySelector("summary")?.focus();
           menu.open = false;
         });
+        event.preventDefault();
+        return;
+      }
+      if (compact && nav) {
+        setNav(false);
         event.preventDefault();
         return;
       }
@@ -1228,7 +1291,7 @@ function App() {
     };
     window.addEventListener("keydown", keyboard);
     return () => window.removeEventListener("keydown", keyboard);
-  }, [task.id, arranging, workspaceView]);
+  }, [task.id, arranging, workspaceView, compact, nav]);
   const contextStart = task.resets?.at(-1) ?? 0;
   function resetContext() {
     void window.desktop
@@ -1260,11 +1323,28 @@ function App() {
     }));
   }
   function focusComposer() {requestAnimationFrame(()=>composer.current?.focus())}
+  function selectConversation(id: string) {
+    setActive(id);
+    if (compact) {
+      setNav(false, false);
+      showChat();
+      if (tasks.find(t => t.id === id)?.archived) navToggle.current?.focus();
+    }
+  }
+  function focusSidebarEntry(selector: string) {
+    requestAnimationFrame(() => {
+      const target = sidebar.current?.querySelector<HTMLElement>(selector);
+      if (target?.getClientRects().length) target.focus();
+      else navToggle.current?.focus();
+    });
+  }
   async function newChat(projectId:string) {
     if (creating.current) return;
     creating.current=true;
     try {
-      const existing=workspaceRef.current.tasks.find(t=>t.projectId===projectId && t.placeholder && !t.messages.length && !t.draft && !t.archived);
+      const existing = workspaceRef.current.tasks.find(t =>
+        t.projectId === projectId && t.placeholder && !t.messages.length && !t.archived &&
+        canRestoreBlueprint(t) && !t.blueprintRecovery?.length);
       if(existing) {
         setWorkspace(w=>({...w,active:existing.id,projects:w.projects.map(p=>p.id===projectId?{...p,collapsed:false}:p)}));
       } else {
@@ -1272,6 +1352,7 @@ function App() {
         if(projectId.startsWith("folder-")) draft.id=await window.desktop.newFolderChat(task.id,projectId);
         addThread(projectId,draft);
       }
+      if (compact) { setNav(false, false); showChat(); }
       setSearchOpen(false);focusComposer();
     }catch(e){guide(String(e))}finally{creating.current=false}
   }
@@ -1282,10 +1363,12 @@ function App() {
       const imported = example ? await window.desktop.openExample(task.id) : await window.desktop.importProject(task.id);
       if (example && imported) {
         exampleToPlay.current = imported.id;
-        if (windowWidth <= 950) setNav(false);
         openStudio();
       }
-      if (imported) addThread(task.projectId, { ...emptyTask(task.projectId), ...imported });
+      if (imported) {
+        addThread(task.projectId, { ...emptyTask(task.projectId), ...imported });
+        if (compact) setNav(false);
+      }
     } catch (e) {
       window.alert(String(e));
     } finally {
@@ -1305,7 +1388,9 @@ function App() {
         projects:w.projects.some(p=>p.id===project.id)?w.projects.map(p=>p.id===project.id?{...p,collapsed:false}:p):[...w.projects,project],
         tasks:prior?w.tasks:[...w.tasks,created],active:prior?.id??created.id
       }));
-      projectDialog.current?.close();setSearchOpen(false);focusComposer();
+      projectDialog.current?.close();setSearchOpen(false);
+      if (compact) { setNav(false, false); showChat(); }
+      focusComposer();
     } catch(e){window.alert(String(e))}finally{creating.current=false}
   }
   function renameField(
@@ -1313,6 +1398,11 @@ function App() {
     name: string,
     rename: (value: string) => void,
   ) {
+    const finish = () => {
+      setRenaming("");
+      const escaped = CSS.escape(id);
+      focusSidebarEntry(`[data-thread-id="${escaped}"] .task-link, [data-project-id="${escaped}"] .project-heading > button`);
+    };
     return (
       <form
         className="sidebar-rename"
@@ -1322,7 +1412,7 @@ function App() {
             new FormData(e.currentTarget).get("name"),
           ).trim();
           if (value) rename(value);
-          setRenaming("");
+          finish();
         }}
       >
         <input
@@ -1333,8 +1423,10 @@ function App() {
           maxLength={100}
           onFocus={(e) => e.currentTarget.select()}
           onKeyDown={(e) => {
-            if (e.key === "Escape" && !e.nativeEvent.isComposing)
-              setRenaming("");
+            if (e.key === "Escape" && !e.nativeEvent.isComposing) {
+              e.preventDefault();
+              finish();
+            }
           }}
         />
         <button>保存名称</button>
@@ -1383,10 +1475,12 @@ function App() {
         ),
       };
     });
+    focusSidebarEntry(action === "restore" ? `[data-thread-id="${CSS.escape(thread.id)}"] .task-link` :
+      '[data-thread-id] [aria-current="page"]');
   }
   function threadRow(thread: Task) {
     return (
-      <div className="thread-row" key={thread.id}>
+      <div className="thread-row" key={thread.id} data-thread-id={thread.id}>
         {renaming === thread.id ? (
           renameField(thread.id, thread.title, (title) =>
             setTasks((all) =>
@@ -1398,13 +1492,8 @@ function App() {
             className="task-link"
             aria-current={task.id === thread.id ? "page" : undefined}
             disabled={locked}
-            onClick={() => setActive(thread.id)}
+            onClick={() => selectConversation(thread.id)}
           >
-            {thread.pinned && (
-              <span className="pin-mark" aria-label="已置顶">
-                <Icon name="pin" size={12}/>
-              </span>
-            )}
             {thread.title}
             {task.id !== thread.id &&
               (pendingByTask[thread.id] ? (
@@ -1424,7 +1513,9 @@ function App() {
           <summary aria-label={thread.title + " 对话操作"}><Icon name="more" size={16}/></summary>
           <div
             onClick={(e) => {
-              e.currentTarget.closest("details")!.open = false;
+              const menu = e.currentTarget.closest("details")!;
+              menu.open = false;
+              menu.querySelector("summary")?.focus();
             }}
           >
             {thread.archived ? (
@@ -1438,13 +1529,14 @@ function App() {
               <>
                 <button
                   disabled={locked}
-                  onClick={() =>
+                  onClick={() => {
                     setTasks((all) =>
                       all.map((t) =>
                         t.id === thread.id ? { ...t, placeholder:false, pinned: !t.pinned } : t,
                       ),
-                    )
-                  }
+                    );
+                    focusSidebarEntry(`[data-thread-id="${CSS.escape(thread.id)}"] .task-link`);
+                  }}
                 >
                   {thread.pinned ? "取消置顶" : "置顶"}
                 </button>
@@ -1531,7 +1623,7 @@ function App() {
   const optimization = useMixOptimization(task.id, task.modelPick, mixHead, blocked, sync?.pendingMix);
   const modelControls = <ModelSettings key={task.id} settingsRef={modelSettings} id={task.id} archived={!!task.archived}
     pick={task.modelPick} choose={modelPick=>patch({modelPick})} effective={p=>{effectiveModel.current=p}}
-    onChanged={(ready, verified)=>{setModel(ready);setVerifiedModel(verified);if(ready)guide("")}}
+    onChanged={ready=>{setModel(ready);if(ready)guide("")}}
     prefs={{...listen.preferences,ptc,setPtc,notifySound,setNotifySound,notifyDesktop,setNotifyDesktop,skills,onSkillsChange:setSkills,style:replyStyle,setStyle:setReplyStyle}}/>;
   const exampleButton = <button type="button" className="open-example" disabled={locked}
     onClick={() => void openProject(true)} title="新建独立副本并试听《潮汐来信》">
@@ -1539,7 +1631,8 @@ function App() {
   const canStop = !!(detachedTurn || (pending && turns.current.get(task.id)?.cancellable));
   const willQueue = !!(pending || detachedTurn || task.queue?.length);
   return (
-    <main className="desktop-shell" data-workspace-view={workspaceView}>
+    <main className="desktop-shell" data-workspace-view={workspaceView} data-compact={compact}
+      style={{ paddingRight: frameInset }}>
       {listen.dialog}
       {optimization.dialog}
       {conflict && <div className="lock-guidance transport-status" role="alert">
@@ -1551,16 +1644,20 @@ function App() {
         }}>填入建议</button>
         <button type="button" onClick={dismissConflict}>关闭</button>
       </div>}
-      {searchOpen && <ConversationSearch tasks={tasks} projects={projects} select={setActive} close={()=>setSearchOpen(false)}/>}
+      {searchOpen && <ConversationSearch tasks={tasks} projects={projects} select={selectConversation} close={closeSearch}/>}
       <header className="window-bar"><button aria-label="后退" title="后退" disabled={destination(-1)<0} onClick={()=>navigate(-1)}><Icon name="back"/></button>
         <button aria-label="前进" title="前进" disabled={destination(1)<0} onClick={()=>navigate(1)}><Icon name="forward"/></button>
-        <button title="项目导航" aria-label="展开或收起侧栏" aria-expanded={nav} onClick={()=>setNav(!nav)}><Icon name="panels"/></button>
+        <button ref={navToggle} type="button" title="项目导航 (Ctrl/⌘+B)" aria-label="展开或收起侧栏"
+          aria-controls="project-sidebar" aria-expanded={nav} aria-keyshortcuts="Control+B Meta+B" onClick={() => setNav(!nav)}><Icon name="panels"/></button>
         <span className="window-location">{projects.find(p=>p.id===task.projectId)?.title}</span>
         <SongBar key={task.id} id={task.id} summary={activeSummary}
           disabled={blocked || locked || !!sync?.pendingSaveTurnId}
           frozen={!!sync?.invariants?.lockedScopes.some(lock => lock.target === "all")}
           refresh={() => bump(n => n + 1)}/>
         <ThemePicker/>
+        <button type="button" aria-label="键盘快捷键" title="键盘快捷键" onClick={() => shortcuts.current?.showModal()}>
+          <Icon name="help" size={16}/>
+        </button>
         {compact && arranging && <button className="window-pane-button" type="button" aria-pressed={workspaceView === "chat"}
           onClick={showChat}>对话</button>}
         <button className="window-pane-button" title="编曲时间线" aria-label={compact ? "编曲台" : "展开或收起编曲台"}
@@ -1602,7 +1699,7 @@ function App() {
             <kbd>Ctrl/⌘+K</kbd>
           </dt>
           <dd>搜索对话</dd>
-          <dt><kbd>Ctrl/⌘+N</kbd></dt><dd>新建曲目</dd>
+          <dt><kbd>Ctrl/⌘+N</kbd></dt><dd>新建工程</dd>
           <dt><kbd>Ctrl/⌘+B</kbd></dt><dd>展开或收起侧栏</dd>
           <dt><kbd>Ctrl/⌘+Shift+E</kbd></dt><dd>展开或收起编曲台</dd>
           <dt><kbd>Alt+← / →</kbd></dt><dd>返回上一个或前往下一个对话</dd>
@@ -1643,201 +1740,113 @@ function App() {
           <button autoFocus>关闭</button>
         </form>
       </dialog>
-      <aside className="rail">
-        <button title="对话" aria-label="对话主页" aria-pressed={!tracks} onClick={()=>{setNav(true);setDock(undefined);composer.current?.focus()}}><Icon name="home" size={19}/></button>
-        <button title="技能" aria-label="管理创作技能" onClick={()=>modelSettings.current?.open("skills")}><Icon name="layers" size={19}/></button>
-        <button
-          title="声音浏览器"
-          aria-expanded={tracks}
-          onClick={() => {
-            if (tracks) setDock(undefined);
-            else add();
-          }}
-        >
-          <Icon name="sound" size={18}/>
-        </button>
-        <button
-          title="设置" aria-label="设置"
-          onClick={()=>modelSettings.current?.open("general")}
-        >
-          <Icon name="settings" size={19}/>
-        </button>
-        <button
-          title="键盘快捷键"
-          aria-label="键盘快捷键"
-          onClick={() => shortcuts.current?.showModal()}
-        >
-          <Icon name="help" size={18}/>
-        </button>
-        <img className="pixel-logo rail-logo" src={logo} alt="Master Music" />
-      </aside>
-      {nav && (
-        <nav>
-          <strong className="brand">
-            <img className="pixel-logo" src={logo} alt="" />
-            Master Music
-            <button
-              className="thread-search-toggle"
-              aria-label="搜索对话"
-              title="搜索对话 (Ctrl/⌘+K)"
-              aria-expanded={searchOpen}
-              onClick={() => setSearchOpen(true)}
-            >
-              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.6 4.6"/></svg>
-            </button>
-          </strong>
-          <button className="new-chat-action" disabled={locked} title="新建曲目 (Ctrl/⌘+N)" onClick={()=>void newChat(task.projectId)}><Icon name="compose"/>新建曲目</button>
+      {compact && nav && <div className="sidebar-backdrop" aria-hidden="true" onClick={() => setNav(false)} />}
+      <nav id="project-sidebar" className="project-sidebar" ref={sidebar} hidden={!nav}
+        aria-label="项目导航" style={{ width: sidebarWidth }} onBlur={event => {
+          if (compact && event.relatedTarget instanceof HTMLElement && event.relatedTarget !== navToggle.current &&
+              !event.currentTarget.contains(event.relatedTarget) && !document.querySelector("dialog[open]")) setNav(false, false);
+        }}>
+        <div className="sidebar-actions">
+          <button className="new-chat-action" disabled={locked} title="新建工程 (Ctrl/⌘+N)"
+            onClick={() => void newChat(task.projectId)}><Icon name="compose"/>新建工程</button>
           <button className="open-project" disabled={locked} onClick={() => void openProject()} title="导入工程副本，保留原件">
-            <Icon name="folder"/>打开工程<small>导入工程副本</small>
+            <Icon name="folder"/>打开工程
           </button>
-          {exampleButton}
-          <div className="projects-label"><span>分组</span>
-            <button aria-label="新建分组" disabled={locked} onClick={()=>{nameProject("");projectDialog.current?.showModal()}}>
-              <Icon name="plus" size={14}/>新建分组
-            </button>
+          <button type="button" title="搜索对话 (Ctrl/⌘+K)" aria-haspopup="dialog"
+            onClick={openSearch}><Icon name="search"/>搜索对话</button>
+        </div>
+        <div className="sidebar-projects">
+          {tasks.some(t => t.pinned && !t.archived) && <section className="pinned-list" aria-label="已置顶">
+            <small>已置顶</small>{tasks.filter(t => t.pinned && !t.archived).map(threadRow)}
+          </section>}
+          <div className="projects-label"><span>项目</span>
+            <button aria-label="新建分组" title="新建分组" disabled={locked}
+              onClick={() => { nameProject(""); projectDialog.current?.showModal(); }}><Icon name="plus" size={15}/></button>
           </div>
-          {tasks.some(t=>t.pinned&&!t.archived) && <section className="pinned-list"><small>已置顶</small>{tasks.filter(t=>t.pinned&&!t.archived).map(threadRow)}</section>}
           <div className="project-list">
-                {projects.map((project) => (
-                  <section key={project.id} className="project-folder">
-                    <div className="project-heading">
-                      {renaming === project.id ? (
-                        renameField(project.id, project.title, (title) =>
-                          setWorkspace((w) => ({
-                            ...w,
-                            projects: w.projects.map((p) =>
-                              p.id === project.id ? { ...p, title } : p,
-                            ),
-                          })),
-                        )
-                      ) : (
-                        <button
-                          aria-expanded={!project.collapsed}
-                          onClick={() =>
-                            setWorkspace((w) => ({
-                              ...w,
-                              projects: w.projects.map((p) =>
-                                p.id === project.id
-                                  ? { ...p, collapsed: !p.collapsed }
-                                  : p,
-                              ),
-                            }))
-                          }
-                        >
-                          <Icon name="folder" size={16}/> {project.title}
-                        </button>
-                      )}
-                      <button
-                        title="新建曲目"
-                        disabled={locked}
-                        onClick={() => void newChat(project.id)}
-                      >
-                        <Icon name="compose" size={14}/>
-                      </button>
-                      <details className="thread-menu folder-menu"><summary aria-label={project.title+" 项目操作"}><Icon name="more" size={14}/></summary>
-                        <div onClick={e=>{e.currentTarget.closest("details")!.open=false}}>
-                          <button disabled={locked} onClick={()=>void newChat(project.id)}>在此分组新建曲目</button>
-                          <button disabled={locked} onClick={()=>setRenaming(project.id)}>重命名分组</button>
-                        </div></details>
-                    </div>
-                    {!project.collapsed &&
-                      tasks
-                        .filter(
-                          (t) => t.projectId === project.id && !t.archived && !t.pinned && (!t.placeholder || t.id===task.id || !!t.draft),
-                        )
-                        .map(threadRow)}
-                  </section>
-                ))}
-                <details>
-                  <summary>
-                    已归档对话 ({tasks.filter((t) => t.archived).length})
-                  </summary>
-                  {tasks.filter((t) => t.archived).map(threadRow)}
-                </details>
+            {exampleButton}
+            {projects.map((project) => (
+              <section key={project.id} className="project-folder" data-project-id={project.id}>
+                <div className="project-heading">
+                  {renaming === project.id ? (
+                    renameField(project.id, project.title, (title) =>
+                      setWorkspace((w) => ({
+                        ...w,
+                        projects: w.projects.map((p) =>
+                          p.id === project.id ? { ...p, title } : p,
+                        ),
+                      })),
+                    )
+                  ) : (
+                    <button
+                      aria-expanded={!project.collapsed}
+                      onClick={() =>
+                        setWorkspace((w) => ({
+                          ...w,
+                          projects: w.projects.map((p) =>
+                            p.id === project.id
+                              ? { ...p, collapsed: !p.collapsed }
+                              : p,
+                          ),
+                        }))
+                      }
+                    >
+                      <Icon name={project.collapsed ? "next" : "down"} size={13}/><span>{project.title}</span>
+                    </button>
+                  )}
+                  <button
+                    aria-label={project.title + " · 新建曲目"}
+                    title="新建曲目"
+                    disabled={locked}
+                    onClick={() => void newChat(project.id)}
+                  >
+                    <Icon name="compose" size={14}/>
+                  </button>
+                  <details className="thread-menu folder-menu"><summary aria-label={project.title+" 项目操作"}><Icon name="more" size={14}/></summary>
+                    <div onClick={e => {
+                      const menu = e.currentTarget.closest("details")!;
+                      menu.open = false;
+                      menu.querySelector("summary")?.focus();
+                    }}>
+                      <button disabled={locked} onClick={()=>void newChat(project.id)}>在此分组新建曲目</button>
+                      <button disabled={locked} onClick={()=>setRenaming(project.id)}>重命名分组</button>
+                    </div></details>
+                </div>
+                {!project.collapsed &&
+                  tasks
+                    .filter(
+                      t => t.projectId === project.id && !t.archived && !t.pinned &&
+                        (!t.placeholder || t.id === task.id || !canRestoreBlueprint(t)),
+                    )
+                    .map(threadRow)}
+              </section>
+            ))}
+            {tasks.some(t => t.archived) && <details>
+              <summary>已归档对话</summary>
+              {tasks.filter(t => t.archived).map(threadRow)}
+            </details>}
           </div>
-          <div className="track-heading" hidden={!arranging}>
-            <small>当前音轨 · {summary?.tracks.length ?? "…"}</small>
-            <button title="手动添加音轨" onClick={add}>
-              ＋
-            </button>
-          </div>
-          <div className="sidebar-tracks" hidden={!arranging}>
-            {summaryError ? (
-              <small role="status">无法读取音轨</small>
-            ) : summary?.tracks.length === 0 ? (
-              <small>尚无音轨，点 ＋ 开始</small>
-            ) : (
-              summary?.tracks.map((t, i) => (
-                <button
-                  key={t.track_id}
-                  title={t.name}
-                  aria-pressed={
-                    arranging &&
-                    selected?.id === task.id &&
-                    selected.track === t.track_id
-                  }
-                  onClick={() => {
-                    selectTrack({
-                      id: task.id,
-                      track: t.track_id,
-                      click: Date.now(),
-                    });
-                    openStudio();
-                  }}
-                >
-                  <i
-                    className="track-dot"
-                    style={{ background: trackShades[i % trackShades.length] }}
-                  />
-                  {t.name}
-                  <small>
-                    {t.mix.mute ? "静音" : t.mix.solo ? "独奏" : ""}
-                  </small>
-                </button>
-              ))
-            )}
-          </div>
-        </nav>
-      )}
+        </div>
+        <div className="sidebar-actions sidebar-footer">
+          <button ref={soundsToggle} type="button" aria-expanded={tracks} onClick={() => {
+            if (tracks) setDock(undefined);
+            else {
+              if (compact) setNav(false, false);
+              add();
+              requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('.sound-browser [aria-label="关闭声音浏览器"]')?.focus());
+            }
+          }}><Icon name="sound"/>声音浏览器</button>
+          <button type="button" aria-haspopup="dialog" onClick={() => modelSettings.current?.open("general")}>
+            <Icon name="settings"/>设置
+          </button>
+        </div>
+      </nav>
       <section className={"work" + (!task.messages.length && !task.archived ? " new-conversation" : "")}>
         <header>
           <span className="thread-title"><Icon name="folder" size={15}/>
             {task.messages.length===0&&task.title==="新创作"?"新对话":task.title}
             {task.archived && " · 已归档"}
           </span>
-          <small>
-            {summary &&
-              "r" +
-                Math.max(sync?.revision ?? 0, summary.revision) +
-                " · " +
-                summary.timeline.bpm +
-                " BPM · " +
-                summary.timeline.numerator +
-                "/" +
-                summary.timeline.denominator +
-                " · " +
-                summary.tracks.length +
-                " 轨"}
-          </small>
-          {sync?.contextUsage && (
-            <small
-              aria-label={"上下文 " + Math.round(sync.contextUsage.percent) + "%"}
-              title={[
-                (sync.contextUsage.measuredTokens ?? Math.round(
-                  sync.contextUsage.estimatedTokens * (sync.contextUsage.calibration ?? 1)
-                )).toLocaleString() +
-                  " / " + sync.contextUsage.contextWindow.toLocaleString() + " tokens",
-                sync.contextUsage.measuredTokens === undefined ? "估算输入" : "实测输入",
-                "已压缩 " + sync.contextUsage.compactedCount + " 次",
-                sync.contextUsage.lastCompactedAt
-                  ? "最近压缩 " + new Date(sync.contextUsage.lastCompactedAt).toLocaleString()
-                  : "",
-              ].filter(Boolean).join(" · ")}
-            >
-              上下文 {Math.round(sync.contextUsage.percent)}%
-            </small>
-          )}
-
           <RunPanel key={task.id} id={task.id} sync={sync} />
           <details className="thread-menu chat-menu" hidden={!task.messages.length}>
             <summary aria-label="聊天操作"><Icon name="more" size={16}/></summary>
@@ -1868,11 +1877,6 @@ function App() {
             </div>
           </details>
         </header>
-        {!!sync?.pendingManualEdits.length && (
-          <small className="sync-badge">
-            待同步 {sync.pendingManualEdits.length} 项手动修改
-          </small>
-        )}
         {commandAudio && (
           <audio aria-label="命令试听" controls autoPlay src={commandAudio} />
         )}
@@ -1893,27 +1897,8 @@ function App() {
           <div className="transcript-content" ref={transcriptContent}>
           {task.messages.length === 0 ? (
             <div className="empty">
-              <div className="hero-badge">
-                <img
-                  className="pixel-logo hero-logo"
-                  src={logo}
-                  alt="Master Music"
-                />
-              </div>
+              <img className="pixel-logo hero-logo" src={logo} alt="" />
               <h1>我们来创作点什么？</h1>
-              {!task.archived && !summary?.tracks.length && !verifiedModel && (
-                <section className="connect-ai" aria-label="连接 AI">
-                  <div><strong>{model ? "验证当前模型" : "让 AI 一起编曲"}</strong>
-                    <small>连接模型后即可对话创作，也可以直接离线编曲。</small></div>
-                  <button type="button" onClick={() => modelSettings.current?.setup()}>连接 AI</button>
-                </section>
-              )}
-              {!task.archived && !arranging && <div className="welcome-actions" aria-label="创作入口">
-                <button type="button" onClick={openStudio}><Icon name="arrange" />打开编曲台</button>
-                <button type="button" onClick={add}><Icon name="sound" />添加音轨</button>
-                <button type="button" disabled={locked} onClick={() => void openProject()} title="导入工程副本，保留原件"><Icon name="folder"/>打开工程</button>
-                {exampleButton}
-              </div>}
             </div>
           ) : (
             task.messages.map((m, i) => {
@@ -1960,9 +1945,6 @@ function App() {
                   <div className="assistant">
                     <div>
                       {live && delta && <div className="streaming-reply"><Markdown text={delta} /></div>}
-                      {!!task.synced?.[i] && (
-                        <small>已同步 {task.synced[i]} 项手动修改</small>
-                      )}
                       {task.paused?.[i] && (
                         <small className="paused-tag">已暂停</small>
                       )}
@@ -1970,27 +1952,26 @@ function App() {
                       {task.failures?.[i] && (() => {
                         const failure = task.failures[i];
                         const writeLabel = failureWriteLabel(failure);
+                        const reviewWrite = failure.writeState === "confirmed" || failure.writeState === "uncertain" ||
+                          failure.code === "history_save_pending";
                         const suggestion = failureFallbackSuggestion(failure);
                         const phaseLabel = failure.phase ? failurePhaseLabels[failure.phase] : undefined;
                         return (
                           <fieldset className="chat-failure">
                             <legend>{failureHeading(failure)}</legend>
                             <p>{failure.message}</p>
+                            {reviewWrite && writeLabel && <p role="status">{writeLabel}</p>}
                             {suggestion && <p className="chat-failure-suggestion">{suggestion}</p>}
-                            <div className="chat-failure-meta">
-                              {writeLabel && (
-                                <span
-                                  className="chat-failure-badge"
-                                  data-write-state={failure.writeState ?? (failure.code === "history_save_pending" ? "confirmed" : undefined)}
-                                >
-                                  {writeLabel}
-                                </span>
-                              )}
-                              {phaseLabel && <small>{phaseLabel}</small>}
-                              {failure.attempts !== undefined && <small>已尝试 {failure.attempts} 次</small>}
-                              {failure.elapsedMs !== undefined && <small>{(failure.elapsedMs / 1000).toFixed(1)} 秒</small>}
-                              <small className="chat-failure-code">{failure.code}</small>
-                            </div>
+                            <details className="chat-failure-meta">
+                              <summary>查看详情</summary>
+                              <div>
+                                {!reviewWrite && writeLabel && <span>{writeLabel}</span>}
+                                {phaseLabel && <small>{phaseLabel}</small>}
+                                {failure.attempts !== undefined && <small>已尝试 {failure.attempts} 次</small>}
+                                {failure.elapsedMs !== undefined && <small>{(failure.elapsedMs / 1000).toFixed(1)} 秒</small>}
+                                <small className="chat-failure-code">{failure.code}</small>
+                              </div>
+                            </details>
                             <div className="reply-actions">
                               <button disabled={locked || task.archived || !!pending} onClick={() => {
                                 if (failure.code === "history_save_pending") void retrySave(i);
@@ -2008,42 +1989,19 @@ function App() {
                         {!live && !!task.replies?.[i] && <Markdown text={task.replies[i]} />}
                       </div>
                       {!live && turnActivity?.projectResult && (() => {
-                        const pr = turnActivity.projectResult;
-                        const active = summaryOwner.current === task.id ? summary : undefined;
-                        const stale = active && active.revision !== pr.revision;
-                        return (
-                          <>
-                          <button
-                            type="button"
-                            className="project-result-card"
-                            onClick={openStudio}
-                            aria-label={`展开编曲台查看 ${pr.title || task.title || "当前工程"}`}
-                          >
-                            <span className="project-result-icon" aria-hidden="true">
-                              <Icon name="arrange" size={16} />
-                            </span>
-                            <span className="project-result-body">
-                              <strong>{pr.title || task.title || "当前工程"}</strong>
-                              <small>
-                                r{pr.revision} · {pr.trackCount} 轨 · {pr.barCount} 小节 · {pr.bpm} BPM · {pr.numerator}/{pr.denominator}
-                              </small>
-                            </span>
-                            <span className="project-result-action">
-                              {arranging && workspaceView !== "chat" ? "查看编曲台" : "展开编曲台"}
-                            </span>
-                          </button>
-                          <div className="result-actions">
-                            <button type="button" className="direct-play"
-                              disabled={!active || stale || !!sync?.diskReopenRequired || !!playRequest}
-                              onClick={() => {
-                                requestPlay({ id: task.id, revision: pr.revision, bars: Math.max(1, pr.barCount) });
-                                openStudio();
-                              }}>▶ 直接播放</button>
-                            {listen.controls(pr.revision)}
-                            {stale && <small role="status">此结果为旧修订 r{pr.revision}，当前工程 r{active.revision}。请在编曲台试听当前版本。</small>}
-                          </div>
-                          </>
-                        );
+                        const result = turnActivity.projectResult;
+                        const revision = sync?.revision ?? activeSummary?.revision;
+                        const version = revision === result.revision ? "当前版本" : `修订 ${result.revision}`;
+                        const name = result.title?.trim() ||
+                          (activeSummary?.revision === result.revision ? activeSummary.name?.trim() : undefined);
+                        const title = name && name !== "我的创作" ? name : "编曲结果";
+                        return <div className="project-result-bar" role="group" aria-label="编曲结果">
+                          <Icon name="arrange" size={16}/>
+                          <strong title={title}>{title}</strong>
+                          <small title={`修订 ${result.revision}`}>{version}</small>
+                          <button type="button" onClick={openStudio}>查看编曲台</button>
+                          {listen.controls(result.revision)}
+                        </div>;
                       })()}
                       {!task.failures?.[i] && (task.paused?.[i] || task.interrupted?.[i]) && (
                         <button
@@ -2137,7 +2095,7 @@ function App() {
                         />
                         <div>
                           <button type="button" onClick={() => finishQueueEdit(false)}>取消</button>
-                          <button type="button" disabled={!edit.text.trim() || locked} onClick={() => finishQueueEdit(true)}>保存修改</button>
+                          <button type="button" disabled={(!edit.text.trim() && !item.blueprint) || locked} onClick={() => finishQueueEdit(true)}>保存修改</button>
                         </div>
                       </li>
                     ) : (
@@ -2153,7 +2111,7 @@ function App() {
                               title="编辑待发送消息" aria-label={"编辑待发送消息 " + item.text}>
                               <Icon name="compose" size={14} />
                             </button>
-                            <button type="button" disabled={locked} onClick={() => removeQueued(task.id, item.key)}
+                            <button type="button" disabled={locked} onClick={() => removeQueued(task.id, item.key, true)}
                               title="移除待发送消息" aria-label={"移除待发送消息 " + item.text}>
                               ×
                             </button>
@@ -2207,8 +2165,9 @@ function App() {
             )}
             {targetRequest?.id === task.id && targetRequest.text === draft.trim() &&
               <fieldset><legend>要调整哪条音轨？</legend>{ambiguousTracks(targetRequest.text, summary?.tracks ?? []).map(t =>
-                <button key={t.track_id} type="button" onClick={() => send(targetRequest.text.replace(gainTarget(targetRequest.text)![1], () => t.name),
-                  false, { track_id: t.track_id, revision: summary!.revision, verify: true })}>{t.name} · {t.track_id}</button>)}</fieldset>}
+                <button key={t.track_id} type="button" onClick={() => submitComposer(
+                  targetRequest.text.replace(gainTarget(targetRequest.text)![1], () => t.name),
+                  { track_id: t.track_id, revision: summary!.revision, verify: true })}>{t.name}</button>)}</fieldset>}
             {sync?.ledger?.gap && <p role="status">运行记录有缺口（{sync.ledger.gap}），工程操作仍可继续。</p>}
             {sync?.diskReopenRequired && <p role="alert">工程写入结果待核对。
               <button type="button" disabled={!!sync.activeTurnId}
@@ -2235,177 +2194,35 @@ function App() {
               </span> : <span role="status">先在编曲台选中要调整的音轨。</span>}
               {needsEditorTrack && workspaceView === "chat" && <button type="button" onClick={openStudio}>选音轨</button>}
             </div>}
-            {(() => {
-              const filledCount = (Object.keys(blueprintFields) as (keyof BlueprintDraft)[])
-                .filter(field => !!task.blueprint?.[field]?.trim()).length;
-              return (
-                <section className="blueprint-panel" aria-label="专业蓝图">
-                  <div className="blueprint-header">
-                    <button type="button" className="blueprint-toggle" aria-expanded={task.blueprintOpen === true} onClick={() => patch({ blueprintOpen: !task.blueprintOpen })}>
-                      <Icon name="layers" size={14} />
-                      <span>{task.blueprintOpen ? "收起蓝图" : "展开蓝图"}</span>
-                      <small>{filledCount ? `已填 ${filledCount} 项` : "全部可选"}</small>
-                      <Icon name={task.blueprintOpen ? "up" : "down"} size={12} />
-                    </button>
-                    <label className="blueprint-enable">
-                      <input type="checkbox" role="switch" checked={!!task.blueprintEnabled}
-                        onChange={e => patch({ blueprintEnabled: e.target.checked })} />
-                      启用蓝图
-                    </label>
-                    {filledCount > 0 && (
-                      <button
-                        type="button"
-                        className="blueprint-clear"
-                        onClick={() => {
-                          setCustomBlueprintKey(false);
-                          setCustomBlueprintMeter(false);
-                          patch({ blueprint: {} });
-                        }}
-                      >
-                        清空
-                      </button>
-                    )}
-                  </div>
-                  {task.blueprintOpen && <fieldset className="blueprint-fields">
-                    <legend className="sr-only">创作蓝图（全部可选）</legend>
-                    {(Object.keys(blueprintFields) as (keyof BlueprintDraft)[]).map(field => {
-                      if (field === "key") {
-                        const parsed = parseBlueprintKey(task.blueprint?.key);
-                        const showCustom = parsed.isCustom || customBlueprintKey;
-                        return (
-                          <div key={field} className="blueprint-field-group">
-                            <span>{blueprintFields.key}</span>
-                            <div className="blueprint-split">
-                              <select
-                                aria-label="主音"
-                                value={showCustom ? "" : parsed.root}
-                                onChange={(e) => {
-                                  setCustomBlueprintKey(false);
-                                  const nextRoot = e.target.value;
-                                  const nextMode = showCustom ? "" : parsed.mode;
-                                  patch({
-                                    blueprint: {
-                                      ...task.blueprint,
-                                      key: formatBlueprintKey(nextRoot, nextMode),
-                                    },
-                                  });
-                                }}
-                              >
-                                <option value="">自动主音</option>
-                                {BLUEPRINT_KEY_ROOTS.map((root) => (
-                                  <option key={root} value={root}>{root}</option>
-                                ))}
-                              </select>
-                              <select
-                                aria-label="调式"
-                                value={showCustom ? "__custom__" : parsed.mode}
-                                onChange={(e) => {
-                                  const value = e.target.value;
-                                  if (value === "__custom__") {
-                                    setCustomBlueprintKey(true);
-                                    return;
-                                  }
-                                  setCustomBlueprintKey(false);
-                                  const nextRoot = showCustom ? "" : parsed.root;
-                                  patch({
-                                    blueprint: {
-                                      ...task.blueprint,
-                                      key: formatBlueprintKey(nextRoot, value),
-                                    },
-                                  });
-                                }}
-                              >
-                                <option value="">自动调式</option>
-                                {BLUEPRINT_KEY_MODES.map((mode) => (
-                                  <option key={mode} value={mode}>{mode}</option>
-                                ))}
-                                <option value="__custom__">自定义…</option>
-                              </select>
-                            </div>
-                            {showCustom && (
-                              <input
-                                className="blueprint-custom-input"
-                                aria-label="自定义调式与主音"
-                                value={task.blueprint?.key ?? ""}
-                                placeholder={blueprintPlaceholders.key}
-                                onChange={(e) =>
-                                  patch({
-                                    blueprint: { ...task.blueprint, key: e.target.value },
-                                  })
-                                }
-                                onKeyDown={(e) => {
-                                  if (e.key === "Enter" && !e.nativeEvent.isComposing) e.preventDefault();
-                                }}
-                              />
-                            )}
-                          </div>
-                        );
-                      }
-                      if (field === "meter") {
-                        const parsed = parseBlueprintMeter(task.blueprint?.meter);
-                        const showCustom = parsed.isCustom || customBlueprintMeter;
-                        return (
-                          <div key={field} className="blueprint-field-group">
-                            <span>{blueprintFields.meter}</span>
-                            <select
-                              aria-label="拍号"
-                              value={showCustom ? "__custom__" : parsed.preset}
-                              onChange={(e) => {
-                                const value = e.target.value;
-                                if (value === "__custom__") {
-                                  setCustomBlueprintMeter(true);
-                                  return;
-                                }
-                                setCustomBlueprintMeter(false);
-                                patch({
-                                  blueprint: { ...task.blueprint, meter: value },
-                                });
-                              }}
-                            >
-                              <option value="">自动拍号</option>
-                              {BLUEPRINT_METERS.map((meter) => (
-                                <option key={meter} value={meter}>{meter}</option>
-                              ))}
-                              <option value="__custom__">自定义…</option>
-                            </select>
-                            {showCustom && (
-                              <input
-                                className="blueprint-custom-input"
-                                aria-label="自定义拍号"
-                                value={task.blueprint?.meter ?? ""}
-                                placeholder={blueprintPlaceholders.meter}
-                                onChange={(e) =>
-                                  patch({
-                                    blueprint: { ...task.blueprint, meter: e.target.value },
-                                  })
-                                }
-                                onKeyDown={(e) => {
-                                  if (e.key === "Enter" && !e.nativeEvent.isComposing) e.preventDefault();
-                                }}
-                              />
-                            )}
-                          </div>
-                        );
-                      }
-                      return (
-                        <label key={field} className={field === "structure" || field === "constraints" ? "blueprint-wide" : undefined}>
-                          <span>{blueprintFields[field]}</span>
-                          <input value={task.blueprint?.[field] ?? ""}
-                            placeholder={blueprintPlaceholders[field]}
-                            onChange={e => patch({ blueprint: { ...task.blueprint, [field]: e.target.value } })}
-                            onKeyDown={e => { if (e.key === "Enter" && !e.nativeEvent.isComposing) e.preventDefault(); }} />
-                        </label>
-                      );
-                    })}
-                  </fieldset>}
-                </section>
-              );
-            })()}
+            {activeBlueprint && <div className="blueprint-pills" role="group" aria-label="随消息发送的蓝图">
+              {filledBlueprint.map(([field, value], index) =>
+                <button key={field} type="button" title={`${blueprintFields[field]}：${value}`}
+                  aria-label={`移除${blueprintFields[field]}：${value}`} onClick={event => {
+                    const focus = event.currentTarget.parentElement?.querySelectorAll("button")[index + 1]
+                      ?? event.currentTarget.previousElementSibling;
+                    const next = { ...task.blueprint };
+                    delete next[field];
+                    patch({ blueprint: next, blueprintEnabled: filledBlueprint.length > 1 });
+                    if (focus instanceof HTMLElement) focus.focus();
+                    else blueprintTrigger.current?.focus();
+                  }}>
+                  <span>{value}</span><span aria-hidden="true">×</span>
+                </button>)}
+            </div>}
+            {!!task.blueprintRecovery?.length && <div className="blueprint-recovery">
+              <button type="button" disabled={!canRestoreBlueprint(task)}
+                onClick={() => setTasks(all => all.map(t => {
+                  const [submission, ...rest] = t.blueprintRecovery ?? [];
+                  return t.id === task.id && submission && canRestoreBlueprint(t)
+                    ? restoreBlueprint({ ...t, blueprintRecovery: rest }, submission) : t;
+                }))}>恢复蓝图草稿</button>
+              {!canRestoreBlueprint(task) && <small>发送或清空当前草稿后可恢复</small>}
+            </div>}
             <textarea
               ref={composer}
               aria-label="创作想法"
               placeholder={
-                task.blueprintEnabled
+                activeBlueprint
                   ? "已启用蓝图，可补充创作想法，或直接发送已填内容…"
                   : creationMode === "guided"
                     ? "描述想听到的音乐，方向不清楚时可一起选，也可以直接开始…"
@@ -2517,6 +2334,10 @@ function App() {
               }}
             />
             <footer>
+              <button ref={blueprintTrigger} type="button" className="blueprint-toggle" title="创作蓝图"
+                aria-haspopup="dialog" aria-label="创作蓝图" onClick={() => setBlueprintTask(task.id)}>
+                <Icon name="layers" size={16}/><span>蓝图</span>
+              </button>
               <button type="button" popoverTarget="composer-tools" className="composer-plus" aria-label="添加到对话" title="添加到对话"><Icon name="plus"/></button>
               <div id="composer-tools" popover="auto" className="composer-tools"
                 onClick={e=>{if((e.target as HTMLElement).closest("button"))e.currentTarget.hidePopover()}}>
@@ -2592,6 +2413,13 @@ function App() {
           </form>
         )}
       </section>
+      {blueprintTask === task.id && !task.archived && <BlueprintModal initial={task.blueprint}
+        enabled={!!task.blueprintEnabled || !filledBlueprint.length}
+        close={closeBlueprint}
+        save={(blueprint, blueprintEnabled) => {
+          patch({ blueprint, blueprintEnabled });
+          closeBlueprint();
+        }} />}
       {arranging && (
         <>
           {workspaceView === "split" && <div
@@ -2605,22 +2433,24 @@ function App() {
             aria-valuetext={`${effectiveStudioWidth} 像素`}
             tabIndex={0}
             className="resize"
-            onDoubleClick={() => resize(Math.round(windowWidth * 0.47))}
+            style={{ width: splitterWidth }}
+            onDoubleClick={() => setStudioRatio(defaultStudioRatio)}
             onKeyDown={event => {
               const widths: Record<string, number> = { ArrowLeft: effectiveStudioWidth + 32,
                 ArrowRight: effectiveStudioWidth - 32, Home: minStudioWidth, End: maxStudioWidth };
               if (!Object.hasOwn(widths, event.key)) return;
               event.preventDefault();
-              resize(Math.max(minStudioWidth, Math.min(maxStudioWidth, widths[event.key])));
+              resizeStudio(widths[event.key]);
             }}
-            onPointerDown={(e) =>
-              e.currentTarget.setPointerCapture(e.pointerId)
-            }
-            onPointerMove={(e) => {
-              if (e.currentTarget.hasPointerCapture(e.pointerId))
-                resize(
-                  Math.min(maxStudioWidth, Math.max(minStudioWidth, windowWidth - e.clientX)),
-                );
+            onPointerDown={event => {
+              if (event.button !== 0) return;
+              const bounds = event.currentTarget.getBoundingClientRect();
+              splitterGrab.current = bounds.right - event.clientX;
+              event.currentTarget.setPointerCapture(event.pointerId);
+            }}
+            onPointerMove={event => {
+              if (event.currentTarget.hasPointerCapture(event.pointerId))
+                resizeStudio(windowWidth - frameInset - event.clientX - splitterGrab.current);
             }}
           />}
           <section className="studio" id="studio-pane" style={workspaceView === "split" ? { width: effectiveStudioWidth } : undefined}>
@@ -2670,7 +2500,14 @@ function App() {
                 key={task.id + ":" + (dock.track?.track_id ?? "create")}
                 id={task.id}
                 track={dock.track}
-                close={() => setDock(undefined)}
+                close={() => {
+                  setDock(undefined);
+                  if (document.activeElement?.closest(".sound-browser")) requestAnimationFrame(() => {
+                    const trigger = soundsToggle.current;
+                    if (trigger?.getClientRects().length) trigger.focus();
+                    else navToggle.current?.focus();
+                  });
+                }}
               />
             )}
           </section>

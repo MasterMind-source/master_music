@@ -11,7 +11,7 @@ export type NotationPart = {
   sound_binding?: { preset_id?: string; midi_channel?: number } | null;
   notes: readonly SourceNote[];
 };
-type KeyInput = { key?: string; mode?: string; key_unspecified?: boolean };
+export type KeyInput = { key?: string; mode?: string; key_unspecified?: boolean };
 export type NotationInput = KeyInput & {
   bars: readonly NotationBar[]; parts: readonly NotationPart[]; grid?: "1/8" | "1/16" | "1/32";
 };
@@ -19,15 +19,15 @@ export type KeyContext =
   | { key_unspecified: true; fifths: null }
   | { key_unspecified: false; key: string; mode: "major" | "minor"; fifths: number };
 
-export type ClefKind = "treble" | "bass" | "percussion";
+export type ClefKind = "treble" | "bass" | "alto" | "percussion";
 export type StaffSpec = { number: number; clef: ClefKind };
 type Alter = -1 | 0 | 1;
 type Spelling = { step: string; octave: number; alter: Alter };
 export type PreparedNote = Spelling & {
   sourceIndex: number; pitch: number; accidental?: "sharp" | "flat" | "natural";
 };
-const types = ["whole", "half", "quarter", "eighth", "16th", "32nd", "64th", "128th", "256th", "512th"] as const;
-type Rhythm = { tick: number; duration: number; type: typeof types[number]; dotted: boolean };
+export const durationTypes = ["whole", "half", "quarter", "eighth", "16th", "32nd", "64th", "128th", "256th", "512th"] as const;
+type Rhythm = { tick: number; duration: number; type: typeof durationTypes[number]; dotted: boolean };
 export type PreparedChord = Rhythm & {
   kind: "chord"; notes: PreparedNote[]; tieStart: boolean; tieStop: boolean;
 };
@@ -90,30 +90,36 @@ function drumPosition(pitch: number): Spelling {
 export function staffPlan(part: NotationPart): StaffPlan {
   const { notes, sound_binding: sound } = part;
   const preset = sound?.preset_id ?? "";
-  const drums = sound?.midi_channel === 9 || /^(gm\.drums|sf2\.b128\.)/.test(preset) ||
-    [part.role_hint, part.role].some(r => r === "drums" || r === "percussion") || notes.some(n => n.channel === 9);
-  const instrument = [preset, part.name, part.role_hint, part.role].join(" ");
-  const bass = /bass|cello|贝斯|大提琴/i.test(instrument);
-  const guitar = !bass && /guitar|吉他/i.test(instrument);
-  const piano = /piano|钢琴/i.test(instrument);
+  // Prefer a recognized binding over the track label and arrangement role.
+  function instrument(text: string) {
+    if (/drums?|percussion|鼓组|打击乐|^sf2\.b128\./i.test(text)) return "drums";
+    if (/bass|cello|tuba|trombone|贝斯|低音提琴|大提琴|大号|长号/i.test(text)) return "bass";
+    if (/guitar|吉他/i.test(text)) return "guitar";
+    if (/piano|钢琴/i.test(text)) return "piano";
+    if (/viola|中提琴/i.test(text)) return "alto";
+    if (/violin|flute|clarinet|oboe|trumpet|sax|小提琴|长笛|单簧管|双簧管|小号|萨克斯/i.test(text)) return "treble";
+  }
+  const family = instrument(preset) ?? instrument(part.name) ?? instrument(part.role_hint ?? "") ?? instrument(part.role ?? "");
+  const drums = sound?.midi_channel === 9 || family === "drums" || notes.some(n => n.channel === 9) ||
+    [part.role_hint, part.role].some(r => r === "drums" || r === "percussion");
   let min = Infinity, max = -Infinity, total = 0;
   for (const { pitch } of notes) {
     min = Math.min(min, pitch);
     max = Math.max(max, pitch);
     total += pitch;
   }
-  const writtenOctaves = !drums && (guitar || min < 12) ? 1 : 0;
+  const writtenOctaves = !drums && (family === "guitar" || min < 12) ? 1 : 0;
   if (writtenOctaves && max >= 120) throw Error("音轨音域超出 MusicXML 3.1 八度范围。");
-  if (!drums && piano && min <= 52 && max >= 67 && max - min >= 24)
+  if (!drums && family === "piano" && min <= 52 && max >= 67 && max - min >= 24)
     return { staves: 2, staffSpecs: [{ number: 1, clef: "treble" }, { number: 2, clef: "bass" }], writtenOctaves };
-  const low = bass || (!guitar && total < 60 * notes.length);
-  const clef = drums ? "percussion" : low ? "bass" : "treble";
+  const low = family === "bass" || (!family && total < 60 * notes.length);
+  const clef = drums ? "percussion" : low ? "bass" : family === "alto" ? "alto" : "treble";
   return { staves: 1, staffSpecs: [{ number: 1, clef }], writtenOctaves };
 }
 
-export function beatGroup(bar: NotationBar) {
+export function beatGroup(bar: Pick<NotationBar, "numerator" | "denominator">, quarter = divisions) {
   const compound = bar.denominator === 8 && bar.numerator >= 6 && bar.numerator % 3 === 0;
-  return (compound ? 3 : 1) * divisions * 4 / bar.denominator;
+  return (compound ? 3 : 1) * quarter * 4 / bar.denominator;
 }
 
 // Keep aligned long values. Otherwise expose compound beats, the midpoint
@@ -128,12 +134,12 @@ export function splitRhythm(bar: NotationBar, from: number, until: number): Rhyt
       available = Math.min(available, group);
     else if (bar.numerator === 4 && tick < 2 * group && !(tick === 0 && [3, 4].includes(available / group)))
       available = Math.min(available, 2 * group - tick);
-    let index = types.findIndex((_, i) => 4 * divisions / 2 ** i <= available);
-    if (index < 0) index = types.length - 1; // irregular meter change shorter than a 512th
+    let index = durationTypes.findIndex((_, i) => 4 * divisions / 2 ** i <= available);
+    if (index < 0) index = durationTypes.length - 1; // irregular meter change shorter than a 512th
     const base = 4 * divisions / 2 ** index;
     const dotted = base * 1.5 <= available && Number.isInteger(base * 1.5);
     const duration = Math.min(available, dotted ? base * 1.5 : base);
-    result.push({ tick, duration, type: types[index], dotted });
+    result.push({ tick, duration, type: durationTypes[index], dotted });
     tick += duration;
   }
   return result;
@@ -212,18 +218,26 @@ function voices(attacks: Attack[]) {
   return lanes;
 }
 
+export function accidentalMemory(fifths: number) {
+  const memory = new Map<string, number>();
+  return (staff: number, step: string, octave: number, alter: number): PreparedNote["accidental"] => {
+    const id = staff + ":" + step + octave;
+    if ((memory.get(id) ?? signature(step, fifths)) === alter) return;
+    memory.set(id, alter);
+    return alter === 0 ? "natural" : alter > 0 ? "sharp" : "flat";
+  };
+}
+
 function markAccidentals(voices: PreparedVoice[], key: KeyContext) {
-  const memory = new Map<string, Alter>();
+  const recall = accidentalMemory(key.fifths ?? 0);
   // Accidentals apply in time order across voices, independently per staff
   // and octave. A tie continuation is not a fresh attack in the new bar.
   const attacks = voices.flatMap(({ staff, events }) => events.flatMap(e =>
     e.kind === "chord" && !e.tieStop ? [{ staff, tick: e.tick, notes: e.notes }] : []));
   for (const { staff, notes } of attacks.sort((a, b) => a.tick - b.tick)) {
     for (const n of notes) {
-      const id = staff + ":" + n.step + n.octave;
-      if ((memory.get(id) ?? signature(n.step, key.fifths ?? 0)) === n.alter) continue;
-      n.accidental = n.alter === 0 ? "natural" : n.alter > 0 ? "sharp" : "flat";
-      memory.set(id, n.alter);
+      const accidental = recall(staff, n.step, n.octave, n.alter);
+      if (accidental) n.accidental = accidental;
     }
   }
 }

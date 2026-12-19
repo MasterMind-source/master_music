@@ -27,7 +27,7 @@ export function SafeExport({ copy, busy, confirm, close }: {
   return <aside className="mix-notice" role="status" data-testid="safe-export">
     <span>峰值偏高（{copy.peak >= 0 ? "+" : ""}{copy.peak.toFixed(2)} dBTP），仅对本次 {copy.format.toUpperCase()} 副本衰减
       （{copy.trim.toFixed(2)} dB）并复测，不改原工程与音符。</span>
-    <button data-testid="safe-export-confirm" disabled={busy} onClick={() => confirm(copy)}>安全导出副本</button>
-    <button disabled={busy} onClick={close}>保留原导出</button>
+    <button type="button" data-testid="safe-export-confirm" disabled={busy} onClick={() => confirm(copy)}>安全导出副本</button>
+    <button type="button" disabled={busy} onClick={close}>保留原导出</button>
   </aside>;
 }

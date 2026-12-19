@@ -36,6 +36,14 @@ export const blueprintPlaceholders: Record<keyof typeof blueprintFields, string>
   constraints: "如 避免高音刺耳、钢琴配合延音踏板、保留明显换气留白",
 };
 export type BlueprintDraft = Partial<Record<keyof typeof blueprintFields, string>>;
+export const blueprintFieldKeys = Object.keys(blueprintFields) as (keyof BlueprintDraft)[];
+
+export function blueprintEntries(draft: BlueprintDraft = {}) {
+  return blueprintFieldKeys.flatMap(field => {
+    const value = draft[field]?.trim();
+    return value ? [[field, value] as const] : [];
+  });
+}
 
 export const BLUEPRINT_KEY_ROOTS = [
   "C",
@@ -160,12 +168,11 @@ export function parseBlueprintMeter(value?: string): {
 }
 
 export function compileBlueprintPrompt(draft: BlueprintDraft, freeText: string): string {
-  const lines = (Object.keys(blueprintFields) as (keyof BlueprintDraft)[]).flatMap(field => {
-    const value = draft[field]?.trim();
-    return value ? [`- ${blueprintFields[field]}：${value}`] : [];
-  });
-  if (!lines.length) return freeText.trim();
-  return ["创作蓝图", lines.join("\n"), freeText.trim()].filter(Boolean).join("\n\n");
+  const text = freeText.trim();
+  if (text.startsWith("/")) return text;
+  const lines = blueprintEntries(draft).map(([field, value]) => `- ${blueprintFields[field]}：${value}`);
+  if (!lines.length) return text;
+  return ["创作蓝图", lines.join("\n"), text].filter(Boolean).join("\n\n");
 }
 
 export type TurnPreferences = {

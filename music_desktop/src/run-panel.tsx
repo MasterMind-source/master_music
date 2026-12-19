@@ -49,10 +49,10 @@ export function ExportDiagnostics({ id }: { id: string }) {
       setSaving(true);
       setNotice("");
       try {
-        if (await window.desktop.exportDiagnostics(id)) setNotice("已导出脱敏 JSON，不含对话、密钥、文件路径或原始日志。");
+        if (await window.desktop.exportDiagnostics(id)) setNotice("已导出诊断报告。对话、密钥、文件路径和原始日志均已排除。");
       } catch { setNotice("保存失败，请检查目标目录是否可写。"); }
       finally { setSaving(false); }
-    }}>导出脱敏诊断包</button>
+    }}>导出诊断报告</button>
     <small role="status">{notice}</small>
   </div>;
 }
@@ -77,21 +77,22 @@ export function RunPanel({ id, sync }: { id: string; sync?: SyncState }) {
       setOpen(true);
       dialog.current?.showModal();
       void refresh();
-    }}>运行记录{ledger?.gap && " · 有缺口"}</button>
+    }}>运行记录</button>
     <dialog className="run-panel" aria-label="运行记录" ref={dialog} onClose={event => { if (!event.currentTarget.open) setOpen(false); }}>
       {open && <>
         <header><h2>运行记录</h2><button aria-label="关闭运行记录" onClick={() => dialog.current?.close()}>×</button></header>
         <section className="resume-point">
-          <strong>最后安全续跑点</strong>
-          {sync?.diskReopenRequired ? "写入待核对，请先重新打开工程核盘" : point
-            ? (point.source === "disk" ? "引擎已核盘" : "工程保存回执") + " · r" + point.revision +
-              (point.engine === undefined ? "" : " / e" + point.engine)
-            : "暂无已确认的磁盘状态"}
+          <strong>保存状态</strong>
+          {sync?.diskReopenRequired ? "请重新打开工程，确认最近的改动是否已保存。" :
+            point ? "已确认工程保存。" : "暂未确认工程保存。"}
         </section>
-        <Budget active={!!sync?.activeTurnId} activity={sync?.activeActivity ?? sync?.lastTurnOutcome?.activity} />
-        {ledger?.gap && <p role="status">记录有缺口 · {ledger.gap} · {ledger.dropped} 次异常 · {ledger.degraded ? "记录已降级" : "已恢复记录"}</p>}
-        <details open className="run-timeline">
-          <summary>执行时间线 · 最近 {events?.length ?? 0} 条</summary>
+        {ledger?.gap && <p role="status">部分运行记录暂不可用。</p>}
+        <details className="run-timeline">
+          <summary>详情</summary>
+          {point && <p>{point.source === "disk" ? "已从磁盘确认" : "已收到保存确认"} · 工程 r{point.revision}
+            {point.engine !== undefined && ` / 引擎 e${point.engine}`}</p>}
+          <Budget active={!!sync?.activeTurnId} activity={sync?.activeActivity ?? sync?.lastTurnOutcome?.activity} />
+          {ledger?.gap && <p>记录缺口 · {ledger.gap} · {ledger.dropped} 次异常 · {ledger.degraded ? "记录已降级" : "已恢复记录"}</p>}
           <div className="run-key"><small>仅供排查 · r 工程 / e 引擎 · 最新在前</small>
             <button disabled={loading} onClick={refresh}>{loading ? "读取中…" : "刷新"}</button>
           </div>

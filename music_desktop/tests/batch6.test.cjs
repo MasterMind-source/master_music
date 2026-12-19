@@ -546,7 +546,7 @@ test(
     };
     await song();
     assert.equal((await call(id, "listenStatus")).auto, false);
-    await assert.rejects(start(), /盲测/);
+    await assert.rejects(start(), /完成音频检测/);
     await verify();
     await assert.rejects(start({ rounds: 3 }), /超限/);
     await assert.rejects(start({ consent: false }), /授权/);
@@ -625,7 +625,7 @@ test(
     pending.shift()();
     assert.equal((await done()).phase, "cancel");
     assert.equal((await call(id, "listenStatus")).auto, false);
-    await assert.rejects(start(), /盲测/);
+    await assert.rejects(start(), /完成音频检测/);
     await verify();
     await start();
     await wait(() => pending.length === 1);

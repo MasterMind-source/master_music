@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { divisions, durationTypes, prepareNotation, type KeyInput, type PreparedNote } from "./score-notation.ts";
 import { barBeat } from "./transport.ts";
 import type { ScoreGrid, SongMeta, Summary, Track } from "./desktop-types.ts";
 
@@ -7,7 +8,6 @@ type Part = Track & { notes: Note[] };
 type Section = { start_bar: number; end_bar: number; name: string };
 type Range = { start_bar: number; end_bar: number };
 type State = Summary & { session_id: string };
-const divisions = 1920; // engine ticks per quarter
 const eventLimit = 20000;
 const tooLarge = () => Error("曲谱事件超限，请缩短区间或减少音轨。");
 
@@ -98,145 +98,80 @@ function measures(timeline: Summary["timeline"], sections: readonly Section[], r
   }
   return bars;
 }
-type Bar = ReturnType<typeof measures>[number];
-type Chord = { start: number; end: number; pitches: number[] };
 
-function voices(part: Part, bars: Bar[], step: number) {
-  function snap(beat: number) {
-    let lo = 0, hi = bars.length;
-    while (lo + 1 < hi) {
-      const mid = (lo + hi) >> 1;
-      if (bars[mid].start <= beat) lo = mid;
-      else hi = mid;
-    }
-    const bar = bars[lo];
-    if (beat >= bar.end) return bar.tick + bar.size;
-    const local = Math.round((beat - bar.start) * divisions / step) * step;
-    return bar.tick + Math.max(0, Math.min(bar.size, local));
-  }
-  const last = bars.at(-1)!;
-  const limit = last.tick + last.size;
-  const chords = new Map<string, Chord>();
-  for (const n of part.notes) {
-    if (n.start >= last.end || n.start + n.length <= bars[0].start) continue;
-    const start = Math.min(snap(n.start), Math.max(last.tick, limit - step));
-    const snappedEnd = snap(n.start + n.length);
-    const end = snappedEnd > start ? snappedEnd : Math.min(limit, start + step);
-    const key = start + ":" + end;
-    const chord = chords.get(key) ?? { start, end, pitches: [] };
-    chord.pitches.push(n.pitch);
-    chords.set(key, chord);
-  }
-  const lanes: Chord[][] = [[]];
-  for (const chord of [...chords.values()].sort((a, b) => a.start - b.start || b.end - a.end)) {
-    let lane = lanes.find(v => !v.length || v.at(-1)!.end <= chord.start);
-    if (!lane) {
-      if (lanes.length >= 32) throw tooLarge();
-      lanes.push(lane = []);
-    }
-    chord.pitches.sort((a, b) => a - b);
-    lane.push(chord);
-  }
-  return lanes;
-}
-
-const types = ["whole", "half", "quarter", "eighth", "16th", "32nd", "64th", "128th", "256th", "512th"];
-const drumPositions = new Map([[35, "F3"], [36, "F3"], [37, "C4"], [38, "C4"], [39, "D4"], [40, "C4"],
-  [41, "A3"], [43, "B3"], [45, "D4"], [47, "E4"], [48, "F4"], [50, "G4"], [44, "D3"],
-  [42, "G4"], [46, "G4"], [49, "A4"], [51, "F4"]]);
-
-function pitchXml(pitch: number, drums: boolean, id: string) {
-  if (drums) {
-    const [step, octave] = drumPositions.get(pitch) ?? "E4";
-    return [`<unpitched><display-step>${step}</display-step><display-octave>${octave}</display-octave></unpitched>`,
-      `<instrument id="${id}-I${pitch}"/>`];
-  }
-  const key = pitch % 12, step = "CCDDEFFGGAAB"[key];
-  const alter = [1, 3, 6, 8, 10].includes(key) ? "<alter>1</alter>" : "";
-  return [`<pitch><step>${step}</step>${alter}<octave>${Math.floor(pitch / 12) - 1}</octave></pitch>`, ""];
+function pitchXml({ step, octave, alter }: PreparedNote, drums: boolean) {
+  if (drums) return `<unpitched><display-step>${step}</display-step><display-octave>${octave}</display-octave></unpitched>`;
+  return `<pitch><step>${step}</step>${alter ? `<alter>${alter}</alter>` : ""}<octave>${octave}</octave></pitch>`;
 }
 
 export function musicXML(state: Summary, parts: Part[], meta: SongMeta, sections: readonly Section[], range: Range,
-  grid: ScoreGrid = "1/16") {
-  const step = divisions * 4 / Number(grid.slice(2));
+  grid: ScoreGrid = "1/16", tonality: KeyInput = {}) {
   const bars = measures(state.timeline, sections, range);
+  const score = prepareNotation({ ...tonality, bars, parts, grid });
   const title = xml(state.name || "未命名曲目");
   const credits = (["composer", "lyricist", "arranger"] as const).map(key =>
     meta[key] ? `<creator type="${key}">${xml(meta[key])}</creator>` : "").join("");
-  let list = "", body = "", events = 0;
+  let list = "", body = "";
   for (const [index, part] of parts.entries()) {
     const id = "P" + (index + 1);
     const audio = part.kind === "audio" && !part.notes.length;
     const name = xml(part.name) + (audio ? " · 纯音频轨（无记谱音符）" : "");
-    const drums = part.sound_binding?.midi_channel === 9 || /^(gm\.drums|sf2\.b128\.)/.test(part.sound_binding?.preset_id ?? "") ||
-      [part.role_hint, part.role].some(role => role === "drums" || role === "percussion") ||
-      part.notes.some(n => n.channel === 9);
-    // MusicXML 3.1 octaves start at 0. Transpose the written part up an
-    // octave for MIDI 0–11 and restore the sounding pitch on playback.
-    const shift = part.notes.some(n => n.pitch < 12) && !drums;
-    if (shift && part.notes.some(n => n.pitch >= 120)) throw Error("音轨音域超出 MusicXML 3.1 八度范围。");
-    const low = part.notes.length && part.notes.reduce((s, n) => s + n.pitch, 0) / part.notes.length < 60;
-    const clef = drums ? "percussion" : low ? "F" : "G";
+    const plan = score.parts[index];
+    const drums = plan.staffSpecs[0].clef === "percussion";
+    const key = drums || score.key.key_unspecified ? ""
+      : `<key><fifths>${score.key.fifths}</fifths><mode>${score.key.mode}</mode></key>`;
+    const grand = plan.staves === 2;
+    const clefs = plan.staffSpecs.map(({ number, clef }) => {
+      const [sign, line] = { treble: ["G",2], bass: ["F",4], alto: ["C",3], percussion: ["percussion",3] }[clef];
+      return `<clef${grand ? ` number="${number}"` : ""}><sign>${sign}</sign><line>${line}</line></clef>`;
+    }).join("");
     const kit = drums ? [...new Set(part.notes.map(n => n.pitch))] : [];
     list += `<score-part id="${id}"><part-name>${name}</part-name>` +
       kit.map(p => `<score-instrument id="${id}-I${p}"><instrument-name>GM ${p}</instrument-name></score-instrument>`).join("") +
       kit.map(p => `<midi-instrument id="${id}-I${p}"><midi-channel>10</midi-channel><midi-unpitched>${p + 1}</midi-unpitched></midi-instrument>`).join("") +
       "</score-part>";
-    const lanes = voices(part, bars, step);
-    const cursors = lanes.map(() => 0);
     body += `<part id="${id}">`;
     for (const [i, bar] of bars.entries()) {
-      const { tick, size, numerator, denominator } = bar;
+      const { size, numerator, denominator } = bar;
       const prev = bars[i - 1];
       body += `<measure number="${bar.number}"${bar.partial ? ' implicit="yes"' : ""}>`;
       if (!prev || prev.numerator !== numerator || prev.denominator !== denominator) {
-        body += `<attributes><divisions>${divisions}</divisions><time><beats>${numerator}</beats><beat-type>${denominator}</beat-type></time>` +
-          `<clef><sign>${clef}</sign><line>${drums ? 3 : low ? 4 : 2}</line></clef>` +
-          (shift ? "<transpose><chromatic>0</chromatic><octave-change>-1</octave-change></transpose>" : "") + "</attributes>";
+        body += `<attributes><divisions>${divisions}</divisions>${prev ? "" : key}` +
+          `<time><beats>${numerator}</beats><beat-type>${denominator}</beat-type></time>` +
+          (grand ? "<staves>2</staves>" : "") + clefs +
+          (plan.writtenOctaves ? "<transpose><chromatic>0</chromatic><octave-change>-1</octave-change></transpose>" : "") + "</attributes>";
       }
       if (!index) body += bar.marks;
-      for (const [v, lane] of lanes.entries()) {
-        if (v && (!lane[cursors[v]] || lane[cursors[v]].start >= tick + size)) continue;
+      for (const [v, lane] of plan.measures[i].voices.entries()) {
         if (v) body += `<backup><duration>${size}</duration></backup>`;
-        let pos = 0, total = 0;
-        function fill(until: number, chord?: Chord) {
-          const beat = divisions * 4 / denominator;
-          while (pos < until) {
-            const fullRest = !chord && pos === 0 && until === size;
-            // Keep aligned halves and wholes intact. Split syncopations at the beat.
-            const aligned = pos % (2 * divisions) === 0 && until - pos >= 2 * divisions;
-            const available = aligned ? Math.min(until - pos, pos ? 2 * divisions : 4 * divisions)
-              : Math.min(until - pos, beat - pos % beat);
-            let k = types.findIndex((_, i) => divisions * 4 / 2 ** i <= available);
-            // Irregular meter changes may leave a sub-512th remainder.
-            if (k < 0) k = types.length - 1;
-            const base = divisions * 4 / 2 ** k;
-            const length = fullRest ? size : Math.min(available, base);
-            const ties = chord ? [chord.start < tick + pos && "stop", chord.end > tick + pos + length && "start"].filter(Boolean) : [];
-            for (const [j, pitch] of (chord?.pitches ?? [0]).entries()) {
-              if (++events > eventLimit * 2) throw tooLarge();
-              const [head, instrument] = chord ? pitchXml(pitch + (shift ? 12 : 0), drums, id) : [fullRest ? '<rest measure="yes"/>' : "<rest/>", ""];
-              body += "<note>" + (j ? "<chord/>" : "") + head + `<duration>${length}</duration>` +
-                ties.map(t => `<tie type="${t}"/>`).join("") + instrument + `<voice>${v + 1}</voice>` +
-                (fullRest ? "" : `<type>${types[k]}</type>`) +
-                (!fullRest && length !== base ? `<time-modification><actual-notes>${base}</actual-notes><normal-notes>${length}</normal-notes></time-modification>` : "") +
-                (drums && [42, 44, 46, 49, 51].includes(pitch) ? "<notehead>x</notehead>" : "") +
-                (ties.length ? "<notations>" + ties.map(t => `<tied type="${t}"/>`).join("") + "</notations>" : "") + "</note>";
-              if (!j) total += length;
-            }
-            pos += length;
+        let total = 0;
+        for (const event of lane.events) {
+          const { duration, type, dotted } = event;
+          const full = event.kind === "rest" && event.fullMeasure;
+          const base = 4 * divisions / 2 ** durationTypes.indexOf(type);
+          // Only truncated meter changes can leave a sub-512th remainder.
+          const remainder = !full && !dotted && duration !== base;
+          const ties: string[] = [];
+          if (event.kind === "chord") {
+            if (event.tieStop) ties.push("stop");
+            if (event.tieStart) ties.push("start");
           }
+          const tones = event.kind === "chord" ? event.notes : [null];
+          for (const [j, tone] of tones.entries()) {
+            const head = tone ? pitchXml(tone, drums) : full ? '<rest measure="yes"/>' : "<rest/>";
+            body += "<note>" + (j ? "<chord/>" : "") + head + `<duration>${duration}</duration>` +
+              ties.map(t => `<tie type="${t}"/>`).join("") +
+              (drums && tone ? `<instrument id="${id}-I${tone.pitch}"/>` : "") +
+              `<voice>${lane.voice}</voice>` + (full ? "" : `<type>${type}</type>`) + (dotted ? "<dot/>" : "") +
+              (tone?.accidental ? `<accidental>${tone.accidental}</accidental>` : "") +
+              (remainder ? `<time-modification><actual-notes>${base}</actual-notes><normal-notes>${duration}</normal-notes></time-modification>` : "") +
+              (drums && tone && [42, 44, 46, 49, 51].includes(tone.pitch) ? "<notehead>x</notehead>" : "") +
+              (grand ? `<staff>${lane.staff}</staff>` : "") +
+              (ties.length ? "<notations>" + ties.map(t => `<tied type="${t}"/>`).join("") + "</notations>" : "") + "</note>";
+          }
+          total += duration;
         }
-        while (cursors[v] < lane.length) {
-          const chord = lane[cursors[v]];
-          if (chord.start >= tick + size) break;
-          fill(chord.start - tick);
-          fill(Math.min(size, chord.end - tick), chord);
-          if (chord.end > tick + size) break;
-          cursors[v]++;
-        }
-        fill(size);
-        if (total !== size) throw Error(`score_duration_mismatch: ${id}/${bar.number}/${v + 1}`);
+        if (total !== size) throw Error(`score_duration_mismatch: ${id}/${bar.number}/${lane.staff}/${lane.voice}`);
       }
       body += "</measure>";
     }

@@ -224,7 +224,7 @@ function FactProfileCard({ profile }: { profile: ReferenceFactProfile }) {
       <summary>
         <span>客观事实画像</span>
         <small>
-          {profile.event_source === "transcription" ? "本地 AMT" : profile.event_source === "heuristic_transcription" ? "确定性草稿" : "基础信号"}
+          {profile.event_source === "transcription" ? "本地扒谱" : profile.event_source === "heuristic_transcription" ? "扒谱草稿" : "基础信号"}
           {stems.length ? ` · ${stems.length} 分轨信号` : ""}
           {roles.length ? ` · ${roles.length} 角色统计` : ""}
         </small>
@@ -622,7 +622,7 @@ export function ReferenceSetup({
         setListeningNote(result);
       }
     } catch {
-      if (activeTurn.current === turnId) setListeningError("独立听感分析失败，已保持纯事实模式。");
+      if (activeTurn.current === turnId) setListeningError("暂时无法生成听感笔记，仍可查看本地音频分析。");
     } finally {
       if (activeTurn.current === turnId) {
         activeTurn.current = undefined;
@@ -652,7 +652,7 @@ export function ReferenceSetup({
       });
       if (!alive.current) return;
       setCreatedSkill(saved);
-      setSkillMessage("已创建项目级参考 Skill（默认关闭，请审阅后启用）。");
+      setSkillMessage("已创建项目参考技能（默认关闭，请审阅后启用）。");
       const nextList = await window.desktop.skills.list(id);
       if (alive.current) onSkillsChanged?.(nextList);
     } catch (cause) {
@@ -674,7 +674,7 @@ export function ReferenceSetup({
       if (!alive.current) return;
       const updated = next.find(item => item.id === createdSkill.id);
       setCreatedSkill(prev => prev ? { ...prev, mode: updated?.mode ?? "auto" } : prev);
-      setSkillMessage(midi ? "已启用并固定 MIDI 参考 Skill。" : "已启用该项目级参考 Skill（自动按需加载）。");
+      setSkillMessage(midi ? "已启用并固定 MIDI 参考技能。" : "已启用该项目参考技能（自动按需加载）。");
       onSkillsChanged?.(next);
     } catch (cause) {
       if (alive.current) setSkillError(String(cause).replace(/^Error: /, ""));
@@ -1023,12 +1023,12 @@ export function ReferenceSetup({
 
           {!readOnly && canGenerateSkill && <section className="reference-card" aria-label="生成项目级参考风格技能">
             <div className="reference-card-head">
-              <span>项目级参考 Skill</span>
-              <small>离线事实画像{listeningNote ? " + 独立听感笔记" : ""} · 默认关闭</small>
+              <span>项目参考技能</span>
+              <small>本地音频分析{listeningNote ? " + 听感笔记" : ""} · 默认关闭</small>
             </div>
             <div className="reference-player-actions">
               <button type="button" disabled={skillBusy || draftStale} onClick={() => void handleGenerateSkill()}>
-                {skillBusy ? "正在生成草稿…" : "生成项目级参考 Skill"}
+                {skillBusy ? "正在生成草稿…" : "生成项目参考技能"}
               </button>
               {createdSkill && createdSkill.mode === "off" && (
                 <button type="button" disabled={skillBusy} onClick={() => void enableCreatedSkill()}>
@@ -1054,15 +1054,15 @@ export function ReferenceSetup({
       )}
 
       {reading?.reference_id && !readOnly && (
-        <details className="reference-card" aria-label="独立无工具听感笔记">
+        <details className="reference-card" aria-label="听感笔记">
           <summary>
-            <span>独立原音听感笔记</span>
-            <small>{audioStatus?.mode === "native-audio" ? "已验证可用" : "纯事实模式"}</small>
+            <span>听感笔记</span>
+            <small>{audioStatus?.mode === "native-audio" ? "已就绪" : "本地音频分析"}</small>
           </summary>
           <div className="reference-card-body">
             {audioStatus?.mode !== "native-audio" ? (
               <small>
-                当前端点未开启或未通过真实音频听辨验证，自动保持纯事实模式（可在「设置 → 模型连接」测试音频听辨）。
+                可在「设置 → 模型连接」完成音频检测后使用听感笔记。你仍可查看本地音频分析。
               </small>
             ) : (
               <>
@@ -1070,7 +1070,7 @@ export function ReferenceSetup({
                   <label>听审对象<select value={listeningTarget} disabled={listeningBusy}
                     onChange={event => setListeningTarget(event.currentTarget.value as "reference" | "render")}>
                     <option value="reference">参考曲当前片段</option>
-                    <option value="render">当前工程试听区渲染（第 {renderRange[0]}–{renderRange[1]} 小节）</option>
+                    <option value="render">当前工程试听片段（第 {renderRange[0]}–{renderRange[1]} 小节）</option>
                   </select></label>
                 )}
                 <label className="reference-tempo-toggle">
@@ -1080,12 +1080,12 @@ export function ReferenceSetup({
                     disabled={listeningBusy}
                     onChange={event => setListeningConsent(event.currentTarget.checked)}
                   />
-                  <span>同意向 {audioStatus.destination} 发送{render ? "渲染片段" : "参考原音"} {clipRange?.start}–{clipRange?.end} 秒。
-                    去除元数据，MP3 或紧凑 WAV，仅在 413/415 时换格式重试，最多 2 次，累计 ≤2 MiB。</span>
+                  <span>同意向 {audioStatus.destination} 发送{render ? "工程试听片段" : "参考原音"} {clipRange?.start}–{clipRange?.end} 秒。
+                    片段会去除文件附带的信息。服务拒绝片段大小或格式时会换格式重试，最多发送 2 次，合计不超过 2 MiB。</span>
                 </label>
                 <div className="reference-player-actions">
                   <button type="button" disabled={listeningBusy || !listeningConsent} onClick={() => void handleListeningNote()}>
-                    {listeningBusy ? "正在生成听感笔记…" : "生成独立听感笔记"}
+                    {listeningBusy ? "正在生成听感笔记…" : "生成听感笔记"}
                   </button>
                   {listeningBusy && (
                     <button type="button" onClick={() => void window.desktop.cancelListeningNote(id, listeningTurnId)}>
@@ -1106,7 +1106,7 @@ export function ReferenceSetup({
                     </button>
                   )}
                   {listeningNote.usage?.totalTokens !== undefined && (
-                    <small>独立用量 {listeningNote.usage.totalTokens} tokens</small>
+                    <small>听感笔记用量 {listeningNote.usage.totalTokens} tokens</small>
                   )}
                 </div>
               </div>

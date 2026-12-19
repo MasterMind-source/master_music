@@ -43,7 +43,9 @@ function validate(xml, sizes) {
         assert.ok(Number.isInteger(voice) && voice > 0 && Number.isInteger(duration) && duration > 0);
         assert.deepEqual(all(n,"tie").map(t => t.getAttribute("type")), all(n,"tied").map(t => t.getAttribute("type")));
         if (all(n, "chord").length) continue;
-        sums.set(voice, (sums.get(voice) || 0) + duration);
+        const staff = +(first(n, "staff") || 1);
+        const lane = staff + ":" + voice;
+        sums.set(lane, (sums.get(lane) || 0) + duration);
         cursor += duration;
       }
       assert.equal(cursor, capacity);
@@ -221,6 +223,20 @@ test("notation t06 preserves all 386 piano attacks on both staves, spells D mino
     const score = prepareNotation({ ...input, ...dMinor, grid });
     assert.equal(score.key.fifths, -1);
     checkPerformance(score, input);
+    const xml = musicXML(project, project.tracks, {}, [], { ...scope, end_bar: 36 }, grid, dMinor);
+    const root = validate(xml, input.bars.map(b => b.size / divisions));
+    assert.equal(first(root, "fifths"), "-1");
+    assert.equal(first(root, "mode"), "minor");
+    assert.equal(first(root, "staves"), "2");
+    assert.deepEqual(all(root, "clef").map(c => [c.getAttribute("number"), first(c, "sign")]), [["1","G"],["2","F"]]);
+    for (const m of all(root, "measure")) {
+      assert.ok(all(m, "backup").length);
+      assert.deepEqual([...new Set(all(m, "note").map(n => first(n, "staff")))], ["1","2"]);
+    }
+    const hits = pitchedAttacks(root);
+    assert.equal(hits.length, 386);
+    assert.equal(hits.filter(n => first(n,"step") === "B" && first(n,"alter") === "-1").length, 48);
+    assert.equal(hits.filter(n => first(n,"step") === "C" && first(n,"alter") === "1").length, 19);
     const [p] = score.parts;
     assert.equal(p.staves, 2);
     assert.deepEqual(p.staffSpecs.map(s => s.clef), ["treble", "bass"]);
@@ -239,7 +255,9 @@ test("notation t06 preserves all 386 piano attacks on both staves, spells D mino
 
 test("notation t01 and t10 select treble for low-average guitars and keep ensemble voices intact", async () => {
   for (const [id, count, guitars] of [["t01", 3282, ["清音吉他", "节奏吉他"]], ["t10", 930, ["指弹木吉他"]]]) {
-    const { input } = await showcase(id);
+    const { input, project } = await showcase(id);
+    const xml = musicXML(project, input.parts, {}, [], { ...scope, end_bar: input.bars.length });
+    const root = validate(xml, input.bars.map(b => b.size / divisions));
     const score = prepareNotation(input);
     assert.equal(input.parts.flatMap(p => p.notes).length, count);
     checkPerformance(score, input);
@@ -249,6 +267,14 @@ test("notation t01 and t10 select treble for low-average guitars and keep ensemb
       assert.ok(notes.reduce((sum, n) => sum + n.pitch, 0) / notes.length < 60);
       assert.deepEqual(named(name).staffSpecs, [{ number: 1, clef: "treble" }]);
       assert.equal(named(name).writtenOctaves, 1);
+      const guitar = all(root, "part")[input.parts.findIndex(t => t.name === name)];
+      assert.equal(first(guitar, "sign"), "G");
+      assert.equal(first(guitar, "octave-change"), "-1");
+    }
+    if (id === "t10") {
+      const viola = all(root, "part")[input.parts.findIndex(t => t.name === "中提琴")];
+      assert.equal(first(viola, "sign"), "C");
+      assert.equal(first(viola, "line"), "3");
     }
     assert.equal(named(id === "t01" ? "鼓组" : "轻打击乐").staffSpecs[0].clef, "percussion");
     assert.equal(named(id === "t01" ? "贝斯" : "大提琴").staffSpecs[0].clef, "bass");
@@ -334,5 +360,51 @@ test("notation jointly quantizes onset and length, preserves short attacks and s
     assert.deepEqual(hits.map(e => e.notes.map(n => n.sourceIndex)), [[0], [1], [2]]);
     assert.ok(hits[0].tick < hits[1].tick && hits[1].tick < hits[2].tick);
     assert.equal(hits[2].tick + hits[2].duration, 4 * divisions);
+  }
+});
+
+function pitchedAttacks(root) {
+  return all(root, "note").filter(n => all(n, "pitch").length &&
+    !all(n, "tie").some(t => t.getAttribute("type") === "stop"));
+}
+
+test("MusicXML key input controls signatures and accidental recall without assuming a key", () => {
+  const notes = [70,71,71,70,61,60,71,71].map((pitch, i) => note(pitch, i * .5, .5));
+  notes.push(note(71, 4, 1));
+  const exportKey = key => musicXML(state, [{ ...part, notes }], {}, [], { ...scope, end_bar: 2 }, undefined, key);
+  const root = validate(exportKey(dMinor), [4,4]);
+  assert.deepEqual(pitchedAttacks(root).map(n => first(n,"accidental")),
+    [undefined, "natural", undefined, "flat", "sharp", "natural", "natural", undefined, "natural"]);
+  assert.match(exportKey({ key: "Bb", mode: "major" }), /<fifths>-2<\/fifths>/);
+  assert.match(exportKey({ key: "F#", mode: "minor" }), /<fifths>3<\/fifths>/);
+  assert.match(exportKey({ key: "C", mode: "major" }), /<fifths>0<\/fifths>/);
+  for (const key of [undefined, { ...dMinor, key_unspecified: true }, { key: "D" }]) {
+    assert.doesNotMatch(exportKey(key), /<key>|<fifths>/);
+    assert.equal(exportKey(key), exportKey(undefined));
+  }
+});
+
+test("MusicXML keeps rapid repeated pitches distinct even at the end of the selected bar", () => {
+  const notes = [0,.02,.04,3.94,3.96,3.98].map(start => note(60, start, .02));
+  for (const grid of ["1/8", "1/16", "1/32"]) {
+    const xml = musicXML(state, [{ ...part, notes }], {}, [], scope, grid);
+    const root = validate(xml, [4]);
+    assert.equal(pitchedAttacks(root).length, notes.length);
+    assert.equal(all(root, "chord").length + all(root, "backup").length, 0);
+  }
+});
+
+test("MusicXML spells dotted values and ties at 4/4 midpoint, compound beats and barlines", () => {
+  for (const [numerator, denominator, notes, expected] of [
+    [4,4, [note(60,1,2), note(62,4,1.5)], [["quarter",false,"start"],["quarter",false,"stop"],["quarter",true,""]]],
+    [6,8, [note(60,0,1.5), note(62,2.5,2.5)], [["quarter",true,""],["eighth",false,"start"],
+      ["quarter",true,"stop,start"],["eighth",false,"stop"]]],
+  ]) {
+    const xml = musicXML({ ...state, timeline: { bpm: 90, numerator, denominator } },
+      [{ ...part, notes }], {}, [], { ...scope, end_bar: 2 });
+    const root = validate(xml, Array(2).fill(numerator * 4 / denominator));
+    assert.doesNotMatch(xml, /time-modification/);
+    assert.deepEqual(all(root, "pitch").map(({ parentNode: n }) =>
+      [first(n,"type"), !!all(n,"dot").length, all(n,"tie").map(t => t.getAttribute("type")).join(",")]), expected);
   }
 });

@@ -1,10 +1,11 @@
 import { useTheme, canvasColors, trackShades } from "./theme";
-import { SafeExport, safeCopy, verifiedCopy, type SafeCopy } from "./safe-export";
+import { safeCopy, verifiedCopy, type SafeCopy } from "./safe-export";
+import { ExportModal } from "./export-modal";
 import { Mixer } from "./mixer";
 import { MixPreview, matchGain, type MixSide, type useMixOptimization } from "./mix-optimization";
 import { useMemo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { barAt, barBeat, beatSeconds, secondsBeat, visibleBarlines } from "./transport";
-import { scoreGrids, type ScoreGrid } from "./desktop-types";
+import type { ScoreGrid } from "./desktop-types";
 import type {
   AuditionLoudnessReading,
   BassComparison,
@@ -30,6 +31,14 @@ import type { ReferenceSetup } from "./reference-setup";
 import { Icon } from "./ui-icon";
 import type { EditorSelection, MusicInvariantsView, TimelineLocation } from "./sync-types";
 type Lane = { track: Track; clips: Clip[]; regions: Region[] };
+type ExportRequest = {
+  format: ExportFormat;
+  range: [number, number];
+  trackIds?: string[];
+  packageAudio?: AudioPreset;
+  grid?: ScoreGrid;
+  safe?: SafeCopy;
+};
 type ArrangementPick = { explicit?: true; track: string; clip?: string; region?: string };
 type Step = Record<string, unknown>;
 type Snap = "bar" | "beat" | "quarter" | "off";
@@ -286,11 +295,13 @@ export function Arranger({
   const failedAudition = useRef<
     { trackId?: string; range: [number, number] } | undefined
   >(undefined);
-  const failedExport = useRef<
-    { format: ExportFormat; range: [number, number]; trackIds?: string[] } | undefined
-  >(undefined);
+  const failedExport = useRef<ExportRequest | undefined>(undefined);
   const [missing, setMissing] = useState<Track[]>([]);
-  const [missingSource, setMissingSource] = useState<"audition" | "export">("audition");
+  const exportTrigger = useRef<HTMLButtonElement>(null);
+  const exportLock = useRef(false);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [exportMessage, setExportMessage] = useState("");
+  const [exportMissing, setExportMissing] = useState<Track[]>([]);
   const [grid, setGrid] = useState<ScoreGrid>("1/16");
   const [packageAudio, setPackageAudio] = useState<AudioPreset>("wav");
   const [copy, setCopy] = useState<SafeCopy>();
@@ -298,7 +309,6 @@ export function Arranger({
   const [exporting, setExporting] = useState(false);
   const [multiTracks, setMultiTracks] = useState<string[]>([]);
   const [multiAnchor, setMultiAnchor] = useState<string>();
-  const [exportTracks, setExportTracks] = useState<string[] | null>(null);
   const [volume, setVolume] = useState(0.8);
   const [position, setPosition] = useState({ time: 0, duration: 0 });
   const audioFailure = (error: unknown) =>
@@ -315,7 +325,6 @@ export function Arranger({
     );
     const blocked = unbound.some((t) => t.missing_dependency || t.note_count > 0);
     setMissing(blocked ? unbound : []);
-    if (blocked) setMissingSource("audition");
     return !blocked;
   }
   async function preflightExport(format: ExportFormat, trackIds?: string[]) {
@@ -323,11 +332,11 @@ export function Arranger({
     const idSet = trackIds ? new Set(trackIds) : undefined;
     const selected = idSet ? tracks.filter((t) => idSet.has(t.track_id)) : tracks;
     if (!selected.length) {
-      setError("请至少选择 1 条音轨后再导出。");
+      setExportMessage("请至少选择 1 条音轨后再导出。");
       return false;
     }
     if ((format === "midi" || format === "daw") && !selected.some((t) => t.kind === "midi")) {
-      setError(format === "daw" ? "纯音频选区无法导出 DAW 包，请改用 WAV 分轨导出。" : "所选音轨中没有 MIDI 轨，无法导出 MIDI。");
+      setExportMessage(format === "daw" ? "纯音频选区无法导出 DAW 包，请改用 WAV 分轨导出。" : "所选音轨中没有 MIDI 轨，无法导出 MIDI。");
       return false;
     }
     let relevant: Track[];
@@ -342,31 +351,21 @@ export function Arranger({
     const unbound = relevant.filter(
       (t) => t.kind === "midi" && (t.missing_dependency || (!t.sound_binding && t.note_count > 0)),
     );
-    setMissing(unbound);
-    if (unbound.length) {
-      setMissingSource("export");
-      return false;
-    }
-    return true;
+    setExportMissing(unbound);
+    return unbound.length === 0;
   }
-  async function runExport(
-    format: ExportFormat,
-    range: [number, number] = transport.range,
-    trackIds?: string[],
-    recover = false,
-    safe?: SafeCopy,
-  ) {
-    if (exporting) return;
+  async function runExport(request: ExportRequest, recover = false) {
+    if (exportLock.current || busy || rendering) return;
+    const { format, range, trackIds, safe } = request;
+    exportLock.current = true;
     if (!safe) setCopy(undefined);
-    failedExport.current = { format, range, trackIds };
+    failedExport.current = request;
     setExporting(true);
-    setError("");
+    setExportMessage("");
+    setExportMissing([]);
     try {
-      if (recover) {
-        const targets = missing.filter((t) =>
-          !trackIds || trackIds.includes(t.track_id),
-        );
-        for (const target of targets) {
+      if (recover && !safe) {
+        for (const target of exportMissing) {
           const latest = await window.desktop.summary(id);
           const liveTrack = latest.tracks.find(
             (t) => t.track_id === target.track_id && t.kind === "midi" && !t.sound_binding,
@@ -388,8 +387,7 @@ export function Arranger({
         format,
         range[0] - 1,
         range[1],
-        trackIds, jobId, format === "package" ? packageAudio : undefined,
-        ["musicxml", "pdf", "package"].includes(format) ? grid : undefined, safe?.trim,
+        trackIds, jobId, request.packageAudio, request.grid, safe?.trim,
       );
       if (alive.current && r) {
         const mixNote = r.mix
@@ -400,22 +398,27 @@ export function Arranger({
               : ""
           : "";
         const rate = r.resample ? `（MP3 已降采样 ${r.resample.from / 1000} → ${r.resample.to / 1000} kHz）` : "";
-        setError(safe ? verifiedCopy(r) : `已导出 ${r.count} 个文件到 ${r.folder}${rate}${mixNote}`);
-        setCopy(safe ? undefined : safeCopy(r, r.copyRange?.revision ?? rev, format === "package" ? packageAudio : format,
+        setExportMessage(safe ? verifiedCopy(r) : `已导出 ${r.count} 个文件到 ${r.folder}${rate}${mixNote}`);
+        setCopy(safe ? undefined : safeCopy(r, r.copyRange?.revision ?? rev, request.packageAudio ?? format,
           r.copyRange ? [r.copyRange.start_bar + 1, r.copyRange.end_bar] : range, trackIds));
-        setMissing([]);
+      } else if (alive.current) {
+        setExportMessage("导出已取消。");
       }
     } catch (e) {
       if (alive.current) {
-        setError(String(e));
+        setExportMessage(String(e));
         if (recover) await refresh().catch(() => {});
         if (recover || String(e).includes("instrument_missing")) {
           await preflightExport(format, trackIds).catch(() => {});
         }
       }
     } finally {
+      exportLock.current = false;
       if (alive.current) { setExportId(undefined); setExporting(false); }
     }
+  }
+  function retryExport(bindDefaults = false) {
+    if (failedExport.current) void runExport(failedExport.current, bindDefaults);
   }
   async function renderRange(
     recover = false,
@@ -447,7 +450,7 @@ export function Arranger({
       const [a, b] = range;
       const result = await window.desktop.renderUrl(id, a - 1, b, trackId);
       if (expectedRevision !== undefined && result.revision !== expectedRevision)
-        throw Error("结果卡修订已过期，请重新试听当前工程。");
+        throw Error("工程已更新，请重新试听当前版本。");
       if (alive.current) {
         setPosition({ time: 0, duration: 0 });
         setPlayback({
@@ -599,11 +602,6 @@ export function Arranger({
     setTimeline(s.timeline);
     const surviving = new Set(rows.map((r) => r.track.track_id));
     setMultiTracks((prev) => {
-      const next = prev.filter((trackId) => surviving.has(trackId));
-      return next.length === prev.length ? prev : next;
-    });
-    setExportTracks((prev) => {
-      if (prev === null) return null;
       const next = prev.filter((trackId) => surviving.has(trackId));
       return next.length === prev.length ? prev : next;
     });
@@ -1312,7 +1310,7 @@ export function Arranger({
     if (!playRequest || !timeline || rendering || busy) return;
     onPlayRequestHandled();
     if (rev !== playRequest.revision) {
-      setError("结果卡修订已过期，请重新试听当前工程。");
+      setError("工程已更新，请重新试听当前版本。");
       return;
     }
     audio.current?.pause();
@@ -1639,6 +1637,7 @@ export function Arranger({
     const keys = (e: KeyboardEvent) => {
       const target =
         e.target instanceof Element ? e.target : document.activeElement;
+      if (target?.closest(".project-sidebar,.window-bar")) return;
       if (
         e.key === "Escape" &&
         !e.isComposing &&
@@ -1885,21 +1884,12 @@ export function Arranger({
           onClick={() => { setPopover(undefined); onMixer(!mixer); }}>
           调音台
         </button>
-        <small>
-          {rendering
-            ? "渲染中"
-            : (playback
-                ? (side ? (side === "before" ? "A 优化前" : "B 优化后") : playback.variant === "original" ? "原版 A" : playback.variant === "candidate" ? "候选 B" : playback.trackId
-                    ? `单轨「${playback.trackName ?? playback.trackId}」`
-                    : "主混音") +
-                  " r" +
-                  playback.revision +
-                  " · "
-                : "") +
-              "工程 r" +
-              rev +
-              (current ? "" : " · 需重新渲染")}
-        </small>
+        {(rendering || playback) && <span className="transport-playback-state" role="status">
+          {rendering ? "正在渲染" : !current ? "试听待刷新" :
+            side ? (side === "before" ? "优化前" : "优化后") :
+            playback?.variant === "original" ? "原版" : playback?.variant === "candidate" ? "候选" :
+            playback?.trackName || "主混音"}
+        </span>}
         {rendering && (
           <button onClick={() => window.desktop.cancelPreview(id)}>
             取消渲染
@@ -2270,21 +2260,13 @@ export function Arranger({
         </div>
         <button onClick={fitSong}>缩放全曲</button>
         <button onClick={onAdd}>＋ 音轨</button>
-        {exportId ? <button onClick={() => void window.desktop.cancelExport(id, exportId).catch(e => setError(String(e)))}>
-          取消导出
-        </button> : <button
-          aria-expanded={menu === "export"}
+        <button ref={exportTrigger} type="button" aria-haspopup="dialog" aria-expanded={exportOpen}
           onClick={() => {
-            if (menu === "export") {
-              setMenu("");
-            } else {
-              setExportTracks(multiTracks.length > 0 ? multiTracks : null);
-              setMenu("export");
-            }
-          }}
-        >
-          导出
-        </button>}
+            setMenu("");
+            setPopover(undefined);
+            setClipMenu(undefined);
+            setExportOpen(true);
+          }}>导出</button>
       </div>
       {bassComparison && (
         <div className="playback-strip bass-comparison" role="group" aria-label="贝斯候选对比">
@@ -2349,9 +2331,6 @@ export function Arranger({
           ? <button onClick={() => void window.desktop.cancelSamples(id)}>取消导入</button>
           : <button onClick={() => setSamples([])}>收起结果</button>}
       </div>}
-      {copy && copy.revision === rev && <SafeExport copy={copy} busy={exporting || busy}
-        close={() => setCopy(undefined)}
-        confirm={request => void runExport(request.format, request.range, request.trackIds, false, request)}/>}
       {(error || needsBinding || velocityStatus || bassStatus) && (
         <div className="transport-status" role="status">
           {error && <div>{error}</div>}
@@ -2364,183 +2343,51 @@ export function Arranger({
           {needsBinding && !missingSounds.length && (
             <div>
               未绑定音色 · {unbound.map((t) => t.name).join("、")}{" "}
-              <button
-                disabled={rendering || exporting || busy}
-                onClick={() => {
-                  if (missingSource === "export" && failedExport.current) {
-                    const req = failedExport.current;
-                    void runExport(req.format, req.range, req.trackIds, true);
-                  } else {
-                    void renderRange(
-                      true,
-                      failedAudition.current?.trackId,
-                      failedAudition.current?.range,
-                    );
-                  }
-                }}
-              >
-                {missingSource === "export" ? "自动绑定缺失音轨并导出" : "自动绑定默认音色并试听"}
-              </button>
+              <button disabled={rendering || busy} onClick={() => {
+                void renderRange(true, failedAudition.current?.trackId, failedAudition.current?.range);
+              }}>自动绑定默认音色并试听</button>
             </div>
           )}
         </div>
       )}
-      {menu === "export" && (() => {
-        const allIds = lanes.map((l) => l.track.track_id);
-        const activeExportIds = exportTracks === null
-          ? allIds
-          : allIds.filter((trackId) => exportTracks.includes(trackId));
-        const activeExportSet = new Set(activeExportIds);
-        const allSelected = allIds.length > 0 && activeExportIds.length === allIds.length;
-        const submitTrackIds = allSelected ? undefined : activeExportIds;
-        const toggleExportTrack = (trackId: string, shiftKey: boolean) => {
-          if (shiftKey && multiAnchor) {
-            const a = allIds.indexOf(multiAnchor);
-            const b = allIds.indexOf(trackId);
-            if (a >= 0 && b >= 0) {
-              const rangeIds = allIds.slice(Math.min(a, b), Math.max(a, b) + 1);
-              setExportTracks(rangeIds);
-              setMultiTracks(rangeIds);
-              return;
-            }
-          }
-          const next = activeExportSet.has(trackId)
-            ? activeExportIds.filter((tid) => tid !== trackId)
-            : allIds.filter((tid) => activeExportSet.has(tid) || tid === trackId);
-          setExportTracks(next.length === allIds.length ? null : next);
-          setMultiTracks(next);
-          setMultiAnchor(trackId);
-        };
-        return (
-          <div className="actions export-actions" role="group" aria-label="工程导出">
-            <div className="export-header-row">
-              <small>
-                音频、曲谱及 DAW 交接 · {barSpan(transport.range[0] - 1, transport.range[1])} ·{" "}
-                {allSelected
-                  ? `全部 ${allIds.length} 轨`
-                  : `已选 ${activeExportIds.length} / ${allIds.length} 轨`}
-              </small>
-              <div className="export-scope-buttons">
-                <button
-                  type="button"
-                  disabled={exporting || allSelected}
-                  onClick={() => {
-                    setExportTracks(null);
-                    setMultiTracks([]);
-                  }}
-                >
-                  全选
-                </button>
-                <button
-                  type="button"
-                  disabled={exporting || !pick?.track}
-                  onClick={() => {
-                    if (!pick?.track) return;
-                    setExportTracks([pick.track]);
-                    setMultiTracks([pick.track]);
-                    setMultiAnchor(pick.track);
-                  }}
-                >
-                  仅当前轨
-                </button>
-                <button
-                  type="button"
-                  disabled={exporting || activeExportIds.length === 0}
-                  onClick={() => {
-                    setExportTracks([]);
-                    setMultiTracks([]);
-                  }}
-                >
-                  清空
-                </button>
-              </div>
-            </div>
-            {lanes.length > 0 && (
-              <div className="export-track-list" role="group" aria-label="选择导出音轨">
-                {lanes.map(({ track: t }) => {
-                  const checked = activeExportSet.has(t.track_id);
-                  return (
-                    <label
-                      key={t.track_id}
-                      className="export-track-chip"
-                      data-checked={checked}
-                      onClick={(e) => {
-                        if (e.shiftKey || e.ctrlKey || e.metaKey) {
-                          e.preventDefault();
-                          toggleExportTrack(t.track_id, e.shiftKey);
-                        }
-                      }}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        disabled={exporting}
-                        onChange={() => toggleExportTrack(t.track_id, false)}
-                      />
-                      <span>{t.name}</span>
-                      {t.kind === "audio" && <small>音频</small>}
-                    </label>
-                  );
-                })}
-              </div>
-            )}
-            <div className="export-format-buttons">
-              {(
-                [
-                  ["wav", "导出 WAV"],
-                  ["flac", "导出 FLAC"],
-                  ["mp3", "导出 MP3"],
-                  ["m4a", "导出 M4A"],
-                  ["midi", "导出整曲 MIDI"],
-                  ["stems", "导出分轨"],
-                  ["daw", "导出 DAW 交接包"],
-                ] as const
-              ).map(([format, label]) => (
-                <button
-                  key={format}
-                  disabled={busy || exporting || activeExportIds.length === 0}
-                  onClick={() => {
-                    setMenu("");
-                    void runExport(format, transport.range, submitTrackIds, false);
-                  }}
-                >
-                  {label}
-                </button>
-              ))}
-              {activeExportIds.length === 0 && (
-                <small role="status">请至少选择 1 条音轨</small>
-              )}
-            </div>
-            <div className="export-format-buttons">
-              <label>曲谱量化（含资料包） <select value={grid} disabled={exporting}
-                onChange={e => setGrid(e.target.value as ScoreGrid)}>
-                {scoreGrids.map(g => <option key={g}>{g}</option>)}
-              </select></label>
-              {(["musicxml", "pdf"] as const).map(format =>
-                <button key={format} disabled={busy || exporting || !activeExportIds.length}
-                  onClick={() => { setMenu(""); void runExport(format, transport.range, submitTrackIds); }}>
-                  {format === "pdf" ? "导出 PDF 曲谱" : "导出 MusicXML"}
-                </button>)}
-            </div>
-            <div className="export-format-buttons">
-              <small>整曲 · 全部音轨</small>
-              <select aria-label="资料包主混音格式" value={packageAudio} disabled={exporting}
-                onChange={e => setPackageAudio(e.target.value as AudioPreset)}>
-                <option value="wav">WAV float32</option>
-                <option value="flac">FLAC 24-bit</option>
-                <option value="mp3">MP3 320k</option>
-                <option value="m4a">M4A AAC 256k</option>
-              </select>
-              <button disabled={busy || exporting || !allIds.length} onClick={() => {
-                setMenu(""); void runExport("package");
-              }}>导出作品资料包</button>
-              <button disabled={busy || exporting || !allIds.length} onClick={() => {
-                setMenu(""); void runExport("markdown");
-              }}>导出歌曲简介</button>
-            </div>
-          </div>
-        );
-      })()}
+      {exportOpen && <ExportModal
+        tracks={lanes.map(lane => lane.track)}
+        currentTrack={pick?.track}
+        initialTracks={multiTracks.length ? multiTracks : pick?.explicit ? [pick.track] : null}
+        scope={barSpan(transport.range[0] - 1, transport.range[1])}
+        grid={grid}
+        setGrid={setGrid}
+        packageAudio={packageAudio}
+        setPackageAudio={setPackageAudio}
+        busy={busy || rendering}
+        exporting={exporting}
+        message={exportMessage}
+        missing={exportMissing}
+        retry={failedExport.current ? () => retryExport() : undefined}
+        bindAndRetry={failedExport.current && !failedExport.current.safe && exportMissing.length &&
+          exportMissing.every(track => !track.sound_binding)
+          ? () => retryExport(true) : undefined}
+        copy={copy?.revision === rev ? copy : undefined}
+        confirmCopy={safe => void runExport({ format: safe.format, range: safe.range, trackIds: safe.trackIds, safe })}
+        dismissCopy={() => setCopy(undefined)}
+        cancel={exportId ? () => void window.desktop.cancelExport(id, exportId).catch(error => {
+          if (alive.current) setExportMessage(String(error));
+        }) : undefined}
+        close={() => {
+          if (exportLock.current) return;
+          setExportOpen(false);
+          requestAnimationFrame(() => {
+            const trigger = exportTrigger.current;
+            if (trigger?.getClientRects().length) trigger.focus();
+            else document.querySelector<HTMLButtonElement>(".window-bar button[aria-keyshortcuts='Control+Shift+E Meta+Shift+E']")?.focus();
+          });
+        }}
+        submit={(format, trackIds) => void runExport({
+          format, range: transport.range, trackIds,
+          packageAudio: format === "package" ? packageAudio : undefined,
+          grid: format === "musicxml" || format === "pdf" || format === "package" ? grid : undefined,
+        })}
+      />}
       {!!(invariants?.sections.length || lockedScopes?.length || lanes.length) && (
         <div
           className="section-lock-bar"
@@ -2578,7 +2425,7 @@ export function Arranger({
           </button>
           {lockedScopes?.map((lock) => {
             const target = lock.target === "all" ? "全部音轨" :
-              lanes.find(({ track }) => track.track_id === lock.target)?.track.name ?? lock.target;
+              lanes.find(({ track }) => track.track_id === lock.target)?.track.name ?? "锁定音轨";
             const label = `${target} · ${barSpan(lock.start_bar, lock.end_bar)}`;
             return (
               <button
@@ -2804,7 +2651,6 @@ export function Arranger({
                   setMultiTracks(next);
                   setMultiAnchor(t.track_id);
                   if (nextSet.has(t.track_id)) choose(t.track_id);
-                  if (menu === "export") setExportTracks(next.length === allIds.length ? null : next);
                   return;
                 }
                 if (e.shiftKey) {
@@ -2817,7 +2663,6 @@ export function Arranger({
                     setMultiTracks(rangeIds);
                     if (!multiAnchor) setMultiAnchor(anchorId);
                     choose(t.track_id);
-                    if (menu === "export") setExportTracks(rangeIds.length === allIds.length ? null : rangeIds);
                     return;
                   }
                 }

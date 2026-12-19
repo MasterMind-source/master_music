@@ -231,14 +231,14 @@ export function ResourceSettings({
   async function runAmtSetup() {
     setAmtBusy(true);
     setAmtError("");
-    setAmtMessage("正在初始化与校验本地 AMT 模型目录…");
+    setAmtMessage("正在准备本地扒谱…");
     try {
       const next = await window.desktop.setupAmtRuntime(id);
       if (next) {
         setAmtStatus(next);
-        setAmtMessage("本地 AMT 模型目录已完成校验并就绪。");
+        setAmtMessage("本地扒谱已就绪。");
       } else {
-        setAmtMessage("已取消本地 AMT 初始化。");
+        setAmtMessage("已取消准备本地扒谱。");
       }
     } catch (cause) {
       setAmtMessage("");
@@ -547,27 +547,28 @@ export function ResourceSettings({
             ))}
           </select>
           <p>{REPLY_STYLES[style].description}</p>
-          <h3>故障排查</h3>
-          <ExportDiagnostics id={id} />
-          <h3>工具调用</h3>
-          <label className="ptc-setting">
-            <input
-              type="checkbox"
-              role="switch"
-              checked={ptc}
-              onChange={(e) => setPtc(e.target.checked)}
-            />{" "}
-            程序化工具调用（PTC）
-          </label>
-          <p>
-            允许助手用程序连续查询、筛选或编辑当前工程。沿用本轮编辑权限。设置对之后提交的消息生效，已提交或排队的消息保留原设置。
-          </p>
+          <details>
+            <summary>更多设置</summary>
+            <h3>故障排查</h3>
+            <ExportDiagnostics id={id} />
+            <label className="ptc-setting">
+              <input type="checkbox" role="switch" checked={ptc}
+                onChange={e => setPtc(e.target.checked)} /> 允许助手批量处理工程
+            </label>
+            <p>助手可连续查看、筛选或编辑工程，沿用本轮编辑权限。设置从下一条提交的消息开始生效。</p>
+          </details>
           <h3>听审与优化</h3>
           <label className="ptc-setting">
             <input type="checkbox" role="switch" checked={autoListen} disabled={!autoListen && (!listenVerified || listenUnavailable)}
               onChange={e=>setAutoListen(e.target.checked)} /> 完整编曲后自动听审 1 轮
           </label>
-          <p>{listenVerified?"仅限当前任务和本次应用会话。需要引擎支持分组撤销，且发声音轨无缺失音源。连接变更时自动关闭。":"请先在模型连接中通过音频盲测。未验证时不会发送工程音频。"}</p>
+          <p>{listenVerified
+            ? "仅在本次使用应用期间对当前对话生效。更改模型连接后会自动关闭。"
+            : "请先在模型连接中完成音频检测。检测通过前，工程音频会留在本机。"}</p>
+          {listenVerified && <details>
+            <summary>详情</summary>
+            <p>自动听审需要工程支持一键撤销整轮优化，且参与播放的音轨均有可用音源。</p>
+          </details>}
           <h3>任务完成提醒</h3>
           <div className="notification-settings">
             <label className="ptc-setting">
@@ -592,22 +593,14 @@ export function ResourceSettings({
           <p>
             长程编曲或扒谱任务成功完成时触发轻提示音，并在窗口未聚焦时发送系统通知；暂停、失败或恢复历史时不会重复打扰。
           </p>
-          <h3>本地音频扒谱（AMT）引擎</h3>
+          <h3>本地音频扒谱</h3>
           <section className="amt-status-card" aria-label="本地音频扒谱状态">
             <div className="amt-status-head">
               <div>
                 <strong>
-                  {amtStatus?.device === "cuda"
-                    ? "NVIDIA CUDA 加速就绪"
-                    : amtStatus?.device === "cpu"
-                      ? "CPU 本地模式"
-                      : "未配置本地神经模型（回退离线草稿）"}
+                  {amtStatus?.device === "cuda" || amtStatus?.device === "cpu" ? "本地扒谱可用"
+                    : amtStatus ? "可生成离线扒谱草稿" : "正在查看本地扒谱状态…"}
                 </strong>
-                <small>
-                  {amtStatus
-                    ? `Python：${amtStatus.python ? "已检测" : "未配置"} · 模型目录：${amtStatus.modelDir ? "已挂载" : "未挂载"} · 已校验 ${Object.keys(amtStatus.loadedTrustedWeights).length} 个可信权重`
-                    : "正在检查本机 AMT 运行环境…"}
-                </small>
               </div>
               <div className="amt-status-actions">
                 <button type="button" disabled={amtBusy} onClick={() => void refreshAmt()}>
@@ -615,18 +608,24 @@ export function ResourceSettings({
                 </button>
                 {amtBusy ? (
                   <button type="button" onClick={() => void window.desktop.cancelAmtSetup(id)}>
-                    取消初始化
+                    取消准备
                   </button>
                 ) : (
                   <button type="button" className="settings-primary" onClick={() => void runAmtSetup()}>
-                    一键初始化本地 AMT
+                    准备本地扒谱
                   </button>
                 )}
               </div>
             </div>
-            {!!amtStatus?.providers.length && (
+            {amtMessage && <small role="status">{amtMessage}</small>}
+            {amtError && <p className="settings-error" role="alert">暂时无法准备本地扒谱，请查看详情后重试。</p>}
+            {(amtStatus || amtError) && <details>
+              <summary>详情</summary>
+              {amtError && <p>{amtError}</p>}
+              {amtStatus && <small>Python：{amtStatus.python ? "已检测" : "未配置"} · 模型目录：
+                {amtStatus.modelDir ? "已挂载" : "未挂载"} · 已校验 {Object.keys(amtStatus.loadedTrustedWeights).length} 个可信权重</small>}
               <div className="amt-provider-chips" aria-label="可用扒谱引擎">
-                {amtStatus.providers.map((item) => (
+                {amtStatus?.providers.map((item) => (
                   <span
                     key={item.id}
                     className={`skill-chip ${item.available ? "skill-chip-strong" : "skill-chip-muted"}`}
@@ -637,9 +636,7 @@ export function ResourceSettings({
                   </span>
                 ))}
               </div>
-            )}
-            {amtMessage && <small role="status">{amtMessage}</small>}
-            {amtError && <p className="settings-error" role="alert">{amtError}</p>}
+            </details>}
           </section>
         </>
       )}

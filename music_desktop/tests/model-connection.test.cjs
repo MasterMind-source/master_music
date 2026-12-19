@@ -5,6 +5,19 @@ const os = require("node:os");
 const path = require("node:path");
 const { modelConnection } = require("../dist/model-connection");
 
+test("listening and model settings copy avoids blind-test wording", async () => {
+  const files = [
+    "model-settings.tsx", "provider-model-editor.tsx", "model-popover.tsx",
+    "listen-controls.tsx", "listen-lease.ts", "native-audio.ts",
+    "reference-setup.tsx", "resource-settings.tsx", "turn-activity.tsx",
+    "run-panel.tsx", "project-ipc.ts",
+  ];
+  for (const file of files) {
+    const source = await fs.readFile(path.join(__dirname, "../src", file), "utf8");
+    assert.doesNotMatch(source, /盲测/u, file);
+  }
+});
+
 test("composition model labels leave Astra on its automatic effort", () => {
   const { modelRoleHint, availableEfforts } = require("../dist/composer-options.js");
   const astra = modelRoleHint("gpt-6.3-astra");

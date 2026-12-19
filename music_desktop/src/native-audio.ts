@@ -19,14 +19,14 @@ export const AUDIO_MAX_SECONDS = 120;
 const SOURCE_MAX_BYTES = 256 * 1024 * 1024;
 const NOTE_MAX_BYTES = 4096;
 const errors = {
-  payload_too_large: "音频请求超过端点大小限制，已降级为纯事实模式。",
-  unsupported_audio_format: "端点或本机解码器不支持此音频格式，已降级为纯事实模式。",
-  capability_disabled: "当前端点未启用原生音频，已使用纯事实模式。",
-  invalid_grant: "音频授权无效、已使用或已过期，已使用纯事实模式。",
-  encode_cap_exceeded: "音频超出编码限制，已使用纯事实模式。",
-  aborted: "音频操作已取消，已使用纯事实模式。",
-  understanding_unverified: "端点未通过真实音频听辨验证，已使用纯事实模式。",
-  request_failed: "音频操作失败，已降级为纯事实模式。",
+  payload_too_large: "片段超过模型服务的大小限制，仍可查看本地音频分析。",
+  unsupported_audio_format: "暂时无法读取这种音频格式，请试试其他格式。",
+  capability_disabled: "当前模型的直接听音功能未开启，仍可使用本地音频分析。",
+  invalid_grant: "本次试听授权不可用，请重新授权。",
+  encode_cap_exceeded: "片段超出可处理的范围，请缩短后重试。",
+  aborted: "音频分析已取消。",
+  understanding_unverified: "模型尚未通过音频检测，仍可使用本地音频分析。",
+  request_failed: "暂时无法分析音频，请检查模型连接后重试。",
 } as const;
 type AudioCode = keyof typeof errors;
 export class AudioError extends Error {

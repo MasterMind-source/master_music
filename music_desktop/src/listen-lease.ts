@@ -42,20 +42,20 @@ export class ListenRefineLease {
   cancel() {
     if (this.settled || this.controller.signal.aborted) return;
     this.controller.abort();
-    const message = this.phase === "commit" ? "已停止等待提交，请重新打开工程核对磁盘状态。" : "听审已取消。";
+    const message = this.phase === "commit" ? "已停止等待，请重新打开工程确认优化是否已保存。" : "听审已取消。";
     this.phase = "cancel";
     this.update(false, { message });
   }
 }
 
 function failureMessage(reason: string, phase: Phase) {
-  if (/stale|invalid_txn_id|session_generation|history_group/.test(reason)) return "工程已变化，本次候选已丢弃。";
+  if (/stale|invalid_txn_id|session_generation|history_group/.test(reason)) return "工程已变化，本次优化未应用。";
   if (/invalid_grant|understanding_unverified|capability_disabled/.test(reason))
-    return "音频授权失效、超限或未通过盲测，请检查模型连接。";
+    return "音频连接受限，请检查模型连接和试听授权后重试。";
   if (/missing_dependency|缺失音源/.test(reason)) return "请先更换、重连或静音缺失音源的轨道。";
-  if (/locked_scope/.test(reason)) return "优化涉及锁定区域，候选已丢弃。";
-  if (/recovery_required|commit_unconfirmed/.test(reason)) return "提交结果待核对，请重新打开工程。";
-  if (/分组撤销|candidate_unavailable/.test(reason)) return "当前引擎不支持分组撤销。";
-  if (phase === "listen") return "听审失败或诊断格式不合法，未应用修改。";
+  if (/locked_scope/.test(reason)) return "优化涉及已锁定的部分，本次修改未应用。";
+  if (/recovery_required|commit_unconfirmed/.test(reason)) return "请重新打开工程，确认优化是否已保存。";
+  if (/分组撤销|candidate_unavailable/.test(reason)) return "当前工程无法一键撤销整轮修改，听审优化暂不可用。";
+  if (phase === "listen") return "本次听审未完成，工程未应用修改。";
   return "优化未完成，请检查工程和模型连接。";
 }

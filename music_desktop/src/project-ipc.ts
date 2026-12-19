@@ -304,7 +304,7 @@ export function installProjects(
     if (closing || deleting.has(id) || deleted.has(id) || sessions.get(id) !== entry) throw Error("会话已关闭");
     const status = audio.status(config);
     if (!status.verified || options?.consent !== true || options.targetEndpoint !== status.endpointKey)
-      throw Error("请先在模型连接中通过音频盲测并授权本次听审");
+      throw Error("请先在模型连接中完成音频检测，并授权本次听审");
     if (leases.has(id) || entry.busyChat || audioJobs.has(id)) throw Error("当前任务正在运行，请稍后再试");
     roundLimit(auto, options.rounds);
     if (!Number.isSafeInteger(options.revision) || typeof options.note !== "string" || options.note.length > 500)
@@ -1410,7 +1410,7 @@ export function installProjects(
       }
       const status = audio.status(model.config);
       if (op === "listenStatus") return { ...status, auto: automatic.get(id) === status.endpointKey };
-      if (!status.verified || args[1] !== status.endpointKey) throw Error("请先完成音频盲测");
+      if (!status.verified || args[1] !== status.endpointKey) throw Error("请先完成音频检测");
       automatic.set(id, status.endpointKey);
       return;
     }
