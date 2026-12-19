@@ -1,7 +1,7 @@
 import { readTheme, themeBackground } from "./preferences";
 import { lifecycle } from "./lifecycle";
 import { installProjects } from "./project-ipc";
-import { app, BrowserWindow, protocol, session } from "electron";
+import { app, BrowserWindow, Menu, protocol, session } from "electron";
 import { existsSync } from "node:fs";
 import path from "node:path";
 
@@ -19,6 +19,31 @@ lifecycle("desktop", "start");
 process.on("exit", code => lifecycle("desktop", "exit", { code }));
 let shutdown: ReturnType<typeof installProjects> | undefined;
 const uiFile = path.join(__dirname, "ui", "index.html");
+
+function installApplicationMenu() {
+  Menu.setApplicationMenu(Menu.buildFromTemplate([
+    ...(process.platform === "darwin" ? [{ role: "appMenu" as const }] : []),
+    { role: "fileMenu" },
+    {
+      role: "editMenu",
+      submenu: [
+        { role: "undo" },
+        { role: "redo" },
+        { type: "separator" },
+        { role: "cut" },
+        { role: "copy" },
+        { role: "paste" },
+        { role: "pasteAndMatchStyle" },
+        { role: "delete" },
+        { type: "separator" },
+        { role: "selectAll" },
+      ],
+    },
+    { role: "viewMenu" },
+    { role: "windowMenu" },
+  ]));
+}
+
 const openWorkbench = async () => {
   const icon = app.isPackaged
     ? path.join(process.resourcesPath, "runtime", "master_music_logo.png")
@@ -44,6 +69,17 @@ const openWorkbench = async () => {
     },
   });
   current = win;
+  win.webContents.on("context-menu", (_event, { isEditable, selectionText, editFlags }) => {
+    if (!isEditable && !selectionText) return;
+    const menu = Menu.buildFromTemplate(isEditable ? [
+      { role: "cut", enabled: editFlags.canCut },
+      { role: "copy", enabled: editFlags.canCopy },
+      { role: "paste", enabled: editFlags.canPaste },
+      { type: "separator" },
+      { role: "selectAll", enabled: editFlags.canSelectAll },
+    ] : [{ role: "copy" }]);
+    menu.popup({ window: win });
+  });
   win.on("close", () => lifecycle("window", "closing"));
   win.webContents.on("did-finish-load", () => lifecycle("renderer", "ready", { child: win.webContents.getOSProcessId() }));
   win.webContents.on("did-start-navigation", details => {
@@ -85,6 +121,7 @@ else {
   app.on("second-instance", showWorkbench);
   app.on("activate", showWorkbench);
   app.whenReady().then(() => {
+    installApplicationMenu();
     shutdown = installProjects(() => current, uiFile);
     session.defaultSession.setPermissionRequestHandler(
       (_wc, _permission, callback) => callback(false),

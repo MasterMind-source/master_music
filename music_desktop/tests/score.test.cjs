@@ -5,6 +5,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { musicXML, scoreParts } = require("../src/score.ts");
 const { scorePages } = require("../src/score-pages.ts");
+const { divisions, prepareNotation, keyContext, spellPitch, staffPlan } = require("../src/score-notation.ts");
 const { withScore } = require("./fixtures/score-project.cjs");
 const temp = require("./fixtures/temp-directory.cjs");
 
@@ -151,4 +152,187 @@ test("MusicXML exports all eight 潮汐来信 tracks and 146 bars of 节拍练�
     assert.equal((await task.summary()).revision, state.revision);
     console.log(name, count, "bars", starts.length, "notes");
   });
+});
+
+const dMinor = { key: "D", mode: "minor" };
+
+function regularBars(count, numerator = 4, denominator = 4) {
+  const beats = numerator * 4 / denominator;
+  return Array.from({ length: count }, (_, i) => ({
+    number: i + 1, numerator, denominator, start: i * beats, end: (i + 1) * beats,
+    tick: i * beats * divisions, size: beats * divisions,
+  }));
+}
+
+// These tracked showcase projects contain only legacy notes and constant meters.
+// The project file has no key. Supply the known tonality separately, as the exporter will.
+async function showcase(id) {
+  const file = path.join(__dirname, "../../examples/v024-showcase", id, "project.mproj.json");
+  const project = JSON.parse(await fs.readFile(file, "utf8"));
+  const { numerator, denominator } = project.timeline;
+  const end = Math.max(...project.tracks.flatMap(t => t.notes.map(n => n.start + n.length)));
+  const bars = regularBars(Math.ceil(end * denominator / (4 * numerator)), numerator, denominator);
+  return { project, input: { parts: project.tracks, bars } };
+}
+
+function prepared(notes, options = {}) {
+  return prepareNotation({ parts: [{ ...part, notes }], bars: regularBars(1), ...options }).parts[0];
+}
+
+function chords(p) {
+  return p.measures.flatMap(m => m.voices.flatMap(v => v.events.filter(e => e.kind === "chord")));
+}
+
+function checkPerformance(score, input) {
+  assert.equal(score.parts.length, input.parts.length);
+  for (const [i, p] of score.parts.entries()) {
+    const source = input.parts[i].notes;
+    const starts = [];
+    assert.equal(p.measures.length, input.bars.length);
+    for (const [j, m] of p.measures.entries()) {
+      assert.equal(new Set(m.voices.map(v => v.staff)).size, p.staves);
+      for (const v of m.voices) {
+        let tick = 0;
+        for (const e of v.events) {
+          assert.equal(e.tick, tick);
+          assert.ok(Number.isInteger(e.duration) && e.duration > 0);
+          tick += e.duration;
+          if (e.kind === "rest") continue;
+          assert.equal(new Set(e.notes.map(n => n.pitch)).size, e.notes.length);
+          for (const n of e.notes) {
+            assert.equal(n.pitch, source[n.sourceIndex].pitch);
+            if (!e.tieStop) starts.push(n.sourceIndex);
+          }
+        }
+        assert.equal(tick, input.bars[j].size);
+      }
+    }
+    assert.deepEqual(starts.sort((a,b) => a - b), source.map((_, index) => index));
+  }
+}
+
+test("notation t06 preserves all 386 piano attacks on both staves, spells D minor and leaves the project intact", async () => {
+  const { project, input } = await showcase("t06");
+  const before = structuredClone(project);
+  const pitches = input.parts[0].notes.map(n => n.pitch);
+  assert.deepEqual([input.parts.length, input.bars.length, pitches.length, Math.min(...pitches), Math.max(...pitches)],
+    [1, 36, 386, 31, 82]);
+  for (const grid of ["1/8", "1/16", "1/32"]) {
+    const score = prepareNotation({ ...input, ...dMinor, grid });
+    assert.equal(score.key.fifths, -1);
+    checkPerformance(score, input);
+    const [p] = score.parts;
+    assert.equal(p.staves, 2);
+    assert.deepEqual(p.staffSpecs.map(s => s.clef), ["treble", "bass"]);
+    const attacks = chords(p).filter(e => !e.tieStop).flatMap(e => e.notes);
+    assert.equal(attacks.filter(n => n.step === "B" && n.alter === -1).length, 48);
+    assert.equal(attacks.filter(n => n.step === "C" && n.alter === 1).length, 19);
+    for (const v of p.measures.flatMap(m => m.voices)) {
+      for (const e of v.events) {
+        if (e.kind === "chord") assert.ok(e.notes.every(n => (n.pitch < 60 ? 2 : 1) === v.staff));
+        if (grid === "1/16" && e.kind === "rest") assert.notEqual(e.type, "32nd");
+      }
+    }
+  }
+  assert.deepEqual(project, before);
+});
+
+test("notation t01 and t10 select treble for low-average guitars and keep ensemble voices intact", async () => {
+  for (const [id, count, guitars] of [["t01", 3282, ["清音吉他", "节奏吉他"]], ["t10", 930, ["指弹木吉他"]]]) {
+    const { input } = await showcase(id);
+    const score = prepareNotation(input);
+    assert.equal(input.parts.flatMap(p => p.notes).length, count);
+    checkPerformance(score, input);
+    const named = name => score.parts.find(p => p.name === name);
+    for (const name of guitars) {
+      const { notes } = input.parts.find(p => p.name === name);
+      assert.ok(notes.reduce((sum, n) => sum + n.pitch, 0) / notes.length < 60);
+      assert.deepEqual(named(name).staffSpecs, [{ number: 1, clef: "treble" }]);
+      assert.equal(named(name).writtenOctaves, 1);
+    }
+    assert.equal(named(id === "t01" ? "鼓组" : "轻打击乐").staffSpecs[0].clef, "percussion");
+    assert.equal(named(id === "t01" ? "贝斯" : "大提琴").staffSpecs[0].clef, "bass");
+  }
+  const low = { name: "低音", notes: [note(40, 0, 1)] };
+  assert.equal(staffPlan(low).staffSpecs[0].clef, "bass");
+  assert.equal(staffPlan({ ...low, sound_binding: { preset_id: "gm.steel_guitar" } }).staffSpecs[0].clef, "treble");
+  const drums = prepared([note(42, 0, 1, 9)], dMinor);
+  assert.equal(drums.staffSpecs[0].clef, "percussion");
+  assert.deepEqual(chords(drums)[0].notes[0], { pitch: 42, sourceIndex: 0, step: "G", octave: 4, alter: 0 });
+});
+
+test("notation distinguishes absent or unspecified keys from explicit major and minor signatures", () => {
+  for (const key of [{}, { ...dMinor, key_unspecified: true }, { key: "D" }, { key: "?", mode: "major" }]) {
+    const score = prepareNotation({ parts: [part], bars: regularBars(1), ...key });
+    assert.deepEqual(score.key, { key_unspecified: true, fifths: null });
+    assert.deepEqual(spellPitch(70, score.key), { step: "A", alter: 1, octave: 4 });
+  }
+  for (const [key, mode, fifths, step, alter] of [
+    ["D", "minor", -1, "B", -1], ["Bb", "major", -2, "B", -1],
+    ["F#", "minor", 3, "A", 1], ["C", "major", 0, "A", 1],
+  ]) {
+    const context = keyContext({ key, mode });
+    assert.deepEqual(context, { key_unspecified: false, key, mode, fifths });
+    assert.deepEqual(spellPitch(70, context), { step, alter, octave: 4 });
+  }
+  assert.deepEqual(spellPitch(65, keyContext({ key: "F#", mode: "minor" })), { step: "E", alter: 1, octave: 4 });
+});
+
+test("notation remembers naturals across voices by octave, resets at barlines and skips ties", () => {
+  const p = prepared([note(70,0,.5), note(71,.5,1.5), note(71,1,.25), note(83,1.5,.5),
+    note(70,2,.5), note(71,3,1.5), note(71,4.5,.5), note(67,0,1)], { bars: regularBars(2), ...dMinor });
+  const voiceOf = index => p.measures[0].voices.find(v =>
+    v.events.some(e => e.kind === "chord" && e.notes.some(n => n.sourceIndex === index))).voice;
+  assert.notEqual(voiceOf(1), voiceOf(2));
+  const starts = chords(p).filter(e => !e.tieStop).flatMap(e => e.notes).sort((a,b) => a.sourceIndex - b.sourceIndex);
+  assert.deepEqual(starts.map(n => n.accidental), [undefined, "natural", undefined, "natural", "flat", "natural", "natural", undefined]);
+  const continuation = chords(p).find(e => e.tieStop && e.notes[0].sourceIndex === 5);
+  assert.equal(continuation.notes[0].accidental, undefined);
+});
+
+test("notation groups 6/8 in dotted quarters and ties a syncopation across beats and bars", () => {
+  const bars = regularBars(2, 6, 8);
+  const p = prepared([note(60,0,1.5), note(62,2.5,2.5)], { bars });
+  assert.equal(p.measures[0].groupTicks, divisions * 1.5);
+  assert.deepEqual(chords(p).map(e => [e.tick / divisions, e.type, e.dotted, e.tieStop, e.tieStart]), [
+    [0, "quarter", true, false, false], [2.5, "eighth", false, false, true],
+    [0, "quarter", true, true, true], [1.5, "eighth", false, true, false],
+  ]);
+  const silent = prepared([note(64,1.5,1.5)], { bars });
+  assert.equal(silent.measures[0].voices[0].events[0].dotted, true);
+  assert.equal(silent.measures[1].voices[0].events[0].fullMeasure, true);
+});
+
+test("notation keeps aligned 4/4 lengths, exposes the midpoint and clips to a partial bar", () => {
+  const p = prepared([note(60,0,4), note(62,5,2), note(64,8,1.5)], { bars: regularBars(3) });
+  assert.deepEqual(chords(p).map(e => [e.type, e.dotted, e.tieStop, e.tieStart]), [
+    ["whole", false, false, false], ["quarter", false, false, true],
+    ["quarter", false, true, false], ["quarter", true, false, false],
+  ]);
+  const bars = [{ ...regularBars(1)[0], number: 2, start: 4, end: 5.5, size: 1.5 * divisions }];
+  const clipped = prepared([note(50,0,1), note(60,3,4), note(70,5.5,1)], { bars });
+  assert.deepEqual(chords(clipped).map(e => [e.notes[0].sourceIndex, e.duration / divisions, e.tieStart, e.tieStop]),
+    [[1, 1.5, false, false]]);
+});
+
+test("notation jointly quantizes onset and length, preserves short attacks and separates rapid repeats from chords", () => {
+  // Snapping .11 and .66 independently would turn the .55-beat note into .75.
+  const notes = [note(60,.06,.04), note(64,0,.1), note(60,0,.05), note(67,.11,.55), note(69,1,.25)];
+  const before = structuredClone(notes);
+  const p = prepared(notes);
+  const starts = chords(p).filter(e => !e.tieStop);
+  const repeats = starts.filter(e => e.notes.some(n => n.pitch === 60)).sort((a,b) => a.tick - b.tick);
+  assert.deepEqual(repeats.map(e => [e.tick / divisions, e.notes.find(n => n.pitch === 60).sourceIndex]), [[0, 2], [.125, 0]]);
+  assert.deepEqual(repeats[0].notes.map(n => n.pitch), [60,64]);
+  assert.ok(repeats[0].duration <= repeats[1].tick);
+  assert.equal(starts.find(e => e.notes[0].pitch === 67).duration, divisions / 2);
+  assert.equal(starts.find(e => e.notes[0].pitch === 69).duration, divisions / 4);
+  assert.deepEqual(notes, before);
+  const tail = [3.94, 3.96, 3.98].map(start => note(72, start, .02));
+  for (const grid of ["1/8", "1/16", "1/32"]) {
+    const hits = chords(prepared(tail, { grid })).filter(e => !e.tieStop);
+    assert.deepEqual(hits.map(e => e.notes.map(n => n.sourceIndex)), [[0], [1], [2]]);
+    assert.ok(hits[0].tick < hits[1].tick && hits[1].tick < hits[2].tick);
+    assert.equal(hits[2].tick + hits[2].duration, 4 * divisions);
+  }
 });
