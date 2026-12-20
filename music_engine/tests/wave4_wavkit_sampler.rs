@@ -27,7 +27,7 @@ fn read(path: &Path) -> Vec<[f32; 2]> {
     assert_eq!(reader.spec().channels, 2);
     let samples: Vec<_> = reader.samples::<f32>().map(Result::unwrap).collect();
     assert!(samples.iter().all(|s| s.is_finite() && s.abs() < 1.));
-    samples.chunks_exact(2).map(|f| [f[0], f[1]]).collect()
+    samples.as_chunks::<2>().0.to_vec()
 }
 
 fn kit(path: &Path, zones: Value) {

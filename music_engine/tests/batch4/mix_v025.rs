@@ -261,7 +261,7 @@ fn automated_sends_and_master_are_sample_aligned_with_pdc_and_two_eqs() {
     };
     let full = render(&mut c, 0);
     let gain = |db: f64| 10f64.powf(db / 20.);
-    for (i, s) in full.chunks_exact(2).enumerate() {
+    for (i, s) in full.as_chunks::<2>().0.iter().enumerate() {
         let send_db = match i {
             0..1200 => -12.,
             1200..3600 => -6. * (i - 1200) as f64 / 2400.,
@@ -453,11 +453,11 @@ fn automation_validation_lock_propagation_and_history() {
     let r = locked(&mut c, automation.clone(), &free);
     assert_eq!(r["status"], "succeeded", "{r}");
     assert_eq!(dump(&mut c)["minimum_app_version"], "0.2.5");
-    let mut rev = r["result"]["revision"].as_u64().unwrap();
-    for (action, expected) in [("undo", Value::Null), ("redo", json!("0.2.5"))] {
+    let revision = r["result"]["revision"].as_u64().unwrap();
+    let actions = [("undo", Value::Null), ("redo", json!("0.2.5"))];
+    for (rev, (action, expected)) in (revision..).zip(actions) {
         c.ok(json!({"op":"desktop_edit","action":action,"track_id":"master","expected_revision":rev}));
         assert_eq!(dump(&mut c)["minimum_app_version"], expected);
-        rev += 1;
     }
     edit(
         &mut c,

@@ -230,7 +230,9 @@ fn changed_sf2_preset_is_revalidated_and_unrelated_missing_pack_does_not_block_r
     let phdr = riff_chunk(&bytes, pdta, b"phdr");
     let bank = &mut bytes[phdr];
     let piano = bank
-        .chunks_exact_mut(38)
+        .as_chunks_mut::<38>()
+        .0
+        .iter_mut()
         .find(|header| header[20..24] == [0; 4])
         .unwrap();
     piano[22..24].copy_from_slice(&16383u16.to_le_bytes());

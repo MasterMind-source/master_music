@@ -127,9 +127,9 @@ impl Mixer {
         writers: &mut [audio_io::Wav<'_>],
         pos: usize,
         len: usize,
-        start: usize,
-        end: usize,
+        output: std::ops::Range<usize>,
     ) -> Res<()> {
+        let std::ops::Range { start, end } = output;
         for (i, n) in self.graph.nodes.iter().enumerate() {
             let (prev, rest) = self.states.split_at_mut(i);
             let Some(state) = &mut rest[0] else { continue };

@@ -538,8 +538,7 @@ impl SamplerSynth {
                         tails.push(old);
                     }
                     voices.push(Voice::new(
-                        i,
-                        zone,
+                        (i, zone),
                         note,
                         channel,
                         elapsed,

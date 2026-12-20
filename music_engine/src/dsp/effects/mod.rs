@@ -905,7 +905,7 @@ mod modern_tests {
             for hz in [stop, pass] {
                 let mut s = tone(hz);
                 let input = power(&s);
-                Chain::build(&[e.clone()], 48000, true)
+                Chain::build(std::slice::from_ref(&e), 48000, true)
                     .process(&mut s)
                     .unwrap();
                 if hz == stop {

@@ -123,8 +123,7 @@ pub(super) struct Voice {
 
 impl Voice {
     pub fn new(
-        index: usize,
-        zone: &SampleZone,
+        (index, zone): (usize, &SampleZone),
         note: Instance,
         channel: u8,
         elapsed: usize,

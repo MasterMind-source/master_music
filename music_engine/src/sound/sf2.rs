@@ -206,7 +206,9 @@ mod tests {
 
     fn generator_offset(bytes: &[u8], table: std::ops::Range<usize>, opcode: u16) -> usize {
         let index = bytes[table.clone()]
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .position(|entry| entry[..2] == opcode.to_le_bytes())
             .unwrap();
         table.start + index * 4

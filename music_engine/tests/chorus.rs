@@ -60,5 +60,9 @@ fn chorus_validates_edits_and_saved_projects_and_renders_a_stereo_tail() {
         .map(Result::unwrap)
         .collect();
     assert_eq!(pcm.len(), (1 + tail as usize) * 2);
-    assert!(pcm.chunks_exact(2).any(|s| (s[0] - s[1]).abs() > 0.05));
+    assert!(pcm
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .any(|s| (s[0] - s[1]).abs() > 0.05));
 }

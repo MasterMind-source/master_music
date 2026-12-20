@@ -249,18 +249,12 @@ impl Target {
         }
     }
 
-    pub(super) fn finish_backup(&self, backup: Option<PathBuf>, restore: bool) {
+    pub(super) fn finish_backup(&self, backup: Option<PathBuf>, restore: bool) -> io::Result<()> {
         match (restore, backup) {
-            (true, Some(path)) => {
-                let _ = fs::rename(path, &self.path);
-            }
-            (true, None) => {
-                let _ = fs::remove_file(&self.path);
-            }
-            (false, Some(path)) => {
-                let _ = fs::remove_file(path);
-            }
-            (false, None) => (),
+            (true, Some(path)) => fs::rename(path, &self.path),
+            (true, None) => fs::remove_file(&self.path),
+            (false, Some(path)) => fs::remove_file(path),
+            (false, None) => Ok(()),
         }
     }
 

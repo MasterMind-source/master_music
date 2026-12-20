@@ -234,6 +234,33 @@ fn smf1_roundtrip_tempo_meter_tracks_banks_notes_cc_and_deterministic_order() {
         .ends_with(".tmp")));
 }
 #[test]
+fn subframe_sf2_notes_release_like_one_frame_notes() {
+    let d = tempfile::tempdir().unwrap();
+    let mut c = Client::new(d.path());
+    c.create();
+    let flute = |id: &str, length| {
+        json!({"track_id":id,"sound":{"sound_id":"sf2.fluidr3_gm","preset_id":"gm.flute"},
+               "notes":[note(69,0.,length)]})
+    };
+    for schema in ["1.0", "2.0"] {
+        // At 120 BPM and 48 kHz the first length rounds to zero frames.
+        c.ok(json!({"op":"project_apply","project":{
+            "schema_version":schema,"sample_rate":48000,"timeline":{"bpm":120},
+            "tracks":[flute("short",0.00001),flute("single",1. / 24000.),flute("held",2.)]
+        }}));
+        c.ok(json!({"op":"render_bundle","out_dir":"out","track_ids":"all","end_samples":48000}));
+        let short = samples(&d.path().join("out/short.wav"));
+        let single = samples(&d.path().join("out/single.wav"));
+        let held = samples(&d.path().join("out/held.wav"));
+        assert!(short.iter().any(|v| *v != 0.));
+        assert!(short == single, "subframe note differs in schema {schema}");
+        let tail = 36_000 * 2;
+        assert!(held[tail..].iter().any(|v| v.abs() > 1e-4));
+        assert!(short[tail..].iter().all(|v| v.abs() < 1e-6));
+    }
+}
+
+#[test]
 fn preview_custom_phrase_metrics_and_legacy_probe() {
     let d = tempfile::tempdir().unwrap();
     let mut c = Client::new(d.path());

@@ -159,7 +159,7 @@ impl Meter {
                 self.power += self.filters[1].step(ch, v).powi(2);
             }
             self.samples += 1;
-            if self.samples % self.interval == 0 {
+            if self.samples.is_multiple_of(self.interval) {
                 let i = self.samples / self.interval;
                 self.history.rotate_left(1);
                 self.history[29] = self.power / self.interval as f64;
@@ -170,7 +170,7 @@ impl Meter {
                         self.momentary.push(e);
                     }
                 }
-                if i >= 30 && i % 10 == 0 {
+                if i >= 30 && i.is_multiple_of(10) {
                     let e = self.history.iter().sum::<f64>() / 30.;
                     if e > 0. && lu(e) >= -70. {
                         self.short.push(e);

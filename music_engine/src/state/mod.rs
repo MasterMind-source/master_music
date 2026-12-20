@@ -54,13 +54,18 @@ pub fn hash(data: &[u8]) -> String {
     format!("{:x}", Sha256::digest(data))
 }
 pub fn unique() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    // Persisted IDs can outlive the process and its PID. The counter also
+    // distinguishes calls when the clock repeats or predates the epoch.
     format!(
-        "{}-{}",
+        "{}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
+            .unwrap_or_default()
+            .as_nanos(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
     )
 }
 #[cfg(unix)]
@@ -370,20 +375,23 @@ impl Target {
         }
     }
 
-    fn finish_backup(&self, backup: Option<CString>, restore: bool) {
+    fn finish_backup(&self, backup: Option<CString>, restore: bool) -> std::io::Result<()> {
         let fd = self.parent.as_raw_fd();
-        match (restore, backup) {
+        let result = match (restore, backup) {
             (true, Some(name)) => unsafe {
-                libc::renameat(fd, name.as_ptr(), fd, self.name.as_ptr());
+                libc::renameat(fd, name.as_ptr(), fd, self.name.as_ptr())
             },
-            (true, None) => unsafe {
-                libc::unlinkat(fd, self.name.as_ptr(), 0);
-            },
-            (false, Some(name)) => unsafe {
-                libc::unlinkat(fd, name.as_ptr(), 0);
-            },
-            (false, None) => (),
+            (true, None) => unsafe { libc::unlinkat(fd, self.name.as_ptr(), 0) },
+            (false, Some(name)) => unsafe { libc::unlinkat(fd, name.as_ptr(), 0) },
+            (false, None) => return Ok(()),
+        };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error());
         }
+        if restore {
+            self.parent.sync_all()?;
+        }
+        Ok(())
     }
 
     pub fn stage(&self) -> Res<(Stage<'_>, File)> {
@@ -480,10 +488,78 @@ pub fn publish_bundle(stages: Vec<Stage<'_>>) -> Res<()> {
         }
         Ok(())
     })();
+    finish_bundle(backups, published, result)
+}
+
+#[cfg(unix)]
+type BackupName = CString;
+#[cfg(windows)]
+type BackupName = PathBuf;
+
+fn finish_bundle(
+    backups: Vec<(&Target, Option<BackupName>)>,
+    published: usize,
+    result: Res<()>,
+) -> Res<()> {
+    let mut failures = Vec::new();
     for (i, (target, backup)) in backups.into_iter().enumerate().rev() {
-        target.finish_backup(backup, result.is_err() && i < published);
+        let restore = result.is_err() && i < published;
+        // Cleanup of redundant links is best effort. Never discard a backup
+        // after a failed restore, and still attempt every earlier member.
+        if let Err(error) = target.finish_backup(backup, restore) {
+            if restore {
+                failures.push(serde_json::json!({"index":i,"os_error":error.raw_os_error()}));
+            }
+        }
+    }
+    if !failures.is_empty() {
+        let details = serde_json::json!({
+            "cause":"atomic_rollback_failed",
+            "publish_error":result.err(),
+            "rollback_failures":failures,
+            "recovery_hint":"check_bundle_outputs_and_retained_backups_then_reopen_before_retry"
+        });
+        return Err(format!("state_uncertain|{details}"));
     }
     result
+}
+
+#[test]
+fn bundle_rollback_preserves_failed_backup_and_continues_after_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = ["first.wav", "old.wav", "new.wav", "pending.wav"].map(|n| dir.path().join(n));
+    for i in [0, 1, 3] {
+        fs::write(&paths[i], [i as u8]).unwrap();
+    }
+    let targets = paths
+        .each_ref()
+        .map(|path| Target::artifact(path, &[], false).unwrap());
+    let backups = targets.iter().map(|t| (t, t.backup().unwrap())).collect();
+    for target in &targets[..3] {
+        target.write_bytes(b"published").unwrap();
+    }
+    // Block both rename and unlink without relying on permissions or races.
+    for path in &paths[1..3] {
+        fs::remove_file(path).unwrap();
+        fs::create_dir(path).unwrap();
+    }
+    let code = finish_bundle(backups, 3, err("atomic_rename_failed")).unwrap_err();
+    assert!(uncertain(&code));
+    let response = crate::protocol::failure(&serde_json::json!({"op":"render_bundle"}), &code);
+    assert_eq!(response["error_category"], "uncertain");
+    assert_eq!(response["cause"], "atomic_rollback_failed");
+    assert_eq!(response["publish_error"], "atomic_rename_failed");
+    assert_eq!(response["rollback_failures"][0]["index"], 2);
+    assert_eq!(response["rollback_failures"][1]["index"], 1);
+    assert_eq!(fs::read(&paths[0]).unwrap(), [0]);
+    assert_eq!(fs::read(&paths[3]).unwrap(), [3]);
+    let retained: Vec<_> = fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "bak"))
+        .collect();
+    assert_eq!(retained.len(), 1);
+    assert_eq!(fs::read(&retained[0]).unwrap(), [1]);
 }
 
 #[test]
