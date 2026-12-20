@@ -1,30 +1,26 @@
 # AIP-001｜Music Agent Core 能力需求与 Integration 端口契约
 
-状态：`STABLE`（v1.5，严格保持 `v2` 10 个顶层复合工具，向后兼容演进）
-契约版本：`1.5`（标准 stdio MCP 实现，支持 `MUSIC_MCP_TOOL_PROFILE=v2` 10 复合工具与 `compat` 27 工具双模式，100% 向后兼容 v1.0–v1.4）  
-提出者：`music_agent_core`  
-提供方：`music_integration`  
-消费方：`music_agent_core`  
-用途：定义 Agent Core 公开音乐能力需求与 Integration 端口的可发现、可保护、可恢复、可分析、可学习风格与可硬锁约束契约。仅描述公开语义，不要求 Integration 读取 Agent Core 私有文件或内部模块。
+契约版本 `1.5`，状态 `STABLE`。`music_integration` 为 `music_agent_core` 提供标准 stdio MCP 端口，支持 v2 与 compat 工具面。此契约定义能力发现、工程保护、异常恢复、分析和风格学习的公开语义。
 
-## 1. 边界与证据等级
+## 1. 当前接口与职责边界
 
-- 本契约遵循根级 [L0 原则](../principles.md) 与 [接口索引](../interface-index.md)。正常调用方向为 `Agent Core → Integration（stdio MCP 18 工具） → 能力提供者（Ardour Engine / 本地分析 Provider）`。
-- 全部 7 项需求已完成同版本真实三层联调（`R02` + `J1` + `J2` + `J3` + `J4`），状态均为 **`integration-verified`**。
+- Agent Core 通过 stdio MCP 调用 Integration，由 Integration 适配默认的 Rust Lite 引擎与本地分析后端。设置 `MUSIC_MCP_TOOL_PROFILE=v2` 可使用 10 个复合工具，`compat` 保留 27 个兼容工具。工具名和动作以 MCP `tools/list` 为准。见[架构原则](../principles.md)与[接口索引](../interface-index.md)。
 - Agent Core 独占任务事件日志、计划、保护声明、设计记录和反馈记录。Integration 只接收公开请求、返回公开响应和事件，不读取内部日志或设计记录目录。
 - Engine 能力仅作为供需核对参考；AIP-001 不导入 Engine 实现、私有对象、宿主路径或内部 fault identifier。
 
+第 2 节与第 7–11 节描述当前能力。第 3–5 节保留早期 JSONL 提案及示例，供追溯保护、错误和恢复语义。实际 Integration 客户端使用 MCP 的 `tools/call` 请求与工具回执。
+
 ## 2. L1 能力需求语义
 
-| need_id | 需求语义与期望结果 | 映射分类 | 优先级 | 状态与证据 |
-|---|---|---|---|---|
-| `agent.need.capability_discovery` | 写入或规划前发现能力、后端、28 GM 预设/鼓组与不支持项 | `direct-match` | P0 | `integration-verified`; `music_discover` / `music_sound_catalog` (`J1–J4`) |
-| `agent.need.project_lifecycle_summary` | 创建/打开/保存/关闭/重开，支持按轨与小节切片的轻量摘要与公开 revision | `composed` | P0 | `integration-verified`; `music_session_summary` (`J1–J4`) |
-| `agent.need.arrangement_write` | 按 16–64 小节 MusicPlan 建轨、时间线、MIDI+CC 写入及高命中率 `music_batch` | `composed` | P0 | `integration-verified`; `music_batch` / `music_midi_edit` (`J1/J3/J4`) |
-| `agent.need.local_revision_protected` | 半开区间局部替换并回读 7 类保护范围（含真实 CC `expression` 对比） | `semantic-conversion` | P0 | `integration-verified`; `music_midi_range_replace` (`J1/J3/J4`) |
-| `agent.need.sound_mix_render` | 逻辑音源/预设、语义混音、效果器与 WAV/Stem/MIDI 相对 artifact 导出 | `composed + semantic-conversion` | P0 | `integration-verified`; `music_bind_sound` / `music_mix_update` / `music_export_artifact` (`J1/J3`) |
-| `agent.need.audition_playback` | JACK/PipeWire 播放/暂停/停止/定位/循环与播放态写保护；Dummy 自动安全降级 | `direct-match (optional downgrade)` | P1 | `integration-verified`; `music_audition` (`J2`) |
-| `agent.need.analysis_feedback` | WAV 音频技术事实与 MIDI 碰撞/呼吸分析，严格区分 `fact / heuristic / human_required` | `composed + semantic-conversion` | P1 | `integration-verified`; `music_analyze_audio` / `music_analyze_midi` (`I03/J3`) |
+| need_id | 已实现能力 | MCP v2 入口 |
+|---|---|---|
+| `agent.need.capability_discovery` | 发现工具、后端能力、音源与预设 | `tools/list`、`music_sound` |
+| `agent.need.project_lifecycle_summary` | 创建、打开、保存和关闭工程，读取公开修订及按轨和范围筛选的摘要 | `music_project`、`music_inspect` |
+| `agent.need.arrangement_write` | 建轨、设定速度与拍号、写入音符、CC 与弯音，组合操作可按步骤执行 | `music_project`、`music_arrange`、`music_batch` |
+| `agent.need.local_revision_protected` | 半开区间局部替换，回读音符、演奏事件、音色、混音、时间线、产物与工程元数据七类保护范围 | `music_revise` |
+| `agent.need.sound_mix_render` | 音源与预设绑定、混音、效果器、WAV、分轨和多轨 MIDI 导出 | `music_sound`、`music_mix`、`music_audition_render` |
+| `agent.need.audition_playback` | Lite 渲染离线产物，由宿主播放。实时 transport 取决于后端能力 | `music_audition_render` |
+| `agent.need.analysis_feedback` | 音频测量和 MIDI、曲式、分轨分析，区分技术事实、启发式判断和人工听审 | `music_analyze` |
 
 ### 2.1 共同语义
 
@@ -34,11 +30,11 @@
 4. 写入、导出、局部替换和批量执行必须能通过响应与只读回读证明最终状态。`uncertain` 或批量 `partial_failure` 进入 `RECOVERY_REQUIRED`，先核对再决定恢复。
 5. `TaskEventEnvelope` 供 TUI、RPC、Batch 共用。公开事件至少覆盖 `task_progress`、不可变 `task_waiting_user.approval_request`、`artifact_ready`、`task_blocked`、`task_settled`、`abort_requested`、`steer_queued`；事件不暴露内部日志路径。
 
-## 3. L2 `stdio JSONL` 端口协议草案
+## 3. 历史 L2 草案：`stdio JSONL`
 
 ### 3.1 传输与请求信封
 
-本提案建议 Integration 提供本地 `stdio JSONL` 端口：一行一个 JSON 对象，输入与输出均可流式处理。草案协议版本为 `aip-001/stdio-jsonl/0.1`，字段未知时应拒绝并给出 `invalid_input`，而不是静默丢弃。
+早期提案以一行一个 JSON 对象描述请求与响应。下列信封与第 5 节示例使用草案版本 `aip-001/stdio-jsonl/0.1`。当前部署采用第 1 节的 MCP 接口。
 
 ```json
 {"protocol_version":"aip-001/stdio-jsonl/0.1","request_id":"req-1001","operation_id":"op-1001","operation":"capability.discover","payload":{"domains":["session","midi","render"]},"expected_revision":null,"cancel":{"requested":false},"deadline":{"at":"2026-11-29T08:00:00.000Z","timeout_ms":5000}}
@@ -85,7 +81,7 @@
 - 任何断线/超时/进程退出都记录 `uncertain`，Agent 生成 `RECOVERY_REQUIRED` 事件并先调用 `session.summary` 或 `project.inspect`。
 - `batch` 的 `payload.steps` 是普通操作数组，默认 `stop_on_error=true`。响应保持已完成步骤的公开终态，并给出 `failed_step_index`、`partial_failure=true` 和 `recovery_hint`；不得承诺跨任意操作自动回滚。
 
-## 4. 状态所有权、前置条件、副作用与限制
+## 4. 早期提案的状态所有权、前置条件与限制
 
 ### 4.1 所有权
 
@@ -104,14 +100,13 @@
 
 ### 4.3 限制与兼容规则
 
-- 本版不要求 CC/弯音/踏板、复杂变速曲线、高级 Bus/VCA 或任意事务回滚；Integration 应明确报告 `unsupported`。
+- 早期草案未要求 CC、弯音、踏板、变速曲线或高级 Bus/VCA，并以 JACK/PipeWire 和 Dummy 后端说明实时试听降级。当前 Lite 已实现 CC（含 CC64 踏板）、弯音、速度与拍号图，以及 Schema 2.0 的分组、发送与返回路由。实时输入监听、独立 VCA 和跨任意操作的事务回滚仍不属于 Lite 的承诺。混音与候选提交见[工程 Schema](../engine-integration/PROJECT_2.md)及[候选事务契约](../engine-integration/CANDIDATE_MIX.md)。
 - 保留既有 `status`、`operation`、`error_class` 的含义；可向后兼容地增加字段，消费者必须忽略未知响应字段。
-- 破坏性字段/语义变更递增 `protocol_version`，同时保留迁移说明、样例和回归证据。提案不能单方提升为 `STABLE`；必须有真实提供者/消费者同版本契约测试、联调和变更审批。
-- 模拟器 fault identifier 只存在于测试夹具；公开响应只使用本节错误分类、恢复提示和可核对业务结果。
+- 破坏性字段或语义变更需要新协议版本、迁移说明与示例。公开响应使用稳定的错误分类、恢复提示与可核对的业务结果。
 
-## 5. 七类可核对真实报文样例
+## 5. 历史草案的七类报文示例
 
-以下 JSONL 仅使用公开字段和 opaque 引用。每个样例均应由黑盒夹具驱动高保真模拟器，再通过 Agent 公开端口核对状态与事件。
+这些 JSONL 示例展示草案中的成功、降级、输入错误、冲突、部分失败、恢复和范围保护。示例中的 `expression: unsupported` 反映早期后端的能力，第 2 节列出了当前可写入及回读的演奏数据。
 
 ### 5.1 成功：发现、写入与 artifact
 
@@ -176,15 +171,11 @@
 
 ## 6. 契约验证与黑盒夹具
 
-- 能力发现、生命周期、渐进编排、降级与批量恢复测试：[`music_agent_core/tests/a04.test.ts`](../../music_agent_core/tests/a04.test.ts)。
-- 7 类保护、候选分支、试听与局部分析降级测试：[`music_agent_core/tests/a05.test.ts`](../../music_agent_core/tests/a05.test.ts)。
-- 统一公开事件与 TUI 投影实现：[`music_agent_core/packages/runtime-core/src/envelope.ts`](../../music_agent_core/packages/runtime-core/src/envelope.ts)、[`music_agent_core/packages/runtime-core/src/tui.ts`](../../music_agent_core/packages/runtime-core/src/tui.ts)、[`music_agent_core/packages/runtime-core/src/pi-tui.ts`](../../music_agent_core/packages/runtime-core/src/pi-tui.ts)。
-- 契约夹具与黑盒验证入口：[`music_agent_core/examples/contract_samples/`](../../music_agent_core/examples/contract_samples/)。
-- 全量离线回归脚本：[`music_agent_core/scripts/run_all_tests.sh`](../../music_agent_core/scripts/run_all_tests.sh)。
+本地验证覆盖能力发现、生命周期、分步编排、保护范围、降级和恢复。运行方式与前置条件见 [Agent Core 测试说明](../../music_agent_core/README.md#测试)。可从[契约样例](../../music_agent_core/examples/contract_samples/)查看公开状态和事件。
 
 ## 7. v2 十工具面与核心能力扩展
 
-对外协议固定为 **10 个高内聚 MCP v2 顶层工具**（`MUSIC_MCP_TOOL_PROFILE=v2`：`music_project`、`music_inspect`、`music_sound`、`music_style`、`music_arrange`、`music_revise`、`music_mix`、`music_audition_render`、`music_analyze`、`music_batch`），并保留向后兼容模式：
+对外协议固定为 **10 个 MCP v2 顶层工具**，扩展能力由工具动作提供。各工具及其职责见[系统架构](../../docs/ARCHITECTURE.md#工具与沙箱)。
 
 - **风格库与语义修订**：支持从参考 MIDI 提取小节级和声进行、双风格融合、和弦展开及受保护的语义变换（`reharmonize`/`humanize`/`swing`/`transpose`/`demud`/`double_octave`/`cc_envelope`）、完整 `checkpoint_restore` 与批量分轨导出。
 - **路径沙箱与硬锁保护**：`music_sound` 路径严格限制在工作区相对路径或 `HME_ALLOWED_SOUND_DIRS` 白名单（含 `realpath` 防符号链接逃逸）；锁定区间在工具执行层硬拦截（返回 `locked_scope_violation`，包含 `music_batch` 每步展开检查）。
@@ -192,67 +183,59 @@
 
 ## 8. 整曲编曲与可扩展曲式扩展
 
-在保持 V2 **10 个顶层复合工具不膨胀** 的前提下，向后兼容扩展以下整曲能力（`headless_music_engine` 零改动）：
-
-1. **Style × Form 正交曲式体系（`I07` · `music_style`）**：
+1. **风格与曲式（`music_style`）**
    - 新增动作：`form_list`、`form_get`、`form_save`、`form_update`、`form_delete`、`learn_form`（严格动作级必填校验 + 内置曲式保护 `builtin_form_protected`）；
    - 内置 6 类曲式原型（`compact_6part`、`pop_standard`、`hiphop_boom_bap`、`jazz_aaba`、`classical_aba`、`electronic_build_drop`），`blueprint` / `setup_from_blueprint` 支持 `form_id`、`section_overrides` 与 `total_bars` 放宽至 **`8..256`**（保证每段 `>= 2` 小节，统一和声槽位回退链）；
    - `learn_form` 采用纯 TypeScript 确定性 MIR（弱起校正、Rubato 降级、单轨增强特征、SSM + Foote 棋盘核新颖度切段、余弦聚类 `relation_to`）与低置信度防误存门禁（`low_confidence_form_requires_review`）。
-2. **段落级结构原语与上层 Engine 边界补偿（`I08` · `music_arrange`）**：
-   - `copy_section`：半开区间复制 + 跨边界长音预处理（默认 `overhang_policy='clip'` 补偿 `midi_edit.cc:200-209`）+ 末端 `CC64=0` 闭合 + 移调自动跳过 Ch10 鼓轨 + 力度/密度/叠八度变奏 + 写前备份失败回滚；
+2. **段落复制与过渡（`music_arrange`）**
+   - `copy_section` 按半开区间复制，默认裁剪跨边界长音，在末端用 `CC64=0` 释放踏板。移调跳过 MIDI 通道 10 的鼓轨。支持力度、密度和叠八度变奏，并在写入失败时使用备份恢复。
    - `apply_transition`：6 类过渡（`drum_fill`、`cymbal_crash`、`mute_drop`、`cc11_swell`、`cc11_fade`、`turnaround_bass`），确定性 `transition_id` 幂等防叠加，`mute_drop` 默认保护主旋律轨不被盲删，`cymbal_crash` 合并写回保留首拍其他鼓点。
-3. **分段宏结构审计（`I08` · `music_analyze(mode="form_audit")`）**：
-   - MIDI 事实严格取自 live session（显式规避当前 `transport_export.cc` 单轨/丢 CC 的 `export_midi` 限制）；
+3. **分段宏结构审计（`music_analyze(mode="form_audit")`）**
+   - MIDI 数据来自当前会话，反映工程中实际的音符与演奏事件。
    - 可选传入整曲 WAV + `export_meta`（支持 6/8 等任意拍号与混响尾音排除窗口），输出每段 `rms_dbfs`/`approx_lufs`/`active_tracks`、宏观曲线与 6 类可复测阈值诊断旗标（`flat_energy_curve`、`chorus_not_elevated`、`static_instrumentation`、`monotonous_loop_copy`、`low_motif_coherence`、`abrupt_section_boundary`）。
-4. **半自动整曲编排状态机与 Memory v2（`A13`）**：
+4. **半自动整曲编排状态机与 Memory v2**
    - `SectionChunkPlanner`（严格入参校验 + Anchor-First 调度）与 `FullSongStateMachine`（`blueprint_loaded → anchor_drafted → sections_progressing → transitions_applied → form_audit_required → repair_pending → locked_export`）；
    - `MusicInvariantsMemory` 升级 `schema_version: 2`（向下兼容 v1 快照迁移，新增 `active_form_id`、`anchor_section_id`、`song_stage`、`motifs`）；
    - `/lock` 硬拦截精确区分 `copy_section` 只校验目标写入区间（不误拦源读取区间），支持多轨锁、`music_batch` 展开与 TUI `/form`、`/lock section <name|id>`。
 
 ## 9. 通用三层编排、胶水引擎与样板编排模式学习
 
-在保持 `v2` **10 个顶层复合工具不膨胀**的前提下，提供以下通用编排与学习契约：
-
-1. **可发现双模式编排器与声明式模式引擎（`I10/I11` · `music_style` & `music_arrange`）**：
+1. **双模式编排器与声明式模式（`music_style` 与 `music_arrange`）**
    - `music_style` 扩展动作：`arranger_list`、`arranger_get`、`learn_arranger`、`arranger_delete`；`ArrangerDescriptor` 暴露 `source`、`builtin`、`supported_modes`、`delegatable_stages`、`supported_styles`、`supported_forms`、`supported_meters`、`glue_roles`、`glue_pitch_range`、`glue_cc_controllers`。
    - 内置编排器：`jazz_combo`（4/4 Swing 专用实现保持 100% 确定性）、`acoustic_folk`（吉他民谣，支持 `4/4`、`3/4`、`6/8`）、`light_orchestral`（轻管弦，支持 `4/4`、`3/4`、`6/8`，兼容 `cinematic`）。
    - `ArrangerLibrary` 持久化于 `<workspaceRoot>/arrangers/library.json`（含 `schema_version: 1`、完整校验、串行原子落盘与内置 ID 保护），支持 `'*'` 通配样式/曲式发现。
-2. **样板 MIDI 编曲模式学习（`I11` · `music_style(action="learn_arranger")`）**：
+2. **样板 MIDI 编曲模式学习（`music_style(action="learn_arranger")`）**
    - 支持单/多首参考 MIDI（`reference_paths`/`reference_path`/`artifact`）或 `from_current_session: true`，支持可选 `role_overrides` 显式角色映射；
    - 按实际拍号提取能量分档（`low/mid/high`）与相对和弦/节拍编曲语法（伴奏 + 中景胶水），低置信度默认拒绝保存（需显式 `allow_low_confidence_save: true`）。
-3. **泛化胶水角色与 `apply_arranger_stage` 幂等/回滚合同（`I10/I11` · `music_arrange`）**：
+3. **`apply_arranger_stage` 的中景声部、幂等与恢复（`music_arrange`）**
    - `glue_roles` 强制非空且与伴奏/主奏角色（`drums`、`bass`、`harmony`、`lead`）严格互斥；`glue` 写入、备份、回读与失败回滚均按 `(controller ∈ glue_cc_controllers, channel)` 精确限定作用域，并使用 `barsToBeats` 支持任意拍号。
    - 会话级 `operation_id` 终态去重：相同 `(session_id, operation_id)` 且请求指纹一致时直接返回缓存终态（`idempotent_replay: true`）；参数指纹不一致时返回 `conflict / operation_id_payload_mismatch`。
-4. **Agent Core 编排调度与快照兼容（`A15`）**：
+4. **Agent Core 编排调度与快照兼容**
    - `ActiveArranger` 新增可选 `glue_roles`（默认 `["strings"]` 省略不进 `snapshot().core`，保证 V2.4.1 旧快照 `inv_hash` 100% 不变；非默认 `glue_roles` 经深拷贝冻结并保证保存/重载哈希恒等）；
    - `resolveArrangementStrategy` 遵循“唯一精确匹配优先 → 多重精确匹配报歧义回退 `generic` → 唯一通配匹配”优先级；`FullSongOrchestrator` 与 `v2-tools-contract.ts` 锁检查及 `glue_done` 派生按 `activeGlueRoles` 逐角色核验全覆盖。
 
 ## 10. 通用编曲前置门控与双维审计契约
 
-在保持 `v2` **10 个顶层复合工具不膨胀**的前提下，提供以下前置标定、双维审计与 Anchor 门控契约：
-
-1. **建议式音色验活标定（`I12` · `music_sound(action="calibrate")`）**：
+1. **音色标定建议（`music_sound(action="calibrate")`）**
    - 纯建议式只读操作（不修改混音/工程状态），按 `(sound_id, preset_id, midi_channel)` 去重调用隔离 `sound_preview` 固定探针；
    - 分开报告 `preview_duration_seconds` 与 `wall_elapsed_ms`，显式记录有效绑定与 `used_fallback`（禁止将 fallback 音源结果归因给原音源），并基于 `SoundboxBalancePolicy` 返回 `advisory_volume_db`（`advisory_only: true`）与探针告警（`probe_silent` / `probe_fallback_used` / `probe_headroom_hot`）。
-2. **停播分轨与 Master 联合审计（`I12` · `music_analyze(mode="stem_audit")`）**：
+2. **停播分轨与 Master 联合审计（`music_analyze(mode="stem_audit")`）**
    - **明确归类为有渲染副作用的非只读操作**：播放中拒绝执行、受 `RECOVERY_REQUIRED` 恢复门管控；使用沙箱内独占临时目录导出区间分轨与同区间 Master WAV，结束后（含失败路径）强制清理临时目录；
    - 按角色与实际活动窗口区分 `planned_tacet`、`missing_events`、`silent_signal`、`audible`/`under_target`（持续轨测活动窗 RMS，稀疏打击乐测事件窗峰值/能量）；独立检测 `master_clipping`（同区间 Master WAV Peak ≥ `-0.3 dBFS`）、`stem_hot_headroom`（单轨 Peak > `-1.0 dBFS`）与 `stem_inaudible` 并输出 `suggested_mix_deltas`。
-3. **证据型符号审计（`I12` · `music_analyze(mode="midi")` / `form_audit`）**：
+3. **谱面分析（`music_analyze(mode="midi")` 或 `form_audit`）**
    - 新增 LIL 低音程限界检查（排除无定音打击乐与短经过音/开放弦宽排列，分列 `lil_actual_warning` 与 `lil_assumed_root_warning`）以及和弦契合度 `ctnctr` / 纵向协和分 `pcs`（缺可信和声时间线时返回 `harmony_metrics_status: "not_evaluable"`）；
    - 新增符号告警严格作为证据型 `warnings` 返回，不误触发仅面向阻断旗标的 `repair_pending`。
-4. **整段 Anchor 质量门控与快照兼容（`A16`）**：
+4. **锚点段落校验与快照兼容**
    - `MusicInvariantsMemory` 新增可选、冻结的 `calibration_evidence` 与 `anchor_gate`（绑定 `session_id`、`section_id`、`start_bar`、`end_bar`、`midi_revision`、`audio_revision`、`policy_id`、`passed`、`blocking_flags`）；
    - 未设置时在 `snapshot().core` 中省略，保证 V2.4.1/V2.5 旧快照 `inv_hash` 与旧调度 100% 兼容；`fromSnapshot()` 显式校验并冻结恢复；换音色、改 Anchor MIDI/CC、改混音、切会话或进入恢复门时自动按规则失效。
 
 ## 11. 通用编曲规格书与个性化扩展插槽
 
-在保持 `v2` **10 个顶层复合工具不膨胀**的前提下，提供以下通用编曲规格与扩展契约：
-
-1. **`ArrangementSpec` 编曲规格书（`I13` · `music_style(action="blueprint")` & `music_arrange(action="setup_from_blueprint")`）**：
+1. **`ArrangementSpec` 编曲规格书（`music_style(action="blueprint")` 与 `music_arrange(action="setup_from_blueprint")`）**
    - 两个动作均支持可选 `taste_profile` 与 `policy_id`/`balance_policy`，自动编译并返回 `arrangement_spec`（含功能声层矩阵与减法配器预算 `max_active_layers` / `effective_active_roles`、支持 `4/4` / `3/4` / `6/8` 的共享 `groove_grid`、及源自 `role_profiles` 单一真源的 `soundbox_budget`），原 `blueprint` 字段 100% 向后兼容。
-2. **4 个个性化扩展插槽默认实现与可发现性（`I13` · `music_style(action="seam_list")`）**：
+2. **可发现的个性化扩展（`music_style(action="seam_list")`）**
    - 只读动作 `seam_list` 返回内置与已注册的 `TasteProfile`、`SoundboxBalancePolicy`、`GrooveAndHarmonyProvider`、`InstrumentIdiomRealizer` 元数据；
-   - 新增显式可选的零专项编排器 `generic_seam`（不污染 `arranger_list` 通配候选计数），在 `4/4`、`3/4`、`6/8` 下经真实 Engine 验证满足 0 实际 LIL 违规、0 Master 削波、0 静音分轨。
-3. **Agent Core 共享律动与减法预算指导（`A17`）**：
+   - `generic_seam` 支持 `4/4`、`3/4`、`6/8`，须显式选择，通配查找编排器时会跳过它。
+3. **Agent Core 的共享律动与声部预算**
    - `MusicInvariantsMemory` 新增可选冻结的 `arrangement_spec` 摘要（未设置时省略不进 `snapshot().core`，V2.4.1/V2.5/V3.0-P1 旧快照固定 `inv_hash` 100% 不变）；
    - `FullSongOrchestrator` 将共享 `groove_grid` 重音与换气位置注入 `lead_melody` 指导，将段落减法声部预算注入 `accompaniment` 指导。

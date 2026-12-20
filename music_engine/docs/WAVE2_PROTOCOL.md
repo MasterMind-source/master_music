@@ -2,6 +2,14 @@
 
 无参数运行保持 stdio JSONL；Wave 1 的 envelope、request_id 幂等、batch 部分成功语义和目录工程不变。新动作继续使用同一响应 envelope。`project_apply`、`sound_pack_apply` 需要已打开工程；CLI 直接读取文件，不创建/锁定/改写输入工程。
 
+## 工程 Schema 与兼容性
+
+引擎支持读取、写入和渲染 Schema `"1.0"` 与 `"2.0"`。新建工程默认使用 `"2.0"`。打开旧工程、保存、复制、创建检查点或执行 `project_dump` 都保留工程版本。Schema 1.0 沿用原有混音、Freeverb、限幅与尾音计算。未知版本会被拒绝。
+
+Schema 2.0 支持版本化音源绑定和 `mix_buses` 路由。部分混音特性还要求最低桌面应用版本。字段、能力协商与兼容性规则见 [Schema 2.0 契约](../../contracts/engine-integration/PROJECT_2.md)和[混音扩展](../../contracts/engine-integration/MIX_V025.md)。
+
+`project_apply` 省略 `schema_version` 时继承目标版本，`merge` 始终保留目标版本，并按目标版本校验字段。升级可先用 `project_dump` 导出完整声明，将根版本改为 `"2.0"`，再以 `replace` 提交。源工程的音色绑定须能核实，升级时才能补齐绑定快照。
+
 ## Sound Pack
 
 `HME_SOUND_REGISTRY` 未设置或为空时，资源与组仅保存在进程内。设置后资源保存在指定文件，组保存在其同目录 `sound_packs.json`。所有跨文件读改写先获取 registry sidecar，再获取 packs sidecar；canonical 路径别名共享稳定锁。两目标相同、锁文件 symlink 或同 inode 别名会被拒绝。
@@ -38,9 +46,9 @@ Import 先写有新增资源的 registry，再写 packs。第二步在替换前�
 
 ## 效果器、时间线和 Automation
 
-`effect_attach {track_id,effect_id,parameters?,bypassed?}` / `effect_set {track_id,effect_id,parameter?,value?,parameters?,bypassed?}` / `effect_remove {track_id,effect_id}` / `effect_query {track_id,effect_id?}`。支持 `master`、`master_bus`；ID 为 `eq`、`reverb`、`compressor`（接受 `comp`）和纯 Rust `limiter`。每类最多一个实例，按挂接顺序保存。query 无 effect_id 返回整个链。效果对象沿用 Wave 0 的 `{effect_id,uri,bypassed,parameters}`。
+`effect_attach {track_id,effect_id,parameters?,bypassed?}` / `effect_set {track_id,effect_id,parameter?,value?,parameters?,bypassed?}` / `effect_remove {track_id,effect_id}` / `effect_query {track_id,effect_id?}`。支持 `master`、`master_bus`。基础效果 ID 包括 `eq`、`reverb`、`compressor`（接受 `comp`）和 `limiter`。按 `effect_id` 挂接时，同类效果只能挂接一次。查询时省略 `effect_id` 返回整条效果链。Schema 2.0 的按槽位编辑、同链多个 EQ 和其他扩展见[混音契约](../../contracts/engine-integration/MIX_V025.md)。
 
-EQ、混响和压缩器的参数 default/min/max 对齐 Wave 0 静态 TTL 和 06 金样。EQ 六频段固定为 160/300/1000/2500/6000/9000 Hz，公开七个 gain 与 enable。混响公开 blend、room_size（0.5–1）、enable。压缩器公开 attack/release（ms）、ratio、threshold/makeup（dB）、enable。
+基础 EQ 的六频段默认为 160/300/1000/2500/6000/9000 Hz，支持增益与启用控制。混响支持 blend、room_size（0.5–1）和 enable。压缩器支持 attack/release（ms）、ratio、threshold/makeup（dB）和 enable。Schema 2.0 还支持可配置 EQ 频率、Q 值与滤波类型，以及压缩器检测器高通。
 
 Limiter 的参数为 enable（0–1，默认 1）、drive_db（0–18 dB，默认 0）、ceiling_db（−12–0 dB，默认 −1）和 release_ms（5–500 ms，默认 60）。有限数值自动限制在范围内。Limiter 在音轨或 Master 的其他效果和推子之后运行，立体声联动，处理延迟为 2.5 ms。0 dB 档使用略低于满刻度的浮点安全上限。
 
@@ -74,13 +82,15 @@ Limiter 的参数为 enable（0–1，默认 1）、drive_db（0–18 dB，默�
 - 单侧快照上限为 8 MiB。合并后的撤销栈上限为 32 MiB 和 64 条，缩进格式的工程 JSON 上限为 16 MiB。超限时拒绝合并并保留全部历史。仅在持久化成功后清空重做分支。
 - 历史只驻留内存。遇到 `save_verify_uncertain` 时先 `reopen`，再读取工程和版本核对结果。重开会清空撤销与重做历史。
 
-Project 顶层字段：`schema_version:"1.0"`、name、sample_rate、timeline、master、tracks；可选 `sounds:{alias:{sound_id,preset_id,midi_channel?}}` 复用 registry 绑定，并在轨道使用 `sound_ref`；可选 `sound_pack:{pack_id,track_role_map?,apply_default_mix?}` 或 `sound_pack_id` 原子套用已注册组。资源注册/import 由 sound/sound_pack op 完成。
+Project 顶层字段包括 `schema_version`（`"1.0"` 或 `"2.0"`）、`name`、`sample_rate`、`timeline`、`master` 和 `tracks`。Schema 2.0 可声明 `mix_buses`。可用 `sounds:{alias:{sound_id,preset_id,midi_channel?}}` 复用 registry 绑定，再在轨道使用 `sound_ref`。可用 `sound_pack:{pack_id,track_role_map?,apply_default_mix?}` 或 `sound_pack_id` 原子套用已注册组。资源注册和导入通过 sound/sound_pack 操作完成。
 
-Track 字段：track_id、name、kind（默认 midi）、role、mix、sound_binding（接受 sound 别名）、sound_ref、notes、cc、effects、automation、audio_regions。Note 为 `{note_id?,pitch,start,length,velocity?:96,channel?}`；CC 为 `{controller,beat,value,channel?}`。省略 channel 时使用绑定 channel 或 0。Master 平铺 gain_db/pan/mute/solo，加 effects 数组。未知声明字段会报错。已持久化的 Wave 1/2 `project.mproj.json` 也可直接作为 CLI 输入。
+Track 字段包括 `track_id`、`name`、`kind`（默认 `midi`）、`role`、`mix`、`sound_binding`（接受 `sound` 别名）、`sound_ref`、`notes`、`cc`、`pitch_bend`、`clips`、`effects`、`automation` 和 `audio_regions`。Schema 2.0 的分组路由还使用 `output_bus`。Note 为 `{note_id?,pitch,start,length,velocity?:96,channel?}`，CC 为 `{controller,beat,value,channel?}`。省略 channel 时使用绑定 channel 或 0。Master 平铺 `gain_db`、`pan`、`mute`、`solo`，并带 `effects` 数组。未知声明字段会报错。已保存的 `project.mproj.json` 也可直接作为 CLI 输入。
 
 `project_dump {}` 返回 `result.project` 规范化声明；不含 session/revision/counter 或宿主绝对资源路径。音频区域保留 basename/source 与 hash、offset、长度等数据，移除 source_path；同会话重新 apply 时复用匹配区域的私有路径，在 CLI 中按输入文件父目录解析 source。跨机器复用须由调用方把 caller-owned 音频放在对应相对位置。
 
-`render_bundle {out_dir,track_ids?:[id,...]|"all",start_beat?,end_beat?,start_samples?,end_samples?,tail_seconds?:0}`：默认仅 Master；带目标时同时输出指定 stem。beat 与 sample 范围互斥；半开区间，默认范围覆盖内容（最少 2 秒）。按 8192 帧分块，每轨保留合成器和效果器状态，轨级 pre-fader FX 后 Gain/Pan；Master 只汇总可听轨道，再处理 Master FX/Gain/Pan。显式 stem 忽略 solo/mute，不包含 Master FX。FX 从 0 预热到裁剪区间，避免中段导出丢失前序尾响。
+`render_bundle {out_dir,track_ids?:[id,...]|"all",start_beat?,end_beat?,start_samples?,end_samples?,tail_seconds?}` 默认输出 Master，也可同时输出指定 stem。beat 与 sample 范围互斥，采用半开区间，默认范围覆盖内容（最少 2 秒）。引擎按 8192 帧分块并保留合成器和效果器状态。Schema 1.0 按原有规则汇总可听轨道，Schema 2.0 按工程路由图计算 Group、Return 和 Master 路径。显式轨道 stem 使用独立轨道信号，不含 Master FX。FX 从 0 预热到裁剪区间，以保留中段导出的前序尾响。指定 `tail_seconds: 0` 可裁去范围之后的尾音。
+
+非空 `track_ids` 数组还会缩小 Schema 2.0 的 Master 渲染范围。可通过 `source_track_ids` 和 `output_targets` 分别选择参与渲染的音轨与要导出的轨道或分组。使用这两个字段时省略 `track_ids`。见[分组路由与导出契约](../../contracts/engine-integration/MIX_V025.md)。
 
 返回 `master`、`tracks`、content_samples、tail_samples 和 `suggested_mix_deltas`。指标含 peak_dbfs、rms_dbfs、active_ratio、clipping、silent、clipped_samples；50ms RMS 窗口高于 -60dBFS 算活跃，dBFS 数值下限 -120。suggested_gain_db 针对 peak -3、RMS -18 的保守建议，仅返回建议，不自动修改工程。WAV 用稳定、无穿越的 track_id 文件名，冲突明确拒绝。
 

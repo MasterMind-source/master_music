@@ -12,7 +12,8 @@ Run: `target/release/music-engine` and send one JSON object per stdin line.
 
 `HME_SOUND_REGISTRY` selects an optional atomic, flock-protected registry;
 unset/empty uses memory only. `HME_ALLOWED_SOUND_DIRS` optionally limits custom
-sound paths to a colon-separated list of directories. `HME_FLUIDR3_GM_SF2` selects the GM font;
+sound paths to a list of directories separated by `:` on Unix (including macOS)
+or `;` on Windows. `HME_FLUIDR3_GM_SF2` selects the GM font.
 `HME_AUDIO_BACKEND=jack` exits immediately with an unavailable diagnostic.
 All relative paths resolve against inherited cwd. Public artifacts use safe names.
 
@@ -29,9 +30,9 @@ advances 8192 frames at a time and stages each WAV until DSP and metrics finish.
 Synth internal reverb/chorus remain disabled; project FX use native DSP. Internal synthesis retains the accepted
 64-sample granularity. Upstream licenses and sources are retained in `vendor/`.
 
-See `docs/WAVE2_PROTOCOL.md` for schemas, CLI commands, metrics and recovery behavior.
-See `docs/WAVKIT.md` for WavKit registration, playback and residency rules.
-See `docs/SFZ.md` for the supported SFZ syntax and path rules.
+See the [Wave 2 protocol](docs/WAVE2_PROTOCOL.md) for Schema 1.0 and 2.0,
+CLI commands, metrics and recovery. The [WavKit](docs/WAVKIT.md) and
+[SFZ](docs/SFZ.md) guides cover sample formats, playback and resource rules.
 
 ### Schema 2.0 mixing
 

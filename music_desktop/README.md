@@ -25,11 +25,11 @@ make doctor
 make desktop
 ```
 
-无 Make 时可用 `npm run setup`、`npm run doctor` 与 `npm start`。首次启动会自动下载并校验随包 FluidR3 GM 音色；本地已有匹配文件时可通过 `HME_FLUIDR3_GM_SF2` 指定，或以 `-- --no-download` 跳过下载。多格式导出与参考音频分析需要 FFmpeg / FFprobe。
+无 Make 时可用 `npm run setup`、`npm run doctor` 与 `npm start`。环境准备会下载并校验 FluidR3 GM 音色。已有匹配文件时可通过 `HME_FLUIDR3_GM_SF2` 指定，并用 `npm run setup -- --no-download` 要求使用本地音色。多格式导出与参考音频分析需要 FFmpeg / FFprobe。
 
 ## 桌面混音
 
-源码版[调音台](../docs/USER_MANUAL.md#调音台与母带计量)默认显示精简通道条，选中通道后展开效果和计量。工程有分组时才显示可折叠的分组总线。「副歌加大空间」写入混响发送自动化，「尾声淡出」写入 Master 增益自动化。
+[调音台](../docs/USER_MANUAL.md#调音台与母带计量)默认显示精简通道条，选中通道后展开效果和计量。工程有分组时才显示可折叠的分组总线。「副歌加大空间」写入混响发送自动化，「尾声淡出」写入 Master 增益自动化。
 
 [混音扩展](../contracts/engine-integration/MIX_V025.md)沿用 Schema 2.0。启用前检查 `mix_v025_bus_auto_v1`。同一效果链可插入多个 EQ，侧链可用 `target_slot` 指定压缩器槽位。桌面「侧链源」按通道设置，修改时会替换该通道已有的槽位绑定。
 
@@ -37,7 +37,7 @@ make desktop
 
 ## 模型连接与沙箱要点
 
-- **协议与配置**：支持 OpenAI Chat Completions、OpenAI Responses、Anthropic 与 Gemini 协议，支持在单页表单填写或导入 `.env`（读取 `API_BASE_URL`、`API_MODEL` 与可选 `API_KEY`、`API_PROTOCOL`）。远端服务须使用 HTTPS，本地服务可使用 HTTP。在界面填写的密钥与手动代理凭据保存在 Electron 用户数据目录的 `model-providers.json` 中，请注意妥善保管。
+- **协议与配置**　支持 OpenAI Chat Completions、OpenAI Responses、Anthropic 与 Gemini。可在单页表单填写、测试并添加供应商，也可点「导入本地配置」读取 `.env` 中的 `API_BASE_URL`、`API_MODEL` 与可选的 `API_KEY`、`API_PROTOCOL`。远端服务须使用 HTTPS，环回地址可使用 HTTP。界面填写的密钥和手动代理凭据保存在 Electron 用户数据目录的 `model-providers.json`。见[连接模型](../docs/USER_MANUAL.md#连接模型)。
 - **程序化工具调用（PTC）**：桌面 Agent 默认启用本地 `music_program`（可在「设置 → 对话偏好 → 工具调用」开关），运行在独立 Worker 的 QuickJS/WASM 沙箱中，无文件、网络与 Shell 权限，单程序限制 64 次调用、1 秒纯计算与 120 秒总时长，受同一工程锁与修订校验约束。
 - **AI 音频听审**：常规对话与独立 AI 混音仅发送文本、工程摘要与计量，不上传音频；「试听与优化」会在音频连接检测通过并获得用户授权后按受控范围发送音频。
 
@@ -51,7 +51,9 @@ make desktop
 
 ### 离线回归测试
 
-在仓库根目录完成构建后运行：
+先完成根目录的环境准备，安装锁定的桌面 Pi 依赖（`@earendil-works/pi-agent-core` 与 `@earendil-works/pi-ai`，均为 1.7.0），并准备 Lite release 引擎及 FluidR3 GM。桌面回归使用随运行资源构建的 Pi Worker、临时用户目录和本地模拟模型服务，无需真实 API 密钥。
+
+以下命令在仓库根目录执行。`make test` 也会运行 Agent Core 回归，需先准备其[隔离 Pi 构建与只读源码](../music_agent_core/README.md#测试)。最后一行用于 Linux 的无头窗口测试。
 
 ```sh
 make typecheck
@@ -59,8 +61,6 @@ npm run build
 make test
 xvfb-run -a -s "-screen 0 1600x1000x24" make test-desktop
 ```
-
-桌面窗口测试使用临时隔离用户目录与本地模拟模型服务，不会消耗真实 API 额度。
 
 ### 平台打包
 

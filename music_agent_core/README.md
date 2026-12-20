@@ -21,6 +21,10 @@ make tui
 
 ## 测试
 
+离线回归需要 Node.js 24+、Bash、已安装的 Agent Core 与 Integration 依赖，以及已构建的 Lite 引擎与 Integration。默认使用仓库内的 release 引擎，可通过 `HME_BINARY` 指定已构建的二进制。
+
+先在本目录的 `reference/pi/` 准备只读的 Pi v1.7.0 源码副本。测试脚本会在 `build/pi-v1.7.0/` 构建隔离运行时，并将 Pi 配置和会话写入 `build/isolation/`。已有完整构建时可设置 `MUSIC_SKIP_PI_BUILD=1` 复用，仍需保留只读源码供回归检查。从仓库根目录运行 `make test` 时也需要预先准备该构建。
+
 ```sh
 ./scripts/run_all_tests.sh
 ```
