@@ -56,10 +56,10 @@ jobs:
           echo "Waiting for CI run ${RUN_ID}..."
 
           while true; do
-            INFO=$(gh run view "$RUN_ID" --json status,conclusion,runAttempt)
+            INFO=$(gh run view "$RUN_ID" --json status,conclusion,attempt)
             STATUS=$(echo "$INFO" | jq -r '.status')
             CONC=$(echo "$INFO" | jq -r '.conclusion')
-            ATTEMPT=$(echo "$INFO" | jq -r '.runAttempt')
+            ATTEMPT=$(echo "$INFO" | jq -r '.attempt')
             echo "[$(date +%H:%M:%S)] CI run ${RUN_ID} attempt=${ATTEMPT} status=${STATUS} conclusion=${CONC}"
             if [ "$STATUS" = "completed" ]; then
               [ "$CONC" = "success" ] || { echo "CI run ${RUN_ID} failed (${CONC}); aborting release."; exit 1; }
