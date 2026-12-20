@@ -156,7 +156,7 @@ async function capture({ app, win, js, resizeWindow }) {
   // Check the actual controls, not just text present below a scroll fold.
   const visible = {
     "01-workspace": ".track-header, .project-result-bar .version-chip, .user-turn p",
-    "02-provider": "dialog.provider-page[open] [aria-label=供应商预设] button",
+    "02-provider": "dialog.provider-page[open] [aria-label=供应商名称]",
     "03-connection": "dialog.provider-page[open] .connection-inputs:not(.provider-advanced *) input",
     "04-model-test": "dialog.provider-page[open] .provider-model-parameters select, .provider-footer .test-provider",
     "05-direct": ".project-result-bar .version-chip, .creation-mode-pill",
@@ -230,25 +230,22 @@ async function capture({ app, win, js, resizeWindow }) {
   await wait("!!document.querySelector('.edit-song:enabled')");
   await select(".model-trigger[aria-label=配置模型]");
   const providerPage = "dialog.provider-page[open]";
-  const presets = providerPage + " [aria-label=供应商预设]";
-  const field = name => `[...document.querySelectorAll('${providerPage} label')].find(label =>
-    label.textContent.trim() === ${JSON.stringify(name)})?.querySelector('input')`;
+  const field = name => `(document.querySelector('${providerPage} [aria-label=' + JSON.stringify(${JSON.stringify(name)}) + ']') || [...document.querySelectorAll('${providerPage} label')].find(label =>
+    label.textContent.replace(/\\*/g, '').trim() === ${JSON.stringify(name)})?.querySelector('input'))`;
   await shot("02-provider", `!!document.querySelector('${providerPage}:modal') &&
-    document.querySelectorAll('${presets} button').length === 8 &&
+    !document.querySelector('${providerPage} [aria-label=供应商预设]') &&
     document.querySelector('${providerPage} .provider-advanced').open === false`);
-  await click("OpenAI");
+  await setInput(field("供应商名称"), "OpenAI");
   await setInput(field("Base URL"), "https://api.example.invalid/v1");
   await setInput(field("Model ID"), "gpt-5.4");
   await shot("03-connection", `${field("Base URL")}.value === 'https://api.example.invalid/v1' &&
     ${field("API Key")}.type === 'password' && ${field("Model ID")}.value === 'gpt-5.4'`);
-  await select(".provider-advanced summary");
-  await select(".provider-model-editor summary");
   await click("参数");
   const effort = ".provider-model-parameters select:not([aria-label])";
   await change(effort, "high");
   await js(`${query(effort)}.scrollIntoView({block:'nearest'})`);
   await shot("04-model-test", `${query(effort)}?.value === 'high' &&
-    !!document.querySelector('${providerPage} .provider-footer .test-provider:enabled')`);
+    !!document.querySelector('${providerPage} .test-provider:enabled')`);
 
   const id = await js("JSON.parse(localStorage.getItem('music-workspace')).tasks[0].id");
   const call = code => js(`(async () => {const d = window.desktop, id = ${JSON.stringify(id)}; ${code}})()`);

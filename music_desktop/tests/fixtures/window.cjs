@@ -95,7 +95,6 @@ async function checkNativeAudioIPC(js, task, { wait, click, closeReference, open
     await closeReference();
     await js("document.querySelector('.model-trigger').click()");
     await wait("!!document.querySelector('dialog.provider-page[open]')");
-    await click("Ollama");
     await js("document.querySelector('.provider-advanced summary').click()");
     await click("编辑连接 JSON");
     const draft = { name: "Audio fixture", protocol: "openai-responses", baseUrl, modelId: "text-default",
@@ -104,14 +103,14 @@ async function checkNativeAudioIPC(js, task, { wait, click, closeReference, open
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(field,${JSON.stringify(JSON.stringify(draft))});
       field.dispatchEvent(new Event('input',{bubbles:true}));})()`);
     await click("应用配置");
-    await click("仅保存");
+    await click("添加", "dialog.provider-page[open] .provider-footer");
     await wait("document.querySelector('.model-trigger').textContent.includes('text-default')");
     await js("document.querySelector('[aria-label=关闭模型设置]').click()");
     await js("document.querySelector('.model-trigger').click()");
     await wait("!!document.querySelector('.choose-model')");
     await js("document.querySelector('.choose-model').click()");
-    await wait("!!document.querySelector('.model-choice[data-role-recommended]')");
-    await js("document.querySelector('.model-choice[data-role-recommended]').click()");
+    await wait("!!document.querySelector('.model-choice[data-model-id=\"gpt-6.3-astra\"]')");
+    await js("document.querySelector('.model-choice[data-model-id=\"gpt-6.3-astra\"]').click()");
     await wait("document.querySelector('.model-trigger').textContent.includes('gpt-6.3-astra')");
     pick.providerId = await call("return (await d.providers.list(id)).activeProviderId");
     await click("设置", "#project-sidebar:not([hidden]) .sidebar-footer");
@@ -951,7 +950,7 @@ app.once("browser-window-created", (_event, win) => {
         ["音色库", "设置"]);
       assert.equal(await js("document.querySelectorAll('nav[aria-label=项目导航]').length"), 1);
       await js("document.querySelector('[aria-label=配置模型]').click()");
-      await wait("document.querySelector('dialog.provider-page[open] [aria-label=供应商预设]')?.querySelectorAll('button').length > 1");
+      await wait("!!document.querySelector('dialog.provider-page[open] input[aria-label=供应商名称]') && !document.querySelector('[aria-label=供应商预设]')");
       await js("document.querySelector('[aria-label=关闭模型设置]').click()");
       await studioToggle();
       await wait("!!document.querySelector('.arranger')");
@@ -1216,31 +1215,23 @@ app.once("browser-window-created", (_event, win) => {
       await wait("!!document.querySelector('dialog[open]')");
       await click("添加供应商");
       const providerPage = "dialog.provider-page[open]";
-      const presets = providerPage + " [aria-label=供应商预设]";
       const advanced = providerPage + " .provider-advanced";
-      const formInput = label => `[...document.querySelectorAll('${providerPage} label')].find(l =>
-        l.textContent.trim() === ${JSON.stringify(label)})?.querySelector('input')`;
+      const formInput = label => `(document.querySelector('${providerPage} [aria-label=' + JSON.stringify(${JSON.stringify(label)}) + ']') || [...document.querySelectorAll('${providerPage} label')].find(l =>
+        l.textContent.replace(/\\*/g, '').trim() === ${JSON.stringify(label)})?.querySelector('input'))`;
       const editValue = (selector, value) => js(`(() => {
         const field = ${selector};
         Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, ${JSON.stringify(value)});
         field.dispatchEvent(new Event('input', {bubbles: true}));
       })()`);
-      await wait(`document.querySelector('${presets}')?.querySelectorAll('button').length > 1 &&
+      await wait(`!!document.querySelector('${providerPage} [aria-label=供应商名称]') &&
+        !document.querySelector('${providerPage} [aria-label=供应商预设]') &&
         document.querySelector('${advanced}').open === false`);
       assert.deepEqual(await settingsBounds(), dialogSize);
-      assert.ok(await js(`(() => {
-        const group = document.querySelector('${presets}'), box = group.getBoundingClientRect();
-        return [...group.querySelectorAll('button')].every(b => {
-          const r = b.getBoundingClientRect();
-          return r.width > 0 && r.left >= box.left && r.right <= box.right &&
-            b.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2));
-        });
-      })()`));
+      assert.equal(await js(formInput("上下文窗口（tokens）") + ".value"), "128000");
+      assert.equal(await js(formInput("最大输出（tokens）") + ".value"), "16384");
       await screenshot("desktop-provider-presets.png");
-      await click("Anthropic", presets);
-      assert.equal(await js(button("Anthropic", presets) + ".ariaPressed"), "true");
-      await js(`document.querySelector('${advanced} summary').click()`);
-      assert.equal(await js(`document.querySelector('${advanced} select').value`), "anthropic-messages");
+      await js(`(() => { const s = document.querySelector('${providerPage} select[aria-label=接口协议]'); s.value = 'anthropic-messages'; s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+      assert.equal(await js(`document.querySelector('${providerPage} select[aria-label=接口协议]').value`), "anthropic-messages");
       let streamTurns = 0;
       const systemPrompts = [];
       let advicePrompt, desktopProgramResult;
@@ -1393,7 +1384,7 @@ app.once("browser-window-created", (_event, win) => {
         await returnToProviders();
         await click("放弃修改并离开", ".settings-guard[open]");
         await click("添加供应商");
-        await click("Ollama", presets);
+        await editValue(formInput("供应商名称"), "Ollama");
         await editValue(formInput("Base URL"), "http://127.0.0.1:" + providerServer.address().port + "/v1");
         await js(`document.querySelector('${advanced} summary').click()`);
         await js("(()=>{const s=document.querySelector('[aria-label=全局代理]');s.value='direct';s.dispatchEvent(new Event('change',{bubbles:true}))})()");
@@ -1401,13 +1392,11 @@ app.once("browser-window-created", (_event, win) => {
         await wait(`!document.querySelector('${advanced}').open`);
         await js(`document.querySelector('${advanced} summary').click()`);
         assert.equal(await js("document.querySelector('[aria-label=全局代理]').value"), "direct");
-        await click("获取模型");
-        await click("studio-local");
-        await js("document.querySelector('.provider-model-editor summary').click()");
-        await click("参数");
+        await click("获取模型列表", providerPage);
+        await click("studio-local", providerPage);
+        await click("参数", providerPage);
         await js("(()=>{const e=[...document.querySelectorAll('.provider-model-parameters label')].find(l=>l.textContent==='采样温度').querySelector('input');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(e,'0.35');e.dispatchEvent(new Event('input',{bubbles:true}));})()");
-        await js("document.querySelector('.provider-model-editor summary').click()");
-        await click("检查连接", providerPage);
+        await click("测试连接", providerPage);
         await wait(
           "document.querySelector('dialog.provider-page[open] > output')?.textContent === '连接成功'",
         );
@@ -1417,7 +1406,6 @@ app.once("browser-window-created", (_event, win) => {
         assert.equal(config.apiKey,undefined);
         await setRaw("{");await click("应用配置");await wait("!!document.querySelector('.config-json [role=alert]')");
         await setRaw(JSON.stringify({...config,notes:"本地编曲模型"}));await click("应用配置");await wait("!document.querySelector('.config-json textarea')");
-        await js("document.querySelector('.provider-model-editor:not([open]) summary').click()");
         resizeWindow(700,520);
         await wait("innerWidth===700");
         assert.ok(await js("(()=>{const r=document.querySelector('.provider-footer .settings-primary').getBoundingClientRect();const pane=document.querySelector('.provider-body');return r.right<=innerWidth&&r.bottom<=innerHeight&&pane.scrollHeight>pane.clientHeight&&document.documentElement.scrollWidth<=innerWidth})()"));
@@ -1425,18 +1413,17 @@ app.once("browser-window-created", (_event, win) => {
         await wait("innerWidth>950");
         assert.deepEqual(await settingsBounds(), dialogSize);
         await screenshot("desktop-provider-form.png");
-        await click("保存并检查", providerPage);
-        await wait("document.querySelector('.provider-card')?.textContent.includes('已验证') && !document.querySelector('dialog.provider-page')");
-        await wait("document.querySelector('.provider-card .provider-note')?.textContent==='本地编曲模型'");
+        await click("添加", providerPage + " .provider-footer");
+        await wait("!document.querySelector('dialog.provider-page') && document.querySelector('.provider-card .provider-note')?.textContent==='本地编曲模型'");
         await wait(
           "document.querySelector('.model-trigger').textContent.includes('studio-local · 自动')",
         );
         const settingsCard = name => `[...document.querySelectorAll('.provider-card')].find(card=>card.querySelector('strong').textContent===${JSON.stringify(name)})`;
         await click("添加供应商");
-        await click("Ollama", presets);
         await editValue(formInput("供应商名称"), "备用连接");
+        await editValue(formInput("Base URL"), "http://127.0.0.1:" + providerServer.address().port + "/v1");
         await editValue(formInput("Model ID"), "spare-model");
-        await click("仅保存", providerPage);
+        await click("添加", providerPage + " .provider-footer");
         await wait("document.querySelector('.model-trigger').textContent.includes('studio-local')");
         const standby = settingsCard("备用连接");
         const original = settingsCard("Ollama");
@@ -1473,8 +1460,8 @@ app.once("browser-window-created", (_event, win) => {
         await wait("document.activeElement===document.querySelector('.model-filter input')");
         await js("(()=>{const e=document.activeElement;Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(e,'6.2-sol');e.dispatchEvent(new Event('input',{bubbles:true}))})()");
         await wait("document.querySelectorAll('.model-choice').length===1");
-        assert.ok(await js("[...document.querySelectorAll('.model-choice .model-capabilities em')].some(b=>b.textContent==='可调推理' && b.offsetWidth>0)"));
-        assert.ok(await js("document.querySelector('.model-choice .model-capabilities').textContent.includes('待验证')"));
+        assert.equal(await js("document.querySelectorAll('.model-choice .model-capabilities, .model-tier-tip').length"), 0);
+        assert.equal(await js("document.querySelector('.model-choice').textContent.includes('待验证')"), false);
         keyPress("Enter");await wait("!document.querySelector('.model-panel:popover-open') && document.querySelector('.model-trigger').textContent.includes('gpt-6.2-sol')");
         await js("document.querySelector('[title=编曲时间线]').click()");
         await wait("!document.querySelector('.studio')");

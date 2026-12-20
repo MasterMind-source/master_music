@@ -9,26 +9,11 @@ import {
   availableEfforts,
   effortLabels,
   defaultEffortForModel,
-  modelRoleHint,
   type ModelPick,
   type Effort,
 } from "./composer-options";
 import type { PublicProvider } from "./model-connection";
 import { Icon } from "./ui-icon";
-
-import { modelAudioInput, resolveNativeAudioCapability } from "./audio-capability";
-import { PROVIDER_PRESETS } from "./provider-presets";
-
-function modelBadges(p: PublicProvider, modelId: string) {
-  const preset = PROVIDER_PRESETS.find(item => item.id === p.preset && item.modelId === modelId &&
-    item.protocol === p.protocol && (!item.baseUrl || item.baseUrl === p.baseUrl));
-  const audioInput = modelAudioInput(p, modelId);
-  const badges = [p.verifiedModel === modelId ? "连接已验证" : "待验证"];
-  if (preset) badges.push("预设");
-  if (availableEfforts(p.protocol, modelId).length > 1) badges.push("可调推理");
-  if (resolveNativeAudioCapability({ ...p, modelId, audioInput })) badges.push("支持音频检测");
-  return badges;
-}
 
 type Props = {
   configGeneration?: number;
@@ -301,7 +286,7 @@ export function ModelPopover({
               <Icon name="search" size={15} />
               <input
                 aria-label="筛选可用模型"
-                placeholder="搜索模型或提供商"
+                placeholder="搜索模型或供应商"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 onKeyDown={(e) => {
@@ -324,21 +309,20 @@ export function ModelPopover({
                   <section key={p.id}>
                     <small>{p.name}</small>
                     {models.map((m) => {
-                      const hint = modelRoleHint(m);
+                      const customLabel = p.modelOptions?.find(option => option.id === m)?.label;
                       return (
                         <button
                           key={m}
                           className="model-choice"
                           type="button"
+                          data-model-id={m}
                           aria-pressed={p.id === provider?.id && m === modelId}
-                          data-role-badge={hint?.badge}
-                          data-role-recommended={hint?.recommended ? "true" : undefined}
-                          title={hint ? `${m} · ${hint.badge}：${hint.detail}` : m}
+                          title={m}
                           onClick={() => select(p, m)}
                         >
                           <span className="model-description">
-                            <span>{p.modelOptions?.find(option => option.id === m)?.label ?? m}</span>
-                            <span className="model-capabilities">{modelBadges(p, m).map(label => <em key={label}>{label}</em>)}</span>
+                            <span>{customLabel || m}</span>
+                            {customLabel && customLabel !== m && <small className="model-sub-id">{m}</small>}
                           </span>
                           {p.id === provider?.id && m === modelId && (
                             <Icon name="check" size={14} />
@@ -353,15 +337,12 @@ export function ModelPopover({
                       onClick={() => void fetchModels(p)}
                     >
                       <Icon name="reset" size={12} />
-                      获取 {p.name} 可用模型
+                      获取 {p.name} 模型
                     </button>
                   </section>
                 ))}
               {notice && <small role="status">{notice}</small>}
             </div>
-            <small className="model-tier-tip">
-              深度完整编曲推荐 <code>gpt-6.3-astra</code>；日常局部修改可选 <code>sol</code>
-            </small>
             <button
               type="button"
               className="model-manage"

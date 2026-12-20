@@ -147,7 +147,7 @@ async function checkWorkbenchPaste(win) {
 
   async function check(label, type, prefix) {
     const field = type === "textarea" ? 'document.querySelector(".work textarea")'
-      : `[...document.querySelectorAll("dialog.provider-page[open] label")].find(l => l.textContent.trim() === ${JSON.stringify(label)})?.querySelector("input")`;
+      : `(document.querySelector('dialog.provider-page[open] [aria-label=' + JSON.stringify(${JSON.stringify(label)}) + ']') || [...document.querySelectorAll("dialog.provider-page[open] label")].find(l => l.textContent.replace(/\\*/g, "").trim() === ${JSON.stringify(label)})?.querySelector("input"))`;
     await wait(`!!${field}`);
     for (const method of ["Ctrl+V", "Shift+Insert", "native", "context"]) {
       const [actualType, focused, x, y] = await js(`(() => {
@@ -192,9 +192,7 @@ async function checkWorkbenchPaste(win) {
   }
   await check("Chat", "textarea", "乐句 🎵 ");
   await js('document.querySelector(".model-trigger[aria-label=配置模型]").click()');
-  const preset = '[...document.querySelectorAll("dialog.provider-page[open] [aria-label=供应商预设] button")].find(b => b.textContent.trim() === "Ollama")';
-  await wait(`!!${preset}`);
-  await js(`${preset}.click()`);
+  await wait('!!document.querySelector("dialog.provider-page[open] input[aria-label=供应商名称]")');
   await check("API Key", "password", "fake-key-");
   await check("Base URL", "url", "https://example.invalid/");
   await check("Model ID", "text", "test-model-");
