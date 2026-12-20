@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -18,10 +18,22 @@ import { ensureSoundFont, findSoundFont, soundFontHint } from "./soundfont.mjs";
 
 const commonFlags = ["--force", "--no-download", "--help"];
 const setupFlags = ["--skip-desktop", "--desktop-only", "--build-only"];
-const dependencyMarkers = {
-  music_integration: "@modelcontextprotocol/sdk/package.json",
-  music_agent_core: "yauzl/package.json",
-  music_desktop: "electron/package.json",
+const dependencyChecks = {
+  music_integration: {
+    commands: ["tsc", "tsx"],
+    entries: ["@modelcontextprotocol/sdk/package.json", "@modelcontextprotocol/sdk/dist/esm/server/index.js", "tsx/dist/cli.mjs"],
+  },
+  music_agent_core: {
+    commands: ["tsc"],
+    entries: ["yauzl/package.json", "yauzl/index.js"],
+  },
+  music_desktop: {
+    commands: ["tsc", "vite", "esbuild", "electron"],
+    entries: [
+      "electron/package.json", "electron/index.js", "electron/cli.js", "vite/bin/vite.js",
+      "esbuild/bin/esbuild", "esbuild/lib/main.js", "@electron-forge/cli/dist/electron-forge.js",
+    ],
+  },
 };
 
 export function preparationFlags(args, extra = []) {
@@ -33,25 +45,58 @@ export function preparationFlags(args, extra = []) {
   return flags;
 }
 
+function nonemptyFile(file) {
+  const stat = statSync(file, { throwIfNoEntry: false });
+  return stat?.isFile() && stat.size > 0;
+}
+
+function electronReady(deps) {
+  // Importing Electron can download it. Inspect the same launcher path without side effects.
+  const electron = path.join(deps, "electron");
+  const dist = process.env.ELECTRON_OVERRIDE_DIST_PATH || path.join(electron, "dist");
+  const binary = process.platform === "darwin" ? "Electron.app/Contents/MacOS/Electron" : windows ? "electron.exe" : "electron";
+  const file = path.join(dist, binary);
+  const marker = path.join(electron, "path.txt");
+  return isExecutable(file) && nonemptyFile(file) && nonemptyFile(marker) && readFileSync(marker, "utf8") === binary;
+}
+
+function dependenciesReady(module, deps) {
+  const { commands, entries } = dependencyChecks[module];
+  for (const name of commands) {
+    const file = path.join(deps, ".bin", windows ? name + ".cmd" : name);
+    if (!isExecutable(file) || !nonemptyFile(file)) return false;
+  }
+  for (const entry of ["typescript/bin/tsc", "typescript/lib/tsc.js", ...entries]) {
+    if (!nonemptyFile(path.join(deps, entry))) return false;
+  }
+  return module !== "music_desktop" || electronReady(deps);
+}
+
 function installDependencies(selected, force) {
   for (const module of selected) {
     const dir = path.join(root, module);
-    const stamp = path.join(dir, "node_modules", ".setup-stamp");
+    const deps = path.join(dir, "node_modules");
+    const stamp = path.join(deps, ".setup-stamp");
     const fingerprint = createHash("sha256")
       .update(readFileSync(path.join(dir, "package-lock.json")))
       .update(`${process.platform}/${process.arch}/${process.versions.modules}/include-dev`)
       .digest("hex");
     if (
       !force &&
-      existsSync(path.join(dir, "node_modules", dependencyMarkers[module])) &&
-      existsSync(stamp) &&
-      readFileSync(stamp, "utf8") === fingerprint
+      nonemptyFile(stamp) &&
+      readFileSync(stamp, "utf8") === fingerprint &&
+      dependenciesReady(module, deps)
     ) {
       console.log(`复用 ${module} 的 npm 依赖。`);
       continue;
     }
     console.log(`安装 ${module} 的 npm 依赖…`);
     npm(["--prefix", module, "ci", "--include=dev"]);
+    // Electron 44 installs the binary lazily, so npm ci alone may leave dist missing.
+    if (module === "music_desktop" && !electronReady(deps)) {
+      run(process.execPath, [path.join(deps, "electron", "install.js")]);
+    }
+    if (!dependenciesReady(module, deps)) throw new Error(`${module} 安装后缺少必要的构建入口或可执行文件。`);
     writeFileSync(stamp, fingerprint);
   }
 }

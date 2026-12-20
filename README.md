@@ -1,4 +1,4 @@
-# Master Music v0.2.6
+# Master Music v0.2.7
 
 **用一句话起稿，在钢琴卷帘里改一个音，再把整首歌交给 DAW。**
 
@@ -10,13 +10,13 @@
 
 ## 怎样做一首歌
 
-当前源码版使用一条可折叠的项目侧栏，集中管理新建、打开、搜索、置顶与拖拽排序的项目和对话树，底部可打开音色库与设置。宽窗口内对话与编曲台可拖动分隔线并排使用，窄窗口可在两者之间切换。
+在可折叠的项目侧栏打开、新建和整理项目，搜索或置顶对话，也可从底部打开音色库。宽窗口内可拖动分隔线调整对话与编曲台的宽度，窄窗口可在两者之间切换。
 
 - **起稿**　选「自由直写」或「引导追问」，也可在蓝图弹窗填写已确定的要求，发送前可逐个移除标签。只讨论想法时可独立开启「仅提供建议」。
 - **精修**　锁住想保留的声部，逐音调整力度与时值。逐轮保存的写入可在[版本历史](docs/USER_MANUAL.md#版本历史)按每页 30 条查阅。可在当前工程和选定历史版本之间切换试听，确认回滚时会先保存保护版本。
 - **交付**　从居中的导出弹窗生成音频、曲谱或 DAW 交接包。独立曲谱和作品资料包共用排谱规则，自动处理调号、谱号、钢琴双谱表、临时记号与附点、延音。
 
-**源码版混音**　用[分组总线](docs/USER_MANUAL.md#调音台与母带计量)一起调节弦乐，给副歌加大空间，让尾声渐弱。也可以选中重点音轨、加载参考曲，让 AI 先生成候选。[等响对比原版和候选](docs/USER_MANUAL.md#试听和撤销)，满意再应用。导出时若真峰值偏高，可一键生成衰减后的[安全副本](docs/USER_MANUAL.md#导出当前工程)。
+**混音**　用[分组总线](docs/USER_MANUAL.md#调音台与母带计量)一起调节弦乐，给副歌加大空间，让尾声渐弱。也可以选中重点音轨、加载参考曲，让 AI 先生成候选。[等响对比原版和候选](docs/USER_MANUAL.md#试听和撤销)，满意再应用。导出时若真峰值偏高，可一键生成衰减后的[安全副本](docs/USER_MANUAL.md#导出当前工程)。
 
 ## 十种风格试听
 
@@ -39,29 +39,29 @@
 
 ## 为什么能接着改
 
-[系统架构](docs/ARCHITECTURE.md)沿着一次写入，说明模型如何通过十个 MCP 工具操作工程，以及 Rust 音频引擎如何把音符、效果和共享返回渲染为声音。[设计哲学](docs/DESIGN_PHILOSOPHY.md)按产品形态、审美边界、架构分层、交互路由、上下文缓存与交付验证六个维度，说明哪些决定留给创作者、哪些交由程序强校验。
+手动编辑与模型写入使用同一份本地工程。每次写入按工程修订核对，混音候选可先试听再应用。实现与接口见[系统架构](docs/ARCHITECTURE.md)和[共享契约](contracts/README.md)。创作者与程序的职责见[设计哲学](docs/DESIGN_PHILOSOPHY.md)。
 
 ## 下载与开始
 
-从 [v0.2.6 发布页][release]下载对应平台安装包。下载后请用发布页的 `SHA256SUMS.txt` 核对文件，升级前退出应用并[备份工程](music_desktop/README.md#导入备份与恢复)。
+从 [v0.2.7 发布页][release]下载对应平台安装包。下载后请用发布页的 `SHA256SUMS.txt` 核对文件，升级前退出应用并[备份工程](music_desktop/README.md#导入备份与恢复)。
 
 | 系统 | 安装包 | 安装方法 |
 | --- | --- | --- |
-| Windows 10 / 11 x64 | [Master-Music-0.2.6-win-x64-Setup.exe][windows] | 运行安装向导，从开始菜单启动 |
-| macOS Apple Silicon | [Master-Music-0.2.6-macos-arm64.zip][macos] | 解压，将 `Master Music.app` 拖入「应用程序」 |
-| Debian / Ubuntu amd64 | [master-music-desktop_0.2.6_amd64.deb][debian] | 在下载目录运行 `sudo apt install ./master-music-desktop_0.2.6_amd64.deb` |
-| Fedora 43 x86_64 | [master-music-desktop-0.2.6-1.fc43.x86_64.rpm][fedora] | 在下载目录运行 `sudo dnf install ./master-music-desktop-0.2.6-1.fc43.x86_64.rpm` |
+| Windows 10 / 11 x64 | [Master-Music-0.2.7-win-x64-Setup.exe][windows] | 运行安装向导，从开始菜单启动 |
+| macOS Apple Silicon | [Master-Music-0.2.7-macos-arm64.zip][macos] | 解压，将 `Master Music.app` 拖入「应用程序」 |
+| Debian / Ubuntu amd64 | [master-music-desktop_0.2.7_amd64.deb][debian] | 在下载目录运行 `sudo apt install ./master-music-desktop_0.2.7_amd64.deb` |
+| Fedora 43 x86_64 | [master-music-desktop-0.2.7-1.fc43.x86_64.rpm][fedora] | 在下载目录运行 `sudo dnf install ./master-music-desktop-0.2.7-1.fc43.x86_64.rpm` |
 
 Windows、DEB 和 RPM 安装包未签名，macOS 版没有 Developer ID 签名或公证。请核对[安装包与素材来源](docs/PACKAGE_SOURCES.md)。
 
-[release]: https://github.com/MasterMind-source/master_music/releases/tag/v0.2.6
-[windows]: https://github.com/MasterMind-source/master_music/releases/download/v0.2.6/Master-Music-0.2.6-win-x64-Setup.exe
-[macos]: https://github.com/MasterMind-source/master_music/releases/download/v0.2.6/Master-Music-0.2.6-macos-arm64.zip
-[debian]: https://github.com/MasterMind-source/master_music/releases/download/v0.2.6/master-music-desktop_0.2.6_amd64.deb
-[fedora]: https://github.com/MasterMind-source/master_music/releases/download/v0.2.6/master-music-desktop-0.2.6-1.fc43.x86_64.rpm
+[release]: https://github.com/MasterMind-source/master_music/releases/tag/v0.2.7
+[windows]: https://github.com/MasterMind-source/master_music/releases/download/v0.2.7/Master-Music-0.2.7-win-x64-Setup.exe
+[macos]: https://github.com/MasterMind-source/master_music/releases/download/v0.2.7/Master-Music-0.2.7-macos-arm64.zip
+[debian]: https://github.com/MasterMind-source/master_music/releases/download/v0.2.7/master-music-desktop_0.2.7_amd64.deb
+[fedora]: https://github.com/MasterMind-source/master_music/releases/download/v0.2.7/master-music-desktop-0.2.7-1.fc43.x86_64.rpm
 
 1. 在项目侧栏点「打开离线示例工程」，播放《潮汐来信》。静音长笛再恢复，比较电钢琴的应答。
-2. 从侧栏新建空工程即可手动编辑。需要 AI 时进入[「设置 → 模型连接」](docs/USER_MANUAL.md#连接模型)，直接填写名称、接口协议、请求地址、API Key 与默认模型（支持一键获取模型列表、测试连接与修改上下文/最大输出），按需展开高级设置。当前对话和新对话默认模型可分别设置。测试连接和创作可能计费。
+2. 从侧栏新建空工程即可手动编辑。需要 AI 时，在「设置 → 模型连接」填写供应商和模型，测试连接后添加。测试连接和创作可能计费。操作见[连接模型](docs/USER_MANUAL.md#连接模型)。
 3. 修改后核对「工程已保存」，再按[交接步骤](docs/USER_MANUAL.md#daw-交接与分轨)导出。
 
 ## 从源码启动

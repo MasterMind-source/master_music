@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 env:
   CARGO_BUILD_JOBS: '4'
@@ -17,6 +18,8 @@ env:
   MUSIC_SINGLE_ELECTRON: '1'
 
 jobs:
+  # Intermediate names are stable within a run. Only rerun producers replace
+  # them. Promotion revalidates all four and pins new IDs to its own attempt.
   soundfont:
     runs-on: ubuntu-latest
     steps:
@@ -31,11 +34,12 @@ jobs:
           cp music_desktop/licenses/FluidR3.txt "$RUNNER_TEMP/desktop-gm/"
       - uses: actions/upload-artifact@v4
         with:
-          name: licensed-gm-${{ github.run_attempt }}
+          name: licensed-gm
           path: ${{ runner.temp }}/desktop-gm
           if-no-files-found: error
           compression-level: 0
-          retention-days: 2
+          overwrite: true
+          retention-days: 14
 
   checks:
     needs: soundfont
@@ -101,18 +105,19 @@ jobs:
           npm --prefix music_desktop run resources
           xvfb-run -a -s "-screen 0 1600x1000x24" npm --prefix music_desktop test
           npm --prefix music_desktop run make
-          package=music_desktop/out/make/deb/x64/master-music-desktop_0.2.6_amd64.deb
+          package=music_desktop/out/make/deb/x64/master-music-desktop_0.2.7_amd64.deb
           dpkg-deb -x "$package" "$RUNNER_TEMP/desktop-package"
           executable=$(find "$RUNNER_TEMP/desktop-package/usr/lib" -type f -name master-music-desktop -print -quit)
           test -x "$executable"
           xvfb-run -a npm --prefix music_desktop run smoke:installed -- "$executable"
       - uses: actions/upload-artifact@v4
         with:
-          name: stage-${{ github.run_attempt }}-debian
-          path: music_desktop/out/make/deb/x64/master-music-desktop_0.2.6_amd64.deb
+          name: stage-debian
+          path: music_desktop/out/make/deb/x64/master-music-desktop_0.2.7_amd64.deb
           if-no-files-found: error
           compression-level: 0
-          retention-days: 2
+          overwrite: true
+          retention-days: 14
 
   fedora:
     needs: soundfont
@@ -139,7 +144,9 @@ jobs:
           key: electron-fedora-${{ hashFiles('music_desktop/package-lock.json') }}
       - uses: actions/download-artifact@v4
         with:
-          name: licensed-gm-${{ github.run_attempt }}
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+          name: licensed-gm
           path: gm
       - name: Build Fedora 43 x86_64 RPM
         shell: bash
@@ -148,14 +155,15 @@ jobs:
           export HME_FLUIDR3_GM_SF2="$PWD/gm/FluidR3_GM.sf2"
           npm run setup -- --desktop-only --no-download
           npm --prefix music_desktop run make
-          rpm -K --nosignature music_desktop/out/make/rpm/x86_64/master-music-desktop-0.2.6-1.fc43.x86_64.rpm
+          rpm -K --nosignature music_desktop/out/make/rpm/x86_64/master-music-desktop-0.2.7-1.fc43.x86_64.rpm
       - uses: actions/upload-artifact@v4
         with:
-          name: stage-${{ github.run_attempt }}-fedora
-          path: music_desktop/out/make/rpm/x86_64/master-music-desktop-0.2.6-1.fc43.x86_64.rpm
+          name: stage-fedora
+          path: music_desktop/out/make/rpm/x86_64/master-music-desktop-0.2.7-1.fc43.x86_64.rpm
           if-no-files-found: error
           compression-level: 0
-          retention-days: 2
+          overwrite: true
+          retention-days: 14
 
   native-desktop:
     needs: soundfont
@@ -192,7 +200,9 @@ jobs:
           key: win-tools-v1-${{ hashFiles('music_desktop/package-lock.json', 'scripts/setup.ps1') }}
       - uses: actions/download-artifact@v4
         with:
-          name: licensed-gm-${{ github.run_attempt }}
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+          name: licensed-gm
           path: ${{ runner.temp }}/desktop-gm
       - uses: actions/setup-python@v5
         if: runner.os == 'Windows'
@@ -256,26 +266,28 @@ jobs:
           HME_FLUIDR3_GM_SF2: ${{ runner.temp }}/desktop-gm/FluidR3_GM.sf2
         run: |
           npm --prefix music_desktop run make
-          ditto -x -k music_desktop/out/make/zip/darwin/arm64/Master-Music-0.2.6-macos-arm64.zip "$RUNNER_TEMP/音乐 test"
+          ditto -x -k music_desktop/out/make/zip/darwin/arm64/Master-Music-0.2.7-macos-arm64.zip "$RUNNER_TEMP/音乐 test"
           npm --prefix music_desktop run smoke:installed -- "$RUNNER_TEMP/音乐 test/Master Music.app/Contents/MacOS/master-music-desktop"
       - uses: actions/upload-artifact@v4
         if: runner.os == 'macOS'
         with:
-          name: stage-${{ github.run_attempt }}-macos
-          path: music_desktop/out/make/zip/darwin/arm64/Master-Music-0.2.6-macos-arm64.zip
+          name: stage-macos
+          path: music_desktop/out/make/zip/darwin/arm64/Master-Music-0.2.7-macos-arm64.zip
           if-no-files-found: error
           compression-level: 0
-          retention-days: 2
+          overwrite: true
+          retention-days: 14
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Windows'
         with:
-          name: stage-${{ github.run_attempt }}-windows
+          name: stage-windows
           path: |
-            music_desktop/out/make/windows/x64/Master-Music-0.2.6-win-x64-Setup.exe
+            music_desktop/out/make/windows/x64/Master-Music-0.2.7-win-x64-Setup.exe
             music_desktop/out/make/windows/x64/windows-manifest.json
           if-no-files-found: error
           compression-level: 0
-          retention-days: 2
+          overwrite: true
+          retention-days: 14
 
   promote:
     needs: [soundfont, checks, fedora, native-desktop]
@@ -284,7 +296,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          pattern: stage-${{ github.run_attempt }}-*
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+          pattern: stage-*
           path: staged
       - name: Check the complete set before promoting any package
         run: |
@@ -294,7 +308,7 @@ jobs:
         id: windows
         with:
           name: release-${{ github.run_attempt }}-windows
-          path: staged/stage-${{ github.run_attempt }}-windows/
+          path: staged/stage-windows/
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
@@ -302,7 +316,7 @@ jobs:
         id: macos
         with:
           name: release-${{ github.run_attempt }}-macos
-          path: staged/stage-${{ github.run_attempt }}-macos/
+          path: staged/stage-macos/
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
@@ -310,7 +324,7 @@ jobs:
         id: debian
         with:
           name: release-${{ github.run_attempt }}-debian
-          path: staged/stage-${{ github.run_attempt }}-debian/
+          path: staged/stage-debian/
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
@@ -318,7 +332,7 @@ jobs:
         id: fedora
         with:
           name: release-${{ github.run_attempt }}-fedora
-          path: staged/stage-${{ github.run_attempt }}-fedora/
+          path: staged/stage-fedora/
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
@@ -329,3 +343,9 @@ jobs:
           DEBIAN_ID: ${{ steps.debian.outputs.artifact-id }}
           FEDORA_ID: ${{ steps.fedora.outputs.artifact-id }}
         run: python3 scripts/release_assets.py summary >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ci-lock-${{ github.run_attempt }}
+          path: ci-lock.json
+          if-no-files-found: error
+          retention-days: 14

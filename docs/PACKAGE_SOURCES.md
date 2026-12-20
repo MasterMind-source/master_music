@@ -1,16 +1,16 @@
 # Master Music 安装包与素材来源
 
-[下载表](../README.md#下载与开始)对应 [发布清单](../scripts/release_assets.py)中的 `v0.2.6`，四个平台安装包的版本均为 `0.2.6`。调音台与混音操作见[图文手册](USER_MANUAL.md#调音台与母带计量)。安装包版本、工程最低应用版本和工程 Schema 版本各自独立核对。
+四个平台的安装包均为 `0.2.7`。按[下载表](../README.md#下载与开始)选择平台，再按本页核对安装文件、运行资源与许可。迁移工程时，请另查[工程兼容性](#工程兼容性)。
 
 ## 核对安装包与运行资源
 
-- 下载后请按发布页的 `SHA256SUMS.txt` 核对安装包文件本身。Windows CI 归档另含 `windows-manifest.json`，记录文件名、版本、架构、AppId、安装包与运行时清单的 SHA-256。
+- 下载后请按发布页的 `SHA256SUMS.txt` 核对安装包。Windows 的打包清单 `windows-manifest.json` 记录文件名、版本、架构、AppId、安装包与运行时清单的 SHA-256。
 - 桌面运行时使用 [Electron 44.12.2](https://github.com/electron/electron/releases/tag/v44.12.2)，依赖清单见[桌面配置](../music_desktop/package.json)。安装目录中的 `resources/runtime/runtime-manifest.json` 记录了运行资源、技能摘要与 JavaScript 组件。
 - [官方技能摘要清单](../music_desktop/scripts/skill-resources.mjs)固定 20 份内置官方技能的 SHA-256（其中 `v0.2.4` 更新了 [C-Pop 抒情](../music_agent_core/skills/cpop-ballad/SKILL.md)和 [K-Pop 电子](../music_agent_core/skills/kpop-electronic/SKILL.md)两份技能）。下方 10 份参考曲风的原始 MIDI 摘要与技能文件摘要用途不同。
 
 ## 工程兼容性
 
-新工程默认使用 Schema 2.0。分享或迁移工程前，请按已写入的特性核对 `minimum_app_version`。若协作者仍在使用旧版本，建议先保留原工程副本，或导出[同起点对齐的 MIDI 和分轨](USER_MANUAL.md#导出当前工程)。
+新工程默认使用 Schema 2.0，引擎仍可读取、保存和渲染 Schema 1.0 工程，语义见[工程格式契约](../contracts/engine-integration/PROJECT_2.md)。分享或迁移工程前，请按已写入的特性核对 `minimum_app_version`。协作者可从[DAW 交接包](USER_MANUAL.md#daw-交接与分轨)取得同起点对齐的 MIDI 和分轨。
 
 | 工程特性 | 最低应用版本与限制 |
 | --- | --- |

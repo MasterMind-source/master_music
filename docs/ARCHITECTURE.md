@@ -1,6 +1,6 @@
-# Master Music v0.2.6 系统架构
+# Master Music v0.2.7 系统架构
 
-从工作区拖动一个音符，或请模型修改整段伴奏，最终都要回答三个问题。谁可以改这份工程？哪一步真的写入了？现在听到的是哪个修订？下文按这三条线说明桌面版的实现。操作步骤见[用户手册](USER_MANUAL.md)，设计原则与取舍见[设计哲学](DESIGN_PHILOSOPHY.md)。
+桌面端的手动编辑与模型写入共用本地工程。宿主核对权限、锁和修订，引擎负责持久化并按指定修订渲染试听。操作步骤见[用户手册](USER_MANUAL.md)，模块间接口见[契约索引](../contracts/interface-index.md)。
 
 ## 五层架构
 
@@ -21,7 +21,7 @@ flowchart TD
     Session -->|状态与试听| UI
 ```
 
-图中按职责分层。终端与桌面是并列入口，终端无需启动 Electron。桌面使用 React、TypeScript 和 Vite，Electron Forge 组织平台构建。发行资源包含编译后的会话、MCP 服务、引擎和技能清单。见[桌面开发说明](../music_desktop/README.md)与[安装包来源](PACKAGE_SOURCES.md)。
+桌面与终端分别启动，共用工程能力和创作技能。桌面使用 React、TypeScript 和 Vite，由 Electron Forge 生成平台应用。随包资源包含会话服务、MCP 服务、引擎和技能。运行与打包见[桌面开发](../music_desktop/README.md)、[终端工作台](../music_agent_core/README.md)和[安装包来源](PACKAGE_SOURCES.md)。
 
 1. **视图**　可折叠的项目侧栏集中提供工程和对话入口。聊天与编曲台按可用宽度并排，窄窗口显示一个面板。时间线、全曲概览与钢琴卷帘把工程时间映射到可见网格。滚动、缩放、选择对象与试听区间互相区分。拖动过程先显示预览，提交后用回读结果刷新。音符列表提供精确编辑入口，输入框保留文本编辑焦点。
 2. **宿主**　[窗口](../music_desktop/src/main.ts)启用沙箱和上下文隔离，关闭 Node 集成。preload 只提供具名 IPC。主进程管理文件授权、媒体、任务代际和子进程。[会话后端](../music_desktop/src/backend-entry.ts)将手势和模型工具请求绑定到实际工程。切换任务后按任务身份分离事件。手工编辑不依赖模型。
@@ -33,7 +33,7 @@ flowchart TD
 
 | 标识 | 含义与校验 |
 | --- | --- |
-| `schema_version` | 新工程默认 [Schema 2.0](../contracts/engine-integration/PROJECT_2.md)。1.0 读取时保留旧混音与尾音语义，显式升级须能核对绑定。未知版本拒绝，合并不改变目标版本。 |
+| `schema_version` | 新工程默认使用 [Schema 2.0](../contracts/engine-integration/PROJECT_2.md)。Schema 1.0 可读取、保存和渲染，沿用原有混音与尾音语义。显式升级须核对绑定。未知版本会被拒绝，合并保留目标版本。 |
 | `desktop_edit.version = 1` | [桌面编辑协议](../contracts/integration-agent/DESKTOP_EDITS.md)以能力位协商可用动作。产品版本、能力版本和工程最低应用版本各自判断。 |
 | `track_id`、`clip_id`、`note_id` | 稳定身份用于选择与补丁。统计 MIDI 时同时查轨级事件和片段内事件，保留通道、控制器和未选事件。音频片段另有素材引用与偏移。 |
 | `sound_binding` | [绑定快照](../contracts/engine-integration/SOUND_V2.md)带资源摘要、目录修订、显示名、预设与通道。缺失状态在运行时核验，保存仍保留原身份。 |
@@ -70,7 +70,7 @@ flowchart LR
 
 ## 工具与沙箱
 
-[v2 声明](../music_agent_core/packages/pi-core/src/v2-tool-schemas.ts)固定 **10 个 MCP 顶层工具**。宿主按任务筛选可见动作，授权、锁和修订仍在执行时检查。
+MCP v2 提供 **10 个顶层工具**，兼容模式提供 27 个工具。宿主按任务筛选可见动作，并在执行时核对授权、锁与修订。见 [Agent Core 端口契约](../contracts/integration-agent/AIP-001_agent_core_capability_needs.md)与 [v2 工具声明](../music_agent_core/packages/pi-core/src/v2-tool-schemas.ts)。
 
 | 工具 | 职责 |
 | --- | --- |
@@ -130,4 +130,4 @@ sequenceDiagram
 - **提交与撤销**　活动候选可取消，进入 `COMMITTING` 后断连须核对持久提交身份，确认 `COMMITTED`、`ABORTED` 或进入 `UNCERTAIN`。同一提交可取回原回执。工程和任务记忆按 `group_id` 协调，保存异常先冻结写入并对账。整组撤销或重做重验锁、修订和栈顶身份。重开可能失去内存历史。
 - **可观测性**　[Run Ledger](../music_desktop/src/desktop-ledger.ts)由 Electron Main 单写，按任务、运行、轮、步骤与调用关联，分段追加 NDJSON。队列有界，磁盘满会报告缺口。仅修复末段残缺末行，中段损坏隔离。全局限 128 MiB、保留 30 天。续作依据是保存回执与核盘结果，日志仅供定位。
 
-[共享契约目录](../contracts/README.md) · [十首作品与工程](../examples/v024-showcase/README.md) · [设计哲学与架构取舍](DESIGN_PHILOSOPHY.md)
+[文档首页](README.md) · [共享契约目录](../contracts/README.md) · [引擎协议](../music_engine/docs/WAVE2_PROTOCOL.md) · [设计哲学](DESIGN_PHILOSOPHY.md)

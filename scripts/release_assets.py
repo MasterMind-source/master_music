@@ -1,4 +1,4 @@
-"""Release invariants shared by CI promotion and the manual release workflow."""
+"""Release invariants shared by CI promotion, tag pushes and manual releases."""
 import hashlib
 import http.client
 import json
@@ -11,26 +11,31 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 from urllib.request import urlopen
 from zipfile import ZipFile
 
-VERSION = "0.2.6"
-TAG = "v0.2.6"
+VERSION = "0.2.7"
+TAG = f"v{VERSION}"
+TAG_REF = f"refs/tags/{TAG}"
 PREVIEW_SHA256 = "ca0900ffce099be910f7f135d324e2d77a04547d50b2470ac04b159450a74e34"
 FILES = {
-    "windows": "Master-Music-0.2.6-win-x64-Setup.exe",
-    "macos": "Master-Music-0.2.6-macos-arm64.zip",
-    "debian": "master-music-desktop_0.2.6_amd64.deb",
-    "fedora": "master-music-desktop-0.2.6-1.fc43.x86_64.rpm",
+    "windows": f"Master-Music-{VERSION}-win-x64-Setup.exe",
+    "macos": f"Master-Music-{VERSION}-macos-arm64.zip",
+    "debian": f"master-music-desktop_{VERSION}_amd64.deb",
+    "fedora": f"master-music-desktop-{VERSION}-1.fc43.x86_64.rpm",
 }
 MANIFEST = "windows-manifest.json"
+CI_LOCK = "ci-lock.json"
 SUMS = "SHA256SUMS.txt"
 UPLOAD = Path("upload")
-NOTES = """Master Music v0.2.6
+NOTES = f"""Master Music {TAG}
 
 ### 更新亮点
-- **极简直出模型配置界面**：彻底去掉供应商预设模板墙与冗余徽章（移除「待验证」「预设」「推荐」提示），提供清晰的直填表单（名称/备注、API Key、接口协议 + 请求地址与内联测试连接、模型列表获取与手动添加、默认模型、可修改的默认上下文窗口 128000 与最大输出 16384）。
-- **轻量模型切换器**：清理模型下拉冗余能力标签，仅保留模型名称、当前勾选与推理强度调节。
+- 改进工程保存和批量导出失败后的回滚与恢复提示，修复极短 MIDI 音符的渲染。
+- 改进 MCP 连接的并发初始化、断线重连和错误处理，并加强音乐工具的输入校验。
+- 修复桌面工作台的项目窗口管理和音色浏览请求顺序问题，改进模型连接设置的保存。
+- 更新用户手册、安装说明和系统架构文档。四个平台的安装包由同一版本的 CI 构建并附有 SHA-256 校验清单。
 
 ---
 
@@ -61,7 +66,17 @@ def members(platform):
 def check_package(platform, folder):
     package = folder / FILES[platform]
     if platform == "windows":
-        # The native job additionally installs this exact hash and inspects the registered version and PE.
+        # The trusted Windows CI job installs this exact package and checks AppId, version,
+        # installed PE architecture and runtime. The Inno loader can have a different architecture.
+        with package.open("rb") as binary:
+            dos = binary.read(64)
+            require(len(dos) == 64 and dos.startswith(b"MZ"), "invalid Windows Setup DOS header")
+            pe_offset = struct.unpack_from("<I", dos, 0x3c)[0]
+            require(pe_offset >= len(dos), "invalid Windows Setup PE offset")
+            binary.seek(pe_offset)
+            pe = binary.read(6)
+            require(pe[:4] == b"PE\0\0" and int.from_bytes(pe[4:], "little") in (0x014c, 0x8664),
+                    "invalid Windows Setup PE signature or machine")
         meta = json.loads((folder / MANIFEST).read_bytes())
         require(meta == dict(version=VERSION, architecture="x64", appId="MasterMusic.Desktop",
                              installer=package.name, sha256=sha(package),
@@ -90,7 +105,7 @@ def stage(summary):
     attempt = os.environ["GITHUB_RUN_ATTEMPT"]
     lock = dict(run_id=os.environ["GITHUB_RUN_ID"], attempt=attempt)
     for platform, name in FILES.items():
-        folder = Path("staged") / f"stage-{attempt}-{platform}"
+        folder = Path("staged") / f"stage-{platform}"
         require({p.name for p in folder.iterdir()} == members(platform), f"unexpected {platform} files")
         if not summary:
             check_package(platform, folder)
@@ -99,6 +114,7 @@ def stage(summary):
             lock[platform + "_sha256"] = sha(folder / name)
     if summary:
         validate_lock(lock)
+        Path(CI_LOCK).write_text(json.dumps(lock), "ascii")
         print("Commit", os.environ["GITHUB_SHA"], "\n\n~~~json\n" + json.dumps(lock, indent=2) + "\n~~~")
 
 
@@ -126,24 +142,86 @@ def api(resource, method="GET", data=None, destination=None):
     return json.loads(subprocess.check_output(args, input=json.dumps(data).encode() if data else None))
 
 
+def workflow_commit():
+    sha = os.environ["GITHUB_SHA"]
+    if os.environ.get("GITHUB_REF", "").startswith("refs/tags/"):
+        require(os.environ["GITHUB_REF"] == TAG_REF, "unexpected release tag")
+        return output("git", "rev-parse", "--verify", sha + "^{commit}")
+    return sha
+
+
+def verify_run(run, run_id):
+    require(str(run["id"]) == run_id and run["path"] == ".github/workflows/ci.yml"
+            and run["head_repository"]["full_name"] == os.environ["GITHUB_REPOSITORY"]
+            and run["event"] in ("push", "workflow_dispatch") and run["head_branch"] == "main"
+            and run["head_sha"] == workflow_commit(), "untrusted CI run")
+
+
 def verify_source(lock):
     validate_lock(lock)
-    repo = os.environ["GITHUB_REPOSITORY"]
     run = api("actions/runs/" + lock["run_id"])
-    require(str(run["id"]) == lock["run_id"] and str(run["run_attempt"]) == lock["attempt"]
-            and run["status"] == "completed" and run["conclusion"] == "success"
-            and run["path"] == ".github/workflows/ci.yml" and run["head_repository"]["full_name"] == repo
-            and run["event"] in ("push", "workflow_dispatch") and run["head_branch"] == "main",
-            "untrusted or stale CI attempt")
+    verify_run(run, lock["run_id"])
+    require(str(run["run_attempt"]) == lock["attempt"] and run["status"] == "completed"
+            and run["conclusion"] == "success", "unsuccessful or stale CI attempt")
     # A local checkout alone cannot detect a tag moved while the draft was being checked.
-    commit = output("git", "rev-parse", "--verify", f"refs/tags/{TAG}^{{commit}}")
-    require(run["head_sha"] == commit == os.environ["GITHUB_SHA"], "workflow, CI and tag must match")
+    commit = output("git", "rev-parse", "--verify", TAG_REF + "^{commit}")
+    require(run["head_sha"] == commit, "workflow, CI and tag must match")
     obj = api("git/ref/tags/" + TAG)["object"]
+    if os.environ.get("GITHUB_REF") == TAG_REF:
+        require(obj["type"] == "tag", "expected an annotated release tag")
+        tag_sha = output("git", "rev-parse", "--verify", TAG_REF + "^{tag}")
+        require(obj["sha"] == tag_sha and os.environ["GITHUB_SHA"] in (tag_sha, commit),
+                "remote annotated tag changed")
     for _ in range(8):
         if obj["type"] != "tag":
             break
         obj = api("git/tags/" + obj["sha"])["object"]
     require(obj["type"] == "commit" and obj["sha"] == commit, "remote tag changed")
+
+
+def require_tag_push():
+    require(os.environ.get("GITHUB_EVENT_NAME") == "push" and os.environ.get("GITHUB_REF") == TAG_REF,
+            "expected a push of " + TAG_REF)
+
+
+def resolve():
+    require_tag_push()
+    commit = workflow_commit()
+    run_id = None
+    resource = f"actions/workflows/ci.yml/runs?branch=main&head_sha={commit}"
+    for _ in range(30):
+        runs = api(resource)["workflow_runs"]
+        if runs:
+            run_id = str(runs[0]["id"])
+            break
+        time.sleep(10)
+    require(run_id and re.fullmatch("[1-9][0-9]*", run_id), "missing or invalid main CI run")
+    # The resolve job has a timeout. Never fall back to an older successful attempt.
+    while True:
+        run = api("actions/runs/" + run_id)
+        verify_run(run, run_id)
+        if run["status"] == "completed":
+            require(run["conclusion"] == "success", "CI run did not succeed")
+            break
+        time.sleep(25)
+
+    attempt = str(run["run_attempt"])
+    name = "ci-lock-" + attempt
+    artifacts = api(f"actions/runs/{run_id}/artifacts?name={name}")["artifacts"]
+    require(len(artifacts) == 1 and artifacts[0]["name"] == name and not artifacts[0]["expired"],
+            "missing, expired or ambiguous CI lock")
+    artifact = artifacts[0]
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp) / "lock.zip"
+        api(f"actions/artifacts/{artifact['id']}/zip", destination=path)
+        require(artifact["digest"] == "sha256:" + sha(path), "CI lock archive digest mismatch")
+        with ZipFile(path) as archive:
+            require(archive.namelist() == [CI_LOCK], "unexpected CI lock archive")
+            lock = json.loads(archive.read(CI_LOCK))
+    require(lock["run_id"] == run_id and lock["attempt"] == attempt, "CI lock belongs to another attempt")
+    verify_source(lock)
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
+        print("lock=" + json.dumps(lock), file=stream)
 
 
 def download(lock, platform, folder):
@@ -152,11 +230,12 @@ def download(lock, platform, folder):
     require(str(artifact["id"]) == artifact_id and not artifact["expired"]
             and artifact["name"] == f"release-{lock['attempt']}-{platform}"
             and str(artifact["workflow_run"]["id"]) == lock["run_id"]
-            and artifact["workflow_run"]["head_sha"] == os.environ["GITHUB_SHA"],
+            and artifact["workflow_run"]["head_sha"] == workflow_commit(),
             f"wrong CI artifact for {platform}")
     with tempfile.TemporaryDirectory() as temp:
         package = Path(temp) / "artifact.zip"
         api(f"actions/artifacts/{artifact_id}/zip", destination=package)
+        require(artifact["digest"] == "sha256:" + sha(package), f"CI archive digest mismatch for {platform}")
         with ZipFile(package) as archive:
             require(sorted(archive.namelist()) == sorted(members(platform)), "unexpected archive entries")
             for name in members(platform):
@@ -195,7 +274,7 @@ def upload(release_id, file):
 def verify_upgrade(lock):
     validate_lock(lock)
     proof = json.loads(os.environ.get("APPROVED_10B_JSON") or "null")
-    require(proof == dict(result="PASS", commit=os.environ["GITHUB_SHA"], lock=lock,
+    require(proof == dict(result="PASS", commit=workflow_commit(), lock=lock,
                           preview_sha256=PREVIEW_SHA256), "missing or stale approved 10B evidence")
 
 
@@ -214,12 +293,29 @@ def verify_public(lock):
         verify_files(folder, lock)
 
 
-def publish(lock):
-    verify_upgrade(lock)
+def require_unused_tag(own_draft=None):
+    # Listing with write access includes drafts. Fail closed on any API error.
+    page = 1
+    while True:
+        releases = api(f"releases?per_page=100&page={page}")
+        for item in releases:
+            if item["tag_name"] == TAG:
+                require(item["id"] == own_draft and item["draft"], "release already exists for " + TAG)
+        if len(releases) < 100:
+            return
+        page += 1
+
+
+def publish(lock, *, from_tag=False):
+    if from_tag:
+        require_tag_push()
+    else:
+        verify_upgrade(lock)
     verify_files(UPLOAD, lock)
     verify_source(lock)
+    require_unused_tag()
     draft = api("releases", "POST", dict(tag_name=TAG, name="Master Music " + TAG,
-                target_commitish=os.environ["GITHUB_SHA"], body=NOTES, draft=True, prerelease=False))
+                target_commitish=workflow_commit(), body=NOTES, draft=True, prerelease=False))
     require(draft["draft"] and draft["prerelease"] is False and draft["tag_name"] == TAG, "expected standard release draft")
     rid = draft["id"]
     uploaded = {f.name: upload(rid, f) for f in UPLOAD.iterdir()}
@@ -234,8 +330,9 @@ def publish(lock):
             and current["body"].replace("\r\n", "\n") == NOTES
             and sorted((a["name"], a["id"]) for a in current["assets"]) == sorted(uploaded.items()),
             "draft changed during verification")
+    require_unused_tag(rid)
     verify_source(lock)
-    result = api(f"releases/{rid}", "PATCH", dict(draft=False, prerelease=False))
+    result = api(f"releases/{rid}", "PATCH", dict(draft=False, prerelease=False, make_latest="true"))
     require(result["prerelease"] is False and not result["draft"], "publication failed")
     verify_public(lock)
 
@@ -243,9 +340,11 @@ def publish(lock):
 def main(action):
     if action in ("stage", "summary"):
         return stage(action == "summary")
+    if action == "resolve":
+        return resolve()
     lock = json.loads(os.environ["LOCK_JSON"])
-    if action == "publish":
-        return publish(lock)
+    if action in ("publish", "publish-tag"):
+        return publish(lock, from_tag=action == "publish-tag")
     require(action in ("windows", "prepare"), "unexpected action")
     verify_source(lock)
     UPLOAD.mkdir()
