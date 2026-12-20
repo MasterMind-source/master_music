@@ -1,6 +1,9 @@
 import { masterHeadroom } from '../core/true-peak.js';
 import { hostArguments, type FieldPath } from '../../mix-wire.js';
-import { masterTrim, mixFields, normalizeMixInput, preflightMix, targetIds, updateFields, validateMix } from './mix.js';
+import { masterTrim, mixFields, normalizeMixInput, preflightMix, targetIds, updateFields } from './mix.js';
+import {
+  audioLearningActions, audioModes, audioOperation, base, checkCopyScope, id, parseToolArguments, rangeFields, type AudioOperation,
+} from './tool-validation.js';
 import { scoreSummary } from '../core/score-summary.js';
 import { midiOverridesSchema, extractMidiReference, midiSkillDraft } from '../core/midi-reference.js';
 import { calibrateSmf } from '../core/midi-io.js';
@@ -28,7 +31,6 @@ import { assertProjectSchema, ControlChange, IntegrationError, Note, TrackSummar
 import { Sandbox, validateTranscriptionFileName, type AudioSnapshotSource } from '../core/sandbox.js';
 import { ingestAudio, AudioDecodeProcessRegistry } from '../core/audio-ingest.js';
 import { measureAuditionPair, measureEnsembleBalance } from '../core/audition-loudness.js';
-import { SubprocessGroupRegistry } from '../core/subprocess-groups.js';
 import { createAmtProviders } from '../core/amt-providers.js';
 import { readAudioWithBeatGrid } from '../core/audio-reader.js';
 import {
@@ -48,7 +50,6 @@ import {
   stemBandOverlap,
   auditFrames, concurrentBands, sectionLoudness, measureWavPeak, analyzeStemAudibility, analyzeStemAudibilityWithFiles, analyzeStemSignal, inspectNoteWindows, sliceTrackEvents,
   stemActivityWindows,
-  linearToDbfs,
   StemActivity,
   FormAuditExportMeta,
   FormAuditSectionInput,
@@ -116,7 +117,6 @@ const tempoMap = z.array(z.object({ beat: z.number().finite().nonnegative(), bpm
   curve: z.enum(['step', 'linear']).optional() }).strict()).max(128).optional();
 const meterMap = z.array(z.object({ beat: z.number().finite().nonnegative(), numerator: z.number().int().min(1).max(64),
   denominator: z.number().int().min(1).max(64).refine(n => (n & (n - 1)) === 0) }).strict()).max(128).optional();
-const id = z.string().min(1);
 const reviseId = id.regex(/\S/);
 const note = z
   .object({
@@ -181,25 +181,11 @@ const GM_PRESET_PROGRAMS = new Map(Object.entries({
   'gm.synth_lead': 80, 'gm.warm_pad': 89, 'gm.synth_drum': 118,
   'gm.drums_standard': 0, 'gm.drums_room': 8, 'gm.drums_electronic': 24,
 }));
-const base = {
-  session_id: id.optional(),
-  expected_revision: z.number().int().nonnegative().optional(),
-  operation_id: id.optional(),
-};
-const rangeFields = {
-  start_bar: z.number().min(0).optional(),
-  end_bar: z.number().positive().optional(),
-  start_beat: z.number().min(0).optional(),
-  end_beat: z.number().positive().optional(),
-  start_seconds: z.number().min(0).optional(),
-  end_seconds: z.number().positive().optional(),
-};
 const audioAnalysisFields = {
   expected_sha256: z.string().length(64).regex(/^[0-9a-f]+$/i).optional(),
   bpm_hint: audioBpmSchema.optional(),
   meter_hint: audioMeterSchema.optional(),
 };
-const audioLearningActions = ['learn_audio', 'learn_form_audio', 'learn_reference_bundle'] as const;
 const referenceTrackImportSchema = z.object({
   import_id: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}$/),
   track_indexes: z.array(z.number().int().nonnegative()).min(1).max(64)
@@ -209,28 +195,6 @@ const referenceTrackImportSchema = z.object({
   reconcile_only: z.boolean().default(false),
 }).strict();
 const referenceActions = ['learn_reference_bundle', 'save_reference_bundle', 'list_reference_bundles', 'get_reference_bundle', 'invalidate_reference_bundles', 'suggest_reference_packs', 'export_reference_fact_draft'];
-const audioModes = ['audio_read', 'audio_transcribe'] as const;
-type AudioOperation = typeof audioLearningActions[number] | typeof audioModes[number];
-
-function audioOperation(tool: string, input?: { action?: string; mode?: string; staged_ref?: string; midi_overrides?: unknown }): AudioOperation | undefined {
-  if (input?.action === 'learn_reference_bundle' && (input.staged_ref !== undefined || input.midi_overrides !== undefined)) return undefined;
-  if (tool === 'music_style' && audioLearningActions.includes(input?.action as any)) {
-    return input!.action as AudioOperation;
-  }
-  if (tool === 'music_analyze' && (input?.mode === 'audio_read' || input?.mode === 'audio_transcribe')) {
-    return input.mode;
-  }
-  return undefined;
-}
-
-function checkCopyScope(tool: string, args: Record<string, any>): void {
-  if (tool === 'music_arrange' && args.action === 'copy_section' &&
-      !(Array.isArray(args.track_ids) && args.track_ids.length && args.track_ids.every((id: unknown) => typeof id === 'string' && id.trim()))) {
-    throw new IntegrationError('invalid_input', 'copy_section_track_ids_required', false,
-      'use_explicit_track_ids_from_current_project_for_copy_section');
-  }
-}
-
 function writesMix(name: string, action: unknown) {
   return name === 'music_mix' && action !== 'effect_query' || name === 'music_mix_update' ||
     name === 'music_arrange' && action === 'setup_from_blueprint';
@@ -619,6 +583,7 @@ function arrangerWriteMatches(track: any, plan: {
 export type ServiceOptions = AdapterOptions & { explicitCopyTargets?: boolean };
 
 type OperationEntry = { signature: string } & ({ result: any } | { error: IntegrationError });
+const MAX_OPERATION_RECEIPTS_PER_SESSION = 256;
 const MAX_ARRANGER_OPERATIONS = 256;
 // A full-range audit render needs the same per-request budget as an ordinary audio export.
 const AUDIO_EXPORT_TIMEOUT_MS = 120_000;
@@ -697,9 +662,11 @@ export class MusicService {
   private closedSession?: string;
   private lastBlueprint?: { sessionId: string; revision: number; blueprint: StyleBlueprint };
   private readonly midiPreviewKey = crypto.randomBytes(32);
-  private readonly operationCache = new Map<string, OperationEntry>();
+  private readonly operationCache = new Map<string | undefined, Map<string, OperationEntry>>();
+  private readonly retiredOperations = new Map<string, string>();
+  private recoveryReceipt?: OperationEntry;
   private readonly arrangerOperations = new Map<string, OperationEntry>();
-  private arrangerOperationSession?: string;
+  private operationSession?: string;
   private readonly transitionCache = new Map<string, { signature: string; fingerprint?: string; result?: any }>();
   private readonly soundCapabilities: SoundCapabilityIndex;
   private mixOnly = false;
@@ -759,6 +726,9 @@ export class MusicService {
     await this.invocationQueue;
     await this.clearBassPreview();
     this.setupBlueprints.clear();
+    this.operationCache.clear();
+    this.retiredOperations.clear();
+    this.recoveryReceipt = undefined;
   }
 
   private requireDesktopEdits() {
@@ -2711,7 +2681,7 @@ export class MusicService {
   private async importReferenceTracks(input: {
     preview_id?: string; bundle_id?: string; reference_import: z.infer<typeof referenceTrackImportSchema>;
     expected_revision: number;
-  }, signal?: AbortSignal) {
+  }, signal?: AbortSignal, receiptOnly = false) {
     const { import_id, reconcile_only, ...selection } = input.reference_import;
     const projectPath = this.adapter.getProjectPath();
     if (this.adapter.getEngineKind() !== 'lite' || !projectPath || !this.currentSessionId())
@@ -2731,6 +2701,7 @@ export class MusicService {
         ...(previous && match.status === 'succeeded' && !reconcile_only ? { idempotent_replay: true } : {}) };
     };
     if (previous) return reconcile(previous);
+    if (receiptOnly) throw new IntegrationError('uncertain', 'reference_import_receipt_missing');
     if (reconcile_only) return result('uncertain', [], false);
     if (this.recoveryRequired) throw new IntegrationError('precondition', 'RECOVERY_REQUIRED');
     this.adapter.checkRevision(input.expected_revision);
@@ -4372,6 +4343,36 @@ export class MusicService {
     });
   }
 
+  private hasOperation(session: string | undefined, operationId: string) {
+    const key = JSON.stringify([session, operationId]);
+    return this.operationCache.get(session)?.has(operationId) || this.retiredOperations.has(key) || this.arrangerOperations.has(key);
+  }
+
+  private rememberOperation(session: string | undefined, operationId: string, entry: OperationEntry) {
+    let receipts = this.operationCache.get(session);
+    if (!receipts) {
+      receipts = new Map();
+      this.operationCache.set(session, receipts);
+    }
+    // Keep the failure that triggered recovery replayable even if later calls fill the window.
+    if ('error' in entry && entry.error.category === 'uncertain' &&
+        (!this.recoveryReceipt || this.recoveryReceipt === receipts.get(operationId))) {
+      this.recoveryReceipt = entry;
+    }
+    receipts.delete(operationId);
+    receipts.set(operationId, entry);
+    this.retiredOperations.delete(JSON.stringify([session, operationId]));
+    if (receipts.size > MAX_OPERATION_RECEIPTS_PER_SESSION) {
+      for (const [id, receipt] of receipts) {
+        if (receipt === this.recoveryReceipt) continue;
+        // Evict the payload, but never let its ID authorize another write in this session.
+        this.retiredOperations.set(JSON.stringify([session, id]), receipt.signature);
+        receipts.delete(id);
+        break;
+      }
+    }
+  }
+
   // Consume once at the end of each serialized invocation, including ordinary
   // edits nested in other tools. Cached operation receipts never drive eviction.
   private syncHistory(event?: Record<string, unknown>) {
@@ -4396,7 +4397,8 @@ export class MusicService {
     const commit = () => this.adapter.call('txn_commit', envelope, undefined, undefined,
       binding.verify_true_peak_before_commit ? AUDIO_EXPORT_TIMEOUT_MS : undefined);
     const current = this.candidate;
-    const key = JSON.stringify([this.currentSessionId(), operation_id]);
+    const session = this.currentSessionId();
+    const key = JSON.stringify([session, operation_id]);
     const active = !!current && current.view.txn_id === txn_id;
     event.project_revision_before = this.adapter.getRevision();
     event.engine_revision_before = this.adapter.desktopHead().engine_revision;
@@ -4418,7 +4420,8 @@ export class MusicService {
             return { ...result, engine_revision: result.revision, revision: this.adapter.getRevision() };
           }
         }
-        throw new IntegrationError('conflict', this.operationCache.has(key) ? 'operation_id_conflict' : 'invalid_txn_id');
+        throw new IntegrationError('conflict',
+          this.hasOperation(session, operation_id as string) ? 'operation_id_conflict' : 'invalid_txn_id');
       }
       signal?.throwIfAborted();
       this.adapter.checkRevision(Number(project_revision));
@@ -4441,7 +4444,7 @@ export class MusicService {
         return result;
       }
       const { service, view } = current!;
-      const replay = transaction == null && (service.operationCache.has(key) || service.arrangerOperations.has(key));
+      const replay = transaction == null && service.hasOperation(session, operation_id as string);
       if (candidate_revision !== view.candidate_revision && !replay)
         throw new IntegrationError('conflict','stale_candidate_revision');
       if (transaction === 'txn_preview_render') {
@@ -4540,6 +4543,7 @@ export class MusicService {
         const mismatch = new IntegrationError('conflict', 'session_generation_mismatch');
         if (!binding?.txn_id || binding.transaction === 'txn_preview_render') return Promise.reject(mismatch);
         const run = this.invocationQueue.then(async () => {
+          signal?.throwIfAborted();
           if (this.candidate?.view.txn_id === binding.txn_id) await this.discard();
           throw mismatch;
         });
@@ -4548,9 +4552,11 @@ export class MusicService {
       }
     }
     if (desktop && ['txn_id','candidate_revision','transaction'].some(key => desktop.binding[key] != null)) {
-      const run = this.invocationQueue.then(() => this.adapter.withLocks(desktop.binding.locked_tracks,
-        () => this.transaction(name, input, desktop.binding, desktop.event, signal)))
-        .finally(() => this.syncHistory(desktop.event));
+      const run = this.invocationQueue.then(() => {
+        signal?.throwIfAborted();
+        return this.adapter.withLocks(desktop.binding.locked_tracks,
+          () => this.transaction(name, input, desktop.binding, desktop.event, signal));
+      }).finally(() => this.syncHistory(desktop.event));
       this.invocationQueue = run.then(() => undefined, () => undefined);
       return run;
     }
@@ -4561,7 +4567,7 @@ export class MusicService {
         if (Object.hasOwn(input, key)) return Promise.reject(new IntegrationError('invalid_input', 'provider_list_forbids_audio_source_fields'));
       }
       try {
-        const parsed = parseToolInput(name, input);
+        parseToolInput(name, input);
         const querySignal = signal ?? new AbortController().signal;
         return this.transcriptions.listProviders(querySignal).then((providers) => this.sandbox.sanitize({
           report_kind: 'audio_transcription_providers', schema_version: 1, providers,
@@ -4581,6 +4587,7 @@ export class MusicService {
       return job.finally(() => this.audioJobs.delete(job));
     }
     const run = this.invocationQueue.then(async () => {
+      signal?.throwIfAborted();
       if (!desktop) return this.adapter.withLocks(lockedTracks, () => this.execute(name, input, signal));
       const { binding, event } = desktop;
       const before = this.adapter.getRevision();
@@ -4592,12 +4599,11 @@ export class MusicService {
       if ((write || lifecycle) && this.candidate && (name !== 'music_batch' || batchMutates(input.steps)))
         await this.discard();
       const receipt = input.action === 'import_midi' || input.action === 'import_reference_tracks';
-      const key = JSON.stringify([this.currentSessionId(), binding.operation_id]);
+      const session = this.currentSessionId();
       // execute validates the signature before returning a cached operation.
       // Import replays reconcile durable receipts before their own revision
       // check. An unmatched stale import cannot dispatch a new mutation.
-      const replay = receipt ? input.expected_revision !== before :
-        this.operationCache.has(key) || this.arrangerOperations.has(key);
+      const replay = receipt ? input.expected_revision !== before : this.hasOperation(session, binding.operation_id as string);
       if (write && this.currentSessionId() && !replay) {
         const state = await this.adapter.call('session_summary', { include_notes: false });
         event.engine_revision_before = state.revision;
@@ -4904,9 +4910,10 @@ export class MusicService {
         }
       }
 
-      if (currentSession !== this.arrangerOperationSession) {
+      if (currentSession !== this.operationSession) {
         this.arrangerOperations.clear();
-        this.arrangerOperationSession = currentSession;
+        this.retiredOperations.clear();
+        this.operationSession = currentSession;
       }
       const { operation_id, expected_revision, session_id, ...payload } = parsed;
       const tracksWrites = isWriteTool(name, parsed);
@@ -4920,25 +4927,27 @@ export class MusicService {
         name === 'music_revise' ||
         ['music_mix', 'music_mix_update'].includes(name) ||
         name === 'music_arrange' && ['desktop_edit', 'adjust_velocity', 'apply_bass_preview'].includes(parsed.action);
-      const signature = key && (mixWrite || this.adapter.inCandidate()) ? crypto.createHash('sha256').update(requestSignature({
+      const identity = mixWrite || this.adapter.inCandidate() ? {
         name, scope, operation_id, expected_revision, payload,
         task_id: binding?.task_id, session_generation: binding?.session_generation,
         project_revision: binding?.project_revision ?? expected_revision ?? null,
         engine_revision: binding?.engine_revision ?? null, txn_id: binding?.txn_id ?? null,
         candidate_revision: binding?.candidate_revision ?? null,
-      })).digest('hex') : key ? requestSignature(revisionBound
+      } : revisionBound
         ? [name, scope, expected_revision, payload]
-        : [name, ['open', 'reopen'].includes(lifecycle ?? '') ? session_id : undefined, payload]) : '';
-      const cached = key && !recovering ? this.arrangerOperations.get(key) ?? this.operationCache.get(key) : undefined;
-      if (tracksWrites && this.recoveryRequired && !recovering && name !== 'music_batch' &&
-          !(name === 'music_style' && parsed.action === 'import_reference_tracks') &&
-          !(cached && cached.signature === signature && 'error' in cached)) {
-        throw new IntegrationError('precondition', 'RECOVERY_REQUIRED', false,
-          'reopen_and_inspect_session_before_writing');
-      }
-      if (cached && cached.signature !== signature) {
+        : [name, ['open', 'reopen'].includes(lifecycle ?? '') ? session_id : undefined, payload];
+      const signature = key ? crypto.createHash('sha256').update(requestSignature(identity)).digest('hex') : '';
+      const cached = key && !recovering ? this.arrangerOperations.get(key) ?? this.operationCache.get(scope)?.get(operation_id) : undefined;
+      const retired = key && this.retiredOperations.get(key);
+      if ((cached && cached.signature !== signature) || (retired && retired !== signature)) {
         throw new IntegrationError('conflict', arrangerStage ? 'operation_id_payload_mismatch' : 'operation_id_conflict',
           false, 'use_a_new_operation_id_for_different_arguments');
+      }
+      if (tracksWrites && this.recoveryRequired && !recovering && name !== 'music_batch' &&
+          !(name === 'music_style' && parsed.action === 'import_reference_tracks') &&
+          !(cached && 'error' in cached)) {
+        throw new IntegrationError('precondition', 'RECOVERY_REQUIRED', false,
+          'reopen_and_inspect_session_before_writing');
       }
       // The cache reserves the operation ID. Only live receipt reconciliation can prove an import still exists.
       if (cached && !receiptImport) {
@@ -4958,16 +4967,27 @@ export class MusicService {
             this.arrangerOperations.delete(this.arrangerOperations.keys().next().value!);
           }
         } else {
-          this.operationCache.set(key, entry);
+          this.rememberOperation(scope, operation_id, entry);
         }
       };
       const initialRevision = this.adapter.getRevision();
       try {
         if (!recovering && !receiptImport && (tracksWrites || name === 'music_analyze' || name === 'music_sound' && parsed.action === 'capabilities'))
           this.adapter.checkRevision(expected_revision);
-        const dispatched = recovering
-          ? await this.recoverProject(lifecycle!, session_id, parsed.project_ref)
-          : await this.dispatch(name, parsed, signal, binding);
+        if (retired && !receiptImport) {
+          throw new IntegrationError('precondition', 'operation_receipt_evicted', false,
+            'inspect_session_state_before_starting_a_new_operation');
+        }
+        let dispatched;
+        if (recovering) {
+          dispatched = await this.recoverProject(lifecycle!, session_id, parsed.project_ref);
+        } else if (receiptImport && (cached || retired)) {
+          dispatched = name === 'music_arrange'
+            ? await this.midiImport(parsed, signal, true)
+            : await this.importReferenceTracks(parsed, signal, true);
+        } else {
+          dispatched = await this.dispatch(name, parsed, signal, binding);
+        }
         // Use the adapter revision exposed by summary, including after reopening persisted projects.
         const currentRevision = this.adapter.getRevision();
         const midiWrite = ['music_midi_edit', 'music_midi_range_replace', 'music_revise'].includes(name) ||
@@ -5002,14 +5022,18 @@ export class MusicService {
             this.roleMaps.delete(currentSession);
           }
           this.arrangerOperations.clear();
-          this.arrangerOperationSession = updatedSession;
+          this.operationSession = updatedSession;
         }
         if (key) {
           const settled = { signature, result: receiptImport ? undefined : structuredClone(result) };
           remember(settled);
           if (updatedSession !== currentSession && updatedSession && (lifecycle || name === 'music_batch')) {
-            this.operationCache.set(JSON.stringify([updatedSession, operation_id]), settled);
+            this.rememberOperation(updatedSession, operation_id, settled);
           }
+        }
+        if (lifecycle) {
+          if (!recovering || updatedSession !== currentSession) this.retiredOperations.clear();
+          this.recoveryReceipt = undefined;
         }
         return result;
       } catch (error) {
@@ -5634,7 +5658,8 @@ export class MusicService {
           // The engine creates a sibling without switching sessions. Keep the
           // original project (including private media references) inside this job.
           const { snapshot_id } = await this.adapter.call('snapshot', {}, sum.revision);
-          if (!/^snapshot-[0-9]+-[0-9]+$/.test(snapshot_id))
+          // state::unique emits PID and nanoseconds, plus a counter in newer engines.
+          if (typeof snapshot_id !== 'string' || !/^snapshot-[0-9]+-[0-9]+(?:-[0-9]+)?$/.test(snapshot_id))
             throw new IntegrationError('invalid_input', 'invalid_snapshot_id');
           const source = this.sandbox.sessionPath(sid) + '.' + snapshot_id;
           try {
@@ -6356,272 +6381,8 @@ export const toolSchemas: Record<string, z.ZodTypeAny> = {
   ...v2CompositeToolSchemas,
 };
 
-const requiredActionFields: Record<string, Record<string, string[]>> = {
-  music_project: {
-    rename: ['project'],
-    set_timeline: ['bpm', 'numerator', 'denominator'],
-    checkpoint_restore: ['checkpoint_id'],
-    cherry_pick: ['checkpoint_id', 'track_id'],
-  },
-  music_arrange: {
-    preview_midi: ['staged_ref', 'source_sha256'],
-    import_midi: ['staged_ref', 'source_sha256', 'preview_id', 'import_id', 'expected_revision', 'track_indexes'],
-    import_audio:['media_ref','expected_revision','operation_id'],
-    desktop_edit: ['edit_action', 'session_id', 'expected_revision', 'operation_id'],
-    adjust_velocity: ['track_id', 'start_bar', 'end_bar', 'velocity_delta', 'expected_revision', 'operation_id'],
-    preview_bass_range: ['track_id', 'start_bar', 'end_bar', 'expected_revision'],
-    apply_bass_preview: ['track_id', 'start_bar', 'end_bar', 'candidate_id', 'expected_revision', 'operation_id'],
-    discard_bass_preview: ['candidate_id'],
-    edit_midi: ['track_id'],
-    expand_chords: ['track_id', 'chords'],
-    setup_from_blueprint: ['style_id'],
-    copy_section: ['src_start_bar', 'src_end_bar', 'dst_start_bar'],
-    apply_transition: ['kind', 'boundary_bar'],
-    apply_arranger_stage: ['arranger_id', 'stage', 'expected_revision', 'operation_id'],
-    rearrange_with_style: ['style_recipe', 'source_skeleton', 'skeleton_confirmed'],
-  },
-  music_style: { arranger_get: ['arranger_id'], arranger_delete: ['arranger_id'], import_reference_tracks: ['reference_import', 'expected_revision'],
-    save_reference_bundle: ['preview_id'], invalidate_reference_bundles: ['source_sha256', 'analyzed_range_seconds', 'overrides'] },
-  music_mix: { update: ['track_id'], apply_style_mix: ['style_id'] },
-  music_revise: { transpose: ['semitones'], reharmonize: ['chords'], pitch_bend_curve: ['pitch_bend_points'] },
-  music_sound: {
-    register: ['sound_id', 'format'],
-    update: ['sound_id'],
-    remove: ['sound_id'],
-    bind: ['track_id', 'sound_id'],
-    preview: ['sound_id'],
-    pack_import: ['path'],
-    pack_get: ['pack_id'],
-    pack_apply: ['pack_id'],
-    pack_export: ['pack_id'],
-    pack_delete: ['pack_id'],
-  },
-  music_analyze: { audio: ['artifact'] },
-};
-
-const reviseFields: Record<string, string[]> = {
-  range_replace: ['notes', 'cc', 'control_changes', 'pitch_bend', 'clip_id'],
-  pitch_bend_curve: ['pitch_bend_points', 'channel', 'clip_id'],
-  connect_phrase: ['breath_after'],
-  humanize: ['shared_pocket', 'timing_jitter_beats', 'velocity_jitter', 'strum_beats', 'seed'],
-  swing: ['swing_ratio', 'grid_beats'],
-  transpose: ['semitones', 'min_pitch', 'max_pitch', 'skip_drums'],
-  demud: ['min_mud_pitch', 'lift_semitones', 'min_pitch', 'max_pitch'],
-  double_octave: ['octave_shift', 'velocity_scale'],
-  reharmonize: ['chords', 'beats_per_chord', 'pattern', 'min_pitch', 'max_pitch', 'velocity', 'channel'],
-  cc_envelope: ['controller', 'start_value', 'end_value', 'shape', 'step_beats', 'curve', 'steps', 'channel'],
-  strum: ['direction', 'spread_beats', 'spread_ms', 'velocity_taper'],
-  velocity_curve: ['shape', 'start_velocity', 'end_velocity'],
-  groove_shift: ['shift_beats', 'shift_ms', 'pitches'],
-};
-
-function validateRevise(args: Record<string, any>) {
-  const { action } = args;
-  const allowed = ['action', 'track_id', ...Object.keys(base), ...Object.keys(rangeFields), ...reviseFields[action]!];
-  const field = Object.keys(args).find(key => args[key] !== undefined && !allowed.includes(key));
-  if (field) throw new IntegrationError('invalid_input', 'invalid_revise_field', false,
-    'supply_only_fields_for_this_action', { field_path: [field] });
-  if (action === 'connect_phrase') {
-    const unit = rangeUnit(args);
-    if (!Number.isSafeInteger(args.expected_revision) || (unit !== 'bar' && unit !== 'beat') ||
-        args[`start_${unit}`] === undefined || args[`end_${unit}`] === undefined)
-      throw new IntegrationError('invalid_input', 'connection_requires_range_and_revision');
-  }
-  rangeUnit(args, true);
-  if ((action === 'strum' && (args.spread_ms === undefined) === (args.spread_beats === undefined)) ||
-      (action === 'groove_shift' && (args.shift_ms === undefined) === (args.shift_beats === undefined)))
-    throw new IntegrationError('invalid_input', 'provide_exactly_one_timing_unit');
-  if (args.cc !== undefined && args.control_changes !== undefined ||
-      args.shape !== undefined && args.curve !== undefined || args.step_beats !== undefined && args.steps !== undefined ||
-      args.min_mud_pitch !== undefined && args.min_pitch !== undefined)
-    throw new IntegrationError('invalid_input', 'ambiguous_revise_parameters');
-  if ((args.min_mud_pitch ?? args.min_pitch) > args.max_pitch)
-    throw new IntegrationError('invalid_input', 'invalid_pitch_range');
-}
-
 export function parseToolInput(name: string, input: unknown): any {
-  if (!Object.hasOwn(toolSchemas, name)) throw new IntegrationError('invalid_input', 'unknown_tool');
-  const mix = name === 'music_mix' || name === 'music_mix_update';
-  if (input && typeof input === 'object') {
-    if (mix && !Array.isArray(input)) input = normalizeMixInput(input);
-    const raw = input as Record<string, unknown>;
-    const unit = rangeUnit(raw);
-    if (unit === 'sec') {
-      const { start_sec, end_sec, ...rest } = raw;
-      input = { ...rest, start_seconds: start_sec, end_seconds: end_sec };
-    }
-  }
-  const parsed = toolSchemas[name]!.safeParse(input);
-  if (!parsed.success) {
-    const issue = parsed.error.issues[0];
-    const code = mix && issue.path.some(k => k === 'params' || k === 'parameters') ? 'effect_parameter_range' : 'invalid_tool_arguments';
-    throw new IntegrationError('invalid_input', code, false, mix ? issue.message : 'correct_the_request_fields_and_retry',
-      parsed.error.issues.map(issue => ({ path: issue.code === 'unrecognized_keys'
-        ? [...issue.path, issue.keys[0]] : issue.path, code: issue.code })));
-  }
-  if (name === 'music_revise') validateRevise(parsed.data);
-  if (name === 'music_sound' && parsed.data.action === 'capabilities') {
-    const { track_id, sound_id, preset_id, start_bar, end_bar } = parsed.data;
-    const hasRange = start_bar !== undefined || end_bar !== undefined;
-    if ((track_id ? sound_id !== undefined || preset_id !== undefined : !sound_id || !preset_id) ||
-        (hasRange && (!track_id || !(end_bar > start_bar)))) {
-      throw new IntegrationError('invalid_input', 'invalid_sound_capability_scope');
-    }
-  }
-  if (name === 'music_inspect' && parsed.data.view === 'midi_events') {
-    const query = parsed.data;
-    const bars = query.start_bar !== undefined || query.end_bar !== undefined;
-    const beats = query.start_beat !== undefined || query.end_beat !== undefined;
-    if (!query.track_id || query.track_name !== undefined || (bars && beats) ||
-        (bars && !(query.end_bar > query.start_bar)) || (beats && !(query.end_beat > query.start_beat)) ||
-        (query.offset > 0 && (query.expected_revision === undefined || !query.session_id))) {
-      throw new IntegrationError('invalid_input', 'invalid_midi_page', false, 'supply_track_id_complete_range_and_page_session_revision');
-    }
-  }
-  if (name === 'music_inspect' && parsed.data.track_name !== undefined &&
-      (parsed.data.track_id || parsed.data.view !== 'summary' || parsed.data.include_notes ||
-       ['start_bar','end_bar','start_beat','end_beat'].some(field => parsed.data[field] !== undefined))) {
-    throw new IntegrationError('invalid_input', 'invalid_track_name_lookup');
-  }
-  if (name === 'music_inspect') {
-    const { view, track_ids, track_id, track_name, include_clips } = parsed.data;
-    if (view === 'score_summary') {
-      const q = parsed.data;
-      const bars = q.start_bar !== undefined || q.end_bar !== undefined;
-      const beats = q.start_beat !== undefined || q.end_beat !== undefined;
-      if (track_id || bars && beats || bars && !(q.end_bar > q.start_bar) || beats && !(q.end_beat > q.start_beat)
-        || q.offset > 0 && (!q.session_id || q.expected_revision === undefined)) {
-        throw new IntegrationError('invalid_input', 'invalid_score_page');
-      }
-    }
-    if (track_ids !== undefined &&
-        (track_id !== undefined || track_name !== undefined || !['summary', 'score_summary', 'clips'].includes(view))) {
-      throw new IntegrationError('invalid_input', 'invalid_track_ids');
-    }
-    if (include_clips !== undefined && view !== 'summary') {
-      throw new IntegrationError('invalid_input', 'include_clips_requires_summary');
-    }
-  }
-  const args = parsed.data;
-  const action = args.action ?? args.mode;
-  if (name === 'music_project' && args.project !== undefined && action !== 'rename')
-    throw new IntegrationError('invalid_input', 'invalid_tool_arguments');
-  if (name === 'music_arrange' && action === 'desktop_edit' &&
-      (!args.track_id && !args.group_id || args.group_id && args.edit_action === 'apply')) {
-    throw new IntegrationError('invalid_input', 'track_id_required');
-  }
-  if (mix) validateMix(args);
-  if (name === 'music_audition_render' || name === 'music_export_artifact') {
-    const bundle = action === 'render_bundle';
-    if (args.out_dir !== undefined && (!bundle || args.directory !== undefined && args.directory !== args.out_dir))
-      throw new IntegrationError('invalid_input', 'invalid_output_directory');
-    const wav = ['export_wav', 'render_wav'].includes(action) || args.format === 'wav';
-    if (args.track_ids !== undefined && (args.track_id !== undefined || args.source_track_ids || args.output_targets ||
-        !bundle && (!['export_wav', 'render_wav', 'export_all_stems', 'export_midi'].includes(action) ||
-          args.track_ids === 'all' || !args.track_ids.length || args.track_ids.some((v: string) => /[\u0000-\u001f\u007f-\u009f]/u.test(v)))))
-      throw new IntegrationError('invalid_input', 'invalid_track_ids');
-    if (!bundle && (args.source_track_ids || args.output_targets) || bundle && args.track_id !== undefined)
-      throw new IntegrationError('invalid_input', 'invalid_output_targets');
-    if (!bundle && !wav && (args.master_trim_db !== undefined || args.tail_seconds !== undefined))
-      throw new IntegrationError('invalid_input', 'invalid_master_trim_db');
-  }
-  for (const field of requiredActionFields[name]?.[action] ?? []) {
-    const value = args[field];
-    if (value === undefined || value === '' || (Array.isArray(value) && !value.length)) {
-      const code = action === 'copy_section' ? 'copy_section_bars_required'
-        : action === 'apply_transition' && field === 'kind' ? 'transition_kind_required' : `${field}_required`;
-      throw new IntegrationError('invalid_input', code, false, 'correct_the_request_fields_and_retry');
-    }
-  }
-  if (name === 'music_style' && (args.staged_ref !== undefined || args.midi_overrides !== undefined)) {
-    const allowed = ['action', 'session_id', 'operation_id', 'expected_revision', 'midi_overrides',
-      ...(args.staged_ref ? ['staged_ref', 'source_sha256', 'name'] : ['bundle_id', 'preview_id'])];
-    if (action !== 'learn_reference_bundle' || Object.keys(input as object).some(key => !allowed.includes(key)) ||
-        (args.staged_ref ? !args.source_sha256 : Boolean(args.preview_id) === Boolean(args.bundle_id)))
-      throw new IntegrationError('invalid_input', 'invalid_midi_reference_arguments');
-  }
-  if (name === 'music_style' && action === 'learn_reference_bundle' &&
-      [args.reference_path, args.artifact].some(value => typeof value === 'string' && /\.midi?$/i.test(value)))
-    throw new IntegrationError('invalid_input', 'midi_reference_staging_required');
-  if (name === 'music_style' && ['get_reference_bundle', 'suggest_reference_packs', 'export_reference_fact_draft', 'import_reference_tracks'].includes(args.action) &&
-    (Boolean(args.bundle_id) === Boolean(args.preview_id))) throw new IntegrationError('invalid_input', 'reference_bundle_or_preview_required');
-  if (name === 'music_style' && args.reference_import && action !== 'import_reference_tracks')
-    throw new IntegrationError('invalid_input', 'reference_import_action_required');
-  if (name === 'music_arrange' && ['preview_midi', 'import_midi'].includes(action)) {
-    const allowed = ['action', 'session_id', 'operation_id', 'expected_revision', 'staged_ref', 'source_sha256',
-      'track_indexes', 'timeline_policy', 'trim_leading_silence'];
-    if (action === 'import_midi') allowed.push('preview_id', 'import_id');
-    if (Object.keys(input as object).some(key => !allowed.includes(key)))
-      throw new IntegrationError('invalid_input', 'invalid_midi_import_arguments');
-  }
-  if (name === 'music_arrange' && action === 'adjust_velocity') {
-    const allowed = ['action', 'track_id', 'start_bar', 'end_bar', 'velocity_delta', 'session_id', 'expected_revision', 'operation_id'];
-    if (Object.keys(args).some(field => !allowed.includes(field)) ||
-      !Number.isSafeInteger(args.start_bar) || !Number.isSafeInteger(args.end_bar) ||
-      args.end_bar <= args.start_bar || args.velocity_delta === 0) {
-      throw new IntegrationError('invalid_input', 'invalid_velocity_range');
-    }
-  }
-  if (name === 'music_arrange' && ['preview_bass_range', 'apply_bass_preview'].includes(action)) {
-    const allowed = ['action', 'track_id', 'start_bar', 'end_bar', 'session_id', 'expected_revision', 'operation_id',
-      ...(action === 'preview_bass_range' ? ['chords', 'reference_harmony'] : ['candidate_id'])];
-    if (Object.keys(args).some(field => !allowed.includes(field)) ||
-        !Number.isSafeInteger(args.start_bar) || !Number.isSafeInteger(args.end_bar) ||
-        args.end_bar <= args.start_bar || args.end_bar - args.start_bar > 8 ||
-        args.chords?.length > args.end_bar - args.start_bar || args.reference_harmony && args.chords?.length) {
-      throw new IntegrationError('invalid_input', 'invalid_bass_preview_range');
-    }
-  }
-  const audio = audioOperation(name, args);
-  if (args.project_import !== undefined && audio !== 'audio_transcribe') {
-    throw new IntegrationError('invalid_input', 'invalid_audio_operation_field', false, undefined, { field: 'project_import' });
-  }
-  if (audio) {
-    const common = ['session_id', 'expected_revision', 'operation_id', 'artifact', 'reference_path', 'expected_sha256',
-      'bpm_hint', 'meter_hint', 'start_seconds', 'end_seconds'];
-    const specific = audio === 'audio_read' ? ['mode', 'detail_level']
-      : audio === 'audio_transcribe' ? ['mode', 'provider', 'source_mode', 'output_artifact', 'overwrite', 'list_providers_only', 'project_import']
-        : audio === 'learn_reference_bundle' ? ['action', 'provider', 'source_mode', 'name', 'calibration', 'overrides', 'track_confidence_threshold']
-        : ['action', audio === 'learn_audio' ? 'style_id' : 'form_id', 'name', 'tags', 'overrides', 'save',
-          'save_as', 'overwrite', 'min_confidence', 'allow_low_confidence_save', ...(audio === 'learn_audio' ? ['transcription_assist', 'source_mode'] : [])];
-    const unsupported = Object.keys(args).find((field) => args[field] !== undefined &&
-      !common.includes(field) && !specific.includes(field));
-    if (unsupported) throw new IntegrationError('invalid_input', 'invalid_audio_operation_field', false, undefined, { field: unsupported });
-    if (args.save_as !== undefined && !args.save_as.trim()) {
-      throw new IntegrationError('invalid_input', 'invalid_audio_learning_save_as');
-    }
-  }
-  if (name === 'music_arrange' && action === 'rearrange_with_style') {
-    const allowed = ['action', 'style_recipe', 'source_skeleton', 'skeleton_confirmed', 'allow_lead_swing', 'balance_from_bundle_id', 'apply_soundbox_mix', 'calibrate_band', 'allow_master', 'allow_effects', 'allow_automation', 'session_id', 'expected_revision', 'operation_id'];
-    if (!args.source_skeleton || args.skeleton_confirmed !== true) {
-      throw new IntegrationError('invalid_input', 'confirmed_source_skeleton_required');
-    }
-    if (Object.entries(args).some(([field, value]) => value !== undefined && !allowed.includes(field))) {
-      throw new IntegrationError('invalid_input', 'invalid_rearrange_action_field');
-    }
-    for (const section of args.source_skeleton?.sections ?? []) {
-      for (const entry of section.chords) for (const symbol of entry.split('|')) parseChordSymbol(symbol);
-    }
-  }
-  if (name === 'music_arrange' && args.kind !== undefined) {
-    const isTrackKind = ['midi', 'audio'].includes(args.kind);
-    if ((action === 'create_track' && !isTrackKind) || (action === 'apply_transition' && isTrackKind)) {
-      throw new IntegrationError('invalid_input', 'invalid_kind_for_action');
-    }
-  }
-  if (name === 'music_arrange' && action === 'apply_arranger_stage') {
-    const section = args.section_id !== undefined;
-    const barRange = args.start_bar !== undefined || args.end_bar !== undefined;
-    if (section === barRange || (barRange && (!Number.isFinite(args.start_bar) ||
-        !Number.isFinite(args.end_bar) || args.start_bar >= args.end_bar)) ||
-        ['start_beat', 'end_beat', 'start_seconds', 'end_seconds'].some((field) => args[field] !== undefined)) {
-      throw new IntegrationError('invalid_input', 'arranger_section_or_bar_range_required');
-    }
-    if (args.track_ids?.length === 0) throw new IntegrationError('invalid_input', 'no_matching_midi_tracks');
-    if (args.track_ids) args.track_ids = [...new Set<string>(args.track_ids)].sort();
-    args.exclude_roles = [...new Set<string>(['lead', ...(args.exclude_roles ?? []).map((role: string) => role.toLowerCase())])].sort();
-  }
-  return args;
+  return parseToolArguments(toolSchemas, name, input);
 }
 
 export const LEGACY_TOOL_NAMES = Object.keys(legacyToolSchemas);

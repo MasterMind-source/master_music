@@ -1,4 +1,4 @@
-import { ARRANGER_TRACK_ROLES, ArrangerPatternSpec, ArrangerTrackRole, Meter, PatternTier, STEPS_PER_BEAT,
+import { ARRANGER_TRACK_ROLES, ArrangerTrackRole, Meter, PatternTier,
   arrangerMeterSchema, quarterBeatsPerBar, stepsInBar, validateArrangerPatternSpec } from './arranger-pattern-spec.js';
 import { leadRests } from './arranger-phrasing.js';
 import { IntegrationError, Note } from './contracts.js';
@@ -46,10 +46,6 @@ function classifiedRole(track: ParsedMidiTrack, overrides?: RoleOverrides): { ro
   const starts = track.notes.map((note) => note.start).sort((a, b) => a - b);
   const stacked = starts.filter((start, index) => index > 0 && start - starts[index - 1]! < 0.05).length / Math.max(1, starts.length);
   return { role: median <= 52 && stacked < 0.22 ? 'bass' : stacked < 0.22 && median >= 64 ? 'lead' : 'harmony', source: 'heuristic' };
-}
-
-export function classifyArrangerTrackRole(track: ParsedMidiTrack, roleOverrides?: RoleOverrides): ArrangerTrackRole {
-  return classifiedRole(track, roleOverrides).role;
 }
 
 type MeasuredBar = {

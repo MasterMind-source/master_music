@@ -1008,7 +1008,6 @@ const formLibraryQueues = new Map<string, Promise<void>>();
 export class FormLibrary {
   private readonly filePath: string;
   private readonly workspaceRoot: string;
-  private custom = new Map<string, FormProfile>();
   constructor(workspaceRoot: string) {
     this.workspaceRoot = workspaceRoot;
     this.filePath = path.join(path.resolve(workspaceRoot), 'forms', 'library.json');
@@ -1053,7 +1052,6 @@ export class FormLibrary {
       const latest = await this.readLatest();
       const result = await apply(latest);
       if (write) await this.persist(latest, signal);
-      this.custom = latest;
       return result;
     });
     const settled = run.then(() => undefined, () => undefined);

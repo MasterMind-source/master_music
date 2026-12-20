@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { renderTask, renderWorkbenchPanel, projectTaskViewModel, type TaskViewModel } from "./tui.ts";
+import { renderWorkbenchPanel, projectTaskViewModel, type TaskViewModel } from "./tui.ts";
 
 export { renderTask, renderWorkbenchPanel } from "./tui.ts";
 

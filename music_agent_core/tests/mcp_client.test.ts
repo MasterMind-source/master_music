@@ -4,8 +4,126 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { musicEngineEnv } from "../scripts/music-engine-env.ts";
-import { McpCapabilityPort, MCP_MUSIC_TOOL_NAMES, MCP_V2_TOOL_NAMES, StdioMcpClient } from "../packages/integration-port/src/mcp-client.ts";
+import { McpCapabilityPort, type McpClientOptions, MCP_MUSIC_TOOL_NAMES, MCP_V2_TOOL_NAMES, StdioMcpClient } from "../packages/integration-port/src/mcp-client.ts";
+import { MusicInvariantsMemory } from "../packages/music-domain/src/music-memory.ts";
+import { createMusicToolExecutor } from "../packages/pi-core/src/tool-executor.ts";
 
+function mockMcpClient(onCall: string, desktop?: McpClientOptions["desktop"]): StdioMcpClient {
+  const service = `
+    const { createInterface } = require("node:readline");
+    const tools = ${JSON.stringify(MCP_V2_TOOL_NAMES)}.map(name => ({ name }));
+    const send = message => process.stdout.write(JSON.stringify(message) + "\\n");
+    createInterface({ input: process.stdin }).on("line", line => {
+      const { id, method, params } = JSON.parse(line);
+      if (id === undefined) return;
+      const respond = result => send({ jsonrpc: "2.0", id, result });
+      if (method === "initialize") return respond({});
+      if (method === "tools/list") return respond({ tools });
+      ${onCall}
+    });
+  `;
+  return new StdioMcpClient({ command: process.execPath, args: ["--input-type=commonjs", "-e", service],
+    toolProfile: "v2", defaultDeadlineMs: 3000, desktop });
+}
+
+test("MCP ignores uncorrelated JSON values and rejects malformed responses for pending requests", async t => {
+  const client = mockMcpClient(`
+    const reply = { jsonrpc: "2.0", id };
+    const result = { structuredContent: { revision: 2 } };
+    switch (params.arguments.variant) {
+      case "version": return send({ ...reply, jsonrpc: "1.0", result });
+      case "both": return send({ ...reply, result, error: { code: -32603, message: "both" } });
+      case "error": return send({ ...reply, error: { code: "bad", message: "invalid" } });
+      case "valid_error": return send({ ...reply, error: { code: -32603, message: "server error" } });
+      case "null_result": return respond(null);
+      case "empty_result": return respond({ content: [] });
+      default:
+        for (const noise of [null, false, 7, "stray", [], { jsonrpc: "2.0", method: "notification" }]) send(noise);
+        return respond(result);
+    }
+  `);
+  t.after(() => client.close());
+  const call = (variant: string) => client.invokeMcpTool("music_inspect", { variant });
+  assert.deepEqual(await call("valid"), { revision: 2 });
+  await assert.rejects(call("version"), /Invalid MCP JSON-RPC response envelope/u);
+  await assert.rejects(call("both"), /Invalid MCP JSON-RPC response envelope/u);
+  await assert.rejects(call("error"), /Invalid MCP JSON-RPC error response/u);
+  await assert.rejects(call("valid_error"), /MCP -32603: server error/u);
+  await assert.rejects(call("null_result"), /MCP tools\/call returned an invalid result/u);
+  await assert.rejects(call("empty_result"), /MCP tools\/call returned no payload/u);
+  assert.deepEqual(await call("valid"), { revision: 2 });
+});
+
+test("MCP writes with no result enter the executor recovery gate", async t => {
+  const client = mockMcpClient('send({ jsonrpc: "2.0", id });');
+  t.after(() => client.close());
+  const port = new McpCapabilityPort(client);
+  const input = { action: "create", name: "Unconfirmed" };
+  const request = { operation: "project", operation_id: "missing-result", input } as const;
+  await assert.rejects(port.invoke(request), /Invalid MCP JSON-RPC response envelope/u);
+
+  const memory = new MusicInvariantsMemory();
+  const execute = createMusicToolExecutor(memory);
+  const result = await execute("music_project", input, request, forwarded => port.invoke(forwarded));
+  assert.equal(result.status, "uncertain");
+  assert.equal(result.error_code, "write_outcome_uncertain");
+  assert.equal(memory.snapshot().recovery_required, true);
+  assert.equal(port.callHistory.length, 0);
+  const gated = await execute("music_project", input, request, async () => assert.fail("recovery must gate writes"));
+  assert.equal(gated.error_code, "recovery_required");
+});
+
+test("concurrent MCP connects share one handshake and reconnect after close during initialization", async t => {
+  const client = mockMcpClient('respond({ structuredContent: { revision: 2 } });');
+  t.after(() => client.close());
+  const first = client.connect();
+  const firstChild = client.process;
+  assert.ok(firstChild);
+  assert.strictEqual(client.connect(), first);
+  assert.strictEqual(client.process, firstChild);
+  const rejected = assert.rejects(first, /MCP client closed/u);
+  const closing = client.close();
+  assert.strictEqual(client.close(), closing);
+  const reconnecting = client.connect();
+  await rejected;
+  await closing;
+  assert.deepEqual(await reconnecting, MCP_V2_TOOL_NAMES);
+  assert.notStrictEqual(client.process, firstChild);
+  assert.deepEqual(await client.invokeMcpTool("music_inspect"), { revision: 2 });
+  await client.close();
+  assert.equal(client.process, undefined);
+  assert.deepEqual(client.discoveredTools, []);
+});
+
+test("abnormal MCP exit rejects pending calls and permits a fresh connection", async t => {
+  const client = mockMcpClient(`
+    if (params.arguments.exit) process.exit(9);
+    respond({ structuredContent: { revision: 2 } });
+  `);
+  t.after(() => client.close());
+  await client.connect();
+  const exited = client.process;
+  await assert.rejects(client.invokeMcpTool("music_inspect", { exit: true }), /MCP process exited \(9:/u);
+  assert.deepEqual(client.discoveredTools, []);
+  assert.deepEqual(await client.connect(), MCP_V2_TOOL_NAMES);
+  assert.notStrictEqual(client.process, exited);
+  assert.deepEqual(await client.invokeMcpTool("music_inspect"), { revision: 2 });
+});
+
+test("an idle desktop MCP exit cannot reuse the same generation for a read or write", async t => {
+  const client = mockMcpClient('respond({ structuredContent: { revision: 2 } });', {
+    bind: () => ({ session_generation: "original" }), observe() {},
+  });
+  t.after(() => client.close());
+  await client.connect();
+  const child = client.process!;
+  const exited = new Promise<void>(resolve => child.once("exit", () => resolve()));
+  child.kill();
+  await exited;
+  await assert.rejects(client.invokeMcpTool("music_inspect", { view: "summary" }), /MCP process exited/u);
+  await assert.rejects(client.invokeMcpTool("music_project", { action: "save" }), /MCP process exited/u);
+  assert.equal(client.process, undefined);
+});
 
 test("R02/I03 stdio MCP client handshakes, discovers all 18 v1.0 tools (+ V2.1 compat), and closes cleanly", async (t) => {
   const workspace = await mkdtemp(join(tmpdir(), "music-agent-r02-mcp-"));

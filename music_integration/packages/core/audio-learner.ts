@@ -4,8 +4,8 @@ import {
   AUDIO_PITCH_CLASSES, audioChordRomanNumeral, findAudioChord, type AudioReadingReport,
 } from './audio-reader.js';
 import { IntegrationError } from './contracts.js';
-import { validateFormProfile, type FormProfile, type FormSectionSpec } from './form-engine.js';
-import { cloneStyleRoles, validateStyleProfile, type StyleProfile } from './style-engine.js';
+import { validateFormProfile, type FormSectionSpec } from './form-engine.js';
+import { cloneStyleRoles, validateStyleProfile } from './style-engine.js';
 import type { ParsedMidi } from './midi-io.js';
 import type { TranscribedTrackData, TranscriptionTier } from './audio-transcriber.js';
 
@@ -40,7 +40,7 @@ type Section = AudioReadingReport['musical']['sections'][number];
 const clamp = (value: number, min = 0, max = 1) => Math.max(min, Math.min(max, value));
 const round = (value: number) => Number(value.toFixed(4));
 
-function effectiveSettings(report: AudioReadingReport, options: AudioLearningOptions) {
+function effectiveSettings(options: AudioLearningOptions) {
   const result = audioLearningOverridesSchema.safeParse(options.overrides ?? {});
   if (!result.success) throw new IntegrationError('invalid_input', 'invalid_audio_learning_overrides');
   const { bpm, key_string, meter } = result.data;
@@ -124,7 +124,7 @@ export function extractStyleProfileFromAudioReading(
     transcriptionTier?: TranscriptionTier;
   } = {},
 ) {
-  const settings = effectiveSettings(report, options);
+  const settings = effectiveSettings(options);
   const { tempo, meter, key, groove, bars = [], bars_omitted_count = 0 } = report.musical;
   const bpm = settings.bpm ?? (tempo.status === 'estimated' ? tempo.bpm : 120);
   const signature = settings.meter ?? (meter.status === 'estimated'
@@ -279,7 +279,7 @@ export function extractStyleProfileFromAudioReading(
 export function extractFormProfileFromAudioReading(
   report: AudioReadingReport, options: AudioLearningOptions & { form_id?: string; transcriptionTracks?: readonly TranscribedTrackData[]; bpm?: number } = {},
 ) {
-  const settings = effectiveSettings(report, options);
+  const settings = effectiveSettings(options);
   const { sections, roles, repeats, originalCount } = summarizeSections(report);
   const { groove, bars = [], bars_omitted_count = 0 } = report.musical;
   const totalSourceBars = sections.at(-1)?.end_bar ?? (bars.length + bars_omitted_count);

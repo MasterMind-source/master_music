@@ -325,7 +325,7 @@ export function voiceChord(chord: ReturnType<typeof parseChordSymbol>, low: numb
 export class GenericGrooveAndHarmonyProvider implements GrooveAndHarmonyProvider {
   readonly provider_id: string = 'generic_default';
 
-  buildGrooveGrid(meter: StyleBlueprint['meter'], _styleId: string, energy: number, harmonicChangeBeats: readonly number[] = [0]): GrooveGrid {
+  buildGrooveGrid(meter: StyleBlueprint['meter'], _styleId: string, _energy: number, harmonicChangeBeats: readonly number[] = [0]): GrooveGrid {
     const beats = quarterBeatsPerBar(meter);
     const stepsPerBeat = Number.isInteger(16 / meter.denominator) ? 4 : meter.denominator;
     const stepsPerPulse = stepsPerBeat * 4 / meter.denominator;
