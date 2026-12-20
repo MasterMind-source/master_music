@@ -27,8 +27,8 @@ DOCUMENTS = {
     "contracts/README.md", str(SHOWCASE / "README.md"),
 }
 MARKDOWN = MarkdownIt("commonmark").enable("table")
-RELEASE_BASE = "https://github.com/MasterMind-source/master_music/releases/download/v0.2.5/"
-PACKAGE_VERSION = "0.2.5"
+RELEASE_BASE = "https://github.com/MasterMind-source/master_music/releases/download/v0.2.6/"
+PACKAGE_VERSION = "0.2.6"
 
 
 class HTMLTargets(HTMLParser):

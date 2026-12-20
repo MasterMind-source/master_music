@@ -1,4 +1,4 @@
-# Master Music v0.2.5 文档
+# Master Music v0.2.6 文档
 
 | 想做什么 | 从这里开始 |
 | --- | --- |

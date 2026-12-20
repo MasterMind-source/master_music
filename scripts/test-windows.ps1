@@ -4,10 +4,11 @@ param([switch]$Prepared)
 $ErrorActionPreference = 'Stop'
 Push-Location (Join-Path $PSScriptRoot '..')
 try {
-    $env:CARGO_BUILD_JOBS = '2'
-    $env:RUST_TEST_THREADS = '1'
-    $env:RAYON_NUM_THREADS = '2'
-    $env:OPENBLAS_NUM_THREADS = $env:OMP_NUM_THREADS = '1'
+    if (!$env:CARGO_BUILD_JOBS) { $env:CARGO_BUILD_JOBS = '2' }
+    if (!$env:RUST_TEST_THREADS) { $env:RUST_TEST_THREADS = '1' }
+    if (!$env:RAYON_NUM_THREADS) { $env:RAYON_NUM_THREADS = '2' }
+    if (!$env:OPENBLAS_NUM_THREADS) { $env:OPENBLAS_NUM_THREADS = '1' }
+    if (!$env:OMP_NUM_THREADS) { $env:OMP_NUM_THREADS = '1' }
     if (!$Prepared) {
         $env:CARGO_NET_OFFLINE = 'true'
         $env:npm_config_offline = 'true'

@@ -1,0 +1,118 @@
+name: Auto-publish Release from CI
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. v0.2.6)'
+        required: true
+        type: string
+      run_id:
+        description: 'Optional CI run ID (auto-detected from tag commit if omitted)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: auto-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish-from-ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install package verification tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends rpm
+      - name: Wait for matching CI run and publish GitHub Release in cloud
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_RUN_ID: ${{ inputs.run_id }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          COMMIT=$(git rev-parse --verify "refs/tags/${TAG}^{commit}")
+          echo "Publishing release ${TAG} for commit ${COMMIT}"
+
+          RUN_ID="${INPUT_RUN_ID}"
+          if [ -z "$RUN_ID" ]; then
+            for i in $(seq 1 30); do
+              RUN_ID=$(gh run list --workflow=ci.yml --commit "$COMMIT" --json databaseId --jq '.[0].databaseId // empty')
+              [ -n "$RUN_ID" ] && break
+              echo "Waiting for ci.yml run on ${COMMIT}..."
+              sleep 10
+            done
+          fi
+          [ -n "$RUN_ID" ] || { echo "No ci.yml run found for ${COMMIT}"; exit 1; }
+          echo "Waiting for CI run ${RUN_ID}..."
+
+          while true; do
+            INFO=$(gh run view "$RUN_ID" --json status,conclusion,runAttempt)
+            STATUS=$(echo "$INFO" | jq -r '.status')
+            CONC=$(echo "$INFO" | jq -r '.conclusion')
+            ATTEMPT=$(echo "$INFO" | jq -r '.runAttempt')
+            echo "[$(date +%H:%M:%S)] CI run ${RUN_ID} attempt=${ATTEMPT} status=${STATUS} conclusion=${CONC}"
+            if [ "$STATUS" = "completed" ]; then
+              [ "$CONC" = "success" ] || { echo "CI run ${RUN_ID} failed (${CONC}); aborting release."; exit 1; }
+              break
+            fi
+            sleep 25
+          done
+
+          mkdir -p release-raw release-upload
+          gh run download "$RUN_ID" --dir release-raw \
+            -n "release-${ATTEMPT}-windows" \
+            -n "release-${ATTEMPT}-macos" \
+            -n "release-${ATTEMPT}-debian" \
+            -n "release-${ATTEMPT}-fedora"
+
+          python3 - "$ATTEMPT" "$TAG" <<'PY'
+          import shutil, sys
+          from pathlib import Path
+          sys.path.insert(0, "scripts")
+          import release_assets as ra
+
+          attempt, tag = sys.argv[1], sys.argv[2]
+          ra.require(tag == ra.TAG, f"Tag {tag} does not match scripts/release_assets.py TAG {ra.TAG}")
+          raw = Path("release-raw")
+          upload = Path("release-upload")
+          lines = []
+          for plat, name in ra.FILES.items():
+              folder = raw / f"release-{attempt}-{plat}"
+              ra.check_package(plat, folder)
+              dst = upload / name
+              shutil.copy2(folder / name, dst)
+              lines.append(f"{ra.sha(dst)}  {name}\n")
+              print(f"VERIFIED {plat}: {name}")
+          (upload / ra.SUMS).write_text("".join(lines), encoding="ascii")
+          Path("release-notes.md").write_text(ra.NOTES + "\n", encoding="utf-8")
+          PY
+
+          (cd release-upload && sha256sum --check --strict SHA256SUMS.txt)
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-upload/* --clobber
+            gh release edit "$TAG" --title "Master Music ${TAG}" --notes-file release-notes.md --latest
+          else
+            gh release create "$TAG" release-upload/* \
+              --title "Master Music ${TAG}" \
+              --notes-file release-notes.md \
+              --latest
+          fi
+
+          echo "=== Verifying anonymous public downloads ==="
+          for f in release-upload/*; do
+            name=$(basename "$f")
+            code=$(curl -sIL -o /dev/null -w "%{http_code}" "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${name}")
+            echo "HTTP ${code}  ${name}"
+            [ "$code" = "200" ]
+          done

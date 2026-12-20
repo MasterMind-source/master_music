@@ -14,19 +14,26 @@ import tempfile
 from urllib.request import urlopen
 from zipfile import ZipFile
 
-VERSION = "0.2.5"
-TAG = "v0.2.5"
+VERSION = "0.2.6"
+TAG = "v0.2.6"
 PREVIEW_SHA256 = "ca0900ffce099be910f7f135d324e2d77a04547d50b2470ac04b159450a74e34"
 FILES = {
-    "windows": "Master-Music-0.2.5-win-x64-Setup.exe",
-    "macos": "Master-Music-0.2.5-macos-arm64.zip",
-    "debian": "master-music-desktop_0.2.5_amd64.deb",
-    "fedora": "master-music-desktop-0.2.5-1.fc43.x86_64.rpm",
+    "windows": "Master-Music-0.2.6-win-x64-Setup.exe",
+    "macos": "Master-Music-0.2.6-macos-arm64.zip",
+    "debian": "master-music-desktop_0.2.6_amd64.deb",
+    "fedora": "master-music-desktop-0.2.6-1.fc43.x86_64.rpm",
 }
 MANIFEST = "windows-manifest.json"
 SUMS = "SHA256SUMS.txt"
 UPLOAD = Path("upload")
-NOTES = """Master Music v0.2.5
+NOTES = """Master Music v0.2.6
+
+### 更新亮点
+- **极简直出模型配置界面**：彻底去掉供应商预设模板墙与冗余徽章（移除「待验证」「预设」「推荐」提示），提供清晰的直填表单（名称/备注、API Key、接口协议 + 请求地址与内联测试连接、模型列表获取与手动添加、默认模型、可修改的默认上下文窗口 128000 与最大输出 16384）。
+- **轻量模型切换器**：清理模型下拉冗余能力标签，仅保留模型名称、当前勾选与推理强度调节。
+
+---
+
 Windows Setup is unsigned. macOS has no Developer ID signature or notarization
 (an ad-hoc signature is not publisher authentication). DEB and RPM are unsigned.
 Verify package integrity against SHA256SUMS.txt. Windows bundles GPLv3 FFmpeg
