@@ -3,7 +3,36 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
-const { modelConnection } = require("../dist/model-connection");
+const { registerHooks } = require("node:module");
+const { pathToFileURL } = require("node:url");
+const { buildSync } = require("esbuild");
+const composerOptions = require("../src/composer-options.ts");
+
+function loadModelConnection() {
+  // Compile the current source in memory so this test can run with a stale or absent dist/.
+  const file = path.join(__dirname, "../src/model-connection.ts");
+  const source = buildSync({
+    entryPoints: [file],
+    bundle: true,
+    platform: "node",
+    format: "cjs",
+    packages: "external",
+    write: false,
+  }).outputFiles[0].text;
+  const modelUrl = pathToFileURL(file).href;
+  const hooks = registerHooks({
+    load(url, context, nextLoad) {
+      if (url === modelUrl) return { format: "commonjs", source, shortCircuit: true };
+      return nextLoad(url, context);
+    },
+  });
+  try {
+    return require(file);
+  } finally {
+    hooks.deregister();
+  }
+}
+const { modelConnection, PROVIDER_PRESETS } = loadModelConnection();
 
 test("listening and model settings copy avoids blind-test wording", async () => {
   const files = [
@@ -19,7 +48,7 @@ test("listening and model settings copy avoids blind-test wording", async () => 
 });
 
 test("composition model labels leave Astra on its automatic effort", () => {
-  const { modelRoleHint, availableEfforts } = require("../dist/composer-options.js");
+  const { modelRoleHint, availableEfforts } = composerOptions;
   const astra = modelRoleHint("gpt-6.3-astra");
   assert.equal(astra.badge, "高阶作曲推荐");
   assert.equal(astra.recommended, true);
@@ -46,7 +75,7 @@ test("ww selects the exact model, persists overrides and rereads credentials wit
     source: "ww",
     modelId: "gpt-6.1-sol",
   });
-  const preset = require("../dist/model-connection").PROVIDER_PRESETS.find(p => p.id === "ww");
+  const preset = PROVIDER_PRESETS.find(p => p.id === "ww");
   const config = (await load().current()).config;
   assert.equal(config.modelId, preset.modelId);
   assert.equal(config.protocol, preset.protocol);
@@ -57,7 +86,7 @@ test("ww selects the exact model, persists overrides and rereads credentials wit
   assert.equal(picked.audioInput, true);
   assert.equal((await load().current()).config.modelId, config.modelId);
   assert.equal(config.effort, "high");
-  assert.equal(require("../dist/composer-options").modelRoleHint(config.modelId).badge, "日常快修");
+  assert.equal(composerOptions.modelRoleHint(config.modelId).badge, "日常快修");
   await fs.writeFile(ww, "API_BASE_URL=https://example.invalid/v1\nAPI_MODEL=explicit");
   assert.equal((await load().current()).config.modelId, "explicit");
   await write("fake-one");
@@ -351,7 +380,7 @@ test("model catalog parameters override provider defaults only for the selected 
 });
 
 test("composer effort options agree with the installed adapter catalog and preserve an unknown gateway's default", async () => {
-  const {availableEfforts} = require("../dist/composer-options.js");
+  const { availableEfforts } = composerOptions;
   const {getSupportedThinkingLevels}=await import("@earendil-works/pi-ai/models");
   for(const [provider,protocol] of [["openai","openai-responses"],["anthropic","anthropic-messages"],["google","google-generative-ai"]]){
     const api=await import("@earendil-works/pi-ai/providers/"+provider);
@@ -374,7 +403,7 @@ test("provider notes survive editing and never enter the outbound model configur
 });
 
 test("inherited effort defaults to high, while manual and configured auto remain omitted", async t => {
-  const { defaultEffortForModel } = require("../dist/composer-options");
+  const { defaultEffortForModel } = composerOptions;
   const { models, load } = await fixture(t);
   const protocol = "openai-completions";
   const modelId = "gpt-6.2-sol";
@@ -401,7 +430,7 @@ test("inherited effort defaults to high, while manual and configured auto remain
 });
 
 test("blueprint compiles optional fields in display order and skips blank values", () => {
-  const { compileBlueprintPrompt } = require("../dist/composer-options");
+  const { compileBlueprintPrompt } = composerOptions;
   assert.equal(compileBlueprintPrompt({ constraints: " 留白 ", mood: "   ", meter: " 7/8 " }, "  用原声乐器  "),
     "创作蓝图\n\n- 拍号：7/8\n- 特别要求或禁忌：留白\n\n用原声乐器");
   assert.equal(compileBlueprintPrompt({}, " 自由创作 "), "自由创作");
@@ -410,7 +439,7 @@ test("blueprint compiles optional fields in display order and skips blank values
 });
 
 test("blueprint key parsing preserves legacy spellings and custom text", () => {
-  const { formatBlueprintKey, parseBlueprintKey } = require("../dist/composer-options");
+  const { formatBlueprintKey, parseBlueprintKey } = composerOptions;
   for (const [input, root, mode] of [
     [undefined, "", ""],
     [" Bb ", "B♭", ""],
@@ -427,7 +456,7 @@ test("blueprint key parsing preserves legacy spellings and custom text", () => {
 });
 
 test("blueprint meter parsing distinguishes presets and custom signatures", () => {
-  const { parseBlueprintMeter } = require("../dist/composer-options");
+  const { parseBlueprintMeter } = composerOptions;
   assert.deepEqual(parseBlueprintMeter("  "), { preset: "", custom: "", isCustom: false });
   assert.deepEqual(parseBlueprintMeter(" 7/8 "), { preset: "7/8", custom: "", isCustom: false });
   assert.deepEqual(parseBlueprintMeter("变拍"), { preset: "变拍", custom: "", isCustom: false });

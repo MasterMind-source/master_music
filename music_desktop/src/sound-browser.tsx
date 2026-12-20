@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { resolveSound } from "../../music_integration/sounds";
 import type { Desktop, Track } from "./desktop-types";
+import { createSoundBrowserRequests } from "./sound-browser-requests";
 
 export function SoundBrowser({
   id,
@@ -37,11 +38,11 @@ export function SoundBrowser({
     [busy, lock] = useState(false),
     [retry, setRetry] = useState("");
   const [playing, setPlaying] = useState("");
+  const [requests] = useState(createSoundBrowserRequests);
   const player = useRef<HTMLAudioElement | null>(null),
-    url = useRef(""),
-    request = useRef(0);
+    url = useRef("");
   function stop() {
-    request.current++;
+    requests.stopPreview();
     player.current?.pause();
     player.current = null;
     if (url.current) URL.revokeObjectURL(url.current);
@@ -49,11 +50,13 @@ export function SoundBrowser({
     setPlaying("");
   }
   function dismiss() {
+    requests.cancelConfirmation();
     stop();
     close();
   }
   useEffect(() => {
     let live = true;
+    lock(false);
     const load = () => window.desktop.presets(id)
       .then((p) => {
         if (!live) return;
@@ -69,9 +72,10 @@ export function SoundBrowser({
     return () => {
       live = false;
       unsubscribe();
+      requests.cancelConfirmation();
       stop();
     };
-  }, [id]);
+  }, [id, requests]);
   useEffect(() => {
     const escape = (event: KeyboardEvent) => {
       if (
@@ -91,22 +95,22 @@ export function SoundBrowser({
   async function audition(key: string) {
     stop();
     if (playing === key) return;
-    const token = request.current;
+    const token = requests.previewToken();
     setPlaying(key);
     try {
       const bytes = await window.desktop.preview(id, key);
-      if (token !== request.current) return;
+      if (!requests.isCurrentPreview(token)) return;
       url.current = URL.createObjectURL(
         new Blob([bytes], { type: "audio/wav" }),
       );
       const a = new Audio(url.current);
       player.current = a;
       a.onended = () => {
-        if (token === request.current) stop();
+        if (requests.isCurrentPreview(token)) stop();
       };
       await a.play();
     } catch (e) {
-      if (token === request.current) {
+      if (requests.isCurrentPreview(token)) {
         stop();
         report(String(e));
       }
@@ -124,39 +128,37 @@ export function SoundBrowser({
       .join(" ").toLowerCase().includes(term.toLowerCase())),
   );
   async function confirm() {
-    lock(true);
     stop();
-    const token = request.current;
-    try {
-      if (track || retry) {
-        const s = await window.desktop.summary(id);
-        await window.desktop.bind(
-          id,
-          track?.track_id || retry,
-          preset,
-          s.revision,
-        );
-      } else if (audio)
-        await window.desktop.addAudio(id, name.trim() || "音频");
-      else {
-        const s = await window.desktop.add(
-          id,
-          name.trim() || presets.find((p) => p.id === preset)?.label || "乐器",
-          preset,
-        );
-        if (token !== request.current) return;
-        if (s.bindError) {
-          setRetry(s.addedTrack!);
-          report("音轨已创建，绑定失败：" + s.bindError);
-          return;
+    await requests.confirm(lock, async isCurrent => {
+      try {
+        if (track || retry) {
+          const s = await window.desktop.summary(id);
+          await window.desktop.bind(
+            id,
+            track?.track_id || retry,
+            preset,
+            s.revision,
+          );
+        } else if (audio)
+          await window.desktop.addAudio(id, name.trim() || "音频");
+        else {
+          const s = await window.desktop.add(
+            id,
+            name.trim() || presets.find((p) => p.id === preset)?.label || "乐器",
+            preset,
+          );
+          if (!isCurrent()) return;
+          if (s.bindError) {
+            setRetry(s.addedTrack!);
+            report("音轨已创建，绑定失败：" + s.bindError);
+            return;
+          }
         }
+        if (isCurrent()) close();
+      } catch (e) {
+        if (isCurrent()) report(String(e));
       }
-      if (token === request.current) close();
-    } catch (e) {
-      if (token === request.current) report(String(e));
-    } finally {
-      if (token === request.current) lock(false);
-    }
+    });
   }
   return (
     <aside

@@ -1,6 +1,6 @@
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 // The renderer only receives an opaque folder ID. Paths originate in the native picker.
 export function projectFolders(profile: string) {
@@ -51,5 +51,21 @@ export function projectFolders(profile: string) {
     }
     return dest;
   }
-  return { register, attach, folderOf, directory };
+  async function withNewTask<T>(
+    folder: string | undefined,
+    task: string,
+    create: (root: string) => Promise<T>,
+  ): Promise<T> {
+    if (folder !== undefined) await attach(folder, task);
+    let published = false;
+    try {
+      const result = await create(await directory(task));
+      published = result !== null;
+      return result;
+    } finally {
+      if (folder !== undefined && !published)
+        await rm(path.join(registry, task), { force: true });
+    }
+  }
+  return { register, attach, folderOf, directory, withNewTask };
 }

@@ -1,10 +1,11 @@
 import { ProxyConfigError, connectionFetch, proxyFor, proxySettings, resolvePolicy, type ProxySettings, type ProxyMode } from "./network";
 import { availableEfforts, defaultEffortForModel, type ModelPick } from "./composer-options";
 import { randomUUID, createHash } from "node:crypto";
-import { mkdir, readFile, writeFile, rename, rm } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import { parseEnv } from "node:util";
 import { checkedProviderModels, modelIdPattern, tokenOverride, type ProviderModel } from "./provider-models";
+import { writeJsonAtomic } from "./atomic-json";
 
 export type ModelInfo = { source: string; modelId: string };
 export type Protocol =
@@ -114,13 +115,7 @@ function info(p: Provider): ModelInfo {
 }
 async function atomic(file: string, value: unknown) {
   await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-  const temp = file + "." + randomUUID() + ".tmp";
-  try {
-    await writeFile(temp, JSON.stringify(value), { mode: 0o600, flag: "wx" });
-    await rename(temp, file);
-  } finally {
-    await rm(temp, { force: true });
-  }
+  await writeJsonAtomic(file, value);
 }
 
 const writes = new Map<string, Promise<unknown>>();

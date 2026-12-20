@@ -1,6 +1,7 @@
 import { readTheme, themeBackground } from "./preferences";
 import { lifecycle } from "./lifecycle";
 import { installProjects } from "./project-ipc";
+import { workbenchWindow } from "./workbench-window";
 import { app, BrowserWindow, Menu, protocol, session } from "electron";
 import { existsSync } from "node:fs";
 import path from "node:path";
@@ -11,7 +12,6 @@ protocol.registerSchemesAsPrivileged([
     privileges: { standard: true, secure: true, stream: true, corsEnabled: true },
   },
 ]);
-let current: BrowserWindow | null = null;
 let quitting = false;
 let cleaned = false;
 let terminationCode: number | undefined;
@@ -44,7 +44,7 @@ function installApplicationMenu() {
   ]));
 }
 
-const openWorkbench = async () => {
+const workbench = workbenchWindow<BrowserWindow>(async () => {
   const icon = app.isPackaged
     ? path.join(process.resourcesPath, "runtime", "master_music_logo.png")
     : path.resolve(
@@ -68,7 +68,6 @@ const openWorkbench = async () => {
       preload: path.join(__dirname, "preload.js"),
     },
   });
-  current = win;
   win.webContents.on("context-menu", (_event, { isEditable, selectionText, editFlags }) => {
     if (!isEditable && !selectionText) return;
     const menu = Menu.buildFromTemplate(isEditable ? [
@@ -90,14 +89,14 @@ const openWorkbench = async () => {
     shutdown?.discardMidiImports();
   });
   win.on("closed", () => {
-    shutdown?.discardMidiImports();
-    current = null;
+    if (workbench.closed(win)) shutdown?.discardMidiImports();
   });
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   win.webContents.on("will-navigate", (event) => event.preventDefault());
   win.webContents.on("will-attach-webview", (event) => event.preventDefault());
-  await win.loadFile(uiFile);
-};
+  return win;
+}, win => win.loadFile(uiFile));
+const openWorkbench = workbench.open;
 function reportStartupError(error: unknown) {
   console.error(error);
   app.exit(1);
@@ -105,6 +104,7 @@ function reportStartupError(error: unknown) {
 
 function showWorkbench() {
   if (!shutdown || quitting) return;
+  const current = workbench.current();
   if (!current) {
     void openWorkbench().catch(reportStartupError);
     return;
@@ -122,7 +122,7 @@ else {
   app.on("activate", showWorkbench);
   app.whenReady().then(() => {
     installApplicationMenu();
-    shutdown = installProjects(() => current, uiFile);
+    shutdown = installProjects(workbench.current, uiFile);
     session.defaultSession.setPermissionRequestHandler(
       (_wc, _permission, callback) => callback(false),
     );

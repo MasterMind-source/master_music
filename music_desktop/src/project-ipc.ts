@@ -540,49 +540,50 @@ export function installProjects(
     await closeSession(id); // copy-project requires the source engine lease to be released.
     const taskId = randomUUID();
     const projectFolder = await folders.folderOf(id);
-    if(projectFolder) await folders.attach(projectFolder,taskId);
-    const destination = await folders.directory(taskId);
-    const staging = await mkdtemp(path.join(tasks, ".fork-"));
-    const targetRef = "projects/forked";
-    try {
-      await mkdir(path.join(staging, "projects"), { mode: 0o700 });
-      const copied = path.join(staging, targetRef);
-      await copyProject(project, copied, [source], source);
-      // The engine writes canonical media paths. Point them at the published
-      // directory before publishing the complete task with a single rename.
-      const manifest = path.join(copied, "project.mproj.json");
-      const data = JSON.parse(await readFile(manifest, "utf8"));
-      if (!["1.0", "2.0"].includes(data.schema_version)) throw Error("unsupported_schema_version");
-      for (const track of data.tracks) {
-        for (const region of track.audio_regions ?? []) {
-          region.source_path = path.join(
-            destination,
-            targetRef,
-            path.basename(region.source_path),
-          );
+    return folders.withNewTask(projectFolder, taskId, async destination => {
+      const staging = await mkdtemp(path.join(tasks, ".fork-"));
+      const targetRef = "projects/forked";
+      try {
+        await mkdir(path.join(staging, "projects"), { mode: 0o700 });
+        const copied = path.join(staging, targetRef);
+        await copyProject(project, copied, [source], source);
+        // The engine writes canonical media paths. Point them at the published
+        // directory before publishing the complete task with a single rename.
+        const manifest = path.join(copied, "project.mproj.json");
+        const data = JSON.parse(await readFile(manifest, "utf8"));
+        if (!["1.0", "2.0"].includes(data.schema_version)) throw Error("unsupported_schema_version");
+        for (const track of data.tracks) {
+          for (const region of track.audio_regions ?? []) {
+            region.source_path = path.join(
+              destination,
+              targetRef,
+              path.basename(region.source_path),
+            );
+          }
         }
+        await writeFile(manifest, JSON.stringify(data));
+        // Keep all settled outcomes, including the project snapshot from each turn.
+        await copyFile(
+          path.join(source, "desktop-chat.json"),
+          path.join(staging, "desktop-chat.json"),
+        ).catch((error) => {
+          if (error.code !== "ENOENT") throw error;
+        });
+        const meta = await readSongMeta(source);
+        if (Object.keys(meta).length) await writeSongMeta(staging, meta);
+        const { copyProjectSkills, migrateForkContext } = await runtimeSession();
+        copyProjectSkills(source, staging, path.join(resources(), "skills"));
+        await migrateForkContext(source, staging, ref, targetRef, taskId);
+        await writeFile(path.join(staging, "desktop-project-ref"), targetRef, {
+          mode: 0o600,
+        });
+        await rename(staging, destination);
+        return { id: taskId };
+      } catch (error) {
+        await rm(staging, { recursive: true, force: true });
+        throw error;
       }
-      await writeFile(manifest, JSON.stringify(data));
-      // Keep all settled outcomes, including the project snapshot from each turn.
-      await copyFile(
-        path.join(source, "desktop-chat.json"),
-        path.join(staging, "desktop-chat.json"),
-      ).catch((error) => {
-        if (error.code !== "ENOENT") throw error;
-      });
-      const meta = await readSongMeta(source);
-      if (Object.keys(meta).length) await writeSongMeta(staging, meta);
-      const { copyProjectSkills, migrateForkContext } = await runtimeSession();
-      copyProjectSkills(source, staging, path.join(resources(), "skills"));
-      await migrateForkContext(source, staging, ref, targetRef, taskId);
-      await writeFile(path.join(staging, "desktop-project-ref"), targetRef, {
-        mode: 0o600,
-      });
-      await rename(staging, destination);
-      return { id: taskId };
-    } finally {
-      await rm(staging, { recursive: true, force: true });
-    }
+    });
   }
   async function run(id: string, op: string, args: unknown[], turn?: EnqueuedTurn) {
     if (closing) throw new Error("窗口已关闭");
@@ -599,54 +600,52 @@ export function installProjects(
       });
       if (select?.canceled) return null;
       const taskId = randomUUID(), projectFolder = await folders.folderOf(id);
-      if(projectFolder) await folders.attach(projectFolder, taskId);
-      const root = await folders.directory(taskId),
-        ref = "projects/imported";
-      await mkdir(path.join(root, "projects"), {
-        recursive: true,
-        mode: 0o700,
-      });
-      try {
-        if (!select) {
-          // copy-project leases its source. Only the private copy may be leased.
-          const staging = await mkdtemp(path.join(app.getPath("userData"), "example-"));
-          try {
-            // The engine creates the lease beside the source directory.
-            const source = path.join(staging, "source");
-            await mkdir(source, { mode: 0o700 });
-            await copyFile(path.join(resources(), "tide-letter.mproj.json"), path.join(source, "project.mproj.json"));
-            await copyProject(source, path.join(root, ref));
-          } finally {
-            await rm(staging, { recursive: true, force: true });
+      return folders.withNewTask(projectFolder, taskId, async root => {
+        const ref = "projects/imported";
+        await mkdir(path.dirname(root), { recursive: true });
+        await mkdir(root, { mode: 0o700 });
+        let published = false;
+        try {
+          await mkdir(path.join(root, "projects"), { mode: 0o700 });
+          if (!select) {
+            // copy-project leases its source. Only the private copy may be leased.
+            const staging = await mkdtemp(path.join(app.getPath("userData"), "example-"));
+            try {
+              // The engine creates the lease beside the source directory.
+              const source = path.join(staging, "source");
+              await mkdir(source, { mode: 0o700 });
+              await copyFile(path.join(resources(), "tide-letter.mproj.json"), path.join(source, "project.mproj.json"));
+              await copyProject(source, path.join(root, ref));
+            } finally {
+              await rm(staging, { recursive: true, force: true });
+            }
+          } else try {
+            await copyProject(select.filePaths[0], path.join(root, ref));
+          } catch (e) {
+            if ((e as Error).message === "ENGINE_BUSY")
+              throw Error(
+                "源工程正由其他进程写入。已保留原件，关闭写入者后可重试。",
+              );
+            if ((e as Error).message !== "external_media_authorization_required")
+              throw e;
+            const media = await dialog.showOpenDialog(window()!, {
+              title: "此工程引用外部音频。选择允许复制素材的目录",
+              properties: ["openDirectory"],
+            });
+            if (media.canceled) return null;
+            await copyProject(select.filePaths[0], path.join(root, ref), [media.filePaths[0]]);
           }
-        } else try {
-          await copyProject(select.filePaths[0], path.join(root, ref));
-        } catch (e) {
-          if ((e as Error).message === "ENGINE_BUSY")
-            throw Error(
-              "源工程正由其他进程写入。已保留原件，关闭写入者后可重试。",
-            );
-          if ((e as Error).message !== "external_media_authorization_required")
-            throw e;
-          const media = await dialog.showOpenDialog(window()!, {
-            title: "此工程引用外部音频。选择允许复制素材的目录",
-            properties: ["openDirectory"],
+          await writeFile(path.join(root, "desktop-project-ref"), ref, {
+            flag: "wx",
+            mode: 0o600,
           });
-          if (media.canceled) {
-            await rm(root, { recursive: true, force: true });
-            return null;
-          }
-          await copyProject(select.filePaths[0], path.join(root, ref), [media.filePaths[0]]);
+          const title = select ? path.basename(select.filePaths[0]) + " 副本" : "潮汐来信";
+          published = true;
+          return { id: taskId, title };
+        } finally {
+          if (!published) await rm(root, { recursive: true, force: true });
         }
-        await writeFile(path.join(root, "desktop-project-ref"), ref, {
-          flag: "wx",
-          mode: 0o600,
-        });
-        return { id: taskId, title: select ? path.basename(select.filePaths[0]) + " 副本" : "潮汐来信" };
-      } catch (e) {
-        await rm(root, { recursive: true, force: true });
-        throw e;
-      }
+      });
     }
     if (op === "saveProjectSkill" || op === "deleteProjectSkill" || typeof op === "string" && op.startsWith("skills:")) {
       const { createSkillStore } = await runtimeSession() as { createSkillStore(builtin: string, projectRoot: string): SkillStore };

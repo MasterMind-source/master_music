@@ -11,10 +11,24 @@ import {
   writeFile,
 } from "node:fs/promises";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { verifiedSkills } from "./skill-resources.mjs";
 import { build } from "esbuild";
 import { decoderDirectory } from "../../scripts/environment.mjs";
 import { findSoundFont, soundFontHint, verifyBundledSoundFont } from "../../scripts/soundfont.mjs";
+
+async function retryEngineFileOperation(operation) {
+  const retries = 4;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (process.platform !== "win32" || attempt === retries ||
+          !["EBUSY", "EPERM", "EACCES"].includes(error.code)) throw error;
+      await delay(50 * (attempt + 1));
+    }
+  }
+}
 
 const root = path.resolve(import.meta.dirname, ".."),
   out = path.join(root, "build/runtime");
@@ -60,13 +74,15 @@ try {
   await rm(bundledLicense, { force: true });
   throw error;
 }
+const engineDestination = path.join(out, engine);
+const temporaryEngine = engineDestination + "." + process.pid;
+try {
+  await retryEngineFileOperation(() => copyFile(enginePath, temporaryEngine));
+  await retryEngineFileOperation(() => rename(temporaryEngine, engineDestination));
+} finally {
+  await retryEngineFileOperation(() => rm(temporaryEngine, { force: true }));
+}
 const results = [
-  await copyFile(
-    enginePath,
-    path.join(out, engine + "." + process.pid),
-  ).then(() =>
-    rename(path.join(out, engine + "." + process.pid), path.join(out, engine)),
-  ),
   await copyFile(
     path.resolve(root, "../contracts/sound-registry/open_sound_index.json"),
     path.join(out, "open_sound_index.json"),

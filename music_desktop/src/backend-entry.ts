@@ -30,7 +30,7 @@ import {
   sendLevelPatch, masterHeadroom, TruePeakMeter, measureWavPeak,
 } from "../../music_integration/index.ts";
 import type { MidiImportDraft, MidiImportPreview, MidiImportResult, MidiPreviewOptions } from "./desktop-types.ts";
-import { barAt, barBeat, beatSeconds, secondsBeat, projectBars, listenDuration, type ProjectExtent } from "./transport.ts";
+import { barAt, barBeat, beatSeconds, projectBars, listenDuration, type ProjectExtent } from "./transport.ts";
 import type { AmtStatus, ReferenceAsset, ReferenceBundleEntry, ReferenceImportInput, ReferenceImportReceipt, ReferenceSkillDraft, ReferenceSourceMode, ReferenceStem, BassPreviewReport, ExportFormat, ExportResult, MasterReading, LocalSound, ReferenceCalibrationInput, ReferenceDraft, ReferenceHarmonyChoice, ReferenceHarmonySource, ReferenceRange, ReferenceReading, Summary } from "./desktop-types.ts";
 import { catalogSound, downloadCatalogSound } from "./sound-library.ts";
 export { soundLibraryCatalog } from "./sound-library.ts";

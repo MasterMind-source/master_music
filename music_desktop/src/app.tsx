@@ -12,10 +12,8 @@ import {
   blueprintEntries,
   blueprintFields,
   compileBlueprintPrompt,
-  type BlueprintDraft,
   type CreationMode,
   type ModelPick,
-  type TurnPreferences,
 } from "./composer-options";
 import type { SettingsTab } from "./resource-settings";
 import { SkillPopover } from "./skill-popover";
@@ -30,6 +28,10 @@ import type { ChatFailure, EditorSelection, TimelineLocation, TurnActivity, Turn
 import { resolveReplyStyle } from "./reply-styles";
 import { Markdown } from "./markdown";
 import { ActivityDetails, restoreActivity, type Activity } from "./turn-activity";
+import {
+  canRestoreBlueprint, migrateBlueprint, restoreBlueprint, settleBlueprint,
+  type BlueprintSubmission, type QueuedMessage, type SavedTask, type Task,
+} from "./workspace-task";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "./themes.css";
@@ -41,50 +43,6 @@ const logo = new URL(
   import.meta.url,
 ).href;
 
-type Task = {
-  id: string;
-  title: string;
-  customTitle?: boolean;
-  projectName?: string | null;
-  messages: string[];
-  replies?: Record<number, string>;
-  draft: string;
-  sentAt?: Record<number, number>;
-  projectId: string;
-  modelPick?: ModelPick;
-  placeholder?: boolean;
-  chatMode?: "edit"|"ask";
-  creationMode?: CreationMode;
-  creationModes?: Record<number, CreationMode>;
-  blueprint?: BlueprintDraft;
-  blueprintEnabled?: boolean;
-  inFlightBlueprint?: { key: string; submission: BlueprintSubmission };
-  blueprintRecovery?: BlueprintSubmission[];
-  archived?: boolean;
-  pinned?: boolean;
-  paused?: Record<number, true>;
-  interrupted?: Record<number, true>;
-  turnIds?: Record<number, string>;
-  readOnlyTurns?: Record<number, true>;
-  selections?: Record<number, EditorSelection>;
-  queue?: QueuedMessage[];
-  queueEdit?: { key: string; text: string };
-  failures?: Record<number, ChatFailure>;
-  resets?: number[];
-  activity?: Record<number, Activity>;
-};
-type BlueprintSubmission = { fields: BlueprintDraft; text: string; readOnly: boolean };
-type QueuedMessage = {
-  blueprint?: BlueprintSubmission;
-  preferences?: TurnPreferences;
-  confirmSend?: boolean;
-  steering?: boolean;
-  readOnly?: boolean;
-  selection?: EditorSelection;
-  key: string;
-  text: string;
-  style: ReturnType<typeof resolveReplyStyle>;
-};
 type Project = { id: string; title: string; collapsed?: boolean; pinned?: boolean };
 const defaultProject = { id: "default", title: "我的音乐" };
 const replyStyleKey = "music-reply-style";
@@ -106,7 +64,6 @@ const emptyTask = (projectId = defaultProject.id): Task => ({
 });
 
 type Workspace = { projects: Project[]; tasks: Task[]; active: string };
-type SavedTask = Omit<Task, "creationMode"> & { creationMode?: CreationMode | "blueprint" };
 
 function inferredReplyTitle(replies?: Record<number, string>): string | undefined {
   if (!replies) return undefined;
@@ -132,16 +89,6 @@ function threadLabel(task: Task, summary?: Summary) {
     inferredReplyTitle(task.replies),
   );
   return resolved ?? (task.messages.length ? "未命名对话" : "新对话");
-}
-
-function migrateBlueprint(task: SavedTask): Task {
-  return {
-    ...task,
-    creationMode: task.creationMode === "blueprint" ? "direct" : task.creationMode,
-    // The legacy mode recorded an explicit opt-in. A populated draft alone did not.
-    blueprintEnabled: task.blueprintEnabled === true ||
-      (task.blueprintEnabled === undefined && task.creationMode === "blueprint"),
-  };
 }
 
 function loadWorkspace(): Workspace {
@@ -180,23 +127,6 @@ function loadWorkspace(): Workspace {
     }
   } catch {}
   return fallback;
-}
-
-function canRestoreBlueprint(task: Task) {
-  return !task.draft.trim() && !blueprintEntries(task.blueprint).length;
-}
-
-function restoreBlueprint(task: Task, submission: BlueprintSubmission): Task {
-  if (!canRestoreBlueprint(task))
-    return { ...task, blueprintRecovery: [...(task.blueprintRecovery ?? []), submission] };
-  return { ...task, draft: submission.text, blueprint: submission.fields, blueprintEnabled: true,
-    chatMode: submission.readOnly ? "ask" : task.chatMode };
-}
-
-function settleBlueprint(task: Task, key: string, recover: boolean): Task {
-  if (task.inFlightBlueprint?.key !== key) return task;
-  const next = { ...task, inFlightBlueprint: undefined };
-  return recover ? restoreBlueprint(next, task.inFlightBlueprint.submission) : next;
 }
 
 function reconcileTurn(task: Task, state: SyncState): Task {
