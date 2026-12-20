@@ -1,17 +1,19 @@
-use crate::{model::*, state};
+use crate::{model::*, sound::auth::FileIdentity, state};
 use rubato::{FftFixedInOut, Resampler};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     fs::File,
     io::{BufWriter, Read, Seek, SeekFrom, Write},
-    path::Path,
+    path::{Path, PathBuf},
+    sync::Arc,
 };
 use symphonia::core::{
     audio::SampleBuffer, codecs::DecoderOptions, errors::Error, formats::FormatOptions,
     io::MediaSourceStream, meta::MetadataOptions, probe::Hint,
 };
 pub const MAX_AUDIO_FRAMES: usize = 16 * 1024 * 1024;
-// Each region decodes its entire source, even if the audible clip is cropped.
+// Each region is charged for its entire source, even if cropped or shared.
 pub fn decode_frames(region: &AudioRegion, rate: u32) -> Res<usize> {
     let source = usize::try_from(region.source_frames).map_err(|_| "audio_budget_exceeded")?;
     let resampled =
@@ -26,13 +28,13 @@ pub struct Decoded {
     pub frames: usize,
     pub samples: Vec<[f32; 2]>,
 }
-fn open_audio(path: &Path, code: &str) -> Res<File> {
+fn open_audio(path: &Path, code: &str) -> Res<(PathBuf, File)> {
     let canonical = path.canonicalize().map_err(|_| code)?;
     let file = state::regular_file(&canonical).map_err(|_| code)?;
     if file.metadata().map_err(|_| code)?.len() > MAX_SOURCE_BYTES {
         return err("audio_budget_exceeded");
     }
-    Ok(file)
+    Ok((canonical, file))
 }
 fn digest(file: &mut File, code: &str) -> Res<String> {
     let mut hash = Sha256::new();
@@ -44,12 +46,103 @@ fn digest(file: &mut File, code: &str) -> Res<String> {
 }
 pub fn verify(a: &AudioRegion) -> Res<()> {
     let code = "audio_source_missing";
-    let mut file = open_audio(Path::new(&a.source_path), code)?;
+    let (_, mut file) = open_audio(Path::new(&a.source_path), code)?;
     if digest(&mut file, code)? != a.sha256 {
         return err("audio_source_changed");
     }
     Ok(())
 }
+
+struct AudioSource {
+    canonical_path: PathBuf,
+    file: File,
+    identity: FileIdentity,
+    hash: String,
+    missing: &'static str,
+}
+
+impl AudioSource {
+    fn open(path: &Path, expected: Option<&AudioRegion>, bytes_read: &mut u64) -> Res<Self> {
+        let missing = if expected.is_some() {
+            "audio_source_missing"
+        } else {
+            "audio_missing"
+        };
+        let (canonical_path, mut file) = open_audio(path, missing)?;
+        let initial = file.metadata().map_err(|_| missing)?;
+        *bytes_read = bytes_read
+            .checked_add(initial.len())
+            .filter(|&n| n <= MAX_SOURCE_BYTES)
+            .ok_or("audio_budget_exceeded")?;
+        let identity = FileIdentity::read(&file, missing)?;
+        let hash = digest(&mut file, missing)?;
+        if expected.is_some_and(|a| a.sha256 != hash) {
+            return err("audio_source_changed");
+        }
+        Ok(Self {
+            canonical_path,
+            file,
+            identity,
+            hash,
+            missing,
+        })
+    }
+}
+
+fn verify_identity(file: &File, identity: FileIdentity, missing: &str) -> Res<()> {
+    if FileIdentity::read(file, missing)? != identity {
+        return err("audio_source_changed");
+    }
+    Ok(())
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct SourceKey {
+    canonical_path: PathBuf,
+    identity: FileIdentity,
+    hash: String,
+    source_rate: u32,
+    source_frames: u64,
+    target_rate: u32,
+}
+
+#[derive(Default)]
+pub(super) struct RenderAudioCache {
+    sources: HashMap<SourceKey, Arc<Vec<[f32; 2]>>>,
+    bytes_read: u64,
+    #[cfg(test)]
+    decode_count: usize,
+}
+
+impl RenderAudioCache {
+    pub(super) fn load(&mut self, region: &AudioRegion, rate: u32) -> Res<Arc<Vec<[f32; 2]>>> {
+        let path = Path::new(&region.source_path);
+        // Charge and hash every region, including cache hits.
+        let source = AudioSource::open(path, Some(region), &mut self.bytes_read)?;
+        let key = SourceKey {
+            canonical_path: source.canonical_path.clone(),
+            identity: source.identity,
+            hash: source.hash.clone(),
+            source_rate: region.source_sample_rate,
+            source_frames: region.source_frames,
+            target_rate: rate,
+        };
+        if let Some(samples) = self.sources.get(&key) {
+            verify_identity(&source.file, source.identity, source.missing)?;
+            return Ok(Arc::clone(samples));
+        }
+
+        let decoded = decode_source(path, source, rate, MAX_AUDIO_FRAMES, Some(region))?;
+        #[cfg(test)]
+        {
+            self.decode_count += 1;
+        }
+        let samples = Arc::new(decoded.samples);
+        self.sources.insert(key, Arc::clone(&samples));
+        Ok(samples)
+    }
+}
+
 pub fn decode(
     path: &Path,
     rate: u32,
@@ -57,9 +150,20 @@ pub fn decode(
     expected: Option<&AudioRegion>,
     bytes_read: &mut u64,
 ) -> Res<Decoded> {
+    let source = AudioSource::open(path, expected, bytes_read)?;
+    decode_source(path, source, rate, limit, expected)
+}
+
+fn decode_source(
+    path: &Path,
+    source: AudioSource,
+    rate: u32,
+    limit: usize,
+    expected: Option<&AudioRegion>,
+) -> Res<Decoded> {
     let mut samples = Vec::new();
     let (hash, source_rate, frames) =
-        walk_audio(path, limit, expected, bytes_read, |_, _, channels, data| {
+        walk_audio(path, source, limit, expected, |_, _, channels, data| {
             samples
                 .try_reserve(data.len() / channels)
                 .map_err(|_| "audio_budget_exceeded")?;
@@ -95,28 +199,19 @@ fn finite_source(sample: f32) -> f32 {
 }
 fn walk_audio(
     path: &Path,
+    source: AudioSource,
     limit: usize,
     expected: Option<&AudioRegion>,
-    bytes_read: &mut u64,
     mut visit: impl FnMut(usize, u32, usize, &[f32]) -> Res<()>,
 ) -> Res<(String, u32, usize)> {
-    let missing = if expected.is_some() {
-        "audio_source_missing"
-    } else {
-        "audio_missing"
-    };
-    let mut source = open_audio(path, missing)?;
-    let initial = source.metadata().map_err(|_| missing)?;
-    *bytes_read = bytes_read
-        .checked_add(initial.len())
-        .filter(|&n| n <= MAX_SOURCE_BYTES)
-        .ok_or("audio_budget_exceeded")?;
-    let identity = crate::sound::auth::FileIdentity::read(&source, missing)?;
+    let AudioSource {
+        file: mut source,
+        identity,
+        hash,
+        missing,
+        ..
+    } = source;
     let file = source.try_clone().map_err(|_| missing)?;
-    let hash = digest(&mut source, missing)?;
-    if expected.is_some_and(|a| a.sha256 != hash) {
-        return err("audio_source_changed");
-    }
     source
         .seek(SeekFrom::Start(0))
         .map_err(|_| "audio_import_failed")?;
@@ -175,9 +270,7 @@ fn walk_audio(
     if source_rate == 0 || frames == 0 {
         return err("audio_import_failed");
     }
-    if crate::sound::auth::FileIdentity::read(&file, missing)? != identity {
-        return err("audio_source_changed");
-    }
+    verify_identity(&file, identity, missing)?;
     if expected
         .is_some_and(|a| a.source_sample_rate != source_rate || a.source_frames != frames as u64)
     {
@@ -194,11 +287,13 @@ pub fn waveform(a: &AudioRegion, rate: u32, bytes_read: &mut u64) -> Res<Vec<f32
         .offset_samples
         .checked_add(a.length_samples)
         .ok_or("invalid_audio_crop")?;
+    let path = Path::new(&a.source_path);
+    let source = AudioSource::open(path, Some(a), bytes_read)?;
     walk_audio(
-        Path::new(&a.source_path),
+        path,
+        source,
         MAX_AUDIO_FRAMES,
         Some(a),
-        bytes_read,
         |first, source_rate, channels, data| {
             for (i, frame) in data.chunks_exact(channels).enumerate() {
                 let n = (first + i) as u64;
@@ -473,5 +568,124 @@ impl Metrics {
             result["ebu_r128"] = self.ebu.clone();
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn region_fixture(path: &Path) -> AudioRegion {
+        crate::test_fixtures::wav(path, 24000, 16, false, 1);
+        let source = decode(path, 48000, MAX_AUDIO_FRAMES, None, &mut 0).unwrap();
+        AudioRegion {
+            region_id: "region-1".into(),
+            position_samples: 0,
+            length_samples: source.samples.len() as u64,
+            source: "source.wav".into(),
+            source_path: path.to_str().unwrap().into(),
+            source_sample_rate: source.rate,
+            source_frames: source.frames as u64,
+            sha256: source.hash,
+            offset_samples: 0,
+        }
+    }
+
+    #[test]
+    fn audio_region_pcm_decodes_once_for_canonical_alias_and_different_crop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.wav");
+        let region = region_fixture(&path);
+        let mut copy = region.clone();
+        copy.region_id = "region-2".into();
+        copy.position_samples = 400;
+        copy.offset_samples = 200;
+        copy.length_samples = 500;
+        fs::create_dir(dir.path().join("sub")).unwrap();
+        copy.source_path = dir
+            .path()
+            .join("sub/../source.wav")
+            .to_str()
+            .unwrap()
+            .into();
+
+        let mut cache = RenderAudioCache::default();
+        let pcm = cache.load(&region, 48000).unwrap();
+        let reused = cache.load(&copy, 48000).unwrap();
+        assert!(Arc::ptr_eq(&pcm, &reused));
+        assert_eq!(cache.decode_count, 1);
+        assert_eq!(pcm.len() as u64, region.length_samples);
+        assert_eq!(cache.bytes_read, 2 * fs::metadata(&path).unwrap().len());
+
+        let native = cache.load(&copy, 24000).unwrap();
+        assert!(!Arc::ptr_eq(&pcm, &native));
+        assert_eq!(native.len() as u64, region.source_frames);
+        assert_eq!(cache.decode_count, 2);
+
+        // A hard link has the same contents and file identity but a different canonical path.
+        let link = dir.path().join("link.wav");
+        fs::hard_link(&path, &link).unwrap();
+        let current = cache.load(&region, 48000).unwrap();
+        copy.source_path = link.to_str().unwrap().into();
+        let linked = cache.load(&copy, 48000).unwrap();
+        assert!(!Arc::ptr_eq(&current, &linked));
+        assert_eq!(*current, *linked);
+    }
+
+    #[test]
+    fn audio_region_pcm_rechecks_digest_identity_and_source_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.wav");
+        let region = region_fixture(&path);
+        let mut cache = RenderAudioCache::default();
+        let pcm = cache.load(&region, 48000).unwrap();
+
+        let mut wrong = region.clone();
+        wrong.source_frames += 1;
+        assert_eq!(
+            cache.load(&wrong, 48000).unwrap_err(),
+            "audio_source_changed"
+        );
+        wrong.source_frames = region.source_frames;
+        wrong.source_sample_rate += 1;
+        assert_eq!(
+            cache.load(&wrong, 48000).unwrap_err(),
+            "audio_source_changed"
+        );
+
+        let original = dir.path().join("original.wav");
+        fs::rename(&path, &original).unwrap();
+        fs::copy(&original, &path).unwrap();
+        let replaced = cache.load(&region, 48000).unwrap();
+        assert!(!Arc::ptr_eq(&pcm, &replaced));
+        assert_eq!(*pcm, *replaced);
+
+        let mut changed = fs::read(&path).unwrap();
+        *changed.last_mut().unwrap() ^= 1;
+        fs::write(&path, changed).unwrap();
+        assert_eq!(
+            cache.load(&region, 48000).unwrap_err(),
+            "audio_source_changed"
+        );
+    }
+
+    #[test]
+    fn audio_region_pcm_charges_source_bytes_on_cache_hits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.wav");
+        let region = region_fixture(&path);
+        let mut cache = RenderAudioCache::default();
+        cache.load(&region, 48000).unwrap();
+
+        let source_bytes = fs::metadata(path).unwrap().len();
+        cache.bytes_read = MAX_SOURCE_BYTES - source_bytes;
+        cache.load(&region, 48000).unwrap();
+        assert_eq!(cache.bytes_read, MAX_SOURCE_BYTES);
+        assert_eq!(
+            cache.load(&region, 48000).unwrap_err(),
+            "audio_budget_exceeded"
+        );
+        assert_eq!(cache.decode_count, 1);
     }
 }

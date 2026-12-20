@@ -214,7 +214,7 @@ fn midi_events(
 
 struct Audio {
     position: usize,
-    samples: Vec<[f32; 2]>,
+    samples: Arc<Vec<[f32; 2]>>,
     offset: usize,
     end: usize,
 }
@@ -617,7 +617,6 @@ fn render(
         }
     }
     let mut event_count = 0usize;
-    let mut audio_bytes = 0u64;
     let mut decode_frames = 0usize;
     for t in &p.tracks {
         let audible = feeds_master(t);
@@ -706,6 +705,7 @@ fn render(
     let event_work = event_count.saturating_mul(1 + p.timeline.tempo_map.len());
     let work_limit = MAX_RENDER_WORK - event_work;
     let mut states = Vec::with_capacity(tracks.len());
+    let mut audio_cache = audio_io::RenderAudioCache::default();
     for (t, audible, stem, meter_active_blocks) in tracks {
         check_cancel()?;
         let midi = if let Some(b) = &t.sound_binding {
@@ -767,19 +767,13 @@ fn render(
             .iter()
             .filter(|a| a.position_samples < end as u64)
         {
-            let src = audio_io::decode(
-                Path::new(&a.source_path),
-                p.sample_rate,
-                audio_io::MAX_AUDIO_FRAMES,
-                Some(a),
-                &mut audio_bytes,
-            )?;
+            let samples = audio_cache.load(a, p.sample_rate)?;
             let position = a.position_samples as usize;
             let stop = (position as u64 + a.length_samples).min(end as u64) as usize;
             let offset = a.offset_samples as usize;
             if offset
                 .checked_add(stop - position)
-                .is_none_or(|last| last > src.samples.len())
+                .is_none_or(|last| last > samples.len())
             {
                 return err("audio_source_changed");
             }
@@ -787,7 +781,7 @@ fn render(
                 position,
                 end: stop,
                 offset,
-                samples: src.samples,
+                samples,
             });
         }
         states.push(TrackRender {
@@ -807,6 +801,7 @@ fn render(
             audible,
         });
     }
+    drop(audio_cache);
 
     let mut writers: Vec<_> = outputs
         .iter()
@@ -1096,4 +1091,114 @@ pub fn preview(c: &Catalog, q: &serde_json::Value) -> Res<serde_json::Value> {
         out["requested_sound_id"] = json!(sid);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::Engine;
+    use serde_json::{json, Value};
+
+    #[test]
+    fn audio_region_pcm_split_and_overlapping_copies_match_sample_bits() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.wav");
+        crate::test_fixtures::wav(&source, 24000, 16, false, 1);
+        let mut engine = Engine::new().unwrap();
+        let mut ok = |q| -> Value {
+            let mut response = engine.handle(q);
+            assert_eq!(response["status"], "succeeded", "{response}");
+            response["result"].take()
+        };
+        ok(json!({"op":"create","path":dir.path().join("project"),"sample_rate":48000}));
+        let region = ok(json!({"op":"audio_import","track_name":"Audio","path":source}));
+        let track = &region["track_id"];
+        let id = &region["region_id"];
+        let export = |name, start, end| {
+            json!({"op":"export_stem","track_id":track,"path":dir.path().join(name),
+                "start_samples":start,"end_samples":end,"tail_seconds":0})
+        };
+        let pcm = |name| {
+            hound::WavReader::open(dir.path().join(name))
+                .unwrap()
+                .samples::<f32>()
+                .map(Result::unwrap)
+                .collect::<Vec<_>>()
+        };
+        ok(export("original.wav", 0, 12000));
+        let original = pcm("original.wav");
+
+        let revision = ok(json!({"op":"session_summary"}))["revision"].clone();
+        let copy_positions = [6996, 6998];
+        ok(
+            json!({"op":"desktop_edit","action":"apply","track_id":track,
+            "expected_revision":revision,"steps":[
+                {"op":"audio_split","region_id":id,"position_samples":7000},
+                {"op":"audio_copy","region_id":id,"position_samples":copy_positions[0]},
+                {"op":"audio_copy","region_id":id,"position_samples":copy_positions[1]}
+            ]}),
+        );
+        let (start, end) = (6903, 9001);
+        ok(export("cropped.wav", start, end));
+        let expected: Vec<_> = (2 * start..2 * end)
+            .map(|i| {
+                let mut sample = original[i];
+                for position in copy_positions {
+                    if i >= 2 * position {
+                        sample += original[i - 2 * position];
+                    }
+                }
+                sample.to_bits()
+            })
+            .collect();
+        let rendered: Vec<_> = pcm("cropped.wav").into_iter().map(f32::to_bits).collect();
+        assert_eq!(rendered, expected);
+    }
+
+    #[test]
+    fn audio_region_pcm_preflight_charges_each_full_resampled_source() {
+        let region = AudioRegion {
+            region_id: "region-1".into(),
+            position_samples: 0,
+            length_samples: 1,
+            source: "missing.wav".into(),
+            source_path: String::new(),
+            source_sample_rate: 24000,
+            source_frames: (audio_io::MAX_AUDIO_FRAMES / 4 + 1) as u64,
+            sha256: String::new(),
+            offset_samples: 0,
+        };
+        let mut copy = region.clone();
+        copy.region_id = "region-2".into();
+        copy.offset_samples = 1;
+        let mut track = Track::new("audio".into(), "Audio".into(), "audio".into());
+        track.audio_regions = vec![region, copy];
+        let project = Project {
+            commit_identity: None,
+            minimum_app_version: None,
+            mix_buses: None,
+            schema_version: "2.0".into(),
+            session_id: "test".into(),
+            name: "Test".into(),
+            sample_rate: 48000,
+            revision: 0,
+            dirty: false,
+            next_track_seq: 2,
+            next_note_id: 0,
+            next_region_seq: 3,
+            timeline: Timeline::default(),
+            master: Master::default(),
+            tracks: vec![track],
+        };
+        let result = render(
+            &project,
+            &Catalog::new().unwrap(),
+            &[("master", None)],
+            (0, 1, Some(0)),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(result.err().as_deref(), Some("audio_budget_exceeded"));
+    }
 }
