@@ -2683,6 +2683,26 @@ app.once("browser-window-created", (_event, win) => {
         await desktop("return (await d.summary(id)).revision"),
         preAudition,
       );
+      const rollHead = "document.querySelector('.roll-playhead')";
+      const rollAudio = "document.querySelector('.playback-strip audio')";
+      const rollWidths = "['.roll-scroll', '.roll-grid', '.velocity-scroll'].map(s => document.querySelector(s).scrollWidth)";
+      const clipStartSeconds = await desktop(`
+        const { timeline } = await d.summary(id);
+        const { clips } = await d.clips(id, t);
+        return clips[0].start * 60 / timeline.bpm;
+      `);
+      await inputValue('[aria-label="试听起始小节"]', 1);
+      await inputValue('[aria-label="试听结束小节"]', 8);
+      await click("▶ 播放");
+      await wait(`${rollHead} && ${rollAudio}?.readyState >= 2`);
+      await js(`${rollAudio}.currentTime = ${clipStartSeconds + 0.25}`);
+      await wait(`${rollHead}?.getClientRects().length === 1`);
+      const inRangeWidths = await js(rollWidths);
+      await js(`${rollAudio}.currentTime = ${rollAudio}.duration * 0.9`);
+      await wait(`${rollAudio}?.seeking === false && ${rollHead}?.style.display === 'none'`);
+      assert.deepEqual(await js(`[${rollHead}.getClientRects().length, ${rollHead}.style.transform]`), [0, "translateX(0px)"]);
+      assert.deepEqual(await js(rollWidths), inRangeWidths);
+      await click("停止");
       const auditionTrack = await desktop("return (await d.summary(id)).tracks.find(track => track.track_id === t).name");
       await click("试听此片段");
       await wait(`document.querySelector('.bar .transport-playback-state')?.textContent === ${JSON.stringify("单轨「" + auditionTrack + "」")}`);

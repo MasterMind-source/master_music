@@ -94,6 +94,7 @@ export type Track = {
   track_id: string;
   name: string;
   note_count: number;
+  midi_region_count?: number;
   mix: { volume_db: number; input_trim_db?: number; pan?: number; mute: boolean; solo: boolean };
   missing_dependency?: boolean;
   sound_binding?: { sound_id?:string; resource_digest?:string; catalog_revision?:number; display_name?:string; availability?:string; preset_id: string; midi_channel?: number };

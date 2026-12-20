@@ -3,6 +3,7 @@ import { visibleBarlines } from "./transport";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { Clip, Note, Summary } from "./desktop-types";
 import type { MusicInvariantsView } from "./sync-types";
+import type { Playhead } from "./arranger-playhead";
 import {
   clamp,
   humanizeNotes,
@@ -19,6 +20,9 @@ import {
 } from "./piano-roll-utils";
 
 type Changes = Record<string, unknown>[];
+const valueFields = ["pitch", "start", "length", "velocity"] as const;
+type ValueField = typeof valueFields[number];
+export type NoteValues = Partial<Pick<Note, ValueField>>;
 const row = 16,
   high = 96,
   low = 24,
@@ -41,6 +45,7 @@ type Drag = {
   b: Point;
   mode: "create" | "box" | "move" | "resize";
   ids: number[];
+  members: ReadonlySet<number>;
   extend: boolean;
 };
 type VelocityDrag = {
@@ -60,26 +65,28 @@ export function PianoRoll({
   timeline,
   drums,
   invariants,
-  playheadBeat,
+  playhead,
   clipStartBeat,
   busy,
   rendering,
   auditionClip,
   close,
   submit,
+  submitValues,
 }: {
   clip: Clip;
   title: string;
   timeline: Summary["timeline"];
   drums: boolean;
   invariants?: Pick<MusicInvariantsView, "key" | "mode">;
-  playheadBeat?: number;
+  playhead?: Playhead;
   clipStartBeat: number;
   busy: boolean;
   rendering: boolean;
   auditionClip: () => void;
   close: () => void;
-  submit: (notes: Changes, clipLength?: number) => Promise<void>;
+  submit: (notes: Changes, clipLength?: number) => void;
+  submitValues: (noteId: number, values: NoteValues) => void;
 }) {
   const theme = useTheme();
   const colors = useMemo(canvasColors, [theme]);
@@ -88,7 +95,14 @@ export function PianoRoll({
     [grid, snap] = useState(0.25),
     [px, setPx] = useState(80),
     [quant, preview] = useState(false),
-    [expanded, expand] = useState(false);
+    [expanded, expand] = useState(false),
+    [valuesOpen, setValuesOpen] = useState(false);
+  const focusedValue = useRef<{
+    input: HTMLInputElement;
+    noteId: number;
+    field: ValueField;
+    initialValue: number;
+  }>(null);
   const [rootOverride, setRoot] = useState<number>();
   const [scaleOverride, setScale] = useState<RollScale>();
   const root = rootOverride ?? rootFromKey(invariants?.key ?? "C");
@@ -160,7 +174,19 @@ export function PianoRoll({
     () => clip.notes.filter((n) => n.start < end && n.start + n.length > start),
     [clip.notes, start, end],
   );
-  const selected = notes.filter((n) => ids.includes(n.note_id));
+  const members = useMemo(() => new Set(ids), [ids]);
+  const selected = useMemo(
+    () => notes.filter((n) => members.has(n.note_id)),
+    [notes, members],
+  );
+  function commitFocusedValue() {
+    const edit = focusedValue.current;
+    focusedValue.current = null;
+    if (!edit) return;
+    const value = edit.input.valueAsNumber;
+    if (!Number.isFinite(value) || value === edit.initialValue) return;
+    submitValues(edit.noteId, { [edit.field]: value });
+  }
   const snapped = (v: number) => snapBeat(v, grid);
   const xOf = (n: Note) => (n.start - start) * px,
     yOf = (n: Note) => (high - n.pitch) * row;
@@ -172,8 +198,19 @@ export function PianoRoll({
       })),
     [notes, start, px],
   );
-  const playheadX =
-    playheadBeat === undefined ? -1 : (playheadBeat - clipStartBeat) * px;
+  const playheadLine = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const line = playheadLine.current;
+    if (!line || !playhead) return;
+    const draw = (beat: number) => {
+      const x = (beat - clipStartBeat) * px;
+      const inRange = x >= 0 && x < Math.min(W, clip.length * px);
+      line.style.display = inRange ? "" : "none";
+      line.style.transform = `translateX(${inRange ? x : 0}px)`;
+    };
+    draw(playhead.read());
+    return playhead.subscribe(draw);
+  }, [playhead, clipStartBeat, px, W, clip.length]);
 
   function updateBrush(gesture: VelocityDrag, p: Point) {
     const from = gesture.brushing ? gesture.previous : gesture.origin;
@@ -452,11 +489,11 @@ export function PianoRoll({
       }
     }
     for (const n of notes) {
-      const chosen = ids.includes(n.note_id),
+      const chosen = members.has(n.note_id),
         shown =
           drag &&
-          drag.ids.includes(n.note_id) &&
-          ["move", "resize"].includes(drag.mode)
+          (drag.mode === "move" || drag.mode === "resize") &&
+          drag.members.has(n.note_id)
             ? transform(n, drag)
             : n;
       rect(shown, chosen);
@@ -488,7 +525,7 @@ export function PianoRoll({
   }, [
     theme, colors,
     notes,
-    ids,
+    members,
     drag,
     brushValues,
     root,
@@ -519,7 +556,7 @@ export function PianoRoll({
     } else if (Math.abs(d.b.x - d.a.x) > 2 || Math.abs(d.b.y - d.a.y) > 2)
       void submit(
         notes
-          .filter((n) => d.ids.includes(n.note_id))
+          .filter((n) => d.members.has(n.note_id))
           .map((n) => ({ ...transform(n, d), action: "update" })),
       );
   }
@@ -700,7 +737,7 @@ export function PianoRoll({
                 const next = n
                   ? e.shiftKey
                     ? [...new Set([...ids, n.note_id])]
-                    : ids.includes(n.note_id)
+                    : members.has(n.note_id)
                       ? ids
                       : [n.note_id]
                   : ids;
@@ -710,6 +747,7 @@ export function PianoRoll({
                   a,
                   b: a,
                   ids: next,
+                  members: next === ids ? members : new Set(next),
                   mode: n
                     ? rightEdge(a, n)
                       ? "resize"
@@ -753,11 +791,12 @@ export function PianoRoll({
                 cancelDrag();
               }}
             />
-            {playheadX >= 0 && playheadX < Math.min(W, clip.length * px) && (
+            {playhead && (
               <div
+                ref={playheadLine}
                 className="roll-playhead"
                 aria-hidden="true"
-                style={{ left: playheadX }}
+                style={{ left: 0, display: "none", willChange: "transform" }}
               />
             )}
           </div>
@@ -886,15 +925,23 @@ export function PianoRoll({
           统一力度
         </button>
       </div>
-      <details>
+      <details onToggle={(e) => {
+        const { open } = e.currentTarget;
+        if (!open) {
+          // Native collapse can hide the input before React receives its blur.
+          focusedValue.current?.input.blur();
+          commitFocusedValue();
+        }
+        setValuesOpen(open);
+      }}>
         <summary>数值表</summary>
-        <div aria-label="音符列表">
+        {valuesOpen && <div aria-label="音符列表">
           {notes.map((n) => (
             <div key={n.note_id}>
               <label>
                 <input
                   type="checkbox"
-                  checked={ids.includes(n.note_id)}
+                  checked={members.has(n.note_id)}
                   onChange={(e) =>
                     select(
                       e.target.checked
@@ -905,7 +952,7 @@ export function PianoRoll({
                 />
                 {name(n.pitch)} · 力度 {n.velocity}
               </label>
-              {(["pitch", "start", "length", "velocity"] as const).map(
+              {valueFields.map(
                 (k, i) => (
                   <label key={k}>
                     {["音高", "起点", "时值", "力度"][i]}
@@ -913,12 +960,20 @@ export function PianoRoll({
                       type="number"
                       key={n[k]}
                       defaultValue={n[k]}
+                      disabled={busy}
                       step={i === 1 || i === 2 ? grid : 1}
+                      onFocus={(e) => {
+                        commitFocusedValue();
+                        focusedValue.current = {
+                          input: e.currentTarget,
+                          noteId: n.note_id,
+                          field: k,
+                          initialValue: e.currentTarget.valueAsNumber,
+                        };
+                      }}
                       onBlur={(e) => {
-                        if (e.target.value && +e.target.value !== n[k])
-                          void submit([
-                            { ...n, action: "update", [k]: +e.target.value },
-                          ]);
+                        if (focusedValue.current?.input === e.currentTarget)
+                          commitFocusedValue();
                       }}
                     />
                   </label>
@@ -926,7 +981,7 @@ export function PianoRoll({
               )}
             </div>
           ))}
-        </div>
+        </div>}
       </details>
     </section>
   );

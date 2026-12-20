@@ -1763,6 +1763,7 @@ header span,
 
 .roll-grid {
   position: relative;
+  overflow-x: clip;
 }
 
 .roll-playhead {

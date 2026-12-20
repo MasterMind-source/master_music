@@ -3,8 +3,9 @@ import { safeCopy, verifiedCopy, type SafeCopy } from "./safe-export";
 import { ExportModal } from "./export-modal";
 import { Mixer } from "./mixer";
 import { MixPreview, matchGain, type MixSide, type useMixOptimization } from "./mix-optimization";
-import { useMemo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode, type RefObject } from "react";
+import { useMemo, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode, type RefObject } from "react";
 import { barAt, barBeat, beatSeconds, secondsBeat, visibleBarlines } from "./transport";
+import { createPlayhead, playbackBeat, splitPosition, type Playhead } from "./arranger-playhead";
 import type { ScoreGrid } from "./desktop-types";
 import type {
   AuditionLoudnessReading,
@@ -24,7 +25,7 @@ import type {
   ReferenceRange,
 } from "./desktop-types";
 import { AuditionNotes, auditionPoint, type AuditionNote } from "./audition-notes";
-import { PianoRoll } from "./piano-roll";
+import { PianoRoll, type NoteValues } from "./piano-roll";
 import { MidiImportPanel, midiImportError } from "./midi-import-panel";
 import type { ReferenceSetup } from "./reference-setup";
 import { Icon } from "./ui-icon";
@@ -103,6 +104,44 @@ function auditionLevel(reading: AuditionLoudnessReading) {
     case "below_gate": return "响度低于测量门限" + peak;
     case "unavailable": return reading.reason === "decoder_unavailable" ? "FFmpeg 不可用" : "测量未完成";
   }
+}
+
+function SplitPlayheadButton({ playhead, canSplit, busy, onClick }: {
+  playhead: Playhead;
+  canSplit: () => boolean;
+  busy: boolean;
+  onClick: () => void;
+}) {
+  const enabled = useSyncExternalStore(playhead.subscribe, canSplit);
+  return <button disabled={busy || !enabled} onClick={onClick}>在播放头分割</button>;
+}
+
+function PlayheadReadout({ playhead, timeline }: { playhead: Playhead; timeline?: Summary["timeline"] }) {
+  const { beat } = useSyncExternalStore(playhead.subscribeDisplay, playhead.readDisplay);
+  const bar = timeline ? barAt(timeline, beat) : 0;
+  const denominator = timeline?.meter_map?.filter(m => m.beat <= beat).at(-1)?.denominator
+    ?? timeline?.denominator;
+  const within = timeline && denominator !== undefined
+    ? Math.floor((beat - barBeat(timeline, bar)) * denominator / 4) + 1
+    : 1;
+  return <code>{bar + 1}.{within}</code>;
+}
+
+function PlaybackProgress({ playhead, seek }: { playhead: Playhead; seek: (time: number) => void }) {
+  const { time, duration } = useSyncExternalStore(playhead.subscribeDisplay, playhead.readDisplay);
+  return <>
+    <input
+      type="range"
+      aria-label="播放进度"
+      min={0}
+      max={duration || 1}
+      step={0.01}
+      value={time}
+      disabled={!duration}
+      onChange={(e) => seek(+e.target.value)}
+    />
+    <small>{time.toFixed(1)} / {duration.toFixed(1)}s</small>
+  </>;
 }
 
 export function WorkbenchAudio({
@@ -212,7 +251,16 @@ export function Arranger({
     }
   }, [selection]);
   const [origin, setOrigin] = useState<number>(saved.origin ?? 0),
-    [head, setHead] = useState<number>(saved.head ?? 0);
+    [parkedHead, setParkedHead] = useState<number>(saved.head ?? 0);
+  const [playhead] = useState(() => createPlayhead(saved.head ?? 0));
+  const manualHead = useRef(false);
+  function locateHead(beat: number) {
+    const { time, duration } = playhead.readDisplay();
+    manualHead.current = true;
+    playhead.move(beat);
+    playhead.show(beat, time, duration);
+    setParkedHead(beat);
+  }
   const [snapMode, setSnapMode] = useState<Snap>("quarter");
   const [popover, setPopover] = useState<"timeline" | "checkpoints" | "velocity" | "bass">();
   const [midiDraft, setMidiDraft] = useState<MidiImportDraft>();
@@ -327,12 +375,6 @@ export function Arranger({
     stereoUrl?: string;
   }>();
   const [rendering, setRendering] = useState(false);
-  useEffect(() => window.desktop.onSoundsChanged(task => {
-    if (task !== id) return;
-    audio.current?.pause();
-    setPlayback(undefined);
-    setBassComparison(undefined);
-  }), [id]);
   useEffect(() => {
     if (selectedOnly && playback?.trackId !== scopeTrack)
       audio.current?.pause();
@@ -361,7 +403,7 @@ export function Arranger({
   const [multiTracks, setMultiTracks] = useState<string[]>([]);
   const [multiAnchor, setMultiAnchor] = useState<string>();
   const [volume, setVolume] = useState(0.8);
-  const [position, setPosition] = useState({ time: 0, duration: 0 });
+  const [playbackDuration, setPlaybackDuration] = useState(0);
   const audioFailure = (error: unknown) =>
     setError("试听播放失败 · " + String(error));
   async function preflight(trackId?: string) {
@@ -503,7 +545,6 @@ export function Arranger({
       if (expectedRevision !== undefined && result.revision !== expectedRevision)
         throw Error("工程已更新，请重新试听当前版本。");
       if (alive.current) {
-        setPosition({ time: 0, duration: 0 });
         setPlayback({
           ...result,
           timeline,
@@ -570,10 +611,10 @@ export function Arranger({
     try {
       localStorage.setItem(
         "arranger-" + id,
-        JSON.stringify({ pick, zoom, origin, head }),
+        JSON.stringify({ pick, zoom, origin, head: parkedHead }),
       );
     } catch {}
-  }, [pick, zoom, origin, head, id, playing]);
+  }, [pick, zoom, origin, parkedHead, id, playing]);
   const [error, setError] = useState(""),
     [busy, setBusy] = useState(false);
   const [velocityStatus, setVelocityStatus] = useState("");
@@ -613,6 +654,15 @@ export function Arranger({
   const canvas = useRef<HTMLCanvasElement>(null),
     alive = useRef(true),
     locked = useRef(false);
+  const pendingValues = useRef<{
+    taskId: string;
+    trackId: string;
+    clipId: string;
+    notes: Map<number, NoteValues>;
+  }>(null);
+  useEffect(() => () => {
+    pendingValues.current = null;
+  }, [id]);
   const drag = useRef<{
     start: number;
     lane: number;
@@ -656,7 +706,9 @@ export function Arranger({
             }
           : {
               track,
-              clips: (await window.desktop.clips(id, track.track_id)).clips,
+              clips: track.midi_region_count === 0
+                ? []
+                : (await window.desktop.clips(id, track.track_id)).clips,
               regions: [],
             },
       ),
@@ -735,6 +787,8 @@ export function Arranger({
     setBusy(true);
     setError("");
     setVelocityStatus("");
+    const sourceClip = steps[0]?.op === "clip_notes" ? steps[0].clip_id : undefined;
+    let materializedClip: string | undefined;
     try {
       const result = await window.desktop.edit(
         id,
@@ -744,6 +798,7 @@ export function Arranger({
         revision,
         groupId,
       );
+      if (sourceClip === "@legacy") materializedClip = result.steps?.[0]?.clip_id;
       await refresh();
       const last = result.steps?.at(-1);
       if (alive.current && action === "undo") {
@@ -751,7 +806,7 @@ export function Arranger({
         setBassApplied(undefined);
       }
       if (alive.current && (last?.clip_id || last?.region_id))
-        setPick({
+        setPick(previous => sourceClip && (previous?.track !== track || previous.clip !== sourceClip) ? previous : {
           explicit: true,
           track:
             typeof steps.at(-1)?.destination_track_id === "string"
@@ -766,10 +821,39 @@ export function Arranger({
         await refresh().catch(() => {});
       }
     } finally {
+      const pending = pendingValues.current;
+      if (materializedClip && pending?.taskId === id && pending.trackId === track && pending.clipId === sourceClip)
+        pending.clipId = materializedClip;
       locked.current = false;
       if (alive.current) setBusy(false);
     }
   };
+  function submitRollValues(trackId: string, clip: Clip, noteId: number, values: NoteValues) {
+    if (locked.current) {
+      let pending = pendingValues.current;
+      if (pending?.taskId !== id || pending.trackId !== trackId || pending.clipId !== clip.clip_id)
+        pendingValues.current = pending = { taskId: id, trackId, clipId: clip.clip_id, notes: new Map() };
+      pending.notes.set(noteId, { ...pending.notes.get(noteId), ...values });
+      return;
+    }
+    const note = clip.notes.find(note => note.note_id === noteId);
+    if (note) void commit(trackId, [{
+      op: "clip_notes", clip_id: clip.clip_id, notes: [{ ...note, ...values, action: "update" }],
+    }]);
+  }
+  useEffect(() => {
+    if (busy || locked.current) return;
+    const pending = pendingValues.current;
+    pendingValues.current = null;
+    if (pending?.taskId !== id) return;
+    const target = lanes.find(({ track }) => track.track_id === pending.trackId)
+      ?.clips.find(clip => clip.clip_id === pending.clipId);
+    const notes = target?.notes.flatMap(note => {
+      const values = pending.notes.get(note.note_id);
+      return values ? [{ ...note, ...values, action: "update" }] : [];
+    });
+    if (notes?.length) void commit(pending.trackId, [{ op: "clip_notes", clip_id: pending.clipId, notes }]);
+  }, [busy, id, lanes, rev]);
   const left = 0,
     row = 60,
     top = 30;
@@ -811,7 +895,7 @@ export function Arranger({
     if (view && header) view.scrollTop += header.getBoundingClientRect().top - view.getBoundingClientRect().top - top;
   }
   function locateTimelineBeat(beat: number) {
-    setHead(beat);
+    locateHead(beat);
     if (viewport.current) viewport.current.scrollLeft = Math.max(0, beat * zoom - viewWidth / 3);
   }
   const located = useRef<typeof selection>(undefined);
@@ -907,6 +991,18 @@ export function Arranger({
   }, [theme, colors, lanes, viewWidth, overviewEnd, overviewWindow, overviewOrigin]);
   const w = viewWidth,
     h = top + row * Math.max(lanes.length, 1);
+  const playheadLine = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const line = playheadLine.current;
+    if (!line) return;
+    const draw = (beat: number) => {
+      const x = left + (beat - origin) * zoom;
+      line.style.visibility = beat >= origin && x < w + 4 ? "visible" : "hidden";
+      line.style.transform = `translateX(${x}px)`;
+    };
+    draw(playhead.read());
+    return playhead.subscribe(draw);
+  }, [playhead, left, origin, zoom, w]);
   useLayoutEffect(() => {
     const g = canvas.current?.getContext("2d");
     if (!g) return;
@@ -1055,17 +1151,6 @@ export function Arranger({
         });
       }
     }
-    if (head >= origin) {
-      const pxHead = left + (head - origin) * zoom;
-      g.fillStyle = colors.playhead;
-      g.fillRect(pxHead, 0, 1.5, h);
-      g.beginPath();
-      g.moveTo(pxHead - 4, 0);
-      g.lineTo(pxHead + 5, 0);
-      g.lineTo(pxHead + 0.75, 7);
-      g.closePath();
-      g.fill();
-    }
     if (preview) {
       const y = top + preview.lane * row;
       const x = left + (preview.start - origin) * zoom;
@@ -1111,7 +1196,6 @@ export function Arranger({
     zoom,
     timeline,
     origin,
-    head,
     transport.range,
     transport.loop,
     invariants?.trackRoles,
@@ -1258,10 +1342,18 @@ export function Arranger({
   }, [mixResult?.before_audio, mixResult?.after_audio]);
 
   function clearPlayback() {
-    audio.current?.pause();
-    setPlaying(false);
+    const el = audio.current;
+    if (el) {
+      el.pause();
+      stopPosition(el);
+    } else setPlaying(false);
     setPlayback(undefined);
   }
+  useEffect(() => window.desktop.onSoundsChanged(task => {
+    if (task !== id) return;
+    clearPlayback();
+    setBassComparison(undefined);
+  }), [id, playback]);
   function markExpired(url: string) {
     setExpired(prev => prev.includes(url) ? prev : [...prev, url]);
     if (url === playback?.url) clearPlayback();
@@ -1316,7 +1408,6 @@ export function Arranger({
       if (playback?.url !== next.url) {
         player?.pause();
         setPlaying(false);
-        setPosition({ time: seekTo ?? 0, duration: 0 });
       }
       setPlayback({ ...base, url: next.url, stereoUrl: mono ? source : undefined, seekTo, stayPaused });
     } catch (error) {
@@ -1354,22 +1445,65 @@ export function Arranger({
     } else if (audio.current) audio.current.volume = volume * 10 ** (gainDb / 20);
   }, [volume, gainDb, playback?.url, currentMix, mixResult, side, aligned, monoMix]);
   function updatePosition(el: HTMLAudioElement) {
-    if (!playback) return;
-    setPosition({
-      time: el.currentTime,
-      duration: Number.isFinite(el.duration) ? el.duration : 0,
-    });
-    setHead(secondsBeat(playback.timeline, playback.seconds + el.currentTime));
+    if (!playback || audio.current !== el) return;
+    const beat = playbackBeat(playback, el.currentTime);
+    const duration = Number.isFinite(el.duration) ? el.duration : 0;
+    manualHead.current = false;
+    playhead.move(beat);
+    playhead.show(beat, el.currentTime, duration);
+    setPlaybackDuration(duration);
+    if (el.paused) setParkedHead(beat);
   }
-  useEffect(() => {
+  function stopPosition(el: HTMLAudioElement, ended = false) {
+    if (audio.current !== el) return;
+    // A queued pause must preserve a manual location set after requesting it.
+    if ((!ended && manualHead.current) || el.readyState < 1)
+      playhead.show(playhead.read(), el.currentTime, Number.isFinite(el.duration) ? el.duration : 0);
+    else updatePosition(el);
+    setParkedHead(playhead.read());
+    setPlaying(false);
+  }
+  function seekAudio(time: number) {
+    const el = audio.current;
+    if (!el) return;
+    el.currentTime = time;
+    updatePosition(el);
+  }
+  function readHead() {
+    const el = audio.current;
+    return playback && el && el.readyState >= 1 && !manualHead.current
+      ? playbackBeat(playback, el.currentTime)
+      : playhead.read();
+  }
+  useLayoutEffect(() => {
+    if (!playback) return;
+    const time = playback.seekTo ?? 0;
+    const beat = playbackBeat(playback, time);
+    manualHead.current = false;
+    playhead.move(beat);
+    playhead.show(beat, time, 0);
+    setParkedHead(beat);
+    setPlaybackDuration(0);
+    setPlaying(false);
+  }, [playback?.url, playhead]);
+  useLayoutEffect(() => {
     if (!playing || !playback) return;
-    let frame = 0;
-    const tick = () => {
-      if (!audio.current) return;
-      updatePosition(audio.current);
+    const el = audio.current;
+    if (!el) return;
+    let nextDisplay = 0;
+    const tick = (now: number) => {
+      if (audio.current !== el) return;
       frame = requestAnimationFrame(tick);
+      if (el.paused || el.ended) return;
+      const beat = playbackBeat(playback, el.currentTime);
+      manualHead.current = false;
+      playhead.move(beat);
+      if (now >= nextDisplay) {
+        playhead.show(beat, el.currentTime, Number.isFinite(el.duration) ? el.duration : 0);
+        nextDisplay = now + 100;
+      }
     };
-    frame = requestAnimationFrame(tick);
+    let frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);
   }, [playing, playback]);
   useEffect(() => {
@@ -1466,7 +1600,7 @@ export function Arranger({
     if (playback?.url === url) {
       if (note && audio.current) {
         audio.current.pause();
-        audio.current.currentTime = note.offset;
+        seekAudio(note.offset);
       }
       return;
     }
@@ -1475,7 +1609,6 @@ export function Arranger({
     const stayPaused = !!note || (keepPosition && (audio.current?.paused ?? !playing));
     audio.current?.pause();
     setSelectedOnly(false);
-    setPosition({ time: 0, duration: 0 });
     setPlayback({
       url, timeline, revision: comparison.revision,
       comparisonId: comparison.candidate_id, variant, seekTo, stayPaused,
@@ -1514,8 +1647,7 @@ export function Arranger({
   }
   function closeBassComparison(comparison: BassComparison) {
     if (playback?.comparisonId === comparison.candidate_id) {
-      audio.current?.pause();
-      setPlayback(undefined);
+      clearPlayback();
     }
     setBassComparison(undefined);
     if (bassCandidateId.current === comparison.candidate_id) bassCandidateId.current = undefined;
@@ -1815,7 +1947,6 @@ export function Arranger({
   }
   const solos = lanes.filter(l => l.track.mix.solo);
   const muted = lanes.filter(l => l.track.mix.mute);
-  const headBar = timeline ? barAt(timeline, head) : 0;
   const unbound = missing.filter((t) =>
     lanes.some(
       (l) => l.track.track_id === t.track_id && !l.track.sound_binding,
@@ -1823,30 +1954,21 @@ export function Arranger({
   );
   const missingSounds = missing.filter(t => lanes.some(l => l.track.track_id === t.track_id && l.track.missing_dependency));
   const needsBinding = unbound.some((t) => t.note_count > 0) || missingSounds.length > 0;
-  const regionSplit =
-    timeline && Math.round(beatSeconds(timeline, head) * timeline.sample_rate);
-  const canSplit = clip
-    ? head > clip.start && head < clip.start + clip.length
-    : !!region &&
-      regionSplit !== undefined &&
-      regionSplit > region.position_samples &&
-      regionSplit < region.position_samples + region.length_samples;
   function clipAction(action: "split" | "copy" | "delete", useMidpoint = false) {
     if (!lane || (!clip && !region)) return;
     setClipMenu(undefined);
-    const split = action === "split";
-    if (split && !canSplit && (!useMidpoint || (region && region.length_samples < 2)))
-      return;
+    const split = action === "split"
+      ? splitPosition(readHead(), clip, region, timeline, useMidpoint)
+      : undefined;
+    if (action === "split" && split === undefined) return;
     if (clip) {
       const step: Step = { op: "clip_" + action, clip_id: clip.clip_id };
-      if (split) step.start = canSplit ? head : clip.start + clip.length / 2;
+      if (action === "split") step.start = split;
       if (action === "copy") step.start = clip.start + clip.length;
       void commit(lane.track.track_id, [step]);
     } else if (region) {
       const step: Step = { op: "audio_" + action, region_id: region.region_id };
-      if (split) step.position_samples = canSplit
-        ? regionSplit
-        : region.position_samples + Math.floor(region.length_samples / 2);
+      if (action === "split") step.position_samples = split;
       if (action === "copy") step.position_samples = region.position_samples + region.length_samples;
       void commit(lane.track.track_id, [step]);
     }
@@ -1950,17 +2072,7 @@ export function Arranger({
             </button>
             <span id="loop-range">{transport.loop ? "● " : ""}{barSpan(transport.range[0] - 1, transport.range[1])}</span>
           </div>
-          <code>
-            {headBar + 1}.
-            {timeline
-              ? Math.floor(
-                  ((head - barBeat(timeline, headBar)) *
-                    (timeline.meter_map?.filter((m) => m.beat <= head).at(-1)
-                      ?.denominator ?? timeline.denominator)) /
-                    4,
-                ) + 1
-              : 1}
-          </code>
+          <PlayheadReadout playhead={playhead} timeline={timeline} />
           {(rendering || playback) && <span className="transport-playback-state" role="status">
             {rendering ? "正在渲染" :
               playback?.trackName && playback.revision === rev && (current || playing)
@@ -2223,7 +2335,7 @@ export function Arranger({
                   closeMoreMenu();
                   importSample(
                     lane?.track.kind === "audio" ? lane.track.track_id : null,
-                    head,
+                    readHead(),
                   );
                 }}
               >
@@ -2549,10 +2661,11 @@ export function Arranger({
               }
               referenceAudio.current?.pause();
               referenceStemAudio.current?.pause();
+              updatePosition(event.currentTarget);
               setPlaying(true);
             }}
-            onPause={() => setPlaying(false)}
-            onEnded={() => setPlaying(false)}
+            onPause={(e) => stopPosition(e.currentTarget)}
+            onEnded={(e) => stopPosition(e.currentTarget, true)}
             onLoadedMetadata={(e) => updatePosition(e.currentTarget)}
             onSeeked={(e) => updatePosition(e.currentTarget)}
             onError={(e) => {
@@ -2565,21 +2678,7 @@ export function Arranger({
               }
             }}
           />
-          <input
-            type="range"
-            aria-label="播放进度"
-            min={0}
-            max={position.duration || 1}
-            step={0.01}
-            value={position.time}
-            disabled={!position.duration}
-            onChange={(e) => {
-              if (audio.current) audio.current.currentTime = +e.target.value;
-            }}
-          />
-          <small>
-            {position.time.toFixed(1)} / {position.duration.toFixed(1)}s
-          </small>
+          <PlaybackProgress playhead={playhead} seek={seekAudio} />
           {side && <button disabled={switching} onClick={clearPlayback}>退出 A/B</button>}
           {!side && <button className="mono-check" aria-pressed={!!playback.stereoUrl}
             disabled={switching || rendering} onClick={() => void switchPreview()}
@@ -2597,7 +2696,7 @@ export function Arranger({
       )}
       <AuditionNotes
         taskId={id}
-        canMark={bassComparisonCurrent && playback?.comparisonId === bassComparison?.candidate_id && !!position.duration}
+        canMark={bassComparisonCurrent && playback?.comparisonId === bassComparison?.candidate_id && !!playbackDuration}
         capture={captureBassPoint}
         locate={locateBassNote}
         onUseNote={onUseAuditionNote}
@@ -2692,7 +2791,7 @@ export function Arranger({
           const file = files[0];
           if (!file) return;
           setPreview(undefined);
-          if (!files.some(item => /\.midi?$/i.test(item.name))) return importSample(null, head, files);
+          if (!files.some(item => /\.midi?$/i.test(item.name))) return importSample(null, readHead(), files);
           if (files.length > 1) return setError("MIDI 请一次单独拖入一个文件。");
           const focused = document.activeElement;
           void openMidi(focused instanceof HTMLElement && focused !== document.body ? focused : canvas.current, file);
@@ -2870,6 +2969,22 @@ export function Arranger({
           ))}
         </div>
         <div className="timeline-content" style={{ width }}>
+          <div aria-hidden="true" style={{
+            position: "sticky", left: "var(--track-header-width, 180px)",
+            width: w, height: 0, zIndex: 1, pointerEvents: "none",
+          }}>
+            <div style={{ position: "absolute", inset: 0, height: h, overflow: "hidden" }}>
+              <div ref={playheadLine} style={{
+                position: "absolute", inset: "0 auto 0 0", width: 1.5,
+                background: "var(--playhead)", visibility: "hidden", willChange: "transform",
+              }}>
+                <div style={{
+                  position: "absolute", top: 0, left: -4, width: 9, height: 7,
+                  background: "inherit", clipPath: "polygon(0 0, 100% 0, 52.78% 100%)",
+                }} />
+              </div>
+            </div>
+          </div>
           <canvas
             aria-label="编曲网格"
             tabIndex={0}
@@ -2936,12 +3051,12 @@ export function Arranger({
                 e.currentTarget.setPointerCapture(e.pointerId);
                 pointer.current = e.pointerId;
                 const position = snap(beat);
-                setHead(position);
+                locateHead(position);
                 if (playback && audio.current) {
                   const t =
                     beatSeconds(playback.timeline, position) - playback.seconds;
                   if (t >= 0 && t <= audio.current.duration)
-                    audio.current.currentTime = t;
+                    seekAudio(t);
                 }
                 return;
               }
@@ -3102,12 +3217,12 @@ export function Arranger({
           >
             编辑音符
           </button>
-          <button
-            disabled={!canSplit || busy}
+          <SplitPlayheadButton
+            playhead={playhead}
+            canSplit={() => splitPosition(playhead.read(), clip, region, timeline) !== undefined}
+            busy={busy}
             onClick={() => clipAction("split")}
-          >
-            在播放头分割
-          </button>
+          />
           <button disabled={busy} onClick={() => clipAction("copy")}>
             复制片段
           </button>
@@ -3272,7 +3387,7 @@ export function Arranger({
           key={lane.track.track_id + ":" + clip.clip_id}
           clip={clip}
           invariants={invariants}
-          playheadBeat={playing ? head : undefined}
+          playhead={playing ? playhead : undefined}
           clipStartBeat={clip.start}
           drums={lane.track.sound_binding?.midi_channel === 9}
           busy={busy}
@@ -3281,7 +3396,9 @@ export function Arranger({
             auditionTrack(lane.track.track_id, itemRange(clip.start, clip.start + clip.length))
           }
           close={() => setEditing(false)}
+          submitValues={(noteId, values) => submitRollValues(lane.track.track_id, clip, noteId, values)}
           submit={(notes, clipLength) => {
+            if (locked.current) return;
             const steps: Step[] = [
               { op: "clip_notes", clip_id: clip.clip_id, notes },
             ];
@@ -3291,7 +3408,7 @@ export function Arranger({
                 clip_id: clip.clip_id === "@legacy" ? "@created" : clip.clip_id,
                 length: clipLength,
               });
-            return commit(lane.track.track_id, steps);
+            void commit(lane.track.track_id, steps);
           }}
           />
         </>
