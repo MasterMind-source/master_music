@@ -2,15 +2,16 @@ import { budgetScoreMessages, detachScores, newerScore } from "./score-budget.ts
 import {
   ExecutionBudgetTracker, type ExecutionBudgetLimits, createSkillStore, createTurnSkills,
   musicSkillTool, v2ToolSchemas, v2ToolDescriptions, normalizeBatchSteps, isReadOnlyMusicTool,
-  needsRecovery,
+  needsRecovery, type TurnReferenceSkills,
 } from "../../music_agent_core/index.ts";
 import type { AgentCall, Binding, ChatHost } from "./desktop-ledger.ts";
-import type { CreationMode } from "./composer-options";
+import { requestsReference, type CreationMode } from "./composer-options.ts";
 import { lifecycle } from "./lifecycle.ts";
 import { confirmedGainReply, exactGainEdit, hasGainAutomation, isBatchMixUpdate, matchesVelocityPlan, missingReceipt, requestedGain, requestedVelocity, type Operation, type TurnSnapshot } from "./chat-verification.ts";
 import { hasWriteFingerprint, programTool, PROGRAM, runProgram, writeFingerprint } from "./ptc.ts";
 import { fork, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { mkdir, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import {
@@ -44,6 +45,7 @@ import type {
   ContextUsage,
   ManualEdit,
   ProjectResultSnapshot,
+  RunEvent,
   TurnOutcome,
   TurnActivity,
 } from "./sync-types.ts";
@@ -78,15 +80,47 @@ type Invoke = (
   context?: AgentCall,
 ) => Promise<Record<string, unknown>>;
 type ChatOptions = {
+  referenceAction?: string;
   budgetLimits?: ExecutionBudgetLimits;
   creationMode?: CreationMode;
   readOnly?: boolean;
   selection?: EditorSelection;
   turnId?: string;
   signal?: AbortSignal;
+  isListeningActive?: () => boolean;
   onProgress?: (event: ChatProgress) => void;
 };
+type ContinuationBinding = {
+  turnId: string;
+  projectGeneration: string;
+  expectedRevision: number;
+  confirmedOps: string[];
+};
+type ContinuationState = {
+  activeTurnId?: string;
+  revision?: number;
+  ledger?: { degraded: boolean };
+  pendingMix?: unknown;
+  pendingSaveTurnId?: string;
+  diskReopenRequired?: boolean;
+  refining?: boolean;
+  mixOnly?: boolean;
+  listening?: boolean;
+  audition?: boolean;
+  writeState?: string;
+};
+type ChatTask = {
+  getSyncState?(): ContinuationState;
+  timeline?(): Promise<RunEvent[]>;
+};
+const listeningStages = new Set(["render", "audit", "sample", "listen", "diagnose", "refine", "commit", "cancel", "abort"]);
+function blocksContinuation(state?: ContinuationState) {
+  return !!state && (!!state.pendingMix || !!state.pendingSaveTurnId || state.diskReopenRequired ||
+    state.mixOnly || state.refining || state.listening || state.audition ||
+    (state.writeState !== undefined && state.writeState !== "none" && state.writeState !== "confirmed"));
+}
 type Turn = {
+  task?: ChatTask;
   creationMode: CreationMode;
   id: string;
   cancelled: boolean;
@@ -181,6 +215,8 @@ function checkedMixCall(name: string, args: Record<string, unknown>, depth = 0):
   return { ...args, steps };
 }
 
+const activeRefinements = new Map<string, number>();
+
 // A fresh, history-free Agent. Its only write route is the bound candidate executor.
 // Execution failures end the turn. Preflight receipts go back to the model for correction.
 export async function refineWithAgent(
@@ -225,6 +261,7 @@ export async function refineWithAgent(
     busy = false;
   let reason = "";
   const stop = () => child.kill("SIGKILL");
+  activeRefinements.set(root, (activeRefinements.get(root) ?? 0) + 1);
   try {
     await new Promise<void>((resolve, reject) => {
       signal.addEventListener("abort", stop, { once: true });
@@ -245,6 +282,8 @@ export async function refineWithAgent(
             if (busy || !localSkill && !Object.hasOwn(v2ToolSchemas, event.name)) throw Error("invalid_candidate_tool");
             busy = true;
             const params = mixOnly && !localSkill ? checkedMixCall(event.name, event.params) : event.params;
+            if (event.name === "music_arrange" && params.action === "rearrange_with_style")
+              throw Error("desktop_skeleton_confirmation_required");
             budget.reserve(event.name, params);
             const result = localSkill ? skills.load(params, event.id) : await invoke(event.name, { ...params, operation_id: event.id }, signal);
             signal.throwIfAborted();
@@ -293,6 +332,9 @@ export async function refineWithAgent(
     const kill = setTimeout(stop, 1000);
     await closed;
     clearTimeout(kill);
+    const remaining = activeRefinements.get(root)! - 1;
+    if (remaining) activeRefinements.set(root, remaining);
+    else activeRefinements.delete(root);
   }
   signal.throwIfAborted();
   return reason;
@@ -411,7 +453,7 @@ export async function createDesktopChat(
   resources: string,
   runtime: string,
   invoke: Invoke,
-  snapshot: (selection?: EditorSelection) => Promise<{ revision: number; session_id?: string; selection?: HistoryMessage["selection"] }>,
+  snapshot: (selection?: EditorSelection) => Promise<ContinuationState & { revision: number; session_id?: string; selection?: HistoryMessage["selection"] }>,
   getAnchors: () => Promise<ContextAnchors>,
   onEdit?: (revision?: number) => void,
   onToolEvent?: (event: ChatToolEvent) => void,
@@ -419,7 +461,10 @@ export async function createDesktopChat(
   ackManualEdits?: (throughSeq: number) => Promise<void>,
   onSyncChange?: () => void,
   projectResult?: (revision: number, sessionId?: string) => Promise<ProjectResultSnapshot | undefined>,
-  host?: ChatHost & { finishVersion?(turnId: string, settlement: ChatSettlement): Promise<void> },
+  host?: ChatHost & {
+    finishVersion?(turnId: string, settlement: ChatSettlement): Promise<void>;
+    takeReference?(actionId: string, revision: number): TurnReferenceSkills;
+  },
 ) {
   const file = path.join(root, "desktop-chat.json");
   const receiptFile = path.join(root, "desktop-chat-pending.json");
@@ -520,6 +565,7 @@ export async function createDesktopChat(
     };
   }
   function prompt(
+    this: unknown,
     text: string,
     config: ChatConfig,
     onDelta: (delta: string) => void,
@@ -548,7 +594,10 @@ export async function createDesktopChat(
       }
       return Promise.resolve(outcome?.text ?? "");
     }
+    // openTask exposes prompt directly as task.chat. Its live sync state also
+    // covers an A/B preview that predates this turn and is absent from chatSnapshot.
     const turn: Turn = {
+      task: this as ChatTask | undefined,
       creationMode: options.creationMode ?? "direct",
       id: options.turnId ?? randomUUID(),
       cancelled: !!options.signal?.aborted,
@@ -700,11 +749,6 @@ export async function createDesktopChat(
     }
     if (!turn.cancelled) {
       try {
-        const store = createSkillStore(path.join(resources, "skills"), root);
-        turnSkills = createTurnSkills(store.details(), text, config.skills);
-        if (turnSkills.warnings.length) turn.activity.skillWarnings = turnSkills.warnings;
-        turn.activity.skills = turnSkills.refs();
-        onSyncChange?.();
         if (!config.modelId || !config.baseUrl)
           throw Error("请先配置模型连接。");
         const url = new URL(config.baseUrl);
@@ -720,15 +764,15 @@ export async function createDesktopChat(
         await mkdir(home, { recursive: true, mode: 0o700 });
         const state = await snapshot(options.selection);
         budget.check();
+        const projectGeneration = host?.bind(turn.id, randomUUID(), state.revision).session_generation;
         initialSnapshot = state;
         velocityEdit = options.readOnly ? undefined : requestedVelocity(text, state);
         selection = state.selection;
         const recovery = history.ptcRecovery;
         const continuedRequest = text.match(/^请基于当前工程状态继续上一项工作。[^\n]*\n原请求：([\s\S]*)$/u)?.[1];
-        const resumes = (request: string) => {
-          const excerpt = request.slice(0, 600);
-          return text === request || continuedRequest === excerpt || continuedRequest?.startsWith(excerpt + "\n此前回复节选：");
-        };
+        // Explicit user recovery only. A clipped UI excerpt cannot identify a request.
+        const resumes = (request: string) => text === request || continuedRequest === request ||
+          continuedRequest?.startsWith(request + "\n此前回复节选：");
         if (!options.readOnly && recovery && (resumes(recovery.request) || (recovery.lastRequest && resumes(recovery.lastRequest))) &&
             JSON.stringify(selection) === JSON.stringify(recovery.selection)) {
           recoveryRequest = recovery.request;
@@ -783,10 +827,24 @@ export async function createDesktopChat(
             const event = await readJson(path.join(root, ".applied-mix-" + id + ".json")) as typeof appliedMix;
             if (event?.operation_id === id) appliedMix = event;
           }
+          const details = createSkillStore(path.join(resources, "skills"), root).details();
+          const reference = options.referenceAction && !options.readOnly
+            ? host?.takeReference?.(options.referenceAction, state.revision) : undefined;
+          const grant = reference?.generation?.grants[0];
+          const userText = text.startsWith("创作蓝图\n\n") ? text.split("\n\n").slice(2).join("\n\n") : text;
+          if (options.referenceAction && (!grant || !requestsReference(userText, grant.id) || !details.some(s =>
+            s.source === "project" && s.id === grant.id && s.bodySha256 === grant.bodySha256)))
+            throw Error("参考技能已变更，请重新生成并选择。");
+          turnSkills = createTurnSkills(details, text, config.skills, reference);
+          if (turnSkills.warnings.length) turn.activity.skillWarnings = turnSkills.warnings;
+          turn.activity.skills = turnSkills.refs();
+          if (grant && !turn.activity.skills.some(s => s.id === grant.id))
+            throw Error("参考技能未能完整挂载，请检查技能授权与预算。");
+          onSyncChange?.();
           worker = startAgentWorker(resources, runtime, home);
           workerStarted = true;
           recordStage("worker-started", { child: worker.pid, revision: state.revision });
-          terminal = await receiveWorker(worker, state.revision, {
+          terminal = await receiveWorker(worker, state, projectGeneration, {
             type: "prompt", creationMode: turn.creationMode, timing: timing || !!process.env.MUSIC_LIFECYCLE_LOG, readOnly: options.readOnly,
             text,
             replyStyle,
@@ -1015,10 +1073,55 @@ export async function createDesktopChat(
 
     async function receiveWorker(
       child: ChildProcess,
-      initialRevision: number,
+      initial: Awaited<ReturnType<typeof snapshot>>,
+      projectGeneration: string | undefined,
       request: object,
     ): Promise<Terminal> {
-      let revision = initialRevision;
+      let revision = initial.revision;
+      // bind caches by call ID. A fresh, host-only key reads the live generation
+      // even when a reconnect reopened the same project at the same revision.
+      const generation = () => host?.bind(turn.id, randomUUID(), revision).session_generation;
+      const confirmedOps: string[] = [];
+      let continuing = false;
+      let approvedBinding: ContinuationBinding | undefined;
+      let checkingContinuation = false;
+      let unsafe = !!(blocksContinuation(initial) || blocksContinuation(turn.task?.getSyncState?.()) ||
+        (host?.finishVersion && !turn.task?.getSyncState) ||
+        options.isListeningActive?.() || activeRefinements.has(root) || history.ptcRecovery || interruptedWrite ||
+        blocksContinuation(history.lastTurnOutcome));
+      function bindingAt(expectedRevision: number): ContinuationBinding | undefined {
+        if (!projectGeneration || !turn.id || !Number.isSafeInteger(expectedRevision) || expectedRevision < 0 || unsafe)
+          return undefined;
+        return { turnId: turn.id, projectGeneration, expectedRevision, confirmedOps: confirmedOps.slice() };
+      }
+      function projectMatches(expected: number) {
+        const sync = turn.task?.getSyncState?.();
+        return (!sync?.activeTurnId || sync.activeTurnId === turn.id) &&
+          (sync?.revision === undefined || sync.revision === expected) &&
+          !sync?.ledger?.degraded && !options.isListeningActive?.() && !activeRefinements.has(root) && !blocksContinuation(sync);
+      }
+      function eligible(expected: number) {
+        const usage = budget.snapshot();
+        return activeTurn === turn && !turn.cancelled && !turn.committing && !settled && !correction &&
+          !pendingSave && !chatBlocked && !interruptedWrite && !unsafe && !options.signal?.aborted &&
+          projectMatches(expected) &&
+          !budget.signal.aborted && usage.elapsedMs < budget.caps.wall && usage.toolCalls < budget.caps.tools &&
+          (budget.caps.input === "unlimited" || usage.inputTokens < budget.caps.input);
+      }
+      async function verifyContinuation(binding: ContinuationBinding | undefined, expected: number) {
+        try {
+          if (!binding || !isDeepStrictEqual(binding, bindingAt(expected)) || !eligible(expected)) return false;
+          // Only callers without the live desktop lease need the bounded timeline fallback.
+          if (!continuing && !options.isListeningActive && turn.task?.timeline) {
+            const phase = (await turn.task.timeline()).find(event => listeningStages.has(event.stage));
+            if (phase?.status === "started" || !eligible(expected)) return false;
+          }
+          const live = await snapshot();
+          return live.revision === expected && live.session_id === initial.session_id &&
+            !blocksContinuation(live) && generation() === projectGeneration && eligible(expected) &&
+            isDeepStrictEqual(binding, bindingAt(expected));
+        } catch { return false; }
+      }
       let stderr = "";
       let settled = false;
       let correction = 0;
@@ -1120,6 +1223,25 @@ export async function createDesktopChat(
           if (settled || typeof raw !== "object" || !raw) return;
           const event = raw as { type: string; [key: string]: any };
           switch (event.type) {
+            case "continuation-check": {
+              if (checkingContinuation || inFlight || event.start !== !continuing) {
+                unsafe = true;
+                if (child.connected) child.send({ type: "continuation-result", ok: false }, () => {});
+                break;
+              }
+              checkingContinuation = true;
+              void verifyContinuation(event.binding, revision).then(ok => {
+                checkingContinuation = false;
+                if (settled || !child.connected) return;
+                ok &&= !unsafe && !turn.cancelled && !budget.signal.aborted && !correction;
+                if (ok) {
+                  continuing = true;
+                  approvedBinding = event.binding;
+                } else unsafe = true;
+                child.send({ type: "continuation-result", ok }, () => {});
+              });
+              break;
+            }
             case "steer-ack": {
               const item = pendingCorrections.get(event.seq);
               pendingCorrections.delete(event.seq);
@@ -1159,6 +1281,15 @@ export async function createDesktopChat(
               }
               break;
             }
+            case "output-accounting": {
+              const { request_seq, attempt, text_bytes, tool_argument_bytes, ptc_source_bytes, output_bytes,
+                output_tokens, reasoning_tokens, effectiveMaxTokens, stopReason } = event.accounting;
+              host?.event(turn.id, "request-" + request_seq, "attempt-" + attempt, {
+                stage: "request_output", status: event.status, request_seq, attempt, text_bytes, tool_argument_bytes,
+                ptc_source_bytes, output_bytes, output_tokens, reasoning_tokens, effectiveMaxTokens, stopReason,
+              });
+              break;
+            }
             case "timing":
               mark(event.stage, event.metrics);
               recordStage(event.stage, { child: child.pid, revision, ...event.metrics });
@@ -1167,12 +1298,15 @@ export async function createDesktopChat(
               if (Array.isArray(event.loads)) turnSkills?.retainLoads(new Map(event.loads));
               break;
             case "tool":
-              if (!turn.cancelled && !inFlight) {
+              if (!turn.cancelled && !inFlight && !checkingContinuation) {
                 inFlight = handleTool(event, revision)
                   .then((next) => {
                     revision = next;
                   })
-                  .catch(() => finish({ type: "failure", failure: { code: "tool_request_failed",
+                  .catch(() => finish({ type: "failure", failure: continuing && unsafe
+                    ? { code: "model_output_limit", resume: true, retryable: false,
+                        message: "工程状态或执行预算已变化，已停止续作，请核对后继续。" }
+                    : { code: "tool_request_failed",
                     message: "工具执行中断，已停止本轮。", retryable: false } }))
                   .finally(() => {
                     inFlight = undefined;
@@ -1219,7 +1353,7 @@ export async function createDesktopChat(
               break;
           }
         });
-        child.send(request, (error) => {
+        child.send({ ...request, continuation: bindingAt(revision) }, (error) => {
           if (error) exited((error as NodeJS.ErrnoException).code);
         });
         if (turn.cancelled) turn.cancelWorker();
@@ -1280,12 +1414,18 @@ export async function createDesktopChat(
         if(child.connected && !turn.cancelled && !settled){
           const anchors = entry.wrote ? await getAnchors().catch(()=>undefined) : undefined;
           if(child.connected && !turn.cancelled && !settled) child.send({type:"tool-result",id:m.id,result,isError:!!error,
-            uncertainWrite:entry.uncertainWrite,interruptedWrite,reportedRevision:next,anchors},()=>{});
+            uncertainWrite:entry.uncertainWrite,interruptedWrite,reportedRevision:next,anchors,
+            continuation:bindingAt(next)},()=>{});
         }
         return next;
       }
       async function handleTool(m: { [key: string]: any }, expected: number,
         program?: {id:string;sourceKey:string;accept:(body:Record<string,unknown>, latest?: ReturnType<typeof newerScore>)=>void}): Promise<number> {
+        if (continuing && (!await verifyContinuation(approvedBinding, expected) ||
+            settlements.some(item => item.call.id === m.id))) {
+          unsafe = true;
+          throw Error("continuation_state_changed");
+        }
         if (!program && m.name === PROGRAM && config.ptc !== false) {
           budget.reserve(PROGRAM);
           return handleProgram(m, expected);
@@ -1297,6 +1437,9 @@ export async function createDesktopChat(
             : localSkill ? m.params ?? {} : m.params;
         budget.reserve(m.name, params);
         const binding = host?.bind(turn.id, m.id, expected);
+        if (binding && (binding.session_generation !== projectGeneration || binding.project_revision !== expected))
+          unsafe = true;
+        if (continuing && unsafe) throw Error("continuation_state_changed");
         const write = !localSkill && !isReadOnlyMusicTool(m.name, params);
         const saving = isSave(m.name, params);
         const writeKey = write && !isReadOnlyMusicTool(m.name, params, "dedup") ? dispatchKey(m.name, params, expected) : undefined;
@@ -1364,7 +1507,8 @@ export async function createDesktopChat(
               params.session_id === undefined && !interruptedWrite) {
             body = { status: "succeeded", revision: expected, no_op_reason: "revision_already_saved" };
           } else if (!program && writeKey && (dispatchedBefore(completedProgramWrites, m.name, params, expected) ||
-            (recoveringWrites && (batch || dispatchedBefore(directlyWritten, m.name, params, expected))) ||
+            (recoveringWrites && batch) ||
+            ((recoveringWrites || continuing) && dispatchedBefore(directlyWritten, m.name, params, expected)) ||
             batchWrites.some(({ name, arguments: args }, index) => {
               // An earlier batch write can move the head before a save.
               const head = index > 0 && revisionScoped(name, args) ? args.expected_revision : expected;
@@ -1384,7 +1528,9 @@ export async function createDesktopChat(
                 settlement: { writeState: "uncertain", confirmedRevision, writeReceipts } });
               markedWrite = true;
             }
-            if (turn.cancelled || settled || budget.signal.aborted || (m.correction ?? 0) < correction) {
+            if (continuing && (!projectMatches(expected) || generation() !== projectGeneration)) unsafe = true;
+            if (turn.cancelled || settled || budget.signal.aborted || (m.correction ?? 0) < correction ||
+                (continuing && unsafe)) {
               body = {status:"rejected",error_code:"plan_superseded"};
             } else {
               dispatched = true;
@@ -1442,6 +1588,7 @@ export async function createDesktopChat(
             const responseRevision = response.revision_confirmed !== false &&
               Number.isSafeInteger(response.revision) && Number(response.revision) >= head
               ? Number(response.revision) : undefined;
+            if (stepWrites && status === "succeeded" && responseRevision === undefined) unsafe = true;
             const key = dispatchKey(name, args, revisionScoped(name, args) && status === "succeeded"
               ? responseRevision ?? head : head);
             const changed = !response.no_op_reason && !(args.action === "adjust_velocity" && response.notes_changed === 0);
@@ -1495,7 +1642,11 @@ export async function createDesktopChat(
             recoveringWrites ||= entry.partialBatch;
           }
         } else observeDelivery(m.name, params, body);
-        const uncertainWrite = write && (batch ? batchUncertain : body.status !== "rejected" && needsRecovery(body));
+        const unconfirmed = body.status === "unknown" ||
+          (body.writeState !== undefined && !["none", "confirmed"].includes(body.writeState)) ||
+          (body.status === "succeeded" && body.revision_confirmed === false && !!writeKey);
+        const uncertainWrite = write && (unconfirmed ||
+          (batch ? batchUncertain : body.status !== "rejected" && needsRecovery(body)));
         entry.uncertainWrite = uncertainWrite;
         entry.wrote = !!writeKey && (batch ? batchWrote :
           !uncertainWrite && !isError && !body.no_op_reason && !(params.action === "adjust_velocity" && body.notes_changed === 0));
@@ -1530,6 +1681,19 @@ export async function createDesktopChat(
             ? body.revision : batchRevision
         ) : !isError && !uncertainWrite && typeof body.revision === "number" &&
           (write || unscopedSummary(m.name, params)) ? body.revision : undefined;
+        // A read/conflict cannot rebase the continuation. A write needs a
+        // settled receipt, including a confirmed head for every changed step.
+        if (uncertainWrite || entry.partialBatch || blocksContinuation(body) ||
+            body.error_code === "stale_expected_revision" || body.revision_confirmed === false ||
+            (body.current_revision !== undefined && body.current_revision !== expected && !entry.wrote) ||
+            (!entry.wrote && body.revision !== undefined && body.revision !== expected) ||
+            (write && dispatched && body.status !== "rejected" &&
+              (isError || acceptedRevision === undefined || !Number.isSafeInteger(acceptedRevision) ||
+               acceptedRevision < expected))) unsafe = true;
+        if (binding && !isError && !unsafe) {
+          if (!binding.operation_id || confirmedOps.includes(binding.operation_id)) unsafe = true;
+          else confirmedOps.push(binding.operation_id);
+        }
         if (binding && write && dispatched) writeReceipts.push({ binding, revision: acceptedRevision,
           status: uncertainWrite ? "uncertain" : isError && !entry.wrote ? "rejected" : "confirmed" });
         if (entry.wrote && acceptedRevision !== undefined) {
@@ -1549,6 +1713,7 @@ export async function createDesktopChat(
         if (verifiedTurn && verifiedTurn === interruptedWrite?.turnId && acceptedRevision !== undefined && unscopedSummary(m.name, params) && Array.isArray(body.tracks))
           interruptedWrite = undefined;
         const next = acceptedRevision ?? expected;
+        if (continuing) approvedBinding = bindingAt(next);
         if (!isError && saving && acceptedRevision !== undefined) savedAtRevision = acceptedRevision;
         const trackId = typeof params.track_id === "string" ? params.track_id : undefined;
         const volume = !isError ? confirmedVolume(m.name, params, body) : undefined;
@@ -1576,7 +1741,8 @@ export async function createDesktopChat(
             writeState: interruptedWrite ? "uncertain" : settlements.some(item => item.wrote) ? "confirmed" : "none",
             confirmedRevision,
           };
-          await writeJsonAtomic(receiptFile, { binding, turnId: turn.id, text, selection, ptcRecovery: record, settlement }).catch(() => {});
+          await writeJsonAtomic(receiptFile, { binding, turnId: turn.id, text, selection, ptcRecovery: record, settlement })
+            .catch(() => { unsafe = true; });
         }
         recordStage("tool-settled", { child: child.pid, call: m.id, tool: m.name,
           success: !isError, wrote: entry.wrote, uncertain: uncertainWrite, revision: next });
@@ -1643,6 +1809,7 @@ export async function createDesktopChat(
                 skillDigest: turnSkills?.loadDigests.get(m.id),
                 isError,
                 uncertainWrite, interruptedWrite,
+                continuation: bindingAt(next),
                 // A conflict reports a newer revision without authorizing a write at that revision.
                 reportedRevision: body.error_code === "stale_expected_revision" && typeof body.current_revision === "number"
                   ? body.current_revision : acceptedRevision,

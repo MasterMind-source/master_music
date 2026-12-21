@@ -43,6 +43,12 @@ module.exports = async function batch8({ win, js, wait, click, inputValue, resiz
     })()`);
     assert.deepEqual(failures, [], selector + " " + JSON.stringify(failures));
   };
+  const hitTargets = async selector => {
+    assert.deepEqual(await js(`Array.from(document.querySelectorAll(${JSON.stringify(selector)})).filter(b => {
+      const r = b.getBoundingClientRect(), hit = document.elementFromPoint(r.x + r.width/2, r.y + r.height/2);
+      return !r.width || r.top < 0 || r.bottom > innerHeight || !b.contains(hit);
+    }).map(b => b.outerHTML)`), []);
+  };
   const resize = async (width, height) => {
     resizeWindow(width, height);
     // Window decorations can subtract pixels from the Xvfb screen.
@@ -84,7 +90,7 @@ module.exports = async function batch8({ win, js, wait, click, inputValue, resiz
     await reload;
     await wait("document.querySelector('.model-trigger')?.textContent.includes('gpt-6.3-astra')");
     await resize(1600,1000);
-    await press(".window-bar [aria-label=展开或收起编曲台][aria-expanded=false]");
+    await press(".pane-toggle[aria-expanded=false]");
     const sfz = path.join(profile,"glass.sfz"), wav = path.join(profile,"tap.wav"), flac = path.join(profile,"rim.flac");
     execFileSync(ffmpeg, ["-nostdin","-hide_banner","-threads","1","-filter_threads","1","-v","error","-f","lavfi","-i","sine=frequency=470:duration=0.7",wav]);
     execFileSync(ffmpeg, ["-nostdin","-hide_banner","-threads","1","-filter_threads","1","-v","error","-i",wav,flac]);
@@ -202,20 +208,29 @@ module.exports = async function batch8({ win, js, wait, click, inputValue, resiz
       await bounds(".mix-notice");
     }
     const sidebar = "#project-sidebar:not([hidden])";
+    const sidebarToggle = ".sidebar-toggle[aria-controls=project-sidebar]";
+    const returnToChat = ".pane-toggle[aria-label=返回对话]";
+    for (const width of [680, 950, 820]) {
+      await resize(width, 600);
+      assert.deepEqual(await js(`[document.querySelectorAll('${sidebarToggle}').length,
+        document.querySelectorAll('${returnToChat}').length]`), [1, 1]);
+      await hitTargets(`${sidebarToggle}, ${returnToChat}`);
+      await press(sidebarToggle);
+      await wait("!!" + query(sidebar));
+      await hitTargets(`${sidebarToggle}, ${returnToChat}`);
+      await press(returnToChat);
+      await wait("document.querySelector('main').dataset.workspaceView === 'chat' && " +
+        "document.querySelector('#project-sidebar').hidden && document.activeElement === document.querySelector('.work textarea')");
+      await press(".pane-toggle[aria-label=编曲台]");
+      await wait("document.querySelector('main').dataset.workspaceView === 'studio'");
+    }
+    await bounds(".studio > header");
+    await hitTargets(".studio > header button");
     if (!await js("!!" + query(sidebar))) await press("[aria-controls=project-sidebar]");
     await wait("!!" + query(sidebar));
-    await bounds(".window-bar");
     await bounds(sidebar);
-    assert.deepEqual(await js(`(()=>{
-      const nav=${query(sidebar)}, failures=[];
-      if (nav.scrollHeight>nav.clientHeight+1) failures.push("vertical overflow");
-      for (const b of document.querySelectorAll('.window-bar button, #project-sidebar .sidebar-actions button, #project-sidebar .open-example, #project-sidebar .projects-label button')) {
-        if (b.closest('[popover]:not(:popover-open)')) continue;
-        const r=b.getBoundingClientRect(), center=document.elementFromPoint(r.x+r.width/2,r.y+r.height/2);
-        if (!r.width || r.top<0 || r.bottom>innerHeight || !b.contains(center)) failures.push(b.outerHTML);
-      }
-      return failures;
-    })()`), []);
+    assert.ok(await js(`${query(sidebar)}.scrollHeight <= ${query(sidebar)}.clientHeight + 1`));
+    await hitTargets(".corner-control, #project-sidebar .sidebar-actions button, #project-sidebar .projects-label button");
     await press("nav button[aria-label=新建分组]");
     await wait("!!document.querySelector('.new-project-dialog[open] input')");
     await press(".new-project-dialog footer button[type=button]");
@@ -227,12 +242,16 @@ module.exports = async function batch8({ win, js, wait, click, inputValue, resiz
       assert.ok(picked);
     } finally { dialog.showOpenDialog=open; }
     await resize(1600,1000);
-    await press(".window-bar [aria-label=展开或收起编曲台][aria-expanded=true]");
+    await press(".pane-toggle[aria-expanded=true]");
+    await wait("!document.querySelector('#studio-pane')");
     const songTitle = "玻璃琴 · 夜航";
-    await press("[aria-label=编辑曲名]");
-    await inputValue("input[aria-label=曲名]", songTitle);
+    const rename = ".work > header [aria-label=编辑曲名]";
+    await wait(query(rename) + "?.getClientRects().length");
+    await hitTargets(rename);
+    await press(rename);
+    await inputValue(".work > header input[aria-label=曲名]", songTitle);
     await press(".song-title form button");
-    await wait(`document.querySelector('.edit-song span')?.textContent === ${JSON.stringify(songTitle)}`);
+    await wait(`document.querySelector('.work > header .edit-song span')?.textContent === ${JSON.stringify(songTitle)}`);
     const chat = async text => {
       await js(`(()=>{const e=document.querySelector('.work textarea');
         Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(e,${JSON.stringify(text)});

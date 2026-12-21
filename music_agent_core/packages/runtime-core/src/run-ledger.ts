@@ -5,16 +5,18 @@ import { appendRecord, CorruptSegment, digest, encodeRecord, readSegment, SEGMEN
 const fields = ["task_id", "run_id", "turn_id", "step_id", "call_id", "operation_id"] as const;
 const counts = ["duration_ms", "input_tokens", "output_tokens", "tool_calls", "cache_hits", "elapsed_ms",
   "uncached_input_tokens", "cache_read_tokens", "cache_write_tokens", "reasoning_tokens",
-  "project_revision_before", "project_revision_after", "engine_revision_before", "engine_revision_after"] as const;
+  "project_revision_before", "project_revision_after", "engine_revision_before", "engine_revision_after",
+  "request_seq", "attempt", "text_bytes", "tool_argument_bytes", "ptc_source_bytes", "output_bytes", "effectiveMaxTokens"] as const;
 const hashes = ["artifact_sha256", "checkpoint_ref", "diagnostic_id"] as const;
-const stages = ["turn", "request_sent", "headers", "first_event", "streaming", "settled", "usage", "tool", "integration", "reopen",
+const stages = ["turn", "request_sent", "headers", "first_event", "streaming", "settled", "usage", "request_output", "tool", "integration", "reopen",
   "render", "audit", "sample", "listen", "diagnose", "refine", "commit", "abort", "cancel"];
 const statuses = ["started", "succeeded", "failed", "rejected", "partial_failure", "uncertain", "aborted", "completed", "cached"];
+const stopReasons = ["stop", "length", "toolUse", "error", "aborted", "deferred"] as const;
 const hex = (v: unknown) => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
 const integer = (v: unknown) => Number.isSafeInteger(v) && Number(v) >= 0;
 export type Correlation = Record<typeof fields[number], string>;
 export type LedgerEvent = Correlation & { stage: string; status: string }
-  & Partial<Record<typeof counts[number], number> & Record<typeof hashes[number], string>>;
+  & Partial<Record<typeof counts[number], number> & Record<typeof hashes[number], string> & { stopReason: typeof stopReasons[number] }>;
 type RecordLine = LedgerEvent & { sequence: number; timestamp: number };
 type Gap = "ENOSPC" | "io_failure" | "queue_full" | "corrupt_segment" | "partial_tail" | "invalid_event" | "lease_unavailable";
 export type LedgerState = { dropped: number; gap?: Gap; degraded: boolean; summaryId?: string };
@@ -26,7 +28,7 @@ type Options = {
 };
 type Part = { path: string; task: string; part: number; size: number; modified: number; quarantined: boolean };
 
-function safeEvent(raw: LedgerEvent, stored = false): LedgerEvent {
+export function safeEvent(raw: LedgerEvent, stored = false): LedgerEvent {
   if (!stages.includes(raw.stage) || !statuses.includes(raw.status)) throw Error("invalid_event");
   const ids = {} as Correlation;
   for (const key of fields) {
@@ -37,6 +39,7 @@ function safeEvent(raw: LedgerEvent, stored = false): LedgerEvent {
   const event: LedgerEvent = { ...ids, stage: raw.stage, status: raw.status };
   for (const key of counts) if (integer(raw[key])) event[key] = raw[key];
   for (const key of hashes) if (hex(raw[key])) event[key] = raw[key];
+  if (raw.stopReason !== undefined && stopReasons.includes(raw.stopReason)) event.stopReason = raw.stopReason;
   return event;
 }
 

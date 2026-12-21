@@ -7,10 +7,14 @@ import { AUDIO_MAX_BYTES, AudioError, NativeAudio, audioFailure, nativeAudioFFmp
 import type { SkillStore } from "../../music_agent_core/types.js" with { "resolution-mode": "import" };
 import { checkedCreationMode, checkedSkills, type CreationMode, type ModelPick, type TurnPreferences } from "./composer-options";
 import type { PreviewAudio, PreviewFile, ReferenceAudioType } from "./preview-file";
+import type { StyleGuidance, StyleRequest } from "./desktop-types";
 import type { VersionPage, ProjectVersion, ImportedSample, SampleProgress, BassPreviewReport, ChatReply, Desktop, ExportFormat, ExportResult, MidiImportDraft, MidiImportPreview, MidiImportResult, MidiPreviewOptions, ReferenceAsset, ReferenceCalibrationInput, ReferenceHarmonyChoice, ReferenceImportInput, ReferenceRange, ReferenceSourceMode, ReferenceStem, SoundImportResult } from "./desktop-types";
 import type { EditorSelection, ChatProgress, LockScopeInput } from "./sync-types";
 import { projectFolders } from "./project-folders";
 import { modelConnection } from "./model-connection";
+import { connectionFetch } from "./network";
+import { Telemetry } from "./telemetry";
+import { writeJsonAtomic } from "./atomic-json";
 import { randomUUID } from "node:crypto";
 import {
   mkdir,
@@ -107,13 +111,17 @@ type Task = {
   relinkSound(id: string, path: string): Promise<string>;
   removeSound(id: string): Promise<void>;
   command(text: string, config?: ChatConfig): Promise<string>;
+  styleCommand(request: Exclude<StyleRequest, { action: "cancel" }>, signal: AbortSignal):
+    Promise<StyleGuidance & { commandStatus?: string }>;
+  cancelGuidance(): void;
   chat(
     text: string,
     config: ChatConfig,
     delta: (s: string) => void,
     thinking: (s: string) => void,
     replyStyle?: ReplyStyleId,
-    options?: { creationMode?: CreationMode; readOnly?: boolean; selection?: EditorSelection; turnId: string; signal: AbortSignal; onProgress: (event: ChatProgress) => void },
+    options?: { creationMode?: CreationMode; referenceAction?: string; readOnly?: boolean; selection?: EditorSelection; turnId: string; signal: AbortSignal;
+      isListeningActive: () => boolean; onProgress: (event: ChatProgress) => void },
   ): Promise<ChatReply>;
   retryChatSave: (turnId: string) => ReturnType<Desktop["retryChatSave"]>;
   resetChat(): Promise<void>;
@@ -270,6 +278,20 @@ function checkedReferenceAsset(input: unknown): ReferenceAsset {
   throw Error("无效参考素材");
 }
 
+function checkedStyleRequest(input: unknown): StyleRequest {
+  if (!input || typeof input !== "object" || Array.isArray(input)) throw Error("无效创作引导");
+  const { action, kind, text, token, asset } = input as Record<string, unknown>;
+  if (action === "cancel") return { action };
+  if (action === "useReference") return { action, asset: checkedReferenceAsset(asset) };
+  if (action === "start" && (kind === "imitate" || kind === "restyle" || kind === "transcribe") &&
+      typeof text === "string" && text.length <= 16000) return { action, kind, text };
+  if (typeof token === "string" && uuid.test(token)) {
+    if (action === "confirm") return { action, token };
+    if (action === "skeleton" && typeof text === "string" && text.length <= 16000) return { action, token, text };
+  }
+  throw Error("无效创作引导");
+}
+
 function checkedReferenceImport(input: unknown): ReferenceImportInput {
   const asset = checkedReferenceAsset(input);
   const { revision, importId, trackIndexes, insertBeat, applyTempoMap } = input as ReferenceImportInput;
@@ -348,6 +370,22 @@ export function installProjects(
     const w = window();
     if (w && !w.isDestroyed()) w.webContents.send("connection-generation", generation);
   });
+  const appVersion: string = typeof app.getVersion === "function" ? app.getVersion() : require("../package.json").version;
+  const telemetry = new Telemetry({
+    appVersion,
+    packaged: app.isPackaged,
+    async request(url, init) {
+      const route = await models.downloadRoute();
+      init.signal?.throwIfAborted();
+      return connectionFetch(url, init, route(new URL(url))?.href);
+    },
+  });
+  const telemetryFile = path.join(app.getPath("userData"), "telemetry-preferences.json");
+  let preferenceRevision = 0;
+  const preferenceReady = readFile(telemetryFile, "utf8").then(raw => {
+    if (preferenceRevision === 0) telemetry.setEnabled(JSON.parse(raw)?.telemetryEnabled === true);
+  }).catch(() => {});
+
   const audioJobs = new Map<string, { turnId?: string; abort: AbortController; work: Promise<unknown> }>();
   protocol.handle("master-media", (request) => media.fetch(request));
   const deleted = new Set<string>();
@@ -375,6 +413,11 @@ export function installProjects(
   const exportJobs = new Map<string, { abort: AbortController; done: Promise<unknown> }>();
   const sampleJobs = new Map<string, AbortController>();
   const referenceJobs = new Map<string, AbortController>();
+  const styleJobs = new Map<string, AbortController>();
+  function cancelGuidance(id: string) {
+    styleJobs.get(id)?.abort();
+    sessions.get(id)?.task.cancelGuidance();
+  }
   function enqueue<T>(id: string, operation: () => Promise<T>) {
     const work = (queues.get(id) ?? Promise.resolve()).then(operation);
     const settled = work.then(() => {}, () => {});
@@ -418,6 +461,7 @@ export function installProjects(
     throw Error("无效模型操作");
   }
   async function closeSession(id: string) {
+    cancelGuidance(id);
     const entry = sessions.get(id);
     if (!entry) return;
     const lease = leases.get(id);
@@ -477,6 +521,7 @@ export function installProjects(
             changed(key);
           }
         },
+        () => telemetry.capture(),
       );
       const entry: Session = { task, lastUsed: ++clock, busyChat: false };
       sessions.set(id, entry);
@@ -745,11 +790,14 @@ export function installProjects(
       // ChatService resolves the creation budget from this mode, the request and continuation history.
       // Keep the token cap host-owned so ordinary edits in guided mode retain their edit budget.
       const creationMode = checkedCreationMode(preferences.creationMode);
+      const referenceAction = preferences.referenceAction;
+      if (referenceAction !== undefined && (args[4] === true || typeof referenceAction !== "string" || !uuid.test(referenceAction)))
+        throw Error("参考创作已过期，请重新选择。");
       const skills = checkedSkills(preferences.skills);
       if (preferences.ptc !== undefined && typeof preferences.ptc !== "boolean") throw Error("PTC 设置无效");
       const config = await models.current(preferences.model).then((model) => ({ ...model.config, skills, ptc: preferences.ptc !== false })).catch((error) => {
         if (!turn.abort.signal.aborted) throw error;
-        return { modelId: "", baseUrl: "", configGeneration: 0, proxyUrl: undefined, protocol: "openai-completions" as const, effortDefault: false, apiKey: undefined };
+        return { providerId: "", modelId: "", baseUrl: "", configGeneration: 0, proxyUrl: undefined, protocol: "openai-completions" as const, effortDefault: false, apiKey: undefined };
       });
       if (closing) throw Error("窗口已关闭");
       entry.busyChat = true;
@@ -762,7 +810,8 @@ export function installProjects(
             (text) => emit("chat-delta", id, { text, turnId: turn.id }),
             (text) => emit("chat-thinking", id, { text, turnId: turn.id }),
             resolveReplyStyle(args[1]),
-            { creationMode, readOnly: args[4] === true, selection: editorSelection(args[3]), turnId: turn.id, signal: turn.abort.signal,
+            { creationMode, referenceAction, readOnly: args[4] === true, selection: editorSelection(args[3]), turnId: turn.id, signal: turn.abort.signal,
+              isListeningActive: () => leases.has(id) || audioJobs.get(id)?.turnId !== undefined,
               onProgress: (event) => emit("chat-progress", id, { turnId: turn.id, event }) },
           ),
         )
@@ -1023,7 +1072,9 @@ export function installProjects(
       if (mode !== undefined && mode !== "full_mix" && mode !== "solo_piano" && mode !== "solo_monophonic")
         throw Error("无效参考曲来源模式");
       clearReferenceStems(id, entry);
-      return task.extractReference(reading, { bpm, meter, downbeat_seconds, trim_leading_silence, chords }, mode, referenceJobs.get(id)?.signal);
+      const signal = referenceJobs.get(id)?.signal;
+      return telemetry.observeStyle("transcribe", signal, () =>
+        task.extractReference(reading, { bpm, meter, downbeat_seconds, trim_leading_silence, chords }, mode, signal));
     }
     if (op === "saveReference") {
       const [preview, allowLowConfidence] = args;
@@ -1124,10 +1175,10 @@ export function installProjects(
         filters: [{ name: "JSON", extensions: ["json"] }],
       });
       if (pick.canceled || !pick.filePath) return false;
-      await writeFile(pick.filePath, JSON.stringify(task.diagnostics(app.getVersion()), null, 2) + "\n", { mode: 0o600 });
+      await writeFile(pick.filePath, JSON.stringify(task.diagnostics(appVersion), null, 2) + "\n", { mode: 0o600 });
       return true;
     }
-    if (op === "diagnostics") return task.diagnostics(app.getVersion());
+    if (op === "diagnostics") return task.diagnostics(appVersion);
     if (op === "reopen") {
       if (entry.busyChat) throw Error("请先暂停当前对话");
       if (!task.getSyncState().diskReopenRequired) throw Error("当前工程无需核盘");
@@ -1352,6 +1403,27 @@ export function installProjects(
     return sender && event.sender === sender &&
       event.senderFrame === sender.mainFrame && event.senderFrame?.url === uiUrl;
   }
+  ipcMain.handle("desktop:get-telemetry-enabled", async (event) => {
+    if (!trustedSender(event) || closing) throw Error("无效匿名诊断设置请求");
+    await preferenceReady;
+    return telemetry.enabled;
+  });
+  ipcMain.handle("desktop:set-telemetry-enabled", (event, enabled: unknown) => {
+    if (!trustedSender(event) || closing || typeof enabled !== "boolean") throw Error("无效匿名诊断设置请求");
+    const revision = ++preferenceRevision;
+    if (!enabled) telemetry.setEnabled(false);
+    return enqueue("telemetry-preference", async () => {
+      await preferenceReady;
+      if (revision !== preferenceRevision) return telemetry.enabled;
+      await writeJsonAtomic(telemetryFile, { telemetryEnabled: enabled }).catch(async error => {
+        if (enabled) throw error;
+        // Deleting the preference also restores the default-off state on restart.
+        await rm(telemetryFile, { force: true });
+      });
+      if (revision === preferenceRevision && !closing) telemetry.setEnabled(enabled);
+      return telemetry.enabled;
+    });
+  });
   ipcMain.handle("desktop:set-theme", (event, theme: unknown) => {
     if (!trustedSender(event) || closing || !isTheme(theme)) throw Error("无效主题请求");
     return enqueue("theme", async () => {
@@ -1391,6 +1463,32 @@ export function installProjects(
     if (!trustedSender(event) || typeof id !== "string" || !uuid.test(id))
       throw new Error("无效任务");
     if (closing) throw Error("窗口已关闭");
+    if (["deleteThread", "resetChat", "reopen", "cancelChat", "cancelReferencePreview", "selectReferenceBundle",
+         "readReference", "readReferenceRange", "extractReference", "generateReferenceSkillDraft"].includes(op) ||
+        op === "chat" && args[4] === true || op === "command" && args[1] === true) cancelGuidance(id);
+    const slash = op === "command" && args[1] !== true && typeof args[0] === "string" &&
+      /^\/(imitate|restyle|transcribe)(?:\s+([\s\S]*))?$/u.exec(args[0].trim());
+    if (op === "command" && (typeof args[0] === "object" || slash)) {
+      const request = checkedStyleRequest(slash ? { action: "start", kind: slash[1], text: slash[2] ?? "" } : args[0]);
+      if (request.action === "cancel") {
+        cancelGuidance(id);
+        return "";
+      }
+      if (args[1] === true) throw Error("本轮仅提供建议，不能执行修改工程的命令");
+      if (styleJobs.has(id) || deleted.has(id) || deleting.has(id)) throw Error("当前任务不可用或引导正在执行");
+      const job = new AbortController();
+      styleJobs.set(id, job);
+      return enqueue(id, async () => {
+        job.signal.throwIfAborted();
+        const entry = await acquire(id);
+        job.signal.throwIfAborted();
+        if (entry.busyChat || leases.has(id)) throw Error("请等待当前任务结束");
+        const kind = request.action === "start" ? request.kind : request.action === "useReference" ? "imitate" : "restyle";
+        const { commandStatus, ...result } = await telemetry.observeStyle(kind, job.signal, () => entry.task.styleCommand(request, job.signal));
+        if (result.phase === "audition" || result.phase === "inspect") changed(id);
+        return slash ? result.message : result;
+      }).finally(() => styleJobs.delete(id));
+    }
     if (op === "pickProjectFolder") {
       const picked = await dialog.showOpenDialog(window()!, {title:"选择项目文件夹",properties:["openDirectory","createDirectory"]});
       return picked.canceled ? null : folders.register(picked.filePaths[0]);
@@ -1648,6 +1746,8 @@ export function installProjects(
   });
   async function shutdown() {
     closing = true;
+    telemetry.dispose();
+    for (const job of styleJobs.values()) job.abort();
     for (const job of mixJobs.values()) job.abort();
     for (const lease of leases.values()) lease.cancel();
     for (const job of audioJobs.values()) job.abort.abort();
@@ -1674,6 +1774,7 @@ export function installProjects(
     } finally { clearTimeout(force); }
   }
   return Object.assign(shutdown, {
+    disposeTelemetry: () => telemetry.dispose(),
     discardMidiImports() {
       if (closing) return;
       for (const id of new Set([...sessions.keys(), ...queues.keys()]))

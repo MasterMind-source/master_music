@@ -1,7 +1,8 @@
 import { parse } from "yaml";
 import { buildCacheStableContext } from "../packages/pi-core/src/context-optimizer.ts";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -77,6 +78,91 @@ test("project authorization is specific to reviewed content and the fork copies 
   fork.deleteProject(draft.id);
   assert.deepEqual([fork.get(draft.id).source, fork.get(draft.id).mode], ["user", "pinned"]);
   assert.equal(store.get(draft.id).projectPinned, true);
+});
+
+test("current generated audio requires explicit turn intent and a matching grant for automatic authorization", t => {
+  const { builtin, project, user, store } = fixture(t);
+  const id = "audio-reference-" + "a".repeat(20);
+  // Older audio drafts allowed implicit invocation. Their reference IDs still require intent.
+  const body = "参考音频的节奏证据";
+  const draft = { ...input(id, body), bodySha256: createHash("sha256").update(body).digest("hex") };
+  assert.throws(() => store.saveGeneratedReference({ ...draft, body: body + "已变更" }, "action"), /skill_digest_mismatch/);
+  assert.equal(store.list().length, 0);
+
+  const grant = store.saveGeneratedReference(draft, "action");
+  const generation = { actionId: "action", grants: [grant] };
+  const details = createSkillStore(builtin, project, user).details();
+  for (const turn of [
+    createTurnSkills(details, "调整混音", [], { generation }),
+    createTurnSkills(details, "$" + id),
+    createTurnSkills(details, "$" + id, [], { generation: { ...generation, actionId: "later" } }),
+    createTurnSkills(details, "$" + id, [], { generation: { ...generation, grants: [{ ...grant }] } }),
+  ]) {
+    assert.equal(turn.context, "");
+    assert.throws(() => turn.load(load(id), "blocked"), /skill_unavailable/);
+  }
+  for (const turn of [
+    createTurnSkills(details, "使用$" + id, [], { generation }),
+    createTurnSkills(details, "按选中的参考写新歌", [], { generation, selectedIds: [id] }),
+  ]) {
+    assert.match(turn.context, /参考音频的节奏证据/);
+    assert.equal(turn.load(load(id), "explicit"), body);
+    assert.equal(turn.digests[0].sha256, draft.bodySha256);
+    assert.equal(turn.loadDigests.get("explicit"), draft.bodySha256);
+  }
+  assert.equal(store.get(id).mode, "off");
+  assert.equal(existsSync(join(project, "skills.json")), false);
+
+  store.setMode(id, "off", store.get(id));
+  assert.throws(() => createTurnSkills(store.details(), "$" + id, [], { generation })
+    .load(load(id), "disabled"), /skill_unavailable/);
+  store.setMode(id, "pinned", store.get(id));
+  const unrelated = createTurnSkills(store.details(), "调整混音");
+  assert.equal(unrelated.context, "");
+  assert.throws(() => unrelated.load(load(id), "unrelated"), /skill_unavailable/);
+  assert.equal(createTurnSkills(store.details(), "", [], { selectedIds: [id] }).load(load(id), "selected"), body);
+});
+
+test("reference grants reject replacements, edits and identical saves through the ordinary project editor", t => {
+  const { builtin, project, user, store } = fixture(t);
+  const id = "midi-reference-" + "b".repeat(20);
+  const body = "MIDI fact";
+  const draft = { ...input(id, body), bodySha256: createHash("sha256").update(body).digest("hex") };
+  const grant = store.saveGeneratedReference(draft, "first");
+  const selected = { selectedIds: [id], generation: { actionId: "first", grants: [grant] } };
+  const checkBlocked = (details = store.details()) => {
+    const turn = createTurnSkills(details, "使用选中的 MIDI", [], selected);
+    assert.equal(turn.context, "");
+    assert.throws(() => turn.load(load(id), "blocked"), /skill_unavailable/);
+  };
+  assert.equal(createTurnSkills(store.details(), "", [], selected).load(load(id), "generated"), body);
+
+  const markdown = readFileSync(join(project, "skills", id, "SKILL.md"), "utf8");
+  const otherProject = project + "-other";
+  builtinSkill(join(otherProject, "skills"), id, markdown);
+  checkBlocked(createSkillStore(builtin, otherProject, user).details());
+
+  const file = join(project, "skills", id, "SKILL.md");
+  writeFileSync(file, markdown.replace(body, "Different fact"));
+  checkBlocked();
+  writeFileSync(file, markdown.replace("简短触发说明", "外部修改说明"));
+  assert.equal(store.get(id).bodySha256, draft.bodySha256);
+  checkBlocked();
+  rmSync(file);
+  writeFileSync(file, markdown);
+  checkBlocked();
+
+  const newer = store.saveGeneratedReference(draft, "second");
+  const current = { selectedIds: [id], generation: { actionId: "second", grants: [newer] } };
+  checkBlocked();
+  assert.equal(createTurnSkills(store.details(), "", [], current).load(load(id), "newer"), body);
+  const saved = store.get(id);
+  store.setMode(id, "pinned", saved);
+  store.setProjectPinned(id, true, saved);
+  store.saveProject(draft);
+  assert.deepEqual([store.get(id).mode, store.get(id).projectPinned], ["off", false]);
+  assert.throws(() => createTurnSkills(store.details(), "", [], current)
+    .load(load(id), "saved"), /skill_unavailable/);
 });
 
 test("project skill access refuses symlinks in workspace parents, skill roots and files", t => {

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { IntegrationError } from './contracts.js';
 import { hasReliableBeatGrid, type BeatGrid } from './audio-reader.js';
@@ -133,7 +134,8 @@ export function exportReferenceFactSkillDraft(bundle: {
     '', '## Authoring notes', '- Listening observations: [add after audition]', '- Intended use: [add after review]', '',
   ].join('\n');
   const markdown = ['---', `id: ${id}`, `name: ${name}`, `description: ${description}`,
-    'category: custom', 'allow_implicit_invocation: true', '---', body].join('\n');
+    'category: custom', 'allow_implicit_invocation: false', '---', body].join('\n');
   if (Buffer.byteLength(markdown) > 8192) throw new IntegrationError('precondition', 'reference_fact_draft_size_limit');
-  return { id, name, description, category: 'custom' as const, allow_implicit_invocation: true, body, markdown };
+  return { id, name, description, category: 'custom' as const, allow_implicit_invocation: false, body, markdown,
+    bodySha256: createHash('sha256').update(body).digest('hex') };
 }

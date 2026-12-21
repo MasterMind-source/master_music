@@ -1,4 +1,6 @@
 import type { ProjectVersion, VersionPage, VersionRestore } from "./desktop-types.ts";
+import type { StyleGuidance, StyleRequest } from "./desktop-types.ts";
+import { commandPhase, plainSkeleton, taskGuidance, type StyleBinding } from "./workspace-task.ts";
 import { readSongMeta } from "./preferences.ts";
 import { checkExportSpace, selectHandoffMidi, songMarkdown, stagePortableProject, type FullMaster } from "./delivery.ts";
 import { musicXML, scoreParts } from "./score.ts";
@@ -15,6 +17,8 @@ import { projectError, projectTransactions } from "./candidate-project.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { bindOperation, desktopLedger, type AgentCall, type Binding } from "./desktop-ledger.ts";
 import { buildDiagnosticBundle } from "./diagnostics.ts";
+import { findUnifiedErrorCode } from "./error-codes.ts";
+import { normalizeModelFamily, type TelemetryEmitter, type TelemetrySample } from "./telemetry.ts";
 export { buildDiagnosticBundle } from "./diagnostics.ts";
 export { bindOperation } from "./desktop-ledger.ts";
 import { isReferenceMeter, type MixerEdit, type MixResult } from "./desktop-types.js";
@@ -26,7 +30,7 @@ import { PreviewFile, type PreviewAudio, type ReferenceAudioType } from "./previ
 import {
   CheckpointStore, type VersionEntry, type VersionKind,
   amtCacheDirectory, openCachedStem, type AudioReferenceBundle, type ReferenceBundle,
-  hasReferenceHarmonyEvidence, MidiStagingStore, type StagedMidi, parseMidiBuffer,
+  hasReferenceHarmonyEvidence, recipeSkeletonSchema, MidiStagingStore, type StagedMidi, parseMidiBuffer,
   sendLevelPatch, masterHeadroom, TruePeakMeter, measureWavPeak,
 } from "../../music_integration/index.ts";
 import type { MidiImportDraft, MidiImportPreview, MidiImportResult, MidiPreviewOptions } from "./desktop-types.ts";
@@ -35,7 +39,7 @@ import type { AmtStatus, ReferenceAsset, ReferenceBundleEntry, ReferenceImportIn
 import { catalogSound, downloadCatalogSound } from "./sound-library.ts";
 export { soundLibraryCatalog } from "./sound-library.ts";
 import {
-  WorkbenchCommands, WORKBENCH_COMMANDS, AudioReadingStore, type AudioReadingOverrides,
+  createSkillStore, type ReferenceSkillGrant, WorkbenchCommands, WORKBENCH_COMMANDS, AudioReadingStore, type AudioReadingOverrides,
   WorkbenchStateStore, isReadOnlyMusicTool, normalizeBatchSteps, createProjectSession,
   MusicInvariantsMemory, capabilityResultBody, createMusicToolExecutor, groupLocks, restoredMusicMemory, ExecutionBudgetTracker,
   buildFullSongContextGuidance, isWorkspaceRelativePath, type CapabilityRequest,
@@ -278,6 +282,7 @@ export async function openTask(
   onSyncChange?: (state: SyncState) => void,
   ledgerDirectory?: string,
   onCatalogChange?: () => void,
+  captureTelemetry?: () => TelemetryEmitter | undefined,
 ) {
   await mkdir(root, { recursive: true, mode: 0o700 });
   root = await realpath(root);
@@ -320,6 +325,14 @@ export async function openTask(
   let editWrites = Promise.resolve();
   let unsavedEdits = false;
   let chat: Awaited<ReturnType<typeof createDesktopChat>>;
+  type TurnTelemetry = {
+    report: TelemetryEmitter;
+    modelFamily: NonNullable<TelemetrySample["modelFamily"]>;
+    started?: boolean;
+    totals: Pick<TelemetrySample, "outputBytes" | "toolArgBytes" | "ptcSourceBytes" | "outputTokens" | "reasoningTokens">;
+    effectiveMaxTokens?: number;
+  };
+  const turnTelemetry = new AsyncLocalStorage<TurnTelemetry>();
   let bassPreview: BassPreviewReport | undefined;
   let referenceReading: ReferenceSource | undefined;
   let referenceJob: AbortController | undefined;
@@ -371,6 +384,12 @@ export async function openTask(
   let pendingTurn: { turnId: string; revision: number } | undefined;
   const agentCall = new AsyncLocalStorage<AgentCall>();
   let generation = randomUUID();
+  type RestylePlan = { styleId: string; options: Record<string, unknown>; skeleton?: ReturnType<typeof recipeSkeletonSchema.parse> };
+  const guidance = taskGuidance<{ plan: RestylePlan } | { grant: ReferenceSkillGrant }>();
+  const rearrangement = new AsyncLocalStorage<{ binding: StyleBinding; signal: AbortSignal; protectionId?: string }>();
+  function styleBinding(): StyleBinding {
+    return { taskId, root, generation, revision: head.project_revision };
+  }
   // Only acknowledged saves and clean Engine business snapshots qualify.
   // Never infer a resume point from a progress event or a candidate revision.
   let resumePoint: SyncState["resumePoint"];
@@ -393,6 +412,12 @@ export async function openTask(
   const makeClient = () => new StdioMcpClient({
     desktop: {
       bind(name, args, midiReceiptOnly) {
+        if (name === "music_arrange" && args.action === "rearrange_with_style") {
+          const confirmed = rearrangement.getStore();
+          confirmed?.signal.throwIfAborted();
+          if (confirmed && (!confirmed.protectionId || confirmed.binding.generation !== generation ||
+              confirmed.binding.revision !== head.project_revision)) throw Error("stale_expected_revision");
+        }
         const context = agentCall.getStore();
         if (context && context.binding.session_generation !== generation) throw Error("session_generation_mismatch");
         const operation_id = String(args.operation_id ?? (args.reference_import as any)?.import_id ??
@@ -416,6 +441,7 @@ export async function openTask(
         if (typeof event.engine_version === "string") engineVersion = event.engine_version;
         const project = event.project_revision_after, engine = event.engine_revision_after;
         if (typeof project === "number" && Number.isSafeInteger(project) && project >= head.project_revision) {
+          if (project !== head.project_revision) guidance.clear();
           head.project_revision = project;
           if (typeof engine === "number" && Number.isSafeInteger(engine)) head.engine_revision = engine;
         }
@@ -652,6 +678,7 @@ export async function openTask(
     transactions.drop();
     session.dispose();
     await closeClient();
+    guidance.clear();
     generation = randomUUID();
     head = { project_revision: 0, engine_revision: 0 };
     previewDir = await previewDirectory(root);
@@ -731,15 +758,41 @@ export async function openTask(
       resumedSummary: s,
       invoke: (tool, operation, input, signal) =>
         runProject(async () => {
+          const cancelled = { operation_id: operation, operationId: operation, status: "rejected" as const,
+            error_code: "command_cancelled", summary: "引导已取消" };
+          if (signal?.aborted) return cancelled;
           if (isReadOnlyMusicTool(tool, input)) return session.invoke(tool, operation, input, undefined, signal);
           // Workbench exports, library imports and reference jobs leave the score untouched.
           const writesProject = tool === "music_arrange" || tool === "music_project" ||
             tool === "music_sound" && (input.action === "bind" || input.action === "pack_apply");
-          if (writesProject) await preserveVersion();
+          const restyle = tool === "music_arrange" && input.action === "rearrange_with_style";
+          const confirmed = restyle ? rearrangement.getStore() : undefined;
+          if (restyle) {
+            // This queue owns the project until the in-place command and its readback finish.
+            // Legacy expert commands supply their own explicitly confirmed skeleton.
+            const check = () => {
+              confirmed?.signal.throwIfAborted();
+              if (input.skeleton_confirmed !== true || !input.source_skeleton ||
+                  input.expected_revision !== head.project_revision ||
+                  (confirmed && (confirmed.binding.generation !== generation || confirmed.binding.revision !== head.project_revision)))
+                throw Error("工程已更新，请重新确认骨架。");
+              if (chat.syncState().activeTurnId || chat.syncState().pendingSaveTurnId || chat.requiresReopen() || listening.pending())
+                throw Error("请先结束对话、保存工程并处理待定混音。");
+            };
+            check();
+            await flushTurn();
+            if (signal?.aborted) return cancelled;
+            const saved = await captureVersion(confirmed ? "protection" : "manual-edit", head.project_revision, "重编前保护版本");
+            if (confirmed) confirmed.protectionId = saved.checkpoint_id;
+            if (signal?.aborted) return cancelled;
+            check();
+          } else if (writesProject) await preserveVersion(signal);
           else await flushTurn();
+          if (signal?.aborted) return cancelled;
           await transactions.discard();
+          if (signal?.aborted) return cancelled;
           const before = head.engine_revision;
-          const response = await session.invoke(tool, operation, input, undefined, signal);
+          const response = await session.invoke(tool, operation, input, restyle ? head.project_revision : undefined, signal);
           if (writesProject && head.engine_revision > before && response.status === "succeeded" &&
               !response.error_code && response.revision_confirmed !== false)
             await captureVersion("chat", head.project_revision, "工作台命令");
@@ -748,16 +801,56 @@ export async function openTask(
     });
     chat = await createDesktopChat(
       root, resources, runtime, invokeAgentTool, chatSnapshot, contextAnchors,
-      () => { syncChanged(); onModelEdit?.(); }, onToolEvent,
+      () => { syncChanged(); onModelEdit?.(); }, event => {
+        const turn = turnTelemetry.getStore();
+        if (turn && event.name === "music_arrange" && event.phase === "done" && !event.needsReview) {
+          turn.report({ eventType: "style_workflow", workflowKind: "arrange", modelFamily: turn.modelFamily,
+            stopReason: "stop", durationMs: event.durationMs });
+        }
+        onToolEvent?.(event);
+      },
       pendingAt, ackEdits, syncChanged, projectResult, {
         reopened: !!ref, bind: bindCall, freezeWrites,
+        takeReference(actionId, revision) {
+          const binding = styleBinding();
+          if (revision !== binding.revision) throw Error("参考创作已过期，请重新选择。");
+          const selected = guidance.take(binding, actionId);
+          if (!("grant" in selected) || selected.grant.actionId !== actionId) throw Error("参考技能未授权");
+          return { selectedIds: [selected.grant.id], generation: { actionId, grants: [selected.grant] } };
+        },
         finishVersion: (turnId, settlement) => runProject(async () => {
           if (pendingTurn?.turnId !== turnId) return;
           if (settlement.writeState !== "confirmed") { pendingTurn = undefined; return; }
           await flushTurn();
         }),
-        beginTurn() { bindings.clear(); session.beginTurn(); },
+        beginTurn() {
+          const turn = turnTelemetry.getStore();
+          if (turn) turn.started = true;
+          bindings.clear();
+          session.beginTurn();
+        },
         event(turn, call, step, fields) {
+          const sample = turnTelemetry.getStore();
+          // Consume worker accounting as it arrives alongside the local ledger writer.
+          if (sample && fields.stage === "request_output") {
+            const metrics = {
+              outputBytes: fields.output_bytes,
+              toolArgBytes: fields.tool_argument_bytes,
+              ptcSourceBytes: fields.ptc_source_bytes,
+              outputTokens: fields.output_tokens,
+              reasoningTokens: fields.reasoning_tokens,
+            };
+            for (const key of Object.keys(metrics) as (keyof typeof metrics)[]) {
+              const value = metrics[key];
+              if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0)
+                sample.totals[key] = Math.min(Number.MAX_SAFE_INTEGER, (sample.totals[key] ?? 0) + value);
+            }
+            if (fields.effectiveMaxTokens !== undefined) sample.effectiveMaxTokens = fields.effectiveMaxTokens;
+            if (fields.stopReason === "length") {
+              sample.report({ eventType: "truncation_event", modelFamily: sample.modelFamily,
+                stopReason: "length", effectiveMaxTokens: fields.effectiveMaxTokens, ...metrics });
+            }
+          }
           const operation = bindings.get(JSON.stringify([turn, call]))?.operation_id ?? turn + "/" + call;
           ledger.record(turn, call, step, operation, fields);
         },
@@ -936,9 +1029,9 @@ export async function openTask(
     await archiveVersion("chat", pendingTurn.revision, pendingTurn.turnId);
     pendingTurn = undefined;
   }
-  async function preserveVersion() {
+  async function preserveVersion(signal?: AbortSignal) {
     await flushTurn();
-    if (head.engine_revision !== initialEmptyRevision)
+    if (!signal?.aborted && head.engine_revision !== initialEmptyRevision)
       await archiveVersion("manual-edit", head.project_revision);
   }
 
@@ -1109,6 +1202,10 @@ export async function openTask(
     return artifact(out.artifact, ".wav", projectRef);
   }
   async function invokeAgentTool(name: string, params: Record<string, unknown>, revision?: number, context?: AgentCall) {
+    if (name === "music_arrange" && params.action === "rearrange_with_style") return {
+      status: "rejected", error_code: "desktop_skeleton_confirmation_required", retryable: false,
+      recovery_hint: "整曲重编须由用户通过「保留旋律换风格」核对骨架并保存保护版本。",
+    };
     if (usesBassPreview(name, params)) return {
       status: "rejected", error_code: "desktop_bass_preview_control", retryable: false,
       recovery_hint: "请在编曲台使用「重编贝斯」，试听后由用户应用候选。",
@@ -2406,6 +2503,116 @@ export async function openTask(
       signal.removeEventListener("abort", cancelled);
     }
   }
+  async function referenceDraft(asset: ReferenceAsset, listeningNote?: string): Promise<ReferenceSkillDraft> {
+    const draft = await call("music_style", { action: "export_reference_fact_draft", ...referenceSelector(asset) }) as ReferenceSkillDraft;
+    return { ...draft, ...(listeningNote?.trim() ? { listeningNote: listeningNote.trim() } : {}) };
+  }
+
+  async function styleCommand(request: Exclude<StyleRequest, { action: "cancel" }>, signal: AbortSignal):
+    Promise<StyleGuidance & { commandStatus?: string }> {
+    signal.throwIfAborted();
+    const binding = styleBinding();
+    const token = randomUUID();
+    const check = () => {
+      signal.throwIfAborted();
+      if (generation !== binding.generation || binding.revision !== head.project_revision || chat.requiresReopen() ||
+          memory.snapshot().recovery_required) throw Error("工程已更新，请重新开始引导。");
+    };
+    check();
+    const reply = (kind: StyleGuidance["kind"], phase: StyleGuidance["phase"], message: string): StyleGuidance =>
+      ({ taskId, token, revision: head.project_revision, kind, phase, message });
+
+    if (request.action === "useReference") {
+      guidance.clear();
+      // The renderer selects an asset, never a draft, digest, skill ID or authorization receipt.
+      const draft = await referenceDraft(request.asset);
+      check();
+      const store = createSkillStore(join(resources, "skills"), root);
+      const grant = store.saveGeneratedReference(draft, token);
+      guidance.set(binding, token, { grant });
+      return { ...reply("imitate", "ready", "已选择 $" + grant.id + "。仅本次参考创作使用，项目技能仍默认关闭。"), skillId: grant.id };
+    }
+    if (request.action === "confirm") {
+      const selected = guidance.take(binding, request.token);
+      if (!("plan" in selected) || !selected.plan.skeleton) throw Error("请先核对原曲骨架。");
+      const { styleId, skeleton, options } = selected.plan;
+      const context: { binding: StyleBinding; signal: AbortSignal; protectionId?: string } = { binding, signal };
+      const result = await rearrangement.run(context, () => workbench!.executeRestyle("style=" + styleId,
+        { ...options, source_skeleton: skeleton, skeleton_confirmed: true, allow_lead_swing: false }, signal));
+      const phase = commandPhase(result);
+      const recovery = context.protectionId ? "\n重编前保护版本 " + context.protectionId + "，可在版本历史中试听和恢复。" : "";
+      return { ...reply("restyle", phase, result.message + recovery), commandStatus: result.status, protectionId: context.protectionId };
+    }
+    let plan: RestylePlan;
+    if (request.action === "skeleton") {
+      const selected = guidance.take(binding, request.token);
+      if (!("plan" in selected)) throw Error("请先选择重编风格。");
+      try {
+        const parsed = recipeSkeletonSchema.safeParse(plainSkeleton(request.text));
+        if (!parsed.success) throw Error("请核对段落名称和小节，每小节需填写和弦，最多 256 小节。");
+        plan = { ...selected.plan, skeleton: parsed.data };
+      } catch (error) {
+        guidance.set(binding, token, { plan: { ...selected.plan, skeleton: undefined } });
+        return reply("restyle", "skeleton", (error as Error).message);
+      }
+    } else {
+      guidance.clear();
+      if (request.kind === "transcribe") {
+        if (!request.text.trim())
+          return reply("transcribe", "reference", "在参考曲面板选择音频，核对速度和拍号，选择提取模式后点「提取参考和弦」，可试听、分析并选轨导入。也可输入「参考上次读取的音频」或 /transcribe last。");
+        const messages: string[] = [];
+        await workbench!.run("transcribe", request.text, message => messages.push(message), signal);
+        return reply("transcribe", "reference", messages.join("\n"));
+      }
+      if (request.kind === "imitate") {
+        const result = await workbench!.executeImitate(request.text, signal);
+        const phase = commandPhase(result);
+        const { previewId, bundleId } = result.data;
+        const asset = result.ok && result.code === "reference_saved" && bundleId ? { bundleId }
+          : result.ok && result.code === "reference_previewed" && previewId ? { previewId } : undefined;
+        return { ...reply("imitate", phase, result.message), commandStatus: result.status, asset };
+      }
+      // Do not let positional JSON self-confirm on the desktop. Preview just the style first.
+      const expert = /^(\S+)\s+([\[{][\s\S]*)$/u.exec(request.text.trim());
+      let options: Record<string, unknown> = {};
+      if (expert) {
+        if (!/^[\w.-]+$/u.test(expert[1])) throw Error("请检查目标风格 ID。");
+        const parsed = JSON.parse(expert[2]);
+        if (!parsed || Array.isArray(parsed) || typeof parsed !== "object") throw Error("请检查重编参数。");
+        options = parsed;
+      }
+      const result = await workbench!.executeRestyle(expert ? "style=" + expert[1] : request.text.trim(), {}, signal);
+      const phase = commandPhase(result);
+      if (phase !== "skeleton" || !result.data.styleId)
+        return { ...reply("restyle", phase, result.message), commandStatus: result.status };
+      const blueprint = (await checkpoints.arrangement(nativeSession))?.blueprint;
+      const source = options.source_skeleton ?? (blueprint && {
+        key: blueprint.key, sections: blueprint.sections.map(({ id, name, start_bar, end_bar, harmony_progression }) =>
+          ({ section_id: id ?? name, start_bar, end_bar, chords: harmony_progression })),
+      });
+      const parsed = recipeSkeletonSchema.safeParse(source);
+      plan = { styleId: result.data.styleId, options, skeleton: parsed.success ? parsed.data : undefined };
+    }
+    const state = await summary() as Summary;
+    check();
+    const tracks = state.tracks.filter(track => track.kind === "midi");
+    const bars = projectBars({ timeline: state.timeline, tracks });
+    if (!bars || tracks.length < 2)
+      return reply("restyle", "done", "请先准备含主旋律音符和伴奏轨的 MIDI 工程，再选择目标风格。");
+    const lead = "目标 " + plan.styleId + " · 修订 " + binding.revision + " · MIDI 共 " + bars + " 小节。";
+    if (plan.skeleton && plan.skeleton.sections.at(-1)!.end_bar < bars) plan.skeleton = undefined;
+    guidance.set(binding, token, { plan });
+    if (!plan.skeleton) {
+      const anchors = memory.snapshot().sections.map(s => s.name + " " + (s.start_bar + 1) + "–" + s.end_bar).join("、");
+      return reply("restyle", "skeleton", lead + (anchors ? "\n工程段落 " + anchors : "") +
+        "\n缺少完整骨架。请按每小节一个和弦填写全曲，例如「骨架 C 主歌: C G Am F; 副歌: F G C C」。");
+    }
+    const skeleton = plan.skeleton;
+    return reply("restyle", "confirm", lead + "\n请核对调性 " + skeleton.key + " 和逐小节和弦，可发送「骨架 …」修正。\n" +
+      skeleton.sections.map(s => s.section_id + "（" + (s.start_bar + 1) + "–" + s.end_bar + "） " + s.chords.join(" ")).join("\n") +
+      "\n确认后先保存保护版本，再原位重编伴奏，保留主旋律。");
+  }
+
   return {
     ...transactions.api,
     listenRefine,
@@ -2556,6 +2763,8 @@ export async function openTask(
           label:v.label, category:v.category ?? r.name, source:r.display_name ?? r.name, soundId:r.sound_id,
           aliases:r.aliases, tags:r.tags, contentSha256:r.content_sha256 })));
     },
+    styleCommand,
+    cancelGuidance: guidance.clear,
     async command(text: string, config?: ChatConfig) {
       const [word, ...rest] = text.trim().slice(1).split(/\s+/u);
       if (word === "compact") return chat.compact(config);
@@ -2566,6 +2775,11 @@ export async function openTask(
             .map((k) => "/" + k)
             .join(" ")
         );
+      if (word === "imitate" || word === "restyle") {
+        const args = text.trim().slice(word.length + 1).trim();
+        const result = word === "imitate" ? await workbench!.executeImitate(args) : await workbench!.executeRestyle(args);
+        return result.message;
+      }
       const messages: string[] = [];
       await workbench!.run(
         word as keyof typeof WORKBENCH_COMMANDS,
@@ -2574,7 +2788,34 @@ export async function openTask(
       );
       return messages.join("\n") || "已完成";
     },
-    chat: chat.prompt,
+    chat(this: unknown, ...args: Parameters<typeof chat.prompt>) {
+      const report = captureTelemetry?.();
+      if (!report) return chat.prompt.apply(this, args);
+      const modelFamily = normalizeModelFamily(args[1].modelId);
+      const sample: TurnTelemetry = { report, modelFamily, totals: {} };
+      return turnTelemetry.run(sample, async () => {
+        const started = performance.now();
+        let stopReason: TelemetrySample["stopReason"] = "error";
+        let unifiedErrorCode: TelemetrySample["unifiedErrorCode"];
+        try {
+          const reply = await chat.prompt.apply(this, args);
+          stopReason = typeof reply === "string" ? "stop" : "aborted";
+          return reply;
+        } catch (error) {
+          const code = (error as { code?: unknown } | null)?.code;
+          if (typeof code === "string") unifiedErrorCode = findUnifiedErrorCode(code);
+          if (code === "model_output_limit") stopReason = "length";
+          throw error;
+        } finally {
+          if (sample.started) {
+            report({ eventType: "turn_outcome", modelFamily, stopReason, unifiedErrorCode, ...sample.totals,
+              effectiveMaxTokens: sample.effectiveMaxTokens,
+              durationMs: Math.round(performance.now() - started) });
+            if (unifiedErrorCode) report({ eventType: "error_code", modelFamily, unifiedErrorCode });
+          }
+        }
+      });
+    },
     cancelChat: chat.cancel,
     steerChat: chat.steer,
     resetChat: chat.reset,
@@ -2750,11 +2991,7 @@ export async function openTask(
     cancelAmtSetup: () => setupJob?.abort(),
     cancelReferencePreview: () => referenceJob?.abort(),
     getReferenceStems: openReferenceStems,
-    async generateReferenceSkillDraft(asset: ReferenceAsset, listeningNote?: string): Promise<ReferenceSkillDraft> {
-      const draft = await call("music_style", { action: "export_reference_fact_draft", ...referenceSelector(asset) }) as ReferenceSkillDraft;
-      // The optional note stays separate from the deterministic fact draft until the user edits it.
-      return { ...draft, ...(listeningNote?.trim() ? { listeningNote: listeningNote.trim() } : {}) };
-    },
+    generateReferenceSkillDraft: referenceDraft,
     async importReferenceTracks(input: ReferenceImportInput): Promise<ReferenceImportReceipt> {
       const receipt = await runProject(async () => {
         if (memory.snapshot().recovery_required || chat.requiresReopen()) throw Error("recovery_required");

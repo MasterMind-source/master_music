@@ -23,8 +23,8 @@ function configure(app) {
   app.commandLine.appendSwitch("disable-font-subpixel-positioning");
   app.commandLine.appendSwitch("lang", "zh-CN");
   Date.now = () => clock + elapsed;
-  // Seed the single, disposable task before the first backend request. Opening
-  // a second task through the example picker would also start a second engine.
+  // Seed the disposable project before the first backend request so every
+  // capture uses the normal workspace and the same engine session.
   let task;
   const handle = ipcMain.handle.bind(ipcMain);
   ipcMain.handle = (channel, handler) => {
@@ -111,7 +111,9 @@ async function capture({ app, win, js, resizeWindow }) {
     .studio .track-headers { width: 264px; }
     .studio .track-header .preset-pill { max-width: 156px; }
     .studio:has(.mixer-panel) .arranger, .studio .arranger:has(.piano-roll) { gap: 5px; padding-block: 5px; }
-    .studio .mixer-panel { flex-basis: 327px; }
+    .studio .mixer-panel { flex-basis: 344px; }
+    .studio .mixer-channel:not([data-open]) { flex-basis: 178px; }
+    .studio .channel-detail { max-height: 270px; }
     .studio .mixer-channel { row-gap: 2px; }
     .studio .mixer-channel .mixer-buttons { flex-wrap: wrap; }
     .studio .mixer-buttons button.preset-pill { flex: 0 0 100%; }
@@ -136,6 +138,12 @@ async function capture({ app, win, js, resizeWindow }) {
   const select = selector => press(query(selector));
   const click = label => press(`[...document.querySelectorAll('button')].find(
     el => el.textContent.trim() === ${JSON.stringify(label)} && el.getClientRects().length && !el.closest('details:not([open])'))`);
+  const settings = "dialog.model-settings[open]";
+  const themeOptions = settings + " #theme-popover:popover-open";
+  const telemetry = '[data-testid="telemetry-settings"]';
+  const telemetryToggle = telemetry + ' [data-testid="telemetry-toggle"]';
+  const otherFunctions = 'select[aria-label="其他功能"]';
+  const styleGuide = '[aria-label="创作引导"]';
   const setInput = (expression, value) => js(`(() => {
     const el = ${expression};
     Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value').set.call(el, ${JSON.stringify(value)});
@@ -155,10 +163,10 @@ async function capture({ app, win, js, resizeWindow }) {
   };
   // Check the actual controls, not just text present below a scroll fold.
   const visible = {
-    "01-workspace": ".track-header, .project-result-bar .version-chip, .user-turn p",
-    "02-provider": "dialog.provider-page[open] [aria-label=供应商名称]",
-    "03-connection": "dialog.provider-page[open] .connection-inputs:not(.provider-advanced *) input",
-    "04-model-test": "dialog.provider-page[open] .provider-model-parameters select, .provider-footer .test-provider",
+    "01-workspace": ".track-header, .project-result-bar .version-chip, .user-turn p, .work header .edit-song, .work header [aria-label=版本历史], .corner-control",
+    "02-provider": "dialog.provider-page[open] [aria-label=供应商名称], dialog.provider-page[open] .test-provider",
+    "03-connection": "dialog.provider-page[open] :is([aria-label='Base URL'], [aria-label='API Key'], [aria-label='Model ID'])",
+    "04-model-test": "dialog.provider-page[open] .provider-model-parameters select, dialog.provider-page[open] .test-provider",
     "05-direct": ".project-result-bar .version-chip, .creation-mode-pill",
     "06-guided": ".assistant [aria-live], .creation-mode-pill",
     "07-blueprint": "dialog.blueprint-dialog[open] .blueprint-fields :is(input, select), dialog.blueprint-dialog[open] footer button",
@@ -167,6 +175,9 @@ async function capture({ app, win, js, resizeWindow }) {
     "10-refine": ".transcript-content > div:nth-child(n+3) .user-turn p, .transcript-content > div:nth-child(4) .activity-details summary, .transcript-content > div:nth-child(4) .project-result-bar .version-chip",
     "11-export": "dialog.export-dialog[open] .export-format-buttons button, dialog.export-dialog[open] .export-format-buttons select",
     "12-ai-mix": ".mix-dialog textarea, .mix-dialog button",
+    "13-other-functions": `${otherFunctions}, ${styleGuide} strong, ${styleGuide} button`,
+    "14-appearance": `${themeOptions} button, ${settings} .theme-trigger, ${settings} .shortcut-settings h3`,
+    "15-telemetry": `${telemetryToggle}, ${telemetry} h3, ${telemetry} p`,
   };
   const shot = async (name, ready) => {
     console.log("Capturing", name);
@@ -184,6 +195,7 @@ async function capture({ app, win, js, resizeWindow }) {
         text: [...el.childNodes].filter(node => node.nodeType === Node.TEXT_NODE).map(node => node.textContent),
         attributes: [...el.attributes].map(attr => [attr.name, attr.value]),
         value: el.matches('input, textarea, select') ? el.value : undefined,
+        checked: el.matches('input[type=checkbox]') ? el.checked : undefined,
       })),
     }))()`);
     // Wait for the ResizeObserver, canvas paints and any transcript scrolling.
@@ -228,12 +240,33 @@ async function capture({ app, win, js, resizeWindow }) {
 
   await style();
   await wait("!!document.querySelector('.edit-song:enabled')");
+  assert.deepEqual(await js(`[
+    window.desktop.showOfflineExample,
+    document.querySelectorAll('.open-example').length,
+    getComputedStyle(document.querySelector('.desktop-shell > .window-bar')).display,
+  ]`), [false, 0, "contents"]);
+  await select("#project-sidebar .sidebar-footer [aria-haspopup=dialog]");
+  await wait(`!!${query(settings + " .settings-sections")}`);
+  await click("外观与快捷键");
+  await select(settings + " .theme-trigger");
+  await shot("14-appearance", `!!${query(themeOptions + " [data-palette=light][aria-pressed=true]")} &&
+    ${query(settings + " .shortcut-settings")}?.innerText.includes('Alt+← / →')`);
+  await js(`${query(themeOptions)}.hidePopover()`);
+  await click("对话偏好");
+  await wait(`!!${query(telemetryToggle + ":enabled")}`);
+  await js(`${query(telemetry)}.scrollIntoView({block:'center'})`);
+  await shot("15-telemetry", `!!${query(telemetryToggle + ":enabled:not(:checked)")}`);
+  await select(settings + " .settings-close");
+  await wait(`!${query(settings)}`);
   await select(".model-trigger[aria-label=配置模型]");
   const providerPage = "dialog.provider-page[open]";
   const field = name => `(document.querySelector('${providerPage} [aria-label=' + JSON.stringify(${JSON.stringify(name)}) + ']') || [...document.querySelectorAll('${providerPage} label')].find(label =>
     label.textContent.replace(/\\*/g, '').trim() === ${JSON.stringify(name)})?.querySelector('input'))`;
+  // Use the reserved demo host for the empty form as well as the filled example.
+  await wait(`!!${field("Base URL")}`);
+  await js(`${field("Base URL")}.placeholder = "https://api.example.invalid/v1"`);
   await shot("02-provider", `!!document.querySelector('${providerPage}:modal') &&
-    !document.querySelector('${providerPage} [aria-label=供应商预设]') &&
+    !!document.querySelector('${providerPage} .test-provider:disabled') &&
     document.querySelector('${providerPage} .provider-advanced').open === false`);
   await setInput(field("供应商名称"), "OpenAI");
   await setInput(field("Base URL"), "https://api.example.invalid/v1");
@@ -348,6 +381,13 @@ async function capture({ app, win, js, resizeWindow }) {
       !!document.querySelector('.project-result-bar .listen-controls button:enabled')`);
     await select("[aria-label=展开或收起编曲台]");
     const tracks = "document.querySelectorAll('.track-header').length";
+    // Keep the sidebar visible and make room for the overview beside the 264px track headers.
+    const splitter = query('[aria-label="调整编曲台宽度"]');
+    await wait(`!!${splitter}`);
+    for (let step = 0; step < 3; step++) {
+      await js(`${splitter}.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }))`);
+      await js(frames);
+    }
     await wait(`${tracks} === 8 && document.querySelector('.song-overview canvas')?.width > 400`);
     await click("全曲范围");
     await click("缩放全曲");
@@ -378,6 +418,15 @@ async function capture({ app, win, js, resizeWindow }) {
       article.scrollTop += first.getBoundingClientRect().top - article.getBoundingClientRect().top - 15;
     })()`);
     await shot("10-refine", "document.querySelectorAll('.user-turn').length === 4 && [...document.querySelectorAll('.activity-details')].at(-1).innerText.includes('工程已保存')");
+    await wait(`!!${query(otherFunctions + ":enabled")}`);
+    assert.deepEqual(await js(`Array.from(${query(otherFunctions)}.options).slice(1).map(option => option.text)`),
+      ["借鉴风格写新歌", "保留旋律换风格", "参考音频扒谱与分析"]);
+    // The native select popup is outside capturePage. Show the selected workflow in the composer.
+    await change(otherFunctions, "restyle");
+    await shot("13-other-functions", `${query(styleGuide + " strong")}?.textContent === '保留旋律换风格' &&
+      ${query(styleGuide)}.innerText.includes('输入目标风格')`);
+    await click("取消引导");
+    await wait(`!${query(styleGuide)}`);
     await select("[aria-label=展开或收起编曲台]");
     await click("专注编曲");
     await select("[aria-label=展开或收起侧栏][aria-expanded=true]");
@@ -393,10 +442,15 @@ async function capture({ app, win, js, resizeWindow }) {
     await wait("!!document.querySelector('.piano-roll')");
     await select(".piano-roll details summary");
     for (let i = 1; i <= 3; i++) await select(`[aria-label=音符列表] > div:nth-child(${i}) input[type=checkbox]`);
+    // Collapsing the values table unmounts its checkboxes. Verify the same selection in the batch summary.
+    await wait("document.querySelectorAll('[aria-label=音符列表] input:checked').length === 3");
+    const selection = await js("document.querySelector('.piano-roll .batch > span').innerText");
+    assert.match(selection, /力度/);
     await select(".piano-roll details summary");
     await input("[aria-label=卷帘水平缩放]", 44);
-    await shot("08-piano-roll", `document.querySelectorAll('[aria-label=音符列表] input:checked').length === 3 &&
-      document.querySelector('[aria-label=音符网格]').width > 1000 && document.querySelector('.batch').innerText.includes('力度')`);
+    await shot("08-piano-roll", `!document.querySelector('.piano-roll details').open &&
+      document.querySelector('[aria-label=音符网格]').width > 1000 &&
+      document.querySelector('.piano-roll .batch > span').innerText === ${JSON.stringify(selection)}`);
     await select("[aria-label=关闭钢琴卷帘]");
     await select(".track-name");
 
@@ -412,17 +466,21 @@ async function capture({ app, win, js, resizeWindow }) {
     `);
     // Track count can settle before the last send update reaches React.
     const revision = (await summary()).revision;
-    await wait(`${tracks} === 5 && document.querySelector('[data-mixer-trigger] + small')?.innerText.startsWith('工程 r${revision} ·')`);
+    await wait(`${tracks} === 5 && document.querySelector('.bar .history-controls')?.title === '工程 r${revision}'`);
     await click("调音台");
-    await select('.fx-add[aria-label="晚风 · 长笛 FX"]');
-    await input('.mix-fx-editor [aria-label="高通 Hz"]', 120);
+    // Only one inspector opens at a time. Show the whole chain alongside the master meter.
+    await select('[data-testid="mixer-select-master"]');
+    const addMasterFx = '.fx-add[aria-label="Master FX"]';
+    await select(addMasterFx);
+    await click("6 段 EQ");
+    await input('.mix-fx-editor [aria-label="高通 Hz"]', 30);
     await click("插入效果");
     await wait("!!document.querySelector('[data-effect=eq]')");
-    await select('.fx-add[aria-label="潮汐 · 指弹贝斯 FX"]');
+    await select(addMasterFx);
     await click("压缩器");
     await click("插入效果");
     await wait("!!document.querySelector('[data-effect=compressor]')");
-    await select('.fx-add[aria-label="Master FX"]');
+    await select(addMasterFx);
     await click("限幅器");
     await input('.mix-fx-editor [aria-label="上限 dB"]', -1.5);
     await click("插入效果");

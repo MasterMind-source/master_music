@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ExportDiagnostics } from "./run-panel";
 import { SoundLibrarySettings } from "./sound-library-settings";
-import type { AmtStatus, SkillDetail, SkillMode, SkillSummary } from "./desktop-types";
+import type { AmtStatus, SkillDetail, SkillMode, SkillSummary, Theme } from "./desktop-types";
 import {
   filterSkills,
   skillCategoryFilters,
@@ -11,19 +11,47 @@ import {
   type SkillScopeFilter,
 } from "./skill-filter";
 import { Icon } from "./ui-icon";
+import { useTheme } from "./theme";
 import {
   REPLY_STYLES,
   resolveReplyStyle,
   type ReplyStyleId,
 } from "./reply-styles";
 
-export type SettingsTab = "models" | "sounds" | "skills" | "general";
+export type SettingsTab = "models" | "sounds" | "skills" | "general" | "appearance";
 export const tabLabels = {
   models: "模型连接",
   sounds: "音源库",
   skills: "技能",
   general: "对话偏好",
+  appearance: "外观与快捷键",
 };
+
+const themes: Record<Theme, string> = { light: "极简", dark: "深炭", eyecare: "暖纸", neon: "霓虹" };
+
+function ThemePicker() {
+  const theme = useTheme();
+  const label = themes[theme] ?? themes.light;
+  const popover = useRef<HTMLDivElement>(null);
+  return <div className="theme-menu">
+    <button type="button" className="theme-trigger" popoverTarget="theme-popover"
+      aria-label={`外观主题：${label}`} title="切换外观主题">
+      <span>{label}</span>
+      <Icon name="down" size={11}/>
+    </button>
+    <div id="theme-popover" ref={popover} popover="auto" className="theme-picker" role="group" aria-label="外观主题">
+      {(Object.keys(themes) as Theme[]).map(key =>
+        <button key={key} type="button" data-palette={key} aria-pressed={theme === key}
+          onClick={() => {
+            popover.current?.hidePopover?.();
+            void window.desktop.setTheme(key).catch(() => window.alert("主题未保存，请检查应用目录。"));
+          }}>
+          <span>{themes[key]}</span>
+          {theme === key && <Icon name="check" size={13}/>}
+        </button>)}
+    </div>
+  </div>;
+}
 
 export type PreferencesProps = {
   autoListen: boolean;
@@ -189,7 +217,18 @@ export function ResourceSettings({
   setNotifyDesktop,
   style,
   setStyle,
-}: PreferencesProps & { tab: SettingsTab; id: string }) {
+  telemetryEnabled,
+  telemetrySaving,
+  telemetryError,
+  updateTelemetry,
+}: PreferencesProps & {
+  tab: SettingsTab;
+  id: string;
+  telemetryEnabled: boolean | undefined;
+  telemetrySaving: boolean;
+  telemetryError: string;
+  updateTelemetry: (enabled: boolean) => Promise<void>;
+}) {
   const [error, report] = useState("");
   const [query, setQuery] = useState("");
   const [categoryFilter, setCategoryFilter] = useState<SkillCategoryFilter>("all");
@@ -529,6 +568,72 @@ export function ResourceSettings({
 
   return (
     <section className="settings-pane">
+      {tab === "appearance" && (
+        <section aria-label="外观与快捷键">
+          <div className="appearance-theme">
+            <h3>外观主题</h3>
+            <ThemePicker/>
+          </div>
+          <section className="shortcut-settings" aria-labelledby="shortcuts-title">
+            <h3 id="shortcuts-title">键盘快捷键</h3>
+            <h4>对话</h4>
+            <dl>
+              <dt>
+                <kbd>Enter</kbd> / <kbd>Shift+Enter</kbd>
+              </dt>
+              <dd>发送 / 换行</dd>
+              <dt><kbd>Alt+↑</kbd></dt>
+              <dd>从输入框编辑最后一条待发送消息</dd>
+              <dt><kbd>↑ / ↓</kbd></dt>
+              <dd>浏览历史输入，Esc 恢复草稿</dd>
+              <dt>
+                <kbd>Esc</kbd>
+              </dt>
+              <dd>关闭菜单、取消编辑或暂停生成</dd>
+              <dt>
+                <kbd>Ctrl/⌘+K</kbd>
+              </dt>
+              <dd>搜索对话</dd>
+              <dt><kbd>Ctrl/⌘+N</kbd></dt><dd>新建工程</dd>
+              <dt><kbd>Ctrl/⌘+B</kbd></dt><dd>展开或收起侧栏</dd>
+              <dt><kbd>Ctrl/⌘+Shift+E</kbd></dt><dd>展开或收起编曲台</dd>
+              <dt><kbd>Alt+← / →</kbd></dt><dd>返回上一个或前往下一个对话</dd>
+              <dt><kbd>Ctrl/⌘+,</kbd></dt><dd>设置</dd>
+              <dt>
+                <kbd>Ctrl/⌘+/</kbd>
+              </dt>
+              <dd>快捷键</dd>
+            </dl>
+            <h4>编曲与钢琴卷帘</h4>
+            <dl>
+              <dt>
+                <kbd>Space</kbd>
+              </dt>
+              <dd>播放 / 停止</dd>
+              <dt>
+                <kbd>V</kbd> / <kbd>B</kbd>
+              </dt>
+              <dd>选择 / 铅笔</dd>
+              <dt>
+                <kbd>Ctrl/⌘+D</kbd>
+              </dt>
+              <dd>复制片段 / 音符</dd>
+              <dt>
+                <kbd>Ctrl/⌘+Z</kbd>
+              </dt>
+              <dd>撤回上一步</dd>
+              <dt>
+                <kbd>Ctrl/⌘+Shift+Z</kbd> / <kbd>Ctrl/⌘+Y</kbd>
+              </dt>
+              <dd>前进到下一步</dd>
+              <dt>
+                <kbd>Delete</kbd>
+              </dt>
+              <dd>删除选中项</dd>
+            </dl>
+          </section>
+        </section>
+      )}
       {tab === "general" && (
         <>
           <h3>回复风格</h3>
@@ -593,6 +698,19 @@ export function ResourceSettings({
           <p>
             长程编曲或扒谱任务成功完成时触发轻提示音，并在窗口未聚焦时发送系统通知；暂停、失败或恢复历史时不会重复打扰。
           </p>
+          <section aria-labelledby="telemetry-title" data-testid="telemetry-settings">
+            <h3 id="telemetry-title">隐私与匿名诊断上报</h3>
+            <label className="ptc-setting">
+              <input type="checkbox" role="switch" data-testid="telemetry-toggle"
+                aria-label="匿名诊断上报" aria-describedby="telemetry-summary telemetry-privacy"
+                checked={telemetryEnabled === true} disabled={telemetryEnabled === undefined || telemetrySaving}
+                onChange={event => void updateTelemetry(event.target.checked)} />
+              匿名诊断上报
+            </label>
+            <p id="telemetry-summary">默认关闭。开启后上报应用版本、系统与架构、模型系列、事件类型与时间、工作流类型、错误代码、结束原因、耗时、字节数和令牌数。</p>
+            <p id="telemetry-privacy">提示词、API 密钥、本地路径、音频、音符或 MIDI、工具参数原文、自定义服务地址和模型名称始终不会上传。</p>
+            {telemetryError && <p className="settings-error" role="alert">{telemetryError}</p>}
+          </section>
           <h3>本地音频扒谱</h3>
           <section className="amt-status-card" aria-label="本地音频扒谱状态">
             <div className="amt-status-head">

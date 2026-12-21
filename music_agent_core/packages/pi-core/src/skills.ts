@@ -10,7 +10,7 @@ export type * from "./skill-types.d.ts";
 type Preferences = { version: 2; migratedLegacy?: boolean; modes: Record<string, SkillMode> };
 type ProjectState = { version: 2; modes: Record<string, SkillMode>; pins: string[] };
 
-const bodyHash = (body: string) => createHash("sha256").update(body).digest("hex");
+const bodyHash = (body: string | Buffer) => createHash("sha256").update(body).digest("hex");
 const authorizationKey = (source: SkillSource, id: string, hash: string) => [source, id, hash].join(":");
 const validKey = /^(builtin|user|project):[a-z0-9][a-z0-9-]{0,63}:[a-f0-9]{64}$/u;
 
@@ -57,7 +57,27 @@ const loadBytes = 8 * 1024;
 const bytes = Buffer.byteLength;
 const midiReference = (skill: { source: SkillSource; id: string }) =>
   skill.source === "project" && /^midi-reference-[a-f0-9]{20}$/.test(skill.id);
-const integral = (skill: SkillDetail) => skill.source === "builtin" || midiReference(skill);
+const audioReference = (skill: { source: SkillSource; id: string }) =>
+  skill.source === "project" && /^audio-reference-[a-f0-9]{20}$/.test(skill.id);
+const projectReference = (skill: { source: SkillSource; id: string }) => midiReference(skill) || audioReference(skill);
+
+export type GeneratedReferenceSkillDraft = SaveUserSkillInput & { readonly bodySha256: string };
+/** Keep this receipt in the host for the reference action that created it. */
+export type ReferenceSkillGrant = Readonly<{ id: string; actionId: string; bodySha256: string }>;
+export type TurnReferenceSkills = Readonly<{
+  /** Skill IDs explicitly requested by the user or selected for this turn's task intent. */
+  selectedIds?: readonly string[];
+  /** The host supplies a fresh action ID for each reference generation. */
+  generation?: Readonly<{ actionId: string; grants: readonly ReferenceSkillGrant[] }>;
+}>;
+type ReferenceFile = { file: string; version: string; size: number };
+const referenceFiles = new WeakMap<SkillDetail, ReferenceFile & { disabled: boolean }>();
+const issuedGrants = new WeakMap<ReferenceSkillGrant, ReferenceFile>();
+
+function fileVersion(info: { dev: bigint; ino: bigint; ctimeNs: bigint }) {
+  return [info.dev, info.ino, info.ctimeNs].join(":");
+}
+
 export type SkillDigest = { offset: number; length: number; sha256: string };
 export function verifySkillContext(context: string, digests: readonly SkillDigest[]) {
   for (const { offset, length, sha256 } of digests)
@@ -125,13 +145,19 @@ function json(file: string): unknown {
   }
 }
 
-function writeAtomic(directory: string, name: string, data: string) {
+function writeAtomic(directory: string, name: string, data: string, captureVersion = false) {
   checkedDirectory(directory, true);
   checkedFile(join(directory, name));
   const temporary = join(directory, "." + randomUUID());
   try {
-    writeFileSync(temporary, data, { flag: "wx", mode: 0o600 });
-    renameSync(temporary, join(directory, name));
+    const fd = openSync(temporary, "wx", 0o600);
+    try {
+      writeFileSync(fd, data);
+      renameSync(temporary, join(directory, name));
+      if (captureVersion) return fileVersion(fstatSync(fd, { bigint: true })) + ":" + bodyHash(data);
+    } finally {
+      closeSync(fd);
+    }
   } finally {
     rmSync(temporary, { force: true });
   }
@@ -152,7 +178,8 @@ function readSkills(root: string, strict = false) {
       if (!checkedFile(file)) return [];
       const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       try {
-        if (!fstatSync(fd).isFile()) return [];
+        const info = fstatSync(fd, { bigint: true });
+        if (!info.isFile() || info.nlink !== 1n) throw Error("无效技能文件");
         const buffer = Buffer.alloc(fileBytes + 1);
         let size = 0;
         while (size < buffer.length) {
@@ -161,8 +188,16 @@ function readSkills(root: string, strict = false) {
           size += count;
         }
         if (size > fileBytes) return [];
-        const markdown = new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, size));
-        return [{ directory: entry.name, skill: parseSkill(markdown, entry.name), markdown }];
+        const content = buffer.subarray(0, size);
+        const markdown = new TextDecoder("utf-8", { fatal: true }).decode(content);
+        const skill = parseSkill(markdown, entry.name);
+        let referenceFile: ReferenceFile | undefined;
+        if (projectReference({ source: "project", id: skill.id })) {
+          const version = fileVersion(info);
+          if (version !== fileVersion(fstatSync(fd, { bigint: true }))) throw Error("技能已变更，请重新审核");
+          referenceFile = { file: resolve(file), version: version + ":" + bodyHash(content), size };
+        }
+        return [{ directory: entry.name, skill, markdown, referenceFile }];
       } finally {
         closeSync(fd);
       }
@@ -176,13 +211,14 @@ function readSkills(root: string, strict = false) {
 const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 const summary = ({ body: _body, ...skill }: SkillDetail): SkillSummary => skill;
 
-export function createSkillStore(builtin: string, projectWorkspaceRoot: string, user = process.env.MASTER_MUSIC_SKILLS_DIR || join(hostHome, ".master-music", "skills")): SkillStore {
+export function createSkillStore(builtin: string, projectWorkspaceRoot: string, user = process.env.MASTER_MUSIC_SKILLS_DIR || join(hostHome, ".master-music", "skills")):
+  SkillStore & { saveGeneratedReference(draft: GeneratedReferenceSkillDraft, actionId: string): ReferenceSkillGrant } {
   for (const directory of [builtin, projectWorkspaceRoot, user]) checkTraversal(directory);
   const project = join(projectWorkspaceRoot, "skills");
   function layers() {
     const entries = (directory: string, source: SkillSource) => readSkills(directory)
       .filter(({ directory, skill }) => directory === skill.id)
-      .map(({ skill }) => [skill.id, { ...skill, source, bodySha256: bodyHash(skill.body) }] as const);
+      .map(({ skill, referenceFile }) => [skill.id, { ...skill, source, bodySha256: bodyHash(skill.body), referenceFile }] as const);
     const builtins = new Map(entries(builtin, "builtin"));
     const globals = new Map([...builtins, ...entries(user, "user")]);
     return { builtins, globals, all: new Map([...globals, ...entries(project, "project")]) };
@@ -210,13 +246,17 @@ export function createSkillStore(builtin: string, projectWorkspaceRoot: string, 
     const { modes } = preferences();
     const state = projectState();
     const { builtins, all } = layers();
-    return [...all.values()].sort((a, b) => compare(a.id, b.id)).map(skill => ({
-      ...skill,
-      overriddenBuiltin: skill.source !== "builtin" && builtins.has(skill.id),
-      mode: (skill.source === "project" ? state.modes[key(skill)] : modes[key(skill)]) ??
-        (skill.source === "project" ? "off" : "auto"),
-      projectPinned: state.pins.includes(key(skill)),
-    }));
+    return [...all.values()].sort((a, b) => compare(a.id, b.id)).map(({ referenceFile, ...skill }) => {
+      const mode = skill.source === "project" ? state.modes[key(skill)] : modes[key(skill)];
+      const detail: SkillDetail = {
+        ...skill,
+        overriddenBuiltin: skill.source !== "builtin" && builtins.has(skill.id),
+        mode: mode ?? (skill.source === "project" ? "off" : "auto"),
+        projectPinned: state.pins.includes(key(skill)),
+      };
+      if (skill.source === "project" && referenceFile) referenceFiles.set(detail, { ...referenceFile, disabled: mode === "off" });
+      return detail;
+    });
   }
   function list() {
     return details().map(summary);
@@ -226,7 +266,7 @@ export function createSkillStore(builtin: string, projectWorkspaceRoot: string, 
     if (!skill) throw Error("技能不存在");
     return skill;
   }
-  function save(input: unknown, source: "user" | "project") {
+  function save(input: unknown, source: "user" | "project", captureVersion = false) {
     const { body, ...metadata } = validate(input);
     const markdown = ["---", ...Object.entries(metadata).map(([key, value]) => key + ": " + JSON.stringify(value)), "---", body].join("\n");
     if (midiReference({ source, id: metadata.id }) && bytes(markdown) > loadBytes)
@@ -241,11 +281,26 @@ export function createSkillStore(builtin: string, projectWorkspaceRoot: string, 
       if (removed) writeAtomic(user, "preferences.json", JSON.stringify(prefs));
       clearProjectAuthorization(metadata.id, source);
     }
-    writeAtomic(directory, "SKILL.md", markdown);
-    return source === "project" ? get(metadata.id) : {
+    const version = writeAtomic(directory, "SKILL.md", markdown, captureVersion);
+    const detail = source === "project" ? get(metadata.id) : {
       ...metadata, body, bodySha256: bodyHash(body), source, mode: "auto" as const, projectPinned: false,
       overriddenBuiltin: layers().builtins.has(metadata.id),
     };
+    return { detail, version };
+  }
+  /** Pass the original generator output and the action ID captured when generation started. */
+  function saveGeneratedReference(draft: GeneratedReferenceSkillDraft, actionId: string): ReferenceSkillGrant {
+    const input = validate(draft);
+    const expected = draft.bodySha256;
+    if (typeof actionId !== "string" || !actionId.trim() || !projectReference({ source: "project", id: input.id }))
+      throw Error("invalid_reference_skill_generation");
+    if (bodyHash(input.body) !== expected) throw Error("skill_digest_mismatch");
+    const { detail, version } = save(input, "project", true);
+    const published = referenceFiles.get(detail);
+    if (!published || published.version !== version || detail.bodySha256 !== expected) throw Error("skill_digest_mismatch");
+    const grant = Object.freeze({ id: detail.id, actionId, bodySha256: expected });
+    issuedGrants.set(grant, published);
+    return grant;
   }
   function clearProjectAuthorization(id: string, source: SkillSource = "project") {
     const state = projectState();
@@ -265,7 +320,7 @@ export function createSkillStore(builtin: string, projectWorkspaceRoot: string, 
     }
     rmSync(file);
   }
-  const saveUser = (input: unknown) => save(input, "user");
+  const saveUser = (input: unknown) => save(input, "user").detail;
   function authorize(id: unknown, expected?: unknown) {
     const skill = get(id);
     if (expected !== undefined && (!expected || typeof expected !== "object" ||
@@ -331,7 +386,7 @@ export function createSkillStore(builtin: string, projectWorkspaceRoot: string, 
     return { migrated, skills: list() };
   }
   return { details, list, get, saveUser, deleteUser: id => drop(id, "user"),
-    saveProject: input => save(input, "project"), deleteProject: id => drop(id, "project"),
+    saveProject: input => save(input, "project").detail, saveGeneratedReference, deleteProject: id => drop(id, "project"),
     setMode, setProjectPinned, migrateLegacy };
 }
 
@@ -393,15 +448,36 @@ export function truncateSkillText(text: string, limit: number) {
   return buffer.toString("utf8", 0, end);
 }
 
-export function createTurnSkills(details: readonly SkillDetail[], text: string, legacy: readonly { name: string; body: string }[] = []) {
+export function createTurnSkills(details: readonly SkillDetail[], text: string,
+  legacy: readonly { name: string; body: string }[] = [], reference?: TurnReferenceSkills) {
   const skills = [...details].sort((a, b) => compare(a.id, b.id));
-  const eligible = new Map(skills.filter(skill => skill.mode !== "off").map(skill => [skill.id, skill]));
   const mentions = new Set([...text.matchAll(/(?<![a-zA-Z0-9_$-])\$([a-z0-9][a-z0-9-]{0,63})(?![a-zA-Z0-9_-])/gu)].map(match => match[1]));
+  const selectedIds = new Set(reference?.selectedIds);
+  const requested = (skill: SkillDetail) => mentions.has(skill.id) || (projectReference(skill) && selectedIds.has(skill.id));
+  const granted = new Set<string>();
+  const generation = reference?.generation;
+  const grants = new Map((generation?.grants ?? []).filter(grant => grant.actionId === generation?.actionId)
+    .map(grant => [grant.id, grant]));
+  const eligible = new Map<string, SkillDetail>();
+  for (const skill of skills) {
+    if (skill.mode === "off" && projectReference(skill) && requested(skill)) {
+      const grant = grants.get(skill.id);
+      const issued = grant && issuedGrants.get(grant);
+      const current = referenceFiles.get(skill);
+      if (issued && current && !current.disabled && current.file === issued.file && current.version === issued.version &&
+          grant.bodySha256 === skill.bodySha256) granted.add(skill.id);
+    }
+    if (skill.mode !== "off" || granted.has(skill.id)) eligible.set(skill.id, skill);
+  }
+  const integral = (skill: SkillDetail) => skill.source === "builtin" || midiReference(skill) || granted.has(skill.id);
+  const fitsMidiLimit = (skill: SkillDetail) =>
+    !midiReference(skill) || (referenceFiles.get(skill)?.size ?? bytes(skill.body)) <= loadBytes;
   const refs = new Map<string, TurnSkillRef>();
   const explicit = new Set<string>();
   const digests: SkillDigest[] = [];
   const loadDigests = new Map<string, string>();
   const warnings: string[] = [];
+  let warningBytes = 0;
   let remaining = disclosureBytes;
   let context = "";
   function append(prefix: string, body: string, partial = true) {
@@ -415,29 +491,38 @@ export function createTurnSkills(details: readonly SkillDetail[], text: string, 
   }
   // Reserve space for complete MIDI evidence before clipping general pinned instructions.
   const ordered = [...eligible.values()].sort((a, b) =>
-    Number(midiReference(b)) - Number(midiReference(a)) || Number(mentions.has(b.id)) - Number(mentions.has(a.id)));
+    Number(midiReference(b)) - Number(midiReference(a)) || Number(requested(b)) - Number(requested(a)));
   for (const skill of ordered) {
     const pinned = skill.mode === "pinned" || skill.projectPinned;
-    if (!pinned && !mentions.has(skill.id)) continue;
+    const selected = requested(skill);
+    if (!selected && (!pinned || audioReference(skill))) continue;
     explicit.add(skill.id);
-    if (append((context ? "\n\n" : "") + "Music skill $" + skill.id + " (" + skill.name + ")\n", skill.body, !integral(skill))) {
-      refs.set(skill.id, { id: skill.id, name: skill.name, via: mentions.has(skill.id) ? "mention" : "pinned" });
+    if (fitsMidiLimit(skill) && append((context ? "\n\n" : "") + "Music skill $" + skill.id + " (" + skill.name + ")\n", skill.body, !integral(skill))) {
+      refs.set(skill.id, { id: skill.id, name: skill.name, via: selected ? "mention" : "pinned" });
       if (integral(skill)) digests.push({ offset: context.length - skill.body.length, length: skill.body.length, sha256: skill.bodySha256 });
-    } else if (integral(skill)) warnings.push("skill_budget_exhausted: $" + skill.id);
+    } else if (integral(skill)) {
+      const warning = "skill_budget_exhausted: $" + skill.id;
+      const size = bytes(warning) + 1;
+      if (warningBytes + size <= turnBytes - disclosureBytes - catalogBytes) {
+        warnings.push(warning);
+        warningBytes += size;
+      }
+    }
   }
   for (const skill of legacy.filter(item => !skills.some(skill => skill.name === item.name && skill.body === item.body)))
     append((context ? "\n\n" : "") + "Music skill (" + skill.name + ")\n", skill.body);
   remaining = catalogBytes;
   let catalog = false;
   for (const skill of eligible.values()) {
-    if (!skill.allow_implicit_invocation) continue;
+    if (projectReference(skill) || !skill.allow_implicit_invocation) continue;
     const prefix = catalog ? "\n" : (context ? "\n\n" : "") + "Available music skills (load with music_skill):\n";
     if (!append(prefix, "$" + skill.id + " | " + skill.name + " | " + skill.description, false)) break;
     catalog = true;
   }
   const loads = new Map<string, number>();
   verifySkillContext(context, digests);
-  let available = turnBytes - bytes(context);
+  // The TUI appends these warnings to the context it sends to Pi.
+  let available = turnBytes - bytes(context) - warningBytes;
   return {
     context, digests, warnings, loadDigests,
     verify(messages: readonly any[]) { verifySkillMessages(messages, context, digests, loadDigests); },
@@ -455,9 +540,10 @@ export function createTurnSkills(details: readonly SkillDetail[], text: string, 
       const { action, skill_id } = input as Record<string, unknown>;
       if (action !== "load" || !isId(skill_id) || Object.keys(input).length !== 2) throw Error("invalid_skill_request");
       const skill = eligible.get(skill_id);
-      if (!skill || (!skill.allow_implicit_invocation && !explicit.has(skill.id))) throw Error("skill_unavailable");
+      if (!skill || ((projectReference(skill) || !skill.allow_implicit_invocation) && !explicit.has(skill.id)))
+        throw Error("skill_unavailable");
       if (integral(skill)) {
-        if (bytes(skill.body) > Math.min(loadBytes, available)) throw Error("skill_budget_exhausted");
+        if (!fitsMidiLimit(skill) || bytes(skill.body) > Math.min(loadBytes, available)) throw Error("skill_budget_exhausted");
         if (bodyHash(skill.body) !== skill.bodySha256) throw Error("skill_digest_mismatch");
         loadDigests.set(callId, skill.bodySha256);
       }

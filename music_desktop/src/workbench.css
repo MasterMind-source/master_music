@@ -877,7 +877,7 @@ header span,
 }
 
 /* Codex-Style Composer */
-.work form {
+.work > form {
   position: relative;
   flex: none;
   width: min(var(--chat-width), calc(100% - 32px));
@@ -892,7 +892,7 @@ header span,
     box-shadow 0.14s ease;
 }
 
-.work form:focus-within {
+.work > form:focus-within {
   border-color: var(--ink-faint);
   box-shadow: 0 4px 20px var(--shadow-medium);
 }
@@ -1002,7 +1002,7 @@ header span,
   background: var(--accent-hover);
 }
 
-.work form p {
+.work > form p {
   color: var(--warn-ink);
   font-size: 12px;
   background: var(--warn-bg);
@@ -1016,7 +1016,7 @@ header span,
   gap: 8px;
 }
 
-.work form p button {
+.work > form p button {
   background: var(--bg-canvas);
   border: 1px solid var(--warn-border);
   color: var(--warn-ink);
@@ -2536,24 +2536,20 @@ header span,
   border-top: 1px solid var(--line);
 }
 
-.shortcuts-dialog {
-  width: min(420px, 90vw);
-  padding: 22px;
-  border: 1px solid var(--line-strong);
-  border-radius: 6px;
-  color: var(--ink);
-  box-shadow: 0 16px 48px var(--shadow-strong);
+.shortcut-settings {
+  border-top: 1px solid var(--line);
+  padding-top: 4px;
 }
 
-.shortcuts-dialog::backdrop { background: var(--backdrop); }
-.shortcuts-dialog h2 { margin-top: 0; }
-.shortcuts-dialog dl {
+.shortcut-settings h4 { margin: 14px 0 6px; }
+.shortcut-settings dl {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr);
   gap: 8px 14px;
+  margin: 0;
 }
-.shortcuts-dialog dd { margin: 0; }
-.shortcuts-dialog kbd {
+.shortcut-settings dd { margin: 0; }
+.shortcut-settings kbd {
   padding: 1px 4px;
   border: 1px solid var(--line);
   border-radius: 4px;

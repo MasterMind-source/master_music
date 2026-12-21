@@ -17,7 +17,7 @@ make tui
 ./scripts/music_tui.sh --list-tasks
 ```
 
-常用命令、参考曲读取与速度校准见[用户手册 · 终端与参考曲](../docs/USER_MANUAL.md#终端与参考曲)。设置 `NO_COLOR=1` 可关闭终端 Header 配色。
+常用命令、参考曲读取与速度校准见[用户手册 · 参考曲与终端命令](../docs/USER_MANUAL.md#参考曲与终端命令)。设置 `NO_COLOR=1` 可关闭终端 Header 配色。
 
 ## 测试
 

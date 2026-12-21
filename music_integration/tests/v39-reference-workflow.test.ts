@@ -3,6 +3,7 @@ import type { MidiReferenceBundle } from '../packages/core/midi-reference.js';
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -515,7 +516,8 @@ test('reference facts measure raw seconds on the supplied beat grid and remain c
   const draft = exportReferenceFactSkillDraft(learned);
   assert.deepEqual(exportReferenceFactSkillDraft(learned), draft);
   assert.ok(Buffer.byteLength(draft.markdown) <= 8192);
-  assert.match(draft.markdown, /category: custom\nallow_implicit_invocation: true/u);
+  assert.match(draft.markdown, /category: custom\nallow_implicit_invocation: false/u);
+  assert.equal(draft.bodySha256, createHash('sha256').update(draft.body).digest('hex'));
   const { fact_profile: _, ...legacy } = learned;
   assert.equal(validateReferenceBundle(legacy).manifest.bundle_id, legacy.manifest.bundle_id);
   assert.throws(() => validateReferenceBundle({ ...learned, fact_profile: { ...learned.fact_profile, schema_version: 99 } }), /invalid_reference_bundle/);

@@ -157,7 +157,7 @@ export function midiSkillDraft(bundle: MidiReferenceBundle) {
   const metadata = {
     id: 'midi-reference-' + manifest.source_sha256.slice(0, 20), name: 'MIDI reference facts',
     description: 'Measured MIDI events and bar harmony with calibrated beat positions.',
-    category: 'custom', allow_implicit_invocation: false,
+    category: 'custom' as const, allow_implicit_invocation: false,
   };
   const lines = [
     '# MIDI reference facts', '',
@@ -176,5 +176,5 @@ export function midiSkillDraft(bundle: MidiReferenceBundle) {
   const body = lines.join('\n') + '\n';
   const markdown = ['---', ...Object.entries(metadata).map(([k,v]) => k + ': ' + JSON.stringify(v)), '---', body].join('\n');
   if (Buffer.byteLength(markdown) > 8192) throw new IntegrationError('precondition', 'reference_fact_draft_size_limit');
-  return { ...metadata, body, markdown };
+  return { ...metadata, body, markdown, bodySha256: createHash('sha256').update(body).digest('hex') };
 }

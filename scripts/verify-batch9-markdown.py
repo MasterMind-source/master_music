@@ -21,14 +21,21 @@ from release_assets import FILES, VERSION, TAG
 
 ROOT = Path(__file__).resolve().parents[1]
 SHOWCASE = Path("examples/v024-showcase")
-DOCUMENTS = {
-    "README.md", "docs/README.md", "docs/USER_MANUAL.md", "docs/ARCHITECTURE.md",
-    "docs/DESIGN_PHILOSOPHY.md", "docs/PACKAGE_SOURCES.md", "music_desktop/README.md",
+MANUAL = "docs/USER_MANUAL.md"
+PRODUCT_GUIDES = {
+    MANUAL, "README.md", "docs/PACKAGE_SOURCES.md", "music_desktop/README.md",
+    "music_agent_core/README.md", "music_integration/README.md",
+}
+DOCUMENTS = PRODUCT_GUIDES | {
+    "docs/README.md", "docs/ARCHITECTURE.md", "docs/DESIGN_PHILOSOPHY.md",
     "contracts/README.md", str(SHOWCASE / "README.md"),
 }
+MANUAL_SHOTS = (
+    "workspace", "provider", "connection", "model-test", "direct", "guided",
+    "blueprint", "piano-roll", "mixer", "refine", "export", "ai-mix",
+)
 MARKDOWN = MarkdownIt("commonmark").enable("table")
-RELEASE_BASE = "https://github.com/MasterMind-source/master_music/releases/download/v0.2.7/"
-PACKAGE_VERSION = "0.2.7"
+RELEASE_BASE = f"https://github.com/MasterMind-source/master_music/releases/download/{TAG}/"
 
 
 class HTMLTargets(HTMLParser):
@@ -148,19 +155,19 @@ def verify_filenames():
     if '@electron-forge/maker-deb' not in forge or '@electron-forge/maker-zip' not in forge:
         raise ValueError("missing desktop packaging target")
     win_template = capture(r"^OutputBaseFilename=(.+)$", "music_desktop/installer/windows/master-music.iss")
-    win = win_template.replace("{#AppVersion}", PACKAGE_VERSION).replace("{#AppArchitecture}", "x64") + ".exe"
+    win = win_template.replace("{#AppVersion}", VERSION).replace("{#AppArchitecture}", "x64") + ".exe"
     mac_template = capture(r"path\.join\(output, `(Master-Music-[^`]+\.zip)`", "music_desktop/scripts/make.mjs")
-    mac = mac_template.replace("${version}", PACKAGE_VERSION).replace("${process.arch}", "arm64")
+    mac = mac_template.replace("${version}", VERSION).replace("${process.arch}", "arm64")
     lock = json.loads((desktop / "package-lock.json").read_text())
-    if not (package["version"] == lock["version"] == lock["packages"][""]["version"] == VERSION == PACKAGE_VERSION
+    if not (package["version"] == lock["version"] == lock["packages"][""]["version"] == VERSION
             and TAG == f"v{VERSION}" and RELEASE_BASE.endswith(f"/{TAG}/")):
         raise ValueError("release and desktop versions disagree")
 
     # Forge MakerDeb maps x64 to amd64; its default Debian revision is empty.
-    deb = f"{package['name']}_{PACKAGE_VERSION}_amd64.deb"
+    deb = f"{package['name']}_{VERSION}_amd64.deb"
     rpm_name = capture(r"const spec = `Name: ([^\n]+)", "music_desktop/scripts/make.mjs")
     rpm_release = capture(r"^Release: (\d+)%\{\?dist\}$", "music_desktop/scripts/make.mjs")
-    rpm = f"{rpm_name}-{PACKAGE_VERSION}-{rpm_release}.fc43.x86_64.rpm"
+    rpm = f"{rpm_name}-{VERSION}-{rpm_release}.fc43.x86_64.rpm"
     expected = {win, mac, deb, rpm}
     if FILES != dict(windows=win, macos=mac, debian=deb, fedora=rpm) or not all(name in ci for name in expected):
         raise ValueError("CI/release workflow filenames differ from installer outputs")
@@ -263,12 +270,29 @@ def check_navigation():
                                            "docs/DESIGN_PHILOSOPHY.md", str(SHOWCASE / "README.md"))}
     required.add(("image", "docs/assets/manual/01-workspace.png"))
     if not required <= homepage:
-        raise ValueError("missing v0.2.4 homepage navigation or workspace image")
+        raise ValueError("missing homepage navigation or workspace image")
     source = (ROOT / "docs/ARCHITECTURE.md").read_text()
     diagrams = {t.content.splitlines()[0] for t in MARKDOWN.parse(source)
                 if t.type == "fence" and t.info == "mermaid" and t.content.strip()}
     if not {"flowchart TD", "flowchart LR", "sequenceDiagram"} <= diagrams:
         raise ValueError("missing architecture diagrams")
+
+
+def check_product_guide(source, name):
+    if re.search(r"打开离线示例工程|(?:侧栏|项目导航)[^。\n]{0,40}打开(?:内置|离线)示例", source):
+        raise ValueError("obsolete offline-example onboarding")
+    if re.search(r"\.tmp/|\b(?:Batch\s*\d+|B\d+-\d+[a-z]?|audit[-_ ]id|task[-_ ]id)\b", source, re.I):
+        raise ValueError("internal development reference")
+    if name == MANUAL:
+        tokens = MARKDOWN.parse(source)
+        layers = [body.content for heading, body in zip(tokens, tokens[1:])
+                  if heading.type == "heading_open" and heading.tag == "h2"]
+        if layers != [
+            "零基础概念与手把手入门",
+            "进阶：参考仿写、保留旋律换风格与精修",
+            "专业混音、DAW 交接、错误码与隐私排障",
+        ]:
+            raise ValueError("the user manual must progress from beginner to advanced to professional")
 
 
 def audit_showcase():
@@ -354,7 +378,10 @@ def main():
             if file.resolve() != file or Path(name) not in visible_files():
                 raise ValueError("linked or missing document")
             if name in DOCUMENTS:
-                check_privacy(file.read_text(encoding="utf-8"), name)
+                source = file.read_text(encoding="utf-8")
+                check_privacy(source, name)
+                if name in PRODUCT_GUIDES:
+                    check_product_guide(source, name)
             targets, _ = inspect_markdown(file)
         except (OSError, ValueError) as error:
             errors.append(f"{name}: {error}")
@@ -363,17 +390,15 @@ def main():
             count += 1
             try:
                 local = check_target(file, kind, target)
-                if name == "docs/USER_MANUAL.md" and kind == "image":
+                if name == MANUAL and kind == "image":
                     manual_images.append(local)
             except ValueError as error:
                 errors.append(f"{name} {kind} #{count}: {error}")
 
     folder = ROOT / "docs/assets/manual"
-    names = ("workspace", "provider", "connection", "model-test", "direct", "guided",
-             "blueprint", "piano-roll", "mixer", "refine", "export", "ai-mix")
-    assets = {folder / f"{i:02}-{name}.png" for i, name in enumerate(names, 1)}
+    assets = {folder / f"{i:02}-{name}.png" for i, name in enumerate(MANUAL_SHOTS, 1)}
     if set(folder.glob("*.png")) != assets or Counter(manual_images) != Counter(assets):
-        errors.append("The user manual must embed each of the 12 verified screenshots once.")
+        errors.append(f"The user manual must embed each of its {len(assets)} published screenshots once.")
     try:
         check_navigation()
         verify_filenames()
@@ -382,7 +407,7 @@ def main():
         errors.append(str(error))
     if not errors:
         print(f"{count}/{count} Markdown targets across {len(docs)} documents; {public_count} showcase files "
-              f"(10 projects + 2 source versions, 13 CBR MP3s, 20 PNGs); 12 manual PNGs; 4/4 release names")
+              f"(10 projects + 2 source versions, 13 CBR MP3s, 20 PNGs); {len(assets)} manual PNGs; 4/4 release names")
     if errors or privacy_errors:
         raise SystemExit("\n".join(errors + privacy_errors))
     print(f"Privacy: {scanned}/{scanned} Git-visible files outside music_engine/")

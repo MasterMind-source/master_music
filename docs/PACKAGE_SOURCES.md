@@ -10,7 +10,7 @@
 
 ## 工程兼容性
 
-新工程默认使用 Schema 2.0，引擎仍可读取、保存和渲染 Schema 1.0 工程，语义见[工程格式契约](../contracts/engine-integration/PROJECT_2.md)。分享或迁移工程前，请按已写入的特性核对 `minimum_app_version`。协作者可从[DAW 交接包](USER_MANUAL.md#daw-交接与分轨)取得同起点对齐的 MIDI 和分轨。
+新工程默认使用 Schema 2.0，引擎仍可读取、保存和渲染 Schema 1.0 工程，语义见[工程格式契约](../contracts/engine-integration/PROJECT_2.md)。分享或迁移工程前，请按已写入的特性核对 `minimum_app_version`。协作者可从[DAW 交接包](USER_MANUAL.md#daw-交接包与分轨)取得同起点对齐的 MIDI 和分轨。
 
 | 工程特性 | 最低应用版本与限制 |
 | --- | --- |
@@ -18,7 +18,7 @@
 | [输入增益或并行压缩](../contracts/engine-integration/CANDIDATE_MIX.md#输入增益与并行压缩) | 显式写入音轨 `input_trim_db` 或压缩器 `blend` 后最低 `0.2.2`（即使值为 0 dB、全湿或旁通）。其他效果原有的 `blend` 不触发此要求。 |
 | [混音扩展](../contracts/engine-integration/MIX_V025.md) | 保存分组路由、显式混响模式、同链多个 EQ、按槽位绑定的侧链、发送或 Master 增益自动化时最低为 `0.2.5`。仅试听或衰减导出副本不会提高工程版本。 |
 
-Schema 1.0 不支持表中扩展。调音台[效果器编辑](USER_MANUAL.md#效果器与信号流)、[离线 GR 统计](../contracts/engine-integration/CANDIDATE_MIX.md#离线增益衰减)与[混音对比试听](USER_MANUAL.md#试听和撤销)均在本地运行。独立 AI 混音不上传音频，[提交前的真峰值校验](../contracts/integration-agent/DESKTOP_EDITS.md#ai-混音优化回执)覆盖全曲及完整自然尾音，要求严格低于 `−0.3 dBTP`。
+Schema 1.0 不支持表中扩展。调音台[效果器编辑](USER_MANUAL.md#效果器和信号流)、[离线 GR 统计](../contracts/engine-integration/CANDIDATE_MIX.md#离线增益衰减)与[混音对比试听](USER_MANUAL.md#ai-混音预览与撤销)均在本地运行。独立 AI 混音不上传音频，[提交前的真峰值校验](../contracts/integration-agent/DESKTOP_EDITS.md#ai-混音优化回执)覆盖全曲及完整自然尾音，要求严格低于 `−0.3 dBTP`。
 
 ## Rust 音频引擎（LGPL-2.1-or-later）
 
@@ -37,14 +37,14 @@ Frank Wen 的 [Fluid SoundFont 3.1](https://github.com/pianobooster/fluid-soundf
 | [FluidR3_GM.sf2](https://github.com/pianobooster/fluid-soundfont/releases/download/v3.1/FluidR3_GM.sf2)，148,398,306 B | `74594e8f4250680adf590507a306655a299935343583256f3b722c48a1bc1cb0` |
 | FluidR3.txt（LF 换行） | `2c32fec804c1a8e98975931a3f01f93e334854ac430fad0a1251086f729fd6d6` |
 
-## 内置离线示例与曲谱排版依赖
+## 随包工程资源与曲谱排版依赖
 
 | 资源 | 来源与用途 | 核验 |
 | --- | --- | --- |
-| [tide-letter.mproj.json](../music_desktop/assets/tide-letter.mproj.json)，57,590 B | 内置《潮汐来信》离线示例工程。8 条 MIDI 轨、20 小节，仅绑定随包 FluidR3 GM，含共享混响，无外部音频。 | [资源脚本](../music_desktop/scripts/resources.mjs)打包时登记大小与 SHA-256：`1195fad21bda2825e81baf9ec58ffa52fb041ca96127adedede779788f96f776` |
+| [tide-letter.mproj.json](../music_desktop/assets/tide-letter.mproj.json)，57,590 B | 随包资源《潮汐来信》工程。8 条 MIDI 轨、20 小节，仅绑定随包 FluidR3 GM，含共享混响，无外部音频。 | [资源脚本](../music_desktop/scripts/resources.mjs)打包时登记大小与 SHA-256：`1195fad21bda2825e81baf9ec58ffa52fb041ca96127adedede779788f96f776` |
 | [@xmldom/xmldom 0.9.12](https://registry.npmjs.org/@xmldom/xmldom/-/xmldom-0.9.12.tgz) | MIT。[桌面依赖](../music_desktop/package.json)，[排谱模块](../music_desktop/src/score-pages.ts)用于读取本机生成的 MusicXML 3.1 并排版静态 SVG，再由 Electron 隔离打印 A4 PDF。 | [锁文件](../music_desktop/package-lock.json)完整性摘要：`sha512-5AXjrcMClTryPe9LgZrygpB1lj7s0S9E0+W+AHaVKAVyHanafK86iPSvG5xHVSp/jC+VH1UXu0TAEmY279xH7A==` |
 
-内置示例通过项目侧栏打开，每次生成独立工程副本。更多完整作品与工程见[十首作品展区](../examples/v024-showcase/README.md)。导出的作品资料包仅列出音源依赖清单，接收方需自行准备第三方音源。
+可下载的完整作品与工程见[十首作品展区](../examples/v024-showcase/README.md)。导出的作品资料包仅列出音源依赖清单，接收方需自行准备第三方音源。
 
 ## 10 份参考曲风技能的公有领域溯源
 

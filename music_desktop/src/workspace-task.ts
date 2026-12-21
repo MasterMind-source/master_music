@@ -1,4 +1,5 @@
-import { blueprintEntries, type BlueprintDraft, type CreationMode, type ModelPick, type TurnPreferences } from "./composer-options";
+import { blueprintEntries, explicitStyleIntent, type BlueprintDraft, type CreationMode, type ModelPick, type StyleFeature, type TurnPreferences } from "./composer-options.ts";
+import type { StyleGuidance, StyleRequest } from "./desktop-types";
 import type { resolveReplyStyle } from "./reply-styles";
 import type { ChatFailure, EditorSelection } from "./sync-types";
 import type { Activity } from "./turn-activity";
@@ -75,4 +76,82 @@ export function settleBlueprint(task: Task, key: string, recover: boolean): Task
   if (task.inFlightBlueprint?.key !== key) return task;
   const next = { ...task, inFlightBlueprint: undefined };
   return recover ? restoreBlueprint(next, task.inFlightBlueprint.submission) : next;
+}
+
+// Guidance exists only for the active task visit. Never put it in SavedTask or a queued message.
+export function currentGuidance(value: StyleGuidance | undefined, taskId: string, revision: number | undefined, readOnly: boolean) {
+  return !readOnly && value?.taskId === taskId && value.revision === revision ? value : undefined;
+}
+
+export function styleRequestFor(text: string, current?: StyleGuidance): StyleRequest | undefined {
+  const slash = /^\/(imitate|restyle|transcribe)(?:\s+([\s\S]*))?$/u.exec(text);
+  if (slash) return { action: "start", kind: slash[1] as StyleFeature, text: slash[2] ?? "" };
+  if (current?.phase === "reference" && (current.kind === "imitate" || current.kind === "transcribe")) {
+    const last = /^(?:last|(?:请)?(?:参考|用|使用)?上次读取的音频[。！]?)$/iu.test(text);
+    if (last || /^[a-f0-9]{16,64}$/iu.test(text))
+      return { action: "start", kind: current.kind, text: last && current.kind === "transcribe" ? "last" : text };
+  }
+  if (current?.kind === "restyle") {
+    if (/^骨架[\s：:]/u.test(text) && ["skeleton", "confirm"].includes(current.phase))
+      return { action: "skeleton", token: current.token, text };
+    if (["style", "skeleton", "confirm"].includes(current.phase) &&
+        /^(?:风格[：:]\s*[^。？！\n]{1,40}|爵士摇摆|爵士|原声民谣|民谣|电子|摇滚|国风|电影配乐|流行抒情|轻管弦|低保真)$/u.test(text))
+      return { action: "start", kind: "restyle", text };
+  }
+  const kind = explicitStyleIntent(text);
+  // Prose without a source starts the menu's guidance. Keep it out of the command argument parser.
+  if (kind === "transcribe") return { action: "start", kind, text: text.includes("上次读取的音频") ? "last" : "" };
+  if (kind && !(kind === "imitate" && current?.phase === "ready")) return { action: "start", kind, text };
+}
+
+export function commandPhase(result: {
+  ok: boolean; status: string; code: string;
+  data: { projectWritten: boolean; writeUncertain: boolean; nextAction?: string };
+}): StyleGuidance["phase"] {
+  const { data, status, code } = result;
+  if (data.writeUncertain || status === "uncertain" || status === "partial_failure" || data.nextAction === "inspect") return "inspect";
+  if (result.ok && status === "succeeded" && data.projectWritten && data.nextAction === "play") return "audition";
+  if (status === "needs_input" && code === "confirmed_skeleton_required") return "skeleton";
+  if (status === "needs_input" && data.nextAction === "choose_style") return "style";
+  if (status === "needs_reference" || data.nextAction === "save_reference" || code === "reference_saved") return "reference";
+  return "done";
+}
+
+// One chord entry per bar, with optional | subdivisions. The host validates against the recipe schema.
+export function plainSkeleton(text: string) {
+  const parts = /^骨架[\s：:]+([A-Ga-g][#b]?)\s+([\s\S]+)$/u.exec(text.trim());
+  if (!parts) throw Error("请填写骨架，例如「骨架 C 主歌: C G Am F; 副歌: F G C C」。");
+  let bar = 0;
+  const sections = parts[2].split(/[;；\n]+/u).filter(s => s.trim()).map(line => {
+    const match = /^([^:：]+)[:：](.+)$/u.exec(line.trim());
+    if (!match) throw Error("请在每段名称后用冒号列出每小节的和弦。");
+    const chords = match[2].trim().split(/[\s,，]+/u);
+    const start_bar = bar;
+    bar += chords.length;
+    return { section_id: match[1].trim(), start_bar, end_bar: bar, chords };
+  });
+  return { key: parts[1][0].toUpperCase() + parts[1].slice(1), sections };
+}
+
+export type StyleBinding = { taskId: string; root: string; generation: string; revision: number };
+export function taskGuidance<T>() {
+  let active: { binding: StyleBinding; token: string; value: T } | undefined;
+  function clear() { active = undefined; }
+  function get(binding: StyleBinding, token: string) {
+    const previous = active?.binding;
+    if (previous && (previous.taskId !== binding.taskId || previous.root !== binding.root ||
+        previous.generation !== binding.generation || previous.revision !== binding.revision)) clear();
+    if (!active || active.token !== token)
+      throw Error("引导已过期，请重新选择参考曲或核对工程骨架。");
+    return active.value;
+  }
+  return {
+    clear,
+    set(binding: StyleBinding, token: string, value: T) { active = { binding, token, value }; },
+    take(binding: StyleBinding, token: string) {
+      const value = get(binding, token);
+      clear();
+      return value;
+    },
+  };
 }

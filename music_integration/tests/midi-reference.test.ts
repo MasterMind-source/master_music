@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -29,7 +29,10 @@ test('calibration preserves original PPQ, ties, channel separation, overrides an
   assert.equal(calibrated.tracks[0].notes[0].start, 0);
   assert.equal(calibrated.bars[1].start.seconds, 3.5 * 60 / 90);
   assert.deepEqual(bundle.skeleton, source);
-  assert.match(midiSkillDraft(bundle).body, /2\|[a-f0-9]{24}\|48\|N\*\|100/);
+  const draft = midiSkillDraft(bundle);
+  assert.match(draft.body, /2\|[a-f0-9]{24}\|48\|N\*\|100/);
+  assert.equal(draft.bodySha256, createHash('sha256').update(draft.body).digest('hex'));
+  assert.equal(draft.allow_implicit_invocation, false);
   harmony.push(...Array(300).fill(harmony[0]));
   assert.throws(() => midiSkillDraft(bundle), /size_limit/);
 });

@@ -1,11 +1,16 @@
-import { truncateSkillText, compactToolPayload, foldHistoricalToolMessages } from "../../music_agent_core/index.ts";
+import {
+  truncateSkillText, compactToolPayload, foldHistoricalToolMessages,
+  resolveModelLimits as inferModelLimits, type ModelLimits,
+} from "../../music_agent_core/index.ts";
 import { writeJsonAtomic } from "./atomic-json.ts";
-export { writeJsonAtomic };
+import { subscribe } from "node:diagnostics_channel";
 import { readFile } from "node:fs/promises";
 import type { ContextUsage, EditorSelection, ManualEdit, TurnOutcome } from "./sync-types.ts";
 import type { Operation } from "./chat-verification.ts";
 
-export type ModelLimits = { contextWindow: number; maxTokens: number };
+export { writeJsonAtomic };
+export type { ModelLimits };
+
 export type ChatConfig = Partial<ModelLimits> & {
   ptc?: boolean;
   effort?: string;
@@ -13,6 +18,7 @@ export type ChatConfig = Partial<ModelLimits> & {
   temperature?: number;
   skills?: { name: string; body: string }[];
   modelId: string;
+  providerId?: string;
   baseUrl: string;
   apiKey?: string;
   proxyUrl?: string;
@@ -96,43 +102,65 @@ export function normalizeProtocol(protocol?: string): string {
 export function resolveModelLimits(
   modelId: string,
   protocol?: string,
-  override: Partial<ModelLimits> = {},
+  override: Partial<ModelLimits & Pick<ChatConfig, "baseUrl" | "providerId" | "configGeneration">> = {},
 ): ModelLimits {
-  const id = modelId.toLowerCase().split("/").at(-1) ?? "";
-  const isDeepSeek = /^deepseek/.test(id);
-  let contextWindow = 32_768;
-  let maxTokens = 4_096;
-  if (/^gemini-1\.5-pro/.test(id))
-    [contextWindow, maxTokens] = [2_097_152, 8_192];
-  else if (/^gemini-1\.5/.test(id))
-    [contextWindow, maxTokens] = [1_048_576, 8_192];
-  else if (/^gemini-2\.0/.test(id))
-    [contextWindow, maxTokens] = [1_048_576, 8_192];
-  else if (/^gemini-/.test(id))
-    [contextWindow, maxTokens] = [1_048_576, 16_384];
-  else if (/^claude-/.test(id)) [contextWindow, maxTokens] = [200_000, 8_192];
-  else if (/^gpt-4\.1/.test(id))
-    [contextWindow, maxTokens] = [1_047_576, 16_384];
-  else if (/^gpt-5/.test(id)) [contextWindow, maxTokens] = [400_000, 16_384];
-  else if (/^(gpt-4o|gpt-4-turbo|mistral|qwen|llama-3\.1)/.test(id))
-    [contextWindow, maxTokens] = [128_000, 8_192];
-  else if (/^(gpt-6|o[134](?:-|$))/.test(id))
-    [contextWindow, maxTokens] = [200_000, 16_384];
-  else if (isDeepSeek) [contextWindow, maxTokens] = [128_000, 32_768];
-  else if (protocol === "google-generative-ai")
-    [contextWindow, maxTokens] = [1_048_576, 16_384];
-  else if (protocol === "anthropic-messages")
-    [contextWindow, maxTokens] = [200_000, 8_192];
-  if (
-    Number.isSafeInteger(override.contextWindow) &&
-    override.contextWindow! >= 1024
-  )
-    contextWindow = override.contextWindow!;
-  if (Number.isSafeInteger(override.maxTokens) && override.maxTokens! > 0)
-    maxTokens = override.maxTokens!;
-  else if (!isDeepSeek || contextWindow !== 128_000)
-    maxTokens = Math.min(maxTokens, Math.floor(contextWindow / 4));
-  return { contextWindow, maxTokens: Math.min(maxTokens, contextWindow - 1) };
+  const api = normalizeProtocol(protocol);
+  const limits = inferModelLimits(modelId, api, override);
+  const { baseUrl, providerId, configGeneration } = override;
+  if (!requestOutput && process.send && /(?:^|[/\\])pi-worker\.mjs$/.test(process.argv[1] ?? "") &&
+      baseUrl && URL.canParse(baseUrl)) {
+    requestOutput = { modelId, providerId, configGeneration, protocol: api, modelMaxTokens: limits.maxTokens };
+    observeSentOutput(new URL(baseUrl).origin, requestOutput);
+  }
+  return limits;
+}
+
+export type RequestOutput = {
+  modelId: string;
+  providerId?: string;
+  configGeneration?: number;
+  protocol: string;
+  modelMaxTokens: number;
+  sent?: { maxTokens?: number };
+};
+
+let requestOutput: RequestOutput | undefined;
+
+export function sentOutputCap(payload: unknown): number | undefined {
+  if (!payload || typeof payload !== "object") return;
+  const body = payload as {
+    max_tokens?: unknown;
+    max_completion_tokens?: unknown;
+    max_output_tokens?: unknown;
+    generationConfig?: { maxOutputTokens?: unknown };
+  };
+  const maxTokens = body.max_tokens ?? body.max_completion_tokens ?? body.max_output_tokens ?? body.generationConfig?.maxOutputTokens;
+  if (typeof maxTokens === "number" && Number.isSafeInteger(maxTokens) && maxTokens > 0) return maxTokens;
+}
+
+function observeSentOutput(origin: string, output: RequestOutput) {
+  type Request = { origin: string; method: string };
+  const bodies = new WeakMap<Request, Buffer[]>();
+  // One desktop worker per turn. Read the final payload after the SDK's context clamp
+  // and protocol serialization, and expose only the scalar limit through usage IPC.
+  subscribe("undici:request:bodyChunkSent", event => {
+    const { request, chunk } = event as { request: Request; chunk: Uint8Array | string };
+    if (request.origin !== origin || request.method !== "POST" ||
+        (typeof chunk !== "string" && !(chunk instanceof Uint8Array))) return;
+    const parts = bodies.get(request) ?? [];
+    parts.push(typeof chunk === "string" ? Buffer.from(chunk) : Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength));
+    bodies.set(request, parts);
+  });
+  subscribe("undici:request:bodySent", event => {
+    const { request } = event as { request: Request };
+    const parts = bodies.get(request);
+    if (!parts) return;
+    bodies.delete(request);
+    try {
+      const body: unknown = JSON.parse((parts.length === 1 ? parts[0] : Buffer.concat(parts)).toString("utf8"));
+      output.sent = { maxTokens: sentOutputCap(body) };
+    } catch { /* Ignore bodies that aren't model JSON. */ }
+  });
 }
 
 export function splitTurns(
@@ -510,7 +538,7 @@ export function contextUsage(
   compaction: Compaction | null,
   measuredTokens?: number,
   calibration = 1,
-): ContextUsage {
+): ContextUsage & { requestOutput?: RequestOutput } {
   return {
     estimatedTokens,
     measuredTokens,
@@ -521,6 +549,7 @@ export function contextUsage(
       100,
     compactedCount: compaction?.count ?? 0,
     lastCompactedAt: compaction?.lastCompactedAt,
+    ...(requestOutput && { requestOutput }),
   };
 }
 
@@ -537,8 +566,12 @@ function compactionBoundary(turns: HistoryMessage[][], keep: number): number {
 export function canCompactHistory(
   messages: HistoryMessage[],
   keep: number,
+  overheadTokens = 0,
 ): boolean {
-  return compactionBoundary(splitTurns(messages), keep) > 0;
+  const turns = splitTurns(messages);
+  const cut = compactionBoundary(turns, keep);
+  if (!cut || !overheadTokens) return cut > 0;
+  return estimateTokens(turns.slice(0, cut).flat().map(message => message.content)) > overheadTokens;
 }
 
 export function foldOlderTurns(

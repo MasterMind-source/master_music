@@ -12,6 +12,9 @@ app.disableHardwareAcceleration();
 const manual = process.env.DESKTOP_TEST_SCENARIO === "manual"
   ? require("./manual-screenshots.cjs")
   : undefined;
+const offlineExample = process.env.DESKTOP_TEST_SCENARIO === "offline-example"
+  ? require("./offline-example.cjs")
+  : undefined;
 manual?.configure(app);
 
 async function inspectChannel(js, wait, kind) {
@@ -396,6 +399,7 @@ async function checkSong({ js, wait, inputValue, task }) {
     await js(element + ".click()");
   };
   const local = await call(`return d.lockScope(id,{target:'${before.tracks[0].track_id}',start_bar:0,end_bar:1})`);
+  assert.equal(await js("document.querySelectorAll('.edit-song').length"), 1);
   await wait(title + "===" + JSON.stringify(priorTitle));
   await press(".edit-song");
   await inputValue(".song-title input", "雨后 · 7/8");
@@ -414,8 +418,7 @@ async function checkSong({ js, wait, inputValue, task }) {
   await wait("!document.querySelector('.edit-song').disabled");
   assert.equal((await call("return d.summary(id)")).name, "雨后 · 7/8");
 
-  await wait("[...document.querySelectorAll('.window-bar button')].some(b => b.textContent === '歌曲信息' && !b.disabled)");
-  await js("[...document.querySelectorAll('.window-bar button')].find(b => b.textContent === '歌曲信息').click()");
+  await press(".song-controls .song-info-trigger");
   await wait("!!document.querySelector('.song-info [name=artist]')");
   assert.ok(await js(`[...document.querySelectorAll('.song-info footer button')].every(b => {
     const rect = b.getBoundingClientRect();
@@ -442,10 +445,23 @@ function contrast(a, b) {
   return (Math.max(x,y) + 0.05) / (Math.min(x,y) + 0.05);
 }
 
-async function checkThemeColors(js, wait) {
+async function selectTheme(js, wait, theme) {
+  const picker = "dialog.model-settings[open] #theme-popover";
+  await wait("!!document.querySelector('dialog.model-settings[open] .theme-trigger')");
+  await js("document.querySelector('dialog.model-settings[open] .theme-trigger').click()");
+  await wait(`!!document.querySelector('${picker}:popover-open')`);
+  await js(`document.querySelector('${picker}:popover-open [data-palette=${theme}]').click()`);
+  await wait(`document.querySelector('${picker} [data-palette=${theme}]')?.ariaPressed==='true' &&
+    !document.querySelector('${picker}:popover-open')`);
+}
+
+async function checkThemeColors(js, wait, click) {
+  const tabs = ".model-settings[open] .settings-sections";
   for (const theme of ["dark","eyecare","neon","light"]) {
-    await js(`desktop.setTheme('${theme}')`);
-    await wait(`document.querySelector('[data-palette=${theme}]').ariaPressed==='true'`);
+    await click("外观与快捷键", tabs);
+    await selectTheme(js, wait, theme);
+    await click("音源库", tabs);
+    await wait("!!document.querySelector('.sound-library-toolbar .settings-primary')");
     const result = await js(`(async()=>{
       const button = document.querySelector('.sound-library-toolbar .settings-primary');
       await Promise.all(button.getAnimations().map(animation=>animation.finished));
@@ -911,14 +927,18 @@ app.once("browser-window-created", (_event, win) => {
         "document.querySelectorAll('.empty .hero-logo').length === 1 && document.querySelector('.hero-logo').naturalWidth > 0",
       );
       assert.ok(app.hasSingleInstanceLock());
-      if (process.env.DESKTOP_TEST_SCENARIO === "offline-example") {
-        await require("./offline-example.cjs")({ js, wait, click, resizeWindow, dir });
+      assert.equal(await js("document.querySelector('.desktop-shell > .window-bar').getClientRects().length"), 0);
+      assert.equal(await js("document.querySelectorAll('[aria-label=后退], [aria-label=前进]').length"), 0);
+      if (offlineExample) {
+        await offlineExample({ js, wait, click, resizeWindow, dir });
         const task = await js("JSON.parse(localStorage.getItem('music-workspace')).active");
         await checkSong({ js, wait, inputValue, task });
+        await offlineExample.checkRestyle({ js, wait, click, task });
         win.close();
         app.quit();
         return;
       }
+      assert.deepEqual(await js("[desktop.showOfflineExample, document.querySelectorAll('.open-example').length]"), [false, 0]);
       if (process.env.DESKTOP_TEST_SCENARIO === "batch8") {
         await require("./batch8.cjs")({ win, js, wait, click, inputValue, resizeWindow, dir, inspectChannel });
         win.close();
@@ -942,7 +962,7 @@ app.once("browser-window-created", (_event, win) => {
       assert.equal(await js("!!document.querySelector('.studio')"),false);
       const sidebar = "#project-sidebar:not([hidden])";
       const toggleSidebar = () => js("window.dispatchEvent(new KeyboardEvent('keydown',{key:'b',ctrlKey:true,cancelable:true}))");
-      const studioToggle = () => js("document.querySelector('.window-bar [title=编曲时间线]').click()");
+      const studioToggle = () => js("document.querySelector('.pane-toggle').click()");
       await wait(`!!document.querySelector('${sidebar}')`);
       assert.deepEqual(await js(`Array.from(document.querySelectorAll('${sidebar} .sidebar-actions:first-child button'), b => b.textContent.trim())`),
         ["新建工程", "打开工程", "搜索对话"]);
@@ -988,7 +1008,7 @@ app.once("browser-window-created", (_event, win) => {
       await wait("document.querySelector('main').dataset.workspaceView === 'split'");
       resizeWindow(850, 690);
       await wait("innerWidth === 850 && document.querySelector('main').dataset.workspaceView === 'studio'");
-      await click("对话");
+      await js("document.querySelector('.pane-toggle[aria-label=返回对话]').click()");
       await wait("getComputedStyle(document.querySelector('.studio')).display === 'none' && document.activeElement === document.querySelector('.work textarea')");
       await click("编曲台");
       await wait("document.querySelector('main').dataset.workspaceView === 'studio'");
@@ -1093,7 +1113,9 @@ app.once("browser-window-created", (_event, win) => {
       await click("音源库");
       await wait("document.querySelector('.settings-pane .resource-row')?.innerText.includes('SF2')");
       assert.deepEqual(await settingsBounds(), dialogSize);
-      await checkThemeColors(js, wait);
+      await checkThemeColors(js, wait, click);
+      // Switching back from appearance remounts the library before its IPC load completes.
+      await wait(`document.querySelector('.sound-library-settings [aria-label^="试听音源"]:enabled')`);
       await js("document.querySelector('.sound-library-settings [aria-label^=\"试听音源\"]').click()");
       await click("播放试听");
       await wait("document.querySelector('.model-settings[open] .settings-sound-audition audio')?.readyState >= 2");
@@ -1228,7 +1250,7 @@ app.once("browser-window-created", (_event, win) => {
         document.querySelector('${advanced}').open === false`);
       assert.deepEqual(await settingsBounds(), dialogSize);
       assert.equal(await js(formInput("上下文窗口（tokens）") + ".value"), "128000");
-      assert.equal(await js(formInput("最大输出（tokens）") + ".value"), "16384");
+      assert.deepEqual(await js(`(({ value, placeholder }) => [value, placeholder])(${formInput("用户配置上限（tokens）")})`), ["", "自动（未知模型默认 8192）"]);
       await screenshot("desktop-provider-presets.png");
       await js(`(() => { const s = document.querySelector('${providerPage} select[aria-label=接口协议]'); s.value = 'anthropic-messages'; s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
       assert.equal(await js(`document.querySelector('${providerPage} select[aria-label=接口协议]').value`), "anthropic-messages");
@@ -1683,7 +1705,7 @@ app.once("browser-window-created", (_event, win) => {
         await wait(
           "document.querySelector('.bpm-pill')?.textContent.includes('90 BPM · 3/4')",
         );
-        await js("document.querySelector('.version-history-trigger').click()");
+        await js("document.querySelector('.song-controls .version-history-trigger').click()");
         const movedSnapshot = "[...document.querySelectorAll('.version-history[open] .version-row')].find(row => row.querySelector('.version-summary')?.textContent === '移动后')";
         await wait("!!" + movedSnapshot);
         await js(movedSnapshot + ".click()");
@@ -1872,9 +1894,14 @@ app.once("browser-window-created", (_event, win) => {
           JSON.stringify(requests[9]),
           /暂停前的部分文字|优先执行/,
         );
-        await js("document.querySelector('[aria-label=键盘快捷键]').click()");
-        await wait("document.querySelector('.shortcuts-dialog').open");
-        await js("document.querySelector('.shortcuts-dialog').close()");
+        await click("设置", sidebar + " .sidebar-footer");
+        await click("外观与快捷键", ".model-settings[open] .settings-sections");
+        const shortcuts = "document.querySelector('.model-settings[open] .shortcut-settings')";
+        await wait(`${shortcuts}?.textContent.includes('Alt+← / →')`);
+        await js("document.querySelector('[aria-label=关闭模型设置]').click()");
+        await js("window.dispatchEvent(new KeyboardEvent('keydown',{key:'/',ctrlKey:true,cancelable:true}))");
+        await wait(`!!${shortcuts}`);
+        await js("document.querySelector('[aria-label=关闭模型设置]').click()");
         await js(
           "document.querySelector('.paused-tag').scrollIntoView({block:'center'})",
         );
@@ -2530,9 +2557,10 @@ app.once("browser-window-created", (_event, win) => {
       assert.equal(await historyKeyAllowed(grid, true), false);
       assert.equal(await historyKeyAllowed('.bar input[aria-label="试听起始小节"]'), true);
       assert.equal(await historyKeyAllowed(".bar select"), true);
-      await js("document.querySelector('.shortcuts-dialog').showModal()");
-      assert.equal(await historyKeyAllowed(".shortcuts-dialog button"), true);
-      await js("document.querySelector('.shortcuts-dialog').close()");
+      await js("window.dispatchEvent(new KeyboardEvent('keydown',{key:'/',ctrlKey:true,cancelable:true}))");
+      await wait("!!document.querySelector('.model-settings[open] .shortcut-settings')");
+      assert.equal(await historyKeyAllowed(".model-settings[open] .theme-trigger"), true);
+      await js("document.querySelector('[aria-label=关闭模型设置]').click()");
       assert.equal(await desktop("return (await d.summary(id)).revision"), historyRevision);
       await openReference();
       const isolatedKeys = await js(`(() => {
@@ -3515,9 +3543,14 @@ app.once("browser-window-created", (_event, win) => {
         const second=await js("JSON.parse(localStorage.getItem('music-workspace')).active");assert.notEqual(first,second);
         await js(`window.desktop.summary(${JSON.stringify(second)})`);
         assert.ok(readFileSync(path.join(folder,".master-music","chats",second,"desktop-project-ref"),"utf8"));
-        await js("document.querySelector('[aria-label=后退]').click()");
+        const navigateConversation = keyCode => {
+          win.webContents.sendInputEvent({ type: "keyDown", keyCode, modifiers: ["alt"] });
+          win.webContents.sendInputEvent({ type: "keyUp", keyCode, modifiers: ["alt"] });
+        };
+        navigateConversation("Left");
         await wait("document.querySelector('.work textarea').value==='留在第一条对话的草稿'");
-        await js("document.querySelector('[aria-label=前进]').click()");
+        assert.equal(await js("JSON.parse(localStorage.getItem('music-workspace')).active"), first);
+        navigateConversation("Right");
         await wait("JSON.parse(localStorage.getItem('music-workspace')).active==="+JSON.stringify(second));
         await click("新建工程", sidebar);
         await wait("document.activeElement === document.querySelector('.work textarea')");
@@ -3551,8 +3584,10 @@ app.once("browser-window-created", (_event, win) => {
       await wait("document.querySelector('[aria-label=音符网格]')");
       const palettes = new Set();
       for (const theme of ["dark", "eyecare", "neon", "light"]) {
-        await js(`document.querySelector('[data-palette=${theme}]').click()`);
-        await wait(`document.querySelector('[data-palette=${theme}]').ariaPressed==='true'`);
+        await click("设置", sidebar + " .sidebar-footer");
+        await click("外观与快捷键", ".model-settings[open] .settings-sections");
+        await selectTheme(js, wait, theme);
+        await js("document.querySelector('[aria-label=关闭模型设置]').click()");
         const { line, samples } = await js(`(() => {
           const token = getComputedStyle(document.documentElement).getPropertyValue('--barline').trim();
           const sample = (cv, x, other, y) => {

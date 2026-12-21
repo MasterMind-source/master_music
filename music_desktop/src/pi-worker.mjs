@@ -6,6 +6,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import {
   AssistantMessageEventStream,
   normalizeContext,
+  parseStreamingJson,
 } from "@earendil-works/pi-ai";
 import { Agent } from "@earendil-works/pi-agent-core";
 import { streamSimple as completions } from "@earendil-works/pi-ai/api/openai-completions";
@@ -23,6 +24,7 @@ import {
   normalizeProtocol,
   resolveModelLimits,
   sanitizeMessagesForRequest,
+  sentOutputCap,
 } from "./context-manager.ts";
 import {
   verifySkillMessages, AUDIO_READING_GUIDANCE, COMPOSITION_GUIDANCE, ARRANGEMENT_GUIDANCE,
@@ -32,6 +34,7 @@ import { compactHistory, emergencyToolResults, foldCompletedTurns, foldOlderTurn
 import { modelThinking } from "./composer-options.ts";
 import { confirmedGainReply, exactGainEdit } from "./chat-verification.ts";
 import { REPLY_STYLES, resolveReplyStyle } from "./reply-styles.ts";
+import { PROGRAM, programSourceBytes } from "./ptc.ts";
 
 const adapters = new Map([
   ["openai-completions", completions],
@@ -162,6 +165,21 @@ function systemPrompt(style, focused = false, readOnly = false, composing = fals
 }
 
 const waiting = new Map();
+let continuationReply;
+function checkContinuation(binding, start, signal) {
+  if (!process.connected || signal?.aborted || continuationReply) return false;
+  return new Promise(resolve => {
+    const abort = () => finish(false);
+    function finish(ok) {
+      signal?.removeEventListener("abort", abort);
+      continuationReply = undefined;
+      resolve(ok);
+    }
+    continuationReply = finish;
+    signal?.addEventListener("abort", abort, { once: true });
+    send({ type: "continuation-check", binding, start });
+  });
+}
 let agent;
 let plannedCorrection = 0;
 let localReply;
@@ -308,6 +326,12 @@ const xml = (tag, value) => {
   );
 };
 
+function summaryBlock({ summary, recentIntents, recentErrors }) {
+  return "以下是历史对话记录。当前锁定范围和校准以本轮 music_invariants 及后续工具确认为准，创作偏好以用户最新表述为准。\n" +
+    xml("compaction_summary", { summary, recentIntents, recentErrors });
+}
+const summaryOverhead = estimateTokens(summaryBlock({ summary: "", recentIntents: [], recentErrors: [] }));
+
 function makeContextMessage(state, manualEdits, anchors, compaction, latestRevision, uncertainWrite, retryWithResults, interruptedWrite, gainEdit, recoveredWrites, skillContext) {
   // Keep the project snapshot readable by the existing desktop providers.
   const snapshot = manualEdits.length ? { ...state, manualEdits } : state;
@@ -345,14 +369,7 @@ function makeContextMessage(state, manualEdits, anchors, compaction, latestRevis
       ] : []),
       ...(retryWithResults ? ["上次相同请求未完成，已有工具结果保留在历史中。目标、范围和工程版本仍一致时复用已确认的结果；不要重复已成功的写入。若目标或版本变化，先核实相关状态。逐项对照原请求和成功的工具调用，用户明确要求但尚未执行的操作仍须完成；快照中有相似信息不能代替用户要求的查询。"] : []),
       ...(skillContext ? [skillContext] : []),
-      ...(compaction ? [
-        "以下是历史对话记录。当前锁定范围和校准以本轮 music_invariants 及后续工具确认为准，创作偏好以用户最新表述为准。",
-        xml("compaction_summary", {
-          summary: compaction.summary,
-          recentIntents: compaction.recentIntents,
-          recentErrors: compaction.recentErrors,
-        }),
-      ] : []),
+      ...(compaction ? [summaryBlock(compaction)] : []),
     ].join("\n"),
   );
 }
@@ -360,6 +377,54 @@ function makeContextMessage(state, manualEdits, anchors, compaction, latestRevis
 function isOfficialFlash(model) {
   return model.id === "deepseek-flash" && model.api === "openai-completions" &&
     /^https:\/\/api\.deepseek\.com(?:\/v1)?\/?$/i.test(model.baseUrl);
+}
+
+function outputBytesMeter() {
+  const text = new Map();
+  const calls = new Map();
+  let content = [];
+  return {
+    observe(event, assistant) {
+      content = assistant?.content ?? content;
+      const index = event.contentIndex;
+      if (event.type === "text_delta") {
+        text.set(index, (text.get(index) ?? "") + event.delta);
+      } else if (event.type === "text_end") {
+        text.set(index, event.content);
+      } else if (event.type === "toolcall_start" || event.type === "toolcall_delta" || event.type === "toolcall_end") {
+        const entry = calls.get(index) ?? { json: "" };
+        if (event.type === "toolcall_delta") entry.json += event.delta;
+        const call = event.toolCall ?? content[index];
+        if (call?.type === "toolCall" && (!call.argumentsError || !entry.call)) entry.call = { ...call };
+        calls.set(index, entry);
+      }
+    },
+    snapshot() {
+      for (const [index, block] of content.entries()) {
+        if (block.type === "text" && block.text) text.set(index, block.text);
+        if (block.type === "toolCall") {
+          const entry = calls.get(index) ?? { json: "" };
+          if (!block.argumentsError || !entry.call) entry.call = block;
+          calls.set(index, entry);
+        }
+      }
+      let text_bytes = 0, tool_argument_bytes = 0, ptc_source_bytes = 0;
+      for (const prose of text.values()) text_bytes += Buffer.byteLength(prose);
+      for (const { json, call } of calls.values()) {
+        // Use the streamed JSON when available, including whitespace and truncated arguments.
+        let serialized = json;
+        if (!serialized && call?.arguments && !call.argumentsError) {
+          try { serialized = JSON.stringify(call.arguments); } catch { /* No serializable snapshot. */ }
+        }
+        const bytes = Buffer.byteLength(serialized ?? "");
+        const args = call?.name === PROGRAM && json && typeof call.arguments?.code !== "string"
+          ? parseStreamingJson(json) : call?.arguments;
+        tool_argument_bytes += bytes;
+        ptc_source_bytes += Math.min(bytes, programSourceBytes(call?.name, args));
+      }
+      return { text_bytes, tool_argument_bytes, ptc_source_bytes, output_bytes: text_bytes + tool_argument_bytes };
+    },
+  };
 }
 
 function modelSummary(adapter, model, source, options, meter) {
@@ -380,6 +445,7 @@ function modelSummary(adapter, model, source, options, meter) {
       userMessage(source),
     ],
   });
+  let status = "failed";
   return withDeadline(
     async () => {
       // Pi emits DeepSeek's explicit thinking=disabled only for a
@@ -390,14 +456,18 @@ function modelSummary(adapter, model, source, options, meter) {
         signal,
         maxRetries: 0,
         maxTokens: Math.min(model.maxTokens, 1000),
+        onPayload: meter.onPayload,
       });
       for await (const event of stream) {
-        meter(event.partial?.usage ?? event.message?.usage ?? event.error?.usage);
+        if (signal.aborted) return undefined;
+        meter.observe(event);
         if (event.type === "error") return undefined;
         if (event.type === "done") {
           const result = await stream.result();
-          meter(result.usage);
+          if (signal.aborted) return undefined;
+          meter.observe(event, result);
           if (result.stopReason !== "stop") return undefined;
+          status = "succeeded";
           return result.content
             .filter((block) => block.type === "text")
             .map((block) => block.text)
@@ -410,7 +480,10 @@ function modelSummary(adapter, model, source, options, meter) {
     flash ? 15_000 : 4000,
     "compaction_summary_timeout",
     options.signal,
-  ).finally(() => controller.abort());
+  ).finally(() => {
+    meter.report(options.signal?.aborted ? "aborted" : status, options.signal?.aborted);
+    controller.abort();
+  });
 }
 
 export function requestWaitPolicy(effort, toolFollowup, baseMs = 45_000) {
@@ -431,22 +504,29 @@ export function createRequestStream(
   const limited = inputLimit !== "unlimited";
   if (limited && (!Number.isSafeInteger(inputLimit) || inputLimit < 1)) throw Error("invalid_execution_budget");
   let requestCount = 0, retries = 0;
+  let continuation = message.continuation;
+  let continued = false;
+  let startedChatRequest = false;
   let turnInputTokens = 0, turnOutputTokens = 0;
   const split = inputBreakdown();
   const skillLoads = new Map();
   // Adapter usage is a cumulative snapshot within an attempt. Keep high-water
   // marks separately so error, done and result cannot charge the same tokens twice.
-  function usageMeter() {
+  function usageMeter(requestNumber, attempt, onPayload) {
     let input = 0, output = 0, reasoning = 0;
+    let reportedReasoning = false;
     let previous = inputBreakdown();
-    return value => {
+    let stopReason, effectiveMaxTokens, overBudgetMeter;
+    const bytes = outputBytesMeter();
+    function meter(value) {
       const measured = measuredInput(value) ?? 0;
       const nextIn = Math.max(input, measured);
-      const nextOut = Number.isFinite(value?.output) ? Math.max(output, value.output) : output;
+      const nextOut = Number.isSafeInteger(value?.output) ? Math.max(output, value.output) : output;
       // Normalized adapters can report zero when reasoning was not supplied.
       // Reasoning is already included in output and never increases the charge.
-      const nextReasoning = Number.isSafeInteger(value?.reasoning) && value.reasoning <= nextOut
-        ? Math.max(reasoning, value.reasoning) : reasoning;
+      const hasReasoning = Number.isSafeInteger(value?.reasoning) && value.reasoning >= 0 && value.reasoning <= nextOut;
+      reportedReasoning ||= hasReasoning;
+      const nextReasoning = hasReasoning ? Math.max(reasoning, value.reasoning) : reasoning;
       const parts = inputBreakdown(value);
       // A final snapshot may reclassify the same input as cached. Replace the
       // split at the total high-water mark instead of adding component maxima.
@@ -464,8 +544,35 @@ export function createRequestStream(
       turnOutputTokens += nextOut - output;
       input = nextIn;
       output = nextOut;
-      send({ type: "meter", turnInputTokens, turnOutputTokens, split, requestNumber: requestCount });
-      if (limited && turnInputTokens > inputLimit) throw Error("model_input_budget_exceeded");
+      const update = { type: "meter", turnInputTokens, turnOutputTokens, split, requestNumber };
+      if (limited && turnInputTokens > inputLimit) {
+        // Main settles synchronously on this update. Send the attempt's accounting first.
+        overBudgetMeter = update;
+        throw Error("model_input_budget_exceeded");
+      }
+      send(update);
+    }
+    return {
+      meter,
+      observe(event, assistant = event.message ?? event.error ?? event.partial) {
+        bytes.observe(event, assistant);
+        if (event.type === "done" || event.type === "error")
+          stopReason = event.reason === "length" || event.message?.stopReason === "length" ? "length" : assistant?.stopReason ?? event.reason;
+        meter(assistant?.usage);
+      },
+      async onPayload(payload, selected) {
+        const replacement = await onPayload?.(payload, selected);
+        effectiveMaxTokens = sentOutputCap(replacement === undefined ? payload : replacement);
+        return replacement;
+      },
+      report(status, aborted) {
+        send({ type: "output-accounting", status, accounting: {
+          request_seq: requestNumber, attempt, ...bytes.snapshot(), output_tokens: output,
+          ...(reportedReasoning && { reasoning_tokens: reasoning }),
+          effectiveMaxTokens, stopReason: stopReason ?? (aborted ? "aborted" : "error"),
+        } });
+        if (overBudgetMeter) send(overBudgetMeter);
+      },
     };
   }
   let history = message.history.messages;
@@ -531,13 +638,24 @@ export function createRequestStream(
     calibration = usage.calibration;
 
   function streamFn(model, context, options) {
-    const requestNumber = ++requestCount;
+    const firstRequest = !startedChatRequest;
+    startedChatRequest = true;
+    let requestNumber;
     const flash = isOfficialFlash(model);
     const output = new AssistantMessageEventStream();
     const checkpoint = {
       textLength: text.length,
       thinkingLength: thinking.length,
     };
+    const originalOffset = checkpoint.textLength;
+    const truncatedResponse = Error("model_output_limit");
+    let prefix = "";
+    async function authorized(start) {
+      return !!continuation && !message.mixOnly && !message.refining && !message.listening && !message.audition &&
+        !message.history.ptcRecovery && !uncertainWrite && !interruptedWrite && !cancelled &&
+        !options.signal?.aborted && !agent?.hasQueuedMessages() &&
+        await checkContinuation(continuation, start, options.signal) === true && !options.signal?.aborted;
+    }
     let sentStart = false;
     let lastError;
     let lastUsage;
@@ -590,7 +708,7 @@ export function createRequestStream(
             uncertainWrite,
             retryWithResults,
             interruptedWrite,
-            requestNumber === 1 && !message.readOnly && !needsRecoveryPlanning && !interruptedWrite && !plannedCorrection
+            firstRequest && !message.readOnly && !needsRecoveryPlanning && !interruptedWrite && !plannedCorrection
               ? exactGainEdit(message.text ?? "", message.state) : undefined,
             message.recoveredWrites,
             message.skillContext,
@@ -671,20 +789,24 @@ export function createRequestStream(
     }
 
     async function run() {
+      if (continued && !await authorized(false)) throw Error("model_output_limit");
       let nextContext = requestContext();
       if (publish(nextContext).percent >= 72) {
         const keep = canCompactHistory(history, 3) ? 3 : 1;
         history = keep === 3 ? foldOlderTurns(history, 3) : foldCompletedTurns(history);
         nextContext = requestContext();
-        if (publish(nextContext).percent >= 82 && canCompactHistory(history, keep)) {
+        // Tools and skills can fill the window even when the removable dialogue
+        // is smaller than the first summary's wrapper.
+        if (publish(nextContext).percent >= 82 && canCompactHistory(history, keep, compaction ? 0 : summaryOverhead)) {
           status("compacting", "正在压缩较早的对话");
           await compact(keep, (source) =>
-            modelSummary(adapter, model, source, options, usageMeter()),
+            modelSummary(adapter, model, source, options, usageMeter(++requestCount, 1)),
           );
           nextContext = requestContext();
           publish(nextContext);
         }
       }
+      requestNumber = ++requestCount;
       while (attempt < 4) {
         options.signal?.throwIfAborted();
         if (limited && turnInputTokens >= inputLimit) throw Error("model_input_budget_exceeded");
@@ -724,6 +846,7 @@ export function createRequestStream(
         }
         firstResponseMs = Math.min(firstLimit, waitBudget - waited);
         if (firstResponseMs <= 0) throw Error("model_ttfb_timeout");
+        if (continued && !await authorized(false)) throw Error("model_output_limit");
         if (attempt && ++retries > 3) throw Error("model_retry_exhausted");
         attempt++;
         lastError = undefined;
@@ -738,7 +861,7 @@ export function createRequestStream(
           : controller.signal;
         let response;
         let iterator;
-        const meter = usageMeter();
+        const meter = usageMeter(requestNumber, attempt, options.onPayload);
         lastUsage = undefined;
         const mark = (stage, metrics = {}) => {
           if (message.timing) send({ type: "timing", stage, metrics: { requestNumber, attempt, ...metrics } });
@@ -762,6 +885,7 @@ export function createRequestStream(
                 ...(reasoning ? { reasoning } : {}),
                 maxRetries: 0,
                 signal,
+                onPayload: meter.onPayload,
                 fetch: async (input, init) => {
                   if (message.timing) mark("http-send", {
                     bytes: typeof init?.body === "string" ? Buffer.byteLength(init.body) : undefined,
@@ -796,7 +920,7 @@ export function createRequestStream(
             if (next.done) throw Error("premature stream close");
             const event = next.value;
             lastUsage = event.message?.usage ?? event.error?.usage ?? event.partial?.usage ?? lastUsage;
-            meter(lastUsage);
+            meter.observe(event);
             if (!receivedEvent && event.type !== "error") {
               receivedEvent = true;
               recordPhase("first_event");
@@ -824,23 +948,25 @@ export function createRequestStream(
                 options.signal,
               );
               lastUsage = result.usage ?? lastUsage;
-              meter(lastUsage);
+              meter.observe(event, result);
               const measured = measuredInput(result.usage);
               mark("model-done", { inputTokens: measured, cacheRead: result.usage?.cacheRead,
                 outputTokens: result.usage?.output, reason: result.stopReason });
               if (result.stopReason === "aborted" && !signal.aborted) throw Error("model_stream_aborted");
               if (result.stopReason === "error" || result.stopReason === "aborted") throw result;
-              if (result.stopReason === "length") {
-                // Never execute tool arguments from a response cut off by the provider.
+              if (result.stopReason === "length" || event.reason === "length" || event.message?.stopReason === "length") {
+                // Retain prose only. Never reuse a partial message, even when
+                // the adapter salvaged complete JSON for every tool call.
                 const finalText = result.content.filter(p => p.type === "text").map(p => p.text).join("");
                 if (finalText) text = text.slice(0, checkpoint.textLength) + finalText;
-                throw Error("model_output_limit");
+                throw truncatedResponse;
               }
               // A normally completed mix may omit commentary. Keep transport
               // failures, truncation and aborted streams fatal to the candidate.
               if (!(message.mixOnly && result.stopReason === "stop") &&
                   !result.content?.some(p => p.type === "toolCall" || p.type === "text" && p.text?.trim()))
                 throw Error("model_empty_response");
+              if (continued && !await authorized(false)) throw Error("model_output_limit");
               if (measured)
                 calibration = Math.max(
                   0.25,
@@ -849,7 +975,9 @@ export function createRequestStream(
               publish(nextContext, measured);
               failure = undefined;
               recordPhase("settled");
-              output.push({ ...event, message: result });
+              meter.report("succeeded");
+              output.push({ ...event, message: prefix ? { ...result,
+                content: [{ type: "text", text: prefix }, ...result.content] } : result });
               output.end();
               return;
             }
@@ -860,20 +988,46 @@ export function createRequestStream(
               thinking += event.delta;
               send({ type: "thinking", text: event.delta });
             }
-            // Pi inserts one partial assistant per request. A retried adapter's
-            // fresh partial replaces that message through its subsequent updates.
-            if (event.type !== "start" || !sentStart) output.push(event);
-            if (event.type === "start") sentStart = true;
+            // Adapter partials are mutable and may acquire tool arguments later.
+            // The UI receives deltas above. Pi only sees the final trusted content.
+            if (event.type === "start" && !sentStart) {
+              output.push({ type: "start", partial: { ...event.partial, content: [] } });
+              sentStart = true;
+            }
           }
         } catch (error) {
           lastUsage = error?.usage ?? lastUsage;
-          meter(lastUsage);
+          try {
+            meter.meter(lastUsage);
+          } finally {
+            meter.report(options.signal?.aborted ? "aborted" : "failed", options.signal?.aborted);
+          }
           if (turnInputTokens || turnOutputTokens) publish(nextContext, measuredInput(error?.usage ?? lastUsage));
           const info = modelError(error, response);
           mark("model-error", { code: info.code });
           lastError = info;
           if (idleBy === undefined) waited += performance.now() - attemptStarted;
           controller.abort();
+          if (error === truncatedResponse) {
+            if (continued || !await authorized(true)) throw error;
+            continued = true;
+            send({ type: "request-phase", requestNumber, ...snapshot(), phase: "settled", lastPhase: phase });
+            // Keep the same agent context, signal, turn meters and tool receipts.
+            // The continuation instruction exists only in this outbound copy.
+            prefix = text.slice(originalOffset);
+            if (prefix) current.push({ role: "assistant", api: model.api, provider: model.provider, model: model.id,
+              content: [{ type: "text", text: prefix }], stopReason: "stop", timestamp: Date.now(), usage: emptyUsage() });
+            current.push(userMessage(`上次输出被截断，工具调用已全部丢弃。当前工程版本 ${continuation.expectedRevision}。请接着已输出的文字完成原请求，只做回执尚未确认的剩余步骤，不要重复写入。需要工具时请重新生成完整调用。`));
+            checkpoint.textLength = text.length;
+            checkpoint.thinkingLength = thinking.length;
+            requestNumber = ++requestCount;
+            attempt = 0;
+            lastError = undefined;
+            nextContext = requestContext();
+            publish(nextContext);
+            status("retrying", "输出达到上限，已丢弃截断的工具调用，正在继续本轮");
+            continue;
+          }
           if (options.signal?.aborted || retries >= 3) throw error;
           if ((lowEffort || (reasoning && effortDefault)) && waited < waitBudget && attempt < 3 && [400, 422].includes(info.status) &&
               /reasoning[_ .-]?(?:effort|level)/i.test(error?.errorMessage ?? error?.message ?? String(error))) {
@@ -937,7 +1091,7 @@ export function createRequestStream(
       const truncated = !aborted && error?.message === "model_output_limit";
       if (truncated) reason = "达到模型输出上限，本轮回复未完成，已保留收到的文字。";
       diagnostics = snapshot();
-      send({ type: "request-phase", requestNumber, ...diagnostics, phase: "settled", lastPhase: phase });
+      send({ type: "request-phase", requestNumber: requestNumber ?? requestCount + 1, ...diagnostics, phase: "settled", lastPhase: phase });
       const suggestion = aborted ? undefined : info.code === "model_ttfb_timeout"
         ? high ? "可调低推理强度或切换模型后重试。" : "可检查网络或代理，或切换模型后重试。"
         : info.transient ? "可检查网络或代理后重试。" : undefined;
@@ -952,8 +1106,8 @@ export function createRequestStream(
       const final = {
         role: "assistant",
         content:
-          (aborted || truncated) && text.length > checkpoint.textLength
-            ? [{ type: "text", text: text.slice(checkpoint.textLength) }]
+          (aborted || truncated || prefix) && text.length > originalOffset
+            ? [{ type: "text", text: text.slice(originalOffset) }]
             : [],
         api: model.api,
         model: model.id,
@@ -972,6 +1126,7 @@ export function createRequestStream(
     streamFn,
     expandTools,
     observeTool(result, name, params) {
+      continuation = result.continuation;
       if (name === "music_skill" && result.skillDigest) skillLoads.set(result.id, result.skillDigest);
       toolReturned = true;
       if (!result.isError) needsRecoveryPlanning = false;
@@ -990,6 +1145,10 @@ export function createRequestStream(
 }
 
 process.on("message", async (m) => {
+  if (m.type === "continuation-result") {
+    continuationReply?.(m.ok);
+    return;
+  }
   if (m.type === "tool-result") {
     waiting.get(m.id)?.(m);
     return;

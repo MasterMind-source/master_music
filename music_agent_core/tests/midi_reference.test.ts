@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -53,9 +53,57 @@ test("serialized MIDI project skills enforce the UTF-8 budget before publication
   assert.throws(() => store.saveProject({ ...base, body: body + "x" }), /8192/);
   assert.equal(store.get(id).body, body);
   assert.ok(createTurnSkills(store.details(), "").context.includes(body));
+  const original = read();
+  // Unchanged body approval cannot bypass the serialized file cap.
+  writeFileSync(join(root, "skills", id, "SKILL.md"), original.replace("category:", " \ncategory:"));
+  assert.equal(store.get(id).bodySha256, skill.bodySha256);
+  const oversized = createTurnSkills(store.details(), "$" + id);
+  assert.equal(oversized.context, "");
+  assert.deepEqual(oversized.warnings, ["skill_budget_exhausted: $" + id]);
+  assert.throws(() => oversized.load({ action: "load", skill_id: id }, "large"), /skill_budget_exhausted/);
   const replaced = store.saveProject({ ...base, body: "新内容" });
   assert.equal(replaced.mode, "off");
   assert.equal(replaced.projectPinned, false);
   assert.throws(() => store.setMode(id, "pinned", skill), /已变更/);
   assert.equal(createTurnSkills(store.details(), "$" + id).context, "");
+});
+
+test("MIDI mounts and loads complete bodies within the 4, 12 and 24 KiB turn budgets", t => {
+  const root = mkdtempSync(join(realpathSync.native(tmpdir()), "midi-skill-budget-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const store = createSkillStore(join(root, "builtin"), root, join(root, "user"));
+  const midiIds = ["a", "b", "c"].map(prefix => "midi-reference-" + prefix.repeat(20));
+  const bodies = midiIds.map(id => "音".repeat(2300) + id);
+  for (const [index, id] of midiIds.entries()) {
+    const skill = store.saveProject({ id, name: id, description: "MIDI", body: bodies[index] });
+    store.setMode(id, "auto", skill);
+  }
+  const load = (id: string) => ({ action: "load", skill_id: id });
+  const unrelated = createTurnSkills(store.details(), "调整混音");
+  assert.equal(unrelated.context, "");
+  assert.throws(() => unrelated.load(load(midiIds[0]), "unselected"), /skill_unavailable/);
+
+  for (let index = 0; index < 25; index++) {
+    const id = "user-" + String(index).padStart(2, "0");
+    store.saveUser({ id, name: id, description: "编曲".repeat(38), body: "x".repeat(16384) });
+  }
+  store.setMode("user-00", "pinned");
+  const turn = createTurnSkills(store.details(), midiIds.map(id => "$" + id).join(" "));
+  const catalogStart = turn.context.indexOf("\n\nAvailable music skills");
+  assert.ok(catalogStart > 0);
+  assert.equal(Buffer.byteLength(turn.context.slice(0, catalogStart)), 12 * 1024);
+  const catalog = turn.context.slice(catalogStart);
+  assert.ok(Buffer.byteLength(catalog) > 3800 && Buffer.byteLength(catalog) <= 4 * 1024);
+  assert.doesNotMatch(catalog, /midi-reference-/);
+  assert.ok(turn.context.includes(bodies[0]));
+  assert.doesNotMatch(turn.context, new RegExp("\\$" + midiIds[1]));
+  assert.deepEqual(turn.warnings, midiIds.slice(1).map(id => "skill_budget_exhausted: $" + id));
+
+  const loaded = turn.load(load(midiIds[1]), "midi");
+  assert.equal(loaded, bodies[1]);
+  assert.throws(() => turn.load(load(midiIds[2]), "too-large"), /skill_budget_exhausted/);
+  const pad = turn.load(load("user-00"), "padding");
+  const contextWithWarnings = [turn.context, ...turn.warnings].join("\n");
+  assert.equal(Buffer.byteLength(contextWithWarnings + loaded + pad), 24 * 1024);
+  assert.throws(() => turn.load(load(midiIds[0]), "exhausted"), /skill_budget_exhausted/);
 });

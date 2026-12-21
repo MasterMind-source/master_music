@@ -23,20 +23,27 @@ from public_privacy import check_privacy
 ROOT = Path(__file__).resolve().parents[1]
 DESTINATION = ROOT / "docs/assets/manual"
 SIZE = (1600, 1000)
-SHOTS = {
-    "01-workspace": ("潮汐来信", "晚风 · 长笛", "律动 · 鼓组", "缩放全曲"),
-    "02-provider": ("选择供应商预设", "OpenAI"),
-    "03-connection": ("配置连接", "Base URL"),
-    "04-model-test": ("选择模型并测试连接", "默认推理档位", "gpt-5.4"),
-    "05-direct": ("自由直写", "八分音符", "直接播放"),
+MANUAL_SHOTS = {
+    "01-workspace": ("潮汐来信", "晚风 · 长笛", "律动 · 鼓组", "缩放全曲", "版本历史"),
+    "02-provider": ("添加供应商", "API 请求地址", "测试连接"),
+    "03-connection": ("API Key", "API 请求地址", "默认模型"),
+    "04-model-test": ("默认推理档位", "gpt-5.4", "测试连接"),
+    "05-direct": ("自由直写", "八分音符", "查看编曲台", "试听与优化"),
     "06-guided": ("引导追问", "① 等船", "② 离港", "③ 入夜"),
-    "07-blueprint": ("收起蓝图", "已填 11 项", "特别要求或禁忌"),
+    "07-blueprint": ("创作蓝图", "启用蓝图", "特别要求或禁忌"),
     "08-piano-roll": ("试听此片段", "应用相对力度", "统一力度"),
-    "09-mixer": ("Return · 混响", "混响发送", "6 段 EQ", "压缩器", "限幅器", "LUFS", "dBTP"),
+    "09-mixer": ("Return · 混响", "混响发送", "EQ · 槽 1", "压缩器", "限幅器", "LUFS", "dBTP"),
     "10-refine": ("工程已保存", "尼龙吉他稍微靠右", "电钢琴移到了左侧"),
     "11-export": ("导出 WAV", "导出 MP3", "导出整曲 MIDI", "导出 MusicXML", "导出分轨", "导出 DAW 交接包"),
     "12-ai-mix": ("让 AI 混音优化", "混音方向", "开始混音"),
 }
+# These capture-only views exercise entry points explained in the manual text.
+UI_SHOTS = {
+    "13-other-functions": ("其他功能", "保留旋律换风格", "输入目标风格"),
+    "14-appearance": ("外观与快捷键", "外观主题", "极简", "深炭", "暖纸", "霓虹", "Alt+← / →"),
+    "15-telemetry": ("对话偏好", "隐私与匿名诊断上报", "默认关闭", "始终不会上传"),
+}
+CAPTURE_SHOTS = MANUAL_SHOTS | UI_SHOTS
 SAFE_HOSTS = {
     "api.example.invalid", "api.openai.com", "api.anthropic.com",
     "api.deepseek.com", "generativelanguage.googleapis.com", "www.w3.org",
@@ -123,11 +130,17 @@ def verify_png(file):
 def verify_dom(file, required):
     data = json.loads(file.read_text())
     require(all(label in data["text"] for label in required), f"{file.name}: missing expected rendered text")
-    values = {node.get("value") for node in data["dom"]}
-    if file.stem == "03-connection.dom":
-        require("https://api.example.invalid/v1" in values, "missing demo URL")
-    if file.stem == "04-model-test.dom":
-        require({"gpt-5.4", "high"} <= values, "missing reasoning effort")
+    fields = {dict(node["attributes"]).get("aria-label"): node["value"]
+              for node in data["dom"] if "value" in node}
+    if file.name == "03-connection.dom.json":
+        require(fields.get("Base URL") == "https://api.example.invalid/v1", "missing demo URL")
+    if file.name == "04-model-test.dom.json":
+        require(fields.get("Model ID") == "gpt-5.4"
+                and any(node.get("value") == "high" for node in data["dom"]), "missing reasoning effort")
+    if file.name == "15-telemetry.dom.json":
+        toggles = [node for node in data["dom"] if dict(node["attributes"]).get("data-testid") == "telemetry-toggle"]
+        require(len(toggles) == 1 and toggles[0].get("checked") is False,
+                "anonymous diagnostics must be off in a fresh profile")
     scan_sensitive(data["text"], f"{file.name} rendered text")
     for node in data["dom"]:
         scan_sensitive(" ".join(node["text"]), f"{file.name} DOM text")
@@ -136,7 +149,10 @@ def verify_dom(file, required):
             # Internal mixer identifiers and the preview URI scheme are not usernames.
             if name == "src":
                 value = value.removeprefix("master-media://preview/")
-            if (name, value) in {("class", "master-meter"), ("data-channel", "master")}:
+            if (name, value) in {
+                ("class", "master-meter"), ("data-channel", "master"),
+                ("data-testid", "mixer-strip-master-master"), ("data-testid", "mixer-select-master"),
+            }:
                 continue
             scan_sensitive(value, f"{file.name} DOM attribute {name}")
         if "value" in node:
@@ -146,12 +162,15 @@ def verify_dom(file, required):
 
 
 def audit(directory, with_dom=False):
+    expected = CAPTURE_SHOTS if with_dom else MANUAL_SHOTS
     files = sorted(directory.glob("*.png"))
-    require({file.stem for file in files} == SHOTS.keys(), f"{directory.name}: missing or extra screenshots")
+    actual = {file.stem for file in files}
+    require(actual == expected.keys(),
+            f"{directory.name}: missing {sorted(expected.keys() - actual)}, extra {sorted(actual - expected.keys())}")
     hashes = set()
     for file in files:
         if with_dom:
-            verify_dom(file.with_suffix(".dom.json"), SHOTS[file.stem])
+            verify_dom(file.with_suffix(".dom.json"), expected[file.stem])
         digest, pixels, entropy, contrast = verify_png(file)
         require(pixels not in hashes, f"{file.name}: duplicate screenshot")
         hashes.add(pixels)
@@ -160,7 +179,7 @@ def audit(directory, with_dom=False):
 
 
 def compare(first, second):
-    for name in SHOTS:
+    for name in CAPTURE_SHOTS:
         for shot in (first, second):
             require((shot / (name + ".png")).is_file(), f"{name}: missing repeat capture")
         with Image.open(first / (name + ".png")) as left, Image.open(second / (name + ".png")) as right:
@@ -219,8 +238,8 @@ def generate(repeat):
         chosen = subprocess.check_output(["fc-match", "-f", "%{family}", family], text=True)
         require(chosen == family, f"Install the {family} font for repeatable captures.")
 
-    # Inherit only the display/toolchain environment. The fixture uses a new
-    # profile, bundled skills, the offline example and a loopback model service.
+    # Inherit only the display/toolchain environment. The fixture starts with a
+    # fresh profile, a seeded project, bundled skills and a loopback model service.
     display = {key: os.environ[key] for key in ("DISPLAY", "XAUTHORITY", "PATH") if key in os.environ}
     scratch = ROOT / ".tmp"
     scratch.mkdir(exist_ok=True)
@@ -229,10 +248,10 @@ def generate(repeat):
         if repeat:
             compare(capture, capture_once(Path(work) / "repeat", display, scratch))
         DESTINATION.mkdir(parents=True, exist_ok=True)
-        require({file.stem for file in DESTINATION.glob("*.png")} <= SHOTS.keys(),
+        require({file.stem for file in DESTINATION.glob("*.png")} <= MANUAL_SHOTS.keys(),
                 "unexpected PNGs in the manual destination")
-        for file in sorted(capture.glob("*.png")):
-            shutil.copyfile(file, DESTINATION / file.name)
+        for name in MANUAL_SHOTS:
+            shutil.copyfile(capture / (name + ".png"), DESTINATION / (name + ".png"))
 
 
 def main():

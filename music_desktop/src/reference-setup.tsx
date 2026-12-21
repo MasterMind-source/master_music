@@ -292,6 +292,8 @@ export function ReferenceSetup({
   onPlay,
   onImported,
   onUseAuditionNote,
+  onUseReference,
+  onReferenceChange,
   onSkillsChanged,
   onOpenSkillSettings,
 }: {
@@ -308,6 +310,8 @@ export function ReferenceSetup({
   onPlay: () => void;
   onImported?: () => void;
   onUseAuditionNote?: (text: string) => void;
+  onUseReference?: (asset: ReferenceAsset) => void;
+  onReferenceChange?: () => void;
   onSkillsChanged?: (skills: SkillSummary[]) => void;
   onOpenSkillSettings?: () => void;
 }) {
@@ -534,6 +538,7 @@ export function ReferenceSetup({
 
   async function run(label: string, operation: () => Promise<void>, isExtract = false) {
     if (pending.current) return;
+    onReferenceChange?.();
     pending.current = true;
     setError("");
     setStatus(label);
@@ -633,6 +638,7 @@ export function ReferenceSetup({
 
   async function handleGenerateSkill() {
     if (!asset || readOnly || draftStale || !canGenerateSkill || skillBusy) return;
+    onReferenceChange?.();
     setSkillBusy(true);
     setSkillError("");
     setSkillMessage("");
@@ -1027,6 +1033,10 @@ export function ReferenceSetup({
               <small>本地音频分析{listeningNote ? " + 听感笔记" : ""} · 默认关闭</small>
             </div>
             <div className="reference-player-actions">
+              {onUseReference && asset && (
+                <button type="button" disabled={!!status || skillBusy || draftStale || importBusy}
+                  onClick={() => onUseReference(asset)}>生成并用于本次创作</button>
+              )}
               <button type="button" disabled={skillBusy || draftStale} onClick={() => void handleGenerateSkill()}>
                 {skillBusy ? "正在生成草稿…" : "生成项目参考技能"}
               </button>

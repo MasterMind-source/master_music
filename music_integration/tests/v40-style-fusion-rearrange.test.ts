@@ -140,6 +140,51 @@ test('Lite transactional restyle preserves Lead events and checkpoint restores a
   assert.deepEqual((await service.adapter.call('project_dump')).project, before);
 });
 
+test('Lite clip restyle keeps projected bend resets and rolls back on playback-only drift', async t => {
+  const workspace = await mkdtemp(path.join(os.tmpdir(), 'music-bend-'));
+  const service = new MusicService({ binary: engine, workspace, engineKind: 'lite' });
+  t.after(async () => { await service.close(); await rm(workspace, { recursive: true, force: true }); });
+  await service.start();
+  await service.invoke('music_project', { action: 'create', name: 'clip-bends' });
+  await service.adapter.call('project_apply', { project: { tracks: [
+    { track_id: 'lead', role: 'lead', notes: [{ pitch: 76, start: 0, length: 4, velocity: 88 }] },
+    { track_id: 'bass', role: 'bass', clips: [
+      { clip_id: 'cropped', start: 0, length: 2, source_offset: 1,
+        notes: [{ note_id: 10, pitch: 48, start: 1, length: 1, velocity: 90, channel: 0 }],
+        cc: [{ controller: 11, channel: 0, beat: 1.5, value: 70 }],
+        pitch_bend: [{ beat: 0.5, value: 2048, channel: 0 }, { beat: 3, value: 4096, channel: 0 }] },
+      { clip_id: 'late', start: 6, length: 2, source_offset: 0, notes: [], cc: [],
+        pitch_bend: [{ beat: 1, value: -512, channel: 0 }] },
+    ] },
+  ] } });
+  const bass = async () => (await service.adapter.call('session_summary', { include_notes: true })).tracks[1];
+  const before = (await service.adapter.call('project_dump')).project;
+  const original = await bass();
+  assert.deepEqual(original.pitch_bend, [
+    { beat: 0, value: 2048, channel: 0 }, { beat: 2, value: 0, channel: 0 },
+    { beat: 7, value: -512, channel: 0 }, { beat: 8, value: 0, channel: 0 },
+  ]);
+  const result = await service.invoke('music_arrange', request);
+  const after = await bass();
+  assert.ok(after.notes.some((note: { channel: number; start: number }) => note.channel === 0 && note.start >= 2 && note.start < 7));
+  assert.deepEqual(after.pitch_bend, original.pitch_bend);
+  assert.deepEqual(after.cc, original.cc);
+  await service.invoke('music_project', { action: 'checkpoint_restore', checkpoint_id: result.checkpoint_id, rearrangement_only: true });
+  assert.deepEqual((await service.adapter.call('project_dump')).project, before);
+
+  // Leave the dump intact and corrupt only the projected reset during readback.
+  const call = service.adapter.call.bind(service.adapter);
+  let applied = false;
+  t.mock.method(service.adapter, 'call', async (op: string, ...args: any[]) => {
+    const reply = await call(op, ...args);
+    if (op === 'project_apply') applied = true;
+    if (applied && op === 'session_summary' && args[0]?.include_notes) reply.tracks[1].pitch_bend[1].beat = 8;
+    return reply;
+  });
+  await assert.rejects(service.invoke('music_arrange', request), /rearrange_write_failed/);
+  assert.deepEqual((await service.adapter.call('project_dump')).project, before);
+});
+
 test('restyle preserves existing CC, automation, FX, mix and master without top-level grants', async t => {
   const workspace = await mkdtemp(path.join(os.tmpdir(), 'music-default-'));
   const service = new MusicService({ binary: engine, workspace, engineKind: 'lite' });

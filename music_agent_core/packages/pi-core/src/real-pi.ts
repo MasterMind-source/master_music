@@ -45,6 +45,49 @@ const normalizeApi = (value: string | undefined): string => {
   return protocol === "responses" || protocol === "openai-responses" ? "openai-responses" : "openai-completions";
 };
 
+export type ModelLimits = { contextWindow: number; maxTokens: number };
+
+/** Conservative request defaults for the same model IDs on desktop and standalone Pi. */
+export function resolveModelLimits(
+  modelId: string,
+  protocol?: string,
+  override: { contextWindow?: number | null; maxTokens?: number | null } = {},
+): ModelLimits {
+  const id = modelId.trim().toLowerCase().split("/").at(-1) ?? "";
+  let contextWindow = 32_768;
+  let maxTokens = 8_192;
+  if (/^gemini-1\.5-pro(?:-|$)/.test(id))
+    contextWindow = 2_097_152;
+  else if (/^gemini-(?:1\.5|2\.0)(?:-|$)/.test(id))
+    contextWindow = 1_048_576;
+  else if (/^gemini-(?:2\.5|3(?:\.\d+)?)(?:-|$)/.test(id))
+    [contextWindow, maxTokens] = [1_048_576, 32_768];
+  else if (/^claude-(?:opus|sonnet|haiku)-4(?:-|$)|^claude-3-7-sonnet(?:-|$)/.test(id))
+    [contextWindow, maxTokens] = [200_000, 32_768];
+  else if (/^claude-/.test(id)) contextWindow = 200_000;
+  else if (/^gpt-4\.1(?:-|$)/.test(id))
+    [contextWindow, maxTokens] = [1_047_576, 32_768];
+  else if (/^gpt-5(?:[.-]|$)/.test(id))
+    [contextWindow, maxTokens] = [400_000, 32_768];
+  else if (/^gpt-6\.[123]-(?:sol|astra)(?:-|$)|^o[134](?:-|$)/.test(id))
+    [contextWindow, maxTokens] = [200_000, 32_768];
+  else if (/^(?:gpt-4o|gpt-4-turbo|mistral|qwen|llama-3\.1)/.test(id))
+    contextWindow = 128_000;
+  else if (/^deepseek-(?:chat|reasoner|flash|v4-(?:flash|pro))(?:-|$)/.test(id))
+    [contextWindow, maxTokens] = [128_000, 32_768];
+  else if (protocol === "google-generative-ai") contextWindow = 1_048_576;
+  else if (protocol === "anthropic-messages") contextWindow = 200_000;
+
+  const { contextWindow: configuredContext, maxTokens: configuredOutput } = override;
+  if (typeof configuredContext === "number" && Number.isSafeInteger(configuredContext) && configuredContext >= 1024 && configuredContext !== contextWindow) {
+    contextWindow = configuredContext;
+    maxTokens = Math.min(maxTokens, Math.floor(contextWindow / 4));
+  }
+  if (typeof configuredOutput === "number" && Number.isSafeInteger(configuredOutput) && configuredOutput > 0)
+    maxTokens = configuredOutput;
+  return { contextWindow, maxTokens: Math.min(maxTokens, contextWindow - 1) };
+}
+
 export async function loadIsolatedPi(root: string) {
   const projectRoot = resolve(import.meta.dirname, "../../..");
   const buildDir = join(projectRoot, "build");
@@ -70,7 +113,19 @@ export async function createRealPiSession(isolationRoot: string, runtime?: Runti
   const faux = external ? undefined : ai.registerFauxProvider({ provider: "offline-deterministic", models: [{ id: "replay-v1", reasoning: false, contextWindow: 32768, maxTokens: 4096 }] }); if (faux) faux.setResponses(fauxResponses(ai, options.fauxScenario ?? "security"));
   const credentials = auth.AuthStorage.inMemory(); await credentials.modify(external?.provider ?? "offline-deterministic", async () => ({ type: "api_key", key: external ? (options.apiKey ?? "") : "offline" }));
   const modelRuntime = await coding.ModelRuntime.create({ credentials, modelsPath: join(root, "pi-agent/models.json"), allowModelNetwork: Boolean(external), refreshOnCreate: false }); let model: any;
-  if (external) { modelRuntime.registerProvider(external.provider, { baseUrl: external.baseUrl, api: external.api, models: [{ id: external.id, name: external.id, api: external.api, reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: options.contextWindow ?? 128000, maxTokens: options.maxTokens ?? 8192, baseUrl: external.baseUrl }] }); model = modelRuntime.getModel(external.provider, external.id); }
+  if (external) {
+    modelRuntime.registerProvider(external.provider, {
+      baseUrl: external.baseUrl,
+      api: external.api,
+      models: [{
+        id: external.id, name: external.id, api: external.api, reasoning: false, input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        ...resolveModelLimits(external.id, external.api, options),
+        baseUrl: external.baseUrl,
+      }],
+    });
+    model = modelRuntime.getModel(external.provider, external.id);
+  }
   else { model = faux!.getModel(); modelRuntime.registerProvider(model.provider, { baseUrl: model.baseUrl, api: model.api, models: [{ id: model.id, name: model.name, api: model.api, reasoning: model.reasoning, input: model.input, cost: model.cost, contextWindow: model.contextWindow, maxTokens: model.maxTokens, baseUrl: model.baseUrl }] }); }
   if (!model) throw new Error("configured Pi model unavailable");
   await modelRuntime.refresh({ allowNetwork: false });

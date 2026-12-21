@@ -6,8 +6,10 @@ import type { ReplyStyleId } from "./reply-styles";
 
 // Sandboxed preloads cannot require local modules. Apply at parser start, even
 // when Chromium has not yet inserted <html> into the empty document.
-const argument = process.argv.slice().reverse().find(arg => arg.startsWith("--music-theme="))?.slice("--music-theme=".length);
+const args = process.argv.slice().reverse();
+const argument = args.find(arg => arg.startsWith("--music-theme="))?.slice("--music-theme=".length);
 const initialTheme: Theme = argument === "dark" || argument === "eyecare" || argument === "neon" ? argument : "light";
+const showOfflineExample = args.find(arg => arg.startsWith("--music-offline-example=")) === "--music-offline-example=true";
 if (typeof document !== "undefined") {
   if (document.documentElement) document.documentElement.dataset.theme = initialTheme;
   else {
@@ -47,11 +49,14 @@ async function invokeEdit(id: string, op: string, ...args: unknown[]) {
 const desktop: Desktop = {
   ...nativeAudio,
   initialTheme,
+  showOfflineExample,
   async setTheme(theme) {
     await ipcRenderer.invoke("desktop:set-theme", theme);
     document.documentElement.dataset.theme = theme;
     window.dispatchEvent(new Event("music-theme"));
   },
+  getTelemetryEnabled: () => ipcRenderer.invoke("desktop:get-telemetry-enabled"),
+  setTelemetryEnabled: (enabled) => ipcRenderer.invoke("desktop:set-telemetry-enabled", enabled),
   renameProject: (id, name, revision) => invokeEdit(id, "renameProject", name, revision),
   getSongMeta: id => ipcRenderer.invoke("desktop-project", id, "getSongMeta"),
   setSongMeta: (id, meta) => ipcRenderer.invoke("desktop-project", id, "setSongMeta", meta),

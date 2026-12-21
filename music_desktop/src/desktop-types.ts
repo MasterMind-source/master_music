@@ -1,6 +1,6 @@
 import type { ListenDesktop } from "./listen-contract";
 import type { AudioFailure, AudioStatus, ListeningNote, ListeningRequest, AudioVerification } from "./native-audio";
-import type { ModelPick } from "./composer-options";
+import type { ModelPick, StyleFeature } from "./composer-options";
 import type { LegacySkill, SaveUserSkillInput, SkillAuthorization, SkillDetail, SkillMode, SkillSummary } from "../../music_agent_core/types.js" with { "resolution-mode": "import" };
 export type { LegacySkill, SaveUserSkillInput, SkillAuthorization, SkillDetail, SkillMode, SkillSummary };
 import type { ProviderInput, ProviderState } from "./model-connection";
@@ -297,7 +297,26 @@ export type ReferenceStem = {
   name: string; url: string; integrated_lufs: number | null; relative_lufs: number | null;
   start_seconds: number; end_seconds: number;
 };
-export type ReferenceSkillDraft = SaveUserSkillInput & { markdown: string; listeningNote?: string };
+export type ReferenceSkillDraft = SaveUserSkillInput & { markdown: string; bodySha256: string; listeningNote?: string };
+
+// Transient command payloads. No skill bodies, grants or confirmed skeletons cross this boundary.
+export type StyleRequest =
+  | { action: "start"; kind: StyleFeature; text: string }
+  | { action: "skeleton"; token: string; text: string }
+  | { action: "confirm"; token: string }
+  | { action: "useReference"; asset: ReferenceAsset }
+  | { action: "cancel" };
+export type StyleGuidance = {
+  taskId: string;
+  revision: number;
+  token: string;
+  kind: StyleFeature;
+  phase: "style" | "skeleton" | "confirm" | "reference" | "ready" | "audition" | "inspect" | "done";
+  message: string;
+  asset?: ReferenceAsset;
+  skillId?: string;
+  protectionId?: string;
+};
 export type AmtStatus = {
   python: string | null; modelDir: string | null; device: "cpu" | "cuda" | "unknown";
   availableProviders: string[];
@@ -417,7 +436,10 @@ export type SongMeta = Partial<Record<keyof typeof songFields, string>>;
 
 export interface Desktop extends ListenDesktop {
   readonly initialTheme: Theme;
+  readonly showOfflineExample: boolean;
   setTheme(theme: Theme): Promise<void>;
+  getTelemetryEnabled(): Promise<boolean>;
+  setTelemetryEnabled(enabled: boolean): Promise<boolean>;
   renameProject(id: string, name: string, revision: number): Promise<void>;
   getSongMeta(id: string): Promise<SongMeta>;
   setSongMeta(id: string, meta: SongMeta): Promise<void>;
@@ -509,7 +531,7 @@ export interface Desktop extends ListenDesktop {
   presets: (
     id: string,
   ) => Promise<{ id: string; label: string; category: string; source?:string; soundId?:string; aliases?:string[]; tags?:string[]; contentSha256?:string }[]>;
-  command: (id: string, text: string, readOnly?: boolean) => Promise<string>;
+  command(id: string, text: string | StyleRequest, readOnly?: boolean): Promise<string | StyleGuidance>;
   copyText(text: string): Promise<void>;
   chat: (id: string, text: string, style?: ReplyStyleId, turnId?: string, selection?: EditorSelection, readOnly?: boolean, preferences?: TurnPreferences) => Promise<ChatReply | { failure: ChatFailure; text?: string }>;
   compactChat(id: string,pick?:TurnPreferences["model"]): Promise<string>;

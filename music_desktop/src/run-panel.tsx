@@ -3,7 +3,7 @@ import type { RunEvent, SyncState, TurnActivity } from "./sync-types";
 
 const stages: Record<string, string> = {
   turn: "对话", request_sent: "发出请求", headers: "收到响应头", first_event: "首个事件", streaming: "接收回复",
-  settled: "请求结算", usage: "用量", tool: "工具", integration: "工程操作", reopen: "重新核盘",
+  settled: "请求结算", usage: "用量", request_output: "请求输出", tool: "工具", integration: "工程操作", reopen: "重新核盘",
   render: "渲染", audit: "分轨测量", sample: "选段", listen: "听审", diagnose: "诊断", refine: "优化",
   commit: "提交", abort: "中止", cancel: "取消",
 };

@@ -316,7 +316,7 @@ export function modelConnection(
     const models = input.models ?? old?.models ?? (preset === "ww" ? [wwPreset.recommendedAudioModel] : []);
     if (!Array.isArray(models)) throw Error("模型列表格式无效");
     const contextWindow = tokenOverride(input.contextWindow === undefined ? old?.contextWindow : input.contextWindow, 1024, "上下文窗口");
-    const maxTokens = tokenOverride(input.maxTokens === undefined ? old?.maxTokens : input.maxTokens, 1, "最大输出");
+    const maxTokens = tokenOverride(input.maxTokens === undefined ? old?.maxTokens : input.maxTokens, 1, "用户配置的输出上限");
     if (contextWindow !== undefined && maxTokens !== undefined && maxTokens >= contextWindow)
       throw Error("最大输出必须小于上下文窗口");
     const api = protocol(input.protocol ?? old?.protocol ?? template?.protocol);
@@ -417,18 +417,19 @@ export function modelConnection(
       const validDefault = configured && levels.includes(configured) ? configured : undefined;
       const effort = inherited ? defaultEffortForModel(p.protocol, modelId, validDefault) : pick.effort;
       const contextWindow = options?.contextWindow ?? p.contextWindow;
-      const maxTokens = options?.maxTokens ?? p.maxTokens;
+      const configuredMaxTokens = options?.maxTokens ?? p.maxTokens;
       return {
         info: { ...info(p), modelId },
         config: {
           protocol: p.protocol,
+          providerId: p.id,
           baseUrl: p.baseUrl,
           modelId,
           ...(audioInput === undefined ? {} : { audioInput }),
           ...(effort !== "auto" ? { effort } : {}),
           effortDefault: inherited && validDefault === undefined,
           ...(contextWindow === undefined ? {} : { contextWindow }),
-          ...(maxTokens === undefined ? {} : { maxTokens }),
+          ...(configuredMaxTokens === undefined ? {} : { maxTokens: configuredMaxTokens }),
           ...(options?.temperature === undefined ? {} : { temperature: options.temperature }),
           apiKey: credential(credentials, p.id),
           configGeneration,

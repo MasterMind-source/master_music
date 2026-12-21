@@ -9,6 +9,41 @@ export type Skill = {
   enabled: boolean;
 };
 export type CreationMode = "direct" | "guided";
+export const styleFeatures = {
+  imitate: "借鉴风格写新歌",
+  restyle: "保留旋律换风格",
+  transcribe: "参考音频扒谱与分析",
+} as const;
+export type StyleFeature = keyof typeof styleFeatures;
+
+// Only an affirmative, whole-song request should leave the ordinary chat path.
+export function explicitStyleIntent(raw: string): StyleFeature | undefined {
+  const text = raw.trim();
+  if (!text || text.startsWith("/") || text.length > 400) return;
+  const indirect = /[?？“”「」"`]|怎么|如何|能否|是否|吗[。！]?$|如果|假如|解释|讨论|举例|不要|不用|无需|别|不想|不需要|取消|不(?:再|要)?(?:模仿|参考|借鉴|保留|换|改成|改变)|\b(?:don't|not|how|if|explain)\b/iu;
+  const localEdit = /混音|混响|音量|增益|音色|声像|轨道|音轨|鼓点|鼓组|爵士鼓|低音|贝斯|伴奏|选区|小节|主歌|副歌|前奏|尾奏|\b(?:mix|track|edit|volume|bass|drums?)\b/iu;
+  if (indirect.test(text) || localEdit.test(text)) return;
+  const transcribe = /^(?:请|请帮我|帮我|我想|麻烦你)?(?:给|为|把|将|对)?(?:这段音频|这首歌|这首曲子|参考曲|参考音频|音频|上次读取的音频)?\s*(?:扒(?:个|一下|成)?谱|转谱|转录|(?:扒|转录|转)(?:成|为)\s*MIDI)(?:与分析|并分析)?[。！]?$/iu;
+  if (transcribe.test(text) ||
+      /^(?:please )?transcribe (?:this|the) (?:song|audio|recording)(?: to midi)?[.!]?$/iu.test(text)) return "transcribe";
+  const instrumentSwap = /(?:琴|吉他|笛|箫|号|管|鼓|萨克斯|合成器)(?:的声音)?(?:改成|改为|换成|变成)|(?:电子|爵士|摇滚|民谣)(?:琴|钢琴|吉他|鼓|贝司|合成器)/u;
+  const preserve = /(?:保留|保持|沿用|不改动?)(?:原(?:有|曲)?的?|这首歌的?)?主?旋律|主?旋律(?:保持)?不(?:变|动|改)|\b(?:keep|preserve) (?:the )?(?:original )?melody\b/iu;
+  const change = /(?:换|改|变)(?:一?个|一下|成|为|下)?(?:新)?(?:风格|曲风)|(?:换成|改成|改为|改编成|重编成|变成)(?:爵士|摇摆|民谣|摇滚|电子|国风|中国风|流行|管弦|电影配乐|低保真|lo-?fi|jazz|rock|folk)|\b(?:restyle|change (?:the )?style)\b/iu;
+  if (preserve.test(text) && change.test(text) && !instrumentSwap.test(text)) return "restyle";
+  const borrow = /(?:模仿|仿照|借鉴|参考|仿写).{0,42}(?:风格|曲风)/u;
+  const compose = /(?:写|创作|生成|做)(?:一首|首|一支|一段|个)?(?:新的?|原创的?)?(?:歌|曲|音乐|作品)/u;
+  if ((borrow.test(text) && compose.test(text)) ||
+      /^(?:请|帮我|请帮我|我想)?(?:模仿|仿写)(?:这首歌|这段音频|参考曲|它)的?(?:风格|曲风)[。！]?$/u.test(text) ||
+      /\b(?:write|compose|create) (?:a )?(?:new |original )?(?:song|piece) in the style of\b/iu.test(text)) return "imitate";
+}
+
+export function requestsReference(text: string, skillId: string) {
+  if (text.startsWith("/")) return false;
+  if (explicitStyleIntent(text) === "imitate" || text.startsWith("借鉴所选参考曲的风格写一首新歌。")) return true;
+  return Array.from(text.matchAll(/(?<![a-zA-Z0-9_$-])\$([a-z0-9][a-z0-9-]{0,63})(?![a-zA-Z0-9_-])/gu))
+    .some(match => match[1] === skillId);
+}
+
 export const blueprintFields = {
   style: "曲风 / 风格",
   mood: "情绪 / 意象",
@@ -176,6 +211,7 @@ export function compileBlueprintPrompt(draft: BlueprintDraft, freeText: string):
 }
 
 export type TurnPreferences = {
+  referenceAction?: string;
   creationMode?: CreationMode;
   ptc?: boolean;
   model?: ModelPick;

@@ -1,32 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { songFields, type SongMeta, type Summary, type Theme } from "./desktop-types";
-import { useTheme } from "./theme";
+import { createPortal } from "react-dom";
+import { songFields, type SongMeta, type Summary } from "./desktop-types";
 import { Icon } from "./ui-icon";
-
-const themes: Record<Theme, string> = { light: "极简", dark: "深炭", eyecare: "暖纸", neon: "霓虹" };
-
-export function ThemePicker() {
-  const theme = useTheme();
-  const popover = useRef<HTMLDivElement>(null);
-  return <div className="theme-menu">
-    <button type="button" className="window-pane-button theme-trigger" popoverTarget="theme-popover"
-      aria-label={`外观主题：${themes[theme] ?? "极简"}`} title="切换外观主题">
-      <span>{themes[theme] ?? "极简"}</span>
-      <Icon name="down" size={11}/>
-    </button>
-    <div id="theme-popover" ref={popover} popover="auto" className="theme-picker" role="group" aria-label="外观主题">
-      {(Object.keys(themes) as Theme[]).map(key =>
-        <button key={key} type="button" data-palette={key} aria-pressed={theme === key}
-          onClick={() => {
-            popover.current?.hidePopover?.();
-            void window.desktop.setTheme(key).catch(() => window.alert("主题未保存，请检查应用目录。"));
-          }}>
-          <span>{themes[key]}</span>
-          {theme === key && <Icon name="check" size={13}/>}
-        </button>)}
-    </div>
-  </div>;
-}
 
 function SongInfo({ id, close, disabled }: { id: string; close: () => void; disabled: boolean }) {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -73,13 +48,13 @@ function SongInfo({ id, close, disabled }: { id: string; close: () => void; disa
   </dialog>;
 }
 
-export function SongBar({ id, summary, disabled, frozen, refresh }: {
-  id: string; summary?: Summary; disabled: boolean; frozen: boolean; refresh: () => void;
+export function SongBar({ id, summary, title = "未命名曲目", threadStatus, disabled, frozen, refresh, openHistory }: {
+  id: string; summary?: Summary; title?: string; threadStatus?: string;
+  disabled: boolean; frozen: boolean; refresh: () => void; openHistory: () => void;
 }) {
   const [draft, edit] = useState<{ name: string; revision: number }>();
   const [panel, show] = useState(false);
   const [saving, setSaving] = useState(false);
-  const title = summary?.name ?? "未命名曲目";
   const blocked = disabled || frozen || saving || !summary;
   async function save() {
     if (blocked || !draft?.name.trim()) return;
@@ -98,7 +73,7 @@ export function SongBar({ id, summary, disabled, frozen, refresh }: {
       refresh();
     }
   }
-  return <>
+  return <div className="song-controls window-bar">
     <div className="song-title">
       {draft ? <form onSubmit={e => { e.preventDefault(); void save(); }}>
         <input autoFocus aria-label="曲名" maxLength={256} value={draft.name} disabled={saving}
@@ -108,14 +83,19 @@ export function SongBar({ id, summary, disabled, frozen, refresh }: {
           }}/>
         <button disabled={blocked || !draft.name.trim()}>保存</button>
         <button type="button" disabled={saving} onClick={() => edit(undefined)}>取消</button>
-      </form> : <button className="edit-song" aria-label="编辑曲名" disabled={blocked}
+      </form> : <button type="button" className="edit-song" aria-label="编辑曲名" disabled={blocked}
         title={frozen ? "全局冻结期间不能修改曲名" : title + " · 点击改名"}
         onClick={() => summary && edit({ name: title, revision: summary.revision })}>
         <span>{title}</span><Icon name="compose" size={14}/>
       </button>}
+      {threadStatus && <span className="thread-title" title={threadStatus}>{threadStatus}</span>}
     </div>
-    <button className="window-pane-button" aria-haspopup="dialog" aria-expanded={panel} disabled={!summary}
+    <button type="button" className="song-info-trigger" aria-haspopup="dialog" aria-expanded={panel} disabled={!summary}
       onClick={() => show(true)}>歌曲信息</button>
-    {panel && <SongInfo id={id} disabled={disabled} close={() => show(false)}/>}
-  </>;
+    <button type="button" className="version-history-trigger" aria-haspopup="dialog"
+      aria-label="版本历史" title="版本历史" onClick={openHistory}>
+      <Icon name="reset" size={16}/><span>版本历史</span>
+    </button>
+    {panel && createPortal(<SongInfo id={id} disabled={disabled} close={() => show(false)}/>, document.body)}
+  </div>;
 }

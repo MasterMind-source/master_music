@@ -20,7 +20,9 @@ export {
   isReadOnlyMusicTool, v2ToolDescriptions, v2ToolSchemas,
 } from "./packages/pi-core/src/v2-tools-contract.ts";
 export { compactToolPayload, foldHistoricalToolMessages, normalizeBatchSteps } from "./packages/pi-core/src/context-optimizer.ts";
+export { resolveModelLimits, type ModelLimits } from "./packages/pi-core/src/real-pi.ts";
 export {
   copyProjectSkills, createSkillStore, createTurnSkills, musicSkillTool, truncateSkillText, verifySkillMessages,
+  type ReferenceSkillGrant, type TurnReferenceSkills,
 } from "./packages/pi-core/src/skills.ts";
 export { downloadSound } from "./packages/pi-core/src/sound-download.ts";

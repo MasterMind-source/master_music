@@ -52,6 +52,7 @@ const workbench = workbenchWindow<BrowserWindow>(async () => {
         "../../music_agent_core/assets/master_music_logo.png",
       );
   const theme = await readTheme(app.getPath("userData"));
+  const showOfflineExample = !app.isPackaged && process.env.DESKTOP_TEST_SCENARIO === "offline-example";
   const win = new BrowserWindow({
     ...(existsSync(icon) ? { icon } : {}),
     width: 1360,
@@ -61,7 +62,7 @@ const workbench = workbenchWindow<BrowserWindow>(async () => {
     minHeight: 480,
     backgroundColor: themeBackground[theme],
     webPreferences: {
-      additionalArguments: [`--music-theme=${theme}`],
+      additionalArguments: [`--music-theme=${theme}`, `--music-offline-example=${showOfflineExample}`],
       sandbox: true,
       contextIsolation: true,
       nodeIntegration: false,
@@ -98,6 +99,7 @@ const workbench = workbenchWindow<BrowserWindow>(async () => {
 }, win => win.loadFile(uiFile));
 const openWorkbench = workbench.open;
 function reportStartupError(error: unknown) {
+  shutdown?.disposeTelemetry();
   console.error(error);
   app.exit(1);
 }
@@ -151,6 +153,7 @@ app.on("before-quit", (event) => {
   quitting = true;
   lifecycle("desktop", "shutdown-start");
   const close = shutdown;
+  close.disposeTelemetry();
   const deadline = setTimeout(() => {
     lifecycle("desktop", "shutdown-deadline");
     app.exit(terminationCode ?? 1);

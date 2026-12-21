@@ -489,6 +489,8 @@ type ProjectEffect = { effect_id: string; parameters: Record<string, number> };
 interface RearrangementTrack extends Omit<TrackSummary, 'notes' | 'cc' | 'mix' | 'sound_binding'> {
   notes: Note[];
   cc: ControlChange[];
+  clips?: Array<{ clip_id: string; start: number; length: number; source_offset: number;
+    notes: Note[]; cc: ControlChange[]; pitch_bend?: TrackSummary['pitch_bend'] }>;
   mix: { gain_db: number; pan: number; mute: boolean; solo: boolean };
   sound_binding: SoundBinding | null;
   effects: ProjectEffect[];
@@ -498,6 +500,30 @@ interface RearrangementProject {
   tracks: RearrangementTrack[];
   timeline: { bpm: number; numerator: number; denominator: number; meter_map?: unknown[] };
   master: { effects: ProjectEffect[] } & Record<string, unknown>;
+}
+
+// The summary projects clip offsets and trims into song time. Keep the dump intact for rollback.
+function rearrangementEvents(tracks: TrackSummary[]) {
+  const playback = new Map(tracks.map(track => [track.track_id, track]));
+  return (track: RearrangementTrack) => {
+    if (!track.clips?.length) return track;
+    const events = playback.get(track.track_id);
+    if (!events?.notes || !events.cc) throw new IntegrationError('precondition', 'rearrange_clip_events_missing');
+    return { notes: events.notes, cc: events.cc, pitch_bend: events.pitch_bend };
+  };
+}
+
+// Clip sources require explicit project-wide note IDs, including notes outside the visible crop.
+function firstFreeNoteId(tracks: RearrangementTrack[]) {
+  let next = 0;
+  for (const track of tracks) {
+    for (const source of [track, ...(track.clips ?? [])]) {
+      for (const note of source.notes) {
+        if (typeof note.note_id === 'number') next = Math.max(next, note.note_id + 1);
+      }
+    }
+  }
+  return next;
 }
 
 function replaceMixEffects(effects: ProjectEffect[], replacements: Record<string, Record<string, number> | undefined>) {
@@ -2255,7 +2281,10 @@ export class MusicService {
   ) {
     const check = () => { if (signal?.aborted) throw new IntegrationError('execution_failed', 'rearrange_cancelled'); };
     const { project } = await this.adapter.call('project_dump') as { project: RearrangementProject };
-    const leadTracks = project.tracks.filter((track) => leads.some(({ track_id }) => track_id === track.track_id));
+    const eventsFor = rearrangementEvents(project.tracks.some(track => track.clips?.length)
+      ? (await this.summary({ include_notes: true })).tracks : []);
+    const leadTracks = project.tracks.filter(track => leads.some(({ track_id }) => track_id === track.track_id))
+      .map(track => ({ track_id: track.track_id, notes: eventsFor(track).notes }));
     const leadNotes = leadTracks.flatMap(({ notes }) => notes).sort((a, b) => a.start - b.start);
     const duration = bpm / 60 * 16;
     const windowAt = (start_beat: number) => ({ start_beat, end_beat: Math.min(endBeat, start_beat + duration) });
@@ -2305,10 +2334,11 @@ export class MusicService {
       for (const { track_id, role } of plans) {
         check();
         const track = project.tracks.find((item) => item.track_id === track_id)!;
-        const lateStart = sounding(track.notes, initial) ? undefined : overlapStart(track.notes);
+        const { notes } = eventsFor(track);
+        const lateStart = sounding(notes, initial) ? undefined : overlapStart(notes);
         const window = lateStart === undefined ? initial : windowAt(lateStart);
         const leadRms = await measureLead(window);
-        const stem = sounding(track.notes, window) && leadRms > -100 ? await measure(track_id, window) : undefined;
+        const stem = sounding(notes, window) && leadRms > -100 ? await measure(track_id, window) : undefined;
         if (!stem || stem.rms_dbfs <= -100) {
           results.push({ track_id, role, status: 'skipped_silent_or_tacet' });
           continue;
@@ -2362,7 +2392,11 @@ export class MusicService {
     if ((timeline.meter_map?.length ?? 0) > 1) throw new IntegrationError('precondition', 'rearrange_requires_fixed_meter');
     const meter = { numerator: timeline.numerator, denominator: timeline.denominator };
     const beats = quarterBeatsPerBar(meter);
-    const role = (track: RearrangementTrack) => this.roleMaps.get(before.session_id)?.get(track.track_id) ?? inferRoleFromTrack(track);
+    const role = (track: RearrangementTrack) => {
+      const assigned = this.roleMaps.get(before.session_id)?.get(track.track_id) ?? inferRoleFromTrack(track);
+      return assigned === 'melody' ? 'lead' : assigned;
+    };
+    const eventsFor = rearrangementEvents(before.tracks);
     const leads = project.tracks.filter((track) => track.kind === 'midi' && role(track) === 'lead');
     const targets = project.tracks.filter((track) => track.kind === 'midi' && REARRANGE_ROLES.has(role(track)));
     if (!leads.length) throw new IntegrationError('precondition', 'rearrange_lead_track_required');
@@ -2392,7 +2426,8 @@ export class MusicService {
     };
     const endBeat = source.total_bars * beats;
     for (const track of targets) {
-      if (track.notes.some((note) => note.start >= endBeat) || track.cc.some((event) => event.beat > endBeat)) {
+      const { notes, cc } = eventsFor(track);
+      if (notes.some((note) => note.start >= endBeat) || cc.some((event) => event.beat > endBeat)) {
         throw new IntegrationError('precondition', 'rearrange_skeleton_does_not_cover_accompaniment');
       }
     }
@@ -2406,7 +2441,10 @@ export class MusicService {
       const start = swingGridBeat(note.start, section.groove_grid);
       return start === note.start || start + note.length > section.end_bar * beats ? note : { ...note, start };
     }) }));
-    const melody = leadPlans.flatMap(({ track, notes }) => sustainedMelody(notes, track.cc, endBeat));
+    const melody = leadPlans.flatMap(({ track, notes }) => {
+      const events = track.clips?.length ? eventsFor(track) : { notes, cc: track.cc };
+      return sustainedMelody(events.notes, events.cc, endBeat);
+    });
     const compiled = await this.recipeBlueprint(recipe, {}, original, melody, pattern_arrangers);
     const { blueprint, arrangement_spec: spec } = compiled;
     const { pack_id: packId, role_sound_overrides: overrides } = recipe.instrument_layer;
@@ -2467,12 +2505,31 @@ export class MusicService {
       bundles.find(({ manifest }) => Object.hasOwn(pattern_arrangers, manifest.arranger_id) || sectionStyles.has(manifest.style_id));
     if (bundle && !isAudioReference(bundle)) throw new IntegrationError('precondition', 'audio_reference_required');
     if (bundle?.manifest.validity === 'invalidated') throw new IntegrationError('precondition', 'reference_bundle_invalidated');
-    const tracks = plans.map(({ track, track_id, binding, role }) => {
+    let nextNoteId = targets.some(track => track.clips?.length) ? firstFreeNoteId(project.tracks) : 0;
+    const clipPlayback = new Map<string, { expectedNotes: Note[]; expectedCc: ControlChange[]; bends: TrackSummary['pitch_bend'] }>();
+    const tracks = plans.map(({ track, track_id, binding, role, channel }) => {
       const events = generated.tracks.find((item) => item.track_id === track_id);
       const trackMix = mix?.tracks.find((item) => item.track_id === track_id);
+      const notes = events?.notes ?? [];
+      const keepCc = !input.allow_automation && (track.cc.length > 0 || track.clips?.some(clip => clip.cc.length));
+      const cc = keepCc ? track.cc : events?.cc ?? [];
+      // A new note clip can bridge gaps in channel ownership. Materialize the engine's
+      // projected bends (including automatic resets) in song time, independent of CC crops.
+      const originalEvents = eventsFor(track);
+      const bends = originalEvents.pitch_bend;
+      if (track.clips?.length) clipPlayback.set(track_id, { expectedNotes: notes, expectedCc: keepCc ? originalEvents.cc : cc, bends });
+      const clips = track.clips?.length ? [
+        ...track.clips.filter(clip => keepCc && clip.cc.length)
+          .map(({ pitch_bend: _bends, ...clip }) => ({ ...clip, notes: [] })),
+        ...(bends?.length ? [{ clip_id: crypto.randomUUID(), start: 0, source_offset: 0,
+          length: track.clips.reduce((end, clip) => Math.max(end, clip.start + clip.length), endBeat),
+          notes: [], cc: [], pitch_bend: bends }] : []),
+        { clip_id: crypto.randomUUID(), start: 0, length: endBeat, source_offset: 0,
+          notes: notes.map(note => ({ ...note, channel: note.channel ?? channel, note_id: nextNoteId++ })),
+          cc: cc.map(event => ({ ...event, channel: event.channel ?? channel })) },
+      ] : undefined;
       const midi = {
-        track_id, notes: events?.notes ?? [],
-        cc: input.allow_automation || !track.cc.length ? events?.cc ?? [] : track.cc,
+        track_id, ...(clips ? { clips } : { notes, cc }),
         ...(binding ? { sound_binding: binding } : {}),
       };
       if (!trackMix) return midi;
@@ -2532,11 +2589,21 @@ export class MusicService {
           requestSignature(after.tracks.map(({ track_id }) => track_id)) !== requestSignature(project.tracks.map(({ track_id }) => track_id))) {
         throw new IntegrationError('uncertain', 'rearrange_protected_readback_mismatch');
       }
+      const playback = rearrangementEvents(clipPlayback.size ? (await this.summary({ include_notes: true })).tracks : []);
       for (const plan of plans) {
         const update = tracks.find(({ track_id }) => track_id === plan.track_id)!;
-        if (!arrangerWriteMatches(after.tracks.find(({ track_id }) => track_id === plan.track_id), {
-          channel: plan.channel, expectedNotes: update.notes, expectedCc: update.cc,
-        })) throw new IntegrationError('uncertain', 'rearrange_accompaniment_readback_mismatch');
+        const actual = after.tracks.find(({ track_id }) => track_id === plan.track_id);
+        let matches: boolean;
+        if ('clips' in update) {
+          const expected = clipPlayback.get(plan.track_id)!;
+          const projected = playback(plan.track);
+          matches = requestSignature(actual?.clips) === requestSignature(update.clips) &&
+            requestSignature(projected.pitch_bend ?? []) === requestSignature(expected.bends ?? []) &&
+            arrangerWriteMatches(projected, { channel: plan.channel, ...expected });
+        } else {
+          matches = arrangerWriteMatches(actual, { channel: plan.channel, expectedNotes: update.notes, expectedCc: update.cc });
+        }
+        if (!matches) throw new IntegrationError('uncertain', 'rearrange_accompaniment_readback_mismatch');
       }
       await this.checkpoints.setArrangement(session, compiled);
     } catch (error) {

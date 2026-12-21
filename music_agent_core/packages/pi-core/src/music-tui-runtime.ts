@@ -22,7 +22,7 @@ import type { WorkbenchStateStore } from "../../runtime-core/src/workbench-state
 import { AUDIO_READING_GUIDANCE, WorkbenchCommands, type Summary, type WorkbenchNotify } from "./workbench-commands.ts";
 import { buildContextWithSystemHook, buildSessionBeforeCompactHook, createAutoFallbackController, getFallbackTarget, CODING_TOOLS, registerMusicSkills, registerMusicSessionSecurity } from "./pi-session-bridge.ts";
 import { installBuiltinCommandOverrides, registerSlashCommands } from "./slash-commands.ts";
-import { loadIsolatedPi } from "./real-pi.ts";
+import { loadIsolatedPi, resolveModelLimits } from "./real-pi.ts";
 import { APP_NAME, renderMasterMusicHeader, type MasterMusicHeaderInfo } from "./branding.ts";
 import { discoverHqPacks } from "./hq-packs.ts";
 import {
@@ -166,15 +166,15 @@ export async function createPiMusicInteractiveSession(options: PiMusicInteractiv
       api: external.api,
       models: [...modelIds].map((id) => {
         const cfg = routedModels.find((m) => m.modelId === id);
+        const api = cfg?.api && cfg.api !== "offline-deterministic" ? cfg.api : external.api;
         return {
           id,
           name: id,
-          api: cfg?.api && cfg.api !== "offline-deterministic" ? cfg.api : external.api,
+          api,
           reasoning: cfg?.reasoning ?? false,
           input: ["text"],
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-          contextWindow: cfg?.contextWindow ?? 128000,
-          maxTokens: cfg?.maxTokens ?? 8192,
+          ...resolveModelLimits(id, api, cfg),
           baseUrl: cfg?.baseUrl ?? external.baseUrl,
         };
       }),
@@ -490,7 +490,7 @@ export async function createPiMusicInteractiveSession(options: PiMusicInteractiv
   };
 
   let lastTurnStartMs = Date.now();
-  let finalOutcome: "completed" | "error" | "aborted" = "aborted";
+  let finalOutcome: "completed" | "error" | "aborted" | "truncated" = "aborted";
   const unsubscribeTrace = runtimeHost.session?.subscribe?.((event: any) => {
     if (event?.type === "turn_start") lastTurnStartMs = Date.now();
     if (event?.type === "agent_start") {
@@ -500,11 +500,14 @@ export async function createPiMusicInteractiveSession(options: PiMusicInteractiv
     }
     if (event?.type === "agent_end" && !event.willRetry) {
       const assistant = [...(event.messages ?? [])].reverse().find((message: any) => message?.role === "assistant");
-      finalOutcome = assistant?.stopReason === "error" ? "error" : !assistant || assistant.stopReason === "aborted" ? "aborted" : "completed";
+      if (!assistant || assistant.stopReason === "aborted") finalOutcome = "aborted";
+      else if (assistant.stopReason === "length") finalOutcome = "truncated";
+      else finalOutcome = assistant.stopReason === "error" ? "error" : "completed";
     }
     if (event?.type === "agent_settled") {
       budget.dispose();
-      fallbackController.completeTurn(event.aborted ? "aborted" : finalOutcome);
+      // Pi renders the truncated message itself. Keep fallback tracking neutral.
+      fallbackController.completeTurn(event.aborted || finalOutcome === "truncated" ? "aborted" : finalOutcome);
       finalOutcome = "aborted";
     }
     if (event?.type === "message_end" && event?.message?.role === "assistant" && event.message.usage) {

@@ -3,7 +3,11 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { app } = require("electron");
 
+// Loaded by the offline-example launcher before the app creates its window.
+process.env.DESKTOP_TEST_SCENARIO = "offline-example";
+
 module.exports = async function example({ js, wait, click, resizeWindow, dir }) {
+  assert.equal(await js("desktop.showOfflineExample"), true);
   const profile = app.getPath("userData");
   const active = "JSON.parse(localStorage.getItem('music-workspace')).active";
   const stamp = () => [path.join(dir, "runtime"), path.join(dir, "../assets")].map(folder =>
@@ -57,4 +61,58 @@ module.exports = async function example({ js, wait, click, resizeWindow, dir }) 
   }
   assert.equal(sessions.size, 2);
   assert.deepEqual(stamp(), before);
+};
+
+module.exports.checkRestyle = async function checkRestyle({ js, wait, click, task }) {
+  const root = path.join(app.getPath("userData"), "tasks", task);
+  const ref = fs.readFileSync(path.join(root, "desktop-project-ref"), "utf8");
+  const project = () => JSON.parse(fs.readFileSync(path.join(root, ref, "project.mproj.json")));
+  const summary = () => js(`desktop.summary('${task}')`);
+  const guide = "[aria-label=创作引导]";
+  const send = async text => {
+    await js(`(() => {
+      const field = document.querySelector('.work textarea');
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(field, ${JSON.stringify(text)});
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await wait("!!document.querySelector('.work [aria-label=发送]:enabled')");
+    await js("document.querySelector('.work [aria-label=发送]').click()");
+  };
+  await js("document.querySelector('.studio [aria-label=收起编曲台]').click()");
+  await wait("!document.querySelector('#studio-pane')");
+  const before = project();
+  const revision = (await summary()).revision;
+  assert.equal(before.tracks[0].role, "melody");
+  assert.deepEqual(await js("Array.from(document.querySelectorAll('.edit-song:enabled span'), e=>e.textContent)"), [before.name]);
+  await send("/restyle 爵士摇摆");
+  await wait(`document.querySelector('${guide}')?.textContent.includes('按上方示例填写')`);
+  await send("骨架 C A: " + Array(5).fill("C G Am F").join(" "));
+  await wait(`document.querySelector('${guide}')?.textContent.includes('确认骨架，保存保护版本并重编')`);
+  assert.equal((await summary()).revision, revision);
+  await click("确认骨架，保存保护版本并重编", guide);
+  await wait(`document.querySelector('${guide}')?.textContent.includes('版本历史与回滚')`);
+  const after = project();
+  const arranged = (await summary()).revision;
+  assert.ok(arranged > revision);
+  assert.equal(after.session_id, before.session_id);
+  assert.deepEqual(after.tracks.map(t => t.track_id), before.tracks.map(t => t.track_id));
+  for (const [i, track] of before.tracks.entries()) {
+    if (["bass", "strings", "drums", "harmony"].includes(track.role)) {
+      assert.notDeepEqual(after.tracks[i].clips, track.clips);
+      assert.ok(after.tracks[i].clips.some(clip => clip.notes.length));
+    } else assert.deepEqual(after.tracks[i], track);
+  }
+  await click("试听", guide);
+  await wait("document.querySelector('audio[aria-label=命令试听]')?.currentTime > 0");
+  await click("版本历史与回滚", guide);
+  const safety = "[...document.querySelectorAll('.version-history[open] .version-row')].find(row => row.querySelector('.version-summary')?.textContent === '重编前保护版本')";
+  await wait(`${safety}?.querySelector('.version-row-meta span').textContent === '修订 ${revision}'`);
+  await js(safety + ".click()");
+  await click("选定历史版本 · 修订 " + revision, ".version-history");
+  await wait("document.querySelector('.version-audition audio')?.currentTime > 0");
+  await click("恢复这个版本", ".version-history");
+  await click("确认恢复", ".version-history");
+  await wait("document.querySelector('.version-result')?.textContent.includes('已保存为保护版本')");
+  assert.ok((await summary()).revision > arranged);
+  assert.deepEqual(project().tracks, before.tracks);
 };

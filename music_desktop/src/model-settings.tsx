@@ -19,6 +19,8 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import type { Protocol, ProviderInput, ProviderState, PublicProvider } from "./model-connection";
+import type { RequestOutput } from "./context-manager";
+import type { SyncState } from "./sync-types";
 
 const labels: Record<Protocol, string> = {
   "openai-completions": "OpenAI Chat",
@@ -28,7 +30,6 @@ const labels: Record<Protocol, string> = {
 };
 
 const DEFAULT_CONTEXT_WINDOW = 128000;
-const DEFAULT_MAX_TOKENS = 16384;
 
 const blankDraft = (): ProviderInput => ({
   preset: "custom",
@@ -38,7 +39,6 @@ const blankDraft = (): ProviderInput => ({
   protocol: "openai-completions",
   modelId: "",
   contextWindow: DEFAULT_CONTEXT_WINDOW,
-  maxTokens: DEFAULT_MAX_TOKENS,
 });
 
 function providerMonogram(name: string) {
@@ -77,14 +77,44 @@ export function ModelSettings({
   const [verifyingAudio, setVerifyingAudio] = useState(false);
   const [tab, setTab] = useState<SettingsTab>("models");
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [telemetryEnabled, setTelemetryEnabled] = useState<boolean>();
+  const [telemetrySaving, setTelemetrySaving] = useState(false);
+  const [telemetryError, setTelemetryError] = useState("");
   const [state, setState] = useState<ProviderState>();
   const [draft, edit] = useState<ProviderInput>();
   const [busy, lock] = useState(false);
   const [message, report] = useState("");
   const [models, setModels] = useState<string[]>([]);
   const [visible, show] = useState(false);
+  const [requestOutput, setRequestOutput] = useState<RequestOutput>();
 
   const api = window.desktop.providers;
+  useEffect(() => {
+    if (!settingsOpen || tab !== "general" || telemetryEnabled !== undefined) return;
+    let current = true;
+    setTelemetryError("");
+    void window.desktop.getTelemetryEnabled().then(enabled => {
+      if (current) setTelemetryEnabled(enabled);
+    }).catch(() => {
+      if (current) setTelemetryError("暂时无法读取匿名诊断设置。");
+    });
+    return () => { current = false; };
+  }, [settingsOpen, tab, telemetryEnabled]);
+
+  async function updateTelemetry(enabled: boolean) {
+    setTelemetrySaving(true);
+    setTelemetryError("");
+    try {
+      setTelemetryEnabled(await window.desktop.setTelemetryEnabled(enabled));
+    } catch {
+      const current = await window.desktop.getTelemetryEnabled().catch(() => undefined);
+      setTelemetryEnabled(current);
+      setTelemetryError("匿名诊断设置未能保存。");
+    } finally {
+      setTelemetrySaving(false);
+    }
+  }
+
   const active = state?.providers.find(p => p.id === state.activeProviderId);
   const provider = pick ? state?.providers.find(p => p.id === pick.providerId) : active;
   const modelId = pick?.modelId ?? provider?.modelId;
@@ -110,6 +140,10 @@ export function ModelSettings({
   useImperativeHandle(settingsRef, () => ({ open: showSettings, setup: () => showSettings("models", true) }));
   const useModelDefault = pick?.useModelDefault ?? !pick;
   const options = provider?.modelOptions?.find(option => option.id === modelId);
+  const configuredMaxTokens = options?.maxTokens ?? provider?.maxTokens;
+  const currentRequestOutput = requestOutput && requestOutput.providerId === provider?.id &&
+    requestOutput.modelId === modelId && requestOutput.protocol === provider?.protocol &&
+    requestOutput.configGeneration === state?.configGeneration ? requestOutput : undefined;
   const effort = useModelDefault && provider && modelId
     ? defaultEffortForModel(provider.protocol, modelId, options?.defaultEffort) : pick?.effort ?? "auto";
   const providerWords = providerQuery.trim().toLowerCase().split(/\s+/u).filter(Boolean);
@@ -143,6 +177,23 @@ export function ModelSettings({
     });
     return () => { live = false; };
   }, [settingsOpen, tab, provider?.id, modelId, effort, useModelDefault, id, state]);
+  useEffect(() => {
+    if (!settingsOpen || tab !== "models") return;
+    let live = true;
+    let receivedUpdate = false;
+    function update(sync: SyncState & { contextUsage?: { requestOutput?: RequestOutput } }) {
+      setRequestOutput(sync.contextUsage?.requestOutput);
+    }
+    const unsubscribe = window.desktop.onSyncState((taskId, sync) => {
+      if (taskId !== id) return;
+      receivedUpdate = true;
+      update(sync);
+    });
+    void window.desktop.syncState(id).then(sync => {
+      if (live && !receivedUpdate) update(sync);
+    }).catch(() => {});
+    return () => { live = false; unsubscribe(); };
+  }, [id, settingsOpen, tab]);
   async function verifyNativeAudio() {
     if (!provider || !modelId || verifyingAudio) return;
     setVerifyingAudio(true);
@@ -251,8 +302,8 @@ export function ModelSettings({
       protocol: p.protocol,
       baseUrl: p.baseUrl,
       modelId: p.modelId,
-      contextWindow: p.contextWindow ?? DEFAULT_CONTEXT_WINDOW,
-      maxTokens: p.maxTokens ?? DEFAULT_MAX_TOKENS,
+      contextWindow: p.contextWindow,
+      maxTokens: p.maxTokens,
       preset: p.preset ?? "custom",
       models: p.models,
       modelOptions: p.modelOptions,
@@ -315,6 +366,10 @@ export function ModelSettings({
               key={tab + id}
               tab={tab}
               id={id}
+              telemetryEnabled={telemetryEnabled}
+              telemetrySaving={telemetrySaving}
+              telemetryError={telemetryError}
+              updateTelemetry={updateTelemetry}
               {...prefs}
             />
           ) : (
@@ -384,6 +439,19 @@ export function ModelSettings({
                       </section>
                     );
                   })}
+                  {provider && modelId && (
+                    <section className="model-output-card" aria-label="模型输出状态">
+                      <div className="audio-capability-head">
+                        <div>
+                          <strong>模型输出上限</strong>
+                          <small>用户配置上限 · {configuredMaxTokens === undefined ?
+                            `自动${currentRequestOutput ? `（推断 ${currentRequestOutput.modelMaxTokens} tokens）` : ""}` : `${configuredMaxTokens} tokens`}</small>
+                          <small role="status">本次请求实际发送上限 · {currentRequestOutput?.sent ?
+                            currentRequestOutput.sent.maxTokens === undefined ? "服务默认" : `${currentRequestOutput.sent.maxTokens} tokens` : "暂无发送记录"}</small>
+                        </div>
+                      </div>
+                    </section>
+                  )}
                   {provider && modelId && (
                     <section className="audio-capability-card" aria-label="音频检测状态">
                       <div className="audio-capability-head">
@@ -528,7 +596,7 @@ export function ModelSettings({
                           type="number"
                           min={1024}
                           step={1024}
-                          placeholder={`自动（默认 ${DEFAULT_CONTEXT_WINDOW}）`}
+                          placeholder="自动（按模型能力）"
                           value={draft.contextWindow ?? ""}
                           onChange={e =>
                             patch({
@@ -540,12 +608,11 @@ export function ModelSettings({
                         />
                       </label>
                       <label>
-                        <span>最大输出（tokens）</span>
+                        <span>用户配置上限（tokens）</span>
                         <input
                           type="number"
                           min={1}
-                          step={1024}
-                          placeholder={`自动（默认 ${DEFAULT_MAX_TOKENS}）`}
+                          placeholder="自动（未知模型默认 8192）"
                           value={draft.maxTokens ?? ""}
                           onChange={e =>
                             patch({
@@ -557,6 +624,7 @@ export function ModelSettings({
                         />
                       </label>
                     </div>
+                    <small className="provider-empty-hint">留空时按模型能力推断。发送上限会随请求的上下文余量收紧，可在模型输出状态中查看。</small>
                   </fieldset>
 
                   <details className="provider-advanced">

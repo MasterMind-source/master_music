@@ -1884,29 +1884,268 @@ test("damaged chat history is retained and neither it nor an unreadable receipt 
   assert.equal(model.requests.length, 1);
 });
 
-test("a provider length limit retains partial output and never dispatches even parseable tool arguments", async t => {
+function truncatedReply(res, text = "前半段") {
+  const out = stream(res);
+  out.chunk({ role: "assistant", content: text });
+  for (const [index, name, args] of [
+    [0, "music_arrange", { action: "create_track", kind: "midi", name: "不应创建" }],
+    [1, "music_program", { code: "return '不应运行'" }],
+    [2, "music_inspect", { view: "summary" }],
+  ]) out.chunk({ tool_calls: [{ index, id: "discard-" + index, type: "function",
+    function: { name, arguments: JSON.stringify(args) } }] });
+  out.chunk({}, "length", { prompt_tokens: 8, completion_tokens: 13 });
+  out.finish();
+}
+
+test("length allows exactly one continuation per turn and discards every parseable call in both responses", async t => {
   let task;
   const root = await temp(t, () => task?.close());
   task = await (await runtime()).openTask(root, resources, process.execPath);
-  const model = await modelServer(t, (res, _, n) => {
-    const out = stream(res);
-    out.chunk(n === 1 ? { role: "assistant", content: "前半段" } : {
-      role: "assistant", tool_calls: [{ index: 0, id: "cut", type: "function", function: {
-        name: "music_arrange", arguments: JSON.stringify({ action: "create_track", kind: "midi", name: "不应创建" }),
-      } }],
-    });
-    out.chunk({}, "length");
-    out.finish();
-  });
-  for (const part of ["前半段", ""]) {
-    await assert.rejects(task.chat("继续编曲", model.config, () => {}), { code: "model_output_limit", resume: true });
+  const model = await modelServer(t, (res, _, n) => truncatedReply(res, ["前半段", "后半段", "", ""][n - 1]));
+  for (const part of ["前半段后半段", ""]) {
+    const turnId = randomUUID();
+    const run = () => task.chat("继续编曲", model.config, () => {}, undefined, undefined, { turnId });
+    await assert.rejects(run(), { code: "model_output_limit", resume: true });
+    await assert.rejects(run(), { code: "model_output_limit" });
     const h = await load(root);
+    assert.equal(h.lastCommittedTurnId, turnId);
     assert.equal(h.lastTurnOutcome.status, "failed");
     assert.equal(h.lastTurnOutcome.text, part);
-    assert.ok(h.messages.some(m => m.role === "assistant" && wireText(m).includes("前半段")));
+    assert.deepEqual(h.lastTurnOutcome.activity.tools, []);
+    assert.doesNotMatch(JSON.stringify(h.messages), /discard-|不应创建|不应运行|上次输出被截断/);
+    assert.ok(h.messages.some(m => m.role === "assistant" && wireText(m) === "前半段后半段"));
   }
-  assert.equal(model.requests.length, 2);
+  assert.equal(model.requests.length, 4);
+  for (const { request } of model.requests)
+    assert.doesNotMatch(JSON.stringify(request.messages), /discard-|不应创建|不应运行/);
   assert.equal((await task.summary()).tracks.length, 0);
+});
+
+async function continuationFixture(t, respond, { history, config } = {}) {
+  const { createDesktopChat } = await import("../src/chat-service.ts");
+  const { bindOperation } = await import("../src/desktop-ledger.ts");
+  const state = { revision: 4, session_id: "session" };
+  const live = {}, calls = [], accounting = [], checks = [];
+  const turnId = randomUUID(), controller = new AbortController();
+  let chat;
+  const root = await temp(t, () => chat?.close());
+  if (history) await save(root, "desktop-chat.json", history);
+  const fixture = { state, live, calls, accounting, checks, turnId, controller, root, generation: "generation-a" };
+  const host = {
+    beginTurn() {},
+    bind: (turn, id, rev) => bindOperation("task", fixture.generation, rev, 7, turn + id),
+    event(turn, call, step, fields) {
+      if (fields.request_seq) accounting.push({ turn, call, step, ...fields });
+    },
+  };
+  // Inspect the real worker's private handshake before Main validates it.
+  const { ChildProcess } = require("node:child_process");
+  const spawn = ChildProcess.prototype.spawn;
+  t.mock.method(ChildProcess.prototype, "spawn", function (...args) {
+    const result = spawn.apply(this, args);
+    this.prependListener("message", message => {
+      fixture.onMessage?.(message);
+      if (message.type !== "continuation-check") return;
+      checks.push(structuredClone(message));
+      fixture.changeBinding?.(message.binding);
+    });
+    return result;
+  });
+  chat = await createDesktopChat(root, resources, process.execPath, async (name, params, revision, context) => {
+    calls.push({ name, params, revision, context });
+    if (fixture.receipt) return fixture.receipt;
+    if (name === "music_arrange") state.revision++;
+    return { status: "succeeded", revision: state.revision };
+  }, async () => {
+    fixture.onSnapshot?.();
+    return { ...state };
+  }, async () => anchors, undefined, undefined, undefined, undefined, undefined, undefined, host);
+  chat.getSyncState = () => live;
+  chat.timeline = async () => fixture.timeline ?? [];
+  const model = await modelServer(t, (res, request, n) => respond(res, request, n, fixture));
+  const run = (budgetLimits, prompt = "继续编曲") => chat.prompt(prompt, { ...model.config, ...config }, () => {}, undefined, "detailed",
+    { turnId, budgetLimits, signal: controller.signal });
+  return Object.assign(fixture, { run, chat, requests: model.requests, host });
+}
+
+test("an over-budget attempt reports request_output once before the cancelling meter", async t => {
+  const f = await continuationFixture(t, res => answer(res, "收到", { prompt_tokens: 180001, completion_tokens: 7 }));
+  const events = [];
+  f.onMessage = message => {
+    if (message.type === "output-accounting" || (message.type === "meter" && message.turnInputTokens > 180000))
+      events.push(message.type);
+  };
+  await assert.rejects(f.run({ maxInputTokensPerRound: 180000 }), { code: "input_tokens_exceeded" });
+  assert.deepEqual(events, ["output-accounting", "meter"]);
+  assert.deepEqual(f.accounting.map(a => [a.stage, a.request_seq, a.attempt, a.status, a.output_tokens]),
+    [["request_output", 1, 1, "failed", 7]]);
+  const budget = (await load(f.root)).lastTurnOutcome.activity.budget;
+  assert.deepEqual([budget.inputTokens, budget.outputTokens], [180001, 7]);
+  assert.equal(f.requests.length, 1);
+});
+
+test("continuation keeps confirmed writes, fences duplicates, and bills each request and retry once", async t => {
+  const track = { action: "create_track", kind: "midi", name: "只建一次" };
+  const f = await continuationFixture(t, (res, _, n) => {
+    if (n === 1 || n === 4) return invokeTool(res, n === 1 ? "created" : "duplicate", "music_arrange", track);
+    if (n === 2) return truncatedReply(res);
+    if (n === 3) return fault(res, 429, { message: "busy" });
+    if (n === 5) return invokeTool(res, "remaining", "music_inspect", { view: "summary" });
+    answer(res, "已完成", { prompt_tokens: 3, completion_tokens: 7 });
+  });
+  assert.equal(await f.run(), "前半段已完成");
+  assert.equal(f.requests.length, 6);
+  assert.deepEqual(f.checks.filter(c => c.start).map(c => c.binding), [{
+    turnId: f.turnId, projectGeneration: f.generation, expectedRevision: 5,
+    confirmedOps: [f.host.bind(f.turnId, "created", 4).operation_id],
+  }]);
+  assert.deepEqual(f.calls.map(c => c.context.call), ["created", "remaining"]);
+  assert.equal(f.calls[0].context.signal, f.calls[1].context.signal);
+  assert.match(wireText(f.requests[4].request.messages.at(-1)), /ptc_write_already_dispatched/);
+  assert.match(wireText(f.requests[2].request.messages.at(-1)), /当前工程版本 5/);
+  for (const { request } of f.requests)
+    assert.doesNotMatch(JSON.stringify(request.messages), /discard-|不应创建|不应运行/);
+  assert.deepEqual(f.accounting.map(a => [a.request_seq, a.attempt, a.stopReason]), [
+    [1, 1, "toolUse"], [2, 1, "length"], [3, 1, "error"], [3, 2, "toolUse"], [4, 1, "toolUse"], [5, 1, "stop"],
+  ]);
+  for (const a of f.accounting) {
+    assert.deepEqual([a.turn, a.call, a.step], [f.turnId, "request-" + a.request_seq, "attempt-" + a.attempt]);
+    assert.equal(a.output_bytes, a.text_bytes + a.tool_argument_bytes);
+  }
+  assert.ok(f.accounting[1].ptc_source_bytes > 0);
+  assert.equal(f.accounting[1].output_tokens, 13);
+  const h = await load(f.root);
+  assert.equal(h.messages.filter(m => m.role === "user").length, 1);
+  assert.equal(h.lastTurnOutcome.activity.budget.toolCalls, 3);
+  assert.equal(h.lastTurnOutcome.activity.budget.outputTokens, f.accounting.reduce((n, a) => n + a.output_tokens, 0));
+  assert.equal(h.lastTurnOutcome.activity.budget.caps.wall, 600000);
+  assert.equal(h.lastTurnOutcome.activity.budget.caps.tools, 256);
+  assert.doesNotMatch(JSON.stringify(h.messages), /discard-|上次输出被截断/);
+});
+
+for (const [key, value] of Object.entries({
+  turnId: randomUUID(), projectGeneration: "other", expectedRevision: 8, confirmedOps: ["foreign-op"],
+})) test("continuation rejects a mismatched " + key + " despite identical prompt text", async t => {
+  const f = await continuationFixture(t, res => truncatedReply(res));
+  f.changeBinding = binding => { binding[key] = value; };
+  await assert.rejects(f.run(undefined, "同".repeat(600) + "不同结尾"), { code: "model_output_limit" });
+  assert.equal(f.checks.length, 1);
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.calls.length, 0);
+});
+
+for (const gate of ["unknown", "unconfirmed", "uncertain", "pendingSave", "pause", "cancel", "revision",
+  "generation", "pendingMix", "mixOnly", "listening", "audition", "listenLease", "tools", "time"]) {
+  test("continuation stops before another request on " + gate, async t => {
+    const write = ["unknown", "unconfirmed", "uncertain"].includes(gate);
+    const offset = Number(write || gate === "tools");
+    const now = Date.now;
+    let elapsed = 0;
+    if (gate === "time") t.mock.method(Date, "now", () => now() + elapsed);
+    const f = await continuationFixture(t, (res, _, n, f) => {
+      if (n === 1 && write) return invokeTool(res, "write", "music_arrange",
+        { action: "create_track", kind: "midi", name: "待确认" });
+      if (n === 1 && gate === "tools") return invokeTool(res, "inspect", "music_inspect", { view: "summary" });
+      if (gate === "revision") f.state.revision++;
+      if (gate === "generation") f.generation = "generation-b";
+      if (gate === "pendingSave") f.live.pendingSaveTurnId = f.turnId;
+      if (gate === "pendingMix") f.live.pendingMix = { txn_id: "candidate", candidate_revision: 1 };
+      if (gate === "listenLease") f.timeline = [{ stage: "listen", status: "started" }];
+      if (["mixOnly", "listening", "audition"].includes(gate)) f.live[gate] = true;
+      if (gate === "time") elapsed = 600001;
+      if (gate === "pause") f.onSnapshot = () => f.chat.cancel(f.turnId);
+      if (gate === "cancel") f.onSnapshot = () => f.controller.abort();
+      truncatedReply(res);
+    });
+    if (write) f.receipt = gate === "uncertain" ? { status: "uncertain" } :
+      { status: "succeeded", revision: 4, ...(gate === "unknown" ? { writeState: "unknown" } : { revision_confirmed: false }) };
+    const result = f.run(gate === "tools" ? { maxToolCallsPerRound: 1 } : undefined);
+    if (gate === "pause" || gate === "cancel") assert.deepEqual(await result, { paused: true });
+    else await assert.rejects(result, { code: "model_output_limit" });
+    assert.equal(f.requests.length, 1 + offset);
+    assert.equal(f.calls.length, offset);
+  });
+}
+
+for (const gate of ["audition", "revision"]) {
+  test("continuation stops before sending another request when " + gate + " changes during compaction", async t => {
+    const f = await continuationFixture(t, (res, request, n, f) => {
+      if (n === 1) return truncatedReply(res);
+      if (n === 2) return invokeTool(res, "read", "music_inspect", { view: "summary" },
+        { prompt_tokens: 21000, completion_tokens: 40 });
+      if (!request.tools?.length) {
+        if (gate === "audition") f.live.audition = true;
+        else f.state.revision++;
+        return answer(res, "历史摘要");
+      }
+      answer(res, "不应发送");
+    }, { history: historyTurns(6), config: { contextWindow: 24000, maxTokens: 1000 } });
+    await assert.rejects(f.run(), { code: "model_output_limit" });
+    assert.equal(f.requests.length, 3);
+    assert.match(f.requests[2].request.messages.map(wireText).join("\n"), /更新编曲摘要/);
+    assert.deepEqual(f.calls.map(c => c.context.call), ["read"]);
+  });
+}
+
+test("a changed revision during continuation prevents even a complete new write", async t => {
+  const f = await continuationFixture(t, (res, _, n, f) => {
+    if (n === 1) return truncatedReply(res);
+    f.state.revision++;
+    invokeTool(res, "late", "music_arrange", { action: "create_track", kind: "midi", name: "过时" });
+  });
+  await assert.rejects(f.run(), { code: "model_output_limit" });
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.calls.length, 0);
+});
+
+test("a second length after a successfully continued tool cannot start another continuation", async t => {
+  const f = await continuationFixture(t, (res, _, n) => n === 2
+    ? invokeTool(res, "read", "music_inspect", { view: "summary" })
+    : truncatedReply(res));
+  await assert.rejects(f.run(), { code: "model_output_limit" });
+  assert.equal(f.requests.length, 3);
+  assert.deepEqual(f.calls.map(c => c.context.call), ["read"]);
+  assert.equal(f.checks.filter(c => c.start).length, 1);
+});
+
+test("continuation cannot replenish the tool budget for a nested batch", async t => {
+  const f = await continuationFixture(t, (res, _, n) => {
+    if (n === 1) return invokeTool(res, "read", "music_inspect", { view: "summary" });
+    if (n === 2) return truncatedReply(res);
+    invokeTool(res, "batch", "music_batch", { steps: [{ op: "music_inspect", view: "summary" }] });
+  });
+  await assert.rejects(f.run({ maxToolCallsPerRound: 2 }), { code: "tool_calls_exceeded" });
+  assert.equal(f.requests.length, 3);
+  assert.deepEqual(f.calls.map(c => c.context.call), ["read"]);
+});
+
+test("the original cancellation signal interrupts an in-progress continuation", async t => {
+  const f = await continuationFixture(t, (res, _, n, f) => {
+    if (n === 1) return truncatedReply(res);
+    f.controller.abort();
+  });
+  assert.deepEqual(await f.run(), { paused: true });
+  assert.equal(f.requests.length, 2);
+  assert.equal(f.calls.length, 0);
+  assert.equal((await load(f.root)).lastTurnOutcome.text, "前半段");
+});
+
+test("a 600-character UI excerpt cannot claim a longer request's recovery receipts", async t => {
+  const { createDesktopChat } = await import("../src/chat-service.ts");
+  const { emptyHistory } = await contextManager();
+  let chat;
+  const root = await temp(t, () => chat?.close());
+  const prefix = "相同".repeat(300);
+  const ptcRecovery = { request: prefix + "甲", writes: ["previous-write"],
+    receipts: [{ tool: "music_arrange", action: "create_track", revision: 4 }] };
+  await save(root, "desktop-chat.json", { ...emptyHistory(), ptcRecovery });
+  chat = await createDesktopChat(root, resources, process.execPath, async () => assert.fail("unexpected tool"),
+    async () => ({ revision: 4 }), async () => anchors);
+  const model = await modelServer(t, res => answer(res, "收到"));
+  await chat.prompt("请基于当前工程状态继续上一项工作。请核对回执。\n原请求：" + prefix + "\n此前回复节选：片段",
+    model.config, () => {});
+  assert.doesNotMatch(model.requests[0].request.messages.map(wireText).join("\n"), /<recovered_writes>/);
+  assert.deepEqual((await load(root)).ptcRecovery, ptcRecovery);
 });
 
 test("desktop model cannot close its bound project directly or in a batch", async t => {

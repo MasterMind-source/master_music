@@ -5,7 +5,7 @@ Integration 是工作台与音频引擎之间的 TypeScript 服务。它管理�
 - [MCP 服务入口](packages/mcp-server/index.ts)负责 stdio 连接和工具注册。设置 `MUSIC_MCP_TOOL_PROFILE=v2` 可使用工作台的 10 个工具，默认配置还提供兼容接口。
 - [工具分发](packages/mcp-server/tools.ts)定义各工具的参数和动作。[核心实现](packages/core/)包含音频阅读、扒谱、风格学习、编曲与混音。
 - 在本目录执行 `npm ci`、`npm run build`。随后可用 `node build/packages/mcp-server/index.js` 启动服务，`HME_BINARY` 可指定已构建的引擎。
-- 终端工作流见[手册的终端与参考曲章节](../docs/USER_MANUAL.md#终端与参考曲)。跨层接口规范见[共享契约](../contracts/README.md)。
+- 终端工作流见[手册的参考曲与终端命令](../docs/USER_MANUAL.md#参考曲与终端命令)。跨层接口规范见[共享契约](../contracts/README.md)。
 
 ### Optional specialist AMT checkpoints
 

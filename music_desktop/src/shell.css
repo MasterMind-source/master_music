@@ -1,9 +1,14 @@
-/* Window chrome, navigation and composer share one scale. The arranger keeps its own controls. */
-.desktop-shell {padding-top:var(--chrome-h);position:relative}
-.window-bar {position:absolute;inset:0 0 auto;min-height:0;height:var(--chrome-h);background:var(--bg-sidebar);border:0;justify-content:flex-start;padding:0 10px;gap:2px;color:var(--ink-faint)}
-.window-bar > button {display:grid;place-items:center;padding:4px;width:28px;height:26px}
-.window-bar > button:disabled {opacity:.28}
-.window-location {flex:1;margin-left:8px;font-size:12px;color:var(--ink-faint)}
+/* The corner controls share the pane headers' vertical space. */
+.desktop-shell {position:relative;--frame-inset:8px}
+.desktop-shell > .window-bar {display:contents}
+.corner-control {
+  position:absolute;inset-block-start:calc(var(--frame-inset) + 7px);z-index:8;
+  display:inline-flex;align-items:center;justify-content:center;gap:5px;height:30px;
+  background:var(--bg-sidebar);border:1px solid var(--studio-line);color:var(--ink-muted);white-space:nowrap;
+}
+.corner-control[aria-expanded=true] {background:var(--bg-hover);color:var(--ink)}
+.sidebar-toggle {inset-inline-start:9px;width:30px;padding:4px}
+.pane-toggle {inset-inline-end:15px;min-width:76px;padding:3px 8px}
 .project-sidebar {
   display:flex;flex:none;flex-direction:column;min-height:0;padding:8px;
   background:var(--bg-sidebar);border:1px solid var(--studio-line);border-radius:10px 0 0 10px;
@@ -15,6 +20,7 @@
   width:100%;text-align:left;border-radius:8px;color:var(--ink);font-size:13px;
 }
 .sidebar-actions svg,.open-example svg,.project-heading svg,.quick-model svg {flex:none}
+.sidebar-actions .new-chat-action {margin-inline-start:34px;width:calc(100% - 34px)}
 .sidebar-actions button[aria-expanded=true] {background:var(--bg-hover)}
 .sidebar-projects {flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;padding:10px 2px 14px}
 .sidebar-footer {margin-top:4px;padding-top:6px;border-top:1px solid var(--line)}
@@ -28,14 +34,12 @@
 .project-heading>button:first-child {font-size:13px;font-weight:500}
 .project-heading>button:first-child span {overflow:hidden;text-overflow:ellipsis}
 .project-sidebar summary:focus-visible {outline:2px solid var(--focus-ring);outline-offset:-1px}
-.sidebar-backdrop {position:absolute;inset:var(--chrome-h) 0 0;z-index:6;background:var(--backdrop)}
+.sidebar-backdrop {position:absolute;inset:0;z-index:6;background:var(--backdrop)}
 .desktop-shell[data-compact=true]>.project-sidebar {
-  position:absolute;inset:var(--chrome-h) auto 8px 0;z-index:7;
+  position:absolute;inset:var(--frame-inset) auto var(--frame-inset) 0;z-index:7;
   max-width:calc(100% - 24px);border-radius:0 6px 6px 0;box-shadow:var(--shadow-md);
 }
 .work {--chat-width:780px}
-.work>header {height:42px;min-height:42px;border:0}
-.new-conversation>header>.thread-title:not([data-named=true]) {visibility:hidden}
 .new-conversation .hero-logo {width:42px;height:42px;margin-bottom:12px}
 .empty h1 {font-size:clamp(23px,2.2vw,32px);font-weight:550;margin-bottom:4px;letter-spacing:-.045em}
 .work>form {border-color:var(--line);border-radius:6px;padding:12px 14px;box-shadow:0 4px 18px var(--shadow-light)}
@@ -327,23 +331,14 @@
 
 /* Keep the desktop frame continuous around the sidebar and conversation. */
 .desktop-shell {
-  --chrome-h:42px;
   background:var(--frame);
-  padding-bottom:8px;
+  padding-block:var(--frame-inset);
 }
-.window-bar {background:transparent;padding-inline:12px;gap:3px}
-.window-location {overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink-muted)}
-.window-bar .window-pane-button {
-  display:inline-flex;align-items:center;justify-content:center;gap:5px;
-  width:auto;min-height:28px;padding:3px 9px;color:var(--ink-muted);white-space:nowrap;
-}
-.window-pane-button:is([aria-expanded=true],[aria-pressed=true]) {background:var(--line);color:var(--ink)}
 .desktop-shell>.work {--chat-width:740px;border:1px solid var(--studio-line);border-radius:10px;background:var(--bg-canvas)}
 .desktop-shell[data-compact=false]>.project-sidebar:not([hidden])+.work {border-left:0;border-radius:0 10px 10px 0}
-.work>header {height:44px;min-height:44px;padding-inline:18px;background:transparent}
-.work>header .thread-title {display:inline-flex;align-items:center;gap:8px;font-weight:500;color:var(--ink-muted);font-size:12.5px}
-.thread-title svg {flex:none}
-.work>header .chat-menu {margin-left:auto}
+.work>header {min-height:44px;padding-inline:46px 12px;border:0;background:transparent}
+.desktop-shell[data-compact=false]>.project-sidebar:not([hidden])+.work>header {padding-inline-start:12px}
+.desktop-shell[data-workspace-view=chat]>.work>header {padding-inline-end:90px}
 .thread-row {position:relative;padding:0 0 0 18px;border-radius:8px;transition:background-color .12s ease,opacity .12s ease,box-shadow .12s ease}
 .thread-menu:not([open]) > div {display:none}
 .thread-row .task-link {border-radius:8px;padding:6px 9px;font-weight:400}
@@ -395,7 +390,9 @@
   min-width:0;overflow:hidden;border:1px solid var(--studio-line);border-radius:10px;background:var(--bg-canvas);
 }
 .desktop-shell[data-workspace-view=studio] > .studio {flex:1}
-.desktop-shell > .studio > header {min-height:47px;justify-content:flex-start;gap:8px;background:var(--bg-sidebar)}
+.desktop-shell > .studio > header {min-height:47px;justify-content:flex-start;gap:8px;padding-inline-end:90px;background:var(--bg-sidebar)}
+.desktop-shell[data-workspace-view=studio] > .studio > header {padding-inline-start:46px}
+.desktop-shell[data-workspace-view=studio][data-compact=false]:has(>.project-sidebar:not([hidden])) > .studio > header {padding-inline-start:14px}
 .studio > header > strong {margin-right:auto}
 .studio-focus {border:1px solid var(--studio-line);background:var(--bg-canvas);color:var(--ink-muted);font-size:12px}
 .studio-focus[aria-pressed=true] {background:var(--studio-accent-soft);color:var(--ink)}
@@ -893,6 +890,7 @@
 .activity-skill-badge[data-via=mention] {background:var(--bg-hover);border-color:var(--line-strong)}
 .activity-skill-badge[data-via=pinned] {background:var(--bg-subtle)}
 
+.model-output-card,
 .audio-capability-card {
   display:grid;
   gap:6px;
@@ -966,10 +964,7 @@
 }
 
 /* Run history and turn budget */
-.work>header>.run-trigger {margin-left:auto; padding:4px 10px; border-radius:8px}
-.work>header>.thread-title {flex:1;min-width:0}
-.work>header>.thread-title + .run-trigger {margin-left:0}
-.work>header>.chat-menu {margin-left:0}
+.work>header>.run-trigger {margin-left:0;padding:4px 10px;border-radius:8px}
 .run-panel {box-sizing:border-box;width:min(630px,94vw);max-height:90vh;overflow:auto;
   padding:20px;border:1px solid var(--line);border-radius:6px;color:var(--ink);font-size:13px;box-shadow:0 14px 50px var(--shadow-medium)}
 .run-panel::backdrop {background:var(--backdrop)}
@@ -1027,44 +1022,45 @@
 .mixer-fader input[type=range] {margin:5px 0}
 .mixer-buttons button[aria-pressed=true],.track-header button[aria-pressed=true] {background:var(--warn-ink);color:var(--bg-canvas)}
 
-/* Project name belongs to the song, independent of the sidebar conversation. */
-.window-bar {color:var(--ink-muted)}
-.window-bar > button {flex:none}
-.window-location {flex:0 1 auto;max-width:16%;min-width:0}
-.song-title {display:flex;flex:1;min-width:0;align-items:center;margin-inline:6px}
-.song-title form,.window-bar .edit-song,.projects-label > button[aria-label] {
-  display:flex;align-items:center;gap:6px;min-width:0
-}
-.song-title form {width:100%}
-.song-title input {flex:1;min-width:0;height:28px}
-.window-bar .song-title button,.projects-label > button[aria-label] {
-  width:auto;padding:3px 7px;white-space:nowrap;font-size:12px
-}
-.window-bar .edit-song {max-width:100%;font-weight:600;color:var(--ink);font-size:13px}
+/* Song controls live in the visible conversation or studio header. */
+.song-controls {display:flex;align-items:center;gap:4px;flex:1;min-width:0;container-type:inline-size}
+.song-title {flex:1;min-width:0}
+.song-title form,.edit-song {display:flex;align-items:center;gap:4px;min-width:0}
+.song-title input {flex:1;min-width:0;height:28px;padding-inline:4px}
+.song-controls button {padding:3px 5px;white-space:nowrap;font-size:12px}
+.song-controls .edit-song {max-width:100%;font-weight:600;color:var(--ink);font-size:13px}
 .edit-song svg {flex:none;color:var(--ink-faint)}
-.theme-menu {position:relative;flex:none;margin-inline:2px}
-.window-bar .theme-trigger {
-  anchor-name:--theme-trigger;
-  display:inline-flex;align-items:center;gap:4px;
-  height:28px;padding:3px 8px;border:0;border-radius:6px;
-  background:transparent;color:var(--ink-muted);font-size:12px;
+.song-controls .thread-title {display:block;padding-inline:5px;color:var(--ink-muted);font-size:11.5px}
+.song-controls > button {flex:none;color:var(--ink-muted)}
+.song-controls .version-history-trigger {display:flex;align-items:center;justify-content:center;gap:4px;min-width:27px;height:27px}
+@container (max-width:275px) {
+  .version-history-trigger span {display:none}
 }
-.window-bar .theme-trigger:hover {background:var(--bg-hover);color:var(--ink)}
+.projects-label > button[aria-label] {display:flex;align-items:center;width:auto;padding:3px 7px}
+.appearance-theme {display:flex;align-items:center;gap:10px;margin-bottom:18px}
+.appearance-theme h3 {margin:0}
+.model-settings .theme-trigger {
+  anchor-name:--theme-trigger;
+  display:inline-flex;align-items:center;gap:6px;
+  min-height:30px;padding:4px 9px;color:var(--ink);
+}
 .theme-picker {
   position:fixed;position-anchor:--theme-trigger;
   inset:calc(anchor(bottom) + 4px) anchor(right) auto auto;
+  position-try-fallbacks:flip-block;
   margin:0;padding:4px;min-width:116px;
   background:var(--bg-canvas);border:1px solid var(--line);border-radius:10px;
   box-shadow:var(--shadow-md);color:var(--ink);
 }
 .theme-picker:popover-open {display:grid;gap:2px}
-.theme-picker button {
+.theme-picker::backdrop {background:transparent}
+.model-settings .theme-picker button {
   display:flex;align-items:center;justify-content:space-between;gap:8px;
-  width:100%;height:28px;padding:0 9px;border-radius:6px;
+  width:100%;height:28px;padding:0 9px;border:0;border-radius:6px;
   background:transparent;color:var(--ink-muted);font-size:12.5px;text-align:left;
 }
-.theme-picker button:hover {background:var(--bg-subtle);color:var(--ink)}
-.theme-picker button[aria-pressed=true],.theme-picker button[aria-pressed=true]:hover:not(:disabled) {
+.model-settings .theme-picker button:hover {background:var(--bg-subtle);color:var(--ink)}
+.model-settings .theme-picker button[aria-pressed=true] {
   background:var(--bg-hover);color:var(--ink);font-weight:600;
 }
 .song-info .primary {background:var(--accent);color:var(--bg-canvas)}
@@ -1078,10 +1074,6 @@
 .song-info footer small {margin-right:auto}
 .song-info footer button {flex:none;white-space:nowrap}
 .song-info output {overflow-wrap:anywhere;color:var(--warn-ink)}
-.desktop-shell[data-compact=true] .window-location {display:none}
-.desktop-shell[data-compact=true] .theme-picker {margin-inline:2px}
-.desktop-shell[data-compact=true] .window-bar {gap:1px;padding-inline:6px}
-.desktop-shell[data-compact=true] .song-title {margin-inline:2px}
 
 .workbench-dialog {
   position:fixed;inset:0;margin:auto;width:min(640px,calc(100% - 32px));max-height:calc(100dvh - 32px);
@@ -1107,7 +1099,6 @@
 .export-dialog .export-recovery p {flex-basis:100%;overflow-wrap:anywhere}
 .export-dialog footer span {flex:1;min-width:0;overflow-wrap:anywhere}
 
-.desktop-shell[data-compact=true] .version-history-trigger span {display:none}
 .version-history[open] {display:flex;flex-direction:column}
 .version-history > header {flex:none;min-height:64px}
 .version-history > header p {margin-top:4px;font-size:12px;color:var(--ink-muted)}
@@ -1147,7 +1138,7 @@
 .desktop-shell > .lock-guidance {
   position: fixed;
   z-index: 120;
-  inset: calc(var(--chrome-h) + 10px) auto auto 50%;
+  inset: calc(var(--frame-inset) + 48px) auto auto 50%;
   transform: translateX(-50%);
   width: min(560px, 90vw);
   box-shadow: 0 4px 16px var(--line);
@@ -1340,10 +1331,6 @@
 }
 
 /* Unified Codex-style surface radii & calm elevation */
-.window-bar > button {border-radius:7px}
-.window-bar .window-pane-button {border-radius:7px}
-.window-bar .edit-song {border-radius:7px;padding:3px 7px}
-.window-location:not(:empty)::after {content:"/";margin-left:8px;color:var(--line-strong)}
 .assistant {font-size:14px}
 .assistant ul,.assistant ol {padding-left:20px;margin:6px 0 10px}
 .assistant li {margin:3px 0}
@@ -1355,6 +1342,6 @@
   border-radius:11px;
   box-shadow:0 4px 16px var(--shadow-medium);
 }
-.model-settings,.run-panel,.song-info,.new-project-dialog,.shortcuts-dialog,.listen-dialog,.conversation-search,.workbench-dialog,.midi-import-dialog {
+.model-settings,.run-panel,.song-info,.new-project-dialog,.listen-dialog,.conversation-search,.workbench-dialog,.midi-import-dialog {
   border-radius:14px;
 }

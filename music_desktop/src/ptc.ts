@@ -3,6 +3,11 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 
 export const PROGRAM = "music_program";
+export function programSourceBytes(name: string, args?: Record<string, unknown>) {
+  const code = name === PROGRAM ? args?.code : undefined;
+  return typeof code === "string" ? Buffer.byteLength(code) : 0;
+}
+
 export const programTool = {
   name: PROGRAM,
   description:
