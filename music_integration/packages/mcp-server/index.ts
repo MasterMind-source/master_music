@@ -28,11 +28,13 @@ const server = new Server({ name: 'music-integration', version: '0.2.0' }, { cap
 
 const descriptions: Record<string, string> = {
   music_project: 'Manage projects and timelines. On an empty Lite project, omit a tempo or meter map to preserve it, pass [] to clear it, or supply a replacement starting at beat 0.',
-  music_inspect: 'Inspect a project. Use summary with include_clips=true for per-track clip geometry, or clips with track_ids for multiple tracks in project order.',
+  music_inspect: 'Inspect a project. Use summary with include_clips=true for per-track clip geometry, or clips with track_ids for multiple tracks in project order. Read vocal_edits with optional track_id and region_id filters for edit specs and source-to-project timing.',
   music_mix: 'Update track or master mix. With desktop_edit.mix_buses_v1 use mix_composite for one atomic patch of tracks, groups, sends, returns, sidechains, send_automation and master. With mix_v025_bus_auto_v1 use effect_query/attach/set/remove by node_id and slot. Omitted fields stay unchanged and supplied routing lists replace previous lists. Automation merges by parameter lane. Empty points clear a lane. Gain and pan automation override static settings from their first point onward.',
   music_style: 'Reference bundles: learn_reference_bundle accepts staged_ref with source_sha256 for MIDI. Recompute from preview_id or bundle_id with midi_overrides. Import via import_reference_tracks outside batches.',
   music_arrange: 'Arrange tracks. Outside batches, preview_midi accepts only a task staged_ref and source_sha256 as source. Echo selection, options, preview_id and expected_revision with a new UUID v4 import_id for import_midi. Retry lost responses unchanged.',
-  music_revise: 'Revise MIDI. Lite strum, velocity_curve, and groove_shift edit flat tracks and Clips through undoable note transactions.',
+  music_revise: 'Revise MIDI. Lite strum, velocity_curve, and groove_shift edit flat tracks and Clips through undoable note transactions. For vocal_patch use an active non-mix candidate, track_id, region_id, expected_source_sha256 from vocal_notes, expected_revision, operation_id and patch. Use only native source frames inside patch. No batch or live writes.',
+  music_analyze: 'Analyze music. Read vocal_notes by track_id and region_id, optional half-open native start_frame/end_frame and max_notes (1–64). Continue at next_start_frame. Returns numeric notes and source_sha256 only, without audio.',
+  music_audition_render: 'Audition or render music. In a non-mix candidate use preview_vocal with operation_id and half-open project start_samples/end_samples. Optional track_ids and bypass_vocal_edit for A/B. No output path.',
 };
 
 // Advertise the full schemas but parse arguments only inside MusicService.

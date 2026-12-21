@@ -17,7 +17,7 @@ const nested = (input: Record<string, unknown>) => ({
 
 test("revision schema publishes runtime limits, aliases and nonblank IDs", () => {
   assert.equal(V2_MUSIC_TOOL_NAMES.length, 10);
-  assert.equal(new Set(actions).size, 13);
+  assert.equal(new Set(actions).size, 14);
   for (const key of ["session_id", "track_id", "operation_id", "clip_id"]) {
     assert.equal(properties[key].minLength, 1);
     assert.equal(new RegExp(properties[key].pattern).test("   "), false);
@@ -47,30 +47,41 @@ const options: Record<string, Record<string, unknown>> = {
   velocity_curve: { shape: "swell" },
   strum: { spread_ms: 10 },
   groove_shift: { shift_beats: 0.1, pitches: [60] },
+  vocal_patch: {
+    region_id: "take", operation_id: "retune", expected_source_sha256: "a".repeat(64),
+    patch: { op: "set", note_overrides: [{ start_frame: 2400, end_frame: 14400, pitch_shift_cents: 100 }] },
+  },
 };
+
+function revisionExample(action: string, midiRange: Record<string, number>) {
+  return { action, ...options[action], ...(action === "vocal_patch" ? {} : midiRange) };
+}
 
 test("Pi validates each revision action and rejects unrelated or conflicting options", async () => {
   const module = new URL("../build/pi-v1.7.0/packages/schema/dist/index.js", import.meta.url).href;
   const { compile } = await import(module);
   const { check } = compile(v2ToolSchemas.music_revise);
-  const scope = { track_id: "t", start_beat: 0, end_beat: 8, expected_revision: 7 };
+  const beats = { start_beat: 0, end_beat: 8 };
+  const scope = { track_id: "t", expected_revision: 7 };
   assert.deepEqual(Object.keys(options).sort(), [...actions].sort());
   for (const action of actions) {
-    assert.ok(check({ ...scope, action, ...options[action] }), action);
-    assert.equal(check({ ...scope, action, ...options[action], end_sec: 3 }), false);
-    assert.equal(check({ ...scope, action, ...options[action], operation_id: " " }), false);
+    const input = { ...scope, ...revisionExample(action, beats) };
+    assert.ok(check(input), action);
+    assert.equal(check({ ...input, end_sec: 3 }), false);
+    assert.equal(check({ ...input, operation_id: " " }), false);
   }
   for (const args of [{ action: "cc_envelope", step_beats: 4, steps: 2 }, { action: "transpose" },
     { action: "strum", spread_beats: 0.1, spread_ms: 1 }, { action: "velocity_curve", curve: "linear" },
     { action: "swing", swing_ratio: 0.36 }, { action: "demud", min_pitch: 54, min_mud_pitch: 55 }])
-    assert.equal(check({ ...scope, ...args }), false, args.action);
+    assert.equal(check({ ...scope, ...beats, ...args }), false, args.action);
 });
 
-test("all 13 edits recheck live role locks on direct, nested and repeated operations", async () => {
+test("all 14 edits recheck live role locks on replay and enforce batch restrictions", async () => {
   for (const action of actions) for (const track_id of ["missing", "unresolved"]) {
     const memory = new MusicInvariantsMemory().setRoleMap({ bass1: "bass", melody: "lead", unresolved: "unknown" });
     const execute = createMusicToolExecutor(memory);
-    const input = { action, ...options[action], track_id, start_bar: 2, end_bar: 3, operation_id: "retry-" + action, expected_revision: 7 };
+    const input = { ...revisionExample(action, { start_bar: 2, end_bar: 3 }), track_id,
+      operation_id: "retry-" + action, expected_revision: 7 };
     const request = { operation: "revise" as const, operation_id: "generated", input };
     const first = await execute("music_revise", input, request, async forwarded => {
       assert.equal(forwarded.operation_id, input.operation_id);
@@ -84,11 +95,16 @@ test("all 13 edits recheck live role locks on direct, nested and repeated operat
     assert.equal((await execute("music_revise", input, request, fail)).error_code, "locked_scope_violation");
     const batch = nested(input);
     assert.equal((await execute("music_batch", batch, { operation: "batch", input: batch }, fail)).error_code,
-      "locked_scope_violation");
+      action === "vocal_patch" ? "vocal_tool_not_supported_in_batch" : "locked_scope_violation");
     const restored = MusicInvariantsMemory.fromSnapshot(memory.snapshot());
     assert.ok(checkLockedScopeViolation(restored, "music_batch", batch)?.blocked);
     assert.equal(checkLockedScopeViolation(restored, "music_revise", { ...input, track_id: "bass1" }), undefined);
-    assert.equal(checkLockedScopeViolation(restored, "music_revise", { ...input, start_bar: 4, end_bar: 5 }), undefined);
+    const later = { ...input, start_bar: 4, end_bar: 5 };
+    if (action === "vocal_patch") {
+      assert.throws(() => checkLockedScopeViolation(restored, "music_revise", later), /mixed_time_units/);
+    } else {
+      assert.equal(checkLockedScopeViolation(restored, "music_revise", later), undefined);
+    }
   }
   const memory = new MusicInvariantsMemory().registerTrackRole("lead1", "lead");
   memory.lockScope({ target: "lead1", start_bar: 0, end_bar: 1 });
@@ -148,12 +164,12 @@ test("Agent → stdio MCP → Lite stores explicit ramp spacing and checks locks
   for (const role of [undefined, "unknown"]) {
     if (role) memory.registerTrackRole(track_id, role);
     for (const action of actions) {
-      const edit = { track_id, action, ...options[action], start_beat: 0, end_beat: 4, expected_revision: result.revision };
+      const edit = { track_id, ...revisionExample(action, { start_beat: 0, end_beat: 4 }), expected_revision: result.revision };
       const direct = await execute("music_revise", edit, { operation: "revise", input: edit }, req => port.invoke(req));
       assert.equal(direct.error_code, "locked_scope_violation", action);
       const batch = nested(edit);
       const grouped = await execute("music_batch", batch, { operation: "batch", input: batch }, req => port.invoke(req));
-      assert.equal(grouped.error_code, "locked_scope_violation", action);
+      assert.equal(grouped.error_code, action === "vocal_patch" ? "vocal_tool_not_supported_in_batch" : "locked_scope_violation", action);
     }
   }
   assert.equal(port.callHistory.length, calls);

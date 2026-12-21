@@ -10,7 +10,16 @@ const windowsSign =
     : undefined;
 const osxSign =
   process.platform === "darwin" && e.MUSIC_MAC_IDENTITY
-    ? { identity: e.MUSIC_MAC_IDENTITY }
+    ? {
+        identity: e.MUSIC_MAC_IDENTITY,
+        // Keep the signer's distinct GPU, Renderer and Plugin helper profiles.
+        optionsForFile: file => file.includes(".app/") ? {} : {
+          entitlements: [
+            "com.apple.security.cs.allow-jit",
+            "com.apple.security.device.audio-input",
+          ],
+        },
+      }
     : undefined;
 const osxNotarize =
   osxSign && e.MUSIC_APPLE_KEYCHAIN_PROFILE
@@ -24,6 +33,9 @@ module.exports = {
       : {}),
     osxSign,
     osxNotarize,
+    extendInfo: {
+      NSMicrophoneUsageDescription: "仅在你点击录音后使用麦克风，录制人声供本地试听和加入当前工程。",
+    },
     executableName: "master-music-desktop",
     asar: true,
     extraResource: ["build/runtime"],

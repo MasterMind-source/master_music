@@ -1,4 +1,5 @@
 import { technicalAuditFlags } from "../../music-domain/src/section-planner.ts";
+import { readVocalReceipt } from "../../music-domain/src/music-memory.ts";
 import { redactAudioReading } from "../../runtime-core/src/audio-reference.ts";
 import { redactSecretsAndHostPaths } from "../../runtime-core/src/security.ts";
 
@@ -94,6 +95,14 @@ function summarizeHistoricalPayload(payload: unknown, stepsLimit: number): Recor
   const summary = summarizeFields(payload);
   if (!payload || typeof payload !== "object") return summary;
   const body = payload as Record<string, unknown>;
+  const receipt = readVocalReceipt(body.vocal_receipt);
+  if (receipt) summary.vocal_receipt = compactVocalReceipt(receipt, 4, body.vocal_receipt);
+  if (body.mode === "vocal_notes" || body.view === "vocal_edits" || body.preview_kind === "vocal") {
+    Object.assign(summary, pickDefined(body, ["project_revision", "candidate_revision", "preview_kind", "preview_generation",
+      "region_id", "source_sha256", "start_frame", "end_frame", "has_more", "next_start_frame",
+      "start_samples", "end_samples", "bypass_vocal_edit", "region_count"]));
+    if (Array.isArray(body.regions)) summary.region_count ??= body.regions.length;
+  }
   for (const key of ["notes", "cc", "pitch_bend", "pitch_bend_points", "control_changes", "tracks", "steps", "chords", "sections"]) {
     const value = body[key];
     if (Array.isArray(value)) summary[`${key}_count`] = value.length;
@@ -141,6 +150,7 @@ function compactSoundCatalog(payload: Record<string, unknown>): Record<string, u
 }
 
 export function isMidiWrite(tool: string, action: unknown): boolean {
+  if (tool === "music_revise" && action === "vocal_patch") return false;
   return ["music_revise", "music_midi_edit", "music_midi_range_replace", "midi_edit", "midi_range_replace"].includes(tool) ||
     tool === "music_arrange" && ["edit_midi", "copy_section", "apply_arranger_stage", "adjust_velocity",
       "apply_bass_preview", "expand_chords"].includes(String(action));
@@ -626,9 +636,85 @@ const TOOL_PAYLOAD_COMPACTORS: Readonly<Record<string, (payload: Record<string, 
   discover: compactDiscovery,
 };
 
+function compactVocalReceipt(receipt: NonNullable<ReturnType<typeof readVocalReceipt>>, limit: number, previous: unknown) {
+  const { changed_note_ranges, ...fields } = receipt;
+  const previousCount = (previous as { changed_range_count?: unknown } | undefined)?.changed_range_count;
+  return { ...fields, changed_note_ranges: changed_note_ranges.slice(0, limit),
+    changed_range_count: typeof previousCount === "number" && previousCount >= changed_note_ranges.length
+      ? previousCount : changed_note_ranges.length };
+}
+
+const VOCAL_RANGE_FIELDS = ["start_frame", "end_frame"];
+const VOCAL_REGION_FIELDS = ["track_id", "region_id", "source_sha256", "source_frames", "source_sample_rate",
+  "position_samples", "offset_samples", "length_samples", "has_split_context"];
+const VOCAL_NOTE_FIELDS = [...VOCAL_RANGE_FIELDS, "center_midi", "center_hz", "drift_cents", "vibrato_depth_cents",
+  "vibrato_rate_hz", "voiced_ratio", "rms_db"];
+
+function compactVocalSpec(value: unknown, limit: number): unknown {
+  if (value === null) return null;
+  if (!value || typeof value !== "object") return undefined;
+  const spec = value as Record<string, unknown>;
+  const compact = pickDefined(spec, ["base_sample_rate", "algorithm_version", "scale_root", "scale_mode",
+    "strength", "stability", "vibrato_preserve"]);
+  for (const [key, fields] of Object.entries({
+    note_overrides: [...VOCAL_RANGE_FIELDS, "pitch_shift_cents", "target_midi", "drift_scale", "vibrato_scale", "gain_db", "strength", "bypass"],
+    warp_anchors: ["src_frame", "dst_frame"],
+    merge_ranges: VOCAL_RANGE_FIELDS,
+    split_frames: [],
+  })) {
+    const rows = spec[key];
+    if (!Array.isArray(rows)) continue;
+    compact[key] = rows.slice(0, limit).map(row => fields.length ? pickDefined(row ?? {}, fields) : row);
+    const count = spec[key + "_count"];
+    if (typeof count === "number" && count > rows.length) compact[key + "_count"] = count;
+    else if (rows.length > limit) compact[key + "_count"] = rows.length;
+  }
+  return compact;
+}
+
+function compactVocalPayload(tool: string, body: Record<string, unknown>): Record<string, unknown> | undefined {
+  const head = pickDefined(body, ["status", "session_id", "operation_id", "revision", "project_revision",
+    "engine_revision", "candidate_revision", ...ERROR_KEYS]);
+  if (tool === "music_revise" && body.vocal_receipt) {
+    const receipt = readVocalReceipt(body.vocal_receipt);
+    return { ...head, action: "vocal_patch", ...pickDefined(body, ["staged", "idempotent_replay", "idempotent_hit"]),
+      vocal_receipt: receipt && compactVocalReceipt(receipt, 32, body.vocal_receipt), vocal_edit: compactVocalSpec(body.vocal_edit, 32),
+      ...(body.staged === true && { acceptance_required: true }) };
+  }
+  if (tool === "music_analyze" && body.mode === "vocal_notes") {
+    return { ...head, ...pickDefined(body, ["mode", "track_id", "region_id", "source_sha256", "sample_rate", "total_frames",
+      ...VOCAL_RANGE_FIELDS, "has_more", "next_start_frame"]),
+      notes: Array.isArray(body.notes) ? body.notes.slice(0, 64).map(row => pickDefined(row ?? {}, VOCAL_NOTE_FIELDS)) : undefined };
+  }
+  if (tool === "music_inspect" && body.view === "vocal_edits") {
+    const timeline = body.timeline as Record<string, unknown> | undefined;
+    const regions = Array.isArray(body.regions) ? body.regions : [];
+    const size = Math.min(16, regions.length);
+    const limit = size <= 1 ? 64 : 8;
+    const regionCount = typeof body.region_count === "number" ? Math.max(body.region_count, regions.length) : regions.length;
+    return { ...head, view: body.view, region_count: regionCount, regions: regions.slice(0, size).map(row => ({
+      ...pickDefined(row ?? {}, VOCAL_REGION_FIELDS), vocal_edit: compactVocalSpec(row?.vocal_edit, limit),
+    })), ...(timeline && { timeline: { ...pickDefined(timeline, ["sample_rate", "bpm", "numerator", "denominator"]),
+      ...Object.fromEntries(["tempo_map", "meter_map"].flatMap(key => {
+        const map = timeline[key];
+        const count = timeline[key + "_count"];
+        return Array.isArray(map) ? [[key, map.slice(0, 24)], [key + "_count", typeof count === "number" ? Math.max(count, map.length) : map.length]] : [];
+      })) } }) };
+  }
+  if (tool === "music_audition_render" && body.preview_kind === "vocal") {
+    return { ...head, ...pickDefined(body, ["state", "preview_kind", "preview_generation", "preview_digest", "audio_digest",
+      "sample_rate", "start_samples", "end_samples", "content_samples", "tail_samples", "bypass_vocal_edit", "track_ids",
+      "ebu_r128", "gr_stats", "suggested_master_trim_db"]), acceptance_required: true };
+  }
+}
+
 /** Slim tool responses while retaining musical evidence, IDs, and error details. */
 export function compactToolPayload(toolName: string, payload: Record<string, unknown>): Record<string, unknown> {
   if (!payload || typeof payload !== "object") return {};
+  if (payload.vocal_receipt || payload.mode === "vocal_notes" || payload.view === "vocal_edits" || payload.preview_kind === "vocal") {
+    const vocal = compactVocalPayload(toolName, payload);
+    if (vocal) return redactSecretsAndHostPaths(vocal) as Record<string, unknown>;
+  }
   if (String(payload.report_kind).startsWith("reference_bundle") || payload.report_kind === "reference_pack_suggestions") {
     const bundle = payload.bundle as Record<string, any> | undefined;
     return redactSecretsAndHostPaths({ ...pickDefined(payload, ["report_kind", "schema_version", "preview_id", "saved", "status", "partial_failure",
@@ -765,6 +851,12 @@ function summarizeToolText(toolName: string, rawText: string, maxChars: number):
       if (parsed.start_bar !== undefined && parsed.end_bar !== undefined) parts.push(`bars=${parsed.start_bar}-${parsed.end_bar}`);
     }
     if (parsed.revision !== undefined) parts.push(`rev=${parsed.revision}`);
+    const vocal = readVocalReceipt(parsed.vocal_receipt);
+    if (vocal) parts.push(`vocal=${vocal.patch_op}`, `region=${vocal.region_id}`, `candidate=${vocal.candidate_revision}`,
+      `ranges=${vocal.changed_note_ranges.length}`);
+    if (parsed.mode === "vocal_notes") parts.push(`region=${parsed.region_id}`, `next_frame=${parsed.next_start_frame ?? "end"}`);
+    if (parsed.preview_kind === "vocal") parts.push(parsed.bypass_vocal_edit ? "vocal=dry" : "vocal=candidate",
+      `samples=${parsed.start_samples}-${parsed.end_samples}`);
     if (parsed.session_id !== undefined) parts.push(`sid=${parsed.session_id}`);
     if (parsed.track_id !== undefined) parts.push(`trk=${parsed.track_id}`);
     if (parsed.artifact !== undefined) parts.push(`art=${parsed.artifact}`);

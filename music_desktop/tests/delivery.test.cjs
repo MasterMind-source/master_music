@@ -164,7 +164,7 @@ test("whitelist package moves, reimports and renders offline without the origina
   const before = await task.summary();
   const out = await deliver("package", undefined, "flac");
   assert.deepEqual(await task.summary(), before);
-  assert.deepEqual((await fs.readdir(out.folder)).sort(), ["工程", "曲谱.musicxml", "曲谱.pdf", "音源依赖.json", "歌曲简介.md", "混音.flac", "工程.mid"].sort());
+  assert.deepEqual((await fs.readdir(out.folder)).sort(), ["manifest.json", "工程", "曲谱.musicxml", "曲谱.pdf", "音源依赖.json", "歌曲简介.md", "混音.flac", "工程.mid"].sort());
   const xml = await fs.readFile(path.join(out.folder, "曲谱.musicxml"), "utf8");
   assert.match(xml, /纯音频轨（无记谱音符）/);
   assert.ok(xml.includes("<key><fifths>-1</fifths><mode>minor</mode></key>"));
@@ -221,6 +221,7 @@ test("selected Returns retain unselected sidechain PDC across 8192, isolate send
     song.tracks.push({ ...song.tracks[0], name: "Unselected", track_id: "other", notes: [] });
     await audio("target", impulses(frames, pulses, 0.02));
     await audio("key", impulses(frames, [8160, 9800], 0.9, 1));
+    song.master.gain_db = -12; // Leave headroom for the dry key plus its returns without changing the detector input.
     const limiter = { effect_id: "limiter" };
     song.mix_buses = {
       returns: [
@@ -291,7 +292,7 @@ test("a bound third-party instrument is listed once and its library files never 
   assert.equal(sound_id, id);
   const { folder } = await deliver("package");
   assert.deepEqual(await fs.readdir(path.join(folder, "工程")), ["project.mproj.json"]);
-  assert.deepEqual((await fs.readdir(folder)).sort(), ["工程", "曲谱.musicxml", "曲谱.pdf", "音源依赖.json", "工程.mid", "混音.wav", "歌曲简介.md"].sort());
+  assert.deepEqual((await fs.readdir(folder)).sort(), ["manifest.json", "工程", "曲谱.musicxml", "曲谱.pdf", "音源依赖.json", "工程.mid", "混音.wav", "歌曲简介.md"].sort());
   const deps = await readJson(path.join(folder, "音源依赖.json"));
   assert.equal(deps.length, 2);
   assert.deepEqual(deps.filter(dep => dep.sound_id === id), [{ sound_id, preset_id, resource_digest }]);

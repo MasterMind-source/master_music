@@ -198,7 +198,9 @@ impl Target {
         ))
     }
     pub fn artifact(path: &Path, protected: &[&Path], create_parent: bool) -> Res<Self> {
+        check_media_output(path)?;
         let (target, full) = Self::open(path, create_parent)?;
+        check_media_output(&full)?;
         let leaf = path_name(path)?.to_string_lossy().to_ascii_lowercase();
         if leaf.ends_with(".lock")
             || [
@@ -239,6 +241,9 @@ impl Target {
             }
         }
         Ok(target)
+    }
+    pub fn output_path(&self) -> Res<PathBuf> {
+        Ok(self.path.clone())
     }
     pub(super) fn backup(&self) -> Res<Option<PathBuf>> {
         let backup = self.path.with_file_name(format!(".hme-{}.bak", unique()));

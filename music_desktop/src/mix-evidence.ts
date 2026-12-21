@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { mixerReturns, type MixReturn, type MasterReading, type MixCategory, type MixChange, type ReferenceReading, type Summary } from "./desktop-types.ts";
+import { mixerReturns, type MixReturn, type MasterReading, type MixCategory, type MixChange, type PeakGate, type ReferenceReading, type Summary } from "./desktop-types.ts";
 
 type Row = Record<string, any>;
 const size = (value: unknown) => Buffer.byteLength(JSON.stringify(value), "utf8");
@@ -132,6 +132,22 @@ export function objectiveAudit(audit: Row, tracks: Summary["tracks"] = [], locke
   }
   enrich(result.master_audio, signalMetrics(audit.master_audio));
   enrich(result, reductions(audit, 4));
+  const vocalCleanup = [];
+  for (const track of tracks) {
+    const effects = (track.effects ?? []).filter(fx => fx.effect_id === "noise_reduction" || fx.effect_id === "deesser");
+    if (!effects.length) continue;
+    vocalCleanup.push({ track_id: track.track_id, effects: effects.map(fx => ({ effect_id: fx.effect_id,
+      active: !fx.bypassed && (fx.parameters?.enable ?? 1) >= 0.5 })) });
+  }
+  if (vocalCleanup.length) {
+    result.vocal_cleanup = [];
+    result.omitted_vocal_cleanup_count = vocalCleanup.length;
+    for (const row of vocalCleanup) add(result.vocal_cleanup, row, "omitted_vocal_cleanup_count");
+    if (!result.vocal_cleanup.length) {
+      delete result.vocal_cleanup;
+      delete result.omitted_vocal_cleanup_count;
+    }
+  }
   function pair(input: Row, list: Row[]) {
     if (!Array.isArray(input.track_ids) || input.track_ids.length !== 2 ||
         !input.track_ids.every((id: unknown) => typeof id === "string")) return;
@@ -305,7 +321,7 @@ export function mixContext(state: Summary, snapshot: Mixer, locked_track_ids: st
   ];
   const result = {
     revision: state.revision, schema_version: state.schema_version, mix_v022_fx_v1: state.mix_v022_fx_v1,
-    mix_v025_bus_auto_v1: state.mix_v025_bus_auto_v1,
+    mix_v025_bus_auto_v1: state.mix_v025_bus_auto_v1, vocal_fx_v1: state.schema_version === "2.0" && state.vocal_fx_v1 === true,
     ...(targetTrackIds && { target_track_ids: targetTrackIds }),
     locked_track_ids, protected_routes: protectedRoutes(state, locked_track_ids), limitations, reference_audio, track_count: channels.length, tracks: channels,
     groups: snapshot.groups.map(({ id, ...bus }) => ({ bus_id: id, ...compact(bus) })),
@@ -342,13 +358,14 @@ export function mixAlignment(before: number | null, after?: number | null): impo
 }
 
 export function mixCategories(changes: MixChange[], before: MasterReading,
-  after: MasterReading, names: Record<string, string> = {}) {
+  after: MasterReading, names: Record<string, string> = {}, peakGate?: PeakGate) {
   const categories: MixCategory[] = [
     { title: "音量与声像", items: [] }, { title: "音色与动态", items: [] },
     { title: "空间与自动化", items: [] }, { title: "母带与安全余量", items: [] },
   ];
   const effects: Record<string, string> = { eq: "均衡器 EQ", compressor: "压缩器", limiter: "限幅器",
-    saturation: "饱和", reverb: "混响", delay: "延迟", chorus: "合唱", ms_width: "立体声宽度" };
+    saturation: "饱和", reverb: "混响", delay: "延迟", chorus: "合唱", ms_width: "立体声宽度",
+    noise_reduction: "降噪", deesser: "去齿音" };
   const modes: Record<string, string> = { room: "房间", plate: "板式", hall: "大厅" };
   const label: Record<string, string> = { volume_db: "音量", input_trim_db: "输入增益", pan: "声像", mute: "静音",
     solo: "独奏", output_bus: "输出至", sends: "发送", automation: "轨道自动化", send_automation: "发送自动化",
@@ -360,6 +377,8 @@ export function mixCategories(changes: MixChange[], before: MasterReading,
     damping: "阻尼", pre_delay_ms: "预延迟 ms", time_ms: "延迟 ms", feedback: "反馈", ping_pong: "乒乓延迟",
     rate_hz: "速率 Hz", depth_ms: "深度 ms", width: "宽度", mono_below_hz: "低频单声道 Hz",
     ceiling_db: "上限 dB", release_ms: "释放 ms",
+    reduction_db: "降噪量 dB", sensitivity: "灵敏度", smoothing: "平滑度", mix: "湿声比例",
+    frequency_hz: "中心频率 Hz", threshold_db: "阈值 dB", max_reduction_db: "最大衰减 dB",
   };
   function parameter(key: string) {
     const band = /^(low|band[1-4]|high)_(gain|freq|q|type|enable)$/.exec(key);
@@ -370,7 +389,8 @@ export function mixCategories(changes: MixChange[], before: MasterReading,
   const fx = (e?: Row) => {
     if (!e) return "无";
     const params = Object.entries(e.parameters ?? {}).map(([key, value]) => parameter(key) + " " + value);
-    return [effects[e.effect_id] ?? e.effect_id, modes[e.spatial_mode], e.bypassed && "旁通", ...params].filter(Boolean).join(" ");
+    const profile = e.effect_id === "noise_reduction" && e.profile_id ? "已选底噪样本" : undefined;
+    return [effects[e.effect_id] ?? e.effect_id, modes[e.spatial_mode], e.bypassed && "旁通", profile, ...params].filter(Boolean).join(" ");
   };
   const format = (key: string, value: unknown): string => {
     if (typeof value === "boolean") return value ? "开" : "关";
@@ -413,5 +433,12 @@ export function mixCategories(changes: MixChange[], before: MasterReading,
   categories[3].items.push("综合响度 " + meter(before.integrated_lufs, "LUFS") + " → " + meter(after.integrated_lufs, "LUFS"),
     "真峰值 " + meter(before.true_peak_dbtp, "dBTP") + " → " + meter(after.true_peak_dbtp, "dBTP"),
     "距 −0.3 dBTP 安全线的余量 " + meter(after.true_peak_dbtp == null ? null : -0.3 - after.true_peak_dbtp, "dB"));
+  const verifiedPeak = peakGate?.true_peak_dbtp;
+  if (peakGate?.reason === "passed" && !peakGate.tail_truncated && !peakGate.non_finite &&
+      verifiedPeak != null && Number.isFinite(verifiedPeak) && verifiedPeak < peakGate.limit_dbtp) {
+    categories[3].items.push(`采纳前已检查完整自然尾音，真峰值 ${verifiedPeak} dBTP，低于 ${peakGate.limit_dbtp} dBTP。`);
+  } else if (after.render_tail_mode === "truncated_tail") {
+    categories[3].items.push("本次试听的尾音未完整渲染。");
+  }
   return categories;
 }

@@ -1,4 +1,4 @@
-import type { ProjectVersion, VersionPage, VersionRestore } from "./desktop-types.ts";
+import type { BackingPreviewOptions, VocalCaptureFinishedTake, VocalTakeCommitRequest, ProjectVersion, VersionPage, VersionRestore } from "./desktop-types.ts";
 import type { StyleGuidance, StyleRequest } from "./desktop-types.ts";
 import { commandPhase, plainSkeleton, taskGuidance, type StyleBinding } from "./workspace-task.ts";
 import { readSongMeta } from "./preferences.ts";
@@ -13,7 +13,7 @@ import type { AudioConnection, NativeAudio } from "./native-audio.ts";
 import { mixListening, previewDirectory, type MixPublisher } from "./mix-listening.ts";
 import type { MixOptions } from "./desktop-types.ts";
 import { mixCategories, mixAlignment, objectiveAudit, mixerSnapshot, mixChanges, mixReason, mixContext } from "./mix-evidence.ts";
-import { projectError, projectTransactions } from "./candidate-project.ts";
+import { PEAK_LIMIT_DBTP, projectError, projectTransactions, type PeakGate, type VocalPreviewPublisher } from "./candidate-project.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { bindOperation, desktopLedger, type AgentCall, type Binding } from "./desktop-ledger.ts";
 import { buildDiagnosticBundle } from "./diagnostics.ts";
@@ -22,9 +22,9 @@ import { normalizeModelFamily, type TelemetryEmitter, type TelemetrySample } fro
 export { buildDiagnosticBundle } from "./diagnostics.ts";
 export { bindOperation } from "./desktop-ledger.ts";
 import { isReferenceMeter, type MixerEdit, type MixResult } from "./desktop-types.js";
-import { mixerPatch } from "./mixer-edit.js";
+import { isLearnNoiseProfileRequest, mixerPatch, vocalFxAvailable } from "./mixer-edit.js";
 import { execFile, spawn } from "node:child_process";
-import { classifyExportError, decodeExportAudio, encodeExportAudio, ExportAudioError, nativeAudioFFmpeg, probeExportEncoder, type AudioClipRange, type ListeningAudioSource, type ListeningSource } from "./native-audio.ts";
+import { AudioError, monoWaveHeader, blockRawRecording, checkOutboundAudioFile, vocalFilePrefix, classifyExportError, decodeExportAudio, encodeExportAudio, ExportAudioError, nativeAudioFFmpeg, probeExportEncoder, type AudioClipRange, type ListeningAudioSource, type ListeningSource } from "./native-audio.ts";
 export { copyProjectSkills, createSkillStore } from "../../music_agent_core/index.ts";
 import { PreviewFile, type PreviewAudio, type ReferenceAudioType } from "./preview-file.ts";
 import {
@@ -32,8 +32,16 @@ import {
   amtCacheDirectory, openCachedStem, type AudioReferenceBundle, type ReferenceBundle,
   hasReferenceHarmonyEvidence, recipeSkeletonSchema, MidiStagingStore, type StagedMidi, parseMidiBuffer,
   sendLevelPatch, masterHeadroom, TruePeakMeter, measureWavPeak,
+  IntegrationError, desktopVocalPatchAction, desktopVocalPatchStep, requireManualVocalPatch,
+  vocalAnalyzeRequest, vocalQueryRequest, vocalDryPreviewRequest, vocalBundleManifestSchema,
 } from "../../music_integration/index.ts";
-import type { MidiImportDraft, MidiImportPreview, MidiImportResult, MidiPreviewOptions } from "./desktop-types.ts";
+import type { AudioRegion, AudioWaveformWindowRequest, AudioWaveformWindowResult, DesktopEditResult, ImportedSample, MidiImportDraft, MidiImportPreview, MidiImportResult, MidiPreviewOptions, Region, SampleImportOptions } from "./desktop-types.ts";
+import type { LearnNoiseProfileRequest, LearnNoiseProfileResult } from "./desktop-types.ts";
+import type {
+  VocalAnalyzeRequest, VocalAnalyzeResult, VocalQueryRequest, VocalQueryResult,
+  VocalDryPreviewRequest, VocalDryPreviewResult,
+  VocalCandidatePreviewRequest, VocalCandidatePreviewResult, SyncState, VocalBundleExportRequest, VocalBundleExportResult,
+} from "./desktop-types.ts";
 import { barAt, barBeat, beatSeconds, projectBars, listenDuration, type ProjectExtent } from "./transport.ts";
 import type { AmtStatus, ReferenceAsset, ReferenceBundleEntry, ReferenceImportInput, ReferenceImportReceipt, ReferenceSkillDraft, ReferenceSourceMode, ReferenceStem, BassPreviewReport, ExportFormat, ExportResult, MasterReading, LocalSound, ReferenceCalibrationInput, ReferenceDraft, ReferenceHarmonyChoice, ReferenceHarmonySource, ReferenceRange, ReferenceReading, Summary } from "./desktop-types.ts";
 import { catalogSound, downloadCatalogSound } from "./sound-library.ts";
@@ -47,7 +55,7 @@ import {
 } from "../../music_agent_core/index.ts";
 import { createDesktopChat, refineWithAgent } from "./chat-service.ts";
 import { emptyPendingEdits, readJson, writeJsonAtomic, type ChatConfig, type PendingEdits } from "./context-manager.ts";
-import type { EditorSelection, ChatToolEvent, LockScopeInput, ManualEdit, ProjectResultSnapshot, SyncState, VelocityEditResult } from "./sync-types.ts";
+import type { EditorSelection, ChatToolEvent, LockScopeInput, ManualEdit, ProjectResultSnapshot, VelocityEditResult } from "./sync-types.ts";
 import { constants, writeFileSync, rmSync, existsSync } from "node:fs";
 import {
   copyFile,
@@ -55,6 +63,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  readdir,
   writeFile,
   rename,
   rm,
@@ -66,7 +75,78 @@ import { basename, delimiter, dirname, extname, isAbsolute, join, relative, reso
 import { promisify } from "node:util";
 import { createHash, randomUUID } from "node:crypto";
 
+// The Main IPC handler loads these from the same bundled session as openTask.
+export const vocalRequestSchemas = {
+  vocalAnalyze: vocalAnalyzeRequest,
+  vocalQuery: vocalQueryRequest,
+  vocalDryPreview: vocalDryPreviewRequest,
+  vocalPatch: desktopVocalPatchAction.pick({ region_id: true, patch: true }),
+  vocalPatchStep: desktopVocalPatchStep,
+};
+
+type VocalReads = {
+  vocal_analyze: [VocalAnalyzeRequest, VocalAnalyzeResult];
+  vocal_query: [VocalQueryRequest, VocalQueryResult];
+  vocal_dry_preview: [VocalDryPreviewRequest, VocalDryPreviewResult];
+};
+
 const referenceSelector = (asset: ReferenceAsset) => asset.previewId ? { preview_id: asset.previewId } : { bundle_id: asset.bundleId };
+
+type PublishedExport = ExportResult & { peak_gate?: PeakGate; manifest?: string };
+
+function rejectPeak(reason: string, peak?: number): never {
+  throw projectError("true_peak_rejected", {
+    reason, true_peak_dbtp: peak, tail_truncated: reason === "tail_truncated",
+    non_finite: reason === "non_finite_audio",
+  });
+}
+
+function renderPeak(render: Record<string, any>, content: number, padding = 0, legacyStem = false) {
+  const meter = render.engine ?? render;
+  const peak = meter.ebu_r128?.true_peak_dbtp;
+  if (meter.non_finite || render.non_finite) rejectPeak("non_finite_audio");
+  if (meter.tail_truncated || render.render_tail_mode === "truncated_tail")
+    rejectPeak("tail_truncated", peak);
+  if (render.render_tail_mode !== "natural_tail" || !Number.isSafeInteger(content) || content <= 0 ||
+      !Number.isSafeInteger(meter.tail_samples) || meter.tail_samples < 0 ||
+      !Number.isSafeInteger(padding) || padding < 0) rejectPeak("unverified_tail", peak);
+  if (render.frames !== content + meter.tail_samples + padding) rejectPeak("tail_truncated", peak);
+  // Schema 1.0 only meters the master. Its stems are copied float-for-float
+  // and measured below with the same four-phase detector.
+  if (legacyStem && peak === undefined) return undefined;
+  if (!Number.isFinite(peak)) rejectPeak(typeof peak === "number" ? "non_finite_audio" : "missing_true_peak");
+  return peak as number;
+}
+
+// The decoded file can overshoot even when the float source is safe. Count
+// decoded frames too, allowing encoder padding and MP3 sample-rate conversion.
+async function stagedPeak(file: string, frames: number, rate: number, ffmpeg: string,
+  encoded: Exclude<AudioPreset, "wav"> | undefined, signal: AbortSignal) {
+  let nonFinite = false;
+  try {
+    if (!encoded) {
+      if ((await stat(file)).size !== 44 + frames * 8) rejectPeak("tail_truncated");
+      return (await measureWavPeak(file, signal)).true_peak_dbtp;
+    }
+    const outputRate = encoded === "mp3" ? Math.min(rate, 48000) : rate;
+    const meter = new TruePeakMeter(outputRate);
+    let count = 0;
+    await decodeExportAudio(ffmpeg, file, signal, (left, right) => {
+      if (!Number.isFinite(left) || !Number.isFinite(right)) nonFinite = true;
+      meter.add(left, right);
+      count++;
+    });
+    if (!count) rejectPeak("tail_truncated");
+    const peak = meter.finish().true_peak_dbtp;
+    if (count < Math.floor(frames * outputRate / rate)) rejectPeak("tail_truncated", peak);
+    return peak;
+  } catch (error) {
+    if (signal.aborted) throw classifyExportError(error, signal);
+    if (nonFinite || error instanceof Error && error.message === "invalid_peak_sample") rejectPeak("non_finite_audio");
+    if (error instanceof ExportAudioError || error instanceof Error && error.message === "true_peak_rejected") throw error;
+    throw new ExportAudioError("export_meter_failed");
+  }
+}
 
 async function findWindowsPython(): Promise<string | undefined> {
   const dirs = (process.env.PATH ?? "").split(delimiter).map(dir => dir.trim().replace(/^"|"$/g, "")).filter(isAbsolute);
@@ -295,12 +375,14 @@ export async function openTask(
   await mkdir(library, { recursive: true, mode: 0o700 });
   const userRegistry = join(library, "sound_registry.json");
   function importManaged(id: string, file: string, meta: Record<string, unknown> = {}) {
+    transactions.cancelVocalPreview();
     return runProject(async () => {
       await transactions.beforeManualWrite();
       return importManagedFile(id, file, meta);
     });
   }
   async function importManagedFile(id: string, file: string, meta: Record<string, unknown>) {
+    if ((await stat(file)).isFile()) await checkOutboundAudioFile(file);
     try {
       await promisify(execFile)(engineBinary, ["library-import", id, file, JSON.stringify(meta)], {
         env: { ...windowsEnv, HME_SOUND_REGISTRY: userRegistry, HME_FLUIDR3_GM_SF2: join(resources, "FluidR3_GM.sf2") },
@@ -401,6 +483,12 @@ export async function openTask(
   let head = { project_revision: 0, engine_revision: 0 };
   let engineVersion: string | undefined;
   let manualSequence = 0;
+  let audioStreamV1 = false;
+  const waveformBinding = new AsyncLocalStorage<AudioWaveformWindowRequest>();
+  const vocalReadBinding = new AsyncLocalStorage<{ [K in keyof VocalReads]?: VocalReads[K][0] }>();
+  const recordingImport = new AsyncLocalStorage<{ ref: string; sourceOffsetSamples: number }>();
+  const longMediaImport = new AsyncLocalStorage<boolean>();
+  const mediaReadShutdown = new AbortController();
   const bindings = new Map<string, Binding>();
   function bindCall(turn: string, call: string, revision: number) {
     const key = JSON.stringify([turn, call]);
@@ -418,6 +506,10 @@ export async function openTask(
           if (confirmed && (!confirmed.protectionId || confirmed.binding.generation !== generation ||
               confirmed.binding.revision !== head.project_revision)) throw Error("stale_expected_revision");
         }
+        const recording = recordingImport.getStore();
+        if (usesRecordingMedia(name, args) &&
+            (name !== "music_arrange" || recording?.ref !== args.media_ref || agentCall.getStore()))
+          throw Error("recording_forbidden");
         const context = agentCall.getStore();
         if (context && context.binding.session_generation !== generation) throw Error("session_generation_mismatch");
         const operation_id = String(args.operation_id ?? (args.reference_import as any)?.import_id ??
@@ -432,7 +524,15 @@ export async function openTask(
             !(name === "music_project" && ["reopen", "close"].includes(String(args.action))))
           throw Error("recovery_required");
         if (!scope.txn_id && !scope.transaction && !isReadOnlyMusicTool(name,args)) transactions.drop();
-        return { ...binding, ...scope, call_id: context?.call ?? operation_id, turn_id: context?.turn ?? "manual",
+        const audioRegions = name === "music_inspect" && args.view === "audio_regions";
+        const waveform = audioRegions ? waveformBinding.getStore() : undefined;
+        const vocal = audioRegions ? vocalReadBinding.getStore() : undefined;
+        const longMedia = name === "music_arrange" && args.action === "import_audio" && longMediaImport.getStore();
+        return { ...binding, ...scope, ...(waveform && { audio_waveform_window: waveform }), ...vocal,
+          ...(longMedia && { long_media: true }),
+          ...(longMedia && recording && recording.ref === args.media_ref &&
+            { source_offset_samples: recording.sourceOffsetSamples }),
+          call_id: context?.call ?? operation_id, turn_id: context?.turn ?? "manual",
           step_id: context?.step ?? operation_id };
       },
       observe(binding, event) {
@@ -490,7 +590,10 @@ export async function openTask(
   const transactions = projectTransactions({taskId, resources, memoryFile, memory,
     generation: () => generation, client: () => client, enqueue:runProject, freeze:freezeWrites,
     preserveVersion, archiveVersion,
-    dropped: id => listening.dropped(id),
+    dropped: id => {
+      listening.dropped(id);
+      chat?.vocalCandidateDropped(id);
+    },
     changed(mixRevision) {
       if (mixRevision !== undefined) resumePoint = { revision: mixRevision, source: "save" };
       clearCatalogReads();
@@ -555,6 +658,7 @@ export async function openTask(
     params: Record<string, unknown>,
     revision?: number,
   ) => {
+    if (!isReadOnlyMusicTool(name, params)) transactions.cancelVocalPreview();
     const result = await runProject(async () => {
       const context = agentCall.getStore();
       if (name === "music_batch" && containsRestore(name, params))
@@ -600,6 +704,15 @@ export async function openTask(
         if (context && generation !== binding.session_generation) throw Error("session_generation_mismatch");
         const before = head.engine_revision;
         const response = await session.invoke(name, binding.operation_id, params, revision, context?.signal);
+        const returnsEditHistory = name === "music_arrange" && (params.action === "import_audio" || params.action === "desktop_edit") ||
+          name === "music_mix" && params.action === "audio_learn_noise_profile";
+        if (returnsEditHistory &&
+            response.status === "succeeded" && !response.error_code && response.revision_confirmed !== false) {
+          const receipt = capabilityResultBody(response);
+          // A replay can return an old receipt. Only the live head may prune desktop history groups.
+          if (receipt.revision === head.project_revision && receipt.engine_revision === head.engine_revision &&
+              receipt.history_groups) transactions.observe(receipt);
+        }
         if (context && (mutation || pendingTurn) && head.engine_revision > before &&
             (response.status === "succeeded" && !response.error_code || name === "music_batch") &&
             response.revision_confirmed !== false)
@@ -657,6 +770,7 @@ export async function openTask(
     if (attached.project_revision !== attached.revision || !Number.isSafeInteger(attached.engine_revision) ||
         attached.engine_revision < 0) throw Error("project_revision_unverified");
     head = { project_revision: attached.revision, engine_revision: attached.engine_revision };
+    audioStreamV1 = attached.audio_stream_v1 === true;
     projectRef = ref;
     await identifyNativeSession();
     await transactions.reconcile(attached);
@@ -714,8 +828,11 @@ export async function openTask(
     }
     const s = await unwrap(session.tracks());
     if (!validSession(s) || memory.snapshot().recovery_required) throw Error("project_recovery_unconfirmed");
+    audioStreamV1 = s.audio_stream_v1 === true;
     verifiedDisk(s);
     if (!ref) await identifyNativeSession();
+    // The task writer now owns the lease. Never sweep a live task on a reconnect.
+    await sweepRecordings();
     await memory.saveToFile(memoryFile);
     let playing = false;
     const player = onAudio
@@ -811,6 +928,21 @@ export async function openTask(
       },
       pendingAt, ackEdits, syncChanged, projectResult, {
         reopened: !!ref, bind: bindCall, freezeWrites,
+        vocalCandidate: {
+          begin: expectedRevision => transactions.api.beginCandidate({ expectedRevision }),
+          active: transactions.isVocalCandidateActive,
+          call: (id, tool, args, signal) => {
+            if (usesRecordingMedia(tool, args)) throw Error("recording_forbidden");
+            return transactions.api.candidateCall(id, tool, args, signal).then(agentReply);
+          },
+          abort: transactions.api.abortCandidate,
+          async accept({ txn_id, candidate_revision }) {
+            const { revision } = await transactions.api.commitCandidate(txn_id, undefined, {
+              candidate_revision, acceptVocalRetune: true, verify_true_peak_before_commit: true,
+            });
+            return { revision };
+          },
+        },
         takeReference(actionId, revision) {
           const binding = styleBinding();
           if (revision !== binding.revision) throw Error("参考创作已过期，请重新选择。");
@@ -975,14 +1107,152 @@ export async function openTask(
   }
   const readSummary = async () => {
     const state = await unwrap(session.tracks());
+    audioStreamV1 = state.audio_stream_v1 === true;
     const previous = resumePoint;
     verifiedDisk(state);
     if (resumePoint?.revision !== previous?.revision || resumePoint?.engine !== previous?.engine) syncChanged();
+    // The engine summary supplies both the undo/redo cursor and each region's envelope.
+    state.audio_stream_v1 = audioStreamV1;
+    state.audio_envelope_v1 = state.audio_envelope_v1 === true;
+    // MusicService includes the persisted vocal edits on the region snapshots.
+    state.vocal_edit_v1 = state.schema_version === "2.0" && state.vocal_edit_v1 === true;
+    state.vocal_analysis_v1 = state.vocal_analysis_v1 === true;
+    state.vocal_preview_v1 = state.vocal_preview_v1 === true;
+    state.world_vocal_v1 = state.world_vocal_v1 === true;
+    state.vocal_fx_v1 = state.schema_version === "2.0" && state.vocal_fx_v1 === true;
+    state.vocalExportV1 = state.schema_version === "2.0" && state.vocal_export_v1 === true;
     return state;
   };
   const summary = () => runProject(() => recoverRead(readSummary));
   // All callers already own runProject. Never enqueue a nested session operation here.
   function projectDirectory() { return join(root, projectRef); }
+  type WaveformSource = { source_sample_rate: number; source_frames: number; content_sha256: string };
+  let waveformSources: { key: string; read: Promise<Map<string, WaveformSource>> } | undefined;
+  async function readWaveformSources(engineRevision: number, sessionId: string) {
+    const sources = new Map<string, WaveformSource>();
+    // audio_regions exposes project-frame offsets. The confirmed Lite head
+    // contains the matching native rates, source lengths and immutable digests.
+    const disk = JSON.parse(await readFile(join(projectDirectory(), "project.mproj.json"), "utf8"));
+    if (disk.session_id !== sessionId || disk.revision !== engineRevision) return sources;
+    for (const track of disk.tracks) {
+      for (const region of track.audio_regions ?? []) {
+        sources.set(JSON.stringify([track.track_id, region.region_id, region.source]), {
+          source_sample_rate: region.source_sample_rate, source_frames: region.source_frames,
+          content_sha256: region.sha256,
+        });
+      }
+    }
+    return sources;
+  }
+  async function regions(track_id: string, waveform = false) {
+    const result = await call("music_inspect", { view: "audio_regions", track_id, waveform }) as {
+      regions: Region[]; revision: number;
+    };
+    if (waveform || !audioStreamV1 || !result.regions.length || result.revision !== head.project_revision) return result;
+    const key = JSON.stringify([generation, head.engine_revision]);
+    if (waveformSources?.key !== key)
+      waveformSources = { key, read: readWaveformSources(head.engine_revision, nativeSession)
+        .catch(() => new Map<string, WaveformSource>()) };
+    const sources = await waveformSources.read;
+    return { ...result, regions: result.regions.map(region => ({
+      ...region, ...sources.get(JSON.stringify([track_id, region.region_id, region.source])),
+    })) };
+  }
+  async function audioWaveformWindow(request: AudioWaveformWindowRequest): Promise<AudioWaveformWindowResult> {
+    if (!request || typeof request !== "object" || Array.isArray(request) ||
+        Object.keys(request).some(key => !["track_id", "region_id", "start_sample", "end_sample",
+          "buckets", "txn_id", "candidate_revision"].includes(key))) throw Error("invalid_waveform_window");
+    const { track_id, region_id, start_sample, end_sample, buckets, txn_id, candidate_revision } = request;
+    const validId = (id: unknown) => typeof id === "string" && /\S/.test(id);
+    if (!validId(track_id) || !validId(region_id) ||
+        !Number.isSafeInteger(start_sample) || !Number.isSafeInteger(end_sample) || start_sample < 0 || end_sample <= start_sample ||
+        !Number.isInteger(buckets) || buckets < 1 || buckets > 4096 ||
+        (txn_id === undefined) !== (candidate_revision === undefined) ||
+        (txn_id !== undefined && (!validId(txn_id) || typeof candidate_revision !== "number" ||
+          !Number.isSafeInteger(candidate_revision) || candidate_revision < 0)))
+      throw Error("invalid_waveform_window");
+    const binding = { track_id, region_id, start_sample, end_sample, buckets,
+      ...(txn_id !== undefined && { txn_id, candidate_revision }) };
+    const requestGeneration = generation;
+    const revision = head.project_revision;
+    const caller = agentCall.getStore()?.signal;
+    const signal = caller ? AbortSignal.any([caller, mediaReadShutdown.signal]) : mediaReadShutdown.signal;
+    return runProject(async () => {
+      signal.throwIfAborted();
+      if (requestGeneration !== generation || revision !== head.project_revision) throw Error("stale_expected_revision");
+      if (!audioStreamV1) throw Error("audio_stream_v1_unavailable");
+      const result = await waveformBinding.run(binding, () => client.invokeMcpTool("music_inspect", {
+        view: "audio_regions", track_id, region_id, operation_id: randomUUID(),
+      }, signal));
+      signal.throwIfAborted();
+      if (result.error_code) throw projectError(result.error_code, result.details);
+      if (result.candidate_revision !== candidate_revision) throw Error("stale_candidate_revision");
+      return result as AudioWaveformWindowResult;
+    });
+  }
+  async function readVocal<K extends keyof VocalReads>(
+    key: K, request: VocalReads[K][0], caller?: AbortSignal,
+  ): Promise<VocalReads[K][1]> {
+    if (agentCall.getStore()) throw Error("vocal_read_manual_only");
+    const { track_id, region_id, candidate_revision } = request;
+    const requestGeneration = generation;
+    const revision = head.project_revision;
+    const signal = caller ? AbortSignal.any([caller, mediaReadShutdown.signal]) : mediaReadShutdown.signal;
+    return runProject(async () => {
+      signal.throwIfAborted();
+      if (requestGeneration !== generation || revision !== head.project_revision) throw Error("stale_expected_revision");
+      // The nested binding selects the read-only candidate path in MusicService.
+      // Return the payload directly to IPC, outside the agent session and observers.
+      const result = await vocalReadBinding.run({ [key]: request }, () => client.invokeMcpTool("music_inspect", {
+        view: "audio_regions", track_id, region_id, operation_id: randomUUID(),
+      }, signal, 130_000));
+      signal.throwIfAborted();
+      if (result.error_code) throw projectError(result.error_code, result.details);
+      if (result.candidate_revision !== candidate_revision) throw Error("stale_candidate_revision");
+      return result;
+    }).catch(error => {
+      if (signal.aborted) throw Error("render_cancelled");
+      if (error instanceof Error && error.message === "MCP request deadline exceeded: tools/call")
+        throw Error(key === "vocal_dry_preview" ? "vocal_preview_timeout" : "vocal_analysis_timeout");
+      throw error;
+    });
+  }
+
+  let vocalDryPreviewReads = new AbortController();
+  async function vocalDryPreview(request: VocalDryPreviewRequest): Promise<VocalDryPreviewResult> {
+    const preview = await readVocal("vocal_dry_preview", request, vocalDryPreviewReads.signal);
+    // The MCP client redacts strings. Reject altered audio before playback.
+    if (typeof preview.wav_base64 !== "string" ||
+        createHash("sha256").update(Buffer.from(preview.wav_base64, "base64")).digest("hex") !== preview.content_sha256)
+      throw Error("invalid_vocal_preview_audio");
+    return preview;
+  }
+
+  async function previewVocal(request: VocalCandidatePreviewRequest, publish: VocalPreviewPublisher,
+    signal?: AbortSignal): Promise<VocalCandidatePreviewResult> {
+    if (agentCall.getStore()) throw Error("vocal_read_manual_only");
+    return transactions.previewVocal(request, async (artifact, audioDigest, previewSignal) => {
+      const file = join(previewDir, artifact);
+      const info = await lstat(file);
+      if (!info.isFile() || info.nlink !== 1 || await realpath(file) !== file) throw Error("invalid_preview_artifact");
+      const handle = await open(file, "r");
+      try {
+        const opened = await handle.stat();
+        if (!opened.isFile() || opened.nlink !== 1 || opened.size === 0 ||
+            opened.ino !== info.ino || opened.dev !== info.dev) throw Error("invalid_preview_artifact");
+        const digest = createHash("sha256");
+        for await (const block of handle.createReadStream({ autoClose: false })) {
+          previewSignal.throwIfAborted();
+          digest.update(block);
+        }
+        if (digest.digest("hex") !== audioDigest) throw Error("preview_digest_mismatch");
+        return new PreviewFile(handle, opened.size);
+      } catch (error) {
+        await handle.close();
+        throw error;
+      }
+    }, publish, signal);
+  }
   function versionEntries() { return checkpoints.versions(nativeSession, projectDirectory()); }
   async function identifyNativeSession() {
     const disk = JSON.parse(await readFile(join(projectDirectory(), "project.mproj.json"), "utf8"));
@@ -1201,7 +1471,25 @@ export async function openTask(
     if (!isWorkspaceRelativePath(projectRef) || !isWorkspaceRelativePath(out.artifact)) throw Error("invalid_artifact");
     return artifact(out.artifact, ".wav", projectRef);
   }
+  // Tool replies are JSON. Keep clip geometry and edit/history IDs available
+  // to the arranger, but never hand the model a reusable recording locator.
+  function agentReply<T>(value: T): T {
+    const json = JSON.stringify(value);
+    if (!json || !json.includes(vocalFilePrefix + "-") && !json.includes(".vocal-capture")) return value;
+    return JSON.parse(json, (_key, field) => typeof field === "string" &&
+      (field.includes(vocalFilePrefix + "-") || field.includes(".vocal-capture")) ? "[local recording]" : field);
+  }
   async function invokeAgentTool(name: string, params: Record<string, unknown>, revision?: number, context?: AgentCall) {
+    try {
+      requireManualVocalPatch(name, params);
+    } catch (error) {
+      if (!(error instanceof IntegrationError)) throw error;
+      return { status: "rejected", error_code: error.code, error_category: error.category,
+        retryable: error.retryable, recovery_hint: error.hint };
+    }
+    if (usesRecordingMedia(name, params)) return {
+      status: "rejected", error_code: "recording_forbidden", retryable: false,
+    };
     if (name === "music_arrange" && params.action === "rearrange_with_style") return {
       status: "rejected", error_code: "desktop_skeleton_confirmation_required", retryable: false,
       recovery_hint: "整曲重编须由用户通过「保留旋律换风格」核对骨架并保存保护版本。",
@@ -1223,7 +1511,7 @@ export async function openTask(
       };
     }
     const result = await (context ? agentCall.run(context, () => invoke(name, params, revision)) : invoke(name, params, revision));
-    return { ...capabilityResultBody(result), ...(result.revision_confirmed === false ? { revision_confirmed: false } : {}) };
+    return { ...agentReply(capabilityResultBody(result)), ...(result.revision_confirmed === false ? { revision_confirmed: false } : {}) };
   }
   function getSyncState(): SyncState {
     const snapshot = memory.snapshot();
@@ -1380,6 +1668,7 @@ export async function openTask(
       note_count: t.note_count,
       cc_count: t.cc_count,
       clip_count: t.clip_count ?? t.midi_region_count ?? t.audio_region_count ?? 0,
+      ...(t.kind === "audio" && { audio_region_count: t.audio_region_count ?? 0 }),
       beat_range: t.beat_range,
       sample_range: t.sample_range,
       preset_id: t.sound_binding?.preset_id,
@@ -1423,7 +1712,7 @@ export async function openTask(
     await recordEdit(result.revision, `bind: ${preset}`, track_id);
     return summary();
   }
-  const exportJobs = new Map<string, { abort: AbortController; work: Promise<ExportResult> }>();
+  const exportJobs = new Map<string, { abort: AbortController; work: Promise<ExportResult | VocalBundleExportResult> }>();
   const cancelExports = () => { for (const job of exportJobs.values()) job.abort.abort(); };
 
   async function privateExportDirectory(prefix: string) {
@@ -1450,6 +1739,112 @@ export async function openTask(
     await job.work.catch(() => {});
   }
 
+  function exportVocalBundle(request: VocalBundleExportRequest, destination: string,
+    cancellation?: AbortSignal, jobId: string = randomUUID()): Promise<VocalBundleExportResult> {
+    if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(jobId) || exportJobs.has(jobId))
+      return Promise.reject(Error("invalid_export_job"));
+    const abort = new AbortController();
+    const signal = cancellation ? AbortSignal.any([abort.signal, cancellation]) : abort.signal;
+    const work = deliver().finally(() => { exportJobs.delete(jobId); });
+    exportJobs.set(jobId, { abort, work });
+    return work;
+
+    async function deliver(): Promise<VocalBundleExportResult> {
+      let temporary: string | undefined;
+      let staging: string | undefined;
+      try {
+        signal.throwIfAborted();
+        if (typeof destination !== "string" || !isAbsolute(destination) ||
+            destination.split(/[\\/]/).some(part => part === ".." || part === ".") ||
+            /[\u0000-\u001f\u007f-\u009f]/u.test(destination) ||
+            process.platform === "win32" && !/^[a-z]:[\\/]/i.test(destination))
+          throw Error("invalid_output_directory");
+        const selected = resolve(destination);
+        const identity = await lstat(selected, { bigint: true });
+        if (!identity.isDirectory()) throw Error("invalid_output_directory");
+        const parent = await realpath(selected);
+        if (parent.split(sep).some(part => /^media[. ]*$/i.test(part))) throw Error("invalid_protected_output");
+        if (dirname(parent) === parent || process.platform === "win32" && !/^[a-z]:[\\/]/i.test(parent))
+          throw Error("invalid_output_directory");
+        const outDir = join(parent, "Master Music 人声交付-" + randomUUID().slice(0, 12));
+        const prefix = ".tmp/vocal-export-" + randomUUID();
+        const directory = prefix + "/bundle";
+
+        const { source, manifest } = await runProject(async () => {
+          signal.throwIfAborted();
+          const state = await recoverRead(readSummary);
+          if (state.schema_version !== "2.0") throw Error("unsupported_legacy_session");
+          if (!state.vocalExportV1) throw Error("vocal_export_v1_unavailable");
+          temporary = await privateExportDirectory(prefix);
+          signal.throwIfAborted();
+          const result = await unwrap(port.invoke({
+            operation: "audition_render", operation_id: randomUUID(), expected_revision: state.revision,
+            input: { action: "render_bundle", directory, session_id: state.session_id,
+              deliverables: request.deliverables, vocal_track_ids: request.vocalTrackIds,
+              master_trim_db: request.masterTrimDb, tail_seconds: request.tailSeconds },
+            deadline: Date.now() + 180_000,
+          }));
+          if (result.revision !== state.revision) throw Error("stale_export_revision");
+          const parsed = vocalBundleManifestSchema.safeParse(result);
+          if (!parsed.success) throw Error("invalid_vocal_bundle_manifest");
+          return { source: join(temporary, "bundle"), manifest: parsed.data };
+        });
+        signal.throwIfAborted();
+        if (await realpath(source) !== source) throw Error("invalid_export_artifact");
+        const files = [...manifest.files, { filename: manifest.manifest }];
+        let totalBytes = 0;
+        for (const file of files) {
+          const info = await lstat(join(source, file.filename));
+          if (!info.isFile() || info.nlink !== 1 || info.size === 0 ||
+              ("bytes" in file && info.size !== file.bytes)) throw Error("invalid_export_artifact");
+          totalBytes += info.size;
+        }
+        const checkParent = async () => {
+          const current = await lstat(parent, { bigint: true });
+          if (!current.isDirectory() || current.dev !== identity.dev || current.ino !== identity.ino ||
+              await realpath(parent) !== parent) throw Error("invalid_output_directory");
+        };
+        await checkParent();
+        await checkExportSpace(parent, totalBytes);
+        staging = await mkdtemp(join(parent, ".master-vocal-export-"));
+        for (const { filename } of files) {
+          signal.throwIfAborted();
+          await copyFile(join(source, filename), join(staging, filename), constants.COPYFILE_EXCL);
+        }
+        await checkParent();
+        const existing = await lstat(outDir).catch(error => {
+          if (error.code !== "ENOENT") throw error;
+        });
+        if (existing) throw Error("destination_exists");
+        signal.throwIfAborted();
+        // Only the native exclusive rename decides ownership, including races after lstat.
+        await promisify(execFile)(engineBinary, ["publish-vocal-bundle", staging, outDir], {
+          windowsHide: true, env: windowsEnv,
+        }).catch(error => {
+          if (error.stdout && JSON.parse(error.stdout).error_code === "destination_exists")
+            throw Error("destination_exists");
+          throw error;
+        });
+        staging = undefined;
+        const { sidechain_detectors, vocal_dry, ...routingPolicy } = manifest.routing_policy;
+        return {
+          outDir, manifestPath: join(outDir, manifest.manifest),
+          deliverables: manifest.deliverables, vocalTrackIds: manifest.vocal_track_ids,
+          files: manifest.files.map(({ sample_rate, true_peak_dbtp, ...file }) =>
+            ({ ...file, sampleRate: sample_rate, truePeakDbtp: true_peak_dbtp })),
+          limitDbtp: manifest.limit_dbtp, nonlinearSumCaveat: manifest.nonlinear_sum_caveat,
+          routingPolicy: { ...routingPolicy, sidechainDetectors: sidechain_detectors, vocalDry: vocal_dry },
+        };
+      } catch (error) {
+        throw classifyExportError(error, signal);
+      } finally {
+        const cleanup = await Promise.allSettled([staging, temporary].filter(path => path !== undefined)
+          .map(path => rm(path, { recursive: true, force: true, maxRetries: 3 })));
+        if (cleanup.some(result => result.status === "rejected")) console.warn("export_staging_cleanup_failed");
+      }
+    }
+  }
+
   function exportFiles(format: ExportFormat, destination: string, start_bar: number, end_bar: number,
     trackIds?: string[], cancellation?: AbortSignal, jobId: string = randomUUID(), packageAudio: AudioPreset = "wav",
     grid: ScoreGrid = "1/16", printer?: (html: string, signal: AbortSignal) => Promise<Buffer>, master_trim_db?: number) {
@@ -1461,9 +1856,9 @@ export async function openTask(
     const abort = new AbortController();
     const signal = cancellation ? AbortSignal.any([abort.signal, cancellation]) : abort.signal;
     let sourceIdentity: string | undefined;
-    async function deliver(): Promise<ExportResult> {
+    async function deliver(): Promise<PublishedExport> {
       for (let attempt = 0; attempt < 3; attempt++) {
-        const delivered = await exportJob();
+        const delivered = await exportJob(attempt);
         if (delivered) return delivered;
       }
       throw new ExportAudioError("export_meter_failed");
@@ -1472,11 +1867,12 @@ export async function openTask(
     exportJobs.set(jobId, { abort, work });
     return work;
 
-    async function exportJob(): Promise<ExportResult | undefined> {
+    async function exportJob(attempt: number): Promise<PublishedExport | undefined> {
       const marker = join(exportCancelDir, jobId);
       const checkCancelled = () => { if (signal.aborted) throw classifyExportError(undefined, signal); };
       let temporary: string | undefined;
       let staging: string | undefined;
+      let published = false;
       let renderDeadline: ReturnType<typeof setTimeout> | undefined;
       const handoff = format === "daw";
       const bundle = format === "package";
@@ -1553,24 +1949,31 @@ export async function openTask(
             ? await render("export_all_stems", { directory: prefix + "/stems", ...args }) : undefined;
           const midi = bundle || handoff || format === "midi"
             ? await render("export_midi", { artifact: prefix + "/project.mid", ...(handoff ? args : {}) }) : undefined;
-          const wholeMaster = !track_ids && range.start_bar === 0 && range.end_bar === bars;
-          // Keep the preview's bar window for delivery and safe copies. Even a
-          // full selection can extend past the last note in the final bar.
-          const wav = audio
-            ? await render("export_wav", { artifact: prefix + "/mix.wav", ...range,
-                ...(master_trim_db !== undefined && { master_trim_db }), ...(bundle && { project_snapshot: true }) })
+          const trim = master_trim_db === undefined ? {} : { master_trim_db };
+          // Always certify the native txn_commit extent. Preserve an explicit
+          // bar selection, including silence after the last note in a bar.
+          const full = audio || stems
+            ? await render("export_wav", { artifact: prefix + "/mix.wav", ...trim,
+                ...(bundle && { project_snapshot: true }) })
             : undefined;
+          const fullPeak = full && renderPeak(full, full.engine?.content_samples);
+          const sameWindow = bundle || range.start_bar === 0 && Number.isSafeInteger(range.end_bar) && range.end_bar > 0 &&
+            Math.round(seconds(range.end_bar) * timeline.sample_rate) === full?.engine?.content_samples;
+          const mixFile = sameWindow ? "mix.wav" : "selection.wav";
+          const wav = !audio ? undefined : sameWindow ? full
+            : await render("export_wav", { artifact: prefix + "/" + mixFile, ...range, ...trim });
+          const sourcePeak = sameWindow ? fullPeak : wav && renderPeak(wav, wav.engine?.content_samples);
           const parts = score ? await scoreParts(before as Summary & { session_id: string }, track_ids, range,
             input => client.invokeMcpTool("music_inspect", input, signal), signal) : undefined;
           const after = await readSummary();
           if (before.revision !== after.revision || before.session_id !== after.session_id || before.catalog_revision !== after.catalog_revision)
             throw Error("导出期间工程已更新，请重新导出。");
-          if (wav && master_trim_db === undefined && wholeMaster && !wav.engine?.tail_truncated)
-            rememberMaster(before, wav.engine?.ebu_r128);
+          if (full && !track_ids && master_trim_db === undefined)
+            rememberMaster(before, full.engine.ebu_r128);
           const scoreMemory = parts && memory.snapshot();
           const tonality = scoreMemory && { key: scoreMemory.key, mode: scoreMemory.mode,
             key_unspecified: scoreMemory.key_unspecified };
-          return { before, stems, midi, routedMidi, wav, meta, legacyDigests, master: fullMaster,
+          return { before, stems, midi, routedMidi, wav, mixFile, fullPeak, sourcePeak, meta, legacyDigests, master: fullMaster,
             parts, range, sections: scoreMemory?.sections ?? [], tonality };
         });
         clearTimeout(renderDeadline);
@@ -1587,13 +1990,16 @@ export async function openTask(
             throw Error("invalid_export_artifact");
           return actual;
         }
-        const files: { source: string; filename: string }[] = [];
+        const files: { source: string; filename: string; frames?: number; tail_samples?: number;
+          source_true_peak_dbtp?: number }[] = [];
         async function collect(rows: Record<string, any>[], returns: boolean) {
           const manifest = [];
           for (const [index, row] of rows.entries()) {
             const { track_id, track_name, bus_id, start_samples, frames, tail_samples, padding_samples } = row;
             const filename = returns ? `Return-${String(index + 1).padStart(2, "0")}.wav` : stemFileName(index, track_name);
-            files.push({ source: await artifactPath(row.workspace_artifact), filename });
+            const content = stems!.range.end_samples - stems!.range.start_samples;
+            files.push({ source: await artifactPath(row.workspace_artifact), filename, frames, tail_samples,
+              source_true_peak_dbtp: renderPeak(row, content, padding_samples, before.schema_version === "1.0") });
             manifest.push({ filename, ...(returns ? { bus_id } : { track_id, track_name }),
               start_samples, frames, tail_samples, padding_samples });
           }
@@ -1606,7 +2012,8 @@ export async function openTask(
           if (artifacts.routedMidi && track_ids) await selectHandoffMidi(source, before.tracks, track_ids);
           files.push({ source, filename: "工程.mid" });
         }
-        if (wav) files.push({ source: await artifactPath(wav.workspace_artifact, "mix.wav"), filename: "混音." + audio });
+        if (wav) files.push({ source: await artifactPath(wav.workspace_artifact, artifacts.mixFile), filename: "混音." + audio,
+          frames: wav.frames, tail_samples: wav.engine.tail_samples, source_true_peak_dbtp: artifacts.sourcePeak });
         let bytes = 0;
         for (const file of files) bytes += (await stat(file.source)).size;
         await checkExportSpace(destination, bytes);
@@ -1614,6 +2021,10 @@ export async function openTask(
         staging = await mkdtemp(join(destination, ".master-export-"));
         const output = join(staging, "ready");
         await mkdir(output, { mode: 0o700 });
+        const rate = before.timeline.sample_rate;
+        const measurements = [];
+        let headroom: ReturnType<typeof masterHeadroom> = {};
+        let maximum = artifacts.fullPeak;
         for (const file of files) {
           checkCancelled();
           const target = join(output, file.filename);
@@ -1622,39 +2033,33 @@ export async function openTask(
               before.timeline.sample_rate, before.name, artifacts.meta);
             if (!(await stat(target)).size) throw new ExportAudioError("export_encode_failed");
           } else await copyFile(file.source, target, constants.COPYFILE_EXCL);
+          if (file.frames === undefined) continue; // MIDI
+          const peak = await stagedPeak(target, file.frames, rate, ffmpeg, encoded, signal);
+          if (!Number.isFinite(peak)) rejectPeak("non_finite_audio");
+          if (maximum === undefined) rejectPeak("missing_true_peak");
+          maximum = Math.max(maximum, file.source_true_peak_dbtp ?? peak, peak);
+          if (wav) headroom = masterHeadroom(peak);
+          measurements.push({ filename: file.filename, source_frames: file.frames, tail_samples: file.tail_samples,
+            source_true_peak_dbtp: file.source_true_peak_dbtp ?? peak, true_peak_dbtp: peak });
         }
-        // Measure the exact staged Master before the atomic directory rename.
-        // Keep engine WAV export independent of optional external codecs.
-        const rate = before.timeline.sample_rate;
-        let headroom: ReturnType<typeof masterHeadroom> = {};
-        if (wav) {
-          const file = join(output, "混音." + audio);
-          try {
-            if (encoded) {
-              const meter = new TruePeakMeter(encoded === "mp3" ? Math.min(rate, 48000) : rate);
-              await decodeExportAudio(ffmpeg, file, signal, (left, right) => meter.add(left, right));
-              headroom = masterHeadroom(meter.finish().true_peak_dbtp);
-            } else {
-              headroom = masterHeadroom((await measureWavPeak(file, signal)).true_peak_dbtp);
+        let peak_gate: PeakGate | undefined;
+        if (wav || stems) {
+          if (!measurements.length || maximum === undefined || !Number.isFinite(maximum)) rejectPeak("missing_true_peak");
+          if (maximum >= PEAK_LIMIT_DBTP) {
+            // Only an explicitly requested safe copy may retry, always from the original.
+            if (master_trim_db !== undefined && attempt < 2 && master_trim_db - maximum - 0.5 >= -120) {
+              master_trim_db -= maximum + 0.5;
+              return;
             }
-          } catch (error) {
-            checkCancelled();
-            if (error instanceof ExportAudioError) throw error;
-            throw new ExportAudioError("export_meter_failed");
+            rejectPeak("true_peak_exceeded", maximum);
           }
-        }
-        if (master_trim_db !== undefined) {
-          // Integer encoders can hide source clipping. Use both measurements
-          // and rerender from the original master, never from a lossy copy.
-          const peak = headroom.true_peak_dbtp;
-          const sourcePeak = wav?.engine?.ebu_r128?.true_peak_dbtp;
-          if (!Number.isFinite(peak) || !Number.isFinite(sourcePeak) || wav?.engine?.tail_truncated)
-            throw new ExportAudioError("export_meter_failed");
-          if (Math.max(peak!, sourcePeak) >= -0.3) {
-            master_trim_db -= Math.max(peak!, sourcePeak) + 0.5;
-            if (master_trim_db < -120) throw new ExportAudioError("export_meter_failed");
-            return;
-          }
+          peak_gate = { reason: "passed", true_peak_dbtp: maximum, limit_dbtp: PEAK_LIMIT_DBTP,
+            tail_truncated: false, non_finite: false };
+          await writeFile(join(output, "manifest.json"), JSON.stringify({
+            schema_version: 1, revision: before.revision, format, sample_rate: rate,
+            render_tail_mode: "natural_tail", master_trim_db, full_true_peak_dbtp: artifacts.fullPeak,
+            peak_gate, files: measurements,
+          }, null, 2) + "\n", { flag: "wx", signal });
         }
         if (handoff) await writeFile(join(output, "交接清单.json"), JSON.stringify({
           schema_version: 1, midi: "工程.mid", sample_rate: before.timeline.sample_rate, origin_samples: 0,
@@ -1663,7 +2068,7 @@ export async function openTask(
           stems: tracks, returns,
           note: "所有分轨从 0 对齐。Return 为实际总线输出，含效果和推子，可能混入干声。分轨求和不保证复现非线性 Master 总线处理。",
         }, null, 2) + "\n", { flag: "wx" });
-        let count = files.length + Number(handoff);
+        let count = files.length + Number(handoff) + Number(!!peak_gate);
         if (brief) {
           await writeFile(join(output, "歌曲简介.md"),
             songMarkdown(before as Summary & { session_id: string }, artifacts.meta, artifacts.master), { flag: "wx" });
@@ -1689,22 +2094,29 @@ export async function openTask(
         }
         checkCancelled();
         const folder = (master_trim_db !== undefined ? "Master Music 安全副本-" : handoff ? "Master Music 交接-" : bundle ? "Master Music 作品-" : "Master Music 导出-") + randomUUID().slice(0, 12);
-        await rename(output, join(destination, folder));
         const mix = wav && (track_ids !== undefined || encoded) && typeof wav.effective_track_count === "number" &&
           typeof wav.non_silent === "boolean" ? { effectiveTrackCount: wav.effective_track_count, nonSilent: wav.non_silent } : undefined;
-        return { folder, count, ...headroom,
-          ...(headroom.true_peak_warning && { copyRange: { ...artifacts.range, revision: before.revision } }), ...(master_trim_db !== undefined && { master_trim_db }), ...(mix ? { mix } : {}),
+        await rename(output, join(destination, folder));
+        published = true;
+        return { folder, count, ...headroom, ...(peak_gate && { peak_gate, manifest: "manifest.json" }),
+          ...(master_trim_db !== undefined && { master_trim_db }), ...(mix ? { mix } : {}),
           ...(encoded === "mp3" && rate > 48000 && { resample: { from: rate, to: 48000 } }) };
       } catch (error) {
+        if (!signal.aborted && error instanceof Error && ["non_finite_audio", "tail_truncated"].includes(error.message))
+          rejectPeak(error.message);
         throw classifyExportError(error, signal);
       } finally {
         clearTimeout(renderDeadline);
         signal.removeEventListener("abort", cancelRender);
-        await Promise.all([
+        const cleanup = await Promise.allSettled([
           staging ? rm(staging, { recursive: true, force: true, maxRetries: 3 }) : undefined,
           temporary ? rm(temporary, { recursive: true, force: true, maxRetries: 3 }) : undefined,
           rm(marker, { force: true }),
         ]);
+        // A cleanup failure cannot turn a completed atomic rename into a
+        // rejected export. Preserve the original failure on preflight errors.
+        if (cleanup.some(result => result.status === "rejected"))
+          console.warn(published ? "export_cleanup_failed" : "export_staging_cleanup_failed");
       }
     }
   }
@@ -1728,7 +2140,44 @@ export async function openTask(
       writeFileSync(cancelFile, "", { mode: 0o600 });
     }
   }
-  async function renderPreview(start_bar = 0, end_bar = 4, track_id?: string, signal?: AbortSignal, listenEnd?:number) {
+  async function backingPreview({ startBar = 0, endBar, muteTrackIds = [] }: BackingPreviewOptions) {
+    const state = await summary();
+    const tracks = state.tracks as Summary["tracks"];
+    const timeline = state.timeline as Summary["timeline"];
+    const sampleRate = timeline.sample_rate;
+    const end = endBar ?? (projectBars(state as ProjectExtent) || 4);
+    if (end <= startBar) throw Error("recording_invalid_args");
+    const boundary = (bar: number) => Math.round(beatSeconds(timeline, barBeat(timeline, bar)) * sampleRate);
+    const last = boundary(end), frames = last - boundary(startBar);
+    if (!Number.isSafeInteger(frames) || frames < 1 || last > sampleRate * 3600)
+      throw Error("recording_invalid_args");
+    const muted = new Set(muteTrackIds);
+    const selected = tracks.map(t => t.track_id).filter(id => !muted.has(id));
+    if (selected.length + muted.size !== tracks.length) throw Error("track_missing");
+    if (!selected.length) {
+      // Empty projects and vocal-only punch-ins still need a clock. The engine
+      // rejects empty selections, so provide a sparse silent PCM16 WAV locally.
+      const file = join(previewDir, randomUUID() + ".wav");
+      const handle = await open(file, "wx+", 0o600);
+      try {
+        await handle.writeFile(monoWaveHeader(sampleRate, frames));
+        await handle.truncate(44 + frames * 2);
+        await rm(file);
+        return { bytes: new PreviewFile(handle, 44 + frames * 2), sampleRate, durationSec: frames / sampleRate };
+      } catch (error) {
+        await handle.close();
+        await rm(file, { force: true });
+        throw error;
+      }
+    }
+    const { bytes } = await renderPreview(startBar, end, undefined, undefined, undefined,
+      { revision: state.revision, selected: muted.size ? selected : undefined });
+    if (bytes instanceof PreviewFile) bytes.retain();
+    return { bytes, sampleRate, durationSec: frames / sampleRate };
+  }
+
+  async function renderPreview(start_bar = 0, end_bar = 4, track_id?: string, signal?: AbortSignal, listenEnd?: number,
+    backing?: { revision: number; selected?: string[] }) {
     signal?.throwIfAborted();
     if (rendering) throw Error("preview_busy");
     rmSync(cancelFile, { force: true });
@@ -1738,7 +2187,9 @@ export async function openTask(
     try {
       const previewState = await summary();
       const { revision, tracks, catalog_revision } = previewState;
-      if ((tracks as Summary["tracks"]).some(t => t.missing_dependency && (track_id ? t.track_id === track_id : !t.mix.mute &&
+      if (backing && backing.revision !== revision) throw Error("stale_expected_revision");
+      if ((tracks as Summary["tracks"]).some(t => t.missing_dependency &&
+          (!backing?.selected || backing.selected.includes(t.track_id)) && (track_id ? t.track_id === track_id : !t.mix.mute &&
           (!tracks.some((row: Summary["tracks"][number]) => row.mix.solo) || t.mix.solo)))) {
         clearPreviews();
         throw Error("missing_dependency");
@@ -1754,7 +2205,7 @@ export async function openTask(
         clearPreviews();
         cachedRevision = revision;
       }
-      const key = JSON.stringify([start_bar, end_bar, track_id ?? "master", catalog_revision, listenEnd]);
+      const key = JSON.stringify([start_bar, end_bar, track_id ?? "master", catalog_revision, listenEnd, backing]);
       if (cancelled) throw Error("render_cancelled");
       const cached = cache.get(key);
       if (cached) return { revision, ...cached };
@@ -1781,6 +2232,8 @@ export async function openTask(
               }),
           start_bar,
           end_bar,
+          ...(backing && { tail_seconds: 0 }),
+          ...(backing?.selected && { track_ids: backing.selected }),
         },
         revision,
       );
@@ -1808,7 +2261,7 @@ export async function openTask(
         ...(Number.isFinite(engine.suggested_master_trim_db) && { suggested_master_trim_db: engine.suggested_master_trim_db }),
         ...(engine.gr_stats && { gr_stats: engine.gr_stats }),
       } : undefined;
-      if (!track_id && !engine?.tail_truncated && (listenEnd === undefined
+      if (!backing && !track_id && !engine?.tail_truncated && (listenEnd === undefined
         ? start_bar === 0 && end_bar === projectBars(previewState as ProjectExtent)
         : listenEnd === listenDuration(previewState as ProjectExtent))) rememberMaster(previewState, meter);
       cache.set(key, { bytes, meter });
@@ -1858,6 +2311,99 @@ export async function openTask(
       rmSync(cancelFile, { force: true });
     }
   }
+  async function recordingDirectory() {
+    const media = join(root, "media"), staging = join(media, ".vocal-capture");
+    for (const dir of [media, staging]) {
+      await mkdir(dir, { recursive: true, mode: 0o700 });
+      if (!(await lstat(dir)).isDirectory() || await realpath(dir) !== dir) throw Error("recording_io_error");
+    }
+    return staging;
+  }
+
+  async function sweepRecordings() {
+    const media = join(root, "media");
+    for (const dir of [media, join(media, ".vocal-capture")]) {
+      const info = await lstat(dir).catch(error => {
+        if (error.code !== "ENOENT") throw error;
+        return undefined;
+      });
+      if (!info?.isDirectory() || await realpath(dir) !== dir) return;
+      for (const file of await readdir(dir, { withFileTypes: true })) {
+        if (!file.isFile()) continue;
+        if (file.name.endsWith(".part") || (dir !== media && file.name.startsWith(vocalFilePrefix + "-") &&
+            file.name.endsWith(".wav"))) await rm(join(dir, file.name), { force: true });
+      }
+    }
+  }
+
+  // No task path or renderer-provided media reference enters this path. The
+  // only transition into durable media is a same-filesystem rename, never a copy.
+  async function commitRecording(input: VocalTakeCommitRequest, fileName: string,
+    take: Pick<VocalCaptureFinishedTake, "sha256" | "frames" | "sampleRate">, signal: AbortSignal) {
+    if (agentCall.getStore() || !fileName.startsWith(vocalFilePrefix + "-") ||
+        !/^[a-f0-9-]{36}\.wav$/.test(fileName)) throw Error("recording_forbidden");
+    const state = await summary();
+    const revision = input.expectedRevision;
+    if (state.revision !== revision) throw Error("stale_expected_revision");
+    if (!(state.tracks as Summary["tracks"]).some(t => t.track_id === input.trackId && t.kind === "audio"))
+      throw Error("track_missing");
+    if (!state.audio_stream_v1 || state.schema_version !== "2.0") throw Error("audio_stream_v1_unavailable");
+    const timeline = state.timeline as Summary["timeline"];
+    const start = input.startSample ?? Math.round(beatSeconds(timeline, input.startBeat!) * timeline.sample_rate);
+    const rawPosition = start - (input.latencySamples ?? 0);
+    if (!Number.isSafeInteger(rawPosition)) throw Error("invalid_audio_position");
+    // Match the engine's nearest-frame resampling using the writer's trusted take metadata.
+    const takeProjectFrames = Math.round(take.frames * timeline.sample_rate / take.sampleRate);
+    if (!Number.isSafeInteger(takeProjectFrames) || takeProjectFrames < 1) throw Error("recording_empty");
+    const position_samples = Math.max(0, rawPosition);
+    const sourceOffsetSamples = rawPosition < 0 ? Math.min(-rawPosition, takeProjectFrames - 1) : 0;
+    signal.throwIfAborted();
+    const staged = join(await recordingDirectory(), fileName);
+    const ref = "media/" + fileName, destination = join(root, ref);
+    const file = await open(staged, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const info = await file.stat();
+      if (!info.isFile() || info.nlink !== 1 || info.size > 512 * 1024 ** 2 ||
+          await realpath(staged) !== staged || existsSync(destination)) throw Error("recording_invalid_take");
+      const hash = createHash("sha256");
+      for await (const chunk of file.createReadStream({ autoClose: false, signal })) hash.update(chunk);
+      if (hash.digest("hex") !== take.sha256) throw Error("recording_invalid_take");
+    } finally { await file.close(); }
+    signal.throwIfAborted();
+    await rename(staged, destination);
+    let submitted = false, committed = false;
+    try {
+      signal.throwIfAborted();
+      submitted = true;
+      const result = await recordingImport.run({ ref, sourceOffsetSamples }, () => importStagedAudio(ref, { track_id: input.trackId },
+        position_samples, revision, true));
+      committed = true;
+      await recordEdit(result.revision, "录音入轨", result.undo_track_id ?? result.track_id);
+      return result;
+    } catch (error) {
+      // A lost receipt or post-commit failure must never make committed audio disposable.
+      if (committed || submitted && !knownImportRejection(error))
+        throw Object.assign(Error("recording_commit_uncertain"), { uncertain: true });
+      await rename(destination, staged);
+      throw error;
+    }
+  }
+
+  function knownImportRejection(error: unknown) {
+    return ["audio_channels_unsupported", "audio_budget_exceeded", "audio_import_failed", "audio_stream_v1_unavailable",
+      "audio_missing", "track_missing", "invalid_audio_position", "invalid_audio_offset", "history_budget_exceeded", "json_budget_exceeded",
+      "locked_scope", "locked_scope_violation", "stale_expected_revision"].includes((error as Error).message);
+  }
+
+  async function importStagedAudio(ref: string, target: { track_id: string } | { name: string },
+    position_samples: number, revision: number, longMedia: boolean) {
+    const result = await longMediaImport.run(longMedia, () => call(
+      "music_arrange", { action: "import_audio", ...target, media_ref: ref, position_samples }, revision,
+    )) as ImportedSample;
+    if (!Number.isSafeInteger(result.revision) || result.revision <= revision) throw Error("unconfirmed_revision");
+    return result;
+  }
+
   async function importAudio(
     track_id: string | null,
     authorizedFile: string,
@@ -1865,15 +2411,21 @@ export async function openTask(
     revision: number,
     signal = new AbortController().signal,
     inBeats = false,
-  ) {
+    options?: SampleImportOptions,
+  ): Promise<ImportedSample> {
     const ext = extname(authorizedFile);
     const state = await summary();
     if (state.revision !== revision) throw Error("stale_expected_revision");
+    const longMedia = options?.longMedia === true;
+    if (longMedia && (state.audio_stream_v1 !== true || state.schema_version !== "2.0")) throw Error("audio_stream_v1_unavailable");
     const timeline = state.timeline as Summary["timeline"];
     const position_samples = inBeats
       ? Math.round(beatSeconds(timeline, position) * timeline.sample_rate)
       : position;
-    const ref = await stageSample(root, resources, engineBinary, authorizedFile, signal);
+    // The staging function accepts these same arguments with optional import options.
+    const stage: (root: string, resources: string, engine: string, source: string,
+      signal: AbortSignal, options?: SampleImportOptions) => ReturnType<typeof stageSample> = stageSample;
+    const ref = await stage(root, resources, engineBinary, authorizedFile, signal, options);
     const name =
       Array.from(basename(authorizedFile).slice(0, -ext.length))
         .slice(0, 80)
@@ -1883,21 +2435,16 @@ export async function openTask(
     let submitted = false;
     try {
       signal.throwIfAborted();
+      await checkOutboundAudioFile(join(root, ref));
+      signal.throwIfAborted();
       submitted = true;
-      const result = await call(
-        "music_arrange",
-        { action: "import_audio", ...target, media_ref: ref, position_samples },
-        revision,
-      );
-      if (!Number.isSafeInteger(result.revision) || result.revision <= revision)
-        throw Error("unconfirmed_revision");
-      await recordEdit(result.revision, `importAudio: ${basename(authorizedFile)} at sample ${position_samples}`, result.track_id);
+      const result = await importStagedAudio(ref, target, position_samples, revision, longMedia);
+      await recordEdit(result.revision, `importAudio: ${basename(authorizedFile)} at sample ${position_samples}`,
+        result.undo_track_id ?? result.track_id);
       return result;
     } catch (error) {
       // A transport or post-commit failure may leave the project referencing this file.
-      const code = (error as Error).message;
-      if (submitted && !["audio_channels_unsupported", "audio_budget_exceeded", "audio_import_failed",
-          "audio_missing", "track_missing", "invalid_audio_position", "locked_scope", "locked_scope_violation", "stale_expected_revision"].includes(code))
+      if (submitted && !knownImportRejection(error))
         throw Object.assign(Error("提交结果不明，已停止导入并保留素材，请重新打开工程核对。"), { uncertain: true });
       await rm(join(root, ref), { force: true });
       throw error;
@@ -1988,6 +2535,28 @@ export async function openTask(
     }
     return receipt;
   }
+  // A render strips RIFF metadata and may route vocals through sends or sidechains.
+  // Fail closed on the confirmed project head before either native listening flow.
+  async function checkOutboundProject(state: Record<string, any>) {
+    const disk = JSON.parse(await readFile(join(projectDirectory(), "project.mproj.json"), "utf8"));
+    if (disk.session_id !== nativeSession || disk.revision !== state.engine_revision ||
+        head.project_revision !== state.revision) throw Error("stale_expected_revision");
+    const seen = new Set<string>();
+    for (const track of disk.tracks) {
+      for (const region of track.audio_regions ?? []) {
+        if (region.source.startsWith(vocalFilePrefix + "-")) throw new AudioError("raw_recording_outbound_blocked");
+        const file = resolve(projectDirectory(), region.source_path);
+        if (!seen.has(file)) await checkOutboundAudioFile(file);
+        seen.add(file);
+      }
+    }
+  }
+
+  function checkChatText(text: string) {
+    if (text.includes(vocalFilePrefix + "-") || /\.vocal-capture|master-media:\/\/preview\/|data:audio\/|UklGR[A-Za-z0-9+/]{6}XQVZF/i.test(text))
+      throw new AudioError("raw_recording_outbound_blocked");
+  }
+
   async function reference(file: string) {
     const ext = extname(file).toLowerCase();
     const info = await stat(file);
@@ -1995,7 +2564,14 @@ export async function openTask(
         !Object.hasOwn(referenceAudioTypes, ext)) throw Error("无效参考音频");
     const name = randomUUID() + ext;
     await mkdir(join(root, "references"), { recursive: true, mode: 0o700 });
-    await copyFile(file, join(root, "references", name));
+    await checkOutboundAudioFile(file);
+    const target = join(root, "references", name);
+    await copyFile(file, target, constants.COPYFILE_EXCL);
+    try { await checkOutboundAudioFile(target); }
+    catch (error) {
+      await rm(target, { force: true });
+      throw error;
+    }
     return referencePrefix + name;
   }
   async function readReferenceSource(ref: string, name: string, segment?: ReferenceRange): Promise<ReferenceSource> {
@@ -2109,6 +2685,7 @@ export async function openTask(
       for (let offset = 0; offset < info.size;) {
         const { bytesRead } = await handle.read(buffer, 0, Math.min(info.size - offset, buffer.length), offset);
         if (!bytesRead) throw Error("参考音频已变更");
+        if (!offset) blockRawRecording(buffer.subarray(0, bytesRead));
         hash.update(buffer.subarray(0, bytesRead));
         offset += bytesRead;
       }
@@ -2126,6 +2703,22 @@ export async function openTask(
     const result = await call("music_mix", { action: "mix_composite", ...patch }, revision);
     const label = "effect" in edit ? edit.effect.effect_id : "gain_db" in edit ? edit.gain_db + " dB" : edit.action;
     await saveManualEdit(result, edit.id + " · " + label, edit.target === "track" ? edit.id : undefined);
+  }
+
+  async function learnNoiseProfile(input: LearnNoiseProfileRequest): Promise<LearnNoiseProfileResult> {
+    if (!isLearnNoiseProfileRequest(input)) throw Error("invalid_noise_profile_window");
+    const state = await summary() as Summary;
+    if (state.revision !== input.expected_revision) throw Error("stale_expected_revision");
+    if (!vocalFxAvailable(state)) throw Error("vocal_fx_v1_required");
+    // Use the task's live MusicService session and its existing revision and lock binding.
+    const result = await call("music_mix", {
+      ...input, action: "audio_learn_noise_profile",
+    }, input.expected_revision) as LearnNoiseProfileResult;
+    if (!Number.isSafeInteger(result.revision) || result.revision <= input.expected_revision ||
+        !Number.isSafeInteger(result.engine_revision)) throw Error("unconfirmed_revision");
+    // Learning already persists the profile. Keep its revision current for the slot edit.
+    await recordEdit(result.revision, "抓取底噪 · " + result.profile_id, input.track_id);
+    return result;
   }
 
   async function measureMix(at: number, render: (name: string, input: Record<string, unknown>,
@@ -2162,6 +2755,7 @@ export async function openTask(
   }
   async function optimizeMix(config: ChatConfig, note: string, revision: number, cancel: AbortSignal,
     publish?: MixPublisher, options: MixOptions = {}): Promise<MixResult> {
+    checkChatText(note);
     const budget = new ExecutionBudgetTracker().start();
     const deadline = Date.now() + budget.caps.wall;
     const signal = AbortSignal.any([cancel, budget.signal]);
@@ -2241,7 +2835,7 @@ export async function openTask(
         const reason = await refineWithAgent(root, resources, runtime, config, state,
           { invariants: "", lockedScopes: locked_track_ids }, text, signal, (name, args, sig) => {
             check();
-            return transactions.api.candidateCall(txn_id, name, args, sig);
+            return transactions.api.candidateCall(txn_id, name, args, sig).then(agentReply);
           }, note, true);
         check();
         const { mixer, candidate_revision } = await transactions.stagedMix(txn_id);
@@ -2281,6 +2875,7 @@ export async function openTask(
     current: () => Promise<number>,
   ) {
     const { revision, targetEndpoint, consent, note } = options;
+    checkChatText(note ?? "");
     const rounds = roundLimit(auto, options.rounds);
     const startGeneration = generation;
     let candidate: string | undefined;
@@ -2316,6 +2911,7 @@ export async function openTask(
       step("render");
       const initial = await summary();
       check();
+      await checkOutboundProject(initial);
       const block = refineBlock(initial as Summary);
       if (block) throw Error(block);
       const bars = projectBars(initial as ProjectExtent);
@@ -2504,6 +3100,7 @@ export async function openTask(
     }
   }
   async function referenceDraft(asset: ReferenceAsset, listeningNote?: string): Promise<ReferenceSkillDraft> {
+    if (listeningNote) checkChatText(listeningNote);
     const draft = await call("music_style", { action: "export_reference_fact_draft", ...referenceSelector(asset) }) as ReferenceSkillDraft;
     return { ...draft, ...(listeningNote?.trim() ? { listeningNote: listeningNote.trim() } : {}) };
   }
@@ -2511,6 +3108,7 @@ export async function openTask(
   async function styleCommand(request: Exclude<StyleRequest, { action: "cancel" }>, signal: AbortSignal):
     Promise<StyleGuidance & { commandStatus?: string }> {
     signal.throwIfAborted();
+    if ("text" in request && typeof request.text === "string") checkChatText(request.text);
     const binding = styleBinding();
     const token = randomUUID();
     const check = () => {
@@ -2628,6 +3226,7 @@ export async function openTask(
     },
     async reopen() {
       if (chat.syncState().activeTurnId) throw Error("turn_active");
+      transactions.cancelVocalPreview();
       return runProject(async () => {
         reconnectNeeded = true;
         const state = await recoverRead(readSummary);
@@ -2766,6 +3365,7 @@ export async function openTask(
     styleCommand,
     cancelGuidance: guidance.clear,
     async command(text: string, config?: ChatConfig) {
+      checkChatText(text);
       const [word, ...rest] = text.trim().slice(1).split(/\s+/u);
       if (word === "compact") return chat.compact(config);
       if (word === "help" || !Object.hasOwn(WORKBENCH_COMMANDS, word))
@@ -2788,7 +3388,8 @@ export async function openTask(
       );
       return messages.join("\n") || "已完成";
     },
-    chat(this: unknown, ...args: Parameters<typeof chat.prompt>) {
+    async chat(this: unknown, ...args: Parameters<typeof chat.prompt>) {
+      checkChatText(args[0]);
       const report = captureTelemetry?.();
       if (!report) return chat.prompt.apply(this, args);
       const modelFamily = normalizeModelFamily(args[1].modelId);
@@ -2817,7 +3418,10 @@ export async function openTask(
       });
     },
     cancelChat: chat.cancel,
-    steerChat: chat.steer,
+    async steerChat(...args: Parameters<typeof chat.steer>) {
+      checkChatText(args[1]);
+      return chat.steer(...args);
+    },
     resetChat: chat.reset,
     retryChatSave: chat.retrySave,
     compactChat: chat.compact,
@@ -2868,9 +3472,18 @@ export async function openTask(
       await recordEdit(result.revision, `addAudio: ${name}`, result.track_id);
       return summary();
     },
-    regions: (track_id: string, waveform = false) =>
-      call("music_inspect", { view: "audio_regions", track_id, waveform }),
+    regions,
+    audioWaveformWindow,
+    vocalAnalyze: (request: VocalAnalyzeRequest, signal?: AbortSignal) => readVocal("vocal_analyze", request, signal),
+    vocalQuery: (request: VocalQueryRequest, signal?: AbortSignal) => readVocal("vocal_query", request, signal),
+    vocalDryPreview,
+    previewVocal,
+    applyVocalCandidate: chat.applyVocalCandidate,
+    discardVocalCandidate: chat.discardVocalCandidate,
+    cancelVocalPreview: transactions.cancelVocalPreview,
+    learnNoiseProfile,
     exportFiles,
+    exportVocalBundle,
     cancelExport,
     cancelExports,
     reference,
@@ -2938,10 +3551,15 @@ export async function openTask(
         const reading = referenceReading;
         if (!reading || reading.summary.reading_key !== source.readingKey ||
             range.start < reading.summary.range.start || range.end > reading.summary.range.end) return null;
-        const playback = await openReferenceAudio(source.referenceId).catch(() => null);
+        const playback = await openReferenceAudio(source.referenceId).catch(error => {
+          if (error?.code === "raw_recording_outbound_blocked") throw error;
+          return null;
+        });
         return playback && { ...playback, expectedSha256: reading.sha256 };
       }
-      if ((await summary()).revision !== source.revision) return null;
+      const state = await summary();
+      if (state.revision !== source.revision) return null;
+      await checkOutboundProject(state);
       signal.throwIfAborted();
       const trackId = source.kind === "stem" ? source.trackId : undefined;
       const { bytes, revision } = await renderPreview(source.startBar, source.endBar, trackId, signal);
@@ -2993,6 +3611,7 @@ export async function openTask(
     getReferenceStems: openReferenceStems,
     generateReferenceSkillDraft: referenceDraft,
     async importReferenceTracks(input: ReferenceImportInput): Promise<ReferenceImportReceipt> {
+      transactions.cancelVocalPreview();
       const receipt = await runProject(async () => {
         if (memory.snapshot().recovery_required || chat.requiresReopen()) throw Error("recovery_required");
         await transactions.discard();
@@ -3115,7 +3734,8 @@ export async function openTask(
       beat: number,
       revision: number,
       signal?: AbortSignal,
-    ) => importAudio(track, file, beat, revision, signal, true),
+      options?: SampleImportOptions,
+    ) => importAudio(track, file, beat, revision, signal, true, options),
     async setTimeline(
       bpm: number,
       numerator: number,
@@ -3175,20 +3795,37 @@ export async function openTask(
     async edit(
       track_id: string,
       edit_action: string,
-      edit_steps: unknown[],
+      payload: unknown[] | Record<string, unknown>,
       revision: number,
       group_id?: string,
-    ) {
+    ): Promise<DesktopEditResult> {
+      const edit = Array.isArray(payload) ? { edit_steps: payload } : payload;
       const result = await call(
         "music_arrange",
-        { action: "desktop_edit", ...(track_id && {track_id}), edit_action, edit_steps, ...(group_id && {group_id}) },
+        { ...edit, action: "desktop_edit", ...(track_id && {track_id}), edit_action, ...(group_id && {group_id}) },
         revision,
-      );
+      ) as DesktopEditResult;
+      if (edit_action === "vocal_patch" && result.revision === head.project_revision) {
+        vocalDryPreviewReads.abort();
+        vocalDryPreviewReads = new AbortController();
+        waveformSources = undefined;
+        // The next render lazily resolves WORLD chunks by source and committed edit spec.
+        // Keep synthesis off the write path so it cannot delay the history receipt.
+      }
       await recordEdit(
         result.revision,
-        `edit ${edit_action}: ${JSON.stringify(edit_steps)}`,
-        track_id,
+        edit_action === "vocal_patch" ? "手动修音" : `edit ${edit_action}: ${JSON.stringify(payload)}`,
+        result.undo_track_id ?? track_id,
       );
+      if (edit_action === "apply" && Array.isArray(payload) && !result.regions) {
+        const regions = result.steps?.flatMap((step, index) => {
+          const op = (payload[index] as { op?: string } | undefined)?.op;
+          if (op === "audio_envelope") return step.regions ?? [];
+          if (op === "audio_crop" && step.region_id) return [step as AudioRegion];
+          return [];
+        });
+        if (regions?.length) return { ...result, regions };
+      }
       return result;
     },
     async add(name: string, preset: string) {
@@ -3303,7 +3940,7 @@ export async function openTask(
       });
       return artifact(workspace_artifact, ".mid");
     },
-    renderPreview,
+    renderPreview, recordingDirectory, commitRecording, backingPreview,
     async referenceHarmonySources(): Promise<ReferenceHarmonySource[]> {
       const { harmony_sources } = await call("music_style", { action: "list_reference_bundles", include_harmony_sources: true });
       return harmony_sources ?? [];
@@ -3331,6 +3968,7 @@ export async function openTask(
       return audio;
     },
     async close() {
+      mediaReadShutdown.abort();
       transactions.close();
       referenceJob?.abort();
       setupJob?.abort();
@@ -3384,6 +4022,12 @@ function containsRestore(tool: string, args: Record<string, unknown>): boolean {
 function changesTaskProject(tool: string, args: Record<string, unknown>): boolean {
   if (tool === "music_project") return ["create", "open", "close"].includes(String(args.action));
   return tool === "music_batch" && normalizeBatchSteps(args.steps).some(step => changesTaskProject(String(step.op), step));
+}
+
+function usesRecordingMedia(tool: string, args: Record<string, unknown>): boolean {
+  if (tool === "music_arrange") return args.action === "import_audio" &&
+    String(args.media_ref).startsWith("media/" + vocalFilePrefix + "-");
+  return tool === "music_batch" && normalizeBatchSteps(args.steps).some(step => usesRecordingMedia(String(step.op), step));
 }
 
 function usesBassPreview(tool: string, args: Record<string, unknown>): boolean {

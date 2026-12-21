@@ -1,7 +1,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { randomUUID } = require("node:crypto");
-const { rm } = require("node:fs/promises");
+const { readdir, rm } = require("node:fs/promises");
 const Module = require("node:module");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
@@ -75,7 +75,7 @@ test("preload routes mixer edits, track locks and read-only preview checks throu
     /invalid_master_trim_db/);
   assert.deepEqual(await desktop.summary(task), state);
   assert.ok(!events.includes("tracks-changed"));
-  await t.test("warned export reuses the chosen folder once and meters a separate copy", async () => {
+  await t.test("over-limit export publishes nothing and a trimmed retry asks for its own destination", async () => {
     await require("node:fs/promises").writeFile(fixture, require("./fixtures/reference-audio.cjs").referenceChords());
     const added = await desktop.addAudio(task, "signal");
     const track = added.tracks.at(-1).track_id;
@@ -83,13 +83,13 @@ test("preload routes mixer edits, track locks and read-only preview checks throu
     await desktop.mixerEdit(task, { target: "track", id: track, gain_db: 6 }, sample.revision);
     const head = await desktop.summary(task);
     const exportWav = db => desktop.exportFiles(task, "wav", 0, 1, [track], randomUUID(), undefined, undefined, db);
-    const hot = await exportWav();
-    assert.equal(hot.true_peak_warning, "master_clipping");
-    assert.deepEqual(hot.copyRange, { start_bar: 0, end_bar: 1, revision: head.revision });
-    const safe = await exportWav(hot.suggested_master_trim_db);
+    await assert.rejects(exportWav(), /MM-MIX-TRUE-PEAK.*本次导出未发布文件/);
     assert.equal(directoryPicks, 1);
+    assert.deepEqual((await readdir(profile)).filter(name => /^(Master Music|\.master-export-)/.test(name)), []);
+    const safe = await exportWav(-6);
+    assert.equal(directoryPicks, 2);
     assert.ok(safe.true_peak_dbtp < -0.3);
-    assert.notEqual(hot.folder, safe.folder);
+    assert.deepEqual((await readdir(path.join(profile, safe.folder))).sort(), ["manifest.json", "混音.wav"]);
     assert.deepEqual(await desktop.summary(task), head);
   });
   const details = { conflict_kind: "shared_return", locked_track_ids: [id], bus_id: "room" };

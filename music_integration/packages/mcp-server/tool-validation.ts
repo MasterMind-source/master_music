@@ -10,6 +10,214 @@ export const base = {
   expected_revision: z.number().int().nonnegative().optional(),
   operation_id: id.optional(),
 };
+
+const projectSamples = z.number().int().safe().nonnegative();
+const positiveProjectSamples = projectSamples.min(1);
+const audioEnvelopeFields = {
+  region_id: id.optional(),
+  gain_db: z.number().finite().min(-60).max(24).optional(),
+  fade_in_samples: projectSamples.optional(),
+  fade_out_samples: projectSamples.optional(),
+  crossfade: z.object({
+    left_region_id: id,
+    right_region_id: id,
+    length_samples: positiveProjectSamples.optional(),
+  }).strict().refine(value => value.left_region_id !== value.right_region_id).optional(),
+};
+
+function hasValidAudioEnvelope(edit: z.infer<z.ZodObject<typeof audioEnvelopeFields>>) {
+  const hasEnvelope = edit.gain_db !== undefined || edit.fade_in_samples !== undefined || edit.fade_out_samples !== undefined;
+  return edit.crossfade ? edit.region_id === undefined && !hasEnvelope : edit.region_id !== undefined && hasEnvelope;
+}
+
+export const desktopAudioEnvelopeAction = z.object({
+  ...base, action: z.literal('desktop_edit'), edit_action: z.literal('audio_envelope'), track_id: id,
+  ...audioEnvelopeFields,
+}).strict().refine(hasValidAudioEnvelope);
+
+export const desktopAudioEnvelopeStep = z.object({
+  op: z.literal('audio_envelope'), ...audioEnvelopeFields,
+}).strict().refine(hasValidAudioEnvelope);
+
+export const desktopAudioCropStep = z.object({
+  op: z.literal('audio_crop'),
+  region_id: id,
+  start_sample: projectSamples.optional(),
+  length_samples: positiveProjectSamples.optional(),
+  source_offset_samples: projectSamples.optional(),
+}).strict();
+
+const vocalId = id.regex(/\S/);
+const frameRangeFields = { start_frame: projectSamples, end_frame: positiveProjectSamples };
+const frameRange = z.object(frameRangeFields).strict().refine(range => range.start_frame < range.end_frame);
+const unitAmount = z.number().finite().min(0).max(1);
+const vocalScaleFields = {
+  scale_root: projectSamples.max(11),
+  scale_mode: z.enum(['chromatic', 'major', 'minor', 'pentatonic_major', 'pentatonic_minor']),
+  strength: unitAmount,
+  stability: unitAmount,
+  vibrato_preserve: unitAmount,
+};
+const vocalNoteOverride = z.object({
+  ...frameRangeFields,
+  pitch_shift_cents: z.number().finite().min(-1200).max(1200).optional(),
+  target_midi: z.number().finite().min(24).max(108).nullish(),
+  drift_scale: unitAmount.optional(),
+  vibrato_scale: z.number().finite().min(0).max(2).optional(),
+  gain_db: z.number().finite().min(-24).max(12).optional(),
+  strength: unitAmount.nullish(),
+  bypass: z.boolean().optional(),
+}).strict().refine(range => range.start_frame < range.end_frame);
+function orderedVocalRanges(ranges: Array<z.infer<typeof frameRange>>) {
+  return ranges.every((entry, index) => index === 0 || ranges[index - 1].end_frame <= entry.start_frame);
+}
+const warpAnchors = z.array(z.object({ src_frame: projectSamples, dst_frame: projectSamples }).strict())
+  .max(2048).refine(anchors => {
+    if (!anchors.length) return true;
+    const last = anchors.at(-1)!;
+    return anchors.length >= 2 && anchors[0].src_frame === 0 && anchors[0].dst_frame === 0 &&
+      last.src_frame === last.dst_frame && anchors.slice(1).every((anchor, index) => {
+        const src = anchor.src_frame - anchors[index].src_frame;
+        const dst = anchor.dst_frame - anchors[index].dst_frame;
+        return src > 0 && dst > 0 && dst <= 4 * src && src <= 4 * dst;
+      });
+  });
+const noteOverrides = z.array(vocalNoteOverride).max(2048).refine(orderedVocalRanges);
+const mergeRanges = z.array(frameRange).max(2048).refine(orderedVocalRanges);
+const splitFrames = z.array(positiveProjectSamples).max(2048);
+const minVocalSampleRate = 8_000;
+const maxVocalSampleRate = 192_000;
+export const vocalEditSpec = z.object({
+  ...vocalScaleFields,
+  scale_root: vocalScaleFields.scale_root.optional(),
+  scale_mode: vocalScaleFields.scale_mode.optional(),
+  base_sample_rate: projectSamples.min(minVocalSampleRate).max(maxVocalSampleRate),
+  algorithm_version: z.literal(1),
+  note_overrides: noteOverrides.optional(),
+  warp_anchors: warpAnchors.optional(),
+  split_frames: splitFrames.refine(frames => frames.every((frame, i) => i === 0 || frames[i - 1] < frame)).optional(),
+  merge_ranges: mergeRanges.optional(),
+}).strict();
+
+const vocalRegionRead = z.object({
+  track_id: vocalId,
+  region_id: vocalId,
+  request_id: vocalId.refine(value => Buffer.byteLength(value) <= 1024).optional(),
+  txn_id: vocalId.optional(),
+  candidate_revision: projectSamples.optional(),
+}).strict();
+const pairedCandidate = ({ txn_id, candidate_revision }: z.infer<typeof vocalRegionRead>) =>
+  (txn_id === undefined) === (candidate_revision === undefined);
+
+export const vocalAnalyzeRequest = vocalRegionRead.extend({
+  fmin_hz: z.number().min(65).max(1100).optional(),
+  fmax_hz: z.number().min(65).max(1100).optional(),
+}).refine(pairedCandidate).refine(({ fmin_hz = 65, fmax_hz = 1100 }) =>
+  Math.fround(fmin_hz) < Math.fround(fmax_hz));
+
+export const vocalQueryRequest = vocalRegionRead.extend({
+  start_frame: projectSamples.optional(),
+  end_frame: positiveProjectSamples.optional(),
+  max_notes: projectSamples.max(64).optional(),
+  max_pitch_frames: projectSamples.max(4096).optional(),
+  include_pitch_frames: z.boolean().optional(),
+}).refine(pairedCandidate).refine(({ start_frame = 0, end_frame }) =>
+  end_frame === undefined || start_frame < end_frame);
+
+const maxVocalPreviewSeconds = 8;
+export const vocalDryPreviewRequest = vocalRegionRead.extend({
+  ...frameRangeFields,
+  vocal_edit: vocalEditSpec.optional(),
+  bypass_edit: z.boolean().optional(),
+}).refine(pairedCandidate).refine(({ start_frame, end_frame }) =>
+  start_frame < end_frame && end_frame - start_frame <= maxVocalPreviewSeconds * maxVocalSampleRate);
+
+/** Durations above this bound need the addressed source's native rate. */
+export const vocalPreviewFramesAtMinRate = maxVocalPreviewSeconds * minVocalSampleRate;
+export function validateVocalPreviewDuration({ start_frame, end_frame }: z.infer<typeof frameRange>, sampleRate: number) {
+  if (end_frame - start_frame > maxVocalPreviewSeconds * sampleRate)
+    throw new IntegrationError('invalid_input', 'invalid_vocal_preview_window');
+}
+
+const vocalPatch = z.union([
+  z.object({
+    op: z.literal('set'),
+    scale_root: vocalScaleFields.scale_root.nullish(),
+    scale_mode: vocalScaleFields.scale_mode.nullish(),
+    strength: unitAmount.nullish(),
+    stability: unitAmount.nullish(),
+    vibrato_preserve: unitAmount.nullish(),
+    note_overrides: noteOverrides.optional(),
+    remove_note_overrides: mergeRanges.optional(),
+  }).strict(),
+  z.object({ op: z.literal('warp'), warp_anchors: warpAnchors }).strict(),
+  z.object({ op: z.literal('split'), split_frames: splitFrames }).strict(),
+  z.object({ op: z.literal('merge'), merge_ranges: mergeRanges }).strict(),
+  z.object({ op: z.literal('reset'), scope: z.literal('all').nullish() }).strict(),
+  z.object({ op: z.literal('reset'), scope: z.literal('note_range'), note_range: frameRange }).strict(),
+  z.object({
+    op: z.literal('reset'), scope: z.literal('note_range'), note_ranges: mergeRanges.refine(ranges => ranges.length > 0),
+  }).strict(),
+]);
+const vocalPatchFields = { region_id: vocalId, patch: vocalPatch };
+
+// Public vocal calls never take engine routing, paths, or audio data. Keep
+// source frames inside the patch so a second range cannot narrow a lock.
+export const vocalObjectId = vocalId.regex(/^[^/\\\x00-\x1f]+$/);
+export const vocalDigest = z.string().regex(/^[a-f0-9]{64}$/);
+export const vocalReviseFields = {
+  region_id: vocalObjectId,
+  patch: vocalPatch,
+  expected_source_sha256: vocalDigest.optional(),
+  source_sha256: vocalDigest.optional(),
+};
+export const vocalPatchRequest = z.object({
+  ...base, action: z.literal('vocal_patch'), track_id: vocalObjectId,
+  operation_id: vocalId, expected_revision: projectSamples, ...vocalReviseFields,
+}).strict().refine(({ expected_source_sha256: expected, source_sha256: source }) =>
+  !!(expected ?? source) && (!expected || !source || expected === source), { path: ['expected_source_sha256'] });
+
+export const vocalNotesFields = {
+  region_id: vocalObjectId, start_frame: projectSamples.optional(), end_frame: positiveProjectSamples.optional(),
+  max_notes: positiveProjectSamples.max(64).optional(),
+};
+const vocalNotesRequest = z.object({
+  ...base, mode: z.literal('vocal_notes'), track_id: vocalObjectId, ...vocalNotesFields,
+}).strict().refine(({ start_frame = 0, end_frame }) => end_frame === undefined || start_frame < end_frame);
+const vocalEditsRequest = z.object({
+  ...base, view: z.literal('vocal_edits'), track_id: vocalObjectId.optional(), region_id: vocalObjectId.optional(),
+}).strict();
+const vocalAuditionRequest = z.object({
+  ...base, action: z.literal('preview_vocal'), operation_id: vocalId,
+  start_samples: projectSamples, end_samples: positiveProjectSamples,
+  track_ids: z.array(vocalObjectId).min(1).refine(ids => new Set(ids).size === ids.length).optional(),
+  bypass_vocal_edit: z.boolean().optional(),
+}).strict().refine(q => q.start_samples < q.end_samples);
+
+export function vocalToolSchema(name: string, input: Record<string, unknown>) {
+  if (name === 'music_revise' && input.action === 'vocal_patch') return vocalPatchRequest;
+  if (name === 'music_analyze' && input.mode === 'vocal_notes') return vocalNotesRequest;
+  if (name === 'music_inspect' && input.view === 'vocal_edits') return vocalEditsRequest;
+  if (name === 'music_audition_render' && input.action === 'preview_vocal') return vocalAuditionRequest;
+}
+
+export const desktopVocalPatchAction = z.object({
+  ...base, expected_revision: projectSamples, action: z.literal('desktop_edit'),
+  edit_action: z.literal('vocal_patch'), track_id: vocalId, ...vocalPatchFields,
+}).strict();
+export const desktopVocalPatchStep = z.object({
+  op: z.literal('vocal_patch'), track_id: vocalId.optional(), expected_revision: projectSamples.optional(), ...vocalPatchFields,
+}).strict();
+
+export function requireManualVocalPatch(name: string, input: unknown, manual = false) {
+  if (manual || name !== 'music_arrange' || !input || typeof input !== 'object') return;
+  const args = input as Record<string, unknown>;
+  if (args.action === 'desktop_edit' && (args.edit_action === 'vocal_patch' ||
+      [args.edit_steps, args.steps].some(steps => Array.isArray(steps) && steps.some(step => step?.op === 'vocal_patch')))) {
+    throw new IntegrationError('precondition', 'vocal_patch_manual_only', false, 'use_a_verified_manual_desktop_edit');
+  }
+}
+
 export const rangeFields = {
   start_bar: z.number().min(0).optional(),
   end_bar: z.number().positive().optional(),
@@ -128,16 +336,21 @@ function validateRevise(args: Record<string, any>) {
 export function parseToolArguments(toolSchemas: Record<string, ZodTypeAny>, name: string, input: unknown): any {
   if (!Object.hasOwn(toolSchemas, name)) throw new IntegrationError('invalid_input', 'unknown_tool');
   const mix = name === 'music_mix' || name === 'music_mix_update';
+  const vocal = input && typeof input === 'object' ? vocalToolSchema(name, input as Record<string, unknown>) : undefined;
   if (input && typeof input === 'object') {
     if (mix && !Array.isArray(input)) input = normalizeMixInput(input);
     const raw = input as Record<string, unknown>;
-    const unit = rangeUnit(raw);
+    const frames = !!vocal || name === 'music_arrange' && raw.edit_action === 'vocal_patch';
+    const mixed = frames && Object.keys(raw).find(key => /^(start|end)_(beat|bar|seconds|sec)$/.test(key));
+    if (mixed) throw new IntegrationError('invalid_input', 'mixed_time_units', false,
+      'use_only_sample_coordinates', [{ path: [mixed], code: 'mixed_time_units' }]);
+    const unit = frames ? undefined : rangeUnit(raw);
     if (unit === 'sec') {
       const { start_sec, end_sec, ...rest } = raw;
       input = { ...rest, start_seconds: start_sec, end_seconds: end_sec };
     }
   }
-  const parsed = toolSchemas[name]!.safeParse(input);
+  const parsed = (vocal ?? toolSchemas[name]!).safeParse(input);
   if (!parsed.success) {
     const issue = parsed.error.issues[0];
     const code = mix && issue.path.some(k => k === 'params' || k === 'parameters') ? 'effect_parameter_range' : 'invalid_tool_arguments';
@@ -145,6 +358,7 @@ export function parseToolArguments(toolSchemas: Record<string, ZodTypeAny>, name
       parsed.error.issues.map(issue => ({ path: issue.code === 'unrecognized_keys'
         ? [...issue.path, issue.keys[0]] : issue.path, code: issue.code })));
   }
+  if (vocal) return parsed.data;
   if (name === 'music_revise') validateRevise(parsed.data);
   if (name === 'music_sound' && parsed.data.action === 'capabilities') {
     const { track_id, sound_id, preset_id, start_bar, end_bar } = parsed.data;
@@ -195,6 +409,19 @@ export function parseToolArguments(toolSchemas: Record<string, ZodTypeAny>, name
   if (name === 'music_arrange' && action === 'desktop_edit' &&
       (!args.track_id && !args.group_id || args.group_id && args.edit_action === 'apply')) {
     throw new IntegrationError('invalid_input', 'track_id_required');
+  }
+  if (name === 'music_arrange' && (action !== 'desktop_edit' || args.edit_action !== 'apply') &&
+      args.edit_steps?.some((step: { op: string }) => ['audio_envelope', 'audio_crop', 'vocal_patch'].includes(step.op))) {
+    throw new IntegrationError('invalid_input', 'audio_edit_steps_require_apply');
+  }
+  if (name === 'music_arrange' && action === 'desktop_edit' && args.edit_action === 'apply') {
+    for (const step of args.edit_steps ?? []) {
+      if (step.op !== 'vocal_patch') continue;
+      if (step.track_id !== undefined && step.track_id !== args.track_id)
+        throw new IntegrationError('invalid_input', 'invalid_track_id');
+      if (step.expected_revision !== undefined && step.expected_revision !== args.expected_revision)
+        throw new IntegrationError('conflict', 'stale_expected_revision');
+    }
   }
   if (mix) validateMix(args);
   if (name === 'music_audition_render' || name === 'music_export_artifact') {

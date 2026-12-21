@@ -253,6 +253,15 @@ export class Sandbox {
     this.sessions.delete(sessionId);
   }
 
+  // Media remains readable for import and analysis, even without an open project.
+  safeOutput(relative: string, sessionId?: string): string {
+    const output = sessionId === undefined ? this.safeWorkspaceFile(relative) : this.safeArtifact(sessionId, relative);
+    if (path.relative(this.root, output).split(/[\\/]/).some(part => /^media[. ]*$/i.test(part))) {
+      throw new IntegrationError('invalid_input', 'invalid_protected_output', false, 'choose_an_output_outside_media');
+    }
+    return output;
+  }
+
   safeArtifact(sessionId: string, artifact: string): string {
     if (
       typeof artifact !== 'string' ||
@@ -618,7 +627,7 @@ export class Sandbox {
   }
 
   async publishPackArtifact(relative: string, registry: string, contents: () => Promise<string>): Promise<string> {
-    const output = this.safeWorkspaceFile(relative);
+    const output = this.safeOutput(relative);
     const base = realpathSync(this.root);
     const canonical = path.resolve(base, path.relative(this.root, output));
     const registryPaths = [path.resolve(registry), resolveRealRoot(registry)];

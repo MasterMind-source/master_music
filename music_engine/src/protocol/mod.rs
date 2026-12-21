@@ -6,7 +6,15 @@ mod merge_tests;
 pub mod project;
 pub(crate) mod transactions;
 use crate::{
-    dsp::{audio_io, renderer},
+    dsp::{
+        audio_io,
+        effects::noise_reduction::{self, MAX_PROFILE_SECONDS},
+        renderer,
+        vocal::{
+            cache::{CancelToken, VocalChunkCache, VocalGrid},
+            compute_target_f0_curve, PitchConfig, VocalAnalysis, VocalBackendKind, VocalNoteBubble,
+        },
+    },
     model::*,
     sound::{self, Catalog},
     state::{self, Session},
@@ -16,11 +24,20 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::Instant,
 };
 pub use transactions::PreviewHost;
 const CACHE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_BATCH_STEPS: usize = 1024;
+const VOCAL_ANALYSIS_CACHE_ENTRIES: usize = 4;
+// 8 seconds of stereo float at 192 kHz fits the JSONL budget after Base64 encoding.
+const MAX_VOCAL_PREVIEW_SECONDS: u64 = 8;
+const MAX_VOCAL_NOTES: u64 = 64;
+const MAX_VOCAL_PITCH_FRAMES: u64 = 4096;
 const MIX_V025_CAPABILITY: &str = "mix_v025_bus_auto_v1";
 static BATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -52,6 +69,124 @@ struct ReplayCache {
     responses: HashMap<RequestKey, Cached>,
     bytes: usize,
     order: VecDeque<RequestKey>,
+}
+
+#[derive(PartialEq)]
+struct VocalAnalysisKey {
+    source_sha256: String,
+    sample_rate: u32,
+    algorithm_version: u32,
+    fmin_hz: u32,
+    fmax_hz: u32,
+}
+
+#[derive(Default)]
+struct VocalAnalysisCache {
+    entries: VecDeque<(VocalAnalysisKey, Arc<VocalAnalysis>)>,
+    streams: audio_io::stream::StreamCache,
+}
+
+impl VocalAnalysisKey {
+    fn new(info: &audio_io::stream::StreamInfo, config: PitchConfig) -> Self {
+        Self {
+            source_sha256: info.content_sha256.clone(),
+            sample_rate: info.sample_rate,
+            algorithm_version: clips::VOCAL_ALGORITHM_VERSION,
+            fmin_hz: config.fmin_hz.to_bits(),
+            fmax_hz: config.fmax_hz.to_bits(),
+        }
+    }
+}
+
+impl VocalAnalysisCache {
+    fn open(&mut self, region: &AudioRegion) -> Res<Arc<audio_io::stream::AudioStream>> {
+        self.streams.reset_request_work();
+        self.streams
+            .open(Path::new(&region.source_path), Some(region))
+    }
+
+    fn touch(&mut self, key: &VocalAnalysisKey) -> bool {
+        let Some(index) = self.entries.iter().position(|(cached, _)| cached == key) else {
+            return false;
+        };
+        let entry = self.entries.remove(index).unwrap();
+        self.entries.push_back(entry);
+        true
+    }
+
+    fn cached(&mut self, stream: &audio_io::stream::AudioStream) -> Res<Option<&VocalAnalysis>> {
+        let info = stream.info();
+        if !self.touch(&VocalAnalysisKey::new(info, PitchConfig::default())) {
+            return Ok(None);
+        }
+        // Only TD-PSOLA needs waveform marks. Derive them lazily from the
+        // cached full track, preserving its source-zero grain schedule.
+        let analysis = &mut self.entries.back_mut().unwrap().1;
+        if analysis.pitch_marks.is_empty() && analysis.track.frames.iter().any(|f| f.f0_hz > 0.) {
+            let total = analysis.track.source_frames;
+            let mut mono = Vec::with_capacity(total);
+            let block = audio_io::stream::MAX_READ_FRAMES;
+            for start in (0..total).step_by(block) {
+                let native =
+                    audio_io::read_vocal_native(stream, start..(start + block).min(total))?;
+                mono.extend(native.into_iter().map(|[l, r]| 0.5 * l + 0.5 * r));
+            }
+            Arc::make_mut(analysis).pitch_marks =
+                crate::dsp::vocal::extract_marks(&mono, &analysis.track);
+            VocalChunkCache::shared().remember_query(
+                &info.content_sha256,
+                analysis,
+                &CancelToken::default(),
+            )?;
+        }
+        Ok(Some(analysis))
+    }
+
+    fn get(
+        &mut self,
+        stream: &audio_io::stream::AudioStream,
+        config: PitchConfig,
+        token: &CancelToken,
+    ) -> Res<Arc<VocalAnalysis>> {
+        token.check()?;
+        let info = stream.info();
+        let key = VocalAnalysisKey::new(info, config);
+        if self.touch(&key) {
+            return Ok(Arc::clone(&self.entries.back().unwrap().1));
+        }
+        audio_io::vocal_source_frames(info)?;
+        if config == PitchConfig::default() {
+            if let Some(analysis) =
+                VocalChunkCache::shared().rendered_analysis(&info.content_sha256)?
+            {
+                return Ok(analysis);
+            }
+        }
+        Ok(Arc::new(audio_io::analyze_vocal_source(
+            stream, config, token,
+        )?))
+    }
+
+    fn publish(
+        &mut self,
+        info: &audio_io::stream::StreamInfo,
+        config: PitchConfig,
+        analysis: Arc<VocalAnalysis>,
+        token: &CancelToken,
+    ) -> Res<()> {
+        token.check()?;
+        let key = VocalAnalysisKey::new(info, config);
+        if !self.touch(&key) {
+            if config == PitchConfig::default() {
+                VocalChunkCache::shared().remember_query(&info.content_sha256, &analysis, token)?;
+            }
+            if self.entries.len() == VOCAL_ANALYSIS_CACHE_ENTRIES {
+                self.entries.pop_front();
+            }
+            self.entries.push_back((key, analysis));
+        }
+        Ok(())
+    }
 }
 
 impl ReplayCache {
@@ -100,6 +235,7 @@ pub struct Engine {
     pub session: Option<Session>,
     catalog: Catalog,
     replay: ReplayCache,
+    vocal_analysis: VocalAnalysisCache,
     active: HashSet<RequestKey>,
     history: edits::History,
     transaction: Option<transactions::Transaction>,
@@ -257,6 +393,11 @@ fn read_op(op: &str, q: &Value) -> bool {
             | "mix_get"
             | "mix_query"
             | "audio_query"
+            | "audio_waveform_window"
+            | "vocal_analyze"
+            | "vocal_query"
+            | "vocal_dry_preview"
+            | "audio_noise_profile_query"
             | "transport_get"
             | "playback_status"
             | "effect_query"
@@ -306,6 +447,7 @@ pub fn failure(q: &Value, code: &str) -> Value {
             | "destination_exists"
             | "sound_exists"
             | "request_id_payload_mismatch"
+            | "noise_profile_exists"
     ) {
         "conflict"
     } else if matches!(
@@ -339,6 +481,10 @@ pub fn failure(q: &Value, code: &str) -> Value {
                 | "unsupported_mix_buses"
                 | "input_trim_requires_track"
                 | "input_trim_requires_schema_2"
+                | "audio_envelope_requires_schema_2"
+                | "vocal_edit_requires_schema_2"
+                | "noise_profiles_require_schema_2"
+                | "noise_profile_budget_exceeded"
                 | "unsupported_app_version"
                 | "effect_requires_schema_2"
                 | "unsupported_schema_version"
@@ -397,6 +543,60 @@ pub fn failure(q: &Value, code: &str) -> Value {
     }
     response
 }
+// Legacy audio commands and gesture steps otherwise ignore extra keys.
+fn check_audio_schema(p: &Project, q: &Value) -> Res<()> {
+    if p.schema_version == "1.0" {
+        AudioRegion::check_legacy_fields(q)?;
+    }
+    Ok(())
+}
+
+fn vocal_pitch_config(q: &Value) -> Res<PitchConfig> {
+    let defaults = PitchConfig::default();
+    let invalid = "invalid_vocal_pitch_range";
+    let fmin = optional_num(q, "fmin_hz", f64::from(defaults.fmin_hz), invalid)?;
+    let fmax = optional_num(q, "fmax_hz", f64::from(defaults.fmax_hz), invalid)?;
+    if fmin < 65.0 || fmax > 1100.0 || (fmin as f32) >= (fmax as f32) {
+        return err(invalid);
+    }
+    Ok(PitchConfig {
+        fmin_hz: fmin as f32,
+        fmax_hz: fmax as f32,
+    })
+}
+
+fn vocal_note_json(note: &VocalNoteBubble) -> Value {
+    json!({
+        "start_frame":note.start_frame,"end_frame":note.end_frame,
+        "center_midi":note.center_midi,"center_hz":note.center_hz,
+        "drift_cents":note.drift_cents,"vibrato_depth_cents":note.vibrato_depth_cents,
+        "vibrato_rate_hz":note.vibrato_rate_hz,"voiced_ratio":note.voiced_ratio,"rms_db":note.rms_db,
+    })
+}
+
+fn wav_base64(wav: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::with_capacity(wav.len().div_ceil(3) * 4);
+    for chunk in wav.chunks(3) {
+        let a = chunk[0];
+        let b = chunk.get(1).copied().unwrap_or(0);
+        let c = chunk.get(2).copied().unwrap_or(0);
+        encoded.push(ALPHABET[(a >> 2) as usize] as char);
+        encoded.push(ALPHABET[((a & 3) << 4 | b >> 4) as usize] as char);
+        encoded.push(if chunk.len() >= 2 {
+            ALPHABET[((b & 15) << 2 | c >> 6) as usize] as char
+        } else {
+            '='
+        });
+        encoded.push(if chunk.len() == 3 {
+            ALPHABET[(c & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    encoded
+}
+
 impl Engine {
     fn render_bundle(&self, q: &Value) -> Res<Value> {
         bundle::render(self.project()?, &self.catalog, q)
@@ -406,6 +606,7 @@ impl Engine {
             session: None,
             catalog: Catalog::new()?,
             replay: ReplayCache::default(),
+            vocal_analysis: VocalAnalysisCache::default(),
             active: HashSet::new(),
             history: edits::History::default(),
             transaction: None,
@@ -426,7 +627,14 @@ impl Engine {
         // Live metadata stays outside cached results and durable commit receipts.
         let publish_groups = matches!(
             q["op"].as_str(),
-            Some("txn_commit" | "desktop_edit" | "project_apply" | "batch")
+            Some(
+                "txn_commit"
+                    | "desktop_edit"
+                    | "project_apply"
+                    | "audio_import"
+                    | "audio_learn_noise_profile"
+                    | "batch"
+            )
         ) && (q["txn_id"].is_null() || q["op"] == "txn_commit");
         let mut response = self.route(q);
         if publish_groups && response["status"] == "succeeded" {
@@ -565,6 +773,307 @@ impl Engine {
             .map(|s| &s.project)
             .ok_or("NO_SESSION".into())
     }
+
+    /// Learn from a half-open window relative to the region at project rate.
+    /// The stored start frame is absolute in the resampled source, so moving
+    /// a clip on the timeline does not change the profile's source reference.
+    fn learn_noise_profile(&mut self, q: &Value) -> Res<Value> {
+        let p = self.project()?;
+        if p.schema_version != "2.0" {
+            return err("noise_profiles_require_schema_2");
+        }
+        let expected = integer(q, "expected_revision", (1 << 53) - 1, "invalid_revision")?;
+        if expected != p.revision {
+            return err("stale_expected_revision");
+        }
+        let installed = &p.master.noise_profiles;
+        if installed.len() >= MAX_NOISE_PROFILES {
+            return err("noise_profile_budget_exceeded");
+        }
+        let id = match q.get("profile_id") {
+            Some(value) => noise_profile_id(value)?.to_owned(),
+            None => format!("noise-{}", state::unique()),
+        };
+        if installed.contains_key(&id) {
+            return err("noise_profile_exists");
+        }
+        let track = p.track(string(q, "track_id")?)?;
+        if track.kind != "audio" {
+            return err("track_missing");
+        }
+        let region_id = string(q, "region_id")?;
+        let region = track
+            .audio_regions
+            .iter()
+            .find(|r| r.region_id == region_id)
+            .ok_or("region_missing")?;
+        let invalid = "invalid_noise_profile_window";
+        let start = q["start_sample"].as_u64().ok_or(invalid)?;
+        let end = q["end_sample"]
+            .as_u64()
+            .filter(|&end| end <= region.length_samples)
+            .ok_or(invalid)?;
+        let min = noise_reduction::latency_samples(p.sample_rate) as u64;
+        let max = u64::from(p.sample_rate * MAX_PROFILE_SECONDS);
+        let count = end
+            .checked_sub(start)
+            .filter(|n| (min..=max).contains(n))
+            .ok_or(invalid)?;
+        let source_start = region
+            .offset_samples
+            .checked_add(start)
+            .filter(|&start| start < (1u64 << 53) - count)
+            .ok_or(invalid)?;
+        let stream = audio_io::stream::StreamCache::default()
+            .open(Path::new(&region.source_path), Some(region))?;
+        let mut samples = vec![[0.; 2]; count as usize];
+        for (i, chunk) in samples
+            .chunks_mut(audio_io::stream::MAX_READ_FRAMES)
+            .enumerate()
+        {
+            let offset = source_start + (i * audio_io::stream::MAX_READ_FRAMES) as u64;
+            stream.read(p.sample_rate, offset, chunk)?;
+        }
+        let profile = noise_reduction::analyze_noise_profile(
+            &samples,
+            p.sample_rate,
+            &stream.info().content_sha256,
+            source_start,
+        )?;
+        let mut work = p.clone();
+        work.master
+            .noise_profiles
+            .insert(id.clone(), profile.clone());
+        work.refresh_version();
+        let group = format!("noise-profile-{}", state::unique());
+        let scope = transactions::checked_scope(q, p, &work)?;
+        let entry = edits::Entry::group(group.clone(), p, &work, scope)?;
+        self.commit(q, work, Some(entry))?;
+        Ok(
+            json!({"profile_id":id,"profile":profile,"revision":self.project()?.revision,"undo_group_id":group}),
+        )
+    }
+
+    fn query_noise_profiles(&self, q: &Value) -> Res<Value> {
+        let p = self.project()?;
+        if p.schema_version != "2.0" {
+            return err("noise_profiles_require_schema_2");
+        }
+        let profiles = &p.master.noise_profiles;
+        if let Some(value) = q.get("profile_id") {
+            let id = noise_profile_id(value)?;
+            let profile = profiles.get(id).ok_or("noise_profile_missing")?;
+            Ok(json!({"profile_id":id,"profile":profile,"revision":p.revision}))
+        } else {
+            Ok(json!({"noise_profiles":profiles,"revision":p.revision}))
+        }
+    }
+
+    fn vocal_read(&mut self, q: &Value, cancel: Option<PathBuf>) -> Res<Value> {
+        let token = CancelToken::for_render(cancel.as_deref());
+        token.check()?;
+        let region = clips::audio_region(
+            self.project()?,
+            string(q, "track_id")?,
+            string(q, "region_id")?,
+        )?
+        .clone();
+        let analyze = q["op"] == "vocal_analyze";
+        let total = region.source_frames;
+        let invalid = "invalid_vocal_query";
+        let (start, end, max_notes, max_frames) = if analyze {
+            (0, total, 0, 0)
+        } else {
+            let start = optional_int(q, "start_frame", 0, total, invalid)?;
+            let end = optional_int(q, "end_frame", total, total, invalid)?;
+            if start >= end {
+                return err(invalid);
+            }
+            let notes = optional_int(q, "max_notes", MAX_VOCAL_NOTES, u64::MAX, invalid)?
+                .min(MAX_VOCAL_NOTES);
+            let frames = optional_int(q, "max_pitch_frames", 2048, u64::MAX, invalid)?
+                .min(MAX_VOCAL_PITCH_FRAMES);
+            (
+                start,
+                end,
+                notes as usize,
+                if boolean(q, "include_pitch_frames", true)? {
+                    frames as usize
+                } else {
+                    0
+                },
+            )
+        };
+        let config = if analyze {
+            vocal_pitch_config(q)?
+        } else {
+            PitchConfig::default()
+        };
+        if !(16000..=192000).contains(&region.source_sample_rate) {
+            return err("invalid_vocal_sample_rate");
+        }
+        if let Some(edit) = &region.vocal_edit {
+            if edit.base_sample_rate != region.source_sample_rate {
+                return err("invalid_vocal_sample_rate");
+            }
+            edit.validate(Some(total))?;
+        }
+        let stream = self.vocal_analysis.open(&region)?;
+        let info = stream.info();
+        let analysis = self.vocal_analysis.get(&stream, config, &token)?;
+        let synthesis = region.vocal_synthesis_edit();
+        let notes = audio_io::vocal_notes(&analysis, synthesis);
+        token.check()?;
+        let hop = analysis.track.hop_samples;
+        let mut result = json!({
+            "source_sha256":info.content_sha256,"sample_rate":info.sample_rate,
+            "total_frames":info.total_frames,"hop_samples":hop,
+            "algorithm_version":clips::VOCAL_ALGORITHM_VERSION,"vocal_edit":region.vocal_edit,
+        });
+        if analyze {
+            result["channels"] = json!(info.channels);
+            result["note_count"] = json!(notes.len());
+            result["frame_count"] = json!(analysis.track.frames.len());
+            self.vocal_analysis
+                .publish(info, config, analysis, &token)?;
+            return Ok(result);
+        }
+        let start = start as usize;
+        let end = end as usize;
+        let first_note = notes.partition_point(|n| n.end_frame <= start);
+        let last_note = notes.partition_point(|n| n.start_frame < end);
+        let page_end = (first_note + max_notes).min(last_note);
+        let more = page_end < last_note;
+        let first_pitch = start / hop;
+        let end_pitch = end.div_ceil(hop).min(first_pitch + max_frames);
+        let targets = synthesis.filter(|_| first_pitch < end_pitch).map(|spec| {
+            let plan = audio_io::vocal_synthesis_plan(spec, VocalBackendKind::WorldBypass);
+            compute_target_f0_curve(&analysis.track, &notes, &plan)
+        });
+        let pitch_frames: Vec<_> = (first_pitch..end_pitch)
+            .map(|i| {
+                let frame = analysis.track.frames[i];
+                json!({
+                    "start_frame":frame.start_frame,"f0_hz":frame.f0_hz,
+                    "voiced_probability":frame.voiced_probability,"rms":frame.rms,
+                    "target_f0_hz":targets.as_ref().map(|curve| curve[i].target_f0_hz),
+                })
+            })
+            .collect();
+        result["start_frame"] = json!(start);
+        result["end_frame"] = json!(end);
+        result["notes"] = Value::Array(
+            notes[first_note..page_end]
+                .iter()
+                .map(vocal_note_json)
+                .collect(),
+        );
+        result["pitch_frames"] = Value::Array(pitch_frames);
+        result["has_more_notes"] = json!(more);
+        result["next_note_start_frame"] = json!(more.then(|| notes[page_end].start_frame));
+        self.vocal_analysis
+            .publish(info, config, analysis, &token)?;
+        Ok(result)
+    }
+
+    fn vocal_dry_preview(&mut self, q: &Value) -> Res<Value> {
+        let started = Instant::now();
+        let invalid = "invalid_vocal_preview_window";
+        if q.get("output_path").is_some() {
+            return err("invalid_vocal_preview_output");
+        }
+        let region = clips::audio_region(
+            self.project()?,
+            string(q, "track_id")?,
+            string(q, "region_id")?,
+        )?
+        .clone();
+        let start = integer(q, "start_frame", region.source_frames, invalid)?;
+        let end = integer(q, "end_frame", region.source_frames, invalid)?;
+        if start >= end
+            || end - start > MAX_VOCAL_PREVIEW_SECONDS * u64::from(region.source_sample_rate)
+        {
+            return err(invalid);
+        }
+        let backend = match q.get("backend") {
+            None => VocalBackendKind::TdPsola,
+            Some(v) if v == "td_psola" => VocalBackendKind::TdPsola,
+            Some(v) if v == "world" => VocalBackendKind::WorldBypass,
+            _ => return err("invalid_vocal_backend"),
+        };
+        let bypass = boolean(q, "bypass_edit", false)?;
+        let edit = if bypass {
+            None
+        } else if let Some(override_spec) = q.get("vocal_edit") {
+            Some(
+                serde_json::from_value::<VocalEditSpec>(override_spec.clone())
+                    .map_err(|_| "invalid_vocal_edit")?,
+            )
+        } else {
+            region.vocal_synthesis_edit().cloned()
+        };
+        let stream = self.vocal_analysis.open(&region)?;
+        let info = stream.info();
+        if let Some(spec) = &edit {
+            audio_io::validate_vocal_edit(spec, info.sample_rate, info.total_frames)?;
+        }
+        let window = start as usize..end as usize;
+        let (samples, dsp_ms, analysis_cache_hit) = if let Some(spec) =
+            edit.filter(|spec| !spec.is_identity())
+        {
+            if backend == VocalBackendKind::WorldBypass {
+                let dsp_started = Instant::now();
+                let grid = VocalGrid::new(&stream, &spec, CancelToken::default())?;
+                let mut samples = vec![[0.; 2]; window.len()];
+                let hit =
+                    VocalChunkCache::shared().read(&stream, &grid, window.start, &mut samples)?;
+                (samples, dsp_started.elapsed().as_secs_f64() * 1000.0, hit)
+            } else {
+                let total = audio_io::vocal_source_frames(info)?;
+                let source = audio_io::vocal_window_source(&spec, window.clone(), total);
+                let native = audio_io::read_vocal_native(&stream, source.clone())?;
+                let dsp_started = Instant::now();
+                let local;
+                let cached = self.vocal_analysis.cached(&stream)?;
+                let analysis = if let Some(analysis) = cached {
+                    analysis
+                } else {
+                    local = audio_io::analyze_vocal_window(
+                        &native,
+                        source.start,
+                        total,
+                        info.sample_rate,
+                    )?;
+                    &local
+                };
+                let plan = audio_io::vocal_synthesis_plan(&spec, backend);
+                let synth = audio_io::vocal_psola(analysis, &spec, &plan)?;
+                let samples = if window == (0..total) {
+                    synth.synthesize(&native)?
+                } else {
+                    synth.synthesize_window(&native, source.start, window.start, window.end)?
+                };
+                (
+                    samples,
+                    dsp_started.elapsed().as_secs_f64() * 1000.0,
+                    cached.is_some(),
+                )
+            }
+        } else {
+            (audio_io::read_vocal_native(&stream, window)?, 0.0, false)
+        };
+        let wav = audio_io::vocal_preview_wav(&samples, info.sample_rate, info.channels)?;
+        let content_sha256 = state::hash(&wav);
+        let encoded = wav_base64(&wav);
+        let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+        Ok(json!({
+            "sample_rate":info.sample_rate,"channels":info.channels,
+            "start_frame":start,"end_frame":end,"frames":samples.len(),
+            "dsp_ms":dsp_ms,"total_ms":total_ms,"analysis_cache_hit":analysis_cache_hit,
+            "content_sha256":content_sha256,"wav_base64":encoded,
+        }))
+    }
+
     fn mutate(&mut self, q: &Value, f: impl FnOnce(&mut Project) -> Res<Value>) -> Res<Value> {
         let mut p = self.project()?.clone();
         let v = f(&mut p)?;
@@ -585,7 +1094,7 @@ impl Engine {
                     // An unchanged gesture must not replace the redo branch.
                     entry = None;
                 } else {
-                    e.scope = scope;
+                    e.set_scope(scope)?;
                 }
             }
         }
@@ -597,10 +1106,11 @@ impl Engine {
         let s = self.session.as_mut().ok_or("NO_SESSION")?;
         p.revision = p.revision.checked_add(1).ok_or("invalid_revision")?;
         p.dirty = true;
+        let pending = entry.map(|e| self.history.prepare(e));
         s.write(&p)?;
         s.project = p;
-        if let Some(e) = entry {
-            self.history.record(e);
+        if let Some(pending) = pending {
+            self.history.publish(pending);
         }
         Ok(())
     }
@@ -727,10 +1237,19 @@ impl Engine {
             .iter()
             .find(|cap| cap["capability_id"] == "engine.mix.control")
             .unwrap();
-        for key in ["mix_v022_fx_v1", MIX_V025_CAPABILITY] {
+        for key in ["mix_v022_fx_v1", MIX_V025_CAPABILITY, "vocal_fx_v1"] {
             if mix[key] == true {
                 result["desktop_edit"][key] = json!(true);
             }
+        }
+        let audio = capabilities["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|cap| cap["capability_id"] == "engine.audio.import")
+            .unwrap();
+        for key in ["vocal_edit_v1", "vocal_analysis_v1"] {
+            result["desktop_edit"][key] = audio[key].clone();
         }
         result["catalog_revision"] = json!(self.catalog.catalog_revision());
         result["midi_pitch_bend"] = json!({"version":1});
@@ -823,6 +1342,7 @@ impl Engine {
         if activate {
             self.last_path = Some(next.dir.clone());
             self.session = Some(next);
+            self.vocal_analysis = VocalAnalysisCache::default();
         }
         Ok(())
     }
@@ -916,6 +1436,7 @@ impl Engine {
             };
             if result.is_ok() {
                 self.history = edits::History::default();
+                self.vocal_analysis = VocalAnalysisCache::default();
                 self.transaction = None;
                 self.uncertain = false;
                 self.group_recovery = false;
@@ -927,6 +1448,7 @@ impl Engine {
             "discover" | "capabilities" => self.discover(),
             "shutdown" => {
                 self.session = None;
+                self.vocal_analysis = VocalAnalysisCache::default();
                 self.shutdown = true;
                 Ok(json!({"stopped":true}))
             }
@@ -936,7 +1458,7 @@ impl Engine {
             "sound_mapping" => self.catalog.mapping(q),
             "sound_preview" => {
                 self.catalog.refresh()?;
-                renderer::preview(&self.catalog, q)
+                renderer::preview(&self.catalog, q, self.project().ok())
             }
             "create" => self.create(q),
             "save" => {
@@ -1092,7 +1614,24 @@ impl Engine {
                 }
                 p.timeline = timeline;
                 p.timeline.validate()?;
-                Ok(p.timeline.public())
+                let mut result = p.timeline.public();
+                if q.get("sample_rate").is_some() {
+                    let rate = project::request_sample_rate(q)?;
+                    if rate != p.sample_rate {
+                        let mut sources = audio_io::stream::StreamCache::default();
+                        for track in &mut p.tracks {
+                            project::retime_audio_regions(
+                                &mut track.audio_regions,
+                                p.sample_rate,
+                                rate,
+                                &mut sources,
+                            )?;
+                        }
+                        p.sample_rate = rate;
+                    }
+                    result["sample_rate"] = json!(rate);
+                }
+                Ok(result)
             }),
             "track_create" | "create_track" => self.mutate(q, |p| {
                 let kind = q["kind"].as_str().unwrap_or("midi");
@@ -1127,7 +1666,17 @@ impl Engine {
                 p.tracks.retain(|t| t.track_id != id);
                 Ok(json!({"deleted":true}))
             }),
-            "desktop_edit" => self.desktop_edit(q),
+            "desktop_edit" => {
+                // Check the wrapper and non-audio steps too, which can ignore extra keys.
+                if self.project()?.schema_version == "1.0"
+                    && std::iter::once(q)
+                        .chain(q["steps"].as_array().into_iter().flatten())
+                        .any(AudioRegion::has_vocal_fields)
+                {
+                    return err("vocal_edit_requires_schema_2");
+                }
+                self.desktop_edit(q)
+            }
             "preview_range_edit" => self.preview_range_edit(q),
             "clip_create" | "clip_place" => self.mutate(q, |p| clips::edit(p, q)),
             "clip_query" => {
@@ -1261,6 +1810,7 @@ impl Engine {
             }),
             "audio_import" => {
                 let p = self.project()?;
+                check_audio_schema(p, q)?;
                 let target = if q.get("track_id").is_some() {
                     let id = string(q, "track_id")?;
                     if p.track(id)?.kind != "audio" {
@@ -1276,14 +1826,29 @@ impl Engine {
                     None
                 };
                 let path = state::absolute(Path::new(string(q, "path")?))?;
-                let remaining = p.tracks.iter().flat_map(|t| &t.audio_regions).try_fold(
-                    audio_io::MAX_AUDIO_FRAMES,
-                    |left, region| {
-                        left.checked_sub(audio_io::decode_frames(region, p.sample_rate)?)
-                            .ok_or_else(|| "audio_budget_exceeded".to_owned())
-                    },
-                )?;
-                let d = audio_io::decode(&path, p.sample_rate, remaining, None, &mut 0)?;
+                let long_media = boolean(q, "long_media", false)?;
+                let (source_sample_rate, source_frames, sha256, length_samples) = if long_media {
+                    if p.schema_version != "2.0" {
+                        return err("audio_stream_v1_unavailable");
+                    }
+                    let (info, length) = audio_io::stream::inspect_import(&path, p.sample_rate)?;
+                    (
+                        info.sample_rate,
+                        info.total_frames,
+                        info.content_sha256,
+                        length,
+                    )
+                } else {
+                    let remaining = p.tracks.iter().flat_map(|t| &t.audio_regions).try_fold(
+                        audio_io::MAX_AUDIO_FRAMES,
+                        |left, region| {
+                            left.checked_sub(audio_io::decode_frames(region, p.sample_rate)?)
+                                .ok_or_else(|| "audio_budget_exceeded".to_owned())
+                        },
+                    )?;
+                    let d = audio_io::decode(&path, p.sample_rate, remaining, None, &mut 0)?;
+                    (d.rate, d.frames as u64, d.hash, d.samples.len() as u64)
+                };
                 let position = optional_int(
                     q,
                     "position_samples",
@@ -1291,41 +1856,93 @@ impl Engine {
                     1u64 << 53,
                     "invalid_audio_position",
                 )?;
-                self.mutate(q, |p| {
-                    let a = AudioRegion {
-                        region_id: format!("region-{}", p.next_region_seq),
-                        position_samples: position,
-                        length_samples: d.samples.len() as u64,
-                        source: path
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into(),
-                        source_path: path.to_string_lossy().into(),
-                        source_sample_rate: d.rate,
-                        source_frames: d.frames as u64,
-                        sha256: d.hash,
-                        offset_samples: 0,
-                    };
-                    p.next_region_seq += 1;
-                    let track_id = match target {
-                        Some(id) => id.to_owned(),
-                        None => {
-                            let id = format!("trk-{}", p.next_track_seq);
-                            p.next_track_seq += 1;
-                            p.tracks.push(Track::new(
-                                id.clone(),
-                                name.unwrap_or("Audio").into(),
-                                "audio".into(),
-                            ));
-                            id
-                        }
-                    };
-                    let mut v = a.public();
-                    v["track_id"] = json!(&track_id);
-                    p.track_mut(&track_id)?.audio_regions.push(a);
-                    Ok(v)
-                })
+                let offset_samples = match q.get("source_offset_samples") {
+                    None => 0,
+                    Some(value) => value.as_u64().ok_or("invalid_audio_offset")?,
+                };
+                if offset_samples >= length_samples {
+                    return err("invalid_audio_offset");
+                }
+                let fade = |key: &str| match q.get(key) {
+                    None => Ok(0),
+                    Some(value) => value.as_u64().ok_or("invalid_audio_fade"),
+                };
+                let region = AudioRegion {
+                    region_id: format!("region-{}", p.next_region_seq),
+                    position_samples: position,
+                    length_samples: length_samples - offset_samples,
+                    source: path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into(),
+                    source_path: path.to_string_lossy().into(),
+                    source_sample_rate,
+                    source_frames,
+                    sha256,
+                    offset_samples,
+                    gain_db: optional_num(q, "gain_db", 0.0, "invalid_gain_db")?,
+                    fade_in_samples: fade("fade_in_samples")?,
+                    fade_out_samples: fade("fade_out_samples")?,
+                    vocal_edit: None,
+                    vocal_split_context: None,
+                };
+                region.validate_envelope(p.schema_version == "2.0")?;
+                let mut work = p.clone();
+                work.next_region_seq = p.next_region_seq.checked_add(1).ok_or("invalid_project")?;
+                let track_id = match target {
+                    Some(id) => id.to_owned(),
+                    None => {
+                        let id = format!("trk-{}", p.next_track_seq);
+                        work.next_track_seq =
+                            p.next_track_seq.checked_add(1).ok_or("invalid_project")?;
+                        work.tracks.push(Track::new(
+                            id.clone(),
+                            name.unwrap_or("Audio").into(),
+                            "audio".into(),
+                        ));
+                        id
+                    }
+                };
+                let mut result = region.public();
+                result["track_id"] = json!(track_id);
+                work.track_mut(&track_id)?.audio_regions.push(region);
+                let entry = edits::Entry::audio_import(&track_id, p, &work)?;
+                self.commit(q, work, Some(entry))?;
+                result["undo_track_id"] = json!(track_id);
+                result["revision"] = json!(self.project()?.revision);
+                Ok(result)
+            }
+            "audio_learn_noise_profile" => self.learn_noise_profile(q),
+            "audio_noise_profile_query" => self.query_noise_profiles(q),
+            "vocal_analyze" | "vocal_query" => self.vocal_read(q, export_cancel_file(q)?),
+            "vocal_dry_preview" => self.vocal_dry_preview(q),
+            "audio_waveform_window" => {
+                let track = self.project()?.track(string(q, "track_id")?)?;
+                if track.kind != "audio" {
+                    return err("track_missing");
+                }
+                let id = q["region_id"].as_str().ok_or("region_id_required")?;
+                let region = track
+                    .audio_regions
+                    .iter()
+                    .find(|a| a.region_id == id)
+                    .ok_or("region_missing")?;
+                // Native source coordinates are independent of project placement.
+                let invalid = "invalid_waveform_window";
+                let start = integer(q, "start_sample", region.source_frames, invalid)?;
+                let end = integer(q, "end_sample", region.source_frames, invalid)?;
+                let buckets = integer(q, "buckets", audio_io::stream::MAX_BUCKETS as u64, invalid)?;
+                if start >= end || buckets == 0 {
+                    return err(invalid);
+                }
+                let stream = audio_io::stream::StreamCache::default()
+                    .open(Path::new(&region.source_path), Some(region))?;
+                let window = match renderer::active_vocal_edit(region) {
+                    Some(edit) => stream.vocal_waveform(start, end, buckets as usize, edit)?,
+                    None => stream.waveform(start, end, buckets as usize)?,
+                };
+                Ok(json!(window))
             }
             "audio_query" => {
                 let t = self.project()?.track(string(q, "track_id")?)?;
@@ -1360,6 +1977,7 @@ impl Engine {
                 Ok(json!({"regions":out}))
             }
             "audio_move" | "audio_crop" | "audio_delete" => self.mutate(q, |p| {
+                check_audio_schema(p, q)?;
                 let t = p.track_mut(string(q, "track_id")?)?;
                 let id = q["region_id"].as_str().ok_or("region_id_required")?;
                 let i = t
@@ -1389,8 +2007,13 @@ impl Engine {
                     a.offset_samples += start - a.position_samples;
                     a.position_samples = start;
                     a.length_samples = len;
+                    clips::clamp_audio_fades(a);
                 }
                 Ok(a.public())
+            }),
+            "audio_copy" | "audio_split" => self.mutate(q, |p| {
+                check_audio_schema(p, q)?;
+                clips::copy_or_split_audio(p, string(q, "track_id")?, q)
             }),
             "export_wav" | "render_wav" | "export_stem" => {
                 let trim = if op == "export_stem" {
@@ -1656,7 +2279,1080 @@ fn valid_id(value: &Value) -> bool {
 mod tests {
     use super::*;
 
+    fn vocal_fx_ok(engine: &mut Engine, q: Value) -> Value {
+        let mut response = engine.handle(q);
+        assert_eq!(response["status"], "succeeded", "{response}");
+        response["result"].take()
+    }
+
+    fn decode_vocal_preview(result: &Value) -> (hound::WavSpec, Vec<f32>) {
+        let digits = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut bytes = Vec::new();
+        for group in result["wav_base64"]
+            .as_str()
+            .unwrap()
+            .as_bytes()
+            .as_chunks::<4>()
+            .0
+        {
+            let mut word = 0;
+            let mut padding = 0;
+            for &digit in group {
+                word <<= 6;
+                if digit == b'=' {
+                    padding += 1;
+                } else {
+                    word |= digits.iter().position(|&v| v == digit).unwrap();
+                }
+            }
+            bytes.extend((padding..3).rev().map(|i| (word >> (8 * i)) as u8));
+        }
+        assert_eq!(result["content_sha256"], state::hash(&bytes));
+        let wav = hound::WavReader::new(std::io::Cursor::new(bytes)).unwrap();
+        (wav.spec(), wav.into_samples().map(Result::unwrap).collect())
+    }
+
+    #[test]
+    fn legacy_vocal_raw_fields_reject_explicit_null() {
+        for field in ["vocal_edit", "vocal_split_context"] {
+            assert_eq!(
+                AudioRegion::check_legacy_fields(&json!({(field):null})).unwrap_err(),
+                "vocal_edit_requires_schema_2"
+            );
+        }
+    }
+
+    #[test]
+    fn vocal_dry_preview_is_local_and_isolates_candidate_errors() {
+        use crate::dsp::vocal::estimate_pitch;
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("voice.wav");
+        let root = dir.path().join("project");
+        let rate = 24000;
+        let frames = 2 * rate;
+        let tone =
+            |i| (std::f64::consts::TAU * 220.0 * f64::from(i) / f64::from(rate)).sin() as f32 * 0.4;
+        vocal_fx_write_wav(&path, rate, (0..frames).map(tone));
+        let mut engine = Engine::new().unwrap();
+        vocal_fx_ok(
+            &mut engine,
+            json!({"op":"create","path":root,"sample_rate":48000}),
+        );
+        // Even the project's dry signal starts nearly an hour into its timeline.
+        let imported = vocal_fx_ok(
+            &mut engine,
+            json!({"op":"audio_import","path":path,"track_name":"Voice",
+            "position_samples":3590 * 48000,"source_offset_samples":240}),
+        );
+        let track = &imported["track_id"];
+        let id = &imported["region_id"];
+        let start = 24001;
+        let end = 30002;
+        let before = fs::read(root.join("project.mproj.json")).unwrap();
+        let txn = vocal_fx_ok(
+            &mut engine,
+            json!({"op":"txn_begin","task_id":"t","session_generation":"g",
+            "operation_id":"begin-dry-preview","expected_revision":1,"project_revision":1}),
+        );
+        let request = json!({"op":"vocal_dry_preview","track_id":track,"region_id":id,"start_frame":start,"end_frame":end,
+            "txn_id":txn["txn_id"],"candidate_revision":0,
+            "vocal_edit":{"base_sample_rate":rate,"algorithm_version":1,"strength":0,
+                "warp_anchors":[{"src_frame":0,"dst_frame":0},{"src_frame":rate,"dst_frame":27000},
+                    {"src_frame":frames,"dst_frame":frames}],
+                "note_overrides":[{"start_frame":0,"end_frame":frames,"pitch_shift_cents":300}]}});
+        let cold = vocal_fx_ok(&mut engine, request.clone());
+        assert_eq!(cold["analysis_cache_hit"], false);
+        assert!(engine.vocal_analysis.entries.is_empty());
+        vocal_fx_ok(
+            &mut engine,
+            json!({"op":"vocal_analyze","track_id":track,"region_id":id}),
+        );
+        let mut warm_request = request.clone();
+        warm_request["request_id"] = json!("warm");
+        let response = engine.handle(warm_request);
+        assert_eq!(response["status"], "succeeded");
+        assert_eq!(response["request_id"], "warm");
+        assert_eq!(response["candidate_revision"], 0);
+        let warm = &response["result"];
+        assert_eq!(warm["analysis_cache_hit"], true);
+        let mut bypass = request.clone();
+        bypass["bypass_edit"] = json!(true);
+        let dry = vocal_fx_ok(&mut engine, bypass);
+        assert_eq!(dry["dsp_ms"], 0.0);
+
+        for (name, result) in [("cold", &cold), ("warm", warm), ("bypass", &dry)] {
+            let (spec, signal) = decode_vocal_preview(result);
+            assert_eq!(spec.channels, 1);
+            assert_eq!(spec.sample_rate, rate);
+            assert_eq!(spec.bits_per_sample, 32);
+            assert_eq!(spec.sample_format, hound::SampleFormat::Float);
+            assert_eq!(signal.len(), (end - start) as usize);
+            assert_eq!(result["sample_rate"], rate);
+            assert_eq!(result["channels"], 1);
+            assert_eq!(result["start_frame"], start);
+            assert_eq!(result["end_frame"], end);
+            assert_eq!(result["frames"], end - start);
+            assert_eq!(result["candidate_revision"], 0);
+            assert!(signal.iter().all(|v| v.is_finite() && v.abs() < 1.0));
+            if name == "bypass" {
+                assert!(signal.iter().copied().eq((start..end).map(tone)));
+            } else {
+                let pitch = estimate_pitch(&signal, rate, PitchConfig::default()).unwrap();
+                let expected = 220.0 * 2f32.powf(3.0 / 12.0);
+                assert!(pitch.frames[5..pitch.frames.len() - 5]
+                    .iter()
+                    .all(|f| (1200.0 * (f.f0_hz / expected).log2()).abs() < 25.0));
+            }
+            let dsp = result["dsp_ms"].as_f64().unwrap();
+            let total = result["total_ms"].as_f64().unwrap();
+            assert!(total >= dsp && (dsp > 0.0 || name == "bypass"));
+            writeln!(
+                std::io::stderr(),
+                "vocal_dry_preview {name} (250 ms): dsp_ms={dsp:.3}, total_ms={total:.3}"
+            )
+            .unwrap();
+        }
+        assert_ne!(dry["content_sha256"], warm["content_sha256"]);
+        let mut audition = request.clone();
+        audition["backend"] = json!("td_psola");
+        assert_eq!(
+            vocal_fx_ok(&mut engine, audition.clone())["content_sha256"],
+            warm["content_sha256"]
+        );
+        audition["backend"] = json!("world");
+        let world = vocal_fx_ok(&mut engine, audition.clone());
+        assert_ne!(world["content_sha256"], warm["content_sha256"]);
+        assert_ne!(world["content_sha256"], dry["content_sha256"]);
+        assert_eq!(world["frames"], end - start);
+        audition["backend"] = json!("unknown");
+        assert_eq!(
+            engine.handle(audition)["error_code"],
+            "invalid_vocal_backend"
+        );
+
+        let mut bad = request.clone();
+        bad["end_frame"] = json!(start);
+        assert_eq!(
+            engine.handle(bad.clone())["error_code"],
+            "invalid_vocal_preview_window"
+        );
+        let step = bad.as_object_mut().unwrap();
+        step.remove("txn_id");
+        step.remove("candidate_revision");
+        let mut scoped_batch = json!({"op":"batch","txn_id":txn["txn_id"],"candidate_revision":0,
+            "steps":[bad]});
+        assert_eq!(
+            engine.handle(scoped_batch.clone())["error_code"],
+            "candidate_step_failed"
+        );
+        scoped_batch["steps"][0]["end_frame"] = json!(end);
+        scoped_batch["steps"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"op":"track_delete","track_id":track}));
+        assert_eq!(
+            engine.handle(scoped_batch)["error_code"],
+            "candidate_operation_forbidden"
+        );
+        let mut bad = request.clone();
+        bad["vocal_edit"]["base_sample_rate"] = json!(48000);
+        assert_eq!(
+            engine.handle(bad)["error_code"],
+            "invalid_vocal_sample_rate"
+        );
+        let mut bad = request.clone();
+        bad["output_path"] = json!(root.join("project.mproj.json"));
+        assert_eq!(
+            engine.handle(bad)["error_code"],
+            "invalid_vocal_preview_output"
+        );
+        let mut bad = request.clone();
+        bad["candidate_revision"] = json!(1);
+        assert_eq!(engine.handle(bad)["error_code"], "stale_candidate_revision");
+        assert_eq!(
+            vocal_fx_ok(&mut engine, request.clone())["candidate_revision"],
+            0
+        );
+        // A warm analysis and an open decoder must not mask changed media.
+        vocal_fx_write_wav(&path, rate, (0..frames).map(|_| 0.0));
+        assert_eq!(engine.handle(request)["error_code"], "audio_source_changed");
+        let summary = vocal_fx_ok(
+            &mut engine,
+            json!({"op":"session_summary","txn_id":txn["txn_id"],"candidate_revision":0}),
+        );
+        assert_eq!(summary["candidate_revision"], 0);
+        let candidate = engine.transaction.as_ref().unwrap();
+        assert_eq!(candidate.revision, 0);
+        assert!(candidate
+            .project
+            .track(track.as_str().unwrap())
+            .unwrap()
+            .audio_regions[0]
+            .vocal_edit
+            .is_none());
+        assert_eq!(fs::read(root.join("project.mproj.json")).unwrap(), before);
+    }
+
+    #[test]
+    fn cancelled_vocal_reads_do_not_publish_analysis() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cancel.wav");
+        let marker = dir.path().join("cancel");
+        let rate = 16000;
+        vocal_fx_write_wav(
+            &path,
+            rate,
+            (0..rate * 16).map(|i| {
+                (std::f64::consts::TAU * 245. * f64::from(i) / f64::from(rate)).sin() as f32 * 0.3
+            }),
+        );
+        let mut engine = Engine::new().unwrap();
+        vocal_fx_ok(
+            &mut engine,
+            json!({"op":"create","path":dir.path().join("project")}),
+        );
+        let region = vocal_fx_ok(
+            &mut engine,
+            json!({"op":"audio_import","path":path,"track_name":"Voice"}),
+        );
+        let mut read = json!({"op":"vocal_analyze","track_id":region["track_id"],"region_id":region["region_id"]});
+        fs::write(&marker, []).unwrap();
+        assert_eq!(
+            engine.vocal_read(&read, Some(marker.clone())).unwrap_err(),
+            "render_cancelled"
+        );
+        assert!(engine.vocal_analysis.entries.is_empty());
+        for op in ["vocal_analyze", "vocal_query"] {
+            read["op"] = json!(op);
+            fs::remove_file(&marker).unwrap();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    fs::write(&marker, []).unwrap();
+                });
+                assert_eq!(
+                    engine.vocal_read(&read, Some(marker.clone())).unwrap_err(),
+                    "render_cancelled"
+                );
+            });
+            assert!(engine.vocal_analysis.entries.is_empty());
+            vocal_fx_ok(&mut engine, json!({"op":"ping"}));
+        }
+    }
+
+    #[test]
+    fn vocal_analysis_query_pages_and_isolates_candidate_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("voice.wav");
+        let mut wav = hound::WavWriter::create(
+            &path,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 24000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for i in 0..6000 {
+            let phase = std::f64::consts::TAU * 220.0 * f64::from(i) / 24000.0;
+            wav.write_sample((phase.sin() * 12000.0) as i16).unwrap();
+        }
+        wav.finalize().unwrap();
+        let root = dir.path().join("project");
+        let mut e = Engine::new().unwrap();
+        let discovery = vocal_fx_ok(&mut e, json!({"op":"discover"}));
+        let audio = discovery["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|cap| cap["capability_id"] == "engine.audio.import")
+            .unwrap();
+        for key in ["vocal_edit_v1", "vocal_analysis_v1"] {
+            assert_eq!(audio[key], true);
+            assert_eq!(discovery["desktop_edit"][key], true);
+        }
+        vocal_fx_ok(&mut e, json!({"op":"create","path":root}));
+        let imported = vocal_fx_ok(
+            &mut e,
+            json!({"op":"audio_import","path":path,
+            "track_name":"Voice","source_offset_samples":240,"position_samples":7000}),
+        );
+        let track = &imported["track_id"];
+        let id = &imported["region_id"];
+        let read = |op| json!({"op":op,"track_id":track,"region_id":id});
+        let mut analyze = read("vocal_analyze");
+        let summary = vocal_fx_ok(&mut e, analyze.clone());
+        assert_eq!(
+            summary["source_sha256"],
+            state::hash(&fs::read(&path).unwrap())
+        );
+        assert_eq!(summary["sample_rate"], 24000);
+        assert_eq!(summary["channels"], 1);
+        assert_eq!(summary["total_frames"], 6000);
+        assert_eq!(summary["hop_samples"], 120);
+        assert_eq!(summary["frame_count"], 50);
+        assert_eq!(summary["note_count"], 1);
+        assert!(summary["vocal_edit"].is_null());
+        for fmin in [100, 110, 120, 130] {
+            analyze["fmin_hz"] = json!(fmin);
+            vocal_fx_ok(&mut e, analyze.clone());
+        }
+        assert_eq!(e.vocal_analysis.entries.len(), VOCAL_ANALYSIS_CACHE_ENTRIES);
+        assert_eq!(
+            e.vocal_analysis.entries.front().unwrap().0.fmin_hz,
+            100_f32.to_bits()
+        );
+        let mut query = read("vocal_query");
+        query["start_frame"] = json!(121);
+        query["max_notes"] = json!(1);
+        query["max_pitch_frames"] = json!(2);
+        let dry = vocal_fx_ok(&mut e, query.clone());
+        assert_eq!(dry["pitch_frames"].as_array().unwrap().len(), 2);
+        assert_eq!(dry["pitch_frames"][0]["start_frame"], 120);
+        assert!(dry["pitch_frames"][0]["target_f0_hz"].is_null());
+        assert_eq!(
+            e.vocal_analysis.entries.back().unwrap().0.fmin_hz,
+            65_f32.to_bits()
+        );
+        let before = fs::read(root.join("project.mproj.json")).unwrap();
+        let txn = vocal_fx_ok(
+            &mut e,
+            json!({"op":"txn_begin","task_id":"t","session_generation":"g",
+            "operation_id":"begin-vocal","expected_revision":1,"project_revision":1}),
+        );
+        let scoped = |mut q: Value, revision: u64| {
+            q["txn_id"] = txn["txn_id"].clone();
+            q["candidate_revision"] = json!(revision);
+            q
+        };
+        let staged = vocal_fx_ok(
+            &mut e,
+            scoped(
+                json!({"op":"desktop_edit","action":"apply",
+                "expected_revision":1,"track_id":track,"steps":[
+                    {"op":"vocal_patch","region_id":id,"patch":{"op":"set","note_overrides":[
+                        {"start_frame":0,"end_frame":6000,"pitch_shift_cents":100,"strength":0}]}},
+                    {"op":"vocal_patch","region_id":id,"patch":{"op":"split","split_frames":[2400,4200]}}
+                ]}),
+                0,
+            ),
+        );
+        assert_eq!(staged["candidate_revision"], 1);
+        let first = vocal_fx_ok(&mut e, scoped(query.clone(), 1));
+        assert_eq!(first["notes"][0]["end_frame"], 2400);
+        assert_eq!(first["has_more_notes"], true);
+        assert_eq!(first["next_note_start_frame"], 2400);
+        let pitch = &first["pitch_frames"][0];
+        assert!(pitch["target_f0_hz"].as_f64().unwrap() > pitch["f0_hz"].as_f64().unwrap() * 1.05);
+        query["start_frame"] = first["next_note_start_frame"].clone();
+        query["include_pitch_frames"] = json!(false);
+        let second = vocal_fx_ok(&mut e, scoped(query.clone(), 1));
+        assert_eq!(second["notes"][0]["start_frame"], 2400);
+        assert_eq!(second["next_note_start_frame"], 4200);
+        assert_eq!(second["pitch_frames"], json!([]));
+        query["start_frame"] = second["next_note_start_frame"].clone();
+        let last = vocal_fx_ok(&mut e, scoped(query.clone(), 1));
+        assert_eq!(last["notes"][0]["start_frame"], 4200);
+        assert_eq!(last["has_more_notes"], false);
+        assert!(last["next_note_start_frame"].is_null());
+        assert_eq!(
+            vocal_fx_ok(&mut e, scoped(read("vocal_analyze"), 1))["note_count"],
+            3
+        );
+        assert_eq!(vocal_fx_ok(&mut e, read("vocal_analyze"))["note_count"], 1);
+
+        let mut wrong_pitch = scoped(read("vocal_analyze"), 1);
+        wrong_pitch["fmax_hz"] = json!(64);
+        let mut wrong_window = scoped(query.clone(), 1);
+        wrong_window["end_frame"] = json!(4200);
+        let mut wrong_binding = scoped(query.clone(), 1);
+        wrong_binding["session_generation"] = json!("foreign");
+        let mut missing_revision = scoped(query.clone(), 1);
+        missing_revision
+            .as_object_mut()
+            .unwrap()
+            .remove("candidate_revision");
+        for (bad, code) in [
+            (wrong_pitch, "invalid_vocal_pitch_range"),
+            (wrong_window, "invalid_vocal_query"),
+            (wrong_binding, "session_generation_mismatch"),
+            (missing_revision, "stale_candidate_revision"),
+            (scoped(query.clone(), 0), "stale_candidate_revision"),
+        ] {
+            assert_eq!(e.handle(bad)["error_code"], code);
+            assert_eq!(
+                vocal_fx_ok(&mut e, scoped(query.clone(), 1))["candidate_revision"],
+                1
+            );
+        }
+        let mut invalid_child = query.clone();
+        invalid_child["end_frame"] = json!(4200);
+        let batch = scoped(json!({"op":"batch","steps":[invalid_child]}), 1);
+        assert_eq!(e.handle(batch)["error_code"], "candidate_step_failed");
+        let mixed = scoped(
+            json!({"op":"batch","steps":[
+                {"op":"track_rename","track_id":track,"name":"Changed"}, query.clone()
+            ]}),
+            1,
+        );
+        assert_eq!(
+            e.handle(mixed)["error_code"],
+            "candidate_operation_forbidden"
+        );
+        assert_eq!(
+            vocal_fx_ok(&mut e, scoped(query.clone(), 1))["candidate_revision"],
+            1
+        );
+
+        let splits: Vec<_> = (1000..4700).step_by(40).collect();
+        let staged = vocal_fx_ok(
+            &mut e,
+            scoped(
+                json!({"op":"desktop_edit","action":"apply",
+            "expected_revision":1,"track_id":track,"steps":[{"op":"vocal_patch","region_id":id,
+                "patch":{"op":"split","split_frames":splits}}]}),
+                1,
+            ),
+        );
+        assert_eq!(staged["candidate_revision"], 2);
+        query["start_frame"] = json!(0);
+        query["max_notes"] = json!(1000);
+        let capped = vocal_fx_ok(&mut e, scoped(query.clone(), 2));
+        assert_eq!(capped["notes"].as_array().unwrap().len(), 64);
+        assert_eq!(capped["has_more_notes"], true);
+        fs::write(path, b"changed").unwrap();
+        assert_eq!(
+            e.handle(scoped(query, 2))["error_code"],
+            "audio_source_changed"
+        );
+        assert_eq!(
+            vocal_fx_ok(&mut e, scoped(json!({"op":"session_summary"}), 2))["candidate_revision"],
+            2
+        );
+        assert_eq!(fs::read(root.join("project.mproj.json")).unwrap(), before);
+    }
+
+    fn vocal_fx_write_wav(path: &Path, rate: u32, samples: impl Iterator<Item = f32>) {
+        let mut writer = hound::WavWriter::create(
+            path,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: rate,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            },
+        )
+        .unwrap();
+        for x in samples {
+            writer.write_sample(x).unwrap();
+        }
+        writer.finalize().unwrap();
+    }
+
+    fn vocal_fx_read_wav(path: &Path) -> Vec<f32> {
+        hound::WavReader::open(path)
+            .unwrap()
+            .samples::<f32>()
+            .step_by(2)
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    #[test]
+    fn vocal_fx_deesser_discovers_and_edits_return_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut e = Engine::new().unwrap();
+        let discovery = vocal_fx_ok(&mut e, json!({"op":"discover"}));
+        let mix = discovery["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|cap| cap["capability_id"] == "engine.mix.control")
+            .unwrap();
+        assert_eq!(mix["vocal_fx_v1"], true);
+        assert_eq!(mix["mix_v025_bus_auto_v1"], true);
+        assert_eq!(discovery["desktop_edit"]["vocal_fx_v1"], true);
+        vocal_fx_ok(
+            &mut e,
+            json!({"op":"create","path":dir.path().join("project")}),
+        );
+        vocal_fx_ok(
+            &mut e,
+            json!({"op":"desktop_edit","action":"mix_composite","expected_revision":0,
+            "payload":{"returns":[{"bus_id":"voice","effects":[]}]}}),
+        );
+        let added = vocal_fx_ok(
+            &mut e,
+            json!({"op":"effect_attach","node_id":"return:voice","slot":0,"effect_id":"deesser"}),
+        );
+        assert_eq!(
+            added["effect"]["parameters"],
+            json!({"frequency_hz":6800.,"threshold_db":-24.,
+            "max_reduction_db":8.,"ratio":4.,"mix":1.})
+        );
+        let revision = e.project().unwrap().revision;
+        let mut edit = json!({"op":"effect_set","node_id":"return:voice","slot":0,"effect_id":"deesser",
+            "parameters":{"frequency_hz":4000.,"threshold_db":-48.,"max_reduction_db":24.,"ratio":12.,"mix":0.}});
+        edit["parameters"]["frequency_hz"] = json!(3999.99);
+        assert_eq!(
+            e.handle(edit.clone())["error_code"],
+            "effect_parameter_range"
+        );
+        assert_eq!(e.project().unwrap().revision, revision);
+        edit["parameters"]["frequency_hz"] = json!(4000.);
+        edit["bypassed"] = json!(true);
+        let updated = vocal_fx_ok(&mut e, edit);
+        let queried = vocal_fx_ok(
+            &mut e,
+            json!({"op":"effect_query","node_id":"return:voice","slot":0}),
+        );
+        assert_eq!(updated, queried);
+        assert_eq!(
+            e.project().unwrap().minimum_app_version.as_deref(),
+            Some("0.3.0")
+        );
+        vocal_fx_ok(
+            &mut e,
+            json!({"op":"effect_remove","node_id":"return:voice","slot":0,"effect_id":"deesser"}),
+        );
+        assert_eq!(e.project().unwrap().minimum_app_version, None);
+    }
+
+    #[test]
+    fn vocal_fx_pdc_aligns_parallel_tracks_groups_returns_and_master() {
+        const FRAMES: usize = 9013;
+        for rate in [24_000, 48_000, 96_000] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut e = Engine::new().unwrap();
+            vocal_fx_ok(
+                &mut e,
+                json!({"op":"create","path":dir.path().join("project"),"sample_rate":rate}),
+            );
+            for (name, peak) in [("wet", 0.125), ("dry", -0.25)] {
+                let path = dir.path().join(format!("{name}.wav"));
+                vocal_fx_write_wav(
+                    &path,
+                    rate,
+                    (0..FRAMES).map(|i| {
+                        if [17, 8191, FRAMES - 1].contains(&i) {
+                            peak
+                        } else {
+                            0.
+                        }
+                    }),
+                );
+                vocal_fx_ok(
+                    &mut e,
+                    json!({"op":"audio_import","path":path,"track_name":name}),
+                );
+            }
+            let nr = json!({"effect_id":"noise_reduction","parameters":{"mix":0}});
+            let rev = e.project().unwrap().revision;
+            vocal_fx_ok(
+                &mut e,
+                json!({"op":"desktop_edit","action":"mix_composite","expected_revision":rev,
+                "payload":{"tracks":[{"track_id":"trk-1","effects":[nr,{"effect_id":"deesser","parameters":{"mix":0}}]},
+                    {"track_id":"trk-2","mix":{"gain_db":-6.020599913279624}}]}}),
+            );
+            let graph = &mut crate::dsp::routing::Graph::build(e.project().unwrap()).unwrap();
+            graph.select(rate, |_| true, &["master"]);
+            let latency = noise_reduction::latency_samples(rate);
+            assert_eq!(
+                graph
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == "master")
+                    .unwrap()
+                    .latency,
+                latency
+            );
+            let summed = dir.path().join("parallel.wav");
+            vocal_fx_ok(
+                &mut e,
+                json!({"op":"render_wav","path":summed,"end_samples":FRAMES,"tail_seconds":0}),
+            );
+            let samples = vocal_fx_read_wav(&summed);
+            assert_eq!(samples.len(), FRAMES);
+            assert!(samples.iter().all(|x| x.abs() < 1e-7));
+            let stem = dir.path().join("stem.wav");
+            vocal_fx_ok(
+                &mut e,
+                json!({"op":"export_stem","track_id":"trk-1","path":stem,
+                "end_samples":FRAMES,"tail_seconds":0}),
+            );
+            let samples = vocal_fx_read_wav(&stem);
+            assert_eq!(samples.len(), FRAMES);
+            for i in [17, 8191, FRAMES - 1] {
+                assert_eq!(samples[i], 0.125);
+            }
+
+            let rev = e.project().unwrap().revision;
+            vocal_fx_ok(
+                &mut e,
+                json!({"op":"desktop_edit","action":"mix_composite","expected_revision":rev,
+                "payload":{"tracks":[{"track_id":"trk-1","output_bus":"group"},
+                    {"track_id":"trk-2","mix":{"gain_db":0}}],
+                    "groups":[{"bus_id":"group","effects":[nr]}],
+                    "returns":[{"bus_id":"return","effects":[nr]}],
+                    "sends":[{"track_id":"trk-1","bus_id":"return","gain_db":0}],
+                    "master":{"effects":[nr]}}}),
+            );
+            let graph = &mut crate::dsp::routing::Graph::build(e.project().unwrap()).unwrap();
+            graph.select(rate, |_| true, &["master"]);
+            assert_eq!(
+                graph
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == "master")
+                    .unwrap()
+                    .latency,
+                3 * latency
+            );
+            let summed = dir.path().join("buses.wav");
+            vocal_fx_ok(
+                &mut e,
+                json!({"op":"render_wav","path":summed,"end_samples":FRAMES,"tail_seconds":0}),
+            );
+            let samples = vocal_fx_read_wav(&summed);
+            assert_eq!(samples.len(), FRAMES);
+            assert!(samples.iter().all(|x| x.abs() < 1e-7));
+        }
+    }
+
+    #[test]
+    fn noise_profile_learn_attach_render_and_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("room.wav");
+        let root = dir.path().join("project");
+        let mut seed = 987654321u32;
+        vocal_fx_write_wav(
+            &path,
+            48_000,
+            (0..96_000).map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                0.015 * (seed as i32 as f32 / i32::MAX as f32)
+            }),
+        );
+        let mut e = Engine::new().unwrap();
+        vocal_fx_ok(&mut e, json!({"op":"create","path":root}));
+        let region = vocal_fx_ok(
+            &mut e,
+            json!({"op":"audio_import","path":path,"track_name":"Voice","position_samples":3000}),
+        );
+        vocal_fx_ok(
+            &mut e,
+            json!({"op":"audio_crop","track_id":region["track_id"],"region_id":region["region_id"],
+            "start_samples":4000,"length_samples":95_000}),
+        );
+        let mut learn = json!({"op":"audio_learn_noise_profile","track_id":region["track_id"],"region_id":region["region_id"],
+            "start_sample":200,"end_sample":24_200,"profile_id":"room","expected_revision":1});
+        assert_eq!(
+            e.handle(learn.clone())["error_code"],
+            "stale_expected_revision"
+        );
+        learn["expected_revision"] = json!(2);
+        let learned = vocal_fx_ok(&mut e, learn);
+        let query = json!({"op":"audio_noise_profile_query","profile_id":"room"});
+        let profile = &learned["profile"];
+        assert_eq!(profile["start_frame"], 1200);
+        assert_eq!(profile["frame_count"], 24_000);
+        assert_eq!(profile["sample_rate"], 48_000);
+        assert_eq!(
+            profile["source_sha256"],
+            state::hash(&fs::read(&path).unwrap())
+        );
+        assert_eq!(profile["bins"].as_array().unwrap().len(), 128);
+        assert_eq!(vocal_fx_ok(&mut e, query.clone())["profile"], *profile);
+        let group = &learned["undo_group_id"];
+        vocal_fx_ok(
+            &mut e,
+            json!({"op":"desktop_edit","action":"undo","group_id":group,"expected_revision":3}),
+        );
+        assert_eq!(
+            e.handle(query.clone())["error_code"],
+            "noise_profile_missing"
+        );
+        vocal_fx_ok(
+            &mut e,
+            json!({"op":"desktop_edit","action":"redo","group_id":group,"expected_revision":4}),
+        );
+        assert_eq!(vocal_fx_ok(&mut e, query.clone())["profile"], *profile);
+
+        let dry = dir.path().join("dry.wav");
+        vocal_fx_ok(
+            &mut e,
+            json!({"op":"render_wav","path":dry,"tail_seconds":0}),
+        );
+        let effect = vocal_fx_ok(
+            &mut e,
+            json!({"op":"effect_attach","track_id":region["track_id"],
+            "effect_id":"noise_reduction","profile_id":"room"}),
+        );
+        assert_eq!(effect["effect"]["profile_id"], "room");
+        assert_eq!(
+            effect["effect"]["parameters"],
+            json!({"reduction_db":12.,"sensitivity":1.,"smoothing":0.5,"mix":1.})
+        );
+        let wet = dir.path().join("wet.wav");
+        let result = vocal_fx_ok(&mut e, json!({"op":"render_wav","path":wet}));
+        assert_eq!(result["tail_samples"], 1023);
+        let power = |path: &Path| {
+            vocal_fx_read_wav(path)[36_000..94_000]
+                .iter()
+                .map(|&x| f64::from(x).powi(2))
+                .sum::<f64>()
+        };
+        let db = 10. * (power(&dry) / power(&wet)).log10();
+        assert!(db >= 6., "learned noise reduction {db} dB");
+
+        let mut unrelated = profile.clone();
+        unrelated["source_sha256"] = json!("a".repeat(64));
+        vocal_fx_ok(
+            &mut e,
+            json!({"op":"project_apply","mode":"merge","project":{"noise_profiles":{"room":profile,"other":unrelated}}}),
+        );
+        vocal_fx_ok(
+            &mut e,
+            json!({"op":"effect_set","track_id":region["track_id"],"effect_id":"noise_reduction","profile_id":"other"}),
+        );
+        let mismatch = dir.path().join("mismatch.wav");
+        vocal_fx_ok(
+            &mut e,
+            json!({"op":"render_wav","path":mismatch,"tail_seconds":0}),
+        );
+        vocal_fx_ok(
+            &mut e,
+            json!({"op":"effect_set","track_id":region["track_id"],"effect_id":"noise_reduction","profile_id":null}),
+        );
+        let adaptive = dir.path().join("adaptive.wav");
+        vocal_fx_ok(
+            &mut e,
+            json!({"op":"render_wav","path":adaptive,"tail_seconds":0}),
+        );
+        assert_eq!(vocal_fx_read_wav(&mismatch), vocal_fx_read_wav(&adaptive));
+        assert_ne!(
+            vocal_fx_read_wav(&wet)[36_000..94_000],
+            vocal_fx_read_wav(&adaptive)[36_000..94_000]
+        );
+
+        let mut too_many = serde_json::Map::new();
+        for i in 0..=MAX_NOISE_PROFILES {
+            too_many.insert(format!("room-{i}"), profile.clone());
+        }
+        assert_eq!(
+            e.handle(
+                json!({"op":"project_apply","mode":"merge","project":{"noise_profiles":too_many}})
+            )["error_code"],
+            "invalid_noise_profiles"
+        );
+        let dump = vocal_fx_ok(&mut e, json!({"op":"project_dump"}));
+        assert_eq!(dump["project"]["noise_profiles"]["room"], *profile);
+        assert_eq!(dump["project"]["minimum_app_version"], "0.3.0");
+        vocal_fx_ok(&mut e, json!({"op":"close"}));
+        vocal_fx_ok(&mut e, json!({"op":"open","path":root}));
+        assert_eq!(vocal_fx_ok(&mut e, query)["profile"], *profile);
+    }
+
+    #[test]
+    fn vocal_fx_legacy_load_restore_merge_replace_and_effect_edits_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("legacy");
+        let mut e = Engine::new().unwrap();
+        vocal_fx_ok(
+            &mut e,
+            json!({"op":"create","path":root,"schema_version":"1.0"}),
+        );
+        let checkpoint = "12345678901234567890123456789012";
+        let cp = root.join(format!(".checkpoint-{checkpoint}.json"));
+        let p = root.join("project.mproj.json");
+        let raw: Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+        let read = |file: &Path| state::read_project(file, "session_missing").unwrap_err();
+        for (patch, code) in [
+            (
+                json!({"noise_profiles":{}}),
+                "noise_profiles_require_schema_2",
+            ),
+            (
+                json!({"master":{"noise_profiles":{}}}),
+                "noise_profiles_require_schema_2",
+            ),
+            (
+                json!({"master":{"effects":[crate::dsp::effects::Effect::new("noise_reduction").unwrap()]}}),
+                "effect_requires_schema_2",
+            ),
+            (
+                json!({"master":{"effects":[crate::dsp::effects::Effect::new("deesser").unwrap()]}}),
+                "effect_requires_schema_2",
+            ),
+        ] {
+            for mode in ["merge", "replace"] {
+                let mut project = patch.clone();
+                project["schema_version"] = json!("1.0");
+                assert_eq!(
+                    e.handle(json!({"op":"project_apply","mode":mode,"project":project}))
+                        ["error_code"],
+                    code
+                );
+            }
+            let mut native = raw.clone();
+            for (key, value) in patch.as_object().unwrap() {
+                native[key] = value.clone();
+            }
+            let bytes = serde_json::to_vec(&native).unwrap();
+            fs::write(&cp, &bytes).unwrap();
+            assert_eq!(
+                e.handle(json!({"op":"project_checkpoint_restore","snapshot_id":checkpoint}))
+                    ["error_code"],
+                code
+            );
+            fs::write(&p, bytes).unwrap();
+            assert_eq!(read(&p), code);
+        }
+        for effect_id in ["noise_reduction", "deesser"] {
+            for op in ["effect_attach", "effect_set"] {
+                assert_eq!(
+                    e.handle(json!({"op":op,"track_id":"master","effect_id":effect_id}))
+                        ["error_code"],
+                    "effect_requires_schema_2"
+                );
+            }
+        }
+        assert_eq!(e.handle(json!({"op":"project_apply","mode":"merge","project":{"schema_version":"2.0","noise_profiles":{}}}))
+            ["error_code"], "noise_profiles_require_schema_2");
+        assert_eq!(
+            e.handle(json!({"op":"audio_learn_noise_profile"}))["error_code"],
+            "noise_profiles_require_schema_2"
+        );
+        assert_eq!(e.project().unwrap().revision, 0);
+    }
+
     use crate::test_fixtures::sf2_fixture;
+
+    #[test]
+    fn long_media_import_accepts_large_native_pcm_in_a_bounded_stream() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long.wav");
+        // Extend a quarter-second PCM fixture with sparse silence (~257 MiB).
+        let frames = 33_685_498u32;
+        crate::test_fixtures::wav(&path, 192_000, 32, false, 2);
+        let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let header = file.metadata().unwrap().len() as u32 - 48_000 * 8;
+        let bytes = frames * 8;
+        file.set_len(u64::from(header + bytes)).unwrap();
+        file.seek(SeekFrom::Start(4)).unwrap();
+        file.write_all(&(header + bytes - 8).to_le_bytes()).unwrap();
+        file.seek(SeekFrom::Start(u64::from(header - 4))).unwrap();
+        file.write_all(&bytes.to_le_bytes()).unwrap();
+        drop(file);
+
+        let mut engine = Engine::new().unwrap();
+        let create = json!({"op":"create","path":dir.path().join("project"),
+            "schema_version":"2.0","sample_rate":48000});
+        assert_eq!(engine.handle(create)["status"], "succeeded");
+        let mut q = json!({"op":"audio_import","track_name":"Audio","path":path,"long_media":true});
+        let response = engine.handle(q.clone());
+        assert_eq!(response["status"], "succeeded", "{response}");
+        let region = &engine.project().unwrap().tracks[0].audio_regions[0];
+        assert_eq!(region.source_frames, u64::from(frames));
+        assert_eq!(region.source_sample_rate, 192_000);
+        assert_eq!(region.length_samples, 8_421_375);
+        assert_eq!(region.sha256.len(), 64);
+
+        // A subsequent default import still charges the full existing source.
+        q.as_object_mut().unwrap().remove("long_media");
+        assert_eq!(engine.handle(q)["error_code"], "audio_budget_exceeded");
+        assert_eq!(engine.project().unwrap().revision, 1);
+    }
+
+    #[test]
+    fn recording_offset_at_zero_uses_project_frames_and_one_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("take.wav");
+        crate::test_fixtures::wav(&path, 24000, 16, false, 1);
+        let bytes = fs::read(&path).unwrap();
+        let mut e = Engine::new().unwrap();
+        vocal_fx_ok(
+            &mut e,
+            json!({"op":"create","path":dir.path().join("project"),
+                "schema_version":"2.0","sample_rate":48000}),
+        );
+        let mut import = json!({"op":"audio_import","track_name":"Voice","path":path,
+            "position_samples":0,"long_media":true});
+        for invalid in [json!(-1), json!(0.5), json!(12000), json!(12001)] {
+            import["source_offset_samples"] = invalid;
+            assert_eq!(
+                e.handle(import.clone())["error_code"],
+                "invalid_audio_offset"
+            );
+        }
+        import["source_offset_samples"] = json!(2400);
+        let result = vocal_fx_ok(&mut e, import);
+        assert_eq!(result["revision"], 1);
+        let region = &e.project().unwrap().tracks[0].audio_regions[0];
+        assert_eq!(region.position_samples, 0);
+        assert_eq!(region.offset_samples, 2400);
+        assert_eq!(region.length_samples, 9600);
+        assert_eq!(region.source_frames, 6000);
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        vocal_fx_ok(
+            &mut e,
+            json!({"op":"desktop_edit","action":"undo","track_id":result["undo_track_id"],
+                "expected_revision":1}),
+        );
+        assert!(e.project().unwrap().tracks.is_empty());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn audio_waveform_window_reflects_vocal_gain_only_on_the_edited_region() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("voice.wav");
+        vocal_fx_write_wav(
+            &path,
+            48000,
+            (0..24000).map(|i| {
+                let phase = std::f64::consts::TAU * 220.0 * f64::from(i) / 48000.0;
+                (0.3 * phase.sin() + 0.075 * (2.0 * phase).sin()) as f32
+            }),
+        );
+        let mut engine = Engine::new().unwrap();
+        let mut ok = |q| vocal_fx_ok(&mut engine, q);
+        ok(json!({"op":"create","path":dir.path().join("project"),"sample_rate":48000}));
+        let region = ok(json!({"op":"audio_import","path":path,"track_name":"Voice"}));
+        let track = &region["track_id"];
+        let id = &region["region_id"];
+        let copy = ok(json!({"op":"audio_copy","track_id":track,"region_id":id,
+            "position_samples":24000}));
+        let window = |region_id: &Value| {
+            json!({"op":"audio_waveform_window","track_id":track,"region_id":region_id,
+                "start_sample":2400,"end_sample":4800,"buckets":32})
+        };
+        let dry = ok(window(id));
+        ok(
+            json!({"op":"desktop_edit","action":"vocal_patch","track_id":track,
+            "region_id":id,"expected_revision":2,"patch":{"op":"set","note_overrides":[
+                {"start_frame":0,"end_frame":24000,"gain_db":-18}]}}),
+        );
+        let edited = ok(window(id));
+        assert_eq!(ok(window(&copy["region_id"]))["peaks"], dry["peaks"]);
+        assert_eq!(edited["content_sha256"], dry["content_sha256"]);
+        assert_eq!(edited["bucket_span"], 128);
+        assert_eq!(edited["peaks"].as_array().unwrap().len(), 19);
+        let peak = |window: &Value| {
+            window["peaks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|bucket| [&bucket["min"], &bucket["max"]])
+                .map(|v| v.as_f64().unwrap().abs())
+                .fold(0.0, f64::max)
+        };
+        // WORLD resynthesizes voiced samples, so allow for a changed crest factor.
+        let ratio = peak(&edited) / peak(&dry);
+        assert!((0.06..0.22).contains(&ratio), "edited/dry peak: {ratio}");
+    }
+
+    #[test]
+    fn audio_waveform_window_is_read_only_and_uses_native_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.wav");
+        crate::test_fixtures::wav(&path, 24000, 16, false, 1);
+        let mut engine = Engine::new().unwrap();
+        let mut ok = |q| {
+            let mut response = engine.handle(q);
+            assert_eq!(response["status"], "succeeded", "{response}");
+            response["result"].take()
+        };
+        ok(json!({"op":"create","path":dir.path().join("project"),"sample_rate":48000}));
+        let region = ok(json!({"op":"audio_import","path":path,"track_name":"Audio",
+            "position_samples":7000}));
+        let track = &region["track_id"];
+        let id = &region["region_id"];
+        let legacy = ok(json!({"op":"audio_query","track_id":track,"waveform":true}));
+        let peaks = legacy["regions"][0]["peaks"].as_array().unwrap();
+        assert_eq!(peaks.len(), 256);
+        assert!(peaks.iter().all(Value::is_number));
+
+        let revision = ok(json!({"op":"session_summary"}))["revision"].clone();
+        let txn = ok(
+            json!({"op":"txn_begin","task_id":"t","session_generation":"g",
+            "operation_id":"begin","expected_revision":revision,"project_revision":1}),
+        );
+        let mut q = json!({"op":"audio_waveform_window","track_id":track,"region_id":id,
+            "start_sample":17,"end_sample":102,"buckets":3});
+        let result = ok(q.clone());
+        assert_eq!(result["sample_rate"], 24000);
+        assert_eq!(result["channels"], 1);
+        assert_eq!(result["total_frames"], 6000);
+        assert_eq!(
+            result["content_sha256"],
+            state::hash(&fs::read(&path).unwrap())
+        );
+        assert_eq!(result["start_sample"], 17);
+        assert_eq!(result["end_sample"], 102);
+        assert_eq!(result["bucket_span"], 32);
+        assert_eq!(result["level"], 5);
+        assert_eq!(result["peaks"].as_array().unwrap().len(), 3);
+        assert!(result["peaks"][0]["min"].as_f64().unwrap() < 0.);
+        assert!(result["peaks"][0]["max"].as_f64().unwrap() > 0.);
+        let mut candidate = q.clone();
+        candidate["txn_id"] = txn["txn_id"].clone();
+        candidate["candidate_revision"] = json!(0);
+        candidate["request_id"] = json!("window");
+        let staged = ok(candidate.clone());
+        assert_eq!(staged["candidate_revision"], 0);
+        assert!(staged.get("staged").is_none());
+        assert_eq!(staged["peaks"], result["peaks"]);
+        assert_eq!(ok(json!({"op":"session_summary"}))["revision"], revision);
+        let moved = ok(json!({"op":"audio_move","track_id":track,"region_id":id,
+            "position_samples":8000,"txn_id":txn["txn_id"],"candidate_revision":0}));
+        assert_eq!(moved["candidate_revision"], 1);
+        // A scoped read only succeeds on the same ACTIVE transaction and revision.
+        let live = json!({"op":"session_summary","txn_id":txn["txn_id"],"candidate_revision":1});
+        assert_eq!(
+            engine.handle(candidate.clone())["error_code"],
+            "stale_candidate_revision"
+        );
+        assert_eq!(engine.handle(live.clone())["candidate_revision"], 1);
+        candidate["request_id"] = Value::Null;
+        candidate["candidate_revision"] = json!(1);
+        let mut outside = candidate.clone();
+        outside["end_sample"] = json!(6001);
+        assert_eq!(
+            engine.handle(outside)["error_code"],
+            "invalid_waveform_window"
+        );
+        assert_eq!(engine.handle(candidate.clone())["candidate_revision"], 1);
+
+        for (field, value) in [
+            ("start_sample", json!(102)),
+            ("end_sample", json!(6001)),
+            ("buckets", json!(0)),
+            ("buckets", json!(4097)),
+            ("buckets", json!(1.5)),
+        ] {
+            let mut bad = q.clone();
+            bad[field] = value;
+            assert_eq!(engine.handle(bad)["error_code"], "invalid_waveform_window");
+        }
+        fs::write(path, b"changed").unwrap();
+        assert_eq!(
+            engine.handle(candidate)["error_code"],
+            "audio_source_changed"
+        );
+        assert_eq!(engine.handle(live)["candidate_revision"], 1);
+        assert_eq!(
+            engine.handle(q.clone())["error_code"],
+            "audio_source_changed"
+        );
+        q["region_id"] = json!("missing");
+        assert_eq!(engine.handle(q)["error_code"], "region_missing");
+    }
 
     #[test]
     fn mix_version_discovery_only_advertises_supported_extensions() {

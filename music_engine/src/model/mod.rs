@@ -3,11 +3,14 @@ pub mod clips;
 pub mod midi;
 pub mod timeline;
 mod version;
-use crate::dsp::effects::Effect;
+pub mod vocal_edit;
+use crate::dsp::effects::{self, noise_reduction::NoiseProfile, Effect};
 pub use midi::PitchBendEvent;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 pub use timeline::Timeline;
+pub use vocal_edit::VocalEditSpec;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -51,6 +54,90 @@ pub struct Master {
     #[serde(flatten)]
     pub mix: Mix,
     pub effects: Vec<Effect>,
+    // Project-wide storage. The master strip is serialized in native projects
+    // and already participates in routing snapshots and transaction scope.
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "read_noise_profiles"
+    )]
+    pub noise_profiles: BTreeMap<String, NoiseProfile>,
+}
+
+pub const MAX_NOISE_PROFILES: usize = 32;
+
+pub fn valid_noise_profile_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+pub fn noise_profile_id(value: &Value) -> Res<&str> {
+    value
+        .as_str()
+        .filter(|id| valid_noise_profile_id(id))
+        .ok_or_else(|| "invalid_noise_profile_id".into())
+}
+
+pub(crate) fn read_noise_profiles<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<BTreeMap<String, NoiseProfile>, D::Error> {
+    use serde::de::{Error, MapAccess, Visitor};
+    struct Profiles;
+    impl<'de> Visitor<'de> for Profiles {
+        type Value = BTreeMap<String, NoiseProfile>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "at most {MAX_NOISE_PROFILES} noise profiles keyed by ID")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
+            let mut profiles = BTreeMap::new();
+            while let Some(id) = access.next_key::<String>()? {
+                if profiles.len() == MAX_NOISE_PROFILES {
+                    return Err(A::Error::custom("noise_profile_budget_exceeded"));
+                }
+                if !valid_noise_profile_id(&id) || profiles.contains_key(&id) {
+                    return Err(A::Error::custom("invalid_noise_profile_id"));
+                }
+                profiles.insert(id, access.next_value()?);
+            }
+            Ok(profiles)
+        }
+    }
+    d.deserialize_map(Profiles)
+}
+
+// Inspect raw fields before defaulting or omitting them in a legacy document.
+pub(crate) fn check_legacy_vocal_fx(input: &Value) -> Res<()> {
+    if input.get("noise_profiles").is_some() || input["master"].get("noise_profiles").is_some() {
+        return err("noise_profiles_require_schema_2");
+    }
+    let buses = &input["mix_buses"];
+    let strips = input["tracks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain([&input["master"], &buses["master"]])
+        .chain(
+            ["groups", "returns"]
+                .into_iter()
+                .flat_map(|k| buses[k].as_array().into_iter().flatten()),
+        );
+    if strips
+        .flat_map(|strip| strip["effects"].as_array().into_iter().flatten())
+        .any(|e| {
+            e.get("profile_id").is_some()
+                || e["effect_id"]
+                    .as_str()
+                    .is_some_and(effects::is_vocal_effect)
+        })
+    {
+        return err("effect_requires_schema_2");
+    }
+    Ok(())
 }
 impl std::ops::Deref for Master {
     type Target = Mix;
@@ -125,10 +212,81 @@ pub struct AudioRegion {
     pub source_frames: u64,
     pub sha256: String,
     pub offset_samples: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub gain_db: f64,
+    /// Both fades count project-rate samples inward from the region edges,
+    /// in the same coordinates as length_samples. They may meet but not overlap.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub fade_in_samples: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub fade_out_samples: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vocal_edit: Option<VocalEditSpec>,
+    /// Source-wide synthesis inputs before the first cut, until this half is edited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vocal_split_context: Option<Box<VocalEditSpec>>,
+}
+fn is_zero<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
 }
 impl AudioRegion {
+    pub fn vocal_synthesis_edit(&self) -> Option<&VocalEditSpec> {
+        self.vocal_split_context
+            .as_deref()
+            .or(self.vocal_edit.as_ref())
+    }
+
+    pub fn has_vocal_fields(raw: &Value) -> bool {
+        raw.get("vocal_edit").is_some() || raw.get("vocal_split_context").is_some()
+    }
+
+    // Check before serde erases explicit nulls and zeros.
+    pub fn check_legacy_fields(raw: &Value) -> Res<()> {
+        if Self::has_vocal_fields(raw) {
+            return err("vocal_edit_requires_schema_2");
+        }
+        if ["gain_db", "fade_in_samples", "fade_out_samples"]
+            .iter()
+            .any(|key| raw.get(key).is_some())
+        {
+            return err("audio_envelope_requires_schema_2");
+        }
+        Ok(())
+    }
+
+    pub fn has_envelope(&self) -> bool {
+        self.gain_db != 0.0 || self.fade_in_samples != 0 || self.fade_out_samples != 0
+    }
+
+    pub fn validate_envelope(&self, modern: bool) -> Res<()> {
+        if !modern && self.has_envelope() {
+            return err("audio_envelope_requires_schema_2");
+        }
+        if !self.gain_db.is_finite() || !(-60.0..=24.0).contains(&self.gain_db) {
+            return err("invalid_gain_db");
+        }
+        if self
+            .fade_in_samples
+            .checked_add(self.fade_out_samples)
+            .is_none_or(|sum| sum > self.length_samples)
+        {
+            return err("invalid_audio_fade");
+        }
+        Ok(())
+    }
+
     pub fn public(&self) -> Value {
-        json!({"region_id":self.region_id,"position_samples":self.position_samples,"length_samples":self.length_samples,"offset_samples":self.offset_samples,"source":self.source})
+        let mut region = json!({"region_id":self.region_id,"position_samples":self.position_samples,"length_samples":self.length_samples,"offset_samples":self.offset_samples,"source":self.source});
+        if self.gain_db != 0.0 {
+            region["gain_db"] = json!(self.gain_db);
+        }
+        if self.fade_in_samples != 0 {
+            region["fade_in_samples"] = json!(self.fade_in_samples);
+        }
+        if self.fade_out_samples != 0 {
+            region["fade_out_samples"] = json!(self.fade_out_samples);
+        }
+        region
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -307,6 +465,20 @@ impl Project {
         if !matches!(self.schema_version.as_str(), "1.0" | "2.0") {
             return err("unsupported_schema_version");
         }
+        if self.schema_version == "1.0" && !self.master.noise_profiles.is_empty() {
+            return err("noise_profiles_require_schema_2");
+        }
+        if self.master.noise_profiles.len() > MAX_NOISE_PROFILES {
+            return err("noise_profile_budget_exceeded");
+        }
+        if self
+            .master
+            .noise_profiles
+            .keys()
+            .any(|id| !valid_noise_profile_id(id))
+        {
+            return err("invalid_noise_profile_id");
+        }
         let has_routing =
             self.mix_buses.is_some() || self.tracks.iter().any(|t| t.output_bus.is_some());
         if self.schema_version == "1.0" && has_routing {
@@ -438,6 +610,22 @@ impl Project {
                 }
             }
             for a in &t.audio_regions {
+                if a.vocal_split_context.is_some() && a.vocal_edit.is_none() {
+                    return err("invalid_vocal_edit");
+                }
+                for edit in [a.vocal_edit.as_ref(), a.vocal_split_context.as_deref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    if self.schema_version != "2.0" {
+                        return err("vocal_edit_requires_schema_2");
+                    }
+                    if edit.base_sample_rate != a.source_sample_rate {
+                        return err("invalid_vocal_sample_rate");
+                    }
+                    edit.validate(Some(a.source_frames))?;
+                }
+                a.validate_envelope(self.schema_version == "2.0")?;
                 if a.length_samples == 0
                     || a.source_sample_rate == 0
                     || a.source_frames == 0
@@ -476,6 +664,7 @@ impl Project {
             .as_ref()
             .is_some_and(|b| b.get("groups").is_some())
             || self.uses_mix_v025()
+            || self.uses_vocal_fx()
         {
             crate::dsp::routing::Graph::validate_edit(self)?;
         } else if has_routing {

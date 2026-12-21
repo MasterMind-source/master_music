@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -119,6 +120,46 @@ function cargoEnvironment() {
   return env;
 }
 
+function checkCxx(env) {
+  const host = version("rustc", ["-vV"]).match(/^host: (\S+)/m)?.[1];
+  const target = env.CARGO_BUILD_TARGET || host;
+  if (windows && !target?.includes("-windows-gnu")) {
+    const script = path.join(root, "scripts/setup.ps1");
+    const result = spawnSync("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script, "-CheckCxx"], {
+      env, stdio: "inherit", windowsHide: true, timeout: 20000,
+    });
+    if (result.status !== 0) {
+      throw new Error("需要支持 C++17 的 MSVC cl.exe。请安装 Visual Studio Build Tools 的 C++ 桌面开发工作负载和 Windows SDK。",
+        { cause: result.error });
+    }
+    return;
+  }
+
+  const configured = ((target && (env[`CXX_${target}`] || env[`CXX_${target.replaceAll("-", "_")}`])) ||
+    env[host === target ? "HOST_CXX" : "TARGET_CXX"] || env.CXX)?.trim();
+  const candidates = configured ? [configured]
+    : windows ? ["g++.exe", "clang++.exe"] : ["c++", "g++", "clang++"];
+  let diagnostic;
+  for (const candidate of candidates) {
+    const [compiler, ...args] = configured && isExecutable(path.resolve(root, candidate))
+      ? [path.resolve(root, candidate)] : candidate.split(/\s+/u);
+    const result = spawnSync(compiler, [...args, "-std=c++17", "-fsyntax-only", "-x", "c++", "-"], {
+      cwd: root, env, encoding: "utf8", windowsHide: true, timeout: 5000,
+      input: '#include <type_traits>\nstatic_assert(std::is_same_v<int, int>);\n',
+    });
+    if (result.status === 0) {
+      if (!configured) env.CXX = candidate;
+      console.log(`C++17: ${candidate}`);
+      return;
+    }
+    diagnostic ||= result.stderr?.trim() || (result.error?.code !== "ENOENT" && result.error?.message);
+  }
+  const help = windows ? "请为当前 Rust GNU 工具链安装 MinGW-w64 C++ 编译器。"
+    : process.platform === "darwin" ? "请运行 xcode-select --install 安装 Apple clang++。"
+    : "请安装 g++（Ubuntu/Debian）、gcc-c++（Fedora）或 clang++。";
+  throw new Error(`找不到可用的 C++17 编译器（${candidates.join(", ")}）。${help}${diagnostic ? "\n" + diagnostic : ""}`);
+}
+
 export async function prepare(flags, { scope = "all", buildResources = true } = {}) {
   for (const [tool, installed] of [
     ["Node.js 24+", Number(process.versions.node.split(".")[0]) >= 24],
@@ -133,6 +174,8 @@ export async function prepare(flags, { scope = "all", buildResources = true } = 
       throw new Error(`缺少 ${tool}。${help}`);
     }
   }
+  const cargoEnv = cargoEnvironment();
+  checkCxx(cargoEnv);
 
   const desktop = scope === "all" || scope === "desktop";
   let font;
@@ -148,7 +191,7 @@ export async function prepare(flags, { scope = "all", buildResources = true } = 
 
   if (scope !== "build") installDependencies(desktop ? modules : modules.slice(0, 2), flags.has("--force"));
   run("cargo", ["build", "--release", "--locked", "--manifest-path", "music_engine/Cargo.toml"], {
-    env: cargoEnvironment(),
+    env: cargoEnv,
   });
   if (scope !== "desktop") npm(["--prefix", "music_integration", "run", "build"]);
 
@@ -160,14 +203,17 @@ export async function prepare(flags, { scope = "all", buildResources = true } = 
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
-    const flags = preparationFlags(process.argv.slice(2), setupFlags);
+    const flags = preparationFlags(process.argv.slice(2), [...setupFlags, "--check-cxx"]);
     if (flags.has("--help")) {
       console.log(`用法：npm run setup -- [--skip-desktop | --desktop-only | --build-only] [--force] [--no-download]
   --skip-desktop  准备引擎、集成层和终端工作台依赖
   --desktop-only  准备桌面工作台所需依赖和运行资源
   --build-only    构建引擎与集成层，复用已安装的依赖
+  --check-cxx     仅检查引擎所需的 C++17 编译器
   --force         重新安装所选模块的 npm 依赖
   --no-download   使用已有的 FluidR3 GM 音色`);
+    } else if (flags.has("--check-cxx")) {
+      checkCxx(cargoEnvironment());
     } else {
       const selected = setupFlags.filter((flag) => flags.has(flag));
       if (selected.length > 1) throw new Error("请只选择一种准备范围。");

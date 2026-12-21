@@ -100,9 +100,9 @@ pub struct Node {
 }
 
 impl Node {
-    pub fn key_delay(&self, slot: Option<usize>, source: &Node) -> usize {
+    pub fn key_delay(&self, slot: Option<usize>, source: &Node, rate: u32) -> usize {
         self.arrival - source.latency
-            + slot.map_or(0, |i| effects::insert_latency(&self.effects[..i]))
+            + slot.map_or(0, |i| effects::insert_latency(&self.effects[..i], rate))
     }
 
     pub fn node_id(&self) -> String {
@@ -118,8 +118,10 @@ impl Node {
 
 pub const MAX_GROUPS: usize = 16;
 
+#[derive(Clone)]
 pub struct Graph {
     pub nodes: Vec<Node>,
+    pub(super) pre_insert: bool,
 }
 
 impl Graph {
@@ -377,7 +379,50 @@ impl Graph {
         if !pending.is_empty() {
             return err("mix_cycle");
         }
-        Ok(Self { nodes })
+        Ok(Self {
+            nodes,
+            pre_insert: false,
+        })
+    }
+
+    // Freeze arrival times from the full mix. Removing a source must neither
+    // shorten the PDC path nor turn an external key into a self-detector.
+    pub(super) fn isolate(&mut self, include: impl Fn(usize) -> bool) {
+        let mut live = Vec::with_capacity(self.nodes.len());
+        for n in &mut self.nodes {
+            n.inputs.retain(|&(src, _)| live[src]);
+            live.push(n.track.map_or_else(|| !n.inputs.is_empty(), &include));
+        }
+        // A muted key may have been needed solely by an excluded compressor.
+        // Recompute dependencies without changing latency or tail metadata.
+        self.mark_dependencies(|src| live[src]);
+    }
+
+    // Send raw source blocks straight to a unity summing node. Its edge
+    // delays supply the entire common PDC, cropped by the normal writer.
+    pub(super) fn tap_pre_insert(&mut self, vocals: &HashSet<usize>, pdc: usize) {
+        self.pre_insert = true;
+        let mut inputs = Vec::new();
+        for (i, n) in self.nodes.iter_mut().enumerate() {
+            let source = n.track.is_some_and(|t| vocals.contains(&t));
+            n.needed = source || n.output.is_some();
+            n.on_audio_path = n.needed;
+            if !n.needed {
+                continue;
+            }
+            n.keys.clear();
+            n.effects.clear();
+            n.inputs.clear();
+            n.mix = Mix::default();
+            n.fader = Gain::fixed(1.);
+            n.arrival = if source { 0 } else { pdc };
+            n.latency = n.arrival;
+            if source {
+                inputs.push((i, Gain::fixed(1.)));
+            } else {
+                n.inputs = std::mem::take(&mut inputs);
+            }
+        }
     }
 
     fn muted_members(&self) -> HashSet<usize> {
@@ -448,8 +493,6 @@ impl Graph {
         for i in 0..self.nodes.len() {
             let (prev, rest) = self.nodes.split_at_mut(i);
             let n = &mut rest[0];
-            n.needed = n.output.is_some();
-            n.on_audio_path = n.output.is_some();
             n.arrival = n
                 .inputs
                 .iter()
@@ -465,6 +508,15 @@ impl Graph {
             } else {
                 0
             };
+        }
+        self.mark_dependencies(|_| true);
+        live_tracks
+    }
+
+    fn mark_dependencies(&mut self, live: impl Fn(usize) -> bool) {
+        for n in &mut self.nodes {
+            n.needed = n.output.is_some();
+            n.on_audio_path = n.output.is_some();
         }
         for i in (0..self.nodes.len()).rev() {
             let (prev, rest) = self.nodes.split_at_mut(i);
@@ -482,11 +534,10 @@ impl Graph {
                     .map(|(s, _)| *s)
                     .chain(n.keys.iter().map(|&(_, src)| src))
                 {
-                    prev[s].needed = true;
+                    prev[s].needed |= live(s);
                 }
             }
         }
-        live_tracks
     }
 
     pub fn budget(&self, rate: u32) -> Res<()> {
@@ -510,7 +561,7 @@ impl Graph {
                 .sum::<usize>()
                 + n.keys
                     .iter()
-                    .map(|&(slot, s)| n.key_delay(slot, &self.nodes[s]))
+                    .map(|&(slot, s)| n.key_delay(slot, &self.nodes[s], rate))
                     .sum::<usize>()
                 + if n.track.is_some() { n.arrival } else { 0 };
             bytes = bytes.saturating_add(

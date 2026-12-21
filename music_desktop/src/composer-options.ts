@@ -15,6 +15,12 @@ export const styleFeatures = {
   transcribe: "参考音频扒谱与分析",
 } as const;
 export type StyleFeature = keyof typeof styleFeatures;
+export const vocalRetuneOption = {
+  id: "vocal-retune",
+  label: "人声录制与精修",
+  prompt: "请为当前人声片段做自然修音，保留呼吸和颤音，生成 A/B 候选供我试听。",
+} as const;
+export type VocalTask = typeof vocalRetuneOption.id;
 
 // Only an affirmative, whole-song request should leave the ordinary chat path.
 export function explicitStyleIntent(raw: string): StyleFeature | undefined {
@@ -212,6 +218,7 @@ export function compileBlueprintPrompt(draft: BlueprintDraft, freeText: string):
 
 export type TurnPreferences = {
   referenceAction?: string;
+  vocalTask?: VocalTask;
   creationMode?: CreationMode;
   ptc?: boolean;
   model?: ModelPick;

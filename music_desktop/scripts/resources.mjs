@@ -32,6 +32,7 @@ async function retryEngineFileOperation(operation) {
 
 const root = path.resolve(import.meta.dirname, ".."),
   out = path.join(root, "build/runtime");
+const worldLicense = "WORLD-LICENSE.txt";
 const engine =
   process.platform === "win32" ? "music-engine.exe" : "music-engine";
 const enginePath = path.resolve(root, "../music_engine/target/release", engine);
@@ -45,6 +46,7 @@ if (!soundFont) throw new Error(soundFontHint);
 
 const skills = await verifiedSkills(path.resolve(root, "../music_agent_core/skills"));
 await mkdir(out, { recursive: true });
+await copyFile(path.resolve(root, "../music_engine/vendor/world/LICENSE.txt"), path.join(out, worldLicense));
 const logo = "master_music_logo.png";
 let hasLogo = true;
 try {
@@ -212,6 +214,7 @@ for (const name of [
   ...Array.from(skills.keys(), id => `skills/${id}/SKILL.md`),
   "FluidR3_GM.sf2",
   "FluidR3.txt",
+  worldLicense,
   "mcp.mjs",
   "session.mjs",
   "pi-worker.mjs",

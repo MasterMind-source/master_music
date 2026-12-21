@@ -1,4 +1,4 @@
-import { blueprintEntries, explicitStyleIntent, type BlueprintDraft, type CreationMode, type ModelPick, type StyleFeature, type TurnPreferences } from "./composer-options.ts";
+import { blueprintEntries, explicitStyleIntent, vocalRetuneOption, type BlueprintDraft, type CreationMode, type ModelPick, type StyleFeature, type TurnPreferences, type VocalTask } from "./composer-options.ts";
 import type { StyleGuidance, StyleRequest } from "./desktop-types";
 import type { resolveReplyStyle } from "./reply-styles";
 import type { ChatFailure, EditorSelection } from "./sync-types";
@@ -12,6 +12,7 @@ export type Task = {
   messages: string[];
   replies?: Record<number, string>;
   draft: string;
+  vocalTask?: VocalTask;
   sentAt?: Record<number, number>;
   projectId: string;
   modelPick?: ModelPick;
@@ -63,6 +64,10 @@ export function migrateBlueprint(task: SavedTask): Task {
 
 export function canRestoreBlueprint(task: Task) {
   return !task.draft.trim() && !blueprintEntries(task.blueprint).length;
+}
+
+export function vocalRetuneDraft(draft: string): Pick<Task, "draft" | "vocalTask" | "chatMode"> {
+  return { draft: draft.trim() ? draft : vocalRetuneOption.prompt, vocalTask: vocalRetuneOption.id, chatMode: "edit" };
 }
 
 export function restoreBlueprint(task: Task, submission: BlueprintSubmission): Task {

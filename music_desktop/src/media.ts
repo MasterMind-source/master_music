@@ -2,11 +2,13 @@ import type { PreviewAudio, ReferenceAudioType } from "./preview-file";
 import { monoPreview } from "./mono-preview";
 import { randomUUID } from "node:crypto";
 
+const previewPrefix = "master-media://preview/";
+
 /** Media stays in this application session. URLs are scoped to their issuing task. */
 export class PreviewMedia {
   private registry = new Map<
     string,
-    { data: PreviewAudio; mix?: boolean; expires: number; taskId?: string; referenceType?: ReferenceAudioType; stem?: boolean; timer: ReturnType<typeof setTimeout> }
+    { data: PreviewAudio; webAudio: boolean; recording?: "backing" | "take"; expires: number; taskId?: string; referenceType?: ReferenceAudioType; stem?: boolean; timer: ReturnType<typeof setTimeout> }
   >();
   private remove(key: string) {
     const entry = this.registry.get(key);
@@ -16,16 +18,29 @@ export class PreviewMedia {
     this.registry.delete(key);
   }
   issue(data: PreviewAudio, taskId?: string, referenceType?: ReferenceAudioType, stem = false, mix = false) {
+    return this.register(data, taskId, referenceType, stem, mix);
+  }
+  /** Bounded recording slots keep new takes from evicting the backing track or A/B mix. */
+  issueRecording(data: PreviewAudio, taskId: string, kind: "backing" | "take") {
+    const url = this.register(data, taskId, undefined, false, true, kind);
+    return { url, tokenId: url.slice(previewPrefix.length) };
+  }
+  private register(
+    data: PreviewAudio, taskId: string | undefined, referenceType: ReferenceAudioType | undefined,
+    stem: boolean, webAudio: boolean, recording?: "backing" | "take",
+  ) {
     const key = randomUUID();
     const keys = [...this.registry].filter(
-      ([, entry]) => entry.taskId === taskId && !!entry.referenceType === !!referenceType && !!entry.stem === stem,
+      ([, entry]) => entry.taskId === taskId && entry.recording === recording &&
+        !!entry.referenceType === !!referenceType && !!entry.stem === stem,
     );
-    if (keys.length >= (stem ? 6 : referenceType ? 1 : 3)) this.remove(keys[0][0]);
+    const limit = stem ? 6 : referenceType || recording === "backing" ? 1 : 3;
+    if (keys.length >= limit) this.remove(keys[0][0]);
     if (!(data instanceof Uint8Array)) data.retain();
     const lifetime = 3_600_000;
     const timer = setTimeout(() => this.remove(key), lifetime).unref();
-    this.registry.set(key, { data, mix, expires: Date.now() + lifetime, taskId, referenceType, stem, timer });
-    return "master-media://preview/" + key;
+    this.registry.set(key, { data, webAudio, recording, expires: Date.now() + lifetime, taskId, referenceType, stem, timer });
+    return previewPrefix + key;
   }
   issueMix(before: PreviewAudio, after: PreviewAudio, taskId: string) {
     const before_audio = this.issue(before, taskId, undefined, false, true);
@@ -41,11 +56,10 @@ export class PreviewMedia {
     }
   }
   private preview(url: string, taskId: string) {
-    const prefix = "master-media://preview/";
-    if (!url.startsWith(prefix)) return;
-    const key = url.slice(prefix.length);
+    if (!url.startsWith(previewPrefix)) return;
+    const key = url.slice(previewPrefix.length);
     const entry = this.registry.get(key);
-    if (!entry || entry.taskId !== taskId || entry.referenceType) return;
+    if (!entry || entry.taskId !== taskId || entry.referenceType || entry.recording) return;
     if (entry.expires <= Date.now()) {
       this.remove(key);
       return;
@@ -76,14 +90,20 @@ export class PreviewMedia {
         this.remove(key);
   }
   revoke(url: string, taskId: string) {
-    const key = new URL(url).pathname.slice(1);
+    if (!url.startsWith(previewPrefix)) return;
+    const key = url.slice(previewPrefix.length);
     if (this.registry.get(key)?.taskId === taskId) this.remove(key);
   }
   fetch(request: Request) {
-    const url = new URL(request.url),
-      id = url.pathname.slice(1),
-      entry = this.registry.get(id);
-    if (url.host !== "preview" || !entry) return new Response(null, { status: 404 });
+    if (request.method !== "GET" && request.method !== "HEAD") return new Response(null, { status: 405 });
+    const url = URL.parse(request.url);
+    if (url?.protocol !== "master-media:" || url.hostname !== "preview" || url.search !== "")
+      return new Response(null, { status: 404 });
+    const id = url.pathname.slice(1);
+    // Only a media fragment may differ from the exact URL we issued.
+    if (request.url.split("#", 1)[0] !== previewPrefix + id) return new Response(null, { status: 404 });
+    const entry = this.registry.get(id);
+    if (!entry) return new Response(null, { status: 404 });
     if (entry.expires <= Date.now()) {
       this.remove(id);
       return new Response(null, { status: 404 });
@@ -98,11 +118,18 @@ export class PreviewMedia {
       "accept-ranges": "bytes",
       "cache-control": "no-store",
     };
-    // Web Audio silences cross-origin media without a CORS response. Only
-    // signed A/B URLs are readable by the local file renderer.
-    const origin = request.headers.get("Origin");
-    if (entry.mix && (origin === "null" || origin === "file://"))
-      headers["access-control-allow-origin"] = origin;
+    // loadFile only. main.ts verifies the actual initiating frame since other
+    // opaque documents can also serialize their origin as "null".
+    if (entry.webAudio) {
+      const origin = request.headers.get("Origin");
+      headers.vary = "Origin";
+      if (origin !== null && origin !== "null" && origin !== "file://")
+        return new Response(null, { status: 403, headers });
+      if (origin !== null) {
+        headers["access-control-allow-origin"] = origin;
+        headers["cross-origin-resource-policy"] = "cross-origin";
+      }
+    }
     if (range) {
       const m = /^bytes=(\d*)-(\d*)$/i.exec(range);
       if (m?.[1]) {
@@ -114,13 +141,15 @@ export class PreviewMedia {
       if (!m || (!m[1] && !m[2]) || from >= size || to < from)
         return new Response(null, {
           status: 416,
-          headers: { "content-range": "bytes */" + size },
+          headers: { ...headers, "content-range": "bytes */" + size },
         });
       headers["content-range"] = "bytes " + from + "-" + to + "/" + size;
     }
     headers["content-length"] = String(to - from + 1);
+    // Buffer.slice can retain a larger backing slab. Expose only the requested bytes.
     return new Response(
-      request.method === "HEAD" ? null : data instanceof Uint8Array ? data.slice(from, to + 1).buffer : data.stream(from, to),
+      request.method === "HEAD" ? null : data instanceof Uint8Array
+        ? new Uint8Array(data.subarray(from, to + 1)).buffer : data.stream(from, to),
       { status: range ? 206 : 200, headers },
     );
   }

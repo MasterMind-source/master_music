@@ -20,9 +20,9 @@ import { normalizeAudioPathsInPrompt } from "../../runtime-core/src/audio-refere
 import type { LocalAudioPlayer } from "../../runtime-core/src/local-player.ts";
 import type { WorkbenchStateStore } from "../../runtime-core/src/workbench-state.ts";
 import { AUDIO_READING_GUIDANCE, WorkbenchCommands, type Summary, type WorkbenchNotify } from "./workbench-commands.ts";
-import { buildContextWithSystemHook, buildSessionBeforeCompactHook, createAutoFallbackController, getFallbackTarget, CODING_TOOLS, registerMusicSkills, registerMusicSessionSecurity } from "./pi-session-bridge.ts";
+import { buildSessionBeforeCompactHook, createAutoFallbackController, getFallbackTarget, CODING_TOOLS, registerMusicSkills, registerMusicSessionSecurity } from "./pi-session-bridge.ts";
 import { installBuiltinCommandOverrides, registerSlashCommands } from "./slash-commands.ts";
-import { loadIsolatedPi, resolveModelLimits } from "./real-pi.ts";
+import { buildVocalContextHook, loadIsolatedPi, resolveModelLimits } from "./real-pi.ts";
 import { APP_NAME, renderMasterMusicHeader, type MasterMusicHeaderInfo } from "./branding.ts";
 import { discoverHqPacks } from "./hq-packs.ts";
 import {
@@ -244,6 +244,7 @@ export async function createPiMusicInteractiveSession(options: PiMusicInteractiv
     onCacheHit: () => budget.recordHit(),
   });
   const projectSession = options.capabilityPort && createProjectSession(options.capabilityPort, executeMusicTool);
+  let projectSummary = options.resumedSummary;
   const invokeCommand = async (name: string, operationId: string, input: Record<string, unknown>): Promise<CapabilityResponse> => {
     if (!projectSession) throw new Error("请以 --mode mcp 启动以使用工程工具");
     const result = await projectSession.invoke(name, operationId, input);
@@ -254,6 +255,9 @@ export async function createPiMusicInteractiveSession(options: PiMusicInteractiv
         throw new Error(`参考提取在 ${body.failed_stage ?? "unknown"} 阶段失败：${body.error_code ?? result.status}；未保存任何资产`);
       }
       throw new Error([body.error_code ?? result.status, body.recovery_condition, body.recovery_hint].filter(Boolean).join(" "));
+    }
+    if (name === "music_inspect" && input.view === "summary" && !input.track_id && !input.track_ids && !input.track_name) {
+      projectSummary = result.result as Summary | undefined;
     }
     return result;
   };
@@ -394,7 +398,7 @@ export async function createPiMusicInteractiveSession(options: PiMusicInteractiv
       const text = normalizeAudioPathsInPrompt(event.text, options.allowedAudioDirs ?? [], options.mcpWorkspace);
       if (text !== event.text) return { action: "transform", text };
     });
-    pi.on("context_with_system", buildContextWithSystemHook({
+    pi.on("context_with_system", buildVocalContextHook({
       skills,
       instruction: MUSIC_SYSTEM_INSTRUCTION,
       memory: musicMemory,
@@ -403,7 +407,7 @@ export async function createPiMusicInteractiveSession(options: PiMusicInteractiv
       onContextOccupancy: (percentage) => { estCtxPct = percentage; },
       sessionState: () => workbench.sessionState(),
       audioReadingOverrides: () => workbench.readingOverridesContext(),
-    }));
+    }, () => projectSummary));
     pi.on("session_before_compact", buildSessionBeforeCompactHook(musicMemory, options.runtime));
 
     registerSlashCommands(pi, registeredCommands, builtinCommandOverrides, {

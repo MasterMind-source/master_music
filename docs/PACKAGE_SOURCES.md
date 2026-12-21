@@ -1,12 +1,13 @@
 # Master Music 安装包与素材来源
 
-四个平台的安装包均为 `0.2.7`。按[下载表](../README.md#下载与开始)选择平台，再按本页核对安装文件、运行资源与许可。迁移工程时，请另查[工程兼容性](#工程兼容性)。
+按[下载表](../README.md#下载与开始)选择已发布的 `0.2.7` 安装包，再按本页核对安装文件、运行资源与许可。v0.3 的人声处理组件见 [WORLD](#world-人声精修组件)。迁移工程时，请另查[工程兼容性](#工程兼容性)。
 
 ## 核对安装包与运行资源
 
 - 下载后请按发布页的 `SHA256SUMS.txt` 核对安装包。Windows 的打包清单 `windows-manifest.json` 记录文件名、版本、架构、AppId、安装包与运行时清单的 SHA-256。
 - 桌面运行时使用 [Electron 44.12.2](https://github.com/electron/electron/releases/tag/v44.12.2)，依赖清单见[桌面配置](../music_desktop/package.json)。安装目录中的 `resources/runtime/runtime-manifest.json` 记录了运行资源、技能摘要与 JavaScript 组件。
 - [官方技能摘要清单](../music_desktop/scripts/skill-resources.mjs)固定 20 份内置官方技能的 SHA-256（其中 `v0.2.4` 更新了 [C-Pop 抒情](../music_agent_core/skills/cpop-ballad/SKILL.md)和 [K-Pop 电子](../music_agent_core/skills/kpop-electronic/SKILL.md)两份技能）。下方 10 份参考曲风的原始 MIDI 摘要与技能文件摘要用途不同。
+- Fedora Linux CI 验证 Fedora 43 x86_64 RPM 的完整性及包内文件。v0.3 人声运行时的检查覆盖引擎、运行时清单和 `WORLD-LICENSE.txt`。见 [CI 配置](../.github/workflows/ci.yml)。
 
 ## 工程兼容性
 
@@ -17,12 +18,19 @@
 | [软饱和](../contracts/engine-integration/CANDIDATE_MIX.md#软饱和效果与提交验峰) `saturation`（未使用输入增益或并行压缩） | 最低 `0.2.1`（即使处于旁通状态）。`0.2.0` 拒绝打开且不覆盖原文件。 |
 | [输入增益或并行压缩](../contracts/engine-integration/CANDIDATE_MIX.md#输入增益与并行压缩) | 显式写入音轨 `input_trim_db` 或压缩器 `blend` 后最低 `0.2.2`（即使值为 0 dB、全湿或旁通）。其他效果原有的 `blend` 不触发此要求。 |
 | [混音扩展](../contracts/engine-integration/MIX_V025.md) | 保存分组路由、显式混响模式、同链多个 EQ、按槽位绑定的侧链、发送或 Master 增益自动化时最低为 `0.2.5`。仅试听或衰减导出副本不会提高工程版本。 |
+| [音频片段包络和人声精修](USER_MANUAL.md#人声录制与精修) | 保存片段增益及淡化包络、人声音高和时序编辑，或人声降噪和去齿音效果时，按已保存的特性要求 `0.3.0`。 |
 
 Schema 1.0 不支持表中扩展。调音台[效果器编辑](USER_MANUAL.md#效果器和信号流)、[离线 GR 统计](../contracts/engine-integration/CANDIDATE_MIX.md#离线增益衰减)与[混音对比试听](USER_MANUAL.md#ai-混音预览与撤销)均在本地运行。独立 AI 混音不上传音频，[提交前的真峰值校验](../contracts/integration-agent/DESKTOP_EDITS.md#ai-混音优化回执)覆盖全曲及完整自然尾音，要求严格低于 `−0.3 dBTP`。
 
 ## Rust 音频引擎（LGPL-2.1-or-later）
 
 随包引擎由本仓库的 [music_engine](../music_engine/) 构建，许可见 [Cargo.toml](../music_engine/Cargo.toml)。运行时清单按平台记录可执行文件的 SHA-256。
+
+## WORLD 人声精修组件
+
+v0.3 引擎内置上游 [mmorise/World](https://github.com/mmorise/World) 的 WORLD，采用 Modified BSD License。源码随库保存在 `music_engine/vendor/world/`，许可全文为其中的 `LICENSE.txt`。二进制安装包在 `resources/runtime/` 中分发 `WORLD-LICENSE.txt`，运行时清单记录该许可文件的摘要。
+
+WORLD 用于录音室级人声音高和时序校正及渲染，清音辅音直通。人声分析、实时拖动预听、降噪、去齿音及混音同样由经典 DSP 在本机执行，不需要本地神经网络。见[引擎人声处理说明](../music_engine/README.md#vocal-production)。
 
 ## Windows 随包 FFmpeg 与 FFprobe（GPLv3）
 

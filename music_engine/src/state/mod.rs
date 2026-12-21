@@ -20,7 +20,7 @@ use std::{
     ffi::OsStr,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 #[cfg(windows)]
 pub(crate) use windows::audio_snapshot;
@@ -140,6 +140,39 @@ pub fn read_json<T: serde::de::DeserializeOwned>(file: &File, error: &str) -> Re
     serde_json::from_slice(&read_json_bytes(file, error)?).map_err(|_| error.into())
 }
 
+// Read only the raw regions so legacy files retain field presence without
+// materializing a second copy of notes, automation and other project data.
+fn check_legacy_audio_fields(bytes: &[u8]) -> Res<()> {
+    #[derive(serde::Deserialize)]
+    struct Tracks {
+        tracks: Vec<Regions>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Regions {
+        #[serde(default)]
+        audio_regions: Vec<serde_json::Value>,
+    }
+    if let Ok(doc) = serde_json::from_slice::<Tracks>(bytes) {
+        doc.tracks
+            .iter()
+            .flat_map(|track| &track.audio_regions)
+            .try_for_each(AudioRegion::check_legacy_fields)?;
+    }
+    Ok(())
+}
+
+fn has_noise_profile_store(bytes: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Document {
+        master: MasterFields,
+    }
+    #[derive(serde::Deserialize)]
+    struct MasterFields {
+        noise_profiles: Option<serde::de::IgnoredAny>,
+    }
+    serde_json::from_slice::<Document>(bytes).is_ok_and(|doc| doc.master.noise_profiles.is_some())
+}
+
 pub fn read_project(path: &Path, missing: &str) -> Res<Project> {
     let file = regular_file(path).map_err(|_| missing)?;
     let bytes = read_json_bytes(&file, "invalid_project")?;
@@ -157,7 +190,18 @@ pub fn read_project(path: &Path, missing: &str) -> Res<Project> {
         struct Output {
             output_bus: Option<serde_json::Value>,
         }
-        match serde_json::from_slice::<Header>(&bytes) {
+        let header = serde_json::from_slice::<Header>(&bytes);
+        if header.as_ref().is_ok_and(|h| h.schema_version == "1.0") {
+            if let Err(code) = check_legacy_audio_fields(&bytes) {
+                return code;
+            }
+            if let Ok(raw) = serde_json::from_slice(&bytes) {
+                if let Err(code) = check_legacy_vocal_fx(&raw) {
+                    return code;
+                }
+            }
+        }
+        match header {
             Ok(h) if schema(Some(&h.schema_version), "").is_err() => "unsupported_schema_version",
             Ok(h)
                 if serde_json::from_slice::<Routing>(&bytes).is_ok_and(|r| {
@@ -194,11 +238,19 @@ pub fn read_project(path: &Path, missing: &str) -> Res<Project> {
             }
             _ => "invalid_project",
         }
+        .to_owned()
     })?;
+    if project.schema_version == "1.0" && has_noise_profile_store(&bytes) {
+        return err("noise_profiles_require_schema_2");
+    }
+    if project.schema_version == "1.0" && project.tracks.iter().any(|t| !t.audio_regions.is_empty())
+    {
+        check_legacy_audio_fields(&bytes)?;
+    }
     project.validate()?;
     crate::protocol::transactions::verify_stamp(&project)?;
     if project.commit_identity.is_none()
-        && (project.uses_mix_v025()
+        && (project.needs_version_refresh()
             || project.mix_buses.as_ref().is_some_and(|b| {
                 b.get("groups").is_some()
                     || b.get("send_automation").is_some()
@@ -279,6 +331,97 @@ fn c_name(name: &OsStr) -> Res<CString> {
     CString::new(name.as_bytes()).map_err(|_| "invalid_output_path".into())
 }
 
+// A preview may have no session, and recordings live at workspace level too.
+pub fn check_media_output(path: &Path) -> Res<()> {
+    if path.iter().any(|part| {
+        part.to_string_lossy()
+            .trim_end_matches(['.', ' '])
+            .eq_ignore_ascii_case("media")
+    }) {
+        return err("invalid_protected_output");
+    }
+    Ok(())
+}
+
+pub fn publish_vocal_bundle(from: &Path, to: &Path) -> Res<()> {
+    let parent = |path: &Path| {
+        if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+            return err("invalid_output_dir");
+        }
+        path.parent()
+            .ok_or("invalid_output_dir")?
+            .canonicalize()
+            .map_err(|_| "invalid_output_dir".into())
+    };
+    let staging_parent = parent(from)?;
+    let destination_parent = parent(to)?;
+    if staging_parent != destination_parent {
+        return err("invalid_output_dir");
+    }
+    check_media_output(to)?;
+    check_media_output(&staging_parent)?;
+    let staging_name = from
+        .file_name()
+        .filter(|name| name.to_string_lossy().starts_with(".master-vocal-export-"))
+        .ok_or("invalid_output_dir")?;
+    let staging = staging_parent.join(staging_name);
+    if !staging.symlink_metadata().is_ok_and(|m| m.is_dir())
+        || !staging.canonicalize().is_ok_and(|path| path == staging)
+        || !staging
+            .join("manifest.json")
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file())
+    {
+        return err("invalid_output_dir");
+    }
+    let destination = destination_parent.join(to.file_name().ok_or("invalid_output_dir")?);
+    publish_directory(&staging, &destination)
+}
+
+// Never fall back to an ordinary rename: even an empty destination is owned
+// by someone else. Staging remains with the caller on every failure.
+pub fn publish_directory(from: &Path, to: &Path) -> Res<()> {
+    check_media_output(to)?;
+    #[cfg(unix)]
+    let result = {
+        let src = c_name(from.as_os_str())?;
+        let dst = c_name(to.as_os_str())?;
+        #[cfg(target_os = "linux")]
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                src.as_ptr(),
+                libc::AT_FDCWD,
+                dst.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        #[cfg(target_os = "macos")]
+        let rc = unsafe { libc::renamex_np(src.as_ptr(), dst.as_ptr(), libc::RENAME_EXCL) };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let rc = -1;
+        (rc != 0).then(std::io::Error::last_os_error)
+    };
+    #[cfg(windows)]
+    let result = {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+        let wide = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
+        let (src, dst) = (wide(from), wide(to));
+        (unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), 0) } == 0)
+            .then(std::io::Error::last_os_error)
+    };
+    let Some(cause) = result else {
+        return Ok(());
+    };
+    if cause.kind() == std::io::ErrorKind::AlreadyExists || to.symlink_metadata().is_ok() {
+        err("destination_exists")
+    } else {
+        err("atomic_rename_failed")
+    }
+}
+
 #[cfg(unix)]
 pub struct Target {
     parent: File,
@@ -312,6 +455,7 @@ impl Target {
     }
 
     pub fn artifact(path: &Path, protected: &[&Path], create_parent: bool) -> Res<Self> {
+        check_media_output(path)?;
         let reserved = |name: &OsStr| {
             matches!(
                 name.to_str(),
@@ -327,6 +471,7 @@ impl Target {
             return err("invalid_protected_output");
         }
         let (target, identity) = Self::open(path, create_parent)?;
+        check_media_output(&identity)?;
         // Publication uses the opened directory. A final symlink cannot be an output.
         let mut metadata = std::mem::MaybeUninit::<libc::stat>::uninit();
         let result = unsafe {
@@ -359,6 +504,12 @@ impl Target {
             }
         }
         Ok(target)
+    }
+
+    pub fn output_path(&self) -> Res<PathBuf> {
+        Ok(opened_path(&self.parent)
+            .map_err(|_| "invalid_output_path")?
+            .join(OsStr::from_bytes(self.name.as_bytes())))
     }
 
     // Keep the old inode reachable until every bundle member is durable.

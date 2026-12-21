@@ -2,6 +2,20 @@ import { randomUUID } from "node:crypto";
 import type { UnifiedErrorCode } from "./error-codes.ts";
 
 export const TELEMETRY_ENDPOINT = "https://imastermind.cn/_t/music/v1/events";
+// The wire vocabulary is closed. A free-form MM-* string could contain a
+// recording name or identifier even when no extra event fields are projected.
+const diagnosticCodes = new Set<UnifiedErrorCode>([
+  "MM-MODEL-AUTH", "MM-MODEL-PROXY", "MM-MODEL-LIMIT",
+  "MM-MODEL-FIRST-RESPONSE-TIMEOUT", "MM-MODEL-STREAM", "MM-MODEL-OUTPUT-LIMIT",
+  "MM-MODEL-CONTEXT-LIMIT", "MM-MODEL-SERVICE", "MM-MODEL-REQUEST",
+  "MM-ENGINE-UNAVAILABLE", "MM-ENGINE-REVISION", "MM-ENGINE-RECOVERY",
+  "MM-ENGINE-LOCKED-SCOPE", "MM-ENGINE-EXECUTION", "MM-MIX-TRUE-PEAK",
+  "MM-MIX-EDIT-SCOPE", "MM-AMT-CONFIGURATION", "MM-AMT-WEIGHTS",
+  "MM-AMT-INPUT", "MM-AMT-STORAGE", "MM-AMT-TIMEOUT",
+  "MM-AMT-WORKER", "MM-AMT-CANCELLED", "MM-UI-HISTORY-SAVE",
+  "MM-UI-CHAT", "MM-UI-TOOL", "MM-UI-SKILL",
+  "MM-UI-UNKNOWN",
+]);
 const maxPending = 200;
 const maxBatchEvents = 50;
 const maxBatchBytes = 32 * 1024;
@@ -86,7 +100,7 @@ function project(sample: TelemetrySample, appVersion: string) {
     modelFamily: normalizeModelFamily(sample.modelFamily),
   };
   const { unifiedErrorCode, stopReason, continued, workflowKind } = sample;
-  if (typeof unifiedErrorCode === "string" && unifiedErrorCode.length <= 64 && /^MM-[A-Z0-9-]+$/u.test(unifiedErrorCode))
+  if (unifiedErrorCode && diagnosticCodes.has(unifiedErrorCode))
     event.unifiedErrorCode = unifiedErrorCode;
   if (stopReason !== undefined && stopReasons.includes(stopReason)) event.stopReason = stopReason;
   if (typeof continued === "boolean") event.continued = continued;

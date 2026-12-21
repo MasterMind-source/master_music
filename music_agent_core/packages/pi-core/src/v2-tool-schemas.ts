@@ -1,4 +1,7 @@
 import { DELEGATABLE_ARRANGER_STAGES } from "../../music-domain/src/music-memory.ts";
+import {
+  effectIds, noiseProfileIdPattern, vocalEffectIds, vocalFxParameterDescription, vocalFxParameterSpecs,
+} from "../../../../music_integration/mix-wire.ts";
 
 export const V2_MUSIC_TOOL_NAMES = [
   "music_project",
@@ -19,6 +22,64 @@ const MIDI_UUID = { type: "string", pattern: "^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]
 const MIDI_HASH = { type: "string", pattern: "^[a-f0-9]{64}$" };
 
 const REVISE_ID = { type: "string", minLength: 1, pattern: "\\S" };
+
+const SAMPLE_INDEX = { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER };
+const POSITIVE_SAMPLE_INDEX = { ...SAMPLE_INDEX, minimum: 1 };
+const VOCAL_ID = { type: "string", minLength: 1, pattern: String.raw`^(?=.*\S)[^/\\\x00-\x1f]+$` };
+const UNIT_AMOUNT = { type: "number", minimum: 0, maximum: 1 };
+const nullable = (schema: object) => ({ anyOf: [schema, { type: "null" }] });
+const vocalArray = (items: object) => ({ type: "array", maxItems: 2048, items });
+const vocalObject = (properties: Record<string, unknown>, required: string[]) =>
+  ({ type: "object", additionalProperties: false, properties, required });
+const FRAME_FIELDS = { start_frame: SAMPLE_INDEX, end_frame: POSITIVE_SAMPLE_INDEX };
+const FRAME_KEYS = Object.keys(FRAME_FIELDS);
+const FRAME_RANGE = vocalObject(FRAME_FIELDS, FRAME_KEYS);
+const VOCAL_PATCH = {
+  description: "All ranges are half-open absolute native source frames. Sort non-overlapping ranges by start_frame.",
+  oneOf: [
+    vocalObject({
+      op: { const: "set" },
+      scale_root: nullable({ ...SAMPLE_INDEX, maximum: 11 }),
+      scale_mode: nullable({ enum: ["chromatic", "major", "minor", "pentatonic_major", "pentatonic_minor"] }),
+      strength: nullable(UNIT_AMOUNT),
+      stability: nullable(UNIT_AMOUNT),
+      vibrato_preserve: nullable(UNIT_AMOUNT),
+      note_overrides: vocalArray(vocalObject({
+        ...FRAME_FIELDS,
+        pitch_shift_cents: { type: "number", minimum: -1200, maximum: 1200 },
+        target_midi: nullable({ type: "number", minimum: 24, maximum: 108 }),
+        drift_scale: UNIT_AMOUNT,
+        vibrato_scale: { type: "number", minimum: 0, maximum: 2 },
+        gain_db: { type: "number", minimum: -24, maximum: 12 },
+        strength: nullable(UNIT_AMOUNT),
+        bypass: { type: "boolean" },
+      }, FRAME_KEYS)),
+      remove_note_overrides: vocalArray(FRAME_RANGE),
+    }, ["op"]),
+    vocalObject({ op: { const: "warp" }, warp_anchors: {
+      ...vocalArray(vocalObject({ src_frame: SAMPLE_INDEX, dst_frame: SAMPLE_INDEX }, ["src_frame", "dst_frame"])),
+      description: "Empty clears warp. Otherwise both axes must increase from (0,0) to (source_frames,source_frames) with slopes 1/4 to 4.",
+    } }, ["op", "warp_anchors"]),
+    vocalObject({ op: { const: "split" }, split_frames: vocalArray(POSITIVE_SAMPLE_INDEX) }, ["op", "split_frames"]),
+    vocalObject({ op: { const: "merge" }, merge_ranges: vocalArray(FRAME_RANGE) }, ["op", "merge_ranges"]),
+    vocalObject({ op: { const: "reset" }, scope: nullable({ const: "all" }) }, ["op"]),
+    vocalObject({ op: { const: "reset" }, scope: { const: "note_range" }, note_range: FRAME_RANGE }, ["op", "scope", "note_range"]),
+    vocalObject({ op: { const: "reset" }, scope: { const: "note_range" },
+      note_ranges: { ...vocalArray(FRAME_RANGE), minItems: 1 } }, ["op", "scope", "note_ranges"]),
+  ],
+};
+
+const VOCAL_BASE = { session_id: { type: "string", minLength: 1 }, expected_revision: SAMPLE_INDEX,
+  operation_id: { type: "string", minLength: 1 } };
+const vocalBranch = (key: "action" | "mode" | "view", value: string, fields: Record<string, unknown>, required: string[] = []) => ({
+  if: { required: [key], properties: { [key]: { const: value } } },
+  then: { propertyNames: { enum: [key, ...Object.keys(VOCAL_BASE), ...Object.keys(fields)] },
+    properties: { ...VOCAL_BASE, ...fields }, required },
+});
+
+const VOCAL_REVISE_FIELDS = {
+  region_id: VOCAL_ID, expected_source_sha256: MIDI_HASH, source_sha256: MIDI_HASH, patch: VOCAL_PATCH,
+};
 
 // Keep the flat tool surface while limiting options to the actions that consume them.
 const reviseOptionGroups = [
@@ -115,7 +176,7 @@ export const v2ToolDescriptions: Record<V2MusicToolName, string> = {
   music_project:
     "Manage project lifecycle, timeline, checkpoints, and A/B cherry-picking. Actions: create, open, save, close, set_timeline (bpm/numerator/denominator, optional tempo_map and meter_map on empty Lite before creating tracks, first point at beat 0 matching scalars. Omit a map to preserve it, use [] to clear it), checkpoint_save (label), checkpoint_list, checkpoint_restore (checkpoint_id), cherry_pick (checkpoint_id + track_id + optional start_bar/end_bar).",
   music_inspect:
-    "Read-only inspection. Use score_summary for cross-track MIDI occupancy, CC64 tails and timing (optional track_ids and paired bar or beat range, default first 64 beats). Continue using offset=score_summary.next_page, same scope, session_id and expected_revision. Facts only. Use summary (track_name for exact-name matches or track_id), clips (track_id, include_notes=false for geometry), audio_regions, or midi_events for a bounded page of notes, CC, or pitch bend. For midi_events pass track_id, optional clip_id, and an optional half-open bar or beat range. Continue with the same scope, offset=page.next_offset, session_id, and expected_revision=revision. track_detail is the legacy detailed view.",
+    "Read-only inspection. Use score_summary for cross-track MIDI occupancy, CC64 tails and timing (optional track_ids and paired bar or beat range, default first 64 beats). Continue using offset=score_summary.next_page, same scope, session_id and expected_revision. Facts only. Use summary (track_name for exact-name matches or track_id), clips (track_id, include_notes=false for geometry), audio_regions, or midi_events for a bounded page of notes, CC, or pitch bend. For midi_events pass track_id, optional clip_id, and an optional half-open bar or beat range. Continue with the same scope, offset=page.next_offset, session_id, and expected_revision=revision. track_detail is the legacy detailed view. For a Schema 2.0 project with vocal_fx_v1, summary includes profile metadata and noise_profiles returns full profiles. Pass profile_id to read a single profile. Use vocal_edits with optional track_id and region_id to inspect vocal edits and source-to-project timing.",
   music_sound:
     "Manage sound catalog, binding, and preview. Actions: catalog, search (query/tag/format, offset/limit, preset_offset/preset_limit, inspect candidates and fallback, use exact sound_id for replacement), register (sound_id/name/format/path/tags/fallback_sound_id), update, remove, scan (dir/scan_lv2/auto_register), validate, bind (track_id + sound_id + preset_id), preview (sound_id + preset_id + artifact), capabilities (read-only track_id plus optional start_bar/end_bar, or sound_id + preset_id; optional pitch/velocity probes), calibrate (optional track_ids/policy_id/balance_policy/target_rms_dbfs/duration_seconds, advisory only). Lite Sound Packs: pack_import (workspace path to manifest or directory, optional pack_id/name/allow_external_paths), pack_list (optional query/tag), pack_get (pack_id), pack_apply (pack_id, optional track_role_map mapping track IDs to roles, apply_default_mix, expected_revision and operation_id), pack_export (pack_id, optional name/path), pack_delete (pack_id). pack_apply preserves mix and CC by default. apply_default_mix opts into gain/pan, allow_automation into CC channel remapping.",
   music_style:
@@ -123,13 +184,15 @@ export const v2ToolDescriptions: Record<V2MusicToolName, string> = {
   music_arrange:
     "Build and rearrange tracks in place. Outside music_batch, preview_midi reads a task staged_ref and source_sha256. Re-preview after changing track_indexes, timeline_policy (keep, or apply on an empty project) or trim_leading_silence. For import_midi echo these fields, preview_id and expected_revision with a fresh UUID v4 import_id. Retry a lost response with identical arguments. After undo start a new import. For desktop_edit set track_id at the top, edit_action=apply, edit_steps=[{op:clip_notes,clip_id,notes}]. Only send changed notes. Updating requires action=update, note_id, pitch, start (clip source beats), length, velocity inside EACH note. Use action=delete with note_id to remove. For undo/redo send edit_steps=[] and current expected_revision. For relative note velocity on one MIDI track, use adjust_velocity with track_id, zero-based half-open start_bar/end_bar and signed integer velocity_delta. Confirm the track and section before editing. Actions include rearrange_with_style (style_recipe, confirmed source_skeleton, skeleton_confirmed=true, optional allow_lead_swing). Arrangement layers accept learned arranger IDs. Only explicit top-level flags authorize mix writes. apply_soundbox_mix opts into recipe pan, calibrate_band into stem calibration (optional balance_from_bundle_id). allow_effects and allow_automation permit FX and automation changes independently. Master FX require allow_master plus allow_effects and recipe opt-in. References grant no permissions. Always preserve locked Lead exactly unless that explicit flag is authorized. Other actions create tracks, edit MIDI (pitch_bend accepts beat, signed value, optional channel and clip_id, project beats within one clip on clipped tracks), setup blueprints, apply transitions and arranger stages. For copy_section, list the exact track_ids, even for a whole-section copy. Omit replace_target unless the user specified merge (false) or replace (true). If the destination is occupied and no choice was given, ask before editing.",
   music_revise:
-    "Protected local MIDI revision with 7-scope diff verification. Actions: connect_phrase (lengthen only suitable releases in an explicitly connected monophonic phrase, preserve breaths via breath_after onset beats, requires expected_revision and bar or beat range), range_replace (notes/cc/pitch_bend), pitch_bend_curve (undoable, pitch_bend_points with increasing positions from 0 to 1 and signed values -8192 to 8191, optional channel and clip_id, project beats within one clip on clipped tracks), humanize (timing_jitter_beats/velocity_jitter/strum_beats/seed, shared_pocket=true for common onset jitter across tracks), swing (swing_ratio/grid_beats), transpose (semitones/min_pitch/max_pitch/skip_drums), reharmonize (chords/pattern/beats_per_chord/min_pitch/max_pitch/velocity), demud (lift by lift_semitones repeatedly below min_mud_pitch, capped by max_pitch), double_octave (octave_shift/velocity_scale), cc_envelope (controller/start_value/end_value/step_beats/shape, default linear, 2..128 points, last value at last grid point before range end, legacy curve and steps are alternatives to shape and step_beats). Lite undoable flat MIDI and Clip actions: strum (direction, spread_beats or spread_ms, optional velocity_taper), velocity_curve (shape, start_velocity/end_velocity; arch/swell use start as baseline and end as peak, fade_out aliases diminuendo), groove_shift (shift_beats or shift_ms, optional pitches). Always pass track_id and a paired bar, beat, or seconds range.",
+    "Protected local MIDI revision with 7-scope diff verification. Actions: connect_phrase (lengthen only suitable releases in an explicitly connected monophonic phrase, preserve breaths via breath_after onset beats, requires expected_revision and bar or beat range), range_replace (notes/cc/pitch_bend), pitch_bend_curve (undoable, pitch_bend_points with increasing positions from 0 to 1 and signed values -8192 to 8191, optional channel and clip_id, project beats within one clip on clipped tracks), humanize (timing_jitter_beats/velocity_jitter/strum_beats/seed, shared_pocket=true for common onset jitter across tracks), swing (swing_ratio/grid_beats), transpose (semitones/min_pitch/max_pitch/skip_drums), reharmonize (chords/pattern/beats_per_chord/min_pitch/max_pitch/velocity), demud (lift by lift_semitones repeatedly below min_mud_pitch, capped by max_pitch), double_octave (octave_shift/velocity_scale), cc_envelope (controller/start_value/end_value/step_beats/shape, default linear, 2..128 points, last value at last grid point before range end, legacy curve and steps are alternatives to shape and step_beats). Lite undoable flat MIDI and Clip actions: strum (direction, spread_beats or spread_ms, optional velocity_taper), velocity_curve (shape, start_velocity/end_velocity; arch/swell use start as baseline and end as peak, fade_out aliases diminuendo), groove_shift (shift_beats or shift_ms, optional pitches). Always pass track_id and a paired bar, beat, or seconds range for MIDI. For vocal_patch, use only the active non-mix candidate, track_id, region_id, operation_id, expected_revision, expected_source_sha256 from vocal_notes, and patch in native source frames. Call outside music_batch.",
   music_mix:
-    "Change the mix only when the user requests an edit. For advice or hypothetical changes, use the supplied snapshot or inspect. volume_db is an absolute gain; for a relative change, apply the delta to the current gain. gain_db and volume_db are aliases. Track automation in update applies only to MIDI/audio tracks, never to master or master_bus. With mix_v025_bus_auto_v1 use mix_composite for groups, tracks[].output_bus (null unbinds), send_automation and master.gain_automation. Address effect_query, effect_attach, effect_set or effect_remove by node_id (track ID, group:<id>, return:<id>, master) and zero-based slot. Use a fresh operation_id after correcting validation errors. Lite update automation patches only the named gain_db, pan or cc lane (CC keyed by controller and channel). Empty points clears that lane. From the first gain or pan point onward, automation overrides the static setting. Actions: update (track_id + volume_db/pan/mute/solo/effect/automation), apply_style_mix (style_id), mix_composite (tracks, sends, returns, sidechains, master, dsp). Omitted fields stay unchanged. Supplied lists replace the whole scope. track_id accepts a track ID or \"master\". Schema 2.0 with mix_v022_fx_v1 allows track-only input_trim_db (-24..24 dB) and compressor blend (0..1). Use effect.params for update and effects[].parameters for mix_composite. Lite supports multi-parameter effects: eq (hp_freq, lp_freq, and six bands), reverb (blend, room_size, damping, pre_delay_ms), compressor, limiter, delay (time_ms, feedback, hp_freq, lp_freq, ping_pong, blend), saturation (Schema 2.0, Master Music 0.2.1+, drive_db, tone_db, output_db, blend), and stereo chorus (rate_hz, depth_ms, feedback, width, blend).",
+    "Change the mix only when the user requests an edit. For advice or hypothetical changes, use the supplied snapshot or inspect. volume_db is an absolute gain; for a relative change, apply the delta to the current gain. gain_db and volume_db are aliases. Track automation in update applies only to MIDI/audio tracks, never to master or master_bus. With mix_v025_bus_auto_v1 use mix_composite for groups, tracks[].output_bus (null unbinds), send_automation and master.gain_automation. Address effect_query, effect_attach, effect_set or effect_remove by node_id (track ID, group:<id>, return:<id>, master) and zero-based slot. Use a fresh operation_id after correcting validation errors. Lite update automation patches only the named gain_db, pan or cc lane (CC keyed by controller and channel). Empty points clears that lane. From the first gain or pan point onward, automation overrides the static setting. Actions: update (track_id + volume_db/pan/mute/solo/effect/automation), apply_style_mix (style_id), mix_composite (tracks, sends, returns, sidechains, master, dsp). Omitted fields stay unchanged. Supplied lists replace the whole scope. track_id accepts a track ID or \"master\". Schema 2.0 with mix_v022_fx_v1 allows track-only input_trim_db (-24..24 dB) and compressor blend (0..1). Use effect.params for update and effects[].parameters for mix_composite. Lite supports multi-parameter effects: eq (hp_freq, lp_freq, and six bands), reverb (blend, room_size, damping, pre_delay_ms), compressor, limiter, delay (time_ms, feedback, hp_freq, lp_freq, ping_pong, blend), saturation (Schema 2.0, Master Music 0.2.1+, drive_db, tone_db, output_db, blend), and stereo chorus (rate_hz, depth_ms, feedback, width, blend)." +
+    " " + vocalFxParameterDescription +
+    " Put profile_id beside effect_id for noise_reduction. Send null to clear the binding in a set or composite patch. Use audio_learn_noise_profile on the live project with track_id, region_id, start_sample, end_sample and expected_revision. Sample offsets are half-open within the region at project rate. An optional profile_id names the learned profile. Query profiles with music_inspect and view=noise_profiles.",
   music_audition_render:
-    "Control realtime transport audition and export WAV/stems/MIDI. Actions: audition (transport_action: play/pause/stop/seek/loop/status), export_wav/render_wav (artifact + optional range and master_trim_db), render_bundle (directory, source_track_ids and output_targets with track_ids/group_ids, optional master_trim_db), export_stem (track_id + artifact), export_all_stems (directory), export_midi (artifact).",
+    "Control realtime transport audition and export WAV/stems/MIDI. Actions: audition (transport_action: play/pause/stop/seek/loop/status), export_wav/render_wav (artifact + optional range and master_trim_db), render_bundle (directory, source_track_ids and output_targets with track_ids/group_ids, optional master_trim_db), export_stem (track_id + artifact), export_all_stems (directory), export_midi (artifact). For preview_vocal use a non-mix candidate, operation_id, half-open project start_samples/end_samples and optional track_ids and bypass_vocal_edit for A/B. Call outside music_batch.",
   music_analyze:
-    "audio: artifact. audio_transcribe: optional output_artifact MIDI draft or revision-bound project_import into Lite. audio_read: artifact or authorized ref:// reference_path without session_id, outside batch. midi: range, phrase_roles. form_audit: sections(name,start_bar,end_bar), optional WAV artifact, export_meta, thresholds. stem_audit: stopped transport, optional range, section_id, track_ids, balance_policy. Zero-tail audit peaks exclude natural tails and cannot verify a full commit.",
+    "audio: artifact. audio_transcribe: optional output_artifact MIDI draft or revision-bound project_import into Lite. audio_read: artifact or authorized ref:// reference_path without session_id, outside batch. midi: range, phrase_roles. form_audit: sections(name,start_bar,end_bar), optional WAV artifact, export_meta, thresholds. stem_audit: stopped transport, optional range, section_id, track_ids, balance_policy. Zero-tail audit peaks exclude natural tails and cannot verify a full commit. vocal_notes: track_id and region_id, optional native start_frame/end_frame and max_notes (1–64). Continue at next_start_frame. Call outside music_batch.",
   music_batch:
     "Execute multiple music_* tool calls in one round-trip. Pass steps as an array of flat objects {op: \"music_<tool>\", ...toolArgs}.",
 };
@@ -177,6 +240,7 @@ const INPUT_TRIM = {
 };
 const FX_PARAMETERS = {
   type: "object",
+  description: vocalFxParameterDescription,
   properties: {
     blend: { type: "number", minimum: 0, maximum: 1,
       description: "湿声比例。compressor 要求 Schema 2.0 和 mix_v022_fx_v1，0 全干，1 全湿（默认，含 makeup）。" },
@@ -190,14 +254,41 @@ const GAIN = { type: "number", minimum: -120, maximum: 6 };
 const FADER = { gain_db: GAIN, volume_db: GAIN, pan: { type: "number", minimum: -1, maximum: 1 }, mute: { type: "boolean" } };
 const GAIN_POINTS = { type: "array", maxItems: 8192, items: { type: "object", required: ["beat", "value"],
   properties: { beat: { type: "number", minimum: 0 }, value: GAIN, curve: { type: "string", enum: ["linear", "step"] } } } };
-const EFFECT_FIELDS = { effect_id: { type: "string" }, parameters: FX_PARAMETERS, bypassed: { type: "boolean" }, spatial_mode: SPATIAL };
-const EFFECT_CHANGE = { type: "object", required: ["action", "effect_id"], properties: {
+const NOISE_PROFILE_ID = { type: "string", pattern: noiseProfileIdPattern.source };
+const EFFECT_PROFILE_ID = {
+  anyOf: [NOISE_PROFILE_ID, { type: "null" }],
+  description: "Noise reduction only. Bind a learned profile ID, or send null to clear it. Omit on set to keep the binding.",
+};
+const EFFECT_FIELDS = { effect_id: { type: "string", enum: effectIds }, parameters: FX_PARAMETERS,
+  bypassed: { type: "boolean" }, spatial_mode: SPATIAL, profile_id: EFFECT_PROFILE_ID };
+const VOCAL_PARAMETERS = vocalEffectIds.map(effect_id => {
+  const parameters = {
+    type: "object", additionalProperties: false,
+    properties: Object.fromEntries(Object.entries(vocalFxParameterSpecs[effect_id]).map(([key, [minimum, maximum, value]]) =>
+      [key, { type: "number", minimum, maximum, default: value }])),
+  };
+  return {
+    if: { required: ["effect_id"], properties: { effect_id: { const: effect_id } } },
+    then: { properties: { parameters, params: parameters },
+      not: { anyOf: [{ required: ["spatial_mode"] }, { required: ["params", "parameters"] }] } },
+  };
+});
+const EFFECT_PROFILE_RULE = {
+  if: { required: ["profile_id"] },
+  then: {
+    required: ["effect_id"], properties: { effect_id: { const: "noise_reduction" } },
+    not: { required: ["action"], properties: { action: { enum: ["remove", "effect_remove", "effect_query"] } } },
+  },
+};
+const EFFECT_CHANGE = { type: "object", required: ["action", "effect_id"], additionalProperties: false,
+  allOf: [...VOCAL_PARAMETERS, EFFECT_PROFILE_RULE], properties: {
   ...EFFECT_FIELDS, slot: SLOT, action: { type: "string", enum: ["attach", "set", "remove"] },
 } };
 const INSERT_CHAIN = {
   type: "array", description: "完整效果链，按槽位顺序替换。",
-  items: { type: "object", required: ["effect_id"], properties: {
-    ...EFFECT_FIELDS,
+  items: { type: "object", required: ["effect_id"], additionalProperties: false,
+    allOf: [...VOCAL_PARAMETERS, EFFECT_PROFILE_RULE], properties: {
+    ...EFFECT_FIELDS, uri: { type: "string" },
   } },
 };
 
@@ -258,7 +349,8 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
   music_inspect: {
     type: "object",
     properties: {
-      view: { type: "string", enum: ["discover", "summary", "routing", "track_detail", "clips","audio_regions","midi_events","score_summary"] },
+      view: { type: "string", enum: ["discover", "summary", "routing", "track_detail", "clips","audio_regions","midi_events","score_summary","noise_profiles","vocal_edits"] },
+      profile_id: { ...NOISE_PROFILE_ID, description: "With the noise_profiles view, return one profile. Omit to query all profiles." },
       session_id: { type: "string" },
       include_notes: { type: "boolean" },
       include_clips: { type: "boolean", description: "Summary only. Include geometry-only clips in each track row. Defaults to false." },
@@ -278,6 +370,10 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
       end_beat: { type: "number", exclusiveMinimum: 0 },
       operation_id: { type: "string" },
     },
+    allOf: [{
+      if: { required: ["profile_id"] },
+      then: { required: ["view"], properties: { view: { const: "noise_profiles" } } },
+    }, vocalBranch("view", "vocal_edits", { track_id: VOCAL_ID, region_id: VOCAL_ID })],
     additionalProperties: true,
   },
   music_sound: {
@@ -558,9 +654,10 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
     properties: {
       action: {
         type: "string",
-        enum: ["range_replace", "pitch_bend_curve", "connect_phrase", "humanize", "strum", "velocity_curve", "groove_shift", "swing", "transpose", "reharmonize", "demud", "double_octave", "cc_envelope"],
+        enum: ["range_replace", "pitch_bend_curve", "connect_phrase", "humanize", "strum", "velocity_curve", "groove_shift", "swing", "transpose", "reharmonize", "demud", "double_octave", "cc_envelope", "vocal_patch"],
       },
       session_id: REVISE_ID,
+      ...VOCAL_REVISE_FIELDS,
       pitch_bend_points: { type: "array", minItems: 2, maxItems: 128, items: {
         type: "object", required: ["position", "value"], additionalProperties: false,
         properties: { position: { type: "number", minimum: 0, maximum: 1 },
@@ -622,33 +719,45 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
       expected_revision: { type: "integer", minimum: 0 },
       operation_id: REVISE_ID,
     },
-    allOf: [
-      ...reviseOptionGroups.map(([actions, fields]) => ({
-        if: { anyOf: fields.map(field => ({ required: [field] })) },
-        then: { properties: { action: { enum: actions } } },
-      })),
-      { oneOf: ["bar", "beat", "seconds", "sec"].map(unit => ({ required: [`start_${unit}`, `end_${unit}`] })) },
-      ...["bar", "beat", "seconds", "sec"].map(unit => ({
-        if: { anyOf: [{ required: [`start_${unit}`] }, { required: [`end_${unit}`] }] },
-        then: { required: [`start_${unit}`, `end_${unit}`] },
-      })),
-      ...[["shape", "curve"], ["step_beats", "steps"], ["cc", "control_changes"], ["min_pitch", "min_mud_pitch"]]
-        .map(required => ({ not: { required } })),
-      ...[["transpose", "semitones"], ["reharmonize", "chords"], ["pitch_bend_curve", "pitch_bend_points"]]
-        .map(([action, field]) => ({ if: { properties: { action: { const: action } } }, then: { required: [field] } })),
-      { if: { properties: { action: { const: "connect_phrase" } } },
-        then: { required: ["expected_revision"], anyOf: [{ required: ["start_bar"] }, { required: ["start_beat"] }] } },
-      ...[["strum", "spread"], ["groove_shift", "shift"]].map(([action, key]) => ({
-        if: { properties: { action: { const: action } } },
-        then: { oneOf: [{ required: [key + "_ms"] }, { required: [key + "_beats"] }] },
-      })),
-    ],
+    allOf: [{
+      if: { required: ["action"], properties: { action: { const: "vocal_patch" } } },
+      then: {
+        propertyNames: { enum: ["action", "track_id", ...Object.keys(VOCAL_BASE), ...Object.keys(VOCAL_REVISE_FIELDS)] },
+        required: ["track_id", "region_id", "operation_id", "expected_revision", "patch"],
+        // Only tighten shared fields here. The full patch is already validated above.
+        properties: { track_id: VOCAL_ID, expected_revision: SAMPLE_INDEX },
+        anyOf: [{ required: ["expected_source_sha256"] }, { required: ["source_sha256"] }],
+      },
+      else: { not: { anyOf: Object.keys(VOCAL_REVISE_FIELDS).map(key => ({ required: [key] })) },
+        allOf: [
+          ...reviseOptionGroups.map(([actions, fields]) => ({
+            if: { anyOf: fields.map(field => ({ required: [field] })) },
+            then: { properties: { action: { enum: actions } } },
+          })),
+          { oneOf: ["bar", "beat", "seconds", "sec"].map(unit => ({ required: [`start_${unit}`, `end_${unit}`] })) },
+          ...["bar", "beat", "seconds", "sec"].map(unit => ({
+            if: { anyOf: [{ required: [`start_${unit}`] }, { required: [`end_${unit}`] }] },
+            then: { required: [`start_${unit}`, `end_${unit}`] },
+          })),
+          ...[["shape", "curve"], ["step_beats", "steps"], ["cc", "control_changes"], ["min_pitch", "min_mud_pitch"]]
+            .map(required => ({ not: { required } })),
+          ...[["transpose", "semitones"], ["reharmonize", "chords"], ["pitch_bend_curve", "pitch_bend_points"]]
+            .map(([action, field]) => ({ if: { properties: { action: { const: action } } }, then: { required: [field] } })),
+          { if: { properties: { action: { const: "connect_phrase" } } },
+            then: { required: ["expected_revision"], anyOf: [{ required: ["start_bar"] }, { required: ["start_beat"] }] } },
+          ...[["strum", "spread"], ["groove_shift", "shift"]].map(([action, key]) => ({
+            if: { properties: { action: { const: action } } },
+            then: { oneOf: [{ required: [key + "_ms"] }, { required: [key + "_beats"] }] },
+          })),
+        ],
+      },
+    }],
     additionalProperties: false,
   },
   music_mix: {
     type: "object",
     properties: {
-      action: { type: "string", enum: ["update", "apply_style_mix", "mix_composite", "effect_query", "effect_set", "effect_attach", "effect_remove"] },
+      action: { type: "string", enum: ["update", "apply_style_mix", "mix_composite", "effect_query", "effect_set", "effect_attach", "effect_remove", "audio_learn_noise_profile"] },
       node_id: { type: "string" }, slot: SLOT, ...EFFECT_FIELDS, output_bus: OUTPUT_BUS,
       groups: MIX_BUSES, returns: MIX_BUSES,
       send_automation: { type: "array", maxItems: 512, items: { type: "object", required: ["source_id", "bus_id", "points"],
@@ -668,6 +777,11 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
       dsp: { type: "object", properties: { version: { const: 1 } } },
       session_id: { type: "string" },
       track_id: { type: "string" },
+      region_id: { type: "string", pattern: "\\S" },
+      start_sample: { type: "integer", minimum: 0, maximum: Number.MAX_SAFE_INTEGER,
+        description: "Project-rate sample offset within the region, inclusive." },
+      end_sample: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER,
+        description: "Project-rate sample offset within the region, exclusive." },
       style_id: { type: "string" },
       automation: TRACK_LANES,
       input_trim_db: INPUT_TRIM,
@@ -676,28 +790,45 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
       mute: { type: "boolean" },
       solo: { type: "boolean" },
       effect: {
-        type: "object",
-        required: ["action", "effect_id"],
+        ...EFFECT_CHANGE,
         properties: {
-          slot: SLOT, spatial_mode: SPATIAL, bypassed: { type: "boolean" }, parameters: FX_PARAMETERS,
-          action: { type: "string", enum: ["attach", "set", "remove"] },
-          effect_id: { type: "string", enum: ["reverb", "eq", "compressor", "limiter", "delay", "chorus", "ms_width", "saturation"] },
+          ...EFFECT_CHANGE.properties,
           params: {
             ...FX_PARAMETERS,
-            description: "用于 attach 或 set。所有效果器支持 enable 0..1。reverb: blend 0..1, room_size 0.5..1, damping 0..1, pre_delay_ms 0..100。eq 支持 hp_freq 0..2000 Hz、lp_freq 0..20000 Hz。low、band1 到 band4、high 可设 _freq 20..20000 Hz、_q 0.1..20、_type 0..6（低架、峰值、高架、高通、低通、陷波、带通）。low_gain, band1_gain 到 band4_gain, high_gain, master_gain 均为 -20..20 dB。compressor: attack 0.1..100 ms, release 1..2000 ms, ratio 1..20, threshold -60..0 dB, makeup 0..30 dB, detector_hpf_hz 0..2000，blend 0..1（0.2.2+）。saturation 仅限 Schema 2.0，要求 Master Music 0.2.1 或更高版本。drive_db 0..12，tone_db -6..6，output_db -24..12，blend 0..1。ms_width 使用 width 0..2 和 mono_below_hz 0..500。limiter: drive_db 0..18, ceiling_db -12..0, release_ms 5..500。delay（仅 Lite）使用 time_ms 1..2000、feedback 0..0.92、hp_freq 0..2000 Hz、lp_freq 0..20000 Hz、ping_pong 0..1、blend 0..1。滤波频率为 0 时旁通。chorus（仅 Lite）使用 rate_hz 0.05..5 Hz、depth_ms 0.1..10 ms、feedback 0..0.6、width 0..1、blend 0..1。",
+            description: "用于 attach 或 set。旧效果器支持 enable 0..1。reverb: blend 0..1, room_size 0.5..1, damping 0..1, pre_delay_ms 0..100。eq 支持 hp_freq 0..2000 Hz、lp_freq 0..20000 Hz。low、band1 到 band4、high 可设 _freq 20..20000 Hz、_q 0.1..20、_type 0..6（低架、峰值、高架、高通、低通、陷波、带通）。low_gain, band1_gain 到 band4_gain, high_gain, master_gain 均为 -20..20 dB。compressor: attack 0.1..100 ms, release 1..2000 ms, ratio 1..20, threshold -60..0 dB, makeup 0..30 dB, detector_hpf_hz 0..2000，blend 0..1（0.2.2+）。saturation 仅限 Schema 2.0，要求 Master Music 0.2.1 或更高版本。drive_db 0..12，tone_db -6..6，output_db -24..12，blend 0..1。ms_width 使用 width 0..2 和 mono_below_hz 0..500。limiter: drive_db 0..18, ceiling_db -12..0, release_ms 5..500。delay（仅 Lite）使用 time_ms 1..2000、feedback 0..0.92、hp_freq 0..2000 Hz、lp_freq 0..20000 Hz、ping_pong 0..1、blend 0..1。滤波频率为 0 时旁通。chorus（仅 Lite）使用 rate_hz 0.05..5 Hz、depth_ms 0.1..10 ms、feedback 0..0.6、width 0..1、blend 0..1。" + vocalFxParameterDescription,
           },
         },
       },
       expected_revision: { type: "integer", minimum: 0 },
       operation_id: { type: "string" },
     },
+    allOf: [...VOCAL_PARAMETERS, {
+      if: { required: ["action"], properties: { action: { const: "audio_learn_noise_profile" } } },
+      then: {
+        required: ["track_id", "region_id", "start_sample", "end_sample", "expected_revision"],
+        propertyNames: { enum: ["action", "track_id", "region_id", "start_sample", "end_sample",
+          "expected_revision", "profile_id", "session_id", "operation_id"] },
+        properties: { profile_id: NOISE_PROFILE_ID, track_id: { pattern: "\\S" },
+          expected_revision: { maximum: Number.MAX_SAFE_INTEGER } },
+      },
+      else: {
+        if: { required: ["profile_id"] },
+        then: {
+          required: ["action", "effect_id"],
+          properties: { action: { enum: ["effect_attach", "effect_set"] }, effect_id: { const: "noise_reduction" } },
+        },
+        not: { anyOf: [{ required: ["region_id"] }, { required: ["start_sample"] }, { required: ["end_sample"] }] },
+      },
+    }],
     additionalProperties: true,
   },
   music_audition_render: {
     type: "object",
     required: ["action"],
     properties: {
-      action: { type: "string", enum: ["audition", "export_wav", "render_wav", "render_bundle", "export_stem", "export_all_stems", "export_midi"] },
+      action: { type: "string", enum: ["audition", "preview_vocal", "export_wav", "render_wav", "render_bundle", "export_stem", "export_all_stems", "export_midi"] },
+      bypass_vocal_edit: { type: "boolean" },
+      expected_revision: SAMPLE_INDEX,
       source_track_ids: { ...TARGET_IDS, minItems: 1 },
       track_ids: { anyOf: [TARGET_IDS, { const: "all" }] },
       output_targets: { type: "object", properties: { track_ids: TARGET_IDS, group_ids: TARGET_IDS } },
@@ -720,13 +851,22 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
       position_samples: { type: "number", minimum: 0 },
       operation_id: { type: "string" },
     },
+    allOf: [vocalBranch("action", "preview_vocal", {
+      operation_id: REVISE_ID, start_samples: SAMPLE_INDEX, end_samples: POSITIVE_SAMPLE_INDEX,
+      track_ids: { type: "array", items: VOCAL_ID, minItems: 1, uniqueItems: true },
+      bypass_vocal_edit: { type: "boolean" },
+    }, ["operation_id", "start_samples", "end_samples"])],
     additionalProperties: true,
   },
   music_analyze: {
     type: "object",
     properties: {
-      mode: { type: "string", enum: ["audio", "audio_read", "audio_transcribe", "midi", "style_profile", "form_audit", "stem_audit"] },
+      mode: { type: "string", enum: ["audio", "audio_read", "audio_transcribe", "midi", "style_profile", "form_audit", "stem_audit", "vocal_notes"] },
       session_id: { type: "string" },
+      expected_revision: SAMPLE_INDEX,
+      region_id: VOCAL_ID,
+      ...FRAME_FIELDS,
+      max_notes: { ...POSITIVE_SAMPLE_INDEX, maximum: 64 },
       artifact: { type: "string" },
       reference_path: { type: "string" },
       ...audioAnalysisFields,
@@ -776,7 +916,9 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
     }, {
       if: { required: ["project_import"] },
       then: { required: ["mode"], properties: { mode: { const: "audio_transcribe" } } },
-    }],
+    }, vocalBranch("mode", "vocal_notes", {
+      track_id: VOCAL_ID, region_id: VOCAL_ID, ...FRAME_FIELDS, max_notes: { ...POSITIVE_SAMPLE_INDEX, maximum: 64 },
+    }, ["track_id", "region_id"])],
     additionalProperties: true,
   },
   music_batch: {

@@ -137,6 +137,13 @@ def verify_dom(file, required):
     if file.name == "04-model-test.dom.json":
         require(fields.get("Model ID") == "gpt-5.4"
                 and any(node.get("value") == "high" for node in data["dom"]), "missing reasoning effort")
+    if file.name == "11-export.dom.json":
+        controls = [(dict(node["attributes"]), "".join(node["text"]).strip()) for node in data["dom"]]
+        toggles = [(attrs, label) for attrs, label in controls if attrs.get("data-testid") == "vocal-export-toggle"]
+        require(len(toggles) == 1 and toggles[0][0].get("aria-expanded") == "false"
+                and toggles[0][1] == "多形态成品交付", "export overview must show the collapsed delivery control")
+        require(all(attrs.get("data-testid") != "vocal-export-panel" for attrs, _ in controls),
+                "export overview must keep the vocal delivery panel closed")
     if file.name == "15-telemetry.dom.json":
         toggles = [node for node in data["dom"] if dict(node["attributes"]).get("data-testid") == "telemetry-toggle"]
         require(len(toggles) == 1 and toggles[0].get("checked") is False,

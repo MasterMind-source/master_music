@@ -672,22 +672,25 @@ test("chat exposes measured headroom and final WAV, MP3, FLAC and AAC are indepe
     await assert.rejects(task.exportFiles("wav", root, 0, 5, undefined, undefined, undefined, undefined, undefined,
       undefined, trim), /invalid_master_trim_db/);
   const { TruePeakMeter } = await import("../../music_integration/packages/core/true-peak.ts");
+  assert.ok(Math.abs(outcome.suggested_master_trim_db + 0.4 + outcome.true_peak_dbtp) < 1e-6);
+  const published = async () => (await fs.readdir(root)).filter(name => /^(Master Music|\.master-export-)/.test(name)).sort();
   for (const format of ["wav", "mp3", "flac", "m4a"]) {
-    const result = await task.exportFiles(format, root, 0, 5);
-    const delivered = path.join(root, result.folder, "混音." + format);
-    const pcm = require("node:child_process").execFileSync("ffmpeg", ["-v", "error", "-nostdin", "-i", delivered,
-      "-map", "0:a:0", "-f", "f32le", "-"], { maxBuffer: 8 * 1024 * 1024 });
-    const meter = new TruePeakMeter(48000);
-    for (let i = 0; i < pcm.length; i += 8) meter.add(pcm.readFloatLE(i), pcm.readFloatLE(i + 4));
-    assert.equal(result.true_peak_dbtp, meter.finish().true_peak_dbtp);
-    assert.equal(result.true_peak_warning, "master_clipping");
-    assert.ok(Math.abs(result.suggested_master_trim_db + 0.4 + result.true_peak_dbtp) < 1e-6);
-    if (format === "wav") assert.ok(Math.abs(result.true_peak_dbtp - outcome.true_peak_dbtp) < 1e-6);
-    if (format === "flac") assert.ok(result.true_peak_dbtp < outcome.true_peak_dbtp - 1);
+    const prior = await published();
+    await assert.rejects(task.exportFiles(format, root, 0, 5), error => {
+      assert.equal(error.code, "true_peak_rejected");
+      assert.equal(error.details.reason, "true_peak_exceeded");
+      assert.ok(error.details.true_peak_dbtp >= -0.3);
+      if (format === "wav") assert.ok(Math.abs(error.details.true_peak_dbtp - outcome.true_peak_dbtp) < 1e-6);
+      return true;
+    });
+    assert.deepEqual(await published(), prior);
     const safe = await task.exportFiles(format, root, 0, 5, undefined, undefined, undefined, undefined, undefined,
-      undefined, result.suggested_master_trim_db);
-    assert.ok(safe.master_trim_db <= result.suggested_master_trim_db);
-    assert.notEqual(safe.folder, result.folder);
+      undefined, outcome.suggested_master_trim_db);
+    assert.ok(safe.master_trim_db <= outcome.suggested_master_trim_db);
+    const manifest = JSON.parse(await fs.readFile(path.join(root, safe.folder, "manifest.json"), "utf8"));
+    assert.deepEqual(manifest.peak_gate, safe.peak_gate);
+    assert.ok(manifest.peak_gate.true_peak_dbtp < -0.3);
+    assert.equal(manifest.files[0].true_peak_dbtp, safe.true_peak_dbtp);
     assert.equal(safe.true_peak_warning, undefined);
     const copy = require("node:child_process").execFileSync("ffmpeg", ["-v", "error", "-nostdin", "-i",
       path.join(root, safe.folder, "混音." + format), "-map", "0:a:0", "-f", "f32le", "-"], { maxBuffer: 8 * 1024 * 1024 });
@@ -695,7 +698,7 @@ test("chat exposes measured headroom and final WAV, MP3, FLAC and AAC are indepe
     for (let i = 0; i < copy.length; i += 8) checked.add(copy.readFloatLE(i), copy.readFloatLE(i + 4));
     assert.equal(safe.true_peak_dbtp, checked.finish().true_peak_dbtp);
     assert.ok(safe.true_peak_dbtp < -0.3);
-    t.diagnostic(format + " " + result.true_peak_dbtp.toFixed(4) + " → " + safe.true_peak_dbtp.toFixed(4) + " dBTP");
+    t.diagnostic(format + " " + outcome.true_peak_dbtp.toFixed(4) + " → " + safe.true_peak_dbtp.toFixed(4) + " dBTP");
   }
   assert.deepEqual(await disk(), before);
   assert.deepEqual(await task.summary(), unchanged);

@@ -62,7 +62,7 @@ test("desktop exports ordered subsets and keeps concurrent jobs, project and aud
   assert.equal(quiet.readUInt32LE(40), 96000 * 8);
   assert.ok(quiet.subarray(44).every(byte => byte === 0));
   assert.deepEqual(await content(root, audible, "混音.wav"), Buffer.from(preview));
-  assert.deepEqual((await readdir(path.join(root, stems.folder))).sort(), ["01 Lead.wav", "02 Bass.wav"]);
+  assert.deepEqual((await readdir(path.join(root, stems.folder))).sort(), ["01 Lead.wav", "02 Bass.wav", "manifest.json"]);
   assert.ok((await content(root, stems, "01 Lead.wav")).subarray(44).some(byte => byte !== 0));
   const manifest = JSON.parse(await content(root, daw, "交接清单.json"));
   assert.match(manifest.note, /非线性 Master/);
@@ -98,7 +98,7 @@ test("portable MP3 uses the selected mix at 48 kHz stereo 320 kbps, then removes
   await task.appendNote(lead, 60, 0, 1, 72, (await task.summary()).revision);
   const out = await task.exportFiles("mp3", root, 0, 1, [lead]);
   const directory = path.join(root, out.folder);
-  assert.deepEqual(await readdir(directory), ["混音.mp3"]);
+  assert.deepEqual((await readdir(directory)).sort(), ["manifest.json", "混音.mp3"]);
   const result = JSON.parse(execFileSync("ffprobe", ["-v", "error", "-show_streams", "-of", "json",
     path.join(directory, "混音.mp3")], { encoding: "utf8" }));
   const { codec_name, sample_rate, channels, bit_rate } = result.streams[0];
@@ -254,7 +254,7 @@ test("decoded intersample peaks override a quiet source and a broken decode publ
     assert.ok(args.includes("pcm_f32le"));
     if (broken) return "process.stdout.write(Buffer.alloc(3))";
     return `
-      const frames = Buffer.alloc(16 * 8);
+      const frames = Buffer.alloc(96000 * 8); // Full bar at 120 BPM, so the peak is tested before publication.
       for (let i = 0; i < 4; i++) frames.writeFloatLE(0.9, 6 * 8 + i * 4);
       process.stdout.write(frames.subarray(0, 51));
       setTimeout(() => process.stdout.write(frames.subarray(51)), 10);
@@ -262,13 +262,15 @@ test("decoded intersample peaks override a quiet source and a broken decode publ
   });
   await task.addAudio("silence");
   const before = await task.summary();
-  const first = await task.exportFiles("mp3", root, 0, 1);
-  assert.equal(first.true_peak_warning, "master_clipping");
-  assert.ok(first.true_peak_dbtp > 1 && first.suggested_master_trim_db < -1.4);
-  assert.equal((await content(root, first, "混音.mp3")).toString(), "encoded");
+  await assert.rejects(task.exportFiles("mp3", root, 0, 1), error => {
+    assert.equal(error.code, "true_peak_rejected");
+    assert.equal(error.details.reason, "true_peak_exceeded");
+    assert.ok(error.details.true_peak_dbtp > 1);
+    return true;
+  });
   broken = true;
   await assert.rejects(task.exportFiles("mp3", root, 0, 1), { code: "export_meter_failed" });
-  assert.deepEqual((await readdir(root)).filter(name => /^(Master Music|\.master-export-)/.test(name)), [first.folder]);
+  assert.deepEqual((await readdir(root)).filter(name => /^(Master Music|\.master-export-)/.test(name)), []);
   assert.deepEqual(await task.summary(), before);
   await assertClean(root);
 });

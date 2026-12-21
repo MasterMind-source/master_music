@@ -4,9 +4,11 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 mod acoustic;
 mod chorus;
+pub mod deesser;
 mod delay;
 mod filters;
 mod limiter;
+pub mod noise_reduction;
 mod plate;
 mod reverb;
 mod saturation;
@@ -24,6 +26,12 @@ pub struct Effect {
         deserialize_with = "mode_string"
     )]
     pub spatial_mode: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "mode_string"
+    )]
+    pub profile_id: Option<String>,
 }
 fn mode_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     String::deserialize(d).map(Some)
@@ -35,6 +43,10 @@ pub fn canonical(id: &str) -> &str {
         id
     }
 }
+pub fn is_vocal_effect(id: &str) -> bool {
+    matches!(id, "noise_reduction" | "deesser")
+}
+
 pub fn specs(id: &str) -> Res<Vec<(&'static str, f64, f64, f64)>> {
     Ok(match canonical(id) {
         "eq" => vec![
@@ -99,6 +111,14 @@ pub fn specs(id: &str) -> Res<Vec<(&'static str, f64, f64, f64)>> {
             ("ceiling_db", -12., 0., -1.),
             ("release_ms", 5., 500., 60.),
         ],
+        "noise_reduction" => noise_reduction::SPECS.to_vec(),
+        "deesser" => vec![
+            ("frequency_hz", 4000., 10000., 6800.),
+            ("threshold_db", -48., 0., -24.),
+            ("max_reduction_db", 0., 24., 8.),
+            ("ratio", 1.5, 12., 4.),
+            ("mix", 0., 1., 1.),
+        ],
         _ => return err("effect_id_invalid"),
     })
 }
@@ -113,13 +133,15 @@ impl Effect {
             effect_id: id.into(),
             uri: match id {
                 "compressor" => "urn:ardour:a-comp".into(),
-                "ms_width" | "chorus" | "delay" | "limiter" | "saturation" => {
+                "ms_width" | "chorus" | "delay" | "limiter" | "saturation" | "noise_reduction"
+                | "deesser" => {
                     format!("urn:music-engine:{id}")
                 }
                 _ => format!("urn:ardour:a-{id}"),
             },
             bypassed: false,
             spatial_mode: None,
+            profile_id: None,
             parameters,
         })
     }
@@ -171,7 +193,7 @@ impl Effect {
             m.keys().all(|k| {
                 matches!(
                     k.as_str(),
-                    "effect_id" | "uri" | "bypassed" | "parameters" | "spatial_mode"
+                    "effect_id" | "uri" | "bypassed" | "parameters" | "spatial_mode" | "profile_id"
                 )
             })
         }) {
@@ -189,6 +211,16 @@ impl Effect {
         Ok(e)
     }
     pub fn patch(&mut self, v: &Value) -> Res<()> {
+        if let Some(id) = v.get("profile_id") {
+            if self.effect_id != "noise_reduction" {
+                return err("effect_parameter_invalid");
+            }
+            self.profile_id = if id.is_null() {
+                None
+            } else {
+                Some(noise_profile_id(id)?.to_owned())
+            };
+        }
         if let Some(mode) = v.get("spatial_mode") {
             self.spatial_mode = Some(mode.as_str().ok_or("effect_parameter_invalid")?.to_owned());
             self.validate_mode()?;
@@ -215,6 +247,11 @@ impl Effect {
     }
     pub fn validate(&self) -> Res<()> {
         self.validate_mode()?;
+        if let Some(id) = &self.profile_id {
+            if self.effect_id != "noise_reduction" || !valid_noise_profile_id(id) {
+                return err("effect_parameter_invalid");
+            }
+        }
         let mut e = Self::new(&self.effect_id)?;
         if self.uri != e.uri
             || e.parameters.keys().any(|key| {
@@ -235,11 +272,25 @@ impl Effect {
         }
         Ok(())
     }
+
+    pub fn latency_samples(&self, rate: u32) -> usize {
+        if !active(self) {
+            return 0;
+        }
+        match self.effect_id.as_str() {
+            "noise_reduction" => noise_reduction::latency_samples(rate),
+            "saturation" if insert(self) => saturation::LATENCY,
+            "limiter" => limiter_latency(rate),
+            _ => 0,
+        }
+    }
 }
 pub fn validate_chain(chain: &[Effect], modern: bool) -> Res<()> {
     let mut ids = HashSet::new();
     for e in chain {
-        if !modern && e.spatial_mode.is_some() {
+        if !modern
+            && (e.spatial_mode.is_some() || e.profile_id.is_some() || is_vocal_effect(&e.effect_id))
+        {
             return err("effect_requires_schema_2");
         }
         e.validate()?;
@@ -254,7 +305,10 @@ pub fn validate_chain(chain: &[Effect], modern: bool) -> Res<()> {
 pub const MAX_STATE_BYTES: usize = 128 * 1024 * 1024;
 
 fn active(e: &Effect) -> bool {
-    !e.bypassed && e.parameters["enable"] >= 0.5
+    !e.bypassed
+        && e.parameters
+            .get("enable")
+            .is_none_or(|&enable| enable >= 0.5)
 }
 
 pub fn work_weight(chain: &[Effect], rate: u32) -> usize {
@@ -274,6 +328,9 @@ pub fn work_weight(chain: &[Effect], rate: u32) -> usize {
                 )
             }
             "chorus" if e.parameters["blend"] > 0. => 3,
+            // Two FFTs every N/4 frames plus per-bin MMSE and overlap-add.
+            "noise_reduction" => 16 + 2 * noise_reduction::latency_samples(rate).ilog2() as usize,
+            "deesser" if insert(e) => 8,
             _ => 0,
         })
         .sum()
@@ -296,24 +353,22 @@ fn insert(e: &Effect) -> bool {
         && match e.effect_id.as_str() {
             "limiter" => false,
             "chorus" | "delay" | "saturation" => e.parameters["blend"] > 0.,
+            "deesser" => e.parameters["mix"] > 0. && e.parameters["max_reduction_db"] > 0.,
             _ => true,
         }
 }
 
 // The output limiter always follows the fader regardless of its slot.
 // Compressor keys, in contrast, see only preceding inserts.
-pub fn insert_latency(chain: &[Effect]) -> usize {
+pub fn insert_latency(chain: &[Effect], rate: u32) -> usize {
     chain
         .iter()
         .filter(|e| insert(e))
-        .map(|e| match e.effect_id.as_str() {
-            "saturation" => saturation::LATENCY,
-            _ => 0,
-        })
+        .map(|e| e.latency_samples(rate))
         .sum()
 }
 pub fn latency(chain: &[Effect], rate: u32) -> usize {
-    insert_latency(chain) + limiter_count(chain) * limiter_latency(rate)
+    insert_latency(chain, rate) + limiter_count(chain) * limiter_latency(rate)
 }
 fn limiter_count(chain: &[Effect]) -> usize {
     chain
@@ -326,6 +381,18 @@ fn limiter_latency(rate: u32) -> usize {
 }
 pub fn modern_tail(chain: &[Effect], rate: u32) -> usize {
     tail_frames(chain, rate)
+        + chain
+            .iter()
+            .filter(|e| insert(e))
+            .map(|e| match e.effect_id.as_str() {
+                // Spectral gain can spread a transient within its FFT window.
+                // This tail is in addition to the latency drain.
+                "noise_reduction" if e.parameters["mix"] > 0. => e.latency_samples(rate) - 1,
+                // The split-band filter can ring after the input ends.
+                "deesser" => (rate as usize).div_ceil(50),
+                _ => 0,
+            })
+            .sum::<usize>()
         + chain
             .iter()
             .filter(|e| e.effect_id == "saturation" && insert(e))
@@ -372,6 +439,14 @@ fn memory(chain: &[Effect], rate: u32, modern: bool) -> usize {
                     "reverb" => reverb::heap_bytes(e, rate),
                     "chorus" => chorus::heap_bytes(rate),
                     "delay" => delay::heap_bytes(e, rate),
+                    "noise_reduction" => {
+                        // Per-instance bound for both FFT plans and scratch, window,
+                        // spectrum, stereo input/key, complex OLA and bin history.
+                        size_of::<noise_reduction::NoiseReduction>()
+                            + e.latency_samples(rate) * 256
+                            + 4096
+                    }
+                    "deesser" => size_of::<deesser::DeEsser>(),
                     _ => 0,
                 };
                 heap + size_of::<Processor>()
@@ -413,6 +488,8 @@ impl GainReduction {
 
 enum Processor {
     Saturation(Box<saturation::Saturation>),
+    NoiseReduction(Box<noise_reduction::NoiseReduction>, DelayLine),
+    DeEsser(Box<deesser::DeEsser>),
     Plate(Box<plate::Plate>),
     Acoustic(Box<acoustic::Space>),
     Width(f64, Option<filters::Biquad>),
@@ -422,6 +499,28 @@ enum Processor {
     Delay(delay::Delay),
     Compressor(usize, Compressor),
 }
+
+pub(in crate::dsp) struct DelayLine {
+    buf: Vec<[f32; 2]>,
+    pos: usize,
+}
+impl DelayLine {
+    pub fn new(len: usize) -> Self {
+        Self {
+            buf: vec![[0.; 2]; len],
+            pos: 0,
+        }
+    }
+    pub fn step(&mut self, x: [f32; 2]) -> [f32; 2] {
+        if self.buf.is_empty() {
+            return x;
+        }
+        let y = std::mem::replace(&mut self.buf[self.pos], x);
+        self.pos = (self.pos + 1) % self.buf.len();
+        y
+    }
+}
+
 pub struct Detector {
     pub slot: Option<usize>,
     pub block: Vec<[f32; 2]>,
@@ -437,6 +536,14 @@ impl Chain {
         Self::build(chain, rate, false)
     }
     pub fn build(chain: &[Effect], rate: u32, modern: bool) -> Self {
+        Self::build_with_profile(chain, rate, modern, None)
+    }
+    pub fn build_with_profile(
+        chain: &[Effect],
+        rate: u32,
+        modern: bool,
+        profile: Option<(&noise_reduction::NoiseProfile, &str)>,
+    ) -> Self {
         let mut output_limiters = Vec::with_capacity(limiter_count(chain));
         output_limiters.extend(
             chain
@@ -461,6 +568,34 @@ impl Chain {
                     "saturation" => Some(Processor::Saturation(Box::new(
                         saturation::Saturation::new(e, rate),
                     ))),
+                    "noise_reduction" if modern => {
+                        let p = &e.parameters;
+                        let params = noise_reduction::NoiseReductionParams {
+                            reduction_db: p["reduction_db"],
+                            sensitivity: p["sensitivity"],
+                            smoothing: p["smoothing"],
+                            mix: p["mix"],
+                        };
+                        let profile =
+                            profile.filter(|(p, digest)| p.validate_for(rate, digest).is_ok());
+                        let fx = noise_reduction::NoiseReduction::new(rate, params, profile)
+                            .expect("validated noise reduction parameters and sample rate");
+                        let key_delay = DelayLine::new(fx.latency_samples());
+                        Some(Processor::NoiseReduction(Box::new(fx), key_delay))
+                    }
+                    "deesser" if modern => {
+                        let p = &e.parameters;
+                        let params = deesser::DeEsserParams {
+                            frequency_hz: p["frequency_hz"],
+                            threshold_db: p["threshold_db"],
+                            max_reduction_db: p["max_reduction_db"],
+                            ratio: p["ratio"],
+                            mix: p["mix"],
+                        };
+                        Some(Processor::DeEsser(Box::new(deesser::DeEsser::new(
+                            params, rate,
+                        ))))
+                    }
                     "eq" => Some(Processor::Eq(filters::Eq::new(e, rate))),
                     "reverb" if modern && e.acoustic() => {
                         Some(Processor::Acoustic(Box::new(acoustic::Space::new(e, rate))))
@@ -493,6 +628,7 @@ impl Chain {
         for processor in &mut self.effects {
             match processor {
                 Processor::Saturation(_) => delay += saturation::LATENCY,
+                Processor::NoiseReduction(fx, _) => delay += fx.latency_samples(),
                 Processor::Compressor(_, c) => c.gr.window = start + delay..end + delay,
                 _ => {}
             }
@@ -559,6 +695,15 @@ impl Chain {
                         fx.delay_key(&mut k.block[..samples.len()]);
                     }
                 }
+                Processor::NoiseReduction(fx, delay) => {
+                    fx.process(samples);
+                    if let Some(k) = keys.first_mut().filter(|k| k.slot.is_none()) {
+                        for frame in &mut k.block[..samples.len()] {
+                            *frame = delay.step(*frame);
+                        }
+                    }
+                }
+                Processor::DeEsser(fx) => fx.process(samples),
                 Processor::Acoustic(space) => space.process(samples),
                 Processor::Plate(plate) => plate.process(samples),
                 Processor::Width(width, highpass) => {
@@ -702,6 +847,44 @@ mod tests {
         chain.process(samples).unwrap();
         chain.limit_output(samples).unwrap();
     }
+    #[test]
+    fn vocal_fx_aligns_noise_reduction_whole_node_and_slot_detectors() {
+        let rate = 48_000;
+        let mut noise = Effect::new("noise_reduction").unwrap();
+        noise.set("mix", 0.).unwrap();
+        let mut comp = Effect::new("compressor").unwrap();
+        comp.set("threshold", -30.).unwrap();
+        comp.set("attack", 0.1).unwrap();
+        comp.set("release", 10.).unwrap();
+        let delay = noise.latency_samples(rate);
+        let chain = [noise, comp];
+        let input = vec![[0.1; 2]; 3500];
+        let mut key = vec![[0.; 2]; input.len()];
+        key[300..800].fill([0.8; 2]);
+        let mut shifted = vec![[0.; 2]; input.len()];
+        shifted[delay..].copy_from_slice(&key[..input.len() - delay]);
+        let render = |slot, block: Vec<[f32; 2]>| {
+            let mut out = input.clone();
+            let mut fx = Chain::build(&chain, rate, true);
+            for (samples, block) in out.chunks_mut(271).zip(block.chunks(271)) {
+                fx.keyed(
+                    samples,
+                    &mut [Detector {
+                        slot,
+                        block: block.to_vec(),
+                    }],
+                )
+                .unwrap();
+            }
+            out
+        };
+        let whole_node = render(None, key);
+        assert_eq!(whole_node, render(Some(1), shifted));
+        assert!(whole_node[delay + 700][0] < 0.05);
+        assert!(modern_state_bytes(&chain, rate) > modern_state_bytes(&chain[1..], rate));
+        assert!(work_weight(&chain, rate) > work_weight(&chain[1..], rate));
+    }
+
     #[test]
     fn optional_compressor_blend_is_finite_and_latency_free() {
         let mut comp = Effect::new("compressor").unwrap();

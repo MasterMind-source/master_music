@@ -1,5 +1,5 @@
 import { lockGuidance } from "./lock-guidance";
-import { describeError } from "./error-codes";
+import { describeError, isMixErrorCode, recordingErrorCode } from "./error-codes";
 import { projectBars } from "./transport";
 import { SongBar } from "./song-bar";
 import { useMixOptimization } from "./mix-optimization";
@@ -12,7 +12,7 @@ import { BlueprintModal } from "./blueprint-modal";
 import {
   blueprintEntries,
   blueprintFields,
-  compileBlueprintPrompt, explicitStyleIntent, requestsReference, styleFeatures, type StyleFeature,
+  compileBlueprintPrompt, explicitStyleIntent, requestsReference, styleFeatures, vocalRetuneOption, type StyleFeature,
   type CreationMode,
   type ModelPick,
 } from "./composer-options";
@@ -20,20 +20,21 @@ import type { SettingsTab } from "./resource-settings";
 import { SkillPopover } from "./skill-popover";
 import { ambiguousTracks, gainTarget, isSelectedGainTarget } from "./chat-verification";
 import { ModelSettings } from "./model-settings";
-import { Arranger } from "./arranger";
-import { VersionHistory, conversationLabel, projectTitle, type VersionTarget } from "./version-history";
+import { Arranger, type VocalEditTarget } from "./arranger";
+import type { VocalEditorCallbacks } from "./vocal-editor-model";
+import { VersionHistory, conversationLabel, projectTitle, versionError, type VersionTarget } from "./version-history";
 import { removeAuditionNotes } from "./audition-notes";
 import { SoundBrowser } from "./sound-browser";
-import type { StyleGuidance, StyleRequest, LockConflict, Track, Summary, SyncState, ChatToolEvent, LegacySkill, SkillSummary } from "./desktop-types";
+import type { StyleGuidance, StyleRequest, LockConflict, Track, Summary, SyncState, ChatToolEvent, LegacySkill, SkillSummary, VocalRetuneCard, VocalRetuneTarget, VocalCandidatePreviewResult } from "./desktop-types";
 import type { ChatFailure, ChatSettlement, EditorSelection, TimelineLocation, TurnActivity, TurnSkillRef } from "./sync-types";
 import { resolveReplyStyle } from "./reply-styles";
 import { Markdown } from "./markdown";
 import { ActivityDetails, restoreActivity, type Activity } from "./turn-activity";
 import {
-  currentGuidance, styleRequestFor, canRestoreBlueprint, migrateBlueprint, restoreBlueprint, settleBlueprint,
+  currentGuidance, styleRequestFor, canRestoreBlueprint, migrateBlueprint, restoreBlueprint, settleBlueprint, vocalRetuneDraft,
   type BlueprintSubmission, type QueuedMessage, type SavedTask, type Task,
 } from "./workspace-task";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import "./themes.css";
 import "./workbench.css";
@@ -178,6 +179,131 @@ function reconcileTurn(task: Task, state: SyncState): Task {
   return next;
 }
 
+function vocalCandidateError(error: unknown) {
+  const message = error instanceof Error ? error.message : String(error);
+  const localized = message.match(/\bMM-(?:VOCAL-[A-Z-]+|MIX-TRUE-PEAK)\b[^\n]*/u)?.[0];
+  if (localized) return localized;
+  if (/stale_candidate_revision|invalid_txn_id|stale_expected_revision/u.test(message)) return "修音候选已过期，请重新生成。";
+  return message.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/u, "");
+}
+
+function VocalRetuneComparison({ taskId, card, blocked, onOpen }: {
+  taskId: string;
+  card: VocalRetuneCard;
+  blocked: boolean;
+  onOpen: (target: VocalRetuneTarget, card: VocalRetuneCard) => void;
+}) {
+  const { txn_id, candidate_revision, state } = card;
+  const pending = state === "pending";
+  const [targetIndex, setTargetIndex] = useState(0);
+  const target = card.targets[targetIndex];
+  const [side, setSide] = useState<"original" | "retuned">("retuned");
+  const [pair, setPair] = useState<{ original: VocalCandidatePreviewResult; retuned: VocalCandidatePreviewResult }>();
+  const [attempt, setAttempt] = useState(0);
+  const [previewError, setPreviewError] = useState("");
+  const [actionError, setActionError] = useState("");
+  const [action, setAction] = useState<"apply" | "discard">();
+  const originalPlayer = useRef<HTMLAudioElement>(null);
+  const retunedPlayer = useRef<HTMLAudioElement>(null);
+  const preview = window.desktop.previewVocal;
+  const { track_id, start_samples, end_samples } = target;
+  useEffect(() => {
+    if (!pending || !preview) return;
+    let active = true;
+    setPair(undefined);
+    setPreviewError("");
+    const request = { txn_id, candidate_revision, track_ids: [track_id], start_samples, end_samples };
+    void (async () => {
+      const retuned = await preview(taskId, { ...request, bypass_vocal_edit: false });
+      if (!active) return;
+      const original = await preview(taskId, { ...request, bypass_vocal_edit: true });
+      if (!active) return;
+      if (original.start_samples !== retuned.start_samples || original.end_samples !== retuned.end_samples ||
+          original.sample_rate !== retuned.sample_rate || original.preview_generation !== retuned.preview_generation)
+        throw Error("无法对齐原声与修音的试听区间。");
+      setPair({ original, retuned });
+    })().catch(error => { if (active) setPreviewError(vocalCandidateError(error)); });
+    return () => { active = false; };
+  }, [attempt, candidate_revision, end_samples, pending, preview, start_samples, taskId, track_id, txn_id]);
+
+  function pause() {
+    originalPlayer.current?.pause();
+    retunedPlayer.current?.pause();
+  }
+
+  function switchSide(next: typeof side) {
+    if (!pair) return;
+    const from = side === "original" ? originalPlayer.current : retunedPlayer.current;
+    const to = next === "original" ? originalPlayer.current : retunedPlayer.current;
+    if (!from || !to) return;
+    const sameSide = from === to;
+    const playing = !from.paused && !from.ended;
+    if (sameSide && playing) { from.pause(); return; }
+    if (!sameSide) {
+      const time = from.currentTime;
+      from.pause();
+      to.currentTime = time;
+      setSide(next);
+    }
+    if (sameSide || playing) void to.play().catch(error => setPreviewError(vocalCandidateError(error)));
+  }
+
+  async function settle(next: "apply" | "discard") {
+    setAction(next);
+    setActionError("");
+    pause();
+    const binding = { txn_id, candidate_revision };
+    try {
+      if (next === "apply") await window.desktop.applyVocalCandidate(taskId, binding);
+      else await window.desktop.discardVocalCandidate(taskId, binding);
+    } catch (error) {
+      setActionError(vocalCandidateError(error));
+    } finally {
+      setAction(undefined);
+    }
+  }
+
+  const status = action === "apply" ? "正在检查全曲真峰值…" : action === "discard" ? "正在放弃候选…" :
+    { pending: "待采纳", accepted: "已采纳", discarded: "已放弃", expired: "候选已失效",
+      rejected: "MM-MIX-TRUE-PEAK · 真峰值未通过" }[state];
+  return <section data-testid="vocal-retune-card" aria-label="AI 修音候选 A/B 对比卡">
+    <div className="project-result-bar" role="group" aria-label="人声修音候选">
+      <strong>AI 修音候选 A/B 对比卡</strong>
+      {card.targets.length > 1 && <select aria-label="修音片段" value={targetIndex} onChange={event => {
+        pause();
+        setPair(undefined);
+        setTargetIndex(Number(event.currentTarget.value));
+      }}>
+        {card.targets.map((item, index) => <option key={JSON.stringify([item.track_id, item.region_id])} value={index}>
+          片段 {index + 1}
+        </option>)}
+      </select>}
+      {pending && <>
+        <button type="button" data-testid="vocal-retune-ab-original" aria-pressed={side === "original"}
+          disabled={!pair || !!action} onClick={() => switchSide("original")}>原声</button>
+        <button type="button" data-testid="vocal-retune-ab-retuned" aria-pressed={side === "retuned"}
+          disabled={!pair || !!action} onClick={() => switchSide("retuned")}>AI 修音</button>
+        <button type="button" data-testid="vocal-retune-apply" disabled={blocked || !!action}
+          onClick={() => void settle("apply")}>采纳修音</button>
+        <button type="button" data-testid="vocal-retune-discard" disabled={blocked || !!action}
+          onClick={() => void settle("discard")}>放弃</button>
+      </>}
+      {(pending || state === "accepted") && <button type="button" data-testid="vocal-retune-open-editor"
+        title="在修音画布中查看" disabled={!!action} onClick={() => { pause(); onOpen(target, card); }}>查看改动</button>}
+    </div>
+    {pending && pair && <>
+      <audio ref={originalPlayer} src={pair.original.url} controls preload="auto" hidden={side !== "original"}
+        aria-label="原声试听" />
+      <audio ref={retunedPlayer} src={pair.retuned.url} controls preload="auto" hidden={side !== "retuned"}
+        aria-label="AI 修音试听" />
+    </>}
+    <p data-testid="vocal-retune-status" role="status">
+      {actionError || (pending && previewError) || (pending && !pair && !action ? "正在准备 A/B 试听…" : status)}
+    </p>
+    {pending && previewError && !pair && <button type="button" onClick={() => setAttempt(n => n + 1)}>重试试听</button>}
+  </section>;
+}
+
 const failurePhaseLabels: Record<NonNullable<ChatFailure["phase"]>, string> = {
   request_sent: "请求发送阶段",
   headers: "等待响应头",
@@ -207,7 +333,11 @@ function activityErrorDisplay(activity: Activity): Activity {
   return { ...activity, tools: activity.tools.map(tool => {
     if (!hasError(tool)) return tool;
     const error = describeError({ code: tool.errorCode });
-    return { ...tool, summary: [tool.summary, `${error.code} · ${error.title}。`, ...error.steps].filter(Boolean).join(" ") };
+    const title = `${error.code} · ${error.title}。`;
+    if (isMixErrorCode(tool.errorCode) || error.code.startsWith("MM-REC-")) {
+      return tool.summary?.startsWith(title) ? tool : { ...tool, summary: [title, error.summary, ...error.steps].join(" ") };
+    }
+    return { ...tool, summary: [tool.summary, title, ...error.steps].filter(Boolean).join(" ") };
   }) };
 }
 
@@ -465,6 +595,10 @@ function App() {
   const tracks = dock?.kind === "sounds";
   const referenceTrigger = useRef<HTMLElement | null>(null);
   const [arranging, setArranging] = useState(() => localStorage.getItem("music-arranger-open") === "true");
+  const [vocalEditor, setVocalEditor] = useState<{ taskId: string; target: VocalEditTarget } | null>(null);
+  const [vocalCards, setVocalCards] = useState<Record<string, Record<string, VocalRetuneCard>>>({});
+  const [vocalHighlights, setVocalHighlights] = useState<Record<string, { turnId: string; target: VocalRetuneTarget }>>({});
+  const closeVocalEditor = useCallback(() => setVocalEditor(null), []);
   useEffect(()=>{try{localStorage.setItem("music-arranger-open",String(arranging))}catch{}},[arranging]);
   const [compactPane, setCompactPane] = useState<"chat" | "studio">("studio");
   const [studioFocused, setStudioFocused] = useState(false);
@@ -683,6 +817,10 @@ function App() {
     tasks[0];
   const activeId = useRef(task.id);
   activeId.current = task.id;
+  const vocalEditorTarget = workspaceView !== "chat" && vocalEditor?.taskId === task.id ? vocalEditor.target : null;
+  useEffect(() => {
+    if (vocalEditor && !vocalEditorTarget) closeVocalEditor();
+  }, [vocalEditor, vocalEditorTarget, closeVocalEditor]);
   const [historyPreview, setHistoryPreview] = useState<{
     taskId: string;
     messages: string[];
@@ -871,6 +1009,18 @@ function App() {
     setModel(false);
     setDock(undefined);
     const recover = (id: string, state: SyncState) => {
+      const card = state.vocalCandidate;
+      setVocalCards(all => {
+        const cards = all[id] ?? {};
+        const expired = Object.values(cards).find(previous => previous.state === "pending" && previous.turnId !== card?.turnId);
+        const previous = card && cards[card.turnId];
+        if (!expired && (!card || previous?.txn_id === card.txn_id &&
+            previous.state === card.state && previous.candidate_revision === card.candidate_revision)) return all;
+        return { ...all, [id]: { ...cards,
+          ...(expired && { [expired.turnId]: { ...expired, state: "expired" as const } }),
+          ...(card && { [card.turnId]: card }),
+        } };
+      });
       if (turns.current.has(id)) return;
       const previous = detachedTurns.current.get(id);
       if (state.activeTurnId) detachedTurns.current.set(id, state.activeTurnId);
@@ -950,6 +1100,59 @@ function App() {
   );
   const commandAudio = audioByTask[task.id];
   const commandPlayer = useRef<HTMLAudioElement>(null);
+  function openVocalEditor(target: VocalEditTarget) {
+    commandPlayer.current?.pause();
+    if (commandAudio) setAudioByTask(all => ({ ...all, [task.id]: null }));
+    if (exampleToPlay.current === task.id) exampleToPlay.current = null;
+    requestPlay(undefined);
+    setDock(undefined);
+    setVocalEditor({ taskId: task.id, target });
+  }
+  function openVocalCandidateEditor(target: VocalRetuneTarget, card: VocalRetuneCard) {
+    const key = JSON.stringify([task.id, target.track_id, target.region_id]);
+    setVocalHighlights(all => ({ ...all, [key]: { turnId: card.turnId, target } }));
+    openStudio();
+    openVocalEditor({ trackId: target.track_id, regionId: target.region_id });
+  }
+  const vocalHighlightKey = vocalEditorTarget ? JSON.stringify([task.id, vocalEditorTarget.trackId, vocalEditorTarget.regionId]) : "";
+  const vocalHighlight = vocalHighlights[vocalHighlightKey];
+  const editorCard = vocalHighlight ? vocalCards[task.id]?.[vocalHighlight.turnId] : undefined;
+  const highlightedTarget = editorCard?.state === "pending" || editorCard?.state === "accepted"
+    ? vocalHighlight.target : undefined;
+  const candidateBinding = highlightedTarget && editorCard?.state === "pending"
+    ? { txn_id: editorCard.txn_id, candidate_revision: editorCard.candidate_revision } : undefined;
+  const clearVocalHighlight = () => setVocalHighlights(all => {
+    if (all[vocalHighlightKey] !== vocalHighlight) return all;
+    const next = { ...all };
+    delete next[vocalHighlightKey];
+    return next;
+  });
+  // Arranger forwards editor callbacks to VocalEditor. Keep the candidate read
+  // binding and source-frame highlights on the same target as those callbacks.
+  const vocalEditorCallbacks: VocalEditorCallbacks & {
+    candidateKey?: string;
+    candidateEdit?: VocalRetuneTarget["vocal_edit"];
+    highlightedSourceSha256?: string;
+    highlightedNoteRanges?: VocalRetuneTarget["changed_note_ranges"];
+    onClearHighlights?: () => void;
+  } = {
+    candidateKey: candidateBinding?.txn_id,
+    candidateEdit: candidateBinding ? highlightedTarget?.vocal_edit : undefined,
+    highlightedSourceSha256: highlightedTarget?.source_sha256,
+    highlightedNoteRanges: highlightedTarget?.changed_note_ranges,
+    onClearHighlights: highlightedTarget && !candidateBinding ? clearVocalHighlight : undefined,
+    onAnalyze: (input, context) => window.desktop.vocalAnalyze!(context.taskId, { ...input, ...candidateBinding }),
+    onQueryWindow: (input, context) => window.desktop.vocalQuery!(context.taskId, { ...input, ...candidateBinding }),
+    onDryPreview: (input, context) => window.desktop.vocalDryPreview!(context.taskId, { ...input, ...candidateBinding }),
+    onCancelAnalysis: context => window.desktop.cancelVocalAnalysis?.(context.taskId),
+    async onCommitPatch(input, context) {
+      if (candidateBinding) throw Error("请在对话中先采纳或放弃修音候选。");
+      const result = await window.desktop.edit(context.taskId, context.trackId, "vocal_patch", input, context.revision);
+      if (highlightedTarget && result.revision > context.revision) clearVocalHighlight();
+      return result;
+    },
+    onClose: closeVocalEditor,
+  };
   function openVersionHistory(target?: VersionTarget) {
     commandPlayer.current?.pause();
     setAudioByTask(all => ({ ...all, [task.id]: null }));
@@ -1068,6 +1271,10 @@ function App() {
     const text = prompt.trim();
     const message = blueprint ? compileBlueprintPrompt(blueprint.fields, text) : text;
     if (!message || locked || task.archived) return;
+    if (!readOnly && Object.values(vocalCards[task.id] ?? {}).some(card => card.state === "pending")) {
+      guide("请先采纳或放弃当前修音候选。");
+      return;
+    }
     const request = !readOnly && styleRequestFor(text, styleGuide);
     if (request) return guideStyle(request, text, !!composerSubmission);
     if ((styleGuide || styleBusy) && /^(?:取消|退出)(?:引导)?$/u.test(text)) {
@@ -1101,10 +1308,13 @@ function App() {
     setMentionPopup(false);
     setHistoryPreview(undefined);
     const item: QueuedMessage = { key: crypto.randomUUID(), text: message, blueprint, style: replyStyle,
-      preferences: { creationMode: mode, ptc, model: effectiveModel.current }, readOnly, selection: selection ?? undefined };
+      preferences: { creationMode: mode, ptc, model: effectiveModel.current,
+        vocalTask: composerSubmission && !readOnly ? task.vocalTask : undefined },
+      readOnly, selection: selection ?? undefined };
 
     if (turns.current.has(task.id) || detachedTurn || task.queue?.length) {
       setTasks(all => all.map(t => t.id === task.id ? { ...t, draft: composerSubmission ? "" : t.draft,
+        vocalTask: composerSubmission ? undefined : t.vocalTask,
         ...(blueprint ? { blueprint: {}, blueprintEnabled: false } : {}),
         queue: priority ? [item, ...(t.queue ?? [])] : [...(t.queue ?? []), item],
       } : t));
@@ -1120,12 +1330,13 @@ function App() {
       const next = thread.queue?.find(item => !item.confirmSend && !item.steering);
       if (
         !next || next.key === thread.queueEdit?.key || thread.archived ||
+        Object.values(vocalCards[thread.id] ?? {}).some(card => card.state === "pending") ||
         turns.current.has(thread.id) || detachedTurns.current.has(thread.id)
       )
         continue;
       void runTurn(thread, next, false);
     }
-  }, [tasks, pendingByTask]);
+  }, [tasks, pendingByTask, vocalCards]);
 
   function controllableTurnId(id: string) {
     const turn = turns.current.get(id);
@@ -1280,6 +1491,7 @@ function App() {
       readOnlyTurns: running.readOnly ? { ...t.readOnlyTurns, [index]: true as const } : t.readOnlyTurns,
       turnIds: running.cancellable ? { ...t.turnIds, [index]: running.turnId } : t.turnIds,
       draft: clearDraft ? "" : t.draft,
+      vocalTask: clearDraft ? undefined : t.vocalTask,
       ...(item.blueprint ? {
         inFlightBlueprint: { key: item.key, submission: { ...item.blueprint, readOnly: running.readOnly } },
         ...(clearDraft ? { blueprint: {}, blueprintEnabled: false } : {}),
@@ -1948,7 +2160,40 @@ function App() {
   const listen = useListen(task.id, task.modelPick, activeSummary, blocked);
   // Sync events precede the debounced summary refresh after manual edits.
   const mixHead = activeSummary && (sync?.revision ?? 0) <= activeSummary.revision ? activeSummary : undefined;
-  const optimization = useMixOptimization(task.id, task.modelPick, mixHead, blocked, sync?.pendingMix);
+  const rollbackLock = useRef(false);
+  const [rollingBackMix, setRollingBackMix] = useState(false);
+  const [rollbackError, setRollbackError] = useState<{ taskId: string; group: string; message: string }>();
+  const mix = useMixOptimization(task.id, task.modelPick, mixHead, blocked || rollingBackMix, sync?.pendingMix);
+  const committedMix = mix.result?.state === "COMMITTED" ? mix.result : undefined;
+  const mixGroup = committedMix?.group_id;
+  const history = mixHead?.edit_history;
+  const canRollbackMix = !!mixGroup && mixHead?.revision === committedMix?.revision && history?.undo_group_id === mixGroup;
+  const mixRolledBack = !!mixGroup && (history?.redo_group_ids?.includes(mixGroup) || history?.redo_group_id === mixGroup);
+  const rollbackBlocked = mix.busy || mix.pending || !!sync?.activeTurnId || !!sync?.pendingSaveTurnId;
+  async function rollbackMix() {
+    if (!canRollbackMix || rollbackBlocked || rollbackLock.current || !mixGroup || !mixHead) return;
+    rollbackLock.current = true;
+    setRollingBackMix(true);
+    setRollbackError(undefined);
+    const id = task.id;
+    try {
+      await window.desktop.edit(id, "", "undo", [], mixHead.revision, mixGroup);
+      if (activeId.current === id) bump(n => n + 1);
+    } catch (error) {
+      setRollbackError({ taskId: id, group: mixGroup, message: versionError(error, "撤销混音失败，请核对版本历史。") });
+    } finally {
+      rollbackLock.current = false;
+      setRollingBackMix(false);
+    }
+  }
+  const optimization = { ...mix, card: (player?: ReactNode) => <>
+    {mix.card(player)}
+    {canRollbackMix && <button type="button" data-testid="mix-rollback" disabled={rollbackBlocked || rollingBackMix}
+      onClick={() => void rollbackMix()}>撤销本次混音</button>}
+    {mixRolledBack && <p role="status" data-testid="mix-rollback-status">已撤销本次混音，可在编曲台重做。</p>}
+    {rollbackError && rollbackError.taskId === task.id && rollbackError.group === mixGroup && !mixRolledBack &&
+      <p role="alert">{rollbackError.message}</p>}
+  </> };
   const modelControls = <ModelSettings key={task.id} settingsRef={modelSettings} id={task.id} archived={!!task.archived}
     pick={task.modelPick} choose={modelPick=>patch({modelPick})} effective={p=>{effectiveModel.current=p}}
     onChanged={ready=>{setModel(ready);if(ready)guide("")}}
@@ -2240,7 +2485,7 @@ function App() {
             </div>
           </details>
         </header>
-        {commandAudio && !versionPanelOpen && (
+        {commandAudio && !versionPanelOpen && !vocalEditorTarget && (
           <audio ref={commandPlayer} aria-label="命令试听" controls autoPlay src={commandAudio} />
         )}
         <article
@@ -2266,6 +2511,8 @@ function App() {
           ) : (
             task.messages.map((m, i) => {
               const live = i === activeIndex && activeStartedAt !== undefined;
+              const turnId = task.turnIds?.[i];
+              const vocalCard = turnId ? vocalCards[task.id]?.[turnId] : undefined;
               const turnActivity = live ? activeActivity : task.activity?.[i];
               const settledReply = task.replies?.[i] !== undefined || task.paused?.[i] || task.interrupted?.[i] || task.failures?.[i];
               return <div key={i}>
@@ -2314,16 +2561,19 @@ function App() {
                       {task.interrupted?.[i] && <small className="paused-tag">对话已中断</small>}
                       {task.failures?.[i] && (() => {
                         const failure = task.failures[i];
-                        const error = describeError(failure);
+                        const recordingGuide = describeError({ code: recordingErrorCode(failure) });
+                        const recordingFailure = recordingGuide.code.startsWith("MM-REC-");
+                        const error = recordingFailure ? recordingGuide : describeError(failure);
+                        const guidedFailure = isMixErrorCode(failure.code) || recordingFailure;
                         const writeLabel = failureWriteLabel(failure);
                         const reviewWrite = failure.writeState === "confirmed" || failure.writeState === "uncertain";
                         const phaseLabel = failure.phase ? failurePhaseLabels[failure.phase] : undefined;
                         return (
                           <fieldset className="chat-failure">
                             <legend>{error.title} <code>{error.code}</code></legend>
-                            <p>{failure.message || error.summary}</p>
+                            <p>{(guidedFailure ? error.summary : failure.message) || error.summary}</p>
                             {reviewWrite && writeLabel && <p role="status">{writeLabel}</p>}
-                            {failure.suggestion && <p className="chat-failure-suggestion">{failure.suggestion}</p>}
+                            {failure.suggestion && !recordingFailure && <p className="chat-failure-suggestion">{failure.suggestion}</p>}
                             <p className="chat-failure-suggestion">{error.steps.join(" ")}</p>
                             <details className="chat-failure-meta">
                               <summary>查看详情</summary>
@@ -2332,7 +2582,7 @@ function App() {
                                 {phaseLabel && <small>{phaseLabel}</small>}
                                 {failure.attempts !== undefined && <small>已尝试 {failure.attempts} 次</small>}
                                 {failure.elapsedMs !== undefined && <small>{(failure.elapsedMs / 1000).toFixed(1)} 秒</small>}
-                                {error.rawCode && error.rawCode !== error.code &&
+                                {!guidedFailure && error.rawCode && error.rawCode !== error.code &&
                                   <small className="chat-failure-code">{error.rawCode}</small>}
                               </div>
                             </details>
@@ -2352,6 +2602,9 @@ function App() {
                       <div aria-live="polite">
                         {!live && !!task.replies?.[i] && <Markdown text={task.replies[i]} />}
                       </div>
+                      {!live && vocalCard && <VocalRetuneComparison key={vocalCard.txn_id}
+                        taskId={task.id} card={vocalCard} blocked={blocked || locked}
+                        onOpen={openVocalCandidateEditor} />}
                       {!live && turnActivity?.projectResult && (() => {
                         const result = turnActivity.projectResult;
                         const turnId = task.turnIds?.[i];
@@ -2771,16 +3024,31 @@ function App() {
                 </select>
               </label>
               <label className="assistant-mode">
-                <span aria-hidden="true">其他功能</span><Icon name="down" size={11}/>
-                <select aria-label="其他功能" value="" disabled={styleDisabled || locked || willQueue}
+                <span aria-hidden="true">{task.vocalTask ? vocalRetuneOption.label : "其他功能"}</span><Icon name="down" size={11}/>
+                <select aria-label="其他功能" value={task.vocalTask ?? ""} disabled={styleDisabled || locked || willQueue}
                   onChange={event => {
-                    const kind = event.currentTarget.value as StyleFeature;
+                    const option = event.currentTarget.value;
+                    if (!option) {
+                      patch({ vocalTask: undefined });
+                      return;
+                    }
+                    if (option === vocalRetuneOption.id) {
+                      cancelStyle();
+                      patch(vocalRetuneDraft(task.draft));
+                      guide("可在音频轨录音，或双击人声片段打开修音画布。");
+                      openStudio();
+                      if (!compact) focusComposer();
+                      return;
+                    }
+                    const kind = option as StyleFeature;
+                    if (task.vocalTask) patch({ vocalTask: undefined });
                     guideStyle({ action: "start", kind, text: "" }, "/" + kind);
                     if (kind === "transcribe") openReference(event.currentTarget);
                     else focusComposer();
                   }}>
-                  <option hidden disabled value="">其他功能</option>
+                  <option hidden={!task.vocalTask} disabled={!task.vocalTask} value="">其他功能</option>
                   {Object.entries(styleFeatures).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+                  <option value={vocalRetuneOption.id}>{vocalRetuneOption.label}</option>
                 </select>
               </label>
               <SkillPopover
@@ -2880,6 +3148,15 @@ function App() {
               playRequest={playRequest?.id === task.id ? playRequest : undefined}
               onPlayRequestHandled={() => requestPlay(undefined)}
               suspendPlayback={versionPanelOpen}
+              vocalRecordingVisible={workspaceView !== "chat"}
+              vocalRecordingBlocked={blocked || locked || mix.busy || mix.pending || versionPanelOpen}
+              onOpenVocalRecording={() => {
+                commandPlayer.current?.pause();
+                if (commandAudio) setAudioByTask(all => ({ ...all, [task.id]: null }));
+              }}
+              vocalEditorTarget={vocalEditorTarget}
+              vocalEditorCallbacks={vocalEditorCallbacks}
+              onOpenVocalEditor={openVocalEditor}
               listenControls={listen.controls()}
               key={task.id}
               id={task.id}

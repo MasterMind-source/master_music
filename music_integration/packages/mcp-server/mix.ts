@@ -1,6 +1,10 @@
 import { z } from 'zod';
-import { effectRanges, normalizeMix, type FieldPath } from '../../mix-wire.js';
+import {
+  effectIds, effectRanges, isVocalEffect, noiseProfileIdPattern, normalizeMix, usesVocalFxV1,
+  vocalFxParameterDescription, type FieldPath,
+} from '../../mix-wire.js';
 import { IntegrationError } from '../core/contracts.js';
+import { audioLearnNoiseProfileFields } from '../core/engine-adapter.js';
 
 type Row = Record<string, any>;
 const id = z.string().regex(/\S/);
@@ -9,9 +13,15 @@ const gain = z.number().finite().min(-120).max(6);
 const fader = { gain_db: gain.optional(), pan: z.number().finite().min(-1).max(1).optional(), mute: z.boolean().optional() };
 const slot = z.number().int().safe().nonnegative();
 const mode = z.enum(['plate', 'room', 'hall']);
+const profileId = z.string().regex(noiseProfileIdPattern);
 const insert = {
-  effect_id: id, parameters: z.record(z.number().finite()).optional(), bypassed: z.boolean().optional(),
+  effect_id: z.enum(effectIds),
+  parameters: z.record(z.number().finite()).describe(vocalFxParameterDescription).optional(),
+  bypassed: z.boolean().optional(),
   spatial_mode: mode.optional(),
+  profile_id: profileId.nullable().describe(
+    'Noise reduction only. Bind a learned profile ID, or send null to clear it. Omit on set to keep the binding.',
+  ).optional(),
 };
 const effects = z.array(z.object({ ...insert, uri: id.optional() }).strict());
 const change = { ...insert, action: z.enum(['attach', 'set', 'remove']), slot: slot.optional() };
@@ -35,8 +45,14 @@ export const updateFields = {
 };
 export const mixFields = {
   ...updateFields, track_id: id.optional(), style_id: id.optional(),
-  action: z.enum(['update', 'apply_style_mix', 'mix_composite', 'effect_attach', 'effect_set', 'effect_remove', 'effect_query']).default('update'),
-  node_id: id.optional(), slot: slot.optional(), ...insert, effect_id: id.optional(),
+  action: z.enum(['update', 'apply_style_mix', 'mix_composite', 'effect_attach', 'effect_set', 'effect_remove',
+    'effect_query', 'audio_learn_noise_profile']).describe(
+    'audio_learn_noise_profile requires a live Schema 2.0 project with vocal_fx_v1, track_id, region_id, start_sample, end_sample and expected_revision.',
+  ).default('update'),
+  node_id: id.optional(), slot: slot.optional(), ...insert, effect_id: insert.effect_id.optional(),
+  region_id: audioLearnNoiseProfileFields.region_id.optional(),
+  start_sample: audioLearnNoiseProfileFields.start_sample.describe('Project-rate sample offset within the region, inclusive.').optional(),
+  end_sample: audioLearnNoiseProfileFields.end_sample.describe('Project-rate sample offset within the region, exclusive.').optional(),
   tracks: z.array(z.object({ track_id: id, output_bus: busId.nullable().optional(), ...chain,
     mix: z.object({ ...fader, solo, input_trim_db: trim }).strict().optional(), automation: lanes }).strict()).max(64).optional(),
   master: z.object({ ...fader, solo, mix: z.object({ ...fader, solo }).strict().optional(),
@@ -62,18 +78,20 @@ export function normalizeMixInput(raw: Row) {
 
 const canonical = (id: string) => id === 'comp' ? 'compressor' : id;
 function validateEffect(fx: Row, path: FieldPath, action = fx.action) {
+  const id = canonical(fx.effect_id);
+  if (fx.profile_id !== undefined && (id !== 'noise_reduction' || ['remove', 'effect_remove', 'effect_query'].includes(action)))
+    invalid([...path, 'profile_id'], 'effect_parameter_invalid');
   if (action === 'remove' && (fx.slot !== undefined || fx.spatial_mode !== undefined) || action === 'effect_remove' || action === 'effect_query') {
     for (const key of ['params', 'parameters', 'spatial_mode', 'bypassed'])
       if (fx[key] !== undefined) invalid([...path, key], 'effect_parameter_invalid');
   }
   if (!fx.effect_id && action === 'effect_query') return;
-  const id = canonical(fx.effect_id);
   if (!Object.hasOwn(effectRanges, id)) invalid([...path, 'effect_id'], 'effect_id_invalid');
   if (fx.spatial_mode !== undefined && id !== 'reverb') invalid([...path, 'spatial_mode'], 'effect_parameter_invalid');
   if (fx.params && fx.parameters) invalid([...path, 'parameters'], 'effect_parameter_invalid', 'Supply only one parameter map.');
   const map = fx.params ? 'params' : 'parameters';
   for (const [key, value] of Object.entries<number>(fx[map] ?? {})) {
-    const range = key === 'enable' ? [0, 1] : Object.hasOwn(effectRanges[id], key) && effectRanges[id][key];
+    const range = key === 'enable' && !isVocalEffect(id) ? [0, 1] : Object.hasOwn(effectRanges[id], key) && effectRanges[id][key];
     if (!range) invalid([...path, map, key], 'effect_parameter_invalid');
     if (value < range[0] || value > range[1] || key.endsWith('_type') && !Number.isInteger(value))
       invalid([...path, map, key], 'effect_parameter_range', 'Use a value in ' + range.join('..') + '.');
@@ -92,11 +110,19 @@ export function validateMix(args: Row) {
   const action = args.action ?? 'update';
   const routing = ['tracks', 'groups', 'sends', 'send_automation', 'returns', 'sidechains', 'master', 'dsp'];
   const allowed = action === 'mix_composite' ? routing : action === 'update' ? Object.keys(updateFields) :
-    action === 'apply_style_mix' ? ['style_id'] : ['node_id', 'slot', ...Object.keys(insert)];
+    action === 'apply_style_mix' ? ['style_id'] : action === 'audio_learn_noise_profile' ?
+      Object.keys(audioLearnNoiseProfileFields) : ['node_id', 'slot', ...Object.keys(insert)];
   for (const key of Object.keys(args))
     if (args[key] !== undefined && !['operation_id', 'session_id', 'expected_revision', 'action', ...allowed].includes(key))
       invalid([key], 'invalid_mix_composite');
   if (action === 'apply_style_mix' && !args.style_id) invalid(['style_id'], 'style_id_required');
+  if (action === 'audio_learn_noise_profile') {
+    for (const [key, schema] of Object.entries(audioLearnNoiseProfileFields)) {
+      if (!schema.safeParse(args[key]).success) invalid([key], 'invalid_noise_profile_request');
+    }
+    if (args.end_sample <= args.start_sample) invalid(['end_sample'], 'invalid_noise_profile_window');
+    return;
+  }
   if (action.startsWith('effect_')) {
     if (!args.node_id) invalid(['node_id'], 'invalid_node_id');
     if (args.slot === undefined) invalid(['slot'], 'invalid_effect_slot');
@@ -154,6 +180,8 @@ export function validateMix(args: Row) {
 // calls, session caches, memory or candidate state are reachable from here.
 export function preflightMix(snapshot: Row, args: Row) {
   if (args.action === 'apply_style_mix') return;
+  if (snapshot.schema_version === '1.0' && usesVocalFxV1(args))
+    invalid(['action'], 'effect_requires_schema_2');
   const tracks: Row[] = snapshot.tracks;
   const trackIds = new Set(tracks.map(t => t.track_id));
   const buses = snapshot.mix_buses ??= {};

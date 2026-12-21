@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { mixerReturns, type Summary, type Track, type InsertEffect, type MixerEdit, type MasterReading } from "./desktop-types";
+import { mixerReturns, type Summary, type Track, type InsertEffect, type MixerEdit, type MasterReading, type LearnNoiseProfileRequest } from "./desktop-types";
 import { eqCurve } from "./eq-curve";
-import { barAt, barBeat } from "./transport";
+import { barAt, barBeat, beatSeconds } from "./transport";
 import { MeterValues, type useMixOptimization } from "./mix-optimization";
+import { isVocalEffect, vocalFxAvailable, VOCAL_FX_PARAM_SPECS } from "./mixer-edit";
 
 function MixerFader({
   label,
@@ -87,8 +88,11 @@ const blend: Control = ["blend", "湿声", 0, 1, 0.3, 0.01];
 const effects = {
   eq: "6 段 EQ", compressor: "压缩器", saturation: "软饱和", reverb: "混响",
   delay: "延迟", chorus: "合唱", ms_width: "M/S 宽度", limiter: "限幅器",
+  noise_reduction: "降噪", deesser: "去齿音",
 };
 type Slot = keyof typeof effects;
+const noiseReduction = VOCAL_FX_PARAM_SPECS.noise_reduction;
+const deesser = VOCAL_FX_PARAM_SPECS.deesser;
 const controls: Record<Slot, Control[]> = {
   eq: [["hp_freq", "高通 Hz", 0, 2000, 0, 1], ["lp_freq", "低通 Hz", 0, 20000, 0, 1],
     ["master_gain", "输出 dB", -20, 20, 0]],
@@ -109,6 +113,12 @@ const controls: Record<Slot, Control[]> = {
   ms_width: [["width", "立体声宽度", 0, 2, 1, 0.01], ["mono_below_hz", "低频单声道 Hz", 0, 500, 0, 1]],
   limiter: [["drive_db", "驱动 dB", 0, 18, 0], ["ceiling_db", "上限 dB", -12, 0, -1],
     ["release_ms", "释放 ms", 5, 500, 60, 1]],
+  noise_reduction: [["reduction_db", "降噪量 dB", ...noiseReduction.reduction_db],
+    ["sensitivity", "灵敏度", ...noiseReduction.sensitivity, 0.01],
+    ["smoothing", "平滑度", ...noiseReduction.smoothing, 0.01], ["mix", "湿声", ...noiseReduction.mix, 0.01]],
+  deesser: [["frequency_hz", "中心频率 Hz", ...deesser.frequency_hz, 1], ["threshold_db", "阈值 dB", ...deesser.threshold_db],
+    ["max_reduction_db", "最大衰减 dB", ...deesser.max_reduction_db], ["ratio", "压缩比", ...deesser.ratio],
+    ["mix", "湿声", ...deesser.mix, 0.01]],
 };
 const bands = ["low", "band1", "band2", "band3", "band4", "high"];
 const types = ["低架", "峰值", "高架", "高通", "低通", "陷波", "带通"];
@@ -117,6 +127,49 @@ type Channel = { target: MixerEdit["target"]; id: string; label: string; effects
 const bypassed = (fx?: InsertEffect) => !!fx?.bypassed || (fx?.parameters?.enable ?? 1) < 0.5;
 const db = (value: number) => value.toFixed(Number.isInteger(value * 10) ? 1 : 2) + " dB";
 const busName = (id: string) => id === "reverb" ? "混响" : id === "delay" ? "延迟" : id;
+
+async function noiseCaptureWindow(id: string, track_id: string, state: Summary, bar: number): Promise<LearnNoiseProfileRequest> {
+  const rate = state.timeline.sample_rate;
+  // The learning window must contain at least one engine FFT frame.
+  const minFrames = rate <= 24000 ? 512 : rate <= 48000 ? 1024 : 2048;
+  const anchor = Math.round(beatSeconds(state.timeline, barBeat(state.timeline, bar - 1)) * rate);
+  const { regions, revision } = await window.desktop.regions(id, track_id);
+  if (revision !== undefined && revision !== state.revision) throw Error("stale_expected_revision");
+  const eligible = regions.filter(r => r.length_samples >= minFrames).sort((a, b) => a.position_samples - b.position_samples);
+  const region = eligible.find(r => r.position_samples <= anchor && anchor < r.position_samples + r.length_samples) ??
+    eligible.find(r => r.position_samples >= anchor) ?? eligible.at(-1);
+  if (!region) throw Error("此音轨没有足够长的音频片段可抓取底噪");
+
+  const { region_id, position_samples, length_samples, offset_samples, source_sample_rate, source_frames } = region;
+  const frameCount = Math.min(length_samples, Math.round(rate * 0.5));
+  const anchorOffset = Math.max(0, anchor - position_samples);
+  let start = Math.min(anchorOffset, length_samples - frameCount);
+  if (state.audio_stream_v1 && window.desktop.audioWaveformWindow && source_sample_rate && source_frames) {
+    // Inspect at most eight seconds near the start of the playback range.
+    // The waveform endpoint uses native frames. Learning uses region-relative project frames.
+    const searchLength = Math.min(length_samples, rate * 8);
+    const searchStart = Math.min(anchorOffset, length_samples - searchLength);
+    const toNative = source_sample_rate / rate;
+    const start_sample = Math.ceil((offset_samples + searchStart) * toNative);
+    const end_sample = Math.min(source_frames, Math.floor((offset_samples + searchStart + searchLength) * toNative));
+    if (end_sample > start_sample) {
+      const wave = await window.desktop.audioWaveformWindow(id, { track_id, region_id, start_sample, end_sample, buckets: 256 });
+      const bucketCount = Math.ceil(frameCount * toNative / wave.bucket_span);
+      const powers = wave.peaks.map(({ min, max }) => Math.max(Math.abs(min), Math.abs(max)) ** 2);
+      let best = Infinity;
+      for (let i = 0; i + bucketCount <= powers.length; i++) {
+        const first = wave.start_sample + i * wave.bucket_span;
+        if (first + frameCount * toNative > wave.end_sample) break;
+        const power = powers.slice(i, i + bucketCount).reduce((sum, peak) => sum + peak, 0);
+        if (power > 0 && power < best) {
+          best = power;
+          start = Math.max(0, Math.min(length_samples - frameCount, Math.round(first / toNative) - offset_samples));
+        }
+      }
+    }
+  }
+  return { track_id, region_id, start_sample: start, end_sample: start + frameCount, expected_revision: state.revision };
+}
 
 function EqResponse({ effect, sampleRate }: { effect: InsertEffect; sampleRate: number }) {
   const response = eqCurve(effect, sampleRate);
@@ -243,6 +296,7 @@ export function Mixer({ id, state, busy, act, close, onRebind, presetLabel, role
   const [detail, setDetail] = useState(focus);
   useEffect(() => { setDetail(focus); select(undefined); }, [focus]);
   const extended = modern && state.mix_v025_bus_auto_v1;
+  const vocalFx = vocalFxAvailable(state);
   const groups = state.mix_buses?.groups ?? [];
   const rev = state.revision;
   const returns = mixerReturns(state);
@@ -257,6 +311,9 @@ export function Mixer({ id, state, busy, act, close, onRebind, presetLabel, role
   const active = channels.find(c => c.id === selection?.id);
   const index = selection?.index;
   const existing = index === undefined ? undefined : active?.effects?.[index];
+  const captureTrack = active?.target === "track" ? state.tracks.find(t => t.track_id === active.id) : undefined;
+  const canCapture = captureTrack?.kind === "audio" && (captureTrack.audio_regions?.length ?? captureTrack.audio_region_count) !== 0 &&
+    !!window.desktop.learnNoiseProfile;
   const meter = optimization.reading ?? (readingTrack ? undefined : reading);
   const stats = meter?.gr_stats ?? reading?.gr_stats;
   const nodeId = (target: Channel["target"], key: string) => target === "group" ? "group:" + key : key;
@@ -265,7 +322,8 @@ export function Mixer({ id, state, busy, act, close, onRebind, presetLabel, role
     await window.desktop.mixerEdit(id, edit, rev);
     if (edit.action === "add") select(undefined);
   });
-  const editing = active && selection && (index === undefined || existing?.effect_id === selection.slot);
+  const editing = active && selection && (!isVocalEffect(selection.slot) || vocalFx) &&
+    (index === undefined || existing?.effect_id === selection.slot);
   return <section id="mixer-dock" className="mixer-panel" aria-label="调音台">
     <header>
       <strong>{editing ? active.label + " · " + effects[selection.slot] : "调音台"}</strong>
@@ -282,7 +340,9 @@ export function Mixer({ id, state, busy, act, close, onRebind, presetLabel, role
     </header>
     {editing ? <div className="mix-fx">
       {index === undefined && <nav aria-label="新增效果器">
-        {(Object.keys(effects) as Slot[]).filter(key => modern || !["saturation","ms_width","chorus"].includes(key)).map(key =>
+        {(Object.keys(effects) as Slot[]).filter(key => isVocalEffect(key)
+          ? vocalFx && !active.effects?.some(fx => fx.effect_id === key)
+          : modern || !["saturation","ms_width","chorus"].includes(key)).map(key =>
           <button key={key} aria-pressed={selection.slot === key} onClick={() => select({ id: active.id, slot: key })}>
             {effects[key]}
           </button>)}
@@ -292,6 +352,28 @@ export function Mixer({ id, state, busy, act, close, onRebind, presetLabel, role
         toggle={bypassed => index !== undefined && commit({ target: active.target, id: active.id, action: "bypass", index, bypassed })}
         apply={effect => commit(index === undefined ? { target: active.target, id: active.id, action: "add", effect }
           : { target: active.target, id: active.id, action: "parameters", index, parameters: effect.parameters!, spatial_mode: effect.spatial_mode })}>
+        {selection.slot === "noise_reduction" && index !== undefined && <>
+          <label>底噪谱<select value={existing?.profile_id ?? ""} onChange={e => commit({
+            target: active.target, id: active.id, action: "parameters", index, parameters: {}, profile_id: e.target.value || null,
+          })}>
+            <option value="">自适应</option>
+            {existing?.profile_id && !Object.hasOwn(state.noise_profiles ?? {}, existing.profile_id) &&
+              <option value={existing.profile_id}>{existing.profile_id}</option>}
+            {Object.entries(state.noise_profiles ?? {}).map(([profileId, profile]) =>
+              <option key={profileId} value={profileId}>{profileId} · {(profile.frame_count / profile.sample_rate).toFixed(2)} 秒</option>)}
+          </select></label>
+          {captureTrack?.kind === "audio" && <button type="button" disabled={!canCapture}
+            title={state.audio_stream_v1 ? "在播放范围起点附近的片段中查找约半秒的低电平底噪" : "从播放范围起点附近的片段截取约半秒，请将范围起点设在安静处"}
+            onClick={() => void act(async () => {
+              const learn = window.desktop.learnNoiseProfile;
+              if (!learn) return;
+              const request = await noiseCaptureWindow(id, active.id, state, bar);
+              const learned = await learn(id, request);
+              await window.desktop.mixerEdit(id, {
+                target: "track", id: active.id, action: "parameters", index, parameters: {}, profile_id: learned.profile_id,
+              }, learned.revision);
+            })}>抓取底噪</button>}
+        </>}
         {selection.slot === "compressor" && modern && active.target !== "group" && <div className="fx-sidechain">
           侧链源 {existing ? <select aria-label="侧链源" value={state.mix_buses?.sidechains?.find(s => s.target_id === active.id)?.source_id ?? ""}
             onChange={e => commit({ action: "sidechain", target: active.target, id: active.id, source_id: e.target.value || null })}>
@@ -329,18 +411,19 @@ export function Mixer({ id, state, busy, act, close, onRebind, presetLabel, role
         const slot = fx.effect_id as Slot;
         const name = slot === "eq" ? "EQ · 槽 " + (index + 1) : effects[slot] ?? slot;
         const fixed = slot === "limiter";
+        const unavailable = isVocalEffect(slot) && !vocalFx;
         const highlight = changed && Array.isArray(changed.before) && Array.isArray(changed.after) &&
           JSON.stringify(changed.before[index]) !== JSON.stringify(changed.after[index]);
         return <div key={index} className="fx-slot" data-effect={slot} data-changed={highlight || undefined}>
-          <button className="fx-open" disabled={busy || !Object.hasOwn(effects, slot)}
+          <button className="fx-open" disabled={busy || unavailable || !Object.hasOwn(effects, slot)}
             onClick={() => select({ id: key, slot, index })}>{name}</button>
           {fixed ? <small>推子后</small> : (["up", "down"] as const).map(direction =>
             <button key={direction} aria-label={(direction === "up" ? "上移" : "下移") + name}
-              disabled={busy || (direction === "up" ? position === 0 : position === inserts.length - 1)}
+              disabled={busy || unavailable || (direction === "up" ? position === 0 : position === inserts.length - 1)}
               onClick={() => commit({ target, id: key, action: "move", direction, index })}>{direction === "up" ? "↑" : "↓"}</button>)}
-          <button aria-label={"旁通" + name} aria-pressed={bypassed(fx)} disabled={busy}
+          <button aria-label={"旁通" + name} aria-pressed={bypassed(fx)} disabled={busy || unavailable}
             onClick={() => commit({ target, id: key, action: "bypass", index, bypassed: !bypassed(fx) })}>旁通</button>
-          <button aria-label={"删除" + name} disabled={busy}
+          <button aria-label={"删除" + name} disabled={busy || unavailable}
             onClick={() => commit({ target, id: key, action: "remove", index })}>×</button>
         </div>;
       }

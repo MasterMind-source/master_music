@@ -22,9 +22,10 @@ from release_assets import FILES, VERSION, TAG
 ROOT = Path(__file__).resolve().parents[1]
 SHOWCASE = Path("examples/v024-showcase")
 MANUAL = "docs/USER_MANUAL.md"
+CAPTURE_FIXTURE = "music_desktop/tests/fixtures/manual-screenshots.cjs"
 PRODUCT_GUIDES = {
     MANUAL, "README.md", "docs/PACKAGE_SOURCES.md", "music_desktop/README.md",
-    "music_agent_core/README.md", "music_integration/README.md",
+    "music_agent_core/README.md", "music_engine/README.md", "music_integration/README.md",
 }
 DOCUMENTS = PRODUCT_GUIDES | {
     "docs/README.md", "docs/ARCHITECTURE.md", "docs/DESIGN_PHILOSOPHY.md",
@@ -281,7 +282,8 @@ def check_navigation():
 def check_product_guide(source, name):
     if re.search(r"打开离线示例工程|(?:侧栏|项目导航)[^。\n]{0,40}打开(?:内置|离线)示例", source):
         raise ValueError("obsolete offline-example onboarding")
-    if re.search(r"\.tmp/|\b(?:Batch\s*\d+|B\d+-\d+[a-z]?|audit[-_ ]id|task[-_ ]id)\b", source, re.I):
+    if re.search(r"\.tmp/|\b(?:Batch\s*\d+|B\d+-\d+[a-z]?|Wave(?:\s*\d+\w*)?|audit[-_ ]id|task[-_ ]id)\b",
+                 source, re.I):
         raise ValueError("internal development reference")
     if name == MANUAL:
         tokens = MARKDOWN.parse(source)
@@ -293,6 +295,17 @@ def check_product_guide(source, name):
             "专业混音、DAW 交接、错误码与隐私排障",
         ]:
             raise ValueError("the user manual must progress from beginner to advanced to professional")
+
+
+def check_manual_capture_links(assets):
+    _, anchors = inspect_markdown(ROOT / MANUAL)
+    required = {"人声录制与精修", "清理人声并与伴奏融合", "多形态成品交付"}
+    if not required <= anchors:
+        raise ValueError("missing vocal production or delivery anchors in the user manual")
+    fixture = (ROOT / CAPTURE_FIXTURE).read_text(encoding="utf-8")
+    writers = Counter(re.findall(r'\bawait shot\("([\w-]+)",', fixture))
+    if any(count != 1 for count in writers.values()) or any(writers[path.stem] != 1 for path in assets):
+        raise ValueError("each manual screenshot must have a unique capture writer")
 
 
 def audit_showcase():
@@ -404,6 +417,10 @@ def main():
         verify_filenames()
         public_count = audit_showcase()
     except (KeyError, ValueError, OSError, subprocess.SubprocessError) as error:
+        errors.append(str(error))
+    try:
+        check_manual_capture_links(assets)
+    except (ValueError, OSError) as error:
         errors.append(str(error))
     if not errors:
         print(f"{count}/{count} Markdown targets across {len(docs)} documents; {public_count} showcase files "

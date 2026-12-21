@@ -1,10 +1,38 @@
-import type { MusicInvariantsMemory } from "../../music-domain/src/music-memory.ts";
+import { readVocalReceipt, type MusicInvariantsMemory } from "../../music-domain/src/music-memory.ts";
 import { isMidiWrite, midiWriteReceipt, normalizeBatchSteps } from "./context-optimizer.ts";
 import { arrangerRange, copyDestinationRange, midiEventRanges, validBarRange } from "./lock-guard.ts";
 
 type Snapshot = ReturnType<MusicInvariantsMemory["snapshot"]>;
 type Window = { start_bar: number; end_bar: number } | { start_beat: number; end_beat: number };
 type Body = Record<string, unknown>;
+
+export function vocalReadback(body: Body): Body | undefined {
+  if (body.error_code || (body.status !== undefined && body.status !== "succeeded")) return;
+  const { revision, candidate_revision } = body;
+  const head = { revision, ...(candidate_revision !== undefined && { candidate_revision }) };
+  if (body.view === "vocal_edits" && Array.isArray(body.regions)) {
+    return { ...head, region_count: body.regions.length, regions: body.regions.slice(0, 24).map(row => ({
+      track_id: row?.track_id, region_id: row?.region_id, source_sha256: row?.source_sha256,
+      edited: !!row?.vocal_edit,
+    })) };
+  }
+  if (body.mode === "vocal_notes" && Array.isArray(body.notes)) {
+    const { track_id, region_id, source_sha256, sample_rate, total_frames, start_frame, end_frame,
+      has_more, next_start_frame } = body;
+    return { ...head, track_id, region_id, source_sha256, sample_rate, total_frames, start_frame, end_frame,
+      note_count: body.notes.length, has_more, next_start_frame };
+  }
+  const receipt = readVocalReceipt(body.vocal_receipt);
+  if (body.staged === true && receipt && receipt.candidate_revision === candidate_revision) {
+    const { track_id, region_id, source_sha256, patch_op, changed_note_ranges, warp_anchor_count } = receipt;
+    return { ...head, track_id, region_id, source_sha256, patch_op, changed_range_count: changed_note_ranges.length,
+      warp_anchor_count, acceptance_required: true };
+  }
+  if (body.preview_kind === "vocal") {
+    const { track_ids, start_samples, end_samples, bypass_vocal_edit, sample_rate } = body;
+    return { ...head, track_ids, start_samples, end_samples, sample_rate, bypass_vocal_edit, acceptance_required: true };
+  }
+}
 
 function writeRange(snap: Snapshot, tool: string, input: Body, receipt: Body): Window | undefined {
   if (receipt.no_op_reason || receipt.idempotent_hit || receipt.idempotent_replay || receipt.error_code) return;

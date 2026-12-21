@@ -1,9 +1,19 @@
 import { projectIndependentOperation } from "../../integration-port/src/audio-operation.ts";
 import { normalizeBatchSteps } from "./context-optimizer.ts";
 
+export function isVocalInspection(tool: string, params: Record<string, unknown>): boolean {
+  return tool === "music_inspect" && params.view === "vocal_edits" ||
+    tool === "music_analyze" && params.mode === "vocal_notes";
+}
+
+export function isVocalPreview(tool: string, params: Record<string, unknown>): boolean {
+  return tool === "music_audition_render" && params.action === "preview_vocal";
+}
+
 // A stem render still needs the engine's playback and recovery fences. Only the
 // desktop replay guard can treat this temporary render as a repeatable read.
 export function isReadOnlyMusicTool(tool: string, params: Record<string, unknown>, purpose?: "dedup"): boolean {
+  if (isVocalInspection(tool, params) || isVocalPreview(tool, params)) return true;
   if (tool === "music_analyze" && params.project_import !== undefined) return false;
   if (projectIndependentOperation(tool, params) === "audio_transcription_providers") return true;
   if (tool === "music_style" && ["save_reference_bundle", "invalidate_reference_bundles"].includes(String(params.action))) return false;

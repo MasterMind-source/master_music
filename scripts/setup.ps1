@@ -8,6 +8,7 @@ param(
     [switch]$Start,
     [switch]$InstallApp,
     [string]$InstallDirectory,
+    [switch]$CheckCxx,
     [switch]$Help
 )
 
@@ -25,6 +26,7 @@ Usage: powershell -ExecutionPolicy Bypass -File scripts\setup.ps1 [options]
   -InstallApp       Build and silently install the Windows installer.
   -InstallDirectory Choose where -InstallApp installs the program on first install.
   -Start            Launch the installed app with -InstallApp, or start from source.
+  -CheckCxx         Check the x64 MSVC C++17 compiler and exit.
   -Help             Show this help.
 '@
     return
@@ -44,6 +46,32 @@ function Update-SessionPath {
         ([Environment]::GetEnvironmentVariable('Path', 'User'))
     )
     $env:Path = (($env:Path -split ';') + $paths | Where-Object { $_ } | Select-Object -Unique) -join ';'
+}
+
+function Find-MsvcCompiler {
+    $compiler = Get-Command cl.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($compiler) { return $compiler.Source }
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    if (Test-Path -LiteralPath $vswhere -PathType Leaf) {
+        & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 `
+            -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\cl.exe' | Select-Object -First 1
+    }
+}
+
+function Confirm-MsvcCxx17 {
+    $hint = 'Install the Desktop development with C++ workload in Visual Studio Build Tools, including the x64 MSVC toolset and Windows SDK.'
+    $compiler = Find-MsvcCompiler
+    if (!$compiler) { throw "C++17 compiler cl.exe was not found. $hint" }
+    $source = Join-Path ([IO.Path]::GetTempPath()) ('MasterMusic-Cxx-' + [guid]::NewGuid() + '.cpp')
+    try {
+        # Syntax-only probe that also works outside a Visual Studio developer shell.
+        Set-Content -LiteralPath $source -Encoding ASCII -Value 'static_assert(_MSVC_LANG >= 201703L, "C++17 is required");'
+        & $compiler /nologo /std:c++17 /Zs $source
+        if ($LASTEXITCODE -ne 0) { throw "MSVC cl.exe failed the C++17 check. $hint" }
+        Write-Host "C++17: $compiler"
+    } finally {
+        if (Test-Path -LiteralPath $source) { Remove-Item -LiteralPath $source }
+    }
 }
 
 function Test-Node {
@@ -151,11 +179,7 @@ function Install-Node($Temp) {
 }
 
 function Install-Rust($Temp) {
-    $msvc = [bool](Get-Command cl.exe -ErrorAction SilentlyContinue)
-    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-    if (!$msvc -and (Test-Path $vswhere)) {
-        $msvc = [bool](& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)
-    }
+    $msvc = [bool](Find-MsvcCompiler)
     $hostTriple = if ($msvc) { 'x86_64-pc-windows-msvc' } else { 'x86_64-pc-windows-gnu' }
     $installer = Join-Path $Temp 'rustup-init.exe'
     Get-Download 'https://win.rustup.rs/x86_64' $installer
@@ -213,6 +237,10 @@ function Invoke-NodeScript([string[]]$Arguments) {
 }
 
 Update-SessionPath
+if ($CheckCxx) {
+    Confirm-MsvcCxx17
+    return
+}
 $cache = Join-Path $env:LOCALAPPDATA 'MasterMusic\decoders'
 $gnuTools = Join-Path $env:LOCALAPPDATA 'MasterMusic\toolchains\gnu'
 Push-Location (Join-Path $PSScriptRoot '..')

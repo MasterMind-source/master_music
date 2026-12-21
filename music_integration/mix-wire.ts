@@ -12,6 +12,20 @@ export function supportsMixV025(discovery: Fields | undefined): boolean {
     mix.mix_v025?.schema_version === '2.0' && mix.mix_v025.minimum_app_version === '0.2.5';
 }
 
+export function supportsVocalFxV1(discovery: Fields | undefined): boolean {
+  return discovery?.desktop_edit?.vocal_fx_v1 === true ||
+    (Array.isArray(discovery?.capabilities) && discovery.capabilities.some((c: Fields) =>
+      c?.capability_id === 'engine.mix.control' && c.availability === 'available' && c.vocal_fx_v1 === true));
+}
+
+export function usesVocalFxV1(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(usesVocalFxV1);
+  if (!value || typeof value !== 'object') return false;
+  const row = value as Fields;
+  return isVocalEffect(row.effect_id) || row.profile_id !== undefined ||
+    row.noise_profiles !== undefined || Object.values(row).some(usesVocalFxV1);
+}
+
 export function usesMixV025(value: unknown): boolean {
   if (Array.isArray(value)) return value.some(usesMixV025);
   if (!value || typeof value !== 'object') return false;
@@ -83,7 +97,36 @@ export function prepareMixArguments(input: unknown): unknown {
 
 const unit = [0, 1] as const;
 const filters = { hp_freq: [0, 2000], lp_freq: [0, 20000] } as const;
+// Each tuple contains the inclusive minimum, inclusive maximum and engine default.
+export const vocalFxParameterSpecs = {
+  noise_reduction: {
+    reduction_db: [0, 24, 12], sensitivity: [0.5, 2, 1], smoothing: [0, 1, 0.5], mix: [0, 1, 1],
+  },
+  deesser: {
+    frequency_hz: [4000, 10000, 6800], threshold_db: [-48, 0, -24],
+    max_reduction_db: [0, 24, 8], ratio: [1.5, 12, 4], mix: [0, 1, 1],
+  },
+} as const;
+export type VocalEffectId = keyof typeof vocalFxParameterSpecs;
+export const vocalEffectIds = Object.keys(vocalFxParameterSpecs) as VocalEffectId[];
+export function isVocalEffect(id: unknown): id is VocalEffectId {
+  return typeof id === 'string' && Object.hasOwn(vocalFxParameterSpecs, id);
+}
+
+export const noiseProfileIdPattern = /^[A-Za-z0-9_-]{1,64}$/;
+export const vocalFxParameterDescription = 'Requires Schema 2.0 and vocal_fx_v1. ' +
+  vocalEffectIds.map(id => id + ' parameters (inclusive, with engine defaults): ' +
+    Object.entries(vocalFxParameterSpecs[id]).map(([key, [min, max, value]]) =>
+      `${key} ${min}..${max} (default ${value})`).join(', ') + '.').join(' ');
+
+export const effectDefaults = Object.fromEntries(vocalEffectIds.map(id => [id,
+  Object.fromEntries(Object.entries(vocalFxParameterSpecs[id]).map(([key, spec]) => [key, spec[2]])),
+])) as { [Id in VocalEffectId]: { [Key in keyof typeof vocalFxParameterSpecs[Id]]: number } };
+
 export const effectRanges: Record<string, Record<string, readonly [number, number]>> = {
+  ...Object.fromEntries(vocalEffectIds.map(id => [id,
+    Object.fromEntries(Object.entries(vocalFxParameterSpecs[id]).map(([key, [min, max]]) => [key, [min, max] as const])),
+  ])),
   eq: { ...filters, master_gain: [-20, 20] },
   compressor: { attack: [0.1, 100], release: [1, 2000], ratio: [1, 20], threshold: [-60, 0],
     makeup: [0, 30], detector_hpf_hz: [0, 2000], blend: unit },
@@ -100,3 +143,4 @@ for (const band of ["low", "band1", "band2", "band3", "band4", "high"]) {
   effectRanges.eq[band + "_freq"] = [20, 20000];
   effectRanges.eq[band + "_q"] = [0.1, 20];
 }
+export const effectIds = ['comp', ...Object.keys(effectRanges)] as [string, ...string[]];

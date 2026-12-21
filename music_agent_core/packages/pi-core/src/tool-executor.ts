@@ -1,14 +1,16 @@
+import { randomUUID } from "node:crypto";
 import { hostArguments, normalizeMix } from "../../../../music_integration/mix-wire.ts";
 import { audioOperation, batchAudioOperation, projectIndependentOperation } from "../../integration-port/src/audio-operation.ts";
 import { isDelegatableArrangerStage, type ActiveArranger, MusicInvariantsMemory } from "../../music-domain/src/music-memory.ts";
 import { activeArrangerOf, GENERIC_ARRANGER, GENERIC_SEAM_ARRANGER_ID, resolveArrangementStrategy } from "../../music-domain/src/full-song-orchestrator.ts";
 import type { CapabilityRequest, CapabilityResponse } from "../../integration-port/src/index.ts";
 import { backingBalance } from "../../music-domain/src/phrase-loop.ts";
-import { currentPhraseReview, phraseWindow, writeReceipt } from "./phrase-readback.ts";
+import { currentPhraseReview, phraseWindow, vocalReadback, writeReceipt } from "./phrase-readback.ts";
 import { normalizeBatchSteps } from "./context-optimizer.ts";
-import { InvalidTimeRange, arrangerRange, checkLockedScopeViolation, groupLocks, needsRouting, mixDependencies } from "./lock-guard.ts";
+import { type CandidateVocalLocks, type CheckedVocalLocks, InvalidTimeRange, arrangerRange, checkLockedScopeViolation,
+  groupLocks, isLocalVocalPatch, needsRouting, mixDependencies } from "./lock-guard.ts";
 import { needsRecovery, resolveTrackRole, syncMusicMemoryFromResult } from "./memory-sync.ts";
-import { isReadOnlyMusicTool } from "./tool-read-policy.ts";
+import { isReadOnlyMusicTool, isVocalInspection, isVocalPreview } from "./tool-read-policy.ts";
 export { isReadOnlyMusicTool } from "./tool-read-policy.ts";
 import { v2ToolSchemas } from "./v2-tool-schemas.ts";
 
@@ -33,7 +35,11 @@ export function createMusicToolExecutor(
   memory: MusicInvariantsMemory,
   onMemoryChanged?: () => Promise<void> | void,
   onRecoveryChanged?: (required: boolean, result: CapabilityResponse) => void,
-  options: { mixOnly?: boolean; authoritativeIds?: boolean; onCacheHit?: (key: string, tool: string) => void; onCacheMiss?: (tool: string) => void } = {},
+  options: {
+    mixOnly?: boolean; candidate?: boolean; authoritativeIds?: boolean;
+    vocalLocks?: CandidateVocalLocks;
+    onCacheHit?: (key: string, tool: string) => void; onCacheMiss?: (tool: string) => void;
+  } = {},
 ) {
   let tail = Promise.resolve();
   let pendingWrites = 0;
@@ -91,10 +97,13 @@ export function createMusicToolExecutor(
       const isPackApply = (name: string, input: Record<string, unknown>) => name === "music_sound" && input.action === "pack_apply";
       const packApply = isPackApply(tool, params);
       const revisionEdit = tool === "music_revise";
+      const vocalPatch = revisionEdit && params.action === "vocal_patch";
+      const vocalPreview = isVocalPreview(tool, params);
+      const vocalInspection = isVocalInspection(tool, params);
       const mixEdit = tool === "music_mix" || tool === "music_mix_update";
       const receiptImport = tool === "music_arrange" && params.action === "import_midi" ||
         tool === "music_style" && params.action === "import_reference_tracks";
-      const explicitOperation = receiptImport || arrangerStage || packApply || revisionEdit || mixEdit;
+      const explicitOperation = receiptImport || arrangerStage || packApply || revisionEdit || mixEdit || vocalPreview;
       const suppliedRevision = explicitOperation && typeof params.expected_revision === "number" ? params.expected_revision : undefined;
       const expectedRevision = receiptImport ? suppliedRevision ?? request.expected_revision : request.expected_revision ?? suppliedRevision;
       const operationId = !options.authoritativeIds && explicitOperation && typeof params.operation_id === "string" ? params.operation_id : request.operation_id ?? request.operationId ?? "";
@@ -128,9 +137,14 @@ export function createMusicToolExecutor(
           (step.op === "music_batch" && contains(normalizeBatchSteps(step.steps), predicate)));
       if (contains(batchSteps, name => name === "music_skill"))
         return reply("rejected", "skill_not_supported_in_batch", "invalid_input");
+      if (contains(batchSteps, (name, input) => isVocalInspection(name, input) || isVocalPreview(name, input) ||
+          name === "music_revise" && input.action === "vocal_patch"))
+        return reply("rejected", "vocal_tool_not_supported_in_batch", "invalid_input");
       const batchAudio = tool === "music_batch" && batchAudioOperation(params.steps);
       if (batchAudio) return reply("rejected", batchAudio + "_not_supported_in_batch", "invalid_input");
       if (invalidStyle(tool, params) || contains(batchSteps, invalidStyle)) return reply("rejected", "unknown_style_action", "invalid_input");
+      if (options.mixOnly && (vocalPatch || vocalPreview))
+        return reply("rejected", "candidate_operation_forbidden", "precondition");
       if (before.recovery_required && !readOnly && !audioRequest) return rejectRecovery();
       const invalidReviseId = (name: string, input: Record<string, unknown>) => name === "music_revise" &&
         ["track_id", "session_id", "clip_id", "operation_id"].some(key =>
@@ -138,8 +152,27 @@ export function createMusicToolExecutor(
       if (invalidReviseId(tool, params) || contains(batchSteps, invalidReviseId))
         return reply("rejected", "invalid_tool_arguments", "invalid_input");
       let lock;
+      let checked: CheckedVocalLocks | undefined;
       try {
         lock = audioRequest ? undefined : checkLockedScopeViolation(memory, tool, params);
+        if (lock && vocalPatch && options.candidate && before.session_id && typeof params.region_id === "string" &&
+            typeof params.track_id === "string" && Number.isSafeInteger(expectedRevision) &&
+            expectedRevision === params.expected_revision && expectedRevision === before.revision && isLocalVocalPatch(params)) {
+          // Read through the same host-scoped port while this candidate call
+          // owns the queue. Neither transcript nor persisted memory is a lock input.
+          const read = await Promise.resolve().then(() => invoke({
+            operation: "inspect_view", operation_id: "vocal-lock:" + randomUUID(), expected_revision: expectedRevision,
+            input: { view: "vocal_edits", session_id: before.session_id, track_id: params.track_id, region_id: params.region_id },
+          })).catch(() => undefined);
+          const raw = read?.result as Record<string, unknown> | undefined;
+          const trusted = read?.status === "succeeded" && read.revision_confirmed !== false &&
+            raw?.revision === expectedRevision ? capabilityResultBody(read) : undefined;
+          if (trusted && !trusted.error_code && !needsRecovery(trusted) && memory.snapshot().hash === before.hash) {
+            const scopes = lock.locks;
+            lock = checkLockedScopeViolation(memory, tool, params, undefined, trusted);
+            if (!lock) checked = new Map([[params.track_id, scopes]]);
+          }
+        }
       } catch (error) {
         if (error instanceof InvalidTimeRange) return reply("rejected", error.message, "invalid_input");
         throw error;
@@ -242,10 +275,16 @@ export function createMusicToolExecutor(
         forwarded = { ...request, input };
       }
       if (!readOnly && !audioRequest && before.locked_scopes.length)
-        forwarded = { ...forwarded, locked_tracks: groupLocks(before, before) };
+        forwarded = { ...forwarded, locked_tracks: groupLocks(before, before, checked) };
       let result: CapabilityResponse;
+      // A staging call can only use its own mapping. Commit needs the union
+      // of successful mappings from this isolated vocal candidate.
+      const { vocalLocks } = options;
       try {
+        if (checked && vocalLocks) vocalLocks.current = checked;
         result = await invoke(forwarded);
+        if (checked && vocalLocks && result.status === "succeeded" && !result.error_code)
+          for (const [id, scopes] of checked) vocalLocks.staged.set(id, scopes);
       } catch (error) {
         if (tool === "music_style" && params.action === "learn_arranger") {
           result = reply("uncertain", "learn_arranger_result_pending_check", "uncertain", {
@@ -258,6 +297,8 @@ export function createMusicToolExecutor(
             error: String(error), retryable: false, recovery_hint: "read_current_session_summary_before_any_write",
           });
         }
+      } finally {
+        if (vocalLocks) delete vocalLocks.current;
       }
       if (audioRequest) return result;
       let body = capabilityResultBody(result);
@@ -281,7 +322,8 @@ export function createMusicToolExecutor(
           syncMusicMemoryFromResult(memory, body, tool, params, before.revision);
         }
       }
-      const recovery = needsRecovery(body);
+      const readRecovery = body.recovery_condition === "RECOVERY_REQUIRED" || body.error_code === "recovery_required";
+      const recovery = needsRecovery(body) && (!(vocalInspection || vocalPreview) || readRecovery);
       const revision = typeof body.revision === "number" ? body.revision : undefined;
       const validRevision = Number.isSafeInteger(revision) && revision! >= (before.revision ?? 0);
       const validSummary = summary && !scopedSummary && typeof body.session_id === "string" && !!body.session_id &&
@@ -305,9 +347,10 @@ export function createMusicToolExecutor(
           result = rejectRecovery();
           onRecoveryChanged?.(true, result);
         }
-        if (!options.mixOnly && result.status === "succeeded" && (!before.recovery_required || validSummary && !before.disk_reopen_required) &&
+        if ((!options.mixOnly || vocalInspection) && result.status === "succeeded" && (!before.recovery_required || validSummary && !before.disk_reopen_required) &&
           (readOnly || !operationId || !seen.has(operationId) || seen.get(operationId) !== revision)) {
-          syncMusicMemoryFromResult(memory, body, tool, params, result.revision);
+          if (result.revision_confirmed !== false || !(vocalInspection || vocalPatch))
+            syncMusicMemoryFromResult(memory, body, tool, params, result.revision);
           if (blueprintCall && !before.recovery_required && body.blueprint &&
               (setup || !before.role_map || typeof params.arranger_id === "string")) {
             const after = memory.snapshot();
@@ -367,6 +410,10 @@ export function createMusicToolExecutor(
           ...(forwarded.locked_tracks?.length ? { locked_tracks: forwarded.locked_tracks } : {}), ...receipt,
         } };
       }
+      if (result.status === "succeeded" && result.revision_confirmed !== false && (vocalInspection || vocalPatch || vocalPreview)) {
+        const readback = vocalReadback(body);
+        if (readback) result = { ...result, result: { ...body, vocal_readback: readback } };
+      }
       if (before.hash !== memory.snapshot().hash) await onMemoryChanged?.();
       return result;
     };
@@ -375,6 +422,7 @@ export function createMusicToolExecutor(
       const responseResult = response.result && typeof response.result === "object" ? { ...(response.result as Record<string, unknown>) } : {};
       const steering: Record<string, unknown> = {};
       if (code === "stale_expected_revision") { steering.current_revision = memory.snapshot().revision; steering.next_action = "retry_with_current_revision_or_inspect_summary"; }
+      if (code === "stale_vocal_analysis") steering.next_action = "reinspect_vocal_edits_and_reanalyze_vocal_notes";
       if (code === "locked_scope_violation") steering.next_action = "modify_outside_locked_bars_or_ask_user_to_unlock";
       if (code === "edit_while_playing") steering.next_action = "call music_audition_render(action='audition', transport_action='stop') then retry";
       if (code === "arranger_delegation_disabled") { steering.active_arranger = memory.snapshot().active_arranger; steering.next_action = "compose_with_edit_midi_or_switch_arranger"; }

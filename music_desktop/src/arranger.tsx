@@ -3,9 +3,11 @@ import { safeCopy, verifiedCopy, type SafeCopy } from "./safe-export";
 import { ExportModal } from "./export-modal";
 import { Mixer } from "./mixer";
 import { MixPreview, matchGain, type MixSide, type useMixOptimization } from "./mix-optimization";
-import { useMemo, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode, type RefObject } from "react";
+import { useMemo, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ComponentProps, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from "react";
+import { createPortal } from "react-dom";
 import { barAt, barBeat, beatSeconds, secondsBeat, visibleBarlines } from "./transport";
 import { createPlayhead, playbackBeat, splitPosition, type Playhead } from "./arranger-playhead";
+import { vocalDeliverables } from "./desktop-types";
 import type { ScoreGrid } from "./desktop-types";
 import type {
   AuditionLoudnessReading,
@@ -17,12 +19,19 @@ import type {
   Track,
   Clip,
   Region,
+  AudioCropStep,
+  AudioEnvelopeEdit,
+  AudioWaveformWindowRequest,
+  AudioWaveformWindowResult,
   SampleProgress,
   MidiImportDraft,
   MidiImportResult,
   ReferenceHarmonyChoice,
   ReferenceHarmonySource,
   ReferenceRange,
+  VocalBundleExportRequest,
+  VocalBundleExportResult,
+  VocalDeliverable,
 } from "./desktop-types";
 import { AuditionNotes, auditionPoint, type AuditionNote } from "./audition-notes";
 import { PianoRoll, type NoteValues } from "./piano-roll";
@@ -30,7 +39,16 @@ import { MidiImportPanel, midiImportError } from "./midi-import-panel";
 import type { ReferenceSetup } from "./reference-setup";
 import { Icon } from "./ui-icon";
 import type { EditorSelection, MusicInvariantsView, TimelineLocation } from "./sync-types";
-type Lane = { track: Track; clips: Clip[]; regions: Region[] };
+import { describeError, recordingErrorCode } from "./error-codes";
+import { calibrateLoopbackLatency, createVocalCaptureController, listVocalCaptureDevices, type LoopbackCalibrationResult, type VocalCapturePhase } from "./vocal-capture";
+import { MAX_PENDING_TAKES, VocalTakeSession } from "./vocal-take-session";
+import { VocalEditor } from "./vocal-editor";
+import { vocalEditFingerprint, type VocalEditorCallbacks } from "./vocal-editor-model";
+import type { BackingPreview, ImportedSample } from "./desktop-types";
+type WaveformRegion = Region & { source_sample_rate?: number; source_frames?: number; content_sha256?: string };
+type Lane = { track: Track; clips: Clip[]; regions: WaveformRegion[] };
+export type VocalEditTarget = { trackId: string; regionId: string };
+type WaveformWindow = Pick<AudioWaveformWindowRequest, "start_sample" | "end_sample" | "buckets">;
 type ExportRequest = {
   format: ExportFormat;
   range: [number, number];
@@ -50,6 +68,32 @@ type DragPreview = {
   invalid?: boolean;
   copy?: boolean;
 };
+type AudioClipHandle = "trim-left" | "trim-right" | "slip" | "gain" | "fade-in" | "fade-out";
+type AudioClipEdit = AudioCropStep | AudioEnvelopeEdit;
+type AudioCrossfade = {
+  left: WaveformRegion;
+  right: WaveformRegion;
+  length: number;
+  enabled: boolean;
+  applied: boolean;
+};
+type AudioGesture = {
+  track: string;
+  revision: number;
+  region: WaveformRegion;
+  beat: number;
+  x: number;
+  y: number;
+} & ({ kind: AudioClipHandle } | { kind: "crossfade"; pair: AudioCrossfade });
+const gainMin = -60;
+const gainMax = 24;
+const audioHandleLabels = {
+  "trim-left": "左侧裁剪",
+  "trim-right": "右侧裁剪",
+  gain: "片段增益",
+  "fade-in": "淡入",
+  "fade-out": "淡出",
+} as const;
 const minimumClipLength = 1 / 960;
 const MAX_ZOOM = 80;
 const BASE_MIN_ZOOM = 0.25;
@@ -59,6 +103,218 @@ const rollRatioKey = "music-piano-roll-ratio";
 const defaultRollRatio = 0.56;
 const minRollHeight = 240;
 const minTimelineHeight = 140;
+
+export function audioClipCapabilities(summary?: Pick<Summary, "schema_version" | "audio_envelope_v1">) {
+  const trimAndSlip = summary?.audio_envelope_v1 === true;
+  return { trimAndSlip, envelope: trimAndSlip && summary.schema_version === "2.0" };
+}
+
+export function audioCropForDrag(region: WaveformRegion, kind: "trim-left" | "trim-right" | "slip",
+  sampleDelta: number, projectRate: number): AudioCropStep | undefined {
+  const { position_samples: start, offset_samples: offset, length_samples: length } = region;
+  const sourceLength = region.max_length_samples !== undefined
+    ? offset + region.max_length_samples
+    : region.source_frames && region.source_sample_rate
+      ? Math.round(region.source_frames * projectRate / region.source_sample_rate)
+      : offset + length;
+  const step = { op: "audio_crop", region_id: region.region_id } as const;
+  const delta = Math.round(sampleDelta);
+  if (kind === "slip") {
+    // The waveform follows the pointer inside the stationary clip.
+    const next = Math.max(0, Math.min(sourceLength - length, offset - delta));
+    return next === offset ? undefined : { ...step, source_offset_samples: next };
+  }
+  if (kind === "trim-left") {
+    const shift = Math.max(-Math.min(start, offset), Math.min(length - 1, delta));
+    return shift === 0 ? undefined : {
+      ...step, start_sample: start + shift, length_samples: length - shift, source_offset_samples: offset + shift,
+    };
+  }
+  const next = Math.max(1, Math.min(sourceLength - offset, length + delta));
+  return next === length ? undefined : {
+    ...step, start_sample: start, length_samples: next, source_offset_samples: offset,
+  };
+}
+
+export function audioGainForDrag(gain: number, upPixels: number) {
+  return Math.max(gainMin, Math.min(gainMax, Math.round((gain + upPixels / 2) * 10) / 10));
+}
+
+export function audioFadeForDrag(region: Region, kind: "fade-in" | "fade-out", sampleDelta: number) {
+  const fadeIn = region.fade_in_samples ?? 0, fadeOut = region.fade_out_samples ?? 0;
+  const duration = kind === "fade-in" ? fadeIn : fadeOut;
+  const limit = region.length_samples - (kind === "fade-in" ? fadeOut : fadeIn);
+  return Math.max(0, Math.min(limit, duration + Math.round(sampleDelta)));
+}
+
+const audioEnd = (region: Region) => region.position_samples + region.length_samples;
+
+export function findAudioCrossfades(regions: WaveformRegion[]): AudioCrossfade[] {
+  const ordered = regions.slice().sort((a, b) => a.position_samples - b.position_samples || audioEnd(a) - audioEnd(b));
+  const pairs: AudioCrossfade[] = [];
+  ordered.forEach((left, i) => {
+    const end = audioEnd(left);
+    for (let j = i + 1; j < ordered.length; j++) {
+      const right = ordered[j];
+      const length = end - right.position_samples;
+      if (length <= 0) break;
+      if (end > audioEnd(right)) continue;
+      pairs.push({
+        left, right, length,
+        enabled: length <= left.length_samples - (left.fade_in_samples ?? 0) &&
+          length <= right.length_samples - (right.fade_out_samples ?? 0),
+        applied: left.fade_out_samples === length && right.fade_in_samples === length,
+      });
+    }
+  });
+  return pairs;
+}
+
+function formatClipGain(gain: number) {
+  return `${gain > 0 ? "+" : ""}${gain.toFixed(1)} dB`;
+}
+
+export function importArrangementSample(
+  summary: Summary | undefined, id: string, track: string | null, beat: number, rev: number, files?: File[],
+) {
+  const options = summary?.audio_stream_v1 === true && summary.schema_version === "2.0"
+    ? { longMedia: true } : undefined;
+  return files
+    ? window.desktop.dropAudioSample(id, files, track, beat, rev, options)
+    : window.desktop.importSample(id, track, beat, rev, options);
+}
+
+export function visibleWaveformWindow(
+  region: WaveformRegion, timeline: Summary["timeline"], origin: number, endBeat: number, pixelsPerBeat: number,
+): WaveformWindow | undefined {
+  const rate = region.source_sample_rate;
+  const frames = region.source_frames;
+  const first = Math.max(origin, region.start_beat);
+  const last = Math.min(endBeat, region.end_beat);
+  if (!rate || !frames || first >= last) return;
+  const ratio = rate / timeline.sample_rate;
+  const clipStart = Math.floor(region.offset_samples * ratio);
+  const clipEnd = Math.min(frames, Math.ceil((region.offset_samples + region.length_samples) * ratio));
+  const nativeSample = (beat: number) => (beatSeconds(timeline, beat) * timeline.sample_rate -
+    region.position_samples + region.offset_samples) * ratio;
+  const from = nativeSample(first), to = nativeSample(last);
+  // Quantize outward in source frames to reuse windows during small pans.
+  const quantum = 2 ** Math.floor(Math.log2(Math.max(1, (to - from) / 32)));
+  const start_sample = Math.max(clipStart, Math.floor(from / quantum) * quantum);
+  const end_sample = Math.min(clipEnd, Math.ceil(to / quantum) * quantum);
+  if (start_sample >= end_sample) return;
+  const pixels = Math.max(1, (last - first) * pixelsPerBeat);
+  const buckets = Math.min(4096, end_sample - start_sample, 2 ** Math.ceil(Math.log2(pixels)));
+  return { start_sample, end_sample, buckets };
+}
+
+export function waveformCacheKey(scope: string, revision: number, source: string, request: AudioWaveformWindowRequest,
+  vocalEdit?: Region["vocal_edit"]) {
+  const { track_id, region_id, txn_id, candidate_revision, start_sample, end_sample, buckets } = request;
+  return JSON.stringify([scope, revision, source, vocalEditFingerprint(vocalEdit), track_id, region_id,
+    txn_id, candidate_revision, start_sample, end_sample, buckets]);
+}
+
+export function createWaveformCache(limit = 48) {
+  const entries = new Map<string, AudioWaveformWindowResult>();
+  return {
+    get(key: string) {
+      const value = entries.get(key);
+      if (value) {
+        entries.delete(key);
+        entries.set(key, value);
+      }
+      return value;
+    },
+    set(key: string, value: AudioWaveformWindowResult) {
+      entries.delete(key);
+      entries.set(key, value);
+      if (entries.size > limit) entries.delete(entries.keys().next().value!);
+    },
+  };
+}
+
+export async function loadWaveformWindow(
+  cache: ReturnType<typeof createWaveformCache>, key: string, request: AudioWaveformWindowRequest,
+  digest: string | undefined, query: (request: AudioWaveformWindowRequest) => Promise<AudioWaveformWindowResult>,
+  signal: AbortSignal,
+) {
+  if (signal.aborted || cache.get(key)) return false;
+  try {
+    const result = await query(request);
+    if (signal.aborted || (digest && result.content_sha256 !== digest) ||
+        result.start_sample !== request.start_sample || result.end_sample !== request.end_sample ||
+        result.candidate_revision !== request.candidate_revision || result.peaks.length > request.buckets ||
+        !Number.isSafeInteger(result.bucket_span) || result.bucket_span <= 0 ||
+        result.peaks.length !== Math.ceil((result.end_sample - result.start_sample) / result.bucket_span)) return false;
+    cache.set(key, result);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function drawRegionWaveform(
+  g: Pick<CanvasRenderingContext2D, "fillRect">, region: WaveformRegion, timeline: Summary["timeline"] | undefined,
+  layered: AudioWaveformWindowResult | undefined,
+  { x, width, center, height, zoom }: { x: number; width: number; center: number; height: number; zoom: number },
+  legacySource?: WaveformRegion,
+) {
+  const sourceX = (seconds: number, t: Summary["timeline"]) => {
+    const time = (region.position_samples - region.offset_samples) / t.sample_rate + seconds;
+    return x + Math.max(0, Math.min(width, (secondsBeat(t, time) - region.start_beat) * zoom));
+  };
+  if (layered && timeline) {
+    const sampleX = (frame: number) => sourceX(frame / layered.sample_rate, timeline);
+    layered.peaks.forEach(({ min, max }, i) => {
+      const frame = layered.start_sample + i * layered.bucket_span;
+      const left = sampleX(frame);
+      const right = sampleX(Math.min(layered.end_sample, frame + layered.bucket_span));
+      const top = center - Math.max(-1, Math.min(1, max)) * height / 2;
+      const bottom = center - Math.max(-1, Math.min(1, min)) * height / 2;
+      if (right > left) g.fillRect(left, top, right - left, Math.max(1, bottom - top));
+    });
+    return;
+  }
+  const peaks = (legacySource ?? region).peaks ?? [];
+  peaks.forEach((peak, i) => {
+    const barHeight = Math.max(2, Math.min(1, peak) * height);
+    if (legacySource && timeline) {
+      const first = legacySource.offset_samples;
+      const stride = Math.ceil(legacySource.length_samples / 256);
+      const a = sourceX((first + i * stride) / timeline.sample_rate, timeline);
+      const b = sourceX((first + Math.min(legacySource.length_samples, (i + 1) * stride)) / timeline.sample_rate, timeline);
+      if (b > a) g.fillRect(a, center - barHeight / 2, b - a, barHeight);
+      return;
+    }
+    g.fillRect(x + width * i / peaks.length, center - barHeight / 2, Math.max(1, width / peaks.length), barHeight);
+  });
+}
+
+function previewAudioRegion(region: WaveformRegion, edit: AudioClipEdit, timeline: Summary["timeline"]): WaveformRegion {
+  if ("op" in edit) {
+    if (edit.region_id !== region.region_id) return region;
+    const position = edit.start_sample ?? region.position_samples;
+    const length = edit.length_samples ?? region.length_samples;
+    const fadeIn = region.fade_in_samples ?? 0, fadeOut = region.fade_out_samples ?? 0;
+    const totalFade = fadeIn + fadeOut;
+    const nextFadeIn = totalFade > length ? Math.floor(fadeIn * length / totalFade) : fadeIn;
+    return {
+      ...region,
+      position_samples: position, length_samples: length, offset_samples: edit.source_offset_samples ?? region.offset_samples,
+      start_beat: secondsBeat(timeline, position / timeline.sample_rate),
+      end_beat: secondsBeat(timeline, (position + length) / timeline.sample_rate),
+      fade_in_samples: nextFadeIn, fade_out_samples: totalFade > length ? length - nextFadeIn : fadeOut,
+    };
+  }
+  if (edit.crossfade) {
+    const { left_region_id, right_region_id, length_samples } = edit.crossfade;
+    if (region.region_id === left_region_id) return { ...region, fade_out_samples: length_samples };
+    if (region.region_id === right_region_id) return { ...region, fade_in_samples: length_samples };
+    return region;
+  }
+  return edit.region_id === region.region_id ? { ...region, ...edit } : region;
+}
 
 function clampZoom(value: number, minZoom: number): number {
   if (!Number.isFinite(value)) return 18;
@@ -185,10 +441,528 @@ export function WorkbenchAudio({
   return <audio {...props} ref={player} src={src}/>;
 }
 
+type VocalRecordingTarget = {
+  trackId: string | null;
+  name: string;
+  revision: number;
+  timeline: Summary["timeline"];
+  startBeat: number;
+  backingEndBar?: number;
+};
+
+function VocalRecordingBar({ taskId, target, blocked, onImported, onClose }: {
+  taskId: string;
+  target: VocalRecordingTarget;
+  blocked: boolean;
+  onImported: (take: ImportedSample) => Promise<void>;
+  onClose: () => void;
+}) {
+  const { timeline, startBeat } = target;
+  const startBar = barAt(timeline, startBeat);
+  const mounted = useRef(true);
+  const closing = useRef(false);
+  const [closePending, setClosePending] = useState(false);
+  const [error, setError] = useState<ReturnType<typeof describeError>>();
+  const [notice, setNotice] = useState("");
+  const [phase, setPhase] = useState<VocalCapturePhase>({ phase: "idle" });
+  const [peak, setPeak] = useState(0);
+  const [elapsed, setElapsed] = useState(0);
+  const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
+  const [deviceId, setDeviceId] = useState("");
+  const [countIn, setCountIn] = useState(true);
+  const [metronome, setMetronome] = useState(true);
+  const [calibrations, setCalibrations] = useState(new Map<string, LoopbackCalibrationResult>());
+  const [calibrating, setCalibrating] = useState(false);
+  const [backing, setBacking] = useState<BackingPreview | null>();
+  const [backingRetry, retryBacking] = useState(0);
+  const [backingFailed, setBackingFailed] = useState(false);
+  const calibrationJob = useRef<{ abort: AbortController; done: Promise<unknown> } | null>(null);
+  const takeJob = useRef<Promise<unknown> | null>(null);
+  const cleanupJob = useRef<Promise<void> | null>(null);
+  const createdTrack = useRef<{ id: string; revision: number } | null>(null);
+  const captureDevice = useRef("");
+  const takeDevices = useRef(new Map<string, string>());
+  const auditionPlayer = useRef<HTMLAudioElement>(null);
+
+  function report(error: unknown) {
+    const code = recordingErrorCode(error);
+    if (mounted.current && !closing.current && code !== "recording_cancelled") {
+      setError(code === "track_missing"
+        ? { ...describeError({ code: "stale_expected_revision" }), steps: ["目标音轨已移除，请关闭录音条并重新选择音轨。"] }
+        : describeError({ code: code ?? "recording_io_error" }));
+    }
+  }
+
+  const [takeSession] = useState(() => {
+    const api = window.desktop.recording;
+    return new VocalTakeSession<ImportedSample>(taskId, {
+      async commitTake(id, { trackId, expectedRevision, startBeat, takeId, stagedToken, latencySamples }) {
+        if (startBeat === undefined) throw Error("recording_invalid_args");
+        if (trackId === null) {
+          if (!createdTrack.current) {
+            const before = await window.desktop.summary(id);
+            if (before.revision !== expectedRevision) throw Error("stale_expected_revision");
+            if (closing.current) throw Error("recording_cancelled");
+            const usedNames = new Set(before.tracks.map(track => track.name));
+            let name = target.name;
+            for (let suffix = 2; usedNames.has(name); suffix++) name = `${target.name} ${suffix}`;
+            const after = await window.desktop.addAudio(id, name);
+            const previousIds = new Set(before.tracks.map(track => track.track_id));
+            const added = after.tracks.filter(track => track.kind === "audio" && track.name === name && !previousIds.has(track.track_id));
+            if (added.length !== 1) throw Error("track_missing");
+            createdTrack.current = { id: added[0].track_id, revision: after.revision };
+          }
+          ({ id: trackId, revision: expectedRevision } = createdTrack.current);
+        }
+        if (closing.current) throw Error("recording_cancelled");
+        return api.commitTake(id, { takeId, stagedToken, trackId, expectedRevision, startBeat, latencySamples });
+      },
+      discardTake: (id, takeId) => api.discardTake(id, takeId),
+    });
+  });
+  const takes = useSyncExternalStore(takeSession.subscribe, takeSession.getState);
+  const [controller] = useState(() => createVocalCaptureController(taskId, {
+    onPhase(next) {
+      if (mounted.current && !closing.current) {
+        setPhase(next);
+        if (next.phase === "idle") setPeak(0);
+      }
+    },
+    onLevel(_rms, peak) { if (mounted.current && !closing.current) setPeak(peak); },
+    onTake(take) {
+      if (!closing.current && takeSession.addTake(take)) {
+        takeDevices.current.set(take.takeId, captureDevice.current);
+        return;
+      }
+      const discard = window.desktop.recording.discardTake(taskId, take.takeId);
+      takeJob.current = discard;
+      void discard.catch(report).finally(() => { if (takeJob.current === discard) takeJob.current = null; });
+    },
+    onError: report,
+  }));
+
+  const cleanup = useCallback(() => {
+    if (cleanupJob.current) return cleanupJob.current;
+    closing.current = true;
+    const job = calibrationJob.current;
+    job?.abort.abort();
+    const request = Promise.allSettled([controller.dispose(), job?.done])
+      .then(() => Promise.allSettled([takeJob.current]))
+      .then(() => takeSession.discardAll());
+    cleanupJob.current = request;
+    return request;
+  }, [controller, takeSession]);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      void cleanup().catch(() => {});
+    };
+  }, [cleanup]);
+
+  useEffect(() => {
+    if (target.backingEndBar === undefined) {
+      setBacking(null);
+      return;
+    }
+    let live = true;
+    setBackingFailed(false);
+    const request = controller.prepareBackingPreview({ startBar, endBar: target.backingEndBar,
+      muteTrackIds: target.trackId ? [target.trackId] : [] });
+    void request.then(preview => {
+      if (!live || closing.current) return;
+      const offset = beatSeconds(timeline, startBeat) - beatSeconds(timeline, barBeat(timeline, startBar));
+      // The host renders whole bars. The media fragment cues a mid-bar playhead before playback.
+      setBacking(offset > 0 ? { ...preview, url: `${preview.url}#t=${offset.toFixed(6)}` } : preview);
+    }, error => {
+      if (!live || closing.current) return;
+      setBackingFailed(true);
+      report(error);
+    });
+    return () => { live = false; };
+  }, [controller, target, startBar, startBeat, timeline, backingRetry]);
+
+  const idle = phase.phase === "idle";
+  const recording = phase.phase === "recording";
+  const capturing = phase.phase === "count-in" || recording;
+  useEffect(() => {
+    if ((!idle && !capturing) || calibrating || !navigator.mediaDevices) return;
+    let live = true;
+    let version = 0;
+    const update = () => {
+      const current = ++version;
+      void listVocalCaptureDevices().then(list => {
+        if (live && current === version) setDevices(list);
+      }).catch(() => {});
+    };
+    update();
+    navigator.mediaDevices.addEventListener("devicechange", update);
+    return () => {
+      live = false;
+      navigator.mediaDevices.removeEventListener("devicechange", update);
+    };
+  }, [idle, capturing, calibrating]);
+
+  useEffect(() => {
+    if (!recording) return;
+    const start = performance.now();
+    const timer = setInterval(() => setElapsed((performance.now() - start) / 1000), 100);
+    return () => clearInterval(timer);
+  }, [recording]);
+
+  const sessionBusy = takes.status === "committing" || takes.status === "discarding";
+  const committed = takes.committedTakeId !== null;
+  const locked = !idle || calibrating || sessionBusy || closePending || closing.current;
+  const canRecord = !locked && !blocked && takeSession.canAddTake();
+  const calibration = calibrations.get(deviceId);
+  const projectLatency = (result?: LoopbackCalibrationResult) =>
+    result && Math.round(result.latencySamples * timeline.sample_rate / result.sampleRate);
+  const meter = [...(timeline.meter_map ?? [])].reverse().find(point => point.beat <= startBeat) ?? timeline;
+
+  function stopAudition() {
+    auditionPlayer.current?.pause();
+    takeSession.setAuditioningTake(null);
+  }
+
+  function start() {
+    if (!canRecord || backing === undefined || closing.current || calibrationJob.current) return;
+    stopAudition();
+    setError(undefined);
+    setNotice("");
+    setElapsed(0);
+    captureDevice.current = deviceId;
+    // The mic grant is issued in this click stack, before any asynchronous work.
+    void controller.start({ timeline, startBeat,
+      deviceId: deviceId || undefined, countIn, metronome, backing: backing ?? undefined }).catch(report);
+  }
+
+  function calibrate() {
+    if (!canRecord || closing.current || calibrationJob.current) return;
+    stopAudition();
+    setError(undefined);
+    setNotice("");
+    setCalibrating(true);
+    const abort = new AbortController();
+    // Keep the one-shot mic grant within the trusted button click.
+    const done = calibrateLoopbackLatency({ taskId, deviceId: deviceId || undefined, signal: abort.signal }).then(result => {
+      if (!mounted.current || closing.current) return;
+      if (result) setCalibrations(previous => new Map(previous).set(deviceId, result));
+      else setNotice("未测到清晰的回环信号。请检查回环连接或扬声器音量后再试。");
+    }, report).finally(() => {
+      calibrationJob.current = null;
+      if (mounted.current && !closing.current) setCalibrating(false);
+    });
+    calibrationJob.current = { abort, done };
+  }
+
+  function discard(takeId: string) {
+    if (locked || takeJob.current) return;
+    if (takes.auditioningTakeId === takeId) stopAudition();
+    setError(undefined);
+    const job = takeSession.discardTake(takeId);
+    takeJob.current = job;
+    void job.then(() => { takeDevices.current.delete(takeId); }, report).finally(() => { takeJob.current = null; });
+  }
+
+  function commit() {
+    if (locked || blocked || takeJob.current || !selected || selected.status !== "pending" || discardFailed(selected.takeId) || takes.commitError?.uncertain) return;
+    stopAudition();
+    setError(undefined);
+    const latencySamples = projectLatency(calibrations.get(takeDevices.current.get(selected.takeId) ?? ""));
+    const job = takeSession.commitSelectedTake({ trackId: target.trackId, expectedRevision: target.revision, startBeat, latencySamples });
+    takeJob.current = job;
+    void job.then(async result => {
+      if (!mounted.current || closing.current) return;
+      try {
+        await onImported(result);
+      } catch {
+        if (mounted.current && !closing.current) setNotice("录音已入轨，请重新打开工程以更新撤销记录。");
+        return;
+      }
+      if (mounted.current && !closing.current) void close();
+    }, report).finally(() => { if (takeJob.current === job) takeJob.current = null; });
+  }
+
+  async function close() {
+    if (cleanupJob.current) return;
+    stopAudition();
+    setClosePending(true);
+    try {
+      await cleanup();
+    } catch (error) {
+      cleanupJob.current = null;
+      if (mounted.current) {
+        setClosePending(false);
+        setError(describeError({ code: recordingErrorCode(error) ?? "recording_discard_failed" }));
+      }
+      return;
+    }
+    if (mounted.current) onClose();
+  }
+
+  const discardFailed = (takeId: string) => takes.discardErrors.some(error => error.takeId === takeId);
+  const selected = takes.takes.find(take => take.takeId === takes.selectedTakeId);
+  const auditioning = takes.takes.find(take => take.takeId === takes.auditioningTakeId);
+  const startBarBeat = barBeat(timeline, startBar);
+  const beatInBar = 1 + (startBeat - startBarBeat) * meter.denominator / 4;
+  const peakDb = peak > 0 ? 20 * Math.log10(peak) : -Infinity;
+  const stopVisible = !idle;
+  const phaseLabel = phase.phase === "count-in" ? `预备拍 ${phase.beat} / ${phase.beatsPerBar}` :
+    recording ? `录音中 · ${elapsed.toFixed(1)} s` : phase.phase === "preparing" ? "正在连接麦克风…" :
+    phase.phase === "stopping" ? "正在保存录音…" : calibrating ? "正在测量回环延迟…" :
+    takes.status === "committing" ? "正在采纳录音…" : committed ? "录音已入轨" :
+    backingFailed ? "伴奏未就绪" : backing === undefined ? "正在准备伴奏…" : "就绪";
+
+  return <aside className="vocal-record-bar" aria-label="人声录音" data-testid="vocal-record-bar" data-phase={phase.phase}
+    onKeyDown={event => {
+      if (event.key === "Escape" && !sessionBusy) {
+        event.preventDefault();
+        void close();
+      }
+    }}>
+    <header className="vocal-record-heading">
+      <strong>{target.trackId ? target.name : `新建${target.name}轨`}</strong>
+      <small>第 {startBar + 1} 小节 · 第 {Number(beatInBar.toFixed(2))} 拍</small>
+      <button type="button" data-testid="vocal-record-close" disabled={sessionBusy || closePending} onClick={() => void close()}>
+        {closePending ? "关闭中…" : "关闭"}
+      </button>
+    </header>
+    <div className="vocal-record-options">
+      <label>麦克风 <select autoFocus data-testid="vocal-record-mic" value={deviceId} disabled={locked}
+        onChange={event => { setDeviceId(event.target.value); setError(undefined); setNotice(""); }}>
+        <option value="">系统默认</option>
+        {deviceId && !devices.some(device => device.deviceId === deviceId) && <option value={deviceId}>已选麦克风</option>}
+        {devices.filter(device => device.deviceId && device.deviceId !== "default").map((device, index) =>
+          <option key={device.deviceId} value={device.deviceId}>{device.label || `麦克风 ${index + 1}`}</option>)}
+      </select></label>
+      <label><input type="checkbox" data-testid="vocal-record-count-in" checked={countIn} disabled={locked}
+        onChange={event => setCountIn(event.target.checked)} /> 四拍预备拍</label>
+      <label><input type="checkbox" data-testid="vocal-record-metronome" checked={metronome}
+        disabled={calibrating || sessionBusy || closePending || closing.current} onChange={event => {
+          setMetronome(event.target.checked);
+          controller.setMetronome(event.target.checked);
+        }} /> 节拍器</label>
+      <button type="button" data-testid="vocal-record-calibrate" data-record-mic={taskId} disabled={!canRecord} onClick={calibrate}>校准延迟</button>
+      {calibration && <output data-testid="vocal-record-latency">{(1000 * calibration.latencySamples / calibration.sampleRate).toFixed(1)} ms · {projectLatency(calibration)} 采样</output>}
+    </div>
+    <div className="vocal-record-transport">
+      {stopVisible ? <button type="button" className="vocal-record-action" data-testid="vocal-record-stop" data-record-mic={taskId}
+        disabled={phase.phase === "stopping" || closePending} onClick={() => void controller.stop().catch(report)}>停止</button> :
+        <button type="button" className="vocal-record-action" data-testid="vocal-record-start" data-record-mic={taskId}
+          disabled={!canRecord || backing === undefined} onClick={start}>开始录音</button>}
+      <meter className="vocal-record-level" data-testid="vocal-record-level" aria-label="麦克风输入峰值" min={-60} max={0}
+        value={Math.max(-60, Math.min(0, peakDb))} />
+      <span className="vocal-record-phase" aria-live={recording ? "off" : "polite"} data-testid="vocal-record-phase">{phaseLabel}</span>
+      {backingFailed && <button type="button" disabled={locked || blocked} onClick={() => {
+        setError(undefined);
+        retryBacking(attempt => attempt + 1);
+      }}>重试准备伴奏</button>}
+    </div>
+    {error && <p className="vocal-record-error" role="alert" data-testid="vocal-record-error">
+      <strong>{error.code} · {error.title}</strong> {error.summary} {error.steps.join(" ")}
+    </p>}
+    {notice && <small className="vocal-record-notice" role="status">{notice}</small>}
+    {auditioning && <WorkbenchAudio player={auditionPlayer} crossOrigin="anonymous" src={auditioning.previewUrl} preload="auto"
+      data-testid="vocal-record-audio" onEnded={stopAudition} onPlaybackError={() => { stopAudition(); report("recording_audition_failed"); }}
+      onError={() => { stopAudition(); report("recording_audition_failed"); }} />}
+    {takes.takes.length > 0 && <>
+      <ul className="vocal-record-takes" aria-label="录音列表" data-testid="vocal-record-takes">
+        {takes.takes.map(take => <li key={take.takeId}>
+          <label><input type="radio" name="vocal-record-take" data-testid="vocal-record-take-select"
+            checked={selected === take} disabled={locked || committed} onChange={() => { stopAudition(); takeSession.selectTake(take.takeId); }} />
+            {take.label}</label>
+          <small>{take.durationSec.toFixed(1)} s · {Number.isFinite(take.peakDb) ? take.peakDb.toFixed(1) : "−∞"} dB</small>
+          <button type="button" data-testid="vocal-record-take-audition" aria-label={`${auditioning === take ? "停止试听" : "试听"} ${take.label}`}
+            disabled={locked || committed || discardFailed(take.takeId)} onClick={() => {
+              if (auditioning === take) stopAudition();
+              else { auditionPlayer.current?.pause(); setError(undefined); takeSession.setAuditioningTake(take.takeId); }
+            }}>{auditioning === take ? "停止试听" : "试听"}</button>
+          <button type="button" data-testid="vocal-record-take-discard" aria-label={`舍弃 ${take.label}`} disabled={locked || take.status === "committed"}
+            onClick={() => discard(take.takeId)}>舍弃</button>
+        </li>)}
+      </ul>
+      <footer className="vocal-record-footer">
+        <small>{takes.takes.length} / {MAX_PENDING_TAKES} 遍</small>
+        <button type="button" className="vocal-record-action" data-testid="vocal-record-commit"
+          disabled={locked || blocked || selected?.status !== "pending" || discardFailed(selected.takeId) || takes.commitError?.uncertain || committed}
+          onClick={commit}>采纳此遍入轨</button>
+      </footer>
+    </>}
+  </aside>;
+}
+
+const vocalDeliverableLabels: Record<VocalDeliverable, string> = {
+  master: "完整母带（Master）",
+  instrumental: "纯伴奏（Instrumental）",
+  vocal_dry: "干声人声分轨（插入前）",
+  vocal_wet: "湿声人声分轨（含混音效果）",
+};
+const vocalSumCaveat = "母带或总线使用非线性压缩、限幅等效果时，纯伴奏与湿声人声直接相加，无法保证逐位还原母带。";
+const exportCancelled = "导出已取消。";
+
+function vocalDeliveryError(error: unknown) {
+  const message = (error instanceof Error ? error.message : String(error))
+    .replace(/^(?:(?:Error|AbortError):\s*|Error invoking remote method ['"][^'"]+['"]:\s*)+/u, "");
+  if (/^(?:MM-[A-Z-]+\b|\p{Script=Han})/u.test(message)) return message;
+  if (message.startsWith("instrument_missing")) return "部分音轨缺少可用音色，请在音源库检查后重试。";
+  if (message === "stale_export_revision") return "工程已更新，请重新导出。";
+  return "无法完成多形态成品交付，请检查工程和交付目录后重试。";
+}
+
+function VocalDeliveryManifest({ result, card }: {
+  result: VocalBundleExportResult;
+  card: RefObject<HTMLElement | null>;
+}) {
+  const caveat = /\p{Script=Han}/u.test(result.nonlinearSumCaveat) ? result.nonlinearSumCaveat : vocalSumCaveat;
+  return <section ref={card} tabIndex={-1} className="vocal-export-manifest" aria-labelledby="vocal-export-manifest-title"
+    data-testid="vocal-export-manifest">
+    <h3 id="vocal-export-manifest-title">交付清单</h3>
+    <dl>
+      <dt>交付目录</dt><dd data-testid="vocal-export-out-dir">{result.outDir}</dd>
+      <dt>manifest.json</dt><dd data-testid="vocal-export-manifest-path">{result.manifestPath}</dd>
+    </dl>
+    <table aria-label="已交付音频">
+      <thead><tr><th scope="col">文件与交付形式</th><th scope="col">真峰值</th><th scope="col">时长与大小</th></tr></thead>
+      <tbody>{result.files.map(file => {
+        const peak = file.truePeakDbtp.toFixed(2);
+        const size = file.bytes >= 1024 ** 2 ? `${(file.bytes / 1024 ** 2).toFixed(2)} MiB`
+          : file.bytes >= 1024 ? `${(file.bytes / 1024).toFixed(1)} KiB` : `${file.bytes} 字节`;
+        return <tr key={file.filename} data-testid="vocal-export-file" data-deliverable={file.deliverable}>
+          <th scope="row">{file.filename}<small>{vocalDeliverableLabels[file.deliverable]}</small></th>
+          <td>{Number(peak) >= result.limitDbtp ? file.truePeakDbtp : peak} dBTP</td>
+          <td>{(file.frames / file.sampleRate).toFixed(2)} 秒<small>{size}</small></td>
+        </tr>;
+      })}</tbody>
+    </table>
+    <p data-testid="vocal-export-caveat">{caveat}</p>
+  </section>;
+}
+
+function VocalDelivery({ tracks, busy, exporting, submit, cancel }: {
+  tracks: Track[];
+  busy: boolean;
+  exporting: boolean;
+  submit(request: VocalBundleExportRequest): Promise<VocalBundleExportResult | null | undefined>;
+  cancel?: () => Promise<void>;
+}) {
+  const [dialog, setDialog] = useState<{ header: HTMLElement; actions: HTMLElement }>();
+  const [expanded, setExpanded] = useState(false);
+  const [deliverables, setDeliverables] = useState<VocalDeliverable[]>(["master"]);
+  const [selection, setSelection] = useState<string[]>();
+  const [result, setResult] = useState<VocalBundleExportResult>();
+  const [feedback, setFeedback] = useState<{ message: string; error?: boolean }>();
+  const [canceling, setCanceling] = useState(false);
+  const cancelButton = useRef<HTMLButtonElement>(null);
+  const manifest = useRef<HTMLElement>(null);
+
+  useLayoutEffect(() => {
+    // The standard export component owns the native dialog and its close behavior.
+    const header = document.getElementById("export-title")?.parentElement;
+    const actions = header?.closest("dialog")?.querySelector<HTMLElement>(".export-actions");
+    if (header && actions) setDialog({ header, actions });
+  }, []);
+  useLayoutEffect(() => {
+    if (!expanded) return;
+    if (exporting) cancelButton.current?.focus();
+    else if (result) manifest.current?.focus();
+  }, [expanded, exporting, result]);
+
+  const namedVocals = tracks.filter(track => [track.role, track.role_hint, track.name].some(label =>
+    /\b(?:vocals?|vox)\b|人声|主唱|声乐|歌声/u.test(label?.toLowerCase().replace(/[_-]/g, " ") ?? "")));
+  const suggested = namedVocals.length ? namedVocals : tracks.filter(track => track.kind === "audio");
+  const vocalTrackIds = selection === undefined ? suggested.map(track => track.track_id)
+    : tracks.filter(track => selection.includes(track.track_id)).map(track => track.track_id);
+  const hint = !deliverables.length ? "请至少选择一种交付形式。"
+    : !vocalTrackIds.length && deliverables.some(form => form !== "master")
+      ? "导出纯伴奏或人声分轨时，请至少选择一条人声音轨。" : "";
+  const disabled = busy || exporting || canceling;
+
+  async function startDelivery() {
+    if (disabled || hint) return;
+    setFeedback(undefined);
+    setResult(undefined);
+    try {
+      const delivered = await submit({ deliverables: vocalDeliverables.filter(form => deliverables.includes(form)), vocalTrackIds });
+      if (delivered) setResult(delivered);
+      else if (delivered === null) setFeedback({ message: exportCancelled });
+    } catch (error) {
+      const message = vocalDeliveryError(error);
+      setFeedback({ message, error: message !== exportCancelled });
+    }
+  }
+
+  async function cancelDelivery() {
+    if (!cancel || canceling) return;
+    setCanceling(true);
+    try {
+      await cancel();
+    } catch (error) {
+      setFeedback({ message: vocalDeliveryError(error), error: true });
+    } finally {
+      setCanceling(false);
+    }
+  }
+
+  if (!dialog) return null;
+  return <>
+    {createPortal(<button type="button" className="vocal-export-toggle" aria-expanded={expanded}
+      aria-controls={expanded ? "vocal-export-panel" : undefined} disabled={exporting}
+      data-testid="vocal-export-toggle" onClick={() => setExpanded(open => !open)}>多形态成品交付</button>, dialog.header)}
+    {expanded && createPortal(<div id="vocal-export-panel" className="vocal-export-panel" data-testid="vocal-export-panel">
+      <fieldset disabled={disabled} className="vocal-export-options" data-testid="vocal-export-deliverables">
+        <legend>交付形式</legend>
+        <div>{vocalDeliverables.map(form => <label key={form}>
+          <input type="checkbox" checked={deliverables.includes(form)} data-testid={`vocal-export-deliverable-${form}`}
+            onChange={event => setDeliverables(event.target.checked
+              ? [...deliverables, form] : deliverables.filter(value => value !== form))} />
+          <span>{vocalDeliverableLabels[form]}</span>
+        </label>)}</div>
+      </fieldset>
+      <fieldset disabled={disabled} className="vocal-export-options">
+        <legend>指定人声音轨</legend>
+        <div className="vocal-export-tracks" data-testid="vocal-export-tracks">
+          {tracks.map(track => <label key={track.track_id}>
+            <input type="checkbox" checked={vocalTrackIds.includes(track.track_id)}
+              data-testid="vocal-export-track" data-track-id={track.track_id}
+              onChange={event => setSelection(event.target.checked
+                ? [...vocalTrackIds, track.track_id] : vocalTrackIds.filter(id => id !== track.track_id))} />
+            <span title={track.name}>{track.name}</span>
+            {track.kind === "audio" && <small>音频</small>}
+          </label>)}
+          {!tracks.length && <small>工程暂无音轨。</small>}
+        </div>
+      </fieldset>
+      {!result && <div className="vocal-export-note" data-testid="vocal-export-note">
+        <p>发布前会检查整曲及完整自然尾音，所有交付音频的真峰值须低于 -0.3 dBTP。通过后，音频和 manifest.json 将一次性写入新建目录。</p>
+        <p>{vocalSumCaveat}</p>
+      </div>}
+      <div className="vocal-export-actions">
+        {hint && <p id="vocal-export-hint" role="status" data-testid="vocal-export-hint">{hint}</p>}
+        {exporting ? <>
+          <p role="status" data-testid="vocal-export-progress">{canceling ? "正在取消导出…" : "正在准备交付文件…"}</p>
+          {cancel && <button ref={cancelButton} type="button" disabled={canceling} data-testid="vocal-export-cancel"
+            onClick={() => void cancelDelivery()}>取消导出</button>}
+        </> : <button type="button" className="dialog-primary" disabled={disabled || !!hint}
+          aria-describedby={hint ? "vocal-export-hint" : undefined} data-testid="vocal-export-submit"
+          onClick={() => void startDelivery()}>导出交付文件</button>}
+      </div>
+      {feedback && <p className="vocal-export-feedback" role={feedback.error ? "alert" : "status"}
+        data-testid={feedback.error ? "vocal-export-error" : "vocal-export-status"}>{feedback.message}</p>}
+      {result && <VocalDeliveryManifest result={result} card={manifest} />}
+    </div>, dialog.actions)}
+  </>;
+}
+
 export function Arranger({
   playRequest,
   onPlayRequestHandled,
   suspendPlayback,
+  vocalRecordingVisible,
+  vocalRecordingBlocked,
+  onOpenVocalRecording,
+  vocalEditorTarget,
+  vocalEditorCallbacks,
+  onOpenVocalEditor,
   listenControls,
   id,
   generation,
@@ -211,6 +985,12 @@ export function Arranger({
   playRequest?: { revision: number; bars: number };
   onPlayRequestHandled: () => void;
   suspendPlayback: boolean;
+  vocalRecordingVisible: boolean;
+  vocalRecordingBlocked: boolean;
+  onOpenVocalRecording: () => void;
+  vocalEditorTarget?: VocalEditTarget | null;
+  vocalEditorCallbacks?: VocalEditorCallbacks;
+  onOpenVocalEditor?: (target: VocalEditTarget) => void;
   listenControls?: ReactNode;
   invariants?: MusicInvariantsView;
   selection?: { track: string; click: number; location?: TimelineLocation };
@@ -232,7 +1012,25 @@ export function Arranger({
   const [lanes, setLanes] = useState<Lane[]>([]),
     [rev, setRev] = useState(0),
     [timeline, setTimeline] = useState<Summary["timeline"]>();
-  const [mixState, setMixState] = useState<Summary>();
+  const [mixState, setMixState] = useState<Summary & { session_id?: string }>();
+  const [vocalTarget, setVocalTarget] = useState<VocalRecordingTarget>();
+  const vocalTrigger = useRef<HTMLButtonElement>(null);
+  const recordingAvailable = vocalRecordingVisible && mixState?.schema_version === "2.0" && !!window.desktop.recording;
+  const vocalEditingAvailable = !!vocalEditorCallbacks && !!onOpenVocalEditor &&
+    mixState?.schema_version === "2.0" && mixState.vocal_edit_v1 && mixState.vocal_analysis_v1;
+  const vocalEditRegion = vocalEditingAvailable && vocalEditorTarget
+    ? lanes.find(lane => lane.track.track_id === vocalEditorTarget.trackId)
+      ?.regions.find(region => region.region_id === vocalEditorTarget.regionId)
+    : undefined;
+  const suspendWorkbenchPlayback = suspendPlayback || !!vocalEditRegion || (recordingAvailable && !!vocalTarget);
+  const closeVocalEditor = vocalEditorCallbacks?.onClose;
+  useEffect(() => {
+    if (vocalEditorTarget && !vocalEditRegion) closeVocalEditor?.();
+  }, [vocalEditorTarget, vocalEditRegion, closeVocalEditor]);
+  useEffect(() => {
+    if (!recordingAvailable) setVocalTarget(undefined);
+  }, [recordingAvailable]);
+  const { trimAndSlip, envelope: envelopeEnabled } = audioClipCapabilities(mixState);
   const [soundNames, setSoundNames] = useState(new Map<string, string>());
   const [saved] = useState(() => {
     try {
@@ -315,10 +1113,10 @@ export function Arranger({
   const referenceStemAudio = useRef<HTMLAudioElement>(null);
   const [playing, setPlaying] = useState(false);
   useLayoutEffect(() => {
-    if (!suspendPlayback) return;
+    if (!suspendWorkbenchPlayback) return;
     referenceAudio.current?.pause();
     referenceStemAudio.current?.pause();
-  }, [suspendPlayback]);
+  }, [suspendWorkbenchPlayback]);
   const [transport, setTransport] = useState<{ range: [number, number]; loop: boolean }>(() => {
     try {
       return (
@@ -400,6 +1198,7 @@ export function Arranger({
   const [copy, setCopy] = useState<SafeCopy>();
   const [exportId, setExportId] = useState<string>();
   const [exporting, setExporting] = useState(false);
+  const cancelExport = exportId ? () => window.desktop.cancelExport(id, exportId) : undefined;
   const [multiTracks, setMultiTracks] = useState<string[]>([]);
   const [multiAnchor, setMultiAnchor] = useState<string>();
   const [volume, setVolume] = useState(0.8);
@@ -499,7 +1298,8 @@ export function Arranger({
       }
     } catch (e) {
       if (alive.current) {
-        setExportMessage(String(e));
+        const message = e instanceof Error ? e.message : String(e);
+        setExportMessage(message.replace(/^(?:Error: )?Error invoking remote method '[^']+': (?:Error: )?/, ""));
         if (recover) await refresh().catch(() => {});
         if (recover || String(e).includes("instrument_missing")) {
           await preflightExport(format, trackIds).catch(() => {});
@@ -513,13 +1313,26 @@ export function Arranger({
   function retryExport(bindDefaults = false) {
     if (failedExport.current) void runExport(failedExport.current, bindDefaults);
   }
+  async function runVocalExport(request: VocalBundleExportRequest) {
+    if (exportLock.current || busy || rendering || mixState?.vocalExportV1 !== true) return;
+    const jobId = crypto.randomUUID();
+    exportLock.current = true;
+    setExportId(jobId);
+    setExporting(true);
+    try {
+      return await window.desktop.exportVocalBundle(id, request, jobId);
+    } finally {
+      exportLock.current = false;
+      if (alive.current) { setExportId(undefined); setExporting(false); }
+    }
+  }
   async function renderRange(
     recover = false,
     trackId?: string,
     range: [number, number] = transport.range,
     expectedRevision?: number,
   ) {
-    if (!timeline || renderLock.current) return;
+    if (!timeline || renderLock.current || suspendWorkbenchPlayback) return;
     failedAudition.current = { trackId, range };
     renderLock.current = true;
     setRendering(true);
@@ -673,6 +1486,12 @@ export function Arranger({
     edge: boolean;
   } | null>(null);
   const [preview, setPreview] = useState<DragPreview>();
+  const audioGesture = useRef<AudioGesture>(null);
+  const [audioPreview, setAudioPreview] = useState<{
+    track: string; region: string; kind: AudioGesture["kind"]; edit?: AudioClipEdit;
+  }>();
+  const crossfades = useMemo(() => envelopeEnabled
+    ? lanes.map(({ regions }) => findAudioCrossfades(regions)) : [], [envelopeEnabled, lanes]);
   const [hover, setHover] = useState<string>();
   const headerDrag = useRef<{ track: string; revision: number }>(null);
   const [headerTarget, setHeaderTarget] = useState<string>();
@@ -692,17 +1511,19 @@ export function Arranger({
   useLayoutEffect(() => () => onChatSelection(id), [id, onChatSelection]);
   const requests = useRef(0),
     latestRefresh = useRef<Promise<void>>(null),
-    waves = useRef(new Map<string, Region[]>());
+    waves = useRef<{ scope: string; revision: number; tracks: Map<string, WaveformRegion[]> }>(null);
   const loadArrangement = useCallback(async (token: number) => {
-    const s = await window.desktop.summary(id);
+    const s: Summary & { session_id?: string } = await window.desktop.summary(id);
     if (!alive.current || token !== requests.current) return;
+    const scope = JSON.stringify([id, s.session_id, s.timeline.sample_rate]);
+    const previous = waves.current?.scope === scope ? waves.current : null;
     const rows = await Promise.all(
       s.tracks.map(async (track) =>
         track.kind === "audio"
           ? {
               track,
               clips: [],
-              regions: await loadRegions(track.track_id),
+              regions: await loadRegions(track),
             }
           : {
               track,
@@ -714,25 +1535,44 @@ export function Arranger({
       ),
     );
     if (!alive.current || token !== requests.current) return;
-    async function loadRegions(t: string) {
-      const meta = (await window.desktop.regions(id, t)).regions,
-        old = waves.current.get(t) ?? [];
-      const key = (r: Region) =>
-        [r.region_id, r.source, r.offset_samples, r.length_samples].join("/");
-      const cached = new Map(old.map((r) => [key(r), r.peaks]));
+    async function loadRegions(track: Track) {
+      const t = track.track_id;
+      const summaryRegions = new Map(track.audio_regions?.map(r => [r.region_id, r]));
+      const meta = (await window.desktop.regions(id, t)).regions.map((r: WaveformRegion) => {
+        const envelope = summaryRegions.get(r.region_id);
+        return envelope ? {
+          ...r,
+          gain_db: r.gain_db ?? envelope.gain_db,
+          fade_in_samples: r.fade_in_samples ?? envelope.fade_in_samples,
+          fade_out_samples: r.fade_out_samples ?? envelope.fade_out_samples,
+          vocal_edit: envelope.vocal_edit,
+        } : r;
+      });
+      const key = (r: WaveformRegion, revision: number) =>
+        JSON.stringify([r.region_id, r.source, r.content_sha256 ?? revision, r.offset_samples, r.length_samples]);
+      const cached = new Map(previous?.tracks.get(t)?.map(r => [key(r, previous.revision), r.peaks]));
       if (!alive.current || token !== requests.current) return [];
-      if (meta.every((r) => cached.has(key(r))))
-        return meta.map((r) => ({ ...r, peaks: cached.get(key(r)) }));
-      return (await window.desktop.regions(id, t, true)).regions;
+      if (meta.every(r => cached.get(key(r, s.revision)) !== undefined))
+        return meta.map(r => ({ ...r, peaks: cached.get(key(r, s.revision)) }));
+      try {
+        const result: { regions: Region[]; revision?: number } = await window.desktop.regions(id, t, true);
+        if (result.revision !== undefined && result.revision !== s.revision) return meta;
+        const peaks = new Map(result.regions.map(r => [r.region_id, r.peaks]));
+        return meta.map(r => ({ ...r, peaks: peaks.get(r.region_id) }));
+      } catch (error) {
+        // The legacy full-source read has a lower media budget.
+        if (!s.audio_stream_v1 || !window.desktop.audioWaveformWindow ||
+            !String(error).includes("audio_budget_exceeded")) throw error;
+        return meta.map(r => ({ ...r, peaks: cached.get(key(r, s.revision)) }));
+      }
     }
-    for (const r of rows)
-      if (r.track.kind === "audio")
-        waves.current.set(r.track.track_id, r.regions);
     if (rows.some(({ track }) => track.sound_binding?.sound_id && track.sound_binding.sound_id !== "sf2.fluidr3_gm")) {
       const sounds = await window.desktop.sounds(id).catch(() => []);
       if (!alive.current || token !== requests.current) return;
       setSoundNames(new Map(sounds.map(s => [s.id, s.name])));
     }
+    waves.current = { scope, revision: s.revision,
+      tracks: new Map(rows.filter(r => r.track.kind === "audio").map(r => [r.track.track_id, r.regions])) };
     setMixState(s);
     setHistory(s.edit_history);
     setRev(s.revision);
@@ -763,6 +1603,19 @@ export function Arranger({
     latestRefresh.current = request;
     return request;
   }, [loadArrangement]);
+  const commitVocalPatch: VocalEditorCallbacks["onCommitPatch"] | undefined = vocalEditorCallbacks && (async (input, context, signal) => {
+    signal.throwIfAborted();
+    if (locked.current || context.revision !== rev) throw Error("stale_expected_revision");
+    locked.current = true;
+    setBusy(true);
+    try {
+      return await vocalEditorCallbacks.onCommitPatch(input, context, signal);
+    } finally {
+      if (alive.current) await refresh().catch(error => { if (alive.current) setError(String(error)); });
+      locked.current = false;
+      if (alive.current) setBusy(false);
+    }
+  });
   useEffect(() => {
     alive.current = true;
     refresh().catch((e) => {
@@ -867,6 +1720,8 @@ export function Arranger({
   const total = Math.max(64, songEnd + 8);
   const [headerWidth, setHeaderWidth] = useState(180);
   const [viewWidth, setViewWidth] = useState(600);
+  const [viewHeight, setViewHeight] = useState(0);
+  const [scrollTop, setScrollTop] = useState(0);
   const fitBeats = Math.max(4, songEnd > 0 ? songEnd + Math.max(2, songEnd * 0.03) : 16);
   const fitZoomTarget = Math.min(MAX_ZOOM, Math.max(ABS_MIN_ZOOM, viewWidth / fitBeats));
   const minZoom = Math.min(BASE_MIN_ZOOM, fitZoomTarget);
@@ -925,6 +1780,7 @@ export function Arranger({
       const measuredHeader = trackHeadersRef.current?.offsetWidth || 180;
       setHeaderWidth(measuredHeader);
       setViewWidth(Math.max(1, el.clientWidth - measuredHeader));
+      setViewHeight(el.clientHeight);
     };
     measure();
     const observer = new ResizeObserver(measure);
@@ -991,6 +1847,55 @@ export function Arranger({
   }, [theme, colors, lanes, viewWidth, overviewEnd, overviewWindow, overviewOrigin]);
   const w = viewWidth,
     h = top + row * Math.max(lanes.length, 1);
+  const [waveformCache] = useState(createWaveformCache);
+  const [waveformVersion, redrawWaveforms] = useState(0);
+  const waveformRead = useRef<Promise<boolean> | undefined>(undefined);
+  const waveformTargets = useMemo(() => {
+    const targets = new Map<WaveformRegion, { key: string; request: AudioWaveformWindowRequest }>();
+    if (!timeline || !window.desktop.audioWaveformWindow || (!mixState?.audio_stream_v1 && zoom <= 18))
+      return targets;
+    const scope = JSON.stringify([id, mixState?.session_id]);
+    const endBeat = origin + w / zoom;
+    lanes.forEach(({ track, regions }, index) => {
+      const y = top + index * row;
+      if (y + row <= scrollTop || (viewHeight && y >= scrollTop + viewHeight)) return;
+      for (const region of regions) {
+        const visible = visibleWaveformWindow(region, timeline, origin, endBeat, zoom);
+        if (!visible) continue;
+        const request = { track_id: track.track_id, region_id: region.region_id, ...visible };
+        const key = waveformCacheKey(scope, rev, region.content_sha256 ?? region.source, request, region.vocal_edit);
+        targets.set(region, { key, request });
+      }
+    });
+    return targets;
+  }, [id, mixState, timeline, zoom, origin, w, lanes, rev, top, row, scrollTop, viewHeight]);
+  useLayoutEffect(() => {
+    const query = window.desktop.audioWaveformWindow;
+    if (!query || !waveformTargets.size) return;
+    // The IPC contract has no signal parameter. Invalidate the viewport before
+    // paint and never publish results from its replaced or unmounted request.
+    const controller = new AbortController();
+    const { signal } = controller;
+    const fetchWindow = (request: AudioWaveformWindowRequest) => query(id, request);
+    async function load() {
+      // Keep at most one read in IPC even when a scroll replaces the viewport.
+      await waveformRead.current;
+      for (const [region, { key, request }] of waveformTargets) {
+        if (signal.aborted) return;
+        const read = loadWaveformWindow(waveformCache, key, request, region.content_sha256,
+          fetchWindow, signal);
+        waveformRead.current = read;
+        const loaded = await read;
+        if (waveformRead.current === read) waveformRead.current = undefined;
+        if (loaded && !signal.aborted) redrawWaveforms(version => version + 1);
+      }
+    }
+    const timer = setTimeout(() => void load(), 75);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [id, waveformCache, waveformTargets]);
   const playheadLine = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const line = playheadLine.current;
@@ -1062,7 +1967,9 @@ export function Arranger({
       g.beginPath();
       g.rect(left, y, w - left, row);
       g.clip();
-      for (const r of regions) {
+      for (const source of regions) {
+        const r = audioPreview?.track === track.track_id && audioPreview.edit && timeline
+          ? previewAudioRegion(source, audioPreview.edit, timeline) : source;
         const x = left + (r.start_beat - origin) * zoom,
           rw = Math.max(4, (r.end_beat - r.start_beat) * zoom);
         g.fillStyle = pick?.region === r.region_id ? colors["line-strong"] : colors.line;
@@ -1070,18 +1977,10 @@ export function Arranger({
         g.roundRect(x, y + 5, rw, row - 10, 6);
         g.fill();
         g.fillStyle = colors["ink-muted"];
-        const peaks = r.peaks ?? [];
-        peaks.forEach((v, j) => {
-          const height = Math.max(2, Math.min(1, v) * (row - 16));
-          g.fillRect(
-            x + (rw * j) / peaks.length,
-            y + (row - height) / 2,
-            Math.max(1, rw / peaks.length),
-            height,
-          );
-        });
-        if (pick?.region === r.region_id || hover === r.region_id)
-          grip(x + rw, y, rw);
+        const target = waveformTargets.get(source);
+        drawRegionWaveform(g, r, timeline, target && waveformCache.get(target.key),
+          { x, width: rw, center: y + row / 2, height: row - 16, zoom },
+          r.offset_samples !== source.offset_samples || r.length_samples !== source.length_samples ? source : undefined);
       }
       for (const c of clips) {
         const x = left + (c.start - origin) * zoom,
@@ -1190,10 +2089,14 @@ export function Arranger({
     pick?.clip,
     pick?.region,
     preview,
+    audioPreview,
     hover,
     w,
     h,
     zoom,
+    waveformCache,
+    waveformTargets,
+    waveformVersion,
     timeline,
     origin,
     transport.range,
@@ -1203,11 +2106,11 @@ export function Arranger({
     rangePreview,
   ]);
   function hit(e: {
-    currentTarget: HTMLCanvasElement;
     clientX: number;
     clientY: number;
+    currentTarget: Element;
   }) {
-    const bounds = e.currentTarget.getBoundingClientRect();
+    const bounds = (canvas.current ?? e.currentTarget).getBoundingClientRect();
     const i = Math.floor((e.clientY - bounds.top - top) / row);
     const beat = origin + (e.clientX - bounds.left - left) / zoom;
     const l = lanes[i];
@@ -1219,12 +2122,7 @@ export function Arranger({
       .slice()
       .reverse()
       .find((r) => beat >= r.start_beat && beat <= r.end_beat);
-    const start = c?.start ?? r?.start_beat;
-    const end = c ? c.start + c.length : r?.end_beat;
-    const edge =
-      start !== undefined &&
-      end !== undefined &&
-      (end - beat) * zoom <= Math.min(10, ((end - start) * zoom) / 2);
+    const edge = !!c && (c.start + c.length - beat) * zoom <= Math.min(10, c.length * zoom / 2);
     return { i, l, beat, c, r, edge };
   }
   function dragPreview(
@@ -1252,14 +2150,8 @@ export function Arranger({
     const end = d.clip ? start + d.clip.length : d.region!.end_beat;
     if (d.edge) {
       const snappedEnd = snap(end + offset);
-      let length =
+      const length =
         (snappedEnd > start ? snappedEnd : nextSnapAfter(start)) - start;
-      if (d.region && timeline && d.region.max_length_samples !== undefined) {
-        const endSeconds =
-          (d.region.position_samples + d.region.max_length_samples) /
-          timeline.sample_rate;
-        length = Math.min(length, secondsBeat(timeline, endSeconds) - start);
-      }
       return { kind: "resize", lane: d.lane, start, length };
     }
     const position = snap(start + offset);
@@ -1475,6 +2367,45 @@ export function Arranger({
       ? playbackBeat(playback, el.currentTime)
       : playhead.read();
   }
+  const vocalEditOpenDisabled = busy || rendering || !!vocalTarget || suspendPlayback;
+  function openVocalEditor(trackId: string, regionId: string) {
+    if (!vocalEditingAvailable || vocalEditOpenDisabled) return;
+    audio.current?.pause();
+    closeMoreMenu();
+    setPopover(undefined);
+    setMenu("");
+    setClipMenu(undefined);
+    setPick({ explicit: true, track: trackId, region: regionId });
+    setEditing(false);
+    onOpenVocalEditor({ trackId, regionId });
+  }
+  function openVocalRecording(trigger: HTMLButtonElement, track?: Track) {
+    if (!recordingAvailable || !timeline || busy || rendering || vocalTarget || vocalEditRegion || vocalRecordingBlocked) return;
+    const head = readHead();
+    const startBeat = Number.isFinite(head) ? Math.max(0, head) : 0;
+    const endBeat = Math.max(0, ...lanes.filter(lane => lane.track.track_id !== track?.track_id).flatMap(lane => [
+      ...lane.clips.map(clip => clip.start + clip.length), ...lane.regions.map(region => region.end_beat),
+    ]));
+    const endBar = barAt(timeline, endBeat);
+    const backingEndBar = endBeat > startBeat ? endBar + Number(barBeat(timeline, endBar) < endBeat) : undefined;
+    audio.current?.pause();
+    referenceAudio.current?.pause();
+    referenceStemAudio.current?.pause();
+    closeMoreMenu();
+    setPopover(undefined);
+    setMenu("");
+    setClipMenu(undefined);
+    vocalTrigger.current = trigger;
+    onOpenVocalRecording();
+    setVocalTarget({ trackId: track?.track_id ?? null, name: track?.name ?? "人声", revision: rev, timeline, startBeat, backingEndBar });
+  }
+  function closeVocalRecording() {
+    setVocalTarget(undefined);
+    requestAnimationFrame(() => {
+      if (vocalTrigger.current?.isConnected) vocalTrigger.current.focus();
+      else canvas.current?.focus();
+    });
+  }
   useLayoutEffect(() => {
     if (!playback) return;
     const time = playback.seekTo ?? 0;
@@ -1507,7 +2438,7 @@ export function Arranger({
     return () => cancelAnimationFrame(frame);
   }, [playing, playback]);
   useEffect(() => {
-    if (!playRequest || !timeline || rendering || busy || suspendPlayback) return;
+    if (!playRequest || !timeline || rendering || busy || suspendWorkbenchPlayback) return;
     onPlayRequestHandled();
     if (rev !== playRequest.revision) {
       setError("工程已更新，请重新试听当前版本。");
@@ -1518,8 +2449,9 @@ export function Arranger({
     const range: [number, number] = [1, playRequest.bars];
     setAuditionRange(range, false);
     void renderRange(false, undefined, range, playRequest.revision);
-  }, [playRequest, timeline, rendering, busy, rev, suspendPlayback]);
+  }, [playRequest, timeline, rendering, busy, rev, suspendWorkbenchPlayback]);
   async function togglePlay() {
+    if (suspendWorkbenchPlayback) return;
     if (playing) {
       audio.current?.pause();
       return;
@@ -1546,7 +2478,7 @@ export function Arranger({
     }
   }
   function auditionTrack(trackId: string, range?: [number, number]) {
-    if (renderLock.current) return;
+    if (renderLock.current || suspendWorkbenchPlayback) return;
     audio.current?.pause();
     if (pick?.track !== trackId) {
       choose(trackId);
@@ -1558,8 +2490,10 @@ export function Arranger({
     const captured = pointer.current;
     pointer.current = null;
     drag.current = null;
+    audioGesture.current = null;
     ruler.current = null;
     setPreview(undefined);
+    setAudioPreview(undefined);
     setRangePreview(undefined);
     const el = canvas.current;
     if (el) {
@@ -1567,6 +2501,194 @@ export function Arranger({
       if (captured !== null && el.hasPointerCapture(captured))
         el.releasePointerCapture(captured);
     }
+  }
+  useLayoutEffect(() => {
+    if (audioGesture.current) cancelGesture();
+  }, [id, mixState?.session_id, rev, zoom, busy, trimAndSlip, envelopeEnabled]);
+
+  function crossfadeEdit({ left, right, length }: AudioCrossfade): AudioEnvelopeEdit {
+    return { crossfade: { left_region_id: left.region_id, right_region_id: right.region_id, length_samples: length } };
+  }
+
+  function selectAudioClip(track: string, region: WaveformRegion) {
+    setPick({ explicit: true, track, region: region.region_id });
+    setEditing(false);
+  }
+
+  function beginAudioGesture(event: ReactPointerEvent, track: string, region: WaveformRegion,
+    handle: { kind: AudioClipHandle } | { kind: "crossfade"; pair: AudioCrossfade }) {
+    const el = canvas.current;
+    if (!el || !timeline || locked.current || pointer.current !== null || event.button !== 0) return;
+    event.preventDefault();
+    if (handle.kind === "crossfade" && (!handle.pair.enabled || handle.pair.applied)) return;
+    el.focus({ preventScroll: true });
+    el.style.cursor = "";
+    el.setPointerCapture(event.pointerId);
+    pointer.current = event.pointerId;
+    audioGesture.current = {
+      ...handle, track, region, revision: rev, beat: hit(event).beat, x: event.clientX, y: event.clientY,
+    };
+    selectAudioClip(track, region);
+    setAudioPreview({
+      track, region: region.region_id, kind: handle.kind,
+      edit: handle.kind === "crossfade" ? crossfadeEdit(handle.pair) : undefined,
+    });
+  }
+
+  function clipHandleEdit(region: WaveformRegion, kind: AudioClipHandle, delta: number, projectRate: number):
+    AudioClipEdit | undefined {
+    const region_id = region.region_id;
+    if (kind === "gain") {
+      const current = region.gain_db ?? 0;
+      const gain_db = audioGainForDrag(current, delta);
+      return gain_db === current ? undefined : { region_id, gain_db };
+    }
+    if (kind === "fade-in" || kind === "fade-out") {
+      const field = kind === "fade-in" ? "fade_in_samples" : "fade_out_samples";
+      const value = audioFadeForDrag(region, kind, delta);
+      return value === (region[field] ?? 0) ? undefined : { region_id, [field]: value };
+    }
+    return audioCropForDrag(region, kind, delta, projectRate);
+  }
+
+  function audioPointerEdit(gesture: AudioGesture, point: { beat: number; clientX: number; clientY: number }) {
+    if (!timeline) return;
+    const { kind, region } = gesture;
+    if (kind === "crossfade") return crossfadeEdit(gesture.pair);
+    const rate = timeline.sample_rate;
+    if (kind === "gain") {
+      const delta = gesture.y - point.clientY;
+      return Math.abs(delta) < 3 ? undefined : clipHandleEdit(region, kind, delta, rate);
+    }
+    if (Math.abs(point.clientX - gesture.x) < 3) return;
+    const beatDelta = point.beat - gesture.beat;
+    const samples = (beat: number) => Math.round(rate * (beat < 0
+      ? beat * 60 / (timeline.tempo_map?.[0]?.bpm ?? timeline.bpm)
+      : beatSeconds(timeline, beat)));
+    if (kind === "slip") return clipHandleEdit(region, kind, samples(point.beat) - samples(gesture.beat), rate);
+    const anchor = kind === "trim-left" ? region.position_samples : kind === "trim-right" ? audioEnd(region) :
+      kind === "fade-in" ? region.position_samples + (region.fade_in_samples ?? 0)
+        : audioEnd(region) - (region.fade_out_samples ?? 0);
+    const beat = secondsBeat(timeline, anchor / rate) + beatDelta;
+    const delta = samples(kind === "trim-left" || kind === "trim-right" ? snap(beat) : beat) - anchor;
+    return clipHandleEdit(region, kind, kind === "fade-out" ? -delta : delta, rate);
+  }
+
+  function commitAudioClip(track: string, revision: number, edit: AudioClipEdit | undefined) {
+    if (!edit || !trimAndSlip) return;
+    if ("op" in edit) {
+      void commit(track, [edit], "apply", revision);
+    } else if (envelopeEnabled) {
+      const payload = edit.crossfade ? { crossfade: {
+        left_region_id: edit.crossfade.left_region_id, right_region_id: edit.crossfade.right_region_id,
+      } } : edit;
+      void act(() => window.desktop.edit(id, track, "audio_envelope", payload, revision));
+    }
+  }
+
+  function audioHandleKey(event: ReactKeyboardEvent, track: string, region: WaveformRegion,
+    kind: keyof typeof audioHandleLabels) {
+    if (!timeline || locked.current || pointer.current !== null || event.altKey || event.ctrlKey || event.metaKey) return;
+    const positive = kind === "gain" ? "ArrowUp" : "ArrowRight";
+    const negative = kind === "gain" ? "ArrowDown" : "ArrowLeft";
+    if (event.key !== positive && event.key !== negative) return;
+    event.preventDefault();
+    const rate = timeline.sample_rate;
+    const step = kind === "gain" ? 2 : Math.max(1, Math.round(rate / 100));
+    const delta = (event.key === positive ? 1 : -1) * (event.shiftKey ? 10 : 1) * step;
+    selectAudioClip(track, region);
+    commitAudioClip(track, rev, clipHandleEdit(region, kind, kind === "fade-out" ? -delta : delta, rate));
+  }
+
+  function sampleX(sample: number, time: Summary["timeline"]) {
+    return left + (secondsBeat(time, sample / time.sample_rate) - origin) * zoom;
+  }
+
+  function renderAudioClipControls(track: string, source: WaveformRegion, time: Summary["timeline"]) {
+    const preview = audioPreview?.track === track ? audioPreview : undefined;
+    const region = preview?.edit ? previewAudioRegion(source, preview.edit, time) : source;
+    const x = left + (region.start_beat - origin) * zoom;
+    const clipWidth = Math.max(4, (region.end_beat - region.start_beat) * zoom);
+    if (x >= w || x + clipWidth <= 0) return null;
+    const gain = region.gain_db ?? 0;
+    const gainX = (Math.max(x, 0) + Math.min(x + clipWidth, w)) / 2 - x;
+    const fadeIn = region.fade_in_samples ?? 0, fadeOut = region.fade_out_samples ?? 0;
+    const active = preview?.region === region.region_id ? preview.kind : undefined;
+    const handle = (kind: keyof typeof audioHandleLabels) => {
+      const label = audioHandleLabels[kind];
+      return <button
+        type="button"
+        className={`audio-clip-handle audio-clip-${kind}`}
+        data-testid={`audio-clip-${kind}`}
+        aria-label={label}
+        aria-description={kind === "gain" ? formatClipGain(gain) : undefined}
+        aria-keyshortcuts={kind === "gain" ? "ArrowUp ArrowDown" : "ArrowLeft ArrowRight"}
+        title={kind === "gain" ? `${label} ${formatClipGain(gain)}` : label}
+        disabled={busy}
+        style={kind === "gain" ? { left: gainX } : undefined}
+        onPointerDown={e => beginAudioGesture(e, track, source, { kind: e.altKey ? "slip" : kind })}
+        onKeyDown={e => audioHandleKey(e, track, source, kind)}
+      />;
+    };
+    return <div
+      key={region.region_id}
+      className="audio-clip-controls"
+      data-region-id={region.region_id}
+      data-selected={pick?.region === region.region_id || undefined}
+      data-active={active}
+      style={{ left: x, width: clipWidth }}
+      onDoubleClick={() => openVocalEditor(track, source.region_id)}
+    >
+      {handle("trim-left")}
+      {handle("trim-right")}
+      {envelopeEnabled && <>
+        {fadeIn > 0 && <span className="audio-clip-fade-curve" aria-hidden="true" style={{
+          width: Math.min(clipWidth, sampleX(region.position_samples + fadeIn, time) - x),
+        }} />}
+        {fadeOut > 0 && <span className="audio-clip-fade-curve is-outgoing" aria-hidden="true" style={{
+          width: Math.min(clipWidth, sampleX(audioEnd(region), time) - sampleX(audioEnd(region) - fadeOut, time)),
+        }} />}
+        {handle("fade-in")}
+        {handle("fade-out")}
+        <span className="audio-clip-gain-line" aria-hidden="true" />
+        {handle("gain")}
+        {active === "gain" && <span className="audio-clip-gain-badge" data-testid="audio-clip-gain-badge"
+          style={{ left: Math.max(28, Math.min(w - 28, x + gainX)) - x }}>{formatClipGain(gain)}</span>}
+      </>}
+    </div>;
+  }
+
+  function renderAudioCrossfade(track: string, pair: AudioCrossfade, time: Summary["timeline"]) {
+    const { left, right, applied, enabled } = pair;
+    const edit = audioPreview?.track === track ? audioPreview.edit : undefined;
+    if (edit && "op" in edit && edit.length_samples !== undefined &&
+      (edit.region_id === left.region_id || edit.region_id === right.region_id)) return null;
+    const x = Math.max(0, sampleX(right.position_samples, time));
+    const end = Math.min(w, sampleX(audioEnd(left), time));
+    if (x >= end) return null;
+    const crossfade = edit && !("op" in edit) ? edit.crossfade : undefined;
+    const active = crossfade?.left_region_id === left.region_id && crossfade.right_region_id === right.region_id;
+    const disabled = busy || !enabled || applied;
+    return <div key={JSON.stringify([left.region_id, right.region_id])} className="audio-clip-overlap"
+      data-active={active || undefined} data-applied={applied || undefined} style={{ left: x, width: end - x }}>
+      <button
+        type="button"
+        className="audio-clip-handle audio-clip-crossfade"
+        data-testid="audio-clip-crossfade"
+        data-left-region-id={left.region_id}
+        data-right-region-id={right.region_id}
+        aria-label="互补交叉淡化"
+        aria-disabled={disabled || undefined}
+        tabIndex={disabled ? -1 : undefined}
+        title={applied ? "已应用互补交叉淡化" : enabled ? "对重叠区应用互补交叉淡化" : "另一端的淡化占用了重叠区"}
+        onPointerDown={e => beginAudioGesture(e, track, left, { kind: "crossfade", pair })}
+        onClick={e => {
+          if (e.detail !== 0 || disabled || pointer.current !== null) return;
+          selectAudioClip(track, left);
+          commitAudioClip(track, rev, crossfadeEdit(pair));
+        }}
+      >×</button>
+    </div>;
   }
   async function act(fn: () => Promise<unknown>) {
     if (locked.current) return;
@@ -1755,9 +2877,7 @@ export function Arranger({
     if (!timeline) return setError("正在载入工程，请等时间线就绪后再拖入采样。");
     void act(async () => {
       setSamples([]);
-      const result = files
-        ? await window.desktop.dropAudioSample(id, files, track, beat, rev)
-        : await window.desktop.importSample(id, track, beat, rev);
+      const result = await importArrangementSample(mixState, id, track, beat, rev, files);
       if (result && alive.current)
         setPick({ explicit: true, track: result.track_id, region: result.region_id });
     });
@@ -1827,6 +2947,7 @@ export function Arranger({
     const keys = (e: KeyboardEvent) => {
       const target =
         e.target instanceof Element ? e.target : document.activeElement;
+      const vocalEditorFocused = target?.closest(".vocal-editor");
       if (target?.closest(".project-sidebar,.window-bar")) return;
       if (
         e.key === "Escape" &&
@@ -1837,6 +2958,7 @@ export function Arranger({
         const navigating =
           overviewDrag.current ||
           drag.current ||
+          audioGesture.current ||
           ruler.current !== null ||
           headerDrag.current;
         if (navigating || clipMenu || popover || menu) {
@@ -1856,8 +2978,8 @@ export function Arranger({
         e.defaultPrevented ||
         e.keyCode === 229 ||
         document.querySelector("dialog[open]") ||
-        target?.closest(".sound-browser,.reference-setup,.mixer-panel") ||
-        target?.closest("input,textarea,select") ||
+        target?.closest(".sound-browser,.reference-setup,.mixer-panel,.vocal-record-bar") ||
+        (!vocalEditorFocused && target?.closest("input,textarea,select")) ||
         target?.closest<HTMLElement>("[contenteditable]")?.isContentEditable
       )
         return;
@@ -1879,6 +3001,7 @@ export function Arranger({
         if (!e.repeat) stepHistory(key === "y" || e.shiftKey ? "redo" : "undo");
         return;
       }
+      if (vocalEditorFocused) return;
       if (e.code === "Space" && !target?.closest("button,summary")) {
         e.preventDefault();
         if (!e.repeat) void togglePlay();
@@ -2037,7 +3160,7 @@ export function Arranger({
             className="transport-play"
             aria-pressed={playing}
             disabled={
-              !timeline || rendering || switching || (selectedOnly && !scopeTrack && !playing && !currentMix)
+              !timeline || rendering || switching || suspendWorkbenchPlayback || (selectedOnly && !scopeTrack && !playing && !currentMix)
             }
             onClick={togglePlay}
           >
@@ -2328,6 +3451,11 @@ export function Arranger({
                 重编贝斯
               </button>
               <hr />
+              {recordingAvailable && <button type="button" data-testid="vocal-record-open-new"
+                disabled={busy || rendering || !!vocalTarget || !!vocalEditRegion || vocalRecordingBlocked}
+                onClick={event => openVocalRecording(moreTriggerRef.current ?? event.currentTarget)}>
+                <span aria-hidden="true">🎙</span> 录制新的人声轨
+              </button>}
               <button
                 type="button"
                 disabled={busy || !timeline}
@@ -2569,7 +3697,7 @@ export function Arranger({
         copy={copy?.revision === rev ? copy : undefined}
         confirmCopy={safe => void runExport({ format: safe.format, range: safe.range, trackIds: safe.trackIds, safe })}
         dismissCopy={() => setCopy(undefined)}
-        cancel={exportId ? () => void window.desktop.cancelExport(id, exportId).catch(error => {
+        cancel={cancelExport ? () => void cancelExport().catch(error => {
           if (alive.current) setExportMessage(String(error));
         }) : undefined}
         close={() => {
@@ -2586,6 +3714,13 @@ export function Arranger({
           packageAudio: format === "package" ? packageAudio : undefined,
           grid: format === "musicxml" || format === "pdf" || format === "package" ? grid : undefined,
         })}
+      />}
+      {exportOpen && mixState?.vocalExportV1 === true && <VocalDelivery
+        tracks={mixState.tracks}
+        busy={busy || rendering}
+        exporting={exporting}
+        submit={runVocalExport}
+        cancel={cancelExport}
       />}
       {!!(invariants?.sections.length || lockedScopes?.length || lanes.length) && (
         <div
@@ -2651,11 +3786,11 @@ export function Arranger({
             src={playback.url}
             seekTo={playback.seekTo}
             stayPaused={playback.stayPaused}
-            suspended={suspendPlayback}
+            suspended={suspendWorkbenchPlayback}
             onPlaybackError={audioFailure}
             loop={side ? !!mixResult?.loop || loopMix : transport.loop}
             onPlay={event => {
-              if (suspendPlayback) {
+              if (suspendWorkbenchPlayback) {
                 event.currentTarget.pause();
                 return;
               }
@@ -2705,6 +3840,9 @@ export function Arranger({
         <div className="arranger-empty">
           <h2>从第一条音轨开始</h2>
           <button onClick={onAdd}>添加第一条音轨</button>
+          {recordingAvailable && <button type="button" data-testid="vocal-record-open-empty"
+            disabled={busy || rendering || !!vocalTarget || vocalRecordingBlocked}
+            onClick={event => openVocalRecording(event.currentTarget)}><span aria-hidden="true">🎙</span> 录音</button>}
         </div>
       )}
       <div className="song-overview">
@@ -2774,7 +3912,10 @@ export function Arranger({
       </div>
       <div
         ref={viewport}
-        onScroll={(e) => setOrigin(e.currentTarget.scrollLeft / zoom)}
+        onScroll={(e) => {
+          setOrigin(e.currentTarget.scrollLeft / zoom);
+          setScrollTop(e.currentTarget.scrollTop);
+        }}
         className="timeline"
         style={{ ["--track-header-width" as string]: `${headerWidth}px` }}
         aria-label="多轨时间线"
@@ -2799,8 +3940,9 @@ export function Arranger({
       >
         <div ref={trackHeadersRef} className="track-headers">
           <div className="ruler-label">音轨</div>
-          {lanes.map(({ track: t }, i) => (
-            <div
+          {lanes.map(({ track: t, regions }, i) => {
+            const editRegion = regions.find(region => pick?.track === t.track_id && pick.region === region.region_id) ?? regions[0];
+            return <div
               className="track-header"
               key={t.track_id}
               data-selected={t.track_id === pick?.track}
@@ -2909,9 +4051,17 @@ export function Arranger({
                   </button>
                 )}
                 {trackMixLock(t)}
+                {vocalEditingAvailable && editRegion && <button type="button" className="track-record-entry"
+                  data-testid="vocal-edit-open" data-track-id={t.track_id} data-region-id={editRegion.region_id}
+                  aria-label={`修音 ${t.name}`} disabled={vocalEditOpenDisabled}
+                  onClick={() => openVocalEditor(t.track_id, editRegion.region_id)}>修音</button>}
+                {recordingAvailable && t.kind === "audio" && <button type="button" className="track-record-entry"
+                  data-testid="vocal-record-open" aria-label={`录音 ${t.name}`}
+                  disabled={busy || rendering || !!vocalTarget || !!vocalEditRegion || vocalRecordingBlocked}
+                  onClick={event => openVocalRecording(event.currentTarget, t)}><span aria-hidden="true">🎙</span> 录音</button>}
                 <button
                   aria-label={"试听 " + t.name}
-                  disabled={rendering}
+                  disabled={rendering || suspendWorkbenchPlayback}
                   onClick={(event) => {
                     event.stopPropagation();
                     auditionTrack(t.track_id);
@@ -2965,10 +4115,80 @@ export function Arranger({
                   }}
                 />
               </div>
-            </div>
-          ))}
+            </div>;
+          })}
         </div>
-        <div className="timeline-content" style={{ width }}>
+        <div
+          className="timeline-content"
+          style={{ width }}
+          data-audio-gesture={audioPreview?.kind}
+          onDragOver={(e) => {
+            if (!e.dataTransfer.types.includes("Files") || !timeline || busy || midiOpening || midiDraft ||
+                Array.from(e.dataTransfer.items).some(item => item.type.includes("midi"))) return;
+            e.preventDefault();
+            e.dataTransfer.dropEffect = "copy";
+            const { i, beat } = hit(e);
+            setPreview({
+              kind: "sample",
+              lane: Math.max(0, i),
+              start: snap(beat),
+              length: 1,
+            });
+          }}
+          onDragLeave={(event) => {
+            if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget))
+              setPreview(undefined);
+          }}
+          onDrop={(e) => {
+            if (!e.dataTransfer.types.includes("Files")) return;
+            e.preventDefault();
+            setPreview(undefined);
+            const files = Array.from(e.dataTransfer.files);
+            if (!files.length || files.some(item => /\.midi?$/i.test(item.name))) return;
+            e.stopPropagation();
+            if (busy || midiOpening || midiDraft) return;
+            const { l, beat } = hit(e);
+            importSample(
+              l?.track.kind === "audio" ? l.track.track_id : null,
+              snap(beat),
+              files,
+            );
+          }}
+          onContextMenu={(event) => {
+            const { l, c, r } = hit(event);
+            if (!l || (!c && !r)) return;
+            event.preventDefault();
+            setPick({
+              explicit: true,
+              track: l.track.track_id,
+              clip: c?.clip_id,
+              region: r?.region_id,
+            });
+            setEditing(false);
+            setClipMenu({
+              x: Math.max(
+                0,
+                Math.min(event.clientX, window.innerWidth - 155),
+              ),
+              y: Math.max(
+                0,
+                Math.min(event.clientY, window.innerHeight - 145),
+              ),
+            });
+          }}
+        >
+          {timeline && trimAndSlip && (
+            <div className="audio-clip-layer" style={{ width: w }}>
+              <div className="audio-clip-layer-content" style={{ height: h }}>
+                {lanes.map(({ track, regions }, index) => (
+                  <div key={track.track_id} className="audio-clip-lane" style={{ top: top + index * row + 5 }}>
+                    {regions.map(region => renderAudioClipControls(track.track_id, region, timeline))}
+                    {crossfades[index]?.map(pair => renderAudioCrossfade(track.track_id, pair, timeline))}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
           <div aria-hidden="true" style={{
             position: "sticky", left: "var(--track-header-width, 180px)",
             width: w, height: 0, zIndex: 1, pointerEvents: "none",
@@ -2987,63 +4207,13 @@ export function Arranger({
           </div>
           <canvas
             aria-label="编曲网格"
+            aria-description={trimAndSlip ? "按住 Alt/Option 拖动音频片段可滑移源素材" : undefined}
             tabIndex={0}
             ref={canvas}
             width={w}
             height={h}
-            onDragOver={(e) => {
-              if (!e.dataTransfer.types.includes("Files") || !timeline || busy || midiOpening || midiDraft ||
-                  Array.from(e.dataTransfer.items).some(item => item.type.includes("midi"))) return;
-              e.preventDefault();
-              e.dataTransfer.dropEffect = "copy";
-              const { i, beat } = hit(e);
-              setPreview({
-                kind: "sample",
-                lane: Math.max(0, i),
-                start: snap(beat),
-                length: 1,
-              });
-            }}
-            onDragLeave={() => setPreview(undefined)}
-            onDrop={(e) => {
-              if (!e.dataTransfer.types.includes("Files")) return;
-              e.preventDefault();
-              setPreview(undefined);
-              const files = Array.from(e.dataTransfer.files);
-              if (!files.length || files.some(item => /\.midi?$/i.test(item.name))) return;
-              e.stopPropagation();
-              if (busy || midiOpening || midiDraft) return;
-              const { l, beat } = hit(e);
-              importSample(
-                l?.track.kind === "audio" ? l.track.track_id : null,
-                snap(beat),
-                files,
-              );
-            }}
-            onContextMenu={(event) => {
-              const { l, c, r } = hit(event);
-              if (!l || (!c && !r)) return;
-              event.preventDefault();
-              setPick({
-                explicit: true,
-                track: l.track.track_id,
-                clip: c?.clip_id,
-                region: r?.region_id,
-              });
-              setEditing(false);
-              setClipMenu({
-                x: Math.max(
-                  0,
-                  Math.min(event.clientX, window.innerWidth - 155),
-                ),
-                y: Math.max(
-                  0,
-                  Math.min(event.clientY, window.innerHeight - 145),
-                ),
-              });
-            }}
             onPointerDown={(e) => {
-              if (busy || e.button !== 0) return;
+              if (busy || pointer.current !== null || e.button !== 0) return;
               e.currentTarget.focus({ preventScroll: true });
               const { i, l, beat, c, r, edge } = hit(e);
               if (i === -1 && beat >= 0) {
@@ -3061,6 +4231,10 @@ export function Arranger({
                 return;
               }
               if (!l || beat < 0) return;
+              if (r && e.altKey) {
+                if (trimAndSlip) beginAudioGesture(e, l.track.track_id, r, { kind: "slip" });
+                return;
+              }
               setPick({
                 explicit: true,
                 track: l.track.track_id,
@@ -3082,8 +4256,17 @@ export function Arranger({
               };
             }}
             onPointerMove={(e) => {
+              if (pointer.current !== null && pointer.current !== e.pointerId) return;
               const target = hit(e);
               const { c, r, beat, l, edge } = target;
+              const gesture = audioGesture.current;
+              if (gesture) {
+                setAudioPreview({
+                  track: gesture.track, region: gesture.region.region_id, kind: gesture.kind,
+                  edit: audioPointerEdit(gesture, { beat, clientX: e.clientX, clientY: e.clientY }),
+                });
+                return;
+              }
               setHover(c?.clip_id ?? r?.region_id);
               e.currentTarget.style.cursor = (
                 drag.current ? drag.current.edge : edge
@@ -3092,7 +4275,7 @@ export function Arranger({
                 : drag.current
                   ? "grabbing"
                   : c || r
-                    ? "grab"
+                    ? r && e.altKey && trimAndSlip ? "ew-resize" : "grab"
                     : tool === "铅笔" && l?.track.kind === "midi"
                       ? "crosshair"
                       : "";
@@ -3111,10 +4294,18 @@ export function Arranger({
               if (drag.current) setPreview(dragPreview(target, e.altKey));
             }}
             onPointerLeave={() => setHover(undefined)}
-            onPointerCancel={cancelGesture}
-            onLostPointerCapture={cancelGesture}
+            onPointerCancel={(e) => { if (pointer.current === e.pointerId) cancelGesture(); }}
+            onLostPointerCapture={(e) => { if (pointer.current === e.pointerId) cancelGesture(); }}
             onPointerUp={(e) => {
+              if (pointer.current !== e.pointerId) return;
               const target = hit(e);
+              const gesture = audioGesture.current;
+              if (gesture) {
+                const edit = audioPointerEdit(gesture, { beat: target.beat, clientX: e.clientX, clientY: e.clientY });
+                cancelGesture();
+                commitAudioClip(gesture.track, gesture.revision, edit);
+                return;
+              }
               const a = ruler.current;
               const d = drag.current;
               const placement = dragPreview(target, e.altKey);
@@ -3143,23 +4334,8 @@ export function Arranger({
                   {
                     op: "audio_place",
                     region_id: d.region.region_id,
-                    ...(d.edge
-                      ? {
-                          length_samples: Math.max(
-                            1,
-                            Math.min(
-                              d.region.max_length_samples ?? Infinity,
-                              samples(start + length) -
-                                d.region.position_samples,
-                            ),
-                          ),
-                        }
-                      : {
-                          position_samples: samples(start),
-                          ...(transfer
-                            ? { destination_track_id: destination }
-                            : {}),
-                        }),
+                    position_samples: samples(start),
+                    ...(transfer ? { destination_track_id: destination } : {}),
                   },
                 ];
               } else if (d.clip) {
@@ -3191,10 +4367,13 @@ export function Arranger({
               void commit(d.track, steps, "apply", d.revision);
             }}
             onDoubleClick={(e) => {
-              const { l, c } = hit(e);
+              const { l, c, r } = hit(e);
               if (l && c) {
+                if (vocalEditorTarget) closeVocalEditor?.();
                 choose(l.track.track_id, c);
                 setEditing(true);
+              } else if (l && r) {
+                openVocalEditor(l.track.track_id, r.region_id);
               }
             }}
           />
@@ -3413,6 +4592,11 @@ export function Arranger({
           />
         </>
       )}
+      {vocalEditRegion && vocalEditorTarget && vocalEditorCallbacks && commitVocalPatch && timeline && <VocalEditor
+        key={JSON.stringify(vocalEditorTarget)}
+        taskId={id} trackId={vocalEditorTarget.trackId} region={vocalEditRegion} revision={rev} timeline={timeline}
+        {...vocalEditorCallbacks} onCommitPatch={commitVocalPatch}
+      />}
       {midiDraft && <MidiImportPanel id={id} draft={midiDraft} close={closeMidi} imported={midiImported} />}
     </section>
     {mixer && mixState && dockHandle}
@@ -3429,6 +4613,11 @@ export function Arranger({
         choose={next => void switchPreview(next)}/>}
       readingTrack={playback?.trackId}
       reading={playback?.revision === rev && !playback.comparisonId ? playback.meter : undefined} />}
+    {recordingAvailable && vocalTarget && <VocalRecordingBar taskId={id} target={vocalTarget}
+      blocked={vocalRecordingBlocked || busy} onClose={closeVocalRecording} onImported={async result => {
+        await refresh();
+        if (alive.current) setPick({ explicit: true, track: result.track_id, region: result.region_id });
+      }} />}
     {renderReferenceDock && dockHandle}
     {renderReferenceDock?.({
       audio: referenceAudio,
@@ -3439,7 +4628,7 @@ export function Arranger({
       renderSeconds: timeline && beatSeconds(timeline, barBeat(timeline, transport.range[1])) -
         beatSeconds(timeline, barBeat(timeline, transport.range[0] - 1)),
       onPlay: () => {
-        if (suspendPlayback) {
+        if (suspendWorkbenchPlayback) {
           referenceAudio.current?.pause();
           referenceStemAudio.current?.pause();
         } else audio.current?.pause();

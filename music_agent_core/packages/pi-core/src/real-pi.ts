@@ -13,7 +13,8 @@ import type { ExecutionTracer } from "../../runtime-core/src/trace.ts";
 import { MusicInvariantsMemory } from "../../music-domain/src/music-memory.ts";
 import { SECTION_REUSE_GUIDANCE } from "../../music-domain/src/section-planner.ts";
 import type { CapabilityPort, CapabilityOperation, CapabilityResponse } from "../../integration-port/src/index.ts";
-import { AUDIO_READING_GUIDANCE } from "./workbench-commands.ts";
+import { AUDIO_READING_GUIDANCE, type Summary } from "./workbench-commands.ts";
+import { COMPOSITION_GUIDANCE, ARRANGEMENT_GUIDANCE, vocalGuidanceFor, vocalMixGuidanceFor } from "../../music-domain/src/composition-guidance.ts";
 import { compactToolPayload, normalizeBatchSteps } from "./context-optimizer.ts";
 import { buildContextWithSystemHook, buildSessionBeforeCompactHook, CODING_TOOLS, registerMusicSkills, registerMusicSessionSecurity, V2_OP_MAP } from "./pi-session-bridge.ts";
 import {
@@ -37,13 +38,51 @@ export interface RealPiSessionHandle { readonly session: any; readonly probe: Re
 export const operationFor = (name: string): CapabilityOperation => V2_OP_MAP[name as keyof typeof V2_OP_MAP] as CapabilityOperation;
 function emptyProbe(error?: string): RealPiProbe { return { available: false, sessionCreated: false, providerRegistered: false, activeTools: [], declaredToolNames: [], blockedToolCalls: [], modelToolCalls: [], input_tokens: 0, output_tokens: 0, contextHook: false, compactionHook: false, settleHook: false, settleContinuationCount: 0, ...(error ? { error } : {}) }; }
 const uniqueNames = (names: readonly string[]): string[] => [...new Set(names)];
-import { COMPOSITION_GUIDANCE, ARRANGEMENT_GUIDANCE } from "../../music-domain/src/composition-guidance.ts";
 const V2_MUSIC_SYSTEM_INSTRUCTION = ARRANGEMENT_GUIDANCE + "\n" + COMPOSITION_GUIDANCE + "\n" + "You are a professional Music Agent operating with the lean V2.3 10-tool music_* surface (music_project, music_inspect, music_sound, music_style, music_arrange, music_revise, music_mix, music_audition_render, music_analyze, music_batch). Never use coding tools (bash, read, edit, write, grep, find, ls). Respect <music_invariants> and LOCKED_DO_NOT_MODIFY ranges. " + AUDIO_READING_GUIDANCE + SECTION_REUSE_GUIDANCE;
 const redactMessage = (value: unknown): string => String(redactSecretsAndHostPaths(value));
 const normalizeApi = (value: string | undefined): string => {
   const protocol = (value ?? "openai-completions").trim().toLowerCase();
   return protocol === "responses" || protocol === "openai-responses" ? "openai-responses" : "openai-completions";
 };
+
+export function buildVocalContextHook(options: Parameters<typeof buildContextWithSystemHook>[0], projectSummary?: () => Summary | undefined) {
+  const baseHook = buildContextWithSystemHook(options);
+  return (event: Parameters<typeof baseHook>[0], ctx?: Parameters<typeof baseHook>[1]) => {
+    const messages = [...event.messages].reverse() as {
+      role?: string;
+      customType?: string;
+      content?: unknown;
+      isError?: boolean;
+      details?: Summary;
+    }[];
+    const content = messages.find(message => message?.role === "user" && !message.customType)?.content;
+    const text = typeof content === "string" ? content : Array.isArray(content)
+      ? content.filter(part => part?.type === "text").map(part => part.text).join("\n") : "";
+    const { session_id, revision, track_roles, vocal_edits, vocal_notes } = options.memory.snapshot();
+    let summary = session_id ? messages.find(message => message?.role === "toolResult" &&
+      !message.isError && message.details?.session_id === session_id && message.details.timeline &&
+      Array.isArray(message.details.tracks))?.details : undefined;
+    const project = projectSummary?.();
+    // The workbench can supply its resumed project before the first tool call
+    // binds memory. Transcript summaries still require a matching session.
+    if (project && (session_id === undefined || project.session_id === session_id) &&
+        (project.revision ?? 0) >= (summary?.revision ?? 0)) {
+      summary = project;
+    }
+    const mix = vocalMixGuidanceFor(text, summary?.tracks) ||
+      vocalMixGuidanceFor("", Object.values(track_roles).map(role => ({ role })));
+    const retune = vocalGuidanceFor(text, [
+      ...(summary?.revision === revision ? summary?.tracks ?? [] : []),
+      ...(vocal_edits?.regions ?? []), vocal_notes,
+    ]);
+    const guidance = mix + retune;
+    return guidance
+      ? buildContextWithSystemHook({ ...options, instruction: options.instruction + guidance })(event, ctx)
+      : baseHook(event, ctx);
+  };
+}
+
+export const buildVocalMixContextHook = buildVocalContextHook;
 
 export type ModelLimits = { contextWindow: number; maxTokens: number };
 
@@ -216,7 +255,7 @@ export async function createRealPiSession(isolationRoot: string, runtime?: Runti
     pi.on("session_start", () => { pi.setActiveTools?.(musicTools); activeTools = uniqueNames(pi.getActiveTools?.() ?? musicTools); });
     registerMusicSessionSecurity(pi, (name) => blockedToolCalls.push(name));
     pi.on("agent_before_settle", async (event: any) => { settleHook = true; if (!runtime || options.autoSettle === false) return { continue: false }; const result = await runtime.settle(); if (result.decision.continue) { settleContinuationCount += 1; event.entries.push({ type: "custom", customType: "music-agent-proof-gap", data: { missing: result.missing, proof_hash: result.decision.proof_hash } }); } return { continue: result.decision.continue }; });
-    pi.on("context_with_system", buildContextWithSystemHook({
+    pi.on("context_with_system", buildVocalContextHook({
       skills,
       instruction: systemInstruction,
       memory: musicMemory,

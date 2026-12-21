@@ -9,3 +9,10 @@ export { parseMidiBuffer } from './packages/core/midi-io.js';
 export { sendLevelPatch } from './packages/core/send-routing.js';
 export { masterHeadroom, TruePeakMeter } from './packages/core/true-peak.js';
 export { measureWavPeak } from './packages/core/analysis.js';
+export { IntegrationError } from './packages/core/contracts.js';
+export { vocalBundleManifestSchema } from './packages/core/engine-adapter.js';
+export { SubprocessGroupRegistry } from './packages/core/subprocess-groups.js';
+export {
+  desktopVocalPatchAction, desktopVocalPatchStep, requireManualVocalPatch,
+  vocalAnalyzeRequest, vocalQueryRequest, vocalDryPreviewRequest,
+} from './packages/mcp-server/tool-validation.js';

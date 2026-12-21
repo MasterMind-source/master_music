@@ -4,7 +4,7 @@ Independent Rust music engine with stdio JSONL and stateless CLI. Supports
 transactional Sound Packs (SF2, WavKit and SFZ), calibrated native DSP
 (EQ/reverb/compression/saturation/limiter), analytic tempo maps, continuous
 automation, SMF Format 1, declarative projects, caller-owned WAV/FLAC audio
-regions, and concurrent master/stem bundles. Realtime transport and LV2 are
+regions, and concurrent Master/stem bundles. Realtime transport and LV2 are
 not enabled; no external DAW process or runtime is required.
 
 Build: `cargo build --release --locked`. Test: `cargo test --locked`.
@@ -30,16 +30,46 @@ advances 8192 frames at a time and stages each WAV until DSP and metrics finish.
 Synth internal reverb/chorus remain disabled; project FX use native DSP. Internal synthesis retains the accepted
 64-sample granularity. Upstream licenses and sources are retained in `vendor/`.
 
-See the [Wave 2 protocol](docs/WAVE2_PROTOCOL.md) for Schema 1.0 and 2.0,
-CLI commands, metrics and recovery. The [WavKit](docs/WAVKIT.md) and
+See the [project format contract](../contracts/engine-integration/PROJECT_2.md)
+for Schema 1.0 and 2.0. The [WavKit](docs/WAVKIT.md) and
 [SFZ](docs/SFZ.md) guides cover sample formats, playback and resource rules.
+
+### Vocal production
+
+The engine streams local WAV/FLAC imports up to 512 MiB and serves layered
+waveform windows for zoomed views. Clip trims, slip, gain, fades and
+complementary crossfades update the project non-destructively. Undo keeps the
+source media on disk.
+
+Vocal analysis, pitch and timing correction, denoising and mixing use classical
+DSP with zero local neural networks. Pitch analysis uses pure-Rust `pYIN`.
+Real-time local dry previews during drags use pure-Rust `TD-PSOLA`. Studio
+retuning and rendering use WORLD with unvoiced consonant bypass. The pure-Rust
+`noise_reduction` insert uses STFT/OLA and Ephraim–Malah spectral denoising with
+a captured noise profile. The `deesser` insert uses 5–9 kHz split-band dynamic
+processing. Vocal chains can combine these with high-pass filtering, EQ,
+serial compression, full-band sidechain ducking and reverb.
+
+WORLD is vendored from [mmorise/World](https://github.com/mmorise/World) in
+`music_engine/vendor/world/` under the Modified BSD License. The source tree
+retains `LICENSE.txt`, and desktop packages distribute the notice as
+`resources/runtime/WORLD-LICENSE.txt`. Fedora Linux CI verifies RPM integrity
+and package contents. See [package sources](../docs/PACKAGE_SOURCES.md#world-人声精修组件).
+
+Final delivery uses an explicit vocal track set and renders one file per selected
+form. The options are the full Master, instrumental, pre-insert dry vocal mix
+and wet vocal mix with mix effects.
+Every selected output must pass the full natural-tail true-peak check strictly
+below −0.3 dBTP before the audio and `manifest.json` are published atomically to a
+new directory. Nonlinear bus or Master processing can prevent stems from summing
+to the original Master bit for bit.
 
 ### Schema 2.0 mixing
 
 Check `discover().desktop_edit.mix_buses_v1` before sending a
 `desktop_edit` with `action: "mix_composite"`. See the
 [frozen payload and revision contract](../contracts/engine-integration/CANDIDATE_MIX.md).
-Send one patch for all affected tracks and the master. Omitted fields keep
+Send one patch for all affected tracks and the Master. Omitted fields keep
 their values. Each supplied effects or routing list replaces the corresponding
 list, including when empty. The main view uses null transaction fields.
 
@@ -49,8 +79,8 @@ list, including when empty. The main view uses null transaction fields.
   `source_id` and `target_id`. Its target needs a compressor. Send and
   detector edges must be acyclic together. An unselected key can drive a
   detector in a subset export while its audio edges stay disconnected.
-  A nonempty `render_bundle.track_ids` array also scopes the master to those
-  tracks. An empty array requests the full master without individual stems.
+  A nonempty `render_bundle.track_ids` array also scopes the Master to those
+  tracks. An empty array requests the full Master without individual stems.
 - EQ bands `low`, `band1` through `band4`, and `high` accept `_freq` (Hz),
   `_q`, `_gain` (dB) and `_type`. Values 0 through 6 select low shelf,
   peak, high shelf, high pass, low pass, notch and band pass respectively.

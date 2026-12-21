@@ -144,6 +144,9 @@ async function capture({ app, win, js, resizeWindow }) {
   const telemetryToggle = telemetry + ' [data-testid="telemetry-toggle"]';
   const otherFunctions = 'select[aria-label="其他功能"]';
   const styleGuide = '[aria-label="创作引导"]';
+  const exportDialog = "dialog.export-dialog[open]:modal";
+  const vocalExportToggle = `${exportDialog} [data-testid="vocal-export-toggle"]`;
+  const vocalExportPanel = `${exportDialog} [data-testid="vocal-export-panel"]`;
   const setInput = (expression, value) => js(`(() => {
     const el = ${expression};
     Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value').set.call(el, ${JSON.stringify(value)});
@@ -173,7 +176,7 @@ async function capture({ app, win, js, resizeWindow }) {
     "08-piano-roll": ".roll-scroll, .velocity-row, .batch",
     "09-mixer": ".track-header, .mixer-channel, .master-meter, .fx-slot, .mixer-fader",
     "10-refine": ".transcript-content > div:nth-child(n+3) .user-turn p, .transcript-content > div:nth-child(4) .activity-details summary, .transcript-content > div:nth-child(4) .project-result-bar .version-chip",
-    "11-export": "dialog.export-dialog[open] .export-format-buttons button, dialog.export-dialog[open] .export-format-buttons select",
+    "11-export": `${exportDialog} .export-format-buttons :is(button, select), ${vocalExportToggle}`,
     "12-ai-mix": ".mix-dialog textarea, .mix-dialog button",
     "13-other-functions": `${otherFunctions}, ${styleGuide} strong, ${styleGuide} button`,
     "14-appearance": `${themeOptions} button, ${settings} .theme-trigger, ${settings} .shortcut-settings h3`,
@@ -420,7 +423,7 @@ async function capture({ app, win, js, resizeWindow }) {
     await shot("10-refine", "document.querySelectorAll('.user-turn').length === 4 && [...document.querySelectorAll('.activity-details')].at(-1).innerText.includes('工程已保存')");
     await wait(`!!${query(otherFunctions + ":enabled")}`);
     assert.deepEqual(await js(`Array.from(${query(otherFunctions)}.options).slice(1).map(option => option.text)`),
-      ["借鉴风格写新歌", "保留旋律换风格", "参考音频扒谱与分析"]);
+      ["借鉴风格写新歌", "保留旋律换风格", "参考音频扒谱与分析", "人声录制与精修"]);
     // The native select popup is outside capturePage. Show the selected workflow in the composer.
     await change(otherFunctions, "restyle");
     await shot("13-other-functions", `${query(styleGuide + " strong")}?.textContent === '保留旋律换风格' &&
@@ -500,8 +503,13 @@ async function capture({ app, win, js, resizeWindow }) {
     await wait("!document.querySelector('.mixer-panel') && document.activeElement.matches('[data-mixer-trigger]')");
     await js("document.activeElement.blur()");
     await click("导出");
-    await shot("11-export", `!!document.querySelector("dialog.export-dialog[open]:modal") && document.querySelector(".playback-strip audio")?.readyState >= 2 && ['导出 WAV','导出 MP3','导出整曲 MIDI','导出 MusicXML','导出分轨','导出 DAW 交接包'].every(label =>
+    await shot("11-export", `!!${query(vocalExportToggle + '[aria-expanded="false"]')} && document.querySelector(".playback-strip audio")?.readyState >= 2 && ['导出 WAV','导出 MP3','导出整曲 MIDI','导出 MusicXML','导出分轨','导出 DAW 交接包'].every(label =>
       [...document.querySelectorAll('dialog.export-dialog[open] .export-actions button:enabled')].some(b => b.innerText === label))`);
+    await select(vocalExportToggle);
+    await wait(`!!${query(vocalExportToggle + '[aria-expanded="true"][aria-controls="vocal-export-panel"]')} &&
+      !!${query(vocalExportPanel + '#vocal-export-panel')}`);
+    await select(vocalExportToggle);
+    await wait(`!!${query(vocalExportToggle + '[aria-expanded="false"]')} && !${query(vocalExportPanel)}`);
   } finally {
     server.closeAllConnections();
     server.close();

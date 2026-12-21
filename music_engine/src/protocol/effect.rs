@@ -1,7 +1,7 @@
 //! Effect operations share raw insert indices, including bypassed and post-fader slots.
 use crate::{
     dsp::{
-        effects::{canonical, Effect},
+        effects::{canonical, is_vocal_effect, Effect},
         routing::{default_returns, Graph, Node},
     },
     model::*,
@@ -36,7 +36,7 @@ fn resolve(p: &Project, q: &Value) -> Res<Node> {
         "op" | "request_id" | "task_id" | "session_generation" | "operation_id"
         | "expected_revision" | "engine_revision" | "project_revision" | "txn_id"
         | "candidate_revision" | "locked_tracks" | "node_id" | "slot" | "effect_id" => false,
-        "parameters" | "bypassed" | "spatial_mode" => !write,
+        "parameters" | "bypassed" | "spatial_mode" | "profile_id" => !write,
         _ => true,
     }) {
         return err("effect_parameter_invalid");
@@ -92,10 +92,15 @@ pub(super) fn change(
     modern: bool,
 ) -> Res<(Value, usize)> {
     let explicit = addressed(q);
-    if op == "effect_remove" && q.get("spatial_mode").is_some() {
+    if op == "effect_remove" && (q.get("spatial_mode").is_some() || q.get("profile_id").is_some()) {
         return err("effect_parameter_invalid");
     }
-    if !modern && (explicit || q.get("spatial_mode").is_some()) {
+    if !modern
+        && (explicit
+            || q.get("spatial_mode").is_some()
+            || q.get("profile_id").is_some()
+            || q["effect_id"].as_str().is_some_and(is_vocal_effect))
+    {
         return err("effect_requires_schema_2");
     }
     let slot = if explicit {

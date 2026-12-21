@@ -2,8 +2,8 @@ import type { AudioPreset, SongMeta } from "./desktop-types";
 import { connectionFetch } from "./network";
 import { spawn } from "node:child_process";
 import { createHash, randomInt, randomUUID } from "node:crypto";
-import { existsSync, createWriteStream } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { constants, existsSync, createWriteStream } from "node:fs";
+import { mkdtemp, open, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
@@ -19,6 +19,7 @@ export const AUDIO_MAX_SECONDS = 120;
 const SOURCE_MAX_BYTES = 256 * 1024 * 1024;
 const NOTE_MAX_BYTES = 4096;
 const errors = {
+  raw_recording_outbound_blocked: "原始人声录音仅限本地使用，已阻止外发。",
   payload_too_large: "片段超过模型服务的大小限制，仍可查看本地音频分析。",
   unsupported_audio_format: "暂时无法读取这种音频格式，请试试其他格式。",
   capability_disabled: "当前模型的直接听音功能未开启，仍可使用本地音频分析。",
@@ -30,11 +31,38 @@ const errors = {
 } as const;
 type AudioCode = keyof typeof errors;
 export class AudioError extends Error {
-  constructor(readonly code: AudioCode) { super(errors[code]); }
+  constructor(readonly code: AudioCode) { super(code === "raw_recording_outbound_blocked" ? code : errors[code]); }
+}
+
+// Embedded in a RIFF JUNK chunk before data. Unlike a sidecar or a filename,
+// this survives an ordinary copy, project fork, or rename across app restarts.
+export const vocalMarker = Buffer.from("JUNK\x08\0\0\0MMVOCAL1", "ascii");
+export const vocalFilePrefix = "766f6361"; // "voca" in a media UUID
+const vocalHeaderBytes = 36 + vocalMarker.length;
+export function blockRawRecording(bytes: Uint8Array) {
+  const prefix = Buffer.from(bytes.buffer, bytes.byteOffset, Math.min(vocalHeaderBytes, bytes.byteLength));
+  if (prefix.subarray(36).equals(vocalMarker)) throw new AudioError("raw_recording_outbound_blocked");
+}
+export async function checkOutboundAudioFile(file: string) {
+  if (path.basename(file).toLowerCase().startsWith(vocalFilePrefix + "-") ||
+      file.split(path.sep).includes(".vocal-capture")) throw new AudioError("raw_recording_outbound_blocked");
+  const handle = await open(file, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    if (!(await handle.stat()).isFile()) throw new AudioError("unsupported_audio_format");
+    const header = Buffer.alloc(vocalHeaderBytes);
+    for (let offset = 0; offset < header.length;) {
+      const { bytesRead } = await handle.read(header, offset, header.length - offset, offset);
+      if (!bytesRead) break;
+      offset += bytesRead;
+    }
+    blockRawRecording(header);
+  } finally { await handle.close(); }
 }
 export type AudioFailure = { ok: false; code: AudioCode; message: string; mode: "fact-only" };
 export function audioFailure(error: unknown, signal?: AbortSignal): AudioFailure {
-  const code = signal?.aborted ? "aborted" : error instanceof AudioError ? error.code : "request_failed";
+  // session.mjs and Electron load separate copies of AudioError.
+  const code = signal?.aborted ? "aborted" : (error as { code?: unknown })?.code === "raw_recording_outbound_blocked"
+    ? "raw_recording_outbound_blocked" : error instanceof AudioError ? error.code : "request_failed";
   return { ok: false, code, message: errors[code], mode: "fact-only" };
 }
 
@@ -282,6 +310,12 @@ function deadline(signal: AbortSignal, ms: number) {
 
 async function snapshot(file: string, audio: PreviewAudio, signal: AbortSignal) {
   const size = audio instanceof Uint8Array ? audio.byteLength : audio.size;
+  if (audio instanceof Uint8Array) blockRawRecording(audio);
+  else if (size >= vocalHeaderBytes) {
+    const header = Buffer.alloc(vocalHeaderBytes);
+    await audio.readInto(header, 0);
+    blockRawRecording(header);
+  }
   if (!size || size > SOURCE_MAX_BYTES) throw new AudioError("encode_cap_exceeded");
   const hash = createHash("sha256");
   // The backend bundle and Electron main process have separate PreviewFile constructors.
@@ -305,6 +339,8 @@ export async function encodeNativeAudio(
   const demuxer = Object.hasOwn(demuxers, contentType) && demuxers[contentType];
   if (!demuxer) throw new AudioError("unsupported_audio_format");
   if (format !== "wav" && format !== "mp3") invalidGrant();
+  if (path.isAbsolute(file) || existsSync(file)) await checkOutboundAudioFile(file);
+  checkAbort(signal);
   // Round inward. Trim source samples before resampling so neighboring audio cannot bleed into the clip.
   const start = Math.ceil(range.start * 1e6);
   const end = Math.min(Math.floor(range.end * 1e6), start + (format === "mp3" ? 119_900_000 : 120_000_000));
@@ -387,6 +423,7 @@ function count(value: unknown): number | undefined {
 class FormatRejection extends AudioError {}
 async function requestAudio(endpoint: AudioConnection, bytes: Buffer, format: AudioFormat, prompt: string, signal: AbortSignal): Promise<WireResult> {
   checkAbort(signal);
+  blockRawRecording(bytes);
   const data = bytes.toString("base64");
   const audio: ResponseInputAudio = { type: "input_audio", input_audio: { data, format } };
   const headers: Record<string, string> = { "content-type": "application/json" };
@@ -449,7 +486,12 @@ const probePrompt = "Listen to the five separated beeps. Each beep has either a 
   + "Return only the letters, space, and number.";
 function monoWave(rate: number, samples: number) {
   const wav = Buffer.alloc(44 + samples * 2);
-  wav.write("RIFF"); wav.writeUInt32LE(wav.length - 8, 4);
+  monoWaveHeader(rate, samples).copy(wav);
+  return wav;
+}
+export function monoWaveHeader(rate: number, samples: number) {
+  const wav = Buffer.alloc(44);
+  wav.write("RIFF"); wav.writeUInt32LE(36 + samples * 2, 4);
   wav.write("WAVEfmt ", 8); wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20);
   wav.writeUInt16LE(1, 22); wav.writeUInt32LE(rate, 24); wav.writeUInt32LE(rate * 2, 28);
   wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34);

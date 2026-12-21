@@ -19,10 +19,12 @@ pub(super) struct Transaction {
     phase: Phase,
     begin_signature: String,
     binding: Value,
+    mix_only: bool,
     catalog: String,
     catalog_revision: u64,
     replay: ReplayCache,
     pub(super) previews: ReplayCache,
+    preview_state: preview::PreviewState,
     pub(super) project: Project,
     pub(super) revision: u64,
 }
@@ -62,14 +64,55 @@ fn binding(q: &Value) -> Res<Value> {
     Ok(json!([q["task_id"], q["session_generation"], rev, project]))
 }
 
-fn allowed(q: &Value) -> bool {
+fn mix_fields(row: &Value) -> bool {
+    if [
+        "notes",
+        "pitch",
+        "pitch_bend",
+        "cc",
+        "clips",
+        "audio_regions",
+        "vocal_edit",
+        "vocal_patch",
+        "vocal_split_context",
+        "steps",
+    ]
+    .iter()
+    .any(|key| row.get(*key).is_some())
+    {
+        return false;
+    }
+    row.get("automation").is_none_or(|lanes| {
+        lanes.as_array().is_some_and(|lanes| {
+            lanes.iter().all(|lane| {
+                matches!(
+                    lane.get("parameter")
+                        .or_else(|| lane.get("target"))
+                        .and_then(Value::as_str),
+                    Some("gain_db" | "pan")
+                )
+            })
+        })
+    })
+}
+
+fn allowed(q: &Value, mix_only: bool) -> bool {
     let op = q["op"].as_str().unwrap_or("");
     match op {
         "batch" => q["steps"].as_array().is_some_and(|steps| {
-            steps
-                .iter()
-                .all(|s| s["txn_id"].is_null() && s["candidate_revision"].is_null() && allowed(s))
+            steps.iter().all(|s| {
+                s["txn_id"].is_null() && s["candidate_revision"].is_null() && allowed(s, mix_only)
+            })
         }),
+        "desktop_edit" if mix_only => {
+            q["action"] == "mix_composite"
+                && mix_fields(q)
+                && q["payload"]["tracks"]
+                    .as_array()
+                    .is_none_or(|tracks| tracks.iter().all(mix_fields))
+        }
+        "mix_set" | "effect_attach" | "effect_set" | "effect_remove" => !mix_only || mix_fields(q),
+        _ if mix_only && !read_op(op, q) => false,
         "desktop_edit" => matches!(q["action"].as_str(), Some("apply" | "mix_composite")),
         "timeline_set"
         | "set_tempo"
@@ -92,13 +135,9 @@ fn allowed(q: &Value) -> bool {
         | "sound_preset_set"
         | "preset_set"
         | "instrument_preset_set"
-        | "mix_set"
         | "audio_move"
         | "audio_crop"
         | "audio_delete"
-        | "effect_attach"
-        | "effect_set"
-        | "effect_remove"
         | "project_apply" => true,
         _ => {
             read_op(op, q)
@@ -108,6 +147,27 @@ fn allowed(q: &Value) -> bool {
                 )
         }
     }
+}
+
+fn candidate_media_read(q: &Value) -> (bool, bool) {
+    let op = q["op"].as_str().unwrap_or("");
+    if op == "batch" {
+        return q["steps"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(candidate_media_read)
+            .fold(
+                (false, false),
+                |(vocal, writes), (child_vocal, child_writes)| {
+                    (vocal || child_vocal, writes || child_writes)
+                },
+            );
+    }
+    (
+        matches!(op, "vocal_analyze" | "vocal_query" | "vocal_dry_preview"),
+        !read_op(op, q),
+    )
 }
 
 fn conflict(kind: &str, bus: Option<&str>, tracks: &[&str]) -> String {
@@ -306,11 +366,25 @@ pub(super) fn stamp(
     action: &str,
     no_op: bool,
 ) -> Res<Value> {
+    stamp_with_gate(p, q, group, action, no_op, None)
+}
+
+fn stamp_with_gate(
+    p: &mut Project,
+    q: &Value,
+    group: &str,
+    action: &str,
+    no_op: bool,
+    gate: Option<Value>,
+) -> Res<Value> {
     p.commit_identity = Some(
         json!({"group_id":group,"action":action,"task_id":q["task_id"],
         "session_generation":q["session_generation"],"operation_id":q["operation_id"],
         "txn_id":q["txn_id"],"revision":p.revision,"no_op":no_op,"signature":signature(q)?}),
     );
+    if let Some(gate) = gate {
+        p.commit_identity.as_mut().unwrap()["peak_gate"] = gate;
+    }
     let digest = state::hash(&state::bounded_json(p, false, state::MAX_JSON_BYTES)?);
     let identity = p.commit_identity.as_mut().unwrap();
     identity["digest"] = json!(digest);
@@ -377,6 +451,7 @@ impl Engine {
             .as_mut()
             .filter(|t| t.phase == Phase::Active)
         {
+            t.invalidate_previews();
             t.phase = Phase::Aborted;
             self.transaction = None;
         }
@@ -420,7 +495,17 @@ impl Engine {
                     {
                         self.abort_active();
                     }
-                    failure(&q, &code)
+                    let mut response = failure(&q, &code);
+                    if response["error_code"] == "true_peak_rejected" {
+                        // The adapter forwards the nested error as IntegrationError.details.
+                        // Keep the original top-level readings for direct JSONL clients.
+                        response["error"] = json!({
+                            "error_code":response["error_code"], "error_category":response["error_category"],
+                            "retryable":response["retryable"], "recovery_hint":response["recovery_hint"],
+                            "details":response["details"]
+                        });
+                    }
+                    response
                 }
             };
         }
@@ -459,18 +544,29 @@ impl Engine {
         .iter()
         .enumerate()
         .any(|(i, k)| q.get(*k).is_some_and(|v| *v != t.binding[i]));
-        if invalid || !q["candidate_revision"].is_u64() || !allowed(&q) {
-            self.abort_active();
+        let (vocal_read, writes) = candidate_media_read(&q);
+        let isolated_read = op == "audio_waveform_window" || vocal_read;
+        // Keep vocal read failures isolated from staged writes. A mutating
+        // batch otherwise aborts the entire candidate on its first error.
+        let permitted = !(vocal_read && writes) && allowed(&q, t.mix_only);
+        if invalid || !q["candidate_revision"].is_u64() || !permitted {
+            if !isolated_read {
+                self.abort_active();
+            }
             return failure(
                 &q,
                 if invalid {
                     "session_generation_mismatch"
-                } else if !allowed(&q) {
+                } else if !permitted {
                     "candidate_operation_forbidden"
                 } else {
                     "stale_candidate_revision"
                 },
             );
+        }
+        // Media reads must match the live revision even on a replay hit.
+        if isolated_read && q["candidate_revision"] != t.revision {
+            return failure(&q, "stale_candidate_revision");
         }
         // A candidate cannot consume, evict or replay main-session receipts.
         self.staging = true;
@@ -484,7 +580,7 @@ impl Engine {
             &mut self.transaction.as_mut().unwrap().replay,
         );
         self.staging = false;
-        if answer["status"] != "succeeded" {
+        if !isolated_read && answer["status"] != "succeeded" {
             self.abort_active();
         }
         answer
@@ -495,6 +591,7 @@ impl Engine {
             return err("invalid_txn_id");
         }
         let envelope = binding(q)?;
+        let mix_only = boolean(q, "mix_only", false)? || boolean(q, "mixOnly", false)?;
         let sig = signature(q)?;
         if let Some(t) = self
             .transaction
@@ -529,10 +626,12 @@ impl Engine {
             phase: Phase::Active,
             begin_signature: sig,
             binding: envelope,
+            mix_only,
             catalog,
             catalog_revision: self.catalog.catalog_revision(),
             replay: ReplayCache::default(),
             previews: ReplayCache::default(),
+            preview_state: preview::PreviewState::new(),
             project,
             revision: 0,
         });
@@ -568,7 +667,7 @@ impl Engine {
         state::bounded_json(&p, false, 8 << 20)?;
         state::bounded_json(&p, true, state::MAX_JSON_BYTES)?;
         t.revision = t.revision.checked_add(1).ok_or("invalid_revision")?;
-        t.previews.discard_previews();
+        t.invalidate_previews();
         t.project = p;
         Ok(())
     }
@@ -595,6 +694,7 @@ impl Engine {
         if q["candidate_revision"] != t.revision {
             return err("stale_candidate_revision");
         }
+        t.invalidate_previews();
         let _guards = verify_resources(t, &mut self.catalog)?;
         verify_disk(s)?;
         let mut next = t.project.clone();
@@ -615,20 +715,15 @@ impl Engine {
             next.dirty = false;
             Some(entry)
         };
-        if boolean(q, "verify_true_peak_before_commit", false)? {
-            let peak = renderer::master_true_peak(&next, &self.catalog)
-                .map_err(|_| "true_peak_rejected")?;
-            if peak >= -0.3 {
-                return Err(format!(
-                    "true_peak_rejected|{}",
-                    json!({"true_peak_dbtp":peak,"limit_dbtp":-0.3})
-                ));
-            }
+        let gate = if boolean(q, "verify_true_peak_before_commit", false)? || t.mix_only {
+            let gate = peak_gate(renderer::master_true_peak(&next, &self.catalog))?;
             verify_disk(s)?;
-        }
-        let identity = stamp(&mut next, q, id, "commit", no_op)?;
+            Some(gate)
+        } else {
+            None
+        };
+        let identity = stamp_with_gate(&mut next, q, id, "commit", no_op, gate)?;
         state::bounded_json(&next, true, state::MAX_JSON_BYTES)?;
-        t.previews.discard_previews();
         t.phase = Phase::Committing;
         if s.write(&next).is_err() {
             t.phase = Phase::Uncertain;
@@ -643,7 +738,161 @@ impl Engine {
         Ok(receipt(&identity))
     }
 }
+fn peak_gate(measured: Res<f64>) -> Res<Value> {
+    const LIMIT: f64 = -0.3;
+    let (peak, reason) = match measured {
+        Ok(v) if !v.is_finite() => (None, "non_finite_audio"),
+        Ok(v) if v >= LIMIT => (Some(v), "true_peak_exceeded"),
+        Ok(v) => (Some(v), "passed"),
+        Err(ref code) => (None, code.split('|').next().unwrap_or("missing_true_peak")),
+    };
+    let mut gate = json!({"true_peak_dbtp":peak,"limit_dbtp":LIMIT,"reason":reason,
+        "tail_truncated":reason == "tail_truncated","non_finite":reason == "non_finite_audio"});
+    if peak.is_some_and(|v| v < LIMIT) {
+        return Ok(gate);
+    }
+    gate["candidate_state"] = json!("ABORTED");
+    gate["details"] = gate.clone();
+    Err(format!("true_peak_rejected|{gate}"))
+}
+
 fn receipt(identity: &Value) -> Value {
-    json!({"state":"COMMITTED","saved":true,"revision":identity["revision"],"group_id":identity["group_id"],
-        "no_op":identity["no_op"],"commit_identity":identity})
+    let mut result = json!({"state":"COMMITTED","saved":true,"revision":identity["revision"],"group_id":identity["group_id"],
+        "no_op":identity["no_op"],"commit_identity":identity});
+    if let Some(gate) = identity.get("peak_gate") {
+        result["peak_gate"] = gate.clone();
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup() -> (tempfile::TempDir, Engine) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut engine = Engine::new().unwrap();
+        let created = engine.handle(json!({"op":"create","path":dir.path().join("project")}));
+        assert_eq!(created["status"], "succeeded", "{created}");
+        (dir, engine)
+    }
+
+    fn begin(engine: &mut Engine) -> Value {
+        let revision = engine.project().unwrap().revision;
+        let mut q = json!({"op":"txn_begin","task_id":"t","session_generation":"g",
+            "operation_id":"begin","expected_revision":revision,"project_revision":revision,"mix_only":true});
+        let started = engine.handle(q.clone());
+        assert_eq!(started["status"], "succeeded", "{started}");
+        q["txn_id"] = started["result"]["txn_id"].clone();
+        q["candidate_revision"] = json!(0);
+        q["op"] = json!("txn_commit");
+        q["operation_id"] = json!("accept");
+        q.as_object_mut().unwrap().remove("mix_only");
+        q
+    }
+
+    #[test]
+    fn transaction_mix_only_rejects_nested_non_mix_steps_before_staging() {
+        let (_dir, mut engine) = setup();
+        for step in [
+            json!({"op":"midi_edit","pitch":72}),
+            json!({"op":"mix_set","track_id":"master","pitch":72}),
+            json!({"op":"mix_set","track_id":"master","vocal_edit":{}}),
+            json!({"op":"desktop_edit","action":"vocal_patch"}),
+            json!({"op":"desktop_edit","action":"apply","steps":[{"op":"vocal_patch"}]}),
+            json!({"op":"audio_crop"}),
+            json!({"op":"project_apply","project":{"tracks":[]}}),
+            json!({"op":"desktop_edit","action":"apply","steps":[{"op":"audio_move"}]}),
+            json!({"op":"mix_set","automation":[{"target":"cc"}]}),
+            json!({"op":"desktop_edit","action":"mix_composite","payload":{
+                "tracks":[{"automation":[{"parameter":"cc"}]}]}}),
+        ] {
+            let q = begin(&mut engine);
+            let result = engine.handle(json!({"op":"batch","txn_id":q["txn_id"],
+                "candidate_revision":0,"mix_only":false,"steps":[
+                    {"op":"mix_set","track_id":"master","gain_db":-3},
+                    {"op":"batch","steps":[step]}]}));
+            assert_eq!(result["error_code"], "candidate_operation_forbidden");
+            assert!(engine.transaction.is_none());
+            assert_eq!(engine.project().unwrap().revision, 0);
+        }
+    }
+
+    #[test]
+    fn true_peak_threshold_is_strict_and_finite() {
+        assert!(peak_gate(Ok(-0.300001)).is_ok());
+        for peak in [-0.3, 0., f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let error = peak_gate(Ok(peak)).unwrap_err();
+            let result = failure(&json!({}), &error);
+            assert_eq!(result["error_code"], "true_peak_rejected");
+            assert_eq!(result["non_finite"], !peak.is_finite());
+            assert_eq!(result["limit_dbtp"], -0.3);
+        }
+    }
+
+    #[test]
+    fn transaction_true_peak_rejects_late_overload_truncation_and_non_finite_before_write() {
+        for (sample, gain, feedback, reason) in [
+            (1.0_f32, 0, 0., "true_peak_exceeded"),
+            (0.1, 0, 0.92, "tail_truncated"),
+            (f32::MAX, 6, 0., "non_finite_audio"),
+            (f32::NAN, 0, 0., "non_finite_audio"),
+            (f32::INFINITY, 0, 0., "non_finite_audio"),
+            (0.5, 0, 0., "passed"),
+        ] {
+            let (dir, mut engine) = setup();
+            let source = dir.path().join("last.wav");
+            let mut wav = hound::WavWriter::create(
+                &source,
+                hound::WavSpec {
+                    channels: 1,
+                    sample_rate: 48000,
+                    bits_per_sample: 32,
+                    sample_format: hound::SampleFormat::Float,
+                },
+            )
+            .unwrap();
+            wav.write_sample(sample).unwrap();
+            wav.finalize().unwrap();
+            let imported = engine.handle(
+                json!({"op":"audio_import","track_name":"Vocal","path":source,"position_samples":95999}),
+            );
+            assert_eq!(imported["status"], "succeeded", "{imported}");
+            let path = dir.path().join("project/project.mproj.json");
+            let disk = fs::read(&path).unwrap();
+            let before = json!([engine.project().unwrap(), engine.history.cursor()]);
+            let mut commit = begin(&mut engine);
+            // Fully wet: only the last frame of the natural tail contains this impulse.
+            let staged = engine.handle(json!({"op":"desktop_edit","action":"mix_composite",
+                "txn_id":commit["txn_id"],"candidate_revision":0,"expected_revision":commit["expected_revision"],
+                "payload":{"master":{"gain_db":gain,"effects":[{"effect_id":"delay",
+                    "parameters":{"time_ms":2000,"feedback":feedback,"blend":1}}]}}}));
+            assert_eq!(staged["status"], "succeeded", "{staged}");
+            commit["candidate_revision"] = json!(1);
+            commit["verify_true_peak_before_commit"] = json!(false);
+            commit["tail_seconds"] = json!(0);
+            commit["master_trim_db"] = json!(-120);
+            let result = engine.handle(commit.clone());
+            if reason == "passed" {
+                assert_eq!(result["result"]["state"], "COMMITTED", "{result}");
+                let gate = &result["result"]["peak_gate"];
+                let measured = gate["true_peak_dbtp"].as_f64().unwrap();
+                assert!((measured + 6.0206).abs() < 0.001);
+                verify_disk(engine.session.as_ref().unwrap()).unwrap();
+                assert_eq!(engine.handle(commit)["result"]["peak_gate"], *gate);
+                continue;
+            }
+            assert_eq!(result["error_code"], "true_peak_rejected", "{result}");
+            assert_eq!(result["error"]["details"]["reason"], reason, "{result}");
+            assert_eq!(result["candidate_state"], "ABORTED");
+            assert_eq!(result["tail_truncated"], reason == "tail_truncated");
+            assert_eq!(result["non_finite"], reason == "non_finite_audio");
+            assert!(engine.transaction.is_none());
+            assert_eq!(
+                before,
+                json!([engine.project().unwrap(), engine.history.cursor()])
+            );
+            assert!(fs::read(path).unwrap() == disk);
+        }
+    }
 }

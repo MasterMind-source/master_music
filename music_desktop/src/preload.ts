@@ -1,6 +1,10 @@
 import { contextBridge, ipcRenderer, webUtils } from "electron";
-import type { Desktop, Theme, AudioPreset, ScoreGrid, ExportFormat, ReferenceHarmonyChoice, ReferenceRange } from "./desktop-types";
-import type { EditorSelection, ChatProgress, ChatToolEvent, LockScopeInput, SyncState } from "./sync-types";
+import type { Desktop, DesktopRecordingApi, Theme, AudioPreset, ScoreGrid, ExportFormat, ReferenceHarmonyChoice, ReferenceRange } from "./desktop-types";
+import type { AudioEnvelopeEdit, AudioWaveformWindowRequest, SampleImportOptions } from "./desktop-types";
+import type { LearnNoiseProfileRequest, LearnNoiseProfileResult } from "./desktop-types";
+import type { VocalBundleExportRequest } from "./desktop-types";
+import type { VocalAnalyzeRequest, VocalQueryRequest, VocalDryPreviewRequest, VocalPatchInput, VocalCandidatePreviewRequest, VocalCandidateBinding, SyncState } from "./desktop-types";
+import type { EditorSelection, ChatProgress, ChatToolEvent, LockScopeInput } from "./sync-types";
 import type { CreationMode, TurnPreferences } from "./composer-options";
 import type { ReplyStyleId } from "./reply-styles";
 
@@ -21,6 +25,38 @@ if (typeof document !== "undefined") {
     observer.observe(document, { childList: true });
   }
 }
+
+// Keep the gesture in the isolated world. Neither a renderer-supplied boolean
+// nor transient activation left over from an unrelated click is sufficient.
+let recordClick: { event: MouseEvent; taskId: string } | undefined;
+if (typeof window !== "undefined") {
+  window.addEventListener("click", event => {
+    const taskId = event.target instanceof Element
+      ? event.target.closest("button[data-record-mic]")?.getAttribute("data-record-mic")
+      : null;
+    recordClick = event.isTrusted && taskId ? { event, taskId } : undefined;
+  }, true);
+}
+
+const recording: DesktopRecordingApi = {
+  async requestMicGrant(id) {
+    const click = recordClick;
+    recordClick = undefined;
+    if (!click || click.taskId !== id || click.event.eventPhase === Event.NONE ||
+        !navigator.userActivation.isActive)
+      return { granted: false, expiresAt: 0, reason: "user_gesture_required" };
+    return ipcRenderer.invoke("desktop-recording", id, "requestMicGrant");
+  },
+  revokeMicGrant: id => ipcRenderer.invoke("desktop-recording", id, "revokeMicGrant"),
+  beginCapture: (id, options) => ipcRenderer.invoke("desktop-recording", id, "beginCapture", options),
+  writeCaptureChunk: (id, sessionId, seq, pcm) =>
+    ipcRenderer.invoke("desktop-recording", id, "writeCaptureChunk", sessionId, seq, pcm),
+  finishCapture: (id, sessionId) => ipcRenderer.invoke("desktop-recording", id, "finishCapture", sessionId),
+  cancelCapture: (id, sessionId) => ipcRenderer.invoke("desktop-recording", id, "cancelCapture", sessionId),
+  commitTake: (id, input) => ipcRenderer.invoke("desktop-recording", id, "commitTake", input),
+  discardTake: (id, takeId) => ipcRenderer.invoke("desktop-recording", id, "discardTake", takeId),
+  prepareBackingPreview: (id, options) => ipcRenderer.invoke("desktop-recording", id, "prepareBackingPreview", options),
+};
 
 const skills: Desktop["skills"] = {
   list: (id) => ipcRenderer.invoke("desktop-project", id, "skills:list"),
@@ -47,6 +83,7 @@ async function invokeEdit(id: string, op: string, ...args: unknown[]) {
 }
 
 const desktop: Desktop = {
+  recording,
   ...nativeAudio,
   initialTheme,
   showOfflineExample,
@@ -195,11 +232,11 @@ const desktop: Desktop = {
     id: string,
     track: string,
     action: string,
-    steps: unknown[],
+    payload: unknown[] | AudioEnvelopeEdit | VocalPatchInput,
     revision: number,
     groupId?: string,
   ) =>
-    invokeEdit(id, "edit", track, action, steps, revision, groupId),
+    invokeEdit(id, "edit", track, action, payload, revision, groupId),
   preview: (id: string, preset: string) =>
     ipcRenderer.invoke("desktop-project", id, "preview", preset),
   bindDefaults: (id: string) =>
@@ -210,12 +247,32 @@ const desktop: Desktop = {
     invokeEdit(id, "mix", t, p, v, r),
   exportFiles: (id: string, f: ExportFormat, a: number, b: number, trackIds?: string[], jobId?: string, packageAudio?: AudioPreset, grid?: ScoreGrid, master_trim_db?: number) =>
     ipcRenderer.invoke("desktop-project", id, "exportFiles", f, a, b, trackIds, jobId, packageAudio, grid, master_trim_db),
+  exportVocalBundle: (id: string, request: VocalBundleExportRequest, jobId?: string) =>
+    ipcRenderer.invoke("desktop-project", id, "exportVocalBundle", request, jobId),
   cancelExport: (id: string, jobId: string) => ipcRenderer.invoke("desktop-project", id, "cancelExport", jobId),
   notifyTaskDone: (payload) => ipcRenderer.invoke("desktop:notify-task-done", payload),
   addAudio: (id: string, name: string) =>
     ipcRenderer.invoke("desktop-project", id, "addAudio", name),
   regions: (id: string, t: string, w = false) =>
     ipcRenderer.invoke("desktop-project", id, "regions", t, w),
+  audioWaveformWindow: (id: string, request: AudioWaveformWindowRequest) =>
+    ipcRenderer.invoke("desktop-project", id, "audioWaveformWindow", request),
+  vocalAnalyze: (id: string, request: VocalAnalyzeRequest) =>
+    ipcRenderer.invoke("desktop-project", id, "vocalAnalyze", request),
+  vocalQuery: (id: string, request: VocalQueryRequest) =>
+    ipcRenderer.invoke("desktop-project", id, "vocalQuery", request),
+  vocalDryPreview: (id: string, request: VocalDryPreviewRequest) =>
+    ipcRenderer.invoke("desktop-project", id, "vocalDryPreview", request),
+  previewVocal: (id: string, request: VocalCandidatePreviewRequest) =>
+    ipcRenderer.invoke("desktop-project", id, "previewVocal", request),
+  applyVocalCandidate: (id: string, binding: VocalCandidateBinding) =>
+    ipcRenderer.invoke("desktop-project", id, "applyVocalCandidate", binding),
+  discardVocalCandidate: (id: string, binding: VocalCandidateBinding) =>
+    ipcRenderer.invoke("desktop-project", id, "discardVocalCandidate", binding),
+  cancelVocalAnalysis: (id: string) => ipcRenderer.invoke("desktop-project", id, "cancelVocalAnalysis"),
+  cancelVocalPreview: (id: string) => ipcRenderer.invoke("desktop-project", id, "cancelVocalPreview"),
+  learnNoiseProfile: (id: string, input: LearnNoiseProfileRequest): Promise<LearnNoiseProfileResult> =>
+    invokeEdit(id, "learnNoiseProfile", input),
   importAudio: (id: string, t: string, at: number, r: number) =>
     ipcRenderer.invoke("desktop-project", id, "importAudio", t, at, r),
   setTimeline: (
@@ -243,8 +300,8 @@ const desktop: Desktop = {
     labelOrId?: string,
   ) =>
     ipcRenderer.invoke("desktop-project", id, "checkpoints", action, labelOrId),
-  importSample: (id: string, track: string | null, beat: number, rev: number) =>
-    ipcRenderer.invoke("desktop-project", id, "importSample", track, beat, rev),
+  importSample: (id: string, track: string | null, beat: number, rev: number, options?: SampleImportOptions) =>
+    ipcRenderer.invoke("desktop-project", id, "importSample", track, beat, rev, undefined, options),
   pickMidi: id => ipcRenderer.invoke("desktop-project", id, "pickMidi"),
   dropMidi: (id, file) => {
     const filename = webUtils.getPathForFile(file);
@@ -266,10 +323,10 @@ const desktop: Desktop = {
     return () => ipcRenderer.removeListener("sample-progress", receive);
   },
   cancelSamples: id => ipcRenderer.invoke("desktop-project", id, "cancelSamples"),
-  dropAudioSample: (id, files, track, beat, rev) => {
-    const names = files.map(file => webUtils.getPathForFile(file));
-    return names.every(Boolean)
-      ? ipcRenderer.invoke("desktop-project", id, "dropAudioSample", track, beat, rev, names)
+  dropAudioSample: (id, files, track, beat, rev, options?: SampleImportOptions) => {
+    const localPaths = files.map(file => webUtils.getPathForFile(file));
+    return localPaths.every(Boolean)
+      ? ipcRenderer.invoke("desktop-project", id, "importSample", track, beat, rev, localPaths, options)
       : Promise.reject(Error("请选择本地音频文件"));
   },
   command: (id: string, text: string, readOnly?: boolean) =>

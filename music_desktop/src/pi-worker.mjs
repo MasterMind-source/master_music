@@ -28,7 +28,7 @@ import {
 } from "./context-manager.ts";
 import {
   verifySkillMessages, AUDIO_READING_GUIDANCE, COMPOSITION_GUIDANCE, ARRANGEMENT_GUIDANCE,
-  SECTION_REUSE_GUIDANCE, prepareMixArguments,
+  SECTION_REUSE_GUIDANCE, prepareMixArguments, VOCAL_GUIDANCE, vocalGuidanceFor, vocalMixGuidanceFor,
 } from "../../music_agent_core/index.ts";
 import { compactHistory, emergencyToolResults, foldCompletedTurns, foldOlderTurns, shortenToolResult } from "./context-optimizer.ts";
 import { modelThinking } from "./composer-options.ts";
@@ -104,7 +104,15 @@ const ARRANGEMENT_PROMPT = [
 ].join("\n\n");
 
 // Restrict the model declaration only. Stale calls still reach the task guard for a precise recovery hint.
-function taskTool(tool, compactMix) {
+function taskTool(tool, compactMix, compactRevise) {
+  if (tool.name === "music_revise" && compactRevise && tool.parameters?.properties?.patch) {
+    // Keep the flat action parameters on the wire. Pi validates calls against
+    // the original conditional schema, including the complete vocal patch.
+    const { allOf, properties, ...parameters } = tool.parameters;
+    return { ...tool, parameters: { ...parameters, properties: { ...properties,
+      patch: { type: "object", description: "For vocal_patch, first call music_inspect(view=vocal_edits) or music_inspect(view=discover) for the full patch schema." },
+    } } };
+  }
   if (tool.name === "music_mix" && compactMix && tool.parameters?.properties) {
     const { track_id, volume_db, gain_db, pan, mute, solo, input_trim_db, effect, automation,
       expected_revision, operation_id } = tool.parameters.properties;
@@ -124,6 +132,10 @@ function taskTool(tool, compactMix) {
 }
 
 const PROJECT_TOOLS = new Set(["music_inspect", "music_mix", "music_project"]);
+function vocalInstructions(message) {
+  if (message.mixOnly || message.refining) return "";
+  return message.vocalTask ? "\n\n" + VOCAL_GUIDANCE : vocalGuidanceFor(message.text ?? "", message.state.tracks);
+}
 const PROJECT_PROMPT = "当前提供工程、检查和混音工具。快照中的 volume_db 是绝对增益；相对调整直接用当前值计算。缺少字段、选区不明或修订冲突时再核对。需要其他工具时调用 music_inspect(view=discover)，下一步即可使用完整工具集。";
 
 // Match one complete operation. Unrecognized clauses need the full catalog.
@@ -604,12 +616,13 @@ export function createRequestStream(
     JSON.stringify(history[lastUser]?.selection) === JSON.stringify(message.state.selection) &&
     (typeof lastPrompt === "string" ? lastPrompt : lastPrompt?.map(part => part.text ?? "").join("")) === message.text &&
     lastUser >= 0 && history.slice(lastUser + 1).some(entry => entry.role === "toolResult" && !entry.isError);
-  let focused = !message.mixOnly && !message.composing && isProjectQuery(message.text, message.state.tracks) && !interruptedWrite && !message.history.lastTurnOutcome?.failure?.resume;
-  // Keep one expanded mix declaration from consuming over 10% of a small chat window.
-  const mixTool = message.tools?.find(tool => tool.name === "music_mix");
-  let compactMix = focused || (!message.mixOnly && mixTool &&
-    estimateTokens(mixTool) > (limits.contextWindow - limits.maxTokens) / 10);
-  function expandTools() { focused = compactMix = false; }
+  let focused = !message.mixOnly && !message.vocalTask && !message.composing && isProjectQuery(message.text, message.state.tracks) && !interruptedWrite && !message.history.lastTurnOutcome?.failure?.resume;
+  // Keep a single declaration from crowding history out of a small chat window.
+  const largeTool = name => estimateTokens(message.tools?.find(tool => tool.name === name)) >
+    (limits.contextWindow - limits.maxTokens) / 10;
+  let compactMix = focused || (!message.mixOnly && largeTool("music_mix"));
+  let compactRevise = largeTool("music_revise") && !vocalInstructions(message);
+  function expandTools() { focused = compactMix = compactRevise = false; }
   // A previous slow request has already paid for these old tool payloads. Fold only
   // the request copy, preserving recent evidence and the durable transcript.
   const retryHistory = retryWithResults && message.history.lastTurnOutcome?.failure?.code === "model_ttfb_timeout"
@@ -679,9 +692,12 @@ export function createRequestStream(
     const [system, ...current] = context.messages;
     function requestContext(requestHistory = history === initialHistory ? retryHistory : history) {
       const declarations = system.toolsAdded ? {
-        ...system, content: focused ? systemPrompt(message.replyStyle, true, message.readOnly, false, message.creationMode) : system.content,
+        ...system, content: focused
+          ? systemPrompt(message.replyStyle, true, message.readOnly, false, message.creationMode) +
+            vocalMixGuidanceFor(message.text, message.state.tracks) + vocalInstructions(message)
+          : system.content,
         toolsAdded: system.toolsAdded.filter(tool => !focused || PROJECT_TOOLS.has(tool.name) || tool.name === "music_program" || tool.name === "music_skill").map(tool =>
-          taskTool(message.tools?.find(d => d.name === tool.name) ?? tool, compactMix)),
+          taskTool(message.tools?.find(d => d.name === tool.name) ?? tool, compactMix, compactRevise)),
       } : system;
       const messages = sanitizeMessagesForRequest(
         requestHistory,
@@ -1131,6 +1147,8 @@ export function createRequestStream(
       toolReturned = true;
       if (!result.isError) needsRecoveryPlanning = false;
       if (name === "music_inspect" && params?.view === "discover") expandTools();
+      if ((name === "music_inspect" && params?.view === "vocal_edits") ||
+          (name === "music_analyze" && params?.mode === "vocal_notes")) focused = compactRevise = false;
       uncertainWrite ||= !!result.uncertainWrite;
       interruptedWrite = result.interruptedWrite;
       if (!composing) {
@@ -1229,11 +1247,12 @@ process.on("message", async (m) => {
       },
       initialState: {
         model,
-        systemPrompt: m.mixOnly
+        systemPrompt: (m.mixOnly
           ? "你是混音师。仅按用户方向优化当前候选混音，尊重锁定和现有处理。允许 music_inspect 检查、music_skill 加载技能、music_mix 调整，music_batch 内也只允许检查和混音。禁止修改音符、CC、音源、时间线和保存。根据宿主提供的客观证据和用户方向判断，缺项可用 music_inspect 补查。零尾音预审计不能代替宿主独立的全尾音验峰，提交须低于 -0.3 dBTP。没有收到音频，不要声称听过。结束时用一两句通俗中文说明调整原因或为何保持原样，不要声称已提交。"
           : m.refining
           ? "你是候选工程的音乐编辑。仅针对已验证的听审问题使用工具做最小修改，遵守锁和用户指引。未听区间不得推断听感。只能检查和暂存编辑，禁止存盘、导出、撤销、生命周期操作或自行提交。完成后简短说明。"
-          : systemPrompt(m.replyStyle, false, m.readOnly, m.composing, m.creationMode),
+          : systemPrompt(m.replyStyle, false, m.readOnly, m.composing, m.creationMode)) +
+          vocalMixGuidanceFor(m.text, m.state.tracks) + vocalInstructions(m),
         tools,
       },
     });

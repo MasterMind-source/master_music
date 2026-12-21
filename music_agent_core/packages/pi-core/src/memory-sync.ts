@@ -1,9 +1,10 @@
 import { projectIndependentOperation } from "../../integration-port/src/audio-operation.ts";
-import { activeGlueRoles, defaultMelodyDirective, isDelegatableArrangerStage, sectionNeedsLead, MusicInvariantsMemory } from "../../music-domain/src/music-memory.ts";
+import { activeGlueRoles, defaultMelodyDirective, isDelegatableArrangerStage, readVocalReceipt, sectionNeedsLead, MusicInvariantsMemory } from "../../music-domain/src/music-memory.ts";
 import { canAuditSections, sectionProgressStage, technicalAuditFlags } from "../../music-domain/src/section-planner.ts";
 import { normalizeBatchSteps } from "./context-optimizer.ts";
 import { arrangerRange, chordWriteRange, copiedAccompaniment, copyDestinationRange, excludedRoles, glueTargetTracks, midiEventRanges, resolveMutationBarRange, validBarRange } from "./lock-guard.ts";
-import { isReadOnlyMusicTool } from "./tool-read-policy.ts";
+import { isReadOnlyMusicTool, isVocalInspection, isVocalPreview } from "./tool-read-policy.ts";
+import { vocalReadback } from "./phrase-readback.ts";
 
 function knownRole(value: unknown): string | undefined {
   const role = typeof value === "string" ? value.trim().toLowerCase() : "";
@@ -123,14 +124,45 @@ export function syncMusicMemoryFromResult(
   const stemAudit = tool === "music_analyze" && params.mode === "stem_audit";
   // Batch steps can omit status on successful responses.
   const succeeded = (body.status === undefined || body.status === "succeeded") && !body.error_code && !needsRecovery(body);
+  const vocalRead = isVocalInspection(tool, params);
+  const vocalWrite = tool === "music_revise" && action === "vocal_patch";
+  if (isVocalPreview(tool, params)) return false;
+  if (vocalRead || vocalWrite) {
+    if (!succeeded || body.revision_confirmed === false || !Number.isSafeInteger(currentRevision) ||
+        typeof params.session_id === "string" && before.session_id !== undefined && params.session_id !== before.session_id ||
+        body.project_revision !== undefined && body.project_revision !== currentRevision) return false;
+    const receipt = vocalWrite ? readVocalReceipt(body.vocal_receipt) : undefined;
+    if (vocalWrite && (!receipt || body.staged !== true || receipt.candidate_revision !== body.candidate_revision ||
+        receipt.track_id !== params.track_id || receipt.region_id !== params.region_id ||
+        receipt.source_sha256 !== (params.expected_source_sha256 ?? params.source_sha256) ||
+        receipt.patch_op !== (params.patch as { op?: unknown } | undefined)?.op)) return false;
+    if (!musicMemory.bindSession(sessionId, currentRevision)) return false;
+    if (vocalRead) {
+      const readback = vocalReadback(body);
+      if (readback && tool === "music_inspect" && body.view === "vocal_edits")
+        musicMemory.recordVocalRead("vocal_edits", readback);
+      if (readback && tool === "music_analyze" && body.mode === "vocal_notes" &&
+          body.track_id === params.track_id && body.region_id === params.region_id)
+        musicMemory.recordVocalRead("vocal_notes", readback);
+    } else {
+      musicMemory.recordVocalReceipt(receipt);
+      musicMemory.invalidateEvidence();
+      musicMemory.invalidateAnchorAudioGate();
+    }
+    return before.hash !== musicMemory.snapshot().hash;
+  }
   if (!musicMemory.bindSession(sessionId, tool === "music_batch" ? undefined : currentRevision, lifecycleSwitch && succeeded)) return false;
   if (succeeded && (lifecycleSwitch || (tool === "music_project" && action === "close") || tool === "music_close_project")) {
     musicMemory.clearArrangementSpec();
+    musicMemory.clearVocalState();
   }
   if (tool === "music_arrange" && action === "rearrange_with_style") {
-    if (succeeded) musicMemory.invalidateCalibrationEvidence();
-    if (succeeded) musicMemory.invalidateAnchorGate();
-    if (succeeded && typeof body.checkpoint_id === "string") musicMemory.recordCheckpoint(body.checkpoint_id);
+    if (succeeded) {
+      musicMemory.invalidateVocalReads();
+      musicMemory.invalidateCalibrationEvidence();
+      musicMemory.invalidateAnchorGate();
+      if (typeof body.checkpoint_id === "string") musicMemory.recordCheckpoint(body.checkpoint_id);
+    }
     return before.hash !== musicMemory.snapshot().hash;
   }
   if (tool === "music_batch") {
@@ -147,6 +179,8 @@ export function syncMusicMemoryFromResult(
       }
     }
     musicMemory.bindSession(undefined, currentRevision);
+    if (!isReadOnlyMusicTool(tool, params))
+      musicMemory.invalidateVocalReads(typeof body.candidate_revision === "number" ? body.candidate_revision : undefined);
     return before.hash !== musicMemory.snapshot().hash;
   }
 
@@ -166,6 +200,8 @@ export function syncMusicMemoryFromResult(
     !stemAudit && action !== "checkpoint_save" && body.idempotent_hit !== true && body.idempotent_replay !== true;
   if (tool && wroteProject) musicMemory.invalidateEvidence();
   const mutated = succeeded && body.idempotent_hit !== true && body.idempotent_replay !== true && !body.no_op_reason;
+  if (mutated && wroteProject)
+    musicMemory.invalidateVocalReads(typeof body.candidate_revision === "number" ? body.candidate_revision : undefined);
   if (mutated && ((tool === "music_sound" && ["bind", "pack_apply"].includes(action)) || tool === "music_bind_sound" || setup || referenceImport || tool === "music_arrange" && action === "import_midi")) {
     musicMemory.invalidateCalibrationEvidence();
     musicMemory.invalidateAnchorGate();

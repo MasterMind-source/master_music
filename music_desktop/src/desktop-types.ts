@@ -1,15 +1,23 @@
+import type { IpcMainInvokeEvent, WebContents, WebFrameMain } from "electron";
 import type { ListenDesktop } from "./listen-contract";
 import type { AudioFailure, AudioStatus, ListeningNote, ListeningRequest, AudioVerification } from "./native-audio";
 import type { ModelPick, StyleFeature } from "./composer-options";
 import type { LegacySkill, SaveUserSkillInput, SkillAuthorization, SkillDetail, SkillMode, SkillSummary } from "../../music_agent_core/types.js" with { "resolution-mode": "import" };
 export type { LegacySkill, SaveUserSkillInput, SkillAuthorization, SkillDetail, SkillMode, SkillSummary };
 import type { ProviderInput, ProviderState } from "./model-connection";
-import type { ChatFailure, EditorSelection, ChatProgress, ChatToolEvent, LockScopeInput, MusicInvariantsView, SyncState, VelocityEditResult } from "./sync-types";
+import type { ChatFailure, EditorSelection, ChatProgress, ChatToolEvent, LockScopeInput, MusicInvariantsView, SyncState as BaseSyncState, VelocityEditResult } from "./sync-types";
 import type { CreationMode, TurnPreferences } from "./composer-options";
 import type { ReplyStyleId } from "./reply-styles";
-export type { ChatToolEvent, SyncState } from "./sync-types";
+export type { ChatToolEvent } from "./sync-types";
+export type SyncState = BaseSyncState & { vocalCandidate?: VocalRetuneCard };
 
-export type InsertEffect = { effect_id: string; spatial_mode?: "plate" | "room" | "hall"; parameters?: Record<string, number> & { blend?: number }; bypassed?: boolean };
+export type InsertEffect = {
+  effect_id: string;
+  spatial_mode?: "plate" | "room" | "hall";
+  parameters?: Record<string, number> & { blend?: number };
+  bypassed?: boolean;
+  profile_id?: string | null;
+};
 export type MixReturn = { bus_id: string; gain_db?: number; mute?: boolean; pan?: number; effects: InsertEffect[] };
 // An absent Return list means the engine's two implicit, fully wet buses.
 // An explicit list (including []) is authoritative.
@@ -35,7 +43,7 @@ export type MixerEdit = {
   | { action: "remove"; index: number }
   | { action: "move"; index: number; direction: "up" | "down" }
   | { action: "bypass"; index: number; bypassed: boolean }
-  | { action: "parameters"; index: number; parameters: Record<string, number>; spatial_mode?: InsertEffect["spatial_mode"] }
+  | { action: "parameters"; index: number; parameters: Record<string, number>; spatial_mode?: InsertEffect["spatial_mode"]; profile_id?: string | null }
   | { action: "sidechain"; source_id: string | null }
 );
 export type MixAlignment = {
@@ -58,6 +66,14 @@ export type MixChange = {
 export type MixOptions = { targetTrackIds?: string[]; referenceTrack?: string };
 export type MixWindow = { start_beat: number; end_beat: number } | { start_bar: number; end_bar: number };
 export type MixBinding = { txn_id: string; candidate_revision: number; audio_digest: string };
+export type PeakGate = {
+  true_peak_dbtp: number | null;
+  limit_dbtp: number;
+  tail_truncated: boolean;
+  non_finite: boolean;
+  reason: string;
+  candidate_state?: string;
+};
 export type MixCategory = {
   title: "音量与声像" | "音色与动态" | "空间与自动化" | "母带与安全余量";
   items: string[];
@@ -81,6 +97,7 @@ export type MixResult = (({ state: "ACTIVE" } & MixBinding) |
   alignment: MixAlignment;
   before: MasterReading;
   after?: MasterReading;
+  peak_gate?: PeakGate;
   revision: number;
   group_id?: string;
 };
@@ -95,6 +112,8 @@ export type Track = {
   name: string;
   note_count: number;
   midi_region_count?: number;
+  audio_region_count?: number;
+  audio_regions?: AudioRegion[];
   mix: { volume_db: number; input_trim_db?: number; pan?: number; mute: boolean; solo: boolean };
   missing_dependency?: boolean;
   sound_binding?: { sound_id?:string; resource_digest?:string; catalog_revision?:number; display_name?:string; availability?:string; preset_id: string; midi_channel?: number };
@@ -128,8 +147,41 @@ export type LockConflict = {
   locked_track_ids: string[];
 };
 export type HistoryGroups = { undo_group_ids: string[]; redo_group_ids: string[] };
+export type NoiseProfileSummary = {
+  sample_rate: number;
+  source_sha256: string;
+  start_frame: number;
+  frame_count: number;
+};
+/** Half-open offsets within the region, in project-rate samples. */
+export type LearnNoiseProfileRequest = {
+  track_id: string;
+  region_id: string;
+  start_sample: number;
+  end_sample: number;
+  expected_revision: number;
+  profile_id?: string;
+  operation_id?: string;
+};
+export type LearnNoiseProfileResult = {
+  profile_id: string;
+  profile: NoiseProfileSummary & { bins: number[] };
+  revision: number;
+  engine_revision: number;
+  undo_group_id: string;
+  history_groups?: HistoryGroups;
+};
 type GainPoint = { beat: number; value: number; curve?: "linear" | "step" };
 export type Summary = {
+  audio_stream_v1?: boolean;
+  audio_envelope_v1?: boolean;
+  vocal_edit_v1?: boolean;
+  vocal_analysis_v1?: boolean;
+  vocal_preview_v1?: boolean;
+  world_vocal_v1?: boolean;
+  vocal_fx_v1?: boolean;
+  vocalExportV1?: boolean;
+  noise_profiles?: Record<string, NoiseProfileSummary>;
   mix_v025_bus_auto_v1?: boolean;
   routing?: { track_outputs: { track_id: string; destination: string }[] };
   name?: string;
@@ -226,7 +278,152 @@ export type Checkpoint = {
 export type SampleProgress = {
   index: number; total: number; name: string; status: "导入中" | "已导入" | "已取消" | "失败"; reason?: string;
 };
-export type ImportedSample = { track_id: string; region_id: string };
+export type ImportedSample = AudioRegion & {
+  track_id: string;
+  revision: number;
+  engine_revision?: number;
+  /** Older engines may omit the undo receipt. */
+  undo_track_id?: string;
+  history_groups?: HistoryGroups;
+};
+
+/** expiresAt is Unix milliseconds, or zero on denial. */
+export type MicGrantResult = { granted: boolean; expiresAt: number; reason?: string };
+export type PendingMicGrant = {
+  contentsId: number;
+  frame: WebFrameMain;
+  taskId: string;
+  isActive: (taskId: string) => boolean;
+  expiresAt: number;
+  timer: NodeJS.Timeout;
+};
+/** Main only. The recording handler supplies a live task check, never a renderer assertion. */
+export interface MicGrantManager {
+  issue(event: IpcMainInvokeEvent, taskId: string, isActive: (taskId: string) => boolean): MicGrantResult;
+  has(sender: WebContents, taskId: string): boolean;
+  revoke(sender: WebContents, taskId: string): void;
+}
+export type VocalCaptureBeginRequest = {
+  sampleRate: number;
+  channels: 1 | 2;
+  maxDurationSec?: number;
+};
+export type VocalCaptureBeginResult = {
+  sessionId: string;
+  maxChunkBytes: number;
+  maxInflightChunks: number;
+  maxBytes: number;
+};
+export type VocalCaptureChunkAck = { ackSeq: number; totalFrames: number; bufferedBytes: number };
+export type VocalCaptureFinishedTake = {
+  takeId: string;
+  stagedToken: string;
+  previewUrl: string;
+  sampleRate: number;
+  channels: 1 | 2;
+  frames: number;
+  durationSec: number;
+  sha256: string;
+  peakDb: number;
+};
+/** Commit the existing staged media once. Positive latency advances placement in project samples. */
+export type VocalTakeCommitRequest = {
+  takeId: string;
+  stagedToken: string;
+  trackId: string;
+  expectedRevision: number;
+  latencySamples?: number;
+} & ({ startBeat: number; startSample?: never } | { startSample: number; startBeat?: never });
+export type BackingPreviewOptions = { startBar?: number; endBar?: number; muteTrackIds?: string[] };
+export type BackingPreview = { url: string; durationSec: number; sampleRate: number; tokenId: string };
+
+/** IPC invoke("desktop-recording", taskId, methodName, ...remainingArguments). */
+export interface DesktopRecordingApi {
+  /** Invoke synchronously in the trusted click on button[data-record-mic="<taskId>"]. */
+  requestMicGrant(taskId: string): Promise<MicGrantResult>;
+  revokeMicGrant(taskId: string): Promise<void>;
+  beginCapture(taskId: string, options: VocalCaptureBeginRequest): Promise<VocalCaptureBeginResult>;
+  /** Zero-based consecutive seq, whole interleaved Float32LE frames at the capture rate. */
+  writeCaptureChunk(taskId: string, sessionId: string, seq: number, pcm: ArrayBuffer): Promise<VocalCaptureChunkAck>;
+  finishCapture(taskId: string, sessionId: string): Promise<VocalCaptureFinishedTake>;
+  cancelCapture(taskId: string, sessionId: string): Promise<void>;
+  commitTake(taskId: string, input: VocalTakeCommitRequest): Promise<ImportedSample>;
+  discardTake(taskId: string, takeId: string): Promise<void>;
+  prepareBackingPreview(taskId: string, options?: BackingPreviewOptions): Promise<BackingPreview>;
+}
+/**
+ * Opt in to the bounded long-media path when Summary.audio_stream_v1 is true.
+ * Main forwards options after the AbortSignal to the task's importSample and sample staging.
+ */
+export type SampleImportOptions = { longMedia?: boolean };
+export type AudioEnvelopeEdit =
+  | {
+      region_id: string;
+      gain_db?: number;
+      fade_in_samples?: number;
+      fade_out_samples?: number;
+      crossfade?: never;
+    }
+  | {
+      crossfade: { left_region_id: string; right_region_id: string; length_samples?: number };
+      region_id?: never;
+      gain_db?: never;
+      fade_in_samples?: never;
+      fade_out_samples?: never;
+    };
+export type AudioEnvelopeStep = { op: "audio_envelope" } & AudioEnvelopeEdit;
+export type AudioCropStep = {
+  op: "audio_crop";
+  region_id: string;
+  start_sample?: number;
+  length_samples?: number;
+  /** Absolute source offset in project-rate samples. An offset-only edit slips the clip. */
+  source_offset_samples?: number;
+};
+export type DesktopEditStep = AudioEnvelopeStep | AudioCropStep | VocalPatchStep | {
+  op: "clip_create" | "clip_place" | "clip_copy" | "clip_split" | "clip_delete" | "clip_notes" | "clip_transfer" |
+    "track_copy" | "track_delete" | "track_reorder" | "track_rename" | "audio_place" | "audio_delete" | "audio_copy" | "audio_split";
+  [field: string]: unknown;
+};
+type AudioEnvelopeEditRequest = [track: string, action: "audio_envelope", envelope: AudioEnvelopeEdit, revision: number];
+type VocalPatchEditRequest = [track: string, action: "vocal_patch", input: VocalPatchInput, revision: number];
+export type DesktopEditRequest =
+  | [track: string, action: "apply", steps: DesktopEditStep[], revision: number]
+  | AudioEnvelopeEditRequest
+  | VocalPatchEditRequest
+  | [track: string, action: "undo" | "redo", steps: [], revision: number, groupId?: string];
+export type DesktopEditAction = DesktopEditRequest[1];
+export type DesktopEditResult = {
+  revision: number;
+  engine_revision?: number;
+  track_id?: string;
+  region_id?: string;
+  vocal_edit?: VocalEditSpec | null;
+  undo_track_id?: string;
+  history_groups?: HistoryGroups;
+  group_id?: string;
+  /** Changed region snapshots in edit step order. */
+  regions?: AudioRegion[];
+  steps?: Array<Partial<Omit<AudioRegion, "vocal_edit">> & {
+    clip_id?: string;
+    new_track_id?: string;
+    regions?: AudioRegion[];
+    vocal_edit?: VocalEditSpec | null;
+  }>;
+};
+export type VocalPatchResult = DesktopEditResult & {
+  engine_revision: number;
+  track_id: string;
+  region_id: string;
+  vocal_edit: VocalEditSpec | null;
+  undo_track_id: string;
+};
+export type AudioEnvelopeResult = DesktopEditResult & {
+  engine_revision: number;
+  undo_track_id: string;
+  history_groups: HistoryGroups;
+  regions: AudioRegion[];
+};
 export type ReferenceHarmonyChoice = {
   bundle_id: string;
   start_bar: number;
@@ -251,10 +448,47 @@ export type ExportResult = {
   true_peak_dbtp?: number;
   true_peak_warning?: "master_clipping";
   suggested_master_trim_db?: number;
+  peak_gate?: PeakGate;
   count: number;
   folder: string;
   resample?: { from: number; to: number };
   mix?: { effectiveTrackCount: number; nonSilent: boolean };
+};
+export const vocalDeliverables = ["master", "instrumental", "vocal_dry", "vocal_wet"] as const;
+export type VocalDeliverable = typeof vocalDeliverables[number];
+export type VocalBundleExportRequest = {
+  deliverables: VocalDeliverable[];
+  vocalTrackIds: string[];
+  masterTrimDb?: number;
+  tailSeconds?: number;
+};
+export type VocalBundleFile = {
+  deliverable: VocalDeliverable;
+  filename: string;
+  sha256: string;
+  bytes: number;
+  frames: number;
+  sampleRate: number;
+  channels: number;
+  truePeakDbtp: number;
+};
+export type VocalBundleRoutingPolicy = {
+  solo: string;
+  groups: string;
+  returns: string;
+  sidechainDetectors: string;
+  master: string;
+  vocalDry: string;
+};
+export type VocalBundleExportResult = {
+  outDir: string;
+  manifestPath: string;
+  deliverables: VocalDeliverable[];
+  vocalTrackIds: string[];
+  files: VocalBundleFile[];
+  limitDbtp: number;
+  nonlinearSumCaveat: string;
+  routingPolicy: VocalBundleRoutingPolicy;
 };
 export type TaskDoneNotification = { taskId: string; title: string; body: string };
 export const referenceMeters = ["2/4", "3/4", "4/4", "5/4", "6/8", "7/8", "12/8"] as const;
@@ -435,6 +669,7 @@ export const songFields = {
 export type SongMeta = Partial<Record<keyof typeof songFields, string>>;
 
 export interface Desktop extends ListenDesktop {
+  readonly recording: DesktopRecordingApi;
   readonly initialTheme: Theme;
   readonly showOfflineExample: boolean;
   setTheme(theme: Theme): Promise<void>;
@@ -578,18 +813,22 @@ export interface Desktop extends ListenDesktop {
   onLockConflict(listener: (id: string, details?: LockConflict) => void): () => void;
   onSampleProgress(listener: (id: string, progress: SampleProgress) => void): () => void;
   cancelSamples(id: string): Promise<void>;
+  /** IPC: "desktop-project", id, "importSample", track, beat, rev, undefined, options. */
   importSample(
     id: string,
     track: string | null,
     beat: number,
     rev: number,
+    options?: SampleImportOptions,
   ): Promise<ImportedSample | null>;
+  /** IPC: "desktop-project", id, "dropAudioSample", track, beat, rev, localPaths, options. */
   dropAudioSample(
     id: string,
     files: File[],
     track: string | null,
     beat: number,
     rev: number,
+    options?: SampleImportOptions,
   ): Promise<ImportedSample | null>;
   pickMidi(id: string): Promise<MidiImportDraft | null>;
   dropMidi(id: string, file: File): Promise<MidiImportDraft>;
@@ -601,7 +840,7 @@ export interface Desktop extends ListenDesktop {
     t: string,
     at: number,
     r: number,
-  ) => Promise<unknown>;
+  ) => Promise<ImportedSample | null>;
   exportFiles: (
     id: string,
     format: ExportFormat,
@@ -612,13 +851,35 @@ export interface Desktop extends ListenDesktop {
     packageAudio?: AudioPreset,
     grid?: ScoreGrid, master_trim_db?: number,
   ) => Promise<ExportResult | null>;
+  exportVocalBundle(id: string, request: VocalBundleExportRequest, jobId?: string): Promise<VocalBundleExportResult | null>;
   cancelExport(id: string, jobId: string): Promise<void>;
   notifyTaskDone: (payload: TaskDoneNotification) => Promise<void>;
   regions: (
     id: string,
     t: string,
     waveform?: boolean,
-  ) => Promise<{ regions: Region[] }>;
+  ) => Promise<{ regions: Region[]; revision?: number }>;
+  /**
+   * IPC: "desktop-project", id, "audioWaveformWindow", request.
+   * Main forwards request to the task's audioWaveformWindow(request).
+   */
+  audioWaveformWindow?(id: string, request: AudioWaveformWindowRequest): Promise<AudioWaveformWindowResult>;
+  /** IPC on "desktop-project": id, "vocalAnalyze", request. */
+  vocalAnalyze?(id: string, request: VocalAnalyzeRequest): Promise<VocalAnalyzeResult>;
+  /** IPC on "desktop-project": id, "vocalQuery", request. */
+  vocalQuery?(id: string, request: VocalQueryRequest): Promise<VocalQueryResult>;
+  /** IPC on "desktop-project": id, "vocalDryPreview", request. */
+  vocalDryPreview?(id: string, request: VocalDryPreviewRequest): Promise<VocalDryPreviewResult>;
+  /** IPC on "desktop-project": id, "previewVocal", request. */
+  previewVocal?(id: string, request: VocalCandidatePreviewRequest): Promise<VocalCandidatePreviewResult>;
+  applyVocalCandidate(id: string, binding: VocalCandidateBinding): Promise<{ revision: number }>;
+  discardVocalCandidate(id: string, binding: VocalCandidateBinding): Promise<void>;
+  /** Cancel this task's pending vocalAnalyze and vocalQuery requests. */
+  cancelVocalAnalysis?(id: string): Promise<void>;
+  /** Cancel this task's pending candidate vocal preview. */
+  cancelVocalPreview?(id: string): Promise<void>;
+  /** IPC: "desktop-project", id, "learnNoiseProfile", input. */
+  learnNoiseProfile?(id: string, input: LearnNoiseProfileRequest): Promise<LearnNoiseProfileResult>;
   clips: (
     id: string,
     track: string,
@@ -628,17 +889,13 @@ export interface Desktop extends ListenDesktop {
   previewBass(id: string, track: string, start: number, end: number, chords: string[], revision: number, reference?: ReferenceHarmonyChoice): Promise<BassComparison>;
   applyBassPreview(id: string, candidate: string): Promise<{ revision: number }>;
   discardBassPreview(id: string, candidate: string): Promise<void>;
-  edit: (
-    id: string,
-    track: string,
-    action: string,
-    steps: unknown[],
-    revision: number,
-    groupId?: string,
-  ) => Promise<{
-    revision: number;
-    steps?: Array<{ clip_id?: string; region_id?: string }>;
-  }>;
+  edit: {
+    (id: string, ...request: AudioEnvelopeEditRequest): Promise<AudioEnvelopeResult>;
+    (id: string, ...request: VocalPatchEditRequest): Promise<VocalPatchResult>;
+    (id: string, ...request: DesktopEditRequest): Promise<DesktopEditResult>;
+    /** Existing callers construct their action and step arrays dynamically. */
+    (id: string, track: string, action: string, steps: unknown[], revision: number, groupId?: string): Promise<DesktopEditResult>;
+  };
   summary: (id: string) => Promise<Summary>;
   add: (id: string, name: string, preset: string) => Promise<Summary>;
   optimizeMix(id: string, pick: ModelPick | undefined, note: string, revision: number, options?: MixOptions): Promise<MixResult>;
@@ -683,16 +940,260 @@ export interface Desktop extends ListenDesktop {
   midi: (id: string) => Promise<Uint8Array<ArrayBuffer>>;
   render: (id: string, ...range: number[]) => Promise<Uint8Array<ArrayBuffer>>;
 }
-export type Region = {
-  start_beat: number;
-  end_beat: number;
-  peaks?: number[];
+/** Half-open range in native frames. Staged reads supply both candidate fields. */
+export type AudioWaveformWindowRequest = {
+  track_id: string;
+  region_id: string;
+  start_sample: number;
+  end_sample: number;
+  buckets: number;
+  txn_id?: string;
+  candidate_revision?: number;
+};
+export type AudioWaveformPeak = { min: number; max: number };
+export type AudioWaveformWindowResult = {
+  sample_rate: number;
+  channels: number;
+  total_frames: number;
+  content_sha256: string;
+  start_sample: number;
+  end_sample: number;
+  bucket_span: number;
+  level: number;
+  peaks: AudioWaveformPeak[];
+  candidate_revision?: number;
+};
+type VocalFrameRange = { start_frame: number; end_frame: number };
+type VocalScaleMode = "chromatic" | "major" | "minor" | "pentatonic_major" | "pentatonic_minor";
+
+export type VocalWarpAnchor = { src_frame: number; dst_frame: number };
+
+export type VocalNoteOverride = VocalFrameRange & {
+  pitch_shift_cents?: number;
+  target_midi?: number | null;
+  drift_scale?: number;
+  vibrato_scale?: number;
+  gain_db?: number;
+  strength?: number | null;
+  bypass?: boolean;
+};
+
+/** Persisted edits use absolute frames at the original source rate. */
+export type VocalEditSpec = {
+  base_sample_rate: number;
+  algorithm_version: number;
+  scale_root?: number;
+  scale_mode?: VocalScaleMode;
+  strength: number;
+  stability: number;
+  vibrato_preserve: number;
+  note_overrides?: VocalNoteOverride[];
+  warp_anchors?: VocalWarpAnchor[];
+  split_frames?: number[];
+  merge_ranges?: VocalFrameRange[];
+};
+
+export type VocalNoteBubble = VocalFrameRange & {
+  center_midi: number;
+  center_hz: number;
+  drift_cents: number;
+  vibrato_depth_cents: number;
+  vibrato_rate_hz: number;
+  voiced_ratio: number;
+  rms_db: number;
+};
+
+export type VocalPitchFrame = {
+  start_frame: number;
+  f0_hz: number;
+  voiced_probability: number;
+  rms: number;
+  target_f0_hz: number | null;
+};
+
+/** Supply both candidate fields for a staged read. */
+type VocalRegionRead = {
+  track_id: string;
+  region_id: string;
+  request_id?: string;
+  txn_id?: string;
+  candidate_revision?: number;
+};
+
+type VocalSourceAnalysis = {
+  source_sha256: string;
+  sample_rate: number;
+  total_frames: number;
+  hop_samples: number;
+  algorithm_version: number;
+  vocal_edit: VocalEditSpec | null;
+  candidate_revision?: number;
+};
+
+export type VocalAnalyzeRequest = VocalRegionRead & { fmin_hz?: number; fmax_hz?: number };
+export type VocalAnalyzeResult = VocalSourceAnalysis & {
+  channels: 1 | 2;
+  note_count: number;
+  frame_count: number;
+};
+
+/** Half-open source window. Use next_note_start_frame to continue note paging. */
+export type VocalQueryRequest = VocalRegionRead & Partial<VocalFrameRange> & {
+  max_notes?: number;
+  max_pitch_frames?: number;
+  include_pitch_frames?: boolean;
+};
+export type VocalQueryResult = VocalSourceAnalysis & VocalFrameRange & {
+  notes: VocalNoteBubble[];
+  pitch_frames: VocalPitchFrame[];
+  has_more_notes: boolean;
+  next_note_start_frame: number | null;
+};
+
+/** Half-open window in native warp destination frames, or raw source frames when bypassed. */
+export type VocalDryPreviewRequest = VocalRegionRead & VocalFrameRange & {
+  vocal_edit?: VocalEditSpec;
+  bypass_edit?: boolean;
+};
+export type VocalDryPreviewResult = VocalFrameRange & {
+  sample_rate: number;
+  channels: 1 | 2;
+  frames: number;
+  dsp_ms: number;
+  total_ms: number;
+  analysis_cache_hit: boolean;
+  content_sha256: string;
+  /** Base64-encoded float32 WAV at the native source rate. */
+  wav_base64: string;
+  candidate_revision?: number;
+};
+
+const vocalWindowUnits = ["sample", "samples", "beat", "bar"] as const;
+export type VocalCandidateBinding = {
+  txn_id: string;
+  candidate_revision: number;
+};
+export type VocalRetuneReceipt = VocalCandidateBinding & {
+  track_id: string;
+  region_id: string;
+  source_sha256: string;
+  patch_op: VocalPatch["op"];
+  changed_note_ranges: VocalFrameRange[];
+};
+export type VocalRetuneTarget = Pick<VocalRetuneReceipt, "track_id" | "region_id" | "source_sha256" | "changed_note_ranges"> & {
+  start_samples: number;
+  end_samples: number;
+  vocal_edit: VocalEditSpec | null;
+};
+export type VocalRetuneCard = VocalCandidateBinding & {
+  turnId: string;
+  baseRevision: number;
+  receipts: VocalRetuneReceipt[];
+  targets: VocalRetuneTarget[];
+  state: "pending" | "accepted" | "discarded" | "expired" | "rejected";
+};
+type VocalWindowUnit = typeof vocalWindowUnits[number];
+type VocalWindowKey<Unit extends VocalWindowUnit> = `${"start" | "end"}_${Unit}`;
+type VocalCandidateWindow = {
+  [Unit in VocalWindowUnit]: Record<VocalWindowKey<Unit>, number> &
+    Partial<Record<VocalWindowKey<Exclude<VocalWindowUnit, Unit>>, never>>;
+}[VocalWindowUnit];
+
+/** One 0-based, half-open window on the candidate timeline. */
+export type VocalCandidatePreviewRequest = VocalCandidateBinding & {
+  track_ids?: string[];
+  bypass_vocal_edit?: boolean;
+} & VocalCandidateWindow;
+
+export type VocalCandidatePreviewResult = {
+  state: "ACTIVE";
+  url: `master-media://preview/${string}`;
+  txn_id: string;
+  candidate_revision: number;
+  base_revision: number;
+  project_revision: number;
+  engine_revision: number;
+  sample_rate: number;
+  start_samples: number;
+  end_samples: number;
+  content_samples: number;
+  tail_samples: number;
+  preview_kind: "vocal";
+  preview_generation: number;
+  preview_digest: string;
+  audio_digest: string;
+  bypass_vocal_edit: boolean;
+};
+
+export function isVocalCandidatePreviewRequest(value: unknown): value is VocalCandidatePreviewRequest {
+  if (!value || typeof value !== "object" || Object.getPrototypeOf(value) !== Object.prototype) return false;
+  const request = value as Record<string, unknown>;
+  const validId = (id: unknown) => typeof id === "string" && id.length > 0 && id.length <= 256 &&
+    id === id.trim() && !/[\x00-\x1f\x7f]/u.test(id);
+  const { txn_id, candidate_revision, track_ids, bypass_vocal_edit } = request;
+  if (!validId(txn_id) || typeof candidate_revision !== "number" ||
+      !Number.isSafeInteger(candidate_revision) || candidate_revision < 0 ||
+      bypass_vocal_edit !== undefined && typeof bypass_vocal_edit !== "boolean" ||
+      track_ids !== undefined && (!Array.isArray(track_ids) || !track_ids.length ||
+        !Array.from(track_ids).every(validId) || new Set(track_ids).size !== track_ids.length)) return false;
+  const units = vocalWindowUnits.filter(unit =>
+    Object.hasOwn(request, `start_${unit}`) || Object.hasOwn(request, `end_${unit}`));
+  if (units.length !== 1) return false;
+  const [unit] = units;
+  const startKey = `start_${unit}`, endKey = `end_${unit}`;
+  if (Object.keys(request).some(key =>
+    !["txn_id", "candidate_revision", "track_ids", "bypass_vocal_edit", startKey, endKey].includes(key))) return false;
+  const start = request[startKey], end = request[endKey];
+  return typeof start === "number" && typeof end === "number" &&
+    Number.isFinite(start) && Number.isFinite(end) && start >= 0 && end > start &&
+    (unit === "sample" || unit === "samples" ? Number.isSafeInteger(start) && Number.isSafeInteger(end) :
+      unit !== "bar" || end <= 1e9);
+}
+
+type VocalPatch =
+  | {
+      op: "set";
+      scale_root?: number | null;
+      scale_mode?: VocalScaleMode | null;
+      strength?: number | null;
+      stability?: number | null;
+      vibrato_preserve?: number | null;
+      note_overrides?: VocalNoteOverride[];
+      remove_note_overrides?: VocalFrameRange[];
+    }
+  | { op: "warp"; warp_anchors: VocalWarpAnchor[] }
+  | { op: "split"; split_frames: number[] }
+  | { op: "merge"; merge_ranges: VocalFrameRange[] }
+  | { op: "reset"; scope?: "all" | null }
+  | { op: "reset"; scope: "note_range"; note_range: VocalFrameRange }
+  | { op: "reset"; scope: "note_range"; note_ranges: VocalFrameRange[] };
+
+export type VocalPatchInput = { region_id: string; patch: VocalPatch };
+export type VocalPatchStep = VocalPatchInput & {
+  op: "vocal_patch";
+  track_id?: string;
+  expected_revision?: number;
+};
+
+export type AudioRegion = {
   region_id: string;
   position_samples: number;
   length_samples: number;
-  max_length_samples?: number;
   offset_samples: number;
   source: string;
+  /** Omitted envelope values default to zero. */
+  gain_db?: number;
+  fade_in_samples?: number;
+  fade_out_samples?: number;
+  vocal_edit?: VocalEditSpec;
+};
+export type Region = AudioRegion & {
+  start_beat: number;
+  end_beat: number;
+  peaks?: number[];
+  max_length_samples?: number;
+  source_sample_rate?: number;
+  source_frames?: number;
 };
 
 export type Note = {

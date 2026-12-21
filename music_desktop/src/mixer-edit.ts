@@ -1,8 +1,30 @@
-import { mixerReturns, type InsertEffect, type MixerEdit, type Summary } from "./desktop-types.js";
+import { mixerReturns, type InsertEffect, type LearnNoiseProfileRequest, type MixerEdit, type Summary } from "./desktop-types.ts";
+
+// Each tuple contains the inclusive minimum, inclusive maximum and engine default.
+export const VOCAL_FX_PARAM_SPECS = {
+  noise_reduction: {
+    reduction_db: [0, 24, 12], sensitivity: [0.5, 2, 1], smoothing: [0, 1, 0.5], mix: [0, 1, 1],
+  },
+  deesser: {
+    frequency_hz: [4000, 10000, 6800], threshold_db: [-48, 0, -24],
+    max_reduction_db: [0, 24, 8], ratio: [1.5, 12, 4], mix: [0, 1, 1],
+  },
+} as const;
+type VocalEffectId = keyof typeof VOCAL_FX_PARAM_SPECS;
+const vocalEffectIds = Object.keys(VOCAL_FX_PARAM_SPECS) as VocalEffectId[];
+export const isVocalEffect = (id: string): id is VocalEffectId => Object.hasOwn(VOCAL_FX_PARAM_SPECS, id);
+export const vocalFxAvailable = (state: Summary) => state.schema_version === "2.0" && state.vocal_fx_v1 === true;
+
+export function vocalEffectDefaults(id: VocalEffectId): Record<string, number> {
+  return Object.fromEntries(Object.entries(VOCAL_FX_PARAM_SPECS[id]).map(([key, [, , value]]) => [key, value]));
+}
 
 const unit = [0, 1] as const;
 const filters = { hp_freq: [0, 2000], lp_freq: [0, 20000] } as const;
-const ranges: Record<string, Record<string, readonly [number, number]>> = {
+export const EFFECT_PARAM_RANGES: Record<string, Record<string, readonly [number, number]>> = {
+  ...Object.fromEntries(vocalEffectIds.map(id => [id,
+    Object.fromEntries(Object.entries(VOCAL_FX_PARAM_SPECS[id]).map(([key, [min, max]]) => [key, [min, max] as const])),
+  ])),
   eq: { ...filters, master_gain: [-20, 20] },
   compressor: { attack: [0.1, 100], release: [1, 2000], ratio: [1, 20], threshold: [-60, 0],
     makeup: [0, 30], detector_hpf_hz: [0, 2000], blend: unit },
@@ -14,10 +36,10 @@ const ranges: Record<string, Record<string, readonly [number, number]>> = {
   limiter: { drive_db: [0, 18], ceiling_db: [-12, 0], release_ms: [5, 500] },
 };
 for (const band of ["low", "band1", "band2", "band3", "band4", "high"]) {
-  ranges.eq[band + "_gain"] = [-20, 20];
-  ranges.eq[band + "_type"] = [0, 6];
-  ranges.eq[band + "_freq"] = [20, 20000];
-  ranges.eq[band + "_q"] = [0.1, 20];
+  EFFECT_PARAM_RANGES.eq[band + "_gain"] = [-20, 20];
+  EFFECT_PARAM_RANGES.eq[band + "_type"] = [0, 6];
+  EFFECT_PARAM_RANGES.eq[band + "_freq"] = [20, 20000];
+  EFFECT_PARAM_RANGES.eq[band + "_q"] = [0.1, 20];
 }
 
 const record = (v: unknown): v is Record<string, unknown> =>
@@ -27,6 +49,25 @@ const identifier = (v: unknown) => typeof v === "string" && v.length > 0 && v.le
 const within = (v: unknown, lo: number, hi: number) => typeof v === "number" && Number.isFinite(v) && v >= lo && v <= hi;
 const index = (v: unknown) => Number.isSafeInteger(v) && Number(v) >= 0;
 const numeric = (v: unknown): v is Record<string, number> => record(v) && Object.values(v).every(Number.isFinite);
+const isNoiseProfileId = (v: unknown): v is string =>
+  typeof v === "string" && v.length >= 1 && v.length <= 64 && !/[^A-Za-z0-9_-]/u.test(v);
+const validProfilePatch = (v: unknown) => v === undefined || v === null || isNoiseProfileId(v);
+
+export function isLearnNoiseProfileRequest(v: unknown): v is LearnNoiseProfileRequest {
+  return record(v) && Object.keys(v).every(key => [
+    "track_id", "region_id", "start_sample", "end_sample", "expected_revision", "profile_id", "operation_id",
+  ].includes(key)) &&
+    [v.track_id, v.region_id].every(id => typeof id === "string" && /\S/u.test(id)) &&
+    index(v.start_sample) && index(v.end_sample) && Number(v.start_sample) < Number(v.end_sample) &&
+    index(v.expected_revision) && (v.profile_id === undefined || isNoiseProfileId(v.profile_id)) &&
+    (v.operation_id === undefined || typeof v.operation_id === "string" && v.operation_id.length > 0);
+}
+
+function validParameter(id: string, key: string, value: number) {
+  const ranges = EFFECT_PARAM_RANGES[id];
+  const range = key === "enable" && !isVocalEffect(id) ? unit : ranges && Object.hasOwn(ranges, key) && ranges[key];
+  return !!range && within(value, ...range) && (!key.endsWith("_type") || Number.isInteger(value));
+}
 
 export function isMixerEdit(v: unknown): v is MixerEdit {
   if (!record(v) || !identifier(v.id) || !["master", "track", "return", "group"].some(t => v.target === t) ||
@@ -48,19 +89,24 @@ export function isMixerEdit(v: unknown): v is MixerEdit {
     case "remove": return only("index") && index(v.index);
     case "move": return only("index", "direction") && index(v.index) && (v.direction === "up" || v.direction === "down");
     case "bypass": return only("index", "bypassed") && index(v.index) && typeof v.bypassed === "boolean";
-    case "parameters": return only("index", "parameters", "spatial_mode") && index(v.index) && numeric(v.parameters) &&
-      (v.spatial_mode === undefined ? Object.keys(v.parameters).length > 0 :
+    case "parameters": return only("index", "parameters", "spatial_mode", "profile_id") &&
+      index(v.index) && numeric(v.parameters) && validProfilePatch(v.profile_id) &&
+      (v.spatial_mode === undefined ? Object.keys(v.parameters).length > 0 || v.profile_id !== undefined :
         ["plate", "room", "hall"].some(mode => mode === v.spatial_mode));
     case undefined:
     case "add": {
       if (v.action === undefined && "gain_db" in v) return only("gain_db") && within(v.gain_db, -120, 6);
       const fx = v.effect;
+      if (!record(fx) || typeof fx.effect_id !== "string") return false;
+      const id = fx.effect_id;
       return (v.action === "add" ? only("effect", "index") && (v.index === undefined || index(v.index)) : only("effect")) &&
-        record(fx) && Object.keys(fx).every(k => ["effect_id", "parameters", "bypassed", "spatial_mode"].includes(k)) &&
-        typeof fx.effect_id === "string" && Object.hasOwn(ranges, fx.effect_id) &&
-        (fx.spatial_mode === undefined || fx.effect_id === "reverb" && ["plate", "room", "hall"].some(v => v === fx.spatial_mode)) &&
+        Object.keys(fx).every(k => ["effect_id", "parameters", "bypassed", "spatial_mode", "profile_id"].includes(k)) &&
+        Object.hasOwn(EFFECT_PARAM_RANGES, id) &&
+        (fx.profile_id === undefined || id === "noise_reduction" && validProfilePatch(fx.profile_id)) &&
+        (fx.spatial_mode === undefined || id === "reverb" && ["plate", "room", "hall"].some(v => v === fx.spatial_mode)) &&
         (fx.bypassed === undefined || typeof fx.bypassed === "boolean") &&
-        (fx.parameters === undefined || numeric(fx.parameters));
+        (fx.parameters === undefined || numeric(fx.parameters) && (!isVocalEffect(id) ||
+          Object.entries(fx.parameters).every(([key, value]) => validParameter(id, key, value))));
     }
     default: return false;
   }
@@ -68,17 +114,19 @@ export function isMixerEdit(v: unknown): v is MixerEdit {
 
 function mergeEffect(base: InsertEffect, patch: Partial<InsertEffect>) {
   const id = base.effect_id;
+  if (patch.profile_id !== undefined && id !== "noise_reduction") throw Error("effect_parameter_invalid");
   const parameters = { ...base.parameters };
   const changes = patch.parameters ?? {};
   for (const [name, value] of Object.entries(changes)) {
     const key = id === "delay" ? name.replace(/^(hp|lp)_hz$/, "$1_freq") : name;
-    const range = key === "enable" ? unit : Object.hasOwn(ranges[id], key) && ranges[id][key];
-    if (!range || !within(value, ...range) || (key.endsWith("_type") && !Number.isInteger(value)) ||
+    if (!validParameter(id, key, value) ||
         (key !== name && Object.hasOwn(changes, key))) throw Error("effect_parameter_invalid");
     parameters[key] = value;
   }
   if (patch.bypassed === false && changes.enable === undefined && (parameters.enable ?? 1) < 0.5) parameters.enable = 1;
-  return { ...base, ...(patch.spatial_mode && { spatial_mode: patch.spatial_mode }), parameters, bypassed: patch.bypassed ?? base.bypassed ?? false };
+  return { ...base, ...(patch.spatial_mode && { spatial_mode: patch.spatial_mode }),
+    ...(patch.profile_id !== undefined && { profile_id: patch.profile_id }),
+    parameters, bypassed: patch.bypassed ?? base.bypassed ?? false };
 }
 
 export function mixerPatch(state: Summary, edit: MixerEdit) {
@@ -148,18 +196,26 @@ export function mixerPatch(state: Summary, edit: MixerEdit) {
   const original = new Map(chain.map((fx, i) => [fx, i]));
   const replace = (i: number, fx: InsertEffect) => { original.set(fx, i); chain[i] = fx; };
   if ("effect" in edit) {
-    const found = chain.findIndex(f => f.effect_id === edit.effect.effect_id);
+    const effectId = edit.effect.effect_id;
+    const vocal = isVocalEffect(effectId);
+    if (vocal && !vocalFxAvailable(state)) throw Error("vocal_fx_v1_required");
+    const found = chain.findIndex(f => f.effect_id === effectId);
     if (edit.action === undefined && found >= 0) replace(found, mergeEffect(chain[found], edit.effect));
     else {
+      if (vocal && found >= 0) throw Error("effect_exists");
       const first = chain.findIndex(limiter);
       const end = first < 0 ? chain.length : first;
       const at = edit.action === "add" && edit.index !== undefined ? edit.index : limiter(edit.effect) ? chain.length : end;
       if (limiter(edit.effect) ? at !== chain.length : at > end) throw Error("invalid_insert_index");
-      chain.splice(at, 0, mergeEffect({ effect_id: edit.effect.effect_id }, edit.effect));
+      chain.splice(at, 0, mergeEffect({
+        effect_id: effectId, ...(vocal && { parameters: vocalEffectDefaults(effectId) }),
+      }, edit.effect));
     }
   } else {
     const i = edit.index, fx = chain[i];
     if (!fx) throw Error("invalid_effect_index");
+    if (isVocalEffect(fx.effect_id) && !vocalFxAvailable(state))
+      throw Error("vocal_fx_v1_required");
     switch (edit.action) {
       case "remove":
         chain.splice(i, 1);
@@ -173,7 +229,7 @@ export function mixerPatch(state: Summary, edit: MixerEdit) {
       case "bypass": replace(i, mergeEffect(fx, { bypassed: edit.bypassed })); break;
       case "parameters":
         if (edit.spatial_mode && fx.effect_id !== "reverb") throw Error("effect_parameter_invalid");
-        replace(i, mergeEffect(fx, { parameters: edit.parameters, spatial_mode: edit.spatial_mode }));
+        replace(i, mergeEffect(fx, { parameters: edit.parameters, spatial_mode: edit.spatial_mode, profile_id: edit.profile_id }));
         break;
     }
   }

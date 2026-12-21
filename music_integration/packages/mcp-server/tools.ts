@@ -1,8 +1,12 @@
 import { masterHeadroom } from '../core/true-peak.js';
-import { hostArguments, type FieldPath } from '../../mix-wire.js';
+import { hostArguments, noiseProfileIdPattern, usesVocalFxV1, type FieldPath } from '../../mix-wire.js';
 import { masterTrim, mixFields, normalizeMixInput, preflightMix, targetIds, updateFields } from './mix.js';
 import {
   audioLearningActions, audioModes, audioOperation, base, checkCopyScope, id, parseToolArguments, rangeFields, type AudioOperation,
+  desktopAudioCropStep, desktopAudioEnvelopeAction, desktopAudioEnvelopeStep,
+  desktopVocalPatchAction, desktopVocalPatchStep, requireManualVocalPatch,
+  vocalDigest, vocalEditSpec, vocalNotesFields, vocalObjectId, vocalPatchRequest, vocalReviseFields, vocalToolSchema,
+  validateVocalPreviewDuration, vocalAnalyzeRequest, vocalDryPreviewRequest, vocalPreviewFramesAtMinRate, vocalQueryRequest,
 } from './tool-validation.js';
 import { scoreSummary } from '../core/score-summary.js';
 import { midiOverridesSchema, extractMidiReference, midiSkillDraft } from '../core/midi-reference.js';
@@ -25,7 +29,17 @@ import { constants, writeFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { EngineAdapter, renderMeters, type RenderMeters, type AdapterOptions } from '../core/engine-adapter.js';
+import {
+  EngineAdapter, hasRequiredVocalTracks, publicDesktopEditOps, renderMeters, vocalBundleFields,
+  type RenderMeters, type AdapterOptions,
+  type AudioEnvelopeResult, type AudioImportResult, type AudioRegion, type DesktopEditResult, type DesktopEditStep,
+  type AudioWaveformWindowRequest, type AudioWaveformWindowResult,
+  type VocalAnalyzeRequest, type VocalAnalyzeResult, type VocalQueryRequest, type VocalQueryResult,
+  type VocalDryPreviewRequest, type VocalDryPreviewResult, type VocalPatchResult, type VocalEditSpec,
+  type CandidateView, type TxnPreviewWindow, type VocalPreviewResult,
+  type AudioLearnNoiseProfileRequest, type AudioLearnNoiseProfileResult,
+  type AudioNoiseProfileQueryRequest, type AudioNoiseProfileQueryResult, type NoiseProfileMetadata,
+} from '../core/engine-adapter.js';
 import { resolveSound, selectSound } from '../core/sound-resolution.js';
 import { assertProjectSchema, ControlChange, IntegrationError, Note, TrackSummary, sanitizeError, type SoundResourceDiagnostics } from '../core/contracts.js';
 import { Sandbox, validateTranscriptionFileName, type AudioSnapshotSource } from '../core/sandbox.js';
@@ -288,6 +302,9 @@ function checkBatchSteps(steps: unknown[], explicitCopyTargets = false, adapter?
       path[stack.length - 1] = index;
       if (!step || typeof step !== 'object') continue;
       const { toolName: selected, args } = batchStep(step);
+      requireManualVocalPatch(selected, args);
+      if (vocalToolSchema(selected, args))
+        throw new IntegrationError('invalid_input', 'vocal_call_not_supported_in_batch');
       rangeUnit(args);
       if (args.txn_id != null || args.candidate_revision != null || args.transaction != null)
         throw new IntegrationError('invalid_input','untrusted_transaction_fields');
@@ -296,12 +313,14 @@ function checkBatchSteps(steps: unknown[], explicitCopyTargets = false, adapter?
       if (adapter && ['music_audition_render', 'music_export_artifact'].includes(selected)) adapter.requireMixV025(args);
       if (adapter && ['music_mix', 'music_mix_update'].includes(selected)) {
         adapter.requireMixV025(args);
+        adapter.requireVocalFxV1(args);
         normalizeMixInput(args);
       }
       containsMix ||= writesMix(selected, args.action);
       const { steps: nested, action, mode } = args;
       const blocked = audioOperation(selected, { action, mode }) ??
-        (selected === 'music_style' && (referenceActions.includes(action) || action === 'import_reference_tracks') ||
+        (selected === 'music_mix' && action === 'audio_learn_noise_profile' ||
+          selected === 'music_style' && (referenceActions.includes(action) || action === 'import_reference_tracks') ||
           selected === 'music_arrange' && ['preview_midi', 'import_midi', 'rearrange_with_style', 'preview_bass_range', 'apply_bass_preview', 'discard_bass_preview'].includes(action) ? action : undefined);
       if (blocked) throw new IntegrationError('invalid_input', blocked + '_not_supported_in_batch');
       if (selected === 'music_batch' && Array.isArray(nested)) stack.push(nested.entries());
@@ -442,12 +461,13 @@ function isWriteTool(name: string, input: any): boolean {
         'pack_import', 'pack_apply', 'pack_export', 'pack_delete'].includes(input.action) ||
         (input.action === 'scan' && Boolean(input.auto_register));
     case 'music_style':
-      return (input.action === 'import_reference_tracks' && !input.reference_import.reconcile_only) || ['save_reference_bundle', 'invalidate_reference_bundles', 'save', 'update', 'delete', 'form_save', 'form_update', 'form_delete', 'arranger_delete'].includes(input.action) ||
+      return (input.action === 'import_reference_tracks' && !input.reference_import?.reconcile_only) || ['save_reference_bundle', 'invalidate_reference_bundles', 'save', 'update', 'delete', 'form_save', 'form_update', 'form_delete', 'arranger_delete'].includes(input.action) ||
         (input.action === 'blend' && input.save !== false) ||
         (['learn_midi', 'learn_form', 'learn_arranger'].includes(input.action) && Boolean(input.save || input.save_as));
     case 'music_analyze': return input.mode === 'stem_audit' || (input.mode === 'style_profile' && Boolean(input.save_as));
     case 'music_audition': return input.action !== 'status';
-    case 'music_audition_render': return input.action !== 'audition' || (input.transport_action ?? 'status') !== 'status';
+    case 'music_audition_render': return input.action !== 'preview_vocal' &&
+      (input.action !== 'audition' || (input.transport_action ?? 'status') !== 'status');
     default:
       return [
         'music_create_project', 'music_open_project', 'music_close_project', 'music_save_verify', 'music_set_timeline',
@@ -608,6 +628,104 @@ function arrangerWriteMatches(track: any, plan: {
 
 export type ServiceOptions = AdapterOptions & { explicitCopyTargets?: boolean };
 
+export interface MusicServiceAudioImportResult extends Omit<AudioImportResult, 'revision'> {
+  session_id?: string;
+  revision: number;
+  engine_revision?: number;
+}
+
+export interface MusicServiceDesktopEditResult extends DesktopEditResult {
+  session_id?: string;
+  engine_revision: number;
+}
+
+export interface MusicServiceAudioEnvelopeResult extends AudioEnvelopeResult {
+  session_id?: string;
+  engine_revision: number;
+}
+
+type SummaryTrack = TrackSummary & { audio_region_count?: number; audio_regions?: AudioRegion[] };
+type DesktopInvocation = { binding: Record<string, unknown>; event: Record<string, unknown> };
+export interface VocalCandidatePreviewRequest extends TxnPreviewWindow {
+  txn_id: string;
+  candidate_revision: number;
+  operation_id?: string;
+  track_ids?: string[];
+  bypass_vocal_edit?: boolean;
+}
+
+function candidatePreviewWindow(binding: Partial<Record<keyof TxnPreviewWindow | 'track_ids' | 'bypass_vocal_edit', unknown>>) {
+  const { start_sample, end_sample, start_samples, end_samples, start_beat, end_beat, start_bar, end_bar,
+    track_ids, bypass_vocal_edit } = binding;
+  return { start_sample, end_sample, start_samples, end_samples, start_beat, end_beat, start_bar, end_bar,
+    track_ids, bypass_vocal_edit } as TxnPreviewWindow & Pick<VocalCandidatePreviewRequest, 'track_ids' | 'bypass_vocal_edit'>;
+}
+
+const vocalReadBindings = ['vocal_analyze', 'vocal_query', 'vocal_dry_preview'] as const;
+
+// Project dumps contain media locators. Only these numeric coordinates and
+// the strict edit spec may cross the model boundary.
+const sampleIndex = z.number().int().safe().nonnegative();
+const vocalTimeline = z.object({
+  bpm: z.number().positive(), numerator: sampleIndex.positive(), denominator: sampleIndex.positive(),
+  tempo_map: tempoMap, meter_map: meterMap,
+});
+const vocalRegion = z.object({
+  track_id: vocalObjectId, region_id: vocalObjectId, source_sha256: vocalDigest,
+  position_samples: sampleIndex, offset_samples: sampleIndex, length_samples: sampleIndex.positive(),
+  source_sample_rate: sampleIndex.positive(), source_frames: sampleIndex.positive(),
+  has_split_context: z.boolean(), vocal_edit: vocalEditSpec.nullable(),
+});
+const vocalPage = z.object({
+  source_sha256: vocalDigest, sample_rate: sampleIndex.positive(), total_frames: sampleIndex.positive(),
+  start_frame: sampleIndex, end_frame: sampleIndex.positive(),
+  notes: z.array(z.object({
+    start_frame: sampleIndex, end_frame: sampleIndex.positive(),
+    center_midi: z.number().finite(), center_hz: z.number().finite(), drift_cents: z.number().finite(),
+    vibrato_depth_cents: z.number().finite(), vibrato_rate_hz: z.number().finite(),
+    voiced_ratio: z.number().finite(), rms_db: z.number().finite(),
+  })).max(64),
+  has_more: z.boolean(), next_start_frame: sampleIndex.nullable(),
+});
+
+type VocalRevision = z.infer<typeof vocalPatchRequest>;
+function vocalSettings(edit: VocalEditSpec | null) {
+  if (!edit) return null;
+  const { scale_root = null, scale_mode = null, strength, stability, vibrato_preserve } = edit;
+  return { scale_root, scale_mode, strength, stability, vibrato_preserve };
+}
+
+// Global changes cover local note changes too. These display ranges never
+// grant permission to edit a locked track.
+function changedVocalRanges(before: VocalEditSpec | null, after: VocalEditSpec | null, total: number) {
+  const global = (edit: VocalEditSpec | null) => [
+    edit?.scale_root, edit?.scale_mode, edit?.strength ?? 0.8, edit?.stability ?? 0,
+    edit?.vibrato_preserve ?? 1, edit?.warp_anchors ?? [],
+  ];
+  if (requestSignature(global(before)) !== requestSignature(global(after)))
+    return [{ start_frame: 0, end_frame: total }];
+  const changes = new Map<string, { start_frame: number; end_frame: number }>();
+  for (const edit of [before, after]) {
+    if (!edit) continue;
+    for (const key of ['note_overrides', 'merge_ranges', 'split_frames'] as const) {
+      for (const item of edit[key] ?? []) {
+        const signature = requestSignature([key, item]);
+        if (changes.delete(signature)) continue;
+        const { start_frame, end_frame } = typeof item === 'number'
+          ? { start_frame: item, end_frame: item + 1 } : item;
+        changes.set(signature, { start_frame, end_frame });
+      }
+    }
+  }
+  const ranges: { start_frame: number; end_frame: number }[] = [];
+  for (const range of [...changes.values()].sort((a, b) => a.start_frame - b.start_frame)) {
+    const last = ranges.at(-1);
+    if (last && range.start_frame < last.end_frame) last.end_frame = Math.max(last.end_frame, range.end_frame);
+    else ranges.push(range);
+  }
+  return ranges;
+}
+
 type OperationEntry = { signature: string } & ({ result: any } | { error: IntegrationError });
 const MAX_OPERATION_RECEIPTS_PER_SESSION = 256;
 const MAX_ARRANGER_OPERATIONS = 256;
@@ -619,8 +737,15 @@ const AUDIO_EXPORT_TIMEOUT_MS = 120_000;
 // handled by the atomic execution path, even if its code says invalid_input.
 function validateCandidateInput(name: string, input: any, snapshot: any, adapter: EngineAdapter, path: FieldPath = []): boolean {
   try {
+    if (name === 'music_revise' && input.action === 'vocal_patch') {
+      parseToolInput(name, input);
+      return false;
+    }
     if (name !== 'music_mix' && name !== 'music_batch') return !isWriteTool(name, input);
-    if (name === 'music_mix') adapter.requireMixV025(input);
+    if (name === 'music_mix') {
+      adapter.requireMixV025(input);
+      adapter.requireVocalFxV1(input);
+    }
     const parsed = parseToolInput(name, input);
     if (name === 'music_mix' && snapshot) preflightMix(snapshot, parsed);
     if (name === 'music_batch') {
@@ -647,6 +772,7 @@ function validateCandidateInput(name: string, input: any, snapshot: any, adapter
 // call through this same gate and the host terminates the program on failure.
 function requireRollbackable(name: string, input: any, budget = { left: 1024 }, depth = 0): void {
   if (depth > 32 || --budget.left < 0) throw new IntegrationError('invalid_input', 'candidate_budget_exceeded');
+  requireManualVocalPatch(name, input);
   const action = input.action;
   if (name === 'music_batch' && Array.isArray(input.steps)) {
     for (const [index, step] of input.steps.entries()) {
@@ -663,9 +789,9 @@ function requireRollbackable(name: string, input: any, budget = { left: 1024 }, 
     }
     return;
   }
-  if (name === 'music_inspect' || name === 'music_mix' || name === 'music_revise' ||
+  if (name === 'music_inspect' || name === 'music_mix' && action !== 'audio_learn_noise_profile' || name === 'music_revise' ||
       name === 'music_project' && ['set_timeline','rename'].includes(action) ||
-      name === 'music_analyze' && (input.mode ?? 'midi') === 'midi' ||
+      name === 'music_analyze' && ['midi', 'vocal_notes'].includes(input.mode ?? 'midi') ||
       name === 'music_arrange' && (['create_track','edit_midi','adjust_velocity','expand_chords',
         'setup_from_blueprint','copy_section','apply_arranger_stage','apply_transition'].includes(action) ||
         action === 'desktop_edit' && input.edit_action === 'apply') ||
@@ -709,10 +835,12 @@ export class MusicService {
   private readonly transcriptions = new TranscriptionRegistry(createAmtProviders(this.audioDecodeProcesses), { includeBuiltinAmt: false });
 
   private candidate?: {
-    service: MusicService; view: import('../core/engine-adapter.js').CandidateView;
+    service: MusicService; view: CandidateView;
+    hasVocalWrite?: boolean;
     validation: Map<string, { signature: string; error: IntegrationError }>;
     correctionPending: boolean;
   };
+  private activeVocalPreview?: AbortController;
   private readonly groups = new Map<string, {before: ReturnType<MusicService['contextSnapshot']>; after: ReturnType<MusicService['contextSnapshot']>}>();
   private contextSnapshot() {
     const id = this.currentSessionId()!;
@@ -745,7 +873,126 @@ export class MusicService {
     await this.adapter.start();
   }
 
+  supportsAudioStreamV1(): boolean { return this.adapter.supportsAudioStreamV1(); }
+  supportsAudioEnvelopeV1(): boolean { return this.adapter.supportsAudioEnvelopeV1(); }
+  supportsVocalEditV1(): boolean { return this.adapter.supportsVocalEditV1(); }
+  supportsVocalAnalysisV1(): boolean { return this.adapter.supportsVocalAnalysisV1(); }
+  supportsVocalPreviewV1(): boolean { return this.adapter.supportsVocalPreviewV1(); }
+  supportsWorldVocalV1(): boolean { return this.adapter.supportsWorldVocalV1(); }
+  supportsVocalFxV1(): boolean { return this.adapter.supportsVocalFxV1(); }
+  supportsVocalExportV1(): boolean { return this.adapter.supportsVocalExportV1(); }
+
+  /** expected_revision and the returned revision refer to the service head. */
+  audioLearnNoiseProfile(input: Omit<AudioLearnNoiseProfileRequest, 'request_id' | 'locked_tracks'> & {
+    operation_id?: string;
+  }, signal?: AbortSignal, desktop?: DesktopInvocation, lockedTracks?: string[]):
+      Promise<AudioLearnNoiseProfileResult & { engine_revision: number }> {
+    return this.invoke('music_mix', { ...input, action: 'audio_learn_noise_profile' }, signal, desktop, lockedTracks);
+  }
+
+  audioNoiseProfileQuery(input: Pick<AudioNoiseProfileQueryRequest, 'profile_id'> & {
+    expected_revision?: number; operation_id?: string;
+  } = {}, signal?: AbortSignal, desktop?: DesktopInvocation):
+      Promise<AudioNoiseProfileQueryResult & { engine_revision: number }> {
+    return this.invoke('music_inspect', { ...input, view: 'noise_profiles' }, signal, desktop);
+  }
+
+  /** Host read serialized with other invocations in this project session. */
+  audioWaveformWindow(input: AudioWaveformWindowRequest, expectedRevision?: number, signal?: AbortSignal): Promise<AudioWaveformWindowResult> {
+    return this.queueMediaRead(input, signal, () => this.adapter.audioWaveformWindow(input, expectedRevision));
+  }
+
+  async vocalAnalyze(input: VocalAnalyzeRequest, expectedRevision?: number, signal?: AbortSignal): Promise<VocalAnalyzeResult> {
+    const parsed = vocalAnalyzeRequest.safeParse(input);
+    if (!parsed.success) throw new IntegrationError('invalid_input', 'invalid_vocal_analyze');
+    return this.queueMediaRead(parsed.data, signal, () => this.adapter.vocalAnalyze(parsed.data, expectedRevision, signal), 'render_cancelled');
+  }
+
+  async vocalQuery(input: VocalQueryRequest, expectedRevision?: number, signal?: AbortSignal): Promise<VocalQueryResult> {
+    const parsed = vocalQueryRequest.safeParse(input);
+    if (!parsed.success) throw new IntegrationError('invalid_input', 'invalid_vocal_query');
+    return this.queueMediaRead(parsed.data, signal, () => this.adapter.vocalQuery(parsed.data, expectedRevision, signal), 'render_cancelled');
+  }
+
+  async vocalDryPreview(input: VocalDryPreviewRequest, expectedRevision?: number, signal?: AbortSignal): Promise<VocalDryPreviewResult> {
+    const parsed = vocalDryPreviewRequest.safeParse(input);
+    if (!parsed.success) throw new IntegrationError('invalid_input', 'invalid_vocal_preview_window');
+    const request = parsed.data;
+    return this.queueMediaRead(request, signal, async () => {
+      if (!this.supportsVocalAnalysisV1()) throw new IntegrationError('unavailable', 'vocal_analysis_v1_unavailable');
+      // A one-frame read obtains the native rate from the same isolated view.
+      if (request.end_frame - request.start_frame > vocalPreviewFramesAtMinRate) {
+        const { track_id, region_id, txn_id, candidate_revision } = request;
+        const source = await this.adapter.audioWaveformWindow({
+          track_id, region_id, txn_id, candidate_revision, start_sample: 0, end_sample: 1, buckets: 1,
+        }, expectedRevision);
+        validateVocalPreviewDuration(request, source.sample_rate);
+      }
+      return this.adapter.vocalDryPreview(request, expectedRevision, signal);
+    }, 'render_cancelled');
+  }
+
+  /** Host-only audition of the current staged vocal window. */
+  previewVocal(input: VocalCandidatePreviewRequest, signal?: AbortSignal): Promise<VocalPreviewResult> {
+    return this.queueMediaRead(input, signal, () => this.renderCandidateVocal(input, signal),
+      'render_cancelled');
+  }
+
+  private async renderCandidateVocal(input: VocalCandidatePreviewRequest, signal?: AbortSignal):
+      Promise<VocalPreviewResult> {
+    if (this.recoveryRequired) throw new IntegrationError('uncertain', 'RECOVERY_REQUIRED');
+    const view = this.candidate?.view;
+    if (!view || input.txn_id !== view.txn_id) throw new IntegrationError('conflict', 'invalid_txn_id');
+    if (input.candidate_revision !== view.candidate_revision)
+      throw new IntegrationError('conflict', 'stale_candidate_revision');
+    if (view.mix_only) throw new IntegrationError('precondition', 'candidate_operation_forbidden');
+    this.adapter.checkRevision(view.project_revision);
+    if (view.engine_revision !== this.adapter.desktopHead().engine_revision)
+      throw new IntegrationError('conflict', 'stale_expected_revision');
+    const operation_id = input.operation_id ?? crypto.randomUUID();
+    const controller = new AbortController();
+    this.activeVocalPreview = controller;
+    try {
+      const result = await this.adapter.txnPreview({
+        ...candidatePreviewWindow(input),
+        task_id: view.task_id, session_generation: view.session_generation,
+        txn_id: view.txn_id, candidate_revision: view.candidate_revision,
+        project_revision: view.project_revision, engine_revision: view.engine_revision, operation_id, preview_kind: 'vocal',
+      }, signal ? AbortSignal.any([signal, controller.signal]) : controller.signal);
+      if (result.state !== 'ACTIVE' || result.preview_kind !== 'vocal' || result.txn_id !== view.txn_id ||
+          result.candidate_revision !== view.candidate_revision || result.base_revision !== view.project_revision ||
+          result.engine_revision !== view.engine_revision || !Number.isSafeInteger(result.preview_generation) ||
+          !/^[a-f0-9]{64}$/.test(result.preview_digest) || !/^[a-f0-9]{64}$/.test(result.audio_digest)) {
+        throw new IntegrationError('conflict', 'invalid_preview_binding');
+      }
+      return result;
+    } finally {
+      this.activeVocalPreview = undefined;
+    }
+  }
+
+  private queueMediaRead<T>(
+    input: { txn_id?: string; candidate_revision?: number }, signal: AbortSignal | undefined, read: () => Promise<T>,
+    cancelCode?: string,
+  ): Promise<T> {
+    const run = this.invocationQueue.then(async () => {
+      if (signal?.aborted && cancelCode) throw new IntegrationError('execution_failed', cancelCode);
+      signal?.throwIfAborted();
+      // Check the live view after preceding queued edits, outside the write/abort path.
+      if (input?.txn_id !== undefined || input?.candidate_revision !== undefined) {
+        const view = this.candidate?.view;
+        if (!view || input.txn_id !== view.txn_id) throw new IntegrationError('conflict', 'invalid_txn_id');
+        if (input.candidate_revision !== view.candidate_revision)
+          throw new IntegrationError('conflict', 'stale_candidate_revision');
+      }
+      return read();
+    });
+    this.invocationQueue = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
   async close() {
+    this.activeVocalPreview?.abort();
     this.audioShutdown.abort();
     await Promise.allSettled([this.audioDecodeProcesses.closeAll(), ...this.audioJobs]);
     await this.adapter.close();
@@ -866,8 +1113,8 @@ export class MusicService {
     await this.validateSoundCandidates(track, notes);
     await this.clearBassPreview();
     const id = crypto.randomUUID();
-    const original = this.sandbox.safeArtifact(session, `artifacts/bass-preview-${id}-original.wav`);
-    const candidate = this.sandbox.safeArtifact(session, `artifacts/bass-preview-${id}-candidate.wav`);
+    const original = this.sandbox.safeOutput(`artifacts/bass-preview-${id}-original.wav`, session);
+    const candidate = this.sandbox.safeOutput(`artifacts/bass-preview-${id}-candidate.wav`, session);
     const files = [original, candidate];
     const step = { op: 'replace_range_notes' as const, start, end, notes };
     try {
@@ -948,7 +1195,8 @@ export class MusicService {
     const r = await this.adapter.call('session_summary', {
       include_notes,
       ...(opts.include_automation && { include_automation: true }),
-      ...((opts.include_automation || opts.include_effects) && this.adapter.supportsDelay() && { include_effects: true }),
+      ...((opts.include_automation || opts.include_effects) && (this.adapter.supportsDelay() || this.supportsVocalFxV1()) &&
+        { include_effects: true }),
     });
     assertProjectSchema(r.schema_version);
     let out: any = { ...r, revision: this.adapter.getRevision(), timeline: { ...(r.timeline ?? {}), sample_rate: r.sample_rate ?? r.timeline?.sample_rate ?? 48000 } };
@@ -999,6 +1247,110 @@ export class MusicService {
     if (metadataOnly && !this.adapter.supportsScopedInspection())
       throw new IntegrationError('unavailable', 'scoped_inspection_unavailable');
     return this.adapter.call('clip_query', { track_id: trackId, metadata_only: metadataOnly, clip_id: clipId });
+  }
+
+  private inspectAudioRegions(track_id: string, waveform = false, region_id?: string): Promise<{ regions: AudioRegion[] }> {
+    return this.adapter.call('audio_query', { track_id, waveform, region_id });
+  }
+
+  private async includeSummaryAudioRegions(tracks: SummaryTrack[]) {
+    for (const track of tracks) {
+      if (track.kind === 'audio' && track.audio_regions === undefined) {
+        track.audio_regions = track.audio_region_count === 0 ? [] :
+          (await this.inspectAudioRegions(track.track_id)).regions;
+      }
+    }
+  }
+
+  private async includeVocalEdits(tracks: Pick<SummaryTrack, 'track_id' | 'audio_regions'>[]) {
+    if (!this.supportsVocalEditV1() || !tracks.some(track => track.audio_regions?.length)) return;
+    // Lite's public audio_query rows omit the persisted spec. Copy only that field.
+    const { project } = await this.adapter.call('project_dump') as { project: { tracks: SummaryTrack[] } };
+    const sourceTracks = new Map(project.tracks.map(track => [track.track_id, track]));
+    for (const track of tracks) {
+      if (!track.audio_regions?.length) continue;
+      const edits = new Map(sourceTracks.get(track.track_id)?.audio_regions?.map(region => [region.region_id, region.vocal_edit]));
+      for (const region of track.audio_regions) {
+        const edit = edits.get(region.region_id);
+        if (edit) region.vocal_edit = edit;
+      }
+    }
+  }
+
+  private async inspectVocalEdits(input: { track_id?: string; region_id?: string; expected_revision?: number }) {
+    if (!this.supportsVocalEditV1()) throw new IntegrationError('unavailable', 'vocal_edit_v1_unavailable');
+    const { project } = await this.adapter.call('project_dump', {}, input.expected_revision);
+    const timeline = vocalTimeline.safeParse(project.timeline);
+    const rate = sampleIndex.positive().safeParse(project.sample_rate);
+    if (!timeline.success || !rate.success) throw new IntegrationError('execution_failed', 'invalid_vocal_timeline');
+    const regions: z.infer<typeof vocalRegion>[] = [];
+    for (const track of project.tracks) {
+      if (input.track_id && track.track_id !== input.track_id) continue;
+      for (const region of track.audio_regions ?? []) {
+        if (input.region_id && region.region_id !== input.region_id) continue;
+        const row = vocalRegion.safeParse({
+          ...region, track_id: track.track_id, source_sha256: region.sha256,
+          has_split_context: !!region.vocal_split_context, vocal_edit: region.vocal_edit ?? null,
+        });
+        if (!row.success) throw new IntegrationError('execution_failed', 'invalid_vocal_region');
+        regions.push(row.data);
+      }
+    }
+    return { view: 'vocal_edits', revision: this.adapter.getRevision(),
+      timeline: { ...timeline.data, sample_rate: rate.data }, regions };
+  }
+
+  private async analyzeVocalNotes(input: VocalQueryRequest & { expected_revision?: number }, signal?: AbortSignal) {
+    const { track_id, region_id, start_frame = 0, end_frame, max_notes = 64 } = input;
+    // Already serialized by invoke. The adapter inherits the active candidate
+    // route and verifies the media identity before serving even a cached page.
+    const page = await this.adapter.vocalQuery({
+      track_id, region_id, start_frame, end_frame, max_notes, include_pitch_frames: false, max_pitch_frames: 0,
+    }, input.expected_revision, signal);
+    const result = vocalPage.safeParse({
+      ...page, has_more: page.has_more_notes, next_start_frame: page.next_note_start_frame,
+    });
+    if (!result.success || page.notes.length > max_notes || page.start_frame !== start_frame ||
+        page.end_frame !== (end_frame ?? page.total_frames) || page.end_frame > page.total_frames ||
+        (page.has_more_notes ? page.next_note_start_frame === null || page.next_note_start_frame <= start_frame ||
+          page.next_note_start_frame >= page.end_frame : page.next_note_start_frame !== null))
+      throw new IntegrationError('execution_failed', 'invalid_vocal_page');
+    return { mode: 'vocal_notes', revision: this.adapter.getRevision(), track_id, region_id, ...result.data };
+  }
+
+  private async stageVocalPatch(input: VocalRevision, signal?: AbortSignal) {
+    const before = this.adapter.candidateRevision();
+    if (before === undefined || this.mixOnly)
+      throw new IntegrationError('precondition', 'candidate_operation_forbidden');
+    this.requireDesktopEdits();
+    const { track_id, region_id, patch, expected_revision } = input;
+    const stale = () => new IntegrationError('conflict', 'stale_vocal_analysis', false, 'reanalyze_vocal_notes');
+    const source = await this.adapter.vocalAnalyze({ track_id, region_id }, expected_revision, signal).catch(error => {
+      if (error instanceof IntegrationError && error.code === 'audio_source_changed') throw stale();
+      throw error;
+    });
+    if (source.source_sha256 !== (input.expected_source_sha256 ?? input.source_sha256)) throw stale();
+    // Lite only accepts apply in a transaction. Never forward caller-provided
+    // steps or fall back to the live desktop_edit.vocal_patch action.
+    const engineRevision = this.adapter.desktopHead().engine_revision;
+    if (engineRevision === undefined) throw new IntegrationError('conflict', 'stale_expected_revision');
+    const edited = await this.adapter.desktopEdit({
+      action: 'apply', track_id, expected_revision: engineRevision,
+      steps: [{ op: 'vocal_patch', region_id, patch }],
+    }, expected_revision);
+    const step = edited.steps?.[0];
+    const spec = vocalEditSpec.nullable().safeParse(step?.vocal_edit);
+    const candidate_revision = this.adapter.candidateRevision();
+    if (!spec.success || step?.track_id !== track_id || step.region_id !== region_id ||
+        candidate_revision !== before + 1 || spec.data && spec.data.base_sample_rate !== source.sample_rate)
+      throw new IntegrationError('execution_failed', 'invalid_vocal_receipt');
+    const vocal_edit = spec.data;
+    return { vocal_edit, vocal_receipt: {
+      track_id, region_id, source_sha256: source.source_sha256, patch_op: patch.op,
+      changed_note_ranges: changedVocalRanges(source.vocal_edit, vocal_edit, source.total_frames),
+      warp_anchor_count: vocal_edit?.warp_anchors?.length ?? 0, global_settings: vocalSettings(vocal_edit),
+      candidate_revision,
+    } };
   }
 
   private summaryToParsedMidi(sum: any): ParsedMidi {
@@ -1836,7 +2188,7 @@ export class MusicService {
           }
           const probeStarted = Date.now();
           const relativePath = `.tmp_calibration/${crypto.randomUUID()}.wav`;
-          const fullPath = this.sandbox.safeWorkspaceFile(relativePath);
+          const fullPath = this.sandbox.safeOutput(relativePath);
           await fs.mkdir(path.dirname(fullPath), { recursive: true });
           let probe: Omit<CalibrationProbe, 'wall_elapsed_ms'>;
           try {
@@ -1900,9 +2252,10 @@ export class MusicService {
       }
       case 'preview': {
         const session = this.currentSessionId();
+        if (session && input.artifact !== undefined) this.sandbox.safeOutput(input.artifact, session);
         const rel = session ? `artifacts/preview-${crypto.randomUUID()}.wav`
           : input.artifact ?? `previews/preview-${safeSlug(input.sound_id ?? 'sound')}.wav`;
-        const full = session ? this.sandbox.safeArtifact(session, rel) : this.sandbox.safeWorkspaceFile(rel);
+        const full = this.sandbox.safeOutput(rel, session);
         await fs.mkdir(path.dirname(full), { recursive: true });
         const previewReq = {
           sound_id: input.sound_id, resource_digest: input.resource_digest,
@@ -2306,7 +2659,7 @@ export class MusicService {
         else j += 1;
       }
     };
-    const parent = this.sandbox.safeWorkspaceFile('.tmp_rearrange_balance');
+    const parent = this.sandbox.safeOutput('.tmp_rearrange_balance');
     await fs.mkdir(parent, { recursive: true });
     const directory = await fs.mkdtemp(path.join(parent, 'balance-'));
     const file = path.join(directory, 'stem.wav');
@@ -3197,14 +3550,41 @@ export class MusicService {
         if (!input.track_id && !input.name?.trim())
           throw new IntegrationError('invalid_input', 'track_id_or_name_required');
         const target = input.track_id ? { track_id: input.track_id } : { track_name: input.name.trim() };
-        const r=await this.adapter.call('audio_import',{...target,path:file,position_samples:input.position_samples??0},input.expected_revision);
-        return {...r,session_id:this.currentSessionId(),revision:this.adapter.getRevision()};
+        const longMedia = binding?.long_media === true;
+        if (longMedia && !this.supportsAudioStreamV1()) throw new IntegrationError('unavailable', 'audio_stream_v1_unavailable');
+        const { revision: engine_revision, ...clip } = await this.adapter.audioImport({
+          ...target, path: file, position_samples: input.position_samples ?? 0,
+          ...(longMedia && { long_media: true }),
+          ...(typeof binding?.source_offset_samples === 'number' && { source_offset_samples: binding.source_offset_samples }),
+        }, input.expected_revision);
+        return {
+          ...clip, session_id: this.currentSessionId(), revision: this.adapter.getRevision(), engine_revision,
+        } satisfies MusicServiceAudioImportResult;
       }
       case 'desktop_edit': {
         this.requireDesktopEdits();
         // Integration and Lite use independent revision counters after a reopen.
         // The Integration fence is checked in execute(), and Lite checks the observed on-disk revision.
         const {revision,tracks,edit_history,timeline}=await this.adapter.call('session_summary',{});
+        if (input.edit_action === 'audio_envelope') {
+          const { region_id, gain_db, fade_in_samples, fade_out_samples, crossfade } = input;
+          const edited = await this.adapter.desktopEdit({
+            action: 'audio_envelope', track_id: input.track_id, expected_revision: revision,
+            ...(crossfade ? { crossfade } : { region_id, gain_db, fade_in_samples, fade_out_samples }),
+          }, input.expected_revision);
+          return {
+            ...edited, session_id: this.currentSessionId(), revision: this.adapter.getRevision(), engine_revision: edited.revision,
+          } satisfies MusicServiceAudioEnvelopeResult;
+        }
+        if (input.edit_action === 'vocal_patch') {
+          const { region_id, patch } = input;
+          const edited = await this.adapter.desktopEdit({
+            action: 'vocal_patch', track_id: input.track_id, expected_revision: revision, region_id, patch,
+          }, input.expected_revision);
+          return {
+            ...edited, session_id: this.currentSessionId(), revision: this.adapter.getRevision(), engine_revision: edited.revision,
+          } satisfies VocalPatchResult & MusicServiceDesktopEditResult;
+        }
         const groupId = edit_history?.[input.edit_action + '_group_id'];
         if (groupId && (input.group_id !== groupId || binding && binding.history_group !== groupId))
           throw new IntegrationError('conflict','history_group_mismatch');
@@ -3238,22 +3618,31 @@ export class MusicService {
                 offset: clip.start - clip.source_offset } });
           }
         }
-        const edited=await writeNotes(writes, () => this.adapter.call('desktop_edit',{action:input.edit_action,track_id:input.track_id,
-          expected_revision:revision,steps:input.edit_steps, group_id:input.group_id,
-          ...(input.group_id && {operation_id: input.operation_id, task_id:binding?.task_id,
-            session_generation:binding?.session_generation,project_revision:binding?.project_revision})},input.expected_revision));
+        const edited: DesktopEditResult = await writeNotes(writes, () => this.adapter.desktopEdit(
+          input.edit_action === 'apply'
+            ? { action: 'apply', track_id: input.track_id, expected_revision: revision,
+                steps: input.edit_steps?.map((step: DesktopEditStep) =>
+                  step.op === 'vocal_patch' && step.expected_revision !== undefined
+                    ? { ...step, expected_revision: revision } : step) ?? [] }
+            : { action: input.edit_action, track_id: input.track_id, expected_revision: revision, group_id: input.group_id,
+                ...(input.group_id && { operation_id: input.operation_id, task_id: binding?.task_id,
+                  session_generation: binding?.session_generation, project_revision: binding?.project_revision }) },
+          input.expected_revision,
+        ));
         if (this.adapter.inCandidate()) {
           const roles = this.roleMaps.get(this.currentSessionId()!);
           const role = roles?.get(input.track_id);
           for (const [i, step] of input.edit_steps.entries()) {
             if (step.op === 'track_delete') roles?.delete(input.track_id);
-            const copy = edited.steps[i]?.new_track_id;
+            const copy = edited.steps?.[i]?.new_track_id;
             if (step.op === 'track_copy' && role && copy) roles?.set(copy, role);
           }
         }
-        const group = this.groups.get(edited.group_id);
+        const group = edited.group_id && this.groups.get(edited.group_id);
         if (group) this.restoreContext(input.edit_action === 'undo' ? group.before : group.after);
-        return {...edited,session_id:this.currentSessionId(),revision:this.adapter.getRevision()};
+        return {
+          ...edited, session_id: this.currentSessionId(), revision: this.adapter.getRevision(), engine_revision: edited.revision,
+        } satisfies MusicServiceDesktopEditResult;
       }
       case 'preview_bass_range':
         return this.previewBassRange(input, signal);
@@ -3898,7 +4287,8 @@ export class MusicService {
         !this.adapter.supportsSaturation())
       throw new IntegrationError('unsupported', 'saturation_requires_lite_0_2_1');
     const project_revision = this.adapter.getRevision();
-    const { revision } = await this.adapter.call('session_summary', { include_notes: false });
+    const { revision, schema_version } = await this.adapter.call('session_summary', { include_notes: false });
+    this.adapter.requireVocalFxV1(payload, schema_version);
     // A direct desktop edit must still match the trusted head after style lookup.
     // Setup and nested batch steps may already have advanced their own head.
     if (binding && binding.operation_id === input.operation_id && !setup &&
@@ -3913,13 +4303,29 @@ export class MusicService {
   }
 
   private async handleMixTool(input: any, binding?: Record<string, unknown>): Promise<any> {
+    if (input.action === 'audio_learn_noise_profile') {
+      if (!this.supportsVocalFxV1()) throw new IntegrationError('unsupported', 'vocal_fx_v1_required');
+      const { revision, schema_version } = await this.adapter.call('session_summary', { include_notes: false });
+      if (schema_version !== '2.0') throw new IntegrationError('invalid_input', 'noise_profiles_require_schema_2');
+      if (binding && (binding.engine_revision !== revision || binding.project_revision !== this.adapter.getRevision()))
+        throw new IntegrationError('conflict', 'stale_expected_revision');
+      const { track_id, region_id, start_sample, end_sample, profile_id, expected_revision } = input;
+      const result = await this.adapter.audioLearnNoiseProfile({
+        track_id, region_id, start_sample, end_sample, profile_id, expected_revision: revision,
+      }, expected_revision);
+      return { ...result, engine_revision: result.revision, revision: this.adapter.getRevision() };
+    }
     if (input.action === 'mix_composite') {
       const { tracks, groups, sends, send_automation, returns, sidechains, master, dsp } = input;
       return this.compositeMix(input, { tracks, groups, sends, send_automation, returns, sidechains, master, dsp }, binding);
     }
     if (input.action.startsWith('effect_')) {
-      const { node_id, slot, effect_id, parameters, bypassed, spatial_mode } = input;
-      return this.adapter.call(input.action, { node_id, slot, effect_id, parameters, bypassed, spatial_mode }, input.expected_revision);
+      const { node_id, slot, effect_id, parameters, bypassed, spatial_mode, profile_id } = input;
+      if (usesVocalFxV1(input)) {
+        const { schema_version } = await this.adapter.call('session_summary', { include_notes: false });
+        this.adapter.requireVocalFxV1(input, schema_version);
+      }
+      return this.adapter.call(input.action, { node_id, slot, effect_id, parameters, bypassed, spatial_mode, profile_id }, input.expected_revision);
     }
     if (input.action === 'apply_style_mix') {
       if (input.automation !== undefined) throw new IntegrationError('invalid_input', 'automation_requires_mix_update');
@@ -3958,7 +4364,16 @@ export class MusicService {
       case 'render_bundle': {
         const sid = this.sid(input);
         const directory = input.directory ?? input.out_dir ?? 'artifacts/bundle-' + crypto.randomUUID();
-        const out_dir = this.sandbox.safeArtifact(sid, directory);
+        if (input.deliverables !== undefined) {
+          // Check the directory as an ancestor. The artifact leaf check treats link counts above one as unsafe.
+          const out_dir = path.dirname(this.sandbox.safeOutput(directory + '/.vocal-export-' + crypto.randomUUID(), sid));
+          const { deliverables, vocal_track_ids, master_trim_db, tail_seconds } = input;
+          const manifest = await this.adapter.renderVocalBundle({
+            out_dir, deliverables, vocal_track_ids, master_trim_db, tail_seconds,
+          }, input.expected_revision);
+          return { ...manifest, directory, revision: this.adapter.getRevision() };
+        }
+        const out_dir = this.sandbox.safeOutput(directory, sid);
         const { track_ids, source_track_ids, output_targets, master_trim_db, tail_seconds } = input;
         const range = await this.renderWindow(input);
         const result = await this.adapter.call('render_bundle', {
@@ -4012,7 +4427,7 @@ export class MusicService {
           const bus = buses[i - tracks.length];
           const number = String(i + 1).padStart(2, '0');
           const relArt = `${prefix}/${number}_${tr ? safeSlug(tr.name ?? tr.track_id) : 'Return'}.wav`;
-          const full = this.sandbox.safeArtifact(sid, relArt);
+          const full = this.sandbox.safeOutput(relArt, sid);
           await fs.mkdir(path.dirname(full), { recursive: true });
           const render = () => this.adapter.call('export_stem', {
             path: full, track_id: tr ? tr.track_id : bus,
@@ -4195,7 +4610,7 @@ export class MusicService {
       }, balance.activity_kind, expected) };
     });
 
-    const parent = this.sandbox.safeWorkspaceFile('.tmp_stem_audit');
+    const parent = this.sandbox.safeOutput('.tmp_stem_audit');
     await fs.mkdir(parent, { recursive: true });
     const directory = path.join(parent, 'audit-' + crypto.randomUUID());
     await fs.mkdir(directory, { mode: 0o700 });
@@ -4403,6 +4818,7 @@ export class MusicService {
   }
 
   private async discard() {
+    this.activeVocalPreview?.abort();
     const candidate = this.candidate;
     this.candidate = undefined;
     if (candidate) await this.adapter.call('txn_abort', { txn_id: candidate.view.txn_id }).catch((error) => {
@@ -4458,12 +4874,16 @@ export class MusicService {
     if (this.recoveryRequired) throw new IntegrationError('uncertain','RECOVERY_REQUIRED');
     const { transaction, operation_id, txn_id, task_id, session_generation, engine_revision, project_revision,
       candidate_revision, locked_tracks } = binding;
+    const mixOnly = binding.mix_only === true || binding.mixOnly === true;
     const envelope = { task_id, session_generation, operation_id, project_revision, engine_revision,
       expected_revision: engine_revision, txn_id, candidate_revision, locked_tracks,
+      ...(transaction === 'txn_begin' && mixOnly && { mix_only: true }),
       ...(transaction === 'txn_commit' && { verify_true_peak_before_commit: binding.verify_true_peak_before_commit }) };
-    const commit = () => this.adapter.call('txn_commit', envelope, undefined, undefined,
-      binding.verify_true_peak_before_commit ? AUDIO_EXPORT_TIMEOUT_MS : undefined);
     const current = this.candidate;
+    const vocal = transaction == null && vocalToolSchema(name, input);
+    const vocalRead = vocal && name !== 'music_revise';
+    const commit = () => this.adapter.call('txn_commit', envelope, undefined, undefined,
+      binding.verify_true_peak_before_commit || current?.view.mix_only ? AUDIO_EXPORT_TIMEOUT_MS : undefined);
     const session = this.currentSessionId();
     const key = JSON.stringify([session, operation_id]);
     const active = !!current && current.view.txn_id === txn_id;
@@ -4490,7 +4910,7 @@ export class MusicService {
         throw new IntegrationError('conflict',
           this.hasOperation(session, operation_id as string) ? 'operation_id_conflict' : 'invalid_txn_id');
       }
-      signal?.throwIfAborted();
+      if (transaction !== 'txn_preview_render' || binding.preview_kind !== 'vocal') signal?.throwIfAborted();
       this.adapter.checkRevision(Number(project_revision));
       const main = transaction === 'txn_begin' || transaction === 'txn_commit'
         ? await this.adapter.call('session_summary', { include_notes: false }) : undefined;
@@ -4501,30 +4921,69 @@ export class MusicService {
         if (current?.view.txn_id !== result.txn_id) {
           const service = new MusicService(this.opts, this.adapter);
           service.referencedSessionId = this.referencedSessionId;
-          service.mixOnly = binding.mix_only === true;
+          service.mixOnly = mixOnly;
           service.restoreContext(this.contextSnapshot());
           this.candidate = {service, validation: new Map(), correctionPending: false, view: { task_id: String(task_id), session_generation: String(session_generation),
             engine_revision: revision, project_revision: this.adapter.getRevision(), txn_id: result.txn_id,
-            candidate_revision: result.candidate_revision, tracks: new Set() }};
+            candidate_revision: result.candidate_revision, ...(mixOnly && { mix_only: true }), tracks: new Set() }};
         }
         if (signal?.aborted) { await this.discard(); signal.throwIfAborted(); }
         return result;
       }
       const { service, view } = current!;
-      const replay = transaction == null && service.hasOperation(session, operation_id as string);
+      if (vocal && (name === 'music_revise' || name === 'music_audition_render') && (mixOnly || view.mix_only))
+        throw new IntegrationError('precondition', 'candidate_operation_forbidden');
+      const replay = transaction == null && !vocalRead && service.hasOperation(session, operation_id as string);
       if (candidate_revision !== view.candidate_revision && !replay)
         throw new IntegrationError('conflict','stale_candidate_revision');
+      if (vocal && name === 'music_audition_render') {
+        // Use the same serialized renderer as previewVocal. Calling the public
+        // queueing wrapper here would wait for this invocation to finish.
+        const args = parseToolInput(name, hostArguments(input, session));
+        this.adapter.checkRevision(args.expected_revision);
+        const preview = await this.renderCandidateVocal({
+          ...candidatePreviewWindow(args), txn_id: view.txn_id, candidate_revision: view.candidate_revision,
+          operation_id: args.operation_id,
+        }, signal);
+        if (preview.start_samples !== args.start_samples || preview.end_samples !== args.end_samples ||
+            preview.content_samples !== args.end_samples - args.start_samples || preview.tail_samples !== 0 ||
+            preview.bypass_vocal_edit !== (args.bypass_vocal_edit ?? false))
+          throw new IntegrationError('conflict', 'invalid_preview_binding');
+        // The host owns playback and the temporary WAV, including the dry A/B side.
+        const { state, preview_kind, preview_generation, preview_digest, audio_digest, sample_rate,
+          start_samples, end_samples, content_samples, tail_samples, bypass_vocal_edit, track_ids } = preview;
+        return { state, preview_kind, preview_generation, preview_digest, audio_digest, sample_rate,
+          start_samples, end_samples, content_samples, tail_samples, bypass_vocal_edit, track_ids,
+          revision: view.project_revision, project_revision: view.project_revision,
+          engine_revision: view.engine_revision, candidate_revision: view.candidate_revision, ...renderMeters(preview) };
+      }
       if (transaction === 'txn_preview_render') {
         // Host-only read. Never forward tool arguments, paths or mutable candidate routing.
-        const { start_beat, end_beat } = binding;
-        return await this.mixRender(signal, export_job_id => this.adapter.call('txn_preview_render', {
-          task_id, session_generation, operation_id, project_revision, expected_revision: engine_revision,
-          txn_id, candidate_revision, export_job_id,
-          ...(start_beat !== undefined || end_beat !== undefined ? { start_beat, end_beat, tail_seconds: 0 } : {}),
-        }, undefined, undefined, AUDIO_EXPORT_TIMEOUT_MS));
+        const window = candidatePreviewWindow(binding);
+        const preview_kind = binding.preview_kind;
+        if (preview_kind === 'vocal') {
+          if (mixOnly) throw new IntegrationError('precondition', 'candidate_operation_forbidden');
+          return await this.renderCandidateVocal({ ...window, txn_id: view.txn_id,
+            candidate_revision: view.candidate_revision, operation_id: operation_id as string }, signal);
+        }
+        if (preview_kind !== undefined && preview_kind !== 'mix')
+          throw new IntegrationError('invalid_input', 'invalid_preview_kind');
+        // previewMix always binds mix_only. Unlabelled legacy host auditions still use the private JSONL operation.
+        if ((preview_kind === 'mix' || mixOnly) && !view.mix_only)
+          throw new IntegrationError('precondition', 'candidate_operation_forbidden');
+        const windowed = Object.entries(window).some(([key, value]) =>
+          (key.startsWith('start_') || key.startsWith('end_')) && value !== undefined);
+        return await this.mixRender(signal, export_job_id => this.adapter.txnPreview({
+          ...window, task_id: view.task_id, session_generation: view.session_generation, operation_id: operation_id as string,
+          project_revision: view.project_revision, engine_revision: view.engine_revision,
+          txn_id: view.txn_id, candidate_revision: view.candidate_revision, export_job_id,
+          ...(view.mix_only && { preview_kind: 'mix' as const }), ...(windowed && { tail_seconds: 0 }),
+        }));
       }
       if (transaction === 'txn_commit') {
         if (current!.correctionPending) throw new IntegrationError('precondition', 'candidate_correction_pending');
+        if (current!.hasVocalWrite && binding.verify_true_peak_before_commit !== true)
+          throw new IntegrationError('precondition', 'vocal_peak_verification_required');
         signal?.throwIfAborted();
         committing = true;
         const result = await commit();
@@ -4581,16 +5040,24 @@ export class MusicService {
         const before = view.candidate_revision;
         const result = await service.execute(name,input,signal,binding);
         signal?.throwIfAborted();
+        if (vocal && name === 'music_revise') candidate.hasVocalWrite = true;
         if (!replay && view.candidate_revision > before) candidate.correctionPending = false;
         return { ...result, revision:view.project_revision, project_revision:view.project_revision,
           engine_revision:view.engine_revision, candidate_revision:result.candidate_revision ?? view.candidate_revision,
           ...(isWriteTool(name,input) && {staged:true}) };
       });
     } catch (error) {
+      // A digest mismatch during vocal_analyze precedes any staging. A media
+      // change detected by apply instead follows normal failed-write cleanup.
+      const patch = vocal && name === 'music_revise';
+      if (patch && error instanceof IntegrationError && error.code === 'stale_vocal_analysis') throw error;
       if (committing) {
         this.candidate = undefined;
         if (!(error instanceof IntegrationError) || error.category === 'uncertain') this.recoveryRequired = true;
-      } else if (transaction !== 'txn_preview_render' && active && (!recoverable || error !== recoverable || signal?.aborted)) await this.discard().catch(() => undefined);
+      } else if (!vocalRead && transaction !== 'txn_preview_render' && active &&
+          (!recoverable || error !== recoverable || signal?.aborted)) await this.discard().catch(() => undefined);
+      if (patch && error instanceof IntegrationError && error.code === 'audio_source_changed')
+        throw new IntegrationError('conflict', 'stale_vocal_analysis', false, 'reanalyze_vocal_notes');
       throw error;
     } finally {
       event.project_revision_after = this.adapter.getRevision();
@@ -4599,16 +5066,27 @@ export class MusicService {
     }
   }
 
-  invoke(name: string, input: any = {}, signal?: AbortSignal, desktop?: {
-    binding: Record<string, unknown>; event: Record<string, unknown>;
-  }, lockedTracks?: unknown): Promise<any> {
+  invoke(name: string, input: any = {}, signal?: AbortSignal, desktop?: DesktopInvocation, lockedTracks?: unknown): Promise<any> {
+    const binding = desktop?.binding;
+    const waveform = binding && Object.hasOwn(binding, 'audio_waveform_window');
+    const vocalReads = binding ? vocalReadBindings.filter(key => Object.hasOwn(binding, key)) : [];
+    const scoped = binding && ['txn_id', 'candidate_revision', 'transaction'].some(key => binding[key] != null);
+    const vocal = vocalToolSchema(name, input ?? {});
+    if (vocal && binding?.transaction != null)
+      return Promise.reject(new IntegrationError('invalid_input', 'invalid_transaction'));
+    if (vocal && (name === 'music_revise' || name === 'music_audition_render') && !binding?.txn_id)
+      return Promise.reject(new IntegrationError('precondition', 'candidate_operation_forbidden'));
+    try {
+      requireManualVocalPatch(name, input, binding?.turn_id === 'manual' && !scoped);
+    } catch (error) { return Promise.reject(error); }
     if (desktop || process.env.MUSIC_SESSION_GENERATION) {
-      const binding = desktop?.binding;
       if (!binding || !process.env.MUSIC_SESSION_GENERATION || binding.session_generation !== process.env.MUSIC_SESSION_GENERATION ||
           binding.task_id !== process.env.MUSIC_TASK_ID || !binding.operation_id || binding.operation_id !== input.operation_id ||
           !Number.isSafeInteger(binding.project_revision) || !Number.isSafeInteger(binding.engine_revision)) {
         const mismatch = new IntegrationError('conflict', 'session_generation_mismatch');
-        if (!binding?.txn_id || binding.transaction === 'txn_preview_render') return Promise.reject(mismatch);
+        if (!binding?.txn_id || binding.transaction === 'txn_preview_render' || waveform || vocalReads.length ||
+            (vocal && name !== 'music_revise' && binding.transaction == null))
+          return Promise.reject(mismatch);
         const run = this.invocationQueue.then(async () => {
           signal?.throwIfAborted();
           if (this.candidate?.view.txn_id === binding.txn_id) await this.discard();
@@ -4618,9 +5096,53 @@ export class MusicService {
         return run;
       }
     }
-    if (desktop && ['txn_id','candidate_revision','transaction'].some(key => desktop.binding[key] != null)) {
+    // Desktop Main supplies the request in the validated binding, outside model tool arguments.
+    if (binding && vocalReads.length) {
+      if (binding.turn_id !== 'manual')
+        return Promise.reject(new IntegrationError('precondition', 'vocal_read_manual_only'));
+      if (waveform || vocalReads.length !== 1 || name !== 'music_inspect' || input.view !== 'audio_regions' ||
+          binding.transaction != null || input.txn_id != null || input.candidate_revision != null || input.transaction != null)
+        return Promise.reject(new IntegrationError('invalid_input', 'invalid_vocal_read_binding'));
+      const key = vocalReads[0];
+      const request = binding[key] as VocalAnalyzeRequest | VocalQueryRequest | VocalDryPreviewRequest;
+      if (binding.txn_id != null && binding.txn_id !== request?.txn_id)
+        return Promise.reject(new IntegrationError('conflict', 'invalid_txn_id'));
+      if (binding.candidate_revision != null && binding.candidate_revision !== request?.candidate_revision)
+        return Promise.reject(new IntegrationError('conflict', 'stale_candidate_revision'));
+      if (input.track_id !== undefined && input.track_id !== request?.track_id ||
+          input.region_id !== undefined && input.region_id !== request?.region_id)
+        return Promise.reject(new IntegrationError('invalid_input', 'invalid_vocal_read_binding'));
+      const revision = binding.project_revision as number;
+      switch (key) {
+        case 'vocal_analyze': return this.vocalAnalyze(binding[key] as VocalAnalyzeRequest, revision, signal);
+        case 'vocal_query': return this.vocalQuery(binding[key] as VocalQueryRequest, revision, signal);
+        case 'vocal_dry_preview': return this.vocalDryPreview(request as VocalDryPreviewRequest, revision, signal);
+      }
+    }
+    if (waveform) {
+      if (name !== 'music_inspect' || input.view !== 'audio_regions')
+        return Promise.reject(new IntegrationError('invalid_input', 'invalid_waveform_window'));
+      const { txn_id, candidate_revision, audio_waveform_window } = desktop.binding;
+      const request = audio_waveform_window as AudioWaveformWindowRequest;
+      if (txn_id != null && txn_id !== request?.txn_id)
+        return Promise.reject(new IntegrationError('conflict', 'invalid_txn_id'));
+      if (candidate_revision != null && candidate_revision !== request?.candidate_revision)
+        return Promise.reject(new IntegrationError('conflict', 'stale_candidate_revision'));
+      return this.audioWaveformWindow(request, desktop.binding.project_revision as number, signal);
+    }
+    const activeView = this.candidate?.view;
+    if (binding && activeView && this.activeVocalPreview && !signal?.aborted &&
+        binding.project_revision === activeView.project_revision && binding.engine_revision === activeView.engine_revision &&
+        (!scoped || binding.txn_id === activeView.txn_id && binding.candidate_revision === activeView.candidate_revision)) {
+      // Signal native synthesis as soon as a verified write is queued behind this audition.
+      const control = binding.transaction;
+      const writes = control === 'txn_abort' || control === 'txn_commit' ||
+        control == null && (name === 'music_batch' ? batchMutates(input?.steps) : isWriteTool(name, input ?? {}));
+      if (writes) this.activeVocalPreview.abort();
+    }
+    if (desktop && scoped) {
       const run = this.invocationQueue.then(() => {
-        signal?.throwIfAborted();
+        if (binding?.transaction !== 'txn_preview_render' || binding.preview_kind !== 'vocal') signal?.throwIfAborted();
         return this.adapter.withLocks(desktop.binding.locked_tracks,
           () => this.transaction(name, input, desktop.binding, desktop.event, signal));
       }).finally(() => this.syncHistory(desktop.event));
@@ -4933,7 +5455,7 @@ export class MusicService {
   // Only meter completed chat writes. A candidate must never enter the export
   // path, and a failed observation must never turn a successful edit into a retry.
   private async mixHeadroom(signal?: AbortSignal) {
-    const file = this.sandbox.safeArtifact(this.sid({}), 'artifacts/mix-meter-' + crypto.randomUUID() + '.wav');
+    const file = this.sandbox.safeOutput('artifacts/mix-meter-' + crypto.randomUUID() + '.wav', this.sid({}));
     const cleanup = () => fs.rm(file, { force: true, maxRetries: 3 });
     const render = async (export_job_id?: string) => {
       signal?.throwIfAborted();
@@ -4957,7 +5479,12 @@ export class MusicService {
         input = hostArguments(input, this.currentSessionId());
       if (['music_mix', 'music_mix_update', 'music_audition_render', 'music_export_artifact'].includes(name))
         this.adapter.requireMixV025(input);
-      const parsed = parseToolInput(name, input);
+      const desktopEdit = name === 'music_arrange' && input?.action === 'desktop_edit' &&
+        binding?.turn_id === 'manual' && !nested && !this.adapter.inCandidate();
+      const parsed = desktopEdit ? parseToolArguments(input.edit_action === 'vocal_patch' ? desktopVocalPatchToolSchemas :
+        input.edit_action === 'audio_envelope' ? desktopEnvelopeToolSchemas : desktopEditToolSchemas, name, input) :
+        parseToolInput(name, input);
+      if (['music_mix', 'music_mix_update'].includes(name)) this.adapter.requireVocalFxV1(parsed);
       if ((parsed.pitch_bend !== undefined || parsed.action === 'pitch_bend_curve' ||
           name === 'music_inspect' && parsed.event_kind === 'pitch_bend' ||
           parsed.edit_steps?.some((step: any) => step.pitch_bend !== undefined)) &&
@@ -5072,7 +5599,7 @@ export class MusicService {
           // Cache the revision at completion. Later edits must not change a replayed receipt.
           result.candidate_revision = this.adapter.candidateRevision();
         }
-        if (mixWrite && !nested && name !== 'music_arrange' && binding?.turn_id !== 'manual' &&
+        if (mixWrite && parsed.action !== 'audio_learn_noise_profile' && !nested && name !== 'music_arrange' && binding?.turn_id !== 'manual' &&
             this.adapter.getEngineKind() === 'lite' && !this.adapter.inCandidate() && !this.candidate &&
             result && !result.partial_failure && !result.error_code) {
           Object.assign(result, await this.mixHeadroom(signal).catch(() => ({ true_peak_warning: 'measurement_unavailable' })));
@@ -5210,6 +5737,11 @@ export class MusicService {
         return await this.handleProjectTool(input);
       case 'music_inspect': {
         const view = input.view ?? 'summary';
+        if (view === 'vocal_edits') return this.inspectVocalEdits(input);
+        if (view === 'noise_profiles') {
+          const result = await this.adapter.audioNoiseProfileQuery({ profile_id: input.profile_id }, input.expected_revision);
+          return { ...result, engine_revision: result.revision, revision: this.adapter.getRevision() };
+        }
         if (view === 'routing') {
           this.adapter.checkRevision(input.expected_revision);
           const { routing } = await this.adapter.call('inspect');
@@ -5219,11 +5751,10 @@ export class MusicService {
         if(view==='audio_regions'){
           this.requireDesktopEdits();
           if(!input.track_id)throw new IntegrationError('invalid_input','track_id_required');
-          const regions = await this.adapter.call('audio_query',{
-            track_id:input.track_id,waveform:input.waveform===true,region_id:input.region_id,
-          });
-          return {...regions, ...(input.region_id ? { regions: regions.regions.filter((r: any) => r.region_id === input.region_id) } : {}),
-            revision:this.adapter.getRevision()};
+          const result = await this.inspectAudioRegions(input.track_id, input.waveform === true, input.region_id);
+          const regions = input.region_id ? result.regions.filter(r => r.region_id === input.region_id) : result.regions;
+          await this.includeVocalEdits([{ track_id: input.track_id, audio_regions: regions }]);
+          return { ...result, regions, revision: this.adapter.getRevision() };
         }
         if (view === 'clips' && input.track_ids === undefined) {
           if (!input.track_id) throw new IntegrationError('invalid_input', 'track_id_required');
@@ -5265,7 +5796,7 @@ export class MusicService {
           cache_roles: binding?.mix_only !== true,
           include_automation: binding?.mix_snapshot === true,
           // The desktop mixer must preserve the entire insert chain when replacing one slot.
-          include_effects: view === 'summary' && (!!binding?.task_id || this.adapter.supportsMixV022Fx()),
+          include_effects: view === 'summary' && (!!binding?.task_id || this.adapter.supportsMixV022Fx() || this.supportsVocalFxV1()),
           include_notes: view === 'track_detail' || (view === 'summary' && Boolean(input.include_notes)),
           track_id: input.track_id,
           start_bar: input.start_bar,
@@ -5275,13 +5806,36 @@ export class MusicService {
         });
         if (view === 'summary') state.mix_v025_bus_auto_v1 = this.adapter.supportsMixV025();
         if (view === 'summary') state.mix_v022_fx_v1 = this.adapter.supportsMixV022Fx();
+        if (view === 'summary') {
+          state.audio_stream_v1 = this.supportsAudioStreamV1();
+          state.audio_envelope_v1 = this.supportsAudioEnvelopeV1();
+          state.vocal_edit_v1 = state.schema_version === '2.0' && this.supportsVocalEditV1();
+          state.vocal_analysis_v1 = this.supportsVocalAnalysisV1();
+          state.vocal_preview_v1 = this.supportsVocalPreviewV1();
+          state.world_vocal_v1 = this.supportsWorldVocalV1();
+          state.vocal_fx_v1 = state.schema_version === '2.0' && this.supportsVocalFxV1();
+          state.vocal_export_v1 = state.schema_version === '2.0' && this.supportsVocalExportV1();
+          if (state.vocal_fx_v1) {
+            const result = await this.adapter.audioNoiseProfileQuery();
+            if ('noise_profiles' in result) {
+              const metadata: Record<string, NoiseProfileMetadata> = Object.fromEntries(
+                Object.entries(result.noise_profiles).map(([id, { bins, ...profile }]) => [id, profile]),
+              );
+              state.noise_profiles = metadata;
+            }
+          }
+        }
         const ids = input.track_ids === undefined ? undefined : new Set<string>(input.track_ids);
         const filtered = ids !== undefined || input.track_name !== undefined;
-        const selected: TrackSummary[] = filtered
-          ? state.tracks.flatMap((track: TrackSummary, index: number) =>
+        const selected: SummaryTrack[] = filtered
+          ? state.tracks.flatMap((track: SummaryTrack, index: number) =>
             (ids ? ids.has(track.track_id) : track.name === input.track_name)
               ? [{ ...track, track_number: index + 1 }] : [])
           : state.tracks;
+        if (view === 'summary' && (state.audio_envelope_v1 || state.vocal_edit_v1)) {
+          await this.includeSummaryAudioRegions(selected);
+        }
+        if (view === 'summary' && state.vocal_edit_v1) await this.includeVocalEdits(selected);
         if (view === 'clips' || input.include_clips) {
           const tracks = [];
           const metadataOnly = view === 'summary' || input.include_notes !== true || input.clip_id !== undefined;
@@ -5296,7 +5850,8 @@ export class MusicService {
         } else {
           state.tracks = selected;
         }
-        return this.sandbox.sanitize(filtered ? { ...state, match_count: selected.length } : state);
+        const result = filtered ? { ...state, match_count: selected.length } : state;
+        return state.vocal_fx_v1 ? this.adapter.sanitizeVocalFxResult(result) : this.sandbox.sanitize(result);
       }
       case 'music_sound':
         return await this.handleSoundTool(input);
@@ -5305,6 +5860,7 @@ export class MusicService {
       case 'music_arrange':
         return await this.handleArrangeTool(input, signal, binding);
       case 'music_revise':
+        if (input.action === 'vocal_patch') return this.stageVocalPatch(input, signal);
         return await this.handleSemanticRevise(input);
       case 'music_mix':
         return await this.handleMixTool(input, binding);
@@ -5312,14 +5868,14 @@ export class MusicService {
         if (binding?.mix_only === true && input.action === 'export_wav') {
           return this.mixRender(signal, async export_job_id => {
             const artifact = 'artifacts/mix-meter-' + export_job_id + '.wav';
-            const file = this.sandbox.safeArtifact(this.sid(input), artifact);
+            const file = this.sandbox.safeOutput(artifact, this.sid(input));
             try {
               const result = await this.dispatch('music_export_artifact', { ...input, format: 'wav', artifact, export_job_id }, signal, binding);
               // Only the desktop pre-creates this private directory. Never recreate it on
               // a late reply: cancellation may already have removed the destination.
               if (typeof input.artifact === 'string' && /^\.tmp\/mix-preview-[a-f0-9-]{36}\/mix\.wav$/.test(input.artifact)) {
                 signal?.throwIfAborted();
-                const target = this.sandbox.safeArtifact(this.sid(input), input.artifact);
+                const target = this.sandbox.safeOutput(input.artifact, this.sid(input));
                 await fs.rename(file, target);
               }
               return result;
@@ -5331,6 +5887,7 @@ export class MusicService {
         return await this.handleAuditionRenderTool(input);
       case 'music_analyze': {
         const mode = input.mode ?? 'midi';
+        if (mode === 'vocal_notes') return this.analyzeVocalNotes(input, signal);
         if (input.motif_pair && (mode !== 'midi' || input.track_id ||
             [input.start_beat,input.end_beat,input.start_bar,input.end_bar].some(v => v !== undefined)))
           throw new IntegrationError('invalid_input','motif_pair_requires_full_midi');
@@ -5419,8 +5976,8 @@ export class MusicService {
         return await this.adapter.call('discover');
       case 'music_sound_catalog':
         return await this.adapter.call('sound_catalog');
-      case 'music_session_summary':
-        return await this.summary({
+      case 'music_session_summary': {
+        const state = await this.summary({
           include_notes: Boolean(input.include_notes),
           track_id: input.track_id,
           start_bar: input.start_bar,
@@ -5428,6 +5985,16 @@ export class MusicService {
           start_beat: input.start_beat,
           end_beat: input.end_beat,
         });
+        if (this.supportsVocalAnalysisV1()) state.vocal_analysis_v1 = true;
+        if (this.supportsVocalPreviewV1()) state.vocal_preview_v1 = true;
+        if (this.supportsWorldVocalV1()) state.world_vocal_v1 = true;
+        if (state.schema_version === '2.0' && this.supportsVocalEditV1()) {
+          state.vocal_edit_v1 = true;
+          await this.includeSummaryAudioRegions(state.tracks);
+          await this.includeVocalEdits(state.tracks);
+        }
+        return state;
+      }
       case 'music_create_project': {
         const slug = (input.name ?? 'project').replace(/[^a-zA-Z0-9_-]+/g, '-').slice(0, 64) || 'project';
         const p = path.join(this.sandbox.root, 'projects', `${slug}-${crypto.randomUUID().slice(0, 8)}`);
@@ -5614,7 +6181,7 @@ export class MusicService {
             mix: { gain_db: input.volume_db, input_trim_db: input.input_trim_db, pan: input.pan, mute: input.mute, solo: input.solo },
             ...(effect && { effect: { action: effect.action, effect_id: effect.effect_id,
               parameters: effect.params ?? effect.parameters, bypassed: effect.bypassed,
-              spatial_mode: effect.spatial_mode, slot: effect.slot } }),
+              spatial_mode: effect.spatial_mode, slot: effect.slot, profile_id: effect.profile_id } }),
           };
           const receipt = await this.compositeMix(input, master ? { master: patch } :
             { tracks: [{ track_id, ...patch, automation, output_bus: input.output_bus }] }, binding);
@@ -5656,7 +6223,7 @@ export class MusicService {
               track_id: input.track_id,
               effect_id: lite && e.effect_id === 'comp' ? 'compressor' : e.effect_id,
               ...(e.action === 'remove' ? {} : lite
-                ? { parameters: e.params ?? e.parameters, spatial_mode: e.spatial_mode, bypassed: e.bypassed }
+                ? { parameters: e.params ?? e.parameters, spatial_mode: e.spatial_mode, bypassed: e.bypassed, profile_id: e.profile_id }
                 : {
                   parameter: e.params ? Object.keys(e.params)[0] : undefined,
                   value: e.params ? Object.values(e.params)[0] : undefined,
@@ -5669,7 +6236,7 @@ export class MusicService {
       case 'music_export_artifact': {
         const sid = this.sid(input);
         const art = input.artifact ?? 'artifacts/export.wav';
-        const full = this.sandbox.safeArtifact(sid, art);
+        const full = this.sandbox.safeOutput(art, sid);
         await fs.mkdir(path.dirname(full), { recursive: true });
         const sum = await this.summary({ include_notes: false, cache_roles: binding?.mix_only !== true });
         const selected = this.exportTracks(input, sum.tracks ?? []);
@@ -5995,7 +6562,17 @@ const legacyToolSchemas: Record<string, z.ZodTypeAny> = {
   }),
 };
 
-const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
+const publicDesktopEditStep = z.object({
+  op: z.enum(publicDesktopEditOps),
+  destination_track_id:id.optional(),index:z.number().int().nonnegative().optional(),clip_id:id.optional(), name:z.string().max(512).optional(), region_id:id.optional(),
+  start:z.number().finite().nonnegative().optional(),length:z.number().finite().positive().optional(),
+  source_offset:z.number().finite().nonnegative().optional(),
+  position_samples:z.number().int().nonnegative().optional(),offset_samples:z.number().int().nonnegative().optional(),
+  length_samples:z.number().int().positive().optional(),
+  notes:z.array(z.record(z.unknown())).max(8192).optional(),cc:z.array(ccEvent).max(8192).optional(),pitch_bend:pitchBendEvents,
+}).strict();
+
+const v2CompositeToolSchemas = {
   music_project: z.object({
     ...base,
     action: z.enum([
@@ -6032,7 +6609,11 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
   music_inspect: z.object({
     ...base,
     waveform:z.boolean().optional(),
-    view: z.enum(['discover', 'summary', 'routing', 'track_detail','clips','audio_regions','midi_events','score_summary']).default('summary'),
+    view: z.enum(['discover', 'summary', 'routing', 'track_detail','clips','audio_regions','midi_events','score_summary',
+      'noise_profiles', 'vocal_edits']).default('summary'),
+    profile_id: z.string().regex(noiseProfileIdPattern).describe(
+      'With the noise_profiles view, return one profile. Omit to query all profiles.',
+    ).optional(),
     include_notes: z.boolean().optional(),
     include_clips: z.boolean().describe('Summary only. Include clip IDs and geometry in each track row. Defaults to false.').optional(),
     track_id: id.optional(),
@@ -6201,15 +6782,7 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
     reference_harmony: referenceHarmonySchema.optional(),
     group_id: id.optional(),
     edit_action:z.enum(['apply','undo','redo']).optional(),
-    edit_steps:z.array(z.object({
-      op:z.enum(['clip_create','clip_place','clip_copy','clip_split','clip_delete','clip_notes','clip_transfer','track_copy','track_delete','track_reorder','track_rename','audio_place','audio_delete','audio_copy','audio_split']),
-      destination_track_id:id.optional(),index:z.number().int().nonnegative().optional(),clip_id:id.optional(), name:z.string().max(512).optional(), region_id:id.optional(),
-      start:z.number().finite().nonnegative().optional(),length:z.number().finite().positive().optional(),
-      source_offset:z.number().finite().nonnegative().optional(),
-      position_samples:z.number().int().nonnegative().optional(),offset_samples:z.number().int().nonnegative().optional(),
-      length_samples:z.number().int().positive().optional(),
-      notes:z.array(z.record(z.unknown())).max(8192).optional(),cc:z.array(ccEvent).max(8192).optional(),pitch_bend:pitchBendEvents,
-    }).strict()).max(128).optional(),
+    edit_steps:z.array(publicDesktopEditStep).max(128).optional(),
     kind: z
       .enum([
         'midi',
@@ -6287,6 +6860,7 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
     session_id: reviseId.optional(),
     operation_id: reviseId.optional(),
     action: z.enum([
+      'vocal_patch',
       'range_replace',
       'pitch_bend_curve',
       'connect_phrase',
@@ -6300,6 +6874,9 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
       'cc_envelope',
     ]),
     track_id: reviseId,
+    ...vocalReviseFields,
+    region_id: vocalReviseFields.region_id.optional(),
+    patch: vocalReviseFields.patch.optional(),
     notes: z.array(note.extend({
       pitch: z.number().int().min(0).max(127), velocity: z.number().int().min(1).max(127),
       start: z.number().finite().nonnegative(), length: z.number().finite().positive(),
@@ -6352,9 +6929,14 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
   music_mix: z.object({ ...base, ...mixFields }).strict(),
   music_audition_render: z.object({
     ...base,
-    action: z.enum(['audition', 'export_wav', 'render_wav', 'render_bundle', 'export_stem', 'export_all_stems', 'export_midi']),
+    action: z.enum(['audition', 'preview_vocal', 'export_wav', 'render_wav', 'render_bundle', 'export_stem', 'export_all_stems', 'export_midi']),
+    bypass_vocal_edit: z.boolean().optional(),
     master_trim_db: masterTrim,
     tail_seconds: z.number().finite().min(0).max(60).optional(),
+    deliverables: vocalBundleFields.deliverables.optional().describe(
+      'For Schema 2.0 with vocal_export_v1, render a full-song bundle into a new directory.'),
+    vocal_track_ids: vocalBundleFields.vocal_track_ids.optional().describe(
+      'Explicit project tracks for the vocal forms. Required when requesting anything beyond master.'),
     source_track_ids: targetIds.refine(ids => ids.length > 0).optional(),
     output_targets: z.object({ track_ids: targetIds.optional(), group_ids: targetIds.optional() }).strict().optional(),
     transport_action: z.enum(['play', 'pause', 'stop', 'seek', 'loop', 'status']).optional(),
@@ -6375,7 +6957,9 @@ const v2CompositeToolSchemas: Record<string, z.ZodTypeAny> = {
   }),
   music_analyze: z.object({
     ...base,
-    mode: z.enum(['audio', ...audioModes, 'midi', 'style_profile', 'form_audit', 'stem_audit']).default('midi'),
+    mode: z.enum(['audio', ...audioModes, 'midi', 'style_profile', 'form_audit', 'stem_audit', 'vocal_notes']).default('midi'),
+    ...vocalNotesFields,
+    region_id: vocalNotesFields.region_id.optional(),
     ...soundboxPolicyFields,
     track_ids: z.array(id).optional(),
     section_id: id.optional(),
@@ -6448,8 +7032,35 @@ export const toolSchemas: Record<string, z.ZodTypeAny> = {
   ...v2CompositeToolSchemas,
 };
 
+// These schemas are selected only for validated manual desktop calls.
+const desktopEnvelopeToolSchemas = { music_arrange: desktopAudioEnvelopeAction };
+const desktopVocalPatchToolSchemas = { music_arrange: desktopVocalPatchAction };
+const desktopEditToolSchemas = {
+  music_arrange: v2CompositeToolSchemas.music_arrange.extend({
+    edit_steps: z.array(z.union([publicDesktopEditStep, desktopAudioEnvelopeStep, desktopAudioCropStep, desktopVocalPatchStep]))
+      .max(128).optional(),
+  }),
+};
+
+const vocalBundleToolSchemas = {
+  music_audition_render: z.object({
+    ...base,
+    action: z.literal('render_bundle'),
+    directory: id.optional(),
+    out_dir: id.optional(),
+    ...vocalBundleFields,
+    vocal_track_ids: vocalBundleFields.vocal_track_ids.optional(),
+  }).strict().refine(hasRequiredVocalTracks, { path: ['vocal_track_ids'] }),
+};
+
 export function parseToolInput(name: string, input: unknown): any {
-  return parseToolArguments(toolSchemas, name, input);
+  requireManualVocalPatch(name, input);
+  const vocalBundle = name === 'music_audition_render' && input && typeof input === 'object' &&
+    (Object.hasOwn(input, 'deliverables') || Object.hasOwn(input, 'vocal_track_ids'));
+  const parsed = parseToolArguments(vocalBundle ? vocalBundleToolSchemas : toolSchemas, name, input);
+  if (name === 'music_inspect' && parsed.profile_id !== undefined && parsed.view !== 'noise_profiles')
+    throw new IntegrationError('invalid_input', 'profile_id_requires_noise_profiles_view');
+  return parsed;
 }
 
 export const LEGACY_TOOL_NAMES = Object.keys(legacyToolSchemas);

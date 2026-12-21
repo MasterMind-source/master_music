@@ -1,4 +1,5 @@
 //! MIDI sources are stored in clip-local beats. Rendering and MIDI export use the same projection.
+use super::vocal_edit::{FrameRange, VocalNoteOverride, WarpAnchor, MAX_VOCAL_EDITS};
 use super::*;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -702,6 +703,475 @@ pub fn edit_midi(p: &mut Project, q: &Value, range: bool) -> Res<Value> {
     midi::edit(p, q, range)
 }
 
+pub(crate) fn clamp_audio_fades(region: &mut AudioRegion) {
+    let total = u128::from(region.fade_in_samples) + u128::from(region.fade_out_samples);
+    if total > u128::from(region.length_samples) {
+        // Keep the fade proportions when both no longer fit in the new window.
+        region.fade_in_samples =
+            (u128::from(region.fade_in_samples) * u128::from(region.length_samples) / total) as u64;
+        region.fade_out_samples = region.length_samples - region.fade_in_samples;
+    }
+}
+
+pub(crate) fn audio_region<'a>(p: &'a Project, track_id: &str, id: &str) -> Res<&'a AudioRegion> {
+    let track = p.track(track_id)?;
+    if track.kind != "audio" {
+        return err("track_missing");
+    }
+    track
+        .audio_regions
+        .iter()
+        .find(|r| r.region_id == id)
+        .ok_or("region_missing".into())
+}
+
+fn convert_audio_frame(frame: u64, from: u32, to: u32) -> Res<u64> {
+    if from == 0 {
+        return err("invalid_sample_rate");
+    }
+    let from = u128::from(from);
+    u64::try_from((u128::from(frame) * u128::from(to) + from / 2) / from)
+        .map_err(|_| "invalid_audio_position".into())
+}
+
+pub(crate) fn retime_audio_region(region: &mut AudioRegion, from: u32, to: u32) -> Res<()> {
+    let convert = |frame| convert_audio_frame(frame, from, to);
+    let available = convert_audio_frame(region.source_frames, region.source_sample_rate, to)?;
+    let old_end = region
+        .offset_samples
+        .checked_add(region.length_samples)
+        .ok_or("invalid_audio_crop")?;
+    let old_available = convert_audio_frame(region.source_frames, region.source_sample_rate, from)?;
+    let end = if old_end == old_available {
+        available
+    } else {
+        convert(old_end)?.min(available)
+    };
+    let offset = convert(region.offset_samples)?;
+    let length = end
+        .checked_sub(offset)
+        .filter(|&n| n > 0)
+        .ok_or("invalid_audio_crop")?;
+    let fade_in = convert(region.offset_samples + region.fade_in_samples)?.min(end) - offset;
+    let fade_out_start = convert(old_end - region.fade_out_samples)?.clamp(offset, end);
+    region.position_samples = convert(region.position_samples)?;
+    region.offset_samples = offset;
+    region.length_samples = length;
+    region.fade_in_samples = fade_in;
+    region.fade_out_samples = if region.fade_out_samples == 0 {
+        0
+    } else {
+        end - fade_out_start
+    };
+    clamp_audio_fades(region);
+    Ok(())
+}
+
+pub(crate) const VOCAL_ALGORITHM_VERSION: u32 = 1;
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum VocalPatch {
+    Set {
+        #[serde(default)]
+        scale_root: Value,
+        #[serde(default)]
+        scale_mode: Value,
+        strength: Option<f64>,
+        stability: Option<f64>,
+        vibrato_preserve: Option<f64>,
+        #[serde(default)]
+        note_overrides: Vec<VocalNoteOverride>,
+        #[serde(default)]
+        remove_note_overrides: Vec<FrameRange>,
+    },
+    Warp {
+        warp_anchors: Vec<WarpAnchor>,
+    },
+    Split {
+        split_frames: Vec<u64>,
+    },
+    Merge {
+        merge_ranges: Vec<FrameRange>,
+    },
+    Reset {
+        scope: Option<ResetVocalScope>,
+        note_range: Option<FrameRange>,
+        note_ranges: Option<Vec<FrameRange>>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ResetVocalScope {
+    All,
+    NoteRange,
+}
+
+fn check_vocal_ranges(
+    ranges: impl IntoIterator<Item = FrameRange>,
+    limit: u64,
+    code: &str,
+) -> Res<()> {
+    let mut end = 0;
+    for range in ranges {
+        if range.start_frame < end
+            || range.end_frame <= range.start_frame
+            || range.end_frame > limit
+        {
+            return err(code);
+        }
+        end = range.end_frame;
+    }
+    Ok(())
+}
+
+fn override_range(note: &VocalNoteOverride) -> FrameRange {
+    FrameRange {
+        start_frame: note.start_frame,
+        end_frame: note.end_frame,
+    }
+}
+
+fn remove_vocal_overrides(spec: &mut VocalEditSpec, ranges: &[FrameRange], limit: u64) -> Res<()> {
+    check_vocal_ranges(ranges.iter().copied(), limit, "invalid_vocal_note_override")?;
+    spec.note_overrides.retain(|note| {
+        ranges
+            .binary_search_by_key(&note.start_frame, |range| range.start_frame)
+            .map_or(true, |i| ranges[i].end_frame != note.end_frame)
+    });
+    Ok(())
+}
+
+fn vocal_patch(p: &mut Project, track_id: &str, q: &Value) -> Res<Value> {
+    if p.schema_version != "2.0" {
+        return err("vocal_edit_requires_schema_2");
+    }
+    let id = string(q, "region_id")?;
+    let region = audio_region(p, track_id, id)?;
+    let raw = q
+        .get("patch")
+        .filter(|patch| patch.is_object())
+        .ok_or("invalid_vocal_patch")?;
+    if raw
+        .as_object()
+        .unwrap()
+        .values()
+        .any(|field| field.as_array().is_some_and(|a| a.len() > MAX_VOCAL_EDITS))
+    {
+        return err("invalid_vocal_edit_count");
+    }
+    let patch: VocalPatch =
+        serde_json::from_value(raw.clone()).map_err(|_| "invalid_vocal_patch")?;
+    let all = matches!(
+        &patch,
+        VocalPatch::Reset {
+            scope: None | Some(ResetVocalScope::All),
+            note_range: None,
+            note_ranges: None
+        }
+    );
+    let output = if all {
+        None
+    } else {
+        let stream = crate::dsp::audio_io::stream::StreamCache::default()
+            .open(std::path::Path::new(&region.source_path), Some(region))?;
+        let rate = stream.info().sample_rate;
+        let limit = stream.info().total_frames;
+        let mut spec = region.vocal_edit.clone().unwrap_or_else(|| VocalEditSpec {
+            base_sample_rate: rate,
+            algorithm_version: VOCAL_ALGORITHM_VERSION,
+            scale_root: None,
+            scale_mode: None,
+            strength: 0.8,
+            stability: 0.0,
+            vibrato_preserve: 1.0,
+            note_overrides: vec![],
+            split_frames: vec![],
+            merge_ranges: vec![],
+            warp_anchors: vec![],
+        });
+        if spec.base_sample_rate != rate {
+            return err("invalid_vocal_sample_rate");
+        }
+        match patch {
+            VocalPatch::Set {
+                scale_root,
+                scale_mode,
+                strength,
+                stability,
+                vibrato_preserve,
+                note_overrides,
+                remove_note_overrides,
+            } => {
+                if raw.get("scale_root").is_some() {
+                    spec.scale_root =
+                        serde_json::from_value(scale_root).map_err(|_| "invalid_vocal_edit")?;
+                }
+                if raw.get("scale_mode").is_some() {
+                    spec.scale_mode =
+                        serde_json::from_value(scale_mode).map_err(|_| "invalid_vocal_edit")?;
+                }
+                spec.strength = strength.unwrap_or(spec.strength);
+                spec.stability = stability.unwrap_or(spec.stability);
+                spec.vibrato_preserve = vibrato_preserve.unwrap_or(spec.vibrato_preserve);
+                check_vocal_ranges(
+                    note_overrides.iter().map(override_range),
+                    limit,
+                    "invalid_vocal_note_override",
+                )?;
+                remove_vocal_overrides(&mut spec, &remove_note_overrides, limit)?;
+                for note in note_overrides {
+                    let key = (note.start_frame, note.end_frame);
+                    match spec
+                        .note_overrides
+                        .binary_search_by_key(&key, |n| (n.start_frame, n.end_frame))
+                    {
+                        Ok(i) => spec.note_overrides[i] = note,
+                        Err(i) => spec.note_overrides.insert(i, note),
+                    }
+                }
+            }
+            VocalPatch::Warp { warp_anchors } => spec.warp_anchors = warp_anchors,
+            VocalPatch::Split { mut split_frames } => {
+                split_frames.sort_unstable();
+                split_frames.dedup();
+                for &frame in &split_frames {
+                    let i = spec
+                        .note_overrides
+                        .partition_point(|n| n.end_frame <= frame);
+                    if let Some(left) = spec
+                        .note_overrides
+                        .get_mut(i)
+                        .filter(|n| n.start_frame < frame)
+                    {
+                        let mut right = left.clone();
+                        left.end_frame = frame;
+                        right.start_frame = frame;
+                        spec.note_overrides.insert(i + 1, right);
+                    }
+                    let i = spec.merge_ranges.partition_point(|r| r.end_frame <= frame);
+                    if let Some(left) = spec
+                        .merge_ranges
+                        .get_mut(i)
+                        .filter(|r| r.start_frame < frame)
+                    {
+                        let right = FrameRange {
+                            start_frame: frame,
+                            end_frame: left.end_frame,
+                        };
+                        left.end_frame = frame;
+                        spec.merge_ranges.insert(i + 1, right);
+                    }
+                }
+                spec.split_frames.extend(split_frames);
+                spec.split_frames.sort_unstable();
+                spec.split_frames.dedup();
+            }
+            VocalPatch::Merge { merge_ranges } => {
+                check_vocal_ranges(merge_ranges.iter().copied(), limit, "invalid_vocal_merge")?;
+                spec.merge_ranges.retain(|old| {
+                    let i = merge_ranges.partition_point(|r| r.start_frame <= old.start_frame);
+                    i == 0 || merge_ranges[i - 1].end_frame < old.end_frame
+                });
+                spec.merge_ranges.extend(merge_ranges);
+                spec.merge_ranges
+                    .sort_unstable_by_key(|r| (r.start_frame, r.end_frame));
+                spec.split_frames.retain(|frame| {
+                    let i = spec
+                        .merge_ranges
+                        .partition_point(|r| r.start_frame < *frame);
+                    i == 0 || spec.merge_ranges[i - 1].end_frame <= *frame
+                });
+            }
+            VocalPatch::Reset {
+                scope: Some(ResetVocalScope::NoteRange),
+                note_range,
+                note_ranges,
+            } => {
+                let ranges = match (note_range, note_ranges) {
+                    (Some(range), None) => vec![range],
+                    (None, Some(ranges)) if !ranges.is_empty() => ranges,
+                    _ => return err("invalid_vocal_patch"),
+                };
+                remove_vocal_overrides(&mut spec, &ranges, limit)?;
+            }
+            VocalPatch::Reset { .. } => return err("invalid_vocal_patch"),
+        }
+        spec.validate(Some(limit))?;
+        (!spec.is_identity()).then_some(spec)
+    };
+    let region = p
+        .track_mut(track_id)?
+        .audio_regions
+        .iter_mut()
+        .find(|r| r.region_id == id)
+        .unwrap();
+    if region.vocal_edit != output {
+        region.vocal_edit = output;
+        region.vocal_split_context = None;
+    }
+    Ok(json!({"track_id":track_id,"region_id":id,"vocal_edit":region.vocal_edit}))
+}
+
+pub(crate) fn copy_or_split_audio(p: &mut Project, track_id: &str, q: &Value) -> Res<Value> {
+    let id = string(q, "region_id")?;
+    let position = integer(q, "position_samples", 1 << 53, "invalid_audio_position")?;
+    let new_id = format!("region-{}", p.next_region_seq);
+    let next_seq = p.next_region_seq.checked_add(1).ok_or("invalid_project")?;
+    let rate = p.sample_rate;
+    let regions = &mut p.track_mut(track_id)?.audio_regions;
+    let original = regions
+        .iter_mut()
+        .find(|r| r.region_id == id)
+        .ok_or("region_missing")?;
+    let mut other = original.clone();
+    other.region_id = new_id;
+    other.position_samples = position;
+    if q["op"] == "audio_split" {
+        let offset = position
+            .checked_sub(original.position_samples)
+            .filter(|&n| n > 0 && n < original.length_samples)
+            .ok_or("invalid_audio_position")?;
+        let source_offset = original
+            .offset_samples
+            .checked_add(offset)
+            .ok_or("invalid_audio_position")?;
+        if let Some(edit) = &original.vocal_edit {
+            let native_dst = convert_audio_frame(source_offset, rate, edit.base_sample_rate)?;
+            let (left, right) = edit.split_at_dst_frame(native_dst, original.source_frames)?;
+            // The editable halves are clipped, but smoothing and TD-PSOLA both
+            // need the same full curve, including the prefix before the cut.
+            if original.vocal_split_context.is_none() {
+                original.vocal_split_context = original.vocal_edit.take().map(Box::new);
+                other.vocal_split_context = other.vocal_edit.take().map(Box::new);
+            }
+            original.vocal_edit = Some(left);
+            other.vocal_edit = Some(right);
+        }
+        original.length_samples = offset;
+        original.fade_out_samples = 0;
+        clamp_audio_fades(original);
+        other.offset_samples = source_offset;
+        other.length_samples -= offset;
+        other.fade_in_samples = 0;
+        clamp_audio_fades(&mut other);
+    }
+    let result = other.public();
+    regions.push(other);
+    p.next_region_seq = next_seq;
+    Ok(result)
+}
+
+fn crop_audio_region(region: &mut AudioRegion, rate: u32, q: &Value) -> Res<Value> {
+    const INVALID: &str = "invalid_audio_crop";
+    let start = optional_int(q, "start_sample", region.position_samples, 1 << 53, INVALID)?;
+    let length = optional_int(q, "length_samples", region.length_samples, 1 << 53, INVALID)?;
+    let offset = if q.get("source_offset_samples").is_some() {
+        integer(q, "source_offset_samples", 1 << 53, INVALID)?
+    } else if start >= region.position_samples {
+        region
+            .offset_samples
+            .checked_add(start - region.position_samples)
+            .ok_or(INVALID)?
+    } else {
+        region
+            .offset_samples
+            .checked_sub(region.position_samples - start)
+            .ok_or(INVALID)?
+    };
+    let available = (region.source_frames as f64 * f64::from(rate)
+        / f64::from(region.source_sample_rate))
+    .round() as u64;
+    if length == 0
+        || start.checked_add(length).is_none()
+        || offset.checked_add(length).is_none_or(|end| end > available)
+    {
+        return err(INVALID);
+    }
+    region.position_samples = start;
+    region.length_samples = length;
+    region.offset_samples = offset;
+    clamp_audio_fades(region);
+    Ok(region.public())
+}
+
+fn audio_envelope(p: &mut Project, track_id: &str, q: &Value) -> Res<Value> {
+    if p.schema_version != "2.0" {
+        return err("audio_envelope_requires_schema_2");
+    }
+    let regions = &mut p.track_mut(track_id)?.audio_regions;
+    let index = |id| {
+        regions
+            .iter()
+            .position(|region| region.region_id == id)
+            .ok_or("region_missing")
+    };
+    let fields = ["gain_db", "fade_in_samples", "fade_out_samples"];
+    let has_fields = fields.iter().any(|key| q.get(key).is_some());
+    if let Some(crossfade) = q.get("crossfade") {
+        const INVALID: &str = "invalid_audio_crossfade";
+        if has_fields || q.get("region_id").is_some() {
+            return err(INVALID);
+        }
+        let left_index = index(crossfade["left_region_id"].as_str().ok_or(INVALID)?)?;
+        let right_index = index(crossfade["right_region_id"].as_str().ok_or(INVALID)?)?;
+        let left = &regions[left_index];
+        let right = &regions[right_index];
+        let end = |region: &AudioRegion| {
+            region
+                .position_samples
+                .checked_add(region.length_samples)
+                .ok_or(INVALID)
+        };
+        let left_end = end(left)?;
+        let right_end = end(right)?;
+        // Edge fades can cover the entire overlap only when the outgoing clip
+        // starts first and ends first (ties are valid for distinct regions).
+        if left_index == right_index
+            || left.position_samples > right.position_samples
+            || left_end > right_end
+            || left_end <= right.position_samples
+        {
+            return err(INVALID);
+        }
+        let overlap = left_end - right.position_samples;
+        if crossfade
+            .get("length_samples")
+            .is_some_and(|v| v.as_u64() != Some(overlap))
+        {
+            return err(INVALID);
+        }
+        if overlap > left.length_samples - left.fade_in_samples
+            || overlap > right.length_samples - right.fade_out_samples
+        {
+            return err("invalid_audio_fade");
+        }
+        regions[left_index].fade_out_samples = overlap;
+        regions[right_index].fade_in_samples = overlap;
+        return Ok(
+            json!({"regions":[regions[left_index].public(), regions[right_index].public()]}),
+        );
+    }
+
+    if !has_fields {
+        return err("invalid_audio_envelope");
+    }
+    let i = index(string(q, "region_id")?)?;
+    let mut region = regions[i].clone();
+    let fade = |key, current| match q.get(key) {
+        Some(v) => v.as_u64().ok_or("invalid_audio_fade"),
+        None => Ok(current),
+    };
+    region.gain_db = optional_num(q, "gain_db", region.gain_db, "invalid_gain_db")?;
+    region.fade_in_samples = fade("fade_in_samples", region.fade_in_samples)?;
+    region.fade_out_samples = fade("fade_out_samples", region.fade_out_samples)?;
+    region.validate_envelope(true)?;
+    let result = json!({"regions":[region.public()]});
+    regions[i] = region;
+    Ok(result)
+}
+
 /// Run inside a cloned project; failures discard the entire user gesture.
 pub fn gesture(p: &mut Project, track_id: &str, step: &Value) -> Res<Value> {
     let mut q = step.clone();
@@ -710,6 +1180,9 @@ pub fn gesture(p: &mut Project, track_id: &str, step: &Value) -> Res<Value> {
     }
     if q["op"] == "replace_range_notes" {
         return replace_range_notes(p, track_id, &q);
+    }
+    if q["op"] == "audio_envelope" {
+        return audio_envelope(p, track_id, &q);
     }
     if matches!(q["op"].as_str(), Some("clip_velocity" | "clip_note_patch")) {
         return patch_notes(p.track_mut(track_id)?, &q, q["op"] == "clip_note_patch");
@@ -808,6 +1281,23 @@ pub fn gesture(p: &mut Project, track_id: &str, step: &Value) -> Res<Value> {
             p.track_mut(track_id)?.name = name.into();
             Ok(json!({}))
         }
+        "audio_crop" | "audio_move" => {
+            let id = string(&q, "region_id")?;
+            let rate = p.sample_rate;
+            let region = p
+                .track_mut(track_id)?
+                .audio_regions
+                .iter_mut()
+                .find(|r| r.region_id == id)
+                .ok_or("region_missing")?;
+            if q["op"] == "audio_crop" {
+                crop_audio_region(region, rate, &q)
+            } else {
+                region.position_samples =
+                    integer(&q, "position_samples", 1 << 53, "invalid_audio_position")?;
+                Ok(region.public())
+            }
+        }
         "audio_delete" => {
             let id = string(&q, "region_id")?;
             let regions = &mut p.track_mut(track_id)?.audio_regions;
@@ -818,32 +1308,8 @@ pub fn gesture(p: &mut Project, track_id: &str, step: &Value) -> Res<Value> {
             regions.remove(index);
             Ok(json!({}))
         }
-        "audio_copy" | "audio_split" => {
-            let id = string(&q, "region_id")?;
-            let position = integer(&q, "position_samples", 1 << 53, "invalid_audio_position")?;
-            let new_id = format!("region-{}", p.next_region_seq);
-            let regions = &mut p.track_mut(track_id)?.audio_regions;
-            let original = regions
-                .iter_mut()
-                .find(|r| r.region_id == id)
-                .ok_or("region_missing")?;
-            let mut other = original.clone();
-            other.region_id = new_id;
-            other.position_samples = position;
-            if q["op"] == "audio_split" {
-                let offset = position
-                    .checked_sub(original.position_samples)
-                    .filter(|&n| n > 0 && n < original.length_samples)
-                    .ok_or("invalid_audio_position")?;
-                original.length_samples = offset;
-                other.offset_samples += offset;
-                other.length_samples -= offset;
-            }
-            let result = other.public();
-            regions.push(other);
-            p.next_region_seq += 1;
-            Ok(result)
-        }
+        "audio_copy" | "audio_split" => copy_or_split_audio(p, track_id, &q),
+        "vocal_patch" => vocal_patch(p, track_id, &q),
         "audio_place" => {
             let destination = q["destination_track_id"].as_str().unwrap_or(track_id);
             if p.track(destination)?.kind != "audio" {
@@ -876,6 +1342,7 @@ pub fn gesture(p: &mut Project, track_id: &str, step: &Value) -> Res<Value> {
                 1 << 53,
                 "invalid_audio_length",
             )?;
+            clamp_audio_fades(&mut region);
             let result = region.public();
             let regions = &mut p.track_mut(destination)?.audio_regions;
             if destination == track_id {

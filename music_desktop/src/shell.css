@@ -1345,3 +1345,27 @@
 .model-settings,.run-panel,.song-info,.new-project-dialog,.listen-dialog,.conversation-search,.workbench-dialog,.midi-import-dialog {
   border-radius:14px;
 }
+
+.vocal-record-bar {
+  position: fixed;
+  z-index: 24;
+  inset: auto 16px 18px auto;
+  width: min(490px, calc(100vw - 32px));
+  max-height: calc(100dvh - 54px);
+  overflow: auto;
+  background: var(--bg-canvas);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  box-shadow: 0 4px 16px var(--shadow-medium);
+}
+.vocal-record-heading { padding-block-end: 7px; border-bottom: 1px solid var(--line); }
+.vocal-record-bar :is(small, output, .vocal-record-phase) { color: var(--ink-muted); }
+.vocal-record-bar[data-phase="count-in"] .vocal-record-phase { color: var(--ink); font-weight: 600; }
+.vocal-record-bar[data-phase="recording"] .vocal-record-phase { color: var(--warn-ink); }
+.vocal-record-level::-webkit-meter-bar { background: var(--bg-hover); border: 0; }
+.vocal-record-level::-webkit-meter-optimum-value { background: var(--signal); }
+.vocal-record-bar .vocal-record-action:enabled { background: var(--ink); border-color: var(--ink); color: var(--bg-canvas); }
+.vocal-record-takes li { border-radius: 6px; background: var(--bg-subtle); }
+.vocal-record-takes li:has(input:checked) { box-shadow: inset 0 0 0 1px var(--line-strong); }
+.vocal-record-error { border: 1px solid var(--warn-border); border-radius: 6px; background: var(--warn-bg); color: var(--warn-ink); }

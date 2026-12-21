@@ -1,11 +1,12 @@
 import { budgetScoreMessages, detachScores, newerScore } from "./score-budget.ts";
+import { describeError, isMixErrorCode } from "./error-codes.ts";
 import {
   ExecutionBudgetTracker, type ExecutionBudgetLimits, createSkillStore, createTurnSkills,
   musicSkillTool, v2ToolSchemas, v2ToolDescriptions, normalizeBatchSteps, isReadOnlyMusicTool,
-  needsRecovery, type TurnReferenceSkills,
+  needsRecovery, vocalGuidanceFor, type TurnReferenceSkills,
 } from "../../music_agent_core/index.ts";
 import type { AgentCall, Binding, ChatHost } from "./desktop-ledger.ts";
-import { requestsReference, type CreationMode } from "./composer-options.ts";
+import { requestsReference, type CreationMode, type VocalTask } from "./composer-options.ts";
 import { lifecycle } from "./lifecycle.ts";
 import { confirmedGainReply, exactGainEdit, hasGainAutomation, isBatchMixUpdate, matchesVelocityPlan, missingReceipt, requestedGain, requestedVelocity, type Operation, type TurnSnapshot } from "./chat-verification.ts";
 import { hasWriteFingerprint, programTool, PROGRAM, runProgram, writeFingerprint } from "./ptc.ts";
@@ -34,7 +35,7 @@ import {
   type HistoryMessage,
 } from "./context-manager.ts";
 import { batchSteps, compactBatchReceipt, compactHistory, foldOlderTurns } from "./context-optimizer.ts";
-import type { ChatReply } from "./desktop-types.ts";
+import type { ChatReply, VocalCandidateBinding, VocalRetuneCard, VocalRetuneReceipt, VocalRetuneTarget } from "./desktop-types.ts";
 import type { ReplyStyleId } from "./reply-styles.ts";
 import type {
   EditorSelection,
@@ -83,6 +84,7 @@ type ChatOptions = {
   referenceAction?: string;
   budgetLimits?: ExecutionBudgetLimits;
   creationMode?: CreationMode;
+  vocalTask?: VocalTask;
   readOnly?: boolean;
   selection?: EditorSelection;
   turnId?: string;
@@ -101,6 +103,7 @@ type ContinuationState = {
   revision?: number;
   ledger?: { degraded: boolean };
   pendingMix?: unknown;
+  vocalCandidate?: VocalRetuneCard;
   pendingSaveTurnId?: string;
   diskReopenRequired?: boolean;
   refining?: boolean;
@@ -115,7 +118,7 @@ type ChatTask = {
 };
 const listeningStages = new Set(["render", "audit", "sample", "listen", "diagnose", "refine", "commit", "cancel", "abort"]);
 function blocksContinuation(state?: ContinuationState) {
-  return !!state && (!!state.pendingMix || !!state.pendingSaveTurnId || state.diskReopenRequired ||
+  return !!state && (!!state.pendingMix || state.vocalCandidate?.state === "pending" || !!state.pendingSaveTurnId || state.diskReopenRequired ||
     state.mixOnly || state.refining || state.listening || state.audition ||
     (state.writeState !== undefined && state.writeState !== "none" && state.writeState !== "confirmed"));
 }
@@ -125,11 +128,38 @@ type Turn = {
   id: string;
   cancelled: boolean;
   committing: boolean;
+  vocalAbort?: AbortController;
+  vocalTxn?: string;
+  vocalCard?: VocalRetuneCard;
   activity: TurnActivity;
   steerWorker?: (text: string) => Promise<void>;
   cancelWorker?: () => void;
   completion?: Promise<ChatReply>;
 };
+type VocalCandidateHost = {
+  begin(revision: number): Promise<{ txn_id: string }>;
+  call(id: string, tool: string, input: Record<string, unknown>, signal?: AbortSignal): Promise<Record<string, any>>;
+  active(id: string, revision: number): boolean;
+  abort(id: string): Promise<unknown>;
+  accept(binding: VocalCandidateBinding): Promise<{ revision: number }>;
+};
+
+function vocalReceipt(body: Record<string, any>, txn_id: string, params: Record<string, any>): VocalRetuneReceipt {
+  const receipt = body.vocal_receipt;
+  const patch_op = params.patch?.op;
+  if (!receipt || body.staged !== true || receipt.track_id !== params.track_id || receipt.region_id !== params.region_id ||
+      typeof receipt.track_id !== "string" || typeof receipt.region_id !== "string" ||
+      !["set", "warp", "split", "merge", "reset"].includes(patch_op) || receipt.patch_op !== patch_op ||
+      !/^[a-f0-9]{64}$/.test(receipt.source_sha256) ||
+      receipt.candidate_revision !== body.candidate_revision || !Number.isSafeInteger(receipt.candidate_revision) ||
+      receipt.candidate_revision < 1 || !Array.isArray(receipt.changed_note_ranges) ||
+      receipt.changed_note_ranges.some((range: VocalRetuneReceipt["changed_note_ranges"][number]) => !range ||
+        !Number.isSafeInteger(range.start_frame) || !Number.isSafeInteger(range.end_frame) ||
+        range.start_frame < 0 || range.end_frame <= range.start_frame))
+    throw Error("invalid_vocal_receipt");
+  const { track_id, region_id, source_sha256, candidate_revision, changed_note_ranges } = receipt;
+  return { txn_id, track_id, region_id, source_sha256, candidate_revision, patch_op, changed_note_ranges };
+}
 type Terminal = ChatSettlement & {
   type: "done" | "aborted" | "failure";
   text?: string;
@@ -187,12 +217,15 @@ function startAgentWorker(resources: string, runtime: string, home: string) {
 }
 
 const mixTools = new Set(["music_inspect", "music_mix", "music_batch"]);
+const deniedMixTool = () => Object.assign(Error("mix_tool_forbidden"), {
+  code: "mix_tool_forbidden", error_code: "mix_tool_forbidden",
+});
 
 // Only dispatch the canonical steps we checked. Never forward unchecked aliases
 // or a second nested argument envelope to a different batch parser.
 function checkedMixCall(name: string, args: Record<string, unknown>, depth = 0): Record<string, unknown> {
-  const denied = Error("mix_tool_forbidden");
-  if (!mixTools.has(name) || depth > 32) throw denied;
+  const denied = deniedMixTool();
+  if (!mixTools.has(name) || depth > 32 || !args || typeof args !== "object" || Array.isArray(args)) throw denied;
   if (name === "music_inspect" && !isReadOnlyMusicTool(name, args)) throw denied;
   if (name === "music_mix") {
     const tracks = Array.isArray(args.tracks) ? args.tracks : [];
@@ -279,6 +312,7 @@ export async function refineWithAgent(
             skills.retainLoads(new Map(event.loads));
           } else if (event.type === "tool") {
             const localSkill = event.name === musicSkillTool.name;
+            if (mixOnly && !localSkill && !mixTools.has(event.name)) throw deniedMixTool();
             if (busy || !localSkill && !Object.hasOwn(v2ToolSchemas, event.name)) throw Error("invalid_candidate_tool");
             busy = true;
             const params = mixOnly && !localSkill ? checkedMixCall(event.name, event.params) : event.params;
@@ -287,12 +321,16 @@ export async function refineWithAgent(
             budget.reserve(event.name, params);
             const result = localSkill ? skills.load(params, event.id) : await invoke(event.name, { ...params, operation_id: event.id }, signal);
             signal.throwIfAborted();
+            const receipt = result as { error_code?: string; details?: unknown } | undefined;
+            const code = receipt?.error_code;
+            if (mixOnly && isMixErrorCode(code))
+              throw Object.assign(Error(code), { code, error_code: code, details: receipt?.details });
             busy = false;
-            child.send({ type: "tool-result", id: event.id, result, isError: !!(result as { error_code?: string })?.error_code, skillDigest: skills.loadDigests.get(event.id) }, (error) => {
+            child.send({ type: "tool-result", id: event.id, result, isError: !!code, skillDigest: skills.loadDigests.get(event.id) }, (error) => {
               if (error) reject(error);
             });
           } else if (mixOnly && event.type === "mix-denied") {
-            reject(Error("mix_tool_forbidden"));
+            reject(deniedMixTool());
           } else if (event.type === "done" && !busy) {
             budget.check();
             const explanation = event.mixReason ?? event.text;
@@ -464,6 +502,7 @@ export async function createDesktopChat(
   host?: ChatHost & {
     finishVersion?(turnId: string, settlement: ChatSettlement): Promise<void>;
     takeReference?(actionId: string, revision: number): TurnReferenceSkills;
+    vocalCandidate?: VocalCandidateHost;
   },
 ) {
   const file = path.join(root, "desktop-chat.json");
@@ -552,6 +591,33 @@ export async function createDesktopChat(
   let activeTurn: Turn | undefined;
   let maintenance = false;
   let liveUsage: ContextUsage | undefined;
+  let vocalCandidate: VocalRetuneCard | undefined;
+
+  function vocalCandidateDropped(id: string) {
+    if (vocalCandidate?.txn_id !== id || vocalCandidate.state !== "pending") return;
+    vocalCandidate = { ...vocalCandidate, state: "expired" };
+    onSyncChange?.();
+  }
+
+  async function settleVocalCandidate(binding: VocalCandidateBinding, accept: boolean) {
+    if (activeTurn || maintenance) throw Error("chat_busy");
+    const card = vocalCandidate;
+    const project = host?.vocalCandidate;
+    if (!project || card?.state !== "pending" || card.txn_id !== binding.txn_id ||
+        card.candidate_revision !== binding.candidate_revision) throw Error("stale_candidate_revision");
+    maintenance = true;
+    try {
+      const saved = accept ? await project.accept(binding) : await project.abort(binding.txn_id).then(() => undefined);
+      vocalCandidate = { ...card, state: accept ? "accepted" : "discarded" };
+      return saved;
+    } catch (error) {
+      vocalCandidate = { ...card, state: (error as Error).message === "true_peak_rejected" ? "rejected" : "expired" };
+      throw error;
+    } finally {
+      maintenance = false;
+      onSyncChange?.();
+    }
+  }
 
   function syncState() {
     return {
@@ -562,6 +628,7 @@ export async function createDesktopChat(
       contextUsage: liveUsage ?? history.lastUsage ?? undefined,
       lastCommittedTurnId: history.lastCommittedTurnId ?? undefined,
       lastTurnOutcome: history.lastTurnOutcome,
+      vocalCandidate,
     };
   }
   function prompt(
@@ -594,6 +661,8 @@ export async function createDesktopChat(
       }
       return Promise.resolve(outcome?.text ?? "");
     }
+    if (!options.readOnly && vocalCandidate?.state === "pending")
+      return Promise.reject(Error("请先采纳或放弃当前修音候选。"));
     // openTask exposes prompt directly as task.chat. Its live sync state also
     // covers an A/B preview that predates this turn and is absent from chatSnapshot.
     const turn: Turn = {
@@ -615,7 +684,10 @@ export async function createDesktopChat(
       onThinkingDelta,
       replyStyle,
       options,
-    ).finally(() => {
+    ).finally(async () => {
+      const card = turn.vocalCard;
+      if (card && host?.vocalCandidate?.active(card.txn_id, card.candidate_revision)) vocalCandidate = card;
+      else if (turn.vocalTxn) await host?.vocalCandidate?.abort(turn.vocalTxn).catch(() => {});
       options.signal?.removeEventListener("abort", abort);
       activeTurn = undefined;
       liveUsage = undefined;
@@ -640,7 +712,10 @@ export async function createDesktopChat(
     options: ChatOptions,
   ): Promise<ChatReply> {
     host?.beginTurn();
-    const composing = isCompositionTurn(text, options, history);
+    const vocalTurn = !options.readOnly && (!!options.vocalTask || !!vocalGuidanceFor(text));
+    const composing = !vocalTurn && isCompositionTurn(text, options, history);
+    const vocalProject = host?.vocalCandidate;
+    const vocalReceipts = new Map<number, VocalRetuneReceipt>();
     const budget = new ExecutionBudgetTracker({
       maxToolCallsPerRound: 256,
       ...(!options.readOnly && writableChatLimits),
@@ -855,7 +930,7 @@ export async function createDesktopChat(
             manualEdits,
             config: { ...config, skills: undefined },
             skillContext: turnSkills.context, skillDigests: turnSkills.digests,
-            composing, inputLimit: budget.caps.input,
+            composing, vocalTask: vocalTurn, inputLimit: budget.caps.input,
             hasActiveSkills: turn.activity.skills.length > 0 || !!config.skills?.length,
             tools: [...tools, musicSkillTool, ...(config.ptc === false ? [] : [programTool])],
           });
@@ -886,6 +961,43 @@ export async function createDesktopChat(
       terminal = { ...terminal, type: "failure", failure: { code: "write_outcome_uncertain", retryable: false,
         resume: true, message: "请重新打开任务核对磁盘，未确认的操作不会自动重新执行。" } };
     turn.committing = true;
+    let readyVocalCard: VocalRetuneCard | undefined;
+    if (!turn.cancelled && terminal.type === "done" && turn.vocalTxn && vocalProject && vocalReceipts.size) {
+      try {
+        const receipts = [...vocalReceipts.values()].sort((a, b) => a.candidate_revision - b.candidate_revision);
+        const { txn_id, candidate_revision } = receipts.at(-1)!;
+        const targets = new Map<string, VocalRetuneTarget>();
+        for (const { track_id, region_id, source_sha256, changed_note_ranges } of receipts) {
+          const key = JSON.stringify([track_id, region_id]);
+          let target = targets.get(key);
+          if (!target) {
+            const read = await vocalProject.call(txn_id, "music_inspect", { view: "vocal_edits", track_id, region_id });
+            if (read.error_code) throw Error(read.error_code);
+            const region = read.regions?.find((value: Record<string, unknown>) =>
+              value.track_id === track_id && value.region_id === region_id);
+            const start_samples = region?.position_samples;
+            const end_samples = start_samples + region?.length_samples;
+            if (read.candidate_revision !== candidate_revision || region?.source_sha256 !== source_sha256 ||
+                !Number.isSafeInteger(start_samples) || !Number.isSafeInteger(end_samples) ||
+                start_samples < 0 || end_samples <= start_samples)
+              throw Error("invalid_vocal_preview_binding");
+            target = { track_id, region_id, source_sha256, start_samples, end_samples,
+              vocal_edit: region.vocal_edit, changed_note_ranges: [] };
+            targets.set(key, target);
+          }
+          if (target.source_sha256 !== source_sha256) throw Error("stale_vocal_analysis");
+          for (const range of changed_note_ranges) {
+            if (!target.changed_note_ranges.some(value => value.start_frame === range.start_frame && value.end_frame === range.end_frame))
+              target.changed_note_ranges.push(range);
+          }
+        }
+        readyVocalCard = { turnId: turn.id, baseRevision: initialSnapshot!.revision,
+          txn_id, candidate_revision, receipts, targets: [...targets.values()], state: "pending" };
+      } catch (error) {
+        const code = (error as Error).message;
+        terminal = { ...terminal, type: "failure", failure: { code, retryable: false, message: "无法核对修音候选，请重新生成。" } };
+      }
+    }
     if (!turn.cancelled && terminal.type === "done" && initialSnapshot && !options.readOnly && !resumedGainReply) {
       const requirement = turn.activity.corrections.at(-1) ?? text;
       const confirmed = settlements.filter(s => s.result && !s.result.isError && !s.uncertainWrite);
@@ -1064,6 +1176,7 @@ export async function createDesktopChat(
     mark("turn-finished", { status });
     if (status === "aborted") return { paused: true };
     if (status === "failed") reportFailure();
+    turn.vocalCard = readyVocalCard;
     return answer;
 
     function reportFailure(): never {
@@ -1087,7 +1200,7 @@ export async function createDesktopChat(
       let checkingContinuation = false;
       let unsafe = !!(blocksContinuation(initial) || blocksContinuation(turn.task?.getSyncState?.()) ||
         (host?.finishVersion && !turn.task?.getSyncState) ||
-        options.isListeningActive?.() || activeRefinements.has(root) || history.ptcRecovery || interruptedWrite ||
+        vocalTurn || options.isListeningActive?.() || activeRefinements.has(root) || history.ptcRecovery || interruptedWrite ||
         blocksContinuation(history.lastTurnOutcome));
       function bindingAt(expectedRevision: number): ContinuationBinding | undefined {
         if (!projectGeneration || !turn.id || !Number.isSafeInteger(expectedRevision) || expectedRevision < 0 || unsafe)
@@ -1440,7 +1553,13 @@ export async function createDesktopChat(
         if (binding && (binding.session_generation !== projectGeneration || binding.project_revision !== expected))
           unsafe = true;
         if (continuing && unsafe) throw Error("continuation_state_changed");
-        const write = !localSkill && !isReadOnlyMusicTool(m.name, params);
+        const vocalPatch = m.name === "music_revise" && params.action === "vocal_patch";
+        const vocalPreview = m.name === "music_audition_render" && params.action === "preview_vocal";
+        const vocalRead = m.name === "music_analyze" && params.mode === "vocal_notes" ||
+          m.name === "music_inspect" && params.view === "vocal_edits";
+        const vocalTool = vocalPatch || vocalPreview || vocalRead && !options.readOnly;
+        const liveWrite = !localSkill && !isReadOnlyMusicTool(m.name, params);
+        const write = liveWrite && !vocalTool && !vocalTurn && !turn.vocalTxn;
         const saving = isSave(m.name, params);
         const writeKey = write && !isReadOnlyMusicTool(m.name, params, "dedup") ? dispatchKey(m.name, params, expected) : undefined;
         const gainTrack = initialSnapshot && !turn.activity.corrections.length ? requestedGain(text, initialSnapshot).track : undefined;
@@ -1493,8 +1612,25 @@ export async function createDesktopChat(
             throw Error("unknown_music_tool");
           } else if ((m.correction ?? 0) < correction) {
             body = { status: "rejected", error_code: "plan_superseded", retryable: false };
-          } else if (write && options.readOnly) {
+          } else if (options.readOnly && (liveWrite || vocalPreview)) {
             body = { status: "rejected", error_code: "read_only_explanation", retryable: false };
+          } else if (vocalTool) {
+            if (!vocalProject || markedWrite || interruptedWrite || options.isListeningActive?.())
+              throw Error("vocal_candidate_unavailable");
+            if (turn.cancelled || budget.signal.aborted) throw Error("plan_superseded");
+            unsafe = true;
+            const vocalAbort = turn.vocalAbort ??= new AbortController();
+            const signal = AbortSignal.any([budget.signal, vocalAbort.signal]);
+            turn.vocalTxn ??= (await vocalProject.begin(expected)).txn_id;
+            signal.throwIfAborted();
+            body = await vocalProject.call(turn.vocalTxn, m.name, { ...params, operation_id: m.id }, signal);
+            if (vocalPatch && body.status === "succeeded" && !body.error_code) {
+              const receipt = vocalReceipt(body, turn.vocalTxn, params);
+              vocalReceipts.set(receipt.candidate_revision, receipt);
+              body = { ...body, vocal_receipt: receipt };
+            }
+          } else if (liveWrite && !write) {
+            body = { status: "rejected", error_code: "vocal_candidate_tool_forbidden", retryable: false };
           } else if (write && velocityEdit?.plan && !turn.activity.corrections.length &&
               (!matchesVelocityPlan(entry.call, velocityEdit.plan) ||
                 settlements.some(s => s !== entry && (s.wrote || s.result && !s.result.isError) && matchesVelocityPlan(s.call, velocityEdit?.plan)))) {
@@ -1563,7 +1699,7 @@ export async function createDesktopChat(
             status: write && dispatched ? "uncertain" : "failed",
             error_code: write && dispatched
               ? "write_outcome_uncertain"
-              : localSkill ? (error as Error).message : write ? "write_not_started" : "tool_request_failed",
+              : localSkill || vocalTool ? (error as Error).message : write ? "write_not_started" : "tool_request_failed",
             error_category: write && dispatched ? "uncertain" : "tool",
             retryable: false,
             ...(write && dispatched
@@ -1726,7 +1862,7 @@ export async function createDesktopChat(
           requested_gain: volume !== undefined && initialSnapshot && !turn.activity.corrections.length &&
             confirmedGainReply(recoveryRequest, initialSnapshot, entry.call, body, "concise") ? true : undefined,
         });
-        if (!writeKey && !isError) confirmedReads.push({
+        if (!writeKey && !isError && !vocalTool) confirmedReads.push({
           name: m.name,
           arguments: Object.fromEntries(["action", "view", "mode"].flatMap(key =>
             typeof params[key] === "string" ? [[key, params[key].slice(0, 64)]] : [])),
@@ -1762,6 +1898,8 @@ export async function createDesktopChat(
             beatRange.start >= 0 && beatRange.end > beatRange.start ? { beat_range: { start: beatRange.start, end: beatRange.end } } : {}),
         } : undefined;
         const track = volume !== undefined && initialSnapshot?.tracks?.find(t => t.track_id === trackId);
+        const mixGuidance = isError && isMixErrorCode(body.error_code)
+          ? describeError({ code: body.error_code, details: body.details }) : undefined;
         toolEvent({
           ...event,
           ...(volume !== undefined && trackId ? {
@@ -1777,6 +1915,8 @@ export async function createDesktopChat(
               .filter(Boolean).join(" · "),
             location,
           } : {}),
+          ...(mixGuidance && { summary: [`${mixGuidance.code} · ${mixGuidance.title}。`, mixGuidance.summary,
+            ...mixGuidance.steps].join(" ") }),
           phase: isError ? "error" : "done",
           durationMs: Date.now() - event.startedAt,
           ...(uncertainWrite ? { needsReview: true } : {}),
@@ -1826,6 +1966,7 @@ export async function createDesktopChat(
     if (!activeTurn || activeTurn.committing || (id && activeTurn.id !== id))
       return;
     activeTurn.cancelled = true;
+    activeTurn.vocalAbort?.abort(Error("turn_cancelled"));
     activeTurn.cancelWorker?.();
   }
   async function reset() {
@@ -1895,6 +2036,14 @@ export async function createDesktopChat(
       return activeTurn.steerWorker(text);
     },
     close,
+    vocalCandidateDropped,
+    async applyVocalCandidate(binding: VocalCandidateBinding) {
+      const result = await settleVocalCandidate(binding, true);
+      return result!;
+    },
+    async discardVocalCandidate(binding: VocalCandidateBinding) {
+      await settleVocalCandidate(binding, false);
+    },
     reset,
     compact,
     syncState, reconciled,

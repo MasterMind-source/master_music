@@ -43,6 +43,12 @@
     {
       "capability_id": "engine.audio.import",
       "availability": "available",
+      "audio_stream_v1": true,
+      "audio_envelope_v1": true,
+      "vocal_edit_v1": true,
+      "vocal_analysis_v1": true,
+      "vocal_preview_v1": true,
+      "world_vocal_v1": true,
       "limitations": [
         "single writer",
         "playback protects writes"
@@ -59,7 +65,8 @@
     {
       "capability_id": "engine.mix.control",
       "availability": "available",
-      "effect_ids": ["eq", "compressor", "reverb", "limiter", "delay", "chorus", "ms_width", "saturation"],
+      "effect_ids": ["eq", "compressor", "reverb", "limiter", "delay", "chorus", "ms_width", "saturation", "noise_reduction", "deesser"],
+      "vocal_fx_v1": true,
       "mix_v025_bus_auto_v1": true,
       "mix_v025": {"schema_version": "2.0", "minimum_app_version": "0.2.5"},
       "mix_v022_fx_v1": true,
@@ -89,6 +96,7 @@
     {
       "capability_id": "engine.export.render",
       "availability": "available",
+      "vocal_export_v1": true,
       "limitations": [
         "single writer",
         "playback protects writes"

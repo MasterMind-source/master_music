@@ -2,24 +2,35 @@ import { isTheme, saveTheme, themeBackground, readSongMeta, writeSongMeta } from
 import { ListenRefineLease } from "./listen-lease";
 import { roundLimit, type Phase, type RefineOptions, type RefineState } from "./listen-contract";
 import { printScore } from "./score-print";
-import { scoreGrids, type ScoreGrid, audioPresets, type AudioPreset, isReferenceMeter, type MixerEdit, type MixOptions, type MixBinding, type MixWindow, type MixResult } from "./desktop-types.js";
-import { AUDIO_MAX_BYTES, AudioError, NativeAudio, audioFailure, nativeAudioFFmpeg, type AudioClipRange, type ListeningAudioSource, type ListeningRequest, type ListeningSource } from "./native-audio";
+import { scoreGrids, type ScoreGrid, audioPresets, type AudioPreset, isReferenceMeter, isVocalCandidatePreviewRequest, type MixerEdit, type MixOptions, type MixBinding, type MixWindow, type MixResult } from "./desktop-types.js";
+import { vocalMarker, vocalFilePrefix, AUDIO_MAX_BYTES, AudioError, NativeAudio, audioFailure, nativeAudioFFmpeg, type AudioClipRange, type ListeningAudioSource, type ListeningRequest, type ListeningSource } from "./native-audio";
 import type { SkillStore } from "../../music_agent_core/types.js" with { "resolution-mode": "import" };
-import { checkedCreationMode, checkedSkills, type CreationMode, type ModelPick, type TurnPreferences } from "./composer-options";
-import type { PreviewAudio, PreviewFile, ReferenceAudioType } from "./preview-file";
+import { checkedCreationMode, checkedSkills, vocalRetuneOption, type CreationMode, type ModelPick, type TurnPreferences, type VocalTask } from "./composer-options";
+import { PreviewFile, type PreviewAudio, type ReferenceAudioType } from "./preview-file";
 import type { StyleGuidance, StyleRequest } from "./desktop-types";
+import type { AudioWaveformWindowRequest, AudioWaveformWindowResult, DesktopEditResult, SampleImportOptions } from "./desktop-types";
+import type { LearnNoiseProfileRequest, LearnNoiseProfileResult } from "./desktop-types";
+import { vocalDeliverables, type VocalBundleExportRequest, type VocalBundleExportResult, type VocalDeliverable } from "./desktop-types";
+import type {
+  VocalAnalyzeRequest, VocalAnalyzeResult, VocalQueryRequest, VocalQueryResult,
+  VocalDryPreviewRequest, VocalDryPreviewResult, VocalPatchInput, VocalPatchStep,
+  VocalCandidatePreviewRequest, VocalCandidatePreviewResult, VocalCandidateBinding, SyncState,
+} from "./desktop-types";
 import type { VersionPage, ProjectVersion, ImportedSample, SampleProgress, BassPreviewReport, ChatReply, Desktop, ExportFormat, ExportResult, MidiImportDraft, MidiImportPreview, MidiImportResult, MidiPreviewOptions, ReferenceAsset, ReferenceCalibrationInput, ReferenceHarmonyChoice, ReferenceImportInput, ReferenceRange, ReferenceSourceMode, ReferenceStem, SoundImportResult } from "./desktop-types";
 import type { EditorSelection, ChatProgress, LockScopeInput } from "./sync-types";
 import { projectFolders } from "./project-folders";
 import { modelConnection } from "./model-connection";
 import { connectionFetch } from "./network";
 import { Telemetry } from "./telemetry";
+import { describeError, findUnifiedErrorCode, isMixErrorCode } from "./error-codes";
 import { writeJsonAtomic } from "./atomic-json";
-import { randomUUID } from "node:crypto";
+import type { BackingPreviewOptions, MicGrantManager, VocalCaptureBeginRequest, VocalCaptureFinishedTake, VocalTakeCommitRequest } from "./desktop-types";
+import { createHash, randomUUID } from "node:crypto";
 import {
-  mkdir,
+  mkdir, open, type FileHandle,
   writeFile,
   rm,
+  unlink,
   readFile,
   copyFile,
   rename,
@@ -27,7 +38,7 @@ import {
 } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { isMixerEdit } from "./mixer-edit";
+import { isLearnNoiseProfileRequest, isMixerEdit } from "./mixer-edit";
 import { PreviewMedia } from "./media";
 import { app, clipboard, dialog, ipcMain, Notification, protocol, shell, type BrowserWindow, type IpcMainInvokeEvent } from "electron";
 import path from "node:path";
@@ -59,7 +70,11 @@ const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const runtimeSession = () => import(pathToFileURL(path.join(resources(), "session.mjs")).href);
 
 type PublishMix = (before: PreviewAudio, after: PreviewAudio) => ReturnType<PreviewMedia["issueMix"]>;
+type PublishVocal = (bytes: PreviewFile) => { url: VocalCandidatePreviewResult["url"]; revoke: () => void };
 type Task = {
+  recordingDirectory(): Promise<string>;
+  commitRecording(input: VocalTakeCommitRequest, fileName: string, take: VocalCaptureFinishedTake, signal: AbortSignal): Promise<ImportedSample>;
+  backingPreview(options: BackingPreviewOptions): Promise<{ bytes: PreviewAudio; sampleRate: number; durationSec: number }>;
   renameProject(name: string, revision: number): Promise<void>;
   optimizeMix(config: ChatConfig, note: string, revision: number, signal: AbortSignal,
     publish: PublishMix, options?: MixOptions): Promise<MixResult>;
@@ -72,7 +87,7 @@ type Task = {
   listenRefine(audio: NativeAudio, config: ChatConfig, options: RefineOptions, auto: boolean, run: string,
     signal: AbortSignal, report: (phase: Phase) => void, current: () => Promise<number>): Promise<Partial<RefineState>>;
   listeningAudioSource(source: ListeningSource, range: AudioClipRange, signal: AbortSignal): Promise<ListeningAudioSource | null>;
-  getSyncState(): import("./sync-types").SyncState;
+  getSyncState(): SyncState;
   reopen(): Promise<unknown>;
   timeline(): ReturnType<Desktop["timeline"]>;
   diagnostics(version: string): Record<string, unknown>;
@@ -120,7 +135,7 @@ type Task = {
     delta: (s: string) => void,
     thinking: (s: string) => void,
     replyStyle?: ReplyStyleId,
-    options?: { creationMode?: CreationMode; referenceAction?: string; readOnly?: boolean; selection?: EditorSelection; turnId: string; signal: AbortSignal;
+    options?: { creationMode?: CreationMode; vocalTask?: VocalTask; referenceAction?: string; readOnly?: boolean; selection?: EditorSelection; turnId: string; signal: AbortSignal;
       isListeningActive: () => boolean; onProgress: (event: ChatProgress) => void },
   ): Promise<ChatReply>;
   retryChatSave: (turnId: string) => ReturnType<Desktop["retryChatSave"]>;
@@ -158,8 +173,19 @@ type Task = {
     trackIds?: string[], signal?: AbortSignal, jobId?: string, packageAudio?: AudioPreset,
     grid?: ScoreGrid, printer?: typeof printScore, master_trim_db?: number,
   ): Promise<ExportResult>;
+  exportVocalBundle(
+    request: VocalBundleExportRequest, destination: string, signal?: AbortSignal, jobId?: string,
+  ): Promise<VocalBundleExportResult>;
   cancelExports?(): void;
   regions(track: string, waveform?: boolean): Promise<unknown>;
+  audioWaveformWindow(request: AudioWaveformWindowRequest): Promise<AudioWaveformWindowResult>;
+  vocalAnalyze(request: VocalAnalyzeRequest, signal?: AbortSignal): Promise<VocalAnalyzeResult>;
+  vocalQuery(request: VocalQueryRequest, signal?: AbortSignal): Promise<VocalQueryResult>;
+  vocalDryPreview(request: VocalDryPreviewRequest): Promise<VocalDryPreviewResult>;
+  previewVocal(request: VocalCandidatePreviewRequest, publish: PublishVocal, signal?: AbortSignal): Promise<VocalCandidatePreviewResult>;
+  applyVocalCandidate(binding: VocalCandidateBinding): Promise<{ revision: number }>;
+  discardVocalCandidate(binding: VocalCandidateBinding): Promise<void>;
+  learnNoiseProfile(input: LearnNoiseProfileRequest): Promise<LearnNoiseProfileResult>;
   addAudio(name: string): Promise<unknown>;
   importAudio(
     track: string,
@@ -167,14 +193,15 @@ type Task = {
     at: number,
     rev: number,
     signal: AbortSignal,
-  ): Promise<ImportedSample & { revision: number }>;
+  ): Promise<ImportedSample>;
   importSample(
     track: string | null,
     file: string,
     beat: number,
     rev: number,
     signal: AbortSignal,
-  ): Promise<ImportedSample & { revision: number }>;
+    options?: SampleImportOptions,
+  ): Promise<ImportedSample>;
   stageMidi(file: string): Promise<MidiImportDraft>;
   previewMidi(source: string, options: MidiPreviewOptions): Promise<MidiImportPreview | null>;
   commitMidi(source: string, preview: string): Promise<MidiImportResult>;
@@ -196,10 +223,10 @@ type Task = {
   edit(
     track: string,
     action: string,
-    steps: unknown[],
+    payload: unknown[] | Record<string, unknown>,
     revision: number,
     groupId?: string,
-  ): Promise<unknown>;
+  ): Promise<DesktopEditResult>;
   summary(): Promise<unknown>;
   add(name: string, preset: string): Promise<unknown>;
   appendNote(
@@ -215,7 +242,18 @@ type Task = {
   render(start?: number, end?: number): Promise<Uint8Array>;
   close(): Promise<void>;
 };
+type StagedTake = { path: string; take: VocalCaptureFinishedTake; committing?: boolean; discarding?: boolean };
+type RecordingState = {
+  sender: Electron.WebContents;
+  abort: AbortController;
+  grantedUntil?: number;
+  writer?: VocalWriter;
+  takes: Map<string, StagedTake>;
+  backing?: string;
+  rendering?: boolean;
+};
 type Session = {
+  recording?: RecordingState;
   task: Task;
   lastUsed: number;
   busyChat: boolean;
@@ -233,6 +271,87 @@ const resources = () =>
 function isScopeIdentifier(value: unknown, limit: number): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= limit &&
     value === value.trim() && !/[\x00-\x1f\x7f]/u.test(value);
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype;
+}
+
+function checkedWaveformWindow(value: unknown): AudioWaveformWindowRequest {
+  if (!isPlainObject(value) || Object.keys(value).some(key =>
+    !["track_id", "region_id", "start_sample", "end_sample", "buckets", "txn_id", "candidate_revision"].includes(key)))
+    throw Error("无效音频波形窗口");
+  const { track_id, region_id, start_sample, end_sample, buckets, txn_id, candidate_revision } = value;
+  if (!isScopeIdentifier(track_id, 256) || !isScopeIdentifier(region_id, 256) ||
+      typeof start_sample !== "number" || !Number.isSafeInteger(start_sample) || start_sample < 0 ||
+      typeof end_sample !== "number" || !Number.isSafeInteger(end_sample) || end_sample <= start_sample ||
+      typeof buckets !== "number" || !Number.isSafeInteger(buckets) || buckets < 1 || buckets > 4096)
+    throw Error("无效音频波形窗口");
+  const request = { track_id, region_id, start_sample, end_sample, buckets };
+  if (txn_id === undefined && candidate_revision === undefined) return request;
+  if (!isScopeIdentifier(txn_id, 256) || typeof candidate_revision !== "number" ||
+      !Number.isSafeInteger(candidate_revision) || candidate_revision < 0) throw Error("无效候选波形版本");
+  return { ...request, txn_id, candidate_revision };
+}
+
+type VocalInputs = {
+  vocalAnalyze: VocalAnalyzeRequest;
+  vocalQuery: VocalQueryRequest;
+  vocalDryPreview: VocalDryPreviewRequest;
+  vocalPatch: VocalPatchInput;
+  vocalPatchStep: VocalPatchStep;
+};
+const vocalInputErrors = {
+  vocalAnalyze: "invalid_vocal_analyze",
+  vocalQuery: "invalid_vocal_query",
+  vocalDryPreview: "invalid_vocal_preview_window",
+  vocalPatch: "invalid_vocal_patch",
+  vocalPatchStep: "invalid_vocal_patch",
+};
+
+function checkedVocalBundleRequest(value: unknown): VocalBundleExportRequest {
+  if (!isPlainObject(value) || Object.keys(value).some(key =>
+    !["deliverables", "vocalTrackIds", "masterTrimDb", "tailSeconds"].includes(key)))
+    throw Error("无效的人声交付选项。");
+  const { deliverables, vocalTrackIds, masterTrimDb, tailSeconds } = value;
+  if (!Array.isArray(deliverables) || !deliverables.length || deliverables.length > vocalDeliverables.length ||
+      ![...deliverables].every((name): name is VocalDeliverable => vocalDeliverables.some(form => form === name)) ||
+      new Set(deliverables).size !== deliverables.length)
+    throw Error("请选择有效且不重复的交付形式。");
+  if (!Array.isArray(vocalTrackIds) || ![...vocalTrackIds].every(id =>
+      typeof id === "string" && id.trim() && !/[\u0000-\u001f\u007f-\u009f]/u.test(id)) ||
+      new Set(vocalTrackIds).size !== vocalTrackIds.length ||
+      !vocalTrackIds.length && deliverables.some(name => name !== "master"))
+    throw Error("请选择有效且不重复的人声音轨。");
+  if (masterTrimDb !== undefined && (typeof masterTrimDb !== "number" || !Number.isFinite(masterTrimDb) ||
+      masterTrimDb < -120 || masterTrimDb > 0) ||
+      tailSeconds !== undefined && (typeof tailSeconds !== "number" || !Number.isFinite(tailSeconds) ||
+      tailSeconds < 0 || tailSeconds > 60))
+    throw Error("无效的主输出修整值或尾音时长。");
+  return { deliverables, vocalTrackIds, masterTrimDb, tailSeconds };
+}
+
+async function checkedVocalInput<K extends keyof VocalInputs>(op: K, value: unknown): Promise<VocalInputs[K]> {
+  const error = vocalInputErrors[op];
+  if (!isPlainObject(value) || !isScopeIdentifier(value.region_id, 256) ||
+      value.track_id !== undefined && !isScopeIdentifier(value.track_id, 256) ||
+      value.txn_id !== undefined && !isScopeIdentifier(value.txn_id, 256)) throw Error(error);
+  // Use the frozen schemas from the local runtime bundle for both IPC and MCP.
+  const { vocalRequestSchemas } = await runtimeSession() as {
+    vocalRequestSchemas: { [P in keyof VocalInputs]: {
+      safeParse(value: unknown): { success: true; data: VocalInputs[P] } | { success: false };
+    } };
+  };
+  const parsed = vocalRequestSchemas[op].safeParse(value);
+  if (!parsed.success) throw Error(error);
+  return parsed.data;
+}
+
+function checkedSampleImportOptions(value: unknown): SampleImportOptions | undefined {
+  if (value === undefined) return undefined;
+  if (!isPlainObject(value) || Object.keys(value).some(key => key !== "longMedia") ||
+      (value.longMedia !== undefined && typeof value.longMedia !== "boolean")) throw Error("无效采样导入选项");
+  return value.longMedia === undefined ? {} : { longMedia: value.longMedia };
 }
 
 function isLockScopeInput(value: unknown): value is LockScopeInput {
@@ -314,12 +433,220 @@ function checkedMidiOptions(input: unknown): MidiPreviewOptions {
   return { track_indexes, timeline_policy, trim_leading_silence };
 }
 
+const maxChunkBytes = 256 * 1024;
+const maxInflightChunks = 4;
+const maxDuration = 3600;
+const wavHeaderSize = 44 + vocalMarker.length;
+
+function captureHeader(rate: number, channels: number, length: number) {
+  const header = Buffer.alloc(wavHeaderSize);
+  header.write("RIFF");
+  header.writeUInt32LE(header.length - 8 + length + (length & 1), 4);
+  header.write("WAVEfmt ", 8);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(channels, 22);
+  header.writeUInt32LE(rate, 24);
+  header.writeUInt32LE(rate * channels * 3, 28);
+  header.writeUInt16LE(channels * 3, 32);
+  header.writeUInt16LE(24, 34);
+  vocalMarker.copy(header, 36);
+  header.write("data", header.length - 8);
+  header.writeUInt32LE(length, header.length - 4);
+  return header;
+}
+
+async function writeAll(file: FileHandle, buffer: Buffer, position: number) {
+  for (let offset = 0; offset < buffer.length;) {
+    const { bytesWritten } = await file.write(buffer, offset, buffer.length - offset, position + offset);
+    if (!bytesWritten) throw Error("recording_io_error");
+    offset += bytesWritten;
+  }
+}
+
+// Admission and byte reservations happen synchronously, before any await or task queue.
+class VocalWriter {
+  readonly sessionId = randomUUID();
+  private readonly name = vocalFilePrefix + randomUUID().slice(8);
+  private file?: FileHandle;
+  private ownedPath?: string;
+  private tail = Promise.resolve();
+  private phase: "opening" | "active" | "finishing" | "cancelled" = "opening";
+  private cleanup?: Promise<void>;
+  private seq = 0;
+  private inflight = 0;
+  private buffered = 0;
+  private received = 0;
+  private peak = 0;
+  private readonly maxBytes: number;
+
+  constructor(private options: VocalCaptureBeginRequest) {
+    const { sampleRate, channels, maxDurationSec = maxDuration } = options;
+    this.maxBytes = Math.min(512 * 1024 ** 2, Math.floor(sampleRate * maxDurationSec) * channels * 4);
+  }
+
+  async start(task: Task) {
+    this.tail = (async () => {
+      const dir = await task.recordingDirectory();
+      this.check();
+      const part = path.join(dir, this.name + ".part");
+      this.file = await open(part, "wx+", 0o600);
+      this.ownedPath = part;
+      const { sampleRate, channels } = this.options;
+      await writeAll(this.file, captureHeader(sampleRate, channels, 0), 0);
+      this.check();
+      this.phase = "active";
+    })();
+    await this.tail;
+    return { sessionId: this.sessionId, maxChunkBytes, maxInflightChunks, maxBytes: this.maxBytes };
+  }
+
+  private check() {
+    if (this.phase === "cancelled") throw Error("recording_cancelled");
+  }
+
+  write(seq: unknown, pcm: unknown) {
+    if (this.phase !== "active") throw Error("recording_invalid_session");
+    if (seq !== this.seq) throw Error("recording_invalid_seq");
+    if (this.inflight >= maxInflightChunks) throw Error("recording_backpressure");
+    const stride = this.options.channels * 4;
+    if (!(pcm instanceof ArrayBuffer || pcm instanceof Uint8Array &&
+        pcm.buffer instanceof ArrayBuffer && pcm.byteOffset % stride === 0) ||
+        !pcm.byteLength || pcm.byteLength % stride) throw Error("recording_invalid_pcm");
+    const length = pcm.byteLength;
+    if (length > maxChunkBytes || this.received + length > this.maxBytes ||
+        (pcm instanceof Uint8Array && pcm.buffer.byteLength > maxChunkBytes)) throw Error("recording_quota_exceeded");
+    const bytes = pcm instanceof ArrayBuffer ? Buffer.from(pcm) : Buffer.from(pcm.buffer, pcm.byteOffset, length);
+    // Retain only this bounded PCM24 buffer, never a subview's potentially huge backing store.
+    const packed = Buffer.allocUnsafe(length / 4 * 3);
+    let peak = 0;
+    for (let i = 0, j = 0; i < length; i += 4, j += 3) {
+      const sample = bytes.readFloatLE(i);
+      if (!Number.isFinite(sample)) throw Error("recording_invalid_pcm");
+      const value = Math.min(8388607, Math.max(-8388608, Math.round(sample * 8388608)));
+      packed.writeIntLE(value, j, 3);
+      peak = Math.max(peak, Math.abs(value));
+    }
+    this.peak = Math.max(this.peak, peak);
+    const position = wavHeaderSize + this.received / 4 * 3;
+    this.received += length;
+    this.buffered += length;
+    this.inflight++;
+    const totalFrames = this.received / stride, ackSeq = this.seq++;
+    this.tail = this.tail.then(() => {
+      this.check();
+      return writeAll(this.file!, packed, position);
+    }).finally(() => {
+      this.inflight--;
+      this.buffered -= length;
+    });
+    return this.tail.then(() => ({ ackSeq, totalFrames, bufferedBytes: this.buffered }));
+  }
+
+  finish(publish: (audio: PreviewFile) => string) {
+    if (this.phase !== "active") throw Error("recording_invalid_session");
+    this.phase = "finishing";
+    const work = this.tail.then(async (): Promise<StagedTake> => {
+      this.check();
+      if (!this.received) throw Error("recording_empty");
+      const { sampleRate, channels } = this.options;
+      const frames = this.received / (4 * channels);
+      const length = frames * channels * 3;
+      const file = this.file!;
+      if (length & 1) await writeAll(file, Buffer.alloc(1), wavHeaderSize + length);
+      await writeAll(file, captureHeader(sampleRate, channels, length), 0);
+      if (process.platform !== "win32") await file.chmod(0o400);
+      await file.sync();
+      // The final RIFF sizes participate in the digest. Re-read in bounded blocks.
+      const hash = createHash("sha256");
+      const size = wavHeaderSize + length + (length & 1);
+      const block = Buffer.allocUnsafe(128 * 1024);
+      for (let offset = 0; offset < size;) {
+        this.check();
+        const { bytesRead } = await file.read(block, 0, Math.min(block.length, size - offset), offset);
+        if (!bytesRead) throw Error("recording_io_error");
+        hash.update(block.subarray(0, bytesRead));
+        offset += bytesRead;
+      }
+      await file.close();
+      this.file = undefined;
+      this.check();
+      const staged = path.join(path.dirname(this.ownedPath!), this.name + ".wav");
+      await rename(this.ownedPath!, staged);
+      this.ownedPath = staged;
+      const audio = new PreviewFile(await open(staged, "r"), size);
+      try {
+        this.check();
+        const take = { takeId: randomUUID(), stagedToken: randomUUID(), sampleRate, channels, frames,
+          durationSec: frames / sampleRate, sha256: hash.digest("hex"),
+          peakDb: this.peak ? 20 * Math.log10(this.peak / 8388608) : -Infinity, previewUrl: publish(audio) };
+        this.ownedPath = undefined;
+        return { path: staged, take };
+      } finally { audio.release(); }
+    });
+    this.tail = work.then(() => {}, () => {});
+    return work;
+  }
+
+  cancel() {
+    this.phase = "cancelled";
+    return this.cleanup ??= (async () => {
+      await this.tail.catch(() => {});
+      await this.file?.close().catch(() => {});
+      if (this.ownedPath) await rm(this.ownedPath, { force: true });
+    })();
+  }
+}
+
+function recordingFields(value: unknown, allowed: string[]): asserts value is Record<string, unknown> {
+  if (!isPlainObject(value) || Object.keys(value).some(key => !allowed.includes(key)))
+    throw Error("recording_invalid_args");
+}
+function checkedCapture(value: unknown): VocalCaptureBeginRequest {
+  recordingFields(value, ["sampleRate", "channels", "maxDurationSec"]);
+  const { sampleRate, channels, maxDurationSec = maxDuration } = value;
+  if (typeof sampleRate !== "number" || !Number.isInteger(sampleRate) || sampleRate < 8000 || sampleRate > 192000 ||
+      channels !== 1 && channels !== 2 || typeof maxDurationSec !== "number" || !Number.isFinite(maxDurationSec) ||
+      maxDurationSec < 1 / sampleRate || maxDurationSec > maxDuration) throw Error("recording_invalid_args");
+  return { sampleRate, channels, maxDurationSec };
+}
+function checkedCommit(value: unknown): VocalTakeCommitRequest {
+  recordingFields(value, ["takeId", "stagedToken", "trackId", "expectedRevision", "latencySamples", "startSample", "startBeat"]);
+  const { takeId, stagedToken, trackId, expectedRevision, latencySamples = 0, startSample, startBeat } = value;
+  if (typeof takeId !== "string" || !uuid.test(takeId) || typeof stagedToken !== "string" || !uuid.test(stagedToken) ||
+      !isScopeIdentifier(trackId, 256) || !Number.isSafeInteger(expectedRevision) || Number(expectedRevision) < 0 ||
+      !Number.isSafeInteger(latencySamples) || (startSample === undefined) === (startBeat === undefined) ||
+      (startSample !== undefined && (!Number.isSafeInteger(startSample) || Number(startSample) < 0)) ||
+      (startBeat !== undefined && (typeof startBeat !== "number" || !Number.isFinite(startBeat) || startBeat < 0 || startBeat > 100000)))
+    throw Error("recording_invalid_args");
+  return value as VocalTakeCommitRequest;
+}
+function checkedBacking(value: unknown = {}): BackingPreviewOptions {
+  recordingFields(value, ["startBar", "endBar", "muteTrackIds"]);
+  const { startBar = 0, endBar, muteTrackIds = [] } = value;
+  if (!Number.isSafeInteger(startBar) || Number(startBar) < 0 || Number(startBar) >= 100000 ||
+      endBar !== undefined && (!validBarRange(startBar, endBar) || Number(endBar) > 100000) ||
+      !Array.isArray(muteTrackIds) || muteTrackIds.length > 256 ||
+      new Set(muteTrackIds).size !== muteTrackIds.length || !Array.from(muteTrackIds).every(id => isScopeIdentifier(id, 256)))
+    throw Error("recording_invalid_args");
+  return value as BackingPreviewOptions;
+}
+
 export function installProjects(
   window: () => BrowserWindow | null,
   uiFile: string,
+  micGrants?: MicGrantManager,
 ) {
   const folders = projectFolders(app.getPath("userData"));
   const media = new PreviewMedia();
+  const vocalMedia = new PreviewMedia();
+  const vocalPreviewJobs = new Map<string, AbortController>();
+  const vocalAnalysisJobs = new Map<string, Set<AbortController>>();
+  function cancelVocalJobs(id: string, preview: boolean) {
+    const reason = Error("render_cancelled");
+    if (preview) vocalPreviewJobs.get(id)?.abort(reason);
+    else for (const job of vocalAnalysisJobs.get(id) ?? []) job.abort(reason);
+  }
   const mixJobs = new Map<string, AbortController>();
   const leases = new Map<string, ListenRefineLease>();
   const results = new Map<string, RefineState>();
@@ -347,7 +674,7 @@ export function installProjects(
       auto,
       (run, signal, report) =>
         entry.task.listenRefine(audio, config, options, auto, run, signal, report, models.currentGeneration)
-          .catch(error => reportConflict(id, error)),
+          .catch(error => reportProjectError(id, error)),
       (state) => {
         if (closing || deleting.has(id) || leases.get(id) !== lease || sessions.get(id) !== entry) return;
         results.set(id, state);
@@ -387,7 +714,10 @@ export function installProjects(
   }).catch(() => {});
 
   const audioJobs = new Map<string, { turnId?: string; abort: AbortController; work: Promise<unknown> }>();
-  protocol.handle("master-media", (request) => media.fetch(request));
+  protocol.handle("master-media", request => {
+    const response = vocalMedia.fetch(request);
+    return response.status === 404 ? media.fetch(request) : response;
+  });
   const deleted = new Set<string>();
   const sessions = new Map<string, Session>();
   const queues = new Map<string, Promise<void>>();
@@ -399,10 +729,44 @@ export function installProjects(
     if (sessions.has(id) && w && !w.isDestroyed())
       w.webContents.send(channel, id, payload);
   }
-  // contextBridge may strip custom Error fields. Send structured data before
-  // propagating the rejection so existing controls keep their failure semantics.
-  function reportConflict(id: string, error: Error & { details?: unknown }): never {
+  function reportProjectError(id: string, error: Error & { code?: string; error_code?: string; details?: unknown }, op?: unknown): never {
     if (error?.message?.includes("locked_scope")) emit("lock-conflict", id, error.details);
+    const vocalCode = [error?.code, error?.error_code, error?.message].find(code =>
+      typeof code === "string" && findUnifiedErrorCode(code)?.startsWith("MM-VOCAL-"));
+    if (vocalCode) {
+      const guidance = describeError({ code: vocalCode, details: error.details });
+      throw Error([`${guidance.code} · ${guidance.title}。`, guidance.summary, ...guidance.steps].join(" "), { cause: error });
+    }
+    if (op === "applyVocalCandidate" && [error?.code, error?.error_code, error?.message].includes("true_peak_rejected")) {
+      const details = error.details as Record<string, unknown> | undefined;
+      const guidance = describeError({ code: "true_peak_rejected", details: { ...details, candidate_state: undefined } });
+      throw Error(`${guidance.code} · ${guidance.summary} 本次修音候选已放弃。`, { cause: error });
+    }
+    const exporting = op === "exportFiles" || op === "exportVocalBundle";
+    if (op === "applyMix" || op === "optimizeMix" || exporting) {
+      const code = [error?.code, error?.error_code, error?.message].find(isMixErrorCode);
+      if (code) {
+        // Electron's invoke rejection retains the message but drops custom fields.
+        const guidance = describeError({ code, details: error.details });
+        const outcome = exporting && code === "true_peak_rejected" ? "本次导出未发布文件。" :
+          op === "optimizeMix" && code !== "true_peak_rejected" ? "本次混音已丢弃，当前工程和撤销记录已保留。" : "";
+        const details = error.details as { deliverable?: unknown; reason?: unknown } | undefined;
+        const dryPeak = op === "exportVocalBundle" && code === "true_peak_rejected" &&
+          details?.deliverable === "vocal_dry" && details.reason === "true_peak_exceeded";
+        const steps = dryPeak ? ["请降低所选人声片段的增益，再重新导出。"] : guidance.steps;
+        throw Error([`${guidance.code} · ${guidance.title}。`, guidance.summary, outcome, ...steps]
+          .filter(Boolean).join(" "), { cause: error });
+      }
+    }
+    if (op === "exportVocalBundle") {
+      const code = error.code ?? error.error_code ?? error.message;
+      const message = code === "destination_exists" ? "交付目录已存在，请重新导出。" :
+        code === "invalid_output_directory" ? "请选择有效的本地交付目录。" :
+        code === "unsupported_legacy_session" || code === "vocal_export_v1_unavailable" ?
+          "当前工程或引擎不支持多形态人声导出，需要 Schema 2.0 和兼容引擎。" :
+        code === "invalid_vocal_track_ids" ? "部分人声音轨已不存在，请重新选择。" : undefined;
+      if (message) throw Error(message, { cause: error });
+    }
     throw error;
   }
   function changed(id: string) {
@@ -461,6 +825,8 @@ export function installProjects(
     throw Error("无效模型操作");
   }
   async function closeSession(id: string) {
+    cancelVocalJobs(id, true);
+    cancelVocalJobs(id, false);
     cancelGuidance(id);
     const entry = sessions.get(id);
     if (!entry) return;
@@ -468,7 +834,9 @@ export function installProjects(
     lease?.cancel();
     await lease?.work;
     sessions.delete(id);
+    await disconnectRecording(id, entry);
     media.clear(id);
+    vocalMedia.clear(id);
     entry.task.cancelPreview();
     entry.task.cancelReferencePreview();
     entry.task.cancelAmtSetup();
@@ -495,7 +863,10 @@ export function installProjects(
       if (closing) throw Error("窗口已关闭");
       if (sessions.size >= 4) {
         const oldest = [...sessions]
-          .filter(([key, entry]) => !entry.busyChat && !leases.has(key) && !queues.has(key) && !entry.task.getSyncState().pendingMix)
+          .filter(([key, entry]) => !entry.recording?.writer && !entry.recording?.takes.size &&
+            !(entry.recording?.grantedUntil && entry.recording.grantedUntil > Date.now()) && !entry.busyChat &&
+            !leases.has(key) && !queues.has(key) && !entry.task.getSyncState().pendingMix &&
+            entry.task.getSyncState().vocalCandidate?.state !== "pending")
           .sort((a, b) => a[1].lastUsed - b[1].lastUsed)[0];
         if (!oldest) throw Error("四个创作会话均在使用中，请等待其中一个完成");
         await closeSession(oldest[0]);
@@ -636,7 +1007,8 @@ export function installProjects(
     if (op === "setSongMeta" && args.length === 1) return writeSongMeta(await folders.directory(id), args[0]);
     if (op === "previewStatus" || op === "monoCheck") {
       if (args.length !== 1 || typeof args[0] !== "string") throw Error("invalid_preview");
-      return op === "previewStatus" ? media.status(args[0], id) : media.monoCheck(args[0], id);
+      if (op === "monoCheck") return media.monoCheck(args[0], id);
+      return vocalMedia.status(args[0], id) === "ready" ? "ready" : media.status(args[0], id);
     }
     if (op === "importProject" || op === "openExample") {
       const select = op === "openExample" ? undefined : await dialog.showOpenDialog(window()!, {
@@ -712,6 +1084,17 @@ export function installProjects(
     if (op === "auditionVersion" && !sessions.has(id)) throw Error("工程会话已关闭，请重新打开版本列表。");
     const entry = await acquire(id);
     const task = entry.task;
+    if (op === "applyVocalCandidate" || op === "discardVocalCandidate") {
+      if (entry.busyChat || leases.has(id) || audioJobs.has(id) || mixJobs.has(id))
+        throw Error("请等待当前任务结束");
+      const binding = args[0] as VocalCandidateBinding | undefined;
+      if (args.length !== 1 || !binding || typeof binding !== "object" ||
+          Object.keys(binding).some(key => key !== "txn_id" && key !== "candidate_revision") ||
+          typeof binding.txn_id !== "string" || !binding.txn_id || binding.txn_id.length > 256 ||
+          !Number.isSafeInteger(binding.candidate_revision) || binding.candidate_revision < 1)
+        throw Error("invalid_preview_binding");
+      return op === "applyVocalCandidate" ? task.applyVocalCandidate(binding) : task.discardVocalCandidate(binding);
+    }
     const publishMix: PublishMix = (a, b) => media.issueMix(a, b, id);
     if (op === "resignMix") return task.resignMix(publishMix);
     if (["previewMix", "applyMix", "discardMix", "refreshMix"].includes(op)) {
@@ -790,6 +1173,8 @@ export function installProjects(
       // ChatService resolves the creation budget from this mode, the request and continuation history.
       // Keep the token cap host-owned so ordinary edits in guided mode retain their edit budget.
       const creationMode = checkedCreationMode(preferences.creationMode);
+      const vocalTask = preferences.vocalTask;
+      if (vocalTask !== undefined && vocalTask !== vocalRetuneOption.id) throw Error("人声任务无效");
       const referenceAction = preferences.referenceAction;
       if (referenceAction !== undefined && (args[4] === true || typeof referenceAction !== "string" || !uuid.test(referenceAction)))
         throw Error("参考创作已过期，请重新选择。");
@@ -810,7 +1195,7 @@ export function installProjects(
             (text) => emit("chat-delta", id, { text, turnId: turn.id }),
             (text) => emit("chat-thinking", id, { text, turnId: turn.id }),
             resolveReplyStyle(args[1]),
-            { creationMode, referenceAction, readOnly: args[4] === true, selection: editorSelection(args[3]), turnId: turn.id, signal: turn.abort.signal,
+            { creationMode, vocalTask, referenceAction, readOnly: args[4] === true, selection: editorSelection(args[3]), turnId: turn.id, signal: turn.abort.signal,
               isListeningActive: () => leases.has(id) || audioJobs.get(id)?.turnId !== undefined,
               onProgress: (event) => emit("chat-progress", id, { turnId: turn.id, event }) },
           ),
@@ -906,15 +1291,16 @@ export function installProjects(
       throw Error("无效快照操作");
     }
     if (op === "importSample" || op === "dropAudioSample" || op === "importAudio") {
-      const [track, position, rev, dropped] = args;
+      const [track, position, rev, dropped, input] = args;
       if ((typeof track !== "string" && !(op !== "importAudio" && track === null)) ||
           typeof position !== "number" || !Number.isFinite(position) || position < 0 ||
           (op === "importAudio" ? !Number.isSafeInteger(position) : position > 100000) || !Number.isSafeInteger(rev))
         throw Error("无效采样导入位置");
+      const options = op === "importAudio" ? undefined : checkedSampleImportOptions(input);
       const signal = sampleJobs.get(id)!.signal;
       if (signal.aborted) return null;
       let files = dropped;
-      if (op !== "dropAudioSample") {
+      if (op === "importAudio" || (op === "importSample" && dropped === undefined)) {
         const choice = await dialog.showOpenDialog(window()!, {
           properties: ["openFile", "multiSelections"],
           filters: [{ name: "采样", extensions: ["wav", "flac", "mp3", "ogg", "m4a", "aif", "aiff"] }],
@@ -933,7 +1319,7 @@ export function installProjects(
         try {
           const item = op === "importAudio"
             ? await task.importAudio(String(track), file, position, revision, signal)
-            : await task.importSample(track, file, position, revision, signal);
+            : await task.importSample(track, file, position, revision, signal, options);
           revision = item.revision;
           last = item;
           report("已导入");
@@ -1121,16 +1507,42 @@ export function installProjects(
       if (entry.bassMedia?.id === candidate) clearBassMedia(id, entry);
       return applied;
     }
+    if (op === "edit" && args[1] === "audio_envelope") {
+      const [track, action, envelope, revision, groupId] = args;
+      if (!isScopeIdentifier(track, 256) || typeof revision !== "number" || !Number.isSafeInteger(revision) ||
+          revision < 0 || groupId !== undefined || !isPlainObject(envelope) || Object.keys(envelope).some(key =>
+            !["region_id", "gain_db", "fade_in_samples", "fade_out_samples", "crossfade"].includes(key)))
+        throw Error("无效的音频包络编辑");
+      return task.edit(track, action, envelope, revision);
+    }
+    if (op === "edit" && args[1] === "vocal_patch") {
+      const [track, action, input, revision, groupId] = args;
+      if (args.length > 5 || groupId !== undefined || !isScopeIdentifier(track, 256) ||
+          typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0)
+        throw Error("invalid_vocal_patch");
+      return task.edit(track, action, await checkedVocalInput("vocalPatch", input), revision);
+    }
     if (
       op === "edit" &&
       typeof args[0] === "string" &&
-      ["apply", "undo", "redo"].includes(String(args[1])) &&
+      (args[1] === "apply" || args[1] === "undo" || args[1] === "redo") &&
       Array.isArray(args[2]) &&
       args[2].length <= 128 &&
       Number.isSafeInteger(args[3]) &&
       (args[4] === undefined || (args[1] !== "apply" && typeof args[4] === "string" && /^[a-f0-9]{64}$/.test(args[4])))
-    )
-      return task.edit(args[0], String(args[1]), args[2], Number(args[3]), args[4]);
+    ) {
+      const [track, action, steps, revision, groupId] = args;
+      if (action === "apply") {
+        for (const step of steps) {
+          if (step?.op !== "vocal_patch") continue;
+          if (args.length > 5 || !isScopeIdentifier(track, 256) || Number(revision) < 0) throw Error("invalid_vocal_patch");
+          const patch = await checkedVocalInput("vocalPatchStep", step);
+          if (patch.track_id !== undefined && patch.track_id !== track) throw Error("invalid_track_id");
+          if (patch.expected_revision !== undefined && patch.expected_revision !== revision) throw Error("stale_expected_revision");
+        }
+      }
+      return task.edit(track, action, steps, Number(revision), groupId);
+    }
     if (op === "bindDefaults") return task.bindDefaults();
     if (op === "sounds") return task.sounds();
     if (op === "soundPreviewPresets" && typeof args[0] === "string")
@@ -1182,6 +1594,7 @@ export function installProjects(
     if (op === "reopen") {
       if (entry.busyChat) throw Error("请先暂停当前对话");
       if (!task.getSyncState().diskReopenRequired) throw Error("当前工程无需核盘");
+      await disconnectRecording(id, entry);
       await task.reopen();
       changed(id);
       return;
@@ -1267,6 +1680,26 @@ export function installProjects(
       return task.addAudio(args[0]);
     if (op === "regions" && typeof args[0] === "string")
       return task.regions(args[0], args[1] === true);
+    if (op === "audioWaveformWindow")
+      return task.audioWaveformWindow(checkedWaveformWindow(args[0]));
+    if (op === "vocalDryPreview") {
+      if (args.length !== 1) throw Error(vocalInputErrors[op]);
+      return task.vocalDryPreview(await checkedVocalInput(op, args[0]));
+    }
+    if (op === "learnNoiseProfile") {
+      if (args.length !== 1 || !isLearnNoiseProfileRequest(args[0])) throw Error("无效的底噪采样范围");
+      return task.learnNoiseProfile(args[0]);
+    }
+    if (op === "exportVocalBundle") {
+      if (args.length !== 2) throw Error("无效的人声交付选项。");
+      const request = checkedVocalBundleRequest(args[0]);
+      const jobId = args[1] as string;
+      const signal = exportJobs.get(id + "/" + jobId)!.abort.signal;
+      if (signal.aborted) throw Error("导出已取消。");
+      const choice = await dialog.showOpenDialog(window()!, { properties: ["openDirectory", "createDirectory"] });
+      if (choice.canceled) return null;
+      return task.exportVocalBundle(request, choice.filePaths[0], signal, jobId);
+    }
     if (
       op === "exportFiles" &&
       typeof args[0] === "string" && [...audioPresets, "stems", "midi", "daw", "package", "markdown", "musicxml", "pdf"].includes(args[0]) &&
@@ -1403,6 +1836,223 @@ export function installProjects(
     return sender && event.sender === sender &&
       event.senderFrame === sender.mainFrame && event.senderFrame?.url === uiUrl;
   }
+  const watched = new WeakSet<Electron.WebContents>();
+  const recordingCleanup = new Set<Promise<void>>();
+  function trackCleanup(work: Promise<void>) {
+    recordingCleanup.add(work);
+    const done = () => recordingCleanup.delete(work);
+    void work.then(done, done);
+    return work;
+  }
+  function revokeGrant(id: string, state: RecordingState) {
+    state.grantedUntil = undefined;
+    // Electron may already have invalidated the WebContents on destroyed.
+    try { micGrants?.revoke(state.sender, id); }
+    catch (error) { if (!state.sender.isDestroyed?.()) throw error; }
+  }
+  async function discardStaged(id: string, state: RecordingState, staged: StagedTake) {
+    staged.discarding = true;
+    media.revoke(staged.take.previewUrl, id);
+    try {
+      await unlink(staged.path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+    state.takes.delete(staged.take.takeId);
+  }
+  function disconnectRecording(id: string, entry: Session) {
+    const state = entry.recording;
+    if (!state) return;
+    entry.recording = undefined;
+    state.abort.abort();
+    revokeGrant(id, state);
+    if (state.rendering) {
+      try { entry.task.cancelPreview(); } catch { /* The abort fence also prevents publication. */ }
+    }
+    if (state.backing) media.revoke(state.backing, id);
+    const pending = [];
+    if (state.writer) pending.push(state.writer.cancel());
+    for (const staged of state.takes.values()) {
+      // The queued commit owns cleanup until its outcome is known.
+      if (staged.committing) media.revoke(staged.take.previewUrl, id);
+      else pending.push(discardStaged(id, state, staged));
+    }
+    return trackCleanup(Promise.allSettled(pending).then(() => {}));
+  }
+  function disconnectSender(sender?: Electron.WebContents) {
+    for (const [id, entry] of sessions)
+      if (!sender || entry.recording?.sender === sender) disconnectRecording(id, entry);
+  }
+  function watchRecording(sender: Electron.WebContents) {
+    if (watched.has(sender)) return;
+    watched.add(sender);
+    const stop = () => disconnectSender(sender);
+    sender.on?.("destroyed", stop);
+    sender.on?.("render-process-gone", stop);
+    sender.on?.("will-navigate", stop);
+    sender.on?.("did-start-navigation", details => { if (details?.isMainFrame !== false) stop(); });
+  }
+  app.on?.("before-quit", () => disconnectSender());
+
+  const recordingArity = new Map([
+    ["requestMicGrant", 0], ["revokeMicGrant", 0], ["beginCapture", 1], ["writeCaptureChunk", 3],
+    ["finishCapture", 1], ["cancelCapture", 1], ["commitTake", 1], ["discardTake", 1], ["prepareBackingPreview", 1],
+  ]);
+  async function recordingOperation(event: IpcMainInvokeEvent, id: string, method: string, args: unknown[]) {
+    if (!trustedSender(event) || event.sender.isDestroyed?.() || typeof id !== "string" || !uuid.test(id))
+      throw Error("recording_forbidden");
+    if (recordingArity.get(method) !== args.length && !(method === "prepareBackingPreview" && !args.length))
+      throw Error(recordingArity.has(method) ? "recording_invalid_args" : "recording_forbidden");
+    // No acquire, task creation or replay on this channel.
+    const entry = sessions.get(id);
+    if (!entry || closing || deleted.has(id) || deleting.has(id)) throw Error("recording_inactive_task");
+    const sender = event.sender;
+    if (entry.recording && entry.recording.sender !== sender) throw Error("recording_forbidden");
+    watchRecording(sender);
+    const state: RecordingState = entry.recording ??= { sender, abort: new AbortController(), takes: new Map() };
+    entry.lastUsed = ++clock;
+    const active = (key: string) => key === id && !closing && !deleting.has(id) && !deleted.has(id) &&
+      sessions.get(id) === entry && entry.recording === state && !state.abort.signal.aborted;
+    const requireAvailable = () => {
+      if (!active(id)) throw Error("recording_inactive_task");
+      if (entry.busyChat || leases.has(id) || audioJobs.has(id) || mixJobs.has(id) || entry.task.getSyncState().pendingMix)
+        throw Error("recording_busy");
+    };
+    const writer = state.writer;
+    const [first, seq, pcm] = args;
+    switch (method) {
+      case "requestMicGrant": {
+        requireAvailable();
+        if ([...sessions.values()].some(s => s.recording?.writer)) throw Error("recording_busy");
+        if (state.takes.size >= 3) throw Error("recording_quota_exceeded");
+        const result = micGrants?.issue(event, id, active) ??
+          { granted: false, expiresAt: 0, reason: "mic_grant_denied" };
+        if (result.granted) {
+          for (const session of sessions.values())
+            if (session.recording) session.recording.grantedUntil = undefined;
+          state.grantedUntil = result.expiresAt;
+        }
+        return result;
+      }
+      case "revokeMicGrant":
+        return revokeGrant(id, state);
+      case "beginCapture": {
+        requireAvailable();
+        const options = checkedCapture(first);
+        if (writer) throw Error("recording_busy");
+        if (state.takes.size >= 3) throw Error("recording_quota_exceeded");
+        // Begin before getUserMedia. Chromium consumes the independent permission
+        // request in main.ts. A single click must not start a second writer.
+        if (!state.grantedUntil || Date.now() >= state.grantedUntil || !micGrants?.has(sender, id))
+          throw Error("mic_grant_required");
+        state.grantedUntil = undefined;
+        const capture = state.writer = new VocalWriter(options);
+        try { return await capture.start(entry.task); }
+        catch (error) {
+          if (state.writer === capture) {
+            state.writer = undefined;
+            revokeGrant(id, state);
+          }
+          await trackCleanup(capture.cancel());
+          throw error;
+        }
+      }
+      case "writeCaptureChunk":
+      case "finishCapture":
+      case "cancelCapture": {
+        if (!writer || writer.sessionId !== first) throw Error("recording_invalid_session");
+        if (method === "cancelCapture") {
+          state.writer = undefined;
+          revokeGrant(id, state);
+          return trackCleanup(writer.cancel());
+        }
+        // Validation throws synchronously without consuming seq. Only an actual
+        // failed disk write poisons the stream and tears down the session.
+        if (method === "writeCaptureChunk") return writer.write(seq, pcm).catch(async error => {
+          if (state.writer === writer) {
+            state.writer = undefined;
+            revokeGrant(id, state);
+          }
+          await trackCleanup(writer.cancel());
+          throw error;
+        });
+        const finished = writer.finish(audio => media.issueRecording(audio, id, "take").url);
+        revokeGrant(id, state);
+        try {
+          const staged = await finished;
+          if (!active(id) || state.writer !== writer) {
+            media.revoke(staged.take.previewUrl, id);
+            await rm(staged.path, { force: true });
+            throw Error("recording_cancelled");
+          }
+          state.takes.set(staged.take.takeId, staged);
+          return staged.take;
+        } catch (error) {
+          await trackCleanup(writer.cancel());
+          throw error;
+        } finally { if (state.writer === writer) state.writer = undefined; }
+      }
+      case "discardTake": {
+        if (typeof first !== "string") throw Error("recording_invalid_take");
+        const staged = state.takes.get(first);
+        if (!staged || staged.committing) throw Error("recording_invalid_take");
+        return trackCleanup(discardStaged(id, state, staged));
+      }
+      case "commitTake": {
+        requireAvailable();
+        const input = checkedCommit(first);
+        const staged = state.takes.get(input.takeId);
+        if (!staged || staged.committing || staged.discarding || staged.take.stagedToken !== input.stagedToken)
+          throw Error("recording_invalid_take");
+        staged.committing = true;
+        return enqueue(id, async () => {
+          try {
+            requireAvailable();
+            const receipt = await entry.task.commitRecording(input, path.basename(staged.path), staged.take, state.abort.signal);
+            state.takes.delete(input.takeId);
+            media.revoke(staged.take.previewUrl, id);
+            changed(id);
+            return receipt;
+          } catch (error) {
+            staged.committing = false;
+            if (!active(id)) {
+              await discardStaged(id, state, staged);
+            } else if ((error as { uncertain?: boolean }).uncertain) {
+              // Retain the token for an explicit discard of the staging path only.
+              staged.discarding = true;
+              media.revoke(staged.take.previewUrl, id);
+            }
+            throw error;
+          }
+        });
+      }
+      case "prepareBackingPreview": {
+        requireAvailable();
+        const options = checkedBacking(first);
+        if (state.rendering) throw Error("recording_busy");
+        state.rendering = true;
+        return enqueue(id, async () => {
+          requireAvailable();
+          const { bytes, durationSec, sampleRate } = await entry.task.backingPreview(options);
+          try {
+            if (!active(id)) throw Error("recording_cancelled");
+            const preview = media.issueRecording(bytes, id, "backing");
+            state.backing = preview.url;
+            return { ...preview, durationSec, sampleRate };
+          } finally { if (!(bytes instanceof Uint8Array)) bytes.release(); }
+        }).finally(() => { state.rendering = false; });
+      }
+      default: throw Error("recording_forbidden");
+    }
+  }
+  ipcMain.handle("desktop-recording", (event, taskId, methodName, ...args) =>
+    recordingOperation(event, taskId, methodName, args).catch(error => {
+      // Electron forwards the message. Never serialize OS paths, take names or internal details.
+      const message = error?.message;
+      if (typeof message === "string" && /^(?:recording_[a-z_]+|mic_grant_required|track_missing|stale_expected_revision|locked_scope(?:_violation)?|audio_[a-z_]+|history_budget_exceeded|json_budget_exceeded|invalid_audio_position|missing_dependency|render_cancelled|preview_busy)$/.test(message))
+        throw Error(message);
+      throw Error("recording_io_error");
+    }));
   ipcMain.handle("desktop:get-telemetry-enabled", async (event) => {
     if (!trustedSender(event) || closing) throw Error("无效匿名诊断设置请求");
     await preferenceReady;
@@ -1459,10 +2109,66 @@ export function installProjects(
       // Headless systems may report support without a usable notification service.
     }
   });
-  ipcMain.handle("desktop-project", async (event, id, op, ...args) => {
-    if (!trustedSender(event) || typeof id !== "string" || !uuid.test(id))
+  ipcMain.handle("desktop-project", async (event, id, op: unknown, ...args) => {
+    if (!trustedSender(event) || typeof id !== "string" || !uuid.test(id) || typeof op !== "string")
       throw new Error("无效任务");
     if (closing) throw Error("窗口已关闭");
+    if (recordingArity.has(op)) throw Error("recording_forbidden");
+    if (op === "cancelVocalPreview" || op === "cancelVocalAnalysis") {
+      if (args.length) throw Error("invalid_vocal_cancel");
+      cancelVocalJobs(id, op === "cancelVocalPreview");
+      return;
+    }
+    if (op === "previewVocal" || op === "vocalAnalyze" || op === "vocalQuery") {
+      const preview = op === "previewVocal";
+      const input: unknown = args[0];
+      const previewRequest = preview && isVocalCandidatePreviewRequest(input) ? input : undefined;
+      if (args.length !== 1 || preview && !previewRequest)
+        throw Error(preview ? "invalid_vocal_preview_window" : vocalInputErrors[op]);
+      const job = new AbortController();
+      const { signal } = job;
+      if (preview) {
+        cancelVocalJobs(id, true);
+        vocalPreviewJobs.set(id, job);
+      } else {
+        const jobs = vocalAnalysisJobs.get(id) ?? new Set<AbortController>();
+        jobs.add(job);
+        vocalAnalysisJobs.set(id, jobs);
+      }
+      try {
+        // Share task admission with other operations. The backend owns the
+        // project queue during rendering, where a new edit can cancel it.
+        const entry = await enqueue(id, () => {
+          signal.throwIfAborted();
+          if (deleted.has(id) || deleting.has(id)) throw Error("会话已关闭");
+          return acquire(id);
+        });
+        signal.throwIfAborted();
+        if (previewRequest) {
+          return await entry.task.previewVocal(previewRequest, bytes => {
+            signal.throwIfAborted();
+            if (closing || sessions.get(id) !== entry) throw Error("render_cancelled");
+            const url = vocalMedia.issue(bytes, id, undefined, false, true) as VocalCandidatePreviewResult["url"];
+            return { url, revoke: () => vocalMedia.revoke(url, id) };
+          }, signal);
+        }
+        if (op === "vocalAnalyze") {
+          const request = await checkedVocalInput(op, input);
+          signal.throwIfAborted();
+          return await entry.task.vocalAnalyze(request, signal);
+        }
+        const request = await checkedVocalInput("vocalQuery", input);
+        signal.throwIfAborted();
+        return await entry.task.vocalQuery(request, signal);
+      } catch (error) {
+        return reportProjectError(id, signal.aborted ? Error("render_cancelled") : error as Error, op);
+      } finally {
+        if (vocalPreviewJobs.get(id) === job) vocalPreviewJobs.delete(id);
+        const jobs = vocalAnalysisJobs.get(id);
+        jobs?.delete(job);
+        if (!jobs?.size) vocalAnalysisJobs.delete(id);
+      }
+    }
     if (["deleteThread", "resetChat", "reopen", "cancelChat", "cancelReferencePreview", "selectReferenceBundle",
          "readReference", "readReferenceRange", "extractReference", "generateReferenceSkillDraft"].includes(op) ||
         op === "chat" && args[4] === true || op === "command" && args[1] === true) cancelGuidance(id);
@@ -1599,6 +2305,10 @@ export function installProjects(
     if (op === "cancelReferencePreview" || op === "cancelAmtSetup") return;
     if (op === "deleteThread") {
       deleting.add(id);
+      cancelVocalJobs(id, true);
+      cancelVocalJobs(id, false);
+      const entry = sessions.get(id);
+      if (entry) disconnectRecording(id, entry);
       mixJobs.get(id)?.abort();
       automatic.delete(id);
       leases.get(id)?.cancel();
@@ -1652,10 +2362,11 @@ export function installProjects(
       chatTurns.set(id, turns);
     }
     let exportKey: string | undefined;
-    if (op === "exportFiles") {
-      args[4] ??= randomUUID();
-      if (typeof args[4] !== "string" || !uuid.test(args[4])) throw Error("无效导出任务");
-      exportKey = id + "/" + args[4];
+    if (op === "exportFiles" || op === "exportVocalBundle") {
+      const jobIndex = op === "exportVocalBundle" ? 1 : 4;
+      const jobId = args[jobIndex] ??= randomUUID();
+      if (typeof jobId !== "string" || !uuid.test(jobId)) throw Error("无效导出任务");
+      exportKey = id + "/" + jobId;
       if (exportJobs.has(exportKey)) throw Error("导出任务已存在");
     }
     const samples = ["importSample", "importAudio", "dropAudioSample"].includes(op);
@@ -1675,6 +2386,7 @@ export function installProjects(
       }
       if (op === "deleteThread") {
         await closeSession(id);
+        await Promise.allSettled(recordingCleanup);
         await rm(await folders.directory(id), {
           recursive: true,
           force: true,
@@ -1682,7 +2394,7 @@ export function installProjects(
         deleted.add(id);
         return;
       }
-      const value = await run(id, op, args, turn).catch(error => reportConflict(id, error));
+      const value = await run(id, op, args, turn).catch(error => reportProjectError(id, error, op));
       if (
         [
           "command",
@@ -1696,7 +2408,9 @@ export function installProjects(
           "mix",
           "sendLevel",
           "mixerEdit",
+          "learnNoiseProfile",
           "applyMix",
+          "applyVocalCandidate",
           "clearSolo",
           "addAudio",
           "importAudio",
@@ -1723,7 +2437,7 @@ export function installProjects(
     if (samples) return work.finally(() => { sampleJobs.delete(id); });
     if (referenceJob) return work.finally(() => { referenceJobs.delete(id); });
     // Electron serializes rejected Errors without their custom fields.
-    if (["restoreVersion", "optimizeMix", "applyMix", "mixerEdit", "mix", "edit", "renameProject", "sendLevel", "clearSolo", "pan", "gain"].includes(op)) {
+    if (["restoreVersion", "optimizeMix", "applyMix", "mixerEdit", "learnNoiseProfile", "mix", "edit", "renameProject", "sendLevel", "clearSolo", "pan", "gain"].includes(op)) {
       return work.catch(error => {
         if (!["locked_scope", "locked_scope_violation"].includes(error?.code) || !error.details) throw error;
         return { error_code: error.code, details: error.details };
@@ -1746,6 +2460,7 @@ export function installProjects(
   });
   async function shutdown() {
     closing = true;
+    disconnectSender();
     telemetry.dispose();
     for (const job of styleJobs.values()) job.abort();
     for (const job of mixJobs.values()) job.abort();
@@ -1754,6 +2469,8 @@ export function installProjects(
     for (const job of exportJobs.values()) job.abort.abort();
     for (const job of sampleJobs.values()) job.abort();
     for (const job of referenceJobs.values()) job.abort();
+    for (const id of vocalPreviewJobs.keys()) cancelVocalJobs(id, true);
+    for (const id of vocalAnalysisJobs.keys()) cancelVocalJobs(id, false);
     for (const turns of chatTurns.values()) for (const turn of turns.values()) turn.abort.abort();
     for (const { task } of sessions.values()) {
       task.cancelPreview();
@@ -1770,6 +2487,7 @@ export function installProjects(
       await Promise.allSettled([...leases.values()].map(job => job.work));
       await Promise.allSettled([...audioJobs.values()].map(job => job.work));
       await Promise.allSettled(queues.values());
+      await Promise.allSettled(recordingCleanup);
       await Promise.allSettled([...sessions.keys()].map(closeSession));
     } finally { clearTimeout(force); }
   }

@@ -1,26 +1,32 @@
 use super::*;
+use crate::dsp::effects::DelayLine as Delay;
 use crate::dsp::routing::Graph;
 
 type Frame = [f32; 2];
-struct Delay {
-    buf: Vec<Frame>,
-    pos: usize,
+
+// Ok(None) is silence. Err(()) is synthesized, unverified or mixed-source
+// audio. Only a single verified digest may select a learned profile.
+fn merge_digests<'a>(left: Option<&'a str>, right: Option<&'a str>) -> Result<Option<&'a str>, ()> {
+    if left.zip(right).is_some_and(|(a, b)| a != b) {
+        Err(())
+    } else {
+        Ok(left.or(right))
+    }
 }
-impl Delay {
-    fn new(len: usize) -> Self {
-        Self {
-            buf: vec![[0.; 2]; len],
-            pos: 0,
-        }
+
+fn track_digest(track: &Track) -> Result<Option<&str>, ()> {
+    if track.sound_binding.is_some() {
+        return Err(());
     }
-    fn step(&mut self, x: Frame) -> Frame {
-        if self.buf.is_empty() {
-            return x;
+    // Eligibility is track-wide. Stream preparation verifies each contributing
+    // source against its project digest before any samples reach the chain.
+    track.audio_regions.iter().try_fold(None, |digest, a| {
+        if has_source_digest(a) {
+            merge_digests(digest, Some(a.sha256.as_str()))
+        } else {
+            Err(())
         }
-        let y = std::mem::replace(&mut self.buf[self.pos], x);
-        self.pos = (self.pos + 1) % self.buf.len();
-        y
-    }
+    })
 }
 struct State {
     block: Vec<Frame>,
@@ -48,6 +54,7 @@ impl Mixer {
         tracks: &mut [TrackRender<'_>],
         export: Option<std::ops::Range<usize>>,
     ) -> Self {
+        let mut digests = vec![Ok(None); g.nodes.len()];
         let states = g
             .nodes
             .iter()
@@ -64,7 +71,23 @@ impl Mixer {
                     if let Some(i) = track {
                         tracks[i].node = Some(idx);
                     }
-                    let mut chain = effects::Chain::build(&n.effects, p.sample_rate, true);
+                    digests[idx] = if let Some(i) = n.track {
+                        track_digest(&p.tracks[i])
+                    } else {
+                        n.inputs.iter().try_fold(None, |digest, &(src, _)| {
+                            merge_digests(digest, digests[src]?)
+                        })
+                    };
+                    let profile = digests[idx].ok().flatten().and_then(|digest| {
+                        let id = n.effects.iter().find_map(|e| e.profile_id.as_ref())?;
+                        p.master.noise_profiles.get(id).map(|p| (p, digest))
+                    });
+                    let mut chain = effects::Chain::build_with_profile(
+                        &n.effects,
+                        p.sample_rate,
+                        true,
+                        profile,
+                    );
                     if let Some(window) = export.as_ref().filter(|_| n.on_audio_path) {
                         chain.meter_export(
                             window.start + n.arrival,
@@ -79,7 +102,9 @@ impl Mixer {
                         key_delays: n
                             .keys
                             .iter()
-                            .map(|&(slot, s)| Delay::new(n.key_delay(slot, &g.nodes[s])))
+                            .map(|&(slot, s)| {
+                                Delay::new(n.key_delay(slot, &g.nodes[s], p.sample_rate))
+                            })
                             .collect(),
                         detectors: n
                             .keys
@@ -137,6 +162,11 @@ impl Mixer {
             if state.track.is_some() {
                 // Feed silence while draining PDC, including synth release.
                 block[end.saturating_sub(pos).min(len)..].fill([0.; 2]);
+                if self.graph.pre_insert {
+                    // Clip envelopes and vocal synthesis are already in the
+                    // source block. Bypass trim, inserts, fader and limiter.
+                    continue;
+                }
                 if n.arrival != 0 {
                     for x in &mut *block {
                         *x = state.raw.step(*x);
@@ -164,8 +194,12 @@ impl Mixer {
                 .zip(&mut state.key_delays)
                 .zip(&mut state.detectors)
             {
-                let input = &prev[src].as_ref().unwrap().block;
-                for (y, &x) in detector.block[..len].iter_mut().zip(input) {
+                let Some(input) = &prev[src] else {
+                    // Excluded source. Keep the external detector bound to silence.
+                    detector.block[..len].fill([0.; 2]);
+                    continue;
+                };
+                for (y, &x) in detector.block[..len].iter_mut().zip(&input.block) {
                     *y = delay.step(x);
                 }
             }
@@ -174,13 +208,13 @@ impl Mixer {
                 tracks[id].fader(
                     p,
                     pos,
-                    n.arrival + effects::insert_latency(&n.effects),
+                    n.arrival + effects::insert_latency(&n.effects, p.sample_rate),
                     block,
                 );
             } else if n.mix.mute {
                 block.fill([0.; 2]);
             } else if n.fader.automation.is_some() {
-                let delay = n.arrival + effects::insert_latency(&n.effects);
+                let delay = n.arrival + effects::insert_latency(&n.effects, p.sample_rate);
                 for (j, sample) in block.iter_mut().enumerate() {
                     let gain = n.fader.at(p, (pos + j).saturating_sub(delay));
                     sample[0] *= (1. - n.mix.pan.max(0.)) as f32 * gain;

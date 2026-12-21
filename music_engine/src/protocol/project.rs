@@ -1,7 +1,10 @@
 //! Declarative project normalization is shared by JSONL and the stateless CLI.
 use super::effect;
 use crate::{
-    dsp::{audio_io, effects::Effect},
+    dsp::{
+        audio_io,
+        effects::{is_vocal_effect, Effect},
+    },
     model::*,
     sound::{self, Catalog},
 };
@@ -42,13 +45,23 @@ fn output_bus(value: &Value, modern: bool) -> Res<Option<String>> {
 // Declarative inserts accept partial overrides and expand them to full defaults.
 fn chain(v: &Value, modern: bool, strict: bool) -> Res<Vec<Effect>> {
     let entries = v.as_array().ok_or("invalid_effects")?;
-    if !modern && entries.iter().any(|e| e.get("spatial_mode").is_some()) {
+    if !modern
+        && entries.iter().any(|e| {
+            e.get("spatial_mode").is_some()
+                || e.get("profile_id").is_some()
+                || e["effect_id"].as_str().is_some_and(is_vocal_effect)
+        })
+    {
         return err("effect_requires_schema_2");
     }
     entries
         .iter()
         .map(|e| {
-            if strict || e.get("spatial_mode").is_some() {
+            if strict
+                || e.get("spatial_mode").is_some()
+                || e.get("profile_id").is_some()
+                || e["effect_id"].as_str().is_some_and(is_vocal_effect)
+            {
                 Effect::insert_value(e)
             } else {
                 Effect::from_value(e)
@@ -73,6 +86,13 @@ pub fn dump(p: &Project) -> Value {
         })
         .collect();
     let mut out = json!({"schema_version":p.schema_version,"name":p.name,"sample_rate":p.sample_rate,"timeline":p.timeline,"master":p.master,"tracks":tracks});
+    if let Some(profiles) = out["master"]
+        .as_object_mut()
+        .unwrap()
+        .remove("noise_profiles")
+    {
+        out["noise_profiles"] = profiles;
+    }
     if let Some(version) = &p.minimum_app_version {
         out["minimum_app_version"] = json!(version);
     }
@@ -135,11 +155,18 @@ pub fn apply(
         return err("invalid_project_mode");
     }
     let version = schema(input.get("schema_version"), &old.schema_version)?;
+    // A merge keeps the destination schema. Neither side can opt a 1.0
+    // document into Schema 2 audio support by supplying a different version.
+    let allow_envelopes = version == "2.0" && (mode == "replace" || old.schema_version == "2.0");
+    if !allow_envelopes {
+        check_legacy_vocal_fx(input)?;
+    }
     allowed(
         input,
         &[
             "schema_version",
             "mix_buses",
+            "noise_profiles",
             "name",
             "sample_rate",
             "timeline",
@@ -166,11 +193,21 @@ pub fn apply(
         p.revision = old.revision;
         p
     };
+    let mut sources = audio_io::stream::StreamCache::default();
     if mode == "replace" {
         p.schema_version = version;
     }
     if mode == "merge" {
         effect::check_replacements(old, input, &input["mix_buses"])?;
+    }
+    let root_profiles = input.get("noise_profiles");
+    let native_profiles = input["master"].get("noise_profiles");
+    if root_profiles.is_some() && native_profiles.is_some() {
+        return err("invalid_noise_profiles");
+    }
+    if let Some(profiles) = root_profiles.or(native_profiles) {
+        p.master.noise_profiles =
+            read_noise_profiles(profiles).map_err(|_| "invalid_noise_profiles")?;
     }
     if let Some(slots) = input.get("mix_buses") {
         if p.schema_version != "2.0" {
@@ -200,7 +237,25 @@ pub fn apply(
         p.name = string(input, "name")?.into();
     }
     if input.get("sample_rate").is_some() {
-        p.sample_rate = integer(input, "sample_rate", 192000, "invalid_sample_rate")? as u32;
+        let rate = request_sample_rate(input)?;
+        if mode == "merge" && p.sample_rate != rate {
+            let old_rate = p.sample_rate;
+            let replaced_tracks: HashSet<_> = input["tracks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|t| t.get("audio_regions").is_some())
+                .filter_map(|t| t["track_id"].as_str())
+                .collect();
+            for track in p
+                .tracks
+                .iter_mut()
+                .filter(|t| !replaced_tracks.contains(t.track_id.as_str()))
+            {
+                retime_audio_regions(&mut track.audio_regions, old_rate, rate, &mut sources)?;
+            }
+        }
+        p.sample_rate = rate;
     }
     if let Some(v) = input.get("timeline") {
         let mut timeline = serde_json::to_value(&p.timeline).unwrap();
@@ -216,7 +271,9 @@ pub fn apply(
     }
     if let Some(v) = input.get("master") {
         let mut v = v.clone();
-        let fx = v.as_object_mut().ok_or("invalid_mix")?.remove("effects");
+        let fields = v.as_object_mut().ok_or("invalid_mix")?;
+        let fx = fields.remove("effects");
+        fields.remove("noise_profiles");
         p.master.mix = mix(&v, &p.master.mix)?;
         if let Some(fx) = fx {
             p.master.effects = chain(&fx, p.schema_version == "2.0", false)?;
@@ -418,6 +475,9 @@ pub fn apply(
             if let Some(regions) = v.get("audio_regions") {
                 let mut parsed = vec![];
                 for r in regions.as_array().ok_or("invalid_audio_regions")? {
+                    if !allow_envelopes {
+                        AudioRegion::check_legacy_fields(r)?;
+                    }
                     let mut r = r.clone();
                     if r.get("source_path").is_none() {
                         let previous = old
@@ -438,7 +498,12 @@ pub fn apply(
                     }
                     let a: AudioRegion =
                         serde_json::from_value(r).map_err(|_| "invalid_audio_regions")?;
-                    audio_io::verify(&a)?;
+                    a.validate_envelope(allow_envelopes)?;
+                    if a.vocal_edit.is_some() {
+                        verify_vocal_source(&a, &mut sources)?;
+                    } else {
+                        audio_io::verify(&a)?;
+                    }
                     parsed.push(a);
                 }
                 t.audio_regions = parsed;
@@ -461,7 +526,7 @@ pub fn apply(
         .max()
         .unwrap_or(0)
         .saturating_add(1)
-        .max(p.next_track_seq);
+        .max(old.next_track_seq);
     p.next_region_seq = p
         .tracks
         .iter()
@@ -474,7 +539,7 @@ pub fn apply(
         .max()
         .unwrap_or(0)
         .saturating_add(1)
-        .max(p.next_region_seq);
+        .max(old.next_region_seq);
     if let Some(pack) = input.get("sound_pack") {
         catalog.apply_pack(&mut p, pack)?;
     }
@@ -526,6 +591,41 @@ pub fn apply(
     }
     p.validate()?;
     Ok(p)
+}
+
+pub(super) fn request_sample_rate(q: &Value) -> Res<u32> {
+    let rate = integer(q, "sample_rate", 192000, "invalid_sample_rate")? as u32;
+    if rate < 8000 {
+        return err("invalid_sample_rate");
+    }
+    Ok(rate)
+}
+
+pub(super) fn retime_audio_regions(
+    regions: &mut [AudioRegion],
+    from: u32,
+    to: u32,
+    sources: &mut audio_io::stream::StreamCache,
+) -> Res<()> {
+    for region in regions {
+        if region.vocal_edit.is_some() {
+            verify_vocal_source(region, sources)?;
+        }
+        clips::retime_audio_region(region, from, to)?;
+    }
+    Ok(())
+}
+
+fn verify_vocal_source(
+    region: &AudioRegion,
+    sources: &mut audio_io::stream::StreamCache,
+) -> Res<()> {
+    let edit = region.vocal_edit.as_ref().unwrap();
+    if edit.base_sample_rate != region.source_sample_rate {
+        return err("invalid_vocal_sample_rate");
+    }
+    sources.open(Path::new(&region.source_path), Some(region))?;
+    edit.validate(Some(region.source_frames))
 }
 pub fn load(path: &Path, c: &mut Catalog) -> Res<Project> {
     let canonical = path.canonicalize().map_err(|_| "project_read_failed")?;
@@ -603,6 +703,7 @@ fn patch_bus(
                 "parameters",
                 "bypassed",
                 "spatial_mode",
+                "profile_id",
                 "slot",
             ],
         )?;

@@ -7,6 +7,12 @@ Integration 是工作台与音频引擎之间的 TypeScript 服务。它管理�
 - 在本目录执行 `npm ci`、`npm run build`。随后可用 `node build/packages/mcp-server/index.js` 启动服务，`HME_BINARY` 可指定已构建的引擎。
 - 终端工作流见[手册的参考曲与终端命令](../docs/USER_MANUAL.md#参考曲与终端命令)。跨层接口规范见[共享契约](../contracts/README.md)。
 
+## 人声修音与混音
+
+人声制作沿用 MCP v2 的 10 个核心工具和工作台的 20 份内置技能。`music_analyze(mode="vocal_notes")` 提供只读分页音符分析，`music_inspect(view="vocal_edits")` 查看已有修音设置。修音改动通过 `music_revise(action="vocal_patch")` 写入隔离候选，`music_audition_render(action="preview_vocal")` 提供本地 A/B 试听。候选须由用户确认，采纳前检查全曲及完整自然尾音，真峰值须严格低于 −0.3 dBTP。
+
+人声与伴奏的 AI 混音使用 `mixOnly`，可调整电平、效果、路由等混音参数，音高和时序由修音候选处理。人声分析、修音、降噪、去齿音、混音和渲染由 [Rust 音频引擎](../music_engine/README.md#vocal-production)用经典 DSP 在本机执行，无需本地神经网络。操作见[人声录制与精修](../docs/USER_MANUAL.md#人声录制与精修)。
+
 ### Optional specialist AMT checkpoints
 
 The worker runs `Beat This!` (`beat_this/final0.ckpt`) for beat/downbeat tracking (supporting `2/4`, `3/4`, `4/4`, `6/8` and outlier-aware fermata segmentation so stable pulses can still populate empty-project `tempo_map` and `timing_basis`), tries ByteDance Piano for `source_mode: "solo_piano"` and isolated piano stems (with restrained isolated high-register overtone micro-spike filtering), and ADTOF-pytorch for isolated drum stems. Protocol v2 reports the backend that produced each specialist track. Basic Pitch (with bounded monophonic pitch bend) and DSP drum onsets remain the default fallbacks.

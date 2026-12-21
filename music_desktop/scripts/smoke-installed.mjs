@@ -1,6 +1,6 @@
 // Run via xvfb-run on headless Linux. The target executable may be outside the checkout.
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
+import { execFile, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { createReadStream } from "node:fs";
@@ -62,9 +62,14 @@ async function verifyRuntime() {
     : path.resolve(path.dirname(exe), "resources/runtime");
   const manifest = JSON.parse(await readFile(path.join(runtime, "runtime-manifest.json"), "utf8"));
   const suffix = process.platform === "win32" ? ".exe" : "";
-  const required = new Set(["music-engine" + suffix, "FluidR3_GM.sf2", "FluidR3.txt",
+  const engine = "music-engine" + suffix;
+  const required = new Set([engine, "FluidR3_GM.sf2", "FluidR3.txt",
     "mcp.mjs", "session.mjs", "pi-worker.mjs", "ptc-worker.mjs", "open_sound_index.json"]);
-  if (!seed) required.add("tide-letter.mproj.json");
+  // The frozen upgrade seed predates WORLD and the bundled example.
+  if (!seed) {
+    required.add("WORLD-LICENSE.txt");
+    required.add("tide-letter.mproj.json");
+  }
   if (process.platform === "win32")
     assert.equal(manifest.decoder_provider, "bundled", "Windows package must include its audio decoder");
   if (manifest.decoder_provider === "bundled") {
@@ -100,13 +105,34 @@ async function verifyRuntime() {
     }
   }
   console.log("PASS: installed runtime assets match the package manifest.");
+  const opts = { env, windowsHide: true, timeout: 20000 };
+  if (!seed) {
+    const request = { op: "discover", request_id: "installed-discover" };
+    const { error, status, signal, stdout, stderr } = spawnSync(path.join(runtime, engine), [], {
+      ...opts,
+      cwd: profile,
+      env: { ...env, HME_FLUIDR3_GM_SF2: path.join(runtime, "FluidR3_GM.sf2") },
+      encoding: "utf8",
+      input: JSON.stringify(request) + "\n",
+    });
+    if (error) throw new Error(`Installed ${engine} could not run discover: ${error.message}`, { cause: error });
+    assert.equal(status, 0, `Installed ${engine} discover exited with ${status ?? signal}: ${stderr.trim()}`);
+    assert.equal(stderr.trim(), "", `Installed ${engine} discover wrote to stderr`);
+    const response = JSON.parse(stdout);
+    assert.equal(response.status, "succeeded", stdout);
+    assert.equal(response.request_id, request.request_id);
+    const audio = response.result.capabilities.find(cap =>
+      cap.capability_id === "engine.audio.import" && cap.availability === "available");
+    for (const capability of ["world_vocal_v1", "vocal_preview_v1"])
+      assert.equal(audio?.[capability], true, `Installed ${engine} discover is missing ${capability}`);
+    console.log("PASS: installed music-engine launches and discover reports WORLD and vocal preview capabilities.");
+  }
   if (manifest.decoder_provider !== "bundled") return;
 
   const exec = promisify(execFile);
   const ffmpeg = path.join(runtime, "decoders", "ffmpeg" + suffix);
   const ffprobe = path.join(runtime, "decoders", "ffprobe" + suffix);
   const sample = path.join(profile, upgrade ? "decoder-upgrade.mp3" : "decoder.mp3");
-  const opts = { env, windowsHide: true, timeout: 20000 };
   await exec(ffmpeg, ["-nostdin", "-hide_banner", "-threads", "1", "-filter_threads", "1", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.25",
     "-c:a", "libmp3lame", sample], opts);
   const { stdout } = await exec(ffprobe, ["-v", "error", "-show_entries", "stream=codec_name",

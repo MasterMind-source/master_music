@@ -2,8 +2,12 @@
 export { hostArguments, prepareMixArguments } from "../music_integration/mix-wire.ts";
 export type { CapabilityRequest } from "./packages/integration-port/src/index.ts";
 export { McpCapabilityPort, StdioMcpClient } from "./packages/integration-port/src/mcp-client.ts";
-export { MusicInvariantsMemory, type MusicInvariantsSnapshot } from "./packages/music-domain/src/music-memory.ts";
-export { COMPOSITION_GUIDANCE, ARRANGEMENT_GUIDANCE } from "./packages/music-domain/src/composition-guidance.ts";
+export {
+  MusicInvariantsMemory, readVocalReceipt, type MusicInvariantsSnapshot, type VocalReceipt, type VocalEditsReadState, type VocalNotesReadState,
+} from "./packages/music-domain/src/music-memory.ts";
+export {
+  COMPOSITION_GUIDANCE, ARRANGEMENT_GUIDANCE, VOCAL_MIX_GUIDANCE, vocalMixGuidanceFor, VOCAL_GUIDANCE, vocalGuidanceFor,
+} from "./packages/music-domain/src/composition-guidance.ts";
 export { SECTION_REUSE_GUIDANCE } from "./packages/music-domain/src/section-planner.ts";
 export { ExecutionBudgetTracker, type ExecutionBudgetLimits } from "./packages/runtime-core/src/budget.ts";
 export { RunLedger, type Correlation, type LedgerEvent } from "./packages/runtime-core/src/run-ledger.ts";
@@ -14,6 +18,7 @@ export { isWorkspaceRelativePath } from "./packages/runtime-core/src/local-playe
 export { WorkbenchCommands, WORKBENCH_COMMANDS, AUDIO_READING_GUIDANCE } from "./packages/pi-core/src/workbench-commands.ts";
 export { createCandidateSession, createProjectSession } from "./packages/pi-core/src/project-session.ts";
 export { groupLocks } from "./packages/pi-core/src/lock-guard.ts";
+export { vocalReadback } from "./packages/pi-core/src/phrase-readback.ts";
 export { groupMemory, needsRecovery, restoredMusicMemory } from "./packages/pi-core/src/memory-sync.ts";
 export {
   buildFullSongContextGuidance, capabilityResultBody, createMusicToolExecutor,

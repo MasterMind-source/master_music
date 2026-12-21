@@ -41,6 +41,10 @@ fn options(
 }
 pub fn run(args: &[String]) -> Res<Value> {
     match args.first().map(String::as_str) {
+        Some("publish-vocal-bundle") if args.len() == 3 => {
+            state::publish_vocal_bundle(Path::new(&args[1]), Path::new(&args[2]))?;
+            Ok(json!({"published":true}))
+        }
         Some("library-import") if args.len() == 4 => {
             let meta: Value = serde_json::from_str(&args[3]).map_err(|_| "invalid_input")?;
             Catalog::new()?.import_managed(&args[1], &state::absolute(Path::new(&args[2]))?, &meta)
@@ -120,5 +124,93 @@ pub fn run(args: &[String]) -> Res<Value> {
             }
         }
         _ => err("invalid_cli_arguments"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn publish_vocal_bundle_validates_parents_and_manifest() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path();
+        let staging = parent.join(".master-vocal-export-staging");
+        let manifest = staging.join("manifest.json");
+        let output = parent.join("delivery");
+        let child = parent.join("child");
+        fs::create_dir(&child).unwrap();
+        fs::create_dir(&staging).unwrap();
+        fs::write(&manifest, b"{}").unwrap();
+        let publish = |from: &Path, to: &Path| {
+            run(&[
+                "publish-vocal-bundle".into(),
+                from.to_str().unwrap().into(),
+                to.to_str().unwrap().into(),
+            ])
+        };
+        let parent_with_traversal = child.join("..");
+        for (from, to) in [
+            (
+                parent_with_traversal.join(staging.file_name().unwrap()),
+                output.clone(),
+            ),
+            (staging.clone(), parent_with_traversal.join("delivery")),
+            (staging.clone(), child.join("delivery")),
+        ] {
+            assert_eq!(publish(&from, &to).unwrap_err(), "invalid_output_dir");
+        }
+        fs::remove_file(&manifest).unwrap();
+        fs::create_dir(&manifest).unwrap();
+        assert_eq!(
+            publish(&staging, &output).unwrap_err(),
+            "invalid_output_dir"
+        );
+        fs::remove_dir(&manifest).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let other_file = parent.join("regular.json");
+            fs::write(&other_file, b"{}").unwrap();
+            symlink(&other_file, &manifest).unwrap();
+            assert_eq!(
+                publish(&staging, &output).unwrap_err(),
+                "invalid_output_dir"
+            );
+            fs::remove_file(&manifest).unwrap();
+
+            let staging_link = parent.join(".master-vocal-export-link");
+            symlink(&staging, &staging_link).unwrap();
+            fs::write(&manifest, b"{}").unwrap();
+            assert_eq!(
+                publish(&staging_link, &output).unwrap_err(),
+                "invalid_output_dir"
+            );
+
+            let media = parent.join("media");
+            fs::create_dir(&media).unwrap();
+            let media_staging = media.join(staging.file_name().unwrap());
+            fs::create_dir(&media_staging).unwrap();
+            fs::write(media_staging.join("manifest.json"), b"{}").unwrap();
+            let media_alias = parent.join("alias");
+            symlink(&media, &media_alias).unwrap();
+            assert_eq!(
+                publish(
+                    &media_alias.join(staging.file_name().unwrap()),
+                    &media_alias.join("delivery")
+                )
+                .unwrap_err(),
+                "invalid_protected_output"
+            );
+        }
+
+        fs::write(&manifest, b"{}").unwrap();
+        assert_eq!(
+            publish(&staging, &output).unwrap(),
+            json!({"published":true})
+        );
+        assert_eq!(fs::read(output.join("manifest.json")).unwrap(), b"{}");
     }
 }

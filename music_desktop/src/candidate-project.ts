@@ -1,13 +1,17 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
-import { open, rm } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { open, readFile, realpath, rm } from "node:fs/promises";
+import { dirname, join, sep } from "node:path";
 import {
   McpCapabilityPort, type StdioMcpClient, MusicInvariantsMemory, type MusicInvariantsSnapshot,
   createCandidateSession, groupMemory, groupLocks, capabilityResultBody, hostArguments,
+  isReadOnlyMusicTool, isWorkspaceRelativePath, normalizeBatchSteps,
 } from "../../music_agent_core/index.ts";
+import { CheckpointStore } from "../../music_integration/index.ts";
 import { mixerSnapshot } from "./mix-evidence.ts";
-import type { HistoryGroups, LockConflict, Summary } from "./desktop-types.ts";
+import { isVocalCandidatePreviewRequest, type HistoryGroups, type LockConflict, type Summary,
+  type VocalCandidatePreviewRequest, type VocalCandidatePreviewResult } from "./desktop-types.ts";
+import type { PreviewFile } from "./preview-file.ts";
 import { runProgram } from "./ptc.ts";
 import { readJson, writeJsonAtomic } from "./context-manager.ts";
 
@@ -27,6 +31,11 @@ type Pending = {
   group_id: string;
   action: Action;
   previous_digest: string;
+  previousVersion?: {
+    project: string;
+    revision: number;
+    arrangement: Awaited<ReturnType<CheckpointStore["arrangement"]>>;
+  };
   mix_only?: boolean;
   listenRun?: string;
   mixEvent?: AppliedMix;
@@ -45,7 +54,14 @@ type Candidate = ReturnType<typeof createCandidateSession> & {
   sessionId: string;
   correctionPending?: Error;
   mixOnly: boolean;
+  vocalRetune: boolean;
+  hasMixWrite?: boolean;
+  vocalPreview?: { generation: number; revision: number; revoke: (() => void)[] };
   phase: "ACTIVE" | "COMMITTING" | "COMMITTED" | "ABORTED" | "UNCERTAIN";
+};
+export type VocalPreviewPublisher = (audio: PreviewFile) => {
+  url: VocalCandidatePreviewResult["url"];
+  revoke: () => void;
 };
 type Host = {
   taskId: string;
@@ -82,10 +98,62 @@ function hash(data: unknown) {
   );
   return createHash("sha256").update(canonical).digest("hex");
 }
+export const PEAK_LIMIT_DBTP = -0.3;
+export type PeakGate = {
+  true_peak_dbtp: number | null;
+  limit_dbtp: number;
+  tail_truncated: boolean;
+  non_finite: boolean;
+  reason: string;
+  candidate_state?: "ABORTED";
+};
+
 export function projectError(code: string, details?: unknown) {
+  if (code === "true_peak_rejected") {
+    // The adapter may wrap the engine error in IntegrationError.details.
+    const data = (details as Body | undefined)?.details ?? details as Body | undefined;
+    const peak = data?.true_peak_dbtp;
+    const gate: PeakGate = {
+      true_peak_dbtp: Number.isFinite(peak) ? peak : null, limit_dbtp: PEAK_LIMIT_DBTP,
+      tail_truncated: data?.tail_truncated === true, non_finite: data?.non_finite === true,
+      reason: data?.reason ?? "missing_true_peak",
+      ...(data?.candidate_state === "ABORTED" && { candidate_state: "ABORTED" }),
+    };
+    return Object.assign(Error(code), { code, error_code: code, details: gate });
+  }
   return (code === "locked_scope" || code === "locked_scope_violation") && details
     ? Object.assign(Error(code), { code, details: details as LockConflict })
     : Error(code);
+}
+
+// Chat has already flattened batch aliases. At the writer boundary accept
+// only that canonical form, including when invoked outside the original turn.
+function assertMixCall(name: string, args: Body, depth = 0): void {
+  const denied = () => Object.assign(Error("mix_tool_forbidden"), { code: "mix_tool_forbidden" });
+  if (depth > 32 || !args || typeof args !== "object" || Array.isArray(args)) throw denied();
+  if (name === "music_inspect" && isReadOnlyMusicTool(name, args)) return;
+  if (name === "music_batch") {
+    if (!Array.isArray(args.steps) || !args.steps.length) throw denied();
+    for (const step of args.steps) {
+      if (!step || typeof step.op !== "string" ||
+          ["name", "tool", "tool_name", "arguments", "args", "params", "input"].some(k => Object.hasOwn(step, k)))
+        throw denied();
+      assertMixCall(step.op, step, depth + 1);
+    }
+    return;
+  }
+  if (name !== "music_mix" || !["update", "apply_style_mix", "mix_composite", "effect_attach",
+    "effect_set", "effect_remove", "effect_query"].includes(args.action ?? "update")) throw denied();
+  for (const row of [args, ...(Array.isArray(args.tracks) ? args.tracks : [])]) {
+    if (["notes", "pitch", "pitch_bend", "cc", "clips", "audio_regions", "steps"].some(k => row?.[k] !== undefined) ||
+        Array.isArray(row?.automation) && row.automation.some((lane: Body) =>
+          !["gain_db", "pan"].includes(lane?.parameter ?? lane?.target))) throw denied();
+  }
+}
+
+function writesMix(name: string, args: Body): boolean {
+  if (name === "music_batch") return normalizeBatchSteps(args.steps).some(step => writesMix(String(step.op), step));
+  return name === "music_mix" && args.action !== "effect_query";
 }
 
 const preflightErrors = new Set([
@@ -131,17 +199,31 @@ export function projectTransactions(host: Host) {
     closed = false;
   let last: Body | undefined;
   let mixFrozen = false;
+  let vocalJob: { id: string; abort: AbortController } | undefined;
+  function cancelVocalPreview(id?: string) {
+    if (vocalJob && (id === undefined || vocalJob.id === id))
+      vocalJob.abort.abort(Error("render_cancelled"));
+  }
+  function revokeVocalPreviews(candidate: Candidate) {
+    for (const revoke of candidate.vocalPreview?.revoke.splice(0) ?? []) revoke();
+  }
   function writable() {
     if (closed) throw Error("task_closed");
     if (mixFrozen || memory.snapshot().recovery_required) throw Error("recovery_required");
   }
-  function dropDisconnected() {
+  function disconnected() {
     const child = host.client().process;
-    if (!child?.stdin.writable || child.exitCode !== null || child.signalCode !== null) drop();
+    return !child?.stdin.writable || child.exitCode !== null || child.signalCode !== null;
   }
-  function active(id: string) {
+  function dropDisconnected() {
+    if (disconnected()) drop();
+  }
+  function active(id: string, discardDisconnected = true) {
     writable();
-    dropDisconnected();
+    if (disconnected()) {
+      if (discardDisconnected) drop();
+      throw Error("invalid_txn_id");
+    }
     if (!current || current.phase !== "ACTIVE" || current.txn_id !== id || current.generation !== host.generation())
       throw Error("invalid_txn_id");
     return current;
@@ -149,6 +231,8 @@ export function projectTransactions(host: Host) {
   function drop() {
     if (current?.phase === "ACTIVE") {
       const id = current.txn_id;
+      cancelVocalPreview(id);
+      revokeVocalPreviews(current);
       current.phase = "ABORTED";
       current.session.dispose();
       current = undefined;
@@ -160,10 +244,12 @@ export function projectTransactions(host: Host) {
     operation_id: string,
     name = "music_inspect",
     args: Body = { view: "summary", include_notes: false },
+    requestSignal?: AbortSignal,
   ) {
     // A checked commit includes the full export deadline plus the receipt.
     const deadline = meta.verify_true_peak_before_commit || meta.transaction === "txn_preview_render" ? 130_000 : undefined;
-    const signal = meta.transaction === "txn_abort" || meta.transaction === "txn_commit" ? undefined : mixTurn.getStore();
+    const signal = meta.transaction === "txn_abort" || meta.transaction === "txn_commit" ?
+      undefined : requestSignal ?? mixTurn.getStore();
     return context.run(meta, () => host.client().invokeMcpTool(name, { ...args, operation_id }, signal, deadline));
   }
   async function inspect() {
@@ -183,6 +269,48 @@ export function projectTransactions(host: Host) {
     drop();
     await send({ transaction: "txn_abort", txn_id, candidate_revision }, randomUUID()).catch(() => undefined);
   }
+  const checkpoints = new CheckpointStore(directory);
+  async function projectDirectory() {
+    const ref = await readFile(join(directory, "desktop-project-ref"), "utf8");
+    if (!isWorkspaceRelativePath(ref)) throw Error("invalid_project_ref");
+    const dir = await realpath(join(directory, ref));
+    if (!dir.startsWith(directory + sep)) throw Error("invalid_project_ref");
+    return dir;
+  }
+  // Keep the exact old bytes in the synced intent. Even reading the version
+  // index can repair it on disk, so defer the lookup until commit is confirmed.
+  async function stageVersion(state: Body) {
+    const project = await readFile(join(await projectDirectory(), "project.mproj.json"), "utf8");
+    const disk = JSON.parse(project);
+    if (disk.revision !== state.engine_revision) throw Error("stale_expected_revision");
+    if (!disk.tracks.length && disk.name === "我的创作" && disk.revision <= 1) return;
+    return { project, revision: state.project_revision, arrangement: await checkpoints.arrangement(disk.session_id) };
+  }
+  async function archivePrevious(p: Pending) {
+    if (!p.previousVersion) return;
+    const { project, revision, arrangement } = p.previousVersion;
+    const dir = await projectDirectory();
+    const disk = JSON.parse(project);
+    const live = await readJson(join(dir, "project.mproj.json")) as Body | undefined;
+    if (disk.session_id !== live?.session_id || disk.revision !== p.engine_revision || !matches(p, live?.commit_identity))
+      throw Error("group_disk_mismatch");
+    const bytes = Buffer.from(project);
+    const digest = createHash("sha256").update(bytes).digest("hex");
+    const versions = () => checkpoints.versions(disk.session_id, dir);
+    // Reconciliation may retry after either archive has already succeeded.
+    if ((await versions()).some(v => v.valid && v.engineRevision === disk.revision && v.digest === digest)) return;
+    const tracks = disk.tracks.map((track: Body) => ({
+      track_id: track.track_id, name: track.name, kind: track.kind, sound_binding: track.sound_binding,
+      note_count: track.notes.length + (track.clips ?? []).reduce((n: number, c: Body) => n + c.notes.length, 0),
+      clip_count: track.clips?.length,
+    }));
+    const saved = await checkpoints.archive(dir, bytes, {
+      session_id: disk.session_id, revision, schema_version: disk.schema_version, dirty: disk.dirty, name: disk.name,
+      timeline: { ...disk.timeline, sample_rate: disk.sample_rate }, tracks,
+    }, "手动编辑", { kind: "manual-edit", engineRevision: disk.revision, memory: p.before, arrangement });
+    if (!(await versions()).some(v => v.checkpoint_id === saved.checkpoint_id && v.valid))
+      throw Error("版本快照校验失败");
+  }
   async function publish(p: Pending, state: Body, applied: boolean) {
     if (p.mix_only) {
       // Only the engine receipt is durable. Nothing from the turn (including
@@ -198,6 +326,7 @@ export function projectTransactions(host: Host) {
         if (process.platform !== "win32") await sync(directory);
         // Keep the intent until the confirmed revision is archived. Reconciliation
         // can finish this step after a lost reply without replaying the commit.
+        await archivePrevious(p);
         await host.archiveVersion("mix", state.revision);
       }
       await rm(journal);
@@ -214,8 +343,10 @@ export function projectTransactions(host: Host) {
     await sync(memoryFile);
     if (process.platform !== "win32") await sync(directory);
     memory.adoptGroup(next);
-    if (applied && !state.commit_identity.no_op && p.listenRun !== undefined)
+    if (applied && !state.commit_identity.no_op && p.listenRun !== undefined) {
+      await archivePrevious(p);
       await host.archiveVersion("listen", state.revision, p.listenRun);
+    }
     await rm(journal);
     host.changed();
   }
@@ -282,7 +413,8 @@ export function projectTransactions(host: Host) {
       after,
     };
     if (!p.previous_digest) throw Error("project_digest_missing");
-    const locked_tracks = groupLocks(p.before, p.after);
+    const locked_tracks = groupLocks(p.before, p.after, candidate?.vocalRetune ? candidate.vocalLocks.staged : undefined);
+    if (p.mix_only || p.listenRun !== undefined) p.previousVersion = await stageVersion(state);
     let sent = false,
       rejected = false;
     try {
@@ -293,11 +425,16 @@ export function projectTransactions(host: Host) {
         await rm(journal);
         throw Error(closed ? "task_closed" : "turn_cancelled");
       }
-      if (candidate) candidate.phase = "COMMITTING";
+      if (candidate) {
+        cancelVocalPreview(candidate.txn_id);
+        revokeVocalPreviews(candidate);
+        candidate.phase = "COMMITTING";
+      }
       sent = true;
       const result = candidate
         ? await send(
-            { transaction: "txn_commit", txn_id: id, candidate_revision: candidate.candidate_revision, locked_tracks, verify_true_peak_before_commit },
+            { transaction: "txn_commit", txn_id: id, candidate_revision: candidate.candidate_revision, locked_tracks,
+              ...(candidate.mixOnly && { mix_only: true }), verify_true_peak_before_commit },
             p.operation_id,
           )
         : await send({ locked_tracks, history_group: id }, p.operation_id, "music_arrange", {
@@ -360,19 +497,21 @@ export function projectTransactions(host: Host) {
   }
 
   const api = {
-    beginCandidate: () =>
+    beginCandidate: (vocal?: { expectedRevision: number }) =>
       enqueue(async () => {
         writable();
         dropDisconnected();
         if (current) throw Error("transaction_busy");
         const state = await inspect();
         if (state.undoable_transaction_group !== true) throw Error("candidate_unavailable");
-        const result = await send({ transaction: "txn_begin" }, randomUUID());
-        if (!result.txn_id || result.state !== "ACTIVE") throw Error(result.error_code ?? "candidate_unavailable");
         const mixOnly = !!mixTurn.getStore();
+        if (vocal && mixOnly) throw Error("candidate_operation_forbidden");
+        if (vocal && state.revision !== vocal.expectedRevision) throw Error("stale_expected_revision");
+        const result = await send({ transaction: "txn_begin", ...(mixOnly && { mix_only: true }) }, randomUUID());
+        if (!result.txn_id || result.state !== "ACTIVE") throw Error(result.error_code ?? "candidate_unavailable");
         const view = createCandidateSession(new McpCapabilityPort(host.client()), memory, mixOnly);
         current = {
-          ...view, mixOnly,
+          ...view, mixOnly, vocalRetune: !!vocal,
           txn_id: result.txn_id,
           candidate_revision: 0,
           generation: host.generation(),
@@ -389,8 +528,10 @@ export function projectTransactions(host: Host) {
         }
         return result;
       }),
-    candidateCall: (id: string, tool: string, input: Body, signal?: AbortSignal) =>
-      enqueue(async () => {
+    candidateCall: (id: string, tool: string, input: Body, signal?: AbortSignal) => {
+      if (!signal?.aborted && (tool === "music_program" || !isReadOnlyMusicTool(tool, input ?? {})))
+        cancelVocalPreview(id);
+      return enqueue(async () => {
         const c = active(id);
         const validate = (args: Body) => {
           if (!args || typeof args !== "object" || Array.isArray(args)) throw Error("invalid_arguments");
@@ -403,6 +544,7 @@ export function projectTransactions(host: Host) {
           signal?.throwIfAborted();
           input = hostArguments(input, c.sessionId);
           validate(input);
+          if (c.mixOnly) assertMixCall(tool, input);
           const key = input.operation_id;
           if (key !== undefined && (typeof key !== "string" || !key)) throw Error("invalid_operation_id");
           const call = key ?? ++c.sequence;
@@ -412,6 +554,14 @@ export function projectTransactions(host: Host) {
             signal?.throwIfAborted();
             args = hostArguments(args, c.sessionId);
             validate(args);
+            const vocalPatch = name === "music_revise" && args.action === "vocal_patch";
+            if (vocalPatch && (!c.vocalRetune || c.mixOnly))
+              throw Error("vocal_candidate_required");
+            if (c.vocalRetune && !vocalPatch && !(
+              name === "music_inspect" && ["summary", "vocal_edits"].includes(args.view) ||
+              name === "music_analyze" && args.mode === "vocal_notes" ||
+              name === "music_audition_render" && args.action === "preview_vocal"
+            )) throw Error("vocal_candidate_tool_forbidden");
             const op = hash([taskId, c.generation, c.revision, c.engine, id, call, step++]);
             const before = c.candidate_revision;
             const result = await context.run({ candidate: c }, () =>
@@ -446,10 +596,15 @@ export function projectTransactions(host: Host) {
               }
               if (code === "candidate_retry_exhausted")
                 throw Object.assign(Error(code), { code, details, field_path: details?.field_path });
+              if (c.vocalRetune && (code === "stale_vocal_analysis" || !vocalPatch) &&
+                  !c.memory.snapshot().recovery_required && result.status !== "uncertain") return body;
               throw projectError(code, body.details);
             }
             active(id);
-            if (c.candidate_revision > before) c.correctionPending = undefined;
+            if (c.candidate_revision > before) {
+              c.correctionPending = undefined;
+              if (writesMix(name, args)) c.hasMixWrite = true;
+            }
             return body;
           };
           const signature = key && hash([tool, input]);
@@ -473,20 +628,27 @@ export function projectTransactions(host: Host) {
           await discard();
           throw error;
         }
-      }),
-    abortCandidate: (id: string) =>
-      enqueue(async () => {
+      });
+    },
+    abortCandidate: (id: string) => {
+      cancelVocalPreview(id);
+      return enqueue(async () => {
         writable();
         if (last?.group_id === id) return last;
         active(id);
         await discard();
         return { state: "ABORTED", txn_id: id };
-      }),
-    commitCandidate: (id: string, signal?: AbortSignal, options?: { listenRun?: string; verify_true_peak_before_commit?: boolean; mixEvent?: AppliedMix; candidate_revision?: number }) =>
-      enqueue(async () => {
+      });
+    },
+    commitCandidate: (id: string, signal?: AbortSignal, options?: { listenRun?: string; verify_true_peak_before_commit?: boolean; mixEvent?: AppliedMix; candidate_revision?: number; acceptVocalRetune?: true }) => {
+      if (!signal?.aborted) cancelVocalPreview(id);
+      return enqueue(async () => {
         writable();
         if (last?.group_id === id) return last;
         const c = active(id);
+        if (c.vocalRetune !== (options?.acceptVocalRetune === true) ||
+            c.vocalRetune && (options?.verify_true_peak_before_commit !== true || options.candidate_revision === undefined))
+          throw Error("vocal_candidate_accept_required");
         if (options?.candidate_revision !== undefined && options.candidate_revision !== c.candidate_revision)
           throw Error("stale_candidate_revision");
         try {
@@ -495,10 +657,10 @@ export function projectTransactions(host: Host) {
           const state = await inspect();
           if (state.revision !== c.revision || state.engine_revision !== c.engine)
             throw Error("stale_expected_revision");
-          if (c.mixOnly || options?.listenRun !== undefined) await host.preserveVersion();
           if (!c.mixOnly)
             return await coordinate("commit", id, state, c.memory.snapshot(), c, signal,
-              options?.verify_true_peak_before_commit, undefined, options?.listenRun);
+              c.hasMixWrite || options?.listenRun !== undefined || options?.verify_true_peak_before_commit,
+              undefined, options?.listenRun);
           // Keep a complete, revision-fenced fallback in case the confirmed commit
           // is followed by a lost connection. Read both views under the writer.
           const staged = await send({ candidate: c, mix_snapshot: true }, randomUUID());
@@ -516,12 +678,17 @@ export function projectTransactions(host: Host) {
           c.session.dispose();
           current = undefined;
         }
-      }),
+      });
+    },
   };
   return {
     api,
+    isVocalCandidateActive: (id: string, revision: number) =>
+      current?.vocalRetune === true && current.phase === "ACTIVE" && current.txn_id === id &&
+      current.candidate_revision === revision && current.generation === host.generation() && !disconnected(),
     stagedMix: (id: string) => enqueue(async () => {
       const c = active(id);
+      if (!c.mixOnly) throw Error("mix_tool_forbidden");
       if (c.correctionPending) throw c.correctionPending;
       const state = await send({ candidate: c, mix_snapshot: true }, randomUUID());
       if (state.error_code) throw Error(state.error_code);
@@ -530,14 +697,91 @@ export function projectTransactions(host: Host) {
     previewMix: <T>(id: string, revision: number, window: { start_beat: number; end_beat: number } | undefined,
       receive: (result: Body) => Promise<T>) => enqueue(async () => {
       const c = active(id);
-      if (!c.mixOnly || revision !== c.candidate_revision) throw Error("stale_candidate_revision");
-      const result = await send({ transaction: "txn_preview_render", txn_id: id,
-        candidate_revision: revision, ...window }, randomUUID());
+      if (!c.mixOnly) throw Error("mix_tool_forbidden");
+      if (revision !== c.candidate_revision) throw Error("stale_candidate_revision");
+      if (window && (Object.keys(window).some(k => k !== "start_beat" && k !== "end_beat") ||
+          !Number.isFinite(window.start_beat) || !Number.isFinite(window.end_beat) ||
+          window.start_beat < 0 || window.end_beat <= window.start_beat)) throw Error("invalid_range");
+      const result = await send({ transaction: "txn_preview_render", txn_id: id, mix_only: true,
+        candidate_revision: revision, ...(window && { start_beat: window.start_beat, end_beat: window.end_beat }) }, randomUUID());
       if (result.error_code) throw Error(result.error_code);
-      if (result.state !== "ACTIVE" || result.txn_id !== id || result.candidate_revision !== revision)
+      if (result.state !== "ACTIVE" || result.txn_id !== id || result.candidate_revision !== revision ||
+          (result.preview_kind !== undefined && result.preview_kind !== "mix"))
         throw Error("invalid_preview_binding");
       return receive(result);
     }),
+    async previewVocal(request: VocalCandidatePreviewRequest,
+      readAudio: (artifact: string, digest: string, signal: AbortSignal) => Promise<PreviewFile>,
+      publish: VocalPreviewPublisher, caller?: AbortSignal): Promise<VocalCandidatePreviewResult> {
+      if (!isVocalCandidatePreviewRequest(request)) throw Error("invalid_vocal_preview_window");
+      if (caller?.aborted) throw Error("render_cancelled");
+      const { txn_id, candidate_revision, ...window } = request;
+      cancelVocalPreview();
+      const job = { id: txn_id, abort: new AbortController() };
+      vocalJob = job;
+      const signal = caller ? AbortSignal.any([caller, job.abort.signal]) : job.abort.signal;
+      try {
+        return await enqueue(async () => {
+          signal.throwIfAborted();
+          const c = active(txn_id, false);
+          if (c.mixOnly) throw Error("candidate_operation_forbidden");
+          if (c.candidate_revision !== candidate_revision) throw Error("stale_candidate_revision");
+          const result = await send({ ...window, transaction: "txn_preview_render", preview_kind: "vocal",
+            txn_id, candidate_revision }, randomUUID(), undefined, undefined, signal);
+          signal.throwIfAborted();
+          if (result.error_code) throw projectError(result.error_code, result.details);
+          const { state, artifact, preview_kind, preview_generation, preview_digest, audio_digest, sample_rate,
+            start_samples, end_samples, content_samples, tail_samples, base_revision, project_revision,
+            engine_revision, bypass_vocal_edit } = result;
+          const previous = c.vocalPreview;
+          const minimumGeneration = previous ? previous.generation + Number(previous.revision < candidate_revision) : 1;
+          const digest = (value: unknown) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+          if (state !== "ACTIVE" || preview_kind !== "vocal" ||
+              result.txn_id !== txn_id || result.candidate_revision !== candidate_revision ||
+              base_revision !== c.revision || project_revision !== c.revision || engine_revision !== c.engine ||
+              !Number.isSafeInteger(preview_generation) || preview_generation < minimumGeneration ||
+              typeof artifact !== "string" || !artifact.startsWith(`preview-vocal-${preview_generation}-`) ||
+              !/^[\w.-]+\.wav$/.test(artifact) || !digest(preview_digest) || !digest(audio_digest) ||
+              !Number.isSafeInteger(sample_rate) || sample_rate <= 0 ||
+              !Number.isSafeInteger(start_samples) || !Number.isSafeInteger(end_samples) ||
+              start_samples < 0 || end_samples <= start_samples ||
+              content_samples !== end_samples - start_samples || tail_samples !== 0 ||
+              bypass_vocal_edit !== (window.bypass_vocal_edit ?? false))
+            throw Error("invalid_preview_binding");
+          if ("start_sample" in window && (start_samples !== window.start_sample || end_samples !== window.end_sample) ||
+              "start_samples" in window && (start_samples !== window.start_samples || end_samples !== window.end_samples))
+            throw Error("invalid_preview_binding");
+          const audio = await readAudio(artifact, audio_digest, signal);
+          try {
+            signal.throwIfAborted();
+            if (active(txn_id, false) !== c || c.candidate_revision !== candidate_revision)
+              throw Error("stale_candidate_revision");
+            if (!previous || previous.generation !== preview_generation) {
+              revokeVocalPreviews(c);
+              c.vocalPreview = { generation: preview_generation, revision: candidate_revision, revoke: [] };
+            }
+            const { url, revoke } = publish(audio);
+            // Keep the two most recent successful auditions for original/retuned A/B.
+            const previews = c.vocalPreview!.revoke;
+            previews.push(revoke);
+            if (previews.length > 2) previews.shift()?.();
+            return { state, url, txn_id, candidate_revision, base_revision, project_revision, engine_revision,
+              sample_rate, start_samples, end_samples, content_samples, tail_samples, preview_kind,
+              preview_generation, preview_digest, audio_digest, bypass_vocal_edit };
+          } finally {
+            audio.release();
+          }
+        });
+      } catch (error) {
+        if (signal.aborted) throw Error("render_cancelled");
+        if (error instanceof Error && error.message === "MCP request deadline exceeded: tools/call")
+          throw Error("vocal_preview_timeout");
+        throw error;
+      } finally {
+        if (vocalJob === job) vocalJob = undefined;
+      }
+    },
+    cancelVocalPreview: () => cancelVocalPreview(),
     runMix: <T>(signal: AbortSignal, work: () => Promise<T>) => mixTurn.run(signal, work),
     mixFrozen: () => mixFrozen,
     assertRestorable() {
@@ -561,15 +805,18 @@ export function projectTransactions(host: Host) {
     drop,
     close() {
       closed = true;
+      cancelVocalPreview();
       drop();
     },
     binding(): Body {
       const route = context.getStore();
       const live = memory.snapshot();
-      const target = route?.candidate ? active(route.candidate.txn_id).memory.snapshot() : live;
+      const candidate = route?.candidate ? active(route.candidate.txn_id) : undefined;
+      const target = candidate?.memory.snapshot() ?? live;
+      const checked = candidate?.vocalRetune ? candidate.vocalLocks.current : undefined;
       const locks = {
-        ...(live.locked_scopes.length && { locked_tracks: groupLocks(live, target) }),
-        ...(mixTurn.getStore() && { mix_only: true }),
+        ...(live.locked_scopes.length && { locked_tracks: groupLocks(live, target, checked) }),
+        ...((mixTurn.getStore() || route?.candidate?.mixOnly) && { mix_only: true }),
         ...(route?.mix_snapshot && { mix_snapshot: true }),
       };
       if (!route?.candidate) return { ...locks, ...route };
@@ -583,8 +830,11 @@ export function projectTransactions(host: Host) {
         for (const key of groups.keys()) if (!retained.has(key)) groups.delete(key);
       }
       const c = context.getStore()?.candidate;
-      if (c && Number.isSafeInteger(event.candidate_revision))
-        c.candidate_revision = Math.max(c.candidate_revision, event.candidate_revision);
+      if (c && Number.isSafeInteger(event.candidate_revision) && event.candidate_revision > c.candidate_revision) {
+        cancelVocalPreview(c.txn_id);
+        revokeVocalPreviews(c);
+        c.candidate_revision = event.candidate_revision;
+      }
     },
   };
 }

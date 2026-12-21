@@ -108,6 +108,63 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(summary["env"][platform.upper() + "_ID"],
                              "${{ steps." + platform + ".outputs.artifact-id }}")
 
+    def test_ci_checks_cxx17_before_building_all_four_packages(self):
+        root = Path(__file__).resolve().parents[1]
+        ci = yaml.load((root / ".github/workflows/ci.yml").read_text(), Loader=yaml.BaseLoader)["jobs"]
+        ubuntu = [step.get("run", "") for step in ci["checks"]["steps"]]
+        ubuntu_preflight = ubuntu.index("node scripts/setup.mjs --check-cxx")
+        self.assertEqual(ci["checks"]["env"]["CXX"], "g++")
+        self.assertTrue(any("apt-get install" in run and "g++" in run for run in ubuntu[:ubuntu_preflight]))
+        self.assertLess(ubuntu_preflight, next(i for i, run in enumerate(ubuntu) if "cargo build" in run))
+
+        fedora = [step.get("run", "") for step in ci["fedora"]["steps"]]
+        rpm_build = next(i for i, run in enumerate(fedora) if "npm run setup" in run)
+        self.assertEqual(ci["fedora"]["env"]["CXX"], "g++")
+        self.assertTrue(any("dnf install" in run and "gcc-c++" in run for run in fedora[:rpm_build]))
+        self.assertIn("rpm -K --nosignature", fedora[rpm_build])
+        self.assertIn("rpm -qpl", fedora[rpm_build])
+        self.assertIn("music-engine WORLD-LICENSE.txt runtime-manifest.json", fedora[rpm_build])
+
+        native = ci["native-desktop"]["steps"]
+        macos = next(step for step in native if "npm run setup" in step.get("run", ""))
+        self.assertEqual(macos["if"], "runner.os == 'macOS'")
+        self.assertEqual(macos["env"]["CXX"], "clang++")
+        windows = next(step for step in native if "scripts/setup.ps1 -Package" in step.get("run", ""))
+        self.assertEqual(windows["if"], "runner.os == 'Windows'")
+        self.assertLess(windows["run"].index("scripts/setup.ps1 -CheckCxx"),
+                        windows["run"].index("scripts/setup.ps1 -Package"))
+
+        setup = (root / "scripts/setup.mjs").read_text("utf-8")
+        self.assertIn('"-std=c++17", "-fsyntax-only"', setup)
+        self.assertRegex(setup, r'checkCxx\(cargoEnv\);[\s\S]*?run\("cargo", \["build"')
+        powershell = (root / "scripts/setup.ps1").read_text("utf-8")
+        self.assertIn("Microsoft.VisualStudio.Component.VC.Tools.x86.x64", powershell)
+        self.assertIn("/std:c++17 /Zs", powershell)
+
+    def test_world_notice_is_hashed_and_required_in_installed_runtime(self):
+        scripts = Path(__file__).resolve().parents[1] / "music_desktop/scripts"
+        resources = (scripts / "resources.mjs").read_text("utf-8")
+        self.assertIn('const worldLicense = "WORLD-LICENSE.txt";', resources)
+        self.assertRegex(resources, r'await copyFile\(path\.resolve\(root, "\.\./music_engine/vendor/world/LICENSE\.txt"\),\s*'
+                                    r'path\.join\(out, worldLicense\)\);')
+        assets, manifest = resources.split('path.join(out, "runtime-manifest.json")')
+        names = assets.split("for (const name of [", 1)[1].split("\n]) {", 1)[0]
+        self.assertIn("worldLicense,", names.split())
+        self.assertIn('bytes: bytes.length,', assets)
+        self.assertIn('sha256: createHash("sha256").update(bytes).digest("hex")', assets)
+        self.assertRegex(manifest, r'\bassets,')
+
+        smoke = (scripts / "smoke-installed.mjs").read_text("utf-8")
+        self.assertIn('path.join(runtime, "runtime-manifest.json")', smoke)
+        self.assertIn('required.add("WORLD-LICENSE.txt");', smoke)
+        self.assertIn("for (const entry of manifest.assets)", smoke)
+        self.assertIn("assert.equal((await stat(asset)).size, entry.bytes, entry.name);", smoke)
+        self.assertIn('assert.equal(digest.digest("hex"), entry.sha256, entry.name);', smoke)
+        self.assertIn('assert.deepEqual([...required], [], "missing assets in installed runtime");', smoke)
+        self.assertIn('op: "discover"', smoke)
+        self.assertIn("spawnSync(path.join(runtime, engine)", smoke)
+        self.assertIn('"world_vocal_v1", "vocal_preview_v1"', smoke)
+
     def test_tag_and_manual_workflows_enforce_their_release_gates(self):
         workflows = Path(__file__).resolve().parents[1] / ".github/workflows"
         publish, tag = [yaml.load((workflows / name).read_text(), Loader=yaml.BaseLoader)

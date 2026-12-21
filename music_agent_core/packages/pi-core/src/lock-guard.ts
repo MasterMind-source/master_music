@@ -1,18 +1,28 @@
 import { isDeepStrictEqual } from "node:util";
+import { z } from "zod";
+import { barAt, barBeat, beatSeconds, secondsBeat } from "../../../../music_integration/transport.ts";
 import { projectIndependentOperation } from "../../integration-port/src/audio-operation.ts";
 import { activeGlueRoles, type LockedMusicScope, MusicInvariantsMemory } from "../../music-domain/src/music-memory.ts";
 import { normalizeBatchSteps } from "./context-optimizer.ts";
 
-/** Resolve role locks against both sides. An unresolved role cannot prove a safe restore. */
+// The desktop's whole-track toggle spans the full supported bar domain.
+const wholeTrack = (lock: LockedMusicScope) => lock.start_bar <= 0 && lock.end_bar >= 512;
+export type CheckedVocalLocks = Map<string, readonly LockedMusicScope[]>;
+export type CandidateVocalLocks = { current?: CheckedVocalLocks; staged: CheckedVocalLocks };
+
+/** Resolve role locks against both sides. Only omit the exact scopes checked
+ * against a vocal candidate. Locks added before acceptance still apply. */
 export function groupLocks(live: ReturnType<MusicInvariantsMemory["snapshot"]>,
-    target: ReturnType<MusicInvariantsMemory["snapshot"]>): string[] {
+    target: ReturnType<MusicInvariantsMemory["snapshot"]>, checked?: CheckedVocalLocks): string[] {
   const ids = new Set<string>();
-  for (const {target: name} of live.locked_scopes) {
+  for (const lock of live.locked_scopes) {
+    const name = lock.target;
+    const disjoint = (id: string) => !wholeTrack(lock) && checked?.get(id)?.some(scope => isDeepStrictEqual(scope, lock));
     const matches = [live, target].flatMap(side =>
       [...Object.entries(side.track_roles), ...Object.entries(side.role_map ?? {})]
         .filter(([id, role]) => id === name || role.toLowerCase() === name.toLowerCase()).map(([id]) => id));
-    if (name === "all" || !matches.length) ids.add("all");
-    for (const id of matches) ids.add(id);
+    if (name === "all" || (!matches.length && !disjoint(name))) ids.add("all");
+    for (const id of matches) if (!disjoint(id)) ids.add(id);
   }
   return [...ids].sort();
 }
@@ -197,7 +207,15 @@ export function isMixMutation(name: string, input: Record<string, unknown>): boo
   return ["music_mix", "music_mix_update", "mix_update", "mix_set", "effect_set", "effect_attach", "effect_remove"].includes(name);
 }
 
+function isRenameOnly(input: Record<string, unknown>): boolean {
+  return input.action === "desktop_edit" && input.edit_action === "apply" &&
+    Array.isArray(input.edit_steps) && input.edit_steps.length > 0 &&
+    input.edit_steps.every(step => step?.op === "track_rename" && step.destination_track_id === undefined);
+}
+
 export function needsRouting(name: string, input: Record<string, unknown>): boolean {
+  if (name === "music_revise" && input.action === "vocal_patch") return false;
+  if (name === "music_arrange" && isRenameOnly(input)) return false;
   return isMixMutation(name, input) || ["music_revise", "music_midi_edit", "music_midi_range_replace",
     "midi_edit", "midi_range_replace", "music_bind_sound"].includes(name) ||
     name === "music_sound" && ["bind", "pack_apply"].includes(String(input.action)) ||
@@ -286,12 +304,174 @@ function conflictDetails(locks: readonly LockedMusicScope[], id: string, direct:
     { conflict_kind: "sidechain", locked_track_ids };
 }
 
+const sampleIndex = z.number().int().nonnegative();
+const frameRange = z.object({ start_frame: sampleIndex, end_frame: sampleIndex })
+  .refine(range => range.start_frame < range.end_frame);
+const vocalOverride = frameRange.safeExtend({ gain_db: z.number().optional() });
+const localVocalSet = z.object({
+  op: z.literal("set"),
+  note_overrides: z.array(vocalOverride).max(2048).optional(),
+  remove_note_overrides: z.array(frameRange).max(2048).optional(),
+}).strict();
+const tempo = z.number().min(1).max(1000);
+const meter = z.object({
+  numerator: sampleIndex.min(1).max(64),
+  denominator: sampleIndex.refine(value => [1, 2, 4, 8, 16, 32, 64].includes(value)),
+});
+const mapBeat = z.number().min(0).max(Number.MAX_SAFE_INTEGER);
+const orderedMap = (points: { beat: number }[]) => points.every((point, i) =>
+  i === 0 ? point.beat === 0 : point.beat > points[i - 1]!.beat);
+const vocalTimeline = meter.extend({
+  sample_rate: sampleIndex.min(1), bpm: tempo,
+  tempo_map: z.array(z.object({ beat: mapBeat, bpm: tempo, curve: z.enum(["step", "linear"]).optional() })).refine(orderedMap).optional(),
+  meter_map: z.array(meter.extend({ beat: mapBeat })).refine(orderedMap).optional(),
+});
+const vocalGeometry = z.object({
+  source_frames: sampleIndex.min(1), source_sample_rate: sampleIndex.min(8000).max(192000),
+  position_samples: sampleIndex, offset_samples: sampleIndex, length_samples: sampleIndex.min(1),
+  has_split_context: z.literal(false),
+  vocal_edit: z.object({
+    algorithm_version: z.literal(1), base_sample_rate: sampleIndex,
+    scale_root: sampleIndex.max(11).optional(), scale_mode: z.string().optional(),
+    strength: z.number().min(0).max(1), stability: z.number().min(0).max(1), vibrato_preserve: z.number().min(0).max(1),
+    note_overrides: z.array(vocalOverride).max(2048).optional(),
+    warp_anchors: z.array(z.object({ src_frame: sampleIndex, dst_frame: sampleIndex })).max(2048).optional(),
+    split_frames: z.array(sampleIndex).optional(), merge_ranges: z.array(frameRange).optional(),
+  }),
+});
+
+export function isLocalVocalPatch(params: Record<string, unknown>): boolean {
+  const set = localVocalSet.safeParse(params.patch).data;
+  return !!(set?.note_overrides?.length || set?.remove_note_overrides?.length);
+}
+
+function vocalLockMapping(params: Record<string, unknown>, trusted: Record<string, unknown>, snap: ReturnType<MusicInvariantsMemory["snapshot"]>) {
+  const digest = params.expected_source_sha256 ?? params.source_sha256;
+  const revision = params.expected_revision;
+  if (!snap.session_id || !sampleIndex.safeParse(revision).success || snap.revision !== revision ||
+      params.session_id !== snap.session_id || trusted.view !== "vocal_edits" || trusted.revision !== revision ||
+      trusted.project_revision !== revision || !sampleIndex.safeParse(trusted.candidate_revision).success ||
+      !sampleIndex.safeParse(trusted.engine_revision).success ||
+      (trusted.session_id !== undefined && trusted.session_id !== snap.session_id) ||
+      (params.expected_source_sha256 !== undefined && params.source_sha256 !== undefined &&
+        params.expected_source_sha256 !== params.source_sha256) ||
+      typeof digest !== "string" || !/^[a-f0-9]{64}$/.test(digest) || !Array.isArray(trusted.regions)) return;
+  const rows = trusted.regions.filter(row => row?.track_id === params.track_id && row?.region_id === params.region_id);
+  if (rows.length !== 1 || rows[0].source_sha256 !== digest) return;
+  const timeline = vocalTimeline.safeParse(trusted.timeline).data;
+  const region = vocalGeometry.safeParse(rows[0]).data;
+  const patch = localVocalSet.safeParse(params.patch).data;
+  if (!timeline || !region || !patch || region.vocal_edit.base_sample_rate !== region.source_sample_rate ||
+      !Number.isSafeInteger(region.position_samples + region.length_samples) ||
+      !Number.isSafeInteger(region.offset_samples + region.length_samples)) return;
+  const { source_frames, source_sample_rate, position_samples, length_samples, offset_samples, vocal_edit } = region;
+  const anchors = vocal_edit.warp_anchors ?? [];
+  if (anchors.length && (anchors.length < 2 || anchors[0]!.src_frame !== 0 || anchors[0]!.dst_frame !== 0 ||
+      anchors.at(-1)!.src_frame !== source_frames || anchors.at(-1)!.dst_frame !== source_frames ||
+      anchors.slice(1).some((anchor, i) => {
+        const src = anchor.src_frame - anchors[i]!.src_frame;
+        const dst = anchor.dst_frame - anchors[i]!.dst_frame;
+        return src <= 0 || dst <= 0 || BigInt(dst) > 4n * BigInt(src) || BigInt(src) > 4n * BigInt(dst);
+      }))) return;
+  const upserts = patch.note_overrides ?? [];
+  const removes = patch.remove_note_overrides ?? [];
+  const ranges = [...upserts, ...removes];
+  if (!ranges.length || ranges.some(range => range.end_frame > source_frames)) return;
+  const changed = new Set(ranges.map(range => `${range.start_frame}:${range.end_frame}`));
+  const overrides = vocal_edit.note_overrides ?? [];
+  // Gain can affect WORLD's peak matching across chunks. Removing the last
+  // sparse edit can also disable the entire active spec.
+  if (upserts.some(row => row.gain_db) || overrides.some(row => row.gain_db && changed.has(`${row.start_frame}:${row.end_frame}`))) return;
+  if (!upserts.length && !overrides.some(row => !changed.has(`${row.start_frame}:${row.end_frame}`)) &&
+      vocal_edit.scale_root === undefined && vocal_edit.scale_mode === undefined &&
+      vocal_edit.strength === 0.8 && vocal_edit.stability === 0 && vocal_edit.vibrato_preserve === 1 &&
+      !vocal_edit.split_frames?.length && !vocal_edit.merge_ranges?.length &&
+      !anchors.some(anchor => anchor.src_frame !== anchor.dst_frame)) return;
+
+  const rate = BigInt(timeline.sample_rate);
+  const sampleAt = (frame: number, roundUp: boolean): number => {
+    let native = BigInt(frame);
+    let divisor = BigInt(source_sample_rate);
+    if (anchors.length) {
+      let lo = 0, hi = anchors.length - 1;
+      while (hi - lo > 1) {
+        const mid = (lo + hi) >>> 1;
+        if (anchors[mid]!.src_frame > frame) hi = mid;
+        else lo = mid;
+      }
+      const a = anchors[lo]!, b = anchors[hi]!;
+      const width = BigInt(b.src_frame - a.src_frame);
+      native = BigInt(a.dst_frame) * width + BigInt(frame - a.src_frame) * BigInt(b.dst_frame - a.dst_frame);
+      divisor *= width;
+    }
+    const sample = (native * rate + (roundUp ? divisor - 1n : 0n)) / divisor - BigInt(offset_samples);
+    return position_samples + Number(sample < 0n ? 0n : sample > BigInt(length_samples) ? BigInt(length_samples) : sample);
+  };
+  return { timeline, ranges: ranges.map(({ start_frame, end_frame }) =>
+    [sampleAt(start_frame, false), sampleAt(end_frame, true)] as const).filter(([start, end]) => start < end) };
+}
+
+function checkVocalLock(memory: MusicInvariantsMemory, tool: string, params: Record<string, unknown>, trusted?: Record<string, unknown>): LockViolationResult | undefined {
+  const snap = memory.snapshot();
+  const target = typeof params.track_id === "string" && params.track_id.trim() ? params.track_id : "all";
+  const role = Object.hasOwn(snap.track_roles, target) ? snap.track_roles[target] : undefined;
+  const locks = [...memory.findOverlappingLocks(target, 0, Infinity)];
+  if (!role || role === "unknown") {
+    for (const lock of snap.locked_scopes) {
+      if (!locks.includes(lock) && (!Object.hasOwn(snap.track_roles, lock.target) ||
+          Object.values(snap.track_roles).some(value => value.toLowerCase() === lock.target.toLowerCase()))) locks.push(lock);
+    }
+  }
+  if (!locks.length) return;
+  const fallback = { blocked: true, tool, target, start_bar: 0, end_bar: Math.max(...locks.map(lock => lock.end_bar)), locks };
+  if (locks.some(wholeTrack)) return fallback;
+  // Activating an unedited region starts the default tuning. Splits and
+  // merges can change the surrounding note, beyond their supplied frames.
+  const mapped = trusted && vocalLockMapping(params, trusted, snap);
+  if (!mapped) return fallback;
+  const { timeline } = mapped;
+  const lockSample = (bar: number) => {
+    const sample = beatSeconds(timeline, barBeat(timeline, bar)) * timeline.sample_rate;
+    const rounded = Math.round(sample);
+    const error = Number.EPSILON * (32 + (timeline.tempo_map?.length ?? 0) * 8) * Math.max(1, sample);
+    return Number.isSafeInteger(rounded) && Math.abs(sample - rounded) + error < 0.5 ? rounded : undefined;
+  };
+  const sampleBar = (sample: number) => {
+    const beat = secondsBeat(timeline, sample / timeline.sample_rate);
+    const bar = barAt(timeline, beat);
+    const start = barBeat(timeline, bar);
+    return bar + (beat - start) / (barBeat(timeline, bar + 1) - start);
+  };
+  try {
+    const windows = locks.map(lock => ({ lock, start: lockSample(lock.start_bar), end: lockSample(lock.end_bar) }));
+    if (windows.some(({ start, end }) => start === undefined || end === undefined || start >= end)) return fallback;
+    for (const [start, end] of mapped.ranges) {
+      const hits = windows.filter(window => start < window.end! && end > window.start!).map(window => window.lock);
+      if (hits.length) {
+        const range = validBarRange(sampleBar(start), sampleBar(end));
+        return range ? { ...fallback, start_bar: range[0], end_bar: range[1], locks: hits } : fallback;
+      }
+    }
+  } catch {
+    return fallback;
+  }
+}
+
 function checkSingleMutationLock(
   memory: MusicInvariantsMemory,
   toolName: string,
   params: Record<string, unknown>,
   dependencies?: Dependencies,
+  vocalRead?: Record<string, unknown>,
 ): LockViolationResult | undefined {
+  if (toolName === "music_revise" && params.action === "vocal_patch") {
+    const keys = Object.keys(params);
+    if (keys.some(key => /^(?:start|end)_(?:bar|beat|seconds|sec)$/.test(key)))
+      throw new InvalidTimeRange("mixed_time_units");
+    if (keys.some(key => /^(?:start|end)_(?:frame|sample|samples)$/.test(key)))
+      throw new InvalidTimeRange("invalid_tool_arguments");
+    return checkVocalLock(memory, toolName, params, vocalRead);
+  }
   const isRevision = toolName === "music_revise" || toolName === "music_midi_range_replace";
   const unit = mutationUnit(params, isRevision);
   if (projectIndependentOperation(toolName, params)) return undefined;
@@ -335,13 +515,34 @@ function checkSingleMutationLock(
     return checkArrangementTracks(memory, toolName, arrangerRange(snap, params), params, true);
   }
 
-  if(toolName==="music_arrange" && (action==="desktop_edit"||action==="import_audio")){
-    // Undo/redo may include another track. A clip's source coordinates cannot prove that a locked bar is unaffected.
-    const steps=Array.isArray(params.edit_steps)?params.edit_steps:[];
-    const targets=action==="desktop_edit"&&params.edit_action!=="apply"||steps.some(s=>s?.op==="track_reorder")?["all"]:
-      [String(params.track_id??"all"),...steps.flatMap(s=>typeof s?.destination_track_id==="string"?[s.destination_track_id]:[])];
-    for(const target of targets){const locks=memory.findOverlappingLocks(target,0,Infinity);
-      if(locks.length)return {blocked:true,tool:toolName,target,start_bar:0,end_bar:Math.max(...locks.map(l=>l.end_bar)),locks};}
+  if (toolName === "music_arrange" && (action === "desktop_edit" || action === "import_audio")) {
+    // A trim, slip or crossfade can alter any locked bar on the track.
+    // History and track reordering can affect tracks beyond the supplied anchor.
+    const steps = Array.isArray(params.edit_steps) ? params.edit_steps : [];
+    const trackScoped = action === "import_audio" || ["apply", "audio_envelope"].includes(String(params.edit_action));
+    const targetTrack = typeof params.track_id === "string" && params.track_id.trim() ? params.track_id : "all";
+    const targets = !trackScoped || steps.some(step => step?.op === "track_reorder") ? ["all"] :
+      [targetTrack, ...steps.flatMap(step => typeof step?.destination_track_id === "string" ? [step.destination_track_id] : [])];
+    for (const target of targets) {
+      const role = Object.hasOwn(snap.track_roles, target) ? snap.track_roles[target]?.toLowerCase() : undefined;
+      const unresolved = target !== "all" && (!role || role === "unknown");
+      // A name-only edit cannot change another track's audio. With no resolved
+      // role, only an explicit lock on this track or the whole project applies.
+      const renameOnly = isRenameOnly(params);
+      const locks = renameOnly && unresolved
+        ? snap.locked_scopes.filter(lock => lock.target === target || lock.target === "all")
+        : [...memory.findOverlappingLocks(target, 0, Infinity)];
+      if (unresolved && !renameOnly) {
+        // An unresolved track can still belong to a locked role.
+        for (const lock of snap.locked_scopes) {
+          const possibleRole = !Object.hasOwn(snap.track_roles, lock.target) ||
+            Object.values(snap.track_roles).some(value => value.toLowerCase() === lock.target.toLowerCase());
+          if (possibleRole && !locks.includes(lock)) locks.push(lock);
+        }
+      }
+      if (locks.length) return { blocked: true, tool: toolName, target, start_bar: 0,
+        end_bar: Math.max(...locks.map(lock => lock.end_bar)), locks };
+    }
     return undefined;
   }
   const rearrange = toolName === "music_arrange" && action === "rearrange_with_style";
@@ -474,6 +675,7 @@ export function checkLockedScopeViolation(
   toolName: string,
   params: Record<string, unknown>,
   dependencies?: Dependencies,
+  vocalRead?: Record<string, unknown>,
 ): LockViolationResult | undefined {
   if (!memory) return undefined;
   if (toolName === "music_batch") {
@@ -499,6 +701,6 @@ export function checkLockedScopeViolation(
     };
     return walk(normalizeBatchSteps(params.steps));
   }
-  return checkSingleMutationLock(memory, toolName, params, dependencies);
+  return checkSingleMutationLock(memory, toolName, params, dependencies, vocalRead);
 }
 

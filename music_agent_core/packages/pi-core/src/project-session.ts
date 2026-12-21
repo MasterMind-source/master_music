@@ -3,6 +3,7 @@ import type { CapabilityPort } from "../../integration-port/src/index.ts";
 import { isWorkspaceRelativePath } from "../../runtime-core/src/local-player.ts";
 import { V2_OP_MAP } from "./pi-session-bridge.ts";
 import { MusicInvariantsMemory } from "../../music-domain/src/music-memory.ts";
+import type { CandidateVocalLocks } from "./lock-guard.ts";
 import { createMusicToolExecutor } from "./tool-executor.ts";
 
 type Executor = ReturnType<typeof createMusicToolExecutor>;
@@ -71,6 +72,8 @@ export function createProjectSession(
  * including for the executor's own readbacks. No persistence callbacks here. */
 export function createCandidateSession(port: CapabilityPort, main: MusicInvariantsMemory, mixOnly = false) {
   const memory = MusicInvariantsMemory.fromSnapshot(main.snapshot());
-  const execute = createMusicToolExecutor(memory, undefined, undefined, { authoritativeIds: true, mixOnly });
-  return { memory, session: createProjectSession(port, execute) };
+  memory.clearVocalState();
+  const vocalLocks: CandidateVocalLocks = { staged: new Map() };
+  const execute = createMusicToolExecutor(memory, undefined, undefined, { authoritativeIds: true, candidate: true, mixOnly, vocalLocks });
+  return { memory, session: createProjectSession(port, execute), vocalLocks };
 }

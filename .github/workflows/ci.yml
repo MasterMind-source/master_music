@@ -44,6 +44,8 @@ jobs:
   checks:
     needs: soundfont
     runs-on: ubuntu-latest
+    env:
+      CXX: g++
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -69,7 +71,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ffmpeg fluid-soundfont-gm python3-numpy python3-yaml python3-markdown-it fonts-noto-cjk poppler-utils \
             python3-pil tesseract-ocr tesseract-ocr-eng tesseract-ocr-chi-sim \
-            xvfb xauth fakeroot dpkg-dev libgtk-3-0t64 libnss3 libgbm1 libasound2t64
+            g++ xvfb xauth fakeroot dpkg-dev libgtk-3-0t64 libnss3 libgbm1 libasound2t64
           font=$(node scripts/soundfont.mjs)
           echo "HME_TEST_SF2=$font" >> "$GITHUB_ENV"
           echo "HME_FLUIDR3_GM_SF2=$font" >> "$GITHUB_ENV"
@@ -81,6 +83,8 @@ jobs:
         env:
           OMP_THREAD_LIMIT: '1'
         run: /usr/bin/python3 -B scripts/verify-manual-screenshots.py
+      - name: Check C++17 compiler on Ubuntu
+        run: node scripts/setup.mjs --check-cxx
       - name: Test and build Rust Lite
         working-directory: music_engine
         run: cargo fmt --all --check && cargo test --locked && cargo build --release --locked
@@ -123,6 +127,8 @@ jobs:
     needs: soundfont
     runs-on: ubuntu-latest
     container: fedora:43
+    env:
+      CXX: g++
     steps:
       - run: dnf install -y git tar gzip xz unzip findutils which gcc gcc-c++ make python3 rust cargo rpm-build redhat-rpm-config
       - uses: actions/checkout@v4
@@ -148,14 +154,20 @@ jobs:
           run-id: ${{ github.run_id }}
           name: licensed-gm
           path: gm
-      - name: Build Fedora 43 x86_64 RPM
+      # Fedora verification covers RPM integrity and contents only.
+      - name: Check C++17 and build Fedora 43 x86_64 RPM
         shell: bash
         run: |
           test "$(rpm --eval '%{dist}')" = .fc43
           export HME_FLUIDR3_GM_SF2="$PWD/gm/FluidR3_GM.sf2"
           npm run setup -- --desktop-only --no-download
           npm --prefix music_desktop run make
-          rpm -K --nosignature music_desktop/out/make/rpm/x86_64/master-music-desktop-0.2.7-1.fc43.x86_64.rpm
+          package=music_desktop/out/make/rpm/x86_64/master-music-desktop-0.2.7-1.fc43.x86_64.rpm
+          rpm -K --nosignature "$package"
+          rpm_files=$(rpm -qpl "$package")
+          for asset in music-engine WORLD-LICENSE.txt runtime-manifest.json; do
+            grep -Fx "/usr/lib/master-music-desktop/resources/runtime/$asset" <<< "$rpm_files"
+          done
       - uses: actions/upload-artifact@v4
         with:
           name: stage-fedora
@@ -219,13 +231,15 @@ jobs:
         env:
           HME_FLUIDR3_GM_SF2: ${{ runner.temp }}/desktop-gm/FluidR3_GM.sf2
         run: |
+          ./scripts/setup.ps1 -CheckCxx
           ./scripts/setup.ps1 -Package -NoDownload
           ./scripts/test-windows.ps1 -Prepared
           (Resolve-Path -LiteralPath 'music_desktop/build/runtime/decoders').Path >> $env:GITHUB_PATH
           ./scripts/smoke-windows.ps1 -InstallDirectory "$env:RUNNER_TEMP\Master Music 安装验证" -VerifyUninstall
-      - name: Prepare macOS desktop
+      - name: Check C++17 and prepare macOS desktop
         if: runner.os == 'macOS'
         env:
+          CXX: clang++
           HME_FLUIDR3_GM_SF2: ${{ runner.temp }}/desktop-gm/FluidR3_GM.sf2
         run: |
           if ! command -v ffmpeg || ! command -v ffprobe; then brew install ffmpeg; fi

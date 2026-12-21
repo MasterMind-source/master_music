@@ -258,7 +258,8 @@ test("source audio stays unchanged after import, trim, undo and repeated range p
   assert.deepEqual((await s.regions(id)).regions[0], original);
   assert.deepEqual(await readFile(src), Buffer.from(data));
   const exported = await s.exportFiles("stems", f.root, 0, 2);
-  assert.equal(exported.count, 1);
+  assert.equal(exported.count, 2);
+  assert.equal(exported.manifest, "manifest.json");
   const a = await s.render(0, 2);
   assert.equal(a, await s.render(0, 2));
   assert.equal(a, await s.render(0, 2));
@@ -274,9 +275,13 @@ test("DAW handoff exports the named stems and selected MIDI with one shared orig
   await s.appendNote(bass, 36, 6, 1, 80, (await s.summary()).revision);
   const before = await s.summary();
   const result = await s.exportFiles("daw", root, 1, 2);
-  assert.equal(result.count, 4);
+  assert.equal(result.count, 5);
   const directory = path.join(root, result.folder);
+  const peaks = JSON.parse(await readFile(path.join(directory, "manifest.json"), "utf8"));
+  assert.deepEqual(peaks.peak_gate, result.peak_gate);
+  assert.ok(peaks.peak_gate.true_peak_dbtp < -0.3);
   const manifest = JSON.parse(await readFile(path.join(directory, "交接清单.json"), "utf8"));
+  assert.deepEqual(peaks.files.map(file => file.filename), manifest.stems.map(stem => stem.filename));
   assert.match(manifest.note, /不保证复现非线性 Master/);
   assert.deepEqual(manifest, {
     note: manifest.note, returns: [],

@@ -3,6 +3,7 @@ import { constants } from "node:fs";
 import { copyFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { redactSecretsAndHostPaths } from "../../runtime-core/src/security.ts";
+import { z } from "zod";
 
 export type FullSongStage =
   | "idle"
@@ -126,6 +127,45 @@ export interface FeedbackAnchor {
   readonly recorded_at: string;
 }
 
+const vocalIndex = z.number().int().nonnegative();
+const vocalId = z.string().min(1).regex(/\S/).regex(/^[^/\\\x00-\x1f]+$/);
+const vocalRegionIdentity = z.object({
+  track_id: vocalId, region_id: vocalId, source_sha256: z.string().regex(/^[a-f0-9]{64}$/),
+});
+const vocalFrameRange = z.object({ start_frame: vocalIndex, end_frame: vocalIndex })
+  .refine(range => range.start_frame < range.end_frame);
+const vocalAmount = z.number().min(0).max(1);
+const vocalReceiptSchema = vocalRegionIdentity.extend({
+  patch_op: z.enum(["set", "warp", "split", "merge", "reset"]),
+  changed_note_ranges: z.array(vocalFrameRange),
+  warp_anchor_count: vocalIndex.max(2048),
+  global_settings: z.object({
+    scale_root: vocalIndex.max(11).nullable(),
+    scale_mode: z.enum(["chromatic", "major", "minor", "pentatonic_major", "pentatonic_minor"]).nullable(),
+    strength: vocalAmount, stability: vocalAmount, vibrato_preserve: vocalAmount,
+  }).nullable(),
+  candidate_revision: vocalIndex,
+});
+const vocalReadHead = z.object({ revision: vocalIndex, candidate_revision: vocalIndex.optional() });
+const vocalEditsState = vocalReadHead.extend({
+  region_count: vocalIndex,
+  regions: z.array(vocalRegionIdentity.extend({ edited: z.boolean() })).max(24),
+});
+const vocalNotesState = vocalReadHead.extend(vocalRegionIdentity.shape).extend({
+  start_frame: vocalIndex, end_frame: vocalIndex, sample_rate: vocalIndex.positive(), total_frames: vocalIndex.positive(),
+  note_count: vocalIndex.max(64), has_more: z.boolean(), next_start_frame: vocalIndex.nullable(),
+}).refine(page => page.start_frame < page.end_frame && page.end_frame <= page.total_frames &&
+  (page.has_more ? page.next_start_frame !== null && page.next_start_frame > page.start_frame &&
+    page.next_start_frame < page.end_frame : page.next_start_frame === null));
+
+export type VocalReceipt = z.infer<typeof vocalReceiptSchema>;
+export type VocalEditsReadState = z.infer<typeof vocalEditsState>;
+export type VocalNotesReadState = z.infer<typeof vocalNotesState>;
+
+export function readVocalReceipt(value: unknown): VocalReceipt | undefined {
+  return vocalReceiptSchema.safeParse(value).data;
+}
+
 export interface CalibrationEvidence {
   readonly session_id: string;
   readonly revision: number;
@@ -206,6 +246,9 @@ export interface MusicInvariantsSnapshot {
   readonly calibration_evidence?: CalibrationEvidence;
   readonly anchor_gate?: AnchorGateEvidence;
   readonly arrangement_spec?: ArrangementSpecSummary;
+  readonly vocal_receipt?: VocalReceipt;
+  readonly vocal_edits?: VocalEditsReadState;
+  readonly vocal_notes?: VocalNotesReadState;
   readonly hash: string;
 }
 
@@ -357,6 +400,48 @@ export class MusicInvariantsMemory {
   private calibrationEvidence?: CalibrationEvidence;
   private anchorGate?: AnchorGateEvidence;
   private arrangementSpec?: ArrangementSpecSummary;
+  private vocalReceipt?: VocalReceipt;
+  private vocalEdits?: VocalEditsReadState;
+  private vocalNotes?: VocalNotesReadState;
+
+  private vocalCandidateRevision(): number {
+    return Math.max(this.vocalReceipt?.candidate_revision ?? 0, this.vocalEdits?.candidate_revision ?? 0,
+      this.vocalNotes?.candidate_revision ?? 0);
+  }
+
+  recordVocalReceipt(value: unknown): void {
+    const receipt = readVocalReceipt(value);
+    if (!receipt || receipt.candidate_revision < this.vocalCandidateRevision()) return;
+    this.vocalReceipt = receipt;
+    this.invalidateVocalReads(receipt.candidate_revision);
+  }
+
+  recordVocalRead(view: "vocal_edits" | "vocal_notes", value: unknown): void {
+    const candidateRevision = this.vocalCandidateRevision();
+    if (view === "vocal_edits") {
+      const read = vocalEditsState.safeParse(value).data;
+      if (read && read.revision === this.revision && (read.candidate_revision ?? 0) >= candidateRevision) {
+        if (read.candidate_revision !== undefined) this.invalidateVocalReads(read.candidate_revision);
+        this.vocalEdits = read;
+      }
+    } else {
+      const read = vocalNotesState.safeParse(value).data;
+      if (read && read.revision === this.revision && (read.candidate_revision ?? 0) >= candidateRevision) {
+        if (read.candidate_revision !== undefined) this.invalidateVocalReads(read.candidate_revision);
+        this.vocalNotes = read;
+      }
+    }
+  }
+
+  invalidateVocalReads(candidateRevision?: number): void {
+    if (candidateRevision === undefined || (this.vocalEdits?.candidate_revision ?? -1) < candidateRevision) this.vocalEdits = undefined;
+    if (candidateRevision === undefined || (this.vocalNotes?.candidate_revision ?? -1) < candidateRevision) this.vocalNotes = undefined;
+  }
+
+  clearVocalState(): void {
+    this.vocalReceipt = undefined;
+    this.invalidateVocalReads();
+  }
 
   updateTimeline(input: {
     variable_meter?: boolean;
@@ -465,9 +550,13 @@ export class MusicInvariantsMemory {
     }
     if (revision !== undefined && (!Number.isSafeInteger(revision) || revision < 0 ||
       (!switched && this.revision !== undefined && revision < this.revision))) return false;
-    if (switched && sessionId) this.clearArrangementSpec();
+    if (switched && sessionId) {
+      this.clearArrangementSpec();
+      this.clearVocalState();
+    }
     if (sessionId) this.sessionId = sessionId;
     if (revision !== undefined && revision !== this.revision) {
+      this.clearVocalState();
       this.invalidateEvidence();
       this.revision = revision;
     }
@@ -478,11 +567,13 @@ export class MusicInvariantsMemory {
   resumeSession(sessionId: string, revision: number): void {
     if (!Number.isSafeInteger(revision) || revision < 0) return;
     if (sessionId !== this.sessionId) {
+      this.clearVocalState();
       this.sessionId = sessionId;
       this.invalidateCalibrationEvidence();
       this.invalidateAnchorGate();
     }
     if (revision !== this.revision) {
+      this.clearVocalState();
       this.invalidateEvidence();
       this.revision = revision;
     }
@@ -527,6 +618,7 @@ export class MusicInvariantsMemory {
     if (!required && this.diskReopenRequired) return;
     this.recoveryRequired = required;
     if (required) {
+      this.invalidateVocalReads();
       this.invalidateEvidence();
       this.invalidateCalibrationEvidence();
       this.invalidateAnchorGate();
@@ -771,6 +863,9 @@ export class MusicInvariantsMemory {
       ...(Object.keys(this.roleMap).length ? { role_map: this.roleMap } : {}),
       ...(this.transitionBoundaries.size ? { transition_boundaries: Object.freeze([...this.transitionBoundaries]) } : {}),
       ...(this.arrangementSpec ? { arrangement_spec: this.arrangementSpec } : {}),
+      ...(this.vocalReceipt && { vocal_receipt: structuredClone(this.vocalReceipt) }),
+      ...(this.vocalEdits && { vocal_edits: structuredClone(this.vocalEdits) }),
+      ...(this.vocalNotes && { vocal_notes: structuredClone(this.vocalNotes) }),
     };
     const hash = snapshotHash(core);
     return Object.freeze({ ...core, hash });
@@ -800,6 +895,15 @@ export class MusicInvariantsMemory {
           .map((s) => `${s.name}:${s.start_bar}-${s.end_bar}${s.status ? `(${s.status})` : ""}`)
           .join(",")}]`,
       );
+    }
+    if (snap.vocal_receipt) {
+      const { track_id, region_id, patch_op, changed_note_ranges, candidate_revision } = snap.vocal_receipt;
+      parts.push(`vocal_edit=${patch_op} ${track_id}/${region_id} changed_ranges=${changed_note_ranges.length} candidate_revision=${candidate_revision}`);
+    }
+    if (snap.vocal_edits) parts.push(`vocal_regions=${snap.vocal_edits.region_count}`);
+    if (snap.vocal_notes) {
+      const { track_id, region_id, note_count, next_start_frame, end_frame, source_sha256 } = snap.vocal_notes;
+      parts.push(`vocal_notes=${track_id}/${region_id} notes=${note_count} source_sha256=${source_sha256} end_frame=${end_frame}${next_start_frame === null ? "" : ` next_start_frame=${next_start_frame}`}`);
     }
     if (includeFormDetails && snap.motifs.length > 0) {
       parts.push(
@@ -867,6 +971,9 @@ export class MusicInvariantsMemory {
     }
     if (typeof raw.session_id === "string") mem.sessionId = raw.session_id;
     if (Number.isSafeInteger(raw.revision) && raw.revision >= 0) mem.revision = raw.revision;
+    mem.recordVocalReceipt(raw.vocal_receipt);
+    mem.recordVocalRead("vocal_edits", raw.vocal_edits);
+    mem.recordVocalRead("vocal_notes", raw.vocal_notes);
     if (mem.revision !== undefined && raw.audit_revision === mem.revision) mem.auditRevision = mem.revision;
     if (mem.revision !== undefined && raw.export_revision === mem.revision) mem.exportRevision = mem.revision;
     if (Array.isArray(raw.transition_ids)) for (const id of raw.transition_ids) if (typeof id === "string") mem.recordTransition(id);
@@ -945,6 +1052,7 @@ export class MusicInvariantsMemory {
       }
     }
     if (mem.recoveryRequired) {
+      mem.invalidateVocalReads();
       mem.invalidateCalibrationEvidence();
       mem.invalidateAnchorGate();
     }

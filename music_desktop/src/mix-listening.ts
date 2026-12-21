@@ -143,7 +143,7 @@ export function mixListening(transactions: ReturnType<typeof projectTransactions
   }
   function describe(after: MasterReading) {
     const names = Object.fromEntries(original!.tracks.map(t => [t.track_id, t.name]));
-    return mixCategories(result!.changes, baseline!.meter, after, names);
+    return mixCategories(result!.changes, baseline!.meter, after, names, result!.peak_gate);
   }
   function resignMix(publish?: MixPublisher): MixResult {
     const take = loop ?? full;
@@ -223,7 +223,8 @@ export function mixListening(transactions: ReturnType<typeof projectTransactions
       loopA = undefined;
       release(loop);
       loop = undefined;
-      result = { ...d.result, revision: saved.revision, group_id: saved.group_id };
+      result = { ...d.result, revision: saved.revision, group_id: saved.no_op ? undefined : saved.group_id,
+        peak_gate: saved.peak_gate };
       changed();
       return resignMix(publish);
     },
@@ -232,7 +233,8 @@ export function mixListening(transactions: ReturnType<typeof projectTransactions
       release(full);
       full = b;
       const diff = mixChanges(mixerSnapshot(original), mixerSnapshot(project));
-      result = { ...result, ...diff, revision: project.revision, group_id: undefined, no_op: !diff.changes.length };
+      result = { ...result, ...diff, revision: project.revision, group_id: undefined, peak_gate: undefined,
+        no_op: !diff.changes.length };
       return resignMix(publish);
     },
   };

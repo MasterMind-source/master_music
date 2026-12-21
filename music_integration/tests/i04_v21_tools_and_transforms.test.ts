@@ -24,6 +24,7 @@ import {
   transposeNotes,
 } from '../packages/core/music-transforms.js';
 import { analyzeWavBuffer } from '../packages/core/analysis.js';
+import { wavPcm16 } from '../packages/core/amt-providers.js';
 import { stageGmSoundfont, useBuiltinGm } from './fixtures/gm-soundfont.js';
 
 const BINARY = process.env.HME_BINARY ?? path.resolve(import.meta.dirname, '../../music_engine/target/release/music-engine');
@@ -161,6 +162,82 @@ test('cherry_pick hydrates automatic versions and never replaces a range from mi
   await assert.rejects(pick(incomplete.checkpoint_id), { code: 'checkpoint_track_notes_missing' });
   assert.ok(!calls.mock.calls.some(({ arguments: [op] }) => op === 'midi_range_replace'));
   assert.deepEqual((await detail()).tracks, after.tracks);
+});
+
+async function candidateFixture(t: test.TestContext) {
+  const workspace = await fs.mkdtemp(path.join(os.tmpdir(), 'candidate-'));
+  const service = new MusicService({ workspace, binary: BINARY, engineKind: 'lite' });
+  const previous = { MUSIC_TASK_ID: process.env.MUSIC_TASK_ID, MUSIC_SESSION_GENERATION: process.env.MUSIC_SESSION_GENERATION };
+  process.env.MUSIC_TASK_ID = 'task';
+  process.env.MUSIC_SESSION_GENERATION = 'generation';
+  t.after(async () => {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    await service.close();
+    await fs.rm(workspace, { recursive: true, force: true });
+  });
+  await service.start();
+  let sequence = 0;
+  const call = (name: string, args: object, scope: object = {}) => {
+    const operation_id = 'window-' + ++sequence;
+    return service.invoke(name, { ...args, operation_id }, undefined, { event: {}, binding: {
+      task_id: 'task', session_generation: 'generation', operation_id,
+      project_revision: service.adapter.getRevision(), engine_revision: service.adapter.desktopHead().engine_revision ?? 0,
+      ...scope,
+    } });
+  };
+  await call('music_project', { action: 'create', name: 'windows' });
+  return { service, workspace, call };
+}
+
+test('mix-only candidates bind txn_begin and Lite rejects timeline edits even without a repeated flag', async t => {
+  const { service, call } = await candidateFixture(t);
+  const before = await call('music_inspect', { view: 'summary' });
+  const forwarded = t.mock.method(service.adapter, 'call');
+  for (const flag of [{ mix_only: true }, { mixOnly: true }]) {
+    forwarded.mock.resetCalls();
+    const { txn_id, candidate_revision } = await call('music_inspect', {}, { transaction: 'txn_begin', ...flag });
+    const begin = forwarded.mock.calls.find(({ arguments: [op] }) => op === 'txn_begin');
+    assert.equal(begin?.arguments[1].mix_only, true);
+    await assert.rejects(call('music_project', { action: 'set_timeline', bpm: 81, numerator: 4, denominator: 4 },
+      { txn_id, candidate_revision }), { code: 'candidate_operation_forbidden' });
+  }
+  const after = await call('music_inspect', { view: 'summary' });
+  assert.deepEqual(after.timeline, before.timeline);
+  assert.equal(after.revision, before.revision);
+});
+
+test('candidate waveform rejects stale reads locally and preserves the staged revision after engine errors', async t => {
+  const { service, workspace, call } = await candidateFixture(t);
+  const file = path.join(workspace, 'source.wav');
+  await fs.writeFile(file, wavPcm16({ sampleRate: 22050, mono: new Float32Array(1024) }));
+  const { track_id, region_id } = await service.adapter.call('audio_import', { path: file, track_name: 'Audio' });
+  const summary = await call('music_inspect', { view: 'summary' });
+  assert.equal(summary.schema_version, '2.0');
+  assert.equal(summary.audio_stream_v1, true);
+  const { txn_id, candidate_revision, state } = await call('music_inspect', {}, { transaction: 'txn_begin' });
+  assert.equal(state, 'ACTIVE');
+  const edit = await call('music_arrange', { action: 'create_track', name: 'Staged', kind: 'midi' }, { txn_id, candidate_revision });
+  assert.equal(edit.candidate_revision, 1);
+  const view = { txn_id, candidate_revision: 1 };
+  const read = (changes: object = {}, binding: object = {}) =>
+    call('music_inspect', { view: 'audio_regions', track_id, region_id }, {
+      audio_waveform_window: { track_id, region_id, start_sample: 0, end_sample: 1024, buckets: 16, ...view, ...changes },
+      ...binding,
+    });
+  const forwarded = t.mock.method(service.adapter, 'audioWaveformWindow');
+  await assert.rejects(read({ candidate_revision: 0 }), { code: 'stale_candidate_revision' });
+  await assert.rejects(read({ txn_id: 'other' }), { code: 'invalid_txn_id' });
+  await assert.rejects(read({}, { ...view, session_generation: 'old' }), { code: 'session_generation_mismatch' });
+  assert.equal(forwarded.mock.callCount(), 0);
+  assert.equal((await read()).candidate_revision, 1);
+  await assert.rejects(read({ end_sample: 1025 }), { code: 'invalid_waveform_window' });
+  assert.equal(forwarded.mock.callCount(), 2);
+  const live = await call('music_inspect', { view: 'summary' }, view);
+  assert.equal(live.candidate_revision, 1);
+  assert.equal(live.tracks.at(-1).name, 'Staged');
 });
 
 test('I04 real engine: E11 sound CRUD+preview, semantic revise+7-scope protection, A/B cherry-pick, export_all_stems', async t => {

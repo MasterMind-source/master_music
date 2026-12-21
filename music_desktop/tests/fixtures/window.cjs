@@ -223,7 +223,7 @@ async function checkNativeAudioIPC(js, task, { wait, click, closeReference, open
     await wait(apply + "?.disabled === false");
     assert.deepEqual(await call("return d.summary(id)"), restored);
     await click("应用此混音");
-    await wait("document.querySelector('.mixer-panel [role=alert]')?.textContent.includes('−0.3 dBTP')");
+    await wait("document.querySelector('.mixer-panel [role=alert]')?.textContent.replaceAll('−', '-').includes('-0.3 dBTP')");
     assert.equal(await call("return (await d.syncState(id)).diskReopenRequired"), false);
     assert.deepEqual(await call("return d.summary(id)"), restored);
     await launch("success", ".mixer-panel");
@@ -347,8 +347,7 @@ async function checkNativeAudioIPC(js, task, { wait, click, closeReference, open
   }
 }
 
-function registerPreviewFixtures(workspace, runtime) {
-  const frames = 9600;
+function toneWave(frames) {
   const wav = Buffer.alloc(44 + frames * 2);
   wav.write("RIFF", 0);
   wav.writeUInt32LE(wav.length - 8, 4);
@@ -364,6 +363,11 @@ function registerPreviewFixtures(workspace, runtime) {
   wav.writeUInt32LE(frames * 2, 40);
   for (let frame = 0; frame < frames; frame++)
     wav.writeInt16LE(Math.round(6000 * Math.sin(frame / 32)), 44 + frame * 2);
+  return wav;
+}
+
+function registerPreviewFixtures(workspace, runtime) {
+  const wav = toneWave(9600);
   writeFileSync(path.join(workspace, "audition-fixture.wav"), wav);
   writeFileSync(path.join(workspace, "audition-fixture.sfz"), "<region> sample=audition-fixture.wav key=26\n");
   writeFileSync(path.join(workspace, "audition-fixture.json"), JSON.stringify({
@@ -559,10 +563,10 @@ async function checkSubsetExports({ js, wait, click, task, dialog }) {
     assert.doesNotMatch(await js(recovery), /Export Outside/);
     assert.equal(picks, 0);
     await click("绑定默认音色并导出", modal);
-    await wait(`${status}?.includes('已导出 2 个文件')`);
+    await wait(`${status}?.includes('已导出 3 个文件')`);
     assert.equal(picks, 1);
     const [stems] = readdirSync(root);
-    assert.deepEqual(readdirSync(path.join(root, stems)).sort(), ["01 Export Lead.wav", "02 Export Bass.wav"]);
+    assert.deepEqual(readdirSync(path.join(root, stems)).sort(), ["01 Export Lead.wav", "02 Export Bass.wav", "manifest.json"]);
     const afterBinding = await session("return (await d.summary(id)).tracks");
     assert.equal(afterBinding[2].sound_binding?.preset_id, "gm.piano");
     for (const index of [0, 1, 3]) assert.deepEqual(afterBinding[index], tracks[index]);
@@ -571,11 +575,11 @@ async function checkSubsetExports({ js, wait, click, task, dialog }) {
     await click("导出");
     await expectTracks(checked, [0, 2]);
     await click("导出 MP3", modal);
-    await wait(`${status}?.includes('已导出 1 个文件')`);
+    await wait(`${status}?.includes('已导出 2 个文件')`);
     assert.equal(picks, 2);
     const folders = readdirSync(root).filter(folder => folder !== stems);
     assert.equal(folders.length, 1);
-    assert.deepEqual(readdirSync(path.join(root, folders[0])), ["混音.mp3"]);
+    assert.deepEqual(readdirSync(path.join(root, folders[0])).sort(), ["manifest.json", "混音.mp3"]);
     assert.ok(readFileSync(path.join(root, folders[0], "混音.mp3")).length > 0);
     assert.deepEqual(await session("return (await d.summary(id)).tracks"), afterBinding);
     for (const [button, file] of [["导出 MusicXML", "曲谱.musicxml"], ["导出 PDF 曲谱", "曲谱.pdf"]]) {
@@ -767,6 +771,878 @@ async function checkMidiImport({ win, js, wait, click, task, dialog }) {
   }
 }
 
+async function checkAudioClipEditing(js) {
+  const id = await js("crypto.randomUUID()");
+  const call = (method, ...args) => js(`window.desktop[${JSON.stringify(method)}](...${JSON.stringify([id, ...args])})`);
+  const summary = () => call("summary");
+  await call("add", "Keys", "gm.piano");
+  const before = await summary();
+  assert.equal(before.audio_envelope_v1, true);
+
+  const profile = app.getPath("userData");
+  const source = path.join(profile, "audio-clip-editing.wav");
+  const wav = referenceChords();
+  writeFileSync(source, wav);
+  const { dialog } = require("electron");
+  const picker = dialog.showOpenDialog;
+  let imported;
+  try {
+    dialog.showOpenDialog = async (_window, options) => {
+      assert.ok(options.properties.includes("openFile"));
+      return { canceled: false, filePaths: [source] };
+    };
+    imported = await call("importSample", null, 1, before.revision);
+  } finally {
+    dialog.showOpenDialog = picker;
+  }
+  assert.ok(imported, "the fixture WAV imports through desktop IPC");
+  const { track_id, undo_track_id, region_id } = imported;
+  const edit = (action, payload, revision) => call("edit", track_id, action, payload, revision);
+  const regions = state => state.tracks.find(track => track.track_id === track_id).audio_regions;
+  const afterImport = await summary();
+  assert.equal(undo_track_id, track_id);
+  assert.equal(afterImport.edit_history.undo, undo_track_id);
+  assert.equal(afterImport.tracks.length, before.tracks.length + 1);
+  assert.deepEqual(regions(afterImport).map(region => region.region_id), [region_id]);
+
+  const undone = await call("edit", undo_track_id, "undo", [], imported.revision);
+  const afterUndo = await summary();
+  assert.deepEqual(afterUndo.tracks, before.tracks);
+  assert.equal(afterUndo.edit_history.redo, undo_track_id);
+  const media = path.join(profile, "tasks", id, "media", imported.source);
+  assert.deepEqual(readFileSync(media), wav);
+  const redone = await call("edit", undo_track_id, "redo", [], undone.revision);
+  assert.deepEqual((await summary()).tracks, afterImport.tracks);
+
+  const envelope = { gain_db: -5.5, fade_in_samples: 600, fade_out_samples: 1200 };
+  const gained = await edit("audio_envelope", { region_id, ...envelope }, redone.revision);
+  const original = regions(afterImport)[0];
+  assert.deepEqual(regions(await summary()), [{ ...original, ...envelope }]);
+  const start = original.position_samples + 1200;
+  const length = original.length_samples - 3600;
+  const trimmed = await edit("apply", [
+    { op: "audio_crop", region_id, start_sample: start, length_samples: length, source_offset_samples: 1200 },
+  ], gained.revision);
+  const samplesPerBeat = afterImport.timeline.sample_rate * 60 / afterImport.timeline.bpm;
+  const trimmedRegion = {
+    ...original, ...envelope, position_samples: start, length_samples: length, offset_samples: 1200,
+    start_beat: start / samplesPerBeat, end_beat: (start + length) / samplesPerBeat,
+    max_length_samples: original.length_samples - 1200,
+  };
+  assert.deepEqual(regions(await summary()), [trimmedRegion]);
+  await edit("apply", [{ op: "audio_crop", region_id, source_offset_samples: 1800 }], trimmed.revision);
+  const expected = [{ ...trimmedRegion, offset_samples: 1800, max_length_samples: original.length_samples - 1800 }];
+  assert.deepEqual(regions(await summary()), expected);
+
+  // Fork saves the original and releases its engine session. Summary reopens it from disk.
+  const copy = await call("forkThread");
+  try {
+    assert.deepEqual(regions(await summary()), expected);
+    assert.deepEqual(readFileSync(media), wav);
+  } finally {
+    await js(`window.desktop.deleteThread(${JSON.stringify(copy.id)})`);
+  }
+}
+
+function observeVocalCaptureHandlers() {
+  const { ipcMain, session } = require("electron");
+  const operations = new Map();
+  const permissions = {};
+  const handle = ipcMain.handle;
+  ipcMain.handle = function (channel, handler) {
+    if (channel === "desktop-project" || channel === "desktop-recording") operations.set(channel, handler);
+    if (operations.size === 2) ipcMain.handle = handle;
+    return handle.call(this, channel, handler);
+  };
+  app.whenReady().then(() => {
+    const ses = session.defaultSession;
+    for (const [kind, setter] of [
+      ["check", "setPermissionCheckHandler"],
+      ["request", "setPermissionRequestHandler"],
+    ]) {
+      const set = ses[setter];
+      ses[setter] = function (handler) {
+        permissions[kind] = handler;
+        ses[setter] = set;
+        return set.call(this, handler);
+      };
+    }
+  });
+  return { operations, permissions };
+}
+
+async function checkVocalWorklet(js) {
+  const result = await js(`(async () => {
+    const violations = [];
+    const onViolation = event => violations.push([event.effectiveDirective, event.blockedURI]);
+    document.addEventListener("securitypolicyviolation", onViolation);
+    const context = new AudioContext({ sinkId: { type: "none" } });
+    const url = new URL("./vocal-capture-worklet.js", document.baseURI).href;
+    let error = null;
+    try {
+      await context.audioWorklet.addModule(url);
+      const worklet = new AudioWorkletNode(context, "vocal-capture", {
+        processorOptions: { channels: 1, chunkFrames: 128, credits: 1 },
+      });
+      worklet.port.close();
+    } catch (failure) {
+      error = String(failure);
+    } finally {
+      await context.close();
+      await new Promise(resolve => setTimeout(resolve, 0));
+      document.removeEventListener("securitypolicyviolation", onViolation);
+    }
+    return {
+      url, error, violations,
+      csp: document.querySelector('meta[http-equiv="Content-Security-Policy"]').content,
+    };
+  })()`);
+  const { pathToFileURL } = require("node:url");
+  assert.equal(result.url, pathToFileURL(path.resolve(__dirname, "../../dist/ui/vocal-capture-worklet.js")).href);
+  const directives = result.csp.split(";").map(directive => directive.trim());
+  assert.ok(directives.includes("connect-src 'none'"));
+  assert.ok(directives.includes("script-src 'self'"));
+  assert.deepEqual(result.violations, []);
+  assert.equal(result.error, null);
+}
+
+async function checkVocalPermissions(win, js, id, permissions) {
+  assert.equal(typeof permissions.check, "function");
+  assert.equal(typeof permissions.request, "function");
+  const sender = win.webContents;
+  const details = { isMainFrame: true, requestingUrl: sender.getURL() };
+  const check = (mediaType = "audio", permission = "media", extra = {}) =>
+    permissions.check(sender, permission, "file://", { ...details, mediaType, ...extra });
+  const request = (mediaTypes = ["audio"], permission = "media") => {
+    const decisions = [];
+    permissions.request(sender, permission, value => decisions.push(value), { ...details, mediaTypes });
+    assert.equal(decisions.length, 1);
+    return decisions[0];
+  };
+
+  assert.equal(check(), false);
+  assert.equal(request(), false);
+  const requireGesture = { granted: false, expiresAt: 0, reason: "user_gesture_required" };
+  assert.deepEqual(await js(`window.desktop.recording.requestMicGrant(${JSON.stringify(id)})`), requireGesture);
+
+  // Use the real sandboxed preload and native input. Consult the installed
+  // permission callbacks directly so the cases do not depend on an OS mic.
+  await js(`(() => {
+    const button = document.createElement("button");
+    button.id = "fixture-record-mic";
+    button.type = "button";
+    button.dataset.recordMic = ${JSON.stringify(id)};
+    button.textContent = "Fixture microphone";
+    Object.assign(button.style, { position: "fixed", top: "40px", left: "40px", zIndex: "2147483647" });
+    document.body.append(button);
+    button.addEventListener("click", event => {
+      window.fixtureMicClick = {
+        trusted: event.isTrusted,
+        grant: window.desktop.recording.requestMicGrant(${JSON.stringify(id)}),
+      };
+    });
+  })()`);
+  assert.deepEqual(await js(`(async () => {
+    document.getElementById("fixture-record-mic").click();
+    return [window.fixtureMicClick.trusted, await window.fixtureMicClick.grant];
+  })()`), [false, requireGesture]);
+  win.focus();
+  sender.focus();
+  const point = await js(`(() => {
+    const r = document.getElementById("fixture-record-mic").getBoundingClientRect();
+    return { x: Math.floor(r.left + r.width / 2), y: Math.floor(r.top + r.height / 2) };
+  })()`);
+  async function clickGrant() {
+    await js("delete window.fixtureMicClick");
+    sender.sendInputEvent({ type: "mouseMove", ...point });
+    for (const type of ["mouseDown", "mouseUp"])
+      sender.sendInputEvent({ type, ...point, button: "left", clickCount: 1 });
+    return js(`(async () => {
+      const deadline = performance.now() + 5000;
+      while (!window.fixtureMicClick && performance.now() < deadline)
+        await new Promise(resolve => setTimeout(resolve, 10));
+      if (!window.fixtureMicClick?.trusted) throw Error("expected a trusted record-button click");
+      return window.fixtureMicClick.grant;
+    })()`);
+  }
+  async function grant() {
+    const start = Date.now();
+    const result = await clickGrant();
+    assert.equal(result.granted, true, JSON.stringify(result));
+    assert.ok(result.expiresAt > Date.now() && result.expiresAt <= start + 20_000);
+    return result;
+  }
+
+  await js('document.getElementById("fixture-record-mic").removeAttribute("data-record-mic")');
+  assert.deepEqual(await clickGrant(), requireGesture);
+  await js(`document.getElementById("fixture-record-mic").dataset.recordMic = ${JSON.stringify(id)}`);
+  await grant();
+  assert.equal(check("video"), false);
+  assert.equal(check("audio", "media", { mediaTypes: ["audio", "video"] }), false);
+  assert.equal(check("audio", "notifications"), false);
+  assert.equal(request([], "notifications"), false);
+  assert.equal(check("audio", "media", { isMainFrame: false }), false);
+  assert.equal(check("audio", "media", { requestingUrl: "file:///other.html" }), false);
+  assert.equal(check(), true);
+  assert.equal(request(["video"]), false);
+  assert.equal(request(), false, "a rejected video request consumes the pending grant");
+
+  await grant();
+  assert.equal(request(["audio", "video"]), false);
+  await grant();
+  assert.equal(check(), true);
+  assert.equal(request(), true);
+  assert.equal(check(), false);
+  assert.equal(request(), false, "successful permission requests consume the grant");
+  assert.deepEqual(await js(`window.desktop.recording.requestMicGrant(${JSON.stringify(id)})`), requireGesture);
+
+  const expiring = await grant();
+  const now = Date.now;
+  try {
+    Date.now = () => expiring.expiresAt;
+    assert.equal(check(), false);
+    assert.equal(request(), false);
+  } finally {
+    Date.now = now;
+  }
+  await grant();
+  await js(`window.desktop.recording.revokeMicGrant(${JSON.stringify(id)})`);
+  assert.equal(check(), false);
+  assert.equal(request(), false);
+  return { grant, clickGrant, request };
+}
+
+async function checkVocalCapture(win, js, { operations, permissions }) {
+  const { createHash, randomUUID } = require("node:crypto");
+  const { existsSync, statSync } = require("node:fs");
+  const fs = require("node:fs/promises");
+  const { setTimeout: delay } = require("node:timers/promises");
+  const { VocalTakeSession } = require("../../src/vocal-take-session.ts");
+  const id = process.env.DESKTOP_TEST_VOCAL_TASK;
+  const root = path.join(app.getPath("userData"), "tasks", id);
+  const media = path.join(root, "media");
+  const staging = path.join(media, ".vocal-capture");
+  const summary = () => project("summary");
+  function project(method, ...args) {
+    return js(`window.desktop[${JSON.stringify(method)}](...${JSON.stringify([id, ...args])})`);
+  }
+  function record(method, ...args) {
+    return js(`window.desktop.recording[${JSON.stringify(method)}](...${JSON.stringify(args)})`);
+  }
+  const sampleRate = 48000;
+  const options = { sampleRate, channels: 1, maxDurationSec: 1 };
+  const begin = (settings = options) => record("beginCapture", id, settings);
+  const invalid = (call, code) => assert.rejects(call, new RegExp(`\\b${code}\\b`));
+  assert.equal(await js("typeof require + '/' + typeof process"), "undefined/undefined");
+  const sender = win.webContents;
+  const event = { sender, senderFrame: sender.mainFrame };
+  const projectHandler = operations.get("desktop-project");
+  const recordingHandler = operations.get("desktop-recording");
+  assert.equal(typeof projectHandler, "function");
+  assert.equal(typeof recordingHandler, "function");
+  await invalid(begin(), "recording_inactive_task");
+  const before = await project("addAudio", "Fixture vocals");
+  const trackId = before.tracks.at(-1).track_id;
+  assert.equal(before.tracks.at(-1).kind, "audio");
+  assert.equal(before.audio_stream_v1, true);
+  assert.deepEqual(readdirSync(staging), []);
+  assert.deepEqual(readdirSync(media), [".vocal-capture"]);
+  await invalid(recordingHandler(event, id, "unknownMethod"), "recording_forbidden");
+  await invalid(recordingHandler({ ...event, senderFrame: null }, id, "beginCapture", options), "recording_forbidden");
+  await invalid(record("beginCapture", "invalid-id", options), "recording_forbidden");
+  const other = randomUUID();
+  await invalid(record("beginCapture", other, options), "recording_inactive_task");
+  assert.equal(existsSync(path.join(path.dirname(root), other)), false);
+  for (const method of await js("Object.keys(window.desktop.recording)"))
+    await invalid(projectHandler(event, id, method), "recording_forbidden");
+
+  const mic = await checkVocalPermissions(win, js, id, permissions);
+  await invalid(begin(), "mic_grant_required");
+  async function start(settings) {
+    await mic.grant();
+    const capture = await begin(settings);
+    assert.equal(mic.request(), true);
+    return capture;
+  }
+  function write(sessionId, seq, pcm, taskId = id) {
+    return js(`window.desktop.recording.writeCaptureChunk(...${JSON.stringify([taskId, sessionId, seq])}, ${pcm})`);
+  }
+  const writeSample = (sessionId, seq) => write(sessionId, seq, "new Float32Array([0.25]).buffer");
+
+  // Hold the first payload write open to exercise queue admission deterministically.
+  const gate = Promise.withResolvers();
+  const open = fs.open;
+  fs.open = async function (file, flags, ...args) {
+    const handle = await open.call(this, file, flags, ...args);
+    if (flags === "wx+" && typeof file === "string" && path.dirname(file) === staging && file.endsWith(".part")) {
+      const fileWrite = handle.write.bind(handle);
+      handle.write = async (bytes, offset, length, position) => {
+        if (position > 0) await gate.promise;
+        return fileWrite(bytes, offset, length, position);
+      };
+    }
+    return handle;
+  };
+  let sessionId;
+  try {
+    const capture = await start({ ...options, maxDurationSec: 16 / sampleRate });
+    ({ sessionId } = capture);
+    assert.equal(capture.maxInflightChunks, 4);
+    assert.equal(capture.maxBytes, 16 * 4);
+    assert.equal(readdirSync(staging).filter(name => name.endsWith(".part")).length, 1);
+    await js(`window.desktop.summary(${JSON.stringify(other)})`);
+    await invalid(write(sessionId, 0, "new Float32Array([0.25]).buffer", other), "recording_invalid_session");
+    await invalid(record("beginCapture", other, options), "mic_grant_required");
+    await invalid(writeSample(sessionId, 1), "recording_invalid_seq");
+    await invalid(write(sessionId, 0, "new ArrayBuffer(3)"), "recording_invalid_pcm");
+    await invalid(write(sessionId, 0, "new Float32Array([NaN]).buffer"), "recording_invalid_pcm");
+    await invalid(write(sessionId, 0, "new Float32Array(17).buffer"), "recording_quota_exceeded");
+    const overflow = await js(`(async () => {
+      const count = ${capture.maxInflightChunks};
+      const write = seq => window.desktop.recording.writeCaptureChunk(
+        ...${JSON.stringify([id, sessionId])}, seq, new Float32Array([0.25]).buffer);
+      window.fixtureAcks = Promise.allSettled(Array.from({ length: count }, (_, seq) => write(seq)));
+      let timer;
+      try {
+        return await Promise.race([
+          write(count).then(() => "extra write accepted", error => error.message),
+          new Promise(resolve => { timer = setTimeout(() => resolve("extra write stalled"), 5000); }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    })()`);
+    assert.match(overflow, /\brecording_backpressure\b/);
+  } finally {
+    fs.open = open;
+    gate.resolve();
+  }
+  const acks = await js("window.fixtureAcks");
+  assert.deepEqual(acks.map(({ status, value }) => [status, value?.ackSeq, value?.totalFrames]),
+    [["fulfilled", 0, 1], ["fulfilled", 1, 2], ["fulfilled", 2, 3], ["fulfilled", 3, 4]]);
+  await invalid(writeSample(sessionId, 3), "recording_invalid_seq");
+  await invalid(write(sessionId, 4, "new Float32Array(13).buffer"), "recording_quota_exceeded");
+  assert.equal((await writeSample(sessionId, 4)).ackSeq, 4);
+  await record("cancelCapture", id, sessionId);
+  assert.deepEqual(readdirSync(staging), []);
+  await invalid(writeSample(sessionId, 5), "recording_invalid_session");
+  await invalid(begin(), "mic_grant_required");
+
+  const takeSession = new VocalTakeSession(id, {
+    commitTake: (...args) => record("commitTake", ...args),
+    discardTake: (...args) => record("discardTake", ...args),
+  });
+  const captures = [];
+  for (const [index, amplitude] of [0.25, 0.5, 0.75].entries()) {
+    const { sessionId: captureId } = await start();
+    const frames = 4800 + index * 480;
+    const pattern = [amplitude, -amplitude, 0, amplitude / 2];
+    const pcm = `Float32Array.from({length: ${frames}}, (_, i) => ${JSON.stringify(pattern)}[i % 4]).buffer`;
+    assert.deepEqual(await write(captureId, 0, pcm), { ackSeq: 0, totalFrames: frames, bufferedBytes: 0 });
+    const take = await record("finishCapture", id, captureId);
+    assert.equal(take.frames, frames);
+    assert.equal(take.durationSec, frames / sampleRate);
+    assert.equal(take.sampleRate, sampleRate);
+    assert.equal(take.channels, 1);
+    assert.match(take.previewUrl, /^master-media:\/\/preview\/[a-f0-9-]{36}$/);
+    await invalid(record("finishCapture", id, captureId), "recording_invalid_session");
+    const names = readdirSync(staging).filter(name => !captures.some(capture => capture.name === name));
+    assert.equal(names.length, 1);
+    const [name] = names;
+    assert.match(name, /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.wav$/);
+    const file = path.join(staging, name);
+    const bytes = readFileSync(file);
+    assert.equal(bytes.toString("ascii", 0, 4), "RIFF");
+    assert.equal(bytes.readUInt32LE(4), bytes.length - 8);
+    assert.equal(bytes.toString("ascii", 8, 16), "WAVEfmt ");
+    assert.equal(bytes.readUInt16LE(20), 1);
+    assert.equal(bytes.readUInt16LE(22), 1);
+    assert.equal(bytes.readUInt32LE(24), sampleRate);
+    assert.equal(bytes.readUInt16LE(34), 24);
+    assert.equal(bytes.toString("ascii", 36, 40), "JUNK");
+    assert.equal(bytes.readUInt32LE(40), 8);
+    assert.equal(bytes.toString("ascii", 44, 56), "MMVOCAL1data");
+    assert.equal(bytes.readUInt32LE(56), frames * 3);
+    assert.equal(bytes.length, 60 + frames * 3);
+    assert.deepEqual(pattern.map((_, i) => bytes.readIntLE(60 + i * 3, 3)), pattern.map(sample => sample * 8388608));
+    assert.equal(take.sha256, createHash("sha256").update(bytes).digest("hex"));
+    assert.equal(takeSession.addTake(take), true);
+    captures.push({ take, name, file, bytes });
+  }
+  assert.equal(new Set(captures.map(({ take }) => take.previewUrl)).size, 3);
+  await invalid(mic.clickGrant(), "recording_quota_exceeded");
+  await invalid(begin(), "recording_quota_exceeded");
+  assert.equal((await summary()).revision, before.revision);
+
+  for (const { take } of [captures[0], captures[2], captures[1]]) {
+    assert.equal(takeSession.setAuditioningTake(take.takeId), true);
+    const active = takeSession.getState();
+    assert.equal(active.auditioningTakeId, take.takeId);
+    assert.equal(active.selectedTakeId, captures[2].take.takeId);
+    const preview = active.takes.find(entry => entry.takeId === active.auditioningTakeId);
+    const duration = await js(`(async () => {
+      const audio = new Audio();
+      audio.crossOrigin = "anonymous";
+      try {
+        return await new Promise((resolve, reject) => {
+          audio.onloadedmetadata = () => resolve(audio.duration);
+          audio.onerror = () => reject(Error(audio.error?.message ?? "take preview failed"));
+          audio.src = ${JSON.stringify(preview.previewUrl)};
+        });
+      } finally {
+        audio.removeAttribute("src");
+        audio.load();
+      }
+    })()`);
+    assert.ok(Math.abs(duration - take.durationSec) < 0.001, "loaded the full active take preview");
+  }
+  const selected = captures[1];
+  assert.equal(takeSession.selectTake(selected.take.takeId), true);
+  assert.equal(takeSession.getState().auditioningTakeId, null);
+  const placement = { trackId, expectedRevision: before.revision, startSample: 4800 };
+  const input = { ...placement, takeId: selected.take.takeId, stagedToken: selected.take.stagedToken };
+  await invalid(record("commitTake", other, input), "recording_invalid_take");
+  await invalid(record("commitTake", id, { ...input, stagedToken: randomUUID() }), "recording_invalid_take");
+  // A failed discard revokes commit immediately but keeps the file reachable for retry.
+  const discarded = captures[0];
+  const { unlink } = fs;
+  let attempts = 0;
+  fs.unlink = async file => {
+    if (file === discarded.file && ++attempts === 1) throw Object.assign(Error("locked"), { code: "EPERM" });
+    return unlink(file);
+  };
+  try {
+    const { takeId, stagedToken } = discarded.take;
+    await invalid(takeSession.discardTake(takeId), "recording_io_error");
+    assert.equal(attempts, 1);
+    assert.deepEqual(readFileSync(discarded.file), discarded.bytes);
+    await invalid(record("commitTake", id, { ...placement, takeId, stagedToken }), "recording_invalid_take");
+    await takeSession.discardTake(takeId);
+    assert.equal(attempts, 2);
+    assert.equal(existsSync(discarded.file), false);
+    assert.deepEqual(takeSession.getState().discardErrors, []);
+  } finally {
+    fs.unlink = unlink;
+  }
+  const staged = statSync(selected.file, { bigint: true });
+  const durable = path.join(media, selected.name);
+  const moves = [], copies = [];
+  const { syncBuiltinESMExports } = require("node:module");
+  const { rename, copyFile } = fs;
+  fs.rename = async (from, to, ...args) => {
+    if (from === selected.file || to === durable) moves.push([from, to]);
+    return rename(from, to, ...args);
+  };
+  fs.copyFile = async (from, to, ...args) => {
+    if (from === selected.file || to === durable) copies.push([from, to]);
+    return copyFile(from, to, ...args);
+  };
+  syncBuiltinESMExports();
+  let committed;
+  try {
+    committed = await takeSession.commitSelectedTake(placement);
+  } finally {
+    fs.rename = rename;
+    fs.copyFile = copyFile;
+    syncBuiltinESMExports();
+  }
+  assert.deepEqual(moves, [[selected.file, durable]]);
+  assert.deepEqual(copies, []);
+  const after = await summary();
+  assert.equal(committed.source, selected.name);
+  assert.equal(committed.track_id, trackId);
+  assert.equal(committed.undo_track_id, trackId);
+  assert.equal(committed.revision, before.revision + 1);
+  assert.equal(committed.position_samples, placement.startSample);
+  assert.equal(after.edit_history.undo, trackId);
+  assert.deepEqual(after.tracks.flatMap(track => track.audio_regions ?? []).map(region => [region.region_id, region.source]),
+    [[committed.region_id, selected.name]]);
+  const state = takeSession.getState();
+  assert.equal(state.committedTakeId, selected.take.takeId);
+  assert.deepEqual(state.takes.map(take => take.takeId), [selected.take.takeId]);
+  assert.deepEqual(state.discardErrors, []);
+  assert.deepEqual(readdirSync(staging), []);
+  assert.deepEqual(readdirSync(media).sort(), [".vocal-capture", selected.name]);
+
+  function assertSameMedia() {
+    const file = statSync(durable, { bigint: true });
+    assert.ok(staged.ino > 0n, "filesystem must expose the staged file identity");
+    assert.deepEqual([file.dev, file.ino, file.nlink], [staged.dev, staged.ino, 1n], "commit moves the same file");
+    assert.deepEqual(readFileSync(durable), selected.bytes);
+  }
+  assertSameMedia();
+  await invalid(record("commitTake", id, input), "recording_invalid_take");
+  for (const { take } of captures)
+    await invalid(record("discardTake", id, take.takeId), "recording_invalid_take");
+  const undone = await project("edit", committed.undo_track_id, "undo", [], committed.revision);
+  const afterUndo = await summary();
+  assert.deepEqual(afterUndo.tracks, before.tracks);
+  assert.equal(afterUndo.edit_history.redo, committed.undo_track_id);
+  assertSameMedia();
+  const redone = await project("edit", committed.undo_track_id, "redo", [], undone.revision);
+  const afterRedo = await summary();
+  assert.equal(afterRedo.revision, redone.revision);
+  assert.deepEqual(afterRedo.tracks, after.tracks);
+  assertSameMedia();
+
+  const disconnected = await start();
+  await writeSample(disconnected.sessionId, 0);
+  assert.equal(readdirSync(staging).filter(name => name.endsWith(".part")).length, 1);
+  const reloaded = onceEvent(sender, "did-finish-load");
+  sender.reload();
+  await reloaded;
+  const deadline = Date.now() + 5000;
+  while (readdirSync(staging).length && Date.now() < deadline) await delay(20);
+  assert.deepEqual(readdirSync(staging), []);
+  await invalid(record("finishCapture", id, disconnected.sessionId), "recording_invalid_session");
+  assertSameMedia();
+}
+
+function observeVocalEditorIPC() {
+  const { ipcMain } = require("electron");
+  const calls = [];
+  const handle = ipcMain.handle;
+  ipcMain.handle = function (channel, handler) {
+    if (channel !== "desktop-project") return handle.call(this, channel, handler);
+    ipcMain.handle = handle;
+    return handle.call(this, channel, async (event, id, op, ...args) => {
+      const result = await handler(event, id, op, ...args);
+      if (op === "vocalAnalyze" || op === "vocalDryPreview" ||
+          (op === "edit" && ["vocal_patch", "undo", "redo"].includes(args[1]))) {
+        calls.push({ id, op, args, result });
+      }
+      return result;
+    });
+  };
+  return calls;
+}
+
+function vocalEditorWave(sampleRate) {
+  const pitches = [60, 62, 64];
+  const phraseFrames = Math.round(sampleRate * 0.65);
+  const frames = phraseFrames * pitches.length;
+  const wav = Buffer.alloc(44 + frames * 2);
+  wav.write("RIFF", 0);
+  wav.writeUInt32LE(wav.length - 8, 4);
+  wav.write("WAVEfmt ", 8);
+  wav.writeUInt32LE(16, 16);
+  wav.writeUInt16LE(1, 20);
+  wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(sampleRate, 24);
+  wav.writeUInt32LE(sampleRate * 2, 28);
+  wav.writeUInt16LE(2, 32);
+  wav.writeUInt16LE(16, 34);
+  wav.write("data", 36);
+  wav.writeUInt32LE(frames * 2, 40);
+  for (const [index, pitch] of pitches.entries()) {
+    const hz = 440 * 2 ** ((pitch + 0.27 - 69) / 12);
+    for (let i = 0; i < phraseFrames; i++) {
+      const time = i / sampleRate - 0.06;
+      const envelope = Math.max(0, Math.min(1, time / 0.02, (0.52 - time) / 0.02));
+      const phase = 2 * Math.PI * hz * time;
+      const tone = 10000 * Math.sin(phase) + 3000 * Math.sin(2 * phase) + 1500 * Math.sin(3 * phase);
+      wav.writeInt16LE(Math.round(envelope * tone), 44 + (index * phraseFrames + i) * 2);
+    }
+  }
+  return wav;
+}
+
+async function checkVocalEditor(win, js, calls) {
+  const { dialog } = require("electron");
+  const { setTimeout: delay } = require("node:timers/promises");
+  const query = selector => `document.querySelector(${JSON.stringify(selector)})`;
+  const hook = name => query(`[data-testid="${name}"]`);
+  const editor = hook("vocal-editor");
+  const canvas = hook("vocal-editor-canvas");
+  const entry = hook("vocal-edit-open");
+  const play = hook("vocal-editor-play");
+  const toggle = hook("vocal-editor-ab-toggle");
+  const playhead = query(".vocal-editor-playhead");
+  const active = "JSON.parse(localStorage.getItem('music-workspace') ?? '{}').active";
+  const ready = `${editor}?.getAttribute('aria-busy') === 'false' && !${play}.disabled`;
+  const boxes = "window.fixtureVocalCanvas.boxes";
+  const sampleRate = 48000;
+  const profile = app.getPath("userData");
+  const source = path.join(profile, "vocal-editor.wav");
+  const wav = vocalEditorWave(sampleRate);
+  writeFileSync(source, wav);
+
+  async function wait(label, condition) {
+    const deadline = Date.now() + 30000;
+    do {
+      const error = await js(`${editor}?.querySelector('[role=alert]')?.textContent`);
+      assert.ok(!error, error);
+      const value = typeof condition === "string" ? await js(condition) : condition();
+      if (value) return value;
+      await delay(40);
+    } while (Date.now() < deadline);
+    throw Error(`Vocal Editor timeout waiting for ${label}\n${await js("document.body.innerText")}`);
+  }
+  async function click(element) {
+    await wait(element, `${element}?.getClientRects().length && !${element}.disabled`);
+    await js(`${element}.click()`);
+  }
+  const call = (id, method, ...args) =>
+    js(`window.desktop[${JSON.stringify(method)}](...${JSON.stringify([id, ...args])})`);
+  async function withPicker(file, property, action) {
+    const picker = dialog.showOpenDialog;
+    try {
+      dialog.showOpenDialog = async (_owner, options) => {
+        assert.ok(options.properties.includes(property));
+        return { canceled: false, filePaths: [file] };
+      };
+      return await action();
+    } finally {
+      dialog.showOpenDialog = picker;
+    }
+  }
+  const importVocal = (id, revision) =>
+    withPicker(source, "openFile", () => call(id, "importSample", null, 0, revision));
+  const historyAt = revision => `${query(".history-controls")}?.title === '工程 r${revision}'`;
+  async function mouse(type, element, x, y, modifiers = []) {
+    const point = await js(`(() => {
+      const { left, top, width, height } = ${element}.getBoundingClientRect();
+      return { x: Math.round(left + (${x} ?? width / 2)), y: Math.round(top + (${y} ?? height / 2)) };
+    })()`);
+    if (type === "mouseDown") {
+      assert.ok(await js(`${element}.contains(document.elementFromPoint(${point.x}, ${point.y}))`),
+        "Electron input point must hit the intended control");
+    }
+    win.webContents.sendInputEvent({ type, ...point, button: "left", clickCount: 1, modifiers });
+  }
+  const nextFrame = () => js("new Promise(resolve => requestAnimationFrame(() => resolve()))");
+  async function gesture(element, x = null, y = null, dx = 0, dy = 0, afterMove) {
+    await js(`${element}.scrollIntoView({ block: 'nearest', inline: 'nearest' })`);
+    await mouse("mouseMove", element, x, y);
+    await mouse("mouseDown", element, x, y);
+    await nextFrame();
+    if (dx || dy) {
+      await mouse("mouseMove", element, x + dx, y + dy, ["leftButtonDown"]);
+      if (afterMove) await afterMove();
+    }
+    await mouse("mouseUp", element, x === null ? null : x + dx, y === null ? null : y + dy);
+    await nextFrame();
+  }
+
+  await click(query(".new-chat-action"));
+  const id = await wait("active project", active);
+  const summary = () => call(id, "summary");
+  assert.equal((await summary()).schema_version, "2.0");
+  const { addedTrack: midiTrack, revision: midiRevision } = await call(id, "add", "Fixture keys", "gm.piano");
+  const midi = await call(id, "edit", midiTrack, "apply", [{ op: "clip_create", start: 0, length: 4 }], midiRevision);
+  const imported = await importVocal(id, midi.revision);
+  assert.ok(imported, "imported synthetic vocal");
+  const { track_id: trackId, region_id: regionId } = imported;
+  const before = await summary();
+  assert.equal(before.revision, imported.revision);
+  const vocalEdit = state => state.tracks.find(track => track.track_id === trackId)
+    .audio_regions.find(region => region.region_id === regionId).vocal_edit ?? null;
+  assert.equal(vocalEdit(before), null);
+  await click(query(".pane-toggle"));
+  await click(query(".studio-focus"));
+  await wait("vocal entry", `${entry}?.getClientRects().length && !${entry}.disabled`);
+  assert.deepEqual(await js(`[${entry}.dataset.trackId, ${entry}.dataset.regionId]`), [trackId, regionId]);
+  assert.equal(await js(`document.querySelectorAll('[data-testid=vocal-edit-open]').length`), 1);
+
+  // Observe the overlay's actual note drawings so pointer positions follow
+  // canvas scaling, scrolling and reflow without copying its layout math.
+  await js(`(() => {
+    const prototype = CanvasRenderingContext2D.prototype;
+    const { clearRect, roundRect } = prototype;
+    const state = window.fixtureVocalCanvas = { boxes: [] };
+    prototype.clearRect = function (...args) {
+      if (this.canvas.dataset.testid === 'vocal-editor-canvas') state.boxes = [];
+      return clearRect.apply(this, args);
+    };
+    prototype.roundRect = function (x, y, width, height, ...args) {
+      if (this.canvas.dataset.testid === 'vocal-editor-canvas') {
+        const { a, d, e, f } = this.getTransform();
+        state.boxes.push({ x: x + e / a, y: y + f / d + height / 2, width, height });
+      }
+      return roundRect.call(this, x, y, width, height, ...args);
+    };
+    state.restore = () => {
+      prototype.clearRect = clearRect;
+      prototype.roundRect = roundRect;
+      delete window.fixtureVocalCanvas;
+    };
+  })()`);
+
+  try {
+    win.focus();
+    await click(entry);
+    await wait("initial analysis and note bubbles", `${ready} && ${canvas}?.width > 0 && ${boxes}.length >= 3`);
+    const { result: analysis } = await wait("analysis receipt",
+      () => calls.find(call => call.id === id && call.op === "vocalAnalyze"));
+    assert.equal(analysis.sample_rate, sampleRate);
+    assert.equal(analysis.total_frames, (wav.length - 44) / 2);
+    const initialNoteCount = await js(`${boxes}.length`);
+    const defaultStrength = Number(await js(`${hook("vocal-editor-strength")}.value`));
+    assert.equal(defaultStrength, 0.8);
+    await js(`window.fixtureVocalCanvas.canvas = ${canvas}`);
+
+    let revision = before.revision;
+    const edits = () => calls.filter(call => call.id === id && call.op === "edit");
+    async function edit(action, operation, noteCount) {
+      const previousRevision = revision;
+      revision++;
+      await wait(`${operation ?? action} at revision ${revision}`,
+        `${historyAt(revision)} && ${ready} && ${boxes}.length === ${noteCount}`);
+      assert.equal(await js(`${canvas} === window.fixtureVocalCanvas.canvas`), true);
+      const receipt = edits().at(-1);
+      assert.equal(edits().length, revision - before.revision);
+      assert.deepEqual(receipt.args.slice(0, 2), [trackId, action]);
+      assert.equal(receipt.args[3], previousRevision);
+      assert.equal(receipt.result.revision, revision);
+      if (operation) {
+        assert.equal(receipt.args[2].region_id, regionId);
+        assert.equal(receipt.args[2].patch.op, operation);
+      }
+      const state = await summary();
+      assert.equal(state.revision, revision);
+      if (operation) assert.deepEqual(receipt.result.vocal_edit, vocalEdit(state));
+      return vocalEdit(state);
+    }
+    const noteBox = index => js(`${boxes}[${index}]`);
+    async function selectNote(index) {
+      const { x, y, width } = await noteBox(index);
+      await gesture(canvas, x + width / 2, y);
+    }
+    const previews = () => calls.filter(call => call.id === id && call.op === "vocalDryPreview");
+    await selectNote(0);
+    await wait("selected note", `${hook("vocal-editor-note-bar")} && ${ready}`);
+    let bubble = await noteBox(0);
+    await gesture(canvas, bubble.x + bubble.width / 2, bubble.y, 0, -(bubble.height + 3),
+      () => wait("drag preview", () => previews().find(call => call.args[0].vocal_edit)));
+    const pitched = await edit("vocal_patch", "set", initialNoteCount);
+    const [pitchNote] = pitched.note_overrides;
+    assert.equal(pitchNote.pitch_shift_cents, 100);
+    const pitchRevision = revision;
+
+    bubble = await noteBox(0);
+    await gesture(canvas, bubble.x + bubble.width - 2, bubble.y, 12);
+    const warped = await edit("vocal_patch", "warp", initialNoteCount);
+    assert.deepEqual(warped.note_overrides, pitched.note_overrides);
+    assert.ok(warped.warp_anchors.some(anchor => anchor.src_frame === pitchNote.end_frame &&
+      anchor.dst_frame > anchor.src_frame));
+    const warpRevision = revision;
+
+    await selectNote(0);
+    await click(hook("vocal-editor-note-split"));
+    const split = await edit("vocal_patch", "split", initialNoteCount + 1);
+    const [splitFrame] = split.split_frames;
+    assert.ok(pitchNote.start_frame < splitFrame && splitFrame < pitchNote.end_frame);
+    const splitRevision = revision;
+    await selectNote(0);
+    await click(hook("vocal-editor-note-merge"));
+    const merged = await edit("vocal_patch", "merge", initialNoteCount);
+    assert.deepEqual(merged.merge_ranges, [{ start_frame: pitchNote.start_frame, end_frame: pitchNote.end_frame }]);
+    assert.ok(!merged.split_frames?.length);
+    const mergeRevision = revision;
+
+    bubble = await noteBox(0);
+    const seekX = bubble.x + bubble.width / 2;
+    const abPreview = [];
+    for (const bypass of [true, false]) {
+      await gesture(canvas, seekX, 18);
+      const startPosition = await js(`${playhead}.style.transform`);
+      await click(toggle);
+      await wait("A/B mode", `${toggle}.getAttribute('aria-pressed') === '${bypass}'`);
+      assert.equal(await js(`${playhead}.style.transform`), startPosition, "A/B keeps the seek position");
+      const previewIndex = previews().length;
+      await gesture(play);
+      const { args: [request], result } = await wait("A/B preview", () => previews()[previewIndex]);
+      assert.deepEqual([request.track_id, request.region_id, request.bypass_edit ?? false], [trackId, regionId, bypass]);
+      assert.equal(request.vocal_edit, undefined, "A/B uses the committed edit");
+      assert.deepEqual([result.start_frame, result.end_frame, result.sample_rate],
+        [request.start_frame, request.end_frame, sampleRate]);
+      assert.ok(result.frames > 0);
+      assert.equal(Buffer.from(result.wav_base64, "base64").toString("ascii", 0, 4), "RIFF");
+      await wait("A/B playback reaches the end",
+        `${play}.textContent.trim() === '播放' && ${playhead}.style.transform !== ${JSON.stringify(startPosition)}`);
+      abPreview.push({ bypass, startFrame: result.start_frame, endFrame: result.end_frame, sha256: result.content_sha256 });
+    }
+    assert.ok(abPreview[0].startFrame > 0);
+    assert.equal(abPreview[0].startFrame, abPreview[1].startFrame);
+    assert.equal(abPreview[0].endFrame, abPreview[1].endFrame);
+    assert.notEqual(abPreview[0].sha256, abPreview[1].sha256);
+    assert.equal((await summary()).revision, mergeRevision);
+
+    await click(query(".history-controls [aria-label=撤销]"));
+    assert.deepEqual(await edit("undo", null, initialNoteCount + 1), split);
+    const undoRevision = revision;
+    await click(query(".history-controls [aria-label=重做]"));
+    assert.deepEqual(await edit("redo", null, initialNoteCount), merged);
+    const redoRevision = revision;
+    await click(hook("vocal-editor-close"));
+    await wait("editor closed and Arranger restored", `!${editor} && !${canvas} && ${entry}?.getClientRects().length`);
+
+    const grid = query('[aria-label="编曲网格"]');
+    await js(`(() => {
+      const target = ${grid};
+      const bounds = target.getBoundingClientRect();
+      const header = document.querySelector('.track-header .track-name').getBoundingClientRect();
+      const zoom = JSON.parse(localStorage.getItem(${JSON.stringify(`arranger-${id}`)}) ?? '{}').zoom ?? 18;
+      target.dispatchEvent(new MouseEvent('dblclick', { bubbles: true,
+        clientX: bounds.left + zoom, clientY: header.top + header.height / 2 }));
+    })()`);
+    await wait("MIDI PianoRoll", `${query('[aria-label="音符网格"]')} && !${editor}`);
+    await click(query('[aria-label="关闭钢琴卷帘"]'));
+
+    const legacyDir = path.join(profile, "schema-1");
+    mkdirSync(legacyDir);
+    writeFileSync(path.join(legacyDir, "project.mproj.json"), readFileSync(
+      path.resolve(__dirname, "../../../examples/knock-fate-showcase/project/project.mproj.json")));
+    const legacyId = await withPicker(legacyDir, "openDirectory", async () => {
+      await click(query(".open-project"));
+      return wait("active legacy project", `${active} !== ${JSON.stringify(id)} && ${active}`);
+    });
+    const legacyBefore = await call(legacyId, "summary");
+    assert.equal(legacyBefore.schema_version, "1.0");
+    const legacyImport = await importVocal(legacyId, legacyBefore.revision);
+    assert.ok(legacyImport, "imported the same synthetic vocal into Schema 1.0");
+    assert.equal((await call(legacyId, "summary")).schema_version, "1.0");
+    await wait("legacy audio track in Arranger", `${historyAt(legacyImport.revision)} &&
+      document.querySelectorAll('.track-header').length === ${legacyBefore.tracks.length + 1}`);
+    assert.equal(await js(`!${entry} && !${editor}`), true);
+
+    return {
+      scenario: "vocal-editor", schemaVersion: before.schema_version, sampleRate, entryVisible: true,
+      editorOpened: true, defaultStrength, initialNoteCount, pitchEdited: true, timingWarped: true,
+      noteSplit: true, notesMerged: true, abPreview, undoRestored: true, redoRestored: true,
+      editorClosed: true, midiDoubleClick: true, schema1EntryHidden: true,
+      revisions: { imported: before.revision, pitch: pitchRevision, warp: warpRevision, split: splitRevision,
+        merge: mergeRevision, undo: undoRevision, redo: redoRevision },
+    };
+  } finally {
+    await js("window.fixtureVocalCanvas.restore()");
+  }
+}
+
+const vocalEditor = (process.env.DESKTOP_TEST_SCENARIO ?? process.env.SCENARIO) === "vocal-editor"
+  ? observeVocalEditorIPC()
+  : undefined;
+const vocalCapture = process.env.DESKTOP_TEST_SCENARIO === "vocal-capture"
+  ? observeVocalCaptureHandlers()
+  : undefined;
+
+// Session.fetch has no workbench frame. Exercise Range and HEAD on the actual
+// registered handler, and keep the window's media playback checks below.
+let serveMedia;
+if (process.env.DESKTOP_TEST_SCENARIO === "workbench") {
+  app.whenReady().then(() => {
+    const { protocol } = require("electron");
+    const handle = protocol.handle;
+    protocol.handle = function (scheme, handler) {
+      if (scheme === "master-media") {
+        serveMedia = handler;
+        protocol.handle = handle;
+      }
+      return handle.call(this, scheme, handler);
+    };
+  });
+}
+
 writeFileSync(
   path.join(process.env.DESKTOP_TEST_PROFILE, "model-providers.json"),
   JSON.stringify({ activeProviderId: null, providers: [] }),
@@ -788,6 +1664,25 @@ app.once("browser-window-created", (_event, win) => {
       const js = (code) => win.webContents.executeJavaScript(code).catch(error => { throw Error(code + '\n' + error.message); });
       if (manual) {
         await manual.capture({ app, win, js, resizeWindow });
+        win.close();
+        app.quit();
+        return;
+      }
+      if (process.env.DESKTOP_TEST_SCENARIO === "audio-clip-editing") {
+        await checkAudioClipEditing(js);
+        win.close();
+        app.quit();
+        return;
+      }
+      if (vocalCapture || process.env.DESKTOP_TEST_SCENARIO === "vocal-worklet") {
+        if (vocalCapture) await checkVocalCapture(win, js, vocalCapture);
+        else await checkVocalWorklet(js);
+        win.close();
+        app.quit();
+        return;
+      }
+      if (vocalEditor) {
+        console.log(JSON.stringify(await checkVocalEditor(win, js, vocalEditor)));
         win.close();
         app.quit();
         return;
@@ -1624,12 +2519,8 @@ app.once("browser-window-created", (_event, win) => {
           process.env.DESKTOP_TEST_PROFILE,
           "外部采样.wav",
         );
-        writeFileSync(
-          sample,
-          Buffer.from(
-            await projectB("return Array.from(await d.preview(id,'gm.piano'))"),
-          ),
-        );
+        // Four beats at 120 BPM leave a splittable clip after trimming one beat.
+        writeFileSync(sample, toneWave(4 * 24000));
         await wait("document.querySelectorAll('.track-header').length===1");
         const [x, y] = await js(
           "(()=>{const r=document.querySelector('[aria-label=编曲网格]').getBoundingClientRect();return [Math.round(r.left+72),Math.round(r.top+50)]})()",
@@ -1655,19 +2546,14 @@ app.once("browser-window-created", (_event, win) => {
           (await projectB("return (await d.summary(id)).tracks[1]")).name,
           "外部采样",
         );
-        await gesture("[aria-label=编曲网格]", 77, 112, 36, 0);
+        await gesture("[aria-label=编曲网格]", 90, 112, 36, 0);
         await wait(`(async()=>${regions}[0]?.start_beat===6)()`);
         await wait(
           "document.querySelector('.arranger').getAttribute('aria-busy')==='false'",
         );
         const beforeTrim = await js(`(async()=>${regions}[0])()`);
-        await gesture(
-          "[aria-label=编曲网格]",
-          Math.floor(beforeTrim.end_beat * 18) - 4,
-          112,
-          -18,
-          0,
-        );
+        assert.equal(beforeTrim.length_samples, 4 * 24000);
+        await gesture(".audio-clip-trim-right", 4, 8, -18, 0);
         await wait(
           `(async()=>${regions}[0]?.length_samples===${beforeTrim.length_samples - 24000})()`,
         );
@@ -3300,8 +4186,9 @@ app.once("browser-window-created", (_event, win) => {
         // The old URLs still own their lease when the replacement request starts.
         const stems = await js(lookup);
         const heard = [];
+        await assert.rejects(win.webContents.session.fetch(stems[0].url), /ERR_BLOCKED_BY_CLIENT/);
         for (const stem of stems) {
-          const response = await win.webContents.session.fetch(stem.url, { headers: { Range: "bytes=0-3" } });
+          const response = await serveMedia(new Request(stem.url, { headers: { Range: "bytes=0-3" } }));
           heard.push([stem.name, stem.relative_lufs, response.status, await response.text()]);
           await js(`window.desktop.releaseReferenceAudio(${bassThread}, ${JSON.stringify(stem.url)})`);
         }
@@ -3324,7 +4211,7 @@ app.once("browser-window-created", (_event, win) => {
         await click("＋ 音轨");
         await wait(`!${referenceDock} && document.querySelector('.sound-browser')`);
         for (const url of dockUrls) {
-          assert.equal((await win.webContents.session.fetch(url, { method: "HEAD" })).status, 404);
+          assert.equal((await serveMedia(new Request(url, { method: "HEAD" }))).status, 404);
         }
         await js("document.querySelector('[aria-label=关闭音色库]').click()");
         await wait("!document.querySelector('.sound-browser')");

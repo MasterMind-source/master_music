@@ -89,6 +89,69 @@ const errorCodes = {
     summary: "引擎报告操作执行遇到问题。",
     steps: ["核对原始错误码、当前工程和引用的音源。", "若问题持续，导出脱敏诊断包以便排查。"],
   },
+  "MM-MIX-TRUE-PEAK": {
+    rawCodes: ["true_peak_rejected"],
+    title: "全曲真峰值检查未通过",
+    summary: "确认全曲和自然尾音的真峰值低于 -0.3 dBTP 后，才能应用混音或导出成品。当前工程和撤销记录已保留。",
+    steps: ["在调音台降低主输出或过响音轨的增益，检查限幅器设置，再重新应用混音或导出。"],
+  },
+  "MM-MIX-EDIT-SCOPE": {
+    rawCodes: ["mix_tool_forbidden", "candidate_operation_forbidden"],
+    title: "本次混音仅允许调整声音",
+    summary: "已阻止超出本次混音范围的操作。",
+    steps: ["重新开始混音时，请只提出音量、声像或效果方面的调整。音符、音高或编排请单独编辑。"],
+  },
+  "MM-VOCAL-TIMEOUT": {
+    rawCodes: ["vocal_analysis_timeout", "vocal_preview_timeout"],
+    title: "人声分析或试听超时",
+    summary: "本次分析或试听未能在时限内完成。",
+    steps: ["可以重试，或缩短选中的片段后再试。"],
+  },
+  "MM-VOCAL-SYNTH": {
+    rawCodes: ["vocal_synth_failed", "vocal_cache_rebuild_failed"],
+    title: "人声修音暂未完成",
+    summary: "人声音高合成或缓存重建失败，应用没有用原声替代修音结果。",
+    steps: ["可以重试，或调整修音范围后再试。"],
+  },
+  "MM-VOCAL-CANCELLED": {
+    rawCodes: ["render_cancelled"],
+    title: "操作已取消",
+    summary: "本次分析或渲染已停止。",
+    steps: [],
+  },
+  "MM-REC-PERMISSION": {
+    rawCodes: ["mic_grant_denied", "mic_grant_required", "user_gesture_required", "recording_forbidden", "NotAllowedError", "PermissionDeniedError"],
+    title: "麦克风未获授权",
+    summary: "应用暂时无法使用麦克风。",
+    steps: ["在系统隐私设置中允许应用使用麦克风，再直接点击录音或校准按钮。"],
+  },
+  "MM-REC-DEVICE": {
+    rawCodes: ["NotFoundError", "NotReadableError", "OverconstrainedError", "recording_device_unavailable", "recording_device_lost"],
+    title: "麦克风不可用",
+    summary: "未检测到所选麦克风，设备可能已断开或正被占用。",
+    steps: ["检查设备连接和系统音频设置，重新选择麦克风后再试。"],
+  },
+  "MM-REC-CAPTURE": {
+    rawCodes: ["recording_backpressure", "recording_quota_exceeded", "recording_invalid_session", "recording_invalid_seq",
+      "recording_invalid_pcm", "recording_io_error", "recording_worklet_error", "recording_clock_missed", "recording_expired",
+      "recording_busy", "recording_backing_error", "recording_audition_failed", "recording_discard_failed",
+      "recording_empty", "recording_invalid_take", "recording_inactive_task", "recording_invalid_args", "TimeoutError"],
+    title: "本次录音操作未完成",
+    summary: "录音可能中断、暂时繁忙或已达上限。中断的录音会安全清理。",
+    steps: ["确认工程和设备已就绪。若已录满三遍，可先舍弃一遍再录。"],
+  },
+  "MM-REC-COMMIT": {
+    rawCodes: ["recording_commit_uncertain"],
+    title: "录音入轨结果待确认",
+    summary: "工程可能已保存这一遍录音。",
+    steps: ["请刷新或重新打开工程，确认时间线上是否已有该片段，再决定是否重试，以免重复入轨。"],
+  },
+  "MM-REC-PRIVACY": {
+    rawCodes: ["raw_recording_outbound_blocked"],
+    title: "原始录音仅限本地使用",
+    summary: "本地隐私保护已阻止外发。",
+    steps: ["原始人声可以在本机录制、试听和编辑，无法上传或发送给外部模型。"],
+  },
   "MM-AMT-CONFIGURATION": {
     rawCodes: ["amt_provider_not_configured", "amt_provider_configuration_invalid", "amt_python_unavailable",
       "amt_timeout_configuration_invalid", "invalid_transcription_provider_id", "transcription_provider_unavailable"],
@@ -184,6 +247,20 @@ export function findUnifiedErrorCode(rawCode: string): UnifiedErrorCode | undefi
   return undefined;
 }
 
+export function isMixErrorCode(code: unknown): code is "true_peak_rejected" | "mix_tool_forbidden" | "candidate_operation_forbidden" {
+  return code === "true_peak_rejected" || code === "mix_tool_forbidden" || code === "candidate_operation_forbidden";
+}
+
+export function recordingErrorCode(error: unknown): string | undefined {
+  const fields = error && typeof error === "object" ? error as { code?: unknown; name?: unknown; message?: unknown } : undefined;
+  const message = fields?.message ?? error;
+  const prefix = /^(?:Error:\s*)?(?:Error invoking remote method ['"][^'"]+['"]:\s*)?(?:Error:\s*)?/;
+  return [fields?.code, typeof message === "string" ? message.replace(prefix, "") : undefined, fields?.name]
+    .map(value => typeof value === "string" ? /^[a-zA-Z_]+/.exec(value)?.[0] : undefined)
+    .find(code => code && (code === "recording_cancelled" || findUnifiedErrorCode(code)?.startsWith("MM-REC-") ||
+      code === "track_missing" || code === "stale_expected_revision" || code === "locked_scope" || code === "locked_scope_violation"));
+}
+
 // Presentation only. The caller uses runtime settlement or receipts for write state and
 // runtime action rules for retry. A code or its guidance carries neither decision.
 export function describeError(error: { code?: string; details?: unknown }): ErrorGuidance & {
@@ -194,5 +271,25 @@ export function describeError(error: { code?: string; details?: unknown }): Erro
   const { code: rawCode, details } = error;
   const code = (rawCode === undefined ? undefined : findUnifiedErrorCode(rawCode)) ?? "MM-UI-UNKNOWN";
   const { title, summary, steps } = errorCodes[code];
+  if (code === "MM-MIX-TRUE-PEAK" && details && typeof details === "object") {
+    const { true_peak_dbtp, non_finite, tail_truncated, reason, candidate_state } = details as Record<string, unknown>;
+    const peak = typeof true_peak_dbtp === "number" && Number.isFinite(true_peak_dbtp) ? true_peak_dbtp : undefined;
+    const discarded = candidate_state === "ABORTED";
+    const suffix = "当前工程和撤销记录已保留。" + (discarded ? "本次待应用的混音已丢弃。" : "");
+    const retry = discarded ? "再重新生成并试听混音。" : "再重新应用混音或导出。";
+    if (non_finite === true || reason === "non_finite_audio") {
+      return { code, rawCode, details, title, summary: "检测到异常音频，无法确认真峰值。" + suffix,
+        steps: ["检查音轨和主输出上的效果器设置，可逐个旁通排查，" + retry] };
+    }
+    if (tail_truncated === true || reason === "tail_truncated" || reason === "unverified_tail") {
+      return { code, rawCode, details, title, summary: "未能完整检查歌曲的自然尾音。" + suffix,
+        steps: ["检查混响和延迟尾音，缩短过长的衰减时间，" + retry] };
+    }
+    const measurement = peak !== undefined && peak >= -0.3
+      ? `实测真峰值 ${peak} dBTP，${peak === -0.3 ? "达到" : "超过"} -0.3 dBTP 上限。`
+      : "未能确认全曲真峰值低于 -0.3 dBTP。";
+    return { code, rawCode, details, title, summary: measurement + suffix,
+      steps: ["在调音台降低主输出或过响音轨的增益，检查限幅器设置，" + retry] };
+  }
   return { code, rawCode, details, title, summary, steps };
 }
