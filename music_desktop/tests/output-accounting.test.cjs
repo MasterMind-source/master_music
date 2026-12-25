@@ -179,6 +179,9 @@ async function exportChat(t, replies, invoke) {
 }
 
 const exportProgram = (res, id, code = exportCode) => invokeTool(res, id, "music_program", { code });
+const exportBatch = (res, id, ...prefix) => invokeTool(res, id, "music_batch", {
+  steps: [...prefix, { op: exportTool, ...exportArgs }],
+});
 const stopTurn = res => fault(res, 401, { message: "fixture stops the turn" });
 
 test("a confirmed WAV export is fenced at its saved revision after restart and can rerun at a new revision", async t => {
@@ -212,17 +215,103 @@ test("a confirmed WAV export is fenced at its saved revision after restart and c
   assert.deepEqual(exported, [4, 5]);
 });
 
+test("confirmed pure WAV batches follow the host revision across edits and restart", async t => {
+  let revision = 4;
+  const exported = [];
+  const fixture = await exportChat(t, [
+    res => exportBatch(res, "first"),
+    res => exportBatch(res, "same"),
+    res => invokeTool(res, "edit", "music_mix", { action: "update", track_id: "track", volume_db: -8 }),
+    res => exportBatch(res, "after-edit"),
+    res => invokeTool(res, "direct-duplicate", exportTool, exportArgs),
+    stopTurn,
+    res => exportBatch(res, "after-reopen"),
+    res => exportBatch(res, "duplicate"),
+    res => answer(res, "已处理。"),
+  ], async (name, args, expected) => {
+    assert.equal(expected, revision);
+    if (name === "music_mix") return { status: "succeeded", revision: ++revision };
+    assert.equal(name, "music_batch");
+    exported.push(revision);
+    return { status: "succeeded", revision, steps: [
+      { index: 0, response: { status: "succeeded", revision, artifact: exportArgs.artifact } },
+    ] };
+  });
+  const snapshot = async () => ({ revision });
+  await fixture.reopen(snapshot);
+  await assert.rejects(fixture.ask());
+  revision = 6;
+  await fixture.reopen(snapshot);
+  await fixture.ask();
+  for (const id of ["same", "direct-duplicate", "duplicate"])
+    assert.equal(fixture.receipts.get(id).error_code, "ptc_write_already_dispatched");
+  assert.deepEqual(exported, [4, 5, 6]);
+});
+
+test("an unconfirmed WAV batch fences even a successful-looking step across recovery", async t => {
+  const exported = [];
+  const fixture = await exportChat(t, [
+    res => exportBatch(res, "first"), stopTurn,
+    res => exportBatch(res, "retry"),
+    res => answer(res, "已核对。"),
+    res => invokeTool(res, "direct", exportTool, exportArgs),
+    res => answer(res, "再次核对。"),
+  ], async (name, args, expected) => {
+    exported.push([name, expected]);
+    return { status: "succeeded", revision: expected, revision_confirmed: false, steps: [
+      { index: 0, response: { status: "succeeded", revision: expected } },
+    ] };
+  });
+  await fixture.reopen(async () => ({ revision: 4 }));
+  await assert.rejects(fixture.ask(), error => error.failure?.writeState === "uncertain");
+  const reopened = await fixture.reopen(async () => ({ revision: 5 }));
+  await reopened.reconciled();
+  await fixture.ask();
+  await fixture.reopen(async () => ({ revision: 6 }));
+  await fixture.ask();
+  for (const id of ["retry", "direct"])
+    assert.equal(fixture.receipts.get(id).error_code, "ptc_write_already_dispatched");
+  assert.deepEqual(exported, [["music_batch", 4]]);
+});
+
+test("a batch mixing save and WAV export stays fenced across revisions", async t => {
+  let revision = 4;
+  const exported = [];
+  const save = { op: "music_project", action: "save" };
+  const fixture = await exportChat(t, [
+    res => exportBatch(res, "mixed", save),
+    res => invokeTool(res, "edit", "music_mix", { action: "update", track_id: "track", volume_db: -8 }),
+    res => exportBatch(res, "mixed-replay", save),
+    res => answer(res, "已处理。"),
+  ], async (name, args, expected) => {
+    assert.equal(expected, revision);
+    if (name === "music_mix") return { status: "succeeded", revision: ++revision };
+    assert.equal(name, "music_batch");
+    exported.push(revision);
+    return { status: "succeeded", revision,
+      steps: args.steps.map((_, index) => ({ index, response: { status: "succeeded", revision } })) };
+  });
+  await fixture.reopen(async () => ({ revision }));
+  await fixture.ask();
+  assert.equal(revision, 5);
+  assert.equal(fixture.receipts.get("mixed-replay").error_code, "ptc_write_already_dispatched");
+  assert.deepEqual(exported, [4]);
+});
+
 for (const [label, receipt] of [
   ["unknown", { status: "unknown" }],
   ["unconfirmed", { status: "succeeded", revision: 4, revision_confirmed: false }],
 ]) {
-  test(`a ${label} WAV export is fenced across revision changes after restart`, async t => {
+  test(`a ${label} WAV export remains fenced at revisions 5 and 6 after normal recovery completion`, async t => {
     const exported = [];
     const fixture = await exportChat(t, [
       res => exportProgram(res, "first-export"), stopTurn,
       res => exportProgram(res, "different-program", exportCode + "\n"),
       res => invokeTool(res, "direct-retry", exportTool, { ...exportArgs, master_trim_db: -3 }),
       res => answer(res, "已核对。"),
+      res => invokeTool(res, "reopened-retry", exportTool, exportArgs),
+      res => exportBatch(res, "batch-retry"),
+      res => answer(res, "再次核对。"),
     ], async (name, args, expected) => {
       assert.equal(name, exportTool);
       exported.push(expected);
@@ -235,7 +324,9 @@ for (const [label, receipt] of [
     assert.equal(reopened.requiresReopen(), true);
     await reopened.reconciled();
     await fixture.ask();
-    for (const id of ["different-program", "direct-retry"])
+    await fixture.reopen(async () => ({ revision: 6 }));
+    await fixture.ask();
+    for (const id of ["different-program", "direct-retry", "reopened-retry", "batch-retry"])
       assert.match(fixture.receipts.get(id).error_code, /ptc_write_already_dispatched/);
     assert.deepEqual(exported, [4]);
   });

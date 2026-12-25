@@ -901,6 +901,7 @@ export async function createDesktopChat(
     let selection: HistoryMessage["selection"];
     const completedProgramWrites = new Set<string>();
     const directlyWritten = new Set<string>();
+    const exportKeys = new Set<string>();
     const writtenPrograms = new Set<string>();
     const confirmedWrites: ConfirmedWrite[] = [];
     const writeReceipts: NonNullable<ChatSettlement["writeReceipts"]> = [];
@@ -912,11 +913,14 @@ export async function createDesktopChat(
     let recoveryRequest = text;
     function recoveryRecord(dispatched?: { keys: string[]; program?: string }): ChatHistory["ptcRecovery"] {
       const writes = [...new Set([...completedProgramWrites, ...directlyWritten, ...(dispatched?.keys ?? [])])];
+      // Only unscoped artifact keys survive here after acknowledgement.
+      const pendingExports = writes.filter(key => exportKeys.has(key));
       if (writes.length) return {
         request: recoveryRequest,
         lastRequest: text === recoveryRequest ? undefined : text,
         selection,
         writes,
+        ...(pendingExports.length && { pendingExports }),
         programs: [...new Set([...writtenPrograms, ...(dispatched?.program ? [dispatched.program] : [])])],
         receipts: confirmedWrites.slice(-32),
         reads: confirmedReads.slice(-32),
@@ -955,6 +959,7 @@ export async function createDesktopChat(
           resumedRecovery = true;
           for (const key of recovery.programs ?? []) writtenPrograms.add(key);
           for (const key of recovery.writes) completedProgramWrites.add(key);
+          for (const key of recovery.pendingExports ?? []) exportKeys.add(key);
           for (const receipt of recovery.receipts ?? []) {
             confirmedWrites.push(receipt);
             // Recover a previously confirmed gain even when only its old session-bound hash was saved.
@@ -1223,11 +1228,21 @@ export async function createDesktopChat(
       current[0] = { ...current[0], turnId: turn.id, ...(selection && { selection }) };
     const unfinishedWrites = status !== "completed" || settlements.some(s => s.uncertainWrite || s.partialBatch ||
       s.call.name === PROGRAM && s.wrote && s.result?.isError);
+    let recovery = history.ptcRecovery;
+    if (unfinishedWrites || resumedRecovery || exportKeys.size) {
+      const record = recoveryRecord();
+      if (unfinishedWrites) recovery = record ?? recovery;
+      // Completing a conversation does not settle an unknown file write.
+      else if (record?.pendingExports) recovery = {
+        request: record.request, lastRequest: record.lastRequest, selection,
+        writes: record.pendingExports, pendingExports: record.pendingExports,
+      };
+      else if (resumedRecovery) recovery = undefined;
+    }
     const next: ChatHistory = {
       ...history,
       ...archivePrefix(history, terminal.history ?? history.messages),
-      ptcRecovery: unfinishedWrites ? recoveryRecord() ?? history.ptcRecovery
-        : resumedRecovery ? undefined : history.ptcRecovery,
+      ptcRecovery: recovery,
       interruptedWrite,
       messages: repairHistory([
         ...(terminal.history ?? history.messages),
@@ -1352,7 +1367,11 @@ export async function createDesktopChat(
       const revisionScoped = isSave;
       const dispatchKey = (name: string, args: Record<string, unknown>, revision: number) => {
         // Persist a cross-revision fence until an export has a confirmed receipt.
-        if (isWavExport(name, args)) return wavExportFingerprint(args);
+        if (isWavExport(name, args)) {
+          const key = wavExportFingerprint(args);
+          exportKeys.add(key);
+          return key;
+        }
         const { session_id: _session, operation_id: _operation, ...params } = args;
         if (name === "music_arrange" && params.action === "create_track") params.kind ??= "midi";
         return writeFingerprint(name, revisionScoped(name, params) ? { ...params, saving_revision: revision } : params);
@@ -1703,6 +1722,7 @@ export async function createDesktopChat(
         const batch = m.name === "music_batch";
         const steps = batch ? params.steps as Record<string, unknown>[] : [];
         const operations = batchOperations(steps);
+        const pureExportBatch = operations.length > 0 && operations.every(op => isWavExport(op.name, op.arguments));
         const batchWrites = operations.filter(op => !isReadOnlyMusicTool(op.name, op.arguments, "dedup"));
         const gainSteps = (batch ? operations : [{ name: m.name, arguments: params }])
           .filter(op => op.name === "music_mix" && (op.arguments.action ?? "update") === "update")
@@ -1792,7 +1812,7 @@ export async function createDesktopChat(
               params.session_id === undefined && !interruptedWrite) {
             body = { status: "succeeded", revision: expected, no_op_reason: "revision_already_saved" };
           } else if (!program && writeKey && (dispatchedBefore(completedProgramWrites, m.name, params, expected) ||
-            (recoveringWrites && batch) ||
+            (recoveringWrites && batch && !pureExportBatch) ||
             ((recoveringWrites || continuing || wavExport) && dispatchedBefore(directlyWritten, m.name, params, expected)) ||
             batchWrites.some(({ name, arguments: args }, index) => {
               // An earlier batch write can move the head before a save.
@@ -1861,6 +1881,9 @@ export async function createDesktopChat(
           };
         }
         let isError = body.status !== "succeeded" || !!body.error_code || body.partial_failure === true;
+        const unconfirmed = body.status === "unknown" ||
+          (body.writeState !== undefined && !["none", "confirmed"].includes(body.writeState)) ||
+          (body.status === "succeeded" && body.revision_confirmed === false && !!writeKey);
         let batchRevision: number | undefined;
         let batchWrote = false;
         let batchUncertain = false;
@@ -1874,7 +1897,7 @@ export async function createDesktopChat(
               Number.isSafeInteger(response.revision) && Number(response.revision) >= head
               ? Number(response.revision) : undefined;
             const wavStep = isWavExport(name, args);
-            if (wavStep && status !== "skipped" && (status === "succeeded" && response.revision_confirmed === false ||
+            if (wavStep && status !== "skipped" && (status === "succeeded" && (unconfirmed || response.revision_confirmed === false) ||
                 (response.writeState !== undefined && response.writeState !== "none" && response.writeState !== "confirmed")))
               status = "unknown";
             if (stepWrites && status === "succeeded" && responseRevision === undefined) unsafe = true;
@@ -1926,22 +1949,20 @@ export async function createDesktopChat(
             body.recovery_hint = "inspect receipts and dispatch remaining individual steps";
             isError = true;
           }
-          if (writeKey && dispatched && (batchWrote || batchUncertain || body.partial_failure)) {
-            completedProgramWrites.add(writeKey);
+          if (writeKey && dispatched && (batchWrote || batchUncertain || body.partial_failure || unconfirmed)) {
             entry.partialBatch = isError || batchUncertain;
             recoveringWrites ||= entry.partialBatch;
+            // Confirmed WAV steps already carry per-artifact, per-revision keys.
+            if (!pureExportBatch || entry.partialBatch || unconfirmed) completedProgramWrites.add(writeKey);
           }
         } else observeDelivery(m.name, params, body);
-        const unconfirmed = body.status === "unknown" ||
-          (body.writeState !== undefined && !["none", "confirmed"].includes(body.writeState)) ||
-          (body.status === "succeeded" && body.revision_confirmed === false && !!writeKey);
         const uncertainWrite = write && (unconfirmed ||
           (batch ? batchUncertain : body.status !== "rejected" && needsRecovery(body)));
         entry.uncertainWrite = uncertainWrite;
         entry.wrote = !!writeKey && (batch ? batchWrote :
           !uncertainWrite && !isError && !body.no_op_reason && !(params.action === "adjust_velocity" && body.notes_changed === 0));
         const confirmedHead = Number.isSafeInteger(body.revision) && body.revision >= expected && body.revision_confirmed !== false;
-        if (writeKey && (entry.wrote || uncertainWrite)) {
+        if (writeKey && !batch && (entry.wrote || uncertainWrite)) {
           const exportRevision = wavExport && dispatched && entry.wrote && confirmedHead ? body.revision : undefined;
           const key = exportRevision === undefined ? writeKey : wavExportFingerprint(params, exportRevision);
           (program ? completedProgramWrites : directlyWritten).add(key);

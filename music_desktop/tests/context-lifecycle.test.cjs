@@ -4193,6 +4193,34 @@ function batchHistory() {
     { ...tool("batch", body), toolName: "music_batch" }, assistant(block("完成"))];
 }
 
+test("B2 a 32K window compacts ten turns after plain-text skill and read results alongside a batch write", async () => {
+  const { projectOldTurns } = await import("../src/context-optimizer.ts");
+  const { emptyHistory } = await contextManager();
+  const messages = batchHistory();
+  messages.splice(1, 0,
+    assistant(call("skill", "music_skill", { skill_id: "arrangement" })),
+    { ...tool("skill"), toolName: "music_skill", content: [block("# 编曲技能\n按段落安排声部。")] },
+    assistant(call("read")), { ...tool("read"), content: "历史只读摘要" });
+  for (let i = 0; i < 9; i++) messages.push(user("后续 " + i), assistant(block("音".repeat(3800))));
+  const original = structuredClone(messages);
+  const projected = projectOldTurns({ ...emptyHistory(), messages });
+  assert.equal(projected.minKeep, 0);
+  assert.equal(projected.messages[5].content[0].arguments.historical_summary, true);
+  assert.deepEqual(projected.messages.slice(1, 5), original.slice(1, 5));
+  const { request, sent, wrapped } = await flashStream(messages, { contextWindow: 32768, maxTokens: 8192 });
+  assert.equal((await request()).stopReason, "stop");
+  assert.equal(sent.length, 2);
+  assert.equal(wrapped.terminal().compaction.count, 1);
+  assert.deepEqual(messages, original);
+
+  for (const index of [2, 4, 6]) {
+    const unsafe = structuredClone(messages);
+    if (index === 6) unsafe[index].content = "missing batch receipt";
+    else unsafe[index].isError = true;
+    assert.equal(projectOldTurns({ ...emptyHistory(), messages: unsafe }).minKeep, 10);
+  }
+});
+
 test("B2 old batch projection never changes active or archived audit messages", async t => {
   let task;
   const root = await temp(t, () => task?.close());
@@ -4490,6 +4518,25 @@ test("default composition stem audit keeps failures, peaks and mapping evidence 
   const bytes = value => Buffer.byteLength(JSON.stringify(value));
   t.diagnostic(`stem_audit fixture ${bytes(full)} B -> ${bytes(filtered)} B`);
   assert.ok(bytes(filtered) < bytes(full) * 0.5);
+});
+
+test("B3 desktop preserves all 216 warnings for an explicit standard form audit only", async () => {
+  const { slimToolResponse, TOOL_PAYLOAD_BYTES } = await contextManager();
+  const warnings = Array.from({ length: 216 }, (_, beat) => ({
+    code: "lil_actual_warning", beat, track_ids: ["bass", "harmony"], pitches: [48, 49],
+    suggested_octave_lift: { track_id: "harmony", semitones: 12, pitch: 49 },
+  }));
+  const audit = { mode: "form_audit", status: "succeeded", revision: 4, section_count: 8,
+    per_section: Array.from({ length: 8 }, (_, id) => ({ id, start_bar: id * 8, end_bar: id * 8 + 8 })),
+    lil_warnings: warnings, warnings };
+  const standard = { ...audit, detail_level: "standard" };
+  assert.ok(Buffer.byteLength(JSON.stringify(standard)) > TOOL_PAYLOAD_BYTES);
+  assert.deepEqual(slimToolResponse("music_analyze", standard), standard);
+  for (const receipt of [audit, { ...audit, detail_level: "compact" }]) {
+    const bounded = slimToolResponse("music_analyze", receipt);
+    assert.equal(bounded.payload_truncated, true);
+    assert.ok(Buffer.byteLength(JSON.stringify(bounded)) <= TOOL_PAYLOAD_BYTES);
+  }
 });
 
 test("desktop batch receipts direct catalog lookups to search and preserve search pagination", async () => {

@@ -81,6 +81,7 @@ export type ChatHistory = {
     lastRequest?: string;
     selection?: HistoryMessage["selection"];
     writes: string[];
+    pendingExports?: string[];
     programs?: string[];
     receipts?: ConfirmedWrite[];
     reads?: Operation[];
@@ -462,6 +463,8 @@ export function slimToolResponse(
 ): Record<string, unknown> {
   const mandatory = diagnostics(result);
   const slim = { ...compactToolPayload(tool, result), ...mandatory };
+  // The explicit full audit has already passed through the core redactor.
+  if (tool === "music_analyze" && result.mode === "form_audit" && result.detail_level === "standard") return slim;
   return limitToolPayload(slim, mandatory, TOOL_PAYLOAD_BYTES);
 }
 

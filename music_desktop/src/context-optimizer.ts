@@ -159,22 +159,29 @@ function completeBatch(body: Record<string, unknown>, count: number) {
 function closedBatchTurn(turn: HistoryMessage[]) {
   const last = turn.at(-1);
   if (last?.role !== "assistant" || last.stopReason !== "stop") return;
-  const pending = new Map<string, string>();
+  const pending = new Map<string, { name: string; readOnly: boolean }>();
   const seen = new Set<string>();
   const stepCounts = new Map<string, number>();
   const writes = new Set<string>();
   for (const entry of turn) {
     if (entry.role === "toolResult") {
       const id = entry.toolCallId;
-      if (!id || !pending.has(id) || pending.get(id) !== entry.toolName || entry.isError) return;
+      const call = id && pending.get(id);
+      if (!id || !call || call.name !== entry.toolName || entry.isError) return;
       pending.delete(id);
       const text = typeof entry.content === "string" ? entry.content :
         entry.content.length === 1 && entry.content[0].text;
       if (!text) return;
-      try {
-        const body = JSON.parse(text);
-        if (unsafeReceipt(body) || (entry.toolName === "music_batch" && !completeBatch(body, stepCounts.get(id)!))) return;
-      } catch { return; }
+      // Local skill bodies and older read results can be plain text. Only a
+      // paired, non-error read can lack a structured execution receipt.
+      if (call.name === "music_skill") continue;
+      let body;
+      try { body = JSON.parse(text); }
+      catch {
+        if (call.readOnly) continue;
+        return;
+      }
+      if (unsafeReceipt(body) || (call.name === "music_batch" && !completeBatch(body, stepCounts.get(id)!))) return;
       continue;
     }
     if (pending.size) return;
@@ -185,14 +192,15 @@ function closedBatchTurn(turn: HistoryMessage[]) {
       if (part.type !== "toolCall") continue;
       if (!part.id || !part.name || seen.has(part.id)) return;
       seen.add(part.id);
-      pending.set(part.id, part.name);
+      const readOnly = isReadOnlyMusicTool(part.name, part.arguments ?? {});
+      pending.set(part.id, { name: part.name, readOnly });
       if (part.name !== "music_batch") continue;
       const args = part.arguments;
       if (!Array.isArray(args?.steps) || !args.steps.length) return;
       const steps = normalizeBatchSteps(args.steps);
       if (steps.length !== args.steps.length || steps.some(step => !step.op)) return;
       stepCounts.set(part.id, steps.length);
-      if (!isReadOnlyMusicTool(part.name, args)) writes.add(part.id);
+      if (!readOnly) writes.add(part.id);
     }
   }
   if (!pending.size) return writes;
