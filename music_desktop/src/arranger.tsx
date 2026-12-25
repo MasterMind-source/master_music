@@ -1331,6 +1331,7 @@ export function Arranger({
     trackId?: string,
     range: [number, number] = transport.range,
     expectedRevision?: number,
+    startBeat?: number,
   ) {
     if (!timeline || renderLock.current || suspendWorkbenchPlayback) return;
     failedAudition.current = { trackId, range };
@@ -1358,6 +1359,8 @@ export function Arranger({
       if (expectedRevision !== undefined && result.revision !== expectedRevision)
         throw Error("工程已更新，请重新试听当前版本。");
       if (alive.current) {
+        const rangeStart = barBeat(timeline, a - 1);
+        const seconds = beatSeconds(timeline, rangeStart);
         setPlayback({
           ...result,
           timeline,
@@ -1365,7 +1368,9 @@ export function Arranger({
           trackId,
           trackName: lanes.find((l) => l.track.track_id === trackId)?.track
             .name,
-          seconds: beatSeconds(timeline, barBeat(timeline, a - 1)),
+          seconds,
+          seekTo: startBeat !== undefined && startBeat > rangeStart && startBeat < barBeat(timeline, b)
+            ? beatSeconds(timeline, startBeat) - seconds : undefined,
         });
         setError("");
       }
@@ -1742,9 +1747,9 @@ export function Arranger({
       return clamped;
     });
   }, []);
-  function selectTimelineTrack(index: number, clipId?: string) {
+  function selectTimelineTrack(index: number, item?: Pick<ArrangementPick, "clip" | "region">) {
     setEditing(false);
-    setPick({ explicit: true, track: lanes[index].track.track_id, clip: clipId });
+    setPick({ explicit: true, track: lanes[index].track.track_id, ...item });
     const view = viewport.current;
     const header = view?.querySelectorAll(".track-header")[index];
     if (view && header) view.scrollTop += header.getBoundingClientRect().top - view.getBoundingClientRect().top - top;
@@ -1765,7 +1770,7 @@ export function Arranger({
       return;
     }
     setError("");
-    selectTimelineTrack(index, location.clip_id);
+    selectTimelineTrack(index, { clip: location.clip_id });
     const range = location.beat_range;
     if (range) {
       audio.current?.pause();
@@ -2379,6 +2384,18 @@ export function Arranger({
     setEditing(false);
     onOpenVocalEditor({ trackId, regionId });
   }
+  function locateVocalAudition(trackId: string, region: Lane["regions"][number]) {
+    const index = lanes.findIndex(lane => lane.track.track_id === trackId);
+    if (index === -1 || !timeline) return;
+    clearPlayback();
+    setSelectedOnly(false);
+    setMultiTracks([]);
+    setMultiAnchor(undefined);
+    setAuditionRange(itemRange(region.start_beat, region.end_beat));
+    selectTimelineTrack(index, { region: region.region_id });
+    locateTimelineBeat(region.start_beat);
+    requestAnimationFrame(() => canvas.current?.focus({ preventScroll: true }));
+  }
   function openVocalRecording(trigger: HTMLButtonElement, track?: Track) {
     if (!recordingAvailable || !timeline || busy || rendering || vocalTarget || vocalEditRegion || vocalRecordingBlocked) return;
     const head = readHead();
@@ -2474,7 +2491,7 @@ export function Arranger({
     }
     if (!rendering) {
       if (selectedOnly && !scopeTrack) return;
-      await renderRange(false, scopeTrack);
+      await renderRange(false, scopeTrack, undefined, undefined, manualHead.current ? playhead.read() : undefined);
     }
   }
   function auditionTrack(trackId: string, range?: [number, number]) {
@@ -4596,6 +4613,8 @@ export function Arranger({
         key={JSON.stringify(vocalEditorTarget)}
         taskId={id} trackId={vocalEditorTarget.trackId} region={vocalEditRegion} revision={rev} timeline={timeline}
         {...vocalEditorCallbacks} onCommitPatch={commitVocalPatch}
+        onAuditionInArranger={lanes.length > 1
+          ? () => locateVocalAudition(vocalEditorTarget.trackId, vocalEditRegion) : undefined}
       />}
       {midiDraft && <MidiImportPanel id={id} draft={midiDraft} close={closeMidi} imported={midiImported} />}
     </section>

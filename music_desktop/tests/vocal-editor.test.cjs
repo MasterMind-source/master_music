@@ -460,3 +460,9 @@ test("Electron window opens, edits, auditions and closes the vocal editor", {
   const { stdout } = await runWindowFixture("vocal-editor");
   assert.match(stdout, /^\s*\{.*"scenario"\s*:\s*"vocal-editor".*\}\s*$/m);
 });
+
+test("Electron comparison card switches same-window A/B between solo and backing context", {
+  skip: process.env.MUSIC_SKIP_ELECTRON === undefined ? false : "MUSIC_SKIP_ELECTRON is set",
+}, async () => {
+  await runWindowFixture("vocal-comparison");
+});

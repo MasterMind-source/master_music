@@ -1298,7 +1298,7 @@ async function checkVocalCapture(win, js, { operations, permissions }) {
   assertSameMedia();
 }
 
-function observeVocalEditorIPC() {
+function observeVocalEditorIPC(comparison) {
   const { ipcMain } = require("electron");
   const calls = [];
   const handle = ipcMain.handle;
@@ -1306,7 +1306,13 @@ function observeVocalEditorIPC() {
     if (channel !== "desktop-project") return handle.call(this, channel, handler);
     ipcMain.handle = handle;
     return handle.call(this, channel, async (event, id, op, ...args) => {
+      if (id === comparison?.id && op === "previewVocal") {
+        const [request] = args;
+        comparison.requests.push(request);
+        return { ...request, url: comparison.url, preview_generation: 1, sample_rate: 48000 };
+      }
       const result = await handler(event, id, op, ...args);
+      if (id === comparison?.id && op === "syncState") return { ...result, vocalCandidate: comparison.card };
       if (op === "vocalAnalyze" || op === "vocalDryPreview" ||
           (op === "edit" && ["vocal_patch", "undo", "redo"].includes(args[1]))) {
         calls.push({ id, op, args, result });
@@ -1315,6 +1321,107 @@ function observeVocalEditorIPC() {
     });
   };
   return calls;
+}
+
+async function checkVocalRetuneComparison(win, js, comparison) {
+  const { dialog } = require("electron");
+  const { randomUUID } = require("node:crypto");
+  const { setTimeout: delay } = require("node:timers/promises");
+  const query = selector => `document.querySelector(${JSON.stringify(selector)})`;
+  const hook = name => query(`[data-testid="vocal-retune-${name}"]`);
+  const scope = query('[aria-label="修音试听范围"]');
+  const original = query('[aria-label="修音前试听"]');
+  const retuned = query('[aria-label="修音后试听"]');
+  const workspace = "JSON.parse(localStorage.getItem('music-workspace') ?? '{}')";
+  async function wait(condition) {
+    const deadline = Date.now() + 15000;
+    do {
+      const value = await js(condition);
+      if (value) return value;
+      await delay(30);
+    } while (Date.now() < deadline);
+    throw Error(`Vocal comparison timeout waiting for ${condition}\n${await js("document.body.innerText")}`);
+  }
+  await wait(`!!${query(".new-chat-action")}`);
+  await js(`${query(".new-chat-action")}.click()`);
+  const id = await wait(`${workspace}.active`);
+  const call = (method, ...args) => js(`window.desktop[${JSON.stringify(method)}](...${JSON.stringify([id, ...args])})`);
+  const source = path.join(app.getPath("userData"), "vocal-comparison.wav");
+  const wav = vocalEditorWave(48000);
+  writeFileSync(source, wav);
+  const picker = dialog.showOpenDialog;
+  let imported;
+  try {
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [source] });
+    imported = await call("importSample", null, 0, (await call("summary")).revision);
+  } finally {
+    dialog.showOpenDialog = picker;
+  }
+  const { track_id, region_id, revision } = imported;
+  const turnId = randomUUID();
+  let binding = { txn_id: randomUUID(), candidate_revision: 1 };
+  const window = { start_samples: 0, end_samples: (wav.length - 44) / 2 };
+  // Supply a settled candidate card and use local media for the mocked preview
+  // response. Backend isolation and actual candidate audio are covered separately.
+  Object.assign(comparison, { id, url: (await call("renderUrl", 0, 1)).url, card: {
+    ...binding, turnId, baseRevision: revision, receipts: [], state: "pending",
+    targets: [{ track_id, region_id, ...window, changed_note_ranges: [], vocal_edit: null }],
+  } });
+  await js(`(() => {
+    const workspace = ${workspace};
+    Object.assign(workspace.tasks.find(task => task.id === ${JSON.stringify(id)}), {
+      messages: ['修音试听'], replies: { 0: '候选已就绪' }, turnIds: { 0: ${JSON.stringify(turnId)} },
+    });
+    localStorage.setItem('music-workspace', JSON.stringify(workspace));
+  })()`);
+  const reloaded = onceEvent(win.webContents, "did-finish-load");
+  win.webContents.reload();
+  await reloaded;
+
+  const expected = trackIds => [false, true].map(bypass_vocal_edit => ({
+    ...binding, ...window, ...(trackIds && { track_ids: trackIds }), bypass_vocal_edit,
+  }));
+  const ready = `${original}?.readyState >= 1 && ${retuned}?.readyState >= 1`;
+  await wait(ready);
+  assert.equal(await js(`!${scope}`), true);
+  assert.deepEqual(comparison.requests, expected([track_id]));
+
+  const playAndSwitch = async () => {
+    await win.webContents.executeJavaScript(`(async () => {
+      ${retuned}.currentTime = 0.35;
+      await ${retuned}.play();
+      ${hook("ab-original")}.click();
+    })()`, true);
+    await wait(`${retuned}.paused && !${original}.paused && !${original}.hidden`);
+    assert.ok(Math.abs(await js(`${original}.currentTime - ${retuned}.currentTime`)) < 0.2);
+  };
+  await playAndSwitch();
+  const singleTrackRequests = expected([track_id]);
+  const backing = await call("add", "Fixture backing", "gm.piano");
+  await wait(`${hook("status")}.textContent.includes('候选已失效')`);
+  // An arrangement change expires the old candidate. Use a new binding on the new revision.
+  binding = { ...binding, txn_id: randomUUID() };
+  comparison.card = { ...comparison.card, ...binding, baseRevision: backing.revision };
+  win.webContents.send("sync-state", id, await call("syncState"));
+  await wait(`${scope}?.value === 'solo' && ${ready}`);
+  await playAndSwitch();
+  const changeScope = value => js(`(() => {
+    const select = ${scope};
+    select.value = ${JSON.stringify(value)};
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  })()`);
+  await js(`window.soloVocalPlayer = ${original}`);
+  await changeScope("mix");
+  await wait(`${ready} && ${original} !== window.soloVocalPlayer`);
+  assert.ok(await js("window.soloVocalPlayer.paused"));
+  assert.match(await js(`${hook("card")}.innerText`), /所有轨道的修音/);
+  assert.deepEqual(comparison.requests, [...singleTrackRequests, ...expected([track_id]), ...expected()]);
+  await js(`${hook("ab-retuned")}.click()`);
+  await playAndSwitch();
+  await changeScope("solo");
+  await wait(`${ready} && !${hook("card")}.innerText.includes('所有轨道的修音')`);
+  assert.deepEqual(comparison.requests, [...singleTrackRequests, ...expected([track_id]), ...expected(), ...expected([track_id])]);
+  assert.equal((await call("summary")).revision, backing.revision);
 }
 
 function vocalEditorWave(sampleRate) {
@@ -1396,8 +1503,8 @@ async function checkVocalEditor(win, js, calls) {
       dialog.showOpenDialog = picker;
     }
   }
-  const importVocal = (id, revision) =>
-    withPicker(source, "openFile", () => call(id, "importSample", null, 0, revision));
+  const importVocal = (id, revision, beat = 0) =>
+    withPicker(source, "openFile", () => call(id, "importSample", null, beat, revision));
   const historyAt = revision => `${query(".history-controls")}?.title === '工程 r${revision}'`;
   async function mouse(type, element, x, y, modifiers = []) {
     const point = await js(`(() => {
@@ -1430,7 +1537,8 @@ async function checkVocalEditor(win, js, calls) {
   assert.equal((await summary()).schema_version, "2.0");
   const { addedTrack: midiTrack, revision: midiRevision } = await call(id, "add", "Fixture keys", "gm.piano");
   const midi = await call(id, "edit", midiTrack, "apply", [{ op: "clip_create", start: 0, length: 4 }], midiRevision);
-  const imported = await importVocal(id, midi.revision);
+  const regionStart = 2;
+  const imported = await importVocal(id, midi.revision, regionStart);
   assert.ok(imported, "imported synthetic vocal");
   const { track_id: trackId, region_id: regionId } = imported;
   const before = await summary();
@@ -1472,6 +1580,8 @@ async function checkVocalEditor(win, js, calls) {
     win.focus();
     await click(entry);
     await wait("initial analysis and note bubbles", `${ready} && ${canvas}?.width > 0 && ${boxes}.length >= 3`);
+    assert.equal(await js(`${play}.textContent.trim()`), "干声试听");
+    assert.match(await js(`${play}.title`), /无伴奏/);
     const { result: analysis } = await wait("analysis receipt",
       () => calls.find(call => call.id === id && call.op === "vocalAnalyze"));
     assert.equal(analysis.sample_rate, sampleRate);
@@ -1559,7 +1669,7 @@ async function checkVocalEditor(win, js, calls) {
       assert.ok(result.frames > 0);
       assert.equal(Buffer.from(result.wav_base64, "base64").toString("ascii", 0, 4), "RIFF");
       await wait("A/B playback reaches the end",
-        `${play}.textContent.trim() === '播放' && ${playhead}.style.transform !== ${JSON.stringify(startPosition)}`);
+        `${play}.textContent.trim() === '干声试听' && ${playhead}.style.transform !== ${JSON.stringify(startPosition)}`);
       abPreview.push({ bypass, startFrame: result.start_frame, endFrame: result.end_frame, sha256: result.content_sha256 });
     }
     assert.ok(abPreview[0].startFrame > 0);
@@ -1574,10 +1684,26 @@ async function checkVocalEditor(win, js, calls) {
     await click(query(".history-controls [aria-label=重做]"));
     assert.deepEqual(await edit("redo", null, initialNoteCount), merged);
     const redoRevision = revision;
-    await click(hook("vocal-editor-close"));
+    await click(query('.playback-scope button:last-child'));
+    await click(hook("vocal-editor-audition-in-arranger"));
     await wait("editor closed and Arranger restored", `!${editor} && !${canvas} && ${entry}?.getClientRects().length`);
 
     const grid = query('[aria-label="编曲网格"]');
+    const saved = `JSON.parse(localStorage.getItem(${JSON.stringify(`arranger-${id}`)}) ?? '{}')`;
+    await wait("vocal region and playhead focused", `${saved}.head === ${regionStart} && document.activeElement === ${grid}`);
+    assert.deepEqual(await js(`${saved}.pick`), { explicit: true, track: trackId, region: regionId });
+    assert.equal(await js(`${query('.playback-scope button:first-child')}.getAttribute('aria-pressed')`), "true");
+    const transport = query(".transport-play");
+    await js(`document.addEventListener('playing', event => {
+      window.arrangerAuditionStart = event.target.currentTime;
+    }, { capture: true, once: true })`);
+    await click(transport);
+    await wait("arranger playback starts", "Number.isFinite(window.arrangerAuditionStart)");
+    const start = await js("window.arrangerAuditionStart");
+    const region = before.tracks.find(track => track.track_id === trackId).audio_regions.find(item => item.region_id === regionId);
+    assert.ok(Math.abs(start - region.position_samples / sampleRate) < 0.1);
+    await click(transport);
+    assert.equal((await summary()).revision, redoRevision);
     await js(`(() => {
       const target = ${grid};
       const bounds = target.getBoundingClientRect();
@@ -1622,6 +1748,8 @@ async function checkVocalEditor(win, js, calls) {
 const vocalEditor = (process.env.DESKTOP_TEST_SCENARIO ?? process.env.SCENARIO) === "vocal-editor"
   ? observeVocalEditorIPC()
   : undefined;
+const vocalComparison = process.env.DESKTOP_TEST_SCENARIO === "vocal-comparison" ? { requests: [] } : undefined;
+if (vocalComparison) observeVocalEditorIPC(vocalComparison);
 const vocalCapture = process.env.DESKTOP_TEST_SCENARIO === "vocal-capture"
   ? observeVocalCaptureHandlers()
   : undefined;
@@ -1683,6 +1811,12 @@ app.once("browser-window-created", (_event, win) => {
       }
       if (vocalEditor) {
         console.log(JSON.stringify(await checkVocalEditor(win, js, vocalEditor)));
+        win.close();
+        app.quit();
+        return;
+      }
+      if (vocalComparison) {
+        await checkVocalRetuneComparison(win, js, vocalComparison);
         win.close();
         app.quit();
         return;

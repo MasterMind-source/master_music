@@ -346,6 +346,17 @@ test("offline vocal production from controlled take through four-form delivery",
     await assert.rejects(task.vocalDryPreview({ ...local, candidate_revision: 0, bypass_edit: true }),
       /stale_candidate_revision/);
     assert.equal((await preview(bound)).state, "ACTIVE");
+
+    // Compare both sides over a window with audible accompaniment.
+    const mixWindow = { ...bound, start_samples: 0, end_samples: rate / 2 };
+    const mixWet = await task.previewVocal({ ...mixWindow, bypass_vocal_edit: false }, publishVocal, t.signal);
+    const mixDry = await task.previewVocal({ ...mixWindow, bypass_vocal_edit: true }, publishVocal, t.signal);
+    for (const [mix, bypass_vocal_edit] of [[mixWet, false], [mixDry, true]]) {
+      assert.deepEqual([mix.start_samples, mix.end_samples, mix.bypass_vocal_edit], [0, rate / 2, bypass_vocal_edit]);
+      const solo = await task.previewVocal({ ...mixWindow, track_ids: [track_id], bypass_vocal_edit }, publishVocal, t.signal);
+      assert.notEqual(mix.audio_digest, solo.audio_digest);
+    }
+    assert.equal(mixWet.preview_generation, mixDry.preview_generation);
     assert.deepEqual(await snapshot(), beforeManualPreview);
   } finally {
     await task.abortCandidate(manualCandidate.txn_id);

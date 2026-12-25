@@ -187,9 +187,10 @@ function vocalCandidateError(error: unknown) {
   return message.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/u, "");
 }
 
-function VocalRetuneComparison({ taskId, card, blocked, onOpen }: {
+function VocalRetuneComparison({ taskId, card, tracks, blocked, onOpen }: {
   taskId: string;
   card: VocalRetuneCard;
+  tracks?: Summary["tracks"];
   blocked: boolean;
   onOpen: (target: VocalRetuneTarget, card: VocalRetuneCard) => void;
 }) {
@@ -197,6 +198,7 @@ function VocalRetuneComparison({ taskId, card, blocked, onOpen }: {
   const pending = state === "pending";
   const [targetIndex, setTargetIndex] = useState(0);
   const target = card.targets[targetIndex];
+  const [withBacking, setWithBacking] = useState(false);
   const [side, setSide] = useState<"original" | "retuned">("retuned");
   const [pair, setPair] = useState<{ original: VocalCandidatePreviewResult; retuned: VocalCandidatePreviewResult }>();
   const [attempt, setAttempt] = useState(0);
@@ -207,12 +209,15 @@ function VocalRetuneComparison({ taskId, card, blocked, onOpen }: {
   const retunedPlayer = useRef<HTMLAudioElement>(null);
   const preview = window.desktop.previewVocal;
   const { track_id, start_samples, end_samples } = target;
+  const hasBacking = tracks?.some(track => track.track_id !== track_id) ?? false;
+  const fullMix = hasBacking && withBacking;
   useEffect(() => {
     if (!pending || !preview) return;
     let active = true;
     setPair(undefined);
     setPreviewError("");
-    const request = { txn_id, candidate_revision, track_ids: [track_id], start_samples, end_samples };
+    const request = { txn_id, candidate_revision, start_samples, end_samples,
+      ...(!fullMix && { track_ids: [track_id] }) };
     void (async () => {
       const retuned = await preview(taskId, { ...request, bypass_vocal_edit: false });
       if (!active) return;
@@ -224,7 +229,12 @@ function VocalRetuneComparison({ taskId, card, blocked, onOpen }: {
       setPair({ original, retuned });
     })().catch(error => { if (active) setPreviewError(vocalCandidateError(error)); });
     return () => { active = false; };
-  }, [attempt, candidate_revision, end_samples, pending, preview, start_samples, taskId, track_id, txn_id]);
+  }, [attempt, candidate_revision, end_samples, fullMix, pending, preview, start_samples, taskId, track_id, txn_id]);
+  useLayoutEffect(() => {
+    const original = originalPlayer.current;
+    const retuned = retunedPlayer.current;
+    return () => { original?.pause(); retuned?.pause(); };
+  }, [pair, pending]);
 
   function pause() {
     originalPlayer.current?.pause();
@@ -245,7 +255,9 @@ function VocalRetuneComparison({ taskId, card, blocked, onOpen }: {
       to.currentTime = time;
       setSide(next);
     }
-    if (sameSide || playing) void to.play().catch(error => setPreviewError(vocalCandidateError(error)));
+    if (sameSide || playing) void to.play().catch(error => {
+      if (error.name !== "AbortError") setPreviewError(vocalCandidateError(error));
+    });
   }
 
   async function settle(next: "apply" | "discard") {
@@ -279,10 +291,19 @@ function VocalRetuneComparison({ taskId, card, blocked, onOpen }: {
         </option>)}
       </select>}
       {pending && <>
+        {hasBacking && <select aria-label="修音试听范围" value={fullMix ? "mix" : "solo"} disabled={!!action}
+          onChange={event => {
+            pause();
+            setPair(undefined);
+            setWithBacking(event.currentTarget.value === "mix");
+          }}>
+          <option value="solo">独听人声</option>
+          <option value="mix">带伴奏对比</option>
+        </select>}
         <button type="button" data-testid="vocal-retune-ab-original" aria-pressed={side === "original"}
-          disabled={!pair || !!action} onClick={() => switchSide("original")}>原声</button>
+          disabled={!pair || !!action} onClick={() => switchSide("original")}>修音前</button>
         <button type="button" data-testid="vocal-retune-ab-retuned" aria-pressed={side === "retuned"}
-          disabled={!pair || !!action} onClick={() => switchSide("retuned")}>AI 修音</button>
+          disabled={!pair || !!action} onClick={() => switchSide("retuned")}>修音后</button>
         <button type="button" data-testid="vocal-retune-apply" disabled={blocked || !!action}
           onClick={() => void settle("apply")}>采纳修音</button>
         <button type="button" data-testid="vocal-retune-discard" disabled={blocked || !!action}
@@ -291,11 +312,12 @@ function VocalRetuneComparison({ taskId, card, blocked, onOpen }: {
       {(pending || state === "accepted") && <button type="button" data-testid="vocal-retune-open-editor"
         title="在修音画布中查看" disabled={!!action} onClick={() => { pause(); onOpen(target, card); }}>查看改动</button>}
     </div>
+    {pending && fullMix && <div><small>「修音前」会旁路试听中所有轨道的修音。</small></div>}
     {pending && pair && <>
       <audio ref={originalPlayer} src={pair.original.url} controls preload="auto" hidden={side !== "original"}
-        aria-label="原声试听" />
+        aria-label="修音前试听" />
       <audio ref={retunedPlayer} src={pair.retuned.url} controls preload="auto" hidden={side !== "retuned"}
-        aria-label="AI 修音试听" />
+        aria-label="修音后试听" />
     </>}
     <p data-testid="vocal-retune-status" role="status">
       {actionError || (pending && previewError) || (pending && !pair && !action ? "正在准备 A/B 试听…" : status)}
@@ -2603,7 +2625,7 @@ function App() {
                         {!live && !!task.replies?.[i] && <Markdown text={task.replies[i]} />}
                       </div>
                       {!live && vocalCard && <VocalRetuneComparison key={vocalCard.txn_id}
-                        taskId={task.id} card={vocalCard} blocked={blocked || locked}
+                        taskId={task.id} card={vocalCard} tracks={activeSummary?.tracks} blocked={blocked || locked}
                         onOpen={openVocalCandidateEditor} />}
                       {!live && turnActivity?.projectResult && (() => {
                         const result = turnActivity.projectResult;

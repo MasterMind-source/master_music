@@ -4,7 +4,7 @@ import { readdir, readFile } from "node:fs/promises";
 import test from "node:test";
 import { MCP_V2_TOOL_NAMES } from "../packages/integration-port/src/mcp-client.ts";
 import type { CapabilityRequest, CapabilityResponse } from "../packages/integration-port/src/index.ts";
-import { VOCAL_GUIDANCE, vocalGuidanceFor } from "../packages/music-domain/src/composition-guidance.ts";
+import { VOCAL_GUIDANCE, VOCAL_MIX_GUIDANCE, vocalGuidanceFor } from "../packages/music-domain/src/composition-guidance.ts";
 import { MusicInvariantsMemory, readVocalReceipt } from "../packages/music-domain/src/music-memory.ts";
 import { compactToolPayload, isMidiWrite } from "../packages/pi-core/src/context-optimizer.ts";
 import { checkLockedScopeViolation, groupLocks } from "../packages/pi-core/src/lock-guard.ts";
@@ -106,9 +106,13 @@ test("Pi injects vocal guidance from retuning intent or current audio regions", 
     assert.equal(vocalGuidanceFor(prompt), "", prompt);
     assert.equal(vocalGuidanceFor(prompt, [audioTrack]), "", prompt);
   }
-  for (const step of [/vocal_edits/, /vocal_notes/, /vocal_patch/, /bypass_vocal_edit=false 和 true/, /2–3 轮/, /严禁自动提交/]) {
-    assert.match(VOCAL_GUIDANCE, step);
+  for (const requirement of [/vocal_edits/, /vocal_notes/, /vocal_patch/, /bypass_vocal_edit=false 和 true/, /严禁自动提交/]) {
+    assert.match(VOCAL_GUIDANCE, requirement);
   }
+  for (const context of [/伴奏/, /调性/, /音阶/, /速度/, /编曲/]) {
+    assert.match(VOCAL_GUIDANCE, context);
+  }
+  assert.match(VOCAL_GUIDANCE, /自然微调.*流行质感.*颤音保留/);
 
   const memory = lockedMemory();
   async function instruction(text: string, tracks = [midiTrack], projectRevision = revision) {
@@ -123,6 +127,13 @@ test("Pi injects vocal guidance from retuning intent or current audio regions", 
   assert.ok(!(await instruction(midiOnly)).includes(VOCAL_GUIDANCE));
   assert.ok(!(await instruction(chineseMidiOnly)).includes(VOCAL_GUIDANCE));
   assert.ok(!(await instruction(midiPitch, [audioTrack])).includes(VOCAL_GUIDANCE));
+});
+
+test("vocal mixing guidance covers balance, room, masking and master delivery", () => {
+  assert.match(VOCAL_MIX_GUIDANCE, /stem_audit.*LUFS.*干声与伴奏/);
+  assert.match(VOCAL_MIX_GUIDANCE, /频率遮蔽.*侧链.*实际增益衰减/);
+  assert.match(VOCAL_MIX_GUIDANCE, /短衰减.*room.*较长的 Plate 或 Hall/);
+  assert.match(VOCAL_MIX_GUIDANCE, /integrated LUFS.*< -0\.3 dBTP/);
 });
 
 test("all twenty official SKILL.md files match the reviewed release bytes", async () => {

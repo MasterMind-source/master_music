@@ -293,6 +293,7 @@ type VocalEditorViewProps = VocalEditorProps & {
   candidateEdit?: VocalEditSpec | null;
   highlightedSourceSha256?: string;
   onClearHighlights?: () => void;
+  onAuditionInArranger?: () => void;
 };
 
 export function VocalEditor(props: VocalEditorViewProps) {
@@ -894,12 +895,17 @@ function VocalEditorCanvas(props: VocalEditorViewProps) {
         aria-pressed={abBypass} disabled={busy} onClick={toggleAB}>
         原声 / 修音 A/B · {abBypass ? "原声" : "修音"}
       </button>
-      <button type="button" data-testid="vocal-editor-play" disabled={busy} onClick={togglePlayback}>
-        {playing ? "停止" : "播放"}
+      <button type="button" data-testid="vocal-editor-play" title="当前仅播人声干声，无伴奏"
+        disabled={busy} onClick={togglePlayback}>
+        {playing ? "停止干声试听" : "干声试听"}
       </button>
       <button type="button" data-testid="vocal-editor-reset-all" disabled={editBlocked}
         onClick={() => change(() => buildResetPatch(region.region_id), true)}>全部重置</button>
       <button type="button" className="vocal-editor-close" data-testid="vocal-editor-close" onClick={close}>返回编曲台</button>
+      {props.onAuditionInArranger && !candidateKey && <button type="button" data-testid="vocal-editor-audition-in-arranger"
+        disabled={committing || gesturing} onClick={() => { close(); props.onAuditionInArranger?.(); }}>
+        回到编曲台带伴奏试听
+      </button>}
       {highlightedNoteRanges.length > 0 && props.onClearHighlights &&
         <button type="button" onClick={props.onClearHighlights}>清除 AI 高亮</button>}
     </div>
