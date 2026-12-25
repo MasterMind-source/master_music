@@ -1,4 +1,4 @@
-# Master Music v0.2.7 系统架构
+# Master Music v0.3.0 系统架构
 
 桌面端的手动编辑与模型写入共用本地工程。宿主核对权限、锁和修订，引擎负责持久化并按指定修订渲染试听。操作步骤见[用户手册](USER_MANUAL.md)，模块间接口见[契约索引](../contracts/interface-index.md)。
 

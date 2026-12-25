@@ -1,8 +1,8 @@
-# Master Music v0.2.7 文档
+# Master Music v0.3.0 文档
 
 [返回项目首页](../README.md)
 
-| 想做什么 | 从这里开始 |
+| 使用目标 | 从这里开始 |
 | --- | --- |
 | 安装并听第一首歌 | [下载与开始](../README.md#下载与开始) · [图文用户手册](USER_MANUAL.md) |
 | 拆开作品看怎样写成 | [十份工程与对话](../examples/v024-showcase/README.md) · [三组版本对照](../examples/v024-showcase/README.md#版本对照) |

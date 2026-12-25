@@ -8,7 +8,7 @@
 
 ![桌面工作区与多轨时间线](docs/assets/manual/01-workspace.png)
 
-## 怎样做一首歌
+## 工作流概览
 
 在可折叠的项目侧栏打开、新建和整理项目，搜索或置顶对话，也可从底部打开音色库。宽窗口内可拖动分隔线调整对话与编曲台的宽度，窄窗口可在两者之间切换。
 
@@ -43,28 +43,28 @@
 
 [查看工程、对话与完整参数](examples/v024-showcase/README.md#作品参数) · [三组改前改后对照](examples/v024-showcase/README.md#版本对照) · [说明与边界](examples/v024-showcase/README.md#说明与边界)
 
-## 为什么能接着改
+## 共享工程与可回滚机制
 
 手动编辑与模型写入使用同一份本地工程。每次写入按工程修订核对，混音候选可先试听再应用。实现与接口见[系统架构](docs/ARCHITECTURE.md)和[共享契约](contracts/README.md)。创作者与程序的职责见[设计哲学](docs/DESIGN_PHILOSOPHY.md)。
 
 ## 下载与开始
 
-下表列出 [v0.2.7 发布页][release]的安装包。体验 v0.3 人声制作可按[源码启动步骤](#从源码启动)运行。下载后请用对应发布页的 `SHA256SUMS.txt` 核对文件，升级前退出应用并[备份工程](music_desktop/README.md#导入备份与恢复)。
+从 [v0.3.0 发布页][release]下载对应平台的安装包，即可开始录制、精修和混音。下载后请用发布页的 `SHA256SUMS.txt` 核对文件，升级前退出应用并[备份工程](music_desktop/README.md#导入备份与恢复)。
 
 | 系统 | 安装包 | 安装方法 |
 | --- | --- | --- |
-| Windows 10 / 11 x64 | [Master-Music-0.2.7-win-x64-Setup.exe][windows] | 运行安装向导，从开始菜单启动 |
-| macOS Apple Silicon | [Master-Music-0.2.7-macos-arm64.zip][macos] | 解压，将 `Master Music.app` 拖入「应用程序」 |
-| Debian / Ubuntu amd64 | [master-music-desktop_0.2.7_amd64.deb][debian] | 在下载目录运行 `sudo apt install ./master-music-desktop_0.2.7_amd64.deb` |
-| Fedora 43 x86_64 | [master-music-desktop-0.2.7-1.fc43.x86_64.rpm][fedora] | 在下载目录运行 `sudo dnf install ./master-music-desktop-0.2.7-1.fc43.x86_64.rpm` |
+| Windows 10 / 11 x64 | [Master-Music-0.3.0-win-x64-Setup.exe][windows] | 运行安装向导，从开始菜单启动 |
+| macOS Apple Silicon | [Master-Music-0.3.0-macos-arm64.zip][macos] | 解压，将 `Master Music.app` 拖入「应用程序」 |
+| Debian / Ubuntu amd64 | [master-music-desktop_0.3.0_amd64.deb][debian] | 在下载目录运行 `sudo apt install ./master-music-desktop_0.3.0_amd64.deb` |
+| Fedora 43 x86_64 | [master-music-desktop-0.3.0-1.fc43.x86_64.rpm][fedora] | 在下载目录运行 `sudo dnf install ./master-music-desktop-0.3.0-1.fc43.x86_64.rpm` |
 
 Windows、DEB 和 RPM 安装包未签名，macOS 版没有 Developer ID 签名或公证。请核对[安装包与素材来源](docs/PACKAGE_SOURCES.md)。
 
-[release]: https://github.com/MasterMind-source/master_music/releases/tag/v0.2.7
-[windows]: https://github.com/MasterMind-source/master_music/releases/download/v0.2.7/Master-Music-0.2.7-win-x64-Setup.exe
-[macos]: https://github.com/MasterMind-source/master_music/releases/download/v0.2.7/Master-Music-0.2.7-macos-arm64.zip
-[debian]: https://github.com/MasterMind-source/master_music/releases/download/v0.2.7/master-music-desktop_0.2.7_amd64.deb
-[fedora]: https://github.com/MasterMind-source/master_music/releases/download/v0.2.7/master-music-desktop-0.2.7-1.fc43.x86_64.rpm
+[release]: https://github.com/MasterMind-source/master_music/releases/tag/v0.3.0
+[windows]: https://github.com/MasterMind-source/master_music/releases/download/v0.3.0/Master-Music-0.3.0-win-x64-Setup.exe
+[macos]: https://github.com/MasterMind-source/master_music/releases/download/v0.3.0/Master-Music-0.3.0-macos-arm64.zip
+[debian]: https://github.com/MasterMind-source/master_music/releases/download/v0.3.0/master-music-desktop_0.3.0_amd64.deb
+[fedora]: https://github.com/MasterMind-source/master_music/releases/download/v0.3.0/master-music-desktop-0.3.0-1.fc43.x86_64.rpm
 
 1. 在项目侧栏点「新建工程」。可先在编曲台添加乐器轨并手动编辑，也可用「打开工程」导入已有工程的副本。
 2. 用 AI 起稿时，在「设置 → 模型连接」填写供应商和模型，测试连接后添加。测试连接和创作可能计费。操作见[连接模型](docs/USER_MANUAL.md#连接模型)。
