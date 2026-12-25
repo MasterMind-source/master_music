@@ -1789,7 +1789,7 @@ app.once("browser-window-created", (_event, win) => {
   resizeWindow(1360, 820);
   win.webContents.once("did-finish-load", async () => {
     try {
-      const js = (code) => win.webContents.executeJavaScript(code).catch(error => { throw Error(code + '\n' + error.message); });
+      const js = (code, userGesture = false) => win.webContents.executeJavaScript(code, userGesture).catch(error => { throw Error(code + '\n' + error.message); });
       if (manual) {
         await manual.capture({ app, win, js, resizeWindow });
         win.close();

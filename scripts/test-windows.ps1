@@ -21,7 +21,7 @@ try {
     $env:TEMP = $env:TMP = (Resolve-Path (Join-Path $env:LOCALAPPDATA 'Temp')).Path
     foreach ($tool in @('ffmpeg.exe', 'ffprobe.exe')) {
         $version = & "music_desktop\build\runtime\decoders\$tool" -version
-        if ($LASTEXITCODE -ne 0 -or ($Prepared -and $version[0] -notmatch 'N-129786-g3166f4523b')) {
+        if ($LASTEXITCODE -ne 0 -or ($Prepared -and $version[0] -notmatch ' version 9\.1-essentials_build-www\.gyan\.dev ')) {
             throw "Unexpected release decoder: $tool"
         }
     }

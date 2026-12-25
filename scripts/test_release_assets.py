@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import struct
 import tempfile
 import unittest
@@ -140,6 +141,19 @@ class ReleaseTests(unittest.TestCase):
         powershell = (root / "scripts/setup.ps1").read_text("utf-8")
         self.assertIn("Microsoft.VisualStudio.Component.VC.Tools.x86.x64", powershell)
         self.assertIn("/std:c++17 /Zs", powershell)
+
+    def test_windows_decoder_pin_matches_sources_and_prepared_check(self):
+        root = Path(__file__).resolve().parents[1]
+        setup = (root / "scripts/setup.ps1").read_text("utf-8").split("function Install-Decoders", 1)[1]
+        ci = setup.split("} else {", 1)[0]
+        pin = re.search(r"releases/download/(\d+(?:\.\d+)+)/(ffmpeg-\1-essentials_build\.zip)", ci)
+        digest = re.search(r"Get-FileHash -LiteralPath \$zip -Algorithm SHA256\)\.Hash -ne '([0-9a-f]{64})'", ci)
+        self.assertIsNotNone(pin)
+        self.assertIsNotNone(digest)
+        sources = (root / "docs/PACKAGE_SOURCES.md").read_text("utf-8")
+        self.assertIn(pin[2], sources)
+        self.assertIn(digest[1], sources)
+        self.assertIn(re.escape(pin[1]) + "-essentials_build", (root / "scripts/test-windows.ps1").read_text("utf-8"))
 
     def test_world_notice_is_hashed_and_required_in_installed_runtime(self):
         scripts = Path(__file__).resolve().parents[1] / "music_desktop/scripts"

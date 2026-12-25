@@ -34,7 +34,9 @@ WORLD 用于录音室级人声音高和时序校正及渲染，清音辅音直�
 
 ## Windows 随包 FFmpeg 与 FFprobe（GPLv3）
 
-Linux 安装包（Fedora RPM / Debian DEB）通过系统软件包依赖提供 FFmpeg；macOS 可通过 Homebrew 或系统环境提供 FFmpeg。Windows 安装包附带 FFmpeg 和 FFprobe 的 GPLv3 静态构建 `N-129786-g3166f4523b-20261210`，许可随解码器一并保存。对应来源见 [FFmpeg 源码](https://github.com/FFmpeg/FFmpeg/tree/3166f4523bb7c31e18fdcc498d41fc5c284a21ab)、[固定版本构建脚本与依赖](https://github.com/FFmpeg-Builds/FFmpeg-Builds/tree/572b5a81cf03f3b5cee8763e21d8bac1201edf0b)、[上游 Windows 构建发布](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-12-10-15-30)与[上游构建归档](https://github.com/FFmpeg-Builds/FFmpeg-Builds/actions/runs/48561951709)。
+Linux 安装包（Fedora RPM / Debian DEB）通过系统软件包依赖提供 FFmpeg。macOS 可通过 Homebrew 或系统环境提供 FFmpeg。
+
+Windows 官方安装包使用 [Gyan 9.1 发布版](https://github.com/GyanD/codexffmpeg/releases/tag/9.1)中的 GPLv3 静态构建。CI 校验 `ffmpeg-9.1-essentials_build.zip` 的 SHA-256（`b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd`），将 `ffmpeg.exe`、`ffprobe.exe` 和改名为 `LICENSE.txt` 的原始 `LICENSE` 一并放入 `runtime/decoders/`。见 [FFmpeg 对应源码](https://github.com/FFmpeg/FFmpeg/commit/74e4393595)和[构建依赖](https://www.gyan.dev/ffmpeg/builds/#libraries)。
 
 ## 随包 FluidR3 GM（SF2）
 

@@ -15,6 +15,9 @@ module.exports = async function example({ js, wait, click, resizeWindow, dir }) 
   const before = stamp(), sessions = new Set();
   const original = JSON.parse(fs.readFileSync(path.join(dir, "runtime/tide-letter.mproj.json")));
   const selector = "#project-sidebar:not([hidden]) .open-example";
+  // The sidebar is clickable before the initial engine session has opened.
+  // Session opens are serialized, so wait for its summary before timing the sample.
+  await wait("!!document.querySelector('.edit-song:enabled')");
   for (const compact of [false, true]) {
     if (compact) await resizeWindow(820, 600);
     await wait(`document.querySelector('main').dataset.compact === '${compact}'`);
@@ -28,9 +31,11 @@ module.exports = async function example({ js, wait, click, resizeWindow, dir }) 
     const start = Date.now();
     assert.ok(await js(`(()=>{const b=document.querySelector('${selector}'),r=b.getBoundingClientRect();
       if (!b.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2))) return false;
-      b.click();return true;})()`));
-    await wait(`${active}!=='${previous}' && document.querySelectorAll('.track-header').length===8 &&
-      document.querySelector('.playback-strip audio')?.currentTime>0 && !document.querySelector('.playback-strip audio').paused`);
+      b.click();return true;})()`, true));
+    const opened = `${active}!=='${previous}' && document.querySelectorAll('.track-header').length===8`;
+    await wait(opened);
+    await wait(`document.querySelector('.playback-strip audio')?.currentTime>0 &&
+      !document.querySelector('.playback-strip audio').paused && ${opened}`);
     const elapsed = Date.now() - start;
     console.log(compact ? "compact sidebar" : "wide sidebar", "playback", elapsed, "ms");
     const budgetMs = process.platform === "win32" ? 15000 : (process.env.CI ? 10000 : 5000);

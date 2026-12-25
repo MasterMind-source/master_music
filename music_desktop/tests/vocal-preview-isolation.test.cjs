@@ -245,7 +245,9 @@ test("same-window WORLD and dry candidate auditions preserve the live project an
 
 test("native vocal cancellation releases the serial adapter before the next ping",
   { timeout: 30_000 }, async t => {
-    const { EngineAdapter } = await import("../../music_integration/build/packages/core/engine-adapter.js");
+    const fromIntegration = Module.createRequire(path.resolve(__dirname, "../../music_integration/package.json"));
+    const { tsImport } = fromIntegration("tsx/esm/api");
+    const { EngineAdapter } = await tsImport("../../music_integration/packages/core/engine-adapter.ts", pathToFileURL(__filename).href);
     const workspace = await tempDirectory("vocal-native-cancel-");
     const binary = path.join(runtime, process.platform === "win32" ? "music-engine.exe" : "music-engine");
     const adapter = new EngineAdapter({ binary, workspace, engineKind: "lite" });
