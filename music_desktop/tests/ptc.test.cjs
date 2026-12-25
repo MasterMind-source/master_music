@@ -20,6 +20,22 @@ test("isolated PTC supports chained calls and has no host environment or filesys
   assert.deepEqual(output, [[2, 6], "undefined", "undefined", "undefined"]);
   assert.deepEqual(names, ["list", "get", "get"]);
 });
+test("PTC advertises a runnable synchronous example and explains await syntax errors", async () => {
+  const { programTool } = await import("../src/ptc.ts");
+  const example = programTool.description.match(/^Example: (.+)$/m)?.[1];
+  assert.ok(example);
+  const calls = [];
+  const invoke = async (name, args) => {
+    calls.push([name, args]);
+    return { revision: 7 };
+  };
+  assert.equal(await run(example, invoke), 7);
+  assert.deepEqual(calls, [["music_inspect", { view: "summary" }]]);
+  calls.length = 0;
+  await assert.rejects(run(`${example}\nawait call("music_inspect", { view: "summary" });`, invoke),
+    /SyntaxError: PTC calls are synchronous\. Use call\(name, args\) without await/);
+  assert.deepEqual(calls, []);
+});
 test("PTC bounds computation, tool count, input and output", async () => {
   await assert.rejects(run("for(;;){}"), /interrupt/);
   let calls = 0;

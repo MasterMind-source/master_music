@@ -191,6 +191,9 @@ test('Lite stages and replays a vocal candidate, inspects its lock inputs, and r
   await invoke('music_project', {
     action: 'set_timeline', operation_id: 'timeline', bpm: 120, numerator: 4, denominator: 4, tempo_map, meter_map,
   });
+  const backing = await invoke('music_arrange', {
+    action: 'create_track', kind: 'midi', name: 'Backing', operation_id: 'backing',
+  });
   const { track_id, region_id, revision } = await invoke('music_arrange', {
     action: 'import_audio', name: 'Lead vocal', media_ref, operation_id: 'import', expected_revision: service.adapter.getRevision(),
   });
@@ -215,6 +218,14 @@ test('Lite stages and replays a vocal candidate, inspects its lock inputs, and r
   const { txn_id, candidate_revision } = await invoke('music_inspect', { operation_id: 'begin-vocal' }, { transaction: 'txn_begin' });
   const desktopEdit = t.mock.method(service.adapter, 'desktopEdit');
   const base = { txn_id, candidate_revision };
+  const { engine_revision } = service.adapter.desktopHead();
+  assert.ok(engine_revision !== undefined && engine_revision > 0);
+  const backingEvents = await invoke('music_inspect', {
+    view: 'midi_events', track_id: backing.track_id, expected_revision: revision, operation_id: 'backing-events',
+  });
+  assert.equal(backingEvents.track_id, backing.track_id);
+  assert.equal(service.adapter.desktopHead().engine_revision, engine_revision);
+  assert.equal(service.adapter.getRevision(), revision);
   await assert.rejects(invoke('music_revise', { ...write, operation_id: 'mixed-units', start_beat: 0, end_beat: 1 }, base),
     { code: 'mixed_time_units' });
   const wrongDigest = page.source_sha256 === sourceDigest ? 'b'.repeat(64) : sourceDigest;
@@ -228,6 +239,7 @@ test('Lite stages and replays a vocal candidate, inspects its lock inputs, and r
   const staged = await invoke('music_revise', write, base);
   assert.equal(staged.staged, true);
   assert.equal(staged.revision, revision);
+  assert.equal(staged.engine_revision, engine_revision);
   assert.equal(staged.candidate_revision, candidate_revision + 1);
   const [{ start_frame, end_frame }] = patch.note_overrides;
   assert.deepEqual(staged.vocal_receipt, {

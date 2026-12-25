@@ -75,7 +75,7 @@ async function localModel(t) {
       const step = turn.steps[turn.requests.length];
       turn.requests.push(request);
       if (!step) return answer(res, reply);
-      const result = index => toolResult(request, turn.steps[index].id);
+      const result = (index, error) => toolResult(request, turn.steps[index].id, error);
       invokeTool(res, step.id, step.name, step.argumentsFor(result));
     } catch (error) {
       turn.failure ??= error;
@@ -106,15 +106,20 @@ async function localModel(t) {
     assert.ok(first, "the worker supplied a system prompt");
     return {
       turnId, systemPrompt: wireText(first),
-      result: index => toolResult(turn.requests[index + 1], turn.steps[index].id),
+      context: turn.requests[0].messages.map(wireText).find(text => text.startsWith("当前工程状态")),
+      result: (index, error) => toolResult(turn.requests[index + 1], turn.steps[index].id, error),
     };
   };
 }
 
-function toolResult(request, id) {
+function toolResult(request, id, error) {
   const message = request.messages.find(row => row.role === "tool" && row.tool_call_id === id);
   assert.ok(message, `missing response for ${id}`);
   const body = JSON.parse(wireText(message));
+  if (error) {
+    assert.equal(body.error_code, error, wireText(message));
+    return body;
+  }
   assert.equal(body.status, "succeeded", wireText(message));
   assert.equal(body.error_code, undefined);
   return body;
@@ -200,7 +205,7 @@ test("the unified vocal workspace entry injects VOCAL_GUIDANCE into the worker's
   { timeout: 60_000 }, async t => {
   const { vocalRetuneOption } = await import("../src/composer-options.ts");
   const { vocalRetuneDraft } = await import("../src/workspace-task.ts");
-  const { VOCAL_GUIDANCE } = await import("../../music_agent_core/packages/music-domain/src/composition-guidance.ts");
+  const { VOCAL_GUIDANCE, VOCAL_MIX_GUIDANCE } = await import("../../music_agent_core/packages/music-domain/src/composition-guidance.ts");
   assert.equal(vocalRetuneOption.id, "vocal-retune");
   assert.equal(vocalRetuneOption.label, "人声录制与精修");
   assert.deepEqual(vocalRetuneDraft(""), {
@@ -212,12 +217,16 @@ test("the unified vocal workspace entry injects VOCAL_GUIDANCE into the worker's
   const text = "请检查当前片段。";
   const neutral = await chat(task, text, {});
   assert.ok(!neutral.systemPrompt.includes(VOCAL_GUIDANCE));
+  assert.ok(!neutral.context.includes(VOCAL_GUIDANCE));
   const draft = vocalRetuneDraft(text);
   assert.equal(draft.draft, text);
   const selected = await chat(task, draft.draft, { vocalTask: draft.vocalTask });
-  assert.ok(selected.systemPrompt.includes(VOCAL_GUIDANCE));
+  assert.equal(selected.systemPrompt, neutral.systemPrompt);
+  assert.ok(selected.context.includes(VOCAL_GUIDANCE));
   const inferred = await chat(task, "请修正人声音准。", {});
-  assert.ok(inferred.systemPrompt.includes(VOCAL_GUIDANCE));
+  assert.equal(inferred.systemPrompt, neutral.systemPrompt);
+  assert.ok(inferred.context.includes(VOCAL_GUIDANCE));
+  assert.ok(!inferred.context.includes(VOCAL_MIX_GUIDANCE));
 });
 
 test("a pure MIDI pitch request leaves normal MIDI writes enabled", { timeout: 60_000 }, async t => {
@@ -230,8 +239,100 @@ test("a pure MIDI pitch request leaves normal MIDI writes enabled", { timeout: 6
       notes: [{ start: 0, pitch: 64, length: 1, velocity: 80 }] })],
   ]);
   assert.ok(!turn.systemPrompt.includes(VOCAL_GUIDANCE));
+  assert.ok(!turn.context.includes(VOCAL_GUIDANCE));
   assert.equal(turn.result(0).status, "succeeded");
   assert.equal((await task.summary()).tracks.find(track => track.track_id === track_id).note_count, 1);
+});
+
+test("an unpublished vocal drop clears the draft but keeps ordinary writes isolated for the rest of the turn",
+  { timeout: 30_000 }, async t => {
+  const { createDesktopChat } = await import("../src/chat-service.ts");
+  const root = await tempDirectory("vocal-drop-");
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const chat = await localModel(t);
+  const revision = 4, source_sha256 = "a".repeat(64);
+  const target = { track_id: "voice", region_id: "take" };
+  const patch = () => ({ action: "vocal_patch", ...target, expected_revision: revision, operation_id: randomUUID(),
+    expected_source_sha256: source_sha256, patch: { op: "set", note_overrides: [
+      { start_frame: 100, end_frame: 400, pitch_shift_cents: 25 },
+    ] } });
+  let desktop, current, candidateRevision, dropBeforePublish = false, liveCalls = 0;
+  const begun = [], staged = [], aborted = [];
+  function drop(id) {
+    assert.equal(id, current);
+    current = undefined;
+    desktop.vocalCandidateDropped(id);
+  }
+  desktop = await createDesktopChat(root, runtime, process.execPath, async () => {
+    liveCalls++;
+    return { status: "succeeded", revision: revision + 1 };
+  }, async () => ({ revision }), async () => ({ invariants: "", lockedScopes: [] }),
+  undefined, undefined, undefined, undefined, undefined, undefined, {
+    beginTurn() {}, event() {},
+    bind: () => ({ session_generation: "generation", project_revision: revision }),
+    finishVersion: async () => { if (dropBeforePublish) drop(current); },
+    vocalCandidate: {
+      begin: async () => {
+        assert.equal(current, undefined);
+        current = randomUUID();
+        begun.push(current);
+        candidateRevision = 0;
+        return { txn_id: current };
+      },
+      active: (id, rev) => current === id && candidateRevision === rev,
+      abort: async id => { aborted.push(id); drop(id); },
+      call: async (id, name, args) => {
+        assert.equal(id, current);
+        if (name === "music_analyze") {
+          drop(id);
+          throw Error("invalid_txn_id");
+        }
+        if (name === "music_inspect") return { candidate_revision: candidateRevision, regions: [
+          { ...target, source_sha256, position_samples: 0, length_samples: 800 },
+        ] };
+        assert.equal(name, "music_revise");
+        staged.push(id);
+        candidateRevision = id === begun[0] ? 2 : 1;
+        return { status: "succeeded", staged: true, candidate_revision: candidateRevision, vocal_receipt: {
+          ...target, source_sha256, patch_op: "set", candidate_revision: candidateRevision,
+          changed_note_ranges: args.patch.note_overrides.map(noteRange),
+        } };
+      },
+    },
+  });
+  const task = { chat: desktop.prompt };
+  const turn = await chat(task, "请检查当前片段。", {}, [
+    ["music_revise", patch],
+    ["music_analyze", () => ({ mode: "vocal_notes", ...target })],
+    ["music_mix", result => {
+      result(1, "invalid_txn_id");
+      return { action: "update", track_id: target.track_id, volume_db: -6 };
+    }],
+    ["music_revise", result => {
+      result(2, "vocal_candidate_tool_forbidden");
+      return patch();
+    }],
+  ]);
+  assert.equal(liveCalls, 0);
+  assert.equal(begun.length, 2);
+  assert.deepEqual(staged, begun);
+  const card = desktop.syncState().vocalCandidate;
+  assert.equal(card.txn_id, begun[1]);
+  assert.equal(turn.result(3).staged, true);
+  assert.deepEqual(card.receipts, [{
+    txn_id: begun[1], candidate_revision: 1, ...target, source_sha256, patch_op: "set",
+    changed_note_ranges: [{ start_frame: 100, end_frame: 400 }],
+  }]);
+  desktop.vocalCandidateDropped(begun[0]);
+  assert.equal(desktop.syncState().vocalCandidate.state, "pending");
+  await desktop.discardVocalCandidate(bindingOf(card));
+  assert.deepEqual(aborted, [begun[1]]);
+
+  dropBeforePublish = true;
+  await chat(task, "请再次检查当前片段。", {}, [["music_revise", patch]]);
+  assert.equal(desktop.syncState().vocalCandidate.txn_id, begun[1]);
+  assert.equal(desktop.syncState().vocalCandidate.state, "discarded");
+  assert.deepEqual(aborted, [begun[1]]);
 });
 
 test("lead bar lock permits only proven disjoint vocal edits through staging and acceptance",
@@ -315,6 +416,8 @@ test("AI retune stages a vocal-only candidate, auditions it, and leaves publicat
       ["music_analyze", result => {
         const inspected = result(0);
         assert.equal(inspected.view, "vocal_edits");
+        assert.ok(inspected.tool_schemas.music_revise.properties.patch.oneOf.some(
+          branch => branch.properties.note_overrides));
         assert.equal(inspected.regions.length, 1);
         const [region] = inspected.regions;
         assert.equal(region.track_id, track_id);

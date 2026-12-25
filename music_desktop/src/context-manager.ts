@@ -3,6 +3,7 @@ import {
   resolveModelLimits as inferModelLimits, type ModelLimits,
 } from "../../music_agent_core/index.ts";
 import { writeJsonAtomic } from "./atomic-json.ts";
+import { randomUUID } from "node:crypto";
 import { subscribe } from "node:diagnostics_channel";
 import { readFile } from "node:fs/promises";
 import type { ContextUsage, EditorSelection, ManualEdit, TurnOutcome } from "./sync-types.ts";
@@ -37,6 +38,7 @@ type Block = {
 export type HistoryMessage = {
   role: "user" | "assistant" | "toolResult";
   content: string | Block[];
+  turnId?: string;
   selection?: Pick<EditorSelection, "track_id" | "clip_id" | "region_id" | "bar_range">;
   toolCallId?: string;
   model?: string;
@@ -69,7 +71,11 @@ export type ConfirmedWrite = {
   volume_db?: number;
   requested_gain?: boolean;
 };
+// Store editor facts only. Active locks, skill grants and recovery instructions
+// are assembled separately by the worker and never belong to a replay snapshot.
+type ProjectSnapshot = Record<string, unknown> & { revision: number };
 export type ChatHistory = {
+  turnSnapshots?: Record<string, ProjectSnapshot>;
   ptcRecovery?: {
     request: string;
     lastRequest?: string;
@@ -168,7 +174,7 @@ export function splitTurns(
 ): HistoryMessage[][] {
   const turns: HistoryMessage[][] = [];
   for (const message of messages) {
-    if (message.role === "user") turns.push([]);
+    if (message.role === "user" && (!message.correction || !turns.length)) turns.push([]);
     turns.at(-1)?.push(message);
   }
   return turns;
@@ -258,6 +264,47 @@ export async function readJson(file: string): Promise<unknown> {
   }
 }
 
+const snapshotKeys = [
+  "revision", "dirty", "session_id", "bpm", "timeline", "selection", "selection_detail",
+  "selection_unavailable", "track_count", "tracks", "sections", "manualEdits",
+] as const;
+
+export function projectSnapshot(state: ProjectSnapshot): ProjectSnapshot {
+  return Object.fromEntries(snapshotKeys.filter(key => Object.hasOwn(state, key))
+    .map(key => [key, state[key]])) as ProjectSnapshot;
+}
+
+// Repair missing IDs once, before projecting or compacting. A legacy turn
+// without editor data keeps its recorded selection, never today's GUI state.
+export function reconcileTurnSnapshots(history: ChatHistory): boolean {
+  const users = history.messages.filter(m => m.role === "user" && !m.correction);
+  const seen = new Set<string>();
+  const snapshots = new Map<string, ProjectSnapshot>();
+  let changed = false;
+  for (const user of users) {
+    let id = user.turnId;
+    if (typeof id !== "string" || !id || seen.has(id)) {
+      const lastId = user === users.at(-1) && history.lastCommittedTurnId;
+      id = typeof lastId === "string" && lastId && !seen.has(lastId) ? lastId : randomUUID();
+      user.turnId = id;
+      changed = true;
+    }
+    seen.add(id);
+    const saved = history.turnSnapshots?.[id];
+    if (saved && Number.isSafeInteger(saved.revision) && saved.revision >= 0) {
+      const snapshot = projectSnapshot(saved);
+      snapshots.set(id, snapshot);
+      changed ||= Object.keys(snapshot).length !== Object.keys(saved).length;
+    }
+  }
+  if (history.turnSnapshots !== undefined) {
+    changed ||= !history.turnSnapshots || typeof history.turnSnapshots !== "object" ||
+      Array.isArray(history.turnSnapshots) || snapshots.size !== Object.keys(history.turnSnapshots).length;
+    history.turnSnapshots = Object.fromEntries(snapshots);
+  }
+  return changed;
+}
+
 export async function loadChatHistory(file: string): Promise<ChatHistory> {
   const raw = await readJson(file);
   if (raw === undefined) return emptyHistory();
@@ -272,6 +319,7 @@ export async function loadChatHistory(file: string): Promise<ChatHistory> {
     ...(Array.isArray(raw) ? {} : stored),
     messages,
   };
+  const snapshotsChanged = reconcileTurnSnapshots(history);
   // Older recovered histories kept the warning only in the UI outcome.
   const migrateInterrupted = !history.interruptedWrite && history.lastCommittedTurnId && history.reconciledTurnId !== history.lastCommittedTurnId &&
     history.lastTurnOutcome?.failure?.code === "write_interrupted";
@@ -280,7 +328,7 @@ export async function loadChatHistory(file: string): Promise<ChatHistory> {
     history.interruptedWrite = { turnId: history.lastCommittedTurnId!, request: request ? messageText(request) : "" };
   }
   if (
-    migrateInterrupted || Array.isArray(raw) ||
+    snapshotsChanged || migrateInterrupted || Array.isArray(raw) ||
     messages.length !== input.length ||
     messages.some((message, index) => message !== input[index])
   )
@@ -299,7 +347,7 @@ export function sanitizeMessagesForRequest(
   messages: readonly HistoryMessage[],
   modelId: string,
   protocol: string,
-  previous: Pick<ChatHistory, "lastModelId" | "lastProtocol">,
+  previous: Pick<ChatHistory, "lastModelId" | "lastProtocol" | "turnSnapshots">,
 ): HistoryMessage[] {
   const api = normalizeProtocol(protocol);
   const switched = !!(
@@ -308,11 +356,25 @@ export function sanitizeMessagesForRequest(
   );
   const source = structuredClone([...messages]);
   let incompatible = switched;
-  const sanitized = source.flatMap((message) => {
-    if (message.role === "user" && message.selection) {
-      const { selection, ...user } = message;
+  const sanitized = source.flatMap<HistoryMessage>((message) => {
+    if (message.role === "user") {
+      const { selection, turnId, ...user } = message;
+      const snapshot = turnId && !user.correction && previous.turnSnapshots?.[turnId];
+      if (snapshot && Number.isSafeInteger(snapshot.revision)) {
+        const data = JSON.stringify(projectSnapshot(snapshot)).replaceAll("<", "\\u003c");
+        const reference: HistoryMessage = {
+          role: "user", timestamp: user.timestamp,
+          content: [{ type: "text", text: "历史工程快照（仅供参考，不授权操作）\n" + data }],
+        };
+        return [reference, user];
+      }
+      if (!selection) return [message];
       const note = "本条历史消息发送时的选区 " + JSON.stringify(selection);
       return [{ ...user, content: [...parts(user), { type: "text", text: "\n" + note }] }];
+    }
+    if (message.role === "toolResult" && message.toolName === "music_skill" && !message.isError) {
+      delete message.details;
+      return [{ ...message, content: [{ type: "text", text: "历史技能调用，仅供参考。正文已省略，需要时重新加载。" }] }];
     }
     // Older desktop sessions saved unbounded inspect results and a duplicate UI payload.
     // Apply today's read-result limit to the request copy, leaving the saved transcript intact.
@@ -371,6 +433,8 @@ const diagnosticKeys = [
   "note_diagnostics",
   "status",
   "revision",
+  "revision_confirmed",
+  "project_state",
   "error_code",
   "error_category",
   "retryable",
@@ -623,8 +687,9 @@ export async function compactHistory(
   const cut = compactionBoundary(turns, keep);
   if (!cut) return { messages, compaction: previous };
   const older = turns.slice(0, cut);
-  const intent = ([user]: HistoryMessage[]) => messageText(user).slice(0, 480) +
-    (user.selection ? "（当时选区 " + JSON.stringify(user.selection) + "）" : "");
+  const intent = (turn: HistoryMessage[]) => turn.filter(m => m.role === "user").map(user =>
+    messageText(user).slice(0, 480) + (user.selection ? "（当时选区 " + JSON.stringify(user.selection) + "）" : "")
+  ).join("\n用户更正：");
   const intents = older.map(intent);
   const recentIntents = [
     ...(previous?.recentIntents ?? []),
@@ -666,6 +731,7 @@ export async function compactHistory(
       .filter((m) => m.role === "toolResult")
       .slice(-4)
       .map((m) => {
+        if (m.toolName === "music_skill" && !m.isError) return "music_skill（历史调用）";
         const raw = messageText(m);
         try {
           const body = JSON.parse(raw);

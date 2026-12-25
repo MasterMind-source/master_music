@@ -7,6 +7,7 @@ import {
   buildCacheStableContext,
   compactToolPayload,
   foldHistoricalToolMessages,
+  historicalBatchArguments,
   normalizeBatchSteps,
 } from "../packages/pi-core/src/context-optimizer.ts";
 import { createRealPiSession } from "../packages/pi-core/src/real-pi.ts";
@@ -25,15 +26,23 @@ test("A10 compactToolPayload slims 28-preset catalog and batch payloads while ke
     midi_channel: i === 27 ? 9 : 0,
     extra_metadata: { manufacturer: "FluidR3", description: "verbose soundfont preset metadata entry" },
   }));
-  const rawCatalog = { status: "succeeded", revision: 0, sound_catalog: [{ sound_id: "sf2.fluidr3_gm", availability: "available", presets }] };
+  const rawCatalog = { status: "succeeded", revision: 0,
+    sound_catalog: ["sf2.fluidr3_gm", "keys", "guitar", "strings", "brass", "kit"].map(sound_id =>
+      ({ sound_id, availability: "available", presets })) };
   const compactedCatalog = compactToolPayload("music_sound_catalog", rawCatalog);
   const beforeBytes = JSON.stringify(rawCatalog).length;
   const afterBytes = JSON.stringify(compactedCatalog).length;
   assert.ok(afterBytes < beforeBytes * 0.45, `expected >55% shrink, got ${afterBytes}/${beforeBytes}`);
-  const serialized = JSON.stringify(compactedCatalog);
-  assert.match(serialized, /sf2\.fluidr3_gm/u);
-  assert.deepEqual((compactedCatalog.sound_catalog as any[])[0].presets.at(-1),
-    { preset_id: "gm.drums_standard", midi_channel: 9, category: "drums" });
+  const samples = compactedCatalog.sound_catalog as any[];
+  assert.equal(compactedCatalog.total, 6);
+  assert.deepEqual(samples.map(sound => sound.sound_id), ["sf2.fluidr3_gm", "keys", "guitar", "strings"]);
+  assert.equal(samples[0].preset_count, 28);
+  assert.equal(samples[0].presets.length, 4);
+  assert.deepEqual(samples[0].presets[0],
+    { preset_id: "gm.inst_0", label: "GM Instrument 0 Long Descriptive Name", midi_channel: 0, category: "keys" });
+  assert.match(String(compactedCatalog.search_hint), /music_sound\(action="search"\)/u);
+  assert.equal(compactedCatalog.next_offset, undefined);
+  assert.deepEqual(compactToolPayload("music_sound_catalog", compactedCatalog), compactedCatalog);
 
   const rawBatch = {
     status: "succeeded",
@@ -48,6 +57,20 @@ test("A10 compactToolPayload slims 28-preset catalog and batch payloads while ke
   assert.ok(JSON.stringify(compactedBatch).length < JSON.stringify(rawBatch).length * 0.25);
   assert.equal((compactedBatch.steps as any[])[0].track_id, "trk-1");
   assert.equal((compactedBatch.steps as any[])[1].artifact, "artifacts/j4_v1.wav");
+});
+
+test("old batch projection keeps step counts, skips small calls and never re-summarizes", () => {
+  const step = { op: "music_arrange", action: "edit_midi", track_id: "lead" };
+  const small = { steps: [step] };
+  assert.equal(historicalBatchArguments(small, 4096), small);
+  assert.equal(historicalBatchArguments(small, 1), small); // the wrapper costs more
+  const args = { steps: Array.from({ length: 10 }, () => ({ ...step, notes: Array(150).fill({ pitch: 60 }) })) };
+  const summary = historicalBatchArguments(args, 4096);
+  assert.equal(summary.historical_summary, true);
+  assert.equal(summary.steps_count, 10);
+  assert.deepEqual((summary.steps as unknown[])[0], { ...step, notes_count: 150 });
+  assert.equal(historicalBatchArguments(summary, 1), summary);
+  assert.equal(args.steps[0].notes.length, 150);
 });
 
 test("A10 buildCacheStableContext preserves static system prefix and folds 35 historical tool results", () => {
@@ -251,6 +274,37 @@ test("Stage 2 compaction preserves every stem, extended probes, and analysis met
     `combined batch payload is ${Buffer.byteLength(JSON.stringify(batch))} bytes (${batch.steps.map((step: unknown) => Buffer.byteLength(JSON.stringify(step))).join(", ")})`);
 });
 
+test("form audit preserves compact evidence and expanded standard receipts directly and in batches", () => {
+  const warnings = Array.from({ length: 240 }, (_, beat) => ({
+    code: "lil_actual_warning", beat, track_ids: ["bass", "lower-harmony"], pitches: [48, 49],
+    suggested_octave_lift: { track_id: "lower-harmony", semitones: 12, pitch: 49 },
+  }));
+  const compact = { mode: "form_audit", detail_level: "compact", section_count: 1, blueprint_revision: 7,
+    per_section: [{ id: "verse", start_bar: 0, end_bar: 8, mean_velocity: 76, pitch_centroid: 49 }],
+    section_flow: [{ start_bar: 0, end_bar: 8, collective_rest: 0.25 }],
+    anomaly_counts: { lil_actual_warning: warnings.length }, lil_warnings: warnings.slice(0, 3),
+    harmony_metrics_by_section: [{ section_id: "verse", ctnctr: 0.89 }],
+    flag_codes: ["all_silent"], diagnostic_flags: [{ code: "all_silent", evidence_layer: "fact" }],
+  };
+  const standard = { ...compact, detail_level: "standard", lil_warnings: warnings,
+    per_section: [{ ...compact.per_section[0], pitch_class_histogram: [1, 2, 0] }],
+    macro_metrics: { section_similarity_matrix: [[1]] } };
+  assert.ok(Buffer.byteLength(JSON.stringify(standard)) > 24 * 1024);
+  for (const receipt of [compact, standard]) {
+    assert.deepEqual(compactToolPayload("music_analyze", receipt), receipt);
+    const batch = compactToolPayload("music_batch", { steps: [{ response: receipt }] });
+    assert.deepEqual(batch.steps, [{ index: 0, status: "succeeded", ...receipt }]);
+  }
+  const largeCompact = compactToolPayload("music_analyze", { ...compact, section_count: 240,
+    per_section: Array.from({ length: 240 }, (_, i) => ({ ...compact.per_section[0], start_bar: i * 8, end_bar: i * 8 + 8 })),
+    section_flow: Array(240).fill(compact.section_flow[0]) });
+  assert.equal(largeCompact.payload_truncated, true);
+  assert.equal(largeCompact.section_count, 240);
+  assert.deepEqual((largeCompact.per_section as unknown[])[0], compact.per_section[0]);
+  assert.deepEqual(largeCompact.anomaly_counts, compact.anomaly_counts);
+  assert.deepEqual(largeCompact.lil_warnings, compact.lil_warnings);
+});
+
 test("inspect compaction retains delay parameters for track and master", () => {
   const effect = { effect_id: "delay", bypassed: false,
     parameters: { time_ms: 320, feedback: 0.92, ping_pong: 1, hp_freq: 150, lp_freq: 8000, blend: 0.3, enable: 1 } };
@@ -280,17 +334,25 @@ test("catalog compaction preserves custom names, aliases, tags and disambiguatio
   assert.deepEqual(compactToolPayload("music_sound", page), page);
 });
 
-test("batch catalog and search keep separate sound and preset pages without step op metadata", () => {
+test("batch catalog samples the index while search retains real sound and preset pages", () => {
   const preset = { preset_id: "felt", label: "Felt Piano", midi_channel: 0 };
   const sound = { sound_id: "keys", availability: "available", display_name: "Piano", resource_digest: "abc" };
-  const catalog = { resources: [{ ...sound, presets: [preset] }], next_offset: 4, catalog_revision: 3 };
+  const presets = Array.from({ length: 35 }, (_, i) => ({ ...preset, preset_id: `felt_${i}` }));
+  const index = presets.map(item => [item.label, item.preset_id, item.midi_channel]);
+  const catalog = { resources: [{ ...sound, presets, preset_index: index,
+    index_columns: ["label", "preset_id", "midi_channel"] }], catalog_revision: 3 };
   const search = { resolution: "alias", ambiguous: true, fallback: false, candidates: [sound],
     matches: [{ ...sound, matched_presets: [preset], next_preset_offset: 1, fallback: false }],
-    next_offset: null, match_count: 2 };
+    next_offset: 1, match_count: 2 };
   const { steps } = compactToolPayload("music_batch", { steps: [catalog, search].map((response, index) => ({ index, response })) });
   const [list, found] = steps as any[];
-  assert.equal(list.resources[0].presets[0].preset_id, "felt");
-  assert.equal(list.next_offset, 4);
+  assert.deepEqual(list.resources[0].preset_index, index.slice(0, 4));
+  assert.equal(list.resources[0].preset_count, presets.length);
+  assert.equal(list.resources[0].presets, undefined);
+  assert.equal(list.total, 1);
+  assert.equal(list.next_offset, undefined);
+  assert.equal(list.next_cursor, undefined);
+  assert.match(list.search_hint, /music_sound\(action="search"\)/u);
   assert.equal(list.catalog_revision, 3);
   assert.equal(list.matches, undefined);
   assert.equal(found.resources, undefined);

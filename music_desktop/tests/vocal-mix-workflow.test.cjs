@@ -84,6 +84,10 @@ async function model(t) {
   return {
     config: { protocol: "openai-completions", baseUrl: `http://127.0.0.1:${server.address().port}/v1`, modelId: "vocal-mix-test" },
     plan(steps) { calls = steps; requests = []; },
+    get requests() { return requests; },
+    receipt(index) {
+      return JSON.parse(wireText(requests.at(-1).messages.find(m => m.tool_call_id === `call-${index + 1}`)));
+    },
     systemPrompt() {
       assert.ok(requests.length, "the mix worker must reach the local model");
       const message = requests[0].messages.find(row => row.role === "system");
@@ -201,6 +205,45 @@ test("vocal and backing mix previews, rejects before publish, publishes a safe e
   assert.ok(mock.systemPrompt().includes(VOCAL_MIX_GUIDANCE), "an audio track adds guidance to a neutral request");
   await assertUntouched(baseline);
 
+  await t.test("effect query preflight keeps the two-attempt correction quota for writes", async () => {
+    const query = slot => ["music_mix", { action: "effect_query", node_id: "master", slot }];
+    const invalidWrite = ["music_batch", { steps: [
+      { op: "music_mix", action: "effect_query", node_id: "master", slot: 999 },
+      { op: "music_mix", action: "mix_composite", master: { gain_db: -3 } },
+    ] }];
+    const invalidRead = query(999);
+    const validRead = ["music_inspect", { view: "routing" }];
+    const draft = await optimize("平衡音量", invalidRead, query(998), query(997),
+      mix({ master: { gain_db: -3 } }), invalidRead, query(0));
+    assert.equal(draft.state, "ACTIVE");
+    const insert = mock.receipt(5);
+    assert.equal(insert.node_id, "master");
+    assert.equal(insert.slot, 0);
+    assert.equal(insert.effect.effect_id, "delay");
+    assert.equal(insert.candidate_revision, draft.candidate_revision);
+    for (const index of [0, 1, 2, 4]) {
+      const { error_code, details } = mock.receipt(index);
+      assert.equal(error_code, "invalid_effect_slot");
+      assert.deepEqual(details.field_path, ["slot"]);
+      assert.equal(details.retries_remaining, 2);
+    }
+    await task.discardMix(draft);
+    await assertUntouched(baseline);
+
+    await assert.rejects(optimize("平衡音量", invalidWrite, invalidRead, validRead), /steps\[0\].*invalid_effect_slot.*slot/);
+    assert.deepEqual(mock.receipt(0).details.field_path, ["steps", 0, "slot"]);
+    assert.equal(mock.receipt(1).details.retries_remaining, 1);
+    assert.ok(mock.receipt(2).routing);
+    await assertUntouched(baseline);
+
+    const corrected = await optimize("平衡音量", invalidWrite, invalidRead, invalidWrite, invalidRead,
+      mix({ master: { gain_db: -3 } }));
+    assert.equal(corrected.state, "ACTIVE");
+    assert.equal(mock.receipt(3).details.retries_remaining, 0);
+    await task.discardMix(corrected);
+    await assertUntouched(baseline);
+  });
+
   const hot = await optimize("检查人声和伴奏", mix({ master: { gain_db: 6 } }));
   assert.equal(hot.state, "ACTIVE");
   assert.equal(hot.after.render_tail_mode, "natural_tail");
@@ -309,6 +352,82 @@ test("vocal and backing mix previews, rejects before publish, publishes a safe e
   assert.deepEqual(restored.master, beforeAccept.master);
   assert.deepEqual(restored.mix_buses, beforeAccept.mix_buses);
   assert.deepEqual(editableProject(await readJson(project)), editableProject(original));
+});
+
+test("mix refinement compacts model receipts, retains mix bindings and prompts to wrap up within 180k",
+  { timeout: 30_000 }, async t => {
+  const { refineWithAgent } = await import("../src/chat-service.ts");
+  const root = await tempDirectory("mix-receipt-");
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const mock = await model(t);
+  const effects = [{ effect_id: "eq" }, { effect_id: "comp" }];
+  const points = Array.from({ length: 8192 }, (_, beat) => ({ beat, value: -5, curve: "linear" }));
+  const routing = { track_outputs: [{ track_id: "voice", destination: "vocals" }] };
+  const envelope = { status: "succeeded", revision: 7, engine_revision: 16, candidate_revision: 3 };
+  const write = { op: "music_mix", action: "mix_composite", master: { effects },
+    groups: [{ bus_id: "vocals", effects: [] }] };
+  const slot = { op: "music_mix", action: "effect_query", node_id: "master", slot: 1 };
+  const failure = { error_code: "invalid_effect_slot", details: { field_path: ["steps", 0, "slot"],
+    validation_details: [{ node_id: "master", valid_slots: [{ slot: 1, effect_id: "compressor" }] }] } };
+  const summary = { ...envelope, routing,
+    tracks: [{ track_id: "voice", output_bus: "vocals", effects,
+      notes: Array.from({ length: 8000 }, () => ({ pitch: 64 })),
+      automation: [{ parameter: "gain_db", points }] }],
+    mix_buses: { send_automation: [{ source_id: "voice", bus_id: "room", points }],
+      sidechains: [{ source_id: "voice", target_id: "master", target_slot: 1 }] } };
+  const batch = { ...envelope, completed_step_indexes: [0, 1], failed_step_indexes: [2], steps: [
+    { index: 0, response: { ...envelope, master: { mix: { gain_db: 0 }, gain_automation: points } } },
+    { index: 1, response: { ...envelope, node_id: "master", slot: 1,
+      effect: { effect_id: "compressor", parameters: { ratio: 3 } } } },
+    { index: 2, response: failure },
+  ] };
+  const usage = prompt_tokens => ({ prompt_tokens, completion_tokens: 5 });
+  mock.plan([
+    ["music_inspect", { view: "summary" }, usage(100_000)],
+    ["music_batch", { steps: [write, slot, { ...slot, slot: 999 }] }, usage(44_000)],
+    ["music_inspect", { view: "routing" }, usage(10_000)],
+  ]);
+  // The scripted first packet alone reports 100k input. Use a window that
+  // can hold it so this exercises the independent cumulative 180k limit.
+  const config = { ...mock.config, contextWindow: 200_000 };
+  const configure = invoke => refineWithAgent(root, runtime, process.execPath, config, { revision: 7 },
+    { invariants: "", lockedScopes: [] }, "平衡混音", t.signal, invoke, "平衡混音", true);
+  const receipts = [summary, batch, { ...envelope, routing }];
+  const original = structuredClone(receipts);
+  let called = 0;
+  assert.equal(await configure(async () => receipts[called++]), "已核对音量平衡。");
+  assert.equal(called, 3);
+  assert.deepEqual(receipts, original, "compaction only affects model egress");
+  const inspected = mock.receipt(0), mixed = mock.receipt(1);
+  assert.deepEqual(inspected.routing, routing);
+  assert.deepEqual(inspected.mix_buses.sidechains, summary.mix_buses.sidechains);
+  assert.deepEqual(inspected.mix_buses.send_automation[0], {
+    source_id: "voice", bus_id: "room", point_count: 8192, points: [points[0], points.at(-1)],
+  });
+  assert.equal(inspected.tracks[0].output_bus, "vocals");
+  assert.equal(inspected.tracks[0].automation[0].point_count, 8192);
+  assert.equal(inspected.tracks[0].notes, undefined);
+  assert.deepEqual(mixed.failed_step_indexes, [2]);
+  assert.equal(mixed.steps[0].response.master.gain_automation_point_count, 8192);
+  assert.equal(mixed.steps[0].response.candidate_revision, 3);
+  assert.deepEqual(mixed.steps[0].response.effect_slots, [
+    { node_id: "master", slots: [{ slot: 0, effect_id: "eq" }, { slot: 1, effect_id: "compressor" }] },
+    { node_id: "group:vocals", slots: [] },
+  ]);
+  assert.deepEqual(mixed.steps[1].response, batch.steps[1].response);
+  assert.deepEqual(mixed.steps[2].response, failure);
+  assert.ok(Buffer.byteLength(JSON.stringify([inspected, mixed])) < 4096);
+  for (const [index, request] of mock.requests.entries()) {
+    const reminders = request.messages.filter(message => /混音输入预算已用至少 80%/.test(wireText(message)));
+    assert.equal(reminders.length, index >= 2 ? 1 : 0);
+    for (const reminder of reminders) {
+      assert.match(wireText(reminder), /候选混音.*验峰.*采纳/);
+      assert.doesNotMatch(wireText(reminder), /保存/);
+    }
+  }
+  mock.plan([["music_inspect", { view: "summary" }, usage(180_001)]]);
+  await assert.rejects(configure(async () => assert.fail("over-budget tool reached candidate")), /input_tokens_exceeded/);
+  assert.equal(mock.requests.length, 1);
 });
 
 test("native mixOnly transactions reject notes, pitch and non-mix edits in a nested batch", { timeout: 30_000 }, async t => {

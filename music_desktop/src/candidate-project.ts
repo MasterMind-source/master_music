@@ -215,16 +215,15 @@ export function projectTransactions(host: Host) {
     const child = host.client().process;
     return !child?.stdin.writable || child.exitCode !== null || child.signalCode !== null;
   }
-  function dropDisconnected() {
-    if (disconnected()) drop();
+  function dropInvalidated() {
+    const invalidated = disconnected() || !!current && current.generation !== host.generation();
+    if (invalidated) drop();
+    return invalidated;
   }
-  function active(id: string, discardDisconnected = true) {
+  function active(id: string) {
+    const invalidated = dropInvalidated();
     writable();
-    if (disconnected()) {
-      if (discardDisconnected) drop();
-      throw Error("invalid_txn_id");
-    }
-    if (!current || current.phase !== "ACTIVE" || current.txn_id !== id || current.generation !== host.generation())
+    if (invalidated || !current || current.phase !== "ACTIVE" || current.txn_id !== id)
       throw Error("invalid_txn_id");
     return current;
   }
@@ -500,7 +499,7 @@ export function projectTransactions(host: Host) {
     beginCandidate: (vocal?: { expectedRevision: number }) =>
       enqueue(async () => {
         writable();
-        dropDisconnected();
+        dropInvalidated();
         if (current) throw Error("transaction_busy");
         const state = await inspect();
         if (state.undoable_transaction_group !== true) throw Error("candidate_unavailable");
@@ -564,6 +563,7 @@ export function projectTransactions(host: Host) {
             )) throw Error("vocal_candidate_tool_forbidden");
             const op = hash([taskId, c.generation, c.revision, c.engine, id, call, step++]);
             const before = c.candidate_revision;
+            const writes = c.mixOnly || name === "music_mix" ? writesMix(name, args) : !isReadOnlyMusicTool(name, args);
             const result = await context.run({ candidate: c }, () =>
               c.session.invoke(name, op, args, c.revision, signal),
             );
@@ -577,6 +577,7 @@ export function projectTransactions(host: Host) {
                   !c.memory.snapshot().recovery_required && details?.pre_write_validation === true &&
                   details.state === "ACTIVE" && Array.isArray(details.field_path) &&
                   details.candidate_revision === before && c.candidate_revision === before) {
+                if (!writes) return body;
                 const path = [...details.field_path];
                 const steps = [];
                 while (path[0] === "steps" && typeof path[1] === "number") {
@@ -596,12 +597,13 @@ export function projectTransactions(host: Host) {
               }
               if (code === "candidate_retry_exhausted")
                 throw Object.assign(Error(code), { code, details, field_path: details?.field_path });
-              if (c.vocalRetune && (code === "stale_vocal_analysis" || !vocalPatch) &&
+              if (c.vocalRetune && code !== "invalid_txn_id" && code !== "candidate_aborted" &&
+                  (code === "stale_vocal_analysis" || !vocalPatch) &&
                   !c.memory.snapshot().recovery_required && result.status !== "uncertain") return body;
               throw projectError(code, body.details);
             }
             active(id);
-            if (c.candidate_revision > before) {
+            if (writes && c.candidate_revision > before) {
               c.correctionPending = undefined;
               if (writesMix(name, args)) c.hasMixWrite = true;
             }
@@ -625,7 +627,7 @@ export function projectTransactions(host: Host) {
           if (key) c.calls.set(key, { signature, result: structuredClone(result) });
           return result;
         } catch (error) {
-          await discard();
+          if (current === c) await discard();
           throw error;
         }
       });
@@ -673,10 +675,14 @@ export function projectTransactions(host: Host) {
               ? mixerSnapshot(view as Summary) : undefined).catch(() => undefined);
           return { ...saved, mixer: published ?? fallback, snapshot_fallback: !published };
         } finally {
-          if (c.phase === "ACTIVE") await discard();
-          if (c.phase !== "COMMITTED") host.dropped(c.txn_id);
-          c.session.dispose();
-          current = undefined;
+          if (current === c) {
+            if (c.phase === "ACTIVE") await discard();
+            else {
+              c.session.dispose();
+              current = undefined;
+              if (c.phase !== "COMMITTED") host.dropped(c.txn_id);
+            }
+          }
         }
       });
     },
@@ -723,12 +729,13 @@ export function projectTransactions(host: Host) {
       try {
         return await enqueue(async () => {
           signal.throwIfAborted();
-          const c = active(txn_id, false);
+          const c = active(txn_id);
           if (c.mixOnly) throw Error("candidate_operation_forbidden");
           if (c.candidate_revision !== candidate_revision) throw Error("stale_candidate_revision");
           const result = await send({ ...window, transaction: "txn_preview_render", preview_kind: "vocal",
             txn_id, candidate_revision }, randomUUID(), undefined, undefined, signal);
           signal.throwIfAborted();
+          if (current === c && result.error_code === "invalid_txn_id") drop();
           if (result.error_code) throw projectError(result.error_code, result.details);
           const { state, artifact, preview_kind, preview_generation, preview_digest, audio_digest, sample_rate,
             start_samples, end_samples, content_samples, tail_samples, base_revision, project_revision,
@@ -754,7 +761,7 @@ export function projectTransactions(host: Host) {
           const audio = await readAudio(artifact, audio_digest, signal);
           try {
             signal.throwIfAborted();
-            if (active(txn_id, false) !== c || c.candidate_revision !== candidate_revision)
+            if (active(txn_id) !== c || c.candidate_revision !== candidate_revision)
               throw Error("stale_candidate_revision");
             if (!previous || previous.generation !== preview_generation) {
               revokeVocalPreviews(c);
@@ -773,7 +780,7 @@ export function projectTransactions(host: Host) {
           }
         });
       } catch (error) {
-        if (signal.aborted) throw Error("render_cancelled");
+        if (signal.aborted && (error as Error).message !== "invalid_txn_id") throw Error("render_cancelled");
         if (error instanceof Error && error.message === "MCP request deadline exceeded: tools/call")
           throw Error("vocal_preview_timeout");
         throw error;
@@ -791,7 +798,7 @@ export function projectTransactions(host: Host) {
     restored() { groups.clear(); last = undefined; },
     readMixer: () => enqueue(() => {
       writable();
-      dropDisconnected();
+      dropInvalidated();
       if (current) throw Error("transaction_busy");
       return send({ mix_snapshot: true }, randomUUID());
     }),

@@ -249,6 +249,27 @@ test('shared Return lock evidence survives adapter and sanitized error response'
     });
 });
 
+test('audio_regions requires a track_id and lists the available audio track IDs', async t => {
+  const { call, service } = await fixture(t);
+  const inspect = { view: 'audio_regions' };
+  const missing = async (ids: string[]) => {
+    await assert.rejects(call('music_inspect', inspect), error => {
+      const response = service.errorResponse(error);
+      assert.equal(response.error_code, 'track_id_required');
+      assert.deepEqual(response.field_path, ['track_id']);
+      assert.deepEqual(response.details, { field_path: ['track_id'], available_track_ids: ids });
+      assert.ok(response.recovery_hint.includes(ids.join(', ') || 'none'));
+      return true;
+    });
+  };
+  await missing([]);
+  await call('music_arrange', { action: 'create_track', kind: 'midi', name: 'Backing' });
+  const lead = await call('music_arrange', { action: 'create_track', kind: 'audio', name: 'Lead' });
+  const harmony = await call('music_arrange', { action: 'create_track', kind: 'audio', name: 'Harmony' });
+  await missing([lead.track_id, harmony.track_id]);
+  assert.deepEqual((await call('music_inspect', { ...inspect, track_id: lead.track_id })).regions, []);
+});
+
 test('candidate validation has no writes, replays the rejection and allows two fresh corrections', async t => {
   const { call, begin, read, service } = await fixture(t);
   const { track_id } = await call('music_arrange', { action: 'create_track', kind: 'audio', name: 'dry' });
@@ -268,9 +289,13 @@ test('candidate validation has no writes, replays the rejection and allows two f
   };
   const bad = { operation_id: 'bad-gain', action: 'mix_composite',
     tracks: [{ track_id, mix: { session_id: 0, volume_db: -6, gain_db: -4 } }] };
+  const query = { action: 'effect_query', node_id: 'master', slot: 10 };
+  await assert.rejects(call('music_mix', query, view), /invalid_effect_slot/);
   await reject(bad, ['tracks', 0, 'mix', 'volume_db'], 2);
   await reject(bad, ['tracks', 0, 'mix', 'volume_db'], 2);
+  await assert.rejects(call('music_batch', { steps: [{ op: 'music_mix', ...query }] }, view), /invalid_effect_slot/);
   await reject({ operation_id: 'bad-group', track_id, output_bus: 'missing' }, ['output_bus'], 1);
+  await assert.rejects(call('music_mix', query, view), /invalid_effect_slot/);
   assert.ok(engine.mock.calls.length > 0 && engine.mock.calls.every(row => row.arguments[0] === 'session_summary'));
   assert.deepEqual(await read(view), initial);
   const good = await call('music_mix', { operation_id: 'correct', track_id, gain_db: -7 }, view);
@@ -279,6 +304,42 @@ test('candidate validation has no writes, replays the rejection and allows two f
   assert.equal((await read()).tracks[0].mix.volume_db, 0);
   await call('music_inspect', {}, { ...view, candidate_revision: 1, transaction: 'txn_commit' });
   assert.equal((await read()).tracks[0].mix.volume_db, -7);
+});
+
+test('effect_query diagnoses candidate insert slots and preserves the write correction state', async t => {
+  const { call, begin, read, service } = await fixture(t);
+  const view = await begin();
+  const node_id = 'master';
+  const staged = await call('music_mix', { action: 'effect_attach', node_id, slot: 0, effect_id: 'reverb' }, view);
+  const active = { ...view, candidate_revision: staged.candidate_revision };
+  const query = { action: 'effect_query', node_id };
+  for (const [input, field] of [
+    [{ operation_id: 'missing-slot' }, 'slot'], [{ operation_id: 'missing-slot' }, 'slot'],
+    [{ slot: -1 }, 'slot'], [{ slot: 4 }, 'slot'], [{ slot: 0, effect_id: 'eq' }, 'effect_id'],
+  ] as const) {
+    await assert.rejects(call('music_mix', { ...query, ...input }, active), error => {
+      const response = service.errorResponse(error);
+      assert.equal(response.error_code, 'invalid_effect_slot');
+      assert.match(response.recovery_hint, /zero-based slots for node_id "master": 0 \(reverb\)/);
+      assert.deepEqual(response.field_path, [field]);
+      assert.deepEqual((response.details as any).validation_details, [{ path: [field], code: 'invalid_effect_slot',
+        node_id, available_slots: [{ slot: 0, effect_id: 'reverb' }] }]);
+      assert.equal((response.details as any).retries_remaining, 2);
+      return true;
+    });
+  }
+  await call('music_inspect', {}, { ...active, transaction: 'txn_commit' });
+  assert.equal((await read()).master.effects[0].effect_id, 'reverb');
+
+  const { txn_id, candidate_revision } = await call('music_inspect', {}, { transaction: 'txn_begin', mix_only: true });
+  const pending = { txn_id, candidate_revision, mix_only: true };
+  await assert.rejects(call('music_batch', { steps: [
+    { op: 'music_mix', track_id: 'master', gain_db: -5 }, { op: 'music_mix', ...query },
+  ] }, pending), /invalid_effect_slot/);
+  await assert.rejects(call('music_mix', query, pending), /invalid_effect_slot/);
+  assert.equal((await call('music_mix', { ...query, slot: 0 }, pending)).effect.effect_id, 'reverb');
+  await assert.rejects(call('music_inspect', {}, { ...pending, transaction: 'txn_commit' }), /candidate_correction_pending/);
+  assert.equal((await read()).master.mix.gain_db, 0);
 });
 
 test('whole mix batch preflight never stages earlier steps and exhaustion aborts', async t => {

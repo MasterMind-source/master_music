@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { analyzeMidiSummary } from '../packages/core/analysis.js';
+import { analyzeMidiSummary, compactFormAudit } from '../packages/core/analysis.js';
 import { compileArrangementSpec, renderGenericSeamSection } from '../packages/core/arrangement-spec.js';
 import { BUILTIN_STYLES, generateStyleBlueprint } from '../packages/core/style-engine.js';
 import type { Note, SessionSummary } from '../packages/core/contracts.js';
@@ -116,11 +116,23 @@ test('Lite renders the new ballad balance with more backing and no gain stacking
   }
   const revision = service.adapter.getRevision();
   const leadId = setup.tracks.find((t: { role: string }) => t.role === 'lead').track_id;
-  const form = await service.invoke('music_analyze', { mode: 'form_audit', sections: [{ name: 'A', start_bar: 0, end_bar: 8 }],
-    phrase_roles: { [leadId]: 'unassigned' } });
+  const formInput = { mode: 'form_audit', sections: [{ name: 'A', start_bar: 0, end_bar: 8 }],
+    phrase_roles: { [leadId]: 'unassigned' } };
+  const form = await service.invoke('music_analyze', formInput);
   assert.ok(form.lead_checks.every((check: {status: string}) => check.status === 'not_applicable'));
   assert.equal(form.phrase_review.status, 'missing_lead');
-  assert.equal(form.macro_metrics.section_similarity_matrix.length, 1);
+  assert.equal(form.detail_level, 'compact');
+  assert.equal(form.macro_metrics.section_similarity_matrix, undefined);
+  assert.equal(form.phrase_review.voices, undefined);
+  assert.equal(form.per_section[0].pitch_class_histogram, undefined);
+  const detailed = await service.invoke('music_analyze', { ...formInput, detail_level: 'standard' });
+  assert.equal(detailed.detail_level, 'standard');
+  assert.equal(detailed.macro_metrics.section_similarity_matrix.length, 1);
+  assert.equal(detailed.phrase_review.voices.length, roles.length);
+  assert.equal(detailed.per_section[0].pitch_class_histogram.length, 12);
+  assert.equal(form.per_section[0].mean_velocity, detailed.per_section[0].mean_velocity);
+  assert.deepEqual(form.flag_codes, detailed.flag_codes);
+  assert.equal(form.revision, detailed.revision);
   const midi = await service.invoke('music_analyze', { mode: 'midi' });
   assert.equal(midi.phrase_review.lead_track_id, leadId);
   assert.equal(midi.phrase_review.lead_relation, 'repeat');
@@ -431,6 +443,32 @@ test('section peak pitch includes carried notes and excludes percussion', async 
   };
   const sections = [0, 1, 2].map(start_bar => ({ name: String(start_bar), start_bar, end_bar: start_bar + 1 }));
   assert.deepEqual(analyzeFormAudit(summary, { sections }).section_flow.map(s => s.peak_pitch), [76, 76, null]);
+});
+
+test('form audit deduplicates interval evidence and samples each warning type', async () => {
+  const { analyzeFormAudit } = await import('../packages/core/analysis.js');
+  const notes = (pitch: number, offset: number) => [0, 4, 8, 12, 16].flatMap(beat => {
+    const note = { pitch, start: beat + offset, length: 1, velocity: 76 };
+    return [note, { ...note }];
+  });
+  const summary: SessionSummary = {
+    session_id: 'warning-samples', revision: 1, dirty: false,
+    timeline: { bpm: 90, numerator: 4, denominator: 4, sample_rate: 48000 },
+    tracks: [
+      { kind: 'midi', track_id: 'bass', name: 'Bass', role: 'bass', notes: [...notes(48, 0), ...notes(64, 2)] },
+      { kind: 'midi', track_id: 'harmony', name: 'Harmony', role: 'harmony', notes: [...notes(49, 0), ...notes(54, 2)] },
+    ],
+  };
+  const full = analyzeFormAudit(summary, {
+    sections: [{ name: 'A', start_bar: 0, end_bar: 5, harmony_progression: ['C'] }],
+  });
+  assert.deepEqual(full.warnings, full.lil_warnings);
+  assert.deepEqual(full.lil_warnings.map(warning => warning.beat), [0, 2, 4, 6, 8, 10, 12, 14, 16, 18]);
+  const compact = compactFormAudit(full);
+  assert.deepEqual(compact.anomaly_counts, { diagnostic_flags: 0, lil_actual_warning: 5, lil_assumed_root_warning: 5 });
+  assert.deepEqual(compact.lil_warnings, full.lil_warnings.slice(0, 6));
+  assert.equal('warnings' in compact, false);
+  assert.deepEqual(compact.harmony_metrics_by_section, full.harmony_metrics_by_section);
 });
 
 test('MIDI and form audits share explicit, live project, cached and inferred roles, including silent voices', async () => {

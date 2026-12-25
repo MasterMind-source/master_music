@@ -1356,12 +1356,20 @@ function analyzeSymbolicAudit(summary: SessionSummary, tracks: TrackSummary[], b
   const notes = soundingNotes(tracks, start, opts.end_beat ?? Infinity);
   const end = notes.reduce((latest, note) => Math.max(latest, note.end), start);
   const warnings: LilWarning[] = [];
+  const warningKeys = new Set<string>();
+  const recordWarning = (warning: LilWarning) => {
+    const { code, beat, end_beat, track_ids, pitches, bass_source_pitch, chord_symbol } = warning;
+    const key = JSON.stringify([code, beat, end_beat, track_ids, pitches, bass_source_pitch, chord_symbol]);
+    if (warningKeys.has(key)) return;
+    warningKeys.add(key);
+    warnings.push(warning);
+  };
   const sustained = notes.filter((note) => note.end - note.start >= MIN_LIL_OVERLAP);
   for (const [index, a] of sustained.entries()) {
     for (let j = index + 1; j < sustained.length && sustained[j]!.start <= a.end - MIN_LIL_OVERLAP; j += 1) {
       const b = sustained[j]!;
       const warning = lilWarning(a, b, b.start, Math.min(a.end, b.end), bpb);
-      if (warning) warnings.push(warning);
+      if (warning) recordWarning(warning);
     }
   }
 
@@ -1421,7 +1429,7 @@ function analyzeSymbolicAudit(summary: SessionSummary, tracks: TrackSummary[], b
               bass_source_pitch: source.note.pitch, chord_symbol: progression[index % chords.length]!,
             });
             if (warning && !sustained.some((actual) => actual.note.pitch === root &&
-                actual.start <= overlapStart && actual.end >= overlapEnd)) warnings.push(warning);
+                actual.start <= overlapStart && actual.end >= overlapEnd)) recordWarning(warning);
           }
         }
       }
@@ -1518,6 +1526,27 @@ export interface FormAuditResult extends SymbolicAudit {
   lead_checks: LeadAuditCheck[];
   diagnostic_flags: Array<{ code: string; severity: 'error'; evidence_layer: 'fact'; message: string }>;
   flag_codes: string[];
+}
+
+export function compactFormAudit(audit: FormAuditResult) {
+  const { warnings, lil_warnings, per_section, section_flow, macro_metrics, phrase_review, thresholds_used, ...evidence } = audit;
+  const { section_similarity_matrix, ...macroMetrics } = macro_metrics;
+  const { voices, ...phraseEvidence } = phrase_review;
+  const anomalyCounts = { diagnostic_flags: audit.diagnostic_flags.length, lil_actual_warning: 0, lil_assumed_root_warning: 0 };
+  const samples: LilWarning[] = [];
+  for (const warning of lil_warnings) {
+    if (++anomalyCounts[warning.code] <= 3) samples.push(warning);
+  }
+  return {
+    ...evidence,
+    per_section: per_section.map(({ pitch_class_histogram, ...metrics }) => metrics),
+    section_flow: section_flow.map(({ voices, ...metrics }) => metrics),
+    macro_metrics: macroMetrics,
+    phrase_review: phraseEvidence,
+    anomaly_counts: anomalyCounts,
+    lil_warnings: samples,
+    detail_hint: 'Use detail_level="standard" for full form_audit evidence.',
+  };
 }
 
 function decodeWavToMono(wav: WavSamples): { sampleRate: number; channels: number; mono: Float32Array; peakAbs: Float32Array } {

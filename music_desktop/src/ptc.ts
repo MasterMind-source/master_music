@@ -11,7 +11,8 @@ export function programSourceBytes(name: string, args?: Record<string, unknown>)
 export const programTool = {
   name: PROGRAM,
   description:
-    "Run synchronous JavaScript in isolation. Use call(name, args) and rely on its actual JSON receipt. No await, files, network or nested music_batch. Return a small JSON summary. Writes take effect immediately. On partial failure inspect receipts and resume only unfinished work. Max 64 calls.",
+    "Run synchronous JavaScript in isolation. Use call(name, args) and rely on its actual JSON receipt. No await, files, network or nested music_batch. Return a small JSON summary. Writes take effect immediately. On partial failure inspect receipts and resume only unfinished work. Max 64 calls.\n" +
+    'Example: const summary = call("music_inspect", { view: "summary" }); return summary.revision;',
   parameters: {
     type: "object",
     properties: {
@@ -118,6 +119,15 @@ function hashOperation(name: string, operation: Record<string, unknown>) {
   return createHash("sha256").update(encoded).digest("hex");
 }
 
+export function isWavExport(name: string, args: Record<string, unknown>) {
+  return name === "music_audition_render" && args.action === "export_wav";
+}
+
+export function wavExportFingerprint(args: Record<string, unknown>, confirmedRevision?: number) {
+  const artifact = typeof args.artifact === "string" ? args.artifact : "artifacts/export.wav";
+  return hashOperation("music_audition_render", { export_artifact: path.normalize(artifact), confirmedRevision });
+}
+
 // A reopened task can have a new session, revision and request ID for the same mix change.
 export function writeFingerprint(name: string, args: Record<string, unknown>) {
   // History commands with an explicit fence address a specific head, not the whole track.
@@ -135,6 +145,11 @@ export function writeFingerprint(name: string, args: Record<string, unknown>) {
 
 export function hasWriteFingerprint(writes: ReadonlySet<string>, key: string, name: string, args: Record<string, unknown>) {
   if (writes.has(key)) return true;
+  if (isWavExport(name, args)) {
+    // Older recovery records keyed exports by their full arguments, without a revision.
+    const { session_id: _session, operation_id: _operation, ...params } = args;
+    return writes.has(writeFingerprint(name, params));
+  }
   if (!mixUpdate(name, args)) return false;
   const { action, expected_revision: _, ...params } = args;
   const explicit = { ...params, action: "update" };

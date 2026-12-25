@@ -1,5 +1,10 @@
 const assert = require("node:assert/strict");
+const { mkdtemp, rm } = require("node:fs/promises");
+const { createServer } = require("node:http");
+const { tmpdir } = require("node:os");
+const path = require("node:path");
 const test = require("node:test");
+const { answer, fault, invokeTool, wireText } = require("./fixtures/model-response.cjs");
 
 function chunk(delta, finish_reason = null) {
   return { choices: [{ index: 0, delta, finish_reason }] };
@@ -104,7 +109,7 @@ test("compaction has its own sequence and final snapshots supply bytes without d
   assert.equal(wrapped.terminal().usage.turnOutputTokens, 10);
   assert.deepEqual(events.filter(event => event.type === "output-accounting").map(event => event.accounting), [
     expected(1, 1, "摘要", "", "", 4, undefined, 1000, "stop"),
-    expected(2, 1, "继续", JSON.stringify(args), code, 6, undefined, undefined, "toolUse"),
+    expected(2, 1, "继续", JSON.stringify(args), code, 6, undefined, limits.maxTokens, "toolUse"),
   ]);
 });
 
@@ -129,3 +134,109 @@ test("the ledger retains scalar accounting and rejects raw content and arbitrary
   const invalid = safeEvent({ ...raw, stopReason: "private", ptc_source_bytes: "private", output_tokens: -1 });
   for (const field of ["stopReason", "ptc_source_bytes", "output_tokens"]) assert.equal(field in invalid, false);
 });
+
+const exportTool = "music_audition_render";
+const exportArgs = { action: "export_wav", artifact: "artifacts/mix.wav" };
+const exportCode = `return call(${JSON.stringify(exportTool)}, ${JSON.stringify(exportArgs)});`;
+
+async function exportChat(t, replies, invoke) {
+  const { createDesktopChat } = await import("../src/chat-service.ts");
+  const root = await mkdtemp(path.join(tmpdir(), "music-export-dedup-"));
+  const resources = path.resolve(__dirname, "../build/runtime");
+  const receipts = new Map();
+  const server = createServer(async (req, res) => {
+    try {
+      const chunks = [];
+      for await (const data of req) chunks.push(data);
+      const { messages } = JSON.parse(Buffer.concat(chunks));
+      for (const message of messages) {
+        if (message.role === "tool" && !receipts.has(message.tool_call_id))
+          receipts.set(message.tool_call_id, JSON.parse(wireText(message)));
+      }
+      replies.shift()(res);
+    } catch (error) {
+      res.destroy(error);
+    }
+  });
+  let chat;
+  t.after(async () => {
+    await chat?.close();
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    await rm(root, { recursive: true, force: true });
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const config = { modelId: "test", baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKey: "fixture" };
+  return {
+    async reopen(snapshot) {
+      await chat?.close();
+      chat = await createDesktopChat(root, resources, process.execPath, invoke, snapshot, async () => ({}));
+      return chat;
+    },
+    ask: () => chat.prompt("请处理 WAV 导出。", config, () => {}),
+    receipts,
+  };
+}
+
+const exportProgram = (res, id, code = exportCode) => invokeTool(res, id, "music_program", { code });
+const stopTurn = res => fault(res, 401, { message: "fixture stops the turn" });
+
+test("a confirmed WAV export is fenced at its saved revision after restart and can rerun at a new revision", async t => {
+  let revision = 4;
+  const exported = [];
+  const fixture = await exportChat(t, [
+    res => exportProgram(res, "first-export"), stopTurn,
+    res => exportProgram(res, "same-revision"),
+    res => invokeTool(res, "model-revision", exportTool, { ...exportArgs, expected_revision: 5 }),
+    res => invokeTool(res, "edit", "music_mix", { action: "update", track_id: "track", volume_db: -8 }),
+    res => exportProgram(res, "new-revision"),
+    res => invokeTool(res, "duplicate-new-revision", exportTool, exportArgs),
+    res => answer(res, "已处理。"),
+  ], async (name, args, expected) => {
+    assert.equal(expected, revision);
+    if (name === "music_mix") return { status: "succeeded", revision: ++revision };
+    assert.equal(name, exportTool);
+    exported.push(revision);
+    return { status: "succeeded", artifact: args.artifact, revision };
+  });
+  const snapshot = async () => ({ revision });
+  const { receipts } = fixture;
+  await fixture.reopen(snapshot);
+  await assert.rejects(fixture.ask());
+  assert.equal(receipts.get("first-export").steps[0].status, "succeeded");
+  await fixture.reopen(snapshot);
+  await fixture.ask();
+  for (const id of ["same-revision", "model-revision", "duplicate-new-revision"])
+    assert.match(receipts.get(id).error_code, /ptc_write_already_dispatched/);
+  assert.equal(receipts.get("new-revision").steps[0].revision, 5);
+  assert.deepEqual(exported, [4, 5]);
+});
+
+for (const [label, receipt] of [
+  ["unknown", { status: "unknown" }],
+  ["unconfirmed", { status: "succeeded", revision: 4, revision_confirmed: false }],
+]) {
+  test(`a ${label} WAV export is fenced across revision changes after restart`, async t => {
+    const exported = [];
+    const fixture = await exportChat(t, [
+      res => exportProgram(res, "first-export"), stopTurn,
+      res => exportProgram(res, "different-program", exportCode + "\n"),
+      res => invokeTool(res, "direct-retry", exportTool, { ...exportArgs, master_trim_db: -3 }),
+      res => answer(res, "已核对。"),
+    ], async (name, args, expected) => {
+      assert.equal(name, exportTool);
+      exported.push(expected);
+      return { artifact: args.artifact, ...receipt };
+    });
+    await fixture.reopen(async () => ({ revision: 4 }));
+    await assert.rejects(fixture.ask(), error => error.failure?.writeState === "uncertain");
+    assert.equal(fixture.receipts.get("first-export").steps[0].uncertain, true);
+    const reopened = await fixture.reopen(async () => ({ revision: 5 }));
+    assert.equal(reopened.requiresReopen(), true);
+    await reopened.reconciled();
+    await fixture.ask();
+    for (const id of ["different-program", "direct-retry"])
+      assert.match(fixture.receipts.get(id).error_code, /ptc_write_already_dispatched/);
+    assert.deepEqual(exported, [4]);
+  });
+}

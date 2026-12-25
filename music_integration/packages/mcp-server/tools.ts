@@ -61,6 +61,7 @@ import {
   analyzeMidiSummary,
   inferRoleFromTrack,
   analyzeFormAudit,
+  compactFormAudit,
   stemBandOverlap,
   auditFrames, concurrentBands, sectionLoudness, measureWavPeak, analyzeStemAudibility, analyzeStemAudibilityWithFiles, analyzeStemSignal, inspectNoteWindows, sliceTrackEvents,
   stemActivityWindows,
@@ -746,8 +747,14 @@ function validateCandidateInput(name: string, input: any, snapshot: any, adapter
       adapter.requireMixV025(input);
       adapter.requireVocalFxV1(input);
     }
+    const effectQuery = name === 'music_mix' && input.action === 'effect_query';
+    if (effectQuery && snapshot) {
+      // Resolve the slot before schema validation so even malformed slots get snapshot diagnostics.
+      const { action, node_id, slot, effect_id } = input;
+      preflightMix(snapshot, { action, node_id, slot, effect_id });
+    }
     const parsed = parseToolInput(name, input);
-    if (name === 'music_mix' && snapshot) preflightMix(snapshot, parsed);
+    if (name === 'music_mix' && snapshot && !effectQuery) preflightMix(snapshot, parsed);
     if (name === 'music_batch') {
       // After a non-mix write the graph cannot be predicted. Still validate
       // all remaining mix schemas and aliases before dispatching the first step.
@@ -838,6 +845,7 @@ export class MusicService {
     service: MusicService; view: CandidateView;
     hasVocalWrite?: boolean;
     validation: Map<string, { signature: string; error: IntegrationError }>;
+    writeValidationFailures: number;
     correctionPending: boolean;
   };
   private activeVocalPreview?: AbortController;
@@ -4923,7 +4931,7 @@ export class MusicService {
           service.referencedSessionId = this.referencedSessionId;
           service.mixOnly = mixOnly;
           service.restoreContext(this.contextSnapshot());
-          this.candidate = {service, validation: new Map(), correctionPending: false, view: { task_id: String(task_id), session_generation: String(session_generation),
+          this.candidate = {service, validation: new Map(), writeValidationFailures: 0, correctionPending: false, view: { task_id: String(task_id), session_generation: String(session_generation),
             engine_revision: revision, project_revision: this.adapter.getRevision(), txn_id: result.txn_id,
             candidate_revision: result.candidate_revision, ...(mixOnly && { mix_only: true }), tracks: new Set() }};
         }
@@ -5002,6 +5010,7 @@ export class MusicService {
       if (input.expected_revision !== undefined && input.expected_revision !== view.project_revision && !replay)
         throw new IntegrationError('conflict', 'stale_expected_revision');
       if (name === 'music_batch' && Array.isArray(input.steps)) checkBatchSteps(input.steps, this.opts.explicitCopyTargets);
+      const writes = name === 'music_batch' ? batchMutates(input.steps) : isWriteTool(name, input);
       return await this.adapter.withCandidate(view, String(operation_id), signal, async () => {
         // Check liveness even for reads satisfied entirely by caches.
         const snapshot = await this.adapter.call('session_summary', {
@@ -5025,23 +5034,26 @@ export class MusicService {
           if (!(error instanceof IntegrationError) || error.category !== 'invalid_input' ||
               !Array.isArray(error.details) || !error.details[0]?.path || signal?.aborted) throw error;
           const field_path = error.details[0].path;
-          if (candidate.validation.size >= 2)
+          if (writes && candidate.writeValidationFailures >= 2)
             throw new IntegrationError('invalid_input', 'candidate_retry_exhausted', false,
               'Candidate aborted after two unsuccessful retries.', { field_path, original_error_code: error.code });
           recoverable = new IntegrationError(error.category, error.code, true,
             field_path.join('.') + ': ' + error.hint + ' Retry with a fresh operation_id.', {
               state: 'ACTIVE', pre_write_validation: true, field_path, validation_details: error.details,
-              candidate_revision: view.candidate_revision, retries_remaining: 2 - candidate.validation.size,
+              candidate_revision: view.candidate_revision, retries_remaining: 2 - candidate.writeValidationFailures,
             });
           candidate.validation.set(key, { signature, error: recoverable });
-          candidate.correctionPending = true;
+          if (writes) {
+            candidate.writeValidationFailures++;
+            candidate.correctionPending = true;
+          }
           throw recoverable;
         }
         const before = view.candidate_revision;
         const result = await service.execute(name,input,signal,binding);
         signal?.throwIfAborted();
         if (vocal && name === 'music_revise') candidate.hasVocalWrite = true;
-        if (!replay && view.candidate_revision > before) candidate.correctionPending = false;
+        if (writes && !replay && view.candidate_revision > before) candidate.correctionPending = false;
         return { ...result, revision:view.project_revision, project_revision:view.project_revision,
           engine_revision:view.engine_revision, candidate_revision:result.candidate_revision ?? view.candidate_revision,
           ...(isWriteTool(name,input) && {staged:true}) };
@@ -5748,9 +5760,16 @@ export class MusicService {
           return { routing, session_id: this.sid(input), revision: this.adapter.getRevision() };
         }
         if (view === 'discover') return this.sandbox.sanitize(await this.adapter.call('discover'));
-        if(view==='audio_regions'){
+        if (view === 'audio_regions') {
           this.requireDesktopEdits();
-          if(!input.track_id)throw new IntegrationError('invalid_input','track_id_required');
+          if (!input.track_id) {
+            const { tracks } = await this.adapter.call('session_summary', { include_notes: false });
+            const available_track_ids = (tracks ?? []).filter((track: TrackSummary) => track.kind === 'audio')
+              .map((track: TrackSummary) => track.track_id);
+            throw new IntegrationError('invalid_input', 'track_id_required', true,
+              'Supply track_id for audio_regions. Available audio track IDs: ' + (available_track_ids.join(', ') || 'none') + '.',
+              { field_path: ['track_id'], available_track_ids });
+          }
           const result = await this.inspectAudioRegions(input.track_id, input.waveform === true, input.region_id);
           const regions = input.region_id ? result.regions.filter(r => r.region_id === input.region_id) : result.regions;
           await this.includeVocalEdits([{ track_id: input.track_id, audio_regions: regions }]);
@@ -5941,8 +5960,11 @@ export class MusicService {
             export_meta: input.export_meta as FormAuditExportMeta | undefined,
             thresholds: input.thresholds as Partial<FormAuditThresholds> | undefined,
           });
+          const detail_level = input.detail_level === 'standard' ? 'standard' : 'compact';
           return this.sandbox.sanitize({
-            ...audited,
+            mode,
+            detail_level,
+            ...(detail_level === 'standard' ? audited : compactFormAudit(audited)),
             ...(useBlueprint ? { blueprint_revision: adopted.revision } : {}),
           });
         }
@@ -6616,7 +6638,7 @@ const v2CompositeToolSchemas = {
     ).optional(),
     include_notes: z.boolean().optional(),
     include_clips: z.boolean().describe('Summary only. Include clip IDs and geometry in each track row. Defaults to false.').optional(),
-    track_id: id.optional(),
+    track_id: id.describe('Required for the audio_regions view. Use the ID of an audio track.').optional(),
     track_ids: z.array(id).min(1).describe('Summary, score_summary or clips. Select tracks in project order. Mutually exclusive with track_id and track_name.').optional(),
     track_name: z.string().min(1).max(256).optional(),
     clip_id: id.max(128).optional(),
@@ -6985,7 +7007,7 @@ const v2CompositeToolSchemas = {
     }).strict().optional(),
     output_artifact: id.optional(),
     overwrite: z.boolean().optional(),
-    detail_level: z.enum(['compact', 'standard']).optional(),
+    detail_level: z.enum(['compact', 'standard']).describe('Form audit defaults to compact. Use standard for full evidence.').optional(),
     from_current_session: z.boolean().optional(),
     save_as: z.string().optional(),
     sections: z

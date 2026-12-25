@@ -4,6 +4,7 @@ const { mkdir, readFile, readdir, rename, rm, rmdir, stat, writeFile } = require
 const path = require("node:path");
 const tempDirectory = require("./fixtures/temp-directory.cjs");
 const { referenceChords } = require("./fixtures/reference-audio.cjs");
+const { wireText } = require("./fixtures/model-response.cjs");
 const resources = path.resolve(__dirname, "../build/runtime");
 async function fixture(t, onToolEvent, onSyncChange) {
   const { openTask } = await import("../build/runtime/session.mjs");
@@ -490,18 +491,19 @@ test("isolated Pi uses a local streaming endpoint and routes music tool calls to
   assert.ok(
     toolEvents.some((e) => e.callId === "mix-test-5" && e.phase === "error"),
   );
-  assert.ok(
-    JSON.stringify(requests[5].messages).includes("stale_expected_revision"),
-  );
-  assert.ok(JSON.stringify(requests[5].messages).includes(
-    `后续工具已确认版本 ${(await f.s.summary()).revision}`,
-  ));
+  const conflict = JSON.parse(wireText(requests[5].messages.find(m => m.tool_call_id === "mix-test-5")));
+  assert.equal(conflict.error_code, "stale_expected_revision");
+  assert.equal(conflict.current_revision, (await f.s.summary()).revision);
+  const context = request => request.messages.map(wireText).find(text => text.startsWith("当前工程状态"));
+  assert.equal(context(requests[5]), context(requests[4]));
+  assert.ok(JSON.parse(context(requests[5]).split("\n")[1]).revision < conflict.current_revision);
 
   const systemPrompt = (request) =>
     request.messages.find((message) => message.role === "system").content;
-  const [musicRules, defaultStyle] = systemPrompt(requests[0]).split(
-    "\n\n回复风格\n",
-  );
+  const musicRules = systemPrompt(requests[0]);
+  assert.doesNotMatch(musicRules, /回复风格/);
+  const replyStyle = request => context(request).split("\n回复风格\n")[1].split("\n")[0];
+  const defaultStyle = replyStyle(requests[0]);
   assert.match(defaultStyle, /专业音乐制作人/);
   assert.match(musicRules, /遵守锁定范围/);
   assert.match(musicRules, /版本冲突后重新读取 summary/);
@@ -514,12 +516,10 @@ test("isolated Pi uses a local streaming endpoint and routes music tool calls to
     ["constructor", /专业音乐制作人/],
   ]) {
     await f.s.chat("检查回复风格", cfg, () => {}, undefined, style);
-    const prompt = systemPrompt(requests.at(-1));
-    const [rules, selectedStyle] = prompt.split("\n\n回复风格\n");
-    assert.equal(rules, musicRules);
+    assert.equal(systemPrompt(requests.at(-1)), musicRules);
+    const selectedStyle = replyStyle(requests.at(-1));
     assert.match(selectedStyle, instruction);
-    if (style === "constructor")
-      assert.equal(prompt, systemPrompt(requests[0]));
+    if (style === "constructor") assert.equal(selectedStyle, defaultStyle);
   }
 });
 

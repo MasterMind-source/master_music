@@ -1,14 +1,33 @@
 import { scoreMetadata } from "./score-budget.ts";
-import { foldHistoricalToolMessages, needsRecovery } from "../../music_agent_core/index.ts";
+import { foldHistoricalToolMessages, isReadOnlyMusicTool, needsRecovery, normalizeBatchSteps } from "../../music_agent_core/index.ts";
+import { historicalBatchArguments } from "../../music_agent_core/packages/pi-core/src/context-optimizer.ts";
 import {
   compactHistory as compactChatHistory,
-  foldCompletedTurns as foldCompletedChatTurns,
-  foldOlderTurns as foldOlderChatTurns,
+  estimateTokens,
+  splitTurns,
   shortenToolResult as shortenChatToolResult,
   slimToolResponse,
   TOOL_PAYLOAD_BYTES,
+  type ChatHistory,
   type HistoryMessage,
 } from "./context-manager.ts";
+
+// Only a real summary advances the active transcript boundary. Keep the
+// displaced original messages locally, outside the worker and its token count.
+type AuditHistory = ChatHistory & { archivedMessages?: HistoryMessage[] };
+export function archivePrefix(history: AuditHistory, retained: HistoryMessage[]) {
+  const removed = history.messages.length - retained.length;
+  return removed > 0 ? {
+    archivedMessages: [...(history.archivedMessages ?? []), ...history.messages.slice(0, removed)],
+  } : {};
+}
+
+export function historyForWorker(history: AuditHistory) {
+  const { archivedMessages, turnOutcomes, lastTurnOutcome, ...active } = history;
+  const protectedTurnIds = Object.entries(turnOutcomes ?? {}).flatMap(([id, outcome]) =>
+    outcome?.status === "completed" && outcome.writeState !== "uncertain" && !outcome.failure ? [] : [id]);
+  return { ...active, protectedTurnIds, lastTurnOutcome: lastTurnOutcome && { ...lastTurnOutcome, activity: undefined } };
+}
 
 type StepState = "succeeded" | "failed" | "skipped" | "unknown";
 type BatchStep = {
@@ -97,8 +116,9 @@ function shortenBatch(message: HistoryMessage, budget: number) {
       message.content.find(block => block.type === "text")?.text;
     if (!text || Buffer.byteLength(text) <= budget) return message;
     const { score_summary, ...body } = JSON.parse(text);
-    const compact = JSON.stringify({ ...compactBatchReceipt(body, budget), ...scoreMetadata(message) });
-    if (compact.length >= text.length) return message;
+    const compact = JSON.stringify({ ...compactBatchReceipt(body, budget), ...scoreMetadata(message),
+      project_state: body.project_state, step_count: body.step_count ?? body.steps?.length });
+    if (Buffer.byteLength(compact) >= Buffer.byteLength(text) || estimateTokens(compact) >= estimateTokens(text)) return message;
     const { details: _details, ...rest } = message;
     return { ...rest, content: [{ type: "text", text: compact }] };
   } catch {
@@ -114,13 +134,109 @@ export function shortenToolResult(message: HistoryMessage, budget: number) {
   return message.toolName === "music_batch" ? shortenBatch(message, budget) : shortenChatToolResult(message, budget);
 }
 
-function preserveBatchReceipts(source: HistoryMessage[], folded: HistoryMessage[]) {
-  return folded.map((message, index) => {
-    const original = source[index];
-    if (original === message) return message;
-    if (scoreMetadata(original)) return shortenToolResult(original, 256);
-    return original.toolName === "music_batch" ? shortenBatch(original, 256) : message;
+const historicalBatchBytes = 4096;
+
+function unsafeReceipt(body: Record<string, any>): boolean {
+  return !body || typeof body !== "object" || Array.isArray(body) || needsRecovery(body) || !!body.error || !!body.error_code ||
+    !!body.recovery_hint || !!body.recovery_required || !!body.partial_write || !!body.project_state?.uncertain ||
+    !!body.uncertain || !!body.uncertain_write || body.writeState === "uncertain" || body.revision_confirmed === false ||
+    (body.status !== undefined && body.status !== "succeeded") ||
+    body.failed_step_index != null || !!body.failed_step_indexes?.length || !!body.skipped_step_indexes?.length || !!body.unknown_step_indexes?.length ||
+    (Array.isArray(body.steps) && body.steps.some(step => unsafeReceipt(step) ||
+      step.response && unsafeReceipt(step.response) || step.batch && unsafeReceipt(step.batch)));
+}
+
+function completeBatch(body: Record<string, unknown>, count: number) {
+  if (body.status !== "succeeded" || (body.step_count !== undefined && body.step_count !== count)) return false;
+  // Truncated receipts may omit step details, but never completion indexes.
+  const indexes = body.completed_step_indexes ?? (Array.isArray(body.steps) ? body.steps.map(step => step.index) : undefined);
+  return Array.isArray(indexes) && indexes.length === count && new Set(indexes).size === count &&
+    indexes.every(index => Number.isSafeInteger(index) && index >= 0 && index < count);
+}
+
+// Validate the whole turn before changing either side of any pair. Tool IDs
+// are scoped to a turn and may recur in another provider's transcript.
+function closedBatchTurn(turn: HistoryMessage[]) {
+  const last = turn.at(-1);
+  if (last?.role !== "assistant" || last.stopReason !== "stop") return;
+  const pending = new Map<string, string>();
+  const seen = new Set<string>();
+  const stepCounts = new Map<string, number>();
+  const writes = new Set<string>();
+  for (const entry of turn) {
+    if (entry.role === "toolResult") {
+      const id = entry.toolCallId;
+      if (!id || !pending.has(id) || pending.get(id) !== entry.toolName || entry.isError) return;
+      pending.delete(id);
+      const text = typeof entry.content === "string" ? entry.content :
+        entry.content.length === 1 && entry.content[0].text;
+      if (!text) return;
+      try {
+        const body = JSON.parse(text);
+        if (unsafeReceipt(body) || (entry.toolName === "music_batch" && !completeBatch(body, stepCounts.get(id)!))) return;
+      } catch { return; }
+      continue;
+    }
+    if (pending.size) return;
+    if (entry.role !== "assistant") continue;
+    if (entry.errorMessage || (entry.stopReason && !["stop", "toolUse"].includes(String(entry.stopReason)))) return;
+    if (!Array.isArray(entry.content)) continue;
+    for (const part of entry.content) {
+      if (part.type !== "toolCall") continue;
+      if (!part.id || !part.name || seen.has(part.id)) return;
+      seen.add(part.id);
+      pending.set(part.id, part.name);
+      if (part.name !== "music_batch") continue;
+      const args = part.arguments;
+      if (!Array.isArray(args?.steps) || !args.steps.length) return;
+      const steps = normalizeBatchSteps(args.steps);
+      if (steps.length !== args.steps.length || steps.some(step => !step.op)) return;
+      stepCounts.set(part.id, steps.length);
+      if (!isReadOnlyMusicTool(part.name, args)) writes.add(part.id);
+    }
+  }
+  if (!pending.size) return writes;
+}
+
+export function projectOldTurns(history: ChatHistory & { protectedTurnIds?: string[] }) {
+  const turns = splitTurns(history.messages);
+  if (history.messages.length && history.messages[0].role !== "user")
+    return { messages: history.messages, minKeep: turns.length };
+  const protectedIds = new Set(history.protectedTurnIds);
+  let minKeep = 0;
+  const messages = turns.flatMap((turn, index) => {
+    if (!turn.some(entry => entry.toolName === "music_batch" || entry.role === "assistant" &&
+      Array.isArray(entry.content) && entry.content.some(part => part.type === "toolCall" && part.name === "music_batch"))) return turn;
+    const id = turn[0].turnId;
+    const outcome = (id && history.turnOutcomes?.[id]) || (index === turns.length - 1 && history.lastTurnOutcome);
+    const protectedTurn = history.ptcRecovery || history.interruptedWrite || (id && protectedIds.has(id)) ||
+      (outcome && (outcome.status !== "completed" || outcome.failure || outcome.writeState === "uncertain"));
+    const writes = !protectedTurn && closedBatchTurn(turn);
+    if (!writes) {
+      minKeep = Math.max(minKeep, turns.length - index);
+      return turn;
+    }
+    if (!writes.size) return turn;
+    return turn.map(entry => {
+      if (entry.role === "toolResult" && entry.toolCallId && writes.has(entry.toolCallId))
+        return shortenBatch(entry, historicalBatchBytes);
+      if (entry.role !== "assistant" || !Array.isArray(entry.content) ||
+          entry.content.some(part => Object.keys(part).some(key => /signature/i.test(key)))) return entry;
+      const content = entry.content.map(part => {
+        if (part.type !== "toolCall" || !part.id || !writes.has(part.id) || !part.arguments) return part;
+        const args = historicalBatchArguments(part.arguments, historicalBatchBytes);
+        return args !== part.arguments && estimateTokens(args) < estimateTokens(part.arguments) ? { ...part, arguments: args } : part;
+      });
+      return { ...entry, content };
+    });
   });
+  return { messages, minKeep };
+}
+
+function foldResults(results: HistoryMessage[], maxSummaryChars?: number) {
+  const folded = foldHistoricalToolMessages(results, { keepRecentToolTurns: 0, maxSummaryChars });
+  return folded.messages.map((message, i) => message !== results[i] && scoreMetadata(results[i])
+    ? shortenToolResult(results[i], 256) : message);
 }
 
 // Only pass results to the historical folder: live assistant arguments and
@@ -134,20 +250,39 @@ export function emergencyToolResults(current: HistoryMessage[]) {
     if (entry.role === "user") break;
     if (entry.role === "assistant") steps++;
     if (steps < 2 || entry.role !== "toolResult" || !entry.toolCallId || entry.isError ||
-        entry.toolName === "music_skill") continue;
+        entry.toolName === "music_skill" || entry.toolName === "music_batch") continue;
     stale.push(entry);
   }
-  const folded = foldHistoricalToolMessages(stale, { keepRecentToolTurns: 0, maxSummaryChars: 128 });
-  return preserveBatchReceipts(stale, folded.messages).filter((entry, i) =>
+  return foldResults(stale, 128).filter((entry, i) =>
     entry !== stale[i] && JSON.stringify(entry).length < JSON.stringify(stale[i]).length);
 }
 
-export function foldOlderTurns(messages: HistoryMessage[], keep: number) {
-  return preserveBatchReceipts(messages, foldOlderChatTurns(messages, keep));
-}
-
-export function foldCompletedTurns(messages: HistoryMessage[]) {
-  return preserveBatchReceipts(messages, foldCompletedChatTurns(messages));
+// Spend the savings target oldest-first, once per boundary. Batch pairs are
+// handled exclusively by projectOldTurns, never by the generic text folder.
+export function foldOlderTurns(messages: HistoryMessage[], keep: number, target = Infinity) {
+  const turns = splitTurns(messages);
+  let end = turns.length;
+  while (end && keep > 0) {
+    if (turns[--end].some(entry => entry.role === "assistant")) keep--;
+  }
+  const replacements = new Map<HistoryMessage, HistoryMessage>();
+  for (const turn of turns.slice(0, end)) {
+    if (target <= 0) break;
+    const last = turn.at(-1);
+    if (last?.role !== "assistant" || last.stopReason && last.stopReason !== "stop") continue;
+    const results = turn.filter(entry => entry.role === "toolResult" && !entry.isError &&
+      entry.toolName !== "music_batch" && entry.toolName !== "music_skill");
+    const folded = foldResults(results);
+    for (const [i, entry] of results.entries()) {
+      if (entry === folded[i]) continue;
+      const saved = estimateTokens(entry) - estimateTokens(folded[i]);
+      if (saved > 0) {
+        replacements.set(entry, folded[i]);
+        target -= saved;
+      }
+    }
+  }
+  return replacements.size ? messages.map(entry => replacements.get(entry) ?? entry) : messages;
 }
 
 export async function compactHistory(...args: Parameters<typeof compactChatHistory>) {

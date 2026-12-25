@@ -859,7 +859,9 @@ export class EngineAdapter {
         (MUTATING_ENGINE_OPS.has(op) || ['batch','midi_batch','track_rename','clip_create','clip_place',
           'audio_move','audio_crop','audio_delete','txn_commit'].includes(op))) req.locked_tracks = locks;
     if (context) {
-      const { tracks, ...binding } = context.view;
+      // txn_begin binds mix_only for the lifetime of the candidate. It is
+      // not an argument of staged operations (notably strict effect queries).
+      const { tracks, mix_only, ...binding } = context.view;
       // One tool call can issue many reads and writes. Bind every subrequest
       // to the host operation and the staged head observed at dispatch.
       const operation_id = crypto.createHash('sha256').update(JSON.stringify([
@@ -994,7 +996,9 @@ export class EngineAdapter {
         const replayedLearn = op === 'audio_learn_noise_profile' && this.engineRevision !== undefined &&
           r.result?.revision <= this.engineRevision;
         if (mutates && !replayedLearn) this.revision += 1;
-        if (mutates && !replayedLearn || op === 'session_summary') {
+        const refreshesSummaryRevision = op === 'session_summary' &&
+          !(body.track_identity_only === true && r.result?.revision === undefined);
+        if (mutates && !replayedLearn || refreshesSummaryRevision) {
           this.engineRevision = Number.isSafeInteger(r.result?.revision) ? r.result.revision : undefined;
         }
         if (['audio_import', 'desktop_edit', 'audio_learn_noise_profile'].includes(op) && r.history_groups !== undefined)

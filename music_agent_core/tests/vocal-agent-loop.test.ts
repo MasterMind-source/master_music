@@ -14,7 +14,7 @@ import { createCandidateSession } from "../packages/pi-core/src/project-session.
 import { buildVocalContextHook } from "../packages/pi-core/src/real-pi.ts";
 import { capabilityResultBody } from "../packages/pi-core/src/tool-executor.ts";
 import { isReadOnlyMusicTool, isVocalInspection } from "../packages/pi-core/src/tool-read-policy.ts";
-import { V2_MUSIC_TOOL_NAMES, v2ToolSchemas } from "../packages/pi-core/src/v2-tool-schemas.ts";
+import { V2_MUSIC_TOOL_NAMES, v2ToolDescriptions, v2ToolSchemas } from "../packages/pi-core/src/v2-tool-schemas.ts";
 
 const revision = 3;
 const session_id = "vocal-session";
@@ -86,6 +86,17 @@ test("vocal variants stay within the ten Integration v2 tools", () => {
     const properties = v2ToolSchemas[tool].properties as Record<string, { enum: string[] }>;
     assert.ok(properties[field].enum.includes(value), tool + " is missing " + value);
   }
+});
+
+test("Pi requires track_id for audio_regions while other inspection views keep their own requirements", () => {
+  const inspect = v2ToolSchemas.music_inspect;
+  assert.ok(!(inspect.required as string[] | undefined)?.includes("track_id"));
+  assert.deepEqual((inspect.allOf as unknown[]).find(branch =>
+    (branch as { if: { properties?: { view?: { const: string } } } }).if.properties?.view?.const === "audio_regions"), {
+    if: { required: ["view"], properties: { view: { const: "audio_regions" } } },
+    then: { required: ["track_id"] },
+  });
+  assert.match(v2ToolDescriptions.music_inspect, /audio_regions \(requires track_id\)/);
 });
 
 test("Pi injects vocal guidance from retuning intent or current audio regions", async () => {

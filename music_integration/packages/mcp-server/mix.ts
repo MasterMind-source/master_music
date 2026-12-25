@@ -275,13 +275,29 @@ export function preflightMix(snapshot: Row, args: Row) {
   if (args.master || onMaster) patch(master, 'master', onMaster ? args : args.master, onMaster ? [] : ['master']);
   if (tracks.some(t => t.output_bus != null && !groupIds.has(t.output_bus)))
     invalid(['groups'], 'invalid_output_bus', 'Unbind or reassign all members before removing their group.');
-  if (args.node_id) {
+  if (args.node_id || args.action === 'effect_query') {
     const nodes = [...tracks.map(t => [t.track_id, t.track_id, t] as const), ['master', 'master', master] as const,
       ...groups.map(g => ['group:' + g.bus_id, g.bus_id, g] as const),
       ...returns.map(r => ['return:' + r.bus_id, r.bus_id, r] as const)];
     const matches = nodes.filter(([id]) => id === args.node_id);
     if (matches.length !== 1) invalid(['node_id'], 'invalid_node_id');
-    edit(matches[0][2], matches[0][1], args, []);
+    const [[node_id, target, row]] = matches;
+    if (args.action === 'effect_query') {
+      const chain: Row[] = row.effects ?? [];
+      const index = slot.safeParse(args.slot);
+      const effect = index.success ? chain[index.data] : undefined;
+      const field = !effect ? 'slot' : args.effect_id !== undefined &&
+        canonical(args.effect_id) !== canonical(effect.effect_id) ? 'effect_id' : undefined;
+      if (field) {
+        const available_slots = chain.map(({ effect_id }, slot) => ({ slot, effect_id }));
+        const slots = available_slots.map(({ slot, effect_id }) => `${slot} (${effect_id})`).join(', ');
+        throw new IntegrationError('invalid_input', 'invalid_effect_slot', false,
+          `Available zero-based slots for node_id ${JSON.stringify(node_id)}: ${slots || 'none'}.`,
+          [{ path: [field], code: 'invalid_effect_slot', node_id, available_slots }]);
+      }
+      return;
+    }
+    edit(row, target, args, []);
   }
   const links = new Map<string, string[]>();
   function link(from: string, to: string, path: FieldPath) {

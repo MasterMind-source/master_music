@@ -43,7 +43,12 @@ async function execute(code) {
         const value = Function("call", '"use strict";\\n' + ${JSON.stringify(code)})(call);
         if (value && typeof value.then === "function") throw Error("call is synchronous; return JSON");
         return stringify({value: value === undefined ? null : value});
-      } catch (e) { return stringify({error: String(e?.message ?? e).slice(0, 300)}); }
+      } catch (e) {
+        const hint = e instanceof SyntaxError
+          ? "SyntaxError: PTC calls are synchronous. Use call(name, args) without await and return JSON. "
+          : "";
+        return stringify({error: (hint + String(e?.message ?? e)).slice(0, 300)});
+      }
     })()`,
       "music-program.js",
       { type: "global" },

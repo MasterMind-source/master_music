@@ -127,25 +127,30 @@ function compactSoundCatalog(payload: Record<string, unknown>): Record<string, u
       ? payload.sounds
       : undefined;
   if (!rawCatalog) return payload;
-  const compact = rawCatalog.map((sound: any) => {
+  const compact = rawCatalog.slice(0, 4).map((sound: any) => {
     const presets = Array.isArray(sound?.presets) ? sound.presets : [];
+    const index = Array.isArray(sound?.preset_index) ? sound.preset_index : undefined;
     return {
       sound_id: sound?.sound_id ?? sound?.id,
       availability: sound?.availability ?? "available",
-      preset_count: presets.length,
-      ...pickDefined(sound, ["display_name", "name", "aliases", "tags", "format", "resource_digest", "index_columns", "preset_index", "omitted", "more_presets"]),
-      presets: presets.slice(0, 32).map((preset: any) => ({
-        preset_id: preset?.preset_id ?? preset?.id,
-        midi_channel: preset?.midi_channel,
-        category: preset?.category,
-      })),
+      preset_count: sound?.preset_count ?? presets.length,
+      ...pickDefined(sound, ["display_name", "name", "aliases", "tags", "format", "resource_digest"]),
+      ...(index ? { index_columns: sound.index_columns, preset_index: index.slice(0, 4) } :
+        { presets: presets.slice(0, 4).map((preset: any) => ({
+          preset_id: preset?.preset_id ?? preset?.id,
+          label: preset?.label ?? preset?.name,
+          midi_channel: preset?.midi_channel,
+          category: preset?.category,
+        })) }),
     };
   });
   return {
     ...(payload.status !== undefined ? { status: payload.status } : {}),
     ...(payload.revision !== undefined ? { revision: payload.revision } : {}),
-    ...pickDefined(payload, ["catalog_revision", "fallback", "next_offset"]),
+    ...pickDefined(payload, ["catalog_revision", "fallback"]),
+    total: payload.total ?? rawCatalog.length,
     sound_catalog: compact,
+    search_hint: 'Continue with music_sound(action="search"). Use query to find sounds or presets, then use next_offset or next_preset_offset from the search results.',
   };
 }
 
@@ -202,6 +207,7 @@ function compactBatchPayload(payload: Record<string, unknown>): Record<string, u
       status: resp.status ?? (resp.error_code ? "failed" : "succeeded"),
     };
     if (Array.isArray(resp.steps) && resp.steps.some(s => s?.response)) return { ...out, ...compactBatchPayload(resp) };
+    if (resp.mode === "form_audit") return { ...out, ...resp };
     if (isMidiWrite(String(resp.op ?? step?.op), resp.action ?? step?.action) || resp.written_range || resp.effective_range ||
         resp.protection_passed !== undefined && resp.track_id !== undefined) {
       return { ...out, ...midiWriteReceipt(resp) };
@@ -262,9 +268,9 @@ function compactBatchPayload(payload: Record<string, unknown>): Record<string, u
       Object.assign(out, pickDefined(resp, ["phrase_review", "technical_flags", "macro_metrics"]));
     }
     if (resp.report_kind === "sound_capabilities") Object.assign(out, compactSound(resp));
-    else if (Array.isArray(resp.resources)) {
+    else if (Array.isArray(resp.resources) || Array.isArray(resp.sound_catalog) || Array.isArray(resp.sounds)) {
       const { sound_catalog, ...page } = compactSound(resp);
-      Object.assign(out, page, { resources: sound_catalog }, pickDefined(resp, ["offset", "limit", "total", "cursor", "next_cursor"]));
+      Object.assign(out, page, { resources: sound_catalog });
     } else if (Array.isArray(resp.matches) || (Array.isArray(resp.candidates) && resp.ambiguous !== undefined)) {
       Object.assign(out, pickDefined(resp, ["query", "match_count", "total", "offset", "limit", "next_offset",
         "catalog_revision", "resolution", "ambiguous", "fallback", "matched_presets", "next_preset_offset"]));
@@ -534,6 +540,7 @@ function pickDefined(payload: Record<string, unknown>, keys: readonly string[]):
 }
 
 function compactAnalysis(payload: Record<string, unknown>): Record<string, unknown> {
+  if (payload.mode === "form_audit") return { ...payload };
   const result = pickDefined(payload, ANALYZE_KEYS);
   if (Array.isArray(payload.section_profile)) {
     result.section_profile = payload.section_profile.slice(0, 32).map(section =>
@@ -740,6 +747,8 @@ export function compactToolPayload(toolName: string, payload: Record<string, unk
   const clean = redactSecretsAndHostPaths(result) as Record<string, unknown>;
   const budget = 24 * 1024;
   const size = () => Buffer.byteLength(JSON.stringify(clean), "utf8");
+  const formAudit = toolName === "music_analyze" && payload.mode === "form_audit";
+  if (formAudit && payload.detail_level === "standard") return clean;
   if (!(["music_inspect", "music_session_summary", "music_analyze"].includes(toolName)) || size() < budget) return clean;
   clean.payload_truncated = true;
   // Retain one compact row per track and keep the new facts ahead of legacy detail.
@@ -748,6 +757,10 @@ export function compactToolPayload(toolName: string, payload: Record<string, unk
     clean[key] = clean[key].slice(0, 24).map(row => ({
       ...summarizeFields(row, ["track_id", "track_name", "name", "kind", "role", "note_count", "cc_count", "status",
         "peak_dbfs", "rms_dbfs", "crest_factor_db", "phase_correlation", "dynamic_range_db", "k_weighted_lufs", "spectral_centroid_hz", "start_bar", "end_bar"]),
+      ...(formAudit && key === "per_section" ? {
+        ...summarizeFields(row, ["id", "notes_per_bar", "mean_velocity", "pitch_centroid", "wav_evidence_status"]),
+        ...pickDefined(row, ["wav_metrics"]),
+      } : {}),
       ...pickDefined(row, ["automation_summary", "mix", "output_bus"]),
       ...(row?.note_evidence && { note_evidence: pickDefined(row.note_evidence,
         ["applicable", "reason", "anomaly_count", "below_threshold"]) }),
@@ -756,7 +769,8 @@ export function compactToolPayload(toolName: string, payload: Record<string, unk
     }));
   }
   const priority = new Set([...MASTER_PEAK_KEYS, "true_peak_location", "status", "timeline", "session_id", "revision", "tracks", "stems", "section_profile",
-    "master_audio", "band_overlap", "low_frequency_pairs", "mid_masking_hotspots", "section_loudness", "blocking_flags", "suggested_mix_deltas", "evidence_layer", "payload_truncated"]);
+    "master_audio", "band_overlap", "low_frequency_pairs", "mid_masking_hotspots", "section_loudness", "blocking_flags", "suggested_mix_deltas", "evidence_layer", "payload_truncated",
+    ...(formAudit ? ["mode", "detail_level", "detail_hint", "section_count", "per_section", "flag_codes", "diagnostic_flags", "anomaly_counts", "lil_warnings"] : [])]);
   while (size() >= budget) {
     const keys = Object.keys(clean).filter(key => key !== "payload_truncated");
     keys.sort((a, b) => Number(priority.has(a)) - Number(priority.has(b)) ||
@@ -823,6 +837,19 @@ export function normalizeBatchSteps(rawSteps: unknown): Record<string, unknown>[
     normalized.push(step);
   }
   return normalized;
+}
+
+// The caller owns turn closure, write classification and receipt pairing. A
+// projected call is historical evidence, never a runnable replacement batch.
+export function historicalBatchArguments(args: Record<string, unknown>, byteLimit: number) {
+  if (!Array.isArray(args.steps) || !args.steps.length || args.historical_summary === true) return args;
+  const size = Buffer.byteLength(JSON.stringify(args));
+  if (size <= byteLimit) return args;
+  const summary = redactSecretsAndHostPaths({
+    historical_summary: true,
+    ...summarizeHistoricalPayload(args, 6),
+  }) as Record<string, unknown>;
+  return Buffer.byteLength(JSON.stringify(summary)) < size ? summary : args;
 }
 
 function isToolResultMessage(msg: any): boolean {

@@ -315,6 +315,12 @@ test('v2 catalog resolves IDs before names and aliases, pages presets, and never
   for (const sound_id of ['one', 'two']) {
     await sound('register', { sound_id, display_name: 'Bells', format: 'sfz', path: 'a.sfz', tags: ['brass'] });
   }
+  const catalog = await sound('catalog');
+  const gm = catalog.resources.find((resource: any) => resource.sound_id === 'sf2.fluidr3_gm');
+  assert.ok(gm.presets.length > 32);
+  assert.ok(gm.preset_index.length > 4);
+  assert.equal(catalog.next_offset, undefined);
+  assert.equal(catalog.search_hint, undefined);
   const page = await sound('search', { query: 'Bells', limit: 1 });
   assert.equal(page.total, 2);
   assert.equal(page.next_offset, 1);
@@ -327,6 +333,8 @@ test('v2 catalog resolves IDs before names and aliases, pages presets, and never
   assert.equal((await sound('search', { query: sha })).resolution, 'relink');
   const presets = await sound('search', { query: 'sf2.fluidr3_gm', preset_offset: 25, preset_limit: 3 });
   assert.equal(presets.matches[0].matched_presets.length, 3);
+  assert.equal(presets.matches[0].next_preset_offset, 28);
+  assert.deepEqual(presets.matches[0].matched_presets, gm.presets.slice(25, 28));
   await service.invoke('music_project', { action: 'create', name: 'Catalog' });
   const { track_id } = await service.invoke('music_arrange', { action: 'create_track', kind: 'midi', name: 'Keys' });
   const bind = (sound_id: string) => sound('bind', { track_id, sound_id });
