@@ -2,11 +2,35 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { createHash } = require("node:crypto");
 const { mkdtempSync, realpathSync, rmSync } = require("node:fs");
+const { registerHooks } = require("node:module");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
+const { pathToFileURL } = require("node:url");
+const { buildSync } = require("esbuild");
 const { checkedCreationMode, explicitStyleIntent, requestsReference, styleFeatures } = require("../src/composer-options.ts");
-const { commandPhase, currentGuidance, plainSkeleton, styleRequestFor, taskGuidance } = require("../src/workspace-task.ts");
+const { commandPhase, currentGuidance, plainSkeleton, styleRequestFor, styleSkeletonDraft, styleSkeletonSections,
+  styleSkeletonForReply, styleSkeletonText, taskGuidance } = require("../src/workspace-task.ts");
 const { createSkillStore, createTurnSkills } = require("../../music_agent_core/packages/pi-core/src/skills.ts");
+
+function loadSkeletonSchema() {
+  const file = require.resolve("../../music_integration/packages/core/style-recipe.ts");
+  // Load the real schema from source without building or reading shared desktop artifacts.
+  const source = buildSync({ entryPoints: [file], bundle: true, platform: "node", format: "cjs", packages: "external",
+    write: false }).outputFiles[0].text;
+  const schemaUrl = pathToFileURL(file).href;
+  const hooks = registerHooks({
+    load(url, context, nextLoad) {
+      if (url === schemaUrl) return { format: "commonjs", source, shortCircuit: true };
+      return nextLoad(url, context);
+    },
+  });
+  try {
+    return require(file).recipeSkeletonSchema;
+  } finally {
+    hooks.deregister();
+  }
+}
+const recipeSkeletonSchema = loadSkeletonSchema();
 
 test("composer actions stay independent of creation mode", () => {
   assert.equal(checkedCreationMode(), "direct");
@@ -76,8 +100,117 @@ test("a plain skeleton has contiguous ranges and cannot confirm itself", () => {
   assert.throws(() => plainSkeleton("骨架 C 主歌"));
   assert.equal(styleRequestFor(text), undefined);
   assert.deepEqual(styleRequestFor(text, preview), { action: "skeleton", token: "once", text });
+  assert.deepEqual(styleRequestFor(text, { ...preview, phase: "skeleton" }), { action: "skeleton", token: "once", text });
   assert.equal(styleRequestFor("确认", preview), undefined);
   assert.equal(styleRequestFor("爵士摇摆", { ...preview, phase: "style" }).kind, "restyle");
+});
+
+test("prefills editable fields from the host skeleton and submits through the manual skeleton contract", () => {
+  const skeleton = { key: "Am", sections: [
+    { section_id: "主歌", start_bar: 0, end_bar: 2, chords: ["Am:i", "Am:V7|Am:i"] },
+    { section_id: "副歌", start_bar: 2, end_bar: 3, chords: ["F"] },
+  ] };
+  const draft = styleSkeletonDraft(recipeSkeletonSchema.parse(skeleton));
+  assert.deepEqual(draft, { key: "Am", sections: [
+    { name: "主歌", chords: "Am:i Am:V7|Am:i" }, { name: "副歌", chords: "F" },
+  ] });
+  const text = styleSkeletonText(draft);
+  assert.equal(text, "骨架 Am 主歌: Am:i Am:V7|Am:i; 副歌: F");
+  assert.deepEqual(styleRequestFor(text, preview), { action: "skeleton", token: "once", text });
+  assert.deepEqual(recipeSkeletonSchema.parse(plainSkeleton(text)), skeleton);
+});
+
+test("a spaced minor key cannot hide duplicate names and a rejected form retains its raw rows", () => {
+  const draft = { key: "A minor", sections: [
+    { name: "主歌", chords: "Am,  F，G C" }, { name: "主歌", chords: " Dm Em Am Am " },
+  ] };
+  const original = structuredClone(draft);
+  const parsed = plainSkeleton(styleSkeletonText(draft));
+  assert.equal(parsed.key, "Am");
+  assert.deepEqual(parsed.sections.map(row => row.section_id), ["主歌", "主歌"]);
+  assert.equal(recipeSkeletonSchema.safeParse(parsed).success, false);
+  const retry = { ...preview, phase: "skeleton", token: "retry", skeletonDraft: styleSkeletonDraft(parsed) };
+  assert.deepEqual(styleSkeletonForReply(retry, draft), original);
+  assert.deepEqual(styleSkeletonForReply(retry), retry.skeletonDraft);
+});
+
+test("empty and unparseable keys cannot consume the first section or alter the draft", () => {
+  for (const key of ["", "  ", "H", "A minor extra"]) {
+    const draft = { key, sections: [{ name: "A 主歌", chords: "C, G" }, { name: "B", chords: "Am F" }] };
+    const original = structuredClone(draft);
+    assert.throws(() => styleSkeletonText(draft), /调性/);
+    assert.deepEqual(draft, original);
+  }
+});
+
+test("section delimiters cannot add a ninth bar or split the draft into extra rows", () => {
+  for (const name of ["主歌：A", "主歌:A", "主歌;A", "主歌；A", "主歌\nA"]) {
+    const draft = { key: "C", sections: [{ name, chords: "C G Am F C G Am F" }] };
+    const original = structuredClone(draft);
+    assert.throws(() => styleSkeletonText(draft), /第 1 段名称/);
+    assert.deepEqual(draft, original);
+  }
+  const draft = { key: "C", sections: [{ name: "主歌", chords: "C G；副歌: Am F" }] };
+  const original = structuredClone(draft);
+  assert.throws(() => styleSkeletonText(draft), /第 1 段和弦/);
+  assert.deepEqual(draft, original);
+});
+
+test("valid spaced keys preserve section boundaries, chord tokens and the host confirmation preview", () => {
+  for (const [key, expected] of [["A minor", "Am"], ["Bb major", "Bb"], ["f# min", "F#m"]]) {
+    const draft = { key, sections: [
+      { name: "主歌 A", chords: "Am:i, Am:V7|Am:i，C/E F" }, { name: "副歌", chords: "F G C C" },
+    ] };
+    const parsed = recipeSkeletonSchema.parse(plainSkeleton(styleSkeletonText(draft)));
+    assert.deepEqual(parsed, { key: expected, sections: [
+      { section_id: "主歌 A", start_bar: 0, end_bar: 4, chords: ["Am:i", "Am:V7|Am:i", "C/E", "F"] },
+      { section_id: "副歌", start_bar: 4, end_bar: 8, chords: ["F", "G", "C", "C"] },
+    ] });
+    const skeletonDraft = styleSkeletonDraft(parsed);
+    assert.deepEqual(styleSkeletonForReply({ ...preview, skeletonDraft }, draft), skeletonDraft);
+  }
+});
+
+test("edited chord counts shift later ranges and empty rows use zero bars", () => {
+  const draft = { key: "C", sections: [
+    { name: " A ", chords: "C,  G， Am\tF|G " }, { name: "B", chords: " " }, { name: "C", chords: "C/E" },
+  ] };
+  const sections = [
+    { section_id: "A", start_bar: 0, end_bar: 4, chords: ["C", "G", "Am", "F|G"] },
+    { section_id: "B", start_bar: 4, end_bar: 4, chords: [] },
+    { section_id: "C", start_bar: 4, end_bar: 5, chords: ["C/E"] },
+  ];
+  assert.deepEqual(styleSkeletonSections(draft.sections), sections);
+  assert.deepEqual(plainSkeleton(styleSkeletonText(draft)), { key: "C", sections });
+  assert.equal(recipeSkeletonSchema.safeParse({ key: "C", sections }).success, false);
+  draft.sections[1].chords = "F G";
+  assert.deepEqual(styleSkeletonSections(draft.sections).map(row => [row.start_bar, row.end_bar]), [[0, 4], [4, 6], [6, 7]]);
+});
+
+test("row submissions retain the recipe schema's 256-bar ceiling across sections", () => {
+  const draft = { key: "C", sections: [{ name: "A", chords: "C ".repeat(255) }, { name: "B", chords: "G" }] };
+  const parse = () => recipeSkeletonSchema.safeParse(plainSkeleton(styleSkeletonText(draft)));
+  assert.equal(parse().data.sections.at(-1).end_bar, 256);
+  draft.sections[1].chords += " C";
+  assert.equal(parse().success, false);
+});
+
+test("duplicate row names fail verification and edits use the previous token only once", () => {
+  const session = taskGuidance();
+  const draft = { key: "C", sections: [{ name: "A", chords: "C" }, { name: " A ", chords: "G" }] };
+  session.set(binding, preview.token, preview);
+  const edit = styleRequestFor(styleSkeletonText(draft), preview);
+  assert.equal(edit.action, "skeleton");
+  assert.equal(session.take(binding, edit.token), preview);
+  assert.equal(recipeSkeletonSchema.safeParse(plainSkeleton(edit.text)).success, false);
+  assert.throws(() => session.take(binding, preview.token), /过期/);
+  const retry = { ...preview, phase: "skeleton", token: "retry" };
+  session.set(binding, retry.token, retry);
+  draft.sections[1].name = "B";
+  const corrected = styleRequestFor(styleSkeletonText(draft), retry);
+  assert.equal(session.take(binding, corrected.token), retry);
+  assert.equal(recipeSkeletonSchema.safeParse(plainSkeleton(corrected.text)).success, true);
+  assert.throws(() => session.take(binding, corrected.token), /过期/);
 });
 
 test("switch, read-only, cancel, reconnect, revision drift and replay invalidate confirmation", () => {

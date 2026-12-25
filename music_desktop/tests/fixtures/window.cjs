@@ -2084,6 +2084,12 @@ app.once("browser-window-created", (_event, win) => {
       await wait(`document.querySelector('${sidebar}')?.contains(document.activeElement)`);
       await js("document.querySelector('[aria-label=添加到对话]').click()");
       await wait("!!document.querySelector('#composer-tools:popover-open')");
+      assert.deepEqual(await js(`Array.from(document.querySelectorAll(
+        '#composer-tools [aria-labelledby=composer-other-functions] button'), button => button.textContent.trim())`),
+      ["借鉴风格写新歌", "保留旋律换风格", "参考音频扒谱与分析", "人声录制与精修"]);
+      assert.equal(await js("document.querySelector('.work footer .assistant-mode')?.querySelector('select')?.getAttribute('aria-label')"),
+        "助手编辑权限");
+      assert.equal(await js("document.querySelector('.skill-trigger')?.closest('#composer-tools')"), null);
       win.webContents.sendInputEvent({type:"keyDown",keyCode:"Escape"});
       win.webContents.sendInputEvent({type:"keyUp",keyCode:"Escape"});
       await wait("!document.querySelector('#composer-tools:popover-open')");
@@ -2284,15 +2290,11 @@ app.once("browser-window-created", (_event, win) => {
       await js(`(() => { const s = document.querySelector('${providerPage} select[aria-label=接口协议]'); s.value = 'anthropic-messages'; s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
       assert.equal(await js(`document.querySelector('${providerPage} select[aria-label=接口协议]').value`), "anthropic-messages");
       let streamTurns = 0;
-      const systemPrompts = [];
       let advicePrompt, desktopProgramResult;
       let finishReply, replyHeld, finishAfterReload, finishSteered;
       const requests = [], modelCalls=[], ptcCatalogs=[], temperatures=[];
-      const snapshotFor = (messages) => {
-        const text = messages.map(m => typeof m.content === "string" ? m.content : (m.content ?? []).map(p => p.text).join(""))
-          .find(text => text.startsWith("当前工程状态（来自编辑器）"));
-        return JSON.parse(text.split("\n")[1]);
-      };
+      const currentContext = messages => messages.map(wireText).find(text => text.startsWith("当前工程状态（来自编辑器）"));
+      const snapshotFor = messages => JSON.parse(currentContext(messages).split("\n")[1]);
       const held = new Promise((resolve) => {
         replyHeld = resolve;
       });
@@ -2323,7 +2325,7 @@ app.once("browser-window-created", (_event, win) => {
             res.end("data: "+JSON.stringify({choices:[{index:0,delta,finish_reason:isResult?"stop":"tool_calls"}]})+"\n\ndata: [DONE]\n\n");return;
           }
           if (body?.stream && JSON.stringify(body.messages.at(-1)).includes("单独发送的新消息")) {
-            advicePrompt = body.messages.find(message=>message.role==="system")?.content;
+            advicePrompt = currentContext(body.messages);
             res.writeHead(200, { "content-type": "text/event-stream" });
             res.end("data: " + JSON.stringify({ choices: [{ index: 0, delta: { role: "assistant", content: "新消息单独完成" }, finish_reason: "stop" }] }) + "\n\ndata: [DONE]\n\n");
             return;
@@ -2339,10 +2341,6 @@ app.once("browser-window-created", (_event, win) => {
             ptcCatalogs.push(body.tools?.some(t=>t.function.name==="music_program"));
             requests.push(body.messages); modelCalls.push([body.model,body.reasoning_effort]);
             temperatures.push(body.temperature);
-            systemPrompts.push(
-              body.messages.find((message) => message.role === "system")
-                ?.content,
-            );
             if (streamTurns === 10 && JSON.stringify(body.messages.at(-1)).includes("验证失败入口")) {
               streamTurns++;
               res.writeHead(401, { "content-type": "application/json" });
@@ -2554,8 +2552,8 @@ app.once("browser-window-created", (_event, win) => {
         await wait(
           "document.querySelector('.working-card .thinking-preview')?.textContent.includes('先检查当前工程。')",
         );
-        assert.match(systemPrompts[0], /展开完整的乐理与编曲解析/);
-        assert.doesNotMatch(systemPrompts[0], /注意贝斯与底鼓的平衡/);
+        assert.match(currentContext(requests[0]), /展开完整的乐理与编曲解析/);
+        assert.doesNotMatch(wireText(requests[0].find(message => message.role === "system")), /注意贝斯与底鼓的平衡/);
         assert.match(requests[0].map(wireText).join("\n"), /注意贝斯与底鼓的平衡/);
         assert.deepEqual(modelCalls[0],["gpt-6.2-sol","high"]);
         await wait(
@@ -2892,8 +2890,8 @@ app.once("browser-window-created", (_event, win) => {
         );
         assert.match(requests[7].at(-1).content[0].text, /优先执行/);
         assert.equal(requests[8].at(-1).content[0].text, "改为后续提问");
-        assert.match(systemPrompts[8], /引导追问模式/);
-        assert.doesNotMatch(systemPrompts[7], /引导追问模式/);
+        assert.match(currentContext(requests[8]), /引导追问模式/);
+        assert.doesNotMatch(currentContext(requests[7]), /引导追问模式/);
         assert.equal(await js(`${composerInput}.value`), "另外一条草稿\n第二行\n第三行");
         await click("返回最新");
         await wait("!document.querySelector('.scroll-bottom')");
@@ -3025,8 +3023,8 @@ app.once("browser-window-created", (_event, win) => {
         await wait("document.querySelector('article').textContent.includes('并行回复 12')");
         assert.deepEqual(snapshotFor(requests[10]).selection, { track_id: midi.addedTrack });
         assert.deepEqual(snapshotFor(requests[11]).selection, snapshotFor(requests[10]).selection);
-        assert.match(systemPrompts[10], /引导追问模式/);
-        assert.match(systemPrompts[11], /引导追问模式/);
+        assert.match(currentContext(requests[10]), /引导追问模式/);
+        assert.match(currentContext(requests[11]), /引导追问模式/);
         await draft("等待队列恢复");
         await js("document.querySelector('[aria-label=发送]').click()");
         await wait("document.querySelector('.streaming-reply')?.textContent.includes('暂停前的部分文字。')");
@@ -3175,11 +3173,19 @@ app.once("browser-window-created", (_event, win) => {
         await screenshot("desktop-conversation-reasoning.png");keyPress("Escape");await wait("!document.querySelector('.model-panel:popover-open')");
         assert.deepEqual(await js("Array.from(document.querySelector('.creation-mode').options, o => o.value)"), ["direct", "guided"]);
         const blueprint = "dialog.blueprint-dialog[open]";
+        const blueprintAdvanced = `${blueprint} .blueprint-advanced`;
+        const advancedSummary = `${blueprintAdvanced} > summary`;
         const pills = "[aria-label=随消息发送的蓝图]";
         const enabled = `document.querySelector('${blueprint} input[role=switch]')?.checked`;
         const openBlueprint = async () => {
           await gesture("[aria-label=创作蓝图]", 15, 10, 0, 0);
-          await wait(`!!document.querySelector('${blueprint}:modal')`);
+          await wait(`!!document.querySelector('${blueprint}:modal .blueprint-advanced:not([open])')`);
+          assert.deepEqual(await js(`Array.from(document.querySelectorAll('${blueprint} form > .blueprint-fields > label'),
+            label => label.firstElementChild.textContent)`), ["曲风 / 风格", "情绪 / 意象", "目标小节数 / 时长", "主奏乐器"]);
+        };
+        const expandBlueprint = async () => {
+          await js(`document.querySelector('${advancedSummary}').click()`);
+          await wait(`!!document.querySelector('${blueprintAdvanced}[open]')`);
         };
         const finishBlueprint = async () => {
           await click("完成", blueprint);
@@ -3198,7 +3204,7 @@ app.once("browser-window-created", (_event, win) => {
           assert.equal(await js("[...document.querySelectorAll('.user-turn')].at(-1).querySelector('p').textContent"), message);
           assert.equal(await js(`!!document.querySelector('${blueprint}, ${pills}')`), false);
           assert.equal(requests.at(-1).at(-1).content[0].text, message);
-          assert.equal(systemPrompts.at(-1).includes("引导追问模式"), mode === "guided");
+          assert.equal(currentContext(requests.at(-1)).includes("引导追问模式"), mode === "guided");
         };
         const blueprintSize = win.getContentSize();
         resizeWindow(820, 600);
@@ -3208,6 +3214,7 @@ app.once("browser-window-created", (_event, win) => {
         assert.ok(await js("document.querySelector('.submit-turn').disabled"));
         await openBlueprint();
         assert.equal(await js(enabled), true);
+        await expandBlueprint();
         await selectBlueprint("主音", "D");
         await selectBlueprint("调式", "多利亚");
         await editValue(`[...document.querySelectorAll('${blueprint} label')].find(e => e.textContent.includes('主奏乐器')).querySelector('input')`, "大提琴");
@@ -3232,7 +3239,7 @@ app.once("browser-window-created", (_event, win) => {
           const composer = rect(document.querySelector('.submit-turn'));
           return {
             centered, reachable,
-            rows: fields.querySelectorAll(':scope > label, :scope > .blueprint-field-group').length,
+            rows: fields.querySelectorAll(':scope > label, details[open] label, details[open] .blueprint-field-group').length,
             contained: box.left >= 0 && box.right <= innerWidth && box.top >= 0 && box.bottom <= innerHeight &&
               fields.clientWidth >= fields.scrollWidth && fields.clientHeight <= innerHeight * 0.62,
             footer: [...dialog.querySelectorAll('footer input, footer button')].every(hit),
@@ -3242,10 +3249,12 @@ app.once("browser-window-created", (_event, win) => {
         })()`);
         assert.deepEqual(layout, { centered: true, reachable: true, rows: 11, contained: true, footer: true, modal: true });
         await screenshot("desktop-blueprint-820x600.png");
-        await gesture(".blueprint-fields label:last-child input", 12, 10, 0, 0);
-        await wait("document.activeElement.matches('.blueprint-fields label:last-child input')");
+        await gesture(".blueprint-advanced label:last-child input", 12, 10, 0, 0);
+        await wait("document.activeElement.matches('.blueprint-advanced label:last-child input')");
         await gesture(".blueprint-enable", 12, 10, 0, 0);
         await wait(enabled + " === false");
+        await js(`document.querySelector('${advancedSummary}').click()`);
+        await wait(`document.querySelector('${blueprintAdvanced}:not([open]) > summary')?.textContent === '更多选项 · 已填 1 项'`);
         await finishBlueprint();
         assert.ok(await js("document.querySelector('.submit-turn').disabled"));
         assert.equal(await js(`!!document.querySelector('${pills}')`), false);
@@ -3257,6 +3266,8 @@ app.once("browser-window-created", (_event, win) => {
         await switchPermission("edit");
 
         await openBlueprint();
+        await wait(`document.querySelector('${advancedSummary}')?.textContent === '更多选项 · 已填 1 项'`);
+        await expandBlueprint();
         await wait(enabled + " === false && document.querySelector('[aria-label=主音]').value === 'D'");
         await gesture(".blueprint-enable", 12, 10, 0, 0);
         await finishBlueprint();
@@ -3275,6 +3286,7 @@ app.once("browser-window-created", (_event, win) => {
         await js("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))");
         await switchCreation("direct");
         await openBlueprint();
+        await expandBlueprint();
         await selectBlueprint("调式", "__custom__");
         await selectBlueprint("拍号", "__custom__");
         const customKey = "document.querySelector('[aria-label=自定义调式与主音]')";

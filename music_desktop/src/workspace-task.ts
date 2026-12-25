@@ -1,5 +1,5 @@
 import { blueprintEntries, explicitStyleIntent, vocalRetuneOption, type BlueprintDraft, type CreationMode, type ModelPick, type StyleFeature, type TurnPreferences, type VocalTask } from "./composer-options.ts";
-import type { StyleGuidance, StyleRequest } from "./desktop-types";
+import type { StyleGuidance, StyleRequest, StyleSkeletonDraft } from "./desktop-types";
 import type { resolveReplyStyle } from "./reply-styles";
 import type { ChatFailure, EditorSelection } from "./sync-types";
 import type { Activity } from "./turn-activity";
@@ -122,20 +122,67 @@ export function commandPhase(result: {
   return "done";
 }
 
-// One chord entry per bar, with optional | subdivisions. The host validates against the recipe schema.
-export function plainSkeleton(text: string) {
-  const parts = /^骨架[\s：:]+([A-Ga-g][#b]?)\s+([\s\S]+)$/u.exec(text.trim());
-  if (!parts) throw Error("请填写骨架，例如「骨架 C 主歌: C G Am F; 副歌: F G C C」。");
+function chordEntries(chords: string) {
+  return chords.split(/[\s,，]+/u).filter(Boolean);
+}
+
+export function styleSkeletonSections(sections: StyleSkeletonDraft["sections"]) {
   let bar = 0;
-  const sections = parts[2].split(/[;；\n]+/u).filter(s => s.trim()).map(line => {
-    const match = /^([^:：]+)[:：](.+)$/u.exec(line.trim());
-    if (!match) throw Error("请在每段名称后用冒号列出每小节的和弦。");
-    const chords = match[2].trim().split(/[\s,，]+/u);
+  return sections.map(section => {
+    const chords = chordEntries(section.chords);
     const start_bar = bar;
     bar += chords.length;
-    return { section_id: match[1].trim(), start_bar, end_bar: bar, chords };
+    return { section_id: section.name.trim(), start_bar, end_bar: bar, chords };
   });
-  return { key: parts[1][0].toUpperCase() + parts[1].slice(1), sections };
+}
+
+export function styleSkeletonDraft(skeleton: { key: string; sections: Array<{ section_id: string; chords: string[] }> }): StyleSkeletonDraft {
+  return { key: skeleton.key, sections: skeleton.sections.map(section => ({ name: section.section_id, chords: section.chords.join(" ") })) };
+}
+
+// Rejected forms remount with a fresh token. Only the renderer has the original spelling and separators.
+export function styleSkeletonForReply(reply: StyleGuidance, submitted?: StyleSkeletonDraft) {
+  return reply.phase === "skeleton" && submitted ? submitted : reply.skeletonDraft;
+}
+
+function skeletonKey(value: string) {
+  const match = /^([A-G])([#b]?)(?:\s*(m|min|minor|maj|major))?$/iu.exec(value);
+  if (!match) throw Error("请填写有效的调性，例如 C、Am 或 A minor。");
+  const [, note, accidental, mode = ""] = match;
+  const root = note.toUpperCase() + accidental;
+  // Keep compact keys as entered. A spaced mode must fit in the first token.
+  if (/\s/u.test(value)) return root + (/^maj/iu.test(mode) ? "" : "m");
+  return root + mode;
+}
+
+export function styleSkeletonText(draft: StyleSkeletonDraft) {
+  const key = skeletonKey(draft.key.trim());
+  const sections = styleSkeletonSections(draft.sections);
+  const lines = sections.map(({ section_id, chords }, index) => {
+    if (/[:：;；\r\n]/u.test(section_id)) throw Error(`第 ${index + 1} 段名称不能包含冒号、分号或换行。`);
+    if (chords.some(chord => /[;；]/u.test(chord))) throw Error(`第 ${index + 1} 段和弦请用空格分隔，不能包含分号。`);
+    return section_id + ": " + chords.join(" ");
+  });
+  const text = "骨架 " + key + " " + lines.join("; ");
+  const parsed = plainSkeleton(text);
+  if (parsed.key !== key || parsed.sections.length !== sections.length || sections.some((section, i) => {
+    const row = parsed.sections[i];
+    return row.section_id !== section.section_id || row.chords.length !== section.chords.length ||
+      row.chords.some((chord, j) => chord !== section.chords[j]);
+  })) throw Error("骨架文本与表单不一致，请检查调性、段落名称和和弦分隔符。");
+  return text;
+}
+
+// One chord entry per bar, with optional | subdivisions. The host validates against the recipe schema.
+export function plainSkeleton(text: string) {
+  const parts = /^骨架[\s：:]+(\S+)\s+([\s\S]+)$/u.exec(text.trim());
+  if (!parts) throw Error("请填写骨架，例如「骨架 C 主歌: C G Am F; 副歌: F G C C」。");
+  const sections = parts[2].split(/[;；\n]+/u).filter(s => s.trim()).map(line => {
+    const match = /^([^:：]*)[:：](.*)$/u.exec(line.trim());
+    if (!match) throw Error("请在每段名称后用冒号列出每小节的和弦。");
+    return { name: match[1], chords: match[2] };
+  });
+  return { key: skeletonKey(parts[1]), sections: styleSkeletonSections(sections) };
 }
 
 export type StyleBinding = { taskId: string; root: string; generation: string; revision: number };

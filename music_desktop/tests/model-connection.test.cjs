@@ -429,8 +429,14 @@ test("inherited effort defaults to high, while manual and configured auto remain
   await check({ ...pick, useModelDefault: true }, undefined, false);
 });
 
-test("blueprint compiles optional fields in display order and skips blank values", () => {
-  const { compileBlueprintPrompt } = composerOptions;
+test("blueprint groups four basic and seven advanced fields while preserving prompt order", () => {
+  const { blueprintAdvancedFieldKeys, blueprintBasicFieldKeys, blueprintEntries, compileBlueprintPrompt } = composerOptions;
+  assert.deepEqual(blueprintBasicFieldKeys, ["style", "mood", "duration", "lead"]);
+  assert.deepEqual(blueprintAdvancedFieldKeys, ["key", "meter", "bpm", "backing", "space", "structure", "constraints"]);
+  const fields = [...blueprintAdvancedFieldKeys, ...blueprintBasicFieldKeys];
+  const draft = Object.fromEntries(fields.reverse().map(field => [field, field]));
+  assert.deepEqual(blueprintEntries(draft).map(([field]) => field),
+    ["style", "mood", "key", "meter", "bpm", "duration", "lead", "backing", "space", "structure", "constraints"]);
   assert.equal(compileBlueprintPrompt({ constraints: " 留白 ", mood: "   ", meter: " 7/8 " }, "  用原声乐器  "),
     "创作蓝图\n\n- 拍号：7/8\n- 特别要求或禁忌：留白\n\n用原声乐器");
   assert.equal(compileBlueprintPrompt({}, " 自由创作 "), "自由创作");

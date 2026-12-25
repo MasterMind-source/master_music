@@ -904,11 +904,14 @@ function VocalEditorCanvas(props: VocalEditorViewProps) {
       <button type="button" className="vocal-editor-close" data-testid="vocal-editor-close" onClick={close}>返回编曲台</button>
       {props.onAuditionInArranger && !candidateKey && <button type="button" data-testid="vocal-editor-audition-in-arranger"
         disabled={committing || gesturing} onClick={() => { close(); props.onAuditionInArranger?.(); }}>
-        回到编曲台带伴奏试听
+        回到编曲台带伴奏试听 · 返回后按空格播放
       </button>}
       {highlightedNoteRanges.length > 0 && props.onClearHighlights &&
         <button type="button" onClick={props.onClearHighlights}>清除 AI 高亮</button>}
     </div>
+    {candidateKey && <div className="vocal-editor-status" data-testid="vocal-editor-read-only" role="status">
+      候选只读，请在对话中采纳或放弃后再编辑。
+    </div>}
     {note && !candidateKey && <div className="vocal-editor-note-bar" data-testid="vocal-editor-note-bar" aria-label="音块参数">
       <Parameter key={`drift-${note.start_frame}`} label="漂移" hook="vocal-editor-note-drift" value={override?.drift_scale ?? 1}
         disabled={busy} apply={drift_scale => noteSettings({ drift_scale })} />

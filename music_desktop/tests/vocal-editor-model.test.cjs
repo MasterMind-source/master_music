@@ -1,6 +1,8 @@
 "use strict";
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const { join } = require("node:path");
+const { buildSync } = require("esbuild");
 const {
   scaleSettings, snapMidi, buildScalePatch, buildPitchDragPatch, buildNotePatch,
   buildSplitPatch, buildMergePatch, buildResetPatch, buildEdgeWarpPatch, mapWarpFrame,
@@ -58,6 +60,56 @@ function deferredCalls() {
   };
   return { calls, request };
 }
+
+test("candidate reason accompanies read-only controls and live vocal edits offer the backing shortcut", () => {
+  const { outputFiles: [bundle] } = buildSync({
+    entryPoints: [join(__dirname, "../src/vocal-editor.tsx")],
+    bundle: true, write: false, format: "cjs", platform: "node", jsx: "automatic", external: ["react"],
+  });
+  const react = {
+    useState(initial) {
+      const value = typeof initial === "function" ? initial() : initial;
+      return [value === 0 ? hop : value, () => {}]; // Show controls after analysis.
+    },
+    useRef: current => ({ current }), useMemo: compute => compute(),
+    useSyncExternalStore() {}, useEffect() {}, useLayoutEffect() {},
+  };
+  const ui = {};
+  new Function("module", "require", "document", "getComputedStyle", "cancelAnimationFrame", bundle.text)(
+    ui, name => name === "react" ? react : require(name), {},
+    () => ({ getPropertyValue: () => "" }), () => {},
+  );
+  function find(node, id) {
+    if (node?.props?.["data-testid"] === id) return node;
+    for (const child of [node?.props?.children].flat()) {
+      if (!child?.props) continue;
+      const match = find(child, id);
+      if (match) return match;
+    }
+  }
+  const actions = [];
+  function render(candidateKey) {
+    const editor = ui.exports.VocalEditor(props({
+      candidateKey, timeline: { sample_rate: 44100, bpm: 120, numerator: 4, denominator: 4 },
+      onClose: () => actions.push("close"), onAuditionInArranger: () => actions.push("backing"),
+    }));
+    return editor.type(editor.props);
+  }
+  const candidate = render("candidate");
+  const reason = find(candidate, "vocal-editor-read-only");
+  assert.equal(reason.props.role, "status");
+  assert.match(reason.props.children.trim(), /候选只读.*采纳或放弃/);
+  assert.equal(find(candidate, "vocal-editor-reset-all").props.disabled, true);
+  assert.equal(find(candidate, "vocal-editor-audition-in-arranger"), undefined);
+
+  const live = render(undefined);
+  assert.equal(find(live, "vocal-editor-read-only"), undefined);
+  assert.equal(find(live, "vocal-editor-reset-all").props.disabled, false);
+  const backing = find(live, "vocal-editor-audition-in-arranger");
+  assert.match(backing.props.children, /返回后按空格播放/);
+  backing.props.onClick();
+  assert.deepEqual(actions, ["close", "backing"]);
+});
 
 test("scale settings, downward ties, transposition and 80% center correction in all five modes", () => {
   assert.deepEqual(scaleSettings(), { scale_root: 0, scale_mode: "chromatic", strength: 0.8,

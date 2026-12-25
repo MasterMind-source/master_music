@@ -34,7 +34,7 @@ import type {
   VocalDeliverable,
 } from "./desktop-types";
 import { AuditionNotes, auditionPoint, type AuditionNote } from "./audition-notes";
-import { PianoRoll, type NoteValues } from "./piano-roll";
+import { gridLabels, PianoRoll, type NoteValues } from "./piano-roll";
 import { MidiImportPanel, midiImportError } from "./midi-import-panel";
 import type { ReferenceSetup } from "./reference-setup";
 import { Icon } from "./ui-icon";
@@ -3366,8 +3366,8 @@ export function Arranger({
             onChange={(e) => setSnapMode(e.target.value as Snap)}
           >
             <option value="bar">1 小节</option>
-            <option value="beat">1 拍</option>
-            <option value="quarter">1/4 拍</option>
+            <option value="beat">{gridLabels["1/4"]}</option>
+            <option value="quarter">{gridLabels["1/16"]}</option>
             <option value="off">关闭</option>
           </select>
           <div className="zoom-controls" role="group" aria-label="时间线缩放">

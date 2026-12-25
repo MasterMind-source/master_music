@@ -24,7 +24,7 @@ export {
   buildFullSongContextGuidance, capabilityResultBody, createMusicToolExecutor,
   isReadOnlyMusicTool, v2ToolDescriptions, v2ToolSchemas,
 } from "./packages/pi-core/src/v2-tools-contract.ts";
-export { compactToolPayload, foldHistoricalToolMessages, normalizeBatchSteps } from "./packages/pi-core/src/context-optimizer.ts";
+export { compactToolPayload, foldHistoricalToolMessages, historicalBatchArguments, normalizeBatchSteps } from "./packages/pi-core/src/context-optimizer.ts";
 export { resolveModelLimits, type ModelLimits } from "./packages/pi-core/src/real-pi.ts";
 export {
   copyProjectSkills, createSkillStore, createTurnSkills, musicSkillTool, truncateSkillText, verifySkillMessages,

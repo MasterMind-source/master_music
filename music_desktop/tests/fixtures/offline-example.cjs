@@ -74,6 +74,14 @@ module.exports.checkRestyle = async function checkRestyle({ js, wait, click, tas
   const project = () => JSON.parse(fs.readFileSync(path.join(root, ref, "project.mproj.json")));
   const summary = () => js(`desktop.summary('${task}')`);
   const guide = "[aria-label=创作引导]";
+  const field = label => `document.querySelector(${JSON.stringify(`${guide} [aria-label="${label}"]`)})`;
+  const setInput = (label, value) => js(`(() => {
+    const input = ${field(label)};
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(value)});
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  const confirmText = "确认骨架，保存保护版本并重编";
+  const confirm = `Array.from(document.querySelectorAll('${guide} button')).find(b => b.textContent.trim() === '${confirmText}')`;
   const send = async text => {
     await js(`(() => {
       const field = document.querySelector('.work textarea');
@@ -90,11 +98,26 @@ module.exports.checkRestyle = async function checkRestyle({ js, wait, click, tas
   assert.equal(before.tracks[0].role, "melody");
   assert.deepEqual(await js("Array.from(document.querySelectorAll('.edit-song:enabled span'), e=>e.textContent)"), [before.name]);
   await send("/restyle 爵士摇摆");
-  await wait(`document.querySelector('${guide}')?.textContent.includes('按上方示例填写')`);
+  await wait(`!!${field("骨架调性")}`);
   await send("骨架 C A: " + Array(5).fill("C G Am F").join(" "));
-  await wait(`document.querySelector('${guide}')?.textContent.includes('确认骨架，保存保护版本并重编')`);
+  await wait(`(${confirm})?.matches(':enabled')`);
+  assert.equal(await js(`${field("骨架调性")}.value`), "C");
+  assert.equal(await js(`${field("第 1 段名称")}.value`), "A");
+  assert.equal(await js(`${field("第 1 段和弦")}.value`), Array(5).fill("C G Am F").join(" "));
+  assert.equal(await js(`${field("第 1 段小节")}.textContent`), "1–20");
+  await setInput("第 1 段和弦", Array(4).fill("C G Am F").join(" "));
+  await wait(`(${confirm})?.matches(':disabled')`);
+  await click("添加段落", guide);
+  await setInput("第 2 段名称", "A");
+  await setInput("第 2 段和弦", "C G Am F");
+  await wait(`${field("第 1 段小节")}?.textContent === '1–16' && ${field("第 2 段小节")}?.textContent === '17–20'`);
+  await click("核对段落", guide);
+  await wait(`document.body.innerText.includes('段落名称需唯一') && ${field("第 2 段名称")}?.value === 'A' && !(${confirm})`);
+  await setInput("第 2 段名称", "B");
+  await click("核对段落", guide);
+  await wait(`(${confirm})?.matches(':enabled') && ${field("第 2 段名称")}?.value === 'B'`);
   assert.equal((await summary()).revision, revision);
-  await click("确认骨架，保存保护版本并重编", guide);
+  await click(confirmText, guide);
   await wait(`document.querySelector('${guide}')?.textContent.includes('版本历史与回滚')`);
   const after = project();
   const arranged = (await summary()).revision;

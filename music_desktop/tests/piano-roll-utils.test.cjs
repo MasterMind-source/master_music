@@ -65,9 +65,12 @@ test("scale membership handles enharmonic roots and the five selectable scales",
 
 test("triplet and thirty-second snap use their exact beat steps", () => {
   const grids = Object.fromEntries(
-    snapOptions.map(([beats, label]) => [label, beats]),
+    snapOptions.map(([beats, key]) => [key, beats]),
   );
-  assert.equal(grids["1/32"], 0.125);
+  assert.deepEqual(grids, {
+    "1/4": 1, "1/8": 0.5, "1/16": 0.25, "1/32": 0.125,
+    "1/8T": 1 / 3, "1/16T": 1 / 6,
+  });
   assert.equal(snapBeat(0.18, grids["1/32"]), 0.125);
   assert.equal(snapBeat(0.61, grids["1/8T"]), 2 / 3);
   assert.equal(snapBeat(0.46, grids["1/16T"]), 0.5);

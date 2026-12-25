@@ -1,6 +1,6 @@
 import type { BackingPreviewOptions, VocalCaptureFinishedTake, VocalTakeCommitRequest, ProjectVersion, VersionPage, VersionRestore } from "./desktop-types.ts";
 import type { StyleGuidance, StyleRequest } from "./desktop-types.ts";
-import { commandPhase, plainSkeleton, taskGuidance, type StyleBinding } from "./workspace-task.ts";
+import { commandPhase, plainSkeleton, styleSkeletonDraft, taskGuidance, type StyleBinding } from "./workspace-task.ts";
 import { readSongMeta } from "./preferences.ts";
 import { checkExportSpace, selectHandoffMidi, songMarkdown, stagePortableProject, type FullMaster } from "./delivery.ts";
 import { musicXML, scoreParts } from "./score.ts";
@@ -3145,13 +3145,16 @@ export async function openTask(
     if (request.action === "skeleton") {
       const selected = guidance.take(binding, request.token);
       if (!("plan" in selected)) throw Error("请先选择重编风格。");
+      let draft: ReturnType<typeof plainSkeleton> | undefined;
       try {
-        const parsed = recipeSkeletonSchema.safeParse(plainSkeleton(request.text));
-        if (!parsed.success) throw Error("请核对段落名称和小节，每小节需填写和弦，最多 256 小节。");
+        draft = plainSkeleton(request.text);
+        const parsed = recipeSkeletonSchema.safeParse(draft);
+        if (!parsed.success) throw Error("请核对骨架。段落名称需唯一，每小节填写一个和弦，最多 256 小节。");
         plan = { ...selected.plan, skeleton: parsed.data };
       } catch (error) {
         guidance.set(binding, token, { plan: { ...selected.plan, skeleton: undefined } });
-        return reply("restyle", "skeleton", (error as Error).message);
+        return { ...reply("restyle", "skeleton", (error as Error).message),
+          skeletonDraft: draft && styleSkeletonDraft(draft) };
       }
     } else {
       guidance.clear();
@@ -3198,17 +3201,18 @@ export async function openTask(
     if (!bars || tracks.length < 2)
       return reply("restyle", "done", "请先准备含主旋律音符和伴奏轨的 MIDI 工程，再选择目标风格。");
     const lead = "目标 " + plan.styleId + " · 修订 " + binding.revision + " · MIDI 共 " + bars + " 小节。";
+    const skeletonDraft = plan.skeleton && styleSkeletonDraft(plan.skeleton);
     if (plan.skeleton && plan.skeleton.sections.at(-1)!.end_bar < bars) plan.skeleton = undefined;
     guidance.set(binding, token, { plan });
     if (!plan.skeleton) {
       const anchors = memory.snapshot().sections.map(s => s.name + " " + (s.start_bar + 1) + "–" + s.end_bar).join("、");
-      return reply("restyle", "skeleton", lead + (anchors ? "\n工程段落 " + anchors : "") +
-        "\n缺少完整骨架。请按每小节一个和弦填写全曲，例如「骨架 C 主歌: C G Am F; 副歌: F G C C」。");
+      return { ...reply("restyle", "skeleton", lead + (anchors ? "\n工程段落 " + anchors : "") +
+        "\n缺少完整骨架。请按每小节一个和弦填写全曲，例如「骨架 C 主歌: C G Am F; 副歌: F G C C」。"), skeletonDraft };
     }
     const skeleton = plan.skeleton;
-    return reply("restyle", "confirm", lead + "\n请核对调性 " + skeleton.key + " 和逐小节和弦，可发送「骨架 …」修正。\n" +
+    return { ...reply("restyle", "confirm", lead + "\n请核对调性 " + skeleton.key + " 和逐小节和弦，可发送「骨架 …」修正。\n" +
       skeleton.sections.map(s => s.section_id + "（" + (s.start_bar + 1) + "–" + s.end_bar + "） " + s.chords.join(" ")).join("\n") +
-      "\n确认后先保存保护版本，再原位重编伴奏，保留主旋律。");
+      "\n确认后先保存保护版本，再原位重编伴奏，保留主旋律。"), skeletonDraft };
   }
 
   return {

@@ -23,6 +23,14 @@ type Changes = Record<string, unknown>[];
 const valueFields = ["pitch", "start", "length", "velocity"] as const;
 type ValueField = typeof valueFields[number];
 export type NoteValues = Partial<Pick<Note, ValueField>>;
+export const gridLabels: Record<(typeof snapOptions)[number][1], string> = {
+  "1/4": "1/4 音符 · 1 拍",
+  "1/8": "1/8 音符 · ½ 拍",
+  "1/16": "1/16 音符 · ¼ 拍",
+  "1/32": "1/32 音符 · ⅛ 拍",
+  "1/8T": "1/8 三连音 · ⅓ 拍",
+  "1/16T": "1/16 三连音 · ⅙ 拍",
+};
 const row = 16,
   high = 96,
   low = 24,
@@ -94,7 +102,7 @@ export function PianoRoll({
     [tool, setTool] = useState("铅笔"),
     [grid, snap] = useState(0.25),
     [px, setPx] = useState(80),
-    [quant, preview] = useState(false),
+    [quant, preview] = useState<{ notes: Note[]; grid: number; start: number; end: number }>(),
     [expanded, expand] = useState(false),
     [valuesOpen, setValuesOpen] = useState(false);
   const focusedValue = useRef<{
@@ -179,6 +187,9 @@ export function PianoRoll({
     () => notes.filter((n) => members.has(n.note_id)),
     [notes, members],
   );
+  const quantOpen = quant?.notes === selected && quant.grid === grid &&
+    quant.start === start && quant.end === end;
+  if (quant && !quantOpen) preview(undefined);
   function commitFocusedValue() {
     const edit = focusedValue.current;
     focusedValue.current = null;
@@ -188,6 +199,10 @@ export function PianoRoll({
     submitValues(edit.noteId, { [edit.field]: value });
   }
   const snapped = (v: number) => snapBeat(v, grid);
+  const quantized = quantOpen ? selected.map((note) => ({
+    ...note,
+    start: clamp(start + snapped(note.start - start), start, end - 0.001),
+  })) : undefined;
   const xOf = (n: Note) => (n.start - start) * px,
     yOf = (n: Note) => (high - n.pitch) * row;
   const stems = useMemo(
@@ -604,9 +619,9 @@ export function PianoRoll({
           value={grid}
           onChange={(e) => snap(+e.target.value)}
         >
-          {snapOptions.map(([g, label]) => (
+          {snapOptions.map(([g, key]) => (
             <option key={g} value={g}>
-              {label}
+              {gridLabels[key]}
             </option>
           ))}
         </select>
@@ -650,54 +665,51 @@ export function PianoRoll({
             </select>
           </>
         )}
-        <button
-          disabled={busy || !selected.length}
-          onClick={() => updateNotes(legatoNotes(clip.notes, ids, end))}
-        >
-          连音
-        </button>
-        <button
-          disabled={busy || !selected.length}
-          onClick={() => updateNotes(humanizeNotes(selected, start, end))}
-        >
-          人性化
-        </button>
-        <button disabled={!selected.length} onClick={() => preview(!quant)}>
-          量化预览
-        </button>
-        {quant && (
-          <>
-            <small>
-              {selected
-                .map((n) => n.start + "→" + (start + snapped(n.start - start)))
-                .join(" ")}
-            </small>
-            <button
-              onClick={() => {
-                void submit(
-                  selected.map((n) => ({
-                    ...n,
-                    action: "update",
-                    start: clamp(
-                      start + snapped(n.start - start),
-                      start,
-                      end - 0.001,
-                    ),
-                  })),
-                );
-                preview(false);
-              }}
-            >
-              确认量化
-            </button>
-          </>
-        )}
         <button onClick={() => expand(!expanded)}>
           {expanded ? "折叠" : "展开"}
         </button>
         <button aria-label="关闭钢琴卷帘" onClick={close}>
           ×
         </button>
+        {selected.length > 0 && (
+          <>
+            <button
+              disabled={busy}
+              onClick={() => updateNotes(legatoNotes(clip.notes, ids, end))}
+            >
+              连音
+            </button>
+            <button
+              disabled={busy}
+              onClick={() => updateNotes(humanizeNotes(selected, start, end))}
+            >
+              人性化
+            </button>
+            <button
+              aria-pressed={quantOpen}
+              onClick={() => preview(quantOpen ? undefined : { notes: selected, grid, start, end })}
+            >
+              量化预览
+            </button>
+            {quantized && (
+              <>
+                <button
+                  disabled={busy}
+                  onClick={() => {
+                    if (busy) return;
+                    updateNotes(quantized);
+                    preview(undefined);
+                  }}
+                >
+                  确认量化
+                </button>
+                <small>
+                  {quantized.map((note, i) => `${selected[i].start}→${note.start}`).join(" ")}
+                </small>
+              </>
+            )}
+          </>
+        )}
       </div>
       <div
         className="roll-scroll"

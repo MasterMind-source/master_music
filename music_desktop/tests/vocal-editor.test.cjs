@@ -434,7 +434,7 @@ test("both Timing Warp edges audition transient anchors before a single release 
   }
 });
 
-async function runWindowFixture(scenario) {
+async function runWindowFixture(scenario, entry = path.join(__dirname, "fixtures/window.cjs")) {
   const electron = require("electron");
   const profile = await tempDirectory("vocal-editor-window-");
   const virtual = process.platform === "linux" && !process.env.DISPLAY;
@@ -442,7 +442,7 @@ async function runWindowFixture(scenario) {
     return await promisify(execFile)(virtual ? "xvfb-run" : electron, [
       ...(virtual ? ["-a", "-s", "-screen 0 1600x1000x24", electron] : []),
       ...(process.platform === "linux" ? ["--ozone-platform=x11"] : []),
-      path.join(__dirname, "fixtures/window.cjs"),
+      entry,
     ], {
       timeout: 300000,
       env: { ...process.env, DESKTOP_TEST_SCENARIO: scenario, DESKTOP_TEST_PROFILE: profile,
@@ -459,6 +459,59 @@ test("Electron window opens, edits, auditions and closes the vocal editor", {
   // execFile rejects a nonzero exit. The fixture prints this result only after its assertions pass.
   const { stdout } = await runWindowFixture("vocal-editor");
   assert.match(stdout, /^\s*\{.*"scenario"\s*:\s*"vocal-editor".*\}\s*$/m);
+});
+
+test("Electron window shows the candidate reason and the live backing playback hint", {
+  skip: process.env.MUSIC_SKIP_ELECTRON === undefined ? false : "MUSIC_SKIP_ELECTRON is set",
+}, async t => {
+  const directory = await tempDirectory("vocal-editor-copy-");
+  t.after(() => rm(directory, { recursive: true, force: true, maxRetries: 3 }));
+  buildSync({
+    stdin: {
+      resolveDir: path.join(__dirname, "../src"),
+      contents: `
+        import { createRoot } from "react-dom/client";
+        import { flushSync } from "react-dom";
+        import { VocalEditor } from "./vocal-editor";
+        const props = {
+          taskId: "task", trackId: "vocal", revision: 1,
+          timeline: { sample_rate: 48000, bpm: 120, numerator: 4, denominator: 4 },
+          region: { region_id: "clip", source_sample_rate: 48000, source_frames: 48000,
+            position_samples: 0, offset_samples: 0, length_samples: 48000 },
+          onAnalyze: () => new Promise(() => {}), onAuditionInArranger() {},
+        };
+        flushSync(() => createRoot(document.getElementById("root")).render(<>
+          <div id="candidate"><VocalEditor {...props} candidateKey="pending" /></div>
+          <div id="live"><VocalEditor {...props} /></div>
+        </>));`,
+      loader: "tsx",
+    },
+    bundle: true, jsx: "automatic", outfile: path.join(directory, "renderer.js"),
+  });
+  const entry = path.join(directory, "main.cjs");
+  await Promise.all([
+    writeFile(path.join(directory, "index.html"),
+      '<!doctype html><meta charset="utf-8"><div id="root"></div><script src="renderer.js"></script>'),
+    writeFile(entry, `
+      const assert = require("node:assert/strict");
+      const { app, BrowserWindow } = require("electron");
+      app.disableHardwareAcceleration();
+      app.setPath("userData", process.env.DESKTOP_TEST_PROFILE);
+      app.whenReady().then(async () => {
+        const window = new BrowserWindow({ show: false });
+        await window.loadFile(require("node:path").join(__dirname, "index.html"));
+        const [reason, candidateBacking, liveReason, liveBacking] = await window.webContents.executeJavaScript(\`
+          ["#candidate [data-testid=vocal-editor-read-only]", "#candidate [data-testid=vocal-editor-audition-in-arranger]",
+            "#live [data-testid=vocal-editor-read-only]", "#live [data-testid=vocal-editor-audition-in-arranger]"]
+            .map(selector => document.querySelector(selector)?.innerText.trim() ?? null)
+        \`);
+        assert.match(reason, /候选只读.*采纳或放弃/);
+        assert.equal(candidateBacking, null);
+        assert.equal(liveReason, null);
+        assert.match(liveBacking, /返回后按空格播放/);
+      }).then(() => app.exit(0), error => { console.error(error); app.exit(1); });`),
+  ]);
+  await runWindowFixture("vocal-editor-copy", entry);
 });
 
 test("Electron comparison card switches same-window A/B between solo and backing context", {

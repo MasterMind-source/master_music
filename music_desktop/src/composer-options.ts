@@ -78,6 +78,8 @@ export const blueprintPlaceholders: Record<keyof typeof blueprintFields, string>
 };
 export type BlueprintDraft = Partial<Record<keyof typeof blueprintFields, string>>;
 export const blueprintFieldKeys = Object.keys(blueprintFields) as (keyof BlueprintDraft)[];
+export const blueprintBasicFieldKeys: readonly (keyof BlueprintDraft)[] = ["style", "mood", "duration", "lead"];
+export const blueprintAdvancedFieldKeys = blueprintFieldKeys.filter(field => !blueprintBasicFieldKeys.includes(field));
 
 export function blueprintEntries(draft: BlueprintDraft = {}) {
   return blueprintFieldKeys.flatMap(field => {

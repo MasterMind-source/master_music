@@ -142,7 +142,9 @@ async function capture({ app, win, js, resizeWindow }) {
   const themeOptions = settings + " #theme-popover:popover-open";
   const telemetry = '[data-testid="telemetry-settings"]';
   const telemetryToggle = telemetry + ' [data-testid="telemetry-toggle"]';
-  const otherFunctions = 'select[aria-label="其他功能"]';
+  const composerTools = "#composer-tools:popover-open";
+  const otherFunctions = composerTools + " [aria-labelledby=composer-other-functions]";
+  const addToComposer = "[aria-label=添加到对话]";
   const styleGuide = '[aria-label="创作引导"]';
   const exportDialog = "dialog.export-dialog[open]:modal";
   const vocalExportToggle = `${exportDialog} [data-testid="vocal-export-toggle"]`;
@@ -172,13 +174,13 @@ async function capture({ app, win, js, resizeWindow }) {
     "04-model-test": "dialog.provider-page[open] .provider-model-parameters select, dialog.provider-page[open] .test-provider",
     "05-direct": ".project-result-bar .version-chip, .creation-mode-pill",
     "06-guided": ".assistant [aria-live], .creation-mode-pill",
-    "07-blueprint": "dialog.blueprint-dialog[open] .blueprint-fields :is(input, select), dialog.blueprint-dialog[open] footer button",
+    "07-blueprint": "dialog.blueprint-dialog[open] .blueprint-advanced > summary, dialog.blueprint-dialog[open] .blueprint-fields :is(input, select), dialog.blueprint-dialog[open] footer button",
     "08-piano-roll": ".roll-scroll, .velocity-row, .batch",
     "09-mixer": ".track-header, .mixer-channel, .master-meter, .fx-slot, .mixer-fader",
     "10-refine": ".transcript-content > div:nth-child(n+3) .user-turn p, .transcript-content > div:nth-child(4) .activity-details summary, .transcript-content > div:nth-child(4) .project-result-bar .version-chip",
     "11-export": `${exportDialog} .export-format-buttons :is(button, select), ${vocalExportToggle}`,
     "12-ai-mix": ".mix-dialog textarea, .mix-dialog button",
-    "13-other-functions": `${otherFunctions}, ${styleGuide} strong, ${styleGuide} button`,
+    "13-other-functions": `${addToComposer}, ${otherFunctions} small, ${otherFunctions} button`,
     "14-appearance": `${themeOptions} button, ${settings} .theme-trigger, ${settings} .shortcut-settings h3`,
     "15-telemetry": `${telemetryToggle}, ${telemetry} h3, ${telemetry} p`,
   };
@@ -350,6 +352,7 @@ async function capture({ app, win, js, resizeWindow }) {
     await select("[aria-label=创作蓝图]");
     const blueprint = "dialog.blueprint-dialog[open]";
     await wait(`!!document.querySelector('${blueprint}:modal')`);
+    await select(`${blueprint} .blueprint-advanced > summary`);
     const draft = {
       style: "轻爵士室内乐", mood: "黄昏，海风渐息", key: "D 大调", meter: "4/4", bpm: "108",
       duration: "20 小节", lead: "长笛", backing: "电钢琴、吉他、贝斯", space: "短混响，近景",
@@ -363,6 +366,7 @@ async function capture({ app, win, js, resizeWindow }) {
       await input(`${blueprint} input[placeholder=${JSON.stringify(blueprintPlaceholders[key])}]`, value);
     }
     await shot("07-blueprint", `document.querySelector('${blueprint} input[role=switch]')?.checked &&
+      document.querySelector('${blueprint} .blueprint-advanced[open] > summary')?.textContent === '更多选项 · 已填 7 项' &&
       [...document.querySelectorAll('${blueprint} .blueprint-fields :is(input, select)')].every(control => control.value)`);
     await click("完成");
     const pills = "[aria-label=随消息发送的蓝图]";
@@ -421,13 +425,17 @@ async function capture({ app, win, js, resizeWindow }) {
       article.scrollTop += first.getBoundingClientRect().top - article.getBoundingClientRect().top - 15;
     })()`);
     await shot("10-refine", "document.querySelectorAll('.user-turn').length === 4 && [...document.querySelectorAll('.activity-details')].at(-1).innerText.includes('工程已保存')");
-    await wait(`!!${query(otherFunctions + ":enabled")}`);
-    assert.deepEqual(await js(`Array.from(${query(otherFunctions)}.options).slice(1).map(option => option.text)`),
+    await select(addToComposer);
+    await wait(`!!${query(otherFunctions)}`);
+    assert.deepEqual(await js(`Array.from(${query(otherFunctions)}.querySelectorAll('button:enabled'), button => button.textContent.trim())`),
       ["借鉴风格写新歌", "保留旋律换风格", "参考音频扒谱与分析", "人声录制与精修"]);
-    // The native select popup is outside capturePage. Show the selected workflow in the composer.
-    await change(otherFunctions, "restyle");
-    await shot("13-other-functions", `${query(styleGuide + " strong")}?.textContent === '保留旋律换风格' &&
+    await click("保留旋律换风格");
+    await wait(`!${query(composerTools)} && ${query(styleGuide + " strong")}?.textContent === '保留旋律换风格' &&
       ${query(styleGuide)}.innerText.includes('输入目标风格')`);
+    await select(addToComposer);
+    await shot("13-other-functions", `!!${query(otherFunctions)} && ${query(styleGuide)}?.innerText.includes('输入目标风格')`);
+    await select(addToComposer);
+    await wait(`!${query(composerTools)}`);
     await click("取消引导");
     await wait(`!${query(styleGuide)}`);
     await select("[aria-label=展开或收起编曲台]");

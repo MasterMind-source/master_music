@@ -100,13 +100,12 @@ function renderUI(desktop) {
 
 const timeline = { bpm: 120, sample_rate: 48000, numerator: 4, denominator: 4 };
 
-function renderRoll(notes) {
-  const ui = renderUI();
+function renderRoll(notes, ui = renderUI()) {
   const roll = ui.mount(ui.PianoRoll);
   const updates = [];
   return {
     updates,
-    render() {
+    render(overrides = {}) {
       const tree = roll.render({
         clip: { clip_id: "c", notes, length: 280, source_offset: 0 },
         timeline,
@@ -116,6 +115,7 @@ function renderRoll(notes) {
         submitValues: (noteId, values) => updates.push([
           { ...notes.find(note => note.note_id === noteId), ...values, action: "update" },
         ]),
+        ...overrides,
       });
       roll.flushEffects();
       return tree;
@@ -144,6 +144,78 @@ function editNumber(field, value) {
   input.valueAsNumber = value;
   return input;
 }
+
+test("timeline and piano roll share grid labels and keep separate snap settings", () => {
+  const ui = renderUI();
+  const arranger = ui.mount(ui.Arranger);
+  const props = { id: "task", generation: 0, optimization: { trigger() {} } };
+  const timelineSnap = () => find(arranger.render(props), labeled("时间线吸附"));
+  const roll = renderRoll([], ui);
+  const rollSnap = () => find(roll.render(), labeled("吸附"));
+  const options = select => Object.fromEntries(select.props.children.map(option =>
+    [option.props.value, option.props.children]));
+
+  assert.deepEqual(options(rollSnap()), {
+    1: "1/4 音符 · 1 拍", 0.5: "1/8 音符 · ½ 拍", 0.25: "1/16 音符 · ¼ 拍",
+    0.125: "1/32 音符 · ⅛ 拍", [1 / 3]: "1/8 三连音 · ⅓ 拍", [1 / 6]: "1/16 三连音 · ⅙ 拍",
+  });
+  assert.equal(options(timelineSnap()).quarter, options(rollSnap())[0.25]);
+  assert.equal(options(timelineSnap()).beat, options(rollSnap())[1]);
+  timelineSnap().props.onChange({ target: { value: "off" } });
+  assert.equal(rollSnap().props.value, 0.25);
+  rollSnap().props.onChange({ target: { value: String(1 / 3) } });
+  assert.equal(rollSnap().props.value, 1 / 3);
+  assert.equal(timelineSnap().props.value, "off");
+});
+
+test("contextual edits follow selection and quantize discards previews after selection or grid changes", () => {
+  const first = note(7, 0.18), second = note(2, 0.61);
+  const roll = renderRoll([first, second]);
+  const button = (tree, label) => find(tree, node => node.type === "button" && node.props.children === label);
+  const confirm = (tree = roll.render()) => button(tree, "确认量化");
+  const openPreview = () => button(roll.render(), "量化预览").props.onClick();
+  const pick = (row, checked) => find(find(roll.render(), table).props.children[row],
+    node => node.type === "input" && node.props.type === "checkbox").props.onChange({ target: { checked } });
+  const selectGrid = value => find(roll.render(), labeled("吸附")).props.onChange({ target: { value } });
+  const labels = ["连音", "人性化", "量化预览"];
+  const tree = roll.render();
+  for (const label of labels) assert.equal(button(tree, label), undefined);
+  toggleValues(tree, true);
+  roll.selectAll();
+  for (const label of labels) assert.ok(button(roll.render(), label));
+
+  openPreview();
+  assert.ok(confirm());
+  pick(1, false);
+  assert.equal(confirm(), undefined);
+  pick(1, true);
+  assert.equal(confirm(), undefined);
+
+  openPreview();
+  selectGrid("0.125");
+  assert.equal(confirm(), undefined);
+  selectGrid("0.25");
+  assert.equal(confirm(), undefined);
+
+  selectGrid("0.125");
+  openPreview();
+  const busyConfirm = confirm(roll.render({ busy: true }));
+  assert.equal(busyConfirm.props.disabled, true);
+  busyConfirm.props.onClick();
+  assert.deepEqual(roll.updates, []);
+  confirm().props.onClick();
+  assert.deepEqual(roll.updates, [[
+    { ...first, start: 0.125, action: "update" },
+    { ...second, start: 0.625, action: "update" },
+  ]]);
+  assert.equal(confirm(), undefined);
+
+  openPreview();
+  pick(0, false);
+  pick(1, false);
+  const cleared = roll.render();
+  for (const label of [...labels, "确认量化"]) assert.equal(button(cleared, label), undefined);
+});
 
 test("dragging after Select All updates each note in original order with the existing payload", () => {
   const notes = Array.from({ length: 2048 }, (_, index) => note(2048 - index, index / 8));

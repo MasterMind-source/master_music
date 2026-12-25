@@ -2063,11 +2063,17 @@ header span,
 
 .roll-toolbar {
   flex: none;
-  flex-wrap: wrap;
+  overflow-x: scroll;
+  scrollbar-width: thin;
+  white-space: nowrap;
   background: var(--bg-sidebar);
   border-bottom: 1px solid var(--line);
   padding: 7px 10px;
   gap: 6px;
+}
+
+.roll-toolbar > * {
+  flex: none;
 }
 
 .roll-toolbar strong {

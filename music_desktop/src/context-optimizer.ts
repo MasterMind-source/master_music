@@ -1,6 +1,5 @@
 import { scoreMetadata } from "./score-budget.ts";
-import { foldHistoricalToolMessages, isReadOnlyMusicTool, needsRecovery, normalizeBatchSteps } from "../../music_agent_core/index.ts";
-import { historicalBatchArguments } from "../../music_agent_core/packages/pi-core/src/context-optimizer.ts";
+import { foldHistoricalToolMessages, historicalBatchArguments, isReadOnlyMusicTool, needsRecovery, normalizeBatchSteps } from "../../music_agent_core/index.ts";
 import {
   compactHistory as compactChatHistory,
   estimateTokens,

@@ -533,13 +533,17 @@ export type ReferenceStem = {
 };
 export type ReferenceSkillDraft = SaveUserSkillInput & { markdown: string; bodySha256: string; listeningNote?: string };
 
-// Transient command payloads. No skill bodies, grants or confirmed skeletons cross this boundary.
+// Transient command payloads. The host retains the confirmed skeleton and reference grants.
 export type StyleRequest =
   | { action: "start"; kind: StyleFeature; text: string }
   | { action: "skeleton"; token: string; text: string }
   | { action: "confirm"; token: string }
   | { action: "useReference"; asset: ReferenceAsset }
   | { action: "cancel" };
+export type StyleSkeletonDraft = {
+  key: string;
+  sections: Array<{ name: string; chords: string }>;
+};
 export type StyleGuidance = {
   taskId: string;
   revision: number;
@@ -547,6 +551,7 @@ export type StyleGuidance = {
   kind: StyleFeature;
   phase: "style" | "skeleton" | "confirm" | "reference" | "ready" | "audition" | "inspect" | "done";
   message: string;
+  skeletonDraft?: StyleSkeletonDraft;
   asset?: ReferenceAsset;
   skillId?: string;
   protectionId?: string;

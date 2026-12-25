@@ -25,13 +25,13 @@ import type { VocalEditorCallbacks } from "./vocal-editor-model";
 import { VersionHistory, conversationLabel, projectTitle, versionError, type VersionTarget } from "./version-history";
 import { removeAuditionNotes } from "./audition-notes";
 import { SoundBrowser } from "./sound-browser";
-import type { StyleGuidance, StyleRequest, LockConflict, Track, Summary, SyncState, ChatToolEvent, LegacySkill, SkillSummary, VocalRetuneCard, VocalRetuneTarget, VocalCandidatePreviewResult } from "./desktop-types";
+import type { StyleGuidance, StyleRequest, StyleSkeletonDraft, LockConflict, Track, Summary, SyncState, ChatToolEvent, LegacySkill, SkillSummary, VocalRetuneCard, VocalRetuneTarget, VocalCandidatePreviewResult } from "./desktop-types";
 import type { ChatFailure, ChatSettlement, EditorSelection, TimelineLocation, TurnActivity, TurnSkillRef } from "./sync-types";
 import { resolveReplyStyle } from "./reply-styles";
 import { Markdown } from "./markdown";
 import { ActivityDetails, restoreActivity, type Activity } from "./turn-activity";
 import {
-  currentGuidance, styleRequestFor, canRestoreBlueprint, migrateBlueprint, restoreBlueprint, settleBlueprint, vocalRetuneDraft,
+  currentGuidance, styleRequestFor, styleSkeletonForReply, styleSkeletonSections, styleSkeletonText, canRestoreBlueprint, migrateBlueprint, restoreBlueprint, settleBlueprint, vocalRetuneDraft,
   type BlueprintSubmission, type QueuedMessage, type SavedTask, type Task,
 } from "./workspace-task";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
@@ -187,10 +187,10 @@ function vocalCandidateError(error: unknown) {
   return message.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/u, "");
 }
 
-function VocalRetuneComparison({ taskId, card, tracks, blocked, onOpen }: {
+function VocalRetuneComparison({ taskId, card, summary, blocked, onOpen }: {
   taskId: string;
   card: VocalRetuneCard;
-  tracks?: Summary["tracks"];
+  summary?: Summary;
   blocked: boolean;
   onOpen: (target: VocalRetuneTarget, card: VocalRetuneCard) => void;
 }) {
@@ -209,7 +209,7 @@ function VocalRetuneComparison({ taskId, card, tracks, blocked, onOpen }: {
   const retunedPlayer = useRef<HTMLAudioElement>(null);
   const preview = window.desktop.previewVocal;
   const { track_id, start_samples, end_samples } = target;
-  const hasBacking = tracks?.some(track => track.track_id !== track_id) ?? false;
+  const hasBacking = summary?.tracks.some(track => track.track_id !== track_id) ?? false;
   const fullMix = hasBacking && withBacking;
   useEffect(() => {
     if (!pending || !preview) return;
@@ -278,18 +278,29 @@ function VocalRetuneComparison({ taskId, card, tracks, blocked, onOpen }: {
   const status = action === "apply" ? "正在检查全曲真峰值…" : action === "discard" ? "正在放弃候选…" :
     { pending: "待采纳", accepted: "已采纳", discarded: "已放弃", expired: "候选已失效",
       rejected: "MM-MIX-TRUE-PEAK · 真峰值未通过" }[state];
+  const sampleRate = summary?.timeline.sample_rate;
+  const targetLabels = card.targets.map((item, index) => {
+    const name = summary?.tracks.find(track => track.track_id === item.track_id)?.name || item.track_id;
+    const range = sampleRate
+      ? `${(item.start_samples / sampleRate).toFixed(2)}–${(item.end_samples / sampleRate).toFixed(2)} 秒`
+      : `${item.start_samples}–${item.end_samples} 采样帧`;
+    return `片段 ${index + 1} · ${name} · ${range}`;
+  });
   return <section data-testid="vocal-retune-card" aria-label="AI 修音候选 A/B 对比卡">
     <div className="project-result-bar" role="group" aria-label="人声修音候选">
       <strong>AI 修音候选 A/B 对比卡</strong>
-      {card.targets.length > 1 && <select aria-label="修音片段" value={targetIndex} onChange={event => {
-        pause();
-        setPair(undefined);
-        setTargetIndex(Number(event.currentTarget.value));
-      }}>
-        {card.targets.map((item, index) => <option key={JSON.stringify([item.track_id, item.region_id])} value={index}>
-          片段 {index + 1}
-        </option>)}
-      </select>}
+      {card.targets.length > 1 && <div style={{ flexBasis: "100%", minWidth: 0 }}>
+        <select aria-label="修音片段" title={targetLabels[targetIndex]} style={{ maxWidth: "100%" }}
+          value={targetIndex} onChange={event => {
+            pause();
+            setPair(undefined);
+            setTargetIndex(Number(event.currentTarget.value));
+          }}>
+          {card.targets.map((item, index) => <option key={JSON.stringify([item.track_id, item.region_id])} value={index}>
+            {targetLabels[index]}
+          </option>)}
+        </select>
+      </div>}
       {pending && <>
         {hasBacking && <select aria-label="修音试听范围" value={fullMix ? "mix" : "solo"} disabled={!!action}
           onChange={event => {
@@ -385,6 +396,62 @@ function playCompletionChime() {
     });
     setTimeout(() => { void ctx.close().catch(() => {}); }, 500);
   } catch {}
+}
+
+function RestyleSkeletonEditor({ guide, disabled, onVerify, onConfirm }: {
+  guide: StyleGuidance;
+  disabled: boolean;
+  onVerify: (text: string, draft: StyleSkeletonDraft) => void;
+  onConfirm: () => void;
+}) {
+  const [draft, setDraft] = useState<StyleSkeletonDraft>(() => guide.skeletonDraft ?? {
+    key: "", sections: [{ name: "", chords: "" }],
+  });
+  const [edited, setEdited] = useState(false);
+  const [error, setError] = useState("");
+  const ranges = styleSkeletonSections(draft.sections);
+  function edit(update: Partial<StyleSkeletonDraft>) {
+    setError("");
+    setDraft({ ...draft, ...update });
+    setEdited(true);
+  }
+  function verify() {
+    let text: string;
+    try { text = styleSkeletonText(draft); }
+    catch (error) { setError((error as Error).message); return; }
+    onVerify(text, draft);
+  }
+  function editRow(index: number, update: Partial<StyleSkeletonDraft["sections"][number]>) {
+    edit({ sections: draft.sections.map((row, i) => i === index ? { ...row, ...update } : row) });
+  }
+  return <fieldset disabled={disabled} style={{ flexBasis: "100%", minWidth: 0 }} onKeyDown={event => {
+    if (event.key === "Enter" && event.target instanceof HTMLInputElement) event.preventDefault();
+  }}>
+    <legend>核对骨架 · 修订 {guide.revision}</legend>
+    <label>调性 <input aria-label="骨架调性" size={4} placeholder="C" value={draft.key}
+      onChange={event => edit({ key: event.target.value })}/></label>
+    <small> 每小节一个和弦，用空格分隔。也可在输入栏发送「骨架 …」。</small>
+    <div style={{ display: "grid", gap: 4, maxHeight: "8rem", overflowY: "auto", marginBlock: 4 }}>
+      {draft.sections.map((row, i) => <div key={i} style={{ display: "grid", gap: 4,
+        gridTemplateColumns: "minmax(0, 1fr) minmax(0, 2fr) auto auto", alignItems: "center" }}>
+        <input aria-label={`第 ${i + 1} 段名称`} placeholder="段落名称" value={row.name}
+          onChange={event => editRow(i, { name: event.target.value })}/>
+        <input aria-label={`第 ${i + 1} 段和弦`} placeholder="和弦" value={row.chords}
+          onChange={event => editRow(i, { chords: event.target.value })}/>
+        <output aria-label={`第 ${i + 1} 段小节`}>{ranges[i].chords.length ?
+          `${ranges[i].start_bar + 1}–${ranges[i].end_bar}` : "—"}</output>
+        <button type="button" aria-label={`删除第 ${i + 1} 段`} disabled={draft.sections.length === 1}
+          onClick={() => edit({ sections: draft.sections.filter((_, index) => index !== i) })}>删除</button>
+      </div>)}
+    </div>
+    <button type="button" onClick={() => edit({ sections: [...draft.sections, { name: "", chords: "" }] })}>添加段落</button>{" "}
+    <button type="button" disabled={!edited && guide.phase === "confirm"}
+      onClick={verify}>核对段落</button>{" "}
+    {error && <small role="alert">{error}</small>}
+    {guide.phase === "confirm" && <button type="button" disabled={edited} onClick={onConfirm}>
+      确认骨架，保存保护版本并重编
+    </button>}
+  </fieldset>;
 }
 
 function App() {
@@ -561,6 +628,7 @@ function App() {
   }
   const [blueprintTask, setBlueprintTask] = useState<string>();
   const blueprintTrigger = useRef<HTMLButtonElement>(null);
+  const composerToolsTrigger = useRef<HTMLButtonElement>(null);
   function closeBlueprint() {
     setBlueprintTask(undefined);
     requestAnimationFrame(() => {
@@ -1255,7 +1323,7 @@ function App() {
     if (styleState && currentRevision !== undefined && !styleGuide) cancelStyle();
   }, [styleState, currentRevision, styleDisabled]);
 
-  function guideStyle(request: StyleRequest, message: string, clearDraft = false) {
+  function guideStyle(request: StyleRequest, message: string, clearDraft = false, submittedDraft?: StyleSkeletonDraft) {
     if (styleDisabled || locked || turns.current.has(task.id) || detachedTurn || task.queue?.length) {
       guide("请在可编辑模式下等当前任务完成，再开始创作引导。");
       return;
@@ -1265,7 +1333,7 @@ function App() {
     guide("");
     scrollToBottom();
     void runTurn(task, { key: crypto.randomUUID(), style: replyStyle, text: message,
-      preferences: { creationMode } }, clearDraft, request);
+      preferences: { creationMode } }, clearDraft, request, undefined, submittedDraft);
   }
   function useReference(asset: NonNullable<StyleGuidance["asset"]>) {
     setDock(undefined);
@@ -1471,6 +1539,7 @@ function App() {
     clearDraft: boolean,
     request?: StyleRequest,
     referenceAction?: string,
+    submittedDraft?: StyleSkeletonDraft,
   ) {
     const { id } = thread;
     const visit = styleVisit.current;
@@ -1536,7 +1605,8 @@ function App() {
           if (activeId.current === id && visit === styleVisit.current && result.taskId === id) {
             const brief = explicitStyleIntent(message) === "imitate" ? message
               : styleGuide?.kind === "imitate" && result.kind === "imitate" ? styleState?.brief : undefined;
-            setStyleState(result.phase === "done" ? undefined : { ...result, brief });
+            const skeletonDraft = styleSkeletonForReply(result, submittedDraft);
+            setStyleState(result.phase === "done" ? undefined : { ...result, brief, skeletonDraft });
             if (result.skillId) void window.desktop.skills.list(id).then(list => {
               if (activeId.current === id && visit === styleVisit.current) setSkills(list);
             }).catch(() => {});
@@ -2625,7 +2695,7 @@ function App() {
                         {!live && !!task.replies?.[i] && <Markdown text={task.replies[i]} />}
                       </div>
                       {!live && vocalCard && <VocalRetuneComparison key={vocalCard.txn_id}
-                        taskId={task.id} card={vocalCard} tracks={activeSummary?.tracks} blocked={blocked || locked}
+                        taskId={task.id} card={vocalCard} summary={activeSummary} blocked={blocked || locked}
                         onOpen={openVocalCandidateEditor} />}
                       {!live && turnActivity?.projectResult && (() => {
                         const result = turnActivity.projectResult;
@@ -2813,16 +2883,10 @@ function App() {
               {styleGuide && !styleBusy && <>
                 <strong>{styleFeatures[styleGuide.kind]}</strong>
                 {styleGuide.phase === "style" && <small>输入目标风格，如「爵士摇摆」</small>}
-                {styleGuide.phase === "skeleton" && <small>按上方示例填写调性、段落和和弦</small>}
-                {styleGuide.phase === "confirm" && <>
-                  <details><summary>核对骨架 · 修订 {styleGuide.revision}</summary>
-                    <div style={{whiteSpace:"pre-wrap", maxHeight:"8rem", overflow:"auto"}}>{styleGuide.message}</div>
-                  </details>
-                  <button type="button" disabled={willQueue || !!sync?.pendingMix} onClick={() =>
-                    guideStyle({ action: "confirm", token: styleGuide.token }, "/restyle 确认骨架并原位重编")}>
-                    确认骨架，保存保护版本并重编
-                  </button>
-                </>}
+                {styleGuide.kind === "restyle" && (styleGuide.phase === "skeleton" || styleGuide.phase === "confirm") &&
+                  <RestyleSkeletonEditor key={styleGuide.token} guide={styleGuide} disabled={locked || willQueue || !!sync?.pendingMix}
+                    onVerify={(text, draft) => guideStyle({ action: "skeleton", token: styleGuide.token, text }, text, false, draft)}
+                    onConfirm={() => guideStyle({ action: "confirm", token: styleGuide.token }, "/restyle 确认骨架并原位重编")}/>}
                 {styleGuide.phase === "reference" && <>
                   <button type="button" onClick={e => openReference(e.currentTarget)}>选择参考曲并分析</button>
                   {styleGuide.asset && <button type="button" disabled={willQueue}
@@ -3009,21 +3073,38 @@ function App() {
                 aria-haspopup="dialog" aria-label="创作蓝图" onClick={() => setBlueprintTask(task.id)}>
                 <Icon name="layers" size={16}/><span>蓝图</span>
               </button>
-              <button type="button" popoverTarget="composer-tools" className="composer-plus" aria-label="添加到对话" title="添加到对话"><Icon name="plus"/></button>
+              <button ref={composerToolsTrigger} type="button" popoverTarget="composer-tools" className="composer-plus"
+                aria-label="添加到对话" title="添加到对话"><Icon name="plus"/></button>
               <div id="composer-tools" popover="auto" className="composer-tools"
-                onClick={e=>{if((e.target as HTMLElement).closest("button"))e.currentTarget.hidePopover()}}>
-              <button
-                type="button"
-                aria-label="打开参考曲"
-                title="打开参考曲"
-                onClick={() => {
-                  const trigger = document.querySelector<HTMLElement>(".composer-plus");
-                  if (trigger) openReference(trigger);
-                }}
-              >
-                <Icon name="sound"/>参考曲
-              </button><button type="button" onClick={()=>modelSettings.current?.open("skills")}><Icon name="layers"/>管理创作技能</button>
-              <button type="button" onClick={()=>modelSettings.current?.open("sounds")}><Icon name="sound"/>音源库</button></div>
+                onClick={event => {
+                  if ((event.target as Element).closest("button")) event.currentTarget.hidePopover();
+                }}>
+                <button type="button" aria-label="打开参考曲" title="打开参考曲" onClick={() => {
+                  if (composerToolsTrigger.current) openReference(composerToolsTrigger.current);
+                }}><Icon name="sound"/>参考曲</button>
+                <div role="group" aria-labelledby="composer-other-functions" style={{ display: "grid" }}>
+                  <small id="composer-other-functions" style={{ padding: "6px 7px 0" }}>其他功能</small>
+                  {(Object.keys(styleFeatures) as StyleFeature[]).map(kind => <button type="button" key={kind}
+                    disabled={styleDisabled || locked || willQueue} onClick={() => {
+                      if (task.vocalTask) patch({ vocalTask: undefined });
+                      guideStyle({ action: "start", kind, text: "" }, "/" + kind);
+                      if (kind === "transcribe" && composerToolsTrigger.current) openReference(composerToolsTrigger.current);
+                      else focusComposer();
+                    }}>{styleFeatures[kind]}</button>)}
+                  {task.vocalTask
+                    ? <button type="button" disabled={styleDisabled || locked || willQueue}
+                      onClick={() => patch({ vocalTask: undefined })}>取消人声录制与精修</button>
+                    : <button type="button" disabled={styleDisabled || locked || willQueue} onClick={() => {
+                      cancelStyle();
+                      patch(vocalRetuneDraft(task.draft));
+                      guide("可在音频轨录音，或双击人声片段打开修音画布。");
+                      openStudio();
+                      if (!compact) focusComposer();
+                    }}>{vocalRetuneOption.label}</button>}
+                </div>
+                <button type="button" onClick={() => modelSettings.current?.open("skills")}><Icon name="layers"/>管理创作技能</button>
+                <button type="button" onClick={() => modelSettings.current?.open("sounds")}><Icon name="sound"/>音源库</button>
+              </div>
               <label className="assistant-mode" data-mode={task.chatMode ?? "edit"}>
                 <Icon name="shield" size={14}/>
                 <span aria-hidden="true">{task.chatMode === "ask" ? "仅提供建议" : "可编辑工程"}</span>
@@ -3045,34 +3126,10 @@ function App() {
                   <option value="guided">引导追问</option>
                 </select>
               </label>
-              <label className="assistant-mode">
-                <span aria-hidden="true">{task.vocalTask ? vocalRetuneOption.label : "其他功能"}</span><Icon name="down" size={11}/>
-                <select aria-label="其他功能" value={task.vocalTask ?? ""} disabled={styleDisabled || locked || willQueue}
-                  onChange={event => {
-                    const option = event.currentTarget.value;
-                    if (!option) {
-                      patch({ vocalTask: undefined });
-                      return;
-                    }
-                    if (option === vocalRetuneOption.id) {
-                      cancelStyle();
-                      patch(vocalRetuneDraft(task.draft));
-                      guide("可在音频轨录音，或双击人声片段打开修音画布。");
-                      openStudio();
-                      if (!compact) focusComposer();
-                      return;
-                    }
-                    const kind = option as StyleFeature;
-                    if (task.vocalTask) patch({ vocalTask: undefined });
-                    guideStyle({ action: "start", kind, text: "" }, "/" + kind);
-                    if (kind === "transcribe") openReference(event.currentTarget);
-                    else focusComposer();
-                  }}>
-                  <option hidden={!task.vocalTask} disabled={!task.vocalTask} value="">其他功能</option>
-                  {Object.entries(styleFeatures).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
-                  <option value={vocalRetuneOption.id}>{vocalRetuneOption.label}</option>
-                </select>
-              </label>
+              {task.vocalTask && <button type="button" className="assistant-mode" popoverTarget="composer-tools"
+                aria-label={`已选功能：${vocalRetuneOption.label}`}>
+                <Icon name="sound" size={14}/>{vocalRetuneOption.label}
+              </button>}
               <SkillPopover
                 skills={skills}
                 onToggleProjectPin={async (skillId, pinned) => {
