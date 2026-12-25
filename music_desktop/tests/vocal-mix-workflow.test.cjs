@@ -44,9 +44,11 @@ function vocalWav() {
   return wav;
 }
 
-async function diskSnapshot(directory) {
+async function diskSnapshot(directory, projectLock) {
   const entries = await fs.readdir(directory, { recursive: true, withFileTypes: true });
-  return Object.fromEntries(await Promise.all(entries.map(async entry => {
+  // The native session holds a mandatory lock on this sidecar on Windows.
+  const snapshotEntries = entries.filter(entry => !entry.isFile() || path.join(entry.parentPath, entry.name) !== projectLock);
+  return Object.fromEntries(await Promise.all(snapshotEntries.map(async entry => {
     const file = path.join(entry.parentPath, entry.name);
     const value = entry.isDirectory() ? null : entry.isSymbolicLink() ? await fs.readlink(file) : hash(await fs.readFile(file));
     return [path.relative(directory, file), value];
@@ -124,7 +126,9 @@ test("vocal and backing mix previews, rejects before publish, publishes a safe e
   await fs.writeFile(path.join(destination, "existing.txt"), "Keep this export directory entry intact.\n");
   task = await openTask(root, runtime, process.execPath);
   const ref = await fs.readFile(path.join(root, "desktop-project-ref"), "utf8");
-  const project = path.join(root, ref, "project.mproj.json");
+  const projectDir = path.join(root, ref);
+  const project = path.join(projectDir, "project.mproj.json");
+  const projectLock = path.join(path.dirname(projectDir), `.${path.basename(projectDir)}.headless_engine.lock`);
   const exportCancelDir = path.join(root, ".tmp", "export-cancel");
   await fs.mkdir(exportCancelDir, { recursive: true, mode: 0o700 });
   const previewParent = await fs.realpath(tmpdir());
@@ -141,7 +145,7 @@ test("vocal and backing mix previews, rejects before publish, publishes a safe e
   }
   async function snapshot() {
     return {
-      live: await task.summary(), history: await task.listVersions(), disk: await diskSnapshot(root),
+      live: await task.summary(), history: await task.listVersions(), disk: await diskSnapshot(root, projectLock),
       target: await diskSnapshot(destination),
     };
   }
