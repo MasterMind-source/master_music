@@ -72,7 +72,7 @@ Windows、DEB 和 RPM 安装包未签名，macOS 版没有 Developer ID 签名�
 
 ## 从源码启动
 
-准备 **Node.js 24+ 与 npm、Rust stable 与 Cargo**，以及平台编译工具。多格式转码和参考音频分析需要 FFmpeg、FFprobe。Linux 桌面运行需要图形环境。以下命令在仓库根目录执行，使用 Make，终端工作台和离线回归脚本还需要 Bash。
+准备 **Node.js 24+ 与 npm、Rust stable 与 Cargo，以及支持 C++17 的平台工具链**。引擎构建脚本 `music_engine/build.rs` 使用 C++17 编译随源码附带的 WORLD，组件采用 Modified BSD 许可证。多格式转码和参考音频分析需要 FFmpeg、FFprobe。Linux 桌面运行需要图形环境。以下命令在仓库根目录执行，使用 Make，终端工作台和离线回归脚本还需要 Bash。
 
 ```sh
 make setup

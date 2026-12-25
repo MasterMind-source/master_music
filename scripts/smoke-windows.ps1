@@ -130,7 +130,7 @@ try {
         Assert-Projects ($before | Where-Object {
             $_.Path -like '*.mproj.json' -or !$_.Path.StartsWith($seed.profile + '\', [StringComparison]::OrdinalIgnoreCase)
         })
-        Write-Host 'PASS: v0.2.2-beta to v0.2.4 preserved, reopened and rendered Schema 1.0 and 2.0 projects.'
+        Write-Host "PASS: Upgrade from v0.2.2-beta to v$($package.Version) preserved, reopened and rendered Schema 1.0 and 2.0 projects."
         Invoke-DesktopChecks
     } else {
         Install-MasterMusicWindowsPackage $package $InstallDirectory
