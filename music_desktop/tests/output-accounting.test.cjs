@@ -1,10 +1,8 @@
 const assert = require("node:assert/strict");
-const { mkdtemp, rm } = require("node:fs/promises");
-const { createServer } = require("node:http");
-const { tmpdir } = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
-const { answer, fault, invokeTool, wireText } = require("./fixtures/model-response.cjs");
+const { answer, fault, invokeTool, listenModel, wireText } = require("./fixtures/model-response.cjs");
+const tempDirectory = require("./fixtures/temp-directory.cjs");
 
 function chunk(delta, finish_reason = null) {
   return { choices: [{ index: 0, delta, finish_reason }] };
@@ -141,10 +139,9 @@ const exportCode = `return call(${JSON.stringify(exportTool)}, ${JSON.stringify(
 
 async function exportChat(t, replies, invoke) {
   const { createDesktopChat } = await import("../src/chat-service.ts");
-  const root = await mkdtemp(path.join(tmpdir(), "music-export-dedup-"));
   const resources = path.resolve(__dirname, "../build/runtime");
   const receipts = new Map();
-  const server = createServer(async (req, res) => {
+  const baseUrl = await listenModel(t, async (req, res) => {
     try {
       const chunks = [];
       for await (const data of req) chunks.push(data);
@@ -158,15 +155,13 @@ async function exportChat(t, replies, invoke) {
       res.destroy(error);
     }
   });
+  const root = await tempDirectory("music-export-dedup-");
   let chat;
   t.after(async () => {
-    await chat?.close();
-    server.closeAllConnections();
-    await new Promise(resolve => server.close(resolve));
-    await rm(root, { recursive: true, force: true });
+    try { await chat?.close(); }
+    finally { await tempDirectory.remove(root); }
   });
-  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-  const config = { modelId: "test", baseUrl: `http://127.0.0.1:${server.address().port}/v1`, apiKey: "fixture" };
+  const config = { modelId: "test", baseUrl, apiKey: "fixture" };
   return {
     async reopen(snapshot) {
       await chat?.close();

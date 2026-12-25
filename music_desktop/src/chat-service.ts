@@ -199,7 +199,7 @@ function normalTools(ptc?: boolean) {
 }
 
 function startAgentWorker(resources: string, runtime: string, home: string) {
-  return fork(path.join(resources, "pi-worker.mjs"), [], {
+  const child = fork(path.join(resources, "pi-worker.mjs"), [], {
     execPath: runtime,
     execArgv: [],
     cwd: home,
@@ -222,6 +222,22 @@ function startAgentWorker(resources: string, runtime: string, home: string) {
       ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
     },
   });
+  // Windows locks the worker's cwd until exit. Register before the first
+  // message: a parent-initiated IPC disconnect can suppress close in Node 24.
+  const exited = new Promise<void>(resolve => {
+    child.once("exit", () => resolve());
+    child.once("error", () => {
+      if (child.pid === undefined) resolve(); // Failed to spawn.
+    });
+  });
+  return {
+    child,
+    async close() {
+      if (child.connected) child.disconnect();
+      const force = setTimeout(() => child.kill("SIGKILL"), 1000);
+      try { await exited; } finally { clearTimeout(force); }
+    },
+  };
 }
 
 const mixTools = new Set(["music_inspect", "music_mix", "music_batch"]);
@@ -357,13 +373,9 @@ export async function refineWithAgent(
   const home = path.join(root, "pi-home");
   await mkdir(home, { recursive: true, mode: 0o700 });
   cancel.throwIfAborted();
-  const child = startAgentWorker(resources, runtime, home);
+  const { child, close } = startAgentWorker(resources, runtime, home);
   const budget = new ExecutionBudgetTracker().start();
   const signal = AbortSignal.any([cancel, budget.signal]);
-  const closed = new Promise<void>((resolve) => {
-    child.once("exit", () => resolve());
-    child.once("error", () => resolve());
-  });
   let input = 0,
     output = 0,
     busy = false;
@@ -452,10 +464,7 @@ export async function refineWithAgent(
   } finally {
     signal.removeEventListener("abort", stop);
     budget.dispose();
-    if (child.connected) child.disconnect();
-    const kill = setTimeout(stop, 1000);
-    await closed;
-    clearTimeout(kill);
+    await close();
     const remaining = activeRefinements.get(root)! - 1;
     if (remaining) activeRefinements.set(root, remaining);
     else activeRefinements.delete(root);
@@ -884,7 +893,7 @@ export async function createDesktopChat(
     let manualEdits: ManualEdit[] = [];
     let turnSnapshot: ReturnType<typeof projectSnapshot> | undefined;
     let lastAnchors: ContextAnchors;
-    let worker: ChildProcess | undefined;
+    let worker: ReturnType<typeof startAgentWorker> | undefined;
     let partial = "";
     const settlements: ToolSettlement[] = [];
     let workerStarted = false;
@@ -1025,8 +1034,8 @@ export async function createDesktopChat(
           onSyncChange?.();
           worker = startAgentWorker(resources, runtime, home);
           workerStarted = true;
-          recordStage("worker-started", { child: worker.pid, revision: state.revision });
-          terminal = await receiveWorker(worker, state, projectGeneration, {
+          recordStage("worker-started", { child: worker.child.pid, revision: state.revision });
+          terminal = await receiveWorker(worker.child, state, projectGeneration, {
             type: "prompt", creationMode: turn.creationMode, timing: timing || !!process.env.MUSIC_LIFECYCLE_LOG, readOnly: options.readOnly,
             text,
             replyStyle,
@@ -1054,12 +1063,7 @@ export async function createDesktopChat(
               },
             };
       } finally {
-        if (worker?.connected) worker.disconnect();
-        if (worker && worker.exitCode === null && worker.signalCode === null) {
-          const child = worker;
-          const force = setTimeout(() => child.kill("SIGKILL"), 1000);
-          child.once("close", () => clearTimeout(force));
-        }
+        await worker?.close();
       }
     }
     budget.dispose();

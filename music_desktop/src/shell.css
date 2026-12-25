@@ -1090,6 +1090,13 @@
 .blueprint-dialog .blueprint-fields {
   margin:0;padding:12px 16px 16px;max-height:min(62dvh,470px);border:0;overscroll-behavior:contain;
 }
+.blueprint-dialog form > .blueprint-fields {
+  /* Leave room for the focus ring and fractional row heights at either edge. */
+  scroll-padding-block:6px;
+}
+.blueprint-advanced > .blueprint-fields {
+  max-height:none;padding:8px 0 0;overflow:visible;
+}
 .export-dialog .export-actions {display:grid;gap:12px;padding:12px 16px}
 .export-dialog section + section {border-top:1px solid var(--line);padding-top:10px}
 .export-dialog section h3 {font-size:13px;font-weight:600;margin-bottom:6px}

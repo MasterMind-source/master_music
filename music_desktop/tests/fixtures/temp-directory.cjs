@@ -1,4 +1,4 @@
-const { mkdtemp, realpath } = require("node:fs/promises");
+const { mkdtemp, realpath, rm } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 
@@ -7,3 +7,6 @@ const { join } = require("node:path");
 module.exports = async function tempDirectory(prefix) {
   return mkdtemp(join(await realpath(tmpdir()), prefix));
 };
+
+module.exports.remove = directory =>
+  rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });

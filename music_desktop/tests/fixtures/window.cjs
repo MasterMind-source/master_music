@@ -3219,7 +3219,8 @@ app.once("browser-window-created", (_event, win) => {
         await selectBlueprint("调式", "多利亚");
         await editValue(`[...document.querySelectorAll('${blueprint} label')].find(e => e.textContent.includes('主奏乐器')).querySelector('input')`, "大提琴");
 
-        const layout = await js(`(() => {
+        const layout = await js(`(async () => {
+          await document.fonts.ready;
           const dialog = document.querySelector('${blueprint}'), fields = dialog.querySelector('.blueprint-fields');
           const rect = el => el.getBoundingClientRect();
           const hit = el => {
@@ -3231,14 +3232,21 @@ app.once("browser-window-created", (_event, win) => {
           const centered = Math.abs(box.left + box.right - innerWidth) <= 2 &&
             Math.abs(box.top + box.bottom - innerHeight) <= 2;
           const controls = [...fields.querySelectorAll('input, select')];
-          const reachable = controls.every(el => {
-            el.scrollIntoView({block:'nearest'});
+          const unreachable = [];
+          for (const el of controls) {
+            el.scrollIntoView({block:'nearest', behavior:'instant'});
+            await new Promise(resolve => requestAnimationFrame(resolve));
             const r = rect(el), clip = rect(fields);
-            return r.top >= clip.top && r.bottom <= clip.bottom && r.left >= clip.left && r.right <= clip.right && hit(el);
-          });
+            const visible = r.top >= clip.top && r.bottom <= clip.bottom && r.left >= clip.left && r.right <= clip.right;
+            const clickable = hit(el);
+            if (!visible || !clickable) unreachable.push({
+              field: el.getAttribute('aria-label') || el.placeholder, clickable,
+              rect: r.toJSON(), clip: clip.toJSON(), scrollTop: fields.scrollTop,
+            });
+          }
           const composer = rect(document.querySelector('.submit-turn'));
           return {
-            centered, reachable,
+            centered, unreachable,
             rows: fields.querySelectorAll(':scope > label, details[open] label, details[open] .blueprint-field-group').length,
             contained: box.left >= 0 && box.right <= innerWidth && box.top >= 0 && box.bottom <= innerHeight &&
               fields.clientWidth >= fields.scrollWidth && fields.clientHeight <= innerHeight * 0.62,
@@ -3247,7 +3255,7 @@ app.once("browser-window-created", (_event, win) => {
               composer.x + composer.width/2, composer.y + composer.height/2)),
           };
         })()`);
-        assert.deepEqual(layout, { centered: true, reachable: true, rows: 11, contained: true, footer: true, modal: true });
+        assert.deepEqual(layout, { centered: true, unreachable: [], rows: 11, contained: true, footer: true, modal: true });
         await screenshot("desktop-blueprint-820x600.png");
         await gesture(".blueprint-advanced label:last-child input", 12, 10, 0, 0);
         await wait("document.activeElement.matches('.blueprint-advanced label:last-child input')");

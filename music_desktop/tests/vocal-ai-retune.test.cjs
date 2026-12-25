@@ -1,11 +1,9 @@
 const assert = require("node:assert/strict");
 const { createHash, randomUUID } = require("node:crypto");
-const { once } = require("node:events");
 const fs = require("node:fs/promises");
-const { createServer } = require("node:http");
 const path = require("node:path");
 const test = require("node:test");
-const { answer, fault, invokeTool, wireText } = require("./fixtures/model-response.cjs");
+const { answer, fault, invokeTool, listenModel, wireText } = require("./fixtures/model-response.cjs");
 const tempDirectory = require("./fixtures/temp-directory.cjs");
 
 const runtime = path.resolve(__dirname, "../build/runtime");
@@ -55,7 +53,7 @@ async function openFixture(t) {
   t.after(async () => {
     media.clear();
     try { await task?.close(); }
-    finally { await fs.rm(parent, { recursive: true, force: true, maxRetries: 3 }); }
+    finally { await tempDirectory.remove(parent); }
   });
   task = await openTask(root, runtime, process.execPath);
   const ref = await fs.readFile(path.join(root, "desktop-project-ref"), "utf8");
@@ -65,7 +63,7 @@ async function openFixture(t) {
 
 async function localModel(t) {
   let turn;
-  const server = createServer(async (req, res) => {
+  const baseUrl = await listenModel(t, async (req, res) => {
     try {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
@@ -82,14 +80,8 @@ async function localModel(t) {
       fault(res, 400, { message: "Invalid retune fixture request" });
     }
   });
-  server.listen(0, "127.0.0.1");
-  t.after(() => {
-    server.closeAllConnections();
-    return new Promise(resolve => server.close(resolve));
-  });
-  await once(server, "listening");
   const config = {
-    protocol: "openai-completions", baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+    protocol: "openai-completions", baseUrl,
     modelId: "vocal-retune-test", ptc: false,
   };
   return async (task, text, options, steps = []) => {
@@ -186,7 +178,7 @@ test("vocal guidance preserves all 20 official skill hashes and the 2055-byte ca
   const { skillReleases, verifiedSkills } = await import("../scripts/skill-resources.mjs");
   const { createSkillStore, createTurnSkills } = await import("../../music_agent_core/packages/pi-core/src/skills.ts");
   const root = await tempDirectory("vocal-retune-skills-");
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  t.after(() => tempDirectory.remove(root));
   const directory = path.resolve(__dirname, "../../music_agent_core/skills");
   const pins = skillReleases["0.2.5"];
   assert.equal(sha256(JSON.stringify(pins, Object.keys(pins).sort())),
@@ -212,8 +204,8 @@ test("the unified vocal workspace entry injects VOCAL_GUIDANCE into the worker's
     draft: vocalRetuneOption.prompt, vocalTask: "vocal-retune", chatMode: "edit",
   });
   assert.ok(VOCAL_GUIDANCE.includes("music_analyze(mode=vocal_notes"));
-  const { task } = await openFixture(t);
   const chat = await localModel(t);
+  const { task } = await openFixture(t);
   const text = "请检查当前片段。";
   const neutral = await chat(task, text, {});
   assert.ok(!neutral.systemPrompt.includes(VOCAL_GUIDANCE));
@@ -231,9 +223,9 @@ test("the unified vocal workspace entry injects VOCAL_GUIDANCE into the worker's
 
 test("a pure MIDI pitch request leaves normal MIDI writes enabled", { timeout: 60_000 }, async t => {
   const { VOCAL_GUIDANCE } = await import("../../music_agent_core/packages/music-domain/src/composition-guidance.ts");
+  const chat = await localModel(t);
   const { task } = await openFixture(t);
   const { addedTrack: track_id } = await task.add("Piano", "gm.piano");
-  const chat = await localModel(t);
   const turn = await chat(task, "纯 MIDI，只调整音高，不做人声修音。", {}, [
     ["music_arrange", () => ({ action: "edit_midi", track_id,
       notes: [{ start: 0, pitch: 64, length: 1, velocity: 80 }] })],
@@ -247,16 +239,20 @@ test("a pure MIDI pitch request leaves normal MIDI writes enabled", { timeout: 6
 test("an unpublished vocal drop clears the draft but keeps ordinary writes isolated for the rest of the turn",
   { timeout: 30_000 }, async t => {
   const { createDesktopChat } = await import("../src/chat-service.ts");
-  const root = await tempDirectory("vocal-drop-");
-  t.after(() => fs.rm(root, { recursive: true, force: true }));
   const chat = await localModel(t);
+  const root = await tempDirectory("vocal-drop-");
+  let desktop;
+  t.after(async () => {
+    try { await desktop?.close(); }
+    finally { await tempDirectory.remove(root); }
+  });
   const revision = 4, source_sha256 = "a".repeat(64);
   const target = { track_id: "voice", region_id: "take" };
   const patch = () => ({ action: "vocal_patch", ...target, expected_revision: revision, operation_id: randomUUID(),
     expected_source_sha256: source_sha256, patch: { op: "set", note_overrides: [
       { start_frame: 100, end_frame: 400, pitch_shift_cents: 25 },
     ] } });
-  let desktop, current, candidateRevision, dropBeforePublish = false, liveCalls = 0;
+  let current, candidateRevision, dropBeforePublish = false, liveCalls = 0;
   const begun = [], staged = [], aborted = [];
   function drop(id) {
     assert.equal(id, current);
@@ -379,10 +375,10 @@ test("lead bar lock permits only proven disjoint vocal edits through staging and
 
 test("AI retune stages a vocal-only candidate, auditions it, and leaves publication to Accept or Discard",
   { timeout: 180_000 }, async t => {
+  const chat = await localModel(t);
   const { task, parent, project, media } = await openFixture(t);
   const { describeError } = await import("../src/error-codes.ts");
   const { vocalRetuneDraft } = await import("../src/workspace-task.ts");
-  const chat = await localModel(t);
   const source = path.join(parent, "synthesized-vocal.wav");
   const wav = vocalWav();
   const sourceSha256 = sha256(wav);

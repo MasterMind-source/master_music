@@ -93,7 +93,7 @@ export function BlueprintModal({ initial, enabled, save, close }: {
         {blueprintBasicFieldKeys.map(renderField)}
         <details className="blueprint-advanced" style={{ gridColumn: "1 / -1" }}>
           <summary style={{ cursor: "pointer" }}>更多选项 · 已填 {advancedCount} 项</summary>
-          <fieldset className="blueprint-fields" style={{ maxHeight: "none", padding: "8px 0 0" }}>
+          <fieldset className="blueprint-fields">
             <legend className="sr-only">蓝图更多选项</legend>
             {blueprintAdvancedFieldKeys.map(renderField)}
           </fieldset>

@@ -1,3 +1,20 @@
+const { once } = require("node:events");
+const { createServer } = require("node:http");
+
+// Start before registering task/directory cleanup. Node runs after hooks in
+// registration order and skips the remaining hooks if one throws.
+async function listenModel(t, handler) {
+  const server = createServer(handler);
+  t.after(() => new Promise(resolve => {
+    server.close(resolve);
+    server.closeAllConnections();
+  }));
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  server.unref();
+  return `http://127.0.0.1:${server.address().port}/v1`;
+}
+
 function stream(res) {
   res.writeHead(200, { "content-type": "text/event-stream" });
   return {
@@ -46,4 +63,4 @@ const wireText = message => typeof message.content === "string"
   ? message.content
   : (message.content?.map(part => part.text ?? "").join("") ?? "");
 
-module.exports = { wireText, stream, answer, invokeTool, fault };
+module.exports = { wireText, stream, answer, invokeTool, fault, listenModel };
