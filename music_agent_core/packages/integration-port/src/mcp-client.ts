@@ -267,10 +267,17 @@ export class StdioMcpClient {
       try { process.kill(-child.pid, "SIGKILL"); } catch { /* group already gone */ }
     } else if (child.pid && alive()) {
       const killer = spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore", timeout: 1000 });
-      killer.on("error", () => child.kill("SIGKILL"));
+      killer.on("error", () => { if (alive()) child.kill("SIGKILL"); });
+      killer.unref();
     }
     await wait(1200);
     if (alive()) child.kill("SIGKILL");
+    // exit is independent of EOF on the three pipes. No pending RPC can
+    // consume more data after disconnect, even if a descendant holds a pipe.
+    child.stdin.destroy();
+    child.stdout.destroy();
+    child.stderr.destroy();
+    child.unref();
   }
 
   private notify(method: string, params: Record<string, unknown>): void {

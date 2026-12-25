@@ -169,19 +169,20 @@ async function run(expression) {
     ],
     { cwd: profile, stdio: "ignore", env },
   );
-  const ended = once(proc, "exit");
+  await once(proc, "spawn");
   let ws;
   try {
     let page;
-    for (let i = 0; i < 200 && !page; i++) {
-      if (proc.exitCode !== null)
+    const startup = AbortSignal.timeout(30000);
+    for (let i = 0; i < 200 && !page && !startup.aborted; i++) {
+      if (proc.exitCode !== null || proc.signalCode !== null)
         throw Error("Application exited before renderer connected");
       try {
         const [port] = (
           await readFile(path.join(profile, "DevToolsActivePort"), "utf8")
         ).split("\n");
         const pages = await (
-          await fetch("http://127.0.0.1:" + port + "/json/list")
+          await fetch("http://127.0.0.1:" + port + "/json/list", { signal: startup })
         ).json();
         page = pages.find(
           (p) => p.type === "page" && p.url.startsWith("file:"),
@@ -191,7 +192,7 @@ async function run(expression) {
     }
     assert.ok(page, "No local renderer");
     ws = new WebSocket(page.webSocketDebuggerUrl);
-    await once(ws, "open");
+    await once(ws, "open", { signal: AbortSignal.timeout(15000) });
     let seq = 0;
     const send = (method, params = {}) =>
       new Promise((resolve, reject) => {
@@ -236,12 +237,16 @@ async function run(expression) {
     return result.result.value;
   } finally {
     ws?.close();
-    proc.kill("SIGTERM");
-    const timer = setTimeout(() => proc.kill("SIGKILL"), 5000);
-    try {
-      await ended;
-    } finally {
-      clearTimeout(timer);
+    if (proc.exitCode === null && proc.signalCode === null) {
+      const ended = once(proc, "exit", { signal: AbortSignal.timeout(10000) });
+      const timer = setTimeout(() => proc.kill("SIGKILL"), 5000).unref();
+      try {
+        proc.kill("SIGTERM");
+        await ended;
+      } finally {
+        clearTimeout(timer);
+        proc.unref();
+      }
     }
     for (let i = 0; i < 50 && (await workers()).length; i++) await delay(100);
     assert.deepEqual(

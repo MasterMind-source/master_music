@@ -375,8 +375,27 @@ test("lead bar lock permits only proven disjoint vocal edits through staging and
 
 test("AI retune stages a vocal-only candidate, auditions it, and leaves publication to Accept or Discard",
   { timeout: 180_000 }, async t => {
+  const processes = require("node:diagnostics_channel").channel("child_process");
+  const children = [];
+  const capture = ({ process }) => children.push(process);
+  processes.subscribe(capture);
+  t.signal.addEventListener("abort", () => processes.unsubscribe(capture), { once: true });
   const chat = await localModel(t);
   const { task, parent, project, media } = await openFixture(t);
+  // Run after both fixture cleanups. An unref alone must not hide a leaked worker.
+  t.after(() => {
+    const snapshot = process.platform === "win32" ? "music-engine.exe" : "music-engine";
+    for (const script of ["pi-worker.mjs", "mcp.mjs", snapshot]) {
+      const workers = children.filter(child => child.spawnargs.includes(path.join(runtime, script)));
+      assert.ok(workers.length, script);
+      for (const child of workers) {
+        assert.ok(child.exitCode !== null || child.signalCode !== null, `${script} still running`);
+        assert.ok(!child.connected, `${script} IPC still open`);
+        assert.ok(child.stdio.every(pipe => !pipe || pipe.destroyed), `${script} pipe still open`);
+      }
+      t.diagnostic(`${script} exited with pipes released: ${workers.length}`);
+    }
+  });
   const { describeError } = await import("../src/error-codes.ts");
   const { vocalRetuneDraft } = await import("../src/workspace-task.ts");
   const source = path.join(parent, "synthesized-vocal.wav");

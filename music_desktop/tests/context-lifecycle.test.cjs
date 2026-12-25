@@ -1,12 +1,11 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { createServer } = require("node:http");
 const { createHash, randomUUID } = require("node:crypto");
 const { readFileSync } = require("node:fs");
 const { copyFile, mkdtemp, mkdir, readFile, realpath, rm, writeFile } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const path = require("node:path");
-const { wireText, stream, answer, invokeTool, fault } = require("./fixtures/model-response.cjs");
+const { wireText, stream, answer, invokeTool, fault, listenModel } = require("./fixtures/model-response.cjs");
 
 const resources = path.resolve(__dirname, "../build/runtime");
 const contextManager = () => import("../src/context-manager.ts");
@@ -82,7 +81,7 @@ function historyTurns(count, large = false) {
 
 async function modelServer(t, handle) {
   const requests = [];
-  const server = createServer(async (req, res) => {
+  const baseUrl = await listenModel(t, async (req, res) => {
     try {
       const chunks = [];
       for await (const chunk of req) chunks.push(chunk);
@@ -98,16 +97,11 @@ async function modelServer(t, handle) {
       res.destroy(error);
     }
   });
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  t.after(() => {
-    server.closeAllConnections();
-    return new Promise((resolve) => server.close(resolve));
-  });
   return {
     requests,
     config: {
       modelId: "test",
-      baseUrl: "http://127.0.0.1:" + server.address().port + "/v1",
+      baseUrl,
       apiKey: "fixture-token",
     },
   };
@@ -3892,6 +3886,44 @@ test("score history folding keeps revision, window, cursor and error when an old
   const reduced = parse(shortenToolResult(history[1], 90));
   assert.equal(reduced.error_code, "partial");
   assert.deepEqual(reduced.score_ref, { revision: 3, window: score(3).window, next_page: 6 });
+});
+
+test("refinement releases IPC and stderr even when kill never produces exit or close", async t => {
+  const { refineWithAgent } = await import("../src/chat-service.ts");
+  const childProcess = require("node:child_process");
+  const { syncBuiltinESMExports } = require("node:module");
+  const { EventEmitter } = require("node:events");
+  const { PassThrough } = require("node:stream");
+  const root = await temp(t);
+  const events = [];
+  const child = Object.assign(new EventEmitter(), {
+    pid: 123, exitCode: null, signalCode: null, connected: true,
+    stderr: new PassThrough(),
+    channel: { unref() { events.push("ipc-unref"); } },
+    send() { queueMicrotask(() => this.emit("message", { type: "done" })); },
+    disconnect() { this.connected = false; events.push("disconnect"); },
+    kill(signal) { events.push(signal); return false; },
+    unref() { events.push("unref"); },
+  });
+  t.mock.method(childProcess, "fork", () => child);
+  syncBuiltinESMExports();
+  // A real stuck process keeps the loop alive. The fake needs a referenced watchdog.
+  let watchdog;
+  try {
+    await Promise.race([
+      refineWithAgent(root, resources, process.execPath, { modelId: "test" }, { revision: 1 },
+        anchors, "混音", t.signal, async () => assert.fail("unexpected tool")),
+      new Promise((_, reject) => {
+        watchdog = setTimeout(() => reject(Error("worker teardown did not finish")), 5000);
+      }),
+    ]);
+    assert.deepEqual(events, ["ipc-unref", "disconnect", "SIGKILL", "unref"]);
+    assert.ok(child.stderr.destroyed);
+  } finally {
+    clearTimeout(watchdog);
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
 });
 
 test("listening and mix refinement resolves only user skill mentions and loads locally", async t => {

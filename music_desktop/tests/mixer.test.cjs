@@ -2,9 +2,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
-const { once } = require("node:events");
-const { createServer } = require("node:http");
-const { answer, invokeTool } = require("./fixtures/model-response.cjs");
+const { answer, invokeTool, listenModel } = require("./fixtures/model-response.cjs");
 const tempDirectory = require("./fixtures/temp-directory.cjs");
 const runtime = path.resolve(__dirname, "../build/runtime");
 
@@ -19,8 +17,8 @@ async function fixture(t, legacy = false) {
   }
   const task = await openTask(root, runtime, process.execPath);
   t.after(async () => {
-    await task.close();
-    await fs.rm(root, { recursive: true, force: true });
+    try { await task.close(); }
+    finally { await tempDirectory.remove(root); }
   });
   const project = path.join(root, await fs.readFile(path.join(root, "desktop-project-ref"), "utf8"), "project.mproj.json");
   const disk = async () => JSON.parse(await fs.readFile(project, "utf8"));
@@ -101,7 +99,7 @@ test("dedicated mix worker rejects non-mix tools and nested writes, gates true p
   const history = () => fs.readFile(path.join(root, "desktop-chat.json")).catch(e => { if (e.code !== "ENOENT") throw e; });
   const frozen = await history();
   let requests, steps;
-  const server = createServer(async (req, res) => {
+  const baseUrl = await listenModel(t, async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks));
@@ -110,10 +108,7 @@ test("dedicated mix worker rejects non-mix tools and nested writes, gates true p
     if (next) invokeTool(res, "step-" + requests.length, ...next);
     else answer(res, "完成");
   });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  t.after(() => { server.closeAllConnections(); server.close(); });
-  const config = { protocol: "openai-completions", baseUrl: "http://127.0.0.1:" + server.address().port + "/v1", modelId: "mix-test" };
+  const config = { protocol: "openai-completions", baseUrl, modelId: "mix-test" };
   const media = new (require("../dist/media.js").PreviewMedia)();
   t.after(() => media.clear());
   const run = (...calls) => {
@@ -300,7 +295,7 @@ test("mix preflight cancels before staging, keeps roles and memory private, and 
       /mix-meter-|pending-project-group/.test(file)), []);
   };
   let requests = [], steps = [], reply = "为了留出瞬态空间，降低鼓组输入增益。";
-  const server = createServer(async (req, res) => {
+  const baseUrl = await listenModel(t, async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     requests.push(JSON.parse(Buffer.concat(chunks)));
@@ -308,10 +303,7 @@ test("mix preflight cancels before staging, keeps roles and memory private, and 
     if (next) invokeTool(res, "op-" + requests.length, ...next);
     else answer(res, reply);
   });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  t.after(() => { server.closeAllConnections(); server.close(); });
-  const config = { protocol: "openai-completions", baseUrl: "http://127.0.0.1:" + server.address().port + "/v1",
+  const config = { protocol: "openai-completions", baseUrl,
     modelId: "mix-test", ptc: true, skills: [{ name: skill, body: "legacy-secret" }] };
   const run = (calls = [], signal = AbortSignal.timeout(60000)) => {
     requests = [];
@@ -441,17 +433,14 @@ test("mix publication freezes on receipt failure without rewriting invariants an
   const original = await fs.readFile(memory, "utf8");
   const modified = (await fs.stat(memory, { bigint: true })).mtimeNs;
   let calls = 0;
-  const server = createServer(async (req, res) => {
+  const baseUrl = await listenModel(t, async (req, res) => {
     for await (const _ of req) { /* consume request */ }
     if (calls++ === 0) invokeTool(res, "gain", "music_mix", { action: "update", track_id, volume_db: -8 });
     else answer(res, "降低推子，让出空间。");
   });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  t.after(() => { server.closeAllConnections(); server.close(); });
   const receipt = path.join(root, ".mix-commit.json");
   await fs.mkdir(receipt);
-  const config = { protocol: "openai-completions", baseUrl: "http://127.0.0.1:" + server.address().port + "/v1",
+  const config = { protocol: "openai-completions", baseUrl,
     modelId: "mix-recovery" };
   await assert.rejects(task.applyMix(await task.optimizeMix(config, "调整电平", state.revision, AbortSignal.timeout(60000))), /recovery_required/);
   assert.equal(task.getSyncState().diskReopenRequired, true);
@@ -645,7 +634,7 @@ test("chat exposes measured headroom and final WAV, MP3, FLAC and AAC are indepe
   const { addedTrack: piano } = await task.add("钢琴", "gm.piano");
   await task.appendNote(piano, 62, 0, 1, 72, (await task.summary()).revision);
   const requests = [];
-  const server = createServer(async (req, res) => {
+  const baseUrl = await listenModel(t, async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     requests.push(JSON.parse(Buffer.concat(chunks)));
@@ -653,10 +642,7 @@ test("chat exposes measured headroom and final WAV, MP3, FLAC and AAC are indepe
       master: { gain_db: 6 }, tracks: [{ track_id, mix: { gain_db: 6 } }] });
     else answer(res, "已调整。");
   });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  t.after(() => { server.closeAllConnections(); server.close(); });
-  const config = { protocol: "openai-completions", baseUrl: "http://127.0.0.1:" + server.address().port + "/v1", modelId: "mix-test" };
+  const config = { protocol: "openai-completions", baseUrl, modelId: "mix-test" };
   const deltas = [];
   const reply = await task.chat("调整音轨和主输出的增益", config, s => deltas.push(s));
   assert.match(reply, /真峰值.*dBTP.*未自动衰减/);

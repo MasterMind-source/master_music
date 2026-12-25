@@ -199,7 +199,7 @@ function normalTools(ptc?: boolean) {
 }
 
 function startAgentWorker(resources: string, runtime: string, home: string) {
-  const child = fork(path.join(resources, "pi-worker.mjs"), [], {
+  return fork(path.join(resources, "pi-worker.mjs"), [], {
     execPath: runtime,
     execArgv: [],
     cwd: home,
@@ -222,22 +222,39 @@ function startAgentWorker(resources: string, runtime: string, home: string) {
       ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
     },
   });
-  // Windows locks the worker's cwd until exit. Register before the first
-  // message: a parent-initiated IPC disconnect can suppress close in Node 24.
-  const exited = new Promise<void>(resolve => {
-    child.once("exit", () => resolve());
-    child.once("error", () => {
-      if (child.pid === undefined) resolve(); // Failed to spawn.
+}
+
+// Windows keeps the cwd locked until exit. Neither a kill request nor an IPC
+// disconnect guarantees an exit notification, and close can wait on pipes.
+async function stopWorker(child: ChildProcess) {
+  const alive = () => child.pid !== undefined && child.exitCode === null && child.signalCode === null;
+  child.channel?.unref();
+  if (child.connected) child.disconnect();
+  if (alive()) {
+    await new Promise<void>(resolve => {
+      const finish = () => {
+        clearTimeout(force);
+        clearTimeout(deadline);
+        child.off("exit", finish);
+        child.off("close", finish);
+        resolve();
+      };
+      const force = setTimeout(() => {
+        if (!alive()) return;
+        try { child.kill("SIGKILL"); }
+        catch { lifecycle("agent-worker", "kill-failed", { child: child.pid }); }
+      }, 1000).unref();
+      const deadline = setTimeout(() => {
+        lifecycle("agent-worker", "stop-timeout", { child: child.pid });
+        finish();
+      }, 2000).unref();
+      child.once("exit", finish);
+      child.once("close", finish);
     });
-  });
-  return {
-    child,
-    async close() {
-      if (child.connected) child.disconnect();
-      const force = setTimeout(() => child.kill("SIGKILL"), 1000);
-      try { await exited; } finally { clearTimeout(force); }
-    },
-  };
+  }
+  // stdin and stdout are ignored at fork. Only stderr is a parent-owned pipe.
+  child.stderr?.destroy();
+  child.unref();
 }
 
 const mixTools = new Set(["music_inspect", "music_mix", "music_batch"]);
@@ -373,7 +390,7 @@ export async function refineWithAgent(
   const home = path.join(root, "pi-home");
   await mkdir(home, { recursive: true, mode: 0o700 });
   cancel.throwIfAborted();
-  const { child, close } = startAgentWorker(resources, runtime, home);
+  const child = startAgentWorker(resources, runtime, home);
   const budget = new ExecutionBudgetTracker().start();
   const signal = AbortSignal.any([cancel, budget.signal]);
   let input = 0,
@@ -381,10 +398,11 @@ export async function refineWithAgent(
     busy = false;
   let reason = "";
   let reminded = false;
-  const stop = () => child.kill("SIGKILL");
+  let stop!: () => void;
   activeRefinements.set(root, (activeRefinements.get(root) ?? 0) + 1);
   try {
     await new Promise<void>((resolve, reject) => {
+      stop = () => reject(signal.reason);
       signal.addEventListener("abort", stop, { once: true });
       child.once("error", reject);
       child.once("exit", () => reject(signal.reason ?? Error("refine_worker_exited")));
@@ -464,7 +482,7 @@ export async function refineWithAgent(
   } finally {
     signal.removeEventListener("abort", stop);
     budget.dispose();
-    await close();
+    await stopWorker(child);
     const remaining = activeRefinements.get(root)! - 1;
     if (remaining) activeRefinements.set(root, remaining);
     else activeRefinements.delete(root);
@@ -893,7 +911,7 @@ export async function createDesktopChat(
     let manualEdits: ManualEdit[] = [];
     let turnSnapshot: ReturnType<typeof projectSnapshot> | undefined;
     let lastAnchors: ContextAnchors;
-    let worker: ReturnType<typeof startAgentWorker> | undefined;
+    let worker: ChildProcess | undefined;
     let partial = "";
     const settlements: ToolSettlement[] = [];
     let workerStarted = false;
@@ -1034,8 +1052,8 @@ export async function createDesktopChat(
           onSyncChange?.();
           worker = startAgentWorker(resources, runtime, home);
           workerStarted = true;
-          recordStage("worker-started", { child: worker.child.pid, revision: state.revision });
-          terminal = await receiveWorker(worker.child, state, projectGeneration, {
+          recordStage("worker-started", { child: worker.pid, revision: state.revision });
+          terminal = await receiveWorker(worker, state, projectGeneration, {
             type: "prompt", creationMode: turn.creationMode, timing: timing || !!process.env.MUSIC_LIFECYCLE_LOG, readOnly: options.readOnly,
             text,
             replyStyle,
@@ -1063,7 +1081,7 @@ export async function createDesktopChat(
               },
             };
       } finally {
-        await worker?.close();
+        if (worker) await stopWorker(worker);
       }
     }
     budget.dispose();
@@ -1396,7 +1414,6 @@ export async function createDesktopChat(
       let meteredInput = 0, meteredOutput = 0;
       const pendingCorrections = new Map<number, { text: string; resolve(): void; reject(error: Error): void }>();
       let cancelTimer: ReturnType<typeof setTimeout> | undefined;
-      let killTimer: ReturnType<typeof setTimeout> | undefined;
       let inFlight: Promise<void> | undefined;
       child.stderr?.setEncoding("utf8").on("data", (chunk: string) => {
         stderr = (stderr + chunk).slice(-4096);
@@ -1409,6 +1426,7 @@ export async function createDesktopChat(
           for (const item of pendingCorrections.values()) item.reject(Error("回合已结束，纠正未送达"));
           pendingCorrections.clear();
           clearTimeout(cancelTimer);
+          budget.signal.removeEventListener("abort", stopForBudget);
           resolve(value);
         }
         function stopForBudget() {
@@ -1442,8 +1460,7 @@ export async function createDesktopChat(
           recordStage("worker-error", { child: child.pid, code: error.code });
           exited(error.code);
         });
-        child.once("close", (code, signal) => {
-          clearTimeout(killTimer);
+        child.once("exit", (code, signal) => {
           recordStage("worker-closed", { child: child.pid, code, signal, revision, inFlight: !!inFlight });
           exited(signal ?? code);
         });
@@ -1461,10 +1478,9 @@ export async function createDesktopChat(
           budget.cancel();
           programAbort?.abort();
           recordStage("cancel-requested", { child: child.pid, revision, inFlight: !!inFlight });
-          cancelTimer = setTimeout(() => {
-            child.kill("SIGTERM");
-            killTimer = setTimeout(() => child.kill("SIGKILL"), 500);
-          }, 1500);
+          // Let the worker acknowledge cancellation, then enter bounded teardown
+          // even if it cannot send a terminal message. Receipts still settle below.
+          cancelTimer = setTimeout(() => finish({ type: "aborted" }), 1500).unref();
         };
         child.on("message", (raw) => {
           if (settled || typeof raw !== "object" || !raw) return;

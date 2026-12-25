@@ -1,13 +1,11 @@
 const assert = require("node:assert/strict");
 const { createHash, randomUUID } = require("node:crypto");
-const { once } = require("node:events");
 const fs = require("node:fs/promises");
-const { createServer } = require("node:http");
 const Module = require("node:module");
 const path = require("node:path");
 const test = require("node:test");
 const { pathToFileURL } = require("node:url");
-const { answer, invokeTool } = require("./fixtures/model-response.cjs");
+const { answer, invokeTool, listenModel } = require("./fixtures/model-response.cjs");
 const tempDirectory = require("./fixtures/temp-directory.cjs");
 
 const runtime = path.resolve(__dirname, "../build/runtime");
@@ -337,7 +335,7 @@ test("IPC cancels candidate analysis and late preview audio without changing the
 
 async function mixModel(t) {
   let proposed = false;
-  const server = createServer((req, res) => {
+  const baseUrl = await listenModel(t, (req, res) => {
     req.once("end", () => {
       if (proposed) {
         answer(res, "已调整主输出。");
@@ -348,10 +346,7 @@ async function mixModel(t) {
     });
     req.resume();
   });
-  server.listen(0, "127.0.0.1");
-  t.after(() => { server.closeAllConnections(); server.close(); });
-  await once(server, "listening");
-  return { protocol: "openai-completions", baseUrl: `http://127.0.0.1:${server.address().port}/v1`, modelId: "vocal-isolation-test" };
+  return { protocol: "openai-completions", baseUrl, modelId: "vocal-isolation-test" };
 }
 
 test("previewMix accepts a mix-only draft and its media slots stay independent of vocal auditions",

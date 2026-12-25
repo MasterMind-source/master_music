@@ -1,15 +1,13 @@
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
 const { createHash, randomUUID } = require("node:crypto");
-const { once } = require("node:events");
 const fs = require("node:fs/promises");
-const { createServer } = require("node:http");
 const { syncBuiltinESMExports } = require("node:module");
 const { tmpdir } = require("node:os");
 const path = require("node:path");
 const { createInterface } = require("node:readline");
 const test = require("node:test");
-const { answer, invokeTool, wireText } = require("./fixtures/model-response.cjs");
+const { answer, invokeTool, listenModel, wireText } = require("./fixtures/model-response.cjs");
 const tempDirectory = require("./fixtures/temp-directory.cjs");
 
 const runtime = path.resolve(__dirname, "../build/runtime");
@@ -69,7 +67,7 @@ function measureFloatWav(wav, TruePeakMeter) {
 
 async function model(t) {
   let calls, requests;
-  const server = createServer(async (req, res) => {
+  const baseUrl = await listenModel(t, async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const request = JSON.parse(Buffer.concat(chunks));
@@ -78,11 +76,8 @@ async function model(t) {
     if (call) invokeTool(res, `call-${requests.length}`, ...call);
     else answer(res, "已核对音量平衡。");
   });
-  server.listen(0, "127.0.0.1");
-  t.after(() => { server.closeAllConnections(); server.close(); });
-  await once(server, "listening");
   return {
-    config: { protocol: "openai-completions", baseUrl: `http://127.0.0.1:${server.address().port}/v1`, modelId: "vocal-mix-test" },
+    config: { protocol: "openai-completions", baseUrl, modelId: "vocal-mix-test" },
     plan(steps) { calls = steps; requests = []; },
     get requests() { return requests; },
     receipt(index) {
@@ -443,10 +438,19 @@ test("native mixOnly transactions reject notes, pitch and non-mix edits in a nes
   const responses = lines[Symbol.asyncIterator]();
   t.after(async () => {
     lines.close();
-    child.stdin.end();
-    child.kill();
-    await closed;
-    await fs.rm(root, { recursive: true, force: true, maxRetries: 3 });
+    child.stdin.destroy();
+    child.stdout.destroy();
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    let deadline;
+    try {
+      await Promise.race([closed, new Promise((_, reject) => {
+        deadline = setTimeout(() => reject(Error("Native mix engine failed to close")), 2000).unref();
+      })]);
+    } finally {
+      clearTimeout(deadline);
+      child.unref();
+      await tempDirectory.remove(root);
+    }
   });
   async function request(op, fields = {}) {
     const request_id = randomUUID();

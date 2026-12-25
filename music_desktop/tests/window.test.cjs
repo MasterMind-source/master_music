@@ -8,13 +8,13 @@ for (const [name, scenario] of [
   ["workbench opens isolated, switches panels and tasks, resizes and closes", "workbench"],
   ["Offline example opens and plays both ways, lock guidance only fills a draft, top bar rename supports undo and redo", "offline-example"],
   ["Batch 8 desktop controls, recovery, redacted export and background cancellation", "batch8"],
-]) test(name, async () => {
+]) test(name, async t => {
   const profile = await mkdtemp(path.join(await realpath(os.tmpdir()), "music-window-"));
   const virtual = process.platform === "linux" && !process.env.DISPLAY;
   const electron = require("electron");
   const fixture = path.join(__dirname, "fixtures/window.cjs");
   try {
-    await promisify(execFile)(
+    const { stdout } = await promisify(execFile)(
       virtual ? "xvfb-run" : electron,
       virtual
         ? [
@@ -33,6 +33,8 @@ for (const [name, scenario] of [
         env: { ...process.env, DESKTOP_TEST_SCENARIO: scenario, DESKTOP_TEST_PROFILE: profile, MASTER_MUSIC_SKILLS_DIR: path.join(profile, "skills") },
       },
     );
+    const layout = stdout.split(/\r?\n/).find(line => line.startsWith("Blueprint at maximum scroll"));
+    if (layout) t.diagnostic(layout);
   } finally {
     await rm(profile, { recursive: true, force: true, maxRetries: 3 });
   }

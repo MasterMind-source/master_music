@@ -3244,9 +3244,12 @@ app.once("browser-window-created", (_event, win) => {
               rect: r.toJSON(), clip: clip.toJSON(), scrollTop: fields.scrollTop,
             });
           }
+          fields.scrollTop = fields.scrollHeight;
+          await new Promise(resolve => requestAnimationFrame(resolve));
+          const bottomGap = rect(fields).bottom - rect(controls.at(-1)).bottom;
           const composer = rect(document.querySelector('.submit-turn'));
           return {
-            centered, unreachable,
+            centered, unreachable, bottomGap, scrollRange: fields.scrollHeight - fields.clientHeight,
             rows: fields.querySelectorAll(':scope > label, details[open] label, details[open] .blueprint-field-group').length,
             contained: box.left >= 0 && box.right <= innerWidth && box.top >= 0 && box.bottom <= innerHeight &&
               fields.clientWidth >= fields.scrollWidth && fields.clientHeight <= innerHeight * 0.62,
@@ -3255,7 +3258,10 @@ app.once("browser-window-created", (_event, win) => {
               composer.x + composer.width/2, composer.y + composer.height/2)),
           };
         })()`);
-        assert.deepEqual(layout, { centered: true, unreachable: [], rows: 11, contained: true, footer: true, modal: true });
+        const { bottomGap, scrollRange, ...geometry } = layout;
+        assert.deepEqual(geometry, { centered: true, unreachable: [], rows: 11, contained: true, footer: true, modal: true });
+        assert.ok(bottomGap >= 6, JSON.stringify({ bottomGap, scrollRange }));
+        console.log("Blueprint at maximum scroll", { bottomGap, scrollRange });
         await screenshot("desktop-blueprint-820x600.png");
         await gesture(".blueprint-advanced label:last-child input", 12, 10, 0, 0);
         await wait("document.activeElement.matches('.blueprint-advanced label:last-child input')");

@@ -2945,8 +2945,12 @@ export function Arranger({
   function closeMidi() {
     void discardMidiRequest().catch(cause => { if (alive.current) setError(midiImportError(cause)); });
     setMidiDraft(undefined);
-    restoreMidiFocus();
   }
+  // A frame requested during import can run before React removes the modal,
+  // while the toolbar is still inert. Restore focus after the DOM commit.
+  useLayoutEffect(() => {
+    if (!midiDraft && midiTrigger.current) restoreMidiFocus();
+  }, [midiDraft]);
   async function midiImported(result: MidiImportResult) {
     await refresh().catch(cause => { if (alive.current) setError(midiImportError(cause)); });
     if (!alive.current) return;

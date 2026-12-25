@@ -1262,7 +1262,7 @@ export class EngineAdapter {
   async close(): Promise<void> {
     if (this.closed) return;
     try {
-      if (this.proc && this.proc.exitCode === null) {
+      if (this.proc && this.proc.exitCode === null && this.proc.signalCode === null) {
         const result = await this.raw('shutdown', {}, { timeoutMs: 5000 });
         if (result.status === 'succeeded') {
           let deadline: NodeJS.Timeout | undefined;
@@ -1293,12 +1293,29 @@ export class EngineAdapter {
   }
 
   private async stopProcess(): Promise<void> {
+    const proc = this.proc;
+    if (!proc) return;
     this.rl?.close();
-    if (this.proc && this.proc.exitCode === null && this.proc.signalCode === null) {
-      engineLifecycle('engine-stop', { child: this.proc.pid, signal: 'SIGKILL' });
-      this.proc.kill('SIGKILL');
+    if (proc.pid !== undefined && proc.exitCode === null && proc.signalCode === null) {
+      engineLifecycle('engine-stop', { child: proc.pid, signal: 'SIGKILL' });
+      proc.kill('SIGKILL');
     }
-    await this.processFinished;
+    proc.stdin.destroy();
+    proc.stdout.destroy();
+    proc.stderr.destroy();
+    // Recovery must never start a second writer without confirmed shutdown.
+    let deadline: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([this.processFinished, new Promise<never>((_, reject) => {
+        deadline = setTimeout(() => {
+          engineLifecycle('engine-stop-timeout', { child: proc.pid });
+          proc.unref();
+          reject(new Error('Engine shutdown timed out'));
+        }, 2000).unref();
+      })]);
+    } finally {
+      clearTimeout(deadline);
+    }
     this.proc = undefined;
   }
 }

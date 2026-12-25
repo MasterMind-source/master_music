@@ -227,14 +227,17 @@ jobs:
           Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:LOCALAPPDATA -ErrorAction SilentlyContinue
       - name: Build Windows and require 10A with zero critical skips
         if: runner.os == 'Windows'
+        timeout-minutes: 45
         shell: pwsh
         env:
           HME_FLUIDR3_GM_SF2: ${{ runner.temp }}/desktop-gm/FluidR3_GM.sf2
         run: |
           ./scripts/setup.ps1 -CheckCxx
           ./scripts/setup.ps1 -Package -NoDownload
+          Write-Host 'Starting Windows 10A checks'
           ./scripts/test-windows.ps1 -Prepared
           (Resolve-Path -LiteralPath 'music_desktop/build/runtime/decoders').Path >> $env:GITHUB_PATH
+          Write-Host 'Starting Windows installation, smoke, reinstall and uninstall'
           ./scripts/smoke-windows.ps1 -InstallDirectory "$env:RUNNER_TEMP\Master Music 安装验证" -VerifyUninstall
       - name: Check C++17 and prepare macOS desktop
         if: runner.os == 'macOS'
@@ -253,6 +256,7 @@ jobs:
         run: npm --prefix music_desktop test
       - name: Test the remaining native desktop suite (Windows non-10A tests)
         if: runner.os == 'Windows'
+        timeout-minutes: 45
         shell: pwsh
         env:
           HME_FLUIDR3_GM_SF2: ${{ runner.temp }}/desktop-gm/FluidR3_GM.sf2
