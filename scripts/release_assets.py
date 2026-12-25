@@ -15,7 +15,7 @@ import time
 from urllib.request import urlopen
 from zipfile import ZipFile
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 TAG = f"v{VERSION}"
 TAG_REF = f"refs/tags/{TAG}"
 PREVIEW_SHA256 = "ca0900ffce099be910f7f135d324e2d77a04547d50b2470ac04b159450a74e34"
@@ -32,19 +32,18 @@ UPLOAD = Path("upload")
 NOTES = f"""Master Music {TAG}
 
 ### 更新亮点
-- **人声录制与非破坏剪辑**　跟随伴奏录制多遍，试听后选一遍入轨。可直接导入 WAV、FLAC，也可通过 FFmpeg 导入 MP3、M4A、OGG 和 AIFF。在波形上裁剪、滑移、调整片段增益和交叉淡化，保留原始音频。
-- **手动与 AI 修音**　在独立人声编辑器（VocalEditor）中调整音高和时序。经典 DSP 在本机完成处理，pYIN 分析基频，TD-PSOLA 实时预听，WORLD 渲染精修结果。AI 修音候选支持独听人声或带伴奏做 A/B 对比，确认后再应用。
-- **人声清理与混音**　用纯 Rust 降噪和去齿音处理底噪与齿音。先平衡干声与伴奏的电平，再按需用均衡、压缩、侧链和混响改善清晰度与空间感。AI 纯混音只调整混音参数和路由。
-- **四种交付音频**　可一次导出所需的完整母带、纯伴奏、插入效果前的干声和含混音效果的湿声人声分轨。所有选中的音频通过包含自然尾音的真峰检查后，与交付清单一起写入新目录。
-- **桌面体验与操作手册**　更新无边框窗口体验，模型设置分别显示用户配置的输出上限和本次请求实际发送的上限。重写图文操作手册，按任务直接给出入口和步骤。
-- **自愿开启使用统计**　遥测默认关闭，可在设置中主动开启，采集范围不含音频和本地文件路径。
+- **创作输入与蓝图**　将次要功能收进输入栏的「＋」菜单。蓝图默认显示四项常用设置，折叠高级选项时保留已填内容。
+- **编曲与钢琴卷帘**　换风格时可直接编辑预填的段落与和弦，小节范围随和弦数更新。钢琴卷帘在选中音符后显示连奏、人性化和量化操作。
+- **人声精修**　多片段修音候选按音轨名称和时间范围标识，人声编辑器显示候选理由和带伴奏试听提示。
+- **图文手册**　更新蓝图、换风格、钢琴卷帘和修音操作步骤及截图。
 
 ---
 
 Windows Setup is unsigned. macOS has no Developer ID signature or notarization
 (an ad-hoc signature is not publisher authentication). DEB and RPM are unsigned.
 Verify package integrity against SHA256SUMS.txt. Windows bundles GPLv3 FFmpeg
-and FFprobe separately from the LGPL engine. See docs/PACKAGE_SOURCES.md."""
+and FFprobe separately from the LGPL engine. See the
+[package sources guide](https://github.com/MasterMind-source/master_music/blob/{TAG}/docs/PACKAGE_SOURCES.md)."""
 
 
 def require(ok, reason):

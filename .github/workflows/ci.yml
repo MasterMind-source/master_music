@@ -109,7 +109,7 @@ jobs:
           npm --prefix music_desktop run resources
           xvfb-run -a -s "-screen 0 1600x1000x24" npm --prefix music_desktop test
           npm --prefix music_desktop run make
-          package=music_desktop/out/make/deb/x64/master-music-desktop_0.3.0_amd64.deb
+          package=music_desktop/out/make/deb/x64/master-music-desktop_0.3.1_amd64.deb
           dpkg-deb -x "$package" "$RUNNER_TEMP/desktop-package"
           executable=$(find "$RUNNER_TEMP/desktop-package/usr/lib" -type f -name master-music-desktop -print -quit)
           test -x "$executable"
@@ -117,7 +117,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: stage-debian
-          path: music_desktop/out/make/deb/x64/master-music-desktop_0.3.0_amd64.deb
+          path: music_desktop/out/make/deb/x64/master-music-desktop_0.3.1_amd64.deb
           if-no-files-found: error
           compression-level: 0
           overwrite: true
@@ -162,7 +162,7 @@ jobs:
           export HME_FLUIDR3_GM_SF2="$PWD/gm/FluidR3_GM.sf2"
           npm run setup -- --desktop-only --no-download
           npm --prefix music_desktop run make
-          package=music_desktop/out/make/rpm/x86_64/master-music-desktop-0.3.0-1.fc43.x86_64.rpm
+          package=music_desktop/out/make/rpm/x86_64/master-music-desktop-0.3.1-1.fc43.x86_64.rpm
           rpm -K --nosignature "$package"
           rpm_files=$(rpm -qpl "$package")
           for asset in music-engine WORLD-LICENSE.txt runtime-manifest.json; do
@@ -171,7 +171,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: stage-fedora
-          path: music_desktop/out/make/rpm/x86_64/master-music-desktop-0.3.0-1.fc43.x86_64.rpm
+          path: music_desktop/out/make/rpm/x86_64/master-music-desktop-0.3.1-1.fc43.x86_64.rpm
           if-no-files-found: error
           compression-level: 0
           overwrite: true
@@ -280,13 +280,13 @@ jobs:
           HME_FLUIDR3_GM_SF2: ${{ runner.temp }}/desktop-gm/FluidR3_GM.sf2
         run: |
           npm --prefix music_desktop run make
-          ditto -x -k music_desktop/out/make/zip/darwin/arm64/Master-Music-0.3.0-macos-arm64.zip "$RUNNER_TEMP/音乐 test"
+          ditto -x -k music_desktop/out/make/zip/darwin/arm64/Master-Music-0.3.1-macos-arm64.zip "$RUNNER_TEMP/音乐 test"
           npm --prefix music_desktop run smoke:installed -- "$RUNNER_TEMP/音乐 test/Master Music.app/Contents/MacOS/master-music-desktop"
       - uses: actions/upload-artifact@v4
         if: runner.os == 'macOS'
         with:
           name: stage-macos
-          path: music_desktop/out/make/zip/darwin/arm64/Master-Music-0.3.0-macos-arm64.zip
+          path: music_desktop/out/make/zip/darwin/arm64/Master-Music-0.3.1-macos-arm64.zip
           if-no-files-found: error
           compression-level: 0
           overwrite: true
@@ -296,7 +296,7 @@ jobs:
         with:
           name: stage-windows
           path: |
-            music_desktop/out/make/windows/x64/Master-Music-0.3.0-win-x64-Setup.exe
+            music_desktop/out/make/windows/x64/Master-Music-0.3.1-win-x64-Setup.exe
             music_desktop/out/make/windows/x64/windows-manifest.json
           if-no-files-found: error
           compression-level: 0

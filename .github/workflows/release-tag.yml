@@ -3,14 +3,14 @@ name: Auto-publish Release from CI
 on:
   push:
     tags:
-      - 'v0.3.0'
+      - 'v0.3.1'
 
 permissions:
   contents: read
   actions: read
 
 concurrency:
-  group: master-music-v0.3.0
+  group: master-music-v0.3.1
   cancel-in-progress: false
 
 jobs:
