@@ -8,7 +8,7 @@ import type { CapabilityPort, CapabilityRequest, CapabilityResponse } from "../p
 import { activeArrangerOf, discoverArrangers, FullSongOrchestrator, GENERIC_ARRANGER, GenericArrangementStrategy, resolveArrangementStrategy } from "../packages/music-domain/src/full-song-orchestrator.ts";
 import { activeGlueRoles, MusicInvariantsMemory } from "../packages/music-domain/src/music-memory.ts";
 import { canAuditSections } from "../packages/music-domain/src/section-planner.ts";
-import { compactToolPayload, foldHistoricalToolMessages } from "../packages/pi-core/src/context-optimizer.ts";
+import { compactToolPayload, foldHistoricalToolMessages, projectCompletedToolTurns, type CoreContextMessage } from "../packages/pi-core/src/context-optimizer.ts";
 import { createPiMusicInteractiveSession } from "../packages/pi-core/src/music-tui-runtime.ts";
 import { buildFullSongContextGuidance, checkLockedScopeViolation, createMusicToolExecutor, isReadOnlyMusicTool, V2_MUSIC_TOOL_NAMES, v2ToolSchemas } from "../packages/pi-core/src/v2-tools-contract.ts";
 import { TaskEventLog } from "../packages/runtime-core/src/event-log.ts";
@@ -515,6 +515,52 @@ test("A15 historical delegation retains its section and scope and form audit ret
   assert.equal(messages[3], reply);
   const audit = { lead_checks: [{ code: "lead_no_breathing_phrases", thresholds: { run: 4 } }], thresholds_used: { energy: 0.2 } };
   assert.deepEqual(compactToolPayload("music_analyze", audit), audit);
+});
+
+test("A15 duplicate exploration reads need matching confirmed revision, cursor, project context and result", () => {
+  const receipt = { status: "succeeded", session_id: "project", revision: 7, revision_confirmed: true,
+    mode: "midi", snapshot: { hash: "snapshot-a" }, lockedScopes: ["lead"], manualEdits: [],
+    events: Array.from({ length: 24 }, (_, i) => ({ pitch: 62, start: i })) };
+  const args = { view: "midi_events", cursor: { offset: 4, kind: "notes" } };
+  const turn = (id: string, params: Record<string, unknown>, body: Record<string, unknown>, context = {}) => {
+    const result = { ...body, operation_id: id };
+    return [
+      { role: "user", content: "Compare lead", ...context },
+      { role: "assistant", content: [{ type: "toolCall", name: "music_inspect", id, arguments: params }] },
+      { role: "toolResult", toolName: "music_inspect", toolCallId: id, content: [{ type: "text", text: JSON.stringify(result) }],
+        details: result, structuredContent: result },
+      { role: "assistant", content: "The lead uses the same motif", stopReason: "stop" },
+    ];
+  };
+  const older = turn("old", args, receipt);
+  const newer = turn("new", { cursor: { kind: "notes", offset: 4 }, view: "midi_events" }, receipt);
+  const options = { activeTurn: false, keepRecentToolTurns: 0, isReadOnly: isReadOnlyMusicTool };
+  const input = [...older, ...newer];
+  const original = structuredClone(input);
+  const projected = projectCompletedToolTurns(input, options);
+  assert.equal(projected.foldedCount, 1);
+  assert.equal(projected.messages[2].details.duplicate_read, true);
+  assert.deepEqual(projected.messages[2].details, JSON.parse(projected.messages[2].content[0].text));
+  assert.deepEqual(projected.messages[2].structuredContent, projected.messages[2].details);
+  assert.equal(projected.messages[2].details.events, undefined);
+  assert.equal(projected.messages[6], newer[2]);
+  assert.equal(projected.messages[1], older[1]);
+  assert.deepEqual(foldHistoricalToolMessages(input, options).messages, projected.messages);
+  assert.deepEqual(input, original);
+  for (const changed of [
+    { revision_confirmed: false }, { revision_confirmed: undefined }, { session_id: "other" }, { revision: 8 },
+    { snapshot: { hash: "snapshot-b" } }, { lockedScopes: ["bass"] }, { manualEdits: [{ track_id: "lead" }] },
+    { mode: "audio" }, { events: [{ pitch: 61, start: 0 }] },
+  ]) {
+    const different = [...older, ...turn("different", args, { ...receipt, ...changed })];
+    assert.deepEqual(projectCompletedToolTurns(different, options).messages, different);
+  }
+  const differentCursor = [...older, ...turn("different", { ...args, cursor: { offset: 8, kind: "notes" } }, receipt)];
+  const differentContext = [...older, ...turn("different", args, receipt, { manualEdits: ["lead"] })];
+  const disagreeingCopy: CoreContextMessage[] = [...older, ...newer];
+  disagreeingCopy[6] = { ...disagreeingCopy[6]!, structuredContent: { ...receipt, events: [] } };
+  for (const different of [differentCursor, differentContext, disagreeingCopy])
+    assert.deepEqual(projectCompletedToolTurns(different, options).messages, different);
 });
 
 test("A15 real isolated TUI lists and switches arrangers, displays /form, and guards switching", async (t) => {

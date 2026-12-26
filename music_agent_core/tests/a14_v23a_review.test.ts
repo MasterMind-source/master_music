@@ -176,10 +176,13 @@ test("V2.3a historical Pi calls fold arguments and details while inspect and eve
     { role: "assistant", stopReason: "stop", content: "Done" }, user, pending, resultFor("music_arrange", "recent")];
   const result = foldHistoricalToolMessages(messages, { keepRecentToolTurns: 1 });
   const tools = result.messages[1].content;
-  assert.deepEqual(tools[0].arguments, { action: "edit_midi", track_id: "lead", start_bar: 8, notes_count: 400, cc_count: 400 });
+  assert.deepEqual(tools[0].arguments, { historical_summary: true, op: "music_arrange",
+    action: "edit_midi", track_id: "lead", start_bar: 8, notes_count: 400, cc_count: 400,
+    status: "succeeded", revision: 2, submitted_beat_range: { start: 0, end: 1 } });
   assert.deepEqual(tools[1].arguments, { notes_count: 400, cc_count: 400 });
   assert.deepEqual(result.messages[1].usage, emptyUsage());
-  assert.deepEqual(result.messages[2].details, { track_id: "lead", notes_count: 400, cc_count: 400 });
+  assert.deepEqual(result.messages[2].details, JSON.parse(result.messages[2].content[0].text));
+  assert.equal(result.messages[2].details.notes_count, 400);
   assert.deepEqual(result.messages.slice(5), messages.slice(5));
   assert.equal(old.content[0]!.arguments, args);
   assert.equal(closedToolTurn([...messages.slice(5), messages[4]!]), undefined);

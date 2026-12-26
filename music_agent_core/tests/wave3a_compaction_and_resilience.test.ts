@@ -7,7 +7,7 @@ import { ExecutionBudgetTracker } from "../packages/runtime-core/src/budget.ts";
 import { RuntimeEngine } from "../packages/runtime-core/src/runtime.ts";
 import { buildContextWithSystemHook, buildSessionBeforeCompactHook, createAutoFallbackController, getFallbackTarget } from "../packages/pi-core/src/pi-session-bridge.ts";
 import { createRealPiSession } from "../packages/pi-core/src/real-pi.ts";
-import { emergencyFoldToolMessages, foldHistoricalToolMessages, planHistoryProjection } from "../packages/pi-core/src/context-optimizer.ts";
+import { emergencyFoldToolMessages, foldHistoricalToolMessages, planHistoryProjection, projectCompletedToolTurns } from "../packages/pi-core/src/context-optimizer.ts";
 import { formatTraceOutput } from "../packages/pi-core/src/slash-commands.ts";
 import { createMusicToolExecutor } from "../packages/pi-core/src/tool-executor.ts";
 import { configureIsolatedPiEnvironment } from "../scripts/isolated-pi-env.ts";
@@ -247,6 +247,57 @@ test("a short protected program forces an archive boundary even at minKeep zero"
   assert.equal(planHistoryProjection(ok, options).minKeep, 0);
   assert.equal(planHistoryProjection(ok, { ...options, isProtectedTurn: turn => turn[0]?.turnId === "protected" }).minKeep, 2);
   assert.equal(planHistoryProjection(ok, { ...options, recoveryPending: true }).archiveEnd, 0);
+});
+
+test("completed-turn argument stubs respect the single-call boundary and every archive protection", () => {
+  const sized = (args: Record<string, unknown>) => ({ ...args,
+    padding: "x".repeat(1500 - Buffer.byteLength(JSON.stringify({ ...args, padding: "" }))) });
+  const program = { code: "弦".repeat(500) };
+  const midi = sized({ action: "edit_midi", track_id: "lead", notes: [{ start: 1, length: 2, pitch: 60 }] });
+  const batch = sized({ steps: [{ op: "music_arrange", action: "edit_midi", track_id: "lead" }] });
+  const cases = [
+    ["music_program", program, { steps: [{ step: 1, tool: "music_arrange", status: "succeeded" }] }],
+    ["music_arrange", midi, { action: "edit_midi", written_range: { start: 1, end: 3 } }],
+    ["music_batch", batch, { steps: [{ index: 0, response: { op: "music_arrange", status: "succeeded" } }] }],
+  ] as const;
+  const user = { role: "user", content: "Arrange lead" };
+  const reply = { role: "assistant", content: "The lead spans beats 1–3", stopReason: "stop" };
+  for (const [name, originalArgs, extra] of cases) {
+    const args: Record<string, unknown> = originalArgs;
+    const call = { type: "toolCall", name, id: "call", arguments: args };
+    const assistant = { role: "assistant", content: [call], stopReason: "toolUse" };
+    const body = { status: "succeeded", revision: 5, diagnostic_flags: [{ code: "checked" }], ...extra,
+      debug: "x".repeat(1500) };
+    const result = { role: "toolResult", toolName: name, toolCallId: call.id, content: JSON.stringify(body),
+      details: body, structuredContent: body };
+    const history = [user, assistant, result, reply];
+    const policy = { activeTurn: false, isReadOnly: () => false };
+    const before = structuredClone(history);
+    const projected = projectCompletedToolTurns(history, policy);
+    assert.equal(projected.messages[1].content[0].arguments.historical_summary, true, name);
+    const receipt = projected.messages[2];
+    assert.deepEqual(receipt.details, JSON.parse(receipt.content));
+    assert.deepEqual(receipt.structuredContent, receipt.details);
+    assert.deepEqual(receipt.details.diagnostic_flags, body.diagnostic_flags);
+    assert.equal(receipt.details.debug, undefined);
+    assert.equal(projected.messages[3], reply);
+    assert.deepEqual(history, before);
+    const smallerArgs = typeof args.code === "string" ? { code: args.code.slice(1) + "xx" } :
+      { ...args, padding: String(args.padding).slice(1) };
+    const smaller = [user, { ...assistant, content: [{ ...call, arguments: smallerArgs }] }, result, reply];
+    assert.deepEqual(projectCompletedToolTurns(smaller, policy).messages, smaller);
+    for (const blocked of [
+      history.slice(0, -1),
+      [user, { ...assistant, content: [{ ...call, thoughtSignature: "opaque" }] }, result, reply],
+      [user, assistant, { ...result, isError: true }, reply],
+      [user, assistant, { ...result, details: { ...body, partial_write: true } }, reply],
+      [user, assistant, { ...result, structuredContent: { ...body, recovery_required: true } }, reply],
+      [user, assistant, { ...result, toolCallId: "foreign" }, reply],
+      [user, assistant, result, result, reply],
+    ]) assert.deepEqual(projectCompletedToolTurns(blocked, policy).messages, blocked);
+    assert.deepEqual(projectCompletedToolTurns(history).messages, history);
+    assert.deepEqual(projectCompletedToolTurns(history, { ...policy, minKeep: 1 }).messages, history);
+  }
 });
 
 test("auto-fallback waits for two exhausted retryable turns and resets after success", async () => {

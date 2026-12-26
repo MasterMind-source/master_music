@@ -30,8 +30,10 @@ export {
 } from "./packages/pi-core/src/v2-tools-contract.ts";
 export { v2ToolDeclarationForModel, v2VocalPatchSchemaForModel, type V2ToolSchemaEgressOptions } from "./packages/pi-core/src/v2-tool-schemas.ts";
 export {
-  closedToolTurn, emergencyFoldToolMessages, opaqueReplay, planHistoryProjection, unsafeReceipt,
-  type CoreContextMessage, type FoldOptions, type FoldResult, type HistoricalCall, type HistoryPolicy, type HistoryTurn, type ToolCallGroup,
+  closedToolTurn, emergencyFoldToolMessages, opaqueReplay, planHistoryProjection, projectCompletedToolTurns, unsafeReceipt,
+  type CacheStableContextResult, type CompletedTurnProjection, type CoreContextMessage, type FoldOptions, type FoldResult,
+  type HistoricalCall, type HistoryPolicy, type HistoryProjectionPlan, type HistoryTurn, type ToolCallGroup,
+  buildCacheStableContext,
   compactToolPayload, foldHistoricalToolMessages, historicalBatchArguments, normalizeBatchSteps,
   emptyUsage, projectTurnReasoning, projectMidiEventPage, type MidiEventPageProjection,
 } from "./packages/pi-core/src/context-optimizer.ts";

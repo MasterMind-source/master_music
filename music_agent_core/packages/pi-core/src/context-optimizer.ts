@@ -1109,11 +1109,15 @@ function validatedReceipt(message: CoreContextMessage, call: Pick<HistoricalCall
   const body = bodies.find(record);
   if (!body) return call.readOnly ? {} : undefined;
   if (!call.readOnly && body.status !== "succeeded") return;
-  if (call.name === "music_program" && (!Array.isArray(body.steps) ||
-      (body.step_count !== undefined && body.step_count !== body.steps.length) ||
-      !body.steps.every((step, index) => step.step === index + 1 && typeof step.tool === "string" &&
-        step.tool && step.status === "succeeded"))) return;
-  if (call.name === "music_batch" && !completeBatch(body, call.args.steps)) return;
+  if (call.name === "music_program" && bodies.some(receipt => record(receipt) &&
+      (receipt === body || receipt.steps !== undefined || receipt.step_count !== undefined) &&
+      (!Array.isArray(receipt.steps) || (receipt.step_count !== undefined && receipt.step_count !== receipt.steps.length) ||
+        !receipt.steps.every((step, index) => step.step === index + 1 && typeof step.tool === "string" &&
+          step.tool && step.status === "succeeded")))) return;
+  if (call.name === "music_batch" && bodies.some(receipt => record(receipt) &&
+      (receipt === body || receipt.steps !== undefined || receipt.completed_step_indexes !== undefined ||
+        receipt.step_count !== undefined) &&
+      !completeBatch({ status: body.status, ...receipt }, call.args.steps))) return;
   return body;
 }
 
@@ -1169,7 +1173,13 @@ export interface HistoryTurn {
 
 // archiveEnd is exclusive (message index); minKeep counts whole trailing
 // turns. An unsafe turn stops prefix archival even if later turns are safe.
-export function planHistoryProjection(messages: readonly CoreContextMessage[], policy: HistoryPolicy = {}) {
+export interface HistoryProjectionPlan {
+  readonly turns: readonly HistoryTurn[];
+  readonly minKeep: number;
+  readonly archiveEnd: number;
+}
+
+export function planHistoryProjection(messages: readonly CoreContextMessage[], policy: HistoryPolicy = {}): HistoryProjectionPlan {
   const starts = messages.flatMap((message, index) =>
     message.role === "user" && !isSyntheticContextMessage(message) ? [index] : []);
   const keep = Math.max(policy.activeTurn === false ? 0 : 1, Math.ceil(policy.minKeep ?? 0));
@@ -1193,6 +1203,205 @@ export function planHistoryProjection(messages: readonly CoreContextMessage[], p
     return { start, end, groups };
   });
   return { turns, minKeep, archiveEnd };
+}
+
+const SINGLE_WRITE_ARGUMENT_BYTES = 1500;
+const CUMULATIVE_WRITE_ARGUMENT_BYTES = 2048;
+const MIDI_EVENT_LISTS = ["notes", "cc", "control_changes", "pitch_bend", "pitch_bend_points"];
+const WRITE_SUMMARY_FIELDS = [...SUMMARY_KEYS, "edit_action", "track_name", "clip_id", "region_id",
+  "track_ids", "effective_track_ids", "start_seconds", "end_seconds", "bar_range", "beat_range", "range",
+  "written_range", "effective_range", "updated", "notes_added", "notes_removed", "notes_written",
+  "notes_changed", "cc_written", "note_diagnostics", "diagnostic_flags", "technical_flags",
+  "score_ref", ...MASTER_PEAK_KEYS];
+
+function submittedMidiRange(args: Record<string, any>) {
+  let start = Infinity;
+  let end = -Infinity;
+  for (const key of MIDI_EVENT_LISTS) {
+    if (!Array.isArray(args[key])) continue;
+    for (const event of args[key]) {
+      if (event?.action === "delete") continue;
+      const beat = key === "notes" ? event?.start : event?.beat;
+      if (!Number.isFinite(beat)) continue;
+      start = Math.min(start, beat);
+      end = Math.max(end, beat + (key === "notes" && Number.isFinite(event.length) ? event.length : 0));
+    }
+  }
+  if (start !== Infinity) return { start, end };
+}
+
+function completedWriteSummary(args: Record<string, unknown>, body: Record<string, unknown>): Record<string, unknown> {
+  const result = {
+    ...pickDefined(args, WRITE_SUMMARY_FIELDS),
+    ...Object.fromEntries([...MIDI_EVENT_LISTS, "chords", "edits"].flatMap(key => {
+      const list = args[key];
+      return Array.isArray(list) ? [[key + "_count", list.length]] : [];
+    })),
+    ...pickDefined(body, WRITE_SUMMARY_FIELDS),
+  };
+  if (args.action === "edit_midi" && !result.written_range && !result.beat_range) {
+    const range = submittedMidiRange(args);
+    if (range) result.submitted_beat_range = range;
+  }
+  if (!Array.isArray(args.steps)) return result;
+  const receipts = new Map<number, Record<string, any>>(
+    Array.isArray(body.steps) ? body.steps.map(step => [step.index, step.response ?? step]) : []);
+  const steps = normalizeBatchSteps(args.steps).map((step, index) => {
+    const receipt = receipts.get(index);
+    return { index, ...completedWriteSummary(step, receipt?.batch ?? receipt ?? {}) };
+  });
+  return { ...result, step_count: steps.length, steps };
+}
+
+function writeArgumentStub(call: HistoricalCall, sourceBytes: number) {
+  const { name, args, body } = call;
+  const summary = completedWriteSummary(args, body);
+  if (name === "music_program" && Array.isArray(body.steps)) {
+    summary.source_bytes = sourceBytes;
+    summary.step_count = body.steps.length;
+    summary.steps = body.steps.map(step => ({ ...pickDefined(step, ["step", "tool"]), ...completedWriteSummary({}, step) }));
+  }
+  return redactSecretsAndHostPaths({ historical_summary: true, op: name, ...summary }) as Record<string, unknown>;
+}
+
+function withReceipt<T extends CoreContextMessage>(message: T, body: Record<string, unknown>): T {
+  const text = JSON.stringify(body);
+  const replacement = { ...message, content: typeof message.content === "string" ? text : [{ type: "text", text }],
+    ...(message.details === undefined ? {} : { details: body }),
+    ...(message.structuredContent === undefined ? {} : { structuredContent: body }) };
+  return Buffer.byteLength(JSON.stringify(replacement)) < Buffer.byteLength(JSON.stringify(message)) ? replacement : message;
+}
+
+function canonicalEvidence(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalEvidence);
+  if (!record(value)) return value;
+  return Object.fromEntries(Object.keys(value).sort().map(key => [key, canonicalEvidence(value[key])]));
+}
+
+const READ_CONTEXT_FIELDS = ["snapshot", "projectSnapshot", "project_state", "manualEdits", "manual_edits",
+  "locks", "dawLocks", "daw_locks", "lockedScopes", "locked_scopes", "locked_tracks", "locked_track_ids",
+  "mode", "mixOnly", "mix_only", "readOnly", "read_only", "session_id", "revision", "revision_confirmed"];
+
+function readEvidenceKey(value: Record<string, unknown>): string {
+  const { operation_id: _operationId, operationId: _legacyId, ...evidence } = value;
+  return JSON.stringify(canonicalEvidence(evidence));
+}
+
+function confirmedRead(call: HistoricalCall): boolean {
+  const { body, readOnly, name } = call;
+  return readOnly && name !== "music_skill" && name !== "music_program" && body.status === "succeeded" &&
+    body.revision_confirmed === true && typeof body.revision === "number" &&
+    Number.isSafeInteger(body.revision) && body.revision >= 0 &&
+    typeof body.session_id === "string" && !!body.session_id.trim();
+}
+
+function duplicateReadKey(call: HistoricalCall, message: CoreContextMessage): string | undefined {
+  const { body, args } = call;
+  if (!confirmedRead(call) || body.historical_summary ||
+      (args.session_id !== undefined && args.session_id !== body.session_id)) return;
+  const evidence = readEvidenceKey(body);
+  // Require the visible receipt and any Pi payload copies to agree.
+  let visible: unknown;
+  try { visible = JSON.parse(extractMessageText(message)); } catch { return; }
+  if ([visible, message.details, message.structuredContent].some(value =>
+    value !== undefined && (!record(value) || readEvidenceKey(value) !== evidence))) return;
+  return JSON.stringify([call.name, readEvidenceKey(args), evidence, canonicalEvidence(pickDefined({ ...message }, READ_CONTEXT_FIELDS))]);
+}
+
+export interface CompletedTurnProjection extends FoldResult {
+  readonly archiveEnd: number;
+  readonly minKeep: number;
+}
+
+/** Project replay-only history. Supply isReadOnly to classify batches and exploration reads. */
+export function projectCompletedToolTurns(
+  messages: readonly CoreContextMessage[], policy: HistoryPolicy = {},
+): CompletedTurnProjection {
+  return projectCompletedTurns(messages, planHistoryProjection(messages, policy), policy.isReadOnly);
+}
+
+function projectCompletedTurns(
+  messages: readonly CoreContextMessage[], plan: HistoryProjectionPlan, isReadOnly: HistoryPolicy["isReadOnly"],
+): CompletedTurnProjection {
+  const out = [...messages];
+  let foldedCount = 0;
+  let savedChars = 0;
+  const replaceReceipt = (index: number, body: Record<string, unknown>) => {
+    const original = messages[index]!;
+    const replacement = withReceipt(original, body);
+    if (replacement === original) return;
+    out[index] = replacement;
+    foldedCount++;
+    savedChars += Math.max(0, JSON.stringify(original).length - JSON.stringify(replacement).length);
+  };
+  const seenReads = new Set<string>();
+  let laterContext: string | undefined;
+  for (let index = plan.turns.length - 1; index >= 0; index--) {
+    const turn = plan.turns[index]!;
+    if (!turn.groups || turn.end > plan.archiveEnd) continue;
+    const context = JSON.stringify(canonicalEvidence(messages.slice(turn.start, turn.end).flatMap(message => {
+      if (isSyntheticContextMessage(message)) return [message.content];
+      if (isToolResultMessage(message)) return [];
+      const fields = pickDefined({ ...message }, READ_CONTEXT_FIELDS);
+      return Object.keys(fields).length ? [fields] : [];
+    })));
+    if (context !== laterContext) seenReads.clear();
+    laterContext = context;
+    let cumulativeBytes = 0;
+    const writes: { call: HistoricalCall; assistantIndex: number; bytes: number; sourceBytes: number; cumulative: boolean }[] = [];
+    // Scan newest-first so the first matching read stays intact. Writes and
+    // other unverified groups fence the comparison with earlier reads.
+    for (let g = turn.groups.length - 1; g >= 0; g--) {
+      const group = turn.groups[g]!;
+      const canCompareReads = group.calls.every(confirmedRead);
+      if (!canCompareReads) seenReads.clear();
+      for (let c = group.calls.length - 1; c >= 0; c--) {
+        const call = group.calls[c]!;
+        const { name, args, body, readOnly } = call;
+        const resultIndex = turn.start + call.resultIndex;
+        if (canCompareReads) {
+          const key = duplicateReadKey(call, messages[resultIndex]!);
+          if (!key) {
+            if (body.duplicate_read !== true) seenReads.clear();
+            continue;
+          }
+          if (seenReads.has(key)) replaceReceipt(resultIndex, { historical_summary: true, duplicate_read: true,
+            ...pickDefined(body, ["status", "session_id", "revision", "revision_confirmed", "view", "mode", "action", "report_kind"]) });
+          else seenReads.add(key);
+          continue;
+        }
+        const sourceBytes = name === "music_program" && typeof args.code === "string" ? Buffer.byteLength(args.code) : undefined;
+        const cumulative = sourceBytes !== undefined || name === "music_batch" && !!isReadOnly && !readOnly;
+        if (args.historical_summary || !(cumulative || name === "music_arrange" && args.action === "edit_midi")) continue;
+        const bytes = Buffer.byteLength(JSON.stringify(args));
+        if (cumulative) cumulativeBytes += bytes;
+        writes.push({ call, assistantIndex: turn.start + group.assistantIndex, bytes, sourceBytes: sourceBytes ?? bytes, cumulative });
+      }
+    }
+    const stubs = new Map<number, Map<string, Record<string, unknown>>>();
+    const eligible = writes.filter(write => write.sourceBytes >= SINGLE_WRITE_ARGUMENT_BYTES ||
+      write.cumulative && cumulativeBytes >= CUMULATIVE_WRITE_ARGUMENT_BYTES);
+    if (eligible.some(({ call }) => !Number.isSafeInteger(call.body.revision))) continue;
+    for (const { call, assistantIndex, bytes, sourceBytes } of eligible) {
+      const stub = writeArgumentStub(call, sourceBytes);
+      const text = JSON.stringify(stub);
+      if (Buffer.byteLength(text) >= bytes) continue;
+      savedChars += Math.max(0, JSON.stringify(call.args).length - text.length);
+      const args = stubs.get(assistantIndex) ?? new Map<string, Record<string, unknown>>();
+      args.set(call.id, stub);
+      stubs.set(assistantIndex, args);
+      replaceReceipt(turn.start + call.resultIndex, { ...stub, ...pickDefined(call.body, [
+        "session_id", "revision_confirmed", "completed_step_indexes", "project_state", "score_summary",
+      ]) });
+    }
+    for (const [assistantIndex, args] of stubs) {
+      const assistant = messages[assistantIndex]!;
+      const content = (assistant.content as Record<string, unknown>[]).map(part =>
+        part.type === "toolCall" && args.has(String(part.id)) ? { ...part, arguments: args.get(String(part.id)) } : part);
+      out[assistantIndex] = { ...assistant, content, usage: emptyUsage() };
+    }
+  }
+  return { messages: out, archiveEnd: plan.archiveEnd, minKeep: plan.minKeep, foldedCount, savedChars };
 }
 
 function stripThinking<T extends CoreContextMessage>(message: T, defaultApi?: string): T[] {
@@ -1264,7 +1473,10 @@ function projectHistory(messages: readonly CoreContextMessage[], options: FoldOp
   }
   const maxSummaryChars = Math.max(64, options.maxSummaryChars ?? 220);
   const scope = options.readbackScope;
-  const { turns } = planHistoryProjection(messages, { ...options, isReadOnly: options.isReadOnly ?? scope?.isReadOnly });
+  const isReadOnly = options.isReadOnly ?? scope?.isReadOnly;
+  const plan = planHistoryProjection(messages, { ...options, isReadOnly });
+  const { turns } = plan;
+  const completed = mode === "emergency" ? undefined : projectCompletedTurns(messages, plan, isReadOnly);
   const recentStart = turns.length - (options.activeTurn === false ? 0 : 1) - keepRecent;
   const toolIndices = messages.flatMap((message, index) => isToolResultMessage(message) ? [index] : []);
   const cutoff = toolIndices[Math.max(0, toolIndices.length - keepRecent)] ?? messages.length;
@@ -1278,24 +1490,27 @@ function projectHistory(messages: readonly CoreContextMessage[], options: FoldOp
     for (const group of turn.groups) {
       // Programs and nested batches require a dedicated projection preserving
       // execution indexes. A recent or protected sibling pins the entire group.
-      if (group.calls.some(({ name, resultIndex, readOnly, body }) =>
-        turn.start + resultIndex >= cutoff || name === "music_program" || name === "music_batch" || name === "music_skill" ||
-        (readOnly && scope?.revision !== undefined && index >= recentStart &&
-          body.revision === scope.revision && (scope.sessionId === undefined || body.session_id === scope.sessionId)))) continue;
+      if (group.calls.some(call => {
+        const { name, resultIndex, readOnly, body } = call;
+        return confirmedRead(call) || turn.start + resultIndex >= cutoff ||
+          name === "music_program" || name === "music_batch" || name === "music_skill" ||
+          (readOnly && scope?.revision !== undefined && index >= recentStart &&
+            body.revision === scope.revision && (scope.sessionId === undefined || body.session_id === scope.sessionId));
+      })) continue;
       if (mode !== "emergency") indicesToFold.add(turn.start + group.assistantIndex);
       for (const call of group.calls) indicesToFold.add(turn.start + call.resultIndex);
     }
   }
 
-  let foldedCount = 0;
-  let savedChars = 0;
-  const out = messages.map((msg, idx) => {
+  let foldedCount = completed?.foldedCount ?? 0;
+  let savedChars = completed?.savedChars ?? 0;
+  const out = (completed?.messages ?? messages).map((msg, idx) => {
     if (!indicesToFold.has(idx)) return msg;
     if (msg?.role === "assistant" && Array.isArray(msg.content)) {
       let changed = false;
       const content = msg.content.map((part: any) => {
-        if (part?.type !== "toolCall" ||
-          typeof part.arguments !== "object" || !part.arguments) return part;
+        if (part?.type !== "toolCall" || !record(part.arguments) ||
+            (part.name === "music_arrange" && (part.arguments.action === "edit_midi" || part.arguments.historical_summary))) return part;
         const args = redactSecretsAndHostPaths(summarizeHistoricalPayload(part.arguments, 6));
         const saved = JSON.stringify(part.arguments).length - JSON.stringify(args).length;
         if (saved <= 0) return part;
@@ -1305,6 +1520,7 @@ function projectHistory(messages: readonly CoreContextMessage[], options: FoldOp
       });
       return changed ? { ...msg, content, usage: emptyUsage() } : msg;
     }
+    if (msg !== messages[idx]) return msg;
     const rawText = extractMessageText(msg);
     const toolName = String(msg.toolName ?? msg.name ?? "music_tool");
     const summary = rawText.length > maxSummaryChars ? summarizeToolText(toolName, rawText, maxSummaryChars) : rawText;

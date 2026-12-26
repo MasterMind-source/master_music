@@ -9,9 +9,10 @@ import {
   foldHistoricalToolMessages,
   historicalBatchArguments,
   normalizeBatchSteps,
+  projectCompletedToolTurns,
 } from "../packages/pi-core/src/context-optimizer.ts";
 import { createRealPiSession } from "../packages/pi-core/src/real-pi.ts";
-import { V2_MUSIC_TOOL_NAMES, v2ToolSchemas, v2ToolDescriptions } from "../packages/pi-core/src/v2-tools-contract.ts";
+import { isReadOnlyMusicTool, V2_MUSIC_TOOL_NAMES, v2ToolSchemas, v2ToolDescriptions } from "../packages/pi-core/src/v2-tools-contract.ts";
 import { ExecutionBudgetTracker } from "../packages/runtime-core/src/budget.ts";
 import { RuntimeEngine } from "../packages/runtime-core/src/runtime.ts";
 import type { CapabilityPort, CapabilityRequest, CapabilityResponse } from "../packages/integration-port/src/index.ts";
@@ -77,14 +78,16 @@ test("A10 buildCacheStableContext preserves static system prefix and folds 35 hi
   const staticSys = "STATIC_MUSIC_SYSTEM_INSTRUCTION";
   const messages: any[] = [{ role: "user", content: "Create a 4-track piece" }];
   for (let i = 1; i <= 35; i += 1) {
-    messages.push({ role: "assistant", content: `step ${i}` });
+    messages.push({ role: "assistant", stopReason: "toolUse",
+      content: [{ type: "toolCall", name: "music_midi_edit", id: `step-${i}`, arguments: {} }] });
     messages.push({
       role: "toolResult",
       toolName: "music_midi_edit",
+      toolCallId: `step-${i}`,
       content: [{ type: "text", text: JSON.stringify({ operation: "midi_edit", status: "succeeded", revision: i, track_id: `trk-${i}`, verbose_blob: "x".repeat(400) }) }],
     });
   }
-  messages.push({ role: "user", content: "Revise bar 4" });
+  messages.push({ role: "assistant", stopReason: "stop", content: "Arranged" }, { role: "user", content: "Revise bar 4" });
 
   const turn1 = buildCacheStableContext(messages, staticSys, JSON.stringify({ revision: 35, hash: "h1" }), { keepRecentToolTurns: 2 });
   const turn2 = buildCacheStableContext(messages, staticSys, JSON.stringify({ revision: 36, hash: "h2" }), { keepRecentToolTurns: 2 });
@@ -110,25 +113,84 @@ test("A10 buildCacheStableContext preserves static system prefix and folds 35 hi
   assert.equal(direct.foldedCount, 34);
 });
 
-test("Wave 1 folds tool history by context usage and honors explicit retention", () => {
-  const messages = Array.from({ length: 6 }, (_, revision) => ({
-    role: "toolResult",
-    toolName: "music_inspect",
-    content: JSON.stringify({ revision, debug: "x".repeat(500) }),
+test("Wave 1 folds paired tool history by context usage and honors explicit retention", () => {
+  const results = Array.from({ length: 6 }, (_, revision) => ({
+    role: "toolResult", toolName: "music_inspect", toolCallId: `inspect-${revision}`,
+    content: JSON.stringify({ status: "succeeded", revision, debug: "x".repeat(500) }),
   }));
+  const messages = [{ role: "user", content: "Inspect" }, ...results.flatMap(result => [
+    { role: "assistant", content: [{ type: "toolCall", name: result.toolName, id: result.toolCallId, arguments: {} }] },
+    result,
+  ]), { role: "assistant", stopReason: "stop", content: "Done" }, { role: "user", content: "Next" }];
   const chars = JSON.stringify(messages).length;
   for (const [usage, kept] of [[0.34, 4], [0.35, 2], [0.5, 2], [0.65, 2], [0.66, 1]] as const) {
     const result = foldHistoricalToolMessages(messages, { contextWindowChars: chars / usage });
-    assert.equal(result.foldedCount, messages.length - kept, `usage=${usage}`);
-    assert.deepEqual(result.messages.slice(-kept), messages.slice(-kept));
+    assert.equal(result.foldedCount, results.length - kept, `usage=${usage}`);
+    assert.deepEqual(result.messages.filter(message => message.role === "toolResult").slice(-kept), results.slice(-kept));
   }
   for (const contextWindowChars of [undefined, 0, -1]) {
     assert.equal(foldHistoricalToolMessages(messages, { contextWindowChars }).foldedCount, 4);
   }
   for (const keepRecentToolTurns of [0, 1, 2]) {
     assert.equal(foldHistoricalToolMessages(messages, { contextWindowChars: chars * 4, keepRecentToolTurns }).foldedCount,
-      messages.length - keepRecentToolTurns);
+      results.length - keepRecentToolTurns);
   }
+  assert.equal(foldHistoricalToolMessages(results, { keepRecentToolTurns: 0 }).foldedCount, 0);
+});
+
+test("completed-turn stubs count raw UTF-8 across programs and write batches and require net savings", () => {
+  const size = (args: object) => Buffer.byteLength(JSON.stringify(args));
+  const program = { code: "音".repeat(330) };
+  const batch = { steps: [{ op: "music_batch", steps: [
+    { tool: "music_arrange", arguments: { action: "edit_midi", track_id: "lead", notes: [{ start: 4, length: 1 }] } },
+  ] }], debug: "x" };
+  batch.debug = "x".repeat(2048 - size(program) - size(batch) + 1);
+  assert.equal(size(program) + size(batch), 2048);
+  assert.ok(size(program) < 1500 && size(batch) < 1500);
+  const short = { code: "f()" };
+  const calls = [program, batch, short].map((args, index) => ({
+    type: "toolCall", name: index === 1 ? "music_batch" : "music_program", id: String(index), arguments: args,
+  }));
+  const programResult = { status: "succeeded", revision: 7, steps: [{ step: 1, tool: "music_arrange", status: "succeeded" }] };
+  const batchResult = { status: "succeeded", revision: 8, steps: [{ index: 0, response: {
+    op: "music_batch", status: "succeeded", steps: [{ index: 0, response: {
+      op: "music_arrange", status: "succeeded", track_id: "lead", notes_written: 1,
+    } }],
+  } }] };
+  const results = calls.map((call, index) => ({
+    role: "toolResult", toolName: call.name, toolCallId: call.id,
+    content: JSON.stringify(index === 1 ? batchResult : programResult),
+  }));
+  const user = { role: "user", content: "Write lead" };
+  const assistant = { role: "assistant", stopReason: "toolUse", content: calls };
+  const reply = { role: "assistant", stopReason: "stop", content: "Lead enters at beat 4" };
+  const options = { activeTurn: false, isReadOnly: isReadOnlyMusicTool };
+  const withoutBatch = [user, { ...assistant, content: [calls[0]!] }, results[0]!, reply];
+  assert.deepEqual(projectCompletedToolTurns(withoutBatch, options).messages, withoutBatch);
+  const boundary = [user, { ...assistant, content: calls.slice(0, 2) }, ...results.slice(0, 2), reply];
+  assert.ok(projectCompletedToolTurns(boundary, options).messages[1].content.every(
+    ({ arguments: args }: any) => args.historical_summary));
+  const under = [user, { ...assistant, content: [calls[0]!, {
+    ...calls[1]!, arguments: { ...batch, debug: batch.debug.slice(1) },
+  }] }, ...results.slice(0, 2), reply];
+  assert.deepEqual(projectCompletedToolTurns(under, options).messages, under);
+  const history = [user, assistant, results[0]!, results[2]!, results[1]!, reply];
+  const unsafe = [...history];
+  unsafe[4] = { ...results[1]!, content: JSON.stringify({ ...batchResult,
+    steps: [{ index: 0, response: { ...batchResult.steps[0]!.response, completed_step_indexes: [0, 0] } }],
+  }) };
+  assert.deepEqual(projectCompletedToolTurns(unsafe, options).messages, unsafe);
+  const projection = projectCompletedToolTurns(history, options);
+  const [programStub, batchStub, untouched] = projection.messages[1].content.map((part: any) => part.arguments);
+  assert.ok(size(programStub) < size(program));
+  assert.ok(size(batchStub) < size(batch));
+  assert.equal(programStub.source_bytes, 990);
+  assert.equal(batchStub.steps[0].steps[0].notes_written, 1);
+  assert.deepEqual(batchStub.steps[0].steps[0].submitted_beat_range, { start: 4, end: 5 });
+  assert.equal(untouched, short);
+  assert.deepEqual(projectCompletedToolTurns(projection.messages, options).messages, projection.messages);
+  assert.equal(assistant.content[0]!.arguments, program);
+  assert.equal(assistant.content[1]!.arguments, batch);
 });
 
 test("A10 normalizeBatchSteps flattens nested arguments/params variants into standard {op, ...}", () => {

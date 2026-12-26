@@ -384,7 +384,7 @@ test("Core history and score exports load from either entry without a reverse po
   const { needsRecovery } = await import("../packages/pi-core/src/memory-sync.ts");
   for (const key of ["budgetScoreMessages", "budgetActiveScoreMessages", "detachScores", "scoreMetadata",
     "hasScoreResult", "newerScore", "planHistoryProjection", "closedToolTurn", "emergencyFoldToolMessages",
-    "unsafeReceipt", "opaqueReplay"] as const) {
+    "unsafeReceipt", "opaqueReplay", "projectCompletedToolTurns", "buildCacheStableContext"] as const) {
     assert.equal(typeof host[key], "function");
     assert.equal(host[key], pi[key]);
   }
