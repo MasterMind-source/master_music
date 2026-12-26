@@ -256,8 +256,8 @@ test("oversized legacy inspect results shrink on the wire without changing saved
 });
 
 test("folding and summaries retain complete recent tool turns plus locks, intents and errors", async () => {
-  const { compactHistory, foldOlderTurns, repairHistory, splitTurns } =
-    await contextManager();
+  const { compactHistory, repairHistory, splitTurns } = await contextManager();
+  const { foldOlderTurns } = await import("../src/context-optimizer.ts");
   const messages = historyTurns(6, true);
   messages.splice(
     2,
@@ -269,7 +269,7 @@ test("folding and summaries retain complete recent tool turns plus locks, intent
     ),
   );
   messages.push(user("未发送的暂停回合"));
-  const folded = foldOlderTurns(messages, 3);
+  const folded = foldOlderTurns({ messages }, 4);
   assert.deepEqual(
     splitTurns(folded).slice(-4),
     splitTurns(messages).slice(-4),
@@ -319,25 +319,29 @@ function longEarlyHistory(extraText = "") {
 }
 
 test("early folding preserves signed dialogue, error diagnostics and unfinished tool payloads", async () => {
-  const { canCompactHistory, foldCompletedTurns, repairHistory } = await contextManager();
+  const { canCompactHistory, repairHistory } = await contextManager();
+  const { foldOlderTurns } = await import("../src/context-optimizer.ts");
   const messages = longEarlyHistory();
   const unfinished = [user("进行中"), assistant(call("pending")), tool("pending", { details: long })];
-  const folded = foldCompletedTurns([...messages, ...unfinished]);
+  const folded = foldOlderTurns({ messages: [...messages, ...unfinished] }, 0);
   assert.equal(canCompactHistory(messages, 3), false);
   assert.equal(canCompactHistory(messages, 1), true);
   assert.strictEqual(folded[4], messages[4]);
   assert.strictEqual(folded[6], messages[6]);
   assert.strictEqual(folded.at(-4), messages.at(-1));
   assert.deepEqual(folded.slice(-3), unfinished);
-  assert.ok(wireText(folded[8]).length < wireText(messages[8]).length);
+  assert.deepEqual(folded.slice(4), [...messages.slice(4), ...unfinished]);
   assert.deepEqual(repairHistory(folded), folded);
 });
 
 for (const needsCompaction of [false, true]) {
-  test(`third turn folds long prior tool history (compaction required: ${needsCompaction})`, async (t) => {
+  test(`history compaction folds safe reads and preserves failed and signed history (summary: ${needsCompaction})`, async t => {
     let session;
     const root = await temp(t, () => session?.close());
-    const messages = longEarlyHistory(needsCompaction ? long.repeat(60) : "");
+    const prior = longEarlyHistory(needsCompaction ? long.repeat(60) : "");
+    const safe = [user("查看片段"), ...prior.slice(7, 7 + 60), assistant(block("片段核对完毕"))];
+    const protectedTurn = [...prior.slice(4, 7), prior.at(-1)];
+    const messages = [...prior.slice(0, 4), ...safe, ...protectedTurn];
     await save(root, "desktop-chat.json", messages);
     session = await (await runtime()).openTask(root, resources, process.execPath);
     const model = await modelServer(t, (res, request) =>
@@ -354,14 +358,15 @@ for (const needsCompaction of [false, true]) {
       assert.equal(summary.max_tokens ?? summary.max_completion_tokens, 1000);
       assert.match(wireText(summary.messages.at(-1)), /用户\[1\] 历史意图 0/);
       assert.equal(history.compaction.summary, "第一回合摘要");
-      assert.ok(chat.tools.length);
       assert.match(chat.messages.map(wireText).join("\n"), /<compaction_summary>[\s\S]*第一回合摘要/);
+    } else {
+      const receipt = model.requests[0].request.messages.find(m => m.tool_call_id === "early-1");
+      assert.match(wireText(receipt), /folded.*status=succeeded/);
     }
-    assert.deepEqual(history.messages.filter(m => m.role === "user").map(wireText),
-      needsCompaction ? ["检查整个编曲", "继续编曲"] : ["历史意图 0", "检查整个编曲", "继续编曲"]);
-    assert.deepEqual(history.messages.find(m => m.toolCallId === "early-1"), messages[8]);
-    const sent = model.requests.at(-1).request.messages.find(m => m.tool_call_id === "early-1");
-    assert.ok(wireText(sent).length < wireText(messages[8]).length);
+    assert.deepEqual(history.messages.filter(m => m.role === "user").map(wireText), needsCompaction
+      ? ["检查整个编曲", "继续编曲"] : ["历史意图 0", "查看片段", "检查整个编曲", "继续编曲"]);
+    const sent = model.requests.at(-1).request.messages.find(m => m.tool_call_id === "early-0");
+    assert.deepEqual(JSON.parse(wireText(sent)), JSON.parse(wireText(protectedTurn[2])));
     const audit = [...(history.archivedMessages ?? []), ...history.messages];
     assert.deepEqual(audit.slice(0, messages.length).map(wireText), messages.map(wireText));
   });
@@ -1132,6 +1137,7 @@ test("normal mixer schema stays minimal and the other slim schemas stay static a
     const { description, parameters } = first.tools.find(t => t.function.name === name).function;
     return { name, description, parameters };
   };
+  assert.match(wireText(first.messages[0]), /最终正式回复中简要记录影响结果的关键编曲或设计决策/);
   const minimal = declaration("music_mix");
   const mix = minimal.parameters.properties;
   assert.deepEqual(minimal, v2ToolDeclarationForModel("music_mix", { mix: "minimal" }));
@@ -1886,7 +1892,8 @@ test("DAW locks persist and guard model edits while live blueprint invariants re
   await session.close();
   session = await open();
   assert.deepEqual(session.getSyncState().invariants.lockedScopes, [lock]);
-  await session.chat("尝试修改锁区", model.config, () => {});
+  const config = { ...model.config, contextWindow: 64000 };
+  await session.chat("尝试修改锁区", config, () => {});
   const requestText = model.requests[2].request.messages.map(wireText).join("\n");
   assert.match(requestText, /LOCKED_DO_NOT_MODIFY/);
   assert.match(requestText, /lockScope.*保留贝斯/);
@@ -1895,9 +1902,8 @@ test("DAW locks persist and guard model edits while live blueprint invariants re
   const blueprint = resultOf(1, "blueprint");
   const replay = resultOf(3, "blueprint");
   assert.ok(blueprint.blueprint);
-  assert.equal(replay.payload_truncated, true);
-  assert.equal(replay.revision, blueprint.revision);
   assert.equal(replay.revision_confirmed, false);
+  assert.deepEqual(replay, blueprint);
   assert.deepEqual(JSON.parse(wireText((await load(root)).messages.find(m => m.toolCallId === "blueprint"))), blueprint);
   assert.equal(resultOf(3, "blocked").error_code, "locked_scope_violation");
   assert.equal(resultOf(3, "blocked").locks[0].scope_id, lock.scope_id);
@@ -1911,7 +1917,7 @@ test("DAW locks persist and guard model edits while live blueprint invariants re
   await session.close();
   session = await open();
   assert.deepEqual(session.getSyncState().invariants.lockedScopes, []);
-  await session.chat("修改已解锁的贝斯", model.config, () => {});
+  await session.chat("修改已解锁的贝斯", config, () => {});
   assert.equal(resultOf(5, "allowed").status, "succeeded");
   assert.equal((await session.summary()).tracks[0].note_count, 1);
 });
@@ -4182,6 +4188,13 @@ test("Batch 1 validates stable operation bindings and redacts diagnostics from s
     ledger: { dropped: 2, gap: "ENOSPC", summaryId: binding.operation_id } });
 });
 
+test("Desktop score budget re-exports every Core projection", async () => {
+  const desktop = await import("../src/score-budget.ts");
+  const core = await import("../../music_agent_core/packages/pi-core/src/score-budget.ts");
+  assert.deepEqual(Object.keys(desktop), Object.keys(core));
+  for (const name of Object.keys(core)) assert.strictEqual(desktop[name], core[name], name);
+});
+
 test("score pages append on wire across direct, nested batch and PTC inspections with a single page on disk", async t => {
   let chat;
   const root = await temp(t, () => chat?.close());
@@ -4626,7 +4639,7 @@ test("reasoning is stripped even on tiny completed turns, with valid Pi usage an
   }
 });
 
-test("a recovered rejected write protects receipts without pinning completed reasoning on the next request", async () => {
+test("a recovered rejected write keeps the failed call group and reasoning intact", async () => {
   const { emptyHistory, sanitizeMessagesForRequest, estimateTokens } = await contextManager();
   const { historyForWorker, projectOldTurns } = await import("../src/context-optimizer.ts");
   const program = id => call(id, "music_program", { code: "/*" + long + "*/return 1" });
@@ -4652,9 +4665,7 @@ test("a recovered rejected write protects receipts without pinning completed rea
   const replay = prior => sanitizeMessagesForRequest(projected.messages, "test", "openai-completions", prior);
   const next = replay(worker);
   assert.deepEqual(replay(history), next);
-  assert.doesNotMatch(JSON.stringify(next), /"thinking"/);
-  assert.deepEqual(next.filter(m => m.role === "toolResult"), original.filter(m => m.role === "toolResult"));
-  assert.deepEqual(next[3].content, [program("bad")]);
+  assert.deepEqual(next, original);
   assert.equal(estimateTokens(messages, worker), estimateTokens(JSON.stringify(next.map(({ usage, ...m }) => m))));
   assert.deepEqual(messages, original);
 
@@ -4760,6 +4771,7 @@ async function flashStream(messages, limits = { contextWindow: 128000, maxTokens
 
 test("manual compact estimates wire tool declarations and the succeeded program stub without changing the audit", async t => {
   const { createDesktopChat } = await import("../src/chat-service.ts");
+  const { projectOldTurns } = await import("../src/context-optimizer.ts");
   const { emptyHistory, estimateTokens } = await contextManager();
   const { v2ToolDeclarationForModel } = await import("../../music_agent_core/index.ts");
   const args = { code: "/*" + long.repeat(6) + "*/return 1" };
@@ -4780,11 +4792,13 @@ test("manual compact estimates wire tool declarations and the succeeded program 
   const wire = model.requests[0].request;
   const tools = wire.tools.map(({ function: { name, description, parameters } }) => ({ name, description, parameters }));
   const stub = JSON.parse(wire.messages.flatMap(m => m.tool_calls ?? []).find(c => c.id === "script").function.arguments);
-  assert.match(stub.code, /^\/\* omitted succeeded/);
+  assert.equal(stub.source_bytes, Buffer.byteLength(args.code));
   assert.equal(Buffer.byteLength(JSON.stringify(tools.find(t => t.name === "music_mix"))), 1602);
-  const projected = structuredClone(messages);
-  projected[1].content[0].arguments = stub;
-  const expected = tools => estimateTokens(JSON.stringify({ compaction: null, anchors, tools, messages: projected })) + tools.length * 12;
+  const projected = projectOldTurns({ messages }).messages;
+  assert.deepEqual(projected[1].content[0].arguments, stub);
+  const expected = tools => estimateTokens({
+    compaction: null, anchors, tools, messages: projected, turnSnapshots: normal.turnSnapshots,
+  }) + tools.length * 12;
   assert.equal(normal.lastUsage.estimatedTokens, expected(tools));
   const mixTools = tools.filter(t => ["music_inspect", "music_mix", "music_batch", "music_skill"].includes(t.name))
     .map(t => t.name === "music_mix" ? v2ToolDeclarationForModel(t.name) : t);
@@ -4993,7 +5007,7 @@ test("PTC stubs only after a closed, unsigned or readable Completions turn with 
     receipt(good), tool("parallel", { status: "succeeded" }), assistant(block("完成")),
   ] });
   const success = make();
-  assert.match(projectOldTurns(historyForWorker(success)).messages[1].content[1].arguments.code, /^\/\* omitted succeeded/);
+  assert.equal(projectOldTurns(historyForWorker(success)).messages[1].content[1].arguments.source_bytes, Buffer.byteLength(args.code));
   for (const [why, change] of [
     ["unfinished", h => h.messages.pop()],
     ["missing parallel result", h => h.messages.splice(3, 1)],
@@ -5062,7 +5076,7 @@ test("edit_midi and nested write-batch stubs preserve scope, counts and receipt 
   const replay = projectOldTurns({ ...emptyHistory(), messages }).messages;
   assert.equal(replay.length, messages.length);
   assert.deepEqual(replay[1].usage, emptyUsage());
-  assert.deepEqual(replay[1].content[0].arguments, { historical_summary: true, action: "edit_midi", track_id: "lead",
+  assert.deepEqual(replay[1].content[0].arguments, { historical_summary: true, op: "music_arrange", action: "edit_midi", track_id: "lead",
     notes_count: 50, cc_count: 1, status: "succeeded", revision: 5, written_range: directReceipt.written_range,
     added: 49, note_diagnostics: diagnostic });
   const summary = replay[3].content[0].arguments;
@@ -5116,7 +5130,7 @@ test("large edit_midi and PTC arguments execute and persist intact, then are stu
   assert.deepEqual(wireArgs(model.requests[2], "dense"), direct);
   assert.deepEqual(wireArgs(model.requests[2], "script"), program);
   assert.equal(wireArgs(model.requests[3], "dense").notes_count, direct.notes.length);
-  assert.match(wireArgs(model.requests[3], "script").code, /^\/\* omitted succeeded/);
+  assert.equal(wireArgs(model.requests[3], "script").source_bytes, Buffer.byteLength(program.code));
   assert.deepEqual(calls.map(([name]) => name), ["music_arrange", "music_inspect"]);
   assert.deepEqual(calls[0][1].notes, direct.notes);
   const saved = await load(root);
@@ -5236,6 +5250,71 @@ test("B2 non-Flash checks every packet and never projects the current batch or r
   assert.equal(wrapped.terminal().failure.retryable, false);
 });
 
+test("duplicate exploration reads require matching confirmed revision and recorded Desktop evidence", async () => {
+  const { projectOldTurns } = await import("../src/context-optimizer.ts");
+  const readArgs = { session_id: "s", view: "clips", track_ids: ["lead"], offset: 8 };
+  const body = { status: "succeeded", revision_confirmed: true, revision: 7, session_id: "s",
+    view: "clips", tracks: [{ track_id: "lead", details: long }], project_state: { saved: true } };
+  const turn = (id, args, result) => [
+    { ...user("查看片段"), turnId: id }, assistant(call(id, "music_inspect", args)),
+    { ...tool(id, { ...result, operation_id: id }), lockedScopes: anchors.lockedScopes, mode: "chat" },
+    assistant(block("主旋律继续使用当前音色")),
+  ];
+  const snapshot = { session_id: "s", revision: 7, manualEdits: [] };
+  const history = { messages: [
+    ...turn("old", readArgs, body),
+    ...turn("new", { offset: 8, track_ids: ["lead"], view: "clips", session_id: "s" }, body),
+  ], turnSnapshots: { old: snapshot, new: snapshot } };
+  const original = structuredClone(history);
+  const projected = projectOldTurns(history);
+  assert.deepEqual(JSON.parse(wireText(projected.messages[2])), {
+    historical_summary: true, duplicate_read: true, status: "succeeded",
+    session_id: "s", revision: 7, revision_confirmed: true, view: "clips",
+  });
+  assert.strictEqual(projected.messages[6], history.messages[6]);
+  assert.strictEqual(projected.messages[3], history.messages[3]);
+  assert.deepEqual(history, original);
+  for (const change of [
+    h => h.messages[6].content = [block(JSON.stringify({ ...body, revision_confirmed: false }))],
+    h => h.messages[6].content = [block(JSON.stringify({ ...body, revision_confirmed: undefined }))],
+    h => h.messages[6].content = [block(JSON.stringify({ ...body, project_state: { saved: false } }))],
+    h => h.messages[6].lockedScopes = [],
+    h => { delete h.messages[2].lockedScopes; delete h.messages[6].lockedScopes; },
+    h => h.messages[6].mode = "readOnly",
+    h => h.messages[5].content[0].arguments.offset = 16,
+    h => h.turnSnapshots.new = { ...snapshot, manualEdits: [{ track_id: "lead", seq: 1 }] },
+  ]) {
+    const changed = structuredClone(history);
+    change(changed);
+    assert.deepEqual(projectOldTurns(changed).messages, changed.messages, String(change));
+  }
+});
+
+test("confirmed duplicate Desktop reads fold on the next wire turn and keep both audit receipts", async t => {
+  const { createDesktopChat } = await import("../src/chat-service.ts");
+  let chat;
+  const root = await temp(t, () => chat?.close());
+  const body = { status: "succeeded", session_id: "session", revision: 7, revision_confirmed: true,
+    tracks: [{ track_id: "lead", name: "主旋律", details: "x".repeat(800) }] };
+  chat = await createDesktopChat(root, resources, process.execPath, async () => body,
+    async () => ({ session_id: "session", revision: 7 }), async () => anchors);
+  const model = await modelServer(t, (res, _, n) => {
+    if (n === 1 || n === 3) return invokeTool(res, "read-" + n, "music_inspect", { view: "clips" });
+    answer(res, "继续保留主旋律");
+  });
+  for (let i = 0; i < 3; i++) await chat.prompt("查看片段", model.config, () => {});
+  const wire = model.requests[4].request.messages;
+  const receipts = wire.filter(m => m.role === "tool").map(m => JSON.parse(wireText(m)));
+  assert.equal(receipts[0].duplicate_read, true);
+  assert.equal(receipts[1].duplicate_read, undefined);
+  const saved = (await load(root)).messages.filter(m => m.role === "toolResult");
+  assert.equal(saved.length, 2);
+  for (const message of saved) {
+    assert.equal(JSON.parse(wireText(message)).duplicate_read, undefined);
+    assert.deepEqual(message.lockedScopes, anchors.lockedScopes);
+  }
+});
+
 test("inferred revisions keep write, recovery and unpaired receipts intact under pressure", async () => {
   const { foldOlderTurns } = await import("../src/context-optimizer.ts");
   const body = { status: "succeeded", revision: 9, revision_confirmed: false, details: long };
@@ -5276,7 +5355,7 @@ test("low output headroom folds safe historical receipts while preserving recove
   ];
   const original = structuredClone(messages);
   const limits = { contextWindow: 72_000, maxTokens: 20_000 };
-  const history = { ptcRecovery: { request: "恢复编曲", writes: ["pending"] }, protectedTurnIds: ["protected"] };
+  const history = { protectedTurnIds: ["recovery", "protected"] };
   const { current, packets, request, sent, wrapped } = await flashStream(messages, limits, undefined, "test", { history });
   const receipts = packet => packet.filter(m => m.role === "toolResult");
   assert.equal((await request()).stopReason, "stop");
@@ -5293,8 +5372,9 @@ test("low output headroom folds safe historical receipts while preserving recove
   assert.match(JSON.stringify(packets[1]), /输出余量偏紧.*及时返回工具调用/);
   const actual = receipts(packets[1]);
   assert.match(wireText(actual.find(m => m.toolCallId === "safe")), /folded.*status=succeeded.*rev=10/);
-  assert.deepEqual(actual.filter(m => m.toolCallId !== "safe"),
-    [...receipts(original).filter(m => m.toolCallId !== "safe"), activeReceipt]);
+  assert.match(wireText(actual.find(m => m.toolCallId === "newer")), /folded.*status=succeeded.*rev=10/);
+  const eligible = m => !["safe", "newer"].includes(m.toolCallId);
+  assert.deepEqual(actual.filter(eligible), [...receipts(original).filter(eligible), activeReceipt]);
   assert.deepEqual(packets[1].find(m => m.content?.some?.(part => part.id === "signed")).content, signed.content);
   assert.deepEqual(packets[1].at(-2).content, live.content);
   assert.deepEqual(wrapped.terminal().history, original);
@@ -5363,7 +5443,9 @@ test("Flash folds stale current results only below the output floor and keeps th
   assert.equal(wrapped.terminal().attempts, 1);
   assert.equal(sent.length, 2);
   assert.ok(sent[1].max_tokens >= 8192);
-  assert.match(byId(sent[1], "read-0"), /folded.*rev=8.*trk=piano/);
+  assert.deepEqual(JSON.parse(byId(sent[1], "read-0")), {
+    status: "succeeded", revision: 8, track_id: "piano", payload_truncated: true,
+  });
   for (const id of ["a", "b", "last"]) assert.deepEqual(JSON.parse(byId(sent[1], id)), midi);
   assert.deepEqual(sent[1].messages.filter(m => m.role !== "tool").slice(0, -1),
     sent[0].messages.filter(m => m.role !== "tool"));
@@ -5373,23 +5455,39 @@ test("Flash folds stale current results only below the output floor and keeps th
   assert.deepEqual(sent[2].messages.slice(0, -2), sent[1].messages);
 });
 
-test("emergency folding keeps errors, skills, step diagnostics and earlier user context", async () => {
-  const { emergencyToolResults } = await import("../src/context-optimizer.ts");
-  const diagnostic = [{ track_id: "piano", requested_new_notes: 10, added: 9, dropped_notes: 1 }];
-  const large = { status: "succeeded", revision: 9, output: "x".repeat(2000) };
-  const program = { ...tool("program", { ...large, steps: [{ step: 2, status: "succeeded", note_diagnostics: diagnostic }] }),
-    toolName: "music_program" };
-  const current = [user("old"), assistant(call("old")), tool("old", large), user("new"),
-    assistant(call("error"), call("skill", "music_skill"), call("program", "music_program")),
-    tool("error", { error_code: "bad_input", ...large }, true), { ...tool("skill", large), toolName: "music_skill" }, program,
-    assistant(call("one")), tool("one", large), assistant(call("two")), tool("two", large)];
-  const results = emergencyToolResults(current);
-  assert.deepEqual(results.map(m => m.toolCallId), ["program"]);
-  const body = JSON.parse(wireText(results[0]));
-  assert.equal(body.revision, 9);
-  assert.equal(body.steps[0].step, 2);
-  assert.deepEqual(body.steps[0].note_diagnostics, diagnostic);
-  assert.equal(body.payload_truncated, true);
+test("emergency folding shares the protected call-group boundary with normal compaction", async () => {
+  const { emergencyToolGroups, emergencyToolResults, foldOlderTurns, projectOldTurns } =
+    await import("../src/context-optimizer.ts");
+  const read = { status: "succeeded", revision: 9, details: "x".repeat(2000) };
+  const write = { status: "succeeded", revision: 9, steps: [] };
+  const program = { ...tool("program", write), toolName: "music_program" };
+  const active = [user("old"), assistant(call("old")), tool("old", read), user("new"),
+    assistant(call("sibling"), call("program", "music_program", { code: "return 1" })), tool("sibling", read), program,
+    assistant(call("one")), tool("one", read), assistant(call("two")), tool("two", read)];
+  const completed = current => [...current.slice(3), assistant(block("完成"))];
+  assert.deepEqual(emergencyToolResults(active), [],
+    "a program protects its parallel sibling even when its own result is small");
+  assert.ok(emergencyToolResults(active, {}, 256).some(entry => entry.toolCallId === "one"));
+  for (const evidence of [
+    { partial_write: true }, { status: "failed" }, { status: "unknown" }, { write_state: "uncertain" },
+  ]) {
+    const current = active.with(6, { ...tool("program", { ...write, ...evidence }), toolName: "music_program" });
+    const messages = completed(current);
+    assert.deepEqual(emergencyToolResults(current), []);
+    assert.deepEqual(emergencyToolResults(current, {}, 256), []);
+    assert.deepEqual(foldOlderTurns({ messages }, 0), messages);
+    const projection = projectOldTurns({ messages });
+    assert.equal(projection.minKeep, 1);
+    assert.equal(projection.archiveEnd, 0);
+    assert.deepEqual(projection.messages, messages);
+  }
+  const signed = structuredClone(active);
+  signed[4].content[1].thoughtSignature = "signed-write";
+  assert.deepEqual(emergencyToolGroups(signed), []);
+  assert.equal(projectOldTurns({ messages: completed(signed) }).minKeep, 1);
+  const recovery = { ptcRecovery: { request: "old", writes: ["pending"] } };
+  assert.deepEqual(emergencyToolGroups(active, recovery), []);
+  assert.deepEqual(foldOlderTurns({ ...recovery, messages: completed(active) }, 0), completed(active));
 });
 
 test("Flash reserves calibrated Chinese input space within a custom window", async () => {

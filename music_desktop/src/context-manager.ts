@@ -1,6 +1,6 @@
 import {
-  truncateSkillText, compactToolPayload, foldHistoricalToolMessages, projectMidiEventPage,
-  emptyUsage, projectTurnReasoning, resolveModelLimits as inferModelLimits, type ModelLimits,
+  truncateSkillText, compactToolPayload, projectMidiEventPage,
+  emptyUsage, isReadOnlyMusicTool, needsRecovery, projectTurnReasoning, resolveModelLimits as inferModelLimits, type ModelLimits,
 } from "../../music_agent_core/index.ts";
 import { writeJsonAtomic } from "./atomic-json.ts";
 import { randomUUID } from "node:crypto";
@@ -382,7 +382,10 @@ function completedHistoryForRequest(
     // settleHistory can save partial text as "stop" after an abort or failure.
     if (turn.at(-1) === messages.at(-1) && (!previous?.lastCommittedTurnId || previous.lastCommittedTurnId === id) &&
         (previous?.ptcRecovery || previous?.lastTurnOutcome && !completedOutcome(previous.lastTurnOutcome, "reasoning"))) return turn;
-    return projectTurnReasoning(turn, normalizeProtocol(protocol));
+    return projectTurnReasoning(turn, normalizeProtocol(protocol), {
+      isReadOnly: isReadOnlyMusicTool, needsRecovery,
+      recoveryPending: !!(previous?.ptcRecovery || previous?.interruptedWrite),
+    });
   });
 }
 
@@ -447,6 +450,9 @@ export function sanitizeMessagesForRequest(
       return [{ ...message, content: [{ type: "text", text: "历史技能调用，仅供参考。正文已省略，需要时重新加载。" }] }];
     }
     if (message.role === "toolResult") {
+      // Only the Core history projection uses the recorded lock and mode.
+      delete message.lockedScopes;
+      delete message.mode;
       if (typeof message.content === "string") message.content = historicalReceiptText(message.content);
       else for (const part of message.content) {
         if (part.type === "text" && part.text) part.text = historicalReceiptText(part.text);
@@ -514,8 +520,15 @@ const diagnosticKeys = [
   "true_peak_dbtp", "true_peak_warning", "suggested_master_trim_db", "render_tail_mode",
   "note_diagnostics",
   "status",
+  "session_id",
   "revision",
   "revision_confirmed",
+  "partial_write",
+  "partial_failure",
+  "unknown_write",
+  "writeState",
+  "write_state",
+  "recovery_required",
   "project_state",
   "error_code",
   "error_category",
@@ -749,44 +762,6 @@ export function canCompactHistory(
   const cut = compactionBoundary(turns, keep);
   if (!cut || !overheadTokens) return cut > 0;
   return estimateTokens(completedHistoryForRequest(turns.slice(0, cut).flat()).map(message => message.content)) > overheadTokens;
-}
-
-export function foldOlderTurns(
-  messages: HistoryMessage[],
-  keep: number,
-): HistoryMessage[] {
-  const turns = splitTurns(messages);
-  const cut = compactionBoundary(turns, keep);
-  if (cut === 0) return messages;
-  return foldToolPayloads(turns.slice(0, cut).flat()).concat(turns.slice(cut).flat());
-}
-
-export function foldCompletedTurns(messages: HistoryMessage[]): HistoryMessage[] {
-  return splitTurns(messages).flatMap((turn) => {
-    const last = turn.at(-1);
-    return last?.role === "assistant" && (!last.stopReason || last.stopReason === "stop")
-      ? foldToolPayloads(turn)
-      : turn;
-  });
-}
-
-function foldToolPayloads(messages: HistoryMessage[]): HistoryMessage[] {
-  const folded = foldHistoricalToolMessages(messages, { keepRecentToolTurns: 0 });
-  return folded.messages.map((message: HistoryMessage, index: number) => {
-    const source = messages[index];
-    if (message === source) return message;
-    if (
-      source.role === "assistant" &&
-      Array.isArray(source.content) &&
-      source.content.some((part) =>
-        Object.keys(part).some((key) => /signature/i.test(key)),
-      )
-    ) {
-      return source;
-    }
-    // An error is already bounded on ingress and retains its recovery instructions.
-    return source.role === "toolResult" && source.isError ? source : message;
-  });
 }
 
 export async function compactHistory(

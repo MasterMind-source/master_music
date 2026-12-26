@@ -1,4 +1,4 @@
-import { budgetActiveScoreMessages, budgetScoreMessages, hasScoreResult } from "./score-budget.ts";
+import { budgetActiveScoreMessages, budgetScoreMessages } from "./score-budget.ts";
 // This process has a task-private HOME, no shell tools and no direct file or engine tools.
 import { ProxyAgent, setGlobalDispatcher } from "undici";
 import { lifecycle } from "./lifecycle.ts";
@@ -35,7 +35,7 @@ import {
   SECTION_REUSE_GUIDANCE, prepareMixArguments, VOCAL_GUIDANCE, vocalGuidanceFor, vocalMixGuidanceFor,
   ExecutionBudgetTracker, v2VocalPatchSchemaForModel,
 } from "../../music_agent_core/index.ts";
-import { compactHistory, emergencyToolResults, foldOlderTurns, projectOldTurns, shortenToolResult, taskTool } from "./context-optimizer.ts";
+import { compactHistory, emergencyToolGroups, emergencyToolResults, foldOlderTurns, projectOldTurns, taskTool } from "./context-optimizer.ts";
 import { modelThinking } from "./composer-options.ts";
 import { confirmedGainReply, exactGainEdit } from "./chat-verification.ts";
 import { REPLY_STYLE_GUIDANCE, resolveReplyStyle } from "./reply-styles.ts";
@@ -116,6 +116,7 @@ const NORMAL_SYSTEM = [
   "仅最后一份工程快照及其之后的工具回执是当前工程状态的权威依据。更早的快照和回执只提供历史背景。编辑权限、锁定范围、技能及恢复指令以本轮消息末尾的指令和后续工具回执为准。project_state 只更新列出的字段，uncertain 表示写入尚未核实，禁止自动重写。revision_confirmed=false 的版本不能作为写入基线。",
   "快照中的 volume_db 是绝对增益；相对调整直接用当前值计算。缺少字段、选区不明或修订冲突时再核对。",
   REPLY_STYLE_GUIDANCE,
+  "最终正式回复中简要记录影响结果的关键编曲或设计决策。",
 ].join("\n\n");
 
 function vocalInstructions(message) {
@@ -645,8 +646,7 @@ export function createRequestStream(
   let diagnostics;
   let uncertainWrite = false;
   let toolReturned = false;
-  const resultBudgets = new Map();
-  const foldedResults = new Map();
+  let foldedResults = new Map();
   let interruptedWrite = message.history.interruptedWrite;
   const lastUser = audit.findLastIndex(entry => entry.role === "user");
   const lastPrompt = lastUser < 0 ? undefined : audit[lastUser].content;
@@ -740,7 +740,8 @@ export function createRequestStream(
     let triedEmergencyFold = false;
     let triedEmergencySummary = false;
     const [system, ...active] = context.messages;
-    const activeScores = new Set(active.filter(hasScoreResult).map(entry => entry.toolCallId));
+    const emergencyReplay = { lastProtocol: model.api, ptcRecovery: message.history.ptcRecovery, interruptedWrite };
+    const eligibleResults = new Set(emergencyToolGroups(active, emergencyReplay).flat().map(entry => entry.toolCallId));
     // Continuations append to this same request copy, including across retries.
     const current = budgetActiveScoreMessages(active).map((entry, index) => {
       if (index !== 0 || entry.role !== "user") return entry;
@@ -749,7 +750,7 @@ export function createRequestStream(
       return { ...entry, content: typeof entry.content === "string" ? entry.content + suffix
         : [...entry.content, { type: "text", text: suffix }] };
     });
-    function requestContext(requestHistory = history, summary = compaction) {
+    function requestContext(requestHistory = history, summary = compaction, results = foldedResults) {
       const messages = sanitizeMessagesForRequest(
         requestHistory,
         model.id,
@@ -759,9 +760,8 @@ export function createRequestStream(
       // Prior usage describes a different prefix. Invalidate only the request
       // copy so Pi can estimate the rebuilt context on every provider.
       const rebuilt = entry => entry.role === "assistant" ? { ...entry, usage: emptyUsage() } : entry;
-      const shorten = entry => entry.role === "toolResult" && entry.toolName !== "music_batch" &&
-        !skillLoads.has(entry.toolCallId) && resultBudgets.has(entry.toolCallId)
-        ? shortenToolResult(entry, resultBudgets.get(entry.toolCallId)) : entry;
+      const hasFoldedResults = results.size && current.some(entry =>
+        eligibleResults.has(entry.toolCallId) && results.has(entry.toolCallId));
       const prepared = {
         ...context,
         messages: [
@@ -770,11 +770,8 @@ export function createRequestStream(
           ...budgetScoreMessages(messages.map(rebuilt)),
           projectMessage,
           ...(headroomHint ? [userMessage("本轮输出余量偏紧。可优先完成一个范围明确、可独立验证的步骤，参数齐备后及时返回工具调用。")] : []),
-          ...(resultBudgets.size || foldedResults.size ? current.map(entry => {
-            if (entry.role !== "toolResult") return rebuilt(entry);
-            if (activeScores.has(entry.toolCallId)) return entry;
-            return shorten(foldedResults.get(entry.toolCallId) ?? entry);
-          }) : current),
+          ...(hasFoldedResults ? current.map(entry => entry.role === "assistant" ? rebuilt(entry) :
+            eligibleResults.has(entry.toolCallId) ? results.get(entry.toolCallId) ?? entry : entry) : current),
         ],
       };
       if (wrapUp)
@@ -832,12 +829,14 @@ export function createRequestStream(
       }
       while (overflowBudgets.length) {
         const budget = overflowBudgets.shift();
-        for (const entry of current) {
-          if (entry.role === "toolResult" && entry.toolName !== "music_batch" && entry.toolCallId && !activeScores.has(entry.toolCallId))
-            resultBudgets.set(entry.toolCallId, budget);
+        const results = new Map(foldedResults);
+        for (const entry of emergencyToolResults(active, emergencyReplay, budget)) {
+          const earlier = results.get(entry.toolCallId);
+          if (!earlier || estimateTokens(entry) < estimateTokens(earlier)) results.set(entry.toolCallId, entry);
         }
-        const candidate = requestContext();
+        const candidate = requestContext(history, compaction, results);
         if (estimated(candidate) < estimated(nextContext)) {
+          foldedResults = results;
           const currentIds = new Set(current.filter(entry => entry.role === "toolResult" && entry.toolName === "music_skill").map(entry => entry.toolCallId));
           send({ type: "skill-load-visibility", loads: candidate.messages
             .filter(entry => entry.role === "toolResult" && currentIds.has(entry.toolCallId))
@@ -960,7 +959,7 @@ export function createRequestStream(
           // be sent. Reuse the folded copies on subsequent steps of the turn.
           if (!uncertainWrite && !triedEmergencyFold) {
             triedEmergencyFold = true;
-            const results = emergencyToolResults(current).filter(entry => !activeScores.has(entry.toolCallId));
+            const results = emergencyToolResults(active, emergencyReplay);
             if (results.some(entry => !foldedResults.has(entry.toolCallId))) {
               status("compacting", "正在缩短本轮较早的工具结果");
               for (const entry of results) foldedResults.set(entry.toolCallId, entry);

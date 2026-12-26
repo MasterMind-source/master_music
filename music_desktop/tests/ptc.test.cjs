@@ -83,7 +83,8 @@ test("completed PTC stubs UTF-8 source at 1,500 bytes and leaves the original fi
     const projected = projectOldTurns(history).messages;
     const actual = projected[1].content[1].arguments;
     if (suffix) {
-      assert.match(actual.code, /^\/\* omitted succeeded music_program \(1500 bytes, 1 steps\) \*\/$/);
+      assert.deepEqual(actual, { historical_summary: true, op: PROGRAM, status: "succeeded", revision: 2,
+        source_bytes: 1500, step_count: 1, steps: [{ step: 1, tool: "music_inspect", status: "succeeded" }] });
       assert.deepEqual(projected[1].usage, emptyUsage());
       assert.notEqual(writeFingerprint(PROGRAM, actual), fingerprint);
     } else assert.deepEqual(projected, original);
@@ -92,5 +93,38 @@ test("completed PTC stubs UTF-8 source at 1,500 bytes and leaves the original fi
     assert.deepEqual(archivePrefix(history, projected), {});
     assert.deepEqual(messages, original);
     assert.equal(writeFingerprint(PROGRAM, args), fingerprint);
+  }
+});
+
+test("completed PTC stubs the 2,048 byte cumulative boundary only when the replacement saves bytes", async () => {
+  const { projectOldTurns } = await import("../src/context-optimizer.ts");
+  const { isReadOnlyMusicTool, needsRecovery, projectCompletedToolTurns } = await import("../../music_agent_core/index.ts");
+  const args = bytes => ({ code: "x".repeat(bytes - Buffer.byteLength('{"code":""}')) });
+  const program = (id, bytes, diagnostic) => [
+    { role: "assistant", stopReason: "toolUse", content: [
+      { type: "toolCall", id, name: "music_program", arguments: args(bytes) },
+    ] },
+    { role: "toolResult", toolCallId: id, toolName: "music_program", content: JSON.stringify({
+      status: "succeeded", revision: 5, steps: [
+        { step: 1, tool: "music_arrange", status: "succeeded", note_diagnostics: diagnostic },
+      ],
+    }) },
+  ];
+  for (const bytes of [1023, 1024]) {
+    const messages = [{ role: "user", content: "继续编配" },
+      ...program("a", bytes), ...program("b", 1024, ["x".repeat(1300)]),
+      { role: "assistant", content: "保留主旋律", stopReason: "stop" }];
+    const original = structuredClone(messages);
+    const result = projectOldTurns({ messages });
+    const core = projectCompletedToolTurns(messages, {
+      activeTurn: false, defaultApi: "openai-completions", isReadOnly: isReadOnlyMusicTool, needsRecovery,
+    });
+    assert.deepEqual(result.messages, core.messages);
+    assert.equal(result.minKeep, 0);
+    assert.equal(result.messages[1].content[0].arguments.historical_summary, bytes === 1024 ? true : undefined);
+    assert.strictEqual(result.messages[3], messages[3]);
+    assert.strictEqual(result.messages[4], messages[4]);
+    assert.strictEqual(result.messages.at(-1), messages.at(-1));
+    assert.deepEqual(messages, original);
   }
 });

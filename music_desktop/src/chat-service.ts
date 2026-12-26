@@ -1078,12 +1078,12 @@ export async function createDesktopChat(
         if (!turn.cancelled && resumedGainReply) {
           terminal = {
             type: "done", text: resumedGainReply,
-            current: [userMessage(text), { role: "assistant", content: resumedGainReply, source: "engine-receipt" }],
+            current: [userMessage(text), { role: "assistant", content: resumedGainReply, stopReason: "stop", source: "engine-receipt" }],
           };
         } else if (!turn.cancelled && velocityEdit?.clarification) {
           terminal = {
             type: "done", text: velocityEdit.clarification,
-            current: [userMessage(text), { role: "assistant", content: velocityEdit.clarification }],
+            current: [userMessage(text), { role: "assistant", content: velocityEdit.clarification, stopReason: "stop" }],
           };
         } else if (!turn.cancelled) {
           // Only a durable standalone commit can select a task event. Neither
@@ -1200,7 +1200,7 @@ export async function createDesktopChat(
         terminal = { ...terminal, text: answer, current: [
           ...(terminal.current ?? [userMessage(text)]).filter(m =>
             m.role !== "assistant" || Array.isArray(m.content) && m.content.some(p => p.type === "toolCall")),
-          { role: "assistant", content: answer },
+          { role: "assistant", content: answer, stopReason: "stop" },
         ] };
       }
       const rejectedVelocity = scopedVelocity && !success && settlements.find(s =>
@@ -2151,7 +2151,18 @@ export async function createDesktopChat(
           ? { ...compactBatchReceipt(detached!.receipt), revision: body.revision ?? acceptedRevision,
             project_state, score_summary: detached!.latest }
           : slimToolResponse(m.name, project_state ? { ...payload, project_state } : payload));
+        // Record only observed lock/mode evidence beside explicitly confirmed
+        // reads. The existing turn snapshot supplies selection and manual edits.
+        const readAnchors = !program && !localSkill && !liveWrite && !vocalTool && !isError &&
+          body.revision_confirmed === true && typeof body.session_id === "string" && body.revision === expected
+          ? await getAnchors().catch(() => undefined) : undefined;
+        const readContext = readAnchors && isDeepStrictEqual(readAnchors.lockedScopes, lastAnchors.lockedScopes) &&
+          Array.isArray(readAnchors.lockedScopes) ? {
+            lockedScopes: structuredClone(readAnchors.lockedScopes),
+            mode: { readOnly: !!options.readOnly, composing, creationMode: turn.creationMode },
+          } : undefined;
         entry.result = {
+          ...readContext,
           role: "toolResult",
           toolCallId: m.id,
           toolName: m.name,
