@@ -18,6 +18,11 @@ const runtime = path.resolve(__dirname, "../build/runtime");
 const ffmpeg = nativeAudioFFmpeg(runtime);
 const sample = path.resolve(__dirname, "../../.tmp/chichi_e2e_accompaniment/accompaniment.mproj.json");
 
+function currentPrompt(messages) {
+  const user = messages.findLast(m => m.role === "user");
+  return wireText(user).split("\n\n本轮指令（来自编辑器）", 1)[0];
+}
+
 function longProject() {
   let note_id = 0;
   function track(n, start, end, pitch, gain_db) {
@@ -164,8 +169,9 @@ async function fixture(t, long, hot = false) {
         await hooks.staged?.();
         return answer(res, "已暂存。");
       }
-      const user = body.messages.find((m) => m.role === "user" && wireText(m).includes("听审优化。"));
-      const { diagnosis } = JSON.parse(wireText(user).split("\n").at(-1));
+      const prompt = currentPrompt(body.messages);
+      assert.match(prompt, /^听审优化。/);
+      const { diagnosis } = JSON.parse(prompt.split("\n").at(-1));
       calls.push(diagnosis);
       if (hot) return invokeTool(res, "raise", "music_mix", {
         action: "mix_composite", master: { gain_db: 6 },
@@ -456,7 +462,8 @@ test(
       for await (const chunk of req) chunks.push(chunk);
       const body = JSON.parse(Buffer.concat(chunks));
       if (body.stream) {
-        if (body.messages.some((m) => m.role === "user" && wireText(m) === "完成全曲编排")) {
+        const prompt = currentPrompt(body.messages);
+        if (prompt === "完成全曲编排") {
           if (body.messages.at(-1).role === "tool") return answer(res, "完成全曲。");
           return invokeTool(res, "call-full", "music_batch", {
             steps: [
@@ -475,8 +482,8 @@ test(
           if (mode === "drift") staged = res;
           else answer(res, "完成");
         } else {
-          const second = body.messages.find((m) => m.role === "user" && wireText(m).includes('"round":2'));
-          if (second) assert.ok(wireText(second).includes('"volume_db":-12'));
+          const second = prompt.includes('"round":2');
+          if (second) assert.ok(prompt.includes('"volume_db":-12'));
           invokeTool(res, "call-gain", "music_mix", {
             action: "update",
             track_id: track,

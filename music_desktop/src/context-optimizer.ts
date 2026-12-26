@@ -158,7 +158,7 @@ function unsafeReceipt(body: Record<string, any>): boolean {
       step.response && unsafeReceipt(step.response) || step.batch && unsafeReceipt(step.batch)));
 }
 
-function completeBatch(body: Record<string, any>, calls: Record<string, unknown>[]) {
+function completeBatch(body: Record<string, any>, calls: Record<string, unknown>[]): boolean {
   const count = calls.length;
   if (!count || body.status !== "succeeded" || (body.step_count !== undefined && body.step_count !== count) ||
       (body.steps !== undefined && !Array.isArray(body.steps))) return false;
@@ -272,7 +272,7 @@ function closedToolTurn(turn: HistoryMessage[]) {
       if (unsafeReceipt(body) || (!call.readOnly && body.status !== "succeeded")) return;
       if (call.name === PROGRAM) {
         if (!Array.isArray(body.steps) || (body.step_count !== undefined && body.step_count !== body.steps.length) ||
-            !body.steps.every((step, index) => step.step === index + 1 &&
+            !body.steps.every((step: Record<string, unknown>, index: number) => step.step === index + 1 &&
               typeof step.tool === "string" && step.tool && step.status === "succeeded")) return;
         const sourceBytes = programSourceBytes(call.name, call.args);
         if (sourceBytes >= largeArgumentBytes) {

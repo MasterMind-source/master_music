@@ -142,9 +142,12 @@ export function buildContextWithSystemHook(options: MusicContextOptions) {
       return { ...message, toolsAdded: message.toolsAdded.map((tool: { name: string }) =>
         Object.hasOwn(V2_OP_MAP, tool.name) ? { ...tool, ...v2ToolDeclarationForModel(tool.name as V2MusicToolName) } : tool) };
     });
-    const currentTurn = messages.findLastIndex(message => message?.role === "user");
-    const discloseVocalPatch = currentTurn >= 0 && messages.slice(currentTurn + 1).some(message => {
-      if (message?.role !== "toolResult" || message.isError) return false;
+    let currentTurn = messages.length - 1;
+    while (currentTurn >= 0 && messages[currentTurn]?.role !== "user") currentTurn--;
+    const discloseVocalPatch = currentTurn >= 0 && messages.slice(currentTurn + 1).some((message: {
+      role?: string; isError?: boolean; toolName?: string;
+    }) => {
+      if (message?.role !== "toolResult" || message.isError || typeof message.toolName !== "string") return false;
       const body = toolReadbackBody(message);
       return body.status === "succeeded" && isVocalInspection(message.toolName, body);
     });

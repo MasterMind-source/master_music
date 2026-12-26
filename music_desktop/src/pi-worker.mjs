@@ -728,9 +728,10 @@ export function createRequestStream(
     let triedEmergencyHistory = false;
     let triedEmergencyFold = false;
     let triedEmergencySummary = false;
-    const [system, ...current] = context.messages;
-    const activeScores = new Set(current.filter(hasScoreResult).map(entry => entry.toolCallId));
-    const currentWithScores = budgetActiveScoreMessages(current).map((entry, index) => {
+    const [system, ...active] = context.messages;
+    const activeScores = new Set(active.filter(hasScoreResult).map(entry => entry.toolCallId));
+    // Continuations append to this same request copy, including across retries.
+    const current = budgetActiveScoreMessages(active).map((entry, index) => {
       if (index !== 0 || entry.role !== "user") return entry;
       // Only the request copy carries directives. Pi persists the original user text.
       const suffix = "\n\n" + directives;
@@ -757,11 +758,11 @@ export function createRequestStream(
           ...(summary ? [userMessage(summaryBlock(summary))] : []),
           ...budgetScoreMessages(messages.map(entry => shorten(rebuilt(entry)))),
           projectMessage,
-          ...(resultBudgets.size || foldedResults.size ? currentWithScores.map(entry => {
+          ...(resultBudgets.size || foldedResults.size ? current.map(entry => {
             if (entry.role !== "toolResult") return rebuilt(entry);
             if (activeScores.has(entry.toolCallId)) return entry;
             return shorten(foldedResults.get(entry.toolCallId) ?? entry);
-          }) : currentWithScores),
+          }) : current),
         ],
       };
       if (mixWrapUpAfter !== undefined)

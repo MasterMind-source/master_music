@@ -189,14 +189,14 @@ test("legacy sentinels and byte clipping preserve continuous, zero-gap MIDI pagi
   assert.equal(withoutTotal.page.next_offset, 24);
   assert.equal(withoutTotal.page.has_more, true);
   const visible = recovered.events.map(event => event.note_id);
-  let offset = recovered.page.next_offset;
+  let offset: number | null = recovered.page.next_offset;
   while (offset !== null) {
     const raw = midiPage(offset, Math.min(64, total - offset), total);
     const page = projected(raw, 1800);
     assert.ok(jsonBytes(page) <= 1800);
     visible.push(...page.events.map(event => event.note_id));
     assert.ok(page.events.length > 0);
-    const next = offset + page.events.length;
+    const next: number = offset + page.events.length;
     assert.equal(page.page.has_more, next < total);
     assert.equal(page.page.next_offset, next < total ? next : null);
     offset = page.page.next_offset;

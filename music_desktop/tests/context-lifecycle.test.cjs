@@ -1006,11 +1006,15 @@ test("manual retry reuses the matching failed turn's evidence without marking la
   session = await (await runtime()).openTask(root, resources, process.execPath);
   await ask("检查速度");
   const retried = model.requests.at(-1).request.messages;
-  assert.match(retried.map(wireText).join("\n"), /上次相同请求未完成/);
+  const tail = wireText(retried.at(-1));
+  assert.match(tail, /^检查速度\n\n本轮指令（来自编辑器）/);
+  assert.match(tail, /上次相同请求未完成/);
+  assert.doesNotMatch(retried.slice(0, -1).map(wireText).join("\n"), /本轮指令（来自编辑器）|上次相同请求未完成/);
   assert.equal(retried.filter(m => m.tool_call_id === "checked").length, 1);
-  assert.equal(wireText(retried.at(-1)), "检查速度");
   await ask("检查速度");
-  assert.doesNotMatch(model.requests.at(-1).request.messages.map(wireText).join("\n"), /上次相同请求未完成/);
+  const replay = model.requests.at(-1).request.messages;
+  assert.doesNotMatch(replay.map(wireText).join("\n"), /上次相同请求未完成/);
+  assert.equal(replay.filter(m => m.role === "user" && wireText(m) === "检查速度").length, 2);
 });
 
 test("normal mixer schema stays minimal and the other slim schemas stay static across model windows", async t => {
@@ -2373,7 +2377,13 @@ test("continuation keeps confirmed writes, fences duplicates, and bills each req
   assert.deepEqual(f.calls.map(c => c.context.call), ["created", "remaining"]);
   assert.equal(f.calls[0].context.signal, f.calls[1].context.signal);
   assert.match(wireText(f.requests[4].request.messages.at(-1)), /ptc_write_already_dispatched/);
-  assert.match(wireText(f.requests[2].request.messages.at(-1)), /当前工程版本 5/);
+  for (const { request } of f.requests.slice(2, 4)) {
+    const messages = request.messages;
+    assert.equal(messages.filter(m => m.tool_call_id === "created").length, 1);
+    assert.equal(wireText(messages.at(-2)), "前半段");
+    assert.match(wireText(messages.at(-1)), /^上次输出被截断.*当前工程版本 5/);
+    assert.equal(messages.filter(m => wireText(m).includes("本轮指令（来自编辑器）")).length, 1);
+  }
   for (const { request } of f.requests)
     assert.doesNotMatch(JSON.stringify(request.messages), /discard-|不应创建|不应运行/);
   assert.deepEqual(f.accounting.map(a => [a.request_seq, a.attempt, a.stopReason]), [
@@ -2391,7 +2401,7 @@ test("continuation keeps confirmed writes, fences duplicates, and bills each req
   assert.equal(h.lastTurnOutcome.activity.budget.outputTokens, f.accounting.reduce((n, a) => n + a.output_tokens, 0));
   assert.equal(h.lastTurnOutcome.activity.budget.caps.wall, 600000);
   assert.equal(h.lastTurnOutcome.activity.budget.caps.tools, 256);
-  assert.doesNotMatch(JSON.stringify(h.messages), /discard-|上次输出被截断/);
+  assert.doesNotMatch(JSON.stringify(h.messages), /discard-|上次输出被截断|本轮指令（来自编辑器）/);
 });
 
 for (const [key, value] of Object.entries({

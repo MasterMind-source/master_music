@@ -461,7 +461,7 @@ export async function refineWithAgent(
                 receipt.partial_failure || receipt.failed_step_indexes?.length);
               if (failed) candidateConfirmed = false;
               else if (!localSkill && !isReadOnlyMusicTool(event.name, params)) {
-                candidateConfirmed = receipt.staged === true && Number.isSafeInteger(revision) && revision > candidateRevision;
+                candidateConfirmed = receipt?.staged === true && Number.isSafeInteger(revision) && revision > candidateRevision;
                 if (candidateConfirmed) candidateRevision = revision;
               }
             }
