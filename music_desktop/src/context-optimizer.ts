@@ -281,8 +281,11 @@ export function emergencyToolGroups(current: HistoryMessage[], replay: Partial<H
   // receipt with Core before using a local terminator for the results-only pass.
   const input = [...coreHistory(turn), { role: "assistant", content: [], stopReason: "stop" }];
   const groups = closedToolTurn(input, historyPolicy(replay)) ?? [];
-  return groups.map(group => group.calls.some(call =>
-    ["music_skill", "music_batch", "music_program"].includes(call.name) || hasScoreResult(turn[call.resultIndex]))
+  // Keep the live program and parallel siblings intact. An earlier standalone
+  // program has already passed Core's complete, successful step validation.
+  return groups.map((group, index) => group.calls.some(call =>
+    ["music_skill", "music_batch"].includes(call.name) || hasScoreResult(turn[call.resultIndex]) ||
+    (call.name === "music_program" && (group.calls.length !== 1 || index === groups.length - 1)))
     ? [] : group.calls.map(call => turn[call.resultIndex]));
 }
 

@@ -1106,7 +1106,16 @@ function validatedReceipt(message: CoreContextMessage, call: Pick<HistoricalCall
     if (!text || !call.readOnly) return;
   }
   const bodies = [parsed, message.details, message.structuredContent].filter(value => value !== undefined);
-  if (bodies.some(body => unsafeReceipt(body, policy.needsRecovery))) return;
+  // A paired read can report a cached revision. It is safe to shrink, but
+  // never establishes the confirmed revision required by duplicateReadKey.
+  const cachedRead = call.readOnly && record(parsed) && parsed.status === "succeeded" &&
+    parsed.revision_confirmed === false && Number.isSafeInteger(parsed.revision) && parsed.revision >= 0;
+  for (const receipt of bodies) {
+    if (cachedRead && record(receipt) && receipt.revision_confirmed === false) {
+      const { revision_confirmed, ...rest } = receipt;
+      if (unsafeReceipt(rest, policy.needsRecovery)) return;
+    } else if (unsafeReceipt(receipt, policy.needsRecovery)) return;
+  }
   const body = bodies.find(record);
   if (!body) return call.readOnly ? {} : undefined;
   if (!call.readOnly && body.status !== "succeeded") return;
@@ -1481,7 +1490,7 @@ function projectHistory(messages: readonly CoreContextMessage[], options: FoldOp
   const recentStart = turns.length - (options.activeTurn === false ? 0 : 1) - keepRecent;
   const toolIndices = messages.flatMap((message, index) => isToolResultMessage(message) ? [index] : []);
   const cutoff = toolIndices[Math.max(0, toolIndices.length - keepRecent)] ?? messages.length;
-  const indicesToFold = new Set<number>();
+  const indicesToFold = new Map<number, HistoricalCall | undefined>();
   const reasoning = new Set<number>();
   for (const [index, turn] of turns.entries()) {
     if (!turn.groups) continue;
@@ -1498,8 +1507,8 @@ function projectHistory(messages: readonly CoreContextMessage[], options: FoldOp
           (readOnly && scope?.revision !== undefined && index >= recentStart &&
             body.revision === scope.revision && (scope.sessionId === undefined || body.session_id === scope.sessionId));
       })) continue;
-      if (mode !== "emergency") indicesToFold.add(turn.start + group.assistantIndex);
-      for (const call of group.calls) indicesToFold.add(turn.start + call.resultIndex);
+      if (mode !== "emergency") indicesToFold.set(turn.start + group.assistantIndex, undefined);
+      for (const call of group.calls) indicesToFold.set(turn.start + call.resultIndex, call);
     }
   }
 
@@ -1522,6 +1531,18 @@ function projectHistory(messages: readonly CoreContextMessage[], options: FoldOp
       return changed ? { ...msg, content, usage: emptyUsage() } : msg;
     }
     if (msg !== messages[idx]) return msg;
+    const body = indicesToFold.get(idx)?.body;
+    if (body?.revision_confirmed === false) {
+      // Plain-text rev=... would make an inferred revision look confirmed.
+      const shorter = withReceipt(msg, { ...pickDefined(body, [
+        "status", "revision", "revision_confirmed", "session_id", "track_id", "view", "mode", "action", "report_kind",
+      ]), payload_truncated: true });
+      if (shorter !== msg) {
+        foldedCount++;
+        savedChars += JSON.stringify(msg).length - JSON.stringify(shorter).length;
+      }
+      return shorter;
+    }
     const rawText = extractMessageText(msg);
     const toolName = String(msg.toolName ?? msg.name ?? "music_tool");
     const summary = rawText.length > maxSummaryChars ? summarizeToolText(toolName, rawText, maxSummaryChars) : rawText;

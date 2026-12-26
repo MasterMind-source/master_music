@@ -464,6 +464,7 @@ test("old tool results that fold below budget skip model summarization and retai
   const projected = JSON.parse(wireText(model.requests[0].request.messages.find(m => m.tool_call_id === "older-0")));
   assert.equal(projected.payload_truncated, true);
   assert.equal(projected.revision, 1);
+  assert.equal(projected.revision_confirmed, false);
   assert.equal(projected.details, undefined);
 });
 
@@ -5275,6 +5276,7 @@ test("duplicate exploration reads require matching confirmed revision and record
   assert.strictEqual(projected.messages[3], history.messages[3]);
   assert.deepEqual(history, original);
   for (const change of [
+    h => { for (const i of [2, 6]) h.messages[i].content = [block(JSON.stringify({ ...body, revision_confirmed: false }))]; },
     h => h.messages[6].content = [block(JSON.stringify({ ...body, revision_confirmed: false }))],
     h => h.messages[6].content = [block(JSON.stringify({ ...body, revision_confirmed: undefined }))],
     h => h.messages[6].content = [block(JSON.stringify({ ...body, project_state: { saved: false } }))],
@@ -5468,6 +5470,12 @@ test("emergency folding shares the protected call-group boundary with normal com
   assert.deepEqual(emergencyToolResults(active), [],
     "a program protects its parallel sibling even when its own result is small");
   assert.ok(emergencyToolResults(active, {}, 256).some(entry => entry.toolCallId === "one"));
+  const standalone = [user("new"), assistant(call("program", "music_program", { code: "return 1" })),
+    { ...tool("program", { ...write, output: long }), toolName: "music_program" }];
+  assert.deepEqual(emergencyToolResults(standalone, {}, 256), []);
+  const later = [...standalone, assistant(call("next")), tool("next", { status: "succeeded" })];
+  assert.deepEqual(emergencyToolResults(later, {}, 256).map(entry => entry.toolCallId), ["program"]);
+  assert.deepEqual(emergencyToolResults(later, { interruptedWrite: { turnId: "other" } }, 256), []);
   for (const evidence of [
     { partial_write: true }, { status: "failed" }, { status: "unknown" }, { write_state: "uncertain" },
   ]) {
