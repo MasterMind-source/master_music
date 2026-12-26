@@ -341,10 +341,11 @@ test("compaction tolerates absent pending messages and keeps music-only anchors 
   const memory = new MusicInvariantsMemory();
   const before = memory.snapshot().hash;
   const hook = buildSessionBeforeCompactHook(memory);
-  const result = hook({ preparation: { firstKeptEntryId: "kept", tokensBefore: 12 } });
-  assert.equal(result.compaction.summary, `Music invariants (read-only): ${memory.toCompactAnchor()}`);
+  const { compaction } = hook({ preparation: { firstKeptEntryId: "kept", tokensBefore: 12 } });
+  assert.ok(compaction);
+  assert.equal(compaction.summary, `Music invariants (read-only): ${memory.toCompactAnchor()}`);
   assert.equal(memory.snapshot().hash, before);
-  assert.equal(result.compaction.details.music_invariants_hash, memory.snapshot().hash);
+  assert.equal(compaction.details.music_invariants_hash, memory.snapshot().hash);
 });
 
 test("provider retries never switch before terminal completion and manual selection resets failures", () => {

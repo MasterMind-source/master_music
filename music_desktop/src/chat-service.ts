@@ -55,6 +55,7 @@ import type {
 export type { ChatToolEvent, ManualEdit, SyncState } from "./sync-types.ts";
 
 type WorkerMeter = {
+  type: "meter";
   requestNumber: number;
   attempt: number;
   sample: AttemptUsage;

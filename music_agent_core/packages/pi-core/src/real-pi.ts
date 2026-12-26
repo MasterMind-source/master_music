@@ -5,6 +5,7 @@ import { mkdir } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { redactAudioReading } from "../../runtime-core/src/audio-reference.ts";
 import { assertIsolatedEnvironment, assertIsolatedPath, redactSecretsAndHostPaths } from "../../runtime-core/src/security.ts";
 import { RuntimeEngine } from "../../runtime-core/src/runtime.ts";
 import { ExecutionBudgetTracker, measureAttemptUsage, type ExecutionBudgetLimits, type ExecutionBudgetSnapshot, type ProviderInputUsage } from "../../runtime-core/src/budget.ts";

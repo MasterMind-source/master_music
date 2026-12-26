@@ -9,6 +9,7 @@ export interface CoreContextMessage {
   readonly role: string;
   readonly content: unknown;
   readonly api?: string;
+  readonly usage?: Partial<ReturnType<typeof emptyUsage>>;
   readonly turnId?: string;
   readonly stopReason?: unknown;
   readonly errorMessage?: unknown;
@@ -1352,11 +1353,11 @@ function projectCompletedTurns(
     // Scan newest-first so the first matching read stays intact. Writes and
     // other unverified groups fence the comparison with earlier reads.
     for (let g = turn.groups.length - 1; g >= 0; g--) {
-      const group = turn.groups[g]!;
+      const group: ToolCallGroup = turn.groups[g]!;
       const canCompareReads = group.calls.every(confirmedRead);
       if (!canCompareReads) seenReads.clear();
       for (let c = group.calls.length - 1; c >= 0; c--) {
-        const call = group.calls[c]!;
+        const call: HistoricalCall = group.calls[c]!;
         const { name, args, body, readOnly } = call;
         const resultIndex = turn.start + call.resultIndex;
         if (canCompareReads) {
