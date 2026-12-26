@@ -15,7 +15,7 @@ import time
 from urllib.request import urlopen
 from zipfile import ZipFile
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 TAG = f"v{VERSION}"
 TAG_REF = f"refs/tags/{TAG}"
 PREVIEW_SHA256 = "ca0900ffce099be910f7f135d324e2d77a04547d50b2470ac04b159450a74e34"
@@ -32,10 +32,16 @@ UPLOAD = Path("upload")
 NOTES = f"""Master Music {TAG}
 
 ### 更新亮点
-- **创作输入与蓝图**　将次要功能收进输入栏的「＋」菜单。蓝图默认显示四项常用设置，折叠高级选项时保留已填内容。
-- **编曲与钢琴卷帘**　换风格时可直接编辑预填的段落与和弦，小节范围随和弦数更新。钢琴卷帘在选中音符后显示连奏、人性化和量化操作。
-- **人声精修**　多片段修音候选按音轨名称和时间范围标识，人声编辑器显示候选理由和带伴奏试听提示。
-- **图文手册**　更新蓝图、换风格、钢琴卷帘和修音操作步骤及截图。
+- **长对话**　压缩已完成轮次的上下文，为后续创作留出更多空间。模型支持前缀缓存时，可复用请求中相同的开头。
+- **MIDI 分页**　AI 可分批读取大型工程的音符，按页继续查看。
+- **工具参数**　精简发送给模型的参数说明，减少编曲和混音请求的输入开销。
+- **AI 混音与 Pi 创作**　提前检查剩余额度，为收尾留出空间，减少接近用量上限时的突然中断。
+
+### Release highlights
+- **Long conversations**　Compact completed turns to leave more room for follow-up work. Models that support prefix caching can reuse the shared start of requests.
+- **MIDI pagination**　AI can read notes in large projects one page at a time and pick up on the next page.
+- **Tool parameters**　Shorter parameter descriptions reduce the input needed for arranging and mixing requests.
+- **AI mixing and Pi sessions**　Earlier usage checks leave room to wrap up and reduce abrupt stops near usage limits.
 
 ---
 

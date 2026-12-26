@@ -1,4 +1,4 @@
-name: Verify draft and publish v0.3.1
+name: Verify draft and publish v0.3.2
 
 on:
   workflow_dispatch:
@@ -48,7 +48,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: master-music-v0.3.1
+  group: master-music-v0.3.2
   cancel-in-progress: false
 
 env:
@@ -75,7 +75,7 @@ jobs:
         run: |
           . ./scripts/windows-package.ps1
           $lock = $env:LOCK_JSON | ConvertFrom-Json
-          $package = Get-MasterMusicWindowsPackage $PWD.Path 'upload/Master-Music-0.3.1-win-x64-Setup.exe' 'upload/windows-manifest.json' $lock.windows_sha256
+          $package = Get-MasterMusicWindowsPackage $PWD.Path 'upload/Master-Music-0.3.2-win-x64-Setup.exe' 'upload/windows-manifest.json' $lock.windows_sha256
           Install-MasterMusicWindowsPackage $package "$env:RUNNER_TEMP\Master Music"
 
   publish:
