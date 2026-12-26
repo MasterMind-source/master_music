@@ -11,8 +11,8 @@ const VOCAL_PATCH_HINT = "For vocal_patch, first call music_inspect(view=vocal_e
 
 const MODEL_DESCRIPTIONS: Partial<Record<V2MusicToolName, string>> = {
   music_mix: "Edit only on request. gain_db and volume_db are absolute aliases. For a relative change, use the current gain plus the delta. " +
-    "Use update for track faders, effects and automation. Only track automation can patch gain_db, pan or CC (by controller and channel). Empty points clears that lane. Automation overrides static gain or pan from its first point. " +
-    "Use mix_composite for groups, sends, returns and master. Use effect_query, effect_attach, effect_set or effect_remove with node_id and a zero-based slot. Omitted fields preserve state. Supplied lists replace the scope. " +
+    "Use update for one track_id with top-level faders, effect or automation. Send effect and automation in separate updates. Never pass tracks to update. Track automation patches gain_db, pan or CC (by controller and channel). Empty points clears that lane. Automation overrides static gain or pan from its first point. " +
+    "Use mix_composite for tracks, groups, sends, send_automation, returns, sidechains, master or dsp. Use effect_query, effect_attach, effect_set or effect_remove with node_id and a zero-based slot. Omitted fields preserve state. Supplied lists replace the scope. " +
     "Track-only input_trim_db and compressor blend require Schema 2.0 and mix_v022_fx_v1. See parameters for effect-specific ranges. Use a fresh operation_id after a validation error.",
   music_revise: "Revise an explicit track and one paired bar, beat, seconds or sec range. range_replace takes notes, cc (alias control_changes), and pitch_bend. " +
     "pitch_bend_curve needs increasing pitch_bend_points (0..1, values -8192..8191). Use project beats within one clip on clipped tracks. " +
@@ -76,6 +76,7 @@ export function modelToolSchema(name: V2MusicToolName, schema: Schema, options: 
     if (options.mix === "minimal") return minimalMixSchema(properties);
     const wire = inlineMixSchema(schema);
     const fields = wire.properties as Record<string, Schema>;
+    fields.tracks = { ...fields.tracks, description: "Requires action=mix_composite. Each row needs track_id. Put faders in mix, automation alongside mix, and use either effects[].parameters or a single effect." };
     const updateEffect = properties.effect.properties as Record<string, Schema>;
     fields.parameters = { ...fields.parameters, description: updateEffect.params.description };
     fields.action = { ...fields.action, description: "audio_learn_noise_profile requires track_id, region_id, start_sample, end_sample and expected_revision. Use music_inspect(view=noise_profiles) for existing profiles. In update.effect, send either params or parameters." };

@@ -41,9 +41,14 @@ export function archivePrefix(history: AuditHistory, retained: HistoryMessage[])
 
 export function historyForWorker(history: AuditHistory) {
   const { archivedMessages, turnOutcomes, lastTurnOutcome, ...active } = history;
-  const protectedTurnIds = Object.entries(turnOutcomes ?? {}).flatMap(([id, outcome]) =>
-    completedOutcome(outcome) ? [] : [id]);
-  return { ...active, protectedTurnIds, lastTurnOutcome: lastTurnOutcome && { ...lastTurnOutcome, activity: undefined } };
+  const protectedTurnIds: string[] = [];
+  const reasoningTurnIds: string[] = [];
+  for (const [id, outcome] of Object.entries(turnOutcomes ?? {})) {
+    if (completedOutcome(outcome)) continue;
+    protectedTurnIds.push(id);
+    if (!completedOutcome(outcome, "reasoning")) reasoningTurnIds.push(id);
+  }
+  return { ...active, protectedTurnIds, reasoningTurnIds, lastTurnOutcome: lastTurnOutcome && { ...lastTurnOutcome, activity: undefined } };
 }
 
 type StepState = "succeeded" | "failed" | "skipped" | "unknown";

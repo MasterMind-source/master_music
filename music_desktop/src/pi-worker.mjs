@@ -755,7 +755,7 @@ export function createRequestStream(
       };
       if (mixWrapUpAfter !== undefined)
         prepared.messages.splice(prepared.messages.length - current.length + mixWrapUpAfter, 0,
-          userMessage("按下一次请求估算，本轮混音输入预算将达到或超过 80%。请结束工具调用，用一两句说明候选混音的主要调整及原因，或说明为何保持原样。试听、验峰和采纳由宿主处理。"));
+          userMessage("按下一次请求估算，本轮混音输入预算将达到或超过 80%。若最新写入回执明确标记 retryable=true、pre_write_validation=true 且 retries_remaining>0，可用新 operation_id 纠正一次后收尾。若 update 携带 tracks 报 invalid_mix_composite，请改用 action=mix_composite。其余情况请结束工具调用。用一两句说明候选混音的主要调整及原因，或说明为何保持原样。试听、验峰和采纳由宿主处理。"));
       verifySkillMessages(prepared.messages, message.skillContext ?? "", message.skillDigests ?? [], skillLoads);
       return prepared;
     }

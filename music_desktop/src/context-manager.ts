@@ -1,6 +1,6 @@
 import {
   truncateSkillText, compactToolPayload, foldHistoricalToolMessages, projectMidiEventPage,
-  resolveModelLimits as inferModelLimits, type ModelLimits,
+  emptyUsage, projectTurnReasoning, resolveModelLimits as inferModelLimits, type ModelLimits,
 } from "../../music_agent_core/index.ts";
 import { writeJsonAtomic } from "./atomic-json.ts";
 import { randomUUID } from "node:crypto";
@@ -349,34 +349,21 @@ function textOnly(message: HistoryMessage): boolean {
   );
 }
 
-// Pi reads assistant.usage even when it has to estimate a rebuilt prefix.
-export const emptyUsage = () => ({
-  input: 0,
-  output: 0,
-  cacheRead: 0,
-  cacheWrite: 0,
-  totalTokens: 0,
-  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-});
+export { emptyUsage };
 
-function readableThinking(part: Block): boolean {
-  // Completions uses the field name itself as a replay marker. Anything
-  // carrying other provider metadata may be required for signed replay.
-  return part.type === "thinking" && typeof part.thinking === "string" && !part.redacted &&
-    (!part.thinkingSignature || part.thinkingSignature === "reasoning_content") &&
-    Object.keys(part).every(key => ["type", "thinking", "thinkingSignature", "redacted"].includes(key));
-}
-
-export function completedOutcome(outcome: NonNullable<ChatHistory["turnOutcomes"]>[string] | undefined) {
+// A rejected write has a known outcome. Keep its full receipt for archiving,
+// but it need not pin reasoning after the conversation has completed.
+export function completedOutcome(outcome: TurnOutcome | null | undefined, purpose: "archive" | "reasoning" = "archive") {
   return outcome?.status === "completed" && !outcome.failure &&
     (outcome.writeState === undefined || outcome.writeState === "none" || outcome.writeState === "confirmed") &&
     (outcome.writeReceipts === undefined ||
-      Array.isArray(outcome.writeReceipts) && outcome.writeReceipts.every(receipt => receipt?.status === "confirmed"));
+      Array.isArray(outcome.writeReceipts) && outcome.writeReceipts.every(receipt =>
+        receipt?.status === "confirmed" || purpose === "reasoning" && receipt?.status === "rejected"));
 }
 
 type ReplayHistory = Partial<Pick<ChatHistory,
-  "lastModelId" | "lastProtocol" | "turnSnapshots" | "lastTurnOutcome" | "lastCommittedTurnId" | "turnOutcomes">> &
-  { protectedTurnIds?: string[] };
+  "lastModelId" | "lastProtocol" | "turnSnapshots" | "lastTurnOutcome" | "lastCommittedTurnId" | "turnOutcomes" |
+  "interruptedWrite" | "ptcRecovery">> & { reasoningTurnIds?: string[] };
 
 // Only call on historical messages. The worker appends the entire live
 // agent turn (including corrections and retries) after this projection.
@@ -386,24 +373,16 @@ function completedHistoryForRequest(
   previous?: ReplayHistory,
 ) {
   if (messages[0]?.role !== "user") return messages;
-  const protectedIds = new Set(previous?.protectedTurnIds);
+  const retain = new Set(previous?.reasoningTurnIds);
   return splitTurns(messages).flatMap(turn => {
     const id = turn[0].turnId;
-    if (id && (protectedIds.has(id) || (Object.hasOwn(previous?.turnOutcomes ?? {}, id) &&
-        !completedOutcome(previous?.turnOutcomes?.[id])))) return turn;
-    const last = turn.at(-1);
-    if (last?.role !== "assistant" || last.errorMessage || (last.stopReason && last.stopReason !== "stop") ||
-        parts(last).some(part => part.type === "toolCall")) return turn;
+    if (id && (retain.has(id) || previous?.interruptedWrite?.turnId === id ||
+        (Object.hasOwn(previous?.turnOutcomes ?? {}, id) &&
+          !completedOutcome(previous?.turnOutcomes?.[id], "reasoning")))) return turn;
     // settleHistory can save partial text as "stop" after an abort or failure.
-    if (last === messages.at(-1) && previous?.lastTurnOutcome && !completedOutcome(previous.lastTurnOutcome) &&
-        (!previous.lastCommittedTurnId || previous.lastCommittedTurnId === turn[0].turnId)) return turn;
-    return turn.flatMap<HistoryMessage>(message => {
-      if (message.role !== "assistant" || !Array.isArray(message.content) ||
-          normalizeProtocol(message.api ?? protocol) !== "openai-completions") return [message];
-      const content = message.content.filter(part => !readableThinking(part));
-      if (!content.length) return [];
-      return content.length === message.content.length ? [message] : [{ ...message, content, usage: emptyUsage() }];
-    });
+    if (turn.at(-1) === messages.at(-1) && (!previous?.lastCommittedTurnId || previous.lastCommittedTurnId === id) &&
+        (previous?.ptcRecovery || previous?.lastTurnOutcome && !completedOutcome(previous.lastTurnOutcome, "reasoning"))) return turn;
+    return projectTurnReasoning(turn, normalizeProtocol(protocol));
   });
 }
 

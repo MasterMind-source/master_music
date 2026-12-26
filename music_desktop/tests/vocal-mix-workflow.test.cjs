@@ -226,6 +226,29 @@ test("vocal and backing mix previews, rejects before publish, publishes a safe e
     await assertUntouched(baseline);
   });
 
+  await t.test("mix closeout allows a preflight correction for tracks but text cannot clear the failed write", async () => {
+    const tracks = [{ track_id: backing, mix: { gain_db: -3 },
+      automation: [{ parameter: "gain_db", points: [{ beat: 0, value: -4 }] }] }];
+    const invalid = ["music_mix", { action: "update", tracks }];
+    await assert.rejects(optimize("平衡音量", invalid), /invalid_mix_composite tracks/);
+    assert.equal(mock.receipt(0).retryable, true);
+    assert.deepEqual(mock.receipt(0).details.field_path, ["tracks"]);
+    await assertUntouched(baseline);
+
+    // Match the live model window so only the cumulative input reminder applies.
+    const inspect = ["music_inspect", { view: "routing" }];
+    mock.plan([metered(inspect, 95_000), metered(inspect, 30_000), metered(invalid, 19_000),
+      metered(mix({ tracks }), 10_000)]);
+    const draft = await task.optimizeMix({ ...mock.config, contextWindow: 128_000 }, "平衡音量",
+      (await task.summary()).revision, t.signal, publish);
+    assert.equal(draft.state, "ACTIVE");
+    assert.equal(mock.receipt(2).details.pre_write_validation, true);
+    assert.match(mock.requests[3].messages.map(wireText).join("\n"), /80%.*pre_write_validation.*纠正一次.*action=mix_composite/);
+    assert.equal(mock.receipt(3).staged, true);
+    await task.discardMix(draft);
+    await assertUntouched(baseline);
+  });
+
   await t.test("effect query preflight keeps the two-attempt correction quota for writes", async () => {
     const query = slot => ["music_mix", { action: "effect_query", node_id: "master", slot }];
     const invalidWrite = ["music_batch", { steps: [

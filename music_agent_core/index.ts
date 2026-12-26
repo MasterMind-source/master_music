@@ -27,7 +27,7 @@ export {
 export { v2ToolDeclarationForModel, v2VocalPatchSchemaForModel, type V2ToolSchemaEgressOptions } from "./packages/pi-core/src/v2-tool-schemas.ts";
 export {
   compactToolPayload, foldHistoricalToolMessages, historicalBatchArguments, normalizeBatchSteps,
-  projectMidiEventPage, type MidiEventPageProjection,
+  emptyUsage, projectTurnReasoning, projectMidiEventPage, type MidiEventPageProjection,
 } from "./packages/pi-core/src/context-optimizer.ts";
 export { resolveModelLimits, type ModelLimits } from "./packages/pi-core/src/real-pi.ts";
 export {

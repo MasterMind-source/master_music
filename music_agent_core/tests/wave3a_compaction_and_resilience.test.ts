@@ -88,6 +88,46 @@ test("trace output reports budget cache, folding, saved chars, and estimated con
   assert.ok(output.endsWith(`cache_hits=1 folded=1 saved_chars=${snapshot.savedContextChars} est_ctx_pct=${expectedOccupancy}`));
 });
 
+test("Pi egress drops only completed readable Completions thinking before folding and preserves the audit", async () => {
+  const memory = new MusicInvariantsMemory();
+  memory.bindSession("project", 7);
+  const hook = buildContextWithSystemHook({ instruction: "static", memory, keepRecentToolTurns: 0 });
+  const user = (content: string) => ({ role: "user", content });
+  const plain = { type: "thinking", thinking: "plain" };
+  const reason = { ...plain, thinking: "readable", thinkingSignature: "reasoning_content" };
+  const signed = { ...plain, thinkingSignature: "opaque" };
+  const text = { type: "text", text: "done" };
+  const assistant = (content: object[], stopReason = "stop", api = "openai-completions") =>
+    ({ role: "assistant", api, content, stopReason, usage: { totalTokens: 1200 } });
+  const call = (id: string) => ({ type: "toolCall", id, name: "music_inspect", arguments: {} });
+  const read = (toolCallId: string) => ({ role: "toolResult", toolName: "music_inspect", toolCallId,
+    content: JSON.stringify({ revision: 7, session_id: "project", status: "succeeded", notes: "x".repeat(1000) }) });
+  const preserved = [
+    user("responses"), assistant([plain, signed, text], "stop", "openai-responses"),
+    user("anthropic"), assistant([signed, { ...plain, redacted: true }, text], "stop", "anthropic-messages"),
+    user("gemini"), assistant([signed, { ...text, textSignature: "sig" }], "stop", "google-generative-ai"),
+    user("cancelled"), assistant([reason, text], "aborted"),
+    user("unfinished"), assistant([reason, call("pending")], "toolUse"),
+    user("partial"), assistant([reason, call("partial")], "toolUse"),
+    { ...read("partial"), isError: true, content: JSON.stringify({ partial_write: true }) }, assistant([plain, text]),
+  ];
+  const active = [user("current"), assistant([reason, plain, call("live")], "toolUse"), read("live")];
+  const messages = [{ role: "system", content: "static" }, user("old"),
+    assistant([reason, call("old")], "toolUse"), read("old"), assistant([plain]), assistant([plain, signed, text]),
+    ...preserved, ...active, { ...user(""), customType: "music-working-memory" }];
+  const original = structuredClone(messages);
+  const { messages: wire } = await hook({ messages });
+  assert.deepEqual(wire[2].content, [call("old")]);
+  assert.match(wire[3].content, /^\[folded /);
+  assert.deepEqual(wire[4].content, [signed, text]);
+  for (const index of [2, 4]) assert.deepEqual(wire[index].usage, {
+    input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  });
+  assert.deepEqual(wire.slice(5, -1), [...preserved, ...active]);
+  assert.deepEqual(messages, original);
+});
+
 test("Pi protects current and recent same-revision readbacks within the configured history window", async () => {
   const memory = new MusicInvariantsMemory();
   memory.bindSession("project", 7);

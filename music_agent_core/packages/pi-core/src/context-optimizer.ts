@@ -964,6 +964,62 @@ export function toolReadbackBody(message: any): Record<string, unknown> {
   return {};
 }
 
+// Pi estimates a rebuilt prefix from assistant.usage, including its cost fields.
+export const emptyUsage = () => ({
+  input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+});
+
+function readableThinking(part: Record<string, unknown>): boolean {
+  // Completions uses the field name itself as a replay marker. Any other
+  // provider metadata may be required for signed replay.
+  return part?.type === "thinking" && typeof part.thinking === "string" && !part.redacted &&
+    (!part.thinkingSignature || part.thinkingSignature === "reasoning_content") &&
+    Object.keys(part).every(key => ["type", "thinking", "thinkingSignature", "redacted"].includes(key));
+}
+
+function unresolvedWrite(body: Record<string, any>): boolean {
+  return body.partial_write === true || body.partial_failure === true || body.recovery_required === true ||
+    body.recovery_condition === "RECOVERY_REQUIRED" || body.project_state?.uncertain === true ||
+    body.uncertain_write === true || body.uncertainWrite === true || body.readback === false ||
+    ["unknown", "uncertain", "partial_write", "partial_failure"].includes(body.status) ||
+    (body.writeState !== undefined && !["none", "confirmed"].includes(body.writeState)) ||
+    !!body.unknown_step_indexes?.length || (Array.isArray(body.steps) && body.steps.some(step =>
+      step && (unresolvedWrite(step) || step.response && unresolvedWrite(step.response) || step.batch && unresolvedWrite(step.batch))));
+}
+
+// Call only for prior turns, before folding can hide a partial-write receipt.
+export function projectTurnReasoning<T extends { role: string; api?: string; content: unknown;
+  stopReason?: unknown; errorMessage?: unknown }>(turn: T[], defaultApi?: string): T[] {
+  const last = turn.at(-1);
+  if (last?.role !== "assistant" || (last.stopReason ?? "stop") !== "stop" ||
+      Array.isArray(last.content) && last.content.some(part => part?.type === "toolCall")) return turn;
+  if (turn.some(message => message.role === "assistant"
+    ? message.errorMessage || message.stopReason && !["stop", "toolUse"].includes(String(message.stopReason))
+    : isToolResultMessage(message) && unresolvedWrite(toolReadbackBody(message)))) return turn;
+  return turn.flatMap<T>(message => {
+    const api = message.api ?? defaultApi;
+    if (message.role !== "assistant" || !Array.isArray(message.content) ||
+        (api !== "openai-completions" && api !== "openai-chat")) return [message];
+    const content = message.content.filter(part => !readableThinking(part));
+    if (content.length === message.content.length) return [message];
+    return content.length ? [{ ...message, content, usage: emptyUsage() }] : [];
+  });
+}
+
+function projectPiHistory(messages: readonly any[]) {
+  const projected: any[] = [];
+  let start = -1;
+  for (let i = 0; i < messages.length; i++) {
+    if (messages[i]?.role !== "user") continue;
+    const prior = messages.slice(Math.max(0, start), i);
+    projected.push(...(start >= 0 && prior.at(-1)?.stopReason === "stop" ? projectTurnReasoning(prior) : prior));
+    start = i;
+  }
+  // The last real user message starts the live loop, including all tool retries.
+  return projected.concat(messages.slice(Math.max(0, start)));
+}
+
 function summarizeToolText(toolName: string, rawText: string, maxChars: number): string {
   try {
     const parsed = JSON.parse(rawText) as Record<string, unknown>;
@@ -1102,7 +1158,8 @@ export function buildCacheStableContext(
     readonly vocalGuidance?: string; readonly vocalPatchSchema?: string; readonly skillContext?: string;
     readonly sessionState?: Record<string, unknown> } = {},
 ): CacheStableContextResult {
-  const folded = foldHistoricalToolMessages(messages.filter(message => !isSyntheticContextMessage(message)), options);
+  const history = projectPiHistory(messages.filter(message => !isSyntheticContextMessage(message)));
+  const folded = foldHistoricalToolMessages(history, options);
   const next = [...folded.messages];
   const first = next[0];
   if (first?.role === "system") {

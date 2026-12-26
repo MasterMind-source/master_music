@@ -26,7 +26,7 @@ test("model declarations meet the byte budgets and keep inline discovery surface
   t.diagnostic(`music_mix ${jsonBytes(localDeclaration("music_mix"))} → ${jsonBytes(mix)} B, minimal ${jsonBytes(minimalMix)} B, revise/style/arrange save ${saved} B`);
   assert.ok(jsonBytes(mix.parameters) >= 13_000 && jsonBytes(mix.parameters) <= 15_000);
   assert.ok(jsonBytes(mix) >= 13_000 && jsonBytes(mix) <= 15_500);
-  assert.ok(jsonBytes(minimalMix) >= 1500 && jsonBytes(minimalMix) <= 1700);
+  assert.equal(jsonBytes(minimalMix), 1602);
   assert.ok(saved >= 11_000 && saved <= 13_500);
   for (const name of ["music_mix", "music_revise", "music_arrange", "music_style"] as const) {
     assert.doesNotMatch(JSON.stringify(egress[name].parameters), /"allOf"\s*:/);
@@ -36,6 +36,10 @@ test("model declarations meet the byte budgets and keep inline discovery surface
     assert.ok(Object.keys(local).every(key => Object.hasOwn(wire, key)));
   }
   const mixProps = mix.parameters.properties as Record<string, any>;
+  assert.match(mix.description, /Never pass tracks to update/);
+  assert.match(mixProps.tracks.description, /Requires action=mix_composite/);
+  assert.deepEqual(mixProps.tracks.items.required, ["track_id"]);
+  assert.deepEqual(mixProps.tracks.items.properties.automation, mixProps.automation);
   assert.deepEqual(mixProps.gain_db, mixProps.volume_db);
   assert.deepEqual([mixProps.input_trim_db.minimum, mixProps.input_trim_db.maximum], [-24, 24]);
   assert.deepEqual(mixProps.tracks.items.properties.effects.items.properties.parameters.properties.blend,

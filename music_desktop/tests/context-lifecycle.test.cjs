@@ -4521,6 +4521,51 @@ test("reasoning is stripped even on tiny completed turns, with valid Pi usage an
   }
 });
 
+test("a recovered rejected write protects receipts without pinning completed reasoning on the next request", async () => {
+  const { emptyHistory, sanitizeMessagesForRequest, estimateTokens } = await contextManager();
+  const { historyForWorker, projectOldTurns } = await import("../src/context-optimizer.ts");
+  const program = id => call(id, "music_program", { code: "/*" + long + "*/return 1" });
+  const rejected = { status: "failed", error_code: "invalid_tool_arguments", partial_write: false };
+  const messages = [
+    { ...user("重编"), turnId: "first" },
+    assistant(thinking("检查", "reasoning_content"), call("inspect")),
+    tool("inspect", { status: "failed", error_code: "track_id_required" }, true),
+    assistant(thinking("尝试"), program("bad")),
+    { ...tool("bad", rejected, true), toolName: "music_program" },
+    assistant(thinking("纠正", "reasoning_content"), program("good")),
+    { ...tool("good", { status: "succeeded", revision: 14, steps: [] }), toolName: "music_program" },
+    assistant(thinking("确认"), block("完成")),
+  ];
+  const original = structuredClone(messages);
+  const first = { status: "completed", writeState: "confirmed", confirmedRevision: 14,
+    writeReceipts: [{ status: "rejected" }, { status: "confirmed", revision: 14 }] };
+  const history = { ...emptyHistory(), messages, turnOutcomes: { first }, lastCommittedTurnId: "first", lastTurnOutcome: first };
+  const worker = historyForWorker(history);
+  const projected = projectOldTurns(worker);
+  assert.equal(projected.minKeep, 1);
+  assert.deepEqual(projected.messages, original);
+  const replay = prior => sanitizeMessagesForRequest(projected.messages, "test", "openai-completions", prior);
+  const next = replay(worker);
+  assert.deepEqual(replay(history), next);
+  assert.doesNotMatch(JSON.stringify(next), /"thinking"/);
+  assert.deepEqual(next.filter(m => m.role === "toolResult"), original.filter(m => m.role === "toolResult"));
+  assert.deepEqual(next[3].content, [program("bad")]);
+  assert.equal(estimateTokens(messages, worker), estimateTokens(JSON.stringify(next.map(({ usage, ...m }) => m))));
+  assert.deepEqual(messages, original);
+
+  const paused = { status: "aborted" };
+  const later = [...messages, { ...user("继续"), turnId: "second" }, assistant(thinking("暂停"), block("中途"))];
+  const prior = historyForWorker({ ...history, messages: later, turnOutcomes: { first, second: paused },
+    lastCommittedTurnId: "second", lastTurnOutcome: paused });
+  const third = sanitizeMessagesForRequest(later, "test", "openai-completions", prior);
+  assert.deepEqual(third.slice(0, next.length), next);
+  assert.deepEqual(third.at(-1), later.at(-1));
+  for (const state of [{ partial_write: true }, { status: "unknown" }, { steps: [{ status: "unknown" }] }]) {
+    const pending = messages.with(4, { ...tool("bad", { ...rejected, ...state }, true), toolName: "music_program" });
+    assert.deepEqual(sanitizeMessagesForRequest(pending, "test", "openai-completions", worker), pending);
+  }
+});
+
 test("earlier aborted and recovery-protected turns keep readable thinking after a later completed turn", async () => {
   const { emptyHistory, sanitizeMessagesForRequest, estimateTokens } = await contextManager();
   const { historyForWorker } = await import("../src/context-optimizer.ts");
