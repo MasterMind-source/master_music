@@ -344,18 +344,64 @@ function textOnly(message: HistoryMessage): boolean {
   );
 }
 
+// Pi reads assistant.usage even when it has to estimate a rebuilt prefix.
+export const emptyUsage = () => ({
+  input: 0,
+  output: 0,
+  cacheRead: 0,
+  cacheWrite: 0,
+  totalTokens: 0,
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+});
+
+function readableThinking(part: Block): boolean {
+  // Completions uses the field name itself as a replay marker. Anything
+  // carrying other provider metadata may be required for signed replay.
+  return part.type === "thinking" && typeof part.thinking === "string" && !part.redacted &&
+    (!part.thinkingSignature || part.thinkingSignature === "reasoning_content") &&
+    Object.keys(part).every(key => ["type", "thinking", "thinkingSignature", "redacted"].includes(key));
+}
+
+type ReplayHistory = Partial<Pick<ChatHistory,
+  "lastModelId" | "lastProtocol" | "turnSnapshots" | "lastTurnOutcome" | "lastCommittedTurnId">>;
+
+// Only call on historical messages. The worker appends the entire live
+// agent turn (including corrections and retries) after this projection.
+function completedHistoryForRequest(
+  messages: readonly HistoryMessage[],
+  protocol?: string,
+  previous?: ReplayHistory,
+) {
+  if (messages[0]?.role !== "user") return messages;
+  return splitTurns(messages).flatMap(turn => {
+    const last = turn.at(-1);
+    if (last?.role !== "assistant" || last.errorMessage || (last.stopReason && last.stopReason !== "stop") ||
+        parts(last).some(part => part.type === "toolCall")) return turn;
+    // settleHistory can save partial text as "stop" after an abort or failure.
+    if (last === messages.at(-1) && previous?.lastTurnOutcome && previous.lastTurnOutcome.status !== "completed" &&
+        (!previous.lastCommittedTurnId || previous.lastCommittedTurnId === turn[0].turnId)) return turn;
+    return turn.flatMap<HistoryMessage>(message => {
+      if (message.role !== "assistant" || !Array.isArray(message.content) ||
+          normalizeProtocol(message.api ?? protocol) !== "openai-completions") return [message];
+      const content = message.content.filter(part => !readableThinking(part));
+      if (!content.length) return [];
+      return content.length === message.content.length ? [message] : [{ ...message, content, usage: emptyUsage() }];
+    });
+  });
+}
+
 export function sanitizeMessagesForRequest(
   messages: readonly HistoryMessage[],
-  modelId: string,
-  protocol: string,
-  previous: Pick<ChatHistory, "lastModelId" | "lastProtocol" | "turnSnapshots">,
+  modelId: string | undefined,
+  protocol: string | undefined,
+  previous: ReplayHistory,
 ): HistoryMessage[] {
   const api = normalizeProtocol(protocol);
   const switched = !!(
     (previous.lastModelId && previous.lastModelId !== modelId) ||
     (previous.lastProtocol && normalizeProtocol(previous.lastProtocol) !== api)
   );
-  const source = structuredClone([...messages]);
+  const source = structuredClone(completedHistoryForRequest(messages, previous.lastProtocol ?? protocol, previous));
   let incompatible = switched;
   const sanitized = source.flatMap<HistoryMessage>((message) => {
     if (message.role === "user") {
@@ -399,10 +445,10 @@ export function sanitizeMessagesForRequest(
       return [message];
     const fromModel = message.model ?? previous.lastModelId;
     const fromProtocol = message.api ?? previous.lastProtocol;
-    if (
+    if (!modelId || (
       (!fromModel || fromModel === modelId) &&
       (!fromProtocol || normalizeProtocol(fromProtocol) === api)
-    )
+    ))
       return [message];
     incompatible = true;
     const content = message.content.filter((part) => part.type !== "thinking");
@@ -412,7 +458,7 @@ export function sanitizeMessagesForRequest(
       delete part.thoughtSignature;
       delete part.signature;
     }
-    return content.length ? [{ ...message, content }] : [];
+    return content.length ? [{ ...message, content, usage: emptyUsage() }] : [];
   });
   if (!incompatible) return sanitized;
   const merged: HistoryMessage[] = [];
@@ -423,6 +469,7 @@ export function sanitizeMessagesForRequest(
       merged[merged.length - 1] = {
         ...prior,
         content: [{ type: "text", text }],
+        ...(prior.role === "assistant" && { usage: emptyUsage() }),
       };
     } else merged.push(message);
   }
@@ -570,7 +617,22 @@ function boundDiagnostic(value: unknown, budget: number): unknown {
   return null;
 }
 
+// Local billing counters are never part of the provider payload.
+export function withoutUsage(messages: readonly HistoryMessage[]) {
+  return messages.map(({ usage, ...message }) => message);
+}
+
 export function estimateTokens(value: unknown): number {
+  if (Array.isArray(value) && value[0]?.role === "user") {
+    value = withoutUsage(completedHistoryForRequest(value));
+  } else if (value && typeof value === "object" && "compaction" in value &&
+      "messages" in value && Array.isArray(value.messages)) {
+    // Manual compact has no live packet or target model. Replay the retained
+    // history in its original protocols, with snapshots counted only once.
+    const { messages, turnSnapshots, ...rest } = value as Pick<ChatHistory, "messages" | "compaction" | "turnSnapshots">;
+    const replay = sanitizeMessagesForRequest(messages, undefined, undefined, { turnSnapshots });
+    value = { ...rest, messages: withoutUsage(replay) };
+  }
   const text =
     typeof value === "string" ? value : (JSON.stringify(value) ?? "");
   let ordinary = 0;
@@ -638,7 +700,7 @@ export function canCompactHistory(
   const turns = splitTurns(messages);
   const cut = compactionBoundary(turns, keep);
   if (!cut || !overheadTokens) return cut > 0;
-  return estimateTokens(turns.slice(0, cut).flat().map(message => message.content)) > overheadTokens;
+  return estimateTokens(completedHistoryForRequest(turns.slice(0, cut).flat()).map(message => message.content)) > overheadTokens;
 }
 
 export function foldOlderTurns(

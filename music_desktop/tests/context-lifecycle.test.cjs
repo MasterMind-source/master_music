@@ -4155,25 +4155,185 @@ test("80% of cumulative input adds one outbound save reminder only to writable c
   assert.equal(saved.filter(m => m.role === "toolResult").length, 9);
 });
 
-async function flashStream(messages, limits = { contextWindow: 128000, maxTokens: 32768 }, appliedMix, modelId = "deepseek-flash") {
+const thinking = (thinking, thinkingSignature) => ({
+  type: "thinking", thinking, ...(thinkingSignature !== undefined && { thinkingSignature }),
+});
+
+test("reasoning is stripped even on tiny completed turns, with valid Pi usage and intact audit indexes", async () => {
+  const { emptyHistory, sanitizeMessagesForRequest, estimateTokens } = await contextManager();
+  const { projectOldTurns, archivePrefix } = await import("../src/context-optimizer.ts");
+  const { estimateContextTokens } = await import("@earendil-works/pi-ai/utils/estimate");
+  const usage = { input: 900, cacheRead: 80, cacheWrite: 20, output: 50, totalTokens: 1050,
+    cost: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, total: 10 } };
+  const messages = [user("先查"),
+    { ...assistant(thinking("查轨", "reasoning_content"), call("inspect")), usage },
+    tool("inspect", { revision: 1 }), { ...user("更正"), correction: 1 },
+    assistant(thinking("省略整条")), { ...assistant(thinking("确认"), block("完成")), usage }];
+  const original = structuredClone(messages);
+  const history = { ...emptyHistory(), messages };
+  const projected = projectOldTurns(history).messages;
+  assert.equal(projected.length, messages.length);
+  const replay = sanitizeMessagesForRequest(projected, "test", "openai-chat", history);
+  assert.equal(replay.length, 5);
+  assert.deepEqual(replay[1].content, [call("inspect")]);
+  assert.deepEqual(replay[4].content, [block("完成")]);
+  for (const m of [replay[1], replay[4]]) {
+    assert.deepEqual(m.usage, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } });
+  }
+  assert.equal(estimateContextTokens(replay).usageTokens, 0);
+  assert.equal(estimateTokens(messages), estimateTokens(JSON.stringify(replay.map(({ usage, ...m }) => m))));
+  assert.deepEqual(archivePrefix(history, projected), {});
+  assert.deepEqual(messages, original);
+  const pending = messages.slice(0, 4);
+  assert.deepEqual(sanitizeMessagesForRequest(pending, "test", "openai-chat", history), pending);
+  for (const status of ["failed", "aborted"]) {
+    const partial = [...pending, assistant(block("中途停止"))];
+    const previous = { ...history, lastTurnOutcome: { status } };
+    assert.deepEqual(sanitizeMessagesForRequest(partial, "test", "openai-chat", previous), partial);
+  }
+});
+
+test("thinking projection preserves opaque Completions, Responses, Anthropic and Gemini replay blocks", async () => {
+  const { sanitizeMessagesForRequest, estimateTokens } = await contextManager();
+  for (const [api, parts] of [
+    ["openai-completions", [thinking("推理", '{"kind":"opaque","opaque":"token"}'),
+      { ...thinking("遮蔽"), redacted: true }, { ...thinking("保留"), signature: "opaque" }]],
+    ["openai-responses", [thinking("摘要", '{"type":"reasoning","encrypted_content":"cipher"}'), thinking("保留")]],
+    ["anthropic-messages", [thinking("思考", "signature"), { ...thinking("", "encrypted"), redacted: true }]],
+    ["google-generative-ai", [thinking("思考", "sig"), { ...block("答复"), textSignature: "text-sig" },
+      { ...call("signed"), thoughtSignature: "call-sig" }]],
+  ]) {
+    const messages = [user("历史"), { ...assistant(...parts), api },
+      ...(api === "google-generative-ai" ? [tool("signed", { revision: 1 })] : []),
+      { ...assistant(block("完成")), api }];
+    const original = structuredClone(messages);
+    assert.deepEqual(sanitizeMessagesForRequest(messages, "test", api, {}), original, api);
+    assert.equal(estimateTokens(messages), estimateTokens(JSON.stringify(original)), api);
+  }
+});
+
+test("manual compact UI estimates projected reasoning while desktop-chat.json retains real usage and empty assistants", async t => {
+  const { emptyHistory } = await contextManager();
+  const { createDesktopChat } = await import("../src/chat-service.ts");
+  const estimates = [];
+  for (const withThinking of [true, false]) {
+    const root = await temp(t);
+    const messages = historyTurns(4);
+    messages.forEach((m, i) => { if (m.role === "user") m.turnId = "turn-" + i; });
+    if (withThinking) {
+      messages[5].content.unshift(thinking(long.repeat(8), "reasoning_content"));
+      messages[5].usage = { input: 9000, output: 2000, totalTokens: 11000 };
+      messages.splice(7, 0, assistant(thinking(long)));
+    }
+    await save(root, "desktop-chat.json", { ...emptyHistory(), messages });
+    const chat = await createDesktopChat(root, resources, process.execPath, async () => assert.fail(),
+      async () => ({ revision: 1 }), async () => anchors);
+    t.after(() => chat.close());
+    await chat.compact();
+    const saved = await load(root);
+    assert.deepEqual(saved.archivedMessages, messages.slice(0, 4));
+    assert.deepEqual(saved.messages, messages.slice(4));
+    estimates.push(saved.lastUsage.estimatedTokens);
+  }
+  assert.equal(estimates[0], estimates[1]);
+});
+
+async function flashStream(messages, limits = { contextWindow: 128000, maxTokens: 32768 }, appliedMix, modelId = "deepseek-flash", task = {}) {
   const { createRequestStream } = await import("../src/pi-worker.mjs");
   const { streamSimple } = await import("@earendil-works/pi-ai/api/openai-completions");
   const { emptyHistory } = await contextManager();
   const model = { id: modelId, api: "openai-completions", provider: "desktop",
     baseUrl: "https://api.deepseek.com", input: ["text"], reasoning: false,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, ...limits };
-  const wrapped = createRequestStream(streamSimple, { config: { modelId: model.id, baseUrl: model.baseUrl },
+  const packets = [];
+  const wrapped = createRequestStream((model, context, options) => {
+    packets.push(context.messages);
+    return streamSimple(model, context, options);
+  }, { ...task, config: { modelId: model.id, baseUrl: model.baseUrl },
     history: { ...emptyHistory(), messages }, state: { revision: 1 }, manualEdits: [], anchors: { ...anchors, appliedMix } }, limits);
   const sent = [];
   const current = [{ role: "system", content: "test", timestamp: 0 }, user("继续编曲")];
   const request = (fetch = respond) => wrapped.streamFn(model, { messages: current }, { apiKey: "fixture", fetch }).result();
-  function respond(_, init) {
+  function respond(_, init, usage) {
     sent.push(JSON.parse(init.body));
-    const data = JSON.stringify({ choices: [{ index: 0, delta: { role: "assistant", content: "收到" }, finish_reason: "stop" }] });
+    const data = JSON.stringify({ choices: [{ index: 0, delta: { role: "assistant", content: "收到" }, finish_reason: "stop" }], usage });
     return new Response("data: " + data + "\n\ndata: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
   }
-  return { wrapped, sent, current, request, respond };
+  return { wrapped, sent, current, request, respond, packets };
 }
+
+test("Flash reasoning keeps current tool loops and steer across retries and calibrates the actual packet", async () => {
+  const { estimateTokens, emptyUsage } = await contextManager();
+  const prior = [user("已完成"), { ...assistant(thinking("旧思考", "reasoning_content"), block("旧答复")),
+    model: "deepseek-flash", usage: { ...emptyUsage(), totalTokens: 120000 } }];
+  const { wrapped, sent, packets, current, request, respond } = await flashStream(prior, undefined, undefined,
+    "deepseek-flash", { composing: true, inputLimit: 1250 });
+  const live = { ...assistant(thinking("当前推理", "reasoning_content"), thinking("无签名"), call("live")),
+    model: "deepseek-flash", usage: emptyUsage() };
+  current.push(live, tool("live", { revision: 2 }), { ...user("更正"), correction: 1 });
+  const original = structuredClone(current);
+  const result = await request((url, init) => {
+    if (packets.length === 1) return new Response("busy", { status: 503 });
+    return respond(url, init, { prompt_tokens: 1000, completion_tokens: 12, total_tokens: 1012 });
+  });
+  assert.equal(result.stopReason, "stop");
+  assert.equal(packets.length, 2);
+  for (const packet of packets) {
+    assert.deepEqual(packet.slice(-3), original.slice(-3));
+    assert.deepEqual(packet[2].content, [block("旧答复")]);
+    assert.deepEqual(packet[2].usage, emptyUsage());
+  }
+  assert.doesNotMatch(JSON.stringify(sent[0]), /旧思考/);
+  assert.equal(sent[0].messages.find(m => m.tool_calls)?.reasoning_content, "当前推理\n无签名");
+  const raw = estimateTokens(JSON.stringify(packets[1].map(({ usage, ...m }) => m)));
+  const { usage, history } = wrapped.terminal();
+  assert.equal(usage.estimatedTokens, raw);
+  assert.equal(usage.calibration, Math.max(0.25, Math.min(4, 1000 / raw)));
+  assert.deepEqual([usage.turnInputTokens, usage.turnOutputTokens], [1000, 12]);
+  assert.equal(history[1].usage.totalTokens, 120000);
+  // The reminder exists only on the actual outbound packet.
+  const follow = await request((url, init) =>
+    respond(url, init, { prompt_tokens: 240, completion_tokens: 8, total_tokens: 248 }));
+  assert.equal(follow.stopReason, "stop");
+  assert.match(wireText(packets.at(-1).at(-1)), /80%/);
+  const reminded = estimateTokens(JSON.stringify(packets.at(-1).map(({ usage, ...m }) => m)));
+  const final = wrapped.terminal().usage;
+  assert.equal(final.estimatedTokens, reminded);
+  assert.equal(final.calibration, Math.max(0.25, Math.min(4, 240 / reminded)));
+  assert.deepEqual([final.turnInputTokens, final.turnOutputTokens], [1240, 20]);
+  assert.deepEqual(current, original);
+});
+
+test("reasoning-only assistants stay in the retained audit suffix after automatic compaction", async () => {
+  const { archivePrefix } = await import("../src/context-optimizer.ts");
+  const prefix = [user("开头"), assistant(block("旧".repeat(82000)))];
+  const tail = [user("保留"), assistant(thinking("思考")), assistant(block("完成"))];
+  const messages = [...prefix, ...tail];
+  const { request, wrapped, packets } = await flashStream(messages);
+  assert.equal((await request()).stopReason, "stop");
+  const { history, compaction } = wrapped.terminal();
+  assert.equal(compaction.count, 1);
+  assert.equal(packets.at(-1).filter(m => m.role === "assistant").length, 1);
+  assert.deepEqual(history, tail);
+  assert.deepEqual(archivePrefix({ messages }, history).archivedMessages, prefix);
+});
+
+test("reasoning removal never bypasses recovery minKeep to force an archive", async () => {
+  const { projectOldTurns } = await import("../src/context-optimizer.ts");
+  const messages = [...batchHistory(), ...historyTurns(3)];
+  messages[1].content.unshift(thinking("旧推理", "reasoning_content"));
+  messages[2].isError = true;
+  messages[3].content = [block("必须核对".repeat(9000))];
+  const original = structuredClone(messages);
+  assert.equal(projectOldTurns({ messages }).minKeep, 4);
+  const { request, wrapped, sent } = await flashStream(messages, { contextWindow: 32000, maxTokens: 8192 });
+  assert.equal((await request()).stopReason, "error");
+  assert.equal(wrapped.terminal().failure.code, "context_length_exceeded");
+  assert.equal(wrapped.terminal().compaction, null);
+  assert.deepEqual(wrapped.terminal().history, original);
+  assert.equal(sent.length, 0);
+});
 
 test("B2 evaluates 85% once and folds oldest results toward 70% without touching the audit", async () => {
   const history = historyTurns(7);

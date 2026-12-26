@@ -2,6 +2,7 @@ import { scoreMetadata } from "./score-budget.ts";
 import { foldHistoricalToolMessages, historicalBatchArguments, isReadOnlyMusicTool, needsRecovery, normalizeBatchSteps } from "../../music_agent_core/index.ts";
 import {
   compactHistory as compactChatHistory,
+  emptyUsage,
   estimateTokens,
   splitTurns,
   shortenToolResult as shortenChatToolResult,
@@ -229,12 +230,13 @@ export function projectOldTurns(history: ChatHistory & { protectedTurnIds?: stri
         return shortenBatch(entry, historicalBatchBytes);
       if (entry.role !== "assistant" || !Array.isArray(entry.content) ||
           entry.content.some(part => Object.keys(part).some(key => /signature/i.test(key)))) return entry;
-      const content = entry.content.map(part => {
+      const original = entry.content;
+      const content = original.map(part => {
         if (part.type !== "toolCall" || !part.id || !writes.has(part.id) || !part.arguments) return part;
         const args = historicalBatchArguments(part.arguments, historicalBatchBytes);
         return args !== part.arguments && estimateTokens(args) < estimateTokens(part.arguments) ? { ...part, arguments: args } : part;
       });
-      return { ...entry, content };
+      return content.some((part, i) => part !== original[i]) ? { ...entry, content, usage: emptyUsage() } : entry;
     });
   });
   return { messages, minKeep };

@@ -18,7 +18,9 @@ import { streamSimple as gemini } from "@earendil-works/pi-ai/api/google-generat
 import {
   canCompactHistory,
   contextUsage,
+  emptyUsage,
   estimateTokens,
+  withoutUsage,
   measuredInput,
   writableChatLimits, inputBreakdown,
   normalizeProtocol,
@@ -348,14 +350,6 @@ function withDeadline(work, controller, ms, code, signal) {
   });
 }
 
-const emptyUsage = () => ({
-  input: 0,
-  output: 0,
-  cacheRead: 0,
-  cacheWrite: 0,
-  totalTokens: 0,
-  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-});
 const userMessage = (text) => ({
   role: "user",
   content: [{ type: "text", text }],
@@ -769,13 +763,11 @@ export function createRequestStream(
     }
     function estimated(request) {
       return (
-        // The provider never receives Pi's per-message token and cost counters.
-        estimateTokens(request.messages.map(({ usage, ...message }) => message)) +
+        estimateTokens(withoutUsage(request.messages)) +
         (request.messages[0]?.toolsAdded?.length ?? 0) * 12
       );
     }
-    function publish(request, measured) {
-      const raw = estimated(request);
+    function publish(request, measured, raw = estimated(request)) {
       usage = {
         ...contextUsage(raw, limits, compaction, measured, calibration),
         calibration, turnInputTokens, turnOutputTokens,
@@ -872,8 +864,8 @@ export function createRequestStream(
         const outbound = remind ? { ...nextContext, messages: [...nextContext.messages,
           userMessage("本轮输入预算已用至少 80%，请尽快收尾，按授权显式保存工程并核对保存回执。")] } : nextContext;
         const cap = Math.min(limits.maxTokens, options.maxTokens ?? limits.maxTokens);
-        const input = (remind ? estimated(outbound) : usage.estimatedTokens) * calibration;
-        const maxTokens = remainingOutput(model, outbound, cap, input);
+        const raw = remind || attempt ? estimated(outbound) : usage.estimatedTokens;
+        const maxTokens = remainingOutput(model, outbound, cap, raw * calibration);
         if (maxTokens < Math.min(cap, 8192)) {
           // At the hard output floor, exhaust safe old receipts before
           // shortening a live tool result. Never rewrite the audit copy.
@@ -1038,9 +1030,9 @@ export function createRequestStream(
               if (measured)
                 calibration = Math.max(
                   0.25,
-                  Math.min(4, measured / Math.max(1, estimated(nextContext))),
+                  Math.min(4, measured / Math.max(1, raw)),
                 );
-              publish(nextContext, measured);
+              publish(outbound, measured, raw);
               failure = undefined;
               recordPhase("settled");
               meter.report("succeeded");
@@ -1070,7 +1062,7 @@ export function createRequestStream(
           } finally {
             meter.report(options.signal?.aborted ? "aborted" : "failed", options.signal?.aborted);
           }
-          if (turnInputTokens || turnOutputTokens) publish(nextContext, measuredInput(error?.usage ?? lastUsage));
+          if (turnInputTokens || turnOutputTokens) publish(outbound, measuredInput(error?.usage ?? lastUsage), raw);
           const info = modelError(error, response);
           mark("model-error", { code: info.code });
           lastError = info;
