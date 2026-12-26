@@ -116,6 +116,10 @@ export function registerMusicSkills(pi: any, projectRoot: string, store =
 
 export const FORMAL_REPLY_GUIDANCE = "Briefly record key arrangement and design decisions in your final reply. ";
 
+const PROJECT_EVIDENCE_KEYS = ["session_id", "revision", "project_state", "snapshot", "projectSnapshot",
+  "manual_edits", "manualEdits", "locks", "locked_scopes", "lockedScopes", "locked_tracks", "locked_track_ids",
+  "daw_locks", "dawLocks", "mix_only", "mixOnly", "read_only", "readOnly"];
+
 export function compactPiToolReceipt(
   name: string, result: CapabilityResponse, metadata: Record<string, unknown>, audioRequest: boolean,
   readContext?: { memory: MusicInvariantsMemory; args: Record<string, unknown> },
@@ -123,6 +127,13 @@ export function compactPiToolReceipt(
   const body = capabilityResultBody(result);
   const payload: Record<string, unknown> = { ...metadata, ...(audioRequest ? redactAudioReading(body) as typeof body : body) };
   if (metadata.readback === false || body.readback === false) payload.readback = false;
+  if (audioRequest) {
+    // Errors without a report_kind can pass project fields through the generic compactor.
+    for (const key of PROJECT_EVIDENCE_KEYS) delete payload[key];
+    delete payload.revision_confirmed;
+    delete payload.current_revision;
+    return compactToolPayload(name, payload);
+  }
   const receipt = compactToolPayload(name, payload);
   // The port flags inferred revisions. Older ports can also attest to a revision
   // in the original receipt itself. The memory's current revision is not evidence.
@@ -130,11 +141,9 @@ export function compactPiToolReceipt(
   const confirmed = result.revision_confirmed === false || body.revision_confirmed === false ? false :
     result.revision_confirmed === true || body.revision_confirmed === true ||
     (Number.isSafeInteger(reportedRevision) && reportedRevision === body.revision) ? true : undefined;
-  const evidence = Object.fromEntries(["session_id", "revision", "project_state", "snapshot", "projectSnapshot",
-    "manual_edits", "manualEdits", "locks", "locked_scopes", "lockedScopes", "locked_tracks", "locked_track_ids",
-    "daw_locks", "dawLocks", "mode", "mix_only", "mixOnly", "read_only", "readOnly"].flatMap(key =>
+  const evidence = Object.fromEntries([...PROJECT_EVIDENCE_KEYS, "mode"].flatMap(key =>
     Object.hasOwn(payload, key) ? [[key, payload[key]]] : []));
-  if (!audioRequest && confirmed && evidence.session_id && readContext && isReadOnlyMusicTool(name, readContext.args)) {
+  if (confirmed && evidence.session_id && readContext && isReadOnlyMusicTool(name, readContext.args)) {
     const snapshot = readContext.memory.snapshot();
     if (snapshot.session_id === evidence.session_id && !Object.hasOwn(evidence, "lockedScopes")) {
       evidence.lockedScopes = snapshot.locked_scopes;

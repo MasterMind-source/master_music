@@ -301,7 +301,8 @@ test("V3.5 native Pi command and model tool share storage, with no project runti
       signal?.throwIfAborted();
       assert.equal(request.operation, "analyze");
       assert.deepEqual(request.input, source);
-      return failure ? { ...response({}, 999), status: "failed", error_code: "audio_decode_timeout" } :
+      return failure ? { ...response({ session_id: "foreign", revision_confirmed: true, project_state: { uncertain: true } }, 999),
+        status: "failed", error_code: "audio_decode_timeout" } :
         response({ ...report(), revision: 999, session_id: "foreign" }, 999);
     } },
   });
@@ -318,10 +319,17 @@ test("V3.5 native Pi command and model tool share storage, with no project runti
     const read = await tool.execute("model-read", { ...source, reference_path: path });
     assert.equal(read.details.report_kind, "audio_reading");
     assert.equal(read.details.revision, undefined);
+    assert.equal(read.details.revision_confirmed, undefined);
+    assert.equal(read.details.session_id, undefined);
     assert.equal((await new AudioReadingStore(dir, taskId).find("last"))?.user_overrides?.bpm, 118);
     const eventCount = runtime.eventLog.length;
     failure = true;
-    assert.equal((await tool.execute("model-timeout", source)).details.error_code, "audio_decode_timeout");
+    const timeout = await tool.execute("model-timeout", source);
+    assert.equal(timeout.details.error_code, "audio_decode_timeout");
+    assert.equal(timeout.details.revision, undefined);
+    assert.equal(timeout.details.revision_confirmed, undefined);
+    assert.equal(timeout.details.session_id, undefined);
+    assert.equal(timeout.details.project_state, undefined);
     assert.equal((await tool.execute("model-cancelled", source, AbortSignal.abort())).isError, true);
     assert.deepEqual(memory.snapshot(), before);
     assert.equal(runtime.eventLog.length, eventCount);
