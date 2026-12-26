@@ -290,8 +290,9 @@ test("V3.4 state is atomic, private and redacted, with zero drift for four old i
     pack = "strings";
     const switched = await context({ messages: first.messages });
     assert.equal(JSON.stringify(switched.messages[0]), JSON.stringify(first.messages[0]));
-    assert.ok(switched.messages[1].content[0].text.includes(JSON.stringify({ active_pack: "strings" })));
-    assert.ok(switched.messages[1].content[0].text.includes(JSON.stringify({ active_pack: "strings" })));
+    assert.deepEqual(switched.messages.slice(1, -1), messages.slice(1));
+    assert.ok(switched.messages.at(-1).content[0].text.includes(JSON.stringify({ active_pack: "strings" })));
+    assert.doesNotMatch(JSON.stringify(switched.messages), /"active_pack":"piano"/u);
     assert.equal(memory.snapshot().hash, hash);
     assert.match(memory.toCompactAnchor(), new RegExp("inv_hash=" + hash + "$", "u"));
   }
@@ -557,7 +558,10 @@ test("V3.4 native workbench commands map packs, scope playback, show tracks and 
   const command = (name: string, args = "") => runner.getCommand(name).handler(args, ctx);
   assert.deepEqual([...handle.activeTools].sort(), [...V2_MUSIC_TOOL_NAMES, "music_skill"].sort());
   const readContext = () => runner.emitContext([{ role: "system", content: "Pi system" }, { role: "user", content: "Continue" }]);
-  const tail = (messages: any[]) => messages.find((message) => message.customType === "music-working-memory").content[0].text;
+  const tail = (messages: any[]) => {
+    assert.equal(messages.at(-1).customType, "music-working-memory");
+    return messages.at(-1).content[0].text;
+  };
   const beforePack = await readContext();
 
   assert.deepEqual(await runner.getCommand("pack").getArgumentCompletions("use p"), [{ value: "use pop", label: "use pop" }]);

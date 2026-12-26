@@ -88,6 +88,37 @@ test("trace output reports budget cache, folding, saved chars, and estimated con
   assert.ok(output.endsWith(`cache_hits=1 folded=1 saved_chars=${snapshot.savedContextChars} est_ctx_pct=${expectedOccupancy}`));
 });
 
+test("Pi protects current and recent same-revision readbacks within the configured history window", async () => {
+  const memory = new MusicInvariantsMemory();
+  memory.bindSession("project", 7);
+  const user = (content: string) => ({ role: "user", content });
+  const read = (id: string, revision = 7, session_id = "project", view = "score_summary") => {
+    const details = { status: "succeeded", session_id, revision, view, evidence: "x".repeat(500) };
+    return { role: "toolResult", toolName: "music_inspect", toolCallId: id, content: JSON.stringify(details), details };
+  };
+  const writeArgs = { action: "edit_midi", notes: Array(20).fill({ pitch: 60 }) };
+  const parallel = { role: "assistant", content: [
+    { type: "toolCall", id: "live-midi", name: "music_inspect", arguments: { view: "midi_events" } },
+    { type: "toolCall", id: "write", name: "music_arrange", arguments: writeArgs },
+    { type: "toolCall", id: "live-score", name: "music_inspect", arguments: { view: "score_summary" } },
+  ] };
+  const messages = [user("older"), read("old-same"), user("previous"), read("stale", 6),
+    read("foreign", 7, "other"), read("recent"), user("current"), parallel,
+    read("live-midi", 6, "project", "midi_events"),
+    { ...read("write"), toolName: "music_arrange" }, read("live-score"),
+    { ...user(""), customType: "music-working-memory" }];
+  for (const keepRecentToolTurns of [0, 1, undefined]) {
+    const hook = buildContextWithSystemHook({ instruction: "static", memory, keepRecentToolTurns, contextWindowChars: 1 });
+    const optimized = await hook({ messages });
+    const receipts = optimized.messages.filter(message => message.role === "toolResult");
+    const kept = receipts.filter(message => !message.content.startsWith("[folded ")).map(message => message.toolCallId);
+    assert.deepEqual(kept, keepRecentToolTurns === 0 ? ["live-midi", "live-score"] : ["recent", "live-midi", "live-score"]);
+    assert.equal(optimized.messages.at(-1).customType, "music-working-memory");
+    assert.deepEqual(optimized.messages.slice(-4, -1), receipts.slice(-3));
+    assert.deepEqual(parallel.content[1].arguments, writeArgs);
+  }
+});
+
 test("auto-fallback waits for two exhausted retryable turns and resets after success", async () => {
   const switches: number[] = [];
   let queue = Promise.resolve();

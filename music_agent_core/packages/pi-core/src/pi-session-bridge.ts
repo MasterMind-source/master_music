@@ -2,9 +2,12 @@ import { join, resolve } from "node:path";
 import { createSkillStore, createTurnSkills, musicSkillTool } from "./skills.ts";
 import type { MusicInvariantsMemory } from "../../music-domain/src/music-memory.ts";
 import type { RuntimeEngine } from "../../runtime-core/src/runtime.ts";
-import { buildCacheStableContext, type CacheStableContextResult, type FoldOptions } from "./context-optimizer.ts";
+import { buildCacheStableContext, extractMessageText, isSyntheticContextMessage, toolReadbackBody,
+  type CacheStableContextResult, type FoldOptions } from "./context-optimizer.ts";
 import { APP_NAME } from "./branding.ts";
 import { buildFullSongContextGuidance } from "./v2-tools-contract.ts";
+import { isReadOnlyMusicTool, isVocalInspection } from "./tool-read-policy.ts";
+import { v2ToolDeclarationForModel, v2VocalPatchSchemaForModel, type V2MusicToolName } from "./v2-tool-schemas.ts";
 import { redactSecretsAndHostPaths } from "../../runtime-core/src/security.ts";
 
 /** Shared Pi session policy and hook registration for both isolated entry points. */
@@ -81,10 +84,8 @@ export function registerMusicSkills(pi: any, projectRoot: string, store =
   budget?: import("../../runtime-core/src/budget.ts").ExecutionBudgetTracker) {
   let turn = createTurnSkills([], "");
   pi.on("message_start", ({ message }: { message: { role: string; content: unknown } }) => {
-    if (message.role !== "user") return;
-    const text = typeof message.content === "string" ? message.content : Array.isArray(message.content)
-      ? message.content.filter(part => part?.type === "text").map(part => part.text).join("\n") : "";
-    turn = createTurnSkills(store.details(), text);
+    if (message.role !== "user" || isSyntheticContextMessage(message)) return;
+    turn = createTurnSkills(store.details(), extractMessageText(message));
   });
   pi.registerTool?.({
     ...musicSkillTool, label: "读取创作技能",
@@ -108,7 +109,7 @@ export function registerMusicSkills(pi: any, projectRoot: string, store =
   };
 }
 
-interface MusicContextOptions extends FoldOptions {
+interface MusicContextOptions extends Omit<FoldOptions, "readbackScope"> {
   readonly instruction: string;
   readonly memory: MusicInvariantsMemory;
   readonly runtime?: RuntimeEngine;
@@ -120,7 +121,7 @@ interface MusicContextOptions extends FoldOptions {
 }
 
 export function buildContextWithSystemHook(options: MusicContextOptions) {
-  return async (event: { messages: readonly unknown[] }, ctx?: { model?: { contextWindow?: number } }) => {
+  return async (event: { messages: readonly unknown[] }, ctx?: { model?: { contextWindow?: number } }, vocalGuidance?: string) => {
     const { memory, runtime } = options;
     const snapshot = memory.snapshot();
     const guidance = buildFullSongContextGuidance(memory);
@@ -134,15 +135,32 @@ export function buildContextWithSystemHook(options: MusicContextOptions) {
         ...(expected_revision !== snapshot.revision ? { expected_revision } : {}),
       }).replaceAll("<", "\\u003c");
     }
-    const context = buildCacheStableContext(event.messages, options.instruction, memoryJson, {
+    // Pi declares tools on system messages. Project the request copy and leave the
+    // executable definitions available to Pi's full local argument validator.
+    const messages = event.messages.filter(message => !isSyntheticContextMessage(message)).map((message: any) => {
+      if (message?.role !== "system" || !Array.isArray(message.toolsAdded)) return message;
+      return { ...message, toolsAdded: message.toolsAdded.map((tool: { name: string }) =>
+        Object.hasOwn(V2_OP_MAP, tool.name) ? { ...tool, ...v2ToolDeclarationForModel(tool.name as V2MusicToolName) } : tool) };
+    });
+    const currentTurn = messages.findLastIndex(message => message?.role === "user");
+    const discloseVocalPatch = currentTurn >= 0 && messages.slice(currentTurn + 1).some(message => {
+      if (message?.role !== "toolResult" || message.isError) return false;
+      const body = toolReadbackBody(message);
+      return body.status === "succeeded" && isVocalInspection(message.toolName, body);
+    });
+    const context = buildCacheStableContext(messages, options.instruction, memoryJson, {
       keepRecentToolTurns: options.keepRecentToolTurns,
       // Pi reports tokens. Use a character estimate for the folding thresholds.
       contextWindowChars: options.contextWindowChars ?? (ctx?.model?.contextWindow ?? 0) * 4,
+      maxSummaryChars: options.maxSummaryChars,
+      readbackScope: { sessionId: snapshot.session_id, revision: snapshot.revision, isReadOnly: isReadOnlyMusicTool },
       musicInvariantsAnchor: guidance ? `${anchor} | ${guidance}` : anchor,
       sessionState: options.sessionState?.(),
       skillContext: options.skills?.context(),
       protectedSkills: options.skills?.protectedSkills(),
       audioReadingOverrides: await options.audioReadingOverrides?.().catch(() => undefined),
+      vocalGuidance,
+      vocalPatchSchema: discloseVocalPatch ? JSON.stringify(v2VocalPatchSchemaForModel()) : undefined,
     });
     options.skills?.updateVisibility(context.messages);
     options.onOptimized?.(context);
@@ -182,20 +200,14 @@ export function buildSessionBeforeCompactHook(
       ? `Agent Core working memory invariants (read-only): ${JSON.stringify(workingMemory)} | Music invariants: ${anchor}`
       : `Music invariants (read-only): ${anchor}`;
     const messages = [...(preparation.messagesToSummarize ?? []), ...(preparation.turnPrefixMessages ?? [])];
-    const messageText = (message: PendingMessage): string => {
-      const content = message?.content;
-      if (typeof content === "string") return content;
-      if (Array.isArray(content)) return content.map((part) => typeof part?.text === "string" ? part.text : "").filter(Boolean).join(" ");
-      return "";
-    };
-    const intents = messages.filter((message) => message?.role === "user" && message.customType !== "music-working-memory")
-      .map(messageText)
-      .filter((text) => text.replace(/<(working_memory|music_invariants|session_state)(?:\s[^>]*)?>[\s\S]*?<\/\1>/gu, "").trim())
+    const intents = messages.filter((message) => message?.role === "user" && !isSyntheticContextMessage(message))
+      .map(extractMessageText)
+      .filter(text => text.trim())
       .slice(-3).map(excerpt);
     let errorExcerpt = "";
     for (const message of messages.slice().reverse()) {
       if (message?.role !== "toolResult" && message?.role !== "tool") continue;
-      const text = messageText(message);
+      const text = extractMessageText(message);
       const details = message.details && typeof message.details === "object" ? message.details as Record<string, unknown> : undefined;
       const code = message.error_code ?? details?.error_code;
       if (!message.isError && !code && !/\berror_code\b/iu.test(text)) continue;

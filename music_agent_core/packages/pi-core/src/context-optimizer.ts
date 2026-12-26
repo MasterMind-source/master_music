@@ -8,6 +8,11 @@ export interface FoldOptions {
   readonly keepRecentToolTurns?: number;
   readonly contextWindowChars?: number;
   readonly maxSummaryChars?: number;
+  readonly readbackScope?: {
+    readonly sessionId?: string;
+    readonly revision?: number;
+    readonly isReadOnly: (tool: string, args: Record<string, unknown>) => boolean;
+  };
 }
 
 export interface FoldResult {
@@ -928,7 +933,7 @@ function isToolResultMessage(msg: any): boolean {
   return Boolean(msg && (msg.role === "toolResult" || msg.role === "tool"));
 }
 
-function extractMessageText(msg: any): string {
+export function extractMessageText(msg: any): string {
   if (typeof msg?.content === "string") return msg.content;
   if (Array.isArray(msg?.content)) {
     return msg.content
@@ -937,6 +942,26 @@ function extractMessageText(msg: any): string {
       .join("\n");
   }
   return "";
+}
+
+const SYNTHETIC_CONTEXT_BLOCK = /<(working_memory|music_invariants|session_state|audio_reading_overrides|vocal_patch_schema)(?:\s[^>]*)?(?:\/\s*>|>[\s\S]*?<\/\1>)/gu;
+
+export function isSyntheticContextMessage(message: any): boolean {
+  if (message?.customType === "music-working-memory") return true;
+  if (!["user", "developer", "custom"].includes(message?.role)) return false;
+  if (Array.isArray(message.content) && message.content.some((part: any) => part?.type !== "text")) return false;
+  const text = extractMessageText(message).trim();
+  return text.length > 0 && text.replace(SYNTHETIC_CONTEXT_BLOCK, "").trim().length === 0;
+}
+
+export function toolReadbackBody(message: any): Record<string, unknown> {
+  const body = message.details ?? message.structuredContent;
+  if (body && typeof body === "object" && !Array.isArray(body)) return body;
+  try {
+    const parsed = JSON.parse(extractMessageText(message));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+  } catch { /* Tool errors and folded receipts can be plain text. */ }
+  return {};
 }
 
 function summarizeToolText(toolName: string, rawText: string, maxChars: number): string {
@@ -987,6 +1012,34 @@ export function foldHistoricalToolMessages(messages: readonly any[], options: Fo
   }
   const foldCountTarget = Math.max(0, toolIndices.length - keepRecent);
   const indicesToFold = new Set(toolIndices.slice(0, foldCountTarget));
+  const scope = options.readbackScope;
+  if (scope && indicesToFold.size) {
+    const userIndices = messages.flatMap((message, index) =>
+      message?.role === "user" && !isSyntheticContextMessage(message) ? [index] : []);
+    const currentTurn = userIndices.at(-1);
+    if (currentTurn !== undefined) {
+      // Zero keeps the active readbacks and excludes all earlier turns from this protection.
+      const earliestTurn = userIndices[Math.max(0, userIndices.length - 1 - Math.floor(keepRecent))]!;
+      const calls = new Map<string, { name: string; arguments: Record<string, unknown> }>();
+      for (let index = earliestTurn + 1; index < messages.length; index++) {
+        const message = messages[index];
+        if (message?.role === "assistant" && Array.isArray(message.content)) {
+          for (const part of message.content) {
+            if (part?.type === "toolCall" && part.arguments && typeof part.arguments === "object") calls.set(part.id, part);
+          }
+        }
+        if (!indicesToFold.has(index)) continue;
+        const tool = String(message.toolName ?? message.name ?? "");
+        const call = calls.get(message.toolCallId ?? message.tool_call_id);
+        const body = toolReadbackBody(message);
+        if (!scope.isReadOnly(tool, call?.name === tool ? call.arguments : body)) continue;
+        const sameRevision = scope.revision !== undefined && body.revision === scope.revision &&
+          (scope.sessionId === undefined || body.session_id === scope.sessionId) &&
+          !message.isError && (body.status === undefined || body.status === "succeeded");
+        if (index > currentTurn || sameRevision) indicesToFold.delete(index);
+      }
+    }
+  }
   const completedCalls = new Set<string>();
   const recentCalls = new Set<string>();
   for (const index of toolIndices) {
@@ -1039,15 +1092,17 @@ export function foldHistoricalToolMessages(messages: readonly any[], options: Fo
  * Construct a Prompt-Cache-friendly message list:
  * - Keep `messages[0]` (system) strictly static so prefix KV/prompt caching stays hot.
  * - Fold historical toolResult payloads outside the recent window.
- * - Attach compact dynamic `<working_memory>` near the tail instead of mutating `messages[0]`.
+ * - Append the dynamic context after the complete conversation prefix and tool results.
  */
 export function buildCacheStableContext(
   messages: readonly any[],
   staticSystemInstruction: string,
   dynamicWorkingMemory?: string,
-  options: FoldOptions & { readonly musicInvariantsAnchor?: string; readonly audioReadingOverrides?: string; readonly skillContext?: string; readonly sessionState?: Record<string, unknown> } = {},
+  options: FoldOptions & { readonly musicInvariantsAnchor?: string; readonly audioReadingOverrides?: string;
+    readonly vocalGuidance?: string; readonly vocalPatchSchema?: string; readonly skillContext?: string;
+    readonly sessionState?: Record<string, unknown> } = {},
 ): CacheStableContextResult {
-  const folded = foldHistoricalToolMessages(messages, options);
+  const folded = foldHistoricalToolMessages(messages.filter(message => !isSyntheticContextMessage(message)), options);
   const next = [...folded.messages];
   const first = next[0];
   if (first?.role === "system") {
@@ -1072,36 +1127,21 @@ export function buildCacheStableContext(
     dynamicBlocks.push(`<session_state>${JSON.stringify(options.sessionState).replaceAll("<", "\\u003c")}</session_state>`);
   }
 
-  if (options.audioReadingOverrides) {
+  if (options.audioReadingOverrides?.trim()) {
     dynamicBlocks.push("<audio_reading_overrides>" + options.audioReadingOverrides + "</audio_reading_overrides>");
   }
 
-  if (options.skillContext) dynamicBlocks.push(options.skillContext);
+  if (options.vocalGuidance?.trim()) dynamicBlocks.push(options.vocalGuidance);
+  if (options.vocalPatchSchema) dynamicBlocks.push(`<vocal_patch_schema>${options.vocalPatchSchema}</vocal_patch_schema>`);
+  if (options.skillContext?.trim()) dynamicBlocks.push(options.skillContext);
 
   if (dynamicBlocks.length > 0) {
-    const marker = dynamicBlocks.join("\n");
-    // Remove any stale working_memory synthetic user/developer message to avoid duplication
-    const cleaned = next.filter((m, idx) => idx === 0 || m?.customType !== "music-working-memory");
-    // Insert right before the final user message if present, otherwise append at tail
-    let insertAt = cleaned.length;
-    for (let i = cleaned.length - 1; i >= 1; i -= 1) {
-      if (cleaned[i]?.role === "user") {
-        insertAt = i;
-        break;
-      }
-    }
-    cleaned.splice(insertAt, 0, {
+    next.push({
       role: "user",
       customType: "music-working-memory",
-      content: [{ type: "text", text: marker }],
+      content: [{ type: "text", text: dynamicBlocks.join("\n") }],
       timestamp: 0,
     });
-    return {
-      messages: cleaned,
-      foldedCount: folded.foldedCount,
-      savedChars: folded.savedChars,
-      cacheStableSystemPrefix: true,
-    };
   }
 
   return {

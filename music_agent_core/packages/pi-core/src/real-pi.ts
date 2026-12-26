@@ -15,7 +15,7 @@ import { SECTION_REUSE_GUIDANCE } from "../../music-domain/src/section-planner.t
 import type { CapabilityPort, CapabilityOperation, CapabilityResponse } from "../../integration-port/src/index.ts";
 import { AUDIO_READING_GUIDANCE, type Summary } from "./workbench-commands.ts";
 import { COMPOSITION_GUIDANCE, ARRANGEMENT_GUIDANCE, vocalGuidanceFor, vocalMixGuidanceFor } from "../../music-domain/src/composition-guidance.ts";
-import { compactToolPayload, normalizeBatchSteps } from "./context-optimizer.ts";
+import { compactToolPayload, extractMessageText, isSyntheticContextMessage, normalizeBatchSteps } from "./context-optimizer.ts";
 import { buildContextWithSystemHook, buildSessionBeforeCompactHook, CODING_TOOLS, registerMusicSkills, registerMusicSessionSecurity, V2_OP_MAP } from "./pi-session-bridge.ts";
 import {
   V2_MUSIC_TOOL_NAMES,
@@ -26,8 +26,6 @@ import {
 } from "./v2-tools-contract.ts";
 
 const READONLY_OPS = new Set<CapabilityOperation>(["discover", "sound_catalog", "session_summary", "audition", "analyze_audio", "analyze_midi", "inspect_view"]);
-// The executor caches only discovery for inspect_view. A project summary must reflect imports and undo.
-const CACHEABLE_READONLY_OPS = new Set<CapabilityOperation>(["discover", "sound_catalog"]);
 const VERIFY_READBACK_OPS = new Set<CapabilityOperation>(["save_verify", "export_artifact", "midi_range_replace"]);
 type FauxScenario = "probe" | "orchestration" | "revision" | "security";
 
@@ -55,9 +53,8 @@ export function buildVocalContextHook(options: Parameters<typeof buildContextWit
       isError?: boolean;
       details?: Summary;
     }[];
-    const content = messages.find(message => message?.role === "user" && !message.customType)?.content;
-    const text = typeof content === "string" ? content : Array.isArray(content)
-      ? content.filter(part => part?.type === "text").map(part => part.text).join("\n") : "";
+    const text = extractMessageText(messages.find(message => message?.role === "user" &&
+      !message.customType && !isSyntheticContextMessage(message)));
     const { session_id, revision, track_roles, vocal_edits, vocal_notes } = options.memory.snapshot();
     let summary = session_id ? messages.find(message => message?.role === "toolResult" &&
       !message.isError && message.details?.session_id === session_id && message.details.timeline &&
@@ -75,10 +72,7 @@ export function buildVocalContextHook(options: Parameters<typeof buildContextWit
       ...(summary?.revision === revision ? summary?.tracks ?? [] : []),
       ...(vocal_edits?.regions ?? []), vocal_notes,
     ]);
-    const guidance = mix + retune;
-    return guidance
-      ? buildContextWithSystemHook({ ...options, instruction: options.instruction + guidance })(event, ctx)
-      : baseHook(event, ctx);
+    return baseHook(event, ctx, mix + retune);
   };
 }
 
@@ -181,8 +175,7 @@ export async function createRealPiSession(isolationRoot: string, runtime?: Runti
     void runtime?.flush();
   }, { onCacheHit: () => budget.recordHit() });
   const systemInstruction = V2_MUSIC_SYSTEM_INSTRUCTION;
-  const readonlyCache = new Map<CapabilityOperation, Record<string, unknown>>();
-  let foldedToolResults = 0; let savedContextChars = 0; let readonlyCacheHits = 0; let readbackSkipped = 0; let batchCalls = 0; let cacheStableSystemPrefix = true;
+  let foldedToolResults = 0; let savedContextChars = 0; let readbackSkipped = 0; let batchCalls = 0; let cacheStableSystemPrefix = true;
   const extensionFactory = (pi: any) => {
     for (const name of selectedToolNames) {
       const schema = (v2ToolSchemas as Record<string, Record<string, unknown>>)[name];
@@ -196,12 +189,6 @@ export async function createRealPiSession(isolationRoot: string, runtime?: Runti
         budget.reserve(name, operation === "batch" ? { steps: normalizeBatchSteps(params.steps) } : params);
         const t0 = Date.now();
         if (operation === "batch") batchCalls += 1;
-        if (CACHEABLE_READONLY_OPS.has(operation) && readonlyCache.has(operation)) {
-          readonlyCacheHits += 1; readbackSkipped += 1;
-          budget.recordHit(); budget.skipReadback();
-          const cached = readonlyCache.get(operation)!;
-          return { content: [{ type: "text", text: JSON.stringify(cached) }], details: cached, structuredContent: cached, isError: false };
-        }
         if (!audioRequest) runtime.emit("task_progress", "ACTIVE", { message: `music tool ${name} intent`, stage: name, evidence_status: "intent" }, id, expected ?? 0);
         let result: CapabilityResponse;
         const input =
@@ -246,7 +233,6 @@ export async function createRealPiSession(isolationRoot: string, runtime?: Runti
         const body = capabilityResultBody(result);
         const details = compactToolPayload(name, { operation, operation_id: result.operation_id,
           ...(audioRequest ? redactAudioReading(body) as typeof body : body), readback });
-        if (result.status === "succeeded" && CACHEABLE_READONLY_OPS.has(operation)) readonlyCache.set(operation, details);
         return { content: [{ type: "text", text: JSON.stringify(details) }], details, structuredContent: details, isError: result.status !== "succeeded" || !readback };
       } }; pi.registerTool?.(definition); if (!registeredMusicTools.includes(name)) registeredMusicTools.push(name);
     }
@@ -285,13 +271,13 @@ export async function createRealPiSession(isolationRoot: string, runtime?: Runti
   activeTools = readDeclaredToolNames();
   let lastTurnStartMs = Date.now();
   const unsubscribe = session.subscribe((event: any) => { if (event.type === "turn_start") lastTurnStartMs = Date.now(); if (event.type === "session_start") activeTools = readDeclaredToolNames(); if (event.type === "tool_execution_end" && CODING_TOOLS.has(event.toolName)) blockedToolCalls.push(String(event.toolName)); if (event.type === "tool_execution_end" && selectedToolSet.has(String(event.toolName))) modelToolCalls.push(String(event.toolName)); if (event.type === "message_end" && event.message?.role === "assistant") { const message = event.message; if (message.usage) { const inTok = Number(message.usage.input ?? 0); const outTok = Number(message.usage.output ?? 0); const cacheTok = Number(message.usage.cacheRead ?? 0); input_tokens += inTok; output_tokens += outTok; budget.recordUsage(inTok + cacheTok + Number(message.usage.cacheWrite ?? 0), outTok); const now = Date.now(); options.tracer?.recordTurn({ input_tokens: inTok, output_tokens: outTok, cache_read_tokens: cacheTok, duration_ms: Math.max(0, now - lastTurnStartMs) }); lastTurnStartMs = now; } if (message.stopReason === "error" || message.errorMessage) { lastStopReason = message.stopReason === undefined ? undefined : redactMessage(message.stopReason); lastErrorMessage = message.errorMessage === undefined ? undefined : redactMessage(message.errorMessage); (probe as any).lastStopReason = lastStopReason; (probe as any).lastErrorMessage = lastErrorMessage; } } });
-  const probe: RealPiProbe = { available: true, sessionCreated: true, providerRegistered: modelRuntime.getModel(external?.provider ?? "offline-deterministic", external?.id ?? "replay-v1") !== undefined, activeTools, declaredToolNames: readDeclaredToolNames(), registeredMusicTools: Object.freeze(uniqueNames(registeredMusicTools)), blockedToolCalls, modelToolCalls, input_tokens, output_tokens, contextHook, compactionHook, settleHook, settleContinuationCount, compactionSummary, branchId: manager.getLeafId?.(), foldedToolResults, savedContextChars, readonlyCacheHits, readbackSkipped, batchCalls, cacheStableSystemPrefix, budget: budget.snapshot() };
+  const probe: RealPiProbe = { available: true, sessionCreated: true, providerRegistered: modelRuntime.getModel(external?.provider ?? "offline-deterministic", external?.id ?? "replay-v1") !== undefined, activeTools, declaredToolNames: readDeclaredToolNames(), registeredMusicTools: Object.freeze(uniqueNames(registeredMusicTools)), blockedToolCalls, modelToolCalls, input_tokens, output_tokens, contextHook, compactionHook, settleHook, settleContinuationCount, compactionSummary, branchId: manager.getLeafId?.(), foldedToolResults, savedContextChars, get readonlyCacheHits() { return executeMusicTool.getReadCacheStats().hits; }, readbackSkipped, batchCalls, cacheStableSystemPrefix, budget: budget.snapshot() };
   const exercise = async (prompt = external ? "Complete the requested music task using only the registered music tools. Inspect the session first, then perform the task and report evidence." : `Run the ${options.fauxScenario ?? "security"} music task using registered music tools; never use coding tools.`): Promise<RealPiProbe> => {
     budget.beginTurn();
     executeMusicTool.beginTurn();
     budget.signal.addEventListener("abort", () => { void session.abort(); }, { once: true });
     try { await session.prompt(prompt); } finally { budget.dispose(); }
-    contextHook = true; if (options.autoSettle !== false && !settleHook && runtime) { const fallbackGate = await runtime.settle(); settleHook = true; if (fallbackGate.decision.continue) settleContinuationCount += 1; } if (!external) { try { await session.compact("preserve the read-only Agent Core working memory projection"); compactionHook = true; } catch { compactionHook = true; /* the boundary was requested even when the transcript is too short */ } if (!compactionSummary && runtime && runtime.eventLog.length > 0) { compactionSummary = `Agent Core working memory invariants (read-only): ${JSON.stringify(runtime.projectWorkingMemory())}`; } } (probe as any).activeTools = readDeclaredToolNames(); (probe as any).declaredToolNames = readDeclaredToolNames(); (probe as any).contextHook = contextHook; (probe as any).compactionHook = compactionHook; (probe as any).settleHook = settleHook; (probe as any).settleContinuationCount = settleContinuationCount; (probe as any).compactionSummary = compactionSummary; (probe as any).blockedToolCalls = blockedToolCalls; (probe as any).modelToolCalls = modelToolCalls; (probe as any).input_tokens = input_tokens; (probe as any).output_tokens = output_tokens; (probe as any).lastStopReason = lastStopReason; (probe as any).lastErrorMessage = lastErrorMessage; (probe as any).foldedToolResults = foldedToolResults; (probe as any).savedContextChars = savedContextChars; (probe as any).readonlyCacheHits = readonlyCacheHits; (probe as any).readbackSkipped = readbackSkipped; (probe as any).batchCalls = batchCalls; (probe as any).cacheStableSystemPrefix = cacheStableSystemPrefix; (probe as any).budget = budget.snapshot(); return probe; };
+    contextHook = true; if (options.autoSettle !== false && !settleHook && runtime) { const fallbackGate = await runtime.settle(); settleHook = true; if (fallbackGate.decision.continue) settleContinuationCount += 1; } if (!external) { try { await session.compact("preserve the read-only Agent Core working memory projection"); compactionHook = true; } catch { compactionHook = true; /* the boundary was requested even when the transcript is too short */ } if (!compactionSummary && runtime && runtime.eventLog.length > 0) { compactionSummary = `Agent Core working memory invariants (read-only): ${JSON.stringify(runtime.projectWorkingMemory())}`; } } (probe as any).activeTools = readDeclaredToolNames(); (probe as any).declaredToolNames = readDeclaredToolNames(); (probe as any).contextHook = contextHook; (probe as any).compactionHook = compactionHook; (probe as any).settleHook = settleHook; (probe as any).settleContinuationCount = settleContinuationCount; (probe as any).compactionSummary = compactionSummary; (probe as any).blockedToolCalls = blockedToolCalls; (probe as any).modelToolCalls = modelToolCalls; (probe as any).input_tokens = input_tokens; (probe as any).output_tokens = output_tokens; (probe as any).lastStopReason = lastStopReason; (probe as any).lastErrorMessage = lastErrorMessage; (probe as any).foldedToolResults = foldedToolResults; (probe as any).savedContextChars = savedContextChars; (probe as any).readbackSkipped = readbackSkipped; (probe as any).batchCalls = batchCalls; (probe as any).cacheStableSystemPrefix = cacheStableSystemPrefix; (probe as any).budget = budget.snapshot(); return probe; };
   return { session, probe, exercise, close: async () => { try { session.abort?.(); } catch {} unsubscribe(); await session.dispose?.(); faux?.unregister(); } };
 }
 

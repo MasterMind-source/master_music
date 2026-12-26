@@ -26,6 +26,7 @@ import {
 } from "../packages/integration-port/src/index.ts";
 import { buildCacheStableContext, compactToolPayload } from "../packages/pi-core/src/context-optimizer.ts";
 import { createPiMusicInteractiveSession, V2_MUSIC_TOOL_NAMES } from "../packages/pi-core/src/music-tui-runtime.ts";
+import { v2ToolDeclarationForModel, v2ToolSchemas } from "../packages/pi-core/src/v2-tool-schemas.ts";
 import { musicEngineEnv } from "../scripts/music-engine-env.ts";
 
 const INTEGRATION = resolve(import.meta.dirname, "../../music_integration");
@@ -167,7 +168,7 @@ test("A11 MusicInvariantsMemory & SectionChunkPlanner anchor invariants, respect
   );
   assert.equal(ctx.cacheStableSystemPrefix, true);
   assert.equal(ctx.messages[0].content, "STATIC_SYS");
-  assert.ok(JSON.stringify(ctx.messages).includes("<music_invariants>"));
+  assert.match(ctx.messages.at(-1).content[0].text, /<music_invariants>/u);
 
   // SectionChunkPlanner fetches blueprint dynamically via CapabilityPort and skips locked intro
   const fakePort: CapabilityPort = {
@@ -229,6 +230,23 @@ test("A11 MusicInvariantsMemory & SectionChunkPlanner anchor invariants, respect
   assert.equal((slimRevise.engine as any).notes, undefined);
 });
 
+test("Pi removes stale and empty markers even when there is no dynamic replacement", () => {
+  const system = { role: "system", content: "STATIC_SYS" };
+  const user = { role: "user", content: "Inspect <working_memory> as part of this request" };
+  const messages = [system,
+    { role: "user", content: [{ type: "text", text: "" }], customType: "music-working-memory" }, user,
+    { role: "developer", content: " <working_memory></working_memory>\n<session_state /> " },
+    { role: "user", content: "<audio_reading_overrides>stale</audio_reading_overrides>" },
+    { role: "user", customType: "music-working-memory", content: "old skill instructions" },
+  ];
+  const empty = buildCacheStableContext(messages, system.content, " ", { skillContext: " " });
+  assert.deepEqual(empty.messages, [system, user]);
+  const fresh = buildCacheStableContext(messages, system.content, "new");
+  assert.deepEqual(fresh.messages.slice(0, -1), [system, user]);
+  assert.equal(fresh.messages.at(-1).content[0].text, "<working_memory>new</working_memory>");
+  assert.deepEqual(buildCacheStableContext(fresh.messages, system.content, "new"), fresh);
+});
+
 test("A11 isolated Pi InteractiveMode with toolProfile=v2 mounts 10 lean composite tools and V2.1 slash commands", async () => {
   const iso = await mkdtemp(join(tmpdir(), "a11-pi-v2-"));
   const runtime = new RuntimeEngine("a11-v2-tui", "sess-a11", "main");
@@ -277,6 +295,17 @@ test("A11 isolated Pi InteractiveMode with toolProfile=v2 mounts 10 lean composi
     }
     await handle.interactiveMode.init();
     assert.ok(written.length > 0, "native Pi InteractiveMode should render cleanly");
+    const session = handle.runtimeHost.session;
+    const names = ["music_mix", "music_revise", "music_arrange", "music_style"] as const;
+    const local: { name: string; parameters: object; description: string }[] = session.agent.state.tools;
+    const toolsAdded = local.map(({ name, parameters, description }) => ({ name, parameters, description }));
+    const [system] = await session.extensionRunner.emitContext([{ role: "system", content: "Pi", toolsAdded }]);
+    for (const name of names) {
+      const declaration = system.toolsAdded.find((tool: { name: string }) => tool.name === name);
+      assert.deepEqual(declaration, v2ToolDeclarationForModel(name));
+      assert.deepEqual(local.find(tool => tool.name === name)?.parameters, v2ToolSchemas[name]);
+      assert.ok(Buffer.byteLength(JSON.stringify(declaration.parameters)) < Buffer.byteLength(JSON.stringify(v2ToolSchemas[name])));
+    }
   } finally {
     try { handle.interactiveMode.stop?.(); } catch {}
     await handle.close();

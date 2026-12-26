@@ -93,6 +93,8 @@ test("A10 buildCacheStableContext preserves static system prefix and folds 35 hi
   assert.equal(turn1.messages[0].role, "system");
   assert.equal(turn1.messages[0].content, turn2.messages[0].content, "system prefix must remain byte-identical across memory updates");
   assert.ok(!String(turn1.messages[0].content).includes("working_memory"), "dynamic working_memory must not mutate system prefix");
+  assert.equal(turn1.messages.at(-2), messages.at(-1));
+  assert.match(turn1.messages.at(-1).content[0].text, /<working_memory>.*h1.*<\/working_memory>/u);
   assert.equal(turn1.foldedCount, 33);
   assert.ok(turn1.savedChars > 10_000, `expected >10000 saved chars, got ${turn1.savedChars}`);
 
@@ -213,8 +215,11 @@ test("A10 32-turn isolated Pi long-run preserves compaction invariants and skips
     assert.deepEqual([...probe.activeTools].sort(), [...V2_MUSIC_TOOL_NAMES, "music_skill"].sort());
     assert.equal(probe.compactionHook, true);
     assert.equal(probe.cacheStableSystemPrefix, true);
-    assert.ok((probe.readbackSkipped ?? 0) >= 4, `expected skipped redundant readbacks, got ${probe.readbackSkipped}`);
-    assert.ok(!invokedOps.includes("inspect"), `redundant full inspect should never be called, ops=${invokedOps.join(",")}`);
+    assert.deepEqual(probe.modelToolCalls, Array(5).fill("music_inspect"));
+    assert.deepEqual(invokedOps, ["inspect_view"]);
+    assert.equal(probe.readonlyCacheHits, 4);
+    assert.equal(probe.budget?.readonlyCacheHits, 4);
+    assert.equal(probe.readbackSkipped, 5);
     assert.match(probe.compactionSummary ?? "", /a10-32-turns/u);
     assert.match(probe.compactionSummary ?? "", /artifacts\/a10_v1\.wav/u);
   } finally {

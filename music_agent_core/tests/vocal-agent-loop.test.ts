@@ -14,7 +14,7 @@ import { createCandidateSession } from "../packages/pi-core/src/project-session.
 import { buildVocalContextHook } from "../packages/pi-core/src/real-pi.ts";
 import { capabilityResultBody } from "../packages/pi-core/src/tool-executor.ts";
 import { isReadOnlyMusicTool, isVocalInspection } from "../packages/pi-core/src/tool-read-policy.ts";
-import { V2_MUSIC_TOOL_NAMES, v2ToolDescriptions, v2ToolSchemas } from "../packages/pi-core/src/v2-tool-schemas.ts";
+import { V2_MUSIC_TOOL_NAMES, v2ToolDescriptions, v2ToolSchemas, v2VocalPatchSchemaForModel } from "../packages/pi-core/src/v2-tool-schemas.ts";
 
 const revision = 3;
 const session_id = "vocal-session";
@@ -130,7 +130,8 @@ test("Pi injects vocal guidance from retuning intent or current audio regions", 
     const hook = buildVocalContextHook({ memory, instruction: "Music Agent" },
       () => ({ session_id, revision: projectRevision, tracks }));
     const { messages } = await hook({ messages: [{ role: "user", content: [{ type: "text", text }] }] });
-    return messages.find(message => message.role === "system")?.content;
+    assert.equal(messages[0].content, "Music Agent");
+    return messages.at(-1).content[0].text;
   }
   assert.ok((await instruction(intent)).includes(VOCAL_GUIDANCE));
   assert.ok((await instruction("Check this take.", [audioTrack])).includes(VOCAL_GUIDANCE));
@@ -138,6 +139,32 @@ test("Pi injects vocal guidance from retuning intent or current audio regions", 
   assert.ok(!(await instruction(midiOnly)).includes(VOCAL_GUIDANCE));
   assert.ok(!(await instruction(chineseMidiOnly)).includes(VOCAL_GUIDANCE));
   assert.ok(!(await instruction(midiPitch, [audioTrack])).includes(VOCAL_GUIDANCE));
+});
+
+test("Pi discloses the shared vocal patch schema at the tail after a successful current-turn read", async () => {
+  const hook = buildVocalContextHook({ memory: lockedMemory(), instruction: "Music Agent", keepRecentToolTurns: 0 });
+  const user = { role: "user", content: "Check the take" };
+  const followUp = { role: "user", content: "Continue with the MIDI track" };
+  const read = (toolName: string, fields: Record<string, string>, isError = false) => ({
+    role: "toolResult", toolName, isError,
+    details: { ...fields, status: isError ? "failed" : "succeeded" },
+    content: [{ type: "text", text: JSON.stringify(fields) }],
+  });
+  const vocalEdits = read("music_inspect", { view: "vocal_edits" });
+  const vocalNotes = read("music_analyze", { mode: "vocal_notes" });
+  const failed = read("music_analyze", { mode: "vocal_notes" }, true);
+  const initial = await hook({ messages: [user, failed] });
+  assert.doesNotMatch(initial.messages.at(-1).content[0].text, /<vocal_patch_schema>/u);
+  for (const receipts of [[vocalEdits], [vocalNotes], [vocalEdits, vocalNotes]]) {
+    const { messages } = await hook({ messages: [user, ...receipts] });
+    assert.deepEqual(messages.slice(2, -1), receipts);
+    const marker = messages.at(-1).content[0].text;
+    const blocks = [...marker.matchAll(/<vocal_patch_schema>(.*?)<\/vocal_patch_schema>/gu)];
+    assert.equal(blocks.length, 1);
+    assert.deepEqual(JSON.parse(blocks[0][1]), v2VocalPatchSchemaForModel());
+    const next = await hook({ messages: [...messages, followUp] });
+    assert.doesNotMatch(JSON.stringify(next.messages), /<vocal_patch_schema>/u);
+  }
 });
 
 test("vocal mixing guidance covers balance, room, masking and master delivery", () => {
