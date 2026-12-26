@@ -8,7 +8,7 @@ import { pathToFileURL } from "node:url";
 import { assertIsolatedEnvironment, assertIsolatedPath, redactSecretsAndHostPaths } from "../../runtime-core/src/security.ts";
 import { redactAudioReading } from "../../runtime-core/src/audio-reference.ts";
 import { RuntimeEngine } from "../../runtime-core/src/runtime.ts";
-import { ExecutionBudgetTracker, type ExecutionBudgetLimits, type ExecutionBudgetSnapshot } from "../../runtime-core/src/budget.ts";
+import { ExecutionBudgetTracker, shouldWrapUpBeforeRequest, type ExecutionBudgetLimits, type ExecutionBudgetSnapshot } from "../../runtime-core/src/budget.ts";
 import type { ExecutionTracer } from "../../runtime-core/src/trace.ts";
 import { MusicInvariantsMemory } from "../../music-domain/src/music-memory.ts";
 import { SECTION_REUSE_GUIDANCE } from "../../music-domain/src/section-planner.ts";
@@ -27,6 +27,8 @@ import {
 
 const READONLY_OPS = new Set<CapabilityOperation>(["discover", "sound_catalog", "session_summary", "audition", "analyze_audio", "analyze_midi", "inspect_view"]);
 const VERIFY_READBACK_OPS = new Set<CapabilityOperation>(["save_verify", "export_artifact", "midi_range_replace"]);
+const PREDICTED_INPUT_LIMIT = "input_tokens_predicted_exceeded";
+const WRAP_UP_NOTE = "Input budget is nearly exhausted. Stop exploring. Finish any ready, authorized edits using the evidence already gathered, then report confirmed results and what remains.";
 type FauxScenario = "probe" | "orchestration" | "revision" | "security";
 
 export interface RealPiOptions { readonly providerId?: string; readonly modelId?: string; readonly baseUrl?: string; readonly apiKey?: string; readonly api?: string; readonly capabilityPort?: CapabilityPort; readonly fauxScenario?: FauxScenario; readonly autoSettle?: boolean; /** Expose bash only for the adversarial hook test. */ readonly exposeBaitBashForSecurityTest?: boolean; readonly contextWindow?: number; readonly maxTokens?: number; readonly keepRecentToolTurns?: number; readonly budgetLimits?: ExecutionBudgetLimits; readonly musicMemory?: MusicInvariantsMemory; readonly onToolResult?: (tool: string, params: Record<string, unknown>, result: CapabilityResponse) => Promise<void>; readonly tracer?: ExecutionTracer; readonly onMemoryChanged?: () => Promise<void> | void; readonly sessionState?: () => Record<string, unknown>; readonly audioReadingOverrides?: () => Promise<string | undefined>; readonly normalizeAudioReference?: (path: string) => string; }
@@ -164,6 +166,52 @@ export async function createRealPiSession(isolationRoot: string, runtime?: Runti
   await modelRuntime.refresh({ allowNetwork: false });
   const blockedToolCalls: string[] = []; const modelToolCalls: string[] = []; let activeTools: readonly string[] = []; const registeredMusicTools: string[] = []; let contextHook = false; let compactionHook = false; let settleHook = false; let settleContinuationCount = 0; let compactionSummary: string | undefined; let input_tokens = 0; let output_tokens = 0; let lastStopReason: string | undefined; let lastErrorMessage: string | undefined;
   const budget = new ExecutionBudgetTracker(options.budgetLimits);
+  let roundActive = false;
+  let wrapUpSent = false;
+  let pendingRequestBytes: number | undefined;
+  // Start with a byte-based estimate and calibrate against the last metered request.
+  let inputTokensPerByte = 1 / 4;
+  const inputLimit = budget.caps.input;
+  if (external && inputLimit !== "unlimited") {
+    const streamSimple = modelRuntime.streamSimple.bind(modelRuntime);
+    type WirePayload = { messages: readonly unknown[] } | { input: readonly unknown[] };
+    type PayloadHook = (payload: WirePayload, requestModel: unknown) => unknown;
+    modelRuntime.streamSimple = (requestModel: unknown, context: unknown, requestOptions?: { onPayload?: PayloadHook }) => {
+      if (!roundActive) return streamSimple(requestModel, context, requestOptions);
+      return streamSimple(requestModel, context, {
+        ...requestOptions,
+        // Guard the completed provider payload after Pi's extension transforms.
+        // The provider propagates failures from this callback before transport.
+        async onPayload(payload: WirePayload, selected: unknown) {
+          let outbound = (await requestOptions?.onPayload?.(payload, selected) ?? payload) as WirePayload;
+          budget.check();
+          const spent = budget.snapshot().inputTokens;
+          let bytes = Buffer.byteLength(JSON.stringify(outbound));
+          const nextInput = Math.ceil(bytes * inputTokensPerByte);
+          const checkInputLimit = (estimate: number) => {
+            if (!shouldWrapUpBeforeRequest(spent, estimate, inputLimit)) return;
+            budget.cancel(PREDICTED_INPUT_LIMIT);
+            budget.signal.throwIfAborted();
+          };
+          checkInputLimit(nextInput);
+          // Warn when the current request would leave less than another request's
+          // worth of input, or use the final 20% of the round budget.
+          if (!wrapUpSent && shouldWrapUpBeforeRequest(spent,
+            nextInput + Math.max(nextInput, Math.ceil(inputLimit * 0.2)), inputLimit)) {
+            const note = { role: "user", content: WRAP_UP_NOTE };
+            outbound = "messages" in outbound
+              ? { ...outbound, messages: [...outbound.messages, note] }
+              : { ...outbound, input: [...outbound.input, note] };
+            bytes = Buffer.byteLength(JSON.stringify(outbound));
+            checkInputLimit(bytes * inputTokensPerByte);
+            wrapUpSent = true;
+          }
+          pendingRequestBytes = bytes;
+          return outbound;
+        },
+      });
+    };
+  }
   const selectedToolNames: readonly string[] = V2_MUSIC_TOOL_NAMES;
   const selectedToolSet = new Set<string>(selectedToolNames);
   const musicMemory = options.musicMemory ?? new MusicInvariantsMemory();
@@ -270,14 +318,70 @@ export async function createRealPiSession(isolationRoot: string, runtime?: Runti
   const readDeclaredToolNames = (): string[] => uniqueNames((session.getActiveToolNames?.() ?? session.getActiveTools?.() ?? (session as any).agent?.state?.tools?.map((tool: any) => tool.name) ?? activeTools) as string[]);
   activeTools = readDeclaredToolNames();
   let lastTurnStartMs = Date.now();
-  const unsubscribe = session.subscribe((event: any) => { if (event.type === "turn_start") lastTurnStartMs = Date.now(); if (event.type === "session_start") activeTools = readDeclaredToolNames(); if (event.type === "tool_execution_end" && CODING_TOOLS.has(event.toolName)) blockedToolCalls.push(String(event.toolName)); if (event.type === "tool_execution_end" && selectedToolSet.has(String(event.toolName))) modelToolCalls.push(String(event.toolName)); if (event.type === "message_end" && event.message?.role === "assistant") { const message = event.message; if (message.usage) { const inTok = Number(message.usage.input ?? 0); const outTok = Number(message.usage.output ?? 0); const cacheTok = Number(message.usage.cacheRead ?? 0); input_tokens += inTok; output_tokens += outTok; budget.recordUsage(inTok + cacheTok + Number(message.usage.cacheWrite ?? 0), outTok); const now = Date.now(); options.tracer?.recordTurn({ input_tokens: inTok, output_tokens: outTok, cache_read_tokens: cacheTok, duration_ms: Math.max(0, now - lastTurnStartMs) }); lastTurnStartMs = now; } if (message.stopReason === "error" || message.errorMessage) { lastStopReason = message.stopReason === undefined ? undefined : redactMessage(message.stopReason); lastErrorMessage = message.errorMessage === undefined ? undefined : redactMessage(message.errorMessage); (probe as any).lastStopReason = lastStopReason; (probe as any).lastErrorMessage = lastErrorMessage; } } });
+  const unsubscribe = session.subscribe((event: any) => {
+    if (event.type === "turn_start") lastTurnStartMs = Date.now();
+    if (event.type === "session_start") activeTools = readDeclaredToolNames();
+    if (event.type === "tool_execution_end" && CODING_TOOLS.has(event.toolName)) blockedToolCalls.push(String(event.toolName));
+    if (event.type === "tool_execution_end" && selectedToolSet.has(String(event.toolName))) modelToolCalls.push(String(event.toolName));
+    if (event.type !== "message_end" || event.message?.role !== "assistant") return;
+    const message = event.message;
+    if (message.usage) {
+      const inTok = Number(message.usage.input ?? 0);
+      const outTok = Number(message.usage.output ?? 0);
+      const cacheTok = Number(message.usage.cacheRead ?? 0);
+      const rawInput = inTok + cacheTok + Number(message.usage.cacheWrite ?? 0);
+      input_tokens += inTok;
+      output_tokens += outTok;
+      if (pendingRequestBytes && rawInput > 0 && Number.isFinite(rawInput))
+        inputTokensPerByte = rawInput / pendingRequestBytes;
+      budget.recordUsage(rawInput, outTok);
+      const now = Date.now();
+      options.tracer?.recordTurn({ input_tokens: inTok, output_tokens: outTok, cache_read_tokens: cacheTok, duration_ms: Math.max(0, now - lastTurnStartMs) });
+      lastTurnStartMs = now;
+    }
+    pendingRequestBytes = undefined;
+    if (message.stopReason === "error" || message.errorMessage) {
+      lastStopReason = message.stopReason === undefined ? undefined : redactMessage(message.stopReason);
+      lastErrorMessage = message.errorMessage === undefined ? undefined : redactMessage(message.errorMessage);
+      Object.assign(probe, { lastStopReason, lastErrorMessage });
+    }
+  });
   const probe: RealPiProbe = { available: true, sessionCreated: true, providerRegistered: modelRuntime.getModel(external?.provider ?? "offline-deterministic", external?.id ?? "replay-v1") !== undefined, activeTools, declaredToolNames: readDeclaredToolNames(), registeredMusicTools: Object.freeze(uniqueNames(registeredMusicTools)), blockedToolCalls, modelToolCalls, input_tokens, output_tokens, contextHook, compactionHook, settleHook, settleContinuationCount, compactionSummary, branchId: manager.getLeafId?.(), foldedToolResults, savedContextChars, get readonlyCacheHits() { return executeMusicTool.getReadCacheStats().hits; }, readbackSkipped, batchCalls, cacheStableSystemPrefix, budget: budget.snapshot() };
   const exercise = async (prompt = external ? "Complete the requested music task using only the registered music tools. Inspect the session first, then perform the task and report evidence." : `Run the ${options.fauxScenario ?? "security"} music task using registered music tools; never use coding tools.`): Promise<RealPiProbe> => {
     budget.beginTurn();
     executeMusicTool.beginTurn();
+    wrapUpSent = false;
+    pendingRequestBytes = undefined;
+    lastStopReason = lastErrorMessage = undefined;
     budget.signal.addEventListener("abort", () => { void session.abort(); }, { once: true });
-    try { await session.prompt(prompt); } finally { budget.dispose(); }
-    contextHook = true; if (options.autoSettle !== false && !settleHook && runtime) { const fallbackGate = await runtime.settle(); settleHook = true; if (fallbackGate.decision.continue) settleContinuationCount += 1; } if (!external) { try { await session.compact("preserve the read-only Agent Core working memory projection"); compactionHook = true; } catch { compactionHook = true; /* the boundary was requested even when the transcript is too short */ } if (!compactionSummary && runtime && runtime.eventLog.length > 0) { compactionSummary = `Agent Core working memory invariants (read-only): ${JSON.stringify(runtime.projectWorkingMemory())}`; } } (probe as any).activeTools = readDeclaredToolNames(); (probe as any).declaredToolNames = readDeclaredToolNames(); (probe as any).contextHook = contextHook; (probe as any).compactionHook = compactionHook; (probe as any).settleHook = settleHook; (probe as any).settleContinuationCount = settleContinuationCount; (probe as any).compactionSummary = compactionSummary; (probe as any).blockedToolCalls = blockedToolCalls; (probe as any).modelToolCalls = modelToolCalls; (probe as any).input_tokens = input_tokens; (probe as any).output_tokens = output_tokens; (probe as any).lastStopReason = lastStopReason; (probe as any).lastErrorMessage = lastErrorMessage; (probe as any).foldedToolResults = foldedToolResults; (probe as any).savedContextChars = savedContextChars; (probe as any).readbackSkipped = readbackSkipped; (probe as any).batchCalls = batchCalls; (probe as any).cacheStableSystemPrefix = cacheStableSystemPrefix; (probe as any).budget = budget.snapshot(); return probe; };
+    roundActive = true;
+    try { await session.prompt(prompt); } finally { roundActive = false; budget.dispose(); }
+    if (budget.signal.reason?.message === PREDICTED_INPUT_LIMIT) {
+      lastStopReason = "aborted";
+      lastErrorMessage = PREDICTED_INPUT_LIMIT;
+    }
+    contextHook = true;
+    if (!budget.signal.aborted && options.autoSettle !== false && !settleHook && runtime) {
+      const fallbackGate = await runtime.settle();
+      settleHook = true;
+      if (fallbackGate.decision.continue) settleContinuationCount += 1;
+    }
+    if (!external) {
+      try {
+        await session.compact("preserve the read-only Agent Core working memory projection");
+        compactionHook = true;
+      } catch { compactionHook = true; /* the boundary was requested even when the transcript is too short */ }
+      if (!compactionSummary && runtime && runtime.eventLog.length > 0) {
+        compactionSummary = `Agent Core working memory invariants (read-only): ${JSON.stringify(runtime.projectWorkingMemory())}`;
+      }
+    }
+    const declaredToolNames = readDeclaredToolNames();
+    return Object.assign(probe, {
+      activeTools: declaredToolNames, declaredToolNames, contextHook, compactionHook, settleHook, settleContinuationCount,
+      compactionSummary, blockedToolCalls, modelToolCalls, input_tokens, output_tokens, lastStopReason, lastErrorMessage,
+      foldedToolResults, savedContextChars, readbackSkipped, batchCalls, cacheStableSystemPrefix, budget: budget.snapshot(),
+    });
+  };
   return { session, probe, exercise, close: async () => { try { session.abort?.(); } catch {} unsubscribe(); await session.dispose?.(); faux?.unregister(); } };
 }
 

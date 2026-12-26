@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { join } from "node:path";
+import test, { type TestContext } from "node:test";
 import { MusicInvariantsMemory } from "../packages/music-domain/src/music-memory.ts";
 import { ExecutionBudgetTracker } from "../packages/runtime-core/src/budget.ts";
+import { RuntimeEngine } from "../packages/runtime-core/src/runtime.ts";
 import { buildContextWithSystemHook, buildSessionBeforeCompactHook, createAutoFallbackController, getFallbackTarget } from "../packages/pi-core/src/pi-session-bridge.ts";
+import { createRealPiSession } from "../packages/pi-core/src/real-pi.ts";
 import { formatTraceOutput } from "../packages/pi-core/src/slash-commands.ts";
 import { createMusicToolExecutor } from "../packages/pi-core/src/tool-executor.ts";
+import { configureIsolatedPiEnvironment } from "../scripts/isolated-pi-env.ts";
 
 test("hybrid compaction keeps recent user intent, redacts sensitive material, and retains memory anchors", () => {
   const memory = new MusicInvariantsMemory();
@@ -230,4 +235,103 @@ test("provider retries never switch before terminal completion and manual select
   controller.observeProviderResponse(400);
   controller.completeTurn("error");
   assert.equal(controller.consecutiveFailures, 0);
+});
+
+test("Independent Pi input budget at the provider boundary", async t => {
+  const isolation = join(import.meta.dirname, "../build/isolation");
+  await mkdir(isolation, { recursive: true });
+  const root = await mkdtemp(join(isolation, "pi-budget-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await configureIsolatedPiEnvironment(root);
+
+  type Reply = { input: number; cacheRead?: number; cacheWrite?: number; inspect?: boolean };
+  async function run(testContext: TestContext, replies: readonly Reply[]) {
+    const baseUrl = "https://budget-provider.test/v1";
+    const requests: string[] = [];
+    const operations: string[] = [];
+    testContext.mock.method(globalThis, "fetch", async (input: string | URL, init?: RequestInit) => {
+      requests.push(String(init?.body));
+      assert.equal(String(input), `${baseUrl}/chat/completions`);
+      const reply = replies[requests.length - 1];
+      assert.ok(reply, "unexpected outbound request");
+      const { cacheRead = 0, cacheWrite = 0 } = reply;
+      const delta = reply.inspect ? { tool_calls: [{
+        index: 0, id: `inspect_${requests.length}`, type: "function",
+        function: { name: "music_inspect", arguments: JSON.stringify({ view: "discover" }) },
+      }] } : { content: "Inspection complete" };
+      const usage = {
+        prompt_tokens: reply.input + cacheRead + cacheWrite,
+        completion_tokens: 16,
+        prompt_tokens_details: { cached_tokens: cacheRead, cache_write_tokens: cacheWrite },
+      };
+      const chunk = {
+        id: "budget-test", model: "gpt-4.1", object: "chat.completion.chunk",
+        choices: [{ index: 0, delta, finish_reason: reply.inspect ? "tool_calls" : "stop" }], usage,
+      };
+      return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+        headers: { "Content-Type": "text/event-stream" },
+      });
+    });
+    const runtime = new RuntimeEngine("budget-test", "pi", "main");
+    const handle = await createRealPiSession(root, runtime, {
+      providerId: "budget-test", modelId: "gpt-4.1", baseUrl, apiKey: "test-only",
+      autoSettle: false,
+      capabilityPort: { async invoke(request) {
+        operations.push(request.operation);
+        const id = request.operation_id;
+        assert.ok(id);
+        return { operation_id: id, operationId: id, status: "succeeded", summary: "discovered", result: {} };
+      } },
+    });
+    try {
+      assert.ok(handle.probe.sessionCreated, handle.probe.error);
+      const probe = await handle.exercise("Inspect the available music tools.");
+      return { requests, operations, probe };
+    } finally { await handle.close(); }
+  }
+
+  await t.test("sends one transient wrap-up note while the remaining requests fit", async subtest => {
+    const { requests, operations, probe } = await run(subtest, [
+      { input: 30_000, inspect: true }, { input: 30_000, inspect: true }, { input: 40_000, inspect: true },
+      { input: 27_000, inspect: true }, { input: 10_000 },
+    ]);
+    assert.equal(requests.length, 5);
+    assert.deepEqual(requests.map(request => (request.match(/Input budget is nearly exhausted/gu) ?? []).length), [0, 0, 0, 1, 0]);
+    assert.match(requests[3]!, /Stop exploring.*authorized edits/u);
+    assert.equal(operations.length, 1); // Repeated discovery calls use the existing cache.
+    assert.equal(probe.budget?.inputTokens, 137_000);
+    assert.equal(probe.budget?.withinBudget, true);
+    assert.equal(probe.lastErrorMessage, undefined);
+  });
+
+  await t.test("stops before transport when the calibrated next input would exceed 180k", async subtest => {
+    const { requests, operations, probe } = await run(subtest, [
+      { input: 1_000, cacheRead: 80_000, cacheWrite: 12_000, inspect: true },
+    ]);
+    assert.equal(requests.length, 1);
+    assert.deepEqual(operations, ["inspect_view"]);
+    assert.equal(probe.budget?.inputTokens, 93_000);
+    assert.equal(probe.budget?.withinBudget, false);
+    assert.deepEqual(probe.budget?.warnings, ["input_tokens_predicted_exceeded"]);
+    assert.equal(probe.lastStopReason, "aborted");
+    assert.equal(probe.lastErrorMessage, "input_tokens_predicted_exceeded");
+  });
+
+  await t.test("allows exactly 180k of metered input including both cache buckets", async subtest => {
+    const { requests, probe } = await run(subtest, [{ input: 1_000, cacheRead: 159_000, cacheWrite: 20_000 }]);
+    assert.equal(requests.length, 1);
+    assert.equal(probe.budget?.inputTokens, 180_000);
+    assert.equal(probe.budget?.withinBudget, true);
+  });
+
+  await t.test("aborts on metered input above 180k before executing returned tools", async subtest => {
+    const { requests, operations, probe } = await run(subtest, [
+      { input: 1_000, cacheRead: 159_000, cacheWrite: 20_001, inspect: true },
+    ]);
+    assert.equal(requests.length, 1);
+    assert.deepEqual(operations, []);
+    assert.equal(probe.budget?.inputTokens, 180_001);
+    assert.equal(probe.budget?.withinBudget, false);
+    assert.deepEqual(probe.budget?.warnings, ["input_tokens_exceeded:180001>180000"]);
+  });
 });
