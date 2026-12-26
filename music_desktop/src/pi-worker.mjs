@@ -1,4 +1,4 @@
-import { budgetScoreMessages } from "./score-budget.ts";
+import { budgetActiveScoreMessages, budgetScoreMessages, hasScoreResult } from "./score-budget.ts";
 // This process has a task-private HOME, no shell tools and no direct file or engine tools.
 import { ProxyAgent, setGlobalDispatcher } from "undici";
 import { lifecycle } from "./lifecycle.ts";
@@ -735,6 +735,8 @@ export function createRequestStream(
     let triedEmergencyFold = false;
     let triedEmergencySummary = false;
     const [system, ...current] = context.messages;
+    const activeScores = new Set(current.filter(hasScoreResult).map(entry => entry.toolCallId));
+    const currentWithScores = budgetActiveScoreMessages(current);
     function requestContext(requestHistory = history, summary = compaction) {
       const messages = sanitizeMessagesForRequest(
         requestHistory,
@@ -745,19 +747,23 @@ export function createRequestStream(
       // Prior usage describes a different prefix. Invalidate only the request
       // copy so Pi can estimate the rebuilt context on every provider.
       const rebuilt = entry => entry.role === "assistant" ? { ...entry, usage: emptyUsage() } : entry;
+      const shorten = entry => entry.role === "toolResult" && entry.toolName !== "music_batch" &&
+        !skillLoads.has(entry.toolCallId) && resultBudgets.has(entry.toolCallId)
+        ? shortenToolResult(entry, resultBudgets.get(entry.toolCallId)) : entry;
       const prepared = {
         ...context,
         messages: [
           declarations && system.toolsAdded ? { ...system, toolsAdded: declarations } : system,
           ...(summary ? [userMessage(summaryBlock(summary))] : []),
-          ...messages.map(rebuilt),
+          ...budgetScoreMessages(messages.map(entry => shorten(rebuilt(entry)))),
           projectMessage,
-          ...(resultBudgets.size || foldedResults.size ? current.map(entry =>
-            entry.role === "toolResult" ? foldedResults.get(entry.toolCallId) ?? entry : rebuilt(entry)) : current),
-        ].map(entry => entry.role === "toolResult" && entry.toolName !== "music_batch" && !skillLoads.has(entry.toolCallId) && resultBudgets.has(entry.toolCallId)
-          ? shortenToolResult(entry, resultBudgets.get(entry.toolCallId)) : entry),
+          ...(resultBudgets.size || foldedResults.size ? currentWithScores.map(entry => {
+            if (entry.role !== "toolResult") return rebuilt(entry);
+            if (activeScores.has(entry.toolCallId)) return entry;
+            return shorten(foldedResults.get(entry.toolCallId) ?? entry);
+          }) : currentWithScores),
+        ],
       };
-      prepared.messages = budgetScoreMessages(prepared.messages);
       verifySkillMessages(prepared.messages, message.skillContext ?? "", message.skillDigests ?? [], skillLoads);
       return prepared;
     }
@@ -799,7 +805,7 @@ export function createRequestStream(
       while (overflowBudgets.length) {
         const budget = overflowBudgets.shift();
         for (const entry of nextContext.messages) {
-          if (entry.role === "toolResult" && entry.toolName !== "music_batch" && entry.toolCallId)
+          if (entry.role === "toolResult" && entry.toolName !== "music_batch" && entry.toolCallId && !activeScores.has(entry.toolCallId))
             resultBudgets.set(entry.toolCallId, budget);
         }
         const candidate = requestContext();
@@ -886,7 +892,7 @@ export function createRequestStream(
           // be sent. Reuse the folded copies on subsequent steps of the turn.
           if (!uncertainWrite && !triedEmergencyFold) {
             triedEmergencyFold = true;
-            const results = emergencyToolResults(current);
+            const results = emergencyToolResults(current).filter(entry => !activeScores.has(entry.toolCallId));
             if (results.some(entry => !foldedResults.has(entry.toolCallId))) {
               status("compacting", "正在缩短本轮较早的工具结果");
               for (const entry of results) foldedResults.set(entry.toolCallId, entry);

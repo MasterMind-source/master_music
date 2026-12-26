@@ -3825,7 +3825,7 @@ test("Batch 1 validates stable operation bindings and redacts diagnostics from s
     ledger: { dropped: 2, gap: "ENOSPC", summaryId: binding.operation_id } });
 });
 
-test("score budget spans single, two windows, nested batch and five PTC inspections on wire and disk", async t => {
+test("score pages append on wire across direct, nested batch and PTC inspections with a single page on disk", async t => {
   let chat;
   const root = await temp(t, () => chat?.close());
   const { createDesktopChat } = await import("../src/chat-service.ts");
@@ -3836,43 +3836,85 @@ test("score budget spans single, two windows, nested batch and five PTC inspecti
   const response = (name, args) => name === "music_batch"
     ? { status: "succeeded", revision: 20, steps: args.steps.map((step, index) =>
         ({ index, response: response(step.op, step) })) }
-    : { status: "succeeded", session_id: "demo", revision: ++calls, score_summary: {
-        revision: calls, window: { start_beat: args.start_beat, end_beat: args.end_beat },
-        next_page: calls + 10, rows: ["谱".repeat(1700)] } };
+    : { status: "succeeded", session_id: "demo", revision: 20, score_summary: {
+        revision: 20, window: { start_beat: args.start_beat, end_beat: args.end_beat },
+        offset: ++calls, next_page: calls + 10, rows: ["谱".repeat(1700)] } };
   chat = await createDesktopChat(root, resources, process.execPath, async (name, args) => response(name, args),
     async () => ({ revision: 20 }), async () => anchors);
   const code = "const a=[];for(let i=0;i<5;i++)a.push(call('music_inspect',{view:'score_summary',start_beat:i,end_beat:i+64}));return a";
   const model = await modelServer(t, (res, _, n) => {
     if (n === 1) return invokeTool(res, "score-a", "music_inspect", scope);
     if (n === 2) return invokeTool(res, "score-b", "music_inspect", { ...scope, start_beat: 4 });
-    if (n === 3) return invokeTool(res, "nested", "music_batch", nested);
-    if (n === 4) return invokeTool(res, "five", "music_program", { code });
+    if (n === 3) return invokeTool(res, "score-c", "music_inspect", { ...scope, start_beat: 8 });
+    if (n === 4) return invokeTool(res, "nested", "music_batch", nested);
+    if (n === 5) return invokeTool(res, "five", "music_program", { code });
     answer(res, "已读取");
   });
-  await chat.prompt("按窗口检查跨轨起音和尾音", model.config, () => {});
-  function check(bodies, revision, where) {
+  await chat.prompt("按窗口检查跨轨起音和尾音", { ...model.config, contextWindow: 128_000 }, () => {});
+  function check(bodies, offsets, budget) {
     const full = [];
     JSON.stringify(bodies, (key, value) => {
       if (key === "score_summary") full.push(value);
       return value;
     });
-    assert.equal(full.length, 1);
-    assert.equal(full[0].revision, revision);
-    const bytes = Buffer.byteLength(JSON.stringify(full[0]));
-    t.diagnostic(where + " revision " + revision + " score bytes " + bytes);
-    assert.ok(bytes > 4900 && bytes <= 6144);
+    assert.deepEqual(full.map(page => page.offset), offsets);
+    assert.ok(full.every(page => page.revision === 20));
+    const bytes = full.reduce((sum, page) => sum + Buffer.byteLength(JSON.stringify(page)), 0);
+    assert.ok(bytes > 4900 * full.length && bytes <= budget);
     assert.doesNotMatch(JSON.stringify(bodies), /ptc_output_too_large/);
   }
-  for (const [i, revision] of [1, 2, 5, 10].entries()) {
-    const bodies = model.requests[i + 1].request.messages.filter(m => m.role === "tool").map(m => JSON.parse(wireText(m)));
-    check(bodies, revision, "wire");
+  let prefix = [], wire;
+  for (const [i, offsets] of [[1], [1, 2], [1, 2, 3], [1, 2, 3, 6], [1, 2, 3, 6]].entries()) {
+    wire = model.requests[i + 1].request.messages.filter(m => m.role === "tool");
+    assert.deepEqual(wire.slice(0, -1), prefix);
+    prefix = wire;
+    check(wire.map(m => JSON.parse(wireText(m))), offsets, 24 * 1024);
   }
+  const batch = JSON.parse(wireText(wire.at(-2)));
+  assert.deepEqual(batch.steps[1].batch.steps.map(step => step.score_ref.next_page), [15, 16]);
+  const program = JSON.parse(wireText(wire.at(-1)));
+  assert.equal(program.score_truncated, true);
+  assert.equal(program.score_ref.next_page, 21);
+  assert.deepEqual(program.output.map(step => step.score_ref.next_page), [17, 18, 19, 20, 21]);
   const saved = (await load(root)).messages.filter(m => m.role === "toolResult").map(m => JSON.parse(m.content[0].text));
-  check(saved, 10, "disk");
-  assert.equal(calls, 10);
+  check(saved, [11], 6144);
+  assert.equal(calls, 11);
   assert.equal(saved[0].score_ref.next_page, 11);
   assert.equal(saved.at(-1).output.length, 5);
   assert.ok(saved.at(-1).output.every(o => o.score_ref && !o.score_summary));
+});
+
+test("active score budget retains the exact 24 KiB prefix, then degrades new pages with cursors and errors", async () => {
+  const { budgetActiveScoreMessages, budgetScoreMessages } = await import("../src/score-budget.ts");
+  const page = { revision: 8, window: { start_beat: 2, end_beat: 4 }, offset: 1, next_page: 6, rows: [""] };
+  const sizedPage = size => ({ ...page, rows: ["a".repeat(size - Buffer.byteLength(JSON.stringify(page)))] });
+  const first = tool("first", { score_summary: sizedPage(24 * 1024) });
+  const note_diagnostics = [{ reason: "outside_target" }];
+  const failed = tool("failed", { status: "failed", error_code: "partial", note_diagnostics, steps: [
+    { score_summary: { ...page, offset: 6, next_page: 11, omitted_count: 5, carry_unknown: true,
+      status: "failed", error_code: "partial_page", error_category: "tool", note_diagnostics } },
+  ] }, true);
+  const original = structuredClone(failed);
+  const projected = budgetActiveScoreMessages([first, failed]);
+  assert.equal(projected[0], first);
+  assert.equal(budgetActiveScoreMessages([first])[0], first);
+  const reduced = JSON.parse(projected[1].content[0].text);
+  assert.equal(projected[1].isError, true);
+  assert.equal(reduced.error_code, "partial");
+  assert.deepEqual(reduced.note_diagnostics, note_diagnostics);
+  assert.deepEqual(reduced.steps[0], { score_truncated: true, score_ref: {
+    revision: 8, window: page.window, offset: 6, next_page: 11, omitted_count: 5, carry_unknown: true,
+    status: "failed", error_code: "partial_page", error_category: "tool", note_diagnostics,
+  } });
+  assert.deepEqual(failed, original);
+  const [over] = budgetActiveScoreMessages([tool("over", { score_summary: sizedPage(24 * 1024 + 1) })]);
+  assert.equal(JSON.parse(over.content[0].text).score_truncated, true);
+
+  const saved = budgetScoreMessages([tool("exact", { score_summary: sizedPage(6144) }),
+    tool("over", { score_summary: sizedPage(6145) })]).map(message => JSON.parse(message.content[0].text));
+  assert.equal(Buffer.byteLength(JSON.stringify(saved[0].score_summary)), 6144);
+  assert.equal(saved[1].score_truncated, true);
+  assert.equal(saved[1].score_ref.next_page, 6);
 });
 
 test("score history folding keeps revision, window, cursor and error when an older revision arrives last", async () => {
@@ -3886,6 +3928,30 @@ test("score history folding keeps revision, window, cursor and error when an old
   const reduced = parse(shortenToolResult(history[1], 90));
   assert.equal(reduced.error_code, "partial");
   assert.deepEqual(reduced.score_ref, { revision: 3, window: score(3).window, next_page: 6 });
+});
+
+test("score pending history flush retains the latest page within the 6,144 byte storage budget", async t => {
+  const { createDesktopChat } = await import("../src/chat-service.ts");
+  const { emptyHistory } = await contextManager();
+  const root = await temp(t);
+  const page = { revision: 3, offset: 0, next_page: 12, rows: [""] };
+  const sized = (offset, size) => ({ ...page, offset, rows: ["a".repeat(size - Buffer.byteLength(JSON.stringify(page)))] });
+  const next = { ...emptyHistory(), lastCommittedTurnId: "pending", lastTurnOutcome: { status: "completed", text: "done" },
+    messages: [user("check"), assistant(call("a"), call("b"), call("c")),
+      tool("a", { score_summary: sized(0, 6144) }), tool("b", { score_summary: sized(1, 6144) }),
+      tool("c", { score_summary: sized(2, 6145) }), assistant(block("done"))] };
+  await save(root, "desktop-chat-pending.json", { turnId: "pending", text: "check", next });
+  const chat = await createDesktopChat(root, resources, process.execPath, async () => assert.fail(),
+    async () => ({ revision: 3 }), async () => anchors);
+  t.after(() => chat.close());
+  const [a, b, c] = (await load(root)).messages.filter(m => m.role === "toolResult").map(m => JSON.parse(m.content[0].text));
+  assert.equal(a.score_summary, undefined);
+  assert.equal(a.score_ref.offset, 0);
+  assert.equal(b.score_summary.offset, 1);
+  assert.equal(Buffer.byteLength(JSON.stringify(b.score_summary)), 6144);
+  assert.equal(c.score_summary, undefined);
+  assert.equal(c.score_truncated, true);
+  assert.equal(c.score_ref.offset, 2);
 });
 
 test("refinement releases IPC and stderr even when kill never produces exit or close", async t => {
@@ -4384,6 +4450,155 @@ function batchHistory() {
   return [{ ...user("批量修改"), turnId: "old-batch" }, assistant(call("batch", "music_batch", args)),
     { ...tool("batch", body), toolName: "music_batch" }, assistant(block("完成"))];
 }
+
+test("PTC stubs only after a closed, unsigned or readable Completions turn with complete successful receipts", async () => {
+  const { emptyHistory } = await contextManager();
+  const { historyForWorker, projectOldTurns } = await import("../src/context-optimizer.ts");
+  const args = { code: "/*" + "谱".repeat(500) + "*/return 1" };
+  const good = { status: "succeeded", revision: 3, steps: [
+    { step: 1, tool: "music_inspect", status: "succeeded" },
+    { step: 2, tool: "music_arrange", status: "succeeded" },
+  ] };
+  const receipt = body => ({ ...tool("ptc", body), toolName: "music_program" });
+  const make = () => ({ ...emptyHistory(), messages: [
+    { ...user("编曲"), turnId: "done" },
+    assistant(thinking("可读", "reasoning_content"), call("ptc", "music_program", args), call("parallel")),
+    receipt(good), tool("parallel", { status: "succeeded" }), assistant(block("完成")),
+  ] });
+  const success = make();
+  assert.match(projectOldTurns(historyForWorker(success)).messages[1].content[1].arguments.code, /^\/\* omitted succeeded/);
+  for (const [why, change] of [
+    ["unfinished", h => h.messages.pop()],
+    ["missing parallel result", h => h.messages.splice(3, 1)],
+    ["duplicate call id", h => h.messages[1].content[2].id = "ptc"],
+    ["duplicate result id", h => h.messages.splice(3, 0, receipt(good))],
+    ["mismatched tool", h => h.messages[2].toolName = "music_arrange"],
+    ["latest outcome failed", h => h.lastTurnOutcome = { status: "failed" }],
+    ["interrupted write", h => h.interruptedWrite = { turnId: "done" }],
+    ["pending recovery", h => h.ptcRecovery = { writes: ["pending"] }],
+    ["previous outcome uncertain", h => h.turnOutcomes = { done: { status: "completed", writeState: "uncertain" } }],
+    ["uncertain write receipt", h => h.turnOutcomes = { done: { status: "completed", writeReceipts: [{ status: "uncertain" }] } }],
+    ["partial write", h => h.messages[2] = receipt({ ...good, partial_write: true })],
+    ["failure", h => h.messages[2] = receipt({ ...good, status: "failed" })],
+    ["tool error", h => h.messages[2].isError = true],
+    ["recovery condition", h => h.messages[2] = receipt({ ...good, recovery_condition: "RECOVERY_REQUIRED" })],
+    ["missing steps", h => h.messages[2] = receipt({ ...good, steps: undefined })],
+    ["missing step", h => h.messages[2] = receipt({ ...good, steps: good.steps.slice(1) })],
+    ["unknown step", h => h.messages[2] = receipt({ ...good, steps: [{ ...good.steps[0], status: "unknown" }] })],
+    ["unknown sibling", h => h.messages[3] = tool("parallel", { status: "unknown" })],
+    ["Completions opaque", h => h.messages[1].content[0].thinkingSignature = '{"opaque":"token"}'],
+    ["Responses opaque", h => Object.assign(h.messages[1], { api: "openai-responses", content: [
+      thinking("摘要", '{"type":"reasoning","encrypted_content":"cipher"}'), ...h.messages[1].content.slice(1),
+    ] })],
+    ["Anthropic redacted", h => Object.assign(h.messages[1], { api: "anthropic-messages", content: [
+      { ...thinking("", "reasoning_content"), redacted: true }, ...h.messages[1].content.slice(1),
+    ] })],
+    ["signature marker on a different provider", h => h.messages[1].api = "anthropic-messages"],
+    ["Gemini tool signature", h => {
+      h.messages[1].api = "google-generative-ai";
+      h.messages[1].content[1].thoughtSignature = "signed";
+    }],
+    ["Gemini text signature elsewhere in turn", h => {
+      h.messages.at(-1).api = "google-generative-ai";
+      h.messages.at(-1).content[0].textSignature = "signed";
+    }],
+  ]) {
+    const history = make();
+    change(history);
+    assert.deepEqual(projectOldTurns(historyForWorker(history)).messages, structuredClone(history.messages), why);
+  }
+});
+
+test("edit_midi and nested write-batch stubs preserve scope, counts and receipt evidence without events", async () => {
+  const { emptyHistory, emptyUsage } = await contextManager();
+  const { projectOldTurns } = await import("../src/context-optimizer.ts");
+  const direct = { action: "edit_midi", track_id: "lead",
+    notes: Array.from({ length: 50 }, (_, start) => ({ start, pitch: 60, length: 1, velocity: 80 })),
+    cc: [{ beat: 53, controller: 64, value: 0 }] };
+  const nested = { steps: [{ op: "music_batch", steps: [
+    { op: "music_arrange", arguments: { ...direct, track_id: "bass" } },
+    { op: "music_mix", action: "update", track_id: "lead", volume_db: -7 },
+  ] }] };
+  const diagnostic = [{ reason: "outside_target" }];
+  const directReceipt = { status: "succeeded", revision: 5, written_range: { start_bar: 0, end_bar: 14 },
+    added: 49, note_diagnostics: diagnostic };
+  const batchReceipt = { status: "succeeded", revision: 7, completed_step_indexes: [0], steps: [
+    { index: 0, status: "succeeded", batch: { status: "succeeded", completed_step_indexes: [0, 1], steps: [
+      { index: 0, status: "succeeded", revision: 6, track_id: "bass", note_diagnostics: diagnostic },
+      { index: 1, status: "succeeded", revision: 7, track_id: "lead" },
+    ] } },
+  ] };
+  const messages = [user("编曲"), assistant(call("dense", "music_arrange", direct)),
+    { ...tool("dense", directReceipt), toolName: "music_arrange" }, assistant(call("batch", "music_batch", nested)),
+    { ...tool("batch", batchReceipt), toolName: "music_batch" }, assistant(block("完成"))];
+  const original = structuredClone(messages);
+  const replay = projectOldTurns({ ...emptyHistory(), messages }).messages;
+  assert.equal(replay.length, messages.length);
+  assert.deepEqual(replay[1].usage, emptyUsage());
+  assert.deepEqual(replay[1].content[0].arguments, { historical_summary: true, action: "edit_midi", track_id: "lead",
+    notes_count: 50, cc_count: 1, status: "succeeded", revision: 5, written_range: directReceipt.written_range,
+    added: 49, note_diagnostics: diagnostic });
+  const summary = replay[3].content[0].arguments;
+  assert.equal(summary.historical_summary, true);
+  assert.equal(summary.revision, 7);
+  assert.deepEqual(summary.steps[0].steps.map(step => [step.op, step.action, step.track_id, step.revision, step.notes_count]), [
+    ["music_arrange", "edit_midi", "bass", 6, 50], ["music_mix", "update", "lead", 7, undefined],
+  ]);
+  assert.deepEqual(summary.steps[0].steps[0].submitted_beat_range, { start: 0, end: 53 });
+  assert.deepEqual(summary.steps[0].steps[0].note_diagnostics, diagnostic);
+  assert.doesNotMatch(JSON.stringify(summary), /"notes":|"cc":|"velocity"|"volume_db"/);
+  assert.deepEqual(messages, original);
+  for (const bad of [
+    h => h[2].content = JSON.stringify({ ...directReceipt, revision_confirmed: false }),
+    h => h[2].content = JSON.stringify({ ...directReceipt, revision: undefined }),
+    h => h[2].content = JSON.stringify({ ...directReceipt, status: "failed" }),
+    h => h[4].content = JSON.stringify({ ...batchReceipt, partial_failure: true }),
+    h => h[4].content = JSON.stringify({ ...batchReceipt, steps: [{ index: 0, status: "succeeded" }] }),
+    h => h[3].content[0].thoughtSignature = "opaque",
+  ]) {
+    const history = structuredClone(messages);
+    bad(history);
+    assert.deepEqual(projectOldTurns({ ...emptyHistory(), messages: history }).messages, history);
+  }
+});
+
+test("large edit_midi and PTC arguments execute and persist intact, then are stubbed on the next wire turn", async t => {
+  const { createDesktopChat } = await import("../src/chat-service.ts");
+  const { writeFingerprint } = await import("../src/ptc.ts");
+  let chat;
+  const root = await temp(t, () => chat?.close());
+  let revision = 1;
+  const calls = [];
+  chat = await createDesktopChat(root, resources, process.execPath, async (name, args) => {
+    calls.push([name, structuredClone(args)]);
+    return { status: "succeeded", revision: name === "music_arrange" ? ++revision : revision };
+  }, async () => ({ revision }), async () => anchors);
+  const direct = { action: "edit_midi", track_id: "lead",
+    notes: Array.from({ length: 50 }, (_, start) => ({ start, pitch: 60, length: 1, velocity: 80 })) };
+  const program = { code: "/*" + "谱".repeat(500) + "*/return call('music_inspect',{view:'summary'})" };
+  const model = await modelServer(t, (res, _, n) => {
+    if (n === 1) return invokeTool(res, "dense", "music_arrange", direct);
+    if (n === 2) return invokeTool(res, "script", "music_program", program);
+    answer(res, "完成");
+  });
+  await chat.prompt("继续编曲", model.config, () => {});
+  const before = await load(root);
+  await chat.prompt("再谈谈安排", model.config, () => {});
+  const wireArgs = (packet, id) => JSON.parse(packet.request.messages.flatMap(m => m.tool_calls ?? [])
+    .find(toolCall => toolCall.id === id).function.arguments);
+  assert.deepEqual(wireArgs(model.requests[2], "dense"), direct);
+  assert.deepEqual(wireArgs(model.requests[2], "script"), program);
+  assert.equal(wireArgs(model.requests[3], "dense").notes_count, direct.notes.length);
+  assert.match(wireArgs(model.requests[3], "script").code, /^\/\* omitted succeeded/);
+  assert.deepEqual(calls.map(([name]) => name), ["music_arrange", "music_inspect"]);
+  assert.deepEqual(calls[0][1].notes, direct.notes);
+  const saved = await load(root);
+  assert.deepEqual(saved.messages.slice(0, before.messages.length), before.messages);
+  const original = before.messages.flatMap(m => Array.isArray(m.content) ? m.content : []).filter(part => part.type === "toolCall");
+  assert.deepEqual(original.map(part => part.arguments), [direct, program]);
+  assert.deepEqual(original.map(part => writeFingerprint(part.name, part.arguments)),
+    [writeFingerprint("music_arrange", direct), writeFingerprint("music_program", program)]);
+});
 
 test("B2 a 32K window compacts ten turns after plain-text skill and read results alongside a batch write", async () => {
   const { projectOldTurns } = await import("../src/context-optimizer.ts");

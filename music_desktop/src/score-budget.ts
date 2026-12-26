@@ -4,6 +4,7 @@ type Body = Record<string, unknown>;
 type Score = Body & { revision: number };
 const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 const limit = 6144;
+const activeLimit = 24 * 1024;
 
 export function newerScore(a?: Score, b?: Score) {
   return !b || a && a.revision > b.revision ? a : b;
@@ -44,6 +45,40 @@ function toolBody(message: HistoryMessage, includeDiagnostics = false): Body | u
   try { return JSON.parse(text); } catch { return; }
 }
 
+export function hasScoreResult(message: HistoryMessage) {
+  return !!toolBody(message);
+}
+
+// Traverse in arrival order so appending a page cannot change earlier decisions.
+export function budgetActiveScoreMessages(messages: HistoryMessage[]): HistoryMessage[] {
+  let remaining = activeLimit;
+  return messages.map(message => {
+    const body = toolBody(message);
+    if (!body || typeof body !== "object") return message;
+    let changed = false;
+    function visit(value: unknown) {
+      if (!value || typeof value !== "object") return;
+      const record = value as Body;
+      const candidate = record.score_summary;
+      if (candidate && typeof candidate === "object") {
+        const score = candidate as Score;
+        const size = bytes(score);
+        if (Number.isSafeInteger(score.revision) && size <= remaining) remaining -= size;
+        else {
+          const { error, error_category, retryable, recovery_hint, recovery_condition, note_diagnostics } = score;
+          record.score_ref = { ...reference(score), error, error_category, retryable, recovery_hint, recovery_condition, note_diagnostics };
+          record.score_truncated = true;
+          delete record.score_summary;
+          changed = true;
+        }
+      }
+      for (const [key, child] of Object.entries(record)) if (key !== "score_summary") visit(child);
+    }
+    visit(body);
+    return changed ? { ...message, content: [{ type: "text", text: JSON.stringify(body) }] } : message;
+  });
+}
+
 export function scoreMetadata(message: HistoryMessage) {
   const body = toolBody(message, true);
   if (!body) return;
@@ -56,7 +91,7 @@ export function scoreMetadata(message: HistoryMessage) {
     ...(steps.length && message.toolName === "music_program" ? { steps } : {}) };
 }
 
-// Each outbound context and each saved history is checked independently, across turns.
+// Saved history and the historical request prefix retain only the latest full score.
 export function budgetScoreMessages(messages: HistoryMessage[]): HistoryMessage[] {
   let latest: Score | undefined, owner = -1;
   const result = messages.map((message, index) => {

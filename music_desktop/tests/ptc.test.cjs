@@ -56,3 +56,41 @@ test("PTC accepts 24 KiB of serialized UTF-8 output and rejects one byte more", 
     message: "ptc_output_too_large: return a compact summary under 24KB",
   });
 });
+
+test("completed PTC stubs UTF-8 source at 1,500 bytes and leaves the original fingerprint intact", async () => {
+  const { emptyHistory, emptyUsage } = await import("../src/context-manager.ts");
+  const { archivePrefix, projectOldTurns } = await import("../src/context-optimizer.ts");
+  const { PROGRAM, programSourceBytes, writeFingerprint } = await import("../src/ptc.ts");
+  for (const suffix of ["", "a"]) {
+    const args = { code: "/*" + "谱".repeat(498) + "*/ " + suffix };
+    const size = programSourceBytes(PROGRAM, args);
+    assert.equal(size, suffix ? 1500 : 1499);
+    const usage = { ...emptyUsage(), input: 100, totalTokens: 100 };
+    const originalCall = { type: "toolCall", id: "program", name: PROGRAM, arguments: args };
+    const messages = [
+      { role: "user", content: "检查", turnId: "old" },
+      { role: "assistant", stopReason: "toolUse", usage, content: [
+        { type: "thinking", thinking: "复核", thinkingSignature: "reasoning_content" }, originalCall,
+      ], api: "openai-completions" },
+      { role: "toolResult", toolCallId: "program", toolName: PROGRAM, content: JSON.stringify({
+        status: "succeeded", revision: 2, steps: [{ step: 1, tool: "music_inspect", status: "succeeded" }],
+      }) },
+      { role: "assistant", content: "完成", stopReason: "stop" },
+    ];
+    const original = structuredClone(messages);
+    const fingerprint = writeFingerprint(PROGRAM, args);
+    const history = { ...emptyHistory(), messages };
+    const projected = projectOldTurns(history).messages;
+    const actual = projected[1].content[1].arguments;
+    if (suffix) {
+      assert.match(actual.code, /^\/\* omitted succeeded music_program \(1500 bytes, 1 steps\) \*\/$/);
+      assert.deepEqual(projected[1].usage, emptyUsage());
+      assert.notEqual(writeFingerprint(PROGRAM, actual), fingerprint);
+    } else assert.deepEqual(projected, original);
+    assert.equal(projected[1].content[1].id, originalCall.id);
+    assert.equal(projected[2], messages[2]);
+    assert.deepEqual(archivePrefix(history, projected), {});
+    assert.deepEqual(messages, original);
+    assert.equal(writeFingerprint(PROGRAM, args), fingerprint);
+  }
+});

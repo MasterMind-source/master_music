@@ -1,9 +1,11 @@
 import { scoreMetadata } from "./score-budget.ts";
-import { foldHistoricalToolMessages, historicalBatchArguments, isReadOnlyMusicTool, needsRecovery, normalizeBatchSteps } from "../../music_agent_core/index.ts";
+import { PROGRAM, programSourceBytes } from "./ptc.ts";
+import { foldHistoricalToolMessages, isReadOnlyMusicTool, needsRecovery, normalizeBatchSteps } from "../../music_agent_core/index.ts";
 import {
   compactHistory as compactChatHistory,
   emptyUsage,
   estimateTokens,
+  normalizeProtocol,
   splitTurns,
   shortenToolResult as shortenChatToolResult,
   slimToolResponse,
@@ -25,7 +27,7 @@ export function archivePrefix(history: AuditHistory, retained: HistoryMessage[])
 export function historyForWorker(history: AuditHistory) {
   const { archivedMessages, turnOutcomes, lastTurnOutcome, ...active } = history;
   const protectedTurnIds = Object.entries(turnOutcomes ?? {}).flatMap(([id, outcome]) =>
-    outcome?.status === "completed" && outcome.writeState !== "uncertain" && !outcome.failure ? [] : [id]);
+    completedOutcome(outcome) ? [] : [id]);
   return { ...active, protectedTurnIds, lastTurnOutcome: lastTurnOutcome && { ...lastTurnOutcome, activity: undefined } };
 }
 
@@ -135,34 +137,120 @@ export function shortenToolResult(message: HistoryMessage, budget: number) {
 }
 
 const historicalBatchBytes = 4096;
+const largeArgumentBytes = 1500;
+
+function completedOutcome(outcome: NonNullable<ChatHistory["turnOutcomes"]>[string] | undefined) {
+  return outcome?.status === "completed" && !outcome.failure &&
+    (outcome.writeState === undefined || outcome.writeState === "none" || outcome.writeState === "confirmed") &&
+    (outcome.writeReceipts === undefined ||
+      Array.isArray(outcome.writeReceipts) && outcome.writeReceipts.every(receipt => receipt?.status === "confirmed"));
+}
 
 function unsafeReceipt(body: Record<string, any>): boolean {
   return !body || typeof body !== "object" || Array.isArray(body) || needsRecovery(body) || !!body.error || !!body.error_code ||
-    !!body.recovery_hint || !!body.recovery_required || !!body.partial_write || !!body.project_state?.uncertain ||
-    !!body.uncertain || !!body.uncertain_write || body.writeState === "uncertain" || body.revision_confirmed === false ||
+    !!body.recovery_hint || !!body.recovery_required || !!body.recovery_condition || !!body.rollback_status ||
+    !!body.partial_write || !!body.partial_failure || !!body.project_state?.uncertain ||
+    !!body.uncertain || !!body.uncertain_write || !!body.uncertainWrite || body.revision_confirmed === false ||
+    (body.writeState !== undefined && !["none", "confirmed"].includes(body.writeState)) ||
     (body.status !== undefined && body.status !== "succeeded") ||
     body.failed_step_index != null || !!body.failed_step_indexes?.length || !!body.skipped_step_indexes?.length || !!body.unknown_step_indexes?.length ||
     (Array.isArray(body.steps) && body.steps.some(step => unsafeReceipt(step) ||
       step.response && unsafeReceipt(step.response) || step.batch && unsafeReceipt(step.batch)));
 }
 
-function completeBatch(body: Record<string, unknown>, count: number) {
-  if (body.status !== "succeeded" || (body.step_count !== undefined && body.step_count !== count)) return false;
+function completeBatch(body: Record<string, any>, calls: Record<string, unknown>[]) {
+  const count = calls.length;
+  if (!count || body.status !== "succeeded" || (body.step_count !== undefined && body.step_count !== count) ||
+      (body.steps !== undefined && !Array.isArray(body.steps))) return false;
   // Truncated receipts may omit step details, but never completion indexes.
-  const indexes = body.completed_step_indexes ?? (Array.isArray(body.steps) ? body.steps.map(step => step.index) : undefined);
-  return Array.isArray(indexes) && indexes.length === count && new Set(indexes).size === count &&
-    indexes.every(index => Number.isSafeInteger(index) && index >= 0 && index < count);
+  const details = Array.isArray(body.steps) ? body.steps.map(step => step.index) : [];
+  const completed = body.completed_step_indexes ?? details;
+  const valid = (items: unknown[]) => new Set(items).size === items.length &&
+    items.every(index => typeof index === "number" && Number.isSafeInteger(index) && index >= 0 && index < count);
+  if (!Array.isArray(completed) || completed.length !== count || !valid(completed) || !valid(details)) return false;
+  const byIndex = new Map<number, Record<string, any>>((body.steps ?? []).map((step: Record<string, any>) => [step.index, step]));
+  return calls.every((call, index) => {
+    const step = byIndex.get(index);
+    const response = step?.response ?? step;
+    return (!response?.op || response.op === call.op) && (call.op !== "music_batch" ||
+      !!response && completeBatch(response.batch ?? response, normalizeBatchSteps(call.steps)));
+  });
+}
+
+function opaqueReplay(turn: HistoryMessage[], protocol?: string) {
+  return turn.some(entry => {
+    if (!Array.isArray(entry.content)) return false;
+    const completions = normalizeProtocol(entry.api ?? protocol) === "openai-completions";
+    return entry.content.some(part => {
+      if (part.redacted || part.type === "redacted_thinking") return true;
+      const readable = completions && part.type === "thinking" && typeof part.thinking === "string" &&
+        part.thinkingSignature === "reasoning_content";
+      return Object.entries(part).some(([key, value]) => /signature/i.test(key) && value != null &&
+        value !== "" && !(readable && key === "thinkingSignature"));
+    });
+  });
+}
+
+function largeWriteArguments(name: string, args: Record<string, unknown>) {
+  return (name === "music_batch" && !isReadOnlyMusicTool(name, args) ||
+    name === "music_arrange" && args.action === "edit_midi") &&
+    Buffer.byteLength(JSON.stringify(args)) >= largeArgumentBytes;
+}
+
+const midiEventLists = ["notes", "cc", "control_changes", "pitch_bend", "pitch_bend_points"];
+function midiInputRange(args: Record<string, any>) {
+  let start = Infinity, end = -Infinity;
+  for (const key of midiEventLists) {
+    if (!Array.isArray(args[key])) continue;
+    for (const event of args[key]) {
+      if (event?.action === "delete") continue;
+      const beat = key === "notes" ? event?.start : event?.beat;
+      if (!Number.isFinite(beat)) continue;
+      start = Math.min(start, beat);
+      end = Math.max(end, beat + (key === "notes" && Number.isFinite(event.length) ? event.length : 0));
+    }
+  }
+  return start === Infinity ? undefined : { start, end };
+}
+
+function writeSummary(args: Record<string, unknown>, body: Record<string, any>): Record<string, unknown> {
+  const pick = (record: Record<string, unknown>, keys: string[]) =>
+    Object.fromEntries(keys.flatMap(key => record[key] === undefined ? [] : [[key, record[key]]]));
+  const summary: Record<string, unknown> = {
+    ...pick(args, ["op", "action", "edit_action", "mode", "view", "track_id", "track_ids", "track_name", "clip_id",
+      "region_id", "expected_revision", "start_bar", "end_bar", "start_beat", "end_beat", "start_seconds", "end_seconds",
+      "src_start_bar", "src_end_bar", "dst_start_bar", "dst_end_bar", "bar_range", "beat_range"]),
+    ...Object.fromEntries([...midiEventLists, "chords", "edits"].flatMap(key =>
+      Array.isArray(args[key]) ? [[key + "_count", args[key].length]] : [])),
+    ...pick(body, ["status", "revision", "track_id", "track_ids", "effective_track_ids", "clip_id", "region_id",
+      "written_range", "effective_range", "bar_range", "beat_range", "added", "removed", "updated", "notes_added",
+      "notes_removed", "notes_written", "notes_changed", "note_count", "cc_count", "cc_written", "pitch_bend_count",
+      "generated_notes", "copied_notes", "note_diagnostics", "diagnostic_flags", "no_op_reason", "true_peak_dbtp",
+      "true_peak_warning", "suggested_master_trim_db", "render_tail_mode"]),
+  };
+  if (args.action === "edit_midi" && !summary.written_range && !summary.beat_range) {
+    const range = midiInputRange(args);
+    if (range) summary.submitted_beat_range = range;
+  }
+  if (!Array.isArray(args.steps)) return summary;
+  const steps = normalizeBatchSteps(args.steps);
+  const receipts = new Map<number, Record<string, any>>((Array.isArray(body.steps) ? body.steps : [])
+    .map(step => [step.index, step.response ?? step]));
+  return { ...summary, step_count: steps.length, steps: steps.map((step, index) => {
+    const receipt = receipts.get(index);
+    return { index, ...writeSummary(step, { ...receipt, ...receipt?.batch }) };
+  }) };
 }
 
 // Validate the whole turn before changing either side of any pair. Tool IDs
 // are scoped to a turn and may recur in another provider's transcript.
-function closedBatchTurn(turn: HistoryMessage[]) {
+function closedToolTurn(turn: HistoryMessage[]) {
   const last = turn.at(-1);
   if (last?.role !== "assistant" || last.stopReason !== "stop") return;
-  const pending = new Map<string, { name: string; readOnly: boolean }>();
+  const pending = new Map<string, { name: string; args: Record<string, unknown>; readOnly: boolean }>();
   const seen = new Set<string>();
-  const stepCounts = new Map<string, number>();
-  const writes = new Set<string>();
+  const summaries = new Map<string, Record<string, unknown>>();
+  const batches = new Set<string>();
   for (const entry of turn) {
     if (entry.role === "toolResult") {
       const id = entry.toolCallId;
@@ -170,7 +258,7 @@ function closedBatchTurn(turn: HistoryMessage[]) {
       if (!id || !call || call.name !== entry.toolName || entry.isError) return;
       pending.delete(id);
       const text = typeof entry.content === "string" ? entry.content :
-        entry.content.length === 1 && entry.content[0].text;
+        entry.content.length === 1 && entry.content[0].type === "text" && entry.content[0].text;
       if (!text) return;
       // Local skill bodies and older read results can be plain text. Only a
       // paired, non-error read can lack a structured execution receipt.
@@ -181,7 +269,27 @@ function closedBatchTurn(turn: HistoryMessage[]) {
         if (call.readOnly) continue;
         return;
       }
-      if (unsafeReceipt(body) || (call.name === "music_batch" && !completeBatch(body, stepCounts.get(id)!))) return;
+      if (unsafeReceipt(body) || (!call.readOnly && body.status !== "succeeded")) return;
+      if (call.name === PROGRAM) {
+        if (!Array.isArray(body.steps) || (body.step_count !== undefined && body.step_count !== body.steps.length) ||
+            !body.steps.every((step, index) => step.step === index + 1 &&
+              typeof step.tool === "string" && step.tool && step.status === "succeeded")) return;
+        const sourceBytes = programSourceBytes(call.name, call.args);
+        if (sourceBytes >= largeArgumentBytes) {
+          if (!Number.isSafeInteger(body.revision)) return;
+          summaries.set(id, { code: `/* omitted succeeded music_program (${sourceBytes} bytes, ${body.steps.length} steps) */` });
+        }
+      }
+      if (call.name === "music_batch") {
+        const steps = normalizeBatchSteps(call.args.steps);
+        if (!Array.isArray(call.args.steps) || !steps.length || steps.length !== call.args.steps.length ||
+            steps.some(step => !step.op) || !completeBatch(body, steps)) return;
+        if (!call.readOnly) batches.add(id);
+      }
+      if (largeWriteArguments(call.name, call.args)) {
+        if (!Number.isSafeInteger(body.revision)) return;
+        summaries.set(id, { historical_summary: true, ...writeSummary(call.args, body) });
+      }
       continue;
     }
     if (pending.size) return;
@@ -192,18 +300,11 @@ function closedBatchTurn(turn: HistoryMessage[]) {
       if (part.type !== "toolCall") continue;
       if (!part.id || !part.name || seen.has(part.id)) return;
       seen.add(part.id);
-      const readOnly = isReadOnlyMusicTool(part.name, part.arguments ?? {});
-      pending.set(part.id, { name: part.name, readOnly });
-      if (part.name !== "music_batch") continue;
-      const args = part.arguments;
-      if (!Array.isArray(args?.steps) || !args.steps.length) return;
-      const steps = normalizeBatchSteps(args.steps);
-      if (steps.length !== args.steps.length || steps.some(step => !step.op)) return;
-      stepCounts.set(part.id, steps.length);
-      if (!readOnly) writes.add(part.id);
+      const args = part.arguments ?? {};
+      pending.set(part.id, { name: part.name, args, readOnly: isReadOnlyMusicTool(part.name, args) });
     }
   }
-  if (!pending.size) return writes;
+  if (!pending.size) return { summaries, batches };
 }
 
 export function projectOldTurns(history: ChatHistory & { protectedTurnIds?: string[] }) {
@@ -214,27 +315,28 @@ export function projectOldTurns(history: ChatHistory & { protectedTurnIds?: stri
   let minKeep = 0;
   const messages = turns.flatMap((turn, index) => {
     if (!turn.some(entry => entry.toolName === "music_batch" || entry.role === "assistant" &&
-      Array.isArray(entry.content) && entry.content.some(part => part.type === "toolCall" && part.name === "music_batch"))) return turn;
+      Array.isArray(entry.content) && entry.content.some(part => part.type === "toolCall" && part.name &&
+        (part.name === "music_batch" || programSourceBytes(part.name, part.arguments) >= largeArgumentBytes ||
+          largeWriteArguments(part.name, part.arguments ?? {}))))) return turn;
     const id = turn[0].turnId;
-    const outcome = (id && history.turnOutcomes?.[id]) || (index === turns.length - 1 && history.lastTurnOutcome);
+    const outcome = id && Object.hasOwn(history.turnOutcomes ?? {}, id) ? history.turnOutcomes![id] :
+      index === turns.length - 1 ? history.lastTurnOutcome : undefined;
     const protectedTurn = history.ptcRecovery || history.interruptedWrite || (id && protectedIds.has(id)) ||
-      (outcome && (outcome.status !== "completed" || outcome.failure || outcome.writeState === "uncertain"));
-    const writes = !protectedTurn && closedBatchTurn(turn);
-    if (!writes) {
+      (outcome !== undefined && !completedOutcome(outcome)) || opaqueReplay(turn, history.lastProtocol ?? undefined);
+    const projection = !protectedTurn && closedToolTurn(turn);
+    if (!projection) {
       minKeep = Math.max(minKeep, turns.length - index);
       return turn;
     }
-    if (!writes.size) return turn;
+    const { summaries, batches } = projection;
     return turn.map(entry => {
-      if (entry.role === "toolResult" && entry.toolCallId && writes.has(entry.toolCallId))
+      if (entry.role === "toolResult" && entry.toolCallId && batches.has(entry.toolCallId))
         return shortenBatch(entry, historicalBatchBytes);
-      if (entry.role !== "assistant" || !Array.isArray(entry.content) ||
-          entry.content.some(part => Object.keys(part).some(key => /signature/i.test(key)))) return entry;
+      if (entry.role !== "assistant" || !Array.isArray(entry.content)) return entry;
       const original = entry.content;
       const content = original.map(part => {
-        if (part.type !== "toolCall" || !part.id || !writes.has(part.id) || !part.arguments) return part;
-        const args = historicalBatchArguments(part.arguments, historicalBatchBytes);
-        return args !== part.arguments && estimateTokens(args) < estimateTokens(part.arguments) ? { ...part, arguments: args } : part;
+        const args = part.type === "toolCall" && part.id && summaries.get(part.id);
+        return args ? { ...part, arguments: args } : part;
       });
       return content.some((part, i) => part !== original[i]) ? { ...entry, content, usage: emptyUsage() } : entry;
     });
