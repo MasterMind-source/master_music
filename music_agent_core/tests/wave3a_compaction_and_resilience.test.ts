@@ -7,6 +7,7 @@ import { ExecutionBudgetTracker } from "../packages/runtime-core/src/budget.ts";
 import { RuntimeEngine } from "../packages/runtime-core/src/runtime.ts";
 import { buildContextWithSystemHook, buildSessionBeforeCompactHook, createAutoFallbackController, getFallbackTarget } from "../packages/pi-core/src/pi-session-bridge.ts";
 import { createRealPiSession } from "../packages/pi-core/src/real-pi.ts";
+import { emergencyFoldToolMessages, foldHistoricalToolMessages, planHistoryProjection } from "../packages/pi-core/src/context-optimizer.ts";
 import { formatTraceOutput } from "../packages/pi-core/src/slash-commands.ts";
 import { createMusicToolExecutor } from "../packages/pi-core/src/tool-executor.ts";
 import { configureIsolatedPiEnvironment } from "../scripts/isolated-pi-env.ts";
@@ -75,10 +76,14 @@ test("trace output reports budget cache, folding, saved chars, and estimated con
     onOptimized: (context) => budget.recordContextFold(context.foldedCount, context.savedChars),
     onContextOccupancy: (percentage) => { occupancy = percentage; },
   });
-  const optimized = await hook({ messages: [{
-    role: "toolResult", toolName: "music_inspect",
-    content: [{ type: "text", text: JSON.stringify({ notes: "x".repeat(1500) }) }],
-  }] }, { model: { contextWindow } });
+  const optimized = await hook({ messages: [
+    { role: "user", content: "Inspect" },
+    { role: "assistant", content: [{ type: "toolCall", id: "inspect", name: "music_inspect", arguments: query }] },
+    { role: "toolResult", toolCallId: "inspect", toolName: "music_inspect",
+      content: [{ type: "text", text: JSON.stringify({ status: "succeeded", notes: "x".repeat(1500) }) }] },
+    { role: "assistant", content: "Done", stopReason: "stop" },
+    { role: "user", content: "Continue" },
+  ] }, { model: { contextWindow } });
   const snapshot = budget.snapshot();
   const expectedOccupancy = Number((JSON.stringify(optimized.messages).length / 40).toFixed(2));
   assert.equal(occupancy, expectedOccupancy);
@@ -108,6 +113,7 @@ test("Pi egress drops only completed readable Completions thinking before foldin
   const read = (toolCallId: string) => ({ role: "toolResult", toolName: "music_inspect", toolCallId,
     content: JSON.stringify({ revision: 7, session_id: "project", status: "succeeded", notes: "x".repeat(1000) }) });
   const preserved = [
+    user("signed"), assistant([plain, signed, text]),
     user("responses"), assistant([plain, signed, text], "stop", "openai-responses"),
     user("anthropic"), assistant([signed, { ...plain, redacted: true }, text], "stop", "anthropic-messages"),
     user("gemini"), assistant([signed, { ...text, textSignature: "sig" }], "stop", "google-generative-ai"),
@@ -118,13 +124,13 @@ test("Pi egress drops only completed readable Completions thinking before foldin
   ];
   const active = [user("current"), assistant([reason, plain, call("live")], "toolUse"), read("live")];
   const messages = [{ role: "system", content: "static" }, user("old"),
-    assistant([reason, call("old")], "toolUse"), read("old"), assistant([plain]), assistant([plain, signed, text]),
+    assistant([reason, call("old")], "toolUse"), read("old"), assistant([plain]), assistant([plain, text]),
     ...preserved, ...active, { ...user(""), customType: "music-working-memory" }];
   const original = structuredClone(messages);
   const { messages: wire } = await hook({ messages });
   assert.deepEqual(wire[2].content, [call("old")]);
   assert.match(wire[3].content, /^\[folded /);
-  assert.deepEqual(wire[4].content, [signed, text]);
+  assert.deepEqual(wire[4].content, [text]);
   for (const index of [2, 4]) assert.deepEqual(wire[index].usage, {
     input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
@@ -147,8 +153,12 @@ test("Pi protects current and recent same-revision readbacks within the configur
     { type: "toolCall", id: "write", name: "music_arrange", arguments: writeArgs },
     { type: "toolCall", id: "live-score", name: "music_inspect", arguments: { view: "score_summary" } },
   ] };
-  const messages = [user("older"), read("old-same"), user("previous"), read("stale", 6),
-    read("foreign", 7, "other"), read("recent"), user("current"), parallel,
+  const pair = (result: ReturnType<typeof read>) => [
+    { role: "assistant", content: [{ type: "toolCall", id: result.toolCallId, name: result.toolName, arguments: {} }] }, result,
+  ];
+  const done = { role: "assistant", content: "Done", stopReason: "stop" };
+  const messages = [user("older"), ...pair(read("old-same")), done, user("previous"), ...pair(read("stale", 6)),
+    ...pair(read("foreign", 7, "other")), ...pair(read("recent")), done, user("current"), parallel,
     read("live-midi", 6, "project", "midi_events"),
     { ...read("write"), toolName: "music_arrange" }, read("live-score"),
     { ...user(""), customType: "music-working-memory" }];
@@ -157,11 +167,86 @@ test("Pi protects current and recent same-revision readbacks within the configur
     const optimized = await hook({ messages });
     const receipts = optimized.messages.filter(message => message.role === "toolResult");
     const kept = receipts.filter(message => !message.content.startsWith("[folded ")).map(message => message.toolCallId);
-    assert.deepEqual(kept, keepRecentToolTurns === 0 ? ["live-midi", "live-score"] : ["recent", "live-midi", "live-score"]);
+    assert.deepEqual(kept, [...(keepRecentToolTurns === 0 ? [] : ["recent"]), "live-midi", "write", "live-score"]);
+    assert.deepEqual(optimized.messages.slice(-5, -1), messages.slice(-5, -1));
     assert.equal(optimized.messages.at(-1).customType, "music-working-memory");
     assert.deepEqual(optimized.messages.slice(-4, -1), receipts.slice(-3));
     assert.deepEqual(parallel.content[1].arguments, writeArgs);
   }
+});
+
+test("Pi never rewrites a live write or opaque replay, even when a previous turn reused the call ID", async () => {
+  const hook = buildContextWithSystemHook({ instruction: "static", memory: new MusicInvariantsMemory(), keepRecentToolTurns: 0 });
+  const args = { action: "edit_midi", notes: Array(100).fill({ pitch: 62 }) };
+  const call = { type: "toolCall", id: "same", name: "music_arrange", arguments: args };
+  const write = { role: "assistant", stopReason: "toolUse", content: [call] };
+  const signed = { ...write, content: [{ ...call, thoughtSignature: "opaque" }] };
+  const result = { role: "toolResult", toolCallId: "same", toolName: call.name,
+    content: JSON.stringify({ status: "succeeded", revision: 3, debug: "x".repeat(600) }) };
+  const prompt = { role: "user", content: "Keep the bass locked" };
+  const reply = { role: "assistant", stopReason: "stop", content: "Lead enters on bar 4" };
+  for (const live of [write, signed]) {
+    const history = [prompt, write, result, reply, prompt, signed, result, reply, prompt, live, result];
+    const audit = structuredClone(history);
+    const { messages } = await hook({ messages: history });
+    assert.match(messages[3].content, /^\[folded /);
+    assert.deepEqual(messages.slice(4, 12), audit.slice(3));
+    assert.deepEqual(history, audit);
+  }
+});
+
+test("ordinary and emergency folding reject the entire parallel group on any failure or ambiguous write", () => {
+  const call = (id: string) => ({ type: "toolCall", id, name: "music_arrange", arguments: { notes: Array(100).fill(60) } });
+  const body = { status: "succeeded", revision: 5, debug: "x".repeat(500) };
+  const result = (toolCallId: string) => ({ role: "toolResult", toolName: "music_arrange", toolCallId,
+    content: JSON.stringify(body), details: body, structuredContent: body });
+  const user = { role: "user", content: "Keep tempo 90" };
+  const calls = { role: "assistant", content: [call("a"), call("b")] };
+  const done = { role: "assistant", content: "Verse in D", stopReason: "stop" };
+  const good = [user, calls, result("b"), result("a"), done];
+  const opts = { activeTurn: false, minKeep: 0, keepRecentToolTurns: 0 };
+  for (const fold of [foldHistoricalToolMessages, emergencyFoldToolMessages]) {
+    const safe = fold(good, opts);
+    assert.equal(safe.foldedCount, 2);
+    if (fold === emergencyFoldToolMessages) assert.equal(safe.messages[1], calls);
+    assert.deepEqual(fold(good, { ...opts, keepRecentToolTurns: 1 }).messages, good);
+    assert.deepEqual(fold(good, { ...opts, minKeep: 1 }).messages, good);
+    assert.deepEqual(fold(good, { ...opts, recoveryPending: true }).messages, good);
+    for (const evidence of [
+      { isError: true }, { details: { ...body, partial_write: true } },
+      { content: JSON.stringify({ ...body, partial_write: true }) },
+      { structuredContent: { ...body, status: "failed" } }, { details: { writeState: "unknown" } },
+      { details: { steps: [{ response: { batch: { unknown_step_indexes: [0] } } }] } },
+      { toolCallId: "b" }, { toolName: "music_inspect" }, { content: [{ type: "text", text: JSON.stringify(body), textSignature: "sig" }] },
+    ]) {
+      const turn = [user, calls, result("b"), { ...result("a"), ...evidence }, done];
+      const projected = fold(turn, opts);
+      assert.equal(projected.foldedCount, 0);
+      assert.deepEqual(projected.messages, turn);
+      assert.equal(planHistoryProjection(turn, opts).minKeep, 1);
+    }
+  }
+});
+
+test("a short protected program forces an archive boundary even at minKeep zero", () => {
+  const user = { role: "user", content: "Do not change drums" };
+  const done = { role: "assistant", stopReason: "stop", content: "Plan" };
+  const call = { role: "assistant", content: [{ type: "toolCall", name: "music_program", id: "p", arguments: { code: "x()" } }] };
+  const result = { role: "toolResult", toolName: "music_program", toolCallId: "p",
+    content: JSON.stringify({ status: "succeeded", steps: [{ step: 1, tool: "music_mix", status: "failed" }] }) };
+  const history = [user, done, { ...user, turnId: "protected" }, call, result, done, user, done];
+  const options = { activeTurn: false, minKeep: 0 };
+  const plan = planHistoryProjection(history, options);
+  assert.equal(plan.minKeep, 2);
+  assert.equal(plan.archiveEnd, 2);
+  assert.equal(plan.turns[1]!.groups, undefined);
+  for (const fold of [foldHistoricalToolMessages, emergencyFoldToolMessages]) {
+    assert.deepEqual(fold(history, { ...options, keepRecentToolTurns: 0, maxSummaryChars: 64 }).messages, history);
+  }
+  const ok = history.map(message => message === result ? { ...result, content: '{"status":"succeeded","steps":[]}' } : message);
+  assert.equal(planHistoryProjection(ok, options).minKeep, 0);
+  assert.equal(planHistoryProjection(ok, { ...options, isProtectedTurn: turn => turn[0]?.turnId === "protected" }).minKeep, 2);
+  assert.equal(planHistoryProjection(ok, { ...options, recoveryPending: true }).archiveEnd, 0);
 });
 
 test("auto-fallback waits for two exhausted retryable turns and resets after success", async () => {

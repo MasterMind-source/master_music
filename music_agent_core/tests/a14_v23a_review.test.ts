@@ -6,7 +6,7 @@ import test from "node:test";
 import type { CapabilityRequest, CapabilityResponse } from "../packages/integration-port/src/index.ts";
 import { MusicInvariantsMemory } from "../packages/music-domain/src/music-memory.ts";
 import { SectionChunkPlanner, SECTION_REUSE_GUIDANCE } from "../packages/music-domain/src/section-planner.ts";
-import { compactToolPayload, foldHistoricalToolMessages } from "../packages/pi-core/src/context-optimizer.ts";
+import { closedToolTurn, compactToolPayload, emptyUsage, foldHistoricalToolMessages } from "../packages/pi-core/src/context-optimizer.ts";
 import { createRealPiSession } from "../packages/pi-core/src/real-pi.ts";
 import { checkLockedScopeViolation, createMusicToolExecutor } from "../packages/pi-core/src/v2-tools-contract.ts";
 import { RuntimeEngine } from "../packages/runtime-core/src/runtime.ts";
@@ -159,22 +159,30 @@ test("V2.3a memory orders concurrent saves and retains recoverable corrupt snaps
 test("V2.3a historical Pi calls fold arguments and details while inspect and event facts stay bounded", () => {
   const notes = Array.from({ length: 400 }, () => ({ pitch: 60, length: 1, start: 0, velocity: 90 }));
   const cc = Array.from({ length: 400 }, () => ({ beat: 0, controller: 11, value: 110 }));
-  const args = { steps: [{ op: "music_arrange", track_id: "lead", start_bar: 8, notes, cc }] };
+  const args = { action: "edit_midi", track_id: "lead", start_bar: 8, notes, cc };
   const block = (name: string, id: string, args: object) => ({ type: "toolCall", name, id, arguments: args });
-  const messages = [{ role: "assistant", content: [
-    block("music_batch", "old", args), block("music_edit_midi", "legacy", { notes, cc }),
-    block("music_arrange", "recent", { notes }), block("music_arrange", "pending", { notes }),
-  ] }, ...["old", "legacy", "recent"].map((id) => ({
-    role: "toolResult", toolCallId: id, content: [{ type: "text", text: "ok" }],
+  const resultFor = (toolName: string, toolCallId: string) => ({
+    role: "toolResult", toolName, toolCallId, content: [{ type: "text", text: '{"status":"succeeded","revision":2}' }],
     details: { track_id: "lead", notes, cc },
-  }))];
+  });
+  const user = { role: "user", content: "Arrange" };
+  const old = { role: "assistant", content: [
+    block("music_arrange", "old", args), block("music_edit_midi", "legacy", { notes, cc }),
+  ] };
+  const pending = { role: "assistant", content: [
+    block("music_arrange", "recent", { notes }), block("music_arrange", "pending", { notes }),
+  ] };
+  const messages = [user, old, resultFor("music_arrange", "old"), resultFor("music_edit_midi", "legacy"),
+    { role: "assistant", stopReason: "stop", content: "Done" }, user, pending, resultFor("music_arrange", "recent")];
   const result = foldHistoricalToolMessages(messages, { keepRecentToolTurns: 1 });
-  const tools = result.messages[0].content;
-  assert.deepEqual(tools[0].arguments.steps[0], { op: "music_arrange", track_id: "lead", start_bar: 8, notes_count: 400, cc_count: 400 });
+  const tools = result.messages[1].content;
+  assert.deepEqual(tools[0].arguments, { action: "edit_midi", track_id: "lead", start_bar: 8, notes_count: 400, cc_count: 400 });
   assert.deepEqual(tools[1].arguments, { notes_count: 400, cc_count: 400 });
-  assert.deepEqual(result.messages[1].details, { track_id: "lead", notes_count: 400, cc_count: 400 });
-  assert.equal(tools[2].arguments.notes, notes);
-  assert.equal(tools[3].arguments.notes, notes);
+  assert.deepEqual(result.messages[1].usage, emptyUsage());
+  assert.deepEqual(result.messages[2].details, { track_id: "lead", notes_count: 400, cc_count: 400 });
+  assert.deepEqual(result.messages.slice(5), messages.slice(5));
+  assert.equal(old.content[0]!.arguments, args);
+  assert.equal(closedToolTurn([...messages.slice(5), messages[4]!]), undefined);
   const inspect = compactToolPayload("music_inspect", { tracks: [{ track_id: "lead", notes, cc }], revision: 2 }) as any;
   assert.equal(inspect.tracks[0].track_id, "lead");
   assert.equal(inspect.tracks[0].notes_count, 400);
@@ -207,4 +215,30 @@ test("V2.3a real path validation catches symlink escapes before Pi loading and t
     if (old === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = old;
   }
+});
+
+test("partial write evidence survives the initial MIDI and batch receipt projection", () => {
+  const failed = { status: "succeeded", action: "edit_midi", partial_write: true, writeState: "unknown" };
+  const midi = compactToolPayload("music_arrange", failed);
+  assert.equal(midi.partial_write, true);
+  assert.equal(midi.writeState, "unknown");
+  const batch = compactToolPayload("music_batch", { status: "succeeded", steps: [{ index: 0, response: failed }] });
+  assert.equal((batch.steps as Record<string, unknown>[])[0]!.partial_write, true);
+});
+
+test("nested batch completion requires unique step indexes at each depth and respects injected recovery", () => {
+  const steps = [{ tool: "music_batch", arguments: { steps: [{ op: "music_arrange" }, { op: "music_mix" }] } }];
+  const call = { role: "assistant", content: [{ type: "toolCall", name: "music_batch", id: "batch", arguments: { steps } }] };
+  const turn = (completed_step_indexes: number[], extra = {}) => [
+    { role: "user", content: "Mix" }, call,
+    { role: "toolResult", toolName: "music_batch", toolCallId: "batch", content: JSON.stringify({
+      status: "succeeded", steps: [{ index: 0, response: { status: "succeeded", completed_step_indexes, ...extra } }],
+    }) }, { role: "assistant", content: "Done", stopReason: "stop" },
+  ];
+  const good = turn([1, 0]);
+  assert.equal(closedToolTurn(good)?.[0]?.calls[0]?.args.steps, steps);
+  for (const indexes of [[1], [0, 0], [1, 2]]) assert.equal(closedToolTurn(turn(indexes)), undefined);
+  assert.equal(closedToolTurn(turn([1, 0], { partial_write: true })), undefined);
+  assert.equal(closedToolTurn(turn([1, 0], { hostRecovery: true }), { needsRecovery: body => !!body.hostRecovery }), undefined);
+  assert.deepEqual(foldHistoricalToolMessages(good, { activeTurn: false, keepRecentToolTurns: 0 }).messages, good);
 });

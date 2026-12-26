@@ -488,23 +488,31 @@ test("A15 loads a pre-Wave-2 v2 hash unchanged and round-trips the optional arra
 test("A15 historical delegation retains its section and scope and form audit retains Lead calibration", () => {
   const args = { ...stageParams(), debug: "x".repeat(1_000) };
   const details = { arranger_id: "jazz_combo", stage: "accompaniment", section_ids: ["chorus"], status: "succeeded", revision: 5, debug: "x".repeat(1_000) };
+  const user = { role: "user", content: "Keep the Lead unchanged" };
+  const reply = { role: "assistant", stopReason: "stop", content: "Chorus accompaniment only" };
   const { messages } = foldHistoricalToolMessages([
+    user,
     { role: "assistant", content: [{ type: "toolCall", id: "one", name: "music_arrange", arguments: args }] },
     { role: "toolResult", toolCallId: "one", toolName: "music_arrange", content: [{ type: "text", text: JSON.stringify(details) }], details },
-  ], { keepRecentToolTurns: 0 });
-  assert.deepEqual(messages[0].content[0].arguments.exclude_roles, ["lead"]);
-  assert.equal(messages[0].content[0].arguments.section_id, "chorus");
-  assert.deepEqual(messages[1].details.section_ids, ["chorus"]);
-  assert.match(messages[1].content[0].text, /sections=chorus/u);
+    reply,
+  ], { activeTurn: false, keepRecentToolTurns: 0 });
+  assert.deepEqual(messages[1].content[0].arguments.exclude_roles, ["lead"]);
+  assert.equal(messages[1].content[0].arguments.section_id, "chorus");
+  assert.deepEqual(messages[2].details.section_ids, ["chorus"]);
+  assert.match(messages[2].content[0].text, /sections=chorus/u);
   const glueArgs = { ...glueParams(), debug: "x".repeat(1_000) };
   const glueDetails = { arranger_id: "jazz_combo", stage: "glue", section_ids: ["chorus"], status: "succeeded", revision: 6,
     debug: "x".repeat(1_000) };
   const foldedGlue = foldHistoricalToolMessages([
+    user,
     { role: "assistant", content: [{ type: "toolCall", id: "glue", name: "music_arrange", arguments: glueArgs }] },
     { role: "toolResult", toolCallId: "glue", toolName: "music_arrange",
       content: [{ type: "text", text: JSON.stringify(glueDetails) }], details: glueDetails },
-  ], { keepRecentToolTurns: 0 });
-  assert.match(foldedGlue.messages[1].content[0].text, /stage=glue.*sections=chorus/u);
+    reply,
+  ], { activeTurn: false, keepRecentToolTurns: 0 });
+  assert.match(foldedGlue.messages[2].content[0].text, /stage=glue.*sections=chorus/u);
+  assert.equal(messages[0], user);
+  assert.equal(messages[3], reply);
   const audit = { lead_checks: [{ code: "lead_no_breathing_phrases", thresholds: { run: 4 } }], thresholds_used: { energy: 0.2 } };
   assert.deepEqual(compactToolPayload("music_analyze", audit), audit);
 });

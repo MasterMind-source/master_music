@@ -376,3 +376,72 @@ test("sustain releases and pitch bend stay intact including in batch readback", 
   assert.deepEqual(controls!.events, [cc.events[0], { controller: 64, beat: 32, value: 0 }]);
   assert.deepEqual(pitch!.events, [{ beat: 0, value: -8192 }, bend.events[1]]);
 });
+
+test("Core history and score exports load from either entry without a reverse policy import", async () => {
+  const host = await import("../index.ts");
+  const pi = await import("../packages/pi-core/src/index.ts");
+  const { isReadOnlyMusicTool } = await import("../packages/pi-core/src/tool-read-policy.ts");
+  const { needsRecovery } = await import("../packages/pi-core/src/memory-sync.ts");
+  for (const key of ["budgetScoreMessages", "budgetActiveScoreMessages", "detachScores", "scoreMetadata",
+    "hasScoreResult", "newerScore", "planHistoryProjection", "closedToolTurn", "emergencyFoldToolMessages",
+    "unsafeReceipt", "opaqueReplay"] as const) {
+    assert.equal(typeof host[key], "function");
+    assert.equal(host[key], pi[key]);
+  }
+  const { readFile } = await import("node:fs/promises");
+  for (const file of ["context-optimizer", "score-budget"]) {
+    const source = await readFile(new URL(`../packages/pi-core/src/${file}.ts`, import.meta.url), "utf8");
+    assert.doesNotMatch(source, /from ["'][^"']*(?:tool-read-policy|memory-sync|music_desktop|electron|\/index\.ts)/u);
+  }
+  const read = [
+    { role: "assistant", content: [{ type: "toolCall", id: "read", name: "music_inspect", arguments: {} }] },
+    { role: "toolResult", toolName: "music_inspect", toolCallId: "read", content: "legacy read" },
+    { role: "assistant", stopReason: "stop", content: "Done" },
+  ];
+  assert.equal(pi.closedToolTurn(read), undefined);
+  assert.equal(pi.closedToolTurn(read, { isReadOnly: isReadOnlyMusicTool, needsRecovery })?.length, 1);
+});
+
+function scorePage(revision: number, size = 6144, offset = 0) {
+  const score = { revision, offset, next_page: offset + 1, events: "弦乐🎻" };
+  score.events += "x".repeat(size - jsonBytes(score));
+  return score;
+}
+
+test("active score pages consume exactly 24 KiB in arrival order without changing earlier messages", async () => {
+  const { budgetActiveScoreMessages, hasScoreResult, scoreMetadata } = await import("../index.ts");
+  const page = (revision: number) => ({ role: "toolResult", toolName: "music_inspect",
+    content: [{ type: "text", text: JSON.stringify({ score_summary: scorePage(revision) }) }] });
+  const pages = [1, 2, 3, 4].map(page);
+  const prefix = budgetActiveScoreMessages(pages);
+  const overflow = page(5);
+  const projected = budgetActiveScoreMessages([...pages, overflow]);
+  assert.deepEqual(projected.slice(0, 4), prefix);
+  assert.ok(prefix.every((message, index) => message === pages[index]));
+  assert.equal(prefix.reduce((sum, message) => sum + jsonBytes(JSON.parse(message.content[0]!.text).score_summary), 0), 24 * 1024);
+  assert.deepEqual(JSON.parse(projected[4]!.content[0]!.text),
+    { score_ref: { revision: 5, offset: 0, next_page: 1 }, score_truncated: true });
+  assert.ok(hasScoreResult(overflow));
+  assert.equal(JSON.parse(overflow.content[0]!.text).score_summary.revision, 5);
+  assert.equal(JSON.stringify(scoreMetadata(overflow)), JSON.stringify(scoreMetadata(projected[4]!)));
+});
+
+test("persist keeps a single latest eligible 6144-byte score across nested receipts and revision ties", async () => {
+  const { budgetScoreMessages, detachScores } = await import("../index.ts");
+  const latest = scorePage(9, 6144, 8);
+  const nested = { steps: [{ index: 0, score_summary: latest }, { index: 1, score_summary: scorePage(10, 6145) }] };
+  assert.equal(detachScores(nested).latest, latest);
+  const history = [{ score_summary: scorePage(9) }, nested, { score_summary: scorePage(8) }].map(body => ({
+    role: "toolResult", content: JSON.stringify(body), details: body, structuredContent: body,
+  }));
+  const original = structuredClone(history);
+  const saved = budgetScoreMessages(history);
+  const bodies = saved.map(message => JSON.parse(message.content));
+  assert.deepEqual(bodies.map(body => body.score_summary).filter(Boolean), [latest]);
+  assert.equal(jsonBytes(bodies[1].score_summary), 6144);
+  assert.equal(bodies[1].steps[1].score_truncated, true);
+  assert.equal(bodies[0].score_ref.revision, 9);
+  assert.equal(bodies[2].score_ref.revision, 8);
+  assert.equal(JSON.stringify(saved).match(/score_summary/gu)?.length, 1);
+  assert.deepEqual(history, original);
+});

@@ -30,9 +30,14 @@ export {
 } from "./packages/pi-core/src/v2-tools-contract.ts";
 export { v2ToolDeclarationForModel, v2VocalPatchSchemaForModel, type V2ToolSchemaEgressOptions } from "./packages/pi-core/src/v2-tool-schemas.ts";
 export {
+  closedToolTurn, emergencyFoldToolMessages, opaqueReplay, planHistoryProjection, unsafeReceipt,
+  type CoreContextMessage, type FoldOptions, type FoldResult, type HistoricalCall, type HistoryPolicy, type HistoryTurn, type ToolCallGroup,
   compactToolPayload, foldHistoricalToolMessages, historicalBatchArguments, normalizeBatchSteps,
   emptyUsage, projectTurnReasoning, projectMidiEventPage, type MidiEventPageProjection,
 } from "./packages/pi-core/src/context-optimizer.ts";
+export {
+  budgetActiveScoreMessages, budgetScoreMessages, detachScores, hasScoreResult, newerScore, scoreMetadata,
+} from "./packages/pi-core/src/score-budget.ts";
 export { resolveModelLimits, type ModelLimits } from "./packages/pi-core/src/real-pi.ts";
 export {
   copyProjectSkills, createSkillStore, createTurnSkills, musicSkillTool, truncateSkillText, verifySkillMessages,

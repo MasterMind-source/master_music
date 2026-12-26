@@ -3,8 +3,37 @@ import { readVocalReceipt } from "../../music-domain/src/music-memory.ts";
 import { redactAudioReading } from "../../runtime-core/src/audio-reference.ts";
 import { redactSecretsAndHostPaths } from "../../runtime-core/src/security.ts";
 
-export interface FoldOptions {
+// Structural Pi/host transcript subset. The host supplies domain policy because
+// both tool-read-policy and memory-sync depend on normalizeBatchSteps here.
+export interface CoreContextMessage {
+  readonly role: string;
+  readonly content: unknown;
+  readonly api?: string;
+  readonly turnId?: string;
+  readonly stopReason?: unknown;
+  readonly errorMessage?: unknown;
+  readonly toolCallId?: string;
+  readonly tool_call_id?: string;
+  readonly toolName?: string;
+  readonly name?: string;
+  readonly isError?: boolean;
+  readonly details?: unknown;
+  readonly structuredContent?: unknown;
+}
+
+export interface HistoryPolicy {
+  readonly defaultApi?: string;
+  readonly isReadOnly?: (tool: string, args: Record<string, unknown>) => boolean;
+  readonly needsRecovery?: (body: Record<string, unknown>) => boolean;
+  readonly isProtectedTurn?: (turn: readonly CoreContextMessage[], latest: boolean) => boolean;
+  readonly recoveryPending?: boolean;
   readonly protectedSkills?: ReadonlyMap<string, string>;
+  /** Only set false for a history known to exclude the live user turn. */
+  readonly activeTurn?: boolean;
+  readonly minKeep?: number;
+}
+
+export interface FoldOptions extends HistoryPolicy {
   readonly keepRecentToolTurns?: number;
   readonly contextWindowChars?: number;
   readonly maxSummaryChars?: number;
@@ -208,6 +237,8 @@ function compactBatchPayload(payload: Record<string, unknown>): Record<string, u
   const compactSteps = steps.map((step: any, idx: number) => {
     const resp = (step?.response && typeof step.response === "object" ? step.response : step) as Record<string, unknown>;
     const out: Record<string, unknown> = {
+      ...writeEvidence(step),
+      ...writeEvidence(resp),
       index: step?.index ?? idx,
       status: resp.status ?? (resp.error_code ? "failed" : "succeeded"),
     };
@@ -327,8 +358,7 @@ function compactBatchPayload(payload: Record<string, unknown>): Record<string, u
   });
   return {
     ...pickDefined(payload, [...MASTER_PEAK_KEYS, "status", "revision", "session_id", "locked_tracks", "staged", "candidate_revision", "protection_passed"]),
-    ...(payload.partial_failure !== undefined ? { partial_failure: payload.partial_failure } : {}),
-    ...(payload.failed_step_index !== undefined ? { failed_step_index: payload.failed_step_index } : {}),
+    ...writeEvidence(payload),
     ...(payload.recovery_hint !== undefined ? { recovery_hint: payload.recovery_hint } : {}),
     ...(payload.score_summary ? { score_summary: payload.score_summary } : {}),
     step_count: compactSteps.length,
@@ -535,6 +565,17 @@ const TOOL_PAYLOAD_KEYS: Readonly<Record<string, readonly string[]>> = {
   analyze_midi: MIDI_ANALYSIS_KEYS,
 };
 
+// Preserve recovery markers through the initial wire projection too. A later
+// history pass may only have this receipt, with no original details attached.
+const WRITE_EVIDENCE_KEYS = ["partial_write", "partial_failure", "recovery_required", "uncertain", "uncertain_write",
+  "uncertainWrite", "unknown_write", "writeState", "write_state", "revision_confirmed",
+  "failed_step_index", "failed_step_indexes", "skipped_step_indexes", "unknown_step_indexes"];
+function writeEvidence(body: Record<string, unknown>) {
+  const evidence = pickDefined(body, WRITE_EVIDENCE_KEYS);
+  if (body.readback === false) evidence.readback = false;
+  if (record(body.project_state) && body.project_state.uncertain) evidence.project_state = { uncertain: true };
+  return evidence;
+}
 const ERROR_KEYS = ["field_path", "note_diagnostics", "error_code", "error_category", "error", "retryable", "rollback_status", "recovery_hint", "recovery_condition", "locks", "next_action", "steering_hint", "loop_guard_triggered", "current_revision"];
 const DROP_HEAVY_PAYLOAD = new Set([
   "music_sound", "music_sound_catalog", "sound_catalog", "music_arrange", "music_revise",
@@ -820,7 +861,7 @@ export function compactToolPayload(toolName: string, payload: Record<string, unk
   const result = write && !payload.error_code ? midiWriteReceipt(payload) :
     compact ? compact(payload) : keys ? pickDefined(payload, keys) : compactGeneric(toolName, payload);
   if (DROP_HEAVY_PAYLOAD.has(toolName) && result.phrase_review !== undefined) delete result.phrase_review;
-  Object.assign(result, pickDefined(payload, ERROR_KEYS));
+  Object.assign(result, pickDefined(payload, ERROR_KEYS), writeEvidence(payload));
   const clean = redactSecretsAndHostPaths(result) as Record<string, unknown>;
   const budget = 24 * 1024;
   const size = () => Buffer.byteLength(JSON.stringify(clean), "utf8");
@@ -845,7 +886,7 @@ export function compactToolPayload(toolName: string, payload: Record<string, unk
         ...(row.clips.length > 4 ? { omitted_clips: row.clips.length - 4 } : {}) } : {}),
     }));
   }
-  const priority = new Set([...MASTER_PEAK_KEYS, "true_peak_location", "status", "timeline", "session_id", "revision", "tracks", "stems", "section_profile",
+  const priority = new Set([...MASTER_PEAK_KEYS, ...WRITE_EVIDENCE_KEYS, "project_state", "readback", "true_peak_location", "status", "timeline", "session_id", "revision", "tracks", "stems", "section_profile",
     "master_audio", "band_overlap", "low_frequency_pairs", "mid_masking_hotspots", "section_loudness", "blocking_flags", "suggested_mix_deltas", "evidence_layer", "payload_truncated",
     ...(formAudit ? ["mode", "detail_level", "detail_hint", "section_count", "per_section", "flag_codes", "diagnostic_flags", "anomaly_counts", "lil_warnings"] : [])]);
   while (size() >= budget) {
@@ -873,6 +914,10 @@ export function compactToolPayload(toolName: string, payload: Record<string, unk
  * succeed on the first batch call instead of falling back to slow per-item calls.
  */
 export function normalizeBatchSteps(rawSteps: unknown): Record<string, unknown>[] {
+  return batchSteps(rawSteps, true);
+}
+
+function batchSteps(rawSteps: unknown, recursive: boolean): Record<string, unknown>[] {
   if (!Array.isArray(rawSteps)) return [];
   const normalized: Record<string, unknown>[] = [];
   for (const item of rawSteps) {
@@ -910,7 +955,7 @@ export function normalizeBatchSteps(rawSteps: unknown): Record<string, unknown>[
         if (v !== undefined && step[k] === undefined) step[k] = v;
       }
     }
-    if (step.op === "music_batch" && Array.isArray(step.steps)) step.steps = normalizeBatchSteps(step.steps);
+    if (recursive && step.op === "music_batch" && Array.isArray(step.steps)) step.steps = normalizeBatchSteps(step.steps);
     normalized.push(step);
   }
   return normalized;
@@ -978,46 +1023,192 @@ function readableThinking(part: Record<string, unknown>): boolean {
     Object.keys(part).every(key => ["type", "thinking", "thinkingSignature", "redacted"].includes(key));
 }
 
-function unresolvedWrite(body: Record<string, any>): boolean {
-  return body.partial_write === true || body.partial_failure === true || body.recovery_required === true ||
-    body.recovery_condition === "RECOVERY_REQUIRED" || body.project_state?.uncertain === true ||
-    body.uncertain_write === true || body.uncertainWrite === true || body.readback === false ||
-    ["unknown", "uncertain", "partial_write", "partial_failure"].includes(body.status) ||
-    (body.writeState !== undefined && !["none", "confirmed"].includes(body.writeState)) ||
-    !!body.unknown_step_indexes?.length || (Array.isArray(body.steps) && body.steps.some(step =>
-      step && (unresolvedWrite(step) || step.response && unresolvedWrite(step.response) || step.batch && unresolvedWrite(step.batch))));
+function record(value: unknown): value is Record<string, any> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
 }
 
-// Call only for prior turns, before folding can hide a partial-write receipt.
-export function projectTurnReasoning<T extends { role: string; api?: string; content: unknown;
-  stopReason?: unknown; errorMessage?: unknown }>(turn: T[], defaultApi?: string): T[] {
-  const last = turn.at(-1);
-  if (last?.role !== "assistant" || (last.stopReason ?? "stop") !== "stop" ||
-      Array.isArray(last.content) && last.content.some(part => part?.type === "toolCall")) return turn;
-  if (turn.some(message => message.role === "assistant"
-    ? message.errorMessage || message.stopReason && !["stop", "toolUse"].includes(String(message.stopReason))
-    : isToolResultMessage(message) && unresolvedWrite(toolReadbackBody(message)))) return turn;
-  return turn.flatMap<T>(message => {
-    const api = message.api ?? defaultApi;
-    if (message.role !== "assistant" || !Array.isArray(message.content) ||
-        (api !== "openai-completions" && api !== "openai-chat")) return [message];
-    const content = message.content.filter(part => !readableThinking(part));
-    if (content.length === message.content.length) return [message];
-    return content.length ? [{ ...message, content, usage: emptyUsage() }] : [];
+export function opaqueReplay(message: CoreContextMessage, defaultApi?: string): boolean {
+  const api = message.api ?? defaultApi;
+  const completions = api === "openai-completions" || api === "openai-chat";
+  const signed = (part: object) => Object.entries(part).some(([key, value]) =>
+    /signature/iu.test(key) && value != null && value !== "" &&
+    !(completions && key === "thinkingSignature" && readableThinking(part as Record<string, unknown>)));
+  return signed(message) || Array.isArray(message.content) && message.content.some(part =>
+    !record(part) || part.redacted || part.type === "redacted_thinking" || signed(part));
+}
+
+// Test every representation before any projection can hide a failure. Domain
+// recovery detection can add protections, never override the structural ones.
+export function unsafeReceipt(body: unknown, needsRecovery?: HistoryPolicy["needsRecovery"]): boolean {
+  if (!record(body) || needsRecovery?.(body) || body.isError || body.error || body.error_code || body.error_category ||
+      body.recovery_hint || body.recovery_required || body.recovery_condition || body.rollback_status ||
+      body.partial_write || body.partial_failure || body.project_state?.uncertain || body.uncertain ||
+      body.uncertain_write || body.uncertainWrite || body.unknown_write || body.readback === false ||
+      body.revision_confirmed === false || body.protection_passed === false ||
+      (body.status !== undefined && body.status !== "succeeded") ||
+      [body.writeState, body.write_state].some(state => state !== undefined && state !== "none" && state !== "confirmed") ||
+      body.failed_step_index != null || body.failed_step_indexes?.length || body.skipped_step_indexes?.length ||
+      body.unknown_step_indexes?.length) return true;
+  return (body.response !== undefined && unsafeReceipt(body.response, needsRecovery)) ||
+    (body.batch !== undefined && unsafeReceipt(body.batch, needsRecovery)) ||
+    (body.steps !== undefined && (!Array.isArray(body.steps) || body.steps.some(step => unsafeReceipt(step, needsRecovery))));
+}
+
+// Validate one level at a time: recursive normalization would silently discard
+// malformed nested steps before their cardinality could be checked.
+function completeBatch(body: Record<string, any>, rawSteps: unknown): boolean {
+  const calls = batchSteps(rawSteps, false);
+  const count = calls.length;
+  if (!Array.isArray(rawSteps) || !count || count !== rawSteps.length || body.status !== "succeeded" ||
+      (body.step_count !== undefined && body.step_count !== count)) return false;
+  const byIndex = new Map<number, Record<string, any>>();
+  for (const step of body.steps ?? []) {
+    if (!Number.isSafeInteger(step.index) || step.index < 0 || step.index >= count || byIndex.has(step.index)) return false;
+    byIndex.set(step.index, step);
+  }
+  // Truncated receipts can omit details only with a complete, unique index list.
+  const completed = body.completed_step_indexes ?? [...byIndex.keys()];
+  if (!Array.isArray(completed) || completed.length !== count || new Set(completed).size !== count ||
+      !completed.every(index => Number.isSafeInteger(index) && index >= 0 && index < count)) return false;
+  return calls.every((call, index) => {
+    const step = byIndex.get(index);
+    const response = step?.response ?? step;
+    if (typeof call.op !== "string" || !call.op || (step?.op && step.op !== call.op) ||
+        (response?.op && response.op !== call.op)) return false;
+    return call.op !== "music_batch" || !!response && completeBatch(response.batch ?? response, call.steps);
   });
 }
 
-function projectPiHistory(messages: readonly any[]) {
-  const projected: any[] = [];
-  let start = -1;
-  for (let i = 0; i < messages.length; i++) {
-    if (messages[i]?.role !== "user") continue;
-    const prior = messages.slice(Math.max(0, start), i);
-    projected.push(...(start >= 0 && prior.at(-1)?.stopReason === "stop" ? projectTurnReasoning(prior) : prior));
-    start = i;
+export interface HistoricalCall {
+  readonly id: string;
+  readonly name: string;
+  readonly args: Record<string, unknown>;
+  readonly readOnly: boolean;
+  readonly body: Record<string, unknown>;
+  readonly resultIndex: number;
+}
+
+export interface ToolCallGroup {
+  readonly assistantIndex: number;
+  readonly calls: readonly HistoricalCall[];
+}
+
+function validatedReceipt(message: CoreContextMessage, call: Pick<HistoricalCall, "name" | "args" | "readOnly">,
+  policy: HistoryPolicy): Record<string, unknown> | undefined {
+  if (unsafeReceipt(message) || (message.toolName ?? message.name) !== call.name) return;
+  if (Array.isArray(message.content) && (message.content.length !== 1 || message.content[0]?.type !== "text")) return;
+  const text = extractMessageText(message);
+  let parsed: unknown;
+  try { parsed = JSON.parse(text); }
+  catch {
+    // Older reads and local skill bodies may be plain text.
+    if (!text || !call.readOnly) return;
   }
-  // The last real user message starts the live loop, including all tool retries.
-  return projected.concat(messages.slice(Math.max(0, start)));
+  const bodies = [parsed, message.details, message.structuredContent].filter(value => value !== undefined);
+  if (bodies.some(body => unsafeReceipt(body, policy.needsRecovery))) return;
+  const body = bodies.find(record);
+  if (!body) return call.readOnly ? {} : undefined;
+  if (!call.readOnly && body.status !== "succeeded") return;
+  if (call.name === "music_program" && (!Array.isArray(body.steps) ||
+      (body.step_count !== undefined && body.step_count !== body.steps.length) ||
+      !body.steps.every((step, index) => step.step === index + 1 && typeof step.tool === "string" &&
+        step.tool && step.status === "succeeded"))) return;
+  if (call.name === "music_batch" && !completeBatch(body, call.args.steps)) return;
+  return body;
+}
+
+// Indices are relative to the turn. No group escapes until every sibling and
+// every subsequent retry has paired exactly once with a safe receipt.
+export function closedToolTurn(turn: readonly CoreContextMessage[], policy: HistoryPolicy = {}, latest = true): ToolCallGroup[] | undefined {
+  const last = turn.at(-1);
+  if (policy.recoveryPending || policy.isProtectedTurn?.(turn, latest) ||
+      last?.role !== "assistant" || last.stopReason !== "stop") return;
+  const seen = new Set<string>();
+  const groups: ToolCallGroup[] = [];
+  for (let i = 0; i < turn.length; i++) {
+    const entry = turn[i]!;
+    if (opaqueReplay(entry, policy.defaultApi) || entry.errorMessage || entry.isError || isToolResultMessage(entry)) return;
+    if (entry.role !== "assistant") continue;
+    if (entry.stopReason && entry.stopReason !== "stop" && entry.stopReason !== "toolUse") return;
+    const parts = Array.isArray(entry.content) ? entry.content.filter(part => part.type === "toolCall") : [];
+    if (!parts.length) {
+      if (entry.stopReason === "toolUse") return;
+      continue;
+    }
+    const assistantIndex = i;
+    const pending = new Map<string, Pick<HistoricalCall, "name" | "args" | "readOnly">>();
+    for (const { id, name, arguments: args = {} } of parts) {
+      if (typeof id !== "string" || !id || seen.has(id) || typeof name !== "string" || !name || !record(args) ||
+          name === "music_skill" && policy.protectedSkills?.has(id)) return;
+      seen.add(id);
+      pending.set(id, { name, args, readOnly: name === "music_skill" || !!policy.isReadOnly?.(name, args) });
+    }
+    const calls: HistoricalCall[] = [];
+    while (pending.size) {
+      const result = turn[++i];
+      if (!result || !isToolResultMessage(result) || result.errorMessage || opaqueReplay(result, policy.defaultApi)) return;
+      const id = result.toolCallId ?? result.tool_call_id;
+      const call = id && pending.get(id);
+      if (!id || !call) return;
+      const body = validatedReceipt(result, call, policy);
+      if (!body) return;
+      pending.delete(id);
+      calls.push({ id, ...call, body, resultIndex: i });
+    }
+    groups.push({ assistantIndex, calls });
+  }
+  return groups;
+}
+
+export interface HistoryTurn {
+  readonly start: number;
+  readonly end: number;
+  /** Undefined protects the entire turn, including short programs and plain replies. */
+  readonly groups?: readonly ToolCallGroup[];
+}
+
+// archiveEnd is exclusive (message index); minKeep counts whole trailing
+// turns. An unsafe turn stops prefix archival even if later turns are safe.
+export function planHistoryProjection(messages: readonly CoreContextMessage[], policy: HistoryPolicy = {}) {
+  const starts = messages.flatMap((message, index) =>
+    message.role === "user" && !isSyntheticContextMessage(message) ? [index] : []);
+  const keep = Math.max(policy.activeTurn === false ? 0 : 1, Math.ceil(policy.minKeep ?? 0));
+  let archiveEnd = messages.length;
+  let minKeep = 0;
+  // Never discard a dangling transcript prefix left behind by an older compactor.
+  const prefix = messages.slice(0, starts[0] ?? messages.length);
+  if (prefix.some(message => message.role !== "system")) {
+    archiveEnd = 0;
+    minKeep = starts.length;
+  }
+  const turns: HistoryTurn[] = starts.map((start, index) => {
+    const end = starts[index + 1] ?? messages.length;
+    const turn = messages.slice(start, end);
+    const remaining = starts.length - index;
+    const groups = remaining > keep ? closedToolTurn(turn, policy, remaining === 1) : undefined;
+    if (!groups) {
+      minKeep = Math.max(minKeep, remaining);
+      archiveEnd = Math.min(archiveEnd, start);
+    }
+    return { start, end, groups };
+  });
+  return { turns, minKeep, archiveEnd };
+}
+
+function stripThinking<T extends CoreContextMessage>(message: T, defaultApi?: string): T[] {
+  const api = message.api ?? defaultApi;
+  if (message.role !== "assistant" || !Array.isArray(message.content) ||
+      (api !== "openai-completions" && api !== "openai-chat")) return [message];
+  const content = message.content.filter(part => !readableThinking(part));
+  if (content.length === message.content.length) return [message];
+  return content.length ? [{ ...message, content, usage: emptyUsage() }] : [];
+}
+
+// For a single prior turn supplied by the host.
+export function projectTurnReasoning<T extends CoreContextMessage>(turn: T[], defaultApi?: string, policy: HistoryPolicy = {}): T[] {
+  const api = defaultApi ?? policy.defaultApi;
+  if (policy.activeTurn || (policy.minKeep ?? 0) > 0 || !closedToolTurn(turn, { ...policy, defaultApi: api })) return turn;
+  return turn.flatMap(message => stripThinking(message, api));
 }
 
 function summarizeToolText(toolName: string, rawText: string, maxChars: number): string {
@@ -1055,63 +1246,55 @@ function summarizeToolText(toolName: string, rawText: string, maxChars: number):
  * Fold historical toolResult messages older than `keepRecentToolTurns` into compact single-line
  * invariant summaries so input token growth stays nearly flat across multi-round sessions.
  */
-export function foldHistoricalToolMessages(messages: readonly any[], options: FoldOptions = {}): FoldResult {
-  let keepRecent = Math.max(0, options.keepRecentToolTurns ?? 2);
+export function foldHistoricalToolMessages(messages: readonly CoreContextMessage[], options: FoldOptions = {}): FoldResult {
+  return projectHistory(messages, options, "history");
+}
+
+// Emergency degradation is results-only. It may lower the size target, never
+// the pairing, recovery or archive protections used by ordinary history.
+export function emergencyFoldToolMessages(messages: readonly CoreContextMessage[], options: FoldOptions = {}): FoldResult {
+  return projectHistory(messages, { keepRecentToolTurns: 0, maxSummaryChars: 128, ...options }, "emergency");
+}
+
+function projectHistory(messages: readonly CoreContextMessage[], options: FoldOptions, mode: "history" | "emergency" | "pi"): FoldResult {
+  let keepRecent = Math.max(0, Math.floor(options.keepRecentToolTurns ?? 2));
   if (options.keepRecentToolTurns === undefined && (options.contextWindowChars ?? 0) > 0) {
     const usage = JSON.stringify(messages).length / options.contextWindowChars!;
     keepRecent = usage < 0.35 ? 4 : usage > 0.65 ? 1 : 2;
   }
   const maxSummaryChars = Math.max(64, options.maxSummaryChars ?? 220);
-  const toolIndices: number[] = [];
-  for (let i = 0; i < messages.length; i += 1) {
-    if (isToolResultMessage(messages[i])) toolIndices.push(i);
-  }
-  const foldCountTarget = Math.max(0, toolIndices.length - keepRecent);
-  const indicesToFold = new Set(toolIndices.slice(0, foldCountTarget));
   const scope = options.readbackScope;
-  if (scope && indicesToFold.size) {
-    const userIndices = messages.flatMap((message, index) =>
-      message?.role === "user" && !isSyntheticContextMessage(message) ? [index] : []);
-    const currentTurn = userIndices.at(-1);
-    if (currentTurn !== undefined) {
-      // Zero keeps the active readbacks and excludes all earlier turns from this protection.
-      const earliestTurn = userIndices[Math.max(0, userIndices.length - 1 - Math.floor(keepRecent))]!;
-      const calls = new Map<string, { name: string; arguments: Record<string, unknown> }>();
-      for (let index = earliestTurn + 1; index < messages.length; index++) {
-        const message = messages[index];
-        if (message?.role === "assistant" && Array.isArray(message.content)) {
-          for (const part of message.content) {
-            if (part?.type === "toolCall" && part.arguments && typeof part.arguments === "object") calls.set(part.id, part);
-          }
-        }
-        if (!indicesToFold.has(index)) continue;
-        const tool = String(message.toolName ?? message.name ?? "");
-        const call = calls.get(message.toolCallId ?? message.tool_call_id);
-        const body = toolReadbackBody(message);
-        if (!scope.isReadOnly(tool, call?.name === tool ? call.arguments : body)) continue;
-        const sameRevision = scope.revision !== undefined && body.revision === scope.revision &&
-          (scope.sessionId === undefined || body.session_id === scope.sessionId) &&
-          !message.isError && (body.status === undefined || body.status === "succeeded");
-        if (index > currentTurn || sameRevision) indicesToFold.delete(index);
-      }
+  const { turns } = planHistoryProjection(messages, { ...options, isReadOnly: options.isReadOnly ?? scope?.isReadOnly });
+  const recentStart = turns.length - (options.activeTurn === false ? 0 : 1) - keepRecent;
+  const toolIndices = messages.flatMap((message, index) => isToolResultMessage(message) ? [index] : []);
+  const cutoff = toolIndices[Math.max(0, toolIndices.length - keepRecent)] ?? messages.length;
+  const indicesToFold = new Set<number>();
+  const reasoning = new Set<number>();
+  for (const [index, turn] of turns.entries()) {
+    if (!turn.groups) continue;
+    if (mode === "pi") {
+      for (let i = turn.start; i < turn.end; i++) if (messages[i]!.role === "assistant") reasoning.add(i);
     }
-  }
-  const completedCalls = new Set<string>();
-  const recentCalls = new Set<string>();
-  for (const index of toolIndices) {
-    const result = messages[index];
-    const id = result.toolCallId ?? result.tool_call_id;
-    if (typeof id === "string") (indicesToFold.has(index) ? completedCalls : recentCalls).add(id);
+    for (const group of turn.groups) {
+      // Programs and nested batches require a dedicated projection preserving
+      // execution indexes. A recent or protected sibling pins the entire group.
+      if (group.calls.some(({ name, resultIndex, readOnly, body }) =>
+        turn.start + resultIndex >= cutoff || name === "music_program" || name === "music_batch" || name === "music_skill" ||
+        (readOnly && scope?.revision !== undefined && index >= recentStart &&
+          body.revision === scope.revision && (scope.sessionId === undefined || body.session_id === scope.sessionId)))) continue;
+      if (mode !== "emergency") indicesToFold.add(turn.start + group.assistantIndex);
+      for (const call of group.calls) indicesToFold.add(turn.start + call.resultIndex);
+    }
   }
 
   let foldedCount = 0;
   let savedChars = 0;
   const out = messages.map((msg, idx) => {
-    if (msg?.toolName === "music_skill" && options.protectedSkills?.has(msg.toolCallId)) return msg;
+    if (!indicesToFold.has(idx)) return msg;
     if (msg?.role === "assistant" && Array.isArray(msg.content)) {
       let changed = false;
       const content = msg.content.map((part: any) => {
-        if (part?.type !== "toolCall" || !completedCalls.has(part.id) || recentCalls.has(part.id) ||
+        if (part?.type !== "toolCall" ||
           typeof part.arguments !== "object" || !part.arguments) return part;
         const args = redactSecretsAndHostPaths(summarizeHistoricalPayload(part.arguments, 6));
         const saved = JSON.stringify(part.arguments).length - JSON.stringify(args).length;
@@ -1120,9 +1303,8 @@ export function foldHistoricalToolMessages(messages: readonly any[], options: Fo
         changed = true;
         return { ...part, arguments: args };
       });
-      return changed ? { ...msg, content } : msg;
+      return changed ? { ...msg, content, usage: emptyUsage() } : msg;
     }
-    if (!indicesToFold.has(idx)) return msg;
     const rawText = extractMessageText(msg);
     const toolName = String(msg.toolName ?? msg.name ?? "music_tool");
     const summary = rawText.length > maxSummaryChars ? summarizeToolText(toolName, rawText, maxSummaryChars) : rawText;
@@ -1141,7 +1323,9 @@ export function foldHistoricalToolMessages(messages: readonly any[], options: Fo
     return { ...msg, content, ...(foldDetails ? { details } : {}), ...(foldStructured ? { structuredContent: details } : {}) };
   });
 
-  return { messages: out, foldedCount, savedChars };
+  const projected = reasoning.size
+    ? out.flatMap((message, index) => reasoning.has(index) ? stripThinking(message, options.defaultApi) : [message]) : out;
+  return { messages: projected, foldedCount, savedChars };
 }
 
 /**
@@ -1158,8 +1342,8 @@ export function buildCacheStableContext(
     readonly vocalGuidance?: string; readonly vocalPatchSchema?: string; readonly skillContext?: string;
     readonly sessionState?: Record<string, unknown> } = {},
 ): CacheStableContextResult {
-  const history = projectPiHistory(messages.filter(message => !isSyntheticContextMessage(message)));
-  const folded = foldHistoricalToolMessages(history, options);
+  const history = messages.filter(message => !isSyntheticContextMessage(message));
+  const folded = projectHistory(history, options, "pi");
   const next = [...folded.messages];
   const first = next[0];
   if (first?.role === "system") {
