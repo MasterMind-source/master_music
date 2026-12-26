@@ -306,7 +306,7 @@ test("DAW handoff exports the named stems and selected MIDI with one shared orig
   assert.deepEqual(await s.summary(), before);
 });
 
-test("isolated Pi uses a local streaming endpoint and routes music tool calls to the task", async (t) => {
+test("isolated Pi routes arrangement calls and separates the reply selector from the static system table", async (t) => {
   const { createServer } = require("node:http");
   let turns = 0;
   const toolEvents = [],
@@ -460,22 +460,23 @@ test("isolated Pi uses a local streaming endpoint and routes music tool calls to
         : Array.isArray(m.content)
           ? m.content.map((x) => x.text).join("")
           : "";
-    return text.startsWith("当前工程状态（来自编辑器）\n")
+    return text.startsWith("工程快照（来自编辑器）\n")
       ? [JSON.parse(text.split("\n")[1])]
       : [];
   });
-  assert.equal(snapshots.length, 1);
-  assert.equal(snapshots[0].revision, latest.revision);
-  assert.deepEqual(snapshots[0].manualEdits, pending);
+  assert.equal(snapshots.length, 2);
+  const snapshot = snapshots.at(-1);
+  assert.equal(snapshot.revision, latest.revision);
+  assert.deepEqual(snapshot.manualEdits, pending);
   for (const field of ["bpm", "numerator", "denominator"])
-    assert.equal(snapshots[0].timeline[field], latest.timeline[field]);
+    assert.equal(snapshot.timeline[field], latest.timeline[field]);
   assert.deepEqual(pendingDuringTurn[2], pending);
   assert.deepEqual(pendingDuringTurn[3], pending);
   assert.deepEqual((await f.s.getSyncState()).pendingManualEdits, []);
   const stored = await readFile(path.join(f.root, "desktop-chat.json"), "utf8");
-  assert.ok(!stored.includes("当前工程状态（来自编辑器）"));
+  assert.ok(!stored.includes("工程快照（来自编辑器）"));
   assert.ok(
-    snapshots[0].tracks.some(
+    snapshot.tracks.some(
       (t) => t.name === "手动贝斯" && t.note_count === 1,
     ),
   );
@@ -494,32 +495,30 @@ test("isolated Pi uses a local streaming endpoint and routes music tool calls to
   const conflict = JSON.parse(wireText(requests[5].messages.find(m => m.tool_call_id === "mix-test-5")));
   assert.equal(conflict.error_code, "stale_expected_revision");
   assert.equal(conflict.current_revision, (await f.s.summary()).revision);
-  const context = request => request.messages.map(wireText).find(text => text.startsWith("当前工程状态"));
+  const context = request => request.messages.map(wireText).findLast(text => text.startsWith("工程快照（来自编辑器）"));
   assert.equal(context(requests[5]), context(requests[4]));
   assert.ok(JSON.parse(context(requests[5]).split("\n")[1]).revision < conflict.current_revision);
 
   const systemPrompt = (request) =>
     request.messages.find((message) => message.role === "system").content;
   const musicRules = systemPrompt(requests[0]);
-  assert.doesNotMatch(musicRules, /回复风格/);
-  const replyStyle = request => context(request).split("\n回复风格\n")[1].split("\n")[0];
+  const { REPLY_STYLES } = await import("../src/reply-styles.ts");
+  for (const { id, instruction } of Object.values(REPLY_STYLES))
+    assert.ok(musicRules.includes(id + " · " + instruction));
+  assert.match(musicRules, /仅最后一份工程快照及其之后的工具回执是当前工程状态的权威依据/);
+  const replyStyle = request => wireText(request.messages.find(m => wireText(m).includes("\n\n本轮指令")))
+    .match(/<reply_style>\n(\w+)\n<\/reply_style>/)?.[1];
   const defaultStyle = replyStyle(requests[0]);
-  assert.match(defaultStyle, /专业音乐制作人/);
+  assert.equal(defaultStyle, "producer");
   assert.match(musicRules, /遵守锁定范围/);
   assert.match(musicRules, /版本冲突后重新读取 summary/);
   assert.match(musicRules, /确认绑定成功后才能写入音符/);
 
-  for (const [style, instruction] of [
-    ["detailed", /展开完整的乐理与编曲解析/],
-    ["creative", /配器灵感、段落转折与创意变奏/],
-    ["concise", /仅列出实际完成的工程改动与核心参数/],
-    ["constructor", /专业音乐制作人/],
-  ]) {
+  for (const style of ["detailed", "creative", "concise", "constructor"]) {
     await f.s.chat("检查回复风格", cfg, () => {}, undefined, style);
     assert.equal(systemPrompt(requests.at(-1)), musicRules);
     const selectedStyle = replyStyle(requests.at(-1));
-    assert.match(selectedStyle, instruction);
-    if (style === "constructor") assert.equal(selectedStyle, defaultStyle);
+    assert.equal(selectedStyle, style === "constructor" ? defaultStyle : style);
   }
 });
 

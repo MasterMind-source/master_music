@@ -34,6 +34,11 @@ export const REPLY_STYLES = {
   { id: ReplyStyleId; label: string; description: string; instruction: string }
 >;
 
+export const REPLY_STYLE_GUIDANCE = [
+  "按本轮消息末尾的 reply_style 选择回复风格，默认 producer。",
+  ...Object.values(REPLY_STYLES).map(({ id, instruction }) => id + " · " + instruction),
+].join("\n");
+
 export function resolveReplyStyle(value: unknown): ReplyStyleId {
   return typeof value === "string" && Object.hasOwn(REPLY_STYLES, value)
     ? (value as ReplyStyleId)

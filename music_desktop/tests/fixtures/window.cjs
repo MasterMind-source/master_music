@@ -2293,8 +2293,9 @@ app.once("browser-window-created", (_event, win) => {
       let advicePrompt, desktopProgramResult;
       let finishReply, replyHeld, finishAfterReload, finishSteered;
       const requests = [], modelCalls=[], ptcCatalogs=[], temperatures=[];
-      const currentContext = messages => messages.map(wireText).find(text => text.startsWith("当前工程状态（来自编辑器）"));
-      const snapshotFor = messages => JSON.parse(currentContext(messages).split("\n")[1]);
+      const currentDirectives = messages => messages.map(wireText).findLast(text => text.includes("\n\n本轮指令（来自编辑器）"));
+      const snapshotFor = messages => JSON.parse(messages.map(wireText)
+        .findLast(text => text.startsWith("工程快照（来自编辑器）")).split("\n")[1]);
       const held = new Promise((resolve) => {
         replyHeld = resolve;
       });
@@ -2325,7 +2326,7 @@ app.once("browser-window-created", (_event, win) => {
             res.end("data: "+JSON.stringify({choices:[{index:0,delta,finish_reason:isResult?"stop":"tool_calls"}]})+"\n\ndata: [DONE]\n\n");return;
           }
           if (body?.stream && JSON.stringify(body.messages.at(-1)).includes("单独发送的新消息")) {
-            advicePrompt = currentContext(body.messages);
+            advicePrompt = currentDirectives(body.messages);
             res.writeHead(200, { "content-type": "text/event-stream" });
             res.end("data: " + JSON.stringify({ choices: [{ index: 0, delta: { role: "assistant", content: "新消息单独完成" }, finish_reason: "stop" }] }) + "\n\ndata: [DONE]\n\n");
             return;
@@ -2552,7 +2553,8 @@ app.once("browser-window-created", (_event, win) => {
         await wait(
           "document.querySelector('.working-card .thinking-preview')?.textContent.includes('先检查当前工程。')",
         );
-        assert.match(currentContext(requests[0]), /展开完整的乐理与编曲解析/);
+        assert.match(wireText(requests[0].find(message => message.role === "system")), /展开完整的乐理与编曲解析/);
+        assert.match(currentDirectives(requests[0]), /<reply_style>\ndetailed\n<\/reply_style>/);
         assert.doesNotMatch(wireText(requests[0].find(message => message.role === "system")), /注意贝斯与底鼓的平衡/);
         assert.match(requests[0].map(wireText).join("\n"), /注意贝斯与底鼓的平衡/);
         assert.deepEqual(modelCalls[0],["gpt-6.2-sol","high"]);
@@ -2829,7 +2831,7 @@ app.once("browser-window-created", (_event, win) => {
           "document.querySelector('article').textContent.includes('并行回复 6')",
         );
         assert.match(JSON.stringify(requests[5]), /暂停前的部分文字/);
-        assert.match(JSON.stringify(requests[5]), /当前工程状态/);
+        assert.match(JSON.stringify(requests[5]), /工程快照（来自编辑器）/);
 
         await draft("等待插话");
         await js("document.querySelector('[aria-label=发送]').click()");
@@ -2890,8 +2892,8 @@ app.once("browser-window-created", (_event, win) => {
         );
         assert.match(requests[7].at(-1).content[0].text, /优先执行/);
         assert.equal(requests[8].at(-1).content[0].text, "改为后续提问");
-        assert.match(currentContext(requests[8]), /引导追问模式/);
-        assert.doesNotMatch(currentContext(requests[7]), /引导追问模式/);
+        assert.match(currentDirectives(requests[8]), /引导追问模式/);
+        assert.doesNotMatch(currentDirectives(requests[7]), /引导追问模式/);
         assert.equal(await js(`${composerInput}.value`), "另外一条草稿\n第二行\n第三行");
         await click("返回最新");
         await wait("!document.querySelector('.scroll-bottom')");
@@ -3023,8 +3025,8 @@ app.once("browser-window-created", (_event, win) => {
         await wait("document.querySelector('article').textContent.includes('并行回复 12')");
         assert.deepEqual(snapshotFor(requests[10]).selection, { track_id: midi.addedTrack });
         assert.deepEqual(snapshotFor(requests[11]).selection, snapshotFor(requests[10]).selection);
-        assert.match(currentContext(requests[10]), /引导追问模式/);
-        assert.match(currentContext(requests[11]), /引导追问模式/);
+        assert.match(currentDirectives(requests[10]), /引导追问模式/);
+        assert.match(currentDirectives(requests[11]), /引导追问模式/);
         await draft("等待队列恢复");
         await js("document.querySelector('[aria-label=发送]').click()");
         await wait("document.querySelector('.streaming-reply')?.textContent.includes('暂停前的部分文字。')");
@@ -3204,7 +3206,7 @@ app.once("browser-window-created", (_event, win) => {
           assert.equal(await js("[...document.querySelectorAll('.user-turn')].at(-1).querySelector('p').textContent"), message);
           assert.equal(await js(`!!document.querySelector('${blueprint}, ${pills}')`), false);
           assert.equal(requests.at(-1).at(-1).content[0].text, message);
-          assert.equal(currentContext(requests.at(-1)).includes("引导追问模式"), mode === "guided");
+          assert.equal(currentDirectives(requests.at(-1)).includes("引导追问模式"), mode === "guided");
         };
         const blueprintSize = win.getContentSize();
         resizeWindow(820, 600);

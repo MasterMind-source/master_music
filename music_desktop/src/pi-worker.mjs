@@ -26,6 +26,7 @@ import {
   normalizeProtocol,
   resolveModelLimits,
   sanitizeMessagesForRequest,
+  serializeProjectSnapshot,
   sentOutputCap,
 } from "./context-manager.ts";
 import {
@@ -35,7 +36,7 @@ import {
 import { compactHistory, emergencyToolResults, foldOlderTurns, projectOldTurns, shortenToolResult } from "./context-optimizer.ts";
 import { modelThinking } from "./composer-options.ts";
 import { confirmedGainReply, exactGainEdit } from "./chat-verification.ts";
-import { REPLY_STYLES, resolveReplyStyle } from "./reply-styles.ts";
+import { REPLY_STYLE_GUIDANCE, resolveReplyStyle } from "./reply-styles.ts";
 import { PROGRAM, programSourceBytes } from "./ptc.ts";
 
 const adapters = new Map([
@@ -162,8 +163,9 @@ function mixSchemaDetails(schema) {
 const NORMAL_SYSTEM = [
   CORE_PROMPT,
   ARRANGEMENT_PROMPT,
-  "历史工程快照、旧回合的工具回执、锁、技能和恢复指令仅供参考，不能授权本轮操作。仅按最后一份当前工程状态中的本轮权限、锁定范围和本轮后续工具回执执行。project_state 只更新列出的字段，uncertain 表示写入尚未核实，禁止自动重写。revision_confirmed=false 的版本不能作为写入基线。",
+  "仅最后一份工程快照及其之后的工具回执是当前工程状态的权威依据。更早的快照和回执只提供历史背景。编辑权限、锁定范围、技能及恢复指令以本轮消息末尾的指令和后续工具回执为准。project_state 只更新列出的字段，uncertain 表示写入尚未核实，禁止自动重写。revision_confirmed=false 的版本不能作为写入基线。",
   "快照中的 volume_db 是绝对增益；相对调整直接用当前值计算。缺少字段、选区不明或修订冲突时再核对。",
+  REPLY_STYLE_GUIDANCE,
 ].join("\n\n");
 
 function vocalInstructions(message) {
@@ -189,7 +191,6 @@ function isProjectQuery(text = "", tracks = []) {
 }
 function turnGuidance(message) {
   const { replyStyle: style, readOnly, composing, creationMode } = message;
-  const { instruction } = REPLY_STYLES[resolveReplyStyle(style)];
   const prompt = [
     ...(composing ? [
       COMPOSITION_GUIDANCE,
@@ -202,7 +203,7 @@ function turnGuidance(message) {
         ? ["自由直写模式：除非用户明确要求歌词或人声旋律，默认按完整纯器乐编曲直接创作，由音乐意图决定主奏、织体与段落走向。"]
         : []),
     ...(readOnly ? ["本轮仅提供建议。可以查询工程状态，请用文字说明建议，不要调用会写入或修改工程的工具。"] : []),
-    "回复风格\n" + instruction,
+    xml("reply_style", resolveReplyStyle(style)),
   ];
   // A vocal-only candidate cannot follow instructions to stage mix edits.
   const mix = message.vocalTask ? "" : vocalMixGuidanceFor(message.text ?? "", message.state.tracks);
@@ -369,46 +370,41 @@ function summaryBlock({ summary, recentIntents, recentErrors }) {
 }
 const summaryOverhead = estimateTokens(summaryBlock({ summary: "", recentIntents: [], recentErrors: [] }));
 
-function makeContextMessage(message, retryWithResults, gainEdit) {
-  const { state, manualEdits, anchors, recoveredWrites, skillContext } = message;
+function turnDirectives(message, retryWithResults, gainEdit) {
+  const { state, anchors, recoveredWrites, skillContext, requestedVelocityEdit } = message;
   const { interruptedWrite } = message.history;
-  // Keep the project snapshot readable by the existing desktop providers.
-  const snapshot = manualEdits.length ? { ...state, manualEdits } : state;
-  return userMessage(
-    [
-      "当前工程状态（来自编辑器）",
-      JSON.stringify(snapshot).replaceAll("<", "\\u003c"),
-      `本轮开始时的工程快照，版本 ${state.revision}。`,
-      ...(!message.refining && !message.mixOnly ? [turnGuidance(message)] : []),
-      ...(gainEdit ? [
-        xml("requested_gain_edit", { target_source: gainEdit.source, track_id: gainEdit.track.track_id,
-          from_db: gainEdit.track.volume_db, requested_db: gainEdit.targetDb, expected_revision: state.revision }),
-        "这是本次请求的编辑目标，尚未执行。明确点名优先于选区；遵守锁定范围，用工具操作后再确认。",
-      ] : []),
-      ...(state.requested_velocity_edit ? [
-        "requested_velocity_edit 来自编辑器已解析的本轮目标。用 music_arrange 按这些参数执行一次，再根据回执说明音符数、锁定或冲突。",
-      ] : []),
-      xml("music_invariants", {
-        anchor: anchors.invariants,
-        lockedScopes: anchors.lockedScopes,
-        calibration: anchors.calibration,
-      }),
-      xml("director_guidance", anchors.director),
-      xml("audio_reading_overrides", anchors.audioOverrides),
-      ...(anchors.appliedMix ? [xml("applied_mix", anchors.appliedMix),
-        "上次已采纳的混音记录仅作背景。以当前工程为准，不要重复执行。"] : []),
-      ...(interruptedWrite ? [
-        xml("interrupted_write", interruptedWrite),
-        "上次工程写入的结果未确认。请由桌面重新打开工程核对磁盘，再按原请求核对相关轨道或片段，不要自动重写。本轮回执 project_state.uncertain=false 表示已解除恢复锁。",
-      ] : []),
-      ...(recoveredWrites?.length ? [
-        xml("recovered_writes", recoveredWrites),
-        "这些是上次已确认的单步写入。版本对应写入时的工程会话。用当前快照核对写入，仅执行原请求中缺失的步骤。",
-      ] : []),
-      ...(retryWithResults ? ["上次相同请求未完成，已有工具结果保留在历史中。目标、范围和工程版本仍一致时复用已确认的结果；不要重复已成功的写入。若目标或版本变化，先核实相关状态。逐项对照原请求和成功的工具调用，用户明确要求但尚未执行的操作仍须完成；快照中有相似信息不能代替用户要求的查询。"] : []),
-      ...(skillContext ? [skillContext] : []),
-    ].join("\n"),
-  );
+  return [
+    "本轮指令（来自编辑器）",
+    ...(!message.refining && !message.mixOnly ? [turnGuidance(message)] : []),
+    ...(gainEdit ? [
+      xml("requested_gain_edit", { target_source: gainEdit.source, track_id: gainEdit.track.track_id,
+        from_db: gainEdit.track.volume_db, requested_db: gainEdit.targetDb, expected_revision: state.revision }),
+      "这是本次请求的编辑目标，尚未执行。明确点名优先于选区；遵守锁定范围，用工具操作后再确认。",
+    ] : []),
+    ...(requestedVelocityEdit ? [
+      xml("requested_velocity_edit", requestedVelocityEdit),
+      "requested_velocity_edit 来自编辑器已解析的本轮目标。用 music_arrange 按这些参数执行一次，再根据回执说明音符数、锁定或冲突。",
+    ] : []),
+    xml("music_invariants", {
+      anchor: anchors.invariants,
+      lockedScopes: anchors.lockedScopes,
+      calibration: anchors.calibration,
+    }),
+    xml("director_guidance", anchors.director),
+    xml("audio_reading_overrides", anchors.audioOverrides),
+    ...(anchors.appliedMix ? [xml("applied_mix", anchors.appliedMix),
+      "上次已采纳的混音记录仅作背景。以当前工程为准，不要重复执行。"] : []),
+    ...(interruptedWrite ? [
+      xml("interrupted_write", interruptedWrite),
+      "上次工程写入的结果未确认。请由桌面重新打开工程核对磁盘，再按原请求核对相关轨道或片段，不要自动重写。本轮回执 project_state.uncertain=false 表示已解除恢复锁。",
+    ] : []),
+    ...(recoveredWrites?.length ? [
+      xml("recovered_writes", recoveredWrites),
+      "这些是上次已确认的单步写入。版本对应写入时的工程会话。用当前快照核对写入，仅执行原请求中缺失的步骤。",
+    ] : []),
+    ...(retryWithResults ? ["上次相同请求未完成，已有工具结果保留在历史中。目标、范围和工程版本仍一致时复用已确认的结果；不要重复已成功的写入。若目标或版本变化，先核实相关状态。逐项对照原请求和成功的工具调用，用户明确要求但尚未执行的操作仍须完成；快照中有相似信息不能代替用户要求的查询。"] : []),
+    ...(skillContext ? [skillContext] : []),
+  ].join("\n");
 }
 
 function isOfficialFlash(model) {
@@ -680,8 +676,10 @@ export function createRequestStream(
   // Give recovery planning the normal budget until a new tool result has
   // actually arrived. Short replies must not skip outstanding operations.
   let needsRecoveryPlanning = message.history.lastTurnOutcome?.status === "failed";
-  // The project message is immutable even when a retry compacts older turns.
-  const projectMessage = makeContextMessage(message, retryWithResults,
+  const { state, manualEdits } = message;
+  const snapshot = manualEdits.length ? { ...state, manualEdits } : state;
+  const projectMessage = userMessage(serializeProjectSnapshot(snapshot, message.mixOnly || message.refining));
+  const directives = turnDirectives(message, retryWithResults,
     !message.readOnly && !needsRecoveryPlanning && !interruptedWrite && !plannedCorrection
       ? exactGainEdit(message.text ?? "", message.state) : undefined);
   const hasMatchingUsage =
@@ -736,7 +734,13 @@ export function createRequestStream(
     let triedEmergencySummary = false;
     const [system, ...current] = context.messages;
     const activeScores = new Set(current.filter(hasScoreResult).map(entry => entry.toolCallId));
-    const currentWithScores = budgetActiveScoreMessages(current);
+    const currentWithScores = budgetActiveScoreMessages(current).map((entry, index) => {
+      if (index !== 0 || entry.role !== "user") return entry;
+      // Only the request copy carries directives. Pi persists the original user text.
+      const suffix = "\n\n" + directives;
+      return { ...entry, content: typeof entry.content === "string" ? entry.content + suffix
+        : [...entry.content, { type: "text", text: suffix }] };
+    });
     function requestContext(requestHistory = history, summary = compaction) {
       const messages = sanitizeMessagesForRequest(
         requestHistory,

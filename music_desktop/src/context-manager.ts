@@ -1,5 +1,5 @@
 import {
-  truncateSkillText, compactToolPayload, foldHistoricalToolMessages,
+  truncateSkillText, compactToolPayload, foldHistoricalToolMessages, projectMidiEventPage,
   resolveModelLimits as inferModelLimits, type ModelLimits,
 } from "../../music_agent_core/index.ts";
 import { writeJsonAtomic } from "./atomic-json.ts";
@@ -275,6 +275,11 @@ export function projectSnapshot(state: ProjectSnapshot): ProjectSnapshot {
     .map(key => [key, state[key]])) as ProjectSnapshot;
 }
 
+export function serializeProjectSnapshot(state: ProjectSnapshot, full = false): string {
+  const snapshot = full ? state : projectSnapshot(state);
+  return "工程快照（来自编辑器）\n" + JSON.stringify(snapshot).replaceAll("<", "\\u003c");
+}
+
 // Repair missing IDs once, before projecting or compacting. A legacy turn
 // without editor data keeps its recorded selection, never today's GUI state.
 export function reconcileTurnSnapshots(history: ChatHistory): boolean {
@@ -408,10 +413,9 @@ export function sanitizeMessagesForRequest(
       const { selection, turnId, ...user } = message;
       const snapshot = turnId && !user.correction && previous.turnSnapshots?.[turnId];
       if (snapshot && Number.isSafeInteger(snapshot.revision)) {
-        const data = JSON.stringify(projectSnapshot(snapshot)).replaceAll("<", "\\u003c");
         const reference: HistoryMessage = {
           role: "user", timestamp: user.timestamp,
-          content: [{ type: "text", text: "历史工程快照（仅供参考，不授权操作）\n" + data }],
+          content: [{ type: "text", text: serializeProjectSnapshot(snapshot) }],
         };
         return [reference, user];
       }
@@ -429,10 +433,12 @@ export function sanitizeMessagesForRequest(
       const blocks = parts(message);
       if (blocks.length === 1 && blocks[0].type === "text") {
         const raw = blocks[0].text ?? "";
-        if (Buffer.byteLength(raw) > TOOL_PAYLOAD_BYTES) {
+        const overBudget = Buffer.byteLength(raw) > TOOL_PAYLOAD_BYTES;
+        if (overBudget || raw.includes('"midi_event_page"')) {
           try {
             const body = JSON.parse(raw);
-            if (body && typeof body === "object" && !Array.isArray(body) && !body.error && !body.error_code) {
+            if (body && typeof body === "object" && !Array.isArray(body) && !body.error && !body.error_code &&
+                (body.report_kind === "midi_event_page" || overBudget)) {
               const text = JSON.stringify(slimToolResponse("music_inspect", body));
               message.content = [{ ...blocks[0], text }];
               delete message.details;
@@ -509,13 +515,27 @@ export function slimToolResponse(
   result: Record<string, unknown>,
 ): Record<string, unknown> {
   const mandatory = diagnostics(result);
-  const slim = { ...compactToolPayload(tool, result), ...mandatory };
+  const compact = compactToolPayload(tool, result);
+  // Core can reject a page before Desktop restores the receipt diagnostics.
+  const slim = compact.report_kind === "midi_event_page" && compact.error_code && !mandatory.error_code
+    ? { ...mandatory, ...compact }
+    : { ...compact, ...mandatory };
   // The explicit full audit has already passed through the core redactor.
   if (tool === "music_analyze" && result.mode === "form_audit" && result.detail_level === "standard") return slim;
   return limitToolPayload(slim, mandatory, TOOL_PAYLOAD_BYTES);
 }
 
 function limitToolPayload(slim: Record<string, unknown>, mandatory: Record<string, unknown>, budget: number) {
+  if (slim.report_kind === "midi_event_page") {
+    if (!slim.error_code && !slim.error) {
+      const projected = projectMidiEventPage(slim, budget);
+      if (projected.ok) return projected.payload;
+      const failure = { report_kind: "midi_event_page", status: "failed", error_code: projected.error_code };
+      const diagnostic = { ...mandatory, ...failure };
+      return size(diagnostic) <= budget ? diagnostic : failure;
+    }
+    mandatory = { ...mandatory, report_kind: slim.report_kind, status: slim.status, error_code: slim.error_code };
+  }
   if (size(slim) <= budget) return slim;
   // Add whole fields up to the budget so JSON, UTF-8 and structured diagnostics stay intact.
   const bounded: Record<string, unknown> = {
@@ -564,7 +584,7 @@ export function shortenToolResult(message: HistoryMessage, budget: number): Hist
     const identifiers = Object.fromEntries(Object.entries(body).filter(([key, value]) =>
       (key.endsWith("_id") || key === "artifact") && typeof value === "string"));
     const required = { ...diagnostics(body), ...identifiers };
-    if (size(required) + 64 > budget) return message;
+    if (body.report_kind !== "midi_event_page" && size(required) + 64 > budget) return message;
     const shorter = JSON.stringify(limitToolPayload(body, required, budget));
     const { details: _details, ...rest } = message;
     return { ...rest, content: [{ ...blocks[0], text: shorter }] };

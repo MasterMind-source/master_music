@@ -28,7 +28,10 @@ const load = async (root, file = "desktop-chat.json") =>
   JSON.parse(await readFile(path.join(root, file), "utf8"));
 const save = (root, file, value) =>
   writeFile(path.join(root, file), JSON.stringify(value));
-const currentContext = messages => messages.map(wireText).find(text => text.startsWith("当前工程状态"));
+const snapshotTitle = "工程快照（来自编辑器）";
+const isSnapshot = text => text.startsWith(snapshotTitle + "\n");
+const currentSnapshot = messages => messages.map(wireText).findLast(isSnapshot);
+const currentDirectives = messages => messages.map(wireText).findLast(text => text.includes("\n\n本轮指令（来自编辑器）"));
 const user = (text) => ({ role: "user", content: text, timestamp: 1 });
 const block = (text) => ({ type: "text", text });
 const call = (id, name = "music_inspect", args = { view: "summary" }) => ({
@@ -412,7 +415,7 @@ test("unlocking after compaction sends only live constraints, including after re
   session = await openTask(root, resources, process.execPath);
   const model = await modelServer(t, (res) => answer(res, "收到"));
   await session.chat("修改已解锁的副歌", model.config, () => {});
-  const context = model.requests[0].request.messages.map(wireText).find(s => s.startsWith("当前工程状态"));
+  const context = currentDirectives(model.requests[0].request.messages);
   const live = JSON.parse(context.match(/<music_invariants>\n(.*)\n<\/music_invariants>/)[1]);
   assert.deepEqual(live.lockedScopes, []);
   assert.doesNotMatch(live.anchor, /LOCKED_DO_NOT_MODIFY/);
@@ -513,13 +516,12 @@ test("single-request retries roll back partial text and never rerun a completed 
       ).length,
       1,
     );
-    const context = entry.request.messages.map(wireText).find(text => text.startsWith("当前工程状态"));
+    const context = currentSnapshot(entry.request.messages);
     const snapshot = JSON.parse(context.split("\n")[1]);
     assert.ok(snapshot.revision < finalRevision);
-    assert.ok(context.includes(`本轮开始时的工程快照，版本 ${snapshot.revision}`));
-    assert.equal(context, currentContext(model.requests[0].request.messages));
+    assert.equal(context, currentSnapshot(model.requests[0].request.messages));
     assert.equal(JSON.parse(wireText(entry.request.messages.find(m => m.tool_call_id === "created-once"))).revision, finalRevision);
-    assert.match(context, /<music_invariants>/);
+    assert.match(currentDirectives(entry.request.messages), /<music_invariants>/);
   }
   const history = await load(root);
   assert.equal(history.lastCommittedTurnId, turnId);
@@ -557,20 +559,55 @@ test("turn snapshots backfill stable user IDs and replay only editor facts outsi
 
   await save(root, "desktop-chat.json", { ...emptyHistory(), messages: legacy, lastCommittedTurnId: "real",
     turnSnapshots: { real: { revision: 7, dirty: true, lockedScopes: ["旧锁"], skillContext: "技能指令",
-      interruptedWrite: "旧恢复指令", invariants: "LOCKED_DO_NOT_MODIFY" }, orphan: { revision: 8 } } });
+      interruptedWrite: "旧恢复指令", invariants: "LOCKED_DO_NOT_MODIFY", readOnly: "旧权限",
+      recoveredWrites: "旧恢复回执", appliedMix: { intent: "旧混音" } }, orphan: { revision: 8 } } });
   const history = await loadChatHistory(file);
   assert.equal(history.messages[2].turnId, "real");
   assert.deepEqual(history.turnSnapshots, { real: { revision: 7, dirty: true } });
   assert.deepEqual(await load(root), history);
   const replay = sanitizeMessagesForRequest(history.messages, "test", "openai-chat", history);
-  assert.match(wireText(replay[2]), /历史工程快照.*仅供参考/);
-  assert.match(wireText(replay[2]), /"revision":7/);
+  assert.equal(wireText(replay[2]), snapshotTitle + '\n{"revision":7,"dirty":true}');
   assert.equal(wireText(replay[3]), "重复");
   assert.deepEqual(replay[4].content.map(c => c.id), ["a", "b"]);
   assert.deepEqual(replay.slice(5, 7).map(m => m.toolCallId), ["a", "b"]);
   assert.equal(wireText(replay[7]), "更正");
-  assert.doesNotMatch(JSON.stringify(replay), /旧锁|旧恢复指令|旧技能正文|技能指令|LOCKED_DO_NOT_MODIFY/);
+  assert.doesNotMatch(JSON.stringify(replay), /旧锁|旧恢复指令|旧技能正文|技能指令|LOCKED_DO_NOT_MODIFY|旧权限|旧恢复回执|旧混音/);
   assert.equal(wireText(history.messages[5]), "旧技能正文");
+});
+
+test("snapshot prefix replays byte-for-byte and only the active user tail carries permission, locks, skills and applied_mix", async t => {
+  const { createDesktopChat } = await import("../src/chat-service.ts");
+  let chat, first = true;
+  const root = await temp(t, () => chat?.close());
+  const revision = 6;
+  const operation_id = randomUUID();
+  await save(root, ".mix-commit.json", { operation_id });
+  await save(root, ".applied-mix-" + operation_id + ".json", { operation_id, intent: "刚采纳的混音" });
+  chat = await createDesktopChat(root, resources, process.execPath, async () => assert.fail("unexpected tool"),
+    async () => ({ tracks: [{ track_id: "lead", name: "<旋律>" }], revision, dirty: true, extra: "未列入快照" }),
+    async () => first ? { invariants: "第一轮约束", lockedScopes: [{ target: "lead" }] } : { invariants: "", lockedScopes: [] });
+  const model = await modelServer(t, res => answer(res, "收到"));
+  await chat.prompt("先给建议", { ...model.config, skills: [{ name: "临时规则", body: "第一轮技能正文" }] },
+    () => {}, undefined, "detailed", { readOnly: true });
+  first = false;
+  await chat.prompt("继续调整", model.config, () => {});
+  const [initial, next] = model.requests.map(entry => entry.request.messages);
+  const snapshot = currentSnapshot(initial);
+  assert.equal(snapshot, snapshotTitle + '\n{"revision":6,"dirty":true,"tracks":[{"track_id":"lead","name":"\\u003c旋律>"}]}');
+  assert.deepEqual(next.slice(0, initial.length - 1), initial.slice(0, -1));
+  assert.equal(wireText(next[initial.length - 1]), "先给建议");
+  assert.equal(currentSnapshot(next), snapshot);
+  const tail = currentDirectives(initial);
+  assert.equal(tail, wireText(initial.at(-1)));
+  assert.match(tail, /^先给建议\n\n本轮指令/);
+  assert.match(tail, /本轮仅提供建议[\s\S]*<reply_style>\ndetailed\n<\/reply_style>/);
+  assert.match(tail, /"lockedScopes":\[{"target":"lead"}\]/);
+  assert.match(tail, /<applied_mix>[\s\S]*刚采纳的混音/);
+  assert.match(tail, /第一轮技能正文/);
+  const dynamic = /本轮仅提供建议|第一轮约束|第一轮技能正文|刚采纳的混音|<applied_mix>|<reply_style>\ndetailed/;
+  assert.doesNotMatch(initial.slice(0, -1).map(wireText).join("\n"), dynamic);
+  assert.doesNotMatch(next.map(wireText).join("\n"), dynamic);
+  assert.doesNotMatch(JSON.stringify(await load(root)), /本轮指令|第一轮技能正文|刚采纳的混音|<applied_mix>/);
 });
 
 test("turn snapshots persist only retained IDs after automatic and manual compaction", async t => {
@@ -600,8 +637,8 @@ test("turn snapshots persist only retained IDs after automatic and manual compac
   assert.equal(before.compaction.count, 1);
   assert.deepEqual(Object.keys(before.turnSnapshots), ["old-3", "old-4", "new"]);
   const retry = model.requests[2].request.messages;
-  assert.equal(currentContext(retry), currentContext(model.requests[0].request.messages));
-  assert.equal(retry.filter(m => wireText(m).startsWith("历史工程快照")).length, 2);
+  assert.equal(currentSnapshot(retry), currentSnapshot(model.requests[0].request.messages));
+  assert.equal(retry.map(wireText).filter(isSnapshot).length, 3);
   assert.match(JSON.stringify(retry), /<compaction_summary>/);
   await ask("newer");
   await chat.compact(model.config);
@@ -642,7 +679,7 @@ test("turn snapshots freeze editing, carry save and write deltas and reject a fa
     () => {}, undefined, undefined, { turnId });
   assert.deepEqual(expected, [4, 5]);
   const turns = model.requests.map(r => r.request.messages);
-  assert.match(currentContext(turns[0]), /仅第一轮生效/);
+  assert.match(currentDirectives(turns[0]), /仅第一轮生效/);
   for (const messages of turns.slice(1)) assert.deepEqual(messages.slice(0, turns[0].length), turns[0]);
   const receipts = turns.at(-1).filter(m => m.role === "tool").map(m => JSON.parse(wireText(m)));
   assert.equal(receipts[0].revision_confirmed, false);
@@ -657,7 +694,7 @@ test("turn snapshots freeze editing, carry save and write deltas and reject a fa
   revision = 7;
   await assert.rejects(chat.prompt("继续调整", model.config, () => {}), { code: "write_outcome_uncertain" });
   const last = model.requests.at(-1).request.messages;
-  assert.match(currentContext(last), /手动-7/);
+  assert.match(currentSnapshot(last), /手动-7/);
   assert.doesNotMatch(JSON.stringify(last), /仅第一轮生效/);
   assert.equal(JSON.parse(wireText(last.at(-1))).project_state.uncertain, true);
   assert.deepEqual(expected, [4, 5, 7]);
@@ -703,9 +740,9 @@ test("turn snapshots carry only the submitted selection and do not widen a delet
   const model = await modelServer(t, res => answer(res, "收到"));
   const submit = async (selection) => {
     await session.chat("检查当前选区", model.config, () => {}, undefined, undefined, { selection });
-    const contexts = model.requests.at(-1).request.messages.map(wireText).filter(s => s.startsWith("当前工程状态"));
-    assert.equal(contexts.length, 1);
-    return JSON.parse(contexts[0].split("\n")[1]);
+    const contexts = model.requests.at(-1).request.messages.map(wireText).filter(isSnapshot);
+    assert.equal(contexts.length, model.requests.length);
+    return JSON.parse(contexts.at(-1).split("\n")[1]);
   };
   const pick = { track_id, clip_id, revision: edit.revision };
   assert.deepEqual((await submit(pick)).selection, { track_id, clip_id });
@@ -721,7 +758,7 @@ test("turn snapshots carry only the submitted selection and do not widen a delet
   assert.equal(model.requests.length, requests);
 });
 
-test("a late clip selection reaches the model as an exact scope with pageable MIDI and a location receipt", async t => {
+test("a late clip selection snapshot reaches the model as an exact scope with pageable MIDI and a location receipt", async t => {
   let session;
   const root = await temp(t, () => session?.close());
   const receipts = [];
@@ -752,7 +789,7 @@ test("a late clip selection reaches the model as an exact scope with pageable MI
   assert.equal(await session.chat("查看这一段的音符和 CC。", model.config, () => {}, undefined, undefined,
     { selection: selected, readOnly: true }), "这段已查看。");
   const requests = model.requests.map(({ request }) => request);
-  const snapshot = JSON.parse(requests[0].messages.map(wireText).find(s => s.startsWith("当前工程状态")).split("\n")[1]);
+  const snapshot = JSON.parse(currentSnapshot(requests[0].messages).split("\n")[1]);
   assert.equal(snapshot.selection.clip_id, clip_id);
   assert.deepEqual(snapshot.selection_detail, {
     track_number: 2, name: "贝斯", object_beat_range: { start: 449, end: 457 },
@@ -768,7 +805,72 @@ test("a late clip selection reaches the model as an exact scope with pageable MI
   assert.deepEqual(await session.summary(), before);
 });
 
-test("follow-up after reopening distinguishes the historical clip selection from the current selection", async t => {
+test("Desktop slimToolResponse fits final midi_event_page JSON in UTF-8 bytes without skipping events", async () => {
+  const { slimToolResponse, TOOL_PAYLOAD_BYTES, shortenToolResult, sanitizeMessagesForRequest } = await contextManager();
+  const { compactToolPayload } = await import("../../music_agent_core/index.ts");
+  const bytes = value => Buffer.byteLength(JSON.stringify(value), "utf8");
+  const events = Array.from({ length: 24 }, (_, beat) => ({
+    type: "note", beat, pitch: 60, channel: 0, description: "钢琴🎵".repeat(95),
+  }));
+  events[1] = { type: "cc", beat: 1, controller: 64, value: 0, channel: 3 };
+  events[2] = { type: "pitch_bend", beat: 2, value: -124, channel: 8 };
+  const base = { report_kind: "midi_event_page", status: "succeeded", track_id: "lead", clip_id: "clip",
+    start_beat: 0, end_beat: 24, revision: 3, session_id: "take" };
+  // Core bounds nested diagnostics. Desktop restores the full diagnostics
+  // before measuring the final JSON, so this requires a second projection.
+  const diagnostic = count => Array.from({ length: 18 }).reduce(detail => ({ detail }), "谱".repeat(count));
+  const unsliced = { ...base, note_diagnostics: diagnostic(5600), events: [...events, { omitted_count: 10 }],
+    page: { offset: 12, total: 36, next_offset: 39, has_more: true } };
+  assert.equal(compactToolPayload("music_inspect", unsliced).events.length, events.length);
+  const observed = [];
+  let offset = 12;
+  do {
+    const reply = slimToolResponse("music_inspect", { ...unsliced, page: { ...unsliced.page, offset },
+      events: [...events.slice(offset - 12), { omitted_count: 10 }] });
+    assert.ok(bytes(reply) <= TOOL_PAYLOAD_BYTES);
+    assert.deepEqual(reply.note_diagnostics, unsliced.note_diagnostics);
+    for (const [key, value] of Object.entries(base)) assert.equal(reply[key], value);
+    assert.equal(reply.page.offset, offset);
+    assert.equal(reply.page.total, 36);
+    assert.ok(reply.events.length > 0);
+    if (offset === 12) assert.ok(reply.events.length < events.length);
+    observed.push(...reply.events);
+    offset += reply.events.length;
+    assert.equal(reply.page.has_more, offset < 36);
+    assert.equal(reply.page.next_offset, offset < 36 ? offset : null);
+  } while (offset < 36);
+  assert.deepEqual(observed, events.map(({ channel, ...event }) => channel ? { ...event, channel } : event));
+  assert.equal(unsliced.events[0].channel, 0);
+  assert.equal(unsliced.page.next_offset, 39);
+  const noFit = slimToolResponse("music_inspect", { ...unsliced, note_diagnostics: diagnostic(8100) });
+  assert.equal(noFit.error_code, "midi_event_page_unaccommodatable");
+  assert.equal(noFit.status, "failed");
+  assert.equal(noFit.page, undefined);
+  assert.equal(noFit.events, undefined);
+  assert.ok(bytes(noFit) <= TOOL_PAYLOAD_BYTES);
+  for (const empty of [[], [{ omitted_count: 24 }]]) {
+    const reply = slimToolResponse("music_inspect", { ...base, page: unsliced.page, events: empty });
+    assert.equal(reply.error_code, noFit.error_code);
+    assert.equal(reply.status, "failed");
+    assert.equal(reply.page, undefined);
+  }
+
+  const legacy = { ...base, events: [events[1], { omitted_count: 3 }, events[2], events[0]],
+    page: { offset: 12, total: 36, next_offset: 18, has_more: true } };
+  const history = tool("midi-legacy", legacy);
+  const parse = entry => JSON.parse(wireText(entry));
+  const short = parse(shortenToolResult(history, 512));
+  assert.deepEqual(short.events, [events[1], events[2]]);
+  assert.deepEqual(short.page, { offset: 12, total: 36, next_offset: 14, has_more: true });
+  assert.ok(bytes(short) <= 512);
+  assert.equal(parse(shortenToolResult(history, 256)).error_code, noFit.error_code);
+  const [replayed] = sanitizeMessagesForRequest([history], undefined, undefined, {});
+  assert.deepEqual(parse(replayed).page, { offset: 12, total: 36, next_offset: 15, has_more: true });
+  assert.equal(parse(replayed).events[2].channel, undefined);
+  assert.deepEqual(parse(history), legacy);
+});
+
+test("snapshot replay after reopening retains its original clip selection and bytes", async t => {
   let session;
   const root = await temp(t, () => session?.close());
   const { openTask } = await runtime();
@@ -779,15 +881,16 @@ test("follow-up after reopening distinguishes the historical clip selection from
   const model = await modelServer(t, res => answer(res, "可以"));
   await session.chat("这段适合加混响吗", model.config, () => {}, undefined, undefined,
     { selection: { track_id, clip_id, revision: edit.revision } });
+  const originalSnapshot = currentSnapshot(model.requests[0].request.messages);
   await session.close();
   session = await openTask(root, resources, process.execPath);
   for (const selection of [undefined, { track_id, revision: (await session.summary()).revision }]) {
     await session.chat("调整刚才那段", model.config, () => {}, undefined, undefined, { selection });
     const messages = model.requests.at(-1).request.messages.map(wireText);
     const historical = messages[messages.indexOf("这段适合加混响吗") - 1];
-    assert.match(historical, /^历史工程快照.*仅供参考/);
+    assert.equal(historical, originalSnapshot);
     assert.ok(historical.includes(JSON.stringify({ track_id, clip_id })));
-    const context = messages.find(text => text.startsWith("当前工程状态"));
+    const context = messages.findLast(isSnapshot);
     assert.deepEqual(JSON.parse(context.split("\n")[1]).selection, selection && { track_id });
   }
 });
@@ -875,7 +978,7 @@ test("context overflow compacts earlier turns and resends the same current tool 
     1,
   );
   assert.match(JSON.stringify(retry), /<compaction_summary>/);
-  assert.equal(retry.map(wireText).filter(text => text.startsWith("当前工程状态")).length, 1);
+  assert.equal(retry.map(wireText).filter(isSnapshot).length, 1);
   const history = await load(root);
   assert.equal(history.messages.filter((msg) => msg.role === "user").length, 3);
   assert.equal(history.compaction.count, 1);
@@ -939,7 +1042,7 @@ test("a mixer request keeps static declarations through discovery, composition a
     assert.deepEqual(request.messages[0], first.messages[0]);
   }
   const [second, third] = model.requests.slice(2).map(r => r.request.messages);
-  const prefix = second.slice(0, second.findIndex(m => wireText(m).startsWith("当前工程状态")));
+  const prefix = second.slice(0, second.findLastIndex(m => isSnapshot(wireText(m))));
   assert.ok(prefix.some(m => m.tool_call_id === "discover-more"));
   assert.deepEqual(third.slice(0, prefix.length), prefix);
   const wide = { ...model.config, contextWindow: 400000 };
@@ -950,13 +1053,25 @@ test("a mixer request keeps static declarations through discovery, composition a
   assert.ok(Buffer.byteLength(JSON.stringify(first.tools)) < Buffer.byteLength(JSON.stringify(a)));
 });
 
-test("a mixer request in mixOnly still has exactly four tools", async t => {
+test("mixOnly snapshot preserves every mix-evidence field and declares exactly four tools", async t => {
   const root = await temp(t);
   const { refineWithAgent } = await import("../src/chat-service.ts");
+  const { mixContext, mixerSnapshot } = await import("../src/mix-evidence.ts");
+  const project = { revision: 1, schema_version: "2.0", mix_v022_fx_v1: true, mix_v025_bus_auto_v1: true, vocal_fx_v1: true,
+    tracks: [{ track_id: "lead", kind: "audio", name: "主唱", output_bus: "vocals", mix: { volume_db: -4 }, effects: [] }],
+    master: { mix: { gain_db: -1 }, effects: [] },
+    mix_buses: { groups: [{ bus_id: "vocals", gain_db: -2, effects: [] }],
+      returns: [{ bus_id: "room", gain_db: -10, effects: [] }],
+      sends: [{ source_id: "lead", bus_id: "room", gain_db: -6 }],
+      sidechains: [{ source_id: "lead", target_id: "vocals", target_slot: 0 }] } };
+  const evidence = mixContext(project, mixerSnapshot(project), ["lead"], undefined, { peak_dbfs: -3 }, ["lead"]);
+  const expected = JSON.parse(JSON.stringify(evidence));
   const model = await modelServer(t, res => answer(res, "保留原样"));
-  await refineWithAgent(root, resources, process.execPath, model.config, { revision: 1 }, anchors,
+  await refineWithAgent(root, resources, process.execPath, model.config, evidence, anchors,
     "混音", AbortSignal.timeout(20000), async () => assert.fail("unexpected tool"), "混音", true);
-  assert.deepEqual(model.requests[0].request.tools.map(t => t.function.name).sort(),
+  const { messages, tools } = model.requests[0].request;
+  assert.deepEqual(JSON.parse(currentSnapshot(messages).split("\n")[1]), expected);
+  assert.deepEqual(tools.map(t => t.function.name).sort(),
     ["music_batch", "music_inspect", "music_mix", "music_skill"]);
 });
 
@@ -1010,7 +1125,7 @@ test("guided instructions reach full and focused turns and ask still fences writ
   await task.chat("创作一首有夜色的音乐", model.config, () => {}, undefined, undefined, { creationMode: "guided" });
   await task.chat("查看各轨的声像", model.config, () => {}, undefined, undefined, { creationMode: "guided", readOnly: true });
   await task.chat("创作一首有夜色的音乐", model.config, () => {});
-  const prompts = model.requests.map(({ request }) => currentContext(request.messages));
+  const prompts = model.requests.map(({ request }) => currentDirectives(request.messages));
   for (const { request } of model.requests) {
     assert.deepEqual(request.messages[0], model.requests[0].request.messages[0]);
     assert.deepEqual(request.tools, model.requests[0].request.tools);
@@ -1032,13 +1147,13 @@ test("a guided direction choice with BPM continues an unwritten composition for 
   const track_id = (await task.add("钢琴", "gm.piano")).addedTrack;
   const model = await modelServer(t, (res, request) => {
     const last = request.messages.at(-1);
-    if (wireText(last) === "写一首钢琴曲") return invokeTool(res, "write", "music_mix", { action: "update", track_id, volume_db: -8 });
+    if (wireText(last).startsWith("写一首钢琴曲\n\n")) return invokeTool(res, "write", "music_mix", { action: "update", track_id, volume_db: -8 });
     answer(res, last.role === "tool" || wireText(last).includes("挑选") ? "一是慵懒，二是轻快有律动。你选哪种方向？" : "收到");
   });
   const ask = async (text, composing) => {
     await task.chat(text, model.config, () => {}, undefined, undefined, { creationMode: "guided" });
     const { messages, tools } = model.requests.at(-1).request;
-    assert.equal(/实际音符.*乐句/.test(currentContext(messages)), composing, text);
+    assert.equal(/实际音符.*乐句/.test(currentDirectives(messages)), composing, text);
     if (composing) assert.equal(tools.length, 12, text);
   };
   const brief = "我想写一首夜行的纯器乐，先给我两个方向挑选";
@@ -1080,13 +1195,13 @@ test("guided and direct composition prompts distinguish vocals and preserve phra
   for (const creationMode of ["guided", "direct"]) {
     await task.chat("创作一首有夜色的音乐", model.config, () => {}, undefined, undefined, { creationMode });
   }
-  const [guided, direct] = model.requests.map(({ request }) => currentContext(request.messages));
+  const [guided, direct] = model.requests.map(({ request }) => currentDirectives(request.messages));
   assert.match(guided, /引导追问模式.*蓝图.*未指定人声.*纯器乐.*歌词文本.*MIDI 声乐旋律参考线.*不虚构真人演唱/);
   assert.match(direct, /自由直写模式.*除非用户明确要求歌词或人声旋律.*默认按完整纯器乐编曲/);
   for (const { request } of model.requests) {
     const common = wireText(request.messages[0]);
     assert.match(common, /跳步.*留白.*做减法.*原样保留.*直接结束/);
-    const prompt = common + "\n" + currentContext(request.messages);
+    const prompt = common + "\n" + currentDirectives(request.messages);
     assert.doesNotMatch(prompt, /2–4 个|首轮务必|严格压缩工具往返|少量大块|1–3 次|单程序上限|24–32 小节/);
     assert.doesNotMatch(prompt, /4–8 小节呼吸弧线|compose the anchor first|先写伴奏/);
   }
@@ -1240,7 +1355,7 @@ test("offline compact keeps manual edits, while committed watermark reconciliati
     turnId,
   });
   const snapshot = model.requests[0].request.messages.find((msg) =>
-    wireText(msg).startsWith("当前工程状态"),
+    isSnapshot(wireText(msg)),
   );
   assert.doesNotMatch(wireText(snapshot), /<project_snapshot>|<manual_edits>/);
   assert.equal(wireText(snapshot).split(JSON.stringify(pending.edits)).length - 1, 1);
@@ -1907,7 +2022,7 @@ test("settled project result uses the full engine summary beyond the 128-track m
   assert.equal(model.requests.length, 0);
   assert.equal((await task.summary()).tracks.length, 129);
   await task.chat("创建一轨", { ...model.config, contextWindow: 65536 }, () => {});
-  const snapshot = JSON.parse(currentContext(model.requests[0].request.messages).split("\n")[1]);
+  const snapshot = JSON.parse(currentSnapshot(model.requests[0].request.messages).split("\n")[1]);
   assert.equal(snapshot.tracks.length, 128);
   assert.equal(snapshot.track_count, 129);
   const outcome = (await load(root)).lastTurnOutcome;
@@ -1966,7 +2081,7 @@ test("a failed history commit after a track write survives restart and retries o
   await assert.rejects(load(root, "desktop-chat-pending.json"), { code: "ENOENT" });
 });
 
-test("an interrupted write marker requires checking the project before continuing", async t => {
+test("snapshot replay drops the interrupted-write directive once recovery is confirmed", async t => {
   let task;
   const root = await temp(t, () => task?.close());
   const turnId = randomUUID();
@@ -2003,12 +2118,15 @@ test("an interrupted write marker requires checking the project before continuin
   assert.deepEqual(resultFor(3, "by-ids").tracks[0].clips, [{ clip_id, start: 4, length: 8, source_offset: 0 }]);
   assert.equal(resultFor(5, "by-name").tracks[0].track_id, track_id);
   assert.equal(resultFor(8, "write-8").status, "succeeded");
-  const frozen = currentContext(model.requests[1].request.messages);
+  const frozen = currentDirectives(model.requests[1].request.messages);
   assert.match(frozen, /<interrupted_write>/);
-  assert.equal(currentContext(model.requests[7].request.messages), frozen);
+  assert.equal(currentDirectives(model.requests[7].request.messages), frozen);
   assert.equal(resultFor(7, "verify").project_state.uncertain, false);
   assert.equal((await load(root)).interruptedWrite, undefined);
   assert.deepEqual((await task.summary()).tracks.map(track => track.name), ["保留轨", "恢复轨"]);
+  await task.chat("恢复后的工程怎么样？", model.config, () => {});
+  assert.doesNotMatch(model.requests.at(-1).request.messages.map(wireText).join("\n"),
+    /<interrupted_write>|上次工程写入的结果未确认/);
 });
 
 test("a committed PTC write with only its dispatch marker survives reopen without replay", async t => {
@@ -2401,7 +2519,7 @@ test("a summary reopens the same saved project after its own MCP process exits",
   assert.deepEqual(expected.slice(0, -1), oldEdits);
   const model = await modelServer(t, res => answer(res, "已同步"));
   await task.chat("刚才我改了什么", model.config, () => {});
-  const context = model.requests[0].request.messages.map(wireText).find(text => text.startsWith("当前工程状态"));
+  const context = currentSnapshot(model.requests[0].request.messages);
   assert.deepEqual(JSON.parse(context.split("\n")[1]).manualEdits, expected);
   assert.deepEqual(task.getSyncState().pendingManualEdits, []);
 });
@@ -2532,9 +2650,9 @@ test("a verified single gain edit closes with a durable local acknowledgement af
   assert.match(reply, /电贝斯.*-6 dB.*-9 dB/);
   assert.equal(model.requests.length, 1);
   assert.equal(model.requests[0].request.reasoning_effort, "low");
-  const contextOf = req => req.request.messages.map(wireText).find(text => text.startsWith("当前工程状态"));
+  const contextOf = req => currentDirectives(req.request.messages);
   const context = contextOf(model.requests[0]);
-  assert.equal(JSON.parse(context.split("\n")[1]).selection.track_id, synth);
+  assert.equal(JSON.parse(currentSnapshot(model.requests[0].request.messages).split("\n")[1]).selection.track_id, synth);
   assert.deepEqual(JSON.parse(context.match(/<requested_gain_edit>\n(.*?)\n<\/requested_gain_edit>/s)[1]), {
     target_source: "explicit_name", track_id: bass, from_db: -6, requested_db: -9, expected_revision: before.revision,
   });
@@ -3157,7 +3275,7 @@ test("desktop chat snapshots reflect the actual dirty flag before and after savi
     assert.equal((await task.summary()).dirty, dirty);
     const index = model.requests.length;
     await task.chat(text, model.config, () => {});
-    const snapshot = model.requests[index].request.messages.map(wireText).find(s => s.startsWith("当前工程状态"));
+    const snapshot = currentSnapshot(model.requests[index].request.messages);
     assert.equal(JSON.parse(snapshot.split("\n")[1]).dirty, dirty);
   }
 });
@@ -3324,7 +3442,7 @@ test("desktop sends skills dynamically, loads locally and excludes skill calls f
   const sys = request => request.messages.find(message => message.role === "system").content;
   assert.equal(sys(initial), sys(next));
   assert.doesNotMatch(sys(initial), /旧版动态正文|乐句编排触发|临时分句规则/);
-  const dynamic = request => wireText(request.messages.findLast(message => message.role === "user" && wireText(message).startsWith("当前工程状态")));
+  const dynamic = request => currentDirectives(request.messages);
   assert.match(dynamic(initial), /旧版动态正文/);
   assert.match(dynamic(next), /\$test-phrasing-fixture.*乐句编排触发/);
   assert.doesNotMatch(dynamic(next), /旧版动态正文|临时分句规则/);
@@ -3335,8 +3453,9 @@ test("desktop sends skills dynamically, loads locally and excludes skill calls f
   ]);
 
   await writeFile(skillFile, "---\nname: 特殊分句\ndescription: 大段测试触发\n---\n" + "音🎵".repeat(2000));
-  await ask("请给出编排建议", { ...model.config, skills: [{ name: "预算夹具", body: "字".repeat(5000) }] });
+  await ask("请给出编排建议", { ...model.config, contextWindow: 65536, skills: [{ name: "预算夹具", body: "字".repeat(5000) }] });
   const [, beforeFold, reloaded] = model.requests.slice(4).map(entry => entry.request);
+  assert.doesNotMatch(model.requests[4].request.messages.map(wireText).join("\n"), /旧版动态正文|临时分句规则/);
   const resultText = (request, id) => wireText(request.messages.find(message => message.tool_call_id === id));
   const firstBody = resultText(beforeFold, "before-fold");
   assert.match(firstBody, /skill_budget_exhausted/);
@@ -3622,7 +3741,7 @@ test("writable chat shares one budget while expressive guidance is limited to co
     assert.deepEqual(caps(), ["unlimited", 256, 600000], text);
     assert.equal(chat.syncState().lastTurnOutcome.activity.budget.inputTokens, input);
     const { messages, tools } = model.requests.at(-1).request;
-    const prompt = currentContext(messages);
+    const prompt = currentDirectives(messages);
     assert.match(prompt, /实际音符.*乐句.*意图.*重复.*留白/);
     assert.match(prompt, /music_revise.*velocity_curve.*groove_shift.*strum.*cc_envelope/);
     assert.match(wireText(messages[0]), /批内.*修订.*不要沿用.*expected_revision/);
@@ -3640,7 +3759,7 @@ test("writable chat shares one budget while expressive guidance is limited to co
   ]) {
     await ask(text, options);
     assert.deepEqual(caps(), options?.readOnly ? [180000, 256, 180000] : ["unlimited", 256, 600000], text);
-    assert.doesNotMatch(currentContext(model.requests.at(-1).request.messages), /实际音符.*乐句|velocity_curve|Return 混响|全曲空间核对/);
+    assert.doesNotMatch(currentDirectives(model.requests.at(-1).request.messages), /实际音符.*乐句|velocity_curve|Return 混响|全曲空间核对/);
   }
   input = 180001;
   await ask("检查声像");
@@ -4178,9 +4297,9 @@ test("composition freezes the wire prefix across writes and conflicts until the 
   assert.equal(receipts[4].project_state.invariants, "anchor-8");
   assert.equal(receipts[5].project_state.invariants, "anchor-9");
   await chat.prompt("继续写副歌", model.config, () => {});
-  const fresh = model.requests.at(-1).request.messages.map(wireText).find(s => s.startsWith("当前工程状态"));
+  const fresh = currentSnapshot(model.requests.at(-1).request.messages);
   assert.equal(JSON.parse(fresh.split("\n")[1]).revision, 9);
-  assert.match(fresh, /anchor-9/);
+  assert.match(currentDirectives(model.requests.at(-1).request.messages), /anchor-9/);
 });
 
 test("80% of cumulative input adds one outbound save reminder only to writable composition", async t => {
@@ -4967,7 +5086,7 @@ test("desktop batch receipts direct catalog lookups to search and preserve searc
   assert.equal(steps[1].fallback, false);
 });
 
-test("applied mix is dynamic context only, with a byte-identical frozen prefix and no new user message", async () => {
+test("applied_mix stays in the current user tail with a byte-identical frozen prefix", async () => {
   const history = [user("原来的要求"), assistant(block("已完成"))];
   const frozen = Buffer.from(JSON.stringify(history));
   const base = await flashStream(history);
@@ -4980,6 +5099,8 @@ test("applied mix is dynamic context only, with a byte-identical frozen prefix a
   assert.ok(index >= history.length);
   assert.deepEqual(Buffer.from(JSON.stringify(a.slice(0, index))), Buffer.from(JSON.stringify(b.slice(0, index))));
   assert.deepEqual(a.map(m => m.role), b.map(m => m.role));
+  assert.equal(index, b.length - 1);
+  assert.match(wireText(b[index]), /^继续编曲\n\n本轮指令/);
   assert.deepEqual(a.slice(index + 1), b.slice(index + 1));
   assert.match(wireText(b[index]), /钢琴靠前.*钢琴音量提高.*integrated_lufs/);
   assert.deepEqual(Buffer.from(JSON.stringify(history)), frozen);

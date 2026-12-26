@@ -152,7 +152,7 @@ test("restore guards revisions, candidates and protection failure, then restores
   assert.deepEqual(restored.project.timeline, live.timeline);
 });
 
-test("chat preserves manual edits, archives once per turn, and restore refreshes only dynamic context", async t => {
+test("version history preserves manual edits and restore refreshes the live snapshot with stable replay", async t => {
   const { task, track, root } = await fixture(t);
   const { requests, config } = await model(t, [["music_mix", { action: "update", track_id: track, volume_db: -9 }]]);
   const turnId = randomUUID();
@@ -168,6 +168,8 @@ test("chat preserves manual edits, archives once per turn, and restore refreshes
   const ask = () => task.chat("现在工程里有什么？", config, () => {});
   await ask();
   const system = requests.at(-1).messages[0];
+  const isSnapshot = text => text.startsWith("工程快照（来自编辑器）");
+  const priorSnapshots = requests.at(-1).messages.map(wireText).filter(isSnapshot);
   const history = path.join(root, "desktop-chat.json");
   const prefix = await fs.readFile(history);
   const { project } = await task.restoreVersion(items[1].id, items[0].revision);
@@ -175,9 +177,11 @@ test("chat preserves manual edits, archives once per turn, and restore refreshes
   assert.equal(project.tracks[0].mix.volume_db, before.tracks[0].mix.volume_db);
   await ask();
   assert.deepEqual(requests.at(-1).messages[0], system);
-  const context = requests.at(-1).messages.map(wireText).findLast(text => text.startsWith("当前工程状态"));
-  assert.equal(JSON.parse(context.split("\n")[1]).revision, project.revision);
-  assert.ok(context.includes(items[1].id));
+  const messages = requests.at(-1).messages.map(wireText);
+  const snapshots = messages.filter(isSnapshot);
+  assert.deepEqual(snapshots.slice(0, -1), priorSnapshots);
+  assert.equal(JSON.parse(snapshots.at(-1).split("\n")[1]).revision, project.revision);
+  assert.ok(messages.at(-1).includes(items[1].id));
   assert.equal((await task.listVersions()).total, 4);
 });
 

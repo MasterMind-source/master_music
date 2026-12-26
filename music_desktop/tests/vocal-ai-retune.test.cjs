@@ -98,7 +98,8 @@ async function localModel(t) {
     assert.ok(first, "the worker supplied a system prompt");
     return {
       turnId, systemPrompt: wireText(first),
-      context: turn.requests[0].messages.map(wireText).find(text => text.startsWith("当前工程状态")),
+      context: turn.requests[0].messages.map(wireText).findLast(text => text.includes("\n\n本轮指令（来自编辑器）")),
+      prefix: turn.requests[0].messages.slice(0, -1).map(wireText),
       result: (index, error) => toolResult(turn.requests[index + 1], turn.steps[index].id, error),
     };
   };
@@ -193,7 +194,7 @@ test("vocal guidance preserves all 20 official skill hashes and the 2055-byte ca
   assert.equal(sha256(catalog.context), "33b67731b03d796844699c4ad54b1a21c652a38ea552d4e6eadd1942be3d473b");
 });
 
-test("the unified vocal workspace entry injects VOCAL_GUIDANCE into the worker's model request",
+test("the unified vocal retune entry keeps VOCAL_GUIDANCE in the active user tail",
   { timeout: 60_000 }, async t => {
   const { vocalRetuneOption } = await import("../src/composer-options.ts");
   const { vocalRetuneDraft } = await import("../src/workspace-task.ts");
@@ -215,9 +216,11 @@ test("the unified vocal workspace entry injects VOCAL_GUIDANCE into the worker's
   const selected = await chat(task, draft.draft, { vocalTask: draft.vocalTask });
   assert.equal(selected.systemPrompt, neutral.systemPrompt);
   assert.ok(selected.context.includes(VOCAL_GUIDANCE));
+  assert.ok(selected.context.startsWith(text + "\n\n本轮指令"));
   const inferred = await chat(task, "请修正人声音准。", {});
   assert.equal(inferred.systemPrompt, neutral.systemPrompt);
   assert.ok(inferred.context.includes(VOCAL_GUIDANCE));
+  assert.ok(inferred.prefix.every(message => !message.includes(VOCAL_GUIDANCE)));
   assert.ok(!inferred.context.includes(VOCAL_MIX_GUIDANCE));
 });
 
