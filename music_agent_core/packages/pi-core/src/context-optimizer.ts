@@ -206,6 +206,7 @@ function compactBatchPayload(payload: Record<string, unknown>): Record<string, u
       index: step?.index ?? idx,
       status: resp.status ?? (resp.error_code ? "failed" : "succeeded"),
     };
+    if (resp.report_kind === "midi_event_page") return compactMidiEventPage({ ...out, ...resp });
     if (Array.isArray(resp.steps) && resp.steps.some(s => s?.response)) return { ...out, ...compactBatchPayload(resp) };
     if (resp.mode === "form_audit") return { ...out, ...resp };
     if (isMidiWrite(String(resp.op ?? step?.op), resp.action ?? step?.action) || resp.written_range || resp.effective_range ||
@@ -715,9 +716,80 @@ function compactVocalPayload(tool: string, body: Record<string, unknown>): Recor
   }
 }
 
+const MIDI_EVENT_PAGE_BYTES = 24 * 1024;
+
+type MidiEventCursor = Record<string, unknown> & { offset: number };
+export type MidiEventPageProjection =
+  | { ok: true; payload: Record<string, unknown> & {
+      page: MidiEventCursor & { next_offset: number | null; has_more: boolean };
+      events: Record<string, unknown>[];
+    } }
+  | { ok: false; error_code: "invalid_midi_event_page" | "midi_event_page_unaccommodatable" };
+
+/** Fit a contiguous page prefix in the final JSON. The raw MCP receipt is left intact. */
+export function projectMidiEventPage(
+  payload: Record<string, unknown>,
+  byteLimit = MIDI_EVENT_PAGE_BYTES,
+): MidiEventPageProjection {
+  const page = payload.page as MidiEventCursor | undefined;
+  if (!Array.isArray(payload.events) || !page || !Number.isSafeInteger(page.offset) || page.offset < 0 ||
+      payload.events.some(event => !event || typeof event !== "object" || Array.isArray(event))) {
+    return { ok: false, error_code: "invalid_midi_event_page" };
+  }
+  const events = (payload.events as Record<string, unknown>[])
+    .filter(event => !Object.hasOwn(event, "omitted_count"))
+    .map(event => {
+      if (event.channel !== 0) return event;
+      const { channel: _defaultChannel, ...rest } = event;
+      return rest;
+    });
+  const end = page.offset + events.length;
+  // Older compacted pages may have a cursor for events the model never saw.
+  const hasRemaining = typeof page.total === "number" ? end < page.total
+    : typeof page.next_offset === "number" && page.next_offset > page.offset;
+  const unaccommodatable = { ok: false, error_code: "midi_event_page_unaccommodatable" } as const;
+  if (!events.length && hasRemaining) return unaccommodatable;
+
+  const candidate = (count: number) => {
+    const hasMore = count < events.length || hasRemaining;
+    return { ...payload, page: { ...page, has_more: hasMore,
+      next_offset: hasMore ? page.offset + count : null,
+    }, events: events.slice(0, count) };
+  };
+  const fits = (projected: object) => Buffer.byteLength(JSON.stringify(projected), "utf8") <= byteLimit;
+  const full = candidate(events.length);
+  if (fits(full)) return { ok: true, payload: full };
+
+  // Evaluate the full page separately because the terminal cursor can be null.
+  // Among proper prefixes the serialized length grows monotonically.
+  let best: MidiEventPageProjection = unaccommodatable;
+  let low = 1;
+  let high = events.length - 1;
+  while (low <= high) {
+    const count = Math.floor((low + high) / 2);
+    const projected = candidate(count);
+    if (fits(projected)) {
+      best = { ok: true, payload: projected };
+      low = count + 1;
+    } else {
+      high = count - 1;
+    }
+  }
+  return best;
+}
+
+function compactMidiEventPage(payload: Record<string, unknown>): Record<string, unknown> {
+  const projected = projectMidiEventPage(redactSecretsAndHostPaths(payload) as Record<string, unknown>);
+  return projected.ok ? projected.payload : {
+    ...pickDefined(payload, ["index"]),
+    report_kind: "midi_event_page", status: "failed", error_code: projected.error_code,
+  };
+}
+
 /** Slim tool responses while retaining musical evidence, IDs, and error details. */
 export function compactToolPayload(toolName: string, payload: Record<string, unknown>): Record<string, unknown> {
   if (!payload || typeof payload !== "object") return {};
+  if (payload.report_kind === "midi_event_page") return compactMidiEventPage(payload);
   if (payload.vocal_receipt || payload.mode === "vocal_notes" || payload.view === "vocal_edits" || payload.preview_kind === "vocal") {
     const vocal = compactVocalPayload(toolName, payload);
     if (vocal) return redactSecretsAndHostPaths(vocal) as Record<string, unknown>;

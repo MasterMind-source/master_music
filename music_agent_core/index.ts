@@ -9,7 +9,7 @@ export {
   COMPOSITION_GUIDANCE, ARRANGEMENT_GUIDANCE, VOCAL_MIX_GUIDANCE, vocalMixGuidanceFor, VOCAL_GUIDANCE, vocalGuidanceFor,
 } from "./packages/music-domain/src/composition-guidance.ts";
 export { SECTION_REUSE_GUIDANCE } from "./packages/music-domain/src/section-planner.ts";
-export { ExecutionBudgetTracker, type ExecutionBudgetLimits } from "./packages/runtime-core/src/budget.ts";
+export { ExecutionBudgetTracker, shouldWrapUpBeforeRequest, type ExecutionBudgetLimits } from "./packages/runtime-core/src/budget.ts";
 export { RunLedger, type Correlation, type LedgerEvent } from "./packages/runtime-core/src/run-ledger.ts";
 export { digest } from "./packages/runtime-core/src/segments.ts";
 export { AudioReadingStore, type AudioReadingOverrides } from "./packages/runtime-core/src/audio-reading-store.ts";
@@ -24,7 +24,11 @@ export {
   buildFullSongContextGuidance, capabilityResultBody, createMusicToolExecutor,
   isReadOnlyMusicTool, v2ToolDescriptions, v2ToolSchemas,
 } from "./packages/pi-core/src/v2-tools-contract.ts";
-export { compactToolPayload, foldHistoricalToolMessages, historicalBatchArguments, normalizeBatchSteps } from "./packages/pi-core/src/context-optimizer.ts";
+export { v2ToolDeclarationForModel, v2VocalPatchSchemaForModel, type V2ToolSchemaEgressOptions } from "./packages/pi-core/src/v2-tool-schemas.ts";
+export {
+  compactToolPayload, foldHistoricalToolMessages, historicalBatchArguments, normalizeBatchSteps,
+  projectMidiEventPage, type MidiEventPageProjection,
+} from "./packages/pi-core/src/context-optimizer.ts";
 export { resolveModelLimits, type ModelLimits } from "./packages/pi-core/src/real-pi.ts";
 export {
   copyProjectSkills, createSkillStore, createTurnSkills, musicSkillTool, truncateSkillText, verifySkillMessages,

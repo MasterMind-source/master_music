@@ -2,6 +2,9 @@ import { DELEGATABLE_ARRANGER_STAGES } from "../../music-domain/src/music-memory
 import {
   effectIds, noiseProfileIdPattern, vocalEffectIds, vocalFxParameterDescription, vocalFxParameterSpecs,
 } from "../../../../music_integration/mix-wire.ts";
+import { modelToolDescription, modelToolSchema, modelVocalPatchSchema, type V2ToolSchemaEgressOptions } from "./v2-tool-schema-egress.ts";
+
+export type { V2ToolSchemaEgressOptions } from "./v2-tool-schema-egress.ts";
 
 export const V2_MUSIC_TOOL_NAMES = [
   "music_project",
@@ -17,6 +20,22 @@ export const V2_MUSIC_TOOL_NAMES = [
 ] as const;
 
 export type V2MusicToolName = (typeof V2_MUSIC_TOOL_NAMES)[number];
+
+/** Provider declaration only. Keep using v2ToolSchemas for local validation. */
+export function v2ToolDeclarationForModel(name: V2MusicToolName, options: V2ToolSchemaEgressOptions = {}) {
+  return {
+    name,
+    description: modelToolDescription(name, v2ToolDescriptions[name], options),
+    parameters: structuredClone(modelToolSchema(name, v2ToolSchemas[name], options)),
+  };
+}
+
+/** Disclose on a successful vocal_edits or vocal_notes read. */
+export function v2VocalPatchSchemaForModel() {
+  return structuredClone(modelVocalPatchSchema({
+    ...VOCAL_BASE, ...VOCAL_REVISE_FIELDS, track_id: VOCAL_ID, session_id: REVISE_ID, operation_id: REVISE_ID,
+  }));
+}
 
 const MIDI_UUID = { type: "string", pattern: "^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$" };
 const MIDI_HASH = { type: "string", pattern: "^[a-f0-9]{64}$" };

@@ -1,3 +1,17 @@
+const DEFAULT_INPUT_TOKEN_LIMIT = 180_000;
+
+/** Use cumulative input plus cache reads and writes, and a caller-calibrated next request estimate. */
+export function shouldWrapUpBeforeRequest(
+  spentInputTokens: number,
+  calibratedNextInputTokens: number,
+  ceiling: number | "unlimited" = DEFAULT_INPUT_TOKEN_LIMIT,
+): boolean {
+  if (ceiling === "unlimited") return false;
+  if (!Number.isSafeInteger(ceiling) || ceiling < 1 || !Number.isFinite(spentInputTokens) || spentInputTokens < 0 ||
+      !Number.isFinite(calibratedNextInputTokens) || calibratedNextInputTokens < 0) return true;
+  return spentInputTokens >= ceiling || Math.ceil(calibratedNextInputTokens) > ceiling - spentInputTokens;
+}
+
 export interface ExecutionBudgetLimits {
   readonly maxToolCallsPerRound?: number;
   readonly maxInputTokensPerRound?: number | "unlimited";
@@ -40,7 +54,7 @@ export class ExecutionBudgetTracker {
       if (value !== undefined && (!Number.isSafeInteger(value) || value < 1)) throw Error("invalid_execution_budget");
     }
     this.maxToolCalls = limits.maxToolCallsPerRound ?? 24;
-    this.maxInputTokens = limits.maxInputTokensPerRound ?? 180_000;
+    this.maxInputTokens = limits.maxInputTokensPerRound ?? DEFAULT_INPUT_TOKEN_LIMIT;
     this.maxWallClockMs = Math.max(1, limits.maxWallClockMs ?? 180_000);
     this.startedAt = now;
   }
