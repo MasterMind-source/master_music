@@ -33,7 +33,7 @@ import {
 import {
   verifySkillMessages, AUDIO_READING_GUIDANCE, COMPOSITION_GUIDANCE, ARRANGEMENT_GUIDANCE,
   SECTION_REUSE_GUIDANCE, prepareMixArguments, VOCAL_GUIDANCE, vocalGuidanceFor, vocalMixGuidanceFor,
-  ExecutionBudgetTracker, v2VocalPatchSchemaForModel,
+  ExecutionBudgetTracker, openAIStreamUsage, v2VocalPatchSchemaForModel,
 } from "../../music_agent_core/index.ts";
 import { compactHistory, emergencyToolGroups, emergencyToolResults, foldOlderTurns, projectOldTurns, taskTool } from "./context-optimizer.ts";
 import { modelThinking } from "./composer-options.ts";
@@ -472,6 +472,7 @@ function modelSummary(adapter, model, source, options, startMeter, calibration) 
         maxRetries: 0,
         maxTokens,
         onPayload: meter.onPayload,
+        onProviderStreamEvent: meter.onProviderStreamEvent,
       });
       for await (const event of stream) {
         signal.throwIfAborted();
@@ -548,7 +549,7 @@ export function createRequestStream(
     send({ type: "cache-prediction-reset" });
   }
 
-  function usageMeter(requestNumber, attempt, prediction, onPayload) {
+  function usageMeter(requestNumber, attempt, prediction, { onPayload, onProviderStreamEvent } = {}) {
     const { raw: predictedRaw, miss: predictedMiss, wrapUp } = prediction;
     let sent = false, terminal = false, latest, pendingAbort;
     let previous = inputBreakdown();
@@ -582,6 +583,11 @@ export function createRequestStream(
       return { input, output, cacheRead, cacheWrite, reasoning,
         cacheBreakdownReliable: value.cacheBreakdownReliable !== false && cacheRead > 0 };
     }
+    function observePartial(usage) {
+      if (!usage || terminal || pendingAbort || JSON.stringify(usage) === JSON.stringify(latest)) return;
+      latest = usage;
+      record({ state: "measured", terminal: false, usage });
+    }
     function settle(value, rejected = false) {
       if (terminal || pendingAbort) return;
       const usage = latest = measured(value) ?? latest;
@@ -605,10 +611,11 @@ export function createRequestStream(
         if (event.type === "done" || event.type === "error") {
           stopReason = event.reason === "length" || event.message?.stopReason === "length" ? "length" : assistant?.stopReason ?? event.reason;
           latest = usage ?? latest;
-        } else if (usage && JSON.stringify(usage) !== JSON.stringify(latest)) {
-          latest = usage;
-          record({ state: "measured", terminal: false, usage });
-        }
+        } else observePartial(usage);
+      },
+      onProviderStreamEvent(event, selected) {
+        observePartial(measured(openAIStreamUsage(event, selected.api)));
+        return onProviderStreamEvent?.(event, selected);
       },
       async onPayload(payload, selected) {
         const replacement = await onPayload?.(payload, selected);
@@ -888,7 +895,8 @@ export function createRequestStream(
                 return await modelSummary(adapter, model, source, { ...options, signal }, estimate => {
                   const prediction = budget.prepareRequest(estimate, calibration);
                   wrapUpPending ||= prediction.wrapUp;
-                  return usageMeter(++requestCount, 1, { ...prediction, wrapUp: false });
+                  return usageMeter(++requestCount, 1, { ...prediction, wrapUp: false },
+                    { onProviderStreamEvent: options.onProviderStreamEvent });
                 }, calibration);
               } finally {
                 resetCachePrediction();
@@ -993,12 +1001,10 @@ export function createRequestStream(
         let receivedEvent = false;
         recordPhase("request_sent");
         const controller = new AbortController();
-        const signal = options.signal
-          ? AbortSignal.any([options.signal, controller.signal])
-          : controller.signal;
+        const signal = AbortSignal.any([controller.signal, budget.signal, ...(options.signal ? [options.signal] : [])]);
         let response;
         let iterator;
-        const meter = usageMeter(requestNumber, attempt, { ...prediction, wrapUp: !!wrapUp && !wrapUpSent }, options.onPayload);
+        const meter = usageMeter(requestNumber, attempt, { ...prediction, wrapUp: !!wrapUp && !wrapUpSent }, options);
         wrapUpSent ||= !!wrapUp;
         lastUsage = undefined;
         const mark = (stage, metrics = {}) => {
@@ -1023,6 +1029,7 @@ export function createRequestStream(
                 maxRetries: 0,
                 signal,
                 onPayload: meter.onPayload,
+                onProviderStreamEvent: meter.onProviderStreamEvent,
                 fetch: async (input, init) => {
                   signal.throwIfAborted();
                   meter.sent();
@@ -1048,7 +1055,7 @@ export function createRequestStream(
             controller,
             firstResponseMs,
             "model_ttfb_timeout",
-            options.signal,
+            signal,
           );
           iterator = stream[Symbol.asyncIterator]();
           for (;;) {
@@ -1056,7 +1063,7 @@ export function createRequestStream(
             const code = idleBy === undefined ? "model_ttfb_timeout" : "model_idle_timeout";
             const remaining = until - performance.now();
             if (remaining <= 0) throw Error(code);
-            const next = await withDeadline(() => iterator.next(), controller, remaining, code, options.signal);
+            const next = await withDeadline(() => iterator.next(), controller, remaining, code, signal);
             if (next.done) throw Error("premature stream close");
             const event = next.value;
             lastUsage = event.message?.usage ?? event.error?.usage ?? event.partial?.usage ?? lastUsage;
@@ -1085,7 +1092,7 @@ export function createRequestStream(
                 controller,
                 idleMs,
                 "model_idle_timeout",
-                options.signal,
+                signal,
               );
               lastUsage = result.usage ?? lastUsage;
               meter.observe(event, result);

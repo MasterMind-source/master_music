@@ -2,6 +2,7 @@ import { technicalAuditFlags } from "../../music-domain/src/section-planner.ts";
 import { readVocalReceipt } from "../../music-domain/src/music-memory.ts";
 import { redactAudioReading } from "../../runtime-core/src/audio-reference.ts";
 import { redactSecretsAndHostPaths } from "../../runtime-core/src/security.ts";
+import { hasScoreResult } from "./score-budget.ts";
 
 // Structural Pi/host transcript subset. The host supplies domain policy because
 // both tool-read-policy and memory-sync depend on normalizeBatchSteps here.
@@ -1016,6 +1017,17 @@ export const emptyUsage = () => ({
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 });
 
+// The SDK uses the last nonzero assistant usage as a measurement of the
+// entire prefix. Even an unchanged final reply can describe the old history.
+export function invalidateRebuiltUsage<T extends CoreContextMessage>(
+  original: readonly CoreContextMessage[], projected: T[], activeLength = 0,
+): T[] {
+  const end = projected.length - activeLength;
+  if (original.length === projected.length && projected.every((message, i) => message === original[i])) return projected;
+  return projected.map((message, index) => index < end && message.role === "assistant" && message.usage
+    ? { ...message, usage: emptyUsage() } : message);
+}
+
 function readableThinking(part: Record<string, unknown>): boolean {
   // Completions uses the field name itself as a replay marker. Any other
   // provider metadata may be required for signed replay.
@@ -1327,7 +1339,10 @@ export interface CompletedTurnProjection extends FoldResult {
 export function projectCompletedToolTurns(
   messages: readonly CoreContextMessage[], policy: HistoryPolicy = {},
 ): CompletedTurnProjection {
-  return projectCompletedTurns(messages, planHistoryProjection(messages, policy), policy.isReadOnly);
+  const plan = planHistoryProjection(messages, policy);
+  const result = projectCompletedTurns(messages, plan, policy.isReadOnly);
+  const active = policy.activeTurn === false ? undefined : plan.turns.at(-1);
+  return { ...result, messages: invalidateRebuiltUsage(messages, result.messages, active ? active.end - active.start : 0) };
 }
 
 function projectCompletedTurns(
@@ -1427,7 +1442,7 @@ function stripThinking<T extends CoreContextMessage>(message: T, defaultApi?: st
 export function projectTurnReasoning<T extends CoreContextMessage>(turn: T[], defaultApi?: string, policy: HistoryPolicy = {}): T[] {
   const api = defaultApi ?? policy.defaultApi;
   if (policy.activeTurn || (policy.minKeep ?? 0) > 0 || !closedToolTurn(turn, { ...policy, defaultApi: api })) return turn;
-  return turn.flatMap(message => stripThinking(message, api));
+  return invalidateRebuiltUsage(turn, turn.flatMap(message => stripThinking(message, api)));
 }
 
 function summarizeToolText(toolName: string, rawText: string, maxChars: number): string {
@@ -1502,7 +1517,10 @@ function projectHistory(messages: readonly CoreContextMessage[], options: FoldOp
       // execution indexes. A recent or protected sibling pins the entire group.
       if (group.calls.some(call => {
         const { name, resultIndex, readOnly, body } = call;
+        // Leave score groups intact for the dedicated page budget, including
+        // reads with an inferred revision that cannot be deduplicated.
         return confirmedRead(call) || turn.start + resultIndex >= cutoff ||
+          hasScoreResult(messages[turn.start + resultIndex]!) ||
           name === "music_program" || name === "music_batch" || name === "music_skill" ||
           (readOnly && scope?.revision !== undefined && index >= recentStart &&
             body.revision === scope.revision && (scope.sessionId === undefined || body.session_id === scope.sessionId));
@@ -1563,7 +1581,9 @@ function projectHistory(messages: readonly CoreContextMessage[], options: FoldOp
 
   const projected = reasoning.size
     ? out.flatMap((message, index) => reasoning.has(index) ? stripThinking(message, options.defaultApi) : [message]) : out;
-  return { messages: projected, foldedCount, savedChars };
+  const active = options.activeTurn === false ? undefined : turns.at(-1);
+  return { messages: invalidateRebuiltUsage(messages, projected, active ? active.end - active.start : 0),
+    foldedCount, savedChars };
 }
 
 /**

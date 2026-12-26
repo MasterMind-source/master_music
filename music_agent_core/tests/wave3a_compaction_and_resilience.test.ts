@@ -7,7 +7,7 @@ import { ExecutionBudgetTracker, type ExecutionBudgetLimits } from "../packages/
 import { RuntimeEngine } from "../packages/runtime-core/src/runtime.ts";
 import { buildContextWithSystemHook, buildSessionBeforeCompactHook, compactPiToolReceipt, createAutoFallbackController, getFallbackTarget } from "../packages/pi-core/src/pi-session-bridge.ts";
 import { createRealPiSession, meterPiRequests } from "../packages/pi-core/src/real-pi.ts";
-import { emergencyFoldToolMessages, foldHistoricalToolMessages, planHistoryProjection, projectCompletedToolTurns } from "../packages/pi-core/src/context-optimizer.ts";
+import { emergencyFoldToolMessages, emptyUsage, foldHistoricalToolMessages, planHistoryProjection, projectCompletedToolTurns } from "../packages/pi-core/src/context-optimizer.ts";
 import { formatTraceOutput } from "../packages/pi-core/src/slash-commands.ts";
 import { createMusicToolExecutor } from "../packages/pi-core/src/tool-executor.ts";
 import { configureIsolatedPiEnvironment } from "../scripts/isolated-pi-env.ts";
@@ -136,8 +136,41 @@ test("Pi egress drops only completed readable Completions thinking before foldin
     input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
   });
-  assert.deepEqual(wire.slice(5, -1), [...preserved, ...active]);
+  assert.deepEqual(wire.slice(5, -1), [
+    ...preserved.map(message => message.role === "assistant" ? { ...message, usage: emptyUsage() } : message),
+    ...active,
+  ]);
   assert.deepEqual(messages, original);
+});
+
+test("Pi rebuilds SDK output headroom after stubbing an earlier MIDI call", async () => {
+  const { clampMaxTokensToContext } = await import(
+    new URL("../build/pi-v1.7.0/packages/ai/dist/api/simple-options.js", import.meta.url).href);
+  const model = { api: "openai-completions", contextWindow: 16_384, maxTokens: 4096 };
+  const hook = buildContextWithSystemHook({ instruction: "Music", memory: new MusicInvariantsMemory() });
+  const usage = { ...emptyUsage(), input: 15_000, output: 500, totalTokens: 15_500 };
+  const messages = [
+    { role: "system", content: "Music", timestamp: 0 },
+    { role: "user", content: "Arrange", timestamp: 1 },
+    { role: "assistant", stopReason: "toolUse", usage, timestamp: 2, content: [
+      { type: "toolCall", name: "music_arrange", id: "lead", arguments: {
+        action: "edit_midi", track_id: "lead", notes: Array(120).fill({ pitch: 60, start: 1, length: 2 }),
+      } },
+    ] },
+    { role: "toolResult", toolName: "music_arrange", toolCallId: "lead", timestamp: 3,
+      content: JSON.stringify({ status: "succeeded", revision: 5 }) },
+    { role: "assistant", stopReason: "stop", usage, timestamp: 4, content: [{ type: "text", text: "Lead added" }] },
+    { role: "user", content: "Continue", timestamp: 5 },
+  ];
+  const audit = structuredClone(messages);
+  const wire = await hook({ messages }, { model });
+  assert.equal(wire.messages[2].content[0].arguments.historical_summary, true);
+  assert.deepEqual(wire.messages[2].usage, emptyUsage());
+  assert.deepEqual(wire.messages[4].usage, emptyUsage());
+  const stale = wire.messages.map((message, i) => i === 4 ? { ...message, usage } : message);
+  assert.equal(clampMaxTokensToContext(model, { messages: stale }, model.maxTokens), 1);
+  assert.equal(clampMaxTokensToContext(model, wire, model.maxTokens), 4096);
+  assert.deepEqual(messages, audit);
 });
 
 test("Pi protects current and recent same-revision readbacks within the configured history window", async () => {
@@ -203,12 +236,13 @@ test("ordinary and emergency folding reject the entire parallel group on any fai
     content: JSON.stringify(body), details: body, structuredContent: body });
   const user = { role: "user", content: "Keep tempo 90" };
   const calls = { role: "assistant", content: [call("a"), call("b")] };
-  const done = { role: "assistant", content: "Verse in D", stopReason: "stop" };
+  const done = { role: "assistant", content: "Verse in D", stopReason: "stop", usage: { totalTokens: 12_500 } };
   const good = [user, calls, result("b"), result("a"), done];
   const opts = { activeTurn: false, minKeep: 0, keepRecentToolTurns: 0 };
   for (const fold of [foldHistoricalToolMessages, emergencyFoldToolMessages]) {
     const safe = fold(good, opts);
     assert.equal(safe.foldedCount, 2);
+    assert.deepEqual(safe.messages[4].usage, emptyUsage());
     if (fold === emergencyFoldToolMessages) assert.equal(safe.messages[1], calls);
     assert.deepEqual(fold(good, { ...opts, keepRecentToolTurns: 1 }).messages, good);
     assert.deepEqual(fold(good, { ...opts, minKeep: 1 }).messages, good);
@@ -515,6 +549,23 @@ test("Independent Pi input budget at the provider boundary", async t => {
     assert.equal(probe.budget?.settledMissInputTokens, probe.budget?.rawInputTokens);
   });
 
+  await t.test("estimates input when completion output accompanies zero prompt tokens", async subtest => {
+    const { requests, probe } = await run(subtest, [{ input: 0, provisional: 0 }]);
+    assert.equal(probe.lastErrorMessage, undefined);
+    assert.equal(probe.output_tokens, 16);
+    assert.equal(requests.length, 1);
+    const predicted = Math.ceil(Buffer.byteLength(requests[0]!) / 4);
+    assert.ok(predicted > 0);
+    assert.equal(probe.budget?.rawInputTokens, predicted);
+    assert.equal(probe.budget?.settledMissInputTokens, predicted);
+  });
+
+  await t.test("a zero placeholder does not overwrite a positive usage-only chunk", async subtest => {
+    const { probe } = await run(subtest, [{ input: 0, provisional: 321 }]);
+    assert.equal(probe.budget?.rawInputTokens, 321);
+    assert.equal(probe.budget?.settledMissInputTokens, 321);
+  });
+
 });
 
 test("Pi hook projects cumulative writes and folds only equivalent confirmed exploration receipts", async () => {
@@ -545,6 +596,11 @@ test("Pi hook projects cumulative writes and folds only equivalent confirmed exp
   const second = reads("read-two", { confirmed: true });
   const changed = reads("different-lock", { confirmed: true, lock: "verse" });
   const withoutConfirmation = reads("unconfirmed");
+  const later = { ...done, usage: { totalTokens: 15_000 } };
+  for (const [next, expected] of [[second, emptyUsage()], [changed, later.usage]] as const) {
+    const { messages } = await hook({ messages: [...first, ...next.slice(0, -1), later, user("Continue")] });
+    assert.deepEqual(messages.at(-3).usage, expected);
+  }
   const failed = { ...writes[3], isError: true };
   const active = [user("Continue"), frame(write("pending"))];
   const history = [...writes, ...first, ...second, ...changed, ...withoutConfirmation,
@@ -566,11 +622,13 @@ test("Pi hook projects cumulative writes and folds only equivalent confirmed exp
 test("Pi compaction archives whole safe turns and checkpoints only sanitized formal assistant text", () => {
   const memory = new MusicInvariantsMemory();
   const user = { role: "user", content: "Keep the intro intact" };
+  const hostPath = ["", "home", "example", "private"].join("/");
+  const mockKey = "sk" + "-abcdefghijklmnop";
   const formal = { role: "assistant", stopReason: "stop", reasoning_content: "HIDDEN_TOP_LEVEL",
     content: [
       { type: "thinking", thinking: "HIDDEN_THINKING" },
       { type: "reasoning_content", text: "HIDDEN_REASONING_BLOCK" },
-      { type: "text", text: "Decision: strings enter at bar 17. /home/example/private api_key=sk-abcdefghijklmnop\n```js\nSKIP_CODE\n```\n" +
+      { type: "text", text: `Decision: strings enter at bar 17. ${hostPath} api_key=${mockKey}` + "\n```js\nSKIP_CODE\n```\n" +
         "x".repeat(540) + "OVER_BOUND", reasoning_content: "HIDDEN_TEXT_PROPERTY" },
     ] };
   const intermediate = { role: "assistant", stopReason: "toolUse", content: [{ type: "text", text: "INTERMEDIATE" },

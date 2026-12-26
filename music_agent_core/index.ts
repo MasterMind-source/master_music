@@ -40,7 +40,7 @@ export {
 export {
   budgetActiveScoreMessages, budgetScoreMessages, detachScores, hasScoreResult, newerScore, scoreMetadata,
 } from "./packages/pi-core/src/score-budget.ts";
-export { resolveModelLimits, type ModelLimits } from "./packages/pi-core/src/real-pi.ts";
+export { openAIStreamUsage, resolveModelLimits, type ModelLimits } from "./packages/pi-core/src/real-pi.ts";
 export {
   copyProjectSkills, createSkillStore, createTurnSkills, musicSkillTool, truncateSkillText, verifySkillMessages,
   type ReferenceSkillGrant, type TurnReferenceSkills,

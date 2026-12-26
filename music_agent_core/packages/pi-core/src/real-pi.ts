@@ -142,6 +142,21 @@ function measuredUsage(usage?: ProviderInputUsage): ProviderInputUsage | undefin
       (usage.input || usage.cacheRead || usage.cacheWrite)) return usage;
 }
 
+// Usage-only chunks need not produce any normalized text or tool event. A zero
+// placeholder must neither erase a positive sample nor suppress estimation.
+export function openAIStreamUsage(event: any, api: string): ProviderInputUsage | undefined {
+  const responses = api === "openai-responses";
+  if (!responses && api !== "openai-completions") return;
+  const usage = responses ? event?.response?.usage : event?.usage ?? event?.choices?.[0]?.usage;
+  const raw = responses ? usage?.input_tokens : usage?.prompt_tokens;
+  if (!Number.isSafeInteger(raw) || raw <= 0) return;
+  const details = responses ? usage.input_tokens_details : usage.prompt_tokens_details;
+  const cacheRead = details?.cached_tokens ?? usage.prompt_cache_hit_tokens ?? usage.cached_tokens ?? 0;
+  const cacheWrite = details?.cache_write_tokens ?? 0;
+  return { input: Math.max(0, raw - cacheRead - cacheWrite), cacheRead, cacheWrite,
+    output: responses ? usage.output_tokens : usage.completion_tokens };
+}
+
 /** Adapt Pi's provider stream and its outer retry lifecycle to the same turn tracker. */
 export function meterPiRequests(modelRuntime: any, budget: ExecutionBudgetTracker, limits?: ExecutionBudgetLimits) {
   let active = false;
@@ -242,19 +257,7 @@ export function meterPiRequests(modelRuntime: any, budget: ExecutionBudgetTracke
         await options.onResponse?.(response, selected);
       },
       async onProviderStreamEvent(event: any, selected: any) {
-        // OpenAI streams can update input usage without emitting a text or tool delta.
-        const responses = selected.api === "openai-responses";
-        if (responses || selected.api === "openai-completions") {
-          const usage = responses ? event?.response?.usage : event?.usage ?? event?.choices?.[0]?.usage;
-          const raw = responses ? usage?.input_tokens : usage?.prompt_tokens;
-          if (Number.isSafeInteger(raw) && raw >= 0) {
-            const details = responses ? usage.input_tokens_details : usage.prompt_tokens_details;
-            const cacheRead = details?.cached_tokens ?? usage.prompt_cache_hit_tokens ?? usage.cached_tokens ?? 0;
-            const cacheWrite = details?.cache_write_tokens ?? 0;
-            observePartial({ input: Math.max(0, raw - cacheRead - cacheWrite), cacheRead, cacheWrite,
-              output: responses ? usage.output_tokens : usage.completion_tokens });
-          }
-        }
+        observePartial(openAIStreamUsage(event, selected.api));
         await options.onProviderStreamEvent?.(event, selected);
       },
     });

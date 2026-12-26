@@ -3,7 +3,7 @@ import { createSkillStore, createTurnSkills, musicSkillTool } from "./skills.ts"
 import type { MusicInvariantsMemory } from "../../music-domain/src/music-memory.ts";
 import type { RuntimeEngine } from "../../runtime-core/src/runtime.ts";
 import { buildCacheStableContext, compactToolPayload, extractMessageText, isSyntheticContextMessage,
-  opaqueReplay, planHistoryProjection, toolReadbackBody, unsafeReceipt, type CacheStableContextResult,
+  invalidateRebuiltUsage, opaqueReplay, planHistoryProjection, toolReadbackBody, unsafeReceipt, type CacheStableContextResult,
   type CoreContextMessage, type FoldOptions } from "./context-optimizer.ts";
 import type { CapabilityResponse } from "../../integration-port/src/index.ts";
 import { redactAudioReading } from "../../runtime-core/src/audio-reference.ts";
@@ -238,9 +238,13 @@ export function buildContextWithSystemHook(options: MusicContextOptions) {
       (message.structuredContent === undefined || !unsafeReceipt(message.structuredContent, needsRecovery));
     const budgeted = budgetActiveScoreMessages(active.filter(scoreEligible));
     let scoreIndex = 0;
-    const context = { ...projected, messages: [...prefix, ...projected.messages.slice(archiveEnd, activeStart),
-      ...active.map(message => scoreEligible(message) ? budgeted[scoreIndex++]! : message)]
-      .map(message => message === checkpoint ? previousCheckpoint : message) };
+    const history = [...prefix, ...projected.messages.slice(archiveEnd, activeStart)]
+      .map(message => message === checkpoint ? previousCheckpoint : message);
+    const current = active.map(message => scoreEligible(message) ? budgeted[scoreIndex++]! : message);
+    const context = { ...projected, messages: [
+      ...invalidateRebuiltUsage(projected.messages.slice(0, activeStart), history),
+      ...invalidateRebuiltUsage(active, current),
+    ] };
     options.skills?.updateVisibility(context.messages);
     options.onOptimized?.(context);
     const contextWindow = ctx?.model?.contextWindow ?? 0;

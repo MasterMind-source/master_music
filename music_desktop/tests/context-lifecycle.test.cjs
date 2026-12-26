@@ -4047,6 +4047,46 @@ test("Desktop budget aborts provisional raw overage and settles reclassified mis
   }
 });
 
+test("Desktop SDK checks usage-only SSE chunks before chat, mix tools and summary completion", async () => {
+  const history = [user("保留开头意图"), assistant(block("旧".repeat(82000))), ...historyTurns(1)];
+  for (const mode of ["chat", "mix", "summary", "provisional miss"]) {
+    const summary = mode === "summary";
+    const allow = mode === "provisional miss";
+    const task = mode === "chat" ? { budgetLimits: { rawCap: 2_000_000 } }
+      : summary ? { readOnly: true } : { mixOnly: true };
+    const { wrapped, request, packets } = await flashStream(summary ? history : [], undefined, undefined, undefined, task);
+    const provisional = { choices: [], usage: { prompt_tokens: allow ? 200_000 : 2_000_001 } };
+    const delta = summary ? { content: "摘要" } : { tool_calls: [{ index: 0, id: "mix", type: "function",
+      function: { name: "music_mix", arguments: "{}" } }] };
+    const terminal = { choices: [{ index: 0, delta, finish_reason: summary ? "stop" : "tool_calls" }],
+      usage: { prompt_tokens: 25, completion_tokens: 4 } };
+    let signal;
+    const result = await request((_, init) => {
+      signal = init.signal;
+      assert.equal(JSON.parse(init.body).max_tokens === 1000, summary);
+      const data = [provisional, terminal].map(chunk => "data: " + JSON.stringify(chunk) + "\n\n").join("");
+      return new Response(data + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
+    });
+    assert.equal(packets.length, 1, mode);
+    const { usage, failure, compaction } = wrapped.terminal();
+    if (allow) {
+      assert.equal(result.stopReason, "toolUse");
+      assert.equal(usage.turnInputTokens, 25);
+      assert.equal(usage.turnSettledMissInputTokens, 25);
+      assert.doesNotThrow(() => wrapped.checkBeforeTool());
+      continue;
+    }
+    assert.equal(signal.reason.message, "input_tokens_exceeded", mode);
+    assert.equal(result.stopReason, "error", mode);
+    assert.equal(result.content.some(part => part.type === "toolCall"), false);
+    assert.equal(failure.code, "model_input_budget_exceeded");
+    assert.equal(usage.turnInputTokens, 2_000_001);
+    assert.equal(usage.turnSettledMissInputTokens, 0);
+    assert.equal(compaction, null);
+    assert.throws(() => wrapped.checkBeforeTool(), /input_tokens_exceeded/);
+  }
+});
+
 test("budget intercepts before HTTP when one wrap-up makes the exact outbound request too large", async () => {
   const baseline = await flashStream([]);
   assert.equal((await baseline.request()).stopReason, "stop");
@@ -4299,6 +4339,34 @@ test("score history folding keeps revision, window, cursor and error when an old
   const reduced = parse(shortenToolResult(history[1], 90));
   assert.equal(reduced.error_code, "partial");
   assert.deepEqual(reduced.score_ref, { revision: 3, window: score(3).window, next_page: 6 });
+});
+
+test("Desktop and Pi retain the same full page when old score revisions are unconfirmed", async () => {
+  const { buildContextWithSystemHook } = await import("../../music_agent_core/packages/pi-core/src/pi-session-bridge.ts");
+  const { MusicInvariantsMemory } = await memoryModule();
+  const { emptyUsage } = await contextManager();
+  const page = revision => ({ revision, offset: 0, next_page: 1, rows: ["x".repeat(1200)] });
+  const history = [2, 1].flatMap(revision => {
+    const id = "page-" + revision;
+    return [user("查看总谱"), assistant(call(id, "music_inspect", { view: "score_summary" })),
+      tool(id, { status: "succeeded", revision, revision_confirmed: false, score_summary: page(revision) }),
+      { ...assistant(block("查看完毕")), usage: { ...emptyUsage(), totalTokens: 125_000 } }];
+  });
+  const audit = structuredClone(history);
+  const desktop = await flashStream(history);
+  assert.equal((await desktop.request()).stopReason, "stop");
+  const hook = buildContextWithSystemHook({ instruction: "test", memory: new MusicInvariantsMemory(), keepRecentToolTurns: 0 });
+  const pi = await hook({ messages: [desktop.current[0], ...history, desktop.current[1]] });
+  const receipts = messages => messages.filter(m => m.role === "toolResult").map(m => JSON.parse(m.content[0].text));
+  const expected = receipts(desktop.packets[0]);
+  assert.deepEqual(expected[0].score_summary, page(2));
+  assert.equal(expected[1].score_ref.revision, 1);
+  assert.equal(expected[1].score_summary, undefined);
+  assert.deepEqual(receipts(pi.messages), expected);
+  for (const messages of [desktop.packets[0], pi.messages]) {
+    for (const message of messages.filter(m => m.stopReason === "stop")) assert.deepEqual(message.usage, emptyUsage());
+  }
+  assert.deepEqual(history, audit);
 });
 
 test("score pending history flush retains the latest page within the 6,144 byte storage budget", async t => {

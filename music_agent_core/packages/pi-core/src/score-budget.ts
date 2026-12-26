@@ -42,8 +42,9 @@ function toolBody(message: CoreContextMessage, includeDiagnostics = false): Body
   const text = typeof message.content === "string" ? message.content :
     Array.isArray(message.content) && message.content.length === 1 ? message.content[0]?.text : undefined;
   if (typeof text !== "string") return;
-  if (!text.includes('"score_summary"') && !text.includes('"score_ref"') &&
-      !(includeDiagnostics && text.includes('"note_diagnostics"'))) return;
+  // A view named "score_summary" alone carries no page to retain.
+  if (!/"(?:score_summary|score_ref)"\s*:/u.test(text) &&
+      !(includeDiagnostics && /"note_diagnostics"\s*:/u.test(text))) return;
   try { return JSON.parse(text); } catch { return; }
 }
 
