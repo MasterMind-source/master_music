@@ -1124,7 +1124,7 @@ test("normal mixer schema stays minimal and the other slim schemas stay static a
   assert.deepEqual(minimal, v2ToolDeclarationForModel("music_mix", { mix: "minimal" }));
   assert.equal(Buffer.byteLength(JSON.stringify(minimal.parameters)), 1341);
   const minimalBytes = Buffer.byteLength(JSON.stringify(minimal));
-  assert.ok(minimalBytes >= 1500 && minimalBytes <= 1700, minimalBytes);
+  assert.equal(minimalBytes, 1602);
   const slimmed = ["music_revise", "music_style", "music_arrange"];
   for (const name of slimmed) {
     assert.deepEqual(declaration(name), v2ToolDeclarationForModel(name));
@@ -1135,14 +1135,17 @@ test("normal mixer schema stays minimal and the other slim schemas stay static a
   assert.ok(savedBytes >= 11_000 && savedBytes <= 13_500, savedBytes);
   t.diagnostic(`Minimal mix declaration ${minimalBytes} B, revise/style/arrange save ${savedBytes} B`);
   assert.ok(mix.volume_db && mix.pan);
-  assert.ok(expanded.messages.some(m => m.tool_call_id === "discover-more"));
-  const schema = JSON.parse(wireText(expanded.messages.find(m => m.tool_call_id === "discover-more"))).tool_schemas;
+  const receipt = expanded.messages.find(m => m.tool_call_id === "discover-more");
+  assert.ok(receipt);
+  assert.doesNotMatch(wireText(receipt), /"\$(?:ref|defs)"\s*:/);
+  const schema = JSON.parse(wireText(receipt)).tool_schemas;
+  assert.deepEqual(schema.music_mix, v2ToolDeclarationForModel("music_mix", { mix: "detailed" }).parameters);
   assert.ok(mix.action.enum.includes("mix_composite"));
   assert.equal(mix.groups, undefined);
   const details = schema.music_mix.properties;
   assert.ok(details.send_automation);
   assert.ok(details.groups.items.properties.effects);
-  assert.match(details.effect.properties.params.description, /compressor/);
+  assert.match(details.parameters.description, /compressor/);
   for (const text of ["创作一首钢琴曲", "调整音量并导出分轨", "查看工程状态"]) {
     await task.chat(text, model.config, () => {});
     const request = model.requests.at(-1).request;
@@ -3813,7 +3816,7 @@ test("batch compaction keeps step indexes and fragment IDs under payload pressur
     user("latest"), assistant(block("ok"))];
   // Failed/unknown steps need the complete original evidence for recovery.
   const audit = structuredClone(turns);
-  assert.deepEqual(foldOlderTurns(turns, 1), audit);
+  assert.deepEqual(foldOlderTurns({ messages: turns }, 1), audit);
   assert.deepEqual(turns, audit);
 });
 
@@ -4641,7 +4644,7 @@ async function flashStream(messages, limits = { contextWindow: 128000, maxTokens
     packets.push(context.messages);
     return streamSimple(model, context, options);
   }, { ...task, config: { modelId: model.id, baseUrl: model.baseUrl },
-    history: { ...emptyHistory(), messages }, state: { revision: 1 }, manualEdits: [], anchors: { ...anchors, appliedMix } }, limits, streamOptions);
+    history: { ...emptyHistory(), ...task.history, messages }, state: { revision: 1 }, manualEdits: [], anchors: { ...anchors, appliedMix } }, limits, streamOptions);
   const sent = [];
   const current = [{ role: "system", content: "test", timestamp: 0 }, user("继续编曲")];
   const request = (fetch = respond) => wrapped.streamFn(model, { messages: current }, { apiKey: "fixture", fetch }).result();
@@ -5109,6 +5112,52 @@ test("B2 non-Flash checks every packet and never projects the current batch or r
   assert.equal(wrapped.terminal().failure.code, "context_length_exceeded");
   assert.equal(wrapped.terminal().failure.resume, true);
   assert.equal(wrapped.terminal().failure.retryable, false);
+});
+
+test("low output headroom folds safe historical receipts while preserving recovery and live replay", async () => {
+  const { estimateTokens } = await contextManager();
+  const success = { status: "succeeded", revision: 10, details: "x".repeat(14_000) };
+  const turn = (turnId, request, ...entries) => [{ ...user(request), turnId }, ...entries, assistant(block("已完成"))];
+  const signed = assistant(thinking("签名推理", "opaque-signature"),
+    { ...call("signed"), thoughtSignature: "call-signature" });
+  const program = assistant(call("program", "music_program", { code: "/*" + "x".repeat(1500) + "*/return 1" }));
+  const messages = [
+    ...turn("recovery", "恢复编曲", assistant(call("recovery-read")), tool("recovery-read", success)),
+    ...turn("protected", "等待核对", assistant(call("protected-read")), tool("protected-read", success)),
+    ...turn("errors", "查看工程", assistant(call("failed"), call("partial"), call("unknown")),
+      tool("failed", { ...success, status: "failed", error_code: "read_failed" }, true),
+      tool("partial", { ...success, partial_write: true }),
+      tool("unknown", { ...success, steps: [{ status: "unknown" }] })),
+    ...turn("signed", "查询音轨", signed, tool("signed", success)),
+    ...turn("write", "完成编曲", program, { ...tool("program", { ...success, steps: [] }), toolName: "music_program" }),
+    ...turn("safe", "查询片段", assistant(call("safe"), call("newer")), tool("safe", success), tool("newer", success)),
+    ...turn("latest", "继续"),
+  ];
+  const original = structuredClone(messages);
+  const limits = { contextWindow: 72_000, maxTokens: 20_000 };
+  const history = { ptcRecovery: { request: "恢复编曲", writes: ["pending"] }, protectedTurnIds: ["protected"] };
+  const { current, packets, request, sent, wrapped } = await flashStream(messages, limits, undefined, "test", { history });
+  const receipts = packet => packet.filter(m => m.role === "toolResult");
+  assert.equal((await request()).stopReason, "stop");
+  assert.equal(sent[0].max_tokens, limits.maxTokens);
+  assert.deepEqual(receipts(packets[0]), receipts(original));
+  assert.doesNotMatch(JSON.stringify(packets[0]), /输出余量偏紧/);
+
+  const activeReceipt = tool("active", success);
+  const fill = limits.contextWindow - 4096 - 10_000 - wrapped.terminal().usage.estimatedTokens - estimateTokens(activeReceipt);
+  const live = assistant(thinking("音".repeat(fill), "reasoning_content"), call("active"));
+  current.push(live, activeReceipt);
+  assert.equal((await request()).stopReason, "stop");
+  assert.ok(sent[1].max_tokens >= 12_288, sent[1].max_tokens);
+  assert.match(JSON.stringify(packets[1]), /输出余量偏紧.*及时返回工具调用/);
+  const actual = receipts(packets[1]);
+  assert.match(wireText(actual.find(m => m.toolCallId === "safe")), /folded.*status=succeeded.*rev=10/);
+  assert.deepEqual(actual.filter(m => m.toolCallId !== "safe"),
+    [...receipts(original).filter(m => m.toolCallId !== "safe"), activeReceipt]);
+  assert.deepEqual(packets[1].find(m => m.content?.some?.(part => part.id === "signed")).content, signed.content);
+  assert.deepEqual(packets[1].at(-2).content, live.content);
+  assert.deepEqual(wrapped.terminal().history, original);
+  assert.deepEqual(messages, original);
 });
 
 test("Flash invalidates stale prefix usage after compaction and keeps five full tool-loop budgets", async () => {

@@ -7,6 +7,7 @@ import {
   historicalReceiptText,
   emptyUsage,
   estimateTokens,
+  messageText,
   normalizeProtocol,
   splitTurns,
   shortenToolResult as shortenChatToolResult,
@@ -225,17 +226,15 @@ function completeBatch(body: Record<string, any>, calls: Record<string, unknown>
   });
 }
 
-function opaqueReplay(turn: HistoryMessage[], protocol?: string) {
-  return turn.some(entry => {
-    if (!Array.isArray(entry.content)) return false;
-    const completions = normalizeProtocol(entry.api ?? protocol) === "openai-completions";
-    return entry.content.some(part => {
-      if (part.redacted || part.type === "redacted_thinking") return true;
-      const readable = completions && part.type === "thinking" && typeof part.thinking === "string" &&
-        part.thinkingSignature === "reasoning_content";
-      return Object.entries(part).some(([key, value]) => /signature/i.test(key) && value != null &&
-        value !== "" && !(readable && key === "thinkingSignature"));
-    });
+function opaqueReplay(entry: HistoryMessage, protocol?: string) {
+  if (!Array.isArray(entry.content)) return false;
+  const completions = normalizeProtocol(entry.api ?? protocol) === "openai-completions";
+  return entry.content.some(part => {
+    if (part.redacted || part.type === "redacted_thinking") return true;
+    const readable = completions && part.type === "thinking" && typeof part.thinking === "string" &&
+      part.thinkingSignature === "reasoning_content";
+    return Object.entries(part).some(([key, value]) => /signature/i.test(key) && value != null &&
+      value !== "" && !(readable && key === "thinkingSignature"));
   });
 }
 
@@ -355,7 +354,15 @@ function closedToolTurn(turn: HistoryMessage[]) {
   if (!pending.size) return { summaries, batches };
 }
 
-export function projectOldTurns(history: ChatHistory & { protectedTurnIds?: string[] }) {
+type HistoricalReplay = Pick<ChatHistory, "messages" | "lastTurnOutcome" | "turnOutcomes" |
+  "lastProtocol" | "ptcRecovery" | "interruptedWrite"> & { protectedTurnIds?: string[] };
+
+function historicalOutcome(history: HistoricalReplay, id: string | undefined, latest: boolean) {
+  return id && Object.hasOwn(history.turnOutcomes ?? {}, id) ? history.turnOutcomes![id] :
+    latest ? history.lastTurnOutcome : undefined;
+}
+
+export function projectOldTurns(history: HistoricalReplay) {
   const turns = splitTurns(history.messages);
   if (history.messages.length && history.messages[0].role !== "user")
     return { messages: history.messages, minKeep: turns.length };
@@ -367,10 +374,9 @@ export function projectOldTurns(history: ChatHistory & { protectedTurnIds?: stri
         (part.name === "music_batch" || programSourceBytes(part.name, part.arguments) >= largeArgumentBytes ||
           largeWriteArguments(part.name, part.arguments ?? {}))))) return turn;
     const id = turn[0].turnId;
-    const outcome = id && Object.hasOwn(history.turnOutcomes ?? {}, id) ? history.turnOutcomes![id] :
-      index === turns.length - 1 ? history.lastTurnOutcome : undefined;
+    const outcome = historicalOutcome(history, id, index === turns.length - 1);
     const protectedTurn = history.ptcRecovery || history.interruptedWrite || (id && protectedIds.has(id)) ||
-      (outcome !== undefined && !completedOutcome(outcome)) || opaqueReplay(turn, history.lastProtocol ?? undefined);
+      (outcome !== undefined && !completedOutcome(outcome)) || turn.some(entry => opaqueReplay(entry, history.lastProtocol ?? undefined));
     const projection = !protectedTurn && closedToolTurn(turn);
     if (!projection) {
       minKeep = Math.max(minKeep, turns.length - index);
@@ -418,21 +424,54 @@ export function emergencyToolResults(current: HistoryMessage[]) {
 
 // Spend the savings target oldest-first, once per boundary. Batch pairs are
 // handled exclusively by projectOldTurns, never by the generic text folder.
-export function foldOlderTurns(messages: HistoryMessage[], keep: number, target = Infinity) {
+export function foldOlderTurns(replay: HistoricalReplay, keep: number, target = Infinity) {
+  const { messages, ptcRecovery: recovery, interruptedWrite, lastProtocol, protectedTurnIds } = replay;
+  if (messages[0]?.role !== "user") return messages;
   const turns = splitTurns(messages);
   let end = turns.length;
   while (end && keep > 0) {
     if (turns[--end].some(entry => entry.role === "assistant")) keep--;
   }
   const replacements = new Map<HistoryMessage, HistoryMessage>();
-  for (const turn of turns.slice(0, end)) {
+  const protectedIds = new Set(protectedTurnIds);
+  const recoveryRequests = [recovery?.request, recovery?.lastRequest];
+  // Recovery can include writes from earlier requests. Only paired reads are eligible while it is pending.
+  const recovering = recovery || interruptedWrite;
+  for (const [index, turn] of turns.slice(0, end).entries()) {
     if (target <= 0) break;
     const last = turn.at(-1);
     if (last?.role !== "assistant" || last.stopReason && last.stopReason !== "stop") continue;
-    const results = turn.filter(entry => entry.role === "toolResult" && !entry.isError &&
-      entry.toolName !== "music_batch" && entry.toolName !== "music_skill");
+    const { turnId } = turn[0];
+    const latest = index === turns.length - 1;
+    const outcome = historicalOutcome(replay, turnId, latest);
+    if ((turnId && (protectedIds.has(turnId) || turnId === interruptedWrite?.turnId)) ||
+        (outcome !== undefined && !completedOutcome(outcome)) ||
+        (recovery && (latest || turn.some(entry => entry.role === "user" &&
+          recoveryRequests.some(request => request && messageText(entry).includes(request)))))) continue;
+    const protectedCalls = new Set<string>();
+    const readCalls = new Map<string, string>();
+    for (const entry of turn) {
+      if (entry.role !== "assistant" || !Array.isArray(entry.content)) continue;
+      const signed = opaqueReplay(entry, lastProtocol ?? undefined);
+      for (const part of entry.content) {
+        if (part.type !== "toolCall" || !part.id || !part.name) continue;
+        if (signed) protectedCalls.add(part.id);
+        else if (recovering && isReadOnlyMusicTool(part.name, part.arguments ?? {})) readCalls.set(part.id, part.name);
+      }
+    }
+    const results = turn.filter(entry => {
+      if (entry.role !== "toolResult" || entry.isError || typeof entry.toolName !== "string" || !entry.toolCallId ||
+          protectedCalls.has(entry.toolCallId) || (recovering && readCalls.get(entry.toolCallId) !== entry.toolName) ||
+          opaqueReplay(entry, lastProtocol ?? undefined) ||
+          entry.toolName === "music_batch" || entry.toolName === "music_skill") return false;
+      try {
+        const body = JSON.parse(messageText(entry));
+        return !unsafeReceipt(body) && body.status === "succeeded";
+      } catch { return false; }
+    });
     const folded = foldResults(results);
     for (const [i, entry] of results.entries()) {
+      if (target <= 0) break;
       if (entry === folded[i]) continue;
       const saved = estimateTokens(entry) - estimateTokens(folded[i]);
       if (saved > 0) {

@@ -185,7 +185,7 @@ const parts = (message: HistoryMessage): Block[] =>
   typeof message.content === "string"
     ? [{ type: "text", text: message.content }]
     : message.content;
-const messageText = (message: HistoryMessage): string =>
+export const messageText = (message: HistoryMessage): string =>
   parts(message)
     .filter((p) => p.type === "text")
     .map((p) => p.text ?? "")

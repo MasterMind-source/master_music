@@ -48,6 +48,8 @@ const adapters = new Map([
   ["google-generative-ai", gemini],
 ]);
 const MIX_INPUT_LIMIT = 180_000;
+const OUTPUT_FLOOR = 8192;
+const OUTPUT_HEADROOM = 12_288;
 
 function safeError(error, { apiKey, proxyUrl } = {}) {
   let status = error?.status ?? error?.statusCode;
@@ -108,31 +110,6 @@ const ARRANGEMENT_PROMPT = [
   SECTION_REUSE_GUIDANCE,
   "创建 MIDI 轨后先绑定音色，确认绑定成功后才能写入音符。用 music_sound(search 或 catalog) 查询选项，绑定时逐字使用返回的 sound_id 和 preset_id 字段。若预设无效，改用目录中实际存在的预设继续创作。相互独立且参数齐备的编辑可用顶层 music_batch（步骤用扁平 {op, ...参数}）。批内写入会推进修订，后续步骤不要沿用批首的 expected_revision。批次部分失败时检查返回的步骤索引、状态（succeeded/failed/skipped/unknown）和修订，先用无筛选 music_inspect(view=summary) 核对 unknown，只补做确认缺失的步骤，禁止重放整批。manualEdits 记录用户在编曲面板提交的手动编辑。",
 ].join("\n\n");
-
-// The mix schema repeats the same inserts on tracks, master and both bus
-// types. Reference identical subtrees inside the JSON receipt only. Neither
-// the provider declarations nor the schemas used for validation use refs.
-function mixSchemaDetails(schema) {
-  const paths = new Map();
-  function visit(value, path) {
-    if (!value || typeof value !== "object") return value;
-    const key = JSON.stringify(value);
-    if (key.length < 200) return value;
-    if (Array.isArray(value)) {
-      // Vocal FX parameter limits and defaults are already spelled out in
-      // the parameters description. Keep these repeated validators local.
-      const items = path.endsWith("/allOf")
-        ? value.filter(rule => !rule.then?.properties?.params) : value;
-      return items.map((item, i) => visit(item, path + "/" + i));
-    }
-    if (!path.endsWith("/properties")) {
-      if (paths.has(key)) return { $ref: paths.get(key) };
-      paths.set(key, path);
-    }
-    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, visit(v, path + "/" + k)]));
-  }
-  return visit(schema, "#");
-}
 
 const NORMAL_SYSTEM = [
   CORE_PROMPT,
@@ -610,10 +587,12 @@ export function createRequestStream(
   const audit = message.history.messages;
   const { messages: projected, minKeep } = projectOldTurns(message.history);
   let history = projected;
+  const foldHistory = (keep, target) => foldOlderTurns({ ...message.history, messages: history }, keep, target);
   let firstPacket = true;
   let compaction = message.history.compaction;
   const composing = message.composing && writableChat;
   let reminded = false;
+  let headroomHint = false;
   let mixWrapUpAfter;
   let usage = message.history.lastUsage;
   let calibration = 1;
@@ -643,12 +622,12 @@ export function createRequestStream(
     const tool = message.tools?.find(tool => tool.name === name);
     if (!tool || disclosed.has(name) || discover && mix !== "minimal") return;
     disclosed.add(name);
-    return { [name]: discover ? mixSchemaDetails(tool.parameters) : v2VocalPatchSchemaForModel() };
+    return { [name]: discover ? taskTool(tool, "detailed").parameters : v2VocalPatchSchemaForModel() };
   }
   // A previous slow request has already paid for these old tool payloads. Fold only
   // the request copy, preserving recent evidence and the durable transcript.
   if (retryWithResults && message.history.lastTurnOutcome?.failure?.code === "model_ttfb_timeout")
-    history = foldOlderTurns(history, Math.max(minKeep, 3));
+    history = foldHistory(Math.max(minKeep, 3));
   // The built-in SOL chat-completions preset supports a lower effort for short
   // project operations. Other models, protocols and expanded workflows keep
   // their configured behavior. Compatible gateways can decline the hint.
@@ -713,6 +692,7 @@ export function createRequestStream(
       send({ type: "request-phase", requestNumber, ...diagnostics });
     }
     const overflowBudgets = [1024, 256];
+    let checkedHeadroom = false;
     let triedEmergencyHistory = false;
     let triedEmergencyFold = false;
     let triedEmergencySummary = false;
@@ -744,8 +724,9 @@ export function createRequestStream(
         messages: [
           declarations && system.toolsAdded ? { ...system, toolsAdded: declarations } : system,
           ...(summary ? [userMessage(summaryBlock(summary))] : []),
-          ...budgetScoreMessages(messages.map(entry => shorten(rebuilt(entry)))),
+          ...budgetScoreMessages(messages.map(rebuilt)),
           projectMessage,
+          ...(headroomHint ? [userMessage("本轮输出余量偏紧。可优先完成一个范围明确、可独立验证的步骤，参数齐备后及时返回工具调用。")] : []),
           ...(resultBudgets.size || foldedResults.size ? current.map(entry => {
             if (entry.role !== "toolResult") return rebuilt(entry);
             if (activeScores.has(entry.toolCallId)) return entry;
@@ -785,6 +766,14 @@ export function createRequestStream(
       compaction = result.compaction;
       return candidate;
     }
+    function foldForRequest(nextContext, keep, target) {
+      const folded = foldHistory(keep, target);
+      if (folded === history) return nextContext;
+      const candidate = requestContext(folded);
+      if (estimated(candidate) >= estimated(nextContext)) return nextContext;
+      history = folded;
+      return candidate;
+    }
     async function shrink(nextContext) {
       status("compacting", "模型上下文已满，正在缩短对话和工具结果");
       if (!triedEmergencySummary) {
@@ -794,9 +783,14 @@ export function createRequestStream(
         const reduced = await compact(nextContext, canCompactHistory(history, 2) ? 2 : 1);
         if (reduced !== nextContext) return reduced;
       }
+      if (!triedEmergencyHistory) {
+        triedEmergencyHistory = true;
+        const reduced = foldForRequest(nextContext, 0);
+        if (reduced !== nextContext) return reduced;
+      }
       while (overflowBudgets.length) {
         const budget = overflowBudgets.shift();
-        for (const entry of nextContext.messages) {
+        for (const entry of current) {
           if (entry.role === "toolResult" && entry.toolName !== "music_batch" && entry.toolCallId && !activeScores.has(entry.toolCallId))
             resultBudgets.set(entry.toolCallId, budget);
         }
@@ -833,14 +827,10 @@ export function createRequestStream(
         if (initial.percent >= 85) {
           const keep = canCompactHistory(history, 3) ? 3 : 1;
           const target = initial.estimatedTokens - 0.70 * (limits.contextWindow - limits.maxTokens) / calibration;
-          const folded = foldOlderTurns(history, Math.max(minKeep, keep === 3 ? 3 : 0), target);
-          if (folded !== history) {
-            const candidate = requestContext(folded);
-            if (estimated(candidate) < initial.estimatedTokens) {
-              history = folded;
-              nextContext = candidate;
-              publish(nextContext);
-            }
+          const candidate = foldForRequest(nextContext, Math.max(minKeep, keep === 3 ? 3 : 0), target);
+          if (candidate !== nextContext) {
+            nextContext = candidate;
+            publish(nextContext);
           }
           if (usage.percent >= 85) {
             const reduced = await compact(nextContext, keep, message.mixOnly ? undefined : source => {
@@ -879,20 +869,30 @@ export function createRequestStream(
           if (overLimit || allowed !== true) throw Error("model_input_budget_exceeded");
         }
         const maxTokens = remainingOutput(model, outbound, cap, raw * calibration);
-        if (maxTokens < Math.min(cap, 8192)) {
+        const comfortable = Math.min(cap, OUTPUT_HEADROOM);
+        if (writableChat && !checkedHeadroom && maxTokens < comfortable) {
+          checkedHeadroom = true;
+          // Keep this hint at one boundary so subsequent tool steps reuse the prefix.
+          const addHint = !headroomHint && cap >= OUTPUT_HEADROOM;
+          headroomHint ||= addHint;
+          const hinted = addHint ? requestContext() : nextContext;
+          const candidate = uncertainWrite ? hinted : foldForRequest(hinted, 0, (comfortable - maxTokens) / calibration);
+          if (candidate !== nextContext) {
+            nextContext = candidate;
+            publish(nextContext);
+            continue;
+          }
+        }
+        if (maxTokens < Math.min(cap, OUTPUT_FLOOR)) {
           // At the hard output floor, exhaust safe old receipts before
           // shortening a live tool result. Never rewrite the audit copy.
           if (!uncertainWrite && !triedEmergencyHistory && history.length) {
             triedEmergencyHistory = true;
-            const older = foldOlderTurns(history, minKeep);
-            if (older !== history) {
-              const candidate = requestContext(older);
-              if (estimated(candidate) < usage.estimatedTokens) {
-                history = older;
-                nextContext = candidate;
-                publish(nextContext);
-                continue;
-              }
+            const candidate = foldForRequest(nextContext, 0);
+            if (candidate !== nextContext) {
+              nextContext = candidate;
+              publish(nextContext);
+              continue;
             }
           }
           // Only change the cached current prefix when this request cannot
@@ -1127,7 +1127,7 @@ export function createRequestStream(
           if (beforeOutput) preOutputRetries++;
           if (slowStart && canCompactHistory(history, 3)) {
             // Only the retry sees these shorter records. Keep the current tool chain intact.
-            nextContext = requestContext(foldOlderTurns(history, Math.max(minKeep, 3)));
+            nextContext = requestContext(foldHistory(Math.max(minKeep, 3)));
             publish(nextContext);
           }
           resetDeltas();
