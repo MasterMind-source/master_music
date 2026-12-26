@@ -738,6 +738,15 @@ const AUDIO_EXPORT_TIMEOUT_MS = 120_000;
 // handled by the atomic execution path, even if its code says invalid_input.
 function validateCandidateInput(name: string, input: any, snapshot: any, adapter: EngineAdapter, path: FieldPath = []): boolean {
   try {
+    // Reject malformed reads before dispatch, including reads inside a write batch.
+    // A dispatch failure can already have aborted the candidate.
+    if (name === 'music_inspect') {
+      const query = parseToolInput(name, input);
+      if (query.view === 'audio_regions' && !query.track_id)
+        throw new IntegrationError('invalid_input', 'track_id_required', true, 'Supply an audio track_id.',
+          [{ path: ['track_id'], code: 'track_id_required' }]);
+      return true;
+    }
     if (name === 'music_revise' && input.action === 'vocal_patch') {
       parseToolInput(name, input);
       return false;
@@ -766,6 +775,11 @@ function validateCandidateInput(name: string, input: any, snapshot: any, adapter
     }
     return true;
   } catch (error) {
+    if (error instanceof IntegrationError && error.category === 'invalid_input' && name === 'music_inspect' &&
+        error.details === undefined) {
+      // Cross-field validation can identify the query but no single field.
+      throw new IntegrationError(error.category, error.code, false, error.hint, [{ path, code: error.code }]);
+    }
     if (error instanceof IntegrationError && error.category === 'invalid_input' && path.length && name !== 'music_batch' &&
         Array.isArray(error.details)) {
       throw new IntegrationError(error.category, error.code, false, error.hint,
@@ -5776,7 +5790,6 @@ export class MusicService {
           return { ...result, regions, revision: this.adapter.getRevision() };
         }
         if (view === 'clips' && input.track_ids === undefined) {
-          if (!input.track_id) throw new IntegrationError('invalid_input', 'track_id_required');
           const clips = await this.inspectClips(input.track_id,
             input.include_notes === false || input.clip_id !== undefined, input.clip_id);
           return { ...clips, revision: this.adapter.getRevision() };
@@ -7082,6 +7095,9 @@ export function parseToolInput(name: string, input: unknown): any {
   const parsed = parseToolArguments(vocalBundle ? vocalBundleToolSchemas : toolSchemas, name, input);
   if (name === 'music_inspect' && parsed.profile_id !== undefined && parsed.view !== 'noise_profiles')
     throw new IntegrationError('invalid_input', 'profile_id_requires_noise_profiles_view');
+  if (name === 'music_inspect' && parsed.view === 'clips' && !parsed.track_id && parsed.track_ids === undefined)
+    throw new IntegrationError('invalid_input', 'track_id_required', true, 'Supply track_id or track_ids for clips.',
+      [{ path: ['track_id'], code: 'track_id_required' }]);
   return parsed;
 }
 

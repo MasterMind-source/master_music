@@ -1,6 +1,6 @@
 import {
   truncateSkillText, compactToolPayload, projectMidiEventPage,
-  emptyUsage, isReadOnlyMusicTool, needsRecovery, projectTurnReasoning, resolveModelLimits as inferModelLimits, type ModelLimits,
+  emptyUsage, projectTurnReasoning, resolveModelLimits as inferModelLimits, type ModelLimits,
 } from "../../music_agent_core/index.ts";
 import { writeJsonAtomic } from "./atomic-json.ts";
 import { randomUUID } from "node:crypto";
@@ -351,42 +351,19 @@ function textOnly(message: HistoryMessage): boolean {
 
 export { emptyUsage };
 
-// A rejected write has a known outcome. Keep its full receipt for archiving,
-// but it need not pin reasoning after the conversation has completed.
-export function completedOutcome(outcome: TurnOutcome | null | undefined, purpose: "archive" | "reasoning" = "archive") {
+// Only fully confirmed turns are eligible for archival.
+export function completedOutcome(outcome: TurnOutcome | null | undefined) {
   return outcome?.status === "completed" && !outcome.failure &&
     (outcome.writeState === undefined || outcome.writeState === "none" || outcome.writeState === "confirmed") &&
     (outcome.writeReceipts === undefined ||
-      Array.isArray(outcome.writeReceipts) && outcome.writeReceipts.every(receipt =>
-        receipt?.status === "confirmed" || purpose === "reasoning" && receipt?.status === "rejected"));
+      Array.isArray(outcome.writeReceipts) && outcome.writeReceipts.every(receipt => receipt?.status === "confirmed"));
 }
 
-type ReplayHistory = Partial<Pick<ChatHistory,
-  "lastModelId" | "lastProtocol" | "turnSnapshots" | "lastTurnOutcome" | "lastCommittedTurnId" | "turnOutcomes" |
-  "interruptedWrite" | "ptcRecovery">> & { reasoningTurnIds?: string[] };
+type ReplayHistory = Partial<Pick<ChatHistory, "lastModelId" | "lastProtocol" | "turnSnapshots">>;
 
-// Only call on historical messages. The worker appends the entire live
-// agent turn (including corrections and retries) after this projection.
-function completedHistoryForRequest(
-  messages: readonly HistoryMessage[],
-  protocol?: string,
-  previous?: ReplayHistory,
-) {
-  if (messages[0]?.role !== "user") return messages;
-  const retain = new Set(previous?.reasoningTurnIds);
-  return splitTurns(messages).flatMap(turn => {
-    const id = turn[0].turnId;
-    if (id && (retain.has(id) || previous?.interruptedWrite?.turnId === id ||
-        (Object.hasOwn(previous?.turnOutcomes ?? {}, id) &&
-          !completedOutcome(previous?.turnOutcomes?.[id], "reasoning")))) return turn;
-    // settleHistory can save partial text as "stop" after an abort or failure.
-    if (turn.at(-1) === messages.at(-1) && (!previous?.lastCommittedTurnId || previous.lastCommittedTurnId === id) &&
-        (previous?.ptcRecovery || previous?.lastTurnOutcome && !completedOutcome(previous.lastTurnOutcome, "reasoning"))) return turn;
-    return projectTurnReasoning(turn, normalizeProtocol(protocol), {
-      isReadOnly: isReadOnlyMusicTool, needsRecovery,
-      recoveryPending: !!(previous?.ptcRecovery || previous?.interruptedWrite),
-    });
-  });
+// The worker appends the full live turn, including corrections, after this step.
+function priorHistoryForRequest(messages: readonly HistoryMessage[], protocol?: string) {
+  return projectTurnReasoning(messages, normalizeProtocol(protocol));
 }
 
 // A receipt can outlive an edit lock. Retain the save/recovery facts, but
@@ -428,7 +405,7 @@ export function sanitizeMessagesForRequest(
     (previous.lastModelId && previous.lastModelId !== modelId) ||
     (previous.lastProtocol && normalizeProtocol(previous.lastProtocol) !== api)
   );
-  const source = structuredClone(completedHistoryForRequest(messages, previous.lastProtocol ?? protocol, previous));
+  const source = structuredClone(priorHistoryForRequest(messages, previous.lastProtocol ?? protocol));
   let incompatible = switched;
   const sanitized = source.flatMap<HistoryMessage>((message) => {
     if (message.role === "user") {
@@ -685,7 +662,7 @@ export function withoutUsage(messages: readonly HistoryMessage[]) {
 
 export function estimateTokens(value: unknown, previous?: ReplayHistory): number {
   if (Array.isArray(value) && value[0]?.role === "user") {
-    value = withoutUsage(completedHistoryForRequest(value, previous?.lastProtocol ?? undefined, previous));
+    value = withoutUsage(priorHistoryForRequest(value, previous?.lastProtocol ?? undefined));
   } else if (value && typeof value === "object" && "compaction" in value &&
       "messages" in value && Array.isArray(value.messages)) {
     // Manual compact has no live packet or target model. Replay the retained
@@ -761,7 +738,7 @@ export function canCompactHistory(
   const turns = splitTurns(messages);
   const cut = compactionBoundary(turns, keep);
   if (!cut || !overheadTokens) return cut > 0;
-  return estimateTokens(completedHistoryForRequest(turns.slice(0, cut).flat()).map(message => message.content)) > overheadTokens;
+  return estimateTokens(priorHistoryForRequest(turns.slice(0, cut).flat()).map(message => message.content)) > overheadTokens;
 }
 
 export async function compactHistory(

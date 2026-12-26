@@ -1043,6 +1043,40 @@ test("irreducible context overflow fails once with recovery guidance", async t =
   assert.equal(model.requests.length, 1);
 });
 
+test("chat recovers a clips error, overflows during the next tool loop and sends turn three with both receipts", async t => {
+  let task;
+  const root = await temp(t, () => task?.close());
+  task = await (await runtime()).openTask(root, resources, process.execPath);
+  const large = "音".repeat(40000);
+  const model = await modelServer(t, (res, _, n) => {
+    if (n === 2) return invokeTool(res, "corrected", "music_inspect", { view: "summary" });
+    if (n === 3 || n >= 5) return answer(res, "已核对");
+    const out = stream(res);
+    out.chunk({ role: "assistant", reasoning_content: n === 1 ? "首轮推理" : large });
+    out.chunk({ tool_calls: [{ index: 0, id: n === 1 ? "bad" : "overflow", type: "function",
+      function: { name: "music_inspect", arguments: JSON.stringify({ view: n === 1 ? "clips" : "summary" }) } }] });
+    out.chunk({}, "tool_calls");
+    out.finish();
+  });
+  const chat = text => task.chat(text, { ...model.config, contextWindow: 32768, maxTokens: 4096 }, () => {});
+  assert.equal(await chat("先检查工程"), "已核对");
+  const live = model.requests[1].request.messages;
+  assert.equal(live.find(m => m.tool_calls)?.reasoning_content, "首轮推理");
+  assert.equal(JSON.parse(wireText(live.find(m => m.tool_call_id === "bad"))).error_code, "track_id_required");
+  await assert.rejects(chat("再检查一次"), { code: "context_length_exceeded" });
+  const prior = await load(root);
+  assert.equal(prior.messages.find(m => m.toolCallId === "bad").isError, true);
+  assert.ok(prior.messages.some(m => m.content?.some?.(part => part.thinking === large)));
+  assert.equal(await chat("继续检查"), "已核对");
+  assert.equal(model.requests.length, 5);
+  for (const { request } of model.requests.slice(3)) assert.ok(request.messages.every(m => !m.reasoning_content));
+  const replay = model.requests[4].request.messages;
+  assert.deepEqual(replay.filter(m => m.role === "tool").map(m => m.tool_call_id), ["bad", "corrected", "overflow"]);
+  const saved = await load(root);
+  assert.equal(saved.compaction, null);
+  assert.deepEqual(saved.messages.slice(0, prior.messages.length), prior.messages);
+});
+
 test("context overflow compacts earlier turns and resends the same current tool pair", async (t) => {
   let session;
   const root = await temp(t, () => session?.close());
@@ -4700,22 +4734,24 @@ test("reasoning is stripped even on tiny completed turns, with valid Pi usage an
   assert.deepEqual(archivePrefix(history, projected), {});
   assert.deepEqual(messages, original);
   const pending = messages.slice(0, 4);
-  assert.deepEqual(sanitizeMessagesForRequest(pending, "test", "openai-chat", history), pending);
+  assert.deepEqual(sanitizeMessagesForRequest(pending, "test", "openai-chat", history), replay.slice(0, 4));
   for (const status of ["failed", "aborted"]) {
     const partial = [...pending, assistant(block("中途停止"))];
     const previous = { ...history, lastTurnOutcome: { status } };
-    assert.deepEqual(sanitizeMessagesForRequest(partial, "test", "openai-chat", previous), partial);
+    assert.deepEqual(sanitizeMessagesForRequest(partial, "test", "openai-chat", previous),
+      [...replay.slice(0, 4), partial.at(-1)]);
   }
 });
 
-test("a recovered rejected write keeps the failed call group and reasoning intact", async () => {
-  const { emptyHistory, sanitizeMessagesForRequest, estimateTokens } = await contextManager();
+test("a healed error pins the entire call group but only opaque reasoning survives replay", async () => {
+  const { emptyHistory, emptyUsage, sanitizeMessagesForRequest, estimateTokens } = await contextManager();
   const { historyForWorker, projectOldTurns } = await import("../src/context-optimizer.ts");
   const program = id => call(id, "music_program", { code: "/*" + long + "*/return 1" });
   const rejected = { status: "failed", error_code: "invalid_tool_arguments", partial_write: false };
+  const opaque = thinking("签名", "opaque");
   const messages = [
     { ...user("重编"), turnId: "first" },
-    assistant(thinking("检查", "reasoning_content"), call("inspect")),
+    { ...assistant(thinking("检查", "reasoning_content"), opaque, call("inspect")), usage: { totalTokens: 74000 } },
     tool("inspect", { status: "failed", error_code: "track_id_required" }, true),
     assistant(thinking("尝试"), program("bad")),
     { ...tool("bad", rejected, true), toolName: "music_program" },
@@ -4734,7 +4770,9 @@ test("a recovered rejected write keeps the failed call group and reasoning intac
   const replay = prior => sanitizeMessagesForRequest(projected.messages, "test", "openai-completions", prior);
   const next = replay(worker);
   assert.deepEqual(replay(history), next);
-  assert.deepEqual(next, original);
+  const rebuilt = (...parts) => ({ ...assistant(...parts), usage: emptyUsage() });
+  assert.deepEqual(next, [original[0], rebuilt(opaque, call("inspect")), original[2],
+    rebuilt(program("bad")), original[4], rebuilt(program("good")), original[6], rebuilt(block("完成"))]);
   assert.equal(estimateTokens(messages, worker), estimateTokens(JSON.stringify(next.map(({ usage, ...m }) => m))));
   assert.deepEqual(messages, original);
 
@@ -4744,14 +4782,14 @@ test("a recovered rejected write keeps the failed call group and reasoning intac
     lastCommittedTurnId: "second", lastTurnOutcome: paused });
   const third = sanitizeMessagesForRequest(later, "test", "openai-completions", prior);
   assert.deepEqual(third.slice(0, next.length), next);
-  assert.deepEqual(third.at(-1), later.at(-1));
+  assert.deepEqual(third.at(-1), rebuilt(block("中途")));
   for (const state of [{ partial_write: true }, { status: "unknown" }, { steps: [{ status: "unknown" }] }]) {
     const pending = messages.with(4, { ...tool("bad", { ...rejected, ...state }, true), toolName: "music_program" });
-    assert.deepEqual(sanitizeMessagesForRequest(pending, "test", "openai-completions", worker), pending);
+    assert.deepEqual(sanitizeMessagesForRequest(pending, "test", "openai-completions", worker), next.with(4, pending[4]));
   }
 });
 
-test("earlier aborted and recovery-protected turns keep readable thinking after a later completed turn", async () => {
+test("earlier aborted and recovery-protected turns still shed readable thinking on replay", async () => {
   const { emptyHistory, sanitizeMessagesForRequest, estimateTokens } = await contextManager();
   const { historyForWorker } = await import("../src/context-optimizer.ts");
   const turnOutcomes = { paused: { status: "aborted" }, recovery: { status: "completed", writeState: "uncertain" },
@@ -4763,8 +4801,7 @@ test("earlier aborted and recovery-protected turns keep readable thinking after 
     lastCommittedTurnId: "done", lastTurnOutcome: turnOutcomes.done });
   assert.deepEqual(history.protectedTurnIds, ["paused", "recovery"]);
   const replay = sanitizeMessagesForRequest(messages, "test", "openai-chat", history);
-  assert.deepEqual(replay.slice(0, 4), messages.slice(0, 4));
-  assert.deepEqual(replay[5].content, [block("答复")]);
+  for (const i of [1, 3, 5]) assert.deepEqual(replay[i].content, [block("答复")]);
   assert.equal(estimateTokens(messages, history), estimateTokens(JSON.stringify(replay.map(({ usage, ...m }) => m))));
   assert.equal(messages[5].content.length, 2);
 });

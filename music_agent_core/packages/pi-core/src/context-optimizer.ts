@@ -1032,7 +1032,8 @@ function readableThinking(part: Record<string, unknown>): boolean {
   // Completions uses the field name itself as a replay marker. Any other
   // provider metadata may be required for signed replay.
   return part?.type === "thinking" && typeof part.thinking === "string" && !part.redacted &&
-    (!part.thinkingSignature || part.thinkingSignature === "reasoning_content") &&
+    (!part.thinkingSignature || part.thinkingSignature === "reasoning_content" ||
+      part.thinkingSignature === "reasoning" || part.thinkingSignature === "reasoning_details") &&
     Object.keys(part).every(key => ["type", "thinking", "thinkingSignature", "redacted"].includes(key));
 }
 
@@ -1438,11 +1439,11 @@ function stripThinking<T extends CoreContextMessage>(message: T, defaultApi?: st
   return content.length ? [{ ...message, content, usage: emptyUsage() }] : [];
 }
 
-// For a single prior turn supplied by the host.
-export function projectTurnReasoning<T extends CoreContextMessage>(turn: T[], defaultApi?: string, policy: HistoryPolicy = {}): T[] {
-  const api = defaultApi ?? policy.defaultApi;
-  if (policy.activeTurn || (policy.minKeep ?? 0) > 0 || !closedToolTurn(turn, { ...policy, defaultApi: api })) return turn;
-  return invalidateRebuiltUsage(turn, turn.flatMap(message => stripThinking(message, api)));
+// The host supplies prior messages only. Receipt protection governs folding
+// and archival, independently of readable reasoning on the request copy.
+export function projectTurnReasoning<T extends CoreContextMessage>(turn: readonly T[], defaultApi?: string, policy: HistoryPolicy = {}): T[] {
+  if (policy.activeTurn) return [...turn];
+  return invalidateRebuiltUsage(turn, turn.flatMap(message => stripThinking(message, defaultApi ?? policy.defaultApi)));
 }
 
 function summarizeToolText(toolName: string, rawText: string, maxChars: number): string {
@@ -1506,12 +1507,8 @@ function projectHistory(messages: readonly CoreContextMessage[], options: FoldOp
   const toolIndices = messages.flatMap((message, index) => isToolResultMessage(message) ? [index] : []);
   const cutoff = toolIndices[Math.max(0, toolIndices.length - keepRecent)] ?? messages.length;
   const indicesToFold = new Map<number, HistoricalCall | undefined>();
-  const reasoning = new Set<number>();
   for (const [index, turn] of turns.entries()) {
     if (!turn.groups) continue;
-    if (mode === "pi") {
-      for (let i = turn.start; i < turn.end; i++) if (messages[i]!.role === "assistant") reasoning.add(i);
-    }
     for (const group of turn.groups) {
       // Programs and nested batches require a dedicated projection preserving
       // execution indexes. A recent or protected sibling pins the entire group.
@@ -1579,9 +1576,12 @@ function projectHistory(messages: readonly CoreContextMessage[], options: FoldOp
     return { ...msg, content, ...(foldDetails ? { details } : {}), ...(foldStructured ? { structuredContent: details } : {}) };
   });
 
-  const projected = reasoning.size
-    ? out.flatMap((message, index) => reasoning.has(index) ? stripThinking(message, options.defaultApi) : [message]) : out;
   const active = options.activeTurn === false ? undefined : turns.at(-1);
+  // Finish all index-based folding before dropping thinking-only assistants.
+  const priorEnd = active?.start ?? out.length;
+  const projected = mode === "pi" && turns.length
+    ? out.flatMap((message, index) => index >= turns[0]!.start && index < priorEnd
+      ? stripThinking(message, options.defaultApi) : [message]) : out;
   return { messages: invalidateRebuiltUsage(messages, projected, active ? active.end - active.start : 0),
     foldedCount, savedChars };
 }

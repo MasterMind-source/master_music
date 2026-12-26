@@ -99,7 +99,7 @@ test("trace output reports budget cache, folding, saved chars, and estimated con
   assert.ok(output.endsWith(`cache_hits=1 folded=1 saved_chars=${snapshot.savedContextChars} est_ctx_pct=${expectedOccupancy}`));
 });
 
-test("Pi egress drops only completed readable Completions thinking before folding and preserves the audit", async () => {
+test("Pi strips prior readable Completions thinking independently of call protection and preserves the audit", async () => {
   const memory = new MusicInvariantsMemory();
   memory.bindSession("project", 7);
   const hook = buildContextWithSystemHook({ instruction: "static", memory, keepRecentToolTurns: 0 });
@@ -114,19 +114,21 @@ test("Pi egress drops only completed readable Completions thinking before foldin
   const read = (toolCallId: string) => ({ role: "toolResult", toolName: "music_inspect", toolCallId,
     content: JSON.stringify({ revision: 7, session_id: "project", status: "succeeded", notes: "x".repeat(1000) }) });
   const preserved = [
-    user("signed"), assistant([plain, signed, text]),
+    user("signed"), assistant([signed, text]),
     user("responses"), assistant([plain, signed, text], "stop", "openai-responses"),
     user("anthropic"), assistant([signed, { ...plain, redacted: true }, text], "stop", "anthropic-messages"),
     user("gemini"), assistant([signed, { ...text, textSignature: "sig" }], "stop", "google-generative-ai"),
-    user("cancelled"), assistant([reason, text], "aborted"),
-    user("unfinished"), assistant([reason, call("pending")], "toolUse"),
+  ];
+  const prior = [
+    user("cancelled"), assistant([{ ...reason, thinkingSignature: "reasoning" }, text], "aborted"),
+    user("unfinished"), assistant([{ ...reason, thinkingSignature: "reasoning_details" }, call("pending")], "toolUse"),
     user("partial"), assistant([reason, call("partial")], "toolUse"),
     { ...read("partial"), isError: true, content: JSON.stringify({ partial_write: true }) }, assistant([plain, text]),
   ];
   const active = [user("current"), assistant([reason, plain, call("live")], "toolUse"), read("live")];
   const messages = [{ role: "system", content: "static" }, user("old"),
     assistant([reason, call("old")], "toolUse"), read("old"), assistant([plain]), assistant([plain, text]),
-    ...preserved, ...active, { ...user(""), customType: "music-working-memory" }];
+    ...preserved, ...prior, ...active, { ...user(""), customType: "music-working-memory" }];
   const original = structuredClone(messages);
   const { messages: wire } = await hook({ messages });
   assert.deepEqual(wire[2].content, [call("old")]);
@@ -138,7 +140,33 @@ test("Pi egress drops only completed readable Completions thinking before foldin
   });
   assert.deepEqual(wire.slice(5, -1), [
     ...preserved.map(message => message.role === "assistant" ? { ...message, usage: emptyUsage() } : message),
+    ...prior.map(message => "stopReason" in message
+      ? { ...message, content: message.content.slice(1), usage: emptyUsage() } : message),
     ...active,
+  ]);
+  assert.deepEqual(messages, original);
+});
+
+test("Pi replays a healed tool error and an overflow turn without their readable reasoning or usage", async () => {
+  const hook = buildContextWithSystemHook({ instruction: "static", memory: new MusicInvariantsMemory(), keepRecentToolTurns: 0 });
+  const user = (content: string) => ({ role: "user", content });
+  const reason = { type: "thinking", thinkingSignature: "reasoning_content", thinking: "音".repeat(26000) };
+  const signed = { type: "thinking", thinkingSignature: "opaque", thinking: "signed" };
+  const call = (id: string) => ({ type: "toolCall", id, name: "music_inspect", arguments: { view: "clips" } });
+  const assistant = (stopReason: string, ...content: object[]) =>
+    ({ role: "assistant", stopReason, content, usage: { totalTokens: 115788 } });
+  const failure = { role: "toolResult", toolCallId: "bad", toolName: "music_inspect", isError: true,
+    content: JSON.stringify({ status: "failed", error_code: "track_id_required" }) };
+  const answer = { type: "text", text: "done" };
+  const messages = [user("first"), assistant("toolUse", reason, signed, call("bad")), failure, assistant("stop", answer),
+    user("second"), { ...assistant("error", reason, answer), errorMessage: "context_length_exceeded" },
+    user("third"), assistant("toolUse", reason, call("live"))];
+  const original = structuredClone(messages);
+  const { messages: wire } = await hook({ messages }, { model: { api: "openai-completions" } });
+  assert.deepEqual(wire.slice(1, -1), [
+    messages[0], { ...messages[1], content: [signed, call("bad")], usage: emptyUsage() }, failure,
+    { ...messages[3], usage: emptyUsage() }, messages[4], { ...messages[5], content: [answer], usage: emptyUsage() },
+    ...messages.slice(6),
   ]);
   assert.deepEqual(messages, original);
 });

@@ -202,6 +202,22 @@ test("vocal and backing mix previews, rejects before publish, publishes a safe e
   assert.ok(mock.systemPrompt().includes(VOCAL_MIX_GUIDANCE), "an audio track adds guidance to a neutral request");
   await assertUntouched(baseline);
 
+  await t.test("mixOnly returns missing clips scope to the model and accepts a corrected read and mix", async () => {
+    const draft = await optimize("检查片段后平衡音量", ["music_inspect", { view: "clips" }],
+      ["music_inspect", { view: "clips", track_id: backing }], mix({ master: { gain_db: -3 } }));
+    const failed = mock.receipt(0);
+    assert.equal(failed.error_code, "track_id_required");
+    assert.equal(failed.retryable, true);
+    assert.deepEqual(failed.details.field_path, ["track_id"]);
+    assert.equal(failed.details.pre_write_validation, true);
+    assert.equal(failed.details.retries_remaining, 2);
+    assert.equal(mock.receipt(1).status, "succeeded");
+    assert.equal(mock.receipt(2).staged, true);
+    assert.equal(draft.state, "ACTIVE");
+    await task.discardMix(draft);
+    await assertUntouched(baseline);
+  });
+
   await t.test("budget closeout keeps the backend no-op check and rejects absent candidates or metered overruns", async () => {
     const result = await optimize("保持原有音量",
       metered(mix({ master: { gain_db: -4 } }), 100),
