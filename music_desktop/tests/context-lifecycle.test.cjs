@@ -429,13 +429,23 @@ test("unlocking after compaction sends only live constraints, including after re
 test("old tool results that fold below budget skip model summarization and retain the dialogue", async (t) => {
   let session;
   const root = await temp(t, () => session?.close());
+  const { emptyHistory, estimateTokens } = await contextManager();
   const messages = historyTurns(13);
-  for (let i = 0; i < 10; i++)
-    messages[i * 4 + 2] = tool("older-" + i, { status: "succeeded", details: long.repeat(7) });
+  const turnOutcomes = {};
+  for (let i = 0; i < 13; i++) {
+    const turnId = "history-" + i;
+    messages[i * 4].turnId = turnId;
+    turnOutcomes[turnId] = { status: "completed", writeState: "none" };
+    if (i >= 10) continue;
+    const id = "older-" + i;
+    messages[i * 4 + 1] = assistant(call(id, "music_inspect", { view: "routing" }));
+    messages[i * 4 + 2] = tool(id, { status: "succeeded", revision: 1, revision_confirmed: false,
+      track_id: "piano", session_id: "local", details: "x".repeat(14_000) });
+  }
   const limits = { contextWindow: 34000, maxTokens: 2000 };
-  const { estimateTokens } = await contextManager();
+  const historical = { ...emptyHistory(), messages, turnOutcomes };
   assert.ok(estimateTokens(messages) > 0.85 * (limits.contextWindow - limits.maxTokens));
-  await save(root, "desktop-chat.json", messages);
+  await save(root, "desktop-chat.json", historical);
   session = await (await runtime()).openTask(root, resources, process.execPath);
   const model = await modelServer(t, (res) => answer(res, "继续"));
   await session.chat("继续", { ...model.config, ...limits }, () => {});
@@ -446,7 +456,10 @@ test("old tool results that fold below budget skip model summarization and retai
   assert.ok(history.lastUsage.percent <= 70);
   assert.equal(history.messages.filter(m => m.role === "user").length, 14);
   assert.deepEqual(history.messages[2], messages[2]);
-  assert.match(wireText(model.requests[0].request.messages.find(m => m.tool_call_id === "older-0")), /folded/);
+  const projected = JSON.parse(wireText(model.requests[0].request.messages.find(m => m.tool_call_id === "older-0")));
+  assert.equal(projected.payload_truncated, true);
+  assert.equal(projected.revision, 1);
+  assert.equal(projected.details, undefined);
 });
 
 test("single-request retries roll back partial text and never rerun a completed write", async (t) => {
@@ -2395,17 +2408,18 @@ async function continuationFixture(t, respond, { history, config } = {}) {
   const { createDesktopChat } = await import("../src/chat-service.ts");
   const { bindOperation } = await import("../src/desktop-ledger.ts");
   const state = { revision: 4, session_id: "session" };
-  const live = {}, calls = [], accounting = [], checks = [];
+  const live = {}, calls = [], accounting = [], usage = [], checks = [];
   const turnId = randomUUID(), controller = new AbortController();
   let chat;
   const root = await temp(t, () => chat?.close());
   if (history) await save(root, "desktop-chat.json", history);
-  const fixture = { state, live, calls, accounting, checks, turnId, controller, root, generation: "generation-a" };
+  const fixture = { state, live, calls, accounting, usage, checks, turnId, controller, root, generation: "generation-a" };
   const host = {
     beginTurn() {},
     bind: (turn, id, rev) => bindOperation("task", fixture.generation, rev, 7, turn + id),
     event(turn, call, step, fields) {
-      if (fields.request_seq) accounting.push({ turn, call, step, ...fields });
+      if (fields.stage === "request_output") accounting.push({ turn, call, step, ...fields });
+      if (fields.stage === "usage") usage.push({ turn, call, step, ...fields });
     },
   };
   // Inspect the real worker's private handshake before Main validates it.
@@ -2442,7 +2456,7 @@ test("an over-budget attempt reports request_output once before the cancelling m
   const f = await continuationFixture(t, res => answer(res, "收到", { prompt_tokens: 180001, completion_tokens: 7 }));
   const events = [];
   f.onMessage = message => {
-    if (message.type === "output-accounting" || (message.type === "meter" && message.turnInputTokens > 180000))
+    if (message.type === "output-accounting" || (message.type === "meter" && (message.sample.usage?.input ?? 0) > 180000))
       events.push(message.type);
   };
   await assert.rejects(f.run({ maxInputTokensPerRound: 180000 }), { code: "input_tokens_exceeded" });
@@ -2452,6 +2466,24 @@ test("an over-budget attempt reports request_output once before the cancelling m
   const budget = (await load(f.root)).lastTurnOutcome.activity.budget;
   assert.deepEqual([budget.inputTokens, budget.outputTokens], [180001, 7]);
   assert.equal(f.requests.length, 1);
+});
+
+test("provider usage distinguishes rejected retries from sent attempts without usage", async t => {
+  const f = await continuationFixture(t, (res, _, n) => {
+    if (n === 1) return fault(res, 429, { message: "busy" });
+    const out = stream(res);
+    out.chunk({ role: "assistant", content: "收到" }, "stop");
+    out.finish();
+  });
+  assert.equal(await f.run(), "收到");
+  const [rejected, estimated] = f.usage.filter(row => row.usage_terminal);
+  assert.deepEqual([rejected.request_seq, rejected.attempt, rejected.metering_state, rejected.raw_input_tokens],
+    [1, 1, "rejected", 0]);
+  assert.deepEqual([estimated.request_seq, estimated.attempt, estimated.metering_state, estimated.estimated,
+    estimated.cache_breakdown_reliable], [1, 2, "missing_usage", true, false]);
+  assert.ok(estimated.predicted_raw_input_tokens > 0);
+  assert.equal(estimated.raw_input_tokens, estimated.predicted_raw_input_tokens);
+  assert.equal(estimated.settled_miss_input_tokens, estimated.raw_input_tokens);
 });
 
 test("continuation keeps confirmed writes, fences duplicates, and bills each request and retry once", async t => {
@@ -3881,8 +3913,8 @@ test("writable chat shares one budget while expressive guidance is limited to co
   const model = await modelServer(t, res => answer(res, "收到", { prompt_tokens: input, completion_tokens: 1 }));
   const ask = (text, options) => chat.prompt(text, { ...model.config, contextWindow: 400000 }, () => {}, undefined, undefined, options);
   const caps = () => {
-    const { input, tools, wall } = chat.syncState().lastTurnOutcome.activity.budget.caps;
-    return [input, tools, wall];
+    const { input, raw, miss, tools, wall } = chat.syncState().lastTurnOutcome.activity.budget.caps;
+    return [input, raw, miss, tools, wall];
   };
   const guided = { creationMode: "guided" };
   for (const [text, options] of [
@@ -3890,7 +3922,7 @@ test("writable chat shares one budget while expressive guidance is limited to co
     ["续写 8 小节，保持 96 BPM"], ["继续"], ["Continue the melody for eight bars"],
   ]) {
     await ask(text, options);
-    assert.deepEqual(caps(), ["unlimited", 256, 600000], text);
+    assert.deepEqual(caps(), ["unlimited", "unlimited", "unlimited", 256, 600000], text);
     assert.equal(chat.syncState().lastTurnOutcome.activity.budget.inputTokens, input);
     const { messages, tools } = model.requests.at(-1).request;
     const prompt = currentDirectives(messages);
@@ -3910,14 +3942,14 @@ test("writable chat shares one budget while expressive guidance is limited to co
     ["编曲调整，只在和声轨第 5 小节第 3 拍加一个半拍的 E4。"], ["续写该怎么处理？", { readOnly: true }],
   ]) {
     await ask(text, options);
-    assert.deepEqual(caps(), options?.readOnly ? [180000, 256, 180000] : ["unlimited", 256, 600000], text);
+    assert.deepEqual(caps(), options?.readOnly ? [180000, 2000000, 180000, 256, 180000] : ["unlimited", "unlimited", "unlimited", 256, 600000], text);
     assert.doesNotMatch(currentDirectives(model.requests.at(-1).request.messages), /实际音符.*乐句|velocity_curve|Return 混响|全曲空间核对/);
   }
   input = 180001;
   await ask("检查声像");
   await assert.rejects(ask("检查声像", { readOnly: true }), { code: "input_tokens_exceeded" });
   input = 2000001;
-  await assert.rejects(ask("继续写副歌", { budgetLimits: { maxInputTokensPerRound: 2000000 } }), { code: "input_tokens_exceeded" });
+  await assert.rejects(ask("继续写副歌", { budgetLimits: { maxInputTokens: 2000000 } }), { code: "input_tokens_exceeded" });
 });
 
 test("writable chat keeps metering past two million input tokens without a wrap-up reminder", async t => {
@@ -3935,9 +3967,10 @@ test("writable chat keeps metering past two million input tokens without a wrap-
     const start = model.requests.length;
     assert.equal(await chat.prompt(text, { ...model.config, contextWindow: 400000 }, () => {}), "收到");
     assert.equal(model.requests.length - start, 10);
-    for (const { request } of model.requests.slice(start)) assert.doesNotMatch(request.messages.map(wireText).join("\n"), /80%.*收尾/);
+    for (const { request } of model.requests.slice(start)) assert.doesNotMatch(request.messages.map(wireText).join("\n"), /预算接近上限/);
     const budget = chat.syncState().lastTurnOutcome.activity.budget;
-    assert.deepEqual([budget.inputTokens, budget.outputTokens, budget.withinBudget, budget.warnings], [2500000, 30, true, []]);
+    assert.deepEqual([budget.rawInputTokens, budget.settledMissInputTokens, budget.outputTokens,
+      budget.withinBudget, budget.warnings], [2500000, 100000, 30, true, []]);
   }
 });
 
@@ -3963,6 +3996,59 @@ test("composition budgets count cached input across requests and stop before the
   assert.equal((await request()).stopReason, "error");
   assert.equal(wrapped.terminal().failure.code, "model_input_budget_exceeded");
   assert.equal(calls, 8);
+});
+
+test("Desktop budget aborts provisional raw overage and settles reclassified miss atomically", async () => {
+  const { createRequestStream } = await import("../build/runtime/pi-worker.mjs");
+  const { emptyHistory } = await contextManager();
+  const limits = { contextWindow: 400_000, maxTokens: 4096 };
+  const model = { id: "test", provider: "desktop", api: "openai-completions", ...limits };
+  const packet = { messages: [{ role: "system", content: "test" }, user("检查")] };
+  const cases = [
+    {
+      provisional: { input: 200_000, cacheRead: 100_000, cacheWrite: 0, output: 3 },
+      settled: { input: 170_000, cacheRead: 40_000, cacheWrite: 10_000, output: 2, totalTokens: 20_000_000 },
+      result: ["stop", 220_000, 180_000, 180_000, 2, true],
+    },
+    {
+      provisional: { input: 100_000, cacheRead: 1_900_001, cacheWrite: 0, output: 3 },
+      settled: { input: 1, cacheRead: 40_000, cacheWrite: 0, output: 2 },
+      result: ["error", 2_000_001, 100_000, 0, 3, false],
+    },
+    {
+      provisional: { input: 50, cacheRead: 10, cacheWrite: 0, output: 1 },
+      settled: { input: 170_000, cacheRead: 0, cacheWrite: 10_001, output: 2 },
+      result: ["error", 180_001, 180_001, 180_001, 2, true],
+    },
+  ];
+  for (const { provisional, settled, result } of cases) {
+    let reachedTerminal = false;
+    const final = { ...assistant(block("收到")), usage: settled };
+    const wrapped = createRequestStream(() => ({
+      async *[Symbol.asyncIterator]() {
+        yield { type: "start", partial: { ...final, content: [], usage: provisional } };
+        reachedTerminal = true;
+        yield { type: "done", message: final };
+      },
+      result: async () => final,
+    }), { readOnly: true, history: emptyHistory(), config: { modelId: "test" },
+      state: { revision: 1 }, manualEdits: [], anchors }, limits);
+    const answer = await wrapped.streamFn(model, packet, {}).result();
+    const usage = wrapped.terminal().usage;
+    assert.deepEqual([answer.stopReason, usage.turnInputTokens, usage.turnMissInputTokens,
+      usage.turnSettledMissInputTokens, usage.turnOutputTokens, reachedTerminal], result);
+  }
+});
+
+test("budget intercepts before HTTP when one wrap-up makes the exact outbound request too large", async () => {
+  const baseline = await flashStream([]);
+  assert.equal((await baseline.request()).stopReason, "stop");
+  const estimate = baseline.wrapped.terminal().usage.estimatedTokens;
+  const blocked = await flashStream([], undefined, undefined, "deepseek-flash",
+    { budgetLimits: { rawCap: estimate, missCap: "unlimited" } });
+  assert.equal((await blocked.request(() => assert.fail("wrap-up pushed the request over the raw cap"))).stopReason, "error");
+  assert.equal(blocked.wrapped.terminal().failure.code, "model_input_budget_exceeded");
+  assert.equal(blocked.packets.length, 0);
 });
 
 test("composition budgets reject invalid overrides before starting a worker", async t => {
@@ -4387,9 +4473,15 @@ test("Batch A ledger persists cumulative uncached, cache and explicit reasoning 
   const files = (await require("node:fs/promises").readdir(dir)).filter(f => f.endsWith(".ndjson"));
   const records = [];
   for (const file of files) records.push(...(await readFile(path.join(dir, file), "utf8")).trim().split("\n").map(s => JSON.parse(s).record));
-  const rows = records.filter(r => r.stage === "usage");
+  const rows = records.filter(r => r.stage === "usage" && r.usage_terminal);
   assert.deepEqual(rows.map(r => [r.input_tokens, r.uncached_input_tokens, r.cache_read_tokens, r.cache_write_tokens,
     r.output_tokens, r.reasoning_tokens]), [[100, 75, 20, 5, 8, undefined], [190, 135, 50, 5, 18, 6]]);
+  assert.deepEqual(rows.map(r => [r.request_seq, r.attempt, r.raw_input_tokens, r.miss_input_tokens, r.settled_miss_input_tokens,
+    r.raw_cap, r.miss_cap, r.metering_state, r.estimated, r.cache_breakdown_reliable]), [
+    [1, 1, 100, 80, 80, "unlimited", "unlimited", "measured", false, true],
+    [2, 1, 190, 140, 140, "unlimited", "unlimited", "measured", false, true],
+  ]);
+  assert.ok(rows.every(r => r.predicted_raw_input_tokens > 0 && r.predicted_miss_input_tokens > 0));
   assert.ok(records.some(r => r.stage === "turn" && r.input_tokens === 190 && r.reasoning_tokens === 6));
 });
 
@@ -4454,7 +4546,7 @@ test("composition freezes the wire prefix across writes and conflicts until the 
   assert.match(currentDirectives(model.requests.at(-1).request.messages), /anchor-9/);
 });
 
-test("80% of cumulative input adds one outbound save reminder only to writable composition", async t => {
+test("budget adds one outbound wrap-up and reserves save guidance for writable composition", async t => {
   const { createDesktopChat } = await import("../src/chat-service.ts");
   let chat;
   const root = await temp(t, () => chat?.close());
@@ -4468,16 +4560,19 @@ test("80% of cumulative input adds one outbound save reminder only to writable c
     out.chunk({ role: "assistant", reasoning_content: "复核" + n });
     out.chunk({ tool_calls: [{ index: 0, id: "check-" + n, type: "function",
       function: { name: "music_inspect", arguments: JSON.stringify(args) } }] });
-    out.chunk({}, "tool_calls", { prompt_tokens: [60, 20, 10][step], prompt_tokens_details: { cached_tokens: 5 }, completion_tokens: 3 });
+    out.chunk({}, "tool_calls", { prompt_tokens: [600_000, 218_000, 1_000][step], prompt_tokens_details: { cached_tokens: 5 }, completion_tokens: 3 });
     out.finish();
   });
   for (const [text, readOnly] of [["续写一段", false], ["续写一段", true], ["检查工程", false]]) {
-    await chat.prompt(text, model.config, () => {}, undefined, undefined,
-      { readOnly, budgetLimits: { maxInputTokensPerRound: 100 } });
+    await chat.prompt(text, { ...model.config, contextWindow: 2_000_000, maxTokens: 4096 }, () => {}, undefined, undefined,
+      { readOnly, budgetLimits: { maxInputTokensPerRound: 1_000_000 } });
   }
   const requests = model.requests.map(({ request }) => request.messages);
-  const reminders = requests.flatMap((messages, i) => messages.filter(m => /80%.*收尾.*显式保存/.test(wireText(m))).map(() => i));
-  assert.deepEqual(reminders, [2]);
+  const reminders = requests.flatMap((messages, i) => messages.filter(m => /预算接近上限.*收尾.*显式保存/.test(wireText(m))).map(() => i));
+  assert.deepEqual(reminders, [2, 3]);
+  for (const packet of requests.slice(4)) assert.doesNotMatch(packet.map(wireText).join("\n"), /显式保存/);
+  for (const i of [2, 3, 6, 7, 10, 11])
+    assert.equal(requests[i].filter(m => /预算接近上限/.test(wireText(m))).length, 1);
   const messages = requests[2];
   assert.equal(messages.at(-1).role, "user");
   for (const n of [1, 2]) {
@@ -4698,10 +4793,10 @@ test("manual compact estimates wire tool declarations and the succeeded program 
   assert.deepEqual(mix.messages, messages);
 });
 
-test("mix worker independently blocks projected requests at the hard budget including both cache counts", async () => {
+test("mix worker predicts both budget dimensions with a cache-aware stable prefix", async () => {
   const estimates = [];
   const fixture = await flashStream([], { contextWindow: 200_000, maxTokens: 32768 }, undefined, "test",
-    { mixOnly: true, inputLimit: "unlimited" }, {
+    { mixOnly: true }, {
       checkMixBudget: async estimate => { estimates.push(estimate); return true; },
     });
   const first = await fixture.request((input, init) => fixture.respond(input, init, {
@@ -4710,12 +4805,32 @@ test("mix worker independently blocks projected requests at the hard budget incl
   }));
   assert.equal(first.stopReason, "stop");
   assert.equal(fixture.wrapped.terminal().usage.turnInputTokens, 179_999);
-  const result = await fixture.request(() => assert.fail("projected over-limit request reached provider"));
-  assert.equal(result.stopReason, "error");
+  const result = await fixture.request((input, init) => fixture.respond(input, init, {
+    prompt_tokens: 100_001, completion_tokens: 4,
+  }));
+  assert.equal(result.stopReason, "stop");
+  assert.equal(fixture.wrapped.terminal().usage.turnSettledMissInputTokens, 180_000);
+  assert.equal((await fixture.request(() => assert.fail("request at the miss cap reached provider"))).stopReason, "error");
   assert.equal(fixture.wrapped.terminal().failure.code, "model_input_budget_exceeded");
-  assert.equal(fixture.sent.length, 1);
-  assert.equal(estimates.length, 2);
-  assert.ok(estimates[1] > 1);
+  assert.equal(fixture.sent.length, 2);
+  assert.equal(estimates.length, 3);
+  assert.ok(estimates[1].estimatedTokens > 1);
+});
+
+test("mix budget discounts a stable prefix and resets the discount when it is rebuilt", async () => {
+  const fixture = await flashStream([], { contextWindow: 200_000, maxTokens: 4096 }, undefined, "test",
+    { mixOnly: true, budgetLimits: { missCap: 20_000, rawCap: 2_000_000 } });
+  fixture.current.push(user("音".repeat(12_000)));
+  const request = cached => fixture.request((url, init) => fixture.respond(url, init, {
+    prompt_tokens: 13_000, completion_tokens: 4, prompt_tokens_details: { cached_tokens: cached },
+  }));
+  assert.equal((await request(5_000)).stopReason, "stop");
+  assert.equal((await request(12_900)).stopReason, "stop", "the next miss estimate fits only with a cache discount");
+  assert.equal(fixture.wrapped.terminal().usage.turnSettledMissInputTokens, 8_100);
+  fixture.current[2] = user("改".repeat(12_000));
+  assert.equal((await fixture.request(() => assert.fail("rebuilt prefix unexpectedly received a cache discount"))).stopReason, "error");
+  assert.equal(fixture.wrapped.terminal().failure.code, "model_input_budget_exceeded");
+  assert.equal(fixture.sent.length, 2);
 });
 
 test("Flash reasoning keeps current tool loops and steer across retries and calibrates the actual packet", async () => {
@@ -4723,7 +4838,7 @@ test("Flash reasoning keeps current tool loops and steer across retries and cali
   const prior = [user("已完成"), { ...assistant(thinking("旧思考", "reasoning_content"), block("旧答复")),
     model: "deepseek-flash", usage: { ...emptyUsage(), totalTokens: 120000 } }];
   const { wrapped, sent, packets, current, request, respond } = await flashStream(prior, undefined, undefined,
-    "deepseek-flash", { composing: true, inputLimit: 1250 });
+    "deepseek-flash", { composing: true, inputLimit: 2500 });
   const live = { ...assistant(thinking("当前推理", "reasoning_content"), thinking("无签名"), call("live")),
     model: "deepseek-flash", usage: emptyUsage() };
   current.push(live, tool("live", { revision: 2 }), { ...user("更正"), correction: 1 });
@@ -4751,7 +4866,7 @@ test("Flash reasoning keeps current tool loops and steer across retries and cali
   const follow = await request((url, init) =>
     respond(url, init, { prompt_tokens: 240, completion_tokens: 8, total_tokens: 248 }));
   assert.equal(follow.stopReason, "stop");
-  assert.match(wireText(packets.at(-1).at(-1)), /80%/);
+  assert.match(wireText(packets.at(-1).at(-1)), /预算接近上限/);
   const reminded = estimateTokens(JSON.stringify(packets.at(-1).map(({ usage, ...m }) => m)));
   const final = wrapped.terminal().usage;
   assert.equal(final.estimatedTokens, reminded);
@@ -5285,6 +5400,51 @@ test("Flash reserves calibrated Chinese input space within a custom window", asy
   const available = limits.contextWindow - wrapped.terminal().usage.estimatedTokens - 4096;
   assert.ok(available >= 8192 && available < limits.maxTokens);
   assert.equal(sent[0].max_tokens, available);
+});
+
+test("summary metering independently predicts and settles input, with budget aborts propagated", async () => {
+  const { compactHistory } = await contextManager();
+  const history = [user("保留开头意图"), assistant(block("旧".repeat(82000))), ...historyTurns(1)];
+  for (const error of [Error("input_tokens_exceeded"), Error("wall_clock_exceeded"), new DOMException("取消", "AbortError")]) {
+    await assert.rejects(compactHistory(history, null, anchors, 1, async () => { throw error; }),
+      failure => failure === error);
+  }
+  const baseline = await flashStream(history, undefined, undefined, "deepseek-flash", { readOnly: true });
+  assert.equal((await baseline.request((url, init) => baseline.respond(url, init, {
+    prompt_tokens: JSON.parse(init.body).max_tokens === 1000 ? 1100 : 2150, completion_tokens: 3,
+  }))).stopReason, "stop");
+  assert.equal(baseline.wrapped.terminal().usage.turnSettledMissInputTokens, 3250);
+  assert.equal(baseline.wrapped.terminal().compaction.summary, "收到");
+
+  const blocked = await flashStream(history, undefined, undefined, "deepseek-flash",
+    { readOnly: true, budgetLimits: { maxInputTokens: 1 } });
+  assert.equal((await blocked.request(() => assert.fail("over-budget summary reached HTTP"))).stopReason, "error");
+  assert.equal(blocked.wrapped.terminal().failure.code, "model_input_budget_exceeded");
+  assert.equal(blocked.packets.length, 0);
+
+  const overage = await flashStream(history, undefined, undefined, "deepseek-flash", { readOnly: true });
+  assert.equal((await overage.request((url, init) => {
+    assert.equal(JSON.parse(init.body).max_tokens, 1000, "main request must never follow an over-budget summary");
+    return overage.respond(url, init, { prompt_tokens: 180_001, completion_tokens: 5 });
+  })).stopReason, "error");
+  assert.equal(overage.wrapped.terminal().failure.code, "model_input_budget_exceeded");
+  assert.equal(overage.wrapped.terminal().usage.turnSettledMissInputTokens, 180_001);
+  assert.equal(overage.wrapped.terminal().compaction, null);
+  assert.equal(overage.sent.length, 1);
+});
+
+test("Desktop budget guidance distinguishes provider context limits and shows both caps in the run panel", async () => {
+  const { describeError } = await import("../src/error-codes.ts");
+  assert.equal(describeError({ code: "context_length_exceeded" }).code, "MM-MODEL-CONTEXT-LIMIT");
+  for (const code of ["input_tokens_exceeded", "model_input_budget_exceeded"]) {
+    const guidance = describeError({ code });
+    assert.equal(guidance.code, "MM-MODEL-INPUT-BUDGET");
+    assert.match(guidance.summary, /总输入与缓存未命中输入/);
+  }
+  const panel = await readFile(path.join(__dirname, "../src/run-panel.tsx"), "utf8");
+  assert.match(panel, /progress\("总输入 tokens", b.rawInputTokens, b.rawCap/);
+  assert.match(panel, /progress\("缓存未命中 tokens（已结算）", b.settledMissInputTokens .*b.missCap/);
+  assert.match(panel, /progress\("输入 tokens", b.inputTokens, b.caps\?\.input/);
 });
 
 test("Flash summary survives 4004 ms but aborts at 15 s and falls back locally", async t => {

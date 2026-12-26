@@ -1,4 +1,4 @@
-import { RunLedger, type Correlation, type LedgerEvent, digest } from "../../music_agent_core/index.ts";
+import { RunLedger, type Correlation, type LedgerEvent, type ExecutionBudgetSnapshot, digest } from "../../music_agent_core/index.ts";
 import { randomUUID } from "node:crypto";
 
 const writers = new Map<string, { writer: RunLedger; listeners: Set<() => void> }>();
@@ -19,6 +19,16 @@ export function bindOperation(task_id: string, session_generation: string, proje
   logicalId: string): Binding {
   const operation_id = digest(JSON.stringify([task_id, session_generation, project_revision, engine_revision, logicalId]));
   return { task_id, session_generation, project_revision, engine_revision, operation_id };
+}
+
+export function ledgerBudgetFields(budget: ExecutionBudgetSnapshot) {
+  return {
+    raw_input_tokens: budget.rawInputTokens,
+    miss_input_tokens: budget.missInputTokens,
+    settled_miss_input_tokens: budget.settledMissInputTokens,
+    raw_cap: budget.rawCap,
+    miss_cap: budget.missCap,
+  };
 }
 
 // Only session.mjs in Electron Main acquires a writer. All open tasks share

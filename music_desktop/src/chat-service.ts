@@ -1,11 +1,11 @@
 import { budgetScoreMessages, detachScores, newerScore } from "./score-budget.ts";
 import { describeError, isMixErrorCode } from "./error-codes.ts";
 import {
-  ExecutionBudgetTracker, shouldWrapUpBeforeRequest, type ExecutionBudgetLimits, createSkillStore, createTurnSkills,
+  ExecutionBudgetTracker, type AttemptUsage, type ExecutionBudgetLimits, createSkillStore, createTurnSkills,
   musicSkillTool, v2ToolSchemas, v2ToolDescriptions, normalizeBatchSteps, isReadOnlyMusicTool,
   needsRecovery, vocalGuidanceFor, type TurnReferenceSkills,
 } from "../../music_agent_core/index.ts";
-import type { AgentCall, Binding, ChatHost } from "./desktop-ledger.ts";
+import { ledgerBudgetFields, type AgentCall, type Binding, type ChatHost } from "./desktop-ledger.ts";
 import { requestsReference, type CreationMode, type VocalTask } from "./composer-options.ts";
 import { lifecycle } from "./lifecycle.ts";
 import { confirmedGainReply, exactGainEdit, hasGainAutomation, isBatchMixUpdate, matchesVelocityPlan, missingReceipt, requestedGain, requestedVelocity, type Operation, type TurnSnapshot } from "./chat-verification.ts";
@@ -53,6 +53,22 @@ import type {
   TurnActivity,
 } from "./sync-types.ts";
 export type { ChatToolEvent, ManualEdit, SyncState } from "./sync-types.ts";
+
+type WorkerMeter = {
+  requestNumber: number;
+  attempt: number;
+  sample: AttemptUsage;
+  split: ReturnType<typeof inputBreakdown> & { reasoning_tokens?: number };
+  predictedMiss: number;
+  wrapUp: boolean;
+};
+
+function recordWorkerMeter(budget: ExecutionBudgetTracker, meter: WorkerMeter) {
+  const { requestNumber, attempt, sample } = meter;
+  if (!Number.isSafeInteger(requestNumber) || requestNumber < 1 || !Number.isSafeInteger(attempt) || attempt < 1)
+    throw Error("invalid_budget_meter");
+  return budget.recordAttemptUsage(requestNumber, attempt, sample);
+}
 
 const actionLabels: Record<string, string> = {
   create_track: "创建音轨",
@@ -396,9 +412,8 @@ export async function refineWithAgent(
   const child = startAgentWorker(resources, runtime, home);
   const budget = new ExecutionBudgetTracker().start();
   const signal = AbortSignal.any([cancel, budget.signal]);
-  let input = 0,
-    output = 0,
-    busy = false;
+  let busy = false;
+  let budgetCloseout = false;
   let reason = "";
   let candidateRevision = 0;
   let candidateConfirmed = false;
@@ -408,7 +423,10 @@ export async function refineWithAgent(
   activeRefinements.set(root, (activeRefinements.get(root) ?? 0) + 1);
   try {
     await new Promise<void>((resolve, reject) => {
-      stop = () => reject(signal.reason);
+      // A synchronous preflight refusal can close out an already confirmed mix.
+      stop = () => queueMicrotask(() => {
+        if (!settled) reject(signal.reason);
+      });
       signal.addEventListener("abort", stop, { once: true });
       child.once("error", reject);
       child.once("exit", () => reject(signal.reason ?? Error("refine_worker_exited")));
@@ -418,23 +436,25 @@ export async function refineWithAgent(
         try {
           signal.throwIfAborted();
           if (event.type === "meter") {
-            if (mixOnly && (!Number.isSafeInteger(event.turnInputTokens) || event.turnInputTokens < input))
-              throw Error("invalid_mix_budget_meter");
-            budget.recordUsage(event.turnInputTokens - input, event.turnOutputTokens - output);
-            input = event.turnInputTokens;
-            output = event.turnOutputTokens;
+            recordWorkerMeter(budget, event as WorkerMeter);
+            signal.throwIfAborted();
+          } else if (event.type === "cache-prediction-reset") {
+            budget.resetCachePrediction();
           } else if (mixOnly && event.type === "output-accounting") {
             lastRequestSucceeded = event.status === "succeeded";
           } else if (mixOnly && event.type === "request-phase" && event.phase === "request_sent") {
             lastRequestSucceeded = false;
           } else if (mixOnly && event.type === "mix-request-budget") {
             budget.check();
-            const estimate = event.estimatedInput;
-            if (busy || !Number.isSafeInteger(estimate) || estimate < 1) throw Error("invalid_mix_budget_request");
-            if (shouldWrapUpBeforeRequest(budget.snapshot().inputTokens, estimate, budget.caps.input)) {
-              if (!lastRequestSucceeded || !candidateConfirmed) throw Error("input_tokens_exceeded");
+            if (busy) throw Error("invalid_mix_budget_request");
+            try {
+              budget.prepareRequest(event.estimatedTokens, event.calibration);
+            } catch (error) {
+              if (budget.signal.reason?.message !== "input_tokens_exceeded" || !lastRequestSucceeded || !candidateConfirmed)
+                throw error;
               // Finish only the model phase. The caller still verifies the staged
               // transaction, computes the diff and prepares the preview.
+              budgetCloseout = true;
               settled = true;
               resolve();
               return;
@@ -481,7 +501,11 @@ export async function refineWithAgent(
             const explanation = event.mixReason ?? event.text;
             if (mixOnly && typeof explanation === "string") reason = explanation.trim();
             resolve();
-          } else if (event.type === "failure" || event.type === "aborted") reject(Error("refine_agent_failed"));
+          } else if (event.type === "failure" || event.type === "aborted") {
+            const code = event.failure?.code;
+            reject(Error(code === "model_input_budget_exceeded" ? "input_tokens_exceeded"
+              : code === "wall_clock_exceeded" ? code : "refine_agent_failed"));
+          }
         } catch (error) {
           reject(error);
         }
@@ -494,7 +518,7 @@ export async function refineWithAgent(
           replyStyle: "concise",
           skillContext: skills.context, skillDigests: skills.digests,
           hasActiveSkills: skills.refs().length > 0 || (!mixOnly && !!config.skills?.length),
-          inputLimit: budget.caps.input,
+          budgetLimits: { missCap: budget.caps.miss, rawCap: budget.caps.raw, maxWallClockMs: budget.caps.wall },
           mixOnly,
           tools: refinementTools(mixOnly),
           state,
@@ -518,7 +542,8 @@ export async function refineWithAgent(
     if (remaining) activeRefinements.set(root, remaining);
     else activeRefinements.delete(root);
   }
-  signal.throwIfAborted();
+  cancel.throwIfAborted();
+  if (!budgetCloseout) budget.signal.throwIfAborted();
   return reason;
 }
 function unscopedSummary(
@@ -873,15 +898,17 @@ export async function createDesktopChat(
     const vocalProject = host?.vocalCandidate;
     const budget = new ExecutionBudgetTracker({
       maxToolCallsPerRound: 256,
-      ...(!options.readOnly && writableChatLimits),
+      ...(!options.readOnly && { maxInputTokens: writableChatLimits.maxInputTokensPerRound, maxWallClockMs: writableChatLimits.maxWallClockMs }),
       ...options.budgetLimits,
     }).start();
     let split: ReturnType<typeof inputBreakdown> & { reasoning_tokens?: number } = inputBreakdown();
-    const observe = (call: string, step: string, stage: string, status: string, duration_ms?: number) => {
+    const observe = (call: string, step: string, stage: string, status: string, duration_ms?: number,
+      fields?: Partial<Omit<Parameters<ChatHost["event"]>[3], "stage" | "status">>) => {
       const b = budget.snapshot();
       turn.activity.budget = { ...b, caps: budget.caps };
       host?.event(turn.id, call, step, { stage, status, duration_ms, tool_calls: b.toolCalls,
-        cache_hits: b.readonlyCacheHits, ...split, input_tokens: b.inputTokens, output_tokens: b.outputTokens, elapsed_ms: b.elapsedMs });
+        cache_hits: b.readonlyCacheHits, ...split, input_tokens: b.inputTokens, output_tokens: b.outputTokens, elapsed_ms: b.elapsedMs,
+        ...ledgerBudgetFields(b), ...fields });
     };
     observe("turn", "turn", "turn", "started");
     function stage(message: string) {
@@ -1096,7 +1123,8 @@ export async function createDesktopChat(
             manualEdits,
             config: { ...config, skills: undefined },
             skillContext: turnSkills.context, skillDigests: turnSkills.digests,
-            composing, vocalTask: vocalTurn, inputLimit: budget.caps.input,
+            composing, vocalTask: vocalTurn,
+            budgetLimits: { missCap: budget.caps.miss, rawCap: budget.caps.raw, maxWallClockMs: budget.caps.wall },
             hasActiveSkills: turn.activity.skills.length > 0 || !!config.skills?.length,
             tools: normalTools(config.ptc),
           });
@@ -1396,7 +1424,8 @@ export async function createDesktopChat(
           !pendingSave && !chatBlocked && !interruptedWrite && !unsafe && !options.signal?.aborted &&
           projectMatches(expected) &&
           !budget.signal.aborted && usage.elapsedMs < budget.caps.wall && usage.toolCalls < budget.caps.tools &&
-          (budget.caps.input === "unlimited" || usage.inputTokens < budget.caps.input);
+          (budget.caps.raw === "unlimited" || (usage.rawInputTokens ?? usage.inputTokens) < budget.caps.raw) &&
+          (budget.caps.miss === "unlimited" || (usage.settledMissInputTokens ?? usage.inputTokens) < budget.caps.miss);
       }
       async function verifyContinuation(binding: ContinuationBinding | undefined, expected: number) {
         try {
@@ -1443,7 +1472,6 @@ export async function createDesktopChat(
         });
       }
       let programCalls = 0;
-      let meteredInput = 0, meteredOutput = 0;
       const pendingCorrections = new Map<number, { text: string; resolve(): void; reject(error: Error): void }>();
       let cancelTimer: ReturnType<typeof setTimeout> | undefined;
       let inFlight: Promise<void> | undefined;
@@ -1564,15 +1592,27 @@ export async function createDesktopChat(
               recordStage("model-phase", { phase, lastPhase, attempts, elapsedMs });
               break;
             }
+            case "cache-prediction-reset":
+              budget.resetCachePrediction();
+              break;
             case "meter": {
-              const { turnInputTokens: input, turnOutputTokens: output } = event;
-              if (Number.isSafeInteger(input) && input >= meteredInput && Number.isSafeInteger(output) && output >= meteredOutput) {
-                budget.recordUsage(input - meteredInput, output - meteredOutput);
-                meteredInput = input;
-                meteredOutput = output;
-                if (event.split) split = event.split;
-                observe("request-" + event.requestNumber, [input, output, ...Object.values(split)].join("-"), "usage", "started");
+              const meter = event as WorkerMeter;
+              try {
+                const metered = recordWorkerMeter(budget, meter);
+                split = meter.split;
+                const { requestNumber, attempt, predictedMiss, wrapUp } = meter;
+                const status = metered.state === "rejected" ? "rejected" : metered.state === "failed_before_send" ? "failed"
+                  : metered.terminal ? "completed" : "started";
+                observe("request-" + requestNumber, "attempt-" + attempt, "usage", status, undefined, {
+                  request_seq: requestNumber, attempt, metering_state: metered.state,
+                  estimated: metered.estimated, usage_terminal: metered.terminal,
+                  cache_breakdown_reliable: metered.cacheBreakdownReliable,
+                  predicted_raw_input_tokens: metered.predictedRaw, predicted_miss_input_tokens: predictedMiss, wrap_up: wrapUp,
+                });
                 onSyncChange?.();
+              } catch {
+                finish({ type: "failure", failure: { code: "model_request_failed",
+                  message: "无法结算本轮模型用量。", retryable: false } });
               }
               break;
             }
@@ -1645,6 +1685,7 @@ export async function createDesktopChat(
             case "failure":
               turn.committing = !turn.cancelled;
               finish(event as Terminal);
+              if (event.failure?.code === "model_input_budget_exceeded") budget.cancel("input_tokens_exceeded");
               break;
           }
         });

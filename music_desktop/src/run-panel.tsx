@@ -34,10 +34,16 @@ function Budget({ activity, active }: { activity?: TurnActivity; active: boolean
   return <>
     <h3>{active ? "本轮预算" : "上轮预算"} <small>输出 {b.outputTokens.toLocaleString()} tokens</small></h3>
     <div className="turn-budget">
-      {progress("输入 tokens", b.inputTokens, b.caps?.input)}
+      {b.rawInputTokens === undefined
+        ? progress("输入 tokens", b.inputTokens, b.caps?.input)
+        : progress("总输入 tokens", b.rawInputTokens, b.rawCap ?? b.caps?.raw)}
+      {b.missInputTokens !== undefined &&
+        progress("缓存未命中 tokens（已结算）", b.settledMissInputTokens ?? b.missInputTokens, b.missCap ?? b.caps?.miss)}
       {progress("工具调用", b.toolCalls, b.caps?.tools)}
       {progress("耗时（秒）", active ? Math.max(b.elapsedMs, now - activity.startedAt) : b.elapsedMs, b.caps?.wall, 1000)}
     </div>
+    {b.warnings?.some(warning => warning.startsWith("input_tokens_exceeded")) &&
+      <p role="status">本轮已达到输入预算，已停止后续请求。</p>}
   </>;
 }
 

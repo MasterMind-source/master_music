@@ -33,7 +33,7 @@ import {
 import {
   verifySkillMessages, AUDIO_READING_GUIDANCE, COMPOSITION_GUIDANCE, ARRANGEMENT_GUIDANCE,
   SECTION_REUSE_GUIDANCE, prepareMixArguments, VOCAL_GUIDANCE, vocalGuidanceFor, vocalMixGuidanceFor,
-  shouldWrapUpBeforeRequest, v2VocalPatchSchemaForModel,
+  ExecutionBudgetTracker, v2VocalPatchSchemaForModel,
 } from "../../music_agent_core/index.ts";
 import { compactHistory, emergencyToolResults, foldOlderTurns, projectOldTurns, shortenToolResult, taskTool } from "./context-optimizer.ts";
 import { modelThinking } from "./composer-options.ts";
@@ -47,7 +47,6 @@ const adapters = new Map([
   ["anthropic-messages", messages],
   ["google-generative-ai", gemini],
 ]);
-const MIX_INPUT_LIMIT = 180_000;
 const OUTPUT_FLOOR = 8192;
 const OUTPUT_HEADROOM = 12_288;
 
@@ -164,7 +163,7 @@ function turnGuidance(message) {
 const waiting = new Map();
 let continuationReply;
 let mixBudgetReply;
-function checkMixRequestBudget(estimatedInput, signal) {
+function checkMixRequestBudget(estimate, signal) {
   if (!process.connected || signal?.aborted || mixBudgetReply) return false;
   return new Promise(resolve => {
     const abort = () => finish(false);
@@ -175,7 +174,7 @@ function checkMixRequestBudget(estimatedInput, signal) {
     }
     mixBudgetReply = finish;
     signal?.addEventListener("abort", abort, { once: true });
-    send({ type: "mix-request-budget", estimatedInput });
+    send({ type: "mix-request-budget", ...estimate });
   });
 }
 function checkContinuation(binding, start, signal) {
@@ -272,7 +271,7 @@ function modelError(error, response) {
       ? "context_length_exceeded"
       : status
         ? "http_" + status
-        : (reason.match(/model_(?:(?:ttfb|idle)_timeout|empty_response|stream_aborted|input_budget_exceeded)|skill_digest_mismatch/)?.[0] ??
+        : (reason.match(/model_(?:(?:ttfb|idle)_timeout|empty_response|stream_aborted|input_budget_exceeded)|input_tokens_exceeded|wall_clock_exceeded|skill_digest_mismatch/)?.[0] ??
           "model_request_failed"),
     status,
   };
@@ -448,30 +447,44 @@ function modelSummary(adapter, model, source, options, startMeter, calibration) 
       userMessage(source),
     ],
   });
-  const maxTokens = remainingOutput(model, context, Math.min(model.maxTokens, 1000), estimateTokens(context.messages) * calibration);
+  const estimate = estimateTokens(context.messages);
+  const maxTokens = remainingOutput(model, context, Math.min(model.maxTokens, 1000), estimate * calibration);
   if (maxTokens < 1) return Promise.resolve(undefined);
-  const meter = startMeter();
+  const meter = startMeter(estimate);
   let status = "failed";
+  let response;
   return withDeadline(
     async () => {
       // Pi emits DeepSeek's explicit thinking=disabled only for a
       // reasoning-capable model with no effort requested.
       const stream = await adapter(flash ? { ...model, reasoning: true } : model, context, {
         apiKey: options.apiKey,
-        fetch: options.fetch,
+        fetch: async (input, init) => {
+          signal.throwIfAborted();
+          meter.sent();
+          const http = await (options.fetch ?? globalThis.fetch)(input, { ...init, signal });
+          response = http;
+          return http;
+        },
+        onResponse: headers => { response = headers; meter.sent(); },
         signal,
         maxRetries: 0,
         maxTokens,
         onPayload: meter.onPayload,
       });
       for await (const event of stream) {
-        if (signal.aborted) return undefined;
+        signal.throwIfAborted();
         meter.observe(event);
-        if (event.type === "error") return undefined;
+        if (event.type === "error") {
+          if (event.error?.stopReason === "aborted") throw Error("model_stream_aborted");
+          throw event.error;
+        }
         if (event.type === "done") {
           const result = await stream.result();
-          if (signal.aborted) return undefined;
+          signal.throwIfAborted();
           meter.observe(event, result);
+          meter.settle(result.usage);
+          if (result.stopReason === "aborted") throw Error("model_stream_aborted");
           if (result.stopReason !== "stop") return undefined;
           status = "succeeded";
           return result.content
@@ -486,9 +499,15 @@ function modelSummary(adapter, model, source, options, startMeter, calibration) 
     flash ? 15_000 : 4000,
     "compaction_summary_timeout",
     options.signal,
-  ).finally(() => {
-    meter.report(options.signal?.aborted ? "aborted" : status, options.signal?.aborted);
-    controller.abort();
+  ).catch(error => {
+    meter.settle(error?.usage, modelError(error, response).status >= 400);
+    throw error;
+  }).finally(() => {
+    try {
+      meter.finish(options.signal?.aborted ? "aborted" : status, options.signal?.aborted);
+    } finally {
+      controller.abort();
+    }
   });
 }
 
@@ -506,81 +525,106 @@ export function createRequestStream(
   { firstByteMs = 45_000, idleMs = 60_000, backoffMs = 250, checkMixBudget } = {},
 ) {
   const writableChat = !message.readOnly && !message.refining && !message.mixOnly;
-  const { inputLimit: requestedLimit = writableChat ? writableChatLimits.maxInputTokensPerRound : MIX_INPUT_LIMIT } = message;
-  if (requestedLimit !== "unlimited" && (!Number.isSafeInteger(requestedLimit) || requestedLimit < 1))
-    throw Error("invalid_execution_budget");
-  const inputLimit = message.mixOnly
-    ? Math.min(requestedLimit === "unlimited" ? MIX_INPUT_LIMIT : requestedLimit, MIX_INPUT_LIMIT)
-    : requestedLimit;
-  const limited = inputLimit !== "unlimited";
+  const budget = new ExecutionBudgetTracker({
+    ...(writableChat && { maxInputTokens: writableChatLimits.maxInputTokensPerRound, maxWallClockMs: writableChatLimits.maxWallClockMs }),
+    ...(message.inputLimit !== undefined && { maxInputTokensPerRound: message.inputLimit }),
+    ...message.budgetLimits,
+  });
   let requestCount = 0, retries = 0;
   let continuation = message.continuation;
   let continued = false;
-  let turnInputTokens = 0, turnOutputTokens = 0;
   const split = inputBreakdown();
   const skillLoads = new Map();
-  // Adapter usage is a cumulative snapshot within an attempt. Keep high-water
-  // marks separately so error, done and result cannot charge the same tokens twice.
-  function usageMeter(requestNumber, attempt, onPayload) {
-    let input = 0, output = 0, reasoning = 0;
-    let reportedReasoning = false;
+  function turnUsage() {
+    const { rawInputTokens, missInputTokens, settledMissInputTokens, outputTokens } = budget.snapshot();
+    return { turnInputTokens: rawInputTokens, turnOutputTokens: outputTokens,
+      turnMissInputTokens: missInputTokens, turnSettledMissInputTokens: settledMissInputTokens };
+  }
+  let previousPrefix, previousModel;
+  function resetCachePrediction() {
+    budget.resetCachePrediction();
+    previousPrefix = undefined;
+    send({ type: "cache-prediction-reset" });
+  }
+
+  function usageMeter(requestNumber, attempt, prediction, onPayload) {
+    const { raw: predictedRaw, miss: predictedMiss, wrapUp } = prediction;
+    let sent = false, terminal = false, latest, pendingAbort;
     let previous = inputBreakdown();
-    let stopReason, effectiveMaxTokens, overBudgetMeter;
+    let reasoning, stopReason, effectiveMaxTokens;
     const bytes = outputBytesMeter();
-    function meter(value) {
-      const measured = measuredInput(value) ?? 0;
-      const nextIn = Math.max(input, measured);
-      const nextOut = Number.isSafeInteger(value?.output) ? Math.max(output, value.output) : output;
-      // Normalized adapters can report zero when reasoning was not supplied.
-      // Reasoning is already included in output and never increases the charge.
-      const hasReasoning = Number.isSafeInteger(value?.reasoning) && value.reasoning >= 0 && value.reasoning <= nextOut;
-      reportedReasoning ||= hasReasoning;
-      const nextReasoning = hasReasoning ? Math.max(reasoning, value.reasoning) : reasoning;
+    function record(sample) {
+      const snapshot = budget.recordAttemptUsage(requestNumber, attempt, sample);
+      terminal = snapshot.terminal;
+      const value = sample.usage;
       const parts = inputBreakdown(value);
-      // A final snapshot may reclassify the same input as cached. Replace the
-      // split at the total high-water mark instead of adding component maxima.
-      const revised = measured >= input && Object.keys(parts).some(key => parts[key] !== previous[key]);
-      if (!revised && nextIn === input && nextOut === output && nextReasoning === reasoning) return;
-      if (revised) {
-        for (const key of Object.keys(parts)) split[key] += parts[key] - previous[key];
-        previous = parts;
-      }
-      if (nextReasoning > reasoning) {
-        split.reasoning_tokens = (split.reasoning_tokens ?? 0) + nextReasoning - reasoning;
-        reasoning = nextReasoning;
-      }
-      turnInputTokens += nextIn - input;
-      turnOutputTokens += nextOut - output;
-      input = nextIn;
-      output = nextOut;
-      const update = { type: "meter", turnInputTokens, turnOutputTokens, split, requestNumber };
-      if (limited && turnInputTokens > inputLimit) {
-        // Main settles synchronously on this update. Send the attempt's accounting first.
-        overBudgetMeter = update;
-        throw Error("model_input_budget_exceeded");
+      const nextReasoning = Number.isSafeInteger(value?.reasoning) &&
+        value.reasoning >= 0 && value.reasoning <= snapshot.output ? value.reasoning : undefined;
+      for (const key of Object.keys(parts)) split[key] += parts[key] - previous[key];
+      if (split.reasoning_tokens !== undefined || (nextReasoning ?? 0) > 0)
+        split.reasoning_tokens = (split.reasoning_tokens ?? 0) + (nextReasoning ?? 0) - (reasoning ?? 0);
+      previous = parts;
+      reasoning = nextReasoning;
+      const update = { type: "meter", requestNumber, attempt, sample, split: { ...split }, predictedMiss, wrapUp };
+      if (budget.signal.aborted) {
+        pendingAbort = update;
+        budget.signal.throwIfAborted();
       }
       send(update);
     }
+    function measured(value) {
+      // Normalized adapters initialize usage with zero placeholders. A sent
+      // attempt without a usable snapshot is charged its full raw estimate.
+      if (!Number.isSafeInteger(value?.input) || value.input < 0 || !measuredInput(value))
+        return undefined;
+      const { input, output, cacheRead, cacheWrite, reasoning } = value;
+      return { input, output, cacheRead, cacheWrite, reasoning,
+        cacheBreakdownReliable: value.cacheBreakdownReliable !== false && cacheRead > 0 };
+    }
+    function settle(value, rejected = false) {
+      if (terminal || pendingAbort) return;
+      const usage = latest = measured(value) ?? latest;
+      if (rejected) record({ state: "rejected", usage });
+      else if (usage) record({ state: "measured", terminal: true, usage });
+      else if (sent) record({ state: "missing_usage", terminal: true, predictedRaw });
+      else record({ state: "failed_before_send" });
+    }
+    record({ state: "initial", predictedRaw });
     return {
-      meter,
+      settle,
+      sent() {
+        if (sent) return;
+        sent = true;
+        record({ state: "missing_usage", terminal: false, predictedRaw });
+      },
       observe(event, assistant = event.message ?? event.error ?? event.partial) {
         bytes.observe(event, assistant);
-        if (event.type === "done" || event.type === "error")
+        sent ||= event.type !== "error";
+        const usage = measured(assistant?.usage);
+        if (event.type === "done" || event.type === "error") {
           stopReason = event.reason === "length" || event.message?.stopReason === "length" ? "length" : assistant?.stopReason ?? event.reason;
-        meter(assistant?.usage);
+          latest = usage ?? latest;
+        } else if (usage && JSON.stringify(usage) !== JSON.stringify(latest)) {
+          latest = usage;
+          record({ state: "measured", terminal: false, usage });
+        }
       },
       async onPayload(payload, selected) {
         const replacement = await onPayload?.(payload, selected);
         effectiveMaxTokens = sentOutputCap(replacement === undefined ? payload : replacement);
         return replacement;
       },
-      report(status, aborted) {
-        send({ type: "output-accounting", status, accounting: {
-          request_seq: requestNumber, attempt, ...bytes.snapshot(), output_tokens: output,
-          ...(reportedReasoning && { reasoning_tokens: reasoning }),
-          effectiveMaxTokens, stopReason: stopReason ?? (aborted ? "aborted" : "error"),
-        } });
-        if (overBudgetMeter) send(overBudgetMeter);
+      finish(status, aborted) {
+        try {
+          settle();
+        } finally {
+          send({ type: "output-accounting", status: pendingAbort ? "failed" : status, accounting: {
+            request_seq: requestNumber, attempt, ...bytes.snapshot(), output_tokens: latest?.output ?? 0,
+            ...(reasoning !== undefined && { reasoning_tokens: reasoning }),
+            effectiveMaxTokens, stopReason: stopReason ?? (aborted ? "aborted" : "error"),
+          } });
+          if (pendingAbort) send(pendingAbort);
+        }
       },
     };
   }
@@ -591,9 +635,8 @@ export function createRequestStream(
   let firstPacket = true;
   let compaction = message.history.compaction;
   const composing = message.composing && writableChat;
-  let reminded = false;
+  let wrapUp, wrapUpPending, wrapUpSent;
   let headroomHint = false;
-  let mixWrapUpAfter;
   let usage = message.history.lastUsage;
   let calibration = 1;
   let text = "";
@@ -734,9 +777,8 @@ export function createRequestStream(
           }) : current),
         ],
       };
-      if (mixWrapUpAfter !== undefined)
-        prepared.messages.splice(prepared.messages.length - current.length + mixWrapUpAfter, 0,
-          userMessage("按下一次请求估算，本轮混音输入预算将达到或超过 80%。若最新写入回执明确标记 retryable=true、pre_write_validation=true 且 retries_remaining>0，可用新 operation_id 纠正一次后收尾。若 update 携带 tracks 报 invalid_mix_composite，请改用 action=mix_composite。其余情况请结束工具调用。用一两句说明候选混音的主要调整及原因，或说明为何保持原样。试听、验峰和采纳由宿主处理。"));
+      if (wrapUp)
+        prepared.messages.splice(prepared.messages.length - current.length + wrapUp.after, 0, wrapUp.message);
       verifySkillMessages(prepared.messages, message.skillContext ?? "", message.skillDigests ?? [], skillLoads);
       return prepared;
     }
@@ -749,7 +791,7 @@ export function createRequestStream(
     function publish(request, measured, raw = estimated(request)) {
       usage = {
         ...contextUsage(raw, limits, compaction, measured, calibration),
-        calibration, turnInputTokens, turnOutputTokens,
+        calibration, ...turnUsage(),
       };
       send({ type: "usage", usage });
       return usage;
@@ -757,7 +799,7 @@ export function createRequestStream(
     async function compact(nextContext, keep, assist) {
       keep = Math.max(keep, minKeep);
       if (!canCompactHistory(history, keep, compaction ? 0 : summaryOverhead)) return nextContext;
-      const result = await compactHistory(history, compaction, message.anchors, keep, assist);
+      const result = await compactHistory(history, compaction, message.anchors, keep, assist, options.signal);
       if (result.compaction === compaction) return nextContext;
       const candidate = requestContext(result.messages, result.compaction);
       // Include the actual summary wrapper, snapshots and batch evidence.
@@ -819,6 +861,12 @@ export function createRequestStream(
     }
 
     async function run() {
+      const modelKey = JSON.stringify([model.api, model.id]);
+      if (previousModel !== modelKey) {
+        resetCachePrediction();
+        if (previousModel !== undefined) calibration = 1;
+        previousModel = modelKey;
+      }
       if (continued && !await authorized(false)) throw Error("model_output_limit");
       let nextContext = requestContext();
       const initial = publish(nextContext);
@@ -833,9 +881,19 @@ export function createRequestStream(
             publish(nextContext);
           }
           if (usage.percent >= 85) {
-            const reduced = await compact(nextContext, keep, message.mixOnly ? undefined : source => {
+            const reduced = await compact(nextContext, keep, message.mixOnly ? undefined : async source => {
               status("compacting", "正在压缩较早的对话");
-              return modelSummary(adapter, model, source, options, () => usageMeter(++requestCount, 1), calibration);
+              resetCachePrediction();
+              const signal = options.signal ? AbortSignal.any([options.signal, budget.signal]) : budget.signal;
+              try {
+                return await modelSummary(adapter, model, source, { ...options, signal }, estimate => {
+                  const prediction = budget.prepareRequest(estimate, calibration);
+                  wrapUpPending ||= prediction.wrapUp;
+                  return usageMeter(++requestCount, 1, { ...prediction, wrapUp: false });
+                }, calibration);
+              } finally {
+                resetCachePrediction();
+              }
             });
             if (reduced !== nextContext) {
               nextContext = reduced;
@@ -847,26 +905,29 @@ export function createRequestStream(
       requestNumber = ++requestCount;
       while (attempt < 4) {
         options.signal?.throwIfAborted();
-        if (limited && !message.mixOnly && turnInputTokens >= inputLimit) throw Error("model_input_budget_exceeded");
-        if (message.mixOnly && mixWrapUpAfter === undefined &&
-            shouldWrapUpBeforeRequest(turnInputTokens, usage.estimatedTokens * calibration, Math.floor(inputLimit * 0.8))) {
-          mixWrapUpAfter = current.length;
-          nextContext = requestContext();
-          publish(nextContext);
-        }
-        const remind = limited && composing && !reminded && !uncertainWrite && !interruptedWrite && turnInputTokens >= inputLimit * 0.8;
-        const outbound = remind ? { ...nextContext, messages: [...nextContext.messages,
-          userMessage("本轮输入预算已用至少 80%，请尽快收尾，按授权显式保存工程并核对保存回执。")] } : nextContext;
+        const outbound = nextContext;
         const cap = Math.min(limits.maxTokens, options.maxTokens ?? limits.maxTokens);
-        const raw = remind || attempt ? estimated(outbound) : usage.estimatedTokens;
-        if (message.mixOnly) {
-          const estimatedInput = Math.ceil(raw * calibration);
-          const overLimit = shouldWrapUpBeforeRequest(turnInputTokens, estimatedInput, inputLimit);
-          // The host can end a blocked turn using its own candidate receipt.
-          // No provider request or synthetic assistant message follows that decision.
-          const allowed = checkMixBudget ? await checkMixBudget(estimatedInput, options.signal) : true;
-          options.signal?.throwIfAborted();
-          if (overLimit || allowed !== true) throw Error("model_input_budget_exceeded");
+        const raw = estimated(outbound);
+        const packet = outbound.messages.map(({ usage, timestamp, ...entry }) => JSON.stringify(entry));
+        if (previousPrefix?.some((entry, index) => entry !== packet[index])) resetCachePrediction();
+        const estimate = { estimatedTokens: raw, calibration };
+        let prediction;
+        try {
+          prediction = budget.prepareRequest(raw, calibration);
+        } catch (error) {
+          if (message.mixOnly && error?.message === "input_tokens_exceeded")
+            await checkMixBudget?.(estimate, options.signal);
+          throw error;
+        }
+        if (!wrapUp && (prediction.wrapUp || wrapUpPending)) {
+          const detail = message.mixOnly
+            ? "按下一次请求估算，本轮混音输入预算接近上限。若最新写入回执明确标记 retryable=true、pre_write_validation=true 且 retries_remaining>0，可用新 operation_id 纠正一次后收尾。若 update 携带 tracks 报 invalid_mix_composite，请改用 action=mix_composite。其余情况请结束工具调用。用一两句说明候选混音的主要调整及原因，或说明为何保持原样。试听、验峰和采纳由宿主处理。"
+            : composing && !uncertainWrite && !interruptedWrite
+              ? "本轮输入预算接近上限，请尽快收尾，按授权显式保存工程并核对保存回执。"
+              : "本轮输入预算接近上限，请结束工具调用并简短完成回复。";
+          wrapUp = { after: current.length, message: userMessage(detail) };
+          nextContext = requestContext();
+          continue;
         }
         const maxTokens = remainingOutput(model, outbound, cap, raw * calibration);
         const comfortable = Math.min(cap, OUTPUT_HEADROOM);
@@ -920,6 +981,10 @@ export function createRequestStream(
         firstResponseMs = Math.min(firstLimit, waitBudget - waited);
         if (firstResponseMs <= 0) throw Error("model_ttfb_timeout");
         if (continued && !await authorized(false)) throw Error("model_output_limit");
+        if (message.mixOnly && checkMixBudget && await checkMixBudget(estimate, options.signal) !== true)
+          throw Error("input_tokens_exceeded");
+        options.signal?.throwIfAborted();
+        previousPrefix = packet;
         if (attempt && ++retries > 3) throw Error("model_retry_exhausted");
         attempt++;
         lastError = undefined;
@@ -934,7 +999,8 @@ export function createRequestStream(
           : controller.signal;
         let response;
         let iterator;
-        const meter = usageMeter(requestNumber, attempt, options.onPayload);
+        const meter = usageMeter(requestNumber, attempt, { ...prediction, wrapUp: !!wrapUp && !wrapUpSent }, options.onPayload);
+        wrapUpSent ||= !!wrapUp;
         lastUsage = undefined;
         const mark = (stage, metrics = {}) => {
           if (message.timing) send({ type: "timing", stage, metrics: { requestNumber, attempt, ...metrics } });
@@ -948,7 +1014,6 @@ export function createRequestStream(
         send({ type: "stage", message: toolReturned ? "工具已返回，等待模型响应" : "等待模型响应" });
         mark("model-start", { lowEffort });
         try {
-          reminded ||= remind;
           const stream = await withDeadline(
             () =>
               adapter(reasoning ? { ...model, reasoning: true, thinkingLevelMap: modelThinking(normalizeProtocol(message.config.protocol), model.id)?.map } : model, outbound, {
@@ -960,6 +1025,8 @@ export function createRequestStream(
                 signal,
                 onPayload: meter.onPayload,
                 fetch: async (input, init) => {
+                  signal.throwIfAborted();
+                  meter.sent();
                   if (message.timing) mark("http-send", {
                     bytes: typeof init?.body === "string" ? Buffer.byteLength(init.body) : undefined,
                   });
@@ -973,6 +1040,7 @@ export function createRequestStream(
                   return http;
                 },
                 onResponse: async (headers, selected) => {
+                  meter.sent();
                   response = headers;
                   if (!signal.aborted && phase === "request_sent") recordPhase("headers");
                   await options.onResponse?.(headers, selected);
@@ -1022,6 +1090,8 @@ export function createRequestStream(
               );
               lastUsage = result.usage ?? lastUsage;
               meter.observe(event, result);
+              meter.settle(result.usage);
+              budget.checkBeforeTool();
               const measured = measuredInput(result.usage);
               mark("model-done", { inputTokens: measured, cacheRead: result.usage?.cacheRead,
                 outputTokens: result.usage?.output, reason: result.stopReason });
@@ -1048,7 +1118,7 @@ export function createRequestStream(
               publish(outbound, measured, raw);
               failure = undefined;
               recordPhase("settled");
-              meter.report("succeeded");
+              meter.finish("succeeded");
               output.push({ ...event, message: prefix ? { ...result,
                 content: [{ type: "text", text: prefix }, ...result.content] } : result });
               output.end();
@@ -1071,11 +1141,11 @@ export function createRequestStream(
         } catch (error) {
           lastUsage = error?.usage ?? lastUsage;
           try {
-            meter.meter(lastUsage);
+            meter.settle(lastUsage, modelError(error, response).status >= 400);
           } finally {
-            meter.report(options.signal?.aborted ? "aborted" : "failed", options.signal?.aborted);
+            meter.finish(options.signal?.aborted ? "aborted" : "failed", options.signal?.aborted);
           }
-          if (turnInputTokens || turnOutputTokens) publish(outbound, measuredInput(error?.usage ?? lastUsage), raw);
+          if (budget.snapshot().inputTokens || budget.snapshot().outputTokens) publish(outbound, measuredInput(lastUsage), raw);
           const info = modelError(error, response);
           mark("model-error", { code: info.code });
           lastError = info;
@@ -1145,7 +1215,7 @@ export function createRequestStream(
     }
     void run().catch((error) => {
       const aborted = options.signal?.aborted;
-      const info = lastError ?? modelError(error);
+      const info = budget.signal.aborted ? modelError(budget.signal.reason) : lastError ?? modelError(error);
       const raw = error?.errorMessage ?? error;
       let reason = aborted
         ? "对话已暂停"
@@ -1171,7 +1241,7 @@ export function createRequestStream(
       failure = {
         ...diagnostics,
         suggestion,
-        code: truncated ? "model_output_limit" : info.code,
+        code: truncated ? "model_output_limit" : info.code === "input_tokens_exceeded" ? "model_input_budget_exceeded" : info.code,
         message: reason,
         retryable: !uncertainWrite && (info.transient || info.context),
         resume: uncertainWrite || truncated,
@@ -1197,6 +1267,7 @@ export function createRequestStream(
   }
   return {
     streamFn,
+    checkBeforeTool: () => budget.checkBeforeTool(),
     observeTool(result, name, params) {
       continuation = result.continuation;
       if (name === "music_skill" && result.skillDigest) skillLoads.set(result.id, result.skillDigest);
@@ -1216,7 +1287,7 @@ export function createRequestStream(
       return result.result;
     },
     terminal() {
-      return { history: audit.slice(audit.length - history.length), compaction, usage: usage && { ...usage, turnInputTokens, turnOutputTokens }, text, failure, ...diagnostics };
+      return { history: audit.slice(audit.length - history.length), compaction, usage: usage && { ...usage, ...turnUsage() }, text, failure, ...diagnostics };
     },
   };
 }
@@ -1282,6 +1353,7 @@ process.on("message", async (m) => {
       ...((d.name === "music_mix" || d.name === "music_batch" || m.refining && d.name !== "music_skill") &&
         { parameters: { type: "object", additionalProperties: true } }),
       execute: async (id, params, signal) => {
+        request.checkBeforeTool();
         const result = await toolResult(id, d.name, params, signal);
         lastResult = result;
         const body = request.observeTool(result, d.name, params);

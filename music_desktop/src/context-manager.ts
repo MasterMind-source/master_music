@@ -795,6 +795,7 @@ export async function compactHistory(
   anchors: ContextAnchors,
   keep = 3,
   summarize?: (text: string) => Promise<string | undefined>,
+  signal?: AbortSignal,
 ): Promise<{ messages: HistoryMessage[]; compaction: Compaction | null }> {
   const turns = splitTurns(messages);
   const cut = compactionBoundary(turns, keep);
@@ -874,7 +875,19 @@ export async function compactHistory(
     bounded(userNotes.join("\n"), 2200),
     bounded(outcomes.filter(Boolean).join("\n"), 2700),
   ].filter(Boolean).join("\n\n");
-  let summary = (await summarize?.(source).catch(() => undefined))?.trim().slice(0, 4500);
+  let summary: string | undefined;
+  try {
+    signal?.throwIfAborted();
+    summary = (await summarize?.(source))?.trim().slice(0, 4500);
+    signal?.throwIfAborted();
+  } catch (error) {
+    signal?.throwIfAborted();
+    const { name, code, message } = (error ?? {}) as { name?: string; code?: string; message?: string };
+    if (name === "AbortError" || [code, message, error].some(value =>
+      value === "ABORT_ERR" || value === "model_stream_aborted" || value === "aborted" ||
+      value === "input_tokens_exceeded" || value === "model_input_budget_exceeded" ||
+      value === "wall_clock_exceeded" || value === "tool_calls_exceeded" || value === "turn_cancelled")) throw error;
+  }
   if (!summary) {
     const excerpts = userNotes.map((note, i) =>
       [note, outcomes[i].slice(0, 320)].filter(Boolean).join("\n"),

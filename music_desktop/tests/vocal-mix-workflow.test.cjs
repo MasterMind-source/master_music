@@ -17,8 +17,7 @@ const contentFrames = rate * 4;
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
 const readJson = async file => JSON.parse(await fs.readFile(file, "utf8"));
 const mix = args => ["music_mix", { action: "mix_composite", ...args }];
-const metered = (call, input) => [...call, { prompt_tokens: input, completion_tokens: 5,
-  prompt_tokens_details: { cached_tokens: Math.floor(input / 2), cache_write_tokens: Math.floor(input / 3) } }];
+const metered = (call, input) => [...call, { prompt_tokens: input, completion_tokens: 5 }];
 
 function vocalWav() {
   const wav = Buffer.alloc(44 + contentFrames * 2);
@@ -206,7 +205,7 @@ test("vocal and backing mix previews, rejects before publish, publishes a safe e
   await t.test("budget closeout keeps the backend no-op check and rejects absent candidates or metered overruns", async () => {
     const result = await optimize("保持原有音量",
       metered(mix({ master: { gain_db: -4 } }), 100),
-      metered(mix({ master: { gain_db: 0 } }), 179_899));
+      metered(mix({ master: { gain_db: 0 } }), 179_900));
     assert.equal(mock.requests.length, 2);
     assert.equal(result.state, "UNCHANGED");
     assert.equal(result.no_op, true);
@@ -214,7 +213,7 @@ test("vocal and backing mix previews, rejects before publish, publishes a safe e
     assert.equal(result.reason_source, "host");
     await assertUntouched(baseline);
 
-    await assert.rejects(optimize("检查混音", metered(["music_inspect", { view: "summary" }], 179_999)),
+    await assert.rejects(optimize("检查混音", metered(["music_inspect", { view: "summary" }], 180_000)),
       /input_tokens_exceeded/);
     assert.equal(mock.requests.length, 1);
     await assertUntouched(baseline);
@@ -222,6 +221,22 @@ test("vocal and backing mix previews, rejects before publish, publishes a safe e
     await assert.rejects(optimize("调整音量", metered(mix({ master: { gain_db: -4 } }), 100),
       res => answer(res, "已完成混音。", { prompt_tokens: 179_901, completion_tokens: 5 })),
     /input_tokens_exceeded/);
+    assert.equal(mock.requests.length, 2);
+    await assertUntouched(baseline);
+
+    // A cache hit permits far more than 180k total input. Both dimensions may
+    // settle exactly at their respective caps while the candidate stays valid.
+    const atBothCaps = { prompt_tokens: 2_000_000, completion_tokens: 5,
+      prompt_tokens_details: { cached_tokens: 1_820_000, cache_write_tokens: 35_000 } };
+    const capped = await optimize("保持原有音量",
+      [...mix({ master: { gain_db: 0 } }), atBothCaps]);
+    assert.equal(mock.requests.length, 1);
+    assert.equal(capped.state, "UNCHANGED");
+    await assertUntouched(baseline);
+
+    await assert.rejects(optimize("调整音量", metered(mix({ master: { gain_db: -4 } }), 100),
+      res => answer(res, "已完成混音。", { ...atBothCaps, prompt_tokens: 1_999_901,
+        prompt_tokens_details: { cached_tokens: 1_900_000 } })), /input_tokens_exceeded/);
     assert.equal(mock.requests.length, 2);
     await assertUntouched(baseline);
   });
@@ -243,7 +258,7 @@ test("vocal and backing mix previews, rejects before publish, publishes a safe e
       (await task.summary()).revision, t.signal, publish);
     assert.equal(draft.state, "ACTIVE");
     assert.equal(mock.receipt(2).details.pre_write_validation, true);
-    assert.match(mock.requests[3].messages.map(wireText).join("\n"), /80%.*pre_write_validation.*纠正一次.*action=mix_composite/);
+    assert.match(mock.requests[3].messages.map(wireText).join("\n"), /接近上限.*pre_write_validation.*纠正一次.*action=mix_composite/);
     assert.equal(mock.receipt(3).staged, true);
     await task.discardMix(draft);
     await assertUntouched(baseline);
@@ -288,7 +303,7 @@ test("vocal and backing mix previews, rejects before publish, publishes a safe e
     await assertUntouched(baseline);
   });
 
-  const hot = await optimize("检查人声和伴奏", metered(mix({ master: { gain_db: 6 } }), 179_999));
+  const hot = await optimize("检查人声和伴奏", metered(mix({ master: { gain_db: 6 } }), 180_000));
   assert.equal(mock.requests.length, 1);
   assert.equal(hot.state, "ACTIVE");
   assert.equal(hot.no_op, false);
@@ -347,7 +362,7 @@ test("vocal and backing mix previews, rejects before publish, publishes a safe e
   const safe = await optimize("平衡人声和伴奏", metered(["music_batch", { steps: [{ op: "music_mix",
     action: "mix_composite", master: { gain_db: -6 }, tracks: [
     { track_id: vocal, mix: { gain_db: -4 } }, { track_id: backing, mix: { gain_db: -3 } },
-  ] }] }], 179_999));
+  ] }] }], 180_000));
   assert.equal(mock.requests.length, 1);
   assert.equal(safe.state, "ACTIVE");
   assert.equal(safe.reason_source, "host");
@@ -469,7 +484,7 @@ test("mix refinement compacts receipts and prompts to wrap up before projected i
   assert.deepEqual(mixed.steps[2].response, failure);
   assert.ok(Buffer.byteLength(JSON.stringify([inspected, mixed])) < 4096);
   for (const [index, request] of mock.requests.entries()) {
-    const reminders = request.messages.filter(message => /按下一次请求估算.*混音输入预算.*80%/.test(wireText(message)));
+    const reminders = request.messages.filter(message => /按下一次请求估算.*混音输入预算接近上限/.test(wireText(message)));
     assert.equal(reminders.length, index >= 2 ? 1 : 0);
     for (const reminder of reminders) {
       assert.match(wireText(reminder), /候选混音.*验峰.*采纳/);
@@ -491,32 +506,48 @@ test("mix budget closeout rejects unconfirmed receipts, failed writes and cancel
   const run = (invoke, signal = t.signal) => refineWithAgent(root, runtime, process.execPath, mock.config,
     { revision: 7 }, { invariants: "", lockedScopes: [] }, "平衡混音", signal, invoke, "平衡混音", true);
 
-  mock.plan([metered(write, 179_999)]);
+  mock.plan([metered(write, 180_000)]);
   await assert.rejects(run(async () => ({ ...confirmed, staged: false })), /input_tokens_exceeded/);
   assert.equal(mock.requests.length, 1);
 
-  mock.plan([metered(write, 100), metered(write, 179_899)]);
+  mock.plan([metered(write, 100), metered(write, 179_900)]);
   let calls = 0;
   await assert.rejects(run(async () => ++calls === 1 ? confirmed : { error_code: "invalid_effect_slot" }),
     /input_tokens_exceeded/);
   assert.equal(calls, 2);
   assert.equal(mock.requests.length, 2);
 
-  mock.plan([metered(write, 179_999)]);
+  mock.plan([metered(write, 180_000)]);
   await assert.rejects(run(async () => { throw Error("candidate_step_failed"); }), /candidate_step_failed/);
   assert.equal(mock.requests.length, 1);
 
-  mock.plan([metered(write, 100), metered(["music_skill", {}], 179_899)]);
+  mock.plan([metered(write, 100), metered(["music_skill", {}], 179_900)]);
   await assert.rejects(run(async () => confirmed), /mix_tool_forbidden/);
   assert.equal(mock.requests.length, 2);
 
   const cancel = new AbortController();
-  mock.plan([metered(write, 179_999)]);
+  mock.plan([metered(write, 180_000)]);
   await assert.rejects(run(async () => {
     cancel.abort(Error("cancelled_fixture"));
     return confirmed;
   }, cancel.signal), /cancelled_fixture/);
   assert.equal(mock.requests.length, 1);
+});
+
+test("non-mix refinement keeps the Scheme B cache discount and enforces both limits", async t => {
+  const { refineWithAgent } = await import("../src/chat-service.ts");
+  const root = await tempDirectory("refine-budget-");
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const mock = await model(t);
+  const run = () => refineWithAgent(root, runtime, process.execPath, mock.config, { revision: 7 },
+    { invariants: "", lockedScopes: [] }, "核对工程", t.signal, assert.fail);
+  for (const [raw, hit, allowed] of [[2_000_000, 1_820_000, true], [2_000_001, 1_900_000, false], [300_000, 119_999, false]]) {
+    mock.plan([res => answer(res, "已核对。", { prompt_tokens: raw, completion_tokens: 3,
+      prompt_tokens_details: { cached_tokens: hit } })]);
+    if (allowed) await run();
+    else await assert.rejects(run(), /input_tokens_exceeded/);
+    assert.equal(mock.requests.length, 1);
+  }
 });
 
 test("native mixOnly transactions reject notes, pitch and non-mix edits in a nested batch", { timeout: 30_000 }, async t => {

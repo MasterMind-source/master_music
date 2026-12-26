@@ -42,10 +42,16 @@ const errorCodes = {
     steps: ["核对已显示的回复与工具回执，把剩余编曲需求分成更小的段落。"],
   },
   "MM-MODEL-CONTEXT-LIMIT": {
-    rawCodes: ["context_length_exceeded", "input_tokens_exceeded", "model_input_budget_exceeded"],
+    rawCodes: ["context_length_exceeded"],
     title: "模型输入超过上限",
-    summary: "本轮输入超出模型上下文或任务预算。",
+    summary: "本次请求超出模型上下文窗口。",
     steps: ["精简输入，缩小音轨或小节范围，必要时压缩上下文或选择上下文更长的模型。"],
+  },
+  "MM-MODEL-INPUT-BUDGET": {
+    rawCodes: ["input_tokens_exceeded", "model_input_budget_exceeded"],
+    title: "本轮模型输入达到预算上限",
+    summary: "本轮受总输入与缓存未命中输入两项预算约束，任一项达到继续请求的上限都会停止后续调用。",
+    steps: ["在运行面板查看两项输入用量，缩小任务范围后重试。"],
   },
   "MM-MODEL-SERVICE": {
     rawCodes: [],

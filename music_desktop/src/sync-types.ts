@@ -61,7 +61,10 @@ export type ProjectResultSnapshot = {
 export type TurnActivity = {
   skillWarnings?: string[];
   budget?: { toolCalls: number; inputTokens: number; outputTokens: number; elapsedMs: number;
-    caps?: { input?: number | "unlimited"; tools: number; wall: number } };
+    rawInputTokens?: number; missInputTokens?: number; settledMissInputTokens?: number;
+    rawCap?: number | "unlimited"; missCap?: number | "unlimited";
+    withinBudget?: boolean; warnings?: readonly string[];
+    caps?: { input?: number | "unlimited"; raw?: number | "unlimited"; miss?: number | "unlimited"; tools: number; wall: number } };
   skills?: TurnSkillRef[];
   startedAt: number;
   durationMs?: number;
@@ -95,6 +98,8 @@ export type SyncState = {
 
 export type ContextUsage = {
   turnInputTokens?: number;
+  turnMissInputTokens?: number;
+  turnSettledMissInputTokens?: number;
   turnOutputTokens?: number;
   estimatedTokens: number;
   measuredTokens?: number;
