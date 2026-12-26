@@ -6,28 +6,25 @@ import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { assertIsolatedEnvironment, assertIsolatedPath, redactSecretsAndHostPaths } from "../../runtime-core/src/security.ts";
-import { redactAudioReading } from "../../runtime-core/src/audio-reference.ts";
 import { RuntimeEngine } from "../../runtime-core/src/runtime.ts";
-import { ExecutionBudgetTracker, shouldWrapUpBeforeRequest, type ExecutionBudgetLimits, type ExecutionBudgetSnapshot } from "../../runtime-core/src/budget.ts";
+import { ExecutionBudgetTracker, measureAttemptUsage, type ExecutionBudgetLimits, type ExecutionBudgetSnapshot, type ProviderInputUsage } from "../../runtime-core/src/budget.ts";
 import type { ExecutionTracer } from "../../runtime-core/src/trace.ts";
 import { MusicInvariantsMemory } from "../../music-domain/src/music-memory.ts";
 import { SECTION_REUSE_GUIDANCE } from "../../music-domain/src/section-planner.ts";
 import type { CapabilityPort, CapabilityOperation, CapabilityResponse } from "../../integration-port/src/index.ts";
 import { AUDIO_READING_GUIDANCE, type Summary } from "./workbench-commands.ts";
 import { COMPOSITION_GUIDANCE, ARRANGEMENT_GUIDANCE, vocalGuidanceFor, vocalMixGuidanceFor } from "../../music-domain/src/composition-guidance.ts";
-import { compactToolPayload, extractMessageText, isSyntheticContextMessage, normalizeBatchSteps } from "./context-optimizer.ts";
-import { buildContextWithSystemHook, buildSessionBeforeCompactHook, CODING_TOOLS, registerMusicSkills, registerMusicSessionSecurity, V2_OP_MAP } from "./pi-session-bridge.ts";
+import { extractMessageText, isSyntheticContextMessage, normalizeBatchSteps } from "./context-optimizer.ts";
+import { buildContextWithSystemHook, buildSessionBeforeCompactHook, compactPiToolReceipt, CODING_TOOLS, FORMAL_REPLY_GUIDANCE, registerMusicSkills, registerMusicSessionSecurity, V2_OP_MAP } from "./pi-session-bridge.ts";
 import {
   V2_MUSIC_TOOL_NAMES,
   v2ToolDescriptions,
   v2ToolSchemas,
-  capabilityResultBody,
   createMusicToolExecutor,
 } from "./v2-tools-contract.ts";
 
 const READONLY_OPS = new Set<CapabilityOperation>(["discover", "sound_catalog", "session_summary", "audition", "analyze_audio", "analyze_midi", "inspect_view"]);
 const VERIFY_READBACK_OPS = new Set<CapabilityOperation>(["save_verify", "export_artifact", "midi_range_replace"]);
-const PREDICTED_INPUT_LIMIT = "input_tokens_predicted_exceeded";
 const WRAP_UP_NOTE = "Input budget is nearly exhausted. Stop exploring. Finish any ready, authorized edits using the evidence already gathered, then report confirmed results and what remains.";
 type FauxScenario = "probe" | "orchestration" | "revision" | "security";
 
@@ -38,7 +35,7 @@ export interface RealPiSessionHandle { readonly session: any; readonly probe: Re
 export const operationFor = (name: string): CapabilityOperation => V2_OP_MAP[name as keyof typeof V2_OP_MAP] as CapabilityOperation;
 function emptyProbe(error?: string): RealPiProbe { return { available: false, sessionCreated: false, providerRegistered: false, activeTools: [], declaredToolNames: [], blockedToolCalls: [], modelToolCalls: [], input_tokens: 0, output_tokens: 0, contextHook: false, compactionHook: false, settleHook: false, settleContinuationCount: 0, ...(error ? { error } : {}) }; }
 const uniqueNames = (names: readonly string[]): string[] => [...new Set(names)];
-const V2_MUSIC_SYSTEM_INSTRUCTION = ARRANGEMENT_GUIDANCE + "\n" + COMPOSITION_GUIDANCE + "\n" + "You are a professional Music Agent operating with the lean V2.3 10-tool music_* surface (music_project, music_inspect, music_sound, music_style, music_arrange, music_revise, music_mix, music_audition_render, music_analyze, music_batch). Never use coding tools (bash, read, edit, write, grep, find, ls). Respect <music_invariants> and LOCKED_DO_NOT_MODIFY ranges. " + AUDIO_READING_GUIDANCE + SECTION_REUSE_GUIDANCE;
+const V2_MUSIC_SYSTEM_INSTRUCTION = ARRANGEMENT_GUIDANCE + "\n" + COMPOSITION_GUIDANCE + "\n" + "You are a professional Music Agent operating with the lean V2.3 10-tool music_* surface (music_project, music_inspect, music_sound, music_style, music_arrange, music_revise, music_mix, music_audition_render, music_analyze, music_batch). Never use coding tools (bash, read, edit, write, grep, find, ls). Respect <music_invariants> and LOCKED_DO_NOT_MODIFY ranges. " + FORMAL_REPLY_GUIDANCE + AUDIO_READING_GUIDANCE + SECTION_REUSE_GUIDANCE;
 const redactMessage = (value: unknown): string => String(redactSecretsAndHostPaths(value));
 const normalizeApi = (value: string | undefined): string => {
   const protocol = (value ?? "openai-completions").trim().toLowerCase();
@@ -137,6 +134,201 @@ export async function loadIsolatedPi(root: string) {
   return Promise.all(paths.map((path) => import(pathToFileURL(path).href)));
 }
 
+type PiAssistantUsage = { usage?: ProviderInputUsage; stopReason?: string; errorMessage?: string };
+
+function measuredUsage(usage?: ProviderInputUsage): ProviderInputUsage | undefined {
+  if (usage && Number.isSafeInteger(usage.input) && usage.input >= 0 &&
+      (usage.input || usage.cacheRead || usage.cacheWrite)) return usage;
+}
+
+/** Adapt Pi's provider stream and its outer retry lifecycle to the same turn tracker. */
+export function meterPiRequests(modelRuntime: any, budget: ExecutionBudgetTracker, limits?: ExecutionBudgetLimits) {
+  let active = false;
+  let nextRequestId = 0;
+  let turnRequestId = 0;
+  let attemptId = 0;
+  let retrying = false;
+  const summaryRuns = new WeakMap<AbortSignal, { tracker: ExecutionBudgetTracker; id: number; attempt: number }>();
+  let calibration = 1;
+  let lastModel: string | undefined;
+  let lastPrefix: { envelope: string; messages: string[] } | undefined;
+  const resetPrefix = () => {
+    lastPrefix = undefined;
+    budget.resetCachePrediction();
+  };
+  const streamSimple = modelRuntime.streamSimple.bind(modelRuntime);
+  modelRuntime.streamSimple = (model: any, context: { messages?: readonly any[] }, options: any = {}) => {
+    const inTurn = active;
+    const sourceSignal: AbortSignal | undefined = options.signal;
+    // Pi carries the same cancellation signal across branch-summary retries.
+    const summary = !inTurn && sourceSignal ? summaryRuns.get(sourceSignal) : undefined;
+    const tracker = inTurn ? budget : summary?.tracker ?? new ExecutionBudgetTracker(limits).beginTurn();
+    const signal = sourceSignal ? AbortSignal.any([sourceSignal, tracker.signal]) : tracker.signal;
+    const id = inTurn && retrying ? turnRequestId : summary?.id ?? ++nextRequestId;
+    const attempt = inTurn && retrying ? attemptId + 1 : (summary?.attempt ?? 0) + 1;
+    if (inTurn) {
+      turnRequestId = id;
+      attemptId = attempt;
+      retrying = false;
+    }
+    const modelKey = JSON.stringify([model.provider, model.id, model.api, model.baseUrl]);
+    if (inTurn && modelKey !== lastModel) {
+      resetPrefix();
+      calibration = 1;
+      lastModel = modelKey;
+    }
+    let estimate: number | undefined;
+    let predictedRaw: number | undefined;
+    let replayableEstimate: number | undefined;
+    let dispatched = false;
+    let rejected = false;
+    let latestUsage: ProviderInputUsage | undefined;
+    const record = (sample: Parameters<typeof tracker.recordAttemptUsage>[2]) =>
+      tracker.recordAttemptUsage(id, attempt, sample);
+    const observePartial = (usage?: ProviderInputUsage) => {
+      if (!usage) return;
+      latestUsage = usage;
+      record({ state: "measured", terminal: false, usage });
+    };
+    record({ state: "initial" });
+    const stream = streamSimple(model, context, {
+      ...options,
+      maxRetries: 0,
+      signal,
+      async onPayload(payload: Record<string, unknown>, selected: unknown) {
+        const outbound = await options.onPayload?.(payload, selected) ?? payload;
+        const { messages, input, ...envelope } = outbound;
+        const key = Array.isArray(messages) ? "messages" : "input";
+        const items = Array.isArray(messages) ? messages : input;
+        let fixedPacket = outbound;
+        if (inTurn && Array.isArray(items)) {
+          const oldTail = context.messages?.at(-1);
+          const wireTail = items.at(-1);
+          // The local working-memory message and the wrap-up note are sent at
+          // the tail. Forecast their replacement as uncached on the next call.
+          const fixedItems = oldTail?.customType === "music-working-memory" && wireTail?.role === "user" &&
+            extractMessageText(oldTail) === (typeof wireTail.content === "string" ? wireTail.content :
+              wireTail.content?.map((part: { text?: string }) => part.text ?? "").join("\n"))
+            ? items.slice(0, -1) : items;
+          const prefix = { envelope: JSON.stringify(envelope), messages: fixedItems.map(item => JSON.stringify(item)) };
+          if (lastPrefix && (lastPrefix.envelope !== prefix.envelope ||
+              lastPrefix.messages.some((message, index) => message !== prefix.messages[index]))) resetPrefix();
+          lastPrefix = prefix;
+          if (fixedItems !== items) fixedPacket = { ...outbound, [key]: fixedItems };
+        }
+        const scale = inTurn ? calibration : 1;
+        const prepare = (packet: unknown) => {
+          estimate = Buffer.byteLength(JSON.stringify(packet)) / 4;
+          const decision = tracker.prepareRequest(estimate, scale);
+          predictedRaw = decision.raw;
+          return decision;
+        };
+        const decision = prepare(outbound);
+        replayableEstimate = fixedPacket === outbound ? estimate : Buffer.byteLength(JSON.stringify(fixedPacket)) / 4;
+        if (!decision.wrapUp || !Array.isArray(items)) return outbound;
+        const wrapped = { ...outbound, [key]: [...items, { role: "user", content: WRAP_UP_NOTE }] };
+        prepare(wrapped);
+        return wrapped;
+      },
+      fetch(input: RequestInfo | URL, init?: RequestInit) {
+        signal.throwIfAborted();
+        dispatched = true;
+        return (options.fetch ?? globalThis.fetch)(input, init);
+      },
+      async onResponse(response: { status: number }, selected: unknown) {
+        dispatched = true;
+        rejected = response.status >= 400;
+        await options.onResponse?.(response, selected);
+      },
+      async onProviderStreamEvent(event: any, selected: any) {
+        // OpenAI streams can update input usage without emitting a text or tool delta.
+        const responses = selected.api === "openai-responses";
+        if (responses || selected.api === "openai-completions") {
+          const usage = responses ? event?.response?.usage : event?.usage ?? event?.choices?.[0]?.usage;
+          const raw = responses ? usage?.input_tokens : usage?.prompt_tokens;
+          if (Number.isSafeInteger(raw) && raw >= 0) {
+            const details = responses ? usage.input_tokens_details : usage.prompt_tokens_details;
+            const cacheRead = details?.cached_tokens ?? usage.prompt_cache_hit_tokens ?? usage.cached_tokens ?? 0;
+            const cacheWrite = details?.cache_write_tokens ?? 0;
+            observePartial({ input: Math.max(0, raw - cacheRead - cacheWrite), cacheRead, cacheWrite,
+              output: responses ? usage.output_tokens : usage.completion_tokens });
+          }
+        }
+        await options.onProviderStreamEvent?.(event, selected);
+      },
+    });
+    let finalResult: PiAssistantUsage | undefined;
+    const result = async () => {
+      const message: PiAssistantUsage = await stream.result();
+      if (finalResult) return finalResult;
+      const usage = measuredUsage(message.usage) ?? latestUsage;
+      if (rejected) record({ state: "rejected", usage, predictedRaw });
+      else if (usage) {
+        const sample = { state: "measured", terminal: true, usage } as const;
+        const { raw } = measureAttemptUsage(sample);
+        if (inTurn && estimate && raw > 0) calibration = raw / estimate;
+        // Compare the next estimate with the previous reusable prefix at the
+        // same calibration. Missing usage still uses the full preflight estimate.
+        record({ ...sample, predictedRaw: inTurn && replayableEstimate !== undefined
+          ? Math.ceil(replayableEstimate * calibration) : predictedRaw });
+      } else if (dispatched && predictedRaw !== undefined) {
+        record({ state: "missing_usage", terminal: true, predictedRaw });
+      } else record({ state: "failed_before_send", predictedRaw });
+      if (!inTurn) {
+        if (sourceSignal && message.stopReason === "error" && !signal.aborted) {
+          summaryRuns.set(sourceSignal, { tracker, id, attempt });
+        } else {
+          if (sourceSignal) summaryRuns.delete(sourceSignal);
+          tracker.dispose();
+        }
+        resetPrefix();
+      }
+      finalResult = tracker.signal.aborted
+        ? { ...message, stopReason: "aborted", errorMessage: tracker.signal.reason.message }
+        : message;
+      return finalResult;
+    };
+    return {
+      result,
+      async *[Symbol.asyncIterator]() {
+        for await (const event of stream) {
+          if (event.type === "done" || event.type === "error") {
+            const message = await result();
+            yield tracker.signal.aborted ? { type: "error", reason: "aborted", error: message } : event;
+          } else {
+            if (model.api !== "openai-completions" && model.api !== "openai-responses") {
+              observePartial(measuredUsage(event.partial?.usage));
+            }
+            yield event;
+          }
+        }
+      },
+    };
+  };
+  return {
+    isActive: () => active,
+    resetPrefix,
+    attach(session: any, onBegin: () => void, onEvent: (event: any) => void) {
+      return session.subscribe((event: any) => {
+        if (event.type === "agent_start" && !active) {
+          active = true;
+          retrying = false;
+          resetPrefix();
+          budget.beginTurn().signal.addEventListener("abort", () => { void session.abort(); }, { once: true });
+          onBegin();
+        }
+        if (event.type === "auto_retry_start") retrying = true;
+        if (event.type === "agent_settled") {
+          active = false;
+          retrying = false;
+          budget.dispose();
+        }
+        onEvent(event);
+      });
+    },
+  };
+}
+
 /** Create an isolated Pi session. All engine mutations originate in Pi tool callbacks. */
 export async function createRealPiSession(isolationRoot: string, runtime?: RuntimeEngine, options: RealPiOptions = {}): Promise<RealPiSessionHandle> {
   const root = resolve(isolationRoot);
@@ -166,52 +358,7 @@ export async function createRealPiSession(isolationRoot: string, runtime?: Runti
   await modelRuntime.refresh({ allowNetwork: false });
   const blockedToolCalls: string[] = []; const modelToolCalls: string[] = []; let activeTools: readonly string[] = []; const registeredMusicTools: string[] = []; let contextHook = false; let compactionHook = false; let settleHook = false; let settleContinuationCount = 0; let compactionSummary: string | undefined; let input_tokens = 0; let output_tokens = 0; let lastStopReason: string | undefined; let lastErrorMessage: string | undefined;
   const budget = new ExecutionBudgetTracker(options.budgetLimits);
-  let roundActive = false;
-  let wrapUpSent = false;
-  let pendingRequestBytes: number | undefined;
-  // Start with a byte-based estimate and calibrate against the last metered request.
-  let inputTokensPerByte = 1 / 4;
-  const inputLimit = budget.caps.input;
-  if (external && inputLimit !== "unlimited") {
-    const streamSimple = modelRuntime.streamSimple.bind(modelRuntime);
-    type WirePayload = { messages: readonly unknown[] } | { input: readonly unknown[] };
-    type PayloadHook = (payload: WirePayload, requestModel: unknown) => unknown;
-    modelRuntime.streamSimple = (requestModel: unknown, context: unknown, requestOptions?: { onPayload?: PayloadHook }) => {
-      if (!roundActive) return streamSimple(requestModel, context, requestOptions);
-      return streamSimple(requestModel, context, {
-        ...requestOptions,
-        // Guard the completed provider payload after Pi's extension transforms.
-        // The provider propagates failures from this callback before transport.
-        async onPayload(payload: WirePayload, selected: unknown) {
-          let outbound = (await requestOptions?.onPayload?.(payload, selected) ?? payload) as WirePayload;
-          budget.check();
-          const spent = budget.snapshot().inputTokens;
-          let bytes = Buffer.byteLength(JSON.stringify(outbound));
-          const nextInput = Math.ceil(bytes * inputTokensPerByte);
-          const checkInputLimit = (estimate: number) => {
-            if (!shouldWrapUpBeforeRequest(spent, estimate, inputLimit)) return;
-            budget.cancel(PREDICTED_INPUT_LIMIT);
-            budget.signal.throwIfAborted();
-          };
-          checkInputLimit(nextInput);
-          // Warn when the current request would leave less than another request's
-          // worth of input, or use the final 20% of the round budget.
-          if (!wrapUpSent && shouldWrapUpBeforeRequest(spent,
-            nextInput + Math.max(nextInput, Math.ceil(inputLimit * 0.2)), inputLimit)) {
-            const note = { role: "user", content: WRAP_UP_NOTE };
-            outbound = "messages" in outbound
-              ? { ...outbound, messages: [...outbound.messages, note] }
-              : { ...outbound, input: [...outbound.input, note] };
-            bytes = Buffer.byteLength(JSON.stringify(outbound));
-            checkInputLimit(bytes * inputTokensPerByte);
-            wrapUpSent = true;
-          }
-          pendingRequestBytes = bytes;
-          return outbound;
-        },
-      });
-    };
-  }
+  const metering = meterPiRequests(modelRuntime, budget, options.budgetLimits);
   const selectedToolNames: readonly string[] = V2_MUSIC_TOOL_NAMES;
   const selectedToolSet = new Set<string>(selectedToolNames);
   const musicMemory = options.musicMemory ?? new MusicInvariantsMemory();
@@ -278,9 +425,8 @@ export async function createRealPiSession(isolationRoot: string, runtime?: Runti
             runtime.emit("task_progress", readback ? "ACTIVE" : "BLOCKED", { message: `music tool ${name} readback`, stage: name, evidence_status: "readback", engine_revision: result.revision ?? 0 }, id, result.revision ?? 0, readback ? undefined : "PARTIAL");
           }
         }
-        const body = capabilityResultBody(result);
-        const details = compactToolPayload(name, { operation, operation_id: result.operation_id,
-          ...(audioRequest ? redactAudioReading(body) as typeof body : body), readback });
+        const details = compactPiToolReceipt(name, result, { operation, operation_id: result.operation_id, readback },
+          audioRequest, { memory: musicMemory, args: params });
         return { content: [{ type: "text", text: JSON.stringify(details) }], details, structuredContent: details, isError: result.status !== "succeeded" || !readback };
       } }; pi.registerTool?.(definition); if (!registeredMusicTools.includes(name)) registeredMusicTools.push(name);
     }
@@ -288,7 +434,10 @@ export async function createRealPiSession(isolationRoot: string, runtime?: Runti
     const musicTools = uniqueNames([...selectedToolNames, musicSkillTool.name]); activeTools = musicTools;
     pi.on("session_start", () => { pi.setActiveTools?.(musicTools); activeTools = uniqueNames(pi.getActiveTools?.() ?? musicTools); });
     registerMusicSessionSecurity(pi, (name) => blockedToolCalls.push(name));
-    pi.on("agent_before_settle", async (event: any) => { settleHook = true; if (!runtime || options.autoSettle === false) return { continue: false }; const result = await runtime.settle(); if (result.decision.continue) { settleContinuationCount += 1; event.entries.push({ type: "custom", customType: "music-agent-proof-gap", data: { missing: result.missing, proof_hash: result.decision.proof_hash } }); } return { continue: result.decision.continue }; });
+    pi.on("model_select", metering.resetPrefix);
+    pi.on("session_tree", metering.resetPrefix);
+    pi.on("cache_warming_decision", () => ({ action: "stop" }));
+    pi.on("agent_before_settle", async (event: any) => { settleHook = true; if (budget.signal.aborted || !runtime || options.autoSettle === false) return { continue: false }; const result = await runtime.settle(); if (result.decision.continue) { settleContinuationCount += 1; event.entries.push({ type: "custom", customType: "music-agent-proof-gap", data: { missing: result.missing, proof_hash: result.decision.proof_hash } }); } return { continue: result.decision.continue }; });
     pi.on("context_with_system", buildVocalContextHook({
       skills,
       instruction: systemInstruction,
@@ -305,11 +454,12 @@ export async function createRealPiSession(isolationRoot: string, runtime?: Runti
         budget.recordContextFold(optimized.foldedCount, optimized.savedChars);
       },
     }));
-    pi.on("session_before_compact", buildSessionBeforeCompactHook(musicMemory, runtime, (summary) => {
-      compactionHook = true;
-      compactionSummary = summary;
+    pi.on("session_before_compact", buildSessionBeforeCompactHook(musicMemory, runtime, {
+      projectBranch: coding.buildSessionProjection,
+      activeTurn: metering.isActive,
+      onSummary(summary) { compactionHook = true; compactionSummary = summary; },
     }));
-    pi.on("session_compact", () => { compactionHook = true; return undefined; });
+    pi.on("session_compact", () => { compactionHook = true; metering.resetPrefix(); });
   };
   const loader = new coding.DefaultResourceLoader({ cwd: root, agentDir: join(root, "pi-agent"), extensionFactories: [extensionFactory], noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true }); await loader.reload(); const manager = coding.SessionManager.inMemory(root);
   const sessionOptions: Record<string, unknown> = { cwd: root, agentDir: join(root, "pi-agent"), modelRuntime, model, noTools: true, excludeTools: [...CODING_TOOLS], resourceLoader: loader, sessionManager: manager };
@@ -318,7 +468,7 @@ export async function createRealPiSession(isolationRoot: string, runtime?: Runti
   const readDeclaredToolNames = (): string[] => uniqueNames((session.getActiveToolNames?.() ?? session.getActiveTools?.() ?? (session as any).agent?.state?.tools?.map((tool: any) => tool.name) ?? activeTools) as string[]);
   activeTools = readDeclaredToolNames();
   let lastTurnStartMs = Date.now();
-  const unsubscribe = session.subscribe((event: any) => {
+  const unsubscribe = metering.attach(session, () => executeMusicTool.beginTurn(), (event: any) => {
     if (event.type === "turn_start") lastTurnStartMs = Date.now();
     if (event.type === "session_start") activeTools = readDeclaredToolNames();
     if (event.type === "tool_execution_end" && CODING_TOOLS.has(event.toolName)) blockedToolCalls.push(String(event.toolName));
@@ -329,17 +479,12 @@ export async function createRealPiSession(isolationRoot: string, runtime?: Runti
       const inTok = Number(message.usage.input ?? 0);
       const outTok = Number(message.usage.output ?? 0);
       const cacheTok = Number(message.usage.cacheRead ?? 0);
-      const rawInput = inTok + cacheTok + Number(message.usage.cacheWrite ?? 0);
       input_tokens += inTok;
       output_tokens += outTok;
-      if (pendingRequestBytes && rawInput > 0 && Number.isFinite(rawInput))
-        inputTokensPerByte = rawInput / pendingRequestBytes;
-      budget.recordUsage(rawInput, outTok);
       const now = Date.now();
       options.tracer?.recordTurn({ input_tokens: inTok, output_tokens: outTok, cache_read_tokens: cacheTok, duration_ms: Math.max(0, now - lastTurnStartMs) });
       lastTurnStartMs = now;
     }
-    pendingRequestBytes = undefined;
     if (message.stopReason === "error" || message.errorMessage) {
       lastStopReason = message.stopReason === undefined ? undefined : redactMessage(message.stopReason);
       lastErrorMessage = message.errorMessage === undefined ? undefined : redactMessage(message.errorMessage);
@@ -348,18 +493,8 @@ export async function createRealPiSession(isolationRoot: string, runtime?: Runti
   });
   const probe: RealPiProbe = { available: true, sessionCreated: true, providerRegistered: modelRuntime.getModel(external?.provider ?? "offline-deterministic", external?.id ?? "replay-v1") !== undefined, activeTools, declaredToolNames: readDeclaredToolNames(), registeredMusicTools: Object.freeze(uniqueNames(registeredMusicTools)), blockedToolCalls, modelToolCalls, input_tokens, output_tokens, contextHook, compactionHook, settleHook, settleContinuationCount, compactionSummary, branchId: manager.getLeafId?.(), foldedToolResults, savedContextChars, get readonlyCacheHits() { return executeMusicTool.getReadCacheStats().hits; }, readbackSkipped, batchCalls, cacheStableSystemPrefix, budget: budget.snapshot() };
   const exercise = async (prompt = external ? "Complete the requested music task using only the registered music tools. Inspect the session first, then perform the task and report evidence." : `Run the ${options.fauxScenario ?? "security"} music task using registered music tools; never use coding tools.`): Promise<RealPiProbe> => {
-    budget.beginTurn();
-    executeMusicTool.beginTurn();
-    wrapUpSent = false;
-    pendingRequestBytes = undefined;
     lastStopReason = lastErrorMessage = undefined;
-    budget.signal.addEventListener("abort", () => { void session.abort(); }, { once: true });
-    roundActive = true;
-    try { await session.prompt(prompt); } finally { roundActive = false; budget.dispose(); }
-    if (budget.signal.reason?.message === PREDICTED_INPUT_LIMIT) {
-      lastStopReason = "aborted";
-      lastErrorMessage = PREDICTED_INPUT_LIMIT;
-    }
+    await session.prompt(prompt);
     contextHook = true;
     if (!budget.signal.aborted && options.autoSettle !== false && !settleHook && runtime) {
       const fallbackGate = await runtime.settle();
@@ -382,7 +517,7 @@ export async function createRealPiSession(isolationRoot: string, runtime?: Runti
       foldedToolResults, savedContextChars, readbackSkipped, batchCalls, cacheStableSystemPrefix, budget: budget.snapshot(),
     });
   };
-  return { session, probe, exercise, close: async () => { try { session.abort?.(); } catch {} unsubscribe(); await session.dispose?.(); faux?.unregister(); } };
+  return { session, probe, exercise, close: async () => { try { await session.abort?.(); } catch {} unsubscribe(); budget.dispose(); await session.dispose?.(); faux?.unregister(); } };
 }
 
 function fauxResponses(ai: any, scenario: FauxScenario): any[] { const call = (name: string, args: Record<string, unknown>, id: string) => ai.fauxAssistantMessage(ai.fauxToolCall(name, args, { id }), { stopReason: "toolUse" }); if (scenario === "security") return [ai.fauxAssistantMessage(ai.fauxToolCall("bash", { command: "echo forbidden" }, { id: "security:bash" }), { stopReason: "toolUse" }), ai.fauxAssistantMessage("coding tool was blocked")]; if (scenario === "orchestration") return [call("music_inspect", { view: "discover" }, "discover-1"), call("music_inspect", { view: "discover" }, "discover-2"), call("music_inspect", { view: "discover" }, "discover-3"), call("music_inspect", { view: "discover" }, "discover-4"), call("music_inspect", { view: "discover" }, "discover-5"), ai.fauxAssistantMessage("V2 inspection complete")]; if (scenario === "revision") return [call("music_midi_edit", { track_id: "target", notes: [{ pitch: 64, start: 1, length: 1, velocity: 90 }] }, "revision"), ai.fauxAssistantMessage("revision complete")]; return [call("music_inspect", { view: "discover" }, "probe:discover"), ai.fauxAssistantMessage("probe complete")]; }

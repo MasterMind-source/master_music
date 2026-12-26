@@ -2,10 +2,15 @@ import { join, resolve } from "node:path";
 import { createSkillStore, createTurnSkills, musicSkillTool } from "./skills.ts";
 import type { MusicInvariantsMemory } from "../../music-domain/src/music-memory.ts";
 import type { RuntimeEngine } from "../../runtime-core/src/runtime.ts";
-import { buildCacheStableContext, extractMessageText, isSyntheticContextMessage, toolReadbackBody,
-  type CacheStableContextResult, type FoldOptions } from "./context-optimizer.ts";
+import { buildCacheStableContext, compactToolPayload, extractMessageText, isSyntheticContextMessage,
+  opaqueReplay, planHistoryProjection, toolReadbackBody, unsafeReceipt, type CacheStableContextResult,
+  type CoreContextMessage, type FoldOptions } from "./context-optimizer.ts";
+import type { CapabilityResponse } from "../../integration-port/src/index.ts";
+import { redactAudioReading } from "../../runtime-core/src/audio-reference.ts";
+import { budgetActiveScoreMessages, budgetScoreMessages } from "./score-budget.ts";
 import { APP_NAME } from "./branding.ts";
-import { buildFullSongContextGuidance } from "./v2-tools-contract.ts";
+import { buildFullSongContextGuidance, needsRecovery } from "./memory-sync.ts";
+import { capabilityResultBody } from "./tool-executor.ts";
 import { isReadOnlyMusicTool, isVocalInspection } from "./tool-read-policy.ts";
 import { v2ToolDeclarationForModel, v2VocalPatchSchemaForModel, type V2MusicToolName } from "./v2-tool-schemas.ts";
 import { redactSecretsAndHostPaths } from "../../runtime-core/src/security.ts";
@@ -109,6 +114,36 @@ export function registerMusicSkills(pi: any, projectRoot: string, store =
   };
 }
 
+export const FORMAL_REPLY_GUIDANCE = "Briefly record key arrangement and design decisions in your final reply. ";
+
+export function compactPiToolReceipt(
+  name: string, result: CapabilityResponse, metadata: Record<string, unknown>, audioRequest: boolean,
+  readContext?: { memory: MusicInvariantsMemory; args: Record<string, unknown> },
+) {
+  const body = capabilityResultBody(result);
+  const payload: Record<string, unknown> = { ...metadata, ...(audioRequest ? redactAudioReading(body) as typeof body : body) };
+  if (metadata.readback === false || body.readback === false) payload.readback = false;
+  const receipt = compactToolPayload(name, payload);
+  // The port flags inferred revisions. Older ports can also attest to a revision
+  // in the original receipt itself. The memory's current revision is not evidence.
+  const reportedRevision = (result.result as { revision?: unknown } | undefined)?.revision;
+  const confirmed = result.revision_confirmed === false || body.revision_confirmed === false ? false :
+    result.revision_confirmed === true || body.revision_confirmed === true ||
+    (Number.isSafeInteger(reportedRevision) && reportedRevision === body.revision) ? true : undefined;
+  const evidence = Object.fromEntries(["session_id", "revision", "project_state", "snapshot", "projectSnapshot",
+    "manual_edits", "manualEdits", "locks", "locked_scopes", "lockedScopes", "locked_tracks", "locked_track_ids",
+    "daw_locks", "dawLocks", "mode", "mix_only", "mixOnly", "read_only", "readOnly"].flatMap(key =>
+    Object.hasOwn(payload, key) ? [[key, payload[key]]] : []));
+  if (!audioRequest && confirmed && evidence.session_id && readContext && isReadOnlyMusicTool(name, readContext.args)) {
+    const snapshot = readContext.memory.snapshot();
+    if (snapshot.session_id === evidence.session_id && !Object.hasOwn(evidence, "lockedScopes")) {
+      evidence.lockedScopes = snapshot.locked_scopes;
+    }
+  }
+  return { ...receipt, ...redactSecretsAndHostPaths(evidence) as typeof evidence,
+    ...(confirmed !== undefined ? { revision_confirmed: confirmed } : {}) };
+}
+
 interface MusicContextOptions extends Omit<FoldOptions, "readbackScope"> {
   readonly instruction: string;
   readonly memory: MusicInvariantsMemory;
@@ -121,7 +156,7 @@ interface MusicContextOptions extends Omit<FoldOptions, "readbackScope"> {
 }
 
 export function buildContextWithSystemHook(options: MusicContextOptions) {
-  return async (event: { messages: readonly unknown[] }, ctx?: { model?: { contextWindow?: number } }, vocalGuidance?: string) => {
+  return async (event: { messages: readonly unknown[] }, ctx?: { model?: { contextWindow?: number; api?: string } }, vocalGuidance?: string) => {
     const { memory, runtime } = options;
     const snapshot = memory.snapshot();
     const guidance = buildFullSongContextGuidance(memory);
@@ -142,6 +177,17 @@ export function buildContextWithSystemHook(options: MusicContextOptions) {
       return { ...message, toolsAdded: message.toolsAdded.map((tool: { name: string }) =>
         Object.hasOwn(V2_OP_MAP, tool.name) ? { ...tool, ...v2ToolDeclarationForModel(tool.name as V2MusicToolName) } : tool) };
     });
+    // Pi's inherited checkpoint precedes every real turn and carries no calls.
+    // Keep its role on the outgoing transcript while the kernel plans user turns.
+    const firstUser = messages.findIndex(message => message.role === "user");
+    const checkpointIndex = messages.findIndex((message, index) =>
+      message.role === "compactionSummary" && (firstUser < 0 || index < firstUser));
+    const previousCheckpoint = messages[checkpointIndex];
+    const checkpoint = previousCheckpoint && { ...previousCheckpoint, role: "system" };
+    if (checkpoint) {
+      messages[checkpointIndex] = checkpoint;
+      if (checkpointIndex === 0) messages.unshift({ role: "system", content: options.instruction });
+    }
     let currentTurn = messages.length - 1;
     while (currentTurn >= 0 && messages[currentTurn]?.role !== "user") currentTurn--;
     const discloseVocalPatch = currentTurn >= 0 && messages.slice(currentTurn + 1).some((message: {
@@ -151,7 +197,16 @@ export function buildContextWithSystemHook(options: MusicContextOptions) {
       const body = toolReadbackBody(message);
       return body.status === "succeeded" && isVocalInspection(message.toolName, body);
     });
-    const context = buildCacheStableContext(messages, options.instruction, memoryJson, {
+    const policy = {
+      defaultApi: options.defaultApi ?? ctx?.model?.api,
+      isReadOnly: isReadOnlyMusicTool,
+      needsRecovery,
+      recoveryPending: snapshot.recovery_required,
+      protectedSkills: options.skills?.protectedSkills(),
+    };
+    // buildCacheStableContext projects full turns through the completed-turn kernel.
+    const projected = buildCacheStableContext(messages, options.instruction, memoryJson, {
+      ...policy,
       keepRecentToolTurns: options.keepRecentToolTurns,
       // Pi reports tokens. Use a character estimate for the folding thresholds.
       contextWindowChars: options.contextWindowChars ?? (ctx?.model?.contextWindow ?? 0) * 4,
@@ -160,11 +215,23 @@ export function buildContextWithSystemHook(options: MusicContextOptions) {
       musicInvariantsAnchor: guidance ? `${anchor} | ${guidance}` : anchor,
       sessionState: options.sessionState?.(),
       skillContext: options.skills?.context(),
-      protectedSkills: options.skills?.protectedSkills(),
       audioReadingOverrides: await options.audioReadingOverrides?.().catch(() => undefined),
       vocalGuidance,
       vocalPatchSchema: discloseVocalPatch ? JSON.stringify(v2VocalPatchSchemaForModel()) : undefined,
     });
+    const { turns, archiveEnd } = planHistoryProjection(projected.messages, policy);
+    const activeStart = turns.at(-1)?.start ?? projected.messages.length;
+    const prefix = budgetScoreMessages(projected.messages.slice(0, archiveEnd));
+    const active = projected.messages.slice(activeStart);
+    const scoreEligible = (message: CoreContextMessage) => message.role === "toolResult" &&
+      !opaqueReplay(message, policy.defaultApi) && !unsafeReceipt(message) &&
+      !unsafeReceipt(toolReadbackBody(message), needsRecovery) &&
+      (message.structuredContent === undefined || !unsafeReceipt(message.structuredContent, needsRecovery));
+    const budgeted = budgetActiveScoreMessages(active.filter(scoreEligible));
+    let scoreIndex = 0;
+    const context = { ...projected, messages: [...prefix, ...projected.messages.slice(archiveEnd, activeStart),
+      ...active.map(message => scoreEligible(message) ? budgeted[scoreIndex++]! : message)]
+      .map(message => message === checkpoint ? previousCheckpoint : message) };
     options.skills?.updateVisibility(context.messages);
     options.onOptimized?.(context);
     const contextWindow = ctx?.model?.contextWindow ?? 0;
@@ -179,7 +246,13 @@ export function buildContextWithSystemHook(options: MusicContextOptions) {
 export function buildSessionBeforeCompactHook(
   memory: MusicInvariantsMemory,
   runtime?: RuntimeEngine,
-  onSummary?: (summary: string) => void,
+  options: {
+    projectBranch?: (branch: readonly unknown[]) => {
+      entries: readonly { sourceEntry: { id: string; type: string }; messages: readonly CoreContextMessage[] }[];
+    };
+    activeTurn?: () => boolean;
+    onSummary?: (summary: string) => void;
+  } = {},
 ) {
   type PendingMessage = {
     role?: string;
@@ -188,9 +261,11 @@ export function buildSessionBeforeCompactHook(
     details?: unknown;
     error_code?: unknown;
     isError?: boolean;
+    stopReason?: string;
+    errorMessage?: string;
   };
   const excerpt = (text: string) => String(redactSecretsAndHostPaths(text)).trim().replace(/\s+/gu, " ").slice(0, 120);
-  return ({ preparation }: { preparation: {
+  return ({ preparation, branchEntries }: { branchEntries?: readonly unknown[]; preparation: {
     firstKeptEntryId: string;
     tokensBefore: number;
     messagesToSummarize?: readonly PendingMessage[];
@@ -202,7 +277,29 @@ export function buildSessionBeforeCompactHook(
     const prefix = workingMemory
       ? `Agent Core working memory invariants (read-only): ${JSON.stringify(workingMemory)} | Music invariants: ${anchor}`
       : `Music invariants (read-only): ${anchor}`;
-    const messages = [...(preparation.messagesToSummarize ?? []), ...(preparation.turnPrefixMessages ?? [])];
+    let { firstKeptEntryId } = preparation;
+    let messages = [...(preparation.messagesToSummarize ?? []), ...(preparation.turnPrefixMessages ?? [])];
+    if (branchEntries && options.projectBranch) {
+      const { entries } = options.projectBranch(branchEntries);
+      // Pi retains the raw branch. Plan the model's archived prefix using the full
+      // visible call groups, and keep a whole turn whenever Pi proposes splitting it.
+      const start = entries[0]?.sourceEntry.type === "compaction" ? 1 : 0;
+      const visible = entries.slice(start).flatMap(entry => entry.messages.map(message => ({ message, id: entry.sourceEntry.id })));
+      const proposedEntry = entries.findIndex(entry => entry.sourceEntry.id === firstKeptEntryId);
+      if (proposedEntry < start) return { cancel: true };
+      const proposedCut = entries.slice(start, proposedEntry).reduce((count, entry) => count + entry.messages.length, 0);
+      const plan = planHistoryProjection(visible.map(item => item.message), {
+        activeTurn: options.activeTurn?.(),
+        isReadOnly: isReadOnlyMusicTool,
+        needsRecovery,
+        recoveryPending: snapshot.recovery_required,
+      });
+      const cut = plan.turns.find(turn => proposedCut > turn.start && proposedCut < turn.end)?.start ?? proposedCut;
+      const archiveEnd = Math.min(cut, plan.archiveEnd);
+      if (!plan.turns.some(turn => turn.end <= archiveEnd) || !visible[archiveEnd]) return { cancel: true };
+      if (archiveEnd !== proposedCut) firstKeptEntryId = visible[archiveEnd]!.id;
+      messages = visible.slice(0, archiveEnd).map(item => item.message as PendingMessage);
+    }
     const intents = messages.filter((message) => message?.role === "user" && !isSyntheticContextMessage(message))
       .map(extractMessageText)
       .filter(text => text.trim())
@@ -217,16 +314,34 @@ export function buildSessionBeforeCompactHook(
       errorExcerpt = excerpt([typeof code === "string" ? `error_code=${code}` : "", text].filter(Boolean).join(" "));
       if (errorExcerpt) break;
     }
+    // Only visible text from successful final replies enters the model checkpoint.
+    // Pi's original audit entries (including replay metadata) stay in the raw branch.
+    const decisions: string[] = [];
+    for (let index = messages.length - 1; index >= 0 && decisions.length < 3; index--) {
+      const message = messages[index];
+      if (message?.role !== "assistant" || message.stopReason !== "stop" || message.errorMessage || message.customType) continue;
+      if (Array.isArray(message.content) && message.content.some(part => part?.type === "toolCall")) continue;
+      const text = typeof message.content === "string" ? message.content :
+        Array.isArray(message.content) ? message.content.flatMap(part =>
+          part?.type === "text" && typeof part.text === "string" ? [part.text] : []).join("\n") : "";
+      const clean = String(redactSecretsAndHostPaths(text))
+        .replace(/\x60{3}[\s\S]*?(?:\x60{3}|$)|~{3}[\s\S]*?(?:~{3}|$)/gu, "")
+        .replace(/<(think|thinking|reasoning|reasoning_content|analysis)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/giu, "")
+        .replace(/<[^>]*>/gu, " ").replace(/[\p{Cc}\p{Cf}]/gu, " ")
+        .trim().replace(/\s+/gu, " ").slice(0, 480);
+      if (clean) decisions.unshift(clean);
+    }
     const summary = [
       prefix,
       intents.length ? `Recent user intent: ${intents.join(" || ")}` : "",
       errorExcerpt ? `Recent error context: ${errorExcerpt}` : "",
+      decisions.length ? `Formal reply decisions: ${decisions.join(" || ")}` : "",
     ].filter(Boolean).join(" | ");
-    onSummary?.(summary);
+    options.onSummary?.(summary);
     return {
       compaction: {
         summary,
-        firstKeptEntryId: preparation.firstKeptEntryId,
+        firstKeptEntryId,
         tokensBefore: preparation.tokensBefore,
         details: {
           ...(workingMemory ? { working_memory: workingMemory, working_memory_hash: workingMemory.hash } : {}),

@@ -12,7 +12,7 @@ import { assertIsolatedPath, redactSecretsAndHostPaths } from "../../runtime-cor
 import type { IsolatedPreferenceStore } from "../../runtime-core/src/preferences.ts";
 import { ExecutionTracer } from "../../runtime-core/src/trace.ts";
 import type { ModelRouter } from "../../runtime-core/src/resilience.ts";
-import { ExecutionBudgetTracker } from "../../runtime-core/src/budget.ts";
+import { ExecutionBudgetTracker, type ExecutionBudgetLimits } from "../../runtime-core/src/budget.ts";
 import { MusicInvariantsMemory } from "../../music-domain/src/music-memory.ts";
 import { SECTION_REUSE_GUIDANCE } from "../../music-domain/src/section-planner.ts";
 import { AudioReadingStore } from "../../runtime-core/src/audio-reading-store.ts";
@@ -20,9 +20,9 @@ import { normalizeAudioPathsInPrompt } from "../../runtime-core/src/audio-refere
 import type { LocalAudioPlayer } from "../../runtime-core/src/local-player.ts";
 import type { WorkbenchStateStore } from "../../runtime-core/src/workbench-state.ts";
 import { AUDIO_READING_GUIDANCE, WorkbenchCommands, type Summary, type WorkbenchNotify } from "./workbench-commands.ts";
-import { buildSessionBeforeCompactHook, createAutoFallbackController, getFallbackTarget, CODING_TOOLS, registerMusicSkills, registerMusicSessionSecurity } from "./pi-session-bridge.ts";
+import { buildSessionBeforeCompactHook, FORMAL_REPLY_GUIDANCE, createAutoFallbackController, getFallbackTarget, CODING_TOOLS, registerMusicSkills, registerMusicSessionSecurity } from "./pi-session-bridge.ts";
 import { installBuiltinCommandOverrides, registerSlashCommands } from "./slash-commands.ts";
-import { buildVocalContextHook, loadIsolatedPi, resolveModelLimits } from "./real-pi.ts";
+import { buildVocalContextHook, loadIsolatedPi, meterPiRequests, resolveModelLimits } from "./real-pi.ts";
 import { APP_NAME, renderMasterMusicHeader, type MasterMusicHeaderInfo } from "./branding.ts";
 import { discoverHqPacks } from "./hq-packs.ts";
 import {
@@ -44,7 +44,7 @@ const MUSIC_SYSTEM_INSTRUCTION =
   "Use music_style(action=seam_list) to discover optional arrangement presets and mix capabilities. " +
   "Prefer music_batch to reduce round-trips. Never attempt coding or shell tools. Report factual tool results and artifact paths clearly. " +
   "Check music_analyze(mode=audio_transcribe, list_providers_only=true) for mounted AMT engines. Use available basic_pitch_onnx for solos and demucs_basic_pitch for full mixes; never assume external models are installed. " +
-  AUDIO_READING_GUIDANCE + SECTION_REUSE_GUIDANCE;
+  FORMAL_REPLY_GUIDANCE + AUDIO_READING_GUIDANCE + SECTION_REUSE_GUIDANCE;
 
 export interface WwProfile {
   readonly providerId: string;
@@ -89,6 +89,7 @@ export interface PiMusicInteractiveOptions {
   readonly musicMemory?: MusicInvariantsMemory;
   readonly preferences?: IsolatedPreferenceStore;
   readonly tracer?: ExecutionTracer;
+  readonly budgetLimits?: ExecutionBudgetLimits;
   readonly modelRouter?: ModelRouter;
   readonly persistSession?: boolean;
   readonly engineKind?: "lite" | "ardour";
@@ -205,7 +206,8 @@ export async function createPiMusicInteractiveSession(options: PiMusicInteractiv
   const toolProfile = options.toolProfile ?? "v2";
   const selectedToolNames = V2_MUSIC_TOOL_NAMES;
   const musicMemory = options.musicMemory ?? new MusicInvariantsMemory();
-  const budget = new ExecutionBudgetTracker();
+  const budget = new ExecutionBudgetTracker(options.budgetLimits);
+  const metering = meterPiRequests(modelRuntime, budget, options.budgetLimits);
   const tracer = options.tracer ?? new ExecutionTracer(options.taskId);
   let estCtxPct = 0;
   let runtimeHost: any;
@@ -359,7 +361,7 @@ export async function createPiMusicInteractiveSession(options: PiMusicInteractiv
 
   const musicExtensionFactory = (pi: any) => {
     const skills = registerMusicSkills(pi, root, undefined, budget);
-    registerWorkbenchTools(pi, { ...options, tracer }, workbench, executeMusicTool, (ui) => { activeUiCtx = ui; }, refreshStatusUi,
+    registerWorkbenchTools(pi, { ...options, musicMemory, tracer }, workbench, executeMusicTool, (ui) => { activeUiCtx = ui; }, refreshStatusUi,
       budget);
 
     // 2. Hard pure-music policy guards (block coding tools + !bash escape)
@@ -384,7 +386,9 @@ export async function createPiMusicInteractiveSession(options: PiMusicInteractiv
         void command.then(() => pendingPackCommands.delete(command), () => pendingPackCommands.delete(command));
       });
     });
-    pi.on("model_select", () => refreshStatusUi());
+    pi.on("model_select", () => { metering.resetPrefix(); refreshStatusUi(); });
+    pi.on("session_tree", metering.resetPrefix);
+    pi.on("cache_warming_decision", () => ({ action: "stop" }));
     pi.on("after_provider_response", (event: { status: number }) => fallbackController.observeProviderResponse(event.status));
     pi.on("session_shutdown", async () => {
       budget.dispose();
@@ -408,7 +412,11 @@ export async function createPiMusicInteractiveSession(options: PiMusicInteractiv
       sessionState: () => workbench.sessionState(),
       audioReadingOverrides: () => workbench.readingOverridesContext(),
     }, () => projectSummary));
-    pi.on("session_before_compact", buildSessionBeforeCompactHook(musicMemory, options.runtime));
+    pi.on("session_before_compact", buildSessionBeforeCompactHook(musicMemory, options.runtime, {
+      projectBranch: coding.buildSessionProjection,
+      activeTurn: metering.isActive,
+    }));
+    pi.on("session_compact", metering.resetPrefix);
 
     registerSlashCommands(pi, registeredCommands, builtinCommandOverrides, {
       options: { ...options, budget, tracer }, workbench, setActiveUiCtx: (ui: any) => { activeUiCtx = ui; }, uiNotify, refreshStatusUi,
@@ -438,6 +446,7 @@ export async function createPiMusicInteractiveSession(options: PiMusicInteractiv
       sessionManager = coding.SessionManager.create(root, sessionsDir);
     }
   }
+  let disposeMetering: (() => void) | undefined;
   const createRuntime = async (runtimeOpts: { cwd: string; agentDir: string; sessionManager: any; sessionStartEvent?: any }) => {
     const services = await coding.createAgentSessionServices({
       cwd: runtimeOpts.cwd,
@@ -458,6 +467,38 @@ export async function createPiMusicInteractiveSession(options: PiMusicInteractiv
       model,
       noTools: "builtin",
       excludeTools: [...CODING_TOOLS],
+    });
+    let lastTurnStartMs = Date.now();
+    let finalOutcome: "completed" | "error" | "aborted" | "truncated" = "aborted";
+    disposeMetering?.();
+    disposeMetering = metering.attach(created.session, () => {
+      fallbackController.beginTurn();
+      executeMusicTool.beginTurn();
+    }, (event: any) => {
+      if (event.type === "turn_start") lastTurnStartMs = Date.now();
+      if (event.type === "agent_end" && !event.willRetry) {
+        const assistant = [...(event.messages ?? [])].reverse().find((message: any) => message?.role === "assistant");
+        if (!assistant || assistant.stopReason === "aborted") finalOutcome = "aborted";
+        else if (assistant.stopReason === "length") finalOutcome = "truncated";
+        else finalOutcome = assistant.stopReason === "error" ? "error" : "completed";
+      }
+      if (event.type === "agent_settled") {
+        fallbackController.completeTurn(event.aborted || finalOutcome === "truncated" ? "aborted" : finalOutcome);
+        if (budget.signal.reason?.message === "input_tokens_exceeded") {
+          activeUiCtx?.notify?.("已达到本轮模型输入预算，可用 /trace 查看 raw 与 miss 用量。", "warning");
+        }
+        finalOutcome = "aborted";
+      }
+      if (event.type === "message_end" && event.message?.role === "assistant" && event.message.usage) {
+        const now = Date.now();
+        tracer.recordTurn({
+          input_tokens: Number(event.message.usage.input ?? 0),
+          output_tokens: Number(event.message.usage.output ?? 0),
+          cache_read_tokens: Number(event.message.usage.cacheRead ?? 0),
+          duration_ms: Math.max(0, now - lastTurnStartMs),
+        });
+        lastTurnStartMs = now;
+      }
     });
     return { ...created, services, diagnostics: [...services.diagnostics] };
   };
@@ -493,39 +534,6 @@ export async function createPiMusicInteractiveSession(options: PiMusicInteractiv
     interactiveMode.ui.terminal.setTitle(safeText(`${APP_NAME} — ${options.taskId}`));
   };
 
-  let lastTurnStartMs = Date.now();
-  let finalOutcome: "completed" | "error" | "aborted" | "truncated" = "aborted";
-  const unsubscribeTrace = runtimeHost.session?.subscribe?.((event: any) => {
-    if (event?.type === "turn_start") lastTurnStartMs = Date.now();
-    if (event?.type === "agent_start") {
-      fallbackController.beginTurn();
-      executeMusicTool.beginTurn();
-      budget.beginTurn().signal.addEventListener("abort", () => { void runtimeHost.session.abort(); }, { once: true });
-    }
-    if (event?.type === "agent_end" && !event.willRetry) {
-      const assistant = [...(event.messages ?? [])].reverse().find((message: any) => message?.role === "assistant");
-      if (!assistant || assistant.stopReason === "aborted") finalOutcome = "aborted";
-      else if (assistant.stopReason === "length") finalOutcome = "truncated";
-      else finalOutcome = assistant.stopReason === "error" ? "error" : "completed";
-    }
-    if (event?.type === "agent_settled") {
-      budget.dispose();
-      // Pi renders the truncated message itself. Keep fallback tracking neutral.
-      fallbackController.completeTurn(event.aborted || finalOutcome === "truncated" ? "aborted" : finalOutcome);
-      finalOutcome = "aborted";
-    }
-    if (event?.type === "message_end" && event?.message?.role === "assistant" && event.message.usage) {
-      const now = Date.now();
-      budget.recordUsage(Number(event.message.usage.input ?? 0) + Number(event.message.usage.cacheRead ?? 0) + Number(event.message.usage.cacheWrite ?? 0), Number(event.message.usage.output ?? 0));
-      tracer.recordTurn({
-        input_tokens: Number(event.message.usage.input ?? 0),
-        output_tokens: Number(event.message.usage.output ?? 0),
-        cache_read_tokens: Number(event.message.usage.cacheRead ?? 0),
-        duration_ms: Math.max(0, now - lastTurnStartMs),
-      });
-      lastTurnStartMs = now;
-    }
-  });
   const activeTools: string[] = runtimeHost.session.getActiveToolNames?.() ?? [...selectedToolNames, musicSkillTool.name];
 
   return {
@@ -538,7 +546,7 @@ export async function createPiMusicInteractiveSession(options: PiMusicInteractiv
       await stopInstaller();
       disposePlayerListener?.();
       try { await options.localPlayer?.close(); } catch {}
-      try { unsubscribeTrace?.(); } catch {}
+      try { disposeMetering?.(); } catch {}
       try { interactiveMode.stop?.(); } catch {}
       try { await runtimeHost.dispose?.(); } catch {}
       try { faux?.unregister(); } catch {}

@@ -251,7 +251,7 @@ test("migration is durable, preserves enabled state and leaves existing skills i
   assert.deepEqual(reopened.migrateLegacy(legacy), { migrated: 0, skills: first.skills });
 });
 
-test("the TUI hooks expose only dynamic skill data and reload after folding", async t => {
+test("the TUI hooks preserve an active skill receipt and restore its allowance when it leaves context", async t => {
   const { store, project } = fixture(t);
   store.saveUser(input("composite-test-skill", "测试指令".repeat(1200)));
   const events = new Map<string, (event: any) => unknown>();
@@ -270,9 +270,13 @@ test("the TUI hooks expose only dynamic skill data and reload after folding", as
   assert.doesNotMatch(before.messages.at(-1).content[0].text, /测试指令/);
   const request = load("composite-test-skill");
   const result = await tool.execute("first", request);
-  const folded = await hook({ messages: [...before.messages, { ...result, role: "toolResult", toolName: tool.name, toolCallId: "first" }] });
-  assert.match(folded.messages.at(-2).content[0].text, /folded music_skill/);
-  assert.equal(folded.messages.at(-1).customType, "music-working-memory");
+  const call = { role: "assistant", stopReason: "toolUse",
+    content: [{ type: "toolCall", name: tool.name, id: "first", arguments: request }] };
+  const receipt = { ...result, role: "toolResult", toolName: tool.name, toolCallId: "first" };
+  const active = await hook({ messages: [...before.messages, call, receipt] });
+  assert.deepEqual(active.messages.slice(-3, -1), [call, receipt]);
+  assert.equal(active.messages.at(-1).customType, "music-working-memory");
+  await hook({ messages: before.messages }); // Pi supplied a replay projection without the old load.
   assert.deepEqual(await tool.execute("second", request), result);
   store.setMode("composite-test-skill", "off");
   events.get("message_start")!({ message });

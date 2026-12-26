@@ -1,14 +1,15 @@
 import { prepareMixArguments } from "../../../../music_integration/mix-wire.ts";
 import { audioOperation, projectIndependentOperation } from "../../integration-port/src/audio-operation.ts";
+import type { MusicInvariantsMemory } from "../../music-domain/src/music-memory.ts";
 import type { CapabilityPort } from "../../integration-port/src/index.ts";
 import { redactAudioReading, toAuthorizedAudioRef } from "../../runtime-core/src/audio-reference.ts";
 import { withExponentialBackoff } from "../../runtime-core/src/resilience.ts";
 import type { RuntimeEngine } from "../../runtime-core/src/runtime.ts";
 import { redactSecretsAndHostPaths } from "../../runtime-core/src/security.ts";
 import type { ExecutionTracer } from "../../runtime-core/src/trace.ts";
-import { compactToolPayload, normalizeBatchSteps } from "./context-optimizer.ts";
-import { V2_OP_MAP } from "./pi-session-bridge.ts";
-import { V2_MUSIC_TOOL_NAMES, v2ToolDescriptions, v2ToolSchemas, capabilityResultBody, isReadOnlyMusicTool, type createMusicToolExecutor } from "./v2-tools-contract.ts";
+import { normalizeBatchSteps } from "./context-optimizer.ts";
+import { compactPiToolReceipt, V2_OP_MAP } from "./pi-session-bridge.ts";
+import { V2_MUSIC_TOOL_NAMES, v2ToolDescriptions, v2ToolSchemas, isReadOnlyMusicTool, type createMusicToolExecutor } from "./v2-tools-contract.ts";
 import type { WorkbenchCommands } from "./workbench-commands.ts";
 
 function isRetryableMusicToolOp(operation: string, params: Record<string, unknown>): boolean {
@@ -24,6 +25,7 @@ function isRetryableMusicToolOp(operation: string, params: Record<string, unknow
 interface ToolRegistrationOptions {
   readonly capabilityPort?: CapabilityPort;
   readonly runtime: RuntimeEngine;
+  readonly musicMemory: MusicInvariantsMemory;
   readonly mcpWorkspace?: string;
   readonly allowedAudioDirs?: readonly string[];
   readonly tracer?: ExecutionTracer;
@@ -107,8 +109,7 @@ export function registerWorkbenchTools(
           if (!audioRequest) options.runtime.emit("task_progress", result.status === "succeeded" ? "ACTIVE" : "BLOCKED", { message: `tool ${name} ${result.status}`, stage: name, evidence_status: "terminal", engine_revision: result.revision ?? expected ?? 0 }, id, result.revision ?? expected ?? 0);
           void options.runtime.flush();
           refreshStatusUi(ctx?.ui);
-          const body = capabilityResultBody(result);
-          const safe = compactToolPayload(name, { operation, ...(audioRequest ? redactAudioReading(body) as typeof body : body) });
+          const safe = compactPiToolReceipt(name, result, { operation }, audioRequest, { memory: options.musicMemory, args: params });
           if (result.error_code === "locked_scope_violation") ctx?.ui?.notify?.("已拦截对锁定区间的写入", "warning");
           return { content: [{ type: "text", text: JSON.stringify(safe) }], details: safe, isError: result.status !== "succeeded" };
         } catch (error) {

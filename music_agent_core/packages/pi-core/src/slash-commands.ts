@@ -7,7 +7,7 @@ import { APP_NAME } from "./branding.ts";
 import type { RuntimeEngine } from "../../runtime-core/src/runtime.ts";
 import type { ModelRouter } from "../../runtime-core/src/resilience.ts";
 import type { ExecutionTracer } from "../../runtime-core/src/trace.ts";
-import type { ExecutionBudgetTracker } from "../../runtime-core/src/budget.ts";
+import type { ExecutionBudgetSnapshot, ExecutionBudgetTracker } from "../../runtime-core/src/budget.ts";
 import type { IsolatedPreferenceStore, PreferencePatch } from "../../runtime-core/src/preferences.ts";
 import type { createMusicToolExecutor } from "./v2-tools-contract.ts";
 import { WORKBENCH_COMMANDS, type WorkbenchCommands, type WorkbenchNotify } from "./workbench-commands.ts";
@@ -41,10 +41,13 @@ interface SlashCommandDependencies {
 
 export function formatTraceOutput(
   trace: { tool_calls: number; failed_tool_calls: number; batch_hit_ratio: number; total_retries: number; total_duration_ms: number },
-  budget: { readonlyCacheHits: number; foldedToolResults: number; savedContextChars: number },
+  budget: Pick<ExecutionBudgetSnapshot, "readonlyCacheHits" | "foldedToolResults" | "savedContextChars" |
+    "rawInputTokens" | "settledMissInputTokens" | "rawCap" | "missCap">,
   estCtxPct: number,
 ): string {
-  return `trace: calls=${trace.tool_calls} failed=${trace.failed_tool_calls} batch_ratio=${trace.batch_hit_ratio} retries=${trace.total_retries} elapsed=${trace.total_duration_ms}ms cache_hits=${budget.readonlyCacheHits} folded=${budget.foldedToolResults} saved_chars=${budget.savedContextChars} est_ctx_pct=${estCtxPct}`;
+  const input = budget.rawInputTokens === undefined ? "" :
+    ` raw_input=${budget.rawInputTokens}/${budget.rawCap} miss_input=${budget.settledMissInputTokens}/${budget.missCap}`;
+  return `trace: calls=${trace.tool_calls} failed=${trace.failed_tool_calls} batch_ratio=${trace.batch_hit_ratio} retries=${trace.total_retries} elapsed=${trace.total_duration_ms}ms${input} cache_hits=${budget.readonlyCacheHits} folded=${budget.foldedToolResults} saved_chars=${budget.savedContextChars} est_ctx_pct=${estCtxPct}`;
 }
 
 export function registerSlashCommands(

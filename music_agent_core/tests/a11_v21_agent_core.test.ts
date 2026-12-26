@@ -357,3 +357,34 @@ test("A11 live cross-layer MCP toolProfile=v2 exposes 10 tools and serves music_
     await rm(ws, { recursive: true, force: true });
   }
 });
+
+test("Pi applies the shared score budgets after a saved checkpoint", async () => {
+  const { buildContextWithSystemHook } = await import("../packages/pi-core/src/pi-session-bridge.ts");
+  const hook = buildContextWithSystemHook({ instruction: "Arrange", memory: new MusicInvariantsMemory() });
+  const checkpoint = { role: "compactionSummary", summary: "Use the existing chorus" };
+  const user = (content: string) => ({ role: "user", content });
+  const page = (revision: number) => {
+    const id = `score-${revision}`;
+    const details = { status: "succeeded", session_id: "session", revision, revision_confirmed: true,
+      score_summary: { revision, notes: "x".repeat(5500) } };
+    return [
+      { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", name: "music_inspect", id,
+        arguments: { view: "summary" } }] },
+      { role: "toolResult", toolName: "music_inspect", toolCallId: id, content: JSON.stringify(details), details },
+    ];
+  };
+  const final = { role: "assistant", stopReason: "stop", content: "Retain the bridge" };
+  const history = [checkpoint, user("Check past score"), ...page(1), ...page(2), final, user("Inspect current score"),
+    ...[3, 4, 5, 6, 7].flatMap(page)];
+  const before = structuredClone(history);
+  const { messages } = await hook({ messages: history });
+  assert.equal(messages[1], checkpoint);
+  const scores = messages.filter(message => message.role === "toolResult")
+    .map(message => JSON.parse(message.content));
+  assert.equal(scores[0].score_ref.revision, 1);
+  assert.equal(scores[1].score_summary.revision, 2);
+  assert.deepEqual(scores.slice(2, 6).map(score => score.score_summary.revision), [3, 4, 5, 6]);
+  assert.equal(scores[6].score_ref.revision, 7);
+  assert.equal(messages.at(-1).customType, "music-working-memory");
+  assert.deepEqual(history, before);
+});

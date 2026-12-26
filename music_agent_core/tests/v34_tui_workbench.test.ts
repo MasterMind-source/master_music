@@ -795,3 +795,69 @@ test("distinct task names keep separate default workspaces and resume identified
   assert.notEqual(await directory("秋雨"), legacy);
   assert.notEqual(await directory("music-tui"), legacy);
 });
+
+test("V3.4 TUI meters outer retry through agent_settled and blocks a tool on cumulative miss overage", async t => {
+  const root = await isolatedRoot(t);
+  const requests: string[] = [];
+  const operations: string[] = [];
+  const baseUrl = "https://tui-budget.test/v1";
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    assert.equal(String(input), `${baseUrl}/chat/completions`);
+    requests.push(String(init?.body));
+    if (requests.length === 2) {
+      return new Response(JSON.stringify({ error: { message: "rate limit exceeded" } }), {
+        status: 429, headers: { "Content-Type": "application/json", "Retry-After": "0" },
+      });
+    }
+    assert.ok(requests.length <= 4);
+    const first = requests.length === 1;
+    const tool = requests.length !== 4;
+    const delta = tool ? { tool_calls: [{ index: 0, id: first ? "inspect" : "blocked", type: "function",
+      function: { name: "music_inspect", arguments: '{"view":"summary"}' } }] } : { content: "Done" };
+    const usage = first ? { prompt_tokens: 40_000 } : tool ?
+      { prompt_tokens: 160_000, prompt_tokens_details: { cached_tokens: 10_000 } } : { prompt_tokens: 150_000 };
+    const chunk = { id: "budget-test", model: "gpt-4.1", object: "chat.completion.chunk",
+      choices: [{ index: 0, delta, finish_reason: tool ? "tool_calls" : "stop" }], usage };
+    return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+      headers: { "Content-Type": "text/event-stream" },
+    });
+  });
+  const handle = await createPiMusicInteractiveSession({
+    isolationRoot: root, taskId: "tui-budget", mode: "mcp", backend: "dummy", terminal: fakeTerminal(),
+    runtime: new RuntimeEngine("tui-budget", "s", "b"),
+    wwProfile: { providerId: "tui-budget", modelId: "gpt-4.1", api: "openai-completions", baseUrl, apiKey: "test-only" },
+    capabilityPort: { async invoke(request) {
+      operations.push(request.operation);
+      return { operation_id: request.operation_id!, operationId: request.operation_id!, summary: "session",
+        status: "succeeded", revision: 1, result: { session_id: "s", revision: 1, tracks: [] } };
+    } },
+  });
+  t.after(() => handle.close());
+  const session = handle.runtimeHost.session;
+  session.settingsManager.applyOverrides({ retry: { baseDelayMs: 1, provider: { maxRetries: 3 } } });
+  await handle.interactiveMode.init();
+  const events: string[] = [];
+  session.subscribe((event: { type: string }) => events.push(event.type));
+  await session.prompt("Inspect the project");
+  assert.deepEqual(operations, ["inspect_view"]);
+  assert.equal(requests.length, 3);
+  assert.deepEqual(events.filter(event => ["agent_start", "auto_retry_start", "agent_settled"].includes(event)),
+    ["agent_start", "auto_retry_start", "agent_start", "agent_settled"]);
+  const notifications: string[] = [];
+  const trace = () => session.extensionRunner.getCommand("trace").handler("", {
+    ui: { notify: (message: string) => notifications.push(message) },
+  });
+  await trace();
+  assert.match(notifications.at(-1)!, /raw_input=200000\/2000000 miss_input=190000\/180000/u);
+  await session.prompt("Report current status");
+  await trace();
+  assert.equal(requests.length, 4);
+  assert.match(requests[3]!, /Input budget is nearly exhausted/u);
+  assert.match(notifications.at(-1)!, /raw_input=150000\/2000000 miss_input=150000\/180000/u);
+
+  await session.prompt("Review these notes: " + "x".repeat(requests[3]!.length));
+  await trace();
+  assert.equal(requests.length, 4);
+  assert.match(notifications.at(-1)!, /raw_input=0\/2000000 miss_input=0\/180000/u);
+  assert.match(notifications.at(-2)!, /已达到本轮模型输入预算/u);
+});

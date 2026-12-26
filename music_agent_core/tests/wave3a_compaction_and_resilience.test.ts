@@ -3,10 +3,10 @@ import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { MusicInvariantsMemory } from "../packages/music-domain/src/music-memory.ts";
-import { ExecutionBudgetTracker } from "../packages/runtime-core/src/budget.ts";
+import { ExecutionBudgetTracker, type ExecutionBudgetLimits } from "../packages/runtime-core/src/budget.ts";
 import { RuntimeEngine } from "../packages/runtime-core/src/runtime.ts";
-import { buildContextWithSystemHook, buildSessionBeforeCompactHook, createAutoFallbackController, getFallbackTarget } from "../packages/pi-core/src/pi-session-bridge.ts";
-import { createRealPiSession } from "../packages/pi-core/src/real-pi.ts";
+import { buildContextWithSystemHook, buildSessionBeforeCompactHook, compactPiToolReceipt, createAutoFallbackController, getFallbackTarget } from "../packages/pi-core/src/pi-session-bridge.ts";
+import { createRealPiSession, meterPiRequests } from "../packages/pi-core/src/real-pi.ts";
 import { emergencyFoldToolMessages, foldHistoricalToolMessages, planHistoryProjection, projectCompletedToolTurns } from "../packages/pi-core/src/context-optimizer.ts";
 import { formatTraceOutput } from "../packages/pi-core/src/slash-commands.ts";
 import { createMusicToolExecutor } from "../packages/pi-core/src/tool-executor.ts";
@@ -37,6 +37,7 @@ test("hybrid compaction keeps recent user intent, redacts sensitive material, an
   });
 
   const { compaction } = result;
+  assert.ok(compaction);
   assert.match(compaction.summary, /^Agent Core working memory invariants \(read-only\):/u);
   assert.match(compaction.summary, /Music invariants:/u);
   assert.match(compaction.summary, /Recent user intent:/u);
@@ -380,8 +381,9 @@ test("Independent Pi input budget at the provider boundary", async t => {
   t.after(() => rm(root, { recursive: true, force: true }));
   await configureIsolatedPiEnvironment(root);
 
-  type Reply = { input: number; cacheRead?: number; cacheWrite?: number; inspect?: boolean };
-  async function run(testContext: TestContext, replies: readonly Reply[]) {
+  type Reply = { input: number; cacheRead?: number; cacheWrite?: number; inspect?: boolean;
+    provisional?: number; omitUsage?: boolean };
+  async function run(testContext: TestContext, replies: readonly Reply[], budgetLimits?: ExecutionBudgetLimits) {
     const baseUrl = "https://budget-provider.test/v1";
     const requests: string[] = [];
     const operations: string[] = [];
@@ -402,16 +404,18 @@ test("Independent Pi input budget at the provider boundary", async t => {
       };
       const chunk = {
         id: "budget-test", model: "gpt-4.1", object: "chat.completion.chunk",
-        choices: [{ index: 0, delta, finish_reason: reply.inspect ? "tool_calls" : "stop" }], usage,
+        choices: [{ index: 0, delta, finish_reason: reply.inspect ? "tool_calls" : "stop" }], ...(reply.omitUsage ? {} : { usage }),
       };
-      return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
+      const provisional = reply.provisional === undefined ? "" :
+        `data: ${JSON.stringify({ ...chunk, choices: [], usage: { prompt_tokens: reply.provisional } })}\n\n`;
+      return new Response(`${provisional}data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {
         headers: { "Content-Type": "text/event-stream" },
       });
     });
     const runtime = new RuntimeEngine("budget-test", "pi", "main");
     const handle = await createRealPiSession(root, runtime, {
       providerId: "budget-test", modelId: "gpt-4.1", baseUrl, apiKey: "test-only",
-      autoSettle: false,
+      autoSettle: false, budgetLimits,
       capabilityPort: { async invoke(request) {
         operations.push(request.operation);
         const id = request.operation_id;
@@ -443,31 +447,189 @@ test("Independent Pi input budget at the provider boundary", async t => {
   await t.test("stops before transport when the calibrated next input would exceed 180k", async subtest => {
     const { requests, operations, probe } = await run(subtest, [
       { input: 1_000, cacheRead: 80_000, cacheWrite: 12_000, inspect: true },
-    ]);
+    ], { maxInputTokens: 180_000 });
     assert.equal(requests.length, 1);
     assert.deepEqual(operations, ["inspect_view"]);
     assert.equal(probe.budget?.inputTokens, 93_000);
     assert.equal(probe.budget?.withinBudget, false);
-    assert.deepEqual(probe.budget?.warnings, ["input_tokens_predicted_exceeded"]);
+    assert.deepEqual(probe.budget?.warnings, ["input_tokens_exceeded"]);
     assert.equal(probe.lastStopReason, "aborted");
-    assert.equal(probe.lastErrorMessage, "input_tokens_predicted_exceeded");
+    assert.equal(probe.lastErrorMessage, "input_tokens_exceeded");
   });
 
-  await t.test("allows exactly 180k of metered input including both cache buckets", async subtest => {
-    const { requests, probe } = await run(subtest, [{ input: 1_000, cacheRead: 159_000, cacheWrite: 20_000 }]);
-    assert.equal(requests.length, 1);
-    assert.equal(probe.budget?.inputTokens, 180_000);
+  await t.test("credits a stable prefix while charging a rebuilt working-memory tail at full cost", async subtest => {
+    const { requests, operations, probe } = await run(subtest, [
+      { input: 5_000, cacheRead: 215_000, inspect: true },
+      { input: 12_000, cacheRead: 210_000 },
+    ]);
+    assert.equal(requests.length, 2);
+    assert.deepEqual(operations, ["inspect_view"]);
+    assert.equal(probe.budget?.rawInputTokens, 442_000);
+    assert.equal(probe.budget?.settledMissInputTokens, 17_000);
     assert.equal(probe.budget?.withinBudget, true);
   });
 
-  await t.test("aborts on metered input above 180k before executing returned tools", async subtest => {
+  await t.test("allows exactly 180k of miss input with cache writes counted once", async subtest => {
+    const { requests, probe } = await run(subtest, [{ input: 160_000, cacheRead: 159_000, cacheWrite: 20_000 }]);
+    assert.equal(requests.length, 1);
+    assert.equal(probe.budget?.rawInputTokens, 339_000);
+    assert.equal(probe.budget?.missInputTokens, 180_000);
+    assert.equal(probe.budget?.rawCap, 2_000_000);
+    assert.equal(probe.budget?.missCap, 180_000);
+    assert.equal(probe.budget?.withinBudget, true);
+  });
+
+  await t.test("aborts on terminal miss input above 180k before executing returned tools", async subtest => {
     const { requests, operations, probe } = await run(subtest, [
-      { input: 1_000, cacheRead: 159_000, cacheWrite: 20_001, inspect: true },
+      { input: 160_000, cacheRead: 159_000, cacheWrite: 20_001, inspect: true },
     ]);
     assert.equal(requests.length, 1);
     assert.deepEqual(operations, []);
-    assert.equal(probe.budget?.inputTokens, 180_001);
+    assert.equal(probe.budget?.rawInputTokens, 339_001);
+    assert.equal(probe.budget?.settledMissInputTokens, 180_001);
     assert.equal(probe.budget?.withinBudget, false);
     assert.deepEqual(probe.budget?.warnings, ["input_tokens_exceeded:180001>180000"]);
   });
+
+  await t.test("permits a provisional miss overage to be reclassified as a cache hit", async subtest => {
+    const { probe } = await run(subtest, [{ input: 10_000, cacheRead: 190_000, provisional: 200_000 }]);
+    assert.equal(probe.budget?.rawInputTokens, 200_000);
+    assert.equal(probe.budget?.settledMissInputTokens, 10_000);
+    assert.equal(probe.budget?.withinBudget, true);
+  });
+
+  await t.test("stops on provisional raw even when a later sample would fit", async subtest => {
+    const { operations, probe } = await run(subtest, [
+      { input: 10, provisional: 2_000_001, inspect: true },
+    ]);
+    assert.deepEqual(operations, []);
+    assert.equal(probe.lastStopReason, "aborted");
+    assert.equal(probe.budget?.rawInputTokens, 2_000_001);
+    assert.ok(probe.budget?.warnings.some(warning => warning.startsWith("input_tokens_exceeded")));
+  });
+
+  await t.test("estimates an accepted request with missing usage", async subtest => {
+    const { probe } = await run(subtest, [{ input: 0, omitUsage: true }]);
+    assert.ok((probe.budget?.rawInputTokens ?? 0) > 0);
+    assert.equal(probe.budget?.settledMissInputTokens, probe.budget?.rawInputTokens);
+  });
+
+});
+
+test("Pi hook projects cumulative writes and folds only equivalent confirmed exploration receipts", async () => {
+  const user = (content: string) => ({ role: "user", content });
+  const done = { role: "assistant", stopReason: "stop", content: "Keep the melody sparse" };
+  const write = (id: string) => ({ type: "toolCall", name: "music_program", id, arguments: { code: "x".repeat(1100) } });
+  const frame = (...content: ReturnType<typeof write>[]) => ({ role: "assistant", stopReason: "toolUse", content });
+  const receipt = (toolName: string, toolCallId: string, details: Record<string, unknown>) =>
+    ({ role: "toolResult", toolName, toolCallId, content: JSON.stringify(details), details, structuredContent: details });
+  const writes = [user("Arrange"), frame(write("one"), write("two")), ...["one", "two"].map((id, i) =>
+    receipt("music_program", id, { status: "succeeded", revision: i + 1,
+      steps: [{ step: 1, tool: "music_arrange", status: "succeeded" }] })), done];
+  const reads = (id: string, opts: { confirmed?: boolean; lock?: string } = {}) => {
+    const args = { view: "summary", include_notes: false };
+    const details = compactPiToolReceipt("music_inspect", {
+      operation_id: id, operationId: id, summary: "", status: "succeeded", revision: 2,
+      revision_confirmed: opts.confirmed, result: { session_id: "project", ...args,
+        project_state: { locks: [opts.lock ?? "bridge"] }, tracks: [{ track_id: "lead", name: "Lead" }] },
+    }, {}, false);
+    return [user("Explore"), { role: "assistant", stopReason: "toolUse", content: [
+      { type: "toolCall", id, name: "music_inspect", arguments: args },
+    ] }, receipt("music_inspect", id, details), done];
+  };
+  const hook = buildContextWithSystemHook({
+    instruction: "Music", memory: new MusicInvariantsMemory(), keepRecentToolTurns: 0,
+  });
+  const first = reads("read-one", { confirmed: true });
+  const second = reads("read-two", { confirmed: true });
+  const changed = reads("different-lock", { confirmed: true, lock: "verse" });
+  const withoutConfirmation = reads("unconfirmed");
+  const failed = { ...writes[3], isError: true };
+  const active = [user("Continue"), frame(write("pending"))];
+  const history = [...writes, ...first, ...second, ...changed, ...withoutConfirmation,
+    user("Protected parallel calls"), writes[1], writes[2], failed, done, ...active];
+  const audit = structuredClone(history);
+  const { messages } = await hook({ messages: history });
+
+  assert.ok(messages[2].content.every((part: any) => part.arguments.historical_summary));
+  const lookup = (id: string) => messages.find(message => message.toolCallId === id);
+  assert.equal(lookup("read-one").details.duplicate_read, true);
+  assert.deepEqual(lookup("read-one").structuredContent, JSON.parse(lookup("read-one").content));
+  assert.equal(lookup("read-two"), second[2]);
+  assert.equal(lookup("different-lock"), changed[2]);
+  assert.equal(lookup("unconfirmed").details.duplicate_read, undefined);
+  assert.deepEqual(messages.slice(-8, -1), history.slice(-7));
+  assert.deepEqual(history, audit);
+});
+
+test("Pi compaction archives whole safe turns and checkpoints only sanitized formal assistant text", () => {
+  const memory = new MusicInvariantsMemory();
+  const user = { role: "user", content: "Keep the intro intact" };
+  const formal = { role: "assistant", stopReason: "stop", reasoning_content: "HIDDEN_TOP_LEVEL",
+    content: [
+      { type: "thinking", thinking: "HIDDEN_THINKING" },
+      { type: "reasoning_content", text: "HIDDEN_REASONING_BLOCK" },
+      { type: "text", text: "Decision: strings enter at bar 17. /home/example/private api_key=sk-abcdefghijklmnop\n```js\nSKIP_CODE\n```\n" +
+        "x".repeat(540) + "OVER_BOUND", reasoning_content: "HIDDEN_TEXT_PROPERTY" },
+    ] };
+  const intermediate = { role: "assistant", stopReason: "toolUse", content: [{ type: "text", text: "INTERMEDIATE" },
+    { type: "toolCall", id: "read", name: "music_inspect", arguments: { view: "summary" } }] };
+  const read = { role: "toolResult", toolCallId: "read", toolName: "music_inspect", content: "Summary" };
+  const partialCall = { role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "write",
+    name: "music_arrange", arguments: {} }] };
+  const failure = { role: "toolResult", toolCallId: "write", toolName: "music_arrange",
+    content: '{"status":"failed","partial_write":true}', isError: true };
+  const visible = [user, intermediate, read, formal, user, partialCall, failure, formal, user, formal];
+  const audit = structuredClone(visible);
+  const hook = buildSessionBeforeCompactHook(memory, undefined, {
+    activeTurn: () => true,
+    projectBranch: () => ({ entries: visible.map((message, index) =>
+      ({ sourceEntry: { id: String(index), type: "message" }, messages: [message] })) }),
+  });
+  const { compaction } = hook({ branchEntries: [], preparation: { firstKeptEntryId: "5", tokensBefore: 1200 } });
+  assert.ok(compaction);
+  assert.equal(compaction.firstKeptEntryId, "4");
+  const excerpt = compaction.summary.split("Formal reply decisions: ")[1]!;
+  assert.match(excerpt, /strings enter at bar 17.*\[HOST_PATH\].*\[REDACTED\]/u);
+  assert.ok(excerpt.length <= 480);
+  assert.doesNotMatch(excerpt, /HIDDEN|SKIP_CODE|INTERMEDIATE|OVER_BOUND|private|abcdefghijklmnop/u);
+  assert.deepEqual(visible, audit);
+});
+
+test("Pi re-estimates the wrap-up packet before transport on either dimension", async t => {
+  const payload = { messages: [{ role: "user", content: "x".repeat(400) }] };
+  const estimated = Math.ceil(Buffer.byteLength(JSON.stringify(payload)) / 4);
+  for (const dimension of ["missCap", "rawCap"] as const) {
+    const budget = new ExecutionBudgetTracker({ missCap: "unlimited", rawCap: "unlimited", [dimension]: estimated + 5 });
+    const estimate = t.mock.method(budget, "prepareRequest");
+    let dispatched = false;
+    let listener: ((event: { type: string }) => void) | undefined;
+    const model = { api: "openai-completions" };
+    const modelRuntime = {
+      streamSimple(_model: unknown, _context: unknown, options: {
+        onPayload: (payload: unknown, model: unknown) => Promise<unknown>;
+      }) {
+        return { result: async () => {
+          try {
+            await options.onPayload(payload, model);
+            dispatched = true;
+            return { stopReason: "stop" };
+          } catch { return { stopReason: "error" }; }
+        } };
+      },
+    };
+    const metering = meterPiRequests(modelRuntime, budget);
+    metering.attach({
+      subscribe(callback: typeof listener) { listener = callback; return () => {}; },
+      abort() {},
+    }, () => {}, () => {});
+    listener!({ type: "agent_start" });
+    const result = await modelRuntime.streamSimple(model, {}, { onPayload: async value => value }).result();
+    listener!({ type: "agent_settled" });
+    assert.equal(dispatched, false);
+    assert.equal(result.stopReason, "aborted");
+    assert.equal(estimate.mock.callCount(), 2);
+    assert.ok(estimate.mock.calls[1]!.arguments[0] > estimate.mock.calls[0]!.arguments[0]);
+    assert.equal(budget.snapshot().rawInputTokens, 0);
+  }
 });
