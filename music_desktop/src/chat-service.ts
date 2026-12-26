@@ -1,7 +1,7 @@
 import { budgetScoreMessages, detachScores, newerScore } from "./score-budget.ts";
 import { describeError, isMixErrorCode } from "./error-codes.ts";
 import {
-  ExecutionBudgetTracker, type ExecutionBudgetLimits, createSkillStore, createTurnSkills,
+  ExecutionBudgetTracker, shouldWrapUpBeforeRequest, type ExecutionBudgetLimits, createSkillStore, createTurnSkills,
   musicSkillTool, v2ToolSchemas, v2ToolDescriptions, normalizeBatchSteps, isReadOnlyMusicTool,
   needsRecovery, vocalGuidanceFor, type TurnReferenceSkills,
 } from "../../music_agent_core/index.ts";
@@ -397,7 +397,10 @@ export async function refineWithAgent(
     output = 0,
     busy = false;
   let reason = "";
-  let reminded = false;
+  let candidateRevision = 0;
+  let candidateConfirmed = false;
+  let lastRequestSucceeded = false;
+  let settled = false;
   let stop!: () => void;
   activeRefinements.set(root, (activeRefinements.get(root) ?? 0) + 1);
   try {
@@ -408,12 +411,32 @@ export async function refineWithAgent(
       child.once("exit", () => reject(signal.reason ?? Error("refine_worker_exited")));
       child.stderr?.resume();
       child.on("message", async (event: Record<string, any>) => {
+        if (settled) return;
         try {
           signal.throwIfAborted();
           if (event.type === "meter") {
+            if (mixOnly && (!Number.isSafeInteger(event.turnInputTokens) || event.turnInputTokens < input))
+              throw Error("invalid_mix_budget_meter");
             budget.recordUsage(event.turnInputTokens - input, event.turnOutputTokens - output);
             input = event.turnInputTokens;
             output = event.turnOutputTokens;
+          } else if (mixOnly && event.type === "output-accounting") {
+            lastRequestSucceeded = event.status === "succeeded";
+          } else if (mixOnly && event.type === "request-phase" && event.phase === "request_sent") {
+            lastRequestSucceeded = false;
+          } else if (mixOnly && event.type === "mix-request-budget") {
+            budget.check();
+            const estimate = event.estimatedInput;
+            if (busy || !Number.isSafeInteger(estimate) || estimate < 1) throw Error("invalid_mix_budget_request");
+            if (shouldWrapUpBeforeRequest(budget.snapshot().inputTokens, estimate, budget.caps.input)) {
+              if (!lastRequestSucceeded || !candidateConfirmed) throw Error("input_tokens_exceeded");
+              // Finish only the model phase. The caller still verifies the staged
+              // transaction, computes the diff and prepares the preview.
+              settled = true;
+              resolve();
+              return;
+            }
+            child.send({ type: "mix-request-budget-result", ok: true }, error => { if (error) reject(error); });
           } else if (event.type === "skill-load-visibility" && Array.isArray(event.loads)) {
             skills.retainLoads(new Map(event.loads));
           } else if (event.type === "tool") {
@@ -427,17 +450,20 @@ export async function refineWithAgent(
             budget.reserve(event.name, params);
             const result = localSkill ? skills.load(params, event.id) : await invoke(event.name, { ...params, operation_id: event.id }, signal);
             signal.throwIfAborted();
-            const receipt = result as { error_code?: string; details?: unknown } | undefined;
+            if (settled) return;
+            const receipt = result as MixReceipt | undefined;
             const code = receipt?.error_code;
             if (mixOnly && isMixErrorCode(code))
               throw Object.assign(Error(code), { code, error_code: code, details: receipt?.details });
-            const inputLimit = budget.caps.input;
-            if (mixOnly && !reminded && inputLimit !== "unlimited" && input >= inputLimit * 0.8) {
-              reminded = true;
-              // Queue the instruction for the next model request using the
-              // existing worker message, without modifying skill receipts.
-              child.send({ type: "steer", seq: 1, text: "本轮混音输入预算已用至少 80%，请结束工具调用，用一两句说明候选混音的主要调整及原因，或说明为何保持原样。试听、验峰和采纳由宿主处理。" },
-                error => { if (error) reject(error); });
+            if (mixOnly) {
+              const revision = receipt?.candidate_revision;
+              const failed = code || !localSkill && (receipt?.status !== "succeeded" ||
+                receipt.partial_failure || receipt.failed_step_indexes?.length);
+              if (failed) candidateConfirmed = false;
+              else if (!localSkill && !isReadOnlyMusicTool(event.name, params)) {
+                candidateConfirmed = receipt.staged === true && Number.isSafeInteger(revision) && revision > candidateRevision;
+                if (candidateConfirmed) candidateRevision = revision;
+              }
             }
             const modelResult = mixOnly && !localSkill && result && typeof result === "object"
               ? compactMixReceipt(event.name, params, result as MixReceipt) : result;
@@ -465,6 +491,7 @@ export async function refineWithAgent(
           replyStyle: "concise",
           skillContext: skills.context, skillDigests: skills.digests,
           hasActiveSkills: skills.refs().length > 0 || (!mixOnly && !!config.skills?.length),
+          inputLimit: budget.caps.input,
           mixOnly,
           tools: [...(mixOnly ? tools.filter(t => mixTools.has(t.name)) : tools), musicSkillTool],
           state,
@@ -480,6 +507,7 @@ export async function refineWithAgent(
       );
     });
   } finally {
+    settled = true;
     signal.removeEventListener("abort", stop);
     budget.dispose();
     await stopWorker(child);

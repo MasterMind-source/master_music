@@ -1013,7 +1013,8 @@ test("manual retry reuses the matching failed turn's evidence without marking la
   assert.doesNotMatch(model.requests.at(-1).request.messages.map(wireText).join("\n"), /上次相同请求未完成/);
 });
 
-test("a mixer request keeps static declarations through discovery, composition and focused edits", async t => {
+test("normal mixer schema stays minimal and the other slim schemas stay static across model windows", async t => {
+  const { v2ToolSchemas, v2ToolDescriptions, v2ToolDeclarationForModel } = await import("../../music_agent_core/index.ts");
   let task;
   const root = await temp(t, () => task?.close());
   task = await (await runtime()).openTask(root, resources, process.execPath);
@@ -1025,7 +1026,25 @@ test("a mixer request keeps static declarations through discovery, composition a
   const [first, expanded] = model.requests.map(entry => entry.request);
   assert.equal(first.tools.length, 12);
   assert.deepEqual(expanded.tools, first.tools);
-  const mix = first.tools.find(t => t.function.name === "music_mix").function.parameters.properties;
+  const declaration = name => {
+    const { description, parameters } = first.tools.find(t => t.function.name === name).function;
+    return { name, description, parameters };
+  };
+  const minimal = declaration("music_mix");
+  const mix = minimal.parameters.properties;
+  assert.deepEqual(minimal, v2ToolDeclarationForModel("music_mix", { mix: "minimal" }));
+  assert.equal(Buffer.byteLength(JSON.stringify(minimal.parameters)), 1341);
+  const minimalBytes = Buffer.byteLength(JSON.stringify(minimal));
+  assert.ok(minimalBytes >= 1500 && minimalBytes <= 1700, minimalBytes);
+  const slimmed = ["music_revise", "music_style", "music_arrange"];
+  for (const name of slimmed) {
+    assert.deepEqual(declaration(name), v2ToolDeclarationForModel(name));
+    assert.ok(v2ToolSchemas[name].allOf.length);
+  }
+  const before = slimmed.map(name => ({ name, description: v2ToolDescriptions[name], parameters: v2ToolSchemas[name] }));
+  const savedBytes = Buffer.byteLength(JSON.stringify(before)) - Buffer.byteLength(JSON.stringify(slimmed.map(declaration)));
+  assert.ok(savedBytes >= 11_000 && savedBytes <= 13_500, savedBytes);
+  t.diagnostic(`Minimal mix declaration ${minimalBytes} B, revise/style/arrange save ${savedBytes} B`);
   assert.ok(mix.volume_db && mix.pan);
   assert.ok(expanded.messages.some(m => m.tool_call_id === "discover-more"));
   const schema = JSON.parse(wireText(expanded.messages.find(m => m.tool_call_id === "discover-more"))).tool_schemas;
@@ -1047,13 +1066,11 @@ test("a mixer request keeps static declarations through discovery, composition a
   assert.deepEqual(third.slice(0, prefix.length), prefix);
   const wide = { ...model.config, contextWindow: 400000 };
   for (const text of ["检查点", "创作一首舞曲"]) await task.chat(text, wide, () => {});
-  const [a, b] = model.requests.slice(-2).map(r => r.request.tools);
-  assert.deepEqual(a, b);
-  assert.ok(a.find(t => t.function.name === "music_mix").function.parameters.properties.groups);
-  assert.ok(Buffer.byteLength(JSON.stringify(first.tools)) < Buffer.byteLength(JSON.stringify(a)));
+  for (const { request } of model.requests.slice(-2)) assert.deepEqual(request.tools, first.tools);
 });
 
-test("mixOnly snapshot preserves every mix-evidence field and declares exactly four tools", async t => {
+test("mixOnly and refining use the detailed slim mix schema while preserving every mix-evidence field", async t => {
+  const { v2ToolSchemas, v2ToolDeclarationForModel } = await import("../../music_agent_core/index.ts");
   const root = await temp(t);
   const { refineWithAgent } = await import("../src/chat-service.ts");
   const { mixContext, mixerSnapshot } = await import("../src/mix-evidence.ts");
@@ -1073,6 +1090,36 @@ test("mixOnly snapshot preserves every mix-evidence field and declares exactly f
   assert.deepEqual(JSON.parse(currentSnapshot(messages).split("\n")[1]), expected);
   assert.deepEqual(tools.map(t => t.function.name).sort(),
     ["music_batch", "music_inspect", "music_mix", "music_skill"]);
+  const mixDeclaration = declarations => {
+    const { name, description, parameters } = declarations.find(t => t.function.name === "music_mix").function;
+    return { name, description, parameters };
+  };
+  const detailed = mixDeclaration(tools);
+  const size = Buffer.byteLength(JSON.stringify(detailed));
+  assert.ok(size >= 14_000 && size <= 15_500, size);
+  assert.deepEqual(detailed, v2ToolDeclarationForModel("music_mix"));
+  assert.ok(v2ToolSchemas.music_mix.properties.effect.allOf.length);
+  assert.equal(detailed.parameters.properties.effect.allOf, undefined);
+  t.diagnostic(`Detailed mix declaration ${size} B`);
+  await refineWithAgent(root, resources, process.execPath, model.config, evidence, anchors,
+    "检查候选", t.signal, async () => assert.fail("unexpected tool"));
+  assert.deepEqual(mixDeclaration(model.requests[1].request.tools), detailed);
+});
+
+test("refining discloses the shared vocal patch schema only after successful vocal inspection", async t => {
+  const root = await temp(t);
+  const { refineWithAgent } = await import("../src/chat-service.ts");
+  const { v2VocalPatchSchemaForModel } = await import("../../music_agent_core/index.ts");
+  const model = await modelServer(t, (res, _, n) => {
+    if (n === 1 || n === 2) return invokeTool(res, "vocal-schema-" + n, "music_inspect", { view: "vocal_edits" });
+    answer(res, "已核对");
+  });
+  let calls = 0;
+  await refineWithAgent(root, resources, process.execPath, model.config, { revision: 1 }, anchors,
+    "核对人声", t.signal, async () => ++calls === 1 ? { error_code: "invalid_region" } : { status: "succeeded" });
+  const receipt = id => JSON.parse(wireText(model.requests.at(-1).request.messages.find(m => m.tool_call_id === id)));
+  assert.equal(receipt("vocal-schema-1").tool_schemas, undefined);
+  assert.deepEqual(receipt("vocal-schema-2").tool_schemas.music_revise, v2VocalPatchSchemaForModel());
 });
 
 test("simple SOL operations request lower effort and retry without the hint if a gateway rejects it", async t => {
@@ -4424,7 +4471,7 @@ test("manual compact UI estimates projected reasoning while desktop-chat.json re
   assert.equal(estimates[0], estimates[1]);
 });
 
-async function flashStream(messages, limits = { contextWindow: 128000, maxTokens: 32768 }, appliedMix, modelId = "deepseek-flash", task = {}) {
+async function flashStream(messages, limits = { contextWindow: 128000, maxTokens: 32768 }, appliedMix, modelId = "deepseek-flash", task = {}, streamOptions) {
   const { createRequestStream } = await import("../src/pi-worker.mjs");
   const { streamSimple } = await import("@earendil-works/pi-ai/api/openai-completions");
   const { emptyHistory } = await contextManager();
@@ -4436,7 +4483,7 @@ async function flashStream(messages, limits = { contextWindow: 128000, maxTokens
     packets.push(context.messages);
     return streamSimple(model, context, options);
   }, { ...task, config: { modelId: model.id, baseUrl: model.baseUrl },
-    history: { ...emptyHistory(), messages }, state: { revision: 1 }, manualEdits: [], anchors: { ...anchors, appliedMix } }, limits);
+    history: { ...emptyHistory(), messages }, state: { revision: 1 }, manualEdits: [], anchors: { ...anchors, appliedMix } }, limits, streamOptions);
   const sent = [];
   const current = [{ role: "system", content: "test", timestamp: 0 }, user("继续编曲")];
   const request = (fetch = respond) => wrapped.streamFn(model, { messages: current }, { apiKey: "fixture", fetch }).result();
@@ -4447,6 +4494,26 @@ async function flashStream(messages, limits = { contextWindow: 128000, maxTokens
   }
   return { wrapped, sent, current, request, respond, packets };
 }
+
+test("mix worker independently blocks projected requests at the hard budget including both cache counts", async () => {
+  const estimates = [];
+  const fixture = await flashStream([], { contextWindow: 200_000, maxTokens: 32768 }, undefined, "test",
+    { mixOnly: true, inputLimit: "unlimited" }, {
+      checkMixBudget: async estimate => { estimates.push(estimate); return true; },
+    });
+  const first = await fixture.request((input, init) => fixture.respond(input, init, {
+    prompt_tokens: 179_999, completion_tokens: 4,
+    prompt_tokens_details: { cached_tokens: 100_000, cache_write_tokens: 70_000 },
+  }));
+  assert.equal(first.stopReason, "stop");
+  assert.equal(fixture.wrapped.terminal().usage.turnInputTokens, 179_999);
+  const result = await fixture.request(() => assert.fail("projected over-limit request reached provider"));
+  assert.equal(result.stopReason, "error");
+  assert.equal(fixture.wrapped.terminal().failure.code, "model_input_budget_exceeded");
+  assert.equal(fixture.sent.length, 1);
+  assert.equal(estimates.length, 2);
+  assert.ok(estimates[1] > 1);
+});
 
 test("Flash reasoning keeps current tool loops and steer across retries and calibrates the actual packet", async () => {
   const { estimateTokens, emptyUsage } = await contextManager();

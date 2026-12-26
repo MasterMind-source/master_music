@@ -17,6 +17,8 @@ const contentFrames = rate * 4;
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
 const readJson = async file => JSON.parse(await fs.readFile(file, "utf8"));
 const mix = args => ["music_mix", { action: "mix_composite", ...args }];
+const metered = (call, input) => [...call, { prompt_tokens: input, completion_tokens: 5,
+  prompt_tokens_details: { cached_tokens: Math.floor(input / 2), cache_write_tokens: Math.floor(input / 3) } }];
 
 function vocalWav() {
   const wav = Buffer.alloc(44 + contentFrames * 2);
@@ -73,7 +75,8 @@ async function model(t) {
     const request = JSON.parse(Buffer.concat(chunks));
     const call = calls[requests.length];
     requests.push(request);
-    if (call) invokeTool(res, `call-${requests.length}`, ...call);
+    if (typeof call === "function") call(res);
+    else if (call) invokeTool(res, `call-${requests.length}`, ...call);
     else answer(res, "已核对音量平衡。");
   });
   return {
@@ -200,6 +203,29 @@ test("vocal and backing mix previews, rejects before publish, publishes a safe e
   assert.ok(mock.systemPrompt().includes(VOCAL_MIX_GUIDANCE), "an audio track adds guidance to a neutral request");
   await assertUntouched(baseline);
 
+  await t.test("budget closeout keeps the backend no-op check and rejects absent candidates or metered overruns", async () => {
+    const result = await optimize("保持原有音量",
+      metered(mix({ master: { gain_db: -4 } }), 100),
+      metered(mix({ master: { gain_db: 0 } }), 179_899));
+    assert.equal(mock.requests.length, 2);
+    assert.equal(result.state, "UNCHANGED");
+    assert.equal(result.no_op, true);
+    assert.deepEqual(result.changes, []);
+    assert.equal(result.reason_source, "host");
+    await assertUntouched(baseline);
+
+    await assert.rejects(optimize("检查混音", metered(["music_inspect", { view: "summary" }], 179_999)),
+      /input_tokens_exceeded/);
+    assert.equal(mock.requests.length, 1);
+    await assertUntouched(baseline);
+
+    await assert.rejects(optimize("调整音量", metered(mix({ master: { gain_db: -4 } }), 100),
+      res => answer(res, "已完成混音。", { prompt_tokens: 179_901, completion_tokens: 5 })),
+    /input_tokens_exceeded/);
+    assert.equal(mock.requests.length, 2);
+    await assertUntouched(baseline);
+  });
+
   await t.test("effect query preflight keeps the two-attempt correction quota for writes", async () => {
     const query = slot => ["music_mix", { action: "effect_query", node_id: "master", slot }];
     const invalidWrite = ["music_batch", { steps: [
@@ -239,8 +265,12 @@ test("vocal and backing mix previews, rejects before publish, publishes a safe e
     await assertUntouched(baseline);
   });
 
-  const hot = await optimize("检查人声和伴奏", mix({ master: { gain_db: 6 } }));
+  const hot = await optimize("检查人声和伴奏", metered(mix({ master: { gain_db: 6 } }), 179_999));
+  assert.equal(mock.requests.length, 1);
   assert.equal(hot.state, "ACTIVE");
+  assert.equal(hot.no_op, false);
+  assert.equal(hot.reason_source, "host");
+  assert.ok(hot.changes.some(change => change.target === "master" && change.field === "volume_db"));
   assert.equal(hot.after.render_tail_mode, "natural_tail");
   assert.ok(hot.tail_samples > 0);
   const full = measureFloatWav(await wav(hot.after_audio), TruePeakMeter);
@@ -291,10 +321,13 @@ test("vocal and backing mix previews, rejects before publish, publishes a safe e
   await masterGain(0);
   const beforeAccept = await task.summary();
   const original = await readJson(project);
-  const safe = await optimize("平衡人声和伴奏", mix({ master: { gain_db: -6 }, tracks: [
+  const safe = await optimize("平衡人声和伴奏", metered(["music_batch", { steps: [{ op: "music_mix",
+    action: "mix_composite", master: { gain_db: -6 }, tracks: [
     { track_id: vocal, mix: { gain_db: -4 } }, { track_id: backing, mix: { gain_db: -3 } },
-  ] }));
+  ] }] }], 179_999));
+  assert.equal(mock.requests.length, 1);
   assert.equal(safe.state, "ACTIVE");
+  assert.equal(safe.reason_source, "host");
   assert.deepEqual(await task.summary(), beforeAccept);
   const accepted = await task.applyMix(safe, publish);
   assert.equal(accepted.state, "COMMITTED");
@@ -349,7 +382,7 @@ test("vocal and backing mix previews, rejects before publish, publishes a safe e
   assert.deepEqual(editableProject(await readJson(project)), editableProject(original));
 });
 
-test("mix refinement compacts model receipts, retains mix bindings and prompts to wrap up within 180k",
+test("mix refinement compacts receipts and prompts to wrap up before projected input crosses 80%",
   { timeout: 30_000 }, async t => {
   const { refineWithAgent } = await import("../src/chat-service.ts");
   const root = await tempDirectory("mix-receipt-");
@@ -379,7 +412,7 @@ test("mix refinement compacts model receipts, retains mix bindings and prompts t
   const usage = prompt_tokens => ({ prompt_tokens, completion_tokens: 5 });
   mock.plan([
     ["music_inspect", { view: "summary" }, usage(100_000)],
-    ["music_batch", { steps: [write, slot, { ...slot, slot: 999 }] }, usage(44_000)],
+    ["music_batch", { steps: [write, slot, { ...slot, slot: 999 }] }, usage(40_000)],
     ["music_inspect", { view: "routing" }, usage(10_000)],
   ]);
   // The scripted first packet alone reports 100k input. Use a window that
@@ -413,7 +446,7 @@ test("mix refinement compacts model receipts, retains mix bindings and prompts t
   assert.deepEqual(mixed.steps[2].response, failure);
   assert.ok(Buffer.byteLength(JSON.stringify([inspected, mixed])) < 4096);
   for (const [index, request] of mock.requests.entries()) {
-    const reminders = request.messages.filter(message => /混音输入预算已用至少 80%/.test(wireText(message)));
+    const reminders = request.messages.filter(message => /按下一次请求估算.*混音输入预算.*80%/.test(wireText(message)));
     assert.equal(reminders.length, index >= 2 ? 1 : 0);
     for (const reminder of reminders) {
       assert.match(wireText(reminder), /候选混音.*验峰.*采纳/);
@@ -422,6 +455,44 @@ test("mix refinement compacts model receipts, retains mix bindings and prompts t
   }
   mock.plan([["music_inspect", { view: "summary" }, usage(180_001)]]);
   await assert.rejects(configure(async () => assert.fail("over-budget tool reached candidate")), /input_tokens_exceeded/);
+  assert.equal(mock.requests.length, 1);
+});
+
+test("mix budget closeout rejects unconfirmed receipts, failed writes and cancellation", async t => {
+  const { refineWithAgent } = await import("../src/chat-service.ts");
+  const root = await tempDirectory("mix-budget-");
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const mock = await model(t);
+  const write = mix({ master: { gain_db: -4 } });
+  const confirmed = { status: "succeeded", candidate_revision: 1, staged: true };
+  const run = (invoke, signal = t.signal) => refineWithAgent(root, runtime, process.execPath, mock.config,
+    { revision: 7 }, { invariants: "", lockedScopes: [] }, "平衡混音", signal, invoke, "平衡混音", true);
+
+  mock.plan([metered(write, 179_999)]);
+  await assert.rejects(run(async () => ({ ...confirmed, staged: false })), /input_tokens_exceeded/);
+  assert.equal(mock.requests.length, 1);
+
+  mock.plan([metered(write, 100), metered(write, 179_899)]);
+  let calls = 0;
+  await assert.rejects(run(async () => ++calls === 1 ? confirmed : { error_code: "invalid_effect_slot" }),
+    /input_tokens_exceeded/);
+  assert.equal(calls, 2);
+  assert.equal(mock.requests.length, 2);
+
+  mock.plan([metered(write, 179_999)]);
+  await assert.rejects(run(async () => { throw Error("candidate_step_failed"); }), /candidate_step_failed/);
+  assert.equal(mock.requests.length, 1);
+
+  mock.plan([metered(write, 100), metered(["music_skill", {}], 179_899)]);
+  await assert.rejects(run(async () => confirmed), /mix_tool_forbidden/);
+  assert.equal(mock.requests.length, 2);
+
+  const cancel = new AbortController();
+  mock.plan([metered(write, 179_999)]);
+  await assert.rejects(run(async () => {
+    cancel.abort(Error("cancelled_fixture"));
+    return confirmed;
+  }, cancel.signal), /cancelled_fixture/);
   assert.equal(mock.requests.length, 1);
 });
 

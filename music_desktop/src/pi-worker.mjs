@@ -32,6 +32,7 @@ import {
 import {
   verifySkillMessages, AUDIO_READING_GUIDANCE, COMPOSITION_GUIDANCE, ARRANGEMENT_GUIDANCE,
   SECTION_REUSE_GUIDANCE, prepareMixArguments, VOCAL_GUIDANCE, vocalGuidanceFor, vocalMixGuidanceFor,
+  shouldWrapUpBeforeRequest, v2ToolDeclarationForModel, v2VocalPatchSchemaForModel,
 } from "../../music_agent_core/index.ts";
 import { compactHistory, emergencyToolResults, foldOlderTurns, projectOldTurns, shortenToolResult } from "./context-optimizer.ts";
 import { modelThinking } from "./composer-options.ts";
@@ -45,6 +46,7 @@ const adapters = new Map([
   ["anthropic-messages", messages],
   ["google-generative-ai", gemini],
 ]);
+const MIX_INPUT_LIMIT = 180_000;
 
 function safeError(error, { apiKey, proxyUrl } = {}) {
   let status = error?.status ?? error?.statusCode;
@@ -107,25 +109,9 @@ const ARRANGEMENT_PROMPT = [
 ].join("\n\n");
 
 // Restrict the model declaration only. Stale calls still reach the task guard for a precise recovery hint.
-function taskTool(tool, compactMix, compactRevise) {
-  if (tool.name === "music_revise" && compactRevise && tool.parameters?.properties?.patch) {
-    // Keep the flat action parameters on the wire. Pi validates calls against
-    // the original conditional schema, including the complete vocal patch.
-    const { allOf, properties, ...parameters } = tool.parameters;
-    return { ...tool, parameters: { ...parameters, properties: { ...properties,
-      patch: { type: "object", description: "For vocal_patch, first call music_inspect(view=vocal_edits) or music_analyze(mode=vocal_notes) for the full patch schema." },
-    } } };
-  }
-  if (tool.name === "music_mix" && compactMix && tool.parameters?.properties) {
-    const { action, track_id, volume_db, gain_db, pan, mute, solo, input_trim_db, automation,
-      expected_revision, operation_id } = tool.parameters.properties;
-    return { ...tool,
-      description: "Only edit on request. volume_db (alias gain_db) is absolute. Use track_id or master. For composite routing, groups, send/master automation and effect slots call music_inspect(view=discover) for the full schema.",
-      parameters: { type: "object", properties: { action,
-        track_id, volume_db, gain_db, pan, mute, solo, input_trim_db, automation, expected_revision, operation_id,
-        effect: { type: "object", description: "Call music_inspect(view=discover) for effect fields and ranges." } } },
-    };
-  }
+function taskTool(tool, mix) {
+  if (["music_mix", "music_revise", "music_style", "music_arrange"].includes(tool.name))
+    return { ...tool, ...v2ToolDeclarationForModel(tool.name, { mix }) };
   if (tool.name !== "music_project") return tool;
   const { parameters } = tool;
   const { properties } = parameters;
@@ -212,6 +198,21 @@ function turnGuidance(message) {
 
 const waiting = new Map();
 let continuationReply;
+let mixBudgetReply;
+function checkMixRequestBudget(estimatedInput, signal) {
+  if (!process.connected || signal?.aborted || mixBudgetReply) return false;
+  return new Promise(resolve => {
+    const abort = () => finish(false);
+    function finish(ok) {
+      signal?.removeEventListener("abort", abort);
+      mixBudgetReply = undefined;
+      resolve(ok);
+    }
+    mixBudgetReply = finish;
+    signal?.addEventListener("abort", abort, { once: true });
+    send({ type: "mix-request-budget", estimatedInput });
+  });
+}
 function checkContinuation(binding, start, signal) {
   if (!process.connected || signal?.aborted || continuationReply) return false;
   return new Promise(resolve => {
@@ -537,12 +538,16 @@ export function createRequestStream(
   adapter,
   message,
   limits,
-  { firstByteMs = 45_000, idleMs = 60_000, backoffMs = 250 } = {},
+  { firstByteMs = 45_000, idleMs = 60_000, backoffMs = 250, checkMixBudget } = {},
 ) {
   const writableChat = !message.readOnly && !message.refining && !message.mixOnly;
-  const { inputLimit = writableChat ? writableChatLimits.maxInputTokensPerRound : 180_000 } = message;
+  const { inputLimit: requestedLimit = writableChat ? writableChatLimits.maxInputTokensPerRound : MIX_INPUT_LIMIT } = message;
+  if (requestedLimit !== "unlimited" && (!Number.isSafeInteger(requestedLimit) || requestedLimit < 1))
+    throw Error("invalid_execution_budget");
+  const inputLimit = message.mixOnly
+    ? Math.min(requestedLimit === "unlimited" ? MIX_INPUT_LIMIT : requestedLimit, MIX_INPUT_LIMIT)
+    : requestedLimit;
   const limited = inputLimit !== "unlimited";
-  if (limited && (!Number.isSafeInteger(inputLimit) || inputLimit < 1)) throw Error("invalid_execution_budget");
   let requestCount = 0, retries = 0;
   let continuation = message.continuation;
   let continued = false;
@@ -621,6 +626,7 @@ export function createRequestStream(
   let compaction = message.history.compaction;
   const composing = message.composing && writableChat;
   let reminded = false;
+  let mixWrapUpAfter;
   let usage = message.history.lastUsage;
   let calibration = 1;
   let text = "";
@@ -639,27 +645,17 @@ export function createRequestStream(
     (typeof lastPrompt === "string" ? lastPrompt : lastPrompt?.map(part => part.text ?? "").join("")) === message.text &&
     lastUser >= 0 && audit.slice(lastUser + 1).some(entry => entry.role === "toolResult" && !entry.isError);
   let focused = !message.mixOnly && !message.vocalTask && !message.composing && isProjectQuery(message.text, message.state.tracks) && !interruptedWrite && !message.history.lastTurnOutcome?.failure?.resume;
-  // Keep a single declaration from crowding history out of a small chat window.
-  const largeTool = name => estimateTokens(message.tools?.find(tool => tool.name === name)) >
-    (limits.contextWindow - limits.maxTokens) / 10;
-  const compactMix = !message.mixOnly && largeTool("music_mix");
-  const compactRevise = largeTool("music_revise");
-  const declarations = message.tools?.map(tool => taskTool(tool, compactMix, compactRevise));
+  const mix = message.mixOnly || message.refining ? "detailed" : "minimal";
+  const declarations = message.tools?.map(tool => taskTool(tool, mix));
   // Attach omitted schemas once to the requesting tool's wire result. The
   // host retains the original receipt, and later requests keep this prefix.
   const disclosed = new Set();
   function schemaDetails(discover) {
-    if (discover ? !compactMix : !compactRevise) return;
     const name = discover ? "music_mix" : "music_revise";
-    if (disclosed.has(name)) return;
-    const schema = message.tools.find(tool => tool.name === name).parameters;
+    const tool = message.tools?.find(tool => tool.name === name);
+    if (!tool || disclosed.has(name) || discover && mix !== "minimal") return;
     disclosed.add(name);
-    // Flat revise fields are already declared. Only disclose the patch
-    // and its conditional requirements on the corresponding vocal read.
-    return { [name]: discover ? mixSchemaDetails(schema) : {
-      properties: { patch: schema.properties.patch },
-      allOf: schema.allOf?.map(({ if: condition, then }) => ({ if: condition, then })),
-    } };
+    return { [name]: discover ? mixSchemaDetails(tool.parameters) : v2VocalPatchSchemaForModel() };
   }
   // A previous slow request has already paid for these old tool payloads. Fold only
   // the request copy, preserving recent evidence and the durable transcript.
@@ -768,6 +764,9 @@ export function createRequestStream(
           }) : currentWithScores),
         ],
       };
+      if (mixWrapUpAfter !== undefined)
+        prepared.messages.splice(prepared.messages.length - current.length + mixWrapUpAfter, 0,
+          userMessage("按下一次请求估算，本轮混音输入预算将达到或超过 80%。请结束工具调用，用一两句说明候选混音的主要调整及原因，或说明为何保持原样。试听、验峰和采纳由宿主处理。"));
       verifySkillMessages(prepared.messages, message.skillContext ?? "", message.skillDigests ?? [], skillLoads);
       return prepared;
     }
@@ -855,7 +854,7 @@ export function createRequestStream(
             }
           }
           if (usage.percent >= 85) {
-            const reduced = await compact(nextContext, keep, source => {
+            const reduced = await compact(nextContext, keep, message.mixOnly ? undefined : source => {
               status("compacting", "正在压缩较早的对话");
               return modelSummary(adapter, model, source, options, () => usageMeter(++requestCount, 1), calibration);
             });
@@ -869,12 +868,27 @@ export function createRequestStream(
       requestNumber = ++requestCount;
       while (attempt < 4) {
         options.signal?.throwIfAborted();
-        if (limited && turnInputTokens >= inputLimit) throw Error("model_input_budget_exceeded");
+        if (limited && !message.mixOnly && turnInputTokens >= inputLimit) throw Error("model_input_budget_exceeded");
+        if (message.mixOnly && mixWrapUpAfter === undefined &&
+            shouldWrapUpBeforeRequest(turnInputTokens, usage.estimatedTokens * calibration, Math.floor(inputLimit * 0.8))) {
+          mixWrapUpAfter = current.length;
+          nextContext = requestContext();
+          publish(nextContext);
+        }
         const remind = limited && composing && !reminded && !uncertainWrite && !interruptedWrite && turnInputTokens >= inputLimit * 0.8;
         const outbound = remind ? { ...nextContext, messages: [...nextContext.messages,
           userMessage("本轮输入预算已用至少 80%，请尽快收尾，按授权显式保存工程并核对保存回执。")] } : nextContext;
         const cap = Math.min(limits.maxTokens, options.maxTokens ?? limits.maxTokens);
         const raw = remind || attempt ? estimated(outbound) : usage.estimatedTokens;
+        if (message.mixOnly) {
+          const estimatedInput = Math.ceil(raw * calibration);
+          const overLimit = shouldWrapUpBeforeRequest(turnInputTokens, estimatedInput, inputLimit);
+          // The host can end a blocked turn using its own candidate receipt.
+          // No provider request or synthetic assistant message follows that decision.
+          const allowed = checkMixBudget ? await checkMixBudget(estimatedInput, options.signal) : true;
+          options.signal?.throwIfAborted();
+          if (overLimit || allowed !== true) throw Error("model_input_budget_exceeded");
+        }
         const maxTokens = remainingOutput(model, outbound, cap, raw * calibration);
         if (maxTokens < Math.min(cap, 8192)) {
           // At the hard output floor, exhaust safe old receipts before
@@ -1219,6 +1233,10 @@ export function createRequestStream(
 }
 
 process.on("message", async (m) => {
+  if (m.type === "mix-request-budget-result") {
+    mixBudgetReply?.(m.ok);
+    return;
+  }
   if (m.type === "continuation-result") {
     continuationReply?.(m.ok);
     return;
@@ -1263,7 +1281,7 @@ process.on("message", async (m) => {
       ...limits,
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
     };
-    request = createRequestStream(adapter, m, limits);
+    request = createRequestStream(adapter, m, limits, { checkMixBudget: checkMixRequestBudget });
     let lastResult;
     let steps = 0;
     const tools = m.tools.map((d) => ({
@@ -1314,8 +1332,11 @@ process.on("message", async (m) => {
     agent.subscribe(event => {
       // The SDK normally turns unknown tool calls into recoverable model errors.
       // A denied mix turn must discard even previously staged legal changes.
-      if (m.mixOnly && event.type === "message_end" && event.message.role === "assistant" &&
-          event.message.content.some(c => c.type === "toolCall" && !tools.some(t => t.name === c.name))) {
+      if (m.mixOnly && (
+        event.type === "message_end" && event.message.role === "assistant" &&
+          event.message.content.some(c => c.type === "toolCall" && !tools.some(t => t.name === c.name)) ||
+        event.type === "tool_execution_end" && event.isError && event.durationMs === undefined
+      )) {
         send({ type: "mix-denied" });
         agent.abort();
       }
