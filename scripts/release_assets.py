@@ -15,7 +15,7 @@ import time
 from urllib.request import urlopen
 from zipfile import ZipFile
 
-VERSION = "0.3.2"
+VERSION = "0.3.3"
 TAG = f"v{VERSION}"
 TAG_REF = f"refs/tags/{TAG}"
 PREVIEW_SHA256 = "ca0900ffce099be910f7f135d324e2d77a04547d50b2470ac04b159450a74e34"
@@ -32,16 +32,14 @@ UPLOAD = Path("upload")
 NOTES = f"""Master Music {TAG}
 
 ### 更新亮点
-- **长对话**　压缩已完成轮次的上下文，为后续创作留出更多空间。模型支持前缀缓存时，可复用请求中相同的开头。
-- **MIDI 分页**　AI 可分批读取大型工程的音符，按页继续查看。
-- **工具参数**　精简发送给模型的参数说明，减少编曲和混音请求的输入开销。
-- **AI 混音与 Pi 创作**　提前检查剩余额度，为收尾留出空间，减少接近用量上限时的突然中断。
+- **跨端创作额度**　桌面端、Pi 和终端界面统一采用缓存感知的双阈值。流式回复超过总输入上限时可及时中止，缓存未命中用量在回复结束时结算。
+- **长对话与大型总谱**　桌面端与 CLI/Pi 共用上下文压缩和总谱预算，完整保留受保护的工具调用组，将已完成轮次里累计占用较大的脚本参数缩成存根，谨慎折叠重复读取，并简要保留正式回复中的关键创作决策。
+- **多轮编曲与混音**　清理旧轮次中可读的推理内容时，独立保留工具错误的保护机制。检查候选混音前先验证所需条件，让后续调整更顺畅。
 
 ### Release highlights
-- **Long conversations**　Compact completed turns to leave more room for follow-up work. Models that support prefix caching can reuse the shared start of requests.
-- **MIDI pagination**　AI can read notes in large projects one page at a time and pick up on the next page.
-- **Tool parameters**　Shorter parameter descriptions reduce the input needed for arranging and mixing requests.
-- **AI mixing and Pi sessions**　Earlier usage checks leave room to wrap up and reduce abrupt stops near usage limits.
+- **Consistent session budgets**　Desktop, Pi, and the TUI share cache-aware limits. The total input guard can stop a streaming reply, while cache-miss usage is settled when the reply finishes.
+- **Long sessions and large scores**　Desktop and CLI/Pi share context compaction and score budgets. Protected tool call groups stay intact, accumulated script inputs in completed turns become short stubs, repeated reads are folded conservatively, and key decisions from final replies are retained in brief summaries.
+- **Multi-turn arranging and mixing**　Readable reasoning from earlier turns can be cleared independently of tool error protection. Preflight validation runs before candidate mix inspection so you can review and refine mixes with fewer interruptions.
 
 ---
 
