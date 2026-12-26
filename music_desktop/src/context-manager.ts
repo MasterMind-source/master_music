@@ -367,8 +367,16 @@ function readableThinking(part: Block): boolean {
     Object.keys(part).every(key => ["type", "thinking", "thinkingSignature", "redacted"].includes(key));
 }
 
+export function completedOutcome(outcome: NonNullable<ChatHistory["turnOutcomes"]>[string] | undefined) {
+  return outcome?.status === "completed" && !outcome.failure &&
+    (outcome.writeState === undefined || outcome.writeState === "none" || outcome.writeState === "confirmed") &&
+    (outcome.writeReceipts === undefined ||
+      Array.isArray(outcome.writeReceipts) && outcome.writeReceipts.every(receipt => receipt?.status === "confirmed"));
+}
+
 type ReplayHistory = Partial<Pick<ChatHistory,
-  "lastModelId" | "lastProtocol" | "turnSnapshots" | "lastTurnOutcome" | "lastCommittedTurnId">>;
+  "lastModelId" | "lastProtocol" | "turnSnapshots" | "lastTurnOutcome" | "lastCommittedTurnId" | "turnOutcomes">> &
+  { protectedTurnIds?: string[] };
 
 // Only call on historical messages. The worker appends the entire live
 // agent turn (including corrections and retries) after this projection.
@@ -378,12 +386,16 @@ function completedHistoryForRequest(
   previous?: ReplayHistory,
 ) {
   if (messages[0]?.role !== "user") return messages;
+  const protectedIds = new Set(previous?.protectedTurnIds);
   return splitTurns(messages).flatMap(turn => {
+    const id = turn[0].turnId;
+    if (id && (protectedIds.has(id) || (Object.hasOwn(previous?.turnOutcomes ?? {}, id) &&
+        !completedOutcome(previous?.turnOutcomes?.[id])))) return turn;
     const last = turn.at(-1);
     if (last?.role !== "assistant" || last.errorMessage || (last.stopReason && last.stopReason !== "stop") ||
         parts(last).some(part => part.type === "toolCall")) return turn;
     // settleHistory can save partial text as "stop" after an abort or failure.
-    if (last === messages.at(-1) && previous?.lastTurnOutcome && previous.lastTurnOutcome.status !== "completed" &&
+    if (last === messages.at(-1) && previous?.lastTurnOutcome && !completedOutcome(previous.lastTurnOutcome) &&
         (!previous.lastCommittedTurnId || previous.lastCommittedTurnId === turn[0].turnId)) return turn;
     return turn.flatMap<HistoryMessage>(message => {
       if (message.role !== "assistant" || !Array.isArray(message.content) ||
@@ -393,6 +405,34 @@ function completedHistoryForRequest(
       return content.length === message.content.length ? [message] : [{ ...message, content, usage: emptyUsage() }];
     });
   });
+}
+
+// A receipt can outlive an edit lock. Retain the save/recovery facts, but
+// only the live tail and subsequent tool calls may supply editor directives.
+function historicalField(key: string, value: unknown) {
+  if (key === "project_state" && value && typeof value === "object") {
+    const { saved, uncertain } = value as Record<string, unknown>;
+    return saved === undefined && uncertain === undefined ? undefined : { saved, uncertain };
+  }
+  if (["invariants", "locks", "lockedScopes", "locked_scopes"].includes(key)) return undefined;
+  return value;
+}
+
+export function historicalReceiptText(text: string): string {
+  if (!/"(?:project_state|invariants|locks|lockedScopes|locked_scopes)"/.test(text)) return text;
+  try { return JSON.stringify(JSON.parse(text, historicalField)); }
+  catch { return text; } // Legacy results can be plain text.
+}
+
+// Older summaries append batch receipts as JSON lines. Strip stale editor
+// directives before either replaying or summarizing those receipts again.
+function historicalSummary(summary: string) {
+  return summary.split("\n").map(historicalReceiptText).join("\n");
+}
+
+export function compactionForRequest({ summary, recentIntents, recentErrors }: Pick<Compaction, "summary" | "recentIntents" | "recentErrors">) {
+  return { summary: historicalSummary(summary), recentIntents,
+    recentErrors: JSON.parse(JSON.stringify(recentErrors ?? [], historicalField)) };
 }
 
 export function sanitizeMessagesForRequest(
@@ -426,6 +466,15 @@ export function sanitizeMessagesForRequest(
     if (message.role === "toolResult" && message.toolName === "music_skill" && !message.isError) {
       delete message.details;
       return [{ ...message, content: [{ type: "text", text: "历史技能调用，仅供参考。正文已省略，需要时重新加载。" }] }];
+    }
+    if (message.role === "toolResult") {
+      if (typeof message.content === "string") message.content = historicalReceiptText(message.content);
+      else for (const part of message.content) {
+        if (part.type === "text" && part.text) part.text = historicalReceiptText(part.text);
+      }
+      if (message.details && typeof message.details === "object") {
+        message.details = JSON.parse(JSON.stringify(message.details, historicalField));
+      }
     }
     // Older desktop sessions saved unbounded inspect results and a duplicate UI payload.
     // Apply today's read-result limit to the request copy, leaving the saved transcript intact.
@@ -642,16 +691,16 @@ export function withoutUsage(messages: readonly HistoryMessage[]) {
   return messages.map(({ usage, ...message }) => message);
 }
 
-export function estimateTokens(value: unknown): number {
+export function estimateTokens(value: unknown, previous?: ReplayHistory): number {
   if (Array.isArray(value) && value[0]?.role === "user") {
-    value = withoutUsage(completedHistoryForRequest(value));
+    value = withoutUsage(completedHistoryForRequest(value, previous?.lastProtocol ?? undefined, previous));
   } else if (value && typeof value === "object" && "compaction" in value &&
       "messages" in value && Array.isArray(value.messages)) {
     // Manual compact has no live packet or target model. Replay the retained
     // history in its original protocols, with snapshots counted only once.
-    const { messages, turnSnapshots, ...rest } = value as Pick<ChatHistory, "messages" | "compaction" | "turnSnapshots">;
-    const replay = sanitizeMessagesForRequest(messages, undefined, undefined, { turnSnapshots });
-    value = { ...rest, messages: withoutUsage(replay) };
+    const { messages, turnSnapshots, compaction, ...rest } = value as Pick<ChatHistory, "messages" | "compaction" | "turnSnapshots">;
+    const replay = sanitizeMessagesForRequest(messages, undefined, previous?.lastProtocol ?? undefined, { ...previous, turnSnapshots });
+    value = { ...rest, compaction: compaction && compactionForRequest(compaction), messages: withoutUsage(replay) };
   }
   const text =
     typeof value === "string" ? value : (JSON.stringify(value) ?? "");
@@ -787,7 +836,7 @@ export async function compactHistory(
     .map((message) => {
       try {
         return boundDiagnostic(
-          diagnostics(JSON.parse(messageText(message))),
+          diagnostics(JSON.parse(messageText(message), historicalField)),
           650,
         );
       } catch {
@@ -803,7 +852,7 @@ export async function compactHistory(
     const tail = text.slice(-side).replace(/^[^\n]*\n/, "");
     return head + "\n…\n" + tail;
   };
-  const prior = bounded(previous?.summary ?? "", 1500);
+  const prior = bounded(historicalSummary(previous?.summary ?? ""), 1500);
   const userNotes = intents.map((text, i) => `用户[${i + 1}] ${text}`);
   const outcomes = older.map((turn, index) => {
     const n = index + 1;

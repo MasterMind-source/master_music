@@ -36,7 +36,7 @@ import {
   type ContextAnchors,
   type HistoryMessage,
 } from "./context-manager.ts";
-import { archivePrefix, batchSteps, compactBatchReceipt, compactHistory, historyForWorker } from "./context-optimizer.ts";
+import { archivePrefix, batchSteps, compactBatchReceipt, compactHistory, historyForWorker, projectOldTurns, taskTool } from "./context-optimizer.ts";
 import type { ChatReply, VocalCandidateBinding, VocalRetuneCard, VocalRetuneReceipt, VocalRetuneTarget } from "./desktop-types.ts";
 import type { ReplyStyleId } from "./reply-styles.ts";
 import type {
@@ -258,6 +258,9 @@ async function stopWorker(child: ChildProcess) {
 }
 
 const mixTools = new Set(["music_inspect", "music_mix", "music_batch"]);
+function refinementTools(mixOnly: boolean) {
+  return [...(mixOnly ? tools.filter(t => mixTools.has(t.name)) : tools), musicSkillTool];
+}
 const deniedMixTool = () => Object.assign(Error("mix_tool_forbidden"), {
   code: "mix_tool_forbidden", error_code: "mix_tool_forbidden",
 });
@@ -493,7 +496,7 @@ export async function refineWithAgent(
           hasActiveSkills: skills.refs().length > 0 || (!mixOnly && !!config.skills?.length),
           inputLimit: budget.caps.input,
           mixOnly,
-          tools: [...(mixOnly ? tools.filter(t => mixTools.has(t.name)) : tools), musicSkillTool],
+          tools: refinementTools(mixOnly),
           state,
           anchors,
           text,
@@ -2211,18 +2214,19 @@ export async function createDesktopChat(
       maintenance = false;
     }
   }
-  async function compact(config?: ChatConfig) {
+  async function compact(config?: ChatConfig & { mixOnly?: boolean }) {
     if (chatBlocked) throw Error(chatBlocked);
     if (pendingSave) throw Error("请先补存上一轮聊天记录");
     if (activeTurn || maintenance) throw Error("请先暂停当前对话");
     maintenance = true;
     try {
       const anchors = await getAnchors();
-      const result = await compactHistory(
-        history.messages,
-        history.compaction,
-        anchors,
-      );
+      const worker = historyForWorker(history);
+      const { messages: projected, minKeep } = projectOldTurns(worker);
+      const keep = Math.max(3, minKeep);
+      // Archive and persist the original messages. Projection preserves their
+      // indexes, so the same suffix supplies the UI estimate without stubs on disk.
+      const result = await compactHistory(history.messages, history.compaction, anchors, keep);
       const limits = resolveModelLimits(
         config?.modelId ?? history.lastModelId ?? "",
         config?.protocol ?? history.lastProtocol ?? undefined,
@@ -2230,22 +2234,23 @@ export async function createDesktopChat(
       );
       const next = { ...history, ...archivePrefix(history, result.messages), ...result };
       reconcileTurnSnapshots(next);
-      const declarations = normalTools(config?.ptc);
+      const declarations = (config?.mixOnly ? refinementTools(true) : normalTools(config?.ptc))
+        .map(tool => taskTool(tool, config?.mixOnly ? "detailed" : "minimal"));
       const lastUsage = contextUsage(
         estimateTokens({
           ...result,
+          messages: projected.slice(history.messages.length - result.messages.length),
           turnSnapshots: next.turnSnapshots,
           anchors,
           tools: declarations,
-          toolSchemaOverhead: declarations.length * 12,
-        }),
+        }, worker) + declarations.length * 12,
         limits,
         result.compaction,
       );
       const compacted = result.compaction !== history.compaction;
       await commit({ ...next, lastUsage });
       return compacted
-        ? "已压缩上下文，保留最近三轮对话和工程约束。"
+        ? "已压缩上下文，保留近期对话、恢复记录和工程约束。"
         : "近期对话仍在保留范围内。";
     } finally {
       maintenance = false;

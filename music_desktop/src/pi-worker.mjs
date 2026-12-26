@@ -20,6 +20,7 @@ import {
   contextUsage,
   emptyUsage,
   estimateTokens,
+  compactionForRequest,
   withoutUsage,
   measuredInput,
   writableChatLimits, inputBreakdown,
@@ -32,9 +33,9 @@ import {
 import {
   verifySkillMessages, AUDIO_READING_GUIDANCE, COMPOSITION_GUIDANCE, ARRANGEMENT_GUIDANCE,
   SECTION_REUSE_GUIDANCE, prepareMixArguments, VOCAL_GUIDANCE, vocalGuidanceFor, vocalMixGuidanceFor,
-  shouldWrapUpBeforeRequest, v2ToolDeclarationForModel, v2VocalPatchSchemaForModel,
+  shouldWrapUpBeforeRequest, v2VocalPatchSchemaForModel,
 } from "../../music_agent_core/index.ts";
-import { compactHistory, emergencyToolResults, foldOlderTurns, projectOldTurns, shortenToolResult } from "./context-optimizer.ts";
+import { compactHistory, emergencyToolResults, foldOlderTurns, projectOldTurns, shortenToolResult, taskTool } from "./context-optimizer.ts";
 import { modelThinking } from "./composer-options.ts";
 import { confirmedGainReply, exactGainEdit } from "./chat-verification.ts";
 import { REPLY_STYLE_GUIDANCE, resolveReplyStyle } from "./reply-styles.ts";
@@ -107,19 +108,6 @@ const ARRANGEMENT_PROMPT = [
   SECTION_REUSE_GUIDANCE,
   "创建 MIDI 轨后先绑定音色，确认绑定成功后才能写入音符。用 music_sound(search 或 catalog) 查询选项，绑定时逐字使用返回的 sound_id 和 preset_id 字段。若预设无效，改用目录中实际存在的预设继续创作。相互独立且参数齐备的编辑可用顶层 music_batch（步骤用扁平 {op, ...参数}）。批内写入会推进修订，后续步骤不要沿用批首的 expected_revision。批次部分失败时检查返回的步骤索引、状态（succeeded/failed/skipped/unknown）和修订，先用无筛选 music_inspect(view=summary) 核对 unknown，只补做确认缺失的步骤，禁止重放整批。manualEdits 记录用户在编曲面板提交的手动编辑。",
 ].join("\n\n");
-
-// Restrict the model declaration only. Stale calls still reach the task guard for a precise recovery hint.
-function taskTool(tool, mix) {
-  if (["music_mix", "music_revise", "music_style", "music_arrange"].includes(tool.name))
-    return { ...tool, ...v2ToolDeclarationForModel(tool.name, { mix }) };
-  if (tool.name !== "music_project") return tool;
-  const { parameters } = tool;
-  const { properties } = parameters;
-  const { action } = properties;
-  return { ...tool, parameters: { ...parameters, properties: { ...properties,
-    action: { ...action, enum: action.enum.filter(a => !["create", "open", "close"].includes(a)) },
-  } } };
-}
 
 // The mix schema repeats the same inserts on tracks, master and both bus
 // types. Reference identical subtrees inside the JSON receipt only. Neither
@@ -365,9 +353,9 @@ const xml = (tag, value) => {
   );
 };
 
-function summaryBlock({ summary, recentIntents, recentErrors }) {
+function summaryBlock(compaction) {
   return "以下是历史对话记录。当前锁定范围和校准以本轮 music_invariants 及后续工具确认为准，创作偏好以用户最新表述为准。\n" +
-    xml("compaction_summary", { summary, recentIntents, recentErrors });
+    xml("compaction_summary", compactionForRequest(compaction));
 }
 const summaryOverhead = estimateTokens(summaryBlock({ summary: "", recentIntents: [], recentErrors: [] }));
 

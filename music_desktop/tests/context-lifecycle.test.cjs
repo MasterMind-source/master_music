@@ -610,6 +610,47 @@ test("snapshot prefix replays byte-for-byte and only the active user tail carrie
   assert.doesNotMatch(JSON.stringify(await load(root)), /本轮指令|第一轮技能正文|刚采纳的混音|<applied_mix>/);
 });
 
+test("lifting a real memory lock clears historical wire receipts but preserves live deltas and audit", async t => {
+  const { MusicInvariantsMemory } = await memoryModule();
+  const { createDesktopChat } = await import("../src/chat-service.ts");
+  const memory = new MusicInvariantsMemory();
+  let chat, lock, revision = 1;
+  const root = await temp(t, () => chat?.close());
+  const open = () => createDesktopChat(root, resources, process.execPath, async () => {
+    lock = memory.lockScope({ target: "lead", start_bar: 0, end_bar: 4, reason: "只保留本轮" });
+    return { status: "succeeded", revision: ++revision, track_id: "new" };
+  }, async () => ({ revision }), async () => ({
+    invariants: memory.toCompactAnchor(), lockedScopes: memory.snapshot().locked_scopes,
+  }));
+  chat = await open();
+  const model = await modelServer(t, (res, _, n) => n === 1
+    ? invokeTool(res, "write", "music_arrange", { action: "create_track", name: "新轨", kind: "midi" })
+    : answer(res, "收到"));
+  await chat.prompt("加一轨", model.config, () => {});
+  const receipt = messages => JSON.parse(wireText(messages.find(m => m.tool_call_id === "write")));
+  const live = receipt(model.requests[1].request.messages);
+  assert.match(live.project_state.invariants, /LOCKED_DO_NOT_MODIFY/);
+  await chat.close();
+  const history = await load(root);
+  history.compaction = { count: 1, lastCompactedAt: 1, anchor: live.project_state.invariants,
+    lockedScopes: [lock], recentIntents: [], recentErrors: [{ error_code: "conflict", project_state: live.project_state }],
+    summary: "批次回执（按原步骤索引）\n" + JSON.stringify({ steps: [], project_state: { ...live.project_state, saved: true } }) };
+  await save(root, "desktop-chat.json", history);
+  assert.equal(memory.unlockScope(lock.scope_id), true);
+  chat = await open();
+  await chat.prompt("继续编辑", model.config, () => {});
+  const replay = model.requests[2].request.messages.filter(m => m.role !== "system");
+  assert.doesNotMatch(JSON.stringify(replay), /LOCKED_DO_NOT_MODIFY|只保留本轮/);
+  assert.match(currentDirectives(replay), /"lockedScopes":\[\]/);
+  const summary = replay.map(wireText).find(text => text.includes("<compaction_summary>"));
+  const historical = JSON.parse(summary.match(/<compaction_summary>\n(.*)\n<\/compaction_summary>/)[1]);
+  assert.deepEqual(historical.recentErrors, [{ error_code: "conflict" }]);
+  assert.deepEqual(JSON.parse(historical.summary.split("\n")[1]).project_state, { saved: true });
+  assert.equal(receipt(replay).project_state, undefined);
+  assert.equal(receipt(replay).revision, 2);
+  assert.deepEqual(JSON.parse(wireText((await load(root)).messages.find(m => m.toolCallId === "write"))), live);
+});
+
 test("turn snapshots persist only retained IDs after automatic and manual compaction", async t => {
   const { emptyHistory } = await contextManager();
   const { createDesktopChat } = await import("../src/chat-service.ts");
@@ -868,6 +909,50 @@ test("Desktop slimToolResponse fits final midi_event_page JSON in UTF-8 bytes wi
   assert.deepEqual(parse(replayed).page, { offset: 12, total: 36, next_offset: 15, has_more: true });
   assert.equal(parse(replayed).events[2].channel, undefined);
   assert.deepEqual(parse(history), legacy);
+});
+
+test("batch MIDI pages share the final UTF-8 budget with exact cursors on all three 128-note steps", async () => {
+  const { compactBatchReceipt } = await import("../src/context-optimizer.ts");
+  const { TOOL_PAYLOAD_BYTES } = await contextManager();
+  const steps = [0, 128, 256].map((offset, index) => ({ index, response: {
+    status: "succeeded", report_kind: "midi_event_page", track_id: "主旋律", event_kind: "notes",
+    page: { offset, total: 384, next_offset: index < 2 ? offset + 128 : null, has_more: index < 2 },
+    events: Array.from({ length: 128 }, (_, i) => ({ type: "note", start: offset + i,
+      pitch: 60, velocity: 90, length: 0.5, channel: i === 1 ? 3 : 0, label: "钢琴🎵" })),
+  } }));
+  const original = structuredClone(steps);
+  const result = compactBatchReceipt({ status: "succeeded", steps });
+  assert.ok(Buffer.byteLength(JSON.stringify(result)) <= TOOL_PAYLOAD_BYTES);
+  assert.deepEqual(result.steps.map(step => step.index), [0, 1, 2]);
+  for (const { index, status, track_id, page, events } of result.steps) {
+    const input = steps[index].response;
+    assert.equal(status, "succeeded");
+    assert.equal(track_id, input.track_id);
+    assert.ok(events.length > 0 && events.length < 128);
+    assert.deepEqual(events, input.events.slice(0, events.length).map(({ channel, ...event }) =>
+      channel ? { ...event, channel } : event));
+    assert.deepEqual(page, { ...input.page, next_offset: input.page.offset + events.length, has_more: true });
+  }
+  assert.deepEqual(steps, original);
+});
+
+test("batch MIDI projection errors survive both single-page and whole-batch limits", async () => {
+  const { compactBatchReceipt } = await import("../src/context-optimizer.ts");
+  for (const [length, budget] of [[30000, 24576], [1000, 512]]) {
+    const response = { status: "succeeded", report_kind: "midi_event_page", track_id: "lead",
+      page: { offset: 4, total: 5, next_offset: null, has_more: false },
+      events: [{ type: "note", label: "谱".repeat(length) }] };
+    const result = compactBatchReceipt({ status: "succeeded", steps: [{ index: 0, response }] }, budget);
+    assert.ok(Buffer.byteLength(JSON.stringify(result)) <= budget);
+    for (const batch of [result, compactBatchReceipt(result, budget)]) {
+      const [step] = batch.steps;
+      assert.equal(step.index, 0);
+      assert.equal(step.status, "failed");
+      assert.equal(step.error_code, "midi_event_page_unaccommodatable");
+      assert.equal(step.page, undefined);
+      assert.equal(step.events, undefined);
+    }
+  }
 });
 
 test("snapshot replay after reopening retains its original clip selection and bytes", async t => {
@@ -4436,6 +4521,24 @@ test("reasoning is stripped even on tiny completed turns, with valid Pi usage an
   }
 });
 
+test("earlier aborted and recovery-protected turns keep readable thinking after a later completed turn", async () => {
+  const { emptyHistory, sanitizeMessagesForRequest, estimateTokens } = await contextManager();
+  const { historyForWorker } = await import("../src/context-optimizer.ts");
+  const turnOutcomes = { paused: { status: "aborted" }, recovery: { status: "completed", writeState: "uncertain" },
+    done: { status: "completed" } };
+  const messages = Object.keys(turnOutcomes).flatMap(turnId => [
+    { ...user(turnId), turnId }, assistant(thinking(turnId, "reasoning_content"), block("答复")),
+  ]);
+  const history = historyForWorker({ ...emptyHistory(), messages, turnOutcomes,
+    lastCommittedTurnId: "done", lastTurnOutcome: turnOutcomes.done });
+  assert.deepEqual(history.protectedTurnIds, ["paused", "recovery"]);
+  const replay = sanitizeMessagesForRequest(messages, "test", "openai-chat", history);
+  assert.deepEqual(replay.slice(0, 4), messages.slice(0, 4));
+  assert.deepEqual(replay[5].content, [block("答复")]);
+  assert.equal(estimateTokens(messages, history), estimateTokens(JSON.stringify(replay.map(({ usage, ...m }) => m))));
+  assert.equal(messages[5].content.length, 2);
+});
+
 test("thinking projection preserves opaque Completions, Responses, Anthropic and Gemini replay blocks", async () => {
   const { sanitizeMessagesForRequest, estimateTokens } = await contextManager();
   for (const [api, parts] of [
@@ -4504,6 +4607,41 @@ async function flashStream(messages, limits = { contextWindow: 128000, maxTokens
   }
   return { wrapped, sent, current, request, respond, packets };
 }
+
+test("manual compact estimates wire tool declarations and the succeeded program stub without changing the audit", async t => {
+  const { createDesktopChat } = await import("../src/chat-service.ts");
+  const { emptyHistory, estimateTokens } = await contextManager();
+  const { v2ToolDeclarationForModel } = await import("../../music_agent_core/index.ts");
+  const args = { code: "/*" + long.repeat(6) + "*/return 1" };
+  const messages = [{ ...user("编曲"), turnId: "program" }, assistant(call("script", "music_program", args)),
+    { ...tool("script", { status: "succeeded", revision: 1, steps: [] }), toolName: "music_program" },
+    assistant(block("完成"))];
+  const root = await temp(t);
+  await save(root, "desktop-chat.json", { ...emptyHistory(), messages });
+  const chat = await createDesktopChat(root, resources, process.execPath, assert.fail,
+    async () => ({ revision: 1 }), async () => anchors);
+  t.after(() => chat.close());
+  const model = await modelServer(t, res => answer(res, "收到"));
+  await chat.compact(model.config);
+  const normal = await load(root);
+  await chat.compact({ ...model.config, mixOnly: true });
+  const mix = await load(root);
+  await chat.prompt("继续", model.config, () => {});
+  const wire = model.requests[0].request;
+  const tools = wire.tools.map(({ function: { name, description, parameters } }) => ({ name, description, parameters }));
+  const stub = JSON.parse(wire.messages.flatMap(m => m.tool_calls ?? []).find(c => c.id === "script").function.arguments);
+  assert.match(stub.code, /^\/\* omitted succeeded/);
+  assert.equal(Buffer.byteLength(JSON.stringify(tools.find(t => t.name === "music_mix"))), 1602);
+  const projected = structuredClone(messages);
+  projected[1].content[0].arguments = stub;
+  const expected = tools => estimateTokens(JSON.stringify({ compaction: null, anchors, tools, messages: projected })) + tools.length * 12;
+  assert.equal(normal.lastUsage.estimatedTokens, expected(tools));
+  const mixTools = tools.filter(t => ["music_inspect", "music_mix", "music_batch", "music_skill"].includes(t.name))
+    .map(t => t.name === "music_mix" ? v2ToolDeclarationForModel(t.name) : t);
+  assert.equal(mix.lastUsage.estimatedTokens, expected(mixTools));
+  assert.deepEqual(normal.messages, messages);
+  assert.deepEqual(mix.messages, messages);
+});
 
 test("mix worker independently blocks projected requests at the hard budget including both cache counts", async () => {
   const estimates = [];
@@ -4595,6 +4733,29 @@ test("reasoning removal never bypasses recovery minKeep to force an archive", as
   assert.equal(wrapped.terminal().compaction, null);
   assert.deepEqual(wrapped.terminal().history, original);
   assert.equal(sent.length, 0);
+});
+
+test("manual compact honors minKeep=4 and archives only the prefix before the failed batch", async t => {
+  const { createDesktopChat } = await import("../src/chat-service.ts");
+  const { emptyHistory } = await contextManager();
+  const { projectOldTurns } = await import("../src/context-optimizer.ts");
+  const prefix = [{ ...user("开场"), turnId: "opening" }, assistant(block("收到"))];
+  const protectedTurns = [...batchHistory(), ...historyTurns(3)];
+  protectedTurns[2].isError = true;
+  protectedTurns.forEach((m, i) => { if (m.role === "user") m.turnId ??= "turn-" + i; });
+  const history = { ...emptyHistory(), messages: [...prefix, ...protectedTurns] };
+  assert.equal(projectOldTurns(history).minKeep, 4);
+  const root = await temp(t);
+  await save(root, "desktop-chat.json", history);
+  const chat = await createDesktopChat(root, resources, process.execPath, assert.fail,
+    async () => ({ revision: 1 }), async () => anchors);
+  t.after(() => chat.close());
+  assert.match(await chat.compact(), /已压缩/);
+  assert.match(await chat.compact(), /保留范围/);
+  const saved = await load(root);
+  assert.deepEqual(saved.archivedMessages, prefix);
+  assert.deepEqual(saved.messages, protectedTurns);
+  assert.equal(saved.compaction.count, 1);
 });
 
 test("B2 evaluates 85% once and folds oldest results toward 70% without touching the audit", async () => {

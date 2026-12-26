@@ -1,8 +1,10 @@
 import { scoreMetadata } from "./score-budget.ts";
 import { PROGRAM, programSourceBytes } from "./ptc.ts";
-import { foldHistoricalToolMessages, isReadOnlyMusicTool, needsRecovery, normalizeBatchSteps } from "../../music_agent_core/index.ts";
+import { foldHistoricalToolMessages, isReadOnlyMusicTool, needsRecovery, normalizeBatchSteps, projectMidiEventPage, v2ToolDeclarationForModel } from "../../music_agent_core/index.ts";
 import {
   compactHistory as compactChatHistory,
+  completedOutcome,
+  historicalReceiptText,
   emptyUsage,
   estimateTokens,
   normalizeProtocol,
@@ -13,6 +15,19 @@ import {
   type ChatHistory,
   type HistoryMessage,
 } from "./context-manager.ts";
+
+// Restrict the model declaration only. Stale calls still reach the task guard for a precise recovery hint.
+export function taskTool(tool: { name: string; parameters: Record<string, any> }, mix: "minimal" | "detailed") {
+  if (tool.name === "music_mix" || tool.name === "music_revise" || tool.name === "music_style" || tool.name === "music_arrange")
+    return { ...tool, ...v2ToolDeclarationForModel(tool.name, { mix }) };
+  if (tool.name !== "music_project") return tool;
+  const { parameters } = tool;
+  const { properties } = parameters;
+  const { action } = properties;
+  return { ...tool, parameters: { ...parameters, properties: { ...properties,
+    action: { ...action, enum: action.enum.filter((a: string) => !["create", "open", "close"].includes(a)) },
+  } } };
+}
 
 // Only a real summary advances the active transcript boundary. Keep the
 // displaced original messages locally, outside the worker and its token count.
@@ -93,23 +108,58 @@ export function compactBatchReceipt(body: Record<string, unknown>, budget = TOOL
     });
   }
   const compactSteps = new Map((Array.isArray(details.steps) ? details.steps : []).map(step => [step.index, step]));
-  const stepDetails = steps.map(step => {
+  const stepDetails = steps.map((step, position): Record<string, any> => {
     const response = step.response ?? step;
-    const { index } = step;
+    const index = step.index ?? position;
     const ids = Object.fromEntries(["track_id", "clip_id", "region_id", "fragment_id", "checkpoint_id"].flatMap(key =>
       typeof response[key] === "string" ? [[key, response[key].slice(0, 256)]] : []));
-    return { ...compactSteps.get(index), ...ids, index, note_diagnostics: response.note_diagnostics, score_ref: response.score_ref, error_code: response.error_code, status: response.status ?? (response.error_code ? "failed" : "succeeded"),
+    const compact = compactSteps.get(index);
+    const midiRead = response.view === "midi_events" || step.view === "midi_events";
+    if (response.report_kind === "midi_event_page" || response.report_kind === "midi_events" ||
+        (midiRead && (response.page || response.events))) {
+      // Whole-field truncation of the batch may have removed this step. Use
+      // the redacted single-page path in that case, never the raw events.
+      if (response.error_code) return { ...ids, index, report_kind: "midi_event_page",
+        status: "failed", error_code: response.error_code };
+      const page = compact?.report_kind === "midi_event_page" ? compact :
+        slimToolResponse("music_inspect", { ...response, index, report_kind: "midi_event_page",
+          status: response.status ?? "succeeded" });
+      return { ...ids, ...page, index };
+    }
+    return { ...compact, ...ids, index, note_diagnostics: response.note_diagnostics, score_ref: response.score_ref, error_code: response.error_code, status: response.status ?? (response.error_code ? "failed" : "succeeded"),
       ...(Array.isArray(response.steps) ? { batch: compactBatchReceipt(response, budget) } : response.batch ? { batch: response.batch } : {}) };
   });
   const essential = { true_peak_dbtp: body.true_peak_dbtp, true_peak_warning: body.true_peak_warning,
     suggested_master_trim_db: body.suggested_master_trim_db, render_tail_mode: body.render_tail_mode, status: body.status, note_diagnostics: body.note_diagnostics, revision: body.revision, step_count: steps.length, ...evidence };
   const full = { ...details, ...essential, steps: stepDetails };
   if (Buffer.byteLength(JSON.stringify(full)) <= budget) return full;
-  // IDs and state indexes stay together even when they alone exceed a soft context target.
-  return { ...essential, error_code: details.error_code, recovery_hint: details.recovery_hint, payload_truncated: true,
-    steps: stepDetails.flatMap(({ index, status, track_id, clip_id, region_id, fragment_id, checkpoint_id, batch, score_ref, error_code, note_diagnostics }) =>
-      note_diagnostics || score_ref || error_code || track_id || clip_id || region_id || fragment_id || checkpoint_id || batch
-        ? [{ index, status, score_ref, error_code, note_diagnostics, track_id, clip_id, region_id, fragment_id, checkpoint_id, batch }] : []) };
+  // Reserve the envelope, execution evidence and an explicit error for
+  // every page before sharing the remaining bytes among contiguous prefixes.
+  const pages: { position: number; source: Record<string, unknown> }[] = [];
+  const retained: Record<string, unknown>[] = [];
+  for (const step of stepDetails) {
+    const { index, status, track_id, clip_id, region_id, fragment_id, checkpoint_id, batch, score_ref, error_code, note_diagnostics } = step;
+    if (step.report_kind === "midi_event_page") {
+      if (!error_code) pages.push({ position: retained.length, source: step });
+      retained.push({ index, track_id, clip_id, report_kind: step.report_kind, status: "failed",
+        error_code: error_code ?? "midi_event_page_unaccommodatable" });
+    } else if (note_diagnostics || score_ref || error_code || track_id || clip_id || region_id || fragment_id || checkpoint_id || batch) {
+      retained.push({ index, status, score_ref, error_code, note_diagnostics, track_id, clip_id, region_id, fragment_id, checkpoint_id, batch });
+    }
+  }
+  const compact = { ...essential, error_code: details.error_code, recovery_hint: details.recovery_hint,
+    payload_truncated: true, steps: retained };
+  const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
+  let remaining = budget - bytes(compact);
+  for (const [i, { position, source }] of pages.entries()) {
+    const reserved = bytes(retained[position]);
+    const page = projectMidiEventPage(source, reserved + Math.floor(remaining / (pages.length - i)));
+    if (page.ok) {
+      retained[position] = page.payload;
+      remaining -= bytes(page.payload) - reserved;
+    } else retained[position].error_code = page.error_code;
+  }
+  return compact;
 }
 
 function shortenBatch(message: HistoryMessage, budget: number) {
@@ -138,13 +188,6 @@ export function shortenToolResult(message: HistoryMessage, budget: number) {
 
 const historicalBatchBytes = 4096;
 const largeArgumentBytes = 1500;
-
-function completedOutcome(outcome: NonNullable<ChatHistory["turnOutcomes"]>[string] | undefined) {
-  return outcome?.status === "completed" && !outcome.failure &&
-    (outcome.writeState === undefined || outcome.writeState === "none" || outcome.writeState === "confirmed") &&
-    (outcome.writeReceipts === undefined ||
-      Array.isArray(outcome.writeReceipts) && outcome.writeReceipts.every(receipt => receipt?.status === "confirmed"));
-}
 
 function unsafeReceipt(body: Record<string, any>): boolean {
   return !body || typeof body !== "object" || Array.isArray(body) || needsRecovery(body) || !!body.error || !!body.error_code ||
@@ -404,7 +447,7 @@ export async function compactHistory(...args: Parameters<typeof compactChatHisto
   if (scores.length) result.compaction.summary += "\n总谱窗口记录\n" + JSON.stringify(scores);
   const evidence = removed.filter(message => message.toolName === "music_batch").slice(-2)
     .map(message => shortenBatch(message, 256))
-    .map(message => typeof message.content === "string" ? message.content : message.content[0]?.text);
+    .map(message => historicalReceiptText(typeof message.content === "string" ? message.content : message.content[0]?.text ?? ""));
   if (evidence.length) result.compaction.summary += "\n批次回执（按原步骤索引）\n" + evidence.join("\n");
   return result;
 }
