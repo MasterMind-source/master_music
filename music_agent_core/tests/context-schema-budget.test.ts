@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  compactToolPayload, ExecutionBudgetTracker, projectMidiEventPage, shouldWrapUpBeforeRequest,
+  compactToolPayload, ExecutionBudgetTracker, measureAttemptUsage, projectMidiEventPage, shouldWrapUpBeforeRequest,
   v2ToolDeclarationForModel, v2ToolDescriptions, v2ToolSchemas, v2VocalPatchSchemaForModel,
 } from "../index.ts";
 import { V2_MUSIC_TOOL_NAMES } from "../packages/pi-core/src/index.ts";
@@ -108,6 +108,159 @@ test("pre-request wrap-up accounts for the calibrated packet and leaves the raw 
   assert.equal(tracker.snapshot().withinBudget, true);
   tracker.recordUsage(1, 0);
   assert.throws(() => tracker.check(), /input_tokens_exceeded/);
+});
+
+test("Scheme B measures provider input and falls back conservatively on incomplete cache splits", () => {
+  const usage = { input: 200, cacheRead: 800, cacheWrite: 50, output: 120, totalTokens: 1170 };
+  const measured = measureAttemptUsage({ state: "measured", terminal: true, usage });
+  assert.deepEqual([measured.raw, measured.miss, measured.output, measured.cacheBreakdownReliable], [1050, 250, 120, true]);
+  for (const [fields, expected] of [
+    [{ ...usage, cacheBreakdownReliable: false }, 1050],
+    [{ ...usage, cacheWrite: undefined }, 1000],
+    [{ ...usage, cacheRead: undefined }, 250],
+    [{ ...usage, cacheRead: 0 }, 250],
+    [{ ...usage, cacheRead: 0, cacheWrite: 0, input: 1050 }, 1050],
+  ] as const) {
+    const fallback = measureAttemptUsage({ state: "measured", terminal: true, usage: fields });
+    assert.deepEqual([fallback.raw, fallback.miss, fallback.cacheBreakdownReliable], [expected, expected, false]);
+  }
+});
+
+test("Scheme B distinguishes initial, missing, pre-send failure and rejected usage", () => {
+  const tracker = new ExecutionBudgetTracker();
+  const initial = tracker.recordAttemptUsage("request", 1, { state: "initial", predictedRaw: 120 });
+  assert.deepEqual([initial.state, initial.raw, initial.miss, initial.estimated, initial.terminal], ["initial", 0, 0, false, false]);
+  for (const [attempt, state] of [[1, "failed_before_send"], [2, "rejected"]] as const) {
+    const outcome = tracker.recordAttemptUsage("request", attempt, { state });
+    assert.deepEqual([outcome.state, outcome.raw, outcome.miss, outcome.estimated, outcome.terminal], [state, 0, 0, false, true]);
+  }
+  const missing = tracker.recordAttemptUsage("request", 3, { state: "missing_usage", terminal: true, predictedRaw: 135 });
+  assert.deepEqual([missing.state, missing.raw, missing.miss, missing.estimated, missing.terminal], ["missing_usage", 135, 135, true, true]);
+  const refusal = tracker.recordAttemptUsage("request", 4, { state: "rejected", usage: { input: 10, output: 2 } });
+  assert.deepEqual([refusal.state, refusal.raw, refusal.output, refusal.estimated], ["rejected", 10, 2, false]);
+  assert.equal(tracker.snapshot().settledMissInputTokens, 145);
+});
+
+test("Scheme B replaces each attempt as one sample and keeps cumulative spend across retries", () => {
+  const tracker = new ExecutionBudgetTracker({ missCap: 60, rawCap: 180 });
+  const record = (requestId: string, attempt: number, input: number, cacheRead: number, output: number, terminal: boolean) =>
+    tracker.recordAttemptUsage(requestId, attempt, { state: "measured", terminal, usage: { input, cacheRead, cacheWrite: 5, output } });
+  const totals = () => {
+    const snapshot = tracker.snapshot();
+    return [snapshot.rawInputTokens, snapshot.missInputTokens, snapshot.settledMissInputTokens, snapshot.outputTokens];
+  };
+  record("request", 1, 90, 5, 2, false);
+  assert.deepEqual(totals(), [100, 95, 0, 2]);
+  assert.equal(tracker.snapshot().withinBudget, true);
+  tracker.check();
+  assert.deepEqual(tracker.prepareRequest(1), { raw: 1, miss: 1, wrapUp: false });
+  record("request", 1, 10, 115, 3, false);
+  assert.deepEqual(totals(), [130, 15, 0, 3]);
+  record("request", 1, 15, 105, 4, true);
+  record("request", 1, 90, 5, 2, false);
+  record("request", 1, 15, 105, 4, true);
+  assert.deepEqual(totals(), [125, 20, 20, 4]);
+  record("request", 2, 10, 10, 5, true);
+  record("another", 1, 10, 5, 6, true);
+  assert.deepEqual(totals(), [170, 50, 50, 15]);
+  tracker.reserve("music_mix");
+  tracker.recordAttemptUsage("another", 2, { state: "missing_usage", terminal: true, predictedRaw: 11 });
+  assert.deepEqual(totals(), [181, 61, 61, 15]);
+  assert.equal(tracker.signal.aborted, true);
+});
+
+test("Scheme B aborts on provisional raw excess and adjudicates miss at settlement or tool dispatch", () => {
+  const rawBound = new ExecutionBudgetTracker({ rawCap: 100, missCap: 40 });
+  const usage = { input: 10, cacheRead: 90, cacheWrite: 0 };
+  rawBound.recordAttemptUsage("raw", 1, { state: "measured", usage, terminal: false });
+  assert.equal(rawBound.signal.aborted, false);
+  rawBound.recordAttemptUsage("raw", 1, { state: "measured", usage: { ...usage, cacheRead: 91 }, terminal: false });
+  assert.equal(rawBound.signal.aborted, true);
+  assert.throws(() => rawBound.check(), /input_tokens_exceeded/);
+
+  for (const boundary of ["terminal", "tool"] as const) {
+    const limited = new ExecutionBudgetTracker({ rawCap: 100, missCap: 40 });
+    limited.recordAttemptUsage("miss", 1, { state: "missing_usage", terminal: false, predictedRaw: 41 });
+    limited.check();
+    assert.equal(limited.signal.aborted, false);
+    if (boundary === "terminal") {
+      limited.recordAttemptUsage("miss", 1, { state: "measured", usage: { input: 41 }, terminal: true });
+    }
+    assert.throws(() => limited.reserve("music_mix"), /input_tokens_exceeded/);
+    assert.equal(limited.snapshot().toolCalls, 0);
+  }
+
+  const defaults = new ExecutionBudgetTracker();
+  defaults.recordAttemptUsage("exact", 1, {
+    state: "measured", terminal: true, usage: { input: 175_000, cacheRead: 1_820_000, cacheWrite: 5_000 },
+  });
+  defaults.checkBeforeTool();
+  assert.equal(defaults.snapshot().missCap, 180_000);
+  assert.equal(defaults.snapshot().rawCap, 2_000_000);
+  assert.throws(() => defaults.prepareRequest(0), /input_tokens_exceeded/);
+});
+
+test("Scheme B honors both legacy cap spellings and explicit unlimited mode", () => {
+  for (const limits of [{ maxInputTokensPerRound: 100 }, { maxInputTokens: 100 }]) {
+    const legacy = new ExecutionBudgetTracker(limits);
+    legacy.recordAttemptUsage("request", 1, {
+      state: "measured", terminal: true, usage: { input: 5, cacheRead: 95, cacheWrite: 0 },
+    });
+    legacy.check();
+    legacy.recordUsage(1, 3);
+    assert.equal(legacy.snapshot().inputTokens, 101);
+    assert.equal(legacy.snapshot().outputTokens, 3);
+    assert.throws(() => legacy.check(), /input_tokens_exceeded/);
+  }
+  const dual = new ExecutionBudgetTracker({ maxInputTokensPerRound: 100, rawCap: 500 });
+  assert.equal(dual.caps.raw, 500);
+  assert.equal(dual.caps.miss, 180_000);
+
+  const unlimited = new ExecutionBudgetTracker({ maxInputTokensPerRound: "unlimited" });
+  unlimited.recordUsage(3_000_000, 10);
+  assert.deepEqual(unlimited.prepareRequest(3_000_000), { raw: 3_000_000, miss: 3_000_000, wrapUp: false });
+});
+
+test("Scheme B prediction calibrates raw, discounts only the previous prefix, and clears the discount", () => {
+  const tracker = new ExecutionBudgetTracker();
+  const settle = (id: string) => {
+    tracker.recordAttemptUsage(id, 1, { state: "initial", predictedRaw: tracker.prepareRequest(100).raw });
+    const usage = { input: 20, cacheRead: 75, cacheWrite: 5 };
+    tracker.recordAttemptUsage(id, 1, { state: "measured", terminal: false, usage });
+    tracker.recordAttemptUsage(id, 1, { state: "measured", terminal: true, usage });
+  };
+  settle("first");
+  assert.deepEqual(tracker.prepareRequest(100.2, 1.2), { raw: 121, miss: 46, wrapUp: false });
+  assert.deepEqual(tracker.prepareRequest(19), { raw: 19, miss: 5, wrapUp: false });
+
+  tracker.resetCachePrediction();
+  assert.deepEqual(tracker.prepareRequest(19), { raw: 19, miss: 19, wrapUp: false });
+  settle("rebuilt");
+  tracker.recordAttemptUsage("masked", 1, {
+    state: "measured", terminal: true, predictedRaw: 100, usage: { input: 100, cacheRead: 0, cacheWrite: 0 },
+  });
+  assert.equal(tracker.prepareRequest(19).miss, 19);
+
+  settle("after-masked");
+  assert.equal(tracker.prepareRequest(19).miss, 5);
+  tracker.beginTurn();
+  assert.equal(tracker.prepareRequest(19).miss, 19);
+  tracker.dispose();
+});
+
+test("Scheme B preflight intercepts either cap and advises wrap-up at most once with re-estimation", () => {
+  for (const limits of [{ rawCap: 100, missCap: 1000 }, { rawCap: 1000, missCap: 100 }]) {
+    const tracker = new ExecutionBudgetTracker(limits);
+    tracker.recordUsage(60, 0);
+    assert.equal(tracker.prepareRequest(20).wrapUp, false);
+    assert.equal(tracker.prepareRequest(21).wrapUp, true);
+    assert.deepEqual(tracker.prepareRequest(40), { raw: 40, miss: 40, wrapUp: false });
+    assert.throws(() => tracker.prepareRequest(40.1), /input_tokens_exceeded/);
+    assert.equal(tracker.signal.aborted, true);
+    tracker.beginTurn();
+    assert.equal(tracker.prepareRequest(55).wrapUp, true);
+    tracker.dispose();
+  }
 });
 
 const note = (index: number) => ({

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { TaskEventLog } from "../packages/runtime-core/src/event-log.ts";
 import { RuntimeEngine } from "../packages/runtime-core/src/runtime.ts";
 import { ExecutionBudgetTracker } from "../packages/runtime-core/src/budget.ts";
-import { RunLedger, type LedgerEvent } from "../packages/runtime-core/src/run-ledger.ts";
+import { RunLedger, safeEvent, type LedgerEvent } from "../packages/runtime-core/src/run-ledger.ts";
 import { appendRecord, digest, encodeRecord, LINE_LIMIT, SEGMENT_LIMIT } from "../packages/runtime-core/src/segments.ts";
 import { MusicInvariantsMemory } from "../packages/music-domain/src/music-memory.ts";
 import { createMusicToolExecutor } from "../packages/pi-core/src/tool-executor.ts";
@@ -174,6 +174,40 @@ test("bounded ledger drops ENOSPC and overflow without poisoning the queue or le
     ledger.record({ ...event(5), turn_id: "" });
     assert.equal(ledger.snapshot().gap, "invalid_event");
   } finally { await ledger.close(); }
+});
+
+test("ledger allowlists optional Scheme B usage fields on write and cold read", async t => {
+  const usage = {
+    raw_input_tokens: 160, miss_input_tokens: 40, settled_miss_input_tokens: 12,
+    predicted_raw_input_tokens: 165, predicted_miss_input_tokens: 45,
+    raw_cap: 2_000_000, miss_cap: "unlimited",
+    estimated: false, cache_breakdown_reliable: true, usage_terminal: false, wrap_up: true,
+    metering_state: "measured",
+  } as const;
+  const valid = { ...event(1), ...usage, stage: "usage" };
+  const invalid = {
+    ...event(2), raw_input_tokens: -1, miss_input_tokens: "40", settled_miss_input_tokens: 0.5,
+    predicted_raw_input_tokens: NaN, predicted_miss_input_tokens: -20,
+    raw_cap: "custom", miss_cap: -10, estimated: "false", cache_breakdown_reliable: 0,
+    usage_terminal: 1, wrap_up: "yes", metering_state: "provider details", payload: "secret",
+  };
+  assert.deepEqual(safeEvent(invalid as unknown as LedgerEvent), safeEvent(event(2)));
+
+  const dir = await temp(t);
+  const writer = new RunLedger(dir);
+  writer.record(valid);
+  writer.record(event(2));
+  await writer.close();
+  const reader = new RunLedger(dir);
+  try {
+    const [updated, historical] = await reader.read("task");
+    for (const key of Object.keys(usage) as Array<keyof typeof usage>) {
+      assert.equal(updated?.[key], usage[key], key);
+      assert.equal(historical?.[key], undefined, key);
+    }
+    assert.equal(historical?.input_tokens, 2);
+    assert.equal(reader.snapshot().degraded, false);
+  } finally { await reader.close(); }
 });
 
 test("line, segment, task and global limits roll the oldest archives and expire after 30 days", async t => {

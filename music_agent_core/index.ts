@@ -9,7 +9,11 @@ export {
   COMPOSITION_GUIDANCE, ARRANGEMENT_GUIDANCE, VOCAL_MIX_GUIDANCE, vocalMixGuidanceFor, VOCAL_GUIDANCE, vocalGuidanceFor,
 } from "./packages/music-domain/src/composition-guidance.ts";
 export { SECTION_REUSE_GUIDANCE } from "./packages/music-domain/src/section-planner.ts";
-export { ExecutionBudgetTracker, shouldWrapUpBeforeRequest, type ExecutionBudgetLimits } from "./packages/runtime-core/src/budget.ts";
+export {
+  DEFAULT_MISS_CAP, DEFAULT_RAW_CAP, ExecutionBudgetTracker, measureAttemptUsage, shouldWrapUpBeforeRequest,
+  type AttemptUsage, type AttemptUsageSnapshot, type ExecutionBudgetLimits, type ExecutionBudgetSnapshot,
+  type MeteringState, type ProviderInputUsage, type RequestBudgetDecision,
+} from "./packages/runtime-core/src/budget.ts";
 export { RunLedger, type Correlation, type LedgerEvent } from "./packages/runtime-core/src/run-ledger.ts";
 export { digest } from "./packages/runtime-core/src/segments.ts";
 export { AudioReadingStore, type AudioReadingOverrides } from "./packages/runtime-core/src/audio-reading-store.ts";

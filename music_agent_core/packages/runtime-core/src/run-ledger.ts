@@ -1,13 +1,17 @@
 import { mkdir, readdir, stat, unlink } from "node:fs/promises";
 import { join } from "node:path";
+import { METERING_STATES, type MeteringState } from "./budget.ts";
 import { appendRecord, CorruptSegment, digest, encodeRecord, readSegment, SEGMENT_LIMIT, writerLease } from "./segments.ts";
 
 const fields = ["task_id", "run_id", "turn_id", "step_id", "call_id", "operation_id"] as const;
 const counts = ["duration_ms", "input_tokens", "output_tokens", "tool_calls", "cache_hits", "elapsed_ms",
   "uncached_input_tokens", "cache_read_tokens", "cache_write_tokens", "reasoning_tokens",
   "project_revision_before", "project_revision_after", "engine_revision_before", "engine_revision_after",
-  "request_seq", "attempt", "text_bytes", "tool_argument_bytes", "ptc_source_bytes", "output_bytes", "effectiveMaxTokens"] as const;
+  "request_seq", "attempt", "text_bytes", "tool_argument_bytes", "ptc_source_bytes", "output_bytes", "effectiveMaxTokens",
+  "raw_input_tokens", "miss_input_tokens", "settled_miss_input_tokens", "predicted_raw_input_tokens", "predicted_miss_input_tokens"] as const;
 const hashes = ["artifact_sha256", "checkpoint_ref", "diagnostic_id"] as const;
+const caps = ["raw_cap", "miss_cap"] as const;
+const flags = ["estimated", "cache_breakdown_reliable", "usage_terminal", "wrap_up"] as const;
 const stages = ["turn", "request_sent", "headers", "first_event", "streaming", "settled", "usage", "request_output", "tool", "integration", "reopen",
   "render", "audit", "sample", "listen", "diagnose", "refine", "commit", "abort", "cancel"];
 const statuses = ["started", "succeeded", "failed", "rejected", "partial_failure", "uncertain", "aborted", "completed", "cached"];
@@ -16,7 +20,9 @@ const hex = (v: unknown) => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
 const integer = (v: unknown) => Number.isSafeInteger(v) && Number(v) >= 0;
 export type Correlation = Record<typeof fields[number], string>;
 export type LedgerEvent = Correlation & { stage: string; status: string }
-  & Partial<Record<typeof counts[number], number> & Record<typeof hashes[number], string> & { stopReason: typeof stopReasons[number] }>;
+  & Partial<Record<typeof counts[number], number> & Record<typeof hashes[number], string> &
+    Record<typeof caps[number], number | "unlimited"> & Record<typeof flags[number], boolean> &
+    { stopReason: typeof stopReasons[number]; metering_state: MeteringState }>;
 type RecordLine = LedgerEvent & { sequence: number; timestamp: number };
 type Gap = "ENOSPC" | "io_failure" | "queue_full" | "corrupt_segment" | "partial_tail" | "invalid_event" | "lease_unavailable";
 export type LedgerState = { dropped: number; gap?: Gap; degraded: boolean; summaryId?: string };
@@ -40,6 +46,9 @@ export function safeEvent(raw: LedgerEvent, stored = false): LedgerEvent {
   for (const key of counts) if (integer(raw[key])) event[key] = raw[key];
   for (const key of hashes) if (hex(raw[key])) event[key] = raw[key];
   if (raw.stopReason !== undefined && stopReasons.includes(raw.stopReason)) event.stopReason = raw.stopReason;
+  for (const key of caps) if (integer(raw[key]) || raw[key] === "unlimited") event[key] = raw[key];
+  for (const key of flags) if (typeof raw[key] === "boolean") event[key] = raw[key];
+  if (raw.metering_state !== undefined && METERING_STATES.includes(raw.metering_state)) event.metering_state = raw.metering_state;
   return event;
 }
 
