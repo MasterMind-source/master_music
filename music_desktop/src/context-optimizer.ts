@@ -448,34 +448,45 @@ export function foldOlderTurns(replay: HistoricalReplay, keep: number, target = 
         (outcome !== undefined && !completedOutcome(outcome)) ||
         (recovery && (latest || turn.some(entry => entry.role === "user" &&
           recoveryRequests.some(request => request && messageText(entry).includes(request)))))) continue;
-    const protectedCalls = new Set<string>();
-    const readCalls = new Map<string, string>();
+    // A signed or ambiguous call ID must retain its original result.
+    const calls = new Map<string, { name: string; args: Record<string, unknown> } | null>();
     for (const entry of turn) {
       if (entry.role !== "assistant" || !Array.isArray(entry.content)) continue;
       const signed = opaqueReplay(entry, lastProtocol ?? undefined);
       for (const part of entry.content) {
         if (part.type !== "toolCall" || !part.id || !part.name) continue;
-        if (signed) protectedCalls.add(part.id);
-        else if (recovering && isReadOnlyMusicTool(part.name, part.arguments ?? {})) readCalls.set(part.id, part.name);
+        calls.set(part.id, signed || calls.has(part.id) ? null : { name: part.name, args: part.arguments ?? {} });
       }
     }
-    const results = turn.filter(entry => {
-      if (entry.role !== "toolResult" || entry.isError || typeof entry.toolName !== "string" || !entry.toolCallId ||
-          protectedCalls.has(entry.toolCallId) || (recovering && readCalls.get(entry.toolCallId) !== entry.toolName) ||
-          opaqueReplay(entry, lastProtocol ?? undefined) ||
-          entry.toolName === "music_batch" || entry.toolName === "music_skill") return false;
-      try {
-        const body = JSON.parse(messageText(entry));
-        return !unsafeReceipt(body) && body.status === "succeeded";
-      } catch { return false; }
-    });
-    const folded = foldResults(results);
-    for (const [i, entry] of results.entries()) {
+    for (const entry of turn) {
       if (target <= 0) break;
-      if (entry === folded[i]) continue;
-      const saved = estimateTokens(entry) - estimateTokens(folded[i]);
+      if (entry.role !== "toolResult" || entry.isError || typeof entry.toolName !== "string" || !entry.toolCallId ||
+          opaqueReplay(entry, lastProtocol ?? undefined) ||
+          entry.toolName === "music_batch" || entry.toolName === "music_skill") continue;
+      const call = calls.get(entry.toolCallId);
+      if (call === null) continue;
+      let body;
+      try { body = JSON.parse(messageText(entry)); }
+      catch { continue; }
+      if (body?.status !== "succeeded") continue;
+      if ((recovering || body.revision_confirmed === false) &&
+          (call?.name !== entry.toolName || !isReadOnlyMusicTool(call.name, call.args))) continue;
+      let folded;
+      if (body.revision_confirmed === false) {
+        // MCP can supply a cached revision for a successful read. Keep its
+        // unconfirmed flag in JSON instead of summarizing it as a known revision.
+        if (recovering || !Number.isSafeInteger(body.revision)) continue;
+        const { revision_confirmed, ...receipt } = body;
+        if (unsafeReceipt(receipt)) continue;
+        folded = shortenChatToolResult(entry, 256);
+      } else {
+        if (unsafeReceipt(body)) continue;
+        folded = foldResults([entry])[0];
+      }
+      if (entry === folded) continue;
+      const saved = estimateTokens(entry) - estimateTokens(folded);
       if (saved > 0) {
-        replacements.set(entry, folded[i]);
+        replacements.set(entry, folded);
         target -= saved;
       }
     }

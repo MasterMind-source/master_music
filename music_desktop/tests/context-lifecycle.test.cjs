@@ -1879,6 +1879,13 @@ test("DAW locks persist and guard model edits while live blueprint invariants re
   assert.match(requestText, /lockScope.*保留贝斯/);
   const resultOf = (requestIndex, id) => JSON.parse(wireText(model.requests[requestIndex].request.messages
     .find((message) => message.tool_call_id === id)));
+  const blueprint = resultOf(1, "blueprint");
+  const replay = resultOf(3, "blueprint");
+  assert.ok(blueprint.blueprint);
+  assert.equal(replay.payload_truncated, true);
+  assert.equal(replay.revision, blueprint.revision);
+  assert.equal(replay.revision_confirmed, false);
+  assert.deepEqual(JSON.parse(wireText((await load(root)).messages.find(m => m.toolCallId === "blueprint"))), blueprint);
   assert.equal(resultOf(3, "blocked").error_code, "locked_scope_violation");
   assert.equal(resultOf(3, "blocked").locks[0].scope_id, lock.scope_id);
   assert.equal((await session.summary()).tracks[0].note_count, 0);
@@ -5112,6 +5119,25 @@ test("B2 non-Flash checks every packet and never projects the current batch or r
   assert.equal(wrapped.terminal().failure.code, "context_length_exceeded");
   assert.equal(wrapped.terminal().failure.resume, true);
   assert.equal(wrapped.terminal().failure.retryable, false);
+});
+
+test("inferred revisions keep write, recovery and unpaired receipts intact under pressure", async () => {
+  const { foldOlderTurns } = await import("../src/context-optimizer.ts");
+  const body = { status: "succeeded", revision: 9, revision_confirmed: false, details: long };
+  const read = call("read", "music_style", { action: "blueprint" });
+  const write = call("write", "music_style", { action: "save_reference_bundle" });
+  const receipt = (id, extra) => ({ ...tool(id, { ...body, ...extra }), toolName: "music_style" });
+  const turn = (calls, result) => [user("曲式"), assistant(...calls), result, assistant(block("完成"))];
+  for (const messages of [
+    turn([write], receipt("write")),
+    turn([read], receipt("unpaired")),
+    turn([read, { ...write, id: read.id }], receipt("read")),
+    turn([read], receipt("read", { recovery_hint: "verify" })),
+    turn([read], receipt("read", { steps: [{ status: "unknown" }] })),
+    turn([read], receipt("read", { partial_write: true })),
+  ]) assert.deepEqual(foldOlderTurns({ messages }, 0), messages);
+  const messages = turn([read], receipt("read"));
+  assert.deepEqual(foldOlderTurns({ messages, interruptedWrite: { turnId: "other" } }, 0), messages);
 });
 
 test("low output headroom folds safe historical receipts while preserving recovery and live replay", async () => {
