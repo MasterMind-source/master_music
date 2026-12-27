@@ -21,7 +21,7 @@ import type { LocalAudioPlayer } from "../../runtime-core/src/local-player.ts";
 import type { WorkbenchStateStore } from "../../runtime-core/src/workbench-state.ts";
 import { AUDIO_READING_GUIDANCE, WorkbenchCommands, type Summary, type WorkbenchNotify } from "./workbench-commands.ts";
 import { buildSessionBeforeCompactHook, FORMAL_REPLY_GUIDANCE, createAutoFallbackController, getFallbackTarget, CODING_TOOLS, registerMusicSkills, registerMusicSessionSecurity } from "./pi-session-bridge.ts";
-import { installBuiltinCommandOverrides, registerSlashCommands } from "./slash-commands.ts";
+import { installBuiltinCommandOverrides, notifyProtectedCompaction, registerSlashCommands } from "./slash-commands.ts";
 import { buildVocalContextHook, loadIsolatedPi, meterPiRequests, resolveModelLimits } from "./real-pi.ts";
 import { APP_NAME, renderMasterMusicHeader, type MasterMusicHeaderInfo } from "./branding.ts";
 import { discoverHqPacks } from "./hq-packs.ts";
@@ -415,6 +415,7 @@ export async function createPiMusicInteractiveSession(options: PiMusicInteractiv
     pi.on("session_before_compact", buildSessionBeforeCompactHook(musicMemory, options.runtime, {
       projectBranch: coding.buildSessionProjection,
       activeTurn: metering.isActive,
+      onProtectedBoundary: () => notifyProtectedCompaction(uiNotify({ ui: activeUiCtx })),
     }));
     pi.on("session_compact", metering.resetPrefix);
 

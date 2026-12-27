@@ -8,7 +8,7 @@ import { RuntimeEngine } from "../packages/runtime-core/src/runtime.ts";
 import { buildContextWithSystemHook, buildSessionBeforeCompactHook, compactPiToolReceipt, createAutoFallbackController, getFallbackTarget } from "../packages/pi-core/src/pi-session-bridge.ts";
 import { createRealPiSession, meterPiRequests } from "../packages/pi-core/src/real-pi.ts";
 import { emergencyFoldToolMessages, emptyUsage, foldHistoricalToolMessages, planHistoryProjection, projectCompletedToolTurns } from "../packages/pi-core/src/context-optimizer.ts";
-import { formatTraceOutput } from "../packages/pi-core/src/slash-commands.ts";
+import { formatTraceOutput, notifyProtectedCompaction } from "../packages/pi-core/src/slash-commands.ts";
 import { createMusicToolExecutor } from "../packages/pi-core/src/tool-executor.ts";
 import { configureIsolatedPiEnvironment } from "../scripts/isolated-pi-env.ts";
 
@@ -672,8 +672,9 @@ test("Pi compaction archives whole safe turns and checkpoints only sanitized for
     activeTurn: () => true,
     projectBranch: () => ({ entries: visible.map((message, index) =>
       ({ sourceEntry: { id: String(index), type: "message" }, messages: [message] })) }),
+    onProtectedBoundary: () => assert.fail("A safe prefix can still be compacted"),
   });
-  const { compaction } = hook({ branchEntries: [], preparation: { firstKeptEntryId: "5", tokensBefore: 1200 } });
+  const { compaction } = hook({ reason: "manual", branchEntries: [], preparation: { firstKeptEntryId: "5", tokensBefore: 1200 } });
   assert.ok(compaction);
   assert.equal(compaction.firstKeptEntryId, "4");
   const excerpt = compaction.summary.split("Formal reply decisions: ")[1]!;
@@ -681,6 +682,47 @@ test("Pi compaction archives whole safe turns and checkpoints only sanitized for
   assert.ok(excerpt.length <= 480);
   assert.doesNotMatch(excerpt, /HIDDEN|SKIP_CODE|INTERMEDIATE|OVER_BOUND|private|abcdefghijklmnop/u);
   assert.deepEqual(visible, audit);
+});
+
+test("Pi /compact explains a protected call group and shows how to continue", async t => {
+  const user = { role: "user", content: "Update the arrangement" };
+  const call = { role: "assistant", stopReason: "toolUse",
+    content: [{ type: "toolCall", id: "write", name: "music_arrange", arguments: {} }] };
+  const receipt = { role: "toolResult", toolName: "music_arrange", toolCallId: "write",
+    content: '{"status":"succeeded"}' };
+  const reply = { role: "assistant", stopReason: "stop", content: "Done" };
+  const scenarios = [
+    { name: "unclosed tool-call group", turn: [user, call], recoveryPending: false },
+    { name: "pending write recovery", turn: [user, call, receipt, reply], recoveryPending: true },
+  ];
+  for (const { name, turn, recoveryPending } of scenarios) {
+    await t.test(name, t => {
+      const memory = new MusicInvariantsMemory();
+      memory.setRecoveryRequired(recoveryPending);
+      const visible = [...turn, { role: "user", content: "Continue" }, reply];
+      const audit = structuredClone(visible);
+      const notices: { message: string; level?: string }[] = [];
+      const notify = t.mock.fn((message: string, level?: string) => notices.push({ message, level }));
+      const hook = buildSessionBeforeCompactHook(memory, undefined, {
+        activeTurn: () => false,
+        projectBranch: () => ({ entries: visible.map((message, index) =>
+          ({ sourceEntry: { id: String(index), type: "message" }, messages: [message] })) }),
+        onProtectedBoundary: () => notifyProtectedCompaction(notify),
+      });
+      const event = { branchEntries: [], preparation: { firstKeptEntryId: String(turn.length), tokensBefore: 1200 } };
+      assert.deepEqual(hook({ ...event, reason: "overflow" }), { cancel: true });
+      assert.deepEqual(notices, []);
+      assert.deepEqual(hook({ ...event, reason: "manual" }), { cancel: true });
+      assert.equal(notices.length, 1);
+      const [{ message, level }] = notices;
+      assert.equal(level, "warning");
+      assert.match(message, /\/compact.*安全边界.*未闭合或受保护的工具调用组.*待确认的写入链/u);
+      assert.match(message, /核对磁盘上已保存的工程.*确认后用 \/new 开启新会话.*继续/u);
+      notify.mock.mockImplementationOnce(() => { throw new Error("TUI unavailable"); });
+      assert.deepEqual(hook({ ...event, reason: "manual" }), { cancel: true });
+      assert.deepEqual(visible, audit);
+    });
+  }
 });
 
 test("Pi re-estimates the wrap-up packet before transport on either dimension", async t => {

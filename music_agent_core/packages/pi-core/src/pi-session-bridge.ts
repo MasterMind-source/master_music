@@ -264,6 +264,7 @@ export function buildSessionBeforeCompactHook(
       entries: readonly { sourceEntry: { id: string; type: string }; messages: readonly CoreContextMessage[] }[];
     };
     activeTurn?: () => boolean;
+    onProtectedBoundary?: () => void;
     onSummary?: (summary: string) => void;
   } = {},
 ) {
@@ -278,12 +279,16 @@ export function buildSessionBeforeCompactHook(
     errorMessage?: string;
   };
   const excerpt = (text: string) => String(redactSecretsAndHostPaths(text)).trim().replace(/\s+/gu, " ").slice(0, 120);
-  return ({ preparation, branchEntries }: { branchEntries?: readonly unknown[]; preparation: {
-    firstKeptEntryId: string;
-    tokensBefore: number;
-    messagesToSummarize?: readonly PendingMessage[];
-    turnPrefixMessages?: readonly PendingMessage[];
-  } }) => {
+  return ({ preparation, branchEntries, reason }: {
+    branchEntries?: readonly unknown[];
+    reason?: "manual" | "threshold" | "overflow";
+    preparation: {
+      firstKeptEntryId: string;
+      tokensBefore: number;
+      messagesToSummarize?: readonly PendingMessage[];
+      turnPrefixMessages?: readonly PendingMessage[];
+    };
+  }) => {
     const anchor = memory.toCompactAnchor();
     const snapshot = memory.snapshot();
     const workingMemory = runtime?.eventLog.length ? runtime.projectWorkingMemory() : undefined;
@@ -309,7 +314,13 @@ export function buildSessionBeforeCompactHook(
       });
       const cut = plan.turns.find(turn => proposedCut > turn.start && proposedCut < turn.end)?.start ?? proposedCut;
       const archiveEnd = Math.min(cut, plan.archiveEnd);
-      if (!plan.turns.some(turn => turn.end <= archiveEnd) || !visible[archiveEnd]) return { cancel: true };
+      if (!plan.turns.some(turn => turn.end <= archiveEnd) || !visible[archiveEnd]) {
+        if (reason === "manual") {
+          try { options.onProtectedBoundary?.(); }
+          catch { /* Pi may fall back to its own compactor if this hook throws. */ }
+        }
+        return { cancel: true };
+      }
       if (archiveEnd !== proposedCut) firstKeptEntryId = visible[archiveEnd]!.id;
       messages = visible.slice(0, archiveEnd).map(item => item.message as PendingMessage);
     }

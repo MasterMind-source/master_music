@@ -50,6 +50,11 @@ export function formatTraceOutput(
   return `trace: calls=${trace.tool_calls} failed=${trace.failed_tool_calls} batch_ratio=${trace.batch_hit_ratio} retries=${trace.total_retries} elapsed=${trace.total_duration_ms}ms${input} cache_hits=${budget.readonlyCacheHits} folded=${budget.foldedToolResults} saved_chars=${budget.savedContextChars} est_ctx_pct=${estCtxPct}`;
 }
 
+export function notifyProtectedCompaction(notify: WorkbenchNotify): void {
+  notify("/compact 已在安全边界停止。没有可安全归档的完整回合，未闭合或受保护的工具调用组和待确认的写入链必须保留。"
+    + "请先核对磁盘上已保存的工程和相关写入结果，确认后用 /new 开启新会话，从已核实的工程状态继续。", "warning");
+}
+
 export function registerSlashCommands(
   pi: any,
   registeredCommands: string[],
