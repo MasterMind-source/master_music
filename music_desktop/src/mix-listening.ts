@@ -3,7 +3,7 @@ import { lstat, mkdtemp, open, readdir, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PreviewFile, type PreviewAudio } from "./preview-file.ts";
-import type { MasterReading, MixBinding, MixResult, MixWindow, Summary } from "./desktop-types.ts";
+import type { CandidateOwner, MasterReading, MixBinding, MixResult, MixWindow, Summary } from "./desktop-types.ts";
 import { barBeat } from "./transport.ts";
 import { mixAlignment, mixCategories, mixChanges, mixerSnapshot } from "./mix-evidence.ts";
 import type { projectTransactions } from "./candidate-project.ts";
@@ -120,7 +120,7 @@ function beats(timeline: Summary["timeline"], range?: MixWindow) {
 export function mixListening(transactions: ReturnType<typeof projectTransactions>, directory: () => string, changed: () => void) {
   let baseline: Take | undefined, full: Preview | undefined, loop: Preview | undefined;
   let loopA: PreviewFile | undefined;
-  let draft: Draft | undefined, result: Draft["result"] | undefined;
+  let draft: (Draft & CandidateOwner) | undefined, result: Draft["result"] | undefined;
   let original: Summary | undefined;
   let revoke: (() => void) | undefined;
   function clear() {
@@ -139,6 +139,9 @@ export function mixListening(transactions: ReturnType<typeof projectTransactions
   function requireDraft(binding: Partial<MixBinding>, discard = false) {
     if (!draft || !binding || draft.txn_id !== binding.txn_id || draft.candidate_revision !== binding.candidate_revision ||
         (!discard && pending()?.audio_digest !== binding.audio_digest)) throw Error("stale_mix_preview");
+    const owner = transactions.mixOwner(draft.txn_id);
+    if (draft.projectId !== owner.projectId || draft.ownerThreadId !== owner.ownerThreadId)
+      throw Error("stale_mix_preview");
     return draft;
   }
   function describe(after: MasterReading) {
@@ -146,6 +149,7 @@ export function mixListening(transactions: ReturnType<typeof projectTransactions
     return mixCategories(result!.changes, baseline!.meter, after, names, result!.peak_gate);
   }
   function resignMix(publish?: MixPublisher): MixResult {
+    if (draft) requireDraft(pending()!);
     const take = loop ?? full;
     if (!baseline || !result || !take) throw Error("mix_preview_unavailable");
     const { audio, meter, audio_digest, ...window } = take;
@@ -198,8 +202,9 @@ export function mixListening(transactions: ReturnType<typeof projectTransactions
       if (draft?.txn_id === id) { clear(); changed(); }
     },
     start(d: Draft, a: Take, publish?: MixPublisher) {
+      const owner = transactions.mixOwner(d.txn_id);
       clear();
-      draft = d;
+      draft = { ...d, ...owner };
       original = d.project;
       result = d.result;
       baseline = a;

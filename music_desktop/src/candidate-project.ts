@@ -9,7 +9,7 @@ import {
 } from "../../music_agent_core/index.ts";
 import { CheckpointStore } from "../../music_integration/index.ts";
 import { mixerSnapshot } from "./mix-evidence.ts";
-import { isVocalCandidatePreviewRequest, type HistoryGroups, type LockConflict, type Summary,
+import { isVocalCandidatePreviewRequest, type CandidateOwner, type HistoryGroups, type LockConflict, type Summary,
   type VocalCandidatePreviewRequest, type VocalCandidatePreviewResult } from "./desktop-types.ts";
 import type { PreviewFile } from "./preview-file.ts";
 import { runProgram } from "./ptc.ts";
@@ -25,6 +25,7 @@ type AppliedMix = {
 };
 type Action = "commit" | "undo" | "redo";
 type Pending = {
+  threadId?: string;
   task_id: string;
   session_generation: string;
   operation_id: string;
@@ -43,7 +44,7 @@ type Pending = {
   before: MusicInvariantsSnapshot;
   after: MusicInvariantsSnapshot;
 };
-type Candidate = ReturnType<typeof createCandidateSession> & {
+type Candidate = ReturnType<typeof createCandidateSession> & CandidateOwner & {
   txn_id: string;
   candidate_revision: number;
   generation: string;
@@ -68,6 +69,7 @@ type Host = {
   resources: string;
   memoryFile: string;
   memory: MusicInvariantsMemory;
+  threadId(): string;
   generation(): string;
   client(): StdioMcpClient;
   dropped(id: string): void;
@@ -197,7 +199,7 @@ export function projectTransactions(host: Host) {
   const groups = new Map<string, Pick<Pending, "before" | "after">>();
   let current: Candidate | undefined,
     closed = false;
-  let last: Body | undefined;
+  let last: { ownerThreadId: string; receipt: Body } | undefined;
   let mixFrozen = false;
   let vocalJob: { id: string; abort: AbortController } | undefined;
   function cancelVocalPreview(id?: string) {
@@ -220,11 +222,27 @@ export function projectTransactions(host: Host) {
     if (invalidated) drop();
     return invalidated;
   }
+  function owner(): CandidateOwner | undefined {
+    dropInvalidated();
+    if (current) return { projectId: current.projectId, ownerThreadId: current.ownerThreadId };
+  }
+  function assertOwner(threadId = host.threadId()) {
+    const held = owner();
+    if (held && (held.projectId !== taskId || held.ownerThreadId !== threadId))
+      throw Error("candidate_owned_by_another_thread");
+  }
+  function assertProjectWrite() {
+    assertOwner();
+    // A published A/B or retune card requires an explicit resolution. Plain
+    // editor transactions retain their same-thread preemption semantics.
+    if (current?.mixOnly || current?.vocalRetune) throw Error("candidate_pending");
+  }
   function active(id: string) {
     const invalidated = dropInvalidated();
     writable();
     if (invalidated || !current || current.phase !== "ACTIVE" || current.txn_id !== id)
       throw Error("invalid_txn_id");
+    assertOwner();
     return current;
   }
   function drop() {
@@ -263,6 +281,7 @@ export function projectTransactions(host: Host) {
     return state;
   }
   async function discard() {
+    assertOwner();
     if (current?.phase !== "ACTIVE") return;
     const { txn_id, candidate_revision } = current;
     drop();
@@ -354,6 +373,7 @@ export function projectTransactions(host: Host) {
   async function reconcile(state: Body) {
     drop();
     groups.clear();
+    const previous = last;
     last = undefined;
     const record = (await readJson(journal)) as { pending: Pending; digest: string } | undefined;
     if (record !== undefined) {
@@ -375,8 +395,12 @@ export function projectTransactions(host: Host) {
       }
     }
     mixFrozen = false;
-    if (identity?.task_id === taskId && identity.action === "commit")
-      last = {
+    // Only replay a confirmed receipt for a known owner. Never assign an
+    // old transaction to whichever thread happened to trigger reconnect.
+    const ownerThreadId = record?.pending.operation_id === identity?.operation_id ? record?.pending.threadId
+      : previous?.receipt.group_id === identity?.group_id ? previous?.ownerThreadId : undefined;
+    if (identity?.task_id === taskId && identity.action === "commit" && (ownerThreadId || !host.threadId()))
+      last = { ownerThreadId: ownerThreadId ?? "", receipt: {
         saved: true,
         state: "COMMITTED",
         group_id: identity.group_id,
@@ -384,7 +408,7 @@ export function projectTransactions(host: Host) {
         no_op: identity.no_op,
         revision: state.revision,
         engine_revision: state.engine_revision,
-      };
+      } };
   }
 
   async function coordinate(
@@ -399,7 +423,7 @@ export function projectTransactions(host: Host) {
     listenRun?: string,
   ) {
     const p: Pending = {
-      task_id: taskId,
+      task_id: taskId, threadId: host.threadId(),
       session_generation: host.generation(),
       operation_id: randomUUID(),
       group_id: id,
@@ -462,7 +486,7 @@ export function projectTransactions(host: Host) {
       await publish(p, { ...result, session_id: state.session_id }, true);
       if (candidate) {
         candidate.phase = "COMMITTED";
-        last = result;
+        last = { ownerThreadId: candidate.ownerThreadId, receipt: result };
         if (!result.no_op) {
           groups.set(id, { before: p.before, after });
         }
@@ -495,6 +519,13 @@ export function projectTransactions(host: Host) {
     return coordinate(action, id, state, action === "undo" ? pair.before : pair.after);
   }
 
+  function committedReceipt(id: string) {
+    assertOwner();
+    if (last?.receipt.group_id !== id) return;
+    if (last.ownerThreadId !== host.threadId()) throw Error("candidate_owned_by_another_thread");
+    return last.receipt;
+  }
+
   const api = {
     beginCandidate: (vocal?: { expectedRevision: number }) =>
       enqueue(async () => {
@@ -510,7 +541,7 @@ export function projectTransactions(host: Host) {
         if (!result.txn_id || result.state !== "ACTIVE") throw Error(result.error_code ?? "candidate_unavailable");
         const view = createCandidateSession(new McpCapabilityPort(host.client()), memory, mixOnly);
         current = {
-          ...view, mixOnly, vocalRetune: !!vocal,
+          ...view, projectId: taskId, ownerThreadId: host.threadId(), mixOnly, vocalRetune: !!vocal,
           txn_id: result.txn_id,
           candidate_revision: 0,
           generation: host.generation(),
@@ -528,6 +559,7 @@ export function projectTransactions(host: Host) {
         return result;
       }),
     candidateCall: (id: string, tool: string, input: Body, signal?: AbortSignal) => {
+      assertOwner();
       if (!signal?.aborted && (tool === "music_program" || !isReadOnlyMusicTool(tool, input ?? {})))
         cancelVocalPreview(id);
       return enqueue(async () => {
@@ -561,7 +593,7 @@ export function projectTransactions(host: Host) {
               name === "music_analyze" && args.mode === "vocal_notes" ||
               name === "music_audition_render" && args.action === "preview_vocal"
             )) throw Error("vocal_candidate_tool_forbidden");
-            const op = hash([taskId, c.generation, c.revision, c.engine, id, call, step++]);
+            const op = hash([taskId, c.ownerThreadId, c.generation, c.revision, c.engine, id, call, step++]);
             const before = c.candidate_revision;
             const writes = c.mixOnly || name === "music_mix" ? writesMix(name, args) : !isReadOnlyMusicTool(name, args);
             const result = await context.run({ candidate: c }, () =>
@@ -632,21 +664,25 @@ export function projectTransactions(host: Host) {
         }
       });
     },
-    abortCandidate: (id: string) => {
+    abortCandidate: async (id: string) => {
+      assertOwner();
       cancelVocalPreview(id);
       return enqueue(async () => {
         writable();
-        if (last?.group_id === id) return last;
+        const receipt = committedReceipt(id);
+        if (receipt) return receipt;
         active(id);
         await discard();
         return { state: "ABORTED", txn_id: id };
       });
     },
     commitCandidate: (id: string, signal?: AbortSignal, options?: { listenRun?: string; verify_true_peak_before_commit?: boolean; mixEvent?: AppliedMix; candidate_revision?: number; acceptVocalRetune?: true }) => {
+      assertOwner();
       if (!signal?.aborted) cancelVocalPreview(id);
       return enqueue(async () => {
         writable();
-        if (last?.group_id === id) return last;
+        const receipt = committedReceipt(id);
+        if (receipt) return receipt;
         const c = active(id);
         if (c.vocalRetune !== (options?.acceptVocalRetune === true) ||
             c.vocalRetune && (options?.verify_true_peak_before_commit !== true || options.candidate_revision === undefined))
@@ -688,9 +724,14 @@ export function projectTransactions(host: Host) {
     },
   };
   return {
-    api,
+    api, owner, assertOwner, assertProjectWrite,
+    mixOwner(id: string) {
+      const c = active(id);
+      if (!c.mixOnly) throw Error("mix_tool_forbidden");
+      return { projectId: c.projectId, ownerThreadId: c.ownerThreadId };
+    },
     isVocalCandidateActive: (id: string, revision: number) =>
-      current?.vocalRetune === true && current.phase === "ACTIVE" && current.txn_id === id &&
+      current?.vocalRetune === true && current.ownerThreadId === host.threadId() && current.phase === "ACTIVE" && current.txn_id === id &&
       current.candidate_revision === revision && current.generation === host.generation() && !disconnected(),
     stagedMix: (id: string) => enqueue(async () => {
       const c = active(id);
@@ -721,6 +762,7 @@ export function projectTransactions(host: Host) {
       publish: VocalPreviewPublisher, caller?: AbortSignal): Promise<VocalCandidatePreviewResult> {
       if (!isVocalCandidatePreviewRequest(request)) throw Error("invalid_vocal_preview_window");
       if (caller?.aborted) throw Error("render_cancelled");
+      assertOwner();
       const { txn_id, candidate_revision, ...window } = request;
       cancelVocalPreview();
       const job = { id: txn_id, abort: new AbortController() };
@@ -788,10 +830,11 @@ export function projectTransactions(host: Host) {
         if (vocalJob === job) vocalJob = undefined;
       }
     },
-    cancelVocalPreview: () => cancelVocalPreview(),
+    cancelVocalPreview() { assertOwner(); cancelVocalPreview(); },
     runMix: <T>(signal: AbortSignal, work: () => Promise<T>) => mixTurn.run(signal, work),
     mixFrozen: () => mixFrozen,
     assertRestorable() {
+      assertOwner();
       if (current?.phase === "ACTIVE") throw Error("有尚未采纳的候选，请先采纳或放弃混音后再恢复版本。");
       writable();
     },
@@ -804,8 +847,8 @@ export function projectTransactions(host: Host) {
     }),
     reconcile,
     history,
-    discard,
     async beforeManualWrite() {
+      assertProjectWrite();
       writable();
       await discard();
     },

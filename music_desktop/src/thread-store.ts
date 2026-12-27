@@ -359,11 +359,11 @@ export function createThreadStore(folders: ProjectFolders, exclusive: Exclusive,
         m.activeThreadId = thread.threadId;
       });
     },
-    switchThread(id: string, threadId: string) {
+    switchThread(id: string, threadId: string, activate = true) {
       return change(id, (m, time) => {
         const thread = find(m, threadId);
         if (thread.status !== "active") throw Error("thread_archived");
-        m.activeThreadId = threadId;
+        if (activate) m.activeThreadId = threadId;
         thread.lastAccessedAt = time;
       });
     },

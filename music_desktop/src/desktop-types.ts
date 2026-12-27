@@ -5,12 +5,17 @@ import type { ModelPick, StyleFeature } from "./composer-options";
 import type { LegacySkill, SaveUserSkillInput, SkillAuthorization, SkillDetail, SkillMode, SkillSummary } from "../../music_agent_core/types.js" with { "resolution-mode": "import" };
 export type { LegacySkill, SaveUserSkillInput, SkillAuthorization, SkillDetail, SkillMode, SkillSummary };
 import type { ProviderInput, ProviderState } from "./model-connection";
-import type { ChatFailure, EditorSelection, ChatProgress, ChatToolEvent, LockScopeInput, MusicInvariantsView, SyncState as BaseSyncState, VelocityEditResult } from "./sync-types";
+import type { ChatFailure, EditorSelection, ChatProgress, LockScopeInput, MusicInvariantsView, SyncState as BaseSyncState, VelocityEditResult } from "./sync-types";
 import type { CreationMode, TurnPreferences } from "./composer-options";
 import type { ReplyStyleId } from "./reply-styles";
 import type { ThreadState } from "./workspace-task";
-export type { ChatToolEvent } from "./sync-types";
-export type SyncState = BaseSyncState & { vocalCandidate?: VocalRetuneCard };
+export type CandidateOwner = { projectId: string; ownerThreadId: string };
+export type ChatToolEvent = import("./sync-types").ChatToolEvent & { threadId?: string };
+export type SyncState = BaseSyncState & {
+  threadId?: string;
+  candidateOwner?: CandidateOwner;
+  vocalCandidate?: VocalRetuneCard;
+};
 
 export type Group = { id: string; title: string; collapsed?: boolean; pinned?: boolean };
 // Project.id is the original task directory and MCP task_id. Group membership
@@ -1125,7 +1130,7 @@ export type VocalRetuneTarget = Pick<VocalRetuneReceipt, "track_id" | "region_id
   end_samples: number;
   vocal_edit: VocalEditSpec | null;
 };
-export type VocalRetuneCard = VocalCandidateBinding & {
+export type VocalRetuneCard = VocalCandidateBinding & Partial<CandidateOwner> & {
   turnId: string;
   baseRevision: number;
   receipts: VocalRetuneReceipt[];

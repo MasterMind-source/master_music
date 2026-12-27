@@ -37,14 +37,14 @@ import {
   type HistoryMessage,
 } from "./context-manager.ts";
 import { archivePrefix, batchSteps, compactBatchReceipt, compactHistory, historyForWorker, projectOldTurns, taskTool } from "./context-optimizer.ts";
-import type { ChatReply, VocalCandidateBinding, VocalRetuneCard, VocalRetuneReceipt, VocalRetuneTarget } from "./desktop-types.ts";
+import { threadPaths } from "./thread-store.ts";
+import type { ChatToolEvent, ChatReply, VocalCandidateBinding, VocalRetuneCard, VocalRetuneReceipt, VocalRetuneTarget } from "./desktop-types.ts";
 import type { ReplyStyleId } from "./reply-styles.ts";
 import type {
   EditorSelection,
   ChatFailure,
   ChatSettlement,
   ChatProgress,
-  ChatToolEvent,
   ContextUsage,
   ManualEdit,
   ProjectResultSnapshot,
@@ -52,7 +52,8 @@ import type {
   TurnOutcome,
   TurnActivity,
 } from "./sync-types.ts";
-export type { ChatToolEvent, ManualEdit, SyncState } from "./sync-types.ts";
+export type { ChatToolEvent, SyncState } from "./desktop-types.ts";
+export type { ManualEdit } from "./sync-types.ts";
 
 type WorkerMeter = {
   type: "meter";
@@ -100,6 +101,7 @@ type Invoke = (
   context?: AgentCall,
 ) => Promise<Record<string, unknown>>;
 type ChatOptions = {
+  threadId?: string;
   referenceAction?: string;
   budgetLimits?: ExecutionBudgetLimits;
   creationMode?: CreationMode;
@@ -109,7 +111,7 @@ type ChatOptions = {
   turnId?: string;
   signal?: AbortSignal;
   isListeningActive?: () => boolean;
-  onProgress?: (event: ChatProgress) => void;
+  onProgress?: (event: ChatProgress & { threadId?: string; turnId?: string }) => void;
 };
 type ContinuationBinding = {
   turnId: string;
@@ -675,16 +677,20 @@ export async function createDesktopChat(
     vocalCandidate?: VocalCandidateHost;
   },
 ) {
-  const file = path.join(root, "desktop-chat.json");
-  const receiptFile = path.join(root, "desktop-chat-pending.json");
-  type Receipt = { binding?: Binding; turnId: string; text: string; selection?: HistoryMessage["selection"]; next?: ChatHistory;
+  const threadId = host?.threadId;
+  const { historyFile: file, receiptFile } = threadId ? threadPaths(root, threadId) : {
+    historyFile: path.join(root, "desktop-chat.json"), receiptFile: path.join(root, "desktop-chat-pending.json"),
+  };
+  type Receipt = { threadId?: string; binding?: Binding; turnId: string; text: string; selection?: HistoryMessage["selection"]; next?: ChatHistory;
     ptcRecovery?: ChatHistory["ptcRecovery"]; settlement?: ChatSettlement };
   let historyNotice: string | undefined;
   let chatBlocked: string | undefined;
   let receipt: Receipt | undefined;
   try {
     const value = await readJson(receiptFile) as Receipt | undefined;
-    if (value !== undefined && (!value || typeof value.turnId !== "string" ||
+    if (value !== undefined && (!value || (value.threadId !== undefined && value.threadId !== threadId) ||
+        (value.binding?.threadId !== undefined && value.binding.threadId !== threadId) ||
+        (value.binding && threadId && value.binding.task_id !== path.basename(root)) || typeof value.turnId !== "string" ||
         typeof value.text !== "string" || (value.next !== undefined &&
           (value.next?.schemaVersion !== 2 || !Array.isArray(value.next.messages) ||
            value.next.lastCommittedTurnId !== value.turnId || !value.next.lastTurnOutcome))))
@@ -697,7 +703,7 @@ export async function createDesktopChat(
     if (error instanceof SyntaxError || error.message === "invalid_desktop_chat_history") {
       const backup = "desktop-chat.damaged-" + randomUUID() + ".json";
       try {
-        await rename(file, path.join(root, backup));
+        await rename(file, path.join(path.dirname(file), backup));
         historyNotice = "旧聊天记录无法读取，原文件已保留为 " + backup + "。工程仍可使用。";
         return emptyHistory();
       } catch { /* Preserve the original if it cannot be moved. */ }
@@ -813,11 +819,18 @@ export async function createDesktopChat(
     this: unknown,
     text: string,
     config: ChatConfig,
-    onDelta: (delta: string) => void,
-    onThinkingDelta?: (delta: string) => void,
+    onDelta: (delta: string, correlation?: { threadId: string; turnId: string }) => void,
+    onThinkingDelta?: (delta: string, correlation?: { threadId: string; turnId: string }) => void,
     replyStyle?: ReplyStyleId,
     options: ChatOptions = {},
   ): Promise<ChatReply> {
+    if (options.threadId !== undefined && options.threadId !== threadId) return Promise.reject(Error("thread_mismatch"));
+    const turnId = options.turnId ?? randomUUID();
+    const correlation = threadId && { threadId, turnId };
+    if (correlation && options.onProgress) {
+      const progress = options.onProgress;
+      options = { ...options, onProgress: event => progress({ ...event, ...correlation }) };
+    }
     if (chatBlocked) return Promise.reject(Error(chatBlocked));
     if (activeTurn || maintenance)
       return Promise.reject(Error("已有对话正在进行"));
@@ -841,12 +854,11 @@ export async function createDesktopChat(
     }
     if (!options.readOnly && vocalCandidate?.state === "pending")
       return Promise.reject(Error("请先采纳或放弃当前修音候选。"));
-    // openTask exposes prompt directly as task.chat. Its live sync state also
-    // covers an A/B preview that predates this turn and is absent from chatSnapshot.
+    // Live sync state covers previews that predate the current turn snapshot.
     const turn: Turn = {
       task: this as ChatTask | undefined,
       creationMode: options.creationMode ?? "direct",
-      id: options.turnId ?? randomUUID(),
+      id: turnId,
       cancelled: !!options.signal?.aborted,
       committing: false,
       activity: { startedAt: Date.now(), stage: "正在读取工程", tools: [], corrections: [] },
@@ -858,8 +870,8 @@ export async function createDesktopChat(
       turn,
       text,
       config,
-      onDelta,
-      onThinkingDelta,
+      correlation ? text => onDelta(text, correlation) : onDelta,
+      correlation && onThinkingDelta ? text => onThinkingDelta(text, correlation) : onThinkingDelta,
       replyStyle,
       options,
     ).then(answer => {
@@ -919,6 +931,7 @@ export async function createDesktopChat(
       }
     }
     function toolEvent(event: ChatToolEvent) {
+      if (threadId) event = { ...event, threadId, turnId: turn.id };
       observe(event.callId, event.callId, "tool", event.phase === "start" ? "started" :
         event.needsReview ? "uncertain" : event.phase === "done" ? "succeeded" : "failed", event.durationMs);
       const list = turn.activity.tools;
@@ -1181,7 +1194,8 @@ export async function createDesktopChat(
           }
         }
         if (turn.vocalTxn === txn_id && vocalProject.active(txn_id, candidate_revision))
-          turn.vocalCard = { turnId: turn.id, baseRevision: initialSnapshot!.revision,
+          turn.vocalCard = { ...(threadId && { projectId: path.basename(root), ownerThreadId: threadId }),
+            turnId: turn.id, baseRevision: initialSnapshot!.revision,
             txn_id, candidate_revision, receipts, targets: [...targets.values()], state: "pending" };
       } catch (error) {
         const code = (error as Error).message;
@@ -1357,7 +1371,7 @@ export async function createDesktopChat(
       if (markedWrite) {
         pendingSave = next;
         // If even this fails, the pre-dispatch receipt still fences replay after restart.
-        await writeJsonAtomic(receiptFile, { turnId: turn.id, text, next }).catch(() => {});
+        await writeJsonAtomic(receiptFile, { threadId, turnId: turn.id, text, next }).catch(() => {});
         const problem = { ...resultSettlement, code: "history_save_pending", retryable: false,
           message: writeSummary(resultSettlement) + " 聊天记录待补存。",
           suggestion: "请补存聊天记录，无需重新执行工程操作。" };
@@ -1923,7 +1937,7 @@ export async function createDesktopChat(
             if (write) {
               const keys = writeKey ? [writeKey, ...batchWrites.map(op => dispatchKey(op.name, op.arguments, expected))] : [];
               const record = recoveryRecord({ keys, program: writeKey && !revisionScoped(m.name, params) ? program?.sourceKey : undefined });
-              await writeJsonAtomic(receiptFile, { binding, turnId: turn.id, text, selection, ptcRecovery: record,
+              await writeJsonAtomic(receiptFile, { threadId, binding, turnId: turn.id, text, selection, ptcRecovery: record,
                 settlement: { writeState: "uncertain", confirmedRevision, writeReceipts } });
               markedWrite = true;
             }
@@ -2137,7 +2151,7 @@ export async function createDesktopChat(
             writeState: interruptedWrite ? "uncertain" : settlements.some(item => item.wrote) ? "confirmed" : "none",
             confirmedRevision,
           };
-          await writeJsonAtomic(receiptFile, { binding, turnId: turn.id, text, selection, ptcRecovery: record, settlement })
+          await writeJsonAtomic(receiptFile, { threadId, binding, turnId: turn.id, text, selection, ptcRecovery: record, settlement })
             .catch(() => { unsafe = true; });
         }
         const detached = batch || program && body.score_summary ? detachScores(body) : undefined;
@@ -2335,6 +2349,7 @@ export async function createDesktopChat(
     reset,
     compact,
     syncState, reconciled,
+    readHistory: () => structuredClone(history),
     async projectRestored() {
       // The next prompt derives state/anchors and pending edits from the new head.
       // Never rewrite the frozen history prefix or retry an old program on this head.

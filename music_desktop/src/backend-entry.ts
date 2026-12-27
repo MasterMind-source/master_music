@@ -14,6 +14,10 @@ import { mixListening, previewDirectory, type MixPublisher } from "./mix-listeni
 import type { MixOptions } from "./desktop-types.ts";
 import { mixCategories, mixAlignment, objectiveAudit, mixerSnapshot, mixChanges, mixReason, mixContext } from "./mix-evidence.ts";
 import { PEAK_LIMIT_DBTP, projectError, projectTransactions, type PeakGate, type VocalPreviewPublisher } from "./candidate-project.ts";
+import { writerLease } from "../../music_agent_core/packages/runtime-core/src/segments.ts";
+import { isProjectId, projectFolders } from "./project-folders.ts";
+import { createThreadStore, threadPaths } from "./thread-store.ts";
+import type { ChatToolEvent, ThreadManifest } from "./desktop-types.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { bindOperation, desktopLedger, type AgentCall, type Binding } from "./desktop-ledger.ts";
 import { buildDiagnosticBundle } from "./diagnostics.ts";
@@ -54,8 +58,8 @@ import {
   McpCapabilityPort, StdioMcpClient, hostArguments,
 } from "../../music_agent_core/index.ts";
 import { createDesktopChat, refineWithAgent } from "./chat-service.ts";
-import { emptyPendingEdits, readJson, writeJsonAtomic, type ChatConfig, type PendingEdits } from "./context-manager.ts";
-import type { EditorSelection, ChatToolEvent, LockScopeInput, ManualEdit, ProjectResultSnapshot, VelocityEditResult } from "./sync-types.ts";
+import { emptyHistory, emptyPendingEdits, readJson, writeJsonAtomic, type ChatConfig, type PendingEdits } from "./context-manager.ts";
+import type { EditorSelection, LockScopeInput, ManualEdit, ProjectResultSnapshot, VelocityEditResult } from "./sync-types.ts";
 import { constants, writeFileSync, rmSync, existsSync } from "node:fs";
 import {
   copyFile,
@@ -352,20 +356,82 @@ export async function shutdownClients() {
   await Promise.allSettled([...activeClients.values()].map(close => close()));
 }
 
-export async function openTask(
-  root: string,
-  resources: string,
-  runtime: string,
+type SessionOptions = [
   onAudio?: (bytes: PreviewAudio | null) => void,
-  onModelEdit?: () => void,
+  onModelEdit?: (threadId?: string) => void,
   onToolEvent?: (event: ChatToolEvent) => void,
   onSyncChange?: (state: SyncState) => void,
   ledgerDirectory?: string,
   onCatalogChange?: () => void,
   captureTelemetry?: () => TelemetryEmitter | undefined,
-) {
+];
+type ProjectSession = Awaited<ReturnType<typeof openProject>>;
+type ProjectSlot = { root: string; opening: Promise<ProjectSession>; closing?: Promise<void> };
+const projects = new Map<string, ProjectSlot>();
+
+// Reserve a slot before starting MCP, including concurrent opens. Main still
+// chooses the idle project to evict. A thread never consumes a second slot.
+export async function openTask(root: string, resources: string, runtime: string, ...options: SessionOptions): Promise<ProjectSession> {
   await mkdir(root, { recursive: true, mode: 0o700 });
   root = await realpath(root);
+  const id = basename(root);
+  if (/^thread-[a-f0-9]{32}$/.test(id)) throw Error("project_id_required");
+  const key = isProjectId(id) ? id : root;
+  const existing = projects.get(key);
+  if (existing) {
+    if (existing.root !== root) throw Error("project_directory_mismatch");
+    if (!existing.closing) return existing.opening;
+    await existing.closing;
+    return openTask(root, resources, runtime, ...options);
+  }
+  if (projects.size >= 4) throw Error("四个创作会话均在使用中，请等待其中一个完成");
+  async function start() {
+    const binary = join(resources, process.platform === "win32" ? "music-engine.exe" : "music-engine");
+    const lease = await writerLease(join(root, "desktop.events.json.lock"), process.platform === "linux" ? undefined : binary);
+    try {
+      const task = await openProject(root, resources, runtime, lease.active, options);
+      const close = task.close;
+      task.close = () => slot.closing ??= close().finally(async () => {
+        try { await lease.close(); } finally { projects.delete(key); }
+      });
+      return task;
+    } catch (error) {
+      await lease.close();
+      throw error;
+    }
+  }
+  const opening = start().catch(error => { projects.delete(key); throw error; });
+  const slot: ProjectSlot = { root, opening };
+  projects.set(key, slot);
+  return opening;
+}
+
+async function openProject(root: string, resources: string, runtime: string, ownsProject: () => boolean,
+  [onAudio, onModelEdit, onToolEvent, onSyncChange, ledgerDirectory, onCatalogChange, captureTelemetry]: SessionOptions) {
+  const taskId = basename(root);
+  // Native picker resolution already happened in Main, including external
+  // projects. Bind store calls to that exact leased directory.
+  const folders = projectFolders(dirname(ledgerDirectory ?? dirname(root)));
+  const threads = isProjectId(taskId) ? createThreadStore({
+    ...folders,
+    async directory(id) {
+      if (id !== taskId) throw Error("project_id_mismatch");
+      return root;
+    },
+  }, id => id === taskId && ownsProject()) : undefined;
+  // Standalone, non-workspace callers have no UUID or thread manifest.
+  const manifest = await threads?.migrateProject(taskId, undefined, await folders.folderOf(taskId));
+  let activeThreadId = manifest?.activeThreadId ?? "";
+  let closing = false;
+  const threadContext = new AsyncLocalStorage<string>();
+  const threadId = () => threadContext.getStore() ?? activeThreadId;
+  type Chat = Awaited<ReturnType<typeof createDesktopChat>>;
+  const chats = new Map<string, Chat>();
+  function currentChat() {
+    const chat = chats.get(threadId());
+    if (!chat) throw Error("thread_not_open");
+    return chat;
+  }
   const cancelFile = join(root, ".desktop-preview.cancel");
   const exportCancelDir = join(root, ".tmp", "export-cancel");
   const refFile = join(root, "desktop-project-ref");
@@ -399,14 +465,13 @@ export async function openTask(
   }
   const midiStaging = new MidiStagingStore(root, engineBinary);
   let midiDraft: { source: StagedMidi; preview?: MidiImportPreview; unresolved?: true } | undefined;
-  const taskId = basename(root);
   const store = new WorkbenchStateStore(root, taskId, "lite");
   const audioReadings = new AudioReadingStore(root, taskId);
   let pending = await loadPendingEdits(pendingFile);
   let previousSessionEditSeq = pending.lastIssuedSeq;
   let editWrites = Promise.resolve();
   let unsavedEdits = false;
-  let chat: Awaited<ReturnType<typeof createDesktopChat>>;
+
   type TurnTelemetry = {
     report: TelemetryEmitter;
     modelFamily: NonNullable<TelemetrySample["modelFamily"]>;
@@ -458,12 +523,12 @@ export async function openTask(
 
   const memoryFile = join(root, "music_invariants.json"),
     memory = await MusicInvariantsMemory.loadFromFile(memoryFile);
-  const ledger = desktopLedger(ledgerDirectory ?? join(root, "..", ".run-ledger"), taskId, engineBinary, () => { if (chat) syncChanged(); });
+  const ledger = desktopLedger(ledgerDirectory ?? join(root, "..", ".run-ledger"), taskId, engineBinary, () => { if (chats.size) syncChanged(); }, threadId);
   const checkpoints = new CheckpointStore(root);
   const historyAudio = new Map<string, { file: string; size: number }>();
   let nativeSession = "";
   let initialEmptyRevision: number | undefined;
-  let pendingTurn: { turnId: string; revision: number } | undefined;
+  let pendingTurn: { threadId: string; turnId: string; revision: number } | undefined;
   const agentCall = new AsyncLocalStorage<AgentCall>();
   let generation = randomUUID();
   type RestylePlan = { styleId: string; options: Record<string, unknown>; skeleton?: ReturnType<typeof recipeSkeletonSchema.parse> };
@@ -491,8 +556,8 @@ export async function openTask(
   const mediaReadShutdown = new AbortController();
   const bindings = new Map<string, Binding>();
   function bindCall(turn: string, call: string, revision: number) {
-    const key = JSON.stringify([turn, call]);
-    const binding = bindings.get(key) ?? bindOperation(taskId, generation, revision, head.engine_revision, key);
+    const key = JSON.stringify([threadId(), turn, call]);
+    const binding = bindings.get(key) ?? bindOperation(taskId, generation, revision, head.engine_revision, key, threadId());
     bindings.set(key, binding);
     return binding;
   }
@@ -512,8 +577,9 @@ export async function openTask(
           throw Error("recording_forbidden");
         const context = agentCall.getStore();
         if (context && context.binding.session_generation !== generation) throw Error("session_generation_mismatch");
+        if (!ownsProject()) throw Error("project_exclusive_required");
         const operation_id = String(args.operation_id ?? (args.reference_import as any)?.import_id ??
-          bindOperation(taskId, generation, head.project_revision, head.engine_revision, JSON.stringify([name, args])).operation_id);
+          bindOperation(taskId, generation, head.project_revision, head.engine_revision, JSON.stringify([name, args]), threadId()).operation_id);
         args.operation_id = operation_id;
         const binding = context?.binding.operation_id === operation_id ? context.binding :
           { task_id: taskId, session_generation: generation, ...head, operation_id };
@@ -523,12 +589,15 @@ export async function openTask(
         if ((transactions.mixFrozen() || memory.snapshot().disk_reopen_required) && !receiptLookup && !isReadOnlyMusicTool(name, args) &&
             !(name === "music_project" && ["reopen", "close"].includes(String(args.action))))
           throw Error("recovery_required");
-        if (!scope.txn_id && !scope.transaction && !isReadOnlyMusicTool(name,args)) transactions.drop();
+        if (!scope.txn_id && !scope.transaction && !isReadOnlyMusicTool(name, args)) {
+          transactions.assertProjectWrite();
+          transactions.drop();
+        }
         const audioRegions = name === "music_inspect" && args.view === "audio_regions";
         const waveform = audioRegions ? waveformBinding.getStore() : undefined;
         const vocal = audioRegions ? vocalReadBinding.getStore() : undefined;
         const longMedia = name === "music_arrange" && args.action === "import_audio" && longMediaImport.getStore();
-        return { ...binding, ...scope, ...(waveform && { audio_waveform_window: waveform }), ...vocal,
+        return { ...binding, ...(threadId() && { threadId: threadId() }), ...scope, ...(waveform && { audio_waveform_window: waveform }), ...vocal,
           ...(longMedia && { long_media: true }),
           ...(longMedia && recording && recording.ref === args.media_ref &&
             { source_offset_samples: recording.sourceOffsetSamples }),
@@ -587,12 +656,12 @@ export async function openTask(
       HME_USER_SOUND_REGISTRY: userRegistry,
     },
   });
-  const transactions = projectTransactions({taskId, resources, memoryFile, memory,
+  const transactions = projectTransactions({taskId, threadId, resources, memoryFile, memory,
     generation: () => generation, client: () => client, enqueue:runProject, freeze:freezeWrites,
     preserveVersion, archiveVersion,
     dropped: id => {
       listening.dropped(id);
-      chat?.vocalCandidateDropped(id);
+      for (const [key, chat] of chats) threadContext.run(key, () => chat.vocalCandidateDropped(id));
     },
     changed(mixRevision) {
       if (mixRevision !== undefined) resumePoint = { revision: mixRevision, source: "save" };
@@ -653,12 +722,16 @@ export async function openTask(
   let fullMaster: FullMaster | undefined;
   let session = makeSession();
   let workbench: WorkbenchCommands | undefined;
+  let openChat: (id: string) => Promise<Chat>;
   const invoke = async (
     name: string,
     params: Record<string, unknown>,
     revision?: number,
   ) => {
-    if (!isReadOnlyMusicTool(name, params)) transactions.cancelVocalPreview();
+    if (!isReadOnlyMusicTool(name, params)) {
+      transactions.assertProjectWrite();
+      transactions.cancelVocalPreview();
+    }
     const result = await runProject(async () => {
       const context = agentCall.getStore();
       if (name === "music_batch" && containsRestore(name, params))
@@ -678,15 +751,15 @@ export async function openTask(
       const mutation = !isReadOnlyMusicTool(name, params, "dedup") && name !== "music_audition_render" &&
         !(name === "music_project" && ["checkpoint_save", "save"].includes(String(params.action)));
       if (!isReadOnlyMusicTool(name, params)) {
-        if (pendingTurn && pendingTurn.turnId !== context?.turn) await flushTurn();
+        if (pendingTurn && (pendingTurn.threadId !== threadId() || pendingTurn.turnId !== context?.turn)) await flushTurn();
         if (context && mutation && !pendingTurn && revision === head.project_revision) await preserveVersion();
-        await transactions.discard();
+        await transactions.beforeManualWrite();
         if (name === "music_arrange" && params.action === "desktop_edit" &&
             (params.edit_action === "undo" || params.edit_action === "redo")) {
           const group = await transactions.history(params.edit_action, revision,
             typeof params.track_id === "string" ? params.track_id : undefined,
             typeof params.group_id === "string" ? params.group_id : undefined);
-          if (group && context) pendingTurn = { turnId: context.turn, revision: group.revision };
+          if (group && context) pendingTurn = { threadId: threadId(), turnId: context.turn, revision: group.revision };
           if (group) return { status:"succeeded" as const, result:group, revision:group.revision, operation_id:group.commit_identity.operation_id,
             operationId:group.commit_identity.operation_id, summary:"group restored", error_code:undefined, revision_confirmed:true };
         }
@@ -699,7 +772,7 @@ export async function openTask(
       if (name === "music_mix" || name === "music_batch") params = hostArguments(params, memory.snapshot().session_id);
       const logicalId = typeof params.operation_id === "string" ? params.operation_id :
         revision !== undefined ? JSON.stringify([name, params, revision]) : "manual-" + ++manualSequence;
-      const binding = context?.binding ?? bindOperation(taskId, generation, revision ?? head.project_revision, head.engine_revision, logicalId);
+      const binding = context?.binding ?? bindOperation(taskId, generation, revision ?? head.project_revision, head.engine_revision, logicalId, threadId());
       const operation = async () => {
         if (context && generation !== binding.session_generation) throw Error("session_generation_mismatch");
         const before = head.engine_revision;
@@ -716,7 +789,7 @@ export async function openTask(
         if (context && (mutation || pendingTurn) && head.engine_revision > before &&
             (response.status === "succeeded" && !response.error_code || name === "music_batch") &&
             response.revision_confirmed !== false)
-          pendingTurn = { turnId: context.turn, revision: head.project_revision };
+          pendingTurn = { threadId: threadId(), turnId: context.turn, revision: head.project_revision };
         if (lostSession(response.error_code)) throw Error(response.error_code);
         if (name === "music_project" && params.action === "save" && response.status === "succeeded" &&
             !response.error_code && response.revision_confirmed !== false && Number.isSafeInteger(response.revision))
@@ -788,6 +861,7 @@ export async function openTask(
         if (!lostSession(error)) throw error;
       }
     }
+    requireOpen();
     reconnectNeeded = true;
     transactions.drop();
     session.dispose();
@@ -893,7 +967,7 @@ export async function openTask(
                   input.expected_revision !== head.project_revision ||
                   (confirmed && (confirmed.binding.generation !== generation || confirmed.binding.revision !== head.project_revision)))
                 throw Error("工程已更新，请重新确认骨架。");
-              if (chat.syncState().activeTurnId || chat.syncState().pendingSaveTurnId || chat.requiresReopen() || listening.pending())
+              if (currentChat().syncState().activeTurnId || currentChat().syncState().pendingSaveTurnId || currentChat().requiresReopen() || listening.pending())
                 throw Error("请先结束对话、保存工程并处理待定混音。");
             };
             check();
@@ -906,7 +980,7 @@ export async function openTask(
           } else if (writesProject) await preserveVersion(signal);
           else await flushTurn();
           if (signal?.aborted) return cancelled;
-          await transactions.discard();
+          await transactions.beforeManualWrite();
           if (signal?.aborted) return cancelled;
           const before = head.engine_revision;
           const response = await session.invoke(tool, operation, input, restyle ? head.project_revision : undefined, signal);
@@ -916,9 +990,9 @@ export async function openTask(
           return response;
         }),
     });
-    chat = await createDesktopChat(
+    openChat = id => createDesktopChat(
       root, resources, runtime, invokeAgentTool, chatSnapshot, contextAnchors,
-      () => { syncChanged(); onModelEdit?.(); }, event => {
+      () => { syncChanged(); onModelEdit?.(id || undefined); }, event => {
         const turn = turnTelemetry.getStore();
         if (turn && event.name === "music_arrange" && event.phase === "done" && !event.needsReview) {
           turn.report({ eventType: "style_workflow", workflowKind: "arrange", modelFamily: turn.modelFamily,
@@ -927,7 +1001,7 @@ export async function openTask(
         onToolEvent?.(event);
       },
       pendingAt, ackEdits, syncChanged, projectResult, {
-        reopened: !!ref, bind: bindCall, freezeWrites,
+        threadId: id || undefined, reopened: !!ref, bind: bindCall, freezeWrites,
         vocalCandidate: {
           begin: expectedRevision => transactions.api.beginCandidate({ expectedRevision }),
           active: transactions.isVocalCandidateActive,
@@ -951,7 +1025,7 @@ export async function openTask(
           return { selectedIds: [selected.grant.id], generation: { actionId, grants: [selected.grant] } };
         },
         finishVersion: (turnId, settlement) => runProject(async () => {
-          if (pendingTurn?.turnId !== turnId) return;
+          if (pendingTurn?.threadId !== id || pendingTurn.turnId !== turnId) return;
           if (settlement.writeState !== "confirmed") { pendingTurn = undefined; return; }
           await flushTurn();
         }),
@@ -983,12 +1057,16 @@ export async function openTask(
                 stopReason: "length", effectiveMaxTokens: fields.effectiveMaxTokens, ...metrics });
             }
           }
-          const operation = bindings.get(JSON.stringify([turn, call]))?.operation_id ?? turn + "/" + call;
+          const operation = bindings.get(JSON.stringify([id, turn, call]))?.operation_id ??
+            bindOperation(taskId, generation, head.project_revision, head.engine_revision, JSON.stringify([turn, call]), id).operation_id;
           ledger.record(turn, call, step, operation, fields);
         },
       },
     );
-    await ackEdits(chat.ackedEditSeq());
+    await threads?.switchThread(taskId, activeThreadId);
+    const initialChat = await openChat(activeThreadId);
+    chats.set(activeThreadId, initialChat);
+    await ackEdits(initialChat.ackedEditSeq());
   } catch (e) {
     await closeClient();
     await ledger.close();
@@ -1181,6 +1259,7 @@ export async function openTask(
       signal.throwIfAborted();
       if (requestGeneration !== generation || revision !== head.project_revision) throw Error("stale_expected_revision");
       if (!audioStreamV1) throw Error("audio_stream_v1_unavailable");
+      if (txn_id !== undefined) transactions.assertOwner();
       const result = await waveformBinding.run(binding, () => client.invokeMcpTool("music_inspect", {
         view: "audio_regions", track_id, region_id, operation_id: randomUUID(),
       }, signal));
@@ -1203,6 +1282,7 @@ export async function openTask(
       if (requestGeneration !== generation || revision !== head.project_revision) throw Error("stale_expected_revision");
       // The nested binding selects the read-only candidate path in MusicService.
       // Return the payload directly to IPC, outside the agent session and observers.
+      if (candidate_revision !== undefined) transactions.assertOwner();
       const result = await vocalReadBinding.run({ [key]: request }, () => client.invokeMcpTool("music_inspect", {
         view: "audio_regions", track_id, region_id, operation_id: randomUUID(),
       }, signal, 130_000));
@@ -1400,8 +1480,8 @@ export async function openTask(
   }
   async function restoreVersion(id: string, expectedRevision: number, context?: AgentCall) {
     transactions.assertRestorable();
-    const sync = chat.syncState();
-    if ((sync.activeTurnId && sync.activeTurnId !== context?.turn) || sync.pendingSaveTurnId || chat.requiresReopen()) throw Error("请先结束对话并保存当前工程");
+    const sync = currentChat().syncState();
+    if ((sync.activeTurnId && sync.activeTurnId !== context?.turn) || sync.pendingSaveTurnId || currentChat().requiresReopen()) throw Error("请先结束对话并保存当前工程");
     if (expectedRevision !== head.project_revision) throw Error("stale_expected_revision");
     if (memory.snapshot().locked_scopes.length) throw Error("工程中有锁定范围，请先解除锁定再恢复版本。");
     const target = await loadVersion(id);
@@ -1438,7 +1518,7 @@ export async function openTask(
           summary: "已恢复工程版本 " + id + "，以当前工程、段落和音轨为准。",
         }] };
       }, true);
-      await chat.projectRestored();
+      for (const chat of chats.values()) await chat.projectRestored();
       syncChanged();
       await archiveVersion("restore", project.revision, context?.turn).catch(() => warnings.push("工程已恢复，新版本留档失败。"));
       const restored: VersionRestore = { project: project as Summary, protectionVersionId, warnings };
@@ -1514,12 +1594,18 @@ export async function openTask(
     return { ...agentReply(capabilityResultBody(result)), ...(result.revision_confirmed === false ? { revision_confirmed: false } : {}) };
   }
   function getSyncState(): SyncState {
+    const owner = transactions.owner();
+    const chat = chats.get(threadId());
+    // Main must keep the project resident even when another thread is
+    // selected. A pending card remains bound to its original chat.
+    const card = owner && chats.get(owner.ownerThreadId)?.syncState().vocalCandidate;
     const snapshot = memory.snapshot();
     // A new append does not change the business state sent to the renderer.
     const { dropped, gap, degraded } = ledger.snapshot();
     return {
       // A confirmed mix advances the project without writing musical memory.
       revision: Math.max(snapshot.revision ?? 0, resumePoint?.revision ?? 0),
+      ...(threads && { threadId: threadId(), candidateOwner: owner }),
       pendingMix: listening.pending(),
       pendingManualEdits: unackedEdits().map((edit) => ({ ...edit })),
       invariants: {
@@ -1533,6 +1619,7 @@ export async function openTask(
         trackRoles: snapshot.track_roles,
       },
       ...chat?.syncState(),
+      ...(card?.state === "pending" && { vocalCandidate: card }),
       resumePoint: transactions.mixFrozen() || snapshot.recovery_required || snapshot.disk_reopen_required || chat?.requiresReopen() ? undefined : resumePoint,
       ledger: { dropped, gap, degraded }, diskReopenRequired: transactions.mixFrozen() || !!snapshot.disk_reopen_required || chat?.requiresReopen(),
     };
@@ -1594,7 +1681,7 @@ export async function openTask(
     }
   }
   function unackedEdits() {
-    const watermark = chat?.ackedEditSeq() ?? pending.lastAckedSeq;
+    const watermark = chats.get(threadId())?.ackedEditSeq() ?? pending.lastAckedSeq;
     return pending.edits.filter((edit) => edit.seq > watermark);
   }
   function pendingAt(revision: number): ManualEdit[] {
@@ -2499,7 +2586,7 @@ export async function openTask(
     const input = { action: "import_midi", ...draft.source, preview_id, expected_revision,
       track_indexes, timeline_policy, trim_leading_silence, import_id };
     const receipt = await runProject(async (): Promise<MidiImportResult> => {
-      await transactions.discard();
+      await transactions.beforeManualWrite();
       const result = await session.invoke("music_arrange", import_id, input, expected_revision);
       let body = result.result as Record<string, any>;
       const transportLost = result.status === "uncertain" &&
@@ -3113,7 +3200,7 @@ export async function openTask(
     const token = randomUUID();
     const check = () => {
       signal.throwIfAborted();
-      if (generation !== binding.generation || binding.revision !== head.project_revision || chat.requiresReopen() ||
+      if (generation !== binding.generation || binding.revision !== head.project_revision || currentChat().requiresReopen() ||
           memory.snapshot().recovery_required) throw Error("工程已更新，请重新开始引导。");
     };
     check();
@@ -3215,7 +3302,48 @@ export async function openTask(
       "\n确认后先保存保护版本，再原位重编伴奏，保留主旋律。"), skeletonDraft };
   }
 
-  return {
+  // The short engine queue cannot double as this lock: a turn awaits many
+  // calls on it. Serialize whole public writes, including history and receipt
+  // settlement, while reads and cancellation can still enter between calls.
+  let writes = Promise.resolve();
+  let visits = Promise.resolve();
+  const turns = new Map<string, { id: string; cancel: AbortController }>();
+
+  function requireOpen() {
+    if (closing) throw Error("task_closed");
+    if (!ownsProject()) throw Error("project_exclusive_required");
+  }
+  function visit(target: { id: string; activate: boolean } | { title: string }) {
+    const work = visits.then(async () => {
+      requireOpen();
+      if (!threads) throw Error("thread_manifest_missing");
+      const next = "title" in target ? await threads.createThread(taskId, target.title)
+        : await threads.switchThread(taskId, target.id, target.activate);
+      const id = "title" in target ? next.activeThreadId : target.id;
+      if (!chats.has(id)) chats.set(id, await threadContext.run(id, () => openChat(id)));
+      if ("title" in target || target.activate) activeThreadId = id;
+      return next;
+    });
+    visits = work.then(() => {}, () => {});
+    return work;
+  }
+
+  async function projectWrite<T>(id: string, work: () => Promise<T>) {
+    requireOpen();
+    transactions.assertOwner(id);
+    // Standalone callers cannot address another thread. Keep their existing
+    // engine queue and optimistic edit checks during a model request.
+    if (!threads) return work();
+    const result = writes.then(async () => {
+      requireOpen();
+      transactions.assertOwner(id);
+      return work();
+    });
+    writes = result.then(() => {}, () => {});
+    return result;
+  }
+
+  const api = {
     ...transactions.api,
     listenRefine,
     optimizeMix, refreshMix,
@@ -3226,15 +3354,15 @@ export async function openTask(
     getSyncState,
     timeline: ledger.timeline,
     diagnostics(desktopVersion?: string) {
-      return buildDiagnosticBundle({ ...chat.diagnostics(), desktopVersion, engineVersion, ...head, ledger: ledger.snapshot() });
+      return buildDiagnosticBundle({ ...currentChat().diagnostics(), desktopVersion, engineVersion, ...head, ledger: ledger.snapshot() });
     },
     async reopen() {
-      if (chat.syncState().activeTurnId) throw Error("turn_active");
+      if (currentChat().syncState().activeTurnId) throw Error("turn_active");
       transactions.cancelVocalPreview();
       return runProject(async () => {
         reconnectNeeded = true;
         const state = await recoverRead(readSummary);
-        await chat.reconciled();
+        await currentChat().reconciled();
         syncChanged();
         return state;
       });
@@ -3371,7 +3499,7 @@ export async function openTask(
     async command(text: string, config?: ChatConfig) {
       checkChatText(text);
       const [word, ...rest] = text.trim().slice(1).split(/\s+/u);
-      if (word === "compact") return chat.compact(config);
+      if (word === "compact") return currentChat().compact(config);
       if (word === "help" || !Object.hasOwn(WORKBENCH_COMMANDS, word))
         return (
           "可用命令：" +
@@ -3392,10 +3520,11 @@ export async function openTask(
       );
       return messages.join("\n") || "已完成";
     },
-    async chat(this: unknown, ...args: Parameters<typeof chat.prompt>) {
+    async chat(...args: Parameters<Chat["prompt"]>) {
+      const chat = currentChat();
       checkChatText(args[0]);
       const report = captureTelemetry?.();
-      if (!report) return chat.prompt.apply(this, args);
+      if (!report) return chat.prompt.apply({ getSyncState, timeline: ledger.timeline }, args);
       const modelFamily = normalizeModelFamily(args[1].modelId);
       const sample: TurnTelemetry = { report, modelFamily, totals: {} };
       return turnTelemetry.run(sample, async () => {
@@ -3403,7 +3532,7 @@ export async function openTask(
         let stopReason: TelemetrySample["stopReason"] = "error";
         let unifiedErrorCode: TelemetrySample["unifiedErrorCode"];
         try {
-          const reply = await chat.prompt.apply(this, args);
+          const reply = await chat.prompt.apply({ getSyncState, timeline: ledger.timeline }, args);
           stopReason = typeof reply === "string" ? "stop" : "aborted";
           return reply;
         } catch (error) {
@@ -3421,14 +3550,13 @@ export async function openTask(
         }
       });
     },
-    cancelChat: chat.cancel,
-    async steerChat(...args: Parameters<typeof chat.steer>) {
+    async steerChat(...args: Parameters<Chat["steer"]>) {
       checkChatText(args[1]);
-      return chat.steer(...args);
+      return currentChat().steer(...args);
     },
-    resetChat: chat.reset,
-    retryChatSave: chat.retrySave,
-    compactChat: chat.compact,
+    resetChat: () => currentChat().reset(),
+    retryChatSave: (turnId: string) => currentChat().retrySave(turnId),
+    compactChat: (...args: Parameters<Chat["compact"]>) => currentChat().compact(...args),
     saveProject: () => call("music_project", { action: "save" }),
     preview: (preset: string) => renderInstrumentPreview(presetBinding(preset), 1.5),
     bind,
@@ -3482,8 +3610,8 @@ export async function openTask(
     vocalQuery: (request: VocalQueryRequest, signal?: AbortSignal) => readVocal("vocal_query", request, signal),
     vocalDryPreview,
     previewVocal,
-    applyVocalCandidate: chat.applyVocalCandidate,
-    discardVocalCandidate: chat.discardVocalCandidate,
+    applyVocalCandidate: (...args: Parameters<Chat["applyVocalCandidate"]>) => currentChat().applyVocalCandidate(...args),
+    discardVocalCandidate: (...args: Parameters<Chat["discardVocalCandidate"]>) => currentChat().discardVocalCandidate(...args),
     cancelVocalPreview: transactions.cancelVocalPreview,
     learnNoiseProfile,
     exportFiles,
@@ -3617,8 +3745,8 @@ export async function openTask(
     async importReferenceTracks(input: ReferenceImportInput): Promise<ReferenceImportReceipt> {
       transactions.cancelVocalPreview();
       const receipt = await runProject(async () => {
-        if (memory.snapshot().recovery_required || chat.requiresReopen()) throw Error("recovery_required");
-        await transactions.discard();
+        if (memory.snapshot().recovery_required || currentChat().requiresReopen()) throw Error("recovery_required");
+        await transactions.beforeManualWrite();
         const reference_import = { import_id: input.importId, track_indexes: input.trackIndexes,
           insert_beat: input.insertBeat ?? 0, apply_tempo_map: input.applyTempoMap ?? false };
         const send = (reconcile_only: boolean) => client.invokeMcpTool("music_style", {
@@ -3971,17 +4099,130 @@ export async function openTask(
       if (!(audio instanceof Uint8Array)) throw Error("长音频请使用流式试听");
       return audio;
     },
+  };
+
+  // Every new backend action is a write unless explicitly classified here.
+  // Candidate previews check ownership before touching any retained media.
+  const observations = new Set<keyof typeof api>([
+    "summary", "getSyncState", "timeline", "diagnostics", "regions", "audioWaveformWindow", "clips",
+    "sounds", "presets", "soundPreviewPresets", "listVersions", "auditionVersion", "currentReference",
+    "listReferenceBundles", "referenceAudio", "referenceHarmonySources", "getAmtStatus", "getReferenceStems",
+    "vocalAnalyze", "vocalQuery", "vocalDryPreview", "previewVocal", "previewMix", "resignMix",
+    "cancelVocalPreview", "cancelGuidance", "cancelReferencePreview", "cancelAmtSetup", "cancelPreview",
+    "cancelExport", "cancelExports", "abortCandidate", "steerChat", "invalidateSounds",
+  ]);
+  function scopedApi(bound?: string) {
+    const methods = { ...api };
+    for (const name of Object.keys(api) as (keyof typeof api)[]) {
+      if (name === "chat") continue;
+      const method = api[name];
+      Object.assign(methods, { [name]: (...args: unknown[]) => {
+        const id = bound ?? activeThreadId;
+        return threadContext.run(id, () => {
+          const invoke = () => Reflect.apply(method, undefined, args);
+          if (observations.has(name) || (name === "checkpoints" && args[0] === "list")) return invoke();
+          return projectWrite(id, invoke);
+        });
+      } });
+    }
+    return {
+      ...methods,
+      async chat(...args: Parameters<Chat["prompt"]>) {
+        const options = args[5] ?? {};
+        const id = options.threadId ?? bound ?? activeThreadId;
+        if (bound !== undefined && id !== bound) throw Error("thread_mismatch");
+        if (!threads && id) throw Error("thread_not_found");
+        if (turns.has(id)) throw Error("已有对话正在进行");
+        const turn = { id: options.turnId ?? randomUUID(), cancel: new AbortController() };
+        const signal = options.signal ? AbortSignal.any([options.signal, turn.cancel.signal]) : turn.cancel.signal;
+        args[5] = { ...options, turnId: turn.id, signal };
+        turns.set(id, turn);
+        // A cancelled waiter can leave immediately. Once dispatched, wait
+        // for prompt() to finish its own cancellation and durable settlement.
+        let pause: () => void;
+        const cancelled = new Promise<{ paused: true }>(resolve => {
+          pause = () => resolve({ paused: true });
+          signal.addEventListener("abort", pause, { once: true });
+        });
+        try {
+          const work = threadContext.run(id, () => projectWrite(id, async () => {
+            signal.removeEventListener("abort", pause);
+            if (signal.aborted) return { paused: true as const };
+            if (threads) await visit({ id, activate: false });
+            requireOpen();
+            return api.chat(...args);
+          }));
+          return await Promise.race([work, cancelled]);
+        } finally {
+          signal.removeEventListener("abort", pause!);
+          turns.delete(id);
+        }
+      },
+      cancelChat(turnId?: string, id = bound ?? activeThreadId) {
+        if (bound !== undefined && id !== bound) throw Error("thread_mismatch");
+        const turn = turns.get(id);
+        if (turn && (!turnId || turn.id === turnId)) turn.cancel.abort();
+      },
+    };
+  }
+
+  async function projectView(next: ThreadManifest) {
+    const id = next.activeThreadId;
+    return threadContext.run(id, async () => {
+      // A thread owns a transcript, never a cached project head.
+      const project = await runProject(() => {
+        clearCatalogReads();
+        return recoverRead(readSummary);
+      });
+      const state = getSyncState();
+      onSyncChange?.(state);
+      return { ...next, projectSnapshot: project, syncState: state };
+    });
+  }
+
+  return {
+    ...scopedApi(),
+    getSyncState(id = activeThreadId) {
+      if (!chats.has(id)) throw Error("thread_not_open");
+      return threadContext.run(id, getSyncState);
+    },
+    listThreads: () => threads?.listThreads(taskId) ?? Promise.resolve([]),
+    async readThreadHistory(id = activeThreadId) {
+      if (threads) {
+        const m = await threads.readManifest(taskId);
+        if (!m.threads.some(t => t.threadId === id)) throw Error("thread_not_found");
+      }
+      const chat = chats.get(id);
+      if (chat) return chat.readHistory();
+      if (!threads) throw Error("thread_not_found");
+      // Observation must not normalize a history or settle a receipt.
+      return await readJson(threadPaths(root, id).historyFile) ?? emptyHistory();
+    },
+    async forThread(id: string) {
+      await visit({ id, activate: false });
+      return scopedApi(id);
+    },
+    async switchThread(id: string) {
+      return projectView(await visit({ id, activate: true }));
+    },
+    createThread(title = "新对话") {
+      return projectWrite(activeThreadId, async () => projectView(await visit({ title })));
+    },
     async close() {
+      closing = true;
+      for (const turn of turns.values()) turn.cancel.abort();
       mediaReadShutdown.abort();
       transactions.close();
       referenceJob?.abort();
       setupJob?.abort();
       cancelExports();
       await Promise.allSettled([...exportJobs.values()].map(job => job.work));
-      await chat.close();
+      await Promise.all([...chats.values()].map(chat => chat.close()));
       try {
+        await writes;
+        await visits;
         await projectQueue;
-        await ackEdits(chat.ackedEditSeq());
+        for (const chat of chats.values()) await ackEdits(chat.ackedEditSeq());
       } finally {
         await discardMidi().catch(() => {});
         clearPreviews();
