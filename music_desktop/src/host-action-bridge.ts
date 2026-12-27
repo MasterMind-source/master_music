@@ -64,7 +64,10 @@ function canonicalAction(value: unknown): HostAction | undefined {
       if (fields(p, "assetId") && id(p.assetId)) return { kind, params: { assetId: p.assetId } };
       break;
     case "restyle":
-      if (fields(p, "styleId") && id(p.styleId)) return { kind, params: { styleId: p.styleId } };
+      if (fields(p, "styleId", "arrangerId", "formId") && id(p.styleId) &&
+          (p.arrangerId === undefined || id(p.arrangerId)) && (p.formId === undefined || id(p.formId)))
+        return { kind, params: { styleId: p.styleId, ...(p.arrangerId && { arrangerId: p.arrangerId }),
+          ...(p.formId && { formId: p.formId }) } };
       break;
     case "optimizeMix":
       if (fields(p)) return { kind, params: {} };
@@ -105,18 +108,24 @@ export function finalHostAction(terminal: { type: string; current?: Message[]; f
 
 export type CompletedProposal = { action: HostAction; generation: string; revision: number };
 export type HostActionBinding = StyleBinding & { threadId: string; turnId: string };
-export type HostActionExecutor = (action: HostAction, binding: HostActionBinding, check: () => void) => Promise<HostActionResult>;
+export type HostActionExecutor = (action: HostAction, binding: HostActionBinding, check: () => void,
+  signal: AbortSignal) => Promise<HostActionResult>;
 const digest = (action: HostAction) => createHash("sha256").update(JSON.stringify(action)).digest("hex");
 const expired = () => Error("提议已过期，请重新发起。");
 
 export function createHostActionBridge() {
   const guidance = taskGuidance<{ action: HostAction; canonicalParamsDigest: string }>();
   let active: { token: string; binding: HostActionBinding; expiresAt: number } | undefined;
+  let execution: AbortController | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  function clear() {
+  function clearPending() {
     clearTimeout(timer);
     active = undefined;
     guidance.clear();
+  }
+  function clear() {
+    clearPending();
+    execution?.abort(expired());
   }
   function pending(token: string) {
     if (!active || active.token !== token) throw expired();
@@ -147,18 +156,28 @@ export function createHostActionBridge() {
       return { projectId, threadId, turnId, revision, token, expiresAt, action: structuredClone(action) };
     },
     async confirm(token: string, current: () => HostActionBinding | undefined, execute: HostActionExecutor) {
-      const { binding } = pending(token);
+      const { binding, expiresAt } = pending(token);
       // Burn before dispatch, even on a stale binding or a rejected executor.
       const saved = guidance.take(binding, token);
-      clear();
+      clearPending();
+      const run = new AbortController();
+      execution = run;
+      const deadline = setTimeout(() => run.abort(expired()), Math.max(0, expiresAt - Date.now()));
+      deadline.unref();
       function check() {
+        run.signal.throwIfAborted();
         const live = current();
-        if (!live || live.taskId !== binding.taskId || live.root !== binding.root || live.threadId !== binding.threadId ||
+        if (Date.now() >= expiresAt || !live || live.taskId !== binding.taskId || live.root !== binding.root || live.threadId !== binding.threadId ||
             live.turnId !== binding.turnId || live.generation !== binding.generation || live.revision !== binding.revision ||
             digest(saved.action) !== saved.canonicalParamsDigest) throw expired();
       }
-      check();
-      return execute(saved.action, { ...binding }, check);
+      try {
+        check();
+        return await execute(saved.action, { ...binding }, check, run.signal);
+      } finally {
+        clearTimeout(deadline);
+        if (execution === run) execution = undefined;
+      }
     },
   };
 }

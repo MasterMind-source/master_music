@@ -1,5 +1,5 @@
 import type { BackingPreviewOptions, VocalCaptureFinishedTake, VocalTakeCommitRequest, ProjectVersion, VersionPage, VersionRestore } from "./desktop-types.ts";
-import type { StyleGuidance, StyleRequest } from "./desktop-types.ts";
+import type { HostAction, HostActionResult, StyleGuidance, StyleRequest } from "./desktop-types.ts";
 import { commandPhase, plainSkeleton, styleSkeletonDraft, taskGuidance, type StyleBinding } from "./workspace-task.ts";
 import { readSongMeta } from "./preferences.ts";
 import { checkExportSpace, selectHandoffMidi, songMarkdown, stagePortableProject, type FullMaster } from "./delivery.ts";
@@ -58,7 +58,8 @@ import {
   buildFullSongContextGuidance, isWorkspaceRelativePath, type CapabilityRequest,
   McpCapabilityPort, StdioMcpClient, hostArguments,
 } from "../../music_agent_core/index.ts";
-import { checkSlash } from "./host-action-bridge.ts";
+import { checkSlash, type HostActionBinding, type HostActionExecutor } from "./host-action-bridge.ts";
+import { redactSecretsAndHostPaths } from "../../music_agent_core/packages/runtime-core/src/security.ts";
 import { createDesktopChat, refineWithAgent, type ManualEditCursor, type ManualEditSync } from "./chat-service.ts";
 import { emptyHistory, freezeAssetSummary, readJson, reconcileTurnSnapshots, repairHistory, writeJsonAtomic, type ChatConfig, type ChatHistory, type PendingEdits } from "./context-manager.ts";
 import type { EditorSelection, LockScopeInput, ManualEdit, ProjectResultSnapshot, TurnOutcome, VelocityEditResult } from "./sync-types.ts";
@@ -602,6 +603,7 @@ async function openProject(root: string, resources: string, runtime: string, own
   type RestylePlan = { styleId: string; options: Record<string, unknown>; skeleton?: ReturnType<typeof recipeSkeletonSchema.parse> };
   const guidance = taskGuidance<{ plan: RestylePlan } | { grant: ReferenceSkillGrant }>();
   const rearrangement = new AsyncLocalStorage<{ binding: StyleBinding; signal: AbortSignal; protectionId?: string }>();
+  const confirmedAction = new AsyncLocalStorage<{ check: () => void; signal: AbortSignal }>();
   function styleBinding(): StyleBinding {
     return { taskId, root, generation, revision: head.project_revision };
   }
@@ -796,6 +798,8 @@ async function openProject(root: string, resources: string, runtime: string, own
     params: Record<string, unknown>,
     revision?: number,
   ) => {
+    const host = confirmedAction.getStore();
+    host?.check();
     if (!isReadOnlyMusicTool(name, params)) {
       transactions.assertProjectWrite();
       transactions.cancelVocalPreview();
@@ -842,9 +846,10 @@ async function openProject(root: string, resources: string, runtime: string, own
         revision !== undefined ? JSON.stringify([name, params, revision]) : "manual-" + ++manualSequence;
       const binding = context?.binding ?? bindOperation(taskId, generation, revision ?? head.project_revision, head.engine_revision, logicalId, threadId());
       const operation = async () => {
+        host?.check();
         if (context && generation !== binding.session_generation) throw Error("session_generation_mismatch");
         const before = head.engine_revision;
-        const response = await session.invoke(name, binding.operation_id, params, revision, context?.signal);
+        const response = await session.invoke(name, binding.operation_id, params, revision, context?.signal ?? host?.signal);
         if (name === "music_project" && params.action === "checkpoint_restore")
           await recordRestoredBaseline(response, params.checkpoint_id);
         const returnsEditHistory = name === "music_arrange" && (params.action === "import_audio" || params.action === "desktop_edit") ||
@@ -1019,6 +1024,9 @@ async function openProject(root: string, resources: string, runtime: string, own
       resumedSummary: s,
       invoke: (tool, operation, input, signal) =>
         runProject(async () => {
+          const host = confirmedAction.getStore();
+          host?.check();
+          signal ??= host?.signal;
           const cancelled = { operation_id: operation, operationId: operation, status: "rejected" as const,
             error_code: "command_cancelled", summary: "引导已取消" };
           if (signal?.aborted) return cancelled;
@@ -1032,8 +1040,10 @@ async function openProject(root: string, resources: string, runtime: string, own
             // This queue owns the project until the in-place command and its readback finish.
             if (!confirmed) throw Error("desktop_skeleton_confirmation_required");
             const check = () => {
+              host?.check();
               confirmed.signal.throwIfAborted();
               if (input.skeleton_confirmed !== true || !input.source_skeleton ||
+                  (host && input.allow_lead_swing === true) ||
                   input.expected_revision !== head.project_revision ||
                   (confirmed.binding.generation !== generation || confirmed.binding.revision !== head.project_revision))
                 throw Error("工程已更新，请重新确认骨架。");
@@ -1043,6 +1053,7 @@ async function openProject(root: string, resources: string, runtime: string, own
             check();
             await flushTurn();
             if (signal?.aborted) return cancelled;
+            check();
             const saved = await captureVersion("protection", head.project_revision, "重编前保护版本");
             confirmed.protectionId = saved.checkpoint_id;
             if (signal?.aborted) return cancelled;
@@ -1052,6 +1063,7 @@ async function openProject(root: string, resources: string, runtime: string, own
           if (signal?.aborted) return cancelled;
           await transactions.beforeManualWrite();
           if (signal?.aborted) return cancelled;
+          host?.check();
           const before = head.engine_revision;
           const response = await session.invoke(tool, operation, input, restyle ? head.project_revision : undefined, signal);
           if (writesProject && head.engine_revision > before && response.status === "succeeded" &&
@@ -2804,9 +2816,13 @@ async function openProject(root: string, resources: string, runtime: string, own
     const name = randomUUID() + ext;
     await mkdir(join(root, "references"), { recursive: true, mode: 0o700 });
     await checkOutboundAudioFile(file);
+    confirmedAction.getStore()?.check();
     const target = join(root, "references", name);
     await copyFile(file, target, constants.COPYFILE_EXCL);
-    try { await checkOutboundAudioFile(target); }
+    try {
+      await checkOutboundAudioFile(target);
+      confirmedAction.getStore()?.check();
+    }
     catch (error) {
       await rm(target, { force: true });
       throw error;
@@ -3344,6 +3360,27 @@ async function openProject(root: string, resources: string, runtime: string, own
     return { ...draft, ...(listeningNote?.trim() ? { listeningNote: listeningNote.trim() } : {}) };
   }
 
+  async function restyleSkeleton(supplied?: unknown) {
+    const blueprint = (await checkpoints.arrangement(nativeSession))?.blueprint;
+    const parsed = recipeSkeletonSchema.safeParse(supplied ?? (blueprint && {
+      key: blueprint.key,
+      sections: blueprint.sections.map(({ id, name, start_bar, end_bar, harmony_progression }) =>
+        ({ section_id: id ?? name, start_bar, end_bar, chords: harmony_progression })),
+    }));
+    return parsed.success ? parsed.data : undefined;
+  }
+
+  async function applyRestyle(plan: RestylePlan & { skeleton: NonNullable<RestylePlan["skeleton"]> },
+    binding: StyleBinding, signal: AbortSignal) {
+    const context: NonNullable<ReturnType<typeof rearrangement.getStore>> = { binding, signal };
+    const input = { ...plan.options, source_skeleton: plan.skeleton, skeleton_confirmed: true, allow_lead_swing: false };
+    const result = await rearrangement.run(context, () => workbench!.executeRestyle(
+      plan.styleId + " " + JSON.stringify(input), {}, signal));
+    const protectionId = context.protectionId;
+    const recovery = protectionId ? "\n重编前保护版本 " + protectionId + "，可在版本历史中试听和恢复。" : "";
+    return { result, protectionId, message: result.message + recovery };
+  }
+
   async function styleCommand(request: Exclude<StyleRequest, { action: "cancel" }>, signal: AbortSignal):
     Promise<StyleGuidance & { commandStatus?: string }> {
     signal.throwIfAborted();
@@ -3373,13 +3410,8 @@ async function openProject(root: string, resources: string, runtime: string, own
     if (request.action === "confirm") {
       const selected = guidance.take(binding, request.token);
       if (!("plan" in selected) || !selected.plan.skeleton) throw Error("请先核对原曲骨架。");
-      const { styleId, skeleton, options } = selected.plan;
-      const context: { binding: StyleBinding; signal: AbortSignal; protectionId?: string } = { binding, signal };
-      const result = await rearrangement.run(context, () => workbench!.executeRestyle("style=" + styleId,
-        { ...options, source_skeleton: skeleton, skeleton_confirmed: true, allow_lead_swing: false }, signal));
-      const phase = commandPhase(result);
-      const recovery = context.protectionId ? "\n重编前保护版本 " + context.protectionId + "，可在版本历史中试听和恢复。" : "";
-      return { ...reply("restyle", phase, result.message + recovery), commandStatus: result.status, protectionId: context.protectionId };
+      const { result, message, protectionId } = await applyRestyle({ ...selected.plan, skeleton: selected.plan.skeleton }, binding, signal);
+      return { ...reply("restyle", commandPhase(result), message), commandStatus: result.status, protectionId };
     }
     let plan: RestylePlan;
     if (request.action === "skeleton") {
@@ -3426,13 +3458,7 @@ async function openProject(root: string, resources: string, runtime: string, own
       const phase = commandPhase(result);
       if (phase !== "skeleton" || !result.data.styleId)
         return { ...reply("restyle", phase, result.message), commandStatus: result.status };
-      const blueprint = (await checkpoints.arrangement(nativeSession))?.blueprint;
-      const source = options.source_skeleton ?? (blueprint && {
-        key: blueprint.key, sections: blueprint.sections.map(({ id, name, start_bar, end_bar, harmony_progression }) =>
-          ({ section_id: id ?? name, start_bar, end_bar, chords: harmony_progression })),
-      });
-      const parsed = recipeSkeletonSchema.safeParse(source);
-      plan = { styleId: result.data.styleId, options, skeleton: parsed.success ? parsed.data : undefined };
+      plan = { styleId: result.data.styleId, options, skeleton: await restyleSkeleton(options.source_skeleton) };
     }
     const state = await summary() as Summary;
     check();
@@ -3497,6 +3523,166 @@ async function openProject(root: string, resources: string, runtime: string, own
     });
     writes = result.then(() => {}, () => {});
     return result;
+  }
+
+  const needsHostInput = (code: string, message: string, ...missingFields: string[]): HostActionResult =>
+    ({ status: "needs_input", code, message, missingFields });
+  const libraryLabel = (value: unknown) => String(redactSecretsAndHostPaths(String(value ?? ""))).slice(0, 160);
+
+  async function hostStyle(action: Extract<HostAction, { kind: "style" }>) {
+    const { params } = action;
+    switch (params.operation) {
+      case "list": {
+        const { styles } = await call("music_style", { action: "list" });
+        return styles.map((style: { style_id: string; name: string }) =>
+          libraryLabel(style.style_id) + " · " + libraryLabel(style.name)).join("\n") || "曲风库为空。";
+      }
+      case "get": {
+        const { profile } = await call("music_style", { action: "get", style_id: params.id });
+        return libraryLabel(profile.style_id) + " · " + libraryLabel(profile.name) + " · " + profile.default_bpm + " BPM";
+      }
+      case "blueprint": {
+        const { blueprint } = await call("music_style", { action: "blueprint", style_id: params.id });
+        return [libraryLabel(blueprint.key) + " · " + blueprint.bpm + " BPM", ...blueprint.sections.map(
+          (section: { name: string; start_bar: number; end_bar: number; harmony_progression: string[] }) =>
+            libraryLabel(section.name) + "（" + (section.start_bar + 1) + "–" + section.end_bar + "） " +
+            section.harmony_progression.map(libraryLabel).join(" "))].join("\n");
+      }
+      case "arranger_list": {
+        const { arrangers } = await call("music_style", { action: "arranger_list" });
+        return arrangers.map((entry: { arranger_id: string; name: string }) =>
+          libraryLabel(entry.arranger_id) + " · " + libraryLabel(entry.name)).join("\n") || "编曲库为空。";
+      }
+      case "arranger_get": {
+        const { arranger } = await call("music_style", { action: "arranger_get", arranger_id: params.id });
+        return [libraryLabel(arranger.arranger_id) + " · " + libraryLabel(arranger.name),
+          "曲风 " + arranger.supported_styles.map(libraryLabel).join("、"),
+          "曲式 " + arranger.supported_forms.map(libraryLabel).join("、")].join("\n");
+      }
+    }
+  }
+
+  async function hostRestyle(params: Extract<HostAction, { kind: "restyle" }>["params"],
+    binding: HostActionBinding, check: () => void, signal: AbortSignal): Promise<HostActionResult> {
+    const { styleId, arrangerId, formId } = params;
+    const options = { arranger_id: arrangerId, form_id: formId };
+    const state = await summary() as Summary;
+    check();
+    const tracks = state.tracks.filter(track => track.kind === "midi");
+    const bars = projectBars({ timeline: state.timeline, tracks });
+    if (!bars || tracks.length < 2 || !tracks.some(track => track.note_count > 0))
+      return needsHostInput("restyle_midi_required", "请先准备含主旋律音符和伴奏轨的 MIDI 工程。", "source_skeleton");
+    const skeleton = await restyleSkeleton();
+    check();
+    if (!skeleton || skeleton.sections.at(-1)!.end_bar < bars)
+      return needsHostInput("confirmed_skeleton_required",
+        "缺少覆盖原曲的完整骨架。请在「保留旋律换风格」中核对调性和段落，并为每小节填写一个和弦。", "source_skeleton");
+    const { result, message, protectionId } = await applyRestyle({ styleId, options, skeleton }, binding, signal);
+    signal.throwIfAborted();
+    return { status: result.status, code: result.code, message, protectionId, missingFields: result.data.missingFields };
+  }
+
+  async function hostReadReference(pickReference: () => Promise<string | undefined>, check: () => void,
+    signal: AbortSignal, transcribe: boolean, assetId?: string): Promise<HostActionResult> {
+    let source: ReferenceSource | undefined;
+    if (assetId) {
+      const current = referenceReading;
+      source = current && [current.summary.reference_id, current.summary.bundle?.bundle_id, current.preview?.id].includes(assetId)
+        ? current : await loadSavedReference(assetId).catch(error => {
+          if (error?.message === "reference_bundle_not_found") return undefined;
+          throw error;
+        });
+      check();
+      if (!source) return needsHostInput("reference_asset_required", "找不到所选参考。请核对素材标识，或重新选档。", "assetId");
+      if (source.summary.bundle?.validity === "invalidated")
+        return needsHostInput("reference_asset_invalidated", "所选参考已失效，请重新选档。", "assetId");
+    }
+    if (!source || source.summary.source_type !== "midi" &&
+        (!source.fileName || await realpath(join(root, "references", source.fileName)).catch(error => {
+          if (error?.code === "ENOENT") return undefined;
+          throw error;
+        }) === undefined)) {
+      check();
+      const file = await pickReference();
+      check();
+      if (!file) return { status: "cancelled", message: "已取消选择参考素材。" };
+      await api.readReference(file);
+      check();
+      source = referenceReading!;
+    }
+    const reading = source.summary;
+    if (transcribe && reading.source_type !== "midi" && !source.preview) {
+      check();
+      referenceReading = source;
+      const draft = await api.extractReference(reading.reading_key, {}, undefined, signal);
+      check();
+      return { status: "succeeded", asset: { previewId: draft.preview_id }, message:
+        "已生成扒谱和曲风提取预览 " + draft.preview_id + " · " + (draft.provider ?? "本地分析") +
+        " · " + draft.usable_bars + " 小节可用，请试听核对后确认保存。" };
+    }
+    if (source.preview) return { status: "succeeded", asset: { previewId: source.preview.id },
+      message: reading.source_type === "midi" ? "已读取 MIDI 谱面，可核对参考素材后保存。"
+        : "已读取扒谱和曲风提取预览，请试听核对后确认保存。" };
+    if (reading.bundle) return { status: "succeeded", asset: { bundleId: reading.bundle.bundle_id },
+      message: "已读取保存的 MIDI 参考谱面。" };
+    return { status: "succeeded", asset: { referenceId: reading.reference_id },
+      message: "已读取参考音频，可用素材标识 " + reading.reference_id + " 提取扒谱与曲风预览。" };
+  }
+
+  async function executeHostAction(...[action, binding, check, signal, pickReference]:
+    [...Parameters<HostActionExecutor>, () => Promise<string | undefined>]): Promise<HostActionResult> {
+    return threadContext.run(binding.threadId, () => projectWrite(binding.threadId, () =>
+      confirmedAction.run({ check, signal }, async (): Promise<HostActionResult> => {
+        check();
+        if (action.kind === "style") return { status: "succeeded", message: await hostStyle(action) };
+        if (action.kind === "blend") {
+          const [style_a, style_b, ...remaining] = action.params.styleIds;
+          if (remaining.length) return needsHostInput("blend_pair_required", "请先选择两种曲风进行融合。", "styleIds");
+          const new_style_id = "blend-" + randomUUID();
+          const { profile } = await call("music_style", { action: "blend", style_a, style_b, new_style_id, save: true });
+          return { status: "succeeded", message: "已保存融合曲风 " + profile.style_id + " · " + libraryLabel(profile.name) };
+        }
+        if (action.kind === "restyle") return hostRestyle(action.params, binding, check, signal);
+        if (action.kind === "reference") {
+          const { params } = action;
+          switch (params.operation) {
+            case "pick":
+              return hostReadReference(pickReference, check, signal, false);
+            case "list": {
+              const bundles = await listReferenceBundles();
+              return { status: "succeeded", message: bundles.map(bundle => libraryLabel(bundle.bundle_id) + " · " +
+                libraryLabel(bundle.name) + (bundle.validity === "invalidated" ? "（已失效）" : "")).join("\n") || "暂无已保存的参考素材。" };
+            }
+            case "get": {
+              if (/^[a-f0-9]{64}$/u.test(params.assetId)) {
+                const { bundle } = await call("music_style", { action: "get_reference_bundle", preview_id: params.assetId }) as {
+                  bundle: ReferenceBundle;
+                };
+                const summary = "style" in bundle ? summarizeReferenceBundle(bundle) : midiReferenceSource(bundle).summary.bundle!;
+                return { status: "succeeded", asset: { previewId: params.assetId },
+                  message: "参考预览 " + params.assetId + " · " + summary.bars + " 小节，请试听核对。" };
+              }
+              const { summary } = await loadSavedReference(params.assetId);
+              return { status: "succeeded", asset: { bundleId: params.assetId },
+                message: libraryLabel(summary.name) + " · " + params.assetId + " · " +
+                  (summary.bundle?.validity === "invalidated" ? "已失效" : summary.bundle?.bars + " 小节") };
+            }
+            case "save": {
+              if (referenceReading?.preview?.id !== params.assetId)
+                return needsHostInput("reference_preview_required", "当前参考预览已变更，请重新提取并核对。", "previewId");
+              try {
+                const bundleId = await api.saveReference(params.assetId, false, signal);
+                return { status: "succeeded", asset: { bundleId }, message: "已保存参考素材 " + bundleId + "。" };
+              } catch (error) {
+                if ((error as Error).message !== "low_confidence_reference_requires_review") throw error;
+                return needsHostInput("low_confidence_reference_requires_review", "请试听并在参考曲面板核对低置信度预览。", "review");
+              }
+            }
+          }
+        }
+        if (action.kind === "transcribe") return hostReadReference(pickReference, check, signal, true, action.params.assetId);
+        throw Error("此操作尚未接入，请使用工作台。");
+      })));
   }
 
   const api = {
@@ -3774,17 +3960,29 @@ async function openProject(root: string, resources: string, runtime: string, own
     cancelExports,
     reference,
     async readReference(file: string): Promise<ReferenceReading> {
+      const host = confirmedAction.getStore();
+      host?.check();
       if (/\.midi?$/i.test(file)) {
         const staged = await midiStaging.stageFile(file);
         try {
-          const result = await workbench!.previewMidiReference({ ...staged, name: basename(file).slice(0, 160) });
+          host?.check();
+          const result = await workbench!.previewMidiReference({ ...staged, name: basename(file).slice(0, 160) }, host?.signal);
+          host?.check();
+          if (result.bundle.manifest.source_sha256 !== staged.source_sha256) throw Error("reference_source_hash_mismatch");
           referenceReading = midiReferenceSource(result.bundle, result.preview_id);
           return referenceReading.summary;
         } finally { await midiStaging.discard(staged); }
       }
       const ref = await reference(file);
       const name = basename(file, extname(file)).replace(/[\p{Cc}\p{Cf}]/gu, " ").trim().slice(0, 72) || "参考音频";
-      referenceReading = await readReferenceSource(ref, name);
+      try {
+        const source = await readReferenceSource(ref, name);
+        host?.check();
+        referenceReading = source;
+      } catch (error) {
+        if (host) await rm(join(root, "references", basename(ref)), { force: true });
+        throw error;
+      }
       return referenceReading.summary;
     },
     async currentReference() {
@@ -3979,6 +4177,7 @@ async function openProject(root: string, resources: string, runtime: string, own
             preview_id: string; bundle: AudioReferenceBundle; amt_device?: "cpu" | "cuda"; loaded_trusted_weights?: Record<string, string>;
           };
         active.throwIfAborted();
+        if (bundle.manifest.source_sha256 !== source.sha256) throw Error("reference_source_hash_mismatch");
         loadedAmt = { device: amt_device, weights: loaded_trusted_weights ?? {} };
         const analysis = summarizeReferenceBundle(bundle);
         source.summary.calibration = analysis.calibration;
@@ -3990,13 +4189,14 @@ async function openProject(root: string, resources: string, runtime: string, own
         referenceJob = undefined;
       }
     },
-    async saveReference(preview: string, allowLowConfidence: boolean) {
+    async saveReference(preview: string, allowLowConfidence: boolean, signal?: AbortSignal) {
       const source = referenceReading;
       if (source?.preview?.id !== preview) throw Error("参考预览已变更，请重新提取并核对");
       if (!source.preview.savable) throw Error("参考曲缺少可用的旋律或和弦，请校准后重新提取");
       // Publish the locator before the bundle so a failed pointer update still permits full recovery.
       await saveSourceAssociation(source.preview.bundleId, source);
-      const bundleId = await workbench!.saveReferencePreview(preview, allowLowConfidence);
+      confirmedAction.getStore()?.check();
+      const bundleId = await workbench!.saveReferencePreview(preview, allowLowConfidence, undefined, signal);
       if (referenceReading === source) {
         const saved = await loadSavedReference(bundleId).catch(() => undefined);
         if (referenceReading === source) referenceReading = saved;
@@ -4414,6 +4614,7 @@ async function openProject(root: string, resources: string, runtime: string, own
 
   return {
     ...scopedApi(),
+    executeHostAction,
     // Main-only. Never send the directory or session generation to the renderer.
     hostActionBinding() {
       const chat = chats.get(activeThreadId);

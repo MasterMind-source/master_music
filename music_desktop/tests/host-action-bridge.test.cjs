@@ -1,13 +1,17 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { randomUUID } = require("node:crypto");
+const { createHash, randomUUID } = require("node:crypto");
 const { EventEmitter } = require("node:events");
+const { readFileSync } = require("node:fs");
+const { mkdir, readFile, readdir, writeFile, rm } = require("node:fs/promises");
 const path = require("node:path");
-const { pathToFileURL } = require("node:url");
+const { fileURLToPath, pathToFileURL } = require("node:url");
 const Module = require("node:module");
+const ts = require("typescript");
 const tempDirectory = require("./fixtures/temp-directory.cjs");
+const { referenceChords } = require("./fixtures/reference-audio.cjs");
 const { answer, invokeTool, listenModel, wireText } = require("./fixtures/model-response.cjs");
-const { finalHostAction, createHostActionBridge, checkSlash } = require("../dist/host-action-bridge");
+const { finalHostAction, createHostActionBridge, checkSlash } = require("../src/host-action-bridge.ts");
 const runtime = path.resolve(__dirname, "../build/runtime");
 
 const action = { kind: "restyle", params: { styleId: "jazz" } };
@@ -44,6 +48,7 @@ test("workflow selectors are bounded, canonical and never accept paths or self-a
     ["reference", { operation: "pick" }], ["reference", { operation: "save", assetId: "preview-1" }],
     ["style", { operation: "blueprint", id: "pop" }], ["blend", { styleIds: ["pop", "folk"] }],
     ["transcribe", {}], ["restyle", { styleId: "pop" }], ["optimizeMix", { targetTrackIds: ["lead"] }],
+    ["restyle", { styleId: "fusion", arrangerId: "learned", formId: "compact_6part" }],
     ["vocalRetune", { regionId: "take", trackId: "lead" }],
     ["exportVocalBundle", { deliverables, vocalTrackIds: ["lead"], masterTrimDb: -1, tailSeconds: 2 }],
   ]) {
@@ -53,6 +58,7 @@ test("workflow selectors are bounded, canonical and never accept paths or self-a
   }
   for (const [kind, params] of [
     ["run", {}], ["restyle", { styleId: "../file" }], ["restyle", { styleId: "jazz", skeleton_confirmed: true }],
+    ["restyle", { styleId: "fusion", arrangerId: "C:\\arbitrary" }], ["transcribe", { assetId: "/tmp/hook.wav" }],
     ["optimizeMix", { mixOnly: false }], ["vocalRetune", { trackId: "x" }], ["blend", { styleIds: ["a", "a"] }],
     ["exportVocalBundle", { deliverables, vocalTrackIds: [] }],
     ["exportVocalBundle", { deliverables: ["master", "master"], vocalTrackIds: [] }],
@@ -96,7 +102,7 @@ test("one-shot host binding survives no override, duplicate confirmation, failur
 test("switch, turn replacement, reconnect, revision drift, cancel and expiry permanently revoke tokens", async t => {
   const bridge = createHostActionBridge();
   const confirm = (token, live = binding) => bridge.confirm(token, () => live, () => assert.fail("stale execution"));
-  for (const delta of [{ taskId: "q" }, { threadId: "u" }, { turnId: "new" }, { generation: "new" }, { revision: 4 }]) {
+  for (const delta of [{ taskId: "q" }, { root: "/q" }, { threadId: "u" }, { turnId: "new" }, { generation: "new" }, { revision: 4 }]) {
     const { token } = bridge.issue(binding, proposal);
     await assert.rejects(confirm(token, { ...binding, ...delta }), /过期/);
     await assert.rejects(confirm(token), /过期/);
@@ -112,6 +118,21 @@ test("switch, turn replacement, reconnect, revision drift, cancel and expiry per
   await assert.rejects(confirm(card.token), /过期/);
 });
 
+test("the deadline is checked again after a confirmed action has waited", async t => {
+  const bridge = createHostActionBridge();
+  const card = bridge.issue(binding, proposal);
+  let resume;
+  const work = bridge.confirm(card.token, () => binding, async (_, __, check) => {
+    await new Promise(resolve => { resume = resolve; });
+    check();
+    assert.fail("expired action dispatched");
+  });
+  t.mock.method(Date, "now", () => card.expiresAt);
+  resume();
+  await assert.rejects(work, /过期/);
+  await assert.rejects(bridge.confirm(card.token, () => binding, () => assert.fail("replayed action")), /过期/);
+});
+
 async function model(t, steps, reply = "已核对") {
   const requests = [];
   const baseUrl = await listenModel(t, async (req, res) => {
@@ -121,7 +142,7 @@ async function model(t, steps, reply = "已核对") {
     const step = steps[requests.length];
     requests.push(request);
     if (step) invokeTool(res, "step-" + requests.length, ...step);
-    else answer(res, reply);
+    else answer(res, typeof reply === "function" ? reply() : reply);
   });
   return { requests, config: { modelId: "test", baseUrl } };
 }
@@ -186,6 +207,20 @@ test("advice allows queries, denies writes and external jobs even when core clas
   for (const receipt of receipts.slice(2)) assert.match(receipt, /read_only_explanation/);
 });
 
+test("style and reference reads stay available in advice, including reference queries classified by Core", async t => {
+  const reads = [{ action: "list" }, { action: "get", style_id: "pop_ballad" },
+    { action: "blueprint", style_id: "pop_ballad" }, { action: "arranger_list" },
+    { action: "arranger_get", arranger_id: "jazz_combo" }, { action: "list_reference_bundles" },
+    { action: "get_reference_bundle", bundle_id: "midi.reference_fixture" }];
+  const gated = [{ action: "blend", style_a: "pop_ballad", style_b: "jazz_swing", new_style_id: "x" },
+    { action: "save_reference_bundle", preview_id: "a".repeat(64) }];
+  for (const readOnly of [false, true]) {
+    const { calls, receipts } = await chatFixture(t, readOnly, [...reads, ...gated].map(input => ["music_style", input]));
+    assert.deepEqual(calls.map(([, input]) => input.action), reads.map(input => input.action));
+    for (const receipt of receipts.slice(-2)) assert.match(receipt, /confirmation_required|read_only_explanation/);
+  }
+});
+
 test("refine rejects the entire candidate batch before the first dispatch", async t => {
   const { refineWithAgent } = await import("../src/chat-service.ts");
   const root = await tempDirectory("bridge-refine-");
@@ -205,8 +240,47 @@ test("slash permissions keep safe queries available and reject self-confirming o
     assert.throws(() => checkSlash(text, true), /仅提供建议/);
 });
 
-test("trusted IPC issues only after settlement, never on replay, and revokes on navigation or cancellation", async t => {
-  const { config, requests } = await model(t, [], json);
+function loadProjectIPC(electron) {
+  // The slice builds the service bundle only. Load the current main process
+  // graph in memory so this test cannot pass against a stale dist/.
+  const source = pathToFileURL(path.resolve(__dirname, "../src") + path.sep).href;
+  const hooks = Module.registerHooks({
+    resolve(specifier, context, next) {
+      if (context.parentURL?.startsWith(source) && specifier.startsWith(".") && !specifier.endsWith(".ts")) {
+        try { return next(specifier, context); }
+        catch (error) {
+          if (!["MODULE_NOT_FOUND", "ERR_MODULE_NOT_FOUND"].includes(error.code)) throw error;
+          return next(specifier.replace(/\.js$/, "") + ".ts", context);
+        }
+      }
+      return next(specifier, context);
+    },
+    load(url, context, next) {
+      if (!url.startsWith(source) || !url.endsWith(".ts")) return next(url, context);
+      const fileName = fileURLToPath(url);
+      const { outputText } = ts.transpileModule(readFileSync(fileName, "utf8"), {
+        fileName, compilerOptions: { module: ts.ModuleKind.Node16, target: ts.ScriptTarget.ES2022, esModuleInterop: true },
+      });
+      return { format: "commonjs", source: outputText, shortCircuit: true };
+    },
+  });
+  const original = Module._load;
+  try {
+    Module._load = function (id, ...args) {
+      return id === "electron" ? electron : original.call(this, id, ...args);
+    };
+    const main = require.resolve("../src/project-ipc.ts");
+    delete require.cache[main];
+    return require(main).installProjects;
+  } finally {
+    Module._load = original;
+    hooks.deregister();
+  }
+}
+
+async function ipcFixture(t, pick = () => ({ canceled: true, filePaths: [] })) {
+  let reply = json;
+  const { config, requests } = await model(t, [], () => reply);
   const profile = await tempDirectory("bridge-ipc-");
   const ui = path.join(runtime, "index.html");
   const handlers = new Map(), cards = [];
@@ -215,18 +289,11 @@ test("trusted IPC issues only after settlement, never on replay, and revokes on 
     send(channel, payload) { if (channel === "host-action") cards.push(payload); },
   });
   const event = { sender, senderFrame: sender.mainFrame };
-  const original = Module._load;
-  let install;
-  try {
-    Module._load = function (id, ...args) {
-      if (id === "electron") return {
-        app: { getPath: () => profile }, protocol: { handle() {} },
-        ipcMain: { handle: (key, handler) => handlers.set(key, handler) },
-      };
-      return original.call(this, id, ...args);
-    };
-    install = require("../dist/project-ipc").installProjects;
-  } finally { Module._load = original; }
+  const install = loadProjectIPC({
+    app: { getPath: () => profile }, protocol: { handle() {} },
+    dialog: { showOpenDialog: async (_, options) => pick(options) },
+    ipcMain: { handle: (key, handler) => handlers.set(key, handler) },
+  });
   const close = install(() => ({ webContents: sender, isDestroyed: () => false }), ui);
   t.after(async () => { await close(); await tempDirectory.remove(profile); });
   const id = randomUUID();
@@ -235,6 +302,18 @@ test("trusted IPC issues only after settlement, never on replay, and revokes on 
   const ask = (turnId = randomUUID(), readOnly = false) => call("chat", "核对当前工程", undefined, turnId, undefined, readOnly);
   await call("providerSave", { ...config, id: "fixture", name: "local", protocol: "openai-completions" });
   await call("providerActivate", "fixture");
+  async function propose(kind, params) {
+    reply = encode({ kind, params });
+    const count = cards.length;
+    assert.equal(await ask(), reply);
+    assert.equal(cards.length, count + 1);
+    return cards.at(-1).token;
+  }
+  return { profile, root: path.join(profile, "tasks", id), call, ask, propose, confirm, handlers, cards, event, id, sender, requests };
+}
+
+test("trusted IPC issues only after settlement, never on replay, and revokes on navigation or cancellation", async t => {
+  const { call, ask, confirm, handlers, cards, event, id, sender, requests } = await ipcFixture(t);
   const turnId = randomUUID();
   assert.equal(await ask(turnId), json);
   assert.equal(cards.length, 1);
@@ -251,7 +330,7 @@ test("trusted IPC issues only after settlement, never on replay, and revokes on 
     assert.throws(() => handlers.get(channel)({ ...event, senderFrame: {} }, token), /无效/);
   await assert.rejects(confirm({ token }), /无效/);
   await assert.rejects(confirm(token, { styleId: "other" }), /无效/);
-  await assert.rejects(confirm(token), /尚未接入/);
+  assert.equal((await confirm(token)).code, "restyle_midi_required");
   await assert.rejects(confirm(token), /过期/);
   await ask(turnId);
   assert.equal(requests.length, 1);
@@ -286,4 +365,197 @@ test("trusted IPC issues only after settlement, never on replay, and revokes on 
   await assert.rejects(call("command", "/export wav"), /confirmation/);
   await assert.rejects(call("command", { action: "start", kind: "transcribe", text: "last out=test.mid" }), /confirmation/);
   await assert.rejects(call("command", "/read fix last bpm=110", true), /仅提供建议/);
+});
+
+test("confirmed style queries, blueprint and fusion reach the library through trusted IPC", async t => {
+  const { propose, confirm, call } = await ipcFixture(t, () => assert.fail("style must not open a picker"));
+  const run = async (kind, params) => confirm(await propose(kind, params));
+  const before = (await call("summary")).revision;
+  for (const [operation, id, pattern] of [
+    ["list", undefined, /pop_ballad/], ["get", "pop_ballad", /pop_ballad.*BPM/],
+    ["blueprint", "pop_ballad", /BPM[\s\S]+（1–/], ["arranger_list", undefined, /jazz_combo/],
+    ["arranger_get", "jazz_combo", /jazz_combo[\s\S]+曲式/],
+  ]) {
+    const result = await run("style", { operation, id });
+    assert.equal(result.status, "succeeded");
+    assert.match(result.message, pattern);
+  }
+  const token = await propose("blend", { styleIds: ["pop_ballad", "jazz_swing"] });
+  const fused = await confirm(token);
+  assert.equal(fused.status, "succeeded");
+  const id = fused.message.match(/blend-[a-f0-9-]+/)[0];
+  assert.match((await run("style", { operation: "get", id })).message, new RegExp(id));
+  await assert.rejects(confirm(token), /过期/);
+  assert.equal((await call("summary")).revision, before);
+  assert.equal((await run("blend", { styleIds: ["pop_ballad", "jazz_swing", "lofi"] })).status, "needs_input");
+});
+
+test("native reference picker reads MIDI staging, verifies SHA, saves a confirmed preview and preserves the separate skill grant", async t => {
+  const midi = Buffer.from("4d546864000000060000000101e04d54726b0000000d00903c648360803c0000ff2f00", "hex");
+  let file, picks = 0;
+  const { profile, root, propose, confirm, call, requests } = await ipcFixture(t, options => {
+    picks++;
+    assert.deepEqual(options.properties, ["openFile"]);
+    assert.ok(options.filters[0].extensions.includes("midi"));
+    return { canceled: false, filePaths: [file] };
+  });
+  file = path.join(profile, "本地 MIDI.mid");
+  await writeFile(file, midi);
+  const run = async (kind, params) => confirm(await propose(kind, params));
+  assert.match((await run("reference", { operation: "list" })).message, /暂无/);
+  const token = await propose("transcribe", {});
+  assert.equal(picks, 0);
+  await assert.rejects(confirm(token, { file }), /无效/);
+  const preview = await confirm(token);
+  assert.match(preview.message, /MIDI/);
+  assert.equal(picks, 1);
+  assert.match(preview.asset.previewId, /^[a-f0-9]{64}$/);
+  assert.equal((await call("currentReference")).reading_key.split(":")[0], createHash("sha256").update(midi).digest("hex"));
+  assert.ok(!(await readdir(root, { recursive: true })).some(name => name.endsWith(".mid")));
+  assert.deepEqual((await run("reference", { operation: "get", assetId: preview.asset.previewId })).asset, preview.asset);
+  assert.equal((await run("reference", { operation: "save", assetId: "a".repeat(64) })).status, "needs_input");
+  const saved = await run("reference", { operation: "save", assetId: preview.asset.previewId });
+  assert.match(saved.asset.bundleId, /^midi\./);
+  const library = JSON.parse(await readFile(path.join(root, "references", "library.json"), "utf8"));
+  assert.equal(library.bundles[0].manifest.source_sha256, createHash("sha256").update(midi).digest("hex"));
+  assert.match((await run("reference", { operation: "list" })).message, new RegExp(saved.asset.bundleId));
+  assert.deepEqual((await run("reference", { operation: "get", assetId: saved.asset.bundleId })).asset, saved.asset);
+  assert.deepEqual((await run("transcribe", { assetId: saved.asset.bundleId })).asset, saved.asset);
+  assert.equal(picks, 1);
+  assert.deepEqual((await call("currentReference")).bundle.bundle_id, saved.asset.bundleId);
+  const grant = await call("command", { action: "useReference", asset: saved.asset });
+  const withGrant = () => call("chat", "使用 $" + grant.skillId + " 核对素材", undefined, randomUUID(),
+    undefined, false, { referenceAction: grant.token });
+  assert.equal(typeof await withGrant(), "string");
+  const previous = requests.length;
+  const reuse = await withGrant();
+  assert.equal(typeof reuse, "object");
+  assert.equal(requests.length, previous);
+  assert.ok(!JSON.stringify(requests).includes(file));
+  assert.ok(!JSON.stringify(requests).includes(grant.token));
+});
+
+test("audio read hands a pinned reference to transcription, and missing media reopens the picker", async t => {
+  let file, picks = 0;
+  const { profile, root, propose, confirm, call, requests } = await ipcFixture(t, () => {
+    picks++;
+    return file ? { canceled: false, filePaths: [file] } : { canceled: true, filePaths: [] };
+  });
+  const run = async (kind, params) => confirm(await propose(kind, params));
+  file = path.join(profile, "私有参考音频.wav");
+  const bytes = referenceChords();
+  await writeFile(file, bytes);
+  const picked = await run("reference", { operation: "pick" });
+  assert.equal(picked.status, "succeeded");
+  const reading = await call("currentReference");
+  assert.equal(picked.asset.referenceId, reading.reference_id);
+  assert.equal(reading.reading_key.split(":")[0], createHash("sha256").update(bytes).digest("hex"));
+  assert.equal((await run("transcribe", { assetId: "missing.reference" })).status, "needs_input");
+  const transcribed = await run("transcribe", { assetId: picked.asset.referenceId });
+  assert.equal(transcribed.status, "succeeded");
+  assert.match(transcribed.message, /扒谱和曲风提取预览/);
+  assert.equal(transcribed.asset.previewId, (await call("currentReference")).preview.preview_id);
+  assert.equal(picks, 1);
+  await rm(path.join(root, "references", reading.reference_id + ".wav"));
+  const privateFile = file;
+  file = undefined;
+  const cancelled = await run("transcribe", { assetId: picked.asset.referenceId });
+  assert.equal(cancelled.status, "cancelled");
+  assert.equal(picks, 2);
+  assert.ok(!JSON.stringify(requests).includes(privateFile));
+  assert.ok(!JSON.stringify(requests).includes("ref://workspace_refs/"));
+});
+
+test("navigation while the picker is open invalidates confirmation before any file read", async t => {
+  let release, pickerOpened;
+  const opened = new Promise(resolve => { pickerOpened = resolve; });
+  const { root, propose, confirm, call } = await ipcFixture(t, () => {
+    pickerOpened();
+    return new Promise(resolve => { release = resolve; });
+  });
+  const token = await propose("transcribe", {});
+  const execution = confirm(token);
+  await opened;
+  const switched = call("createThread", "另一个线程");
+  release({ canceled: false, filePaths: [path.join(root, "never-read.mid")] });
+  await assert.rejects(execution, /过期/);
+  await switched;
+  await assert.rejects(confirm(token), /过期/);
+  assert.equal(await call("currentReference"), null);
+});
+
+test("restyle checks the stored skeleton, uses the five-layer resolver and protects the locked lead", async t => {
+  const { root, call, propose, confirm } = await ipcFixture(t, () => assert.fail("restyle must not open a picker"));
+  const run = async (kind, params) => confirm(await propose(kind, params));
+  const runRestyle = styleId => run("restyle", { styleId });
+  const lead = (await call("add", "Lead melody", "gm.piano")).tracks[0].track_id;
+  const withBass = await call("add", "Bass", "gm.acoustic_bass");
+  const bass = withBass.tracks.find(track => track.track_id !== lead).track_id;
+  const withLead = await call("note", lead, 67, 0.4, 0.75, 108, withBass.revision);
+  await call("note", bass, 43, 0, 1, 76, withLead.revision);
+  const score = path.join(root, (await readdir(root, { recursive: true })).find(name => path.basename(name) === "project.mproj.json"));
+  const readScore = async (file = score) => JSON.parse(await readFile(file, "utf8"));
+  const before = await readScore();
+  const initial = await runRestyle("jazz_swing");
+  assert.equal(initial.status, "needs_input");
+  assert.equal(initial.code, "confirmed_skeleton_required");
+  assert.deepEqual(initial.missingFields, ["source_skeleton"]);
+  assert.ok(!initial.protectionId);
+  const checkpoint = path.join(root, "checkpoints", before.session_id);
+  await mkdir(checkpoint, { recursive: true });
+  const blueprint = { key: "C", sections: [{ id: "verse", name: "Verse", start_bar: 0, end_bar: 2,
+    harmony_progression: ["C"] }] };
+  const seed = () => writeFile(path.join(checkpoint, "arrangement"), JSON.stringify({ blueprint }));
+  await seed();
+  assert.equal((await runRestyle("jazz_swing")).code, "confirmed_skeleton_required");
+  blueprint.sections[0].harmony_progression.push("G");
+  await seed();
+  const fused = await run("blend", { styleIds: ["pop_ballad", "jazz_swing"] });
+  const styleId = fused.message.match(/blend-[a-f0-9-]+/)[0];
+  const unmapped = await runRestyle(styleId);
+  assert.equal(unmapped.status, "needs_input");
+  assert.deepEqual(unmapped.missingFields, ["arranger_id"]);
+  assert.ok(!unmapped.protectionId);
+
+  const tier = { harmony: { mode: "block_comp" }, bass: { mode: "root_pedal" }, drums: { mode: "tacet" } };
+  const mapping = {
+    schema_version: 1, name: "Fixture arranger", description: "Reference accompaniment fixture",
+    tags: [], source: "user_saved", builtin: false, supported_styles: [styleId], supported_forms: ["compact_6part"],
+    supported_meters: [{ numerator: 4, denominator: 4 }], glue_roles: ["strings"],
+    energy_tiers: { low_max: 0.4, mid_max: 0.68 },
+    accompaniment: { low: tier, mid: tier, high: tier },
+    glue: { bed_mode: "sustained_pad", response_mode: "lyrical_counter_fill", pickup_mode: "diatonic_swell", onset_steps: [0] },
+  };
+  await mkdir(path.join(root, "arrangers"));
+  await writeFile(path.join(root, "arrangers", "library.json"), JSON.stringify({
+    schema_version: 1, arrangers: ["fixture-a", "fixture-b"].map(arranger_id => ({ ...mapping, arranger_id })),
+  }));
+  const ambiguous = await runRestyle(styleId);
+  assert.equal(ambiguous.status, "needs_input");
+  assert.equal(ambiguous.code, "restyle_mapping_ambiguous");
+  assert.deepEqual(ambiguous.missingFields, ["arranger_id"]);
+  assert.ok(!ambiguous.protectionId);
+
+  const applied = await run("restyle", { styleId, arrangerId: "fixture-a", formId: "compact_6part" });
+  assert.equal(applied.status, "succeeded", applied.message);
+  assert.equal(applied.code, "restyle_applied");
+  assert.match(applied.protectionId, /^v-/);
+  const versions = await call("listVersions");
+  assert.ok(versions.items.some(v => v.id === applied.protectionId && v.kind === "protection" && v.valid));
+  const protectedFile = path.join(path.dirname(score), ".checkpoint-" + applied.protectionId.slice(2) + ".json");
+  assert.deepEqual(await readScore(protectedFile), before);
+  const after = await readScore();
+  const track = (score, id) => score.tracks.find(item => item.track_id === id);
+  assert.deepEqual(track(after, lead).notes, track(before, lead).notes);
+  assert.deepEqual(track(after, lead).clips, track(before, lead).clips);
+  assert.notDeepEqual(track(after, bass).clips, track(before, bass).clips);
+  const { arrangement_spec } = JSON.parse(await readFile(path.join(checkpoint, "arrangement"), "utf8"));
+  assert.deepEqual(arrangement_spec.style_recipe, {
+    form_layer: { form_id: "compact_6part" },
+    harmony_layer: { style_id: styleId, reharmonize_mode: "keep" },
+    arrangement_layers: { drums_groove: "fixture-a", bass: "fixture-a", harmony_comping: "fixture-a",
+      strings_pad: "fixture-a", lead_phrasing: "inherit" },
+    instrument_layer: {},
+    mix_layer: { preset: "v32_glued" },
+  });
 });

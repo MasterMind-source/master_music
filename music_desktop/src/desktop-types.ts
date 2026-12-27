@@ -719,7 +719,7 @@ export type HostAction =
       { operation: "get" | "blueprint" | "arranger_get"; id: string } }
   | { kind: "blend"; params: { styleIds: string[] } }
   | { kind: "transcribe"; params: { assetId?: string } }
-  | { kind: "restyle"; params: { styleId: string } }
+  | { kind: "restyle"; params: { styleId: string; arrangerId?: string; formId?: string } }
   | { kind: "optimizeMix"; params: { targetTrackIds?: string[] } }
   | { kind: "vocalRetune"; params: { trackId: string; regionId: string } }
   | { kind: "exportVocalBundle"; params: VocalBundleExportRequest };
@@ -727,7 +727,15 @@ export type HostActionProposal = {
   projectId: string; threadId: string; turnId: string; revision: number;
   action: HostAction; token: string; expiresAt: number;
 };
-export type HostActionResult = { message: string; guidance?: StyleGuidance };
+export type HostActionResult = {
+  message: string;
+  status?: string;
+  code?: string;
+  missingFields?: string[];
+  guidance?: StyleGuidance;
+  asset?: ReferenceAsset | { referenceId: string };
+  protectionId?: string;
+};
 export type ChatReply = string | { paused: true; historyError?: string };
 export type Theme = "light" | "dark" | "eyecare" | "neon";
 export const songFields = {

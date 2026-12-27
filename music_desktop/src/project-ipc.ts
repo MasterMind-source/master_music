@@ -83,6 +83,7 @@ type PublishMix = (before: PreviewAudio, after: PreviewAudio) => ReturnType<Prev
 type PublishVocal = (bytes: PreviewFile) => { url: VocalCandidatePreviewResult["url"]; revoke: () => void };
 type Task = TaskOperations & {
   hostActionBinding(): HostActionBinding | undefined;
+  executeHostAction(...args: [...Parameters<HostActionExecutor>, () => Promise<string | undefined>]): ReturnType<HostActionExecutor>;
   close(): Promise<void>;
   saveForFork(): Promise<void>;
   forThread(id: string): Promise<TaskOperations>;
@@ -742,10 +743,6 @@ export function installProjects(
     visit++;
     hostActions.clear();
   }
-  // The next workflow slices supply the reference and candidate executors.
-  const executeHostAction: HostActionExecutor = async () => {
-    throw Error("此操作尚未接入，请使用工作台。");
-  };
   function editWorkspaceProject<T>(id: string, work: (store: typeof workspace) => Promise<T>) {
     const entry = sessions.get(id);
     // The project queue keeps this session resident and its writer lease held.
@@ -884,6 +881,21 @@ export function installProjects(
   function clearReferenceStems(id: string, entry: Session) {
     for (const url of entry.referenceStemUrls ?? []) media.revoke(url, id);
     entry.referenceStemUrls = undefined;
+  }
+  function clearReferenceMedia(id: string, entry: Session) {
+    clearReferenceStems(id, entry);
+    if (entry.referenceMedia) media.revoke(entry.referenceMedia, id);
+    entry.referenceMedia = undefined;
+  }
+  async function pickReference(includeMidi: boolean) {
+    const selected = await dialog.showOpenDialog(window()!, {
+      properties: ["openFile"],
+      filters: [{
+        name: includeMidi ? "参考音频或 MIDI" : "参考音频",
+        extensions: ["wav", "flac", "mp3", "ogg", "m4a", ...(includeMidi ? ["mid", "midi"] : [])],
+      }],
+    });
+    if (!selected.canceled) return selected.filePaths[0];
   }
   function acquire(id: string, requireSettled = false) {
     const existing = sessions.get(id);
@@ -1801,21 +1813,11 @@ export function installProjects(
       return exported;
     }
     if (op === "reference" || op === "readReference") {
-      const selected = await dialog.showOpenDialog(window()!, {
-        properties: ["openFile"],
-        filters: [
-          {
-            name: op === "readReference" ? "参考音频或 MIDI" : "参考音频",
-            extensions: ["wav", "flac", "mp3", "ogg", "m4a", ...(op === "readReference" ? ["mid", "midi"] : [])],
-          },
-        ],
-      });
-      if (selected.canceled) return null;
-      if (op === "reference") return task.reference(selected.filePaths[0]);
-      const reading = await task.readReference(selected.filePaths[0]);
-      clearReferenceStems(id, entry);
-      if (entry.referenceMedia) media.revoke(entry.referenceMedia, id);
-      entry.referenceMedia = undefined;
+      const selected = await pickReference(op === "readReference");
+      if (!selected) return null;
+      if (op === "reference") return task.reference(selected);
+      const reading = await task.readReference(selected);
+      clearReferenceMedia(id, entry);
       return reading;
     }
     if (
@@ -2252,7 +2254,17 @@ export function installProjects(
           deleting.has(id) || settling.has(id) || !entry || entry.busyChat ||
           leases.has(id) || mixJobs.has(id) || audioJobs.has(id)) return;
       return entry.task.hostActionBinding();
-    }, executeHostAction));
+    }, async (action, binding, check, signal) => {
+      const entry = sessions.get(id)!;
+      const result = await entry.task.executeHostAction(action, binding, check, signal, async () => {
+        const file = await pickReference(true);
+        check();
+        if (file) clearReferenceMedia(id, entry);
+        return file;
+      });
+      if (action.kind === "restyle" && result.status === "succeeded") changed(id);
+      return result;
+    }));
   });
 
   const scopedOperations = new Set([
@@ -2286,7 +2298,8 @@ export function installProjects(
       selectedProject ??= id;
     }
     if (id === selectedProject && ["chat", "command", "cancelChat", "resetChat", "reopen", "archiveThread",
-        "deleteThread", "deleteProject", "forkProject", "forkThread"].includes(op)) invalidateActions();
+        "deleteThread", "deleteProject", "forkProject", "forkThread", "readReference", "readReferenceRange",
+        "selectReferenceBundle", "extractReference", "saveReference", "cancelReferencePreview"].includes(op)) invalidateActions();
     if (op === "command" && typeof args[0] === "string") checkSlash(args[0], args[1] === true);
     const resident = sessions.get(id);
     if (op === "syncState" && scope === undefined && !args.length && resident)
