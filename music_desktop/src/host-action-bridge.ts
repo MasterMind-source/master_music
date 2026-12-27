@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { taskGuidance, type StyleBinding } from "./workspace-task.ts";
+import type { ModelPick } from "./composer-options.ts";
 import { vocalDeliverables, type HostAction, type HostActionProposal, type HostActionResult,
   type VocalBundleExportRequest, type VocalDeliverable } from "./desktop-types.ts";
 
@@ -19,7 +20,7 @@ function ids(value: unknown): value is string[] {
 export function checkedVocalBundleRequest(value: unknown): VocalBundleExportRequest {
   if (!fields(value, "deliverables", "vocalTrackIds", "masterTrimDb", "tailSeconds"))
     throw Error("无效的人声交付选项。");
-  const { deliverables, vocalTrackIds, masterTrimDb, tailSeconds } = value;
+  const { deliverables, vocalTrackIds = [], masterTrimDb, tailSeconds } = value;
   if (!Array.isArray(deliverables) || !deliverables.length || deliverables.length > vocalDeliverables.length ||
       ![...deliverables].every((name): name is VocalDeliverable => vocalDeliverables.some(form => form === name)) ||
       new Set(deliverables).size !== deliverables.length)
@@ -110,11 +111,13 @@ export type CompletedProposal = { action: HostAction; generation: string; revisi
 export type HostActionBinding = StyleBinding & { threadId: string; turnId: string };
 export type HostActionExecutor = (action: HostAction, binding: HostActionBinding, check: () => void,
   signal: AbortSignal) => Promise<HostActionResult>;
+// Main-only context for a second model call. Never retain credentials in a proposal.
+type ModelRequest = { note: string; model?: ModelPick; configGeneration: number; ptc: boolean };
 const digest = (action: HostAction) => createHash("sha256").update(JSON.stringify(action)).digest("hex");
 const expired = () => Error("提议已过期，请重新发起。");
 
 export function createHostActionBridge() {
-  const guidance = taskGuidance<{ action: HostAction; canonicalParamsDigest: string }>();
+  const guidance = taskGuidance<{ action: HostAction; canonicalParamsDigest: string; request?: ModelRequest }>();
   let active: { token: string; binding: HostActionBinding; expiresAt: number } | undefined;
   let execution: AbortController | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -139,7 +142,7 @@ export function createHostActionBridge() {
     },
     project(token: string) { return pending(token).binding.taskId; },
     dismiss(token: string) { pending(token); clear(); },
-    issue(binding: HostActionBinding, proposal: CompletedProposal): HostActionProposal {
+    issue(binding: HostActionBinding, proposal: CompletedProposal, request?: ModelRequest): HostActionProposal {
       clear();
       const action = canonicalAction(proposal.action);
       if (!action || !binding.taskId || !binding.threadId || !binding.turnId || !binding.generation ||
@@ -149,13 +152,15 @@ export function createHostActionBridge() {
       const ttl = 5 * 60_000;
       const expiresAt = Date.now() + ttl;
       active = { token, binding: { ...binding }, expiresAt };
-      guidance.set(active.binding, token, { action, canonicalParamsDigest: digest(action) });
+      guidance.set(active.binding, token, { action, canonicalParamsDigest: digest(action),
+        ...((action.kind === "optimizeMix" || action.kind === "vocalRetune") && { request: structuredClone(request) }) });
       timer = setTimeout(clear, ttl);
       timer.unref();
       const { taskId: projectId, threadId, turnId, revision } = binding;
       return { projectId, threadId, turnId, revision, token, expiresAt, action: structuredClone(action) };
     },
-    async confirm(token: string, current: () => HostActionBinding | undefined, execute: HostActionExecutor) {
+    async confirm(token: string, current: () => HostActionBinding | undefined,
+      execute: (...args: [...Parameters<HostActionExecutor>, request?: ModelRequest]) => ReturnType<HostActionExecutor>) {
       const { binding, expiresAt } = pending(token);
       // Burn before dispatch, even on a stale binding or a rejected executor.
       const saved = guidance.take(binding, token);
@@ -173,7 +178,7 @@ export function createHostActionBridge() {
       }
       try {
         check();
-        return await execute(saved.action, { ...binding }, check, run.signal);
+        return await execute(saved.action, { ...binding }, check, run.signal, saved.request);
       } finally {
         clearTimeout(deadline);
         if (execution === run) execution = undefined;

@@ -83,7 +83,8 @@ type PublishMix = (before: PreviewAudio, after: PreviewAudio) => ReturnType<Prev
 type PublishVocal = (bytes: PreviewFile) => { url: VocalCandidatePreviewResult["url"]; revoke: () => void };
 type Task = TaskOperations & {
   hostActionBinding(): HostActionBinding | undefined;
-  executeHostAction(...args: [...Parameters<HostActionExecutor>, () => Promise<string | undefined>]): ReturnType<HostActionExecutor>;
+  executeHostAction(...args: [...Parameters<HostActionExecutor>, () => Promise<string | undefined>,
+    { config: ChatConfig; note: string; publishMix: PublishMix }?]): ReturnType<HostActionExecutor>;
   close(): Promise<void>;
   saveForFork(): Promise<void>;
   forThread(id: string): Promise<TaskOperations>;
@@ -801,6 +802,10 @@ export function installProjects(
   function changed(id: string) {
     emit("tracks-changed", id, undefined);
   }
+  async function pickVocalDirectory() {
+    const choice = await dialog.showOpenDialog(window()!, { properties: ["openDirectory", "createDirectory"] });
+    return choice.canceled ? undefined : choice.filePaths[0];
+  }
   let closing = false;
   let amtSetupOwner: string | undefined;
   const exportJobs = new Map<string, { abort: AbortController; done: Promise<unknown> }>();
@@ -1274,7 +1279,10 @@ export function installProjects(
             const binding = entry.task.hostActionBinding();
             if (turn.visit === visit && selectedProject === id && binding?.taskId === id &&
                 binding.threadId === owner && binding.turnId === turn.id) {
-              const card = hostActions.issue(binding, proposal);
+              const card = hostActions.issue(binding, proposal, {
+                note: (args[0] as string).slice(0, 500), model: preferences.model,
+                configGeneration: config.configGeneration, ptc: preferences.ptc !== false,
+              });
               window()?.webContents.send("host-action", card);
             }
             return;
@@ -1757,9 +1765,8 @@ export function installProjects(
       const jobId = args[1] as string;
       const signal = exportJobs.get(id + "/" + jobId)!.abort.signal;
       if (signal.aborted) throw Error("导出已取消。");
-      const choice = await dialog.showOpenDialog(window()!, { properties: ["openDirectory", "createDirectory"] });
-      if (choice.canceled) return null;
-      return task.exportVocalBundle(request, choice.filePaths[0], signal, jobId);
+      const directory = await pickVocalDirectory();
+      return directory ? task.exportVocalBundle(request, directory, signal, jobId) : null;
     }
     if (
       op === "exportFiles" &&
@@ -2254,14 +2261,19 @@ export function installProjects(
           deleting.has(id) || settling.has(id) || !entry || entry.busyChat ||
           leases.has(id) || mixJobs.has(id) || audioJobs.has(id)) return;
       return entry.task.hostActionBinding();
-    }, async (action, binding, check, signal) => {
+    }, async (action, binding, check, signal, request) => {
       const entry = sessions.get(id)!;
-      const result = await entry.task.executeHostAction(action, binding, check, signal, async () => {
+      const config = request && { ...(await models.current(request.model)).config, ptc: request.ptc };
+      if (config && config.configGeneration !== request?.configGeneration) throw Error("模型连接已变更，请重新发起。");
+      const pick = action.kind === "exportVocalBundle" ? pickVocalDirectory : async () => {
         const file = await pickReference(true);
         check();
         if (file) clearReferenceMedia(id, entry);
         return file;
-      });
+      };
+      const result = await entry.task.executeHostAction(action, binding, check, signal, pick,
+        config && request ? { config, note: request.note, publishMix: (a, b) => media.issueMix(a, b, id) } : undefined)
+        .catch(error => reportProjectError(id, error, action.kind));
       if (action.kind === "restyle" && result.status === "succeeded") changed(id);
       return result;
     }));

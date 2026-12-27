@@ -729,6 +729,8 @@ export type HostActionProposal = {
 };
 export type HostActionResult = {
   message: string;
+  mix?: MixResult;
+  bundle?: VocalBundleExportResult;
   status?: string;
   code?: string;
   missingFields?: string[];

@@ -58,7 +58,7 @@ import {
   buildFullSongContextGuidance, isWorkspaceRelativePath, type CapabilityRequest,
   McpCapabilityPort, StdioMcpClient, hostArguments,
 } from "../../music_agent_core/index.ts";
-import { checkSlash, type HostActionBinding, type HostActionExecutor } from "./host-action-bridge.ts";
+import { checkedVocalBundleRequest, checkSlash, type HostActionBinding, type HostActionExecutor } from "./host-action-bridge.ts";
 import { redactSecretsAndHostPaths } from "../../music_agent_core/packages/runtime-core/src/security.ts";
 import { createDesktopChat, refineWithAgent, type ManualEditCursor, type ManualEditSync } from "./chat-service.ts";
 import { emptyHistory, freezeAssetSummary, readJson, reconcileTurnSnapshots, repairHistory, writeJsonAtomic, type ChatConfig, type ChatHistory, type PendingEdits } from "./context-manager.ts";
@@ -735,6 +735,10 @@ async function openProject(root: string, resources: string, runtime: string, own
     },
     changed(mixRevision) {
       if (mixRevision !== undefined) resumePoint = { revision: mixRevision, source: "save" };
+      // Candidate commits bypass the live tool executor. Drop pre-adoption
+      // bindings and measurements before the next turn takes its snapshot.
+      bindings.clear();
+      fullMaster = undefined;
       clearCatalogReads();
       syncChanged();
     } });
@@ -1992,6 +1996,8 @@ async function openProject(root: string, resources: string, runtime: string, own
 
   function exportVocalBundle(request: VocalBundleExportRequest, destination: string,
     cancellation?: AbortSignal, jobId: string = randomUUID()): Promise<VocalBundleExportResult> {
+    request = structuredClone(checkedVocalBundleRequest(request));
+    const host = confirmedAction.getStore();
     if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(jobId) || exportJobs.has(jobId))
       return Promise.reject(Error("invalid_export_job"));
     const abort = new AbortController();
@@ -2024,10 +2030,12 @@ async function openProject(root: string, resources: string, runtime: string, own
         const { source, manifest } = await runProject(async () => {
           signal.throwIfAborted();
           const state = await recoverRead(readSummary);
+          host?.check();
           if (state.schema_version !== "2.0") throw Error("unsupported_legacy_session");
           if (!state.vocalExportV1) throw Error("vocal_export_v1_unavailable");
           temporary = await privateExportDirectory(prefix);
           signal.throwIfAborted();
+          host?.check();
           const result = await unwrap(port.invoke({
             operation: "audition_render", operation_id: randomUUID(), expected_revision: state.revision,
             input: { action: "render_bundle", directory, session_id: state.session_id,
@@ -2037,7 +2045,14 @@ async function openProject(root: string, resources: string, runtime: string, own
           }));
           if (result.revision !== state.revision) throw Error("stale_export_revision");
           const parsed = vocalBundleManifestSchema.safeParse(result);
-          if (!parsed.success) throw Error("invalid_vocal_bundle_manifest");
+          if (!parsed.success || parsed.data.limit_dbtp !== PEAK_LIMIT_DBTP ||
+              parsed.data.deliverables.length !== request.deliverables.length ||
+              parsed.data.deliverables.some((form, i) => form !== request.deliverables[i]) ||
+              parsed.data.vocal_track_ids.length !== request.vocalTrackIds.length ||
+              parsed.data.vocal_track_ids.some(id => !request.vocalTrackIds.includes(id)))
+            throw Error("invalid_vocal_bundle_manifest");
+          for (const file of parsed.data.files)
+            if (file.true_peak_dbtp >= PEAK_LIMIT_DBTP) rejectPeak("true_peak_exceeded", file.true_peak_dbtp);
           return { source: join(temporary, "bundle"), manifest: parsed.data };
         });
         signal.throwIfAborted();
@@ -2068,6 +2083,7 @@ async function openProject(root: string, resources: string, runtime: string, own
         });
         if (existing) throw Error("destination_exists");
         signal.throwIfAborted();
+        host?.check();
         // Only the native exclusive rename decides ownership, including races after lstat.
         await promisify(execFile)(engineBinary, ["publish-vocal-bundle", staging, outDir], {
           windowsHide: true, env: windowsEnv,
@@ -3629,11 +3645,49 @@ async function openProject(root: string, resources: string, runtime: string, own
       message: "已读取参考音频，可用素材标识 " + reading.reference_id + " 提取扒谱与曲风预览。" };
   }
 
-  async function executeHostAction(...[action, binding, check, signal, pickReference]:
-    [...Parameters<HostActionExecutor>, () => Promise<string | undefined>]): Promise<HostActionResult> {
+  async function executeHostAction(...[action, binding, check, signal, pick, model]:
+    [...Parameters<HostActionExecutor>, () => Promise<string | undefined>,
+      { config: ChatConfig; note: string; publishMix: MixPublisher }?]): Promise<HostActionResult> {
     return threadContext.run(binding.threadId, () => projectWrite(binding.threadId, () =>
       confirmedAction.run({ check, signal }, async (): Promise<HostActionResult> => {
         check();
+        if (action.kind === "exportVocalBundle") {
+          const request = checkedVocalBundleRequest(action.params);
+          const directory = await pick();
+          check();
+          if (!directory) return { status: "cancelled", message: "已取消选择交付目录。" };
+          const bundle = await exportVocalBundle(request, directory, signal);
+          return { status: "succeeded", message: "已导出 " + bundle.files.length + " 份音频和交付清单。", bundle };
+        }
+        if (action.kind === "optimizeMix" || action.kind === "vocalRetune") {
+          if (!model) throw Error("模型连接已变更，请重新发起。");
+          if (action.kind === "optimizeMix") {
+            const mix = await optimizeMix(model.config, model.note, binding.revision, signal, model.publishMix, action.params);
+            return { status: "succeeded", mix, message: mix.state === "ACTIVE"
+              ? "已生成隔离混音候选，请试听对比后决定是否采纳。" : "调音台参数未变化。" };
+          }
+          const { trackId, regionId } = action.params;
+          const state = await summary() as Summary;
+          check();
+          if (!state.tracks.some(t => t.track_id === trackId && t.kind === "audio" &&
+              t.audio_regions?.some(r => r.region_id === regionId)))
+            return needsHostInput("vocal_target_required", "请重新选择要修音的人声片段。", "trackId", "regionId");
+          // The confirmed proposal ends here. The scoped turn has its own ID
+          // and may only stage patches on the selected region, never auto-accept.
+          const turnId = randomUUID();
+          const reply = await confirmedAction.exit(() => api.chat(
+            "请仅为选中的人声片段生成隔离修音候选，等待我试听采纳。原请求：" + model.note,
+            model.config, () => {}, undefined, undefined, {
+              turnId, signal, vocalTask: "vocal-retune",
+              selection: { track_id: trackId, region_id: regionId, revision: binding.revision },
+              vocalTarget: { trackId, regionId, revision: binding.revision, generation: binding.generation },
+            }));
+          const card = currentChat().syncState().vocalCandidate;
+          if (card?.turnId === turnId && card.state === "pending")
+            return { status: "succeeded", message: "已生成修音候选，请试听后决定是否采纳。" };
+          return typeof reply === "string" ? needsHostInput("vocal_candidate_missing", "未生成修音候选，请核对片段和要求。")
+            : { status: "cancelled", message: "修音回合已暂停。" };
+        }
         if (action.kind === "style") return { status: "succeeded", message: await hostStyle(action) };
         if (action.kind === "blend") {
           const [style_a, style_b, ...remaining] = action.params.styleIds;
@@ -3647,7 +3701,7 @@ async function openProject(root: string, resources: string, runtime: string, own
           const { params } = action;
           switch (params.operation) {
             case "pick":
-              return hostReadReference(pickReference, check, signal, false);
+              return hostReadReference(pick, check, signal, false);
             case "list": {
               const bundles = await listReferenceBundles();
               return { status: "succeeded", message: bundles.map(bundle => libraryLabel(bundle.bundle_id) + " · " +
@@ -3680,8 +3734,7 @@ async function openProject(root: string, resources: string, runtime: string, own
             }
           }
         }
-        if (action.kind === "transcribe") return hostReadReference(pickReference, check, signal, true, action.params.assetId);
-        throw Error("此操作尚未接入，请使用工作台。");
+        return hostReadReference(pick, check, signal, true, action.params.assetId);
       })));
   }
 

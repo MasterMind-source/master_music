@@ -124,6 +124,7 @@ type ChatOptions = {
   budgetLimits?: ExecutionBudgetLimits;
   creationMode?: CreationMode;
   vocalTask?: VocalTask;
+  vocalTarget?: { trackId: string; regionId: string; revision: number; generation: string };
   readOnly?: boolean;
   selection?: EditorSelection;
   turnId?: string;
@@ -1044,7 +1045,8 @@ export async function createDesktopChat(
     options: ChatOptions,
   ): Promise<ChatReply> {
     host?.beginTurn();
-    const vocalTurn = turn.vocalIsolated = !options.readOnly && options.vocalTask === "vocal-retune";
+    const vocalTurn = !options.readOnly && options.vocalTask === "vocal-retune";
+    const target = options.vocalTarget;
     const composing = !vocalTurn && isCompositionTurn(text, options, history);
     const vocalProject = host?.vocalCandidate;
     const budget = new ExecutionBudgetTracker({
@@ -1193,6 +1195,9 @@ export async function createDesktopChat(
           onSyncChange?.();
         }
         projectGeneration = host?.bind(turn.id, randomUUID(), state.revision).session_generation;
+        if (target && (target.generation !== projectGeneration || target.revision !== state.revision ||
+            state.selection?.track_id !== target.trackId || state.selection.region_id !== target.regionId))
+          throw Error("stale_vocal_target");
         initialSnapshot = state;
         velocityEdit = options.readOnly ? undefined : requestedVelocity(text, state);
         selection = state.selection;
@@ -1991,9 +1996,11 @@ export async function createDesktopChat(
         const vocalPreview = m.name === "music_audition_render" && params.action === "preview_vocal";
         const vocalRead = m.name === "music_analyze" && params.mode === "vocal_notes" ||
           m.name === "music_inspect" && params.view === "vocal_edits";
-        const vocalTool = vocalPatch || vocalPreview || vocalRead && !options.readOnly;
+        // Consultation reads the live snapshot. Only a patch can open a draft.
+        // The isolation latch survives loss of its transaction and is never inferred from prose.
+        const vocalTool = vocalPatch || vocalPreview || vocalRead && turn.vocalIsolated;
         const liveWrite = !localSkill && !isReadOnlyMusicTool(m.name, params);
-        const write = liveWrite && !vocalTool && !turn.vocalIsolated;
+        const write = liveWrite && !vocalTool && !vocalTurn && !turn.vocalIsolated;
         const saving = isSave(m.name, params);
         const wavExport = isWavExport(m.name, params);
         const writeKey = write && !isReadOnlyMusicTool(m.name, params, "dedup") ? dispatchKey(m.name, params, expected) : undefined;
@@ -2051,9 +2058,12 @@ export async function createDesktopChat(
           } else if (denied) {
             body = { status: "rejected", error_code: denied, retryable: false };
           } else if (vocalTool) {
-            // Once a turn enters the vocal route, a drop only invalidates the draft.
-            turn.vocalIsolated = true;
-            if (!vocalProject || markedWrite || interruptedWrite || options.isListeningActive?.())
+            if (vocalPatch) turn.vocalIsolated = true;
+            if (!vocalPatch && !turn.vocalTxn) throw Error("vocal_candidate_required");
+            if (vocalPatch && target && (params.track_id !== target.trackId || params.region_id !== target.regionId))
+              throw Error("vocal_target_mismatch");
+            if (!vocalProject || markedWrite || interruptedWrite || options.isListeningActive?.() ||
+                generation() !== projectGeneration)
               throw Error("vocal_candidate_unavailable");
             if (turn.cancelled || budget.signal.aborted) throw Error("plan_superseded");
             unsafe = true;
@@ -2061,7 +2071,7 @@ export async function createDesktopChat(
             const signal = AbortSignal.any([budget.signal, vocalAbort.signal]);
             if (!turn.vocalTxn) {
               const { txn_id } = await vocalProject.begin(expected);
-              if (!vocalProject.active(txn_id, 0)) {
+              if (!vocalProject.active(txn_id, 0) || generation() !== projectGeneration) {
                 await vocalProject.abort(txn_id).catch(() => {});
                 throw Error("invalid_txn_id");
               }

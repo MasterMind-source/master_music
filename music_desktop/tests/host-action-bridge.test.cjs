@@ -11,7 +11,7 @@ const ts = require("typescript");
 const tempDirectory = require("./fixtures/temp-directory.cjs");
 const { referenceChords } = require("./fixtures/reference-audio.cjs");
 const { answer, invokeTool, listenModel, wireText } = require("./fixtures/model-response.cjs");
-const { finalHostAction, createHostActionBridge, checkSlash } = require("../src/host-action-bridge.ts");
+const { finalHostAction, createHostActionBridge, checkedVocalBundleRequest, checkSlash } = require("../src/host-action-bridge.ts");
 const runtime = path.resolve(__dirname, "../build/runtime");
 
 const action = { kind: "restyle", params: { styleId: "jazz" } };
@@ -152,7 +152,7 @@ const nested = { steps: [{ op: "music_inspect", view: "summary" },
   { tool: "music_batch", args: { steps: [{ name: "music_audition_render", input: bundle }] } }] };
 const ptc = args => ["music_program", { code: 'return call("music_audition_render",' + JSON.stringify(args) + ')' }];
 
-async function chatFixture(t, readOnly, steps, reply) {
+async function chatFixture(t, readOnly, steps, reply, { host, vocalTask, text = "核对当前工程" } = {}) {
   const { createDesktopChat } = await import("../src/chat-service.ts");
   const { config, requests } = await model(t, steps, reply);
   const root = await tempDirectory("bridge-chat-");
@@ -162,15 +162,15 @@ async function chatFixture(t, readOnly, steps, reply) {
     return { status: "succeeded", revision: 3 };
   }, async () => ({ revision: 3 }), async () => anchors,
   undefined, undefined, undefined, undefined, undefined, undefined, {
-    beginTurn() {}, event() {}, bind: () => ({ session_generation: "g", project_revision: 3 }),
+    beginTurn() {}, event() {}, bind: () => ({ session_generation: "g", project_revision: 3 }), ...host,
   });
   t.after(async () => { await chat.close(); await tempDirectory.remove(root); });
-  await chat.prompt("核对当前工程", config, () => {}, undefined, undefined,
-    { readOnly, onHostAction: p => proposals.push(p) });
+  await chat.prompt(text, config, () => {}, undefined, undefined,
+    { readOnly, vocalTask, onHostAction: p => proposals.push(p) });
   // A budget reminder can follow the tool result in the same request.
   const receipts = requests.slice(1).map((request, index) =>
     wireText(request.messages.find(message => message.tool_call_id === "step-" + (index + 1))));
-  return { calls, proposals, receipts };
+  return { calls, proposals, receipts, state: chat.syncState() };
 }
 
 test("ordinary, nested batch and real QuickJS calls cannot dispatch delivery or host-only execution", async t => {
@@ -280,7 +280,13 @@ function loadProjectIPC(electron) {
 
 async function ipcFixture(t, pick = () => ({ canceled: true, filePaths: [] })) {
   let reply = json;
-  const { config, requests } = await model(t, [], () => reply);
+  const steps = [];
+  const { config, requests } = await model(t, steps, () => reply);
+  function script(...tools) {
+    reply = "已核对";
+    steps.length = requests.length;
+    steps.push(...tools);
+  }
   const profile = await tempDirectory("bridge-ipc-");
   const ui = path.join(runtime, "index.html");
   const handlers = new Map(), cards = [];
@@ -302,14 +308,14 @@ async function ipcFixture(t, pick = () => ({ canceled: true, filePaths: [] })) {
   const ask = (turnId = randomUUID(), readOnly = false) => call("chat", "核对当前工程", undefined, turnId, undefined, readOnly);
   await call("providerSave", { ...config, id: "fixture", name: "local", protocol: "openai-completions" });
   await call("providerActivate", "fixture");
-  async function propose(kind, params) {
+  async function propose(kind, params, text = "核对当前工程") {
     reply = encode({ kind, params });
     const count = cards.length;
-    assert.equal(await ask(), reply);
+    assert.equal(await call("chat", text, undefined, randomUUID(), undefined, false), reply);
     assert.equal(cards.length, count + 1);
     return cards.at(-1).token;
   }
-  return { profile, root: path.join(profile, "tasks", id), call, ask, propose, confirm, handlers, cards, event, id, sender, requests };
+  return { profile, root: path.join(profile, "tasks", id), call, ask, propose, confirm, handlers, cards, event, id, sender, requests, script };
 }
 
 test("trusted IPC issues only after settlement, never on replay, and revokes on navigation or cancellation", async t => {
@@ -558,4 +564,235 @@ test("restyle checks the stored skeleton, uses the five-layer resolver and prote
     instrument_layer: {},
     mix_layer: { preset: "v32_glued" },
   });
+});
+
+const target = { track_id: "voice", region_id: "take" };
+const vocalReads = [
+  ["music_inspect", { view: "vocal_edits", ...target }],
+  ["music_analyze", { mode: "vocal_notes", ...target }],
+];
+function patchFor({ track_id, region_id, revision }, digest) {
+  return ["music_revise", { action: "vocal_patch", track_id, region_id, operation_id: randomUUID(),
+    expected_revision: revision, expected_source_sha256: digest, patch: { op: "set", strength: 0.4 } }];
+}
+
+test("vocal consultations use only live reads, including the guided entry and advice mode", async t => {
+  for (const [readOnly, vocalTask] of [[false, undefined], [false, "vocal-retune"], [true, undefined]]) {
+    let opened = 0;
+    const { calls, state, receipts } = await chatFixture(t, readOnly, [...vocalReads,
+      ...(readOnly ? [patchFor({ ...target, revision: 3 }, "a".repeat(64))] : [])], undefined, {
+      text: "人声音准怎么样？只说说修音建议。", vocalTask,
+      host: { vocalCandidate: { async begin() { opened++; throw Error("unexpected draft"); } } },
+    });
+    assert.equal(opened, 0);
+    assert.equal(state.vocalCandidate, undefined);
+    assert.deepEqual(calls.map(([name]) => name), ["music_inspect", "music_analyze"]);
+    if (readOnly) assert.match(receipts.at(-1), /read_only_explanation/);
+  }
+});
+
+test("a retune opens isolation before staging and never switches to live writes after reconnect", async t => {
+  const events = [];
+  let generation = "g";
+  const patch = patchFor({ ...target, revision: 3 }, "a".repeat(64));
+  const { calls, receipts, state } = await chatFixture(t, false, [
+    ...vocalReads, patch, ["music_mix", { action: "update", track_id: "voice", volume_db: -6 }],
+    patch, ["music_batch", { steps: [{ op: patch[0], ...patch[1] }] }],
+    ["music_batch", { steps: [{ op: "music_arrange", action: "desktop_edit", edit_action: "apply",
+      edit_steps: [{ op: "vocal_patch", ...target }] }] }],
+  ], undefined, { host: {
+    bind: () => ({ session_generation: generation, project_revision: 3 }),
+    vocalCandidate: {
+      async begin(revision) { events.push(["begin", revision]); return { txn_id: "draft" }; },
+      active: id => id === "draft" && generation === "g",
+      async call(id, tool, args) {
+        events.push([id, tool, args.action]);
+        generation = "reconnected";
+        throw Error("invalid_txn_id");
+      },
+      async abort(id) { events.push(["abort", id]); },
+    },
+  } });
+  assert.deepEqual(events, [["begin", 3], ["draft", "music_revise", "vocal_patch"], ["abort", "draft"]]);
+  assert.deepEqual(calls.map(([name]) => name), ["music_inspect", "music_analyze"]);
+  assert.equal(state.vocalCandidate, undefined);
+  for (const [index, code] of ["invalid_txn_id", "vocal_candidate_tool_forbidden", "vocal_candidate_unavailable",
+    "desktop_host_confirmation_required", "vocal_patch_manual_only"].entries())
+    assert.match(receipts[index + 2], new RegExp(code));
+});
+
+test("delivery proposals validate forms, track IDs, numeric limits and exclude paths and alternate routing", () => {
+  const base = { deliverables, vocalTrackIds: ["lead"] };
+  const parse = params => extract(encode({ kind: "exportVocalBundle", params }))?.params;
+  assert.deepEqual(parse({ deliverables: ["master"] }).vocalTrackIds, []);
+  for (const form of deliverables) assert.deepEqual(parse({ ...base, deliverables: [form] }).deliverables, [form]);
+  for (const [masterTrimDb, tailSeconds] of [[-120, 0], [0, 60]]) {
+    const params = { ...base, masterTrimDb, tailSeconds };
+    assert.deepEqual(parse(params), params);
+  }
+  for (const invalid of [
+    { deliverables: [] }, { deliverables: [...deliverables, "master"] }, { deliverables: ["mix"] },
+    { deliverables: ["vocal_wet", "vocal_wet"] }, { vocalTrackIds: undefined }, { vocalTrackIds: [] },
+    { vocalTrackIds: ["lead", "lead"] }, { vocalTrackIds: [" "] }, { vocalTrackIds: ["../lead"] },
+    { masterTrimDb: -120.01 }, { masterTrimDb: 0.01 }, { masterTrimDb: "0" }, { tailSeconds: -1 },
+    { tailSeconds: 60.01 }, { tailSeconds: null }, ...["directory", "destination", "outDir", "output_targets",
+      "source_track_ids", "track_ids"].map(key => ({ [key]: "/outside" })),
+  ]) assert.equal(parse({ ...base, ...invalid }), undefined);
+  for (const value of [NaN, Infinity, -Infinity]) for (const key of ["masterTrimDb", "tailSeconds"])
+    assert.throws(() => checkedVocalBundleRequest({ ...base, [key]: value }));
+});
+
+async function importVoice({ profile, call }) {
+  const file = path.join(profile, "voice.wav");
+  const bytes = referenceChords();
+  await writeFile(file, bytes);
+  const sample = await call("importSample", null, 0, (await call("summary")).revision, [file]);
+  return { ...sample, digest: createHash("sha256").update(bytes).digest("hex") };
+}
+
+test("confirmed mix is mixOnly with owned loudness-matched A/B, adoption binds native four-form delivery", async t => {
+  let directory, picks = 0;
+  const fixture = await ipcFixture(t, options => {
+    assert.deepEqual(options.properties, ["openDirectory", "createDirectory"]);
+    picks++;
+    return { canceled: false, filePaths: [directory] };
+  });
+  const { profile, root, call, confirm, propose, script, cards, requests, id, handlers, event } = fixture;
+  directory = path.join(profile, "delivery");
+  await mkdir(directory);
+  const { track_id, revision } = await importVoice(fixture);
+  const other = (await call("syncState")).threadId;
+  await call("createThread", "混音");
+  const ownerThreadId = (await call("syncState")).threadId;
+  assert.notEqual(other, ownerThreadId);
+  const adjust = volume_db => ["music_mix", { action: "update", track_id, volume_db }];
+  script(adjust(-3));
+  await fixture.ask();
+  const initial = await call("summary");
+  assert.ok(initial.revision > revision);
+  assert.equal(initial.tracks[0].mix.volume_db, -3);
+  assert.equal((await call("syncState")).pendingMix, undefined);
+  const project = path.join(root, await readFile(path.join(root, "desktop-project-ref"), "utf8"), "project.mproj.json");
+  const before = await readFile(project);
+  const intent = "给我一版低频收紧的候选混音";
+  const token = await propose("optimizeMix", { targetTrackIds: [track_id] }, intent);
+  assert.equal((await call("syncState")).candidateOwner, undefined);
+  const index = requests.length;
+  script(adjust(-9));
+  const { mix } = await confirm(token);
+  await assert.rejects(confirm(token), /过期/);
+  assert.deepEqual(requests[index].tools.map(t => t.function.name).sort(),
+    ["music_batch", "music_inspect", "music_mix", "music_skill"]);
+  assert.match(JSON.stringify(requests[index].messages), /低频收紧.*target_track_ids/);
+  assert.equal(mix.state, "ACTIVE");
+  assert.match(mix.before_audio, /^master-media:/);
+  assert.match(mix.after_audio, /^master-media:/);
+  assert.notEqual(mix.before_audio, mix.after_audio);
+  assert.equal(mix.alignment.enabled, true);
+  assert.equal(mix.before.integrated_lufs + mix.alignment.before_gain_db,
+    mix.after.integrated_lufs + mix.alignment.after_gain_db);
+  const { pendingMix, candidateOwner } = await call("syncState");
+  assert.deepEqual(candidateOwner, { projectId: id, ownerThreadId });
+  assert.equal(pendingMix.txn_id, mix.txn_id);
+  assert.equal(pendingMix.audio_digest, mix.audio_digest);
+  await assert.rejects(handlers.get("desktop-project")(event, { projectId: id, threadId: other }, "applyMix", pendingMix),
+    /candidate_owned_by_another_thread/);
+  assert.deepEqual(await readFile(project), before);
+  const saved = await call("applyMix", pendingMix);
+  assert.equal(saved.revision, initial.revision + 1);
+  assert.equal(saved.peak_gate.limit_dbtp, -0.3);
+  assert.ok(saved.peak_gate.true_peak_dbtp < -0.3);
+  assert.equal((await call("syncState")).revision, saved.revision);
+
+  const params = { deliverables, vocalTrackIds: [track_id], masterTrimDb: -2, tailSeconds: 1 };
+  const delivery = await propose("exportVocalBundle", params);
+  assert.equal(cards.at(-1).revision, saved.revision);
+  await assert.rejects(confirm(delivery, { directory: root }), /无效/);
+  assert.equal(picks, 0);
+  const { bundle: result } = await confirm(delivery);
+  await assert.rejects(confirm(delivery), /过期/);
+  assert.equal(picks, 1);
+  assert.equal(path.dirname(result.outDir), directory);
+  assert.deepEqual(await readdir(directory), [path.basename(result.outDir)]);
+  assert.deepEqual((await readdir(result.outDir)).sort(), ["manifest.json", ...deliverables.map(x => x + ".wav")].sort());
+  const manifest = JSON.parse(await readFile(result.manifestPath, "utf8"));
+  assert.deepEqual(manifest.deliverables, deliverables);
+  assert.deepEqual(manifest.vocal_track_ids, [track_id]);
+  assert.equal(manifest.master_trim_db, -2);
+  assert.equal(manifest.limit_dbtp, -0.3);
+  assert.ok(manifest.files.every(file => Number.isFinite(file.true_peak_dbtp) && file.true_peak_dbtp < -0.3));
+  assert.equal((await call("summary")).revision, saved.revision);
+  assert.ok(!JSON.stringify(requests).includes(directory));
+});
+
+test("confirmed retune restricts its target, adoption refreshes the next proposal and picker cancellation burns it", async t => {
+  let picks = 0;
+  const fixture = await ipcFixture(t, () => { picks++; return { canceled: true, filePaths: [] }; });
+  const { root, call, propose, confirm, script, cards, requests } = fixture;
+  const sample = await importVoice(fixture);
+  const { track_id: trackId, region_id: regionId, revision, digest } = sample;
+  const file = path.join(root, await readFile(path.join(root, "desktop-project-ref"), "utf8"), "project.mproj.json");
+  const before = await readFile(file);
+  const token = await propose("vocalRetune", { trackId, regionId });
+  script(["music_mix", { action: "update", track_id: trackId, volume_db: -9 }],
+    patchFor({ ...sample, region_id: "other" }, digest), patchFor(sample, digest));
+  const result = await confirm(token);
+  assert.equal(result.status, "succeeded");
+  await assert.rejects(confirm(token), /过期/);
+  assert.match(JSON.stringify(requests.at(-1).messages), /vocal_target_mismatch/);
+  const { vocalCandidate: card } = await call("syncState");
+  assert.equal(card.state, "pending");
+  assert.equal(card.baseRevision, revision);
+  assert.deepEqual(card.targets.map(r => r.region_id), [regionId]);
+  assert.deepEqual(await readFile(file), before);
+  const accepted = await call("applyVocalCandidate", { txn_id: card.txn_id, candidate_revision: card.candidate_revision });
+  assert.equal(accepted.revision, revision + 1);
+  const delivery = await propose("exportVocalBundle", { deliverables, vocalTrackIds: [trackId] });
+  assert.equal(cards.at(-1).revision, accepted.revision);
+  assert.equal((await confirm(delivery)).status, "cancelled");
+  await assert.rejects(confirm(delivery), /过期/);
+  assert.equal(picks, 1);
+});
+
+test("hot candidates cannot be adopted and hot live mixes publish no vocal bundle", async t => {
+  let directory;
+  const fixture = await ipcFixture(t, () => ({ canceled: false, filePaths: [directory] }));
+  const { call, profile, propose, confirm, script, ask } = fixture;
+  directory = path.join(profile, "output");
+  await mkdir(directory);
+  const { track_id, revision } = await importVoice(fixture);
+  const hot = ["music_mix", { action: "mix_composite", master: { gain_db: 6 },
+    tracks: [{ track_id, mix: { gain_db: 6 } }] }];
+  const token = await propose("optimizeMix", {});
+  script(hot);
+  const { mix } = await confirm(token);
+  assert.ok(mix.after.true_peak_dbtp >= -0.3);
+  await assert.rejects(call("applyMix", mix), /MM-MIX-TRUE-PEAK/);
+  assert.equal((await call("summary")).revision, revision);
+  assert.equal((await call("syncState")).candidateOwner, undefined);
+  script(hot);
+  await ask();
+  assert.ok((await call("summary")).revision > revision);
+  const delivery = await propose("exportVocalBundle", { deliverables, vocalTrackIds: [track_id] });
+  await assert.rejects(confirm(delivery), /MM-MIX-TRUE-PEAK/);
+  await assert.rejects(confirm(delivery), /过期/);
+  assert.deepEqual(await readdir(directory), []);
+});
+
+test("switching thread inside the directory picker revokes the consumed delivery before render", async t => {
+  const opened = Promise.withResolvers(), choice = Promise.withResolvers();
+  const fixture = await ipcFixture(t, () => { opened.resolve(); return choice.promise; });
+  const { call, profile, confirm, propose } = fixture;
+  const { track_id } = await importVoice(fixture);
+  const directory = path.join(profile, "empty");
+  await mkdir(directory);
+  const token = await propose("exportVocalBundle", { deliverables, vocalTrackIds: [track_id] });
+  const execution = confirm(token);
+  await opened.promise;
+  const switched = call("createThread", "新线程");
+  choice.resolve({ canceled: false, filePaths: [directory] });
+  await assert.rejects(execution, /过期/);
+  await switched;
+  await assert.rejects(confirm(token), /过期/);
+  assert.deepEqual(await readdir(directory), []);
 });
