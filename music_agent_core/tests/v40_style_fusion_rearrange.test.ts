@@ -133,3 +133,113 @@ test("/restyle selects genre presets through V4.4 and honors explicit mix overri
   }
   assert.equal(calls.length, cases.length);
 });
+
+const learnedArranger = {
+  arranger_id: "audio.arranger_fixture",
+  builtin: false,
+  supported_styles: ["audio.style_fixture"],
+  supported_forms: ["audio.form_fixture"],
+  supported_meters: [{ numerator: 6, denominator: 8 }],
+  delegatable_stages: ["accompaniment", "glue"],
+  glue_roles: ["strings"],
+};
+
+function customRestyleFixture(arrangers = [learnedArranger], timeline = {
+  numerator: 6, denominator: 8, meter_map: [] as Array<{ numerator: number; denominator: number }>,
+}, revision = 12) {
+  const calls: Array<{ tool: string; params: Record<string, unknown> }> = [];
+  const memory = new MusicInvariantsMemory();
+  memory.bindSession("fixture", 12);
+  const commands = new WorkbenchCommands({ taskId: "custom-restyle", engineKind: "lite", memory,
+    invoke: async (tool, operation_id, params) => {
+      calls.push({ tool, params });
+      const result = tool === "music_arrange" ? { checkpoint_id: "ckpt-custom" }
+        : tool === "music_inspect" ? { timeline, revision }
+        : params.action === "arranger_list" ? { arrangers }
+        : params.action === "form_get" ? { form: { form_id: params.form_id } }
+        : { profile: { style_id: params.style_id } };
+      return { operation_id, operationId: operation_id, status: "succeeded", summary: "succeeded", result };
+    },
+  });
+  return { calls, commands, confirmed: { source_skeleton, skeleton_confirmed: true } };
+}
+
+test("/restyle resolves distinct learned IDs into a complete five-layer recipe", async () => {
+  const { calls, commands, confirmed } = customRestyleFixture();
+  const role_sound_overrides = { bass: "fixture-bass" };
+  const result = await commands.executeRestyle("style=audio.style_fixture", { ...confirmed, pack_id: "fixture-pack", role_sound_overrides });
+  assert.equal(result.status, "succeeded");
+  assert.equal(result.data.checkpointId, "ckpt-custom");
+  assert.deepEqual(calls[0]?.params, { action: "arranger_list", style_id: "audio.style_fixture" });
+  assert.deepEqual(calls[1]?.params, { action: "get", style_id: "audio.style_fixture" });
+  assert.deepEqual(calls[3]?.params, { action: "form_get", form_id: "audio.form_fixture" });
+  assert.deepEqual(calls.at(-1), { tool: "music_arrange", params: {
+    action: "rearrange_with_style", source_skeleton, skeleton_confirmed: true, expected_revision: 12,
+    style_recipe: {
+      form_layer: { form_id: "audio.form_fixture" },
+      harmony_layer: { style_id: "audio.style_fixture", reharmonize_mode: "keep" },
+      arrangement_layers: { drums_groove: learnedArranger.arranger_id, bass: learnedArranger.arranger_id,
+        harmony_comping: learnedArranger.arranger_id, strings_pad: learnedArranger.arranger_id, lead_phrasing: "inherit" },
+      instrument_layer: { pack_id: "fixture-pack", role_sound_overrides },
+      mix_layer: { preset: "v32_glued" },
+    },
+  } });
+});
+
+test("/restyle asks for missing, incompatible or ambiguous learned mappings before writing", async () => {
+  for (const [arrangers, styleId, code, missingFields] of [
+    [[], "audio.style_fixture", "restyle_arranger_required", ["arranger_id"]],
+    [[learnedArranger], "blend.fixture", "restyle_arranger_required", ["arranger_id"]],
+    [[{ ...learnedArranger, supported_styles: ["*"] }], "blend.fixture", "restyle_arranger_required", ["arranger_id"]],
+    [[{ ...learnedArranger, builtin: true }], "audio.style_fixture", "restyle_arranger_required", ["arranger_id"]],
+    [[{ ...learnedArranger, supported_forms: ["*"] }], "audio.style_fixture", "restyle_form_required", ["form_id"]],
+    [[{ ...learnedArranger, supported_meters: [{ numerator: 4, denominator: 4 }] }], "audio.style_fixture",
+      "restyle_arranger_meter_unsupported", ["arranger_id"]],
+    [[{ ...learnedArranger, glue_roles: ["winds"] }], "audio.style_fixture", "restyle_arranger_roles_unsupported", ["arranger_id"]],
+    [[{ ...learnedArranger, delegatable_stages: ["glue"] }], "audio.style_fixture", "restyle_arranger_roles_unsupported", ["arranger_id"]],
+    [[learnedArranger, { ...learnedArranger, arranger_id: "alternate.arranger" }], "audio.style_fixture",
+      "restyle_mapping_ambiguous", ["arranger_id"]],
+  ] satisfies Array<[typeof learnedArranger[], string, string, string[]]>) {
+    const { calls, commands, confirmed } = customRestyleFixture(arrangers);
+    const result = await commands.executeRestyle("style=" + styleId, confirmed);
+    assert.equal(result.status, "needs_input", code);
+    assert.equal(result.code, code);
+    assert.deepEqual(result.data.missingFields, missingFields);
+    assert.equal(result.data.written, false);
+    assert.ok(!calls.some(({ tool }) => tool === "music_arrange"), code);
+  }
+});
+
+test("/restyle validates mix presets and accepts a compatible explicit form and arranger selection", async () => {
+  const alternate = { ...learnedArranger, arranger_id: "alternate.arranger",
+    supported_forms: ["audio.form_fixture", "alternate.form"] };
+  const { calls, commands, confirmed } = customRestyleFixture([learnedArranger, alternate]);
+  const rejected = await commands.executeRestyle("style=audio.style_fixture", { ...confirmed, mix_preset: "unknown" });
+  assert.equal(rejected.status, "needs_input");
+  assert.deepEqual(rejected.data.missingFields, ["mix_preset"]);
+  assert.equal(calls.length, 0);
+  const accepted = await commands.executeRestyle("style=audio.style_fixture", {
+    ...confirmed, arranger_id: alternate.arranger_id, form_id: "alternate.form", mix_preset: "dry_lofi",
+  });
+  assert.equal(accepted.status, "succeeded");
+  const recipe = calls.at(-1)?.params.style_recipe as typeof style_recipe;
+  assert.equal(recipe.arrangement_layers.bass, alternate.arranger_id);
+  assert.equal(recipe.form_layer.form_id, "alternate.form");
+  assert.equal(recipe.mix_layer.preset, "dry_lofi");
+  assert.ok(!Object.hasOwn(recipe, "arranger_id"));
+});
+
+test("/restyle stops on variable meter or a changed project revision", async () => {
+  for (const [timeline, revision, code] of [
+    [{ numerator: 6, denominator: 8, meter_map: [{ numerator: 6, denominator: 8 }, { numerator: 3, denominator: 4 }] },
+      12, "restyle_fixed_meter_required"],
+    [{ numerator: 6, denominator: 3, meter_map: [] }, 12, "restyle_fixed_meter_required"],
+    [{ numerator: 6, denominator: 8, meter_map: [] }, 13, "restyle_revision_changed"],
+  ] as const) {
+    const { calls, commands, confirmed } = customRestyleFixture([learnedArranger], { ...timeline, meter_map: [...timeline.meter_map] }, revision);
+    const result = await commands.executeRestyle("style=audio.style_fixture", confirmed);
+    assert.equal(result.status, "needs_input");
+    assert.equal(result.code, code);
+    assert.ok(!calls.some(({ tool }) => tool === "music_arrange"));
+  }
+});

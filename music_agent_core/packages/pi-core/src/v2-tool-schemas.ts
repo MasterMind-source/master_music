@@ -161,6 +161,8 @@ const PITCH_BEND_ARRAY_SCHEMA = {
   },
 };
 
+export const RECIPE_MIX_PRESETS = ["v32_glued", "dry_lofi", "wide_cinematic", "live_jazz"] as const;
+
 const STYLE_RECIPE_SCHEMA = {
   type: "object",
   required: ["form_layer", "harmony_layer", "arrangement_layers", "instrument_layer", "mix_layer"],
@@ -174,7 +176,7 @@ const STYLE_RECIPE_SCHEMA = {
         .map((key) => [key, { type: "string", minLength: 1 }])), additionalProperties: false },
     instrument_layer: { type: "object", properties: { pack_id: { type: "string", minLength: 1 }, role_sound_overrides: { type: "object" } }, additionalProperties: false },
     mix_layer: { type: "object", required: ["preset"], properties: {
-      preset: { type: "string", enum: ["v32_glued", "dry_lofi", "wide_cinematic", "live_jazz"] },
+      preset: { type: "string", enum: RECIPE_MIX_PRESETS },
       balance_from_bundle_id: { type: "string", minLength: 1 }, calibrate_band: { type: "boolean" },
       reverb_scale: { type: "number", minimum: 0, maximum: 4 }, width_scale: { type: "number", minimum: 0, maximum: 2 },
     }, additionalProperties: false },
@@ -209,7 +211,9 @@ export const v2ToolDescriptions: Record<V2MusicToolName, string> = {
     " " + vocalFxParameterDescription +
     " Put profile_id beside effect_id for noise_reduction. Send null to clear the binding in a set or composite patch. Use audio_learn_noise_profile on the live project with track_id, region_id, start_sample, end_sample and expected_revision. Sample offsets are half-open within the region at project rate. An optional profile_id names the learned profile. Query profiles with music_inspect and view=noise_profiles.",
   music_audition_render:
-    "Control realtime transport audition and export WAV/stems/MIDI. Actions: audition (transport_action: play/pause/stop/seek/loop/status), export_wav/render_wav (artifact + optional range and master_trim_db), render_bundle (directory, source_track_ids and output_targets with track_ids/group_ids, optional master_trim_db), export_stem (track_id + artifact), export_all_stems (directory), export_midi (artifact). For preview_vocal use a non-mix candidate, operation_id, half-open project start_samples/end_samples and optional track_ids and bypass_vocal_edit for A/B. Call outside music_batch.",
+    "Control realtime transport audition and export WAV/stems/MIDI. Actions: audition (transport_action: play/pause/stop/seek/loop/status), export_wav/render_wav (artifact + optional range and master_trim_db), render_bundle (directory, source_track_ids and output_targets with track_ids/group_ids, optional master_trim_db), export_stem (track_id + artifact), export_all_stems (directory), export_midi (artifact). " +
+    "For full-song vocal delivery with Schema 2.0 and vocal_export_v1, use render_bundle with a new directory and 1–4 unique deliverables from master, instrumental, vocal_dry, vocal_wet. A non-empty list of unique vocal_track_ids is required unless deliverables is [\"master\"]. Optional master_trim_db is -120..0 dB and tail_seconds is 0..60. Omit source_track_ids, output_targets, track_ids and range fields for vocal delivery. " +
+    "For preview_vocal use a non-mix candidate, operation_id, half-open project start_samples/end_samples and optional track_ids and bypass_vocal_edit for A/B. Call outside music_batch.",
   music_analyze:
     "audio: artifact. audio_transcribe: optional output_artifact MIDI draft or revision-bound project_import into Lite. audio_read: artifact or authorized ref:// reference_path without session_id, outside batch. midi: range, phrase_roles. form_audit: sections(name,start_bar,end_bar), optional WAV artifact, export_meta, thresholds. stem_audit: stopped transport, optional range, section_id, track_ids, balance_policy. Zero-tail audit peaks exclude natural tails and cannot verify a full commit. vocal_notes: track_id and region_id, optional native start_frame/end_frame and max_notes (1–64). Continue at next_start_frame. Call outside music_batch.",
   music_batch:
@@ -327,6 +331,17 @@ const TRACK_LANES = { type: "array", minItems: 1, maxItems: 128, items: {
         },
       } };
 const TARGET_IDS = { type: "array", uniqueItems: true, items: { type: "string" } };
+const VOCAL_DELIVERY_FIELDS = {
+  deliverables: {
+    type: "array", minItems: 1, maxItems: 4, uniqueItems: true,
+    items: { type: "string", enum: ["master", "instrumental", "vocal_dry", "vocal_wet"] },
+    description: "Full-song render_bundle deliverables for Schema 2.0 with vocal_export_v1.",
+  },
+  vocal_track_ids: {
+    ...TARGET_IDS, items: { type: "string", pattern: "^(?=[\\s\\S]*\\S)[^\\u0000-\\u001f\\u007f-\\u009f]+$" },
+    description: "Explicit vocal track IDs. Required and non-empty for any deliverable beyond master.",
+  },
+};
 
 export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
   music_project: {
@@ -851,6 +866,7 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
       action: { type: "string", enum: ["audition", "preview_vocal", "export_wav", "render_wav", "render_bundle", "export_stem", "export_all_stems", "export_midi"] },
       bypass_vocal_edit: { type: "boolean" },
       expected_revision: SAMPLE_INDEX,
+      ...VOCAL_DELIVERY_FIELDS,
       source_track_ids: { ...TARGET_IDS, minItems: 1 },
       track_ids: { anyOf: [TARGET_IDS, { const: "all" }] },
       output_targets: { type: "object", properties: { track_ids: TARGET_IDS, group_ids: TARGET_IDS } },
@@ -877,7 +893,21 @@ export const v2ToolSchemas: Record<V2MusicToolName, Record<string, unknown>> = {
       operation_id: REVISE_ID, start_samples: SAMPLE_INDEX, end_samples: POSITIVE_SAMPLE_INDEX,
       track_ids: { type: "array", items: VOCAL_ID, minItems: 1, uniqueItems: true },
       bypass_vocal_edit: { type: "boolean" },
-    }, ["operation_id", "start_samples", "end_samples"])],
+    }, ["operation_id", "start_samples", "end_samples"]), {
+      if: { anyOf: [{ required: ["deliverables"] }, { required: ["vocal_track_ids"] }] },
+      then: {
+        required: ["deliverables"],
+        propertyNames: { enum: ["action", ...Object.keys(VOCAL_BASE), "directory", "out_dir",
+          "master_trim_db", "tail_seconds", ...Object.keys(VOCAL_DELIVERY_FIELDS)] },
+        properties: {
+          action: { const: "render_bundle" },
+          ...VOCAL_BASE,
+          directory: { minLength: 1 }, out_dir: { minLength: 1 },
+        },
+        if: { properties: { deliverables: { contains: { not: { const: "master" } } } } },
+        then: { required: ["vocal_track_ids"], properties: { vocal_track_ids: { minItems: 1 } } },
+      },
+    }],
     additionalProperties: true,
   },
   music_analyze: {

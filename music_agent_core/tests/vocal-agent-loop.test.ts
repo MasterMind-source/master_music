@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
 import test from "node:test";
-import { MCP_V2_TOOL_NAMES } from "../packages/integration-port/src/mcp-client.ts";
+import { MCP_ALL_TOOL_NAMES, MCP_V2_TOOL_NAMES } from "../packages/integration-port/src/mcp-client.ts";
 import type { CapabilityRequest, CapabilityResponse } from "../packages/integration-port/src/index.ts";
 import { VOCAL_GUIDANCE, VOCAL_MIX_GUIDANCE, vocalGuidanceFor } from "../packages/music-domain/src/composition-guidance.ts";
 import { MusicInvariantsMemory, readVocalReceipt } from "../packages/music-domain/src/music-memory.ts";
@@ -12,9 +12,10 @@ import { syncMusicMemoryFromResult } from "../packages/pi-core/src/memory-sync.t
 import { vocalReadback } from "../packages/pi-core/src/phrase-readback.ts";
 import { createCandidateSession } from "../packages/pi-core/src/project-session.ts";
 import { buildVocalContextHook } from "../packages/pi-core/src/real-pi.ts";
+import { musicSkillTool } from "../packages/pi-core/src/skills.ts";
 import { capabilityResultBody } from "../packages/pi-core/src/tool-executor.ts";
 import { isReadOnlyMusicTool, isVocalInspection } from "../packages/pi-core/src/tool-read-policy.ts";
-import { V2_MUSIC_TOOL_NAMES, v2ToolDescriptions, v2ToolSchemas, v2VocalPatchSchemaForModel } from "../packages/pi-core/src/v2-tool-schemas.ts";
+import { V2_MUSIC_TOOL_NAMES, v2ToolDeclarationForModel, v2ToolDescriptions, v2ToolSchemas, v2VocalPatchSchemaForModel } from "../packages/pi-core/src/v2-tool-schemas.ts";
 
 const revision = 3;
 const session_id = "vocal-session";
@@ -71,6 +72,9 @@ function lockedMemory() {
 
 test("vocal variants stay within the ten Integration v2 tools", () => {
   assert.equal(V2_MUSIC_TOOL_NAMES.length, 10);
+  assert.equal(new Set(MCP_ALL_TOOL_NAMES).size, 27);
+  assert.equal(MCP_ALL_TOOL_NAMES.length, 27);
+  assert.ok(V2_MUSIC_TOOL_NAMES.every(name => MCP_ALL_TOOL_NAMES.includes(name)));
   assert.deepEqual(Object.keys(v2ToolSchemas), [...V2_MUSIC_TOOL_NAMES]);
   assert.deepEqual(V2_MUSIC_TOOL_NAMES, MCP_V2_TOOL_NAMES);
   assert.deepEqual(V2_MUSIC_TOOL_NAMES, [
@@ -86,6 +90,57 @@ test("vocal variants stay within the ten Integration v2 tools", () => {
     const properties = v2ToolSchemas[tool].properties as Record<string, { enum: string[] }>;
     assert.ok(properties[field].enum.includes(value), tool + " is missing " + value);
   }
+});
+
+test("vocal delivery keeps Desktop's normal mix and PTC declarations and inline discover schema", async () => {
+  const ptcModule = new URL("../../music_desktop/src/ptc.ts", import.meta.url).href;
+  const { programTool } = await import(ptcModule);
+  const tools = [...V2_MUSIC_TOOL_NAMES.map(name => v2ToolDeclarationForModel(name, { mix: "minimal" })),
+    musicSkillTool, programTool];
+  assert.equal(tools.length, 12);
+  assert.equal(new Set(tools.map(({ name }) => name)).size, 12);
+  const mix = v2ToolDeclarationForModel("music_mix", { mix: "minimal" });
+  assert.equal(Buffer.byteLength(JSON.stringify(mix)), 1602);
+  assert.equal(Buffer.byteLength(JSON.stringify(mix.parameters)), 1341);
+  const discover = { tool_schemas: { music_mix: v2ToolDeclarationForModel("music_mix", { mix: "detailed" }).parameters } };
+  for (const surface of [discover, tools, v2VocalPatchSchemaForModel()]) {
+    assert.doesNotMatch(JSON.stringify(surface), /"\$(?:ref|defs)"\s*:/u);
+  }
+});
+
+test("render_bundle accepts the ordinary render and validates the strict vocal branch", async () => {
+  const schemaModule = new URL("../build/pi-v1.7.0/packages/schema/dist/index.js", import.meta.url).href;
+  const { compile } = await import(schemaModule);
+  const delivery = { action: "render_bundle", directory: "artifacts/delivery" };
+  const master = { ...delivery, deliverables: ["master"] };
+  const full = { ...delivery, deliverables: ["vocal_wet", "master", "instrumental", "vocal_dry"],
+    vocal_track_ids: ["lead-voice", "backing-voice"], expected_revision: revision, operation_id: "delivery-1" };
+  const valid = [
+    { ...delivery, source_track_ids: ["lead"], track_ids: "all", output_targets: { group_ids: ["band"] }, start_bar: 0, end_bar: 2 },
+    master, { ...master, vocal_track_ids: [] }, { ...full, master_trim_db: -120, tail_seconds: 0 },
+    { ...full, master_trim_db: 0, tail_seconds: 60 },
+    { ...delivery, deliverables: ["instrumental"], vocal_track_ids: ["lead-voice"] },
+    { action: "preview_vocal", operation_id: "preview-1", start_samples: 0, end_samples: 100, track_ids: ["lead-voice"] },
+  ];
+  const invalid = [
+    { ...delivery, vocal_track_ids: ["lead-voice"] },
+    { ...master, deliverables: [] }, { ...master, deliverables: ["master", "master"] },
+    { ...master, deliverables: ["stems"] }, { ...full, deliverables: [...full.deliverables, "master"] },
+    { ...delivery, deliverables: ["instrumental"] }, { ...full, vocal_track_ids: [] },
+    { ...full, vocal_track_ids: ["lead-voice", "lead-voice"] }, { ...full, vocal_track_ids: [" "] },
+    { ...full, vocal_track_ids: ["lead\nvoice"] }, { ...master, vocal_track_ids: ["dup", "dup"] },
+    { ...full, master_trim_db: -120.01 }, { ...full, master_trim_db: 0.01 },
+    { ...full, tail_seconds: -0.01 }, { ...full, tail_seconds: 60.01 },
+    { ...master, source_track_ids: ["lead-voice"] }, { ...full, output_targets: {} },
+    { ...full, track_ids: "all" }, { ...full, start_bar: 0 }, { ...full, artifact: "preview.wav" },
+    { ...master, directory: "" }, { ...master, action: "export_wav" },
+  ];
+  for (const schema of [v2ToolSchemas.music_audition_render, v2ToolDeclarationForModel("music_audition_render").parameters]) {
+    const { check } = compile(schema);
+    for (const args of valid) assert.equal(check(args), true, JSON.stringify(args));
+    for (const args of invalid) assert.equal(check(args), false, JSON.stringify(args));
+  }
+  assert.match(v2ToolDescriptions.music_audition_render, /vocal_export_v1.*1–4 unique deliverables.*vocal_track_ids.*source_track_ids, output_targets, track_ids/u);
 });
 
 test("Pi requires track_id for audio_regions while other inspection views keep their own requirements", () => {

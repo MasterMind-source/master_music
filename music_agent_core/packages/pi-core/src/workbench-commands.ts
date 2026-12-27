@@ -1,4 +1,4 @@
-import { audioMeterNames } from "./v2-tool-schemas.ts";
+import { audioMeterNames, RECIPE_MIX_PRESETS } from "./v2-tool-schemas.ts";
 import type { SoundInstaller } from "./sound-installer.ts";
 import { projectIndependentOperation } from "../../integration-port/src/audio-operation.ts";
 import { randomUUID } from "node:crypto";
@@ -105,7 +105,7 @@ function commandHints(text: string): NonNullable<WorkbenchCommandData["hints"]> 
   return { text: String(redactAudioReading(text)), ...(bpm ? { bpm: Number(bpm[1] ?? bpm[2]) } : {}) };
 }
 
-const restyleRoutes: Readonly<Record<string, readonly [string, string]>> = {
+const restyleRoutes: Readonly<Record<string, readonly [string, (typeof RECIPE_MIX_PRESETS)[number]]>> = {
   jazz_swing: ["jazz_combo_modular", "live_jazz"],
   lofi_jazz: ["jazz_combo_modular", "dry_lofi"],
   acoustic_folk: ["acoustic_folk_idiom", "v32_glued"],
@@ -116,6 +116,16 @@ const restyleRoutes: Readonly<Record<string, readonly [string, string]>> = {
   cinematic: ["orchestral_symphonic", "wide_cinematic"],
   light_orchestral: ["orchestral_symphonic", "wide_cinematic"],
   pop_ballad: ["pop_ballad_band", "v32_glued"],
+};
+
+type RestyleArranger = {
+  arranger_id: string;
+  builtin: boolean;
+  supported_styles: string[];
+  supported_forms: string[];
+  supported_meters: Array<{ numerator: number; denominator: number }>;
+  delegatable_stages: string[];
+  glue_roles: string[];
 };
 
 const restyleAliases: Readonly<Record<string, RegExp>> = {
@@ -1088,6 +1098,84 @@ export class WorkbenchCommands {
     notify(renderAudioReadingCard(report, entry?.user_overrides));
   }
 
+  private async resolveLearnedRestyle(styleId: string, input: Record<string, unknown>, data: WorkbenchCommandData,
+    signal?: AbortSignal): Promise<{ source: string; formId: string; revision?: number } | WorkbenchCommandResult> {
+    const needs = (code: string, fields: string[], message: string) => {
+      Object.assign(data, { missingFields: fields, nextAction: "choose_style" });
+      return commandResult(data, "needs_input", code, message);
+    };
+    const { arranger_id, form_id } = input;
+    if (arranger_id !== undefined && (typeof arranger_id !== "string" || !arranger_id.trim())) {
+      return needs("restyle_arranger_required", ["arranger_id"], "请提供已保存的编曲器 ID（arranger_id）。");
+    }
+    if (form_id !== undefined && (typeof form_id !== "string" || !form_id.trim())) {
+      return needs("restyle_form_required", ["form_id"], "请提供已保存的曲式 ID（form_id）。");
+    }
+    const revision = this.options.memory.snapshot().revision;
+    const getStyle = (fields: Record<string, unknown>) => this.call("music_style", fields, signal);
+    const { arrangers } = requireCommandSuccess(await getStyle({ action: "arranger_list", style_id: styleId })) as {
+      arrangers: RestyleArranger[];
+    };
+    if (!Array.isArray(arrangers)) throw new Error("编曲库返回的列表无效。");
+    const mapped = arrangers.filter((entry) => entry.builtin === false && (arranger_id === undefined
+      ? entry.supported_styles.includes(styleId)
+      : entry.arranger_id === arranger_id && (entry.supported_styles.includes(styleId) || entry.supported_styles.includes("*"))));
+    if (!mapped.length) {
+      return needs("restyle_arranger_required", ["arranger_id"],
+        "曲风 " + styleId + " 缺少独立的编曲器映射。请指定可用于该曲风的已保存 arranger_id，或先学习并关联编曲器。");
+    }
+    const style = requireCommandSuccess(await getStyle({ action: "get", style_id: styleId })).profile;
+    if (style?.style_id !== styleId) throw new Error("曲风库返回的 style_id 与请求不一致。");
+    const pairs = mapped.flatMap((entry) => {
+      const forms = typeof form_id !== "string" ? entry.supported_forms.filter((id) => id !== "*")
+        : [form_id].filter((id) => entry.supported_forms.includes(id) || entry.supported_forms.includes("*"));
+      return [...new Set(forms)].map((formId) => ({ entry, formId }));
+    });
+    if (!pairs.length) {
+      return needs("restyle_form_required", ["form_id"], "请提供编曲器支持的曲式 ID（form_id）。");
+    }
+
+    const state = await this.call("music_inspect", { view: "summary", include_notes: false }, signal);
+    const summary = requireCommandSuccess(state);
+    const liveRevision = state.revision ?? summary.revision;
+    if (revision !== undefined && liveRevision !== undefined && revision !== liveRevision) {
+      data.nextAction = "confirm_skeleton";
+      data.missingFields = ["skeleton_confirmed"];
+      return commandResult(data, "needs_input", "restyle_revision_changed", "工程已更新，请重新核对并确认原曲骨架。");
+    }
+    const { numerator, denominator, meter_map } = summary.timeline ?? {};
+    if (!Number.isInteger(numerator) || numerator < 1 || numerator > 32 ||
+      ![1, 2, 4, 8, 16, 32].includes(denominator) || meter_map?.length > 1) {
+      data.nextAction = "confirm_skeleton";
+      data.missingFields = ["meter"];
+      return commandResult(data, "needs_input", "restyle_fixed_meter_required", "请确认工程采用有效的固定拍号。");
+    }
+    const meterMatches = pairs.filter(({ entry }) => !entry.supported_meters.length ||
+      entry.supported_meters.some((meter) => meter.numerator === numerator && meter.denominator === denominator));
+    if (!meterMatches.length) {
+      return needs("restyle_arranger_meter_unsupported", ["arranger_id"],
+        "请为工程的 " + numerator + "/" + denominator + " 拍号选择兼容的 arranger_id。");
+    }
+    const compatible = meterMatches.filter(({ entry }) => entry.delegatable_stages.includes("accompaniment") &&
+      entry.delegatable_stages.includes("glue") && entry.glue_roles.includes("strings"));
+    if (!compatible.length) {
+      return needs("restyle_arranger_roles_unsupported", ["arranger_id"],
+        "请指定支持鼓、贝斯、和声伴奏与弦乐编排的 arranger_id。");
+    }
+    if (compatible.length > 1) {
+      const fields = [
+        ...(new Set(compatible.map(({ entry }) => entry.arranger_id)).size > 1 ? ["arranger_id"] : []),
+        ...(new Set(compatible.map(({ formId }) => formId)).size > 1 ? ["form_id"] : []),
+      ];
+      const choices = compatible.map(({ entry, formId }) => entry.arranger_id + " / " + formId).join("、");
+      return needs("restyle_mapping_ambiguous", fields, "请指定 " + fields.join(" 和 ") + "。可选的编曲器 / 曲式组合为 " + choices + "。");
+    }
+    const [{ entry, formId }] = compatible;
+    const form = requireCommandSuccess(await getStyle({ action: "form_get", form_id: formId })).form;
+    if (form?.form_id !== formId) throw new Error("曲式库返回的 form_id 与请求不一致。");
+    return { source: entry.arranger_id, formId, revision: liveRevision ?? revision };
+  }
+
   /** Plain-text style requests can use a separately confirmed skeleton from the caller. */
   async executeRestyle(args: string, context: Record<string, unknown> = {}, signal?: AbortSignal): Promise<WorkbenchCommandResult> {
     const data = commandData();
@@ -1131,18 +1219,28 @@ export class WorkbenchCommands {
 
     const styleId = data.styleId!;
     try {
-      const [source, mix] = Object.hasOwn(restyleRoutes, styleId) ? restyleRoutes[styleId]! : restyleRoutes.pop_ballad!;
+      const route = Object.hasOwn(restyleRoutes, styleId) ? restyleRoutes[styleId] : undefined;
+      const preset = input.mix_preset === undefined ? route?.[1] ?? "v32_glued" : input.mix_preset;
+      if (!RECIPE_MIX_PRESETS.some((allowed) => allowed === preset)) {
+        Object.assign(data, { missingFields: ["mix_preset"], nextAction: "choose_style" });
+        return commandResult(data, "needs_input", "restyle_mix_preset_invalid",
+          "请选择有效的 mix_preset：" + RECIPE_MIX_PRESETS.join("、") + "。");
+      }
+      const mapping = route ? { source: route[0], formId: input.form_id ?? "compact_6part", revision: undefined }
+        : await this.resolveLearnedRestyle(styleId, input, data, signal);
+      if ("status" in mapping) return mapping;
+      const { source, formId, revision } = mapping;
       const recipe = {
-        form_layer: { form_id: input.form_id ?? "compact_6part" },
+        form_layer: { form_id: formId },
         harmony_layer: { style_id: styleId, reharmonize_mode: input.reharmonize_mode ?? "keep" },
         arrangement_layers: { drums_groove: source, bass: source, harmony_comping: source, strings_pad: source, lead_phrasing: "inherit" },
         instrument_layer: {
           ...(input.pack_id === undefined ? {} : { pack_id: input.pack_id }),
           ...(input.role_sound_overrides === undefined ? {} : { role_sound_overrides: input.role_sound_overrides }),
         },
-        mix_layer: { preset: input.mix_preset ?? mix },
+        mix_layer: { preset },
       };
-      const body = await this.rearrange(input, recipe, { data, project: true }, signal);
+      const body = await this.rearrange(input, recipe, { data, project: true }, signal, revision);
       data.checkpointId = typeof body.checkpoint_id === "string" ? body.checkpoint_id : undefined;
       data.rearrangementOnly = !body.lead_swing_adapted;
       data.nextAction = "play";
@@ -1156,6 +1254,11 @@ export class WorkbenchCommands {
         (data.hints?.bpm !== undefined ? "\n本次重编沿用工程速度。目标速度 " + data.hints.bpm + " BPM 可另行调整。" : ""));
     } catch (error) {
       const result = commandFailure(data, "restyle", error);
+      const missingAsset = result.code === "style_not_found" ? "style_id" : result.code === "form_not_found" ? "form_id" : undefined;
+      if (missingAsset && !data.written && !data.writeUncertain) {
+        Object.assign(data, { missingFields: [missingAsset], nextAction: "choose_style" });
+        return commandResult(data, "needs_input", result.code, "请提供曲风库中已保存的 " + missingAsset + "。");
+      }
       if (result.code === "pack_role_missing") {
         const response = error instanceof CommandCapabilityError ? error.response : undefined;
         const missing = (response?.result as { details?: { missing_roles?: string[] } } | undefined)?.details?.missing_roles;
@@ -1170,14 +1273,15 @@ export class WorkbenchCommands {
     }
   }
 
-  private async rearrange(input: Record<string, unknown>, recipe: unknown, write?: CommandWrite, signal?: AbortSignal) {
+  private async rearrange(input: Record<string, unknown>, recipe: unknown, write?: CommandWrite, signal?: AbortSignal,
+    revision = this.options.memory.snapshot().revision) {
     return requireCommandSuccess(await this.call("music_arrange", {
       action: "rearrange_with_style", style_recipe: recipe, source_skeleton: input.source_skeleton,
       ...Object.fromEntries(["apply_soundbox_mix", "calibrate_band", "allow_master", "allow_effects", "allow_automation"]
         .filter(key => input[key] === true).map(key => [key, true])),
       ...(input.balance_from_bundle_id === undefined ? {} : { balance_from_bundle_id: input.balance_from_bundle_id }),
       skeleton_confirmed: true, ...(input.allow_lead_swing === true ? { allow_lead_swing: true } : {}),
-      expected_revision: this.options.memory.snapshot().revision,
+      expected_revision: revision,
     }, signal, write));
   }
 
