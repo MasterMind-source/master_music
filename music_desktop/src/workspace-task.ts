@@ -1,7 +1,7 @@
 import { blueprintEntries, explicitStyleIntent, vocalRetuneOption, type BlueprintDraft, type CreationMode, type ModelPick, type StyleFeature, type TurnPreferences, type VocalTask } from "./composer-options.ts";
-import type { StyleGuidance, StyleRequest, StyleSkeletonDraft } from "./desktop-types";
+import type { Group, Project, StyleGuidance, StyleRequest, StyleSkeletonDraft, ThreadWorkspace } from "./desktop-types";
 import type { resolveReplyStyle } from "./reply-styles";
-import type { ChatFailure, EditorSelection } from "./sync-types";
+import type { ChatFailure, EditorSelection, ThreadHistoryMarkers } from "./sync-types";
 import type { Activity } from "./turn-activity";
 
 export type Task = {
@@ -51,6 +51,72 @@ export type QueuedMessage = {
 };
 
 export type SavedTask = Omit<Task, "creationMode"> & { creationMode?: CreationMode | "blueprint" };
+
+export type ThreadState = Omit<Task, "id" | "projectId" | "title" | "customTitle" |
+  "projectName" | "archived" | "pinned" | "queue"> & ThreadHistoryMarkers & { queue: QueuedMessage[] };
+export const defaultGroup: Group = { id: "default", title: "我的音乐" };
+
+export function recoveredQueue(items: QueuedMessage[] = []) {
+  return items.map(item => ({
+    ...item, confirmSend: true, steering: false,
+    selection: item.selection ? { ...item.selection, verify: true } : undefined,
+  }));
+}
+
+export function splitLegacyTask(saved: SavedTask): { project: Project; state: ThreadState } {
+  const { id, projectId, title, customTitle, projectName, pinned, archived, queue, ...state } = migrateBlueprint(saved);
+  // A renderer cache has no authority to set history cursors or recovery rights.
+  const restored: ThreadState = { ...state, messages: [...state.messages], queue: recoveredQueue(queue), lastAckedEditSeq: 0 };
+  delete restored.compaction;
+  delete restored.sealedRecovery;
+  return {
+    project: { id, groupId: projectId || defaultGroup.id, title, customTitle, projectName, pinned, archived },
+    state: restored,
+  };
+}
+
+export type WorkspaceCache = Pick<Storage, "getItem" | "setItem">;
+const workspaceKey = "music-workspace";
+
+/** Read the two pre-manifest formats independently. A new cache is never a migration source. */
+export function readWorkspaceCache(cache?: WorkspaceCache): {
+  groups: Group[]; tasks: SavedTask[]; active?: string;
+} {
+  function read(key: string) {
+    try { return JSON.parse(cache?.getItem(key) ?? "null"); }
+    catch { return null; }
+  }
+  const saved = read(workspaceKey);
+  if (saved?.version !== undefined)
+    return { groups: [], tasks: [], active: saved.activeProjectId };
+  const named = (value: unknown) => typeof value === "string" && !!value.trim();
+  const validTask = (t: SavedTask) => named(t?.id) && named(t.title) &&
+    typeof t.draft === "string" && Array.isArray(t.messages) && t.messages.every(m => typeof m === "string") &&
+    (t.queue === undefined || (Array.isArray(t.queue) && t.queue.every(q => typeof q?.text === "string")));
+  if (Array.isArray(saved?.tasks) && saved.tasks.some(validTask)) {
+    const groups = Array.isArray(saved.projects) ? saved.projects.filter((g: Group) =>
+      named(g?.id) && named(g.title)) : [];
+    const tasks = saved.tasks.filter(validTask).map((t: SavedTask) =>
+      named(t.projectId) ? t : { ...t, projectId: defaultGroup.id });
+    return { groups, tasks, active: saved.active };
+  }
+  const tasks = read("music-tasks");
+  return { groups: [], tasks: Array.isArray(tasks) ? tasks.filter(validTask)
+    .map((task: SavedTask) => ({ ...task, projectId: defaultGroup.id })) : [] };
+}
+
+export function cacheWorkspace(workspace: ThreadWorkspace, cache?: WorkspaceCache) {
+  try {
+    cache?.setItem(workspaceKey, JSON.stringify({
+      version: 1, activeProjectId: workspace.activeProjectId, groups: workspace.groups,
+      projects: workspace.projects.map(({ project, activeThreadId }) => ({ ...project, activeThreadId })),
+    }));
+  } catch { /* The manifest has already committed. Storage may be disabled or full. */ }
+}
+
+export function byLastAccess<T extends { lastAccessedAt: number }>(items: readonly T[]) {
+  return [...items].sort((a, b) => b.lastAccessedAt - a.lastAccessedAt);
+}
 
 export function migrateBlueprint(task: SavedTask): Task {
   return {

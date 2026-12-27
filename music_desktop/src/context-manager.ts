@@ -6,7 +6,7 @@ import { writeJsonAtomic } from "./atomic-json.ts";
 import { randomUUID } from "node:crypto";
 import { subscribe } from "node:diagnostics_channel";
 import { readFile } from "node:fs/promises";
-import type { ContextUsage, EditorSelection, ManualEdit, TurnOutcome } from "./sync-types.ts";
+import type { ContextUsage, EditorSelection, ManualEdit, ThreadChatPaths, ThreadHistoryMarkers, TurnOutcome } from "./sync-types.ts";
 import type { Operation } from "./chat-verification.ts";
 
 export { writeJsonAtomic };
@@ -75,6 +75,7 @@ export type ConfirmedWrite = {
 // are assembled separately by the worker and never belong to a replay snapshot.
 type ProjectSnapshot = Record<string, unknown> & { revision: number };
 export type ChatHistory = {
+  sealedRecovery?: ThreadHistoryMarkers["sealedRecovery"];
   turnSnapshots?: Record<string, ProjectSnapshot>;
   ptcRecovery?: {
     request: string;
@@ -311,7 +312,8 @@ export function reconcileTurnSnapshots(history: ChatHistory): boolean {
   return changed;
 }
 
-export async function loadChatHistory(file: string): Promise<ChatHistory> {
+export async function loadChatHistory(source: string | ThreadChatPaths): Promise<ChatHistory> {
+  const file = typeof source === "string" ? source : source.historyFile;
   const raw = await readJson(file);
   if (raw === undefined) return emptyHistory();
   const stored = raw as Partial<ChatHistory>;

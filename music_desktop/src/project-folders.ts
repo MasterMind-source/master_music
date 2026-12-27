@@ -1,7 +1,10 @@
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+export function isProjectId(id: string) {
+  return typeof id === "string" && uuid.test(id);
+}
 // The renderer only receives an opaque folder ID. Paths originate in the native picker.
 export function projectFolders(profile: string) {
   const registry = path.join(profile, "project-folders");
@@ -22,7 +25,7 @@ export function projectFolders(profile: string) {
     });
   }
   async function folderOf(task: string) {
-    if (!uuid.test(task)) throw Error("无效对话");
+    if (!isProjectId(task)) throw Error("无效对话");
     try {
       return await readFile(path.join(registry, task), "utf8");
     } catch (e) {
@@ -31,7 +34,7 @@ export function projectFolders(profile: string) {
   }
   async function directory(task: string) {
     const key = await folderOf(task);
-    if (!key) return path.join(profile, "tasks", task);
+    if (key === undefined) return path.join(profile, "tasks", task);
     if (!/^folder-[a-f0-9]{64}$/.test(key)) throw Error("工程目录记录损坏");
     const root = await readFile(path.join(registry, key), "utf8");
     if ((await realpath(root)) !== root) throw Error("工程目录已移动");
@@ -51,6 +54,38 @@ export function projectFolders(profile: string) {
     }
     return dest;
   }
+  // Only native registrations can select an external location. A cached group
+  // id, including a folder-* group, never authorizes opening a directory.
+  async function discover() {
+    const ids = new Set<string>();
+    for (const base of [path.join(profile, "tasks"), registry]) {
+      const entries = await readdir(base, { withFileTypes: true }).catch(error => {
+        if (error.code !== "ENOENT") throw error;
+        return [];
+      });
+      for (const entry of entries) {
+        if (isProjectId(entry.name) && (base === registry ? entry.isFile() : entry.isDirectory()))
+          ids.add(entry.name);
+      }
+    }
+    const projects = [];
+    for (const id of [...ids].sort()) {
+      const folderId = await folderOf(id);
+      const root = await directory(id);
+      const info = await lstat(root).catch(error => {
+        if (error.code !== "ENOENT") throw error;
+      });
+      if (!info) continue;
+      if (!info.isDirectory()) throw Error("作品目录无效");
+      const title = folderId ? path.basename(path.resolve(root, "../../..")) : undefined;
+      projects.push({ id, root, folderId, title });
+    }
+    return projects;
+  }
+  async function forget(id: string) {
+    if (!isProjectId(id)) throw Error("无效作品");
+    await rm(path.join(registry, id), { force: true });
+  }
   async function withNewTask<T>(
     folder: string | undefined,
     task: string,
@@ -67,5 +102,6 @@ export function projectFolders(profile: string) {
         await rm(path.join(registry, task), { force: true });
     }
   }
-  return { register, attach, folderOf, directory, withNewTask };
+  return { register, attach, folderOf, directory, withNewTask, discover, forget,
+    groupsFile: path.join(profile, "workspace-groups.json") };
 }

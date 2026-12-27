@@ -1,6 +1,14 @@
 import type { TurnSkillRef } from "../../music_agent_core/types.js" with { "resolution-mode": "import" };
 export type { TurnSkillRef };
 
+/** Main/service only. Never expose absolute file names to the renderer. */
+export type ThreadChatPaths = { historyFile: string; receiptFile: string };
+export type ThreadHistoryMarkers = {
+  lastAckedEditSeq: number;
+  compaction?: { count: number; lastCompactedAt: number; summary: string };
+  sealedRecovery?: { turnId: string; sealedAt: number; successorThreadId: string };
+};
+
 export type EditorSelection = {
   track_id: string;
   clip_id?: string;

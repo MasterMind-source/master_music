@@ -8,8 +8,43 @@ import type { ProviderInput, ProviderState } from "./model-connection";
 import type { ChatFailure, EditorSelection, ChatProgress, ChatToolEvent, LockScopeInput, MusicInvariantsView, SyncState as BaseSyncState, VelocityEditResult } from "./sync-types";
 import type { CreationMode, TurnPreferences } from "./composer-options";
 import type { ReplyStyleId } from "./reply-styles";
+import type { ThreadState } from "./workspace-task";
 export type { ChatToolEvent } from "./sync-types";
 export type SyncState = BaseSyncState & { vocalCandidate?: VocalRetuneCard };
+
+export type Group = { id: string; title: string; collapsed?: boolean; pinned?: boolean };
+// Project.id is the original task directory and MCP task_id. Group membership
+// is independent of the native folder registration.
+export type Project = {
+  id: string;
+  groupId: string;
+  title: string;
+  customTitle?: boolean;
+  projectName?: string | null;
+  archived?: boolean;
+  pinned?: boolean;
+};
+export type Thread = {
+  threadId: string;
+  title: string;
+  status: "active" | "archived";
+  createdAt: number;
+  updatedAt: number;
+  lastAccessedAt: number;
+  state: ThreadState;
+};
+export type ThreadManifest = {
+  version: 1;
+  project: Project;
+  defaultThreadId: string;
+  activeThreadId: string;
+  threads: Thread[];
+};
+export type ThreadWorkspace = {
+  groups: Group[];
+  projects: ThreadManifest[];
+  activeProjectId?: string;
+};
 
 export type InsertEffect = {
   effect_id: string;
