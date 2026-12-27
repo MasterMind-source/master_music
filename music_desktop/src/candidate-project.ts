@@ -9,7 +9,8 @@ import {
 } from "../../music_agent_core/index.ts";
 import { CheckpointStore } from "../../music_integration/index.ts";
 import { mixerSnapshot } from "./mix-evidence.ts";
-import { isVocalCandidatePreviewRequest, type CandidateOwner, type HistoryGroups, type LockConflict, type Summary,
+import { isVocalCandidatePreviewRequest, vocalDeliverables, type CandidateOwner, type HistoryGroups, type LockConflict, type Summary,
+  type VocalDeliverable,
   type VocalCandidatePreviewRequest, type VocalCandidatePreviewResult } from "./desktop-types.ts";
 import type { PreviewFile } from "./preview-file.ts";
 import { runProgram } from "./ptc.ts";
@@ -108,6 +109,7 @@ export type PeakGate = {
   non_finite: boolean;
   reason: string;
   candidate_state?: "ABORTED";
+  deliverable?: VocalDeliverable;
 };
 
 export function projectError(code: string, details?: unknown) {
@@ -115,11 +117,13 @@ export function projectError(code: string, details?: unknown) {
     // The adapter may wrap the engine error in IntegrationError.details.
     const data = (details as Body | undefined)?.details ?? details as Body | undefined;
     const peak = data?.true_peak_dbtp;
+    const deliverable = vocalDeliverables.find(form => form === data?.deliverable);
     const gate: PeakGate = {
       true_peak_dbtp: Number.isFinite(peak) ? peak : null, limit_dbtp: PEAK_LIMIT_DBTP,
       tail_truncated: data?.tail_truncated === true, non_finite: data?.non_finite === true,
       reason: data?.reason ?? "missing_true_peak",
       ...(data?.candidate_state === "ABORTED" && { candidate_state: "ABORTED" }),
+      ...(deliverable && { deliverable }),
     };
     return Object.assign(Error(code), { code, error_code: code, details: gate });
   }

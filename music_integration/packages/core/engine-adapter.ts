@@ -92,6 +92,15 @@ export const vocalBundleManifestSchema = z.object({
   result.files.every((file, index) => file.deliverable === result.deliverables[index]));
 export type VocalBundleManifest = z.infer<typeof vocalBundleManifestSchema>;
 
+const vocalBundlePeakFailure = z.object({
+  deliverable: vocalDeliverable,
+  reason: z.enum(['tail_truncated', 'non_finite_audio', 'missing_true_peak', 'true_peak_exceeded']),
+  true_peak_dbtp: z.number().finite().nullable(),
+  limit_dbtp: z.number().finite(),
+  tail_truncated: z.boolean(),
+  non_finite: z.boolean(),
+}).partial();
+
 export interface TxnPreviewWindow {
   start_sample?: number;
   end_sample?: number;
@@ -972,9 +981,10 @@ export class EngineAdapter {
             throw new IntegrationError('invalid_input', e.error_code, details.scope === 'process',
               'reduce_sound_residency_or_release_concurrent_renders', details);
           }
-          const previewOrVocalPeak = op === 'txn_preview_render' ||
-            op === 'render_bundle' && body.deliverables !== undefined && e.error_code === 'true_peak_rejected';
-          const details = previewOrVocalPeak ? e.details ?? r.details ?? e : e;
+          const vocalPeak = op === 'render_bundle' && body.deliverables !== undefined && e.error_code === 'true_peak_rejected';
+          // Lite sends vocal delivery failure details at the top level.
+          const details = vocalPeak ? vocalBundlePeakFailure.safeParse(e.details ?? r.details ?? r).data
+            : op === 'txn_preview_render' ? e.details ?? r.details ?? e : e;
           throw new IntegrationError(e.error_category, e.error_code, e.retryable, e.recovery_hint, details);
         }
         const view = this.route.getStore()?.view;

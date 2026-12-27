@@ -7,6 +7,7 @@ const { syncBuiltinESMExports } = require("node:module");
 const path = require("node:path");
 
 const substituteEncoder = require("./fixtures/encoder.cjs");
+const tempDirectory = require("./fixtures/temp-directory.cjs");
 const resources = path.resolve(__dirname, "../build/runtime");
 async function temp(t, prefix, close) {
   const scratch = path.resolve(__dirname, "../../.tmp");
@@ -81,6 +82,207 @@ test("desktop exports ordered subsets and keeps concurrent jobs, project and aud
   assert.deepEqual(await task.summary(), before);
   assert.equal(await task.render(0, 1), preview);
   await assertClean(root);
+});
+
+test("VocalDelivery names every engine true-peak rejection form through IPC", async t => {
+  const Module = require("node:module");
+  const { EventEmitter } = require("node:events");
+  const { pathToFileURL } = require("node:url");
+  const { randomUUID } = require("node:crypto");
+  const root = await tempDirectory("vocal-delivery-ipc-");
+  let shutdown;
+  t.after(async () => {
+    try { await shutdown?.(); }
+    finally { await tempDirectory.remove(root); }
+  });
+  const out = path.join(root, "delivery");
+  await mkdir(out);
+  const ui = path.join(resources, "index.html");
+  const sender = Object.assign(new EventEmitter(), { mainFrame: { url: pathToFileURL(ui).href }, send() {} });
+  const handlers = new Map();
+  const electron = {
+    app: { getPath: () => root }, protocol: { handle() {} },
+    ipcMain: { handle: (name, handler) => handlers.set(name, handler) },
+    dialog: { showOpenDialog: async () => ({ canceled: false, filePaths: [out] }) },
+  };
+  const load = Module._load;
+  try {
+    Module._load = function (name, ...args) {
+      return name === "electron" ? electron : load.call(this, name, ...args);
+    };
+    const { installProjects } = require("../dist/project-ipc.js");
+    shutdown = installProjects(() => ({ webContents: sender, isDestroyed: () => false }), ui);
+  } finally {
+    Module._load = load;
+  }
+  const id = randomUUID();
+  const call = (op, ...args) => handlers.get("desktop-project")({ sender, senderFrame: sender.mainFrame }, id, op, ...args);
+  const added = await call("addAudio", "Vox");
+  const vocalId = added.tracks.at(-1).track_id;
+  const wav = path.join(root, "silence.wav");
+  const { monoWaveHeader } = require("../dist/native-audio.js");
+  await writeFile(wav, Buffer.concat([monoWaveHeader(48000, 480), Buffer.alloc(480 * 2)]));
+  const imported = await call("importSample", vocalId, 0, added.revision, [wav]);
+  await call("mixerEdit", { target: "master", id: "master",
+    effect: { effect_id: "delay", parameters: { time_ms: 125, blend: 0.5, feedback: 0 } } }, imported.revision);
+
+  for (const form of ["master", "instrumental", "vocal_dry", "vocal_wet"]) {
+    await assert.rejects(call("exportVocalBundle", { deliverables: [form], vocalTrackIds: [vocalId], tailSeconds: 0 }), error => {
+      assert.match(error.message, /^MM-MIX-TRUE-PEAK/);
+      assert.ok(error.message.includes(`未通过检查的交付文件为 ${form}.wav。`), error.message);
+      assert.match(error.message, /未能完整检查歌曲的自然尾音.*本次导出未发布文件/);
+      return true;
+    });
+  }
+  assert.deepEqual(await readdir(out), []);
+});
+
+test("VocalDelivery selects audio only, marks changed manifests and composes native dialog slots", async () => {
+  const { buildSync } = require("esbuild");
+  const { renderToStaticMarkup } = require("react-dom/server");
+  const src = path.resolve(__dirname, "../src");
+  const { outputFiles: [bundle] } = buildSync({
+    stdin: { contents: 'export { VocalDelivery } from "./arranger"; export { ExportModal } from "./export-modal";', resolveDir: src },
+    write: false, bundle: true, platform: "node", format: "cjs", jsx: "automatic", packages: "external",
+  });
+  // Stub hook state and refs so the renderer interactions can run without a desktop display.
+  let hooks, index, effects;
+  const document = { body: {}, activeElement: null };
+  const react = {
+    ...require("react"),
+    useState(initial) {
+      const slot = hooks[index++] ??= { value: initial };
+      return [slot.value, next => { slot.value = typeof next === "function" ? next(slot.value) : next; }];
+    },
+    useRef(initial) { return hooks[index++] ??= { current: initial }; },
+    useEffect(effect, deps) { react.useLayoutEffect(effect, deps); },
+    useLayoutEffect(effect, deps) {
+      const slot = hooks[index++] ??= {};
+      if (!slot.deps || deps.some((dep, i) => !Object.is(dep, slot.deps[i]))) {
+        slot.deps = deps;
+        effects.push(() => { slot.cleanup?.(); slot.cleanup = effect(); });
+      }
+    },
+  };
+  const ui = {};
+  new Function("module", "require", "document", bundle.text)(ui, name => {
+    if (name === "react") return react;
+    if (name === "react-dom") return { ...require(name), createPortal: (child, target) => {
+      assert.equal(target, document.body);
+      return child;
+    } };
+    return require(name);
+  }, document);
+  function mount(component) {
+    const slots = [];
+    return {
+      render(props) {
+        hooks = slots;
+        index = 0;
+        effects = [];
+        return component(props);
+      },
+      layout() { for (const effect of effects) effect(); },
+      unmount() { for (const slot of slots) slot.cleanup?.(); },
+    };
+  }
+  function find(node, predicate) {
+    if (!node?.props) return undefined;
+    if (predicate(node)) return node;
+    return [node.props.children].flat(Infinity).map(child => find(child, predicate)).find(Boolean);
+  }
+  const byId = (tree, id) => find(tree, node => node.props["data-testid"] === `vocal-export-${id}`);
+  const instrument = { kind: "midi", track_id: "midi-vox", name: "Vox", role: "vocal" };
+  const keys = { kind: "instrument", track_id: "midi-lead", name: "主唱" };
+  const backing = { kind: "audio", track_id: "backing", name: "Backing" };
+  const voice = { kind: "audio", track_id: "voice", name: "Take 1", role_hint: "lead_vocal" };
+  const requests = [];
+  const result = { outDir: "/delivery", manifestPath: "/delivery/manifest.json", files: [], nonlinearSumCaveat: "自然混音" };
+  let nextResult = result;
+  const delivery = mount(ui.exports.VocalDelivery);
+  const props = { open: true, revision: 4, tracks: [instrument, keys, backing, voice], children: slots => slots,
+    submit: async request => { requests.push(request); return nextResult; }, cancel: async () => {} };
+  function render() {
+    const view = delivery.render(props);
+    delivery.layout();
+    return view;
+  }
+  const panel = () => render().alternateActions;
+  const mark = () => /data-historical="(true|false)"/.exec(renderToStaticMarkup(panel()))?.[1];
+  const change = (id, target) => byId(panel(), id).props.onChange({ target });
+  render().headerActions.props.onClick();
+  assert.match(renderToStaticMarkup(panel()), /匹配 1 条人声音频轨。已自动选择 1 条音频轨/);
+  assert.doesNotMatch(renderToStaticMarkup(panel()), /midi-vox|midi-lead|已回退/);
+  props.tracks = [instrument, keys, backing, { ...voice, role_hint: undefined }];
+  assert.match(renderToStaticMarkup(panel()), /匹配 0 条人声音频轨。已回退到全部 2 条音频轨/);
+  props.tracks = [instrument, keys];
+  assert.match(renderToStaticMarkup(panel()), /匹配 0 条人声音频轨。当前工程没有音频轨/);
+  props.tracks = [instrument, keys, backing, voice];
+
+  byId(panel(), "submit").props.onClick();
+  await Promise.resolve();
+  assert.deepEqual(requests[0].vocalTrackIds, ["voice"]);
+  assert.equal(mark(), "false");
+  change("deliverable-vocal_wet", { checked: true });
+  assert.equal(mark(), "true");
+  change("deliverable-vocal_wet", { checked: false });
+  change("trim", { value: "-2.5" });
+  assert.equal(mark(), "true");
+  change("trim", { value: "" });
+  change("tail", { value: "12" });
+  assert.equal(mark(), "true");
+  change("tail", { value: "" });
+  const backingInput = find(panel(), node => node.props["data-track-id"] === "backing");
+  backingInput.props.onChange({ target: { checked: true } });
+  assert.equal(mark(), "true");
+  assert.match(renderToStaticMarkup(panel()), /已手动选择 2 条音频轨.*历史交付清单/);
+  find(panel(), node => node.props["data-track-id"] === "backing").props.onChange({ target: { checked: false } });
+  assert.equal(mark(), "false");
+
+  props.open = false;
+  render();
+  props.open = true;
+  props.revision++;
+  assert.equal(render().alternateActions, undefined);
+  render().headerActions.props.onClick();
+  assert.equal(mark(), "true");
+  nextResult = null;
+  byId(panel(), "submit").props.onClick();
+  await Promise.resolve();
+  assert.equal(mark(), "true");
+  assert.match(renderToStaticMarkup(panel()), /导出已取消/);
+  nextResult = { ...result, manifestPath: "/new-delivery/manifest.json" };
+  change("trim", { value: "-2.5" });
+  change("tail", { value: "12" });
+  byId(panel(), "submit").props.onClick();
+  await Promise.resolve();
+  assert.deepEqual(requests.at(-1), { deliverables: ["master"], vocalTrackIds: ["voice"], masterTrimDb: -2.5, tailSeconds: 12 });
+  assert.equal(mark(), "false");
+  assert.match(renderToStaticMarkup(panel()), /\/new-delivery\/manifest\.json/);
+
+  const vocalSource = (await readFile(path.join(src, "arranger.tsx"), "utf8")).split("function VocalDeliveryManifest")[1].split("export function Arranger")[0];
+  const modalSource = await readFile(path.join(src, "export-modal.tsx"), "utf8");
+  assert.doesNotMatch(vocalSource, /\b(?:document|createPortal)\b|\.(?:closest|parentElement|querySelector)\b/);
+  assert.doesNotMatch(modalSource, /\.(?:getElementById|querySelector(?:All)?|closest|parentElement)\b/);
+  const modal = mount(ui.exports.ExportModal);
+  let closed = 0, prevented = 0, shown = 0, nativeClosed = 0;
+  const modalProps = { tracks: [], initialTracks: null, missing: [], close: () => closed++, ...render() };
+  const dialog = modal.render(modalProps);
+  dialog.props.ref.current = { showModal: () => shown++, close: () => nativeClosed++, contains: () => false };
+  modal.layout();
+  assert.equal(dialog.type, "dialog");
+  assert.equal(shown, 1);
+  assert.equal(dialog.props["aria-labelledby"], "export-title");
+  assert.ok(find(dialog, node => node.props["aria-label"] === "关闭导出").props.autoFocus);
+  assert.equal(byId(dialog, "toggle").props["aria-controls"], byId(dialog, "panel").props.id);
+  assert.equal(find(dialog, node => node.props["aria-label"] === "导出范围"), undefined);
+  const escape = { preventDefault() { prevented++; } };
+  dialog.props.onCancel(escape);
+  modal.render({ ...modalProps, exporting: true }).props.onCancel(escape);
+  assert.equal(prevented, 2);
+  assert.equal(closed, 1);
+  modal.unmount();
+  assert.equal(nativeClosed, 1);
 });
 
 test("portable MP3 uses the selected mix at 48 kHz stereo 320 kbps, then removes its temporary WAV", async t => {

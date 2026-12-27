@@ -2,7 +2,7 @@ import { isTheme, saveTheme, themeBackground, readSongMeta, writeSongMeta } from
 import { ListenRefineLease } from "./listen-lease";
 import { roundLimit, type Phase, type RefineOptions, type RefineState } from "./listen-contract";
 import { printScore } from "./score-print";
-import { scoreGrids, type ScoreGrid, audioPresets, type AudioPreset, isReferenceMeter, isVocalCandidatePreviewRequest, type MixerEdit, type MixOptions, type MixBinding, type MixWindow, type MixResult } from "./desktop-types.js";
+import { scoreGrids, type ScoreGrid, audioPresets, type AudioPreset, vocalDeliverables, isReferenceMeter, isVocalCandidatePreviewRequest, type MixerEdit, type MixOptions, type MixBinding, type MixWindow, type MixResult } from "./desktop-types.js";
 import { vocalMarker, vocalFilePrefix, AUDIO_MAX_BYTES, AudioError, NativeAudio, audioFailure, nativeAudioFFmpeg, type AudioClipRange, type ListeningAudioSource, type ListeningRequest, type ListeningSource } from "./native-audio";
 import type { SkillStore } from "../../music_agent_core/types.js" with { "resolution-mode": "import" };
 import { checkedCreationMode, checkedSkills, vocalRetuneOption, type CreationMode, type ModelPick, type TurnPreferences, type VocalTask } from "./composer-options";
@@ -784,10 +784,12 @@ export function installProjects(
         const outcome = exporting && code === "true_peak_rejected" ? "本次导出未发布文件。" :
           op === "optimizeMix" && code !== "true_peak_rejected" ? "本次混音已丢弃，当前工程和撤销记录已保留。" : "";
         const details = error.details as { deliverable?: unknown; reason?: unknown } | undefined;
-        const dryPeak = op === "exportVocalBundle" && code === "true_peak_rejected" &&
-          details?.deliverable === "vocal_dry" && details.reason === "true_peak_exceeded";
+        const deliverable = op === "exportVocalBundle" && code === "true_peak_rejected"
+          ? vocalDeliverables.find(form => form === details?.deliverable) : undefined;
+        const failedFile = deliverable ? `未通过检查的交付文件为 ${deliverable}.wav。` : "";
+        const dryPeak = deliverable === "vocal_dry" && details?.reason === "true_peak_exceeded";
         const steps = dryPeak ? ["请降低所选人声片段的增益，再重新导出。"] : guidance.steps;
-        throw Error([`${guidance.code} · ${guidance.title}。`, guidance.summary, outcome, ...steps]
+        throw Error([`${guidance.code} · ${guidance.title}。`, failedFile, guidance.summary, outcome, ...steps]
           .filter(Boolean).join(" "), { cause: error });
       }
     }

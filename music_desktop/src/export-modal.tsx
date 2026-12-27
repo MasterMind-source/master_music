@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { scoreGrids, type AudioPreset, type ExportFormat, type ScoreGrid, type Track } from "./desktop-types";
 import { SafeExport, type SafeCopy } from "./safe-export";
@@ -8,9 +8,14 @@ const audioFormats = [
   ["midi", "导出整曲 MIDI"], ["stems", "导出分轨"], ["daw", "导出 DAW 交接包"],
 ] as const;
 
+export type ExportModalSlots = {
+  headerActions?: ReactNode;
+  alternateActions?: ReactNode;
+};
+
 export function ExportModal({ tracks, currentTrack, initialTracks, scope, grid, setGrid, packageAudio,
   setPackageAudio, busy, exporting, message, missing, retry, bindAndRetry, copy, confirmCopy,
-  dismissCopy, cancel, close, submit }: {
+  dismissCopy, cancel, close, submit, headerActions, alternateActions }: ExportModalSlots & {
   tracks: Track[];
   currentTrack?: string;
   initialTracks: string[] | null;
@@ -35,13 +40,14 @@ export function ExportModal({ tracks, currentTrack, initialTracks, scope, grid, 
   const dialog = useRef<HTMLDialogElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
   const cancelButton = useRef<HTMLButtonElement>(null);
+  const trackInputs = useRef(new Map<string, HTMLInputElement>());
   const [selected, setSelected] = useState(initialTracks);
   const [anchor, setAnchor] = useState(currentTrack);
   const allIds = tracks.map(track => track.track_id);
   const active = selected === null ? allIds : allIds.filter(id => selected.includes(id));
   const allSelected = allIds.length > 0 && active.length === allIds.length;
   const disabled = busy || exporting;
-  const canCancel = !!cancel;
+  const canCancel = !alternateActions && !!cancel;
 
   useLayoutEffect(() => {
     const element = dialog.current!;
@@ -68,12 +74,8 @@ export function ExportModal({ tracks, currentTrack, initialTracks, scope, grid, 
     setSelected(active.includes(id) ? active.filter(track => track !== id) : [...active, id]);
   }
 
-  return createPortal(<dialog ref={dialog} className="workbench-dialog export-dialog" aria-labelledby="export-title"
-    onCancel={event => { event.preventDefault(); if (!exporting) close(); }}>
-    <header><h2 id="export-title">导出工程</h2>
-      <button ref={closeButton} type="button" aria-label="关闭导出" autoFocus disabled={exporting} onClick={close}>×</button>
-    </header>
-    <div className="export-actions">
+  const actions = alternateActions ?? (
+    <>
       <section aria-label="导出范围">
         <div className="export-header-row">
           <small>{scope} · {allSelected ? `全部 ${allIds.length} 轨` : `已选 ${active.length} / ${allIds.length} 轨`}</small>
@@ -91,10 +93,13 @@ export function ExportModal({ tracks, currentTrack, initialTracks, scope, grid, 
             onClick={event => {
               if (!event.shiftKey) return;
               event.preventDefault();
-              event.currentTarget.querySelector("input")?.focus();
+              trackInputs.current.get(track.track_id)?.focus();
               toggle(track.track_id, true);
             }}>
-            <input type="checkbox" checked={active.includes(track.track_id)} disabled={exporting}
+            <input ref={input => {
+              if (input) trackInputs.current.set(track.track_id, input);
+              else trackInputs.current.delete(track.track_id);
+            }} type="checkbox" checked={active.includes(track.track_id)} disabled={exporting}
               onChange={() => toggle(track.track_id, false)} />
             <span title={track.name}>{track.name}</span>
             {track.kind === "audio" && <small>音频</small>}
@@ -139,8 +144,17 @@ export function ExportModal({ tracks, currentTrack, initialTracks, scope, grid, 
         {bindAndRetry && <button type="button" disabled={disabled} onClick={bindAndRetry}>绑定默认音色并导出</button>}
       </section>}
       {copy && <SafeExport copy={copy} busy={disabled} confirm={confirmCopy} close={dismissCopy} />}
-    </div>
-    {(message || exporting) && <footer>
+    </>
+  );
+
+  return createPortal(<dialog ref={dialog} className="workbench-dialog export-dialog" aria-labelledby="export-title"
+    onCancel={event => { event.preventDefault(); if (!exporting) close(); }}>
+    <header><h2 id="export-title">导出工程</h2>
+      <button ref={closeButton} type="button" aria-label="关闭导出" autoFocus disabled={exporting} onClick={close}>×</button>
+      {headerActions}
+    </header>
+    <div className="export-actions">{actions}</div>
+    {!alternateActions && (message || exporting) && <footer>
       <span role="status">{message || (cancel ? "正在导出…" : "正在准备导出…")}</span>
       {cancel && <button ref={cancelButton} type="button" onClick={cancel}>取消导出</button>}
     </footer>}

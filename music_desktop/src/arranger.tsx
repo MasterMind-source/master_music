@@ -1,10 +1,9 @@
 import { useTheme, canvasColors, trackShades } from "./theme";
 import { safeCopy, verifiedCopy, type SafeCopy } from "./safe-export";
-import { ExportModal } from "./export-modal";
+import { ExportModal, type ExportModalSlots } from "./export-modal";
 import { Mixer } from "./mixer";
 import { MixPreview, matchGain, type MixSide, type useMixOptimization } from "./mix-optimization";
 import { useMemo, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ComponentProps, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from "react";
-import { createPortal } from "react-dom";
 import { barAt, barBeat, beatSeconds, secondsBeat, visibleBarlines } from "./transport";
 import { createPlayhead, playbackBeat, splitPosition, type Playhead } from "./arranger-playhead";
 import { vocalDeliverables } from "./desktop-types";
@@ -809,14 +808,16 @@ function vocalDeliveryError(error: unknown) {
   return "无法完成多形态成品交付，请检查工程和交付目录后重试。";
 }
 
-function VocalDeliveryManifest({ result, card }: {
+function VocalDeliveryManifest({ result, historical, card }: {
   result: VocalBundleExportResult;
+  historical: boolean;
   card: RefObject<HTMLElement | null>;
 }) {
   const caveat = /\p{Script=Han}/u.test(result.nonlinearSumCaveat) ? result.nonlinearSumCaveat : vocalSumCaveat;
   return <section ref={card} tabIndex={-1} className="vocal-export-manifest" aria-labelledby="vocal-export-manifest-title"
-    data-testid="vocal-export-manifest">
-    <h3 id="vocal-export-manifest-title">交付清单</h3>
+    data-testid="vocal-export-manifest" data-historical={historical}>
+    <h3 id="vocal-export-manifest-title">{historical ? "历史交付清单" : "交付清单"}</h3>
+    {historical && <p role="status">工程修订或交付选项已变更。以下为上次成功导出的文件。</p>}
     <dl>
       <dt>交付目录</dt><dd data-testid="vocal-export-out-dir">{result.outDir}</dd>
       <dt>manifest.json</dt><dd data-testid="vocal-export-manifest-path">{result.manifestPath}</dd>
@@ -838,52 +839,73 @@ function VocalDeliveryManifest({ result, card }: {
   </section>;
 }
 
-function VocalDelivery({ tracks, busy, exporting, submit, cancel }: {
-  tracks: Track[];
+export function VocalDelivery({ open, tracks, revision, busy, exporting, submit, cancel, children }: {
+  open: boolean;
+  tracks?: Track[];
+  revision: number;
   busy: boolean;
   exporting: boolean;
   submit(request: VocalBundleExportRequest): Promise<VocalBundleExportResult | null | undefined>;
   cancel?: () => Promise<void>;
+  children(slots: ExportModalSlots): ReactNode;
 }) {
-  const [dialog, setDialog] = useState<{ header: HTMLElement; actions: HTMLElement }>();
   const [expanded, setExpanded] = useState(false);
   const [deliverables, setDeliverables] = useState<VocalDeliverable[]>(["master"]);
   const [selection, setSelection] = useState<string[]>();
-  const [result, setResult] = useState<VocalBundleExportResult>();
+  const [trim, setTrim] = useState("");
+  const [tail, setTail] = useState("");
+  const [lastDelivery, setLastDelivery] = useState<{
+    result: VocalBundleExportResult; revision: number; settings: string;
+  }>();
   const [feedback, setFeedback] = useState<{ message: string; error?: boolean }>();
   const [canceling, setCanceling] = useState(false);
   const cancelButton = useRef<HTMLButtonElement>(null);
   const manifest = useRef<HTMLElement>(null);
 
+  useEffect(() => {
+    if (!open) {
+      setExpanded(false);
+      setFeedback(undefined);
+    }
+  }, [open]);
   useLayoutEffect(() => {
-    // The standard export component owns the native dialog and its close behavior.
-    const header = document.getElementById("export-title")?.parentElement;
-    const actions = header?.closest("dialog")?.querySelector<HTMLElement>(".export-actions");
-    if (header && actions) setDialog({ header, actions });
-  }, []);
+    if (expanded && exporting) cancelButton.current?.focus();
+  }, [expanded, exporting]);
   useLayoutEffect(() => {
-    if (!expanded) return;
-    if (exporting) cancelButton.current?.focus();
-    else if (result) manifest.current?.focus();
-  }, [expanded, exporting, result]);
+    if (lastDelivery) manifest.current?.focus();
+  }, [lastDelivery]);
 
-  const namedVocals = tracks.filter(track => [track.role, track.role_hint, track.name].some(label =>
+  if (!open || !tracks) return children({});
+
+  const audioTracks = tracks.filter(track => track.kind === "audio");
+  const namedVocals = audioTracks.filter(track => [track.role, track.role_hint, track.name].some(label =>
     /\b(?:vocals?|vox)\b|人声|主唱|声乐|歌声/u.test(label?.toLowerCase().replace(/[_-]/g, " ") ?? "")));
-  const suggested = namedVocals.length ? namedVocals : tracks.filter(track => track.kind === "audio");
-  const vocalTrackIds = selection === undefined ? suggested.map(track => track.track_id)
-    : tracks.filter(track => selection.includes(track.track_id)).map(track => track.track_id);
+  const suggested = namedVocals.length ? namedVocals : audioTracks;
+  const vocalTrackIds = (selection === undefined ? suggested
+    : audioTracks.filter(track => selection.includes(track.track_id))).map(track => track.track_id);
+  const trackStatus = selection !== undefined ? `已手动选择 ${vocalTrackIds.length} 条音频轨。`
+    : namedVocals.length ? `已自动选择 ${vocalTrackIds.length} 条音频轨。`
+    : audioTracks.length ? `已回退到全部 ${audioTracks.length} 条音频轨。` : "当前工程没有音频轨。";
+  const masterTrimDb = trim === "" ? undefined : Number(trim);
+  const tailSeconds = tail === "" ? undefined : Number(tail);
+  const request: VocalBundleExportRequest = {
+    deliverables: vocalDeliverables.filter(form => deliverables.includes(form)), vocalTrackIds, masterTrimDb, tailSeconds,
+  };
+  const settings = JSON.stringify(request);
+  const historical = !!lastDelivery && (lastDelivery.revision !== revision || lastDelivery.settings !== settings);
   const hint = !deliverables.length ? "请至少选择一种交付形式。"
     : !vocalTrackIds.length && deliverables.some(form => form !== "master")
-      ? "导出纯伴奏或人声分轨时，请至少选择一条人声音轨。" : "";
+      ? "导出纯伴奏或人声分轨时，请至少选择一条人声音轨。"
+      : masterTrimDb !== undefined && !(masterTrimDb >= -120 && masterTrimDb <= 0) ? "主输出衰减须在 -120 至 0 dB 之间。"
+      : tailSeconds !== undefined && !(tailSeconds >= 0 && tailSeconds <= 60) ? "尾音上限须在 0 至 60 秒之间。" : "";
   const disabled = busy || exporting || canceling;
 
   async function startDelivery() {
     if (disabled || hint) return;
     setFeedback(undefined);
-    setResult(undefined);
     try {
-      const delivered = await submit({ deliverables: vocalDeliverables.filter(form => deliverables.includes(form)), vocalTrackIds });
-      if (delivered) setResult(delivered);
+      const delivered = await submit(request);
+      if (delivered) setLastDelivery({ result: delivered, revision, settings });
       else if (delivered === null) setFeedback({ message: exportCancelled });
     } catch (error) {
       const message = vocalDeliveryError(error);
@@ -903,12 +925,11 @@ function VocalDelivery({ tracks, busy, exporting, submit, cancel }: {
     }
   }
 
-  if (!dialog) return null;
-  return <>
-    {createPortal(<button type="button" className="vocal-export-toggle" aria-expanded={expanded}
+  return children({
+    headerActions: <button type="button" className="vocal-export-toggle" aria-expanded={expanded}
       aria-controls={expanded ? "vocal-export-panel" : undefined} disabled={exporting}
-      data-testid="vocal-export-toggle" onClick={() => setExpanded(open => !open)}>多形态成品交付</button>, dialog.header)}
-    {expanded && createPortal(<div id="vocal-export-panel" className="vocal-export-panel" data-testid="vocal-export-panel">
+      data-testid="vocal-export-toggle" onClick={() => setExpanded(value => !value)}>多形态成品交付</button>,
+    alternateActions: expanded ? <div id="vocal-export-panel" className="vocal-export-panel" data-testid="vocal-export-panel">
       <fieldset disabled={disabled} className="vocal-export-options" data-testid="vocal-export-deliverables">
         <legend>交付形式</legend>
         <div>{vocalDeliverables.map(form => <label key={form}>
@@ -918,21 +939,31 @@ function VocalDelivery({ tracks, busy, exporting, submit, cancel }: {
           <span>{vocalDeliverableLabels[form]}</span>
         </label>)}</div>
       </fieldset>
-      <fieldset disabled={disabled} className="vocal-export-options">
+      <fieldset disabled={disabled} className="vocal-export-options" aria-describedby="vocal-export-track-status">
         <legend>指定人声音轨</legend>
+        <p id="vocal-export-track-status" data-testid="vocal-export-track-status">
+          优先匹配人声标识轨，无匹配才回退全部音频轨。匹配 {namedVocals.length} 条人声音频轨。{trackStatus}
+        </p>
         <div className="vocal-export-tracks" data-testid="vocal-export-tracks">
-          {tracks.map(track => <label key={track.track_id}>
+          {audioTracks.map(track => <label key={track.track_id}>
             <input type="checkbox" checked={vocalTrackIds.includes(track.track_id)}
               data-testid="vocal-export-track" data-track-id={track.track_id}
               onChange={event => setSelection(event.target.checked
                 ? [...vocalTrackIds, track.track_id] : vocalTrackIds.filter(id => id !== track.track_id))} />
             <span title={track.name}>{track.name}</span>
-            {track.kind === "audio" && <small>音频</small>}
           </label>)}
-          {!tracks.length && <small>工程暂无音轨。</small>}
         </div>
       </fieldset>
-      {!result && <div className="vocal-export-note" data-testid="vocal-export-note">
+      <fieldset disabled={disabled} className="vocal-export-options">
+        <legend>渲染参数</legend>
+        <div>
+          <label>主输出衰减（dB） <input type="number" min={-120} max={0} step="any" placeholder="0"
+            value={trim} onChange={event => setTrim(event.target.value)} data-testid="vocal-export-trim" /></label>
+          <label>尾音上限（秒） <input type="number" min={0} max={60} step="any" placeholder="默认"
+            value={tail} onChange={event => setTail(event.target.value)} data-testid="vocal-export-tail" /></label>
+        </div>
+      </fieldset>
+      {(!lastDelivery || historical) && <div className="vocal-export-note" data-testid="vocal-export-note">
         <p>发布前会检查整曲及完整自然尾音，所有交付音频的真峰值须低于 -0.3 dBTP。通过后，音频和 manifest.json 将一次性写入新建目录。</p>
         <p>{vocalSumCaveat}</p>
       </div>}
@@ -948,9 +979,9 @@ function VocalDelivery({ tracks, busy, exporting, submit, cancel }: {
       </div>
       {feedback && <p className="vocal-export-feedback" role={feedback.error ? "alert" : "status"}
         data-testid={feedback.error ? "vocal-export-error" : "vocal-export-status"}>{feedback.message}</p>}
-      {result && <VocalDeliveryManifest result={result} card={manifest} />}
-    </div>, dialog.actions)}
-  </>;
+      {lastDelivery && <VocalDeliveryManifest result={lastDelivery.result} card={manifest} historical={historical} />}
+    </div> : undefined,
+  });
 }
 
 export function Arranger({
@@ -975,6 +1006,7 @@ export function Arranger({
   mixer,
   onMixer,
   optimization,
+  exportFocusFallback,
   referenceOpen,
   onReference,
   dockHandle,
@@ -1004,6 +1036,7 @@ export function Arranger({
   referenceOpen: boolean;
   onReference: (trigger: HTMLButtonElement) => void;
   dockHandle?: ReactNode;
+  exportFocusFallback?: RefObject<HTMLButtonElement | null>;
   renderReferenceDock?: (props: Pick<ComponentProps<typeof ReferenceSetup>,
     "audio" | "stemAudio" | "revision" | "isEmptyProject" | "renderRange" | "renderSeconds" | "onPlay" | "onImported" | "onSaved">) => ReactNode;
 }) {
@@ -3699,51 +3732,53 @@ export function Arranger({
           )}
         </div>
       )}
-      {exportOpen && <ExportModal
-        tracks={lanes.map(lane => lane.track)}
-        currentTrack={pick?.track}
-        initialTracks={multiTracks.length ? multiTracks : pick?.explicit ? [pick.track] : null}
-        scope={barSpan(transport.range[0] - 1, transport.range[1])}
-        grid={grid}
-        setGrid={setGrid}
-        packageAudio={packageAudio}
-        setPackageAudio={setPackageAudio}
-        busy={busy || rendering}
-        exporting={exporting}
-        message={exportMessage}
-        missing={exportMissing}
-        retry={failedExport.current ? () => retryExport() : undefined}
-        bindAndRetry={failedExport.current && !failedExport.current.safe && exportMissing.length &&
-          exportMissing.every(track => !track.sound_binding)
-          ? () => retryExport(true) : undefined}
-        copy={copy?.revision === rev ? copy : undefined}
-        confirmCopy={safe => void runExport({ format: safe.format, range: safe.range, trackIds: safe.trackIds, safe })}
-        dismissCopy={() => setCopy(undefined)}
-        cancel={cancelExport ? () => void cancelExport().catch(error => {
-          if (alive.current) setExportMessage(String(error));
-        }) : undefined}
-        close={() => {
-          if (exportLock.current) return;
-          setExportOpen(false);
-          requestAnimationFrame(() => {
-            const trigger = exportTrigger.current;
-            if (trigger?.getClientRects().length) trigger.focus();
-            else document.querySelector<HTMLButtonElement>(".window-bar button[aria-keyshortcuts='Control+Shift+E Meta+Shift+E']")?.focus();
-          });
-        }}
-        submit={(format, trackIds) => void runExport({
-          format, range: transport.range, trackIds,
-          packageAudio: format === "package" ? packageAudio : undefined,
-          grid: format === "musicxml" || format === "pdf" || format === "package" ? grid : undefined,
-        })}
-      />}
-      {exportOpen && mixState?.vocalExportV1 === true && <VocalDelivery
-        tracks={mixState.tracks}
+      <VocalDelivery open={exportOpen}
+        tracks={mixState?.vocalExportV1 === true ? mixState.tracks : undefined}
+        revision={rev}
         busy={busy || rendering}
         exporting={exporting}
         submit={runVocalExport}
-        cancel={cancelExport}
-      />}
+        cancel={cancelExport}>
+        {slots => exportOpen && <ExportModal
+          {...slots}
+          tracks={lanes.map(lane => lane.track)}
+          currentTrack={pick?.track}
+          initialTracks={multiTracks.length ? multiTracks : pick?.explicit ? [pick.track] : null}
+          scope={barSpan(transport.range[0] - 1, transport.range[1])}
+          grid={grid}
+          setGrid={setGrid}
+          packageAudio={packageAudio}
+          setPackageAudio={setPackageAudio}
+          busy={busy || rendering}
+          exporting={exporting}
+          message={exportMessage}
+          missing={exportMissing}
+          retry={failedExport.current ? () => retryExport() : undefined}
+          bindAndRetry={failedExport.current && !failedExport.current.safe && exportMissing.length &&
+            exportMissing.every(track => !track.sound_binding)
+            ? () => retryExport(true) : undefined}
+          copy={copy?.revision === rev ? copy : undefined}
+          confirmCopy={safe => void runExport({ format: safe.format, range: safe.range, trackIds: safe.trackIds, safe })}
+          dismissCopy={() => setCopy(undefined)}
+          cancel={cancelExport ? () => void cancelExport().catch(error => {
+            if (alive.current) setExportMessage(String(error));
+          }) : undefined}
+          close={() => {
+            if (exportLock.current) return;
+            setExportOpen(false);
+            requestAnimationFrame(() => {
+              const trigger = exportTrigger.current;
+              if (trigger?.getClientRects().length) trigger.focus();
+              else exportFocusFallback?.current?.focus();
+            });
+          }}
+          submit={(format, trackIds) => void runExport({
+            format, range: transport.range, trackIds,
+            packageAudio: format === "package" ? packageAudio : undefined,
+            grid: format === "musicxml" || format === "pdf" || format === "package" ? grid : undefined,
+          })}
+        />}
+      </VocalDelivery>
       {!!(invariants?.sections.length || lockedScopes?.length || lanes.length) && (
         <div
           className="section-lock-bar"

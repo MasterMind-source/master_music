@@ -611,6 +611,7 @@ function App({ initial }: { initial: Workspace }) {
   const [compactNav, setCompactNav] = useState(false);
   const nav = compact ? compactNav : wideNav;
   const navToggle = useRef<HTMLButtonElement>(null);
+  const studioToggle = useRef<HTMLButtonElement>(null);
   const soundsToggle = useRef<HTMLButtonElement>(null);
   const sidebar = useRef<HTMLElement>(null);
   function setNav(next: boolean, focus = true) {
@@ -2326,13 +2327,13 @@ function App({ initial }: { initial: Workspace }) {
         tasks={tasks.map(t => ({ ...t, title: threadLabel(t) }))}
         projects={projects.map(p => ({ ...p, title: projectLabel(p) }))} groups={groups}
         select={id => void selectConversation(id)} close={closeSearch}/>}
-      {/* Arranger keyboard handling and export focus recovery use this container. */}
+      {/* Arranger keyboard handling uses this container. */}
       <div className="window-bar">
         <button ref={navToggle} className="corner-control sidebar-toggle" type="button"
           title="项目导航 (Ctrl/⌘+B)" aria-label="展开或收起侧栏"
           aria-controls="project-sidebar" aria-expanded={nav} aria-keyshortcuts="Control+B Meta+B"
           onClick={() => setNav(!nav)}><Icon name="panels"/></button>
-        <button className="corner-control pane-toggle" type="button"
+        <button ref={studioToggle} className="corner-control pane-toggle" type="button"
           title={returnToChat ? "返回对话" : "编曲时间线"}
           aria-label={compact ? (returnToChat ? "返回对话" : "编曲台") : "展开或收起编曲台"}
           aria-expanded={compact ? undefined : arranging} aria-keyshortcuts="Control+Shift+E Meta+Shift+E"
@@ -3183,6 +3184,7 @@ function App({ initial }: { initial: Workspace }) {
                 setDock({ kind: "sounds", track });
               }}
               onUseAuditionNote={bringAuditionNoteToChat}
+              exportFocusFallback={studioToggle}
               mixer={dock?.kind === "mixer" && workspaceView !== "chat"}
               onMixer={toggleMixer}
               optimization={optimization}
