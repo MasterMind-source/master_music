@@ -129,21 +129,21 @@ export function MixPreview({ result, side, aligned, setAligned, choose, expired,
   </div>;
 }
 
-export function useMixOptimization(id: string, model: ModelPick | undefined, summary: Summary | undefined,
+export function useMixOptimization(id: string, threadId: string, model: ModelPick | undefined, summary: Summary | undefined,
   blocked: boolean, pending?: SyncState["pendingMix"]) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [states, setStates] = useState<Record<string, MixState>>({});
   const [source, setSource] = useState<{ revision: number; tracks: string[] }>();
   const [reference, setReference] = useState<ReferenceReading | null>(null);
-  const state = states[id];
+  const state = states[threadId];
   const result = state?.result;
   const draft = result?.state === "ACTIVE" ? result : undefined;
   const active = draft && { txn_id: draft.txn_id, candidate_revision: draft.candidate_revision, audio_digest: draft.audio_digest };
   const binding = active ?? pending;
   const busy = blocked || !!state?.busy;
-  const update = (next: MixState) => setStates(prev => ({ ...prev, [id]: next }));
+  const update = (next: MixState) => setStates(prev => ({ ...prev, [threadId]: next }));
   const reason = binding ? "请先应用或放弃当前候选" : blocked ? "请先结束当前任务或核对工程" : refineBlock(summary);
-  useEffect(() => { setSource(undefined); }, [id]);
+  useEffect(() => { setSource(undefined); }, [threadId]);
   useEffect(() => {
     setReference(null);
     if (!source) return;
@@ -203,6 +203,7 @@ export function useMixOptimization(id: string, model: ModelPick | undefined, sum
   </section>;
   return {
     card, result, preview, resign, busy, pending: !!binding,
+    receiveHostMix: (result: MixResult) => update({ result }),
     reading: !draft && result?.revision === summary?.revision ? result?.after : undefined,
     trigger: (openMixer?: () => void, tracks: string[] = []) =>
       <button type="button" className="mix-optimize" disabled={!!reason || busy} title={reason}

@@ -727,6 +727,10 @@ export type HostActionProposal = {
   projectId: string; threadId: string; turnId: string; revision: number;
   action: HostAction; token: string; expiresAt: number;
 };
+export type LiveAssetStatus = {
+  reference?: boolean; styles?: boolean; takes?: boolean; sounds?: boolean;
+  candidate: "mix" | "vocal" | "bass" | "other-thread" | "active" | "none";
+};
 export type HostActionResult = {
   message: string;
   mix?: MixResult;
@@ -871,7 +875,9 @@ export interface Desktop extends ListenDesktop {
   deleteProject(request: DeleteProjectRequest): Promise<void>;
   steerChat: (id: ProjectAddress, turnId: string, text: string, creationMode?: CreationMode) => Promise<void>;
   cancelChat: (id: ProjectAddress, turnId?: string) => Promise<void>;
-  onHostAction(listener: (proposal: HostActionProposal) => void): () => void;
+  liveAssetStatus(id: string): Promise<LiveAssetStatus>;
+  onLiveAssetsChanged(listener: (id: string) => void): () => void;
+  onHostAction(listener: (proposal: HostActionProposal | null) => void): () => void;
   confirmHostAction(token: string): Promise<HostActionResult>;
   dismissHostAction(token: string): Promise<void>;
   onChatProgress: (f: (id: string, turnId: string, event: ChatProgress) => void) => () => void;

@@ -1,5 +1,5 @@
 import type { BackingPreviewOptions, VocalCaptureFinishedTake, VocalTakeCommitRequest, ProjectVersion, VersionPage, VersionRestore } from "./desktop-types.ts";
-import type { HostAction, HostActionResult, StyleGuidance, StyleRequest } from "./desktop-types.ts";
+import type { HostAction, HostActionResult, LiveAssetStatus, StyleGuidance, StyleRequest } from "./desktop-types.ts";
 import { commandPhase, plainSkeleton, styleSkeletonDraft, taskGuidance, type StyleBinding } from "./workspace-task.ts";
 import { readSongMeta } from "./preferences.ts";
 import { checkExportSpace, selectHandoffMidi, songMarkdown, stagePortableProject, type FullMaster } from "./delivery.ts";
@@ -1640,7 +1640,7 @@ async function openProject(root: string, resources: string, runtime: string, own
     }
     return takes.sort((a, b) => a.id.localeCompare(b.id));
   }
-  async function turnAssetSummary(revision: number, vocalBundle: boolean) {
+  async function assetSources(revision: number) {
     const source = referenceReading;
     const selected = source && {
       id: source.summary.bundle?.bundle_id ?? source.preview?.id ?? source.summary.reference_id,
@@ -1670,8 +1670,21 @@ async function openProject(root: string, resources: string, runtime: string, own
       ({ id: bundle.bundle_id, name: bundle.name, ready: bundle.validity === "valid" });
     const boundBundle = boundBundleId && bundles?.find(bundle => bundle.bundle_id === boundBundleId);
     const reference = selected?.id ? selected : boundBundle ? bundleLabel(boundBundle) : undefined;
-    return freezeAssetSummary({ reference, bundles: bundles?.slice(0, 6).map(bundleLabel),
-      styles, takes, sounds, candidate, delivery: { vocalBundle } });
+    return { reference, bundles: bundles?.slice(0, 6).map(bundleLabel), styles, takes, sounds, candidate };
+  }
+  async function turnAssetSummary(revision: number, vocalBundle: boolean) {
+    return freezeAssetSummary({ ...await assetSources(revision), delivery: { vocalBundle } });
+  }
+  async function liveAssetStatus(): Promise<LiveAssetStatus> {
+    const { reference, bundles, styles, takes, sounds, candidate } = await assetSources(styleBinding().revision);
+    return {
+      reference: reference ? true : bundles && bundles.some(bundle => bundle.ready),
+      styles: styles && styles.length > 0,
+      takes: takes && takes.length > 0,
+      sounds: sounds && sounds.some(sound => sound.playable),
+      candidate: candidate.otherThread ? "other-thread" : candidate.mix ? "mix" : candidate.vocal ? "vocal" :
+        candidate.bass ? "bass" : candidate.transaction ? "active" : "none",
+    };
   }
   async function auditionPresets(soundId: string) {
     const resource = (await soundResources()).find(sound => sound.sound_id === soundId);
@@ -3735,7 +3748,7 @@ async function openProject(root: string, resources: string, runtime: string, own
           }
         }
         return hostReadReference(pick, check, signal, true, action.params.assetId);
-      })));
+      }))).then(result => ({ ...result, message: String(redactSecretsAndHostPaths(result.message)) }));
   }
 
   const api = {
@@ -4667,6 +4680,7 @@ async function openProject(root: string, resources: string, runtime: string, own
 
   return {
     ...scopedApi(),
+    liveAssetStatus,
     executeHostAction,
     // Main-only. Never send the directory or session generation to the renderer.
     hostActionBinding() {

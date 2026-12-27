@@ -82,6 +82,7 @@ const runtimeSession = () => import(pathToFileURL(path.join(resources(), "sessio
 type PublishMix = (before: PreviewAudio, after: PreviewAudio) => ReturnType<PreviewMedia["issueMix"]>;
 type PublishVocal = (bytes: PreviewFile) => { url: VocalCandidatePreviewResult["url"]; revoke: () => void };
 type Task = TaskOperations & {
+  liveAssetStatus(): ReturnType<Desktop["liveAssetStatus"]>;
   hostActionBinding(): HostActionBinding | undefined;
   executeHostAction(...args: [...Parameters<HostActionExecutor>, () => Promise<string | undefined>,
     { config: ChatConfig; note: string; publishMix: PublishMix }?]): ReturnType<HostActionExecutor>;
@@ -743,6 +744,8 @@ export function installProjects(
   function invalidateActions() {
     visit++;
     hostActions.clear();
+    const w = window();
+    if (!closing && w && !w.isDestroyed() && !w.webContents.isDestroyed?.()) w.webContents.send("host-action", null);
   }
   function editWorkspaceProject<T>(id: string, work: (store: typeof workspace) => Promise<T>) {
     const entry = sessions.get(id);
@@ -1917,6 +1920,7 @@ export function installProjects(
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
     state.takes.delete(staged.take.takeId);
+    emit("live-assets-changed", id, undefined);
   }
   function disconnectRecording(id: string, entry: Session) {
     const state = entry.recording;
@@ -2046,6 +2050,7 @@ export function installProjects(
             throw Error("recording_cancelled");
           }
           state.takes.set(staged.take.takeId, staged);
+          emit("live-assets-changed", id, undefined);
           return staged.take;
         } catch (error) {
           await trackCleanup(writer.cancel());
@@ -2316,6 +2321,8 @@ export function installProjects(
     const resident = sessions.get(id);
     if (op === "syncState" && scope === undefined && !args.length && resident)
       return resident.task.getSyncState();
+    if (op === "liveAssetStatus" && !args.length)
+      return enqueue(id, async () => (await acquire(id)).task.liveAssetStatus());
 
     if (op === "initWorkspaceProject") {
       const [groupId, title] = args;
@@ -2612,7 +2619,9 @@ export function installProjects(
     }
     if (op === "cancelReferencePreview") {
       referenceJobs.get(id)?.abort();
-      return sessions.get(id)?.task.cancelReferencePreview();
+      sessions.get(id)?.task.cancelReferencePreview();
+      emit("live-assets-changed", id, undefined);
+      return;
     }
     if (op === "cancelAmtSetup") {
       if (amtSetupOwner === id) amtSetupOwner = "";
@@ -2690,6 +2699,8 @@ export function installProjects(
     const work = enqueue(id, async () => {
       if (deleted.has(id)) throw Error("会话已关闭");
       const value = await run(id, op, args, turn, scope).catch(error => reportProjectError(id, error, op));
+      if (["readReference", "selectReferenceBundle", "saveReference", "extractReference",
+           "previewBass", "discardBassPreview"].includes(op)) emit("live-assets-changed", id, undefined);
       if (
         [
           "command",

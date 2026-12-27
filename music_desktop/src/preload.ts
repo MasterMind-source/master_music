@@ -362,8 +362,14 @@ const desktop: Desktop = {
     ipcRenderer.invoke("desktop-project", id, "cancelChat", turnId),
   confirmHostAction: (token: string) => ipcRenderer.invoke("confirm-host-action", token),
   dismissHostAction: (token: string) => ipcRenderer.invoke("dismiss-host-action", token),
-  onHostAction: (listener: (proposal: HostActionProposal) => void) => {
-    const receive = (_: unknown, proposal: HostActionProposal) => listener(proposal);
+  liveAssetStatus: id => ipcRenderer.invoke("desktop-project", id, "liveAssetStatus"),
+  onLiveAssetsChanged: listener => {
+    const receive = (_: unknown, id: string) => listener(id);
+    ipcRenderer.on("live-assets-changed", receive);
+    return () => ipcRenderer.removeListener("live-assets-changed", receive);
+  },
+  onHostAction: (listener: (proposal: HostActionProposal | null) => void) => {
+    const receive = (_: unknown, proposal: HostActionProposal | null) => listener(proposal);
     ipcRenderer.on("host-action", receive);
     return () => ipcRenderer.removeListener("host-action", receive);
   },

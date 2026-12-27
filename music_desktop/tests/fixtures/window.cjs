@@ -2067,13 +2067,13 @@ app.once("browser-window-created", (_event, win) => {
         const empty = document.querySelector('.empty').getBoundingClientRect();
         return Math.abs((article.top + article.bottom - empty.top - empty.bottom) / 2) < 2;
       })()`));
-      const switchPermission = async (mode, capture = false) => {
+      const switchMode = async (mode, capture = false) => {
         await gesture(".assistant-mode",7,10,0,0);
         await wait("document.querySelector('.assistant-mode select').matches(':open')");
         await wait("(()=>{const r=document.querySelector('.assistant-mode option:last-child').getBoundingClientRect(),b=document.querySelector('.assistant-mode').getBoundingClientRect();return r.height>0 && r.bottom<=b.top && r.top>=0})()");
         if(capture) await screenshot("desktop-permission-picker.png");
         await gesture(".assistant-mode option[value="+mode+"]",30,10,0,0);
-        await wait("document.querySelector('.assistant-mode').dataset.mode==="+JSON.stringify(mode)+" && !document.querySelector('.assistant-mode select:open')");
+        await wait("document.querySelector('.creation-mode').value==="+JSON.stringify(mode)+" && !document.querySelector('.assistant-mode select:open')");
       };
       await gesture(".assistant-mode span",2,7,52,0);
       assert.equal(await js("window.getSelection().toString()"),"");
@@ -2081,7 +2081,31 @@ app.once("browser-window-created", (_event, win) => {
         win.webContents.sendInputEvent({type:"keyDown",keyCode:"Escape"});win.webContents.sendInputEvent({type:"keyUp",keyCode:"Escape"});
         await wait("!document.querySelector('.assistant-mode select:open')");
       }
-      await switchPermission("ask", true);await switchPermission("edit");
+      await switchMode("ask", true);await switchMode("direct");
+      assert.deepEqual(await js("Array.from(document.querySelector('.creation-mode').options, option => option.textContent)"),
+        ["自由创作", "引导追问", "仅建议"]);
+      const assets = '.composer-assets [aria-label="现场资产"]';
+      await wait(`document.querySelector('${assets}')?.children.length === 5 &&
+        !document.querySelector('${assets}').textContent.includes('未核对')`);
+      assert.deepEqual(await js(`Array.from(document.querySelector('${assets}').children, item => item.textContent.split(' ')[0])`),
+        ["参考", "已学曲风", "待选录音", "音源", "候选"]);
+      const catalog = "details.capability-catalog";
+      assert.equal(await js(`document.querySelector('${catalog}').open`), false);
+      await js(`document.querySelector('${catalog} > summary').click()`);
+      await wait(`document.querySelector('${catalog}[open]') && ${docked}`);
+      const composer = "document.querySelector('.work > form > textarea')";
+      const editComposer = value => js(`(() => {
+        const input = ${composer};
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(input, ${JSON.stringify(value)});
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      })()`);
+      await editComposer("让低频留点空间。");
+      await click("候选混音", catalog);
+      await wait(`${composer}.value.startsWith('让低频留点空间。') && ${composer}.value.includes('A/B 对比') && document.activeElement === ${composer}`);
+      await editComposer("我想先听听处理前后的人声。");
+      await wait(`${composer}.value === '我想先听听处理前后的人声。' && !document.querySelector('.user-turn')`);
+      assert.equal(await js(`document.querySelector('${catalog}').open`), false);
+      await editComposer("");
       await screenshot("desktop-new-chat.png");
       await js("document.querySelector('.thread-row .thread-menu summary').click()");
       await click("置顶");
@@ -2099,7 +2123,7 @@ app.once("browser-window-created", (_event, win) => {
         '#composer-tools [aria-labelledby=composer-other-functions] button'), button => button.textContent.trim())`),
       ["借鉴风格写新歌", "保留旋律换风格", "参考音频扒谱与分析", "人声录制与精修"]);
       assert.equal(await js("document.querySelector('.work footer .assistant-mode')?.querySelector('select')?.getAttribute('aria-label')"),
-        "助手编辑权限");
+        "对话模式");
       assert.equal(await js("document.querySelector('.skill-trigger')?.closest('#composer-tools')"), null);
       win.webContents.sendInputEvent({type:"keyDown",keyCode:"Escape"});
       win.webContents.sendInputEvent({type:"keyUp",keyCode:"Escape"});
@@ -2322,6 +2346,15 @@ app.once("browser-window-created", (_event, win) => {
           let raw = "";
           for await (const chunk of req) raw += chunk;
           const body = raw ? JSON.parse(raw) : undefined;
+          const hostRequest = body?.stream && /宿主确认测试（(曲风库|融合)）/.exec(wireText(body.messages.at(-1)));
+          if (hostRequest) {
+            const hostAction = hostRequest[1] === "曲风库" ? { kind: "style", params: { operation: "list" } } :
+              { kind: "blend", params: { styleIds: ["pop", "jazz", "rock"] } };
+            const delta = { role: "assistant", content: JSON.stringify({ hostAction }) };
+            res.writeHead(200, { "content-type": "text/event-stream" });
+            res.end("data: " + JSON.stringify({ choices: [{ index: 0, delta, finish_reason: "stop" }] }) + "\n\ndata: [DONE]\n\n");
+            return;
+          }
           if (body?.stream && (body.messages.at(-1)?.tool_call_id === "late-midi-page" ||
               JSON.stringify(body.messages.at(-1)).includes("查看远处的 MIDI 音符"))) {
             const done = body.messages.at(-1).tool_call_id === "late-midi-page";
@@ -3054,14 +3087,14 @@ app.once("browser-window-created", (_event, win) => {
         await js("document.querySelector('[aria-label=停止当前回复]').click()");
         await wait("!!document.querySelector('.paused-tag') && !document.querySelector('.working-card')");
 
-        await switchPermission("ask");
-        assert.match(await projectB("return d.command(id, '/imitate generate', true).then(()=>'unexpected', e=>e.message)"), /不能执行修改工程的命令/);
+        await switchMode("ask");
+        assert.match(await projectB("return d.command(id, '/imitate generate', true).then(()=>'unexpected', e=>e.message)"), /本轮仅提供建议，不能执行此命令/);
         assert.match(await projectB("return d.chat(id, '无效模式', undefined, undefined, undefined, true, {creationMode:'blueprint'}).then(()=> 'unexpected', e=>e.message)"), /创作模式无效/);
         await draft("单独发送的新消息");
         await js("document.querySelector('[aria-label=发送]').click()");
         await wait("document.querySelector('article').textContent.includes('新消息单独完成') && !document.querySelector('.working-card')");
         assert.match(advicePrompt, /本轮仅提供建议/);
-        await switchPermission("edit");
+        await switchMode("direct");
         assert.equal(streamTurns, 13); // No request (and therefore no export/tool invocation) for the held item.
         assert.equal(await js("document.querySelector('.message-queue li span').textContent"), "导出工程，重启后再确认");
         const loaded = new Promise(resolve => win.webContents.once("did-finish-load", resolve));
@@ -3191,7 +3224,7 @@ app.once("browser-window-created", (_event, win) => {
         await gesture(".effort-scale input",12,12,highX-12,0);
         await wait("document.querySelector('.effort-scale input').getAttribute('aria-valuetext')==='高'");
         await screenshot("desktop-conversation-reasoning.png");keyPress("Escape");await wait("!document.querySelector('.model-panel:popover-open')");
-        assert.deepEqual(await js("Array.from(document.querySelector('.creation-mode').options, o => o.value)"), ["direct", "guided"]);
+        assert.deepEqual(await js("Array.from(document.querySelector('.creation-mode').options, o => o.value)"), ["direct", "guided", "ask"]);
         const blueprint = "dialog.blueprint-dialog[open]";
         const blueprintAdvanced = `${blueprint} .blueprint-advanced`;
         const advancedSummary = `${blueprintAdvanced} > summary`;
@@ -3224,7 +3257,9 @@ app.once("browser-window-created", (_event, win) => {
           assert.equal(await js("[...document.querySelectorAll('.user-turn')].at(-1).querySelector('p').textContent"), message);
           assert.equal(await js(`!!document.querySelector('${blueprint}, ${pills}')`), false);
           assert.equal(requests.at(-1).at(-1).content[0].text, message);
-          assert.equal(currentDirectives(requests.at(-1)).includes("引导追问模式"), mode === "guided");
+          const directives = currentDirectives(requests.at(-1));
+          assert.equal(directives.includes("引导追问模式"), mode === "guided");
+          assert.equal(directives.includes("本轮仅提供建议"), mode === "ask");
         };
         const blueprintSize = win.getContentSize();
         resizeWindow(820, 600);
@@ -3292,12 +3327,12 @@ app.once("browser-window-created", (_event, win) => {
         await finishBlueprint();
         assert.ok(await js("document.querySelector('.submit-turn').disabled"));
         assert.equal(await js(`!!document.querySelector('${pills}')`), false);
-        await switchPermission("ask");
+        await switchMode("ask");
         const beforeAdvice = await projectB("return d.summary(id)");
         await draft("先听听想法");
-        await sendBlueprint("先听听想法", "guided");
+        await sendBlueprint("先听听想法", "ask");
         assert.deepEqual(await projectB("return d.summary(id)"), beforeAdvice);
-        await switchPermission("edit");
+        await switchMode("guided");
 
         await openBlueprint();
         await wait(`document.querySelector('${advancedSummary}')?.textContent === '更多选项 · 已填 1 项'`);
@@ -3330,6 +3365,35 @@ app.once("browser-window-created", (_event, win) => {
         await editValue(customMeter, "11/8");
         await finishBlueprint();
         await sendBlueprint("创作蓝图\n\n- 调式与主音：E 弗拉门戈调式\n- 拍号：11/8", "direct");
+        const card = ".host-action-card";
+        await js("void (window.stopHostCapture = desktop.onHostAction(proposal => { if (proposal) window.lastHostToken = proposal.token }))");
+        const requestHostCard = async (request, title) => {
+          await draft(request);
+          await js("document.querySelector('.work .submit-turn').click()");
+          await wait(`${button("确认", card)}?.closest('article')?.querySelector('${card} > strong')?.textContent === ${JSON.stringify(title)}`);
+          assert.ok(await js(`(() => {
+            const card = document.querySelector('${card}'), article = card.closest('article');
+            const c = card.getBoundingClientRect(), a = article.getBoundingClientRect();
+            return a.left <= c.left && c.right <= a.right && c.width > 0 &&
+              !card.textContent.includes(window.lastHostToken) && !card.textContent.includes('hostAction');
+          })()`));
+        };
+        await requestHostCard("宿主确认测试（曲风库）", "查看曲风库");
+        await click("确认", card);
+        await wait(`document.querySelector('${card} p[role=status]')?.textContent.includes(' · ') && !document.querySelector('${card} button')`);
+        assert.match(await js("desktop.confirmHostAction(window.lastHostToken).then(() => 'unexpected', error => error.message)"), /提议已过期/);
+        await requestHostCard("宿主确认测试（融合）", "融合并保存曲风");
+        await click("确认", card);
+        await wait(`document.querySelector('${card} p')?.textContent.includes('请先选择两种曲风')`);
+        await click("继续对话", card);
+        await wait(`document.activeElement === ${composer} && ${composer}.value.includes('请先选择两种曲风')`);
+        await requestHostCard("宿主确认测试（曲风库）", "查看曲风库");
+        await click("取消", card);
+        await wait(`document.querySelector('${card} p')?.textContent === '已取消提议。'`);
+        await requestHostCard("宿主确认测试（曲风库）", "查看曲风库");
+        await js(`desktop.command(${currentProject}, '/tracks')`);
+        await wait(`!!document.querySelector('${card} [role=alert]') && !document.querySelector('${card} button')`);
+        await js("window.stopHostCapture(); delete window.stopHostCapture; delete window.lastHostToken");
         if (studioOpen) { await studioToggle(); await wait("!!document.querySelector('.studio')"); }
         await openModels();await click("管理模型连接…");
         assert.ok(temperatures.some((temperature, i) => temperature === 0.35 && modelCalls[i][0] === "studio-local"));

@@ -25,7 +25,7 @@ import type { VocalEditorCallbacks } from "./vocal-editor-model";
 import { VersionHistory, conversationLabel, projectTitle, versionError, type VersionTarget } from "./version-history";
 import { removeAuditionNotes } from "./audition-notes";
 import { SoundBrowser } from "./sound-browser";
-import type { CandidateOwner, Group, Project, RecoverySource, ThreadManifest, ThreadView, ThreadWorkspace, StyleGuidance, StyleRequest, StyleSkeletonDraft, LockConflict, Track, Summary, SyncState, ChatToolEvent, LegacySkill, SkillSummary, VocalRetuneCard, VocalRetuneTarget, VocalCandidatePreviewResult } from "./desktop-types";
+import type { CandidateOwner, Group, Project, RecoverySource, ThreadManifest, ThreadView, ThreadWorkspace, StyleGuidance, StyleRequest, StyleSkeletonDraft, LockConflict, Track, Summary, SyncState, ChatToolEvent, LegacySkill, SkillSummary, VocalRetuneCard, VocalRetuneTarget, VocalCandidatePreviewResult, HostAction, HostActionProposal, LiveAssetStatus } from "./desktop-types";
 import type { ChatFailure, ChatSettlement, EditorSelection, TimelineLocation, TurnActivity, TurnSkillRef } from "./sync-types";
 import { resolveReplyStyle } from "./reply-styles";
 import { Markdown } from "./markdown";
@@ -56,6 +56,92 @@ const dockRatioKey = "music-studio-dock-ratio";
 const defaultDockRatio = 0.38;
 const minDockHeight = 160;
 const minArrangerHeight = 200;
+
+const interactionModes = { direct: "自由创作", guided: "引导追问", ask: "仅建议" } as const;
+const capabilityStarters = [
+  ["创作与编曲", "我想做一首温暖、留白多一点的小曲，先帮我做个主旋律和伴奏草稿。"],
+  ["参考与扒谱", "我想选一段参考音频，先帮我分析它的节奏和曲风，再做个扒谱预览。"],
+  ["曲风融合", "帮我看看已学过哪些曲风，我想选两种试着融合。"],
+  ["保留旋律换风格", "保留这首曲子的主旋律，想把伴奏换个风格，先和我确认方向及原曲骨架。"],
+  ["候选混音", "人声想更靠前一点，帮我做一版混音候选，留着原版给我做 A/B 对比。"],
+  ["人声精修", "帮我把选中的人声片段轻轻修准，保留颤音和呼吸，先给我一版候选试听。"],
+  ["人声交付", "我想交付完整母带、伴奏、人声干声和湿声，先帮我核对人声轨和输出选项。"],
+] as const;
+const assetCandidates: Record<LiveAssetStatus["candidate"], string> = {
+  none: "无", mix: "混音", vocal: "修音", bass: "贝斯", "other-thread": "其他对话", active: "待审",
+};
+const expiredHostAction = "提议已失效，请重新发起。";
+type HostCard = { proposal: HostActionProposal } & (
+  { phase: "pending" | "confirming" | "dismissing" } |
+  { phase: "done"; message: string; needsInput?: boolean; reference?: boolean; failed?: boolean }
+);
+
+function describeHostAction(action: HostAction, tracks: readonly Track[]): [string, string] {
+  function trackLabel(id: string) {
+    const index = tracks.findIndex(track => track.track_id === id);
+    if (index < 0) return id;
+    const name = tracks[index].name.trim();
+    return /^[\p{L}\p{M}\p{N} _'（）().·-]{1,48}$/u.test(name) && !name.includes("..")
+      ? `第 ${index + 1} 轨 ${name}` : `第 ${index + 1} 轨`;
+  }
+  function targetLabels(ids: string[]) {
+    const labels = ids.slice(0, 3).map(trackLabel).join("、");
+    return ids.length > 3 ? `${labels} 等 ${ids.length} 轨` : labels;
+  }
+  switch (action.kind) {
+    case "reference": {
+      const labels = { pick: "选择参考素材", list: "查看参考素材库", get: "读取参考素材", save: "保存参考素材" };
+      return [labels[action.params.operation], "assetId" in action.params ? "素材标识 · " + action.params.assetId :
+        action.params.operation === "pick" ? "在系统窗口选择音频或 MIDI" : "当前工程的参考库"];
+    }
+    case "style": {
+      const labels = { list: "查看曲风库", arranger_list: "查看编曲库", get: "查看曲风详情", blueprint: "预览曲风蓝图", arranger_get: "查看编曲配置" };
+      return [labels[action.params.operation], "id" in action.params ? "标识 · " + action.params.id : "列出可用条目"];
+    }
+    case "blend": return ["融合并保存曲风", action.params.styleIds.slice(0, 2).join(" + ") +
+      (action.params.styleIds.length > 2 ? ` 等 ${action.params.styleIds.length} 种` : "")];
+    case "transcribe": return ["生成扒谱与曲风预览", action.params.assetId ?
+      "参考标识 · " + action.params.assetId : "在系统窗口选择参考素材"];
+    case "restyle": return ["保留旋律换风格", ["曲风 · " + action.params.styleId,
+      action.params.arrangerId && "编曲 · " + action.params.arrangerId, action.params.formId && "曲式 · " + action.params.formId].filter(Boolean).join(" / ")];
+    case "optimizeMix": return ["生成混音候选", action.params.targetTrackIds ?
+      `重点处理 · ${targetLabels(action.params.targetTrackIds)} / 保留原版供试听` : "全曲混音 · 保留原版供试听"];
+    case "vocalRetune": {
+      const { trackId, regionId } = action.params;
+      const index = tracks.find(track => track.track_id === trackId)?.audio_regions?.findIndex(region => region.region_id === regionId) ?? -1;
+      return ["生成修音候选", `${trackLabel(trackId)} / 片段 ${index < 0 ? regionId : index + 1}`];
+    }
+    case "exportVocalBundle": {
+      const { deliverables, vocalTrackIds, masterTrimDb, tailSeconds } = action.params;
+      const labels = { master: "完整母带", instrumental: "伴奏", vocal_dry: "人声干声", vocal_wet: "人声湿声" };
+      return ["导出人声交付", [deliverables.map(form => labels[form]).join("、"),
+        vocalTrackIds.length > 0 && `人声 · ${targetLabels(vocalTrackIds)}`,
+        masterTrimDb !== undefined && `主输出 ${masterTrimDb} dB`, tailSeconds !== undefined && `尾音 ${tailSeconds} 秒`,
+        "确认后选择目录"].filter(Boolean).join(" · ")];
+    }
+  }
+}
+
+function HostActionCard({ card, tracks, canConfirm, onSettle, onFollowUp, onReference }: {
+  card: HostCard; tracks: readonly Track[]; canConfirm: boolean; onSettle(confirm: boolean): void;
+  onFollowUp(text: string): void; onReference(trigger: HTMLElement): void;
+}) {
+  const [title, parameters] = describeHostAction(card.proposal.action, tracks);
+  return <section className="host-action-card" aria-label="操作确认">
+    <strong>{title}</strong>
+    <small>{parameters}</small>
+    {card.phase === "done" ? <>
+      <p role={card.failed ? "alert" : "status"}>{card.needsInput && <strong>需要补充信息 · </strong>}{card.message}</p>
+      {card.needsInput && <button type="button" onClick={() => onFollowUp(
+        `上次「${title}」的提示是：${card.message}\n我想补充：`,
+      )}>继续对话</button>}
+      {card.reference && <button type="button" onClick={event => onReference(event.currentTarget)}>打开参考曲</button>}
+    </> : card.phase === "pending" ? <div className="host-action-buttons">
+      <button type="button" disabled={!canConfirm} onClick={() => onSettle(true)}>确认</button>
+      <button type="button" onClick={() => onSettle(false)}>取消</button>
+    </div> : <p role="status">{card.phase === "confirming" ? "正在执行…" : "正在取消…"}</p>}
+  </section>;
+}
 
 type Task = ThreadTask & { lastAccessedAt: number; sealedRecovery?: boolean };
 type ProjectEntry = Project & { activeThreadId: string };
@@ -1221,8 +1307,58 @@ function App({ initial }: { initial: Workspace }) {
   const editorRange = activeEditorScope?.selection.bar_range;
   const needsEditorTrack = task.chatMode !== "ask" && !activeEditorScope && isSelectedGainTarget(gainTarget(draft)?.[1]);
   const creationMode = task.creationMode ?? "direct";
+  const interactionMode = task.chatMode === "ask" ? "ask" : creationMode;
   const activeSummary = summaryOwner.current === task.id ? summary : undefined;
   const currentRevision = sync?.revision ?? activeSummary?.revision;
+  const [liveAssets, setLiveAssets] = useState<{ threadId: string; status?: LiveAssetStatus }>();
+  const assetStatus = liveAssets?.threadId === task.id ? liveAssets.status : undefined;
+  useEffect(() => {
+    if (workspaceView === "studio" || viewArchived || syncOwner !== task.id) return;
+    let live = true;
+    let request = 0;
+    const refresh = () => {
+      const read = ++request;
+      void window.desktop.liveAssetStatus(task.projectId).then(status => {
+        if (live && read === request) setLiveAssets({ threadId: task.id, status });
+      }, () => {
+        if (live && read === request) setLiveAssets({ threadId: task.id });
+      });
+    };
+    const onChanged = (id: string) => { if (id === task.projectId) refresh(); };
+    const offAssets = window.desktop.onLiveAssetsChanged(onChanged);
+    const offSounds = window.desktop.onSoundsChanged(onChanged);
+    window.addEventListener("focus", refresh);
+    refresh();
+    return () => {
+      live = false;
+      offAssets();
+      offSounds();
+      window.removeEventListener("focus", refresh);
+    };
+  }, [task.id, syncOwner, viewArchived, workspaceView, generation, currentRevision,
+    sync?.candidateOwner?.ownerThreadId, sync?.vocalCandidate?.state, sync?.pendingMix?.txn_id]);
+  const [hostCard, setHostCard] = useState<HostCard>();
+  const settlingHostAction = useRef<HostActionProposal>(undefined);
+  const currentHostCard = hostCard?.proposal.threadId === task.id && hostCard.proposal.projectId === task.projectId ? hostCard : undefined;
+  const hostProposal = currentHostCard?.phase === "pending" ? currentHostCard.proposal : undefined;
+  const hostActionBusy = currentHostCard?.phase === "confirming" || currentHostCard?.phase === "dismissing";
+  const invalidateHostCard = useCallback((token?: string) => {
+    setHostCard(card => card?.phase === "pending" && (!token || card.proposal.token === token)
+      ? { ...card, phase: "done", message: expiredHostAction, failed: true } : card);
+  }, []);
+  useEffect(() => window.desktop.onHostAction(proposal => {
+    if (!proposal) return invalidateHostCard();
+    if (activeId.current === proposal.threadId) setHostCard({ proposal, phase: "pending" });
+  }), [invalidateHostCard]);
+  useEffect(() => {
+    if (!hostProposal) return;
+    if (sync?.diskReopenRequired || (currentRevision !== undefined && currentRevision !== hostProposal.revision)) {
+      invalidateHostCard(hostProposal.token);
+      return;
+    }
+    const timer = setTimeout(() => invalidateHostCard(hostProposal.token), Math.max(0, hostProposal.expiresAt - Date.now()));
+    return () => clearTimeout(timer);
+  }, [hostProposal, currentRevision, sync?.diskReopenRequired, invalidateHostCard]);
   const [styleState, setStyleState] = useState<StyleGuidance>();
   const [styleBusy, setStyleBusy] = useState(false);
   const styleVisit = useRef(0);
@@ -1273,6 +1409,7 @@ function App({ initial }: { initial: Workspace }) {
   function send(prompt: string, priority = false, selection: EditorSelection | null = activeEditorScope?.selection ?? null,
     originalReadOnly = false, mode: CreationMode = creationMode, composerSubmission?: { blueprint?: BlueprintSubmission }) {
     const readOnly = originalReadOnly || task.chatMode === "ask";
+    if (settlingHostAction.current?.threadId === task.id) return;
     const blueprint = composerSubmission?.blueprint;
     const text = prompt.trim();
     const message = blueprint ? compileBlueprintPrompt(blueprint.fields, text) : text;
@@ -1309,7 +1446,7 @@ function App({ initial }: { initial: Workspace }) {
     setMentionPopup(false);
     setHistoryPreview(undefined);
     const item: QueuedMessage = { key: crypto.randomUUID(), text: message, blueprint, style: replyStyle,
-      preferences: { creationMode: mode, ptc, model: effectiveModel.current,
+      preferences: { creationMode: readOnly ? "direct" : mode, ptc, model: effectiveModel.current,
         vocalTask: composerSubmission && !readOnly ? task.vocalTask : undefined },
       readOnly, selection: selection ?? undefined };
 
@@ -1327,12 +1464,12 @@ function App({ initial }: { initial: Workspace }) {
     }
   }
   useEffect(() => {
-    if (writeBlocked || sync?.diskReopenRequired || sync?.pendingSaveTurnId || sync?.pendingMix ||
+    if (writeBlocked || hostProposal || hostActionBusy || sync?.diskReopenRequired || sync?.pendingSaveTurnId || sync?.pendingMix ||
         turns.current.has(task.id) || detachedTurns.current.has(task.id) ||
         Object.values(vocalCards[task.id] ?? {}).some(card => card.state === "pending")) return;
     const next = task.queue?.find(item => !item.confirmSend && !item.steering);
     if (next && next.key !== task.queueEdit?.key) void runTurn(task, next, false);
-  }, [task, writeBlocked, sync, pendingByTask, vocalCards]);
+  }, [task, writeBlocked, sync, pendingByTask, vocalCards, hostProposal, hostActionBusy]);
 
   function controllableTurnId(id: string) {
     const turn = turns.current.get(id);
@@ -1446,7 +1583,7 @@ function App({ initial }: { initial: Workspace }) {
     submittedDraft?: StyleSkeletonDraft,
   ) {
     const { id, projectId } = thread;
-    if (id !== activeId.current || writeBlocked || creating.current || turns.current.has(id) || detachedTurns.current.has(id)) return;
+    if (id !== activeId.current || writeBlocked || settlingHostAction.current?.threadId === id || creating.current || turns.current.has(id) || detachedTurns.current.has(id)) return;
     const address = threadAddress(thread);
     const visit = styleVisit.current;
     if (request) {
@@ -1458,7 +1595,7 @@ function App({ initial }: { initial: Workspace }) {
     const startedAt = Date.now();
     const running = {
       index,
-      creationMode: item.preferences?.creationMode ?? "direct",
+      creationMode: item.readOnly || thread.chatMode === "ask" ? "direct" : item.preferences?.creationMode ?? "direct",
       readOnly: item.readOnly === true || thread.chatMode === "ask",
       startedAt,
       turnId: item.key,
@@ -1514,7 +1651,7 @@ function App({ initial }: { initial: Workspace }) {
         }
       } else {
         const reply = await window.desktop.chat(address, message, style, running.turnId, item.selection, running.readOnly,
-          { ...item.preferences, referenceAction });
+          { ...item.preferences, creationMode: running.creationMode, referenceAction });
         if (typeof reply !== "string") {
           const settledAfter = await window.desktop.syncState(address).catch(() => undefined);
           const settledActivity =
@@ -2066,7 +2203,54 @@ function App({ initial }: { initial: Workspace }) {
   const rollbackLock = useRef(false);
   const [rollingBackMix, setRollingBackMix] = useState(false);
   const [rollbackError, setRollbackError] = useState<{ taskId: string; group: string; message: string }>();
-  const mix = useMixOptimization(task.projectId, task.modelPick, mixHead, blocked || rollingBackMix, sync?.pendingMix);
+  const mix = useMixOptimization(task.projectId, task.id, task.modelPick, mixHead,
+    blocked || rollingBackMix || hostActionBusy, candidateIsForeign ? undefined : sync?.pendingMix);
+  async function settleHostAction(confirm: boolean) {
+    if (!hostProposal || settlingHostAction.current?.token === hostProposal.token || (confirm && (blocked || interactionMode === "ask" ||
+        currentRevision !== hostProposal.revision || Date.now() >= hostProposal.expiresAt))) return;
+    const { token } = hostProposal;
+    settlingHostAction.current = hostProposal;
+    const update = (card: HostCard) => setHostCard(current => current?.proposal.token === token ? card : current);
+    update({ proposal: hostProposal, phase: confirm ? "confirming" : "dismissing" });
+    try {
+      if (confirm) {
+        const result = await window.desktop.confirmHostAction(token);
+        if (result.mix) mix.receiveHostMix(result.mix);
+        update({ proposal: hostProposal, phase: "done", message: result.message,
+          needsInput: result.status === "needs_input", reference: !!result.asset });
+      } else {
+        await window.desktop.dismissHostAction(token);
+        update({ proposal: hostProposal, phase: "done", message: "已取消提议。" });
+      }
+    } catch (error) {
+      const message = String(error);
+      update({ proposal: hostProposal, phase: "done", failed: true,
+        message: /提议已过期|会话已关闭/.test(message) ? expiredHostAction :
+          message.includes("模型连接已变更") ? "模型连接已变更，请重新发起。" :
+            "操作未完成，请核对工程后重新发起。" });
+    } finally {
+      if (settlingHostAction.current?.token === token) settlingHostAction.current = undefined;
+      if (activeId.current === hostProposal.threadId) bump(n => n + 1);
+    }
+  }
+  function changeInteractionMode(mode: keyof typeof interactionModes) {
+    if (mode === "ask") {
+      if (hostProposal) void settleHostAction(false);
+      patch({ chatMode: "ask" });
+    } else patch({ chatMode: "edit", creationMode: mode });
+  }
+  function insertComposerText(text: string) {
+    patch({ draft: [task.draft.trimEnd(), text].filter(Boolean).join("\n\n") });
+    setHistoryPreview(undefined);
+    setPopup(false);
+    setMentionPopup(false);
+    requestAnimationFrame(() => {
+      const input = composer.current;
+      if (activeId.current !== task.id || !input) return;
+      input.focus();
+      input.setSelectionRange(input.value.length, input.value.length);
+    });
+  }
   const committedMix = mix.result?.state === "COMMITTED" ? mix.result : undefined;
   const mixGroup = committedMix?.group_id;
   const history = mixHead?.edit_history;
@@ -2337,6 +2521,7 @@ function App({ initial }: { initial: Workspace }) {
             task.messages.map((m, i) => {
               const live = i === activeIndex && activeStartedAt !== undefined;
               const turnId = task.turnIds?.[i];
+              const hasHostCard = !!currentHostCard && turnId === currentHostCard.proposal.turnId;
               const vocalCard = turnId ? vocalCards[task.id]?.[turnId] : undefined;
               const turnActivity = live ? activeActivity : task.activity?.[i];
               const recovery = recoverySource(i);
@@ -2380,7 +2565,7 @@ function App({ initial }: { initial: Workspace }) {
                 {(live || settledReply) && (
                   <div className="assistant">
                     <div>
-                      {live && delta && <div className="streaming-reply"><Markdown text={delta} /></div>}
+                      {live && delta && !hasHostCard && <div className="streaming-reply"><Markdown text={delta} /></div>}
                       {task.paused?.[i] && (
                         <small className="paused-tag">已暂停</small>
                       )}
@@ -2423,7 +2608,7 @@ function App({ initial }: { initial: Workspace }) {
                         );
                       })()}
                       <div aria-live="polite">
-                        {!live && !!task.replies?.[i] && <Markdown text={task.replies[i]} />}
+                        {!live && !!task.replies?.[i] && !hasHostCard && <Markdown text={task.replies[i]} />}
                       </div>
                       {!live && vocalCard && <VocalRetuneComparison key={vocalCard.txn_id}
                         taskId={task.projectId} card={vocalCard} summary={activeSummary} blocked={blocked || locked}
@@ -2481,7 +2666,17 @@ function App({ initial }: { initial: Workspace }) {
               </div>;
             })
           )}
-          {(dock?.kind !== "mixer" || workspaceView === "chat") && optimization.card()}
+          {currentHostCard && <HostActionCard card={currentHostCard}
+            tracks={activeSummary?.revision === currentHostCard.proposal.revision ? activeSummary.tracks : []}
+            canConfirm={!blocked && interactionMode !== "ask" && currentRevision === currentHostCard.proposal.revision}
+            onSettle={confirm => void settleHostAction(confirm)} onFollowUp={insertComposerText} onReference={openReference}/>}
+          {(dock?.kind !== "mixer" || workspaceView === "chat") && <>
+            {optimization.card()}
+            {optimization.pending && <button type="button" className="chat-mix-review" onClick={() => {
+              openStudio();
+              toggleMixer(true);
+            }}>在调音台试听 A/B</button>}
+          </>}
           {task.resets?.includes(task.messages.length) && (
             <div className="context-divider" role="separator">
               新开上下文
@@ -2505,6 +2700,24 @@ function App({ initial }: { initial: Workspace }) {
               submitComposer();
             }}
           >
+            <div className="composer-assets">
+              <ul aria-label="现场资产">
+                {([["参考", assetStatus?.reference], ["已学曲风", assetStatus?.styles],
+                  ["待选录音", assetStatus?.takes], ["音源", assetStatus?.sounds]] as const).map(([label, available]) =>
+                  <li key={label}>{label} {available === undefined ? "未核对" : available ? "有" : "无"}</li>)}
+                <li>候选 {assetStatus ? assetCandidates[assetStatus.candidate] : "未核对"}</li>
+              </ul>
+              <details className="capability-catalog" key={task.id}>
+                <summary>能力目录</summary>
+                <div aria-label="填入草稿的口语示例" role="group">
+                  {capabilityStarters.map(([label, prompt]) => <button key={label} type="button" title={prompt}
+                    disabled={writeBlocked} onClick={event => {
+                      event.currentTarget.closest("details")!.open = false;
+                      insertComposerText(prompt);
+                    }}>{label}</button>)}
+                </div>
+              </details>
+            </div>
             {!!task.queue?.length && (
               <section className="queue-panel" aria-labelledby="queue-title">
                 <header>
@@ -2686,7 +2899,9 @@ function App({ initial }: { initial: Workspace }) {
               placeholder={
                 activeBlueprint
                   ? "已启用蓝图，可补充创作想法，或直接发送已填内容…"
-                  : creationMode === "guided"
+                  : interactionMode === "ask"
+                    ? "问问编曲、混音或当前工程…"
+                  : interactionMode === "guided"
                     ? "描述想听到的音乐，方向不清楚时可一起选，也可以直接开始…"
                     : "描述你想创作的音乐，输入 / 查看命令…"
               }
@@ -2797,7 +3012,7 @@ function App({ initial }: { initial: Workspace }) {
               }}
             />
             <footer>
-              <button ref={blueprintTrigger} type="button" className="blueprint-toggle" title="创作蓝图"
+              <button ref={blueprintTrigger} type="button" className="blueprint-toggle" title="创作蓝图（可选草稿）"
                 aria-haspopup="dialog" aria-label="创作蓝图" onClick={() => setBlueprintTask(task.id)}>
                 <Icon name="layers" size={16}/><span>蓝图</span>
               </button>
@@ -2813,7 +3028,7 @@ function App({ initial }: { initial: Workspace }) {
                 <div role="group" aria-labelledby="composer-other-functions" style={{ display: "grid" }}>
                   <small id="composer-other-functions" style={{ padding: "6px 7px 0" }}>其他功能</small>
                   {(Object.keys(styleFeatures) as StyleFeature[]).map(kind => <button type="button" key={kind}
-                    disabled={styleDisabled || locked || willQueue} onClick={() => {
+                    disabled={styleDisabled || locked || willQueue || hostActionBusy} onClick={() => {
                       if (task.vocalTask) patch({ vocalTask: undefined });
                       guideStyle({ action: "start", kind, text: "" }, "/" + kind);
                       if (kind === "transcribe" && composerToolsTrigger.current) openReference(composerToolsTrigger.current);
@@ -2833,25 +3048,13 @@ function App({ initial }: { initial: Workspace }) {
                 <button type="button" onClick={() => modelSettings.current?.open("skills")}><Icon name="layers"/>管理创作技能</button>
                 <button type="button" onClick={() => modelSettings.current?.open("sounds")}><Icon name="sound"/>音源库</button>
               </div>
-              <label className="assistant-mode" data-mode={task.chatMode ?? "edit"}>
-                <Icon name="shield" size={14}/>
-                <span aria-hidden="true">{task.chatMode === "ask" ? "仅提供建议" : "可编辑工程"}</span>
+              <label className="assistant-mode creation-mode-pill" data-creation-mode={interactionMode}>
+                <Icon name={interactionMode === "ask" ? "shield" : "compose"} size={14}/>
+                <span aria-hidden="true">{interactionModes[interactionMode]}</span>
                 <Icon name="down" size={11}/>
-                <select aria-label="助手编辑权限" value={task.chatMode ?? "edit"}
-                  onChange={e => patch({chatMode: e.target.value as "edit" | "ask"})}>
-                  <option value="edit">可编辑工程</option>
-                  <option value="ask">仅提供建议</option>
-                </select>
-              </label>
-              <label className="assistant-mode creation-mode-pill" data-creation-mode={creationMode}>
-                <Icon name="compose" size={14}/>
-                <span aria-hidden="true">{creationMode === "guided" ? "引导追问" : "自由直写"}</span>
-                <Icon name="down" size={11}/>
-                <select className="creation-mode" aria-label="创作模式" value={creationMode} onChange={e => {
-                  patch({ creationMode: e.target.value as CreationMode });
-                }}>
-                  <option value="direct">自由直写</option>
-                  <option value="guided">引导追问</option>
+                <select className="creation-mode" aria-label="对话模式" value={interactionMode} disabled={hostActionBusy}
+                  onChange={e => changeInteractionMode(e.target.value as keyof typeof interactionModes)}>
+                  {Object.entries(interactionModes).map(([value, label]) => <option value={value} key={value}>{label}</option>)}
                 </select>
               </label>
               {task.vocalTask && <button type="button" className="assistant-mode" popoverTarget="composer-tools"
@@ -2881,7 +3084,7 @@ function App({ initial }: { initial: Workspace }) {
                 </button>
               )}
               {(!canStop || !!composerPrompt.trim()) && <button className="submit-turn"
-                disabled={writeBlocked || !composerPrompt.trim()}
+                disabled={writeBlocked || hostActionBusy || !composerPrompt.trim()}
                 aria-label="发送"
                 title={willQueue ? "加入待发送队列" : "发送"}
               >
