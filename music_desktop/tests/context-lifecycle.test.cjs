@@ -2684,9 +2684,11 @@ test("a 600-character UI excerpt cannot claim a longer request's recovery receip
   let chat;
   const root = await temp(t, () => chat?.close());
   const prefix = "相同".repeat(300);
-  const ptcRecovery = { request: prefix + "甲", writes: ["previous-write"],
-    receipts: [{ tool: "music_arrange", action: "create_track", revision: 4 }] };
-  await save(root, "desktop-chat.json", { ...emptyHistory(), ptcRecovery });
+  const turnId = randomUUID();
+  const request = prefix + "甲";
+  const ptcRecovery = { threadId: "", turnId, request, requestDigest: createHash("sha256").update(request).digest("hex"),
+    writes: ["previous-write"], receipts: [{ tool: "music_arrange", action: "create_track", revision: 4 }] };
+  await save(root, "desktop-chat.json", { ...emptyHistory(), ptcRecovery, messages: [{ ...user(request), turnId }] });
   chat = await createDesktopChat(root, resources, process.execPath, async () => assert.fail("unexpected tool"),
     async () => ({ revision: 4 }), async () => anchors);
   const model = await modelServer(t, res => answer(res, "收到"));

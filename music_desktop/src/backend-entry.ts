@@ -17,7 +17,8 @@ import { PEAK_LIMIT_DBTP, projectError, projectTransactions, type PeakGate, type
 import { writerLease } from "../../music_agent_core/packages/runtime-core/src/segments.ts";
 import { isProjectId, projectFolders } from "./project-folders.ts";
 import { createThreadStore, threadPaths } from "./thread-store.ts";
-import type { ChatToolEvent, ThreadManifest } from "./desktop-types.ts";
+import { continuationJournal, finishContinuation, requireSettledHistory, sameSelection, stageContinuation, verifyDisk } from "./chat-settlement.ts";
+import type { ChatToolEvent, ThreadManifest, RecoverySource, RecoveryConfirmation, RecoveryVerification } from "./desktop-types.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { bindOperation, desktopLedger, type AgentCall, type Binding } from "./desktop-ledger.ts";
 import { buildDiagnosticBundle } from "./diagnostics.ts";
@@ -478,7 +479,8 @@ async function openProject(root: string, resources: string, runtime: string, own
     await assertDiskSettled(root, stored);
   }
   // Standalone, non-workspace callers have no UUID or thread manifest.
-  const manifest = await threads?.migrateProject(taskId, undefined, await folders.folderOf(taskId));
+  const manifest = threads && await finishContinuation(root,
+    await threads.migrateProject(taskId, undefined, await folders.folderOf(taskId)));
   let activeThreadId = manifest?.activeThreadId ?? "";
   let closing = false;
   const threadContext = new AsyncLocalStorage<string>();
@@ -3407,8 +3409,13 @@ async function openProject(root: string, resources: string, runtime: string, own
     if (closing) throw Error("task_closed");
     if (!ownsProject()) throw Error("project_exclusive_required");
   }
+  function serializeVisit<T>(operation: () => Promise<T>) {
+    const work = visits.then(operation);
+    visits = work.then(() => {}, () => {});
+    return work;
+  }
   function visit(target: { id: string; activate: boolean } | { title: string }) {
-    const work = visits.then(async () => {
+    return serializeVisit(async () => {
       requireOpen();
       if (!threads) throw Error("thread_manifest_missing");
       const next = "title" in target ? await threads.createThread(taskId, target.title)
@@ -3418,8 +3425,6 @@ async function openProject(root: string, resources: string, runtime: string, own
       if ("title" in target || target.activate) activeThreadId = id;
       return next;
     });
-    visits = work.then(() => {}, () => {});
-    return work;
   }
 
   async function projectWrite<T>(id: string, work: () => Promise<T>) {
@@ -4260,11 +4265,11 @@ async function openProject(root: string, resources: string, runtime: string, own
     };
   }
 
-  async function projectView(next: ThreadManifest) {
+  async function projectView(next: ThreadManifest, verified?: Awaited<ReturnType<typeof readSummary>>) {
     const id = next.activeThreadId;
     return threadContext.run(id, async () => {
       // A thread owns a transcript, never a cached project head.
-      const project = await runProject(() => {
+      const project = verified ?? await runProject(() => {
         clearCatalogReads();
         return recoverRead(readSummary);
       });
@@ -4281,6 +4286,62 @@ async function openProject(root: string, resources: string, runtime: string, own
           const state = chat.syncState();
           return state.activeTurnId || state.pendingSaveTurnId || chat.requiresReopen();
         })) throw Error("pending_project_work");
+  }
+
+  // Hold the project writer and the visit queue through publication. The
+  // session queue additionally fences read-triggered reconnects during sealing.
+  function settleRecovery(source: RecoverySource, confirmation?: RecoveryVerification) {
+    return projectWrite(source.threadId, () => serializeVisit(async () => {
+      requireIdleThreads();
+      if (!threads || activeThreadId !== source.threadId) throw Error("recovery_source_mismatch");
+      const manifest = await threads.readManifest(taskId);
+      if (manifest.activeThreadId !== source.threadId) throw Error("recovery_source_mismatch");
+      if (await diskFile(continuationJournal(root))) throw Error("continuation_reopen_required");
+      await assertThreadReceiptsSettled(root, manifest);
+      const chat = chats.get(source.threadId)!;
+      const history = await chat.recoveryHistory(source);
+      for (const { threadId: id } of manifest.threads) {
+        if (id === source.threadId) continue;
+        const stored = await readJson(threadPaths(root, id).historyFile) as ChatHistory | undefined;
+        if (stored === undefined || Array.isArray(stored)) continue;
+        if (stored?.schemaVersion !== 2 || !Array.isArray(stored.messages)) throw Error("invalid_desktop_chat_history");
+        requireSettledHistory(stored, id, taskId);
+      }
+      const snapshot = await chatSnapshot(source.selection);
+      if (!sameSelection("selection" in snapshot ? snapshot.selection : undefined, source.selection)) throw Error("recovery_selection_changed");
+      return runProject(async () => {
+        const live = await readSummary();
+        requireIdleThreads();
+        if (!validSession(live) || live.session_id !== snapshot.session_id || live.revision !== snapshot.revision ||
+            live.project_revision !== head.project_revision || live.revision !== head.project_revision ||
+            live.engine_revision !== head.engine_revision || live.revision_confirmed === false ||
+            live.recovery_required || live.disk_reopen_required || pendingTurn)
+          throw Error("recovery_disk_mismatch");
+        const verify = () => verifyDisk(root, { project_ref: projectRef, native_session: nativeSession,
+          engine_revision: head.engine_revision, session_generation: generation }, source, history);
+        const verified = await verify();
+        if (confirmation === undefined) return { verified };
+        if (confirmation.verificationDigest !== verified.verificationDigest || confirmation.engineRevision !== verified.engineRevision)
+          throw Error("recovery_verification_stale");
+
+        const marker = await stageContinuation(root, source, verified.verificationDigest, snapshot);
+        try {
+          requireOpen();
+          requireIdleThreads();
+          await assertThreadReceiptsSettled(root, manifest);
+          if ((await verify()).verificationDigest !== verified.verificationDigest) throw Error("recovery_disk_mismatch");
+          await chat.sealRecovery(source, history, marker);
+        } catch (error) {
+          await finishContinuation(root, manifest);
+          throw error;
+        }
+        const next = await finishContinuation(root, manifest);
+        const id = next.activeThreadId;
+        chats.set(id, await threadContext.run(id, () => openChat(id)));
+        activeThreadId = id;
+        return { verified, view: await projectView(next, live) };
+      });
+    }));
   }
 
   function retireThread(id: string, remove: boolean) {
@@ -4304,6 +4365,13 @@ async function openProject(root: string, resources: string, runtime: string, own
 
   return {
     ...scopedApi(),
+    async verifyRecoveryDisk(source: RecoverySource) {
+      return (await settleRecovery(source)).verified;
+    },
+    async verifyAndContinueInNewThread(source: RecoveryConfirmation) {
+      const { verificationDigest, engineRevision, ...origin } = source;
+      return (await settleRecovery(origin, { verificationDigest, engineRevision })).view!;
+    },
     getSyncState(id = activeThreadId) {
       if (!chats.has(id)) throw Error("thread_not_open");
       return threadContext.run(id, getSyncState);

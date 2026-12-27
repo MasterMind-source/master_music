@@ -46,6 +46,10 @@ export type ThreadManifest = {
   threads: Thread[];
 };
 export type ThreadView = ThreadManifest & { projectSnapshot: Summary; syncState: SyncState };
+export type RecoveryOrigin = { threadId: string; turnId: string };
+export type RecoverySource = RecoveryOrigin & { request: string; selection?: EditorSelection };
+export type RecoveryVerification = { verificationDigest: string; engineRevision: number };
+export type RecoveryConfirmation = RecoverySource & RecoveryVerification;
 export type ProjectAddress = string | { projectId: string; threadId: string };
 export type DeleteProjectRequest = { projectId: string; confirmDeleteProject: true };
 export type ThreadWorkspace = {
@@ -816,7 +820,7 @@ export interface Desktop extends ListenDesktop {
   ) => Promise<{ id: string; label: string; category: string; source?:string; soundId?:string; aliases?:string[]; tags?:string[]; contentSha256?:string }[]>;
   command(id: ProjectAddress, text: string | StyleRequest, readOnly?: boolean): Promise<string | StyleGuidance>;
   copyText(text: string): Promise<void>;
-  chat: (id: ProjectAddress, text: string, style?: ReplyStyleId, turnId?: string, selection?: EditorSelection, readOnly?: boolean, preferences?: TurnPreferences) => Promise<ChatReply | { failure: ChatFailure; text?: string }>;
+  chat: (id: ProjectAddress, text: string, style?: ReplyStyleId, turnId?: string, selection?: EditorSelection, readOnly?: boolean, preferences?: TurnPreferences & { recoverySource?: RecoveryOrigin }) => Promise<ChatReply | { failure: ChatFailure; text?: string }>;
   compactChat(id: ProjectAddress,pick?:TurnPreferences["model"]): Promise<string>;
   retryChatSave(id: ProjectAddress, turnId: string): Promise<import("./sync-types").TurnOutcome>;
   resetChat(id: ProjectAddress): Promise<void>;
@@ -824,6 +828,8 @@ export interface Desktop extends ListenDesktop {
   forkThread(sourceProjectId: string): Promise<{ id: string }>;
   listWorkspace(): Promise<ThreadWorkspace>;
   listThreads(projectId: string): Promise<Thread[]>;
+  verifyRecoveryDisk(projectId: string, source: RecoverySource): Promise<RecoveryVerification>;
+  verifyAndContinueInNewThread(projectId: string, confirmation: RecoveryConfirmation): Promise<ThreadView>;
   createThread(projectId: string, title?: string): Promise<ThreadView>;
   switchThread(projectId: string, threadId: string): Promise<ThreadView>;
   renameThread(projectId: string, threadId: string, title: string): Promise<ThreadManifest>;

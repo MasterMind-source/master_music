@@ -75,13 +75,21 @@ export type ConfirmedWrite = {
 // are assembled separately by the worker and never belong to a replay snapshot.
 type ProjectSnapshot = Record<string, unknown> & { revision: number };
 export type ChatHistory = {
-  sealedRecovery?: ThreadHistoryMarkers["sealedRecovery"];
+  sealedRecovery?: ThreadHistoryMarkers["sealedRecovery"] & {
+    verificationDigest: string; requestDigest: string; successorDigest: string;
+  };
+  // A draft has not run a turn and must not pin automatic compaction.
+  continuation?: { intent: string; snapshot: ProjectSnapshot };
+  // Empty failures have no replay message. Keep identity without adding model input.
+  unfinishedRequest?: { turnId: string; requestDigest: string; selection?: HistoryMessage["selection"] };
   turnSnapshots?: Record<string, ProjectSnapshot>;
   ptcRecovery?: {
+    threadId?: string; turnId?: string; requestDigest?: string;
     request: string;
     lastRequest?: string;
     selection?: HistoryMessage["selection"];
     writes: string[];
+    confirmedWritesDigest?: string;
     pendingExports?: string[];
     programs?: string[];
     receipts?: ConfirmedWrite[];
@@ -321,6 +329,8 @@ export async function loadChatHistory(source: string | ThreadChatPaths): Promise
     ? raw
     : stored?.schemaVersion === 2 && stored.messages;
   if (!Array.isArray(input)) throw Error("invalid_desktop_chat_history");
+  // A sealed transcript is immutable evidence. Never migrate or repair it in place.
+  if (stored.sealedRecovery) return stored as ChatHistory;
   const messages = repairHistory(input);
   const history = {
     ...emptyHistory(),

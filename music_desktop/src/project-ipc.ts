@@ -16,7 +16,7 @@ import type {
   VocalDryPreviewRequest, VocalDryPreviewResult, VocalPatchInput, VocalPatchStep,
   VocalCandidatePreviewRequest, VocalCandidatePreviewResult, VocalCandidateBinding, SyncState,
 } from "./desktop-types";
-import type { VersionPage, ProjectVersion, ImportedSample, SampleProgress, BassPreviewReport, ChatReply, Desktop, ExportFormat, ExportResult, MidiImportDraft, MidiImportPreview, MidiImportResult, MidiPreviewOptions, ReferenceAsset, ReferenceCalibrationInput, ReferenceHarmonyChoice, ReferenceImportInput, ReferenceRange, ReferenceSourceMode, ReferenceStem, SoundImportResult, ThreadView, ThreadManifest } from "./desktop-types";
+import type { VersionPage, ProjectVersion, ImportedSample, SampleProgress, BassPreviewReport, ChatReply, Desktop, ExportFormat, ExportResult, MidiImportDraft, MidiImportPreview, MidiImportResult, MidiPreviewOptions, ReferenceAsset, ReferenceCalibrationInput, ReferenceHarmonyChoice, ReferenceImportInput, ReferenceRange, ReferenceSourceMode, ReferenceStem, SoundImportResult, ThreadView, ThreadManifest, RecoveryOrigin, RecoverySource, RecoveryConfirmation } from "./desktop-types";
 import type { EditorSelection, ChatProgress, LockScopeInput } from "./sync-types";
 import { projectFolders } from "./project-folders";
 import { createThreadStore } from "./thread-store";
@@ -70,6 +70,11 @@ type EnqueuedTurn = { id: string; abort: AbortController; threadId?: string; ste
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const threadKey = /^thread-[0-9a-f]{32}$/;
 const isThreadId = (value: unknown): value is string => typeof value === "string" && threadKey.test(value);
+function recoveryOrigin(value: unknown): RecoveryOrigin {
+  if (!isPlainObject(value) || !isThreadId(value.threadId) || typeof value.turnId !== "string" || !uuid.test(value.turnId))
+    throw Error("invalid_recovery_source");
+  return { threadId: value.threadId, turnId: value.turnId };
+}
 const runtimeSession = () => import(pathToFileURL(path.join(resources(), "session.mjs")).href);
 
 type PublishMix = (before: PreviewAudio, after: PreviewAudio) => ReturnType<PreviewMedia["issueMix"]>;
@@ -78,6 +83,8 @@ type Task = TaskOperations & {
   close(): Promise<void>;
   saveForFork(): Promise<void>;
   forThread(id: string): Promise<TaskOperations>;
+  verifyRecoveryDisk(source: RecoverySource): ReturnType<Desktop["verifyRecoveryDisk"]>;
+  verifyAndContinueInNewThread(source: RecoveryConfirmation): Promise<ThreadView>;
   createThread(title?: string): Promise<ThreadView>;
   switchThread(id: string): Promise<ThreadView>;
   renameThread(id: string, title: string): Promise<ThreadManifest>;
@@ -149,7 +156,7 @@ type TaskOperations = {
     delta: (s: string) => void,
     thinking: (s: string) => void,
     replyStyle?: ReplyStyleId,
-    options?: { creationMode?: CreationMode; vocalTask?: VocalTask; referenceAction?: string; readOnly?: boolean; selection?: EditorSelection; turnId: string; signal: AbortSignal;
+    options?: { recoverySource?: RecoveryOrigin; creationMode?: CreationMode; vocalTask?: VocalTask; referenceAction?: string; readOnly?: boolean; selection?: EditorSelection; turnId: string; signal: AbortSignal;
       isListeningActive: () => boolean; onProgress: (event: ChatProgress) => void },
   ): Promise<ChatReply>;
   retryChatSave: (turnId: string) => ReturnType<Desktop["retryChatSave"]>;
@@ -1196,7 +1203,8 @@ export function installProjects(
         if (turn.abort.signal.aborted) return { completion: Promise.resolve({ paused: true } as const) };
         throw Error("此对话正在运行");
       }
-      const preferences = (args[5] ?? {}) as TurnPreferences;
+      const preferences = (args[5] ?? {}) as TurnPreferences & { recoverySource?: RecoveryOrigin };
+      const recoverySource = preferences.recoverySource === undefined ? undefined : recoveryOrigin(preferences.recoverySource);
       // ChatService resolves the creation budget from this mode, the request and continuation history.
       // Keep the token cap host-owned so ordinary edits in guided mode retain their edit budget.
       const creationMode = checkedCreationMode(preferences.creationMode);
@@ -1226,7 +1234,7 @@ export function installProjects(
             (text) => emit("chat-delta", id, { text, turnId: turn.id, threadId: owner }),
             (text) => emit("chat-thinking", id, { text, turnId: turn.id, threadId: owner }),
             resolveReplyStyle(args[1]),
-            { creationMode, vocalTask, referenceAction, readOnly: args[4] === true, selection: editorSelection(args[3]), turnId: turn.id, signal: turn.abort.signal,
+            { creationMode, vocalTask, referenceAction, recoverySource, readOnly: args[4] === true, selection: editorSelection(args[3]), turnId: turn.id, signal: turn.abort.signal,
               isListeningActive: () => leases.has(id) || audioJobs.get(id)?.turnId !== undefined,
               onProgress: (event) => emit("chat-progress", id, { turnId: turn.id, event }) },
           ),
@@ -2232,6 +2240,26 @@ export function installProjects(
       return enqueue(id, async () => {
         await readProjectManifest(id);
         return workspace.listThreads(id);
+      });
+    }
+    if (op === "verifyRecoveryDisk" || op === "verifyAndContinueInNewThread") {
+      const input: unknown = args[0];
+      const confirm = op === "verifyAndContinueInNewThread";
+      if (args.length !== 1 || !isPlainObject(input) || typeof input.request !== "string" ||
+          !input.request.trim() || input.request.length > 16000 ||
+          Object.keys(input).some(k => !["threadId", "turnId", "request", "selection"].includes(k) &&
+            !(confirm && (k === "verificationDigest" || k === "engineRevision")))) throw Error("invalid_recovery_source");
+      const source = { ...recoveryOrigin(input), request: input.request, selection: editorSelection(input.selection) };
+      const { verificationDigest, engineRevision } = input;
+      requireSettledSession(id);
+      return enqueue(id, async () => {
+        requireSettledSession(id);
+        const { task } = await acquire(id);
+        if (!confirm) return task.verifyRecoveryDisk(source);
+        if (typeof verificationDigest !== "string" || !/^[a-f0-9]{64}$/.test(verificationDigest) ||
+            typeof engineRevision !== "number" || !Number.isSafeInteger(engineRevision) || engineRevision < 0)
+          throw Error("invalid_recovery_verification");
+        return task.verifyAndContinueInNewThread({ ...source, verificationDigest, engineRevision });
       });
     }
     if (op === "createThread") {

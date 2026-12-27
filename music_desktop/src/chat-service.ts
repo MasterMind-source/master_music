@@ -37,6 +37,8 @@ import {
   type HistoryMessage,
 } from "./context-manager.ts";
 import { archivePrefix, batchSteps, compactBatchReceipt, compactHistory, historyForWorker, projectOldTurns, taskTool } from "./context-optimizer.ts";
+import { matchesRecovery, matchesRequest, requestDigest, sameSelection, verifySource, writesCovered } from "./chat-settlement.ts";
+import type { RecoveryOrigin, RecoverySource } from "./desktop-types.ts";
 import { threadPaths } from "./thread-store.ts";
 import type { ChatToolEvent, ChatReply, VocalCandidateBinding, VocalRetuneCard, VocalRetuneReceipt, VocalRetuneTarget } from "./desktop-types.ts";
 import type { ReplyStyleId } from "./reply-styles.ts";
@@ -109,6 +111,7 @@ type Invoke = (
   context?: AgentCall,
 ) => Promise<Record<string, unknown>>;
 type ChatOptions = {
+  recoverySource?: RecoveryOrigin;
   threadId?: string;
   referenceAction?: string;
   budgetLimits?: ExecutionBudgetLimits;
@@ -722,6 +725,39 @@ export async function createDesktopChat(
     if (!receipt?.next) chatBlocked ??= "聊天记录暂时无法读取。已保留原文件并暂停对话，仍可手动编辑工程。";
     return emptyHistory();
   });
+  // Never merge or acknowledge a late pending file over a sealed source.
+  if (history.sealedRecovery) {
+    chatBlocked = "recovery_sealed";
+    receipt = undefined;
+  }
+  async function recoveryHistory(source: RecoverySource) {
+    if (chatBlocked) throw Error(chatBlocked);
+    if (!threadId || activeTurn || maintenance || pendingSave || await readJson(receiptFile) !== undefined)
+      throw Error("pending_project_work");
+    const disk = await readJson(file) as ChatHistory;
+    if (!disk || !isDeepStrictEqual({ ...emptyHistory(), ...disk }, JSON.parse(JSON.stringify(history))))
+      throw Error("recovery_history_changed");
+    verifySource(disk, threadId, source, path.basename(root));
+    return disk;
+  }
+  async function sealRecovery(source: RecoverySource, expected: ChatHistory, marker: NonNullable<ChatHistory["sealedRecovery"]>) {
+    const disk = await recoveryHistory(source);
+    if (!isDeepStrictEqual(disk, expected)) throw Error("recovery_history_changed");
+    // Do not run compaction, score budgeting or receipt cleanup on this path.
+    const sealed = { ...disk, sealedRecovery: marker };
+    chatBlocked = "recovery_sealed";
+    try {
+      await writeJsonAtomic(file, sealed);
+      history = sealed;
+    } catch (error) {
+      // Cleanup can fail after the rename. Only restore rights if the
+      // unchanged pre-commit history can still be proved on disk.
+      const stored = await readJson(file);
+      if (isDeepStrictEqual(stored, disk)) chatBlocked = undefined;
+      else if (isDeepStrictEqual(stored, sealed)) history = sealed;
+      throw error;
+    }
+  }
   function editCursor(stored = history): ManualEditCursor {
     const cursor = Object.hasOwn(stored, "manualEditCursor") ? stored.manualEditCursor! :
       { ackedSeq: stored.lastAckedEditSeq, baselineGeneration: 0 };
@@ -782,11 +818,13 @@ export async function createDesktopChat(
   // interrupted chat also requires the model to review that new session.
   let verifiedTurn = host?.reopened ? history.interruptedWrite?.turnId : undefined;
   async function reconciled() {
+    if (history.sealedRecovery) return;
     if (activeTurn || pendingSave || maintenance) throw Error("chat_busy");
     verifiedTurn = history.interruptedWrite?.turnId;
     if (verifiedTurn) await commit({ ...history, interruptedWrite: undefined, reconciledTurnId: verifiedTurn });
   }
   async function retrySave(turnId: string) {
+    if (history.sealedRecovery) throw Error("recovery_sealed");
     if (activeTurn || maintenance) throw Error("已有对话正在进行");
     const stored = pendingSave ?? history;
     if (turnId !== stored.lastCommittedTurnId || !stored.lastTurnOutcome) throw Error("这轮没有待保存的结果");
@@ -865,6 +903,17 @@ export async function createDesktopChat(
       options = { ...options, onProgress: event => progress({ ...event, ...correlation }) };
     }
     if (chatBlocked) return Promise.reject(Error(chatBlocked));
+    if (options.recoverySource) {
+      const source = { ...options.recoverySource, request: text, selection: options.selection };
+      const matches = history.ptcRecovery ? matchesRecovery : matchesRequest;
+      if (!threadId || !matches(history, threadId, source)) return Promise.reject(Error("recovery_source_mismatch"));
+    }
+    if (threadId && options.turnId) {
+      const stored = pendingSave?.lastCommittedTurnId === turnId ? pendingSave : history;
+      if ((stored.lastCommittedTurnId === turnId || stored.turnOutcomes?.[turnId]) &&
+          !matchesRequest(stored, threadId, { threadId, turnId, request: text, selection: options.selection }))
+        return Promise.reject(Error("recovery_source_mismatch"));
+    }
     if (activeTurn || maintenance)
       return Promise.reject(Error("已有对话正在进行"));
     if (pendingSave) {
@@ -923,6 +972,7 @@ export async function createDesktopChat(
     return turn.completion;
   }
   async function commit(next: EditChatHistory) {
+    if (history.sealedRecovery) throw Error("recovery_sealed");
     next.messages = budgetScoreMessages(next.messages);
     await writeJsonAtomic(file, next);
     history = next;
@@ -1035,6 +1085,7 @@ export async function createDesktopChat(
     const completedProgramWrites = new Set<string>();
     const directlyWritten = new Set<string>();
     const exportKeys = new Set<string>();
+    const confirmedKeys = new Set<string>();
     const writtenPrograms = new Set<string>();
     const confirmedWrites: ConfirmedWrite[] = [];
     const writeReceipts: NonNullable<ChatSettlement["writeReceipts"]> = [];
@@ -1049,10 +1100,12 @@ export async function createDesktopChat(
       // Only unscoped artifact keys survive here after acknowledgement.
       const pendingExports = writes.filter(key => exportKeys.has(key));
       if (writes.length) return {
+        threadId: threadId ?? "", turnId: turn.id, requestDigest: requestDigest(text),
         request: recoveryRequest,
         lastRequest: text === recoveryRequest ? undefined : text,
         selection,
         writes,
+        confirmedWritesDigest: requestDigest(JSON.stringify(writes.filter(key => confirmedKeys.has(key)))),
         ...(pendingExports.length && { pendingExports }),
         programs: [...new Set([...writtenPrograms, ...(dispatched?.program ? [dispatched.program] : [])])],
         receipts: confirmedWrites.slice(-32),
@@ -1082,31 +1135,34 @@ export async function createDesktopChat(
         velocityEdit = options.readOnly ? undefined : requestedVelocity(text, state);
         selection = state.selection;
         const recovery = history.ptcRecovery;
-        const continuedRequest = text.match(/^请基于当前工程状态继续上一项工作。[^\n]*\n原请求：([\s\S]*)$/u)?.[1];
-        // Explicit user recovery only. A clipped UI excerpt cannot identify a request.
-        const resumes = (request: string) => text === request || continuedRequest === request ||
-          continuedRequest?.startsWith(request + "\n此前回复节选：");
-        if (!options.readOnly && recovery && (resumes(recovery.request) || (recovery.lastRequest && resumes(recovery.lastRequest))) &&
-            JSON.stringify(selection) === JSON.stringify(recovery.selection)) {
+        // Standalone sessions have one transcript. Workspace callers must
+        // explicitly identify the source turn, even for identical requests.
+        const origin = options.recoverySource ?? (!threadId && recovery?.turnId
+          ? { threadId: "", turnId: recovery.turnId } : undefined);
+        const request = threadId ? text : text.match(/^请基于当前工程状态继续上一项工作。[^\n]*\n原请求：([\s\S]*)$/u)?.[1] ?? text;
+        if (options.recoverySource && !sameSelection(options.selection, selection)) throw Error("recovery_selection_changed");
+        if (!options.readOnly && recovery && origin &&
+            matchesRecovery(history, threadId ?? "", { ...origin, request, selection: options.selection })) {
           recoveryRequest = recovery.request;
           recoveringWrites = true;
           resumedRecovery = true;
           for (const key of recovery.programs ?? []) writtenPrograms.add(key);
           for (const key of recovery.writes) completedProgramWrites.add(key);
+          if (writesCovered(recovery)) for (const key of recovery.writes) confirmedKeys.add(key);
           for (const key of recovery.pendingExports ?? []) exportKeys.add(key);
           for (const receipt of recovery.receipts ?? []) {
             confirmedWrites.push(receipt);
             // Recover a previously confirmed gain even when only its old session-bound hash was saved.
             if (receipt.tool === "music_mix" && ["", "update"].includes(receipt.action) &&
                 receipt.track_id && Number.isFinite(receipt.volume_db)) {
-              completedProgramWrites.add(writeFingerprint("music_mix", {
-                track_id: receipt.track_id, volume_db: receipt.volume_db,
-              }));
+              const key = writeFingerprint("music_mix", { track_id: receipt.track_id, volume_db: receipt.volume_db });
+              completedProgramWrites.add(key);
+              confirmedKeys.add(key);
             }
           }
           recoveredRevision = recovery.receipts?.at(-1)?.revision;
           confirmedReads.push(...(recovery.reads ?? []));
-          const edit = options.readOnly ? undefined : exactGainEdit(recoveryRequest, state);
+          const edit = exactGainEdit(recoveryRequest, state);
           const prior = edit && confirmedWrites.find(write => write.requested_gain && write.track_id === edit.track.track_id);
           if (edit && prior?.volume_db !== undefined) {
             resumedGainReply = `上次已将「${edit.track.name}」的音量调到 ${prior.volume_db} dB。`;
@@ -1369,6 +1425,7 @@ export async function createDesktopChat(
       if (unfinishedWrites) recovery = record ?? recovery;
       // Completing a conversation does not settle an unknown file write.
       else if (record?.pendingExports) recovery = {
+        threadId: record.threadId, turnId: record.turnId, requestDigest: record.requestDigest,
         request: record.request, lastRequest: record.lastRequest, selection,
         writes: record.pendingExports, pendingExports: record.pendingExports,
       };
@@ -1381,6 +1438,8 @@ export async function createDesktopChat(
       ...history,
       ...archivePrefix(history, terminal.history ?? history.messages),
       ptcRecovery: recovery,
+      continuation: undefined,
+      unfinishedRequest: emptyFailure ? { turnId: turn.id, requestDigest: requestDigest(text), selection } : undefined,
       interruptedWrite,
       messages: repairHistory([
         ...(terminal.history ?? history.messages),
@@ -2069,6 +2128,7 @@ export async function createDesktopChat(
               if (stepWrites && changed) {
                 batchWrote = true;
                 if (responseRevision !== undefined) {
+                  confirmedKeys.add(key);
                   head = responseRevision;
                   batchRevision = head;
                   const volume = confirmedVolume(name, args, response);
@@ -2103,6 +2163,7 @@ export async function createDesktopChat(
             recoveringWrites ||= entry.partialBatch;
             // Confirmed WAV steps already carry per-artifact, per-revision keys.
             if (!pureExportBatch || entry.partialBatch || unconfirmed) completedProgramWrites.add(writeKey);
+            if (batchWrote && !batchUncertain && !unconfirmed) confirmedKeys.add(writeKey);
           }
         } else observeDelivery(m.name, params, body);
         const uncertainWrite = write && (unconfirmed ||
@@ -2115,6 +2176,7 @@ export async function createDesktopChat(
           const exportRevision = wavExport && dispatched && entry.wrote && confirmedHead ? body.revision : undefined;
           const key = exportRevision === undefined ? writeKey : wavExportFingerprint(params, exportRevision);
           (program ? completedProgramWrites : directlyWritten).add(key);
+          if (entry.wrote && confirmedHead) confirmedKeys.add(key);
           if (program && exportRevision === undefined && !revisionScoped(m.name, params)) writtenPrograms.add(program.sourceKey);
         }
         if (uncertainWrite) {
@@ -2394,9 +2456,10 @@ export async function createDesktopChat(
     },
     reset,
     compact,
-    syncState, reconciled,
+    syncState, reconciled, recoveryHistory, sealRecovery,
     readHistory: () => structuredClone(history),
     async projectRestored() {
+      if (history.sealedRecovery) return;
       // The next prompt derives state/anchors and pending edits from the new head.
       // Never rewrite the frozen history prefix or retry an old program on this head.
       if (history.ptcRecovery || history.interruptedWrite)

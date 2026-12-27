@@ -1355,7 +1355,8 @@ function App() {
     send(text, false, selection, false, creationMode, { blueprint });
   }
   function send(prompt: string, priority = false, selection: EditorSelection | null = activeEditorScope?.selection ?? null,
-    originalReadOnly = false, mode: CreationMode = creationMode, composerSubmission?: { blueprint?: BlueprintSubmission }) {
+    originalReadOnly = false, mode: CreationMode = creationMode, composerSubmission?: { blueprint?: BlueprintSubmission },
+    recoverySource?: import("./desktop-types").RecoveryOrigin) {
     const readOnly = originalReadOnly || task.chatMode === "ask";
     const blueprint = composerSubmission?.blueprint;
     const text = prompt.trim();
@@ -1398,7 +1399,7 @@ function App() {
     setMentionPopup(false);
     setHistoryPreview(undefined);
     const item: QueuedMessage = { key: crypto.randomUUID(), text: message, blueprint, style: replyStyle,
-      preferences: { creationMode: mode, ptc, model: effectiveModel.current,
+      preferences: { creationMode: mode, ptc, model: effectiveModel.current, ...(recoverySource && { recoverySource }),
         vocalTask: composerSubmission && !readOnly ? task.vocalTask : undefined },
       readOnly, selection: selection ?? undefined };
 
@@ -1485,14 +1486,11 @@ function App() {
   }
   function continueTurn(index: number) {
     const request = task.messages[index];
-    const excerpt =
-      index < contextStart ? task.replies?.[index]?.slice(-1200) : undefined;
-    send(
-      "请基于当前工程状态继续上一项工作。先核对已完成的改动，再处理剩余部分。" +
-        (request ? "\n原请求：" + request.slice(0, 600) : "") +
-        (excerpt ? "\n此前回复节选：" + excerpt : ""),
-      true, originalSelection(index), task.readOnlyTurns?.[index], task.creationModes?.[index] ?? "direct",
-    );
+    const turnId = task.turnIds?.[index];
+    const threadId = sync?.threadId;
+    if (!request || !threadId || !turnId) return guide("无法核对原对话，请重新打开后继续。");
+    send(request, true, originalSelection(index), task.readOnlyTurns?.[index], task.creationModes?.[index] ?? "direct",
+      undefined, { threadId, turnId });
   }
   function removeQueued(id: string, key: string, recover = false) {
     setTasks(all => all.map(t => {
@@ -1847,7 +1845,6 @@ function App() {
     window.addEventListener("keydown", keyboard);
     return () => window.removeEventListener("keydown", keyboard);
   }, [task.id, arranging, workspaceView, compact, nav]);
-  const contextStart = task.resets?.at(-1) ?? 0;
   function resetContext() {
     void window.desktop
       .resetChat(task.id)
