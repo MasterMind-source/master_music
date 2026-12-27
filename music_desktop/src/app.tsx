@@ -12,7 +12,7 @@ import { BlueprintModal } from "./blueprint-modal";
 import {
   blueprintEntries,
   blueprintFields,
-  compileBlueprintPrompt, explicitStyleIntent, requestsReference, styleFeatures, vocalRetuneOption, type StyleFeature,
+  compileBlueprintPrompt, mentionsReference, styleFeatures, vocalRetuneOption, type StyleFeature,
   type CreationMode,
   type ModelPick,
 } from "./composer-options";
@@ -400,7 +400,7 @@ function RestyleSkeletonEditor({ guide, disabled, onVerify, onConfirm }: {
     <legend>核对骨架 · 修订 {guide.revision}</legend>
     <label>调性 <input aria-label="骨架调性" size={4} placeholder="C" value={draft.key}
       onChange={event => edit({ key: event.target.value })}/></label>
-    <small> 每小节一个和弦，用空格分隔。也可在输入栏发送「骨架 …」。</small>
+    <small> 每小节一个和弦，用空格分隔。</small>
     <div style={{ display: "grid", gap: 4, maxHeight: "8rem", overflowY: "auto", marginBlock: 4 }}>
       {draft.sections.map((row, i) => <div key={i} style={{ display: "grid", gap: 4,
         gridTemplateColumns: "minmax(0, 1fr) minmax(0, 2fr) auto auto", alignItems: "center" }}>
@@ -1223,7 +1223,7 @@ function App({ initial }: { initial: Workspace }) {
   const creationMode = task.creationMode ?? "direct";
   const activeSummary = summaryOwner.current === task.id ? summary : undefined;
   const currentRevision = sync?.revision ?? activeSummary?.revision;
-  const [styleState, setStyleState] = useState<StyleGuidance & { brief?: string }>();
+  const [styleState, setStyleState] = useState<StyleGuidance>();
   const [styleBusy, setStyleBusy] = useState(false);
   const styleVisit = useRef(0);
   const styleDisabled = !!(writeBlocked || task.chatMode === "ask" || sync?.diskReopenRequired);
@@ -1281,15 +1281,10 @@ function App({ initial }: { initial: Workspace }) {
       guide("请先采纳或放弃当前修音候选。");
       return;
     }
-    const request = !readOnly && styleRequestFor(text, styleGuide);
+    const request = !readOnly && styleRequestFor(text);
     if (request) return guideStyle(request, text, !!composerSubmission);
-    if ((styleGuide || styleBusy) && /^(?:取消|退出)(?:引导)?$/u.test(text)) {
-      cancelStyle();
-      if (composerSubmission) patch({ draft: "" });
-      return;
-    }
     const referenceAction = styleGuide?.phase === "ready" && !readOnly &&
-      styleGuide.skillId && requestsReference(text, styleGuide.skillId) ? styleGuide.token : undefined;
+      styleGuide.skillId && mentionsReference(text, styleGuide.skillId) ? styleGuide.token : undefined;
     if (referenceAction && (turns.current.has(task.id) || detachedTurn || task.queue?.length)) {
       guide("请等待当前任务结束后再使用参考技能。");
       return;
@@ -1510,10 +1505,8 @@ function App({ initial }: { initial: Workspace }) {
         else {
           save(result.message);
           if (activeId.current === id && visit === styleVisit.current && result.taskId === projectId) {
-            const brief = explicitStyleIntent(message) === "imitate" ? message
-              : styleGuide?.kind === "imitate" && result.kind === "imitate" ? styleState?.brief : undefined;
             const skeletonDraft = styleSkeletonForReply(result, submittedDraft);
-            setStyleState(result.phase === "done" ? undefined : { ...result, brief, skeletonDraft });
+            setStyleState(result.phase === "done" ? undefined : { ...result, skeletonDraft });
             if (result.skillId) void window.desktop.skills.list(projectId).then(list => {
               if (activeId.current === id && visit === styleVisit.current) setSkills(list);
             }).catch(() => {});
@@ -2616,7 +2609,7 @@ function App({ initial }: { initial: Workspace }) {
             {(styleGuide || styleBusy) && <div className="blueprint-recovery" role="group" aria-label="创作引导">
               {styleGuide && !styleBusy && <>
                 <strong>{styleFeatures[styleGuide.kind]}</strong>
-                {styleGuide.phase === "style" && <small>输入目标风格，如「爵士摇摆」</small>}
+                {styleGuide.phase === "style" && <small>输入 /restyle 和目标风格，例如 /restyle 爵士摇摆</small>}
                 {styleGuide.kind === "restyle" && (styleGuide.phase === "skeleton" || styleGuide.phase === "confirm") &&
                   <RestyleSkeletonEditor key={styleGuide.token} guide={styleGuide} disabled={locked || willQueue || !!sync?.pendingMix}
                     onVerify={(text, draft) => guideStyle({ action: "skeleton", token: styleGuide.token, text }, text, false, draft)}
@@ -2626,8 +2619,8 @@ function App({ initial }: { initial: Workspace }) {
                   {styleGuide.asset && <button type="button" disabled={willQueue}
                     onClick={() => useReference(styleGuide.asset!)}>生成并用于本次创作</button>}
                 </>}
-                {styleGuide.phase === "ready" && <button type="button" disabled={willQueue}
-                  onClick={() => submitComposer(["借鉴所选参考曲的风格写一首新歌。", styleState?.brief, draft.trim()].filter(Boolean).join("\n"), null)}>
+                {styleGuide.phase === "ready" && styleGuide.skillId && <button type="button" disabled={willQueue}
+                  onClick={() => submitComposer(["借鉴所选参考曲的风格写一首新歌。 $" + styleGuide.skillId, draft.trim()].filter(Boolean).join("\n"), null)}>
                   用所选参考和输入内容写新歌
                 </button>}
                 {styleGuide.phase === "audition" && <button type="button" disabled={willQueue}

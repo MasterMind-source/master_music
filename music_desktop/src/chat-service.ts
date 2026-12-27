@@ -3,10 +3,10 @@ import { describeError, isMixErrorCode } from "./error-codes.ts";
 import {
   ExecutionBudgetTracker, type AttemptUsage, type ExecutionBudgetLimits, createSkillStore, createTurnSkills,
   musicSkillTool, v2ToolSchemas, v2ToolDescriptions, normalizeBatchSteps, isReadOnlyMusicTool,
-  needsRecovery, vocalGuidanceFor, type TurnReferenceSkills,
+  needsRecovery, type TurnReferenceSkills,
 } from "../../music_agent_core/index.ts";
 import { ledgerBudgetFields, type AgentCall, type Binding, type ChatHost } from "./desktop-ledger.ts";
-import { requestsReference, type CreationMode, type VocalTask } from "./composer-options.ts";
+import { mentionsReference, type CreationMode, type VocalTask } from "./composer-options.ts";
 import { lifecycle } from "./lifecycle.ts";
 import { confirmedGainReply, exactGainEdit, hasGainAutomation, isBatchMixUpdate, matchesVelocityPlan, missingReceipt, requestedGain, requestedVelocity, type Operation, type TurnSnapshot } from "./chat-verification.ts";
 import { hasWriteFingerprint, isWavExport, programTool, PROGRAM, runProgram, wavExportFingerprint, writeFingerprint } from "./ptc.ts";
@@ -20,6 +20,7 @@ import {
   contextUsage,
   writableChatLimits, inputBreakdown,
   emptyHistory,
+  historyWithAssetPrefix,
   loadChatHistory,
   manualEditPrefix,
   normalizeProtocol,
@@ -680,6 +681,7 @@ export async function createDesktopChat(
   invoke: Invoke,
   snapshot: (selection?: EditorSelection) => Promise<ContinuationState & {
     revision: number; session_id?: string; selection?: HistoryMessage["selection"]; manualEditSync?: ManualEditSync;
+    assetSummary?: string;
   }>,
   getAnchors: () => Promise<ContextAnchors>,
   onEdit?: (revision?: number) => void,
@@ -993,7 +995,7 @@ export async function createDesktopChat(
     options: ChatOptions,
   ): Promise<ChatReply> {
     host?.beginTurn();
-    const vocalTurn = turn.vocalIsolated = !options.readOnly && (!!options.vocalTask || !!vocalGuidanceFor(text));
+    const vocalTurn = turn.vocalIsolated = !options.readOnly && options.vocalTask === "vocal-retune";
     const composing = !vocalTurn && isCompositionTurn(text, options, history);
     const vocalProject = host?.vocalCandidate;
     const budget = new ExecutionBudgetTracker({
@@ -1131,9 +1133,15 @@ export async function createDesktopChat(
           throw Error("模型服务需要 HTTPS 或本机地址");
         const home = path.join(root, "pi-home");
         await mkdir(home, { recursive: true, mode: 0o700 });
-        const { manualEditSync: editSync, ...state } = await snapshot(options.selection);
+        const { manualEditSync: editSync, assetSummary, ...state } = await snapshot(options.selection);
         manualEditSync = editSync;
         budget.check();
+        const nextHistory = historyWithAssetPrefix(history, assetSummary);
+        if (nextHistory !== history) {
+          history = nextHistory;
+          liveUsage = undefined;
+          onSyncChange?.();
+        }
         const projectGeneration = host?.bind(turn.id, randomUUID(), state.revision).session_generation;
         initialSnapshot = state;
         velocityEdit = options.readOnly ? undefined : requestedVelocity(text, state);
@@ -1212,7 +1220,7 @@ export async function createDesktopChat(
             ? host?.takeReference?.(options.referenceAction, state.revision) : undefined;
           const grant = reference?.generation?.grants[0];
           const userText = text.startsWith("创作蓝图\n\n") ? text.split("\n\n").slice(2).join("\n\n") : text;
-          if (options.referenceAction && (!grant || !requestsReference(userText, grant.id) || !details.some(s =>
+          if (options.referenceAction && (!grant || !mentionsReference(userText, grant.id) || !details.some(s =>
             s.source === "project" && s.id === grant.id && s.bodySha256 === grant.bodySha256)))
             throw Error("参考技能已变更，请重新生成并选择。");
           turnSkills = createTurnSkills(details, text, config.skills, reference);
@@ -1230,6 +1238,7 @@ export async function createDesktopChat(
             replyStyle,
             recoveredWrites: confirmedWrites.slice(),
             history: historyForWorker(history),
+            assetSummary,
             state,
             requestedVelocityEdit: velocityEdit?.plan,
             anchors: { ...anchors, appliedMix },
@@ -2410,8 +2419,8 @@ export async function createDesktopChat(
       const limits = resolveModelLimits(modelId, protocol, config);
       const declarations = (config?.mixOnly ? refinementTools(true) : normalTools(config?.ptc))
         .map(tool => taskTool(tool, config?.mixOnly ? "detailed" : "minimal"));
-      const system = createInitialSystemMessage(requestSystemPrompt(config?.mixOnly), declarations)!;
-      const { manualEditSync, ...state } = await snapshot();
+      const systemMessage = createInitialSystemMessage(requestSystemPrompt(config?.mixOnly), declarations)!;
+      const { manualEditSync, assetSummary, ...state } = await snapshot();
       const manualEdits = manualEditPrefix(manualEditSync?.edits ?? getManualEdits?.(state.revision) ?? [], limits);
       const note = manualEditSync?.resync?.note;
       const director = note && anchors.director ? note + "\n" + anchors.director : note ?? anchors.director;
@@ -2420,17 +2429,19 @@ export async function createDesktopChat(
         requestUserMessage(serializeProjectSnapshot(manualEdits.length ? { ...state, manualEdits } : state, config?.mixOnly)),
         requestUserMessage(["本轮指令（来自编辑器）", ...editorAnchorBlocks({ ...anchors, director })].join("\n")),
       ];
-      const estimate = (messages: HistoryMessage[], summary: ChatHistory["compaction"]) => estimatedRequestTokens([
-        ...requestPrefix(system, messages, summary, modelId, protocol, worker),
-        ...tail,
-      ]);
+      const estimate = (messages: HistoryMessage[], summary: ChatHistory["compaction"]) => {
+        const [system, ...replay] = requestPrefix(systemMessage, messages, summary, modelId, protocol, worker);
+        return estimatedRequestTokens([
+          system, ...(assetSummary ? [requestUserMessage(assetSummary)] : []), ...replay, ...tail,
+        ]);
+      };
       const before = estimate(projected, history.compaction);
       const after = estimate(result.messages, result.compaction);
       if (after >= before) return "压缩无法减少预计上下文用量，已保留原有对话和摘要。";
 
       // Projection keeps the audit indexes, so only persist and archive the original messages.
       const messages = history.messages.slice(projected.length - result.messages.length);
-      const next = { ...history, ...archivePrefix(history, messages), messages, compaction: result.compaction,
+      const next = { ...historyWithAssetPrefix(history, assetSummary), ...archivePrefix(history, messages), messages, compaction: result.compaction,
         lastUsage: contextUsage(after, limits, result.compaction) };
       reconcileTurnSnapshots(next);
       await commit(next);

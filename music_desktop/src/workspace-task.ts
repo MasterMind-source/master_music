@@ -1,4 +1,4 @@
-import { blueprintEntries, explicitStyleIntent, vocalRetuneOption, type BlueprintDraft, type CreationMode, type ModelPick, type StyleFeature, type TurnPreferences, type VocalTask } from "./composer-options.ts";
+import { blueprintEntries, vocalRetuneOption, type BlueprintDraft, type CreationMode, type ModelPick, type StyleFeature, type TurnPreferences, type VocalTask } from "./composer-options.ts";
 import type { Group, Project, StyleGuidance, StyleRequest, StyleSkeletonDraft, ThreadWorkspace } from "./desktop-types";
 import type { resolveReplyStyle } from "./reply-styles";
 import type { ChatFailure, EditorSelection, ThreadHistoryMarkers } from "./sync-types";
@@ -157,25 +157,9 @@ export function currentGuidance(value: StyleGuidance | undefined, taskId: string
   return !readOnly && value?.taskId === taskId && value.revision === revision ? value : undefined;
 }
 
-export function styleRequestFor(text: string, current?: StyleGuidance): StyleRequest | undefined {
+export function styleRequestFor(text: string): StyleRequest | undefined {
   const slash = /^\/(imitate|restyle|transcribe)(?:\s+([\s\S]*))?$/u.exec(text);
   if (slash) return { action: "start", kind: slash[1] as StyleFeature, text: slash[2] ?? "" };
-  if (current?.phase === "reference" && (current.kind === "imitate" || current.kind === "transcribe")) {
-    const last = /^(?:last|(?:请)?(?:参考|用|使用)?上次读取的音频[。！]?)$/iu.test(text);
-    if (last || /^[a-f0-9]{16,64}$/iu.test(text))
-      return { action: "start", kind: current.kind, text: last && current.kind === "transcribe" ? "last" : text };
-  }
-  if (current?.kind === "restyle") {
-    if (/^骨架[\s：:]/u.test(text) && ["skeleton", "confirm"].includes(current.phase))
-      return { action: "skeleton", token: current.token, text };
-    if (["style", "skeleton", "confirm"].includes(current.phase) &&
-        /^(?:风格[：:]\s*[^。？！\n]{1,40}|爵士摇摆|爵士|原声民谣|民谣|电子|摇滚|国风|电影配乐|流行抒情|轻管弦|低保真)$/u.test(text))
-      return { action: "start", kind: "restyle", text };
-  }
-  const kind = explicitStyleIntent(text);
-  // Prose without a source starts the menu's guidance. Keep it out of the command argument parser.
-  if (kind === "transcribe") return { action: "start", kind, text: text.includes("上次读取的音频") ? "last" : "" };
-  if (kind && !(kind === "imitate" && current?.phase === "ready")) return { action: "start", kind, text };
 }
 
 export function commandPhase(result: {

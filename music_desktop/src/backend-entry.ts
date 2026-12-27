@@ -59,12 +59,13 @@ import {
   McpCapabilityPort, StdioMcpClient, hostArguments,
 } from "../../music_agent_core/index.ts";
 import { createDesktopChat, refineWithAgent, type ManualEditCursor, type ManualEditSync } from "./chat-service.ts";
-import { emptyHistory, readJson, reconcileTurnSnapshots, repairHistory, writeJsonAtomic, type ChatConfig, type ChatHistory, type PendingEdits } from "./context-manager.ts";
+import { emptyHistory, freezeAssetSummary, readJson, reconcileTurnSnapshots, repairHistory, writeJsonAtomic, type ChatConfig, type ChatHistory, type PendingEdits } from "./context-manager.ts";
 import type { EditorSelection, LockScopeInput, ManualEdit, ProjectResultSnapshot, TurnOutcome, VelocityEditResult } from "./sync-types.ts";
 import { constants, writeFileSync, rmSync, existsSync } from "node:fs";
 import {
   copyFile,
   open,
+  opendir,
   mkdir,
   mkdtemp,
   readFile,
@@ -1062,7 +1063,7 @@ async function openProject(root: string, resources: string, runtime: string, own
       root, resources, runtime, invokeAgentTool, async selection => {
         await editWrites;
         const log = pending;
-        const state = await chatSnapshot(selection);
+        const state = await chatSnapshot(selection, true);
         return { ...state, manualEditSync: pendingAt(log, id, state.revision) };
       }, contextAnchors,
       () => { syncChanged(); onModelEdit?.(id || undefined); }, event => {
@@ -1602,6 +1603,59 @@ async function openProject(root: string, resources: string, runtime: string, own
     const { resources = [] } = await call("music_sound", { action: "catalog" });
     return resources as SoundResource[];
   }
+  async function listReferenceBundles(): Promise<ReferenceBundleEntry[]> {
+    const { bundles, bundle_names } = await call("music_style", { action: "list_reference_bundles" }) as {
+      bundles: ReferenceBundle["manifest"][]; bundle_names?: Record<string, string>;
+    };
+    return bundles.map(m => ({ bundle_id: m.bundle_id, validity: m.validity, name: bundle_names?.[m.bundle_id] ?? m.bundle_id,
+      ...(m.schema_version === 1 && { analyzed_range_seconds: m.analyzed_range_seconds }) }));
+  }
+  async function pendingTakeLabels() {
+    const directory = join(root, "media", ".vocal-capture");
+    if (!await realpath(directory).then(path => path === directory, () => false)) return [];
+    // Finished staging files are removed on commit/discard. Never read their contents.
+    const takes: { id: string }[] = [];
+    let scanned = 0;
+    for await (const file of await opendir(directory)) {
+      if (++scanned > 64 || takes.length === 3) break;
+      if (file.isFile() && file.name.startsWith(vocalFilePrefix + "-") &&
+          /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\.wav$/u.test(file.name)) takes.push({ id: file.name });
+    }
+    return takes.sort((a, b) => a.id.localeCompare(b.id));
+  }
+  async function turnAssetSummary(revision: number, vocalBundle: boolean) {
+    const source = referenceReading;
+    const selected = source && {
+      id: source.summary.bundle?.bundle_id ?? source.preview?.id ?? source.summary.reference_id,
+      name: source.summary.name,
+      ready: source.summary.bundle?.validity !== "invalidated" && (!!source.summary.bundle || !!source.preview),
+    };
+    const owner = transactions.owner();
+    const candidate = {
+      transaction: !!owner,
+      mix: !!listening.pending(),
+      vocal: !!owner && chats.get(owner.ownerThreadId)?.syncState().vocalCandidate?.state === "pending",
+      bass: bassPreview?.revision === revision,
+      otherThread: !!owner && owner.ownerThreadId !== threadId(),
+    };
+    const [bundles, styles, takes, sounds, boundBundleId] = await Promise.all([
+      listReferenceBundles().catch(() => undefined),
+      call("music_style", { action: "list" }).then(({ styles }) =>
+        (styles as { builtin: boolean; style_id: string; name: string }[]).filter(style => !style.builtin)
+          .slice(0, 6).map(style => ({ id: style.style_id, name: style.name }))).catch(() => undefined),
+      pendingTakeLabels().catch(() => undefined),
+      soundResources().then(list => list.filter(sound => sound.availability === "available").slice(0, 6)
+        .map(sound => ({ id: sound.sound_id, name: sound.display_name ?? sound.name,
+          playable: !auditionUnavailable(sound) }))).catch(() => undefined),
+      selected?.id ? undefined : store.load().then(state => state.reference_bundle_id).catch(() => undefined),
+    ]);
+    const bundleLabel = (bundle: ReferenceBundleEntry) =>
+      ({ id: bundle.bundle_id, name: bundle.name, ready: bundle.validity === "valid" });
+    const boundBundle = boundBundleId && bundles?.find(bundle => bundle.bundle_id === boundBundleId);
+    const reference = selected?.id ? selected : boundBundle ? bundleLabel(boundBundle) : undefined;
+    return freezeAssetSummary({ reference, bundles: bundles?.slice(0, 6).map(bundleLabel),
+      styles, takes, sounds, candidate, delivery: { vocalBundle } });
+  }
   async function auditionPresets(soundId: string) {
     const resource = (await soundResources()).find(sound => sound.sound_id === soundId);
     if (!resource) throw Error("此创作中找不到该音源。");
@@ -1795,7 +1849,7 @@ async function openProject(root: string, resources: string, runtime: string, own
       audioOverrides: await workbench?.readingOverridesContext().catch(() => undefined),
     };
   }
-  async function chatSnapshot(pick?: EditorSelection) {
+  async function chatSnapshot(pick?: EditorSelection, includeAssets = false) {
     const s = await summary();
     const selectedIndex = pick ? s.tracks.findIndex((t: { track_id: string }) => t.track_id === pick.track_id) : -1;
     const selectedTrack = s.tracks[selectedIndex];
@@ -1867,6 +1921,7 @@ async function openProject(root: string, resources: string, runtime: string, own
       dirty: s.dirty,
       session_id: s.session_id as string,
       bpm,
+      ...(includeAssets && { assetSummary: await turnAssetSummary(s.revision, s.vocalExportV1 === true) }),
       timeline: { bpm, numerator, denominator,
         ...(s.timeline.tempo_map?.length ? { tempo_map: s.timeline.tempo_map } : {}),
         ...(s.timeline.meter_map?.length ? { meter_map: s.timeline.meter_map } : {}) },
@@ -3343,7 +3398,7 @@ async function openProject(root: string, resources: string, runtime: string, own
       guidance.clear();
       if (request.kind === "transcribe") {
         if (!request.text.trim())
-          return reply("transcribe", "reference", "在参考曲面板选择音频，核对速度和拍号，选择提取模式后点「提取参考和弦」，可试听、分析并选轨导入。也可输入「参考上次读取的音频」或 /transcribe last。");
+          return reply("transcribe", "reference", "在参考曲面板选择音频，核对速度和拍号，选择提取模式后点「提取参考和弦」，可试听、分析并选轨导入。也可输入 /transcribe last。");
         const messages: string[] = [];
         await workbench!.run("transcribe", request.text, message => messages.push(message), signal);
         return reply("transcribe", "reference", messages.join("\n"));
@@ -3390,10 +3445,10 @@ async function openProject(root: string, resources: string, runtime: string, own
     if (!plan.skeleton) {
       const anchors = memory.snapshot().sections.map(s => s.name + " " + (s.start_bar + 1) + "–" + s.end_bar).join("、");
       return { ...reply("restyle", "skeleton", lead + (anchors ? "\n工程段落 " + anchors : "") +
-        "\n缺少完整骨架。请按每小节一个和弦填写全曲，例如「骨架 C 主歌: C G Am F; 副歌: F G C C」。"), skeletonDraft };
+        "\n缺少完整骨架。请在骨架卡片选择调性，逐段填写每小节一个和弦。"), skeletonDraft };
     }
     const skeleton = plan.skeleton;
-    return { ...reply("restyle", "confirm", lead + "\n请核对调性 " + skeleton.key + " 和逐小节和弦，可发送「骨架 …」修正。\n" +
+    return { ...reply("restyle", "confirm", lead + "\n请核对调性 " + skeleton.key + " 和逐小节和弦，可在骨架卡片中修正。\n" +
       skeleton.sections.map(s => s.section_id + "（" + (s.start_bar + 1) + "–" + s.end_bar + "） " + s.chords.join(" ")).join("\n") +
       "\n确认后先保存保护版本，再原位重编伴奏，保留主旋律。"), skeletonDraft };
   }
@@ -3742,13 +3797,7 @@ async function openProject(root: string, resources: string, runtime: string, own
       }
       return referenceReading ? { ...referenceReading.summary, preview: referenceReading.preview?.draft } : null;
     },
-    async listReferenceBundles(): Promise<ReferenceBundleEntry[]> {
-      const { bundles, bundle_names } = await call("music_style", { action: "list_reference_bundles" }) as {
-        bundles: ReferenceBundle["manifest"][]; bundle_names?: Record<string, string>;
-      };
-      return bundles.map(m => ({ bundle_id: m.bundle_id, validity: m.validity, name: bundle_names?.[m.bundle_id] ?? m.bundle_id,
-        ...(m.schema_version === 1 && { analyzed_range_seconds: m.analyzed_range_seconds }) }));
-    },
+    listReferenceBundles,
     async selectReferenceBundle(bundleId: string) {
       const saved = await loadSavedReference(bundleId);
       if (saved.summary.bundle?.validity === "valid") {

@@ -3,7 +3,7 @@ import {
   emptyUsage, projectTurnReasoning, resolveModelLimits as inferModelLimits, type ModelLimits,
 } from "../../music_agent_core/index.ts";
 import { writeJsonAtomic } from "./atomic-json.ts";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { subscribe } from "node:diagnostics_channel";
 import { readFile } from "node:fs/promises";
 import type { ContextUsage, EditorSelection, ManualEdit, ThreadChatPaths, ThreadHistoryMarkers, TurnOutcome } from "./sync-types.ts";
@@ -106,6 +106,7 @@ export type ChatHistory = {
   lastCommittedTurnId: string | null;
   lastAckedEditSeq: number;
   lastUsage: ContextUsage | null;
+  assetPrefixDigest?: string;
   lastTurnOutcome?: TurnOutcome;
   turnOutcomes?: Record<string, TurnOutcome | null>; // null after an explicit context reset
   messages: HistoryMessage[];
@@ -289,6 +290,72 @@ export function projectSnapshot(state: ProjectSnapshot): ProjectSnapshot {
 export function serializeProjectSnapshot(state: ProjectSnapshot, full = false): string {
   const snapshot = full ? state : projectSnapshot(state);
   return "工程快照（来自编辑器）\n" + JSON.stringify(snapshot).replaceAll("<", "\\u003c");
+}
+
+type AssetLabel = { id: string; name?: string };
+type AssetSources = {
+  reference?: AssetLabel & { ready: boolean };
+  bundles?: (AssetLabel & { ready: boolean })[];
+  styles?: AssetLabel[];
+  takes?: AssetLabel[];
+  sounds?: (AssetLabel & { playable: boolean })[];
+  candidate: { transaction: boolean; mix: boolean; vocal: boolean; bass: boolean; otherThread: boolean };
+  delivery: { vocalBundle: boolean };
+};
+
+function assetLabel(category: string, { id, name }: AssetLabel) {
+  // IDs are inventory labels, not file locators, digests, or authorization tokens.
+  const opaqueId = createHash("sha256").update(category + "\0" + id).digest("hex").slice(0, 24);
+  const label = typeof name === "string" && name.length <= 80
+    ? name.trim().replace(/\.(?:wav|flac|mp3|ogg|m4a|mid|midi|sf2|sfz)$/iu, "") : "";
+  const safe = /^[\p{L}\p{M}\p{N}][\p{L}\p{M}\p{N} '()（）·_-]{0,47}$/u.test(label) &&
+    !/\b(?:api[ _-]*key|token|bearer|secret|credential|password|authorization)\b|\b(?:sk[-_]|gh[pousr]_|xox[baprs]-|eyJ[a-z0-9]{8})|[a-z0-9]{20}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}/iu.test(label);
+  return { id: opaqueId, ...(safe && { name: label }) };
+}
+
+export function freezeAssetSummary(sources: AssetSources): string {
+  const heading = "本轮工程资产（可用性提示，按需查工具目录核对实际标识）\n";
+  const { reference, bundles, styles, takes, sounds, candidate, delivery } = sources;
+  // Keep volatile inventory out of historical editor snapshots and allow-list every field.
+  const summary: Record<string, unknown> = {
+    candidate: { transaction: candidate.transaction === true, mix: candidate.mix === true,
+      vocal: candidate.vocal === true, bass: candidate.bass === true, other_thread: candidate.otherThread === true },
+    delivery: { wav: true, midi: true, stems: true, score: true, daw: true, package: true,
+      vocal_bundle: delivery.vocalBundle === true },
+    ...(reference && { reference: { ...assetLabel("reference", reference), ready: reference.ready === true } }),
+  };
+  function include<T extends AssetLabel>(key: string, items: T[] | undefined, project: (item: T) => object) {
+    if (!items) return;
+    const projected: object[] = [];
+    summary[key] = projected;
+    const seen = new Set<string>();
+    for (const item of items.slice(0, 6)) {
+      if (typeof item?.id !== "string" || !item.id || seen.has(item.id)) continue;
+      seen.add(item.id);
+      projected.push(project(item));
+      if (Buffer.byteLength(heading + JSON.stringify(summary), "utf8") > 3072) {
+        projected.pop();
+        break;
+      }
+    }
+  }
+  // Reserve the keys before filling the arrays so even empty categories count towards the cap.
+  if (bundles) summary.bundles = [];
+  if (styles) summary.styles = [];
+  if (takes) summary.takes = [];
+  if (sounds) summary.sounds = [];
+  include("bundles", bundles, bundle => ({ ...assetLabel("bundle", bundle), ready: bundle.ready === true }));
+  include("styles", styles, style => assetLabel("style", style));
+  include("takes", takes, take => assetLabel("take", { id: take.id, name: "待选 Take" }));
+  include("sounds", sounds, sound => ({ ...assetLabel("sound", sound), playable: sound.playable === true }));
+  return heading + JSON.stringify(summary);
+}
+
+export function historyWithAssetPrefix<T extends Pick<ChatHistory, "lastUsage" | "assetPrefixDigest">>(
+  history: T, assetSummary?: string,
+): T {
+  const assetPrefixDigest = assetSummary && createHash("sha256").update(assetSummary).digest("hex");
+  return history.assetPrefixDigest === assetPrefixDigest ? history : { ...history, assetPrefixDigest, lastUsage: null };
 }
 
 // Repair missing IDs once, before projecting or compacting. A legacy turn

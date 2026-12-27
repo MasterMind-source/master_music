@@ -99,10 +99,6 @@ function safeError(error, { apiKey, proxyUrl } = {}) {
     .filter(Boolean)
     .join(" ");
 }
-function vocalInstructions(message) {
-  if (message.mixOnly || message.refining) return "";
-  return message.vocalTask ? "\n\n" + VOCAL_GUIDANCE : vocalGuidanceFor(message.text ?? "", message.state.tracks);
-}
 // Only the optional reasoning-effort hint depends on the operation.
 function isProjectQuery(text = "", tracks = []) {
   if (text.length > 100) return false;
@@ -136,9 +132,11 @@ function turnGuidance(message) {
     ...(readOnly ? ["本轮仅提供建议。可以查询工程状态，请用文字说明建议，不要调用会写入或修改工程的工具。"] : []),
     xml("reply_style", resolveReplyStyle(style)),
   ];
-  // A vocal-only candidate cannot follow instructions to stage mix edits.
-  const mix = message.vocalTask ? "" : vocalMixGuidanceFor(message.text ?? "", message.state.tracks);
-  return prompt.join("\n\n") + mix + vocalInstructions(message);
+  const text = message.text ?? "";
+  const retune = message.vocalTask ? "\n\n" + VOCAL_GUIDANCE : vocalGuidanceFor(text);
+  // Keep inferred retune guidance in the user tail without preselecting a host workflow.
+  const mix = retune ? "" : vocalMixGuidanceFor(text, message.state.tracks);
+  return prompt.join("\n\n") + mix + (retune || vocalGuidanceFor(text, message.state.tracks));
 }
 
 const waiting = new Map();
@@ -650,6 +648,7 @@ export function createRequestStream(
   let needsRecoveryPlanning = message.history.lastTurnOutcome?.status === "failed";
   const { state, manualEdits } = message;
   const snapshot = manualEdits.length ? { ...state, manualEdits } : state;
+  const assetPrefix = message.assetSummary ? [userMessage(message.assetSummary)] : [];
   const projectMessage = userMessage(serializeProjectSnapshot(snapshot, message.mixOnly || message.refining));
   const directives = turnDirectives(message, retryWithResults,
     !message.readOnly && !needsRecoveryPlanning && !interruptedWrite && !plannedCorrection
@@ -720,11 +719,13 @@ export function createRequestStream(
       const rebuilt = entry => entry.role === "assistant" ? { ...entry, usage: emptyUsage() } : entry;
       const hasFoldedResults = results.size && current.some(entry =>
         eligibleResults.has(entry.toolCallId) && results.has(entry.toolCallId));
+      const [systemMessage, ...replay] = requestPrefix(
+        declarations && system.toolsAdded ? { ...system, toolsAdded: declarations } : system,
+        requestHistory, summary, model.id, model.api, message.history);
       const prepared = {
         ...context,
         messages: [
-          ...requestPrefix(declarations && system.toolsAdded ? { ...system, toolsAdded: declarations } : system,
-            requestHistory, summary, model.id, model.api, message.history),
+          systemMessage, ...assetPrefix, ...replay,
           projectMessage,
           ...(headroomHint ? [userMessage("本轮输出余量偏紧。可优先完成一个范围明确、可独立验证的步骤，参数齐备后及时返回工具调用。")] : []),
           ...(hasFoldedResults ? current.map(entry => entry.role === "assistant" ? rebuilt(entry) :
