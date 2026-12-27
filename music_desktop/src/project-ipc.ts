@@ -10,7 +10,8 @@ import { PreviewFile, type PreviewAudio, type ReferenceAudioType } from "./previ
 import type { StyleGuidance, StyleRequest } from "./desktop-types";
 import type { AudioWaveformWindowRequest, AudioWaveformWindowResult, DesktopEditResult, SampleImportOptions } from "./desktop-types";
 import type { LearnNoiseProfileRequest, LearnNoiseProfileResult } from "./desktop-types";
-import { vocalDeliverables, type VocalBundleExportRequest, type VocalBundleExportResult, type VocalDeliverable } from "./desktop-types";
+import { checkedVocalBundleRequest, createHostActionBridge, checkSlash, type HostActionBinding, type CompletedProposal, type HostActionExecutor } from "./host-action-bridge";
+import type { VocalBundleExportRequest, VocalBundleExportResult } from "./desktop-types";
 import type {
   VocalAnalyzeRequest, VocalAnalyzeResult, VocalQueryRequest, VocalQueryResult,
   VocalDryPreviewRequest, VocalDryPreviewResult, VocalPatchInput, VocalPatchStep,
@@ -67,7 +68,7 @@ function editorSelection(raw: unknown): EditorSelection | undefined {
 function validBarRange(start: unknown, end: unknown) {
   return Number.isSafeInteger(start) && Number.isSafeInteger(end) && Number(start) >= 0 && Number(end) > Number(start);
 }
-type EnqueuedTurn = { id: string; abort: AbortController; threadId?: string; steer?: Task["steerChat"] };
+type EnqueuedTurn = { visit: number; id: string; abort: AbortController; threadId?: string; steer?: Task["steerChat"] };
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const threadKey = /^thread-[0-9a-f]{32}$/;
 const isThreadId = (value: unknown): value is string => typeof value === "string" && threadKey.test(value);
@@ -81,6 +82,7 @@ const runtimeSession = () => import(pathToFileURL(path.join(resources(), "sessio
 type PublishMix = (before: PreviewAudio, after: PreviewAudio) => ReturnType<PreviewMedia["issueMix"]>;
 type PublishVocal = (bytes: PreviewFile) => { url: VocalCandidatePreviewResult["url"]; revoke: () => void };
 type Task = TaskOperations & {
+  hostActionBinding(): HostActionBinding | undefined;
   close(): Promise<void>;
   saveForFork(): Promise<void>;
   forThread(id: string): Promise<TaskOperations>;
@@ -157,7 +159,7 @@ type TaskOperations = {
     delta: (s: string) => void,
     thinking: (s: string) => void,
     replyStyle?: ReplyStyleId,
-    options?: { recoverySource?: RecoveryOrigin; creationMode?: CreationMode; vocalTask?: VocalTask; referenceAction?: string; readOnly?: boolean; selection?: EditorSelection; turnId: string; signal: AbortSignal;
+    options?: { onHostAction?: (proposal: CompletedProposal) => void; recoverySource?: RecoveryOrigin; creationMode?: CreationMode; vocalTask?: VocalTask; referenceAction?: string; readOnly?: boolean; selection?: EditorSelection; turnId: string; signal: AbortSignal;
       isListeningActive: () => boolean; onProgress: (event: ChatProgress) => void },
   ): Promise<ChatReply>;
   retryChatSave: (turnId: string) => ReturnType<Desktop["retryChatSave"]>;
@@ -328,28 +330,6 @@ const vocalInputErrors = {
   vocalPatch: "invalid_vocal_patch",
   vocalPatchStep: "invalid_vocal_patch",
 };
-
-function checkedVocalBundleRequest(value: unknown): VocalBundleExportRequest {
-  if (!isPlainObject(value) || Object.keys(value).some(key =>
-    !["deliverables", "vocalTrackIds", "masterTrimDb", "tailSeconds"].includes(key)))
-    throw Error("无效的人声交付选项。");
-  const { deliverables, vocalTrackIds, masterTrimDb, tailSeconds } = value;
-  if (!Array.isArray(deliverables) || !deliverables.length || deliverables.length > vocalDeliverables.length ||
-      ![...deliverables].every((name): name is VocalDeliverable => vocalDeliverables.some(form => form === name)) ||
-      new Set(deliverables).size !== deliverables.length)
-    throw Error("请选择有效且不重复的交付形式。");
-  if (!Array.isArray(vocalTrackIds) || ![...vocalTrackIds].every(id =>
-      typeof id === "string" && id.trim() && !/[\u0000-\u001f\u007f-\u009f]/u.test(id)) ||
-      new Set(vocalTrackIds).size !== vocalTrackIds.length ||
-      !vocalTrackIds.length && deliverables.some(name => name !== "master"))
-    throw Error("请选择有效且不重复的人声音轨。");
-  if (masterTrimDb !== undefined && (typeof masterTrimDb !== "number" || !Number.isFinite(masterTrimDb) ||
-      masterTrimDb < -120 || masterTrimDb > 0) ||
-      tailSeconds !== undefined && (typeof tailSeconds !== "number" || !Number.isFinite(tailSeconds) ||
-      tailSeconds < 0 || tailSeconds > 60))
-    throw Error("无效的主输出修整值或尾音时长。");
-  return { deliverables, vocalTrackIds, masterTrimDb, tailSeconds };
-}
 
 async function checkedVocalInput<K extends keyof VocalInputs>(op: K, value: unknown): Promise<VocalInputs[K]> {
   const error = vocalInputErrors[op];
@@ -755,6 +735,17 @@ export function installProjects(
   });
   const deleted = new Set<string>();
   const sessions = new Map<string, Session>();
+  const hostActions = createHostActionBridge();
+  let visit = 0;
+  let selectedProject: string | undefined;
+  function invalidateActions() {
+    visit++;
+    hostActions.clear();
+  }
+  // The next workflow slices supply the reference and candidate executors.
+  const executeHostAction: HostActionExecutor = async () => {
+    throw Error("此操作尚未接入，请使用工作台。");
+  };
   function editWorkspaceProject<T>(id: string, work: (store: typeof workspace) => Promise<T>) {
     const entry = sessions.get(id);
     // The project queue keeps this session resident and its writer lease held.
@@ -866,6 +857,7 @@ export function installProjects(
     throw Error("无效模型操作");
   }
   async function closeSession(id: string) {
+    if (selectedProject === id) invalidateActions();
     cancelVocalJobs(id, true);
     cancelVocalJobs(id, false);
     cancelGuidance(id);
@@ -928,7 +920,10 @@ export function installProjects(
         },
         () => changed(id),
         (event: unknown) => emit("chat-tool", id, event),
-        (state: unknown) => emit("sync-state", id, state),
+        (state: SyncState) => {
+          hostActions.observeRevision(id, state.revision);
+          emit("sync-state", id, state);
+        },
         path.join(app.getPath("userData"), ".run-ledger"),
         () => {
           for (const [key, session] of sessions) {
@@ -1195,10 +1190,6 @@ export function installProjects(
       args[0].startsWith("/") &&
       args[0].length <= 16000
     ) {
-      const [command, action] = args[0].trim().split(/\s+/u);
-      if (args[1] === true && (command === "/restyle" || command === "/fuse" ||
-          command === "/pack" && action === "use" || command === "/imitate" && (action === "use" || action === "generate")))
-        throw Error("本轮仅提供建议，不能执行修改工程的命令");
       return task.command(args[0]);
     }
     if (
@@ -1234,6 +1225,7 @@ export function installProjects(
       entry.busyChat = true;
       entry.activeChat = turn;
       turn.steer = chatTask.steerChat;
+      let proposal: CompletedProposal | undefined;
       const completion = Promise.resolve()
         .then(() =>
           chatTask.chat(
@@ -1243,6 +1235,7 @@ export function installProjects(
             (text) => emit("chat-thinking", id, { text, turnId: turn.id, threadId: owner }),
             resolveReplyStyle(args[1]),
             { creationMode, vocalTask, referenceAction, recoverySource, readOnly: args[4] === true, selection: editorSelection(args[3]), turnId: turn.id, signal: turn.abort.signal,
+              ...(args[4] !== true && { onHostAction: (value: CompletedProposal) => { proposal = value; } }),
               isListeningActive: () => leases.has(id) || audioJobs.get(id)?.turnId !== undefined,
               onProgress: (event) => emit("chat-progress", id, { turnId: turn.id, event }) },
           ),
@@ -1261,11 +1254,20 @@ export function installProjects(
             deleting.has(id) ||
             turn.abort.signal.aborted ||
             args[4] === true ||
-            !automatic.has(id) ||
             leases.has(id) ||
             sessions.get(id) !== entry
           )
             return;
+          if (proposal) {
+            const binding = entry.task.hostActionBinding();
+            if (turn.visit === visit && selectedProject === id && binding?.taskId === id &&
+                binding.threadId === owner && binding.turnId === turn.id) {
+              const card = hostActions.issue(binding, proposal);
+              window()?.webContents.send("host-action", card);
+            }
+            return;
+          }
+          if (!automatic.has(id)) return;
           const state = entry.task.getSyncState();
           const outcome = state.lastTurnOutcome;
           const activity = outcome?.activity;
@@ -1927,10 +1929,12 @@ export function installProjects(
     return trackCleanup(Promise.allSettled(pending).then(() => {}));
   }
   function disconnectSender(sender?: Electron.WebContents) {
+    invalidateActions();
+    selectedProject = undefined;
     for (const [id, entry] of sessions)
       if (!sender || entry.recording?.sender === sender) disconnectRecording(id, entry);
   }
-  function watchRecording(sender: Electron.WebContents) {
+  function watchSender(sender: Electron.WebContents) {
     if (watched.has(sender)) return;
     watched.add(sender);
     const stop = () => disconnectSender(sender);
@@ -1955,7 +1959,7 @@ export function installProjects(
     if (!entry || closing || deleted.has(id) || deleting.has(id) || settling.has(id)) throw Error("recording_inactive_task");
     const sender = event.sender;
     if (entry.recording && entry.recording.sender !== sender) throw Error("recording_forbidden");
-    watchRecording(sender);
+    watchSender(sender);
     const state: RecordingState = entry.recording ??= { sender, abort: new AbortController(), takes: new Map() };
     entry.lastUsed = ++clock;
     const active = (key: string) => key === id && !closing && !deleting.has(id) && !deleted.has(id) &&
@@ -2230,6 +2234,27 @@ export function installProjects(
     }
   }
 
+  function confirmationToken(event: IpcMainInvokeEvent, args: unknown[]) {
+    if (!trustedSender(event) || closing || args.length !== 1 || typeof args[0] !== "string" || !uuid.test(args[0]))
+      throw Error("无效的操作确认");
+    return args[0];
+  }
+  ipcMain.handle("dismiss-host-action", (event, ...args) => {
+    hostActions.dismiss(confirmationToken(event, args));
+  });
+  ipcMain.handle("confirm-host-action", (event, ...args) => {
+    const token = confirmationToken(event, args);
+    const id = hostActions.project(token);
+    const origin = visit;
+    return enqueue(id, () => hostActions.confirm(token, () => {
+      const entry = sessions.get(id);
+      if (origin !== visit || selectedProject !== id || closing || !trustedSender(event) ||
+          deleting.has(id) || settling.has(id) || !entry || entry.busyChat ||
+          leases.has(id) || mixJobs.has(id) || audioJobs.has(id)) return;
+      return entry.task.hostActionBinding();
+    }, executeHostAction));
+  });
+
   const scopedOperations = new Set([
     "chat", "command", "steerChat", "cancelChat", "resetChat", "retryChatSave", "compactChat",
     "syncState", "summary", "reopen", "edit", "mixerEdit", "applyMix", "discardMix", "previewMix",
@@ -2248,6 +2273,21 @@ export function installProjects(
     if (closing) throw Error("窗口已关闭");
     if (op === "refineStates") return Object.fromEntries(results);
     if (deleting.has(id) || settling.has(id) || deleted.has(id)) throw Error("会话已关闭");
+    // A later return to the same project/thread cannot revive a token or
+    // publish a proposal from a turn that finished in the background.
+    if (["switchThread", "accessThread", "createThread", "initWorkspaceProject", "verifyAndContinueInNewThread"].includes(op)) {
+      selectedProject = id;
+      invalidateActions();
+    }
+    const readOnly = op === "chat" ? args[4] : op === "command" ? args[1] : undefined;
+    if (readOnly !== undefined && typeof readOnly !== "boolean") throw Error("无效的只读参数");
+    if (op === "chat") {
+      watchSender(event.sender);
+      selectedProject ??= id;
+    }
+    if (id === selectedProject && ["chat", "command", "cancelChat", "resetChat", "reopen", "archiveThread",
+        "deleteThread", "deleteProject", "forkProject", "forkThread"].includes(op)) invalidateActions();
+    if (op === "command" && typeof args[0] === "string") checkSlash(args[0], args[1] === true);
     const resident = sessions.get(id);
     if (op === "syncState" && scope === undefined && !args.length && resident)
       return resident.task.getSyncState();
@@ -2600,7 +2640,7 @@ export function installProjects(
       const turnId = typeof idFromRenderer === "string" ? idFromRenderer : randomUUID();
       const turns = chatTurns.get(id) ?? new Map<string, EnqueuedTurn>();
       if (turns.has(turnId)) throw Error("此对话正在运行");
-      turn = { id: turnId, abort: new AbortController(), threadId: scope };
+      turn = { visit, id: turnId, abort: new AbortController(), threadId: scope };
       turns.set(turnId, turn);
       chatTurns.set(id, turns);
     }

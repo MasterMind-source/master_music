@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer, webUtils } from "electron";
-import type { ProjectAddress, Desktop, DesktopRecordingApi, Theme, AudioPreset, ScoreGrid, ExportFormat, ReferenceHarmonyChoice, ReferenceRange } from "./desktop-types";
+import type { HostActionProposal, ProjectAddress, Desktop, DesktopRecordingApi, Theme, AudioPreset, ScoreGrid, ExportFormat, ReferenceHarmonyChoice, ReferenceRange } from "./desktop-types";
 import type { AudioEnvelopeEdit, AudioWaveformWindowRequest, SampleImportOptions } from "./desktop-types";
 import type { LearnNoiseProfileRequest, LearnNoiseProfileResult } from "./desktop-types";
 import type { VocalBundleExportRequest } from "./desktop-types";
@@ -360,6 +360,13 @@ const desktop: Desktop = {
   steerChat: (id: ProjectAddress, turnId: string, text: string, creationMode?: CreationMode) => ipcRenderer.invoke("desktop-project", id, "steerChat", turnId, text, creationMode),
   cancelChat: (id: ProjectAddress, turnId?: string) =>
     ipcRenderer.invoke("desktop-project", id, "cancelChat", turnId),
+  confirmHostAction: (token: string) => ipcRenderer.invoke("confirm-host-action", token),
+  dismissHostAction: (token: string) => ipcRenderer.invoke("dismiss-host-action", token),
+  onHostAction: (listener: (proposal: HostActionProposal) => void) => {
+    const receive = (_: unknown, proposal: HostActionProposal) => listener(proposal);
+    ipcRenderer.on("host-action", receive);
+    return () => ipcRenderer.removeListener("host-action", receive);
+  },
   onChatProgress: (listener: (id: string, turnId: string, event: ChatProgress) => void) => {
     const f = (_: unknown, id: string, payload: { turnId: string; event: ChatProgress }) =>
       listener(id, payload.turnId, payload.event);

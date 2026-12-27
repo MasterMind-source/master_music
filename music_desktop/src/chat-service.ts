@@ -1,4 +1,5 @@
 import { budgetScoreMessages, detachScores, newerScore } from "./score-budget.ts";
+import { finalHostAction, type CompletedProposal } from "./host-action-bridge.ts";
 import { describeError, isMixErrorCode } from "./error-codes.ts";
 import {
   ExecutionBudgetTracker, type AttemptUsage, type ExecutionBudgetLimits, createSkillStore, createTurnSkills,
@@ -116,6 +117,7 @@ type Invoke = (
   context?: AgentCall,
 ) => Promise<Record<string, unknown>>;
 type ChatOptions = {
+  onHostAction?: (proposal: CompletedProposal) => void;
   recoverySource?: RecoveryOrigin;
   threadId?: string;
   referenceAction?: string;
@@ -290,6 +292,52 @@ async function stopWorker(child: ChildProcess) {
   // stdin and stdout are ignored at fork. Only stderr is a parent-owned pipe.
   child.stderr?.destroy();
   child.unref();
+}
+
+// Check the same normalized envelope that we dispatch, before any batch step
+// runs. Project-independent jobs can still write files or launch providers.
+function permissionError(name: string, args: Record<string, unknown>, readOnly: boolean, isolatedVocal = false): string | undefined {
+  const denied = readOnly ? "read_only_explanation" : "desktop_host_confirmation_required";
+  if (name === "music_batch") {
+    if (!Array.isArray(args.steps) || !args.steps.length) return denied;
+    for (const step of args.steps) {
+      if (!step || Object.getPrototypeOf(step) !== Object.prototype || typeof step.op !== "string" ||
+          ["tool", "tool_name", "arguments", "args", "params", "input"].some(k => k in step))
+        return denied;
+      const error = permissionError(step.op, step, readOnly);
+      if (error) return error;
+    }
+    return;
+  }
+  if (!Object.hasOwn(v2ToolSchemas, name) && (readOnly || ![
+    "music_create_track", "music_bind_sound", "music_midi_edit", "music_midi_range_replace",
+    "music_save_verify", "music_set_timeline", "music_mix_update", "mix_update",
+  ].includes(name))) return denied;
+  const { action, mode } = args;
+  if (action !== undefined && typeof action !== "string" || mode !== undefined && typeof mode !== "string" ||
+      args.output_artifact !== undefined || args.project_import !== undefined || args.export_job_id !== undefined ||
+      args.deliverables !== undefined || args.vocal_track_ids !== undefined) return denied;
+  if (readOnly && (!isReadOnlyMusicTool(name, args) || args.save_as !== undefined || args.save ||
+      name === "music_arrange" || name === "music_sound" && action === "calibrate" ||
+      name === "music_analyze" && !["audio", "midi", "style_profile", "form_audit",
+        "vocal_notes", "audio_transcribe"].includes(String(mode)))) return denied;
+  if (name === "music_analyze" && (mode === "audio_read" ||
+      mode === "audio_transcribe" && args.list_providers_only !== true)) return denied;
+  if (name === "music_audition_render" && action !== "audition" &&
+      !(isolatedVocal && !readOnly && action === "preview_vocal")) return denied;
+  if (name === "music_revise" && action === "vocal_patch" && !isolatedVocal) return denied;
+  if (name === "music_arrange") {
+    if (action === "rearrange_with_style") return "desktop_skeleton_confirmation_required";
+    if (action === "desktop_edit" && (args.edit_action === "vocal_patch" ||
+        [args.edit_steps, args.steps].some(steps => Array.isArray(steps) && steps.some(step => step?.op === "vocal_patch"))))
+      return "vocal_patch_manual_only";
+  }
+  if (name === "music_sound" && ["pack_export", "preview"].includes(String(action))) return denied;
+  if (name === "music_style" && (["blend", "save_reference_bundle", "invalidate_reference_bundles",
+    "learn_reference_bundle", "import_reference_tracks", "learn_audio", "learn_form_audio"].includes(String(action)) ||
+    readOnly && !["list", "get", "blueprint", "form_list", "form_get", "seam_list", "arranger_list", "arranger_get",
+      "list_reference_bundles", "get_reference_bundle", "suggest_reference_packs", "export_reference_fact_draft"].includes(String(action))))
+    return denied;
 }
 
 const mixTools = new Set(["music_inspect", "music_mix", "music_batch"]);
@@ -486,9 +534,10 @@ export async function refineWithAgent(
             if (mixOnly && !localSkill && !mixTools.has(event.name)) throw deniedMixTool();
             if (busy || !localSkill && !Object.hasOwn(v2ToolSchemas, event.name)) throw Error("invalid_candidate_tool");
             busy = true;
-            const params = mixOnly && !localSkill ? checkedMixCall(event.name, event.params) : event.params;
-            if (event.name === "music_arrange" && params.action === "rearrange_with_style")
-              throw Error("desktop_skeleton_confirmation_required");
+            const params = mixOnly && !localSkill ? checkedMixCall(event.name, event.params)
+              : event.name === "music_batch" ? { ...event.params, steps: normalizeBatchSteps(event.params.steps) } : event.params;
+            const denied = !localSkill && permissionError(event.name, params, false);
+            if (denied) throw Error(denied);
             budget.reserve(event.name, params);
             const result = localSkill ? skills.load(params, event.id) : await invoke(event.name, { ...params, operation_id: event.id }, signal);
             signal.throwIfAborted();
@@ -1077,6 +1126,7 @@ export async function createDesktopChat(
     let partial = "";
     const settlements: ToolSettlement[] = [];
     let workerStarted = false;
+    let projectGeneration: string | undefined;
     let appliedMix: { operation_id: string } | undefined;
     const acknowledgedMix = path.join(root, ".applied-mix-ack.json");
     let markedWrite = false;
@@ -1142,7 +1192,7 @@ export async function createDesktopChat(
           liveUsage = undefined;
           onSyncChange?.();
         }
-        const projectGeneration = host?.bind(turn.id, randomUUID(), state.revision).session_generation;
+        projectGeneration = host?.bind(turn.id, randomUUID(), state.revision).session_generation;
         initialSnapshot = state;
         velocityEdit = options.readOnly ? undefined : requestedVelocity(text, state);
         selection = state.selection;
@@ -1236,6 +1286,7 @@ export async function createDesktopChat(
             type: "prompt", creationMode: turn.creationMode, timing: timing || !!process.env.MUSIC_LIFECYCLE_LOG, readOnly: options.readOnly,
             text,
             replyStyle,
+            hostActions: !!options.onHostAction && !options.readOnly,
             recoveredWrites: confirmedWrites.slice(),
             history: historyForWorker(history),
             assetSummary,
@@ -1510,6 +1561,12 @@ export async function createDesktopChat(
     mark("turn-finished", { status });
     if (status === "aborted") return { paused: true };
     if (status === "failed") reportFailure();
+    if (workerStarted && options.onHostAction && projectGeneration && initialSnapshot && !options.signal?.aborted &&
+        !uncertainWrite && !turn.vocalCard) {
+      const action = finalHostAction(terminal, !!options.readOnly);
+      if (action) options.onHostAction({ action, generation: projectGeneration,
+        revision: snapshotRevision ?? initialSnapshot.revision });
+    }
     return answer;
 
     function reportFailure(): never {
@@ -1929,6 +1986,7 @@ export async function createDesktopChat(
         if (binding && (binding.session_generation !== projectGeneration || binding.project_revision !== expected))
           unsafe = true;
         if (continuing && unsafe) throw Error("continuation_state_changed");
+        const denied = !localSkill && permissionError(m.name, params, !!options.readOnly, true);
         const vocalPatch = m.name === "music_revise" && params.action === "vocal_patch";
         const vocalPreview = m.name === "music_audition_render" && params.action === "preview_vocal";
         const vocalRead = m.name === "music_analyze" && params.mode === "vocal_notes" ||
@@ -1990,8 +2048,8 @@ export async function createDesktopChat(
             throw Error("unknown_music_tool");
           } else if ((m.correction ?? 0) < correction) {
             body = { status: "rejected", error_code: "plan_superseded", retryable: false };
-          } else if (options.readOnly && (liveWrite || vocalPreview)) {
-            body = { status: "rejected", error_code: "read_only_explanation", retryable: false };
+          } else if (denied) {
+            body = { status: "rejected", error_code: denied, retryable: false };
           } else if (vocalTool) {
             // Once a turn enters the vocal route, a drop only invalidates the draft.
             turn.vocalIsolated = true;

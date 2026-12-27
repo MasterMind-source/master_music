@@ -712,6 +712,22 @@ export type CatalogSound = {
   category: string;
 };
 export type SoundImportResult = { added: string[]; failed: { name: string; message: string }[] };
+// Host requests carry selectors only. Paths, authorization and execution options stay in Main.
+export type HostAction =
+  | { kind: "reference"; params: { operation: "pick" | "list" } | { operation: "get" | "save"; assetId: string } }
+  | { kind: "style"; params: { operation: "list" | "arranger_list" } |
+      { operation: "get" | "blueprint" | "arranger_get"; id: string } }
+  | { kind: "blend"; params: { styleIds: string[] } }
+  | { kind: "transcribe"; params: { assetId?: string } }
+  | { kind: "restyle"; params: { styleId: string } }
+  | { kind: "optimizeMix"; params: { targetTrackIds?: string[] } }
+  | { kind: "vocalRetune"; params: { trackId: string; regionId: string } }
+  | { kind: "exportVocalBundle"; params: VocalBundleExportRequest };
+export type HostActionProposal = {
+  projectId: string; threadId: string; turnId: string; revision: number;
+  action: HostAction; token: string; expiresAt: number;
+};
+export type HostActionResult = { message: string; guidance?: StyleGuidance };
 export type ChatReply = string | { paused: true; historyError?: string };
 export type Theme = "light" | "dark" | "eyecare" | "neon";
 export const songFields = {
@@ -845,6 +861,9 @@ export interface Desktop extends ListenDesktop {
   deleteProject(request: DeleteProjectRequest): Promise<void>;
   steerChat: (id: ProjectAddress, turnId: string, text: string, creationMode?: CreationMode) => Promise<void>;
   cancelChat: (id: ProjectAddress, turnId?: string) => Promise<void>;
+  onHostAction(listener: (proposal: HostActionProposal) => void): () => void;
+  confirmHostAction(token: string): Promise<HostActionResult>;
+  dismissHostAction(token: string): Promise<void>;
   onChatProgress: (f: (id: string, turnId: string, event: ChatProgress) => void) => () => void;
   onChatThinking: (f: (id: string, text: string, turnId: string) => void) => () => void;
   onChatDelta: (f: (id: string, text: string, turnId: string) => void) => () => void;

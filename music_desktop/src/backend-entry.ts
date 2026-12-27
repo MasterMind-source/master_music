@@ -58,6 +58,7 @@ import {
   buildFullSongContextGuidance, isWorkspaceRelativePath, type CapabilityRequest,
   McpCapabilityPort, StdioMcpClient, hostArguments,
 } from "../../music_agent_core/index.ts";
+import { checkSlash } from "./host-action-bridge.ts";
 import { createDesktopChat, refineWithAgent, type ManualEditCursor, type ManualEditSync } from "./chat-service.ts";
 import { emptyHistory, freezeAssetSummary, readJson, reconcileTurnSnapshots, repairHistory, writeJsonAtomic, type ChatConfig, type ChatHistory, type PendingEdits } from "./context-manager.ts";
 import type { EditorSelection, LockScopeInput, ManualEdit, ProjectResultSnapshot, TurnOutcome, VelocityEditResult } from "./sync-types.ts";
@@ -1029,12 +1030,12 @@ async function openProject(root: string, resources: string, runtime: string, own
           const confirmed = restyle ? rearrangement.getStore() : undefined;
           if (restyle) {
             // This queue owns the project until the in-place command and its readback finish.
-            // Legacy expert commands supply their own explicitly confirmed skeleton.
+            if (!confirmed) throw Error("desktop_skeleton_confirmation_required");
             const check = () => {
-              confirmed?.signal.throwIfAborted();
+              confirmed.signal.throwIfAborted();
               if (input.skeleton_confirmed !== true || !input.source_skeleton ||
                   input.expected_revision !== head.project_revision ||
-                  (confirmed && (confirmed.binding.generation !== generation || confirmed.binding.revision !== head.project_revision)))
+                  (confirmed.binding.generation !== generation || confirmed.binding.revision !== head.project_revision))
                 throw Error("工程已更新，请重新确认骨架。");
               if (currentChat().syncState().activeTurnId || currentChat().syncState().pendingSaveTurnId || currentChat().requiresReopen() || listening.pending())
                 throw Error("请先结束对话、保存工程并处理待定混音。");
@@ -1042,8 +1043,8 @@ async function openProject(root: string, resources: string, runtime: string, own
             check();
             await flushTurn();
             if (signal?.aborted) return cancelled;
-            const saved = await captureVersion(confirmed ? "protection" : "manual-edit", head.project_revision, "重编前保护版本");
-            if (confirmed) confirmed.protectionId = saved.checkpoint_id;
+            const saved = await captureVersion("protection", head.project_revision, "重编前保护版本");
+            confirmed.protectionId = saved.checkpoint_id;
             if (signal?.aborted) return cancelled;
             check();
           } else if (writesProject) await preserveVersion(signal);
@@ -3347,6 +3348,7 @@ async function openProject(root: string, resources: string, runtime: string, own
     Promise<StyleGuidance & { commandStatus?: string }> {
     signal.throwIfAborted();
     if ("text" in request && typeof request.text === "string") checkChatText(request.text);
+    if (request.action === "start") checkSlash("/" + request.kind + " " + request.text, false);
     const binding = styleBinding();
     const token = randomUUID();
     const check = () => {
@@ -3398,7 +3400,7 @@ async function openProject(root: string, resources: string, runtime: string, own
       guidance.clear();
       if (request.kind === "transcribe") {
         if (!request.text.trim())
-          return reply("transcribe", "reference", "在参考曲面板选择音频，核对速度和拍号，选择提取模式后点「提取参考和弦」，可试听、分析并选轨导入。也可输入 /transcribe last。");
+          return reply("transcribe", "reference", "在参考曲面板选择音频，核对速度和拍号，选择提取模式后点「提取参考和弦」，可试听、分析并选轨导入。");
         const messages: string[] = [];
         await workbench!.run("transcribe", request.text, message => messages.push(message), signal);
         return reply("transcribe", "reference", messages.join("\n"));
@@ -3652,6 +3654,7 @@ async function openProject(root: string, resources: string, runtime: string, own
     cancelGuidance: guidance.clear,
     async command(text: string, config?: ChatConfig) {
       checkChatText(text);
+      checkSlash(text, false);
       const [word, ...rest] = text.trim().slice(1).split(/\s+/u);
       if (word === "compact") return currentChat().compact(config);
       if (word === "help" || !Object.hasOwn(WORKBENCH_COMMANDS, word))
@@ -3661,11 +3664,8 @@ async function openProject(root: string, resources: string, runtime: string, own
             .map((k) => "/" + k)
             .join(" ")
         );
-      if (word === "imitate" || word === "restyle") {
-        const args = text.trim().slice(word.length + 1).trim();
-        const result = word === "imitate" ? await workbench!.executeImitate(args) : await workbench!.executeRestyle(args);
-        return result.message;
-      }
+      if (word === "imitate" || word === "restyle" || word === "transcribe")
+        return (await styleCommand({ action: "start", kind: word, text: rest.join(" ") }, new AbortController().signal)).message;
       const messages: string[] = [];
       await workbench!.run(
         word as keyof typeof WORKBENCH_COMMANDS,
@@ -4414,6 +4414,16 @@ async function openProject(root: string, resources: string, runtime: string, own
 
   return {
     ...scopedApi(),
+    // Main-only. Never send the directory or session generation to the renderer.
+    hostActionBinding() {
+      const chat = chats.get(activeThreadId);
+      const state = chat?.syncState();
+      if (!state?.lastCommittedTurnId || state.lastTurnOutcome?.status !== "completed" ||
+          closing || !ownsProject() || reconnectNeeded || turns.size || state.activeTurnId ||
+          state.pendingSaveTurnId || chat?.requiresReopen() || memory.snapshot().recovery_required ||
+          memory.snapshot().disk_reopen_required || transactions.owner() || transactions.mixFrozen() || listening.pending()) return;
+      return { ...styleBinding(), threadId: activeThreadId, turnId: state.lastCommittedTurnId };
+    },
     async verifyRecoveryDisk(source: RecoverySource) {
       return (await settleRecovery(source)).verified;
     },
