@@ -57,8 +57,8 @@ import {
   buildFullSongContextGuidance, isWorkspaceRelativePath, type CapabilityRequest,
   McpCapabilityPort, StdioMcpClient, hostArguments,
 } from "../../music_agent_core/index.ts";
-import { createDesktopChat, refineWithAgent } from "./chat-service.ts";
-import { emptyHistory, emptyPendingEdits, readJson, writeJsonAtomic, type ChatConfig, type PendingEdits } from "./context-manager.ts";
+import { createDesktopChat, refineWithAgent, type ManualEditCursor, type ManualEditSync } from "./chat-service.ts";
+import { emptyHistory, readJson, writeJsonAtomic, type ChatConfig, type PendingEdits } from "./context-manager.ts";
 import type { EditorSelection, LockScopeInput, ManualEdit, ProjectResultSnapshot, VelocityEditResult } from "./sync-types.ts";
 import { constants, writeFileSync, rmSync, existsSync } from "node:fs";
 import {
@@ -467,8 +467,14 @@ async function openProject(root: string, resources: string, runtime: string, own
   let midiDraft: { source: StagedMidi; preview?: MidiImportPreview; unresolved?: true } | undefined;
   const store = new WorkbenchStateStore(root, taskId, "lite");
   const audioReadings = new AudioReadingStore(root, taskId);
-  let pending = await loadPendingEdits(pendingFile);
-  let previousSessionEditSeq = pending.lastIssuedSeq;
+  const storedEdits = await loadPendingEdits(pendingFile);
+  let pending = boundedManualEdits("version" in storedEdits ? storedEdits : {
+    version: 1, headSeq: storedEdits.lastIssuedSeq, floorSeq: storedEdits.lastAckedSeq,
+    baselineGeneration: 0, edits: storedEdits.edits, watermarks: {},
+  });
+  if (existsSync(pendingFile) && JSON.stringify(storedEdits) !== JSON.stringify(pending))
+    await writeJsonAtomic(pendingFile, pending);
+  let previousSessionEditSeq = pending.headSeq;
   let editWrites = Promise.resolve();
   let unsavedEdits = false;
 
@@ -777,6 +783,8 @@ async function openProject(root: string, resources: string, runtime: string, own
         if (context && generation !== binding.session_generation) throw Error("session_generation_mismatch");
         const before = head.engine_revision;
         const response = await session.invoke(name, binding.operation_id, params, revision, context?.signal);
+        if (name === "music_project" && params.action === "checkpoint_restore")
+          await recordRestoredBaseline(response, params.checkpoint_id);
         const returnsEditHistory = name === "music_arrange" && (params.action === "import_audio" || params.action === "desktop_edit") ||
           name === "music_mix" && params.action === "audio_learn_noise_profile";
         if (returnsEditHistory &&
@@ -839,7 +847,7 @@ async function openProject(root: string, resources: string, runtime: string, own
     // Revisions restart in the new engine session. Previously recorded edits
     // are ordered by their durable edit sequence, even if their revision is higher.
     await editWrites;
-    previousSessionEditSeq = pending.lastIssuedSeq;
+    previousSessionEditSeq = pending.headSeq;
     if (attached.project_revision !== attached.revision || !Number.isSafeInteger(attached.engine_revision) ||
         attached.engine_revision < 0) throw Error("project_revision_unverified");
     head = { project_revision: attached.revision, engine_revision: attached.engine_revision };
@@ -991,7 +999,12 @@ async function openProject(root: string, resources: string, runtime: string, own
         }),
     });
     openChat = id => createDesktopChat(
-      root, resources, runtime, invokeAgentTool, chatSnapshot, contextAnchors,
+      root, resources, runtime, invokeAgentTool, async selection => {
+        await editWrites;
+        const log = pending;
+        const state = await chatSnapshot(selection);
+        return { ...state, manualEditSync: pendingAt(log, id, state.revision) };
+      }, contextAnchors,
       () => { syncChanged(); onModelEdit?.(id || undefined); }, event => {
         const turn = turnTelemetry.getStore();
         if (turn && event.name === "music_arrange" && event.phase === "done" && !event.needsReview) {
@@ -1000,8 +1013,9 @@ async function openProject(root: string, resources: string, runtime: string, own
         }
         onToolEvent?.(event);
       },
-      pendingAt, ackEdits, syncChanged, projectResult, {
+      undefined, cursor => ackEdits(id, cursor), syncChanged, projectResult, {
         threadId: id || undefined, reopened: !!ref, bind: bindCall, freezeWrites,
+        validateManualEditCursor: cursor => validateEditCursor(cursor, pending),
         vocalCandidate: {
           begin: expectedRevision => transactions.api.beginCandidate({ expectedRevision }),
           active: transactions.isVocalCandidateActive,
@@ -1066,7 +1080,6 @@ async function openProject(root: string, resources: string, runtime: string, own
     await threads?.switchThread(taskId, activeThreadId);
     const initialChat = await openChat(activeThreadId);
     chats.set(activeThreadId, initialChat);
-    await ackEdits(initialChat.ackedEditSeq());
   } catch (e) {
     await closeClient();
     await ledger.close();
@@ -1506,18 +1519,12 @@ async function openProject(root: string, resources: string, runtime: string, own
     fullMaster = undefined;
     const warnings: string[] = saved ? [] : ["旧版快照没有音乐记忆，已按恢复后的工程重新校准。"];
     try {
+      await resetEditBaseline(head.project_revision, id);
       const project = await readSummary();
       const next = restoredMusicMemory(memory, saved, project, id);
       memory.adoptGroup(next);
       await memory.saveToFile(memoryFile);
       await checkpoints.setArrangement(nativeSession, target.record.version?.arrangement);
-      await updateEdits(value => {
-        const seq = value.lastIssuedSeq + 1;
-        return { lastIssuedSeq: seq, lastAckedSeq: value.lastIssuedSeq, edits: [{
-          seq, revision: project.revision, timestamp: Date.now(),
-          summary: "已恢复工程版本 " + id + "，以当前工程、段落和音轨为准。",
-        }] };
-      }, true);
       for (const chat of chats.values()) await chat.projectRestored();
       syncChanged();
       await archiveVersion("restore", project.revision, context?.turn).catch(() => warnings.push("工程已恢复，新版本留档失败。"));
@@ -1607,7 +1614,8 @@ async function openProject(root: string, resources: string, runtime: string, own
       revision: Math.max(snapshot.revision ?? 0, resumePoint?.revision ?? 0),
       ...(threads && { threadId: threadId(), candidateOwner: owner }),
       pendingMix: listening.pending(),
-      pendingManualEdits: unackedEdits().map((edit) => ({ ...edit })),
+      pendingManualEdits: pending.edits.filter(edit => edit.seq > threadEditCursor(pending, threadId()).ackedSeq)
+        .map(edit => ({ ...edit })),
       invariants: {
         key: snapshot.key,
         mode: snapshot.mode,
@@ -1627,10 +1635,11 @@ async function openProject(root: string, resources: string, runtime: string, own
   function syncChanged() {
     onSyncChange?.(getSyncState());
   }
-  function updateEdits(update: (value: PendingEdits) => PendingEdits, preserveOnFailure = false) {
+  function updateEdits(update: (value: ManualEditLog) => ManualEditLog, preserveOnFailure = false) {
     const write = editWrites.then(async () => {
-      const next = update(pending);
-      if (next === pending && !unsavedEdits) return;
+      const changed = update(pending);
+      if (changed === pending && !unsavedEdits) return;
+      const next = changed === pending ? pending : boundedManualEdits(changed);
       try {
         await writeJsonAtomic(pendingFile, next);
         pending = next;
@@ -1648,24 +1657,22 @@ async function openProject(root: string, resources: string, runtime: string, own
     editWrites = write.catch(() => {});
     return write;
   }
-  function ackEdits(through: number) {
+  function ackEdits(id: string, cursor: ManualEditCursor) {
     return updateEdits((value) => {
-      if (through <= value.lastAckedSeq) return value;
-      return {
-        lastIssuedSeq: Math.max(value.lastIssuedSeq, through),
-        lastAckedSeq: through,
-        edits: value.edits.filter((edit) => edit.seq > through),
-      };
+      validateEditCursor(cursor, value);
+      if (cursor.baselineGeneration !== value.baselineGeneration ||
+          cursor.ackedSeq < value.floorSeq || cursor.ackedSeq <= (value.watermarks[id]?.ackedSeq ?? 0)) return value;
+      return { ...value, watermarks: { ...value.watermarks, [id]: cursor } };
     });
   }
   function recordEdit(revision: number, description: string, trackId?: string) {
     return updateEdits((value) => {
-      const seq = value.lastIssuedSeq + 1;
+      const seq = nextEditNumber(value.headSeq);
       const edit = {
         seq, revision, summary: description.length > 640 ? description.slice(0, 639) + "…" : description,
         trackId, timestamp: Date.now(),
       };
-      return { ...value, lastIssuedSeq: seq, edits: [...value.edits, edit] };
+      return { ...value, headSeq: seq, edits: [...value.edits, edit] };
     }, true);
   }
   async function saveManualEdit(
@@ -1680,14 +1687,43 @@ async function openProject(root: string, resources: string, runtime: string, own
       await recordEdit(result.revision, description, trackId);
     }
   }
-  function unackedEdits() {
-    const watermark = chats.get(threadId())?.ackedEditSeq() ?? pending.lastAckedSeq;
-    return pending.edits.filter((edit) => edit.seq > watermark);
+  function resetEditBaseline(revision: number, versionId: string) {
+    const baselineNote = "已恢复工程版本 " + versionId.slice(0, 160) + "，已重新同步完整工程快照。请以当前快照为准。";
+    return updateEdits(value => {
+      const seq = nextEditNumber(value.headSeq);
+      return {
+        version: 1, headSeq: seq, floorSeq: value.headSeq, baselineNote, watermarks: {},
+        baselineGeneration: nextEditNumber(value.baselineGeneration),
+        edits: [{ seq, revision, timestamp: Date.now(), summary: baselineNote }],
+      };
+    }, true);
   }
-  function pendingAt(revision: number): ManualEdit[] {
-    const edits = unackedEdits();
-    const end = edits.findIndex((edit) => edit.seq > previousSessionEditSeq && edit.revision > revision);
-    return edits.slice(0, end < 0 ? undefined : end);
+  async function recordRestoredBaseline(response: Awaited<ReturnType<typeof session.invoke>>, id: unknown) {
+    if (response.status !== "succeeded" || response.error_code || response.revision_confirmed === false ||
+        !capabilityResultBody(response).restored) return;
+    try {
+      await resetEditBaseline(head.project_revision, String(id ?? ""));
+    } catch (error) {
+      await freezeWrites().catch(() => {});
+      throw error;
+    }
+  }
+  function threadEditCursor(log: ManualEditLog, id: string): ManualEditCursor {
+    const committed = chats.get(id)?.editCursor() ?? { ackedSeq: 0, baselineGeneration: 0 };
+    const published = log.watermarks[id];
+    return published && published.baselineGeneration >= committed.baselineGeneration &&
+      published.ackedSeq >= committed.ackedSeq ? published : committed;
+  }
+  function pendingAt(log: ManualEditLog, id: string, revision: number): ManualEditSync {
+    const cursor = threadEditCursor(log, id);
+    const { baselineGeneration } = log;
+    const nextEdit = log.edits.find(edit => edit.seq > previousSessionEditSeq && edit.revision > revision);
+    const throughSeq = nextEdit ? nextEdit.seq - 1 : log.headSeq;
+    const note = cursor.baselineGeneration !== baselineGeneration ? log.baselineNote :
+      cursor.ackedSeq < log.floorSeq
+        ? "部分手动编辑已超出保留范围，已重新同步完整工程快照。请以当前快照为准。" : undefined;
+    return note !== undefined ? { baselineGeneration, edits: [], resync: { throughSeq, note } } :
+      { baselineGeneration, edits: log.edits.filter(edit => edit.seq > cursor.ackedSeq && edit.seq <= throughSeq) };
   }
   async function contextAnchors() {
     const snapshot = memory.snapshot();
@@ -4222,7 +4258,8 @@ async function openProject(root: string, resources: string, runtime: string, own
         await writes;
         await visits;
         await projectQueue;
-        for (const chat of chats.values()) await ackEdits(chat.ackedEditSeq());
+        for (const chat of chats.values()) await chat.flushEditCursor();
+        await updateEdits(value => value);
       } finally {
         await discardMidi().catch(() => {});
         clearPreviews();
@@ -4298,16 +4335,84 @@ function desktopToolDeadline(request: CapabilityRequest): number {
   return long("music_" + request.operation, input ?? {}) ? 180_000 : 75_000;
 }
 
-async function loadPendingEdits(file: string): Promise<PendingEdits> {
-  const raw = await readJson(file) as PendingEdits | undefined;
-  if (raw === undefined) return emptyPendingEdits();
-  if (!raw || !Number.isSafeInteger(raw.lastIssuedSeq) || !Number.isSafeInteger(raw.lastAckedSeq) ||
-      raw.lastAckedSeq < 0 || raw.lastIssuedSeq < raw.lastAckedSeq || !Array.isArray(raw.edits) ||
-      !raw.edits.every((edit, index) => edit && Number.isSafeInteger(edit.seq) &&
-        edit.seq > (raw.edits[index - 1]?.seq ?? raw.lastAckedSeq) && edit.seq <= raw.lastIssuedSeq &&
-        Number.isSafeInteger(edit.revision) && typeof edit.summary === "string"))
+type ManualEditLog = {
+  version: 1;
+  headSeq: number;
+  floorSeq: number; // Highest sequence no longer retained.
+  baselineGeneration: number;
+  baselineNote?: string;
+  edits: ManualEdit[];
+  watermarks: Record<string, ManualEditCursor>;
+};
+const manualEditLimit = 128;
+const manualEditBytes = 64 * 1024;
+const manualEditWatermarkLimit = 256;
+
+function editNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+function nextEditNumber(value: number): number {
+  if (!editNumber(value + 1)) throw Error("manual_edit_sequence_exhausted");
+  return value + 1;
+}
+function editObject(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+function validateEditCursor(cursor: unknown, log: ManualEditLog): asserts cursor is ManualEditCursor {
+  if (!editObject(cursor) || !editNumber(cursor.ackedSeq) || !editNumber(cursor.baselineGeneration))
+    throw Error("invalid_manual_edit_cursor");
+  if (cursor.ackedSeq > log.headSeq || cursor.baselineGeneration > log.baselineGeneration)
+    throw Error("manual_edit_cursor_ahead");
+}
+function boundedManualEdits(log: ManualEditLog): ManualEditLog {
+  let start = log.edits.length;
+  let bytes = 2; // JSON array brackets.
+  let floorSeq = log.headSeq;
+  while (start > 0 && log.edits.length - start < manualEditLimit) {
+    const edit = log.edits[start - 1];
+    bytes += Buffer.byteLength(JSON.stringify(edit)) + Number(start < log.edits.length);
+    if (bytes > manualEditBytes || edit.seq !== floorSeq) break;
+    start--;
+    floorSeq--;
+  }
+  // Retention follows the size limits alone. Chat history remains the durable
+  // source for watermarks that age out of this bounded index.
+  const watermarks = Object.entries(log.watermarks)
+    .filter(([, cursor]) => cursor.baselineGeneration === log.baselineGeneration && cursor.ackedSeq >= floorSeq)
+    .slice(-manualEditWatermarkLimit)
+    .map(([id, { ackedSeq, baselineGeneration }]) => [id, { ackedSeq, baselineGeneration }]);
+  return {
+    version: 1, headSeq: log.headSeq, floorSeq, baselineGeneration: log.baselineGeneration,
+    ...(log.baselineNote !== undefined && { baselineNote: log.baselineNote }),
+    edits: log.edits.slice(start), watermarks: Object.fromEntries(watermarks),
+  };
+}
+async function loadPendingEdits(file: string): Promise<PendingEdits | ManualEditLog> {
+  const raw = await readJson(file);
+  if (raw === undefined) return { lastIssuedSeq: 0, lastAckedSeq: 0, edits: [] };
+  if (!editObject(raw)) throw Error("invalid_pending_manual_edits");
+  const versioned = Object.hasOwn(raw, "version");
+  const head = versioned ? raw.headSeq : raw.lastIssuedSeq;
+  const floor = versioned ? raw.floorSeq : raw.lastAckedSeq;
+  if (!editNumber(head) || !editNumber(floor) || floor > head || !Array.isArray(raw.edits) ||
+      !raw.edits.every((edit, index, edits) => editObject(edit) && editNumber(edit.seq) &&
+        edit.seq > (edits[index - 1]?.seq ?? floor) && edit.seq <= head &&
+        (!versioned || edit.seq === floor + index + 1) &&
+        editNumber(edit.revision) && typeof edit.summary === "string" && editNumber(edit.timestamp) &&
+        (edit.trackId === undefined || typeof edit.trackId === "string")))
     throw Error("invalid_pending_manual_edits");
-  return raw;
+  if (!versioned) return raw as PendingEdits;
+  const log = raw as ManualEditLog;
+  if (log.version !== 1 || !editNumber(log.baselineGeneration) || !editObject(log.watermarks) ||
+      head - floor !== log.edits.length ||
+      (log.baselineGeneration !== 0 && (typeof log.baselineNote !== "string" || !log.baselineNote)) ||
+      (log.baselineNote !== undefined && (typeof log.baselineNote !== "string" || log.baselineNote.length > 256)))
+    throw Error("invalid_pending_manual_edits");
+  for (const [id, cursor] of Object.entries(log.watermarks)) {
+    if (id !== "" && !/^thread-[0-9a-f]{32}$/.test(id)) throw Error("invalid_manual_edit_cursor");
+    validateEditCursor(cursor, log);
+  }
+  return log;
 }
 
 export async function migrateForkContext(

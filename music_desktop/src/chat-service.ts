@@ -55,6 +55,14 @@ import type {
 export type { ChatToolEvent, SyncState } from "./desktop-types.ts";
 export type { ManualEdit } from "./sync-types.ts";
 
+export type ManualEditCursor = { ackedSeq: number; baselineGeneration: number };
+export type ManualEditSync = {
+  baselineGeneration: number;
+  edits: ManualEdit[];
+  resync?: { throughSeq: number; note: string };
+};
+type EditChatHistory = ChatHistory & { manualEditCursor?: ManualEditCursor };
+
 type WorkerMeter = {
   type: "meter";
   requestNumber: number;
@@ -663,15 +671,18 @@ export async function createDesktopChat(
   resources: string,
   runtime: string,
   invoke: Invoke,
-  snapshot: (selection?: EditorSelection) => Promise<ContinuationState & { revision: number; session_id?: string; selection?: HistoryMessage["selection"] }>,
+  snapshot: (selection?: EditorSelection) => Promise<ContinuationState & {
+    revision: number; session_id?: string; selection?: HistoryMessage["selection"]; manualEditSync?: ManualEditSync;
+  }>,
   getAnchors: () => Promise<ContextAnchors>,
   onEdit?: (revision?: number) => void,
   onToolEvent?: (event: ChatToolEvent) => void,
   getManualEdits?: (revision: number) => ManualEdit[],
-  ackManualEdits?: (throughSeq: number) => Promise<void>,
+  ackManualEdits?: (cursor: ManualEditCursor) => Promise<void>,
   onSyncChange?: () => void,
   projectResult?: (revision: number, sessionId?: string) => Promise<ProjectResultSnapshot | undefined>,
   host?: ChatHost & {
+    validateManualEditCursor?(cursor: unknown): void;
     finishVersion?(turnId: string, settlement: ChatSettlement): Promise<void>;
     takeReference?(actionId: string, revision: number): TurnReferenceSkills;
     vocalCandidate?: VocalCandidateHost;
@@ -681,7 +692,7 @@ export async function createDesktopChat(
   const { historyFile: file, receiptFile } = threadId ? threadPaths(root, threadId) : {
     historyFile: path.join(root, "desktop-chat.json"), receiptFile: path.join(root, "desktop-chat-pending.json"),
   };
-  type Receipt = { threadId?: string; binding?: Binding; turnId: string; text: string; selection?: HistoryMessage["selection"]; next?: ChatHistory;
+  type Receipt = { threadId?: string; binding?: Binding; turnId: string; text: string; selection?: HistoryMessage["selection"]; next?: EditChatHistory;
     ptcRecovery?: ChatHistory["ptcRecovery"]; settlement?: ChatSettlement };
   let historyNotice: string | undefined;
   let chatBlocked: string | undefined;
@@ -699,7 +710,7 @@ export async function createDesktopChat(
   } catch {
     chatBlocked = "无法读取上轮工程操作的保存记录。为避免重复执行，已暂停对话，仍可手动编辑工程。";
   }
-  let history = await loadChatHistory(file).catch(async (error) => {
+  let history: EditChatHistory = await loadChatHistory(file).catch(async (error) => {
     if (error instanceof SyntaxError || error.message === "invalid_desktop_chat_history") {
       const backup = "desktop-chat.damaged-" + randomUUID() + ".json";
       try {
@@ -711,8 +722,23 @@ export async function createDesktopChat(
     if (!receipt?.next) chatBlocked ??= "聊天记录暂时无法读取。已保留原文件并暂停对话，仍可手动编辑工程。";
     return emptyHistory();
   });
-  let pendingSave: ChatHistory | undefined;
+  function editCursor(stored = history): ManualEditCursor {
+    const cursor = Object.hasOwn(stored, "manualEditCursor") ? stored.manualEditCursor! :
+      { ackedSeq: stored.lastAckedEditSeq, baselineGeneration: 0 };
+    host?.validateManualEditCursor?.(cursor);
+    if (cursor?.ackedSeq !== stored.lastAckedEditSeq) throw Error("invalid_manual_edit_cursor");
+    return cursor;
+  }
+  const committedCursor = editCursor();
+  let pendingSave: EditChatHistory | undefined;
   if (!chatBlocked && receipt && receipt.turnId !== history.lastCommittedTurnId) {
+    if (receipt.next) {
+      const next = editCursor(receipt.next);
+      if (next.ackedSeq < committedCursor.ackedSeq || next.baselineGeneration < committedCursor.baselineGeneration ||
+          (receipt.next.lastTurnOutcome?.status !== "completed" &&
+           (next.ackedSeq !== committedCursor.ackedSeq || next.baselineGeneration !== committedCursor.baselineGeneration)))
+        throw Error("invalid_manual_edit_cursor");
+    }
     pendingSave = receipt.next ?? {
       ...history, lastCommittedTurnId: receipt.turnId,
       interruptedWrite: receipt.settlement?.writeState === "confirmed" || receipt.settlement?.writeState === "none"
@@ -745,6 +771,13 @@ export async function createDesktopChat(
   }
   if (pendingSave) await flushPending().catch(() => {});
   else if (receipt && !chatBlocked) await clearReceipt();
+  async function publishEditCursor() {
+    const cursor = editCursor();
+    if (cursor.ackedSeq > 0) await ackManualEdits?.(cursor);
+  }
+  // The history rename is the commit point. Reconcile the edit file on reopen
+  // if the previous process stopped before it could publish this watermark.
+  await publishEditCursor().catch(() => {});
   // A disk reopen is necessary even after a full, unscoped summary. An
   // interrupted chat also requires the model to review that new session.
   let verifiedTurn = host?.reopened ? history.interruptedWrite?.turnId : undefined;
@@ -760,7 +793,7 @@ export async function createDesktopChat(
     maintenance = true;
     try {
       await flushPending();
-      await ackManualEdits?.(history.lastAckedEditSeq).catch(() => {});
+      await publishEditCursor().catch(() => {});
       onSyncChange?.();
       return history.lastTurnOutcome!;
     } finally { maintenance = false; }
@@ -889,7 +922,7 @@ export async function createDesktopChat(
     });
     return turn.completion;
   }
-  async function commit(next: ChatHistory) {
+  async function commit(next: EditChatHistory) {
     next.messages = budgetScoreMessages(next.messages);
     await writeJsonAtomic(file, next);
     history = next;
@@ -981,6 +1014,7 @@ export async function createDesktopChat(
     let resumedGainReply: string | undefined;
     let terminal: Terminal = { type: "aborted" };
     let manualEdits: ManualEdit[] = [];
+    let manualEditSync: ManualEditSync | undefined;
     let turnSnapshot: ReturnType<typeof projectSnapshot> | undefined;
     let lastAnchors: ContextAnchors;
     let worker: ChildProcess | undefined;
@@ -1040,7 +1074,8 @@ export async function createDesktopChat(
           throw Error("模型服务需要 HTTPS 或本机地址");
         const home = path.join(root, "pi-home");
         await mkdir(home, { recursive: true, mode: 0o700 });
-        const state = await snapshot(options.selection);
+        const { manualEditSync: editSync, ...state } = await snapshot(options.selection);
+        manualEditSync = editSync;
         budget.check();
         const projectGeneration = host?.bind(turn.id, randomUUID(), state.revision).session_generation;
         initialSnapshot = state;
@@ -1082,11 +1117,15 @@ export async function createDesktopChat(
         if (options.selection?.verify && "selection_unavailable" in state && state.selection_unavailable)
           throw Error("原选区已不存在，请重新选择目标后发送。");
         manualEdits = manualEditPrefix(
-          getManualEdits?.(state.revision) ?? [],
+          manualEditSync?.edits ?? getManualEdits?.(state.revision) ?? [],
           resolveModelLimits(config.modelId, config.protocol, config),
         );
         turnSnapshot = structuredClone(projectSnapshot({ ...state, ...(manualEdits.length && { manualEdits }) }));
-        const anchors = await getAnchors();
+        const baseAnchors = await getAnchors();
+        const note = manualEditSync?.resync?.note;
+        const anchors = note ? {
+          ...baseAnchors, director: baseAnchors.director ? note + "\n" + baseAnchors.director : note,
+        } : baseAnchors;
         lastAnchors = structuredClone(anchors);
         mark("snapshot-ready");
         if (!turn.cancelled && resumedGainReply) {
@@ -1314,7 +1353,6 @@ export async function createDesktopChat(
       activity: turn.activity,
       ...(status === "failed" ? { failure } : {}),
     };
-    const lastEdit = status === "completed" ? manualEdits.at(-1) : undefined;
     const current = emptyFailure ? [] : settleHistory(
       terminal.current ?? [userMessage(text)],
       settlements,
@@ -1336,7 +1374,10 @@ export async function createDesktopChat(
       };
       else if (resumedRecovery) recovery = undefined;
     }
-    const next: ChatHistory = {
+    const projectedSeq = (workerStarted ? manualEditSync?.resync?.throughSeq : undefined) ?? manualEdits.at(-1)?.seq;
+    const advancesEditCursor = status === "completed" && current[0]?.turnId === turn.id &&
+      projectedSeq !== undefined && projectedSeq > history.lastAckedEditSeq;
+    const next: EditChatHistory = {
       ...history,
       ...archivePrefix(history, terminal.history ?? history.messages),
       ptcRecovery: recovery,
@@ -1359,7 +1400,10 @@ export async function createDesktopChat(
         [turn.id]: outcome,
       },
       lastCommittedTurnId: turn.id,
-      lastAckedEditSeq: Math.max(history.lastAckedEditSeq, lastEdit?.seq ?? 0),
+      ...(advancesEditCursor && {
+        lastAckedEditSeq: projectedSeq,
+        manualEditCursor: { ackedSeq: projectedSeq, baselineGeneration: manualEditSync?.baselineGeneration ?? 0 },
+      }),
       lastTurnOutcome: outcome,
     };
     // The worker may have compacted history even on an interrupted turn.
@@ -1389,10 +1433,7 @@ export async function createDesktopChat(
     if (markedWrite) await clearReceipt();
     if (appliedMix && status === "completed")
       await writeJsonAtomic(acknowledgedMix, appliedMix.operation_id).catch(() => {});
-    if (lastEdit) {
-      // Recovery reconciles this persisted watermark if the edit file write fails.
-      await ackManualEdits?.(lastEdit.seq).catch(() => {});
-    }
+    if (advancesEditCursor) await publishEditCursor().catch(() => {});
     recordStage("turn-finished", { status });
     mark("turn-finished", { status });
     if (status === "aborted") return { paused: true };
@@ -2271,10 +2312,15 @@ export async function createDesktopChat(
     if (activeTurn || maintenance) throw Error("请先暂停当前对话");
     maintenance = true;
     try {
-      await ackManualEdits?.(history.lastAckedEditSeq);
+      await publishEditCursor();
       const ids = Object.keys(history.turnOutcomes ?? {});
       if (history.lastCommittedTurnId) ids.push(history.lastCommittedTurnId);
-      if (ids.length || history.interruptedWrite) await commit({ ...emptyHistory(), interruptedWrite: history.interruptedWrite, ptcRecovery: history.ptcRecovery, turnOutcomes: Object.fromEntries(ids.map(id => [id, null])) });
+      if (ids.length || history.interruptedWrite || history.lastAckedEditSeq) await commit({
+        ...emptyHistory(), lastAckedEditSeq: history.lastAckedEditSeq,
+        ...(history.manualEditCursor && { manualEditCursor: history.manualEditCursor }),
+        interruptedWrite: history.interruptedWrite, ptcRecovery: history.ptcRecovery,
+        turnOutcomes: Object.fromEntries(ids.map(id => [id, null])),
+      });
       else { await rm(file, { force: true }); history = emptyHistory(); }
       onSyncChange?.();
     } finally {
@@ -2370,7 +2416,8 @@ export async function createDesktopChat(
             errorCode: item?.failure?.code, durationMs: item?.activity?.durationMs })) };
     },
     retrySave,
-    ackedEditSeq: () => history.lastAckedEditSeq,
+    editCursor,
+    flushEditCursor: publishEditCursor,
   };
 }
 
